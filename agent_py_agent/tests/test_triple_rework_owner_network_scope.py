@@ -23,8 +23,6 @@ from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.attempt import egress_broker
 from agent_py_agent.agent.attempt.sandbox import AttemptSandboxSpec, SandboxUnavailableError
-from agent_py_agent.agent.business_spaces import gap158_w6_notify as notify
-from agent_py_agent.agent.business_spaces import v13_w7_scripts
 from agent_py_agent.agent.contracts.gates.network_safety import NetworkEgressPolicy
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.core import SimpleAgent
@@ -71,41 +69,10 @@ def _notify_config():
 # ----------------------------------------------------------------- 通知
 
 
-@pytest.mark.parametrize("network", _CLOSED_NETWORKS)
-def test_notify_refuses_before_dns_when_owner_network_is_closed(owners, monkeypatch, network):
-    host = _host(owners.user_paths)  # 创建时仍开网；关网后的现读必须生效
-    _set_network(owners.user_paths, network)
-    resolved = []
-    monkeypatch.setattr(notify, "_default_network_resolver", lambda name: resolved.append(name) or ("93.184.216.34",))
-    with pytest.raises(BusinessError) as caught:
-        notify._validate_url("https://hooks.example.com/notify", _notify_config(), egress=notify._agent_egress(host))
-    assert caught.value.code == "NETWORK_DISABLED"
-    assert resolved == []
 
 
-def test_notify_delivery_with_closed_owner_network_settles_failed_without_sending(owners, monkeypatch):
-    _set_network(owners.user_paths, {"enabled": False})
-    sent, settled, resolved = [], [], []
-    monkeypatch.setattr(notify, "_send_webhook", lambda *args, **kwargs: sent.append(args) or 200)
-    monkeypatch.setattr(notify, "_default_network_resolver", lambda name: resolved.append(name) or ("93.184.216.34",))
-    repo = SimpleNamespace(settle_outbox_for_claim=lambda **kwargs: settled.append(kwargs) or "settled")
-    owner_id = owners.user_paths.owner_id
-    row = {"owner_id": owner_id, "effect_key": "effect-1",
-           "payload": {"channel_id": "c1", "event": "scheduler_delivery", "event_id": "e1", "payload": {}}}
-    channels = {"c1": {"owner_id": owner_id, "enabled": True, "url": "https://hooks.example.com/n", "secret_env": ""}}
-    result = notify._attempt(repo, row, channels, _notify_config(), lambda: 1000.0,
-                             egress=notify._agent_egress(_host(owners.user_paths)))
-    assert result == "settled" and sent == [] and resolved == []
-    assert settled[0]["status"] == "FAILED" and settled[0]["provider_evidence"]["error_code"] == "NETWORK_DISABLED"
 
 
-def test_notify_open_networks_keep_their_policy(owners):
-    # 缺省 open（用户决策 2）不收窄：通知走原网络闸（metadata、Gateway 端口与私网仍由原闸拒绝），与管理员同口径。
-    assert notify._agent_egress(_host(owners.user_paths)) is None
-    _set_network(owners.user_paths, {"enabled": True, "egress": {"mode": "public_only"}})
-    egress = notify._agent_egress(_host(owners.user_paths))
-    assert isinstance(egress, NetworkEgressPolicy) and egress.mode == "public_only"
-    assert notify._agent_egress(_host(owners.admin_paths)) is None  # 管理员开放模式：原通知行为不变
 
 
 # ----------------------------------------------------------------- 脚本
@@ -187,15 +154,6 @@ def test_native_entry_without_run_params_carries_owner_network_switch(script_cas
     assert options["network_enabled"] is False and options["network_egress"] is None
 
 
-def test_v13_native_script_runner_receives_owner_network_switch(owners):
-    assert v13_w7_scripts._owner_script_network(_host(owners.admin_paths)) == {
-        "network_enabled": True, "network_egress": None}
-    host = _host(owners.user_paths)
-    opened = v13_w7_scripts._owner_script_network(host)
-    assert opened["network_enabled"] is True and opened["network_egress"]["mode"] == "open"
-    for network in _CLOSED_NETWORKS:
-        _set_network(owners.user_paths, network)
-        assert v13_w7_scripts._owner_script_network(host) == {"network_enabled": False, "network_egress": None}
 
 
 # ----------------------------------------------------------------- 插件

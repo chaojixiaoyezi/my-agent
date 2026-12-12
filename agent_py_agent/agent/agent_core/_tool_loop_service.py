@@ -3886,17 +3886,6 @@ def _inspect_unknown_original_operation(agent, record):
             'operation_id': saved.operation_id, 'run_id': saved.run_id, 'task_id': saved.task_id,
             'attempt_id': saved.attempt_id, 'canonical_status': saved.status,
             'tool_effect_outcome': 'unknown', 'replay_permitted': False}
-        from ..gateway_parts.business_api import inspect_registered_business_receipt
-        try:
-            business = inspect_registered_business_receipt(runtime, call.arguments)
-            if business is not None:
-                facts['business_receipt'] = business
-                facts['business_query'] = {'action': 'operations.get',
-                    'params': {'operation_id': business['operation_id']}}
-        except Exception as error:  # noqa: BLE001 查账不能推翻已发生的unknown或让缺源变成功。
-            facts['business_query_unavailable'] = {'error_type': type(error).__name__,
-                'code': str(getattr(error, 'code', '') or ''),
-                'next_action': '核对当前读取权限及原来源记录；原工具仍未知，禁止重新发起原写。'}
         return facts
     except Exception as error:  # noqa: BLE001 仅返回脱敏类型，不泄露原参数、路径或异常正文。
         return {'lookup': 'unavailable', 'error_type': type(error).__name__,
@@ -3969,7 +3958,6 @@ def _mark_unknown_outcome_halt(agent, record: ToolCallRecordParams) -> None:
         "(TOOL_OPERATION_OUTCOME_UNKNOWN)，系统无法确认操作是否生效。"
         "按错误合同该结果不可重试、需人工核对。本轮停止发起任何新的工具调用，"
         "按未完成状态如实汇报：给出宿主已经只读查询的原operation_id与事实；"
-        "若business_receipt已确认completed/pending及target_refs，分别说明业务已接受/仍待决，"
         "但不能把它升级为原工具unknown已结算。没有确证的部分仍未知。"
         "不要继续尝试、重做或调用其它工具验证。"
     )

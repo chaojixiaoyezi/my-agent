@@ -11,6 +11,12 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
+from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
+    business_wire as business_wire,
+)
+from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
+    completed,
+)
 
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.conversation import (
@@ -18,7 +24,6 @@ from agent_py_agent.agent.conversation import (
     BackgroundMainAgentScheduler,
 )
 from agent_py_agent.agent.conversation import store_wake_publication as publication
-from agent_py_agent.agent.conversation.background_team_lifecycle import background_identity
 from agent_py_agent.agent.conversation.im_delegation import prepare_delegated_execution
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.session_task_report import (
@@ -34,12 +39,6 @@ from agent_py_agent.tests.test_v14_w5_background_wakes import (
     finish_retirement,
     runtime_case,
     task_wakes,
-)
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    business_wire as business_wire,
-)
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    completed,
 )
 
 THREAD = "thread-r1"
@@ -230,57 +229,8 @@ def _tool_dispatch(host, view, goal, *, expect_refused=False):
     return json.loads(outcome.output)["task_id"]
 
 
-# 场景4：派活后暂停，原唤醒结案后恢复，恰好为已受理任务补发一条唤醒。
-def test_resume_after_tool_dispatch_to_suspended_identity_wakes_once(business_wire):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：暂停前派活")
-    [original] = task_wakes(store, task_id)
-    suspended = completed(client, "background_agents.suspend", {"agent_id": thread_id}, expected_revision=view["revision"])
-    store.wakes.mark_handled(original.wake_signal_id)
-    assert task_wakes(store, task_id) == []
-    tasks = store.session_tasks.list_report(limit=0)
-    _tool_dispatch(host, view, "整理另一份文字结果：暂停后派活", expect_refused=True)
-    assert store.session_tasks.list_report(limit=0) == tasks
-    completed(client, "background_agents.resume", {"agent_id": thread_id}, expected_revision=suspended["agent"]["revision"])
-    generation = background_identity(store.threads.require(thread_id)).identity_revision
-    assert [wake.dedupe_key for wake in task_wakes(store, task_id)] == [f"session_task:{task_id}:{generation}"]
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(task_id).status == "done"
-    assert model.calls == model.peak == 1
 
 
-# 场景4（V14F-07）：旧库覆盖升级后，退休排空仅重新唤醒原已受理任务一次。
-def test_drain_on_legacy_upgraded_store_resumes_tool_task_and_retires(business_wire):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    earlier = assign(case, "r1-before-upgrade")
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(earlier).status == "done"
-    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：升级后排空")
-    [original] = task_wakes(store, task_id)
-    current = completed(client, "background_agents.get", {"agent_id": thread_id})["agent"]
-    suspended = completed(client, "background_agents.suspend", {"agent_id": thread_id}, expected_revision=current["revision"])
-    store.wakes.mark_handled(original.wake_signal_id)
-    assert task_wakes(store, task_id) == []
-    # 已处理的派活唤醒保留去重记录，正是W5把覆盖标成unknown的旧账。
-    assert next(store.storage.wake_dedupe_dir.glob("*.json"), None) is not None
-    store.storage.wake_task_index_path.unlink()
-    _w5_unknown_index(store.storage)
-    assert store.wakes.task_responsibility_report(thread_id, task_id)[1] is not None, "precondition: unknown coverage"
-    ConversationStore(store.storage.root)
-    assert store.wakes.task_responsibility_report(thread_id, task_id) == ([], None), "writable open must upgrade coverage"
-    retired = completed(client, "background_agents.retire", {"agent_id": thread_id, "disposition": "drain"},
-        expected_revision=suspended["agent"]["revision"])
-    assert retired["agent"]["identity_state"] == "retiring"
-    generation = background_identity(store.threads.require(thread_id)).identity_revision
-    assert [wake.dedupe_key for wake in task_wakes(store, task_id)] == [f"session_task:{task_id}:{generation}"]
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(task_id).status == "done"
-    finish_retirement(case)
-    assert model.calls == 2 and model.peak == 1
 
 
 # 场景5：只读报告遇到在途定位写（持SQLite写锁）时等待写完返回行，而不是立即报错。

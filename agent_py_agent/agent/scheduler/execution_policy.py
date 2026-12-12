@@ -74,10 +74,6 @@ def capture_business_context(agent):
 
 def scheduled_business_context(agent, run):
     """恢复原job/run冻结事实并复核当前权限，不能用后来的默认项目/安装版本替换。"""
-    from ..conversation.business_context import revalidate_business_context
-    from ..conversation.business_contracts import BusinessExecutionContext
-    from ..gateway_parts.business_api import local_business_context
-
     if run.get('owner') != agent.scheduler_repository.owner:
         raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_OWNER_MISMATCH', '原定时运行不属于当前owner；尚未执行，请核对原计划。')
     value = normalize_business_context(run.get('business_context'), agent.home_paths.owner_id)
@@ -86,17 +82,8 @@ def scheduled_business_context(agent, run):
         raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_CONFLICT', '计划与运行的冻结范围不一致；尚未执行，请核对原计划，禁止改用当前空间重试。')
     if value is None:
         return None
-    context = BusinessExecutionContext.from_dict(value)
-    authority, services = local_business_context(agent)
-    from ..conversation.business_access import BusinessError
-
-    try:
-        revalidate_business_context(actor=services.actor(authority), context=context)
-    except BusinessError as error:
-        raise ScheduledBusinessContextError(error.code,
-            '原计划业务范围当前不可用；本次模型和工具尚未执行，请核对原空间启用状态、项目资料与当前owner权限；'
-            '不要替换为当前空间或新版本重试。') from error
-    return context
+    raise ScheduledBusinessContextError('SCHEDULER_SPACE_RETIRED',
+        '原监控绑定的业务空间已移除，本轮尚未执行。请在原会话查看监控并确认是否用普通会话的权限重新安排。')
 
 
 def verified_scheduled_business_metadata(agent, params, owner_id):

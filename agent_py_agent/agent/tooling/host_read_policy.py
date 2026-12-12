@@ -1,5 +1,5 @@
 """宿主只读准备复用原工具ActionPolicy装配；不执行handler、不批准后续副作用。"""
-from ..conversation.business_context import business_execution_policy_scope
+from ..conversation.retired_business import business_execution_policy_scope
 from ..path_access_policy import effective_owner_scope_root
 from .action_policy import ActionPolicy, ActionPolicyRequest
 from .registry import _execution_workspace_roots

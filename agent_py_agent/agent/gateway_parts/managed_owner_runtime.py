@@ -31,20 +31,18 @@ from ..settings.netns_egress_config import NETNS_DEPLOYMENT_KEYS
 # 提示文件与模型投影一律不复制；模型由受管用户自己的选择（或管理员显式共享的初始模型）逐片解析。
 # MCP 不在白名单内整体复制，只经 _managed_shared_mcp_servers 投影显式共享的条目。
 _HOST_OPERATIONAL_FIELDS = (
-    "business_spaces_enabled", "timezone", "week_start", "stream_enabled", "request_timeout",
+    "timezone", "week_start", "stream_enabled", "request_timeout",
     "provider_max_concurrent_requests", "max_tool_rounds", "max_parallel_tool_calls",
     "max_parallel_tool_calls_per_owner", "tool_http_timeout", "tool_shell_timeout", "tool_shell_output_max_chars",
     "tool_read_max_chars", "tool_output_preview_chars", "tool_output_externalize_min_chars",
     "input_media_max_bytes", "input_media_max_files", "input_image_max_pixels", "gateway_request_timeout",
     "gateway_processing_timeout_seconds", "gateway_request_max_attempts", "background_claim_ttl_seconds",
     "background_owner_workers", "gateway_global_inflight_limit",
-    "max_background_agents", "max_background_agents_per_user",
     "owner_agent_pool_max_agents", "owner_agent_idle_seconds", "background_threads_per_owner",
     "owner_maintenance_scan_interval_seconds", "memory_curator_enabled", "log_level",
     *sorted(NETNS_DEPLOYMENT_KEYS),
 )
 # 可热调整且不参与执行代次的宿主标量，不能借此复制宿主的配置路径。
-_BACKGROUND_IDLE_POLICY = "background_agent_idle_retire_hours"
 _OWNER_FIELDS = ("my_agent_home", "my_agent_owner_provider", "my_agent_owner_kind", "my_agent_owner_id")
 _MISSING = object()
 _ACCESSOR_LOCK = threading.Lock()
@@ -89,7 +87,7 @@ def managed_owner_config(home_root, owner, host_options):
     from ..settings.config import AgentConfig
 
     values = {}
-    for name in (*_HOST_OPERATIONAL_FIELDS, _BACKGROUND_IDLE_POLICY):
+    for name in _HOST_OPERATIONAL_FIELDS:
         value = host_options.get(name, _MISSING) if isinstance(host_options, Mapping) else getattr(host_options, name, _MISSING)
         if value is not _MISSING:
             values[name] = copy.deepcopy(value)
@@ -202,34 +200,9 @@ class ManagedOwnerPool:
             yield None
             return
         try:
-            if not resident_only:
-                self._refresh_background_idle_policy(agent)
             yield agent
         finally:
             self._release(agent, touch=touch)
-
-    def _refresh_background_idle_policy(self, agent) -> None:
-        from ..settings.config import AgentConfig
-        from ..settings.live_switches import (
-            BackgroundAgentIdlePolicyUnavailable,
-            read_live_background_agent_idle_retire_hours,
-        )
-        from ..settings.model_scope import deployment_model_config
-
-        if isinstance(self._host_options, AgentConfig):
-            scoped = deployment_model_config(agent)
-            try:
-                hours = read_live_background_agent_idle_retire_hours(self._host_options)
-            except (OSError, BackgroundAgentIdlePolicyUnavailable) as error:
-                failure = type(error).__name__
-                previous = getattr(scoped, "_background_agent_idle_policy_failure", "")
-                scoped._background_agent_idle_policy_failure = failure
-                scoped.background_agent_idle_retire_hours = 0
-                if previous != failure:
-                    _LOG.warning("BACKGROUND_AGENT_IDLE_POLICY_UNAVAILABLE error_type=%s", failure)
-            else:
-                scoped.background_agent_idle_retire_hours = hours
-                scoped._background_agent_idle_policy_failure = ""
 
     # LLM: 兼容原池查询口；返回前已归还本次租用，执行方必须另经acquire_pinned或pin。
     # 函数用途: 取得受管Agent并保持缓存，不持有租用。

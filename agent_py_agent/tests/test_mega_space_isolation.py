@@ -31,15 +31,6 @@ def register(world, sid, *, ref='v1', project=None):
     return world.call('assets.register', params, key='register-' + ref)['asset_id']
 
 
-def test_two_real_owner_roots_are_separate_and_actor_cannot_switch_service(tmp_path):
-    a, b = World(tmp_path / 'a', 'owner-a'), World(tmp_path / 'b', 'owner-b')
-    sa, sb = a.create()['space_id'], b.create()['space_id']
-    assert sa != sb
-    assert a.call('spaces.list')['items'][0]['space_id'] == sa
-    assert b.call('spaces.list')['items'][0]['space_id'] == sb
-    assert_code('SPACE_NOT_FOUND', lambda: a.service.get(sb, actor=a.actor))
-    assert_code('SPACE_SCOPE_MISMATCH', lambda: b.service.get(sb, actor=a.actor))
-    assert a.service.state_path != b.service.state_path
 
 
 def test_same_owner_wrong_space_asset_and_controller_are_rejected(tmp_path):
@@ -127,31 +118,8 @@ def test_unlink_is_blocked_by_original_active_work_and_does_not_delete_version(t
     assert world.call('assets.unlink', {'space_id': sid, 'asset_id': aid}, revision=0, key='unlink') == result
 
 
-def test_actor_type_and_projection_tags_cannot_grant_authority(tmp_path):
-    world = World(tmp_path / 'owner')
-    sid = world.create()['space_id']
-    forged = {'owner_id': world.owner, 'subject_id': world.actor.subject_id, 'role': 'human', 'allowed_actions': ['*']}
-    assert_code('ACTOR_REQUIRED', lambda: world.service.get(sid, actor=forged))
-    world.denied_spaces.add(sid)
-    assert_code('BUSINESS_ACCESS_DENIED', lambda: world.service.get(sid, actor=world.actor))
-    assert world.call('spaces.list')['items'] == []
-    wrong = replace(world.actor, owner_id='owner-b')
-    assert_code('SPACE_SCOPE_MISMATCH', lambda: world.service.get(sid, actor=wrong))
 
 
-def test_cursor_cannot_cross_owner_subject_filter_or_be_forged(tmp_path):
-    a, b = World(tmp_path / 'a', 'owner-a'), World(tmp_path / 'b', 'owner-b')
-    for i in range(2):
-        a.create(str(i), key=str(i))
-        b.create(str(i), key=str(i))
-    first = a.call('spaces.list', {'limit': 1})
-    assert_code('CURSOR_EXPIRED', lambda: b.call('spaces.list', {'limit': 1, 'cursor': first['next_cursor']}))
-    actor = replace(a.actor, subject_id='another-subject')
-    assert_code('CURSOR_EXPIRED', lambda: a.service.list({'limit': 1, 'cursor': first['next_cursor']}, actor=actor))
-    decoded = json.loads(base64.urlsafe_b64decode(first['next_cursor']))
-    decoded['position'] = 0
-    forged = base64.urlsafe_b64encode(json.dumps(decoded).encode()).decode()
-    assert_code('CURSOR_EXPIRED', lambda: a.call('spaces.list', {'limit': 1, 'cursor': forged}))
 
 
 def test_private_birth_modes_and_nofollow_descriptor_boundary(tmp_path, monkeypatch, record_testsuite_property):
@@ -213,13 +181,6 @@ def test_corrupt_catalog_is_not_replaced_with_empty_success(tmp_path):
     assert world.service.state_path.read_bytes() == b'{broken'
 
 
-def test_structurally_corrupt_row_is_a_safe_store_failure(tmp_path):
-    world = World(tmp_path / 'owner')
-    sid = world.create()['space_id']
-    state = json.loads(world.service.state_path.read_bytes())
-    state['spaces'][sid].pop('name')
-    world.service.state_path.write_text(json.dumps(state))
-    assert_code('STORE_UNAVAILABLE', lambda: world.call('spaces.list'))
 
 
 def test_real_100mb_quota_rejects_growth_without_partial_business_commit(tmp_path):
@@ -234,77 +195,10 @@ def test_real_100mb_quota_rejects_growth_without_partial_business_commit(tmp_pat
     assert before == world.service.state_path.read_bytes()
 
 
-def test_real_atomic_writer_failure_before_and_after_commit_replays_once(tmp_path, monkeypatch):
-    world = World(tmp_path / 'owner')
-    spaces = module('business_spaces')
-    real = spaces.write_bytes_atomic_beneath
-    calls = []
-    def after(root, parts, data):
-        real(root, parts, data)
-        calls.append(True)
-        raise OSError('simulated directory fsync failure after rename')
-    with monkeypatch.context() as patch:
-        patch.setattr(spaces, 'write_bytes_atomic_beneath', after)
-        with pytest.raises(OSError):
-            world.create()
-    result = world.create()
-    assert len(calls) == 1 and result['space_id'] == world.call('spaces.list')['items'][0]['space_id']
-    committed = world.service.state_path.read_bytes()
-    def before(*args, **kwargs):
-        raise OSError('simulated pre-replace IO failure')
-    with monkeypatch.context() as patch:
-        patch.setattr(spaces, 'write_bytes_atomic_beneath', before)
-        with pytest.raises(OSError):
-            world.create('not-committed', key='before')
-    assert committed == world.service.state_path.read_bytes()
 
 
-def test_live_authority_is_rechecked_after_real_quota_reservation(tmp_path, monkeypatch):
-    world = World(tmp_path / 'owner')
-    (world.root / 'quota.json').write_text(json.dumps({'max_disk_mb': 100}))
-    sid = world.create()['space_id']
-    before = world.service.state_path.read_bytes()
-    spaces = module('business_spaces')
-    real = spaces.owner_quota_enforcer_from_policy
-    class Gate:
-        @contextmanager
-        def admission(self):
-            with real(world.root).admission() as admission:
-                def check(changes):
-                    result = admission.check(changes)
-                    world.denied.add('spaces.update')
-                    return result
-                yield SimpleNamespace(check=check)
-    monkeypatch.setattr(spaces, 'owner_quota_enforcer_from_policy', lambda root: Gate())
-    assert_code('BUSINESS_ACCESS_DENIED', lambda: world.service.update(sid, {'name': 'revoked'}, actor=world.actor,
-        expected_revision=0, idempotency_key='revoked'))
-    assert before == world.service.state_path.read_bytes()
 
 
-def test_content_gate_revoked_during_real_quota_reservation_does_not_adopt(tmp_path, monkeypatch):
-    world = World(tmp_path / 'owner')
-    (world.root / 'quota.json').write_text(json.dumps({'max_disk_mb': 100}))
-    sid = world.create()['space_id']
-    aid = register(world, sid)
-    permission = {'allowed': True}
-    world.actor = replace(world.actor, content_authorizer=lambda facts: permission['allowed'])
-    before = world.service.state_path.read_bytes()
-    spaces = module('business_spaces')
-    real = spaces.owner_quota_enforcer_from_policy
-    class Gate:
-        @contextmanager
-        def admission(self):
-            with real(world.root).admission() as admission:
-                def check(changes):
-                    result = admission.check(changes)
-                    permission['allowed'] = False
-                    return result
-                yield SimpleNamespace(check=check)
-    monkeypatch.setattr(spaces, 'owner_quota_enforcer_from_policy', lambda root: Gate())
-    assert_code('HUMAN_RESPONSE_REQUIRED', lambda: world.call('assets.versions.accept',
-        {'space_id': sid, 'asset_id': aid, 'version_ref': 'v1'}, revision=0, key='adopt-revoked'))
-    assert before == world.service.state_path.read_bytes()
-    assert world.call('assets.get', {'space_id': sid, 'asset_id': aid})['accepted_version'] is None
 
 
 def test_space_detail_cannot_silently_truncate_reverse_bindings(tmp_path):

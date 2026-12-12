@@ -80,15 +80,6 @@ def test_model_attributes_cannot_supply_or_override_context(frozen_job):
         capture_business_context(agent)
 
 
-def test_space_revocation_blocks_original_snapshot(frozen_job):
-    agent, context, _, _, run = frozen_job
-    from agent_py_agent.agent.gateway_parts.business_api import local_business_context
-    _, services = local_business_context(agent)
-    state = services.spaces._read()
-    state['spaces'][context.space_id]['state'] = 'archived'
-    with patch.object(services.spaces, '_read', return_value=state):
-        with pytest.raises(ValueError, match='SPACE_ARCHIVED'):
-            scheduled_business_context(agent, run)
 
 
 def test_legacy_no_context_job_does_not_inherit_latest(frozen_job):

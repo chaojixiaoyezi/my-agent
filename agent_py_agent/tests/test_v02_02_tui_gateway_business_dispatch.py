@@ -126,7 +126,7 @@ def gateway(tmp_path, monkeypatch):
         AgentConfig(
             model_backend="echo",
             enable_tools=False,
-            business_spaces_enabled=True,
+
             memory_path="memory.jsonl",
         ),
         tmp_path / "workspace",
@@ -257,59 +257,8 @@ def _block_non_business_paths(monkeypatch, output: list[str]) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("raw", "action"),
-    [
-        ("/space list", "spaces.list"),
-        ("/space use space-1", "sessions.space.set"),
-        ("/team list", "background_agents.list"),
-    ],
-)
-@pytest.mark.parametrize("running", [False, True])
-def test_enter_dispatches_space_and_team_as_business(
-    gateway, business_only_wire, tmp_path, monkeypatch, raw: str, action: str, running: bool
-) -> None:
-    event, params, _runtime, input_area, output, reconciler = _seam_setup(
-        gateway, running=running, tmp_path=tmp_path
-    )
-    _block_non_business_paths(monkeypatch, output)
-    input_area.text = raw
-
-    tui_keybindings._submit_input_area(event, params)
-
-    actions = (["sessions.space.get", action] if raw.startswith("/space use ") else [action])
-    assert [item["path"] for item in business_only_wire] == ["/client/business"] * len(actions)
-    assert [item["body"]["action"] for item in business_only_wire] == actions
-    assert reconciler.rows == []
-    assert output, "业务命令必须打印回执"
-    assert IDLE_STOP_TEXT not in "\n".join(output)
-    assert params.stop_event.is_set() is False
-    assert params.pending_jobs_ref == [0]
-    assert params.is_running_ref == [running]
-    assert input_area.text == ""
 
 
-def test_enter_replays_the_pty_probe_sequence(
-    gateway, business_only_wire, tmp_path, monkeypatch
-) -> None:
-    event, params, _runtime, input_area, output, reconciler = _seam_setup(
-        gateway, running=False, tmp_path=tmp_path
-    )
-    _block_non_business_paths(monkeypatch, output)
-
-    for raw in ("/space list", "/space use space-1", "/team list"):
-        input_area.text = raw
-        tui_keybindings._submit_input_area(event, params)
-
-    assert [item["body"]["action"] for item in business_only_wire] == [
-        "spaces.list",
-        "sessions.space.get",
-        "sessions.space.set",
-        "background_agents.list",
-    ]
-    assert all(item["path"] == "/client/business" for item in business_only_wire)
-    assert reconciler.rows == []
-    assert IDLE_STOP_TEXT not in "\n".join(output)
 
 
 # ---------------------------------------------------------------------------
@@ -323,40 +272,3 @@ def _receipt_from(output: list[str]) -> dict:
         if text.startswith("{"):
             return json.loads(text)
     raise AssertionError(f"没有 JSON 回执：{output!r}")
-
-
-def test_real_loopback_space_list_roundtrip(gateway, business_only_wire, tmp_path, monkeypatch) -> None:
-    from agent_py_agent.cli.space_commands import (
-        BusinessCommandSession,
-        business_client_for_agent,
-        consume_business_command,
-    )
-
-    client = _thin_client(gateway)
-    created = consume_business_command(
-        "/space create 验收空间", session=BusinessCommandSession(business_client_for_agent(client))
-    )
-    assert created["ok"] is True, created
-    assert created["state"] == "completed"
-    space_id = created["data"]["space_id"]
-    business_only_wire.clear()
-
-    event, params, _runtime, input_area, output, reconciler = _seam_setup(
-        gateway, running=False, tmp_path=tmp_path
-    )
-    _block_non_business_paths(monkeypatch, output)
-    params.agent = client
-    input_area.text = "/space list"
-
-    tui_keybindings._submit_input_area(event, params)
-
-    assert [item["body"]["action"] for item in business_only_wire] == ["spaces.list"]
-    assert [item["path"] for item in business_only_wire] == ["/client/business"]
-    assert reconciler.rows == []
-    assert IDLE_STOP_TEXT not in "\n".join(output)
-    receipt = _receipt_from(output)
-    assert receipt["ok"] is True, receipt
-    assert receipt["state"] == "completed", receipt
-    assert any(
-        item.get("space_id") == space_id for item in receipt["data"].get("items", [])
-    ), receipt

@@ -490,12 +490,12 @@ def test_managed_owner_deployment_quota_overrides_are_preserved(tmp_path):
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
     owner = OwnerIdentity("local", "user", "member")
-    host = AgentConfig(max_background_agents=9, max_background_agents_per_user=0)
+    host = AgentConfig()
     runtime = managed_owner_config(tmp_path, owner, host)
     assert (runtime.max_background_agents, runtime.max_background_agents_per_user) == (9, 0)
     assert runtime.my_agent_owner_id == "member"
     assert not runtime.config_path
-    changed = managed_owner_config(tmp_path, owner, replace(host, background_agent_idle_retire_hours=0))
+    changed = managed_owner_config(tmp_path, owner, replace(host, ))
     assert managed_config_digest(runtime) == managed_config_digest(changed)
 
 
@@ -526,111 +526,4 @@ def test_managed_owner_idle_policy_refreshes_at_lease_without_changing_generatio
         assert refreshed._managed_owner_generation.key == generation
         assert refreshed.config.background_agent_idle_retire_hours == 0
         assert not refreshed.config.config_path
-    assert pool.gauges()["pinned"] == 0
-
-
-def test_background_idle_live_policy_rejects_missing_and_malformed_yaml_then_recovers(tmp_path):
-    from agent_py_agent.agent.settings.live_switches import (
-        read_live_background_agent_idle_retire_hours,
-    )
-
-    path = tmp_path / "idle-policy.yaml"
-    key = "background_agent_idle_retire_hours"
-    path.write_text(f"{key}: 0\n", encoding="utf-8")
-    running = load_config(path)
-    assert read_live_background_agent_idle_retire_hours(running) == 0
-
-    path.write_text(f"{key}: [\n", encoding="utf-8")
-    assert any(fact.severity == "error" for fact in load_config(path).config_parse_diagnostics)
-    with pytest.raises(ValueError, match="idle retirement configuration has parse errors"):
-        read_live_background_agent_idle_retire_hours(running)
-    assert running.background_agent_idle_retire_hours == 0
-
-    path.unlink()
-    with pytest.raises(FileNotFoundError):
-        read_live_background_agent_idle_retire_hours(running)
-
-    path.write_text(f"{key}: 12\n", encoding="utf-8")
-    assert read_live_background_agent_idle_retire_hours(running) == 12
-    assert running.background_agent_idle_retire_hours == 0
-
-
-def test_managed_lease_survives_unavailable_idle_policy_without_releasing_quota(tmp_path, caplog, monkeypatch):
-    from agent_py_agent.agent.conversation.background_agent_quota import BackgroundAgentQuota
-    from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
-    from agent_py_agent.agent.conversation.background_idle_maintenance import (
-        maintain_background_idle_page,
-    )
-    from agent_py_agent.agent.conversation.background_team_lifecycle import (
-        BACKGROUND_IDENTITY_KEY,
-        background_identity,
-    )
-    from agent_py_agent.agent.conversation.business_contracts import BackgroundAgentIdentity
-    from agent_py_agent.agent.conversation.models import ConversationThread
-    from agent_py_agent.agent.conversation.store_threads import create_thread_atomic
-    from agent_py_agent.agent.gateway_parts.managed_owner_runtime import ManagedOwnerPool
-    from agent_py_agent.agent.settings import live_switches
-    from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
-    from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-
-    root = tmp_path / "host"
-    LocalUserLifecycle(LocalUserStore(root)).create("alice", idempotency_key="idle_config_repair_alice")
-    path = tmp_path / "host.yaml"
-    key = "background_agent_idle_retire_hours"
-    path.write_text(f"{key}: 3\n", encoding="utf-8")
-    host = load_config(path)
-    pool = ManagedOwnerPool(root, host_options=host, max_agents=1)
-    owner = OwnerIdentity.local_user("alice")
-    with pool.acquire_pinned(owner) as agent:
-        generation = agent._managed_owner_generation.key
-        assert agent.config.background_agent_idle_retire_hours == 3
-        identity = BackgroundAgentIdentity("thread-bg-lease-old", None, None, None, "available", "reuse", 1)
-        thread = create_thread_atomic(agent.conversation_store.threads, ConversationThread(
-            identity.agent_id, "old", owner_id=agent.home_paths.owner_id,
-            owner_home=str(agent.home_paths.owner_home_dir), created_at=100, updated_at=100,
-            metadata={BACKGROUND_IDENTITY_KEY: identity.to_dict()},
-        ))
-        quota = BackgroundAgentQuota(BackgroundAgentService(agent))
-        quota.track(thread.thread_id)
-        quota_before = quota.snapshot()
-        assert quota_before["used"] == 1
-        quota_bytes = quota.path.read_bytes()
-
-    path.write_text(f"{key}: [unterminated\n", encoding="utf-8")
-    with pytest.raises(live_switches.BackgroundAgentIdlePolicyUnavailable):
-        live_switches.read_live_background_agent_idle_retire_hours(host)
-
-    def check_unavailable():
-        with pool.acquire_pinned(owner) as leased:
-            assert leased is agent and leased._managed_owner_generation.key == generation
-            assert leased.config.background_agent_idle_retire_hours == 0
-            result = maintain_background_idle_page(leased.home_paths, leased.config, {}, now=900_000)
-            assert result["unavailable"] == 1
-            assert result["unavailable_reason"] == "BackgroundAgentIdlePolicyUnavailable"
-            assert background_identity(leased.conversation_store.threads.require(thread.thread_id)).identity_state == "available"
-            assert quota.path.read_bytes() == quota_bytes
-        assert pool.gauges()["pinned"] == 0
-
-    check_unavailable()
-    check_unavailable()
-    assert caplog.text.count("BACKGROUND_AGENT_IDLE_POLICY_UNAVAILABLE") == 1
-
-    path.unlink()
-    with pytest.raises(FileNotFoundError):
-        live_switches.read_live_background_agent_idle_retire_hours(host)
-    check_unavailable()
-    assert "error_type=FileNotFoundError" in caplog.text
-
-    path.write_text(f"{key}: 17\n", encoding="utf-8")
-    with pool.acquire_pinned(owner) as refreshed:
-        assert refreshed is agent and refreshed._managed_owner_generation.key == generation
-        assert live_switches.read_live_background_agent_idle_retire_hours(refreshed.config) == 17
-    assert quota.snapshot() == quota_before
-
-    def unrelated_failure(_config):
-        raise ValueError("unrelated managed validation")
-    monkeypatch.setattr(live_switches, "read_live_background_agent_idle_retire_hours", unrelated_failure)
-    with pytest.raises(ValueError, match="unrelated managed validation"), pool.acquire_pinned(owner):
-        pytest.fail("lease must still refuse unrelated failures")
     assert pool.gauges()["pinned"] == 0

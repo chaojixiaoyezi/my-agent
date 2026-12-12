@@ -139,7 +139,7 @@ def test_list_tools_live_cards_preserve_full_archive_and_authority(tmp_path, bus
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
 
-    registry = SimpleAgent(AgentConfig(enable_tools=True, business_spaces_enabled=business_enabled,
+    registry = SimpleAgent(AgentConfig(enable_tools=True,
         memory_path=str(tmp_path / "m.jsonl")), str(tmp_path)).tools
     snapshot = registry.runtime_snapshot()
     result = registry.tools["tool_search"]._execute_snapshot({"action": "catalog"}, snapshot)

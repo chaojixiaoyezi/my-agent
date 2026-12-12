@@ -7,6 +7,11 @@ import threading
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from agent_py_agent.cli.chat_parts.tui_background_agents import (
+    TuiBackgroundAgents,
+    submit_business_input,
+)
+from agent_py_agent.cli.space_commands import PreparedBusinessCall
 
 from agent_py_agent.agent.conversation.control_commands import (
     ConversationControlCommand,
@@ -14,17 +19,12 @@ from agent_py_agent.agent.conversation.control_commands import (
 )
 from agent_py_agent.cli.chat_parts import control_runtime as control
 from agent_py_agent.cli.chat_parts import tui_agent_navigation as navigation
-from agent_py_agent.cli.chat_parts.tui_background_agents import (
-    TuiBackgroundAgents,
-    submit_business_input,
-)
 from agent_py_agent.cli.chat_parts.tui_block_renderer import (
     TuiRenderContext,
     _render_footer,
     tui_render_context_key,
 )
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
-from agent_py_agent.cli.space_commands import PreparedBusinessCall
 
 
 # LLM: fixture 只模拟已约定的领域消费口，不替换 BusinessClient 的 schema 或真实生产模块。
@@ -114,35 +114,6 @@ def make_navigation(monkeypatch):
     return client, projection, nav
 
 
-# LLM: 根必须同时含空间和无归属，不得把空间内 Agent 平铺在根伪造层级。
-# 函数用途: 核对混合根、精确会话、空空间、逐级返回及选择保留。
-def test_mixed_root_space_and_unassigned_navigation_preserves_exact_target(monkeypatch):
-    client, projection, nav = make_navigation(monkeypatch)
-    assert [a for a, _ in client.calls] == ['background_agents.list']
-    assert nav.move_selection(1) and nav.enter_selected()
-    assert nav._selection_ids_locked('business:agents') == [
-        'business:space:sp_A', 'business:space:sp_empty', 'business:ag_free', 'business:ag_other']
-    assert client.calls[-1][1]['space_id'] is None
-    assert nav.move_selection(1) and nav.enter_selected()
-    assert nav.snapshot().business_space_id == 'sp_A'
-    assert nav._selection_ids_locked('business:space:sp_A') == ['business:ag_in']
-    assert client.calls[-1][1]['space_id'] == 'sp_A'
-    assert nav.move_selection(1) and nav.enter_selected()
-    assert nav.snapshot().active_thread_id == 'thread-in'
-    assert nav.snapshot().active_agent_id == 'ag_in'
-    assert nav.snapshot().active_run_id == ''
-    assert [params for action, params in client.calls if action == 'messages.list'][-1]['target'] == {'kind': 'background_main', 'id': 'ag_in'}
-    assert nav.back() and nav.snapshot().selected_run_id == 'business:ag_in'
-    assert nav.back() and nav.snapshot().selected_run_id == 'business:space:sp_A'
-    assert nav.move_selection(1) and nav.enter_selected()
-    assert nav.snapshot().business_space_id == 'sp_empty'
-    assert not nav.move_selection(1)
-    assert '没有可显示的条目' in '\n'.join(projection.lines(space_id='sp_empty'))
-    assert nav.back() and nav.move_selection(1) and nav.enter_selected()
-    assert nav.snapshot().active_thread_id == 'thread-free'
-    assert nav.back() and nav.snapshot().selected_run_id == 'business:ag_free'
-    assert nav.back() and nav.snapshot().selected_run_id == 'business:agents'
-    assert not any(a.endswith(('cancel', 'suspend', 'retire')) for a, _ in client.calls)
 
 
 # LLM: 没有空间时不可增加默认空间或一层无意义分组。

@@ -45,7 +45,11 @@ def test_upgrade_archives_an_orphaned_assignment_and_keeps_original_session(tmp_
     assert result["state"] == "complete"
     assert result["session_selection"] == "default"
     assert store.threads.require(thread.thread_id) == saved
-    assert store.session_tasks.require(task.task_id) == task
+    closed = store.session_tasks.require(task.task_id)
+    assert closed.status == "failed"
+    assert closed.failure_code == "BUSINESS_RETIREMENT_EFFECT_UNKNOWN"
+    assert closed.metadata["effect_outcome"] == "unknown"
+    assert closed.task_run_id == task.task_run_id and closed.dedupe_key == task.dedupe_key
     records = [json.loads(path.read_bytes())["record"] for path in archive.glob("records/*/*.json")]
     assignment = next(row for row in records if row.get("task_id") == task.task_id)
     assert assignment["disposition"] == "orphaned"

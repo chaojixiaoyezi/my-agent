@@ -359,16 +359,6 @@ def test_child_loading_intersects_explicit_child_tools(tmp_path, monkeypatch):
         registry.close_mcp_clients()
 
 
-def test_playbook_does_not_treat_pack_as_vendor_mcp(tmp_path, monkeypatch):
-    from agent_py_agent.agent.business_spaces.v13_w7_playbooks import _mcp_rows
-    registry, _, _, _ = _view(tmp_path, monkeypatch)
-    try:
-        call = SimpleNamespace(owner_id=registry.operation_owner_id,
-                               context=SimpleNamespace(host=SimpleNamespace(tools=registry)))
-        rows, partial = _mcp_rows(call)
-        assert rows == [] and partial is False
-    finally:
-        registry.close_mcp_clients()
 
 
 def test_refresh_keeps_current_candidates_when_other_plugin_contributes_tools(tmp_path, monkeypatch):

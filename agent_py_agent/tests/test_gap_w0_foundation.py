@@ -13,7 +13,6 @@ import pytest
 
 from agent_py_agent.agent.capability.config import CapabilityConfig, load_capability_config
 from agent_py_agent.agent.contracts.error_taxonomy import error_contract
-from agent_py_agent.agent.gateway_parts import business_api_v13 as v13
 from agent_py_agent.agent.io.sqlite_schema import stamp_schema
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import parameter_changes as changes
@@ -37,36 +36,8 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path))
 
 
-def test_slice_modules_preregistered_and_missing_slices_skip(monkeypatch):
-    expected = tuple(_EXPECTED["slices"])
-    assert v13.V13_SLICE_MODULES[-len(expected):] == expected
-    assert v13.V13_SLICE_MODULES[-len(expected) - 2:-len(expected)] == (
-        "agent_py_agent.agent.gateway_parts.business_api_v13_sessions",
-        "agent_py_agent.agent.gateway_parts.business_api_v13_session_space",
-    )
-    actual_import = importlib.import_module
-    seen = []
-
-    def missing_slices(name):
-        if name in expected:
-            seen.append(name)
-            raise ModuleNotFoundError(name=name)
-        return actual_import(name)
-
-    monkeypatch.setattr(v13.importlib, "import_module", missing_slices)
-    loaded = v13._load_registry()
-    assert seen == list(expected)
-    assert loaded == v13._load_registry(v13.V13_SLICE_MODULES[:-len(expected)])
 
 
-def test_present_slice_inner_module_error_is_not_swallowed(monkeypatch):
-    def broken_slice(name):
-        raise ModuleNotFoundError(name="gap158_missing_inner_dependency")
-
-    monkeypatch.setattr(v13.importlib, "import_module", broken_slice)
-    with pytest.raises(ModuleNotFoundError) as error:
-        v13._load_registry([_EXPECTED["slices"][0]])
-    assert error.value.name == "gap158_missing_inner_dependency"
 
 
 @pytest.mark.parametrize("source,key,default", [
@@ -178,18 +149,6 @@ def test_runtime_db_ddl_idempotent(tmp_path, existing):
                    for sql in statements)
 
 
-def test_default_switches_and_retry_delays_preserve_old_behavior():
-    from agent_py_agent.agent.backends.gateway_helpers import _RETRYABLE_HTTP_DELAYS_SECONDS
-
-    config = AgentConfig()
-    for key, default in _EXPECTED["config"].items():
-        assert hasattr(config, key)
-        if type(default) is bool:
-            assert getattr(config, key) is False
-    assert tuple(config.model_retry_backoff_seconds) == _RETRYABLE_HTTP_DELAYS_SECONDS
-    assert CapabilityConfig().command_approval_filter_enabled is False
-    assert CapabilityConfig().target_scope_policy_enabled is False
-    assert "llm.gateway.test" in v13._load_registry()[0]
 
 
 @pytest.mark.parametrize("value", [[0, 1.5, 9], (0, 1.5, 9), "[0, 1.5, 9]", []])

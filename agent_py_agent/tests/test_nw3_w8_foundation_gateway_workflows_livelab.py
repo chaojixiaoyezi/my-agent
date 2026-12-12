@@ -13,7 +13,6 @@ from agent_py_agent.agent.contracts.tool_approval import (
     build_tool_approval_request,
 )
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import business_api_v13_readers as readers_mod
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import claimed_request_chunk_path, gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
@@ -105,114 +104,6 @@ def _seed_bg_process(
     store.write(record)
 
 
-def test_f06_native_approval_reader_enforces_inner_vs_outer_request_id_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home-f06"
-    ws = tmp_path / "ws-f06"
-    monkeypatch.setenv("MY_AGENT_HOME", str(home))
-    monkeypatch.setenv("HOME", str(tmp_path / "os-home-f06"))
-    config = AgentConfig(
-        model_backend="echo",
-        my_agent_home=str(home),
-        memory_path="memory.jsonl",
-        execution_mode="local_unmanaged",
-        enable_tools=True,
-        business_spaces_enabled=True,
-    )
-    agent = SimpleAgent(config, ws)
-    paths = gateway_paths(agent)
-    ensure_gateway_folders(paths)
-    store = agent.conversation_store
-
-    store.threads.get_or_create(
-        {
-            "channel": "chat",
-            "channel_conversation_id": "conv-f06",
-            "channel_user_id": "local-user",
-            "canonical_user_id": "local-user",
-            "owner_id": agent.home_paths.owner_id,
-            "owner_home": str(agent.home_paths.owner_home_dir),
-            "title": "f06-thread",
-        }
-    )
-
-    now = time.time()
-    req_outer_id = "req-outer-f06"
-    req_path = paths.processing / f"{req_outer_id}.json"
-    write_json_file_atomic(
-        req_path,
-        {
-            "id": req_outer_id,
-            "kind": "ask",
-            "status": "processing",
-            "turn_phase": "open",
-            "cancel_requested": False,
-            "lease_started_at": now - 5.0,
-            "user_id": "local-user",
-            "conversation": {
-                "channel": "chat",
-                "channel_conversation_id": "conv-f06",
-                "channel_user_id": "local-user",
-                "canonical_user_id": "local-user",
-            },
-            "host_request_owner.v1": {
-                "provider": "local",
-                "owner_kind": "main",
-                "owner_id": "main",
-            },
-        },
-    )
-
-    def _make_req(inner_req_id: str, perm_call_id: str) -> ToolApprovalRequest:
-        call = SimpleNamespace(
-            call_id=perm_call_id,
-            tool_name="run_command",
-            run_id=f"run-{inner_req_id}",
-            operation_id=f"op-{inner_req_id}",
-            idempotency_key=f"idem-{inner_req_id}-0001",
-            args_hash=f"hash-{inner_req_id}",
-            turn_id=f"turn-{inner_req_id}",
-        )
-        raw = build_tool_approval_request(
-            call,
-            request_id=inner_req_id,
-            round_number=1,
-            call_index=0,
-            description=f"action for {inner_req_id}",
-        )
-        return ToolApprovalRequest(
-            permission_id=raw.permission_id,
-            request_id=raw.request_id,
-            tool_name=raw.tool_name,
-            round=raw.round,
-            call_index=raw.call_index,
-            title=raw.title,
-            description=raw.description,
-            binding=raw.binding,
-            options=raw.options,
-            requested_at=now,
-            expires_at=now + 600.0,
-        )
-
-    mismatched_req = _make_req("req-other-hijack", "call-mismatch")
-    matching_req = _make_req(req_outer_id, "call-match")
-    chunk_path = claimed_request_chunk_path(req_path, req_outer_id)
-    events = [
-        {"kind": "permission_requested", "t": now, "permission": mismatched_req.to_dict()},
-        {"kind": "permission_requested", "t": now, "permission": matching_req.to_dict()},
-    ]
-    chunk_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
-
-    readers = readers_mod.native_approval_readers(agent, paths, agent.home_paths.owner_id, store)
-    page = readers["approvals"]({})
-    assert [row.value["approval_id"] for row in page.records] == [matching_req.permission_id]
-
-    detail_mismatch = readers["approvals.get"]({"approval_id": mismatched_req.permission_id})
-    assert len(detail_mismatch.records) == 0
-
-    detail_match = readers["approvals.get"]({"approval_id": matching_req.permission_id})
-    assert [row.value["approval"]["approval_id"] for row in detail_match.records] == [matching_req.permission_id]
 
 
 def test_f12_capability_auto_sweep_sanitizes_and_bounds_load_error_summary() -> None:

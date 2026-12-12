@@ -7,10 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common.json_io import append_private_jsonl_records_unlocked
-from agent_py_agent.agent.conversation.background_agent_quota import BackgroundAgentQuota
-from agent_py_agent.agent.conversation.background_idle_evidence import (
-    _child_evidence,
-)
 from agent_py_agent.agent.conversation.models import MessageLogEntry
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.conversation.store import ConversationStore
@@ -30,7 +26,6 @@ from agent_py_agent.agent.user_space.home_indexes import (
     task_ref_lookup_scope,
 )
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
-from agent_py_agent.tests.test_p0_background_agent_quota_tiers import _create, _service
 from agent_py_agent.tests.test_res_w14_scheduler_history_self_heal import (
     _create_job,
     _finish_due_run,
@@ -121,19 +116,6 @@ def test_published_session_task_pages_and_sent_lookup(owner, read_mode):
     assert stat.S_IMODE(directory.stat().st_mode) == read_mode
 
 
-def test_background_quota_observation(owner, read_mode):
-    directory = owner.home_dir / "conversations"
-    _legacy(directory)
-    service, actor, _ = _service(owner.root, owner.identity, AgentConfig(), channel=owner.identity.provider)
-    _create(service, actor, "live-background-agent")
-    _set_read_mode(directory, read_mode)
-
-    projection = service._read_quota_projection()
-    if read_mode == 0o755:
-        assert projection["coverage"] == "complete" and projection["used"] == 1
-    else:
-        assert projection["coverage"] == "unknown" and projection["used"] is None
-    assert stat.S_IMODE(BackgroundAgentQuota(service).path.parent.stat().st_mode) == read_mode
 
 
 def test_scheduler_terminal_proof(owner, read_mode):
@@ -158,31 +140,6 @@ def test_scheduler_terminal_proof(owner, read_mode):
     assert stat.S_IMODE(directory.stat().st_mode) == read_mode
 
 
-def test_runtime_idle_child_proof(owner, read_mode):
-    directory = owner.home_dir
-    _legacy(directory)
-    path = runtime_db_path(directory)
-    runtime = RuntimeRepository(path)
-    task = runtime.create_task(owner_id=owner.owner_id, thread_id="unrelated-thread")
-    run = runtime.create_task_run(task_id=task["task_id"])
-    runtime.create_agent_run(task_run_id=run["task_run_id"], run_id="live-unrelated-root")
-    thread = SimpleNamespace(owner_id=owner.owner_id, thread_id="candidate-thread")
-    host = SimpleNamespace(
-        home_paths=SimpleNamespace(owner_home_dir=directory),
-        idle_subagent_workspace=directory / "subagents",
-    )
-    # 先缓存已完成证明，再只改目录权限。缓存不得跳过对新权限的核验。
-    accepted = _child_evidence(host, thread)
-    assert any(source == path and stamp is not None for source, stamp in accepted)
-    _set_read_mode(directory, read_mode)
-
-    if read_mode == 0o755:
-        assert _child_evidence(host, thread)
-    else:
-        with pytest.raises(ProjectionReadUnavailableError) as caught:
-            _child_evidence(host, thread)
-        _assert_refused(caught.value)
-    assert stat.S_IMODE(directory.stat().st_mode) == read_mode
 
 
 def test_task_reference_cache_read(owner, read_mode):

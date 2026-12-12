@@ -13,28 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from agent_py_agent import __version__
-from agent_py_agent.agent.common.build_identity import get_build_identity
-from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
-from agent_py_agent.agent.gateway_parts.http_service import (
-    GatewayHTTPServer,
-    GatewayHTTPServerParams,
-)
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.cli.chat_parts.slash_command_types import SlashCommandContext
-from agent_py_agent.cli.chat_parts.slash_commands import _handle_business_command
 from agent_py_agent.cli.chat_parts.tui_background_agents import TuiBackgroundAgents
-from agent_py_agent.cli.chat_parts.tui_block_renderer import (
-    TuiRenderContext,
-    _render_footer,
-)
 from agent_py_agent.cli.chat_parts.tui_business_spaces import handle_tui_business_command
-from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
-from agent_py_agent.cli.parser import build_parser, main
 from agent_py_agent.cli.space_commands import (
     BusinessClient,
     BusinessCommandSession,
@@ -44,38 +24,27 @@ from agent_py_agent.cli.space_commands import (
     consume_business_command,
     run_business_cli,
 )
+
+from agent_py_agent import __version__
+from agent_py_agent.agent.common.build_identity import get_build_identity
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.cli.chat_parts.slash_command_types import SlashCommandContext
+from agent_py_agent.cli.chat_parts.slash_commands import _handle_business_command
+from agent_py_agent.cli.chat_parts.tui_block_renderer import (
+    TuiRenderContext,
+    _render_footer,
+)
+from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+from agent_py_agent.cli.parser import build_parser, main
 from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_business_v12_f5_tui import dto, minimal
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
-
-
-# LLM: 模拟已认证的 BusinessClient 传输层，按需返回成功回执与测试 DTO。
-# 类用途: 为业务命令与 TUI 测试提供隔离且可捕获请求的 Protocol 客户端。
-class FakeBusinessTransport:
-    def __init__(self, responses: dict | None = None):
-        self.calls: list[dict] = []
-        self.responses: dict = responses or {}
-
-    def __call__(self, path: str, request: dict, *, timeout: float = 10.0) -> tuple[int, dict]:
-        self.calls.append(dict(request))
-        action = request.get('action', '')
-        if action in self.responses:
-            body = self.responses[action]
-        else:
-            try:
-                body = minimal(business_action_spec(action).result_schema)
-            except Exception:
-                body = {'items': [], 'coverage': 'complete', 'next_cursor': None}
-        return 200, {
-            'request_id': request.get('request_id', 'test-req'),
-            'operation_id': 'op-1',
-            'state': 'completed',
-            'error': None,
-            'data': body,
-            'allowed_actions': [],
-            'warnings': [],
-            'effect_outcome': 'committed',
-        }
 
 
 # LLM: 验证 BIZ-010：当 MY_AGENT_CONFIG 指向不存在的配置文件时，--help 与 --version 依然必须成功退出 0。
@@ -172,204 +141,3 @@ def test_biz007_v1501_build_identity_parity_and_caching(capsys, tmp_path):
 
 # LLM: 验证统一 CLI 与 Slash /space, /team, /workflow 命令及参数转发、幂等键与期望版本。
 # 函数用途: 验证 V02-02, V07-03, V13-03 业务命令端到端调用与回执投影。
-
-
-# LLM: 验证 G3 / V13-01..02 TUI 底栏顺序、非取消导航及后台助手调度/阻断/扩展有界视口。
-# 函数用途: 验证底栏段顺序（快捷键/权限在前，后台Agent与驻留徽标在尾部）及名册展开视口有界性。
-def test_g3_v1301_v1302_tui_footer_and_blockers():
-    runtime = TuiRuntime("thread-footer-ws-a4")
-    snapshot = runtime.store.snapshot()
-
-    # 1. 保留已公布驻留入口紧随原控制栏；团队徽标不插入两者之间。
-    context = TuiRenderContext(
-        width=240,
-        background_process_count=3,
-        background_agent_count=5,
-        background_agent_running_count=2,
-    )
-    rendered = _render_footer(snapshot, context)
-    text = "".join(part[1] for part in rendered)
-    assert text.index("F4") < text.index("F6 原生模式") < text.index("后台驻留 3") < text.index("后台Agent：运行 2 / 总 5")
-    assert text.endswith(" · ⚡ 后台驻留 3 项 · 后台Agent：运行 2 / 总 5")
-
-    # 2. 验证业务列表与会话底栏保持非取消 Ctrl+G 返回引导
-    list_ctx = TuiRenderContext(width=200, business_list_active=True)
-    list_text = "".join(p[1] for p in _render_footer(snapshot, list_ctx))
-    assert list_text.startswith("  Ctrl+G 返回 · Enter 下钻/下一页 · ↑↓ 选择")
-
-    thread_ctx = TuiRenderContext(
-        width=200,
-        business_thread_active=True,
-        business_identity_state="available",
-        business_work_state="running",
-    )
-    thread_text = "".join(p[1] for p in _render_footer(snapshot, thread_ctx))
-    assert "Ctrl+G 返回" in thread_text
-    assert "身份：可接单 · 工作：运行中" in thread_text
-
-    # 3. 验证 TuiBackgroundAgents 显示模型与调度阻断原因码
-    agent_data = dto(
-        "AgentView",
-        agent_id="ag_audit",
-        name="审计官",
-        space_id=None,
-        identity_state="available",
-        work_state="waiting",
-        model_profile_id="profile-deepseek",
-        purpose="全面审计代码与风险",
-    )
-    sched_data = dto(
-        "BackgroundSchedulingView",
-        state="paused",
-        reason_code="ADMISSION_LIMIT_REACHED",
-    )
-    transport = FakeBusinessTransport({
-        "spaces.list": dto("Result_spaces_list", items=[], coverage="complete", next_cursor=None),
-        "background_agents.list": dto(
-            "Result_background_agents_list",
-            items=[agent_data],
-            coverage="complete",
-            next_cursor=None,
-        ),
-        "background_agents.get": dto(
-            "Result_background_agents_get",
-            agent=agent_data,
-            scheduling=sched_data,
-        ),
-        "subagents.list": dto(
-            "Result_subagents_list",
-            items=[
-                dto("SubagentView", run_id="sub-1", status="running"),
-                dto("SubagentView", run_id="sub-2", status="done"),
-            ],
-            coverage="complete",
-            next_cursor=None,
-        ),
-        "usage.get": dto(
-            "Result_usage_get",
-            actual=dto("UsageMeasure", input_tokens=10000, output_tokens=2800),
-        ),
-    })
-    projection = TuiBackgroundAgents(BusinessClient(transport))
-    projection.refresh()
-    projection.load_root()
-    projection.load_scheduling("ag_audit")
-    lines = projection.lines(space_id=None)
-    combined = "\n".join(lines)
-    assert "模型：profile-deepseek" in combined
-    assert "调度：paused（阻断：ADMISSION_LIMIT_REACHED）" in combined
-    assert "审计官" in combined
-
-    # /details 只按真实执行身份取子代理，后台助手编号不能代替 parent_run_id。
-    activity = projection.execution_activity("ag_audit", thread_id="ag_audit", space_id=None, include_tools=False)
-    assert activity["coverage"] == "partial" and not activity["children"]
-    assert not any(call["action"] == "subagents.list" for call in transport.calls)
-    actual = projection.load_usage("ag_audit")["data"]["actual"]
-    assert actual["input_tokens"] + actual["output_tokens"] == 12800
-
-
-# LLM: 验证真实线网环境下，自然语言与位置参数 Slash 命令通过 Gateway 进行 CAS 乐观锁自动推导与闭环。
-# 函数用途: 端到端验证 /space rename, /space archive, /space restore, /team pause, /team resume, /team model, /team retire 的位置命令通过 consume_business_command 对真实 HTTP 网关的无缝调用。
-def test_positional_cli_slash_commands_cas_resolution_roundtrip(tmp_path, monkeypatch):
-    home = tmp_path / "cli-cas-home"
-    monkeypatch.setenv("MY_AGENT_HOME", str(home))
-    agent = SimpleAgent(
-        AgentConfig(
-            model_backend="echo",
-            enable_tools=True,
-            business_spaces_enabled=True,
-            memory_path="memory.jsonl",
-            my_agent_home=str(home),
-        ),
-        tmp_path / "workspace",
-    )
-    wire_business_host_ports(agent)
-    server = GatewayHTTPServer(
-        0,
-        gateway_paths_from_root(agent.home_paths.root / "gateway"),
-        params=GatewayHTTPServerParams(agent=agent),
-    )
-    server.start()
-    try:
-        port = server.server.server_address[1]
-
-        def http_transport(path: str, payload: dict, timeout: float = 10.0) -> tuple[int, dict]:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-            conn.request(
-                "POST",
-                path,
-                json.dumps(payload).encode("utf-8"),
-                {
-                    "Content-Type": "application/json",
-                    "X-Gateway-Token": server._local_client_credential,
-                    "X-User-Id": "business-alice",
-                    "X-Channel": "feishu",
-                    "Host": f"127.0.0.1:{port}",
-                },
-            )
-            res = conn.getresponse()
-            return res.status, json.loads(res.read())
-
-        client = BusinessClient(http_transport)
-        session = BusinessCommandSession(client)
-
-        # 1. /space create
-        res_create = consume_business_command("/space create 空间Alpha", session=session)
-        assert res_create["ok"] is True
-        space_id = res_create["data"]["space_id"]
-        assert res_create["data"]["name"] == "空间Alpha"
-        assert res_create["data"]["revision"] == 0
-
-        # 2. /space rename (自动拉取 spaces.get 获取 revision 0)
-        res_rename = consume_business_command(f"/space rename {space_id} 空间Alpha-新", session=session)
-        assert res_rename["ok"] is True
-        assert res_rename["data"]["space"]["name"] == "空间Alpha-新"
-        assert res_rename["data"]["space"]["revision"] == 1
-
-        # 3. /space archive (自动拉取 spaces.get 获取 revision 1)
-        res_archive = consume_business_command(f"/space archive {space_id}", session=session)
-        assert res_archive["ok"] is True
-        assert res_archive["data"]["space"]["state"] == "archived"
-        assert res_archive["data"]["space"]["revision"] == 2
-
-        # 4. /space restore (自动拉取 spaces.get 获取 revision 2)
-        res_restore = consume_business_command(f"/space restore {space_id}", session=session)
-        assert res_restore["ok"] is True
-        assert res_restore["data"]["space"]["state"] == "active"
-        assert res_restore["data"]["space"]["revision"] == 3
-
-        # 5. /team create
-        res_agent = consume_business_command(f"/team create {space_id} 助手1", session=session)
-        assert res_agent["ok"] is True
-        agent_id = res_agent["data"]["agent"]["agent_id"]
-
-        # 6. /team pause (自动拉取 background_agents.get 获取 identity_revision)
-        res_pause = consume_business_command(f"/team pause {agent_id}", session=session)
-        assert res_pause["ok"] is True
-        assert res_pause["data"]["agent"]["identity_state"] == "suspended"
-
-        stale = client.send(client.prepare(
-            "background_agents.resume", {"agent_id": agent_id},
-            expected_revision=res_agent["data"]["agent"]["revision"],
-        ))
-        assert stale["ok"] is False and stale["error"]["code"] == "REVISION_CONFLICT"
-        current = client.call("background_agents.get", {"agent_id": agent_id})
-        assert current["ok"] is True
-        assert current["data"]["agent"]["identity_state"] == "suspended"
-        assert current["data"]["agent"]["revision"] == res_pause["data"]["agent"]["revision"]
-
-        # 7. /team resume (自动拉取 background_agents.get 获取 identity_revision)
-        res_resume = consume_business_command(f"/team resume {agent_id}", session=session)
-        assert res_resume["ok"] is True, res_resume.get("error")
-        assert res_resume["data"]["agent"]["identity_state"] == "available"
-
-        # 8. /team model (自动拉取 background_agents.model.get 获取 selection_revision)
-        res_model = consume_business_command(f"/team model {agent_id} default", session=session)
-        assert res_model["ok"] is True
-
-        # 9. /team retire 带简写 'cancel' 归一化为 'cancel_tasks' (自动拉取 identity_revision)
-        res_retire = consume_business_command(f"/team retire {agent_id} cancel", session=session)
-        assert res_retire["ok"] is True
-        assert res_retire["data"]["agent"]["identity_state"] == "retired"
-    finally:
-        server.stop()

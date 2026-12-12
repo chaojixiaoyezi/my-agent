@@ -15,16 +15,7 @@ from agent_py_agent.agent.contracts.model_call_ledger import (
     ModelCallStartedParams,
     model_call_drain_snapshot,
 )
-from agent_py_agent.agent.conversation.background_team_lifecycle import (
-    identity_outstanding,
-    reconcile_background_identity,
-)
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests.test_mega_background_lifecycle_controls import (
-    native_cancellation_case,
-    native_task_work_file,
-    ready_index,
-)
 from agent_py_agent.tests.test_tool_model_generation import _capture_model_work_items
 
 
@@ -60,86 +51,6 @@ def _facts(agent, worker, future, task_id):
                                  for _ledger, row, _tokens in model_call_drain_snapshot())}
 
 
-@pytest.mark.parametrize("execution_only", [False, True])
-def test_default_timeout_cancellation_waits_for_worker_then_retires(tmp_path, monkeypatch, execution_only):
-    timeout = AgentConfig().request_timeout
-    assert timeout == 240
-    agent, backend, scheduler, call, task_id, view = native_cancellation_case(tmp_path, request_timeout=timeout)
-    store, repo = agent.conversation_store, agent.subagents.runtime_db
-    foreign = ModelCallLedger()
-    foreign_tokens = []
-    handles, held = _capture_model_work_items(monkeypatch), None
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(scheduler.tick)
-        try:
-            assert backend.waiting.wait(15)
-            held = _held_model_item(handles, backend)
-            task = store.session_tasks.require(task_id)
-            ref = store.claims.load(task.target_thread_id)["runtime_authority"]
-            # 同 run 的另一 attempt、同 attempt 的另一 run 都不能阻塞本次准确核收。
-            for index, (run, attempt) in enumerate(((ref["run_id"], "other-attempt"), ("other-run", ref["attempt_id"]))):
-                call_id = f"foreign-{index}"
-                _started_call(foreign, call_id, run_id=run, attempt_id=attempt)
-                foreign_tokens.append(foreign.retain_call(call_id))
-                foreign.failed(ModelCallFailureParams(call_id=call_id, error_type="logical_terminal"))
-            action = "executions.cancel" if execution_only else "tasks.cancel"
-            params = ({"run_id": ref["run_id"], "attempt_id": ref["attempt_id"], "include_descendants": True}
-                      if execution_only else {"task_id": task_id, "include_descendants": True})
-            assert call(action, params)["state"] == "pending"
-            future.result(timeout=15)
-            live = _facts(agent, held, future, task_id)
-            print("cancelled-worker-live", live)
-            assert live["worker_alive"] and live["scheduler_done"]
-            assert live["claim_status"] == "cancelled" and live["attempt_status"] == "cancelled"
-            assert live["execution_lock"] is None
-            assert call(action, params)["state"] == "pending"
-            if not execution_only:
-                ready_index(store)
-                retiring = call("background_agents.retire", {"agent_id": view["agent_id"], "disposition": "drain"},
-                    expected_revision=view["revision"], idempotency_key="default-timeout-retire")
-                assert retiring["agent"]["identity_state"] == "retiring"
-            backend.release.set()
-            assert held.join(timeout=15) and backend.returned.is_set()
-            exited = _facts(agent, held, future, task_id)
-            print("original-worker-joined", exited)
-            assert call(action, params)["state"] == "completed"
-            assert foreign_tokens and all(_retentions(foreign, f"foreign-{index}") for index in range(2))
-            if execution_only:
-                assert call("tasks.cancel", {"task_id": task_id, "include_descendants": True})["state"] == "completed"
-                pending = [wake for wake in store.wakes.pending(limit=0) if wake.thread_id == task.target_thread_id]
-                assert len(pending) == 1
-                wake = pending[0]
-                assert wake.reason == "session_task" and wake.metadata["session_task_id"] == task_id
-                assert wake.dedupe_key == f"session_task:{task_id}:dispatch"
-                state, error = store.wakes.attempts.state_report(wake.wake_signal_id)
-                assert error is None
-                due = max(time.time(), state.next_attempt_at, scheduler._wake_retry_after.get(wake.wake_signal_id, 0))
-                print("original-dispatch-wake-backoff", state.to_dict())
-                # 原派活 wake 在 execution 取消后仍处退避；沿公开时钟推进到真实到期点，由原调度器核收。
-                scheduler.tick_thread(task.target_thread_id, now=due)
-                assert not any(row.wake_signal_id == wake.wake_signal_id for row in store.wakes.pending(limit=0))
-                assert backend.calls == 2
-                ready_index(store)
-                call("background_agents.retire", {"agent_id": view["agent_id"], "disposition": "drain"},
-                    expected_revision=view["revision"], idempotency_key="default-timeout-retire")
-            for _ in range(3):
-                retired = reconcile_background_identity(agent, view["agent_id"])
-                if retired.metadata["background_agent"]["identity_state"] == "retired":
-                    break
-            assert retired.metadata["background_agent"]["identity_state"] == "retired", (
-                identity_outstanding(agent, retired), store.session_tasks.require(task_id).metadata["cancellation_control"])
-            assert not store.session_tasks.require(task_id).metadata["cancellation_control"]["outstanding_refs"]
-            assert repo.get_agent_run_exec_lock(ref["agent_run_id"]) is None
-            assert backend.calls == 2
-            assert native_task_work_file(agent, task_id, "before-cancel-result.txt").read_text() == "harmless original result"
-            assert not native_task_work_file(agent, task_id, "after-cancel-result.txt").exists()
-        finally:
-            backend.release.set()
-            if held is not None:
-                held.join(timeout=15)
-            for token in foreign_tokens:
-                token.release()
-            future.result(timeout=15)
 
 
 def _guard_state(ledger, call_id="guard-call"):
@@ -286,43 +197,6 @@ def test_zero_timeout_direct_call_keeps_existing_untracked_compatibility(monkeyp
     assert calls == ["direct"]
 
 
-def test_untracked_legacy_marker_is_not_cleared_by_empty_current_ledger(tmp_path, monkeypatch):
-    agent, backend, scheduler, call, task_id, _view = native_cancellation_case(
-        tmp_path, request_timeout=AgentConfig().request_timeout)
-    store, repo = agent.conversation_store, agent.subagents.runtime_db
-    handles, held = _capture_model_work_items(monkeypatch), None
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(scheduler.tick)
-        try:
-            assert backend.waiting.wait(15)
-            held = _held_model_item(handles, backend)
-            task = store.session_tasks.require(task_id)
-            binding = store.claims.load(task.target_thread_id)["runtime_authority"]
-            params = {"task_id": task_id, "include_descendants": True}
-            assert call("tasks.cancel", params)["state"] == "pending"
-            future.result(timeout=15)
-            backend.release.set()
-            assert held.join(timeout=15)
-            assert not any(row.run_id == binding["run_id"] and row.metadata.get("attempt_id") == binding["attempt_id"]
-                           for _ledger, row, _tokens in model_call_drain_snapshot())
-            ref = repo.parent_execution_ref(owner_id=str(agent.home_paths.owner_id), run_id=binding["run_id"],
-                                           attempt_id=binding["attempt_id"])
-            # 模拟无原worker/进程身份的旧canonical记录；外部测试持有的Thread不能替它补签证据。
-            store.session_tasks.record_execution_cancellation_control(task_id, execution_ref=ref,
-                outstanding_refs=[ref.run_id], model_worker_exit_unknown=True)
-            current = store.session_tasks.record_execution_cancellation_control(task_id, execution_ref=ref,
-                outstanding_refs=[], model_worker_exit_unknown=False)
-            assert current.metadata["cancellation_control"]["model_worker_exit_unknown"] is True
-            assert call("tasks.cancel", params)["state"] == "pending"
-            with pytest.raises(ValueError, match="MODEL_WORKER_EXIT_UNCONFIRMED"):
-                store.session_tasks.record_cancellation_control(task_id, outstanding_refs=[], execution_ref=ref,
-                    confirmed_refs=(ref.run_id, task_id, current.conversation_request_id),
-                    expected_resource_refs=current.metadata["cancellation_control"]["resource_refs"])
-        finally:
-            backend.release.set()
-            if held is not None:
-                held.join(timeout=15)
-            future.result(timeout=15)
 
 
 @pytest.mark.parametrize("ending", ["success", "cancel", "timeout"])

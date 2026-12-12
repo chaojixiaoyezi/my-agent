@@ -12,7 +12,6 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import v13_w11_plugins as plugins
 from agent_py_agent.agent.plugin_configuration import PluginConfigureRequest
 from agent_py_agent.agent.plugin_install_store import PluginInstallStore
 from agent_py_agent.agent.plugin_installation import PluginInstallRequest
@@ -257,70 +256,8 @@ def test_connection_real_probe_result_or_explicit_unsupported(v13_native):
     assert data["latency_ms"] is None and data["detail"] and data["tested_at"]
 
 
-# LLM: 声明探测的判定只读原生 state/error_code；命令失败时绝不能返回 ok=True。
-# 函数用途: 验证声明的 test/health 结果映射。
-def test_declared_probe_uses_structured_outcome():
-    call = SimpleNamespace(clock=lambda: 0.0, idempotency_key="probe-key", owner_id="local/main",
-                           action="plugins.test_connection", request_id="probe-request", params={}, subject_id="tester")
-    entry = SimpleNamespace(manifest=SimpleNamespace(plugin_id="probe-plugin"))
-    action = SimpleNamespace(name="health", kind="tool", available=True)
-
-    class _Manager:
-        # LLM: helper 单测的合成结果不代表真实探测。
-        # 函数用途: 保存合成命令结果。
-        def __init__(self, outcome):
-            self.outcome = outcome
-
-        # LLM: 目录版本仅用于 helper 单测参数。
-        # 函数用途: 返回单测需要的目录版本。
-        def catalog(self):
-            return SimpleNamespace(revision=1)
-
-        # LLM: 此处不执行插件；真实 MCP 另有独立用例。
-        # 函数用途: 返回合成结果供映射单测使用。
-        def command(self, text, *, revision, request_id):
-            return self.outcome
-
-    success = plugins._declared_probe_result(
-        call, _Manager({"state": "succeeded", "ok": True}), entry, action)
-    assert success["ok"] is True and success["error_code"] is None and success["latency_ms"] >= 0
-
-    failed = plugins._declared_probe_result(
-        call, _Manager({"state": "failed", "ok": False, "error_code": "PLUGIN_PROBE_FAILED"}), entry, action)
-    assert failed["ok"] is False and failed["error_code"] == "PLUGIN_PROBE_FAILED"
-
-    contradictory = plugins._declared_probe_result(
-        call, _Manager({"state": "succeeded", "ok": False}), entry, action)
-    assert contradictory["ok"] is False and contradictory["error_code"] == "PROBE_FAILED"
 
 
-# LLM: 适配器 send_message 只有明确返回 True 才算送达；False 或异常都必须是失败。
-# 函数用途: 验证原生通道适配器探测映射。
-def test_adapter_probe_requires_explicit_true():
-    call = SimpleNamespace(clock=lambda: 0.0, idempotency_key="adapter-key", owner_id="local/main",
-                           action="plugins.test_connection", request_id="adapter-request",
-                           params={"plugin_id": "channel-plugin"}, subject_id="business-alice")
-    entry = SimpleNamespace(manifest=SimpleNamespace(plugin_id="channel-plugin"))
-
-    class _Adapter:
-        # LLM: 只覆盖 helper 返回与异常映射，不代表外部平台投递。
-        # 函数用途: 保存合成适配器返回值。
-        def __init__(self, outcome):
-            self.outcome = outcome
-
-        # LLM: 此处不发外部消息，HTTP 接线另有独立用例。
-        # 函数用途: 返回或抛出合成投递结果。
-        def send_message(self, target, message):
-            if self.outcome == "raise":
-                raise OSError("channel down")
-            return self.outcome
-
-    delivered = plugins._adapter_probe_result(call, entry, _Adapter(True))
-    assert delivered["ok"] is True and delivered["error_code"] is None
-    rejected = plugins._adapter_probe_result(call, entry, _Adapter(False))
-    assert rejected["ok"] is False and rejected["error_code"] == "CHANNEL_DELIVERY_FAILED"
-    broken = plugins._adapter_probe_result(call, entry, _Adapter("raise"))
-    assert broken["ok"] is False and broken["error_code"] == "CHANNEL_DELIVERY_FAILED"
 
 
 # LLM: 所有动作都走同一 V13 信封；成功和失败都必须保留 request_id 与 state，不返回裸 data。
@@ -439,37 +376,6 @@ def test_config_respects_configure_allowed_policy(v13_native):
     assert PluginInstallStore(_owner(agent)).snapshot()[0].revision == 1
 
 
-# LLM: 交错固定在原工具已经准备好、execute 尚未发生的位置；不依赖时序概率。
-# 函数用途: 验证原生启用执行边界重核 HTTP 管理资格。
-def test_lifecycle_revocation_before_native_execute(v13_native, monkeypatch):
-    from agent_py_agent.agent.plugin_management import PluginManagement
-
-    server, agent = v13_native
-    _install(agent, agent.home_paths.root / "seeds")
-    original = PluginManagement._management_tool
-    observed = []
-    error_mapper = plugins._lifecycle_error
-
-    # LLM: 保存真实原生命令回执，仅用于断言结构化拒绝原因。
-    # 函数用途: 观察原工具错误映射而不修改结果。
-    def capture(outcome):
-        observed.append({key: outcome.get(key) for key in ("state", "error_code", "effect_outcome", "details")})
-        return error_mapper(outcome)
-
-    # LLM: 下一层会把这个原工具交给真实执行器，当前请求开始时仍有权限。
-    # 函数用途: 在构造原工具之后撤权，验证实际 execute 核验而非请求前核验。
-    def revoke(manager, repo, binding, arguments):
-        tool = original(manager, repo, binding, arguments)
-        server.auth_middleware.auth_manager.admin_user_id = "another-admin"
-        return tool
-
-    monkeypatch.setattr(PluginManagement, "_management_tool", revoke)
-    monkeypatch.setattr(plugins, "_lifecycle_error", capture)
-    status, body = v13_call(v13_native, "plugins.enable", {"plugin_id": "story-content"},
-                            user="business-alice", idempotency_key="late-revoke-" + uuid4().hex)
-    assert status == 403 and body["state"] == "failed", (body, observed)
-    assert body["error"]["code"] == "BUSINESS_ACCESS_DENIED", body
-    assert PluginInstallStore(_owner(agent)).snapshot()[0].revision == 1
 
 
 # LLM: 当前 owner 私有宿主仅通过既有 _complete_host 端口取得；HTTP 组合壳不携带 registry。
@@ -529,47 +435,6 @@ def test_declared_probe_http_native_rejection(v13_native, action_name):
     assert _ok(v13_native, "plugins.test_connection", params, idempotency_key=key) == first
 
 
-# LLM: 本地普通账号沿原生命周期登记，不把一个自报的非管理员 namespace 当账号资格。
-# 函数用途: 验证已登记本地用户通过原业务分派管理本人私有插件，不一律提升为管理员。
-def test_registered_local_user_private_management(v13_native):
-    from agent_py_agent.agent.conversation.store import ConversationStore
-    from agent_py_agent.agent.gateway_parts.business_api import (
-        execute_business,
-        local_business_context,
-    )
-    from agent_py_agent.agent.user_space.home_layout import home_paths
-    from agent_py_agent.agent.user_space.local_user_lifecycle import (
-        LocalUserLifecycle,
-        LocalUserOperation,
-    )
-    from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
-    from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
-
-    _, agent = v13_native
-    root = agent.home_paths.root
-    LocalUserLifecycle(LocalUserStore(root)).create(
-        "private-user", LocalUserOperation("plugin-test", "a" * 64, "private-user-create"),
-        password="SyntheticOnly42!")
-    owner = resolve_owner_home(root, OwnerIdentity.local_user("private-user"))
-    seed = _install(agent, root / "seeds", schema=SECRET_SCHEMA)
-    package = inspect_plugin_package(PluginInstallStore(_owner(agent)).package_bytes(seed.installation))
-    store = PluginInstallStore(owner)
-    store.install(PluginInstallRequest(package, "private-seed", 0))
-    host = SimpleNamespace(home_paths=home_paths_with_owner(home_paths(root), owner), config=agent.config,
-                           conversation_store=ConversationStore(owner.home_dir / "conversations", initialize=False),
-                           business_native_admin=lambda: False)
-    context, services = local_business_context(host)
-    status, body = execute_business({"action": "plugins.config.update", "request_id": "private-config-request",
-                                    "idempotency_key": "private-config-key", "expected_revision": 1,
-                                    "params": {"plugin_id": "story-content", "values": {"region": "eu"}}},
-                                   context, services)
-    assert status == 200 and body["error"] is None and body["data"]["revision"] == 2, body
-    status, body = execute_business({"action": "plugins.enable", "request_id": "private-enable-request",
-                                    "idempotency_key": "private-enable-key",
-                                    "params": {"plugin_id": "story-content"}}, context, services)
-    assert status == 200 and body["data"]["plugin"]["enabled"] is True, body
-    assert store.snapshot()[0].enabled
-    assert PluginInstallStore(_owner(agent)).snapshot()[0].enabled is False
 
 
 # LLM: 用原打包、原启用确认、真实子进程 MCP 与 HTTP 探测闭环；不替换 manager.command 或探测 outcome。
@@ -637,7 +502,7 @@ def test_declared_health_real_mcp_http(v13_native):
 # LLM: 发送后回执保存中断必须维持 unknown，重送不能再次发送。
 # 函数用途: 验证两阶段回执的失败单调性与防重复副作用。
 def test_probe_receipt_interruption_does_not_resend(v13_native, monkeypatch):
-    from agent_py_agent.agent.business_spaces.v13_store import V13Store
+    from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
 
     _, agent = v13_native
     _install(agent, agent.home_paths.root / "seeds")

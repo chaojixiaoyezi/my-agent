@@ -9,18 +9,15 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
-from agent_py_agent.agent.conversation import ConversationStore
-from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
-from agent_py_agent.agent.conversation.business_access import BusinessActor
-from agent_py_agent.agent.conversation.business_observability import BusinessObservationService
-from agent_py_agent.agent.conversation.host_actor import HostChannelActor
-from agent_py_agent.cli.chat_parts import tui_agent_navigation as navigation
-from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_background_agents import (
     TuiBackgroundAgents,
     submit_business_input,
 )
+
+from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation.host_actor import HostChannelActor
+from agent_py_agent.cli.chat_parts import tui_agent_navigation as navigation
+from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_block_renderer import (
     TuiRenderContext,
     fragments_text,
@@ -87,107 +84,8 @@ def test_env(tmp_path, monkeypatch):
     return SimpleNamespace(store=store, host=host, actor=actor, tmp_path=tmp_path, source=source)
 
 
-# ---------------------------------------------------------------------------
-# Requirement 1: Anti-Burial in BackgroundAgentService
-# ---------------------------------------------------------------------------
-def test_anti_burial_foreground_churn_does_not_bury_active_seats(test_env):
-    service = BackgroundAgentService(test_env.host)
-    store = test_env.store
-    actor = test_env.actor
-
-    # 1. Create 2 real background agent seats
-    bg1 = service.create({"space_id": None, "name": "Seat-Alpha"}, actor=actor, idempotency_key="key-alpha-12345678")
-    bg2 = service.create({"space_id": None, "name": "Seat-Beta"}, actor=actor, idempotency_key="key-beta-1234567890")
-    bg1_id = bg1["agent"]["agent_id"]
-    bg2_id = bg2["agent"]["agent_id"]
-
-    # 2. Create 1,600 foreground chat threads directly in store
-    # These must get filter_key="__foreground__" and NOT filter_key=""
-    for i in range(1600):
-        store.threads.create(
-            owner_id="owner-w7c",
-            canonical_user_id="user-w7c",
-            title=f"Chat {i}",
-        )
-
-    # 3. Add 1 corrupt .json file to threads_dir
-    corrupt_file = store.storage.threads_dir / "corrupt_thread.json"
-    corrupt_file.write_text("NOT_VALID_JSON{:::broken", encoding="utf-8")
-
-    # 4. List background agents
-    listing = service.list({"limit": 50}, actor=actor)
-
-    # Both background seats MUST be present on page 1
-    found_ids = {item["agent_id"] for item in listing["items"]}
-    assert bg1_id in found_ids, "Seat-Alpha was buried by foreground threads!"
-    assert bg2_id in found_ids, "Seat-Beta was buried by foreground threads!"
-
-    # ZERO foreground threads should pollute the items
-    assert all(item["agent_id"].startswith("thread-bg-") for item in listing["items"])
-
-    # Corrupt file must cause coverage="partial"
-    assert listing["coverage"] == "partial", "Corrupt thread file must surface partial coverage!"
 
 
-# ---------------------------------------------------------------------------
-# Requirement 2: Oversized Single-Message Preview Truncation
-# ---------------------------------------------------------------------------
-def test_oversized_message_truncation_without_result_limit_exceeded(test_env):
-    store = test_env.store
-    actor = test_env.actor
-
-    # Create background thread and task
-    service = BackgroundAgentService(test_env.host)
-    bg = service.create({"space_id": None, "name": "Observer-Seat"}, actor=actor, idempotency_key="key-obs-1234567890")
-    thread_id = bg["agent"]["thread_id"]
-
-    # Create a 400,000 char message containing sensitive API tokens
-    # (tokens that expand when redacted)
-    original_size = 400_000
-    token = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz12345678901234567890"
-    part1 = "X" * 200_000
-    part2 = "Y" * (original_size - 200_000 - len(token) - 2)
-    large_content = f"{part1} {token} {part2}"
-    assert len(large_content) == original_size
-
-    store.messages.append({
-        "thread_id": thread_id,
-        "role": "assistant",
-        "content": large_content,
-        "channel": "internal",
-    })
-
-    # Query via BusinessObservationService._messages directly
-    obs_service = BusinessObservationService(test_env.tmp_path, owner_id="owner-w7c", store=store)
-    biz_actor = BusinessActor("owner-w7c", "user", obs_service, lambda _action, _facts: True)
-
-    result = obs_service._messages({"target": {"kind": "background_main", "id": thread_id}}, biz_actor)
-
-    assert result["coverage"] in ("complete", "partial")
-    assert len(result["items"]) == 1
-    item = result["items"][0]
-
-    # Wire schema enforcement: exact 13 MessageView keys, additionalProperties: False
-    expected_keys = {
-        "message_id",
-        "thread_id",
-        "task_id",
-        "space_id",
-        "role",
-        "text",
-        "occurred_at",
-        "source",
-        "artifact_refs",
-        "association_coverage",
-        "association_reason",
-        "execution_refs",
-        "input_ref",
-    }
-    assert set(item.keys()) == expected_keys, f"MessageView must match exact 13 keys, got {set(item.keys())}"
-
-    # Text length MUST be <= 262144
-    assert len(item["text"]) <= 262144
-    assert "单条历史消息过长已截断预览，原长度 400000 字符" in item["text"]
 
 
 # ---------------------------------------------------------------------------

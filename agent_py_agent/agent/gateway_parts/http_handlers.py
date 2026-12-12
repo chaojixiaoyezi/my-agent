@@ -72,7 +72,6 @@ from ..conversation.agent_control import (
     send_agent_guidance,
 )
 from ..conversation.background_transcript import read_background_transcript_events
-from ..conversation.business_access import BusinessError
 from ..conversation.channels import (
     PROACTIVE_PUSH_CHANNELS,
     host_paths_visible_to_viewer,
@@ -116,7 +115,6 @@ from . import (
 from . import client_inflight_projection as inflight_projection
 from . import status_health as status_health_module
 from .admin_control_service import pending_tool_approvals
-from .background_approval_view import resolve_view_permission
 from .channel_health import adapter_process_facts
 from .client_service import execute_gateway_client_memory, read_gateway_client_history
 from .client_session_list import handle_client_history_by_thread, handle_client_session_list
@@ -2736,14 +2734,10 @@ def handle_client_agent_permission(handler, server) -> None:
         return
     try:
         owner_agent, scope = _agent_control_context(handler, server, body)
-        if body.get('background_view') is not None:
-            try:
-                result = resolve_view_permission(owner_agent, scope, body)
-            except (ValueError, PermissionError, BusinessError) as error:
-                raise AgentControlError(403 if isinstance(error, PermissionError) else 409, str(getattr(error, 'code', '') or error),
-                    '后台会话审批引用已失效或未授权；决定未写入，请重新进入原会话读取当前审批。') from error
-        else:
-            result = _resolve_foreground_tool_permission(server, scope, body)
+        if body.get("background_view") is not None:
+            raise AgentControlError(410, "BACKGROUND_APPROVAL_VIEW_REMOVED",
+                "后台团队审批入口已移除，决定未写入。请在原会话查看已有结果。")
+        result = _resolve_foreground_tool_permission(server, scope, body)
         if result is None:
             result = resolve_agent_permission(
                 owner_agent,

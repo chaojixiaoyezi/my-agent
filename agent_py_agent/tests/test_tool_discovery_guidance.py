@@ -5,8 +5,6 @@ import json
 import pytest
 
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.business_api import register_business_tools
-from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.tool_aliases import RENAMED_TOOLS
 from agent_py_agent.agent.user_space.feishu_cloud_authorization import (
@@ -25,8 +23,6 @@ def agent(request, tmp_path_factory):
     }
     host = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(root / "home"), enable_plugins=False,
                                    execution_mode="local_unmanaged", **owner), root / "work")
-    wire_business_host_ports(host)
-    register_business_tools(host)
     return host
 
 
@@ -50,10 +46,9 @@ def _search(call, **params):
 def test_purpose_terms_load_only_matching_tools(call):
     broad = _search(call, query="执行")
     assert not broad["loaded_for_next_model_call"]
-    assert "business_execution" in {row["name"] for row in broad["candidates"]}
     for query, expected in (("查询", []), ("配置", ["user_config"]), ("找人", ["channel_messages"]),
                             ("怎么找人", ["channel_messages"]), ("搜消息", ["channel_messages"]),
-                            ("脚本", ["scripts"]), ("后台代理", ["business_execution"])):
+                            ("脚本", ["scripts"])):
         assert _search(call, query=query)["loaded_for_next_model_call"] == expected, query
     assert not _search(call, query="找人", category="system")["loaded_for_next_model_call"]
 

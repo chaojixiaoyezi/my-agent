@@ -3,7 +3,6 @@ import pytest
 
 from agent_py_agent.agent.plugin_host import composition
 from agent_py_agent.agent.plugin_host.authorization import _requires_execution
-from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
 from agent_py_agent.agent.plugin_host.contracts import Call, HostDomainPorts
 from agent_py_agent.tests.test_plugin_host_gateway_composition import (
     UNREADY_BUSINESS_ACTIONS,
@@ -14,18 +13,6 @@ from agent_py_agent.tests.test_plugin_host_gateway_composition import (
 )
 
 
-@pytest.mark.parametrize("spec", list(business_action_specs().values()), ids=lambda s: s.action)
-def test_all_business_actions_select_explicit_business_domain(spec):
-    assert composition.domain_name(spec.plugin_action) == "business"
-    assert not composition.domain_ready(spec.plugin_action, HostDomainPorts())
-
-
-@pytest.mark.parametrize("spec", list(business_action_specs().values()), ids=lambda s: s.action)
-def test_business_execute_uses_original_restricted_execution_gate(spec):
-    call = Call("plugin_host_call.v2", spec.plugin_action, {})
-    assert _requires_execution(call) is (spec.metadata["effect"] == "execute")
-
-
 def test_business_stream_is_transport_only_and_legacy_tasks_unchanged():
     from agent_py_agent.agent.plugin_host.action_specs import action_spec
     assert composition.domain_name("business.events.stream") == "business"
@@ -34,13 +21,6 @@ def test_business_stream_is_transport_only_and_legacy_tasks_unchanged():
     assert action_spec("tasks.list").capabilities == {"tasks.read"}
 
 
-def test_new_business_caps_do_not_gift_old_execution_or_human_gate():
-    from agent_py_agent.agent.plugin_host.action_specs import required_capabilities
-    for spec in business_action_specs().values():
-        required = required_capabilities(spec.plugin_action, {})
-        if spec.metadata['effect'] == 'execute':
-            assert 'execute' in required
-    assert 'interactions.respond' in required_capabilities('business.approvals.decide', {})
 
 
 def business_heartbeat():
@@ -90,47 +70,10 @@ def test_business_approval_normalization_is_reissued_by_original_issuer(producti
         normalize(replace(original))
 
 
-def test_actual_business_plugin_uses_shared_space_service(production_host):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.agent.user_space.home_layout import home_paths
-    from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
-    server, _, owner, *_ = production_host
-    server.agent = SimpleNamespace(config=AgentConfig(business_spaces_enabled=True), home_paths=home_paths_with_owner(home_paths(owner.root), owner))
-    created = production_call(production_host, 'business.spaces.create', {'name': '插件空间'}, key='plugin-business-create')
-    fetched = production_call(production_host, 'business.spaces.get', {'space_id': created['space_id']})
-    assert fetched['space']['name'] == '插件空间'
-    assert 'spaces.create' in production_call(production_host, 'business.system.capabilities')['supported_actions']
 
 
-# LLM: 冷/热接线同守准确九项执行不可用，保留全目录与无副作用验证，不能将声明目录当完整执行支持。
-# 函数用途: 验证读取/控制接线不依赖暖Agent且执行动作始终关闭。
-@pytest.mark.parametrize('enabled', [None, True, False], ids=['cold-gateway', 'bound-enabled', 'bound-disabled'])
-def test_business_host_wiring_does_not_require_a_warm_agent(production_host, enabled):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_plugin_actions
-    server, _, owner, *_ = production_host
-    if enabled is not None:
-        server.agent = SimpleNamespace(config=SimpleNamespace(business_spaces_enabled=enabled))
-    backend = composition.business_port(server.plugin_host.composition.ports)
-    before = sorted(path.relative_to(owner.root) for path in owner.root.rglob('*'))
-    readiness = {action: backend.ready(action) for action in business_plugin_actions()}
-    assert readiness == {action: enabled is not False and action not in UNREADY_BUSINESS_ACTIONS
-                         for action in business_plugin_actions()}
-    assert not backend.ready('business.unregistered.action')
-    assert backend._services == {}
-    assert sorted(path.relative_to(owner.root) for path in owner.root.rglob('*')) == before
-    if enabled is None:
-        assert server.agent is None
 
 
-def test_business_host_wiring_requires_original_gateway_root(production_host, monkeypatch):
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_plugin_actions
-    backend = composition.business_port(production_host[0].plugin_host.composition.ports)
-    monkeypatch.setattr(backend.resources, 'root', None)
-    assert not any(backend.ready(action) for action in business_plugin_actions())
 
 
 def plugin_observation_task(production_host, *, user=None):
@@ -148,7 +91,7 @@ def plugin_observation_task(production_host, *, user=None):
 
     server, _, owner, *_ = production_host
     if server.agent is None:
-        server.agent = SimpleNamespace(config=AgentConfig(business_spaces_enabled=True),
+        server.agent = SimpleNamespace(config=AgentConfig(),
             home_paths=home_paths_with_owner(home_paths(owner.root), owner))
     backend = composition.business_port(server.plugin_host.composition.ports)
     before = set(backend._services)
@@ -218,46 +161,6 @@ def test_observation_plugin_query_uses_owner_service_and_null_workflow(productio
     assert status == 404 and denied['error']['code'] == 'OBSERVATION_NOT_FOUND'
 
 
-@pytest.mark.parametrize('burst', [1, 9])
-def test_observation_plugin_real_sse_and_request_local_eight_event_bound(production_host, burst):
-    from agent_py_agent.agent.gateway_parts.business_api import bind_business_context
-    from agent_py_agent.agent.gateway_parts.business_event_stream import stream_business_events
-    from agent_py_agent.agent.plugin_host.business_action_specs import standalone_schema
-    from agent_py_agent.agent.plugin_host.schemas import validate_object
-    from agent_py_agent.tests.test_mega_business_api_actions import seed_observed_runtime
-
-    services, task = plugin_observation_task(production_host)
-    runtime, run = seed_observed_runtime(services, task)
-    events = [runtime.append_event(event_type='attempt.progress', attempt_id=run['attempt_id'],
-        agent_run_id=run['agent_run_id'], task_run_id=run['task_run_id']) for _ in range(burst)]
-    conn, response = open_plugin_observation(production_host)
-    try:
-        assert response.status == 200, response.read()
-        assert response.getheader('Content-Type').startswith('text/event-stream')
-        name, frame = read_business_sse(response)
-        assert name == 'business' and isinstance(frame, dict)
-        assert frame['stream_item'] == 'snapshot' and frame['payload']['tasks'][0]['task_id'] == task.task_id
-        validate_object(frame, standalone_schema({'$ref': '#/$defs/EventView'}))
-        with runtime._runtime_connection() as connection:
-            expected = [row[0] for row in connection.execute('SELECT event_id FROM runtime_events ORDER BY seq')]
-        received = []
-        for _ in expected:
-            name, frame = read_business_sse(response)
-            assert name == 'business', frame
-            validate_object(frame, standalone_schema({'$ref': '#/$defs/EventView'}))
-            assert frame['stream_item'] == 'event'
-            received.append(frame['event_id'])
-        assert received == expected
-        assert frame['event_id'] == events[-1]['event_id'] and frame['attempt_id'] == run['attempt_id']
-    finally:
-        response.close()
-        conn.close()
-    assert not hasattr(services, 'stream_transport'), 'Plugin不能改变共享原生服务的缓冲配置'
-    context = bind_business_context(services.host, authorize=lambda _a, _f: True)
-    native = stream_business_events({'request_id': 'native-after-plugin', 'filter': {}},
-        authenticated_context=context, services=services)
-    assert native.max_pending == 128
-    assert services.host.conversation_store.session_tasks.require(task.task_id).status == task.status
 
 
 # LLM: 探针只记录本安装的真实流；前一测试已关闭流仍走原撤权门，不能把其正常401混进本次锁竞争断言。
@@ -376,90 +279,10 @@ def scoped_authorized(host, action, payload=None, *, user=None, key=None):
     return issuer.authorize(issuer.ingress(host[1]), decode_call(json.dumps(request).encode()))
 
 
-def native_scope_rows(host, *, user=None):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.conversation.business_contracts import (
-        BusinessContextIntent,
-        BusinessExecutionContext,
-    )
-    from agent_py_agent.agent.conversation.host_actor import HostChannelActor
-    from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
-    from agent_py_agent.agent.gateway_parts.business_api import (
-        _BusinessBackgroundService,
-        bind_business_context,
-    )
-
-    if user:
-        production_call(host, 'users.local.create', {'user_id': user}, key='scope-create-' + user, status=201)
-    services, allowed = plugin_observation_task(host, user=user)
-    store = services.host.conversation_store
-    source = store.threads.create(owner_id=services.owner_id, owner_home=str(services.owner_home))
-    actor = HostChannelActor(services.owner_id, source.thread_id, 'native-original-request',
-        'feishu', 'native-chat', 'native-human')
-    context = bind_business_context(services.host, authorize=lambda _a, _f: True, actor=actor)
-    native = _BusinessBackgroundService(services, context)
-    # 真实原生服务创建，不给这些记录贴插件来源，也不复制已发行AuthorizedCall。
-    services.host.config.model_backend = 'echo'
-    controller = native.ensure_controller(actor=actor)['thread_id']
-    space = allowed.metadata['business_context']['space_id']
-    private_agent = native.create({'space_id': space, 'name': '原生私有后台身份'},
-        actor=actor, idempotency_key='native-private-agent')['agent']['thread_id']
-    private = store.session_tasks.create(SessionTaskDraft(source.thread_id, private_agent, '原生私有任务'),
-        business_context_intent=BusinessContextIntent(services.owner_id, space, None, None),
-        business_context_factory=lambda tid: BusinessExecutionContext(services.owner_id, space,
-            None, tid, 0, None, (), (), 'business-context.v1'))
-    store.messages.append({'thread_id': controller, 'role': 'assistant', 'content': 'NATIVE_PRIVATE_MESSAGE'})
-    return SimpleNamespace(services=services, allowed=allowed, private=private,
-        controller=controller, agent=private_agent, native=native, actor=actor, space=space)
 
 
-@pytest.mark.parametrize('user', [None, 'alice'], ids=['main', 'alice'])
-def test_scope_installation_only_denies_private_controller_on_legacy_and_business(production_host, user):
-    from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
-
-    case = native_scope_rows(production_host, user=user)
-    for action, payload in [('conversations.messages.list', {'thread_id': case.controller}),
-                            ('business.messages.list', {'target': {'kind': 'controller', 'id': case.controller}})]:
-        request = {'schema': 'plugin_host_call.v2', 'action': action, 'payload': payload}
-        if user:
-            request['as_user'] = {'user_id': user}
-        status, result = http_request(production_host[0], production_host[1], request)
-        assert status in {403, 404}, (action, result)
-        assert 'NATIVE_PRIVATE_MESSAGE' not in str(result)
 
 
-@pytest.mark.parametrize('user', [None, 'alice'], ids=['main', 'alice'])
-def test_scope_mixed_lists_tree_runtime_and_stream_keep_only_original_installation(production_host, user):
-    from agent_py_agent.tests.test_mega_business_api_actions import seed_observed_runtime
-
-    case = native_scope_rows(production_host, user=user)
-    runtime, permitted_run = seed_observed_runtime(case.services, case.allowed)
-    _, private_run = seed_observed_runtime(case.services, case.private)
-    permitted_event = runtime.append_event(event_type='attempt.progress', attempt_id=permitted_run['attempt_id'],
-        agent_run_id=permitted_run['agent_run_id'], task_run_id=permitted_run['task_run_id'])
-    private_event = runtime.append_event(event_type='attempt.progress', attempt_id=private_run['attempt_id'],
-        agent_run_id=private_run['agent_run_id'], task_run_id=private_run['task_run_id'])
-    listed = production_call(production_host, 'business.tasks.list', user=user)
-    assert [row['task_id'] for row in listed['items']] == [case.allowed.task_id]
-    executions = production_call(production_host, 'business.executions.list', user=user)
-    assert [row['run_id'] for row in executions['items']] == ['observed-' + case.allowed.task_id]
-    tree = production_call(production_host, 'business.agent_tree.get', {'space_id': case.space}, user=user)
-    assert case.agent not in str(tree) and case.controller not in str(tree)
-    events = production_call(production_host, 'business.events.list', user=user)
-    assert {row['task_id'] for row in events['events']} == {case.allowed.task_id}
-    assert permitted_event['event_id'] in {row['event_id'] for row in events['events']}
-    assert private_event['event_id'] not in {row['event_id'] for row in events['events']}
-    authorized = scoped_authorized(production_host, 'business.events.stream',
-        {'request_id': 'scope-stream', 'filter': {}}, user=user)
-    backend = composition.business_port(production_host[0].plugin_host.composition.ports)
-    iterator = backend.stream(authorized)
-    try:
-        snapshot = next(iterator)
-        assert [row['task_id'] for row in snapshot['payload']['tasks']] == [case.allowed.task_id]
-        assert case.private.task_id not in str(snapshot)
-    finally:
-        iterator.close()
 
 
 def test_scope_plugin_actor_is_original_and_factory_read_discovery_creates_no_thread(production_host):
@@ -513,49 +336,8 @@ def test_scope_plugin_background_create_replay_and_controller_keep_validated_pro
     assert context.actor is authorized
 
 
-@pytest.fixture
-def explicit_scope_host(monkeypatch, request):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
-    from agent_py_agent.tests import test_plugin_host_v2_grants as grants
-
-    original = grants.installed_grant
-
-    def installed(*args, **kwargs):
-        result = original(*args, **kwargs)
-        controller = BackgroundAgentService._controller_id(None, SimpleNamespace(owner_id=result[0].owner_id))
-        result[-1]['threads']['explicit_ids'] = ['thread-explicit-native', controller]
-        return result
-
-    monkeypatch.setattr(grants, 'installed_grant', installed)
-    return request.getfixturevalue('production_host')
 
 
-@pytest.mark.parametrize('user', [None, 'alice'], ids=['main', 'alice'])
-def test_scope_explicit_native_and_original_installation_messages_are_usable(explicit_scope_host, user):
-    from dataclasses import replace
-
-    from agent_py_agent.agent.conversation.models import ConversationThread
-    from agent_py_agent.agent.conversation.store_threads import create_thread_atomic
-
-    host = explicit_scope_host
-    if user:
-        production_call(host, 'users.local.create', {'user_id': user}, key='explicit-create-alice', status=201)
-    services, task = plugin_observation_task(host, user=user)
-    store = services.host.conversation_store
-    native = create_thread_atomic(store.threads, ConversationThread(thread_id='thread-explicit-native',
-        canonical_user_id=services.owner_id, owner_id=services.owner_id,
-        owner_home=str(services.owner_home), title='明确授权的原生线程', metadata={'business_controller': True}))
-    for tid in (native.thread_id, task.target_thread_id):
-        row = store.threads.require(tid)
-        store.threads.write(replace(row, metadata={**row.metadata, 'business_controller': True}))
-        store.messages.append({'thread_id': tid, 'role': 'assistant', 'content': 'PERMITTED_' + tid})
-        legacy = production_call(host, 'conversations.messages.list', {'thread_id': tid}, user=user)
-        business = production_call(host, 'business.messages.list',
-            {'target': {'kind': 'controller', 'id': tid}}, user=user)
-        assert 'PERMITTED_' + tid in str(legacy)
-        assert 'PERMITTED_' + tid in str(business)
 
 
 def revoke_business_installation(host):
@@ -620,88 +402,8 @@ def test_scope_live_revocation_stops_disclosure_and_origin_effect(production_hos
     assert store.threads.list_report(limit=0) == before
 
 
-@pytest.mark.parametrize('kind', ['native', 'other-installation', 'inactive'])
-def test_scope_explicit_existing_controllers_are_never_retagged_or_reactivated(explicit_scope_host, kind):
-    from dataclasses import replace
-
-    case = native_scope_rows(explicit_scope_host)
-    store = case.services.host.conversation_store
-    row = store.threads.require(case.controller)
-    if kind == 'other-installation':
-        row = replace(row, metadata={**row.metadata, 'plugin_host_v2': {
-            'installation_ref': 'original-other-installation', 'revision': 1, 'workspace_ref': 'default'}})
-    elif kind == 'inactive':
-        row = replace(row, status='archived')
-    store.threads.write(row)
-    # 先用合法写动作建立本安装的真实来源，不能借现有总控作假身份。
-    production_call(explicit_scope_host, 'business.background_agents.create',
-        {'space_id': case.space, 'name': '合法插件身份'}, key='controller-original-source')
-    before = store.storage.thread_path(case.controller).read_bytes()
-    result = production_call(explicit_scope_host, 'business.controllers.ensure', key='existing-controller')
-    assert result == {'agent_id': case.controller, 'thread_id': case.controller, 'created': False}
-    assert production_call(explicit_scope_host, 'business.controllers.get')['available'] is (kind != 'inactive')
-    assert store.storage.thread_path(case.controller).read_bytes() == before
 
 
-# LLM: 使用真实claim发布口和完整task/run/attempt绑定；只构造隔离测试运行态，不删去插件来源隔离反例。
-# 函数用途: 核合法原任务能显示精确执行，私有任务即使有完整运行证据也不泄露。
-@pytest.mark.parametrize('permitted', [False, True], ids=['private-task', 'original-task'])
-def test_scope_agent_detail_filters_current_execution_using_original_task_and_run(production_host, permitted):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.conversation.business_contracts import (
-        BusinessContextIntent,
-        BusinessExecutionContext,
-    )
-    from agent_py_agent.agent.conversation.claim_execution_binding import (
-        ClaimExecutionBinding,
-        bind_claim_execution,
-        publish_claim_runtime_authority,
-    )
-    from agent_py_agent.agent.conversation.session_tasks import (
-        SESSION_TASK_ACCEPTED,
-        SessionTaskDraft,
-        SessionTaskUpdate,
-    )
-    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
-
-    case = native_scope_rows(production_host)
-    created = production_call(production_host, 'business.background_agents.create',
-        {'space_id': case.space, 'name': '可见身份的准确执行'}, key='current-execution-agent')
-    agent_id = created['agent']['agent_id']
-    store = case.services.host.conversation_store
-    sender = case.allowed.sender_thread_id if permitted else case.actor.source_thread_id
-    task = store.session_tasks.create(SessionTaskDraft(sender, agent_id, '当前执行范围检查'),
-        business_context_intent=BusinessContextIntent(case.services.owner_id, case.space, None, None),
-        business_context_factory=lambda tid: BusinessExecutionContext(case.services.owner_id, case.space,
-            None, tid, 0, None, (), (), 'business-context.v1'))
-    run_id = 'observed-' + task.task_id
-    runtime = RuntimeRepository(runtime_db_path(case.services.owner_home))
-    run = runtime.record_run_creation(owner_id=case.services.owner_id, conversation_task_id=task.task_id,
-        run_id=run_id, thread_id=agent_id, attempt_status='running', task_run_metadata={
-            'business_context': task.metadata['business_context'], 'session_task_ref': task.task_id})
-    store.session_tasks.bind_execution(task.task_id, task_run_id=run['task_run_id'], target_thread_id=agent_id)
-    store.session_tasks.advance(task.task_id, SessionTaskUpdate(
-        status=SESSION_TASK_ACCEPTED, conversation_request_id='invocation-' + task.task_id))
-    case.services.host.subagents = SimpleNamespace(runtime_db=runtime)
-    claim = store.claims.acquire({'thread_id': agent_id, 'task_id': task.task_id})
-    assert claim is not None
-    with bind_claim_execution(ClaimExecutionBinding(store.claims, agent_id, claim['claim_id'], agent_id)):
-        publish_claim_runtime_authority({'invocation_run_id': 'invocation-' + task.task_id,
-            'task_id': task.task_id, 'run_id': run_id, 'agent_run_id': run['agent_run_id'],
-            'attempt_id': run['attempt_id']})
-    with runtime.transaction() as connection:
-        connection.execute("UPDATE agent_runs SET status='running' WHERE agent_run_id=?", (run['agent_run_id'],))
-    result = production_call(production_host, 'business.background_agents.get', {'agent_id': agent_id})
-    if permitted:
-        assert result['current_execution']['run_id'] == run_id
-        assert result['current_execution']['task_id'] == task.task_id
-        assert [row['task_id'] for row in result['pending_tasks']] == [task.task_id]
-    else:
-        assert result['current_execution'] is None
-        assert result['pending_tasks'] == []
-        assert task.task_id not in str(result) and run_id not in str(result)
 
 
 def test_private_business_approval_reader_is_wired_without_gifting_complete_coverage(production_host):
@@ -712,7 +414,7 @@ def test_private_business_approval_reader_is_wired_without_gifting_complete_cove
     from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
 
     server, _, owner, *_ = production_host
-    server.agent = SimpleNamespace(config=AgentConfig(business_spaces_enabled=True),
+    server.agent = SimpleNamespace(config=AgentConfig(),
         home_paths=home_paths_with_owner(home_paths(owner.root), owner))
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 

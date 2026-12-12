@@ -14,8 +14,6 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.conversation import store_tasks
-from agent_py_agent.agent.conversation.background_idle_evidence import idle_activity_evidence
-from agent_py_agent.agent.conversation.background_team_lifecycle import BACKGROUND_IDENTITY_KEY
 from agent_py_agent.agent.conversation.business_contracts import BackgroundAgentIdentity
 from agent_py_agent.agent.conversation.models import MODEL_HIDDEN_THREAD_FIELDS, ConversationThread
 from agent_py_agent.agent.conversation.named_work import _resolve_named_work_kind
@@ -399,39 +397,6 @@ def test_blocked_link_is_never_marked_and_still_reports_running(tmp_path, monkey
         assert store.threads.require(thread_id).interrupted_task_ids == siblings
 
 
-# 设计用例 11（成员语义）：命名工作查找、空闲退役仍看到停放链接；停放不推进 updated_at 与历史版本。
-def test_membership_readers_still_see_marked_links_and_parking_keeps_recency(tmp_path):
-    store, thread_id = _store(tmp_path)
-    siblings = _park(store, thread_id, 40)
-    goal = "gwreq-fc-goal"
-    store.tasks.bind({"thread_id": thread_id, "task_id": goal, "goal": "周报核对", "status": "active",
-                      "work_kind": "goal", "work_name": "weekly"})
-    assert store.tasks.update_status({"task_id": goal, "status": "interrupted", "expected_status": "active"})
-    assert store.threads.require(thread_id).interrupted_task_ids == (*siblings, goal)
-    store.goals.create({"thread_id": thread_id, "task_id": goal, "objective": "周报核对", "name": "weekly"})
-    assert _resolve_named_work_kind(store, thread_id, "weekly") == ("goal", "")
-
-    bg_store = ConversationStore(tmp_path / "bg" / "conversations")
-    home = SimpleNamespace(owner_id="local/alice", owner_kind="member", owner_provider="local",
-                           owner_home_dir=tmp_path / "bg", owner_scheduler_dir=tmp_path / "bg" / "scheduler")
-    host = SimpleNamespace(conversation_store=bg_store, home_paths=home,
-                           idle_subagent_workspace=tmp_path / "bg" / "subagents")
-    identity = BackgroundAgentIdentity("bg", "origin", None, None, "available", "reuse", 1)
-    bg_store.threads.write(ConversationThread(
-        "bg", "alice", owner_id=home.owner_id, owner_home=str(tmp_path / "bg"), created_at=100, updated_at=200,
-        metadata={BACKGROUND_IDENTITY_KEY: identity.to_dict()}))
-    ids = tuple(f"gwreq-fc-bg-{number:04d}" for number in range(1, 41))
-    for task_id in ids:
-        bg_store.tasks.bind({"thread_id": "bg", "task_id": task_id, "goal": task_id, "status": "active", "now": 300})
-    bound = bg_store.threads.require("bg")
-    for task_id in ids:
-        assert bg_store.tasks.update_status({"task_id": task_id, "status": "interrupted",
-                                             "expected_status": "active", "now": 400})
-    parked = bg_store.threads.require("bg")
-    assert parked.interrupted_task_ids == ids
-    assert (parked.active_task_ids, parked.updated_at, parked.task_history_version) == (
-        bound.active_task_ids, bound.updated_at, bound.task_history_version)
-    assert idle_activity_evidence(host, parked, now=1000, idle_seconds=100).reason == "idle_thread_tasks_outstanding"
 
 
 # 设计用例 11（序列化）：无停放链接时线程字节与旧格式相同；标记不进入模型上下文，重开后字节回到原样；坏形状按空处理。

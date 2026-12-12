@@ -4,6 +4,12 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from agent_py_agent.tests.test_acceptance_observation_projections import (
+    background_http,
+    client_for,
+    isolated_home,
+    sampled_owner,
+)
 
 from agent_py_agent.agent.agent_core.model.call_runtime import (
     model_call_summary,
@@ -12,12 +18,6 @@ from agent_py_agent.agent.agent_core.model.call_runtime import (
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.contracts.model_call_ledger import ModelCallLedger, ModelCallStartedParams
 from agent_py_agent.tests import test_v13_w0_observation_readers as original
-from agent_py_agent.tests.test_acceptance_observation_projections import (
-    background_http,
-    client_for,
-    isolated_home,
-    sampled_owner,
-)
 
 _FIXTURES = (background_http, isolated_home, sampled_owner)
 
@@ -93,31 +93,3 @@ def test_native_provider_usage_sums_cumulative_deltas_once_and_preserves_missing
         client_for(background_http).call("usage.get", {"filter": {"task_id": task.task_id}})["data"]
         == data
     )
-
-
-def test_uncached_requires_fields_from_every_provider_call_not_matching_subset_counts():
-    from agent_py_agent.agent.gateway_parts.business_api_v13_readers import _model_usage_measures
-
-    ledger = ModelCallLedger()
-    model = SimpleNamespace(_model_call_ledger=ledger)
-    for index, usage in enumerate(
-        [{"input_tokens": 100}, {"input_tokens_details": {"cached_tokens": 80}}]
-    ):
-        call = f"partial-{index}"
-        ledger.started(ModelCallStartedParams(call, "offline", "model", 17, request_id="request"))
-        record_model_call_finished(
-            ledger, call, ModelResponse(text="response", backend="offline", usage=usage)
-        )
-    summary = model_call_summary(model, request_id="request")
-    provider = summary["usage_breakdown"]["provider"]
-    assert (
-        provider["input_tokens_reported_call_count"]
-        == provider["cache_read_input_tokens_reported_call_count"]
-        == 1
-    )
-    assert provider["call_count"] == 2
-    actual, _ = _model_usage_measures(
-        summary, {"input_reported_calls": 0, "estimated_unfinished_calls": 0}
-    )
-    assert actual["input_tokens"] == 100 and actual["cached_input_tokens"] == 80
-    assert actual["uncached_input_tokens"] is None

@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import background_approval_views as views
 from agent_py_agent.tests.test_background_tool_approval import background as background
 from agent_py_agent.tests.test_mega_business_api_actions import background_http as background_http
 from agent_py_agent.tests.test_mega_business_api_actions import native_request
@@ -134,149 +133,16 @@ def target(native):
     return result['data']['agent']['agent_id']
 
 
-def test_real_wire_idle_background_interest_is_explicit_and_two_views_close_independently(background_http):
-    native, agent = background_http
-    agent_id = target(background_http)
-    common = {'conversation_id': 'view-source', 'operation': 'observe'}
-    a, b = {'agent_id': agent_id, 'view_id': 'view-a'}, {'agent_id': agent_id, 'view_id': 'view-b'}
-    assert not views.receiving(agent, agent_id)
-    for selected in (a, b):
-        status, result = call(background_http, '/client/agent-approval-view', {**common, 'view': selected})
-        assert status == 200 and result['root_task_id'] == '' and result['coverage'] == 'complete', result
-    assert views.receiving(agent, agent_id)
-    assert call(background_http, '/client/agent-approval-view', {**common, 'operation': 'close', 'view': a})[0] == 200
-    assert views.receiving(agent, agent_id)
-    assert call(background_http, '/client/agent-approval-view', {**common, 'operation': 'close', 'view': b})[0] == 200
-    assert not views.receiving(agent, agent_id)
 
 
-def test_real_wire_list_and_wrong_source_cannot_claim_or_revoke_view(background_http):
-    _, agent = background_http
-    agent_id = target(background_http)
-    selected = {'agent_id': agent_id, 'view_id': 'view-a'}
-    body = {'conversation_id': 'view-source', 'operation': 'observe', 'view': selected}
-    assert call(background_http, '/client/agent-approval-view', body)[0] == 200
-    for payload in ({**body, 'conversation_id': 'other-session'},
-                    {**body, 'view': {**selected, 'agent_id': 'not-a-real-thread'}},
-                    {**body, 'view': {**selected, 'owner_id': 'other'}}):
-        status, result = call(background_http, '/client/agent-approval-view', payload)
-        assert status >= 400 and result.get('ok') is False, result
-    assert views.receiving(agent, agent_id)
 
 
-def test_view_expiry_and_original_binding_change_reject_old_decision(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation import ConversationStore
-    from agent_py_agent.agent.conversation.models import ChannelBinding
-    store = ConversationStore(tmp_path / 'conversation')
-    source = store.threads.get_or_create({'channel': 'chat', 'channel_conversation_id': 'source',
-        'channel_user_id': 'self', 'canonical_user_id': 'self', 'owner_id': 'local/main'})
-    agent = SimpleNamespace(conversation_store=store, home_paths=SimpleNamespace(owner_id='local/main'))
-    binding = {'view_id': 'view-a', 'source_thread_id': source.thread_id, 'actor_id': 'self', 'conversation_id': 'source'}
-    views.renew(agent, 'target-thread', binding)
-    assert views.receiving(agent, 'target-thread')
-    with views.decision_scope(agent, 'target-thread', binding):
-        pass
-    views.close(agent, 'target-thread', binding)
-    with pytest.raises(ValueError, match='INACTIVE'):
-        with views.decision_scope(agent, 'target-thread', binding):
-            pytest.fail('closed view entered original approval engine')
-    views.renew(agent, 'target-thread', binding)
-    monkeypatch.setattr(views.time, 'time', lambda: 10**12)
-    assert not views.receiving(agent, 'target-thread')
-    assert not views._path(agent, 'target-thread').exists()
-    with pytest.raises(ValueError, match='INACTIVE'):
-        with views.decision_scope(agent, 'target-thread', binding):
-            pytest.fail('expired view entered original approval engine')
 
 
-def test_expired_read_cannot_delete_concurrently_renewed_seat(tmp_path, monkeypatch):
-    import threading
-
-    from agent_py_agent.agent.conversation import ConversationStore
-    store = ConversationStore(tmp_path / 'conversation')
-    source = store.threads.get_or_create({'channel': 'chat', 'channel_conversation_id': 'source',
-        'channel_user_id': 'self', 'canonical_user_id': 'self', 'owner_id': 'local/main'})
-    agent = SimpleNamespace(conversation_store=store, home_paths=SimpleNamespace(owner_id='local/main'))
-    binding = {'view_id': 'old-seat', 'source_thread_id': source.thread_id, 'actor_id': 'self', 'conversation_id': 'source'}
-    views.renew(agent, 'target-thread', binding)
-    monkeypatch.setattr(views.time, 'time', lambda: 10**12)
-    observed, renewed = threading.Event(), threading.Event()
-    read = views._read
-    result = []
-
-    def pause_expired_read(selected_agent, thread_id):
-        row = read(selected_agent, thread_id)
-        if threading.current_thread().name == 'expired-reader' and not observed.is_set():
-            observed.set()
-            assert renewed.wait(3)
-        return row
-
-    monkeypatch.setattr(views, '_read', pause_expired_read)
-    worker = threading.Thread(name='expired-reader', target=lambda: result.append(views.receiving(agent, 'target-thread')))
-    worker.start()
-    try:
-        assert observed.wait(3)
-        views.renew(agent, 'target-thread', {**binding, 'view_id': 'new-seat'})
-    finally:
-        renewed.set()
-        worker.join(timeout=3)
-    assert not worker.is_alive()
-    assert result == [True]
-    assert set(read(agent, 'target-thread')) == {'new-seat'}
 
 
-def test_interest_capacity_is_bounded_and_expired_seats_can_be_reclaimed(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation import ConversationStore
-    store = ConversationStore(tmp_path / 'conversation')
-    agent = SimpleNamespace(conversation_store=store, home_paths=SimpleNamespace(owner_id='local/main'))
-    for number in range(8):
-        views.renew(agent, 'target-thread', {'view_id': f'view-{number}', 'source_thread_id': 'source',
-            'actor_id': 'self', 'conversation_id': 'session'})
-    with pytest.raises(ValueError, match='LIMIT'):
-        views.renew(agent, 'target-thread', {'view_id': 'ninth-view', 'source_thread_id': 'source',
-            'actor_id': 'self', 'conversation_id': 'session'})
-    monkeypatch.setattr(views.time, 'time', lambda: 10**12)
-    views.renew(agent, 'target-thread', {'view_id': 'new-view', 'source_thread_id': 'source',
-        'actor_id': 'self', 'conversation_id': 'session'})
-    assert len(views._read(agent, 'target-thread')) == 1
 
 
-def test_close_serializes_after_original_decision_boundary_then_rejects_late_scope(tmp_path):
-    import threading
-
-    from agent_py_agent.agent.conversation import ConversationStore
-    store = ConversationStore(tmp_path / 'conversation')
-    source = store.threads.get_or_create({'channel': 'chat', 'channel_conversation_id': 'source',
-        'channel_user_id': 'self', 'canonical_user_id': 'self', 'owner_id': 'local/main'})
-    agent = SimpleNamespace(conversation_store=store, home_paths=SimpleNamespace(owner_id='local/main'))
-    binding = {'view_id': 'view-a', 'source_thread_id': source.thread_id, 'actor_id': 'self', 'conversation_id': 'source'}
-    views.renew(agent, 'target-thread', binding)
-    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
-
-    def decide():
-        with views.decision_scope(agent, 'target-thread', binding):
-            entered.set()
-            assert release.wait(3)
-
-    def leave():
-        views.close(agent, 'target-thread', binding)
-        closed.set()
-
-    decision = threading.Thread(target=decide)
-    leaving = threading.Thread(target=leave)
-    decision.start()
-    try:
-        assert entered.wait(3)
-        leaving.start()
-        assert not closed.wait(.05)
-    finally:
-        release.set()
-        decision.join(3)
-        leaving.join(3)
-    assert closed.is_set() and not decision.is_alive() and not leaving.is_alive()
-    with pytest.raises(ValueError, match='INACTIVE'):
-        with views.decision_scope(agent, 'target-thread', binding):
-            pytest.fail('closed interest entered original approval engine')
 
 
 def test_reenter_same_pending_request_uses_new_interest_ui_key_without_reusing_old_callback():
@@ -345,47 +211,3 @@ def test_real_wire_cursor_continues_the_original_authorized_view(background_http
         continuation['cursor'] = result['next_cursor']
     else:
         pytest.fail('原授权视图续页未到达目录尾')
-
-
-@pytest.mark.parametrize('failed_read', [1, 2])
-def test_real_wire_unavailable_task_link_is_not_a_complete_empty_view(background_http, monkeypatch, failed_read):
-    from agent_py_agent.agent.gateway_parts import background_approval_view as approvals
-
-    _, agent = background_http
-    agent_id = target(background_http)
-    store = agent.conversation_store
-    store.tasks.bind({'thread_id': agent_id, 'task_id': 'root-wire-unavailable', 'status': 'active', 'goal': '原任务'})
-    store.tasks.select_workspace_task({'thread_id': agent_id, 'task_id': 'root-wire-unavailable'})
-    path = '/client/agent-approval-view'
-    body = {'conversation_id': 'view-source', 'operation': 'observe',
-            'view': {'agent_id': agent_id, 'view_id': 'wire-unavailable'}}
-    status, first = call(background_http, path, body)
-    assert status == 200 and first['coverage'] == 'complete' and first['root_task_id'] == 'root-wire-unavailable', first
-
-    read_root = approvals._current_root
-    reads = 0
-
-    def read_with_transient_failure(owner_agent, thread):
-        nonlocal reads
-        reads += 1
-        if reads != failed_read:
-            return read_root(owner_agent, thread)
-        with monkeypatch.context() as fault:
-            fault.setattr(owner_agent.conversation_store.tasks, 'load_report',
-                lambda _: (None, {'error_type': 'OSError'}))
-            return read_root(owner_agent, thread)
-
-    monkeypatch.setattr(approvals, '_current_root', read_with_transient_failure)
-    status, failed = call(background_http, path, body)
-    assert status == 503 and failed['error_code'] == 'BACKGROUND_APPROVAL_ROOT_UNAVAILABLE', failed
-    assert 'coverage' not in failed and views.receiving(agent, agent_id)
-    status, recovered = call(background_http, path, body)
-    assert status == 200 and recovered['root_task_id'] == first['root_task_id'], recovered
-
-    reads = failed_read - 1
-    status, rejected = call(background_http, '/client/agent-permission', {
-        'conversation_id': body['conversation_id'],
-        'background_view': {**body['view'], 'root_task_id': first['root_task_id']},
-        'run_id': 'must-not-reach-approval-engine', 'request': {}, 'decision': {},
-    })
-    assert status == 503 and rejected['error_code'] == 'BACKGROUND_APPROVAL_ROOT_UNAVAILABLE', rejected

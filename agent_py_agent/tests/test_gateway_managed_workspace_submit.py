@@ -185,62 +185,6 @@ def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, 
     assert not list(server.paths.inbox.glob("*.json")) and not list((server.paths.root / "input_receipts").glob("*.json"))
 
 
-@pytest.mark.parametrize("credential,delegated", [("local", False), ("deployment", True)])
-def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(portal, credential, delegated):
-    from agent_py_agent.agent.gateway_parts.control_service import _request_agent_or_base
-
-    server, base, accounts, _ = portal
-    cwd = _workspace(accounts, "alice")
-    declaration = {"cwd": str(cwd), "roots": [str(cwd.parent)]}
-    params = {"goal": "请概述此项目", "workspace": declaration}
-    if delegated:
-        params["delegated_scope"] = {"mode": "read_only"}
-    status, response = _call(portal, "sessions.submit", params, credential=credential)
-    assert status == 202 and response["state"] == "accepted", response
-    accepted = response["data"]
-    assert accepted["owner_id"] == accounts.owner_home("alice").owner_id
-    assert accepted["workspace_path"] == str(cwd.resolve())
-    assert accepted["workspace_roots"] == [str(cwd.parent.resolve())]
-    request_id = accepted["request_id"]
-    receipt = read_gateway_input_receipt(server.paths, request_id, snapshot_only=True)
-    pending = read_json_file(server.paths.inbox / f"{request_id}.json")
-    assert receipt.state == "queued" and pending == receipt.prepared_request
-    assert pending["conversation"]["thread_id"] == accepted["thread_id"]
-    assert ("host_delegated_scope.v1" in pending["metadata"]) is delegated
-    original_pool = getattr(base, "_managed_owner_pool", None)
-    with ExitStack() as status_leases:
-        assert _request_agent_or_base(base, pending, server.paths, status_leases) is None
-    assert getattr(base, "_managed_owner_pool", None) is original_pool
-    with ExitStack() as lease:
-        managed = _resolve_request_agent(base, pending, lease, managed_paths=server.paths)
-        assert managed is not base
-        assert managed._managed_owner_generation.user_id == "alice"
-        assert managed.home_paths.owner_id == accepted["owner_id"]
-        thread = managed.conversation_store.threads.require(accepted["thread_id"])
-        assert thread.cwd == accepted["workspace_path"]
-        assert thread.runtime_workspace_roots == tuple(accepted["workspace_roots"])
-        assert managed.tools.owner_scope_root == str(accounts.owner_home("alice").home_dir)
-        assert not managed.conversation_store.storage.message_path(thread.thread_id).exists()
-    with ExitStack() as status_leases:
-        assert _request_agent_or_base(base, pending, server.paths, status_leases) is managed
-    retry_status, retry = _call(portal, "sessions.submit", params, credential=credential)
-    assert retry_status == 202 and retry["data"] == accepted
-    status, conflict = _call(portal, "sessions.submit", {**params, "goal": "另一个输入"}, credential=credential)
-    assert status == 409 and conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT"
-
-    status, own = _call(portal, "sessions.list", {"include_inflight": False}, credential=credential)
-    assert status == 200, own
-    assert [item["thread_id"] for item in own["data"]["items"]] == [accepted["thread_id"]]
-    status, own_space = _call(portal, "sessions.space.get", credential=credential)
-    assert status == 200 and own_space["data"]["space_id"] is None, own_space
-    status, other = _call(portal, "sessions.list", {"include_inflight": False}, user="bob")
-    assert status == 200 and other["data"]["items"] == [], other
-    cwd.rename(cwd.with_name("old-project"))
-    cwd.mkdir()
-    status, drift = _call(portal, "sessions.submit", params, credential=credential)
-    assert status == 400 and drift["error"]["code"] == "GATEWAY_WORKSPACE_INVALID", drift
-    assert drift["effect_outcome"] == "not_started"
-    assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True).prepared_request == pending
 
 
 @pytest.mark.parametrize("account", ["enabled", "disabled", "deleted"])

@@ -9,7 +9,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,12 +30,10 @@ from ..gateway_parts.io import (
 )
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import task_history
-from .business_access import BusinessError
 from .capability_selection_state import TaskCapabilitySelection
 from .host_actor import HostActorError, HostChannelActor
 from .host_message_context import HostMessageContextBinding
 from .store_index import _file_fingerprint
-from .store_progress import background_publication_admission
 
 
 # LLM: 身份只来自 typed keyword；已有主根不能被新发言人覆盖，旧未知根不自动补认。
@@ -1009,53 +1007,49 @@ class TaskStore:
         task_id = str(request.get("task_id") or "")
         if not task_id:
             raise ValueError("task_id is required")
-        with ExitStack() as admitted:
-            try:
-                admitted.enter_context(background_publication_admission(self, thread))
-            except BusinessError as error:
-                # 退役后只回读同一已终结链接，不恢复旧 active 快照或更新线程索引。
-                if error.code != "AGENT_NOT_AVAILABLE" or error.details.get("identity_state") != "retired":
-                    raise
-                existing, _error = self.load_report(task_id)
-                if (existing is None or existing.task_id != task_id or existing.thread_id != thread.thread_id
-                        or existing.status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
-                        or self._require_thread(thread_id).owner_id != thread.owner_id):
-                    raise
+        from .retired_business import legacy_business_thread
+
+        if legacy_business_thread(thread):
+            existing, error = self.load_report(task_id)
+            if (error is None and existing is not None and existing.task_id == task_id
+                    and existing.thread_id == thread.thread_id
+                    and existing.status.strip().lower() in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES):
                 return existing
-            current = now(request.get("now"))
-            work_kind = str(request.get("work_kind") or "").strip().lower()
-            work_name = str(request.get("work_name") or "").strip()
-            request = _task_request_with_context_anchor(self, thread, request, work_kind=work_kind, work_name=work_name)
-            guard = (
-                self.named_work_transition_guard(thread.thread_id, work_kind, work_name)
-                if work_kind in {"audit", "goal"} and work_name
-                else nullcontext()
+            raise PermissionError("BACKGROUND_THREAD_RETIRED")
+        current = now(request.get("now"))
+        work_kind = str(request.get("work_kind") or "").strip().lower()
+        work_name = str(request.get("work_name") or "").strip()
+        request = _task_request_with_context_anchor(self, thread, request, work_kind=work_kind, work_name=work_name)
+        guard = (
+            self.named_work_transition_guard(thread.thread_id, work_kind, work_name)
+            if work_kind in {"audit", "goal"} and work_name
+            else nullcontext()
+        )
+        with guard:
+            if work_kind and work_name:
+                _assert_no_named_task_conflict(self, thread.thread_id, task_id, work_kind, work_name)
+            path = self.storage.task_path(task_id)
+            payload = update_json_file_atomic(
+                path,
+                lambda data: _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
+                    data,
+                    request=request,
+                    thread_id=thread.thread_id,
+                    task_id=task_id,
+                    current=current,
+                    path_exists=path.exists(),
+                    capability_selection=capability_selection,
+                ), host_channel_actor, thread), host_message_context).to_dict(),
             )
-            with guard:
-                if work_kind and work_name:
-                    _assert_no_named_task_conflict(self, thread.thread_id, task_id, work_kind, work_name)
-                path = self.storage.task_path(task_id)
-                payload = update_json_file_atomic(
-                    path,
-                    lambda data: _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
-                        data,
-                        request=request,
-                        thread_id=thread.thread_id,
-                        task_id=task_id,
-                        current=current,
-                        path_exists=path.exists(),
-                        capability_selection=capability_selection,
-                    ), host_channel_actor, thread), host_message_context).to_dict(),
-                )
-                link = ThreadTaskLink.from_dict(payload)
-                indexed_thread = self.update_thread_index(
-                    thread.thread_id,
-                    task_id,
-                    link.status,
-                    current,
-                )
-                sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
-                return link
+            link = ThreadTaskLink.from_dict(payload)
+            indexed_thread = self.update_thread_index(
+                thread.thread_id,
+                task_id,
+                link.status,
+                current,
+            )
+            sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
+            return link
 
     # LLM: 仅pending可领取；宿主身份、候选和准备时实际模型绑定摘要在I/O前写入原文件，claimed重启不会重新请求。
     # 函数用途: 在原任务事务内领取一次能力选择；未命中返回None，身份或执行权读取异常原样上抛。

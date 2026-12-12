@@ -20,7 +20,6 @@ from ..tooling.registry_auth import (
     normalize_tool_grants,
     snapshot_tool_grants,
 )
-from ..tooling.versioned_input_decoder import business_domain_actions, retired_tool_aliases
 from .model_capabilities import DIRECT_PARENT_TOOL_AUTHORITY_ATTR, CapabilityRequest
 from .model_task import SubAgentTask
 from .utils import _merge_list
@@ -289,21 +288,15 @@ def direct_parent_tool_authority(
     inter = intersect_tool_grants(req_norm, parent_grants)
     inter_ceilings = action_ceilings(inter)
     inter_bare = {entry for entry in inter if ":" not in entry}
-    domain_actions = business_domain_actions()
-    aliases = retired_tool_aliases()
     grantable_items: list[str] = []
     unavailable_items: list[str] = []
     for item in requested:
-        if item in {CATALOG_ONLY_TOOL_GRANT, "list_tools"} or item in aliases:
+        if item in {CATALOG_ONLY_TOOL_GRANT, "list_tools"}:
             single = normalize_tool_grants([item])
             ok = bool(single) and intersect_tool_grants(single, parent_grants) == single
         elif ":" in item:
             tool_part, sep, act_part = item.partition(":")
-            valid_domain_act = (
-                act_part in domain_actions[tool_part]
-                if tool_part in domain_actions
-                else (act_part in {"search", "catalog"} if tool_part == "tool_search" else True)
-            )
+            valid_domain_act = tool_part != "tool_search" or act_part in {"search", "catalog"}
             ok = (
                 bool(sep and tool_part and act_part and ":" not in act_part)
                 and valid_domain_act
@@ -313,11 +306,7 @@ def direct_parent_tool_authority(
             )
         elif item in req_ceilings:
             requested_acts = req_ceilings[item]
-            valid_acts = (
-                requested_acts <= frozenset(domain_actions[item])
-                if item in domain_actions
-                else (requested_acts <= frozenset({"search", "catalog"}) if item == "tool_search" else True)
-            )
+            valid_acts = item != "tool_search" or requested_acts <= {"search", "catalog"}
             ok = (
                 valid_acts
                 and item in inter_bare

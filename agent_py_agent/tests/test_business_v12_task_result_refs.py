@@ -10,9 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation.business_observability import public_result_refs
 from agent_py_agent.agent.conversation.runtime import delivery_result_artifacts
-from agent_py_agent.agent.conversation.session_task_report import TaskTurnOutcome, close_out_turn
+from agent_py_agent.agent.conversation.session_task_report import (
+    TaskTurnOutcome,
+    close_out_turn,
+    public_result_refs,
+)
 from agent_py_agent.tests.test_business_v12_background_scheduling import (  # noqa: F401 - pytest fixture
     assigned_task,
     native,
@@ -377,59 +380,3 @@ def test_corrupt_task_link_cannot_borrow_matching_owner_registry(native, monkeyp
     result = ok(native, 'tasks.get', {'task_id': tid})
     assert result['result_refs'] == [record.artifact_id]
     assert result['result_ref_coverage']['state'] == 'partial'
-
-
-def test_large_registry_read_is_bounded_once_and_keeps_frozen_refs(native, monkeypatch):  # noqa: F811
-    from agent_py_agent.agent.artifacts import registry
-    from agent_py_agent.agent.conversation import business_observability as observation
-
-    _, host = native
-    workspace = host.home_paths.owner_home_dir / 'runs' / 'bounded-refs'
-    workspace.mkdir(parents=True)
-    items = []
-    for name in ('alpha', 'beta'):
-        target = workspace / name
-        target.write_text(name)
-        items.append(registry.register_artifact(registry.ArtifactRegistration(
-            workspace_root=workspace, path=target)).to_dict())
-    task_id = _finish(native, 'bounded-results', [row['path'] for row in items], items, registry_root=workspace)
-    with registry.registry_path(workspace).open('ab') as ledger:
-        ledger.write(b' ' * observation._RESULT_REGISTRY_MAX_BYTES)
-    read = registry.latest_artifact_records_report
-    calls = []
-
-    def counted(root, *, max_bytes, max_rows=None, max_diagnostics=None):
-        result = read(root, max_bytes=max_bytes, max_rows=max_rows, max_diagnostics=max_diagnostics)
-        calls.append((root, max_bytes, result.bytes_read))
-        return result
-
-    monkeypatch.setattr(registry, 'latest_artifact_records_report', counted)
-    result = ok(native, 'tasks.get', {'task_id': task_id})
-    coverage = result['result_ref_coverage']
-    assert result['result_refs'] == [row['artifact_id'] for row in items]
-    assert (coverage['state'], coverage['unresolved_count'], coverage['omitted_count']) == ('partial', 0, 0)
-    assert [issue['error_code'] for issue in coverage['diagnostics']] == ['ARTIFACT_REGISTRY_READ_BUDGET_EXCEEDED']
-    assert calls == [(workspace, observation._RESULT_REGISTRY_MAX_BYTES, observation._RESULT_REGISTRY_MAX_BYTES + 1)]
-
-
-def test_registry_budget_survives_observation_cache_eviction(tmp_path):
-    from agent_py_agent.agent.artifacts import registry
-    from agent_py_agent.agent.conversation import business_observability as observation
-    from agent_py_agent.tests.test_public_result_registry_scope import delivered
-
-    setups = [delivered(tmp_path / name, legacy=True) for name in ('first', 'second')]
-    first = setups[0][4]
-    def read(item):
-        return public_result_refs(item[1], store=item[0].store, owner_root=item[0].source.home)
-
-    # 恰好够读第一本登记簿和一个哨兵，缓存替换不能重置同一请求的剩余字节。
-    first_size = registry.registry_path(first).stat().st_size
-    with observation.observation_request():
-        observation._observation_request_data.get().registry_budget.remaining = first_size + 1
-        assert read(setups[0])[1]['state'] == 'complete'
-        for key in range(1100):
-            observation._observation_cached(('eviction', key), lambda: None)
-        second_coverage = read(setups[1])[1]
-        assert second_coverage['state'] == 'partial'
-        assert second_coverage['diagnostics'][0]['error_code'] == 'ARTIFACT_REGISTRY_READ_BUDGET_EXCEEDED'
-    assert read(setups[1])[1]['state'] == 'complete'

@@ -276,35 +276,6 @@ def test_empty_legacy_pack_source_does_not_need_async_worker(pin_home):
     assert maintenance._legacy_task_pack_needed(owner)
 
 
-def test_background_idle_retries_unavailable_then_waits_for_next_pass(pin_home, monkeypatch):
-    from agent_py_agent.agent.conversation import background_idle_maintenance
-
-    calls = []
-
-    def idle_page(home, config, prior, *, now):
-        calls.append(now)
-        return {"candidate_page_done": True, "pending": False, "unavailable": int(len(calls) == 1)}
-
-    monkeypatch.setattr(background_idle_maintenance, "maintain_background_idle_page", idle_page)
-    monkeypatch.setattr(maintenance, "_deferred_quota_reconciliation",
-                        lambda *args, **kwargs: {"complete": False, "deferred_reason": "quota_busy"})
-    monkeypatch.setattr(maintenance, "_advance_candidate_read_index", lambda *args, **kwargs: None)
-    retention = MemoryRetentionReport(applied=False, actions=(), legal_hold=True)
-
-    def tick(previous, at):
-        return maintenance.run_owner_storage_maintenance_slice(
-            pin_home, previous, retention, now=at, state_locked=True, include_global_indexes=False,
-        )
-
-    unavailable = tick({}, T0)
-    assert unavailable["background_agent_idle"]["unavailable"] == 1
-    settled = tick({"storage_maintenance": unavailable}, T0 + 3)
-    assert settled["background_agent_idle"]["unavailable"] == 0
-    skipped = tick({"storage_maintenance": settled}, T0 + 6)
-    assert skipped["background_agent_idle"] == settled["background_agent_idle"]
-    assert calls == [T0, T0 + 3]
-    tick({"storage_maintenance": skipped}, T0 + maintenance._STORAGE_LANE_PASS_MAX_SECONDS)
-    assert calls[-1] == T0 + maintenance._STORAGE_LANE_PASS_MAX_SECONDS
 
 
 def test_stale_pin_backs_off_after_three_repeats_without_consuming_daily_tick(pin_home, pin_reports):

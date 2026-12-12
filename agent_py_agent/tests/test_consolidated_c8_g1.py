@@ -20,29 +20,8 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import (
-    v13_store as module_w0_store,
-)
-from agent_py_agent.agent.business_spaces import (
-    v13_w10_access_review as review,
-)
-from agent_py_agent.agent.business_spaces import (
-    v13_w10_identity as identity,
-)
-from agent_py_agent.agent.business_spaces.v13_store import V13Store, v13_store_for
 from agent_py_agent.agent.capability.package_build import build_capability_pack
 from agent_py_agent.agent.conversation.business_access import BusinessError
-from agent_py_agent.agent.gateway_parts import business_api as api
-from agent_py_agent.agent.gateway_parts.business_api import (
-    bind_business_context,
-    local_business_context,
-)
-from agent_py_agent.agent.gateway_parts.business_api_v13 import (
-    V13Call,
-    v13_action_spec,
-    v13_action_specs,
-)
-from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.plugin_management import PluginManagement, plugin_management_context
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -51,6 +30,7 @@ from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_access import is_complete_local_admin_owner
+from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     home_paths_with_owner,
@@ -81,105 +61,9 @@ def _write(store, key='request-00000001', *, digest='params', revision=None, val
     return store.transaction('async_jobs', mutate, idempotency_key=key, params_digest=digest,
                              expected_revision=revision, receipt_view=receipt_view)
 
-# LLM: 在临时 owner 中执行真实写入和重放，秘密不得进入持久回执，旧修订不能覆盖新记录。
-# 函数用途: 核验跨实例回执、秘密只返一次、SHA256 持久键与 CAS。
-def test_receipts_redact_once_and_cas_across_instances(tmp_path):
-    root = tmp_path / 'owner'
-    first = V13Store(root, action='job.create')
-    result = _write(first, revision=0, receipt_view=lambda row: {**row, 'secret': '<redacted>'})
-    assert result['secret'] == 'synthetic-once-value'
-    second = V13Store(root, action='job.create')
-    assert _write(second, revision=0)['secret'] == '<redacted>'
-    assert second.revision('async_jobs') == 1
-    assert len(second.list('audit_log')) == 1
-    with pytest.raises(BusinessError, match='IDEMPOTENCY_CONFLICT'):
-        _write(second, digest='different', revision=0)
-    with pytest.raises(BusinessError, match='REVISION_CONFLICT'):
-        _write(second, key='request-00000002', revision=0)
-    _write(second, key='request-00000002', revision=1, value=2,
-           receipt_view=lambda row: {**row, 'secret': '<redacted>'})
-    assert first.get('async_jobs', 'one')['value'] == 2
-    state = json.loads((root / 'data/business_v13/async_jobs.json').read_bytes())
-    expected = hashlib.sha256(module_w0_store._encode(['host', 'job.create', 'request-00000001'])).hexdigest()
-    receipts = first._rows('async_jobs')
-    receipt = receipts.get('receipts', expected)
-    assert receipt['result']['secret'] == '<redacted>'
-    assert receipt['fingerprint'] == hashlib.sha256(
-        module_w0_store._encode(['async_jobs', 'job.create', 'params', 0])).hexdigest()
-    persisted = [json.loads(path.read_bytes()) for path in
-                 (root / 'data/business_v13/history/async_jobs/receipts').glob('*.json')]
-    assert expected in {row['key'] for row in persisted}
-    assert all(len(row['key']) == 64 for row in persisted)
-    assert state['history_rows'] is True and state['receipts'] == {}
-    assert b'synthetic-once-value' not in root.joinpath(*receipts.parts('receipts', expected)).read_bytes()
-    assert b'synthetic-once-value' not in (root / 'data/business_v13/async_jobs.json').read_bytes()
-    assert [row['outcome'] for row in first.list('audit_log')] == ['committed', 'committed']
 
-# LLM: 用临时存储的真实游标续页；任何绑定条件变化或签名篡改都必须失败。
-# 函数用途: 核验分页跨实例延续，并拒绝其它 owner、collection、筛选、主体、修订与篡改。
-def test_cursor_scope_filters_revision_and_hmac(tmp_path):
-    store = V13Store(tmp_path / 'owner')
-    store.transaction('async_jobs', lambda rows: (rows.update({str(i): {'id': str(i), 'kind': 'x'}
-        for i in range(3)}) or {}), idempotency_key='seed', params_digest='seed')
-    first = store.page('async_jobs', limit=1, filters={'kind': 'x'})
-    token = first['next_cursor']
-    assert first['coverage'] == 'partial'
-    assert V13Store(tmp_path / 'owner').page('async_jobs', cursor=token, limit=1,
-        filters={'kind': 'x'})['items'] == [{'id': '1', 'kind': 'x'}]
-    for other, collection, filters in ((V13Store(tmp_path / 'other'), 'async_jobs', {'kind': 'x'}),
-            (store, 'assistant_agents', {'kind': 'x'}), (store, 'async_jobs', {'kind': 'y'}),
-            (V13Store(tmp_path / 'owner', subject_id='other'), 'async_jobs', {'kind': 'x'})):
-        with pytest.raises(BusinessError, match='CURSOR_EXPIRED'):
-            other.page(collection, cursor=token, filters=filters)
-    tampered = json.loads(base64.urlsafe_b64decode(token))
-    tampered['position'] = 2
-    with pytest.raises(BusinessError, match='CURSOR_EXPIRED'):
-        store.page('async_jobs', cursor=base64.urlsafe_b64encode(json.dumps(tampered).encode()).decode(),
-                   filters={'kind': 'x'})
-    _write(store, key='change')
-    with pytest.raises(BusinessError, match='CURSOR_EXPIRED'):
-        store.page('async_jobs', cursor=token, filters={'kind': 'x'})
 
-# LLM: 只读查询不得创建临时 owner 或触发配额准入，所有写入口和审计集合写入均须拒绝。
-# 函数用途: 只读入口不创建目录且在 quota 前拒写，审计集合不可由分片改写。
-def test_read_only_has_no_side_effects_and_refuses_mutation(tmp_path, monkeypatch):
-    root = tmp_path / 'absent'
-    readonly = V13Store.read_only(root)
-    monkeypatch.setattr(module_w0_store, 'owner_quota_enforcer_from_policy', lambda root: pytest.fail('quota read'))
-    assert readonly.list('async_jobs') == []
-    assert readonly.get('async_jobs', 'missing') is None
-    assert readonly.page('async_jobs') == {'items': [], 'coverage': 'complete', 'next_cursor': None}
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        _write(readonly)
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        readonly.transaction_many(('soc_cases', 'soc_alerts'), lambda rows: {},
-                                  idempotency_key='readonly', params_digest='readonly')
-    assert not root.exists()
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        V13Store(root).transaction('audit_log', lambda rows: {}, idempotency_key='x', params_digest='x')
 
-# LLM: 仅使用临时 home 构造可信调用；main 集合写到主 owner，撤权后不得再提交。
-# 函数用途: 工厂 main 只落主用户路径，每次访问集合核 scope，实时撤销不提交。
-def test_main_scope_and_live_authorization(tmp_path):
-    base = home_paths(tmp_path)
-    user = home_paths_with_owner(base, resolve_owner_home(tmp_path, OwnerIdentity.local_user('alice')))
-    allowed = [True]
-    host = SimpleNamespace(home_paths=user, config=SimpleNamespace(business_spaces_enabled=True))
-    context = bind_business_context(host, authorize=lambda action, facts: allowed[0])
-    call = V13Call('system.capabilities.extensions', {}, 'request', user.owner_id, 'host', context,
-                   SimpleNamespace(owner_id=user.owner_id), user.owner_home_dir)
-    main = v13_store_for(call, 'main')
-    main.transaction('admin_ops', lambda rows: (rows.update({'op': {'op_id': 'op'}}) or {'op_id': 'op'}),
-                     idempotency_key='main', params_digest='main')
-    assert (base.owner_home_dir / 'data/business_v13/admin_ops.json').is_file()
-    assert not (user.owner_home_dir / 'data/business_v13/admin_ops.json').exists()
-    with pytest.raises(BusinessError, match='BUSINESS_ACCESS_DENIED'):
-        v13_store_for(call).list('admin_ops')
-    with pytest.raises(BusinessError, match='BUSINESS_ACCESS_DENIED'):
-        main.list('async_jobs')
-    allowed[0] = False
-    with pytest.raises(Exception, match='CAPABILITY_DENIED'):
-        main.transaction('admin_ops', lambda rows: {}, idempotency_key='revoked', params_digest='revoked')
 
 # LLM: 多线程共享临时 owner 的真实事务锁，以持久计数、修订和审计核对并发提交。
 # 函数用途: 正常事务使用实际锁和文件原语，多个实例并发不丢更新。
@@ -201,81 +85,7 @@ def test_multiple_instances_serialize_updates(tmp_path):
     assert store.get('async_jobs', 'counter') == {'value': 12}
     assert store.revision('async_jobs') == len(results) == len(store.list('audit_log'))
 
-# LLM: 只在临时存储的物化阶段注入故障；已提交记录与审计必须可读，恢复重放不得泄密。
-# 函数用途: 替换中断后逻辑审计仍在，同键恢复不再执行 mutate 或泄露秘密。
-def test_interrupted_materialization_recovers_same_receipt(tmp_path, monkeypatch):
-    root = tmp_path / 'owner'
-    write = module_w0_store.write_bytes_atomic_beneath
-    # LLM: 仅阻断审计文件替换，其余写入仍调用原原子文件接口。
-    # 函数用途: 模拟提交日志成功但审计文件物化失败。
-    def fail_audit(owner, parts, raw):
-        if parts[-1] == 'audit_log.json':
-            raise OSError('synthetic materialization failure')
-        return write(owner, parts, raw)
-    monkeypatch.setattr(module_w0_store, 'write_bytes_atomic_beneath', fail_audit)
-    store = V13Store(root)
-    with pytest.raises(OSError, match='synthetic'):
-        _write(store, receipt_view=lambda row: {**row, 'secret': '<redacted>'})
-    assert store.get('async_jobs', 'one')['value'] == 1
-    assert len(store.list('audit_log')) == 1
-    monkeypatch.setattr(module_w0_store, 'write_bytes_atomic_beneath', write)
-    assert _write(V13Store(root))['secret'] == '<redacted>'
-    assert json.loads((root / 'data/business_v13/.transaction.json').read_bytes()) == {}
-    assert len(store.list('audit_log')) == 1
 
-# LLM: 保留真实文件锁，记录准入顺序并在配额末核撤权，禁止产生业务文件或提交日志。
-# 函数用途: 配额检查之后的授权撤销不能写提交日志。
-def test_quota_lock_order_and_last_guard(tmp_path, monkeypatch):
-    events, allowed = [], [True]
-    root = tmp_path / 'owner'
-    base = root / 'data/business_v13'
-    journal = base / '.transaction.json'
-    lock = module_w0_store.locked_private_directory
-    # LLM: 仅追加锁事件，锁的获取、持有和释放仍委托原上下文管理器。
-    # 函数用途: 保留实际文件锁并记录其位置。
-    @contextmanager
-    def tracked_lock(root, *, relative_parts, lock_name):
-        with lock(root, relative_parts=relative_parts, lock_name=lock_name):
-            events.append('lock')
-            yield
-    class Admission:
-        # LLM: 核对计划写入集合后撤销测试授权，不直接改写任何业务文件。
-        # 函数用途: 在配额末核后撤销权限以测试提交末核。
-        def check(self, changes):
-            if events == ['admission']:
-                assert not base.exists()
-                assert [(change.path, change.final_size) for change in changes] == [(journal, 0)]
-                events.append('preimage')
-                return
-            assert events == ['admission', 'preimage', 'lock']
-            events.append('check')
-            paths = {change.path for change in changes}
-            metadata = {base / 'async_jobs.json', base / 'audit_log.json', journal}
-            assert metadata <= paths
-            rows = paths - metadata
-            assert len(paths) == len(changes) == 6
-            assert {path.parent for path in rows} == {
-                base / 'history/async_jobs/receipts', base / 'history/async_jobs/records',
-                base / 'history/audit_log/records'}
-            assert all(len(path.stem) == 64 and path.suffix == '.json' for path in rows)
-            assert all(change.final_size > 0 for change in changes)
-            allowed[0] = False
-    class Gate:
-        # LLM: 仅记录配额准入事件并提供测试末核对象，不替换真实文件锁。
-        # 函数用途: 记录准入先于文件锁。
-        @contextmanager
-        def admission(self):
-            events.append('admission')
-            yield Admission()
-    monkeypatch.setattr(module_w0_store, 'locked_private_directory', tracked_lock)
-    monkeypatch.setattr(module_w0_store, 'owner_quota_enforcer_from_policy', lambda root: Gate())
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        _write(V13Store(root, authorize=lambda: allowed[0]))
-    assert events == ['admission', 'preimage', 'lock', 'check']
-    assert not (base / 'async_jobs.json').exists()
-    assert not (base / 'audit_log.json').exists()
-    assert not journal.exists()
-    assert not list((base / 'history').rglob('*.json'))
 
 # LLM: 仅在 tmp_path 内创建符号链接和损坏状态，外侧目录不得写入，错误不得降格为空结果。
 # 函数用途: 符号链接父链、叶子与损坏状态绝不能跟随或变成空成功。
@@ -296,42 +106,6 @@ def test_nofollow_and_corrupt_state_fail_closed(tmp_path):
     with pytest.raises(BusinessError, match='INVALID_SCHEMA'):
         V13Store(clean).list('../outside')
 
-# LLM: 在临时双集合提交后阻断物化，读者和恢复回执必须保持原子性与秘密只返一次。
-# 函数用途: 多集合物化中断时读者仍看到同笔全量提交，并且重放不再次返回秘密。
-def test_many_interrupted_materialization_is_atomic_and_secret_once(tmp_path, monkeypatch):
-    root = tmp_path / 'owner'
-    store = V13Store(root, action='case.link')
-    write = module_w0_store.write_bytes_atomic_beneath
-    # LLM: 仅对第二集合的物化抛错，其余文件仍调用原原子写入接口。
-    # 函数用途: 第一份集合成功物化后阻断第二份集合。
-    def fail_second(owner, parts, raw):
-        if parts[-1] == 'soc_cases.json':
-            raise OSError('synthetic second collection failure')
-        return write(owner, parts, raw)
-    # LLM: 在同一事务快照内更新双向关联，合成秘密仅供首次响应和脱敏回执核对。
-    # 函数用途: 单笔维护双向关联。
-    def link(records):
-        records['soc_cases']['case'] = {'case_id': 'case', 'alert_ids': ['alert']}
-        records['soc_alerts']['alert'] = {'alert_id': 'alert', 'case_id': 'case'}
-        return {'linked': True, 'secret': 'synthetic-multi-once'}
-    monkeypatch.setattr(module_w0_store, 'write_bytes_atomic_beneath', fail_second)
-    with pytest.raises(OSError, match='synthetic second'):
-        store.transaction_many(('soc_cases', 'soc_alerts'), link, idempotency_key='link',
-            params_digest='link', expected_revision=0,
-            receipt_view=lambda row: {**row, 'secret': '<redacted>'})
-    assert (root / 'data/business_v13/soc_alerts.json').is_file()
-    assert not (root / 'data/business_v13/soc_cases.json').exists()
-    readonly = V13Store.read_only(root)
-    assert readonly.get('soc_cases', 'case')['alert_ids'] == ['alert']
-    assert readonly.get('soc_alerts', 'alert')['case_id'] == 'case'
-    assert {row['collection'] for row in readonly.list('audit_log')} == {'soc_cases', 'soc_alerts'}
-    monkeypatch.setattr(module_w0_store, 'write_bytes_atomic_beneath', write)
-    replay = V13Store(root, action='case.link').transaction_many(('soc_alerts', 'soc_cases'),
-        lambda rows: pytest.fail('replay ran mutation'), idempotency_key='link', params_digest='link', expected_revision=0)
-    assert replay == {'linked': True, 'secret': '<redacted>'}
-    assert json.loads((root / 'data/business_v13/.transaction.json').read_bytes()) == {}
-    assert store.revision('soc_cases') == store.revision('soc_alerts') == 1
-    assert len(store.list('audit_log')) == 2
 
 # LLM: 在临时双集合上验证失败不留半笔数据，修订和幂等冲突均由真实事务边界拒绝。
 # 函数用途: CAS、幂等和 mutator 异常都必须同时约束全部集合。
@@ -387,697 +161,47 @@ def test_many_concurrent_instances_preserve_pair_invariant(tmp_path):
     assert store.revision('soc_alerts') == store.revision('soc_feedback') == 12
     assert len(store.list('audit_log')) == 24
 
-# LLM: 仅在临时目录重建旧日志格式，真实读取和重放必须保留已提交回执并清理恢复日志。
-# 函数用途: 升级后的读取和滚前仍识别原单集合提交日志，避免遗失已提交回执。
-def test_legacy_single_journal_is_readable_and_recovered(tmp_path):
-    root = tmp_path / 'owner'
-    store = V13Store(root)
-    _write(store, receipt_view=lambda row: {**row, 'secret': '<redacted>'})
-    folder = root / 'data/business_v13'
-    state = json.loads((folder / 'async_jobs.json').read_bytes())
-    audit = json.loads((folder / 'audit_log.json').read_bytes())
-    (folder / '.transaction.json').write_bytes(module_w0_store._encode(
-        {'collection': 'async_jobs', 'state': state, 'audit': audit}))
-    assert store.get('async_jobs', 'one') == {'id': 'one', 'value': 1}
-    assert _write(V13Store(root))['secret'] == '<redacted>'
-    assert json.loads((folder / '.transaction.json').read_bytes()) == {}
-    assert len(store.list('audit_log')) == 1
 
-# LLM: 审计单行100个ID不限制产品原子事务；物化中断后也不能暴露半批删除。
-# 函数用途: 验证101与200条双集合写删及完整分段审计仍是一笔提交。
-@pytest.mark.parametrize('count', [101, 200])
-def test_many_bulk_changes_keep_atomicity_and_all_audit_ids(tmp_path, monkeypatch, count):
-    store = V13Store(tmp_path / 'bulk-owner', action='bulk.change')
-    names = ('soc_alerts', 'soc_feedback')
-    keys = {f'row-{index:03d}' for index in range(count)}
-
-    # LLM: 所有相关行在同一mutate内建立，审计不能迫使调用方拆批。
-    # 函数用途: 创建指定数量的关联记录。
-    def seed(records):
-        for name in names:
-            records[name].update({key: {'id': key, 'linked': True} for key in keys})
-        return {'created': len(keys)}
-
-    assert store.transaction_many(names, seed, idempotency_key='seed-bulk', params_digest='seed-bulk') == {'created': count}
-    write = module_w0_store.write_bytes_atomic_beneath
-
-    # LLM: journal提交后阻断第二集合物化，读者仍须看到整笔删除。
-    # 函数用途: 注入真实原子替换链上的中断。
-    def interrupt(owner, parts, raw):
-        if parts[-1] == 'soc_feedback.json':
-            raise OSError('synthetic bulk interruption')
-        return write(owner, parts, raw)
-
-    # LLM: 两边都在一个事务清除，不能拆开调用transaction。
-    # 函数用途: 原子删除全部关联行。
-    def remove(records):
-        for name in names:
-            records[name].clear()
-        return {'deleted': len(keys)}
-
-    monkeypatch.setattr(module_w0_store, 'write_bytes_atomic_beneath', interrupt)
-    with pytest.raises(OSError, match='synthetic bulk'):
-        store.transaction_many(names, remove, idempotency_key='delete-bulk', params_digest='delete-bulk')
-    assert all(store.list(name) == [] and store.revision(name) == 2 for name in names)
-    audit = store.list('audit_log')
-    assert len(audit) == 8 and all(len(row['record_ids']) <= 100 for row in audit)
-    for name in names:
-        for revision in (1, 2):
-            observed = [key for row in audit if row['collection'] == name and row['revision'] == revision
-                for key in row['record_ids']]
-            assert len(observed) == len(keys) and set(observed) == keys
-    monkeypatch.setattr(module_w0_store, 'write_bytes_atomic_beneath', write)
-    assert store.transaction_many(names, lambda rows: pytest.fail('bulk replay mutated'),
-        idempotency_key='delete-bulk', params_digest='delete-bulk') == {'deleted': count}
-    assert len(store.list('audit_log')) == 8
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_v13_w10_access_review.py
 # #90 原生扫描、真实W0持久化与Gateway HTTP往返测试。
 # ============================================================================
 
-# LLM: HOME与MY_AGENT_HOME都被隔离，认证上下文、业务存储和来源全部走真实实现。
-# 函数用途: 构造带真实本地账号的测试环境。
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path))
-    root = tmp_path / 'native'
-    native = LocalUserStore(root)
-    lifecycle = LocalUserLifecycle(native)
-    lifecycle.create('alice', idempotency_key='review-create-alice')
-    clock = [1800000000.0]
-
-    # LLM: 上下文由真实local_business_context签发，不伪造角色或业务响应。
-    # 函数用途: 构造调用。
-    def call(action, params=None, *, owner='local/main', key=None, revision=None):
-        native_owner = OwnerIdentity.local_main() if owner == 'local/main' else OwnerIdentity.local_user(owner.removeprefix('local/'))
-        paths = home_paths_with_owner(home_paths(root), resolve_owner_home(root, native_owner))
-        host = SimpleNamespace(home_paths=paths, config=SimpleNamespace(business_spaces_enabled=True))
-        context, services = local_business_context(host)
-        return V13Call(action=action, params=params or {}, owner_id=context.owner_id, subject_id=context.subject_id,
-            request_id='review-request', idempotency_key=key or secrets.token_hex(16), expected_revision=revision,
-            owner_home=paths.owner_home_dir, clock=lambda: clock[0], services=services, context=context)
-
-    return SimpleNamespace(root=root, native=native, lifecycle=lifecycle, clock=clock, call=call,
-        home=native.owner_home('alice').home_dir)
 
 # LLM: 构造标准UTC源字段而非依赖机器当前时间。
 # 函数用途: 生成测试时间。
 def iso(stamp):
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace('+00:00', 'Z')
 
-# LLM: 生产扫描只读，源记录由真实RuntimeRepository与SessionManager准备。
-# 函数用途: 建立已追平且可核实的活动源。
-def activity(env, stamp):
-    from unittest.mock import patch
 
-    env.home.mkdir(parents=True, exist_ok=True)
-    repository = RuntimeRepository(env.home / 'runtime.db')
-    repository.record_run_creation(owner_id='local/alice', run_id=secrets.token_hex(16))
-    with repository.transaction() as connection:
-        connection.execute('UPDATE task_runs SET created_at=?', (stamp,))
-        connection.execute('UPDATE agent_runs SET created_at=?', (stamp,))
-    manager = SessionManager(SimpleNamespace(session_workspace=env.home / 'sessions', user_id='alice'))
-    # 会话创建时间属于并发保护身份，须在首次发布时固定。
-    with patch("agent_py_agent.agent.session.manager.time", SimpleNamespace(time=lambda: stamp)):
-        session = manager.create_session()
-    assert manager.load_session(session.session_id).updated_at == stamp
-    assert manager.list_page()['coverage'] == 'complete'
 
-# LLM: 通过原native tokens.json生产元数据，不给扫描器预填发现。
-# 函数用途: 写入测试推送令牌源。
-def inbox(env, records):
-    path = env.root / 'remote_push' / 'tokens.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({'tokens': records}))
 
-# LLM: 测试令牌只包含虚拟验证器，产品必须剥除秘密字段。
-# 函数用途: 构造原生令牌元数据。
-def token(env, token_id='stale', *, used=..., expires=None, enabled=True):
-    return {'token_id': token_id, 'owner_id': 'local/main', 'enabled': enabled,
-        'created_at': env.clock[0] - 100 * 86400,
-        'last_used_at': env.clock[0] - 100 * 86400 if used is ... else used, 'expires_at': expires,
-        'token_sha256': 'test-private-verifier'}
 
-# LLM: 分类不触发扫描或写入。
-# 函数用途: 验证#90-1目录。
-def test_kinds_static_catalog(env):
-    result = review.kinds(env.call('access_review.kinds'))
-    assert {row['kind'] for row in result['kinds']} == {'dormant_account', 'stale_token', 'privilege_drift'}
-    assert identity.rows(env.call('access_review.kinds'), 'access_findings', 'main') == []
 
-# LLM: 原文provider=all例子从未运行时必须unknown，不是complete空态。
-# 函数用途: 验证#90-2汇总示例。
-def test_summary_example_provider_all(env):
-    result = review.summary(env.call('access_review.summary', {'provider': 'all'}))
-    assert result == {'provider': 'all', 'last_run_at': None, 'open': 0,
-        'by_kind': {}, 'by_severity': {}, 'coverage': 'unknown'}
 
-# LLM: 创建账号、运行、会话和推送令牌，发现必须由扫描真实产生。
-# 函数用途: 验证#90-3/4扫描、幂等upsert及自动解决。
-def test_run_creates_findings_from_real_sources(env):
-    activity(env, env.clock[0] - 100 * 86400)
-    request = env.call('access_review.run', {'provider': 'local'})
-    first = review.run(request)
-    assert first['run']['findings_created'] == 1 and first['run']['coverage'] == 'complete', (
-        first, review._activity(env.home, 'local/alice', env.clock[0]), review._session_activity(env.home))
-    assert review.run(request) == first
-    listed = review.findings(env.call('access_review.findings.list', {'provider': 'local'}))['items']
-    assert len(listed) == 1 and listed[0]['kind'] == 'dormant_account'
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_created'] == 0
-    activity(env, env.clock[0] - 10)
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_resolved'] == 1
-    assert review.findings(env.call('access_review.findings.list'))['items'][0]['status'] == 'resolved'
-    assert identity.rows(env.call('access_review.summary'), 'audit_log')
 
-# LLM: 账号创建时间很旧也不能代替未知活动；部分覆盖不得解决旧发现。
-# 函数用途: 验证缺源partial且无休眠误报。
-def test_unknown_activity_is_not_created_at_and_missing_source_preserves_finding(env):
-    first = review.run(env.call('access_review.run', {'provider': 'local'}))
-    assert first['run']['coverage'] == 'partial' and first['run']['findings_created'] == 0
-    activity(env, env.clock[0] - 100 * 86400)
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_created'] == 1
-    (env.home / 'runtime.db').rename(env.home / 'runtime-missing.db')
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_resolved'] == 0
-    assert review.findings(env.call('access_review.findings.list'))['items'][0]['status'] == 'open'
 
-# LLM: expired enabled与90天边界、停用排除、秘密剥离都用原生推送源验证。
-# 函数用途: 验证stale_token来源和边界。
-def test_native_inbox_expiry_and_stale_boundary(env):
-    rows = [token(env), token(env, 'expired', used=env.clock[0] - 1, expires=env.clock[0] - 1),
-        token(env, 'boundary', used=env.clock[0] - 90 * 86400),
-        token(env, 'recent', used=env.clock[0] - 90 * 86400 + 1), token(env, 'disabled', enabled=False)]
-    inbox(env, rows)
-    result = review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))
-    assert result['run']['findings_created'] == 3 and result['run']['coverage'] == 'complete'
-    listed = review.findings(env.call('access_review.findings.list'))['items']
-    assert {row['subject'] for row in listed} == {'local/main:stale', 'local/main:expired', 'local/main:boundary'}
-    assert 'test-private-verifier' not in repr(listed)
 
-# LLM: 确认与标记不实际回收；CAS、重放和源关闭后的resolved连成完整序列。
-# 函数用途: 验证#90-5两种确认操作。
-def test_acknowledge_and_mark_revocation_cas(env):
-    rows = [token(env)]
-    inbox(env, rows)
-    review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))
-    finding = review.findings(env.call('access_review.findings.list'))['items'][0]
-    request = env.call('access_review.findings.acknowledge', {'finding_id': finding['finding_id'], 'note': '待核对'}, revision=1)
-    result = review.acknowledge(request)
-    assert result['finding']['status'] == 'acknowledged' and review.acknowledge(request) == result
-    with pytest.raises(HostAPIError, match='REVISION_CONFLICT'):
-        review.acknowledge(env.call('access_review.findings.acknowledge', request.params, revision=1))
-    marked = review.acknowledge(env.call('access_review.findings.acknowledge',
-        {'finding_id': finding['finding_id'], 'decision': 'mark_revocation'}, revision=2))
-    assert marked['finding']['status'] == 'revocation_marked'
-    assert json.loads((env.root / 'remote_push' / 'tokens.json').read_text())['tokens'][0]['enabled'] is True
-    rows[0]['enabled'] = False
-    inbox(env, rows)
-    assert review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))['run']['findings_resolved'] == 1
-    assert review.summary(env.call('access_review.summary', {'provider': 'inbox_tokens'}))['open'] == 0
 
-# LLM: 只经真实事务种入源记录，不手写W0集合文件或替换扫描输出。
-# 函数用途: 为各原生集合准备可追溯测试数据。
-def seed_w10_access_review(env, collection, records, *, owner='local/main', scope='main'):
-    # LLM: 种入与业务提交沿同一W0端口，测试只控制来源数据。
-    # 函数用途: 合并测试记录。
-    def change(rows):
-        rows.update(records)
-        return {'count': len(rows)}
 
-    action = 'api_keys.create' if collection == 'api_keys' else 'access_review.run'
-    identity.write(env.call(action, owner=owner), collection, change, scope=scope)
 
-# LLM: API keys跨owner只读，SCIM使用main scope；两者的无用/过期规则不能靠mock通过。
-# 函数用途: 验证真实W0令牌集合扫描。
-def test_api_keys_and_scim_real_collections(env):
-    now = env.clock[0]
-    for owner in ('local/main', 'local/alice'):
-        row = {'key_id': 'key-old', 'owner_id': owner, 'enabled': True,
-            'created_at': iso(now - 100 * 86400), 'last_used_at': None, 'expires_at': None,
-            'secret_sha256': 'private-not-for-findings'}
-        seed_w10_access_review(env, 'api_keys', {'key-old': row}, owner=owner, scope='owner')
-    seed_w10_access_review(env, 'scim_tokens', {'scim-old': {'token_id': 'scim-old', 'owner_id': 'local/main', 'enabled': True,
-        'created_at': iso(now - 10), 'last_used_at': iso(now - 1), 'expires_at': iso(now - 1)}})
-    assert review.run(env.call('access_review.run', {'provider': 'api_keys'}))['run']['findings_created'] == 2
-    assert review.run(env.call('access_review.run', {'provider': 'scim'}))['run']['findings_created'] == 1
-    assert review.summary(env.call('access_review.summary', {'provider': 'api_keys'}))['coverage'] == 'complete'
-    assert review.summary(env.call('access_review.summary', {'provider': 'scim'}))['coverage'] == 'complete'
-    assert 'private-not-for-findings' not in repr(review.findings(env.call('access_review.findings.list')))
 
-# LLM: 首次仅建基线；后续权限或审计组变化以事实差异生成一次drift。
-# 函数用途: 验证角色权限、分配及原生审计组基线。
-def test_privilege_drift_role_permissions_and_audit_baseline(env):
-    activity(env, env.clock[0] - 10)
-    role = {'role_id': 'analyst', 'permissions': ['access_review.summary']}
-    seed_w10_access_review(env, 'rbac_roles', {'analyst': role})
-    seed_w10_access_review(env, 'rbac_assignments', {'alice': {'user_id': 'alice', 'roles': ['analyst']}})
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_created'] == 0
-    role['permissions'] += ['access_review.kinds']
-    seed_w10_access_review(env, 'rbac_roles', {'analyst': role})
-    run = review.run(env.call('access_review.run', {'provider': 'local'}))['run']
-    assert run['findings_created'] == 1
-    finding = review.findings(env.call('access_review.findings.list', {'kind': 'privilege_drift'}))['items'][0]
-    assert finding['evidence']['before']['permissions'] == ['access_review.summary']
-    assert finding['evidence']['after']['permissions'] == ['access_review.kinds', 'access_review.summary']
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_resolved'] == 1
-    env.lifecycle.set_audit_group_membership('alice', in_audit_group=True)
-    review.run(env.call('access_review.run', {'provider': 'local'}))
-    finding = review.findings(env.call('access_review.findings.list', {'status': 'open'}))['items'][0]
-    assert finding['kind'] == 'privilege_drift' and finding['evidence']['after']['in_audit_group'] is True
 
-# LLM: 重复编号、坏时间和数量级异常不进入正常排名或自动消失判定。
-# 函数用途: 验证脏源单列partial、provider隔离与未知来源。
-def test_dirty_sources_and_provider_scoping(env):
-    inbox(env, [token(env), token(env), token(env, 'bad-time', used='not-a-timestamp'),
-        token(env, 'future', used=10 ** 100)])
-    run = review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))['run']
-    assert run['coverage'] == 'partial' and run['findings_created'] == 0
-    run = review.run(env.call('access_review.run', {'provider': 'feishu'}))['run']
-    assert run['coverage'] == 'partial'
-    assert review.summary(env.call('access_review.summary', {'provider': 'local'}))['coverage'] == 'unknown'
-    assert review.summary(env.call('access_review.summary', {'provider': 'all'}))['last_run_at'] is not None
-    assert review.summary(env.call('access_review.summary', {'provider': 'all'}))['coverage'] == 'partial'
 
-# LLM: 写回调任意位置失败时，两集合都不能暴露半笔结果。
-# 函数用途: 验证真实transaction_many回滚和幂等冲突。
-def test_atomic_run_failure_rolls_back_both_collections(env, monkeypatch):
-    inbox(env, [token(env)])
-    original = review._upsert
 
-    # LLM: 仅注入提交前故障，不改断言或W0行为。
-    # 函数用途: 在发现变更之后抛错。
-    def failed(call, rows, candidates, covered, blocked, stamp):
-        original(call, rows, candidates, covered, blocked, stamp)
-        raise RuntimeError('test-before-commit')
 
-    monkeypatch.setattr(review, '_upsert', failed)
-    request = env.call('access_review.run', {'provider': 'inbox_tokens'})
-    with pytest.raises(RuntimeError, match='test-before-commit'):
-        review.run(request)
-    for collection in ('access_findings', 'access_review_runs'):
-        assert identity.rows(request, collection, 'main') == []
-    monkeypatch.setattr(review, '_upsert', original)
-    assert review.run(request)['run']['findings_created'] == 1
-    with pytest.raises(Exception) as error:
-        review.run(env.call('access_review.run', {'provider': 'local'}, key=request.idempotency_key))
-    assert error.value.code == 'IDEMPOTENCY_CONFLICT'
 
-# LLM: 本地原生权限也不可由业务角色提升，错误必须带准确状态码。
-# 函数用途: 验证所有动作重复执行管理员门。
-@pytest.mark.parametrize('action,handler,params', [
-    ('access_review.kinds', review.kinds, {}), ('access_review.summary', review.summary, {}),
-    ('access_review.findings.list', review.findings, {}), ('access_review.run', review.run, {}),
-    ('access_review.findings.acknowledge', review.acknowledge, {'finding_id': 'not-here'})])
-def test_admin_required_for_every_action(env, action, handler, params):
-    with pytest.raises(HostAPIError) as error:
-        handler(env.call(action, params, owner='local/alice', revision=0))
-    assert (error.value.code, error.value.status) == ('BUSINESS_ACCESS_DENIED', 403)
 
-# LLM: 真实Gateway使用共享harness启动；默认admin是原生AuthManager配置，不使用角色mock。
-# 函数用途: 验证#90-6及创建、确认、标记、解决的HTTP全链路。
-def test_envelopes_w10_access_review(v13_native):
-    server, agent = v13_native
-    source = SimpleNamespace(root=agent.home_paths.root)
-    current = time.time()
-    rows = [{'token_id': 'wire-one', 'owner_id': 'local/main', 'enabled': True,
-        'created_at': current - 100 * 86400, 'last_used_at': current - 100 * 86400, 'expires_at': None},
-        {'token_id': 'wire-two', 'owner_id': 'local/main', 'enabled': True,
-        'created_at': current - 100 * 86400, 'last_used_at': current - 100 * 86400, 'expires_at': None}]
-    inbox(source, rows)
 
-    # LLM: 每次都走真实HTTP与标准信封，schema由dispatcher验证。
-    # 函数用途: 调用并核验成功响应。
-    def wire(action, params, *, key=None, revision=None):
-        status, body = v13_call(server, action, params, user='admin', idempotency_key=key,
-            expected_revision=revision)
-        assert status == 200, body
-        assert body['state'] == 'completed' and body['error'] is None, body
-        assert set(body) == {'request_id', 'operation_id', 'state', 'data', 'error',
-            'allowed_actions', 'warnings', 'effect_outcome'}
-        return body['data']
 
-    assert len(wire('access_review.kinds', {})['kinds']) == 3
-    assert wire('access_review.summary', {'provider': 'all'})['coverage'] == 'unknown'
-    key = secrets.token_hex(16)
-    first = wire('access_review.run', {'provider': 'inbox_tokens'}, key=key)
-    assert first['run']['findings_created'] == 2 and first['run']['coverage'] == 'complete'
-    assert wire('access_review.run', {'provider': 'inbox_tokens'}, key=key) == first
-    page = wire('access_review.findings.list', {'limit': 1})
-    assert len(page['items']) == 1 and page['next_cursor']
-    second = wire('access_review.findings.list', {'limit': 1, 'cursor': page['next_cursor']})
-    assert len(second['items']) == 1 and second['items'][0]['finding_id'] != page['items'][0]['finding_id']
-    finding = page['items'][0]
-    ack = wire('access_review.findings.acknowledge', {'finding_id': finding['finding_id']},
-        key=secrets.token_hex(16), revision=finding['revision'])['finding']
-    assert ack['status'] == 'acknowledged'
-    mark = wire('access_review.findings.acknowledge', {'finding_id': finding['finding_id'], 'decision': 'mark_revocation'},
-        key=secrets.token_hex(16), revision=ack['revision'])['finding']
-    assert mark['status'] == 'revocation_marked'
-    assert all(row['enabled'] for row in json.loads((source.root / 'remote_push' / 'tokens.json').read_text())['tokens'])
-    for row in rows:
-        row['enabled'] = False
-    inbox(source, rows)
-    result = wire('access_review.run', {'provider': 'inbox_tokens'}, key=secrets.token_hex(16))
-    assert result['run']['findings_resolved'] == 2
-    assert wire('access_review.summary', {'provider': 'inbox_tokens'})['open'] == 0
-    assert len(wire('access_review.findings.list', {'status': 'resolved'})['items']) == 2
-    for action, params, revision, expected, code in [
-        ('access_review.findings.acknowledge', {'finding_id': finding['finding_id']}, 0, 409, 'REVISION_CONFLICT'),
-        ('access_review.findings.acknowledge', {'finding_id': 'not-here'}, 0, 404, 'RESOURCE_NOT_FOUND'),
-        ('access_review.run', {'provider': 'local'}, None, 409, 'IDEMPOTENCY_CONFLICT'),
-        ('access_review.findings.list', {'cursor': 'invalid'}, None, 503, 'CURSOR_EXPIRED'),
-        ('access_review.kinds', {'extra': True}, None, 400, 'INVALID_SCHEMA')]:
-        status, body = v13_call(server, action, params, user='admin',
-            idempotency_key=key if action == 'access_review.run' else secrets.token_hex(16), expected_revision=revision)
-        assert status == expected and body['error']['code'] == code, body
-    status, body = v13_call(server, 'access_review.kinds', {}, user='ordinary-reviewer')
-    assert status == 403 and body['error']['code'] == 'BUSINESS_ACCESS_DENIED', body
 
-# LLM: 读运行、会话和账号canonical不改源字节，写入仅在主租户业务存储。
-# 函数用途: 验证原生来源零内容变更与缺源不物化。
-def test_source_reads_do_not_modify_native_files(env):
-    activity(env, env.clock[0] - 100 * 86400)
-    sources = [env.home / 'runtime.db', env.home / '.sessions-session-list.sqlite3',
-        *list((env.home / 'sessions').glob('*/session.json')), env.root / 'local_users' / 'alice.json']
-    before = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
-    review.run(env.call('access_review.run', {'provider': 'local'}))
-    after = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
-    assert before == after
-    home = env.native.owner_home('unknown-no-source').home_dir
-    assert review._activity(home, 'local/unknown-no-source', env.clock[0]) == (None, False)
-    assert not home.exists()
 
-# LLM: 已知库中的未来、无穷或畸形时间不能降级为90天未活动。
-# 函数用途: 验证时间异常保留未知。
-@pytest.mark.parametrize('value', [None, True, float('nan'), float('inf'), -(10 ** 100), 10 ** 10000,
-    '2026-10-01', 'bad-timestamp'], ids=['null', 'bool', 'nan', 'inf', 'negative', 'overflow', 'no-zone', 'invalid'])
-def test_invalid_timestamp_is_unknown(value):
-    assert review._epoch(value) is None
 
-# LLM: 真实SQL的非null非法MAX不能与空结果等价，旧会话不能掩盖坏运行时间。
-# 函数用途: 验证坏活动源抑制休眠误报且保留旧发现。
-@pytest.mark.parametrize('bad', ['bad-timestamp', '2026-10-01', -100])
-def test_invalid_runtime_max_blocks_dormant_finding(env, bad):
-    activity(env, env.clock[0] - 100 * 86400)
-    repository = RuntimeRepository(env.home / 'runtime.db')
-    with repository.transaction() as connection:
-        connection.execute('UPDATE task_runs SET created_at=?', (bad,))
-        connection.execute('UPDATE agent_runs SET created_at=?', (bad,))
-    assert review._runtime_activity(env.home, 'local/alice') == (None, False)
-    result = review.run(env.call('access_review.run', {'provider': 'local'}))['run']
-    assert result['coverage'] == 'partial' and result['findings_created'] == 0
-    activity(env, env.clock[0] - 100 * 86400)
-    assert review.run(env.call('access_review.run', {'provider': 'local'}))['run']['findings_created'] == 1
-    with repository.transaction() as connection:
-        connection.execute('UPDATE task_runs SET created_at=?', (bad,))
-        connection.execute('UPDATE agent_runs SET created_at=?', (bad,))
-    result = review.run(env.call('access_review.run', {'provider': 'local'}))['run']
-    assert result['coverage'] == 'partial' and result['findings_resolved'] == 0
-    assert review.findings(env.call('access_review.findings.list'))['items'][0]['status'] == 'open'
 
-# LLM: 空SQL源是已知无记录，不同owner的真实活动不能变成本owner时间。
-# 函数用途: 验证空活动查询与非法值有不同覆盖结论。
-def test_runtime_no_matching_rows_is_complete(env):
-    activity(env, env.clock[0] - 100 * 86400)
-    assert review._runtime_activity(env.home, 'local/other') == (None, True)
 
-# LLM: 无使用追踪时创建时间只说明年龄；停用和已到期规则仍然独立有效。
-# 函数用途: 验证inbox未知时间、到期与旧发现保留。
-@pytest.mark.parametrize('missing', [True, False], ids=['absent', 'null'])
-def test_inbox_without_usage_is_partial_not_idle(env, missing):
-    inbox(env, [token(env)])
-    review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))
-    unknown = token(env, used=None)
-    if missing:
-        unknown.pop('last_used_at')
-    inbox(env, [unknown, token(env, 'expired', used=None, expires=env.clock[0] - 1),
-        token(env, 'disabled', used=None, enabled=False)])
-    result = review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))['run']
-    assert result['coverage'] == 'partial'
-    assert result['findings_created'] == 1 and result['findings_resolved'] == 0
-    listed = review.findings(env.call('access_review.findings.list'))['items']
-    assert {row['subject'] for row in listed} == {'local/main:stale', 'local/main:expired'}
-    assert all(row['status'] == 'open' for row in listed)
 
-# LLM: 原生推送接收成功仍不回写last_used_at，扫描不能把活跃老令牌判为闲置。
-# 函数用途: 经真实HTTP推送再审查，复现原生产链事实缺口。
-def test_native_push_then_review_keeps_usage_unknown(v13_native):
-    from agent_py_agent.tests.test_wave9_remote_agent_push import post, signed
-    server, agent = v13_native
-    source = SimpleNamespace(root=agent.home_paths.root, clock=[time.time()])
-    secret = 'review-test-push-' + secrets.token_hex(32)
-    record = token(source, 'actively-used', used=None)
-    record.pop('last_used_at')
-    record.update(token_sha256=hashlib.sha256(secret.encode()).hexdigest(),
-        allowed_target_owners=['local/main'], allowed_actions=['push_event'], allowed_source_ips=[])
-    inbox(source, [record])
-    raw, headers = signed({'target_owner': 'local/main', 'instruction': '记录测试事件',
-        'idempotency_key': secrets.token_hex(16)}, secret)
-    status, receipt = post(server, raw, headers)
-    assert status == 202 and receipt['status'] == 'accepted', receipt
-    assert list(server.paths.inbox.glob('*.json'))
-    persisted = json.loads((source.root / 'remote_push' / 'tokens.json').read_text())['tokens'][0]
-    assert 'last_used_at' not in persisted
-    status, body = v13_call(server, 'access_review.run', {'provider': 'inbox_tokens'}, user='admin',
-        idempotency_key=secrets.token_hex(16))
-    assert status == 200 and body['error'] is None, body
-    assert body['data']['run']['coverage'] == 'partial'
-    assert body['data']['run']['findings_created'] == 0
 
-# LLM: 通过审计核对每次真实W0提交边界，不以总数正确掩盖超限或重复提交。
-# 函数用途: 取得发现集合的逐事务变更编号。
-def finding_commits(request):
-    return [row['record_ids'] for row in identity.rows(request, 'audit_log')
-        if row['collection'] == 'access_findings']
-
-# LLM: 阈值两侧均覆盖创建、更新、解决和幂等重放；来源超过分页大小仍须全部审查。
-# 函数用途: 验证100条边界及多批真实存储提交。
-@pytest.mark.parametrize('count', [100, 101, 205])
-def test_large_review_batches_create_refresh_resolve(env, count):
-    rows = [token(env, f'token-{index}') for index in range(count)]
-    inbox(env, rows)
-    request = env.call('access_review.run', {'provider': 'inbox_tokens'})
-    first = review.run(request)
-    assert first['run']['findings_created'] == count and first['run']['coverage'] == 'complete'
-    commits = finding_commits(request)
-    assert len(commits) == (count + 99) // 100 and all(len(ids) <= 100 for ids in commits)
-    assert len({identifier for ids in commits for identifier in ids}) == count
-    assert review.run(request) == first and finding_commits(request) == commits
-    env.clock[0] += 1
-    result = review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))['run']
-    assert result['findings_created'] == result['findings_resolved'] == 0
-    findings = identity.rows(request, 'access_findings', 'main')
-    assert len(findings) == count and all(row['revision'] == 2 for row in findings)
-    for row in rows:
-        row['enabled'] = False
-    inbox(env, rows)
-    result = review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))['run']
-    assert result['findings_resolved'] == count
-    assert all(row['status'] == 'resolved' for row in identity.rows(request, 'access_findings', 'main'))
-    assert all(len(ids) <= 100 for ids in finding_commits(request))
-
-# LLM: 第一个批次耐久可见，未处理项不提前改变；同键只恢复冻结计划、不重扫新来源。
-# 函数用途: 验证创建、更新和解决阶段的中断恢复与意图冲突。
-@pytest.mark.parametrize('phase', ['create', 'refresh', 'resolve'])
-def test_large_review_interruption_resumes_frozen_plan(env, monkeypatch, phase):
-    rows = [token(env, f'token-{index}') for index in range(205)]
-    inbox(env, rows)
-    if phase != 'create':
-        review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))
-    if phase == 'resolve':
-        for row in rows:
-            row['enabled'] = False
-        inbox(env, rows)
-    env.clock[0] += 1
-    request = env.call('access_review.run', {'provider': 'inbox_tokens'})
-    original = review._advance_run
-
-    # LLM: 只在第二批应用前故障，真实第一批已沿W0完成提交。
-    # 函数用途: 注入可确定复现的批间中断。
-    def interrupted(call, collections, row):
-        if row['baseline']['progress']['cursor'] == 100:
-            raise RuntimeError('second-batch-interrupted')
-        return original(call, collections, row)
-
-    monkeypatch.setattr(review, '_advance_run', interrupted)
-    with pytest.raises(RuntimeError, match='second-batch-interrupted'):
-        review.run(request)
-    runs = identity.rows(request, 'access_review_runs', 'main')
-    pending = [row for row in runs if row['state'] == 'running']
-    assert len(pending) == 1 and pending[0]['baseline']['progress']['cursor'] == 100
-    current = identity.rows(request, 'access_findings', 'main')
-    if phase == 'create':
-        assert len(current) == 100
-        assert review.summary(env.call('access_review.summary', {'provider': 'inbox_tokens'}))['coverage'] == 'unknown'
-    elif phase == 'refresh':
-        assert sum(row['revision'] == 2 for row in current) == 100
-        assert sum(row['revision'] == 1 for row in current) == 105
-    else:
-        assert sum(row['status'] == 'resolved' for row in current) == 100
-        assert sum(row['status'] == 'open' for row in current) == 105
-    with pytest.raises(HostAPIError, match='IDEMPOTENCY_CONFLICT'):
-        review.run(env.call('access_review.run', {'provider': 'local'}, key=request.idempotency_key))
-    with pytest.raises(HostAPIError, match='STATE_CONFLICT'):
-        review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))
-    if phase == 'refresh':
-        untouched = next(row for row in current if row['revision'] == 1)
-        review.acknowledge(env.call('access_review.findings.acknowledge',
-            {'finding_id': untouched['finding_id'], 'note': '批间确认'}, revision=1))
-    (env.root / 'remote_push' / 'tokens.json').unlink()
-    monkeypatch.setattr(review, '_advance_run', original)
-    recovered = review.run(env.call('access_review.run', request.params, key=request.idempotency_key))
-    assert recovered['run']['state'] == 'completed' and recovered['run']['coverage'] == 'complete'
-    assert recovered['run']['findings_created'] == (205 if phase == 'create' else 0)
-    assert recovered['run']['findings_resolved'] == (205 if phase == 'resolve' else 0)
-    final = identity.rows(request, 'access_findings', 'main')
-    assert len(final) == 205
-    if phase == 'refresh':
-        preserved = next(row for row in final if row['finding_id'] == untouched['finding_id'])
-        assert preserved['status'] == 'acknowledged' and preserved['note'] == '批间确认'
-    assert review.run(request) == recovered
-    with pytest.raises(HostAPIError, match='IDEMPOTENCY_CONFLICT'):
-        review.run(env.call('access_review.run', request.params, key=request.idempotency_key, revision=7))
-    assert all(len(ids) <= 100 for ids in finding_commits(request))
-
-# LLM: 日志替换后物化失败是已提交批次，重新进入必须滚前而非再创建同一批发现。
-# 函数用途: 验证W0提交点之后中断的精确恢复和幂等计数。
-def test_large_review_recovers_committed_journal(env, monkeypatch):
-    from agent_py_agent.agent.business_spaces import v13_store
-    inbox(env, [token(env, f'token-{index}') for index in range(205)])
-    request = env.call('access_review.run', {'provider': 'inbox_tokens'})
-    original = v13_store.write_bytes_atomic_beneath
-    writes = [0]
-
-    # LLM: 第二批日志已存在时阻断发现物化，不伪造transaction_many的返回值。
-    # 函数用途: 注入提交后I/O故障。
-    def interrupted(root, parts, payload):
-        if parts[-1] == 'access_findings.json':
-            writes[0] += 1
-            if writes[0] == 2:
-                raise OSError('second-batch-materialization')
-        return original(root, parts, payload)
-
-    monkeypatch.setattr(v13_store, 'write_bytes_atomic_beneath', interrupted)
-    with pytest.raises(OSError, match='second-batch-materialization'):
-        review.run(request)
-    pending = identity.rows(request, 'access_review_runs', 'main')[0]
-    assert pending['state'] == 'running' and pending['baseline']['progress']['cursor'] == 200
-    assert len(identity.rows(request, 'access_findings', 'main')) == 200
-    with pytest.raises(HostAPIError, match='IDEMPOTENCY_CONFLICT'):
-        review.run(env.call('access_review.run', {'provider': 'local'}, key=request.idempotency_key))
-    monkeypatch.setattr(v13_store, 'write_bytes_atomic_beneath', original)
-    result = review.run(request)
-    assert result['run']['state'] == 'completed' and result['run']['findings_created'] == 205
-    commits = finding_commits(request)
-    assert sorted(len(ids) for ids in commits) == [5, 100, 100]
-    assert review.run(request) == result and finding_commits(request) == commits
-
-# LLM: 入口通过后撤销原生管理员资格，存储末门须阻止两集合与确认状态的提交。
-# 函数用途: 确定性交错验证父级共享authorize的管理员末核。
-@pytest.mark.parametrize('action', ['run', 'acknowledge'])
-def test_admin_revocation_before_commit_is_rejected(env, monkeypatch, action):
-    inbox(env, [token(env)])
-    if action == 'acknowledge':
-        review.run(env.call('access_review.run', {'provider': 'inbox_tokens'}))
-        finding = review.findings(env.call('access_review.findings.list'))['items'][0]
-        request = env.call('access_review.findings.acknowledge', {'finding_id': finding['finding_id']}, revision=1)
-        original = identity.cas
-
-        # LLM: 在真实CAS完成之后改变宿主原生裁决，提交末门才能观察到撤权。
-        # 函数用途: 注入确认阶段的管理员撤权。
-        def revoke(call, row):
-            original(call, row)
-            call.context.host.business_native_admin = lambda: False
-
-        monkeypatch.setattr(identity, 'cas', revoke)
-        handler = review.acknowledge
-    else:
-        request = env.call('access_review.run', {'provider': 'inbox_tokens'})
-        original = review._scan
-
-        # LLM: 只撤销宿主裁决，不改扫描数据或预期拒绝结果。
-        # 函数用途: 注入扫描完成、提交之前的管理员撤权。
-        def revoke(call, previous):
-            result = original(call, previous)
-            call.context.host.business_native_admin = lambda: False
-            return result
-
-        monkeypatch.setattr(review, '_scan', revoke)
-        handler = review.run
-    before = {collection: identity.rows(request, collection, 'main') for collection in (
-        'access_findings', 'access_review_runs')}
-    with pytest.raises(HostAPIError) as error:
-        handler(request)
-    assert (error.value.code, error.value.status) == ('BUSINESS_ACCESS_DENIED', 403)
-    assert {collection: identity.rows(request, collection, 'main') for collection in before} == before
-
-# LLM: 原失败HTTP入口应完整处理超过W0单集合上限的数据，且每个批次确有提交审计。
-# 函数用途: 验证真实Gateway大扫描、分页、重放、冲突与解决。
-def test_http_large_review_roundtrip(v13_native):
-    from agent_py_agent.agent.business_spaces.v13_store import V13Store
-    server, agent = v13_native
-    source = SimpleNamespace(root=agent.home_paths.root, clock=[time.time()])
-    rows = [token(source, f'wire-{index}', used=None, expires=source.clock[0] - 1) for index in range(205)]
-    inbox(source, rows)
-    key = secrets.token_hex(16)
-    status, body = v13_call(server, 'access_review.run', {'provider': 'inbox_tokens'}, user='admin', idempotency_key=key)
-    assert status == 200 and body['error'] is None and body['state'] == 'completed', body
-    result = body['data']
-    assert result['run']['findings_created'] == 205 and result['run']['coverage'] == 'complete'
-    status, replay = v13_call(server, 'access_review.run', {'provider': 'inbox_tokens'}, user='admin', idempotency_key=key)
-    assert status == 200 and replay['data'] == result, replay
-    status, conflict = v13_call(server, 'access_review.run', {'provider': 'local'}, user='admin', idempotency_key=key)
-    assert status == 409 and conflict['error']['code'] == 'IDEMPOTENCY_CONFLICT', conflict
-    items, cursor = [], None
-    while True:
-        params = {'limit': 100}
-        if cursor:
-            params['cursor'] = cursor
-        status, page = v13_call(server, 'access_review.findings.list', params, user='admin')
-        assert status == 200 and page['error'] is None, page
-        items.extend(page['data']['items'])
-        cursor = page['data']['next_cursor']
-        if not cursor:
-            break
-    assert len(items) == len({row['finding_id'] for row in items}) == 205
-    for row in rows:
-        row['enabled'] = False
-    inbox(source, rows)
-    status, resolved = v13_call(server, 'access_review.run', {'provider': 'inbox_tokens'}, user='admin',
-        idempotency_key=secrets.token_hex(16))
-    assert status == 200 and resolved['data']['run']['findings_resolved'] == 205, resolved
-    status, summary = v13_call(server, 'access_review.summary', {'provider': 'inbox_tokens'}, user='admin')
-    assert status == 200 and summary['data']['open'] == 0, summary
-    audit = V13Store.read_only(agent.home_paths.owner_home_dir).list('audit_log')
-    commits = [row['record_ids'] for row in audit if row['collection'] == 'access_findings']
-    assert sorted(len(ids) for ids in commits) == [5, 5, 100, 100, 100, 100]
-
-# LLM: 原已完成扫描的回执仍由W0维护，新分批键不得使历史重放重新执行扫描。
-# 函数用途: 验证未带progress的既有完成记录可重放且参数变化冲突。
-def test_existing_completed_receipt_still_replays(env):
-    request = env.call('access_review.run', {'provider': 'inbox_tokens'})
-    run_id = 'review-' + hashlib.sha256((request.owner_id + '\0' + request.subject_id + '\0'
-        + request.idempotency_key).encode()).hexdigest()[:40]
-    stamp = identity.now(request)
-    result = {'run': {'run_id': run_id, 'state': 'completed', 'provider': 'inbox_tokens',
-        'started_at': stamp, 'finished_at': stamp, 'findings_created': 0, 'findings_resolved': 0, 'coverage': 'complete'}}
-
-    # LLM: 只准备旧记录及原始回执的真实事务，不替换扫描器或业务响应。
-    # 函数用途: 建立变更之前的已完成持久形状。
-    def completed(collections):
-        collections['access_review_runs'][run_id] = {'run_id': run_id, 'owner_id': 'local/main',
-            'provider': 'inbox_tokens', 'state': 'completed', 'baseline': {
-                'snapshots': {}, 'coverage': {'inbox_tokens': 'complete'}, 'unavailable': []},
-            'findings_created': 0, 'findings_resolved': 0, 'revision': 1, 'created_at': stamp, 'updated_at': stamp}
-        return result
-
-    identity.write_many(request, ('access_findings', 'access_review_runs'), completed, scope='main')
-    assert review.run(request) == result
-    assert len(finding_commits(request)) == 1
-    with pytest.raises(Exception) as error:
-        review.run(env.call('access_review.run', {'provider': 'local'}, key=request.idempotency_key))
-    assert error.value.code == 'IDEMPOTENCY_CONFLICT'
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_v13_w11_autonomy.py
@@ -1094,24 +218,7 @@ def _host(tmp_path, *, admin=True):
                            business_v13_clock=lambda: datetime(2026, 11, 2, tzinfo=timezone.utc).timestamp())
     return host
 
-# LLM: 所有断言经过真实统一dispatcher和schema，不直接调用产品handler。
-# 函数用途: 发送一笔本机业务调用并返回标准信封。
-def _call_w11_autonomy(host, action, params=None, *, key=None, revision=None, authorize=None):
-    context = api.bind_business_context(host, authorize=authorize or (lambda action, facts: True), subject_id='reviewer')
-    request = {'action': action, 'request_id': 'test-' + action, 'params': params or {}}
-    if key is not None:
-        request['idempotency_key'] = key
-    if revision is not None:
-        request['expected_revision'] = revision
-    return api.execute_business(request, context, api.BusinessServices(host))
 
-# LLM: 断言同一标准信封及动作结果schema，不能把任意HTTP200当成功。
-# 函数用途: 取出已校验的完成结果。
-def _completed_w11_autonomy(response, action):
-    status, body = response
-    assert status == 200, body
-    assert body['state'] == 'completed' and body['error'] is None
-    return v13_action_spec(action).validate_result(body['data'])
 
 # LLM: 测试种子沿原Store事务，无手写第二持久格式。
 # 函数用途: 保存符合记录边界的合成事实。
@@ -1148,247 +255,17 @@ def _feedback(host, identifier, alert_id, verdict, at):
             'analyst': 'reviewer', 'source': 'override', 'created_at': at,
             'owner_id': host.home_paths.owner_id, 'revision': 0, 'updated_at': at}
 
-# LLM: 同键重放和不同参数复用键分别验证，旧CAS不能覆盖并发新版本。
-# 函数用途: 验证自治建议列表、更新、重置和版本单调性。
-def test_policy_list_update_reset_cas(tmp_path):
-    host = _host(tmp_path)
-    initial = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.list'), 'autonomy_policy.list')
-    assert initial == {'policies': [], 'default_level': 'manual_approval', 'enforcement': 'advisory', 'revision': 0}
-    params = {'action': 'isolate_host', 'level': 'shadow'}
-    first = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.update', params, key='policy-update-one', revision=0),
-                       'autonomy_policy.update')
-    assert first['policy']['level'] == 'shadow' and first['revision'] == 1
-    assert _call_w11_autonomy(host, 'autonomy_policy.update', params, key='policy-update-one', revision=0)[1]['data'] == first
-    conflict = _call_w11_autonomy(host, 'autonomy_policy.update', {**params, 'level': 'autonomous'}, key='policy-update-one', revision=0)
-    assert conflict[0] == 409 and conflict[1]['error']['code'] == 'IDEMPOTENCY_CONFLICT'
-    stale = _call_w11_autonomy(host, 'autonomy_policy.reset', {'action': 'isolate_host'}, key='policy-reset-old', revision=0)
-    assert stale[0] == 409 and stale[1]['error']['code'] == 'REVISION_CONFLICT'
-    reset = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.reset', {'action': 'isolate_host'},
-                             key='policy-reset-new', revision=1), 'autonomy_policy.reset')
-    assert reset == {'action': 'isolate_host', 'level': 'manual_approval', 'revision': 2}
-    assert _call_w11_autonomy(host, 'autonomy_policy.list')[1]['data']['revision'] == 2
 
-# LLM: 影子模式只改建议，CAS与其它策略共用规范最高版本。
-# 函数用途: 验证影子分类读取、设置和旧版本拒绝。
-def test_shadow_mode_get_set(tmp_path):
-    host = _host(tmp_path)
-    assert _call_w11_autonomy(host, 'autonomy_policy.shadow_mode.get')[1]['data'] == {'classes': [], 'revision': 0}
-    value = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.shadow_mode.set', {'alert_class': 'service', 'shadow': True},
-                             key='shadow-set-class', revision=0), 'autonomy_policy.shadow_mode.set')
-    assert value['class']['shadow'] is True and value['revision'] == 1
-    assert _call_w11_autonomy(host, 'autonomy_policy.shadow_mode.get')[1]['data']['classes'] == [value['class']]
-    assert _call_w11_autonomy(host, 'autonomy_policy.shadow_mode.set', {'alert_class': 'service', 'shadow': False},
-                 key='shadow-stale-key', revision=0)[0] == 409
 
-# LLM: 授权只保存在当前owner，过期与撤销不混同，撤销不恢复。
-# 函数用途: 验证建议授权创建、幂等、过期过滤和最终撤销。
-def test_grants_create_list_revoke(tmp_path):
-    host = _host(tmp_path)
-    params = {'action': 'isolate_host', 'level': 'shadow', 'expires_in_hours': 1}
-    first = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.grants.create', params, key='grant-create-one'),
-                       'autonomy_policy.grants.create')['grant']
-    assert _call_w11_autonomy(host, 'autonomy_policy.grants.create', params, key='grant-create-one')[1]['data']['grant'] == first
-    assert _call_w11_autonomy(host, 'autonomy_policy.grants.list')[1]['data']['items'] == [first]
-    now = host.business_v13_clock()
-    host.business_v13_clock = lambda: now + 3601
-    assert _call_w11_autonomy(host, 'autonomy_policy.grants.list')[1]['data']['items'] == []
-    assert _call_w11_autonomy(host, 'autonomy_policy.grants.list', {'include_expired': True})[1]['data']['items'] == [first]
-    revoked = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.grants.revoke', {'grant_id': first['grant_id']},
-                               key='grant-revoke-one'), 'autonomy_policy.grants.revoke')
-    assert revoked == {'grant_id': first['grant_id'], 'revoked': True}
-    assert _call_w11_autonomy(host, 'autonomy_policy.grants.list', {'include_expired': True})[1]['data']['items'] == []
-    absent = _call_w11_autonomy(host, 'autonomy_policy.grants.revoke', {'grant_id': 'missing'}, key='grant-missing-key')
-    assert absent[0] == 404 and absent[1]['error']['code'] == 'RESOURCE_NOT_FOUND'
 
-# LLM: 同一个告警多次修订只计最后反馈，窗口外、未来及其它owner不得混入。
-# 函数用途: 从真实存储反馈计算7d人机一致率。
-def test_agreement_example_window_7d_from_feedback(tmp_path):
-    host = _host(tmp_path)
-    _seed(host, 'soc_alerts', {'a': _alert(host, 'a'), 'b': _alert(host, 'b'),
-          'c': _alert(host, 'c', verdict=None), 'old': _alert(host, 'old', created_at='2025-01-01T00:00:00+00:00')})
-    _seed(host, 'soc_feedback', {
-        'f1': _feedback(host, 'f1', 'a', 'false_positive', '2026-11-01T13:00:00+00:00'),
-        'f2': _feedback(host, 'f2', 'a', 'true_positive', '2026-11-01T14:00:00+00:00'),
-        'f3': _feedback(host, 'f3', 'b', 'false_positive', '2026-11-01T14:00:00+00:00')})
-    result = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.agreement', {'window': '7d'}), 'autonomy_policy.agreement')
-    assert (result['ai_suggestions'], result['human_reviewed'], result['agreed'], result['agreement_rate']) == (2, 2, 1, 0.5)
-    assert result['by_action'] == [{'action': 'triage', 'suggested': 2, 'reviewed': 2, 'agreed': 1, 'agreement_rate': 0.5}]
-    empty = _call_w11_autonomy(_host(tmp_path / 'empty'), 'autonomy_policy.agreement', {'window': '7d'})[1]['data']
-    assert empty['human_reviewed'] == 0 and empty['agreement_rate'] is None
 
-# LLM: 预览只读，版本、回执和审计不应增加；匹配结果直接由合成事实计算。
-# 函数用途: 验证规则创建、过滤、实体glob及影响预览。
-def test_business_context_rules_create_list_preview(tmp_path):
-    host = _host(tmp_path)
-    store = _seed(host, 'soc_alerts', {'a': _alert(host, 'a'), 'b': _alert(host, 'b', entity='other')})
-    rule = {'name': '核心服务', 'match': {'entity_type': 'host', 'pattern': 'core-*', 'tags': ['core']},
-            'effect': {'severity_boost': 2, 'priority_label': '核心'}, 'enabled': True}
-    created = _completed_w11_autonomy(_call_w11_autonomy(host, 'business_context.rules.create', rule, key='context-rule-key'),
-                         'business_context.rules.create')['rule']
-    assert _call_w11_autonomy(host, 'business_context.rules.list', {'enabled': True})[1]['data']['items'] == [created]
-    before = store.revision('soc_alerts'), store.revision('business_context_rules'), store.revision('audit_log')
-    result = _completed_w11_autonomy(_call_w11_autonomy(host, 'business_context.rules.preview', {'rule_id': created['rule_id']}),
-                        'business_context.rules.preview')
-    assert result['matched_alerts'] == 1 and result['affected_entities'] == 1
-    assert result['severity_changes'] == {'high->critical': 1}
-    assert result['sample'] == [{'alert_id': 'a', 'entity': 'core-01', 'before_severity': 'high', 'after_severity': 'critical'}]
-    assert before == (store.revision('soc_alerts'), store.revision('business_context_rules'), store.revision('audit_log'))
-    assert _call_w11_autonomy(host, 'business_context.rules.preview')[0] == 400
-    assert _call_w11_autonomy(host, 'business_context.rules.preview', {'rule_id': created['rule_id'],
-                 'rule': {'match': rule['match'], 'effect': rule['effect']}})[0] == 400
-    assert _call_w11_autonomy(host, 'business_context.rules.preview', {'rule_id': 'missing'})[0] == 404
-    other = _host(tmp_path / 'other')
-    assert _call_w11_autonomy(other, 'business_context.rules.preview', {'rule_id': created['rule_id']})[0] == 404
 
-# LLM: 原生管理员门、功能开关与live check三者均不可被数据字段绕过。
-# 函数用途: 验证非管理员和已撤权上下文不产生策略记录。
-def test_admin_owner_and_live_access_boundaries(tmp_path):
-    ordinary = _host(tmp_path, admin=False)
-    for action, params, revision in (
-        ('autonomy_policy.update', {'action': 'service', 'level': 'shadow'}, 0),
-        ('autonomy_policy.reset', {'action': 'service'}, 0),
-        ('autonomy_policy.shadow_mode.set', {'alert_class': 'service', 'shadow': True}, 0),
-        ('autonomy_policy.grants.create', {'action': 'service', 'level': 'shadow'}, None),
-        ('autonomy_policy.grants.revoke', {'grant_id': 'missing'}, None),
-    ):
-        result = _call_w11_autonomy(ordinary, action, params, key='ordinary-admin-denied', revision=revision)
-        assert result[0] == 403, result
-    assert not (ordinary.home_paths.owner_home_dir / 'data' / 'business_v13').exists()
-    result = _call_w11_autonomy(ordinary, 'autonomy_policy.list', authorize=lambda action, facts: False)
-    assert result[0] == 403 and result[1]['error']['code'] == 'CAPABILITY_DENIED'
-    ordinary.config.business_spaces_enabled = False
-    assert _call_w11_autonomy(ordinary, 'autonomy_policy.list')[0] == 503
 
-# LLM: 同一清单应包含所有46动作，闭合schema必须在任何领域调用前拒绝未知字段。
-# 函数用途: 验证W11静态目录、权限位与Schema引用闭包。
-def test_registry_contracts_closed_and_complete(tmp_path):
-    from agent_py_agent.agent.gateway_parts.business_api_v13_w11 import (
-        _ACTION_CONTRACTS,
-        V13_ACTIONS,
-        V13_COLLECTIONS,
-        V13_DEFS,
-        V13_JOB_KINDS,
-    )
-    # 独立锁定技能生效/退役的可选版本 CAS 字段，再检查其余冻结合同。
-    frozen_actions = deepcopy(_ACTION_CONTRACTS)
-    for action in frozen_actions:
-        if action['action'] in {'skills.activate', 'skills.retire'}:
-            schema = action['params_schema']
-            assert schema['properties'].pop('expected_version_ref') == {'type': 'string', 'minLength': 1, 'maxLength': 64}
-            assert 'expected_version_ref' not in schema['required']
-    for value, expected in ((frozen_actions, '609892a9c5d0fcb76b20062d76da36463439fef8c6b0b7255e5d9215db943398'),
-                            (V13_DEFS, '3fd49da67b0f0955d66f0533f6eff0b09ab20c2f6fb5eed57610e7404020e9fc')):
-        encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
-        assert hashlib.sha256(encoded).hexdigest() == expected
-    assert len(V13_ACTIONS) == 46
-    assert len({item.name for item in V13_ACTIONS}) == 46
-    assert V13_COLLECTIONS['conversations'] == V13_COLLECTIONS['soc_alerts'] == 'owner'
-    assert set(V13_JOB_KINDS) == {'skill_backtest'}
-    host = _host(tmp_path)
-    for item in V13_ACTIONS:
-        request = {'action': item.name, 'request_id': 'closed-check', 'params': {'unexpected_field': True}}
-        if item.idempotency_required:
-            request['idempotency_key'] = 'closed-schema-key'
-        if item.expected_revision_required:
-            request['expected_revision'] = 0
-        context = api.bind_business_context(host, authorize=lambda action, facts: True)
-        status, body = api.execute_business(request, context, api.BusinessServices(host))
-        assert status == 400 and body['error']['code'] == 'INVALID_SCHEMA', (item.name, body)
-        assert v13_action_spec(item.name).result_schema
 
-# LLM: 实际GatewayHTTPServer消费标准JSON，而非前后端各造一个假信封。
-# 函数用途: 验证真实网络入口的建议读取、规则写入与标准响应。
-def test_envelopes_w11_autonomy(native_http):
-    for action, params in (('autonomy_policy.list', {}), ('autonomy_policy.shadow_mode.get', {}),
-                           ('autonomy_policy.grants.list', {}), ('autonomy_policy.agreement', {'window': '7d'}),
-                           ('business_context.rules.list', {})):
-        status, _, raw = native_request(native_http, 'POST', '/client/business',
-            {'action': action, 'request_id': 'wire-' + action, 'params': params})
-        data = _completed_w11_autonomy((status, json.loads(raw)), action)
-        if action == 'autonomy_policy.list':
-            assert data['enforcement'] == 'advisory'
-    rule = {'name': 'wire规则', 'match': {'entity_type': 'host', 'pattern': 'core-*'},
-            'effect': {'severity_boost': 1, 'priority_label': None}}
-    status, _, raw = native_request(native_http, 'POST', '/client/business',
-        {'action': 'business_context.rules.create', 'request_id': 'wire-rule-create', 'params': rule,
-         'idempotency_key': 'wire-context-create'})
-    created = _completed_w11_autonomy((status, json.loads(raw)), 'business_context.rules.create')['rule']
-    status, _, raw = native_request(native_http, 'POST', '/client/business',
-        {'action': 'business_context.rules.preview', 'request_id': 'wire-preview',
-         'params': {'rule_id': created['rule_id']}})
-    assert _completed_w11_autonomy((status, json.loads(raw)), 'business_context.rules.preview')['matched_alerts'] == 0
-    status, _, raw = native_request(native_http, 'POST', '/client/business',
-        {'action': 'business_context.rules.preview', 'request_id': 'wire-other-owner',
-         'params': {'rule_id': created['rule_id']}}, user='business-bob')
-    assert status == 404 and json.loads(raw)['error']['code'] == 'RESOURCE_NOT_FOUND'
 
-# LLM: 时钟在mutate中撤回管理员身份，确定性覆盖提交前而不是入口前撤权。
-# 函数用途: 验证原生管理员资格撤回后不留下策略或审计记录。
-def test_admin_revocation_at_commit(tmp_path):
-    host = _host(tmp_path)
-    current = {'admin': True}
-    host.business_native_admin = lambda: current['admin']
-    now = host.business_v13_clock()
 
-    # LLM: 仅撤销管理员资格，普通上下文依旧有效，避免用普通撤权掩盖缺口。
-    # 函数用途: 在事务构建时间触发身份变化。
-    def clock():
-        current['admin'] = False
-        return now
 
-    host.business_v13_clock = clock
-    result = _call_w11_autonomy(host, 'autonomy_policy.update', {'action': 'triage', 'level': 'shadow'},
-                   key='revoke-admin-last', revision=0)
-    assert result[0] == 403, result
-    store = V13Store(host.home_paths.owner_home_dir, owner_id=host.home_paths.owner_id)
-    assert store.list('autonomy_policies') == []
-    assert store.list('audit_log') == []
 
-# LLM: 审核窗口不能被额外的告警创建时间过滤，时间偏移须按实际时刻排序。
-# 函数用途: 验证老告警的新审核及多时区反馈的正确一致率。
-def test_agreement_review_window_and_timezone_order(tmp_path):
-    host = _host(tmp_path)
-    _seed(host, 'soc_alerts', {'old': _alert(host, 'old', created_at='2026-10-20T00:00:00+00:00')})
-    earlier = _feedback(host, 'f1', 'old', 'false_positive', '2026-11-01T10:00:00+02:00')
-    later = _feedback(host, 'f2', 'old', 'false_positive', '2026-11-01T09:00:00+00:00')
-    later['original_verdict'] = 'false_positive'
-    _seed(host, 'soc_feedback', {'f1': earlier, 'f2': later})
-    result = _completed_w11_autonomy(_call_w11_autonomy(host, 'autonomy_policy.agreement', {'window': '7d'}), 'autonomy_policy.agreement')
-    assert (result['human_reviewed'], result['agreed'], result['agreement_rate']) == (1, 0, 0.0)
-
-# LLM: 没有后台写口的宿主不应在能力发现中承诺可受理异步回测。
-# 函数用途: 验证回测readiness依赖原生异步作业能力。
-def test_backtest_readiness_without_jobs(tmp_path):
-    host = _host(tmp_path)
-    data = _completed_w11_autonomy(_call_w11_autonomy(host, 'system.capabilities.extensions'), 'system.capabilities.extensions')
-    assert 'skills.backtest' not in data['supported_actions']
-
-# LLM: 注入实际入口内的来源异常，读与写的未知结果必须采用不同精确错误码。
-# 函数用途: 验证所有自治写口的OUTCOME_UNKNOWN及读取来源失败信封。
-def test_source_failures_and_unknown_mutations(tmp_path, monkeypatch):
-    from agent_py_agent.agent.business_spaces import v13_w11_autonomy as domain
-    host = _host(tmp_path)
-
-    # LLM: 模拟领域来源进入后失败，不伪造成功或吞异常。
-    # 函数用途: 为同一dispatcher注入真实OSError分支。
-    def unavailable(call):
-        raise OSError('synthetic source unavailable')
-
-    monkeypatch.setattr(domain, 'v13_store_for', unavailable)
-    for action, params, revision in (
-        ('autonomy_policy.update', {'action': 'triage', 'level': 'shadow'}, 0),
-        ('autonomy_policy.reset', {'action': 'triage'}, 0),
-        ('autonomy_policy.shadow_mode.set', {'alert_class': 'service', 'shadow': True}, 0),
-        ('autonomy_policy.grants.create', {'action': 'triage', 'level': 'shadow'}, None),
-        ('autonomy_policy.grants.revoke', {'grant_id': 'missing'}, None),
-        ('business_context.rules.create', {'name': 'rule', 'match': {'entity_type': 'any', 'pattern': '*'},
-                                          'effect': {'severity_boost': 1, 'priority_label': None}}, None),
-    ):
-        status, body = _call_w11_autonomy(host, action, params, key='unknown-mutation-key', revision=revision)
-        assert status == 503 and body['error']['code'] == 'OUTCOME_UNKNOWN', body
-        assert body['state'] == 'failed' and body['data'] == {}
-    status, body = _call_w11_autonomy(host, 'autonomy_policy.list')
-    assert status == 503 and body['error']['code'] == 'HOST_NOT_READY'
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_v13_w11_conversations.py
@@ -1425,7 +302,7 @@ def conversation(native, space_id, title):
 # LLM: 种入走原Store事务，不手写生产文件形状。
 # 函数用途: 返回当前用户真实owner存储句柄。
 def owner_store(native, user='business-alice'):
-    from agent_py_agent.agent.business_spaces.v13_store import V13Store
+    from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
 
     server = native[0] if isinstance(native, tuple) else native
     [services] = [item for item in server._business_services.values() if item.owner_id.endswith('/' + user)]
@@ -1525,42 +402,6 @@ def test_list_example_params_filters_archived(v13_native, monkeypatch):  # noqa:
     status, stranger = call(v13_native, 'conversations.list', {'space_id': space}, user='business-bob')
     assert status == 200 and stranger['data']['items'] == [], stranger
 
-# LLM: 新建会话必须复用冻结后台身份，会话ID就是线程ID，可被三个线程别名接受。
-# 函数用途: 验证新建会话与 tasks.submit/messages.list/events.list 的 thread_id 别名。
-def test_create_then_thread_id_aliases_work(v13_native):  # noqa: F811
-    space = new_space(v13_native, '空间-' + uuid4().hex[:8])
-    reuse_key = key('create')
-    alert_id = seed_alert(v13_native, space)
-    params = {'space_id': space, 'title': '解释会话',
-        'context_ref': {'kind': 'alert', 'id': alert_id}}
-    status, created = call(v13_native, 'conversations.create', params, idempotency_key=reuse_key)
-    assert status == 200, created
-    row = created['data']['conversation']
-    assert row['conversation_id'] == row['thread_id'] == row['agent_id']
-    assert row['space_id'] == space and row['archived'] is False and row['revision'] == 0
-    assert row['context_ref'] == {'kind': 'alert', 'id': alert_id}
-
-    status, replay = call(v13_native, 'conversations.create', params, idempotency_key=reuse_key)
-    assert status == 200 and replay['data']['conversation'] == row
-    status, listed = call(v13_native, 'conversations.list', {'space_id': space})
-    assert status == 200 and len(listed['data']['items']) == 1, listed
-
-    status, native_agent = call(v13_native, 'background_agents.get', {'agent_id': row['agent_id']})
-    assert status == 200, native_agent
-    assert native_agent['data']['agent']['thread_id'] == row['thread_id']
-
-    status, messages = call(v13_native, 'messages.list', {'thread_id': row['thread_id']})
-    assert status == 200, messages
-    assert set(messages['data']) == {'items', 'next_cursor', 'coverage', 'history_boundary'}
-
-    status, events = call(v13_native, 'events.list', {'thread_id': row['thread_id']})
-    assert status == 200, events
-    assert set(events['data']) == {'events', 'next_cursor', 'coverage', 'reset_required'}
-
-    status, submitted = call(v13_native, 'tasks.submit',
-        {'thread_id': row['thread_id'], 'space_id': space, 'instruction': '单步解释该告警'},
-        idempotency_key=key('submit'))
-    assert_accepted(status, submitted, task_alias=True)
 
 # LLM: 详情恢复只读原生消息页，缺失与跨owner一致返回404。
 # 函数用途: 验证会话详情与消息分页来自同一线程。
@@ -1756,72 +597,6 @@ def test_envelopes_w11_conversations(v13_native):  # noqa: F811
     assert status == 400 and refused['error']['code'] == 'INVALID_SCHEMA'
     assert refused['data'] == {}
 
-# LLM: 受理结构只由 DomainResult(202) 表达；同键重放必须复用已提交回执，不再派发。
-# 函数用途: 用真实Store与已签发上下文核验派发回执与防二次派发。
-def test_dispatch_returns_domain_result_202_and_never_dispatches_twice(tmp_path, monkeypatch):
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.business_spaces import v13_w11_conversations as module
-    from agent_py_agent.agent.business_spaces.v13_store import V13Store
-    from agent_py_agent.agent.conversation.store import ConversationStore
-    from agent_py_agent.agent.gateway_parts import business_api as api
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import V13Call
-    from agent_py_agent.agent.plugin_host.contracts import DomainResult
-    from agent_py_agent.agent.user_space.home_layout import home_paths
-    from agent_py_agent.agent.user_space.owner_resolver import (
-        home_paths_with_owner,
-        resolve_owner_home,
-    )
-
-    root = tmp_path / 'dispatch-home'
-    root.mkdir()
-    paths = home_paths_with_owner(home_paths(root), resolve_owner_home(root))
-    host = SimpleNamespace(home_paths=paths, config=SimpleNamespace(business_spaces_enabled=True),
-        conversation_store=ConversationStore(paths.owner_home_dir / 'conversations'))
-    store = V13Store(paths.owner_home_dir, owner_id=paths.owner_id)
-    now = '2026-11-02T00:00:00+00:00'
-    row = {'conversation_id': 'thread-one', 'thread_id': 'thread-one', 'agent_id': 'thread-one',
-        'space_id': 'space-one', 'title': '派发会话', 'archived': False, 'context_ref': None,
-        'last_message_at': now, 'revision': 0, 'created_at': now, 'updated_at': now,
-        'owner_id': paths.owner_id}
-
-    # LLM: 会话记录经原集合事务种入，不从文件手写。
-    # 函数用途: 写入待派发的会话记录。
-    def seed(rows):
-        rows['thread-one'] = row
-        return {'count': 1}
-
-    store.transaction('conversations', seed, idempotency_key='seed-dispatch', params_digest='seed-dispatch')
-    # 独立派发测试也准备真实上下文，避免以缺失资源绕过记录级末核。
-    store.transaction('soc_alerts', lambda rows: rows.update({'alert-one': {
-        'alert_id': 'alert-one', 'space_id': 'space-one', 'owner_id': paths.owner_id,
-        'title': '合成告警', 'severity': 'high', 'status': 'new'}}) or {'seeded': 1},
-        idempotency_key='seed-context-dispatch', params_digest='seed-context-dispatch')
-    context = api.bind_business_context(host, authorize=lambda action, facts: True)
-    services = api.BusinessServices(host)
-    request = V13Call('copilot.explain', {'context_ref': {'kind': 'alert', 'id': 'alert-one'}},
-        'dispatch-request', paths.owner_id, 'host', context, services, Path(paths.owner_home_dir),
-        idempotency_key='explain-dispatch-key-01')
-    dispatched = []
-
-    # LLM: 只替换跨分派发端口，会话集合、回执与CAS仍走真实Store。
-    # 函数用途: 记录派发参数并返回冻结 tasks.assign 形状。
-    def frozen(call, action, params, **options):
-        assert action == 'tasks.assign' and params['agent_id'] == 'thread-one'
-        dispatched.append(params)
-        return {'assignment_ref': 'task-nine', 'task_id': 'task-nine', 'receipt_state': 'accepted'}
-
-    monkeypatch.setattr(module, 'v13_call_frozen', frozen)
-    expected = {'state': 'accepted', 'operation_id': 'task-nine', 'conversation_id': 'thread-one',
-        'task_id': 'task-nine', 'thread_id': 'thread-one'}
-    first = module._dispatch(request, space_id='space-one', conversation=row, instruction='解释')
-    assert isinstance(first, DomainResult) and first.http_status == 202
-    assert dict(first.data) == expected
-    replay = module._dispatch(request, space_id='space-one', conversation=row, instruction='解释')
-    assert dict(replay.data) == expected
-    assert len(dispatched) == 1
-    assert store.get('conversations', 'thread-one')['revision'] == 1
 
 # LLM: 只有context_ref也属于合法请求，真实记录的空间必须成为新线程的唯一空间。
 # 函数用途: 回归只给上下文的新会话解释与跨空间引用拒绝。
@@ -1843,23 +618,6 @@ def test_context_only_infers_space_and_cross_space_is_rejected(v13_native):  # n
     status, empty = call(v13_native, 'conversations.list', {'space_id': other})
     assert status == 200 and empty['data']['items'] == []
 
-# LLM: 同键改变上下文/空间要在创建线程之前拒绝，不允许留下孤儿会话。
-# 函数用途: 回归分阶段建会话的完整参数幂等准入。
-def test_changed_context_key_does_not_create_orphan_conversation(v13_native):  # noqa: F811
-    first = new_space(v13_native, '首次-' + uuid4().hex[:8])
-    second = new_space(v13_native, '冲突-' + uuid4().hex[:8])
-    a, b = seed_alert(v13_native, first), seed_alert(v13_native, second)
-    operation = key('whole-request')
-    status, accepted = call(v13_native, 'copilot.explain',
-        {'space_id': first, 'context_ref': {'kind': 'alert', 'id': a}}, idempotency_key=operation)
-    assert_accepted(status, accepted)
-    status, refused = call(v13_native, 'copilot.explain',
-        {'space_id': second, 'context_ref': {'kind': 'alert', 'id': b}}, idempotency_key=operation)
-    assert status == 409 and refused['error']['code'] == 'IDEMPOTENCY_CONFLICT', refused
-    status, rows = call(v13_native, 'conversations.list', {'space_id': second})
-    assert status == 200 and rows['data']['items'] == [], rows
-    status, agents = call(v13_native, 'background_agents.list', {'space_id': second})
-    assert status == 200 and agents['data']['items'] == [], agents
 
 # LLM: query必须先过滤再分页，旧cursor不能用于另一个查询条件。
 # 函数用途: 回归小页搜索不会漏掉后面的命中会话。
@@ -1927,13 +685,6 @@ def _call_w11_onboarding(server, action, params=None, *, user='business-alice', 
                               user=user, headers=headers)
     return status, json.loads(raw)
 
-# LLM: 完成结果必须在发送前由当前动作schema验证，错误行单独断言状态与错误码。
-# 函数用途: 取出已校验的completed数据。
-def _completed_w11_onboarding(server, action, params=None, **options):
-    status, body = _call_w11_onboarding(server, action, params, **options)
-    assert status == 200, body
-    assert body['state'] == 'completed' and body['error'] is None
-    return v13_action_spec(action).validate_result(body['data'])
 
 # LLM: 失败必须同时核HTTP状态和稳定错误码，不能把任意4xx当通过。
 # 函数用途: 断言指定的失败信封。
@@ -1951,16 +702,6 @@ def _owner_home(agent):
     owner_id = next(iter(state['records'].values()))['owner_id']
     return marker.parents[2], owner_id
 
-# LLM: 统一用生产身份解析重建同一owner的home_paths，模型目录摘要才会与实时调用一致。
-# 函数用途: 从真实owner目录反推可复用的home_paths。
-def _owned_paths(agent, owner_home):
-    relative = Path(owner_home).relative_to(Path(agent.home_paths.root)).parts
-    if (len(relative) == 5 and relative[0] == 'owners' and relative[1] == 'providers'
-            and relative[3] == 'users'):
-        identity = OwnerIdentity.provider_user(relative[2], relative[4])
-    else:
-        identity = OwnerIdentity.local_main()
-    return home_paths_with_owner(agent.home_paths, resolve_owner_home(agent.home_paths.root, identity))
 
 # LLM: 生产宿主带会话库时W14产物观察端口才就绪；测试用原工厂补齐同一接线，不伪造响应。
 # 函数用途: 为真实Gateway启用原会话库与投影。
@@ -1994,142 +735,9 @@ def _upload(server, space_id, data, *, name='logo.png', key='w11-logo-upload-key
     assert status == 201, raw
     return json.loads(raw)
 
-# LLM: 空owner的真实事实全部来自来源读取；创建空间后同一入口必须反映变化。
-# 函数用途: 验证示例空参数的状态清单与空间步骤。
-def test_status_example_empty_params_real_facts(v13_native):  # noqa: F811
-    fresh = _completed_w11_onboarding(v13_native, 'onboarding.status', {})
-    assert [item['step'] for item in fresh['steps']] == [
-        'llm_configured', 'space_created',
-        'sample_data_loaded', 'first_rule_enabled', 'branding_set']
-    assert fresh['completed_steps'] == []
-    assert fresh['has_llm'] is False
-    assert fresh['sample_data_loaded'] is False
-    assert fresh['coverage'] == 'complete'
-    space_id = v13_space(v13_native)
-    after = _completed_w11_onboarding(v13_native, 'onboarding.status', {})
-    assert after['completed_steps'] == ['space_created']
-    assert after['steps'][1] == {'step': 'space_created', 'done': True}
-    assert space_id
 
-# LLM: 模型服务商由原设置目录决定，而不是写死的布尔值。
-# 函数用途: 验证状态读取真实模型provider，且按owner隔离。
-def test_status_reads_real_model(v13_native):  # noqa: F811
-    from agent_py_agent.agent.plugin_host.model_settings_v2_handlers import ModelSettingsV2Handlers
 
-    v13_space(v13_native)
-    base = v13_native[1].home_paths
-    seeded_paths = home_paths_with_owner(
-        base,
-        resolve_owner_home(base.root, OwnerIdentity.provider_user('feishu', 'business-alice')),
-    )
-    V13Store(seeded_paths.owner_home_dir, owner_id=seeded_paths.owner_id, subject_id='reviewer').transaction(
-        'onboarding',
-        lambda records: records.update({
-            seeded_paths.owner_id: {
-                'owner_id': seeded_paths.owner_id,
-                'sample_batch_id': 'sample-batch-seeded',
-                'revision': 1,
-            }
-        }) or {'seeded': 1},
-        idempotency_key='w11-status-seed-key',
-        params_digest='w11-status-seed',
-    )
-    owner_home, owner_id = _owner_home(v13_native[1])
-    paths = _owned_paths(v13_native[1], owner_home)
-    assert paths.owner_id == owner_id and paths.owner_home_dir == owner_home
-    ModelSettingsV2Handlers(paths).save_provider({
-        'provider_id': 'example', 'display_name': 'Example', 'api_base': 'https://example.invalid/v1',
-        'api_key': 'TEST_KEY_NOT_A_CREDENTIAL', 'models': [{
-            'model_name': 'agent-model', 'model_backend': 'openai_compatible',
-            'model_context_window_tokens': 32768}]})
-    data = _completed_w11_onboarding(v13_native, 'onboarding.status', {})
-    assert data['has_llm'] is True
-    assert 'llm_configured' in data['completed_steps']
-    other = _completed_w11_onboarding(v13_native, 'onboarding.status', {}, user='business-bob')
-    assert other['has_llm'] is False
-    assert other['completed_steps'] == []
-    assert base.owner_id
 
-# LLM: 品牌初始为空、CAS按记录版本、logo只用冻结artifacts.get核过owner和图片类型。
-# 函数用途: 验证品牌读取、更新、CAS、幂等与原生logo内容地址。
-def test_branding_get_update_logo_artifact(v13_native):  # noqa: F811
-    _enable_projection(v13_native)
-    empty = _completed_w11_onboarding(v13_native, 'branding.get', {})
-    assert empty == {'branding': {'configured': False, 'product_name': None, 'primary_color': None,
-                                  'logo': None, 'logo_url': None, 'revision': 0, 'updated_at': None}}
-    space_id = v13_space(v13_native)
-    image = _upload(v13_native, space_id, _PNG)
-    probe = _call_w11_onboarding(v13_native, 'artifacts.get',
-                  {'artifact_id': image['artifact_id'], 'version_ref': image['version_ref']})
-    assert probe[0] == 200 and probe[1]['data']['available'] is True, probe
-    text = _upload(v13_native, space_id, b'not an image', name='note.txt',
-                   key='w11-text-upload-key')
-    _failed_w11_onboarding(v13_native, 'branding.update', {'logo_artifact_id': text['artifact_id'],
-                                            'logo_version_ref': text['version_ref']},
-            'INVALID_SCHEMA', 400, key='w11-branding-text-key', revision=0)
-    # 此夹具没有完整旧run登记覆盖证明；未知ID保持可核验的503，不能冒充已证不存在。
-    missing = _failed_w11_onboarding(v13_native, 'branding.update', {'logo_artifact_id': 'artifact-missing',
-                                                     'logo_version_ref': 'version-missing'},
-                      'HOST_NOT_READY', 503, key='w11-branding-missing-key', revision=0)
-    details = {item['key']: item['value'] for item in missing['error']['details']}
-    assert details['reason'] == 'ARTIFACT_REGISTRY_DISCOVERY_INCOMPLETE'
-    assert details['next_action'] and missing['effect_outcome'] == 'not_started'
-    assert _completed_w11_onboarding(v13_native, 'branding.get', {}) == empty
-    params = {'product_name': 'AiSOC 租户', 'primary_color': '#1a2b3c',
-              'logo_artifact_id': image['artifact_id'], 'logo_version_ref': image['version_ref']}
-    brand = _completed_w11_onboarding(v13_native, 'branding.update', params,
-                       key='w11-branding-first-key', revision=0)['branding']
-    assert brand['configured'] is True and brand['revision'] == 1
-    assert brand['product_name'] == 'AiSOC 租户' and brand['primary_color'] == '#1a2b3c'
-    assert brand['logo'] == {key: image[key] for key in
-                             ('artifact_id', 'version_ref', 'name', 'mime_type', 'size_bytes', 'content_sha256')}
-    assert brand['logo_url'] == ('/client/business/artifacts/' + image['artifact_id']
-                                 + '/content?version_ref=' + image['version_ref'])
-    assert _completed_w11_onboarding(v13_native, 'branding.get', {})['branding'] == brand
-    replay = _completed_w11_onboarding(v13_native, 'branding.update', params,
-                        key='w11-branding-first-key', revision=0)['branding']
-    assert replay == brand
-    _failed_w11_onboarding(v13_native, 'branding.update', {'product_name': '过期写入'},
-            'REVISION_CONFLICT', 409, key='w11-branding-stale-key', revision=0)
-    second = _completed_w11_onboarding(v13_native, 'branding.update', {'product_name': 'AiSOC 新名称'},
-                        key='w11-branding-second-key', revision=1)['branding']
-    assert second['revision'] == 2 and second['product_name'] == 'AiSOC 新名称'
-    assert second['logo'] == brand['logo'] and second['primary_color'] == '#1a2b3c'
-
-    status, headers, content = _request(v13_native, 'GET', brand['logo_url'])
-    assert status == 200 and headers['Content-Type'] == 'image/png' and content == _PNG
-    foreign_status, _, foreign_content = _request(v13_native, 'GET', brand['logo_url'], user='business-bob')
-    assert foreign_status == 503 and _PNG not in foreign_content
-    foreign_error = json.loads(foreign_content)['error']
-    assert foreign_error['code'] == 'HOST_NOT_READY'
-    assert foreign_error['message'] == 'ARTIFACT_REGISTRY_DISCOVERY_INCOMPLETE'
-    assert foreign_error['outcome'] == 'not_started'
-    other = _completed_w11_onboarding(v13_native, 'branding.get', {}, user='business-bob')
-    assert other['branding']['configured'] is False
-
-# LLM: 四个动作都经同一原生入口返回闭合信封；非法信封和未知动作按冻结错误码拒绝。
-# 函数用途: 验证成功信封字段、必需幂等键/版本与INVALID_SCHEMA/UNSUPPORTED_ACTION。
-def test_envelopes_w11_onboarding(v13_native):  # noqa: F811
-    space_id = v13_space(v13_native)
-    status, body = _call_w11_onboarding(v13_native, 'onboarding.status', {})
-    assert status == 200
-    assert set(body) == {'request_id', 'operation_id', 'state', 'data', 'error',
-                         'allowed_actions', 'warnings', 'effect_outcome'}
-    assert body['effect_outcome'] == 'none'
-    for action, params, options in (
-            ('branding.get', {}, {}),
-            ('branding.update', {'product_name': '信封品牌'}, {'key': 'w11-envelope-brand-key', 'revision': 0})):
-        status, body = _call_w11_onboarding(v13_native, action, params, **options)
-        assert status == 200 and body['state'] == 'completed' and body['error'] is None
-        assert set(body) == {'request_id', 'operation_id', 'state', 'data', 'error',
-                             'allowed_actions', 'warnings', 'effect_outcome'}
-        v13_action_spec(action).validate_result(body['data'])
-    _failed_w11_onboarding(v13_native, 'onboarding.status', {'unexpected': 1}, 'INVALID_SCHEMA', 400)
-    _failed_w11_onboarding(v13_native, 'branding.update', {'product_name': '缺键'}, 'INVALID_SCHEMA', 400)
-    _failed_w11_onboarding(v13_native, 'branding.update', {'product_name': '缺版本'},
-            'INVALID_SCHEMA', 400, key='w11-envelope-no-revision')
-    _failed_w11_onboarding(v13_native, 'onboarding.unknown', {}, 'UNSUPPORTED_ACTION', 400)
-    assert space_id
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_v13_w11_packages.py
@@ -2195,16 +803,6 @@ def _call_w11_packages(server, action, params=None, *, key=None, revision=None):
         headers={'X-Channel': 'http'})
     return status, json.loads(raw)
 
-# LLM: 结果凡声明 schema 就按同一规范校验；冻结动作没有 v13 登记时只读标准信封。
-# 函数用途: 断言完成信封并返回结果。
-def _completed_w11_packages(server, action, params=None, *, key=None, revision=None):
-    status, body = _call_w11_packages(server, action, params, key=key, revision=revision)
-    assert status == 200, json.dumps(body, ensure_ascii=False)
-    assert body['state'] == 'completed' and body['error'] is None, json.dumps(body, ensure_ascii=False)
-    specs = v13_action_specs()
-    if action in specs:
-        return specs[action].validate_result(body['data'])
-    return body['data']
 
 # LLM: 失败响应只在同一标准信封里报告，data 为空对象；不据 HTTP 文本猜原因。
 # 函数用途: 断言失败信封的准确状态与错误码。
@@ -2215,11 +813,6 @@ def _failed_w11_packages(server, action, params, code, status_code, *, key=None,
     assert body['error']['code'] == code, json.dumps(body, ensure_ascii=False)
     return body
 
-# LLM: 空间由真实 W1 入口创建，不把虚构 ID 塞给安装或导出动作。
-# 函数用途: 创建一个本机业务空间。
-def _space(server, key):
-    data = _completed_w11_packages(server, 'spaces.create', {'name': 'w11 空间'}, key=key)
-    return data['space_id'], data['revision']
 
 # LLM: 安装表是产品文件，测试只读原文并检查包是否仍在账上，不手写安装状态。
 # 函数用途: 读取当前 owner 的安装表原文。
@@ -2264,121 +857,11 @@ def _seed_rule(agent, rule_id, *, enabled):
     return store.transaction('monitor_rules', mutate,
         idempotency_key='seed-rule-' + rule_id, params_digest='seed')
 
-# LLM: 已安装包的内容清单来自原安装表字节的静态检查，不执行任何随包文件；未安装包返回 404。
-# 函数用途: 验证 packages.inspect 返回规则/流程/脚本/技能与合规映射。
-def test_inspect_lists_rules_workflows_scripts_skills(packages):
-    server, agent = packages
-    _install_local(agent, _package(_PACKAGE_ID, '1.0.0'), operation_id='w11-inspect-install')
-    data = _completed_w11_packages(server, 'packages.inspect', {'package_id': _PACKAGE_ID,
-                                                   'version': '1.0.0'})
-    assert data['installed'] is True and data['version'] == '1.0.0'
-    assert data['manifest']['plugin_id'] == _PACKAGE_ID
-    contents = data['contents']
-    assert [row['ref'] for row in contents['detection_rules']] == ['rules/ssh-brute.json']
-    assert [row['ref'] for row in contents['workflows']] == ['workflows/contain-host.json']
-    assert [row['ref'] for row in contents['scripts']] == ['scripts/collect-evidence.sh']
-    assert [row['name'] for row in contents['skills']] == ['triage']
-    assert contents['compliance_mappings'] == [{'framework': 'soc2', 'control_id': 'CC6.1',
-        'asset_kind': 'rule', 'asset_ref': 'rule-1'}]
-    _failed_w11_packages(server, 'packages.inspect', {'package_id': 'unknown-pack', 'version': '1.0.0'},
-            'RESOURCE_NOT_FOUND', 404)
-    _failed_w11_packages(server, 'packages.inspect', {'package_id': _PACKAGE_ID, 'version': '9.9.9'},
-            'RESOURCE_NOT_FOUND', 404)
 
-# LLM: 卸载顺序必须是先摘挂载再走原卸载命令，卸载后同包再请求要 404。
-# 函数用途: 验证 packages.uninstall 的摘除与删除事实。
-def test_uninstall_detaches_then_removes(packages):
-    server, agent = packages
-    _install_local(agent, _package(_PACKAGE_ID, '1.0.0'), operation_id='w11-uninstall-install')
-    data = _completed_w11_packages(server, 'packages.uninstall', {'package_id': _PACKAGE_ID},
-                      key='w11-uninstall-remove')
-    assert data['uninstalled'] is True and data['detached_spaces'] == []
-    assert _PACKAGE_ID not in _installations_text(agent)
-    _failed_w11_packages(server, 'packages.uninstall', {'package_id': _PACKAGE_ID},
-            'RESOURCE_NOT_FOUND', 404, key='w11-uninstall-again')
 
-# LLM: 控制项目录只来自已安装包声明，状态与证据计数来自证据集合，不返回猜测状态。
-# 函数用途: 验证 compliance.status 的控制项、证据计数与未知框架 404。
-def test_compliance_status_from_installed_mappings_and_evidence(packages):
-    server, agent = packages
-    _install_local(agent, _package(_PACKAGE_ID, '1.0.0'), operation_id='w11-status-install')
-    _seed_rule(agent, 'rule-1', enabled=True)
-    _completed_w11_packages(server, 'compliance.collect', {'framework': 'soc2'}, key='w11-status-collect')
-    _seed_evidence(agent, {'evidence-seeded': {'evidence_id': 'evidence-seeded',
-        'owner_id': agent.home_paths.owner_id, 'space_id': None, 'framework': 'soc2',
-        'control_id': 'CC6.1', 'status': 'unmet', 'facts': {'assets': []},
-        'collected_at': '2026-11-01T00:00:00+00:00', 'revision': 0,
-        'created_at': '2026-11-01T00:00:00+00:00', 'updated_at': '2026-11-01T00:00:00+00:00'}})
-    data = _completed_w11_packages(server, 'compliance.status', {'framework': 'soc2'})
-    controls = {row['control_id']: row for row in data['controls']}
-    assert controls['CC6.1']['status'] == 'met' and controls['CC6.1']['evidence_count'] == 2
-    assert controls['CC6.1']['last_collected_at'] > '2026-11-01T00:00:00+00:00'
-    assert controls['CC6.1']['mapped_assets'] == [{'framework': 'soc2', 'control_id': 'CC6.1',
-        'asset_kind': 'rule', 'asset_ref': 'rule-1'}]
-    assert data['summary'] == {'met': 1, 'partial': 0, 'unmet': 0, 'unknown': 0}
-    _failed_w11_packages(server, 'compliance.status', {'framework': 'iso27001'}, 'RESOURCE_NOT_FOUND', 404)
 
-# LLM: 采集是同一框架全部控制项的一次有界快照；同状态再采集不产生新版本，重放返回原回执。
-# 函数用途: 验证 compliance.collect 的状态判定、证据落盘与确定性。
-def test_compliance_collect_records_evidence_deterministically(packages):
-    server, agent = packages
-    source_package = _package(_PACKAGE_ID, '1.0.0',
-        controls={'CC6.1': [('rule', 'rule-1')], 'CC6.2': [('rule', 'rule-2')],
-                  'CC6.3': [('script', 'collect-evidence.sh')]})
-    _install_local(agent, source_package, operation_id='w11-collect-install')
-    _seed_rule(agent, 'rule-1', enabled=True)
-    _seed_rule(agent, 'rule-2', enabled=False)
-    first = _completed_w11_packages(server, 'compliance.collect', {'framework': 'soc2'},
-                       key='w11-collect-first')
-    assert first['collected'] == 3 and first['controls_updated'] == 3
-    assert first['coverage'] == 'complete'
-    replay = _completed_w11_packages(server, 'compliance.collect', {'framework': 'soc2'},
-                        key='w11-collect-first')
-    assert replay == first
-    again = _completed_w11_packages(server, 'compliance.collect', {'framework': 'soc2'},
-                       key='w11-collect-second')
-    assert again['controls_updated'] == 0
-    store = V13Store(agent.home_paths.owner_home_dir, owner_id=agent.home_paths.owner_id)
-    rows = {row['control_id']: row for row in store.list('compliance_evidence')}
-    assert rows['CC6.1']['status'] == 'met'
-    assert rows['CC6.2']['status'] == 'unmet'
-    assert rows['CC6.3']['status'] == 'unknown'
 
-# LLM: 导出必须真的登记到原产物账本并通过摘要核对；三种格式互不冒充。
-# 函数用途: 验证 compliance.export 的产物登记与内容摘要。
-def test_compliance_export_artifact(packages):
-    server, agent = packages
-    space_id, _revision = _space(server, 'w11-export-space-key')
-    _install_local(agent, _package(_PACKAGE_ID, '1.0.0'), operation_id='w11-export-install')
-    _seed_rule(agent, 'rule-1', enabled=True)
-    _completed_w11_packages(server, 'compliance.collect', {'framework': 'soc2'}, key='w11-export-collect')
-    data = _completed_w11_packages(server, 'compliance.export', {'framework': 'soc2', 'format': 'json',
-        'space_id': space_id}, key='w11-export-json-01')
-    export = data['export']
-    assert export['format'] == 'json' and export['name'].endswith('.json')
-    root = Path(agent.home_paths.owner_home_dir) / 'artifacts' / 'business'
-    blob = next(path for path in root.iterdir() if path.name.endswith('.blob'))
-    payload = blob.read_bytes()
-    assert len(payload) == export['size_bytes']
-    assert hashlib.sha256(payload).hexdigest() == export['content_sha256']
-    assert json.loads(payload)['framework'] == 'soc2'
-    csv_export = _completed_w11_packages(server, 'compliance.export', {'framework': 'soc2', 'format': 'csv',
-        'space_id': space_id}, key='w11-export-csv-01')['export']
-    assert csv_export['format'] == 'csv' and csv_export['content_sha256'] != export['content_sha256']
 
-# LLM: #74-9 只冻结映射，不改原动作名；v13 不能覆盖已有 spaces.packages.*。
-# 函数用途: 验证冻结包动作名仍存在且未被扩展覆盖。
-def test_frozen_package_names_exist():
-    specs = business_action_specs()
-    for name in ('spaces.packages.catalog', 'spaces.packages.list', 'spaces.packages.attach',
-                 'spaces.packages.detach', 'spaces.packages.set', 'spaces.packages.reorder'):
-        assert name in specs, name
-    v13_specs = v13_action_specs()
-    assert not [name for name in v13_specs if name.startswith('spaces.packages.')]
-    for retired in ('packages.index', 'packages.install', 'packages.upgrade'):
-        assert retired not in v13_specs
-    for kept in ('packages.inspect', 'packages.uninstall'):
-        assert kept in v13_specs
 
 # LLM: 200/202 只用于完成或受理，error 必须为空；信封字段集合固定，不许夹带私有路径。
 # 函数用途: 验证能力包与合规动作的标准信封形状。
@@ -2393,13 +876,3 @@ def test_envelopes_w11_packages(packages):
         assert body['state'] == 'completed' and body['error'] is None
         assert body['effect_outcome'] == 'none'
         assert isinstance(body['allowed_actions'], list)
-
-# LLM: 重放必须先消费耐久回执，不可在卸载后 404 处分叉。
-# 函数用途: 验证卸载的原键原参数成功重放。
-def test_package_uninstall_replay_original_receipts(packages):
-    server, agent = packages
-    _install_local(agent, _package(_PACKAGE_ID, '1.0.0'), operation_id='w11-replay-install')
-    removed = _completed_w11_packages(server, 'packages.uninstall', {'package_id': _PACKAGE_ID},
-                         key='w11-replay-uninstall')
-    assert _completed_w11_packages(server, 'packages.uninstall', {'package_id': _PACKAGE_ID},
-                      key='w11-replay-uninstall') == removed

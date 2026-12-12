@@ -44,7 +44,7 @@ def reconcile_session_task_dispatch(
     dedupe_key: str, task_id: str | None = None,
 ) -> object | None:
     """只读核对原canonical任务；索引缺失/损坏不能证明任务不存在。"""
-    from .background_team_lifecycle import SessionTaskCoverageUnknown, session_task_pages
+    from .session_tasks import SessionTaskCoverageUnknown, session_task_pages
 
     identity = {"sender_thread_id": sender_thread_id, "target_thread_id": target_thread_id, "dedupe_key": dedupe_key}
     if task_id is not None:
@@ -214,42 +214,14 @@ def dispatch_session_task(
     business_context_intent=None, business_context_factory=None,
 ) -> ToolHandlerOutcome:
     """在直接派发入口复核后台身份；普通会话沿原派发事务。"""
-    from .background_team_lifecycle import (
-        BACKGROUND_IDENTITY_KEY,
-        background_identity,
-        background_identity_admission_held,
-        background_identity_allows_work,
-        background_identity_transition,
-    )
-    from .session_tasks import SESSION_TASK_TERMINAL_STATUSES
+    from .retired_business import legacy_business_thread
 
-    args = dict(count_pair=count_pair, host_message_context=host_message_context,
-                host_channel_actor=host_channel_actor, business_context_intent=business_context_intent,
-                business_context_factory=business_context_factory)
-    if BACKGROUND_IDENTITY_KEY in (getattr(target_thread, "metadata", None) or {}):
-        store = agent.conversation_store
-        if background_identity_admission_held(store, plan.target_thread_id):
-            return _dispatch_session_task_admitted(agent, plan, target_thread, config, **args)
-        with background_identity_transition(store, plan.target_thread_id):
-            current = store.threads.load(plan.target_thread_id)
-            identity = background_identity(current)
-            if current is None or current.owner_id != target_thread.owner_id or identity is None:
-                return session_task_dispatch_error("目标后台身份已变更，任务未入队。请重新选择可用目标。",
-                                                   error_code=SESSION_IDENTITY_UNAVAILABLE)
-            if not background_identity_allows_work(current):
-                previous = store.session_tasks.find_by_dedupe_key(_task_dedupe_key(plan))
-                replay_allowed = previous is not None and (
-                    previous.status in SESSION_TASK_TERMINAL_STATUSES
-                    or identity.identity_state == "suspended"
-                    or background_identity_allows_work(current, existing=True)
-                )
-                if not replay_allowed:
-                    return session_task_dispatch_error(
-                        "目标后台身份不接收此任务，任务未入队。请调用 background_agents.list 选择可用目标。",
-                        error_code="AGENT_NOT_AVAILABLE",
-                    )
-            return _dispatch_session_task_admitted(agent, plan, current, config, **args)
-    return _dispatch_session_task_admitted(agent, plan, target_thread, config, **args)
+    if legacy_business_thread(target_thread):
+        return session_task_dispatch_error("目标后台会话已移除，任务未入队。请从普通会话派活。",
+                                           error_code="AGENT_NOT_AVAILABLE")
+    return _dispatch_session_task_admitted(agent, plan, target_thread, config, count_pair=count_pair,
+        host_message_context=host_message_context, host_channel_actor=host_channel_actor,
+        business_context_intent=business_context_intent, business_context_factory=business_context_factory)
 
 
 # LLM: 建记录 → 投正文（guidance，幂等）→ 目标 active 时唤醒。正文只存一份，记录里只留它的 id。
@@ -480,10 +452,6 @@ def _settle_late_task_body(agent: object, task: object, body: object) -> None:
 # LLM: 目标仍 active 才唤醒；返回 wake id 供回执展示，不承诺目标已消费。
 # 函数用途: 目标会话活跃时发起一次来源明确的派活唤醒。
 def _maybe_wake(store: object, target_thread: object, sender_thread_id: str, task_id: str, *, generation: str = "") -> str:
-    from .background_team_lifecycle import background_identity_allows_work
-
-    if not background_identity_allows_work(target_thread):
-        return ""
     if str(getattr(target_thread, "status", "") or "active").strip() != "active":
         return ""
     wakes = getattr(store, "wakes", None)

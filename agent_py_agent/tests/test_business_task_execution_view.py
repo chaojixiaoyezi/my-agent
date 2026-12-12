@@ -1,12 +1,13 @@
 """原生业务客户端复核任务活动执行及有界分页，不更改任务或租约。"""
 import json
 
+from agent_py_agent.cli.space_commands import BusinessClient
+
 from agent_py_agent.agent.conversation.claim_execution_binding import (
     ClaimExecutionBinding,
     bind_claim_execution,
     publish_claim_runtime_authority,
 )
-from agent_py_agent.cli.space_commands import BusinessClient
 from agent_py_agent.tests.test_mega_business_api_actions import (
     background_call,
     native_request,
@@ -80,26 +81,6 @@ def test_old_claim_attempt_is_unknown_and_terminal_task_stays_terminal(backgroun
     assert terminal['data']['task']['current_run_id'] is None
 
 
-def test_tasks_list_continues_original_index_cursor(background_http):
-    services, task = observed_native_task(background_http)
-    for index in range(3):
-        status, reply = background_call(background_http, 'tasks.assign', {
-            'agent_id': task.target_thread_id,
-            'space_id': task.metadata['business_context']['space_id'],
-            'instruction': f'独立测试工作 {index}'}, idempotency_key=f'task-page-{index}')
-        assert status == 200, reply
-    _publish_indexes(services.host.conversation_store)
-    cursor, seen = None, set()
-    for _ in range(4):
-        params = {'limit': 1, **({'cursor': cursor} if cursor else {})}
-        status, reply = background_call(background_http, 'tasks.list', params)
-        assert status == 200, reply
-        assert len(reply['data']['items']) == 1
-        [item] = reply['data']['items']
-        assert item['task_id'] not in seen
-        seen.add(item['task_id'])
-        cursor = reply['data']['next_cursor']
-    assert cursor is None and len(seen) == 4
 
 
 def test_detached_task_uses_its_exact_claim_scope(background_http):

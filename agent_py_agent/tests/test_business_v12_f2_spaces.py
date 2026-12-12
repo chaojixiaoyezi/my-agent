@@ -70,11 +70,6 @@ def test_create_is_durable_and_defaults_do_not_start_work(world):
     assert not (world.root / 'runs').exists()
 
 
-def test_create_replay_and_changed_intent(world):
-    original = world.create()
-    assert world.create() == original
-    assert_code('IDEMPOTENCY_CONFLICT', lambda: world.create('另一个'))
-    assert len(world.call('spaces.list')['items']) == 1
 
 
 @pytest.mark.parametrize('name', [' 作品 ', '作品', 'ＡＢＣ', 'abc'])
@@ -170,33 +165,10 @@ def test_mount_preview_and_reads_do_not_write(world):
     assert before == after
 
 
-def test_paging_is_bounded_and_cursor_is_query_and_revision_bound(world):
-    for i in range(3):
-        world.create(f'工作{i}', key=f'c{i}')
-    first = world.call('spaces.list', {'limit': 2})
-    assert len(first['items']) == 2 and first['next_cursor'] and first['coverage'] == 'partial'
-    second = world.call('spaces.list', {'limit': 2, 'cursor': first['next_cursor']})
-    assert len(second['items']) == 1 and second['next_cursor'] is None and second['coverage'] == 'complete'
-    assert_code('CURSOR_EXPIRED', lambda: world.call('spaces.list', {'limit': 2, 'query': 'changed', 'cursor': first['next_cursor']}))
-    world.create('新工作', key='new')
-    assert_code('CURSOR_EXPIRED', lambda: world.call('spaces.list', {'limit': 2, 'cursor': first['next_cursor']}))
 
 
-@pytest.mark.parametrize('limit', [0, 101, True, '5'])
-def test_invalid_limit_is_rejected_not_clamped(world, limit):
-    assert_code('INVALID_SCHEMA', lambda: world.call('spaces.list', {'limit': limit}))
 
 
-def test_concurrent_normalized_create_has_one_winner(world):
-    def create(i):
-        try:
-            return world.create('唯一空间', key=f'c{i}')['space_id']
-        except ValueError as error:
-            return error.error_code
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        values = list(pool.map(create, range(4)))
-    assert values.count('SPACE_NAME_CONFLICT') == 3
-    assert len(world.call('spaces.list')['items']) == 1
 
 
 def test_interface_binding_is_single_authority_and_unbind_is_not_delete(world):

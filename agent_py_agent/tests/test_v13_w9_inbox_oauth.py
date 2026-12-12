@@ -17,9 +17,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import v13_w9_common as common
-from agent_py_agent.agent.business_spaces import v13_w9_inbox_oauth as inbox
-from agent_py_agent.agent.gateway_parts import business_api as api
 from agent_py_agent.agent.gateway_parts.remote_push_service import (
     RemotePushError,
     authenticate_push,
@@ -84,60 +81,6 @@ class UnitStore:
             return result
 
 
-# LLM: 单元替身仅替换 W0 端口；live BusinessCallContext、native 锁与 Vault 均为真实实现。
-# 函数用途: 创建明确隔离的单元环境。
-@pytest.fixture
-def unit_env(tmp_path, monkeypatch):
-    root = tmp_path / 'home'
-    monkeypatch.setenv('HOME', str(root))
-    monkeypatch.setenv('MY_AGENT_HOME', str(root))
-    from agent_py_agent.agent.user_space.owner_resolver import (
-        OwnerIdentity,
-        home_paths_with_owner,
-        resolve_owner_home,
-    )
-    paths = home_paths_with_owner(home_paths(root), resolve_owner_home(root, OwnerIdentity.local_main()))
-    host = SimpleNamespace(home_paths=paths, config=SimpleNamespace(business_spaces_enabled=True))
-    enabled = [True]
-    context = api.bind_business_context(host, authorize=lambda action, facts: enabled[0], subject_id='unit-user')
-    store = UnitStore()
-    monkeypatch.setattr(common, '_w9_store', lambda call: store)
-    now, provider, jobs = [time.time()], [None], []
-
-    # LLM: 此端口仅记录结构化事实；不能算作真实模型任务生命周期验收。
-    # 函数用途: 捕获异步任务提交参数。
-    def start_job(call, kind, instruction, *, space_id=None, agent_id=None):
-        jobs.append({'kind': kind, 'space_id': space_id, 'instruction': instruction,
-                     'facts': json.loads(instruction.split('\n', 1)[1])})
-        return {'state': 'accepted', 'job_id': 'unit-job', 'operation_id': 'unit-operation', 'task_id': 'unit-task'}
-
-    # LLM: 冻结端口仍按真实 schema 校验，不接受测试随意增加字段。
-    # 函数用途: 提供单元空间和包目录输入。
-    def frozen(call, action, params):
-        from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-        from agent_py_agent.agent.plugin_host.schemas import validate_object
-        validate_object(params, business_action_spec(action).params_schema)
-        call.context.check(action, {'owner_id': call.owner_id})
-        if action == 'spaces.list':
-            return {'items': [{'space_id': 'unit-space'}], 'next_cursor': None}
-        return {'items': [], 'next_cursor': None, 'availability': []}
-
-    foundation = SimpleNamespace(v13_resolve_space=lambda call, space_id=None: {'space_id': space_id or 'unit-space'},
-        v13_provider=lambda call, name: provider[0],
-        v13_call_frozen=frozen,
-        v13_start_model_job=start_job)
-    monkeypatch.setitem(sys.modules, 'agent_py_agent.agent.gateway_parts.business_api_v13', foundation)
-
-    # LLM: 同 owner 调用绑定同一实时 context；需要跨 owner 测试时显式创建另一 live context。
-    # 函数用途: 构造一次单元调用。
-    def call(action, params=None, key=None):
-        return UnitCall(action, params or {}, 'unit-request', paths.owner_id, 'unit-user', context,
-                        api.BusinessServices(host), paths.owner_home_dir,
-                        key or ('unit-key-' + hashlib.sha256((action + str(time.monotonic_ns())).encode()).hexdigest()),
-                        None, lambda: now[0])
-
-    return SimpleNamespace(call=call, now=now, provider=provider, jobs=jobs, host=host,
-                           store=store, root=root, enabled=enabled, foundation=foundation)
 
 
 # LLM: 签名使用真实正文摘要；每次 nonce 独立，不用固定签名冒充 native 认证。
@@ -151,141 +94,24 @@ def _signed(secret, owner, now):
                  'X-Agent-Nonce': nonce, 'X-Agent-Signature': signature}
 
 
-# LLM: 应用 URL 是合成输入，不发起网络。
-# 函数用途: 保存单元 OAuth 配置。
-def _oauth_app(env):
-    return inbox.upsert_oauth_app(env.call('oauth.app.upsert', {'connector_type': 'unit',
-        'client_id': 'synthetic-client', 'client_secret_ref': 'env:W9_TEST_OAUTH_SECRET',
-        'authorize_url': 'https://auth.example.test/authorize?state=old&custom=kept',
-        'token_url': 'https://auth.example.test/token', 'redirect_uri': 'http://localhost/callback',
-        'scopes': ['events.read']}))
 
 
-# LLM: 模板必须能被原生 validator 消费，而非只断言字段存在。
-# 函数用途: 验证内建模板的真实推送协议。
-def test_templates_include_builtin_native_push_contract(unit_env):
-    result = inbox.list_templates(unit_env.call('inbox.templates.list'))
-    template = result['items'][0]
-    assert template['template_id'] == 'generic_push_event'
-    assert validate_push_payload(template['sample'])['target_owner'] == unit_env.host.home_paths.owner_id
-    assert template['signing']['endpoint'] == '/remote-agent/push'
-    assert template['body_schema']['additionalProperties'] is False
 
 
-# LLM: issue 的空参数列表不能抛未知动作，空库读取不写原生 tokens。
-# 函数用途: 验证空参数领域读取。
-def test_tokens_list_example_empty_params(unit_env):
-    assert inbox.list_tokens(unit_env.call('inbox.tokens.list')) == {'items': [], 'coverage': 'complete'}
-    assert not (unit_env.root / 'remote_push' / 'tokens.json').exists()
 
 
-# LLM: 原生文件只存 digest；secret-once 重放由共享事务裁剪。
-# 函数用途: 验证签发、原认证、文件权限和幂等冲突。
-def test_mint_returns_secret_once_and_native_push_authenticates(unit_env):
-    call = unit_env.call('inbox.tokens.mint', {'label': 'unit'}, key='unit-mint-key-0001')
-    result = inbox.mint_token(call)
-    raw, headers = _signed(result['secret'], call.owner_id, unit_env.now[0])
-    row, body, _ = authenticate_push(unit_env.root / 'remote_push', raw, headers, '127.0.0.1', unit_env.now[0])
-    assert row['token_id'] == result['token']['token_id']
-    assert body['target_owner'] == call.owner_id
-    assert inbox.mint_token(call)['secret'] == '<redacted>'
-    path = unit_env.root / 'remote_push' / 'tokens.json'
-    assert result['secret'] not in path.read_text()
-    assert result['secret'] not in repr(unit_env.store.receipts)
-    assert path.stat().st_mode & 0o777 == 0o600
-    assert len(read_push_json(path.parent, path.name)['tokens']) == 1
-    with pytest.raises(HostAPIError, match='IDEMPOTENCY_CONFLICT'):
-        inbox.mint_token(replace(call, params={'label': 'other'}))
 
 
-# LLM: native authenticate_push 在宽限前后都执行，不用仅检查 expires_at 的浅断言。
-# 函数用途: 验证轮换宽限与期限耗尽。
-def test_rotate_keeps_old_token_valid_for_grace_then_expires(unit_env):
-    minted = inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'unit'}))
-    call = unit_env.call('inbox.tokens.rotate', {'fingerprint': minted['token']['fingerprint'], 'grace_hours': 1})
-    rotated = inbox.rotate_token(call)
-    assert rotated['token']['token_id'] != minted['token']['token_id']
-    for delta, allowed in ((3599, True), (3600, False)):
-        current = unit_env.now[0] + delta
-        raw, headers = _signed(minted['secret'], call.owner_id, current)
-        if allowed:
-            authenticate_push(unit_env.root / 'remote_push', raw, headers, '127.0.0.1', current)
-        else:
-            with pytest.raises(RemotePushError, match='REMOTE_PUSH_TOKEN_INVALID'):
-                authenticate_push(unit_env.root / 'remote_push', raw, headers, '127.0.0.1', current)
-    assert inbox.rotate_token(call)['secret'] == '<redacted>'
 
 
-# LLM: 吊销必须影响原认证，不只改变列表展示。
-# 函数用途: 验证即时禁用。
-def test_revoke_disables_immediately(unit_env):
-    result = inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'unit'}))
-    call = unit_env.call('inbox.tokens.revoke', {'fingerprint': result['token']['fingerprint']})
-    assert inbox.revoke_token(call)['token']['enabled'] is False
-    raw, headers = _signed(result['secret'], call.owner_id, unit_env.now[0])
-    with pytest.raises(RemotePushError, match='REMOTE_PUSH_TOKEN_INVALID'):
-        authenticate_push(unit_env.root / 'remote_push', raw, headers, '127.0.0.1', unit_env.now[0])
-    assert inbox.list_tokens(unit_env.call('inbox.tokens.list'))['items'] == []
-    assert len(inbox.list_tokens(unit_env.call('inbox.tokens.list', {'include_disabled': True}))['items']) == 1
 
 
-# LLM: App 只存宿主引用，普通字符串不能作为引用接受。
-# 函数用途: 验证 App 读写及秘密脱敏。
-def test_oauth_app_roundtrip_secret_ref_only(unit_env, monkeypatch):
-    monkeypatch.setenv('W9_TEST_OAUTH_SECRET', 'synthetic-app-secret')
-    result = _oauth_app(unit_env)
-    assert result['app']['has_secret'] is True
-    assert result['app']['secret_ref_redacted'] == '<redacted>'
-    assert 'W9_TEST_OAUTH_SECRET' not in json.dumps(result)
-    assert inbox.get_oauth_app(unit_env.call('oauth.app.get', {'connector_type': 'unit'})) == result
-    raw = unit_env.call('oauth.app.upsert', {'connector_type': 'unit', 'client_id': 'test',
-        'client_secret_ref': 'synthetic-raw-secret', 'authorize_url': 'https://example.test/auth',
-        'token_url': 'https://example.test/token', 'redirect_uri': 'http://localhost/callback'})
-    with pytest.raises(HostAPIError, match='INVALID_SCHEMA'):
-        inbox.upsert_oauth_app(raw)
 
 
-# LLM: 删除必须影响后续读取，重放不重做删除。
-# 函数用途: 验证 App 删除及不存在语义。
-def test_oauth_app_delete(unit_env):
-    _oauth_app(unit_env)
-    call = unit_env.call('oauth.app.delete', {'connector_type': 'unit'})
-    assert inbox.delete_oauth_app(call) == {'connector_type': 'unit', 'deleted': True}
-    assert inbox.delete_oauth_app(call)['deleted'] is True
-    with pytest.raises(HostAPIError, match='RESOURCE_NOT_FOUND'):
-        inbox.get_oauth_app(unit_env.call('oauth.app.get', {'connector_type': 'unit'}))
 
 
-# LLM: 另一 owner 即使知道指纹也不能操作。
-# 函数用途: 验证原生 token 的严格 owner ACL。
-def test_other_owner_cannot_list_rotate_revoke(unit_env):
-    minted = inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'private'}))
-    from agent_py_agent.agent.user_space.owner_resolver import (
-        OwnerIdentity,
-        home_paths_with_owner,
-        resolve_owner_home,
-    )
-    paths = home_paths_with_owner(unit_env.host.home_paths, resolve_owner_home(unit_env.root, OwnerIdentity.local_user('other')))
-    host = SimpleNamespace(home_paths=paths, config=unit_env.host.config)
-    context = api.bind_business_context(host, authorize=lambda action, facts: True)
-    call = replace(unit_env.call('inbox.tokens.list'), owner_id=paths.owner_id,
-                   owner_home=paths.owner_home_dir, context=context)
-    assert inbox.list_tokens(call)['items'] == []
-    for action, handler in (('inbox.tokens.rotate', inbox.rotate_token), ('inbox.tokens.revoke', inbox.revoke_token)):
-        scoped = replace(call, action=action, params={'fingerprint': minted['token']['fingerprint']},
-                         idempotency_key=action.replace('.', '-') + '-other-key')
-        with pytest.raises(HostAPIError, match='RESOURCE_NOT_FOUND'):
-            handler(scoped)
 
 
-# LLM: 撤权拒绝先于副作用，不得落盘签发令牌。
-# 函数用途: 验证 live 授权拒绝无令牌副作用。
-def test_live_denial_and_global_writer_have_no_token_side_effect(unit_env):
-    unit_env.enabled[0] = False
-    with pytest.raises(HostAPIError, match='CAPABILITY_DENIED'):
-        inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'denied'}))
-    assert not (unit_env.root / 'remote_push' / 'tokens.json').exists()
-    unit_env.enabled[0] = True
 
 
 # LLM: 此夹具不替换 registry、Store、context 或响应，只启本机真实 Gateway 与 echo Agent。
@@ -303,7 +129,7 @@ def native_http(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'os-home'))
     monkeypatch.setenv('MY_AGENT_HOME', str(root))
     agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=False,
-        business_spaces_enabled=True, memory_path='memory.jsonl'), tmp_path / 'workspace')
+        memory_path='memory.jsonl'), tmp_path / 'workspace')
     _select_echo_model(agent)
     agent.business_v13_providers = {}
     server = GatewayHTTPServer(0, gateway_paths_from_root(root / 'gateway'),
@@ -392,15 +218,3 @@ def test_wire_mint_push_last_used_rotate_revoke(native_http):
     assert (status, refused['error_code']) == (401, 'REMOTE_PUSH_TOKEN_INVALID')
     status, other = _business(native_http, 'inbox.tokens.list', {}, user='business-bob')
     assert status == 200 and other['data']['items'] == []
-
-
-# LLM: 同键并发必须只有一次原生副作用与一次 secret-once 响应。
-# 函数用途: 验证并发签发的回执一致性。
-def test_concurrent_mint_commits_one_native_row(unit_env):
-    from concurrent.futures import ThreadPoolExecutor
-    call = unit_env.call('inbox.tokens.mint', {'label': 'concurrent'}, key='same-concurrent-mint-key')
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(inbox.mint_token, [call, call]))
-    assert results[0]['token']['token_id'] == results[1]['token']['token_id']
-    assert sum(result['secret'] != '<redacted>' for result in results) == 1
-    assert len(read_push_json(unit_env.root / 'remote_push', 'tokens.json')['tokens']) == 1

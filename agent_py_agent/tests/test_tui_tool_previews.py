@@ -72,34 +72,6 @@ def test_read_artifact_reference_field_and_large_offsets_stay_bounded():
     assert len(store.snapshot().stable_blocks[0].detail) < 150
 
 
-@pytest.mark.parametrize("tool,key,label", [
-    ("scripts", "scripts", "脚本"),
-    ("schedule", "jobs", "计划任务"),
-    ("spaces", "items", "空间"),
-    ("business_spaces", "spaces", "空间"),
-    ("background_agents", "items", "后台代理"),
-])
-@pytest.mark.parametrize("encoded_twice", [False, True])
-def test_management_tool_json_becomes_named_collection_preview(tool, key, label, encoded_twice):
-    names = ["模型 API 交付检查", "模型部署开机检查"]
-    raw = json.dumps({"action": "list", key: [
-        {"descriptor": {"schema_version": 1, "name": name}, "definition": {"internal": "raw-data"}}
-        for name in names
-    ]}, ensure_ascii=False)
-    if encoded_twice:
-        raw = json.dumps(raw, ensure_ascii=False)
-    store, seq = _stream(tool, "action=list")
-    for kind, phase in (("tool_progress", "updated"), ("tool_completed", "completed")):
-        event = seq.emit(kind, phase, "tool:request:1:0", {"output": raw, "ok": True})
-        store.publish(event)
-        block = (store.snapshot().stable_blocks or store.snapshot().active_blocks)[0]
-        assert label in block.detail and "2" in block.detail
-        assert all(name in block.detail for name in names)
-        assert "action=list" in block.detail
-        assert "schema_version" not in _render(store.snapshot())
-        assert "raw-data" not in _render(store.snapshot())
-        assert event.payload["output"] == raw
-    assert store.snapshot().stable_blocks[0].phase == "completed"
 
 
 @pytest.mark.parametrize("tool,label", [("scripts", "脚本"), ("read_artifact", "工具输出")])

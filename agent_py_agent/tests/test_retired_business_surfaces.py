@@ -29,3 +29,25 @@ def test_request_history_reads_an_old_space_snapshot_without_changing_it(owner):
     assert request["host_im_dispatch.v1"] == route
     with pytest.raises(ValueError):
         read_legacy_request_space(request, owner_id="other", thread_id="fixture-thread", actor_id="fixture-user")
+
+
+@pytest.mark.parametrize("name", ("space", "team"))
+@pytest.mark.parametrize("channel", ("chat", "feishu"))
+def test_gateway_returns_a_clear_retirement_reply(name, channel):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.control_service import (
+        GatewayControlScope,
+        execute_gateway_conversation_control,
+    )
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    identity = (OwnerIdentity.local_main() if channel == "chat"
+                else OwnerIdentity.provider_user("feishu", "ou_fixture"))
+    scope = GatewayControlScope("ou_fixture", channel, "fixture-chat", resolved_owner=identity)
+    command = parse_conversation_control(f"/{name} status")
+    result = execute_gateway_conversation_control(SimpleNamespace(), None, command, scope)
+
+    assert not result.ok and result.error_code == "COMMAND_REMOVED"
+    assert f"/{name} 已移除" in result.message
+    assert result.details["side_effect_state"] == "not_started"

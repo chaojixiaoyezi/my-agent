@@ -1228,7 +1228,7 @@ def _initialize_agent_construction(agent, config: AgentConfig, root):
     agent.config = config
     _export_model_endpoint_env(config)
     agent.runtime_guard_policy = frozen_guard
-    from .business_spaces.gap158_w1_llm_records import make_record_sink
+    from .agent_core.model.llm_metrics import make_record_sink
     from .contracts.model_call_ledger import ModelCallLedgerOptions
 
     # 共用一份线程安全账本和零 I/O sink；终态写入时读取实时开关，构造期关闭也能热开启。

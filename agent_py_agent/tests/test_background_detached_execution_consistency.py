@@ -102,26 +102,6 @@ def test_unreadable_or_stale_detached_execution_remains_unknown(background_http,
     assert path.read_bytes() == before
 
 
-def test_multiple_detached_executions_are_unknown_not_arbitrarily_selected(background_http):
-    services, first, _runtime, _run, _scope = _detached(background_http)
-    status, created = background_call(
-        background_http,
-        "tasks.assign",
-        {
-            "agent_id": first.target_thread_id,
-            "space_id": first.metadata["business_context"]["space_id"],
-            "instruction": "second concurrent task",
-        },
-        idempotency_key="detached-second",
-    )
-    assert status == 200
-    second = services.host.conversation_store.session_tasks.require(created["data"]["task_id"])
-    _detached(background_http, services, second)
-    result = _agent_detail(background_http, first.target_thread_id)
-    assert result["data"]["current_execution"] is None
-    assert result["data"]["scheduling"]["state"] == "unknown"
-    assert result["data"]["agent"]["work_state"] == "running"
-    assert result["data"]["scheduling"]["reason_code"] == "MULTIPLE_ACTIVE_EXECUTIONS"
 
 
 def test_known_current_execution_survives_more_than_one_history_page(background_http, monkeypatch):

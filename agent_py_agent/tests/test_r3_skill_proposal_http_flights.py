@@ -8,7 +8,6 @@ from threading import Event
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import v13_w11_skills_learning as web
 from agent_py_agent.agent.capability import skill_proposal_cache
 from agent_py_agent.agent.capability import skill_proposals as skills
 from agent_py_agent.agent.capability.skill_snapshot import skill_content_sha256
@@ -22,48 +21,6 @@ from agent_py_agent.tests.test_r4_skill_proposal_index import (
 v13_native = c9.v13_native
 
 
-def test_warm_skill_page_shares_bodies_and_projection_for_32_http_clients(v13_native, monkeypatch):
-    server, agent = v13_native
-    for index in range(3):
-        c9._seed_lesson(agent, f"并发读取提案 {index}")
-    params = {"kind": "skill", "status": "pending", "limit": 2}
-    status, body = _page(server, **params)
-    assert status == 200, body
-    started, resume = Event(), Event()
-    waiting = _observe_follower_wait(monkeypatch, count=31)
-    original_page, original_show = skills.SkillProposalService.page, skills.SkillProposalService.show
-    original_card = web._proposal_row
-    pages, bodies, cards = [], [], []
-
-    def page(service, **options):
-        pages.append(True)
-        started.set()
-        assert resume.wait(20)
-        return original_page(service, **options)
-
-    def show(service, proposal_id):
-        bodies.append(proposal_id)
-        return original_show(service, proposal_id)
-
-    def card(proposal):
-        cards.append(proposal.proposal_id)
-        return original_card(proposal)
-
-    monkeypatch.setattr(skills.SkillProposalService, "page", page)
-    monkeypatch.setattr(skills.SkillProposalService, "show", show)
-    monkeypatch.setattr(web, "_proposal_row", card)
-    with ThreadPoolExecutor(max_workers=32) as clients:
-        first = clients.submit(_page, server, **params)
-        try:
-            assert started.wait(10)
-            peers = [clients.submit(_page, server, **params) for _ in range(31)]
-            assert waiting.wait(15)
-        finally:
-            resume.set()
-        replies = [response.result(timeout=20) for response in [first, *peers]]
-    assert all(status == 200 and body["data"] == replies[0][1]["data"] for status, body in replies)
-    assert len(replies[0][1]["data"]["items"]) == 2
-    assert len(pages) == 1 and len(bodies) == 3 and cards == bodies
 
 
 def test_one_cold_builder_and_31_busy_http_receipts(v13_native, monkeypatch):
@@ -174,55 +131,6 @@ def test_key_changed_after_selection_returns_precise_http_retry(v13_native, monk
     assert status == 200 and response["data"]["items"] == []
 
 
-@pytest.mark.parametrize("writer", ["other_process", "local_failed_hint"])
-def test_new_http_reader_on_same_directory_tick_sees_committed_reject(v13_native, monkeypatch, writer):
-    server, agent = v13_native
-    _, proposal = c9._seed_lesson(agent)
-    home = c9._user_paths(agent)
-    service = skills.SkillProposalService(home)
-    _freeze_directory_tick(monkeypatch, service.directory)
-    query = {"kind": "skill", "status": "pending", "limit": 1}
-    code, body = _page(server, **query)
-    assert code == 200 and [item["candidate_id"] for item in body["data"]["items"]] == [proposal.proposal_id]
-    selected, release = Event(), Event()
-    project = web._proposal_row
-
-    def hold_old_card(item):
-        card = project(item)
-        assert item == proposal
-        selected.set()
-        assert release.wait(20)
-        return card
-
-    failed_publications = []
-
-    def full_disk(root, parts, data, **kwargs):
-        failed_publications.append((root.joinpath(*parts), service.show(proposal.proposal_id).status))
-        raise OSError(errno.ENOSPC, "advisory write")
-
-    with ThreadPoolExecutor(1) as client:
-        monkeypatch.setattr(web, "_proposal_row", hold_old_card)
-        first = client.submit(_page, server, **query)
-        try:
-            assert selected.wait(10)
-            if writer == "other_process":
-                with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as external:
-                    _, rejected = external.submit(_write_in_independent_process, home, proposal, True).result(15)
-            else:
-                with monkeypatch.context() as failure:
-                    failure.setattr(skill_proposal_cache, "write_bytes_atomic_beneath", full_disk)
-                    rejected = service.reject(proposal.proposal_id, proposal.revision).proposal
-                assert [phase for _, phase in failed_publications] == [skills.PROPOSAL_PENDING, skills.PROPOSAL_REJECTED]
-                hint, = {path for path, _ in failed_publications}
-                assert hint.parent == service.directory.parent
-            assert rejected.status == skills.PROPOSAL_REJECTED
-            status, current = _page(server, **query)
-            assert status == 200 and current["data"]["items"] == []
-        finally:
-            release.set()
-        status, old = first.result(10)
-        assert status == 503 and old["error"]["code"] == "HOST_NOT_READY"
-        assert {"key": "reason", "value": "SKILL_PROPOSAL_INDEX_CHANGED"} in old["error"]["details"]
 
 
 def test_rejected_http_cursor_survives_pending_creation_and_expires_on_matching_insert(v13_native):

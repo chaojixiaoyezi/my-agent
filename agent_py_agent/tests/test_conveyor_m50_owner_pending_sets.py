@@ -11,18 +11,16 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-
-from agent_py_agent.agent import owner_wake_discovery as wake
-from agent_py_agent.agent.conversation.business_observability import ObservationSourcePage
-from agent_py_agent.agent.gateway_parts import compact_operations as compact
-from agent_py_agent.agent.gateway_parts.business_api_v13_readers import native_approval_readers
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths
-from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
 from agent_py_agent.tests.test_fw41_w4_native_approvals_wiring import (
     _make_agent,
     _sample_approval_request,
 )
+
+from agent_py_agent.agent import owner_wake_discovery as wake
+from agent_py_agent.agent.gateway_parts import compact_operations as compact
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
 from agent_py_agent.tests.test_gateway_agent_control_service import _bound_agent_tree
 
 
@@ -83,25 +81,6 @@ def _foreground_approvals(tmp_path, monkeypatch, size):
     return agent, paths, store, expected
 
 
-def test_approval_list_pages_past_processing_scan_cap(tmp_path, monkeypatch):
-    agent, paths, store, expected = _foreground_approvals(tmp_path, monkeypatch, 5_000)
-    reader = native_approval_readers(agent, paths, agent.home_paths.owner_id, store)["approvals"]
-    position = None
-    seen = set()
-    for _ in range(150):
-        if getattr(reader, "observation_source_paging_version", None) == 1:
-            page = reader({}, source_page=ObservationSourcePage(position, 100))
-        else:
-            page = reader({})
-        position = page.next_position
-        for record in page.records:
-            approval_id = record.value["approval_id"]
-            assert approval_id not in seen
-            seen.add(approval_id)
-        if position is None:
-            break
-    assert page.coverage == "complete"
-    assert seen == expected
 
 
 def _child_process(*args):
@@ -157,58 +136,6 @@ def test_external_wake_is_seen_by_cursor_repair(tmp_path, monkeypatch):
     assert recovered["complete"] and pending
 
 
-def test_foreign_approval_breaks_complete_compaction_proof(tmp_path):
-    agent, _, child = _bound_agent_tree(tmp_path)
-    store = agent.conversation_store
-    paths = gateway_paths(agent)
-    ensure_gateway_folders(paths)
-    parent_thread = store.tasks.load(child.root_id).thread_id
-    store.threads.update_atomic(parent_thread, lambda current: replace(current, owner_id=agent.home_paths.owner_id))
-    root = store.storage.root / "subagent_tool_approvals" / child.root_id
-    root.mkdir(parents=True, exist_ok=True)
-    thread = SimpleNamespace(thread_id=child.agent_thread_id, task_ids=(child.root_id,), active_task_ids=())
-    confirmations = agent.home_paths.owner_home_dir / "data" / "private_interactions"
-    assert compact._idle_pending_approval_state(agent, store, thread) == ""
-    complete, _, verdict, _ = compact._idle_approval_projection(agent, thread, root.parent, confirmations)
-    assert complete[2]["complete"] and verdict == ""
-    previous_parent = compact._approval_dir_stamp(root.parent)
-
-    _child_process(
-        """
-import sys
-from pathlib import Path
-from agent_py_agent.agent.conversation.agent_tool_approval import publish_agent_tool_approval
-from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests.test_gateway_agent_control_service import _child_approval_request
-
-directory = Path(sys.argv[1])
-agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(directory / "home"),
-                                gateway_per_user_owner_scoping=False), directory / "workspace")
-child = agent.subagents.load(sys.argv[2])
-publish_agent_tool_approval(agent, run_id=child.id, thread_id=child.agent_thread_id,
-                           request_value=_child_approval_request(child.id))
-""",
-        str(tmp_path), child.id,
-    )
-    assert compact._approval_dir_stamp(root.parent) == previous_parent
-    assert not wake.pending_projection_changes(agent.home_paths.owner_home_dir, "approvals")
-    _, _, verdict, _ = compact._idle_approval_projection(agent, thread, root.parent, confirmations)
-    assert verdict == "partial"
-    assert compact._idle_pending_approval_state(agent, store, thread) in {"pending_approval", "activity_unknown"}
-
-    reader = native_approval_readers(agent, paths, agent.home_paths.owner_id, store)["approvals"]
-    position = None
-    for _ in range(5):
-        page = reader({}, source_page=ObservationSourcePage(position, 25))
-        position = page.next_position
-        if position is None:
-            break
-    assert page.coverage == "complete"
-    assert [row.run_id for row in page.records] == [child.id]
-    index = OwnerReadIndex(agent.home_paths.owner_home_dir, owner_id=agent.home_paths.owner_id)
-    _, projected = index.pending_approval_page("approval_list_coverage")
-    assert projected[0]["root_id"] == child.root_id
 
 
 @pytest.mark.parametrize("populated", [False, True])

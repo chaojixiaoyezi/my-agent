@@ -11,7 +11,6 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import v13_store
 from agent_py_agent.tests import test_v13_w0_harness
 from agent_py_agent.tests.test_v13_w9_hunting import (
     _call,
@@ -84,26 +83,6 @@ def _create(native, kind="api_key", space=None):
     return space, result, p, key
 
 
-# LLM: 所有JSON回执和记录不得含明文；文档成品另按明确产品合同携标记。
-# 函数用途: 覆盖 #96-3 的三种类型及单次公开。
-@pytest.mark.parametrize("kind", ["credential", "api_key", "document"])
-def test_create_returns_marker_value_once_and_stores_fingerprint_only(marker_http, kind):
-    _, first, p, key = _create(marker_http, kind)
-    assert first["secret"].startswith("canary_" + kind + "_")
-    replay = _completed(_call(marker_http, "honeytokens.create", p, key=key))
-    assert replay["secret"] == "<redacted>" and replay["marker"] == first["marker"]
-    _error(_call(marker_http, "honeytokens.create", {**p, "label": "changed"}, key=key), 409, "IDEMPOTENCY_CONFLICT")
-    home = marker_http[1].home_paths.owner_home_dir
-    row = v13_store.V13Store(home).get("canary_markers", first["marker"]["token_id"])
-    assert row["value_sha256"] == hashlib.sha256(first["secret"].encode()).hexdigest()
-    assert row["fingerprint"] == row["value_sha256"][:16]
-    for path in (home / "data" / "business_v13").glob("*.json"):
-        assert first["secret"] not in path.read_text()
-    if kind == "document":
-        artifact = first["marker"]["artifact"]
-        assert set(artifact) == {"artifact_id", "version_ref", "name", "mime_type", "size_bytes", "content_sha256"}
-        blobs = list((home / "artifacts" / "business").glob("*.blob"))
-        assert len(blobs) == 1 and first["secret"].encode() in blobs[0].read_bytes()
 
 
 # LLM: 告警严格采用W8规范形状，正文仅为待比较证据，不控制owner或space。
@@ -119,26 +98,6 @@ def _alert(native, identifier, space, text, *, at=None):
     test_v13_w0_harness.v13_seed(native[1].home_paths.owner_home_dir, "soc_alerts", {identifier: row})
 
 
-# LLM: 命中与不命中、跨空间、重复GET及翻页分别断言，不能把线程历史当逐事件事实。
-# 函数用途: 覆盖 #96-4 告警证据与扫描回执分页回归。
-def test_triggers_detected_from_alert_evidence_and_page(marker_http):
-    space, first, _, _ = _create(marker_http)
-    other = _space(marker_http)
-    secret = first["secret"]
-    _alert(marker_http, "alert-one", space, secret)
-    _alert(marker_http, "alert-two", space, secret)
-    _alert(marker_http, "alert-other", other, secret)
-    p = {"token_id": first["marker"]["token_id"], "limit": 1}
-    page = _completed(_call(marker_http, "honeytokens.triggers.list", p))
-    assert len(page["items"]) == 1 and page["next_cursor"]
-    following = _completed(_call(marker_http, "honeytokens.triggers.list", {**p, "cursor": page["next_cursor"]}))
-    assert {page["items"][0]["source_ref"], following["items"][0]["source_ref"]} == {"alert-one", "alert-two"}
-    repeated = _completed(_call(marker_http, "honeytokens.triggers.list", {"token_id": p["token_id"]}))
-    assert len(repeated["items"]) == 2
-    assert secret not in json.dumps(repeated)
-    stored = v13_store.V13Store(marker_http[1].home_paths.owner_home_dir).get("canary_markers", p["token_id"])
-    assert stored["trigger_count"] == 2
-    _error(_call(marker_http, "honeytokens.triggers.list", p, other_owner=True), 404, "RESOURCE_NOT_FOUND")
 
 
 # LLM: 较旧证据不能因最新窗口不命中而永久漏查并伪报complete。
@@ -152,24 +111,6 @@ def test_scan_does_not_silently_drop_older_alerts(marker_http):
     assert [row["source_ref"] for row in data["items"]] == ["old-match"]
 
 
-# LLM: 标记吊销不抹除记录，删除按最新CAS并原子删关联触发。
-# 函数用途: 覆盖 #96-5..6 生命周期与幂等。
-def test_revoke_then_delete_with_cas(marker_http):
-    space, first, _, _ = _create(marker_http)
-    p = {"token_id": first["marker"]["token_id"]}
-    revoked = _completed(_call(marker_http, "honeytokens.revoke", p, key=uuid4().hex, revision=1))["marker"]
-    assert revoked["state"] == "revoked" and revoked["revision"] == 2
-    _alert(marker_http, "revoked-evidence", space, first["secret"])
-    data = _completed(_call(marker_http, "honeytokens.triggers.list", p))
-    assert data["items"][0]["details"]["revoked"] is True
-    _error(_call(marker_http, "honeytokens.delete", p, key=uuid4().hex, revision=2), 409, "REVISION_CONFLICT")
-    key = uuid4().hex
-    deleted = _completed(_call(marker_http, "honeytokens.delete", p, key=key, revision=3))
-    assert deleted == {**p, "deleted": True}
-    assert _completed(_call(marker_http, "honeytokens.delete", p, key=key, revision=3)) == deleted
-    store = v13_store.V13Store(marker_http[1].home_paths.owner_home_dir)
-    assert store.get("canary_markers", p["token_id"]) is None and store.list("canary_triggers") == []
-    _error(_call(marker_http, "honeytokens.triggers.list", p), 404, "RESOURCE_NOT_FOUND")
 
 
 # LLM: 即使已打开业务开关，未知标记和伪造身份字段也不能形成空成功。
@@ -215,20 +156,6 @@ def test_native_push_is_event_and_space_bound(marker_http):
     assert actual["last_used_at"] is not None
 
 
-# LLM: 同笔多集合事务删除必须覆盖超过一条审计页的触发，不允许为了过gate拆产品原子删除。
-# 函数用途: 回归独审发现的100条变更上限与大标记删除。
-def test_delete_more_than_100_triggers_atomically(marker_http):
-    space, created, _, _ = _create(marker_http)
-    identifier, now = created["marker"]["token_id"], datetime.now(timezone.utc).isoformat()
-    rows = {"trigger-" + str(i): {"trigger_id": "trigger-" + str(i), "owner_id": "local/main",
-        "token_id": identifier, "observed_at": now, "source": "alert", "source_ref": "alert-" + str(i),
-        "details": {"matched_by": "sha256", "revoked": False}, "revision": 1,
-        "created_at": now, "updated_at": now} for i in range(101)}
-    test_v13_w0_harness.v13_seed(marker_http[1].home_paths.owner_home_dir, "canary_triggers", rows)
-    result = _completed(_call(marker_http, "honeytokens.delete", {"token_id": identifier}, key=uuid4().hex, revision=1))
-    assert result["deleted"] is True
-    store = v13_store.V13Store(marker_http[1].home_paths.owner_home_dir)
-    assert store.get("canary_markers", identifier) is None and store.list("canary_triggers") == []
 
 
 # LLM: 所有来源先经原生事务入库，101个新命中必须在签发分页游标前登记，不由翻页本身改变视图。

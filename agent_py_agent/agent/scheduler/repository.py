@@ -447,55 +447,30 @@ def scheduler_job_thread_ids(job: Mapping) -> tuple[str, ...]:
                                if isinstance(value := job.get(key), str) and value))
 
 
-_scheduler_target_guards = threading.local()
-
-
 @contextmanager
 def scheduler_background_target_admission(conversation_store, owner_id, thread_ids):
-    """只串行具后台身份的调度目标，共用原接单与退役门。"""
-    if conversation_store is None:
-        yield
-        return
-    from ..conversation.background_team_lifecycle import (
-        background_identity,
-        background_identity_transition,
-    )
+    """拒绝为旧后台会话登记新工作，保留它已有的调度记录。"""
+    from ..conversation.retired_business import legacy_business_thread
 
-    def read_target(thread_id):
-        try:
-            thread, error = conversation_store.threads.load_report(thread_id)
-            if error:
-                raise ValueError("线程来源不可验证")
-            identity = background_identity(thread)
-            if identity is not None and thread.owner_id != owner_id:
-                raise ValueError("后台身份 owner 不匹配")
-            return identity
-        except (OSError, ValueError) as exc:
-            raise SchedulerStateError(
-                "后台调度目标身份无法核验，未写入。请核对原 owner 下的目标身份。",
-                error_code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED",
-                details={"effect_outcome": "not_started", "thread_id": thread_id},
-            ) from exc
-
-    held = getattr(_scheduler_target_guards, "paths", None)
-    if held is None:
-        held = _scheduler_target_guards.paths = set()
-    with ExitStack() as stack:
+    if conversation_store is not None:
         for thread_id in sorted(set(thread_ids)):
-            key = conversation_store.storage.thread_path(thread_id)
-            if key in held or read_target(thread_id) is None:
-                continue
-            stack.enter_context(background_identity_transition(conversation_store, thread_id))
-            identity = read_target(thread_id)
-            if identity is None or identity.identity_state in {"retiring", "retired"}:
+            try:
+                thread, error = conversation_store.threads.load_report(thread_id)
+                if error or (thread is not None and legacy_business_thread(thread) and thread.owner_id != owner_id):
+                    raise ValueError("线程来源不可验证")
+            except (OSError, ValueError) as exc:
                 raise SchedulerStateError(
-                    "后台调度目标正在退役或已退役，未写入。请选择当前可用的目标后重试。",
+                    "调度目标身份无法核验，未写入。请核对原会话。",
+                    error_code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED",
+                    details={"effect_outcome": "not_started", "thread_id": thread_id},
+                ) from exc
+            if thread is not None and legacy_business_thread(thread):
+                raise SchedulerStateError(
+                    "目标后台会话已移除，未写入。请从普通会话配置监控。",
                     error_code="SCHEDULER_BACKGROUND_TARGET_RETIRED",
                     details={"effect_outcome": "not_started", "thread_id": thread_id},
                 )
-            held.add(key)
-            stack.callback(held.remove, key)
-        yield
+    yield
 
 
 # LLM: 创建值对象携带 job 级显式策略，不携带展开后的模型配置或凭据；规范化仍由原仓库执行。

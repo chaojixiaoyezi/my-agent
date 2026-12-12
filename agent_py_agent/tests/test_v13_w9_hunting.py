@@ -9,7 +9,6 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import v13_w9_hunting as hunting
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 
 
@@ -28,7 +27,7 @@ def hunting_http(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "host-home"))
     agent = SimpleAgent(AgentConfig(model_backend="echo", enable_tools=True,
-        business_spaces_enabled=True, gateway_per_user_owner_scoping=True,
+        gateway_per_user_owner_scoping=True,
         memory_path="memory.jsonl"), tmp_path / "workspace")
     _select_echo_model(agent)
     agent.business_v13_providers = {}
@@ -252,100 +251,3 @@ class HuntingUnitCall:
     subject_id: str = "unit-subject"
     expected_revision: int | None = None
     context: object = None
-
-
-# LLM: 单元测试只替换基础存储端口，以确定性检验锁内读取不变量。
-# 函数用途: 安装一份可观察的领域存储测试夹具。
-@pytest.fixture
-def hunting_unit(monkeypatch):
-    collections, spaces = {}, []
-
-    # LLM: 此检查记录给定空间；不声称覆盖原生空间鉴权。
-    # 函数用途: 记录领域层请求核验的实际空间。
-    def require_space(call, space_id=None):
-        chosen = space_id or call.params.get("space_id") or "unit-space"
-        spaces.append(chosen)
-        return chosen
-
-    # LLM: 变更回调直接收到当前字典，便于模拟锁前版本已经改变。
-    # 函数用途: 执行领域事务回调，不模拟幂等或持久化。
-    def write(call, collection, mutate, receipt_view=None):
-        return mutate(collections.setdefault(collection, {}))
-
-    monkeypatch.setattr(hunting, "w9_require_space", require_space)
-    monkeypatch.setattr(hunting, "w9_write", write)
-    monkeypatch.setattr(hunting, "w9_get", lambda call, collection, identifier:
-        collections.get(collection, {}).get(identifier))
-    monkeypatch.setattr(hunting, "w9_now", lambda call: "2026-11-02T12:00:00+00:00")
-    return collections, spaces
-
-
-# LLM: 使用真实共享只读检查函数，不替模型放宽拒绝条件。
-# 函数用途: 检查 finalizer 的 SQL 安全和结构化边界。
-@pytest.mark.parametrize("query", ["DELETE FROM events", "PRAGMA writable_schema=ON", "SELECT 1; SELECT 2", ""])
-def test_unit_translation_rejects_non_read_only(query):
-    with pytest.raises(HostAPIError) as error:
-        hunting.finalize_translation(json.dumps({"query": query, "target": "sql"}))
-    assert error.value.code == "QUERY_REJECTED"
-
-
-# LLM: 单元检查所有合法翻译目标，完整 JSON schema 仍由 W0 按 job kind 核验。
-# 函数用途: 检查正常 finalizer 解析及非对象拒绝。
-def test_unit_model_finalizers():
-    for target, query in [("sql", "SELECT ';' AS value"), ("sigma", "title: process"), ("kql", "events | take 1")]:
-        result = {"query": query, "target": target, "tables_used": [], "explanation": "", "warnings": []}
-        assert hunting.finalize_translation(json.dumps(result)) == result
-    hunt = {"summary": "未执行查询", "findings": [], "queries_run": []}
-    assert hunting.finalize_hunt(json.dumps(hunt)) == hunt
-    for text in ("[]", "null", "模型自由文本"):
-        with pytest.raises(ValueError):
-            hunting.finalize_hunt(text)
-
-
-# LLM: 最新记录的空间与版本必须在 mutate 内使用，防止锁外快照覆盖。
-# 函数用途: 对删除 CAS 和复跑摘要做确定性领域检查。
-def test_unit_saved_mutations_use_latest_record(hunting_unit, monkeypatch):
-    collections, spaces = hunting_unit
-    call = HuntingUnitCall(params={"name": "unit", "query": "SELECT 1"})
-    first = hunting.create_saved(call)["hunt"]
-    identifier = first["hunt_id"]
-    row = collections["saved_hunts"][identifier]
-    row.update(revision=7, space_id="latest-space", description="并发保存的新字段")
-    stale = replace(call, action="hunts.saved.delete", params={"hunt_id": identifier}, expected_revision=1)
-    with pytest.raises(HostAPIError) as error:
-        hunting.delete_saved(stale)
-    assert error.value.code == "REVISION_CONFLICT" and identifier in collections["saved_hunts"]
-
-    assert "latest-space" in spaces
-    assert hunting.delete_saved(replace(stale, expected_revision=7)) == {"hunt_id": identifier, "deleted": True}
-
-
-# LLM: 攻击者知道 ID 不代表可读取其它 owner，空间检查不允许放在 owner 检查之前。
-# 函数用途: 检查 owner 404 与空间核验顺序。
-def test_unit_saved_owner_access(hunting_unit):
-    collections, spaces = hunting_unit
-    call = HuntingUnitCall(params={"name": "unit", "query": "SELECT 1"})
-    first = hunting.create_saved(call)["hunt"]
-    row = collections["saved_hunts"][first["hunt_id"]]
-    row["owner_id"] = "other-owner"
-    spaces.clear()
-    with pytest.raises(HostAPIError) as error:
-        hunting.get_saved(replace(call, params={"hunt_id": first["hunt_id"]}))
-    assert error.value.code == "RESOURCE_NOT_FOUND" and spaces == []
-
-
-# LLM: 事务测试以锁内版本为权威，不只核查字段存在。
-# 函数用途: 检查默认策略、更新版本、冲突与 owner 隔离。
-def test_unit_retro_cas(hunting_unit):
-    collections, _ = hunting_unit
-    call = HuntingUnitCall(action="retro_hunts.settings.get")
-    assert hunting.get_retro_settings(call)["settings"]["revision"] == 0
-    params = {"enabled": True, "lookback_days": 7, "indicator_types": ["ip"], "max_matches_per_sync": 50}
-    update = replace(call, action="retro_hunts.settings.set", params=params, expected_revision=0)
-    assert hunting.set_retro_settings(update)["settings"]["revision"] == 1
-    collections["retro_hunt_settings"][call.owner_id]["revision"] = 9
-    with pytest.raises(HostAPIError) as error:
-        hunting.set_retro_settings(replace(update, expected_revision=1))
-    assert error.value.code == "REVISION_CONFLICT"
-    assert hunting.set_retro_settings(replace(update, expected_revision=9))["settings"]["revision"] == 10
-    assert not hunting.get_retro_settings(replace(call, owner_id="other-owner"))["configured"]

@@ -25,7 +25,6 @@ from agent_py_agent.agent.capability.skill_learning import (
 )
 from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
 from agent_py_agent.agent.conversation import ConversationStore
-from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
 from agent_py_agent.agent.core import (
@@ -362,118 +361,6 @@ def test_parse_curator_extraction_optional_field_normalization() -> None:
     assert "$.candidates[0].scope" in exc_info.value.violation_path
 
 
-def test_background_agent_model_inheritance(tmp_path: Path, monkeypatch) -> None:
-    """BackgroundAgentService inherits source model profile when non-empty, falls back on default."""
-    conv_store = ConversationStore(tmp_path / "conversations")
-    source_thread = conv_store.threads.create(
-        owner_id="owner",
-        canonical_user_id="user",
-        cwd=str(tmp_path),
-    )
-    host = SimpleNamespace(
-        conversation_store=conv_store,
-        home_paths=SimpleNamespace(owner_id="owner", owner_home_dir=tmp_path),
-        config=SimpleNamespace(max_background_agents_per_user=4),
-    )
-    actor = HostChannelActor("owner", source_thread.thread_id, "entry", "local", "local", "user")
-
-    monkeypatch.setattr(
-        "agent_py_agent.agent.settings.thread_model_selection.default_model_profile_id",
-        lambda h: "default-model",
-    )
-
-    def fake_selected_config(h, profile_id):
-        if profile_id in ("default-model", "source-model", "explicit-model"):
-            return SimpleNamespace(model_name=profile_id)
-        from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError
-        raise ModelProfileError("not_found", reason="profile_not_found")
-
-    monkeypatch.setattr(
-        "agent_py_agent.agent.settings.model_profiles.selected_model_config",
-        fake_selected_config,
-    )
-
-    spaces = SimpleNamespace(
-        get=lambda space_id, actor: {"space": {"space_id": space_id, "state": "active", "revision": 1}}
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.conversation.business_spaces.BusinessSpaceService",
-        lambda h: spaces,
-    )
-
-    service = BackgroundAgentService(host)
-
-    # 1. source has model_profile_id = "" -> default
-    res1 = service.create(
-        {"space_id": "space-1", "name": "worker1"},
-        actor=actor,
-        idempotency_key="k1",
-    )
-    thread1 = conv_store.threads.require(res1["agent"]["thread_id"])
-    assert thread1.model_profile_id == "default-model"
-    assert thread1.model_selection_source == "default"
-
-    # 2. source has model_profile_id = "source-model" -> inherited
-    source_thread2 = conv_store.threads.create(
-        owner_id="owner",
-        canonical_user_id="user",
-        cwd=str(tmp_path),
-    )
-    conv_store.threads.update_atomic(
-        source_thread2.thread_id,
-        lambda t: replace(
-            t,
-            model_profile_id="source-model",
-            model_selection_revision=t.model_selection_revision + 1,
-            model_selection_source="explicit",
-            model_selection_last_explicit_revision=t.model_selection_revision + 1,
-        ),
-    )
-    actor2 = HostChannelActor("owner", source_thread2.thread_id, "entry", "local", "local", "user")
-    res2 = service.create(
-        {"space_id": "space-1", "name": "worker2"},
-        actor=actor2,
-        idempotency_key="k2",
-    )
-    thread2 = conv_store.threads.require(res2["agent"]["thread_id"])
-    assert thread2.model_profile_id == "source-model"
-    assert thread2.model_selection_source == "inherited"
-
-    # 3. request specifies explicit model -> explicit
-    res3 = service.create(
-        {"space_id": "space-1", "name": "worker3", "model_profile_id": "explicit-model"},
-        actor=actor2,
-        idempotency_key="k3",
-    )
-    thread3 = conv_store.threads.require(res3["agent"]["thread_id"])
-    assert thread3.model_profile_id == "explicit-model"
-    assert thread3.model_selection_source == "explicit"
-
-    # 4. source has deleted/invalid model -> falls back to default
-    source_thread4 = conv_store.threads.create(
-        owner_id="owner",
-        canonical_user_id="user",
-        cwd=str(tmp_path),
-    )
-    conv_store.threads.update_atomic(
-        source_thread4.thread_id,
-        lambda t: replace(
-            t,
-            model_profile_id="deleted-model",
-            model_selection_revision=t.model_selection_revision + 1,
-            model_selection_source="explicit",
-            model_selection_last_explicit_revision=t.model_selection_revision + 1,
-        ),
-    )
-    actor4 = HostChannelActor("owner", source_thread4.thread_id, "entry", "local", "local", "user")
-    res4 = service.create(
-        {"space_id": "space-1", "name": "worker4"},
-        actor=actor4,
-        idempotency_key="k4",
-    )
-    thread4 = conv_store.threads.require(res4["agent"]["thread_id"])
-    assert thread4.model_profile_id == "default-model"
-    assert thread4.model_selection_source == "default"
 
 
 def test_gateway_loops_curator_breaker_backoff_and_headless_lane(tmp_path: Path) -> None:

@@ -7,8 +7,6 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import business_api as api
-
 _PROVIDER_BINDINGS = {}
 
 
@@ -41,7 +39,7 @@ def v13_native(tmp_path, monkeypatch):
     monkeypatch.setenv('MY_AGENT_HOME', str(root))
     monkeypatch.setenv('HOME', str(tmp_path / 'os-home'))
     agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=False,
-        business_spaces_enabled=True, memory_path='memory.jsonl',
+        memory_path='memory.jsonl',
         gateway_http_socket_timeout_seconds=30.0, gateway_http_queue_timeout_seconds=30.0), tmp_path / 'workspace')
     agent.business_v13_providers = dict(_PROVIDER_BINDINGS)
     server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
@@ -77,7 +75,7 @@ def v13_call(server, action, params, *, user, idempotency_key=None, expected_rev
 # LLM: 数据经真实Store事务写入，不手写生产文件形状。
 # 函数用途: 为分片测试种入规范集合记录。
 def v13_seed(store_owner_home, collection, records):
-    from agent_py_agent.agent.business_spaces.v13_store import V13Store
+    from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
     store = V13Store(store_owner_home)
 
     # LLM: 传字典时键就是规范ID；数组只接受记录中明确的ID字段。

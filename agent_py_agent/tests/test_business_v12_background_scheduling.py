@@ -35,7 +35,7 @@ from agent_py_agent.cli.chat_client_context import (
 def native(tmp_path, monkeypatch):
     home = tmp_path / 'home'
     monkeypatch.setenv('MY_AGENT_HOME', str(home))
-    agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True, business_spaces_enabled=True,
+    agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True,
                                     memory_path='memory.jsonl', my_agent_home=str(home)), tmp_path / 'workspace')
     server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
                                params=GatewayHTTPServerParams(agent=agent))
@@ -308,41 +308,6 @@ def test_suspended_identity_reports_paused_and_lost_wake_reports_stalled(native)
     assert host.conversation_store.session_tasks.require(other_task).status == 'queued'
 
 
-def test_deterministic_rejections_are_not_started_and_write_uncertainty_stays_unknown(native, monkeypatch):
-    # BIZ-006：写入前的确定性拒绝报准确码与 not_started，且不改原状态；真正进入写入后的未知仍是 OUTCOME_UNKNOWN。
-    _, host = native
-    add_echo_profile(host)
-    space = ok(native, 'spaces.create', {'name': 'p6'}, idempotency_key='sched-p6-space-00001')
-    other = ok(native, 'spaces.create', {'name': 'p6b'}, idempotency_key='sched-p6-space-00002')
-    agent = ok(native, 'background_agents.create', {'space_id': space['space_id'], 'name': 'w'},
-               idempotency_key='sched-p6-agent-00001')['agent']
-    model = ok(native, 'background_agents.model.get', {'agent_id': agent['agent_id']})
-    cases = [
-        ('background_agents.model.set', {'agent_id': agent['agent_id'], 'model_profile_id': str(uuid.uuid4())},
-         {'expected_revision': model['selection_revision'], 'idempotency_key': 'sched-p6-model-missing'},
-         404, 'MODEL_PROFILE_NOT_FOUND'),
-        ('tasks.assign', {'agent_id': agent['agent_id'], 'space_id': other['space_id'], 'instruction': 'x'},
-         {'idempotency_key': 'sched-p6-assign-mismatch'}, 409, 'SPACE_MISMATCH'),
-        ('background_agents.model.set', {'agent_id': agent['agent_id'], 'model_profile_id': model['model_profile_id']},
-         {'expected_revision': model['selection_revision'] + 7, 'idempotency_key': 'sched-p6-model-stale-1'},
-         409, 'REVISION_CONFLICT'),
-    ]
-    for action, params, extra, status, code in cases:
-        observed, payload = call(native, action, params, **extra)
-        assert (observed, payload['error']['code'], payload['effect_outcome']) == (status, code, 'not_started')
-        assert payload['error']['retryable'] is False
-    assert ok(native, 'background_agents.model.get', {'agent_id': agent['agent_id']}) == model
-    assert host.conversation_store.session_tasks.list_report(limit=0)[0] == []
-    from agent_py_agent.agent.conversation import store_threads
-
-    def broken_write(*_args, **_kwargs):
-        raise OSError('disk went away mid-write')
-
-    monkeypatch.setattr(store_threads.ThreadStore, 'update_atomic', broken_write)
-    observed, payload = call(native, 'background_agents.model.set',
-                             {'agent_id': agent['agent_id'], 'model_profile_id': model['model_profile_id']},
-                             expected_revision=model['selection_revision'], idempotency_key='sched-p6-model-uncertain')
-    assert (observed, payload['error']['code'], payload['effect_outcome']) == (503, 'OUTCOME_UNKNOWN', 'unknown')
 
 
 def _cancel(native, task_id, key):
@@ -384,29 +349,6 @@ def test_cancel_keeps_responsibility_while_target_claim_is_running(native, monke
     assert receipt['state'] == 'pending' and receipt['outstanding_refs'] == [task_id]
 
 
-def test_retire_with_cancel_after_failed_attempt_reaches_retired_and_releases_quota(native):
-    _, host = native
-    agent, task_id = assigned_task(native)
-    scheduler = scheduler_for(host)
-    tick(scheduler, agent['agent_id'], time.time())
-    before = background_get(native, agent['agent_id'])
-    current = before['agent']
-    ok(native, 'background_agents.retire', {'agent_id': agent['agent_id'], 'disposition': 'cancel_tasks'},
-       expected_revision=current['revision'], idempotency_key='sched-retire-cancel-0001')
-    tick(scheduler, agent['agent_id'], time.time() + 400)
-    refresh_projections(host)
-    view = background_get(native, agent['agent_id'], after=before['read_view']['generation'],
-                          settled=lambda data: data['scheduling']['state'] == 'retired')
-    assert view['agent']['identity_state'] == 'retired' and view['scheduling']['state'] == 'retired'
-    assert host.conversation_store.session_tasks.require(task_id).status == 'cancelled'
-    deadline = time.monotonic() + 10
-    while True:
-        listed = ok(native, 'background_agents.list', {})
-        if listed.get('quota', {}).get('coverage') == 'complete':
-            break
-        assert time.monotonic() < deadline, listed
-        time.sleep(0.02)
-    assert listed['quota']['used'] == 0
 
 
 # S9-R3：同一终态回报的重放与并发只在新发布时计一次会话对额度；真实临时 Store、真实限流器与真实 producer。
@@ -440,41 +382,6 @@ def test_result_report_charges_the_pair_once_across_replay_and_concurrency(tmp_p
         assert len(store.wakes.pending(limit=0)) == (sender_kind == 'controller')
 
 
-def test_child_execution_is_waiting_child_on_real_business_wire(native, monkeypatch):
-    _, host = native
-    add_echo_profile(host)
-    assistant, task_id = assigned_task(native, 'child-running-view')
-    repo = host.subagents.runtime_db
-    root = repo.record_run_creation(owner_id=host.home_paths.owner_id, conversation_task_id=task_id,
-        thread_id=assistant['agent_id'], run_id=task_id, role='main')
-    child = repo.record_run_creation(owner_id=host.home_paths.owner_id, conversation_task_id=task_id,
-        thread_id=assistant['agent_id'], run_id='child-view-running', role='assistant', parent_run_id=task_id)
-    initial = background_get(native, assistant['agent_id'])
-    wake_id, = initial['scheduling']['wake_signal_ids']
-    host.conversation_store.wakes.mark_handled(wake_id)
-    canonical = ok(native, 'tasks.get', {'task_id': task_id})
-    before = background_get(native, assistant['agent_id'], after=initial['read_view']['generation'],
-                            settled=lambda data: data['scheduling']['reason_code'] == 'CHILD_RUNNING')
-    for row in (canonical, before):
-        view = row['scheduling']
-        assert view['state'] == 'waiting_child' and view['reason_code'] == 'CHILD_RUNNING'
-    from agent_py_agent.agent.conversation import background_execution_view
-    def unavailable_root(*args, **kwargs):
-        raise background_execution_view.ExecutionViewError('CLAIM_UNREADABLE')
-    with monkeypatch.context() as patch:
-        patch.setattr(background_execution_view, 'thread_execution_view', unavailable_root)
-        canonical = ok(native, 'tasks.get', {'task_id': task_id})
-        # 读取端可能先收到故障注入前已入队的正常发布，后续只接受真实故障已经入帧的视图。
-        projected = background_get(native, assistant['agent_id'], after=before['read_view']['generation'],
-                                   settled=lambda data: data['scheduling']['reason_code'] == 'CLAIM_UNREADABLE')
-        for row in (canonical, projected):
-            view = row['scheduling']
-            assert view['state'] == 'waiting_child' and view['reason_code'] == 'CLAIM_UNREADABLE'
-            assert view['coverage'] == 'partial'
-    assert repo.settle_agent_attempt(agent_run_id=child['agent_run_id'], attempt_id=child['attempt_id'])['settled']
-    # 旧running attempt不能覆盖当轮已结案事实；父没有claim、孩子已结束才可报确切无唤醒。
-    assert ok(native, 'tasks.get', {'task_id': task_id})['scheduling']['state'] == 'stalled'
-    assert root['agent_run_id']
 
 
 def test_child_scheduling_canonical_scope_current_attempt_and_bounded_page(tmp_path):

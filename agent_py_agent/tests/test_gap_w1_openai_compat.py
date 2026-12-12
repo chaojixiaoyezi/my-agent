@@ -9,13 +9,13 @@ from uuid import uuid4
 
 import pytest
 
+from agent_py_agent.agent.agent_core.model.llm_metrics import make_record_sink
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.backends.provider_headers import _SESSION, current_provider_session
-from agent_py_agent.agent.business_spaces import gap158_w1_openai_compat as gateway
-from agent_py_agent.agent.business_spaces.gap158_w1_llm_records import make_record_sink
 from agent_py_agent.agent.contracts.model_call_ledger import ModelCallLedger, ModelCallLedgerOptions
-from agent_py_agent.agent.gateway_parts.business_api_v13_gap158_w1 import install_actions
+from agent_py_agent.agent.gateway_parts import openai_compat_routes as gateway
 from agent_py_agent.agent.gateway_parts.openai_compat_routes import _send_stream
+from agent_py_agent.agent.gateway_parts.request_worker import admission
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
@@ -34,7 +34,7 @@ class FakeOwner:
 
     def __init__(self, root, paths=None):
         self.home_paths = paths or home_paths(root)
-        self.config = AgentConfig(my_agent_home=str(root), business_spaces_enabled=True)
+        self.config = AgentConfig(my_agent_home=str(root), )
         self.config.openai_compat_gateway_enabled = True
         self.config.llm_call_records_enabled = True
         self.config.my_agent_owner_id = self.home_paths.owner_id
@@ -76,7 +76,6 @@ def add_profile(host, name='catalog-model'):
 def model_host(tmp_path, monkeypatch):
     from agent_py_agent.agent.settings import model_scope
 
-    install_actions()
     seen = []
     monkeypatch.setattr(model_scope, '_profile_backend', lambda host, cfg: FakeBackend(host, cfg, seen))
     host = FakeOwner(tmp_path / 'home')

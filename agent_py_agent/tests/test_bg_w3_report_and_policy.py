@@ -105,14 +105,3 @@ def _allowed(agent, reason):
     decision = background_tool_policy_decision(agent.config,
         request=BackgroundToolPolicyRequest(reason=reason, config=agent.config))
     return set(decision.allowed_tools)
-
-
-# LLM: 后台代理/总控接单回合要能读团队并再派活；tasks.submit 与编制变更不进后台目录，其它唤醒档不受影响。
-# 函数用途: 覆盖 session_task 目录增量、排除项及 default/goal/urgent 不含业务工具。
-def test_session_task_wake_profile_carries_business_dispatch_tools(agent):
-    session_task = _allowed(agent, 'session_task')
-    assert session_task >= SESSION_TASK_BUSINESS
-    assert not NEVER_IN_BACKGROUND & session_task
-    for reason in ('', 'urgent', 'thread_goal_continue', 'audit_finding'):
-        assert not {name for name in _allowed(agent, reason) if name.startswith('business_')}, reason
-    assert set(agent.tools.tools) >= {'business_space', 'business_execution'}, '白名单域工具名必须是真实注册的业务工具名'

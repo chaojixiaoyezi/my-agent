@@ -29,15 +29,10 @@ from agent_py_agent.agent.backends.errors import (
     is_provider_recoverable_error,
 )
 from agent_py_agent.agent.backends.openai_chat import OpenAICompatibleBackend
-from agent_py_agent.agent.business_spaces import v13_w12_shifts_analytics as module
-from agent_py_agent.agent.business_spaces.v13_store import V13Store
 from agent_py_agent.agent.common.log_redaction import redact_sensitive_text
 from agent_py_agent.agent.conversation import runtime, store_io
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.conversation.display_archive import read_display_archive_page
-from agent_py_agent.agent.gateway_parts import business_api as api
-from agent_py_agent.agent.gateway_parts import business_api_v13 as foundation
-from agent_py_agent.agent.gateway_parts import business_api_v13 as v13
 from agent_py_agent.agent.gateway_parts import request_execution
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
 from agent_py_agent.agent.gateway_parts.progress_text_delta import TextDeltaBuffer
@@ -49,6 +44,7 @@ from agent_py_agent.agent.plugin_host.schemas import validate_object
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult, ToolSuccessFacts
 from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
 from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
 from agent_py_agent.tests import test_v13_w0_harness as harness
 from agent_py_agent.tests.gateway_projections import public_progress
@@ -57,7 +53,6 @@ from agent_py_agent.tests.test_display_archive import _owner
 from agent_py_agent.tests.test_gateway_identity_trust import _TOKEN, _server
 from agent_py_agent.tests.test_tool_round_execution import _canonical_calls
 from agent_py_agent.tests.test_v13_w0_harness import v13_call, v13_space
-from agent_py_agent.tests.test_v13_w10_identity import client, failure, seed_user, success
 
 # 绑定原夹具对象，保留 pytest 发现语义，避免导入名与测试参数触发重定义。
 v13_host = harness.v13_host
@@ -68,53 +63,12 @@ v13_native = harness.v13_native
 # Source: agent_py_agent/tests/test_v13_w0_registry.py
 # ============================================================================
 
-# LLM: 只注入测试动作表，不替代真实dispatcher或HTTP信封。
-# 函数用途: 为静态注册器准备一个闭合动作。
-def action(name='sample.read', *, ready=None, admin=False, aliases=(), handler=None):
-    empty = {'type': 'object', 'properties': {}, 'additionalProperties': False}
-    return v13.V13Action(name, 'read', empty, empty,
-        handler or (lambda call: {}), ready=ready, admin=admin, aliases=aliases)
 
 
-# LLM: 所有测试仍走原execute_business，未自建替代信封。
-# 函数用途: 以当前可信host调用一个真实业务动作。
-def _w0_invoke(host, name, params=None, authorize=None):
-    context = api.bind_business_context(host, authorize=authorize or (lambda name, facts: True))
-    return api.execute_business({'action': name, 'request_id': 'registry-request', 'params': params or {}},
-        context, api.BusinessServices(host))
 
 
-# LLM: 未知动作、错误参数和坏返回值均应在正式边界失败。
-# 函数用途: 验证闭合schema前后校验和未知动作码。
-def test_v13_unknown_params_and_result_validation(v13_host, monkeypatch):
-    assert _w0_invoke(v13_host, 'missing.extension')[1]['error']['code'] == 'UNSUPPORTED_ACTION'
-    assert _w0_invoke(v13_host, 'system.capabilities.extensions', {'extra': 1})[0] == 400
-    bad = action(handler=lambda call: {'extra': 1})
-    monkeypatch.setitem(v13._ACTIONS, bad.name, bad)
-    status, body = _w0_invoke(v13_host, bad.name)
-    assert status == 400 and body['error']['code'] == 'INVALID_SCHEMA'
-    assert body['data'] == {}
 
 
-# LLM: 发现按规范动作ready与实时权限过滤，别名必须独立获准。
-# 函数用途: 验证扩展发现不污染冻结目录。
-def test_extensions_discovery_lists_only_ready_and_authorized_v13_actions(v13_host, monkeypatch):
-    v13.v13_action_specs()
-    monkeypatch.setattr(v13, '_ACTIONS', {'system.capabilities.extensions': v13._ACTIONS['system.capabilities.extensions']})
-    monkeypatch.setattr(v13, 'ALIASES', {})
-    for item in (action(), action('not.ready', ready=lambda call: False), action('denied.read'),
-            action('admin.read', admin=True)):
-        monkeypatch.setitem(v13._ACTIONS, item.name, item)
-    monkeypatch.setitem(v13.ALIASES, 'sample.alias', 'sample.read')
-    v13_host.business_native_admin = lambda: False
-    status, body = _w0_invoke(v13_host, 'system.capabilities.extensions',
-        authorize=lambda name, facts: name != 'denied.read')
-    assert status == 200, body
-    assert body['data']['supported_actions'] == ['sample.read', 'system.capabilities.extensions']
-    assert body['data']['aliases'] == [{'alias': 'sample.alias', 'canonical': 'sample.read'}]
-    frozen = _w0_invoke(v13_host, 'system.capabilities')[1]['data']
-    assert 'sample.read' not in frozen['supported_actions']
-    assert 'system.capabilities.extensions' not in frozen['supported_actions']
 
 
 # LLM: HTTP测试从真实Gateway进入，不能由本地函数结果外推路由可用。
@@ -129,315 +83,46 @@ def test_real_native_extension_route(v13_native):
     assert status == 503 and body['error']['code'] == 'HOST_NOT_READY'
 
 
-# LLM: 新码不能改旧码映射，含显式HostAPIError与原领域错误。
-# 函数用途: 验证五个扩展错误状态。
-@pytest.mark.parametrize('code,status', [('VERIFICATION_FAILED',403), ('STATE_CONFLICT',409),
-    ('QUERY_REJECTED',400), ('LIMIT_EXCEEDED',400), ('RATE_LIMITED',429)])
-def test_new_error_codes_only(code, status):
-    assert api._error_code(BusinessError(code))[:2] == (code, status)
-    assert api._error_code(HostAPIError(code))[:2] == (code, status)
-    assert v13.v13_error_status('CURSOR_EXPIRED') is None
-    assert api._error_code(BusinessError('CURSOR_EXPIRED'))[1] == 410
-    assert api._error_code(HostAPIError('RESOURCE_NOT_FOUND', 404))[1] == 404
 
 
-# LLM: 假分片只通过既有静态列表导入，导入内部缺依赖不能静默吞掉。
-# 函数用途: 验证静态分片注册及schema、job kind、collection合并。
-def test_static_slice_protocol_and_schema_closure(monkeypatch):
-    module = ModuleType(v13.V13_SLICE_MODULES[0])
-    module.V13_ACTIONS = (action(aliases=('sample.alias',)),)
-    module.V13_DEFS = {'V13Example': {'type': 'string'}}
-    module.V13_JOB_KINDS = {'example': {'result_schema': {'type':'object'}, 'finalize': dict}}
-    module.V13_COLLECTIONS = {'example_rows': 'owner'}
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    actions, aliases, defs, jobs, collections = v13._load_registry()
-    assert actions['sample.read'].handler is module.V13_ACTIONS[0].handler
-    assert aliases['sample.alias'] == 'sample.read'
-    assert jobs['example'] is module.V13_JOB_KINDS['example']
-    assert defs['V13Example'] == {'type':'string'} and collections['example_rows'] == 'owner'
-    monkeypatch.setitem(v13.V13_DEFS, 'V13Example', {'type':'object', 'properties': {'id': {'$ref':'#/$defs/Id'}}})
-    schema = v13.v13_schema({'$ref':'#/$defs/V13Example'})
-    assert set(schema['$defs']) == {'V13Example', 'Id'}
-    with pytest.raises(ValueError):
-        v13.v13_schema({'$ref':'#/$defs/V13Absent'})
 
 
-# LLM: 两个分片对同一事实只能同值，动作和别名不能重名。
-# 函数用途: 验证导入时拒绝所有契约冲突。
-@pytest.mark.parametrize('conflict', ['action','alias','defs','job','collection'])
-def test_registry_conflicts_raise(monkeypatch, conflict):
-    first, second = (ModuleType(name) for name in v13.V13_SLICE_MODULES[:2])
-    for index, module in enumerate((first, second)):
-        module.V13_ACTIONS = (action('sample.' + str(index), aliases=('same.alias',) if conflict == 'alias' else ()),)
-        module.V13_DEFS, module.V13_JOB_KINDS, module.V13_COLLECTIONS = {}, {}, {}
-        monkeypatch.setitem(sys.modules, module.__name__, module)
-    if conflict == 'action':
-        second.V13_ACTIONS = first.V13_ACTIONS
-    elif conflict == 'defs':
-        first.V13_DEFS, second.V13_DEFS = {'V13X': {'type':'string'}}, {'V13X': {'type':'boolean'}}
-    elif conflict == 'job':
-        first.V13_JOB_KINDS, second.V13_JOB_KINDS = {'sample': {'x':True}}, {'sample': {'x':False}}
-    elif conflict == 'collection':
-        first.V13_COLLECTIONS, second.V13_COLLECTIONS = {'sample':'owner'}, {'sample':'main'}
-    with pytest.raises(ValueError):
-        v13._load_registry()
 
 
-# LLM: 权限随调用末核，复制dataclass或业务角色标签不产生管理员能力。
-# 函数用途: 验证context与原生admin门不能伪造。
-def test_live_context_and_native_admin_only(v13_host):
-    context = api.bind_business_context(v13_host, authorize=lambda name, facts: True)
-    services = api.BusinessServices(v13_host)
-    call = v13.V13Call('system.capabilities.extensions', {}, 'r', context.owner_id, context.subject_id,
-        context, services, services.owner_home)
-    assert v13.v13_require_admin(call) is True
-    with pytest.raises(HostAPIError):
-        v13.v13_require_access(replace(call, context=replace(context)))
-    v13_host.business_native_admin = lambda: False
-    v13_host.rbac_roles = ['admin']
-    with pytest.raises(HostAPIError) as error:
-        v13.v13_require_admin(call)
-    assert error.value.code == 'BUSINESS_ACCESS_DENIED'
 
 
-# LLM: 细节只用冻结key/value标量schema；复杂或非法结构不能破坏信封。
-# 函数用途: 验证结构化覆盖细节与错误文案分离。
-def test_structured_error_details(v13_host, monkeypatch):
-    # LLM: 只从合成动作抛出带覆盖细节的领域错误，真实分派器仍负责生成错误信封。
-    # 函数用途: 提供用于核对结构化错误细节的失败动作。
-    def fail(call):
-        raise BusinessError('HOST_NOT_READY', details={'coverage':'unknown','source':'usage'})
-    monkeypatch.setitem(v13._ACTIONS, 'sample.read', action(handler=fail))
-    status, body = _w0_invoke(v13_host, 'sample.read')
-    assert status == 503
-    assert body['error']['details'] == [{'key':'coverage','value':'unknown'}, {'key':'source','value':'usage'}]
 
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_v13_w10_rbac.py
 # ============================================================================
 
-# LLM: 目录读取必须包含不可分配的原生admin投影。
-# 函数用途: 验证issue中的空参数角色列表示例。
-def test_roles_list_example_includes_builtin_admin(tmp_path):
-    invoke = client(tmp_path)
-    role = success(invoke('rbac.roles.list'))['roles'][0]
-    assert role['role_id'] == role['name'] == 'admin' and role['builtin'] is True
-    seed_user(tmp_path)
-    failure(client(tmp_path, user='alice')('rbac.roles.list'), 403, 'BUSINESS_ACCESS_DENIED')
 
 
-# LLM: 所有权限均来自当前冻结+v13动作目录，未知字符串拒绝且不创建记录。
-# 函数用途: 验证权限目录内容与指纹。
-def test_permission_catalog_is_frozen_plus_v13_action_names(tmp_path):
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_action_specs
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
-    result = success(client(tmp_path)('rbac.permissions.list'))
-    names = sorted({spec.action for spec in (*business_action_specs().values(), *v13_action_specs().values())})
-    assert [row['permission'] for row in result['permissions']] == names
-    assert result['catalog_revision'] == hashlib.sha256(json.dumps(names, separators=(',', ':')).encode()).hexdigest()
-    assert {row['source'] for row in result['permissions']} == {'frozen', 'v13'}
-    assert next(row for row in result['permissions'] if row['permission'] == 'sessions.space.set')['effect'] == 'config'
 
 
-# LLM: 创建/更新均经过真实锁内记录、幂等回执与CAS。
-# 函数用途: 验证角色CRUD及权限参数拒绝。
-def test_role_crud_validates_permissions_against_catalog(tmp_path):
-    invoke = client(tmp_path)
-    failure(invoke('rbac.roles.create', {'name': 'bad', 'permissions': ['no.such.permission']}), 400, 'INVALID_SCHEMA')
-    params = {'name': 'viewer', 'permissions': ['auth.session.me'], 'description': '合成角色'}
-    role = success(invoke('rbac.roles.create', params, key='role-create-key-0001'))['role']
-    assert success(invoke('rbac.roles.create', params, key='role-create-key-0001'))['role'] == role
-    failure(invoke('rbac.roles.create', params), 409, 'STATE_CONFLICT')
-    failure(invoke('rbac.roles.update', {'role_id': role['role_id'], 'name': 'reader'}, revision=9), 409, 'REVISION_CONFLICT')
-    edited = success(invoke('rbac.roles.update', {'role_id': role['role_id'], 'name': 'reader'}, revision=1))['role']
-    assert edited['revision'] == 2 and edited['name'] == 'reader'
-    failure(invoke('rbac.roles.update', {'role_id': 'admin'}, revision=0), 409, 'STATE_CONFLICT')
-    failure(invoke('rbac.roles.update', {'role_id': 'missing'}, revision=0), 404, 'RESOURCE_NOT_FOUND')
-    assert success(invoke('rbac.roles.delete', {'role_id': role['role_id']}, revision=2))['deleted'] is True
-    failure(invoke('rbac.roles.delete', {'role_id': role['role_id']}, revision=2), 404, 'RESOURCE_NOT_FOUND')
 
 
-# LLM: 有成员角色不能删除；移除分配后才允许删除。
-# 函数用途: 验证分配引用与删除冲突。
-def test_delete_role_with_members_conflicts(tmp_path):
-    seed_user(tmp_path)
-    invoke = client(tmp_path)
-    role = success(invoke('rbac.roles.create', {'name': 'member', 'permissions': []}))['role']
-    success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [role['role_id']]}, revision=0))
-    failure(invoke('rbac.roles.delete', {'role_id': role['role_id']}, revision=1), 409, 'STATE_CONFLICT')
-    assert success(invoke('rbac.roles.list'))['roles'][1]['member_count'] == 1
-    success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [], 'mode': 'replace'}, revision=1))
-    success(invoke('rbac.roles.delete', {'role_id': role['role_id']}, revision=1))
 
 
-# LLM: seed补缺而不覆盖，重复请求不扩张权限。
-# 函数用途: 验证默认三角色初始化的幂等性。
-def test_seed_is_idempotent(tmp_path):
-    invoke = client(tmp_path)
-    first = success(invoke('rbac.roles.seed'))
-    assert len(first['created']) == 3
-    second = success(invoke('rbac.roles.seed'))
-    assert second['created'] == []
-    assert {role['name'] for role in second['roles']} == {'admin', 'soc_admin', 'soc_analyst', 'soc_viewer'}
 
 
-# LLM: 只输出public_view白名单；分页游标不能修改过滤条件复用。
-# 函数用途: 验证用户列表、详情与游标拒绝。
-def test_admin_users_list_get_projection(tmp_path):
-    seed_user(tmp_path)
-    seed_user(tmp_path, 'bob')
-    invoke = client(tmp_path)
-    first = success(invoke('admin.users.list', {'limit': 1}))
-    assert first['next_cursor'] is not None
-    second = success(invoke('admin.users.list', {'limit': 1, 'cursor': first['next_cursor']}))
-    assert first['items'][0]['user_id'] != second['items'][0]['user_id']
-    failure(invoke('admin.users.list', {'limit': 2, 'cursor': first['next_cursor']}), 410, 'CURSOR_EXPIRED')
-    user = success(invoke('admin.users.get', {'user_id': 'alice'}))['user']
-    assert user['has_password'] is True and user['is_admin'] is False
-    assert 'password_hash' not in json.dumps(user)
-    failure(invoke('admin.users.get', {'user_id': 'nobody'}), 404, 'RESOURCE_NOT_FOUND')
 
 
-# LLM: 三种模式都使用同一分配记录CAS，禁止分配原生admin。
-# 函数用途: 验证替换添加移除和修订冲突。
-def test_set_roles_replace_add_remove_modes(tmp_path):
-    seed_user(tmp_path)
-    invoke = client(tmp_path)
-    a = success(invoke('rbac.roles.create', {'name': 'a', 'permissions': []}))['role']['role_id']
-    b = success(invoke('rbac.roles.create', {'name': 'b', 'permissions': []}))['role']['role_id']
-    assert success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [a]}, revision=0))['roles'] == ['a']
-    assert success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [b], 'mode': 'add'}, revision=1))['roles'] == ['a', 'b']
-    assert success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [a], 'mode': 'remove'}, revision=2))['roles'] == ['b']
-    failure(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': []}, revision=1), 409, 'REVISION_CONFLICT')
-    failure(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': ['admin']}, revision=3), 409, 'STATE_CONFLICT')
-    failure(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': ['missing']}, revision=3), 404, 'RESOURCE_NOT_FOUND')
 
 
-# LLM: 状态变更走原生生命周期，未授权主体不能启停别人的账号。
-# 函数用途: 验证账号停用、重放和重新启用。
-def test_set_status_uses_native_lifecycle_and_delete_maps_to_disable(tmp_path):
-    user = seed_user(tmp_path)
-    invoke = client(tmp_path)
-    params = {'user_id': 'alice', 'status': 'disabled', 'reason': '合成停用原因'}
-    key = uuid4().hex
-    disabled = success(invoke('admin.users.set_status', params, key=key, revision=user.revision))['user']
-    assert disabled['status'] == 'disabled' and disabled['revision'] == user.revision + 1
-    assert success(invoke('admin.users.set_status', params, key=key, revision=user.revision))['user'] == disabled
-    failure(invoke('admin.users.set_status', {'user_id': 'alice', 'status': 'enabled'}, revision=user.revision), 409, 'REVISION_CONFLICT')
-    assert success(invoke('admin.users.set_status', {'user_id': 'alice', 'status': 'enabled'}, revision=disabled['revision']))['user']['status'] == 'enabled'
 
 
-# LLM: 聚合本地角色和明确身份关联，不把关联当管理员权限。
-# 函数用途: 验证跨身份来源有效权限。
-def test_effective_permissions_union_across_sources(tmp_path):
-    from agent_py_agent.agent.common.json_io import append_private_jsonl_records
-    seed_user(tmp_path)
-    invoke = client(tmp_path)
-    role = success(invoke('rbac.roles.create', {'name': 'reader', 'permissions': ['auth.session.me']}))['role']
-    success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [role['role_id']]}, revision=0))
-    ordinary = client(tmp_path, user='alice')
-    append_private_jsonl_records(ordinary.host.home_paths.linked_identities_jsonl, [{'provider': 'feishu',
-        'provider_subject_id': 'synthetic-feishu-user', 'owner_id': 'local/alice', 'status': 'active'}])
-    data = success(ordinary('identity.effective_permissions'))
-    assert data['is_admin'] is False and data['roles'] == ['reader']
-    assert data['permissions'] == [{'permission': 'auth.session.me', 'granted_by': ['role:' + role['role_id']]}]
-    assert {row['provider'] for row in data['providers']} == {'local', 'feishu'}
-    failure(ordinary('identity.effective_permissions', {'user_id': 'main'}), 403, 'BUSINESS_ACCESS_DENIED')
 
 
-# LLM: soc_admin和任意自定义权限集合都不能越过W0原生管理员门。
-# 函数用途: 验证角色不能提升网关管理员。
-def test_envelopes_and_custom_roles_do_not_grant_gateway_admin(tmp_path):
-    seed_user(tmp_path)
-    invoke = client(tmp_path)
-    seeded = success(invoke('rbac.roles.seed'))
-    role = next(role for role in seeded['roles'] if role['name'] == 'soc_admin')
-    success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [role['role_id']]}, revision=0))
-    ordinary = client(tmp_path, user='alice')
-    failure(ordinary('admin.users.list'), 403, 'BUSINESS_ACCESS_DENIED')
-    failure(ordinary('rbac.roles.create', {'name': 'escape', 'permissions': []}), 403, 'BUSINESS_ACCESS_DENIED')
-    assert success(ordinary('auth.session.me'))['me']['is_admin'] is False
 
 
-# LLM: 角色名可达64字符，来源标识不能因此超出granted_by的64字符上限。
-# 函数用途: 验证最长角色名使用稳定role_id描述权限来源。
-def test_effective_permissions_accepts_maximum_length_role_name(tmp_path):
-    seed_user(tmp_path)
-    invoke = client(tmp_path)
-    role = success(invoke('rbac.roles.create', {'name': 'r' * 64, 'permissions': ['auth.session.me']}))['role']
-    success(invoke('admin.users.set_roles', {'user_id': 'alice', 'roles': [role['role_id']]}, revision=0))
-    data = success(client(tmp_path, user='alice')('identity.effective_permissions'))
-    assert data['roles'] == ['r' * 64]
-    assert data['permissions'] == [{'permission': 'auth.session.me', 'granted_by': ['role:' + role['role_id']]}]
 
 
-# LLM: 投影源损坏须在账号副作用前拒绝，不能先停用再报告未开始。
-# 函数用途: 验证损坏MFA投影不改变原生账号状态。
-def test_set_status_reads_failure_prone_projection_before_native_commit(tmp_path):
-    from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
-    user = seed_user(tmp_path)
-    path = tmp_path / 'local_users_auth/alice.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{broken', encoding='utf-8')
-    status, body = client(tmp_path)('admin.users.set_status', {'user_id': 'alice', 'status': 'disabled'}, revision=user.revision)
-    assert status == 503 and body['state'] == 'failed'
-    assert LocalUserStore(tmp_path).read_user('alice').status == 'enabled'
 
 
-# LLM: 真实原生提交后注入回执故障，outcome必须保留committed并可同键恢复。
-# 函数用途: 验证原生成功与业务回执失败之间的恢复语义。
-def test_set_status_post_native_receipt_failure_is_committed(tmp_path, monkeypatch):
-    from agent_py_agent.agent.business_spaces import v13_w10_identity as identity
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-    from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
-    user = seed_user(tmp_path)
-    write = identity.write
-
-    # LLM: 注入点位于真实副作用之后，不伪造原生返回或存储结果。
-    # 函数用途: 让业务事务在原生已提交后失败。
-    def fail_after_native(call, collection, mutate, *, scope='owner', receipt_view=None):
-        # LLM: 真正执行原mutate后再抛错误，W0回执不会提交。
-        # 函数用途: 模拟业务回执无法持久化。
-        def crash(records):
-            mutate(records)
-            raise HostAPIError('HOST_NOT_READY', 503)
-        return write(call, collection, crash, scope=scope, receipt_view=receipt_view)
-
-    invoke, key = client(tmp_path), uuid4().hex
-    params = {'user_id': 'alice', 'status': 'disabled'}
-    with monkeypatch.context() as patch:
-        patch.setattr(identity, 'write', fail_after_native)
-        result = invoke('admin.users.set_status', params, key=key, revision=user.revision)
-        failure(result, 503, 'HOST_NOT_READY')
-        assert result[1]['effect_outcome'] == 'committed'
-    native = LocalUserStore(tmp_path).read_user('alice')
-    assert native.status == 'disabled' and native.revision == user.revision + 1
-    restored = success(invoke('admin.users.set_status', params, key=key, revision=user.revision))['user']
-    assert restored['status'] == 'disabled' and restored['revision'] == native.revision
 
 
-# LLM: 身份账追加移动/撤销必须覆盖旧关联，local行不能错误投影成feishu。
-def test_provider_links_keep_provider_and_latest_binding(tmp_path):
-    from agent_py_agent.agent.common.json_io import append_private_jsonl_records
-
-    seed_user(tmp_path)
-    ordinary = client(tmp_path, user='alice')
-    home = ordinary.host.home_paths
-    links = [
-        ('alice', 'local', 'alice', 'active'),
-        ('alice', 'feishu', 'moved-subject', 'active'),
-        ('bob', 'feishu', 'moved-subject', 'active'),
-        ('alice', 'feishu', 'revoked-subject', 'active'),
-        ('alice', 'feishu', 'revoked-subject', 'revoked'),
-    ]
-    append_private_jsonl_records(home.linked_identities_jsonl, [
-        dict(schema_version='canonical-identity-link.v1', canonical_user_id=f'canonical-{owner}',
-             provider=provider, provider_subject_id=subject, owner_id=f'local/{owner}', status=status)
-        for owner, provider, subject, status in links
-    ], sort_keys=True)
-    data = success(ordinary('identity.effective_permissions'))
-    assert data['providers'] == [{'provider': 'local', 'linked': True, 'subject': 'alice'}]
 
 
 # ============================================================================
@@ -826,62 +511,8 @@ def test_memory_candidate_preview_confirm_binding(v13_native):
     assert body['error']['code'] in ('BUSINESS_ACCESS_DENIED', 'RESOURCE_NOT_FOUND')
 
 
-# LLM: 作业结果只接受结构化 JSON，缺字段必须失败而不是补默认值。
-# 函数用途: 验证回测收口与真实 202 受理。
-def test_backtest_job_kind_skill_backtest(v13_native):
-    from agent_py_agent.agent.business_spaces.v13_w11_skills_learning import finalize_backtest
-
-    parsed = finalize_backtest('```json\n{"skill_id": "bt-skill", "cases_run": 2, "passed": 1, '
-                               '"failed": 1, "findings": ["边界用例失败"]}\n```')
-    assert parsed == {'skill_id': 'bt-skill', 'cases_run': 2, 'passed': 1, 'failed': 1,
-                      'findings': ['边界用例失败']}
-    with pytest.raises(ValueError):
-        finalize_backtest('{"skill_id": "bt-skill"}')
-
-    server, _agent = v13_native
-    space_id = v13_space(server)
-    status, body = v13_call(server, 'skills.create',
-                            {'skill_id': 'bt-skill', 'body_markdown': _body('bt-skill')},
-                            user=USER, idempotency_key='create-' + uuid4().hex)
-    assert status == 200, body
-    status, body = v13_call(server, 'skills.backtest', {'skill_id': 'bt-skill', 'space_id': space_id},
-                            user=USER, idempotency_key='backtest-' + uuid4().hex)
-    # LLM: 这里必须断言真实 202 受理；W0 派发依赖缺陷造成的失败只记录，不放宽成 skip 或改断言。
-    # 函数用途: 验证 skills.backtest 经 W0 派发出口拿到 accepted 回执。
-    assert status == 202, ('W0 v13_start_model_job 强制 tasks.assign DomainResult(202)，'
-                           '真实原生 200/receipt accepted 时该桥接返回 503: ' + json.dumps(
-                               body.get('error'), ensure_ascii=False))
-    assert body['state'] == 'accepted' and body['error'] is None
-    assert body['data']['job_id'] and body['data']['task_id']
 
 
-# LLM: 作业种类与空间解析由本模块唯一出口交给 W0 派发，不在这里重写派发或任务账。
-# 函数用途: 验证回测向 W0 派发出口传入的 kind、指令与真实空间。
-def test_backtest_dispatches_skill_backtest_kind(v13_native, monkeypatch):
-    from agent_py_agent.agent.business_spaces import v13_w11_skills_learning as module
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import DomainResult
-
-    captured = {}
-
-    def fake_start(call, kind, instruction, *, space_id=None):
-        captured.update(kind=kind, instruction=instruction, space_id=space_id)
-        return DomainResult(202, {'state': 'accepted', 'operation_id': 'op-1',
-                                  'job_id': 'job-1', 'task_id': 'task-1'})
-
-    monkeypatch.setattr(module, 'v13_start_model_job', fake_start)
-    server, _agent = v13_native
-    space_id = v13_space(server)
-    status, body = v13_call(server, 'skills.create',
-                            {'skill_id': 'bt-kind', 'body_markdown': _body('bt-kind')},
-                            user=USER, idempotency_key='create-' + uuid4().hex)
-    assert status == 200, body
-    status, body = v13_call(server, 'skills.backtest',
-                            {'skill_id': 'bt-kind', 'space_id': space_id},
-                            user=USER, idempotency_key='backtest-' + uuid4().hex)
-    assert status == 202, body
-    assert captured['kind'] == 'skill_backtest'
-    assert captured['space_id'] == space_id
-    assert 'bt-kind' in captured['instruction'] and '严格 JSON' in captured['instruction']
 
 
 # LLM: 同键异参必须拒绝，重放旧启用回执不可改变后来停用的真实开关。
@@ -1015,7 +646,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'os-home'))
     clock = [1793664000.0]
     return SimpleNamespace(home_paths=home_paths_with_owner(home_paths(root), resolve_owner_home(root)),
-        config=AgentConfig(business_spaces_enabled=True),
+        config=AgentConfig(),
         business_v13_clock=lambda: clock[0], clock=clock, business_v13_providers={}, business_native_admin=lambda: True)
 
 
@@ -1025,26 +656,8 @@ def idem():
     return 'w12-assets-' + uuid4().hex
 
 
-# LLM: 身份来自宿主 bind_context，不能从请求 JSON 注入 owner。
-# 函数用途: 通过真实统一 dispatcher 执行业务动作。
-def _w12_invoke(host, action, params=None, *, key=None, revision=None, subject='alice', authorize=None):
-    context = api.bind_business_context(host, subject_id=subject,
-        authorize=authorize if authorize is not None else lambda action, facts: True)
-    request = {'action': action, 'request_id': uuid4().hex, 'params': {} if params is None else params}
-    if key is not None:
-        request['idempotency_key'] = key
-    if revision is not None:
-        request['expected_revision'] = revision
-    return api.execute_business(request, context, api.BusinessServices(host))
 
 
-# LLM: 成功断言校验实际信封，不手写预期响应代替产品调用。
-# 函数用途: 取得 200 completed 数据。
-def ok(host, action, params=None, *, key=None, revision=None, subject='alice'):
-    status, body = _w12_invoke(host, action, params, key=key, revision=revision, subject=subject)
-    assert status == 200, body
-    assert body['state'] == 'completed' and body['error'] is None, body
-    return body['data']
 
 
 # LLM: 失败必须保留精确状态码与失败信封。
@@ -1068,12 +681,6 @@ def stamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat()
 
 
-# LLM: 用真实已签发上下文调用公开 helper，不伪造上下文。
-# 函数用途: 构造本 owner 的 V13Call。
-def call_for(host, action='shifts.schedule.get', params=None):
-    context = api.bind_business_context(host, subject_id='alice', authorize=lambda action, facts: True)
-    return foundation.V13Call(action, {} if params is None else params, 'helper-test', host.home_paths.owner_id,
-        'alice', context, api.BusinessServices(host), host.home_paths.owner_home_dir, idem(), None, host.business_v13_clock)
 
 
 # LLM: 班次 days 对应开始日，数据固定但不依赖当前真实日期。
@@ -1083,11 +690,6 @@ def shift():
         'members': ['alice', 'bob'], 'lead': 'alice'}
 
 
-# LLM: 只通过原生写动作设置班表，不手写底层文件。
-# 函数用途: 设置一个合法的首版班表。
-def schedule(host):
-    return ok(host, 'shifts.schedule.set', {'timezone': 'America/Los_Angeles', 'shifts': [shift()]},
-        key=idem(), revision=0)['schedule']
 
 
 # LLM: 种子数据沿 Store 事务；集合文件、回执和审计形状由底座生成。
@@ -1115,130 +717,16 @@ def case(host, case_id='case-one', *, status='open', assignee='alice', tags=None
         'revision': 1, 'created_at': stamp(now - 5000), 'updated_at': stamp(now)}
 
 
-# LLM: 缺省班表和跨夜、起始日、时区都要从同一个真实读入口观察。
-# 函数用途: 验证排班设置、读取及供 oncall 复用的公开 helper。
-def test_schedule_set_get_current_shift_overnight_and_timezone(host):
-    assert ok(host, 'shifts.schedule.get') == {'schedule': None,
-        'current': {'shift_id': None, 'on_duty': [], 'lead': None}}
-    first = schedule(host)
-    assert first['revision'] == 1
-    host.clock[0] = epoch('2026-11-03T07:00:00Z')
-    result = ok(host, 'shifts.schedule.get')
-    assert result['current'] == {'shift_id': 'night', 'on_duty': ['alice', 'bob'], 'lead': 'alice'}
-    assert module.current_shift(call_for(host)) == result['current']
-    host.clock[0] = epoch('2026-11-03T13:59:59Z')
-    assert ok(host, 'shifts.schedule.get')['current']['shift_id'] == 'night'
-    host.clock[0] = epoch('2026-11-03T14:00:00Z')
-    assert ok(host, 'shifts.schedule.get')['current']['shift_id'] is None
-    host.clock[0] = epoch('2026-11-04T07:00:00Z')
-    assert module.current_shift(call_for(host))['on_duty'] == []
-    # end == start 代表起始日开始的跨日整班，而不是永远空班。
-    full = shift() | {'start': '09:00', 'end': '09:00'}
-    ok(host, 'shifts.schedule.set', {'timezone': 'UTC', 'shifts': [full]}, key=idem(), revision=1)
-    host.clock[0] = epoch('2026-11-03T08:59:59Z')
-    assert module.current_shift(call_for(host))['shift_id'] == 'night'
-    host.clock[0] = epoch('2026-11-03T09:00:00Z')
-    assert module.current_shift(call_for(host))['shift_id'] is None
 
 
-# LLM: ZoneInfo 的夏令时回拨不能用固定 UTC 偏移替代。
-# 函数用途: 验证 DST 回拨当天两个真实瞬间都属于同一班次。
-def test_schedule_dst_and_creation_day(host):
-    row = shift() | {'start': '01:30', 'end': '03:30', 'days': ['sun']}
-    ok(host, 'shifts.schedule.set', {'timezone': 'America/New_York', 'shifts': [row]}, key=idem(), revision=0)
-    for at in ('2026-11-01T05:45:00Z', '2026-11-01T06:45:00Z', '2026-11-01T08:29:59Z'):
-        host.clock[0] = epoch(at)
-        assert module.current_shift(call_for(host))['shift_id'] == 'night'
-    host.clock[0] = epoch('2026-11-01T08:30:00Z')
-    assert module.current_shift(call_for(host))['shift_id'] is None
 
 
-# LLM: 重复小时的边界沿 ZoneInfo 默认首次出现，半开班次不会在第二次小时重新开启。
-# 函数用途: 明确结束点落入回拨小时的排班语义。
-def test_schedule_dst_repeated_end_uses_first_occurrence(host):
-    row = shift() | {'start': '00:30', 'end': '01:30', 'days': ['sun']}
-    ok(host, 'shifts.schedule.set', {'timezone': 'America/New_York', 'shifts': [row]}, key=idem(), revision=0)
-    host.clock[0] = epoch('2026-11-01T05:15:00Z')
-    assert module.current_shift(call_for(host))['shift_id'] == 'night'
-    for at in ('2026-11-01T05:30:00Z', '2026-11-01T06:15:00Z'):
-        host.clock[0] = epoch(at)
-        assert module.current_shift(call_for(host))['shift_id'] is None
 
 
-# LLM: 失败写入不能改变原班表，CAS 与幂等冲突保留各自精确错误。
-# 函数用途: 验证时区、重复 ID、管理员、首版 CAS、闭合参数及未知结果负例。
-def test_schedule_negative_cases(host, monkeypatch):
-    params = {'timezone': 'UTC', 'shifts': [shift()]}
-    failed(_w12_invoke(host, 'shifts.schedule.set', params, key=idem(), revision=1), 409, 'REVISION_CONFLICT')
-    failed(_w12_invoke(host, 'shifts.schedule.set', params, key=idem()), 400, 'INVALID_SCHEMA')
-    failed(_w12_invoke(host, 'shifts.schedule.set', params | {'timezone': 'No/SuchZone'}, key=idem(), revision=0),
-        400, 'INVALID_SCHEMA')
-    failed(_w12_invoke(host, 'shifts.schedule.set', params | {'shifts': [shift(), shift()]}, key=idem(), revision=0),
-        400, 'INVALID_SCHEMA')
-    host.business_native_admin = lambda: False
-    failed(_w12_invoke(host, 'shifts.schedule.set', params, key=idem(), revision=0), 403, 'BUSINESS_ACCESS_DENIED')
-    host.business_native_admin = lambda: True
-    key = idem()
-    first = ok(host, 'shifts.schedule.set', params, key=key, revision=0)
-    assert ok(host, 'shifts.schedule.set', params, key=key, revision=0) == first
-    failed(_w12_invoke(host, 'shifts.schedule.set', params | {'timezone': 'Europe/London'}, key=key, revision=0),
-        409, 'IDEMPOTENCY_CONFLICT')
-    failed(_w12_invoke(host, 'shifts.schedule.set', params, key=idem(), revision=0), 409, 'REVISION_CONFLICT')
-    failed(_w12_invoke(host, 'shifts.schedule.get', {'extra': True}), 400, 'INVALID_SCHEMA')
-
-    # LLM: 模拟真实写入口抛错，检查外层必须报告未知提交而不是假成功。
-    # 函数用途: 为错误语义提供故障注入。
-    def unavailable(self, collection, mutate, *, idempotency_key, params_digest, expected_revision=None, receipt_view=None):
-        raise OSError('synthetic transaction failure')
-
-    monkeypatch.setattr(V13Store, 'transaction', unavailable)
-    failed(_w12_invoke(host, 'shifts.schedule.set', params, key=idem(), revision=1), 503, 'OUTCOME_UNKNOWN')
 
 
-# LLM: 快照必须保持创建时值，并在真实列表入口最新在前。
-# 函数用途: 验证交接创建、不可变 case 快照、幂等及分页负例。
-def test_handoffs_create_snapshot_and_list_newest_first(host):
-    schedule(host)
-    seed(host, 'soc_cases', {'open': case(host), 'investigating': case(host, 'case-two', status='investigating'),
-        'closed': case(host, 'case-closed', status='closed')})
-    params = {'shift_id': 'night', 'summary': '请复核现有证据', 'to_subject': 'bob', 'open_alert_ids': ['alert-one']}
-    key = idem()
-    first = ok(host, 'shifts.handoffs.create', params, key=key)['handoff']
-    assert first['from_subject'] == 'alice' and first['to_subject'] == 'bob'
-    assert {row['case_id'] for row in first['open_cases']} == {'case-one', 'case-two'}
-    assert ok(host, 'shifts.handoffs.create', params, key=key)['handoff'] == first
-    failed(_w12_invoke(host, 'shifts.handoffs.create', params | {'summary': 'different'}, key=key),
-        409, 'IDEMPOTENCY_CONFLICT')
-    seed(host, 'soc_cases', {'open': case(host) | {'title': '新标题'}})
-    host.clock[0] += 1
-    second = ok(host, 'shifts.handoffs.create', params | {'include_open_cases': False}, key=idem())['handoff']
-    assert second['open_cases'] == []
-    listing = ok(host, 'shifts.handoffs.list', {'shift_id': 'night', 'limit': 1})
-    assert listing['items'][0]['handoff_id'] == second['handoff_id'] and listing['coverage'] == 'partial'
-    cursor = listing['next_cursor']
-    older = ok(host, 'shifts.handoffs.list', {'shift_id': 'night', 'limit': 1, 'cursor': cursor})
-    assert older['items'] == [first] and older['next_cursor'] is None
-    assert older['items'][0]['open_cases'][0]['title'] == '待交接案件'
-    failed(_w12_invoke(host, 'shifts.handoffs.list', {'shift_id': 'day', 'limit': 1, 'cursor': cursor}),
-        410, 'CURSOR_EXPIRED')
-    failed(_w12_invoke(host, 'shifts.handoffs.list', {'shift_id': 'night', 'limit': 1, 'cursor': cursor + 'x'}),
-        410, 'CURSOR_EXPIRED')
-    failed(_w12_invoke(host, 'shifts.handoffs.create', {'shift_id': 'missing', 'summary': ''}, key=idem()),
-        404, 'RESOURCE_NOT_FOUND')
 
 
-# LLM: 交接只访问同 owner；不把另一 owner 的 case 带入快照。
-# 函数用途: 验证伪归属记录与未设置班次的 404。
-def test_handoffs_and_schedule_reject_other_owner_records(host):
-    failed(_w12_invoke(host, 'shifts.handoffs.create', {'shift_id': 'night', 'summary': ''}, key=idem()),
-        404, 'RESOURCE_NOT_FOUND')
-    schedule(host)
-    seed(host, 'soc_cases', {'foreign': case(host) | {'owner_id': 'local/other'}})
-    failed(_w12_invoke(host, 'shifts.handoffs.create', {'shift_id': 'night', 'summary': ''}, key=idem()),
-        404, 'RESOURCE_NOT_FOUND')
-    assert ok(host, 'shifts.handoffs.list')['items'] == []
-    seed(host, 'shift_schedule', {host.home_paths.owner_id: {'owner_id': 'local/other'}})
-    failed(_w12_invoke(host, 'shifts.schedule.get'), 404, 'RESOURCE_NOT_FOUND')
 
 
 # LLM: 所有警报字段来自精确 W8 结构，时间可以构造明确窗口与持续时间。
@@ -1263,189 +751,22 @@ def feedback(host, override_id, alert_id, verdict, age):
         'owner_id': host.home_paths.owner_id, 'revision': 1, 'updated_at': stamp(host.clock[0] - age)}
 
 
-# LLM: 反馈覆盖、样本排除、SLA 分母及均值都以可独立核算的输入验证。
-# 函数用途: 验证按 assignee 与 team 聚合的效能统计。
-def test_team_analytics_per_assignee_rates(host):
-    seed(host, 'soc_alerts', {'a1': alert(host, 'a1', 'alice', 600),
-        'a2': alert(host, 'a2', 'alice', 3600, verdict='false_positive'),
-        'b1': alert(host, 'b1', 'bob', 1200, verdict='benign'),
-        'sample': alert(host, 'sample', 'alice', 1, sample=True)})
-    seed(host, 'soc_cases', {'closed': case(host, status='closed'),
-        'sample-case': case(host, 'sample-case', status='closed', tags=['sample'])})
-    seed(host, 'soc_feedback', {'f1': feedback(host, 'f1', 'a1', 'true_positive', 80),
-        'f2': feedback(host, 'f2', 'a1', 'benign', 60), 'f3': feedback(host, 'f3', 'a2', 'true_positive', 50)})
-    seed(host, 'monitor_sla_policies', {'space-test': {'space_id': 'space-test',
-        'owner_id': host.home_paths.owner_id, 'policies': [{'severity': 'high', 'ack_minutes': 5, 'resolve_minutes': 30}],
-        'revision': 1, 'created_at': stamp(host.clock[0] - 10000), 'updated_at': stamp(host.clock[0])}})
-    result = ok(host, 'analytics.team.get')
-    assert result['window'] == '7d' and result['coverage'] == 'complete'
-    by_name = {row['analyst']: row for row in result['analysts']}
-    assert set(by_name) == {'alice', 'bob'}
-    assert by_name['alice'] == {'analyst': 'alice', 'alerts_triaged': 2, 'cases_closed': 1,
-        'mttr_seconds': 2100, 'false_positive_rate': 0.5, 'sla_met_rate': 0.5}
-    assert by_name['bob']['mttr_seconds'] == 1200 and by_name['bob']['false_positive_rate'] == 1
-    assert result['team']['alerts_triaged'] == 3 and result['team']['cases_closed'] == 1
-    assert result['team']['mttr_seconds'] == 1800
-    assert result['team']['false_positive_rate'] == pytest.approx(2 / 3)
-    assert result['team']['sla_met_rate'] == pytest.approx(2 / 3)
-    empty = ok(host, 'analytics.team.get', {'window': '1m'})
-    assert empty['analysts'] == []
-    assert empty['team'] == {'analyst': 'team', 'alerts_triaged': 0, 'cases_closed': 0,
-        'mttr_seconds': None, 'false_positive_rate': None, 'sla_met_rate': None}
-    failed(_w12_invoke(host, 'analytics.team.get', {'window': '0h'}), 400, 'INVALID_SCHEMA')
 
 
-# LLM: W11 case 可只通过 alert_ids 标注样本，窗口右边界不属于本窗口。
-# 函数用途: 验证关联样本排除与 [since,until) 边界。
-def test_team_analytics_sample_links_and_half_open_window(host):
-    now = host.clock[0]
-    start = now - 3600
-    sample = alert(host, 'sample-alert', 'sample-analyst', 1, sample=True)
-    lower = alert(host, 'lower', 'alice', 600) | {'created_at': stamp(start - 600),
-        'acknowledged_at': stamp(start), 'resolved_at': stamp(start)}
-    upper = alert(host, 'upper', 'alice', 600) | {'acknowledged_at': stamp(now), 'resolved_at': stamp(now)}
-    seed(host, 'soc_alerts', {'sample': sample, 'lower': lower, 'upper': upper})
-    seed(host, 'soc_cases', {'linked': case(host, 'linked', status='closed') | {'alert_ids': ['sample-alert']},
-        'upper-case': case(host, 'upper-case', status='closed') | {'closed_at': stamp(now)}})
-    seed(host, 'soc_feedback', {'sample-feedback': feedback(host, 'sample-feedback', 'sample-alert', 'benign', 10)})
-    result = ok(host, 'analytics.team.get', {'window': '1h'})
-    assert result['coverage'] == 'complete'
-    assert result['team']['alerts_triaged'] == 1 and result['team']['cases_closed'] == 0
-    assert result['team']['mttr_seconds'] == 600 and result['team']['false_positive_rate'] == 0
-    assert [row['analyst'] for row in result['analysts']] == ['alice']
 
 
-# LLM: 异常和重复记录先剔除，不能通过求和放大吞吐；缺 SLA 保持未知。
-# 函数用途: 验证脏数据覆盖和不完整 policy 的 null 比率。
-def test_team_analytics_excludes_dirty_records_and_missing_policy(host):
-    valid = alert(host, 'a1', 'alice', 600)
-    negative = alert(host, 'negative', 'alice', 600) | {'resolved_at': stamp(host.clock[0] - 10000)}
-    missing = alert(host, 'missing', 'alice', 600)
-    missing.pop('assignee')
-    seed(host, 'soc_alerts', {'a1': valid, 'duplicate': valid, 'negative': negative, 'missing': missing,
-        'future': alert(host, 'future', 'alice', 1) | {'created_at': stamp(host.clock[0] + 10)}})
-    result = ok(host, 'analytics.team.get')
-    assert result['coverage'] == 'partial'
-    assert result['team']['alerts_triaged'] == 1 and result['team']['mttr_seconds'] == 600
-    assert result['team']['false_positive_rate'] == 0 and result['team']['sla_met_rate'] is None
-    failed(_w12_invoke(host, 'analytics.team.get', {'space_id': 'missing-space'}), 404, 'RESOURCE_NOT_FOUND')
-    seed(host, 'soc_alerts', {'foreign': alert(host, 'foreign', 'alice', 600) | {'owner_id': 'local/other'}})
-    failed(_w12_invoke(host, 'analytics.team.get'), 404, 'RESOURCE_NOT_FOUND')
 
 
-# LLM: null 是合法的未设置目标，零仍是有效时限；不以真假值混淆二者。
-# 函数用途: 验证空 SLA、混合策略及零时限的真实聚合。
-def test_team_nullable_and_zero_sla_targets(host):
-    seed(host, 'monitor_sla_policies', {'space-test': {'space_id': 'space-test',
-        'owner_id': host.home_paths.owner_id, 'policies': [
-            {'severity': 'high', 'ack_minutes': None, 'resolve_minutes': None},
-            {'severity': 'medium', 'ack_minutes': 0, 'resolve_minutes': 0}],
-        'revision': 1, 'created_at': stamp(host.clock[0] - 1000), 'updated_at': stamp(host.clock[0])}})
-    empty = ok(host, 'analytics.team.get')
-    assert empty['coverage'] == 'complete' and empty['team']['sla_met_rate'] is None
-    zero = alert(host, 'medium', 'bob', 0) | {'severity': 'medium',
-        'acknowledged_at': stamp(host.clock[0] - 100)}
-    seed(host, 'soc_alerts', {'high': alert(host, 'high', 'alice', 600), 'medium': zero})
-    result = ok(host, 'analytics.team.get')
-    assert result['coverage'] == 'complete' and result['team']['sla_met_rate'] is None
-    analysts = {row['analyst']: row for row in result['analysts']}
-    assert analysts['alice']['sla_met_rate'] is None and analysts['bob']['sla_met_rate'] == 1
 
 
-# LLM: 坏类型与坏枚举不能拖垮整个查询，也不能被默认值掩盖。
-# 函数用途: 验证聚合前剔除异常告警字段并保留 partial。
-@pytest.mark.parametrize(('field', 'value'), [('assignee', ['alice']), ('tags', None),
-    ('severity', 'invalid'), ('status', ['resolved']), ('verdict', {'bad': True})])
-def test_team_bad_alert_fields_are_partial(host, field, value):
-    seed(host, 'soc_alerts', {'valid': alert(host, 'valid', 'alice', 600),
-        'invalid': alert(host, 'invalid', 'bob', 1200) | {field: value}})
-    result = ok(host, 'analytics.team.get')
-    assert result['coverage'] == 'partial'
-    assert result['team']['alerts_triaged'] == 1 and result['team']['mttr_seconds'] == 600
-    assert [row['analyst'] for row in result['analysts']] == ['alice']
 
 
-# LLM: 确认晚于解决是异常生命周期，不得计入完整吞吐及均值。
-# 函数用途: 验证跨字段时间顺序在聚合前被拒绝。
-def test_team_reversed_lifecycle_is_partial(host):
-    invalid = alert(host, 'invalid', 'bob', 600) | {'acknowledged_at': stamp(host.clock[0] - 50)}
-    seed(host, 'soc_alerts', {'valid': alert(host, 'valid', 'alice', 1200), 'invalid': invalid})
-    result = ok(host, 'analytics.team.get')
-    assert result['coverage'] == 'partial'
-    assert result['team']['alerts_triaged'] == 1 and result['team']['mttr_seconds'] == 1200
 
 
-# LLM: 模式验证是领域规则；假模型仅截获派发，不替代真实 Store/HTTP 测试。
-# 函数用途: 验证规则作业准确 kind、输入模式和目标格式差异。
-def test_rule_translate_job_kind_and_mode_validation(host, monkeypatch):
-    captured = []
-
-    # LLM: 记录 W0 精确调用参数，返回显式 DomainResult 而非根据 state 猜受理。
-    # 函数用途: 隔离模型执行以检查领域派发合同。
-    def start(call, kind, instruction, *, space_id=None):
-        captured.append((kind, instruction, space_id))
-        return DomainResult(202, {'state': 'accepted', 'operation_id': 'operation-test',
-            'job_id': 'job-test', 'task_id': 'task-test'})
-
-    monkeypatch.setattr(foundation, 'v13_start_model_job', start)
-    for params in ({'mode': 'translate', 'text': 'rule'},
-            {'mode': 'translate', 'text': 'rule', 'source_format': 'sigma', 'target_format': 'sigma'},
-            {'mode': 'translate', 'text': 'rule', 'target_format': 'kql'}):
-        with pytest.raises(module.BusinessError) as error:
-            module.rule_translate(call_for(host, 'tools.rule_translate', params))
-        assert error.value.code == 'INVALID_SCHEMA'
-    assert captured == []
-    for params in ({'mode': 'translate', 'source_format': 'nl', 'target_format': 'sigma', 'text': '检测登录失败'},
-            {'mode': 'translate', 'source_format': 'spl', 'target_format': 'kql', 'text': 'search test'},
-            {'mode': 'noise_advice', 'text': 'rule'}, {'mode': 'coverage_advice', 'text': 'rule'}):
-        result = module.rule_translate(call_for(host, 'tools.rule_translate', params | {'space_id': 'space-test'}))
-        assert isinstance(result, DomainResult) and result.http_status == 202
-        assert captured[-1][0] == 'rule_translation' and captured[-1][2] == 'space-test'
-        assert json.loads(captured[-1][1].split('\nrequest=', 1)[1]) == params
-    assert foundation.JOB_KINDS['rule_translation']['finalize'] is module.finalize_rule_translation
 
 
-# LLM: 默认空间必须由原 W1 可见结果证明唯一，零个或多个不猜。
-# 函数用途: 验证规则转换的可选 space_id 选择语义。
-def test_rule_translation_default_space_is_only_unique_active_space(host, monkeypatch):
-    selected = []
-
-    # LLM: 空间查询保持真实，仅隔离模型发起端口。
-    # 函数用途: 捕获最终选中的真实空间 ID。
-    def start(call, kind, instruction, *, space_id=None):
-        selected.append(space_id)
-        return DomainResult(202, {'state': 'accepted', 'operation_id': 'op-test', 'job_id': 'job-test', 'task_id': 'task-test'})
-
-    monkeypatch.setattr(foundation, 'v13_start_model_job', start)
-    params = {'mode': 'noise_advice', 'text': 'rule'}
-    with pytest.raises(module.BusinessError) as error:
-        module.rule_translate(call_for(host, 'tools.rule_translate', params))
-    assert error.value.code == 'INVALID_SCHEMA'
-    first = ok(host, 'spaces.create', {'name': '唯一空间'}, key=idem())['space_id']
-    module.rule_translate(call_for(host, 'tools.rule_translate', params))
-    assert selected == [first]
-    ok(host, 'spaces.create', {'name': '第二空间'}, key=idem())
-    with pytest.raises(module.BusinessError) as error:
-        module.rule_translate(call_for(host, 'tools.rule_translate', params))
-    assert error.value.code == 'INVALID_SCHEMA' and selected == [first]
 
 
-# LLM: finalizer 只解析；W0 schema 必须拒绝缺字段、额外字段与超限内容。
-# 函数用途: 验证模型结果不会被补字段或编造内容修复。
-def test_rule_translation_finalizer_strict_json_and_schema():
-    valid = {'mode': 'translate', 'output': 'title: test', 'target_format': 'sigma', 'advice': [], 'warnings': []}
-    kind = foundation.JOB_KINDS['rule_translation']
-    raw = json.dumps(valid)
-    assert module.finalize_rule_translation(raw) == valid
-    assert validate_object(kind['finalize'](raw), foundation.v13_schema(kind['result_schema'])) == valid
-    for bad in ('not json', '[]', '{"mode":"translate","mode":"noise_advice"}', '{"x":NaN}'):
-        with pytest.raises((HostAPIError, module.BusinessError)):
-            module.finalize_rule_translation(bad)
-    for value in ({'mode': 'translate'}, valid | {'extra': True}, valid | {'output': 'x' * 20001}):
-        parsed = module.finalize_rule_translation(json.dumps(value))
-        assert parsed == value
-        with pytest.raises(HostAPIError):
-            validate_object(parsed, foundation.v13_schema(kind['result_schema']))
 
 
 # LLM: 只通过原模型管理入口配置隔离 owner 的离线 echo 档，不使用真实用户配置、密钥或网络。
@@ -1470,138 +791,10 @@ def _configure_native_echo(native):
     execute_model_profile_operation(host, 'set_default', {'profile_id': profile_id})
 
 
-# LLM: 只推进准确 owner 的原后台车道；任务和正文必须由真实 wake 执行产生，不手改状态或补写输出。
-# 函数用途: 在隔离夹具内执行规则作业并核对 canonical 任务与最终消息的关联。
-def _drive_native_rule_job(native, job_id):
-    from contextlib import ExitStack
-
-    from agent_py_agent.agent.conversation import (
-        BackgroundMainAgentRuntime,
-        BackgroundMainAgentScheduler,
-    )
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-
-    identity = OwnerIdentity.provider_user('feishu', 'business-alice')
-    owner = resolve_owner_home(native[1].home_paths.root, identity)
-    job = V13Store(owner.home_dir, owner_id=owner.owner_id).get('async_jobs', job_id)
-    assert job is not None and job['owner_id'] == owner.owner_id
-    with ExitStack() as stack:
-        agent = api.owner_complete_host(native[0], identity, stack)
-        assert agent.home_paths.owner_id == owner.owner_id
-        store = agent.conversation_store
-        runtime = BackgroundMainAgentRuntime(agent=agent, store=store)
-        scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store})
-        reports = scheduler.tick_thread(job['agent_id'])
-        assert reports, '原规则任务 wake 未被后台执行器消费'
-        task = store.session_tasks.require(job['task_id'])
-        assert task.status in {'done', 'completed'}, task
-        assert task.conversation_request_id
-        messages, errors = store.messages.recent_report(task.target_thread_id, limit=100)
-        assert not errors, errors
-        key = 'session_task:' + task.task_id + ':dispatch'
-        publication = json.loads(store.storage.wake_dedupe_path(task.target_thread_id, key).read_text(encoding='utf-8'))
-        assert publication['phase'] == 'published' and publication['retain_handled'] is True
-        assert publication['thread_id'] == task.target_thread_id and publication['dedupe_key'] == key
-        signal = publication['signal']
-        assert signal['thread_id'] == task.target_thread_id and signal['dedupe_key'] == key
-        assert signal['metadata']['session_task_id'] == task.task_id == job['task_id']
-        assert signal['metadata']['origin_thread_id'] == task.sender_thread_id
-        assert signal['wake_signal_id'] == publication['wake_signal_id']
-        final_key = 'owner_delivery:background-wake:' + signal['wake_signal_id']
-        finals = [message for message in messages if message.role == 'assistant'
-            and message.metadata.get('dedupe_key') == final_key
-            and message.metadata.get('assistant_part_id') == 'final']
-        assert len(finals) == 1
-        transcript = finals[0].metadata['conversation_request_id']
-        assert transcript and any(message.role == 'assistant'
-            and message.metadata.get('conversation_request_id') == transcript
-            and message.metadata.get('canonical_native_messages') for message in messages)
-    return job
 
 
-# LLM: 真实临时 Gateway、真实助手、原后台 tick 及 echo 模型完成异步主链路，不调用外部模型。
-# 函数用途: 验证原生读信封、规则 202 和非法模型输出的 JOB_RESULT_INVALID。
-def test_envelopes(v13_native):
-    import time
-
-    _configure_native_echo(v13_native)
-    for action in ('shifts.schedule.get', 'shifts.handoffs.list', 'analytics.team.get'):
-        status, body = v13_call(v13_native, action, {}, user='business-alice')
-        assert status == 200, body
-        assert body['state'] == 'completed' and body['error'] is None
-        assert set(body) == {'request_id', 'operation_id', 'state', 'data', 'error',
-            'allowed_actions', 'warnings', 'effect_outcome'}
-    space_id = v13_space(v13_native)
-    params = {'mode': 'noise_advice', 'text': 'synthetic echo job'}
-    key = idem()
-    status, accepted = v13_call(v13_native, 'tools.rule_translate', params,
-        user='business-alice', idempotency_key=key)
-    assert status == 202, json.dumps(accepted, ensure_ascii=False)
-    assert accepted['state'] == 'accepted' and accepted['error'] is None
-    job = accepted['data']
-    assert set(job) == {'state', 'operation_id', 'job_id', 'task_id'}
-    again_status, again = v13_call(v13_native, 'tools.rule_translate', params,
-        user='business-alice', idempotency_key=key)
-    assert again_status == 202 and again['data'] == job
-    failed(v13_call(v13_native, 'tools.rule_translate', params | {'text': 'different'},
-        user='business-alice', idempotency_key=key), 409, 'IDEMPOTENCY_CONFLICT')
-    stored = _drive_native_rule_job(v13_native, job['job_id'])
-    assert stored['kind'] == 'rule_translation' and stored['space_id'] == space_id
-    terminal = None
-    for attempt in range(200):
-        status, body = v13_call(v13_native, 'async_jobs.get', {'job_id': job['job_id']}, user='business-alice')
-        assert status == 200, body
-        if body['data']['state'] in {'completed', 'failed'}:
-            terminal = body['data']
-            break
-        time.sleep(0.05)
-    assert terminal is not None, body
-    assert terminal['state'] == 'failed' and terminal['result'] is None
-    assert terminal['error']['code'] == 'JOB_RESULT_INVALID', terminal
-    same_status, same = v13_call(v13_native, 'async_jobs.get', {'job_id': job['job_id']}, user='business-alice')
-    assert same_status == 200 and same['data'] == terminal
 
 
-# LLM: 只固定本地模型 JSON；HTTP、原后台 tick、助手任务、消息持久化及作业回读都用真实实现。
-# 函数用途: 验证规则异步任务从 202 受理到合法 JSON 完成的成功链路。
-def test_rule_translation_native_success(v13_native, monkeypatch):
-    import time
-
-    from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
-
-    expected = {'mode': 'translate', 'output': 'title: synthetic rule', 'target_format': 'sigma',
-        'advice': [], 'warnings': []}
-    prompts = []
-
-    # LLM: 保留真实模型后端合同，不直接改任务状态、回执或 async_jobs.get。
-    # 函数用途: 为隔离测试的原生模型调用返回合成 JSON。
-    def generate(self, prompt, on_chunk=None, tools=None, tool_choice=None, messages=None,
-                 on_thinking_delta=None, request_options=None):
-        prompts.append(prompt)
-        return ModelResponse(text=json.dumps(expected), backend='echo')
-
-    monkeypatch.setattr(EchoBackend, 'generate', generate)
-    _configure_native_echo(v13_native)
-    space_id = v13_space(v13_native)
-    status, accepted = v13_call(v13_native, 'tools.rule_translate', {'mode': 'translate',
-        'source_format': 'nl', 'target_format': 'sigma', 'text': 'synthetic rule', 'space_id': space_id},
-        user='business-alice', idempotency_key=idem())
-    assert status == 202 and accepted['state'] == 'accepted', accepted
-    job_id = accepted['data']['job_id']
-    _drive_native_rule_job(v13_native, job_id)
-    terminal = None
-    for attempt in range(200):
-        status, body = v13_call(v13_native, 'async_jobs.get', {'job_id': job_id}, user='business-alice')
-        assert status == 200, body
-        if body['data']['state'] in {'completed', 'failed'}:
-            terminal = body['data']
-            break
-        time.sleep(0.05)
-    assert terminal is not None and terminal['state'] == 'completed', body
-    assert terminal['error'] is None and terminal['result'] == expected
-    assert prompts
-    status, replay = v13_call(v13_native, 'async_jobs.get', {'job_id': job_id}, user='business-alice')
-    assert status == 200 and replay['data'] == terminal
 
 
 # ============================================================================

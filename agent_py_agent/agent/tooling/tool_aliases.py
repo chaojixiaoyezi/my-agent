@@ -124,10 +124,4 @@ def retired_workflow_input(name: str, arguments: object) -> bool:
         return arguments.get('asset_kind') == 'workflow'
     if name == 'audit_group_invoke_asset':
         return arguments.get('asset_type') == 'workflow'
-    if name in ('business_activity', 'business_execution', 'business_space'):
-        action = arguments.get('action')
-        params = arguments.get('params')
-        filters = params.get('filter') if isinstance(params, dict) else None
-        return ((isinstance(action, str) and action.startswith(('workflows.', 'workflow_runs.')))
-                or isinstance(filters, dict) and 'workflow_run_id' in filters)
     return False

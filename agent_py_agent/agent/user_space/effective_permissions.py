@@ -265,12 +265,12 @@ def _tool_policy_sections(home: object, network: dict[str, object],
 #   执行开关来自共享 capability 配置；关闭时规则仍列出但 enforced=false。
 # 函数用途: 返回域名/路径范围规则、任务级网络模式与命令审批规则摘要。
 def _policy_rules_section(home: object, admin: bool, capability: object) -> dict[str, object]:
-    from ..business_spaces.v13_store import V13Store
+    from .owner_policy import OwnerServiceStore
 
     owner_home = getattr(home, "owner_home_dir", None)
     rows, errors = {}, []
     try:
-        store = V13Store.read_only(owner_home)
+        store = OwnerServiceStore.read_only(owner_home)
     except (ValueError, TypeError, OSError, RuntimeError) as error:
         return _unavailable(_store_code(error), "unreadable", _W2_NEXT)
     for collection in ("scope_rules", "scope_task_rules", "scope_task_scopes", "scope_task_constraints",

@@ -186,125 +186,6 @@ def _normalize_observability_extensions(api, schemas, definitions):
             assert row.pop("content_authorization_required") is True
 
 
-def test_frozen_full_catalog_and_schema_bundle_hashes():
-    module = catalog()
-    api = module.business_api()
-    schemas = module.business_schema_bundle()
-    normalized_api = deepcopy(api)
-    normalized_schemas = deepcopy(schemas)
-    normalized_defs = deepcopy(module.business_defs())
-    tasks_get = next(row for row in normalized_api["actions"] if row["action"] == "tasks.get")
-    # 已批准的合同变化：普通任务可没有工作流；其它字段仍受原四个摘要约束。
-    for result in (normalized_api["$defs"]["Result_tasks_get"],
-                   normalized_schemas["$defs"]["Result_tasks_get"],
-                   normalized_defs["Result_tasks_get"], tasks_get["result_schema"]):
-        assert "workflow_ref" in result["required"]
-        assert result["properties"]["workflow_ref"] == {
-            "anyOf": [{"$ref": "#/$defs/Id"}, {"type": "null"}]}
-        result["properties"]["workflow_ref"] = {"$ref": "#/$defs/Id"}
-    # ROUTE-02 只可选追加后台调度投影：锁住新定义与两处可选引用，再规范化比较原冻结目录。
-    scheduling_schema = {"type": "object", "properties": {
-        "state": {"type": "string", "enum": ["no_work", "queued", "running", "paused", "retiring", "retired",
-                                             "model_unavailable", "wake_backoff", "stalled", "terminal", "unknown", "waiting_child"]},
-        "reason_code": {"type": "string", "minLength": 0, "maxLength": 128},
-        "pending_task_count": {"type": ["integer", "null"], "minimum": 0},
-        "wake_signal_ids": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "maxItems": 20},
-        "failure_count": {"type": "integer", "minimum": 0}, "uncounted_count": {"type": "integer", "minimum": 0},
-        "last_failure_at": {"$ref": "#/$defs/Timestamp"}, "next_attempt_at": {"$ref": "#/$defs/Timestamp"},
-        "model_ready": {"type": ["boolean", "null"]}, "coverage": {"$ref": "#/$defs/Coverage"}},
-        "required": ["state", "reason_code", "pending_task_count", "wake_signal_ids", "failure_count",
-                     "uncounted_count", "last_failure_at", "next_attempt_at", "model_ready", "coverage"],
-        "additionalProperties": False}
-    scheduling_results = [definitions[name] for definitions in (normalized_api["$defs"], normalized_schemas["$defs"],
-                                                                normalized_defs)
-                          for name in ("Result_background_agents_get", "Result_tasks_get")]
-    scheduling_results += [row["result_schema"] for row in normalized_api["actions"]
-                           if row["action"] in {"background_agents.get", "tasks.get"}]
-    assert len(scheduling_results) == 8
-    for result in scheduling_results:
-        assert "scheduling" not in result["required"]
-        assert result["properties"].pop("scheduling") == {"$ref": "#/$defs/BackgroundSchedulingView"}
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        assert definitions.pop("BackgroundSchedulingView") == scheduling_schema
-    # ROUTE-05/G1 只可选追加已结束任务的结果视图：锁住新定义与 tasks.get 的可选引用。
-    task_result_schema = {"type": "object", "properties": {
-        "summary": {"type": "string", "minLength": 0, "maxLength": 4000},
-        "summary_truncated": {"type": "boolean"},
-        "report": {"type": "object", "properties": {
-            "guidance": {"type": "string", "enum": [
-                "not_applicable", "absent", "pending", "reserved", "submitted", "consumed", "rejected", "unknown"]},
-            "wake": {"type": "string", "enum": ["not_applicable", "absent", "pending", "handled", "unknown"]}},
-            "required": ["guidance", "wake"], "additionalProperties": False}},
-        "required": ["summary", "summary_truncated", "report"], "additionalProperties": False}
-    task_results = [definitions["Result_tasks_get"] for definitions in (
-        normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs)]
-    task_results += [row["result_schema"] for row in normalized_api["actions"] if row["action"] == "tasks.get"]
-    assert len(task_results) == 4
-    for result in task_results:
-        assert "result" not in result["required"]
-        assert result["properties"].pop("result") == {"$ref": "#/$defs/TaskResultView"}
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        assert definitions.pop("TaskResultView") == task_result_schema
-    # G7 只可选追加结果引用覆盖说明：锁住新定义与 TaskView/tasks.get 的可选引用；result_refs 形状不变。
-    #   FLAG-7 B（MSG-029）：公开ID仍最多100个，另加必填omitted_count；两个计数都不设人为上限100。
-    coverage_schema = {"type": "object", "properties": {
-        "state": {"type": "string", "enum": ["complete", "partial", "legacy_unresolved", "unreadable"]},
-        "unresolved_count": {"type": "integer", "minimum": 0},
-        "omitted_count": {"type": "integer", "minimum": 0}},
-        "required": ["state", "unresolved_count", "omitted_count"], "additionalProperties": False}
-    coverage_schema["properties"]["diagnostics"] = json.loads((Path(__file__).parent / "fixtures"
-        / "business_schema_compatible_extensions.json").read_text())["result_ref_coverage_diagnostics"]
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        assert "result_ref_coverage" not in definitions["TaskView"]["required"]
-        assert definitions["TaskView"]["properties"].pop("result_ref_coverage") == {"$ref": "#/$defs/ResultRefCoverage"}
-        assert definitions.pop("ResultRefCoverage") == coverage_schema
-    for result in task_results:
-        assert "result_ref_coverage" not in result["required"]
-        assert result["properties"].pop("result_ref_coverage") == {"$ref": "#/$defs/ResultRefCoverage"}
-    # W11 允许无归属后台 Agent，并追加只读工作状态与配额；先锁住新合同，再比较旧摘要。
-    quota_fields = ("limit", "used", "available", "available_agents", "unassigned")
-    quota_schema = {
-        "type": "object",
-        "properties": {**{key: {"type": ["integer", "null"], "minimum": 0} for key in quota_fields},
-                       "over_limit": {"type": ["boolean", "null"]},
-                       "unlimited": {"type": ["boolean", "null"]}, "coverage": {"$ref": "#/$defs/Coverage"}},
-        "required": [*quota_fields, "over_limit", "unlimited", "coverage"], "additionalProperties": False,
-    }
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        agent_view = definitions["AgentView"]
-        assert agent_view["properties"]["space_id"] == {"$ref": "#/$defs/NullableId"}
-        agent_view["properties"]["space_id"] = {"$ref": "#/$defs/Id"}
-        assert "work_state" not in agent_view["required"]
-        assert agent_view["properties"].pop("work_state") == {
-            "type": "string", "enum": ["idle", "running", "waiting", "failed", "unknown"]}
-        assert definitions.pop("BackgroundAgentQuotaView") == quota_schema
-        result = definitions["Result_background_agents_list"]
-        assert "quota" not in result["required"]
-        assert result["properties"].pop("quota") == {"$ref": "#/$defs/BackgroundAgentQuotaView"}
-    nullable_space_actions = {"background_agents.create", "background_agents.list", "tasks.assign", "tasks.submit", "agent_tree.get"}
-    for index, row in enumerate(normalized_api["actions"]):
-        if row["action"] in nullable_space_actions:
-            request_params = normalized_schemas["request_schema"]["oneOf"][index]["properties"]["params"]
-            for params in (row["params_schema"], row["plugin_payload_schema"], request_params):
-                assert params["properties"]["space_id"] == {"$ref": "#/$defs/NullableId"}
-                params["properties"]["space_id"] = deepcopy(normalized_defs["Id"])
-        if row["action"] == "background_agents.list":
-            result = row["result_schema"]
-            assert "quota" not in result["required"]
-            assert result["properties"].pop("quota") == {"$ref": "#/$defs/BackgroundAgentQuotaView"}
-    _normalize_compatible_schema_additions(normalized_api, normalized_schemas, normalized_defs)
-    _normalize_observability_extensions(normalized_api, normalized_schemas, normalized_defs)
-    # 退役后直接锁住完整目录与所有可选字段，防止同一变更夹带其余动作的改动。
-    assert digest(api) == "a276fdb57d62f0f7022a8132559fa5365f3ab843e046487a29e428aa309dc3a8"
-    assert digest(schemas) == "cbed8f99a742d4e2ae86e2167989319705dbac0d437e71fbe136e5474bdf080d"
-    assert digest(module.business_defs()) == "5a01d2664e5f2ee5255261a7d0c4edec5daf2a5be8d7aefee419a54d750fd0bb"
-    assert digest(api["actions"]) == "05fd1b30ac1cca298c1c228dc1c49cd16401a413b5b2047ebc0ba3b89d35f086"
-    assert module.BUSINESS_LIST_DEFAULT_ROWS == 50
-    assert module.BUSINESS_LIST_MAX_ROWS == 100
-    assert api["$defs"] == schemas["$defs"] == module.business_defs()
-    api["$defs"]["Id"]["x-max-bytes"] = 999
-    schemas["$defs"].clear()
-    assert module.business_defs()["Id"]["x-max-bytes"] == 128
 
 
 def test_task_workflow_ref_is_required_nullable_and_still_validates_ids():
@@ -427,17 +308,6 @@ def test_all_native_plugin_bijections_modes_and_schema_closures():
             module.business_native_action(invalid)
 
 
-def test_execution_and_human_ticket_capabilities_are_not_replaced():
-    for action in ("background_agents.messages.send", "tasks.submit", "tasks.assign", "tasks.follow_up",
-                   "subagents.messages.send"):
-        assert {"business.execute", "execute"} <= required_capabilities("business." + action, {})
-    approve = action_spec("business.approvals.decide")
-    assert approve.capabilities == {"business.approve", "interactions.respond"}
-    assert "human_ticket" in approve.scope_requirements
-    assert "response_ticket" in approve.payload_schema["required"]
-    assert "decision" in approve.payload_schema["required"]
-    assert action_spec("business.background_agents.retire").mode == "async"
-    assert action_spec("business.subagents.messages.send").mode == "async"
 
 
 def test_transport_only_stream_is_not_a_domain_action():
@@ -456,30 +326,6 @@ def test_transport_only_stream_is_not_a_domain_action():
                          key="operation_key_0001"))
 
 
-@pytest.mark.parametrize("action,payload,mode", [
-    ("system.capabilities", {}, "read"),
-    ("spaces.list", {}, "read"),
-    ("tasks.list", {"filter": {"space_id": "space"}}, "read"),
-    ("spaces.create", {"name": "中文空间", "mounts": [{"package_ref": "pack"}]}, "write"),
-    ("spaces.update", {"space_id": "space", "name": "新名称", "expected_revision": 0}, "write"),
-    ("interfaces.bind", {"surface_ref": "surface", "name": "入口", "space_ids": ["space"],
-                         "default_space_id": "space", "controller": {"mode": "agent", "agent_id": "agent"}}, "write"),
-    ("tasks.cancel", {"task_id": "task", "include_descendants": False, "expected_revision": 1}, "async"),
-    ("tasks.submit", {"space_id": "space", "instruction": "检查"}, "async"),
-    ("subagents.messages.send", {"run_id": "run", "text": "指导"}, "async"),
-    ("approvals.decide", {"approval_id": "approval", "decision": "denied", "response_ticket": "opaque-ticket",
-                          "expected_revision": 1}, "write"),
-])
-def test_real_decode_entrypoint_closed_payload_and_idempotency(action, payload, mode):
-    key = "operation_key_0001" if mode in {"write", "async"} else None
-    name = "business." + action
-    call = decode_call(wire(name, payload, key=key))
-    assert call.action == name
-    assert action_spec(name).mode == mode
-    with pytest.raises(HostAPIError):
-        decode_call(wire(name, {**payload, "extra": 1}, key=key))
-    with pytest.raises(HostAPIError):
-        decode_call(wire(name, payload, key=None if key else "operation_key_0001"))
 
 
 @pytest.mark.parametrize("path", ["direct", "ref", "nullable", "oneOf", "array", "additional", "pointer"])
@@ -544,18 +390,6 @@ def test_recursive_json_union_allows_scalars_but_stays_bounded():
         validate_object(deep, schema)
 
 
-def test_result_validators_close_data_and_distinguish_accepted_from_completed():
-    module = catalog()
-    spec = module.business_action_spec("tasks.submit")
-    accepted = {"task_id": "task", "request_id": "request", "operation_id": "op", "state": "accepted"}
-    assert spec.validate_result(accepted, accepted=True) == accepted
-    with pytest.raises(HostAPIError):
-        spec.validate_result({**accepted, "extra": True}, accepted=True)
-    assert spec.validate_result({**accepted, "operation_id": None})["operation_id"] is None
-    with pytest.raises(HostAPIError):
-        spec.validate_result({**accepted, "operation_id": None}, accepted=True)
-    with pytest.raises(HostAPIError):
-        module.business_action_spec("spaces.list").validate_result({}, accepted=True)
 
 
 def test_new_business_port_is_optional_and_does_not_claim_handler_wiring():
@@ -690,25 +524,6 @@ def test_business_capability_uses_original_live_grant_issuer_and_revocation(tmp_
         api.set_host_api_base(None)
 
 
-def test_optional_display_extensions_accept_old_result_shapes_and_keep_closed_fields():
-    module = catalog()
-    for action, additions in (
-        ('spaces.create', ('controller_ref', 'controller_state', 'allowed_actions')),
-        ('messages.list', ('display_events',)), ('executions.get', ('lifecycle',)),
-    ):
-        spec = module.business_action_spec(action)
-        old_result = schema_example(spec.result_schema, spec.result_schema)
-        assert not set(additions) & set(old_result)
-        assert spec.validate_result(old_result) == old_result
-        with pytest.raises(HostAPIError):
-            spec.validate_result({**old_result, 'untrusted_extension': True})
-    spec = module.business_action_spec('messages.list')
-    old_params = schema_example(spec.plugin_payload_schema, spec.plugin_payload_schema)
-    assert 'include_display' not in old_params
-    assert decode_call(wire(spec.plugin_action, old_params)).payload['include_display'] is False
-    assert decode_call(wire(spec.plugin_action, {**old_params, 'include_display': True})).payload['include_display'] is True
-    with pytest.raises(HostAPIError):
-        decode_call(wire(spec.plugin_action, {**old_params, 'include_display': 'false'}))
 
 
 def test_workflow_public_event_addition_preserves_old_assistant_and_requires_origin():
@@ -786,29 +601,6 @@ def test_message_execution_association_is_optional_and_never_a_tool_ownership_cl
                                                        'exclusive_tool_owner': True}]}, schema)
 
 
-def test_domain_message_result_names_utf8_limit_without_returning_content():
-    from agent_py_agent.agent.conversation.business_access import BusinessError, validate_result
-
-    module = catalog()
-    spec = module.business_action_spec('messages.list')
-    result = schema_example(spec.result_schema, spec.result_schema)
-    message_schema = module.standalone_schema(module.business_defs()['MessageView'])
-    item = schema_example(message_schema, message_schema)
-    # 字符合同仍合法，UTF8字节超原65536上界；不放宽任何原单位限制。
-    value = '中' * 21846
-    assert len(value) < message_schema['properties']['text']['maxLength']
-    with pytest.raises(BusinessError) as failure:
-        validate_result('messages.list', {**result, 'items': [{**item, 'text': value}]})
-    error = failure.value
-    assert error.code == 'DOMAIN_RESULT_INVALID'
-    assert error.details['field_path'] == '$.items[0].text'
-    assert error.details['constraint'] == 'x-max-bytes'
-    assert error.details['expected'] == 65536 and error.details['actual_length'] == 65538
-    assert error.details['length_unit'] == 'utf8_bytes'
-    assert '不要重新发起写操作' in error.details['next_action']
-    assert value not in json.dumps(error.details, ensure_ascii=False)
-    valid = {**result, 'items': [{**item, 'text': '中' * 21845 + 'a'}]}
-    assert validate_result('messages.list', valid) == valid
 
 
 @pytest.mark.parametrize('text_value,field_schema,constraint,expected,length,unit', [

@@ -2,9 +2,8 @@
 # 模块用途: 定义插件宿主v2调用与独立调用者，将闭合参数解码和身份范围授权分开。
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Protocol
 
 from .action_specs import action_spec
 from .action_specs import required_capabilities as required_capabilities
@@ -185,26 +184,12 @@ class DomainResult:
         object.__setattr__(self, "warnings", tuple(self.warnings))
 
 
-class BusinessDomainPort(Protocol):
-    """供宿主后续接同一业务服务；只消费原 Issuer 授权对象，不提供身份捷径。"""
-
-    def call(self, authorized: AuthorizedCall) -> DomainResult:
-        ...
-
-    def stream(self, authorized: AuthorizedCall) -> Iterable[Mapping]:
-        ...
-
-
-# LLM: 只能在宿主组合根安装领域对象，None表示未接入而不是成功空结果。
-# 类用途: 固定四条互相独立的业务端口。
 @dataclass(frozen=True)
 class HostDomainPorts:
     conversation: object = None
     local_users: object = None
     execution: object = None
     observations: object = None
-    # W0 只冻结端口；实际分派、实时执行闸与逐帧撤权由 W13/W14 接线。
-    business: BusinessDomainPort | None = None
 
 
 # LLM: execute可选合法key；write/async仍必填、read/stream仍禁止。身份与范围校验不变，DTO不授权。

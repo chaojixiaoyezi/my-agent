@@ -48,6 +48,31 @@ SESSION_TASK_STATUSES = frozenset(
 SESSION_TASK_TERMINAL_STATUSES = frozenset({SESSION_TASK_DONE, SESSION_TASK_FAILED, SESSION_TASK_CANCELLED})
 
 
+class SessionTaskCoverageUnknown(RuntimeError):
+    """当前分页链不完整；不能把已读前缀当作完整责任范围。"""
+
+
+# LLM: 原游标绑定同一索引修订；只逐页读取canonical，不跨失效/partial页拼接快照。
+# 函数用途: 有界读取一份完整任务分页链，覆盖不明时显式中止。
+def session_task_pages(task_store, *, target_thread_id=None):
+    cursor, seen = None, set()
+    while True:
+        try:
+            page = task_store.list_page(limit=100, cursor=cursor, target_thread_id=target_thread_id)
+            if page["coverage"] != "complete" or page["load_errors"]:
+                raise SessionTaskCoverageUnknown("SESSION_TASK_COVERAGE_UNKNOWN")
+            following = page["next_cursor"]
+            if following and following in seen:
+                raise SessionTaskCoverageUnknown("SESSION_TASK_CURSOR_CYCLE")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise SessionTaskCoverageUnknown("SESSION_TASK_COVERAGE_UNKNOWN") from exc
+        yield page["items"]
+        if not following:
+            return
+        seen.add(following)
+        cursor = following
+
+
 def _open_obligation(record: Mapping[str, object], *, terminal, status_key="status") -> bool:
     """未知状态或未结引用始终保留责任，终态展示值不能清掉证据。"""
     state = record.get(status_key)
@@ -586,7 +611,7 @@ def public_delivery_artifact_diagnostics(raw):
             continue
         row = {'error_code': code, 'coverage': 'partial', 'stage': 'delivery_observation',
                'effect_outcome': 'not_started', 'source_effect_outcome': 'unknown',
-               'next_action': '调用tasks.get核对原任务，再对其原artifact_id调用artifacts.get；保持partial，禁止扫描目录补权。'}
+               'next_action': '查看原会话任务及现有产物，未核实的部分保留原状态。'}
         run_id = item.get('run_id')
         if isinstance(run_id, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', run_id):
             row['run_id'] = run_id
@@ -777,6 +802,26 @@ class SessionTaskStore:
         except FileNotFoundError:
             return None
         return SessionTask.from_dict(saved)
+
+    def reconcile_legacy_retirement(self, expected: SessionTask) -> SessionTask | None:
+        """归档后沿原任务 CAS 封住未确认效果，供旧版读取同一终态。"""
+        from ..concurrency.lock_order import LockLevel, path_category
+        from ..user_space.owner_epoch import check_store_terminal_epoch
+        from .retired_business import LEGACY_ASSIGNMENT_EFFECT_UNKNOWN, legacy_business_assignment
+
+        def reconcile(data):
+            latest = SessionTask.from_dict(data)
+            if latest.status in SESSION_TASK_TERMINAL_STATUSES:
+                return data
+            if not legacy_business_assignment(latest) or latest != expected:
+                raise ValueError("BUSINESS_RETIREMENT_TASK_CHANGED")
+            check_store_terminal_epoch(self.storage, None)
+            return replace(latest, status=SESSION_TASK_FAILED,
+                           failure_code=LEGACY_ASSIGNMENT_EFFECT_UNKNOWN,
+                           metadata={**latest.metadata, "effect_outcome": "unknown"}).to_dict()
+
+        with path_category(self._path(expected.task_id), LockLevel.TASK_STORE):
+            return self._update_task_if_present(expected.task_id, reconcile)
 
     def obligation_change_page(self, epoch, after, *, limit):
         return self._list_index().task_change_page(epoch, after, limit=limit)

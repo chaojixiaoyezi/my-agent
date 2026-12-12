@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
-from agent_py_agent.agent.gateway_parts import business_api
 from agent_py_agent.cli.chat_parts import tui_background_agents as tui_agents
 
 
@@ -127,274 +126,28 @@ class _Handler:
         self.status, self.json = status, body
 
 
-def _wire(monkeypatch, execute, owner_of=lambda handler: "owner-a", *, allowed=True):
-    monkeypatch.setattr(business_api, "_native_source", lambda handler: True)
-
-    def native_context(handler, _server):
-        owner = owner_of(handler)
-        home = Path.cwd()
-        host = SimpleNamespace(home_paths=SimpleNamespace(owner_id=owner, owner_home_dir=home),
-                               config=SimpleNamespace(business_spaces_enabled=True))
-        return (business_api.bind_business_context(host, authorize=lambda *_: allowed),
-                SimpleNamespace(owner_id=owner, owner_home=home))
-
-    monkeypatch.setattr(business_api, "native_business_context", native_context)
-    monkeypatch.setattr(business_api, "_native_json", lambda handler: handler.request)
-    monkeypatch.setattr(business_api, "execute_business", execute)
-    import agent_py_agent.agent.gateway_parts.business_ui_http as ui_http
-    monkeypatch.setattr(ui_http, "enforce_browser_request_token", lambda *a: None)
 
 
-def _call(action, owner, server=None):
-    handler = _Handler({})
-    params = {"agent_id": "agent-test"} if action == "background_agents.get" else {}
-    handler.request, handler.owner = {"action": action, "request_id": "admission-test", "params": params}, owner
-    business_api.handle_client_business(handler, server)
-    return handler
 
 
-def _assert_busy(handler, *, reason=None, counts=None):
-    assert handler.status == 503 and handler.json is None
-    assert handler.sent_headers["Retry-After"] == str(business_api._LIST_METHOD_RETRY_AFTER_SECONDS)
-    payload = json.loads(handler.wfile.getvalue())
-    assert payload["error"]["code"] == "GATEWAY_LIST_BUSY" and payload["effect_outcome"] == "not_started"
-    assert payload["request_id"] == handler.request["request_id"]
-    details = {item["key"]: item["value"] for item in payload["error"]["details"]}
-    if reason is not None:
-        assert details["reason"] == reason
-    if counts is not None:
-        assert {key: details[key] for key in counts} == counts
-    assert details["next_action"] and details["retry_after_seconds"] == 2
-    assert "owner_id" not in details
 
 
-@pytest.fixture
-def admission(monkeypatch):
-    fresh = business_api._ListMethodAdmission(business_api._LIST_METHODS)
-    monkeypatch.setattr(business_api, "_LIST_ADMISSION", fresh)
-    return fresh
 
 
-def test_list_method_cap_returns_fast_503_with_retry_after(monkeypatch, admission):
-    executed = []
-    _wire(monkeypatch, lambda request, context, services: executed.append(context.owner_id) or (200, {"ok": 1}),
-          owner_of=lambda handler: handler.owner)
-    # 两个 owner 各占满自己的 2 席：方法 4 席真满，第三个 owner 立即 503，不进领域。
-    for owner in ("a", "a", "b", "b"):
-        assert admission.enter("background_agents.list", owner)
-    assert business_api._LIST_METHOD_CONCURRENCY_COUNT == 4
-    try:
-        _assert_busy(_call("background_agents.list", "c"), reason="method_capacity",
-                     counts={"method_in_use": 4, "method_limit": 4, "owner_in_use": 0, "owner_limit": 2})
-        assert executed == []
-    finally:
-        for owner in ("a", "a", "b", "b"):
-            admission.leave("background_agents.list", owner)
-    handler = _call("background_agents.list", "c")
-    assert handler.status == 200 and executed == ["c"]
-    # 正常返回后席位全部归还，owner 表清空（引用计数归零即删）。
-    assert admission.methods == {"background_agents.list": 0, "background_agents.get": 0}
-    assert admission.owners == {}
 
 
-def test_owner_subquota_leaves_method_seats_for_other_owners(monkeypatch, admission):
-    executed = []
-    _wire(monkeypatch, lambda request, context, services: executed.append(context.owner_id) or (200, {"ok": 1}),
-          owner_of=lambda handler: handler.owner)
-    held = [admission.enter("background_agents.get", "hog") for _ in range(business_api._LIST_METHOD_OWNER_CONCURRENCY_COUNT)]
-    assert held == [True, True]
-    try:
-        # 同一 owner 第三个并发名册读：自己的子配额已满，即使方法还有空席也只回 503。
-        _assert_busy(_call("background_agents.get", "hog"), reason="owner_capacity",
-                     counts={"method_in_use": 2, "method_limit": 4, "owner_in_use": 2, "owner_limit": 2})
-        # 其它 owner 照常拿到空席；同一 owner 的另一个名册方法不受影响。
-        assert _call("background_agents.get", "other").status == 200
-        assert _call("background_agents.list", "hog").status == 200
-        assert executed == ["other", "hog"]
-    finally:
-        for _ in held:
-            admission.leave("background_agents.get", "hog")
-    assert admission.owners == {}
 
 
-def test_owner_table_is_reference_counted_and_bounded(admission):
-    # 一万个不同 owner 依次进出：表项随引用归零删除，任何时刻表项数不超过在途请求数。
-    for index in range(10_000):
-        owner = f"owner-{index}"
-        assert admission.enter("background_agents.list", owner)
-        assert len(admission.owners) == 1
-        admission.leave("background_agents.list", owner)
-    assert admission.owners == {} and admission.methods["background_agents.list"] == 0
-    # 拒绝路径不留表项。
-    for owner in ("a", "a", "b", "b"):
-        assert admission.enter("background_agents.list", owner)
-    assert admission.enter("background_agents.list", "c") is False
-    assert set(admission.owners) == {("background_agents.list", "a"), ("background_agents.list", "b")}
-    for owner in ("a", "a", "b", "b"):
-        admission.leave("background_agents.list", owner)
-    assert admission.owners == {}
 
 
-def test_roster_reads_keep_general_workers_for_control(monkeypatch, admission):
-    executed = []
-    _wire(monkeypatch, lambda request, context, services: executed.append(request["action"]) or (200, {"ok": 1}),
-          owner_of=lambda handler: handler.owner)
-    server = SimpleNamespace(max_request_workers=4)
-    roster_cap = 4 - business_api._LIST_CONTROL_RESERVED_WORKERS_COUNT
-    assert admission.enter("background_agents.list", "a", 4) and admission.enter("background_agents.get", "b", 4)
-    assert roster_cap == 2
-    try:
-        # 名册合计已占 4-2 个工人：再来的名册读（任何 owner、任何名册方法）都回 503……
-        _assert_busy(_call("background_agents.get", "c", server), reason="control_workers_reserved",
-                     counts={"roster_in_use": 2, "roster_limit": 2, "control_workers_reserved": 2})
-        _assert_busy(_call("background_agents.list", "d", server))
-        # ……而业务控制动作不经名册闸，照常执行。
-        assert _call("background_agents.suspend", "c", server).status == 200
-        assert executed == ["background_agents.suspend"]
-    finally:
-        admission.leave("background_agents.list", "a")
-        admission.leave("background_agents.get", "b")
-    # 生产默认 128 工人时，控制预留不收紧方法上限：两个方法合计仍可各用满 4 席。
-    big = SimpleNamespace(max_request_workers=128)
-    seats = [(action, owner) for action in sorted(business_api._LIST_METHODS) for owner in ("a", "a", "b", "b")]
-    assert all(admission.enter(action, owner, big.max_request_workers) for action, owner in seats)
-    for action, owner in seats:
-        admission.leave(action, owner)
-    assert admission.owners == {}
 
 
-def test_genuinely_full_lane_under_concurrency(monkeypatch, admission):
-    release, entered, lock = threading.Event(), [], threading.Lock()
-
-    def execute(request, context, services):
-        with lock:
-            entered.append(context.owner_id)
-        release.wait(10)
-        return 200, {"ok": 1}
-
-    _wire(monkeypatch, execute, owner_of=lambda handler: handler.owner)
-    handlers, threads = [], []
-    for owner in ("a", "a", "a", "b", "b", "b"):
-        handler = _Handler({})
-        handler.request = {"action": "background_agents.list", "request_id": "concurrent-test", "params": {}}
-        handler.owner = owner
-        handlers.append(handler)
-        threads.append(threading.Thread(target=business_api.handle_client_business, args=(handler, None)))
-    for thread in threads:
-        thread.start()
-    deadline = threading.Event()
-    for _ in range(500):
-        with lock:
-            if len(entered) == 4:
-                break
-        deadline.wait(0.02)
-    try:
-        with lock:
-            assert sorted(entered) == ["a", "a", "b", "b"]
-        # 方法 4 席被两个 owner 各 2 席占满：第三个 owner 也是真满载 503。
-        _assert_busy(_call("background_agents.list", "c"))
-    finally:
-        release.set()
-        for thread in threads:
-            thread.join(10)
-    busy = [handler for handler in handlers if handler.status == 503]
-    assert len(busy) == 2 and sorted(handler.owner for handler in busy) == ["a", "b"]
-    for handler in busy:
-        _assert_busy(handler)
-    assert sorted(handler.status for handler in handlers) == [200, 200, 200, 200, 503, 503]
-    assert admission.owners == {} and admission.methods["background_agents.list"] == 0
 
 
-def test_unentitled_caller_cannot_observe_busy_counts(monkeypatch, admission):
-    _wire(monkeypatch, lambda *args: pytest.fail("saturated request entered the business domain"), allowed=False)
-    for _ in range(2):
-        assert admission.enter("background_agents.list", "owner-a")
-    try:
-        denied = _call("background_agents.list", "owner-a")
-        assert denied.status == 403 and denied.json["request_id"] == "admission-test"
-        assert denied.json["error"]["code"] == "CAPABILITY_DENIED"
-        assert denied.json["error"]["details"] == []
-        assert denied.sent_headers == {}
-    finally:
-        for _ in range(2):
-            admission.leave("background_agents.list", "owner-a")
-    assert not admission.owners and not any(admission.methods.values())
 
 
-def test_native_client_receives_each_saturation_reason(tmp_path, monkeypatch, admission):
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.gateway_parts.http_service import (
-        GatewayHTTPServer,
-        GatewayHTTPServerParams,
-    )
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent, post_gateway_json
-    from agent_py_agent.cli.space_commands import BusinessClient
-
-    home = tmp_path / 'agent-home'
-    monkeypatch.setenv('MY_AGENT_HOME', str(home))
-    settings = AgentConfig(model_backend='echo', enable_tools=False, business_spaces_enabled=True,
-                           gateway_http_max_request_workers=6, my_agent_home=str(home))
-    agent = SimpleAgent(settings, tmp_path / 'workspace')
-    paths = gateway_paths_from_root(agent.home_paths.root / 'gateway')
-    for folder in (paths.inbox, paths.processing):
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
-    server.start()
-    try:
-        thin = GatewayChatClientAgent(SimpleNamespace(), SimpleNamespace(gateway_port=server.server.server_address[1]),
-                                      tmp_path, [tmp_path], SimpleNamespace(root=agent.home_paths.root))
-        def transport(route, request, *, timeout):
-            # 这条只验网络封套和拒绝原因，独立性能验收继续使用生产客户端默认等待。
-            return post_gateway_json(thin, route, request, timeout=max(timeout, 120), conversation_id='admission-wire')
-
-        client = BusinessClient(transport)
-        space = client.call('spaces.create', {'name': 'Admission fixture'})
-        assert space['ok'], space
-        added = client.call('background_agents.create', {'name': 'Admission reader', 'space_id': space['data']['space_id']})
-        assert added['ok'], added
-        assert server.server.max_request_workers == 6
-        action, own = 'background_agents.list', agent.home_paths.owner_id
-        cases = [
-            ('method_capacity', [(action, 'fixture-only-a'), (action, 'fixture-only-b')] * 2),
-            ('owner_capacity', [(action, own)] * 2),
-            ('control_workers_reserved', [(action, 'fixture-only-a'), ('background_agents.get', 'fixture-only-b')] * 2),
-        ]
-        for reason, occupants in cases:
-            held = []
-            try:
-                for seat in occupants:
-                    assert admission.enter(*seat, 6)
-                    held.append(seat)
-                prepared = client.prepare(action, {'limit': 1})
-                receipt = client.send(prepared)
-                assert receipt['http_status'] == 503 and receipt['effect_outcome'] == 'not_started', (reason, receipt)
-                assert receipt['request_id'] == prepared.payload()['request_id']
-                assert receipt['error']['code'] == 'GATEWAY_LIST_BUSY'
-                details = {item['key']: item['value'] for item in receipt['error']['details']}
-                assert details['reason'] == reason and details['next_action']
-                assert 'fixture-only-' not in json.dumps(receipt)
-                assert sum(admission.methods.values()) == len(occupants)
-            finally:
-                for seat in reversed(held):
-                    admission.leave(*seat)
-            assert not admission.owners and not any(admission.methods.values())
-        assert client.call(action, {'limit': 1})['http_status'] == 200
-    finally:
-        server.stop()
 
 
-def test_non_list_actions_are_not_capped(monkeypatch):
-    monkeypatch.setattr(business_api, "_native_source", lambda handler: True)
-    monkeypatch.setattr(business_api, "native_business_context", lambda handler, server: ("ctx", "svc"))
-    monkeypatch.setattr(business_api, "_native_json", lambda handler: {"action": ["not", "hashable"]})
-    monkeypatch.setattr(business_api, "execute_business", lambda request, context, services: (400, {"bad": 1}))
-    import agent_py_agent.agent.gateway_parts.business_ui_http as ui_http
-    monkeypatch.setattr(ui_http, "enforce_browser_request_token", lambda *a: None)
-    handler = _Handler({})
-    business_api.handle_client_business(handler, None)
-    assert handler.status == 400
 
 
 class _Client:

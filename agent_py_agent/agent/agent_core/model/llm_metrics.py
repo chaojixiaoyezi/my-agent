@@ -10,12 +10,22 @@ LLM 调用 seam 发 calls/duration/tokens 指标到 default_registry(),/metrics 
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import combinations, islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...observability.metrics import record_cost_accounting_issue
+from ...runtime_context import current_task_attributes
+from ...runtime_db.schema import runtime_db_path
+from ...settings.parameter_changes import mask_value
 from .usage import input_token_usage, normalize_usage, output_token_usage
 
 if TYPE_CHECKING:
@@ -186,3 +196,164 @@ def reset_for_test() -> None:
     global _METRICS
     with _LOCK:
         _METRICS = None
+
+
+LLM_RECORDS_METADATA_MAX_BYTES = 4096
+LLM_RECORDS_PRUNE_BATCH_ROWS = 500
+
+_table_ddl = """CREATE TABLE IF NOT EXISTS llm_call_records (
+record_id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL,
+request_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
+task_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '',
+model TEXT NOT NULL DEFAULT '', backend TEXT NOT NULL DEFAULT '', profile_id TEXT NOT NULL DEFAULT '',
+purpose TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+cached_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
+error_code TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}',
+started_at REAL NOT NULL, finished_at REAL, created_at REAL NOT NULL)"""
+_indexes = (
+    'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)',
+    # 相同时间戳的稳定分页需要最后一个排序键，不能依赖 rowid 的隐式顺序。
+    'CREATE INDEX IF NOT EXISTS idx_llm_records_task_keyset ON llm_call_records(owner_id, task_id, created_at DESC, record_id DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_llm_records_model_keyset ON llm_call_records(owner_id, model, created_at DESC, record_id DESC)',
+)
+# 所有可组合的等值筛选都需要紧接排序键；只加单列索引仍会在稀疏组合上扫完整个 owner。
+_filter_fields = ('task_id', 'role', 'model', 'status')
+_indexes += tuple(
+    'CREATE INDEX IF NOT EXISTS idx_llm_records_filter_' + '_'.join(fields) +
+    ' ON llm_call_records(owner_id, ' + ', '.join(fields) + ', created_at DESC, record_id DESC)'
+    for width in range(1, len(_filter_fields) + 1)
+    for fields in combinations(_filter_fields, width)
+    if fields not in {('task_id',), ('model',)}
+)
+
+
+@contextmanager
+def _record_database(owner_home):
+    """只补本扩展表，不实例化重型 Agent 或另建业务库。"""
+    from ...io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
+    path = runtime_db_path(Path(owner_home))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with close_sqlite_on_error(open_budgeted_sqlite(path, timeout=5)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(_table_ddl)
+        for statement in _indexes:
+            conn.execute(statement)
+        with conn:
+            yield conn
+    conn.close()
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True, allow_nan=False)
+
+
+def _metadata(raw):
+    """先移除正文再复用参数台账脱敏口；只接纳有界 JSON，不序列化任意对象。"""
+    budget = [200]
+
+    def clean(value, depth=0):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 12:
+            return None
+        if isinstance(value, dict):
+            return {str(k)[:128]: clean(v, depth + 1) for k, v in islice(value.items(), 100)
+                    if str(k).lower() not in {
+                        'prompt', 'prompts', 'output', 'input', 'messages', 'response', 'content', 'text',
+                        'system_prompt', 'user_prompt', 'completion', 'completion_text', 'response_text',
+                    }}
+        if isinstance(value, (list, tuple)):
+            return [clean(v, depth + 1) for v in islice(value, 100)]
+        if isinstance(value, str):
+            return value[:LLM_RECORDS_METADATA_MAX_BYTES]
+        if value is None or type(value) in (bool, int):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return value
+        return None
+
+    value = clean(raw if isinstance(raw, dict) else {})
+    from ...settings.user_config_capability import masked_structure
+
+    value = masked_structure('metadata', value)
+    encoded = _json(value)
+    while len(encoded.encode('utf-8')) > LLM_RECORDS_METADATA_MAX_BYTES and value:
+        value.pop(next(reversed(value)))
+        encoded = _json(value)
+    return encoded
+
+
+def _status(record):
+    if record.status in {'finished', 'completed'}:
+        return 'completed'
+    if record.status == 'cancelled' or record.error_type in {
+        'CancelledError', 'CanceledError', 'ToolCancelled', 'GeneratorExit', 'KeyboardInterrupt',
+    }:
+        return 'cancelled'
+    return 'failed'
+
+
+def make_record_sink(agent):
+    """闭包创建无 I/O；core 在绑定 home_paths 之前安装，调用时才解析真实 owner。"""
+    clock_offset = time.time() - time.monotonic()
+
+    def record_sink(record):
+        from ...settings.model_scope import deployment_model_config
+
+        config = deployment_model_config(agent)
+        if not bool(getattr(config, 'llm_call_records_enabled', False)):
+            return
+        paths = agent.home_paths
+        owner_id = str(paths.owner_id)
+        attrs = current_task_attributes(agent) or {}
+        metadata = record.metadata
+        terminal_at = next((v for v in (record.finished_at, record.failure_at, record.timeout_at)
+                            if v is not None), record.last_activity_at)
+        payload = {
+            'record_id': 'llm-' + hashlib.sha256(record.call_id.encode()).hexdigest(),
+            'call_id': record.call_id, 'owner_id': owner_id,
+            'request_id': str(record.request_id)[:128], 'run_id': str(record.run_id)[:128],
+            'task_id': str(attrs.get('task_id') or metadata.get('task_id') or '')[:128],
+            'role': str(attrs.get('role') or metadata.get('role') or '')[:64],
+            'thread_id': str(attrs.get('thread_id') or metadata.get('thread_id') or '')[:128],
+            'model': str(record.model)[:128], 'backend': str(record.backend)[:64],
+            'profile_id': str(metadata.get('profile_id') or '')[:128],
+            'purpose': str(metadata.get('purpose') or '')[:64], 'status': _status(record),
+            'input_tokens': max(0, record.accounted_input_tokens if record.status == 'finished' else record.input_tokens),
+            'output_tokens': max(0, record.output_tokens), 'cached_tokens': max(0, record.cached_input_tokens),
+            'latency_ms': max(0, round((record.total_latency_seconds or 0) * 1000)),
+            'error_code': mask_value('error_code', record.error_code)[:64],
+            'metadata_json': _metadata(metadata),
+            'started_at': max(0, clock_offset + record.started_at),
+            'finished_at': max(0, clock_offset + terminal_at), 'created_at': time.time(),
+        }
+        with _record_database(paths.owner_home_dir) as conn:
+            columns = ','.join(payload)
+            conn.execute(f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES '
+                         f'({",".join("?" for _ in payload)})', tuple(payload.values()))
+            _prune(conn, owner_id, max(0, int(getattr(config, 'llm_call_records_max_rows', 50000))))
+
+    return record_sink
+
+
+def _prune(conn, owner_id, max_rows):
+    """先按索引定位保留边界，每笔 DELETE 严格封顶，不读全表回写。"""
+    if max_rows == 0:
+        return
+    boundary = conn.execute(
+        'SELECT created_at, record_id FROM llm_call_records WHERE owner_id=? '
+        'ORDER BY created_at DESC, record_id DESC LIMIT 1 OFFSET ?', (owner_id, max_rows),
+    ).fetchone()
+    if boundary is None:
+        return
+    while True:
+        deleted = conn.execute(
+            'DELETE FROM llm_call_records WHERE owner_id=? AND record_id IN ('
+            'SELECT record_id FROM llm_call_records WHERE owner_id=? AND (created_at, record_id)<=(?,?) '
+            'ORDER BY created_at, record_id LIMIT ?)',
+            (owner_id, owner_id, boundary['created_at'], boundary['record_id'], LLM_RECORDS_PRUNE_BATCH_ROWS),
+        ).rowcount
+        if deleted < LLM_RECORDS_PRUNE_BATCH_ROWS:
+            return

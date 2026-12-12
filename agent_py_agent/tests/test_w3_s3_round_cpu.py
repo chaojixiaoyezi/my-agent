@@ -11,7 +11,6 @@ import pytest
 from agent_py_agent.agent.agent_core import native_tool_protocol
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import business_api
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.models import (
     EffectResolverPolicy,
@@ -104,31 +103,6 @@ def test_native_tools_convert_once_per_request_for_the_same_specs(monkeypatch):
     assert conversions == [first, second, first, second_replacement, first, first]
 
 
-def test_unchanged_business_domain_tools_are_not_rebuilt_each_turn(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    monkeypatch.setenv("MY_AGENT_HOME", str(home))
-    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(home), memory_path="memory.jsonl",
-                                    execution_mode="local_unmanaged"), tmp_path / "workspace")
-    if not agent.config.business_spaces_enabled:
-        pytest.skip("business spaces are disabled in this configuration")
-    registered = dict(agent.tools.tools)
-    assert "business_space" in registered
-    built = []
-    original = business_api._business_domain_model_spec
-    monkeypatch.setattr(business_api, "_business_domain_model_spec",
-                        lambda name, specs: (built.append(name), original(name, specs))[1])
-    generation = getattr(agent.tools, "_tool_registry_generation", None)
-    for _ in range(3):
-        business_api.register_business_tools(agent)
-    assert built == []
-    assert getattr(agent.tools, "_tool_registry_generation", None) == generation
-    assert all(agent.tools.tools[name] is registered[name] for name in registered)
-    # 已登记工具的就绪动作变化时仍按原登记循环替换。
-    stale = agent.tools.tools["business_space"]
-    monkeypatch.setattr(stale, "_ready_action_names", ("sessions.space.get",))
-    business_api.register_business_tools(agent)
-    assert built == ["business_space"]
-    assert agent.tools.tools["business_space"] is not stale
 
 
 def _counted_projection_transactions(index, monkeypatch):

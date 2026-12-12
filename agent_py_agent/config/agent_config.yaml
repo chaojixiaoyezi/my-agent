@@ -131,8 +131,6 @@ my_agent_owner_id: "main"
 # - home_context_enabled: 每轮 prompt 允许读取轻量 home 上下文，例如 memory.md 和匹配 lesson。
 # - run_task_workspace_enabled: 保存宿主运行记录到用户 runs/日期/不透明ID；普通聊天不建运行，记录不改变工具 cwd。
 home_context_enabled: true
-# 业务空间默认可用；显式关闭仍拒绝业务操作，开启不授予空间或插件权限。新业务请求采用热更新后的值。
-business_spaces_enabled: true
 # OpenAI 兼容网关与诊断模型调用入口；默认关闭，不增加路由或模型用量，只允许用户显式启用。
 openai_compat_gateway_enabled: false
 # 是否将模型终态调用记录保存到本人 runtime.db；默认关闭，不改变现有运行记录。
@@ -405,12 +403,6 @@ enable_subagents: true
 # 对照 会话运行时 AgentControl：容量属于 root session，不由 owner 历史账本全局占用。
 # 默认允许按 8 个独立职责一次铺开；终态 child 释放槽位，历史累计数量可以超过 8。
 max_subagents: 8
-# 每个本机主身份或管理员未退役的后台代理上限。0 表示不限制，调低不会终止已有任务。
-max_background_agents: 8
-# 每个普通 owner 未退役的后台代理上限。0 表示不限制，由部署管理员调整。
-max_background_agents_per_user: 2
-# 空闲满多少小时后自动退役无未决义务的后台代理，保留正式记忆与已交付产物。0 表示关闭，保存后热生效。
-background_agent_idle_retire_hours: 48
 # 可选的更严格当前任务上限；0 表示不在 max_subagents 之外再收紧。
 task_max_subagents: 0
 

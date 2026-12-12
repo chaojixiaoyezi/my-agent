@@ -257,16 +257,6 @@ class _HomeProviderConfigFields:
     # 仅向模型说明推荐的业务文件整理格式，不决定运行归档或文件权限。
     workspace_task_path_template: str = field(default="tasks/{date}/{task_slug}", metadata={"deployment": True})
     home_context_enabled: bool = field(default=True, metadata={"effect": 'immediate', "live": True})
-    # 业务空间默认可用；显式关闭仍拒绝业务操作，开启不授予空间或插件权限。
-    business_spaces_enabled: bool = field(
-        default=True,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
     # 运行时快照投影默认开启；关闭恢复旧粗粒度文本，消费方须按单次请求冻结值。
     prompt_runtime_snapshots_enabled: bool = field(
         default=True,
@@ -1132,8 +1122,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             raise ValueError("tui_default_verbose_level 必须是 off/on/full/stream")
         if not isinstance(self.local_cost_persistence, str) or self.local_cost_persistence not in {"daily", "memory"}:
             raise ValueError("local_cost_persistence 必须是 daily 或 memory；请修改配置后重新加载")
-        if type(self.max_background_agents) is not int or self.max_background_agents < 0:
-            raise ValueError("max_background_agents 必须是非负整数（0 表示不限制）")
         self.host_exclusive_path_roots = tuple(str(path) for path in configured_host_source_paths(self))
         values = self.allowed_private_hosts
         self.allowed_private_hosts = (
@@ -1525,37 +1513,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "yaml_only_bounds": True,
             "catalog_range": True,
             "normalize_group": ('subagent_basic', 1),
-        },
-    )
-    # 本机主身份和管理员各自的非退役后台代理配额；0 表示不限制。
-    max_background_agents: int = field(
-        default=8,
-        metadata={
-            "deployment": True,
-            "security_boundary": True,
-            "bounds": (0, None),
-            "yaml_only_bounds": True,
-            "catalog_range": True,
-        },
-    )
-    # 普通 owner 各自的配额，由部署配置统一维护。
-    max_background_agents_per_user: int = field(
-        default=2,
-        metadata={
-            "bounds": (0, None),
-            "deployment": True,
-            "security_boundary": True,
-        },
-    )
-    # 到期后仅退役无未决义务的空闲后台代理；0 关闭自动退役。
-    background_agent_idle_retire_hours: int = field(
-        default=48,
-        metadata={
-            "bounds": (0, None),
-            "effect": 'immediate',
-            "live_policy": 'runtime',
-            "tunable_description": '无未决义务的后台代理的空闲自动退役时限（小时，0 关闭）',
-            "tunable_validate": _int_within(0, None, message="必须是 0 或正整数小时（0 表示关闭自动退役）"),
         },
     )
     subagent_workspace: str = field(default="", metadata={"deployment": True})
@@ -3044,6 +3001,10 @@ def load_config(config_path: str | Path) -> AgentConfig:
         from .memory import normalize_memory_settings
 
         raw["force_compact_trigger_percent"] = normalize_memory_settings(raw)[0].force_compact_trigger_percent
+    # 切代只忽略旧文件中的字段，保留原配置字节供回滚。
+    for key in ("business_spaces_enabled", "max_background_agents",
+                "max_background_agents_per_user", "background_agent_idle_retire_hours"):
+        raw.pop(key, None)
     # 先做类型验证和默认值归一（在过滤未知 key 之前）
     normalized, config_warnings = normalize_agent_config(raw)
     # 新 owner 网络默认模板只由管理员接口写入宿主文档；YAML 只登记随包默认（JSON 写法，小写 true/false），写其它值不生效，

@@ -493,49 +493,6 @@ def _sse_active(g):
     return ((body.get("health") or {}).get("http") or {}).get("sse_active")
 
 
-def test_sample4_high_numbered_healthy_stream_survives_and_leaving_client_is_reclaimed(sample_gateway):
-    import http.client
-
-    g = sample_gateway
-    headers = g.gateway.headers(channel="feishu", user="s06-stream")
-    connection = http.client.HTTPConnection("127.0.0.1", int(g.base.rsplit(":", 1)[1]), timeout=_WAIT)
-    connection.request("POST", "/client/business/stream",
-                       json.dumps({"filter": {}, "request_id": "s06-stream-1"}).encode(),
-                       {"Content-Type": "application/json", **headers})
-    # 流式响应会把连接移交给 response（connection.sock 随后置空），先留住 socket。
-    sock = connection.sock
-    peer_port = sock.getsockname()[1]
-    response = connection.getresponse()
-    try:
-        assert response.status == 200, (response.status, response.read()[:300])
-        first = response.fp.readline()
-        fds = _gateway_fds_for_peer(g.gateway.proc.pid, peer_port)
-        # 健康流必须撑过至少一次空闲心跳：服务端在 ≥1024 的 FD 上经历多轮等待后仍能写出下一帧。
-        sock.settimeout(_HEARTBEAT_WAIT)
-        started = time.monotonic()
-        try:
-            alive = response.fp.readline() != b""
-        except TimeoutError:
-            alive = False
-        heartbeat_seconds = round(time.monotonic() - started, 2)
-        active_during = _sse_active(g)
-    finally:
-        response.close()
-        sock.close()
-        connection.close()
-    deadline, active_after = time.monotonic() + 60, None
-    while time.monotonic() < deadline:
-        active_after = _sse_active(g)
-        if active_after == 0:
-            break
-        time.sleep(0.5)
-    observation = _baseline("4-high-fd-stream", {
-        "first_frame_bytes": len(first), "gateway_fds_for_stream": fds, "next_frame_after_seconds": heartbeat_seconds,
-        "alive_after_wait": alive,
-        "sse_active_during": active_during, "sse_active_after_close": active_after})
-    assert first and fds and min(fds) >= 1024, observation
-    assert alive and active_during == 1, observation
-    assert active_after == 0, observation
 
 
 def test_corrected_b5_probe_splits_occupancy_by_lease_state(tmp_path, monkeypatch):

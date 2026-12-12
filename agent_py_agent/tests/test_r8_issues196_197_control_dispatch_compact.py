@@ -97,7 +97,7 @@ def _make_gateway_server(
             model_context_window_tokens=model_context_window_tokens,
             max_tokens=max_tokens,
             gateway_per_user_owner_scoping=False,
-            business_spaces_enabled=business_spaces_enabled,
+
             my_agent_home=str(home_root),
         ),
         tmp_path / "workspace",
@@ -226,116 +226,8 @@ def _bind_thread_and_messages(agent: SimpleAgent, *, conversation_id: str = "con
 # ---------------------------------------------------------------------------
 
 
-def test_issue197_space_and_team_idle_and_active_post_control(tmp_path, monkeypatch) -> None:
-    with _running_gateway(tmp_path, monkeypatch, business_spaces_enabled=True) as (addr, agent, paths):
-        # 1. Idle /space list & bare /space via POST /control
-        status, _, body = _post_control(addr, "/space list", message_id="msg-space-list-1")
-        assert status == 200, body
-        assert body["ok"] is True
-        assert body["control_state"] == "completed"
-        assert IDLE_STOP_TEXT not in body["message"]
-
-        status, _, body = _post_control(addr, "/space", message_id="msg-space-bare-1")
-        assert status == 200, body
-        assert body["ok"] is True
-        assert IDLE_STOP_TEXT not in body["message"]
-
-        # 2. Create, get, use, and clear space via POST /control
-        status, _, created = _post_control(addr, "/space create 测试空间", message_id="msg-space-create-1")
-        assert status == 200 and created["ok"] is True, created
-        space_id = created["details"]["business"]["data"]["space_id"]
-        assert "测试空间" in created["message"]
-
-        status, _, fetched = _post_control(addr, f"/space get {space_id}", message_id="msg-space-get-1")
-        assert status == 200 and fetched["ok"] is True, fetched
-        assert space_id in fetched["message"]
-
-        status, _, used = _post_control(addr, f"/space use {space_id}", message_id="msg-space-use-1")
-        assert status == 200 and used["ok"] is True, used
-        assert space_id in used["message"]
-
-        status, _, cleared = _post_control(addr, "/space clear", message_id="msg-space-clear-1")
-        assert status == 200 and cleared["ok"] is True, cleared
-        assert "默认" in cleared["message"]
-
-        # 3. /team list on a bound conversation thread (with a real background agent)
-        bg_status, _, bg_created = _http_json(
-            addr,
-            "POST",
-            "/client/business",
-            {
-                "action": "background_agents.create",
-                "params": {"space_id": space_id, "name": "后台巡检员"},
-                "request_id": "req-bg-create-1-r8",
-                "idempotency_key": "idem-bg-create-1-r8",
-            },
-            extra_headers={"X-Conversation-Id": "conv-r8"},
-        )
-        assert bg_status == 200 and bg_created.get("error") is None, bg_created
-        bg_id = bg_created["data"]["agent"]["agent_id"]
-
-        status, _, team_list = _post_control(addr, "/team list", message_id="msg-team-list-1")
-        assert status == 200 and team_list["ok"] is True, team_list
-        assert "后台巡检员" in team_list["message"]
-        assert IDLE_STOP_TEXT not in team_list["message"]
-
-        status, _, team_get = _post_control(addr, f"/team get {bg_id}", message_id="msg-team-get-1")
-        assert status == 200 and team_get["ok"] is True, team_get
-        assert bg_id in team_get["message"]
-
-        # 4. /team list on an unbound conversation never falls through to /stop
-        status, _, unbound_team = _post_control(
-            addr,
-            "/team list",
-            message_id="msg-team-unbound-1",
-            conversation_id="conv-unbound",
-        )
-        assert status == 200
-        assert unbound_team["ok"] is False
-        assert unbound_team["error_code"] == "ACTOR_REQUIRED"
-        assert IDLE_STOP_TEXT not in unbound_team["message"]
-
-        # 5. Active turn: /space list & /team list must NOT fall through to UNKNOWN_CONVERSATION_CONTROL
-        write_json_file_atomic(
-            paths.processing / "req-active-r8.json",
-            {
-                "id": "req-active-r8",
-                "request_id": "req-active-r8",
-                "kind": "ask",
-                "goal": "active task",
-                "status": "processing",
-                "user_id": "admin",
-                "metadata": {"user_id": "admin", "channel": "chat"},
-                "conversation": {
-                    "channel": "chat",
-                    "channel_conversation_id": "conv-r8",
-                    "channel_user_id": "admin",
-                    "canonical_user_id": "admin",
-                },
-            },
-        )
-        status, _, active_space = _post_control(addr, "/space list", message_id="msg-space-active-1")
-        assert status == 200 and active_space["ok"] is True, active_space
-        assert active_space.get("error_code", "") != "UNKNOWN_CONVERSATION_CONTROL"
-
-        status, _, active_team = _post_control(addr, "/team list", message_id="msg-team-active-1")
-        assert status == 200 and active_team["ok"] is True, active_team
-        assert active_team.get("error_code", "") != "UNKNOWN_CONVERSATION_CONTROL"
-
-        # 6. Unsupported subcommands return structured UNSUPPORTED_BUSINESS_COMMAND, never /stop
-        status, _, bad_space = _post_control(addr, "/space unsupported-op", message_id="msg-space-bad-1")
-        assert status == 200 and bad_space["ok"] is False
-        assert bad_space["error_code"] == "UNSUPPORTED_BUSINESS_COMMAND"
-        assert IDLE_STOP_TEXT not in bad_space["message"]
 
 
-def test_issue197_space_when_disabled_returns_host_not_ready_not_stop(tmp_path, monkeypatch) -> None:
-    with _running_gateway(tmp_path, monkeypatch, business_spaces_enabled=False) as (addr, _agent, _paths):
-        status, _, body = _post_control(addr, "/space list", message_id="msg-space-disabled-1")
-        assert status == 200
-        assert body["ok"] is False
-        assert body["error_code"] == "HOST_NOT_READY"
-        assert IDLE_STOP_TEXT not in body["message"]
 
 
 # ---------------------------------------------------------------------------

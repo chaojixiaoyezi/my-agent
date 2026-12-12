@@ -160,7 +160,7 @@ CLI_V1_PATHS = {('status',): ('status',),
  ('admin-identities', 'remove'): ('admin', 'identities', 'remove')}
 
 
-# space/team 只在规范树注册。其余根沿同一旧入口映射，两个注册表仍各自独立。
+# 两个参数注册表沿同一旧入口映射，各自保持独立。
 CLI_ROOT_PATHS = {
     'space': ('space',),
     'team': ('team',),

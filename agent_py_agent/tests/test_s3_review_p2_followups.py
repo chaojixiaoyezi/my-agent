@@ -19,9 +19,6 @@ import pytest
 
 from agent_py_agent.agent.conversation import store_wake_publication
 from agent_py_agent.agent.conversation.business_access import BusinessError
-from agent_py_agent.agent.conversation.business_execution_observation import (
-    execution_lifecycle,
-)
 from agent_py_agent.agent.conversation.store_layout import ConversationStorage
 from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
@@ -160,11 +157,6 @@ def test_pooled_connection_with_a_statement_error_is_not_reused(tmp_path):
 
 
 # D-P2-7
-def test_unparsable_ended_at_is_reported_as_not_found(archived):  # noqa: F811
-    execution = {**_execution("gone"), "ended_at": "not-a-time"}
-    with pytest.raises(BusinessError) as raised:
-        execution_lifecycle(_lifecycle_service(archived), execution)
-    assert raised.value.code == "OBSERVATION_NOT_FOUND"
 
 
 # D-P2-8

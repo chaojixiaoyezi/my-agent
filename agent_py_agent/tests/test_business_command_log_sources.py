@@ -2,10 +2,10 @@
 import json
 
 import pytest
+from agent_py_agent.cli.space_commands import BusinessClient
 
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.tool_operation_coordinator import _result_payload
-from agent_py_agent.cli.space_commands import BusinessClient
 from agent_py_agent.tests.test_mega_business_api_actions import (
     background_http as background_http,
 )
@@ -40,35 +40,6 @@ def command_source(native, *, display=None, stored_input=None):
     return BusinessClient(transport), operation['operation_id'], ref
 
 
-def test_detail_reference_reads_bounded_redacted_command_streams(background_http):
-    client, operation_id, ref = command_source(background_http)
-    detail = client.call('tool_calls.get', {'operation_id': operation_id})
-    assert detail['ok'] and detail['data']['result_ref'] == ref
-    assert detail['data']['redacted_input']['working_dir'] == './work'
-    params = {'source_ref': ref, 'max_bytes': 64}
-    streams = {'host': '', 'stdout': '', 'stderr': ''}
-    seen = set()
-    for _ in range(30):
-        reply = client.call('logs.read', params)
-        assert reply['ok'], reply
-        data = reply['data']
-        assert sum(chunk['byte_count'] for chunk in data['chunks']) <= 64
-        for chunk in data['chunks']:
-            streams[chunk['stream']] += chunk['text']
-        cursor = data['next_cursor']
-        if cursor is None:
-            break
-        assert cursor not in seen
-        seen.add(cursor)
-        params['cursor'] = cursor
-    assert data['coverage'] == 'complete' and data['gap'] is None
-    assert streams['stdout'] == '标准输出\n' * 20
-    assert 'warning' in streams['stderr'] and 'synthetic-secret-value' not in streams['stderr']
-    assert json.loads(streams['host'])['return_code'] == 7
-    status, _, _ = native_request(background_http, 'POST', '/client/business',
-        {'action': 'logs.read', 'request_id': 'other-owner', 'params': {'source_ref': ref}},
-        user='business-bob')
-    assert status != 200
 
 
 @pytest.mark.parametrize(('display', 'coverage', 'reason'), [

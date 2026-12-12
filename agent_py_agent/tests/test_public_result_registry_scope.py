@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from agent_py_agent.tests.test_unassigned_session_registered_artifacts import prepared
 
 from agent_py_agent.agent.agent_core._finalization_service import (
     _delivery_artifact_from_registry_ref,
@@ -12,11 +13,10 @@ from agent_py_agent.agent.artifacts.registry import (
     register_artifact,
     registry_path,
 )
-from agent_py_agent.agent.conversation.business_observability import public_result_refs
 from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
 from agent_py_agent.agent.conversation.runtime import delivery_result_artifacts
+from agent_py_agent.agent.conversation.session_task_report import public_result_refs
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
-from agent_py_agent.tests.test_unassigned_session_registered_artifacts import prepared
 
 
 def delivered(tmp_path, *, root_alias=False, legacy=False):
@@ -163,83 +163,12 @@ def test_bad_diagnostics_stop_parsing_at_budget(tmp_path, monkeypatch):
     assert report.errors[-1]['error_code'] == 'ARTIFACT_REGISTRY_DIAGNOSTIC_BUDGET_EXCEEDED'
 
 
-def test_request_row_budget_is_shared_and_not_reset_by_cache_eviction(tmp_path):
-    from agent_py_agent.agent.conversation import business_observability as observation
-
-    first, second = delivered(tmp_path/'first', legacy=True), delivered(tmp_path/'second', legacy=True)
-    with observation.observation_request():
-        observation._observation_request_data.get().registry_budget.remaining_rows = 2
-        assert public_result_refs(first[1], store=first[0].store, owner_root=first[0].source.home)[1]['state'] == 'complete'
-        for number in range(1100):
-            observation._observation_cached(('evict-row', number), lambda: None)
-        refs, coverage = public_result_refs(second[1], store=second[0].store, owner_root=second[0].source.home)
-        assert refs == [second[2].artifact_id] and coverage['state'] == 'partial'
-        assert coverage['diagnostics'][0]['error_code'] == 'ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED'
 
 
-def test_request_diagnostics_budget_stays_shared_after_first_bad_registry(tmp_path):
-    from agent_py_agent.agent.conversation import business_observability as observation
-
-    first, second = delivered(tmp_path/'diag-first', legacy=True), delivered(tmp_path/'diag-second', legacy=True)
-    with registry_path(first[4]).open('ab') as stream:
-        stream.write(b'{\n')
-    with observation.observation_request():
-        budget = observation._observation_request_data.get().registry_budget
-        budget.remaining_diagnostics = 1
-        first_refs, first_coverage = public_result_refs(first[1], store=first[0].store, owner_root=first[0].source.home)
-        assert first_refs == [first[2].artifact_id] and first_coverage['state'] == 'partial'
-        assert budget.remaining_diagnostics == 0
-        _, second_coverage = public_result_refs(second[1], store=second[0].store, owner_root=second[0].source.home)
-        assert second_coverage['diagnostics'][0]['error_code'] == 'ARTIFACT_REGISTRY_DIAGNOSTIC_BUDGET_EXCEEDED'
 
 
-@pytest.mark.parametrize('sample,reason', [
-    ('four_mib', 'ARTIFACT_REGISTRY_READ_BUDGET_EXCEEDED'),
-    ('bad_rows', 'ARTIFACT_REGISTRY_DIAGNOSTIC_BUDGET_EXCEEDED'),
-    ('many_rows', 'ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED'),
-])
-def test_registered_reader_reports_bounded_unknown_not_absence(tmp_path, monkeypatch, sample, reason):
-    from agent_py_agent.agent.conversation import registered_artifact_observation as reader
-    from agent_py_agent.agent.conversation.business_observability import ObservationSourceError
-    w = prepared(tmp_path)
-    path = registry_path(w.child_root)
-    path.write_bytes(b'x' * (4 * 1024 * 1024) if sample == 'four_mib' else b'{\n' * (4096 if sample == 'bad_rows' else 8193))
-    read = reader.os.read
-    observed = []
-    def counted(fd, size):
-        raw = read(fd, size)
-        if reader.os.fstat(fd).st_ino == path.stat().st_ino:
-            observed.append(len(raw))
-        return raw
-    monkeypatch.setattr(reader.os, 'read', counted)
-    with pytest.raises(ObservationSourceError) as failure:
-        reader.registered_artifact(w.source, w.record.artifact_id, w.record.sha256, authority=w.authority)
-    assert failure.value.details['reason'] == reason
-    assert failure.value.details['coverage'] == 'partial'
-    assert sum(observed) == (0 if sample == 'four_mib' else path.stat().st_size)
 
 
-def test_registered_reader_preserves_large_legal_log_and_original_hash(tmp_path, monkeypatch):
-    import hashlib
-
-    from agent_py_agent.agent.conversation import registered_artifact_observation as reader
-    w = prepared(tmp_path)
-    path = registry_path(w.child_root)
-    raw = path.read_bytes() * 1500
-    assert 262144 < len(raw) < 2 * 1024 * 1024
-    path.write_bytes(raw)
-    original = reader.os.read
-    observed = []
-    def counted(fd, size):
-        value = original(fd, size)
-        if reader.os.fstat(fd).st_ino == path.stat().st_ino:
-            observed.append(len(value))
-        return value
-    monkeypatch.setattr(reader.os, 'read', counted)
-    facts, record, content = reader.registered_artifact(w.source, w.record.artifact_id, w.record.sha256, authority=w.authority)
-    assert len(content) == 27 and hashlib.sha256(content).hexdigest() == record.sha256
-    assert facts.task_id == w.task.task_id
-    assert sum(observed) >= len(raw) and sum(observed) <= len(raw) + len(content)
 
 
 def test_explicit_orphan_child_never_falls_back_to_parent_registry(tmp_path):

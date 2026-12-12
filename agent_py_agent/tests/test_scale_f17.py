@@ -92,112 +92,10 @@ def test_investigation_reads_one_usage_window(usage_case, monkeypatch):
     assert result['totals']['input_tokens'] == 213 and 'duplicate_tasks' in result['unknown']
 
 
-# LLM: 注册探测与两个真实费用请求共用原reader，计量包装只转发，不制造返回数据。
-# 函数用途: 防止dashboard的Agent/space循环和模型次数聚合重复读取usage窗口。
-def test_dashboard_reads_each_usage_ledger_once_per_request(usage_case, monkeypatch):
-    from collections import Counter
-
-    from agent_py_agent.agent.gateway_parts import business_api_v13_readers as readers
-
-    case = usage_case
-    store = case.host.conversation_store
-    original_events = store.model_usage.events_window_report
-    original_snapshot = readers._OwnerReaders.resource_snapshot
-    counts, snapshots = Counter(), []
-
-    # LLM: 精确计量原账本读口，不改变事件或错误。
-    # 函数用途: 记录每个thread的事件读取次数。
-    def events(thread_id, **window):
-        counts[thread_id] += 1
-        return original_events(thread_id, **window)
-
-    # LLM: 只观察原快照调用，不替换计数来源。
-    # 函数用途: 记录真实资源快照次数。
-    def snapshot(self):
-        snapshots.append(self.owner)
-        return original_snapshot(self)
-
-    monkeypatch.setattr(store.model_usage, 'events_window_report', events)
-    monkeypatch.setattr(readers._OwnerReaders, 'resource_snapshot', snapshot)
-    registered = readers.default_observation_readers(case.home, case.owner, store, case.services.observation.runtime)
-    assert 'usage.batch' in registered
-    assert counts == {} and snapshots == []
-    for _index in range(2):
-        counts.clear()
-        snapshots.clear()
-        with _assert_usage_request_releases_fds(case):
-            result = baseline._data(case, 'costs.dashboard', {'space_id': case.space})
-        assert result['totals']['actual']['input_tokens'] == 200
-        assert [row['actual']['input_tokens'] for row in result['by_agent']] == [123, 77]
-        assert result['by_model'] == [{'model': 'model-a', 'attempt_count': 4}]
-        assert result['totals']['actual']['cost'] is None
-        assert set(counts) == {'agent-a', 'agent-b', 'agent-other'}
-        assert all(count == 1 for count in counts.values())
-        assert len(snapshots) == 1
 
 
-# LLM: 坏usage用真实坏行表示；降级资源行不能再次扫描，下一请求又必须重读而非跨请求缓存。
-# 函数用途: 验证资源快照的失败复用边界和未知用量语义。
-def test_usage_failure_reuses_only_current_request_resource_snapshot(usage_case, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import business_api_v13_readers as readers
-
-    case = usage_case
-    path = case.host.conversation_store.model_usage._path('agent-a')
-    with path.open('a', encoding='utf-8') as stream:
-        stream.write('{broken\n')
-    original = readers._OwnerReaders.resource_snapshot
-    seen = []
-
-    # LLM: 计量原快照，不伪造成功资源。
-    # 函数用途: 记录当前请求的原快照读取。
-    def snapshot(self):
-        seen.append(self.owner)
-        return original(self)
-
-    monkeypatch.setattr(readers._OwnerReaders, 'resource_snapshot', snapshot)
-    for expected in (1, 2):
-        status, body = baseline._request(case, 'usage.get')
-        assert status == 200, body
-        assert body['data']['actual']['input_tokens'] is None
-        assert body['data']['actual']['cost'] is None
-        assert body['data']['unknown'] == ['usage_source_unavailable']
-        assert len(seen) == expected
 
 
-# LLM: 使用真实BusinessActor活授权，不将同一次或上一次读取数据当成访问许可。
-# 函数用途: 验证内部分组逐成员拒绝以及返回前撤权末核。
-def test_grouped_usage_keeps_member_and_final_live_authorization(usage_case):
-    import pytest
-
-    from agent_py_agent.agent.conversation.business_access import BusinessActor, BusinessError
-
-    case = usage_case
-    service = case.services.observation
-    params = {'filter': {'since': baseline._at(case, -86400), 'until': baseline._at(case, 0),
-        'space_id': case.space}}
-    selectors = [{'task_id': case.task_ids['agent-a']}]
-    state = {'allowed': True, 'checks': 0, 'revoke_at_final': False}
-
-    # LLM: 只在准确成员事实到达时裁决，入口级owner授权不能替代该裁决。
-    # 函数用途: 在第二次请求或本次末核撤销真实成员可见性。
-    def authorize(_action, facts):
-        if facts.get('thread_id') == 'agent-a':
-            state['checks'] += 1
-            return state['allowed'] and not (state['revoke_at_final'] and state['checks'] > 2)
-        return True
-
-    actor = BusinessActor(case.owner, 'grouped-reader', service, authorize)
-    values, events = service.usage_groups(params, selectors, actor=actor)
-    assert values[0]['actual']['input_tokens'] == 123 and events is None
-    state.update(allowed=False, checks=0)
-    with pytest.raises(BusinessError) as denied:
-        service.usage_groups(params, selectors, actor=actor)
-    assert denied.value.code == 'HOST_NOT_READY'
-    state.update(allowed=True, checks=0, revoke_at_final=True)
-    with pytest.raises(BusinessError) as revoked:
-        service.usage_groups(params, selectors, actor=actor)
-    assert revoked.value.code == 'HOST_NOT_READY'
-    assert state['checks'] > 2
 
 
 # LLM: 多个事件引用相同task/thread，原列表和点读包装只计量真实I/O入口，不替换事实。
@@ -269,118 +167,16 @@ def test_missing_grouped_source_does_not_claim_costs_ready(usage_case):
     assert body['data']['actual']['input_tokens'] == 200
 
 
-# LLM: 使用原线程原子创建及准确业务身份，不替换目录、账本或授权结果。
-# 函数用途: 创建没有窗口内事件的合法Agent，可选保留窗口外原生事件。
-def _idle_agent(case, *, owner=None, old_event=False):
-    from agent_py_agent.agent.conversation.background_team_lifecycle import BACKGROUND_IDENTITY_KEY
-    from agent_py_agent.agent.conversation.models import ConversationThread
-    from agent_py_agent.agent.conversation.store_threads import create_thread_atomic
-
-    store = case.host.conversation_store
-    identifier = 'idle-agent'
-    identity = {'agent_id': identifier, 'managed_by_thread_id': 'controller', 'space_id': case.space,
-        'project_ref': None, 'identity_state': 'available', 'after_task': 'reuse', 'identity_revision': 1}
-    create_thread_atomic(store.threads, ConversationThread(thread_id=identifier, owner_id=owner or case.owner,
-        canonical_user_id=owner or case.owner, title=identifier,
-        metadata={BACKGROUND_IDENTITY_KEY: identity}, model_profile_id='echo-profile'))
-    if old_event:
-        task = store.session_tasks.create(SessionTaskDraft('controller', identifier, '窗口外用量', dedupe_key=identifier),
-            business_context_intent=BusinessContextIntent(case.owner, case.space, None, None),
-            business_context_factory=lambda tid: BusinessExecutionContext(
-                case.owner, case.space, None, tid, 1, None, (), (), 'business-context.v1'))
-        baseline._append_usage(case, identifier, task.task_id, 'idle-old-event', 300, -100000)
-    return identifier
 
 
-# LLM: 新Agent没有任务或事件；合法空组不能使已有活跃组和原模型次数不可读。
-# 函数用途: 验证空闲Agent保留null计量且不破坏成本仪表盘。
-def test_dashboard_keeps_active_usage_with_idle_agent(usage_case):
-    case = usage_case
-    identifier = _idle_agent(case)
-    data = baseline._data(case, 'costs.dashboard', {'space_id': case.space})
-    assert data['totals']['actual']['input_tokens'] == 200
-    assert data['by_model'] == [{'model': 'model-a', 'attempt_count': 4}]
-    idle = next(row for row in data['by_agent'] if row['agent_id'] == identifier)
-    assert idle['actual']['input_tokens'] is None and idle['actual']['cost'] is None
-    assert idle['estimated']['input_tokens'] is None and idle['actual']['coverage'] == 'partial'
-    assert data['coverage'] == 'partial'
 
 
-# LLM: 空间通过真实业务写入口创建，不能用请求中的space_id自证归属。
-# 函数用途: 验证合法空空间不会拖垮其它空间的已知用量。
-def test_dashboard_keeps_active_usage_with_empty_space(usage_case):
-    case = usage_case
-    status, created = baseline._request(case, 'spaces.create', {'name': '没有用量的空间'}, write=True)
-    assert status == 200, created
-    data = baseline._data(case, 'costs.dashboard')
-    assert data['totals']['actual']['input_tokens'] == 1100
-    empty = next(row for row in data['by_space'] if row['space_id'] == created['data']['space_id'])
-    assert empty['actual']['input_tokens'] is None and empty['actual']['cost'] is None
-    assert empty['estimated']['input_tokens'] is None and data['coverage'] == 'partial'
 
 
-# LLM: 原账本真实存在但事件不在窗口内；不得把旧事件混入或制造零token。
-# 函数用途: 验证只有窗口外事件的Agent作为合法空组返回。
-def test_dashboard_keeps_unknown_for_agent_events_outside_window(usage_case):
-    case = usage_case
-    identifier = _idle_agent(case, old_event=True)
-    baseline._settle_usage(case.host.conversation_store)
-    data = baseline._data(case, 'costs.dashboard', {'space_id': case.space})
-    assert data['totals']['actual']['input_tokens'] == 200
-    idle = next(row for row in data['by_agent'] if row['agent_id'] == identifier)
-    assert idle['actual']['input_tokens'] is None and idle['actual']['cost'] is None
-    assert idle['actual']['coverage'] == data['coverage'] == 'partial'
-    assert data['by_model'] == [{'model': 'model-a', 'attempt_count': 4}]
 
 
-# LLM: 同一空组先成功再撤权，并在独立请求中拒绝；规范事实不是授权缓存。
-# 函数用途: 验证空组逐次活授权与返回前末核。
-def test_empty_usage_group_keeps_final_live_authorization(usage_case):
-    import pytest
-
-    from agent_py_agent.agent.conversation.business_access import BusinessActor, BusinessError
-
-    case = usage_case
-    identifier = _idle_agent(case)
-    service = case.services.observation
-    state = {'checks': 0, 'revoke': False}
-
-    # LLM: 只有规范thread事实抵达时计数，不拿入口filter许可替代成员许可。
-    # 函数用途: 在本次返回前撤销准确空Agent范围。
-    def authorize(_action, facts):
-        if facts.get('thread_id') == identifier:
-            state['checks'] += 1
-            return not state['revoke'] or state['checks'] < 2
-        return True
-
-    actor = BusinessActor(case.owner, 'empty-group-reader', service, authorize)
-    params = {'filter': {'since': baseline._at(case, -86400), 'until': baseline._at(case, 0),
-        'space_id': case.space}}
-    selectors = [{'agent_id': identifier}]
-    values, _events = service.usage_groups(params, selectors, actor=actor)
-    assert values[0]['actual']['input_tokens'] is None and state['checks'] == 2
-    state.update(checks=0, revoke=True)
-    with pytest.raises(BusinessError) as denied:
-        service.usage_groups(params, selectors, actor=actor)
-    assert denied.value.code == 'HOST_NOT_READY' and state['checks'] == 2
 
 
-# LLM: 缺失或跨owner的规范身份不得借filter成为合法空组，也不能被投影为零费用。
-# 函数用途: 为新增空组范围证明保留失败关闭反例。
-def test_empty_usage_group_rejects_unwitnessed_and_foreign_scopes(usage_case):
-    import pytest
-
-    from agent_py_agent.agent.conversation.business_access import BusinessActor, BusinessError
-
-    case = usage_case
-    foreign = _idle_agent(case, owner='local/another')
-    service = case.services.observation
-    actor = BusinessActor(case.owner, 'empty-group-negative', service, lambda _action, _facts: True)
-    params = {'filter': {'since': baseline._at(case, -86400), 'until': baseline._at(case, 0)}}
-    for selector in ({'agent_id': 'missing-agent'}, {'agent_id': foreign}, {'space_id': 'missing-space'}):
-        with pytest.raises(BusinessError) as denied:
-            service.usage_groups(params, [selector], actor=actor)
-        assert denied.value.code == 'HOST_NOT_READY'
 
 
 def test_batch_rechecks_source_revision_after_last_single_pass(usage_case, monkeypatch):

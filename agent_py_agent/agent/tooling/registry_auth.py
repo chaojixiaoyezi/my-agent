@@ -2,7 +2,7 @@
 # 模块用途: 判定工具硬授权并保留精确动作上界，防止跨代、预设合并或能力申请时扩大权限。
 from __future__ import annotations
 
-from .versioned_input_decoder import business_domain_actions, retired_tool_aliases
+from .versioned_input_decoder import RETIRED_BUSINESS_TOOLS
 
 CATALOG_ONLY_TOOL_GRANT = "tool_search:catalog"
 
@@ -26,11 +26,10 @@ def normalize_tool_grants(tools: list[str]) -> list[str]:
     cleaned = [
         str(item).strip()
         for item in tools
-        if item is not None and str(item).strip()
+        if item is not None and str(item).strip() and str(item).strip().partition(":")[0] not in RETIRED_BUSINESS_TOOLS
     ]
     if not cleaned:
         return []
-    aliases = retired_tool_aliases()
     has_explicit_tool_search = "tool_search" in cleaned
     bare_present: set[str] = set()
     for raw in cleaned:
@@ -38,8 +37,6 @@ def normalize_tool_grants(tools: list[str]) -> list[str]:
             bare_present.add("tool_search")
         elif ":" in raw:
             continue
-        elif raw in aliases:
-            bare_present.add(aliases[raw][0])
         else:
             bare_present.add(raw)
 
@@ -81,11 +78,6 @@ def normalize_tool_grants(tools: list[str]) -> list[str]:
             parsed = _parse_action_ceiling_token(raw)
             if parsed is not None:
                 _emit_or_queue_token(parsed[0], parsed[1])
-            continue
-        if raw in aliases:
-            target, action = aliases[raw]
-            _emit_bare(target)
-            _emit_or_queue_token(target, action)
             continue
         _emit_bare(raw)
     return result
@@ -170,7 +162,6 @@ def snapshot_tool_grants(snapshot) -> list[str]:
     available = sorted(snapshot.available_tool_names)
     raw_allowed = getattr(snapshot, "allowed_tools", None)
     snapshot_ceilings = action_ceilings(list(raw_allowed)) if raw_allowed is not None else {}
-    domain_actions = business_domain_actions()
     tokens: list[str] = []
     for name in available:
         runtime = snapshot.runtime(name)
@@ -184,8 +175,6 @@ def snapshot_tool_grants(snapshot) -> list[str]:
         full_actions: frozenset[str] | None = None
         if name == "tool_search":
             full_actions = frozenset({"search", "catalog"})
-        elif name in domain_actions:
-            full_actions = frozenset(domain_actions[name])
         elif runtime is not None:
             handler_spec = getattr(getattr(runtime, "handler", None), "model_spec", None)
             handler_schema = getattr(handler_spec, "input_schema", None)

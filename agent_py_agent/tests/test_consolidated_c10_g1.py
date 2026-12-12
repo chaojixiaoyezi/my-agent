@@ -40,7 +40,6 @@ from agent_py_agent.agent.conversation import (
     store_wake_publication as publication,
 )
 from agent_py_agent.agent.conversation.auxiliary_model_call import generate_auxiliary_model_response
-from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
 from agent_py_agent.agent.conversation.business_contracts import BackgroundAgentIdentity
 from agent_py_agent.agent.conversation.compact_message_source import CompactMessageSource
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
@@ -48,13 +47,11 @@ from agent_py_agent.agent.conversation.compact_provider_surface import (
     ConversationCompactProviderSurface,
 )
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
-from agent_py_agent.agent.conversation.session_messaging import queue_owned_background_message
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.prompting_parts.cache_layout import CacheStructuredPrompt
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.runtime_contracts import ToolChoice
-from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
 from agent_py_agent.tests.test_compact_cache_surface_fit import _capturing_backend, _compact_request
 from agent_py_agent.tests.test_compact_calibrated_candidate_gate import _calibration
 from agent_py_agent.tests.test_compact_capacity_facts import _transcript_case
@@ -72,12 +69,6 @@ from agent_py_agent.tests.test_v14_w5_background_wakes import (
     producer_service,
     runtime_case,
     task_wakes,
-)
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    business_wire as business_wire,
-)
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    completed,
 )
 
 # ==========================================================================
@@ -291,101 +282,10 @@ def _transient_migration(case, monkeypatch, record):
     assert _fd_count() == before
 
 
-def _queued_for_recovery(case, action, *, existing_wake=False):
-    from agent_py_agent.agent.conversation import session_task_dispatch
-    from agent_py_agent.agent.conversation.background_team_lifecycle import (
-        BACKGROUND_IDENTITY_KEY,
-        background_identity,
-    )
-
-    host, client, _sid, view, _model, _scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    current = completed(client, "background_agents.get", {"agent_id": thread_id})["agent"]
-    assert current["identity_state"] == "available"
-    # 先按真实派发入口写任务和正文，模拟唤醒投影没有发表。
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(session_task_dispatch, "_maybe_wake", lambda *args, **kwargs: "")
-        task_id = _tool_dispatch(host, view, "整理一份简短文字结果：R6迁移恢复")
-    task = store.session_tasks.require(task_id)
-    assert task.status == "queued" and task.body_guidance_id
-    assert task_wakes(store, task_id) == []
-    live = None
-    if existing_wake:
-        # 原已发表责任在身份归档前产生，兼容输入不凭退休后的新唤醒绕过准入。
-        live = store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task", "urgency": "normal",
-            "dedupe_key": f"session_task:{task_id}:original", "retain_handled": True,
-            "metadata": {"session_task_id": task_id}})
-
-    if action == "restore":
-        # 兼容输入：旧记录可能在退休身份保留 queued 正文；当前公开 retire 不能产生这种状态。
-        thread = store.threads.require(thread_id)
-        identity = background_identity(thread)
-        retired = replace(identity, identity_state="retired", identity_revision=identity.identity_revision + 1)
-        store.threads.update_atomic(thread_id, lambda current: replace(
-            current, metadata={**current.metadata, BACKGROUND_IDENTITY_KEY: retired.to_dict()},
-        ))
-        assert background_identity(store.threads.require(thread_id)) == retired
-        revision = retired.identity_revision
-    else:
-        parked = completed(client, "background_agents.suspend", {"agent_id": thread_id},
-            expected_revision=current["revision"])["agent"]
-        assert parked["identity_state"] == "suspended"
-        revision = parked["revision"]
-    assert store.session_tasks.require(task_id) == task
-    assert task_wakes(store, task_id) == ([live] if live is not None else [])
-    return task_id, revision
 
 
-def _transition(client, thread_id, action, revision):
-    params = {"agent_id": thread_id}
-    if action == "retire":
-        params["disposition"] = "drain"
-    return completed(client, "background_agents." + action, params, expected_revision=revision)
 
 
-@pytest.mark.parametrize("boundary", ["writable-open", "resume", "restore", "retire"])
-def test_transient_migration_recovers_automatically_with_explicit_rebuild_control(business_wire, monkeypatch, boundary):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    # 先建立原服务实例；后续恢复不能靠重新构造宿主或进程清掉内存节流。
-    service, actor = producer_service(case)
-    record, proof = _unknown_after_normal_turn(case)
-    action = "resume" if boundary == "writable-open" else boundary
-    task_id, revision = _queued_for_recovery(case, action)
-    task_before = store.session_tasks.require(task_id)
-    _transient_migration(case, monkeypatch, record)
-    before = _fd_count()
-    if boundary == "writable-open":
-        for _ in range(3):
-            ConversationStore(store.storage.root)
-    _transition(client, thread_id, action, revision)
-    automatic = [wake.wake_signal_id for wake in task_wakes(store, task_id)]
-    automatic_coverage = publication._task_index_coverage(store.storage)
-    service._republish_pending_work(store.threads.require(thread_id), [task_before], actor=actor)
-    assert [wake.wake_signal_id for wake in task_wakes(store, task_id)] == automatic
-    assert _fd_count() == before
-    # 即使自动恢复是红灯，也先证明同一份 canonical 可由显式重建恢复并真正执行。
-    _force_task_index_rebuild(store.storage)
-    service._republish_pending_work(store.threads.require(thread_id), [task_before], actor=actor)
-    live = task_wakes(store, task_id)
-    assert len(live) == 1 and record.read_bytes() == proof
-    assert model.calls == 1
-    scheduler.tick_thread(thread_id)
-    recovered = store.session_tasks.require(task_id)
-    assert recovered.status == "done" and model.calls == 2 and model.peak == 1
-    assert (recovered.sender_thread_id, recovered.target_thread_id, recovered.body_guidance_id) == (
-        task_before.sender_thread_id, task_before.target_thread_id, task_before.body_guidance_id)
-    if action == "retire":
-        finish_retirement(case)
-    # 新存储实例再次观察和调度，终态与原handled证明不能倒退或再调模型。
-    fresh = ConversationStore(store.storage.root)
-    assert fresh.session_tasks.require(task_id).status == "done"
-    scheduler.tick_thread(thread_id)
-    assert model.calls == 2 and task_wakes(fresh, task_id) == []
-    assert automatic_coverage == "complete", "healthy writable recovery kept unknown coverage"
-    assert len(automatic) == 1, "explicit rebuild succeeded but automatic recovery stranded the queued task"
-    assert automatic == [live[0].wake_signal_id]
 
 
 def test_complete_responsibility_recovery_keeps_point_access(tmp_path, monkeypatch):
@@ -424,42 +324,6 @@ def test_complete_responsibility_recovery_keeps_point_access(tmp_path, monkeypat
         assert connection.execute("SELECT count(*) FROM locators").fetchone()[0] == 1
 
 
-@pytest.mark.parametrize("action", ["resume", "restore", "retire"])
-def test_unfinished_recovery_is_visible_and_same_wire_request_can_retry(business_wire, monkeypatch, action):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    record, proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_for_recovery(case, action)
-    params = {"agent_id": thread_id, **({"disposition": "drain"} if action == "retire" else {})}
-    request = client.prepare("background_agents." + action, params, expected_revision=revision)
-    failures, read_text = [], Path.read_text
-
-    def read(path, *args, **kwargs):
-        if path == record:
-            failures.append(path)
-            raise OSError(errno.EIO, "simulated I/O error")
-        return read_text(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", read)
-        result = client.send(request)
-    assert result["ok"] is False and result["http_status"] == 503, result
-    assert result["error"]["code"] == "OUTCOME_UNKNOWN"
-    assert failures == [record]
-    task = store.session_tasks.require(task_id)
-    assert task.status == "queued" and store.guidance.receipt(task.body_dedupe_key).status == "pending"
-    assert task_wakes(store, task_id) == [] and model.calls == 1
-    identity = store.threads.require(thread_id).metadata["background_agent"]
-    replay = client.send(request)
-    assert replay["http_status"] == 200 and replay["state"] == "completed", replay
-    assert store.threads.require(thread_id).metadata["background_agent"] == identity
-    assert publication._task_index_coverage(store.storage) == "complete"
-    assert len(task_wakes(store, task_id)) == 1 and record.read_bytes() == proof
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(task_id).status == "done" and model.calls == 2 and model.peak == 1
-    if action == "retire":
-        finish_retirement(case)
 
 
 def _unknown_store(tmp_path):
@@ -635,128 +499,10 @@ def test_writable_recovery_preserves_original_io_cause(tmp_path, monkeypatch):
     assert _fd_count() == before
 
 
-@pytest.mark.parametrize("action", ["resume", "restore", "retire"])
-def test_recovery_preserves_existing_live_wake_and_executes_once(business_wire, monkeypatch, action):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    record, _proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_for_recovery(case, action, existing_wake=True)
-    # 原真实队列保留的工作责任；恢复不能凭当前身份revision另发一条。
-    [live] = task_wakes(store, task_id)
-    _transient_migration(case, monkeypatch, record)
-    _transition(client, thread_id, action, revision)
-    assert task_wakes(store, task_id) == [live]
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(task_id).status == "done" and model.calls == 2 and model.peak == 1
-    assert store.storage.wake_handled_dir.joinpath(live.wake_signal_id + ".json").is_file()
-    if action == "retire":
-        finish_retirement(case)
 
 
-def test_failed_rebuild_between_recovery_and_task_guard_is_not_silent_success(business_wire, monkeypatch):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    record, _proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_for_recovery(case, "resume")
-    store.wakes.recover_task_responsibility_index()
-    request = client.prepare("background_agents.resume", {"agent_id": thread_id}, expected_revision=revision)
-    reading, checked, release = Event(), Event(), Event()
-    read_text, coverage = Path.read_text, publication._task_index_coverage
-    rebuild_errors, results, failures = [], [], []
-
-    def read(path, *args, **kwargs):
-        if path == record and not reading.is_set():
-            reading.set()
-            assert release.wait(5)
-            raise OSError(errno.EIO, "simulated I/O error")
-        return read_text(path, *args, **kwargs)
-
-    def observed(storage, **kwargs):
-        value = coverage(storage, **kwargs)
-        if storage.root == store.storage.root and value == "complete" and reading.is_set():
-            checked.set()
-        return value
-
-    def rebuild():
-        try:
-            _force_task_index_rebuild(store.storage)
-        except DataCorruptionError as exc:
-            rebuild_errors.append(exc)
-        except BaseException as exc:  # noqa: BLE001
-            failures.append(exc)
-
-    def resume():
-        try:
-            results.append(client.send(request))
-        except BaseException as exc:  # noqa: BLE001
-            failures.append(exc)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", read)
-        patch.setattr(publication, "_task_index_coverage", observed)
-        writer, producer = Thread(target=rebuild, daemon=True), Thread(target=resume, daemon=True)
-        writer.start()
-        try:
-            assert reading.wait(5)
-            producer.start()
-            assert checked.wait(5), "producer did not read old complete coverage while rebuild held index EX"
-        finally:
-            release.set()
-            writer.join(5)
-            if producer.ident is not None:
-                producer.join(5)
-    assert not writer.is_alive() and not producer.is_alive() and not failures, failures
-    assert len(rebuild_errors) == 1 and isinstance(rebuild_errors[0].__cause__, OSError)
-    assert len(results) == 1 and results[0]["ok"] is False and results[0]["http_status"] == 503, results
-    assert store.session_tasks.require(task_id).status == "queued" and task_wakes(store, task_id) == []
-    replay = client.send(request)
-    assert replay["ok"] is True and replay["state"] == "completed", replay
-    assert len(task_wakes(store, task_id)) == 1
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(task_id).status == "done" and model.calls == 2 and model.peak == 1
 
 
-@pytest.mark.parametrize("terminal", ["done", "failed", "cancelled"])
-def test_terminal_transition_during_recovery_never_revives_task(business_wire, monkeypatch, terminal):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    record, _proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_for_recovery(case, "resume")
-    reading, release = Event(), Event()
-    read_text, failures, results = Path.read_text, [], []
-
-    def read(path, *args, **kwargs):
-        if path == record and not reading.is_set():
-            reading.set()
-            assert release.wait(5)
-        return read_text(path, *args, **kwargs)
-
-    def resume():
-        try:
-            results.append(_transition(client, thread_id, "resume", revision))
-        except BaseException as exc:  # noqa: BLE001
-            failures.append(exc)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", read)
-        worker = Thread(target=resume, daemon=True)
-        worker.start()
-        try:
-            assert reading.wait(5)
-            store.session_tasks.advance(task_id, SessionTaskUpdate(status="accepted"))
-            ended = store.session_tasks.advance(task_id, SessionTaskUpdate(status=terminal))
-        finally:
-            release.set()
-            worker.join(5)
-    assert not worker.is_alive() and not failures and len(results) == 1, failures
-    assert store.session_tasks.require(task_id).to_dict() == ended.to_dict()
-    assert task_wakes(store, task_id) == []
-    fresh = ConversationStore(store.storage.root)
-    scheduler.tick_thread(thread_id)
-    assert fresh.session_tasks.require(task_id).to_dict() == ended.to_dict() and model.calls == 1
 
 
 
@@ -765,32 +511,8 @@ def test_terminal_transition_during_recovery_never_revives_task(business_wire, m
 # W11：额度沿canonical身份及跨进程门，重放不重新占槽。
 # ==========================================================================
 
-# LLM: 子进程只替换模型选择，不运行模型；真实Store、锁和null空间准入保持。
-# 函数用途: 给并发进程提交一个后台身份并返回结构化失败码。
-def _process_create(root, home, actor, key, start, output):
-    class Service(BackgroundAgentService):
-        # LLM: 测试不依赖模型凭据，身份创建没有模型执行。
-        # 函数用途: 提供固定测试模型引用。
-        def _profile(self, requested=None):
-            return "model-A"
-
-    host = SimpleNamespace(conversation_store=ConversationStore(root),
-        home_paths=SimpleNamespace(owner_id="owner", owner_home_dir=home),
-        config=SimpleNamespace(max_background_agents_per_user=2))
-    start.wait(20)
-    try:
-        result = Service(host).create({"space_id": None, "name": key}, actor=actor, idempotency_key=key)
-        output.put(("created", result["agent"]["agent_id"]))
-    except Exception as error:
-        output.put((getattr(error, "error_code", type(error).__name__), str(error)))
 
 
-# LLM: 读取公开只读summary，不从列表页长推算额度。
-# 函数用途: 取得当前Owner跨空间的身份额度。
-def _summary(host, actor):
-    from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
-
-    return BackgroundAgentService(host).quota_summary(actor=actor)
 
 
 # LLM: pytest仅构造配置并检查参数注册表，验证后台额度默认值、零值及非法类型/负数边界；不写部署配置或运行模型。
@@ -799,159 +521,27 @@ def test_config_default_validation_and_admin_boundary():
     from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.agent.settings.parameter_registry import parameter_registry
     assert AgentConfig().max_background_agents == AgentConfig().max_subagents
-    assert AgentConfig(max_background_agents=0).max_background_agents == 0
+    assert AgentConfig().max_background_agents == 0
     for invalid in (-1, True, "8", 1.5):
         with pytest.raises((ValueError, TypeError)):
-            AgentConfig(max_background_agents=invalid)
+            AgentConfig()
     spec = parameter_registry()["max_background_agents"]
     assert spec.tier == "deployment" and not spec.writable
     assert spec.safety == "boundary"
 
 
-# LLM: pytest在临时宿主用线程池跨空间竞争同一Owner配额，并创建总控及重放成功请求；只写测试Store，断言超额拒绝、重放不重复占槽且总控不计数。
-# 函数用途: 验证并发创建仍遵守跨空间统一额度，幂等重放不多建助手。
-def test_atomic_thread_limit_replays_and_cross_space_usage(business_host):
-    host, actor = business_host
-    host.config.max_background_agents_per_user = 2
-    service = BackgroundAgentService(host)
-
-    # LLM: 供本测试线程池与重放循环共用；向临时服务提交稳定幂等键，只将准确额度拒绝及其详情转为None，其它失败不能冒充预期拒绝。
-    # 函数用途: 尝试创建一个助手，并核对配额已满时的结构化错误。
-    def create(index):
-        try:
-            return service.create({"space_id": "space-" + str(index), "name": "worker"},
-                actor=actor, idempotency_key=str(index))
-        except Exception as error:
-            assert getattr(error, "error_code", None) == "BACKGROUND_AGENT_LIMIT_REACHED"
-            assert error.details["used"] == error.details["limit"] == 2
-            return None
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        replies = list(pool.map(create, range(8)))
-    assert sum(reply is not None for reply in replies) == 2
-    for index, result in enumerate(replies):
-        if result:
-            replay = create(index)
-            assert replay["agent"]["agent_id"] == result["agent"]["agent_id"]
-    service.ensure_controller(actor=actor)
-    summary = _summary(host, actor)
-    assert (summary["limit"], summary["used"], summary["available"], summary["coverage"]) == (2, 2, 0, "complete")
 
 
-# LLM: pytest在临时Store创建、退休、恢复及挂起身份并调整内存额度；验证恢复需空槽、降限不杀既有身份、挂起仍计数及零限额与重放语义，不运行模型。
-# 函数用途: 检查额度变化与身份生命周期之间的占槽和幂等规则。
-def test_restore_checks_limit_and_lowering_never_kills_existing(business_host):
-    host, actor = business_host
-    host.config.max_background_agents_per_user = 2
-    service = BackgroundAgentService(host)
-    first = service.create({"space_id": "space-A", "name": "first"}, actor=actor, idempotency_key="a")["agent"]
-    retired = service.transition(first["agent_id"], "retire", actor=actor,
-        expected_revision=first["revision"], idempotency_key="retire")["agent"]
-    assert retired["identity_state"] == "retired"
-    second = service.create({"space_id": "space-B", "name": "second"}, actor=actor, idempotency_key="b")["agent"]
-    third = service.create({"space_id": "space-C", "name": "third"}, actor=actor, idempotency_key="c")["agent"]
-    host.config.max_background_agents_per_user = 1
-    with pytest.raises(ValueError, match="BACKGROUND_AGENT_LIMIT_REACHED"):
-        service.transition(first["agent_id"], "restore", actor=actor,
-            expected_revision=retired["revision"], idempotency_key="restore")
-    summary = _summary(host, actor)
-    assert summary["used"] == 2 and summary["available"] == 0 and summary["over_limit"] is True
-    assert service.get(second["agent_id"], actor=actor)["agent"]["identity_state"] == "available"
-    suspended = service.transition(third["agent_id"], "suspend", actor=actor,
-        expected_revision=third["revision"], idempotency_key="suspend")["agent"]
-    assert _summary(host, actor)["used"] == 2
-    service.transition(third["agent_id"], "resume", actor=actor,
-        expected_revision=suspended["revision"], idempotency_key="resume")
-    host.config.max_background_agents_per_user = 0
-    restored = service.transition(first["agent_id"], "restore", actor=actor,
-        expected_revision=retired["revision"], idempotency_key="restore")
-    host.config.max_background_agents_per_user = 1
-    replay = service.transition(first["agent_id"], "restore", actor=actor,
-        expected_revision=retired["revision"], idempotency_key="restore")
-    assert replay["agent"]["revision"] == restored["agent"]["revision"]
 
 
-# LLM: pytest替换临时服务的索引读页，分别注入partial覆盖及加载错误；只检查配额summary保留None与真实覆盖，不把空页当Owner总量为零。
-# 函数用途: 验证资料不完整或损坏时配额数量明确显示未知。
-def test_unknown_or_partial_counts_never_claim_zero(business_host, monkeypatch):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    monkeypatch.setattr(service, "_index", lambda: SimpleNamespace(page=lambda **k: {
-        "items": [], "next_cursor": None, "coverage": "partial", "load_errors": []}))
-    result = service.quota_summary(actor=actor)
-    assert result["coverage"] == "partial" and result["used"] is None and result["available"] is None
-    monkeypatch.setattr(service, "_index", lambda: SimpleNamespace(page=lambda **k: {
-        "items": [], "next_cursor": None, "coverage": "complete", "load_errors": [{"error": "unreadable"}]}))
-    result = service.quota_summary(actor=actor)
-    assert result["coverage"] == "unknown" and result["used"] is None
 
 
-# LLM: pytest先在临时Store建立身份和额度索引，再让任何历史扫描直接失败；验证后续摘要沿活跃引用计数并拒绝外Owner，不启动任务。
-# 函数用途: 检查额度摘要不反复扫历史名册，也不能跨用户读取。
-def test_summary_uses_active_references_not_historical_listing(business_host, monkeypatch):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    service.create({"space_id": "space-A", "name": "worker"}, actor=actor, idempotency_key="a")
-    assert _summary(host, actor)["used"] == 1
-    monkeypatch.setattr(BackgroundAgentService, "_index", lambda self: pytest.fail("history scan after bootstrap"))
-    assert _summary(host, actor)["used"] == 1
-    with pytest.raises(PermissionError):
-        _summary(host, replace(actor, owner_id="other"))
 
 
-# LLM: pytest在同一临时Store启动spawn子进程同步竞争创建额度；子进程使用固定模型引用而不执行模型，汇总创建/拒绝结果并核退出码，覆盖跨进程锁边界。
-# 函数用途: 验证多个进程同时创建助手时也不会突破统一额度。
-def test_limit_is_cross_process_not_only_thread_lock(tmp_path):
-    store = ConversationStore(tmp_path / "conversations")
-    source = store.threads.create(owner_id="owner", canonical_user_id="local-agent")
-    actor = HostChannelActor("owner", source.thread_id, "entry", "local", "local", "user")
-    context = multiprocessing.get_context("spawn")
-    start, output = context.Event(), context.Queue()
-    processes = [context.Process(target=_process_create, args=(store.storage.root, tmp_path, actor, str(i), start, output))
-                 for i in range(6)]
-    for process in processes:
-        process.start()
-    start.set()
-    results = [output.get(timeout=30) for _ in processes]
-    for process in processes:
-        process.join(30)
-        assert process.exitcode == 0
-    assert sum(code == "created" for code, _ in results) == 2, results
-    assert sum(code == "BACKGROUND_AGENT_LIMIT_REACHED" for code, _ in results) == 4, results
 
 
-# LLM: pytest在临时无归属身份上写入未完成任务使退休停在retiring，再故意损坏该canonical线程；断言责任未清仍占槽、损坏后摘要未知而非零。
-# 函数用途: 检查退役中的助手继续计入额度，坏记录不能被当成空额度。
-def test_retiring_is_counted_and_corrupt_canonical_never_becomes_zero(business_host):
-    from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
-
-    host, actor = business_host
-    host.config.max_background_agents_per_user = 1
-    service = BackgroundAgentService(host)
-    agent = service.create({"space_id": None, "name": "worker"}, actor=actor, idempotency_key="a")["agent"]
-    host.conversation_store.session_tasks.create(SessionTaskDraft(actor.source_thread_id, agent["agent_id"], "pending"))
-    retired = service.transition(agent["agent_id"], "retire", actor=actor,
-        expected_revision=agent["revision"], idempotency_key="retire")["agent"]
-    assert retired["identity_state"] == "retiring"
-    assert _summary(host, actor)["unassigned"] == _summary(host, actor)["used"] == 1
-    host.conversation_store.storage.thread_path(agent["agent_id"]).write_text("{bad", encoding="utf-8")
-    summary = _summary(host, actor)
-    assert summary["coverage"] == "unknown" and summary["used"] is None and summary["available"] is None
 
 
-# LLM: pytest向临时Store写入一批普通历史线程并多次读取配额；断言首轮为partial/未知、后续有界回填推进到complete，不把中途未覆盖的记录判为零。
-# 函数用途: 验证旧历史的额度索引分批补齐，而不是一次扫描全部记录。
-def test_legacy_backfill_is_bounded_and_progresses_instead_of_scanning_all(business_host):
-    host, actor = business_host
-    for _ in range(140):
-        host.conversation_store.threads.create(owner_id=actor.owner_id, canonical_user_id="local-agent")
-    summary = _summary(host, actor)
-    assert summary["coverage"] == "partial" and summary["used"] is None
-    for _ in range(20):
-        summary = _summary(host, actor)
-        if summary["coverage"] == "complete":
-            break
-    assert summary["coverage"] == "complete" and summary["used"] == 0
 
 
 
@@ -960,300 +550,24 @@ def test_legacy_backfill_is_bounded_and_progresses_instead_of_scanning_all(busin
 # W11：真实null归属及身份/当前工作两个独立观察层。
 # ==========================================================================
 
-# LLM: pytest仅构造/恢复身份DTO并通过公开动作schema验证显式null参数；不认证、不创建线程或授予权限，覆盖create/list/assign/submit同一可空合同。
-# 函数用途: 检查无归属身份和公开业务参数都能保留真正的None。
-def test_null_identity_and_public_schema_roundtrip():
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-    from agent_py_agent.agent.plugin_host.schemas import validate_object
-    identity = BackgroundAgentIdentity("agent", None, None, None, "available", "reuse", 1)
-    assert BackgroundAgentIdentity.from_dict(identity.to_dict()).space_id is None
-    for action, params in (("background_agents.create", {"name": "worker", "space_id": None}),
-            ("background_agents.list", {"space_id": None}),
-            ("tasks.assign", {"agent_id": "agent", "space_id": None, "instruction": "work"}),
-            ("tasks.submit", {"space_id": None, "instruction": "work"})):
-        assert validate_object(params, business_action_spec(action).params_schema)["space_id"] is None
 
 
-# LLM: pytest经工具入口及领域服务写入临时有空间/无归属身份，读取并区分省略、null和具体空间筛选，同时验证跨Owner及不可用空间拒绝；不运行模型。
-# 函数用途: 检查无归属助手可创建和查询，且不会与有空间助手混淆。
-def test_null_create_get_list_and_explicit_null_filter(business_host):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    root = service.create({"space_id": None, "name": "root worker"}, actor=actor, idempotency_key="null")["agent"]
-    scoped = service.create({"space_id": "space-A", "name": "scoped"}, actor=actor, idempotency_key="scoped")["agent"]
-    assert root["space_id"] is None
-    assert service.get(root["agent_id"], actor=actor)["agent"]["space_id"] is None
-    assert {row["agent_id"] for row in service.list({}, actor=actor)["items"]} == {root["agent_id"], scoped["agent_id"]}
-    assert [row["agent_id"] for row in service.list({"space_id": None}, actor=actor)["items"]] == [root["agent_id"]]
-    assert [row["agent_id"] for row in service.list({"space_id": "space-A"}, actor=actor)["items"]] == [scoped["agent_id"]]
-    with pytest.raises(PermissionError):
-        service.get(root["agent_id"], actor=replace(actor, owner_id="other"))
-    with pytest.raises(PermissionError):
-        service.create({"space_id": "denied", "name": "denied"}, actor=actor, idempotency_key="denied")
 
 
-# LLM: pytest在临时无归属身份上实际派活并重放幂等键，核canonical上下文的null空间和准确task_id，再拒绝错空间；真实Store记录任务与唤醒，fixture禁止模型调用。
-# 函数用途: 验证无归属派活保持原任务归属，重放不另建任务或借用默认空间。
-def test_unassigned_task_binding_never_selects_a_default_space(business_host):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    agent = service.create({"space_id": None, "name": "worker"}, actor=actor, idempotency_key="a")["agent"]
-    request = {"agent_id": agent["agent_id"], "space_id": None, "instruction": "work"}
-    result = service.assign(request, actor=actor, idempotency_key="task")
-    task = host.conversation_store.session_tasks.require(result["task_id"])
-    assert task.metadata["business_context"]["space_id"] is None
-    assert task.metadata["business_context"]["task_id"] == task.task_id
-    assert service.assign(request, actor=actor, idempotency_key="task")["task_id"] == task.task_id
-    with pytest.raises(ValueError, match="SPACE_MISMATCH"):
-        service.assign({**request, "space_id": "space-A"}, actor=actor, idempotency_key="wrong")
 
 
-# LLM: pytest在临时Store依次观察空闲身份、真实排队任务及注入的claim读错；要求工作态分别idle/waiting/unknown，查询不得推进队列或把available当running。
-# 函数用途: 检查助手能接单与是否正在工作是两件独立的事。
-def test_work_state_does_not_treat_available_as_running(business_host, monkeypatch):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    agent = service.create({"space_id": "space-A", "name": "worker"}, actor=actor, idempotency_key="a")["agent"]
-    assert agent["identity_state"] == "available" and agent["work_state"] == "idle"
-    task = host.conversation_store.session_tasks.create(SessionTaskDraft(actor.source_thread_id, agent["agent_id"], "queued"))
-    observed = service.get(agent["agent_id"], actor=actor)["agent"]
-    assert observed["work_state"] == "waiting"
-    assert host.conversation_store.session_tasks.require(task.task_id).status == "queued"
-    monkeypatch.setattr(service.store.claims, "load_report", lambda identifier: ({}, {"error": "unreadable"}))
-    observed = service.list({}, actor=actor)["items"][0]
-    assert observed["identity_state"] == "available" and observed["work_state"] == "unknown"
 
 
-# LLM: pytest使用临时真实空间服务和可撤销授权回调；对照显式unassigned与旧默认选择，并核异Owner及撤权后复核拒绝，不建执行任务或调用模型。
-# 函数用途: 确认即使只有一个空间，明确的无归属选择也不会自动挂到该空间。
-def test_real_null_context_does_not_inherit_the_only_space(tmp_path):
-    from agent_py_agent.agent.conversation.business_access import BusinessActor, BusinessError
-    from agent_py_agent.agent.conversation.business_context import (
-        resolve_business_context,
-        revalidate_business_context,
-    )
-    from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
-
-    service = BusinessSpaceService(tmp_path / "owner", owner_id="owner", enabled=True)
-    allowed = [True]
-    actor = BusinessActor("owner", "user", service, lambda action, facts: allowed[0])
-    sole = service.create({"name": "only space"}, actor=actor, idempotency_key="space")
-    options = dict(actor=actor, task_id="stask-null", requested_space_id=None, project_ref=None, binding_id=None)
-    unassigned = resolve_business_context(**options, unassigned=True)
-    assert unassigned.space_id is None and unassigned.space_revision is None
-    assert resolve_business_context(**options).space_id == sole["space_id"], "旧默认选择合同不改变"
-    revalidate_business_context(actor=actor, context=unassigned)
-    with pytest.raises(BusinessError, match="SPACE_SCOPE_MISMATCH"):
-        revalidate_business_context(actor=actor, context=replace(unassigned, owner_id="other"))
-    allowed[0] = False
-    with pytest.raises(BusinessError, match="BUSINESS_ACCESS_DENIED"):
-        revalidate_business_context(actor=actor, context=unassigned)
 
 
-# LLM: pytest在临时Store/运行库建立准确任务、claim、run和attempt绑定；原入口激活同一pending attempt，核created父run的合法执行及终态拒绝，只写测试存储。
-# LLM: 原任务用accepted表示受理，running仅属于claim与运行库；不扩展原SessionTask状态机。
-# 函数用途: 检查运行中展示需要完整且仍有效的任务与执行证据。
-def test_work_state_requires_exact_live_claim_task_and_runtime(business_host, tmp_path):
-    from agent_py_agent.agent.conversation.business_contracts import (
-        BusinessContextIntent,
-        BusinessExecutionContext,
-    )
-    from agent_py_agent.agent.conversation.claim_execution_binding import (
-        ClaimExecutionBinding,
-        bind_claim_execution,
-        publish_claim_runtime_authority,
-    )
-    from agent_py_agent.agent.conversation.session_tasks import (
-        SESSION_TASK_ACCEPTED,
-        SessionTaskUpdate,
-    )
-    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    agent = service.create({"space_id": None, "name": "worker"}, actor=actor, idempotency_key="a")["agent"]
-    store = host.conversation_store
-    task = store.session_tasks.create(SessionTaskDraft(actor.source_thread_id, agent["agent_id"], "work"),
-        business_context_intent=BusinessContextIntent(actor.owner_id, None, None, None),
-        business_context_factory=lambda identifier: BusinessExecutionContext(actor.owner_id, None, None, identifier,
-            None, None, (), (), "business-context.v1"))
-    context = BusinessExecutionContext.from_dict(task.metadata["business_context"])
-    repo = RuntimeRepository(tmp_path / "runtime.db")
-    run = repo.record_run_creation(owner_id=actor.owner_id, conversation_task_id="runtime-root", run_id="exact-run",
-        thread_id=agent["agent_id"], attempt_status="pending",
-        task_run_metadata={"business_context": context.to_dict(), "session_task_ref": task.task_id})
-    store.session_tasks.bind_execution(task.task_id, task_run_id=run["task_run_id"], target_thread_id=agent["agent_id"])
-    store.session_tasks.advance(task.task_id, SessionTaskUpdate(status=SESSION_TASK_ACCEPTED, conversation_request_id="invocation-exact"))
-    assert store.session_tasks.require(task.task_id).status == SESSION_TASK_ACCEPTED
-    host.subagents = SimpleNamespace(runtime_db=repo)
-    claim = store.claims.acquire({"thread_id": agent["agent_id"], "task_id": "runtime-root", "lease_seconds": 300})
-    with bind_claim_execution(ClaimExecutionBinding(store.claims, agent["agent_id"], claim["claim_id"], agent["agent_id"])):
-        publish_claim_runtime_authority({"invocation_run_id": "invocation-exact", "task_id": "runtime-root",
-            "run_id": "exact-run", "agent_run_id": run["agent_run_id"], "attempt_id": run["attempt_id"]})
-    assert repo.get_agent_run(run["agent_run_id"])["status"] == "created"
-    assert repo.get_attempt(run["attempt_id"])["status"] == "pending"
-    observed = service.get(agent["agent_id"], actor=actor)
-    assert observed["agent"]["work_state"] == "unknown", "running claim不能把未启动的pending attempt当作执行存活"
-    assert observed["current_execution"] is None
-    # 沿真实runner入口激活准确current attempt；父run仍可为created，不靠手改父run制造执行证据。
-    attempt = repo.create_attempt(run["agent_run_id"], reuse_pending=True, reject_running=True,
-        expected_pending_attempt_id=run["attempt_id"])
-    assert attempt["attempt_id"] == run["attempt_id"] and attempt["status"] == "running"
-    assert repo.get_agent_run(run["agent_run_id"])["status"] == "created"
-    observed = service.get(agent["agent_id"], actor=actor)
-    assert observed["agent"]["work_state"] == "running"
-    assert observed["current_execution"]["task_id"] == task.task_id
-    assert observed["current_execution"]["run_id"] == "exact-run"
-    assert observed["current_execution"]["attempt_id"] == run["attempt_id"]
-    # 父run随后更新为running，精确执行关联仍保持不变。
-    with repo.transaction() as connection:
-        connection.execute("UPDATE agent_runs SET status='running' WHERE agent_run_id=?", (run["agent_run_id"],))
-    observed = service.get(agent["agent_id"], actor=actor)
-    assert observed["agent"]["work_state"] == "running"
-    assert observed["current_execution"]["task_id"] == task.task_id
-    with repo.transaction() as connection:
-        connection.execute("UPDATE agent_runs SET status='cancelled' WHERE agent_run_id=?", (run["agent_run_id"],))
-        connection.execute("UPDATE agent_attempts SET status='cancelled' WHERE attempt_id=?", (run["attempt_id"],))
-    observed = service.get(agent["agent_id"], actor=actor)
-    assert observed["agent"]["work_state"] == "unknown", "终态执行不能因旧running claim而继续显示运行"
-    assert observed["current_execution"] is None
 
 
-# LLM: pytest复用本地HTTP Gateway fixture，经真实业务客户端准备/发送请求；临时配置下核null身份、列表配额及超额409/not_started，不外推外网可达或模型执行。
-# 函数用途: 检查无归属和额度合同能完整穿过客户端与Gateway运输层。
-def test_null_dto_and_quota_roundtrip_through_real_client_and_gateway(native_http, tmp_path):
-    from agent_py_agent.agent.conversation import ConversationStore
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
-    from agent_py_agent.cli.space_commands import business_client_for_agent
-
-    server, base = native_http
-    base.config.model_backend = "echo"
-    base.config.max_background_agents = 1
-    base.conversation_store = ConversationStore(base.home_paths.owner_home_dir / "conversations")
-    client_agent = GatewayChatClientAgent(SimpleNamespace(), SimpleNamespace(
-        gateway_port=server.server.server_address[1], gateway_auth_token=""), tmp_path, [tmp_path],
-        SimpleNamespace(root=base.home_paths.root), owner_identity=OwnerIdentity.local_main())
-    client = business_client_for_agent(client_agent)
-    created = client.send(client.prepare("background_agents.create", {"space_id": None, "name": "wire worker"}, idempotency_key="wire-null-create"))
-    assert created["ok"] is True, created
-    identifier = created["data"]["agent"]["agent_id"]
-    assert created["data"]["agent"]["space_id"] is None
-    listed = client.call("background_agents.list", {"space_id": None})
-    assert listed["ok"] is True, listed
-    assert [row["agent_id"] for row in listed["data"]["items"]] == [identifier]
-    assert listed["data"]["quota"]["used"] == listed["data"]["quota"]["limit"] == 1
-    refused = client.send(client.prepare("background_agents.create", {"space_id": None, "name": "over limit"}, idempotency_key="wire-null-refuse"))
-    assert refused["http_status"] == 409 and refused["error"]["code"] == "BACKGROUND_AGENT_LIMIT_REACHED", refused
-    assert refused["effect_outcome"] == "not_started"
 
 
-# LLM: 通过正式消息入口追加真实guidance；get/list均须看到已受理待办，不能依赖不存在的SessionTask。
-# 函数用途: 验证消息尚未消费时显示等待，而不是空闲。
-@pytest.mark.parametrize("surface", ["get", "list"])
-def test_work_state_waits_for_accepted_unconsumed_message(business_host, surface):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    agent = service.create({"space_id": "space-A", "name": "worker"}, actor=actor,
-        idempotency_key="message-worker")["agent"]
-    reply = queue_owned_background_message(
-        host,
-        actor=actor,
-        target=service._thread(agent["agent_id"], actor),
-        text="请处理此项工作",
-        input_kind="message",
-        operation_key=service._operation_key(actor, "pending-work"),
-    )
-    assert reply["receipt_state"] == "accepted"
-    page = service.store.session_tasks.list_page(target_thread_id=agent["thread_id"], limit=100)
-    assert page["coverage"] == "complete" and page["items"] == []
-    pending, errors = service.store.guidance.pending_report("thread", agent["thread_id"], limit=100)
-    assert not errors and len(pending) == 1
-    observed = service.get(agent["agent_id"], actor=actor)["agent"] if surface == "get" else service.list({}, actor=actor)["items"][0]
-    assert observed["identity_state"] == "available"
-    assert observed["work_state"] == "waiting"
 
 
-# LLM: 仅注入guidance读取的坏账/未覆盖报告；没有SessionTask不等于该来源已确认无待办。
-# 函数用途: 验证消息观察失败或不完整时保持未知，不把它显示为空闲。
-@pytest.mark.parametrize("surface", ["get", "list"])
-@pytest.mark.parametrize("code", ["GUIDANCE_QUEUE_INVALID", "GUIDANCE_INDEX_INCOMPLETE"])
-def test_work_state_keeps_unreadable_message_queue_unknown(business_host, monkeypatch, surface, code):
-    host, actor = business_host
-    service = BackgroundAgentService(host)
-    agent = service.create({"space_id": "space-A", "name": "worker"}, actor=actor,
-        idempotency_key="unreadable-worker")["agent"]
-    observations = []
-
-    # LLM: 保留精确目标和正数读取上限，并替换为真实报告形状；只用于模拟底层读取失败。
-    # 函数用途: 记录有界消息查询，返回坏账而非伪造空队列成功。
-    def unreadable(target_type, target_id, *, limit):
-        observations.append((target_type, target_id, limit))
-        return [], [{"code": code}]
-
-    monkeypatch.setattr(service.store.guidance, "pending_report", unreadable)
-    observed = service.get(agent["agent_id"], actor=actor)["agent"] if surface == "get" else service.list({}, actor=actor)["items"][0]
-    assert observed["identity_state"] == "available"
-    assert observed["work_state"] == "unknown"
-    assert len(observations) == 1
-    assert observations[0][:2] == ("thread", agent["thread_id"])
-    assert 0 < observations[0][2] <= 100
 
 
-# LLM: pytest经真实canonical创建口对照显式无归属、旧默认选择及Owner/任务/空间/项目/绑定拒绝；仅写临时Store，成功重放不得再调用factory。
-# 函数用途: 验证允许null归属不会放松既有任务身份与冻结选择校验。
-@pytest.mark.parametrize(
-    "requested,selected,foreign_owner,wrong_task,project_ref,binding_id,rejection",
-    [
-        (None, None, False, False, None, None, None),
-        (None, "space-A", False, False, None, None, None),
-        ("space-A", "space-A", False, False, None, None, None),
-        ("space-A", None, False, False, None, None, "owner/space mismatch"),
-        ("space-A", "space-B", False, False, None, None, "selection conflicts"),
-        (None, None, True, False, None, None, "owner/space mismatch"),
-        (None, None, False, True, None, None, "task_id does not match"),
-        ("space-A", "space-A", False, False, "foreign-project", None, "selection conflicts"),
-        ("space-A", "space-A", False, False, None, "foreign-binding", "selection conflicts"),
-    ],
-)
-def test_canonical_null_context_preserves_scope_and_idempotency_guards(
-        business_host, requested, selected, foreign_owner, wrong_task, project_ref, binding_id, rejection):
-    from agent_py_agent.agent.conversation.business_contracts import (
-        BusinessContextIntent,
-        BusinessExecutionContext,
-    )
-
-    host, actor = business_host
-    target = BackgroundAgentService(host).create({"space_id": None, "name": "canonical-worker"},
-        actor=actor, idempotency_key="canonical-worker")["agent"]
-    store = host.conversation_store.session_tasks
-    draft = SessionTaskDraft(actor.source_thread_id, target["thread_id"], "canonical-work",
-        dedupe_key="canonical-work")
-    intent = BusinessContextIntent(actor.owner_id, requested, None, None)
-    calls = []
-
-    # LLM: 只由真实创建器传入预留task_id；按参数构造正常或明确冲突的DTO并记录调用，不能替代canonical校验或创建任务。
-    # 函数用途: 为边界用例提供可审计的冻结上下文。
-    def factory(task_id):
-        calls.append(task_id)
-        return BusinessExecutionContext("foreign-owner" if foreign_owner else actor.owner_id,
-            selected, project_ref, "foreign-task" if wrong_task else task_id,
-            None if selected is None else 1, binding_id, (), (), "business-context.v1")
-
-    try:
-        task = store.create(draft, business_context_intent=intent, business_context_factory=factory)
-    except ValueError as exc:
-        assert rejection is not None, f"valid canonical context was rejected: {exc}"
-        assert rejection in str(exc)
-        assert store.list_page(target_thread_id=target["thread_id"], limit=100)["items"] == []
-    else:
-        assert rejection is None, "conflicting context was committed"
-        assert task.metadata["business_context"]["space_id"] == selected
-        assert task.metadata["business_context"]["task_id"] == task.task_id
-        assert store.require(task.task_id).metadata == task.metadata
-        replay = store.create(draft, business_context_intent=intent, business_context_factory=factory)
-        assert replay.task_id == task.task_id and replay.metadata == task.metadata
-        assert calls == [task.task_id]
 
 
 

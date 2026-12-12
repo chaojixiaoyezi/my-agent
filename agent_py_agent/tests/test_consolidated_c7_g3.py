@@ -72,7 +72,6 @@ from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.scheduler.schedule import _canonical_zone_name
 from agent_py_agent.agent.settings.im_task_preferences import preference_key, preference_path
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
 from agent_py_agent.tests.test_im_execution_threads import fixture_agent
 from agent_py_agent.tests.test_inbound_media_ownership import _manager, _message
 
@@ -523,25 +522,6 @@ def test_route_status_uses_canonical_setting_and_unknown_capacity(tmp_path):
     assert '后台' in result.message and '未知' in result.message
 
 
-# LLM: pytest在临时业务宿主创建身份后读取route状态，对有限和不限额配置核对同Owner真实配额及文案；不从名册页长补数，不启动模型执行。
-# 函数用途: 检查route状态显示真实已用额度，并正确说明零配置代表不限。
-@pytest.mark.parametrize('limit', [3, 0])
-def test_route_status_reports_real_owner_quota_and_unlimited(business_host, limit):
-    from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
-
-    agent, actor = business_host
-    agent.config.max_background_agents_per_user = limit
-    BackgroundAgentService(agent).create({'space_id': 'space-A', 'name': 'worker'},
-        actor=actor, idempotency_key='route-count')
-    thread = agent.conversation_store.threads.require(actor.source_thread_id)
-    result = execute_route_control(agent, ConversationControlCommand('route', value='status'), thread,
-        actor_id=actor.actor_id, channel=actor.channel)
-    assert result.ok
-    facts = result.details['background_agents']
-    assert facts['known'] is True
-    assert (facts['used'], facts['limit'], facts['unassigned']) == (1, limit, 0)
-    assert facts['available'] == (limit - 1 if limit else None)
-    assert ('不限' in result.message) is (limit == 0)
 
 
 # LLM: pytest仅为准备数据写入临时旧偏好，随后只读查询route状态并比对线程字节；要求提示迁移但不把旧值当路由事实或自动写新设置。

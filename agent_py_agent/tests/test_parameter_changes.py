@@ -303,29 +303,6 @@ def test_all_config_transactions_apply_live_changes_to_bound_copies(tmp_path):
     assert batch["ok"] and first.enable_self_learning is second.enable_self_learning is True
 
 
-def test_business_switch_directory_matches_next_request_after_deployment_refresh(tmp_path):
-    from agent_py_agent.agent.conversation.business_access import BusinessError
-    from agent_py_agent.agent.settings.live_switches import (
-        refresh_live_switches,
-        register_live_config,
-    )
-    from agent_py_agent.tests.test_gap_w2_intercept_actions import Harness
-
-    h = Harness(tmp_path / 'host')
-    path = _user(tmp_path, 'business_spaces_enabled: true\n')
-    h.host.config = load_config(path)
-    register_live_config(h.host.config)
-    assert h.call('spaces.list')['items'] == []
-    assert _set(path, 'business_spaces_enabled', False)['code'] == 'PARAMETER_BOUNDARY'
-    assert changes.parameter_registry()['business_spaces_enabled'].effect == 'immediate'
-    path.write_text('business_spaces_enabled: false\n', encoding='utf-8')
-    assert 'business_spaces_enabled' in refresh_live_switches(h.host.config, force=True)
-    with pytest.raises(BusinessError) as raised:
-        h.call('spaces.list')
-    assert raised.value.code == 'BUSINESS_NOT_ENABLED'
-    path.write_text('business_spaces_enabled: true\n', encoding='utf-8')
-    assert 'business_spaces_enabled' in refresh_live_switches(h.host.config, force=True)
-    assert h.call('spaces.list')['items'] == []
 
 
 def test_live_refresh_failure_reports_committed_write(tmp_path, monkeypatch):

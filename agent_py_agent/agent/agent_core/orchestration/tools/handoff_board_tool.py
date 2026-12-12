@@ -499,8 +499,8 @@ class ManageHandoffBoardTool(BaseTool):
                 try:
                     thread_obj = conv_store.threads.get(thread_id)
                     if thread_obj is not None:
-                        from ....conversation.background_team_lifecycle import background_identity
-                        if background_identity(thread_obj) is not None or getattr(thread_obj, "thread_kind", "") == "background_agent":
+                        from ....conversation.retired_business import legacy_business_thread
+                        if legacy_business_thread(thread_obj) or getattr(thread_obj, "thread_kind", "") == "background_agent":
                             is_background_agent = True
                 except Exception as lookup_exc:
                     logger.debug("handoff thread lookup failed (%s): %s", thread_id, type(lookup_exc).__name__, exc_info=True)

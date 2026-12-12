@@ -4,10 +4,10 @@ import json
 from pathlib import Path
 
 import pytest
+from agent_py_agent.cli.space_commands import BusinessClient
 
 from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact
 from agent_py_agent.agent.conversation.session_task_report import TaskTurnOutcome, close_out_turn
-from agent_py_agent.cli.space_commands import BusinessClient
 from agent_py_agent.tests.test_mega_business_api_actions import (
     background_http as background_http,
 )
@@ -49,24 +49,6 @@ def change_source(native, *, legacy=False, count=1, metadata=None):
     return BusinessClient(transport), task, paths
 
 
-def test_changes_resolve_long_unicode_result_paths_to_original_artifact_ids(background_http):
-    client, task, paths = change_source(background_http)
-    detail = client.call('tasks.get', {'task_id': task.task_id})
-    reply = client.call('changes.get', {'task_id': task.task_id})
-    assert detail['ok'] and reply['ok'], reply
-    data = reply['data']
-    assert data['evidence_refs'] == detail['data']['result_refs'] == ['art_result_0']
-    assert data['coverage'] == 'complete'
-    assert data['changes'] == [{'target_ref': 'art_result_0', 'field': 'content_digest',
-                               'before': None, 'after': hashlib.sha256(b'A').hexdigest()}]
-    assert paths[0] not in json.dumps(data, ensure_ascii=False)
-    assert client.call('changes.get', {'task_id': task.task_id, 'candidate_ref': 'art_result_0'})['ok']
-    invented = client.call('changes.get', {'task_id': task.task_id, 'candidate_ref': 'invented'})
-    assert not invented['ok'] and invented['error']['code'] == 'OBSERVATION_NOT_FOUND'
-    status, _, raw = native_request(background_http, 'POST', '/client/business',
-        {'action': 'changes.get', 'request_id': 'foreign-changes', 'params': {'task_id': task.task_id}},
-        user='business-bob')
-    assert status != 200 and 'art_result_0' not in raw.decode()
 
 
 @pytest.mark.parametrize(('legacy', 'count', 'expected'), [(True, 1, 0), (False, 102, 100)])

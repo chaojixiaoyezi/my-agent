@@ -16,7 +16,6 @@ from agent_py_agent.agent.conversation.control_commands import ConversationContr
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import (
-    business_ui_http,
     control_operation_service,
     http_handlers,
     http_lanes,
@@ -212,17 +211,6 @@ def test_result_pending_then_invalid_committed_terminal_without_waiting_for_side
         assert terminal.read_bytes() == original and not response_path.exists()
 
 
-def test_nested_prestart_budget_and_head_envelope(server, monkeypatch):
-    _, paths = server
-
-    def probe(handler, service):
-        with (locked_file_transition(paths.root / "outer", category=LockLevel.CG),
-              gateway_turn_transition(paths, "held")):
-            pytest.fail("截止后不应取得仍被占用的内层锁")
-
-    monkeypatch.setattr(business_ui_http, "handle_business_ui", probe)
-    with _hold_lock(gateway_turn_transition(paths, "held")):
-        _assert_prestart(_request(server, "HEAD", "/client/business/ui"), head=True)
 
 
 def test_started_input_replies_before_unlock_and_original_recovery_materializes_once(server):
@@ -451,24 +439,6 @@ def test_committed_sse_observes_terminal_publication_without_second_headers(serv
         client.close()
 
 
-def test_handler_still_unwinds_held_lock_after_sending_response(server, monkeypatch):
-    _, paths = server
-    left_handler = threading.Event()
-
-    def probe(handler, service):
-        handler._send_json(200, {"ok": True})
-        try:
-            with gateway_turn_transition(paths, "after-headers"):
-                pytest.fail("仍被占用的锁不应在原响应截止后授予")
-        finally:
-            left_handler.set()
-
-    monkeypatch.setattr(business_ui_http, "handle_business_ui", probe)
-    with _hold_lock(gateway_turn_transition(paths, "after-headers")):
-        status, _, data, _ = _request(server, "GET", "/client/business/ui")
-        assert status == 200 and json.loads(data)["ok"] is True
-        assert left_handler.wait(1.2)
-        assert _request(server, "GET", "/status")[0] == 200
 
 
 def test_contended_owner_does_not_block_unrelated_owner_or_status(server, monkeypatch):
