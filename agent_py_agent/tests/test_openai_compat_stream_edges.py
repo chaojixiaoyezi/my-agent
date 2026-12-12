@@ -15,6 +15,7 @@ from agent_py_agent.agent.backends.errors import (
 )
 from agent_py_agent.agent.backends.gateway_helpers import _runtime_http_error
 from agent_py_agent.agent.backends.openai_chat import OpenAICompatibleBackend
+from agent_py_agent.agent.backends.provider_headers import provider_session_scope
 
 
 @pytest.mark.parametrize(("message", "expected"), [
@@ -119,3 +120,38 @@ def test_leading_inline_thinking_is_separate_from_visible_content(stream):
         assert "".join(text for kind, text in observations if kind == "thinking") == "\nfixture thinking\n"
         assert [text for kind, text in observations if kind == "complete"] == ["\nfixture thinking\n"]
         assert [kind for kind, _ in observations].index("complete") < [kind for kind, _ in observations].index("visible")
+
+
+def test_unindexed_tool_deltas_follow_distinct_ids():
+    backend = _backend()
+    backend.request_stream = _sse(
+        _chunk({"tool_calls": [{"id": "call_a", "function": {"name": "lookup", "arguments": '{"query":'}}]}),
+        _chunk({"tool_calls": [{"id": "call_b", "function": {"name": "lookup", "arguments": '{"query":'}}]}),
+        _chunk({"tool_calls": [{"id": "call_a", "function": {"arguments": '"甲"}'}}]}),
+        _chunk({"tool_calls": [{"id": "call_b", "function": {"arguments": '"乙"}'}}]}, stop="tool_calls"),
+    )
+    result = backend.generate("fixture")
+    assert result.tool_use_blocks == [
+        {"id": "call_a", "name": "lookup", "input": {"query": "甲"}},
+        {"id": "call_b", "name": "lookup", "input": {"query": "乙"}},
+    ]
+    assert result.stop_reason == "tool_calls"
+
+
+@pytest.mark.parametrize("owner", [("local", "main", "main"), ("feishu", "user", "fixture-user")], ids=["tui", "feishu"])
+@pytest.mark.parametrize("repeat", [False, True], ids=["native-indexed", "repeated-identity"])
+def test_indexed_tool_deltas_preserve_exact_identity_and_arguments(owner, repeat):
+    backend = _backend()
+    start = {"index": 0, "id": "call_lookup", "function": {"name": "lookup", "arguments": '{"query":'}}
+    final = {"index": 0, "function": {"arguments": '"甲"}'}}
+    if repeat:
+        final["id"] = start["id"]
+        final["function"]["name"] = start["function"]["name"]
+    backend.request_stream = _sse(
+        _chunk({"tool_calls": [start]}), _chunk({"tool_calls": [final]}, stop="tool_calls"),
+    )
+    with provider_session_scope(owner, "fixture-thread"):
+        result = backend.generate("fixture")
+    assert json.dumps(result.tool_use_blocks, ensure_ascii=False, separators=(",", ":")).encode() == (
+        '[{"id":"call_lookup","name":"lookup","input":{"query":"甲"}}]'.encode()
+    )

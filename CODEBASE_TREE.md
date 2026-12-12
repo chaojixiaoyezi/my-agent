@@ -1,3 +1,8 @@
+## OpenAI 兼容接口流式解析
+
+- `agent_py_agent/agent/backends/think_prefix.py` 将供应商回复开头的思考标签与正文分流，供 SSE 和非流式响应共用。
+- `agent_py_agent/tests/test_openai_compat_stream_edges.py` 覆盖上下文溢出、流内错误、思考分流和工具调用身份。
+
 ## 调度轮次进度和恢复
 
 - `agent_py_agent/agent/scheduler/watchdog.py` 计算轮次历史预算和到期条目。
