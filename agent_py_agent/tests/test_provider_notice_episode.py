@@ -111,3 +111,24 @@ def test_chat_local_names_and_single_claim_even_during_delivery(case):
     assert b[0] == "chat-b" and "简报7" in b[1] and "简报0" not in b[1] and b[2] != a[2]
     case.settle(8, sampled=True)
     assert sorted(row[0] for row in case.sent[2:] if "已恢复" in row[1]) == ["chat-a", "chat-b"]
+
+
+def test_restart_before_and_after_notice(case):
+    from agent_py_agent.agent.scheduler.monitor_attention import clock_text
+
+    for i in range(5):
+        case.fail(i)
+    case.backoff = case.restart()
+    case.model.revision += 1
+    case.fail(5)
+    assert len(case.sent) == 1 and clock_text(100) in case.sent[0][1]
+    case.backoff = case.restart()
+    for i in range(6, 13):
+        case.fail(i)
+    assert len(case.sent) == 1
+    case.backoff = case.restart()
+    case.settle(13, sampled=True)
+    assert len(case.sent) == 2 and "已恢复" in case.sent[1][1]
+    case.backoff = case.restart()
+    case.settle(14, sampled=True)
+    assert len(case.sent) == 2

@@ -59,6 +59,7 @@ class ConversationStorage:
         self.guidance_delivered_path = self.root / "guidance_delivered.json"
         self.bindings_path = self.root / "channel_bindings.json"
         self.user_latest_path = self.root / "user_latest_threads.json"
+        self.supply_episodes_path = self.root / "supply_episodes.json"
         self.background_claims_dir = self.root / "background_claims"
         self.wake_dedupe_dir = self.wake_queue_dir / "dedupe"
         # 仅保存可重建定位；原wake/发布记录仍是责任状态的唯一权威。

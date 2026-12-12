@@ -6,7 +6,7 @@ import json
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TypeVar
 from uuid import uuid4
 
@@ -15,6 +15,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     is_provider_usage_limit_error,
 )
+from ..common.json_io import read_json_object, write_private_json_file_atomic_unlocked
 from ..model_request_selection import collect_background_samples
 
 _Report = TypeVar("_Report")
@@ -92,7 +93,7 @@ _Notify = Callable[[SupplyNotice], str]
 
 @dataclass
 class _Streak:
-    outage: tuple[str, float] = ("", 0.0)
+    binding_key: str = ""
     failures: int = 0
     delay: float = 0.0
     retry_at: float = 0.0
@@ -113,6 +114,17 @@ class _Episode:
     chats: dict[str, _Chat] = field(default_factory=dict)
 
 
+def _restore_episode(row):
+    episode = _Episode(row["first_failure_at"], row["outage_id"], row["failures"])
+    for key, group in row["chats"].items():
+        members = [tuple(member) for member in group["members"]]
+        notice = group["notice"]
+        if notice:
+            notice = SupplyNotice(**notice, members=tuple(members))
+        episode.chats[key] = _Chat(members, notice, group["label"])
+    return episode
+
+
 class ProviderSupplyBackoff:
     def __init__(self, *, base_seconds: float = 30.0, max_seconds: float = 900.0,
                  store=None, destination=None):
@@ -126,6 +138,31 @@ class ProviderSupplyBackoff:
         # 单 Gateway 内复用 owner 现有同步域。绝不跨路由查询或投递持有。
         self._guard = getattr(getattr(store, "goal_clock", None), "lock", nullcontext())
 
+        self._path = getattr(getattr(store, "storage", None), "supply_episodes_path", None)
+        if self._path:
+            with self._guard:
+                for route, row in read_json_object(self._path).items():
+                    try:
+                        self._episodes[route] = _restore_episode(row)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        _print_supply_event("provider_supply_restore_failed", {"error_type": "invalid_episode"})
+
+    def _save(self):
+        # 单 Gateway 的 owner 内串行原子替换；不写入进程内绑定、异常正文或渠道地址。
+        if not self._path:
+            return
+        payload = {}
+        for key, episode in self._episodes.items():
+            row = asdict(episode)
+            for group in row["chats"].values():
+                if group["notice"]:
+                    del group["notice"]["members"]
+            payload[key] = row
+        try:
+            write_private_json_file_atomic_unlocked(self._path, payload)
+        except OSError as exc:
+            _print_supply_event("provider_supply_save_failed", {"error_type": type(exc).__name__})
+
     # LLM: 只读本实例的 deadline；恰好到期即可尝试，就绪扫描与实际消费使用同一判据。
     # 函数用途: 判断某会话是否已结束供应冷却，不读取时钟、不领取或消费任务。
     def should_attempt(self, thread_id: str, now: float) -> bool:
@@ -135,8 +172,11 @@ class ProviderSupplyBackoff:
         streak = self._streaks.get(thread_id)
         if streak is None or now >= streak.retry_at:
             return 0.0
-        key, since = streak.outage
-        return since if key and key == supply_binding_key(agent) else 0.0
+        key = streak.binding_key
+        if not key or key != supply_binding_key(agent):
+            return 0.0
+        episode = self._episodes.get(supply_route_key(agent))
+        return episode.first_failure_at if episode else 0.0
 
     def next_attempt_at(self, thread_id: str) -> float:
         streak = self._streaks.get(str(thread_id))
@@ -150,8 +190,7 @@ class ProviderSupplyBackoff:
     ) -> dict[str, object]:
         key = str(thread_id)
         streak = self._streaks.setdefault(key, _Streak())
-        if streak.outage[0] != binding_key:
-            streak.outage = (binding_key, now)
+        streak.binding_key = binding_key
         streak.failures += 1
         # 只翻倍上次等待，封顶后不再计算不断增长的 2**n（长期断供也不能溢出）。
         streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
@@ -171,7 +210,7 @@ class ProviderSupplyBackoff:
 
     def _record_outage(self, route, chat, thread, task, now, error_type, delay, notify):
         with self._guard:
-            episode = self._episodes.setdefault(route, _Episode(now))
+            episode = self._episodes.get(route) or self._episodes.setdefault(route, _Episode(now))
             episode.first_failure_at = min(episode.first_failure_at, now)
             episode.failures += 1
             if chat:
@@ -181,6 +220,7 @@ class ProviderSupplyBackoff:
                     group.members.append(member)
             if (episode.failures < _SUPPLY_NOTICE_FAILURE_COUNT
                     or now - episode.first_failure_at < _SUPPLY_NOTICE_AFTER_SECONDS):
+                self._save()
                 return
             # 先登记全部待发送的聊天，再离开同步域逐一送达。重试复用原幂等键及任务快照。
             pending = []
@@ -194,6 +234,7 @@ class ProviderSupplyBackoff:
                 token = object()
                 if self._sending.setdefault(claim, token) is token:
                     pending.append((claim, group))
+            self._save()
         for claim, group in pending:
             with self._guard:
                 if self._episodes.get(route) is not episode:
@@ -204,6 +245,8 @@ class ProviderSupplyBackoff:
                 group.label = label
                 self._sending.pop(claim, None)
                 recovered = self._episodes.get(route) is not episode
+                if label and not recovered:
+                    self._save()
             if recovered and label:  # 模型成功与在途提醒交错时，恢复行紧跟原提醒。
                 _send_notice(notify, replace(group.notice, recovered_label=label))
 
@@ -218,6 +261,7 @@ class ProviderSupplyBackoff:
             episode = self._episodes.pop(route_key, None)
             if not episode:
                 return
+            self._save()
             notices = [replace(group.notice, recovered_label=group.label)
                        for group in episode.chats.values() if group.label]
         if notify:
