@@ -2240,7 +2240,7 @@ def _observe_gateway_execution_failure(agent, context, response, error):
         return True
     if (type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding and _matches_original_runtime_stop(context, error)
             or isinstance(error, CompactInterruptedByUser)
-            and request_binding.gateway_cancel_requested(path, context["request_id"])):
+            and _compact_request_stopped(path, context["request_id"])):
         _apply_cancelled_gateway_response(response)
         response["interruption_reason"] = "request_cancelled"
         return False
@@ -2321,6 +2321,18 @@ def _host_shutdown_resume_marker(failure: Exception | None, request_path: Path, 
             "reason_code": admission.closure.error_code}
 
 
+def _has_user_stop(current: dict) -> bool:
+    # 停止先发布工具栅栏，再投递取消；两者间的压缩检查也是正常的用户中断。
+    return current.get("cancel_requested") is True or bool(current.get("tool_stop_fence"))
+
+
+def _compact_request_stopped(path: Path, request_id: str) -> bool:
+    report = read_json_snapshot(path, context="gateway.control.compact.stop")
+    current = report.payload
+    return (report.load_error is None and bool(current)
+            and str(current.get("id") or path.stem) == request_id and _has_user_stop(current))
+
+
 # LLM: I4 同一续跑规则也覆盖被宿主停机排空打断的回合：本请求续片已被宿主停机排空取消（续片结构化事实，见
 #   request_continuation.request_host_stop_drained），回合以中断收尾（InterruptedError，或工具轮把取消收成的 interrupted 结果），
 #   且用户未对它发停止（cancel_requested / tool_stop_fence）时，不写 interrupted 终态、原样留在 processing，由下一代 Gateway
@@ -2335,7 +2347,7 @@ def _host_stop_drained_resume_marker(context, response: dict, failure: Exception
         return None
     report = read_json_snapshot(context["request_path"], context="gateway.host_stop.resume")
     current = report.payload
-    if report.load_error is not None or current.get("cancel_requested") is True or current.get("tool_stop_fence"):
+    if report.load_error is not None or _has_user_stop(current):
         return None
     return {"schema_version": "gateway_restart_resume.v1", "error_code": "INTERRUPTED",
             "reason_code": "gateway_shutdown"}

@@ -687,7 +687,8 @@ def test_expired_new_never_publishes(gateway, channel, mode):
 
 
 @pytest.mark.parametrize("channel", ["chat", "feishu"])
-def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog):
+@pytest.mark.parametrize("marker", [{"cancel_requested": True}, {"tool_stop_fence": "stop-operation"}])
+def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog, marker):
     import logging
 
     from agent_py_agent.agent.conversation.compact_guard import raise_if_compact_interrupted
@@ -696,7 +697,7 @@ def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog):
     agent, paths, _ = gateway
     request_id = "compact-stop"
     path = paths.processing / f"{request_id}.json"
-    request = {"id": request_id, "channel": channel, "execution_attempt_id": "attempt", "cancel_requested": True}
+    request = {"id": request_id, "channel": channel, "execution_attempt_id": "attempt", **marker}
     write_json_file_atomic(path, request)
     context = {"request_id": request_id, "request": request, "request_path": path}
     with pytest.raises(InterruptedError) as raised:
