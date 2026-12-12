@@ -263,6 +263,11 @@ class CapabilityConfig:
             "strict_bool": True,
         },
     )
+    # 父级在原执行轮内对待裁决申请合批做一次无工具判断，不改变用户确认规则。
+    parent_capability_review_enabled: bool = field(default=True, kw_only=True, metadata={
+        "live": True, "strict_bool": True, "deployment": True, "host_capability": True,
+        "boundary_reason": "父级额外模型调用开关，仅由部署者设置",
+    })
     # 协调代理的只读未决申请收件箱；关闭后下一轮起模型看不到也调不了（同一进程内现读生效），不影响 resolve_capability_requests 裁决。
     orchestration_pending_inbox_enabled: bool = field(
         default=True,

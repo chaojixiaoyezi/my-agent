@@ -1,24 +1,14 @@
-
+"""子代理常规能力只在当前直属权限内自动结算，具体工具调用仍走原审批。"""
 from __future__ import annotations
 
-# LLM: 子代理常规能力申请的机制层自动批(编排稳定性攻坚 §5.1 头号靶:真机 3 例
-#   A1-u2/B-u1/B-u3——子代理申请 shell/写文件后,主代理模型不调 resolve_capability_requests,
-#   子代理卡 BLOCKED 到收口 ok=False)。原则:子代理本就是主代理派的、申请的又只是
-#   "在自己任务沙箱内跑命令/写文件"这类常规能力,这种申请不需要模型裁决——机制层按
-#   客观围栏直接批,批完走既有 dispatch 续派管道(_blocked_after_capability_grant)续跑。
-#   判据全部客观、宁窄勿宽:凡涉及外部能力(mcp/network/skill)、high 风险、纯删除命令、
-#   越界路径,一律不自动批,原样走父级裁决(resolve_capability_requests / capability route)。
-#   改动时同步检查 agent_core/capability_request_tool.py(接入点)、
-#   agent_core/orchestration/dispatch/capability_auto_sweep.py(wake 端兜底)、
-#   tests/test_capability_auto_grant.py。
-"""Mechanism-level auto-grant for routine subagent capability requests."""
-
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ..concurrency.exceptions import ConcurrencyConflictError
 from ..tooling.write_boundary import WRITE_TOOL_NAMES
 from .capability_scope import (
+    CapabilityOwnerScopeViolation,
     _delete_only_request,
     capability_request_declares_target,
     grant_command_allowlist,
@@ -26,7 +16,7 @@ from .capability_scope import (
     scoped_constraints,
 )
 from .model_capabilities import capability_request_counts_as_open
-from .services.lifecycle import RecordCapabilityGrantParams
+from .services.lifecycle import CapabilityTargetChanged, RecordCapabilityGrantParams
 
 # 常规内置工具:读/写/跑命令,全部只作用于文件系统围栏内,由 owner 墙 + 沙箱兜底。
 ROUTINE_GRANT_TOOLS = frozenset(
@@ -121,7 +111,26 @@ def _routine_request_blockers(task: Any, request: Any, extra_safe_roots: tuple[s
 
 # 函数用途: task 自己的工作区根(原始文本,fallback path_scope 与围栏判定共用)。
 def _task_root_text(task: Any) -> str:
+    if getattr(task, "parent_id", ""):
+        return str(getattr(task, "agent_run_workspace_dir", "") or "").strip()
     return str(getattr(task, "task_workspace_dir", "") or getattr(task, "task_dir", "") or "").strip()
+
+
+def _assigned_work_roots(task):
+    """共享任务根和代理状态目录不能因宽泛的委派上限变成孩子的输出根。"""
+    own = Path(task.agent_run_workspace_dir or "")
+    if not own.is_absolute() or own.resolve() != own or own == Path(task.task_workspace_dir or ""):
+        return []
+    roots = [own]
+    shared = Path(task.task_workspace_dir)
+    constraints = task.attributes.get("delegation_constraints") or {}
+    outputs = constraints.get("allowed_output_dirs") if isinstance(constraints, dict) else None
+    for raw in outputs if isinstance(outputs, (tuple, list)) else ():
+        root = Path(raw)
+        if (root.is_absolute() and root.resolve() == root and not shared.is_relative_to(root)
+                and not own.is_relative_to(root) and not root.is_relative_to(own.parent)):
+            roots.append(root)
+    return roots
 
 
 # 函数用途: 申请里显式给出的路径范围(path_scope+cwd_scope,去空去重)。
@@ -138,45 +147,359 @@ def _shell_capability_requested(request: Any) -> bool:
     return capability_type in _SHELL_HINTS or needed in _SHELL_HINTS
 
 
-# LLM: record_capability_grant is the sole atomic resolution boundary: it marks the exact request
-# GRANTED, appends one idempotent grant and updates dispatch readiness under the canonical guard.
-# Never pre-save a detached task snapshot here; that was the lost-update race with runner result.
-# 函数用途: 对一条 OPEN 申请执行机制层自动批;不符合判据或找不到请求返回 None。
-def auto_grant_routine_request(
-    manager: Any,
-    run_id: str,
-    request_id: str,
-    *,
-    extra_safe_roots: tuple[str, ...] = (),
-) -> Any | None:
+@dataclass(frozen=True)
+class CapabilitySettlement:
+    grant: Any = None
+    reason_code: str = ""
+    message: str = ""
+    escalation_target: str = "parent"
+
+
+def _scope_denial(task, tools, paths):
+    permissions = task.effective_permissions
+    if set(tools).intersection(permissions.get("disabled_tools", ())):
+        return "PARENT_TOOL_UNAVAILABLE"
+    if permissions.get("shell_access_mode") == "restricted" and (
+        "run_command" in tools or WRITE_TOOL_NAMES.intersection(tools)
+    ):
+        return "RESTRICTED_PARENT"
+    constraints = task.attributes.get("delegation_constraints")
+    if constraints is None:
+        return ""
+    if not isinstance(constraints, dict) or constraints.get("actor_runtime", "native") != "native":
+        return "DELEGATION_SCOPE_UNPROVEN"
+    permitted = constraints.get("permitted_tools")
+    if permitted and not set(tools).issubset(permitted):
+        return "DELEGATION_TOOL_LIMIT"
+    if "run_command" in tools and constraints.get("prohibited_actions"):
+        return "DELEGATION_COMMAND_LIMIT"
+    # 精确文件清单不能作为整棵目录的授权依据。
+    writes = bool(WRITE_TOOL_NAMES.intersection(tools) or "run_command" in tools)
+    roots = constraints.get("allowed_output_dirs", ())
+    if writes and (roots or constraints.get("exact_write_set")):
+        if any(not _within_any(p, [Path(r) for r in roots]) for p in paths):
+            return "DELEGATION_WRITE_LIMIT"
+    inputs = constraints.get("allowed_read_inputs", ())
+    if inputs and any(not _within_any(p, [Path(r) for r in (*inputs, *roots)]) for p in paths):
+        return "DELEGATION_READ_LIMIT"
+    return ""
+
+
+def _work_roots(task, owner):
+    from ..path_access_policy import active_delegable_roots, recorded_delegable_scope
+
+    scope = recorded_delegable_scope(task.delegable_scope_record)
+    if scope is None or scope.owner_id != task.owner or scope.owner_root != owner:
+        return ()
+    return active_delegable_roots(scope, purpose="grant")
+
+
+def _check_inheritance(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset(), audit=None):
+    from ..contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
+    from ..path_access_policy import TASK_ROOT_LAYOUT, PathAccessPolicy, task_root_containing
+    from ..settings.owner_permission_config import read_owner_tool_policy
+    from ..user_space.approval_mode import deployment_approval_config
+    from .capability_scope import partition_capability_paths_by_owner
+    from .direct_parent_lifecycle import direct_child_scope_matches
+    from .models import task_has_ended_status, task_status_in
+
+    home = getattr(manager, "home_paths", None)
+    if (home is None or not task.owner or task.owner != manager.owner_id or task.owner != home.owner_id
+            or str(home.owner_home_dir) != manager.owner_scope_root or task_status_in(task.status, SUBAGENT_TERMINAL_STATUSES)):
+        return _defer("OWNER_OR_RUN_MISMATCH")
+    policy = read_owner_tool_policy(home)
+    disabled = policy.get("disabled_tools", [])
+    if not isinstance(disabled, list) or set(tools).intersection(disabled):
+        return _defer("PARENT_TOOL_UNAVAILABLE")
+    if outside_task or audit is not None:
+        mode = policy.get("permission_mode") or deployment_approval_config(home).owner_default_permission_mode
+        if outside_task and mode not in {"auto", "full-access"}:
+            return _defer("OWNER_CONFIRMATION_REQUIRED")
+        if audit is not None:
+            audit["permission_mode"] = mode
+    if partition_capability_paths_by_owner(manager, task, paths).rejected_paths:
+        return _defer("PATH_OUTSIDE_OWNER_SCOPE")
+    gate = PathAccessPolicy.from_values(owner_scope_root=home.owner_home_dir, agent_home_root=home.root)
+    writes = WRITE_TOOL_NAMES.intersection(tools) or "run_command" in tools
+    external = _work_roots(task, home.owner_home_dir)
+    outside_owner = []
+    if writes:
+        own = _assigned_work_roots(task)
+        forbidden = [Path(r).resolve() for r in (*task.forbidden_write_roots, *task.locked_files)]
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_absolute() or path.resolve() != path:
+            return _defer("CAPABILITY_PATH_CHANGED")
+        if writes:
+            # 子代理执行门允许更具体的根覆盖祖先禁写项，故在生成根之前先核对全部任务命名空间。
+            if (path == home.owner_home_dir or _within_any(raw, forbidden)
+                    or any(root.is_relative_to(path) for root in forbidden)):
+                return _defer("PARENT_WRITE_LIMIT")
+            if path.is_relative_to(home.owner_home_dir):
+                namespace = path.relative_to(home.owner_home_dir).parts[0].casefold()
+                if any(namespace == name for name, _ in TASK_ROOT_LAYOUT):
+                    task_root = task_root_containing(path, home.owner_home_dir)
+                    if not any(task_root in root.parents and path.is_relative_to(root) for root in own):
+                        return _defer("PARENT_WRITE_LIMIT")
+        if not path.is_relative_to(home.owner_home_dir):
+            outside_owner.append(path)
+            if not any(path.is_relative_to(root) for root in external):
+                return _defer("PATH_OUTSIDE_OWNER_SCOPE")
+        decision = gate.check_with_external_roots(path, external)
+        if writes and decision.allowed:
+            decision = gate.host_write_decision(path)
+        if not decision.allowed:
+            return _defer(decision.code, decision.message)
+    if audit is not None:
+        audit["matched_rule"] = ("delegated_external_root" if outside_owner else
+                                 "owner_workspace" if outside_task else "assigned_workspace")
+    if denial := _scope_denial(task, tools, paths):
+        return _defer(denial)
+    if source == "parent_creation_runtime_snapshot":
+        from ..tooling.registry_auth import creation_snapshot_tool_grants
+        from .capability_scope import task_creation_tool_authority
+
+        if task.parent_id != task.root_id:
+            return _defer("PARENT_RUN_MISSING")
+        snapshot = task_creation_tool_authority(task)
+        if audit is not None:
+            audit["parent_snapshot_hash"] = snapshot.get("snapshot_hash", "")
+        held = creation_snapshot_tool_grants(snapshot)
+        return None if set(tools).issubset(held) else _defer("PARENT_AUTHORITY_UNPROVEN")
+    if source != "parent_run_execution_context":
+        return _defer("PARENT_AUTHORITY_UNPROVEN")
+    if task.parent_id in ancestors or task.parent_id == task.id:
+        return _defer("PARENT_RUN_MISMATCH")
+    parent = manager.load(task.parent_id)
+    if not direct_child_scope_matches(parent, task) or task_has_ended_status(parent):
+        return _defer("PARENT_RUN_MISMATCH")
+    if audit is not None:
+        audit["parent_state_revision"] = parent.state_revision
+    if outside_owner:
+        parent_roots = _work_roots(parent, home.owner_home_dir)
+        if any(not any(p.is_relative_to(root) for root in parent_roots) for p in outside_owner):
+            return _defer("PATH_OUTSIDE_OWNER_SCOPE")
+    if denial := _scope_denial(parent, tools, paths):
+        return _defer(denial)
+    from .capability_authority import task_tool_authority
+    from .services.runner_context_service import _runner_allowed_tools
+
+    # 仅由临时授权提供的工具必须仍然有效，且整份路径范围都在原授权内。
+    valid = [g for g in current_context_grants(manager, parent, ancestors=ancestors | {task.id})
+             if g.path_scope and all(Path(r).resolve() == Path(r) for r in g.path_scope)
+             and all(_within_any(path, [Path(r) for r in g.path_scope]) for path in paths)
+             and not g.command_allowlist and not g.network_scope]
+    if writes:
+        roots = _task_safe_roots(parent, parent.allowed_write_roots)
+        roots.extend(Path(r) for g in valid if WRITE_TOOL_NAMES.intersection(g.tools) for r in g.path_scope)
+        denied = [Path(r).resolve() for r in (*parent.forbidden_write_roots, *parent.locked_files)]
+        if any(not _within_any(p, roots) or _within_any(p, denied)
+               or any(r.is_relative_to(p) for r in denied) for p in paths):
+            return _defer("PARENT_WRITE_LIMIT")
+    held = _runner_allowed_tools(parent, task_tool_authority(parent, grants=valid)[0])
+    return None if set(tools).issubset(held) else _defer("PARENT_TOOL_UNAVAILABLE")
+
+
+def _authority_denial(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset(), audit=None):
+    try:
+        return _check_inheritance(manager, task, tools, paths, outside_task=outside_task, source=source, ancestors=ancestors, audit=audit)
+    except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+        return _defer("PARENT_AUTHORITY_UNPROVEN")
+
+
+def _defer(code, message=""):
+    if not message:
+        message = {
+            "no_structured_capability_target": "请明确申请的工具、命令或路径。",
+            "no_effective_routine_grant": "只给路径无法确定要授权的操作。请补充精确工具名或命令。",
+            "no_task_workspace": "没有可核实的任务目录，请由父级确认工作区。",
+            "mcp_tools_requested": "申请包含 MCP 工具，请父级核对接入和授权范围。",
+            "network_scope_requested": "申请包含网络目标，请父级核对允许访问的目标和网络策略。",
+            "skills_requested": "申请包含技能，请父级核对可用技能及其准确标识。",
+            "capability_type_not_routine": "外部能力需核对接入范围，请父级确认所需服务或技能。",
+            "non_routine_tools": "申请包含非常规工具，请父级核对工具和允许的动作。",
+            "high_risk": "申请标记为高风险，请父级核对具体操作，需用户确认时保留原审批。",
+            "delete_only_request": "删除命令不能自动授权，请父级核对目标并改用任务回收站。",
+            "path_out_of_sandbox": "路径超出可继承目录，请改写任务输出目录，由父级核对最终位置。",
+            "PATH_OUTSIDE_OWNER_SCOPE": "目录不属于当前用户或已授权的工作根，请改用任务输出目录。",
+            "OWNER_CONFIRMATION_REQUIRED": "用户当前使用确认模式，请父级先核对任务目录外的操作。",
+            "OWNER_OR_RUN_MISMATCH": "任务已结束或归属不一致，请核对当前用户和运行编号。",
+            "PARENT_WRITE_LIMIT": "直属父级没有目标目录写权，请改用现有写入范围。",
+            "PARENT_RUN_MISSING": "无法读取直属父任务，请核对派发关系。",
+            "PARENT_RUN_MISMATCH": "父任务已结束或谱系不匹配，请由当前直属父级重新核对派发关系。",
+            "PARENT_AUTHORITY_UNPROVEN": "无法核实父级权限，请父级核对当前任务和用户策略。",
+            "PARENT_TOOL_UNAVAILABLE": "当前策略或父级授权不含所需工具，请改用已有工具。",
+            "RESTRICTED_PARENT": "当前执行模式受限，请改用只读工具或由父级申请授权。",
+            "DELEGATION_SCOPE_UNPROVEN": "无法核实委派约束，请父级确认本次任务范围。",
+            "DELEGATION_TOOL_LIMIT": "工具超出委派清单，请父级核对允许使用的工具。",
+            "DELEGATION_COMMAND_LIMIT": "委派限制了命令操作，请父级核对禁止动作。",
+            "DELEGATION_WRITE_LIMIT": "路径超出委派写入目录，请改用已分配的输出目录。",
+            "DELEGATION_READ_LIMIT": "路径超出委派读取范围，请由父级提供已授权输入。",
+            "CAPABILITY_PATH_CHANGED": "路径指向已变化，请重新核对实际目录。",
+        }[code]
+    return CapabilitySettlement(reason_code=code, message="未自动授权。" + message)
+
+
+def settle_capability_request(manager, run_id, request_id, *, registry=None, extra_safe_roots=()):
+    from .capability_scope import direct_parent_tool_authority
+    from .role_templates import active_model_subagent_tools
+
     task = manager.load(run_id)
-    request = _open_request(task, request_id)
-    if request is None:
-        return None
+    request = next((item for item in task.capability_requests if item.id == request_id), None)
+    if request is None or request.from_run_id != task.id or request.status not in {"OPEN", "GRANTED"}:
+        return _defer("CAPABILITY_REQUEST_CHANGED", "申请已变化，请查看当前申请状态，勿重复提交。")
+    roots = _assigned_work_roots(task) if task.parent_id else _task_safe_roots(task, ())
+    outside = any(not _within_any(p, roots) for p in _requested_paths(request))
+    # 只有真实委派边可以继承。额外候选根还须逐项通过原路径门、父权限和用户当前策略。
+    home = getattr(manager, "home_paths", None)
+    if task.parent_id and home is not None:
+        extra_safe_roots = (*extra_safe_roots, str(home.owner_home_dir), *_work_roots(task, home.owner_home_dir))
     assessment = assess_routine_capability_request(task, request, extra_safe_roots=extra_safe_roots)
+    if (task.parent_id and request.path_scope and not request.requested_commands and not request.cwd_scope
+            and assessment.blockers == ["no_effective_routine_grant"]):
+        # 仅申请目录时只能沿用已有文件工具，不能凭目录推导新增工具或命令。
+        held = manager.runner_context.build_execution_context(task.id).allowed_tools
+        existing = [name for name in held if name in ROUTINE_GRANT_TOOLS and name != "run_command"]
+        if existing:
+            assessment = assess_routine_capability_request(
+                task, replace(request, requested_tools=existing), extra_safe_roots=extra_safe_roots)
     if not assessment.eligible:
-        return None
-    grant = manager.lifecycle.record_capability_grant(
-        run_id,
-        RecordCapabilityGrantParams(
-            request_id=request_id,
-            grant_type=str(getattr(request, "capability_type", "") or "generic"),
-            tools=assessment.tools,
-            command_allowlist=assessment.command_allowlist,
-            reason="机制层自动批:常规能力(shell/读写)且范围全在任务沙箱内,无需父级裁决。",
-            constraints=scoped_constraints(request),
-            path_scope=assessment.path_scope,
-            output_budget=dict(getattr(request, "output_budget", {}) or {}),
-            risk_level=str(getattr(request, "risk_level", "") or ""),
-            request_scope={**request_scope_snapshot(request), "resolved_by": "capability_auto_grant"},
-        ),
+        code = assessment.blockers[0].partition(":")[0]
+        return _defer(code)
+    proof = {}
+    if task.parent_id:
+        tools = active_model_subagent_tools(assessment.tools)
+        authority = direct_parent_tool_authority(manager, task, tools)
+        if authority.snapshot_error_code or authority.unavailable_tools or not set(assessment.tools) <= set(tools):
+            return _defer(authority.snapshot_error_code or "PARENT_TOOL_UNAVAILABLE",
+                          "无法核实直属父级当前拥有所需工具，未授权。")
+        if registry is None:
+            return _defer("PARENT_AUTHORITY_UNPROVEN", "缺少当前工具目录，未授权。请由直属父级核对工具权限。")
+        try:
+            current = registry.runtime_snapshot(allowed_tools=tools, run_id=task.parent_id, wait_for_mcp=False)
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            return _defer("PARENT_AUTHORITY_UNPROVEN", "无法核实当前工具目录，未授权。请由直属父级核对工具权限。")
+        if not set(tools).issubset(current.available_tool_names):
+            return _defer("PARENT_TOOL_UNAVAILABLE", "当前工具目录已收窄，未授权。请由父级核对可用工具后调整方案。")
+        denial = _authority_denial(manager, task, tools, assessment.path_scope,
+                                   outside_task=outside, source=authority.authority_source, audit=proof)
+        if denial:
+            return denial
+        proof.update(parent_tool_authority=authority.to_dict(), outside_task=outside)
+    if request.status == "GRANTED":
+        for grant in current_context_grants(manager, task):
+            if grant.request_id == request_id and grant.request_scope.get("resolved_by") == "capability_auto_grant":
+                return CapabilitySettlement(grant)
+        return _defer("CAPABILITY_GRANT_CHANGED", "授权已变更，请核对当前授权记录。")
+    params = RecordCapabilityGrantParams(
+        request_id=request_id, expected_revision=task.state_revision,
+        grant_type=str(request.capability_type or "generic"),
+        tools=assessment.tools,
+        command_allowlist=assessment.command_allowlist,
+        reason="宿主已核对常规能力与授权范围，具体调用仍须通过工具执行门。",
+        constraints=scoped_constraints(request),
+        path_scope=assessment.path_scope,
+        output_budget=dict(request.output_budget or {}),
+        risk_level=str(request.risk_level or ""),
+        request_scope={**request_scope_snapshot(request), "resolved_by": "capability_auto_grant", **proof},
     )
+    try:
+        grant = manager.lifecycle.record_capability_grant(run_id, params)
+    except (CapabilityTargetChanged, CapabilityOwnerScopeViolation):
+        return _defer("CAPABILITY_PATH_CHANGED")
+    except ConcurrencyConflictError:
+        return _defer("CAPABILITY_REQUEST_CHANGED", "任务版本已变化，未按旧权限授权。请查看当前申请，勿重复提交。")
     _append_auto_grant_work_log(manager, run_id, request_id, assessment)
-    return grant
+    return CapabilitySettlement(grant)
+
+
+def explicit_inheritance_denial(manager, task, tools, paths, authority):
+    """父级显式授予文件工具同样受当前目录权限约束，用户确认仍由具体调用处理。"""
+    from .role_templates import active_model_subagent_tools
+
+    required = active_model_subagent_tools(tools)
+    if not set(required).issubset(authority.grantable_tools):
+        return _defer("PARENT_TOOL_UNAVAILABLE")
+    return _authority_denial(manager, task, required, paths,
+                             outside_task=False, source=authority.authority_source)
+
+
+def auto_grant_routine_request(manager, run_id, request_id, *, extra_safe_roots=()):
+    return settle_capability_request(manager, run_id, request_id, extra_safe_roots=extra_safe_roots).grant
+
+
+def inherited_grant_denial(manager, task, grant, *, ancestors=frozenset()):
+    from .role_templates import active_model_subagent_tools
+
+    scope = grant.request_scope
+    if not isinstance(scope, dict) or "outside_task" not in scope:
+        return None
+    proof = scope.get("parent_tool_authority")
+    if (not isinstance(proof, dict) or task.parent_id != proof.get("parent_run_id")
+            or not set(grant.tools).issubset(proof.get("grantable_tools", ()))):
+        return _defer("PARENT_AUTHORITY_UNPROVEN")
+    return _authority_denial(manager, task, active_model_subagent_tools(grant.tools),
+        grant.path_scope, outside_task=scope.get("outside_task") is not False,
+        source=proof.get("authority_source"), ancestors=ancestors)
+
+
+def current_context_grants(manager, task, *, ancestors=frozenset(), now=None, denials=None, registry=None):
+    """只读投影。只有当前执行轮可将自己的失效授权重新交给父级。"""
+    from .capability_authority import valid_task_grants
+
+    for grant in valid_task_grants(task, now=now):
+        denial = inherited_grant_denial(manager, task, grant, ancestors=ancestors)
+        if (denial is None and registry is not None and "outside_task" in (grant.request_scope or {})
+                and set(grant.tools).intersection(getattr(registry, "disabled_tool_names", ()))):
+            denial = _defer("PARENT_TOOL_UNAVAILABLE")
+        if denial is None:
+            yield grant
+        elif denials is not None:
+            denials[grant.request_id] = denial
+
+
+def requeue_revoked_grants(manager, task, denials):
+    """保留原终态和授权证据。用同一次 CAS 截止失效授权并登记新的申请号。"""
+    import time
+
+    from .capability_request_identity import find_equivalent_capability_request
+    from .models import task_has_ended_status
+    from .utils import _new_id
+
+    if (task_has_ended_status(task) or not task.parent_id or task.owner != manager.owner_id
+            or task.owner != manager.home_paths.owner_id):
+        return []
+    originals = {r.id: r for r in task.capability_requests
+                 if r.status == "GRANTED" and r.from_run_id == task.id and r.id in denials}
+    if not originals:
+        return []
+    renewed = []
+
+    def renew(current):
+        now = time.time()
+        for grant in current.capability_grants:
+            original = originals.get(grant.request_id)
+            proof = (grant.request_scope or {}).get("parent_tool_authority")
+            if (not original or grant.grant_to_run_id != current.id or not isinstance(proof, dict)
+                    or proof.get("parent_run_id") != current.parent_id or grant.request_scope.get("revoked_reason_code")):
+                continue
+            denial = denials[original.id]
+            pending = find_equivalent_capability_request(current.capability_requests, original)
+            if pending is None:
+                pending = replace(original, id=_new_id("capreq"), status="OPEN", created_at=now)
+                current.capability_requests.append(pending)
+                renewed.append((pending, denial))
+            grant.expires_at = now
+            grant.request_scope = {**grant.request_scope, "revoked_reason_code": denial.reason_code,
+                                   "revoked_message": denial.message, "replacement_request_id": pending.id}
+            current.updated_at = now
+
+    committed = manager.mutate(task.id, renew, expected_revision=task.state_revision)
+    return [(committed, request, denial) for request, denial in renewed]
 
 
 # 函数用途: 该 run 所有 OPEN 申请逐条尝试自动批,返回批成的 grant 列表(wake 端兜底用)。
-def auto_grant_open_requests(manager: Any, run_id: str, *, extra_safe_roots: tuple[str, ...] = ()) -> list[Any]:
+def auto_grant_open_requests(manager: Any, run_id: str, *, registry=None, extra_safe_roots: tuple[str, ...] = ()) -> list[Any]:
     try:
         task = manager.load(run_id)
     except FileNotFoundError:
@@ -190,7 +513,7 @@ def auto_grant_open_requests(manager: Any, run_id: str, *, extra_safe_roots: tup
     for request_id in open_ids:
         if not request_id:
             continue
-        grant = auto_grant_routine_request(manager, run_id, request_id, extra_safe_roots=extra_safe_roots)
+        grant = settle_capability_request(manager, run_id, request_id, registry=registry, extra_safe_roots=extra_safe_roots).grant
         if grant is not None:
             grants.append(grant)
     return grants
@@ -209,16 +532,6 @@ def _task_safe_roots(task: Any, extra_safe_roots: tuple[str, ...]) -> list[Path]
         if text:
             roots.append(Path(text).expanduser().resolve(strict=False))
     return roots
-
-
-def _open_request(task: Any, request_id: str) -> Any | None:
-    for item in getattr(task, "capability_requests", None) or []:
-        if str(getattr(item, "id", "") or "") != request_id:
-            continue
-        if capability_request_counts_as_open(getattr(item, "status", "OPEN")):
-            return item
-        return None
-    return None
 
 
 def _within_any(raw: str, roots: list[Path]) -> bool:
@@ -261,6 +574,8 @@ def _append_auto_grant_work_log(manager: Any, run_id: str, request_id: str, asse
 __all__ = [
     "ROUTINE_GRANT_TOOLS",
     "RoutineGrantAssessment",
+    "settle_capability_request",
+    "current_context_grants",
     "assess_routine_capability_request",
     "auto_grant_open_requests",
     "auto_grant_routine_request",

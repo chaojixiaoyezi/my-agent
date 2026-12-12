@@ -151,6 +151,10 @@ def scheduled_child_create_params(
     *,
     sibling_index: int,
 ) -> CreateRunParams:
+    from ...capability_auto_grant import current_context_grants
+
+    if parent.capability_grants:
+        parent = replace(parent, capability_grants=list(current_context_grants(manager, parent)))
     params = _child_create_params(parent, spec, sibling_index=sibling_index)
     repo = getattr(manager, "runtime_db", None)
     resolver = getattr(repo, "parent_execution_ref", None)

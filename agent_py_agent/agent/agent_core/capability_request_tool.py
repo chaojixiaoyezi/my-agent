@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ..common import hot_json
@@ -94,12 +94,20 @@ class CapabilityRequestTool(BaseTool):
                 f"run_id 不存在: {request.run_id}",
                 error_code="TOOL_INVALID_ARGUMENTS",
             )
-        # 常规能力(shell/写自己任务沙箱)机制层自动批,不再等主代理模型手动 resolve——
-        # 真机 3 例(A1-u2/B-u1/B-u3)主代理不批导致子代理卡 BLOCKED 到收口失败。
-        from ..subagents.capability_auto_grant import auto_grant_routine_request
+        from ..subagents.capability_auto_grant import settle_capability_request
 
-        auto_grant = auto_grant_routine_request(self.agent.subagents, request.run_id, record.id)
-        if auto_grant is not None:
+        settlement = settle_capability_request(
+            self.agent.subagents, request.run_id, record.id, registry=getattr(self.agent, "tools", None),
+        )
+        if record.status == "GRANTED" and settlement.grant is None:
+            renewed = renew_inherited_requests(self.agent, request.run_id, {record.id})
+            if renewed:
+                record, settlement = renewed[0]
+                payload = self._request_payload(request.run_id, record, settlement)
+                payload.update(scope_resolution_payload(request.scope_resolution))
+                return _capability_ok(payload, refresh_runtime=False)
+        auto_grant = settlement.grant
+        if auto_grant is not None and record.status == "OPEN":
             # S-C2 修复：auto_grant 直接批的路径不走 dispatch/capability_route，
             # 不会触发 capability_followup 的 grant wake；若子代理模型未按
             # next_action 收尾 BLOCKED，将无人唤醒它续跑（真机实测卡死→CANCELLED）。
@@ -116,44 +124,33 @@ class CapabilityRequestTool(BaseTool):
                 logging.getLogger(__name__).warning(
                     "capability auto-grant wake failed (run_id=%s)", request.run_id, exc_info=True
                 )
-        if auto_grant is None:
-            # R4 子项②：提交即推送父级（observation + wake），主代理不再对未决请求失明。
-            from ..subagents.runner_completion_wake import (
-                has_persisted_subagent_parent,
-                notify_parent_on_capability_request,
-            )
-
-            authority = direct_parent_tool_authority(
-                self.agent,
-                self.agent.subagents.load(request.run_id),
-                requested_capability_tool_names(record),
-            )
-            notify_parent_on_capability_request(
-                self.agent.subagents,
-                self.agent.subagents.load(request.run_id),
-                record,
-                parent_tool_authority=authority.to_dict(),
-            )
-            if has_persisted_subagent_parent(self.agent.subagents.load, self.agent.subagents.load(request.run_id)):
-                # 申请已经耐久记录：沿原直属等待CAS与执行轮栅栏接续父级，不给根会话越级广播。
-                from .runner.worker import _resume_direct_parent_after_session
-
-                _resume_direct_parent_after_session(self.agent, request.run_id)
-        payload = self._request_payload(request.run_id, record, auto_grant)
+        if auto_grant is None and record.status == "OPEN":
+            settlement = _notify_parent(self.agent, self.agent.subagents.load(request.run_id), record, settlement)
+        payload = self._request_payload(request.run_id, record, settlement)
         payload.update(scope_resolution_payload(request.scope_resolution))
         return _capability_ok(payload, refresh_runtime=auto_grant is not None)
 
     # LLM: 响应字段是能力申请状态的结构化事实；自动授权分支只说明宿主将刷新
     # 上下文，不能再要求模型伪装 BLOCKED 或自行调度一个恢复流程。
     # 函数用途: 按“自动批成/待父级裁决”两种结局构造工具响应，供模型和宿主共同消费。
-    def _request_payload(self, run_id: str, record: object, auto_grant: object) -> dict[str, object]:
+    def _request_payload(self, run_id: str, record: object, settlement: object) -> dict[str, object]:
+        auto_grant = settlement.grant
+        if auto_grant is None and record.status != "OPEN":
+            return {
+                "request_id": record.id, "run_id": run_id, "status": record.status,
+                "effective": False, "reason_code": settlement.reason_code,
+                "next_action": "review_grant_scope",
+                "message": settlement.message + " 历史记录没有重新排队，请核对当前范围后调整申请。",
+            }
         if auto_grant is None:
             return {
                 "request_id": record.id,
                 "run_id": run_id,
                 "status": record.status,
                 "next_action": "route_capability_request",
-                "message": "已记录 OPEN capability_request；请停止伪造能力结果，并在最终结果块写 status=PENDING_CAPABILITY_REQUEST 或 BLOCKED。",
+                "reason_code": settlement.reason_code,
+                "message": settlement.message + " 本次未执行工具，请在结果块写 status=BLOCKED。",
+                "escalation_target": settlement.escalation_target,
             }
         return {
             "request_id": record.id,
@@ -164,11 +161,68 @@ class CapabilityRequestTool(BaseTool):
             "granted_path_scope": list(getattr(auto_grant, "path_scope", []) or []),
             "next_action": "runtime_context_refresh",
             "message": (
-                "常规能力已机制层自动授权（范围=你自己的任务沙箱）。授权在续跑时生效："
+                "已授权所列工具和路径，具体调用仍须通过执行检查。"
                 "宿主会在当前工具边界结束这份不可变工具快照，并自动从下一工作片带新权限"
                 "继续同一任务；不要伪造能力结果、不要在当前工作片原地重试。"
             ),
         }
+
+
+def renew_inherited_requests(agent, run_id, request_ids, *, attempt_id=None):
+    """在刷新锁外重读，只有原执行轮和原申请可以触发一次新通知。"""
+    from ..concurrency.exceptions import ConcurrencyConflictError
+    from ..subagents.capability_auto_grant import current_context_grants, requeue_revoked_grants
+
+    manager = agent.subagents
+    for _ in range(2):
+        task = manager.load(run_id)
+        if attempt_id is not None and (task.runner_active_attempt_id != attempt_id or task.status != "RUNNING"):
+            return []
+        denied = {}
+        list(current_context_grants(manager, task, denials=denied, registry=agent.tools))
+        selected = {key: denied[key] for key in request_ids if key in denied}
+        if not selected:
+            return []
+        try:
+            renewed = requeue_revoked_grants(manager, task, selected)
+        except ConcurrencyConflictError:
+            continue
+        return [(record, _notify_parent(agent, child, record, denial)) for child, record, denial in renewed]
+    logging.getLogger(__name__).warning("任务版本连续变化，未重排授权申请，请核对当前任务的未决申请。")
+    return []
+
+
+def _notify_parent(agent, child, record, settlement):
+    # R4 子项②：提交即推送父级（observation + wake），主代理不再对未决请求失明。
+    from ..subagents.runner_completion_wake import (
+        has_persisted_subagent_parent,
+        notify_parent_on_capability_request,
+    )
+
+    manager = agent.subagents
+    authority = direct_parent_tool_authority(agent, child, requested_capability_tool_names(record))
+    nested = has_persisted_subagent_parent(manager.load, child)
+    if authority.unavailable_tools or settlement.reason_code in {
+        "PARENT_TOOL_UNAVAILABLE", "PARENT_WRITE_LIMIT", "OWNER_CONFIRMATION_REQUIRED",
+    }:
+        onward = nested and settlement.reason_code != "OWNER_CONFIRMATION_REQUIRED"
+        target = "parent_of_parent" if onward else "owner"
+        step = ("请直属父级先用 capability_request 向上级申请缺少的范围，获批后再裁决。"
+                if onward else "请主代理改用已有权限，确需扩大范围时请用户在会话中决定。")
+        names = "、".join(authority.unavailable_tools)
+        message = settlement.message + (f" 缺少工具 {names}。" if names else "") + step
+        settlement = replace(settlement, message=message, escalation_target=target)
+    notify_parent_on_capability_request(
+        manager, child, record,
+        parent_tool_authority={**authority.to_dict(), "deferred_reason_code": settlement.reason_code,
+                               "escalation_target": settlement.escalation_target, "next_action": settlement.message},
+    )
+    if nested:
+        # 申请已经耐久记录：沿原直属等待CAS与执行轮栅栏接续父级，不给根会话越级广播。
+        from .runner.worker import _resume_direct_parent_after_session
+
+        _resume_direct_parent_after_session(agent, child.id)
+    return settlement
 
 
 def build_capability_request_model_spec() -> ToolModelSpec:
@@ -180,9 +234,8 @@ def build_capability_request_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=_TOOL_NAME,
         description=(
-            "为当前 subagent run 提交能力申请。常规能力（shell/读写自己任务沙箱）"
-            "会被机制层立即自动授权并安排续跑；外部能力（网络/MCP/skill/越界路径/高风险）"
-            "记录为待父级处理，本工具自身不执行任何工具。"
+            "为当前子代理申请能力。父级权限内的常规命令和文件操作可由宿主直接授权；"
+            "外部能力、越界路径和高风险申请由父级处理。本工具不执行所申请的操作。"
         ),
         input_schema=schema,
         hints=ToolModelHints(

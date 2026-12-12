@@ -936,8 +936,8 @@ def _host_write_block(resolved: Path, agent_home_root: Path) -> PathAccessDecisi
         return PathAccessDecision(
             False, "PATH_HOST_STATE_WRITE_BLOCKED",
             "宿主运行状态（runtime.db 等权威账本、Owner级 skills/ 与家目录根 .agents/skills/、能力包核验记录）只由宿主写，模型工具不能改；"
-            f"{_ordinary_skill_hint(target, agent_home_root)}，固化脚本与工作流请用 scripts / workflows 工具"
-            f"（勿对普通 Skill/工作流调 package_build），任务与运行状态经对应宿主工具改变，读取不受影响: target={resolved}", str(state))
+            f"{_ordinary_skill_hint(target, agent_home_root)}，固定脚本请用 scripts 工具"
+            f"（勿对普通 Skill 调 package_build），任务与运行状态经对应宿主工具改变，读取不受影响: target={resolved}", str(state))
     return None
 
 

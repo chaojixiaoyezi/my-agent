@@ -365,18 +365,19 @@ def auto_capability_sweep(agent: Any, signal: Any, *, tolerate_pending: bool = F
     manager = getattr(agent, "subagents", None)
     if manager is None:
         return summary
-    run_id = _signal_run_id(signal)
-    pending = (tolerate_pending and run_id and isinstance(manager, SubAgentManager)
-               and manager.persistence.run_index.pending_record(run_id) is not None)
-    deferred = [_pending_run_receipt(run_id, stage="pre_wake_exact_run")] if pending else []
-    if deferred:
-        _record_supervision_pending_deferrals("pre_wake_exact_run", deferred)
-    if run_id and not pending:
+    deferred = []
+    for run_id in _approval_run_ids(manager, signal):
         try:
-            grants = auto_grant_open_requests(manager, run_id)
-            summary["auto_granted"] = len(grants)
+            if (tolerate_pending and isinstance(manager, SubAgentManager)
+                    and manager.persistence.run_index.pending_record(run_id) is not None):
+                deferred.append(_pending_run_receipt(run_id, stage="pre_wake_exact_run"))
+                continue
+            grants = auto_grant_open_requests(manager, run_id, registry=getattr(agent, "tools", None))
+            summary["auto_granted"] += len(grants)
         except Exception:
             _LOGGER.warning("capability auto sweep grant failed (run_id=%s)", run_id, exc_info=True)
+    if deferred:
+        _record_supervision_pending_deferrals("pre_wake_exact_run", deferred)
     try:
         revive = auto_start_stalled_orphans(agent)
         summary["redispatched"] = int(revive.get("started") or 0)
@@ -1494,6 +1495,35 @@ def _cancel_closed_parent_task(agent: Any, task: Any, decision: Any) -> bool:
         ),
     )
     return True
+
+
+def _approval_run_ids(manager, signal):
+    """同批多个孩子分别按原权限结算；不从事件内容推断审批结果。"""
+    from ....conversation.background_context import BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT
+
+    primary = _signal_run_id(signal)
+    if primary:
+        yield primary
+    metadata = getattr(signal, "metadata", None)
+    events = metadata.get("events") if isinstance(metadata, dict) else None
+    if getattr(signal, "reason", "") != "subagent_capability_request_open" or not isinstance(events, list):
+        return
+    seen = {primary}
+    for event in events[:BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT]:
+        if not isinstance(event, dict) or event.get("reason") != signal.reason:
+            continue
+        child_id = event.get("source_agent_id")
+        if (not isinstance(child_id, str) or not child_id or child_id in seen
+                or event.get("root_task_id") != signal.root_task_id
+                or event.get("parent_agent_id") != signal.parent_agent_id):
+            continue
+        seen.add(child_id)
+        try:
+            child = manager.load(child_id)
+        except (OSError, ValueError):
+            continue
+        if child.parent_id == signal.parent_agent_id and child.root_id == signal.root_task_id:
+            yield child_id
 
 
 def _signal_run_id(signal: Any) -> str:

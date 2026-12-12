@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -333,6 +334,16 @@ def _service_window_remaining(task: Any) -> float:
         return 0.0
 
 
+def child_request_marker(manager, parent_id):
+    """只用文件身份提示直属父级重读申请，随父运行目录回收，不保存审批事实。"""
+    from ..common.opaque_id import is_opaque_id
+
+    workspace = getattr(manager, "workspace", None)
+    if isinstance(workspace, Path) and is_opaque_id(parent_id, kind="run_id"):
+        return workspace / parent_id / ".child-capability-open"
+    return None
+
+
 # 能力申请只路由一级：根孩子走原会话邮箱；嵌套申请由工具提交边界立即调和直属父等待，
 # 本通知器不向根越级广播。通知失败不能抹掉原耐久申请。
 # 函数用途: 直接根孩子申请权限时唤醒根会话；孙代理申请交给直属父级处理。
@@ -343,10 +354,18 @@ def notify_parent_on_capability_request(
     *,
     parent_tool_authority: dict[str, object] | None = None,
 ) -> None:
+    if has_persisted_subagent_parent(getattr(manager, "load", None), task):
+        from ..common.nofollow_fs import write_bytes_atomic_beneath
+
+        path = child_request_marker(manager, task.parent_id)
+        if path is not None:
+            try:
+                write_bytes_atomic_beneath(path.parent, (path.name,), b"", durable=False)
+            except (OSError, ValueError) as exc:
+                _LOGGER.warning("直属父级申请提示未更新，申请已登记，请从未决收件箱核对 (%s)", type(exc).__name__)
+        return
     store = getattr(manager, "conversation_store", None)
     if store is None:
-        return
-    if has_persisted_subagent_parent(getattr(manager, "load", None), task):
         return
     run_id = str(getattr(task, "id", "") or "").strip()
     request_id = str(getattr(request, "id", "") or "").strip()
@@ -413,7 +432,7 @@ def _capability_open_observation(
     run_id = str(getattr(task, "id", "") or "")
     request_id = str(getattr(request, "id", "") or "")
     authority = dict(parent_tool_authority or {})
-    authority_summary = _capability_authority_summary(authority)
+    authority_summary = authority.get("next_action") or _capability_authority_summary(authority)
     return {
         "thread_id": thread.thread_id,
         "event_type": "subagent_capability_request_open",

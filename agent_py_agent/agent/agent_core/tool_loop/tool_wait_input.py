@@ -34,10 +34,12 @@ from ..native_tool_protocol import native_tool_use_active
 from ..runtime.guidance import (
     _thread_id_for_task,
     acknowledge_injected_turn_input,
+    approval_watermarks,
     has_pending_turn_input,
     inject_pending_turn_input,
     mark_injected_turn_input_submitted,
     restore_turn_input_after_failed_provider_call,
+    review_pending_capabilities,
 )
 from ..runtime.task_identity import durable_task_id
 from ..tool_ir_history import record_user_turn_ir
@@ -80,6 +82,7 @@ def _input_watermark_paths(request):
         targets = (("request", request_id), ("request", task_id if not child else ""),
                    ("agent_run", run_id), ("task", task_id), ("thread", thread_id))
         paths.extend(guidance_path(kind, target) for kind, target in targets if target)
+    paths.extend(approval_watermarks(agent, params))
     return tuple(dict.fromkeys(paths))
 
 
@@ -462,6 +465,7 @@ def flush_resume_inputs(params):
 def reply_to_pending_input(request):
     agent, original = request.agent, request.params
     if not has_pending_turn_input(agent, original, user_input_only=True):
+        review_pending_capabilities(agent, original)
         return False
     store = getattr(agent, 'conversation_store', None)
     attributes = getattr(original, 'task_attributes', None) or {}

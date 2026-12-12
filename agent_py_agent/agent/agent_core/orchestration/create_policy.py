@@ -188,9 +188,11 @@ def _parent_tool_authority_names(agent) -> set[str] | None:
         try:
             parent = manager.load(run_id)
             from ...subagents.capability_authority import task_tool_authority
+            from ...subagents.capability_auto_grant import current_context_grants
             from ...subagents.services.runner_context_service import _runner_allowed_tools
             if parent is not None:
-                parent_set = set(_runner_allowed_tools(parent, task_tool_authority(parent)[0]))
+                grants = list(current_context_grants(manager, parent))
+                parent_set = set(_runner_allowed_tools(parent, task_tool_authority(parent, grants=grants)[0]))
                 base_tools = (base_tools & parent_set) if base_tools is not None else parent_set
         except Exception:
             pass

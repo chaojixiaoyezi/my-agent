@@ -166,7 +166,8 @@ def _item(agent: Any, principal: ManagementPrincipal, child: Any, request: Any, 
         "item_id": f"cap:{child_id}:{request_id}",
         "kind": "capability_request",
         "request_id": request_id,
-        "applicant": {"run_id": child_id, "role": str(getattr(child, "role", "") or ""),
+        "applicant": {"run_id": child_id, "state_revision": getattr(child, "state_revision", None),
+                      "role": str(getattr(child, "role", "") or ""),
                       "status": str(getattr(child, "status", "") or "")},
         "scope": {key: _plain(getattr(request, key, None)) for key in (
             "capability_type", "requested_tools", "requested_skills", "requested_mcp_tools", "requested_commands",
@@ -192,6 +193,10 @@ def _decision(child: Any, request: Any, state: str, continuation: dict[str, Any]
         if grant is None:
             return {"state": "granted_unrecorded", "evidence": "none", "decided_at": None}
         scope = getattr(grant, "request_scope", None) or {}
+        if scope.get("revoked_reason_code"):
+            return {"state": "revoked", "evidence": "capability_grant", "grant_id": grant.id,
+                    "reason_code": scope["revoked_reason_code"], "replacement_request_id": scope["replacement_request_id"],
+                    "decided_at": grant.expires_at}
         return {"state": "granted", "evidence": "capability_grant", "grant_id": str(getattr(grant, "id", "") or ""),
                 "decided_at": float(getattr(grant, "created_at", 0.0) or 0.0) or None,
                 "auto_granted": isinstance(scope, dict) and scope.get("resolved_by") == _AUTO_GRANT_MARKER}
