@@ -214,3 +214,23 @@ def test_terminal_projection_regression_guard_steady_zero_opens_and_empty_audit_
         paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
     ) == (0, [])
     assert opens[0] <= 4, f"expected <=4 readonly SQLite opens on empty audit-due pass, got {opens[0]}"
+
+
+def test_pending_terminal_page_finishes_read_scope(tmp_path, monkeypatch):
+    directory = tmp_path / "terminal"
+    directory.mkdir(mode=0o700)
+    index = recovery_pending_index.RecoveryPendingIndex(tmp_path)
+    version = index.begin("terminal", "pending")
+    read_connection = index._read_connection
+    completed = []
+
+    @contextmanager
+    def track_scope():
+        with read_connection() as db:
+            yield db
+        completed.append(True)
+
+    monkeypatch.setattr(index, "_read_connection", track_scope)
+    page, idle = index.maintenance_page("terminal", directory, after="", limit=16)
+    assert page == (("pending", version),) and idle is None
+    assert completed == [True]

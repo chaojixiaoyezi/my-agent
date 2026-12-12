@@ -1011,12 +1011,13 @@ class RecoveryPendingIndex:
             def _probe_terminal_idle(_key):
                 with self._read_connection() as db:
                     page = self._page(db, kind, after, limit)
-                    if page or not projection_uses_wal(db):
-                        raise _TerminalPageBypass((page, None))
-                    pos = self._refresh_position(db, kind)
-                    db_id = _regular_identity(self.path)
-                    q_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
-                    return (pos, db_id, q_count)
+                    if not page and projection_uses_wal(db):
+                        pos = self._refresh_position(db, kind)
+                        db_id = _regular_identity(self.path)
+                        q_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
+                        return (pos, db_id, q_count)
+                # 非空页不入缓存，但仍需正常退出读事务，完成截止时间与来源复核。
+                raise _TerminalPageBypass((page, None))
 
             try:
                 pos, db_id, q_count = read_verified_projection_keys(
