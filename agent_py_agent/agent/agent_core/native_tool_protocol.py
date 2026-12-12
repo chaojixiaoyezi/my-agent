@@ -6,6 +6,7 @@ from __future__ import annotations
 
 """Run-fixed tool protocol capability, selection and provider schema surface."""
 
+import json
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -15,6 +16,7 @@ from threading import Lock
 from typing import Any
 
 from ..backends.native_schema_presentation import NativeSchemaPresentation, render_presented_tool
+from ..common import hot_json
 from ..tooling.models import ToolModelSpec, ToolRuntimeSnapshot
 from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice, ToolProtocolSnapshot
 from ..tooling.schema_detail import (
@@ -240,6 +242,30 @@ def native_tool_presentation_scope(
     return schema_presentation_scope(snapshot, presentation)
 
 
+def _pack_rendered_tools(tools: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    # 只压平发送用的普通 JSON 树。扩展类型、非字符串键和共享子树保持原复制语义。
+    pending: list[Any] = [tools]
+    seen: set[int] = set()
+    while pending:
+        value = pending.pop()
+        kind = type(value)
+        if kind in (str, int, bool, float) or value is None:
+            continue
+        if id(value) in seen:
+            return tools
+        seen.add(id(value))
+        if kind is list:
+            pending.extend(value)
+        elif kind is dict and all(type(key) is str for key in value):
+            pending.extend(value.values())
+        else:
+            return tools
+    try:
+        return hot_json.dumps(tools, ensure_ascii=False, compact=True)
+    except (ValueError, RecursionError):
+        return tools
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class NativeToolSurface:
     """规则与顺序的请求局部身份；调用方只取得脱离缓存的发送副本。"""
@@ -247,10 +273,12 @@ class NativeToolSurface:
     presentation: NativeSchemaPresentation
     ordered_names: tuple[str, ...]
     _specs: tuple[ToolModelSpec, ...] = field(repr=False)
-    _tools: list[dict[str, Any]] = field(repr=False)
+    _tools: str | list[dict[str, Any]] = field(repr=False)
     _snapshot: ToolRuntimeSnapshot = field(repr=False)
 
     def materialize(self) -> list[dict[str, Any]]:
+        if isinstance(self._tools, str):
+            return json.loads(self._tools)
         return deepcopy(self._tools)
 
 
@@ -309,7 +337,9 @@ def resolve_native_tool_surface(agent: object, params: object) -> NativeToolSurf
             detail_available=detail_available,
             detail_source=lambda: schema_detail_source_available(snapshot, spec.name, page_bytes=presentation.page_bytes),
         ))
-    surface = NativeToolSurface(presentation, tuple(tool["name"] for tool in tools), tuple(specs), tools, snapshot)
+    surface = NativeToolSurface(
+        presentation, tuple(tool["name"] for tool in tools), tuple(specs), _pack_rendered_tools(tools), snapshot,
+    )
     if isinstance(memo, dict):
         # 冷构建可以并发；只在发表时合并同一表面，供后续数值估算共享缓存身份。
         with memo.setdefault("surface_publish_lock", Lock()):

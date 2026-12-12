@@ -214,3 +214,26 @@ def test_explicit_full_mode_allows_external_credentials(tmp_path, monkeypatch) -
 
     assert policy.check(tmp_path / "external" / ".env").allowed
     assert policy.check("/etc/passwd").allowed
+
+
+def test_equal_resolved_roots_are_shared_without_sharing_owner_authority(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    link = tmp_path / "current"
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link.symlink_to(first, target_is_directory=True)
+    roots = (link, tmp_path / "extra", link)
+    owners = [home / "owners" / "local" / "main"] + [
+        home / "owners" / "providers" / "feishu" / "users" / f"user-{i}" for i in range(39)
+    ]
+    policies = [PathAccessPolicy.from_values(dangerous_roots=roots, owner_scope_root=o) for o in owners]
+    assert len({id(p.dangerous_roots) for p in policies}) == 1
+    assert len({id(path) for p in policies for path in p.dangerous_roots}) == 2
+    assert [p.owner_scope_root for p in policies] == [o.resolve() for o in owners]
+    link.unlink()
+    link.symlink_to(second, target_is_directory=True)
+    changed = PathAccessPolicy.from_values(dangerous_roots=roots, owner_scope_root=owners[-1])
+    assert changed.dangerous_roots[0] == second.resolve()
+    assert policies[-1].dangerous_roots[0] == first.resolve()
+    assert changed.check(owners[0] / "private").code == "PATH_CROSS_OWNER_BLOCKED"

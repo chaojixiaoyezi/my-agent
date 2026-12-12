@@ -179,3 +179,41 @@ def test_unknown_guidance_receipts_are_still_published_before_the_read(tmp_path,
     assert len(opened) > 1
     with index._connection() as conn:
         assert conn.execute("SELECT status FROM pending WHERE id=?", (entry.guidance_id,)).fetchone()[0] == "pending"
+
+
+def test_native_surface_resident_container_bound_and_detached_output(monkeypatch):
+    import gc
+
+    specs = [_spec(f"tool_{i}") for i in range(40)]
+    agent, params, _, _ = _native_case(monkeypatch, specs)
+    surface = native_tool_protocol.resolve_native_tool_surface(agent, params)
+    first = surface.materialize()
+    assert [item["name"] for item in first] == [spec.name for spec in specs]
+    first[0]["input_schema"]["properties"]["limit"]["minimum"] = -1
+    assert surface.materialize()[0]["input_schema"]["properties"]["limit"]["minimum"] == 1
+
+    # 只统计表面私有的容器。注册声明、授权快照在进入本轮之前已经存在。
+    pending = [surface]
+    seen = {id(params.tool_runtime_snapshot), *(id(spec) for spec in specs)}
+    containers = 0
+    while pending:
+        item = pending.pop()
+        if isinstance(item, type) or id(item) in seen or not gc.is_tracked(item):
+            continue
+        seen.add(id(item))
+        containers += isinstance(item, (dict, list, tuple))
+        pending.extend(gc.get_referents(item))
+    assert containers <= 4
+
+
+def test_native_surface_preserves_extension_types_and_nested_aliases(monkeypatch):
+    shared = ["item"]
+    spec = ToolModelSpec("custom", "扩展", {
+        "type": "object", "x-pair": (shared, shared), "properties": {},
+    })
+    agent, params, _, _ = _native_case(monkeypatch, (spec,))
+    surface = native_tool_protocol.resolve_native_tool_surface(agent, params)
+    value = surface.materialize()[0]["input_schema"]["x-pair"]
+    assert isinstance(value, tuple) and value[0] is value[1]
+    value[0].clear()
+    assert surface.materialize()[0]["input_schema"]["x-pair"][1] == ["item"]

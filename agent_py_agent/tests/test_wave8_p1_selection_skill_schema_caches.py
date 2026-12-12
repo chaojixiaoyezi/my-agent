@@ -441,3 +441,14 @@ def test_schema_cache_is_bounded_and_thread_safe():
     assert all(schema["properties"]["arg"]["properties"]["x"]["description"] == str(i)
                for i, schema in enumerate(rendered))
     assert len(tool_schema._STRIPPED_SCHEMA_CACHE) <= 1024
+
+
+def test_service_reuses_equal_live_roots_across_workspace_manifests(tmp_path):
+    service = _service(tmp_path)
+    for i in range(40):
+        service.snapshot_for(tmp_path / f"workspace-{i}")
+    roots = [root for key in service._manifests for root in key]
+    assert len(service._manifests) > 1
+    assert len({id(root) for root in roots}) == len(set(roots))
+    service.clear_cache()
+    assert not service._root_refs

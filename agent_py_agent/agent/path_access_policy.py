@@ -203,6 +203,21 @@ def host_path_descriptions() -> tuple[dict[str, object], ...]:
     return (*paths, *matches, {"kind": "credential", "base": "home", "match": "**/" + HOST_SECRET_DIR_NAME + "/**"})
 
 
+# 只保留最近一组已解析的危险根。先按本次环境、链接和 home 过滤，再复用相同路径；
+# 并发替换只影响命中率，不缓存解析结果或 owner 权限。超长配置不常驻。
+_last_dangerous_roots: tuple[Path, ...] = ()
+
+
+def _share_resolved_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
+    global _last_dangerous_roots
+    previous = _last_dangerous_roots
+    if roots == previous and all(str(a) == str(b) for a, b in zip(roots, previous)):
+        return previous
+    if len(roots) <= len(DEFAULT_DANGEROUS_PATH_ROOTS):
+        _last_dangerous_roots = roots
+    return roots
+
+
 # LLM: 结构化决定供宿主和插件共同消费；code 保留原权限分类，不从消息正文推导放行。
 # 类用途: 表达路径是否允许以及明确拒绝原因。
 @dataclass(frozen=True)
@@ -304,7 +319,7 @@ class PathAccessPolicy:
             roots = tuple(root for root in roots if root is not None and root != home)
         else:
             roots = tuple(root for root in roots if root is not None)
-        roots = tuple(dict.fromkeys(roots))
+        roots = _share_resolved_roots(tuple(dict.fromkeys(roots)))
         data_root = _normalized_root(agent_home_root) if agent_home_root else None
         if data_root is None:
             data_root = _home_root_from_owner_scope(scope) if scope else _my_agent_home_root()

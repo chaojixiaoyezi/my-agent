@@ -450,3 +450,84 @@ def test_concurrent_first_calls_initialize_one_agent_ledger(monkeypatch):
             second.join(2)
     assert not errors and len(results) == 2 and len(constructed) == 1
     assert results[0] is results[1] is agent._model_call_ledger
+
+
+def test_single_purpose_retained_graph_and_split_on_late_second_purpose():
+    import gc
+
+    ledger = ModelCallLedger()
+    for index in range(1024):
+        identity = dict(request_id=f"req-{index}", run_id=f"run-{index}", purpose="main")
+        logical = ledger.open_logical_call(**identity, identity="attempt")
+        call_id = str(index)
+        ledger.started(ModelCallStartedParams(
+            call_id, "backend", "model", 11, request_id=identity["request_id"],
+            run_id=identity["run_id"], metadata={"logical_call_id": logical},
+        ))
+        ledger.finished(ModelCallFinishParams(call_id, output_tokens=3))
+        ledger.close_logical_call(**identity, logical_call_id=logical)
+
+    scopes = tuple(ledger._scope_aggregates.values())
+    assert len(scopes) == 256
+    for scope in scopes:
+        seen = set()
+        pending = [scope]
+        while pending:
+            node = pending.pop()
+            if id(node) in seen or isinstance(node, type) or not gc.is_tracked(node):
+                continue
+            seen.add(id(node))
+            pending.extend(gc.get_referents(node))
+        assert len(seen) <= 6
+
+    original = ledger.cumulative_summary(run_id="run-1023")
+    original["purpose_breakdown"]["main"]["status_counts"]["finished"] = -1
+    assert original["status_counts"]["finished"] == 1
+    ledger.started(ModelCallStartedParams(
+        "mixed", "second", "alternate", 5, request_id="req-1023", run_id="run-1023",
+        metadata={"purpose": "decision", "logical_call_id": "mixed"},
+    ))
+    ledger.provider_attempt(ModelCallProviderAttemptParams("1023", "late", "response_opened"))
+    ledger.finished(ModelCallFinishParams("mixed", output_tokens=7))
+    ledger.close_logical_call(request_id="req-1023", run_id="run-1023", purpose="decision", logical_call_id="mixed")
+    for key in ({"request_id": "req-1023"}, {"run_id": "run-1023"}):
+        result = ledger.cumulative_summary(**key)
+        main, decision = (result["purpose_breakdown"][k] for k in ("main", "decision"))
+        assert result["logical_model_turn_count"] == result["status_counts"]["finished"] == 2
+        assert main["logical_model_turn_count"] == decision["logical_model_turn_count"] == 1
+        assert main["status_counts"]["finished"] == decision["status_counts"]["finished"] == 1
+        assert main["backends"] == ["backend"] and decision["backends"] == ["second"]
+        assert main["provider_http_attempt_count"] == result["provider_http_attempt_count"] == 1
+        assert decision["provider_http_attempt_count"] == 0
+        assert (main["output_tokens"], decision["output_tokens"], result["output_tokens"]) == (3, 7, 10)
+
+
+def test_reopened_retry_and_late_identity_without_a_retained_start():
+    from agent_py_agent.agent.contracts.model_call_ledger import (
+        ModelCallRecord,
+        _ModelCallAggregate,
+    )
+
+    ledger = ModelCallLedger()
+    identity = dict(request_id="request", run_id="run", purpose="main")
+    ids = dict(identity, identity="retry")
+    first = ledger.open_logical_call(**ids)
+    assert ledger.open_logical_call(**ids) == first
+    ledger.close_logical_call(**identity, logical_call_id=first)
+    second = ledger.open_logical_call(**ids)
+    assert second != first
+    ledger.close_logical_call(**identity, logical_call_id=first)
+    assert ledger.open_logical_call(**ids) == second
+    ledger.close_logical_call(**identity, logical_call_id=second)
+
+    # 明细尚在、原 scope 已被裁掉时，迟到回报只能恢复名字，不能补造物理尝试。
+    aggregate = _ModelCallAggregate()
+    record = ModelCallRecord("late", "backend", "model", 0)
+    aggregate.observe_update(record, record)
+    result = aggregate.to_summary()
+    assert result["backends"] == ["backend"] and result["models"] == ["model"]
+    assert result["backend_attempt_counts"] == result["model_attempt_counts"] == {}
+    aggregate.observe_new(record)
+    result = aggregate.to_summary()
+    assert result["backend_attempt_counts"] == {"backend": 1}
+    assert result["model_attempt_counts"] == {"model": 1}
