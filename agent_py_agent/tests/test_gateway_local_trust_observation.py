@@ -12,8 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.auth.manager import AuthManager
-from agent_py_agent.agent.auth.middleware import AuthMiddleware, extract_user_from_request
+from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.gateway_parts import http_service
+from agent_py_agent.agent.gateway_parts.http_handlers import _request_channel
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -46,7 +47,7 @@ def listener(tmp_path, monkeypatch):
     reached = []
     def echo(handler):
         reached.append(handler.path)
-        handler._send_json(200, {"identity": list(extract_user_from_request(handler))})
+        handler._send_json(200, {"identity": list(_request_channel(handler))})
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_ask", echo)
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_result", echo)
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_session_bind", echo)
@@ -164,7 +165,7 @@ def test_uncredentialed_remote_and_unknown_peer_are_never_trusted(listener):
 
 def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypatch):
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_ask",
-                        lambda h: h._send_json(200, {"identity": list(extract_user_from_request(h))}))
+                        lambda h: h._send_json(200, {"identity": list(_request_channel(h))}))
     server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"))
     server.start()
     try:

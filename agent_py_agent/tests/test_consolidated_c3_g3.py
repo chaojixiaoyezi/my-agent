@@ -880,7 +880,7 @@ def test_first_metadata_commit_failure_is_visible_and_retryable(tmp_path, monkey
     assert page["coverage"] == dict(status="unavailable", reason="task_metadata_missing")
     assert page["task"] is None and page["rows"] == []
     task.upsert_task_call(payload)
-    assert [row["round_id"] for row in storage.read_task_rounds(tmp_path, "t")] == ["old"]
+    assert [row["round_id"] for row in task.get_task_call_detail("t")["rounds"]] == ["old"]
     assert task.get_task_call_detail("t")["rounds_coverage"]["status"] == "complete"
 
 
@@ -893,7 +893,7 @@ def test_one_torn_append_recovers_without_duplicate(task, complete):
     with path.open("ab") as stream:
         stream.write(tail)
     task.append_round("legacy", _row("pending"), include_rounds=False)
-    rows = storage.read_task_rounds(task._home, "legacy")
+    rows = retention.full_task_rounds(task._home, retention.read_task_metadata(task._home, "legacy"))
     assert rows == [_row("seed"), _row("pending")]
     assert task.get_task_call_detail("legacy")["rounds_coverage"]["status"] == "complete"
     assert task._read("legacy")["_rounds"]["generation"] == generation
@@ -935,11 +935,11 @@ def test_interrupted_legacy_migration_reuses_generation(task, monkeypatch):
     ref = task._read("legacy")["_rounds"]
     assert ref["generation"] == generation and ref["count"] == 2
     assert (path.read_bytes(), metadata.read_bytes()) == before
-    assert storage.read_task_rounds(task._home, "legacy") == [_row("old"), _row("new")]
+    assert retention.full_task_rounds(task._home, retention.read_task_metadata(task._home, "legacy")) == [_row("old"), _row("new")]
 
 
 def test_public_roundtrip_redaction_scope_and_terminal_state(task):
-    storage.append_task_round(task._home, "t", {**_row("direct"), "note": "password=dummy-private"})
+    task.append_round("t", {**_row("direct"), "note": "password=dummy-private"})
     result = task.append_round("t", _row("default"))
     assert [row["round_id"] for row in result["rounds"]] == ["direct", "default"]
     assert len(result["runs"]) == 1
@@ -965,13 +965,13 @@ def test_round_source_symlink_is_rejected(task, tmp_path):
     with pytest.raises(OSError):
         task.append_round("legacy", _row("rejected"), include_rounds=False)
     with pytest.raises(OSError):
-        storage.read_task_rounds(task._home, "legacy")
+        retention.full_task_rounds(task._home, retention.read_task_metadata(task._home, "legacy"))
     assert path.is_symlink() and outside.read_bytes() == original
 
 
 def test_public_append_reuses_owner_lock_for_concurrent_writers(task):
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda identity: storage.append_task_round(task._home, "t", _row(str(identity))), range(12)))
+        list(pool.map(lambda identity: task.append_round("t", _row(str(identity))), range(12)))
     detail = task.get_task_call_detail("t")
     assert len({row["round_id"] for row in detail["rounds"]}) == 12
     assert detail["token_usage"]["total_tokens"] == 36
@@ -1049,9 +1049,9 @@ def test_short_recovery_read_never_truncates_committed_round(task, monkeypatch):
         with pytest.raises(ValueError, match="TASK_PACK_COMMITTED_SEGMENT_CHANGED"):
             task.append_round("t", _row("pending"), include_rounds=False)
     assert path.read_bytes() == before
-    assert storage.read_task_rounds(task._home, "t") == [_row("seed")]
+    assert task.get_task_call_detail("t")["rounds"] == [_row("seed")]
     task.append_round("t", _row("pending"), include_rounds=False)
-    assert storage.read_task_rounds(task._home, "t") == [_row("seed"), _row("pending")]
+    assert task.get_task_call_detail("t")["rounds"] == [_row("seed"), _row("pending")]
 
 
 def test_preexisting_owner_index_gets_only_missing_domain(task):

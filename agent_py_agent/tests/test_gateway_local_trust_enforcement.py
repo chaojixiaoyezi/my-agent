@@ -14,10 +14,10 @@ import pytest
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import (
     AuthMiddleware,
-    extract_user_from_request,
     require_trusted_source,
 )
 from agent_py_agent.agent.gateway_parts import http_service
+from agent_py_agent.agent.gateway_parts.http_handlers import _request_channel
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -179,7 +179,7 @@ def enforced_listener(tmp_path, monkeypatch):
     reached = []
     def echo(handler):
         reached.append(handler.path)
-        handler._send_json(200, {"identity": list(extract_user_from_request(handler))})
+        handler._send_json(200, {"identity": list(_request_channel(handler))})
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_ask", echo)
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_result", echo)
     root = tmp_path / "data-root"

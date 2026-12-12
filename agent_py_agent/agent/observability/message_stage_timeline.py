@@ -229,11 +229,6 @@ def _round_source(owner_home, request_id, *, summary_only, owner_id=""):
     return rows, summary, partial or ("" if summary else "missing")
 
 
-def round_rows(owner_home: Path, request_id: str) -> list[dict]:
-    """保留公开的轮次列表接口，封存卷先于当前活动卷。"""
-    return [row for _, row in _round_source(owner_home, request_id, summary_only=False)[0]]
-
-
 _TOOL_QUERY = (
     " FROM task_runs tr JOIN agent_runs ar ON ar.task_run_id = tr.task_run_id "
     "JOIN tool_operations op ON op.agent_run_id = ar.agent_run_id WHERE tr.task_id=?"
@@ -436,4 +431,4 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
 
 
 __all__ = ["delivery_times", "find_request_record", "ingress_times", "message_stage_timeline",
-           "request_owner_home", "round_rows", "runtime_rows"]
+           "request_owner_home", "runtime_rows"]
