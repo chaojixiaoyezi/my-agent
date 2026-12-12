@@ -9,18 +9,11 @@ from .common.strict_json import load_strict_json
 from .path_access_policy import PathAccessPolicy
 from .plugin_configuration import PluginConfigureRequest
 from .plugin_install_store import PluginInstallStore
+from .plugin_install_tool import plugin_mutation_spec
 from .plugin_installation import PluginInstallation, PluginInstallationError
 from .plugin_manifest import PLUGIN_SETTINGS_BYTES, canonical_plugin_settings
 from .plugin_sources import read_plugin_source
-from .tooling.models import (
-    ApprovalPolicy,
-    BaseTool,
-    EffectResolverPolicy,
-    IdempotencyPolicy,
-    ToolHandlerOutcome,
-    ToolModelSpec,
-    ToolRuntimePolicy,
-)
+from .tooling.models import BaseTool, ToolHandlerOutcome
 
 PLUGIN_CONFIGURE_TOOL = "plugin_configure"
 
@@ -34,14 +27,9 @@ class PluginConfigureTool(BaseTool):
                  operation_id: str, installation: PluginInstallation | None, catalog_revision: str) -> None:
         self.store, self.policy, self.workspace = store, policy, workspace
         self.operation_id, self.installation, self.catalog_revision = operation_id, installation, catalog_revision
-        keys = ("plugin", "source", "catalog_revision", "workspace", "permission_digest")
-        self.model_spec = ToolModelSpec(PLUGIN_CONFIGURE_TOOL, "校验并保存停用插件的完整私有配置。", {
-            "type": "object", "properties": {key: {"type": "string"} for key in keys},
-            "required": list(keys), "additionalProperties": False,
-        })
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy("mutating"), approval_policy=ApprovalPolicy("never"),
-            idempotency_policy=IdempotencyPolicy("operation"), mutates_workspace=False,
+        self.model_spec, self.runtime_policy = plugin_mutation_spec(
+            PLUGIN_CONFIGURE_TOOL, "校验并保存停用插件的完整私有配置。",
+            ("plugin", "source", "catalog_revision", "workspace", "permission_digest"),
         )
 
     # LLM: 配置正文始终是 handler 私有值；来源字节只读一次，失败结果仅含分类和版本，不透传验证器动态键/值。

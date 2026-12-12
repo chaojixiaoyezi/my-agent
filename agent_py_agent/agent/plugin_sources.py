@@ -41,10 +41,7 @@ def source_unauthorized_message(details: dict) -> str:
     return f"插件来源未获授权：这个路径在当前身份可访问的范围之外。{where}（{relative}）。"
 
 
-# LLM: 解析后的路径逐段从文件系统锚打开，不将任意 parent 当受信根；权限或能力不足不能降级普通 open。相对路径只按传入的
-#   workspace（Gateway 已校验的会话工作区根）解析；找不到时报 not_found 并带出解析基准，越权报 unauthorized，链接报 symlink。
-# 函数用途: 在既有路径权限内读取一个有界普通文件，配置和安装不得复读变化的来源。
-def read_plugin_source(source: str, workspace: Path, policy: PathAccessPolicy, *, max_bytes: int) -> bytes:
+def _resolve_authorized_source_path(source: str, workspace: Path, policy: PathAccessPolicy, *, directory: bool) -> Path:
     path = Path(source).expanduser()
     if not path.is_absolute():
         path = workspace / path
@@ -53,6 +50,8 @@ def read_plugin_source(source: str, workspace: Path, policy: PathAccessPolicy, *
     try:
         path = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
+        if directory:
+            raise PluginSourceError("not_found", "插件目录来源不存在。", source=source, base=workspace) from exc
         raise PluginSourceError(
             "not_found", f"插件来源不存在：{source}（相对路径按当前会话工作区 {workspace} 解析，可改用绝对路径）。",
             source=source, base=workspace,
@@ -61,6 +60,14 @@ def read_plugin_source(source: str, workspace: Path, policy: PathAccessPolicy, *
         # 越权时给出当前 owner 允许放包的根目录：只用路径策略冻结的结构化根，不泄露其它 owner 或宿主私有路径。
         details = {"allowed_root": str(policy.owner_scope_root or ""), "source_base": str(workspace)}
         raise PluginSourceError("unauthorized", source_unauthorized_message(details), source=source, base=workspace)
+    return path
+
+
+# LLM: 解析后的路径逐段从文件系统锚打开，不将任意 parent 当受信根；权限或能力不足不能降级普通 open。相对路径只按传入的
+#   workspace（Gateway 已校验的会话工作区根）解析；找不到时报 not_found 并带出解析基准，越权报 unauthorized，链接报 symlink。
+# 函数用途: 在既有路径权限内读取一个有界普通文件，配置和安装不得复读变化的来源。
+def read_plugin_source(source: str, workspace: Path, policy: PathAccessPolicy, *, max_bytes: int) -> bytes:
+    path = _resolve_authorized_source_path(source, workspace, policy, directory=False)
     content = read_bytes_beneath(Path(path.anchor), path.parts[1:], max_bytes=max_bytes, require_dir_fd=True)
     if content is None:
         raise PluginSourceError("not_found", f"插件来源不存在：{source}。", source=source, base=workspace)
@@ -84,18 +91,7 @@ def plugin_source_is_directory(source: str, workspace: Path) -> bool:
 # 函数用途: 为外来插件目录导入取得合法来源地址。
 def open_plugin_source_directory(source: str, workspace: Path, policy: PathAccessPolicy) -> Path:
     """按原文件来源的基准与策略解析目录；仅返回路径，不遍历、不保存或执行。"""
-    path = Path(source).expanduser()
-    if not path.is_absolute():
-        path = workspace / path
-    if path.is_symlink():
-        raise PluginSourceError("symlink", "插件来源不能是链接。", source=source, base=workspace)
-    try:
-        path = path.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise PluginSourceError("not_found", "插件目录来源不存在。", source=source, base=workspace) from exc
-    if not policy.check(path).allowed:
-        details = {"allowed_root": str(policy.owner_scope_root or ""), "source_base": str(workspace)}
-        raise PluginSourceError("unauthorized", source_unauthorized_message(details), source=source, base=workspace)
+    path = _resolve_authorized_source_path(source, workspace, policy, directory=True)
     if not path.is_dir():
         raise PluginSourceError("not_found", "插件来源不是目录。", source=source, base=workspace)
     return path

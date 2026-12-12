@@ -9,6 +9,7 @@ import os
 import stat
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,6 +72,31 @@ class PreparedPluginEnvironment:
 _DEFAULT_LIMITS = EnvironmentBuildLimits()
 
 
+def preparation_plan(owner, package, operation, limits):
+    deadline = time.monotonic() + limits.timeout_seconds
+    check_preparation_deadline(deadline)
+    if os.name != "posix":
+        raise EnvironmentPreparationError("environment_platform")
+    operation.authorize()
+    plan = operation.plan
+    if operation.owner != owner or package.sha256 != plan.package_sha256 or package.manifest.plugin_id != plan.plugin_id:
+        raise EnvironmentPreparationError("environment_plan_conflict")
+    return plan, deadline
+
+
+@contextmanager
+def environment_candidate(owner, operation, candidate, reference, reserve, deadline):
+    with owner_quota_enforcer_from_policy(owner.home_dir, quota_path=owner.quota_json).admission(blocking=False) as quota:
+        quota.check((OwnerQuotaChange(candidate, reserve),))
+        check_preparation_deadline(deadline)
+        operation.authorize()
+        descriptor = create_environment_candidate(owner, reference)
+        try:
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+
 # LLM: 原 claim 和资源声明先于候选写入；原 quota 非阻塞，失败不修改安装/激活，解释器变化不得重新生成计划。
 # 函数用途: 按原操作冻结的地址准备离线环境，三个宿主命令沿已有进程 Store，结果不代表插件启用；v6 包改走解包准备。
 def prepare_plugin_environment(
@@ -82,14 +108,7 @@ def prepare_plugin_environment(
         from .plugin_files_environment import prepare_files_environment
 
         return prepare_files_environment(owner, package, operation, limits=limits)
-    deadline = time.monotonic() + limits.timeout_seconds
-    check_preparation_deadline(deadline)
-    if os.name != "posix":
-        raise EnvironmentPreparationError("environment_platform")
-    operation.authorize()
-    plan = operation.plan
-    if operation.owner != owner or package.sha256 != plan.package_sha256 or package.manifest.plugin_id != plan.plugin_id:
-        raise EnvironmentPreparationError("environment_plan_conflict")
+    plan, deadline = preparation_plan(owner, package, operation, limits)
     wheels = inspect_plugin_wheels(package)
     check_preparation_deadline(deadline)
     if interpreter_fingerprint(deadline) != plan.interpreter_fingerprint:
@@ -99,15 +118,8 @@ def prepare_plugin_environment(
     reserve = _preparation_capacity(wheels)
     if reserve > limits.max_bytes:
         raise EnvironmentPreparationError("environment_budget")
-    with owner_quota_enforcer_from_policy(owner.home_dir, quota_path=owner.quota_json).admission(blocking=False) as quota:
-        quota.check((OwnerQuotaChange(candidate, reserve),))
-        check_preparation_deadline(deadline)
-        operation.authorize()
-        descriptor = create_environment_candidate(owner, reference)
-        try:
-            _prepare_candidate(candidate, descriptor, wheels, deadline, reserve, operation)
-        finally:
-            os.close(descriptor)
+    with environment_candidate(owner, operation, candidate, reference, reserve, deadline) as descriptor:
+        _prepare_candidate(candidate, descriptor, wheels, deadline, reserve, operation)
     return PreparedPluginEnvironment(
         reference, package.sha256, plan.interpreter_fingerprint, "python/bin/python",
         tuple((wheel.name, wheel.version) for wheel in wheels),

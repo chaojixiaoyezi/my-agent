@@ -9,13 +9,14 @@ from pathlib import Path
 from .capability.external_plugin_import import (
     ExternalImportError,
     ExternalImportRequest,
+    ExternalImportResult,
     import_claude_plugin,
 )
 from .path_access_policy import PathAccessPolicy
 from .plugin_install_store import PluginInstallStore
 from .plugin_installation import PluginInstallationError, PluginInstallRequest
 from .plugin_manifest import PluginPackageError
-from .plugin_package import PackageReadLimits, inspect_plugin_package
+from .plugin_package import PackageReadLimits, PluginPackageSnapshot, inspect_plugin_package
 from .plugin_sources import (
     PluginSourceError,
     open_plugin_source_directory,
@@ -36,6 +37,65 @@ from .tooling.models import (
 PLUGIN_INSTALL_TOOL = "plugin_install"
 
 
+def plugin_mutation_spec(
+    name: str, description: str, required: tuple[str, ...], *, optional: tuple[str, ...] = (),
+) -> tuple[ToolModelSpec, ToolRuntimePolicy]:
+    spec = ToolModelSpec(name, description, {
+        "type": "object", "properties": {key: {"type": "string"} for key in (*required, *optional)},
+        "required": list(required), "additionalProperties": False,
+    })
+    return spec, ToolRuntimePolicy(
+        effect_resolver=EffectResolverPolicy("mutating"), approval_policy=ApprovalPolicy("never"),
+        idempotency_policy=IdempotencyPolicy("operation"), mutates_workspace=False,
+    )
+
+
+def load_plugin_package(
+    tool_name: str, params: dict, workspace: Path, policy: PathAccessPolicy, *,
+    next_action: str, expected_id: str | None = None,
+) -> tuple[PluginPackageSnapshot, ExternalImportResult | None] | ToolHandlerOutcome:
+    imported = None
+    try:
+        limits = PackageReadLimits()
+        if plugin_source_is_directory(params["source"], workspace):
+            source = open_plugin_source_directory(params["source"], workspace, policy)
+            imported = import_claude_plugin(ExternalImportRequest(source, path_check=policy.check))
+            package = inspect_plugin_package(imported.built.payload, limits=limits)
+            if expected_id is not None and package.manifest.plugin_id != expected_id:
+                raise ExternalImportError("PLUGIN_IMPORT_ID_CONFLICT", "update_id_mismatch")
+        else:
+            package = inspect_plugin_package(read_plugin_source(
+                params["source"], workspace, policy, max_bytes=limits.archive_bytes,
+            ), limits=limits)
+    except ExternalImportError as exc:
+        return ToolHandlerOutcome(tool_name, False, f"外部插件目录未导入：{exc.code}（{exc.detail}）。",
+                                  error_code=exc.code, effect_outcome="not_started",
+                                  result_envelope={tool_name: {"reason": "import_" + exc.code.lower()}})
+    except PluginSourceError as exc:
+        # 来源问题按结构化原因分开告知：不存在（含解析基准）、越权、链接；不把三者混成一句。
+        return ToolHandlerOutcome(tool_name, False, str(exc), error_code="TOOL_INVALID_ARGUMENTS",
+                                  effect_outcome="not_started",
+                                  result_envelope={tool_name: plugin_source_error_envelope(exc, policy)})
+    except PluginPackageError as exc:
+        return ToolHandlerOutcome(tool_name, False, f"插件包格式无效：{exc}", error_code="TOOL_INVALID_ARGUMENTS",
+                                  effect_outcome="not_started",
+                                  result_envelope={tool_name: {"reason": f"package_{exc.reason}"}})
+    except (OSError, ValueError, RuntimeError) as exc:
+        details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "read_package"}
+        if isinstance(exc, OSError) and exc.errno is not None:
+            details["errno"] = exc.errno
+        return ToolHandlerOutcome(
+            tool_name,
+            False,
+            f"插件包来源不可读或格式无效（{type(exc).__name__}）。",
+            error_code="TOOL_INVALID_ARGUMENTS",
+            effect_outcome="not_started",
+            next_action=next_action,
+            result_envelope={"error_details": details},
+        )
+    return package, imported
+
+
 # LLM: 模型不可见由组装处 exposure 明确指定；never 只免重复询问已明确提交的管理员安装，不豁免身份、输入或路径硬门。
 # 类用途: 执行一次静态包保存，不创建虚拟环境、不导入或启动插件。
 class PluginInstallTool(BaseTool):
@@ -44,58 +104,21 @@ class PluginInstallTool(BaseTool):
     def __init__(self, store: PluginInstallStore, policy: PathAccessPolicy,
                  workspace: Path, operation_id: str) -> None:
         self.store, self.policy, self.workspace, self.operation_id = store, policy, workspace, operation_id
-        self.model_spec = ToolModelSpec(
+        self.model_spec, self.runtime_policy = plugin_mutation_spec(
             PLUGIN_INSTALL_TOOL, "保存经过授权的本地插件包，默认停用。",
-            {"type": "object", "properties": {key: {"type": "string"} for key in (
-                "source", "catalog_revision", "workspace", "permission_digest", "scope",
-            )}, "required": ["source", "catalog_revision", "workspace", "permission_digest"],
-             "additionalProperties": False},
-        )
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy("mutating"), approval_policy=ApprovalPolicy("never"),
-            idempotency_policy=IdempotencyPolicy("operation"), mutates_workspace=False,
+            ("source", "catalog_revision", "workspace", "permission_digest"), optional=("scope",),
         )
 
     # LLM: 源严格打开先于写入；scope只限定枚举，公共管理员门仍在原Store，不因程序格式旁路。
     # 函数用途: 读取包、检查当前安装版本并提交默认停用记录，返回可对账的领域回执。
     def execute(self, params: dict) -> ToolHandlerOutcome:
-        imported = None
-        try:
-            limits = PackageReadLimits()
-            if plugin_source_is_directory(params["source"], self.workspace):
-                source = open_plugin_source_directory(params["source"], self.workspace, self.policy)
-                imported = import_claude_plugin(ExternalImportRequest(source, path_check=self.policy.check))
-                package = inspect_plugin_package(imported.built.payload, limits=limits)
-            else:
-                package = inspect_plugin_package(read_plugin_source(
-                    params["source"], self.workspace, self.policy, max_bytes=limits.archive_bytes,
-                ), limits=limits)
-        except ExternalImportError as exc:
-            return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, f"外部插件目录未导入：{exc.code}（{exc.detail}）。",
-                                      error_code=exc.code, effect_outcome="not_started",
-                                      result_envelope={PLUGIN_INSTALL_TOOL: {"reason": "import_" + exc.code.lower()}})
-        except PluginSourceError as exc:
-            # 来源问题按结构化原因分开告知：不存在（含解析基准）、越权、链接；不把三者混成一句。
-            return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, str(exc), error_code="TOOL_INVALID_ARGUMENTS",
-                                      effect_outcome="not_started",
-                                      result_envelope={PLUGIN_INSTALL_TOOL: plugin_source_error_envelope(exc, self.policy)})
-        except PluginPackageError as exc:
-            return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, f"插件包格式无效：{exc}", error_code="TOOL_INVALID_ARGUMENTS",
-                                      effect_outcome="not_started",
-                                      result_envelope={PLUGIN_INSTALL_TOOL: {"reason": f"package_{exc.reason}"}})
-        except (OSError, ValueError, RuntimeError) as exc:
-            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "read_package"}
-            if isinstance(exc, OSError) and exc.errno is not None:
-                details["errno"] = exc.errno
-            return ToolHandlerOutcome(
-                PLUGIN_INSTALL_TOOL,
-                False,
-                f"插件包来源不可读或格式无效（{type(exc).__name__}）。",
-                error_code="TOOL_INVALID_ARGUMENTS",
-                effect_outcome="not_started",
-                next_action="请检查插件包来源路径、读取权限及归档格式后重新发起安装。",
-                result_envelope={"error_details": details},
-            )
+        loaded = load_plugin_package(
+            PLUGIN_INSTALL_TOOL, params, self.workspace, self.policy,
+            next_action="请检查插件包来源路径、读取权限及归档格式后重新发起安装。",
+        )
+        if isinstance(loaded, ToolHandlerOutcome):
+            return loaded
+        package, imported = loaded
         scope = str(params.get("scope") or "private")
         if scope not in {"private", "public"}:
             return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, "范围必须是 private 或 public。",

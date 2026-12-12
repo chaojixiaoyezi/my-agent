@@ -9,7 +9,6 @@ import hashlib
 import io
 import os
 import stat
-import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +19,8 @@ from .plugin_environment import (
     EnvironmentBuildLimits,
     PreparedPluginEnvironment,
     check_environment_candidate,
-    create_environment_candidate,
+    environment_candidate,
+    preparation_plan,
 )
 from .plugin_environment_process import (
     EnvironmentPreparationError,
@@ -35,7 +35,6 @@ from .plugin_package import (
     validate_zip_members,
 )
 from .plugin_runtime_facts import PluginRuntimeError, resolve_plugin_runtime, write_runtime_pin
-from .user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
 from .user_space.owner_resolver import OwnerHomeResult
 
 # 插件可执行文件的权限位（八进制）；可执行脚本用 0o500（无物理单位）。
@@ -90,14 +89,7 @@ def prepare_files_environment(
     owner: OwnerHomeResult, package: PluginPackageSnapshot, operation: PluginEnvironmentOperation,
     *, limits: EnvironmentBuildLimits,
 ) -> PreparedPluginEnvironment:
-    deadline = time.monotonic() + limits.timeout_seconds
-    check_preparation_deadline(deadline)
-    if os.name != "posix":
-        raise EnvironmentPreparationError("environment_platform")
-    operation.authorize()
-    plan = operation.plan
-    if operation.owner != owner or package.sha256 != plan.package_sha256 or package.manifest.plugin_id != plan.plugin_id:
-        raise EnvironmentPreparationError("environment_plan_conflict")
+    plan, deadline = preparation_plan(owner, package, operation, limits)
     try:
         facts = resolve_plugin_runtime(package.manifest, deadline=deadline)
     except PluginRuntimeError as exc:
@@ -109,19 +101,12 @@ def prepare_files_environment(
     if reserve > limits.max_bytes:
         raise EnvironmentPreparationError("environment_budget")
     candidate = owner.plugins_dir / "environments" / plan.environment_ref
-    with owner_quota_enforcer_from_policy(owner.home_dir, quota_path=owner.quota_json).admission(blocking=False) as quota:
-        quota.check((OwnerQuotaChange(candidate, reserve),))
-        check_preparation_deadline(deadline)
+    with environment_candidate(owner, operation, candidate, plan.environment_ref, reserve, deadline) as descriptor:
+        _write_files(candidate, files, deadline)
+        write_runtime_pin(candidate, facts)
+        _verify_files(candidate, files, deadline)
+        check_environment_candidate(candidate, descriptor, reserve, deadline)
         operation.authorize()
-        descriptor = create_environment_candidate(owner, plan.environment_ref)
-        try:
-            _write_files(candidate, files, deadline)
-            write_runtime_pin(candidate, facts)
-            _verify_files(candidate, files, deadline)
-            check_environment_candidate(candidate, descriptor, reserve, deadline)
-            operation.authorize()
-        finally:
-            os.close(descriptor)
     return PreparedPluginEnvironment(plan.environment_ref, package.sha256, plan.interpreter_fingerprint,
                                      f"{FILES_DIRECTORY}/{package.manifest.entry.command}", ())
 

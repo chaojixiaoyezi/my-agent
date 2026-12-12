@@ -50,10 +50,7 @@ def backend_from_env() -> StorageBackend:
     return StorageBackend(url)
 
 
-def build_app(backend: StorageBackend | None = None, drain: DrainState | None = None):
-    """装配入站 ASGI app。返回 (app, drain)。backend 可注入做测试(默认从 env)。"""
-    runtime = ScaleRuntimeConfig.from_env(ScaleRole.INGRESS, os.environ)
-    backend = backend or backend_from_env()
+def init_ingress_queue(runtime: ScaleRuntimeConfig, backend: StorageBackend) -> IngressQueue:
     queue = IngressQueue(backend, release_channel=runtime.release_channel)
     if runtime.is_scale:
         from agent_py_agent.agent.runtime_schema import require_runtime_schema_current
@@ -66,6 +63,14 @@ def build_app(backend: StorageBackend | None = None, drain: DrainState | None = 
         )
     else:
         queue.ensure_schema()
+    return queue
+
+
+def build_app(backend: StorageBackend | None = None, drain: DrainState | None = None):
+    """装配入站 ASGI app。返回 (app, drain)。backend 可注入做测试(默认从 env)。"""
+    runtime = ScaleRuntimeConfig.from_env(ScaleRole.INGRESS, os.environ)
+    backend = backend or backend_from_env()
+    queue = init_ingress_queue(runtime, backend)
     config = FeishuIngressConfig(
         encrypt_key=os.environ.get("FEISHU_ENCRYPT_KEY", ""),
         verification_token=os.environ.get("FEISHU_VERIFICATION_TOKEN", ""),
