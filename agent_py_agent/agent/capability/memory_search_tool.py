@@ -48,7 +48,8 @@ def build_memory_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="memory_search",
         description=(
-            "自动召回漏掉时，用关键词或项目名查本轮可见的本人长期记忆。线索核对后命中就回答，无需翻目录。"
+            "自动召回漏掉时，用关键词或项目名查本轮可见的本人长期记忆。"
+            "线索核对后命中就回答，无需翻目录或重存记忆。"
             "改记忆用 remember，查聊天原话用 session_search。"
         ),
         input_schema={
