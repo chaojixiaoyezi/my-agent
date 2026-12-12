@@ -28,14 +28,14 @@ class _Snapshot:
         return self.entry if reference in {self.entry.stable_id, self.entry.name} else None
 
 
-def _agent(tmp_path, *, with_thread: bool = True):
+def _agent(tmp_path, *, with_thread: bool = True, provider="feishu", kind="user", owner_id="user-1"):
     store = ConversationStore(tmp_path / "conversation")
     store.threads.write(ConversationThread(thread_id="thread-1", canonical_user_id="user-1"))
     repository = SchedulerRepository(
         tmp_path / "scheduler",
-        owner_provider="feishu",
-        owner_kind="user",
-        owner_id="user-1",
+        owner_provider=provider,
+        owner_kind=kind,
+        owner_id=owner_id,
         default_timezone="Asia/Shanghai",
     )
     attrs = (
@@ -260,6 +260,37 @@ def test_deleting_again_without_a_version_returns_the_deleted_monitor(tmp_path) 
     agent.scheduler_repository.delete_job(job["job_id"], expected_version=stored_version)
     again = tool.execute({"action": "delete", "job_id": job["job_id"]})
     assert again.ok, again.output
+
+
+@pytest.mark.parametrize(("provider", "kind", "owner_id"), [
+    ("local", "main", "main"),
+    ("feishu", "user", "user-1"),
+])
+def test_manual_run_receipts_explain_queued_and_active_rounds(tmp_path, provider, kind, owner_id):
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+
+    agent = _agent(tmp_path, provider=provider, kind=kind, owner_id=owner_id)
+    tool = ScheduleTool(agent)
+    created = tool.execute({
+        "action": "create", "description": "合成监控说明", "name": "服务巡检", "prompt": "检查服务",
+        "schedule_kind": "every", "every_seconds": 600,
+    })
+    assert created.ok, created.output
+    job_id = _payload(created)["job"]["job_id"]
+    args = {"action": "run_now", "job_id": job_id}
+    accepted = tool.execute(args)
+    assert accepted.ok, accepted.output
+    receipt = _payload(accepted)
+    assert receipt["run"]["status"] == "queued" and not receipt["run"]["started_at"]
+    assert receipt["message"] == "已预约一轮，等待调度，尚未开始。用 execution 查看当前轮。"
+
+    refused = tool.execute(args)
+    assert refused.error_code == "SCHEDULER_CONFLICT" and refused.effect_outcome == "not_started"
+    assert _payload(refused)["error"] == "此监控已有未结束的轮次，未预约新一轮。"
+    assert refused.next_action == "用 execution 查看当前轮。可以等它结束；确需中止时，用 cancel，并确认停止后再预约。"
+    assert "version" not in error_contract(refused.error_code).recovery_hint
+    current = _payload(tool.execute({"action": "get", "job_id": job_id}))["job"]["current_run"]
+    assert current["run_id"] == receipt["run"]["run_id"] and current["status"] == "queued"
 
 
 def test_schedule_mutations_need_no_version_and_run_now_is_durable(tmp_path) -> None:

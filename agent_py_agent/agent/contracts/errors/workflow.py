@@ -433,7 +433,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "SCHEDULER_CONFLICT", "state",
         RecoveryAction.RETRY,
-        "计划版本或运行 claim 已变化；重新 get/list 取得当前 version 后再操作。",
+        "监控状态已变化或已有未结束的轮次。先按本次报错说明处理；用 get 查看设置，用 execution 查看当前轮。",
         retryable=True,
     ),
     error_entry(

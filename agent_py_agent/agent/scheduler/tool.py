@@ -97,7 +97,7 @@ _ACTIONS = {
     "execution": "查执行和等待",
     "cancel": "只停当轮",
     "recover": "核对中断或卡顿",
-    "run_now": "立即跑一次",
+    "run_now": "预约一轮，等待调度",
     "history": "查历史(上次limit=1)",
     "status": "调度器状态",
 }
@@ -366,7 +366,7 @@ class ScheduleTool(BaseTool):
             return outcome
         except SchedulerConflictError as exc:
             outcome = _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only, exception_type=type(exc).__name__,
-                             next_action=getattr(exc, "next_action", ""))
+                             next_action=exc.details.get("next_action", ""))
             if getattr(exc, "current_version", None) is not None:
                 outcome.result_envelope["current_version"] = exc.current_version
             return outcome
@@ -557,7 +557,8 @@ class ScheduleTool(BaseTool):
         if action == "run_now":
             from .control import reserve_requested_run
             run = reserve_requested_run(self.agent, repository, job_id, rule_id=str(params.get("rule_id") or ""))
-            return _success(action, {"run": _run_projection(run)})
+            return _success(action, {"run": _run_projection(run),
+                                     "message": "已预约一轮，等待调度，尚未开始。用 execution 查看当前轮。"})
         expected_version = _expected_version(params)
         if isinstance(expected_version, ToolHandlerOutcome):
             return expected_version
