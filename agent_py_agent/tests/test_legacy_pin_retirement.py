@@ -238,3 +238,86 @@ def test_retired_learned_actions_have_a_redirect(home):
         command = parse_conversation_command(f"/skills learned {action} skill-306")
         assert not command.valid and "正式 Skill" in command.usage
     assert parse_conversation_command("/skills learned restore skill-306").valid
+
+
+def test_orphan_binding_is_disabled(home):
+    from agent_py_agent.agent.assets.monitor_adapter import get_monitor_descriptor
+
+    path = home / "data/monitors/orphan.json"
+    legacy = {"pinned_version": 1, "upgrade_policy": "pinned", "composition": {}, "appended_steps": [],
+              "execution_target": {"kind": "script", "asset_id": "old"}, "version_projection": "script:old"}
+    before = _save(path, {"id": "orphan", "metadata": {"alias": "旧监控", **legacy},
+                          "schedule_spec": {"kind": "every", "every_seconds": 300, "enabled": True}})
+    orphan = get_monitor_descriptor(home, "orphan")
+    assert not orphan["enabled"] and not orphan["schedule_spec"]["enabled"]
+    active = get_monitor_descriptor(home, "orphan", {"job_id": "orphan", "status": "active",
+                                    "schedule": {"kind": "every", "every_seconds": 600}})
+    assert active["enabled"] and active["schedule_spec"]["enabled"]
+    for item in (orphan, active):
+        assert item["metadata"]["alias"] == "旧监控"
+        assert not legacy.keys() & item["metadata"].keys()
+    assert path.read_bytes() == before
+
+
+def test_historical_schedule_round_trip(home):
+    from agent_py_agent.agent.scheduler.repository import _updated_job, parse_scheduler_job
+
+    local = home.name == "main"
+    owner = {"provider": "local" if local else "feishu", "kind": "user", "id": home.name}
+    job = {"schema_version": "scheduler_job.v1", "job_id": "job_old", "thread_id": "old",
+           "owner": owner, "version": 1, "name": "巡检", "prompt": "汇总", "status": "paused",
+           "schedule": {"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"}}
+    target = {"kind": "script", "asset_id": "collect"}
+    ref = {"schema_version": "scheduler_execution_definition.v1", **target, "definition_sha256": "0" * 64}
+    jobs = {f"job_{i}": {**job, "job_id": f"job_{i}",
+                         "status": "deleted" if local and 7 <= i < 68 else "paused",
+                         "execution_target": {**target, "execution_definition_ref": ref} if i < 68 else None}
+            for i in range(315 if local else 30)}
+    path = home / "data/scheduler/store.json"
+    before = _save(path, {"owner": owner, "jobs": jobs})
+    for raw in json.loads(path.read_bytes())["jobs"].values():
+        assert parse_scheduler_job(raw, owner)[1] == ""
+    for saved_target in ({**target, "pinned_version": 1}, target):
+        saved, error = parse_scheduler_job({**job, "execution_target": saved_target}, owner)
+        assert not error
+        updated = _updated_job(saved, {"name": "重命名"}, now=901)
+        assert parse_scheduler_job(updated, owner)[1] == ""
+        assert updated["execution_target"] == saved_target
+    assert path.read_bytes() == before
+
+
+def test_reopen_thread_inventory(home):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.conversation.tool_discovery import active_tools_for_compact
+
+    root = home / "workspace/conversations"
+    threads = ConversationStore(root).threads
+    sample = threads.create()
+    records = {}
+    local = home.name == "main"
+    # 198 个工作流、59 个脚本，52 个重合。飞书另取无旧字段的对照组。
+    for index in range(250 if local else 17):
+        names = (["workflows"] if index < 198 else []) + (["scripts"] if 146 <= index < 205 else [])
+        metadata = dict(sample.metadata)
+        if local and names:
+            metadata.update(pinned_tool_names=names, asset_mount_evaluated=True, discovered_tool_history=names)
+        identifier = sample.thread_id if not index else f"thread_{index:032x}"
+        threads.write(replace(sample, thread_id=identifier, compact_generation=1, metadata=metadata))
+        path = threads.storage.thread_path(identifier)
+        records[identifier] = path, path.read_bytes()
+    reopened = ConversationStore(root).threads
+    for identifier, (path, original) in records.items():
+        assert active_tools_for_compact(reopened.require(identifier)) == ()
+        assert path.read_bytes() == original
+
+
+def test_script_version_redirect(home):
+    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+
+    tool = ScriptsTool(home)
+    for key in ("version", "pinned_version", "expected_script_pin"):
+        result = tool.execute({"action": "run", "script_id": "collect", "inputs": {}, key: 1})
+        assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS"
+        assert result.effect_outcome == "not_started" and 'scripts(action="view")' in result.next_action

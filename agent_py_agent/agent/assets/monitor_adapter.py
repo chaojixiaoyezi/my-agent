@@ -22,7 +22,7 @@ from . import (
     safe_asset_id,
 )
 from .asset_metadata import normalize_trigger_matchers
-from .descriptor import AssetDescriptor, execution_target_label
+from .descriptor import AssetDescriptor
 
 
 # LLM: 根由调用方授权，不resolve链接；有界nofollow读，缺失与损坏严格区分，不创建目录。
@@ -207,14 +207,12 @@ def _schedule(job, binding):
     expression = source.get('expression', source.get('every_seconds', source.get('at', '')))
     result = {'kind': source.get('kind', ''), 'expression': str(expression), 'timezone': source.get('timezone', 'UTC'),
               'next_run_at': job.get('next_run_at', source.get('next_run_at')),
-              'enabled': job.get('status') == 'active' if 'status' in job or 'job_id' in job else source.get('enabled', False)}
+              'enabled': job.get('status') == 'active'}
     if job.get('rules') is not None:
         result.update(kind='composite', expression='', rules=[{'id': rule['id'], **_schedule(
             {'schedule': rule['schedule'], 'next_run_at': rule.get('next_run_at'),
              'status': 'active' if rule['enabled'] and job.get('status') == 'active' else 'paused'}, {})}
             for rule in job['rules']])
-    if type(result['enabled']) is not bool:
-        raise ValueError('监控enabled必须是布尔值')
     return result
 
 
@@ -254,9 +252,10 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     metadata = {**metadata, 'alias': _alias(metadata.get('alias') or job.get('name') or identifier),
                 'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
                 'last_run': _run_projection(job.get('_last_run')), 'asset_refs': refs}
-    target = metadata.get('execution_target') or metadata.get('base_target')
-    if label := execution_target_label(target):
-        metadata['version_projection'] = label
+    # 旧绑定只保留说明和引用，调度状态由现存任务提供。
+    for key in ('base_target', 'execution_target', 'pinned_version', 'upgrade_policy', 'appended_steps',
+                'composition', 'composition_version', 'version_projection'):
+        metadata.pop(key, None)
     # 描述块只作投影：调度监控取旁路文件，绑定型监控沿用绑定 metadata 里已有的描述块；没有就不加键。
     if description_block is not None:
         metadata['asset_description'] = dict(description_block)
@@ -272,7 +271,8 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     runtime = {'last_run_at': _run_time(job.get('last_run_at')), 'last_status': job.get('last_run_status', ''),
                'last_duration_ms': job.get('last_duration_ms'), 'run_count': job.get('run_count', 0),
                'consecutive_failures': job.get('consecutive_failures', 0), 'last_error': job.get('last_error') or ''}
-    descriptor = AssetDescriptor(id=identifier, kind='monitor', name=binding.get('name') or job.get('name') or identifier,
+    descriptor = AssetDescriptor(id=identifier, kind='monitor', enabled=bool(job.get('job_id')),
+        name=binding.get('name') or job.get('name') or identifier,
         summary=description_first_line(block) or binding.get('summary') or job.get('prompt', ''),
         version=str(metadata['logic_version']) if scheduled else str(binding.get('version', '1.0.0')),
         owner_id=job.get('owner', {}).get('id', home.name), refs=refs, runtime_summary=runtime, revision=binding.get('revision', 0),

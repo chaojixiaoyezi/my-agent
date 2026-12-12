@@ -219,7 +219,7 @@ def test_local_legacy_migration_does_not_authorize_foreign_owner_or_group(tmp_pa
         authorize_job(group.scheduler_repository, {**job, "owner": group.scheduler_repository.owner})
 
 
-def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_path, monkeypatch):
+def test_execution_stops_on_replacement_after_validation(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.registry import ToolRegistry
 
     case = asset_case(tmp_path, "script")
@@ -237,8 +237,8 @@ def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_p
     case.agent.scheduler_service.enqueue_ready_runs(now=1000)
     case.scheduler.tick(now=1001)
     row = case.agent.scheduler_repository.history()[0][0]
-    assert replaced == [True] and row["status"] == "done", row
-    assert row["structured_result"]["output_data"] == {"ok": True, "value": 7}
+    assert replaced == [True] and row["status"] == "failed", row
+    assert row["error_code"] == "SCRIPT_REVISION_DRIFT"
     assert row["model_call_count"] == 0 and not case.agent.backend.prompts
 
 

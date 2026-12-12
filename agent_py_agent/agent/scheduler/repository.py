@@ -3605,7 +3605,7 @@ class _SchedulerRecordParsing:
             normalize_delivery(raw.get("delivery"))
             from .event_source_lifecycle import validate_event_run
             validate_event_run(raw)
-            normalize_execution_target(raw.get('execution_target'))
+            normalize_execution_target(raw.get('execution_target'), require_reference=False)
             binding = normalize_notification_binding(raw.get('notification_binding'))
             if binding is not None and binding['owner'] != self.owner:
                 raise ValueError('notification owner')
@@ -5058,7 +5058,9 @@ def _updated_job(
             **({'mode': 'isolated'} if schedule['kind'] == 'event_source' else {})},
         "precheck": normalize_precheck(patch.get("precheck") if "precheck" in patch else job.get("precheck")),
         "postcheck": normalize_postcheck(patch.get("postcheck") if "postcheck" in patch else job.get("postcheck")),
-        "execution_target": normalize_execution_target(patch.get('execution_target') if 'execution_target' in patch else job.get('execution_target')),
+        # 无关编辑保留旧目标原貌，避免抹掉回退版本所需的字段。
+        "execution_target": (normalize_execution_target(patch["execution_target"]) if "execution_target" in patch
+                             else deepcopy(job.get("execution_target"))),
         "delivery": normalize_delivery(patch.get("delivery") if "delivery" in patch else job.get("delivery")),
         **_updated_pre_script_fields(job, patch),
         "updated_at": now,
@@ -5795,9 +5797,9 @@ def parse_scheduler_job(raw, owner):
         normalize_postcheck(raw.get("postcheck"))
         normalize_delivery(raw.get("delivery"))
         binding = normalize_notification_binding(raw.get('notification_binding'))
-        normalize_execution_target(raw.get('execution_target'))
+        normalize_execution_target(raw.get('execution_target'), require_reference=False)
         for rule in raw.get('rules', []):
-            normalize_execution_target(rule.get('execution_target'))
+            normalize_execution_target(rule.get('execution_target'), require_reference=False)
         if binding is not None and binding['owner'] != owner:
             raise ValueError('notification owner')
         pending = raw.get('cancel_pending_run_ids', [])
