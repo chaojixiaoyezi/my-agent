@@ -63,10 +63,11 @@ def require_local_permission(repository, path: Path) -> None:
     from .agents_source_contract import _validate_locator
     from .agents_source_repository import _CONTROL_ROOTS, _SECRET_NAMES, _SECRET_PARTS
     _validate_locator("local_path", str(path))
-    decision = repository.path_policy.check(path)
+    policy = repository.path_policy
+    decision = policy.check(path)
     if not decision.allowed:
         raise AgentsContractError("AGENTS_SOURCE_PERMISSION_REVOKED", "locator")
-    root = repository.path_policy.agent_home_root
+    root = policy.agent_home_root
     if root is not None:
         # 共享宿主配置/状态权威只做拒绝裁决；不能套check_write把受控AGENTS自身误拒。
         if _host_write_block(path, root) is not None:
