@@ -257,15 +257,31 @@ def test_parent_revoked_between_decision_and_resume(tmp_path, bind_test_subagent
     assert "write_file" not in context.allowed_tools and not context.write_boundary["capability_write_roots"]
 
 
-def test_repeated_request_after_revocation_is_not_pending(tmp_path, bind_test_subagent_run):
-    agent, target = _host(tmp_path)
+@pytest.mark.parametrize("channel", ["feishu", "local"])
+def test_repeated_request_after_revocation_reaches_parent(tmp_path, bind_test_subagent_run, channel):
+    agent, target = _host(tmp_path, channel)
     child = _child(agent)
+    store = agent.conversation_store
+    thread = store.threads.get_or_create(dict(canonical_user_id="test", channel=channel,
+        owner_id=agent.home_paths.owner_id, channel_conversation_id="review", channel_user_id="test"))
+    store.tasks.bind(dict(thread_id=thread.thread_id, task_id=child.id, goal="整理", status="active"))
     first, _ = _ask(agent, child, target, bind_test_subagent_run)
     execute_approval_mode_operation(agent.home_paths, "set", "ask")
     second, envelope = _ask(agent, child, target, bind_test_subagent_run)
-    assert first["request_id"] == second["request_id"]
-    assert second["next_action"] == "review_grant_scope" and second["effective"] is False
+    assert first["request_id"] != second["request_id"]
+    assert second["status"] == "OPEN" and second["next_action"] == "route_capability_request"
     assert second["reason_code"] == "OWNER_CONFIRMATION_REQUIRED" and "runtime_transition" not in envelope
+    wakes = [w for w in store.wakes.pending() if w.reason == "subagent_capability_request_open"]
+    wake, = wakes
+    assert wake.metadata["request_id"] == second["request_id"]
+    assert wake.metadata["parent_tool_authority"]["deferred_reason_code"] == second["reason_code"]
+    again, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert again["request_id"] == second["request_id"]
+    current = agent.subagents.load(child.id)
+    assert [r.status for r in current.capability_requests] == ["GRANTED", "OPEN"]
+    assert len(current.capability_grants) == 1
+    execute_approval_mode_operation(agent.home_paths, "set", "auto")
+    assert "write_file" not in agent.subagents.runner_context.build_execution_context(child.id).allowed_tools
 
 
 def test_nested_write_tool_alone_cannot_extend_parent_roots(tmp_path, bind_test_subagent_run):
@@ -334,6 +350,16 @@ def test_live_tool_rechecks_owner_without_child_revision(tmp_path, bind_test_sub
         checked = refresh_subagent_capabilities(agent, live, tool_name="write_file")
         assert "write_file" not in checked.tool_runtime_snapshot.available_tool_names
         assert str(target) not in checked.write_boundary["capability_write_roots"]
+        from agent_py_agent.agent.tooling.executor import _missing_snapshot_runtime_decision
+
+        decision = _missing_snapshot_runtime_decision(checked.tool_runtime_snapshot, "write_file")
+        assert decision.evidence["reported_error_code"] == "OWNER_CONFIRMATION_REQUIRED"
+        assert "确认模式" in decision.evidence["unavailable_reason"]
+        current = agent.subagents.load(child.id)
+        assert [r.status for r in current.capability_requests] == ["GRANTED", "OPEN"]
+        assert current.capability_grants[0].request_scope["revoked_reason_code"] == "OWNER_CONFIRMATION_REQUIRED"
+        checked = refresh_subagent_capabilities(agent, checked, tool_name="write_file")
+        assert len(agent.subagents.load(child.id).capability_requests) == 2
     finally:
         restore_current_subagent_context(agent, previous)
 

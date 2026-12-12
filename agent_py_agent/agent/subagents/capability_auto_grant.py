@@ -418,23 +418,74 @@ def auto_grant_routine_request(manager, run_id, request_id, *, extra_safe_roots=
     return settle_capability_request(manager, run_id, request_id, extra_safe_roots=extra_safe_roots).grant
 
 
-def current_context_grants(manager, task, *, ancestors=frozenset(), now=None):
-    """保留原审计记录，仅在执行片中剔除父级已不再持有的继承权限。"""
-    from .capability_authority import valid_task_grants
+def inherited_grant_denial(manager, task, grant, *, ancestors=frozenset()):
     from .role_templates import active_model_subagent_tools
 
+    scope = grant.request_scope
+    if not isinstance(scope, dict) or "outside_task" not in scope:
+        return None
+    proof = scope.get("parent_tool_authority")
+    if (not isinstance(proof, dict) or task.parent_id != proof.get("parent_run_id")
+            or not set(grant.tools).issubset(proof.get("grantable_tools", ()))):
+        return _defer("PARENT_AUTHORITY_UNPROVEN")
+    return _authority_denial(manager, task, active_model_subagent_tools(grant.tools),
+        grant.path_scope, outside_task=scope.get("outside_task") is not False,
+        source=proof.get("authority_source"), ancestors=ancestors)
+
+
+def current_context_grants(manager, task, *, ancestors=frozenset(), now=None, denials=None, registry=None):
+    """只读投影。只有当前执行轮可将自己的失效授权重新交给父级。"""
+    from .capability_authority import valid_task_grants
+
     for grant in valid_task_grants(task, now=now):
-        scope = grant.request_scope
-        proof = scope.get("parent_tool_authority") if isinstance(scope, dict) else None
-        if not isinstance(scope, dict) or "outside_task" not in scope:
+        denial = inherited_grant_denial(manager, task, grant, ancestors=ancestors)
+        if (denial is None and registry is not None and "outside_task" in (grant.request_scope or {})
+                and set(grant.tools).intersection(getattr(registry, "disabled_tool_names", ()))):
+            denial = _defer("PARENT_TOOL_UNAVAILABLE")
+        if denial is None:
             yield grant
-            continue
-        if (isinstance(proof, dict) and task.parent_id == proof.get("parent_run_id")
-                and set(grant.tools).issubset(proof.get("grantable_tools", ()))
-                and not _authority_denial(manager, task, active_model_subagent_tools(grant.tools),
-                    grant.path_scope, outside_task=scope.get("outside_task") is not False,
-                    source=proof.get("authority_source"), ancestors=ancestors)):
-            yield grant
+        elif denials is not None:
+            denials[grant.request_id] = denial
+
+
+def requeue_revoked_grants(manager, task, denials):
+    """保留原终态和授权证据。用同一次 CAS 截止失效授权并登记新的申请号。"""
+    import time
+
+    from .capability_request_identity import find_equivalent_capability_request
+    from .models import task_has_ended_status
+    from .utils import _new_id
+
+    if (task_has_ended_status(task) or not task.parent_id or task.owner != manager.owner_id
+            or task.owner != manager.home_paths.owner_id):
+        return []
+    originals = {r.id: r for r in task.capability_requests
+                 if r.status == "GRANTED" and r.from_run_id == task.id and r.id in denials}
+    if not originals:
+        return []
+    renewed = []
+
+    def renew(current):
+        now = time.time()
+        for grant in current.capability_grants:
+            original = originals.get(grant.request_id)
+            proof = (grant.request_scope or {}).get("parent_tool_authority")
+            if (not original or grant.grant_to_run_id != current.id or not isinstance(proof, dict)
+                    or proof.get("parent_run_id") != current.parent_id or grant.request_scope.get("revoked_reason_code")):
+                continue
+            denial = denials[original.id]
+            pending = find_equivalent_capability_request(current.capability_requests, original)
+            if pending is None:
+                pending = replace(original, id=_new_id("capreq"), status="OPEN", created_at=now)
+                current.capability_requests.append(pending)
+                renewed.append((pending, denial))
+            grant.expires_at = now
+            grant.request_scope = {**grant.request_scope, "revoked_reason_code": denial.reason_code,
+                                   "revoked_message": denial.message, "replacement_request_id": pending.id}
+            current.updated_at = now
+
+    committed = manager.mutate(task.id, renew, expected_revision=task.state_revision)
+    return [(committed, request, denial) for request, denial in renewed]
 
 
 # 函数用途: 该 run 所有 OPEN 申请逐条尝试自动批,返回批成的 grant 列表(wake 端兜底用)。

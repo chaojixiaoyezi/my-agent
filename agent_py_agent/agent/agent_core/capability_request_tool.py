@@ -99,6 +99,13 @@ class CapabilityRequestTool(BaseTool):
         settlement = settle_capability_request(
             self.agent.subagents, request.run_id, record.id, registry=getattr(self.agent, "tools", None),
         )
+        if record.status == "GRANTED" and settlement.grant is None:
+            renewed = renew_inherited_requests(self.agent, request.run_id, {record.id})
+            if renewed:
+                record, settlement = renewed[0]
+                payload = self._request_payload(request.run_id, record, settlement)
+                payload.update(scope_resolution_payload(request.scope_resolution))
+                return _capability_ok(payload, refresh_runtime=False)
         auto_grant = settlement.grant
         if auto_grant is not None and record.status == "OPEN":
             # S-C2 修复：auto_grant 直接批的路径不走 dispatch/capability_route，
@@ -118,36 +125,7 @@ class CapabilityRequestTool(BaseTool):
                     "capability auto-grant wake failed (run_id=%s)", request.run_id, exc_info=True
                 )
         if auto_grant is None and record.status == "OPEN":
-            # R4 子项②：提交即推送父级（observation + wake），主代理不再对未决请求失明。
-            from ..subagents.runner_completion_wake import (
-                has_persisted_subagent_parent,
-                notify_parent_on_capability_request,
-            )
-
-            manager = self.agent.subagents
-            child = manager.load(request.run_id)
-            authority = direct_parent_tool_authority(self.agent, child, requested_capability_tool_names(record))
-            nested = has_persisted_subagent_parent(manager.load, child)
-            if authority.unavailable_tools or settlement.reason_code in {
-                "PARENT_TOOL_UNAVAILABLE", "PARENT_WRITE_LIMIT", "OWNER_CONFIRMATION_REQUIRED",
-            }:
-                onward = nested and settlement.reason_code != "OWNER_CONFIRMATION_REQUIRED"
-                target = "parent_of_parent" if onward else "owner"
-                step = ("请直属父级先用 capability_request 向上级申请缺少的范围，获批后再裁决。"
-                        if onward else "请主代理改用已有权限，确需扩大范围时请用户在会话中决定。")
-                names = "、".join(authority.unavailable_tools)
-                message = settlement.message + (f" 缺少工具 {names}。" if names else "") + step
-                settlement = replace(settlement, message=message, escalation_target=target)
-            notify_parent_on_capability_request(
-                manager, child, record,
-                parent_tool_authority={**authority.to_dict(), "deferred_reason_code": settlement.reason_code,
-                                       "escalation_target": settlement.escalation_target, "next_action": settlement.message},
-            )
-            if nested:
-                # 申请已经耐久记录：沿原直属等待CAS与执行轮栅栏接续父级，不给根会话越级广播。
-                from .runner.worker import _resume_direct_parent_after_session
-
-                _resume_direct_parent_after_session(self.agent, request.run_id)
+            settlement = _notify_parent(self.agent, self.agent.subagents.load(request.run_id), record, settlement)
         payload = self._request_payload(request.run_id, record, settlement)
         payload.update(scope_resolution_payload(request.scope_resolution))
         return _capability_ok(payload, refresh_runtime=auto_grant is not None)
@@ -188,6 +166,63 @@ class CapabilityRequestTool(BaseTool):
                 "继续同一任务；不要伪造能力结果、不要在当前工作片原地重试。"
             ),
         }
+
+
+def renew_inherited_requests(agent, run_id, request_ids, *, attempt_id=None):
+    """在刷新锁外重读，只有原执行轮和原申请可以触发一次新通知。"""
+    from ..concurrency.exceptions import ConcurrencyConflictError
+    from ..subagents.capability_auto_grant import current_context_grants, requeue_revoked_grants
+
+    manager = agent.subagents
+    for _ in range(2):
+        task = manager.load(run_id)
+        if attempt_id is not None and (task.runner_active_attempt_id != attempt_id or task.status != "RUNNING"):
+            return []
+        denied = {}
+        list(current_context_grants(manager, task, denials=denied, registry=agent.tools))
+        selected = {key: denied[key] for key in request_ids if key in denied}
+        if not selected:
+            return []
+        try:
+            renewed = requeue_revoked_grants(manager, task, selected)
+        except ConcurrencyConflictError:
+            continue
+        return [(record, _notify_parent(agent, child, record, denial)) for child, record, denial in renewed]
+    logging.getLogger(__name__).warning("任务版本连续变化，未重排授权申请，请核对当前任务的未决申请。")
+    return []
+
+
+def _notify_parent(agent, child, record, settlement):
+    # R4 子项②：提交即推送父级（observation + wake），主代理不再对未决请求失明。
+    from ..subagents.runner_completion_wake import (
+        has_persisted_subagent_parent,
+        notify_parent_on_capability_request,
+    )
+
+    manager = agent.subagents
+    authority = direct_parent_tool_authority(agent, child, requested_capability_tool_names(record))
+    nested = has_persisted_subagent_parent(manager.load, child)
+    if authority.unavailable_tools or settlement.reason_code in {
+        "PARENT_TOOL_UNAVAILABLE", "PARENT_WRITE_LIMIT", "OWNER_CONFIRMATION_REQUIRED",
+    }:
+        onward = nested and settlement.reason_code != "OWNER_CONFIRMATION_REQUIRED"
+        target = "parent_of_parent" if onward else "owner"
+        step = ("请直属父级先用 capability_request 向上级申请缺少的范围，获批后再裁决。"
+                if onward else "请主代理改用已有权限，确需扩大范围时请用户在会话中决定。")
+        names = "、".join(authority.unavailable_tools)
+        message = settlement.message + (f" 缺少工具 {names}。" if names else "") + step
+        settlement = replace(settlement, message=message, escalation_target=target)
+    notify_parent_on_capability_request(
+        manager, child, record,
+        parent_tool_authority={**authority.to_dict(), "deferred_reason_code": settlement.reason_code,
+                               "escalation_target": settlement.escalation_target, "next_action": settlement.message},
+    )
+    if nested:
+        # 申请已经耐久记录：沿原直属等待CAS与执行轮栅栏接续父级，不给根会话越级广播。
+        from .runner.worker import _resume_direct_parent_after_session
+
+        _resume_direct_parent_after_session(agent, child.id)
+    return settlement
 
 
 def build_capability_request_model_spec() -> ToolModelSpec:

@@ -193,6 +193,10 @@ def _decision(child: Any, request: Any, state: str, continuation: dict[str, Any]
         if grant is None:
             return {"state": "granted_unrecorded", "evidence": "none", "decided_at": None}
         scope = getattr(grant, "request_scope", None) or {}
+        if scope.get("revoked_reason_code"):
+            return {"state": "revoked", "evidence": "capability_grant", "grant_id": grant.id,
+                    "reason_code": scope["revoked_reason_code"], "replacement_request_id": scope["replacement_request_id"],
+                    "decided_at": grant.expires_at}
         return {"state": "granted", "evidence": "capability_grant", "grant_id": str(getattr(grant, "id", "") or ""),
                 "decided_at": float(getattr(grant, "created_at", 0.0) or 0.0) or None,
                 "auto_granted": isinstance(scope, dict) and scope.get("resolved_by") == _AUTO_GRANT_MARKER}

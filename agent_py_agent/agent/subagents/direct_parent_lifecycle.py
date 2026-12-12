@@ -439,6 +439,10 @@ def direct_child_capability_facts(task: object) -> dict[str, object]:
     """从当前执行的原申请账投影未决事实；指纹只用于已见去重，不授予能力。"""
     requests = []
     request_ids = []
+    revocations = {g.request_scope["replacement_request_id"]: g.request_scope["revoked_reason_code"]
+                   for g in getattr(task, "capability_grants", ()) if getattr(g, "request_scope", None)
+                   and g.request_scope.get("replacement_request_id")
+                   and g.request_scope.get("revoked_reason_code")}
     for request in list(getattr(task, "capability_requests", []) or []):
         if (getattr(request, "status", None) != CAPABILITY_REQUEST_OPEN_STATUS
                 or str(getattr(request, "from_run_id", "")) != str(getattr(task, "id", ""))):
@@ -452,6 +456,7 @@ def direct_child_capability_facts(task: object) -> dict[str, object]:
         requests.append(
             {
                 "request_id": request_id,
+                **({"reason_code": revocations[request_id]} if request_id in revocations else {}),
                 "capability_type": str(getattr(request, "capability_type", "") or ""),
                 "needed_capability": str(getattr(request, "needed_capability", "") or "")[:300],
                 "tools": list(getattr(request, "requested_tools", []) or [])[:8],

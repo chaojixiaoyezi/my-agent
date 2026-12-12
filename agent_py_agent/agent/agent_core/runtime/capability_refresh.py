@@ -53,11 +53,12 @@ def refresh_subagent_capabilities(agent, params, *, tool_name=""):
         raise PermissionError("CAPABILITY_REFRESH_IDENTITY_MISMATCH: runner与调用参数的run/attempt冲突；未采用新授权，请回到原执行轮核验身份，不要重放工具。")
     identity = (agent.home_paths.owner_id, run_id, attempt, params.request_id, params.task_id, params.context_scope)
     # 同步安全点内串行构造副本；异步通知只推进source epoch，不能修改已冻结的能力清单。
+    denials = {}
     with params._capability_refresh_lock:
         source = params._capability_update_source
         if source is not None and source.identity[3] != agent.home_paths.owner_id:
             raise PermissionError('CAPABILITY_REFRESH_OWNER_MISMATCH: canonical授权不属于当前宿主owner；未采用。')
-        updated = _refresh_current_capabilities(agent, params, run_id, attempt, tool_name=tool_name)
+        updated = _refresh_current_capabilities(agent, params, run_id, attempt, tool_name=tool_name, denials=denials)
         owners = params._provider_history_owners
         if owners is None or owners.identity != identity:
             owners = updated._provider_history_owners
@@ -68,10 +69,14 @@ def refresh_subagent_capabilities(agent, params, *, tool_name=""):
         object.__setattr__(updated, '_provider_history_owners', owners)
         owners.register(params)
         owners.register(updated)
-        return updated
+    if denials:
+        from ..capability_request_tool import renew_inherited_requests
+
+        renew_inherited_requests(agent, run_id, denials, attempt_id=attempt)
+    return updated
 
 
-def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name):
+def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name, denials):
     """调用者持本请求锁；原canonical权限核验及不可变快照构造保持不变。"""
     source = params._capability_update_source
     if source is None or source.closed:
@@ -79,14 +84,14 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name):
         params = replace(params, _capability_update_source=source, _capability_update_epoch=-1)
     if tool_name:
         # 先采用已通知epoch/已到期grant，再按缓存的依赖集合决定真实调用是否需要权威复核。
-        params = refresh_subagent_capabilities(agent, params)
+        params = _refresh_current_capabilities(agent, params, run_id, attempt, tool_name="", denials=denials)
         if tool_name in params._capability_recheck_tools:
             latest = agent.subagents.load(run_id)
             observe_capability_updates(agent.subagents, latest)
             # 父级撤权、路径改指或用户策略变更不会推进孩子的 epoch。
             if any("outside_task" in (g.request_scope or {}) for g in latest.capability_grants):
                 params = replace(params, _capability_update_epoch=-1)
-            return refresh_subagent_capabilities(agent, params)
+            return _refresh_current_capabilities(agent, params, run_id, attempt, tool_name="", denials=denials)
         return params
     epoch, task = source.current()
     now = time.time()
@@ -100,7 +105,8 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name):
     previous = params.tool_runtime_snapshot
     from ...subagents.capability_auto_grant import current_context_grants
 
-    grants = list(current_context_grants(agent.subagents, task, now=now))
+    denials.clear()
+    grants = list(current_context_grants(agent.subagents, task, now=now, denials=denials, registry=agent.tools))
     authority_tools, ambiguous = task_tool_authority(task, grants=grants)
     allowed = _runner_allowed_tools(task, authority_tools)
     # task授权只是上界；本轮正式关闭工具时，刷新不得把已冻结的空工具面重新打开。
@@ -113,7 +119,18 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name):
         owner_scope_root=effective_owner_scope_root(agent, context_scope=params.context_scope, write_boundary=boundary))
     prior_order = {runtime.model_spec.name: i for i, runtime in enumerate(previous.runtimes)}
     runtimes = tuple(sorted(snapshot.runtimes, key=lambda runtime: prior_order.get(runtime.model_spec.name, len(prior_order))))
-    snapshot = replace(snapshot, runtimes=runtimes, snapshot_hash="")
+    unavailable = {item[0]: item for item in snapshot.unavailable_tools}
+    for grant in task.capability_grants:
+        denial = denials.get(grant.request_id)
+        scope = grant.request_scope or {}
+        code = denial.reason_code if denial else scope.get("revoked_reason_code")
+        if not code:
+            continue
+        message = denial.message if denial else scope["revoked_message"]
+        for name in grant.tools:
+            if name not in snapshot.available_tool_names:
+                unavailable[name] = (name, code, "原授权已失效，本次未执行。" + message)
+    snapshot = replace(snapshot, runtimes=runtimes, snapshot_hash="", unavailable_tools=tuple(unavailable.values()))
     # 保留已有展示策略与加载顺序；增量工具仍走原发现入口，不重排system目录。
     keep = snapshot.available_tool_names
     snapshot = replace(snapshot,
