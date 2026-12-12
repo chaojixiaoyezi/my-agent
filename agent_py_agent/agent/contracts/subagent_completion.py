@@ -34,10 +34,13 @@ def completion_lesson_facts(
     value: object, *, max_string_chars: int = 0, max_list_items: int = 0,
 ) -> dict[str, object]:
     """只投影经验预览；二次裁剪保留原计数，绝不把残缺步骤标作全文。"""
-    if not isinstance(value, dict) or not isinstance(value.get("lessons"), list):
+    if not isinstance(value, dict):
         return {}
-    texts = [text for item in value["lessons"] if isinstance(item, str) and (text := item.strip())]
-    if not texts:
+    raw = value.get("lessons")
+    texts = [text for item in raw if isinstance(item, str) and (text := item.strip())] if isinstance(raw, list) else []
+    pending = value.get("lesson_sources_pending")
+    pending = pending if type(pending) is int and pending > 0 else 0
+    if not texts and not pending and value.get("lessons_truncated") is not True:
         return {}
     count = min(COMPLETION_LESSON_COUNT, max_list_items) if max_list_items > 0 else COMPLETION_LESSON_COUNT
     limit = min(_COMPLETION_LESSON_CHARS, max_string_chars) if max_string_chars > 0 else _COMPLETION_LESSON_CHARS
@@ -46,7 +49,9 @@ def completion_lesson_facts(
     total = value.get("lessons_total")
     total = max(len(texts), total if type(total) is int else 0)
     facts: dict[str, object] = {"lessons": previews}
-    if value.get("lessons_truncated") is True or total > len(previews) or previews != texts:
+    if pending:
+        facts["lesson_sources_pending"] = pending
+    if pending or value.get("lessons_truncated") is True or total > len(previews) or previews != texts:
         facts.update(lessons_truncated=True, lessons_total=total, lessons_omitted=total - len(previews),
                      lessons_read_tool="list_agents")
     return facts

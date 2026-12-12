@@ -804,3 +804,91 @@ def test_lesson_budget_measures_rendered_context():
     rendered = render_background_context(PreparedBackgroundContext(payload, (), {}, (), False))
     assert estimate_tokens(rendered) <= 8000 and "protected_facts_exceed_budget" not in rendered
     assert "lessons_truncated" in rendered and "list_agents" in rendered
+
+
+def _read_lesson_report(agent, task):
+    from agent_py_agent.agent.agent_core.orchestration.tools.list_agents import ListAgentsTool
+
+    reply = ListAgentsTool(agent).execute({"run_id": task.id})
+    assert reply.ok
+    return json.loads(reply.result_envelope["tool_output_policy"]["live_prompt_output"])["lesson_report"]
+
+
+def test_stopped_coordinator_delivers_worker_lessons(agent):
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.tests.test_gateway_agent_control_service import _stop_and_wait
+
+    parent = _lesson_parent(agent)
+    links = agent.conversation_store.tasks
+    thread = links.thread_for(parent.task.id)
+    root = dict(thread_id=thread.thread_id, task_id=parent.task.root_id)
+    links.bind(dict(**root, goal="汇总", status="active"))
+    links.select_workspace_task(root)
+    agent.subagents.lifecycle.prepare_runner_attempt(parent.task.id)
+    child = _lesson_child(agent, parent.task)
+    assert _natural_result(child, _done_lessons("保留复核步骤")).ok
+    scope = GatewayControlScope("test", agent.home_paths.owner_provider, "sample")
+    result = _stop_and_wait(agent, scope=scope, run_id=parent.task.id, operation_id="stop-coordinator")
+    assert result["status"] == "delivered"
+    for surface in _lesson_surfaces(parent):
+        assert surface["status"] == "CANCELLED"
+        assert surface["lessons"] == ["保留复核步骤"]
+    report = _read_lesson_report(agent, parent.task)
+    assert report["child_run_ids"] == [child.task.id] and report["lessons"] == []
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_incomplete_child_lesson_sources(agent, monkeypatch, unreadable, partial):
+    parent = _lesson_parent(agent)
+    if partial:
+        first = _lesson_child(agent, parent.task)
+        assert _natural_result(first, _done_lessons("已核对")).ok
+    worker = _lesson_child(agent, parent.task)
+    if unreadable:
+        assert _natural_result(worker, _done_lessons("待补读")).ok
+        load = agent.subagents.list_runs_by_ids_report
+
+        def missing(ids):
+            report = load(ids)
+            return SimpleNamespace(runs=[run for run in report.runs if run.id != worker.task.id],
+                                   load_errors=[{"run_id": worker.task.id}])
+
+        monkeypatch.setattr(agent.subagents, "list_runs_by_ids_report", missing)
+    else:
+        agent.subagents.mutate(worker.task.id, lambda task: setattr(task, "status", "RUNNING"))
+    assert _natural_result(parent).ok
+    for surface in _lesson_surfaces(parent):
+        assert surface["lessons_truncated"] and surface["lesson_sources_pending"] == 1
+        assert surface["lessons_read_tool"] == "list_agents"
+        assert surface["lessons"] == (["已核对"] if partial else [])
+        assert surface["lessons_total"] == int(partial) and surface["lessons_omitted"] == 0
+    if unreadable:
+        assert _output(parent)["lesson_snapshot_errors"] == 1
+        monkeypatch.setattr(agent.subagents, "list_runs_by_ids_report", load)
+    else:
+        assert _natural_result(worker, _done_lessons("待补读")).ok
+    assert worker.task.id in _read_lesson_report(agent, parent.task)["child_run_ids"]
+    assert _read_lesson_report(agent, worker.task)["lessons"] == ["待补读"]
+
+
+def test_recovered_coordinator_without_output_delivers_worker_lessons(agent, tmp_path):
+    from agent_py_agent.agent.subagents.runner_completion_wake import RunnerCompletionNotifier
+    from agent_py_agent.agent.subagents.services.runtime_closeout import advance_pending_closeout
+    from agent_py_agent.tests.test_closeout_recovery_dependencies import _pending_task
+
+    parent = _lesson_parent(agent)
+    worker = _lesson_child(agent, parent.task)
+    assert _natural_result(worker, _done_lessons("保留核对步骤")).ok
+    task = agent.subagents.load(parent.task.id)
+    saved, fact, _, _ = _pending_task(tmp_path, task.id)
+    task.attributes.update(saved.attributes)
+    task.status = saved.status
+    fact["output_json"] = ""
+    store = agent.conversation_store
+    notifier = RunnerCompletionNotifier(store.tasks, store.wakes, agent.subagents.load, agent.subagents.save)
+    outcome = advance_pending_closeout(None, task, fact, save_task=agent.subagents.save,
+                                       notify_result=notifier.notify_result)
+    assert outcome["advanced"]
+    for surface in _lesson_surfaces(parent):
+        assert surface["lessons"] == ["保留核对步骤"]
