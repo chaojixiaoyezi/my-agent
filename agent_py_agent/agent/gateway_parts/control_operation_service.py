@@ -2043,7 +2043,11 @@ def _reconcile_new_session_locked(agent, paths, receipt, *, failure=None, redriv
     scope = _receipt_scope(receipt)
     original = receipt.conversation_thread_id
     command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
-    expired_reason = "无法确认仍在原会话的切换期限内"
+    expired_reason = (
+        "切换请求已满两分钟，仍未确认完成"
+        if receipt.created_at > 0 and time.time() - receipt.created_at >= _NEW_SESSION_RETRY_SECONDS
+        else "无法核实原切换请求的发起时间"
+    )
     reason = "原回执缺少切换前的会话编号" if _new_session_retry_open(receipt) else expired_reason
     if original and command is not None and command.valid and command.kind == "new":
         _, store, current = _read_control_binding(agent, scope)

@@ -682,6 +682,8 @@ def test_expired_new_never_publishes(gateway, channel, mode):
     code, reply = _submit_control(gateway, channel, "/new", "prior")
     assert code == 200 and reply["control_state"] == "completed" and not reply["ok"], reply
     assert reply["error_code"] == "THREAD_SUCCESSOR_BINDING_UNCONFIRMED" and not reply["details"]["view_reset"]
+    assert ("两分钟" in reply["message"]) == (mode != "legacy")
+    assert "已停止自动切换" in reply["message"]
     assert _bound_thread(gateway, channel).thread_id == current
     assert _submit_control(gateway, channel, "/new", "prior") == (code, reply)
 
