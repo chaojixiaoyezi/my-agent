@@ -1,13 +1,12 @@
-# LLM: 只拥有按 thread_id 隔离的进程内供应退避；调度器决定实例寿命、配置读取和持久来源消费。
-# 修改须联测供应错误分路、失败时间锚点、就绪筛选及恢复，不接收完整 Agent/Store 或持久化第二份状态。
-# 模块用途: 临时模型供应故障时暂停该会话的后台尝试，让其他会话继续运行；恢复后清除内存退避。
+"""线程冷却与按 owner、模型路线隔离的断供事件。冷却不影响持久唤醒。"""
 from __future__ import annotations
 
 import hashlib
 import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 from uuid import uuid4
 
@@ -20,7 +19,7 @@ from ..model_request_selection import collect_background_samples
 
 _Report = TypeVar("_Report")
 QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
-# 提醒前同一会话至少连续遇到多少次临时供应故障。
+# 提醒前同一线路至少连续遇到多少次临时供应故障。
 _SUPPLY_NOTICE_FAILURE_COUNT = 6
 # 从本轮首次失败起，达到连续失败次数且满半小时才提醒。
 _SUPPLY_NOTICE_AFTER_SECONDS = 30 * 60
@@ -79,6 +78,8 @@ class SupplyNotice:
     retry_seconds: float
     outage_id: str
     recovered_label: str = ""
+    chat: str = ""
+    members: tuple[tuple[str, str], ...] = ()
 
     @property
     def recovered(self) -> bool:
@@ -91,25 +92,39 @@ _Notify = Callable[[SupplyNotice], str]
 
 @dataclass
 class _Streak:
-    first_failure_at: float
     outage: tuple[str, float] = ("", 0.0)
     failures: int = 0
     delay: float = 0.0
     retry_at: float = 0.0
+
+
+@dataclass
+class _Chat:
+    members: list[tuple[str, str]] = field(default_factory=list)
     notice: SupplyNotice | None = None
-    notified_label: str = ""
+    label: str = ""
 
 
-# LLM: 每个 scheduler 持有一个实例，就绪扫描与三条消费路径必须共享它；只接收数值配置，不查询持久状态。
-# 类用途: 按会话记录连续供应失败和下次允许尝试的时间；实例销毁即丢弃冷却，不改变任务或唤醒状态。
+@dataclass
+class _Episode:
+    first_failure_at: float
+    outage_id: str = field(default_factory=lambda: uuid4().hex)
+    failures: int = 0
+    chats: dict[str, _Chat] = field(default_factory=dict)
+
+
 class ProviderSupplyBackoff:
-    # LLM: 构造时固定 base/cap，保留 base 至少一秒和 cap 不小于 base；调用方负责配置读取时机。
-    # 函数用途: 初始化本调度器的会话冷却表，不启动计时器或后台任务。
-    def __init__(self, *, base_seconds: float = 30.0, max_seconds: float = 900.0):
+    def __init__(self, *, base_seconds: float = 30.0, max_seconds: float = 900.0,
+                 store=None, destination=None):
         self._base = max(1.0, float(base_seconds))
         self._cap = max(self._base, float(max_seconds))
         self._streaks: dict[str, _Streak] = {}
-        self._episodes: dict[str, _Streak] = {}
+        self._episodes: dict[str, _Episode] = {}
+        self._store = store
+        self._destination = destination
+        self._sending = {}
+        # 单 Gateway 内复用 owner 现有同步域。绝不跨路由查询或投递持有。
+        self._guard = getattr(getattr(store, "goal_clock", None), "lock", nullcontext())
 
     # LLM: 只读本实例的 deadline；恰好到期即可尝试，就绪扫描与实际消费使用同一判据。
     # 函数用途: 判断某会话是否已结束供应冷却，不读取时钟、不领取或消费任务。
@@ -134,7 +149,7 @@ class ProviderSupplyBackoff:
         binding_key: str = "", notify: _Notify | None = None,
     ) -> dict[str, object]:
         key = str(thread_id)
-        streak = self._streaks.setdefault(key, _Streak(now))
+        streak = self._streaks.setdefault(key, _Streak())
         if streak.outage[0] != binding_key:
             streak.outage = (binding_key, now)
         streak.failures += 1
@@ -142,13 +157,11 @@ class ProviderSupplyBackoff:
         streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
         streak.retry_at = now + streak.delay
         if notify:
-            episode = self._episodes.setdefault(route_key or key, _Streak(now))
-            episode.failures += 1
-            if (not episode.notified_label and episode.failures >= _SUPPLY_NOTICE_FAILURE_COUNT
-                    and now - episode.first_failure_at >= _SUPPLY_NOTICE_AFTER_SECONDS):
-                if episode.notice is None:
-                    episode.notice = SupplyNotice(key, task_id, episode.first_failure_at, error_type, streak.delay, uuid4().hex)
-                episode.notified_label = _send_notice(notify, episode.notice)
+            try:
+                chat = self._destination(key) if self._destination else key
+                self._record_outage(route_key or key, chat, key, task_id, now, error_type, streak.delay, notify)
+            except Exception as exc:  # noqa: BLE001 - 不能因附加提醒打断原退避。
+                _print_supply_event("provider_supply_record_failed", {"error_type": type(exc).__name__})
         return {
             "thread_id": key,
             "consecutive_failures": streak.failures,
@@ -156,16 +169,60 @@ class ProviderSupplyBackoff:
             "next_attempt_at": streak.retry_at,
         }
 
+    def _record_outage(self, route, chat, thread, task, now, error_type, delay, notify):
+        with self._guard:
+            episode = self._episodes.setdefault(route, _Episode(now))
+            episode.first_failure_at = min(episode.first_failure_at, now)
+            episode.failures += 1
+            if chat:
+                group = episode.chats.setdefault(chat, _Chat())
+                member = (thread, task)
+                if group.notice is None and member not in group.members:
+                    group.members.append(member)
+            if (episode.failures < _SUPPLY_NOTICE_FAILURE_COUNT
+                    or now - episode.first_failure_at < _SUPPLY_NOTICE_AFTER_SECONDS):
+                return
+            # 先登记全部待发送的聊天，再离开同步域逐一送达。重试复用原幂等键及任务快照。
+            pending = []
+            for destination, group in episode.chats.items():
+                if group.label:
+                    continue
+                if group.notice is None:
+                    group.notice = SupplyNotice(*group.members[0], episode.first_failure_at, error_type, delay,
+                                                episode.outage_id, chat=destination, members=tuple(group.members))
+                claim = (episode.outage_id, destination)
+                token = object()
+                if self._sending.setdefault(claim, token) is token:
+                    pending.append((claim, group))
+        for claim, group in pending:
+            with self._guard:
+                if self._episodes.get(route) is not episode:
+                    self._sending.pop(claim, None)
+                    continue
+            label = _send_notice(notify, group.notice)
+            with self._guard:
+                group.label = label
+                self._sending.pop(claim, None)
+                recovered = self._episodes.get(route) is not episode
+            if recovered and label:  # 模型成功与在途提醒交错时，恢复行紧跟原提醒。
+                _send_notice(notify, replace(group.notice, recovered_label=label))
+
     def clear_cooldown(self, thread_id: str) -> int:
         streak = self._streaks.pop(str(thread_id), None)
         return streak.failures if streak else 0
 
     def recover_route(self, route_key, notify, expected=None):
-        if expected is not None and self._episodes.get(route_key) is not expected:
-            return
-        episode = self._episodes.pop(route_key, None)
-        if notify and episode and episode.notified_label and episode.notice:
-            _send_notice(notify, replace(episode.notice, recovered_label=episode.notified_label))
+        with self._guard:
+            if expected is not None and self._episodes.get(route_key) is not expected:
+                return
+            episode = self._episodes.pop(route_key, None)
+            if not episode:
+                return
+            notices = [replace(group.notice, recovered_label=group.label)
+                       for group in episode.chats.values() if group.label]
+        if notify:
+            for notice in notices:
+                _send_notice(notify, notice)
 
     def record_success(self, thread_id: str, *, notify: _Notify | None = None) -> int:
         self.recover_route(str(thread_id), notify)
@@ -202,6 +259,8 @@ def consume_with_supply_guard(
 
     def observe(agent):
         # 冻结成功时已存在的事件，不能用较早的响应清掉稍后才开始的新一轮故障。
+        if backoff._store is not None and getattr(agent, "conversation_store", None) is not backoff._store:
+            return
         if backoff._episodes:
             route = supply_route_key(agent)
             if episode := backoff._episodes.get(route):

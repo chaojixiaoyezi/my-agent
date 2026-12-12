@@ -3425,6 +3425,7 @@ _MAX_PROGRESS_POLICY_CATCHUP_INTERVALS_COUNT = 4
 def _supply_backoff_from_agent(agent: object) -> ProviderSupplyBackoff:
     guard_policy = getattr(agent, "runtime_guard_policy", None)
     return ProviderSupplyBackoff(
+        store=getattr(agent, "conversation_store", None), destination=partial(_supply_chat, agent),
         base_seconds=runtime_guard_int(
             "provider_supply_backoff_base_seconds", 30, policy=guard_policy
         ),
@@ -3434,7 +3435,14 @@ def _supply_backoff_from_agent(agent: object) -> ProviderSupplyBackoff:
     )
 
 
-def _supply_task_label(agent, thread, notice: SupplyNotice, run) -> str:
+def _supply_chat(agent, thread_id):
+    from .background_delivery import attention_route
+
+    route = attention_route(agent, {"thread_id": thread_id}, decision=True)
+    return sha256(route[3].encode()).hexdigest() if route else ""
+
+
+def _supply_task_label(agent, notice: SupplyNotice, run) -> str:
     from ..scheduler.monitor_attention import monitor_name
 
     if run and run.get("job_id"):
@@ -3442,11 +3450,11 @@ def _supply_task_label(agent, thread, notice: SupplyNotice, run) -> str:
         return f"监控「{monitor_name(job)}」"
     name = ""
     if notice.task_id:
-        link, error = agent.conversation_store.tasks.link_report(thread.thread_id, notice.task_id)
+        link, error = agent.conversation_store.tasks.link_report(notice.thread_id, notice.task_id)
         if link and not error:
             name = link.work_name
     # 只用公开名称或稳定标识；不把完整目标、内部提示、异常信息当作任务名。
-    label = name or thread.title or notice.task_id or thread.thread_id
+    label = name or notice.task_id or notice.thread_id
     return f"后台任务「{label[:60]}」"
 
 
@@ -3478,7 +3486,9 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
     route = attention_route(agent, {"thread_id": notice.thread_id}, decision=True)
     if not route:
         return ""
-    thread, channel, target, _ = route
+    thread, channel, target, destination = route
+    if notice.chat and sha256(destination.encode()).hexdigest() != notice.chat:
+        return ""
     service = resolve_delivery_channels(agent, _configured_runtime_channels(scheduler.runtime))
     if service is None:
         # 纯本地 CLI 可以只有默认的 transcript 服务；外发不能拿默认测试回执冒充已送达。
@@ -3490,7 +3500,20 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
         text = f"{label}的模型服务已恢复。"
     else:
         run = execution_run(agent, notice)
-        label = _supply_task_label(agent, thread, notice, run)
+        labels = []
+        members = notice.members or ((notice.thread_id, notice.task_id),)
+        for thread_id, task_id in members:
+            # 仅在同一收件聊天里合并任务。成员改绑后不得把名字带到旧聊天。
+            if notice.chat and _supply_chat(agent, thread_id) != notice.chat:
+                continue
+            member = replace(notice, thread_id=thread_id, task_id=task_id)
+            if len(labels) < 3:
+                labels.append(_supply_task_label(agent, member, execution_run(agent, member)))
+            else:
+                labels.append("")
+        if not labels:
+            return ""
+        label = "、".join(labels[:3]) + (f"等 {len(labels)} 项" if len(labels) > 3 else "")
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
         text = (f"{label}从 {clock_text(notice.first_failure_at)} 起一直连不上模型服务（{notice.error_type}）。"
@@ -3498,7 +3521,7 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
         if _has_other_supply_route(agent, notice.thread_id, run):
             text += "你也可以告诉我切换到另一条已配置的模型线路。"
     event = "recovered" if notice.recovered else "outage"
-    key = f"provider-supply:{notice.outage_id}:{event}"
+    key = f"provider-supply:{notice.outage_id}:{notice.chat}:{event}"
     context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=notice.task_id,
                               mode="proactive", idempotency_key=key)
     metadata = {"background_delivery_reason": f"provider_supply_{event}", "task_id": notice.task_id,

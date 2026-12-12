@@ -88,3 +88,26 @@ def test_only_accepted_sample_on_failed_route_recovers(case):
     for i in range(9, 15):
         case.fail(i)
     assert len(case.sent) == 3 and case.sent[0][2] != case.sent[2][2]
+
+
+def test_chat_local_names_and_single_claim_even_during_delivery(case):
+    for i in range(5):
+        case.fail(i, str(i))
+    original = case.notify
+
+    def interleaved(notice):
+        case.notify = original
+        case.fail(5, "5")
+        return original(notice)
+
+    case.notify = interleaved
+    case.fail(5, "0")
+    case.fail(6, "6")
+    case.fail(7, "7")
+    assert len(case.sent) == 2
+    a, b = case.sent
+    assert a[0] == "chat-a" and all("简报" + str(i) in a[1] for i in range(3))
+    assert "等 5 项" in a[1] and "简报3" not in a[1] and "简报7" not in a[1]
+    assert b[0] == "chat-b" and "简报7" in b[1] and "简报0" not in b[1] and b[2] != a[2]
+    case.settle(8, sampled=True)
+    assert sorted(row[0] for row in case.sent[2:] if "已恢复" in row[1]) == ["chat-a", "chat-b"]
