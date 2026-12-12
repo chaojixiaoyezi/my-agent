@@ -318,7 +318,6 @@ def _lifecycle_from_record(
         _as_non_neg_float(maint.get("legacy_last_activity_upper_bound")) or 0.0,
     )
     archived_at = _as_non_neg_float(maint.get("archived_at")) or 0.0
-    pinned = bool(maint.get("pinned"))
 
     cool_in: float | None = None
     archive_in: float | None = None
@@ -326,8 +325,6 @@ def _lifecycle_from_record(
     timer_reason = ""
     if state == "user_owned":
         timer_reason = "user_owned_exempt"
-    elif pinned:
-        timer_reason = "pinned_no_eviction"
     elif state in {"trial", "active"}:
         if cool_seconds > 0 and last_activity > 0.0:
             cool_in = max(0.0, float(cool_seconds) - max(0.0, ts - last_activity))
@@ -1248,7 +1245,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
             action=action,
             error_code="SKILL_LEARNING_LIMIT_REACHED",
             reason=f"恢复 {skill_id} 将超出在役自学技能容量上限且其余技能均受保护，未执行恢复。",
-            next_action="提示用户先移除或取消置顶其他自学技能，或提高 self_learning_max_skills 后再试。",
+            next_action="请等活跃任务结束，或提高 self_learning_max_skills 后再试。",
             skill_id=skill_id,
         )
     if raw_code == CODE_USER_MODIFIED:

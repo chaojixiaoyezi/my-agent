@@ -2177,7 +2177,7 @@ def test_w2_v2_3_active_index_protection_never_scans_cold_threads_and_pauses_on_
 
 
 def test_w2_recommended_learning_80_20_explore_proven_backfill_and_unknown(tmp_path):
-    """recommended_learning：pinned 优先 -> ceil(rem*20%) ever_used=False 最新优先 -> 成熟高活兜底 -> 双向补齐 -> 0% 旧排序与 None 不误当未用。"""
+    """recommended_learning：旧置顶字段不占名额，ceil(limit*20%) ever_used=False 最新优先 -> 成熟高活兜底 -> 双向补齐 -> 0% 旧排序与 None 不误当未用。"""
     _, _, store = _store_with_runtime_w2(tmp_path)
     for name in (
         "pin-sk",
@@ -2217,20 +2217,17 @@ def test_w2_recommended_learning_80_20_explore_proven_backfill_and_unknown(tmp_p
 
     reg = store.load_registry()
 
-    # limit=6 -> pinned 1 占掉后 remaining=5 -> explore_slots = ceil(5*20/100)=1 -> fresh-new(最新未用) + 4 proven(est-high, est-low, trial-used, unk-sk)。
+    # limit=6 时保留 2 个探索名额，使用情况未知的技能不占探索名额。
     rec_6 = recommended_learning(reg, limit=6, explore_percent=20)
-    assert "pin-sk" in rec_6
-    assert "fresh-new" in rec_6
-    assert "fresh-old" not in rec_6  # explore 槽位仅 1 且 proven 足以填满，fresh-old 不抢占。
-    assert {"est-high", "est-low", "trial-used", "unk-sk"} <= rec_6
+    assert rec_6 == {"fresh-new", "fresh-old", "est-high", "est-low", "pin-sk", "trial-used"}
 
-    # 若 limit=7，proven 不够时，双向补齐会把剩余 fresh-old 补进推荐集。
+    # limit=7 时所有候选都能入选。
     rec_7 = recommended_learning(reg, limit=7, explore_percent=20)
     assert rec_7 == {"pin-sk", "fresh-new", "fresh-old", "unk-sk", "est-low", "est-high", "trial-used"}
 
-    # limit=3 -> pin-sk(1) + rem=2 -> ceil(2*20/100)=1 explore(fresh-new) + 1 proven(est-high)。
+    # limit=3 时 1 个探索名额，另外 2 个按成熟度和活跃时间排序。
     rec_3 = recommended_learning(reg, limit=3, explore_percent=20)
-    assert rec_3 == {"pin-sk", "fresh-new", "est-high"}
+    assert rec_3 == {"est-low", "fresh-new", "est-high"}
 
     # explore_percent=0 保持纯成熟/历史排序（不强制把 fresh-new 塞进探索槽）。
     rec_0 = recommended_learning(reg, limit=3, explore_percent=0)

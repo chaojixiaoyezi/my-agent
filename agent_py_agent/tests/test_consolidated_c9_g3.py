@@ -1,5 +1,4 @@
 """Wave 3 consolidated tests (shard c9, group 3: test_v15_w3_turn_recommendations.py, test_v15_w4_diff_impact.py, test_v15_w4_path_guard.py, test_v15_w4_tool_guards.py, test_v15_w4_version_hook.py, test_v15_w5_analysis_gate.py, test_v15_w5_pinned_execution.py)."""
-import inspect
 import json
 import os
 import sys
@@ -12,31 +11,20 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.assets import _AssetStore
-from agent_py_agent.agent.assets.asset_metadata import HOST_MANAGED_METADATA_KEYS
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.monitor_adapter import get_monitor_descriptor, save_monitor_binding
-from agent_py_agent.agent.assets.revision_history import (
-    blob_get,
-    get_version,
-    latest_version,
-    list_versions,
-    record_version,
-)
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
     WorkflowStore,
 )
 from agent_py_agent.agent.capability import turn_recommendations as module
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
-from agent_py_agent.agent.workflows.engine import WorkflowEngine, _script_pin
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
-from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
-from agent_py_agent.tests.test_v15_w6_pinned_code_run import (
+from agent_py_agent.tests.test_script_runner_local_contract import (
     CountingLocalRunner,
     save_transient_version,
 )
+from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
 from agent_py_agent.tests.test_workflow_script_engine import script, step, workflow
 
 # ============================================================================
@@ -357,99 +345,10 @@ def descriptor(asset_id='demo', *, metadata=None):
     return AssetDescriptor(asset_id, 'script', asset_id, metadata=metadata or {})
 
 
-# LLM: 版本断言来自W1公开读取口，不将返回revision误当发布版本。
-# 函数用途: 验证首存、空白保存及实质变更的两个计数。
-def test_first_save_whitespace_and_substantive_version(tmp_path):
-    store = ScriptStore(tmp_path)
-    first = store.save_script(descriptor(), 'print(1)\n')
-    version = latest_version(tmp_path, 'script', 'demo')
-    assert version is not None, '统一提交路径未记录首个正式版本'
-    assert version['version'] == 1 and version['storage_revision'] == first['revision']
-    same = store.save_script(descriptor(), 'print(1)  \r\n\r\n')
-    assert same['revision'] == first['revision'] + 1
-    assert latest_version(tmp_path, 'script', 'demo')['version'] == 1
-    store.save_script(descriptor(), 'print(2)\n')
-    assert [row['version'] for row in list_versions(tmp_path, 'script', 'demo')] == [2, 1]
-    assert blob_get(tmp_path, get_version(tmp_path, 'script', 'demo', 1)['code_sha256']) == b'print(1)\n'
-
-
-# LLM: 测试原始旧资产不经新钩子；只在临时Owner写入合法canonical旧格式。
-# 函数用途: 首次覆盖无历史资产时保留legacy v1及新v2。
-def test_legacy_preimage_including_renamed_entrypoint(tmp_path):
-    root = tmp_path / 'scripts/demo'
-    root.mkdir(parents=True)
-    payload = descriptor().to_dict() | {'entrypoint': 'old.py', 'interpreter': 'python3',
-                                      'timeout_seconds': 120, 'revision': 7}
-    (root / 'script.json').write_text(json.dumps(payload))
-    (root / 'old.py').write_text('print("old")\n')
-    saved = ScriptStore(tmp_path).save_script(descriptor(), 'print("new")\n', entrypoint='new.py', expected_revision=7)
-    previous = get_version(tmp_path, 'script', 'demo', 1)
-    assert previous is not None, '旧descriptor pre-image尚未冻结'
-    assert previous['legacy'] is True and previous['storage_revision'] == 7
-    assert blob_get(tmp_path, previous['code_sha256']) == b'print("old")\n'
-    assert get_version(tmp_path, 'script', 'demo', 2)['storage_revision'] == saved['revision'] == 8
-
-
-# LLM: workflow保存使用完整步骤；对脚本的固定来源只能来自已提交代码SHA。
-# 函数用途: 验证workflow版本保存完整定义、正文及脚本pin。
-def test_workflow_pins_script_and_keeps_side_file(tmp_path):
-    ScriptStore(tmp_path).save_script(descriptor(), 'print(1)\n')
-    definition = WorkflowDefinition(AssetDescriptor('flow', 'workflow', 'flow'),
-        (WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),), '# 正文\n')
-    saved = WorkflowStore(tmp_path).save_workflow(definition)
-    record = latest_version(tmp_path, 'workflow', 'flow')
-    assert record is not None, '工作流统一提交路径缺少版本钩子'
-    assert record['pins']['scripts']['demo']['code_sha256'] == latest_version(tmp_path, 'script', 'demo')['code_sha256']
-    assert record['pins']['scripts']['demo']['version'] == 1
-    assert record['execution_definition_ref'] == saved.execution_definition_ref
-    assert json.loads(blob_get(tmp_path, record['payload_blob']))['steps'][0]['script_id'] == 'demo'
-    assert blob_get(tmp_path, record['side_blobs']['WORKFLOW.md']) == '# 正文\n'.encode()
-
-
-# LLM: workspace与全局管理视图不生成Owner历史；晋升复用原正式提交路径。
-# 函数用途: 验证scope隔离和promote_to_owner的版本。
-def test_workspace_unversioned_and_promotion_versioned(tmp_path):
-    from agent_py_agent.agent.assets.workspace_assets import promote_to_owner
-
-    home, workspace = tmp_path / 'owner', tmp_path / 'workspace'
-    workspace.mkdir()
-    ScriptStore(home, workspace_root=workspace).save_script(descriptor(), 'pass\n', target_scope='workspace')
-    assert not (workspace / '.agent/data/asset_evolution').exists()
-    assert latest_version(home, 'script', 'demo') is None
-    promote_to_owner('script', 'demo', workspace_root=workspace, owner_home=home)
-    assert latest_version(home, 'script', 'demo') is not None, '晋升未写Owner版本'
-    assert latest_version(home, 'script', 'demo')['version'] == 1
-
-
-# LLM: 正式历史只能写独立data根；删除仍沿原store目录算法且保留不可变快照。
-# 函数用途: 验证历史不污染资产目录及delete软标记。
-def test_delete_retains_history_and_asset_directory_is_unchanged(tmp_path):
-    store = ScriptStore(tmp_path)
-    store.save_script(descriptor(), 'pass\n')
-    assert {path.name for path in (tmp_path / 'scripts/demo').iterdir()} == {'main.py', 'script.json'}
-    assert latest_version(tmp_path, 'script', 'demo') is not None, '缺少正式历史'
-    assert store.delete_script('demo') is True
-    index = json.loads((tmp_path / 'data/asset_evolution/versions/script/demo.json').read_text())
-    assert index['deleted_at']
-    assert get_version(tmp_path, 'script', 'demo', 1) is not None
-
-
-# LLM: 旧集合仍走原_write，但只有明确Owner的两类资产被版本化。
-# 函数用途: 全局admin保存不在其根生成Owner历史。
 def test_global_admin_save_is_not_owner_history(tmp_path):
     store = ScriptStore.for_global_admin(tmp_path)
     store.save_script(descriptor(), 'pass\n')
     assert not (tmp_path / 'data/asset_evolution').exists()
-
-
-# LLM: 一般运行摘要不是定义变更；不允许在私有spool元数据变化时产生新正式版本。
-# 函数用途: 验证摘要fold与入口未变保存保持发布版本。
-def test_run_summary_does_not_create_version(tmp_path):
-    store = ScriptStore(tmp_path)
-    store.save_script(descriptor(), 'pass\n')
-    assert latest_version(tmp_path, 'script', 'demo') is not None
-    store.record_run_summary('demo', 'succeeded', 1)
-    assert latest_version(tmp_path, 'script', 'demo')['version'] == 1
 
 
 # LLM: 原_write异常必须保持资产与版本不变，不能先写历史再失败提交。
@@ -457,7 +356,7 @@ def test_run_summary_does_not_create_version(tmp_path):
 def test_store_commit_failure_does_not_record_new_version(tmp_path, monkeypatch):
     store = ScriptStore(tmp_path)
     store.save_script(descriptor(), 'old\n')
-    assert latest_version(tmp_path, 'script', 'demo') is not None
+    assert store.get_script('demo')['revision'] == 1
     original = store._put
 
     # LLM: 只拒绝新正文，原undo仍能恢复。
@@ -471,17 +370,7 @@ def test_store_commit_failure_does_not_record_new_version(tmp_path, monkeypatch)
     with pytest.raises(OSError):
         store.save_script(replace(descriptor(), summary='new'), 'new\n')
     assert store.get_script('demo')['code'] == 'old\n'
-    assert latest_version(tmp_path, 'script', 'demo')['version'] == 1
-
-
-# LLM: 测试必须覆盖两种原始batch目标，Owner提交历史不能在整个batch回滚之前发表。
-# 函数用途: 验证batch提交与workspace批次不会漏录或错误升版。
-def test_owner_batch_records_versions_only_after_success(tmp_path):
-    from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
-
-    commit_asset_batch([{'kind': 'script', 'id': 'demo', 'descriptor': descriptor().to_dict(),
-                         'code': 'pass\n'}], owner_home=tmp_path)
-    assert latest_version(tmp_path, 'script', 'demo') is not None, 'batch未接版本钩子'
+    assert store.get_script('demo')['revision'] == 1
 
 
 # LLM: 明确测试单提交接线，不以工具wrapper代替公共store入口。
@@ -491,136 +380,6 @@ def test_original_store_signatures_remain():
 
     assert list(inspect.signature(_AssetStore._locked).parameters) == ['self']
     assert list(inspect.signature(ScriptStore.save_script).parameters)[:3] == ['self', 'descriptor', 'code']
-
-
-# LLM: 指纹不变不允许新建版本，但workflow pin必须落到同一条版本记录的原始代码SHA。
-# 函数用途: 反证空白保存后的版本与SHA不会错配。
-def test_whitespace_script_pin_matches_published_record(tmp_path):
-    scripts = ScriptStore(tmp_path)
-    scripts.save_script(descriptor(), 'print(1)\n')
-    scripts.save_script(descriptor(), 'print(1)  \r\n\r\n')
-    WorkflowStore(tmp_path).save_workflow(WorkflowDefinition(AssetDescriptor('flow', 'workflow', 'flow'),
-        (WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),)))
-    pin = latest_version(tmp_path, 'workflow', 'flow')['pins']['scripts']['demo']
-    record = get_version(tmp_path, 'script', 'demo', pin['version'])
-    assert pin['code_sha256'] == record['code_sha256']
-    assert len(list_versions(tmp_path, 'script', 'demo')) == 1
-
-
-# LLM: 版本钩子自身的异常也发生在canonical提交之后；不能只防W1内部的IO异常。
-# 函数用途: 反证提交后钩子异常不会让保存或删除失败。
-@pytest.mark.parametrize('operation', ['save', 'delete'])
-def test_hook_callback_failure_never_changes_commit_result(tmp_path, monkeypatch, operation):
-    from agent_py_agent.agent.assets import version_hook
-
-    store = ScriptStore(tmp_path)
-    store.save_script(descriptor(), 'old\n')
-
-    # LLM: 故障来自钩子调用边界，不能进入原事务undo。
-    # 函数用途: 模拟导入/回调初始化异常。
-    def fail_hook(store, payload, previous=None, updates=None):
-        raise ImportError('simulated hook initialization error')
-
-    monkeypatch.setattr(version_hook, 'record_committed' if operation == 'save' else 'record_deleted', fail_hook)
-    with version_hook.version_operation() as state:
-        if operation == 'save':
-            saved = store.save_script(descriptor(), 'new\n')
-            assert saved['code'] == 'new\n'
-        else:
-            assert store.delete_script('demo') is True
-            assert store.get_script('demo') is None
-        assert state['recording']['recorded'] is False
-
-
-# LLM: legacy快照的执行身份同样可供W8精确查找，不从新内容推导旧引用。
-# 函数用途: 验证旧脚本pre-image保留原执行引用。
-def test_legacy_preimage_has_execution_reference(tmp_path):
-    root = tmp_path / 'scripts/demo'
-    root.mkdir(parents=True)
-    payload = descriptor().to_dict() | {'entrypoint': 'main.py', 'interpreter': 'python3',
-                                      'timeout_seconds': 120, 'revision': 4}
-    (root / 'script.json').write_text(json.dumps(payload))
-    (root / 'main.py').write_text('old\n')
-    store = ScriptStore(tmp_path)
-    previous = store.get_script('demo')['execution_definition_ref']
-    store.save_script(descriptor(), 'new\n')
-    assert get_version(tmp_path, 'script', 'demo', 1)['execution_definition_ref'] == previous
-
-
-def test_unchanged_legacy_workflow_save_records_complete_script_pins(tmp_path):
-    from agent_py_agent.agent.assets.workflow_store import with_workflow_step_refs
-
-    ScriptStore(tmp_path).save_script(descriptor(), 'print(1)\n')
-    definition = with_workflow_step_refs(WorkflowDefinition(
-        AssetDescriptor('flow', 'workflow', '旧工作流', revision=7),
-        (WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),)))
-    root = tmp_path / 'workflows/flow'
-    root.mkdir(parents=True)
-    payload = definition.descriptor.to_dict() | {'steps': [step.to_dict() for step in definition.steps],
-                                               'body_markdown': ''}
-    (root / 'workflow.json').write_text(json.dumps(payload))
-    (root / 'WORKFLOW.md').write_text('')
-    assert latest_version(tmp_path, 'workflow', 'flow') is None
-    saved = WorkflowStore(tmp_path).save_workflow(definition, expected_revision=7)
-    assert saved.descriptor.revision == 8
-    legacy = get_version(tmp_path, 'workflow', 'flow', 1)
-    assert legacy['legacy'] is True and legacy['pins']['scripts']['demo']['version'] == 1
-    assert latest_version(tmp_path, 'workflow', 'flow')['pins']['scripts'] == legacy['pins']['scripts']
-
-
-def composition_fixture(home):
-    scripts, workflows = ScriptStore(home), WorkflowStore(home)
-    scripts.save_script(descriptor(), 'print(1)\n')
-    base = workflows.save_workflow(WorkflowDefinition(AssetDescriptor('base', 'workflow', '基础流程'),
-        (WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),), '# 历史正文'))
-    published = latest_version(home, 'workflow', 'base')
-    scripts.save_script(descriptor(), 'print(2)\n')
-    hidden = replace(base, descriptor=AssetDescriptor('monitor-watch', 'workflow', '隐藏组合', metadata={
-        'hidden': True, 'base_workflow_pin': {'id': 'base', 'version': published['version']},
-        'composition': {'monitor_id': 'watch', 'base_workflow_id': 'base', 'base_version': published['version'],
-                        'appended_step_ids': ['tail']}}))
-    return scripts, workflows, hidden, published
-
-
-def test_composition_hook_keeps_historical_base_pins_and_appended_dependencies(tmp_path):
-    scripts, workflows, hidden, base = composition_fixture(tmp_path)
-    scripts.save_script(descriptor('other'), 'print(3)\n')
-    hidden = replace(hidden, steps=hidden.steps + (
-        WorkflowStepSpec('tail', '追加查询', 'deterministic_script', script_id='other'),))
-    workflows.save_workflow(hidden)
-    published = latest_version(tmp_path, 'workflow', 'monitor-watch')
-    assert published['pins']['scripts']['demo'] == base['pins']['scripts']['demo']
-    assert published['pins']['scripts']['other']['version'] == 1
-    assert published['pins']['workflows'] == {'base': {'version': base['version']}}
-    assert blob_get(tmp_path, published['side_blobs']['WORKFLOW.md']) == '# 历史正文'.encode()
-    workflows.save_workflow(hidden)
-    assert latest_version(tmp_path, 'workflow', 'monitor-watch') == published
-
-
-def test_composition_hook_does_not_publish_conflicting_dependency_identities(tmp_path):
-    from agent_py_agent.agent.assets.version_hook import version_operation
-
-    _, workflows, hidden, _ = composition_fixture(tmp_path)
-    hidden = replace(hidden, steps=hidden.steps + (
-        WorkflowStepSpec('tail', '同名但不同版本查询', 'deterministic_script', script_id='demo'),))
-    with version_operation() as operation:
-        workflows.save_workflow(hidden)
-    assert operation['recording']['recorded'] is False
-    assert latest_version(tmp_path, 'workflow', 'monitor-watch') is None
-
-
-@pytest.mark.parametrize('missing', ['base_payload', 'script_code'])
-def test_composition_hook_rejects_incomplete_base_snapshots(tmp_path, missing):
-    from agent_py_agent.agent.assets.version_hook import version_operation
-
-    _, workflows, hidden, base = composition_fixture(tmp_path)
-    digest = (base['payload_blob'] if missing == 'base_payload'
-              else get_version(tmp_path, 'script', 'demo', base['pins']['scripts']['demo']['version'])['code_sha256'])
-    (tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
-    with version_operation() as operation:
-        workflows.save_workflow(hidden)
-    assert operation['recording']['recorded'] is False
-    assert latest_version(tmp_path, 'workflow', 'monitor-watch') is None
 
 
 # ============================================================================
@@ -657,8 +416,8 @@ def test_unmapped_analysis_really_receives_prior_outputs(tmp_path, monkeypatch):
 
     # LLM: 仅替代seam，保留旧分析上下文。
     # 函数用途: 提供一份健康的前步输出。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
-                timeout_seconds=None, override_data_sources=None, options=None):
+    def execute(home, script_id, inputs, *, runner=None, workspace_root=None,
+                timeout_seconds=None, options=None):
         return ScriptExecutionResult('collect', True, 0, 1, 1, 2, {'value': 1}, '', '')
 
     monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_bound_script', execute)
@@ -683,118 +442,11 @@ def test_foreach_notes_invalid_isolation_on_parent_record(tmp_path, parallel):
 
 
 # ============================================================================
-# Source: agent_py_agent/tests/test_v15_w5_pinned_execution.py
-# ============================================================================
-
-# LLM: 版本由W1原接口发表，不手写历史记录。
-# 函数用途: 冻结脚本真实正文和执行身份。
-def publish_script(home):
-    row = ScriptStore(home).get_script('collect')
-    pin = _script_pin('collect', row)
-    version = record_version(home, 'script', 'collect', payload=row, code=row['code'].encode(),
-                             execution_definition_ref=pin['execution_definition_ref'], storage_revision=row.get('revision', 0))
-    return pin, version['record']
-
-
-# LLM: 只替代尚未集成的W6历史代码执行；严格核真实引擎传入pin。
-# 函数用途: 观察运行seam实际收到的冻结代码摘要。
-def observe_seam(monkeypatch):
-    seen = []
-
-    # LLM: 结果是组件替身，不声称执行了历史脚本字节。
-    # 函数用途: 回传本次seam收到的代码身份。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
-                timeout_seconds=None, override_data_sources=None, options=None):
-        seen.append(expected_script_pin)
-        return ScriptExecutionResult(script_id, True, 0, 1, 1, 2,
-                                     {'value': expected_script_pin['code_sha256']}, '', '')
-
-    monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_bound_script', execute)
-    return seen
-
-
-# LLM: 必须在创建运行之前拒绝未知版本，不能留下幽灵run。
-# 函数用途: 验证公开keyword和结构化版本缺失回执。
-def test_unknown_workflow_version_has_no_run(tmp_path):
-    parameter = inspect.signature(WorkflowEngine.run_workflow).parameters.get('definition_version')
-    assert parameter is not None and parameter.kind == parameter.KEYWORD_ONLY and parameter.default is None
-    WorkflowStore(tmp_path).save_workflow(workflow(step('judge', mode='llm_skill_analysis')))
-    result = WorkflowEngine(tmp_path).run_workflow('daily', definition_version=99)
-    assert result['error_code'] == 'ASSET_VERSION_NOT_FOUND' and result['effect_outcome'] == 'not_started'
-    assert not list((tmp_path / 'data/workflow_runs').glob('*/run.json'))
-
-
-# LLM: 当前脚本及工作流均改变后，版本运行仍从历史定义、Markdown与脚本pins恢复。
-# 函数用途: 验证workflow@v1连锁固定script@v1及持久化字段。
-@pytest.mark.parametrize('flat', [False, True])
-def test_workflow_version_uses_history_definition_and_chained_script_pin(tmp_path, monkeypatch, flat):
-    assert 'definition_version' in inspect.signature(WorkflowEngine.run_workflow).parameters
-    script(tmp_path)
-    old_pin, old = publish_script(tmp_path)
-    store = WorkflowStore(tmp_path)
-    saved = store.save_workflow(workflow(step(on_error='fail')))
-    payload = saved.to_dict()
-    if flat:
-        payload = {**saved.descriptor.to_dict(), 'steps': [item.to_dict() for item in saved.steps], 'body_markdown': ''}
-    record_version(tmp_path, 'workflow', 'daily', payload=payload, side_files={'WORKFLOW.md': 'historical body'},
-                   pins={'scripts': {'collect': {'version': old['version'], 'code_sha256': old_pin['code_sha256'],
-                                                'execution_definition_ref': old_pin['execution_definition_ref']}}})
-    script(tmp_path, 'print(\'{"value":2}\')')
-    publish_script(tmp_path)
-    store.save_workflow(workflow(step('current', mode='llm_skill_analysis')))
-    seen = observe_seam(monkeypatch)
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills: pytest.fail('current definition executed'))
-    run = engine.run_workflow('daily', definition_version=1)
-    assert run.status == 'succeeded' and run.definition_version == 1
-    assert len(seen) == 1 and seen[0]['code_sha256'] == old_pin['code_sha256']
-    assert run.final_output == {'value': old_pin['code_sha256']}
-    snapshot = engine.store.load_workflow_snapshot(run.workflow_run_id)
-    assert snapshot['body_markdown'] == 'historical body'
-    assert snapshot['_frozen_scripts']['collect']['code_sha256'] == old_pin['code_sha256']
-    assert engine.store.load_run(run.workflow_run_id).definition_version == 1
-
-
-# LLM: 在途运行冻结旧sha，显式allow才可改用当前；缺blob时保留原漂移门。
-# 函数用途: 验证EC39恢复、缺失历史及显式重新钉住。
-@pytest.mark.parametrize('remove_blob,allow,expected_status', [
-    (False, False, 'succeeded'), (True, False, 'paused_for_resume'), (True, True, 'succeeded')])
-def test_resume_preserves_historical_pin_unless_explicitly_allowed(tmp_path, monkeypatch, remove_blob, allow, expected_status):
-    script(tmp_path)
-    old_pin, _ = publish_script(tmp_path)
-    seen = observe_seam(monkeypatch)
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills: {'_pause_for_resume': True})
-    run = engine.run_workflow(workflow(step('pause', mode='llm_skill_analysis'), step(on_error='fail')))
-    assert run.status == 'paused_for_resume' and not seen
-    script(tmp_path, 'print(\'{"value":2}\')')
-    current_pin, _ = publish_script(tmp_path)
-    if remove_blob:
-        sha = old_pin['code_sha256']
-        (tmp_path / 'data/asset_evolution/blobs' / sha[:2] / sha).unlink()
-    resumed = engine.resume_workflow_run(run.workflow_run_id, patched_step_output={'ready': True},
-                                          allow_script_drift=allow)
-    assert resumed.status == expected_status
-    if expected_status == 'succeeded':
-        expected = current_pin if allow else old_pin
-        assert seen[-1]['code_sha256'] == expected['code_sha256']
-        assert resumed.final_output['value'] == expected['code_sha256']
-    else:
-        assert not seen and resumed.steps[1].error_code == 'SCRIPT_REVISION_DRIFT'
-
-
-# LLM: 正式Store及发布钩子冻结v1，不直接拼写历史文件或执行结果。
-# 函数用途: 创建同代码/ref、不同重试许可的工作流历史。
-def retry_workflow_versions(home, *, old_policy=False, current_policy=True, pause=False, foreach=None):
-    first = save_transient_version(home, idempotent=old_policy)
-    specs = ([step('pause', mode='llm_skill_analysis')] if pause else [])
-    specs.append(step(script_id='probe', on_error='fail', **({'foreach': foreach} if foreach else {})))
+def retry_workflow_versions(home, *, pause=False):
+    save_transient_version(home, idempotent=True)
+    specs = [step('pause', mode='llm_skill_analysis')] if pause else []
+    specs.append(step(script_id='probe', on_error='fail'))
     WorkflowStore(home).save_workflow(workflow(*specs))
-    published = get_version(home, 'workflow', 'daily', 1)
-    assert published['pins']['scripts']['probe']['version'] == 1
-    current = save_transient_version(home, idempotent=current_policy)
-    assert first['code'] == current['code']
-    assert first['execution_definition_ref'] == current['execution_definition_ref']
-    assert first['revision'] != current['revision']
-    return first, current
 
 
 # LLM: 目录枚举本身的FD每次以with关闭；测量仅覆盖本进程，不外推平台沙箱或真实服务。
@@ -813,88 +465,6 @@ def test_fd_observation_detects_open_and_close():
     assert fd_count() == before
 
 
-# LLM: 真实编号历史必须一路保留到原runner；无异常的健康红灯不能成为额外执行许可。
-# 函数用途: 验证正式、恢复及批执行的历史策略，和反向当前策略收窄。
-@pytest.mark.parametrize('route,old_policy,current_policy', [
-    ('normal', False, True), ('resume', False, True), ('foreach', False, True), ('normal', True, False)])
-def test_versioned_workflow_keeps_equal_code_retry_provenance(tmp_path, route, old_policy, current_policy):
-    batching = {'from': 'inputs.items', 'as': 'batch', 'batch_size': 1, 'max_parallel': 1,
-                'mode': 'map'} if route == 'foreach' else None
-    _, current = retry_workflow_versions(tmp_path, old_policy=old_policy, current_policy=current_policy,
-        pause=route == 'resume', foreach=batching)
-    script_json = tmp_path / 'scripts/probe/script.json'
-    before_bytes = script_json.read_bytes()
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'_pause_for_resume': True})
-    engine.runner = CountingLocalRunner(tmp_path)
-    before_fd = fd_count()
-    run = engine.run_workflow('daily', {'items': [1, 2]} if batching else {}, definition_version=1)
-    if route == 'resume':
-        assert run.status == 'paused_for_resume' and not engine.runner.calls
-        run = engine.resume_workflow_run(run.workflow_run_id, patched_step_output={'ready': True})
-    assert run.status == 'succeeded' and run.definition_version == 1
-    assert len(engine.runner.calls) == (2 if batching else 1)
-    assert all(isinstance(call['history'], dict) and call['history'].get('version') == 1
-               for call in engine.runner.calls)
-    assert all(call['record']['metadata']['retry_policy']['idempotent'] is False for call in engine.runner.calls)
-    assert all(value.ok and value.exit_code == 0 for value in engine.runner.results)
-    assert all(value.source_check['pin_resolution']['version'] == 1 for value in engine.runner.results)
-    snapshot = engine.store.load_workflow_snapshot(run.workflow_run_id)
-    assert snapshot['_frozen_scripts']['collect']['version'] == 1
-    assert engine.store.load_run(run.workflow_run_id).definition_version == 1
-    assert script_json.read_bytes() == before_bytes
-    assert ScriptStore(tmp_path).get_script('probe')['revision'] == current['revision']
-    assert get_version(tmp_path, 'script', 'probe', 2)['version'] == 2
-    assert not list((tmp_path / 'tmp/script_exec').iterdir())
-    assert all(not Path(value.output_data['stage']).exists() for value in engine.runner.results)
-    assert fd_count() - before_fd == 0
-
-
-# LLM: 定义读取后才移走历史blob，确保触达_script_step接缝，不把入口已拒绝算作调用修复。
-# 函数用途: 相同当前代码存在时，历史code/payload缺失仍零执行且不改v2。
-@pytest.mark.parametrize('missing', ['code_sha256', 'payload_blob'])
-def test_equal_code_history_missing_after_definition_resolution_refuses_run(tmp_path, monkeypatch, missing):
-    retry_workflow_versions(tmp_path)
-    history = get_version(tmp_path, 'script', 'probe', 1)
-    digest = history[missing]
-    blob = tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest
-    original = WorkflowEngine._script_step
-    reached = []
-
-    # LLM: 仅控制历史在入口和步骤之间消失的时机；真正步骤、runtime和runner均不替换结果。
-    # 函数用途: 在已解析历史定义之后制造一次明确的缺失观察。
-    def remove_history(engine, record, spec, run, definition, *, record_summary=True):
-        reached.append(spec['step_id'])
-        blob.unlink()
-        return original(engine, record, spec, run, definition, record_summary=record_summary)
-
-    monkeypatch.setattr(WorkflowEngine, '_script_step', remove_history)
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = CountingLocalRunner(tmp_path)
-    current_bytes = (tmp_path / 'scripts/probe/script.json').read_bytes()
-    before_fd = fd_count()
-    run = engine.run_workflow('daily', definition_version=1)
-    assert reached == ['collect']
-    assert run.status == 'failed' and run.steps[0].error_code == 'SCRIPT_REVISION_DRIFT'
-    assert engine.runner.calls == []
-    assert (tmp_path / 'scripts/probe/script.json').read_bytes() == current_bytes
-    assert fd_count() - before_fd == 0
-
-
-# LLM: 历史enabled并不授当前Owner执行权，停用在引擎原门拒绝，当前记录保持停用。
-# 函数用途: 验证版本运行不能复活当前关闭的脚本。
-def test_equal_code_current_disablement_blocks_historical_workflow(tmp_path):
-    retry_workflow_versions(tmp_path)
-    ScriptStore(tmp_path).set_enabled('probe', False)
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = CountingLocalRunner(tmp_path)
-    before_fd = fd_count()
-    run = engine.run_workflow('daily', definition_version=1)
-    assert run.status == 'failed' and run.steps[0].error_code == 'ASSET_DISABLED_BY_OWNER'
-    assert engine.runner.calls == []
-    assert ScriptStore(tmp_path).get_script('probe')['enabled'] is False
-    assert fd_count() - before_fd == 0
-
-
 # LLM: debug别名共用_script_step，但无历史选择时仍执行当前；record_summary=False禁止正式写账。
 # 函数用途: 验证两条debug脚本入口继续隔离运行、摘要及输出目标。
 @pytest.mark.parametrize('mode', ['deterministic_script', 'script_transform'])
@@ -909,7 +479,7 @@ def test_current_script_debug_keeps_isolation_and_summary_false(tmp_path, mode):
     result = engine.debug_step('daily', 'collect', allow_side_effects=True)
     assert result['status'] == 'succeeded'
     assert len(engine.runner.calls) == 3
-    assert all(call['history'] is None and call['record_summary'] is False for call in engine.runner.calls)
+    assert all(call['record_summary'] is False for call in engine.runner.calls)
     assert script_json.read_bytes() == before_bytes
     assert ScriptStore(tmp_path).get_script('probe')['runtime_summary']['run_count'] == 0
     assert not list((tmp_path / 'data/workflow_runs').glob('*/run.json'))
@@ -924,7 +494,7 @@ def test_versioned_terminal_rejects_event_ordered_late_writes(tmp_path, terminal
     retry_workflow_versions(tmp_path, pause=True)
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'_pause_for_resume': True})
     engine.runner = CountingLocalRunner(tmp_path)
-    run = engine.run_workflow('daily', definition_version=1)
+    run = engine.run_workflow('daily')
     assert run.status == 'paused_for_resume'
     loaded, publish = threading.Event(), threading.Event()
     before_fd = fd_count()
@@ -1000,12 +570,12 @@ def test_versioned_scope_keeps_single_body_and_cleanup_proof_until_ack(tmp_path,
     monkeypatch.setattr(WorkflowRunStore, '_ack_concurrency_release', acknowledge)
     before_fd = fd_count()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(engine.run_workflow, 'daily', definition_version=1, concurrency_policy='skip_if_running')
+        future = pool.submit(engine.run_workflow, 'daily', concurrency_policy='skip_if_running')
         try:
             assert entered.wait(15)
             competitor = WorkflowEngine(tmp_path)
             competitor.runner = engine.runner
-            second = competitor.run_workflow('daily', definition_version=1, concurrency_policy='skip_if_running')
+            second = competitor.run_workflow('daily', concurrency_policy='skip_if_running')
             assert second['status'] == 'skipped' and active[0] == 1
             assert competitor.store.load_run(second['workflow_run_id']).status == 'skipped'
             release.set()

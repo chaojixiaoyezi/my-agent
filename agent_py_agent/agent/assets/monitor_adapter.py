@@ -1,6 +1,4 @@
-"""监控绑定及只读投影：依赖、版本和最近运行均来自结构化事实。"""
-# LLM: 监控仅读Scheduler事实及显式资产ID，保存独立绑定，不执行引用动作或读取凭据；公开值统一过AssetDescriptor。
-# 模块用途: 提供监控标准Key及引用拓扑；绑定写入共用资产根恢复锁和CAS版本，仍存data/monitors/<id>.json。
+"""只读投影监控的调度事实、旧绑定和最近运行。"""
 from __future__ import annotations
 
 import json
@@ -11,25 +9,20 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
     _supports_dir_fd,
     list_names_beneath,
     open_readonly_file_beneath,
     read_bytes_beneath,
-    write_text_atomic_beneath,
 )
 from . import (
     _FATAL_ASSET_READ_ERRORS,
     _verify_directory_beneath,
-    asset_root_lock,
-    next_asset_revision,
     record_asset_load_error,
     safe_asset_id,
 )
 from .asset_metadata import normalize_trigger_matchers
-from .descriptor import AssetDescriptor, execution_target_label
-from .revision_history import get_version, latest_version
+from .descriptor import AssetDescriptor
 
 
 # LLM: 根由调用方授权，不resolve链接；有界nofollow读，缺失与损坏严格区分，不创建目录。
@@ -50,42 +43,6 @@ def _read_object(home, parts):
     if not isinstance(value, dict):
         raise ValueError('资产元数据必须是JSON对象')
     return value
-
-
-# LLM: 协调锁内先持根锁恢复再读旧绑定，随即释放根锁供组合准备；提交仍按根锁→单项锁CAS，避免递归flock。
-# 函数用途: 固定发布版本、更新隐藏组合并原子保存监控绑定，不修改Scheduler原任务。
-def save_monitor_binding(owner_home, monitor_id, *, name='', summary='', schedule_spec=None, **bindings):
-    home, identifier = Path(owner_home).absolute(), safe_asset_id(monitor_id)
-    allowed = {'workflow_ids', 'script_ids', 'skill_ids', 'access_targets', 'credential_refs', 'expected_revision',
-               'alias', 'trigger_matchers', 'pinned_version', 'upgrade_policy', 'appended_steps', 'execution_target'}
-    if bindings.keys() - allowed:
-        raise TypeError('监控绑定包含未知字段')
-    refs = {kind: list(dict.fromkeys(bindings.get(key, ()))) for kind, key in
-            (('workflows', 'workflow_ids'), ('scripts', 'script_ids'), ('skills', 'skill_ids'))}
-    payload = {'name': name, 'summary': summary, 'schedule_spec': schedule_spec or {}, 'refs': refs,
-               'metadata': {key: bindings[key] for key in ('alias', 'trigger_matchers') if key in bindings},
-               **{key: bindings.get(key, ()) for key in ('access_targets', 'credential_refs')}}
-    parts = ('data', 'monitors', identifier + '.json')
-    home.mkdir(parents=True, exist_ok=True)
-    _verify_directory_beneath(home, ('data', 'monitors'), create=True)
-    with locked_json_path(home / 'data' / 'monitors' / '.bindings'):
-        with asset_root_lock(home):
-            previous = _read_object(home, parts)
-        revision = next_asset_revision(previous, bindings.get('expected_revision'))
-        if previous:
-            payload = {**previous, **{key: value for key, value in payload.items()
-                if key not in ('metadata', 'refs')}, 'metadata': {**previous.get('metadata', {}), **payload['metadata']},
-                'refs': {kind: refs[kind] if key in bindings else previous.get('refs', {}).get(kind, [])
-                         for kind, key in (('workflows', 'workflow_ids'), ('scripts', 'script_ids'), ('skills', 'skill_ids'))}}
-        payload['metadata'] = _binding_pins(home, identifier, payload, bindings)
-        payload['revision'] = revision
-        descriptor = _monitor_dict(home, identifier, payload, {})
-        stored = {**descriptor, 'refs': descriptor['metadata']['asset_refs']}
-        with asset_root_lock(home):
-            with locked_json_path(home / 'data' / 'monitors' / (identifier + '.json')):
-                next_asset_revision(_read_object(home, parts), revision - 1)
-                write_text_atomic_beneath(home, parts, json.dumps(stored, ensure_ascii=False, allow_nan=False) + '\n')
-    return descriptor
 
 
 # LLM: scheduler_job显式传入优先；缺省仅读本Owner canonical store，不猜路径或创建仓库实例。
@@ -205,15 +162,9 @@ def list_monitor_badges(owner_home, *, allow_stale=False):
     return committed_monitor_badges(Path(owner_home).absolute(), allow_stale=allow_stale)
 
 
-# LLM: 默认查询保持只读；for_update仅锁内恢复并复制绑定，释放root后才投影/查询Store；ID校验及缺失/损坏语义不变。
-# 函数用途: 合并一个监控的真实调度记录与扩展绑定，返回独立安全字典。
-def get_monitor_descriptor(owner_home, monitor_id, scheduler_job=None, *, for_update=False):
+def get_monitor_descriptor(owner_home, monitor_id, scheduler_job=None):
     home, identifier = Path(owner_home).absolute(), safe_asset_id(monitor_id)
-    if for_update:
-        with asset_root_lock(home):
-            binding = _read_object(home, ('data', 'monitors', identifier + '.json'))
-    else:
-        binding = _read_object(home, ('data', 'monitors', identifier + '.json'))
+    binding = _read_object(home, ('data', 'monitors', identifier + '.json'))
     if binding is not None and binding.get('id') != identifier:
         raise ValueError('监控绑定ID不匹配')
     if scheduler_job is None:
@@ -256,14 +207,12 @@ def _schedule(job, binding):
     expression = source.get('expression', source.get('every_seconds', source.get('at', '')))
     result = {'kind': source.get('kind', ''), 'expression': str(expression), 'timezone': source.get('timezone', 'UTC'),
               'next_run_at': job.get('next_run_at', source.get('next_run_at')),
-              'enabled': job.get('status') == 'active' if 'status' in job or 'job_id' in job else source.get('enabled', False)}
+              'enabled': job.get('status') == 'active'}
     if job.get('rules') is not None:
         result.update(kind='composite', expression='', rules=[{'id': rule['id'], **_schedule(
             {'schedule': rule['schedule'], 'next_run_at': rule.get('next_run_at'),
              'status': 'active' if rule['enabled'] and job.get('status') == 'active' else 'paused'}, {})}
             for rule in job['rules']])
-    if type(result['enabled']) is not bool:
-        raise ValueError('监控enabled必须是布尔值')
     return result
 
 
@@ -301,12 +250,12 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     metadata = binding.get('metadata')
     metadata = metadata if isinstance(metadata, dict) else {}
     metadata = {**metadata, 'alias': _alias(metadata.get('alias') or job.get('name') or identifier),
-                'upgrade_policy': metadata.get('upgrade_policy') if metadata.get('upgrade_policy') in ('pinned', 'follow_compatible') else 'pinned',
                 'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
                 'last_run': _run_projection(job.get('_last_run')), 'asset_refs': refs}
-    target = metadata.get('execution_target') or metadata.get('base_target')
-    if label := execution_target_label(target):
-        metadata['version_projection'] = label
+    # 旧绑定只保留说明和引用，调度状态由现存任务提供。
+    for key in ('base_target', 'execution_target', 'pinned_version', 'upgrade_policy', 'appended_steps',
+                'composition', 'composition_version', 'version_projection'):
+        metadata.pop(key, None)
     # 描述块只作投影：调度监控取旁路文件，绑定型监控沿用绑定 metadata 里已有的描述块；没有就不加键。
     if description_block is not None:
         metadata['asset_description'] = dict(description_block)
@@ -322,7 +271,8 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     runtime = {'last_run_at': _run_time(job.get('last_run_at')), 'last_status': job.get('last_run_status', ''),
                'last_duration_ms': job.get('last_duration_ms'), 'run_count': job.get('run_count', 0),
                'consecutive_failures': job.get('consecutive_failures', 0), 'last_error': job.get('last_error') or ''}
-    descriptor = AssetDescriptor(id=identifier, kind='monitor', name=binding.get('name') or job.get('name') or identifier,
+    descriptor = AssetDescriptor(id=identifier, kind='monitor', enabled=bool(job.get('job_id')),
+        name=binding.get('name') or job.get('name') or identifier,
         summary=description_first_line(block) or binding.get('summary') or job.get('prompt', ''),
         version=str(metadata['logic_version']) if scheduled else str(binding.get('version', '1.0.0')),
         owner_id=job.get('owner', {}).get('id', home.name), refs=refs, runtime_summary=runtime, revision=binding.get('revision', 0),
@@ -331,54 +281,6 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     descriptor['metadata']['asset_refs'] = descriptor['refs']
     structured = [{'kind': kind, 'id': asset_id} for kind in ('workflow', 'script') for asset_id in refs.get(kind + 's', [])]
     return {**descriptor, 'refs': structured, 'schedule_spec': descriptor['metadata']['schedule_spec']}
-
-
-# LLM: 绑定更新在监控锁内只读发布历史；默认固定当前编号，未显式升级不改旧pin。
-# 函数用途: 冻结基础目标、升级策略及可选隐藏组合。
-def _binding_pins(home, identifier, payload, bindings):
-    metadata = dict(payload['metadata'])
-    target = bindings.get('execution_target', metadata.get('base_target'))
-    if 'execution_target' not in bindings:
-        for kind, key in (('workflow', 'workflow_ids'), ('script', 'script_ids')):
-            ids = payload.get('refs', {}).get(kind + 's', [])
-            if key in bindings or target is None:
-                if len(ids) == 1:
-                    target = {'kind': kind, 'asset_id': safe_asset_id(ids[0])}
-    if target is not None:
-        if not isinstance(target, dict) or target.get('kind') not in ('workflow', 'script'):
-            raise ValueError('monitor binding requires a structured asset target')
-        target = {'kind': target['kind'], 'asset_id': safe_asset_id(target['asset_id'])}
-    policy = bindings.get('upgrade_policy', metadata.get('upgrade_policy', 'pinned'))
-    if policy not in ('pinned', 'follow_compatible'):
-        raise ValueError('invalid monitor upgrade_policy')
-    if metadata.get('base_target') != target:
-        metadata.pop('pinned_version', None)
-    metadata.update(base_target=target, upgrade_policy=policy)
-    pin = bindings.get('pinned_version', metadata.get('pinned_version'))
-    if target:
-        latest = latest_version(home, target['kind'], target['asset_id'])
-        pin = latest['version'] if pin is None and latest else pin
-        if pin is not None and (type(pin) is not int or pin < 1 or get_version(home, target['kind'], target['asset_id'], pin) is None):
-            raise ValueError('monitor pin must refer to a published version')
-    elif pin is not None:
-        raise ValueError('monitor pin requires an asset target')
-    metadata['pinned_version'] = pin
-    appended = bindings.get('appended_steps', metadata.get('appended_steps', []))
-    if not isinstance(appended, list):
-        raise ValueError('monitor appended_steps must be a list')
-    metadata['appended_steps'] = appended
-    if appended:
-        if target is None or target['kind'] != 'workflow' or pin is None:
-            raise ValueError('monitor composition requires a published workflow')
-        from .monitor_composition import save_monitor_composition
-        composition = save_monitor_composition(home, identifier, target['asset_id'], pin, appended)
-        metadata.update(composition=composition['composition'], composition_version=composition['version'],
-                        execution_target={'kind': 'workflow', 'asset_id': composition['workflow_id']})
-    else:
-        metadata.pop('composition', None)
-        metadata.pop('composition_version', None)
-        metadata['execution_target'] = target
-    return metadata
 
 
 # LLM: 别名是有界展示token，控制字符和空白不进入目录前缀，也不提供执行权限。

@@ -13,6 +13,7 @@ from agent_py_agent.agent.assets import topology
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor, AssetRefs
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 
 # LLM: 合成短值不依赖供应商形状或共享日志扫描；大小写和连接符必须走同一敏感键合同。
 # 常量用途: 覆盖基本词、camelCase、snake_case、kebab-case及带业务前缀的完整末尾片段。
@@ -985,10 +986,9 @@ def test_reference_rewrite_preserves_unrelated_business_values():
 # LLM: 原失败关闭用例随明确授权改为真实Scheduler正向验收，不允许只保存绑定就返回accepted。
 # 函数用途: 验证独立绑定模板可安装为真实暂停任务，依赖仍默认关闭。
 def test_monitor_template_installs_real_paused_scheduler(kit):
-    from agent_py_agent.agent.assets.monitor_adapter import save_monitor_binding
 
     ScriptStore(kit.main).save_script(AssetDescriptor('collect', 'script', '依赖'), 'print("{}")')
-    save_monitor_binding(kit.main, 'job_fixture', name='监控模板', script_ids=['collect'],
+    legacy_monitor(kit.main, 'job_fixture', name='监控模板', script_ids=['collect'],
         schedule_spec={'kind': 'every', 'every_seconds': 60, 'enabled': False})
     sent = kit.service.send_bundle('local/main', 'local/alice', 'monitor', 'job_fixture')
     assert kit.service.accept_delivery('local/alice', sent['delivery_id'])['status'] == 'accepted'

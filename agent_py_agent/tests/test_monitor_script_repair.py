@@ -8,8 +8,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import blob_get, get_draft, latest_version
-from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.assets.script_store import ScriptStore, _logic_ref, read_script_repair
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.conversation import (
@@ -126,7 +125,12 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
             return [env.content for _, env, _ in channels.attempts]
         return [row.content for row in runtime.store.messages.recent(thread, limit=20) if row.role == 'assistant' and row.content]
 
+    legacy = home / 'data/asset_evolution/drafts/script/probe.json'
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    old = b'{"schema_version":"asset_draft.v1","kind":"script","asset_id":"probe"}'
+    legacy.write_bytes(old)
     tick()
+    assert legacy.read_bytes() == old
     history, errors = repo.history(job_id=job_id)
     job = repo.get_job(job_id)
     assert not errors and len(history) == 1, (errors, len(history), len(model.prompts))
@@ -135,10 +139,11 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
     assert row['error_code'] == {'quarantine': 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED',
                                  'incomplete': 'SCRIPT_DRAWER_SCAN_INCOMPLETE'}.get(case, 'SCRIPT_EXIT_NONZERO')
     assert any('ASSET_CHANGE_APPROVAL_REQUIRED' in p for p in model.prompts)
-    draft = get_draft(home, 'script', 'probe')
-    assert draft and blob_get(home, draft['code_sha256']) == fixed.encode()
-    prior = latest_version(home, 'script', 'probe')
-    assert draft['base_version'] == (prior['version'] if prior else None)
+    draft, proposal = read_script_repair(home, 'probe')
+    assert draft and draft['code'] == fixed
+    assert all(job['script_repair'][key] == draft[key] for key in ('payload_blob', 'code_sha256'))
+    prior = ScriptStore(home).get_script('probe')
+    assert proposal['base_revision'] == prior['revision'] and proposal['base_logic'] == _logic_ref(prior)
     assert job['status'] == 'paused' and job['paused_reason'] == 'script_repair'
     assert ScriptStore(home).get_script('probe')['code'] == broken
     question, = messages()
@@ -163,17 +168,17 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         model.code = 'print(42)\n'
         reads = []
         def read_once(owner_home, ref):
-            if ref == draft['payload_blob']:
+            if ref == 'probe':
                 if reads:
                     raise OSError('暂时无法读取草稿')
                 reads.append(ref)
-            return blob_get(owner_home, ref)
+            return read_script_repair(owner_home, ref)
 
         with monkeypatch.context() as patch:
-            patch.setattr(scripts_tool, 'blob_get', read_once)
+            patch.setattr(scripts_tool, 'read_script_repair', read_once)
             scheduler.tick(now=other['next_run_at'] + 1)
         assert reads and len(model.prompts) == 2
-        assert get_draft(home, 'script', 'probe') == draft
+        assert read_script_repair(home, 'probe') == (draft, proposal)
         assert ScriptStore(home).get_script('probe')['code'] == broken
         assert repo.get_job(other['job_id'])['status'] == 'paused'
         return
@@ -210,11 +215,11 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         paused = repo.get_job(job_id)
         assert paused['status'] == 'paused' and not paused.get('script_repair') and not paused['attention']['notices']
         assert ScriptStore(home).get_script('probe')['code'] == 'print(7)\n'
-        assert not get_draft(home, 'script', 'probe')
+        assert not read_script_repair(home, 'probe')[0]
         return
     decision = 'auto' if case == 'fixed' else 'approve'
     scripts(action='save', repair={**choice, 'decision': decision})
-    assert not get_draft(home, 'script', 'probe')
+    assert not read_script_repair(home, 'probe')[0] and legacy.read_bytes() == old
     if case == 'pre' and kind == 'user':
         replay = spaces._tool(space, 'scripts', {'action': 'save', 'script_id': 'probe',
                                                 'repair': {**choice, 'decision': 'auto'}})
@@ -242,6 +247,6 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         published, = [item for item in history if item['run_id'] not in {known['run_id'] for known in rows}]
         assert published['script_repair'] == {'state': 'published', 'script_id': 'probe'}
         assert len(model.prompts) == published['model_call_count'] == 2
-        assert not get_draft(home, 'script', 'probe') and ScriptStore(home).get_script('probe')['code'] == fixed
+        assert not read_script_repair(home, 'probe')[0] and ScriptStore(home).get_script('probe')['code'] == fixed
         tick()
         assert repo.get_job(job_id)['last_run_status'] == 'done'

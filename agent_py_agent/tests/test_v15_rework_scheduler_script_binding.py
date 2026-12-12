@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import time
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -15,23 +13,14 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import (
-    AccessTarget,
     AssetDescriptor,
-    CredentialBindingRef,
 )
-from agent_py_agent.agent.assets.revision_history import blob_get, latest_version, record_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.scheduler.execution import _bind_pinned_tool, _execute_target_tool
-from agent_py_agent.agent.scheduler.execution_policy import (
-    ExecutionTargetError,
-    resolve_execution_target,
-)
+from agent_py_agent.agent.scheduler.execution import _execute_target_tool
 from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.agent.workflows.datasource_runtime import (
-    bind_script_execution_record,
     script_execution_record,
-    script_history_record,
 )
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_schedule_control import _agent
@@ -50,9 +39,11 @@ def case(tmp_path, monkeypatch):
     descriptor = AssetDescriptor(id='binding', kind='script', name='调度绑定')
     current = store.save_script(descriptor, SOURCE)
     assert current['revision'] == 1
-    version = latest_version(home, 'script', 'binding')
+    from agent_py_agent.tests.legacy_asset_records import legacy_versions
+    version = legacy_versions(home, 'script', 'binding', 1, code=SOURCE.encode())
     assert version['version'] == version['storage_revision'] == 1
-    payload = json.loads(blob_get(home, version['payload_blob']))
+    digest = version['payload_blob']
+    payload = json.loads((home / 'data/asset_evolution/blobs' / digest[:2] / digest).read_bytes())
     assert 'revision' not in payload
     calls, processes = [], []
     original = ScriptRunner.run_script
@@ -61,8 +52,7 @@ def case(tmp_path, monkeypatch):
     # LLM: 记录原数据源 resolver 绑定的执行记录，不替代 runner 或进程边界。
     # 函数用途: 观察 runner 次数、有效权限和历史身份。
     def counted(runner, script_id, inputs=None, **options):
-        calls.append((script_execution_record(home, script_id, runner.workspace_root),
-                      script_history_record(home, script_id, runner.workspace_root), options))
+        calls.append((script_execution_record(home, script_id, runner.workspace_root), options))
         return original(runner, script_id, inputs, **options)
 
     monkeypatch.setattr(ScriptRunner, 'run_script', counted)
@@ -90,161 +80,14 @@ def _execute(case, *, request_id='r2-first', target=None, workdir=None):
         write_boundary={'execution_cwd': str(workdir)} if workdir else None), target or case.target)
 
 
-def _execute_history(case, *, target=None):
-    runtime = case.agent.tools.runtime_snapshot(allowed_tools=['scripts']).runtime('scripts')
-    resolved, definition = resolve_execution_target(
-        case.agent, target or case.target, runtime=runtime, historical=True)
-    tool = _bind_pinned_tool(runtime.handler, resolved, definition)
-    result = tool.execute({'action': 'run', 'script_id': resolved['asset_id'], 'inputs': {}})
-    return SimpleNamespace(result=result), result.output
-
-
-# LLM: 此反例保留旧生产绑定顺序；缺失或非法当前存储身份不能被相同执行引用重新授权。
-# 函数用途: 证明历史正文不是当前授权记录，所有无效 revision 均零 runner 调用。
-@pytest.mark.parametrize('bound_revision', [None, 0, True, -1, '1'])
-def test_revision_stripped_history_is_not_current_authority(case, bound_revision):
-    runtime = case.agent.tools.runtime_snapshot(allowed_tools=['scripts']).runtime('scripts')
-    target, historical = resolve_execution_target(case.agent, case.target, runtime=runtime, historical=True)
-    assert 'revision' not in historical
-    assert target['expected_script_pin']['revision'] == 1
-    pinned = _bind_pinned_tool(case.tool, target, historical)
-    if bound_revision is not None:
-        historical = {**historical, 'revision': bound_revision}
-    with bind_script_execution_record(case.home, 'binding', case.tool._workspace_root(), historical):
-        result = pinned.execute({'action': 'run', 'script_id': 'binding', 'inputs': {}})
-    data = json.loads(result.output)
-    assert not result.ok and data.get('error_code') == 'SCRIPT_REVISION_DRIFT', data
-    assert case.calls == []
-    assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
-
-
 def test_first_publication_reaches_runner_once_through_runtime(case):
     execution, output = _execute(case)
     data = json.loads(output)
     assert execution.result.ok and data['ok'] and data['exit_code'] == 0, data
     assert data['output_data'] == {'version': 1}
-    assert data['source_check']['pin_resolution'] == {'mode': 'current'}
     assert len(case.calls) == len(case.processes) == 1
-    current, history, _options = case.calls[0]
-    assert current['revision'] == 1 and history is None
-
-
-# LLM: 当前定义有真实后继发布时，内容仍取选中的旧 SHA，不以当前代码替换。
-# 函数用途: 证明编辑后的定时执行确实输出旧版本且保留当前存储身份。
-def test_edited_current_runs_historical_code_once(case):
-    current = case.store.save_script(case.descriptor, SOURCE.replace('1', '2'))
-    execution, output = _execute_history(case)
-    data = json.loads(output)
-    assert execution.result.ok and data['output_data'] == {'version': 1}, data
-    assert data['source_check']['pin_resolution'] == {'mode': 'history', 'version': 1,
-        'code_sha256': case.version['code_sha256']}
-    assert len(case.calls) == len(case.processes) == 1
-    effective, historical, _options = case.calls[0]
-    assert effective['revision'] == current['revision']
-    assert historical['version'] == historical['storage_revision'] == 1
-    assert hashlib.sha256(effective['code'].encode()).hexdigest() == case.version['code_sha256']
-    assert case.store.get_script('binding')['code'] == current['code']
-
-
-# LLM: 同代码 SHA 的不同正式执行定义仍是不同历史版本，不能把 pin 按 SHA 重选为最新合同。
-# 函数用途: 用真实 Store 发布反例，确保旧版本仍执行自己的 IO 合同而非同 SHA 后继。
-def test_same_code_sha_keeps_exact_selected_execution_definition(case):
-    changed = replace(case.descriptor,
-        io_contract=replace(case.descriptor.io_contract, outputs=('not_in_v1',)))
-    case.store.save_script(changed, SOURCE)
-    same_code = latest_version(case.home, 'script', 'binding')
-    assert same_code['code_sha256'] == case.version['code_sha256']
-    assert same_code['version'] != case.version['version']
-    case.store.save_script(case.descriptor, SOURCE.replace('1', '3'))
-    execution, output = _execute_history(case)
-    assert case.calls[0][1]['version'] == case.version['version']
-    assert execution.result.ok and json.loads(output)['output_data'] == {'version': 1}, output
-
-
-# LLM: 侧文件通过真实发布接口进入历史，不用 runner 替身伪造读取结果。
-# 函数用途: 为同一当前脚本发布带精确侧文件的内容，按用例需要再创建不同代码后继。
-def _side_history(case, *, edit_current=True):
-    code = ('import json\nfrom pathlib import Path\n'
-            'print(json.dumps({"side": Path("rows.json").read_text()}))\n')
-    first = case.store.save_script(case.descriptor, code)
-    history = record_version(case.home, 'script', 'binding', payload=first, code=code.encode(),
-        storage_revision=first['revision'], execution_definition_ref=first['execution_definition_ref'],
-        side_files={'rows.json': 'historical-rows\n'})['record']
-    if edit_current:
-        case.store.save_script(case.descriptor, SOURCE.replace('1', '3'))
-    return history, {**case.target, 'pinned_version': history['version']}
-
-
-# LLM: 历史物化必须保留代码和侧文件精确字节；临时目录在真实进程退出后清理。
-# 函数用途: 证明调度入口不会丢历史侧文件或读取当前目录替代品。
-def test_history_side_files_are_exact_and_staging_is_removed(case):
-    history, target = _side_history(case)
-    execution, output = _execute_history(case, target=target)
-    data = json.loads(output)
-    assert execution.result.ok and data['output_data'] == {'side': 'historical-rows\n'}, data
-    assert case.calls[0][1] == history
-    assert len(case.calls) == len(case.processes) == 1
-    assert not Path(case.processes[0]).exists()
-    assert not list((case.home / 'tmp/script_exec').iterdir())
-
-
-# LLM: 历史侧文件属于被选发布，即使当前 revision/代码正好匹配也不能省掉准确物化。
-# 函数用途: 防止 current-match 快路丢失已选历史发布的侧文件。
-def test_current_match_still_materializes_selected_history_side_files(case):
-    history, target = _side_history(case, edit_current=False)
-    execution, output = _execute_history(case, target=target)
-    data = json.loads(output)
-    assert execution.result.ok and data['output_data'] == {'side': 'historical-rows\n'}, {
-        'error_code': data.get('error_code'), 'stderr': data.get('stderr_preview'),
-        'pin_resolution': data['source_check']['pin_resolution'], 'history': case.calls[0][1],
-    }
-    assert case.calls[0][1] == history
-    assert len(case.calls) == len(case.processes) == 1
-    assert not Path(case.processes[0]).exists()
-
-
-# LLM: 首次解析前任意必需 blob 缺失或损坏都由原历史门关闭，不接触 runner。
-# 函数用途: 防止失败后把当前代码当历史执行。
-@pytest.mark.parametrize('field', ['code_sha256', 'payload_blob', 'side_blob'])
-@pytest.mark.parametrize('damage', ['missing', 'corrupt'])
-def test_missing_or_corrupt_history_fails_closed(case, field, damage):
-    history, target = _side_history(case)
-    digest = history['side_blobs']['rows.json'] if field == 'side_blob' else history[field]
-    blob = case.home / 'data/asset_evolution/blobs' / digest[:2] / digest
-    if damage == 'missing':
-        blob.unlink()
-    else:
-        blob.write_bytes(b'not-the-published-bytes')
-    with pytest.raises(ExecutionTargetError) as caught:
-        _execute_history(case, target=target)
-    assert caught.value.error_code == 'SCHEDULER_EXECUTION_DEFINITION_STALE'
-    assert caught.value.reason == 'blob_missing'
-    assert not case.calls and not case.processes
-
-
-# LLM: 删除当前资产不为旧发布记录恢复新权限，历史仍可解析但执行不能凭空恢复当前授权。
-# 函数用途: 固定已有当前记录缺失时的失败关闭策略，零 runner 调用。
-def test_deleted_script_does_not_recreate_current_authority(case):
-    assert case.store.delete_script('binding')
-    _target, historical = resolve_execution_target(case.agent, case.target, historical=True)
-    assert historical['code'] == SOURCE
-    execution, output = _execute_history(case)
-    assert not execution.result.ok
-    assert json.loads(output)['error_code'] == 'SCRIPT_REVISION_DRIFT'
-    assert not case.calls and not case.processes
-
-
-# LLM: 历史 enabled=True 不能撤销当前停用；必须使用原 runner 的当前开关检查。
-# 函数用途: 验证旧正文仍被当前 Owner 的停用决定阻止启动。
-def test_current_disabled_still_blocks_historical_execution(case):
-    case.store.save_script(case.descriptor, SOURCE.replace('1', '2'))
-    case.store.set_enabled('binding', False)
-    execution, output = _execute_history(case)
-    data = json.loads(output)
-    assert not execution.result.ok and data['error_code'] == 'ASSET_DISABLED_BY_OWNER', data
-    assert data['source_check']['pin_resolution']['mode'] == 'history'
-    assert case.calls[0][0]['enabled'] is False
-    assert not case.processes
+    current, _options = case.calls[0]
+    assert current['revision'] == 1
 
 
 # LLM: runtime 的 owner 校验必须先于执行，不能把另一 Owner 的 handler 与本地历史拼装。
@@ -254,88 +97,6 @@ def test_foreign_owner_handler_is_rejected(case, tmp_path, monkeypatch):
     with pytest.raises(ScheduleValidationError, match='owner'):
         _execute(case)
     assert not case.calls and not case.processes
-
-
-# LLM: 同名项目资产不能借 Owner 历史 pin 获得执行资格；真实覆盖 Store 决定 source_scope。
-# 函数用途: 核对 workspace 身份变化的负例，历史 SHA 不重新授权项目内容。
-def test_workspace_shadow_cannot_consume_owner_history_pin(case):
-    workspace = case.tool._workspace_root()
-    assert workspace is not None
-    case.store.save_script(case.descriptor, SOURCE.replace('1', '9'), target_scope='workspace')
-    assert case.store.get_script('binding')['source_scope'] == 'workspace'
-    execution, output = _execute_history(case)
-    data = json.loads(output)
-    assert not execution.result.ok and data['error_code'] == 'SCRIPT_REVISION_DRIFT', data
-    assert not case.calls and not case.processes
-
-
-# LLM: storage revision 是可变存储身份，不是执行定义；相同正文/合同仍须执行原发布，不能错误漂移或重选最新。
-# 函数用途: 核对正常同内容写回后仍保留精确旧发布及当前权限身份。
-def test_same_code_storage_revision_drift_keeps_exact_published_pin(case):
-    case.store.save_script(case.descriptor, SOURCE)
-    current = case.store.get_script('binding')
-    assert current['revision'] == 2
-    assert current['execution_definition_ref'] == case.version['execution_definition_ref']
-    assert latest_version(case.home, 'script', 'binding') == case.version
-    execution, output = _execute_history(case)
-    data = json.loads(output)
-    assert execution.result.ok and data['output_data'] == {'version': 1}, data
-    assert data['source_check']['pin_resolution'] == {'mode': 'history', 'version': 1,
-        'code_sha256': case.version['code_sha256']}
-    assert len(case.calls) == len(case.processes) == 1
-    effective, history, _options = case.calls[0]
-    assert effective['revision'] == current['revision'] and history == case.version
-
-
-# LLM: retry metadata 不进入执行引用但会生成正式版本；精确 pin 必须保留旧重试许可，不能按相同 SHA/ref 重选。
-# 函数用途: 证伪只传执行引用却丢失明确发布版本的调度绑定。
-def test_explicit_history_preserves_retry_contract_when_ref_and_sha_repeat(case):
-    changed = replace(case.descriptor, metadata={'retry_policy': {'idempotent': True}})
-    case.store.save_script(changed, SOURCE)
-    newer = latest_version(case.home, 'script', 'binding')
-    assert newer['version'] > case.version['version']
-    for key in ('code_sha256', 'execution_definition_ref'):
-        assert newer[key] == case.version[key]
-    execution, output = _execute_history(case)
-    assert execution.result.ok and json.loads(output)['output_data'] == {'version': 1}, output
-    assert len(case.calls) == len(case.processes) == 1
-    effective, history, _options = case.calls[0]
-    assert history == case.version
-    assert effective['metadata']['retry_policy']['idempotent'] is False
-    assert case.store.get_script('binding')['metadata']['retry_policy']['idempotent'] is True
-
-
-# LLM: 权限数据来自真实 Store 发布与当前读取；观察器只委托原 runner，子进程仍使用原 SDK。
-# 函数用途: 证明旧内容不能借历史网络或凭据扩大当前权限。
-def test_historical_execution_intersects_current_access_ceiling(case):
-    old = replace(case.descriptor,
-        access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='GET'),),
-        credential_refs=(CredentialBindingRef('cref-old'), CredentialBindingRef('cref-shared')))
-    current = replace(case.descriptor,
-        access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),),
-        credential_refs=(CredentialBindingRef('cref-new'), CredentialBindingRef('cref-shared')))
-    code = '''import json, socket
-try:
-    with socket.socket() as client:
-        client.connect(("127.0.0.1", 9))
-    denied = False
-except PermissionError:
-    denied = True
-print(json.dumps({"network_denied": denied}))
-'''
-    case.store.save_script(old, code)
-    history = latest_version(case.home, 'script', 'binding')
-    selected = {**case.target, 'pinned_version': history['version']}
-    case.store.save_script(current, SOURCE.replace('1', '2'))
-    execution, output = _execute_history(case, target=selected)
-    data = json.loads(output)
-    assert execution.result.ok, data
-    assert data['output_data'] == {'network_denied': True}
-    effective, record, options = case.calls[0]
-    assert record['version'] == history['version'] and options['network_access'] is False
-    assert effective['access_targets'] == []
-    assert [row['credential_ref'] for row in effective['credential_refs']] == ['cref-shared']
-    assert len(case.processes) == 1
 
 
 # 逐个识别仍打开的 FD，其他测试遗留 FD 的关闭不会掩盖新泄漏。
@@ -381,7 +142,6 @@ def test_runtime_cleanup_has_zero_fd_delta(case, monkeypatch, mode):
             expected = 'ASSET_DISABLED_BY_OWNER' if mode == 'disabled' else 'SCRIPT_CONFIGURATION_ERROR'
             assert data['error_code'] == expected
         assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
-        assert script_history_record(case.home, 'binding', case.tool._workspace_root()) is None
         assert getattr(case.agent, '_current_run_params', None) is before_params
     leaked = _fd_snapshot() - before
     assert not leaked, {'mode': mode, 'new_fds': sorted(leaked)}
@@ -397,14 +157,11 @@ def test_selected_content_lost_after_scheduler_resolution_is_closed_and_clean(ca
     original = ToolRegistry.execute_tool
     removed = []
 
-    # LLM: 执行器保持原实现，只控制既存发布 blob 在真实模块边界消失的时机。
-    # 函数用途: 给第二次历史读取制造确定性的缺失反例。
+    # 在工具实际执行前改写脚本，旧文件仍可读也不能放行。
     def remove_before_handler(registry, call, **kwargs):
         if call.tool_name == 'scripts' and not removed:
             case.store.save_script(case.descriptor, SOURCE.replace('1', '2'))
-            digest = case.version['code_sha256']
-            (case.home / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
-            removed.append(digest)
+            removed.append(case.store.get_script('binding')['revision'])
         return original(registry, call, **kwargs)
 
     monkeypatch.setattr(ToolRegistry, 'execute_tool', remove_before_handler)
@@ -412,7 +169,6 @@ def test_selected_content_lost_after_scheduler_resolution_is_closed_and_clean(ca
     execution, output = _execute(case, request_id='r2-lost')
     data = json.loads(output)
     assert removed and not execution.result.ok and data['error_code'] == 'SCRIPT_REVISION_DRIFT', data
-    assert data['source_check']['pin_resolution']['mode'] == 'missing'
     assert len(case.calls) == len(case.processes) == 1  # 只有预热实际运行。
     assert not (_fd_snapshot() - before)
     assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
@@ -452,8 +208,7 @@ def test_cancelled_late_result_cannot_revive_task_or_overlap_scope(case, monkeyp
             try:
                 return _execute(case, request_id=identifier)
             finally:
-                cleaned.append((script_execution_record(case.home, 'binding', case.tool._workspace_root()),
-                                script_history_record(case.home, 'binding', case.tool._workspace_root())))
+                cleaned.append(script_execution_record(case.home, 'binding', case.tool._workspace_root()))
 
     pool = case.agent.scheduler_service.monitor_pool
     future = pool.submit(case.home, 'same-monitor', identifier, dispatch)
@@ -478,7 +233,7 @@ def test_cancelled_late_result_cannot_revive_task_or_overlap_scope(case, monkeyp
         assert repo.agent_run_for_run_id(identifier)['current_attempt_id'] == attempt_id
         assert tasks.load(identifier).status == 'cancelled'
         assert len(case.calls) == len(case.processes) == 1
-        assert cleaned == [(None, None)]
+        assert cleaned == [None]
         assert not list((case.home / 'tmp/script_exec').iterdir())
     finally:
         release.set()

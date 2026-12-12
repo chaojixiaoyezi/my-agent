@@ -1338,7 +1338,7 @@ def _put_text(root, parts, content):
         write_text_atomic_beneath(root, parts, content)
 
 
-# LLM: 先undo再发表资产/job/due；含资产历史义务或v2的耐久提交决定之后只补账，不回滚canonical。
+# LLM: 先undo再发表资产/job/due；旧版资产批次和调度批次都按持久提交位恢复，提交后只补调度账与引用索引。
 # 函数用途: 执行两阶段批量提交，成功时删除暂存和undo才返回。
 def _commit_staged(root, entries, journal, *, admission=None):
     from .script_store_support import apply_scheduler_batch
@@ -1366,11 +1366,11 @@ def _commit_staged(root, entries, journal, *, admission=None):
             _put_text(root, parts, entry['content'])
         apply_scheduler_batch(root, journal.get('scheduler_jobs', {}), journal.get('scheduler_runs', {}),
             admission=admission, history=journal.get('scheduler_history', ()))
-        if journal['schema_version'] == 'asset_batch.v2' or journal.get('asset_history'):
+        if journal['schema_version'] == 'asset_batch.v2' or 'asset_history' in journal:
             journal = {**journal, 'committed': True}
             write_text_atomic_beneath(root, (_BATCH_FILE,), _json(journal))
-        if _finish_batch(root, journal, admission=admission):
-            _note_batch_changes(root, entries)
+        _finish_batch(root, journal, admission=admission)
+        _note_batch_changes(root, entries)
     except BaseException:
         current = _text(root, (_BATCH_FILE,), limit=_BATCH_LIMIT)
         decided = _decode_journal(current) if current is not None else journal
@@ -1379,7 +1379,7 @@ def _commit_staged(root, entries, journal, *, admission=None):
         raise
 
 
-# LLM: 已提交决定不可undo；IO或未知回执保留journal并按脚本优先重试，确定性失败由单资产证据承接，不占根事务。
+# 已提交的旧批次继续补调度历史和引用索引，忽略旧版本发布义务。
 # 函数用途: 幂等补齐已提交批量的取消历史，再清阶段文件和事务记录。
 def _finish_batch(root, journal, *, admission=None):
     from ..common.json_io import append_private_jsonl_records
@@ -1395,12 +1395,6 @@ def _finish_batch(root, journal, *, admission=None):
             admission.check([OwnerQuotaChange(repo.history_path, size, append=True)])
         if history:
             append_private_jsonl_records(repo.history_path, history)
-    for item in journal.get('asset_history', []):
-        view = _store_view(root, item['kind'])
-        view._read_only = False
-        receipt = view._history_notify('save', payload=item['payload'], previous=item['previous'], updates=item['updates'])
-        if receipt is None or (receipt.get('recorded') is not True and receipt.get('retryable', True)):
-            return False
     from ..workflows.reference_index import publish_committed
 
     for entry in journal['entries']:
@@ -1410,7 +1404,6 @@ def _finish_batch(root, journal, *, admission=None):
             publish_committed(view, parts[1], view._get(parts[1]))
     _clean_stages(root, journal['entries'])
     unlink_file_beneath(root, (_BATCH_FILE,))
-    return True
 
 
 # LLM: 仅清理本事务记录中的安全暂存叶，既有文件也须为单链接普通文件；不递归删除用户资源。
@@ -1514,8 +1507,7 @@ def _recover_batch(root):
         if journal.get('committed'):
             if journal['schema_version'] == 'asset_batch.v2':
                 _sync_batch_scheduler(root)
-            if not _finish_batch(root, journal):
-                raise OSError('asset batch publication remains pending')
+            _finish_batch(root, journal)
         else:
             _restore_batch(root, entries, journal.get('scheduler_jobs'), journal.get('scheduler_runs'))
     if journal.get('committed'):
@@ -1550,25 +1542,11 @@ def commit_asset_batch(items, *, scope='owner', workspace_root=None, owner_home)
         with _canonical_locks(root, [parts for plan in plans for parts in plan['updates']]):
             _finalize_plans(root, plans)
             entries, journal = _batch_entries(root, plans)
-            if scope == 'owner':
-                from .version_hook import protect_preimage
-                obligations = []
-                for plan in sorted(plans, key=lambda item: item['descriptor'].kind != 'script'):
-                    kind = plan['descriptor'].kind
-                    if kind not in ('script', 'workflow'):
-                        continue
-                    view = _store_view(root, kind)
-                    view._read_only = False
-                    protect_preimage(view, view._read(plan['descriptor'].id))
-                    previous = {entry['parts'][-1]: entry['previous'] for entry in entries
-                                if tuple(entry['parts'][:2]) == tuple(plan['metadata'][:2])}
-                    updates = {parts[-1]: content for parts, content in plan['updates'].items()}
-                    obligations.append({'kind': kind, 'id': plan['descriptor'].id,
-                        'payload': plan['payload'], 'previous': previous, 'updates': updates})
-                if obligations:
-                    journal.update(asset_history=obligations, committed=False)
-                    if len(_json(journal).encode('utf-8')) > _BATCH_LIMIT:
-                        raise ValueError('批量历史恢复记录超过安全预算')
+            if scope == 'owner' and any(plan['descriptor'].kind in ('script', 'workflow') for plan in plans):
+                # 旧版 v1 通过这两个键识别已提交的批次。空列表保留崩溃恢复语义，无需补发任何快照。
+                journal.update(asset_history=[], committed=False)
+                if len(_json(journal).encode('utf-8')) > _BATCH_LIMIT:
+                    raise ValueError('批量恢复记录超过安全预算')
             _commit_staged(root, entries, journal)
             result['items'] = [plan['descriptor'].to_dict() for plan in plans]
     return result

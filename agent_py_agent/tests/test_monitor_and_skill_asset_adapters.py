@@ -7,6 +7,7 @@ import pytest
 from agent_py_agent.agent.assets import monitor_adapter as monitors
 from agent_py_agent.agent.assets import skill_adapter as skills
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 
 
 # LLM: 合成Skill只写测试临时目录，正文与元数据独立，便于验证更新不会改正文。
@@ -43,25 +44,6 @@ def test_empty_owner_is_read_only(tmp_path):
     assert not home.exists()
 
 
-# LLM: 绑定只保存显式元数据，引用去重，秘密键不进入文件或公开描述符。
-# 函数用途: 验证监控落盘位置、三类引用和标准Key往返。
-def test_monitor_binding_roundtrip(tmp_path):
-    descriptor = monitors.save_monitor_binding(tmp_path, 'job_a', name='日监控', summary='摘要',
-        schedule_spec={'kind': 'cron', 'expression': '0 9 * * *', 'timezone': 'UTC', 'enabled': True},
-        workflow_ids=['flow_a', 'flow_a'], script_ids=['script_a'], skill_ids=['analyse'],
-        access_targets=[{'target_id': 'api', 'type': 'http', 'endpoint': 'https://example.test', 'extra': {'password': 'synthetic'}}],
-        credential_refs=[{'credential_ref': 'cred_synthetic', 'status': 'configured'}])
-    _standard(descriptor, 'monitor')
-    assert descriptor['refs'] == [{'kind': 'workflow', 'id': 'flow_a'}, {'kind': 'script', 'id': 'script_a'}]
-    assert descriptor['metadata']['asset_refs']['skills'] == ['analyse']
-    assert descriptor['owner_id'] == tmp_path.name
-    assert descriptor['schedule_spec'] == descriptor['metadata']['schedule_spec']
-    path = tmp_path / 'data/monitors/job_a.json'
-    assert path.is_file() and '"password"' not in path.read_text()
-    assert monitors.get_monitor_descriptor(tmp_path, 'job_a') == descriptor
-    assert monitors.list_monitor_descriptors(tmp_path) == [descriptor]
-
-
 # LLM: Scheduler是真实运行状态与计划的权威，绑定文件只补名称/引用；不改传入Job。
 # 函数用途: 验证旧Job与扩展绑定合并及每种计划表达式。
 @pytest.mark.parametrize('schedule,expression', [
@@ -70,7 +52,7 @@ def test_monitor_binding_roundtrip(tmp_path):
     ({'kind': 'at', 'at': '2026-11-01T00:00:00Z', 'timezone': 'UTC'}, '2026-11-01T00:00:00Z'),
 ])
 def test_scheduler_fields_override_stale_binding(tmp_path, schedule, expression):
-    monitors.save_monitor_binding(tmp_path, 'job_a', name='绑定名', workflow_ids=['flow'],
+    legacy_monitor(tmp_path, 'job_a', name='绑定名', workflow_ids=['flow'],
         schedule_spec={'kind': 'cron', 'expression': 'stale', 'enabled': True})
     job = {'job_id': 'job_a', 'name': '原Job', 'prompt': '任务摘要', 'owner': {'id': 'local/main'},
         'schedule': schedule, 'next_run_at': 2000, 'status': 'paused', 'version': 3,
@@ -92,7 +74,7 @@ def test_scheduler_fields_override_stale_binding(tmp_path, schedule, expression)
 # LLM: 列表合并只按准确job_id，已删除Job不复活为绑定节点，重复或错ID显式拒绝。
 # 函数用途: 核对去重排序、缺失和损坏记录的处理。
 def test_monitor_list_and_invalid_records(tmp_path):
-    monitors.save_monitor_binding(tmp_path, 'bound', name='仅绑定')
+    legacy_monitor(tmp_path, 'bound', name='仅绑定')
     jobs = [{'job_id': 'plain', 'name': '普通', 'status': 'active'}, {'job_id': 'bound', 'name': '旧名', 'status': 'deleted'}]
     assert [d['id'] for d in monitors.list_monitor_descriptors(tmp_path, jobs)] == ['plain']
     with pytest.raises(FileNotFoundError):
@@ -159,7 +141,7 @@ def test_skill_invalid_metadata_does_not_write(tmp_path):
 @pytest.mark.parametrize('identifier', ['../outside', '/abs', '.', '..', 'x/y'])
 def test_monitor_rejects_unsafe_id(tmp_path, identifier):
     with pytest.raises(ValueError):
-        monitors.save_monitor_binding(tmp_path, identifier)
+        monitors.get_monitor_descriptor(tmp_path, identifier)
 
 
 # LLM: 所有测试链接均指向tmp_path内哨兵，不访问真实文件；读取和更新都必须拒绝。
@@ -170,7 +152,7 @@ def test_adapter_symlinks_fail_closed(tmp_path):
     outside.mkdir()
     (owner / 'data').symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        monitors.save_monitor_binding(owner, 'job_a')
+        monitors.get_monitor_descriptor(owner, 'job_a')
     assert list(outside.iterdir()) == []
     directory = _skill(tmp_path, 'safe')
     sentinel = outside / 'meta.json'

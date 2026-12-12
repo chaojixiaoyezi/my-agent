@@ -25,7 +25,7 @@ _ASSET_IM_NOTIFIER = ContextVar('asset_im_notifier', default=None)
 _SCRIPT_EXECUTION_RECORD = ContextVar('script_execution_record', default=None)
 
 
-def script_execution_pin(script_id, row):
+def script_execution_identity(script_id, row):
     """为已读取的脚本内容生成单次运行的身份，供原执行器核验。"""
     return {'script_id': script_id, 'revision': row.get('revision', 0),
         'code_sha256': hashlib.sha256(row['code'].encode('utf-8')).hexdigest(),
@@ -36,9 +36,9 @@ def script_execution_pin(script_id, row):
 # LLM: 仅可信执行包装器绑定已验版本；副本按Owner/脚本/workspace隔离，用户子进程不继承宿主ContextVar。
 # 函数用途: 让原runner的Store加载取得本次已核对的同份代码与合同。
 @contextmanager
-def bind_script_execution_record(owner_home, script_id, workspace_root, record, *, history_record=None):
+def bind_script_execution_record(owner_home, script_id, workspace_root, record):
     key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
-    token = _SCRIPT_EXECUTION_RECORD.set((key, deepcopy(record), deepcopy(history_record)))
+    token = _SCRIPT_EXECUTION_RECORD.set((key, deepcopy(record)))
     try:
         yield
     finally:
@@ -51,14 +51,6 @@ def script_execution_record(owner_home, script_id, workspace_root):
     current = _SCRIPT_EXECUTION_RECORD.get()
     key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
     return deepcopy(current[1]) if current and current[0] == key else None
-
-
-# LLM: 历史身份只从同调用栈的可信绑定取得，不从脚本metadata或磁盘marker取得。
-# 函数用途: 给原runner取得本次已解析的历史快照。
-def script_history_record(owner_home, script_id, workspace_root):
-    current = _SCRIPT_EXECUTION_RECORD.get()
-    key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
-    return deepcopy(current[2]) if current and current[0] == key and len(current) > 2 else None
 
 
 # LLM: 只有可信调用方可绑定workspace，线程/异步上下文退出即恢复；不从脚本输入或持久投影取得路径权限。
@@ -77,7 +69,6 @@ def bind_script_workspace(owner_home, workspace_root):
 def script_workspace_root(owner_home):
     current = _SCRIPT_WORKSPACE.get()
     return current[1] if current and current[0] == Path(owner_home).absolute() else None
-
 
 
 # LLM: 通道回调由宿主原投递链注入，owner必须一致；不从通知正文、配置文件或脚本取得发送权限。
@@ -118,104 +109,14 @@ def emit_asset_im_notification(owner_home: str | Path, *, event_type: str, title
 emit_Asset_im_notification = emit_asset_im_notification
 
 
-# LLM: revision仅属于可变存储摘要；SHA与显式执行身份共同约束当前合同，不允许同代码的新合同冒充旧定义。
-# 函数用途: 判断当前冻结记录是否满足执行身份，而不是比较摘要写回次数。
-def _execution_pin_matches(script_id, record, expected):
-    if expected is None:
-        return True
-    if not isinstance(expected, dict):
-        return False
-    actual = {'script_id': script_id,
-              'code_sha256': hashlib.sha256(record['code'].encode('utf-8')).hexdigest(),
-              'source_scope': record.get('source_scope', 'owner')}
-    return (all(expected.get(key) == value for key, value in actual.items())
-            and (not expected.get('execution_definition_ref')
-                 or expected['execution_definition_ref'] == execution_definition_ref(record, kind='script')))
-
-
-# LLM: 硬门失败零执行且保留明确机器码、合同与源状态，不伪造退出成功或调用模型恢复。
-# 函数用途: 构造版本预检失败的标准脚本结果。
+# LLM: 硬门失败零执行且保留明确机器码与合同，不伪造退出成功或调用模型恢复。
+# 函数用途: 构造脚本预检失败的标准脚本结果。
 def _preflight_failure(script_id, record, code, check):
     from .models import ScriptExecutionResult
     stamp = time.time()
     return ScriptExecutionResult(script_id, False, None, 0, stamp, stamp, {}, '', code, code, True,
         {'script_id': script_id, 'error_code': code, 'io_contract': record.get('io_contract', {}),
          'source_check': check}, source_check=check, phase='preflight', effect_outcome='not_started')
-
-
-# 旧版本仍受当前启停、网络、凭据和重试策略约束。
-def _historical_execution_record(current, historical, code):
-    from ..assets.descriptor import access_target_requires_network
-
-    prior = {**historical.get('descriptor', {}), **historical}
-    effective = deepcopy(current)
-    for key in ('interpreter', 'io_contract'):
-        if key in prior:
-            effective[key] = deepcopy(prior[key])
-    effective.update(code=code.decode('utf-8'), entrypoint=prior.get('entrypoint', 'main.py'),
-        enabled=current.get('enabled', True) is not False and prior.get('enabled', True) is not False)
-    effective['timeout_seconds'] = min(current.get('timeout_seconds', 120), prior.get('timeout_seconds', 120))
-    current_targets = current.get('access_targets', [])
-    old_targets = prior.get('access_targets', current_targets)
-    targets = ([row for row in current_targets if row in old_targets] if current_targets and old_targets
-               else current_targets or old_targets)
-    effective['access_targets'] = deepcopy(targets)
-    network = ((not current_targets or any(access_target_requires_network(row) for row in current_targets))
-        and (not old_targets or any(access_target_requires_network(row) for row in old_targets))
-        and (not (current_targets and old_targets) or any(access_target_requires_network(row) for row in targets)))
-    if 'credential_refs' in prior:
-        refs = {row['credential_ref'] for row in prior['credential_refs']}
-        effective['credential_refs'] = [row for row in current.get('credential_refs', []) if row['credential_ref'] in refs]
-    current_metadata, prior_metadata = current.get('metadata'), prior.get('metadata')
-    current_metadata = current_metadata if isinstance(current_metadata, dict) else {}
-    prior_metadata = prior_metadata if isinstance(prior_metadata, dict) else {}
-    current_policy = current_metadata.get('retry_policy', {})
-    prior_policy = prior_metadata.get('retry_policy', {})
-    current_policy = current_policy if isinstance(current_policy, dict) else {}
-    prior_policy = prior_policy if isinstance(prior_policy, dict) else {}
-    effective['metadata'] = {**current_metadata, 'retry_policy': {**current_policy,
-        'idempotent': current_policy.get('idempotent') is True and prior_policy.get('idempotent') is True}}
-    return effective, network
-
-
-# LLM: 无版本旧pin的ref不含重试metadata；修订不一致仅撤回无法证明的重试许可，不决定代码身份或阻止首次执行。
-# 函数用途: 对缺少准确版本的旧调用失败收窄幂等许可，不改变canonical记录或增加历史扫描。
-def _restrict_legacy_retry(record, expected, storage_revision):
-    revision = expected.get('revision')
-    if 'version' in expected or type(revision) is int and revision == storage_revision:
-        return record
-    metadata = record.get('metadata')
-    policy = metadata.get('retry_policy') if isinstance(metadata, dict) else None
-    if not isinstance(policy, dict) or policy.get('idempotent') is not True:
-        return record
-    effective = deepcopy(record)
-    effective['metadata']['retry_policy']['idempotent'] = False
-    return effective
-
-
-# LLM: 明确编号总沿完整历史合同；无编号当前pin忽略摘要revision但不能借用未证明的重试许可，历史权限与当前求交。
-# 函数用途: 解析冻结pin为当前快照或受限的历史执行快照。
-def _resolve_execution_pin(owner_home, script_id, record, expected):
-    from .pinned_definitions import script_snapshot
-
-    missing = {'mode': 'missing', 'reason': 'history_blob_missing'}
-    if expected is None:
-        return record, None, {'mode': 'current'}, None
-    if (not isinstance(expected, dict) or not isinstance(expected.get('code_sha256'), str)
-            or expected.get('script_id', script_id) != script_id
-            or expected.get('source_scope', record.get('source_scope', 'owner')) != record.get('source_scope', 'owner')):
-        return None, None, missing, None
-    matches = _execution_pin_matches(script_id, record, expected)
-    if matches and 'version' not in expected:
-        return _restrict_legacy_retry(record, expected, record.get('revision')), None, {'mode': 'current'}, None
-    try:
-        history, payload, code = script_snapshot(owner_home, {**expected, 'script_id': script_id})
-        effective, network = _historical_execution_record(record, payload, code)
-        effective = _restrict_legacy_retry(effective, expected, history.get('storage_revision'))
-        return effective, history, {'mode': 'history', 'version': history['version'],
-            'code_sha256': history['code_sha256']}, network
-    except (OSError, ValueError, TypeError, KeyError):
-        return None, None, missing, None
 
 
 # LLM: 时限从接缝入口开始，非法时限仍交原runner返回其原配置错误，不新增解释路径。
@@ -228,21 +129,14 @@ def _script_deadline(record, options, started):
     return started + timeout if math.isfinite(timeout) and 0 < timeout <= 3600 else None
 
 
-# LLM: 历史代码保持当前授权上限；仅预期pin的版本/修订要求合法存储身份，旧记录默认revision=0不作拒绝依据。
-# 函数用途: 校验版本后仅运行一次，不根据脚本输出重放。
+# 函数用途: 绑定本次核验的定义，只执行一次，原样返回运行器的副作用判定。
 def run_bound_script(
-    owner_home, script_id, inputs=None, *, runner=None, workspace_root=None, expected_script_pin=None,
+    owner_home, script_id, inputs=None, *, runner=None, workspace_root=None,
     timeout_seconds=None, network_access=None, options=None,
 ):
     from .script_runner import ScriptRunner, _EntrypointMissing, load_script
 
     started = time.monotonic()
-    bound = script_execution_record(owner_home, script_id, workspace_root)
-    if (expected_script_pin is not None and bound is not None
-            and (expected_script_pin.get('revision') or 'version' in expected_script_pin)
-            and (type(bound.get('revision')) is not int or bound['revision'] < 1)):
-        resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-        return _preflight_failure(script_id, {}, 'SCRIPT_REVISION_DRIFT', {'pin_resolution': resolution})
     run_opts = dict(options or {})
     for key, val in (('timeout_seconds', timeout_seconds), ('network_access', network_access)):
         if val is not None:
@@ -251,31 +145,16 @@ def run_bound_script(
         try:
             record = load_script(owner_home, script_id)[1]
         except _EntrypointMissing:
-            code = 'SCRIPT_REVISION_DRIFT' if expected_script_pin and expected_script_pin.get('code_sha256') else 'ENTRYPOINT_MISSING'
-            resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-            return _preflight_failure(script_id, {}, code, {'pin_resolution': resolution})
-        current = record
-        record, history, resolution, historical_network = _resolve_execution_pin(owner_home, script_id, record, expected_script_pin)
-        check = {'pin_resolution': resolution}
-        if record is None:
-            return _preflight_failure(script_id, current, 'SCRIPT_REVISION_DRIFT', check)
-        if historical_network is False:
-            run_opts['network_access'] = False
+            return _preflight_failure(script_id, {}, 'ENTRYPOINT_MISSING', {})
         deadline = _script_deadline(record, run_opts, started)
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return _preflight_failure(script_id, record, 'SCRIPT_TIMEOUT', check)
+                return _preflight_failure(script_id, record, 'SCRIPT_TIMEOUT', {})
             run_opts['timeout_seconds'] = remaining
         runner = runner or ScriptRunner(owner_home, workspace_root=workspace_root)
-        with bind_script_execution_record(owner_home, script_id, workspace_root, record, history_record=history):
-            result = runner.run_script(script_id, inputs, **run_opts)
-        if isinstance(result, dict):
-            return {**result, 'source_check': check}
-        if resolution.get('mode') == 'history' and result.error_code == 'SCRIPT_REVISION_DRIFT':
-            check = {'pin_resolution': {'mode': 'missing', 'reason': 'history_blob_missing'}}
-        result.source_check = check
-        return result
+        with bind_script_execution_record(owner_home, script_id, workspace_root, record):
+            return runner.run_script(script_id, inputs, **run_opts)
 
 
 def sdk_preload_bootstrap():

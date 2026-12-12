@@ -170,34 +170,11 @@ def _owned_descriptor(payload, owner_id):
     return AssetDescriptor.from_dict(data)
 
 
-# LLM: 工作流绑定按 step_id 合并，保留旧步骤；Skill 绑定走权威 store，不直接改 JSON。
-# 函数用途: 更新工作流步骤或给指定步骤附加 Skill。
-def _bind_workflow(store, payload):
-    from .assets.workflow_store import WorkflowStepSpec
-    if 'skill_id' in payload and 'steps' in payload:
-        raise ValueError('不能混合两种绑定形式')
-    if 'skill_id' in payload:
-        return store.attach_skill_to_step(payload['id'], payload['step_id'], payload['skill_id'])
-    workflow = store.get_workflow(payload['id'])
-    if workflow is None:
-        raise ValueError('工作流不存在')
-    steps = {step.step_id: step for step in workflow.steps}
-    for value in payload['steps']:
-        step = WorkflowStepSpec(**value)
-        steps[step.step_id] = step
-    return store.save_workflow(replace(workflow, steps=tuple(steps.values())))
-
-
 # LLM: 所有变更只委托权威存储；不执行保存的脚本，不维护第二套资产账本。
-# 函数用途: 保存资产、绑定工作流与监控。
 def mutate_assets(home, owner_id, action, payload):
     from .assets.script_store import ScriptStore
     from .assets.workflow_store import WorkflowDefinition, WorkflowStepSpec, WorkflowStore
     kind = payload['kind']
-    if kind == 'monitor' and action in ('assets.save', 'assets.bind'):
-        return _save_monitor(home, owner_id, action, payload)
-    if action == 'assets.bind' and kind == 'workflow':
-        return _bind_workflow(WorkflowStore(home), payload)
     if action != 'assets.save' or kind not in ('script', 'workflow'):
         raise ValueError('不支持该资产变更')
     descriptor = _owned_descriptor(payload, owner_id)
@@ -206,31 +183,6 @@ def mutate_assets(home, owner_id, action, payload):
         return ScriptStore(home).save_script(descriptor, payload['code'], **options)
     steps = tuple(WorkflowStepSpec(**step) for step in payload.get('steps', ()))
     return WorkflowStore(home).save_workflow(WorkflowDefinition(descriptor, steps, payload.get('body_markdown', '')))
-
-
-# LLM: bind取锁内恢复的绑定快照并携带CAS；投影及保存不持root，refs兼容旧dict，空列表解除绑定，不修改Scheduler。
-# 函数用途: 为监控动态绑定保留名称、计划与其他类型引用。
-def _save_monitor(home, owner_id, action, payload):
-    from .assets import safe_asset_id
-    from .assets.monitor_adapter import get_monitor_descriptor, save_monitor_binding
-    identifier = safe_asset_id(payload['id'])
-    values = {}
-    if action == 'assets.bind':
-        try:
-            old = get_monitor_descriptor(home, identifier, for_update=True)
-        except FileNotFoundError:
-            old = None
-        if old is not None:
-            values = {key: old[key] for key in ('name', 'summary', 'schedule_spec',
-                      'access_targets', 'credential_refs')}
-            refs = old.get('metadata', {}).get('asset_refs')
-            if not isinstance(refs, dict):
-                refs = old.get('refs') if isinstance(old.get('refs'), dict) else {}
-            values.update({kind + '_ids': refs.get(kind + 's', []) for kind in ('workflow', 'script', 'skill')})
-        # 在保留字段字典建好后携带快照CAS；后续显式请求仍可覆盖版本条件。
-        values['expected_revision'] = old['revision'] if old is not None else 0
-    values.update({key: value for key, value in payload.items() if key not in ('kind', 'id')})
-    return {**save_monitor_binding(home, identifier, **values), 'owner_id': owner_id}
 
 
 # LLM: 复用同一账本与nearest-rank算法；脚本分组只统计scripts/run，分页读全而不截断历史。

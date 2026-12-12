@@ -128,18 +128,6 @@ def monitor_snapshot(view: dict, job: dict) -> dict:
             'uses': view['uses'], 'checks': checks, 'delivery': delivery.get('mode', '')}
 
 
-# LLM: 发布版本号优先（revision_history 无锁只读），没有发布记录时用描述符 version。
-# 函数用途: 返回工作流、固定脚本当前展示用的版本号文本。
-def published_version(owner_home, kind: str, asset_id: str, fallback='') -> str:
-    from .revision_history import peek_latest_version
-
-    try:
-        latest = peek_latest_version(owner_home, kind, asset_id)
-    except (OSError, ValueError):
-        latest = None
-    return str(latest['version']) if latest else str(fallback or '')
-
-
 # LLM: 只读原存储；不存在、隐藏或非 owner 层返回 None。
 # 函数用途: 读取一个 owner 层工作流定义。
 def owner_workflow(owner_home, workflow_id: str):
@@ -159,7 +147,7 @@ def owner_workflow(owner_home, workflow_id: str):
 def workflow_view(owner_home, definition, block) -> dict:
     descriptor = definition.descriptor
     return {'id': descriptor.id, 'name': descriptor.name or descriptor.id,
-            'version': published_version(owner_home, 'workflow', descriptor.id, descriptor.version),
+            'version': str(descriptor.version or ''),
             'description': description_view(block)['text'], 'steps': [step.to_dict() for step in definition.steps],
             'edges': [dict(edge) for edge in definition.edges]}
 

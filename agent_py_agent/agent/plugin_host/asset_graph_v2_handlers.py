@@ -1,6 +1,6 @@
 # LLM: 资产可见范围与源码权限全部沿旧 Broker（plugin_host_broker_topics 的 asset_topology/query_assets/grant_asset_source），
 #   owner 只取宿主解析的有效 owner（含 as_user 与飞书作用域 owner），payload 不能改变身份；写动作走原幂等回执门 _once，
-#   保存走 S2 原工具保存路径（R2 描述作用域、工作流草稿、expected_revision CAS），监控经接口只读；候选动作惰性路由到 S5。
+#   保存走 S2 原工具保存路径（R2 描述作用域、expected_revision CAS），监控经接口只读；候选动作惰性路由到 S5。
 #   领域错误一律转成 HostAPIError（outcome=not_started，未写入）；未知异常交 dispatch 按写/读映射。
 # 模块用途: 实现资产图 v2 动作 assets.list/get/topology/flow/usage/save 与 assets.candidates.*。
 from __future__ import annotations
@@ -203,13 +203,7 @@ def _status(request, node) -> str:
     return 'enabled' if node.get('enabled', True) is not False else 'disabled'
 
 
-# LLM: 工作流、固定脚本优先发布历史的版本号（与 /workflow、/script 一致），监控是逻辑版本，skill 用描述符版本。
-# 函数用途: 返回一行的版本文本。
 def _version(request, node) -> str:
-    if node['kind'] in ('workflow', 'script') and node.get('scope_layer', 'owner') == 'owner':
-        from ..assets.asset_graph_reads import published_version
-
-        return published_version(request.home, node['kind'], node['id'], node.get('version'))
     return str(node.get('version') or '')
 
 
@@ -361,7 +355,7 @@ def _get(request) -> DomainResult:
     elif kind in ('workflow', 'script'):
         asset['version'] = _version(request, detail)
         if kind == 'workflow':
-            asset['draft'] = _has_draft(request, asset_id)
+            asset['draft'] = False
     if 'usage' in include:
         asset['usage'] = _usage(request, kind, asset_id, 7)
     if kind == 'skill':
@@ -418,17 +412,6 @@ def _schedule(schedule) -> dict:
     if not isinstance(schedule, dict):
         return {}
     return {key: schedule[key] for key in ('kind', 'every_seconds', 'expression', 'at', 'timezone') if key in schedule}
-
-
-# LLM: 只读草稿叶元信息；坏草稿按没有处理。
-# 函数用途: 判断工作流有没有未发布草稿。
-def _has_draft(request, workflow_id) -> bool:
-    from ..assets.revision_history import get_draft
-
-    try:
-        return get_draft(request.home, 'workflow', workflow_id) is not None
-    except (OSError, ValueError):
-        return False
 
 
 # LLM: 只有学习来的 skill 有生命周期（S3 汇总里的 lifecycle），其它为 None；读失败按 None。
@@ -512,7 +495,6 @@ class _FlowLoader:
         return self.skills
 
     def asset(self, kind, asset_id):
-        from ..assets.asset_graph_reads import published_version
         from ..assets.description_scope import read_description_block, skill_description_fields
 
         if kind == 'workflow':
@@ -528,8 +510,7 @@ class _FlowLoader:
             from ..assets.asset_description import description_view
 
             return {'kind': kind, 'id': asset_id, 'name': row.get('name') or asset_id,
-                    'version': published_version(self.request.home, 'script', asset_id, row.get('version')) if owner_layer
-                    else str(row.get('version') or ''), 'description': description_view(block)['text']}
+                    'version': str(row.get('version') or ''), 'description': description_view(block)['text']}
         if kind == 'skill':
             row = self._skill_rows().get(asset_id)
             if row is None:
@@ -627,7 +608,6 @@ def _save_error(error) -> HostAPIError:
 
 
 # LLM: 只改描述（不给 definition）走 S2 set_asset_description（by_kind=user）；给了 definition 时工作流/脚本走 S2 原工具保存
-#   路径：R2 描述作用域在原存储锁内判定、expected_revision 在原存储 CAS；draft 只对工作流有效且不发布。监控只读。
 # 函数用途: 保存工作流、固定脚本或 skill 描述（assets.save）。
 def _save(request) -> DomainResult:
     from ..assets.asset_description import DESCRIPTION_MAX_SIZE, AssetDescriptionError
@@ -642,12 +622,10 @@ def _save(request) -> DomainResult:
     definition = payload.get('definition')
     if definition is None and description is None:
         raise HostAPIError('INVALID_SCHEMA', 400, 'not_started', 'definition 和 description 至少要给一个。')
-    if payload['draft'] and kind != 'workflow':
-        raise _error('ASSET_DEFINITION_INVALID', '只有工作流可以存草稿。')
+    if payload['draft']:
+        raise _error('ASSET_DEFINITION_INVALID', '工作流草稿已停用，未保存。请改用固定脚本，定时运行可设置监控的 pre_script。')
     if definition is not None and kind == 'skill':
         raise _error('ASSET_DEFINITION_INVALID', 'skill 只能通过本接口修改描述。')
-    if payload['draft'] and definition is None:
-        raise _error('ASSET_DEFINITION_INVALID', '存草稿需要 definition。')
     try:
         if definition is None:
             from ..assets.asset_descriptions import set_asset_description
@@ -665,14 +643,9 @@ def _save(request) -> DomainResult:
         raise _save_error(error) from None
 
 
-# LLM: 草稿走工具 _save_lenient_draft（不写正式目录、调度读不到）。正式保存等于"存草稿再发布"而不留草稿：先用同一
-#   宽松规范（描述符缺的列表/对象键补空值、缺名用 ID、剥离宿主 metadata）得到平铺定义，再经 _from_flat 走严格 codec，
-#   最后在描述作用域内走工具 _save_definition（R2 与 expected_revision 都在原存储锁内判定）。
-# 函数用途: 保存工作流定义或草稿。
 def _save_workflow(request, payload, definition, description) -> DomainResult:
     from ..assets.asset_dependents import (
-        lenient_workflow_draft_payload,
-        save_lenient_workflow_draft,
+        normalize_workflow_payload,
         save_workflow_definition,
         workflow_definition_from_flat,
     )
@@ -680,13 +653,7 @@ def _save_workflow(request, payload, definition, description) -> DomainResult:
     from ..assets.description_scope import description_scope, read_description_block
 
     workflow_id = payload['id']
-    if payload['draft']:
-        result = save_lenient_workflow_draft(request.home, dict(definition), workflow_id, owner_id=request.owner_id)
-        return DomainResult(200, {'asset': {'kind': 'workflow', 'id': workflow_id}, 'revision': None,
-                                  'description_revision': description_view(
-                                      read_description_block(request.home, 'workflow', workflow_id))['revision'],
-                                  'draft': True, 'stripped_metadata_keys': list(result.get('stripped_metadata_keys', ()))})
-    flat, stripped = lenient_workflow_draft_payload(dict(definition), workflow_id, owner_id=request.owner_id)
+    flat, stripped = normalize_workflow_payload(dict(definition), workflow_id, owner_id=request.owner_id)
     with description_scope(request.home, 'workflow', workflow_id, description, by_kind='user', by_display=_PAGE_DISPLAY):
         saved = save_workflow_definition(
             request.home, workflow_definition_from_flat(flat).to_dict(), workflow_id,

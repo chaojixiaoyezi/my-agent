@@ -1,4 +1,4 @@
-"""审核材料来自原运行与内容寻址脚本；模型正文不是材料或授权。"""
+"""审核材料来自原运行，旧版本脚本正文不再可用。"""
 import json
 from dataclasses import replace
 
@@ -15,8 +15,11 @@ from agent_py_agent.tests.test_leaf_provenance_review import invoke, leaf  # noq
 def pending(case, *, business=None):
     home = case.agent.home_paths.owner_home_dir
     scripts = ScriptStore(home)
-    scripts.save_script(AssetDescriptor(id='release-review', kind='script', name='待审脚本'),
+    published = scripts.save_script(AssetDescriptor(id='release-review', kind='script', name='待审脚本'),
                         'import json\nprint(json.dumps({"value": 7}))')
+    # 有旧副本也不能将已退役版本当成可执行的审核材料。
+    from agent_py_agent.tests.legacy_asset_records import legacy_versions
+    legacy_versions(home, 'script', 'release-review', 1, code=published['code'].encode())
     store = WorkflowRunStore(home)
     gov = NativeWorkflowGovernance(None, store, owner_home=home, owner_id=case.owner, author_provider=lambda: 'parent-run')
     engine = WorkflowEngine(home, workspace_root=case.agent.root, run_authorizer=gov.require_effect,
@@ -35,7 +38,7 @@ def query(case, binding):
     return invoke(case, {'action': 'query_provenance', 'requirement_id': binding['requirement_id']})
 
 
-def test_real_leaf_query_reads_frozen_inputs_upstream_and_hash_checked_script(leaf):  # noqa: F811
+def test_real_leaf_query_reads_frozen_inputs_and_upstream_without_archived_code(leaf):  # noqa: F811
     store, run, binding = pending(leaf)
     # 当前可编辑脚本变化不能污染原待审候选材料。
     ScriptStore(leaf.agent.home_paths.owner_home_dir).save_script(
@@ -49,8 +52,8 @@ def test_real_leaf_query_reads_frozen_inputs_upstream_and_hash_checked_script(le
     assert material['step']['input_snapshot']['value'] == 7
     assert material['upstream_outputs'][0]['output_snapshot']['value'] == 7
     assert 'do-not-disclose' not in result.output
-    assert 'different-current' not in material['script']['code']
-    assert 'json.dumps' in material['script']['code'] and material['script']['coverage'] == 'complete'
+    assert 'different-current' not in result.output and 'code' not in material['script']
+    assert material['script']['coverage'] == 'unavailable' and material['coverage'] == 'partial'
     assert store.load_run(run.workflow_run_id).revision == run.revision
     assert leaf.repo.list_independent_reviews(leaf.owner, requirement_id=binding['requirement_id']) == []
 
@@ -93,7 +96,7 @@ def test_missing_code_blob_is_explicit_partial_never_current_fallback(leaf):  # 
     assert result.ok, result.output
     material = json.loads(result.output)['workflow_review_material']
     assert material['coverage'] == 'partial' and material['script']['coverage'] == 'unavailable'
-    assert material['script']['reason_code'] == 'FROZEN_SCRIPT_BLOB_MISSING'
+    assert material['script']['reason_code'] == 'SCRIPT_HISTORY_RETIRED'
     assert 'code' not in material['script']
 
 

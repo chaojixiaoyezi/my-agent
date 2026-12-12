@@ -15,19 +15,12 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.assets import revision_history as history
-from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
 from agent_py_agent.agent.assets.turn_extractor import (
     commit_extracted_assets,
     propose_assets_from_turns,
     save_evolution_draft,
 )
-from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
-from agent_py_agent.agent.capability.asset_evolution_routes import (
-    save_evolution_proposal,
-    write_evolution_json,
-)
 from agent_py_agent.agent.common.directory_lock import locked_private_directory
-from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home, home_paths
 from agent_py_agent.agent.user_space.owner_quota import owner_logical_usage_bytes
@@ -90,13 +83,16 @@ def drain(setup, *, cursor=None, items=128, now=None):
     pytest.fail('auxiliary lane did not complete: ' + repr(rows[-1]))
 
 
-# LLM: 请求通过真实freeze落盘；已处理标记由真实service生成，然后仅回填测试时间。
-# 函数用途: 生成有确定业务身份的过期或未处理请求。
+def write_evolution_json(home, parts, value):
+    path = home.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
 def evolution_request(setup, name, *, processed=True, age=15):
     home, now = setup
-    value = freeze_asset_mutations(home.owner_home_dir, {'asset_mutations': {'evidence_tags': ['query_failed']}}, run_id=name)
+    value = {'schema_version': 'asset_evolution_request.v1', 'run_id': name, 'evidence_tags': ['query_failed']}
     if processed:
-        assert AssetEvolutionService(home.owner_home_dir).process(name)['status'] == 'query_failed'
         value['result'] = {'status': 'query_failed', 'notices': [], 'routes': []}
     value['created_at'] = (now - timedelta(days=age)).isoformat()
     parts = ('data', 'asset_evolution', 'requests', name + '.json')
@@ -104,11 +100,11 @@ def evolution_request(setup, name, *, processed=True, age=15):
     return home.owner_home_dir.joinpath(*parts)
 
 
-# LLM: 草稿保存与blob发布均用原writer，测试不手建不存在的schema。
-# 函数用途: 生成可到期的history草稿。
+# 仿旧格式放置草稿，维护入口只应跳过它。
 def draft(setup, name, *, age=15):
     home, now = setup
-    value = history.save_draft(home.owner_home_dir, 'script', name, payload={'kind': 'script', 'id': name}, code=b'def main(inputs): return {}\n')
+    value = {'schema_version': 'asset_draft.v1', 'kind': 'script', 'asset_id': name, 'payload_blob': 'a' * 64,
+             'code_sha256': 'b' * 64, 'side_blobs': {}, 'base_version': None, 'fingerprint': 'c' * 64}
     value.update(created_at=(now - timedelta(days=age)).isoformat(), updated_at=(now - timedelta(days=age)).isoformat())
     parts = ('data', 'asset_evolution', 'drafts', 'script', name + '.json')
     write_evolution_json(home.owner_home_dir, parts, value)
@@ -126,11 +122,11 @@ def automatic(setup, *, family='a' * 64, age=15):
     return home.owner_home_dir / 'data' / 'asset_extractions' / (value['proposal_id'] + '.json')
 
 
-# LLM: 候选实际writer保存code_sha256 blob；TTL只退休JSON。
+# 已退役的候选只读保留，不进入提炼草稿的 TTL 清理。
 # 函数用途: 创建到期候选并回填测试时间。
 def candidate(setup, name='candidate', *, age=31):
     home, now = setup
-    value = save_evolution_proposal(home.owner_home_dir, name, 'def main(inputs):\n return {}\n')
+    value = {'schema_version': 'asset_evolution_candidate.v1', 'candidate_id': 'legacy'}
     value['created_at'] = (now - timedelta(days=age)).isoformat()
     parts = ('data', 'asset_evolution', 'candidates', 'script', name, value['candidate_id'] + '.json')
     write_evolution_json(home.owner_home_dir, parts, value)
@@ -259,17 +255,12 @@ def observe_member_locks(monkeypatch):
     from agent_py_agent.agent.assets import turn_extractor
 
     attempts, attempted = [], threading.Event()
-    json_lock, records_lock = history.locked_json_path, turn_extractor.locked_private_directory
-
-    def observed_json(path, *, blocking=True, birth_commit=None, category=None):
-        return _observed_lock(json_lock(path, blocking=blocking, birth_commit=birth_commit, category=category),
-            path.name, path.with_name(path.name + '.lock'), attempts, attempted)
+    records_lock = turn_extractor.locked_private_directory
 
     def observed_records(root, *, lock_name, relative_parts=(), wait_check=None):
         return _observed_lock(records_lock(root, lock_name=lock_name, relative_parts=relative_parts,
             wait_check=wait_check), lock_name, Path(root).joinpath(*relative_parts, lock_name), attempts, attempted)
 
-    monkeypatch.setattr(history, 'locked_json_path', observed_json)
     monkeypatch.setattr(turn_extractor, 'locked_private_directory', observed_records)
     return attempts, attempted
 
@@ -279,18 +270,13 @@ def observe_member_locks(monkeypatch):
 def test_real_writers_ttl_matrix_and_exact_usage(setup):
     home, _ = setup
     root = home.owner_home_dir
-    expired = [evolution_request(setup, 'processed'), draft(setup, 'old-draft', age=15), candidate(setup), automatic(setup)]
-    retained = [evolution_request(setup, 'pending', processed=False), draft(setup, 'new-draft', age=0),
+    expired = [automatic(setup)]
+    retained = [evolution_request(setup, 'processed'), draft(setup, 'old-draft', age=15), candidate(setup),
+        evolution_request(setup, 'pending', processed=False), draft(setup, 'new-draft', age=0),
         draft(setup, 'near-ttl-draft', age=13), automatic(setup, family='b' * 64, age=0),
         user_proposal(setup, 'user-draft'), user_proposal(setup, 'committed', committed=True)]
-    for number in range(1, 102):
-        history.record_version(
-            root,
-            'script',
-            'published',
-            payload={'kind': 'script', 'id': 'published'},
-            code=f'pass  # {number}\n'.encode(),
-        )
+    from agent_py_agent.tests.legacy_asset_records import legacy_versions
+    legacy_versions(root, 'script', 'published', 101)
     evolution = root / 'data' / 'asset_evolution'
     protected = {path: path.read_bytes() for folder in ('versions', 'blobs') for path in (evolution / folder).rglob('*') if path.is_file()}
     before = owner_logical_usage_bytes(root, exact=True)
@@ -302,46 +288,11 @@ def test_real_writers_ttl_matrix_and_exact_usage(setup):
         if all(not path.exists() for path in expired):
             break
     after = owner_logical_usage_bytes(root, exact=True)
-    assert sum(row['deleted_items'] for row in rows) == 4
+    assert sum(row['deleted_items'] for row in rows) == 1
     assert sum(row['freed_bytes'] for row in rows) == expected_freed == before - after
     assert all(not path.exists() for path in expired)
     assert all(path.exists() for path in retained)
     assert all(path.read_bytes() == value for path, value in protected.items())
-    assert AssetEvolutionService(root).process('processed')['status'] == 'absent'
-    published_rows = history.list_versions(root, 'script', 'published', limit=200)
-    assert len(published_rows) == 101
-    assert history.get_version(root, 'script', 'published', 1)['legacy'] is False
-    for published_row in published_rows:
-        record = history.get_version(root, 'script', 'published', published_row['version'])
-        assert history.blob_exists(root, record['code_sha256'])
-        assert history.blob_exists(root, record['payload_blob'])
-
-
-# LLM: 待发表槽不可因旧草稿到期被清掉，读取失败同样只能保留。
-# 函数用途: 验证publication_pending的草稿保护。
-def test_publication_pending_protects_draft(setup):
-    path = draft(setup, 'pending-publish')
-    history.retain_publication(setup[0].owner_home_dir, 'script', 'pending-publish', {'payload': {'id': 'pending-publish'}})
-    rows = drain(setup)
-    assert path.exists() and sum(row['skipped'].get('publication_pending', 0) for row in rows) == 1
-    assert sum(row['deleted_items'] for row in rows) == 0
-
-
-# LLM: 请求锁忙时不越过游标，处理中的原请求仍由原service独占。
-# 函数用途: 验证请求竞争及释放后的准确重试。
-def test_request_lock_busy_and_new_generation(setup):
-    path = evolution_request(setup, 'busy')
-    with held_lock(locked_json_path(path)):
-        result = history.maintain_asset_auxiliary_lane(request(setup))
-        assert result['skipped']['lock_busy'] == 1 and not result['complete']
-        assert result['cursor']['after'] == '' and path.exists()
-    value = json.loads(path.read_text())
-    value['created_at'] = setup[1].isoformat()
-    write_evolution_json(setup[0].owner_home_dir, ('data', 'asset_evolution', 'requests', 'busy.json'), value)
-    rows = drain(setup, cursor=result['cursor'])
-    assert path.exists() and sum(row['deleted_items'] for row in rows) == 0
-
-
 # LLM: 自动草稿与用户确认共用原.records.lock，竞争后保留精确提案续点；事件依次固定已持同一锁、本片已尝试该成员、锁已释放。
 # 函数用途: 在进程内或另一进程持锁下验证集合锁有界等待、只读一次与释放后重试。
 def _extraction_records_lock_busy(setup, monkeypatch, holder):
@@ -381,52 +332,8 @@ def test_extraction_records_lock_busy_out_of_process_holder(setup, monkeypatch):
     _extraction_records_lock_busy(setup, monkeypatch, 'process')
 
 
-# LLM: 同页两份到期请求，锁忙成员排前或排后、由本进程线程或另一进程持锁；游标只越过已决成员，释放后同一续点删除。
-# 函数用途: 覆盖两种合法成员顺序与进程内外持锁者，证明锁忙叶不被跳过、不被误删也不在锁外复读。
-@pytest.mark.parametrize('holder', ['thread', 'process'])
-@pytest.mark.parametrize('busy_first', [True, False])
-def test_lock_busy_member_keeps_cursor_in_either_member_order(setup, monkeypatch, busy_first, holder):
-    from agent_py_agent.agent.user_space.directory_paging import directory_page
-
-    members = {path.name: path for path in (evolution_request(setup, "member-one"),
-                                            evolution_request(setup, "member-two"))}
-    directory = next(iter(members.values())).parent
-    owner = setup[0].owner_home_dir
-    names, _, complete = directory_page(owner, directory.relative_to(owner).parts, {}, 128)
-    order = [name for name in names if name in members]
-    assert complete and len(order) == 2
-    busy, free = (members[order[0]], members[order[1]]) if busy_first else (members[order[1]], members[order[0]])
-    sizes = {busy.name: busy.stat().st_size, free.name: free.stat().st_size}
-    sidecar = busy.with_name(busy.name + '.lock')
-    attempts, attempted = observe_member_locks(monkeypatch)
-    lock = held_lock(locked_json_path(busy), sidecar) if holder == 'thread' else held_lock_in_process('json', busy)
-    with lock as held:
-        visited_count = len(list(directory.iterdir()))
-        row = validate_lane_receipt(history.maintain_asset_auxiliary_lane(request(setup)))
-        assert attempted.is_set() and [(item['name'], item['outcome']) for item in attempts] == [
-            (name, 'busy' if name == busy.name else 'acquired') for name in order]
-        busy_attempt = next(item for item in attempts if item['outcome'] == 'busy')
-        assert busy_attempt['inode'] == held.inode == sidecar.stat().st_ino and busy_attempt['remaining_ms'] > 0
-        assert row['skipped'] == {'lock_busy': 1} and row['deleted_items'] == 1 and not row['complete']
-        assert row['freed_bytes'] == sizes[free.name] and busy.exists() and not free.exists()
-        # 两份各扫描读一次，只有取得锁的成员在锁内复读。
-        assert row['items'] == visited_count and row['bytes'] == sizes[busy.name] + 2 * sizes[free.name]
-        assert row['cursor'].get('phase', 'requests') == 'requests'
-        assert row['cursor']['after'] == ('' if busy_first else free.name)
-    assert held.released.is_set()
-    assert sum(item['deleted_items'] for item in drain(setup, cursor=row['cursor'])) == 1 and not busy.exists()
-
-
-# LLM: 小预算覆盖同一候选子目录内多叶，不能因第一叶被保留而永远重读或跨过锁忙叶。
-# 函数用途: 验证分片重启、候选目录内续点及不重复释放。
 def test_small_budget_restart_progress(setup):
-    paths = [evolution_request(setup, 'request-' + str(index)) for index in range(3)]
-    paths += [draft(setup, 'draft-' + str(index)) for index in range(2)]
-    old = candidate(setup, 'multi')
-    value = json.loads(old.read_text())
-    second = {**value, 'candidate_id': 'second'}
-    write_evolution_json(setup[0].owner_home_dir, ('data', 'asset_evolution', 'candidates', 'script', 'multi', 'second.json'), second)
-    paths += [old, old.with_name('second.json'), automatic(setup)]
+    paths = [automatic(setup, family=str(i) * 64) for i in range(3)]
     rows = drain(setup, items=1)
     assert all(row['items'] <= 1 for row in rows)
     assert len(rows) > len(paths) and sum(row['deleted_items'] for row in rows) == len(paths)
@@ -456,16 +363,15 @@ def test_candidate_non_directory_does_not_starve_following_phases(setup):
     (path.parent.parent / 'aaa').write_text('not a directory')
     extraction = automatic(setup)
     rows = drain(setup, cursor={'phase': 'candidates', 'kind': 'script', 'after': ''})
-    assert sum(row['deleted_items'] for row in rows) == 2
-    assert not path.exists() and not extraction.exists()
-    assert sum(row['skipped'].get('unknown_schema', 0) for row in rows) >= 1
+    assert sum(row['deleted_items'] for row in rows) == 1
+    assert path.exists() and not extraction.exists()
 
 
 # LLM: 小于单个JSON的预算不能先整读再报超限；坏JSON的实际读取也不能被报告为零。
 # 函数用途: 覆盖辅助记录的实际字节预算和解析失败计量。
 @pytest.mark.parametrize('invalid', [False, True])
 def test_auxiliary_read_budget_and_invalid_json_accounting(setup, invalid):
-    path = evolution_request(setup, 'bounded')
+    path = automatic(setup)
     if invalid:
         path.write_bytes(b'{' * 31)
     dto = replace(request(setup), budget=StorageLaneBudget(128, 64, None))
@@ -485,7 +391,7 @@ def test_slow_pin_snapshot_still_retires_due_auxiliary_files(setup, monkeypatch,
     from agent_py_agent.agent.user_space import storage_lanes
     from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
-    paths = [candidate(setup, f'slow-{index}', age=31) for index in range(3)]
+    paths = [automatic(setup, family=str(i) * 64) for i in range(3)]
     expected_bytes = sum(path.stat().st_size for path in paths)
     blobs = setup[0].owner_home_dir / 'data/asset_evolution/blobs'
     preserved = {path: path.read_bytes() for path in blobs.rglob('*') if path.is_file()}
@@ -533,8 +439,6 @@ def test_slow_pin_snapshot_still_retires_due_auxiliary_files(setup, monkeypatch,
     assert delta == 0
 
 
-# LLM: 使用真实领域锁或固定父FD的unlink错误；合法空片必须续跑至观察点，全部原FD/关闭式恢复断言保留。
-# 函数用途: 在普通和扫描耗尽前两片的情况下验证锁忙/删除失败均释放FD并可恢复。
 @pytest.mark.parametrize('empty_slices', [0, 2])
 @pytest.mark.parametrize('condition', ['lock_busy', 'unlink_failure'])
 def test_auxiliary_failure_paths_close_descriptors(setup, monkeypatch, record_property, condition, empty_slices):
@@ -545,15 +449,15 @@ def test_auxiliary_failure_paths_close_descriptors(setup, monkeypatch, record_pr
     from agent_py_agent.agent.user_space import storage_lanes
     from agent_py_agent.agent.user_space.directory_paging import directory_page
 
-    path = evolution_request(setup, 'fd-check')
+    path = automatic(setup)
     original, failed = os.unlink, []
     clock, delayed = [0.0], []
-    auxiliary_window = history._auxiliary_window
+    original_directory = storage_lanes._real_directory
 
     # LLM: 只给预算时钟注入有限扫描延迟，真实目录、记录、锁、pin与unlink保持不变。
     # 函数用途: 制造合法零候选片，确保错误路径测试不依赖25毫秒内到达unlink。
     def directory_scan(*args, **kwargs):
-        result = auxiliary_window(*args, **kwargs)
+        result = original_directory(*args, **kwargs)
         if len(delayed) < empty_slices:
             delayed.append(True)
             clock[0] += storage_lanes.STORAGE_LANE_SLICE_MS / 1000 + 1
@@ -561,7 +465,7 @@ def test_auxiliary_failure_paths_close_descriptors(setup, monkeypatch, record_pr
 
     if empty_slices:
         monkeypatch.setattr(storage_lanes, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-        monkeypatch.setattr(history, '_auxiliary_window', directory_scan)
+        monkeypatch.setattr(storage_lanes, '_real_directory', directory_scan)
 
     # LLM: 能力检查保留，仅在实际目标父FD的unlink处报错，不吞其它文件操作。
     # 函数用途: 证明到达了真实删除观察点，而非把预算延期当删除失败。
@@ -575,9 +479,10 @@ def test_auxiliary_failure_paths_close_descriptors(setup, monkeypatch, record_pr
         monkeypatch.setattr(os, 'unlink', fail_unlink)
         # 能力不变，错误必须发生在实际unlink观察点而非平台能力检查阶段。
         monkeypatch.setattr(os, 'supports_dir_fd', os.supports_dir_fd | {fail_unlink})
-    sidecar = path.with_name(path.name + '.lock')
+    sidecar = path.parent / '.records.lock'
     attempts, attempted = observe_member_locks(monkeypatch)
-    lock = held_lock(locked_json_path(path), sidecar) if condition == 'lock_busy' else nullcontext()
+    lock = held_lock(locked_private_directory(setup[0].owner_home_dir, relative_parts=('data', 'asset_extractions'),
+                                             lock_name='.records.lock'), sidecar) if condition == 'lock_busy' else nullcontext()
     with lock as holder:
         gc.collect()
         before = _fd_count(root=setup[0].root)
@@ -604,7 +509,7 @@ def test_auxiliary_failure_paths_close_descriptors(setup, monkeypatch, record_pr
         assert len(rows) == empty_slices + 1
         if condition == 'lock_busy':
             assert row['skipped']['lock_busy'] == 1
-            assert attempted.is_set() and [(item['name'], item['outcome']) for item in attempts] == [(path.name, 'busy')]
+            assert attempted.is_set() and [(item['name'], item['outcome']) for item in attempts] == [('.records.lock', 'busy')]
             assert attempts[0]['inode'] == holder.inode == sidecar.stat().st_ino and attempts[0]['remaining_ms'] > 0
             assert attempts[0]['read_bytes'] == row['bytes'] == path.stat().st_size
             assert row['items'] >= 1
@@ -615,7 +520,7 @@ def test_auxiliary_failure_paths_close_descriptors(setup, monkeypatch, record_pr
             assert path.name in upcoming
         else:
             assert failed and row['errors']
-            assert [(item['name'], item['outcome']) for item in attempts] == [(path.name, 'acquired')]
+            assert [(item['name'], item['outcome']) for item in attempts] == [('.records.lock', 'acquired')]
     if condition == 'lock_busy':
         assert holder.released.is_set()
     monkeypatch.setattr(os, 'unlink', original)
@@ -642,7 +547,7 @@ def test_auxiliary_unlink_fsync_failure_counts_deleted_bytes(setup, monkeypatch)
     import os
     import stat
 
-    path = evolution_request(setup, 'fsync')
+    path = automatic(setup)
     expected = path.stat().st_size
     original = os.fsync
     # LLM: 仅拒绝目录同步，所有JSON仍来自真实writer。
@@ -694,23 +599,10 @@ def test_extraction_read_identity_cannot_delete_replacement(setup, monkeypatch):
     assert changed == [True] and freed == 0 and json.loads(path.read_text()) == replacement
 
 
-# LLM: 原目录已消失时，旧叶续点不能带到新目录；真实锁忙叶必须留在下一片窗口内。
-# 函数用途: 验证跨候选目录切换不会越过未决叶。
-def test_missing_candidate_directory_resets_leaf_cursor(setup):
-    path = candidate(setup, 'bbb')
-    with held_lock(locked_json_path(path)):
-        first = history.maintain_asset_auxiliary_lane(request(setup,
-            cursor={'phase': 'candidates', 'kind': 'script', 'after': 'aaa/z.json'}))
-        assert not first['complete'] and first['cursor']['after'] == 'bbb/'
-        assert first['skipped']['lock_busy'] == 1 and path.exists()
-    rows = drain(setup, cursor=first['cursor'])
-    assert not path.exists() and sum(row['deleted_items'] for row in rows) == 1
-
-
 # LLM: 扫描与提交复读都是真实FD读取，同一片累计不得超过总预算；不足时下一片只准备一个名字并重核。
 # 函数用途: 验证完整读取计量和小预算下的持续推进。
 def test_auxiliary_commit_rereads_share_budget_and_resume(setup):
-    paths = [evolution_request(setup, f'quota-{index}') for index in range(3)]
+    paths = [automatic(setup, family=str(i) * 64) for i in range(3)]
     sizes = [path.stat().st_size for path in paths]
     calls = []
     budget = sum(sizes)
@@ -767,7 +659,7 @@ def test_large_invalid_pending_is_protected_without_reading(setup):
     result = history.maintain_asset_auxiliary_lane(replace(request(setup,
         cursor={'phase': 'drafts', 'kind': 'script', 'after': ''}), budget=StorageLaneBudget(128, size * 2, None)))
     assert path.exists() and pending.stat().st_size == 4096
-    assert result['bytes'] == size and result['protected'] == 1 and result['deleted_items'] == 0
+    assert result['bytes'] == result['protected'] == result['deleted_items'] == 0
 
 
 # 函数用途: 模拟没有原生目录流/dir_fd 的宿主（如 Windows），替换两个谓词在所有已加载模块里的绑定。
@@ -795,6 +687,6 @@ def test_auxiliary_lane_completes_without_native_directory_streams(setup, monkey
     rows = drain(setup)
     assert [error for row in rows for error in row['errors']] == []
     assert rows[-1]['complete'] is True and rows[-1]['cycle_generation'] == 1
-    assert sum(row['skipped'].get('unknown_schema', 0) for row in rows) == len(files)
+    assert sum(row['items'] for row in rows) == 0
     assert sum(row['deleted_items'] for row in rows) == 0
     assert all(path.exists() for path in files)

@@ -55,10 +55,6 @@ def test_idle_baseline_protection_cold_archive_restore_and_user_remove(tmp_path)
     now = time.time()
     maintain_learning(ctx.store,mode='autonomous',cool_seconds=10,archive_seconds=20,now=now,protection_complete=True)
     assert ctx.store.load_registry().skills[NAME].maintenance['state']=='trial'
-    control_learning(ctx.store,NAME,operation='pin')
-    maintain_learning(ctx.store,mode='autonomous',cool_seconds=10,archive_seconds=20,now=now+30,protection_complete=True)
-    assert ctx.store.skill_path(NAME).exists()
-    control_learning(ctx.store,NAME,operation='unpin')
     maintain_learning(ctx.store,mode='autonomous',cool_seconds=10,archive_seconds=20,now=now+30,protected_ids=[f'owner:{NAME}'],protection_complete=True)
     assert ctx.store.skill_path(NAME).exists()
     maintain_learning(ctx.store,mode='autonomous',cool_seconds=10,archive_seconds=20,now=now+30,protection_complete=False)
@@ -92,9 +88,6 @@ def test_recommendation_limit_is_not_library_capacity(tmp_path):
     record = registry.skills[NAME]
     registry = replace(registry,skills={f'skill-{number}':replace(record,name=f'skill-{number}') for number in range(52)})
     assert len(recommended_learning(registry,50))==50 and len(registry.skills)==52
-    pinned = replace(registry.skills['skill-51'],maintenance={'pinned':True})
-    registry = replace(registry,skills={**registry.skills,'skill-51':pinned})
-    assert 'skill-51' in recommended_learning(registry,50)
 
 
 def test_real_library_can_save_more_than_recommendation_limit(tmp_path):

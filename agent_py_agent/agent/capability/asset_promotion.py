@@ -620,7 +620,7 @@ def _staging_sandbox_error(reason, next_action):
     })
 
 
-# LLM: 无损合并五个允许字段，依赖回放和沙箱样本验证都在CAS前；失败保留提案，不改既有版本。
+# 依赖回放失败时直接停止发布，保留原脚本。
 # 函数用途: 验证并发布脚本，返回准确提交的binding摘要或None。
 def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_gate=None):
     from ..assets.descriptor import AssetDescriptor
@@ -628,7 +628,6 @@ def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_ga
     from ..attempt.sandbox import SandboxUnavailableError
     from ..workflows import ScriptRunner
     from .asset_evolution_replay import merge_evolution_candidate, replay_evolution_candidate
-    from .asset_evolution_routes import save_evolution_proposal
 
     sstore = ScriptStore(home)
     existing = sstore.get_script(name)
@@ -644,8 +643,6 @@ def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_ga
     gate = replay_evolution_candidate if replay_gate is None else replay_gate
     replay = gate(home, name, code, desc_obj, options=options)
     if replay.get('verdict') != 'passed':
-        save_evolution_proposal(home, name, code, replay=replay, candidate=candidate,
-                                reason='ASSET_DEPENDENT_REPLAY_FAILED', commit=commit)
         return None
     network = _staging_network_args(home)
     with _stage_dir(home, network_egress=network['network_egress']) as staging:

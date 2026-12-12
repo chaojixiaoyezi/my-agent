@@ -260,9 +260,9 @@ def _release_interrupted_target(agent, claim) -> None:
         logging.getLogger(__name__).warning('terminal attempt release failed: %s', type(exc).__name__)
 
 
-# LLM: 历史定义只选内容，不签发当前授权；脚本由原数据源执行器加载当前记录、校验 pin 并绑定有效快照。
+# 调度核准本轮当前定义，脚本在实际启动前还要复核来源与内容摘要。
 # 函数用途: 通过原工具执行器运行固定资产，保留审批、取消、归档、当前权限上限和 attempt 结算。
-def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1, on_target_start=None):
+def _execute_target_tool(agent, params, target, *, on_target_start=None):
     from ..agent_core._tool_loop_service import _record_tool_call
     from ..agent_core.host_turn_scope import host_turn_scope
     from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
@@ -271,12 +271,9 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
     from ..common.cancellation import CancellationToken
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
     from ..tooling.runtime_contracts import ToolCall
-    from ..workflows.datasource_runtime import bind_asset_im_notifier, script_execution_pin
+    from ..workflows.datasource_runtime import bind_asset_im_notifier
     from .execution_policy import ExecutionTargetError, resolve_execution_target
-    from .pinned_targets import resolve_monitor_target
 
-    if monitor_id:
-        target = resolve_monitor_target(agent.home_paths.owner_home_dir, monitor_id, target)
     name = 'workflows' if target['kind'] == 'workflow' else 'scripts'
     cancellation = CancellationToken(_external_check=is_interrupted)
     with host_turn_scope(agent, params.root_user_prompt, params, reason='host_tool_work', tool_rounds=1) as turn:
@@ -289,10 +286,10 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
             if runtime is None:
                 raise ExecutionTargetError('定时执行目标工具当前不可用', error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE')
             target, definition = resolve_execution_target(agent, target, runtime=runtime)
+            tool = copy(runtime.handler)
             if target['kind'] == 'script':
-                target['expected_script_pin'] = script_execution_pin(target['asset_id'], definition)
-            tool = _bind_pinned_tool(runtime.handler, target, definition, scheduler_run_id=params.run_id,
-                                     claim_epoch=claim_epoch)
+                tool.scheduled_script = (target['asset_id'], definition.get('source_scope', 'owner'),
+                                         target['execution_definition_ref']['definition_sha256'])
             # 只有 scheduler 冻结的结果出口可通知，不能按当前会话另发一条。
             tool.im_notifier = None
             scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: 'suppressed'))
@@ -324,48 +321,6 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
                           and execution.result.error_code != 'TOOL_OPERATION_OUTCOME_UNKNOWN')
             turn.runtime_status = 'ok' if execution.result.ok or repairable else 'failed'
             return execution, outputs[-1] if outputs else ''
-
-
-# 函数用途: 把本轮工作流定义或脚本身份接到原工具执行入口。
-def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id='', claim_epoch=1):
-    from types import SimpleNamespace
-
-    from .monitor_attention import round_workflow_run_id
-    tool = copy(handler)
-    # 执行仍沿原工具运行范围；版本绑定不能把所有同类资产压到一个定义锁。
-    if target['kind'] == 'workflow':
-        tool.store = SimpleNamespace(owner_home=tool.owner_home,
-            get_workflow=lambda identifier: deepcopy(definition) if identifier == target['asset_id'] else None)
-        if scheduler_run_id:
-            # 本轮的工作流运行编号由调度编号派生：提醒与 /schedule settle 凭它找到原运行，崩溃后也不丢。
-            tool._pinned_workflow_run_id = round_workflow_run_id(scheduler_run_id, claim_epoch)
-    elif 'expected_script_pin' in target:
-        tool._dispatch = partial(_pinned_script_dispatch, tool, target)
-    return tool
-
-
-# LLM: 原ScriptTool已校验并授权；宿主固定pin只传给脚本执行入口，runner选项仍来自原宿主。
-# 函数用途: 在脚本工具的单次run中传递历史代码身份。
-def _pinned_script_dispatch(tool, target, params, *, context=None):
-    from ..tooling.scripts_tool import _plain
-    from ..user_space.task_credential_storage import CredentialInputError
-    from ..workflows.datasource_runtime import run_bound_script
-    from ..workflows.script_runner import ScriptRunner
-    if params.get('credential_ref') is not None:
-        raise CredentialInputError(
-            'CREDENTIAL_NOT_AUTHORIZED',
-            '定时任务直接运行脚本时不消费交互式凭据引用，未解密且未启动。',
-            stage='authorization',
-            effect_outcome='not_started',
-        )
-    if params.get('action') != 'run' or params.get('script_id') != target['asset_id']:
-        raise ValueError('scheduled script target mismatch')
-    runner = tool.runner
-    if runner is None and tool.runner_options_provider is not None:
-        runner = ScriptRunner(tool.owner_home, workspace_root=tool._workspace_root(), **tool.runner_options_provider())
-    return _plain(run_bound_script(tool.owner_home, target['asset_id'], params.get('inputs', {}),
-        runner=runner, workspace_root=tool._workspace_root(), expected_script_pin=target['expected_script_pin'],
-        timeout_seconds=params.get('timeout_seconds')))
 
 
 # 函数用途: 以宿主身份经正常 scripts 工具入口跑一次先跑脚本（始终用最新代码，凭据只用监控绑定的系统）。
@@ -677,8 +632,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         with register_interrupt_callback(early.set):
             future = service.monitor_pool.submit(agent.home_paths.owner_home_dir, claim.run['job_id'], claim.run_id,
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
-                    partial(_execute_target_tool, agent, params, claim.run['execution_target'], monitor_id=claim.run['job_id'],
-                            claim_epoch=claim.run.get('claim_epoch') or 1,
+                    partial(_execute_target_tool, agent, params, claim.run['execution_target'],
                             on_target_start=partial(service.repository.record_target_start, claim.run_id, claim.claim_id))),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
             result = future.result()
@@ -844,12 +798,11 @@ def tool_failure_detail(receipt) -> tuple[str, str]:
 def _round_workflow_facts(agent, run) -> dict:
     from ..workflows.run_store import WorkflowRunStore, round_attention_facts
     from .monitor_attention import round_workflow_run_id
-    from .pinned_targets import resolved_monitor_workflow_id
 
     target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
     if target.get('kind') != 'workflow':
         return {}
-    workflow_id = resolved_monitor_workflow_id(agent.home_paths.owner_home_dir, run.get('job_id'), target)
+    workflow_id = str(target.get('asset_id') or '')
     try:
         record = WorkflowRunStore(agent.home_paths.owner_home_dir).load_run(
             round_workflow_run_id(str(run['run_id']), run.get('claim_epoch')))
@@ -907,7 +860,6 @@ def _find_round_workflow_attempt(owner_home, run, *, include_current_epoch: bool
     from ..workflows.run_list_index import pending_names
     from ..workflows.run_store import WorkflowRunStore
     from .monitor_attention import round_workflow_run_id
-    from .pinned_targets import resolved_monitor_workflow_id
 
     target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
     started_at = float(run.get('started_at') or 0)
@@ -915,7 +867,7 @@ def _find_round_workflow_attempt(owner_home, run, *, include_current_epoch: bool
     if target.get('kind') != 'workflow' or started_at <= 0 or (not include_current_epoch and epoch_cap <= 1):
         return None
     root = Path(owner_home)
-    workflow_id = resolved_monitor_workflow_id(root, run.get('job_id'), target)
+    workflow_id = str(target.get('asset_id') or '')
     if not workflow_id:
         return None
     expected_ids = {workflow_id, str(target.get('asset_id') or '')} - {''}

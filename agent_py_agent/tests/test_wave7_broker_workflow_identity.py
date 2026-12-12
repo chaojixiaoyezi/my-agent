@@ -8,15 +8,14 @@ from dataclasses import replace
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import blob_get, latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
     WorkflowStepSpec,
-    WorkflowStore,
 )
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows import datasource_runtime as runtime
+from agent_py_agent.tests.legacy_asset_records import legacy_versions
 
 
 # LLM: 断言接口存在，缺实现不能被ImportError或skip冒充红绿验证。
@@ -34,13 +33,6 @@ def save_script(home, name='collect', code='print("{\\"value\\": 1}")', **option
         AssetDescriptor(name, 'script', '采集', summary='汇总'), code, **options)
 
 
-# LLM: 只删除测试Owner已存在的准确历史blob，并核对删除前后；不影响当前发布的脚本。
-# 函数用途: 构造历史确实不可用的漂移夹具，不让正常历史执行冒充硬门测试。
-def remove_history_code(home, sha):
-    """只移除临时Owner的准确历史blob，令漂移用例进入历史确实不可用的硬门。"""
-    assert blob_get(home, sha) is not None
-    (home / 'data' / 'asset_evolution' / 'blobs' / sha[:2] / sha).unlink()
-    assert blob_get(home, sha) is None
 
 
 # LLM: 公共展示固定字段不得回写正式描述符；普通工具无源不探测连接。
@@ -114,7 +106,6 @@ def test_workflow_resume_drift_gate_and_breakpoint(tmp_path):
     frozen = engine.store.load_workflow_snapshot(paused.workflow_run_id)['_frozen_scripts']['collect']
     assert frozen['script_id'] == 'collect' and frozen['code_sha256']
     save_script(tmp_path, code='print("{\\"value\\": 2}")')
-    remove_history_code(tmp_path, frozen['code_sha256'])
     blocked = engine.resume_workflow_run(paused.workflow_run_id)
     assert blocked.breakpoint['error_code'] == 'SCRIPT_REVISION_DRIFT'
     assert blocked.steps[2].error_code == 'SCRIPT_REVISION_DRIFT' and blocked.steps[2].needs_repair
@@ -142,13 +133,11 @@ def test_workflow_script_hard_stop_cannot_skip_or_auto_recover(tmp_path, policy)
     from agent_py_agent.agent.workflows.engine import WorkflowEngine
     from agent_py_agent.agent.workflows.script_runner import ScriptRunner
     save_script(tmp_path, name='broken')
-    frozen = latest_version(tmp_path, 'script', 'broken')
     calls = []
     # LLM: 前序分析后修改后续代码且准确历史不可用，漂移必须在runner前被拦截。
     # 函数用途: 为版本门构造确定性交错。
     def analyze(*_):
         save_script(tmp_path, name='broken', code='print("{}")')
-        remove_history_code(tmp_path, frozen['code_sha256'])
         return {'prefix': True}
     engine = WorkflowEngine(tmp_path, analysis_handler=analyze,
         escalation_handler=lambda *args: calls.append(args) or {'recovered': True, 'output_data': {'value': 1}})
@@ -248,12 +237,9 @@ def test_r2_repaired_current_step_repins_only_itself(tmp_path, change_tail):
         WorkflowStepSpec('tail', '尾步', 'deterministic_script', script_id='tail')))
     paused = engine.run_workflow(definition.to_dict())
     assert paused.status == 'paused_for_resume' and paused.steps[1].needs_repair
-    frozen = engine.store.load_workflow_snapshot(paused.workflow_run_id)['_frozen_scripts']
-    remove_history_code(tmp_path, frozen['repair']['code_sha256'])
     (tmp_path / 'scripts/broken/main.py').write_text('print("{}")')
     if change_tail:
         save_script(tmp_path, name='tail', code='print("{\\"value\\": 2}")')
-        remove_history_code(tmp_path, frozen['tail']['code_sha256'])
     result = WorkflowEngine(tmp_path)
     result.runner = ScriptRunner(tmp_path, use_sandbox=False)
     resumed = result.resume_workflow_run(paused.workflow_run_id)
@@ -565,8 +551,9 @@ def test_notification_callback_is_scoped_and_fail_open(tmp_path):
 def test_workflow_live_edit_stops_before_next_script(tmp_path, mutation):
     from agent_py_agent.agent.workflows.engine import WorkflowEngine
     from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path)
-    frozen = latest_version(tmp_path, 'script', 'collect')
+    row = save_script(tmp_path)
+    if mutation == 'edit_history_available':
+        legacy_versions(tmp_path, 'script', 'collect', 1, code=row['code'].encode(), ref=row['execution_definition_ref'])
     calls = []
     # LLM: 保留真实runner执行，只记录是否已经进入执行口。
     # 类用途: 观察版本硬门是否先于子进程准备。
@@ -581,8 +568,6 @@ def test_workflow_live_edit_stops_before_next_script(tmp_path, mutation):
     def edit(*_):
         if mutation in ('edit', 'edit_history_available'):
             save_script(tmp_path, code='print("{\\"value\\": 2}")')
-            if mutation == 'edit':
-                remove_history_code(tmp_path, frozen['code_sha256'])
         elif mutation == 'delete':
             ScriptStore(tmp_path).delete_script('collect')
         else:
@@ -594,12 +579,6 @@ def test_workflow_live_edit_stops_before_next_script(tmp_path, mutation):
         WorkflowStepSpec('before', '前序', 'llm_skill_analysis'),
         WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect', on_error='skip')))
     result = engine.run_workflow(definition.to_dict())
-    if mutation == 'edit_history_available':
-        assert result.status == 'succeeded' and result.final_output == {'value': 1}
-        assert calls == [True] and result.completed_steps == 2
-        assert engine.store.load_run(result.workflow_run_id).final_output == {'value': 1}
-        assert '\\"value\\": 2' in ScriptStore(tmp_path).get_script('collect')['code']
-        return
     assert result.status == 'failed' and result.breakpoint['error_code'] == 'SCRIPT_REVISION_DRIFT'
     assert calls == [] and result.completed_steps == 1
 

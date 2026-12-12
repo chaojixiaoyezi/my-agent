@@ -8,8 +8,6 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.monitor_adapter import save_monitor_binding
-from agent_py_agent.agent.assets.revision_history import get_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
@@ -27,6 +25,7 @@ from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor, legacy_versions
 from agent_py_agent.tests.test_monitor_direct_model_scope import (
     FEISHU_USER,
     _owner_agent,
@@ -121,9 +120,10 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     job = create_monitor(owner_agent, kind=kind, identifier=identifier, location=location)
     frozen = (job['rules'][0] if location == 'rule' else job)['execution_target']['execution_definition_ref']
     assert frozen == execution_definition_ref(kind, identifier, old)
-    assert get_version(home, kind, identifier, 1)['execution_definition_ref'] == frozen['definition_sha256']
+    historical = legacy_versions(home, kind, identifier, 1, code=old['code'].encode(), ref=frozen['definition_sha256'])
+    assert historical['execution_definition_ref'] == frozen['definition_sha256']
     if location == 'binding':
-        save_monitor_binding(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
+        legacy_monitor(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
                              pinned_version=1, upgrade_policy='follow_compatible')
     if kind == 'script':
         current = save_script(owner_agent, identifier, 'new', expected_revision=old['revision'])
@@ -148,7 +148,8 @@ def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, 
     home = owner_agent.home_paths.owner_home_dir
     identifier = 'x' * 128 if change == 'deleted' else f'target_{kind}'
     script_id = identifier if kind == 'script' else 'target_script'
-    save_script(owner_agent, script_id, 'old')
+    old = save_script(owner_agent, script_id, 'old')
+    legacy_versions(home, kind, identifier, 1, code=old['code'].encode())
     if kind == 'workflow':
         store = WorkflowStore(home)
         save_workflow(owner_agent, identifier, script_step(script_id))
@@ -159,7 +160,7 @@ def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, 
         store.set_enabled(identifier, False)
     else:
         getattr(store, 'delete_' + kind)(identifier)
-    assert get_version(home, kind, identifier, 1)
+    assert (home / 'data/asset_evolution/versions' / kind / identifier / 'v1.json').is_file()
     scheduler = scheduler_for(owner_agent)
     owner_agent.delivery_service.status = 'sent'
     row = _run_once(owner_agent, scheduler)

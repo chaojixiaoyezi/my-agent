@@ -64,8 +64,8 @@ from .datasource_runtime import (
     bind_script_workspace,
     emit_asset_im_notification,
     run_bound_script,
+    script_execution_identity,
 )
-from .datasource_runtime import script_execution_pin as _script_pin
 from .models import (
     AnalysisContext,
     StepDebugResult,
@@ -77,7 +77,6 @@ from .models import (
     skill_sequence,
 )
 from .models import redact_bearer_values as redact_sensitive_value
-from .pinned_definitions import PinnedDefinitionError, historical_pin_available, resolve_definition
 from .run_artifacts import bind_run_out_target
 from .run_store import (
     WorkflowExecutionError,
@@ -309,27 +308,18 @@ class _WorkflowRunLifecycle:
     # 函数用途: 新建运行账本并顺序执行步骤。
     def run_workflow(self, workflow, inputs=None, trigger_kind='manual', owner_id='', *,
                      business_context=None, scope_snapshot=None, workflow_run_id=None, operation_intent=None,
-                     concurrency_policy='allow', queue_limit=8, definition_version: int | None = None,
+                     concurrency_policy='allow', queue_limit=8,
                      business_context_origin=None, queue_authority=None, queue_attestor=None):
         if concurrency_policy == 'allow':
             concurrency_policy = getattr(self, 'default_concurrency_policy', 'allow')
         if concurrency_policy not in ('allow', 'skip_if_running', 'queue'):
             return {'status': 'skipped', 'error_code': 'INVALID_CONCURRENCY_POLICY'}
-        version_pins = None
-        if definition_version is None:
-            definition, descriptor = _definition(self.owner_home, workflow, self.workspace_root)
-            # 只整理新建运行的快照。续跑继续读取原快照中的子流程选择。
-            for spec in definition['steps']:
-                if spec['mode'] == 'subworkflow':
-                    for key in ('definition_version', 'pinned_definition_ref', 'pinned_revision'):
-                        spec.get('config', {}).pop(key, None)
-        else:
-            workflow_id = workflow if isinstance(workflow, str) else WorkflowDefinition.from_any(workflow).descriptor.id
-            try:
-                definition, version_pins = resolve_definition(self.owner_home, workflow_id, definition_version)
-            except PinnedDefinitionError as exc:
-                return {'status': 'failed', 'error_code': exc.error_code, 'effect_outcome': 'not_started'}
-            descriptor = definition['descriptor']
+        definition, descriptor = _definition(self.owner_home, workflow, self.workspace_root)
+        # 新建运行不再传播旧子流程版本选择器。
+        for spec in definition['steps']:
+            if spec['mode'] == 'subworkflow':
+                for key in ('definition_version', 'pinned_definition_ref', 'pinned_revision'):
+                    spec.get('config', {}).pop(key, None)
         self._require_workflow_enabled(definition)
         validate_definition_eligibility(definition)
         if self.owner_id and owner_id and owner_id != self.owner_id:
@@ -360,7 +350,6 @@ class _WorkflowRunLifecycle:
                     or record.business_context.get('task_id') != record.workflow_run_id):
                 raise ValueError('WORKFLOW_CONTEXT_ORIGIN_INVALID')
             definition['_business_context_origin'] = business_context_origin
-        record.definition_version = definition_version
         if trigger_kind == 'subworkflow':
             from .subworkflow_steps import _ACTIVE_SUBWORKFLOW_DEPTH, _ACTIVE_SUBWORKFLOW_RUN_CHAIN
             run_chain = _ACTIVE_SUBWORKFLOW_RUN_CHAIN.get()
@@ -369,7 +358,7 @@ class _WorkflowRunLifecycle:
             ctx_depth = _ACTIVE_SUBWORKFLOW_DEPTH.get()
             if ctx_depth > 0:
                 record.subworkflow_depth = ctx_depth
-        definition['_frozen_scripts'] = self._script_pins(definition['steps']) if version_pins is None else version_pins
+        definition['_frozen_scripts'] = self._script_pins(definition['steps'])
         record = replace_run_record(record, dict(workflow_name=descriptor['name'], total_steps=len(definition['steps'])))
         execution_receipt(record, phase='preflight', effect_outcome='not_started',
                           definition_ref=workflow_definition_ref(definition, kind='workflow'))
@@ -1456,7 +1445,7 @@ class _WorkflowRunLifecycle:
                 continue
             try:
                 row = self._script_metadata(spec['script_id'])
-                pins[spec['step_id']] = _script_pin(spec['script_id'], row)
+                pins[spec['step_id']] = script_execution_identity(spec['script_id'], row)
             except (OSError, ValueError, KeyError):
                 pins[spec['step_id']] = {'script_id': spec['script_id'], 'revision': None, 'code_sha256': '', 'source_scope': 'missing'}
         return pins
@@ -1492,15 +1481,13 @@ class _WorkflowRunLifecycle:
         )
         current = self._script_pins(steps_scope)
         frozen = definition.get('_frozen_scripts', {})
-        historical = {key for key, value in current.items() if not _same_pin(frozen.get(key), value)
-                      and historical_pin_available(self.owner_home, frozen.get(key))}
         target = record.steps[start] if start < len(record.steps) else None
         repaired = set()
         if target and target.needs_repair and target.error_code != 'SCRIPT_REVISION_DRIFT' and target.step_id in current:
             previous, replacement = frozen.get(target.step_id), current[target.step_id]
-            repaired = {key for key, value in current.items() if key not in historical and (key == target.step_id
+            repaired = {key for key, value in current.items() if (key == target.step_id
                         or previous and _same_pin(frozen.get(key), previous) and _same_pin(value, replacement))}
-        changed = next((key for key, value in current.items() if key not in repaired and key not in historical
+        changed = next((key for key, value in current.items() if key not in repaired
                         and not _same_pin(frozen.get(key), value)), None)
         if changed is None or allow:
             approved = {key: value for key, value in current.items() if (allow or key in repaired) and not _same_pin(frozen.get(key), value)}
@@ -2540,7 +2527,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if descriptor.get('enabled', True) is False:
                 raise AssetDisabledError('skill', reference)
 
-    # LLM: 漂移门不变；冻结pin保留历史版本与策略来源，当前快照只作权限上限/一致性绑定；debug不写正式账。
+    # 本轮保存的摘要只用于拦截执行内容漂移，不授予重放旧代码的权限。
     # 函数用途: 沿原脚本链执行并保留成功/失败日志及调试合同，内存调试不写资产或运行账。
     def _script_step(self, record, spec, run, definition, *, record_summary=True):
         options = {}
@@ -2553,18 +2540,17 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if frozen is None:
                 raise
             metadata = None
-        current = _script_pin(record.script_id, metadata) if metadata is not None else None
+        current = script_execution_identity(record.script_id, metadata) if metadata is not None else None
         drift = frozen is not None and (current is None or not _same_pin(frozen, current))
-        if drift and not historical_pin_available(self.owner_home, frozen):
+        if drift:
             result = _preflight_failure(record.script_id, metadata or {}, 'SCRIPT_REVISION_DRIFT', {})
         else:
-            # 执行内容相同也不能用当前CAS替换历史来源；编号/旧无编号pin均交原resolver裁决。
             with bind_run_out_target(self.owner_home, run.workflow_run_id, record.step_id,
                     record.escalation_result.get('attempt_id', ''), enabled=not run.ephemeral_debug), \
                     bind_script_execution_record(self.owner_home, record.script_id, self.workspace_root, metadata):
                 result = run_bound_script(self.owner_home, record.script_id, record.input_snapshot,
                     runner=self.runner, workspace_root=self.workspace_root, timeout_seconds=spec.get('timeout_seconds'),
-                    expected_script_pin=frozen if frozen is not None else current, **options)
+                    **options)
         # 只消费runner的启动事实；退出码/超时仅说明进程终止，不能证明外部写入没有发生。
         outcome = getattr(result, 'effect_outcome', '')
         phase = getattr(result, 'phase', '')

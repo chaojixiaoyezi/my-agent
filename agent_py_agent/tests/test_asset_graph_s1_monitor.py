@@ -33,6 +33,7 @@ from agent_py_agent.agent.scheduler.repository import (
     SchedulerRepository,
 )
 from agent_py_agent.agent.scheduler.tool import ScheduleTool, build_schedule_tool_model_spec
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 from agent_py_agent.tests.test_scheduler_tool import _Snapshot
 
 _EVERY = {"schedule_kind": "every", "every_seconds": 1800}
@@ -313,7 +314,7 @@ def test_monitor_adapter_projects_description_logic_version_and_uses(tmp_path):
         monitor_state.read_description_block = original
     assert calls == [] and badge["summary"] == raw.get("prompt", "")
     # 绑定型监控（data/monitors）没有调度 job 时，沿用绑定 metadata 里的描述块。
-    bound = monitor_adapter.save_monitor_binding(home, "bound_only", name="业务监控")
+    bound = legacy_monitor(home, "bound_only", name="业务监控")
     assert bound["summary"] == ""
     path = home / "data" / "monitors" / "bound_only.json"
     payload = json.loads(path.read_text(encoding="utf-8"))

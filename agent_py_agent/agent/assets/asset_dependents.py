@@ -12,7 +12,6 @@ from .asset_metadata import (
 from .descriptor import AssetDescriptor
 from .monitor_adapter import list_monitor_descriptors, list_monitor_refs
 from .pitfalls import read_known_pitfalls
-from .revision_history import get_draft, latest_version, list_versions
 from .script_store import ScriptStore
 from .skill_adapter import list_owner_skill_descriptors
 from .topology import build_asset_topology
@@ -80,14 +79,11 @@ def require_revision(owner_home, kind, asset_id, current_revision, expected_revi
             'dependents': [{key: row[key] for key in ('kind', 'id')} for row in used]})
 
 
-# LLM: 版本只加载五条元信息，count取无删号发布序列的最新编号；不加载全量blob。
 # 函数用途: 生成两个get共用的L1字段。
 def asset_projection(owner_home, kind, asset_id, metadata, *, workspace_root=None, skill_snapshot=None):
-    latest = latest_version(owner_home, kind, asset_id)
     return {'used_by': dependents(owner_home, kind, asset_id, workspace_root=workspace_root, skill_snapshot=skill_snapshot),
             'known_pitfalls': read_known_pitfalls(owner_home, kind, asset_id, limit=5),
-            'versions': {'latest': latest['version'] if latest else 0, 'count': latest['version'] if latest else 0,
-                         'recent': list_versions(owner_home, kind, asset_id, limit=5)},
+            'versions': {'latest': 0, 'count': 0, 'recent': []},
             'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
             'member_of': normalize_member_of(metadata.get('member_of')), 'source_system': metadata.get('source_system', '')}
 
@@ -121,8 +117,6 @@ def bound_monitors(owner_home, workflow_id):
     return result
 
 
-# LLM: 只读W1草稿元信息和当前方法清单，历史正文不注入稳定提示。
-# 函数用途: 给workflow get补充绑定方法、草稿和监控投影。
 def workflow_projection(owner_home, definition, *, workspace_root=None, skill_snapshot=None):
     asset_id = definition.descriptor.id
     result = asset_projection(owner_home, 'workflow', asset_id, definition.descriptor.metadata,
@@ -131,10 +125,7 @@ def workflow_projection(owner_home, definition, *, workspace_root=None, skill_sn
     refs = definition.descriptor.refs.to_dict()
     result['bound_methods'] = [{key: row[key] for key in ('kind', 'id', 'name', 'summary')}
         for row in rows if row['kind'] in ('script', 'skill', 'workflow') and row['id'] in refs.get(row['kind'] + 's', [])]
-    draft = get_draft(owner_home, 'workflow', asset_id)
-    result['draft'] = {'exists': draft is not None}
-    if draft is not None:
-        result['draft'].update({key: draft.get(key) for key in ('updated_at', 'base_version')})
+    result['draft'] = {'exists': False}
     result['monitors'] = bound_monitors(owner_home, asset_id)
     return result
 
@@ -280,8 +271,8 @@ def workflow_definition_from_flat(payload: dict):
     })
 
 
-def lenient_workflow_draft_payload(value: dict, workflow_id: str, *, owner_id: str = '') -> tuple[dict, list[str]]:
-    """规范草稿定义为可存的平铺 payload，并返回被剥离的宿主 metadata 键。"""
+def normalize_workflow_payload(value: dict, workflow_id: str, *, owner_id: str = '') -> tuple[dict, list[str]]:
+    """规范工作流定义为可存的平铺 payload，并返回被剥离的宿主 metadata 键。"""
     from .descriptor import clean_json
     from .workflow_store import WORKFLOW_STEP_MODES
 
@@ -289,7 +280,7 @@ def lenient_workflow_draft_payload(value: dict, workflow_id: str, *, owner_id: s
         return ValueError(f'ASSET_DEFINITION_INVALID: {path}: {reason}')
 
     if not isinstance(value, dict) or not isinstance(value.get('descriptor', {}), dict):
-        raise invalid('definition', '草稿定义和描述符必须是对象')
+        raise invalid('definition', '工作流定义和描述符必须是对象')
     descriptor = dict(value.get('descriptor', {}))
     for key, target in (('id', workflow_id), ('kind', 'workflow')):
         if descriptor.get(key, target) != target:
@@ -312,7 +303,7 @@ def lenient_workflow_draft_payload(value: dict, workflow_id: str, *, owner_id: s
             raise invalid(f'definition.steps[{index}]', '步骤必须是对象')
         for key in ('step_id', 'name', 'mode'):
             if not isinstance(step.get(key), str) or not step[key].strip():
-                raise invalid(f'definition.steps[{index}].{key}', '草稿步骤至少要有 step_id、name、mode')
+                raise invalid(f'definition.steps[{index}].{key}', '工作流步骤至少要有 step_id、name、mode')
         if step['mode'] not in WORKFLOW_STEP_MODES:
             raise invalid(f'definition.steps[{index}].mode', '未知步骤 mode')
     extra = {
@@ -326,24 +317,6 @@ def lenient_workflow_draft_payload(value: dict, workflow_id: str, *, owner_id: s
     except (ValueError, TypeError, KeyError) as exc:
         raise invalid(getattr(exc, 'field', 'definition'), str(exc)[:300]) from None
     return payload, stripped
-
-
-def save_lenient_workflow_draft(owner_home, value: dict, workflow_id: str, *, owner_id: str = '') -> dict:
-    """保存工作流草稿（不写入正式工作流目录）。"""
-    from pathlib import Path
-
-    from .revision_history import latest_version, save_draft
-
-    home = Path(owner_home)
-    payload, stripped = lenient_workflow_draft_payload(value, workflow_id, owner_id=owner_id)
-    latest = latest_version(home, 'workflow', workflow_id)
-    draft = save_draft(
-        home, 'workflow', workflow_id,
-        payload=payload,
-        side_files={'WORKFLOW.md': payload.get('body_markdown') or None},
-        base_version=latest['version'] if latest else None,
-    )
-    return {'draft': draft, 'published': False, 'stripped_metadata_keys': stripped}
 
 
 def save_workflow_definition(

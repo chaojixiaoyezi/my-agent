@@ -34,7 +34,6 @@ from agent_py_agent.agent.capability.skill_learning import (
 )
 from agent_py_agent.agent.capability.skill_learning_maintenance import (
     LearningObservationSource,
-    control_learning,
     maintain_learning,
     observe_learning,
 )
@@ -204,10 +203,9 @@ def test_275_to_50_convergence_preserves_exempt_layers_and_displaces_coldest_una
 
     now = time.time() + 60.0
     known_used = names[:5]
-    pinned, user_modified, active_ref = names[5], names[6], names[7]
+    user_modified, active_ref = names[6], names[7]
     for name in known_used:
         _patch_maint(store, name, ever_used=True, last_used_at=now - 3600.0, independent_uses=3)
-    control_learning(store, pinned, operation="pin")
     edited = store.skill_path(user_modified)
     edited.write_text(edited.read_text(encoding="utf-8") + "\n用户自己补充的一段说明。\n", encoding="utf-8")
     edited_bytes = edited.read_bytes()
@@ -228,13 +226,13 @@ def test_275_to_50_convergence_preserves_exempt_layers_and_displaces_coldest_una
     assert all(len(report["changed"]) <= BATCH_ENTRIES for report in reports)
     live = _machine_live(store)
     assert len(live) == MAX_SKILLS
-    assert set(known_used) | {pinned, active_ref} <= live
+    assert set(known_used) | {active_ref} <= live
 
     registry = store.load_registry()
     archived = {name for name, rec in registry.skills.items() if rec.maintenance.get("state") == "archived"}
-    # 从未使用池按 baseline 由旧到新换出：保留最新的 43 条，换出 sk-008..sk-231。
-    assert archived == set(names[8:232])
-    assert live == set(known_used) | {pinned, active_ref} | set(names[232:])
+    # 最老的未使用条目可换出，活跃引用与手改内容仍受保护。
+    assert archived == {names[5], *names[8:231]}
+    assert live == set(known_used) | {active_ref} | set(names[231:])
     for name in sorted(archived)[:3] + sorted(archived)[-3:]:
         rec = registry.skills[name]
         assert rec.maintenance["archived_at"] == now  # 容量换出获得完整的归档宽限起点

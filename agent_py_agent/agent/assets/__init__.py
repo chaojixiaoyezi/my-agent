@@ -8,7 +8,6 @@ import math
 import os
 import re
 import stat
-import sys
 import threading
 import time
 from collections import OrderedDict
@@ -775,9 +774,6 @@ class _AssetStore:
         journal = json.dumps({"schema_version": "asset_transaction.v1", "previous": previous}, ensure_ascii=False)
         if len(journal.encode("utf-8")) > MAX_ASSET_BYTES * 16:
             raise ValueError("资产事务恢复记录过大")
-        from .version_hook import prepare_commit, protect_preimage
-        protect_preimage(self, before)
-        prepare_commit(self, payload, previous, updates)
         self._put(asset_id, TRANSACTION_FILE, journal)
         try:
             for name, content in updates.items():
@@ -788,27 +784,6 @@ class _AssetStore:
             raise
         if any(content != previous[name] for name, content in updates.items()):
             note_asset_root_changed(self.owner_home, self.collection, asset_id)
-        result = self._history_notify('save', payload=payload, previous=previous, updates=updates)
-        from .version_hook import acknowledge_callback
-        acknowledge_callback(self, result)
-
-    # LLM: 事务完成后才通知，导入与回调异常不进入undo，也不伪装canonical保存失败。
-    # 函数用途: 非致命通知历史旁账并向已有工具上下文回报失败。
-    def _history_notify(self, action, *, asset_id=None, payload=None, previous=None, updates=None):
-        try:
-            from .version_hook import record_committed, record_deleted
-            if action == 'delete':
-                return record_deleted(self, asset_id)
-            return record_committed(self, payload, previous, updates)
-        except Exception as exc:
-            module = sys.modules.get(f'{__package__}.version_hook')
-            variable = getattr(module, '_VERSION_OPERATION', None)
-            state = variable.get() if variable is not None else None
-            receipt = {'recorded': False, 'error_code': getattr(exc, 'code', 'TOOL_EXECUTION_FAILED')}
-            if state is not None:
-                state['recording'] = receipt
-            logging.getLogger(__name__).warning('asset history callback failed: %s', type(exc).__name__)
-            return receipt
 
     # LLM: 只读固定undo叶，先校验全部恢复名和值再写；恢复再失败保留undo，下次读取仍拒绝混合版本。
     # 函数用途: 锁内恢复进程中断的保存，全部旧叶恢复后才删除事务记录。
@@ -863,8 +838,6 @@ class _AssetStore:
         except FileNotFoundError:
             return False
         previous = {name: self._text(asset_id, name) for name in names}
-        from .version_hook import protect_preimage
-        protect_preimage(self, self._read(asset_id))
         try:
             for name in names:
                 self._put(asset_id, name, None)
@@ -881,7 +854,6 @@ class _AssetStore:
                 self._put(asset_id, name, content)
             raise
         note_asset_root_changed(self.owner_home, self.collection, asset_id)
-        self._history_notify('delete', asset_id=asset_id)
         return True
 
 

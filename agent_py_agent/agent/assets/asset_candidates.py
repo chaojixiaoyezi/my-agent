@@ -1,5 +1,5 @@
 # LLM: 候选只来自 S3 的结构化指纹统计（路径 + 内容 sha），绝不调用模型、不改监控提示词与运行路径；自动登记只写资产库、
-#   监控 uses 与描述（R2），不改变任何运行行为，切换监控到工作流留给 S6 影子运行。候选与修复任务放在本 owner 既有
+#   监控 uses 与描述（R2），不改变任何运行行为。候选与修复任务放在本 owner 既有
 #   data/asset_run_summary.sqlite3 的新表里，经 usage_connection 沿 RunSummaryIndex 短连接与原锁写入，不新建库文件、
 #   不新增锁；旧版本只认 summary_runs/summary_assets，忽略这些表（回滚安全）。慢操作（读文件、写资产库、写调度库）都在
 #   候选库连接之外做，状态变更用 "WHERE status=原值" 的 CAS，多入口并发时只有一个生效。
@@ -46,7 +46,6 @@ CREATE INDEX IF NOT EXISTS asset_repairs_status_time ON asset_repairs(status, cr
 _STATUSES = frozenset({'pending', 'auto_promoted', 'promoted', 'rejected'})
 _KINDS = frozenset({'script', 'skill', 'workflow'})
 _PROMOTED = frozenset({'auto_promoted', 'promoted'})
-_REWIRE_STATUSES = frozenset({'shadowing', 'diverged', 'switched', 'stopped', 'rolled_back'})
 _SCRIPT_INTERPRETERS = {'.py': ('python3', 'main.py'), '.sh': ('bash', 'main.sh'), '.bash': ('bash', 'main.sh')}
 _DOC_SUFFIXES = ('.md', '.txt')
 _SECRET_PATH = re.compile(r"(?i)(secret|credential|password|passwd|token|\.env\b|private[_-]?key|id_rsa|\.pem\b)")
@@ -203,13 +202,11 @@ def _monitors(owner_home) -> list[dict]:
 
 
 # LLM: 结果按 S3 合同（按轮次数降序）截断；只要内容 sha 可读的脚本与 .md/.txt 文档读取，模板与 heredoc 永不成为候选。
-#   已匹配登记脚本（asset_id 非空）的指纹不再成为脚本候选，但仍参与工作流序列（步骤可直接引用该脚本）。
-# 函数用途: 找出一个监控在窗口内达到门槛的脚本、skill 与工作流候选。
-def _detect_monitor(owner_home, job_id, *, window_days, min_rounds, now, max_rounds, max_sequences,
-                    fixed=None) -> list[tuple]:
+# 已登记脚本不生成候选，调用事实仍参与监控统计。
+def _detect_monitor(owner_home, job_id, *, window_days, min_rounds, now, fixed=None) -> list[tuple]:
     from .asset_usage import fingerprint_rounds
 
-    found, frequent = [], {}
+    found = []
     for row in fingerprint_rounds(owner_home, job_id, window_days=window_days, now=now):
         if row['rounds'] < min_rounds:
             break
@@ -219,14 +216,10 @@ def _detect_monitor(owner_home, job_id, *, window_days, min_rounds, now, max_rou
         if not row['path'] or not row['content_sha256']:
             continue
         if row['kind'] == 'script':
-            frequent[row['fingerprint']] = row
             if not row['asset_id']:
                 found.append(('script', row['fingerprint'], _evidence(row, window_days)))
         elif row['kind'] == 'doc_read' and row['path'].lower().endswith(_DOC_SUFFIXES):
             found.append(('skill', row['fingerprint'], _evidence(row, window_days)))
-    if len(frequent) >= 3:
-        found.extend(_sequence_candidates(owner_home, job_id, frequent, window_days=window_days, min_rounds=min_rounds,
-                                          now=now, max_rounds=max_rounds, max_sequences=max_sequences))
     return found
 
 
@@ -239,40 +232,6 @@ def _evidence(row, window_days) -> dict:
             'last_seen': row['last_seen'] or '', 'asset_id': row['asset_id'] or ''}
 
 
-# LLM: 只读最近 max_rounds 个已抽到调用的轮次（S3 usage_rounds 的 job+时间索引），每轮用 round_invocations 取有序调用；
-#   序列只由高频脚本指纹按首次出现顺序组成（同轮重试不重复计），长度 ≥3 且在 ≥min_rounds 轮里完全相同才算候选，
-#   每个监控默认只取轮次最多的 1 个（一个监控通常只有一套固定流程，避免近似重复的草稿）。
-# 函数用途: 找出一个监控反复执行的同一脚本序列。
-def _sequence_candidates(owner_home, job_id, frequent, *, window_days, min_rounds, now, max_rounds, max_sequences):
-    from .asset_usage import round_invocations
-
-    since = now - window_days * 86400.0
-    with _reader(owner_home, 'usage_rounds') as conn:
-        run_ids = [] if conn is None else [row[0] for row in conn.execute(
-            "SELECT run_id FROM usage_rounds WHERE job_id=? AND ended_at>=? AND ended_at<=? AND coverage='complete' "
-            "ORDER BY ended_at DESC LIMIT ?", (job_id, since, now, int(max_rounds)))]
-    counts: dict[tuple, list[str]] = {}
-    for run_id in run_ids:
-        sequence = []
-        for call in round_invocations(owner_home, run_id):
-            if call['kind'] == 'script' and call['fingerprint'] in frequent and call['fingerprint'] not in sequence:
-                sequence.append(call['fingerprint'])
-        if len(sequence) >= 3:
-            counts.setdefault(tuple(sequence), []).append(run_id)
-    ranked = sorted(((key, runs) for key, runs in counts.items() if len(runs) >= min_rounds),
-                    key=lambda item: (-len(item[1]), item[0]))[:max_sequences]
-    result = []
-    for key, runs in ranked:
-        fingerprint = hashlib.sha256('\0'.join(('workflow', *key)).encode()).hexdigest()
-        steps = [{'fingerprint': 'sha256:' + value, 'path': frequent[value]['path'],
-                  'content_sha256': frequent[value]['content_sha256'], 'asset_id': frequent[value]['asset_id'] or ''}
-                 for value in key]
-        result.append(('workflow', fingerprint, {'fingerprint': 'sha256:' + fingerprint, 'path': '', 'sequence': steps,
-                                                 'rounds': len(runs), 'occurrences': len(runs), 'window_days': window_days,
-                                                 'sample_run_ids': runs[:5]}))
-    return result
-
-
 # LLM: 文件名主干转成安全资产 ID（非法字符换下划线、限长）；空主干给出种类前缀。
 # 函数用途: 由源路径给出建议的资产 ID。
 def _suggested_id(path: str, kind: str) -> str:
@@ -283,31 +242,16 @@ def _suggested_id(path: str, kind: str) -> str:
     return value if value and value[0].isalnum() else f'{kind}_' + (value or 'asset')
 
 
-# LLM: 名字只取文件名（脚本/文档）或"监控名 固定流程"（工作流），不读正文。
-# 函数用途: 给候选建议一个展示名。
-def _suggested_name(kind: str, evidence: dict, job: dict | None) -> str:
-    if kind == 'workflow':
-        return f"{str((job or {}).get('name') or '监控')[:60]} 固定流程"
-    return posixpath.basename(evidence.get('path') or '') or kind
-
-
-# LLM: 检测阶段只用路径与序列结构生成确定性描述草稿（W1 兜底模板），不读文件正文、不调用模型；登记时再按正文重写。
-# 函数用途: 生成候选的建议名字与描述草稿。
-def _proposal(kind: str, evidence: dict, job: dict | None) -> dict:
+def _proposal(kind: str, evidence: dict) -> dict:
     from .description_generator import deterministic_description
 
-    name = _suggested_name(kind, evidence, job)
-    if kind == 'workflow':
-        snapshot = {'name': name, 'steps': [
-            {'step_id': f'step{index}', 'name': posixpath.basename(step['path']), 'mode': 'deterministic_script',
-             'script_id': step.get('asset_id') or _suggested_id(step['path'], 'script')}
-            for index, step in enumerate(evidence.get('sequence') or (), 1)]}
-    elif kind == 'script':
+    name = posixpath.basename(evidence.get('path') or '') or kind
+    if kind == 'script':
         snapshot = {'name': name, 'path': evidence.get('path'), 'interpreter': _interpreter(evidence.get('path'))[0]}
     else:
         snapshot = {'name': name, 'frontmatter_description': f"按 {evidence.get('path')} 的口径执行。"}
-    return {'name': name, 'asset_id': _suggested_id(evidence.get('path') or name, kind) if kind != 'workflow'
-            else 'flow_' + str(evidence.get('fingerprint', ''))[7:19], 'description': deterministic_description(kind, snapshot)}
+    return {'name': name, 'asset_id': _suggested_id(evidence.get('path') or name, kind),
+            'description': deterministic_description(kind, snapshot)}
 
 
 # LLM: 只按后缀映射到固定脚本支持的解释器（python3/bash）；其它后缀返回空，登记时报 SCRIPT_INTERPRETER_UNSUPPORTED。
@@ -330,7 +274,7 @@ def _known(owner_home) -> tuple[dict, set]:
 # LLM: 新候选 INSERT OR IGNORE（并发检测只留一行）；已有 pending 候选只刷新证据与时间，已定案的不动。
 #   拒绝过的 (种类, 指纹) 在任何监控下都不再提议。
 # 函数用途: 把一次检测的结果写入候选表，返回 (新增数, 刷新数)。
-def _upsert(owner_home, detected, jobs_by_id, *, now) -> tuple[int, int]:
+def _upsert(owner_home, detected, *, now) -> tuple[int, int]:
     known, rejected = _known(owner_home)
     inserts, refreshes = [], []
     for job_id, kind, fingerprint, evidence in detected:
@@ -338,7 +282,7 @@ def _upsert(owner_home, detected, jobs_by_id, *, now) -> tuple[int, int]:
         if current is None:
             if (kind, fingerprint) in rejected:
                 continue
-            payload = {'evidence': evidence, 'proposal': _proposal(kind, evidence, jobs_by_id.get(job_id)),
+            payload = {'evidence': evidence, 'proposal': _proposal(kind, evidence),
                        'promoted_asset': None, 'rewire': {'status': 'not_started'}, 'uses': None, 'blocked': None}
             inserts.append((candidate_id_of(kind, job_id, fingerprint), kind, job_id, fingerprint, 'pending', now, now,
                             json.dumps(payload, ensure_ascii=False, allow_nan=False)))
@@ -594,43 +538,6 @@ def _promoted_skill_sha(home, skill_id) -> str:
     return str(promotion.get('source_sha256') or '') if type(promotion) is dict else ''
 
 
-# LLM: 序列里每个脚本指纹必须已对应固定脚本（已登记的 asset_id，或本 owner 已固化的脚本候选）；缺任何一个就等下次。
-#   草稿沿 S2 工具的宽松草稿入口（同一 codec、不发布、不能被监控引用或运行）；同 ID 已有正式版或草稿时直接复用。
-# 函数用途: 由重复脚本序列生成工作流草稿，返回 (资产引用, 描述正文)。
-def _register_workflow_draft(paths, payload, *, name, description):
-    from .asset_dependents import save_lenient_workflow_draft
-    from .revision_history import get_draft
-    from .workflow_store import WorkflowStore
-
-    owner_home = Path(paths.owner_home_dir)
-    evidence = payload['evidence']
-    with _reader(owner_home) as conn:
-        promoted = {} if conn is None else {
-            row[0]: json.loads(row[1]).get('promoted_asset') for row in conn.execute(
-                "SELECT fingerprint,payload FROM asset_candidates WHERE kind='script' AND status IN ('auto_promoted','promoted')")}
-    script_ids = []
-    for step in evidence.get('sequence') or ():
-        asset = promoted.get(step['fingerprint'].removeprefix('sha256:'))
-        script_id = step.get('asset_id') or (asset or {}).get('id')
-        if not script_id:
-            raise AssetCandidateError('SCRIPTS_NOT_PROMOTED', f"序列中的脚本还没有固化：{step['path']}")
-        script_ids.append((script_id, posixpath.basename(step['path'])))
-    proposal = payload.get('proposal') or {}
-    workflow_id = proposal.get('asset_id') or 'flow_' + evidence['fingerprint'].removeprefix('sha256:')[:12]
-    display = name or proposal.get('name') or workflow_id
-    steps = [{'step_id': f'step{index}', 'name': f'{index}. {label}', 'mode': 'deterministic_script', 'script_id': sid,
-              **({'next_step_ids': [f'step{index + 1}']} if index < len(script_ids) else {})}
-             for index, (sid, label) in enumerate(script_ids, 1)]
-    text = _asset_description('workflow', {'id': workflow_id, 'name': display, 'steps': steps}, description)
-    if WorkflowStore(owner_home).get_workflow(workflow_id) is not None:
-        return {'kind': 'workflow', 'id': workflow_id, 'version': 'published'}, text
-    if get_draft(owner_home, 'workflow', workflow_id) is None:
-        definition = {'descriptor': {'name': display, 'summary': text.split('\n', 1)[0][:200]}, 'steps': steps,
-                      'body_markdown': text}
-        save_lenient_workflow_draft(owner_home, definition, workflow_id, owner_id=getattr(paths, 'owner_id', ''))
-    return {'kind': 'workflow', 'id': workflow_id, 'version': 'draft'}, text
-
-
 # LLM: S4 的描述队列按需惰性导入（本基线可能还没有该模块）；只登记"需要模型重写描述"，模型在 S4 的后台通道里跑，
 #   这里绝不调用模型；任何失败只记 debug，登记照常成功。
 # 函数用途: 请求后台用模型重写刚登记资产的描述，返回是否已登记请求。
@@ -735,14 +642,12 @@ def declare_monitor_use(owner_home, job_id, kind, asset_id, *, now=None) -> dict
     return {'status': 'pending', 'reason': 'MONITOR_CONFLICT'}
 
 
-# LLM: 按种类登记资产（脚本 → 固定脚本；文档 → 不注入 skill；序列 → 工作流草稿），再请求 S4 后台重写描述，
-#   脚本/skill 在来源监控声明 uses；返回新 payload（不写候选库，由调用方 CAS 落盘）。
 # 函数用途: 执行一次候选固化，返回更新后的候选 payload。
 def _promote(paths, kind, job_id, payload, *, name=None, description=None, actor=None, workspace_root=None, now,
              agent=None, effects=None):
     by_kind, by_display = _actor(actor)
     owner_home = Path(paths.owner_home_dir)
-    roots = [] if kind == 'workflow' else _source_roots(
+    roots = _source_roots(
         paths, workspace_root, (*_invocation_roots(paths, job_id, payload), *_thread_roots(paths, job_id, agent)))
     if kind == 'script':
         asset, text = _register_script(paths, payload, name=name, description=description, by_kind=by_kind,
@@ -751,14 +656,13 @@ def _promote(paths, kind, job_id, payload, *, name=None, description=None, actor
         asset, text = _register_skill(paths, payload, name=name, description=description, by_kind=by_kind,
                                       by_display=by_display, roots=roots, now=now)
     else:
-        asset, text = _register_workflow_draft(paths, payload, name=name, description=description)
+        raise AssetCandidateError('CANDIDATE_KIND_INVALID', '未固化。请选择固定脚本或 Skill 候选。')
     result = {**payload, 'promoted_asset': asset, 'blocked': None,
               'proposal': {**(payload.get('proposal') or {}), 'description': text,
                            **({'name': name} if name else {})}}
-    if kind != 'workflow':
-        result['description_requested'] = _request_model_description(owner_home, kind, asset['id'])
-        result['uses'] = declare_monitor_use(owner_home, job_id, kind, asset['id'], now=now) if job_id else {
-            'status': 'skipped', 'reason': 'NO_SOURCE_MONITOR'}
+    result['description_requested'] = _request_model_description(owner_home, kind, asset['id'])
+    result['uses'] = declare_monitor_use(owner_home, job_id, kind, asset['id'], now=now) if job_id else {
+        'status': 'skipped', 'reason': 'NO_SOURCE_MONITOR'}
     return result
 
 
@@ -831,7 +735,7 @@ def list_candidates(owner_home, *, status='all', kind=None, source_monitor=None,
                                        or type(source_monitor) is dict and source_monitor.get('kind', 'monitor') != 'monitor'):
         raise ValueError('INVALID_SCHEMA: source_monitor 必须是监控引用 {kind: monitor, id}')
     signature = [status, kind, job_id]
-    clauses, args = [], []
+    clauses, args = ["kind != 'workflow'"], []
     if status != 'all':
         clauses.append('status=?')
         args.append(status)
@@ -845,7 +749,7 @@ def list_candidates(owner_home, *, status='all', kind=None, source_monitor=None,
         after = _cursor_decode(cursor, signature)
         clauses.append('(created_at<? OR created_at=? AND candidate_id<?)')
         args.extend((after[0], after[0], after[1]))
-    where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+    where = ' WHERE ' + ' AND '.join(clauses)
     with _reader(owner_home) as conn:
         rows = [] if conn is None else conn.execute(
             'SELECT candidate_id,kind,job_id,fingerprint,status,created_at,updated_at,payload FROM asset_candidates'
@@ -855,55 +759,19 @@ def list_candidates(owner_home, *, status='all', kind=None, source_monitor=None,
     return {'items': items, 'next_cursor': following}
 
 
-_SETTLED_WORKFLOWS = ("SELECT job_id,payload FROM asset_candidates WHERE kind='workflow' "
-                      "AND status IN ('auto_promoted','promoted')")
+def _require_current_candidate(row):
+    if row is None:
+        raise AssetCandidateError('CANDIDATE_NOT_FOUND', '候选不存在，请刷新候选列表。')
+    if row[1] == 'workflow':
+        raise AssetCandidateError('WORKFLOW_DRAFT_RETIRED', '工作流草稿已停用，未修改候选。请保存为固定脚本，再由监控通过 pre_script 调用。')
 
 
-# LLM: 只读；已固化的工作流候选（自动生成或用户批准）按工作流 ID 映射到来源监控，同一 ID 取最新候选；候选库不存在或读失败为空。
-# 函数用途: 返回 {工作流 ID: 来源监控 job_id}，供 workflows list 标出草稿来自哪个监控。
-def workflow_source_monitors(owner_home) -> dict[str, str]:
-    with _reader(owner_home) as conn:
-        if conn is None:
-            return {}
-        try:
-            rows = conn.execute(_SETTLED_WORKFLOWS + ' ORDER BY created_at, candidate_id').fetchall()
-        except sqlite3.Error:
-            return {}
-    found = {}
-    for job_id, raw in rows:
-        asset = json.loads(raw).get('promoted_asset') or {}
-        if job_id and isinstance(asset.get('id'), str) and asset['id']:
-            found[asset['id']] = job_id
-    return found
-
-
-# LLM: 只读；一个监控最新的已固化工作流候选，返回工作流 ID 与候选里登记的描述；没有返回 None。不发布、不改候选。
-# 函数用途: 查一个监控自动生成的工作流。
-def monitor_workflow(owner_home, job_id) -> dict | None:
-    with _reader(owner_home) as conn:
-        if conn is None:
-            return None
-        try:
-            row = conn.execute(_SETTLED_WORKFLOWS + ' AND job_id=? ORDER BY created_at DESC, candidate_id DESC LIMIT 1',
-                               (str(job_id),)).fetchone()
-        except sqlite3.Error:
-            return None
-    payload = json.loads(row[1]) if row is not None else {}
-    asset = payload.get('promoted_asset') or {}
-    if asset.get('kind') != 'workflow' or not isinstance(asset.get('id'), str) or not asset['id']:
-        return None
-    return {'id': asset['id'], 'description': str((payload.get('proposal') or {}).get('description') or '')}
-
-
-# LLM: 用户主动要求：不看门槛立即固化（pending 与曾被拒绝的都可以，用户的最新明确要求优先）；已固化的报
-#   CANDIDATE_ALREADY_SETTLED 并带出已有资产。rewire=True 只对工作流返回"由 agent 启动影子运行"的提示，这里不启动。
 # 函数用途: 批准并立即固化一个候选（S4 assets.candidates.approve 与工具 promote 的底层）。
 def approve_candidate(owner_home, candidate_id, *, name=None, description=None, rewire=False, actor,
                       workspace_root=None, effects=None, require_effects=False) -> dict:
     paths = _home(owner_home)
     row = _row(paths.owner_home_dir, candidate_id)
-    if row is None:
-        raise AssetCandidateError('CANDIDATE_NOT_FOUND', f'候选不存在：{candidate_id}')
+    _require_current_candidate(row)
     view = _view(row)
     if row[4] in _PROMOTED:
         raise AssetCandidateError('CANDIDATE_ALREADY_SETTLED', f'候选已经固化：{candidate_id}',
@@ -922,10 +790,7 @@ def approve_candidate(owner_home, candidate_id, *, name=None, description=None, 
                                   detail={'status': current[4] if current else '', 'asset': payload['promoted_asset']})
     result = {'candidate_id': row[0], 'status': 'promoted', 'asset': payload['promoted_asset'],
               'rewire': {'status': 'not_started'}, 'uses': payload.get('uses')}
-    if rewire and row[1] == 'workflow':
-        result['next_action'] = ('草稿已就绪：补全并用 workflows publish（带 description）发布后，由 agent 对来源监控 '
-                                 f"{row[2] or '（无）'} 启动影子运行比对；比对一致后才切换监控，这里不会自动切换。")
-    elif rewire:
+    if rewire:
         result['next_action'] = '脚本与 skill 已在来源监控 uses 中声明，不改变提示词；无需影子运行。'
     return result
 
@@ -936,8 +801,7 @@ def approve_candidate(owner_home, candidate_id, *, name=None, description=None, 
 def reject_candidate(owner_home, candidate_id, *, reason='', actor) -> dict:
     owner_dir = _root(owner_home)
     row = _row(owner_dir, candidate_id)
-    if row is None:
-        raise AssetCandidateError('CANDIDATE_NOT_FOUND', f'候选不存在：{candidate_id}')
+    _require_current_candidate(row)
     if row[4] == 'rejected':
         return {'candidate_id': row[0], 'status': 'rejected'}
     if row[4] != 'pending':
@@ -956,35 +820,6 @@ def reject_candidate(owner_home, candidate_id, *, reason='', actor) -> dict:
         raise AssetCandidateError('CANDIDATE_ALREADY_SETTLED', f'候选状态已被其它操作改变：{candidate_id}',
                                   detail={'status': current[4] if current else ''})
     return {'candidate_id': row[0], 'status': 'rejected'}
-
-
-# LLM: S6 影子运行的状态或已比对轮数变化时调用：只改同一来源监控下、已固化成该工作流的候选的 payload.rewire
-#   （json_set 只动这一个键，不覆盖 uses 等其它字段；进度没变不写）。先只读查找，没有对应候选（例如用户手写的工作流、
-#   库或表还不存在）时不打开写连接、不建库；尽力而为，任何失败只记日志并返回 0，不影响影子运行本身。
-# 函数用途: 把一个监控影子运行的进度写进对应工作流候选的 rewire，返回改动的候选数。
-def set_candidate_rewire(owner_home, *, job_id, workflow_id, status, compared=0, matched=0, now=None) -> int:
-    if status not in _REWIRE_STATUSES or not isinstance(job_id, str) or not isinstance(workflow_id, str) \
-            or not job_id or not workflow_id:
-        return 0
-    compared, matched = max(0, int(compared or 0)), max(0, int(matched or 0))
-    rewire = {'status': status, 'parity': round(matched / compared, 4) if compared else None, 'rounds_compared': compared}
-    match = ("kind='workflow' AND job_id=? AND status IN ('auto_promoted','promoted') "
-             "AND json_extract(payload,'$.promoted_asset.id')=?")
-    try:
-        with _reader(owner_home) as conn:
-            if conn is None or conn.execute('SELECT 1 FROM asset_candidates WHERE ' + match + ' LIMIT 1',
-                                            (job_id, workflow_id)).fetchone() is None:
-                return 0
-        with _writer(owner_home) as conn:
-            return conn.execute(
-                "UPDATE asset_candidates SET payload=json_set(payload,'$.rewire',json(?)),updated_at=? WHERE " + match
-                + " AND (json_extract(payload,'$.rewire.status') IS NOT ? "
-                "OR json_extract(payload,'$.rewire.rounds_compared') IS NOT ?)",
-                (json.dumps(rewire, allow_nan=False), time.time() if now is None else float(now), job_id, workflow_id,
-                 status, compared)).rowcount
-    except Exception as exc:  # noqa: BLE001 - 影子记录已写入，进度回写失败不能让影子运行的调用方误以为失败。
-        _LOGGER.warning('asset candidate rewire update skipped for %s: %s', job_id, type(exc).__name__)
-        return 0
 
 
 # LLM: 用户说"把 X 固定下来"：路径必须在当前工作区/owner 下且是 .py/.sh/.bash（脚本）或 .md/.txt（skill）；先按内容 sha 找
@@ -1045,7 +880,7 @@ def promote_path(owner_home, path, *, name=None, description=None, actor, worksp
     fingerprint = fingerprint_of('script' if kind == 'script' else 'doc_read', (shown, sha))
     evidence['fingerprint'] = 'sha256:' + fingerprint
     now = time.time()
-    payload = {'evidence': evidence, 'proposal': _proposal(kind, evidence, None), 'promoted_asset': None,
+    payload = {'evidence': evidence, 'proposal': _proposal(kind, evidence), 'promoted_asset': None,
                'rewire': {'status': 'not_started'}, 'uses': None, 'blocked': None}
     candidate_id = candidate_id_of(kind, job_id, fingerprint)
     with _writer(owner_dir) as conn:
@@ -1070,12 +905,9 @@ def _find_source_monitor(owner_home, kind, sha, window_days) -> tuple[str, dict 
     return best[0], best[1]
 
 
-# LLM: 一拍内：按 job_id 轮转（游标存状态表，超时下拍续上）检测各监控候选并入表，再按 脚本 → skill → 工作流 的顺序
-#   自动固化最多 max_promotions 个 pending 候选（被挡的按退避时间跳过，补声明 uses 的也在这里重试）；全程只读 S3 合同
-#   查询、绝不调用模型，单拍受 max_seconds 预算约束。
 # 函数用途: 为一个 owner 推进一片固化候选检测与自动处理。
 def run_owner_asset_candidates(home, *, now=None, window_days=3, min_rounds=3, max_seconds=2.0, max_promotions=16,
-                               max_sequence_rounds=72, max_sequences=1, workspace_root=None, agent=None) -> dict:
+                               workspace_root=None, agent=None) -> dict:
     current = time.time() if now is None else float(now)
     deadline = time.monotonic() + max_seconds
     paths = _home(home)
@@ -1095,14 +927,13 @@ def run_owner_asset_candidates(home, *, now=None, window_days=3, min_rounds=3, m
             break
         job_id, fixed = str(job['job_id']), []
         detected.extend((job_id, kind, fingerprint, evidence) for kind, fingerprint, evidence in _detect_monitor(
-            owner_home, job_id, window_days=window_days, min_rounds=min_rounds, now=current,
-            max_rounds=max_sequence_rounds, max_sequences=max_sequences, fixed=fixed))
+            owner_home, job_id, window_days=window_days, min_rounds=min_rounds, now=current, fixed=fixed))
         if fixed:
             fixed_by_job[job_id] = fixed
         result['monitors'] += 1
         last = job_id
     jobs_by_id = {str(job['job_id']): job for job in jobs}
-    result['new'], result['refreshed'] = _upsert(owner_home, detected, jobs_by_id, now=current)
+    result['new'], result['refreshed'] = _upsert(owner_home, detected, now=current)
     with _writer(owner_home) as conn:
         _save_state(conn, 'monitor_cursor', {'after': '' if not result['partial'] else last})
     _auto_promote(paths, result, now=current, deadline=deadline, limit=max_promotions, workspace_root=workspace_root,
@@ -1119,9 +950,9 @@ def _auto_promote(paths, result, *, now, deadline, limit, workspace_root, agent=
     owner_home = Path(paths.owner_home_dir)
     with _reader(owner_home) as conn:
         rows = [] if conn is None else conn.execute(
-            "SELECT candidate_id,kind,job_id,status,payload FROM asset_candidates WHERE status='pending' "
-            "OR status IN ('auto_promoted','promoted') AND json_extract(payload,'$.uses.status')='pending' "
-            "ORDER BY CASE kind WHEN 'script' THEN 0 WHEN 'skill' THEN 1 ELSE 2 END, created_at LIMIT ?",
+            "SELECT candidate_id,kind,job_id,status,payload FROM asset_candidates WHERE kind IN ('script','skill') "
+            "AND (status='pending' OR status IN ('auto_promoted','promoted') AND json_extract(payload,'$.uses.status')='pending') "
+            "ORDER BY CASE kind WHEN 'script' THEN 0 ELSE 1 END, created_at LIMIT ?",
             (limit * 4,)).fetchall()
     done = 0
     for candidate_id, kind, job_id, status, raw in rows:
@@ -1555,15 +1386,8 @@ def list_repairs(owner_home, *, status='open', limit=50) -> list[dict]:
              'created_at': _iso(row[5]), 'updated_at': _iso(row[6]), **json.loads(row[7])} for row in rows]
 
 
-# LLM: 版本号统一用版本历史的最新发布版本（与工作流运行的 definition_version 同一编号，无锁只读）；没有历史记录的旧资产
-#   退回 Store revision 并加 r 前缀，两种编号不会互相误判相等；资产不存在返回空串。
-# 函数用途: 读取资产当前版本号（字符串）。
 def _current_version(owner_home, kind, asset_id) -> str:
-    from .revision_history import peek_latest_version
-
-    latest = peek_latest_version(owner_home, kind, asset_id)
-    if latest and latest.get('version'):
-        return str(latest['version'])
+    # 只认可当前存储修订，旧发布编号不能授权新候选。
     if kind == 'skill':
         meta = _skill_meta(Path(owner_home), asset_id)
         return f"r{meta.get('revision', 1)}" if meta else ''

@@ -116,14 +116,15 @@ def test_assets_end_to_end(homes):
     skill = home / 'skills/k/SKILL.md'
     skill.parent.mkdir(parents=True)
     skill.write_text('---\nname: 分析技能\ndescription: 研判\n---\n技能正文\n')
-    result = request(home, 'assets.bind', {'kind': 'workflow', 'id': 'w', 'steps': [
+    result = request(home, 'assets.save', {'kind': 'workflow', 'descriptor': {
+        'kind': 'workflow', 'id': 'w', 'name': '分析'}, 'steps': [
         {'step_id': 'collect', 'name': '采集', 'mode': 'deterministic_script', 'script_id': 's'},
         {'step_id': 'judge', 'name': '研判', 'mode': 'llm_skill_analysis', 'skill_ids': ['k']},
     ]})
     assert result['ok'], result
-    result = request(home, 'assets.bind', {'kind': 'monitor', 'id': 'm',
-                                         'name': '监控', 'workflow_ids': ['w']})
-    assert result['ok'], result
+    from agent_py_agent.tests.legacy_asset_records import legacy_monitor
+
+    legacy_monitor(home, 'm', name='监控', workflow_ids=['w'])
     detail = request(home, 'assets.get', {'kind': 'script', 'id': 's'})['data']
     assert detail['code'] == 'print("{}")'
     assert detail['used_by']['workflows'] == ['w']
@@ -385,19 +386,6 @@ def test_dangling_assets(homes):
     assert request(homes[0], 'assets.get', {'kind': 'script', 'id': 'absent'}) == {'ok': True, 'data': None}
 
 
-# LLM: 动态绑定只修改显式字段，不能丢弃既有调度、名称和其他类型引用。
-# 函数用途: 验证已有监控再次绑定工作流不清空其脚本和调度设置。
-def test_monitor_bind_preserves_unmentioned_fields(homes):
-    first = request(homes[0], 'assets.save', {'kind': 'monitor', 'id': 'm', 'name': 'original',
-        'script_ids': ['s'], 'schedule_spec': {'kind': 'every', 'expression': '60', 'enabled': True}})
-    assert first['ok'], first
-    bound = request(homes[0], 'assets.bind', {'kind': 'monitor', 'id': 'm', 'workflow_ids': ['w']})
-    assert bound['ok'], bound
-    result = request(homes[0], 'assets.get', {'kind': 'monitor', 'id': 'm'})['data']
-    assert result['name'] == 'original' and result['refs']['scripts'] == ['s']
-    assert result['refs']['workflows'] == ['w'] and result['schedule_spec']['enabled'] is True
-
-
 # LLM: 工具失败的真实错误码、拒绝/超时分类必须保留在账本，不能一律归为未知error。
 # 函数用途: 核对结构化业务失败和工具传输失败的账本状态。
 @pytest.mark.parametrize('status', ['denied', 'timeout'])
@@ -421,19 +409,6 @@ def test_per_script_statistics(homes):
     assert stats['tools']['scripts']['calls'] == 3
     assert stats['scripts']['s']['calls'] == 2 and stats['scripts']['s']['success_rate'] == .5
     assert stats['scripts']['s']['avg_duration_ms'] == 20 and stats['scripts']['s']['p95_duration_ms'] == 30
-
-
-# LLM: 两种绑定形式必须明确互斥，不允许返回成功却只做其中一部分。
-# 函数用途: 检查混合steps与skill_id请求在任何保存前拒绝。
-def test_mixed_binding_rejected(homes):
-    seed_assets(homes[0])
-    assert request(homes[0], 'assets.bind', {'kind': 'workflow', 'id': 'w', 'steps': [
-        {'step_id': 'a', 'name': 'a', 'mode': 'hybrid', 'script_id': 's'}]})['ok']
-    result = request(homes[0], 'assets.bind', {'kind': 'workflow', 'id': 'w',
-        'step_id': 'a', 'skill_id': 'k', 'steps': []})
-    assert result == {'ok': False, 'error_code': 'BROKER_INVALID_REQUEST'}
-    workflow = request(homes[0], 'assets.get', {'kind': 'workflow', 'id': 'w'})
-    assert workflow['data']['steps'][0]['skill_ids'] == []
 
 
 # LLM: 同一进程处理两个Owner仍只绑定各自账本，禁止普通身份借正文选择目标。

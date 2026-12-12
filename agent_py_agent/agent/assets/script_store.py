@@ -2,6 +2,7 @@
 # 模块用途: 分层管理固化脚本、项目覆盖、动态查询范围、候选评估和运行摘要。
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -19,6 +20,8 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
     read_bytes_beneath,
+    unlink_file_beneath,
+    write_text_atomic_beneath,
 )
 from . import (
     _FATAL_ASSET_READ_ERRORS,
@@ -84,6 +87,42 @@ def _preserve_history(descriptor, old):
 # 函数用途: 计算固定脚本记录的逻辑身份。
 def _logic_ref(record):
     return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
+
+
+# 调用方沿用脚本管理写锁。每个脚本只有一个待确认槽，不读取或覆盖旧版本库的草稿。
+def _repair_parts(script_id):
+    digest = hashlib.sha256(safe_asset_id(script_id).encode()).hexdigest()
+    return ('data', 'asset_evolution', 'script_repairs', digest[:2], digest + '.json')
+
+
+def _repair_refs(raw, code):
+    return {'payload_blob': hashlib.sha256(raw).hexdigest(), 'code_sha256': hashlib.sha256(code.encode()).hexdigest()}
+
+
+def save_script_repair(home, script_id, payload, code):
+    text = json.dumps({'script_id': script_id, 'payload': payload, 'code': code},
+                      ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    raw = text.encode()
+    if len(raw) > MAX_ASSET_BYTES:
+        raise ValueError('修复草稿超过脚本大小上限，未暂存。请精简脚本后再提交。')
+    write_text_atomic_beneath(home, _repair_parts(script_id), text)
+    return _repair_refs(raw, code)
+
+
+def read_script_repair(home, script_id):
+    raw = read_bytes_beneath(home, _repair_parts(script_id), max_bytes=MAX_ASSET_BYTES)
+    if raw is None:
+        return None, {}
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get('script_id') != script_id
+            or not isinstance(value.get('code'), str) or not isinstance(value.get('payload'), dict)):
+        raise ValueError('修复草稿与脚本不符或内容损坏，未修改。请核对当前脚本和监控。')
+    code = value['code']
+    return {**_repair_refs(raw, code), 'code': code}, value['payload']
+
+
+def delete_script_repair(home, script_id):
+    unlink_file_beneath(home, _repair_parts(script_id))
 
 
 class ScriptDrawerError(ValueError):

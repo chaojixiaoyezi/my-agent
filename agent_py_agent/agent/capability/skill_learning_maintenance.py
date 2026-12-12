@@ -9,7 +9,6 @@ import math
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -670,8 +669,7 @@ def _select_cap_victim_locked(
             continue
         maint = record.maintenance
         if (
-            maint.get("pinned") is True
-            or maint.get("state") in {"disabled", "archived"}
+            maint.get("state") in {"disabled", "archived"}
             or candidate_name in protected
             or f"owner:{candidate_name}" in protected
         ):
@@ -747,7 +745,6 @@ def admit_restore_locked(
 
 
 # LLM: 显式控制动作即使自动学习关闭也仍可由人类执行；恢复归档必须一次核验hash、额外文件、宽限期与容量上限。
-# 函数用途: 执行用户显式pin/unpin/disable/enable/restore维护动作并持久化版本或安全迁移目录。
 def control_learning(
     store,
     name,
@@ -760,7 +757,9 @@ def control_learning(
     evict_seconds=0,
     config_provider=None,
 ):
-    if operation not in {'pin', 'unpin', 'disable', 'enable', 'restore'}:
+    if operation in {'pin', 'unpin'}:
+        raise ValueError('已取消置顶，未更改自学条目。需要长期保留时请保存为正式 Skill。')
+    if operation not in {'disable', 'enable', 'restore'}:
         raise ValueError('维护动作无效')
     eff_max, eff_evict = _resolve_control_policy(config_provider, max_skills, evict_seconds)
     ts = time.time() if now is None else float(now)
@@ -787,24 +786,18 @@ def control_learning(
                     store.save_version(name, next_record.revision, text)
             return {'skill_name': name, 'maintenance': dict(next_record.maintenance)}
 
-        with ExitStack() as rollback:
-            data = dict(current.maintenance)
-            if operation in {'pin', 'unpin'}:
-                data['pinned'] = operation == 'pin'
-            elif operation == 'disable':
-                data['state'] = 'disabled'
-            elif operation == 'enable':
-                if data.get('state') == 'archived':
-                    raise ValueError('请显式restore归档条目')
-                data['state'] = 'active' if data.get('quality') == 'established' else 'trial'
-            next_record = replace(current, maintenance=data)
-            if operation in {'disable', 'enable'}:
-                path = store.skill_path(name, record=next_record)
-                text = read_text_beneath(store.skills_root, path.relative_to(store.skills_root).parts)
-                next_record = replace(next_record, revision=max(current.revision, current.version) + 1)
-                store.save_version(name, next_record.revision, text)
-            store.save_registry(replace(registry, skills={**registry.skills, name: next_record}))
-            rollback.pop_all()
+        data = dict(current.maintenance)
+        if operation == 'disable':
+            data['state'] = 'disabled'
+        else:
+            if data.get('state') == 'archived':
+                raise ValueError('请显式restore归档条目')
+            data['state'] = 'active' if data.get('quality') == 'established' else 'trial'
+        next_record = replace(current, maintenance=data, revision=max(current.revision, current.version) + 1)
+        path = store.skill_path(name, record=next_record)
+        text = read_text_beneath(store.skills_root, path.relative_to(store.skills_root).parts)
+        store.save_version(name, next_record.revision, text)
+        store.save_registry(replace(registry, skills={**registry.skills, name: next_record}))
         return {'skill_name': name, 'maintenance': dict(next_record.maintenance)}
 
 
@@ -821,7 +814,6 @@ def _is_proven_never_used(record: LearnedSkill) -> bool:
     )
 
 
-# LLM: 推荐只是默认展示投影，不影响搜索/get授权；置顶优先、其余按80/20配额双向补足，未知历史绝不伪装新颖。
 # 函数用途: 从同一registry确定性选出有界常用推荐集合，支持explore_percent=0保持原纯热度排序。
 def recommended_learning(registry, limit=50, *, explore_percent=0) -> set[str]:
     eligible = [
@@ -841,24 +833,16 @@ def recommended_learning(registry, limit=50, *, explore_percent=0) -> set[str]:
             row.name,
         )
 
-    pinned = [row for row in eligible if row.maintenance.get("pinned") is True]
-    pinned.sort(key=_legacy_sort_key)
-    selected = [row.name for row in pinned[:limit]]
-    remaining = limit - len(selected)
-    if remaining <= 0:
-        return set(selected)
-
-    unpinned = [row for row in eligible if row.maintenance.get("pinned") is not True]
     pct = max(0, min(100, int(explore_percent)))
     if pct == 0:
-        unpinned.sort(key=_legacy_sort_key)
-        return set(selected + [row.name for row in unpinned[:remaining]])
+        eligible.sort(key=_legacy_sort_key)
+        return {row.name for row in eligible[:limit]}
 
-    explore_slots = min(remaining, math.ceil(remaining * pct / 100.0))
-    proven_slots = remaining - explore_slots
+    explore_slots = min(limit, math.ceil(limit * pct / 100.0))
+    proven_slots = limit - explore_slots
 
-    explore_pool = [row for row in unpinned if _is_proven_never_used(row)]
-    proven_pool = [row for row in unpinned if not _is_proven_never_used(row)]
+    explore_pool = [row for row in eligible if _is_proven_never_used(row)]
+    proven_pool = [row for row in eligible if not _is_proven_never_used(row)]
 
     def _explore_sort_key(row: LearnedSkill) -> tuple[float, float, int, str]:
         created_ts = _parse_iso_epoch_cached(row.created_at)
@@ -883,14 +867,14 @@ def recommended_learning(registry, limit=50, *, explore_percent=0) -> set[str]:
     left_proven = proven_pool[proven_slots:]
 
     picked = [row.name for row in picked_explore] + [row.name for row in picked_proven]
-    shortfall = remaining - len(picked)
+    shortfall = limit - len(picked)
     if shortfall > 0:
         fill = left_proven[:shortfall]
         picked.extend(row.name for row in fill)
         shortfall -= len(fill)
     if shortfall > 0:
         picked.extend(row.name for row in left_explore[:shortfall])
-    return set(selected + picked)
+    return set(picked)
 
 
 def _fold_skill_usage(
@@ -1319,7 +1303,6 @@ def maintain_learning(
                 is_prot = (
                     owner_layout_exempt(current)
                     or maint.get("ownership") in {"owner_layout", "user_modified", "unknown"}
-                    or maint.get("pinned") is True
                     or "*" in protected
                     or name in protected
                     or f"owner:{name}" in protected
@@ -1478,7 +1461,6 @@ def maintain_learning(
                     is_protected = (
                         owner_layout_exempt(current)
                         or ownership in {"owner_layout", "user_modified", "unknown"}
-                        or maint.get("pinned") is True
                         or "*" in protected
                         or name in protected
                         or f"owner:{name}" in protected
@@ -1647,7 +1629,6 @@ def maintain_learning(
                         "*" in protected
                         or name in protected
                         or f"owner:{name}" in protected
-                        or record.maintenance.get("pinned")
                         or record.maintenance.get("state") == "disabled"
                         or record.maintenance.get("ownership") in {"owner_layout", "user_modified", "unknown"}
                     ):

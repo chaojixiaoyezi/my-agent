@@ -151,10 +151,10 @@ def test_save_paths_r2_draft_cas_and_idempotent_replay(host):
                  key="save_flow_000000003") == (400, "ASSET_DESCRIPTION_STALE")
     assert error(host, "assets.save", {**payload, "definition": changed, "description": "加了记日志。",
                                        "expected_revision": 7}, key="save_flow_000000004") == (409, "ASSET_REVISION_CONFLICT")
-    draft = ok(host, "assets.save", {**payload, "definition": changed, "draft": True}, key="save_flow_000000005")["data"]
-    assert draft["draft"] is True and draft["revision"] is None
+    assert error(host, "assets.save", {**payload, "definition": changed, "draft": True},
+                 key="save_flow_000000005") == (400, "ASSET_DEFINITION_INVALID")
     workflow = ok(host, "assets.get", {"kind": "workflow", "id": "round_flow"})["data"]["asset"]
-    assert workflow["draft"] is True and [step["step_id"] for step in workflow["steps"]] == ["run"]
+    assert workflow["draft"] is False and [step["step_id"] for step in workflow["steps"]] == ["run"]
     only = ok(host, "assets.save", {"kind": "workflow", "id": "round_flow", "description": "用户改的描述",
                                     "expected_revision": 1}, key="save_flow_000000006")["data"]
     assert only["revision"] == 1 and only["description_revision"] == 2
