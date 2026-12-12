@@ -43,7 +43,7 @@ _SCHEMA_HASHES = {
     'create_subagents': '871cb0a4bf5fbeb4ecd8f107e665143130821239b5e7026756b754f82a0ec0b8',
     'create_subagents_media': '31f8bac680cc382eee0d0790501ba8757300858305b4be6aa968e6aa2911942b',
     'task_progress': 'c86032c3c99ec9d562d658b4b0e9503ee96974f4b6d98eaf309a2218c719b0d1',
-    'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
+    'remember': '6e5247f608933ef1a19e67393c556ce68b1703a6927e49fd189a4effd63c03ba',
     # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
     'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
     'request_credentials': '7f22e1744ba665ecb3cd656e0e1298b889b88f8c18d8fcdb8761a8eb6d5018cb',
@@ -56,7 +56,7 @@ _SCHEMA_HASHES = {
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
     'skill_search': '0231a850bb9f382aeb8a288f22db59da46c236a7fa0b91cc87148596cf538547',
-    'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
+    'remember': 'ffca44e00346e6369415f45d0673fa9585f247ef8c6c702c9fd1754de7d7c206',
     'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
     'request_credentials': 'a65d274d029210c7efd16719deaeffaa302682027858472be5673f7716a28e0f',
     'audit_records': '7840cb38479495190236671b35db4a09bf8e45b1cf7f50521baef2136b58a0c9',

@@ -58,49 +58,47 @@ _HUMAN_CONFIRMED_ACTION = "set_user_persona"
 _REASON_CODES = {"not_admin": "ADMIN_CONTROL_DENIED", "admin_self_only": "ADMIN_CONTROL_DENIED",
                  "policy_unreadable": "TOOL_PERSISTENCE_FAILED"}
 _CONTROL_DESCRIPTIONS = {
-    "decision_model_allowed": "是否允许该用户调用 Jev 决策模型。",
-    "audit_allowed": "是否允许该用户使用审计记录工具。",
-    "cross_owner_audit_allowed": "是否允许本机管理员主代理执行跨用户审计（仅 owner_id=local/main 可设）。",
+    "decision_model_allowed": "允许决策模型。",
+    "audit_allowed": "允许审计工具。",
+    "cross_owner_audit_allowed": "跨用户审计，仅 local/main 可设。",
 }
 _GOVERNANCE_FIELD_DESCRIPTIONS = {
-    "target_owner_id": "受管治理目标标识（与 owner_id/user_id 三选一）：本地用户填 alice、local/alice 或 local/users/alice；"
-                       "get_user_persona/set_user_persona 还可填飞书个人 providers/feishu/users/ou_xxx（或其飞书登录账号名）、"
-                       "飞书群 providers/feishu/groups/oc_xxx 及其它已建档 providers/<平台>/<users|groups>/<id>；不可填 local/main。",
-    "soul_md": "set_user_persona 时整份替换目标 SOUL.md 的完整新正文（先 get_user_persona 读取原文再改）；省略则不改。",
-    "agents_md": "set_user_persona 时整份替换目标 AGENTS.md 的完整新正文（先 get_user_persona 读取原文再改）；省略则不改。",
-    "user_md": "set_user_persona 时整份替换目标 USER.md 的完整新正文（先 get_user_persona 读取原文再改）；省略则不改。",
-    "category": "记忆查询或写入时的记忆类别过滤或目标类别。",
-    "status_filter": "列表查询时的状态筛选值（如 pending、approved、active）。",
-    "entry_id": "mutate_user_memory 编辑或删除已有正式记忆时的条目 ID。",
-    "candidate_id": "mutate_user_memory 批准或退回记忆候选时的候选 ID。",
-    "content": "mutate_user_memory 新增或编辑记忆时的正文内容。",
-    "asset_id": "toggle_user_asset 或资产治理时指定的目标资产 ID。",
-    "conflict_strategy": "provision_user_assets 配发资产遇到同名冲突时的处理策略。",
-    "note": "治理操作、记忆变更或资产配发的管理员备注说明。",
-    "prompt": "dispatch_user_task 向目标普通用户派发任务时的指令正文。",
-    "title": "dispatch_user_task 派发任务或治理项的可选标题。",
-    "thread_id": "dispatch_user_task 或会话关联查询时可选的目标会话 ID。",
-    "priority": "dispatch_user_task 派发任务的优先级标识。",
-    "review_id": "decide_governance_review 批复治理审核单时的审核单 ID。",
-    "feedback": "decide_governance_review 批复或退回审核单时的反馈说明。",
-    "review_type_filter": "list_governance_reviews 按审核单类型筛选的过滤值。",
-    "review_type": "治理审核单类型标识。",
-    "idempotency_key": "写操作可选幂等键，防止重复创建或重复派发。",
-    "include_candidates": "list_user_memories 时是否同时返回待审记忆候选。",
-    "locked": "set_user_persona 等治理操作中是否锁定目标配置禁止用户自行修改。",
-    "lock_memory": "mutate_user_memory 时是否将该条记忆设为管理员锁定。",
-    "auto_enable": "provision_user_assets 配发资产后是否立即启用。",
-    "enabled": "toggle_user_asset 等操作的目标启用状态（true 启用，false 停用）。",
-    "policy_patch": "set_governance_policy 时提交的受管治理策略字段补丁对象。",
-    "patch_override": "decide_governance_review 批准时可选的策略补丁覆盖对象。",
-    "payload_override": "provision_user_assets 或批复审核时可选的资产请求参数覆盖对象。",
-    "action_match": "治理规则或资源匹配条件对象（至少包含一个匹配键）。",
-    "expected_revision": "并发更新受管用户状态、人格或审核单时的非负整数 CAS 修订号；set_user_persona 填 get_user_persona 返回的 revision。",
-    "persona_mode": "set_user_persona 时的人格管控模式：user_autonomous 本人自治，admin_locked 锁定 SOUL/AGENTS 禁止目标自改，"
-                    "admin_base_plus_user 把本次 SOUL/AGENTS 作为管理员底线前置于目标自有正文。",
-    "operation": "mutate_user_memory 的具体记忆治理子操作枚举。",
-    "asset_kind": "provision_user_assets 或 toggle_user_asset 的资产类型枚举。",
-    "decision": "decide_governance_review 的批复结论（approve 或 reject_with_feedback）。",
+    "target_owner_id": "与 owner_id、user_id 三选一，禁用 local/main。填本地用户，"
+                       "人格也支持 providers/平台/users/ID、providers/平台/groups/ID 或飞书登录名。",
+    "soul_md": "整份替换 SOUL.md。",
+    "agents_md": "整份替换 AGENTS.md。",
+    "user_md": "整份替换 USER.md。",
+    "category": "记忆类别。",
+    "status_filter": "列表状态过滤。",
+    "entry_id": "编辑或删除的记忆编号。",
+    "candidate_id": "待审记忆编号。",
+    "content": "新增或修改的记忆正文。",
+    "asset_id": "目标资产编号。",
+    "conflict_strategy": "同名资产处理方式。",
+    "note": "管理员备注。",
+    "prompt": "派发任务正文。",
+    "title": "任务或治理标题。",
+    "thread_id": "目标会话编号。",
+    "priority": "任务优先级。",
+    "review_id": "待批审核单编号。",
+    "feedback": "批复意见。",
+    "review_type_filter": "按审核类型筛选。",
+    "review_type": "审核类型。",
+    "idempotency_key": "写入防重键。",
+    "include_candidates": "含待审记忆。",
+    "locked": "锁定目标设置。",
+    "lock_memory": "锁定该记忆。",
+    "auto_enable": "配发后启用。",
+    "enabled": "资产开关。",
+    "policy_patch": "更新治理策略。",
+    "patch_override": "批准时覆盖策略。",
+    "payload_override": "覆盖资产请求参数。",
+    "action_match": "至少一项匹配条件。",
+    "expected_revision": "写入前读到的 revision。",
+    "persona_mode": "用户自治、锁定或管理员底线叠加用户正文。",
+    "operation": "记忆操作。",
+    "asset_kind": "资产类型。",
+    "decision": "批准或反馈退回。",
 }
 
 
@@ -148,30 +146,9 @@ class AdminControlsTool(BaseTool):
     model_spec = ToolModelSpec(
         name=TOOL_NAME,
         description=(
-            "管理员专用：查看或修改各用户的 Jev 决策模型使用权（decision_model_allowed）、审计工具使用权（audit_allowed），"
-            "以及是否允许 my-agent 跨用户审计（cross_owner_audit_allowed，只能写在 owner_id=local/main 名下）。"
-            "list_owners/get 查询；set_controls 修改 controls，旧 list/set/changes 仍可用。"
-            "create_user/list_users/get_user/set_user_password/enable_user/disable_user 管理本地账号。"
-            "get_feishu_login_username/set_feishu_login_username/clear_feishu_login_username 管理飞书登录账号名，"
-            "绑定动作还须提供新的 login_username。"
-            "get/set/list_owners、网络策略和飞书账号名管理的 owner_id 可填写规范 Owner ID、open_id、"
-            "登录账号名（如 zhangsan，忽略大小写）或唯一显示名（如 张三）；显示名重名时按候选改用规范 Owner ID。"
-            "user_overview/set_governance_policy/list_user_memories/mutate_user_memory、"
-            "provision_user_assets/toggle_user_asset/dispatch_user_task/list_user_tasks/list_governance_reviews/decide_governance_review"
-            "只管理已登记的普通本地用户，支持记忆审核、资产配发、任务派单和带CAS批复。"
-            "get_user_persona/set_user_persona 管理非管理员目标的 AGENTS.md、SOUL.md、USER.md 与 persona_mode，"
-            "目标可以是本地用户、飞书个人用户或飞书群（规范 Owner ID 或飞书登录账号名）。"
-            "管理员要求修改他人或群的 AGENTS/SOUL/USER 时，先 get_user_persona 读取全文与 revision，"
-            "再直接调用 set_user_persona（带 expected_revision 和完整新正文）；它每次都会弹出本人一键确认，"
-            "确认框显示目标、动作、修订号与正文预览，批准后才写入，不要让管理员手动输入 /agents 等命令。"
-            "只在管理员明确要求时调用 set_user_persona；群人格影响全体群成员，须按管理员原话谨慎修改。"
-            "本地账号专用动作的 user_id 是准确用户名；输出不含密码或散列。"
-            "resources 查看指定 owner 的云资源许可；resource_grant/resource_revoke 按 resource 精确登记/撤销。"
-            "resource 含 provider、resource_type、resource_token、operations；飞书 sheet 操作为 sheet_meta/sheet_read/sheet_append/sheet_update/sheet_add/sheet_rename，"
-            "docx 操作为 document_read/document_append，wiki 定位为 wiki_resolve；不填写密钥。"
-            "list/resources 只读查询；set/resource_grant/resource_revoke 执行管理员已要求的修改，不要自行开启跨用户审计。"
-            "get_network_policy 读取普通用户网络策略、其有效模式和权限摘要；update_network_policy 用此摘要并发保护写入。"
-            "网络策略动作仅在本机管理员前台主会话或已绑定管理员的 IM 私聊中可用。"
+            "仅本机管理员主会话按明确要求操作。list_owners/get 查用户，set_controls 改权限，resources 查资源授权。"
+            "本地账号、记忆、资产、任务与审核治理限本地用户。飞书登录名用 *_feishu_login_username。网络策略先 get_network_policy，仅管理员前台或绑定私聊。"
+            "改他人或群人格先 get_user_persona，再 set_user_persona 带 expected_revision 和所改文件全文，每次须本人确认。群设置影响全群。"
         ),
         input_schema={
             "type": "object",
@@ -179,35 +156,35 @@ class AdminControlsTool(BaseTool):
                 "action": {"type": "string", "enum": ["get", "list_owners", "set_controls", "grant_resource", "revoke_resource",
                     "create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user",
                     "list", "set", "resources", "resource_grant", "resource_revoke", "get_network_policy", "update_network_policy",
-                    *GOVERNANCE_TOOL_ACTIONS, *FEISHU_LOGIN_USERNAME_OPERATIONS.values()], "description": "管理账号、控制、受管治理、网络策略和准确资源许可，兼容旧动作。"},
+                    *GOVERNANCE_TOOL_ACTIONS, *FEISHU_LOGIN_USERNAME_OPERATIONS.values()], "description": "按目标选动作，勿自行开启跨用户审计。"},
                 **_described_governance_schema(),
-                "owner_id": {"type": "string", "description": "get/set、网络策略、飞书账号名管理的目标，可填规范 Owner ID、open_id、登录账号名或唯一显示名；list_owners 可选填以筛选单一目标。网络策略仅接受普通用户。"},
-                "expected_sha256": {"type": "string", "description": "update_network_policy 必填，复制 get_network_policy 返回的 permissions_sha256（64 位摘要或 absent）。"},
-                "expected_owner_id": {"type": "string", "description": "update_network_policy 用登录账号名或显示名指定目标时必填，复制 get_network_policy 返回的 policy.owner_id；该名字已改指他人时拒绝写入。"},
-                "enabled": {"type": "boolean", "description": "更新网络策略、切换用户资产等动作的目标启用状态。网络总开关为 false 时阻止普通用户工具出站。"},
+                "owner_id": {"type": "string", "description": "规范 ID、open_id、登录名或唯一显示名。重名用规范 ID。"},
+                "expected_sha256": {"type": "string", "description": "更新网络必填，复制 permissions_sha256 或 absent。"},
+                "expected_owner_id": {"type": "string", "description": "按名称更新网络须复制 policy.owner_id。"},
+                "enabled": {"type": "boolean", "description": "网络总开关或资产开关。"},
                 "egress": {
                     "type": ["object", "null"],
-                    "description": "update_network_policy 必填。对象为目标策略，null 恢复身份默认。若只改总开关，原样提交读取回执的 network.egress。",
+                    "description": "更新网络必填。null 恢复默认，仅改开关则复制 network.egress。",
                     "properties": {
                         "mode": {"type": "string", "enum": ["open", "public_only", "allowlist"],
-                                 "description": "open 通网且保留永久拦截，public_only 通公网及 allow，allowlist 仅通 allow；省略 mode 的对象按 allowlist。"},
+                                 "description": "开放、仅公网及允许项、仅允许项（默认）。"},
                         "allow": {"type": "array", "items": {"type": "string"}, "description": "允许的主机、地址或网段。"},
-                        "deny": {"type": "array", "items": {"type": "string"}, "description": "禁止的主机、地址或网段。"},
+                        "deny": {"type": "array", "items": {"type": "string"}, "description": "拒绝的主机、地址或网段。"},
                         "denied_ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535},
-                                         "description": "禁止的目标端口。"},
+                                         "description": "禁用端口。"},
                     },
                     "additionalProperties": False,
                 },
-                "user_id": {"type": "string", "description": "本地普通用户名，可由 owner_id 推导。"},
-                "open_id": {"type": "string", "description": "飞书登录账号名管理可用准确的 ou_ 开头的 open_id，与 owner_id 二选一。"},
-                "login_username": {"type": "string", "description": "set_feishu_login_username 必填，目标的新登录账号名。"},
-                "password": {"type": "string", "description": "初始或新密码，至少8位且含大小写字母与数字，不回显。"},
-                "display_name": {"type": "string", "description": "创建时的可选显示名称。"},
-                "quotas": {"type": "object", "description": "创建时的原用户配额。"},
+                "user_id": {"type": "string", "description": "本地用户名。"},
+                "open_id": {"type": "string", "description": "飞书登录名管理用 ou_ 编号，与 owner_id 二选一。"},
+                "login_username": {"type": "string", "description": "绑定时必填新登录名。"},
+                "password": {"type": "string", "description": "初始或新密码，至少 8 位含大小写和数字，勿复述。"},
+                "display_name": {"type": "string", "description": "显示名。"},
+                "quotas": {"type": "object", "description": "创建时的配额。"},
                 "reason": {"type": "string", "description": "停用原因。"},
                 "controls": {
                     "type": "object",
-                    "description": "set_controls 或 create_user 时提交的用户控制布尔开关（与 changes 二选一）。",
+                    "description": "创建或 set_controls 用，与 changes 互斥。",
                     "properties": _control_switch_properties(),
                     "additionalProperties": False,
                     "minProperties": 1,
@@ -217,20 +194,20 @@ class AdminControlsTool(BaseTool):
                     "properties": _control_switch_properties(),
                     "additionalProperties": False,
                     "minProperties": 1,
-                    "description": "set 必填：要修改的开关，值为 true/false；cross_owner_audit_allowed 只能对 local/main 设置。",
+                    "description": "set 的开关变更。",
                 },
-                "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_OWNERS_COUNT, "description": "list 最多列出的用户数，默认 50。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_OWNERS_COUNT, "description": "列表条数，默认 50。"},
                 "resource": {
                     "type": "object",
-                    "description": "grant_resource / revoke_resource（或 resource_grant / resource_revoke）必填的精确云资源许可对象，不含凭据。",
+                    "description": "授予或撤销的精确许可，不填密钥。",
                     "properties": {
-                        "provider": {"type": "string", "description": "云资源所属平台标识（如 feishu）。"},
-                        "resource_type": {"type": "string", "description": "云资源类型（如 sheet、docx、wiki）。"},
-                        "resource_token": {"type": "string", "description": "目标云资源的精确标识 token。"},
+                        "provider": {"type": "string", "description": "平台，如 feishu。"},
+                        "resource_type": {"type": "string", "description": "如 sheet、docx、wiki。"},
+                        "resource_token": {"type": "string", "description": "准确资源标识。"},
                         "operations": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "允许或撤销的资源操作名列表（如 sheet_read、document_read）。",
+                            "description": "如 sheet_read、document_append、wiki_resolve。",
                         },
                     },
                     "required": ["provider", "resource_type", "resource_token", "operations"],
@@ -262,7 +239,7 @@ class AdminControlsTool(BaseTool):
                 '"agents_md":"# 群协作规则\\n- 回答前先确认需求","expected_revision":3}',
             ),
             default_deferred=True,
-            deferred_summary="管理员专用：创建和管理本地用户、决策/审计控制及精确资源授权",
+            deferred_summary="管理账号、授权、网络、人格及受管用户",
         ),
     )
     # LLM: 仅 set_user_persona 归 dangerous 并要求本人一键确认（auto/Full Access 也不免除）；其余动作沿原 read_only/mutating 不弹窗。

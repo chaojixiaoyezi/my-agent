@@ -143,7 +143,7 @@ def test_model_tool_schema_and_original_authenticated_operations(configured):
     assert properties[CATEGORIES] == {
         "type": "array",
         "items": {"type": "string", "minLength": 1},
-        "description": "技能与工具裁剪接入点默认按需收起的可选工具类别名称列表。",
+        "description": "按需加载的工具类别。",
     }
     assert "points.recall.context_policy" not in properties
     read = json.loads(tool.execute({"action": "decision_read", "scope": "thread"}).output)

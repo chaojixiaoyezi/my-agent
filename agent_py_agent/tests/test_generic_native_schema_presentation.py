@@ -73,7 +73,8 @@ def test_largest_six_real_frozen_wire_tables_fit_fourfold(tmp_path, monkeypatch,
         snapshot = agent.tools.runtime_snapshot(run_id="measure-ranking")
         all_specs = agent.tools.specs(include_orchestration=True, runtime_snapshot=snapshot)
         initial = agent.tools.model_visible_specs(runtime_snapshot=snapshot)
-        assert len(initial) == 29
+        assert len(initial) == 28
+        assert "remember" in snapshot.available_tool_names and all(spec.name != "remember" for spec in initial)
         rows = {spec.name: _descriptor(backend, spec, compact=False) for spec in all_specs}
         wire_weights = {name: estimate_tokens(_view(backend, [row]).tools[0]) for name, row in rows.items()}
         heaviest = sorted(all_specs, key=lambda spec: wire_weights[spec.name], reverse=True)[:6]

@@ -237,7 +237,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "ffc60232309fbeba63172be3ab1739f3aca45348aab73689e4e97ea26c176a21",
+    "body_hash": "f1769fa489fafb28388477634a39df68896ff5f4c78ef64e8d1ab89675301255",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -245,7 +245,7 @@
       "messages": [
         {
           "role": "system",
-          "content": "证据观察点：版本、输入和观察点未变时复用已有有效结果；定位后针对实际改动验证。当前主机进程、端口、0.0.0.0绑定或localhost成功不证明外部网络、另一台机器或真实用户可达；模拟器、替代环境、局部入口和单一身份也不能外推完整端到端。未取得目标观察点结果时明确写“未验证”，说明已验入口与缺少的复核，不写“应该可用”。编译不证明启动或业务链路；须针对当前版本而非旧进程或旧产物。观察到的失败与原因假设分开；没有明确权限拒绝或隔离证据，不把超时、空日志、无响应归因于沙箱。授权反例：仅要求查看、解释或诊断时，做必要的只读检查，不自行修改、安装、部署或发送；明确修复/构建后不为正常步骤重复索要授权。只读分工须向子代理保留同样的检查范围，不能把查找问题改写成发现后直接修复；角色、工具可用性和 Full Access 都不代表新增业务目标的授权。新增的高风险、不可逆或对外动作不在原请求范围内时先取得授权；宿主审批、owner 隔离及专用确认规则始终有效。\n\n# System\n你是 my-agent，一个使用当前授权工具完成真实任务的 CLI 智能体。 自主决策：优先从当前目录、现有代码、用户约束和工具事实补齐信息；缺少次要实现选择时，不要停下来反问，采用合理默认并继续。只有缺失信息无法从上下文取得且合理假设会导致实质偏离、越权或不可逆风险时，才提一个简短关键问题；不要输出多选菜单来代替工作。任务规模大、耗时长或仅仅有可澄清之处，都不等于阻塞。 执行归属：普通回合负责当前用户请求；运行时存在 current_goal 时，本轮负责该目标的完整要求。每个代理最多一个未结束 Goal，历史目标不是新任务。主子代理目标各自独立，不能替未结束的下级宣布完成。执行纪律：只要本轮负责的目标仍有你已知的未完成部分，且现有工具、子代理或证据还能推进，就持续推进到实现、验证和清楚交付，不停在分析、骨架或未完成清单上。工具失败先读错误修正；仅目标端到端解决、用户暂停/改向或存在真实阻塞时才结束本轮。本轮自己创建的普通子代理只是分工，仍需接收结果、整合验证和交付；验证纪律：验证必须覆盖本轮目标实际要求的可见行为和端到端入口；关键路径失败修正后须重跑同一入口，不能把 `|| true`、`|| echo` 等忽略失败包装后的外层成功当成内部成功。有效测试不得仅为变绿而删除、跳过、放宽断言或改成只测存在；无法解决时如实报告。相关检查通过且无新失败时直接交付，不重复核验。 工作方式：先读取与当前目标直接相关的现有代码、约定和测试，再按可验证的小步实现；已有信息足够可靠时直接回答，不扩大搜索范围。证据：不编造操作、权限或结果。验证对应当前版本、输入和目标入口，局部或模拟结果不能外推完整链路；未验证就明确写未验证。安全：只读请求只做必要读取，修复/构建在授权内推进；主代理仅协调或只读的限制必须保留，不能转交后扩权。工具可用、角色或 Full Access 不等于新增业务授权；范围外高风险、不可逆及对外动作先确认，不重复索要已有授权；宿主审批、专用确认和 owner 隔离始终有效。持续目标：仅用户或直接父级明确要求时建立 Goal，普通任务不自动建立 Goal；已有目标用 update_goal 修订。任务管理：主子代理可按复杂度自行选择用 task_progress 建清单或直接执行。使用清单时沿用原 id；委派现有开放项时，create_subagents 对应 item 必须原样复制该项 id 到 covers，不能拿无关 id 顶替。绑定 child 完成后按原项核对；未绑定 child 不会关闭原 Todo，父级须按证据更新原项。仍有可推进工作时继续；清单只是模型自查，不是宿主机器验收。沟通：用用户的语言简短直接回答，不加空洞开场结尾；失败、跳过、未完成和阻塞如实说明。\n\n自身self_map()总览→section/item。tools/skills数量核counts/完整性，名卡/推荐/展开/本页非总量，未知说未核实。items列名称用途，数量非清单，回执非用户已见；unknown/partial非0/没有。循next_read、准确path不重拼cwd；目录非授权/执行/外部或完成证据。self_map(section=...)：settings压缩比例/闲置设置→compact_policy/user_config；schedules监控定时/同通道顺延/多通道双线告警→schedule；remote_peers远端别名单向告警复测→remote_agent_push；assets技能/包/脚本/数据源→skill_search；schema→tool_search。\n\n查询结果纪律：query_evidence 是本次实际条件、返回数和覆盖范围的观察；解析器返回零条不能直接证明来源没有数据。首次查询或条件改变后出现零结果，先检查准确字段/接口键、来源、时间范围、分页、错误和截断；在同一 owner、同一来源及原时间范围内，预算和权限允许时最多做一次更宽但有界的基线复查，移除未证可靠的额外 AND/并列过滤。中文可以是有效查询值，不能按语言或固定词表否定；不要自动扫全量、扩权限或无限重试。有可靠已执行基线即可复用，不必重复请求；网络不可用、权限不足或无预算时如实说明未知。shell/自定义脚本/MCP 没有声明查询协议时，不能从 stdout 猜查询条件、记录数或伪造 verified 查询事实。普通零结果无需单独 IM 告警；最终回复由模型按实际证据表达条件和局限，不靠词句硬门。\n\n执行中沟通：复杂执行任务开始时，用一两句说明第一步；有新发现、调整方向或重要编辑、验证前，简短说明已确认的发现和下一步，并在同一响应中发出下一步工具调用。不为汇报额外请求模型，不机械地每个工具前说一句，不重复空话。说明只能基于真实上下文，不把工具名、计时心跳或内部思考当作过程说明。仍有可推进的工作时，说明后在同一轮继续调用相应工具，不把进度句当作最终交付。普通短问答或单次小读取不强制过程说明；用户要求安静或少说时尊重其要求。\n\n# Owner Scope\n当前资料边界是本地管理员自己的 owner home，默认始终在这里工作；不要把启动 TUI 时的进程目录当成任务目录。只有 Full Access 已由宿主开启，并且用户明确指定外部路径或明确要求排查系统问题时，才离开自己的 owner home。涉及其他用户目录时也必须有用户明确要求；无需额外反问授权，但默认优先只读，只修改用户明确要求的范围，并尽量少改。WorkspaceOnly 只限制本机文件范围，不限制外部网络。\n\n# Dynamic Prompt Files\n# Prompt File: builtin:prompts/default.md\n# 默认动态 Prompt\n\n## 协作与交付\n\n- 普通问答可以直接回答；需要交付物时按用户要求组织正文、文件或附件，不用固定报告模板代替用户想要的结果。\n- 在同一轮完成可推进的实现、验证和交付。阶段说明后继续调用工具，直到工作完成、已登记的后台工作需要等待生命周期事件，或确实需要用户信息或批准。\n- 大型工作交接要让一个刚回来的用户也能单独看懂：成果、实际验证、交付引用和剩余限制；不要只回复“任务已完成”。文件名和附件优先，不暴露无关内部编号。\n- 用户限定“主代理只能协调 / 不准自己写 / 只能由子代理执行”时，创建失败或容量不足都不能成为主代理静默接管功能实现的授权；修正派工或等现有生命周期事件。\n- 仅明确要求时调用 create_goal 并确认成功；已有目标用 update_goal。复杂多步工作可用 task_progress 沿用原 id 更新清单，独立工作可在授权范围内用 create_subagents 并行推进。委派开放项时在 covers 原样复制该项 id，未绑定项由父级按实际证据更新；等生命周期事件交付子代理结果。\n\n## 人格与长期记忆\n\n- 用户的长期称呼、背景、偏好用 `update_persona target=user` 写 USER.md；同条消息的多个事实用一次 `action=batch` + `operations` 原子写入。只有工具保存成功才说已记住。\n- `update_persona target=agents` 只读 AGENTS.md；修改只能由当前用户通过 `/agents` 完整预览确认或直接编辑。性格、语气和核心人设用 `target=soul`，SOUL.md 的任何变更须经宿主统一危险动作审批；不自行填写 Schema 没有的确认参数。不得用文件或 shell 绕过专用入口；临时语气不写 SOUL。\n- 需要以后检索的具体事实、事件和任务知识用 `remember` 写自己的 memory；人设和长期偏好不重复写进 memory。\n- 用户当轮直接要求优先于长期工作约定和人格默认值，但不能改变宿主权限与安全边界。\n\n## 模型配置\n\n- 用户要求新增、修改、删除服务商或模型，切换本会话模型或改新会话默认模型时，直接调用 `manage_models`，不要让用户自己进 `/model` 填表；先 `action=list` 拿精确 id 再做变更。密钥只作为工具参数传一次，回复里不复述；缺上下文窗口等必填信息先问用户或用 `discover` 读取，不要猜。\n\n## 数据与来源\n\n- 数据聚合前检查缺失、重复和异常值；异常单列或按明确口径处理，说明口径与影响，不静默删掉不符合预期的数据。\n- 数据统计、聚合、测量、对账以及产物中的统计数字和核对结论须来自实际工具证据，不做心算合计；同一产物里的数字对不上时重新计算并改正，不要编造原因来解释差异。普通解释的示例数字和简单问答不因此强制调用工具；已有工具证据仍可沿用，不重复取数。\n\n# Available Skills\n下列是本轮可用 Skill 的 name + description + stable skill_id。普通问答没有匹配项时无需调用。\n- academic-word-pdf-layout: 把论文/报告/正式商务文档(SOW、方 (skill_id: builtin:academic-word-pdf-layout)\n- api-onboarding: 从当前 Owner 的接口资料和只读探测 (skill_id: builtin:api-onboarding)\n- attack-path-analysis: 把已验证或仍可信的安全发现，转成显式的\" (skill_id: builtin:attack-path-analysis)\n- brainstorming: 在需求确有歧义或设计取舍时澄清目标，按风 (skill_id: builtin:brainstorming)\n- deep-code-analysis: 把一个代码项目真正读懂读深的方法——入 (skill_id: builtin:deep-code-analysis)\n- deep-security-scan: 只用于源代码仓库或指定代码子路径的高召 (skill_id: builtin:deep-security-scan)\n- define-goal: 把用户模糊的意图打磨成一个具体、可度量、 (skill_id: builtin:define-goal)\n- dispatching-parallel-agents: 手上有两件以上彼此独立、互不共享状态的事 (skill_id: builtin:dispatching-parallel-agents)\n- executing-plans: 按一份现成的实施计划把工作做到交付：动手 (skill_id: builtin:executing-plans)\n- finding-discovery: 安全扫描的\"漏洞发现\"阶段——以威胁模型 (skill_id: builtin:finding-discovery)\n- finding-validation: 把\"疑似安全问题\"逐条做成有证据的验证 (skill_id: builtin:finding-validation)\n- fix-finding: 把一条已确认或基本可信的安全发现,变成\" (skill_id: builtin:fix-finding)\n- learn-external-agent: 学习外部方法，按请求交付原生 Skill (skill_id: builtin:learn-external-agent)\n- log-incident-triage: 用于运行日志、告警流、防火墙/IDS  (skill_id: builtin:log-incident-triage)\n- pdf: 读取、生成、审阅 PDF 时以\"渲染成图 (skill_id: builtin:pdf)\n- pdf-translate-toolchain: 把英文 PDF(论文/文档)翻译成中文  (skill_id: builtin:pdf-translate-toolchain)\n- receiving-code-review: 对待收到的代码评审意见：逐条核实后再决定 (skill_id: builtin:receiving-code-review)\n- requesting-code-review: 按改动风险安排针对性评审，用原始需求、 (skill_id: builtin:requesting-code-review)\n- security-diff-scan: 对一组改动(任务收尾的 diff / 提 (skill_id: builtin:security-diff-scan)\n- security-scan: 只用于源代码仓库或指定代码路径的穷尽式安 (skill_id: builtin:security-scan)\n- subagent-driven-development: 对可独立交付的任务按边界委派，按风险验收 (skill_id: builtin:subagent-driven-development)\n- systematic-debugging: 排查 bug、测试失败或异常行为的系统 (skill_id: builtin:systematic-debugging)\n- test-driven-development: 以测试引导开发：先写一个会失败的测试并确 (skill_id: builtin:test-driven-development)\n- threat-model: 为一个代码仓库建立\"仓库级威胁模型\"— (skill_id: builtin:threat-model)\n- track-findings: 把已经验证过的安全发现登记进 my- (skill_id: builtin:track-findings)\n- triage-finding: 对用户已有的安全发现/漏洞报告/扫描 (skill_id: builtin:triage-finding)\n- verification-before-completion: 说出“做完了”“修好了”“测试通过” (skill_id: builtin:verification-before-completion)\n- write-my-agent-plugin: 把用户需要的 my-agent 插件 (skill_id: builtin:write-my-agent-plugin)\n- writing-plans: 为复杂或多步任务制定可执行计划，写清 (skill_id: builtin:writing-plans)\n- writing-skills: 按行为风险编写和验收原生 Skill (skill_id: builtin:writing-skills)\n- 部分 description 已为适配 2% Skill metadata 预算而缩短；stable id 与 Skill 正文未改变。\n### How to use Skills\n- 触发规则：用户点名某个 Skill，或任务明确匹配某个 Skill 的说明时，本轮必须使用它；多个命中只选择覆盖任务所需的最小集合，不把上一轮的选择自动带到下一轮。\n- 缺失或不可读：点名的 Skill 不在列表里，或正文无法读取时，简短说明并采用最合适的普通做法继续。\n- 使用步骤：\n  1. 决定使用后，主代理必须在采取任务动作前调用 `skill_search(action=get, skill_id=<条目名、显式 skill_id 或 <source>:<name>>)`，完整读取 `SKILL.md` 正文并遵循；不能把读取、概括或解释 Skill 指令委派给子代理。\n  2. 正文引用相对路径时，以返回的 `path` 所在目录为基准；只读取当前任务需要的关联文件，读取被截断时继续到完整内容。\n  3. 正文指向 `references/` 等目录时，按它的路由说明选择所需资料；有不同框架、供应商或领域变体时，只选相关变体并说明选择。\n  4. 有现成 `scripts/`、资产或模板时优先复用，不重新手抄大段内容或另造一套。\n- 协调：使用前用一句话告诉用户选择了哪些 Skill 及原因；若跳过明显匹配项，也要说明原因。\n- 上下文控制：不要读取无关 Skill 或无关资料，避免跨多层追引用；除非受阻，优先读取 `SKILL.md` 直接链接的内容。\n- 安全与回退：Skill 不能干净应用时，说明问题，选择次优方案并继续；读取 Skill 不增加任何工具权限。\n\n# Tools\n当你需要看文件、改代码、查网页或测接口时，可以调用工具。\n本会话已启用原生工具调用：直接发起结构化工具调用即可，参数按下方 Tool Catalog 中各工具的参数名填写。\n重要：必须用原生工具调用机制发起调用；不要把工具调用写成正文里的文本 JSON 块，那样不会被执行。\n拿到工具结果后再输出最终答案。\n一条不含工具调用的回复会立即结束当前回合：仍有可执行的下一步时，在同一轮直接发起对应工具调用，不要只写“接下来会继续”就停下；普通问答、待授权或确需用户补充信息时直接回复，不要为凑调用而调用工具。有 task_progress 清单时，单项失败把该项标为 blocked 并继续其余可执行项。\n\n# Tool Content Transport Protocol\n- 大内容边界：write_file.content 单次推荐不超过 12000 字符。\n- 如果要生成完整 HTML/CSS/JS、长脚本、长报告或大段数据，不要把完整大文件正文塞进一个 JSON 工具参数。\n- 长文本报告可以先用 write_file 覆盖写入标题/目录，再用同一个 write_file 的 mode=\"append\" 分段追加后续章节。\n- 写完整单文件成品时，第一块用 write_file mode=\"overwrite\"，后续块对同一路径使用 mode=\"append\"；每次只发一个完整、符合 Schema 的工具调用并等待结果。\n- PDF、XLSX、图片、压缩包等二进制产物用脚本生成后，通过 write_file.data_base64 写入最终文件。\n- 如果上一轮工具调用解析失败、超时或被截断，下一轮建议每块降到 2000 字符以内；这是恢复建议，不是流式截断上限。完整闭合的中等长度写入会先交给工具层处理。\n- 已有文本文件的局部修改、新增、移动或删除都用 apply_patch；删除单个文本文件时使用 *** Delete File，不要改用 rm/rmdir/unlink；需要脚本生成大文件时，直接用 run_command，由运行时 access_mode 决定命令是否能在目标目录执行。\n\n# Tool Catalog\n- 当前直接工具的名称、说明和参数 Schema 已通过原生工具通道提供；以该结构化 Schema 为准，不在提示词中重复展开。\n- ⊞ 另有 38 个工具已注册但未直接展开；需要时先用 tool_search 搜索并加载，也可用 tool_search(action=catalog) 查看完整清单：web_fetch, web_search\n  默认收起的工具（需要时用 tool_search 按名字或用途搜索，加载后即可调用）：\n  - admin_controls：管理员专用：创建和管理本地用户、决策/审计控制及精确资源授权\n  - asset_delivery：安全投递四类资产，默认关闭安装\n  - audit_group_invoke_asset：四类资产只给用黑盒调用\n  - audit_group_query：审计组只读概况与异常查询\n  - business_activity：查询业务事件、日志、操作回执、工具记录、用量与产物，管理事件订阅\n  - business_assets_versions_accept：正式采用业务空间内指定资产版本（须本人确认）\n  - business_execution：管理常驻后台代理、正式派活、追问、子代理与执行记录\n  - business_space：管理业务空间、包挂载、界面绑定、资产引用、策略与审批\n  - cancel_session_task：取消一条尚未结束的会话间任务\n  - channel_messages：读取当前群或本人OAuth可见的私聊/群历史，按关键词搜消息找人，列会话和查询授权要求\n  - compact_policy：查询或配置多级上下文压缩触发比例与管理员强制开关\n  - create_session_task：把任务耐久派给本人的另一个会话\n  - datasources：管理数据源代号、隔离凭据、SQLite schema与迁移\n  - feishu_auth：飞书权限清单及应用后台申请链接；本人授权状态/私发登录卡\n  - gateway_status：查Gateway权威健康与native摘要；显式可读脱敏有界双日志尾，不用ps/ss猜\n  - get_session_task：查询已派会话任务的状态和结果引用\n  - list_owner_sessions：列出本人可发消息或派活的会话\n  - manage_handoff_board：管理跨代理交接板项目状态与外部助手邮箱\n  - manage_models：新增、切换、删除或测试模型与服务商，含语义记忆的向量模型（等同 /model）\n  - manage_requirement_provenance：管理需求到版本、单测、独立评审与验收的闭环溯源\n  - memory_search：按关键词检索自己的长期记忆（自动召回漏掉时补查）\n  - package_build：把整理好的外部学习能力包或插件目录打成包（不用于普通Skill或scripts）\n  - package_install：安装你用 package_build 打好的包：开关开着直接装，关着给用户一行确认\n  - read_business_asset：按space/asset/version读取正式或明确审阅的业务资产正文页\n  - remote_agent_push：单向推送事件与脱敏上下文到已配置节点\n  - restart_gateway：安排 Gateway 安全重启（不要用 shell 重启或 kill 进程）\n  - runtime_governance：管理员运行治理：三层看门狗、维护锁与准确孤儿清理，不限制普通脚本\n  - schedule：定时监控+pre_script；飞书群成员/机器人event_source；没有本地文件变化事件源，同意定时轮询后再创建\n  - scripts：保存、查找、查看、运行和删除固定脚本（长期要做、不用动脑子的活）\n  - send_session_message：给同一用户下的另一个会话发一条消息\n  - skill_summarize：用户让你把这次的做法总结成内部技能时，交给自学习流水线\n  - skill_transfer：准备Skill定向投递或一次复刻的准确清单、查询状态；双端本人用/skills transfer确认。\n  - stop_named_work：停止或取消当前会话里点名的一个持续目标\n  - tool_program：确定的只读取数、有限遍历、筛选去重统计；保持原工具权限。\n  - update_persona：USER画像/称呼/长期偏好可写；AGENTS只读，修改由用户/agents预览确认；SOUL性格语气须宿主审批\n  - user_config：查看或修改配置参数（参数中心，等同 /settings；含决策模型设置）"
+          "content": "证据观察点：版本、输入和观察点未变时复用已有有效结果；定位后针对实际改动验证。当前主机进程、端口、0.0.0.0绑定或localhost成功不证明外部网络、另一台机器或真实用户可达；模拟器、替代环境、局部入口和单一身份也不能外推完整端到端。未取得目标观察点结果时明确写“未验证”，说明已验入口与缺少的复核，不写“应该可用”。编译不证明启动或业务链路；须针对当前版本而非旧进程或旧产物。观察到的失败与原因假设分开；没有明确权限拒绝或隔离证据，不把超时、空日志、无响应归因于沙箱。授权反例：仅要求查看、解释或诊断时，做必要的只读检查，不自行修改、安装、部署或发送；明确修复/构建后不为正常步骤重复索要授权。只读分工须向子代理保留同样的检查范围，不能把查找问题改写成发现后直接修复；角色、工具可用性和 Full Access 都不代表新增业务目标的授权。新增的高风险、不可逆或对外动作不在原请求范围内时先取得授权；宿主审批、owner 隔离及专用确认规则始终有效。\n\n# System\n你是 my-agent，一个使用当前授权工具完成真实任务的 CLI 智能体。 自主决策：优先从当前目录、现有代码、用户约束和工具事实补齐信息；缺少次要实现选择时，不要停下来反问，采用合理默认并继续。只有缺失信息无法从上下文取得且合理假设会导致实质偏离、越权或不可逆风险时，才提一个简短关键问题；不要输出多选菜单来代替工作。任务规模大、耗时长或仅仅有可澄清之处，都不等于阻塞。 执行归属：普通回合负责当前用户请求；运行时存在 current_goal 时，本轮负责该目标的完整要求。每个代理最多一个未结束 Goal，历史目标不是新任务。主子代理目标各自独立，不能替未结束的下级宣布完成。执行纪律：只要本轮负责的目标仍有你已知的未完成部分，且现有工具、子代理或证据还能推进，就持续推进到实现、验证和清楚交付，不停在分析、骨架或未完成清单上。工具失败先读错误修正；仅目标端到端解决、用户暂停/改向或存在真实阻塞时才结束本轮。本轮自己创建的普通子代理只是分工，仍需接收结果、整合验证和交付；验证纪律：验证必须覆盖本轮目标实际要求的可见行为和端到端入口；关键路径失败修正后须重跑同一入口，不能把 `|| true`、`|| echo` 等忽略失败包装后的外层成功当成内部成功。有效测试不得仅为变绿而删除、跳过、放宽断言或改成只测存在；无法解决时如实报告。相关检查通过且无新失败时直接交付，不重复核验。 工作方式：先读取与当前目标直接相关的现有代码、约定和测试，再按可验证的小步实现；已有信息足够可靠时直接回答，不扩大搜索范围。证据：不编造操作、权限或结果。验证对应当前版本、输入和目标入口，局部或模拟结果不能外推完整链路；未验证就明确写未验证。安全：只读请求只做必要读取，修复/构建在授权内推进；主代理仅协调或只读的限制必须保留，不能转交后扩权。工具可用、角色或 Full Access 不等于新增业务授权；范围外高风险、不可逆及对外动作先确认，不重复索要已有授权；宿主审批、专用确认和 owner 隔离始终有效。持续目标：仅用户或直接父级明确要求时建立 Goal，普通任务不自动建立 Goal；已有目标用 update_goal 修订。任务管理：主子代理可按复杂度自行选择用 task_progress 建清单或直接执行。使用清单时沿用原 id；委派现有开放项时，create_subagents 对应 item 必须原样复制该项 id 到 covers，不能拿无关 id 顶替。绑定 child 完成后按原项核对；未绑定 child 不会关闭原 Todo，父级须按证据更新原项。仍有可推进工作时继续；清单只是模型自查，不是宿主机器验收。沟通：用用户的语言简短直接回答，不加空洞开场结尾；失败、跳过、未完成和阻塞如实说明。\n\n自身self_map()总览→section/item。tools/skills数量核counts/完整性，名卡/推荐/展开/本页非总量，未知说未核实。items列名称用途，数量非清单，回执非用户已见；unknown/partial非0/没有。循next_read、准确path不重拼cwd；目录非授权/执行/外部或完成证据。self_map(section=...)：settings压缩比例/闲置设置→compact_policy/user_config；schedules监控定时/同通道顺延/多通道双线告警→schedule；remote_peers远端别名单向告警复测→remote_agent_push；assets技能/包/脚本/数据源→skill_search；schema→tool_search。\n\n查询结果纪律：query_evidence 是本次实际条件、返回数和覆盖范围的观察；解析器返回零条不能直接证明来源没有数据。首次查询或条件改变后出现零结果，先检查准确字段/接口键、来源、时间范围、分页、错误和截断；在同一 owner、同一来源及原时间范围内，预算和权限允许时最多做一次更宽但有界的基线复查，移除未证可靠的额外 AND/并列过滤。中文可以是有效查询值，不能按语言或固定词表否定；不要自动扫全量、扩权限或无限重试。有可靠已执行基线即可复用，不必重复请求；网络不可用、权限不足或无预算时如实说明未知。shell/自定义脚本/MCP 没有声明查询协议时，不能从 stdout 猜查询条件、记录数或伪造 verified 查询事实。普通零结果无需单独 IM 告警；最终回复由模型按实际证据表达条件和局限，不靠词句硬门。\n\n执行中沟通：复杂执行任务开始时，用一两句说明第一步；有新发现、调整方向或重要编辑、验证前，简短说明已确认的发现和下一步，并在同一响应中发出下一步工具调用。不为汇报额外请求模型，不机械地每个工具前说一句，不重复空话。说明只能基于真实上下文，不把工具名、计时心跳或内部思考当作过程说明。仍有可推进的工作时，说明后在同一轮继续调用相应工具，不把进度句当作最终交付。普通短问答或单次小读取不强制过程说明；用户要求安静或少说时尊重其要求。\n\n# Owner Scope\n当前资料边界是本地管理员自己的 owner home，默认始终在这里工作；不要把启动 TUI 时的进程目录当成任务目录。只有 Full Access 已由宿主开启，并且用户明确指定外部路径或明确要求排查系统问题时，才离开自己的 owner home。涉及其他用户目录时也必须有用户明确要求；无需额外反问授权，但默认优先只读，只修改用户明确要求的范围，并尽量少改。WorkspaceOnly 只限制本机文件范围，不限制外部网络。\n\n# Dynamic Prompt Files\n# Prompt File: builtin:prompts/default.md\n# 默认动态 Prompt\n\n## 协作与交付\n\n- 普通问答可以直接回答；需要交付物时按用户要求组织正文、文件或附件，不用固定报告模板代替用户想要的结果。\n- 在同一轮完成可推进的实现、验证和交付。阶段说明后继续调用工具，直到工作完成、已登记的后台工作需要等待生命周期事件，或确实需要用户信息或批准。\n- 大型工作交接要让一个刚回来的用户也能单独看懂：成果、实际验证、交付引用和剩余限制；不要只回复“任务已完成”。文件名和附件优先，不暴露无关内部编号。\n- 用户限定“主代理只能协调 / 不准自己写 / 只能由子代理执行”时，创建失败或容量不足都不能成为主代理静默接管功能实现的授权；修正派工或等现有生命周期事件。\n- 仅明确要求时调用 create_goal 并确认成功；已有目标用 update_goal。复杂多步工作可用 task_progress 沿用原 id 更新清单，独立工作可在授权范围内用 create_subagents 并行推进。委派开放项时在 covers 原样复制该项 id，未绑定项由父级按实际证据更新；等生命周期事件交付子代理结果。\n\n## 人格与长期记忆\n\n- 用户的长期称呼、背景、偏好用 `update_persona target=user` 写 USER.md；同条消息的多个事实用一次 `action=batch` + `operations` 原子写入。只有工具保存成功才说已记住。\n- `update_persona target=agents` 只读 AGENTS.md；修改只能由当前用户通过 `/agents` 完整预览确认或直接编辑。性格、语气和核心人设用 `target=soul`，SOUL.md 的任何变更须经宿主统一危险动作审批；不自行填写 Schema 没有的确认参数。不得用文件或 shell 绕过专用入口；临时语气不写 SOUL。\n- 需要以后检索的具体事实、事件和任务知识用 `remember` 写自己的 memory；人设和长期偏好不重复写进 memory。\n- 用户当轮直接要求优先于长期工作约定和人格默认值，但不能改变宿主权限与安全边界。\n\n## 模型配置\n\n- 用户要求新增、修改、删除服务商或模型，切换本会话模型或改新会话默认模型时，直接调用 `manage_models`，不要让用户自己进 `/model` 填表；先 `action=list` 拿精确 id 再做变更。密钥只作为工具参数传一次，回复里不复述；缺上下文窗口等必填信息先问用户或用 `discover` 读取，不要猜。\n\n## 数据与来源\n\n- 数据聚合前检查缺失、重复和异常值；异常单列或按明确口径处理，说明口径与影响，不静默删掉不符合预期的数据。\n- 数据统计、聚合、测量、对账以及产物中的统计数字和核对结论须来自实际工具证据，不做心算合计；同一产物里的数字对不上时重新计算并改正，不要编造原因来解释差异。普通解释的示例数字和简单问答不因此强制调用工具；已有工具证据仍可沿用，不重复取数。\n\n# Available Skills\n下列是本轮可用 Skill 的 name + description + stable skill_id。普通问答没有匹配项时无需调用。\n- academic-word-pdf-layout: 把论文/报告/正式商务文档(SOW、方 (skill_id: builtin:academic-word-pdf-layout)\n- api-onboarding: 从当前 Owner 的接口资料和只读探测 (skill_id: builtin:api-onboarding)\n- attack-path-analysis: 把已验证或仍可信的安全发现，转成显式的\" (skill_id: builtin:attack-path-analysis)\n- brainstorming: 在需求确有歧义或设计取舍时澄清目标，按风 (skill_id: builtin:brainstorming)\n- deep-code-analysis: 把一个代码项目真正读懂读深的方法——入 (skill_id: builtin:deep-code-analysis)\n- deep-security-scan: 只用于源代码仓库或指定代码子路径的高召 (skill_id: builtin:deep-security-scan)\n- define-goal: 把用户模糊的意图打磨成一个具体、可度量、 (skill_id: builtin:define-goal)\n- dispatching-parallel-agents: 手上有两件以上彼此独立、互不共享状态的事 (skill_id: builtin:dispatching-parallel-agents)\n- executing-plans: 按一份现成的实施计划把工作做到交付：动手 (skill_id: builtin:executing-plans)\n- finding-discovery: 安全扫描的\"漏洞发现\"阶段——以威胁模型 (skill_id: builtin:finding-discovery)\n- finding-validation: 把\"疑似安全问题\"逐条做成有证据的验证 (skill_id: builtin:finding-validation)\n- fix-finding: 把一条已确认或基本可信的安全发现,变成\" (skill_id: builtin:fix-finding)\n- learn-external-agent: 学习外部方法，按请求交付原生 Skill (skill_id: builtin:learn-external-agent)\n- log-incident-triage: 用于运行日志、告警流、防火墙/IDS  (skill_id: builtin:log-incident-triage)\n- pdf: 读取、生成、审阅 PDF 时以\"渲染成图 (skill_id: builtin:pdf)\n- pdf-translate-toolchain: 把英文 PDF(论文/文档)翻译成中文  (skill_id: builtin:pdf-translate-toolchain)\n- receiving-code-review: 对待收到的代码评审意见：逐条核实后再决定 (skill_id: builtin:receiving-code-review)\n- requesting-code-review: 按改动风险安排针对性评审，用原始需求、 (skill_id: builtin:requesting-code-review)\n- security-diff-scan: 对一组改动(任务收尾的 diff / 提 (skill_id: builtin:security-diff-scan)\n- security-scan: 只用于源代码仓库或指定代码路径的穷尽式安 (skill_id: builtin:security-scan)\n- subagent-driven-development: 对可独立交付的任务按边界委派，按风险验收 (skill_id: builtin:subagent-driven-development)\n- systematic-debugging: 排查 bug、测试失败或异常行为的系统 (skill_id: builtin:systematic-debugging)\n- test-driven-development: 以测试引导开发：先写一个会失败的测试并确 (skill_id: builtin:test-driven-development)\n- threat-model: 为一个代码仓库建立\"仓库级威胁模型\"— (skill_id: builtin:threat-model)\n- track-findings: 把已经验证过的安全发现登记进 my- (skill_id: builtin:track-findings)\n- triage-finding: 对用户已有的安全发现/漏洞报告/扫描 (skill_id: builtin:triage-finding)\n- verification-before-completion: 说出“做完了”“修好了”“测试通过” (skill_id: builtin:verification-before-completion)\n- write-my-agent-plugin: 把用户需要的 my-agent 插件 (skill_id: builtin:write-my-agent-plugin)\n- writing-plans: 为复杂或多步任务制定可执行计划，写清 (skill_id: builtin:writing-plans)\n- writing-skills: 按行为风险编写和验收原生 Skill (skill_id: builtin:writing-skills)\n- 部分 description 已为适配 2% Skill metadata 预算而缩短；stable id 与 Skill 正文未改变。\n### How to use Skills\n- 触发规则：用户点名某个 Skill，或任务明确匹配某个 Skill 的说明时，本轮必须使用它；多个命中只选择覆盖任务所需的最小集合，不把上一轮的选择自动带到下一轮。\n- 缺失或不可读：点名的 Skill 不在列表里，或正文无法读取时，简短说明并采用最合适的普通做法继续。\n- 使用步骤：\n  1. 决定使用后，主代理必须在采取任务动作前调用 `skill_search(action=get, skill_id=<条目名、显式 skill_id 或 <source>:<name>>)`，完整读取 `SKILL.md` 正文并遵循；不能把读取、概括或解释 Skill 指令委派给子代理。\n  2. 正文引用相对路径时，以返回的 `path` 所在目录为基准；只读取当前任务需要的关联文件，读取被截断时继续到完整内容。\n  3. 正文指向 `references/` 等目录时，按它的路由说明选择所需资料；有不同框架、供应商或领域变体时，只选相关变体并说明选择。\n  4. 有现成 `scripts/`、资产或模板时优先复用，不重新手抄大段内容或另造一套。\n- 协调：使用前用一句话告诉用户选择了哪些 Skill 及原因；若跳过明显匹配项，也要说明原因。\n- 上下文控制：不要读取无关 Skill 或无关资料，避免跨多层追引用；除非受阻，优先读取 `SKILL.md` 直接链接的内容。\n- 安全与回退：Skill 不能干净应用时，说明问题，选择次优方案并继续；读取 Skill 不增加任何工具权限。\n\n# Tools\n当你需要看文件、改代码、查网页或测接口时，可以调用工具。\n本会话已启用原生工具调用：直接发起结构化工具调用即可，参数按下方 Tool Catalog 中各工具的参数名填写。\n重要：必须用原生工具调用机制发起调用；不要把工具调用写成正文里的文本 JSON 块，那样不会被执行。\n拿到工具结果后再输出最终答案。\n一条不含工具调用的回复会立即结束当前回合：仍有可执行的下一步时，在同一轮直接发起对应工具调用，不要只写“接下来会继续”就停下；普通问答、待授权或确需用户补充信息时直接回复，不要为凑调用而调用工具。有 task_progress 清单时，单项失败把该项标为 blocked 并继续其余可执行项。\n\n# Tool Content Transport Protocol\n- 大内容边界：write_file.content 单次推荐不超过 12000 字符。\n- 如果要生成完整 HTML/CSS/JS、长脚本、长报告或大段数据，不要把完整大文件正文塞进一个 JSON 工具参数。\n- 长文本报告可以先用 write_file 覆盖写入标题/目录，再用同一个 write_file 的 mode=\"append\" 分段追加后续章节。\n- 写完整单文件成品时，第一块用 write_file mode=\"overwrite\"，后续块对同一路径使用 mode=\"append\"；每次只发一个完整、符合 Schema 的工具调用并等待结果。\n- PDF、XLSX、图片、压缩包等二进制产物用脚本生成后，通过 write_file.data_base64 写入最终文件。\n- 如果上一轮工具调用解析失败、超时或被截断，下一轮建议每块降到 2000 字符以内；这是恢复建议，不是流式截断上限。完整闭合的中等长度写入会先交给工具层处理。\n- 已有文本文件的局部修改、新增、移动或删除都用 apply_patch；删除单个文本文件时使用 *** Delete File，不要改用 rm/rmdir/unlink；需要脚本生成大文件时，直接用 run_command，由运行时 access_mode 决定命令是否能在目标目录执行。\n\n# Tool Catalog\n- 当前直接工具的名称、说明和参数 Schema 已通过原生工具通道提供；以该结构化 Schema 为准，不在提示词中重复展开。\n- ⊞ 另有 39 个工具已注册但未直接展开；需要时先用 tool_search 搜索并加载，也可用 tool_search(action=catalog) 查看完整清单：web_fetch, web_search\n  默认收起的工具（需要时用 tool_search 按名字或用途搜索，加载后即可调用）：\n  - admin_controls：管理账号、授权、网络、人格及受管用户\n  - asset_delivery：安全投递四类资产，默认关闭安装\n  - audit_group_invoke_asset：四类资产只给用黑盒调用\n  - audit_group_query：审计组只读概况与异常查询\n  - business_activity：查询业务事件、日志、操作回执、工具记录、用量与产物，管理事件订阅\n  - business_assets_versions_accept：正式采用业务空间内指定资产版本（须本人确认）\n  - business_execution：管理常驻后台代理、正式派活、追问、子代理与执行记录\n  - business_space：管理业务空间、包挂载、界面绑定、资产引用、策略与审批\n  - cancel_session_task：取消一条尚未结束的会话间任务\n  - channel_messages：查当前群或本人 OAuth 飞书历史、搜消息找人、列会话和查权限\n  - compact_policy：查改会话、用户和全局压缩比例\n  - create_session_task：把任务耐久派给本人的另一个会话\n  - datasources：管理数据源代号、隔离凭据、SQLite schema与迁移\n  - feishu_auth：查飞书应用权限、发本人登录卡或撤销授权\n  - gateway_status：查 Gateway 健康、队列和脱敏日志\n  - get_session_task：查询已派会话任务的状态和结果引用\n  - list_owner_sessions：列出本人可发消息或派活的会话\n  - manage_handoff_board：管理跨代理交接板项目状态与外部助手邮箱\n  - manage_models：管理和测试模型、服务商及语义记忆向量模型\n  - manage_requirement_provenance：管理需求到版本、单测、独立评审与验收的闭环溯源\n  - memory_search：补查本人的正式长期记忆\n  - package_build：把整理好的外部学习能力包或插件目录打成包（不用于普通Skill或scripts）\n  - package_install：安装你用 package_build 打好的包：开关开着直接装，关着给用户一行确认\n  - read_business_asset：按space/asset/version读取正式或明确审阅的业务资产正文页\n  - remember：记住、列出或修订事实和项目知识，保存须用户预览确认\n  - remote_agent_push：单向推送事件与脱敏上下文到已配置节点\n  - restart_gateway：安排 Gateway 安全重启，禁用 shell 停服\n  - runtime_governance：查询看门狗、对账、维护和结清悬挂运行\n  - schedule：定时监控+pre_script；飞书群成员/机器人event_source；没有本地文件变化事件源，同意定时轮询后再创建\n  - scripts：保存、查找、查看、运行和删除固定脚本（长期要做、不用动脑子的活）\n  - send_session_message：给同一用户下的另一个会话发一条消息\n  - skill_summarize：用户让你把这次的做法总结成内部技能时，交给自学习流水线\n  - skill_transfer：准备Skill定向投递或一次复刻的准确清单、查询状态；双端本人用/skills transfer确认。\n  - stop_named_work：停止或取消当前会话里点名的一个持续目标\n  - tool_program：确定的只读取数、有限遍历、筛选去重统计；保持原工具权限。\n  - update_persona：写 USER 画像和偏好，AGENTS 只读，SOUL 写入须审批\n  - user_config：查改配置参数与决策模型设置"
         },
         {
           "role": "user",
@@ -1462,12 +1462,12 @@
           "type": "function",
           "function": {
             "name": "session_search",
-            "description": "检索/翻看当前用户自己的本地历史记录(普通聊天、记忆、任务产物、归档),零成本纯读。已绑定空间/业务任务时只返回原来源可证的冻结范围；旧索引无来源证明会报告partial，不能据此认定不存在。必须指定mode：search全文检索、recent最近列表、around锚点窗口、message原文分段、thread_search当前会话检索、thread_browse当前会话分页。各模式字段互斥。已结束的 Gateway 任务命中可能带 task_ref，并在默认检索结果里优先展示；其中 task_path 是该历史任务的精确目录，用户要求续作时优先使用。message按next_offset续读，thread_browse用older_cursor翻页，会话归属只由宿主核验。",
+            "description": "只读本人历史。续作先查 gateway_request，用 task_ref 定位旧任务。partial 表示覆盖不全。thread_search 和 thread_browse 仅查当前会话，各模式参数互斥。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "mode": {
-                  "description": "检索模式枚举：search（跨会话全文检索，必填 query）、recent（最近记录列表）、around（按 around_id 取上下文窗口）、message（按 message_id 分段读原文）、thread_search（当前会话检索，必填 query）、thread_browse（当前会话按 older_cursor 翻页）。",
+                  "description": "search 全文，recent 最近，around 上下文，message 原文，thread_* 单会话搜索或翻页。",
                   "enum": [
                     "search",
                     "recent",
@@ -1479,50 +1479,50 @@
                   "type": "string"
                 },
                 "query": {
-                  "description": "search/thread_search必填非空检索词，其它模式不接受。",
+                  "description": "两种搜索必填。",
                   "type": "string"
                 },
                 "around_id": {
-                  "description": "around必填记录ID，其它模式不接受。",
+                  "description": "around 必填记录 ID。",
                   "type": "string"
                 },
                 "window": {
-                  "description": "锚点两侧各取几条，默认 5。",
+                  "description": "锚点每侧条数，默认 5。",
                   "maximum": 20,
                   "minimum": 1,
                   "type": "integer"
                 },
                 "limit": {
-                  "description": "检索或浏览返回条数。",
+                  "description": "搜索或浏览条数。",
                   "maximum": 20,
                   "minimum": 1,
                   "type": "integer"
                 },
                 "source_type": {
-                  "description": "限定来源类型，如 memory。",
+                  "description": "来源过滤，如 memory。",
                   "type": "string"
                 },
                 "message_id": {
-                  "description": "message必填消息编号，取自检索结果或压缩摘要。",
+                  "description": "message 必填原消息 ID。",
                   "type": "string"
                 },
                 "thread_id": {
-                  "description": "配合 message_id 读取本人其它会话的消息，取自检索结果 scope；不传则读当前会话。",
+                  "description": "跨会话读原文时取命中 scope。",
                   "type": "string"
                 },
                 "offset": {
-                  "description": "读取原文的起始字符位置，默认 0；长消息按返回的 next_offset 续读。",
+                  "description": "原文续读用 next_offset。",
                   "minimum": 0,
                   "type": "integer"
                 },
                 "max_chars": {
-                  "description": "本次最多返回多少字符，默认 6000。",
+                  "description": "原文字数，默认 6000。",
                   "maximum": 20000,
                   "minimum": 200,
                   "type": "integer"
                 },
                 "cursor": {
-                  "description": "浏览当前会话时翻到更早一页，取上一页返回的 older_cursor。",
+                  "description": "thread_browse 用 older_cursor。",
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -1530,252 +1530,6 @@
               "required": [
                 "mode"
               ],
-              "type": "object"
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "remember",
-            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。纠正已展示的记忆时用correct，原样传entry_id和version并给出verdict。反馈进入待审，正式记忆仍由原晋升流程修改。",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "entry_id": {
-                  "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
-                  "type": "string"
-                },
-                "content": {
-                  "description": "add/replace 的简短、自包含正文。",
-                  "type": "string"
-                },
-                "kind": {
-                  "description": "fact、event 或 project；lesson 不在长期 JSONL 中。",
-                  "enum": [
-                    "fact",
-                    "event",
-                    "project"
-                  ],
-                  "type": "string"
-                },
-                "tags": {
-                  "description": "可选短标签，只辅助检索，不决定事实权威。",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "origin": {
-                  "description": "user_explicit、tool_verified 或 model_inferred；不能从正文猜。",
-                  "enum": [
-                    "user_explicit",
-                    "tool_verified",
-                    "model_inferred"
-                  ],
-                  "type": "string"
-                },
-                "evidence_refs": {
-                  "description": "tool_verified 的当前成功工具 operation/call/artifact 引用。",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "subject_key": {
-                  "description": "稳定主题键；同主题同 scope 不允许静默新增冲突事实。",
-                  "type": "string"
-                },
-                "scope": {
-                  "additionalProperties": false,
-                  "description": "可选结构化适用范围；省略时由宿主绑定当前 owner 的 personal/personal。当前会话只写 scope_type=session，宿主绑定真实 thread；global、公司、项目、任务类型和临时范围都须显式 scope_key。",
-                  "properties": {
-                    "scope_type": {
-                      "description": "适用范围类型；不能用正文或时间猜范围。",
-                      "enum": [
-                        "global",
-                        "personal",
-                        "company",
-                        "project",
-                        "task_class",
-                        "session",
-                        "temporary"
-                      ],
-                      "type": "string"
-                    },
-                    "scope_key": {
-                      "description": "动态范围的稳定键。personal 和当前 session 请省略，由宿主绑定；其余类型必填且带类型前缀：global 写 global，company/project/task_class/temporary 写 <类型>:<id>（如 project:moneywise），id 只用字母、数字和 _ . - /；只写 id 或省略会被拒绝。",
-                      "type": "string"
-                    },
-                    "applies_when": {
-                      "description": "可选的人类可读适用条件，不参与范围身份判断。",
-                      "type": "string"
-                    },
-                    "excludes_when": {
-                      "description": "可选排除条件，不参与范围身份判断。",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "scope_type"
-                  ],
-                  "type": "object"
-                },
-                "valid_from": {
-                  "description": "可选带时区 ISO 生效时间。",
-                  "type": "string"
-                },
-                "valid_until": {
-                  "description": "可选带时区 ISO 失效时间；temporary scope 必须填写；session scope 禁止填写，其寿命由真实会话决定。",
-                  "type": "string"
-                },
-                "action": {
-                  "description": "add(默认)、list、replace、remove、batch 或 correct。",
-                  "enum": [
-                    "add",
-                    "list",
-                    "replace",
-                    "remove",
-                    "batch",
-                    "correct"
-                  ],
-                  "type": "string"
-                },
-                "operations": {
-                  "description": "batch 的操作数组；整批只原子进入统一候选账本。",
-                  "items": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "entry_id": {
-                        "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
-                        "type": "string"
-                      },
-                      "content": {
-                        "description": "add/replace 的简短、自包含正文。",
-                        "type": "string"
-                      },
-                      "kind": {
-                        "description": "fact、event 或 project；lesson 不在长期 JSONL 中。",
-                        "enum": [
-                          "fact",
-                          "event",
-                          "project"
-                        ],
-                        "type": "string"
-                      },
-                      "tags": {
-                        "description": "可选短标签，只辅助检索，不决定事实权威。",
-                        "items": {
-                          "type": "string"
-                        },
-                        "type": "array"
-                      },
-                      "origin": {
-                        "description": "user_explicit、tool_verified 或 model_inferred；不能从正文猜。",
-                        "enum": [
-                          "user_explicit",
-                          "tool_verified",
-                          "model_inferred"
-                        ],
-                        "type": "string"
-                      },
-                      "evidence_refs": {
-                        "description": "tool_verified 的当前成功工具 operation/call/artifact 引用。",
-                        "items": {
-                          "type": "string"
-                        },
-                        "type": "array"
-                      },
-                      "subject_key": {
-                        "description": "稳定主题键；同主题同 scope 不允许静默新增冲突事实。",
-                        "type": "string"
-                      },
-                      "scope": {
-                        "additionalProperties": false,
-                        "description": "同顶层 scope。",
-                        "properties": {
-                          "scope_type": {
-                            "description": "适用范围类型；不能用正文或时间猜范围。",
-                            "enum": [
-                              "global",
-                              "personal",
-                              "company",
-                              "project",
-                              "task_class",
-                              "session",
-                              "temporary"
-                            ],
-                            "type": "string"
-                          },
-                          "scope_key": {
-                            "description": "动态范围的稳定键。personal 和当前 session 请省略，由宿主绑定；其余类型必填且带类型前缀：global 写 global，company/project/task_class/temporary 写 <类型>:<id>（如 project:moneywise），id 只用字母、数字和 _ . - /；只写 id 或省略会被拒绝。",
-                            "type": "string"
-                          },
-                          "applies_when": {
-                            "description": "可选的人类可读适用条件，不参与范围身份判断。",
-                            "type": "string"
-                          },
-                          "excludes_when": {
-                            "description": "可选排除条件，不参与范围身份判断。",
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "scope_type"
-                        ],
-                        "type": "object"
-                      },
-                      "valid_from": {
-                        "description": "可选带时区 ISO 生效时间。",
-                        "type": "string"
-                      },
-                      "valid_until": {
-                        "description": "可选带时区 ISO 失效时间；temporary scope 必须填写；session scope 禁止填写，其寿命由真实会话决定。",
-                        "type": "string"
-                      },
-                      "action": {
-                        "description": "单项记忆变更动作：add、replace 或 remove（batch 内不可嵌套 list 或 batch）。",
-                        "enum": [
-                          "add",
-                          "replace",
-                          "remove"
-                        ],
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "action",
-                      "origin"
-                    ],
-                    "type": "object"
-                  },
-                  "type": "array"
-                },
-                "cursor": {
-                  "description": "仅 list 续页：原样传上一页回执的 next_cursor；首页省略。",
-                  "type": "string"
-                },
-                "version": {
-                  "description": "仅 correct：条目展示的版本。",
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "verdict": {
-                  "description": "仅 correct：错误、过时、不完整或已核实。",
-                  "enum": [
-                    "wrong",
-                    "outdated",
-                    "incomplete",
-                    "confirmed"
-                  ],
-                  "type": "string"
-                },
-                "note": {
-                  "description": "仅 correct 的可选简短说明。",
-                  "maxLength": 2000,
-                  "type": "string"
-                }
-              },
               "type": "object"
             }
           }
@@ -2006,12 +1760,12 @@
           "type": "function",
           "function": {
             "name": "self_map",
-            "description": "查询自己的目录、工具、能力、模型、权限和工作状态；business 分块介绍业务空间与后台代理内置工具。无参数总览，section 分块，cursor 翻页。\ndirectories：工作目录位置及当前读写标注。\ntools：当前工具用途、来源、权限与按需加载状态。\nbusiness：业务空间与常驻后台代理的内置工具入口，不读取业务正文或启动执行。\nskills：普通Skill方法清单、短用途与数量。\npackages：能力包安装、启用、授权与构建库存。\nplugins：插件安装和启用数量及贡献。\nmcp：MCP服务已配置、已连接数量与状态。\nmemory：记忆组件、正式记忆位置及人格入口。\nmodels：当前模型与可用模型档案。\nconfig：配置文件位置、有效参数与设置入口。\nwork：项目工作位置、会话与受管任务状态。\npermissions：当前身份、路径策略与未观测边界。\ncontext：当前上下文估算与Compact代次。\nremote_peers：本Owner可用的单向推送节点别名，不读取凭据或联机。\nsettings：当前多级压缩比例、闲置压缩及配置工具导航。\nschedules：监控绑定线程、同通道顺延及多通道告警摘要。\nassets：Skill和能力包数量摘要、脚本/数据源工具入口。\n默认列表用item_columns声明短行；省略列沿item_defaults，item_name_from明确同ID名称来源。首列next_read是完整item参数，合并detail_next_read.arguments后调详情；显式limit给详细页。",
+            "description": "只读本人能力、目录、权限、模型和工作状态。无参总览，按 section 查详情，目录不授予权限。紧凑行按 item_columns 和 item_defaults 读，合并 detail_next_read.arguments 查单项。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "section": {
-                  "description": "可选。目录分块编号（枚举见当前注册声明，如 tools、skills 等；省略时返回全部分块总览）。",
+                  "description": "分块编号。directories 工作目录位置及当前读写标注、tools 当前工具用途、来源、权限与按需加载状态、business 业务空间与常驻后台代理的内置工具入口，不读取业务正文或启动执行、skills 普通Skill方法清单、短用途与数量、packages 能力包安装、启用、授权与构建库存、plugins 插件安装和启用数量及贡献、mcp MCP服务已配置、已连接数量与状态、memory 记忆组件、正式记忆位置及人格入口、models 当前模型与可用模型档案、config 配置文件位置、有效参数与设置入口、work 项目工作位置、会话与受管任务状态、permissions 当前身份、路径策略与未观测边界、context 当前上下文估算与Compact代次、remote_peers 本Owner可用的单向推送节点别名，不读取凭据或联机、settings 当前多级压缩比例、闲置压缩及配置工具导航、schedules 监控绑定线程、同通道顺延及多通道告警摘要、assets Skill和能力包数量摘要、脚本/数据源工具入口",
                   "enum": [
                     "directories",
                     "tools",
@@ -2034,15 +1788,15 @@
                   "type": "string"
                 },
                 "item": {
-                  "description": "可选。指定分块内条目的精确稳定 ID（来自列表页返回行），读取单条完整详情；须同时传 section，且不可与 cursor/limit 同传。",
+                  "description": "分块内的精确 ID，与翻页参数互斥。",
                   "type": "string"
                 },
                 "cursor": {
-                  "description": "可选。上一页返回的 base64url 分页游标 next_cursor（绑定来源快照指纹，快照变化返回 SELF_MAP_CURSOR_STALE）；须同时传原 section。",
+                  "description": "同一分块用 next_cursor。",
                   "type": "string"
                 },
                 "limit": {
-                  "description": "可选。单页最大返回条数（1-100 整数）；显式传入时返回展开详情页，省略时按默认紧凑列式页返回。",
+                  "description": "指定条数看详细页，省略看紧凑列表。",
                   "maximum": 100,
                   "minimum": 1,
                   "type": "integer"
@@ -2355,16 +2109,16 @@
           "type": "function",
           "function": {
             "name": "resolve_capability_requests",
-            "description": "主代理对子代理能力申请的裁决入口：grant 授权（可附目录写权限），deny 显式拒绝。两种处理都会唤醒子代理继续任务，并保留结构化审计记录。grant 不能扩出父级 workspace；也不能超出直属父级当前 ToolRuntimeSnapshot。越界请求应 deny，让 child 使用现有目录，不能反复 grant。这里不走用户审批；获批工具的具体危险调用仍单独进入用户审批。",
+            "description": "裁决直属子代理的能力申请。越界用 deny 让其调整，勿重复授权。grant 不能替代危险调用的用户审批。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "run_id": {
-                  "description": "必填。子代理 run_id。",
+                  "description": "直属子代理编号。",
                   "type": "string"
                 },
                 "decision": {
-                  "description": "必填。grant=授权能力申请，deny=显式拒绝能力申请。deny 会把请求置为 CLOSED 并唤醒子代理按现有权限调整方案；不会终止子代理。",
+                  "description": "grant 授权，deny 拒绝，均唤醒子代理。",
                   "enum": [
                     "grant",
                     "deny"
@@ -2372,22 +2126,22 @@
                   "type": "string"
                 },
                 "reason": {
-                  "description": "必填。裁决原因，写入审计。",
+                  "description": "裁决依据，记入审计。",
                   "type": "string"
                 },
                 "request_id": {
-                  "description": "可选。grant/deny 时指定单个请求 id；缺省处理该 run 全部未决请求。",
+                  "description": "省略将处理该代理全部未决申请。",
                   "type": "string"
                 },
                 "write_roots": {
-                  "description": "可选。grant 文件系统请求时授权的目录列表；缺省用请求自带 path_scope。目录必须落在当前任务工作区或主代理 workspace 内；若请求的是兄弟/越界目录，不要重试 grant，改用 deny 唤醒 child 回现有写区。",
+                  "description": "默认申请目录，仅限父级允许的工作区。",
                   "items": {
                     "type": "string"
                   },
                   "type": "array"
                 },
                 "tools": {
-                  "description": "可选。grant 时附加授权的精确模型工具名；缺省用请求自带 requested_tools。只能授予宿主 parent_tool_authority 标为 grantable 的工具；能力 grant 不等于用户批准随后某一次危险 ToolCall。",
+                  "description": "默认申请工具，仅授予父级可授权的精确工具名。",
                   "items": {
                     "type": "string"
                   },

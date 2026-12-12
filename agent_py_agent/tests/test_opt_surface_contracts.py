@@ -1,5 +1,5 @@
 # LLM: 优化只收敛模型输入，不扩大快照权限；本文件用真实注册、SQLite及原校验器验证，无外部网络或模型调用。
-# 模块用途: 钉住28项原首轮工具（加已批准的收件箱共29项）、单一派工形状、六模式互斥及版本化旧输入边界。
+# 模块用途: 钉住首轮直接可见的 28 项工具（含收件箱）、单一派工形状、六模式互斥及版本化旧输入边界。
 from __future__ import annotations
 
 import json
@@ -26,10 +26,10 @@ def surface_agent(tmp_path):
 
 
 # LLM: 数量与成员同时钉住，不能通过隐藏其它主链工具凑数。ORCH-02（PRO-MSG-031）：未决申请收件箱是已批准的
-#   非延迟工具，默认开启时首轮为原28项加上恰好一个 list_pending_requests 共29项；关掉开关回到原28项且只少这一个，
+#   非延迟工具，默认开启时首轮含 list_pending_requests 共 28 项；关掉开关回到 27 项且只少这一个，
 #   重新打开恢复同一集合。
 # 函数用途: 验证skill反馈首轮稳定、收件箱是唯一新增成员，而三个低频会话工具可搜索加载。
-def test_initial_surface_is_28_plus_the_inbox_and_skill_feedback_never_needs_loading(surface_agent):
+def test_pending_inbox_toggle_keeps_feedback_direct_and_remember_deferred(surface_agent):
     import os
     import time
     from pathlib import Path
@@ -52,9 +52,10 @@ def test_initial_surface_is_28_plus_the_inbox_and_skill_feedback_never_needs_loa
     switch("true", 4)
     reenabled = surface()
 
-    assert len(names) == 29, sorted(names)
+    assert len(names) == 28, sorted(names)
+    assert "remember" in registry.tools and "remember" not in names
     assert names - disabled == {"list_pending_requests"} and disabled <= names
-    assert len(disabled) == 28, sorted(disabled)
+    assert len(disabled) == 27, sorted(disabled)
     assert reenabled == names
     assert "skill_feedback" in names
     assert "list_tools" not in registry.tools

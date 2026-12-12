@@ -33,44 +33,35 @@ from .models import (
 # 函数用途: 声明当前群有界历史、本人会话与消息搜索及覆盖事实，保留默认折叠提示。
 def _model_spec():
     return ToolModelSpec(name="channel_messages", description=(
-        "只读飞书平台可见历史：默认current_group保留当前群范围；个人助手可显式selector=user用本人OAuth。"
-        "先action=status查所需权限/本人授权入口，action=list_chats分页列本人p2p和群，再list指定chat_id。"
-        "按事项找人用action=search（仅selector=user）：query必填，可选chat_type、chat_ids、"
-        "sender_type=user排除机器人消息、start_time/end_time；每条命中带正文、发送者名字、会话名称和类型、时间及会话链接。"
-        "缺授权调用feishu_auth authorize，首次本人同意后宿主自动续期；不借其他用户或群的私人token。"
-        "sender_ids按准确ID匹配，不用昵称或角色猜测。"
-        f"消息 create_time 返回毫秒；list最多七天、五页、200条，search每次最多{SearchLimits.MAX_RESULTS}条，正文每条最多2000字。"
-        "coverage/has_more/next_cursor 明确部分结果与续读；不包含完整话题回复，不创建事件订阅或水位。"
-        "current_group要求机器人在群；本人身份读取不要求机器人在群，仍受应用可用范围和用户权限限制；不向用户索取秘密。"),
+        "只读飞书历史，先 status 查权限。list 读当前群。私聊用 selector=user，先 list_chats 取 chat_id 再 list，或 search 搜消息找人。"
+        "本人授权用 feishu_auth。时间戳 create_time 为毫秒。按 coverage 和 has_more 判断范围，话题回复可能不全。"),
         input_schema={"type": "object", "additionalProperties": False,
             "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": ["list", "list_chats", "search", "status"],
-                    "description": "历史消息只读动作：status 查看当前身份所需飞书权限与授权入口，list_chats（仅 selector=user）分页列出本人可见会话，"
-                                   "list 读取当前群或指定 chat_id 消息，search（仅 selector=user）按关键词搜索本人可见的单聊和群消息。"},
+                    "description": "status 查权限，list 读时段，list_chats 和 search 仅本人。"},
                 "selector": {"type": "string", "enum": ["current_group", "user"],
-                    "description": "默认current_group保持当前群范围；user仅本人私人助手OAuth身份。"},
-                "chat_id": {"type": "string", "description": "仅user list使用本人可见会话的精确chat_id，先list_chats发现。"},
+                    "description": "默认当前群，user 限本人 OAuth。"},
+                "chat_id": {"type": "string", "description": "本人 list 必填 list_chats 的会话编号。"},
                 "chat_types": {"type": "array", "items": {"type": "string", "enum": ["p2p", "group"]},
-                    "description": "仅user list_chats，默认包含p2p和group，不以机器人身份枚举私人会话。"},
+                    "description": "仅 list_chats，默认单聊及群。"},
                 "query": {"type": "string", "minLength": 1, "maxLength": SearchLimits.MAX_QUERY_CHARS,
-                          "description": "仅 user search 必填：搜索关键词，原样交给飞书消息搜索。"},
+                          "description": "search 必填关键词。"},
                 "chat_type": {"type": "string", "enum": ["p2p", "group"],
-                              "description": "仅 user search：p2p 只搜单聊，group 只搜群聊；不传两者都搜。"},
+                              "description": "search 会话类型，默认不限。"},
                 "chat_ids": {"type": "array", "maxItems": SearchLimits.MAX_CHAT_IDS,
                              "items": {"type": "string", "minLength": 1, "maxLength": 256},
-                             "description": "仅 user search：只在这些 list_chats 返回的精确 chat_id 里搜。"},
+                             "description": "search 限定 list_chats 返回的会话。"},
                 "sender_type": {"type": "string", "enum": ["user", "bot"],
-                                "description": "仅 user search：user 只要真人发的（排除机器人消息），bot 只要机器人发的；不传都要。"},
-                "start_time": {"type": "integer", "minimum": 0, "description": "窗口起点，Unix秒；list 必填，search 可选。"},
-                "end_time": {"type": "integer", "minimum": 1, "description": "窗口终点，Unix秒；list 必填且跨度最多七天，search 可选。"},
+                                "description": "search 仅真人或机器人。"},
+                "start_time": {"type": "integer", "minimum": 0, "description": "起始 Unix 秒，list 必填。"},
+                "end_time": {"type": "integer", "minimum": 1, "description": "结束 Unix 秒，list 必填且跨度最多七天。"},
                 "sender_ids": {"type": "array", "maxItems": HistoryLimits.MAX_SENDER_IDS,
                                "items": {"type": "string", "minLength": 1, "maxLength": 256},
-                               "description": "可选发送者精确 ID 过滤列表（按平台用户/open_id 精确匹配，不接受昵称猜测）。"},
+                               "description": "list 按发送者准确 ID 过滤。"},
                 "cursor": {"type": "string", "maxLength": HistoryLimits.MAX_CURSOR_CHARS,
-                           "description": "原样使用同一 action、同一查询条件上次返回的 next_cursor。"},
+                           "description": "同条件传 next_cursor。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": HistoryLimits.MAX_MESSAGES,
-                          "description": f"单次返回的最大消息或会话条数：list/list_chats 为 1 至 {HistoryLimits.MAX_MESSAGES}，"
-                                         f"search 为 1 至 {SearchLimits.MAX_RESULTS}（默认 {SearchLimits.DEFAULT_RESULTS}）。"}}},
+                          "description": f"条数，search 最多 {SearchLimits.MAX_RESULTS}，默认 {SearchLimits.DEFAULT_RESULTS}。"}}},
         hints=ToolModelHints(
             category="capability",
             use_cases=(
@@ -91,7 +82,7 @@ def _model_spec():
                 '{"action":"search","selector":"user","query":"负责人","sender_type":"user","limit":20}',
             ),
             default_deferred=True,
-            deferred_summary="读取当前群或本人OAuth可见的私聊/群历史，按关键词搜消息找人，列会话和查询授权要求",
+            deferred_summary="查当前群或本人 OAuth 飞书历史、搜消息找人、列会话和查权限",
             keywords=("飞书", "群聊", "单聊", "历史", "消息", "搜索"),
         ))
 

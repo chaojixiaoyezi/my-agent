@@ -60,25 +60,25 @@ class SelfMapResponseTooLarge(ValueError):
 # 类用途: 为主会话提供常驻的统一自我目录入口。
 class SelfMapTool(BaseTool):
     _base_spec = ToolModelSpec(
-        name="self_map", description="查询自己的目录、工具、能力、模型、权限和工作状态；business 分块介绍业务空间与后台代理内置工具。无参数总览，section 分块，cursor 翻页。",
+        name="self_map", description="只读本人能力、目录、权限、模型和工作状态。无参总览，按 section 查详情，目录不授予权限。",
         input_schema={"type": "object", "properties": {
             "section": {
                 "type": "string",
-                "description": "可选。目录分块编号（枚举见当前注册声明，如 tools、skills 等；省略时返回全部分块总览）。",
+                "description": "分块编号。",
             },
             "item": {
                 "type": "string",
-                "description": "可选。指定分块内条目的精确稳定 ID（来自列表页返回行），读取单条完整详情；须同时传 section，且不可与 cursor/limit 同传。",
+                "description": "分块内的精确 ID，与翻页参数互斥。",
             },
             "cursor": {
                 "type": "string",
-                "description": "可选。上一页返回的 base64url 分页游标 next_cursor（绑定来源快照指纹，快照变化返回 SELF_MAP_CURSOR_STALE）；须同时传原 section。",
+                "description": "同一分块用 next_cursor。",
             },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100,
-                "description": "可选。单页最大返回条数（1-100 整数）；显式传入时返回展开详情页，省略时按默认紧凑列式页返回。",
+                "description": "指定条数看详细页，省略看紧凑列表。",
             },
         }, "additionalProperties": False},
         hints=ToolModelHints(
@@ -426,6 +426,6 @@ def _registered_spec(base, registry):
         **({"enum": [row.id for row in descriptors]} if descriptors else {}),
     }
     properties = base.input_schema["properties"] | {"section": selector}
-    description = base.description + "\n" + "\n".join(row.id + "：" + (row.purpose or row.title) + "。" for row in descriptors)
-    description += "\n默认列表用item_columns声明短行；省略列沿item_defaults，item_name_from明确同ID名称来源。首列next_read是完整item参数，合并detail_next_read.arguments后调详情；显式limit给详细页。"
+    description = base.description + "紧凑行按 item_columns 和 item_defaults 读，合并 detail_next_read.arguments 查单项。"
+    selector["description"] += "、".join(row.id + " " + (row.purpose or row.title) for row in descriptors)
     return replace(base, description=description, input_schema=base.input_schema | {"properties": properties}, schema_hash="")

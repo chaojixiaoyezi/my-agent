@@ -52,7 +52,7 @@ def test_open_registration_schema_and_unknown_section_are_read_free(map_case):
     _, registry, tool = map_case
     registry.register(SectionDescriptor('future', '未来领域', 1, lambda _: pytest.fail('reader executed'), '公开用途'))
     assert tool.model_spec.input_schema['properties']['section']['enum'] == ['future']
-    assert '公开用途' in tool.model_spec.description
+    assert 'future 公开用途' in tool.model_spec.input_schema['properties']['section']['description']
     with pytest.raises(ValueError):
         registry.register(SectionDescriptor('future', '重复', 2, lambda _: None))
     result, value = _query(map_case, {'section': 'absent'})
