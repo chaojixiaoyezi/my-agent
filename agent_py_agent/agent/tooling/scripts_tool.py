@@ -37,7 +37,12 @@ from ..assets.descriptor import (
 )
 from ..assets.lookup import asset_page
 from ..assets.revision_history import blob_get, delete_draft, get_draft, latest_version, save_draft
-from ..assets.script_store import ScriptStore, _logic_ref
+from ..assets.script_effects import (
+    SCRIPT_EFFECTS_KEY,
+    SCRIPT_SAVE_EFFECTS,
+    script_effects,
+)
+from ..assets.script_store import ScriptStore, _logic_ref, script_logic_changed
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
 from .input_schema import validate_tool_input
@@ -57,7 +62,7 @@ _SCRIPTS_READ_ACTIONS = ("find", "view")
 _SCRIPTS_DANGEROUS_ACTIONS = ("run", "delete")
 
 _OFFLINE_TRIAL_HINT = (
-    '开发时先用 run 传 script_id、test_mode="offline" 和测试用的 inputs。'
+    '写入或发送的脚本用 run 传 test_mode="offline" 和测试 inputs。'
     '离线试跑只写临时目录，不联网、不用凭据或数据源、不投递。正式运行省略 test_mode。'
 )
 
@@ -66,7 +71,7 @@ _SCRIPTS_DESCRIPTION = (
     "长期要做、不用动脑子的活（如定时拉取数据、巡检状态、核对账目）保存为固定脚本重复使用；修改脚本直接再次 save 覆盖。\n"
     "- 工作流已去掉，不能直接运行。用户点名旧工作流时，先用 find 按原名或 ID 只读查步骤，不用翻文件；\n"
     "- 只查这个名字或 ID 用 find(query=全名或ID, exact=true)，已知 ID 看代码直接 view。确认没有就只答不存在，不列近似项。\n"
-    "- 写新脚本前用 find(query=用途) 搜索。保存后要试跑，用 save 返回的 script_id 直接 run 一次。\n"
+    '- 写新脚本前用 find(query=用途) 搜索。save 保存代码必填 effects。只读脚本直接 run 试跑，写入或发送的脚本用 test_mode="offline" 试跑。\n'
     "- 监控脚本修复只在用户回复后决定。先 view 查 pending_repairs，核对监控和轮次，再用 save 的 repair 处理，不要重写代码。\n"
     "- 脚本出错时必须在 stderr 写清失败项、失败在哪一步及原因，并以非零状态退出；\n"
     "- 结果不完整或被截断一律算出错；\n"
@@ -239,6 +244,14 @@ def _validate_scripts_params(tool, params):
             failure_stage="validation",
             next_action=msg,
         )
+    saving_code = action == "save" and "repair" not in norm_params
+    if saving_code and SCRIPT_EFFECTS_KEY not in norm_params:
+        from ..contracts.error_taxonomy import error_contract
+
+        code = "SCRIPT_EFFECTS_REQUIRED"
+        hint = error_contract(code).recovery_hint
+        return _outcome("scripts", {"error": hint, "error_code": code, "effect_outcome": "not_started", "next_action": hint},
+                        False, code, failure_stage="validation")
     forbidden_by_action = {
         "find": ("script_id", "description", "code", "interpreter", "inputs", "credentials", "timeout_seconds"),
         "view": ("query", "description", "code", "interpreter", "inputs", "credentials", "timeout_seconds"),
@@ -247,6 +260,8 @@ def _validate_scripts_params(tool, params):
         "delete": ("query", "description", "code", "interpreter", "inputs", "credentials", "timeout_seconds"),
     }
     extra_used = [k for k in forbidden_by_action.get(action, ()) if norm_params.get(k) is not None]
+    if not saving_code and SCRIPT_EFFECTS_KEY in norm_params:
+        extra_used.append(SCRIPT_EFFECTS_KEY)
     if action != "find":
         extra_used.extend(k for k in ("limit", "offset", "exact") if k in norm_params)
     if action != "run" and "test_mode" in norm_params:
@@ -642,6 +657,10 @@ def _build_scripts_spec():
                 "maxLength": 4000,
                 "description": "保存代码时必填：用一两句大白话写清脚本做什么、什么时候用。",
             },
+            SCRIPT_EFFECTS_KEY: {
+                "type": "string", "enum": list(SCRIPT_SAVE_EFFECTS),
+                "description": "保存代码必填。只读或计算用 read_only，写文件、改数据或发消息用 external。",
+            },
             "code": {
                 "type": "string",
                 "minLength": 1,
@@ -691,7 +710,7 @@ def _build_scripts_spec():
         examples=(
             '{"action":"find","query":"检查订单异常"}',
             '{"action":"find","query":"check_orders","exact":true}',
-            '{"action":"save","script_id":"check_orders","description":"拉取待处理异常订单，无异常不输出","code":"print(\\"{}\\")\\n"}',
+            '{"action":"save","effects":"read_only","script_id":"check_orders","description":"拉取待处理异常订单，无异常不输出","code":"print(\\"{}\\")\\n"}',
             '{"action":"run","script_id":"check_orders","inputs":{},"credentials":["https://ops.example.com"]}',
         ),
     )
@@ -953,6 +972,36 @@ def _runtime_error_message(
     return f'脚本运行失败（{code or "SCRIPT_FAILED"}）：{exec_msg or "请检查脚本参数与运行环境。"}'
 
 
+def _read_run_definition(active_store, resolved_home, resolved_ws, script_id):
+    from ..workflows.script_runner import _EntrypointMissing, load_script
+
+    try:
+        old = active_store.get_script(script_id)
+        if old is None:
+            _, old = load_script(resolved_home, script_id, workspace_root=resolved_ws)
+        return old
+    except _EntrypointMissing:
+        return _prestart_error(
+            "RESOURCE_NOT_FOUND",
+            f'脚本不存在：未找到 script_id="{script_id}" 的固定脚本，脚本未启动。'
+            '请先调用 scripts(action="find", query="...") 查找现成脚本，或用 scripts(action="save", ...) 新建。',
+        )
+    except OSError as exc:
+        reason = type(exc).__name__ + (f"，errno={exc.errno}" if exc.errno is not None else "")
+        return _prestart_error(
+            "READ_FAILED",
+            f'无法读取脚本 "{script_id}" 的定义（{reason}），脚本未启动。请核对定义文件的读取权限和存储状态后再试。',
+            extra={"stage": "definition_read", "failure_stage": "runtime_gate"},
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        if "脚本代码文件缺失" in str(exc):
+            return _prestart_error(
+                "ENTRYPOINT_MISSING",
+                f'脚本代码缺失：固定脚本 "{script_id}" 的入口文件缺失，脚本未启动。请用 scripts(action="save", script_id="{script_id}", ...) 重新保存。',
+            )
+        return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
+
+
 def execute_fixed_script(
     *,
     owner_home: Path,
@@ -978,8 +1027,6 @@ def execute_fixed_script(
     from ..workflows.script_runner import (
         ScriptCredentialLease,
         ScriptRunner,
-        _EntrypointMissing,
-        load_script,
     )
     from .sandbox import SandboxUnavailable
 
@@ -1061,30 +1108,9 @@ def execute_fixed_script(
     resolved_ws = Path(workspace_root).absolute() if workspace_root is not None else None
     base_runner = runner if runner is not None else ScriptRunner(resolved_home, workspace_root=resolved_ws)
     active_store = store if store is not None else ScriptStore(resolved_home, workspace_root=resolved_ws)
-    try:
-        old = active_store.get_script(script_id)
-        if old is None:
-            _, old = load_script(resolved_home, script_id, workspace_root=resolved_ws)
-    except _EntrypointMissing:
-        return _prestart_error(
-            "RESOURCE_NOT_FOUND",
-            f'脚本不存在：未找到 script_id="{script_id}" 的固定脚本，脚本未启动。'
-            '请先调用 scripts(action="find", query="...") 查找现成脚本，或用 scripts(action="save", ...) 新建。',
-        )
-    except OSError as exc:
-        reason = type(exc).__name__ + (f"，errno={exc.errno}" if exc.errno is not None else "")
-        return _prestart_error(
-            "READ_FAILED",
-            f'无法读取脚本 "{script_id}" 的定义（{reason}），脚本未启动。请核对定义文件的读取权限和存储状态后再试。',
-            extra={"stage": "definition_read", "failure_stage": "runtime_gate"},
-        )
-    except (ValueError, KeyError, TypeError) as exc:
-        if "脚本代码文件缺失" in str(exc):
-            return _prestart_error(
-                "ENTRYPOINT_MISSING",
-                f'脚本代码缺失：固定脚本 "{script_id}" 的入口文件缺失，脚本未启动。请用 scripts(action="save", script_id="{script_id}", ...) 重新保存。',
-            )
-        return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
+    old = _read_run_definition(active_store, resolved_home, resolved_ws, script_id)
+    if isinstance(old, tuple):
+        return old
 
     if old.get("enabled", True) is False:
         err = AssetDisabledError("script", script_id, scope_layer=old.get("scope_layer", "owner"))
@@ -1269,9 +1295,9 @@ def execute_fixed_script(
         }
         if started and not ok and effect_outcome == "unknown" and not offline_test:
             advice = (
-                f'{err_msg.rstrip("。")}。请向用户说明脚本已启动，外部结果未确认。'
-                f'请核对目标系统的写入记录、消息投递回执和 script_data/{script_id}/ 中的进度。'
-                '确认前勿重跑，修改脚本也无法确认上次的结果。'
+                f'{err_msg.rstrip("。")}。脚本已启动，外部结果未确认。'
+                f'请用只读调用或只读脚本核对目标系统的写入记录、投递回执和 script_data/{script_id}/ 中的进度。'
+                '确认前勿重跑。确认未生效再修正后运行，已生效或仍无法确认就如实汇报。'
             )
             details["next_action"] = turn_red.public_text(advice) if turn_red is not None else advice
         if offline_test:
@@ -1403,7 +1429,7 @@ def _record_repair_proposal(tool, params, old, refusal):
     latest = latest_version(home, 'script', script_id)
     payload = {'repair_job_id': run['job_id'], 'repair_run_id': claim.run_id,
                'base_revision': old['revision'], 'base_logic': _logic_ref(old),
-               'options': {key: params[key] for key in ('description', 'interpreter', 'timeout_seconds') if key in params}}
+               'options': {key: params[key] for key in ('description', SCRIPT_EFFECTS_KEY, 'interpreter', 'timeout_seconds') if key in params}}
     draft = save_draft(home, 'script', script_id, payload=payload, code=params['code'].encode(),
                        base_version=latest['version'] if latest else None)
     repo.record_script_repair(claim, {'state': 'staged', 'script_id': script_id,
@@ -1573,6 +1599,46 @@ class ScriptsTool(BaseTool):
             if callable(self.workspace_root_provider)
             else self.workspace_root or getattr(self.runner, "workspace_root", None)
         )
+
+    def _foreground(self):
+        bound = self.run_params_provider() if callable(self.run_params_provider) else None
+        return bound is not None and not unattended_run(bound)
+
+    @contextlib.contextmanager
+    def bind_operation_inputs(self, arguments):
+        """先冻结真实执行内容，防止占位后改版导致运行的脚本和防重键不符。"""
+        from ..workflows.datasource_runtime import bind_script_execution_record
+
+        if arguments.get("action") != "run" or "test_mode" in arguments or not self._foreground():
+            yield None
+            return
+        params, error = _normalize_legacy_script_params(arguments)
+        if error is not None:
+            yield error
+            return
+        key = params["script_id"].strip()
+        workspace = self._workspace_root()
+        record = _read_run_definition(self._store(), self.owner_home, workspace, key)
+        if isinstance(record, tuple):
+            result, details = record
+            body = {**result.to_dict(), **details, "script_id": key, "stderr": "", "error": result.error_message}
+            yield _outcome("scripts", body, False, result.error_code, next_action=result.error_message)
+            return
+        # 改调用超时、补空参数或只改说明都不能解除原写入的防重。业务输入及凭据目标按实际顺序参与。
+        with bind_script_execution_record(self.owner_home, key, workspace, record):
+            yield {"action": "run", "script_id": key, "definition": execution_definition_ref(record, kind="script"),
+                   "inputs": params.get("inputs") or {}, "credentials": [v.strip() for v in params.get("credentials", [])],
+                   "credential_ref": params.get("credential_ref")}
+
+    def can_verify_unknown(self, arguments, result):
+        # 只允许前台核对已有操作账的未决外部效果。取消、清理未确认和账本故障仍由原停止门处理。
+        details = result.metadata.get("handler_details") or {}
+        basis = (details.get("escalation_context") or {}).get("effect_basis")
+        return (arguments.get("action") == "run" and "test_mode" not in arguments and self._foreground()
+                and result.failure_stage == "effect_reconciliation" and result.reported_error_code != "CANCELLED"
+                and result.operation is not None and result.operation.status == "unknown"
+                and details.get("started") is True and details.get("cleanup_failed") is False
+                and basis in ("undetermined", "delivery_unverified"))
 
     def effective_resource_scopes(
         self,
@@ -1822,6 +1888,7 @@ class ScriptsTool(BaseTool):
                 "script_id": script_id,
                 "description": desc_text,
                 "code": old["code"],
+                SCRIPT_EFFECTS_KEY: script_effects(old),
                 "interpreter": old.get("interpreter", "python3"),
                 "timeout_seconds": old.get("timeout_seconds", 120),
             }
@@ -1871,6 +1938,8 @@ class ScriptsTool(BaseTool):
                 raw_def["enabled"] = False
         descriptor = asset_descriptor_from_definition(raw_def, script_id, "script")
         metadata, stripped = model_metadata(descriptor.metadata)
+        if SCRIPT_EFFECTS_KEY in params:
+            metadata[SCRIPT_EFFECTS_KEY] = params[SCRIPT_EFFECTS_KEY]
         descriptor = replace(descriptor, metadata=metadata)
         options = {
             "entrypoint": params.get("entrypoint") or prior.get("entrypoint") or "main.py",
@@ -1889,7 +1958,7 @@ class ScriptsTool(BaseTool):
         save_kwargs = dict(options)
         if "expected_revision" in params and params["expected_revision"] is not None:
             save_kwargs["expected_revision"] = params["expected_revision"]
-        changed = bool(prior) and _logic_ref(descriptor.to_dict() | options | {"code": code}) != _logic_ref(prior)
+        changed = bool(prior) and script_logic_changed(prior, descriptor.to_dict() | options | {"code": code})
         note = monitor_content_update_note(self.owner_home, "script", script_id) if changed else ""
         saved = _plain(self._store().save_script(descriptor, code, **save_kwargs))
         if changed and self.agent is not None:
@@ -1906,7 +1975,9 @@ class ScriptsTool(BaseTool):
             "interpreter": saved.get("interpreter", options["interpreter"]),
             "timeout_seconds": saved.get("timeout_seconds", options["timeout_seconds"]),
             "revision": saved.get("revision", 1),
-            "test_hint": _OFFLINE_TRIAL_HINT,
+            SCRIPT_EFFECTS_KEY: script_effects(saved),
+            "test_hint": ("只读脚本可直接 run 试跑，失败后根据 stderr 和退出码修正再试。"
+                          if script_effects(saved) == "read_only" else _OFFLINE_TRIAL_HINT),
         }
         if note:
             out["monitor_usage_note"] = note

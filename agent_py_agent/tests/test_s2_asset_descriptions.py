@@ -47,7 +47,7 @@ def _ok(tool, params):
 # 函数用途: 准备脚本 sum。
 def _register_script(home):
     tool = ScriptsTool(home)
-    return tool, _ok(tool, {'action': 'save', 'script_id': 'sum', 'code': 'print(1)\n',
+    return tool, _ok(tool, {'action': 'save', 'effects': 'read_only', 'script_id': 'sum', 'code': 'print(1)\n',
                             'description': '汇总脚本：输出 result'})
 
 
@@ -55,7 +55,7 @@ def _register_script(home):
 # 函数用途: 验证固定脚本的 save 描述持久化。
 def test_script_r2_create_logic_change_and_description_only(owner_home):
     tool = ScriptsTool(owner_home)
-    missing_desc = tool.execute({'action': 'save', 'script_id': 'sum', 'code': 'print(1)\n'})
+    missing_desc = tool.execute({'action': 'save', 'effects': 'read_only', 'script_id': 'sum', 'code': 'print(1)\n'})
     assert not missing_desc.ok and missing_desc.effect_outcome == 'not_started'
     assert ScriptStore(owner_home).get_script('sum') is None
     _, created = _register_script(owner_home)
@@ -63,13 +63,13 @@ def test_script_r2_create_logic_change_and_description_only(owner_home):
     block = read_description_block(owner_home, 'script', 'sum')
     assert block['text'] == '汇总脚本：输出 result' and block['revision'] == 1
     assert block['updated_by']['kind'] == 'agent' and block['source'] == 'agent'
-    missing_update = tool.execute({'action': 'save', 'script_id': 'sum', 'code': 'print(2)\n'})
+    missing_update = tool.execute({'action': 'save', 'effects': 'read_only', 'script_id': 'sum', 'code': 'print(2)\n'})
     assert not missing_update.ok and missing_update.effect_outcome == 'not_started'
     assert ScriptStore(owner_home).get_script('sum')['code'] == 'print(1)\n'
-    only = _ok(tool, {'action': 'save', 'script_id': 'sum', 'code': 'print(1)\n', 'description': '汇总脚本：输出 result（新措辞）'})
+    only = _ok(tool, {'action': 'save', 'effects': 'read_only', 'script_id': 'sum', 'code': 'print(1)\n', 'description': '汇总脚本：输出 result（新措辞）'})
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 2
     assert only['revision'] >= 2
-    logic = _ok(tool, {'action': 'save', 'script_id': 'sum', 'code': 'print(3)\n', 'description': '输出 3'})
+    logic = _ok(tool, {'action': 'save', 'effects': 'read_only', 'script_id': 'sum', 'code': 'print(3)\n', 'description': '输出 3'})
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 3
     assert 'asset_description' not in (ScriptStore(owner_home).get_script('sum').get('metadata') or {})
     assert logic['revision'] >= only['revision']

@@ -54,7 +54,7 @@ def test_scripts_search_finds_the_weekly_report_first(tmp_path, monkeypatch, ide
                      root_user_prompt="建好统计脚本和周报")
     with host_turn_scope(agent, "", seed, reason="seed", tool_rounds=1) as turn:
         for asset_id, name, text in [*COMMON, WEEKLY]:
-            _ok(_tool(agent, "scripts", action="save", script_id=asset_id, code=CODE_V1, description=f"{name}：{text}"))
+            _ok(_tool(agent, "scripts", action="save", effects="read_only", script_id=asset_id, code=CODE_V1, description=f"{name}：{text}"))
         turn.runtime_status = "ok"
     scripts = _ok(_tool(agent, "scripts", action="find", query=QUERY))["scripts"]
     assert scripts[0]["script_id"] == "weekly" and "周报" in scripts[0]["description"]

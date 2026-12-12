@@ -30,7 +30,11 @@ from ..assets.descriptor import (
     output_contract_fields,
 )
 from ..assets.revision_history import AssetHistoryError, materialize_script
-from ..assets.script_effects import classify_started_failure, script_effects
+from ..assets.script_effects import (
+    allows_external_effects,
+    classify_started_failure,
+    script_effects,
+)
 from ..assets.script_store import ScriptDrawerError, ScriptStore, prepare_script_drawer
 from ..attempt.egress_broker import SandboxEgressPlan, plan_sandbox_egress
 from ..attempt.sandbox import (
@@ -2185,6 +2189,9 @@ class ScriptRunner:
                 output, intents, error = parse_envelope(stdout, contract)
             if cleanup:
                 error = error or 'SCRIPT_CLEANUP_ERROR'
+            if not error and intents and not offline_test and not allows_external_effects(metadata):
+                error = 'SCRIPT_DELIVERY_REQUEST_INVALID'
+                stderr = 'read_only 脚本不能发送消息，未投递。请移除投递请求，或确认需要发送后用 effects="external" 重新保存。'
             if not error:
                 # 数字口令替换后可能不再是合法 JSON，先按原合同解析，再脱敏交付。
                 if variants and intents:

@@ -37,7 +37,7 @@ def _seeded(tmp_path, monkeypatch, identity, *, self_repair=False):
     seed = RunParams(run_id="seed", request_id="seed", attempt_id="seed", save=False, source="gateway",
                      root_user_prompt="建好邮箱巡检：脚本和监控")
     with host_turn_scope(agent, "", seed, reason="seed", tool_rounds=1) as turn:
-        _ok(_tool(agent, "scripts", action="save", script_id="check_mail",
+        _ok(_tool(agent, "scripts", action="save", effects="read_only", script_id="check_mail",
                   code=CODE_V1, description="检查邮箱是否可用"))
         turn.runtime_status = "ok"
     request = SchedulerJobCreateRequest(
@@ -82,20 +82,23 @@ def _in_run(agent, source, prompt, calls, *, run_id=None, request_id=None):
 @pytest.mark.parametrize("identity", IDENTITIES)
 def test_unattended_round_cannot_change_fixed_assets(tmp_path, monkeypatch, identity):
     agent, job_id = _seeded(tmp_path, monkeypatch, identity)
-    script_update, script_delete, new_script = _in_run(
+    script_update, effects_update, script_delete, new_script = _in_run(
         agent, "background_main_agent", "资产需要修复", [
-            lambda: _tool(agent, "scripts", action="save", script_id="check_mail", code=CODE_V2,
+            lambda: _tool(agent, "scripts", action="save", effects="read_only", script_id="check_mail", code=CODE_V2,
                           description="检查邮箱是否可用（v2）"),
+            lambda: _tool(agent, "scripts", action="save", effects="external", script_id="check_mail", code=CODE_V1,
+                          description="检查邮箱是否可用"),
             lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
-            lambda: _tool(agent, "scripts", action="save", script_id="probe_new",
+            lambda: _tool(agent, "scripts", action="save", effects="read_only", script_id="probe_new",
                           code=CODE_V1, description="新建的临时探针"),
         ])
-    for pair in (script_update, script_delete):
+    for pair in (script_update, effects_update, script_delete):
         payload = _refused(pair, unattended=True)
         assert payload["monitors"] == [job_id] and payload["monitors_without_self_repair"] == [job_id]
         assert "allow_self_repair" in payload["next_action"]
     _ok(new_script)
     stored = _ok(_tool(agent, "scripts", action="view", script_id="check_mail"))
+    assert stored["effects"] == "read_only"
     assert stored["code"] == CODE_V1 and stored["description"] == "检查邮箱是否可用"
 
 
@@ -103,13 +106,13 @@ def test_unattended_round_cannot_change_fixed_assets(tmp_path, monkeypatch, iden
 def test_user_turn_changes_directly_and_deleting_what_is_in_use_waits_for_the_answer(tmp_path, monkeypatch, identity):
     agent, job_id = _seeded(tmp_path, monkeypatch, identity)
     changed, quoted, held, held_again, scratch, scratch_delete = _in_run(agent, "gateway", USER_TEXT, [
-        lambda: _tool(agent, "scripts", action="save", script_id="check_mail",
+        lambda: _tool(agent, "scripts", action="save", effects="read_only", script_id="check_mail",
                       code=CODE_V2, description="v2"),
-        lambda: _tool(agent, "scripts", action="save", script_id="check_mail", code=CODE_V1,
+        lambda: _tool(agent, "scripts", action="save", effects="read_only", script_id="check_mail", code=CODE_V1,
                       description="v1", change_basis="你直接把 check_mail 脚本改好吧"),
         lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
         lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
-        lambda: _tool(agent, "scripts", action="save", script_id="scratch",
+        lambda: _tool(agent, "scripts", action="save", effects="read_only", script_id="scratch",
                       code=CODE_V1, description="没人用的临时脚本"),
         lambda: _tool(agent, "scripts", action="delete", script_id="scratch"),
     ], run_id="turn-1")
@@ -138,7 +141,7 @@ def test_user_turn_changes_directly_and_deleting_what_is_in_use_waits_for_the_an
 def test_self_repair_monitor_lets_unattended_round_fix(tmp_path, monkeypatch, identity):
     agent, job_id = _seeded(tmp_path, monkeypatch, identity, self_repair=True)
     (script_update,) = _in_run(agent, "background_main_agent", "资产需要修复", [
-        lambda: _tool(agent, "scripts", action="save", script_id="check_mail", code=CODE_V2, description="v2"),
+        lambda: _tool(agent, "scripts", action="save", effects="read_only", script_id="check_mail", code=CODE_V2, description="v2"),
     ])
     _ok(script_update)
 

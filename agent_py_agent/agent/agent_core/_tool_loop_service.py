@@ -3906,7 +3906,8 @@ def _inspect_unknown_original_operation(agent, record):
         if (not isinstance(snapshot, ToolRuntimeSnapshot) or snapshot.run_id != scope.run_id
                 or scope.owner_id != getattr(getattr(agent, 'home_paths', None), 'owner_id', None)
                 or call.run_id != scope.run_id or call.attempt_id != scope.attempt_id
-                or operation.operation_id != call.operation_id or operation.args_hash != call.args_hash):
+                or operation.operation_id != call.operation_id
+                or record.result.metadata.get("bound_call_args_hash", operation.args_hash) != call.args_hash):
             return {'lookup': 'unavailable', 'reason': 'original_operation_scope_mismatch'}
         runtime = snapshot.runtime(call.tool_name)
         if runtime is None:
@@ -3920,7 +3921,7 @@ def _inspect_unknown_original_operation(agent, record):
         if (saved is None or saved.owner_id != scope.owner_id or saved.run_id != scope.run_id
                 or saved.task_id != scope.task_id or saved.attempt_id != scope.attempt_id
                 or saved.operation_id != call.operation_id or saved.tool != expected_tool
-                or saved.args_hash != call.args_hash):
+                or saved.args_hash != operation.args_hash):
             return {'lookup': 'unavailable', 'reason': 'original_operation_record_mismatch'}
         facts = {'lookup': 'owner_bound_tool_operation_store.get_tool_operation', 'read_only': True,
             'operation_id': saved.operation_id, 'run_id': saved.run_id, 'task_id': saved.task_id,
@@ -3977,6 +3978,14 @@ def _mark_unknown_outcome_halt(agent, record: ToolCallRecordParams) -> None:
         return
     if _safe_resolved_guard_effect(record) == "read_only":
         return
+    if record.call.tool_name == "scripts":
+        from ..tooling.scripts_tool import ScriptsTool
+
+        snapshot = getattr(record.params, "tool_runtime_snapshot", None)
+        runtime = snapshot.runtime("scripts") if callable(getattr(snapshot, "runtime", None)) else None
+        handler = getattr(runtime, "handler", None)
+        if type(handler) is ScriptsTool and handler.can_verify_unknown(record.call.arguments, record.result):
+            return
     object.__setattr__(
         record.params,
         "unknown_outcome_halt",
