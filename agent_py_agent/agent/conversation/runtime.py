@@ -3450,27 +3450,31 @@ def _supply_chat(agent, thread_id):
 
 
 def _supply_task_label(agent, notice: SupplyNotice, run) -> str:
-    from ..scheduler.monitor_attention import monitor_name
-
     if run and run.get("job_id"):
-        job = agent.scheduler_repository.get_job(run["job_id"], include_deleted=True)
-        return f"监控「{monitor_name(job)}」"
-    name = ""
+        job = agent.scheduler_repository.get_job(run["job_id"], include_deleted=True) or {}
+        name = str(job.get("name") or job.get("alias") or "").strip()
+        if name:
+            return f"监控「{name[:60]}」"
     if notice.task_id:
         link, error = agent.conversation_store.tasks.link_report(notice.thread_id, notice.task_id)
-        if link and not error:
-            name = link.work_name
-    # 只用公开名称或稳定标识；不把完整目标、内部提示、异常信息当作任务名。
-    label = name or notice.task_id or notice.thread_id
-    return f"后台任务「{label[:60]}」"
+        if link and not error and (name := link.work_name.strip()):
+            return f"后台任务「{name[:60]}」"
+    return "一项后台任务"
 
 
 def _has_other_supply_route(agent, thread_id, run) -> bool:
     from ..settings.model_profiles import execute_model_profile_operation
+    from .execution_threads import execution_origin_thread
 
     try:
+        load = agent.conversation_store.threads.load
+        thread = load(thread_id)
+        if thread is None:
+            return False
+        origin = execution_origin_thread(load, thread)
         view = execute_model_profile_operation(
-            agent, "list", {}, thread_id=(run or {}).get("origin_thread_id") or thread_id, read_only=True, blocking=False,
+            agent, "list", {}, thread_id=(run or {}).get("origin_thread_id") or origin.thread_id,
+            read_only=True, blocking=False,
         )
     except (OSError, ValueError, RuntimeError):
         return False  # 模型目录暂不可读时，不承诺有其他路线，也不丢弃断供提醒。
@@ -3763,7 +3767,8 @@ def _consume_wake_signal_batch(
         execution_signal.thread_id,
         current,
         partial(scheduler._run_wake_signal, execution_signal, now=current),
-        task_id=execution_signal.root_task_id, notify=partial(_send_supply_notice, scheduler),
+        task_id=execution_signal.root_task_id or str((execution_signal.metadata or {}).get("session_task_id") or "").strip(),
+        notify=partial(_send_supply_notice, scheduler),
     )
     if report is None and current_slice_stopping():
         return

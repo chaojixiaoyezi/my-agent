@@ -154,3 +154,24 @@ def test_typed_timeout_compaction_and_conflict(case):
     compact.__cause__ = ProviderTransientError("unavailable", status_code=530)
     case.fail(11, error=compact)
     assert len(case.sent) == 1
+
+
+def test_session_wake_public_link_and_origin(case, monkeypatch):
+    from agent_py_agent.agent.conversation import execution_threads
+
+    signal = NS(root_task_id="", thread_id="0", reason="session_task", wake_signal_id="w",
+                metadata={"session_task_id": "3"})
+    captured = []
+    monkeypatch.setattr(runtime, "_batched_wake_signal", lambda batch: signal)
+    monkeypatch.setattr(runtime, "current_slice_stopping", lambda: True)
+    monkeypatch.setattr(runtime, "consume_with_supply_guard", lambda *a, **kw: captured.append(kw["task_id"]))
+    case.scheduler._supply_backoff = case.backoff
+    case.scheduler._run_wake_signal = lambda *a: None
+    runtime._consume_wake_signal_batch(case.scheduler, signal, (signal,), [], set(), set(), set(), 0)
+    assert captured == ["3"]
+    monkeypatch.setattr(execution_threads, "execution_origin_thread", lambda load, thread: case.threads["1"])
+    notice = supply.SupplyNotice("0", captured[0], 100, "ProviderTransientError", 900, "example")
+    assert "简报3" in case.notify(notice)
+    assert case.lookups == ["1"]
+    unnamed = supply.SupplyNotice("0", "", 100, "ProviderTransientError", 900, "other")
+    assert case.notify(unnamed) == "一项后台任务"
