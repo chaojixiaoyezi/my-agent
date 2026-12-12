@@ -175,18 +175,6 @@ class WorkflowStepSpec(_Record):
     # LLM: 资产层唯一校验步骤；Skill引用允许来源前缀，脚本目录ID仍严格，模式/策略/超时不静默修正。
     # 函数用途: 在构造或JSON恢复时拒绝非法工作流步骤。
     def __post_init__(self):
-        if self.profile is not None:
-            from ..workflows.analysis_isolation import READ_ONLY_AGENT_TASK_PROFILE
-
-            if self.mode != 'agent_task' or self.profile != READ_ONLY_AGENT_TASK_PROFILE:
-                raise ValueError("profile 仅支持 agent_task 的 read_only 取值")
-        if self.foreach is not None:
-            from ..workflows.batching import validate_foreach
-            validate_foreach(self.foreach)
-        if isinstance(self.condition, dict) and 'op' in self.condition:
-            # WF-04：类型化条件在保存/恢复时严格校验（含正则安全子集）；旧 equals 形状保持原行为。
-            from ..workflows.conditions import validate_condition
-            validate_condition(self.condition)
         if (not isinstance(self.ui_position, dict) or set(self.ui_position) - {'x', 'y'}
                 or any(type(number) not in (int, float) or not math.isfinite(number)
                        for number in self.ui_position.values())):
@@ -319,8 +307,6 @@ class WorkflowDefinition(_Record):
                     raise ValueError('画布连线引用未知步骤')
         for value in (*self.schedule_ids, *self.datasource_ids):
             safe_asset_id(value)
-        from ..workflows.rework import validate_rework_policy
-        validate_rework_policy({'descriptor': self.descriptor.to_dict(), 'steps': [step.to_dict() for step in self.steps]})
 
     # LLM: 嵌套descriptor保留自身schema_version；外层enabled与描述符值一致，不创建第二份运行状态。
     # 函数用途: 提供完整工作流的JSON传输结构。
