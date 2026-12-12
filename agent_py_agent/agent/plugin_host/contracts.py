@@ -220,8 +220,7 @@ def decode_call(raw: bytes) -> Call:
     users = row["action"].startswith(("users.", "governance.reviews.", "assets.delivery."))
     if row["action"].startswith(("users.", "governance.reviews.")) and "as_user" in row:
         raise HostAPIError("INVALID_SCHEMA")
-    reject_identity_injection(row["payload"], users, workflow_definition=row["action"] in {
-        "business.workflows.create", "business.workflows.update"})
+    reject_identity_injection(row["payload"], users)
     payload = spec.validate_payload(row["payload"])
     if (row["action"].startswith("users.local.") and row["action"] != "users.local.audit_group.set"
             and "user_id" in payload):

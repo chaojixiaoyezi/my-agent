@@ -245,7 +245,7 @@ class OwnerContextFactory:
     # 函数用途: 冷解析并签发一份准确来源绑定的上下文。
     def resolve(self, authorized, *, execution):
         call = self.verify(authorized)
-        if execution and call.action not in {"chat.send", "execute.tool", "execute.script", "execute.workflow", "execute.workflow_resume"}:
+        if execution and call.action not in {"chat.send", "execute.tool", "execute.script"}:
             raise HostAPIError("ACTION_NOT_AVAILABLE", 403)
         own = (call.effective_owner is not None and call.effective_owner.owner_kind == "user"
                and call.effective_owner == call.caller_owner)

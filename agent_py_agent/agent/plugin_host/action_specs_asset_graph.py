@@ -33,12 +33,11 @@ def asset_graph_action_specs():
         _spec("assets.topology", "read", read, closed({}, {"root": text(300, 3)})),
         _spec("assets.flow", "read", read, closed({"root": closed(asset)}, {
             "observed_window_days": {**integer(30, 1), "default": 3},
-            "expand_subworkflows": {"type": "boolean", "default": True},
             "include_observed": {"type": "boolean", "default": True}})),
         _spec("assets.usage", "read", read, closed(asset, {"window_days": {**integer(90, 1), "default": 7}})),
         _spec("assets.save", "write", write, closed(asset, {
             "definition": {"type": "object"}, "description": description,
-            "draft": {"type": "boolean", "default": False}, "expected_revision": integer(2**63 - 1, 0)})),
+            "expected_revision": integer(2**63 - 1, 0)})),
         _spec("assets.candidates.list", "read", read, closed({}, {
             "status": {"enum": ["pending", "auto_promoted", "promoted", "rejected", "all"], "default": "all"},
             "kind": kind, "source_monitor": closed(asset), **page_fields()})),

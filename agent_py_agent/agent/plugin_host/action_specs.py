@@ -147,10 +147,6 @@ def _execution_specs() -> list[ActionSpec]:
               "arguments": {"type": "object"}}), "thread tool"),
         _spec("execute.script", "async", "execute act_as_user",
               closed({**thread, **revision, "script_id": asset_id}, inputs), "thread asset"),
-        _spec("execute.workflow", "async", "execute act_as_user",
-              closed({**thread, **revision, "workflow_id": asset_id}, inputs), "thread asset"),
-        _spec("execute.workflow_resume", "async", "execute act_as_user",
-              closed({**thread, **revision, "workflow_run_id": id_schema(), "from_step_id": id_schema()}), "thread task asset"),
     ]
 
 

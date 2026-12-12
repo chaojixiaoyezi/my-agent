@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2102,
+  "count": 2101,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1586,14 +1586,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "流程图节点数硬上限，超出截断并给出 FLOW_TRUNCATED 提示。"
-    },
-    {
-      "name": "FLOW_SUBWORKFLOW_DEPTH_COUNT",
-      "file": "agent_py_agent/agent/assets/asset_flow.py",
-      "value": 5,
-      "unit": "个",
-      "category": "其它",
-      "description": "子工作流最多展开的层数（根工作流为第 0 层）。"
     },
     {
       "name": "_STORE_MAX_BYTES",

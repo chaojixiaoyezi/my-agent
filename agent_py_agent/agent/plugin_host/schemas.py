@@ -306,7 +306,7 @@ def validate_local_user_id(value: str) -> str:
 
 # LLM: 只有users动作payload顶层user_id是合法选择器，其余身份/权限键递归拒绝。
 # 函数用途: 阻断工具参数中的宿主身份和沙箱元字段注入。
-def reject_identity_injection(payload: dict, users_action: bool = False, *, workflow_definition: bool = False) -> None:
+def reject_identity_injection(payload: dict, users_action: bool = False) -> None:
     forbidden = {"owner_id", "owner_home", "target_owner_home", "admin", "is_admin", "channel", "user_id",
                  "credential_ref", "access_mode", "workspace_root", "override_data_sources", "host_request_owner"}
     pending = [(payload, ())]
@@ -316,14 +316,6 @@ def reject_identity_injection(payload: dict, users_action: bool = False, *, work
             for key, item in value.items():
                 current = (*path, key)
                 allowed = not path and users_action and key == "user_id"
-                # 仅冻结完整定义的这个字段可承运 opaque ref；不豁免 config、metadata 或其它动作。
-                credential = (workflow_definition and len(current) == 5
-                    and current[:3] == ("definition", "descriptor", "credential_refs")
-                    and type(current[3]) is int and key == "credential_ref")
-                if credential:
-                    if not isinstance(item, str) or not 1 <= len(item.encode("utf-8")) <= 128:
-                        raise HostAPIError("INVALID_SCHEMA")
-                    allowed = True
                 if not allowed and (key in forbidden or key.startswith("__")):
                     raise HostAPIError("INVALID_SCHEMA")
                 pending.append((item, current))
