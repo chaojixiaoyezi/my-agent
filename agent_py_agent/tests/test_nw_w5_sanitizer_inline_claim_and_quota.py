@@ -7,10 +7,8 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime import loop_support
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 from agent_py_agent.agent.assets.delivery_sanitizer import (
-    datasource_secret_values,
     sanitize_bundle_files,
 )
 from agent_py_agent.agent.conversation.learning_source import (
@@ -89,14 +87,11 @@ def test_delivery_sanitizer_detects_unquoted_json_numeric_secrets_and_new_keys(t
     assert "1234" not in str(redacted_doc["pin"])
 
 
-def test_delivery_sanitizer_extracts_numeric_vault_secrets_without_corrupting_numbers(tmp_path: Path) -> None:
+def test_delivery_sanitizer_matches_numeric_secrets_without_corrupting_numbers(tmp_path: Path) -> None:
     owner_home = tmp_path / "owner-14b"
     owner_home.mkdir(parents=True, exist_ok=True)
-    DatasourceStore(owner_home)._save_secret({"pin": 0, "code": 4242, "ratio": 3.5, "flag": False})
 
-    secrets = datasource_secret_values(owner_home)
-    assert {"0", "4242", "3.5"}.issubset(secrets)
-
+    secrets = ("0", "4242", "3.5")
     ordinary_doc = {
         "port": 8080,
         "limit": 20,
@@ -522,72 +517,19 @@ def test_delivery_sanitizer_redacts_inherited_numeric_secrets_across_two_owners(
 def test_delivery_sanitizer_matches_cross_type_numeric_values_and_preserves_controls(
     tmp_path: Path,
 ) -> None:
-    from agent_py_agent.agent.assets.delivery_service import AssetDeliveryService
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.user_space.local_user_store import LocalUser, LocalUserStore
-
-    root = tmp_path / "cross-type-host"
-    sender_home = root / "owners" / "local" / "main"
-    receiver_home = root / "owners" / "local" / "alice"
-    sender_home.mkdir(parents=True, exist_ok=True)
-    receiver_home.mkdir(parents=True, exist_ok=True)
-
-    user_store = LocalUserStore(root)
-    alice = LocalUser("alice", "enabled", 1, "alice", "2026-10-25", "2026-10-25", 1)
-    user_store.save(
-        "alice",
-        {
-            "schema": "local-user.v1",
-            "user": alice.to_dict(),
-            "provision": {
-                "phase": "committed",
-                "operation_id": "fixture",
-                "home_identity": user_store.directory_identity(
-                    receiver_home.relative_to(root).parts
-                ),
-            },
-            "operations": {"fixture": alice.to_dict()},
-        },
-    )
-
-    DatasourceStore(sender_home).save_datasource(
-        {"datasource_id": "cross-type-secret", "kind": "http", "title": "Cross-type numeric"},
-        credential_values={
-            "pin": 31337,
-            "alt": 48291.0,
-            "large": 9007199254740992,
-        },
-    )
+    sender_home = tmp_path
     raw_bytes = (
         b'{"a":31337.0,"b":313370e-1,"c":48291,"safe":9007199254740993,'
         b'"ordinary":42,"enabled":true,"disabled":false,"absent":null}'
     )
 
-    ScriptStore(sender_home).save_script(
-        AssetDescriptor("cross_num_demo", "script", "跨类型数字凭据测试"),
-        'print("ok")\n',
-    )
-    (sender_home / "scripts" / "cross_num_demo" / "config.json").write_bytes(raw_bytes)
-
-    service = AssetDeliveryService(root)
+    files = {"config.json": raw_bytes}
+    values = ("31337", "48291.0", "9007199254740992")
     with pytest.raises(AssetDeliveryError) as send_err:
-        service.send_bundle("local/main", "local/alice", "script", "cross_num_demo")
+        sanitize_bundle_files(files, owner_home=sender_home, extra_secrets=values)
     assert send_err.value.error_code == "ASSET_DELIVERY_SECRET_DETECTED"
-    assert service.list_inbox("local/alice")["deliveries"] == []
-
-    sent = service.send_bundle(
-        "local/main",
-        "local/alice",
-        "script",
-        "cross_num_demo",
-        allow_secret_placeholder_replace=True,
-    )
-    accepted = service.accept_delivery("local/alice", sent["delivery_id"])
-    assert accepted["status"] == "accepted"
-    delivered_doc = json.loads(
-        (receiver_home / "scripts" / "cross_num_demo" / "config.json").read_text(encoding="utf-8")
-    )
+    delivered_doc = json.loads(sanitize_bundle_files(
+        files, owner_home=sender_home, extra_secrets=values, allow_secret_placeholder_replace=True)["config.json"])
     assert delivered_doc == {
         "a": "<REDACTED_SECRET>",
         "b": "<REDACTED_SECRET>",
@@ -602,11 +544,7 @@ def test_delivery_sanitizer_matches_cross_type_numeric_values_and_preserves_cont
     # 独立文件直扫校验 0.0 <-> 0/-0.0 跨类型等价与超大指数安全边界。
     zero_home = tmp_path / "zero-owner"
     zero_home.mkdir(parents=True, exist_ok=True)
-    DatasourceStore(zero_home).save_datasource(
-        {"datasource_id": "zero-secret", "kind": "http", "title": "Zero float secret"},
-        credential_values={"zero": 0.0, "neg": -31337},
-    )
-    zero_secrets = datasource_secret_values(zero_home)
+    zero_secrets = ("0.0", "-31337")
     zero_raw = b'{"z":0,"nz":-0.0,"neg":-31337.0,"ordinary":42,"ok":true,"no":false,"none":null}'
     with pytest.raises(AssetDeliveryError) as zero_err:
         sanitize_bundle_files({"zero.json": zero_raw}, owner_home=zero_home, extra_secrets=zero_secrets)

@@ -10,9 +10,7 @@
 import errno
 import hashlib
 import json
-import os
 import socket
-import sqlite3
 import threading
 import traceback
 from contextlib import closing
