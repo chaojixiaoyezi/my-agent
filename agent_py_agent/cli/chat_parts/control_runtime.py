@@ -14,6 +14,7 @@ from __future__ import annotations
 """
 
 import json
+import random
 import shlex
 import threading
 import time
@@ -27,11 +28,14 @@ from ...agent.common import hot_json
 from ...agent.common.fast_dataclass import fast_replace
 from ...agent.concurrency.interrupt import interrupt_by_name
 from ...agent.conversation.control_commands import (
+    CONTROL_RETRY_WINDOW_SECONDS,
     ConversationControlCommand,
     ConversationControlResult,
     ConversationTaskStatus,
     NamedConversationWorkStatus,
+    control_retry_notice,
     conversation_request_interrupt_name,
+    new_session_retry_ended_message,
     render_conversation_task_status,
     render_verbose_control,
 )
@@ -43,6 +47,26 @@ from ...agent.gateway_parts.local_client_token import LocalClientCredentialError
 # 参数减量第 3 批 B 组（2026-09-27）：Gateway 控制命令（/status、/stop 等）的 HTTP 等待上限，不再是配置项
 # gateway_service_command_timeout_seconds；手动 /compact 另按供应商 request_timeout + 30 秒放宽（见 _gateway_control_timeout）。
 GATEWAY_SERVICE_COMMAND_TIMEOUT_SECONDS = 30.0
+# 活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试
+ACTIVE_TURN_RETRY_INITIAL_SECONDS = 0.25
+# 活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合
+ACTIVE_TURN_RETRY_MAX_SECONDS = 3.0
+
+
+# LLM: `/btw` remains pending until delivery is accepted or rejected even though execution of the
+# wrapper operation itself is completed.
+# 函数用途: 判断控制结果是否仍需按 operation_id 只读轮询。
+# 服务端不再推进的控制状态；其余状态（含 stop_convergence_pending）继续按退避对账。
+CONTROL_SETTLED_STATES = frozenset({"completed", "terminal_unknown", "rejected", "conflict", "physical_exit_unconfirmed"})
+
+
+def control_result_needs_poll(result: ConversationControlResult) -> bool:
+    return result.kind == "steer" and result.delivery_status in {"", "unknown"}
+
+
+def control_retry_delay(attempts: int, initial: float, maximum: float) -> float:
+    base = min(maximum, initial * (2 ** min(attempts, 12)))
+    return min(maximum, base * random.uniform(0.8, 1.2))
 
 
 # LLM: UI 状态只作展示；expected_execution 携回原 Gateway claim 供复核；local_run 的资源归属必须经其绑定和 DB 校验。
@@ -69,6 +93,7 @@ class ChatControlExecution:
     state: ChatControlState
     tui_streaming: bool = False
     stop_expires_at: float | None = field(default=None, kw_only=True)
+    on_control_retry: Callable[[str], object] | None = field(default=None, kw_only=True)
     on_status_sync: Callable[[bool], object] | None = field(default=None, kw_only=True)
 
 
@@ -274,6 +299,7 @@ def _execute_gateway_control(
             details={"effect_outcome": "unknown" if stop_outcome_unknown else "not_started"},
         )
 
+    retry_deadline = time.monotonic() + CONTROL_RETRY_WINDOW_SECONDS
     for _attempt in range(2):
         deadline = time.monotonic() + timeout
         status, body = send("/control", payload, timeout)
@@ -293,12 +319,70 @@ def _execute_gateway_control(
             if status == 200 and execution.on_status_sync is not None:
                 execution.on_status_sync(True)
         if status:
-            return _gateway_control_result_from_body(command.kind, {**body, "_http_status": status})
+            result = _gateway_control_result_from_body(command.kind, {**body, "_http_status": status})
+            # 有稳定外部消息号的调用者（如 TUI outbox）自行负责重试，不能嵌套两套退避。
+            if not message_id and not execution.tui_streaming and _plain_retryable_refusal(status, result):
+                return _retry_plain_refusal(execution, result, retry_deadline,
+                                            lambda remaining: send("/control", payload, min(timeout, remaining)))
+            return result
     return ConversationControlResult(
         command.kind, False,
         f"Gateway 控制入口暂时不可用：{type(last_error).__name__ if last_error else 'UnknownError'}。",
         control_state="transport_unknown",
     )
+
+
+def _plain_retryable_refusal(status: int, result: ConversationControlResult) -> bool:
+    return (status == 503 and not result.ok and not result.operation_id
+            and result.control_state == "transport_unknown"
+            and bool(control_retry_notice(result.error_code, result.delivery_status, result.details, result.message)))
+
+
+def _retry_plain_refusal(execution, result, deadline, post):
+    """只重发网关明确未执行的同一载荷，取得操作号后永远只读。"""
+    if execution.on_control_retry is not None:
+        execution.on_control_retry(result.message)
+    kind = result.kind
+    operation_id = ""
+    attempts = 0
+    while True:
+        attempts += 1
+        delay = control_retry_delay(attempts, ACTIVE_TURN_RETRY_INITIAL_SECONDS, ACTIVE_TURN_RETRY_MAX_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining <= delay + 0.1:
+            break
+        time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining < 0.1:
+            break
+        if operation_id:
+            try:
+                result = request_gateway_control_status(execution, operation_id, timeout=min(2.0, remaining))
+            except InterruptedError:
+                raise
+            except (OSError, json.JSONDecodeError):
+                continue
+        else:
+            status, body = post(remaining)
+            result = _gateway_control_result_from_body(kind, {**body, "_http_status": status})
+            if _plain_retryable_refusal(status, result):
+                continue
+            operation_id = result.operation_id
+            if not operation_id:
+                if not status:
+                    return ConversationControlResult(kind, False, "网关未返回重试结果，无法确认是否生效。请先核对当前状态。",
+                                                     control_state="terminal_unknown", delivery_status="unknown")
+                return result
+        if result.control_state in CONTROL_SETTLED_STATES and not control_result_needs_poll(result):
+            return result
+    if operation_id:
+        return ConversationControlResult(kind, False, "期限内未能确认操作结果，已停止查询。请先核对当前状态。",
+                                         operation_id=operation_id, control_state="terminal_unknown", delivery_status="unknown")
+    reason = f"本次操作未生效（{result.error_code}）"
+    message = (new_session_retry_ended_message(reason) if kind == "new"
+               else f"{reason}，已停止自动重试。你可以稍后再试。")
+    return fast_replace(result, message=message, control_state="rejected",
+                        details={**result.details, "retryable": False})
 
 
 def _post_chat_control(
@@ -333,6 +417,8 @@ def _post_chat_control(
 def request_gateway_control_status(
     execution: ChatControlExecution,
     operation_id: str,
+    *,
+    timeout: float = 2.0,
 ) -> ConversationControlResult:
     stable_id = str(operation_id or "").strip()
     port = int(getattr(getattr(execution.agent, "config", None), "gateway_port", 0) or 0)
@@ -348,7 +434,7 @@ def request_gateway_control_status(
     if callable(get_json):
         status, decoded = get_json(
             f"/control-status/{stable_id}",
-            timeout=2.0,
+            timeout=timeout,
             conversation_id=execution.state.session_id or "default",
         )
         if int(status or 0) <= 0:
@@ -372,7 +458,7 @@ def request_gateway_control_status(
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=2.0) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 decoded = json.loads(response.read().decode("utf-8", "replace"))
                 body = decoded if isinstance(decoded, dict) else {}
         except urllib.error.HTTPError as exc:

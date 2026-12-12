@@ -29,8 +29,10 @@ from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath, unl
 from ..common.strict_json import load_strict_json
 from ..concurrency.lock_order import LockLevel
 from ..conversation.control_commands import (
+    CONTROL_RETRY_WINDOW_SECONDS,
     ConversationControlCommand,
     ConversationControlResult,
+    new_session_retry_ended_message,
     parse_conversation_control,
     persisted_control_command_text,
     unconfirmed_stop_message,
@@ -92,8 +94,6 @@ _CONTROL_OPERATION_STATES = frozenset({
 })
 # 不再推进的回执状态：保留期到后可退役，客户端据此停止轮询。
 _CONTROL_SETTLED_STATES = frozenset({"completed", "terminal_unknown", "physical_exit_unconfirmed"})
-# 原窗口即使一直空闲，也只在首次接收后两分钟内允许恢复切换。
-_NEW_SESSION_RETRY_SECONDS = 120.0
 _CONTROL_PREFLIGHT_KINDS = frozenset({"new", "compact", "steer"})
 # 带冻结清单的 stop 回执仍在收敛中的状态；只有这两种状态需要停止义务驱动。
 _STOP_IN_PROGRESS_STATES = frozenset({"executing", "stop_convergence_pending"})
@@ -2015,7 +2015,7 @@ def gateway_control_operation_status_payload(
 
 def _new_session_retry_open(receipt):
     # 旧回执无创建时间，不从最近一次重试推算新的授权期限。
-    return receipt.created_at > 0 and 0 <= time.time() - receipt.created_at < _NEW_SESSION_RETRY_SECONDS
+    return receipt.created_at > 0 and 0 <= time.time() - receipt.created_at < CONTROL_RETRY_WINDOW_SECONDS
 
 
 def _new_session_needs_readback(receipt):
@@ -2049,7 +2049,7 @@ def _reconcile_new_session_locked(agent, paths, receipt, *, failure=None, redriv
     command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
     expired_reason = (
         "切换请求已满两分钟，仍未确认完成"
-        if receipt.created_at > 0 and time.time() - receipt.created_at >= _NEW_SESSION_RETRY_SECONDS
+        if receipt.created_at > 0 and time.time() - receipt.created_at >= CONTROL_RETRY_WINDOW_SECONDS
         else "无法核实原切换请求的发起时间"
     )
     reason = "原回执缺少切换前的会话编号" if _new_session_retry_open(receipt) else expired_reason
@@ -2085,7 +2085,7 @@ def _reconcile_new_session_locked(agent, paths, receipt, *, failure=None, redriv
             reason = "当前窗口已切换到其他会话，无法确认本次切换结果"
     # 飞书只投递有明确结论的回执。拒绝再切换不代表此前的副作用未发生。
     result = ConversationControlResult(
-        "new", False, f"{reason}，已停止自动切换。你可以继续当前会话，或决定另开会话。",
+        "new", False, new_session_retry_ended_message(reason),
         error_code="THREAD_SUCCESSOR_BINDING_UNCONFIRMED", delivery_status="rejected",
         details={"effect_outcome": "unknown", "view_reset": False, "binding_confirmed": False},
     )

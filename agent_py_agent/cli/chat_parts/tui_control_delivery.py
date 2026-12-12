@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import random
 import threading
 import time
 from collections.abc import Callable
@@ -28,6 +27,7 @@ from ...agent.gateway_parts.io import (
     read_json_file_report,
     write_json_file_atomic,
 )
+from .control_runtime import CONTROL_SETTLED_STATES, control_result_needs_poll, control_retry_delay
 
 _CONTROL_OUTBOX_SCHEMA = "tui_control_operation_outbox.v1"
 _THREAD_BOUND_OUTBOX_SCHEMA = "tui_thread_bound_control_outbox.v2"
@@ -434,16 +434,16 @@ class TuiControlOperationReconciler:
                 "控制操作状态暂时无法确认。",
                 control_state="transport_unknown",
             )
-        if entry.command_kind == "status" and result.control_state not in _SETTLED_CONTROL_STATES:
+        if entry.command_kind == "status" and result.control_state not in CONTROL_SETTLED_STATES:
             self._finish(entry, lambda: self.on_terminal_unknown(entry, result))
             return
         operation_id = str(result.operation_id or entry.operation_id).strip()
-        if result.control_state in _SETTLED_CONTROL_STATES and not _control_result_needs_poll(result):
+        if result.control_state in CONTROL_SETTLED_STATES and not control_result_needs_poll(result):
             self._setting_enqueuer.results.complete(entry, result)
         # S1-4（D-4）：physical_exit_unconfirmed 是 stop 的结论（取消已送达、退出未能确认），与完成一样展示服务端文案后
         #   结束本行；stop_convergence_pending 仍是进行中，落到下面的退避继续 GET。
         if (result.control_state in {"completed", "physical_exit_unconfirmed"}
-                and not _control_result_needs_poll(result)):
+                and not control_result_needs_poll(result)):
             self._finish(entry, lambda: self.on_complete(entry, result))
             return
         elif (
@@ -460,8 +460,7 @@ class TuiControlOperationReconciler:
             self._finish(entry, lambda: self.on_conflict(entry))
             return
         attempts = entry.attempts + 1
-        base = min(self.maximum_delay, self.initial_delay * (2 ** min(attempts, 12)))
-        delay = min(self.maximum_delay, base * random.uniform(0.8, 1.2))
+        delay = control_retry_delay(attempts, self.initial_delay, self.maximum_delay)
         now = time.time()
         next_attempt_at = now + delay
         if entry.command_kind == "stop" and not operation_id:
@@ -662,17 +661,6 @@ def _control_entry_identity(
         entry.target_control_message_id,
         entry.expected_execution,
     )
-
-
-# LLM: `/btw` remains pending until delivery is accepted or rejected even though execution of the
-# wrapper operation itself is completed.
-# 函数用途: 判断控制结果是否仍需按 operation_id 只读轮询。
-# 服务端不再推进的控制状态；其余状态（含 stop_convergence_pending）继续按退避对账。
-_SETTLED_CONTROL_STATES = frozenset({"completed", "terminal_unknown", "rejected", "conflict", "physical_exit_unconfirmed"})
-
-
-def _control_result_needs_poll(result: ConversationControlResult) -> bool:
-    return result.kind == "steer" and result.delivery_status in {"", "unknown"}
 
 
 # LLM: Session ids are hashed before filename construction so user/channel text cannot escape the

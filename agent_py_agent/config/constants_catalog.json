@@ -5388,6 +5388,14 @@
       "description": "工具引用清单最多保留 24 条：限制 compact 引用体积。"
     },
     {
+      "name": "CONTROL_RETRY_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/conversation/control_commands.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "普通终端明确拒收后的总重试期限，与网关原窗口切换的恢复期限一致。"
+    },
+    {
       "name": "_SETTING_VALUE_MAX_CHARS",
       "file": "agent_py_agent/agent/conversation/control_commands.py",
       "value": 500,
@@ -7130,14 +7138,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "S4-5g：目录 mtime 距本轮开始不足这么多秒时不发整轮证明（粗粒度时间戳下同一时钟格内的新增可能不改 mtime）。"
-    },
-    {
-      "name": "_NEW_SESSION_RETRY_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
-      "value": 120.0,
-      "unit": "秒",
-      "category": "重试",
-      "description": "原窗口即使一直空闲，也只在首次接收后两分钟内允许恢复切换。"
     },
     {
       "name": "_STOP_LANE_STEP_SECONDS",
@@ -15652,6 +15652,22 @@
       "description": "Gateway 客户端套接字操作允许采用的最小超时值。"
     },
     {
+      "name": "ACTIVE_TURN_RETRY_INITIAL_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "重试",
+      "description": "活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试"
+    },
+    {
+      "name": "ACTIVE_TURN_RETRY_MAX_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合"
+    },
+    {
       "name": "GATEWAY_SERVICE_COMMAND_TIMEOUT_SECONDS",
       "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
       "value": 30.0,
@@ -15706,22 +15722,6 @@
       "unit": "个",
       "category": "其它",
       "description": "折叠输出保留预览 12 行"
-    },
-    {
-      "name": "ACTIVE_TURN_RETRY_INITIAL_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/tui_actions.py",
-      "value": 0.25,
-      "unit": "秒",
-      "category": "重试",
-      "description": "活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试"
-    },
-    {
-      "name": "ACTIVE_TURN_RETRY_MAX_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/tui_actions.py",
-      "value": 3.0,
-      "unit": "秒",
-      "category": "重试",
-      "description": "活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合"
     },
     {
       "name": "TUI_LIST_BUSY_BACKOFF_MAX_SECONDS",

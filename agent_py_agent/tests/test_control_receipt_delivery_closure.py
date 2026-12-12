@@ -208,7 +208,9 @@ def test_failed_control_reads_expire_only_unconfirmed_stops(tmp_path, monkeypatc
     from io import BytesIO
     from urllib.error import HTTPError
 
-    from agent_py_agent.agent.gateway_parts.stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+    from agent_py_agent.agent.gateway_parts.stop_convergence import (
+        STOP_CONVERGENCE_DEADLINE_SECONDS,
+    )
 
     now = [time.time()]
     monkeypatch.setattr(time, "time", lambda: now[0])

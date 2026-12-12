@@ -61,6 +61,7 @@ def _handle_shared_slash_command(cfg: PlainHandleCommandConfig) -> bool:
                     agent=cfg.agent,
                     use_gateway=cfg.use_gateway,
                     state=_plain_control_state(cfg),
+                    on_control_retry=print,
                 ),
                 command,
             ),
