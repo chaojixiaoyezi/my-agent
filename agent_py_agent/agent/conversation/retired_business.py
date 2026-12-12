@@ -9,7 +9,7 @@ SESSION_SPACE_KEY = "session_space.v1"
 
 
 def legacy_business_thread(thread) -> bool:
-    metadata = thread.metadata
+    metadata = getattr(thread, "metadata", None) or {}
     return "background_agent" in metadata or metadata.get("business_controller") is True
 
 
