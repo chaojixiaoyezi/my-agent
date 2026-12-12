@@ -148,6 +148,15 @@ class NamedConversationWorkStatus:
     elapsed_seconds: float = 0.0
 
 
+def control_retry_notice(error_code, delivery_status, details, message) -> str:
+    """只展示网关明确拒收且允许原消息重试的原因，运输异常正文不回显。"""
+    if (error_code and delivery_status == "rejected" and isinstance(details, dict)
+            and details.get("retryable") is True and details.get("effect_outcome") == "not_started"
+            and isinstance(message, str)):
+        return message.strip()
+    return ""
+
+
 def unconfirmed_stop_message(reason: str = "") -> str:
     explanation = reason or "原停止回执缺少结果说明，无法确认目标是否已退出。"
     return f"{explanation}请先核对原任务是否仍在运行，再决定是否重新停止该任务。"

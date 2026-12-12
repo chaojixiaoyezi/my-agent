@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2088,
+  "count": 2089,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7130,6 +7130,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "S4-5g：目录 mtime 距本轮开始不足这么多秒时不发整轮证明（粗粒度时间戳下同一时钟格内的新增可能不改 mtime）。"
+    },
+    {
+      "name": "_NEW_SESSION_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "原窗口即使一直空闲，也只在首次接收后两分钟内允许恢复切换。"
     },
     {
       "name": "_STOP_LANE_STEP_SECONDS",

@@ -139,6 +139,10 @@ def thread_model_profile_id(
             model_context_usage={} if changed else latest.model_context_usage,
         )
 
+    if select is not None:
+        from .thread_setting_write import setting_updater
+
+        update = setting_updater(update)
     lock_options = {} if blocking else {"blocking": False}
     guard = (owner_configuration_guard(agent, configuration_guard, thread_id=thread_id, blocking=blocking)
              if select is not None else nullcontext())

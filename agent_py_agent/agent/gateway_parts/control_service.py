@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from ..conversation.verbose import effective_verbose_level, initial_verbose_settings
+from ..settings.thread_setting_write import raise_if_setting_busy, setting_updater
 
 """Conversation task controls backed by request and durable task ledgers.
 
@@ -1440,12 +1441,8 @@ def prepare_gateway_new_session(
     scope = bind_gateway_control_scope_owner(base_agent, scope)
     try:
         owner_agent = _resolve_request_agent_for_owner(base_agent, scope.resolved_owner, leases)
-    except PoolCapacityExceededError:
-        return None, ConversationControlResult(
-            "new", False, "当前网关的用户执行池已满，本次未切换会话，请稍后重试。",
-            delivery_status="rejected", error_code="OWNER_POOL_CAPACITY_EXCEEDED",
-            details={"effect_outcome": "not_started", "retryable": True},
-        )
+    except PoolCapacityExceededError as exc:
+        return None, control_resource_refusal("new", exc)
     processing, gap = _indexed_control_processing(paths, scope)
     if gap:
         return None, _unavailable_control_activity("new", gap)
@@ -1501,7 +1498,7 @@ def control_resource_refusal(kind, exc):
     else:
         code, reason = "GATEWAY_CONTROL_IO_BUSY", "本地读写资源暂时不足"
     return ConversationControlResult(
-        kind, False, f"{reason}，本次操作尚未生效。可以等待重试，也可以保留当前状态。",
+        kind, False, f"{reason}，本次操作尚未生效。系统将自动重试，无需重复发送。",
         delivery_status="rejected", error_code=code, details={"effect_outcome": "not_started", "retryable": True},
     )
 
@@ -1903,7 +1900,8 @@ def _execute_verbose_control(
             True,
             render_verbose_control(level, command),
         )
-    except Exception:
+    except Exception as exc:
+        raise_if_setting_busy(exc)
         return ConversationControlResult(
             "verbose",
             False,
@@ -2033,7 +2031,7 @@ def _execute_compact_control(
         try:
             value = None if command.value in {"reset", "default"} else int(command.value)
             updated = store.threads.update_atomic(thread.thread_id,
-                lambda row: thread_with_compact_threshold(owner_agent, row, value))
+                setting_updater(lambda row: thread_with_compact_threshold(owner_agent, row, value)))
             policy = resolve_thread_compact_policy(owner_agent, updated, use_frozen=False)
         except HostAPIError as error:
             return ConversationControlResult("compact", False, "管理员已锁定压缩策略，不能修改当前会话比例。",
@@ -2054,7 +2052,7 @@ def _execute_compact_control(
         return ConversationControlResult(
             "compact",
             False,
-            "网关正有多个手动 /compact 同时进行，本次未压缩，会话历史与游标保持原状；请稍后重试。",
+            "网关正有多个手动 /compact 同时进行，本次未压缩，会话历史与游标保持原状。系统将自动重试，无需重复发送。",
             error_code="COMPACT_CONTROL_BUSY", delivery_status="rejected",
             details={"effect_outcome": "not_started", "retryable": True},
         )
@@ -2347,6 +2345,7 @@ def _execute_effort_control(
         hint = [describe_level_choices()] if command.operation == "view" else []
         return ConversationControlResult("effort", True, "\n".join([_render_effort(owner_agent, thread, command, config), *extra, *hint]))
     except Exception as exc:
+        raise_if_setting_busy(exc)
         if is_delegated_read_only() and command.operation in {"view", "help"} and isinstance(exc, HostAPIError):
             return ConversationControlResult("effort", False, exc.message, error_code=exc.code,
                                              details={"effect_outcome": exc.outcome})
@@ -2623,7 +2622,7 @@ def _read_processing_members(paths, owner, names):
 
 def _unavailable_control_activity(command_kind, gap):
     return ConversationControlResult(
-        command_kind, False, "暂时无法核实本会话的活动请求，命令尚未执行，请稍后重试。",
+        command_kind, False, "暂时无法核实本会话的活动请求，命令尚未执行。系统将自动重试，无需重复发送。",
         delivery_status="rejected", error_code="GATEWAY_CONTROL_ACTIVITY_UNAVAILABLE",
         details={"effect_outcome": "not_started", "retryable": True, "activity_error_code": gap},
     )

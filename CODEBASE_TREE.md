@@ -4016,6 +4016,7 @@ agent_py_agent/
 |   |   |-- model_oauth.py              # owner 登录代次、取消与刷新并发控制，复用私有配置源
 |   |   |-- model_oauth_schema.py       # 授权配置、凭据目的地、私有状态与绑定校验
 |   |   |-- model_oauth_wire.py         # 设备码、兑换和刷新协议的有界无重定向 HTTP
+|   |   |-- thread_setting_write.py     # 会话设置首次写入前的回执标记与资源忙异常传递
 |   |   |-- thread_model_selection.py   # canonical 会话模型编号、默认初始化与逐工作片解析
 |   |   |-- reasoning_effort.py         # 会话/子代理智能程度档位：线程现读、全局默认、/effort 写入、子代理继承与请求选项
 |   |   |-- reasoning_probe.py          # 智能程度自动检测：/effort 自动与手动检测、后台 9 次短请求、按档案记录、确认支持后经参数中心写档案

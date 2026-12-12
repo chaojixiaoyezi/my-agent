@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,7 @@ from ..conversation.control_commands import (
 from ..conversation.verbose import tui_streaming_client
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..settings.thread_setting_write import setting_write_scope
 from ..user_space.owner_resolver import OwnerIdentity
 from . import http_lanes
 from .control_service import (
@@ -91,6 +92,8 @@ _CONTROL_OPERATION_STATES = frozenset({
 })
 # 不再推进的回执状态：保留期到后可退役，客户端据此停止轮询。
 _CONTROL_SETTLED_STATES = frozenset({"completed", "terminal_unknown", "physical_exit_unconfirmed"})
+# 原窗口即使一直空闲，也只在首次接收后两分钟内允许恢复切换。
+_NEW_SESSION_RETRY_SECONDS = 120.0
 _CONTROL_PREFLIGHT_KINDS = frozenset({"new", "compact", "steer"})
 # 带冻结清单的 stop 回执仍在收敛中的状态；只有这两种状态需要停止义务驱动。
 _STOP_IN_PROGRESS_STATES = frozenset({"executing", "stop_convergence_pending"})
@@ -176,6 +179,7 @@ class GatewayControlOperationReceipt:
     result: dict[str, Any] = field(default_factory=dict)
     error: dict[str, Any] = field(default_factory=dict)
     updated_at: float = 0.0
+    created_at: float = 0.0
     # v2（tref2）：本回合的会话线程 id（执行时解析一次，与工具事件同源）；旧回执没有该字段时为空。
     conversation_thread_id: str = ""
     workspace: object = None
@@ -219,6 +223,8 @@ class GatewayControlOperationReceipt:
             "input_digest_version": self.input_digest_version,
             "updated_at": self.updated_at,
         }
+        if self.created_at:
+            payload["created_at"] = self.created_at
         if self.client_tui_streaming:
             payload["client_tui_streaming"] = True
         if self.stop_scope:
@@ -304,6 +310,7 @@ class GatewayControlOperationReceipt:
             result=dict(data.get("result")) if isinstance(data.get("result"), dict) else {},
             error=dict(data.get("error")) if isinstance(data.get("error"), dict) else {},
             updated_at=_control_operation_timestamp(data.get("updated_at")),
+            created_at=_control_operation_timestamp(data.get("created_at", 0.0)),
             workspace=data.get("workspace"),
             expected_execution=data.get("expected_execution"),
             private_approval=data.get("private_approval"),
@@ -710,7 +717,8 @@ def execute_gateway_control_operation(
                 raise GatewayControlOperationConflict(
                     "gateway control message id was reused with different input"
                 )
-            if observed.command_kind not in _CONTROL_PREFLIGHT_KINDS or observed.state != "prepared":
+            if (observed.state != "prepared"
+                    or observed.command_kind not in _CONTROL_PREFLIGHT_KINDS and not _is_thread_setting(command)):
                 return observed
     # 首次回执或准入预检尚未完成时等待原锁，避免把需要重投的提交交给只读对账。
     with gateway_control_operation_transition(paths, operation_id):
@@ -796,14 +804,32 @@ def _run_control_locked(agent, paths, receipt, command, scope):
         )
 
 
+def _is_thread_setting(command):
+    return command.valid and (
+        command.kind == "verbose" and bool(command.value)
+        or command.kind == "route" and command.value in {"true", "false"}
+        or command.kind == "effort" and command.operation == "set"
+        or command.kind == "model" and command.operation == "select"
+        or command.kind == "compact" and command.operation == "threshold"
+    )
+
+
 def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effect_scope, execution_options):
     operation_id = receipt.operation_id
     executing = receipt
+    setting = _is_thread_setting(command)
+    marker_error = None
 
     def begin(thread_id):
-        nonlocal executing
+        nonlocal executing, marker_error
+        if command.kind == "new" and not _new_session_retry_open(receipt):
+            raise GatewayNewSessionBindingChanged()
         marker = replace(receipt, state="executing", conversation_thread_id=thread_id, updated_at=time.time())
-        executing = _write_control_receipt(paths, operation_id, marker)
+        try:
+            executing = _write_control_receipt(paths, operation_id, marker)
+        except Exception as exc:
+            marker_error = exc
+            raise
 
     if command.kind == "new":
         # 首次窗口可能尚未建档。仅在取得实际前任后，才允许补绑定或发表后继。
@@ -811,7 +837,7 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
         execution_options["new_session_owner"] = prepared._replace(
             before_switch=begin, expected_thread_id=receipt.conversation_thread_id,
         )
-    else:
+    elif not setting:
         begin(receipt.conversation_thread_id)
     if command.kind == "agents":
         from .agents_control_service import bind_agents_effect_scope
@@ -820,12 +846,18 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
         from .memory_candidate_control import bind_memory_effect_scope
         effect_scope = bind_memory_effect_scope(scope, effect_scope, command)
     try:
-        result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
+        with setting_write_scope(begin, (BlockingIOError, PoolCapacityExceededError)) if setting else nullcontext():
+            result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
+        # 设置处理器可能把存储异常转换成业务答复，回执自身的写入失败必须保留原异常。
+        if marker_error is not None:
+            raise marker_error
     except Exception as exc:  # noqa: BLE001 未证明副作用状态时不重放
+        if executing.state == "prepared" and isinstance(exc, (BlockingIOError, PoolCapacityExceededError)):
+            return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
+        if marker_error is not None:
+            raise
         if command.kind == "new":
-            if executing.state == "prepared" and isinstance(exc, (BlockingIOError, PoolCapacityExceededError)):
-                return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
-            if executing.conversation_thread_id:
+            if executing.conversation_thread_id or isinstance(exc, GatewayNewSessionBindingChanged):
                 # 请求本身的截止点可能已经过去；只用现有收尾预算读回和记账，不在其中重跑业务。
                 with gateway_terminal_cleanup_scope():
                     return _reconcile_new_session_locked(
@@ -1954,7 +1986,7 @@ def gateway_control_operation_status_payload(
         payload.update(
             {
                 "ok": False,
-                "message": "控制操作中断，缺少可核实的完成记录。为避免重复操作，已停止重试。你可以保留当前状态，或核实结果后决定是否重新操作。",
+                "message": "控制操作中断，缺少可核实的完成记录。为避免重复操作，已停止重试。请核实结果后再决定是否重新操作。",
                 "request_id": receipt.expected_turn_id,
                 "delivery_status": "unknown",
                 "error_code": "CONTROL_OPERATION_DELIVERY_UNKNOWN",
@@ -1977,10 +2009,15 @@ def gateway_control_operation_status_payload(
     return payload
 
 
+def _new_session_retry_open(receipt):
+    # 旧回执无创建时间，不从最近一次重试推算新的授权期限。
+    return receipt.created_at > 0 and 0 <= time.time() - receipt.created_at < _NEW_SESSION_RETRY_SECONDS
+
+
 def _new_session_needs_readback(receipt):
     return receipt.command_kind == "new" and (
         receipt.state in {"executing", "terminal_unknown"}
-        or (receipt.state == "prepared" and bool(receipt.conversation_thread_id))
+        or (receipt.state == "prepared" and (bool(receipt.conversation_thread_id) or not _new_session_retry_open(receipt)))
     )
 
 
@@ -2006,11 +2043,14 @@ def _reconcile_new_session_locked(agent, paths, receipt, *, failure=None, redriv
     scope = _receipt_scope(receipt)
     original = receipt.conversation_thread_id
     command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
-    reason = "原回执缺少切换前的会话编号"
+    expired_reason = "无法确认仍在原会话的切换期限内"
+    reason = "原回执缺少切换前的会话编号" if _new_session_retry_open(receipt) else expired_reason
     if original and command is not None and command.valid and command.kind == "new":
         _, store, current = _read_control_binding(agent, scope)
         reason = "无法核实原窗口的会话归属或绑定"
-        if current is not None and current.thread_id == original:
+        if current is not None and current.thread_id == original and not _new_session_retry_open(receipt):
+            reason = expired_reason
+        elif current is not None and current.thread_id == original:
             # 只有核实未发表后继才可撤回执行标记，且保留前任以防重投期间窗口再次切换。
             prepared = replace(receipt, state="prepared", error={}, updated_at=time.time())
             if receipt.state != "prepared":
@@ -2197,6 +2237,7 @@ def _load_or_prepare_control_operation_locked(
 # LLM: 普通命令/私卡仍用原版本，密码命令只加原文哈希以重算输入；任何字段都不能从JSON恢复执行源。
 # 函数用途: 创建唯一原控制回执的规范初值，旧slash调用不携新字段。
 def _new_control_operation_receipt(scope, command_kind, command_text, operation_id, input_digest, *, private_approval=None, secret_command_sha256=""):
+    now = time.time()
     return GatewayControlOperationReceipt(
         operation_id=operation_id,
         input_digest=input_digest,
@@ -2230,7 +2271,8 @@ def _new_control_operation_receipt(scope, command_kind, command_text, operation_
         target_thread_id=scope.metadata.get("target_thread_id", ""),
         target_thread_ids=tuple(scope.metadata.get("target_thread_ids", ())),
         state="prepared",
-        updated_at=time.time(),
+        created_at=now if command_kind == "new" else 0.0,
+        updated_at=now,
     )
 
 

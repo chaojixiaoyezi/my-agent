@@ -543,3 +543,69 @@ def test_stop_retry_budget_ends_inside_the_last_transport_round(monkeypatch):
     result = control_runtime.execute_chat_control(execution, parse_conversation_control("/stop"), message_id="last")
     assert result.control_state == "transport_unknown"
     assert not waits and attempts == [pytest.approx(0.15)]
+
+
+def test_new_pressure_does_not_hold_stop_and_shows_reason(tmp_path, monkeypatch):
+    from agent_py_agent.cli.chat_parts import tui_control_delivery as delivery
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    start = now = gateway_client.time.time()
+    monkeypatch.setattr(gateway_client.time, "time", lambda: now)
+    monkeypatch.setattr(delivery.TuiControlOperationReconciler, "_ensure_worker_started", lambda _: None)
+    runtime = TuiRuntime("session")
+    stops, notices = [], []
+    monkeypatch.setattr(runtime, "set_notice", lambda message, **kwargs: notices.append(message))
+    reason = "本地读写资源暂时不足，本次操作尚未生效。系统将自动重试。"
+
+    def post(path, body, *, timeout):
+        if path == "/client/turn-stop":
+            stops.append(now - start)
+            return 200, {"ok": True, "kind": "stop", "control_state": "completed", "message": "已停止。"}
+        if now - start < 150:
+            return 503, {"ok": False, "kind": "new", "control_state": "prepared", "delivery_status": "rejected",
+                         "error_code": "GATEWAY_CONTROL_IO_BUSY", "message": reason,
+                         "details": {"effect_outcome": "not_started", "retryable": True}}
+        return 200, {"ok": True, "control_state": "completed", "message": "新会话已创建。"}
+
+    worker = tui_actions._ensure_control_operation_reconciler(SimpleNamespace(
+        tui_runtime=runtime, agent=_execution(post).agent, use_gateway=True,
+        paths=SimpleNamespace(root=tmp_path), current_session_id="session", stop_event=None,
+    ))
+    worker.enqueue(delivery.TuiControlOperationEntry("prior", "/new", "new"))
+    for second in range(160):
+        now = start + second
+        if second == 2:
+            worker.enqueue(delivery.TuiControlOperationEntry("stop", "/stop", "stop", expected_turn_id="original"))
+        for row in delivery._lane_entries(worker._read_entries(), False):
+            if row.next_attempt_at <= now:
+                worker._reconcile_one(row)
+    assert stops == [2] and not worker._read_entries()
+    assert notices.count(reason) == 1
+
+
+def test_bound_stop_status_unreadable_until_expiry(tmp_path, monkeypatch):
+    from agent_py_agent.cli.chat_parts.tui_control_delivery import TuiControlOperationEntry
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _reconciler
+
+    calls, results = [], []
+    execution = _execution(lambda *_args, **_kwargs: pytest.fail("不得重投已绑定的停止"))
+
+    def get(path, **kwargs):
+        calls.append(path)
+        return 503, {"error_code": "CONTROL_OPERATION_RECEIPT_CORRUPT"}
+
+    execution.agent.get_gateway_json = get
+    worker = _reconciler(tmp_path, submit=pytest.fail, events=[],
+                         status=lambda op: control_runtime.request_gateway_control_status(execution, op))
+    worker.on_terminal_unknown = lambda entry, result: results.append(result)
+    end = gateway_client.time.time() + 120
+    row = TuiControlOperationEntry("stop", "/stop", "stop", operation_id="original", stop_expires_at=end)
+    worker.enqueue(row)
+    worker._reconcile_one(row)
+    assert worker._read_entries() and not results
+    monkeypatch.setattr(gateway_client.time, "time", lambda: end)
+    worker._reconcile_one(worker._read_entries()["stop"])
+    assert not worker._read_entries() and calls == ["/control-status/original"] * 2
+    result, = results
+    assert result.control_state == "terminal_unknown" and result.operation_id == "original"
+    assert "无法确认" in result.message and "再决定是否重新停止" in result.message

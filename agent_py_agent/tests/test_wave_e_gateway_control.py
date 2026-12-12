@@ -607,3 +607,179 @@ def test_new_status_recovers_exact_window_after_interruption(gateway, channel, p
     assert polled["details"]["thread_id"] == _bound_thread(gateway, channel).thread_id
     if published:
         assert applied == [polled["details"]["thread_id"]]
+
+
+def _thread_content(thread):
+    # get_or_create 重新确认原绑定时刷新活跃时间，设置值、版本、归属和绑定身份仍须逐项相等。
+    row = thread.to_dict()
+    row.pop("updated_at")
+    for binding in row["channel_bindings"]:
+        binding.pop("last_active_at")
+    return row
+
+
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+@pytest.mark.parametrize("command", ["/verbose full", "/route true", "/effort high", "/model", "/compact threshold 74"])
+@pytest.mark.parametrize("stage", ["thread_lock", "marker"])
+def test_setting_deadline_before_thread_write(gateway, channel, command, stage, monkeypatch):
+    from agent_py_agent.agent.conversation.store_threads import ThreadStore
+    from agent_py_agent.agent.gateway_parts.io import GatewayLockDeadlineExpired
+    from agent_py_agent.tests.test_model_profiles import add
+
+    assert _submit_control(gateway, channel, "/verbose off", "initial")[0] == 200
+    before = _bound_thread(gateway, channel)
+    if command == "/model":
+        owner = gateway[0] if channel == "chat" else request_worker._owner_pool(gateway[0]).peek(
+            OwnerIdentity.provider_user("feishu", "wave-user"))
+        profile, _ = add(owner, model_name="model-B")
+        command = f"/model {profile}"
+
+    write = operations._write_control_receipt
+
+    def busy(*args, **kwargs):
+        if stage == "marker" and args[2].state != "executing":
+            return write(*args, **kwargs)
+        raise GatewayLockDeadlineExpired()
+
+    with monkeypatch.context() as fault:
+        if stage == "marker":
+            fault.setattr(operations, "_write_control_receipt", busy)
+        else:
+            fault.setattr(ThreadStore, "update_atomic", busy)
+        code, refused = _submit_control(gateway, channel, command, "save")
+    assert code == 503 and refused.get("retryable") and refused.get("effect_outcome") == "not_started", refused
+    assert refused["error_code"] == "GATEWAY_LOCK_BUSY" and "operation_id" not in refused
+    assert "等待会话锁超时" in refused["message"] and "自动重试" in refused["message"]
+    assert "保留当前状态" not in refused["message"]
+    assert _thread_content(_bound_thread(gateway, channel)) == _thread_content(before)
+    code, result = _submit_control(gateway, channel, command, "save")
+    assert code == 200 and result["ok"] and result["control_state"] == "completed", result
+    saved = _bound_thread(gateway, channel)
+    assert _thread_content(saved) != _thread_content(before)
+    assert _submit_control(gateway, channel, command, "save") == (code, result)
+    assert _bound_thread(gateway, channel) == saved
+
+
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+@pytest.mark.parametrize("mode", ["post", "poll", "no_predecessor", "legacy"])
+def test_expired_new_never_publishes(gateway, channel, mode):
+    agent, paths, _ = gateway
+    assert _submit_control(gateway, channel, "/verbose on", "initial")[0] == 200
+    _, result = _submit_control(gateway, channel, "/new", "prior")
+    operation = result["operation_id"]
+    path = operations.gateway_control_operation_path(paths, operation)
+    row = read_json_file(path)
+    current = _bound_thread(gateway, channel).thread_id
+    row.update(state="prepared", result={}, conversation_thread_id="" if mode == "no_predecessor" else current)
+    if mode == "legacy":
+        row.pop("created_at", None)
+    else:
+        row["created_at"] = row["updated_at"] - 121
+    write_json_file_atomic(path, row)
+    if mode == "poll":
+        recovered = operations.reconcile_gateway_control_operation(agent, paths, operation)
+        assert recovered.state == "completed" and not recovered.result["ok"]
+    code, reply = _submit_control(gateway, channel, "/new", "prior")
+    assert code == 200 and reply["control_state"] == "completed" and not reply["ok"], reply
+    assert reply["error_code"] == "THREAD_SUCCESSOR_BINDING_UNCONFIRMED" and not reply["details"]["view_reset"]
+    assert _bound_thread(gateway, channel).thread_id == current
+    assert _submit_control(gateway, channel, "/new", "prior") == (code, reply)
+
+
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog):
+    import logging
+
+    from agent_py_agent.agent.conversation.compact_guard import raise_if_compact_interrupted
+    from agent_py_agent.agent.gateway_parts import request_execution
+
+    agent, paths, _ = gateway
+    request_id = "compact-stop"
+    path = paths.processing / f"{request_id}.json"
+    request = {"id": request_id, "channel": channel, "execution_attempt_id": "attempt", "cancel_requested": True}
+    write_json_file_atomic(path, request)
+    context = {"request_id": request_id, "request": request, "request_path": path}
+    with pytest.raises(InterruptedError) as raised:
+        raise_if_compact_interrupted(lambda: True)
+    response, expected = {}, {}
+    request_execution._apply_cancelled_gateway_response(expected)
+    with caplog.at_level(logging.ERROR, logger=request_execution.__name__):
+        assert not request_execution._observe_gateway_execution_failure(agent, context, response, raised.value)
+    assert response == {**expected, "interruption_reason": "request_cancelled"}
+    assert not caplog.records
+    # 相同异常文案不能把真正的程序错误伪装成用户停止。
+    error = InterruptedError(str(raised.value))
+    failed = {}
+    assert not request_execution._observe_gateway_execution_failure(agent, context, failed, error)
+    assert failed["error_code"] == "UNKNOWN_ERROR"
+    assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
+
+
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+def test_setting_marker_deadline_and_lost_write_reply(gateway, channel, monkeypatch):
+    from agent_py_agent.agent.conversation.store_threads import ThreadStore
+    from agent_py_agent.agent.gateway_parts.io import GatewayLockDeadlineExpired
+
+    assert _submit_control(gateway, channel, "/verbose off", "initial")[0] == 200
+    before = _bound_thread(gateway, channel)
+    write = operations._write_control_receipt
+    update = ThreadStore.update_atomic
+    markers = []
+
+    def expire_marker(paths, operation, receipt):
+        if receipt.state == "executing":
+            markers.append(operation)
+            raise GatewayLockDeadlineExpired()
+        return write(paths, operation, receipt)
+
+    def expire_after_commit(store, thread_id, *args, **kwargs):
+        changed = update(store, thread_id, *args, **kwargs)
+        if "route_mode.v1" in changed.metadata:
+            raise GatewayLockDeadlineExpired()
+        return changed
+
+    def save():
+        return _submit_control(gateway, channel, "/route true", "route-once")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(operations, "_write_control_receipt", expire_marker)
+        code, first = save()
+    assert code == 503 and first.get("retryable") and "operation_id" not in first
+    assert _thread_content(_bound_thread(gateway, channel)) == _thread_content(before)
+    with monkeypatch.context() as fault:
+        fault.setattr(ThreadStore, "update_atomic", expire_after_commit)
+        code, lost = save()
+    assert code == 503 and not lost["retryable"] and markers == [lost["operation_id"]], lost
+    saved = _bound_thread(gateway, channel)
+    code, recovered = save()
+    assert code == 200 and recovered["ok"] and recovered["details"]["revision"] == 1, recovered
+    assert _bound_thread(gateway, channel) == saved
+
+
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+def test_stop_http_during_compact_check(gateway, channel, monkeypatch, caplog):
+    from agent_py_agent.agent.conversation.compact_guard import raise_if_compact_interrupted
+    from agent_py_agent.agent.gateway_parts import request_execution, request_history
+
+    agent, paths, _ = gateway
+    assert _submit_control(gateway, channel, "/verbose off", "initial")[0] == 200
+    pending = _ask(gateway, channel, "compact-running", user="local-agent" if channel == "chat" else "wave-user")
+    claim = claim_request(paths, pending)
+    assert claim is not None
+    stops = []
+
+    def compact(context, _writer):
+        stops.append(_submit_control(gateway, channel, "/stop", "compact-stop"))
+        raise_if_compact_interrupted(lambda: read_json_file(context["request_path"])["cancel_requested"])
+
+    monkeypatch.setattr(request_execution, "_execute_gateway_request_body", compact)
+    assert request_worker._process_claimed_gateway_request_path(agent, paths, claim.path, "worker", claim=claim)
+    (code, stop), = stops
+    assert code in {200, 202} and stop["operation_id"], stop
+    response = read_json_file(paths.terminal / pending.name)["terminal_response"]
+    assert response["status"] == "interrupted" and response["error_code"] == "INTERRUPTED", response
+    assert response["channel_delivery"] == request_history.silent_user_stop_delivery()
+    assert not [r for r in caplog.records if r.name == request_execution.__name__ and r.levelno >= 40]
+    operations.drain_stop_obligations(agent, paths)
+    code, replay = _submit_control(gateway, channel, "/stop", "compact-stop")
+    assert code == 200 and replay["control_state"] == "completed" and replay["operation_id"] == stop["operation_id"], replay

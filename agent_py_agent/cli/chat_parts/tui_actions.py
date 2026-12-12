@@ -419,6 +419,7 @@ def _ensure_control_operation_reconciler(
         request_gateway_control_status,
     )
     from .tui_control_delivery import (
+        ControlRetryNotice,
         TuiControlOperationReconciler,
         tui_control_operation_outbox_path,
     )
@@ -608,6 +609,9 @@ def _ensure_control_operation_reconciler(
     def on_error(_error: BaseException) -> None:
         from .tui_setting_enqueue import SettingPersistencePaused
 
+        if isinstance(_error, ControlRetryNotice):
+            runtime.set_notice(str(_error), duration_seconds=5.0)
+            return
         if isinstance(_error, SettingPersistencePaused):
             runtime.write_console(str(_error))
             runtime.set_notice(str(_error), duration_seconds=30)

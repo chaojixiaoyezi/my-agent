@@ -28,6 +28,7 @@ from ..settings.model_profiles import (
     ModelProfileError,
     ModelSelectionConflict,
 )
+from ..settings.thread_setting_write import raise_if_setting_busy
 from ..tooling.delegated_scope import is_delegated_read_only
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -225,7 +226,8 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
         return ConversationControlResult('model', False, failure['message'], error_code=failure['error_code'],
             delivery_status='unknown' if failure['effect_outcome'] == 'unknown' else 'rejected',
             details={key: failure[key] for key in ('effect_outcome', 'provider_code') if key in failure})
-    except BlockingIOError:
+    except BlockingIOError as exc:
+        raise_if_setting_busy(exc)
         return ConversationControlResult("model", False, "模型元数据繁忙，请先读回本窗口的模型列表并核对选择版本。",
             error_code="MODEL_METADATA_BUSY", details={"effect_outcome": "unknown"})
     except (ModelProfileError, GroupAuthorizationError) as exc:
@@ -234,6 +236,7 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
                                              details={"field": exc.field, "effect_outcome": "not_started"})
         return ConversationControlResult("model", False, str(exc))
     except Exception as exc:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
+        raise_if_setting_busy(exc)
         if is_delegated_read_only() and isinstance(exc, HostAPIError):
             return ConversationControlResult("model", False, exc.message, error_code=exc.code,
                                              details={"effect_outcome": exc.outcome})

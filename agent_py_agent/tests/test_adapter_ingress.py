@@ -700,3 +700,51 @@ def test_progress_cursor_commit_failure_once_still_delivers_final(tmp_path: Path
     assert final_sent == ["最终回复"]
     assert 1 <= len(progress_sent) <= 2 and set(progress_sent) == {"进度A"}
     assert store.pending() == []
+
+
+def test_feishu_busy_control_notifies_once_and_stop_bypasses_backoff(tmp_path, monkeypatch):
+    import json
+
+    from agent_py_agent.agent.gateway_parts.control_service import control_resource_refusal
+
+    state_dir = tmp_path / "delivery"
+    reason = control_resource_refusal("new", BlockingIOError()).message
+    sent = []
+    msg = _message(content="/new")
+
+    def open_manager():
+        manager = ChannelManager(delivery_state_dir=state_dir)
+        _register_dummy(manager)
+        monkeypatch.setattr(manager, "_send_gateway_reply",
+                            lambda msg, key, text: sent.append((msg.message_id, key, text)) is None)
+        return manager
+
+    def busy():
+        body = {"status": "control", "kind": "new", "control_state": "prepared", "delivery_status": "rejected",
+                "error_code": "GATEWAY_CONTROL_IO_BUSY", "retryable": True, "effect_outcome": "not_started",
+                "message": reason, "details": {"retryable": True, "effect_outcome": "not_started"}}
+        return urllib.error.HTTPError("http://localhost/ask", 503, "busy", {}, BytesIO(json.dumps(body).encode()))
+
+    first = open_manager()
+    assert first.route_message(msg)
+    with patch("agent_py_agent.agent.adapter.manager.open_authenticated_request", side_effect=busy()):
+        assert first._delivery_worker.run_once() == 0
+    assert len(sent) == 1 and sent[0][2] == reason
+    assert "自动重试" in reason and "保留当前状态" not in reason
+    second = open_manager()
+    _reset_ingress_backoff(second)
+    with patch("agent_py_agent.agent.adapter.manager.open_authenticated_request", side_effect=busy()):
+        assert second._delivery_worker.run_once() == 0
+    assert len(sent) == 1
+    assert second.route_message(replace(msg, message_id="om-stop", content="/stop"))
+    with patch.object(second, "_submit_gateway_payload", return_value=GatewayAskSubmission(
+            "", status="control", kind="stop", message="已停止。", control_state="completed")):
+        second._delivery_worker.run_once()
+        second._delivery_worker.run_once()
+    assert sent[-1][0] == "om-stop" and sent[-1][2] == "已停止。"
+    _reset_ingress_backoff(second)
+    with patch.object(second, "_submit_gateway_payload", return_value=GatewayAskSubmission(
+            "", status="control", kind="new", message="已切换。", control_state="completed")):
+        assert second._delivery_worker.run_once() == 1
+    assert [item[2] for item in sent] == [reason, "已停止。", "已切换。"]
+    assert sent[0][1] != sent[-1][1] and not second._delivery_worker.store.pending()

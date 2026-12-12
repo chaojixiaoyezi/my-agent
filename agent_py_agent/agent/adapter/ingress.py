@@ -91,6 +91,7 @@ class GatewayIngressRecord:
     claim_epoch: int = 0
     claim_expires_at: float = 0.0
     auth_expired: bool = False
+    retry_notice_sent: bool = False
 
     # LLM: owner 编号来自配置宿主在 route_message 解析后的元数据；纯运输测试和旧记录的空值不表示主 owner。
     # 函数用途: 对外投影明确记录归属，不通过物理队列位置猜 owner。
@@ -181,6 +182,7 @@ class GatewayIngressRecord:
             claim_epoch=max(0, int(data.get("claim_epoch") or 0)),
             claim_expires_at=max(0.0, float(data.get("claim_expires_at") or 0.0)),
             auth_expired=data.get("auth_expired") is True,
+            retry_notice_sent=data.get("retry_notice_sent") is True,
         )
 
 
@@ -564,6 +566,7 @@ class GatewayIngressStore:
         *,
         owner: str,
         epoch: int,
+        retry_notice_sent: bool = False,
     ) -> GatewayIngressRecord | None:
         attempts = record.processing_attempts + 1
         delay = min(60.0, max(1.0, 2.0 ** min(attempts - 1, 6)))
@@ -573,6 +576,7 @@ class GatewayIngressStore:
             replace(
                 record,
                 processing_attempts=attempts,
+                retry_notice_sent=record.retry_notice_sent or retry_notice_sent,
                 next_attempt_at=now + delay,
                 updated_at=now,
             ),
@@ -1148,6 +1152,7 @@ class GatewayAdapterDeliveryWorker:
                 )
                 self.store.defer_claimed(
                     claimed,
+                    retry_notice_sent=getattr(exc, "retry_notice_sent", False) is True,
                     owner=self._claim_owner,
                     epoch=claimed.claim_epoch,
                 )
