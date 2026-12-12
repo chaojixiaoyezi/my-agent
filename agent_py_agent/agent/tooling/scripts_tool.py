@@ -17,6 +17,7 @@ from ..assets.asset_dependents import (
     change_approval_error,
     model_metadata,
     monitor_content_update_note,
+    unattended_run,
 )
 from ..assets.asset_description import (
     DESCRIPTION_KEY,
@@ -37,6 +38,7 @@ from ..assets.descriptor import (
     clean_json,
     execution_definition_ref,
 )
+from ..assets.revision_history import blob_get, delete_draft, get_draft, latest_version, save_draft
 from ..assets.script_store import ScriptStore, _logic_ref
 from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
@@ -61,6 +63,7 @@ _SCRIPTS_DESCRIPTION = (
     "保存、查找、查看、运行和删除固定脚本。"
     "长期要做、不用动脑子的活（如定时拉取数据、巡检状态、核对账目）保存为固定脚本重复使用；修改脚本直接再次 save 覆盖。\n"
     "- 工作流已去掉，不能直接运行。用户点名旧工作流时，先用 find 按原名或 ID 只读查步骤，不用翻文件；\n"
+    "- 监控脚本修复只在用户回复后决定。先 view 查 pending_repairs，核对监控和轮次，再用 save 的 repair 处理，不要重写代码。\n"
     "- 写新脚本前先用 find 查有没有现成的；\n"
     "- 脚本出错时必须在 stderr 写清失败项、失败在哪一步及原因，并以非零状态退出；\n"
     "- 结果不完整或被截断一律算出错；\n"
@@ -248,7 +251,7 @@ def _validate_scripts_params(tool, params):
     required_by_action = {
         "find": ["query"],
         "view": ["script_id"],
-        "save": ["script_id", "description", "code"],
+        "save": ["script_id"] if "repair" in norm_params else ["script_id", "description", "code"],
         "run": ["script_id"],
         "delete": ["script_id"],
     }
@@ -279,6 +282,10 @@ def _validate_scripts_params(tool, params):
         "delete": ("query", "description", "code", "interpreter", "inputs", "credentials", "timeout_seconds"),
     }
     extra_used = [k for k in forbidden_by_action.get(action, ()) if norm_params.get(k) is not None]
+    if "repair" in norm_params:
+        if action != "save":
+            extra_used.append("repair")
+        extra_used.extend(key for key in ("code", "description", "interpreter", "timeout_seconds") if key in norm_params)
     if extra_used:
         msg = f"参数组合无效：动作 {action} 不接受参数 {extra_used}；请移除这些字段后重试。"
         return _outcome(
@@ -818,6 +825,16 @@ def _build_scripts_spec():
         _SCRIPTS_DESCRIPTION,
         ["find", "view", "save", "run", "delete"],
         {
+            "repair": {
+                "type": "object", "additionalProperties": False,
+                "description": "save 处理修复时只传 script_id 和 repair。用 view 返回的 job_id、run_id；同意修改选 approve，以后自动修选 auto（也应用本次），先暂停选 pause。",
+                "properties": {
+                    "job_id": {"type": "string", "minLength": 1, "description": "待确认的监控编号。"},
+                    "run_id": {"type": "string", "minLength": 1, "description": "提出修改的轮次编号。"},
+                    "decision": {"type": "string", "enum": ["approve", "auto", "pause"], "description": "用户的选择。"},
+                },
+                "required": ["job_id", "run_id", "decision"],
+            },
             "query": {
                 "type": "string",
                 "minLength": 1,
@@ -832,12 +849,12 @@ def _build_scripts_spec():
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4000,
-                "description": "save 必填：用一两句大白话写清脚本做什么、什么时候用。",
+                "description": "保存代码时必填：用一两句大白话写清脚本做什么、什么时候用。",
             },
             "code": {
                 "type": "string",
                 "minLength": 1,
-                "description": "save 必填：完整源码（出错写 stderr 并以非零退出）。运行时的工作目录与 MY_AGENT_SCRIPT_DATA_DIR 均为该脚本的持久化数据目录（只存水位线等状态，不要写入账号密码）。",
+                "description": "保存代码时必填：完整源码（出错写 stderr 并以非零退出）。运行时的工作目录与 MY_AGENT_SCRIPT_DATA_DIR 均为该脚本的持久化数据目录（只存水位线等状态，不要写入账号密码）。",
             },
             "interpreter": {
                 "type": "string",
@@ -873,7 +890,7 @@ def _build_scripts_spec():
         category="capability",
         default_deferred=True,
         keywords=("工作流", "workflow", "workflows"),
-        deferred_summary="保存、查找、查看、运行和删除固定脚本；工作流已去掉，用 find 按原名或 ID 只读查步骤",
+        deferred_summary="保存、查找、查看、运行和删除固定脚本；监控脚本修复用 view 查、save 确认；工作流已去掉，用 find 按原名或 ID 只读查步骤",
         use_cases=(
             "把长期要做、不用动脑子的活保存为固定脚本并重复运行",
             "写新脚本前用 find 查找现成脚本，或用 view 查看脚本说明、代码与最近运行结果",
@@ -1536,6 +1553,156 @@ def execute_fixed_script(
     return _project_raw_result(raw)
 
 
+def _record_repair_proposal(tool, params, old, refusal):
+    from ..scheduler.script_repair import current_repair_claim, script_failure
+
+    claim = current_repair_claim()
+    if claim is None or tool.agent is None or not old or old.get('scope_layer', 'owner') != 'owner':
+        return
+    bound = tool.run_params_provider()
+    if (getattr(bound, 'source', '') != 'background_main_agent' or bound.task_id != claim.run_id
+            or bound.run_id != claim.run_id):
+        return
+    repo = tool.agent.scheduler_repository
+    run = repo.get_active_run(claim.run_id)
+    failure = script_failure(run) if run else None
+    script_id = params['script_id']
+    if (not failure or failure[0] != script_id or run['claim_id'] != claim.claim_id
+            or run.get('cancel_requested_at') or run.get('status') != 'running'):
+        return
+    if refusal is None:
+        repo.record_script_repair(claim, {'state': 'published', 'script_id': script_id})
+        return
+
+    home = tool.owner_home
+    # 使用脚本自己的草稿槽。不能覆盖无关草稿或另一监控仍在等用户确认的修改。
+    previous, prior = _repair_draft(home, script_id)
+    if previous and prior.get('repair_run_id') != claim.run_id:
+        if not prior or repo.get_active_run(prior['repair_run_id']) or _pending_repairs(tool, script_id):
+            refusal.data.update(staged=False, published=False,
+                error='此脚本已有另一份待确认的修改，本轮未覆盖原脚本或草稿。请先核对已有修改。')
+            return
+    latest = latest_version(home, 'script', script_id)
+    payload = {'repair_job_id': run['job_id'], 'repair_run_id': claim.run_id,
+               'base_revision': old['revision'], 'base_logic': _logic_ref(old),
+               'options': {key: params[key] for key in ('description', 'interpreter', 'timeout_seconds') if key in params}}
+    draft = save_draft(home, 'script', script_id, payload=payload, code=params['code'].encode(),
+                       base_version=latest['version'] if latest else None)
+    repo.record_script_repair(claim, {'state': 'staged', 'script_id': script_id,
+        'payload_blob': draft['payload_blob'], 'code_sha256': draft['code_sha256']})
+    message = '本轮没有修改权限，原脚本未变，修改已暂存。系统会请用户决定，请结束本轮，不要重跑、重复发消息或另建脚本。'
+    refusal.data.update(error=message, next_action=message, staged=True, published=False)
+
+
+def _repair_draft(home, script_id):
+    draft = get_draft(home, 'script', script_id)
+    if draft and draft.get('payload_blob'):
+        payload = json.loads(blob_get(home, draft['payload_blob']) or b'{}')
+        if (isinstance(payload, dict) and payload.get('repair_job_id') and payload.get('repair_run_id')
+                and isinstance(payload.get('options'), dict) and payload['options'].get('description')):
+            return draft, payload
+    return draft, {}
+
+
+def _pending_repairs(tool, script_id):
+    if tool.agent is None:
+        return []
+    from ..scheduler.monitor_state import definition_generation
+    from ..scheduler.repository import SchedulerNotFoundError
+
+    try:
+        draft, data = _repair_draft(tool.owner_home, script_id)
+        if not data:
+            return []
+        job = tool.agent.scheduler_repository.get_job(data['repair_job_id'])
+    except (SchedulerNotFoundError, ValueError, OSError):
+        # 过期或损坏的辅助草稿不能妨碍查看正式脚本。
+        return []
+    if job['status'] != 'paused' or job.get('paused_reason') != 'script_repair':
+        return []
+    repair = job.get('script_repair') or {}
+    if (repair.get('script_id') != script_id or repair.get('generation') != definition_generation(job)
+            or repair.get('run_id') != data['repair_run_id'] or repair.get('payload_blob') != draft['payload_blob']
+            or repair.get('code_sha256') != draft.get('code_sha256')):
+        return []
+    return [{'job_id': job['job_id'], 'run_id': repair['run_id'], 'name': job['name'],
+             'description': data['options']['description']}]
+
+
+def _reject_repair(code, message):
+    raise AssetActionError(code, {'error': message, 'next_action': message})
+
+
+def _decide_repair(tool, script_id, decision, old):
+    from ..conversation.host_actor import HostActorError, resolve_host_actor
+    from ..scheduler.control import authorize_job
+    from ..scheduler.monitor_state import definition_generation
+    from ..scheduler.repository import SchedulerRepositoryError
+    from ..scheduler.tool import _conversation_scope, _monitor_work_guard
+    from ..user_space.owner_access import is_foreground_admin_interactive
+
+    agent = tool.agent
+    bound = tool.run_params_provider() if callable(tool.run_params_provider) else None
+    if agent is None or bound is None or unattended_run(bound):
+        _reject_repair('ASSET_CHANGE_APPROVAL_REQUIRED', '只有用户在场时才能决定如何修复，未修改。请等用户回复。')
+    repo = agent.scheduler_repository
+    action, job_id = decision['decision'], decision['job_id']
+    if action not in ('pause', 'approve', 'auto'):
+        _reject_repair('INVALID_ARGUMENT', '未修改。请确认用户选择同意修改、以后自动修或先暂停。')
+    operation = 'pause' if action == 'pause' else 'resume'
+    saved = None
+    try:
+        job = repo.get_job(job_id)
+        thread, _ = _conversation_scope(agent)
+        authorize_job(repo, job, resolve_host_actor(agent, thread), home_root=agent.home_paths.root,
+                      agent=agent, operation=operation, host_foreground_interactive=is_foreground_admin_interactive(agent))
+        repair = job.get('script_repair') or {}
+        if (job['status'] != 'paused' or job['paused_reason'] != 'script_repair'
+                or repair.get('script_id') != script_id or repair.get('run_id') != decision['run_id']
+                or repair.get('generation') != definition_generation(job)):
+            _reject_repair('ASSET_REVISION_CONFLICT', '这次修复已失效，未修改。请重新查看脚本和监控，核对待确认的修改。')
+        with _monitor_work_guard(agent, operation):
+            if action == 'pause':
+                updated = repo.pause_job(job_id, expected_version=job['version'])
+            else:
+                draft, payload = _repair_draft(tool.owner_home, script_id)
+                if (not payload or draft['payload_blob'] != repair.get('payload_blob')
+                        or not draft.get('code_sha256') or draft['code_sha256'] != repair.get('code_sha256')
+                        or payload['repair_job_id'] != job_id or payload['repair_run_id'] != repair['run_id']
+                        or not old or old.get('scope_layer', 'owner') != 'owner'
+                        or old['revision'] != payload.get('base_revision') or _logic_ref(old) != payload.get('base_logic')):
+                    _reject_repair('ASSET_REVISION_CONFLICT', '脚本或暂存的修改已经变化，未覆盖。请查看当前脚本，重新核对后再修改。')
+                code = blob_get(tool.owner_home, draft['code_sha256'])
+                if not code:
+                    _reject_repair('ASSET_HISTORY_BLOB_MISSING', '暂存代码缺失，未修改。请查看当前脚本并重新提出修改。')
+                options = payload['options']
+                with description_scope(tool.owner_home, 'script', script_id, options['description']):
+                    saved = tool._save({**options, 'script_id': script_id, 'code': code.decode(),
+                                        'expected_revision': payload['base_revision']}, old)
+                updated = repo.resume_job(job_id, expected_version=job['version'], repair_decision=action)
+    except HostActorError as exc:
+        _reject_repair(exc.error_code, '当前身份无权决定这个监控的修复，未修改。请由创建人在原会话确认。')
+    except (SchedulerRepositoryError, OSError, ValueError) as exc:
+        if isinstance(exc, AssetActionError):
+            raise
+        if saved:
+            raise AssetActionError('SCHEDULER_REPAIR_RESUME_FAILED', {'committed': True,
+                'effect_outcome': 'unknown', 'error': f'脚本已保存，监控恢复未确认（{type(exc).__name__}）。请核对监控状态后恢复，不要重复保存。'}) from exc
+        _reject_repair(getattr(exc, 'error_code', 'ASSET_REVISION_CONFLICT'),
+                f'修复未完成（{type(exc).__name__}）。请重新查看脚本和监控后再决定。')
+    result = {**(saved or {'script_id': script_id, 'saved': False}), 'job_id': job_id,
+              'status': updated['status'], 'allow_self_repair': updated.get('allow_self_repair') is True}
+    if repair.get('payload_blob'):
+        # 调用方已持有脚本的管理写锁。绝不能删掉后来的草稿，清理失败也不退回已提交的决定。
+        try:
+            current = get_draft(tool.owner_home, 'script', script_id) or {}
+            if current.get('payload_blob') == repair['payload_blob']:
+                delete_draft(tool.owner_home, 'script', script_id)
+        except (OSError, ValueError) as exc:
+            result['warning'] = f'决定已生效，旧草稿清理失败（{type(exc).__name__}），无需重新确认。'
+    return result
+
+
 class ScriptsTool(BaseTool):
     model_spec = _build_scripts_spec()
     runtime_policy = _policy("scripts", _SCRIPTS_READ_ACTIONS, _SCRIPTS_DANGEROUS_ACTIONS)
@@ -1551,7 +1718,9 @@ class ScriptsTool(BaseTool):
         im_notifier=None,
         runner_options_provider=None,
         run_params_provider=None,
+        agent=None,
     ):
+        self.agent = agent
         self.owner_home = Path(owner_home).absolute()
         _owner(self.owner_home, store)
         _owner(self.owner_home, runner)
@@ -1806,9 +1975,17 @@ class ScriptsTool(BaseTool):
             raise
 
         if action == "save":
+            if "repair" in params:
+                return _decide_repair(self, script_id, params["repair"], old)
             refusal = self._change_approval(params, "逻辑修改") if old is not None else None
-            with description_scope(self.owner_home, "script", script_id, params.get("description"), approval_error=refusal):
-                return self._save(params, old)
+            try:
+                with description_scope(self.owner_home, "script", script_id, params.get("description"), approval_error=refusal):
+                    return self._save(params, old)
+            except AssetActionError as exc:
+                # 只有原存储在锁内确认逻辑变化并拒绝后才能暂存，描述更新不产生提案。
+                if exc is refusal:
+                    _record_repair_proposal(self, params, old, exc)
+                raise
 
         if old is None:
             msg = (
@@ -1834,6 +2011,8 @@ class ScriptsTool(BaseTool):
                 view_out["recent_runs"] = recent
             elif isinstance(summary, dict) and summary.get("run_count"):
                 view_out["last_run"] = summary
+            if owned and (repairs := _pending_repairs(self, script_id)):
+                view_out["pending_repairs"] = repairs
             return view_out
 
         if action == "delete":
@@ -1893,6 +2072,8 @@ class ScriptsTool(BaseTool):
         changed = bool(prior) and _logic_ref(descriptor.to_dict() | options | {"code": code}) != _logic_ref(prior)
         note = monitor_content_update_note(self.owner_home, "script", script_id) if changed else ""
         saved = _plain(self._store().save_script(descriptor, code, **save_kwargs))
+        if changed and self.agent is not None:
+            _record_repair_proposal(self, params, old, None)
         if params.get("_host_registration") is True:
             result = saved | {"stripped_metadata_keys": stripped}
             if note:

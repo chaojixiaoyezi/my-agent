@@ -1528,7 +1528,7 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
 
     if job.get('status') == 'deleted':
         return {}
-    pending = pending_attention_notices(job) if selection is None else selection
+    pending = pending_attention_notices(job, now=now) if selection is None else selection
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}

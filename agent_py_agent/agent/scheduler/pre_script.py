@@ -54,6 +54,7 @@ def observation_from_result(ok: bool, output: object) -> dict[str, object]:
         status = "output"
     return {
         "status": status,
+        **({"started": merged["started"]} if type(merged.get("started")) is bool else {}),
         "exit_code": exit_code,
         "stdout": _bounded(stdout, _STDOUT_MAX_BYTES),
         "stderr_tail": _bounded(stderr, _STDERR_MAX_BYTES, tail=True),
@@ -86,7 +87,7 @@ def pre_script_block(script_id: str, observation: dict) -> str:
     if status == "failed":
         lines.append(
             "脚本出错了。先根据上面的报错排查原因（接口变了、密码改了、数据拿不全等），能修就修好并用 scripts save 重新保存；"
-            "修不了就告诉用户需要他决定或提供什么。"
+            "只修这个脚本，不重跑业务。修改暂存后由系统询问用户，不要再发消息。修不了就说明原因。"
         )
     else:
         lines.append("请按上面监控的说明处理这段输出。")

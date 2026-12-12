@@ -131,6 +131,10 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
         work_kwargs = _inject_failure_investigation_context(kwargs, claim.run)
         admission = admit_prechecked_work(agent, service, claim, signal, run_kwargs=work_kwargs, now=now, notify=dependencies.run_once)
         if admission is True:
+            if claim.run.get('pre_script'):
+                from .script_repair import repair_turn
+
+                return repair_turn(claim, dependencies.run_once, work_kwargs)
             return dependencies.run_once(work_kwargs)
         return admission if admission is not False else None
 
@@ -315,7 +319,10 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
                 execution_states=execution.states, actor='host'))
             if is_interrupted():
                 raise InterruptedError('定时资产执行已中断')
-            turn.runtime_status = 'ok' if execution.result.ok else 'failed'
+            # 已确认失败的脚本要在同一任务上交给修复轮；业务结果另存 target_outcome。
+            repairable = (target['kind'] == 'script' and on_target_start is not None
+                          and execution.result.error_code != 'TOOL_OPERATION_OUTCOME_UNKNOWN')
+            turn.runtime_status = 'ok' if execution.result.ok or repairable else 'failed'
             return execution, outputs[-1] if outputs else ''
 
 
@@ -657,6 +664,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
         task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
         write_boundary={'task_id': claim.run_id})
+    script_receipt = None
     try:
         from .execution_policy import scheduled_business_context
 
@@ -712,6 +720,9 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             output = _unsettled_prior_run_response(unsettled_receipt)
         else:
             ok, code = execution.result.ok, execution.result.error_code or ''
+            if not ok and claim.run['execution_target']['kind'] == 'script':
+                # 展示输出可能只有预览。以工具回执区分排队超时和脚本运行中超时。
+                script_receipt = (getattr(execution.result, 'metadata', None) or {}).get('handler_details')
             if not ok and notify is not None:
                 from ..conversation.host_notification_scope import notification_scope
                 from ..conversation.required_user_action import (
@@ -771,7 +782,33 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         outcome['workflow_run'] = workflow_facts
     elif (script_facts := _round_script_facts(agent, claim.run)):
         outcome['script'] = script_facts
+    receipt = script_receipt if isinstance(script_receipt, dict) else parsed
+    if not ok and claim.run['execution_target']['kind'] == 'script' and isinstance(receipt, dict):
+        if type(receipt.get('started')) is bool:
+            outcome['started'] = receipt['started']
+        if type(receipt.get('exit_code')) is int:
+            outcome['exit_code'] = receipt['exit_code']
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome)
+    if not ok and notify is not None and (claim.run.get('execution_target') or {}).get('kind') == 'script':
+        from .pre_script import inject_pre_script_context, observation_from_result
+        from .script_repair import repair_turn, script_failure
+
+        current = service.repository.get_active_run(claim.run_id)
+        if current and (failure := script_failure(current)):
+            script_id, _ = failure
+            observed = observation_from_result(False, receipt)
+            observed['error_code'] = observed['error_code'] or resolved_code
+            try:
+                report = repair_turn(claim, notify, inject_pre_script_context(kwargs, {'pre_script': script_id}, observed))
+            except RuntimeError as exc:
+                # 当前模型不能使用工具，仍要按脚本原始失败交给提醒，不能丢掉已落账的业务结果。
+                if getattr(exc, 'error_code', '') != 'TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE':
+                    raise
+            else:
+                usage = model_call_ledger(agent).cumulative_summary(run_id=claim.run_id)
+                if usage is not None:
+                    service.repository.record_target_usage(claim.run_id, claim.claim_id, int(usage['physical_model_attempt_count']))
+                return report
     return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=ok, code=outcome['error_code'], count=count,
         error_message=outcome['error_message'])
 

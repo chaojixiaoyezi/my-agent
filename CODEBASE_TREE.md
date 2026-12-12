@@ -2310,6 +2310,7 @@ agent_py_agent/
 |   |-- scheduler/
 |   |   |-- alert_topic_anchor_migration.py # 旧告警锚点账本有界迁入逐事件记录，未完成不得视为不存在
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
+|   |   |-- script_repair.py # 失败脚本的修复草稿、监控暂停与前台决定
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
 |   |   |-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   |   `-- pinned_targets.py # 调度器历史目标解析，不以草稿或当前定义替代固定版本
