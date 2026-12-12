@@ -916,3 +916,46 @@ def test_foreground_lesson_section_budget():
             assert item["lessons_total"] == 5 and item["lessons_omitted"] == 5 - len(item["lessons"])
     assert all(len(row["lessons"]) == 5 for row in rows)
     assert tokens < 4000
+
+
+def test_seed_restore_and_refusal_logs(agent, caplog, monkeypatch):
+    import logging
+
+    from agent_py_agent.agent.tooling.sandbox import MissingMemoryMount, build_bwrap_argv
+    from agent_py_agent.agent.user_space import home_layout_v2
+
+    caplog.set_level(logging.INFO, logger="agent_py_agent.agent.tooling.sandbox")
+    target = agent.home_paths.owner_memory_hot_md
+    relative = str(target.relative_to(agent.home_paths.owner_home_dir))
+    spec = _linux_spec(agent, "bwrap")
+    target.unlink()
+    build_bwrap_argv(spec)
+    build_bwrap_argv(spec)
+    target.unlink()
+
+    def unavailable(*args):
+        raise OSError("synthetic private path")
+
+    monkeypatch.setattr(home_layout_v2, "restore_owner_memory_seed", unavailable)
+    with pytest.raises(MissingMemoryMount):
+        build_bwrap_argv(spec)
+    records = [r for r in caplog.records if getattr(r, "owner_relative_path", None) == relative]
+    assert [(r.event, r.reason) for r in records] == [
+        ("memory_seed_restored", "missing"), ("memory_mount_refused", "OSError")]
+    assert "synthetic private path" not in caplog.text
+
+
+def test_background_memory_refusal_explains_next_step(monkeypatch, tmp_path):
+    from agent_py_agent.agent.tooling import shell
+    from agent_py_agent.agent.tooling.sandbox import MissingMemoryMount
+
+    reason = "无法恢复记忆导航文件，请改用已授权文件工具。"
+
+    def reject(*args):
+        raise MissingMemoryMount(reason)
+
+    monkeypatch.setattr(shell, "_sandbox_network_plan", reject)
+    outcome = shell.ShellTool(tmp_path)._start_background_command(
+        "never", tmp_path, (None, None, None), shell.ProcessAccessScope("local/main", "thread", str(tmp_path)))
+    assert not outcome.ok and outcome.effect_outcome == "not_started"
+    assert outcome.error_code == "SANDBOX_UNAVAILABLE" and reason in outcome.output

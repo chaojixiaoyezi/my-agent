@@ -27,6 +27,7 @@ from pathlib import Path
 _IS_RESOURCE_LAUNCHER = __name__ == "__main__" and sys.argv[1:2] == ["--resource-launcher"]
 if not _IS_RESOURCE_LAUNCHER:
     import argparse
+    import logging
     import shlex
     import shutil
     import stat
@@ -1730,6 +1731,13 @@ def _append_final_mount_protections(argv: list[str], spec: SandboxSpec) -> None:
         _append_hidden_mounts(argv, spec.hidden_paths)
 
 
+def _log_memory_mount(owner: Path, path: Path, *, event: str, reason: str) -> None:
+    level = logging.INFO if event == "memory_seed_restored" else logging.WARNING
+    logging.getLogger(__name__).log(level, event, extra={
+        "event": event, "owner_relative_path": str(path.relative_to(owner)), "reason": reason,
+    })
+
+
 def _protect_missing_memory_mounts(argv: list[str], spec: SandboxSpec) -> None:
     """只保护宿主已列为绝对只读的记忆根，不给其他可选路径增加挂载。"""
     if not spec.read_only_paths:
@@ -1747,12 +1755,14 @@ def _protect_missing_memory_mounts(argv: list[str], spec: SandboxSpec) -> None:
             continue
         # 文件不能用 tmpfs 或空挂载点，交给宿主种子入口独占恢复后再挂只读。
         if path.is_symlink():
+            _log_memory_mount(spec.owner_home, path, event="memory_mount_refused", reason="symlink")
             raise MissingMemoryMount("记忆路径不是普通文件或目录，命令未启动。请改用已授权文件工具并让父级核对目录。")
         if roots[path] and not path.exists():
             argv.extend(("--tmpfs", str(path), "--remount-ro", str(path)))
         elif not roots[path]:
             _append_memory_seed_mount(argv, spec.owner_home, path)
         else:
+            _log_memory_mount(spec.owner_home, path, event="memory_mount_refused", reason="directory_not_readonly")
             raise MissingMemoryMount("无法确认记忆目录只读，命令未启动。请改用已授权文件工具并让父级核对目录。")
 
 
@@ -1763,11 +1773,13 @@ def _append_memory_seed_mount(argv: list[str], owner: Path, path: Path) -> None:
     try:
         root = agent_home_root_for_owner(owner)
         if root is not None and owner_home_containing(path, root) == owner and not path.exists():
-            restore_owner_memory_seed(root, owner, path)
+            if restore_owner_memory_seed(root, owner, path):
+                _log_memory_mount(owner, path, event="memory_seed_restored", reason="missing")
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("不是独立普通文件")
     except (OSError, RuntimeError, ValueError) as error:
+        _log_memory_mount(owner, path, event="memory_mount_refused", reason=type(error).__name__)
         raise MissingMemoryMount(
             "无法恢复并只读挂载记忆导航或策略文件，命令未启动。请改用已授权文件工具并让父级核对用户目录。"
         ) from error
@@ -1788,6 +1800,7 @@ def build_bwrap_argv(spec: SandboxSpec) -> list[str]:
     _append_final_mount_protections(argv, spec)
     # 父目录已只读或最终被隐藏覆盖的侧车 try-bind 不改变视图：先省略，单文件遮罩再按最终挂载计算。
     mounted = _without_redundant_sidecar_mounts([*argv, *placeholders])
+    # 即使只构造 argv 也可能恢复缺失种子：只原子发布宿主规范内容，不覆盖已有文件。
     _protect_missing_memory_mounts(mounted, spec)
     masks = _hidden_file_masks(mounted, spec.hidden_paths)
     cred_mounts = _credential_file_bwrap_mounts(spec.bwrap_path, spec.credential_file)

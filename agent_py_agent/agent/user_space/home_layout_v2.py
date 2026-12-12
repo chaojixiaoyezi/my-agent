@@ -131,7 +131,7 @@ def owner_memory_navigation(md: Path, hot: Path) -> tuple[tuple[Path, str], ...]
     return ((md, "# Memory\n\n"), (hot, "# Memory HOT\n\n"))
 
 
-def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> None:
+def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> bool:
     """仅恢复缺失的规范导航或策略种子，不接受子进程正文，已有内容永不覆盖。"""
     if owner.resolve(strict=True) != owner or not owner.is_relative_to(root / "owners"):
         raise ValueError("用户目录与规范路径不符")
@@ -148,10 +148,10 @@ def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> None:
             seed = hot_navigation if path == hot else navigation
         else:
             seed = dict(owner_memory_navigation(md, hot))[path]
-    publish_owner_seed(path, seed.encode("utf-8"))
+    return publish_owner_seed(path, seed.encode("utf-8"))
 
 
-def publish_owner_seed(path: Path, content: bytes) -> None:
+def publish_owner_seed(path: Path, content: bytes) -> bool:
     """同目录完整写入、刷盘后原子发布；并发创建者先发布则放弃，绝不截短已有文件。"""
     descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".seed", dir=path.parent)
     try:
@@ -165,7 +165,8 @@ def publish_owner_seed(path: Path, content: bytes) -> None:
         try:
             os.link(temporary, path)
         except FileExistsError:
-            return
+            return False
+        return True
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
