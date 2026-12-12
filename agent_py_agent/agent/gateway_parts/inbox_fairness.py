@@ -612,8 +612,14 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
         except (OSError, ValueError, DataCorruptionError, sqlite3.Error):
             transitioned = False
         if time.monotonic() >= deadline:
-            # 本条未在时限内核实，推迟复查，下一页可处理后续到期票据。
-            defer.append((time.time() + _RECOVERY_RECHECK_DELAY, request_id, ticket))
+            if maintenance and transitioned:
+                # 软片只限制下一次读取，已完成的凭据仍走独立写预算和票据 CAS。
+                retire.append((request_id, ticket))
+            else:
+                defer.append((time.time() + _RECOVERY_RECHECK_DELAY, request_id, ticket))
+                if maintenance:
+                    # 持久游标让给下一条，未读完的提示留在活跃队列。
+                    hints.pop(request_id, None)
             break
         if transitioned:
             retire.append((request_id, ticket))

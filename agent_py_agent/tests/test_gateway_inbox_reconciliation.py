@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -198,3 +199,37 @@ def test_first_due_pass_restores_saturated_admission(dispatcher, monkeypatch, ow
     assert not after_step and _stock(paths)[0][0] != original[0][0]
     if state == "processing":
         assert claim.path.exists()
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["confirmed", "interrupted"])
+def test_slice_boundary_preserves_proof_or_active_retry(dispatcher, monkeypatch, complete):
+    paths = dispatcher.paths
+    payload = _request(OwnerIdentity.provider_user("feishu", "ou_example"))
+    pending = write_gateway_request(paths, payload)
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_service, "release_gateway_inbox", lambda *_: None)
+        claim = queue_service.claim_request(paths, pending)
+    _finish(paths, claim)
+    inbox._schedule_return(paths, payload["id"])
+    probe = inbox._reservation_left_inbox
+    now = time.monotonic()
+    seen = []
+
+    def last_read(*args, **kwargs):
+        nonlocal now
+        result = probe(*args, **kwargs)
+        seen.append(result)
+        now = args[-1] + 0.001
+        if not complete:
+            raise BlockingIOError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+        patch.setattr(inbox, "_reservation_left_inbox", last_read)
+        inbox.reconcile_gateway_inbox(paths, limit=8, slice_ms=75)
+    assert seen == [True]
+    if not complete:
+        assert _stock(paths)
+        inbox.reconcile_gateway_inbox(paths, limit=8, slice_ms=75)
+    assert not _stock(paths)
