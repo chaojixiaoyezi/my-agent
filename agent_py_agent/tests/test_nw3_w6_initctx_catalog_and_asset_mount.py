@@ -10,7 +10,6 @@ import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 from agent_py_agent.agent.capability.method_tree import (
     is_opaque_undescribed_lesson_skill,
     render_method_catalog,
@@ -312,7 +311,7 @@ def test_2b_excludes_opaque_undescribed_lesson_skills_from_level0_unless_pinned(
 # PD-IC1 / 1B: Signal-driven Turn-1 mount_thread_asset_tools
 # ---------------------------------------------------------------------------
 
-def _setup_asset_thread(tmp_path, monkeypatch, *, with_script: bool = True, with_workflow: bool = True):
+def _setup_asset_thread(tmp_path, monkeypatch, *, with_script: bool = True):
     agent, thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
     agent.tools.catalog_default_deferral_enabled = True
     home = agent.home_paths.owner_home_dir
@@ -320,14 +319,6 @@ def _setup_asset_thread(tmp_path, monkeypatch, *, with_script: bool = True, with
         ScriptStore(home).save_script(
             AssetDescriptor("fixed-query", "script", "固定脚本", metadata={"trigger_matchers": {"intent_keywords": ["脚本触发词"]}}),
             "raise AssertionError('never run')",
-        )
-    if with_workflow:
-        WorkflowStore(home).save_workflow(
-            WorkflowDefinition(
-                AssetDescriptor("nightly-sync", "workflow", "夜间工作流", metadata={"trigger_matchers": {"intent_keywords": ["流程触发词"]}}),
-                (),
-                body_markdown="",
-            )
         )
     snapshot = agent.tools.runtime_snapshot()
     return agent, thread, snapshot

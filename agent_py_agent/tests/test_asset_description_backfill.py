@@ -17,11 +17,6 @@ from agent_py_agent.agent.assets.description_scope import (
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.skill_adapter import get_owner_skill_descriptor
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.scheduler.monitor_state import monitor_description_block
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
@@ -55,14 +50,11 @@ def _owner(tmp_path, kind):
     return home, ('feishu', 'user', 'providers/feishu/users/ou_bob')
 
 
-# LLM: 工作流、脚本直接走原存储保存（不进描述作用域 = 存量无描述）；skill 只写没有 description 的 SKILL.md。
+# LLM: 脚本直接走原存储保存（不进描述作用域 = 存量无描述）；skill 只写没有 description 的 SKILL.md。
 # 函数用途: 种下一批没有描述的资产。
-def _seed(home, *, workflows=2, scripts=2, skills=1):
+def _seed(home, *, scripts=4, skills=1):
     for index in range(scripts):
         ScriptStore(home).save_script(AssetDescriptor(f'script_{index}', 'script', f'脚本{index}'), f"print({index})\n")
-    for index in range(workflows):
-        steps = (WorkflowStepSpec('run', '跑一轮', 'deterministic_script', script_id='script_0'),)
-        WorkflowStore(home).save_workflow(WorkflowDefinition(AssetDescriptor(f'flow_{index}', 'workflow', f'流程{index}'), steps))
     for index in range(skills):
         directory = home / 'skills' / f'skill_{index}'
         directory.mkdir(parents=True)
@@ -165,7 +157,7 @@ def test_main_owner_pass_selects_on_lane_and_writes_model_text_in_background(tmp
     assert len(prompts) == 5 and not backfill._INFLIGHT
     block = monitor_description_block(home, job_id)
     assert description_view(block)['source'] == 'agent' and block['history'][-1]['summary'].startswith('R3 回填：agent')
-    assert read_description_block(home, 'workflow', 'flow_0')['text'].startswith('【用途】按定义完成巡检')
+    assert read_description_block(home, 'script', 'script_0')['text'].startswith('【用途】按定义完成巡检')
     sources = _sources(home)
     assert list(sources.values()).count('none') == 1
     assert backfill.run_owner_description_backfill(_agent(home), home, now=BASE + 901, submit=submit)['selected'] == 1
@@ -181,7 +173,7 @@ def test_main_owner_pass_selects_on_lane_and_writes_model_text_in_background(tmp
 def test_feishu_owner_waits_for_its_own_agent_then_uses_template_and_model_failure_falls_back(tmp_path, monkeypatch):
     main, _ = _owner(tmp_path, 'main')
     home, owner = _owner(tmp_path, 'feishu')
-    _seed(home, workflows=1, scripts=1, skills=1)
+    _seed(home, scripts=2, skills=1)
     job_id = _monitor(home, owner)
     prompts = _model(monkeypatch, fail=True)
     submitted, submit = _jobs()
@@ -198,19 +190,19 @@ def test_feishu_owner_waits_for_its_own_agent_then_uses_template_and_model_failu
     block = monitor_description_block(home, job_id)
     assert '（这段说明由系统按定义自动生成。）' in block['text'] and '模板' in block['history'][-1]['summary']
     other, _ = _owner(tmp_path / 'other', 'main')
-    _seed(other, workflows=1, scripts=0, skills=0)
+    _seed(other, scripts=1, skills=0)
     _warm(_agent(other), other, submit)
     backfill.run_owner_description_backfill(_agent(other), other, now=BASE, submit=submit)
     submitted[1]()
     assert len(prompts) == 1
-    assert '模板' in read_description_block(other, 'workflow', 'flow_0')['history'][-1]['summary']
+    assert '模板' in read_description_block(other, 'script', 'script_0')['history'][-1]['summary']
 
 
 # 飞书作用域 owner 自己的 agent 在 Gateway owner 池里常驻时，用它（不是本机 main 的 agent）写模型描述。
 def test_feishu_owner_uses_its_resident_pool_agent_for_model_text(tmp_path, monkeypatch):
     main, _ = _owner(tmp_path, 'main')
     home, owner = _owner(tmp_path, 'feishu')
-    _seed(home, workflows=1, scripts=0, skills=0)
+    _seed(home, scripts=1, skills=0)
     prompts = _model(monkeypatch)
     submitted, submit = _jobs()
     resident = _agent(home)
@@ -221,7 +213,7 @@ def test_feishu_owner_uses_its_resident_pool_agent_for_model_text(tmp_path, monk
     assert result['model'] is True and result['selected'] == 1
     submitted[0]()
     assert len(prompts) == 1
-    block = read_description_block(home, 'workflow', 'flow_0')
+    block = read_description_block(home, 'script', 'script_0')
     assert block['text'].startswith('【用途】按定义完成巡检') and 'agent' in block['history'][-1]['summary']
 
 
@@ -234,7 +226,7 @@ def test_background_job_binds_the_owner_selected_model_around_generation(tmp_pat
     from agent_py_agent.agent.settings import model_profiles, model_scope
 
     home, _ = _owner(tmp_path, 'main')
-    _seed(home, workflows=1, scripts=0, skills=0)
+    _seed(home, scripts=1, skills=0)
     agent, bound, seen = _agent(home), [], []
     monkeypatch.setattr(model_profiles, 'selected_model_config', lambda owner_agent, profile_id=None: ('selected', owner_agent))
     monkeypatch.setattr(model_scope, 'prepare_model_dependencies',
@@ -260,7 +252,7 @@ def test_background_job_binds_the_owner_selected_model_around_generation(tmp_pat
     monkeypatch.setattr(model_profiles, 'selected_model_config', lambda *args, **kwargs: (_ for _ in ()).throw(
         model_profiles.ModelProfileError('未选模型', reason='profile_not_found')))
     other, _ = _owner(tmp_path / 'other', 'main')
-    _seed(other, workflows=1, scripts=0, skills=0)
+    _seed(other, scripts=1, skills=0)
     _warm(_agent(other), other, submit)
     backfill.run_owner_description_backfill(_agent(other), other, now=BASE, submit=submit)
     submitted[1]()
@@ -269,35 +261,36 @@ def test_background_job_binds_the_owner_selected_model_around_generation(tmp_pat
 
 def test_cas_skip_never_replaces_user_text_and_skips_changed_assets(tmp_path, monkeypatch):
     home, _ = _owner(tmp_path, 'main')
-    _seed(home, workflows=2, scripts=1, skills=0)
+    _seed(home, scripts=3, skills=0)
     _model(monkeypatch)
     submitted, submit = _jobs()
     _warm(_agent(home), home, submit)
     assert backfill.run_owner_description_backfill(_agent(home), home, now=BASE, submit=submit)['selected'] == 3
-    set_asset_description(home, 'workflow', 'flow_0', '用户写的描述', by_kind='user')
-    current = WorkflowStore(home).get_workflow('flow_1')
-    WorkflowStore(home).save_workflow(current, expected_revision=current.descriptor.revision)
+    set_asset_description(home, 'script', 'script_0', '用户写的描述', by_kind='user')
+    store = ScriptStore(home)
+    store.save_script(AssetDescriptor('script_1', 'script', '脚本1'), 'print(42)\n',
+                      expected_revision=store.get_script('script_1')['revision'])
     submitted[0]()
-    assert read_description_block(home, 'workflow', 'flow_0')['text'] == '用户写的描述'
-    assert read_description_block(home, 'workflow', 'flow_1') is None
-    assert read_description_block(home, 'script', 'script_0')['source'] == 'agent'
+    assert read_description_block(home, 'script', 'script_0')['text'] == '用户写的描述'
+    assert read_description_block(home, 'script', 'script_1') is None
+    assert read_description_block(home, 'script', 'script_2')['source'] == 'agent'
     item = backfill.select_backfill_work(home.absolute(), limit=5, scan=True)[0][0]
-    assert item['id'] == 'flow_1' and item['description_revision'] == 0
-    set_asset_description(home, 'workflow', 'flow_1', '用户后写', by_kind='user')
+    assert item['id'] == 'script_1' and item['description_revision'] == 0
+    set_asset_description(home, 'script', 'script_1', '用户后写', by_kind='user')
     assert backfill._write(home.absolute(), item, '模板', 'R3') == 'skipped_changed'
-    assert read_description_block(home, 'workflow', 'flow_1')['text'] == '用户后写'
+    assert read_description_block(home, 'script', 'script_1')['text'] == '用户后写'
 
 
 def test_requests_rewrite_agent_text_drop_user_and_missing(tmp_path, monkeypatch):
     home, _ = _owner(tmp_path, 'main')
-    _seed(home, workflows=1, scripts=2, skills=1)
+    _seed(home, scripts=3, skills=1)
     set_asset_description(home, 'script', 'script_0', '自动固化时的模板描述', by_kind='agent')
     set_asset_description(home, 'script', 'script_1', '用户的描述', by_kind='user')
-    set_asset_description(home, 'workflow', 'flow_0', 'agent 描述', by_kind='agent')
+    set_asset_description(home, 'script', 'script_2', 'agent 描述', by_kind='agent')
     set_asset_description(home, 'skill', 'skill_0', 'agent 描述', by_kind='agent')
     queue.request_description(home, 'script', 'script_0', reason='固化')
     queue.request_description(home, 'script', 'script_1')
-    queue.request_description(home, 'workflow', 'missing_flow')
+    queue.request_description(home, 'script', 'missing_script')
     _model(monkeypatch)
     submitted, submit = _jobs()
     _warm(_agent(home), home, submit)
@@ -316,7 +309,7 @@ def test_per_pass_bound_disabled_switch_and_capacity(tmp_path, monkeypatch):
     from agent_py_agent.agent.capability import runtime_config_reload
 
     home, _ = _owner(tmp_path, 'main')
-    _seed(home, workflows=4, scripts=4, skills=0)
+    _seed(home, scripts=8, skills=0)
     settings = SimpleNamespace(asset_description_backfill_enabled=True, asset_description_backfill_max_assets=3)
     monkeypatch.setattr(runtime_config_reload, 'capability_config_for_agent', lambda agent: settings)
     submitted, submit = _jobs()
