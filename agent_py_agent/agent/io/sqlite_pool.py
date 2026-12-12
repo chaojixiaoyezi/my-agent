@@ -22,6 +22,7 @@ from typing import ClassVar
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
 from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
+from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from .sqlite_connection import TrackedSQLiteConnection
@@ -1435,7 +1436,8 @@ def sqlite_cache_has_room(path):
 
 def reclaim_scope_cache_slot(path):
     """进程缓存被空闲池占满时让出一个位置，实际归属仍由原票据竞争。"""
-    if capacity_class() != "ordinary" or not sqlite_checkout_may_wait() or thread_holds_sqlite_transaction():
+    if (capacity_class() != "ordinary" or not sqlite_checkout_may_wait() or held_locks()
+            or thread_holds_sqlite_transaction()):
         return False
     database = _absolute(path)
     hash(database)

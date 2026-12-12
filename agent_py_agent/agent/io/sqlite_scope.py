@@ -284,9 +284,9 @@ def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[]
     if len(scope.entries) >= _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT:
         return None
     if not sqlite_pool.sqlite_cache_has_room(key[2]):
-        # 只给普通可写租期腾位。被动读取、停放键和零等待维护仍走原短连接分支。
+        # 关闭最后一条连接可能触发 WAL 检查点，短于常规准入上限的借用不为缓存付出这次同步 I/O。
         if (not isinstance(key, _GuardedKey) or key.read_only or key.shared is not None
-                or (key.timeout is not None and key.timeout <= 0)
+                or (key.timeout is not None and key.timeout < sqlite_pool.SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
                 or not sqlite_pool.reclaim_scope_cache_slot(key[2])):
             return None
     before = _file_identity(key[2])

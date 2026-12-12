@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.contracts.optimization_contracts import StoreSchemaNewerError
+from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import request_worker
+from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.io import sqlite_pool
@@ -167,20 +170,36 @@ def test_worker_terminal_paths_release_reused_connections_without_delaying_commi
         assert observer.execute("SELECT 1 FROM metadata WHERE key='uncommitted'").fetchone() is None
 
 
-@pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sqlite")])
-def test_turn_reuses_sibling_projections_under_idle_pressure(tmp_path, monkeypatch, isolated_sqlite_cache, owner):
-    home = resolve_owner_home(tmp_path, owner).home_dir
+_OWNERS = (OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sqlite"))
+
+
+@pytest.fixture(params=_OWNERS, ids=("tui", "feishu"))
+def home(tmp_path, request):
+    directory = resolve_owner_home(tmp_path, request.param).home_dir
+    directory.mkdir(mode=0o700, parents=True)
+    return directory
+
+
+def _cache_limit(monkeypatch, limit):
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", limit)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+
+
+def _warm_index(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    index = SubagentRunIndex(directory)
+    with index.connect():
+        pass
+    return index
+
+
+def test_turn_reuses_sibling_projections_under_idle_pressure(home, monkeypatch, isolated_sqlite_cache):
     repo = RuntimeRepository(home / "runtime.db")
     local = LocalStore(home / "local.db")
     # 两个已归还的池连接占满缓存，但物理连接和文件描述符仍有余量。
-    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", 2)
-    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+    _cache_limit(monkeypatch, 2)
     for name in ("prior", "other"):
-        directory = tmp_path / name
-        directory.mkdir(mode=0o700)
-        index = SubagentRunIndex(directory)
-        with index.connect():
-            pass
+        _warm_index(home / name)
     assert sqlite_pool._CAPACITY.cache_total == 2
     runtime_opens = _observe_opens(repo, monkeypatch)
     local_opens = []
@@ -208,9 +227,9 @@ def _set_future_generation(path):
         other.commit()
 
 
-def test_verified_runtime_generation_expires_on_commit_and_replacement(tmp_path, monkeypatch, isolated_sqlite_cache):
-    repo = RuntimeRepository(tmp_path / "runtime.db")
-    replacement = RuntimeRepository(tmp_path / "replacement.db")
+def test_verified_runtime_generation_expires_on_commit_and_replacement(home, monkeypatch, isolated_sqlite_cache):
+    repo = RuntimeRepository(home / "runtime.db")
+    replacement = RuntimeRepository(home / "replacement.db")
     _set_future_generation(replacement.db_path)
     trace = []
     connect = repo._runtime_connect
@@ -247,8 +266,8 @@ def test_verified_runtime_generation_expires_on_commit_and_replacement(tmp_path,
     assert repeated <= 1
 
 
-def test_write_generation_read_once_per_transaction(tmp_path, isolated_sqlite_cache):
-    repo = RuntimeRepository(tmp_path / "runtime.db")
+def test_write_generation_read_once_per_transaction(home, isolated_sqlite_cache):
+    repo = RuntimeRepository(home / "runtime.db")
     trace = []
     with sqlite_connection_scope(True), repo._runtime_connection() as db:
         db.set_trace_callback(trace.append)
@@ -261,8 +280,8 @@ def test_write_generation_read_once_per_transaction(tmp_path, isolated_sqlite_ca
     assert sum("FROM metadata WHERE key='schema_generation'" in sql for sql in trace) == 2
 
 
-def test_run_index_rechecks_changed_generation(tmp_path, monkeypatch, isolated_sqlite_cache):
-    index = SubagentRunIndex(tmp_path)
+def test_run_index_rechecks_changed_generation(home, monkeypatch, isolated_sqlite_cache):
+    index = SubagentRunIndex(home)
     calls = []
     original = run_index._schema_generation
 
@@ -284,12 +303,12 @@ def test_run_index_rechecks_changed_generation(tmp_path, monkeypatch, isolated_s
     assert stable <= 2
 
 
-def test_local_sibling_preserves_maintenance_deadline(tmp_path, isolated_sqlite_cache):
+def test_local_sibling_preserves_maintenance_deadline(home, isolated_sqlite_cache):
     from time import monotonic
 
     from agent_py_agent.agent.local_storage.events import event_maintenance_slice
 
-    local = LocalStore(tmp_path / "local.db")
+    local = LocalStore(home / "local.db")
     with sqlite_connection_scope(True):
         with local._connection() as db:
             assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
@@ -297,3 +316,28 @@ def test_local_sibling_preserves_maintenance_deadline(tmp_path, isolated_sqlite_
             assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 0
         with local._connection() as db:
             assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+
+
+@pytest.mark.parametrize("opener", ["page", "locked", "publish", "ledger_birth", "ledger_repair"])
+def test_short_or_locked_open_does_not_reclaim(home, monkeypatch, isolated_sqlite_cache, opener):
+    _cache_limit(monkeypatch, 1)
+    index = _warm_index(home / "workspace")
+    old, = sqlite_pool._REGISTRY.entries[index.path]
+    if opener.startswith("ledger"):
+        ledger = GatewayHistoryLedger(SimpleNamespace(storage=SimpleNamespace(root=home / "threads")))
+        if opener == "ledger_repair":
+            with ledger.connection():
+                pass
+            borrow = ledger.connection(blocking=False, sqlite_timeout=0.02, repair_thread="repair")
+        else:
+            borrow = ledger.connection()
+    else:
+        kind = "thread" if opener == "page" else "session_task"
+        projection = SessionListIndex(home / "sessions", kind=kind, reader=lambda path: ({}, None))
+        borrow = (projection._scoped_write_connection() if opener == "publish"
+                  else projection._connection(projection_page=opener == "page"))
+    with sqlite_connection_scope(True), borrow as db:
+        expected = 0 if opener in {"page", "ledger_repair"} else 5000
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == expected
+        assert not sqlite_pool.physical_sqlite_close_confirmed(old.conn)
+        assert sqlite_pool._CAPACITY.cache_total == 1
