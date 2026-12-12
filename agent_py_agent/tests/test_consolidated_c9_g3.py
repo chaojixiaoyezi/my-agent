@@ -507,31 +507,6 @@ def test_whitespace_script_pin_matches_published_record(tmp_path):
     assert len(list_versions(tmp_path, 'script', 'demo')) == 1
 
 
-# LLM: 版本钩子自身的异常也发生在canonical提交之后；不能只防W1内部的IO异常。
-# 函数用途: 反证提交后钩子异常不会让保存或删除失败。
-@pytest.mark.parametrize('operation', ['save', 'delete'])
-def test_hook_callback_failure_never_changes_commit_result(tmp_path, monkeypatch, operation):
-    from agent_py_agent.agent.assets import version_hook
-
-    store = ScriptStore(tmp_path)
-    store.save_script(descriptor(), 'old\n')
-
-    # LLM: 故障来自钩子调用边界，不能进入原事务undo。
-    # 函数用途: 模拟导入/回调初始化异常。
-    def fail_hook(store, payload, previous=None, updates=None):
-        raise ImportError('simulated hook initialization error')
-
-    monkeypatch.setattr(version_hook, 'record_committed' if operation == 'save' else 'record_deleted', fail_hook)
-    with version_hook.version_operation() as state:
-        if operation == 'save':
-            saved = store.save_script(descriptor(), 'new\n')
-            assert saved['code'] == 'new\n'
-        else:
-            assert store.delete_script('demo') is True
-            assert store.get_script('demo') is None
-        assert state['recording']['recorded'] is False
-
-
 # LLM: legacy快照的执行身份同样可供W8精确查找，不从新内容推导旧引用。
 # 函数用途: 验证旧脚本pre-image保留原执行引用。
 def test_legacy_preimage_has_execution_reference(tmp_path):
@@ -595,32 +570,6 @@ def test_composition_hook_keeps_historical_base_pins_and_appended_dependencies(t
     assert blob_get(tmp_path, published['side_blobs']['WORKFLOW.md']) == '# 历史正文'.encode()
     workflows.save_workflow(hidden)
     assert latest_version(tmp_path, 'workflow', 'monitor-watch') == published
-
-
-def test_composition_hook_does_not_publish_conflicting_dependency_identities(tmp_path):
-    from agent_py_agent.agent.assets.version_hook import version_operation
-
-    _, workflows, hidden, _ = composition_fixture(tmp_path)
-    hidden = replace(hidden, steps=hidden.steps + (
-        WorkflowStepSpec('tail', '同名但不同版本查询', 'deterministic_script', script_id='demo'),))
-    with version_operation() as operation:
-        workflows.save_workflow(hidden)
-    assert operation['recording']['recorded'] is False
-    assert latest_version(tmp_path, 'workflow', 'monitor-watch') is None
-
-
-@pytest.mark.parametrize('missing', ['base_payload', 'script_code'])
-def test_composition_hook_rejects_incomplete_base_snapshots(tmp_path, missing):
-    from agent_py_agent.agent.assets.version_hook import version_operation
-
-    _, workflows, hidden, base = composition_fixture(tmp_path)
-    digest = (base['payload_blob'] if missing == 'base_payload'
-              else get_version(tmp_path, 'script', 'demo', base['pins']['scripts']['demo']['version'])['code_sha256'])
-    (tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
-    with version_operation() as operation:
-        workflows.save_workflow(hidden)
-    assert operation['recording']['recorded'] is False
-    assert latest_version(tmp_path, 'workflow', 'monitor-watch') is None
 
 
 # ============================================================================

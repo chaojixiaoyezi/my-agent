@@ -676,18 +676,6 @@ def record_compat_edge(owner_home, kind, asset_id, *, from_version: int, to_vers
     return edge
 
 
-# LLM: 每次只沿数字相邻且最后结论通过的边前进，失败或缺口立即停止。
-# 函数用途: 返回可验证的最高兼容后继，没有通过边时返回None。
-def compatible_successor(owner_home, kind, asset_id, from_version: int) -> int | None:
-    _integer(from_version, minimum=1)
-    edges = {(edge['from_version'], edge['to_version']): edge['verdict']
-             for edge in read_compat_edges(owner_home, kind, asset_id)}
-    current = from_version
-    while edges.get((current, current + 1)) == 'replay_passed':
-        current += 1
-    return current if current > from_version else None
-
-
 # 资产辅助状态完整扫描后再次扫描的最小间隔秒数。
 _ASSET_AUXILIARY_PASS_INTERVAL_SECONDS = 3600.0
 

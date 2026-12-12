@@ -3,65 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
 from hashlib import sha256
-from pathlib import Path
 
 from . import revision_history as history
-from .version_diff import script_diff, single_line, workflow_diff
-
-_VERSION_OPERATION = ContextVar('asset_version_operation', default=None)
-
-
-# LLM: 上下文只接受宿主验证的历史快照，不从模型metadata接受依赖覆盖；不授予写根或执行权限。
-# 函数用途: 为一次工具保存建立隔离的版本回执上下文。
-@contextmanager
-def version_operation(*, summary_line='', restored_from=None):
-    state = {'summary_line': single_line(summary_line), 'restored_from': restored_from, 'recording': {}}
-    token = _VERSION_OPERATION.set(state)
-    try:
-        yield state
-    finally:
-        _VERSION_OPERATION.reset(token)
-
-
-# LLM: 入口只接load_snapshot选定记录，复核原记录和全部依赖blob；覆盖仅在同Owner同资产保存栈内有效。
-# 函数用途: 将选中发布记录的完整依赖带到原Store提交钩子。
-@contextmanager
-def restoring_snapshot(owner_home, record):
-    selected = history.get_version(owner_home, 'workflow', record['asset_id'], record['version'])
-    if selected != record or record.get('kind') != 'workflow':
-        raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-    payload = _version_payload(owner_home, record)
-    pins = deepcopy(record.get('pins'))
-    if not isinstance(pins, dict) or any(not isinstance(pins.get(key), dict) for key in ('scripts', 'skills', 'workflows')):
-        raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-    for group, kind in (('scripts', 'script'), ('skills', 'skill'), ('workflows', 'workflow')):
-        for asset_id, pin in pins[group].items():
-            if not isinstance(pin, dict) or type(pin.get('version')) is not int:
-                raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-            dependency = history.get_version(owner_home, kind, asset_id, pin['version'])
-            _version_payload(owner_home, dependency)
-            if kind == 'script' and any(pin.get(key) != dependency.get(key)
-                    for key in ('code_sha256', 'execution_definition_ref')):
-                raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-    if any(step.get('script_id') and step['script_id'] not in pins['scripts'] for step in payload.get('steps', [])):
-        raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-    state = _VERSION_OPERATION.get()
-    if state is None:
-        raise RuntimeError('restoration requires a version operation')
-    previous = state.get('restoration')
-    state['restoration'] = {'owner_home': str(Path(owner_home).absolute()), 'asset_id': record['asset_id'],
-                            'pins': pins, 'version': record['version']}
-    try:
-        yield
-    finally:
-        if previous is None:
-            state.pop('restoration', None)
-        else:
-            state['restoration'] = previous
+from .version_diff import script_diff, workflow_diff
 
 
 # LLM: 过滤只发生于历史快照；不修改传入payload或资产目录内容。
@@ -163,15 +109,11 @@ def _current_script_pin(store, scripts, script_id):
 
 # LLM: 基础步骤沿历史pin，追加步骤才读当前脚本；同ID不同不可变身份在发布前拒绝，每个当前依赖仅读一次。
 # 函数用途: 合并完整历史基础依赖和本次追加依赖，避免空pin或隐式换版。
-def _pins(store, payload, *, use_restoration=True):
+def _pins(store, payload):
     from .script_store import ScriptStore
 
     if store.collection != 'workflows':
         return {'scripts': {}, 'skills': {}, 'workflows': {}}
-    restoration = (_VERSION_OPERATION.get() or {}).get('restoration') if use_restoration else None
-    if (restoration is not None and restoration['owner_home'] == str(store.owner_home.absolute())
-            and restoration['asset_id'] == payload['id']):
-        return deepcopy(restoration['pins'])
     pins, base_steps = _base_pins(store, payload)
     scripts, current = ScriptStore(store.owner_home), {}
     for step in payload.get('steps', []):
@@ -211,22 +153,16 @@ def _snapshot(store, payload, texts, *, legacy=False, summary=''):
                 'execution_definition_ref': _reference(store, payload, code), 'summary_line': summary,
                 'restored_from': None}
     latest = history.latest_version(store.owner_home, store.collection[:-1], payload['id'])
-    state = _VERSION_OPERATION.get() or {}
     try:
-        # 可信回滚优先于指纹去重，避免同正文不同pin被当前head替代。
         # 组合Store的publication_pins来自原宿主校验，不是描述符metadata。
         supplied = getattr(store, 'publication_pins', None) if not legacy else None
         snapshot['pins'] = (deepcopy(supplied) if supplied is not None else
-            _pins(store, payload) if not legacy and state.get('restoration') else
             deepcopy(latest['pins']) if latest is not None and not latest.get('legacy')
             and latest['fingerprint'] == history.asset_fingerprint(payload=clean, code=code, side_files=sides)
-            else _pins(store, payload, use_restoration=not legacy))
+            else _pins(store, payload))
     except Exception as exc:
         # 不完整依赖不授权改用将来的版本；保留准确正文和失败事实，不清除证据。
         snapshot['error_code'] = getattr(exc, 'code', 'TOOL_EXECUTION_FAILED')
-    if not legacy:
-        snapshot['summary_line'] = state.get('summary_line') or summary
-        snapshot['restored_from'] = state.get('restored_from')
     return snapshot
 
 
@@ -320,7 +256,6 @@ def prepare_commit(store, payload, previous, updates):
 def record_committed(store, payload, previous, updates):
     if not _eligible(store):
         return None
-    state = _VERSION_OPERATION.get()
     try:
         kind, asset_id = store.collection[:-1], payload['id']
         pending = history.pending_publication(store.owner_home, kind, asset_id)
@@ -337,8 +272,6 @@ def record_committed(store, payload, previous, updates):
         logging.getLogger(__name__).warning('asset version recording failed: %s', type(exc).__name__)
         receipt = {'recorded': False, 'error_code': getattr(exc, 'code', 'TOOL_EXECUTION_FAILED'),
                    'retryable': isinstance(exc, OSError)}
-    if state is not None:
-        state['recording'] = receipt
     return receipt
 
 
@@ -376,7 +309,4 @@ def record_deleted(store, asset_id):
     except Exception as exc:
         logging.getLogger(__name__).warning('asset deletion history failed: %s', type(exc).__name__)
         receipt = {'recorded': False, 'error_code': getattr(exc, 'code', 'TOOL_EXECUTION_FAILED')}
-    state = _VERSION_OPERATION.get()
-    if state is not None:
-        state['recording'] = receipt
     return receipt

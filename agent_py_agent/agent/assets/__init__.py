@@ -801,12 +801,7 @@ class _AssetStore:
                 return record_deleted(self, asset_id)
             return record_committed(self, payload, previous, updates)
         except Exception as exc:
-            module = sys.modules.get(f'{__package__}.version_hook')
-            variable = getattr(module, '_VERSION_OPERATION', None)
-            state = variable.get() if variable is not None else None
             receipt = {'recorded': False, 'error_code': getattr(exc, 'code', 'TOOL_EXECUTION_FAILED')}
-            if state is not None:
-                state['recording'] = receipt
             logging.getLogger(__name__).warning('asset history callback failed: %s', type(exc).__name__)
             return receipt
 
