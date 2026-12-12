@@ -87,6 +87,7 @@ class _SessionSnapshot:
     stat_key: tuple[int, ...] = ()
     error_code: str = ""
     error_errno: int | None = None
+    thread_id: str | None = None
 
 
 # 目录只保留名单及代次，不延长被单文件缓存淘汰的正文寿命。
@@ -159,7 +160,8 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
             continue
         try:
             payload = snapshot.payload
-            if thread_id and _record_thread_id(payload) != thread_id:
+            record_thread = snapshot.thread_id if snapshot.thread_id is not None else _record_thread_id(payload)
+            if thread_id and record_thread != thread_id:
                 continue
             # 概要只需一层归属字段副本；不把缓存中的可写 scope 字典交给概要消费者。
             summary_payload = dict(payload)
@@ -324,11 +326,22 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
     session_ids = tuple(name[:-5] for name in names)
     cached: dict[str, _SessionSnapshot] = {}
     # 先复核本轮命中的快照，避免加载缺失项时淘汰尚未读取的有效快照。
-    if not expired:
-        for session_id in session_ids:
-            snapshot = _cached_file_snapshot(root, session_id, home)
-            if snapshot is not None:
-                cached[session_id] = snapshot
+    if not expired and session_ids:
+        cache_prefix = f"{home}\0{root}\0"
+        check_now = time.monotonic()
+        use_dir_fd = _supports_dir_fd() and _file_stat_key is _DEFAULT_FILE_STAT_KEY
+        dir_fd = open_directory_beneath(root, ()) if use_dir_fd else None
+        try:
+            for session_id in session_ids:
+                snapshot = _cached_file_snapshot(
+                    root, session_id, home,
+                    dir_fd=dir_fd, cache_prefix=cache_prefix, now=check_now,
+                )
+                if snapshot is not None:
+                    cached[session_id] = snapshot
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
     snapshots = tuple(cached.get(session_id) or _file_snapshot(root, session_id, home, force_read=True)
                       for session_id in session_ids)
     after = _directory_stat_key(root)
@@ -342,13 +355,19 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
     return snapshots
 
 
-# LLM: 类型及多链接门与原reader一致；mtime/size之外加ctime防同inode原位改写，键同时绑定home防跨owner复用。
-# 函数用途: 取普通单链接元数据文件的安全代次指纹。
-def _file_stat_key(path: Path) -> tuple[int, ...]:
-    metadata = path.lstat()
+def _stat_result_key(metadata: os.stat_result) -> tuple[int, ...]:
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
         raise NoFollowPathError("process record is not a regular single-link file")
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size, metadata.st_ctime_ns
+
+
+# LLM: 类型及多链接门与原reader一致；mtime/size之外加ctime防同inode原位改写，键同时绑定home防跨owner复用。
+# 函数用途: 取普通单链接元数据文件的安全代次指纹。
+def _file_stat_key(path: Path) -> tuple[int, ...]:
+    return _stat_result_key(path.lstat())
+
+
+_DEFAULT_FILE_STAT_KEY = _file_stat_key
 
 
 def _file_cache_key(root: Path, session_id: str, home: Path) -> str:
@@ -356,24 +375,30 @@ def _file_cache_key(root: Path, session_id: str, home: Path) -> str:
     return "\0".join((str(home), str(root), session_id))
 
 
-def _verified_file_snapshot(path: Path, candidate: _SessionSnapshot | None,
+def _verified_file_snapshot(candidate: _SessionSnapshot | None,
                             before: tuple[int, ...], now: float) -> _SessionSnapshot | None:
     if (candidate is not None and candidate.stat_key == before
-            and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS
-            and _file_stat_key(path) == before):
+            and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS):
         return candidate
     return None
 
 
-def _cached_file_snapshot(root: Path, session_id: str, home: Path) -> _SessionSnapshot | None:
-    candidate = _FILE_CACHE.get(_file_cache_key(root, session_id, home))
+def _cached_file_snapshot(
+    root: Path, session_id: str, home: Path, *,
+    dir_fd: int | None = None, cache_prefix: str | None = None, now: float | None = None,
+) -> _SessionSnapshot | None:
+    key = f"{cache_prefix}{session_id}" if cache_prefix is not None else _file_cache_key(root, session_id, home)
+    candidate = _FILE_CACHE.get(key)
     if candidate is None:
         return None
-    path, now = root / f"{session_id}.json", time.monotonic()
+    observed_at = time.monotonic() if now is None else now
     try:
-        before = _file_stat_key(path)
+        if dir_fd is not None:
+            before = _stat_result_key(os.stat(f"{session_id}.json", dir_fd=dir_fd, follow_symlinks=False))
+        else:
+            before = _file_stat_key(root / f"{session_id}.json")
         if cache_entry_trustworthy(before[2]):
-            return _verified_file_snapshot(path, candidate, before, now)
+            return _verified_file_snapshot(candidate, before, observed_at)
     except OSError:
         # 读取缺失项时统一生成逐文件诊断，复核阶段不解码正文或缓存新条目。
         pass
@@ -391,13 +416,14 @@ def _file_snapshot(root: Path, session_id: str, home: Path, *,
         before = _file_stat_key(path)
         trusted = cache_entry_trustworthy(before[2])
         if trusted and not force_read:
-            candidate = _verified_file_snapshot(path, _FILE_CACHE.get(key), before, now)
+            candidate = _verified_file_snapshot(_FILE_CACHE.get(key), before, now)
             if candidate is not None:
                 return candidate
         raw = _read_session_payload(root, session_id)
         payload = raw if isinstance(raw, dict) else None
         payload = _validate_session_payload(raw, session_id, home)
-        snapshot = _SessionSnapshot(session_id, payload, mtime_ns=before[2], verified_at=now)
+        snapshot = _SessionSnapshot(session_id, payload, mtime_ns=before[2], verified_at=now,
+                                    thread_id=_record_thread_id(payload))
     except RetiredProcessRecord:
         snapshot = _SessionSnapshot(session_id, mtime_ns=before[2], verified_at=now)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
