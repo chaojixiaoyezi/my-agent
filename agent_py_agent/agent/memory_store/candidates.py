@@ -14,7 +14,7 @@ import re
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -369,7 +369,7 @@ def _borrow_candidate_readonly_rows(service: CandidateService) -> tuple[MemoryCa
     cached = _cached_candidate_rows(service.path, _candidate_load_probe(service.path), evict_on_miss=True)
     if cached is not None:
         return cached
-    probe, records = service._parse_candidate_ledger_unlocked()
+    probe, records = service._parse_candidate_ledger_unlocked(checkpoint=service._read_checkpoint)
     snapshot = tuple(records)
     _remember_candidate_load(service.path, probe, snapshot)
     return snapshot
@@ -447,8 +447,11 @@ class CandidateService:
         path: str | Path,
         *,
         quota_enforcer: OwnerQuotaEnforcer | None = None,
+        read_checkpoint: Callable[[], None] | None = None,
     ) -> None:
         self.path = Path(path)
+        # 只读借用可以按行让出。写事务的加载不继承此回调。
+        self._read_checkpoint = read_checkpoint
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
         ensure_private_dir(self.path.parent)
         self.quota_enforcer = quota_enforcer
@@ -1176,21 +1179,27 @@ class CandidateService:
 
     # LLM: 热缓存只复制写方所需的独占模型；冷解析直接归写方，不再为了缓存复制整账本。
     # 函数用途: 在原文件锁内取得可安全修改的候选列表，读侧缓存由只读解析独立建立。
-    def _load_unlocked(self) -> list[MemoryCandidate]:
+    def _load_unlocked(self, *, checkpoint=None) -> list[MemoryCandidate]:
         manifest = read_manifest(self.path)
         if manifest is not None:
             return CandidateRows(self.path, manifest)
         probe = _candidate_load_probe(self.path)
         cached = _cached_candidate_rows(self.path, probe, evict_on_miss=True)
         if cached is not None:
-            return list(deepcopy(cached))
-        _probe, records = self._parse_candidate_ledger_unlocked()
+            if checkpoint is None:
+                return list(deepcopy(cached))
+            records = []
+            for item in cached:
+                checkpoint()
+                records.append(deepcopy(item))
+            return records
+        _probe, records = self._parse_candidate_ledger_unlocked(checkpoint=checkpoint)
         return records
 
     # LLM: 持原锁逐行严格解析；同FD流式摘要不保留整表原文/字典，归一化改变时不复用旧原行。
     # 函数用途: 流式构造候选并保留未改行，坏行、schema或重复ID仍阻断写入。
-    def _parse_candidate_ledger_unlocked(self) -> tuple[tuple[_CandidateStatStamp, str] | None, list[MemoryCandidate]]:
-        return _parse_candidate_ledger(self.path)
+    def _parse_candidate_ledger_unlocked(self, *, checkpoint=None) -> tuple[tuple[_CandidateStatStamp, str] | None, list[MemoryCandidate]]:
+        return _parse_candidate_ledger(self.path, checkpoint=checkpoint)
 
 
 # LLM: 同一宿主观察身份被拿去对应另一个类型化主题时抛出；仍是 ValueError（原调用方的全有或全无语义不变），
@@ -2282,7 +2291,9 @@ def _write_cold_changes(path: Path, changes: dict[str, str]) -> None:
 
 # LLM: 默认持原锁同FD流式校验；显式旧读取器覆盖仍只读此FD，重复ID/坏行及schema全部拒绝，不改变热缓存规则。
 # 函数用途: 单遍构造模型和稳定磁盘探针，避免整表原文及中间字典列表同时驻留。
-def _parse_candidate_ledger(path: Path, *, project=None):
+def _parse_candidate_ledger(path: Path, *, project=None, checkpoint=None):
+    from ..conversation.background_shutdown import BackgroundAdmissionClosed
+
     manifest = read_manifest(path)
     if manifest is not None:
         rows = iter_candidate_rows(path, manifest)
@@ -2295,6 +2306,8 @@ def _parse_candidate_ledger(path: Path, *, project=None):
         descriptor = open_readonly_file_beneath(path.parent, (path.name,))
         with os.fdopen(descriptor, "r", encoding="utf-8", newline="") as stream:
             for line_no, raw in enumerate(stream, start=1):
+                if checkpoint is not None:
+                    checkpoint()
                 digest.update(raw.encode("utf-8"))
                 if not raw.strip():
                     continue
@@ -2303,6 +2316,9 @@ def _parse_candidate_ledger(path: Path, *, project=None):
                     raise CandidateStoreCorruptError("candidate ledger contains duplicate candidate_id")
                 ids.add(candidate.candidate_id)
                 records.append(candidate if project is None else project(candidate))
+    except BackgroundAdmissionClosed:
+        # 停机信号继承 OSError，必须先于账本损坏分类透传。
+        raise
     except FileNotFoundError:
         if stamp is not None:
             raise CandidateStoreCorruptError("candidate ledger disappeared during read") from None
@@ -2322,7 +2338,7 @@ def _compact_terminal_candidates(service, before, maximum, now):
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = (before or current - timedelta(days=30)).astimezone(timezone.utc)
     with _quota_admission(service.quota_enforcer) as admission, service._locked_candidates():
-        rows = service._load_unlocked()
+        rows = service._load_unlocked(checkpoint=check_maintenance_admission)
         selected = _terminal_compaction_indices(rows, current, cutoff, maximum, checkpoint=check_maintenance_admission)
         check_maintenance_admission()
         if not selected:

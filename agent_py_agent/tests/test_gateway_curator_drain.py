@@ -132,3 +132,63 @@ def test_unconfirmed_background_write_is_not_reported_as_resumable(capsys):
     text = capsys.readouterr().err
     assert "写入结果" in text and "不会自动重做" in text and "未更新" in text
     assert "my-agent gateway" not in text
+
+
+def test_drain_while_reading_legacy_candidates_is_not_corruption(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.memory_store import candidates
+    from agent_py_agent.tests.test_memory_candidates import candidate
+
+    service = candidates.CandidateService(tmp_path / "candidates.jsonl")
+    original = candidates._serialize_candidates([candidate(0), candidate(1)]).encode()
+    service.path.write_bytes(original)
+    control = BackgroundShutdown()
+    parse = candidates._parse_candidate_line
+    seen = []
+
+    def stop_after_line(raw, line_no):
+        row = parse(raw, line_no)
+        seen.append(line_no)
+        control.stop()
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(candidates, "_parse_candidate_line", stop_after_line)
+        with control.observe(None), pytest.raises(BackgroundAdmissionClosed):
+            service.compact_terminal_candidates()
+    assert seen == [1] and service.path.read_bytes() == original
+    assert service.compact_terminal_candidates() == 0
+    assert len(service.list()) == 2
+
+
+def test_drain_during_skill_source_check_keeps_proposal_and_cursor(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability import skill_proposals
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.memory_store import candidates
+    from agent_py_agent.tests.test_memory_candidates import candidate
+    from agent_py_agent.tests.test_skill_proposals import _proposal_ctx, _proposal_path
+
+    ctx = _proposal_ctx(tmp_path)
+    service = ctx.service
+    source = candidates.CandidateService(service.candidates_path).get(ctx.proposal.source.candidate_id)
+    service.candidates_path.write_text(candidates._serialize_candidates([source, candidate(1)]))
+    cursor = service.directory.with_name(skill_proposals._PRUNE_CURSOR_NAME)
+    proposal = _proposal_path(ctx).read_bytes()
+    control = BackgroundShutdown()
+    parse = candidates._parse_candidate_line
+    seen = []
+
+    def stop_after_line(raw, line_no):
+        row = parse(raw, line_no)
+        seen.append(line_no)
+        control.stop()
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(candidates, "_parse_candidate_line", stop_after_line)
+        with control.observe(None), pytest.raises(BackgroundAdmissionClosed):
+            service.prune_orphaned(batch_count=32)
+    assert seen == [1] and not cursor.exists()
+    assert _proposal_path(ctx).read_bytes() == proposal
+    assert service.prune_orphaned(batch_count=32) == 0
+    assert cursor.exists() and _proposal_path(ctx).read_bytes() == proposal

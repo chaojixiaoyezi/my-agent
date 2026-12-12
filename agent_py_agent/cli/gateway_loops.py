@@ -5666,6 +5666,8 @@ def _run_skill_learning(agent: object, label: str) -> None:
                 ),
             }
             _print_gateway_loop_error("gateway_skill_learning.iteration", label, exc)
+    except BackgroundAdmissionClosed:
+        raise
     except Exception as exc:
         _print_gateway_loop_error("gateway_skill_learning.iteration", label, exc)
 
