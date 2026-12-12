@@ -363,7 +363,7 @@ def _internal_output_json_error(
     if target.name != _INTERNAL_OUTPUT_JSON_NAME:
         return ""
     product_roots = _boundary_paths(write_boundary.get("product_write_roots"), workspace_root, workspace_roots)
-    if not any(_is_relative_to(target, root) for root in product_roots):
+    if not any(target.is_relative_to(root) for root in product_roots):
         return ""
     base_msg = (
         "内部结果文件写入被阻止: output.json 是子代理 runner 的收口/验收文件，"
@@ -395,7 +395,7 @@ def _allowed_boundary_error(
             allowed_roots=(),
             workspace_root=workspace_root,
         )
-    if any(_is_relative_to(target, root) for root in allowed_roots):
+    if any(target.is_relative_to(root) for root in allowed_roots):
         return ""
     base_msg = (
         "写入被阻止: 目标路径不在 allowed_write_roots 内。"
@@ -435,9 +435,9 @@ def _forbidden_boundary_error(
 # 同层冲突时 deny 胜出；宽泛家目录保护不能吞掉更窄的结构化交付授权。
 # 函数用途: 比较命中目标的允许/禁止目录层级；更窄的明确授权可穿过祖先保护，同层或更窄的禁止规则仍拦截。
 def _forbidden_root_blocks_target(target: Path, root: Path, allowed_roots: list[Path]) -> bool:
-    if not _is_relative_to(target, root):
+    if not target.is_relative_to(root):
         return False
-    matching_allowed = [aroot for aroot in allowed_roots if _is_relative_to(target, aroot)]
+    matching_allowed = [aroot for aroot in allowed_roots if target.is_relative_to(aroot)]
     if not matching_allowed:
         return True
     allowed_specificity = max(len(aroot.parts) for aroot in matching_allowed)
@@ -464,7 +464,7 @@ def _runtime_install_error(
     allowed_roots: list[Path] | None = None,
 ) -> str:
     for root in _boundary_paths(write_boundary.get(RUNTIME_INSTALL_ROOTS_KEY), workspace_root):
-        if _is_relative_to(target, root):
+        if target.is_relative_to(root):
             base_msg = (
                 "写入被阻止: 目标位于正在运行的 my-agent 安装目录，部署会整体替换它，不能直接修改。"
                 f" target={_display_path(target, workspace_root)}；改自身代码请在配置的开发工作树里改。"
@@ -487,7 +487,7 @@ def _locked_boundary_error(
 ) -> str:
     locked_paths = _boundary_paths(write_boundary.get("locked_files"), workspace_root)
     for locked in locked_paths:
-        if target == locked or _is_relative_to(target, locked):
+        if target == locked or target.is_relative_to(locked):
             base_msg = (
                 "写入被阻止: 目标路径已被 locked_files 锁定。"
                 f" target={_display_path(target, workspace_root)} locked={_display_path(locked, workspace_root)}"
@@ -548,14 +548,6 @@ def _resolve_boundary_path(
     except (OSError, RuntimeError) as exc:
         raise ValueError("路径解析失败，请检查路径是否有效。") from exc
     return resolved
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def _normalized_workspace_roots(primary: Path, roots: list[Path] | None) -> list[Path]:

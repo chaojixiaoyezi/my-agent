@@ -10,7 +10,6 @@ from agent_py_agent.agent.tooling.write_boundary import (
     WRITE_TOOL_NAMES,
     _boundary_paths,
     _display_path,
-    _is_relative_to,
     _path_text,
     _resolve_boundary_path,
     validate_write_boundary,
@@ -63,21 +62,6 @@ class TestPathText:
     def test_path_text_control_char_raises(self):
         with pytest.raises(ValueError, match="控制字符"):
             _path_text("/path/with\x00null")
-
-
-class TestIsRelativeTo:
-    def test_is_relative_to_true(self):
-        assert _is_relative_to(Path("/a/b/c"), Path("/a/b")) is True
-
-    def test_is_relative_to_false(self):
-        assert _is_relative_to(Path("/a/b"), Path("/a/b/c")) is False
-
-    def test_is_relative_to_sibling(self):
-        assert _is_relative_to(Path("/a/x"), Path("/a/y")) is False
-
-    def test_is_relative_to_exact_match(self):
-        path = Path("/a/b")
-        assert _is_relative_to(path, path) is True
 
 
 class TestDisplayPath:
