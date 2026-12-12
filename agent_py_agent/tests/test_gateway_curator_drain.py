@@ -254,3 +254,31 @@ def test_approved_cancel_replays_only_original_closeout(tmp_path, monkeypatch, o
         assert after.consecutive_failures == int(outcome == "failure")
         assert len(service.run_log.list()) == int(outcome == "failure")
         assert service.run(reason="session_close", scheduled=True).status == "succeeded"
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
+def test_pause_before_next_model_group_keeps_first_commit(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.tests.test_curator_thread_model_routing import _EchoBackend, _routing, _service, _two_threads
+
+    root = tmp_path / owner
+    store, first, second, messages = _two_threads(root)
+    default, model = _EchoBackend("default", messages), _EchoBackend("first", messages)
+    service = _service(root, store, _routing(default, model, first))
+    control = BackgroundShutdown()
+    commit = service._commit_batch
+
+    def pause_after_commit(*args, **kwargs):
+        result = commit(*args, **kwargs)
+        control.pause_for_restart(deadline=monotonic())
+        return result
+
+    with monkeypatch.context() as patch, control.observe_curator(owner, service.state_store):
+        patch.setattr(service, "_commit_batch", pause_after_commit)
+        with pytest.raises(BackgroundAdmissionClosed):
+            service.run(reason="admin")
+    assert not default.threads_seen() and model.threads_seen() == [{first}]
+    assert not service.state_store.load().active_lease
+    control.resume_after_restart_cancel()
+    assert service.run(reason="admin").status == "succeeded"
+    assert default.threads_seen() == [{second}] and model.threads_seen() == [{first}]

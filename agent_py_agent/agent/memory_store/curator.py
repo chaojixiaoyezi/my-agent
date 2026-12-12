@@ -2279,6 +2279,8 @@ class _CuratorRunMixin:
         results: list[CuratorRunResult] = []
         remaining = 1
         while remaining and len(results) < CURATOR_MODEL_GROUP_MAX_COUNT:
+            if results:
+                check_maintenance_admission()
             options = {"precollected_batch": precollected_batch} if precollected_batch is not None else {}
             result, remaining = self._run_once(
                 reason=reason, force=force, now=now, scheduled=scheduled, date_replay=date_replay, **options,
