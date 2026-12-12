@@ -140,3 +140,11 @@ def test_transfer_explains_local_main(call):
         assert field in result.output
     schema = _search(call, names=["skill_transfer"])["tools"][0]["input_schema"]
     assert "main" in schema["properties"]["target"]["properties"]["owner_kind"]["description"]
+
+
+def test_package_read_needs_explicit_get(call):
+    invalid = call("skill_search", package_id="demo-pack", resource_path="methods/a.md")
+    assert invalid.error_code == "TOOL_INVALID_ARGUMENTS" and "action=get" in invalid.output
+    schema = _search(call, names=["skill_search"])["tools"][0]["input_schema"]
+    hint = schema["properties"]["action"]["description"]
+    assert "能力包" in hint and 'action="get"' in hint

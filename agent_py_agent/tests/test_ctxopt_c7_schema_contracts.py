@@ -46,7 +46,7 @@ _SCHEMA_HASHES = {
     'task_progress': '19c1da2f85e49ae0dd39905eaebef4a6109662f73cd96f0a3055a790beabeaba',
     'remember': '6e5247f608933ef1a19e67393c556ce68b1703a6927e49fd189a4effd63c03ba',
     # 技能检索和审计只精简中文说明，结构约束与游标语义保持不变。
-    'skill_search': '0d700a6cb832477927f005285ee38f3a4e9f5373dc738cb4df5dd069e23bb56a',
+    'skill_search': '12c2195c74aac2e6d9487b76eb9079e1cb34a9e7d34e27d43e5b7e57f25e4d76',
     'audit_records': '671f12ba14664cf9368fcb4f28a5366f6428cfc8675357b1c0382bdd1a8b9cda',
     'request_credentials': '9efdd567efc357ab2a7a23340b3a5606ec449dba2376abf2a077c9e7934dc388',
     'update_goal': 'f9156b55a894e257e2111fc5193b3d6dd406e01e5546b65e5f361feba1476e41',

@@ -69,7 +69,7 @@ def build_skill_search_model_spec() -> ToolModelSpec:
         input_schema={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "get"], "description": "默认 search，有 skill_id 默认 get。"},
+                "action": {"type": "string", "enum": ["search", "get"], "description": '默认 search，有 skill_id 默认 get。读能力包须显式传 action="get"。'},
                 "query": {"type": "string", "description": "全局搜索必填需求，包内可省略"},
                 "skill_id": {"type": "string", "description": "get 技能原 ID，与 package_id 互斥"},
                 "category": {"type": "string", "description": "技能类目"},
