@@ -116,6 +116,17 @@ class SubAgentRunnerContextService:
         product_roots = task_product_write_roots(task, report_roots)
         controlled_exec_grants = controlled_exec_grant_refs(list(task.capability_grants or []))
         grant_write_roots = _granted_filesystem_write_roots(task)
+        forbidden = list(task.forbidden_write_roots)
+        owner = getattr(getattr(self.manager, "home_paths", None), "owner_home_dir", None)
+        if owner and task.parent_id and grant_write_roots:
+            from ...path_access_policy import task_root_containing
+
+            # 业务任务根可显式委派，其下代理状态仍由更具体的禁写根保护。
+            for raw in grant_write_roots:
+                path = Path(raw)
+                root = task_root_containing(path, owner)
+                if root is not None and (root / "work" / "agents").is_relative_to(path):
+                    forbidden.append(str(root / "work" / "agents"))
         # P3-2:grant 的 path_scope 同时开放读取(中途求读权限的 capreq 闭环)。
         read_roots = _merge_list(
             _task_required_read_roots(task),
@@ -202,7 +213,7 @@ class SubAgentRunnerContextService:
             "artifact_read_root": task_workspace_refs.get("agent_work_dir", ""),
             "product_write_roots": product_roots,
             "product_write_policy": task_product_write_policy(task, product_roots),
-            "forbidden_write_roots": task.forbidden_write_roots,
+            "forbidden_write_roots": forbidden,
             "locked_files": task.locked_files,
             "status_file": task.status_file,
             "work_log_file": task.work_log_file,

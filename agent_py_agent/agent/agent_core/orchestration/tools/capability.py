@@ -401,7 +401,7 @@ class ResolveCapabilityRequestsTool(BaseTool):
         # 显式工具缺权仍拒绝；包工具只是联动候选，父级不持有的静默剔除，不影响文档授权。
         unavailable = [name for name in authority.unavailable_tools if name in requested_tool_names]
         if unavailable:
-            return _refusal(request.id, "MISSING_CAPABILITY", "申请工具超出直属父级当前可用工具快照，未授权。",
+            return _refusal(request.id, "MISSING_CAPABILITY", "直属父级当前工具快照未证明所申请的工具可用，未授权。请核对可用工具后调整申请。",
                             {"unavailable_tools": unavailable,
                              "parent_tool_authority": authority.to_dict()})
         if recheck:
@@ -911,6 +911,7 @@ __all__ = ["ResolveCapabilityRequestsTool"]
 
 _LOG = logging.getLogger(__name__)
 _RESOLVER = "resolve_capability_requests"
+_REVIEW_RETRY = object()
 _REVIEW_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["decisions"], "properties": {
     "decisions": {"type": "array", "items": {"type": "object", "additionalProperties": False,
         "required": ["index", "decision", "reason"], "properties": {
@@ -931,6 +932,8 @@ def _review_candidate(agent, parent, item, available):
         return None
     names = requested_capability_tool_names(request)
     authority = direct_parent_tool_authority(agent, task, names)
+    if authority.snapshot_error_code == "PARENT_TOOL_SNAPSHOT_UNAVAILABLE":
+        return _REVIEW_RETRY
     if (authority.snapshot_error_code or authority.unavailable_tools
             or not set(names).issubset(available)):
         return None
@@ -968,6 +971,18 @@ def _review_stamp(paths):
     return str(paths[0]), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
+def _parent_review_stamp(agent, params, available):
+    # 只给暂未入选的申请做缓存失效提示。真正裁决仍重读父权限与实时工具目录。
+    source = getattr(params, "_capability_update_source", None)
+    revision = source.current()[0] if source is not None else None
+    canonical = (params.task_attributes or {}).get("canonical_state_ref")
+    if canonical:
+        revision = (revision, _review_stamp((Path(canonical),)))
+    elif revision is None and getattr(params, "context_scope", "") == "task_local":
+        revision = agent.subagents.load(params.run_id).state_revision
+    return revision, frozenset(available), _review_stamp((agent.home_paths.owner_tool_policy_json,))
+
+
 def review_pending_capabilities(agent, params, *, watermarks=()):
     """只做一次无工具结构化选择。保留原收件箱，异常不重试也不代替在途工具回执。"""
     try:
@@ -981,7 +996,14 @@ def review_pending_capabilities(agent, params, *, watermarks=()):
             return
         state = params.live_archive_state
         stamp = _review_stamp(watermarks)
-        if stamp and state.get("_capability_review_stamp") == (principal.run_id, stamp):
+        available = params.tool_runtime_snapshot.available_tool_names
+        previous = state.get("_capability_review_candidates", {})
+        parent_stamp = None
+        if state.get("_capability_review_parent") is not None:
+            parent_stamp = _parent_review_stamp(agent, params, available)
+        parent_changed = parent_stamp != state.get("_capability_review_parent")
+        retry = state.get("_capability_review_retry", False)
+        if not retry and not parent_changed and stamp and state.get("_capability_review_stamp") == (principal.run_id, stamp):
             return
         if deployment_capability_config(agent.home_paths).parent_capability_review_enabled is not True:
             return
@@ -992,19 +1014,26 @@ def review_pending_capabilities(agent, params, *, watermarks=()):
         coverage = page["coverage"]
         # 只记读页前的版本，扫描或模型调用期间的新通知必须触发下一次读取。
         seen = (principal.run_id, stamp) if not (coverage["child_load_errors"] or coverage["index_errors"]) else None
-        if state.get("_capability_review_ids") == ids:
+        same_page = state.get("_capability_review_ids") == ids
+        if same_page and not parent_changed and not retry:
             state["_capability_review_stamp"] = seen
             return
-        available = params.tool_runtime_snapshot.available_tool_names
+        if items and parent_stamp is None:
+            parent_stamp = _parent_review_stamp(agent, params, available)
         batch, facts, cache = [], [], {}
-        previous = state.get("_capability_review_candidates", {})
+        retry = False
         for item, identity in zip(items, ids, strict=True):
             key = (*identity, item["applicant"]["state_revision"])
             # 只复用同一页内的候选，提交仍重新核对身份、申请、父权限和实时目录。
-            candidate = (previous[key] if key[-1] is not None and key in previous
-                         else _review_candidate(agent, principal.run_id, item, available))
+            cached = key[-1] is not None and key in previous
+            reuse = cached and (previous[key] is not None or not parent_changed)
+            candidate = previous[key] if reuse else _review_candidate(agent, principal.run_id, item, available)
+            # 读失败不会推进父版本。跳过该项缓存，下个检查点重读，不重发同页已裁决项。
+            if candidate is _REVIEW_RETRY:
+                retry = True
+                continue
             cache[key] = candidate
-            if not candidate:
+            if not candidate or (same_page and reuse):
                 continue
             fact = {"index": len(batch), "scope": item["scope"], "reason": item["reason"]}
             if len(json.dumps(fact, ensure_ascii=False)) > 4096:
@@ -1012,6 +1041,8 @@ def review_pending_capabilities(agent, params, *, watermarks=()):
             batch.append(candidate)
             facts.append(fact)
         state["_capability_review_stamp"] = seen
+        state["_capability_review_retry"] = retry
+        state["_capability_review_parent"] = parent_stamp if None in cache.values() else None
         state["_capability_review_candidates"] = cache
         state["_capability_review_ids"] = ids
         if not batch:

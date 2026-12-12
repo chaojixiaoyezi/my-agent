@@ -9,6 +9,7 @@ from dataclasses import replace
 from ...path_access_policy import effective_owner_scope_root
 from ...runtime_context import current_subagent_attempt_id, current_subagent_run_id
 from ...subagents.capability_authority import task_tool_authority
+from ...subagents.capability_auto_grant import current_context_grants, definitive_denial
 from ...subagents.capability_updates import observe_capability_updates, subscribe_capability_updates
 from ...subagents.services.runner_context_service import _runner_allowed_tools
 
@@ -69,10 +70,11 @@ def refresh_subagent_capabilities(agent, params, *, tool_name=""):
         object.__setattr__(updated, '_provider_history_owners', owners)
         owners.register(params)
         owners.register(updated)
-    if denials:
+    revoked = {key for key, denial in denials.items() if definitive_denial(denial)}
+    if revoked:
         from ..capability_request_tool import renew_inherited_requests
 
-        renew_inherited_requests(agent, run_id, denials, attempt_id=attempt)
+        renew_inherited_requests(agent, run_id, revoked, attempt_id=attempt)
     return updated
 
 
@@ -85,7 +87,7 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name, 
     if tool_name:
         # 先采用已通知epoch/已到期grant，再按缓存的依赖集合决定真实调用是否需要权威复核。
         params = _refresh_current_capabilities(agent, params, run_id, attempt, tool_name="", denials=denials)
-        if tool_name in params._capability_recheck_tools:
+        if not denials and tool_name in params._capability_recheck_tools:
             latest = agent.subagents.load(run_id)
             observe_capability_updates(agent.subagents, latest)
             # 父级撤权、路径改指或用户策略变更不会推进孩子的 epoch。
@@ -103,8 +105,6 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name, 
     if source.identity[3] != agent.home_paths.owner_id:
         raise PermissionError('CAPABILITY_REFRESH_OWNER_MISMATCH: canonical授权不属于当前宿主owner；未采用。')
     previous = params.tool_runtime_snapshot
-    from ...subagents.capability_auto_grant import current_context_grants
-
     denials.clear()
     grants = list(current_context_grants(agent.subagents, task, now=now, denials=denials, registry=agent.tools))
     authority_tools, ambiguous = task_tool_authority(task, grants=grants)
@@ -120,6 +120,7 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name, 
     prior_order = {runtime.model_spec.name: i for i, runtime in enumerate(previous.runtimes)}
     runtimes = tuple(sorted(snapshot.runtimes, key=lambda runtime: prior_order.get(runtime.model_spec.name, len(prior_order))))
     unavailable = {item[0]: item for item in snapshot.unavailable_tools}
+    retry = {key for key, denial in denials.items() if not definitive_denial(denial)}
     for grant in task.capability_grants:
         denial = denials.get(grant.request_id)
         scope = grant.request_scope or {}
@@ -129,7 +130,9 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name, 
         message = denial.message if denial else scope["revoked_message"]
         for name in grant.tools:
             if name not in snapshot.available_tool_names:
-                unavailable[name] = (name, code, "原授权已失效，本次未执行。" + message)
+                status = ("原授权暂时无法核实，本次未执行。下次使用时自动复核。" if grant.request_id in retry
+                          else "原授权已失效，本次未执行。")
+                unavailable[name] = (name, code, status + message)
     snapshot = replace(snapshot, runtimes=runtimes, snapshot_hash="", unavailable_tools=tuple(unavailable.values()))
     # 保留已有展示策略与加载顺序；增量工具仍走原发现入口，不重排system目录。
     keep = snapshot.available_tool_names
@@ -149,7 +152,8 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name, 
             + ", ".join(ambiguous[:16]) + f"（共{len(ambiguous)}项）"
             + "；旧账未保存独立权限来源，未恢复已过期授权。请用capability_request为当前run重新申请列出的工具；其余请直属父核对原grant。不要原样重试受拒调用。")
     return replace(params, allowed_tools=allowed, write_boundary=boundary, tool_runtime_snapshot=snapshot,
-        _capability_update_epoch=epoch,
+        # 暂时隐去的工具已不在 recheck 集合中，下一安全点必须主动重建。
+        _capability_update_epoch=-1 if retry else epoch,
         _capability_next_expiry=min((g.expires_at for g in grants if g.expires_at), default=0.0),
         _capability_recheck_tools=frozenset(recheck))
 
