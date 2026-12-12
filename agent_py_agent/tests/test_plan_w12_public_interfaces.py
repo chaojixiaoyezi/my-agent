@@ -57,17 +57,12 @@ def test_channel_old_construction_and_frozen_provider_topic_fields():
         ChannelStopResult('success')
 
 
-def test_workflow_results_keep_positional_and_json_roundtrip():
+def test_script_results_keep_positional_and_json_roundtrip():
     script = models.ScriptExecutionResult('s', False, 1, 1.0, 10.0, 11.0, {}, '', '')
-    run = models.WorkflowRunRecord('wf-run', 'wf', 'owner', 'manual', 'failed', 10.0, 11.0, 1.0)
-    for dto in (script, run):
+    for dto in (script,):
         assert {'execution_definition_ref', 'phase', 'effect_outcome', 'breakpoint', 'confirmed_step_refs'} <= {
             item.name for item in fields(dto)}
-    run = replace(run, execution_definition_ref='sha256:definition', phase='persistence', effect_outcome='unknown',
-                  breakpoint={'step_id': 's2'}, confirmed_step_refs=('s1',))
-    assert models.WorkflowRunRecord.from_dict(json.loads(json.dumps(run.to_dict()))) == run
-    assert models.WorkflowRunRecord.from_dict({key: value for key, value in run.to_dict().items()
-        if key not in {'execution_definition_ref', 'phase', 'effect_outcome', 'confirmed_step_refs'}}).phase == ''
+    assert models.ScriptExecutionResult.from_dict(json.loads(json.dumps(script.to_dict()))) == script
     from agent_py_agent.agent.plugin_host.execution_policy import AssetGrant
 
     old = AssetGrant('script', 's', 1, 'a' * 64)

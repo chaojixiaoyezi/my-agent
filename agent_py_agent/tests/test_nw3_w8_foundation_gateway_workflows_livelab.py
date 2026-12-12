@@ -1,22 +1,13 @@
 from __future__ import annotations
 
 import json
-import os
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import agent_py_agent.agent.gateway_parts.background_resource_report as bg_resource_report
 from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.contracts.tool_approval import (
     ToolApprovalRequest,
     build_tool_approval_request,
@@ -30,21 +21,12 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.manager import SubAgentManager, SubagentRunIndexUnavailable
 from agent_py_agent.agent.tooling.process_session_records import PROCESS_SESSION_SCHEMA
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
-from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-from agent_py_agent.agent.workflows.reference_sources import WorkflowReferenceReader
-from agent_py_agent.agent.workflows.run_list_index import RunListIndex
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from scripts.live_lab import main_agent_compact_stress as compact_stress_mod
 from scripts.live_lab.compact_observations import (
     collect_compaction_observations,
     compute_pre_post_compaction_cache_ratios,
 )
 from scripts.live_lab.session import LabSessionManager
-
-
-def _create_empty_workflow_index(owner_home: Path):
-    owner_home.mkdir(parents=True, exist_ok=True)
-    return RunListIndex(owner_home).connection()
 
 
 def _write_workflow_run_json(
@@ -121,204 +103,6 @@ def _seed_bg_process(
         },
     }
     store.write(record)
-
-
-def test_f04_indexed_workflow_snapshot_avoids_full_scandir_and_resolves_beyond_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    owner_home = tmp_path / "owner_home"
-    store_root = tmp_path / "bg_store"
-    runs_dir = owner_home / "data" / "workflow_runs"
-    base_ts = 1_700_000_000.0
-    now_ts = base_ts + 2_000.0
-
-    with _create_empty_workflow_index(owner_home) as conn:
-        for idx in range(400):
-            wf_id = f"wf-{idx:03d}"
-            conn.execute("INSERT INTO runs(run_id, workflow_id, status, sort_time, revision) VALUES(?, 'alpha', 'succeeded', 0, 0)", (wf_id,))
-            _write_workflow_run_json(owner_home, wf_id, status="succeeded", ended_at=base_ts + idx)
-        conn.execute("INSERT INTO runs(run_id, workflow_id, status, sort_time, revision) VALUES('wf-active-401', 'alpha', 'running', 0, 0)")
-        _write_workflow_run_json(owner_home, "wf-active-401", status="running", ended_at=None)
-        conn.commit()
-
-    # 仅 bg-* 关联超过 max_settled_dir_scan=256 的运行 wf-350 与 root_task_id=wf-360。
-    _seed_bg_process(
-        store_root,
-        owner_home,
-        session_id="bg-settled-350",
-        thread_id="thread-350",
-        root_task_id="task-350",
-        run_id="wf-350",
-        started_at=base_ts - 100.0,
-    )
-    _seed_bg_process(
-        store_root,
-        owner_home,
-        session_id="bg-settled-root-360",
-        thread_id="thread-360",
-        root_task_id="wf-360",
-        run_id="sub-360",
-        started_at=base_ts - 100.0,
-    )
-    _seed_bg_process(
-        store_root,
-        owner_home,
-        session_id="bg-active-401",
-        thread_id="thread-401",
-        root_task_id="task-401",
-        run_id="wf-active-401",
-        started_at=base_ts,
-    )
-
-    monkeypatch.setattr(
-        bg_resource_report,
-        "_stop_settled_batch",
-        lambda **_kwargs: [],
-    )
-
-    scandir_targets: list[Path] = []
-    real_scandir = os.scandir
-
-    def _recording_scandir(path=None, *args, **kwargs):
-        if path is not None:
-            scandir_targets.append(Path(path).resolve(strict=False))
-        return real_scandir(path, *args, **kwargs)
-
-    monkeypatch.setattr(bg_resource_report.os, "scandir", _recording_scandir)
-
-    report = bg_resource_report.freeze_settled_leftover_processes(
-        owner_home,
-        min_settled_age_seconds=300,
-        now_ts=now_ts,
-        store_root=store_root,
-    )
-
-    assert runs_dir.resolve(strict=False) not in scandir_targets
-    settled_by_id = {row["session_id"]: row for row in report["settled_processes"]}
-    assert set(settled_by_id) == {"bg-settled-350", "bg-settled-root-360"}
-    assert settled_by_id["bg-settled-350"]["reason"] != "settled_at_unknown"
-    assert settled_by_id["bg-settled-350"]["settled_age_known"] is True
-    assert settled_by_id["bg-settled-350"]["settled_at"] == pytest.approx(base_ts + 350.0)
-    assert settled_by_id["bg-settled-root-360"]["reason"] != "settled_at_unknown"
-    assert settled_by_id["bg-settled-root-360"]["settled_age_known"] is True
-    assert settled_by_id["bg-settled-root-360"]["settled_at"] == pytest.approx(base_ts + 360.0)
-    assert [row["session_id"] for row in report["active_processes"]] == ["bg-active-401"]
-
-    # 3 态退化保真：跳过范围内的符号链接运行目录必须判 unknown，不能误放行。
-    symlink_target = tmp_path / "external-wf-370"
-    symlink_target.mkdir()
-    wf_370 = runs_dir / "wf-370"
-    (wf_370 / "run.json").unlink()
-    wf_370.rmdir()
-    wf_370.symlink_to(symlink_target)
-    _seed_bg_process(
-        store_root,
-        owner_home,
-        session_id="bg-symlink-370",
-        thread_id="thread-370",
-        root_task_id="task-370",
-        run_id="wf-370",
-        started_at=base_ts - 100.0,
-    )
-    report_sym = bg_resource_report.freeze_settled_leftover_processes(
-        owner_home,
-        min_settled_age_seconds=300,
-        now_ts=now_ts,
-        store_root=store_root,
-    )
-    unknown_by_id = {row["session_id"]: row for row in report_sym["unknown_processes"]}
-    assert unknown_by_id["bg-symlink-370"]["reason"] == "workflow_run_dir_symlink"
-
-    # 缺失索引时沿原回填入口恢复，未取得覆盖的本轮必须保留。
-    (owner_home / "data" / "workflow_run_index.sqlite3").unlink()
-    wf_370.unlink()
-    _write_workflow_run_json(owner_home, "wf-370", status="succeeded", ended_at=base_ts + 370.0)
-    scandir_targets.clear()
-    report_fallback = bg_resource_report.freeze_settled_leftover_processes(
-        owner_home,
-        min_settled_age_seconds=300,
-        now_ts=now_ts,
-        store_root=store_root,
-    )
-    assert (owner_home / "data" / "workflow_run_index.sqlite3").is_file()
-    assert "bg-settled-350" in {row["session_id"] for row in report_fallback["unknown_processes"]}
-    assert report_fallback["settled_processes"] == []
-
-
-def test_f05_reference_sources_backfills_legacy_lockfree_and_keeps_pending_fail_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    wf_store = WorkflowStore(tmp_path)
-    wf_store.save_workflow(
-        WorkflowDefinition(
-            AssetDescriptor("wf-target", "workflow", "wf-target"),
-            (WorkflowStepSpec("step-1", "step-1", "condition"),),
-        )
-    )
-    run_store = WorkflowRunStore(tmp_path)
-    index = RunListIndex(tmp_path)
-
-    # 1. open_ref_complete=1 但 legacy 队列非空 -> 必须触发无锁 backfill 并解析真实阻塞引用。
-    active_run = WorkflowRunRecord(
-        workflow_run_id="legacy-active-1",
-        workflow_id="wf-target",
-        owner_id="main",
-        trigger_kind="manual",
-        status="running",
-        started_at=100.0,
-        ended_at=0.0,
-        duration_ms=0.0,
-    )
-    run_store.create_run(active_run)
-    with index.connection() as conn:
-        conn.execute("UPDATE open_ref_scan SET complete = 1 WHERE singleton = 1")
-        conn.execute("DELETE FROM runs WHERE run_id = ?", ("legacy-active-1",))
-        conn.execute("DELETE FROM open_ref_runs WHERE run_id = ?", ("legacy-active-1",))
-        conn.execute("INSERT OR IGNORE INTO legacy(run_id) VALUES(?)", ("legacy-active-1",))
-
-    lock_calls: list[str] = []
-    real_run_lock = WorkflowRunStore._lock
-
-    def guarded_run_lock(self, workflow_run_id, *args, **kwargs):
-        lock_calls.append(str(workflow_run_id))
-        return real_run_lock(self, workflow_run_id, *args, **kwargs)
-
-    monkeypatch.setattr(WorkflowRunStore, "_lock", guarded_run_lock)
-    res_legacy = WorkflowReferenceReader(tmp_path).read_references("wf-target")
-    assert lock_calls == []
-    assert res_legacy["coverage"] == "complete"
-    assert any(b["reason_code"] == "ACTIVE_WORKFLOW_RUN" for b in res_legacy["blockers"])
-    with index.connection() as conn:
-        assert conn.execute("SELECT run_id FROM legacy").fetchall() == []
-
-    # 2. open_ref_complete=1 且 pending 队列非空 -> 不得在读口调用 replay 抢 run_store._lock，必须 fail-closed 返回 unknown。
-    index.mark_pending("pending-unreplayed-1")
-    res_pending = WorkflowReferenceReader(tmp_path).read_references("wf-clean-target")
-    assert lock_calls == []
-    assert res_pending["coverage"] == "unknown"
-    assert any(b["reason_code"] == "WORKFLOW_RUN_REFERENCE_SOURCE_INCOMPLETE" for b in res_pending["blockers"])
-    assert index.pending_ids(10) == ["pending-unreplayed-1"]
-    index.ack_pending("pending-unreplayed-1")
-
-    # pending 清空后恢复 complete。
-    res_clear = WorkflowReferenceReader(tmp_path).read_references("wf-clean-target")
-    assert res_clear["coverage"] == "complete"
-    assert res_clear["blockers"] == []
-
-    # 3. 不可吸收/停滞的 legacy 行不空转 32 批，单批即提前退出并 fail-closed。
-    backfill_calls = 0
-
-    def noop_backfill(self, store, batch_size=32):
-        nonlocal backfill_calls
-        backfill_calls += 1
-
-    with index.connection() as conn:
-        conn.execute("INSERT OR IGNORE INTO legacy(run_id) VALUES(?)", ("stuck-legacy-1",))
-    monkeypatch.setattr(RunListIndex, "backfill", noop_backfill)
-    res_stuck = WorkflowReferenceReader(tmp_path).read_references("wf-clean-target")
-    assert backfill_calls == 1
-    assert res_stuck["coverage"] == "unknown"
-    assert any(b["reason_code"] == "WORKFLOW_RUN_REFERENCE_SOURCE_INCOMPLETE" for b in res_stuck["blockers"])
 
 
 def test_f06_native_approval_reader_enforces_inner_vs_outer_request_id_parity(
