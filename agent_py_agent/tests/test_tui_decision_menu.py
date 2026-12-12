@@ -199,6 +199,24 @@ def scope_index(gateway, action, *, thread=False):
     return [*rows, "points", "reset", "probe"].index(action)
 
 
+def assert_thread_mode_edit(tmp_path, point_id, label):
+    async def scenario():
+        gateway = Gateway(tmp_path)
+        async with running(tmp_path, gateway) as ui:
+            await open_scope(ui, thread=True)
+            await choose(ui, scope_index(gateway, "points", thread=True))
+            index = point_index(gateway, point_id, thread=True)
+            assert label in visible(ui.app)
+            await choose(ui, index)
+            await choose(ui, 0)
+            # 模式为"开启 + 观察模式"两个勾选：勾上开启、去掉观察即正式使用（apply），再 Tab 到保存
+            await press(ui, b" \x1b[B ")
+            await press(ui, b"\t\r")
+            result = settings(gateway.host, "read", {"scope": "thread"}, thread_id=gateway.thread.thread_id)
+            assert result["overrides"]["thread"][f"points.{point_id}.mode"] == "apply"
+            assert not any(name in {"decision_probe", "select", "set_default"} for name, _payload in gateway.calls)
+    asyncio.run(scenario())
+
 
 def test_point_diagnosis_line_uses_host_labels_and_marks_uncounted_points():
     view = {"point_diagnostics": {

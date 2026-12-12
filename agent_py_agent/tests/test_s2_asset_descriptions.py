@@ -1,32 +1,24 @@
-"""S2：工作流、固定脚本、skill 的描述块（R2）、描述写入口与防伪造。"""
+"""S2：固定脚本和技能的描述块（R2）、描述写入口与防伪造。"""
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from agent_py_agent.agent.assets.asset_description import (
-    DESCRIPTION_HISTORY_ENTRIES,
-    AssetDescriptionError,
-)
+from agent_py_agent.agent.assets.asset_description import AssetDescriptionError
 from agent_py_agent.agent.assets.asset_descriptions import set_asset_description
 from agent_py_agent.agent.assets.description_scope import (
     read_description_block,
     skill_description_fields,
     skill_roots,
 )
-from agent_py_agent.agent.assets.revision_history import list_versions
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.skill_adapter import (
     get_owner_skill_descriptor,
     list_owner_skill_descriptors,
     read_skill_description_block,
 )
-from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-
-_DESCRIPTOR = {'name': '汇总', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-               'io_contract': {'inputs': [], 'outputs': ['result']}}
 
 
 # LLM: TUI 主 owner 与飞书群 owner 两种真实目录布局；skill 共享/内置根从 owners 上一级推出。
@@ -52,27 +44,6 @@ def _ok(tool, params):
     return _data(result)
 
 
-# LLM: R2 拒绝用控制码 TOOL_INVALID_ARGUMENTS，业务码放 reported_error_code 和输出 error_code，未开始写入。
-# 函数用途: 断言一次 R2 拒绝。
-def _assert_stale(result):
-    data = _data(result)
-    assert not result.ok
-    assert result.reported_error_code == 'ASSET_DESCRIPTION_STALE'
-    assert data['error_code'] == 'ASSET_DESCRIPTION_STALE' and data['effect_outcome'] == 'not_started'
-    assert 'description' in data['next_action']
-
-
-# LLM: 步骤引用一个已登记脚本，保存时会校验引用存在。
-# 函数用途: 生成一个最小可保存的工作流定义。
-def _workflow(timeout=None, step_name='跑脚本'):
-    step = {'step_id': 'a', 'name': step_name, 'mode': 'deterministic_script', 'script_id': 'sum'}
-    if timeout is not None:
-        step['timeout_seconds'] = timeout
-    return {'descriptor': {'name': '巡检', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-                           'io_contract': {}}, 'steps': [step]}
-
-
-# LLM: 用工具登记一个带描述的脚本，供工作流引用。
 # 函数用途: 准备脚本 sum。
 def _register_script(home):
     tool = ScriptsTool(home)
@@ -102,18 +73,6 @@ def test_script_r2_create_logic_change_and_description_only(owner_home):
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 3
     assert 'asset_description' not in (ScriptStore(owner_home).get_script('sum').get('metadata') or {})
     assert logic['revision'] >= only['revision']
-
-
-# LLM: 工作流逻辑身份不含展示字段；运行统计代次在只改描述时保持。
-# 函数用途: 验证工作流的 R2 与运行统计保留。
-
-
-# LLM: 模型 metadata 不能写描述块；被剥离的键要报告，落盘块仍是真实块。
-# 函数用途: 验证脚本和工作流的描述块防伪造。
-
-
-# LLM: 代码写入口：CAS、缺失、非法 kind、空文本、历史上限；只改描述不出新逻辑版本。
-# 函数用途: 验证 set_asset_description 契约。
 
 
 # LLM: skill 默认描述来自 SKILL.md（版本 0、来源 agent）；显式块只写侧文件，不改正文；内置只读。
@@ -156,8 +115,3 @@ def test_skill_description_default_override_and_builtin_read_only(owner_home):
     assert preview['text'] == long_text[:200] and preview['history'] == [] and preview['truncated'] is True
     full = read_skill_description_block(owner_home, descriptor)
     assert full['text'] == long_text and len(full['history']) == 2
-
-
-# LLM: 描述在旁路文件：定义 metadata 不带块；list 只带前 200 字、版本与来源，get 顶层带一次全文与历史；
-#   没有作用域的写入口（启停、插件、基线写回）不动旁路文件；删除清掉旁路文件，同 ID 重建不继承残留旧块。
-# 函数用途: 验证旁路文件存储、精简列表与完整 get。

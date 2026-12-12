@@ -180,15 +180,19 @@ class TestSpeedProfileInterpolationLogic:
         assert profile.interpolate(500, 250) == 2.5
         assert profile.interpolate(1500, 750) == 2.5
 
-    def test_finds_surrounding_samples(self):
+    @pytest.mark.parametrize("upper_input, upper_output, target_input, target_output", [
+        pytest.param(2000, 1000, 1500, 750, id="interpolation_between_samples"),
+        pytest.param(3000, 1500, 2000, 1000, id="finds_surrounding_samples"),
+    ])
+    def test_finds_surrounding_samples(self, upper_input, upper_output, target_input, target_output):
         """验证找到周围样本"""
         samples = [
             SpeedSample(input_tokens=1000, output_tokens=500, latency_seconds=1.0),
-            SpeedSample(input_tokens=3000, output_tokens=1500, latency_seconds=3.0),
+            SpeedSample(input_tokens=upper_input, output_tokens=upper_output, latency_seconds=3.0),
         ]
         profile = SpeedProfile(backend="test", model="test", samples=samples)
 
-        result = profile.interpolate(input_tokens=2000, output_tokens=1000)
+        result = profile.interpolate(input_tokens=target_input, output_tokens=target_output)
         # 应该在 1.0 和 3.0 之间
         assert 1.0 < result < 3.0
 
@@ -223,7 +227,8 @@ class TestSpeedProfileInterpolationLogic:
         result = profile.interpolate(input_tokens=3000, output_tokens=1500)
         assert result == 4.0
 
-    def test_simple_linear_method(self):
+    @pytest.mark.parametrize("method", ["linear", "simple_linear"])
+    def test_simple_linear_method(self, method):
         """验证简单线性插值方法"""
         samples = [
             SpeedSample(input_tokens=1000, output_tokens=500, latency_seconds=1.0),
@@ -233,7 +238,7 @@ class TestSpeedProfileInterpolationLogic:
             backend="test",
             model="test",
             samples=samples,
-            interpolation_method="simple_linear",
+            interpolation_method=method,
         )
 
         result = profile.interpolate(input_tokens=1500, output_tokens=750)

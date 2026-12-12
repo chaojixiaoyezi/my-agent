@@ -79,31 +79,8 @@ class TestArchiveRunTurnResult:
 class TestBuildRunTurnEvents:
     """测试 _build_run_turn_events 事件构建"""
 
-    def test_user_message_first(self):
-        """验证用户消息在第一位"""
-        events = _build_run_turn_events(
-            session_id="s1",
-            turn=TurnData(
-                user_prompt="hello",
-                response_text="hi",
-                tool_calls=[],
-            ),
-            ctx=RunContext(
-                backend="test",
-                request_id="r1",
-                run_id="run1",
-                task_id="t1",
-                source="run",
-                archive_level=3,
-                created_at="2026-05-01T10:00:00Z",
-            ),
-        )
-
-        assert events[0].speaker == "user"
-        assert events[0].action == "message"
-
-    def test_assistant_response_second(self):
-        """验证助手回复在第二位"""
+    def test_user_message_then_assistant_response(self):
+        """验证用户消息和助手回复的顺序"""
         events = _build_run_turn_events(
             session_id="s1",
             turn=TurnData(
@@ -122,6 +99,8 @@ class TestBuildRunTurnEvents:
             ),
         )
 
+        assert events[0].speaker == "user"
+        assert events[0].action == "message"
         assert events[1].speaker == "assistant"
         assert events[1].action == "response"
 
@@ -356,29 +335,6 @@ class TestArchiveRunTurnOptions:
 
         # 应该使用 UTC now，不抛出异常
         assert result.event_count >= 2
-
-    def test_empty_tool_calls(self, tmp_path):
-        """验证空工具调用列表"""
-        result = archive_run_turn(
-            ArchiveRunTurnParams(
-                root=tmp_path,
-                ctx=ArchiveTurnContext(
-                    session_id="s1",
-                    user_prompt="hello",
-                    response_text="hi",
-                    backend="test",
-                    tool_calls=None,
-                    request_id="r1",
-                    run_id="run1",
-                    task_id="t1",
-                    source="run",
-                    archive_level=3,
-                    created_at="2026-05-01T10:00:00Z",
-                ),
-            )
-        )
-
-        assert result.event_count == 2  # 只有 user + assistant
 
     def test_none_tool_calls(self, tmp_path):
         """验证 None 工具调用"""

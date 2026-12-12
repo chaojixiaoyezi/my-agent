@@ -5,6 +5,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,7 @@ from agent_py_agent.agent.settings.decision_settings import (
 )
 from agent_py_agent.agent.settings.decision_settings_schema import (
     DecisionSettingsConflict,
+    decision_field_scopes,
     empty_decision_settings,
 )
 from agent_py_agent.agent.settings.memory import normalize_memory_settings
@@ -51,6 +53,31 @@ def patch(host, changes, *, thread_id="", scope="owner"):
     from agent_py_agent.agent.conversation.model_execution_scope import manage_decision_settings
 
     return manage_decision_settings(host, "patch", {"scope": scope, "changes": changes, "expected_revision": revision}, thread_id=thread_id)
+
+
+def assert_thread_point_defaults(tmp_path, point_id):
+    from agent_py_agent.agent.settings.decision_settings_defaults import decision_defaults
+
+    config = load_config(Path(__file__).parents[1] / "config" / "agent_config.yaml")
+    defaults = AgentConfig()
+    code_defaults, sources = decision_defaults(None)
+    for suffix in ("mode", "timeout_seconds", "profile_id"):
+        name = f"decision_{point_id}_{suffix}"
+        path = f"points.{point_id}.{suffix}"
+        # 决策默认只归决策代码（a12fe40c5），配置对象不再有点位字段；点位期限与模型引用只在覆盖层按点位设置（2026-09-27 参数减量）。
+        assert not hasattr(config, name) and not hasattr(defaults, name)
+        assert code_defaults.get(path) == ("off" if suffix == "mode" else None)
+        assert decision_field_scopes()[path] == ["owner", "thread"]
+    assert sources[f"points.{point_id}.mode"] == "decision_defaults"
+    host = host_at(tmp_path)
+    thread = host.conversation_store.threads.get_or_create({"canonical_user_id": "alice", "owner_id": "alice"})
+    view = execute(host, "read", {"scope": "thread"}, thread_id=thread.thread_id)
+    point = view["effective"]["points"][point_id]
+    assert point["mode"] == point["effective_mode"] == "off" and point["runtime_scope"] == "thread"
+    patch(host, {"enabled": True, f"points.{point_id}.mode": "apply"}, thread_id=thread.thread_id, scope="thread")
+    view = execute(host, "read", {"scope": "thread"}, thread_id=thread.thread_id)
+    assert view["effective"]["points"][point_id]["effective_mode"] == "apply"
+    assert execute(host, "read", {})["effective"]["points"][point_id]["mode"] == "off"
 
 
 def test_defaults_no_model_no_agent_no_credentials_and_no_owner_file(tmp_path):

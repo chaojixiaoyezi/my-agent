@@ -30,7 +30,6 @@ from agent_py_agent.agent.assets.workflow_store import (
 )
 from agent_py_agent.agent.capability import turn_recommendations as module
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine, _script_pin
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
@@ -338,14 +337,6 @@ def test_darwin_case_and_realpath_alias(tmp_path):
 # ============================================================================
 # Source: agent_py_agent/tests/test_v15_w4_tool_guards.py
 # ============================================================================
-
-# LLM: G3从模型请求剥离，可信Store写者不受模型参数影响。
-# 函数用途: 验证strip回执和source_system保留。
-
-
-# LLM: 两次持同一revision更新必须依次成功/冲突，不能因为G1而跳过原Store的CAS。
-# 函数用途: 验证共享脚本更新缺revision拒绝及实际冲突。
-
 
 # LLM: 注册表只归W12；行为断言与注册断言分开，不能由前一个失败遮住CAS验证。
 # 函数用途: 显式保留两个待集成错误码的注册门。

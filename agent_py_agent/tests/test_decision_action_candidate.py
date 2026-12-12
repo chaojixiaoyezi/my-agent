@@ -3,12 +3,10 @@
 # 模块用途: 离线验证动作候选点的资格、脱敏输入、非选择回退、新鲜度与来源复核、取消传播、宿主展示接缝和设置入口。
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from copy import deepcopy
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -33,13 +31,7 @@ from agent_py_agent.agent.runtime_context import (
     restore_current_subagent_context,
     set_current_subagent_context,
 )
-from agent_py_agent.agent.settings.config import AgentConfig, load_config
-from agent_py_agent.agent.settings.decision_settings import (
-    execute_decision_settings_operation as settings,
-)
-from agent_py_agent.agent.settings.decision_settings_schema import decision_field_scopes
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
-from agent_py_agent.cli.chat_parts import tui_decision_menu
 from agent_py_agent.tests._tool_runtime_harness import (
     canonical_history_call,
     canonical_history_result,
@@ -50,16 +42,8 @@ from agent_py_agent.tests._tool_runtime_harness import (
 from agent_py_agent.tests.test_decision_external_material_order import install as install_reading
 from agent_py_agent.tests.test_decision_external_material_order import isolate_recording
 from agent_py_agent.tests.test_decision_reach_counts import reach_counter
-from agent_py_agent.tests.test_decision_settings import host_at, patch
-from agent_py_agent.tests.test_tui_decision_menu import (
-    Gateway,
-    choose,
-    open_scope,
-    press,
-    running,
-    scope_index,
-    visible,
-)
+from agent_py_agent.tests.test_decision_settings import assert_thread_point_defaults
+from agent_py_agent.tests.test_tui_decision_menu import assert_thread_mode_edit
 
 _Q = module._QUESTION
 _READ = "plugin__browser_lite_0a1b2c3d__read_4e5f6a7b"
@@ -544,48 +528,11 @@ def test_observation_record_reaches_at_most_one_decision_point(prepared, monkeyp
 
 
 def test_config_defaults_are_off_and_thread_scoped(tmp_path):
-    from agent_py_agent.agent.settings.decision_settings_defaults import decision_defaults
-
-    config = load_config(Path(__file__).parents[1] / "config" / "agent_config.yaml")
-    defaults = AgentConfig()
-    code_defaults, sources = decision_defaults(None)
-    for suffix in ("mode", "timeout_seconds", "profile_id"):
-        name = f"decision_{module._POINT}_{suffix}"
-        path = f"points.{module._POINT}.{suffix}"
-        # 决策默认只归决策代码（a12fe40c5），配置对象不再有点位字段；点位期限与模型引用只在覆盖层按点位设置（2026-09-27 参数减量）。
-        assert not hasattr(config, name) and not hasattr(defaults, name)
-        assert code_defaults.get(path) == ("off" if suffix == "mode" else None)
-        assert decision_field_scopes()[path] == ["owner", "thread"]
-    assert sources[f"points.{module._POINT}.mode"] == "decision_defaults"
-    host = host_at(tmp_path)
-    thread = host.conversation_store.threads.get_or_create({"canonical_user_id": "alice", "owner_id": "alice"})
-    view = settings(host, "read", {"scope": "thread"}, thread_id=thread.thread_id)
-    point = view["effective"]["points"][module._POINT]
-    assert point["mode"] == point["effective_mode"] == "off" and point["runtime_scope"] == "thread"
-    patch(host, {"enabled": True, f"points.{module._POINT}.mode": "apply"}, thread_id=thread.thread_id, scope="thread")
-    view = settings(host, "read", {"scope": "thread"}, thread_id=thread.thread_id)
-    assert view["effective"]["points"][module._POINT]["effective_mode"] == "apply"
-    assert settings(host, "read", {})["effective"]["points"][module._POINT]["mode"] == "off"
+    assert_thread_point_defaults(tmp_path, module._POINT)
 
 
 def test_original_tui_can_edit_action_candidate_thread_mode(tmp_path):
-    async def scenario():
-        gateway = Gateway(tmp_path)
-        async with running(tmp_path, gateway) as ui:
-            await open_scope(ui, thread=True)
-            await choose(ui, scope_index(gateway, "points", thread=True))
-            view = settings(gateway.host, "read", {"scope": "thread"}, thread_id=gateway.thread.thread_id)
-            points = [key for key in tui_decision_menu._POINTS if f"points.{key}.mode" in tui_decision_menu._fields(view)]
-            assert "动作候选" in visible(ui.app)
-            await choose(ui, points.index(module._POINT))
-            await choose(ui, 0)
-            # 模式为"开启 + 观察模式"两个勾选：勾上开启、去掉观察即正式使用（apply），再 Tab 到保存
-            await press(ui, b" \x1b[B ")
-            await press(ui, b"\t\r")
-            result = settings(gateway.host, "read", {"scope": "thread"}, thread_id=gateway.thread.thread_id)
-            assert result["overrides"]["thread"][f"points.{module._POINT}.mode"] == "apply"
-            assert not any(name in {"decision_probe", "select", "set_default"} for name, _payload in gateway.calls)
-    asyncio.run(scenario())
+    assert_thread_mode_edit(tmp_path, module._POINT, "动作候选")
 
 
 # LLM: 与真实工具循环同一写入口 persist_tool_runtime_ledger；归档形状照产品归档且没有 runtime_gate（只读观察工具不经审批），
