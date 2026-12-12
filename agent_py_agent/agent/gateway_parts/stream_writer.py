@@ -88,6 +88,19 @@ def _publish_chunk_witness(path, before, after, length):
     record = progress_append_witness_bytes(generation, after)
     # 复用随原流退役的私有锁文件。保留 Windows 锁定的第一个字节，不替换锁 inode。
     fd = open_private_lock_beneath(path.parent, (path.name + ".lock",))
+    if hasattr(os, "pwrite"):
+        # 固定偏移覆盖，不为每条凭据构造可读写缓冲区或移动文件游标。
+        try:
+            written = 0
+            while written < len(record):
+                step = os.pwrite(fd, record[written:], 1 + written)
+                if not step:
+                    raise OSError("流式追加凭据写入未前进，读取时需复核原文")
+                written += step
+            os.ftruncate(fd, 1 + written)
+        finally:
+            os.close(fd)
+        return
     with os.fdopen(fd, "r+b") as handle:
         handle.seek(1)
         handle.write(record)
