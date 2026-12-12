@@ -289,3 +289,26 @@ def test_linux_rpc_socket_root(tmp_path, monkeypatch):
         with credential_rpc({}, tmp_path, None, "read_only", {}) as (path, _start):
             assert path.parent.parent in (Path("/dev/shm"), Path(runtime).resolve())
         assert not path.parent.exists()
+
+
+def test_large_response_headers(tmp_path, server, monkeypatch):
+    space = pool._space(tmp_path, "user")
+    space.agent.config.allowed_private_hosts = ["127.0.0.1"]
+    origin = f"http://127.0.0.1:{server.server_port}"
+    pool._submit(space, origin, secret=pool._secret("user", "headers"), alias="api")
+
+    def serve(handler):
+        server.request_paths.append(handler.path)
+        handler._send(200, "text/plain", b"ok", {f"X-{i}": "a" * 60000 for i in range(36)})
+
+    monkeypatch.setattr(server.RequestHandlerClass, "do_GET", serve)
+    result = _run(space, """
+from agent_py_agent.runtime_sdk import credential_request
+try:
+    credential_request("api", "GET", "/large")
+except RuntimeError as exc:
+    print(str(exc))
+""", "api")
+    assert server.request_paths == ["/large"]
+    assert result.ok and "CREDENTIAL_RESPONSE_HEADERS_TOO_LARGE" in result.output
+    assert "已发送" in result.output and "CREDENTIAL_RPC_INTERRUPTED" not in result.output

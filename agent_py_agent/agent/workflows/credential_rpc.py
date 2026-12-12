@@ -96,6 +96,13 @@ class _Run:
         reply = invoke(call, lease, material, network=self.network, effects=self.effects, cancel=self.cancel)
         if "error_code" in reply:
             return reply
+        # SDK 按 2 MiB 分帧。按实际 JSON 转义开销计量，给正文和固定字段留出余量。
+        remaining = 1 << 20
+        for chunk in json.JSONEncoder().iterencode(reply["headers"]):
+            remaining -= len(chunk)
+            if remaining < 0:
+                return _error("CREDENTIAL_RESPONSE_HEADERS_TOO_LARGE",
+                              "请求已发送，响应头编码后超过 1 MiB。请先核对结果，再请服务方精简响应头。")
         body = reply.pop("body")
         if len(body) <= 65536:
             reply["body"] = base64.b64encode(body).decode("ascii")
