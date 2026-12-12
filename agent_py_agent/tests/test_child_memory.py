@@ -892,3 +892,27 @@ def test_recovered_coordinator_without_output_delivers_worker_lessons(agent, tmp
     assert outcome["advanced"]
     for surface in _lesson_surfaces(parent):
         assert surface["lessons"] == ["保留核对步骤"]
+
+
+def test_foreground_lesson_section_budget():
+    from agent_py_agent.agent.contracts.subagent_completion import COMPLETION_LESSON_COUNT
+    from agent_py_agent.agent.gateway_parts.request_prompt import _append_subagent_completions_prompt
+    from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
+
+    rows = [dict(task_id=f"child-{i}", root_task_id="root", completion_message="完成",
+                 lessons=[str(j) + "甲" * 299 for j in range(5)]) for i in range(12)]
+    lines = []
+    _append_subagent_completions_prompt(lines, {"items": rows})
+    tokens = estimate_tokens("\n".join(lines))
+    print(f"foreground_completion_tokens={tokens}")
+    section = json.loads(lines[-1])
+    assert [item["task_id"] for item in section["items"]] == [row["task_id"] for row in rows]
+    assert sum(len(item["lessons"]) for item in section["items"]) == COMPLETION_LESSON_COUNT
+    assert section["lessons_total"] == 60 and section["lessons_omitted"] == 55
+    assert section["lessons_truncated"] and section["lessons_read_tool"] == "list_agents"
+    for item in section["items"]:
+        if len(item["lessons"]) < 5:
+            assert item["lessons_truncated"] and item["lessons_read_tool"] == "list_agents"
+            assert item["lessons_total"] == 5 and item["lessons_omitted"] == 5 - len(item["lessons"])
+    assert all(len(row["lessons"]) == 5 for row in rows)
+    assert tokens < 4000
