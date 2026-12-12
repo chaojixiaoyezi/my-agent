@@ -40,13 +40,17 @@ def repair_turn(claim, callback, kwargs):
 
 
 def needs_decision(run):
+    return (run.get('script_repair') or {}).get('state') == 'staged' and script_failure(run) is not None
+
+
+def suppress_repair_reply(run):
+    # 已开工的失败由同因提醒或暂存问题统一投递，不能每轮再发模型诊断。
     failure = script_failure(run)
     if not failure:
         return False
     state = (run.get('script_repair') or {}).get('state')
     if state:
         return state == 'staged'
-    # 已开工却没能提出修复时也不无限重复消耗模型。凭据缺失等启动前问题仍交原通知链。
     return _script_started(failure[1])
 
 
@@ -73,8 +77,5 @@ def repair_question(job, run):
         reason = f"执行失败（{details['error_code']}：{details['error_line'][:160]}）"
     elif details.get('exit_code') is not None:
         reason += f"（退出码 {details['exit_code']}）"
-    if (run.get('script_repair') or {}).get('state') == 'staged':
-        question = '我已暂存修改，原脚本没变。请回复「同意修改」「以后自动修」或「先暂停」。'
-    else:
-        question = '还没有可用的修改。需要我继续排查，还是先暂停？'
+    question = '我已暂存修改，原脚本没变。请回复「同意修改」「以后自动修」或「先暂停」。'
     return f'监控「{job["name"][:60]}」的脚本 {script_id} {reason}，已暂停。{question}'
