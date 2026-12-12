@@ -1928,7 +1928,7 @@ class _SchedulerRunOperations:
                 updated = register_stall(store, updated, terminal, now)
             question = ''
             if not automatic_stop and terminal['status'] == 'failed':
-                updated, question = _hold_for_repair(updated, terminal, now)
+                updated, question = _hold_for_repair(updated, terminal, now, previous=job)
             store["jobs"][job_id] = apply_attention(updated, terminal, now=now, repair_question=question,
                 frozen_notice_ids={i for batch in _notice_batches(store).values()
                                    for i in batch['members'].get(job_id, ())})
@@ -5531,17 +5531,19 @@ def _bounded_postcheck_observation(observation: object) -> dict[str, object] | N
     return bounded
 
 
-def _hold_for_repair(job, run, now):
+def _hold_for_repair(job, run, now, *, previous):
     from .monitor_attention import is_partial_result, run_is_uncertain
     from .script_repair import needs_decision, repair_question, script_failure
 
-    eligible = job['status'] == 'active' or job.get('paused_reason') == 'consecutive_failures'
+    # 同一终态事务的失败策略可能已经暂停监控，资格和代次以策略执行前的定义为准。
+    eligible = previous['status'] == 'active' and (
+        job['status'] == 'active' or job.get('paused_reason') == 'consecutive_failures')
     if (not eligible or run['status'] != 'failed' or run_is_uncertain(run) or is_partial_result(run)
-            or not needs_decision(run) or not run_matches_definition(job, run)):
+            or not needs_decision(run) or not run_matches_definition(previous, run)):
         return job, ''
     script_id, _ = script_failure(run)
     held = sync_definition_generations({**job, 'status': 'paused', 'paused_reason': 'script_repair',
-                                        'paused_at': now}, job, retire=True)
+                                        'paused_at': now}, previous, retire=True)
     held['script_repair'] = {**(run.get('script_repair') or {}), 'script_id': script_id, 'run_id': run['run_id'],
                              'generation': definition_generation(held)}
     return held, repair_question(job, run)

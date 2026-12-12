@@ -78,7 +78,7 @@ def _foreground(space):
 
 
 @pytest.mark.parametrize(('case', 'kind'), [
-    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete') for kind in ('user', 'main')),
+    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete', 'threshold') for kind in ('user', 'main')),
     ('pause', 'user'),
 ])
 def test_script_repair_through_scheduler(tmp_path, kind, case):
@@ -103,6 +103,9 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
     else:
         _save_script(space, 'probe', broken)
         job_id = _create_monitor(space, 'probe', targets)
+    if case == 'threshold':
+        repo.update_job(job_id, patch={'policy': {'failure_pause_after': 1}},
+                        expected_version=repo.get_job(job_id)['version'])
     spaces._release(space)
     channels = agent.delivery_service = _RetryDelivery()
     channels.status = 'sent' if kind == 'user' else 'not_applicable'
