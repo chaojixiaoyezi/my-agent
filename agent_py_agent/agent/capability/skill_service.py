@@ -199,7 +199,7 @@ class SkillsService:
         # 内容缓存和清单缓存共同持有根引用，最后一个引用释放时回收该根的发现结果。
         self._roots: OrderedDict[SkillRoot, _RootManifest] = OrderedDict()
         self._manifests: OrderedDict[tuple[SkillRoot, ...], tuple] = OrderedDict()
-        self._root_refs: dict[SkillRoot, int] = {}
+        self._root_refs: dict[SkillRoot, tuple[SkillRoot, int]] = {}
         self._contents: dict[str, SkillSnapshot] = {}
         self._content_refs: dict[str, int] = {}
         self._root_states: OrderedDict[str, tuple[tuple, _SkillTreeState]] = _BoundedTreeCache(lambda: self._capacity)
@@ -391,9 +391,10 @@ class SkillsService:
 
     def _hold_roots_locked(self, roots: tuple[SkillRoot, ...], delta: int) -> None:
         for root in roots:
-            count = self._root_refs.get(root, 0) + delta
+            canonical, count = self._root_refs.get(root, (root, 0))
+            count += delta
             if count > 0:
-                self._root_refs[root] = count
+                self._root_refs[root] = (canonical, count)
                 continue
             self._root_refs.pop(root, None)
             released = self._roots.pop(root, None)
@@ -585,7 +586,14 @@ class SkillsService:
         # 但排在最后、优先级最低，不能覆盖同名的工作区/用户/内置 Skill；总闸关闭时上面已返回空快照
         if self.plugin_roots is not None:
             roots.extend(SkillRoot(Path(path), source) for path, source in self.plugin_roots())
-        return _dedupe_roots(roots)
+        resolved = _dedupe_roots(roots)
+        # 先完成本次来源过滤和链接解析。只借用本服务仍持有的同来源同路径根，
+        # 不合并 Windows 上仅大小写不同的路径，也不保留额外的历史根。
+        with self._lock:
+            return tuple(
+                held[0] if (held := self._root_refs.get(root)) and str(held[0].path) == str(root.path) else root
+                for root in resolved
+            )
 
 
 # 来源和真实存在的路径参与身份；缺失根为空分量，不能让工作区名称挤占内容缓存。
