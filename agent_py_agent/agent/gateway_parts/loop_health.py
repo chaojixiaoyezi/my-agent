@@ -57,8 +57,8 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
         elif claim_started > 0 and now - claim_started >= stall_timeout_s:
             reason, age = "claim_wedged", now - claim_started
         elif pending_count > 0:
-            # 空闲后首个读页不能继承此前的空闲时长。只认当前页固定的提交时刻，后续空转不续期。
-            baseline = max(scan_monotonic, submitted) if use_scan else submitted or max(started, finished)
+            # 有真实扫描时只认上次扫描：重投的读页反复慢失败也不能续期。从未扫描时才用当前页固定的提交时刻。
+            baseline = scan_monotonic if use_scan else submitted or max(started, finished)
             if now - baseline >= stall_timeout_s:
                 reason, age = "pending_starved", now - baseline
     return {**public, "dispatcher_state": "stalled" if reason else snapshot.get("dispatcher_state"),

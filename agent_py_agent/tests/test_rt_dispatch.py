@@ -552,7 +552,8 @@ def test_r2_more_stale_moves_than_body_slots(tmp_path, monkeypatch, owner):
         d.shutdown()
 
 
-def test_r2_new_read_after_idle_gap_has_its_own_deadline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scanned", [True, False])
+def test_r3_pending_starved_baseline_is_last_real_scan(tmp_path, monkeypatch, scanned):
     from agent_py_agent.agent.gateway_parts.loop_health import (
         evaluate_dispatcher_stall,
         loop_health,
@@ -565,20 +566,23 @@ def test_r2_new_read_after_idle_gap_has_its_own_deadline(tmp_path, monkeypatch):
     try:
         _occupy_pool(d._ready_executor, release)
         monkeypatch.setattr(d._ready_executor, "saturated", lambda: False)
-        loop_health.note_dispatch_scan()
-        last_scan = loop_health.snapshot()["last_dispatch_scan_monotonic"]
-        time.sleep(0.25)
+        if scanned:
+            loop_health.note_dispatch_scan()
+            time.sleep(0.25)
         gateway_loops._guarded_dispatch_tick(d)
         snapshot = loop_health.snapshot()
-        assert snapshot["last_dispatch_scan_monotonic"] == last_scan
         assert not snapshot["dispatch_page_read_started_monotonic"]
         verdict = evaluate_dispatcher_stall(snapshot, stall_timeout_s=0.2, pending_count=1)
-        assert not verdict["dispatcher_stalled"], verdict["dispatcher_stall_reason"]
         assert "dispatch_page_submitted_monotonic" not in verdict
-        time.sleep(0.25)
-        # 不再推进时，提交本身不能持续续期。
-        assert evaluate_dispatcher_stall(snapshot, stall_timeout_s=0.2, pending_count=1)[
-            "dispatcher_stall_reason"] == "pending_starved"
+        if scanned:
+            # 新投读页不续期：基线仍是上次真实扫描，反复慢失败的读页不能掩盖饥饿。
+            assert verdict["dispatcher_stall_reason"] == "pending_starved"
+        else:
+            # 从未扫描时以当前页的提交时刻为基线，提交本身不持续续期。
+            assert not verdict["dispatcher_stalled"], verdict["dispatcher_stall_reason"]
+            time.sleep(0.25)
+            assert evaluate_dispatcher_stall(snapshot, stall_timeout_s=0.2, pending_count=1)[
+                "dispatcher_stall_reason"] == "pending_starved"
     finally:
         release.append(True)
         d.shutdown()
