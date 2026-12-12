@@ -2,7 +2,7 @@
 #   只基于可验证的出生身份（PID + 出生令牌 + 可选 spawn_nonce）做交接核验与 Linux pidfd 发信号：
 #   严格遵循 pidfd_open -> 核验出生令牌 -> pidfd_send_signal -> close 顺序；身份不匹配或不可核验时绝不发信号。
 #   绝不默认启用 PR_SET_PDEATHSIG，绝不按 PPID=1 或进程名批量杀进程。
-# 模块用途: 提供可复用的子进程出生身份、单调生命周期状态机、交接核验与 Linux pidfd 校验发信号原语。
+# 模块用途: 提供可复用的子进程出生身份、交接核验与 Linux pidfd 校验发信号原语。
 from __future__ import annotations
 
 import errno
@@ -12,36 +12,6 @@ import sys
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-
-LIFECYCLE_STATES = (
-    "spawn_intent",
-    "birth_handshake",
-    "running",
-    "exit_receipt",
-    "spawn_failed",
-    "exit_unconfirmed",
-)
-TERMINAL_LIFECYCLE_STATES = frozenset({"exit_receipt", "spawn_failed"})
-VALID_LIFECYCLE_TRANSITIONS: dict[str, frozenset[str]] = {
-    "spawn_intent": frozenset({"birth_handshake", "spawn_failed"}),
-    "birth_handshake": frozenset({"running", "exit_receipt", "exit_unconfirmed", "spawn_failed"}),
-    "running": frozenset({"exit_receipt", "exit_unconfirmed"}),
-    "exit_unconfirmed": frozenset({"exit_receipt"}),
-    "exit_receipt": frozenset(),
-    "spawn_failed": frozenset(),
-}
-
-# pidfd_signal_verified 的结构化结果码，方便调用方区分“已发信号 / 已退出 / 拒绝发信号 / 平台不支持”。
-PIDFD_SIGNAL_OUTCOMES = frozenset(
-    {
-        "signalled",
-        "already_exited",
-        "identity_mismatch",
-        "identity_unavailable",
-        "permission_denied",
-        "unsupported",
-    }
-)
 
 
 # LLM: 仅承载已冻结的进程实例出生三元组，不持有 Popen 或操作系统句柄；spawn_nonce 可选以兼容历史记录。
@@ -53,32 +23,9 @@ class SubprocessBirthIdentity:
     spawn_nonce: str = ""
 
 
-# LLM: 只表达退出观测与回收证明事实，不从管道 EOF 或模型文本推断退出码。
-# 类用途: 表示子进程退出或回收后的不可变终态回执。
-@dataclass(frozen=True)
-class SubprocessExitReceipt:
-    confirmed: bool
-    return_code: int | None
-    reason: str
-    finished_at: float | None = None
-
-
 # 函数用途: 生成单次派生唯一的随机交接随机数（32 位十六进制），用于防同 PID 错绑。
 def new_spawn_nonce() -> str:
     return uuid.uuid4().hex
-
-
-# 函数用途: 判断子进程生命周期状态从 current 迁移到 target 是否符合单调状态机约束。
-def can_transition_lifecycle(current: str, target: str) -> bool:
-    allowed = VALID_LIFECYCLE_TRANSITIONS.get(current)
-    return allowed is not None and target in allowed
-
-
-# 函数用途: 校验并返回合法的下一生命周期状态；非法或回退迁移立即抛 ValueError。
-def transition_subprocess_lifecycle(current: str, target: str) -> str:
-    if not can_transition_lifecycle(current, target):
-        raise ValueError(f"invalid subprocess lifecycle transition: {current!r} -> {target!r}")
-    return target
 
 
 # LLM: 严格拒绝 bool/float/非正整数 PID 与空出生令牌；birth_token 默认要求精确去空白相等，也可由调用方传入
@@ -228,16 +175,9 @@ def pidfd_signal_verified(
 
 
 __all__ = [
-    "LIFECYCLE_STATES",
-    "PIDFD_SIGNAL_OUTCOMES",
     "SubprocessBirthIdentity",
-    "SubprocessExitReceipt",
-    "TERMINAL_LIFECYCLE_STATES",
-    "VALID_LIFECYCLE_TRANSITIONS",
-    "can_transition_lifecycle",
     "new_spawn_nonce",
     "pidfd_signal_verified",
     "pidfd_supported",
-    "transition_subprocess_lifecycle",
     "verify_birth_handshake",
 ]

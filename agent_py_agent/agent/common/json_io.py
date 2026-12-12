@@ -181,12 +181,6 @@ def _json_object_load_error(path: _JsonByteSource, exc: BaseException, context: 
     return report
 
 
-def write_json_object(path: Path, payload: dict[str, object], *, sort_keys: bool = True) -> None:
-    """Write a small JSON object with parent creation and a trailing newline."""
-
-    write_json_file(path, payload, sort_keys=sort_keys)
-
-
 def write_json_file(path: Path, payload: object, *, sort_keys: bool = True) -> None:
     """Write JSON payloads with parent creation and a trailing newline."""
 
@@ -352,38 +346,6 @@ def _jsonl_load_error(path: Path, exc: BaseException, context: str, *, line_no: 
     if line_no:
         report["line"] = line_no
     return report
-
-
-def write_jsonl_records(path: Path, records: list[dict[str, object]], *, sort_keys: bool = True) -> None:
-    """Write a JSONL file, replacing existing content."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    content = "\n".join(json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) for record in records)
-    path.write_text((content + "\n") if content else "", encoding="utf-8")
-
-
-def append_jsonl_records(path: Path, records: list[dict[str, object]], *, sort_keys: bool = True) -> None:
-    """并发安全地 append 一批 JSONL 记录(空批不操作)。
-
-    并发加固(C2/C3,修 H5 审计裸写/H8 非原子):整批先拼成一个 blob、再在 per-path 线程锁 +
-    fcntl 排他锁内一次写入——多进程/多线程同时 append 同一审计/记录文件时不再撕行/交错。
-    """
-    if not records:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    blob = "".join(
-        json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n" for record in records
-    )
-    with locked_json_path(path):
-        with path.open("ab") as handle:
-            handle.write(_encode_text(blob))
-
-
-def append_jsonl_capped(path: Path, record: dict[str, object], *, max_records: int, segmented: bool = False) -> None:
-    """保留最近 N 条。只有使用对象读口的台账可显式启用分段。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _locked_json_path(path):
-        _append_jsonl_capped_unlocked(path, record, max_records=max_records, private=False, segmented=segmented)
 
 
 def _atomic_write_text_unlocked(path: Path, content: str) -> None:
@@ -610,8 +572,7 @@ def write_private_json_file_atomic_no_newline_unlocked(
         _unlink_tmp_file(tmp)
 
 
-# LLM: 与 write_json_object 同格式（indent=2、可选 sort_keys、尾换行、父目录自动创建），权限走私有：
-#   子代理工单模板等宿主状态文件原本走 write_json_object，改用这里后行为不变、权限收紧。
+# LLM: JSON 对象格式（indent=2、可选 sort_keys、尾换行、父目录自动创建），权限走私有：
 # 函数用途: 以仅本人可读写的权限写一个 JSON 对象文件（父目录自动创建，带尾换行）。
 def write_private_json_object(path: Path, payload: dict[str, object], *, sort_keys: bool = True) -> None:
     write_private_text_file_atomic(
@@ -620,7 +581,7 @@ def write_private_json_object(path: Path, payload: dict[str, object], *, sort_ke
     )
 
 
-# LLM: JSONL 整文件替换与 write_jsonl_records 同格式（每行一条、ensure_ascii=False、可选 sort_keys、尾换行）。
+# LLM: JSONL 整文件替换（每行一条、ensure_ascii=False、可选 sort_keys、尾换行）。
 # 函数用途: 以仅本人可读写的权限原子替换一个 JSONL 文件（自取锁）。
 def write_private_jsonl_records(path: Path, records: list[dict[str, object]], *, sort_keys: bool = True) -> None:
     content = "\n".join(json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) for record in records)
@@ -745,7 +706,7 @@ def append_private_jsonl_capped(
         options["deadline_s"] = deadline
     with _locked_json_path(path, **options):
         check_io_deadline(deadline)
-        _append_jsonl_capped_unlocked(path, record, max_records=max_records, private=True,
+        _append_jsonl_capped_unlocked(path, record, max_records=max_records,
                                       segmented=segmented, admit=admit, write_commit=write_commit)
 
 
@@ -885,33 +846,31 @@ def _inspect_legacy_capped_active(path: Path, info):
 
 
 def _append_jsonl_capped_unlocked(
-    path: Path, record, *, max_records: int, private: bool, segmented: bool,
+    path: Path, record, *, max_records: int, segmented: bool,
     admit=None, write_commit=None,
 ) -> None:
     marker = _capped_sidecar(path, "state")
     if not segmented or max_records <= 0:
         if admit is not None or write_commit is not None:
             raise ValueError("admitted capped JSONL requires a positive segmented retention limit")
-        write = write_private_text_file_atomic_unlocked if private else _atomic_write_text_unlocked
         records = read_jsonl_objects_report(path).records + [record]
         records = records[-max_records:] if max_records > 0 else records
-        write(path, "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records))
+        write_private_text_file_atomic_unlocked(path, "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records))
         if marker.exists():
             _unlink_tmp_file(marker)
             _unlink_tmp_file(_capped_sidecar(path, "previous"))
         return
-    _append_segmented_capped_unlocked(path, record, max_records=max_records, private=private,
+    _append_segmented_capped_unlocked(path, record, max_records=max_records,
                                       admit=admit, write_commit=write_commit)
 
 
-def _stage_capped_file(path: Path, data: bytes, *, private: bool) -> None:
+def _stage_capped_file(path: Path, data: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags, 0o600 if private else 0o666), "wb") as handle:
-        if private:
-            if hasattr(os, "fchmod"):
-                os.fchmod(handle.fileno(), 0o600)
-            elif _CHMOD_CAN_NOFOLLOW:
-                os.chmod(path, 0o600, follow_symlinks=False)
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as handle:
+        if hasattr(os, "fchmod"):
+            os.fchmod(handle.fileno(), 0o600)
+        elif _CHMOD_CAN_NOFOLLOW:
+            os.chmod(path, 0o600, follow_symlinks=False)
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
@@ -933,11 +892,11 @@ _CAPPED_STATE_BYTES = len(_encode_capped_state(_CappedState(0, (0, 0), (0, 0), 0
 
 def _publish_capped_state(marker: Path, state: _CappedState, *, replace_once: bool = False) -> None:
     stage = _capped_sidecar(marker, "next")
-    _stage_capped_file(stage, _encode_capped_state(state), private=True)
+    _stage_capped_file(stage, _encode_capped_state(state))
     _replace_capped_file(stage, marker, keep_mode=False, replace_once=replace_once)
 
 
-def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, private: bool, admit, write_commit):
+def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, admit, write_commit):
     previous = _capped_sidecar(path, "previous")
     pending = _capped_sidecar(path, "next")
     link = _capped_sidecar(path, "link")  # 清理旧版轮转可能遗留的 staging 链接。
@@ -966,7 +925,7 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, p
             project(target, None)
 
     def stage(payload):
-        operations.append(lambda: _stage_capped_file(pending, payload, private=private))
+        operations.append(lambda: _stage_capped_file(pending, payload))
         project(pending, len(payload))
 
     def publish_state(make_state):
@@ -985,7 +944,7 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, p
 
     def publish_active():
         operations.append(lambda: _replace_capped_file(
-            pending, path, keep_mode=not private, replace_once=replace_once,
+            pending, path, keep_mode=False, replace_once=replace_once,
         ))
         size = physical[pending]
         physical[pending] = None
@@ -1011,7 +970,7 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, p
         linked = (active_id == prior_id) + (active_id == _capped_identity(infos[link]))
         if info.st_nlink != 1 + linked:
             raise OSError(errno.EINVAL, "capped JSONL active file has an unexpected hard link")
-        if private and hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) != 0o600:
+        if hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) != 0o600:
             def tighten():
                 with _open_capped_file(path, info) as handle:
                     os.fchmod(handle.fileno(), 0o600)
@@ -1666,7 +1625,7 @@ def workspace_pin_commit(owner: Path, expected: bytes | None):
 
 __all__ = [
     "JsonObjectReadReport", "JsonlObjectsReadReport", "PrivateDirectoryChainResult",
-    "append_jsonl_capped", "append_jsonl_records", "append_private_jsonl_capped",
+    "append_private_jsonl_capped",
     "append_private_jsonl_records", "append_private_jsonl_records_unlocked",
     "append_private_text", "append_private_text_unlocked", "check_io_deadline",
     "formal_pin_publication", "workspace_pin_commit", "workspace_pin_owner",
@@ -1675,8 +1634,8 @@ __all__ = [
     "read_json_object", "read_json_object_report", "read_jsonl_objects",
     "read_jsonl_objects_report", "read_jsonl_text_lines", "read_text_lines_cached",
     "runtime_error_report", "serialize_private_json_no_newline", "write_json_file",
-    "write_json_file_atomic", "write_json_file_atomic_unlocked", "write_json_object",
-    "write_jsonl_records", "write_private_json_file_atomic",
+    "write_json_file_atomic", "write_json_file_atomic_unlocked",
+    "write_private_json_file_atomic",
     "write_private_json_file_atomic_no_newline", "write_private_json_file_atomic_no_newline_unlocked",
     "write_private_json_file_atomic_unlocked", "write_private_json_object",
     "write_private_jsonl_records", "write_private_text_file_atomic",

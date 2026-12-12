@@ -1,7 +1,7 @@
 """审计 #16(part E,medium/稳定)真测:append-only 台账有界化(background_jobs 登记)。
 
 shell._record_background_job 原裸 open('a') 纯 append,后台任务越登记越多永不回收 → 长跑
-workspace 该 registry.jsonl 无界涨。改走 append_jsonl_capped:读-改-写持同一把锁,追加后只留
+workspace 该 registry.jsonl 无界涨。改走 append_private_jsonl_capped:读-改-写持同一把锁,追加后只留
 最近 N 条。真写远超上限条数 + 并发写 + 损坏行,断言封顶/留最近/丢最旧/不撕行/容错。
 """
 
@@ -10,13 +10,13 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from agent_py_agent.agent.common.json_io import append_jsonl_capped, read_jsonl_objects
+from agent_py_agent.agent.common.json_io import append_private_jsonl_capped, read_jsonl_objects
 
 
 def test_capped_append_keeps_last_n(tmp_path: Path) -> None:
     p = tmp_path / "registry.jsonl"
     for i in range(1500):
-        append_jsonl_capped(p, {"pid": i}, max_records=1000)
+        append_private_jsonl_capped(p, {"pid": i}, max_records=1000)
     recs = read_jsonl_objects(p)
     assert len(recs) == 1000  # 封顶,不随登记次数无界增长
     assert recs[0]["pid"] == 500  # 最旧 500 条被丢
@@ -25,14 +25,14 @@ def test_capped_append_keeps_last_n(tmp_path: Path) -> None:
 
 def test_capped_append_missing_file_and_dirs(tmp_path: Path) -> None:
     p = tmp_path / "sub" / "deep" / "r.jsonl"  # 父目录都不存在
-    append_jsonl_capped(p, {"a": 1}, max_records=10)
+    append_private_jsonl_capped(p, {"a": 1}, max_records=10)
     assert read_jsonl_objects(p) == [{"a": 1}]  # 自建目录,首条落盘
 
 
 def test_capped_append_skips_corrupt_lines(tmp_path: Path) -> None:
     p = tmp_path / "r.jsonl"
     p.write_text('{"pid": 1}\n!!not json!!\n{"pid": 2}\n', encoding="utf-8")  # 含损坏行的旧台账
-    append_jsonl_capped(p, {"pid": 3}, max_records=10)
+    append_private_jsonl_capped(p, {"pid": 3}, max_records=10)
     pids = [r["pid"] for r in read_jsonl_objects(p)]
     assert pids == [1, 2, 3]  # 损坏行被跳过,有效记录保留 + 新增
 
@@ -42,7 +42,7 @@ def test_capped_append_concurrent_no_torn_lines(tmp_path: Path) -> None:
 
     def writer(base: int) -> None:
         for i in range(100):
-            append_jsonl_capped(p, {"w": base, "i": i}, max_records=5000)
+            append_private_jsonl_capped(p, {"w": base, "i": i}, max_records=5000)
 
     threads = [threading.Thread(target=writer, args=(b,)) for b in range(8)]
     for t in threads:
@@ -228,8 +228,8 @@ def test_segmented_rotation_reserves_exact_physical_peak_and_settles_all_paths(t
     usage = []
     stage = json_io._stage_capped_file
 
-    def trace_stage(target, data, *, private):
-        stage(target, data, private=private)
+    def trace_stage(target, data):
+        stage(target, data)
         usage.append(owner_logical_usage_bytes(tmp_path, exact=True))
 
     monkeypatch.setattr(json_io, "_stage_capped_file", trace_stage)

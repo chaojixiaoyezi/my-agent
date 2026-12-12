@@ -20,29 +20,6 @@ OPAQUE_ID_MAX_LENGTH_CHARS = 128
 # 点段（. / ..）、控制字符、空白与所有路径分隔特征。
 _OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
-# 7 种规范 ID 类型。task_run_id / agent_run_id / delegation_id 由 R1 权威
-# 实体使用；run_id/task_id/attempt_id/session_id 已接线。
-ID_KINDS = (
-    "run_id",
-    "task_id",
-    "task_run_id",
-    "agent_run_id",
-    "attempt_id",
-    "session_id",
-    "delegation_id",
-)
-
-_FRAMEWORK_PREFIXES = ("subagent", "attempt", "session", "thread", "dispatch", "task", "run", "agent")
-
-# 框架生成器产出形如 `subagent-1780127110-469bfd0e`；模型侧可能传 `{run_id}`
-# 占位符或从提示词抄来的自由文本。校验器只认框架形态，避免把任意用户输入
-# 当 ID 拼进路径。
-_KNOWN_SHAPES = re.compile(
-    r"^(?:subagent|attempt|session|thread|dispatch|task|run|agent|session)-"
-    r"[0-9]{9,11}-[0-9a-f]{8}$"
-)
-
-
 class OpaqueIdError(ValueError):
     """ID 不合法：超长、含路径特征或非法字符。拒绝式校验的统一错误。"""
 
@@ -96,7 +73,6 @@ def validate_path_segment(value: Any, *, kind: str) -> str:
 
 
 __all__ = [
-    "ID_KINDS",
     "OPAQUE_ID_MAX_LENGTH_CHARS",
     "OpaqueIdError",
     "is_opaque_id",

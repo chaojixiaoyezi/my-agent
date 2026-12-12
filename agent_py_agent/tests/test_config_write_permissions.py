@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import stat
 
-from agent_py_agent.agent.common.json_io import append_jsonl_capped, write_json_file_atomic
+from agent_py_agent.agent.common.json_io import append_private_jsonl_capped, write_json_file_atomic
 from agent_py_agent.agent.settings import parameter_changes as changes
 from agent_py_agent.agent.settings.config_io import set_simple_yaml_raw, set_simple_yaml_value
 from agent_py_agent.agent.settings.parameter_changes import ChangeOrigin
@@ -33,7 +33,7 @@ def test_parameter_center_writes_keep_the_user_config_and_ledger_private(tmp_pat
     assert first["ok"] and _mode(config) == 0o600
     ledger = changes.ledger_path(config)
     assert _mode(ledger) == 0o600
-    # 第二次写会整文件重写账本（append_jsonl_capped 的原子替换），权限不能丢
+    # 第二次写会整文件重写账本（append_private_jsonl_capped 的原子替换），权限不能丢
     assert changes.set_parameter("max_tokens", "16384", paths=paths, origin=_ORIGIN)["ok"]
     assert (_mode(config), _mode(ledger)) == (0o600, 0o600)
     reset = changes.reset_parameter("max_tokens", paths=paths, origin=_ORIGIN)
@@ -91,6 +91,6 @@ def test_atomic_json_and_jsonl_rewrites_keep_the_target_mode(tmp_path):
     ledger = tmp_path / "changes.jsonl"
     _private_file(ledger, "")
     for index in range(3):
-        append_jsonl_capped(ledger, {"index": index}, max_records=2)
+        append_private_jsonl_capped(ledger, {"index": index}, max_records=2)
     assert _mode(ledger) == 0o600
     assert ledger.read_text(encoding="utf-8").count("\n") == 2

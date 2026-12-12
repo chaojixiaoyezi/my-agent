@@ -3,7 +3,7 @@
 import json
 import threading
 
-from agent.common.json_io import append_jsonl_records
+from agent.common.json_io import append_private_jsonl_records
 
 
 def test_append_jsonl_concurrent_no_corruption(tmp_path):
@@ -12,7 +12,7 @@ def test_append_jsonl_concurrent_no_corruption(tmp_path):
 
     def worker(wid):
         for i in range(40):
-            append_jsonl_records(path, [{"w": wid, "i": i, "pad": "x" * 80}])
+            append_private_jsonl_records(path, [{"w": wid, "i": i, "pad": "x" * 80}])
 
     threads = [threading.Thread(target=worker, args=(w,)) for w in range(8)]
     for thread in threads:
@@ -28,7 +28,7 @@ def test_append_jsonl_concurrent_no_corruption(tmp_path):
 
 def test_append_jsonl_batch_written_in_order(tmp_path):
     path = tmp_path / "a.jsonl"
-    append_jsonl_records(path, [{"a": 1}, {"b": 2}, {"c": 3}])
+    append_private_jsonl_records(path, [{"a": 1}, {"b": 2}, {"c": 3}])
     lines = path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 3
     assert json.loads(lines[0]) == {"a": 1}
