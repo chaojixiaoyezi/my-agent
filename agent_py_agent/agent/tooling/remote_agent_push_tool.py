@@ -345,5 +345,13 @@ class RemoteAgentPushTool(BaseTool):
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, InvalidToken) as exc:
             code = exc.error_code if isinstance(exc, RemotePushError) else str(exc) if str(exc) in {
                 "REMOTE_PUSH_SOURCE_THREAD_DENIED", "REMOTE_PUSH_CONTEXT_TOO_LARGE"} else "REMOTE_PUSH_UNAVAILABLE"
+            next_action = {
+                "REMOTE_PUSH_ENDPOINT_INVALID": "已登记的 endpoint_ref 与 endpoint_url 二选一，请核对并只填一项。",
+                "REMOTE_PUSH_ENDPOINT_NOT_CONFIGURED": "未找到可用节点，请核对已授权的节点别名或完整接收地址。",
+                "REMOTE_AGENT_PUSH_NETWORK_DISABLED": "当前范围禁止联网，请停止推送并说明所需网络权限。",
+                "REMOTE_PUSH_SOURCE_THREAD_DENIED": "请核对本人的 source_thread_id，不附带会话时省略。",
+                "REMOTE_PUSH_CONTEXT_TOO_LARGE": "请缩减附带上下文并核对接收状态。",
+                "REMOTE_PUSH_ENDPOINT_DENIED": "节点地址不在允许范围，请核对已授权的节点别名。",
+            }.get(code, "请核对节点配置和接收状态，勿盲目重发。")
             return scrub_push_outcome(ToolHandlerOutcome("remote_agent_push", False, code, error_code=code,
-                effect_outcome="unknown" if sending else "not_started"), secret)
+                next_action=next_action, effect_outcome="unknown" if sending else "not_started"), secret)
