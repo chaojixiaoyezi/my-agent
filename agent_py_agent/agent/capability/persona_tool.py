@@ -47,7 +47,8 @@ _PERSONA_ACTIONS = ["add", "list", "replace", "remove", "batch", "history", "rol
 PERSONA_READ_HINT = '若只读当前助手的显示名称和人设，请用 update_persona(action="list", target="soul")。'
 _PERSONA_DESCRIPTION = (
     PERSONA_READ_HINT
-    + "看返回的设定条目，未写名称就如实说明。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。"
+    + "看 content 中的生效人设（含管理员底稿）。只问显示名就只回名字，不改设置。正文不全或名称冲突时说明无法核实。"
+    "user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。"
     "agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。"
 )
 _PERSONA_USE_CASES = (
