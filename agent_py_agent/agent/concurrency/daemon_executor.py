@@ -196,6 +196,10 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
             _base.LOGGER.warning("Durable executor expansion failed after a worker took the work", exc_info=error)
         return future
 
+    def saturated(self) -> bool:
+        """仅作调度提示。扩容已到顶且没有多余等待工位时，调用方可直接接手短任务。"""
+        return len(self._threads) >= self._max_workers and self._waiting_workers <= self._work_queue.qsize()
+
     # LLM: 只在空闲线程到期判定时读取（持 _shutdown_lock），只读整数，不取别的锁；进程默认在到期时才读，
     #   模块导入时就建好的池也能用上 Gateway 启动后设定的值。
     # 函数用途: 返回本池常驻不退役的核心工位数：声明 resident_core 时为 min(池上限, 进程默认)，否则为 0。

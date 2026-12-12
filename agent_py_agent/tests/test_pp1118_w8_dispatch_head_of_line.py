@@ -115,9 +115,12 @@ def test_redispatch_if_inbox_changed_skips_dir_listing_when_inbox_unchanged(
     os.utime(paths.inbox, (stale, stale))
     monkeypatch.setattr(rw.GatewayInboxScanGate, "_COARSE_MTIME_GUARD_SECONDS", 0.0)
 
+    # 首个原生目录页可能只读到 . 和 ..，尚未到 EOF。先推进一页，再由真实 tick 确认已无补扫义务。
+    rw.reconcile_ready_slice(paths.inbox)
     dispatcher = _stub_dispatcher(paths, [], threading.Event())
     dispatcher._closing_deadline_once = lambda: None
     assert dispatcher.tick() == 0
+    assert not dispatcher._scan_gate._scan_required
 
     iter_calls: list[object] = []
     real_iter = rw._ready_dispatch_page

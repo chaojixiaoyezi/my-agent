@@ -380,3 +380,206 @@ def test_sequencer_retry_is_busy_without_wait_reason(tmp_path, monkeypatch, owne
     finally:
         d.shutdown()
     assert worker.admission.snapshot()["total"] == 0
+
+
+def _until(predicate):
+    deadline = time.monotonic() + 3
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.002)
+    assert predicate()
+
+
+def _occupy_pool(pool, release):
+    entered = []
+
+    def slice_body():
+        entered.append(True)
+        deadline = time.monotonic() + 8
+        while not release and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    for _ in range(pool._max_workers):
+        pool.submit(slice_body)
+    _until(lambda: len(entered) == pool._max_workers)
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+@pytest.mark.parametrize("counted", [False, True])
+def test_r2_saturated_pool_keeps_dispatching(tmp_path, monkeypatch, owner, counted):
+    from agent_py_agent.agent.gateway_parts.loop_health import (
+        evaluate_dispatcher_stall,
+        loop_health,
+    )
+
+    d = _dispatcher(tmp_path, monkeypatch)
+    claims = d._scan_gate.claims
+    claims._window = 1
+    requeued = _ask(d.paths, owner, "requeued", "original")
+    requeued.payload["requeued_at"] = time.time()
+    pages = [[requeued]]
+    _serve_pages(monkeypatch, pages)
+    attempts, waits, release = [], [], []
+
+    def claim(paths, path, **kwargs):
+        attempts.append(path.stem)
+        return None
+
+    monkeypatch.setattr(worker, "claim_request", claim)
+    monkeypatch.setattr(worker, "_record_admission_wait", lambda r, *, reason: waits.append((r.path.stem, reason)))
+    loop_health.reset()
+    loop_health.mark_started()
+    try:
+        _occupy_pool(d._executor, release)
+        if counted:
+            claims._running_bodies = lambda: claims._capacity
+        else:
+            # 模拟取样后最后一个空闲工位被正文抢走。
+            monkeypatch.setattr(d._executor, "saturated", lambda: False, raising=False)
+        _drive(d, lambda: bool(attempts or claims._pending))
+        if not counted:
+            assert claims._pending["requeued"].started == 0
+        claims._running_bodies = lambda: claims._capacity
+        _next_page(d, pages, [_ask(d.paths, _LOCAL, "local", "two"), _ask(d.paths, _feishu(3), "remote", "three")])
+        time.sleep(0.25)
+        for _ in range(12):
+            gateway_loops._guarded_dispatch_tick(d)
+            time.sleep(0.005)
+        verdict = evaluate_dispatcher_stall(loop_health.snapshot(), stall_timeout_s=0.2, pending_count=3)
+        assert (attempts, sorted(waits), verdict["dispatcher_stall_reason"]) == (
+            ["requeued"], [("local", "executor_capacity"), ("remote", "executor_capacity")], "")
+        assert not claims._pending and not claims._reserved and not claims._conversations
+    finally:
+        release.append(True)
+        d.shutdown()
+        loop_health.reset()
+    assert attempts == ["requeued"] and worker.admission.snapshot()["total"] == 0
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_r2_publish_during_empty_read_rewakes_dispatcher(tmp_path, monkeypatch, owner):
+    d = _dispatcher(tmp_path, monkeypatch)
+    gate = d._scan_gate
+    entered, release, wakes, attempts = [], [], [], []
+    gate.claims.wake = lambda: wakes.append(True)
+
+    def read(*args, **kwargs):
+        entered.append(True)
+        if len(entered) == 1:
+            _until(lambda: release)
+            return [], False, ()
+        return ([_ask(d.paths, owner, "late", "room")] if len(entered) == 2 else []), False, ()
+
+    monkeypatch.setattr(worker, "_ready_dispatch_page", read)
+    monkeypatch.setattr(worker, "claim_request", lambda paths, path, **kw: attempts.append(path.stem))
+    try:
+        d.tick()
+        _until(lambda: entered)
+        gate.mark_ready_index_changed()
+        d.tick()
+        assert len(entered) == 1 and not wakes
+        release.append(True)
+        _until(lambda: wakes)
+        assert gate._ready_index_changed.is_set()
+        _drive(d, lambda: attempts)
+        assert attempts == ["late"]
+    finally:
+        release.append(True)
+        d.shutdown()
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_r2_busy_ready_pool_does_not_own_the_page(tmp_path, monkeypatch, owner):
+    d = _dispatcher(tmp_path, monkeypatch)
+    release, attempts = [], []
+    pages = [[_ask(d.paths, owner, "new", "room")]]
+    _serve_pages(monkeypatch, pages)
+    monkeypatch.setattr(worker, "claim_request", lambda paths, path, **kw: attempts.append(path.stem))
+    try:
+        _occupy_pool(d._ready_executor, release)
+        if owner == _REMOTE:
+            monkeypatch.setattr(d._ready_executor, "saturated", lambda: False, raising=False)
+        d.tick()
+        assert not d._scan_gate.claims.page_read_started
+        time.sleep(0.25)
+        _drive(d, lambda: attempts)
+        assert attempts == ["new"]
+    finally:
+        release.append(True)
+        d.shutdown()
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_r2_more_stale_moves_than_body_slots(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.gateway_parts import request_ready_index as index
+    from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+
+    d = _dispatcher(tmp_path, monkeypatch)
+    claims = d._scan_gate.claims
+    count = claims._capacity + 2 * index._READY_WRITE_BATCH_ENTRIES
+    rows = [_ask(d.paths, _feishu(i), f"early{i:03}", f"room{i}") for i in range(count)]
+    for row in rows:
+        write_gateway_request(d.paths, row.payload)
+    for _ in range(count):
+        if not index.reconcile_ready_slice(d.paths.inbox):
+            break
+    moved = []
+
+    def move(paths, path, **kwargs):
+        path.replace(paths.processing / path.name)
+        moved.append(path.name)
+        return SimpleNamespace(request_id=path.stem, contended=True)
+
+    def submit(claim, user, conversation):
+        worker.admission.release(user, conversation_key=conversation)
+
+    try:
+        with monkeypatch.context() as patch:
+            _serve_pages(patch, [rows])
+            patch.setattr(worker, "claim_request", move)
+            patch.setattr(d, "_submit", submit)
+            _drive(d, lambda: len(moved) == count and not claims._pending)
+        assert len(set(moved)) == count
+        write_gateway_request(d.paths, _ask(d.paths, owner, "late", "other").payload)
+        gate = worker.GatewayInboxScanGate()
+        gate.ready_reconcile_in_background = True
+        gate.moved_names = frozenset(claims._moved)
+        for _ in range(8):
+            requests, _, _ = worker._ready_dispatch_page(d.paths, gate, include_pins=True)
+            if any(row.path.stem == "late" for row in requests):
+                break
+        assert [row.path.stem for row in requests] == ["late"]
+    finally:
+        d.shutdown()
+
+
+def test_r2_new_read_after_idle_gap_has_its_own_deadline(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.loop_health import (
+        evaluate_dispatcher_stall,
+        loop_health,
+    )
+
+    d = _dispatcher(tmp_path, monkeypatch)
+    release = []
+    loop_health.reset()
+    loop_health.mark_started()
+    try:
+        _occupy_pool(d._ready_executor, release)
+        monkeypatch.setattr(d._ready_executor, "saturated", lambda: False)
+        loop_health.note_dispatch_scan()
+        last_scan = loop_health.snapshot()["last_dispatch_scan_monotonic"]
+        time.sleep(0.25)
+        gateway_loops._guarded_dispatch_tick(d)
+        snapshot = loop_health.snapshot()
+        assert snapshot["last_dispatch_scan_monotonic"] == last_scan
+        assert not snapshot["dispatch_page_read_started_monotonic"]
+        verdict = evaluate_dispatcher_stall(snapshot, stall_timeout_s=0.2, pending_count=1)
+        assert not verdict["dispatcher_stalled"], verdict["dispatcher_stall_reason"]
+        assert "dispatch_page_submitted_monotonic" not in verdict
+        time.sleep(0.25)
+        # 不再推进时，提交本身不能持续续期。
+        assert evaluate_dispatcher_stall(snapshot, stall_timeout_s=0.2, pending_count=1)[
+            "dispatcher_stall_reason"] == "pending_starved"
+    finally:
+        release.append(True)
+        d.shutdown()
+        loop_health.reset()

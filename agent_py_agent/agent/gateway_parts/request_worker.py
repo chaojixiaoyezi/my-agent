@@ -160,6 +160,7 @@ from .request_owner_binding import (
     admin_channel_identity_for_request as admin_channel_identity_for_request,
 )
 from .request_ready_index import (
+    READY_HINT_LIMIT,
     PendingReadyRecheck,
     ReadyConversationPin,
     ReadySelection,
@@ -320,14 +321,37 @@ class _DispatchPage:
 
 
 @dataclass(slots=True)
-class _ClaimWork:
+class _DispatchWork:
+    operation: Callable
+    submitted: float = field(default=0.0, init=False)
+    started: float = field(default=0.0, init=False)
+    future: Future | None = field(default=None, init=False)
+
+    def run(self):
+        self.started = time.monotonic()
+        return self.operation()
+
+    def ready(self, cutoff: float) -> bool:
+        future = self.future
+        if future is None or future.done():
+            return True
+        # 工位空闲数只是提示。提交后被别的执行片抢先时，仅撤回仍在排队的任务，再由派发线程接手。
+        if not self.started and self.submitted <= cutoff and future.cancel():
+            self.future = None
+            return True
+        return False
+
+    def result(self):
+        return self.run() if self.future is None else self.future.result()
+
+
+@dataclass(slots=True, kw_only=True)
+class _ClaimWork(_DispatchWork):
     page: _DispatchPage
     rank: int
     owner: tuple[str, str, str]
     conversation: str
     occupies_slot: bool
-    future: Future | None = None
-    started: float = 0.0
 
 
 class GatewayClaimContinuations:
@@ -339,7 +363,7 @@ class GatewayClaimContinuations:
 
     def __init__(self, executor, capacity: int, future_gate, running_bodies: Callable[[], int],
                  fairness: GatewayLaneFairness, *, ready_executor, exec_stall_watch=None,
-                 window: int | None = None):
+                 poll_seconds: float, window: int | None = None):
         self._ready_executor = ready_executor
         self._executor = executor
         self._capacity = capacity
@@ -349,8 +373,10 @@ class GatewayClaimContinuations:
         self._running_bodies = running_bodies
         self._watch = exec_stall_watch
         self._fairness = fairness
-        self._reading: Future | None = None
-        self._reading_since = 0.0
+        self._poll_seconds = poll_seconds
+        self._reading: _DispatchWork | None = None
+        self._busy = False
+        self._initial_window = self._window
         self._hold_page = False
         self._page = _DispatchPage(deque())
         self._pending: dict[str, _ClaimWork] = {}
@@ -368,13 +394,17 @@ class GatewayClaimContinuations:
     @property
     def page_read_started(self) -> float:
         """未收取读页任务的单调起点，0 表示没有在途读页。"""
-        return self._reading_since
+        return self._reading.started if self._reading is not None else 0.0
 
-    def _run_claim(self, *args) -> str:
+    @property
+    def page_submitted(self) -> float:
+        return self._reading.submitted if self._reading is not None else 0.0
+
+    def _run_claim(self, item) -> str:
         gateway_worker_busy(1)
         try:
             with self._watch.worker() if self._watch is not None else nullcontext():
-                return self._attempt(*args)
+                return item.run()
         finally:
             gateway_worker_busy(-1)
 
@@ -384,58 +414,69 @@ class GatewayClaimContinuations:
         if wake is not None:
             wake()
 
-    def _page_done(self, done) -> None:
-        # 空页不唤醒：由下一次常规唤醒或轮询收取，空闲间隔不多跑一拍。
-        if done.cancelled() or done.exception() is not None or done.result():
+    def _page_done(self, scan_gate, done) -> None:
+        # 发布唤醒可能已被读页期间的一拍消耗。只有没有新发布的空页才等常规轮询。
+        if (done.cancelled() or done.exception() is not None or done.result()
+                or (not self._hold_page and scan_gate._ready_index_changed.is_set())):
             self._wake()
 
     def blockers_locked(self) -> tuple[str, ...]:
         return tuple(key for key, item in self._pending.items()
-                     if item.future is None or not item.future.done())
+                     if (future := item.future) is None or not future.done() or future.cancelled())
 
-    def _collect(self, *, draining=False) -> int:
-        claimed = clean = 0
-        busy = False
-        oldest = 0.0
-        for key, item in tuple(self._pending.items()):
-            future = item.future
-            if future is None or not future.done():
-                if future is not None and (not oldest or item.started < oldest):
-                    oldest = item.started
-                continue
+    def _finish(self, key, item, *, draining=False) -> int:
+        try:
+            result = item.result()
+        except Exception as error:
+            side_effect_logging._report_gateway_side_effect_error("dispatch_claim", key, error)
+            if not draining and self._failure is None:
+                self._failure = error
+            return 0
+        finally:
             with self._gate:
                 del self._pending[key]
             item.page.outstanding -= 1
             self._reserved -= int(item.occupies_slot)
             if item.conversation:
                 self._conversations.remove(item.conversation)
-            try:
-                result = future.result()
-            except Exception as error:
-                # 逐条记账：一条认领异常不打断其余完成项的收取和本拍新认领；首个异常留给本拍记失败。
-                side_effect_logging._report_gateway_side_effect_error("dispatch_claim", key, error)
-                if not draining and self._failure is None:
-                    self._failure = error
-                continue
-            if result in ("claimed", "contended"):
-                self._fairness.served(item.rank, item.owner)
-                claimed += 1
-                clean += int(result == "claimed")
-            elif result == "blocked":
-                item.page.blocked += 1
-            if result == "contended":
-                self._moved[f"{key}.json"] = None
-                if len(self._moved) > self._capacity:
-                    self._moved.popitem(last=False)
-            busy = busy or (item.occupies_slot and result in ("contended", "busy"))
-            if not item.page.rows and not item.page.outstanding:
-                gateway_admission_blocked_set(item.page.blocked)
+        if result == "blocked":
+            item.page.blocked += 1
+        if not item.page.rows and not item.page.outstanding:
+            gateway_admission_blocked_set(item.page.blocked)
+        if result == "contended":
+            name = f"{key}.json"
+            self._moved[name] = None
+            self._moved.move_to_end(name)
+            if len(self._moved) > max(self._capacity, READY_HINT_LIMIT):
+                self._moved.popitem(last=False)
+        if item.occupies_slot and result in ("contended", "busy"):
+            # 工位结果与内联认领按同一拍初值减半，忙信号优先于本拍的干净认领。
+            self._busy = True
+            self._window = max(1, self._initial_window // 2)
+        if result in ("claimed", "contended"):
+            self._fairness.served(item.rank, item.owner)
+            if not self._busy:
+                self._window = min(self._window_max, self._window + 1)
+            return 1
+        return 0
+
+    def _collect(self, *, draining=False) -> int:
+        claimed = 0
+        oldest = 0.0
+        now = time.monotonic()
+        cutoff = now - self._poll_seconds
+        deadline = now + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS
+        for key, item in tuple(self._pending.items()):
+            if item.ready(cutoff):
+                claimed += self._finish(key, item, draining=draining)
+                if item.future is None and time.monotonic() >= deadline:
+                    cutoff = 0.0
+            elif item.started and (not oldest or item.started < oldest):
+                oldest = item.started
         self.claim_started = oldest
-        # 忙信号每拍只减半一次（不低于 1）；没有忙信号时每条干净认领 +1，不超过起步上限。
-        self._window = max(1, self._window // 2) if busy else min(self._window_max, self._window + clean)
         return claimed
 
-    def _start(self, paths, lane, row, hold_reason: str) -> None:
+    def _start(self, paths, lane, row, hold_reason: str) -> int:
         rank, owner, request, wait = row
         key = request.path.stem
         conversation = request_conversation_key(request.payload)
@@ -445,18 +486,18 @@ class GatewayClaimContinuations:
             request.payload, gateway_conversation_execution_identity(request.payload),
         ):
             hold_reason = "executor_capacity"
-        item = _ClaimWork(self._page, rank, owner, "" if hold_reason else conversation, not hold_reason,
-                          started=time.monotonic())
-        # 注册早于工位启动。提交失败时工位未取得任何准入或 actor 名额。
+        item = _ClaimWork(partial(self._attempt, paths, request, lane, wait, hold_reason),
+                          page=self._page, rank=rank, owner=owner, conversation="" if hold_reason else conversation,
+                          occupies_slot=not hold_reason)
         with self._gate:
             self._pending[key] = item
         try:
-            args = paths, request, lane, wait, hold_reason
-            # 执行池满时仍须能写等待回执，复用就绪池；它从不认领或运行用户任务。
-            if hold_reason:
-                future = self._ready_executor.submit(self._attempt, *args)
-            else:
-                future = self._executor.submit(self._run_claim, *args)
+            # 物理工位可能已被续片占满。短认领和等待写入均可由派发线程接手，正文仍只在执行池运行。
+            pool = self._ready_executor if hold_reason else self._executor
+            future = None
+            if not pool.saturated():
+                item.submitted = time.monotonic()
+                future = pool.submit(item.run) if hold_reason else pool.submit(self._run_claim, item)
         except BaseException:
             with self._gate:
                 del self._pending[key]
@@ -468,6 +509,9 @@ class GatewayClaimContinuations:
         if item.conversation:
             self._conversations.add(item.conversation)
 
+        if future is None:
+            return self._finish(key, item)
+
         # 阻塞回执不能自触发下一次无进展的读页；按常规轮询重试。
         full = bool(self._page.rows) and (len(self._pending) >= self._capacity or self._reserved >= self._window)
 
@@ -476,6 +520,7 @@ class GatewayClaimContinuations:
                 self._wake()
 
         future.add_done_callback(completed)
+        return 0
 
     def _attempt(self, paths, request, lane, wait, hold_reason) -> str:
         if self._closing:
@@ -487,6 +532,7 @@ class GatewayClaimContinuations:
     def advance(self, paths, lane, scan_gate, hold_reason) -> int:
         self.scanned = False
         self._failure = None
+        self._busy, self._initial_window = False, self._window
         claimed = self._advance(paths, lane, scan_gate, hold_reason)
         failure, self._failure = self._failure, None
         if failure is not None:
@@ -503,10 +549,10 @@ class GatewayClaimContinuations:
         if self._hold_page and not hold_reason and self._reading is None:
             self._page.rows.clear()
         if not self._page.rows and self._reading is not None:
-            if not self._reading.done():
+            if not self._reading.ready(time.monotonic() - self._poll_seconds):
                 return claimed
-            future, self._reading, self._reading_since = self._reading, None, 0.0
-            self._page = _DispatchPage(future.result())
+            reading, self._reading = self._reading, None
+            self._page = _DispatchPage(reading.result())
             self.scanned = True
             if self._hold_page and not hold_reason:
                 self._page.rows.clear()
@@ -522,17 +568,22 @@ class GatewayClaimContinuations:
                 return claimed
             self._hold_page = bool(hold_reason)
             scan_gate.moved_names = frozenset(self._moved)
-            self._reading = self._ready_executor.submit(
-                _dispatch_page, paths, lane[0], scan_gate, hold_reason, checked=True,
-            )
-            self._reading_since = time.monotonic()
-            self._reading.add_done_callback(self._page_done)
-            return claimed
+            reading = _DispatchWork(partial(_dispatch_page, paths, lane[0], scan_gate, hold_reason, checked=True))
+            if not self._ready_executor.saturated():
+                reading.submitted = time.monotonic()
+                reading.future = self._ready_executor.submit(reading.run)
+                self._reading = reading
+                reading.future.add_done_callback(partial(self._page_done, scan_gate))
+                return claimed
+            self._page = _DispatchPage(reading.run())
+            self.scanned = True
+            if not self._page.rows:
+                return claimed
         while self._page.rows and len(self._pending) < self._capacity and self._reserved < self._window:
             row = self._page.rows.popleft()
             request = row[2]
             if not request.busy and request.path.stem not in self._pending:
-                self._start(paths, lane, row, hold_reason)
+                claimed += self._start(paths, lane, row, hold_reason)
             if time.monotonic() >= deadline:
                 if self._page.rows:
                     self._wake()
@@ -548,10 +599,10 @@ class GatewayClaimContinuations:
         # 全批共用一个停机预算；超时不撤销认领、不释放未决名额，也不重复派工。
         while True:
             self._collect(draining=True)
-            if self._reading is not None and self._reading.done():
-                future, self._reading, self._reading_since = self._reading, None, 0.0
+            if self._reading is not None and self._reading.future.done():
+                reading, self._reading = self._reading, None
                 try:
-                    future.result()
+                    reading.result()
                 except Exception as error:
                     side_effect_logging._report_gateway_side_effect_error("dispatch_page", "", error)
             if not self._pending and self._reading is None:
@@ -1079,7 +1130,7 @@ def dispatch_pending_requests(
     scan_gate: GatewayInboxScanGate | None = None,
     hold_reason: str = "",
 ) -> int:
-    """驻留派发只收取完成的回执；独立同步调用者仍在本线程完成整页。"""
+    """驻留派发按窗口异步认领，工位饱和时接手短操作；独立同步调用者在本线程完成整页。"""
     lane = limits, submit
     if scan_gate is not None and scan_gate.claims is not None:
         return scan_gate.claims.advance(paths, lane, scan_gate, hold_reason)

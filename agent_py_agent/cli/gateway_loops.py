@@ -316,6 +316,7 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
     hub = hub_for_paths(paths)
     scan_gate = getattr(dispatcher, "_scan_gate", None)
     ready = None
+    claims = getattr(scan_gate, "claims", None)
     with ExitStack() as subscriptions:
         signal = hub.signal(("dispatch",)) if hub is not None else None
         if signal is not None:
@@ -327,7 +328,6 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
             else:
                 wake = signal.wake
 
-            claims = getattr(scan_gate, "claims", None)
             if claims is not None:
                 claims.wake = wake
 
@@ -351,7 +351,9 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
                 continue
             if signal is not None:
                 interval = hub.fallback_poll_seconds or wait_seconds
-                if getattr(scan_gate, "claims", None) is not None and scan_gate._scan_required:
+                if claims is not None and (
+                    scan_gate._scan_required or (claims.page_submitted and not claims.page_read_started)
+                ):
                     interval = min(interval, wait_seconds)
                 if dispatcher.backoff.consecutive_failures:
                     # T5A-30：出错时仍按退避等待，兜底间隔只作下限；否则持续故障（如磁盘满）每个兜底间隔就重试一次。
@@ -381,7 +383,7 @@ def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
         return
     if claims.scanned:
         loop_health.note_dispatch_scan()
-    loop_health.note_dispatch_pipeline(claims.page_read_started, claims.claim_started)
+    loop_health.note_dispatch_pipeline(claims.page_submitted, claims.page_read_started, claims.claim_started)
 
 
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
@@ -1507,7 +1509,7 @@ class _RequestDispatcher:
         self._scan_gate.claims = GatewayClaimContinuations(
             self._executor, running, self._future_gate, self._continuations.running_bodies,
             self._scan_gate._fairness, ready_executor=self._ready_executor, exec_stall_watch=watch,
-            window=ready_running,
+            window=ready_running, poll_seconds=GATEWAY_REQUEST_POLL_INTERVAL_SECONDS,
         )
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
         self._startup_processing_recovery = getattr(context, "startup_recovery", None)

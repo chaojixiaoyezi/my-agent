@@ -38,7 +38,9 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
     finished = float(snapshot.get(finished_key, 0) or 0)
     # 驻留派发管线的在途起点只供判定，不进 /status 与心跳（形状不变）。
     public = {key: value for key, value in snapshot.items()
-              if key not in ("dispatch_page_read_started_monotonic", "dispatch_claim_started_monotonic")}
+              if key not in ("dispatch_page_submitted_monotonic", "dispatch_page_read_started_monotonic",
+                             "dispatch_claim_started_monotonic")}
+    submitted = float(snapshot.get("dispatch_page_submitted_monotonic", 0) or 0) if monotonic else 0.0
     read_started = float(snapshot.get("dispatch_page_read_started_monotonic", 0) or 0) if monotonic else 0.0
     claim_started = float(snapshot.get("dispatch_claim_started_monotonic", 0) or 0) if monotonic else 0.0
     scan_monotonic = float(snapshot.get("last_dispatch_scan_monotonic", 0) or 0) if monotonic else 0.0
@@ -47,7 +49,7 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
     reason, age = "", 0.0
     if (snapshot.get("dispatcher_state") == "running" and (started > 0 or use_scan) and stall_timeout_s > 0
             and all(math.isfinite(value) for value in (now, started, finished, stall_timeout_s,
-                                                        read_started, claim_started))):
+                                                        submitted, read_started, claim_started))):
         if inflight and started > 0 and now - started >= stall_timeout_s:
             reason, age = "tick_wedged", now - started
         elif read_started > 0 and now - read_started >= stall_timeout_s:
@@ -55,7 +57,8 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
         elif claim_started > 0 and now - claim_started >= stall_timeout_s:
             reason, age = "claim_wedged", now - claim_started
         elif pending_count > 0:
-            baseline = scan_monotonic if use_scan else max(started, finished)
+            # 空闲后首个读页不能继承此前的空闲时长。只认当前页固定的提交时刻，后续空转不续期。
+            baseline = max(scan_monotonic, submitted) if use_scan else submitted or max(started, finished)
             if now - baseline >= stall_timeout_s:
                 reason, age = "pending_starved", now - baseline
     return {**public, "dispatcher_state": "stalled" if reason else snapshot.get("dispatcher_state"),
@@ -181,6 +184,7 @@ class GatewayLoopHealth:
         self._tick_started_monotonic = 0.0
         self._tick_finished_monotonic = 0.0
         self._last_dispatch_scan_monotonic = 0.0
+        self._dispatch_page_submitted = 0.0
         self._dispatch_page_read_started = 0.0
         self._dispatch_claim_started = 0.0
         self._tick_inflight = False
@@ -271,9 +275,9 @@ class GatewayLoopHealth:
         with self._lock:
             self._last_dispatch_scan_monotonic = time.monotonic()
 
-    # 函数用途: 记录驻留派发管线的在途起点（单调钟，0 表示无）：未收取的读页与最老的未完成认领。
-    def note_dispatch_pipeline(self, page_read_started: float, claim_started: float) -> None:
+    def note_dispatch_pipeline(self, page_submitted: float, page_read_started: float, claim_started: float) -> None:
         with self._lock:
+            self._dispatch_page_submitted = float(page_submitted)
             self._dispatch_page_read_started = float(page_read_started)
             self._dispatch_claim_started = float(claim_started)
 
@@ -364,6 +368,7 @@ class GatewayLoopHealth:
                 "dispatch_tick_started_monotonic": self._tick_started_monotonic,
                 "dispatch_tick_finished_monotonic": self._tick_finished_monotonic,
                 "last_dispatch_scan_monotonic": self._last_dispatch_scan_monotonic,
+                "dispatch_page_submitted_monotonic": self._dispatch_page_submitted,
                 "dispatch_page_read_started_monotonic": self._dispatch_page_read_started,
                 "dispatch_claim_started_monotonic": self._dispatch_claim_started,
                 "dispatch_tick_inflight": self._tick_inflight,

@@ -57,6 +57,8 @@ _log = logging.getLogger(__name__)
 _managed_writer_process = uuid.uuid4().hex
 # 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
+# 重排、认领搬运等尚待后台修复的文件名提示共用八页预算。
+READY_HINT_LIMIT = _PAGE * 8
 # 单次发表的候选条数上限，也限制进程内保留的延期观察。
 _READY_WRITE_BATCH_ENTRIES = 16
 # 读原件不持写锁，留出短 CAS、提交及发表后复核的时间。
@@ -131,7 +133,7 @@ def _record_in_coalesce_scope(inbox: Path, name: str) -> bool:
     if entry is None:
         return False
     pending = entry[1]
-    if isinstance(pending, dict) and len(pending) < _PAGE * 8:
+    if isinstance(pending, dict) and len(pending) < READY_HINT_LIMIT:
         pending[name] = None
     return True
 
@@ -153,7 +155,7 @@ def _enqueue_ready_hints(inbox: Path, hints: dict[str, _ReadyHint], *, wake: boo
             if previous is not None:
                 hint = _ReadyHint(hint.retry_publication or previous.retry_publication,
                                   hint.retry_admission or previous.retry_admission)
-            if previous is not None or len(bucket) < _PAGE * 8:
+            if previous is not None or len(bucket) < READY_HINT_LIMIT:
                 bucket[name] = hint
         if not bucket:
             _COALESCED_NAMES.pop(key, None)
