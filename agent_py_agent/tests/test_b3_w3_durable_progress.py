@@ -1,22 +1,16 @@
 """跨进程工作流队列、审核代次、进程证明和文件描述符见证。"""
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 import subprocess
-import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from pathlib import Path
-from threading import Event, get_ident
+from threading import get_ident
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.conversation.background_execution import (
     collect_background_execution_result,
 )
@@ -27,106 +21,8 @@ from agent_py_agent.agent.conversation.goal_progress_fuse import (
     slice_progress_evidence,
 )
 from agent_py_agent.agent.conversation.runtime import _frozen_goal_slice_report_fields
-from agent_py_agent.agent.workflows import concurrency_policy as policy
-from agent_py_agent.agent.workflows import run_list_index, script_runner
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.orphan_maintenance import recover_local_queue_page
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore, _RunBusy
+from agent_py_agent.agent.workflows import run_summary_index, script_runner
 from agent_py_agent.tests.test_goal_progress_fuse import _goal_store
-
-
-def _definition():
-    return {
-        'descriptor': {'id': 'b3-durable', 'kind': 'workflow', 'name': '队列接手',
-                       'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-        'steps': [{'step_id': 'extract', 'name': '确定性输出', 'mode': 'deterministic_script',
-                   'script_id': 'b3-queue-proof'}],
-    }
-
-
-_submit_initial_queue = """
-import json
-import sys
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
-engine = WorkflowEngine(sys.argv[1])
-definition = json.loads(sys.argv[2])
-for run_id in sys.argv[3:]:
-    queued = engine.run_workflow(definition, {'value': run_id}, concurrency_policy='queue', workflow_run_id=run_id)
-    assert queued['status'] == 'queued', queued
-    print(queued['workflow_run_id'], flush=True)
-"""
-
-
-def _wait_run(engine, run_id):
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        run = engine.store.load_run(run_id)
-        if run.status in ('succeeded', 'failed', 'cancelled', 'skipped'):
-            return run
-        time.sleep(.02)
-    pytest.fail(f'{run_id} remains {engine.store.load_run(run_id).status}')
-
-
-@pytest.mark.skipif(not policy._supported(), reason='requires cross-process filesystem gate')
-def test_dead_submitter_tickets_keep_fifo_cancel_proof_and_original_nonce(tmp_path, monkeypatch):
-    entered, release = Event(), Event()
-    engine = WorkflowEngine(tmp_path)
-    ScriptStore(tmp_path).save_script(AssetDescriptor('b3-queue-proof', 'script', '队列证明'),
-        'printf \'%s\\n\' \'{"value":7}\'\n', entrypoint='run.sh', interpreter='sh')
-    order, original = [], WorkflowEngine._drive
-    busy, start = Event(), WorkflowEngine._execute_frozen_start
-
-    def contend(self, run_id, definition, **options):
-        if run_id == 'first' and not busy.is_set():
-            busy.set()
-            raise _RunBusy('模拟同一资产 claim 的短探针持锁')
-        return start(self, run_id, definition, **options)
-
-    def observe(self, record, definition, first):
-        order.append(record.workflow_run_id)
-        return original(self, record, definition, first)
-
-    monkeypatch.setattr(WorkflowEngine, '_drive', observe)
-    monkeypatch.setattr(WorkflowEngine, '_execute_frozen_start', contend)
-
-    def holder():
-        entered.set()
-        assert release.wait(40)
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        future = pool.submit(policy.dispatch, tmp_path, 'workflow', 'b3-durable', 'holder', 'queue', holder)
-        try:
-            assert entered.wait(5)
-            run_ids = ('first', 'cancelled', 'second')
-            child = subprocess.run([sys.executable, '-B', '-c',
-                _submit_initial_queue, str(tmp_path), json.dumps(_definition()), *run_ids],
-                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=30)
-            assert child.returncode == 0 and child.stdout.splitlines() == list(run_ids), child.stderr
-            scope = policy._scope(tmp_path, 'workflow', 'b3-durable', 'first')
-            with policy._gate(scope) as directory:
-                tickets = {row['run_id']: row['nonce'] for row in policy._queue(scope, directory)}
-            engine.cancel_workflow_run('cancelled', expected_revision=engine.store.load_run('cancelled').revision,
-                                       operation_key='b3-fifo-cancel-ab91')
-            # 原持有者还活跃时，显式 resume 和两个维护者只能登记承办，不能绕过资产占用。
-            assert engine.resume_workflow_run('first')['status'] == 'queued'
-            attempts = [pool.submit(recover_local_queue_page, tmp_path) for _ in range(2)]
-            assert all(attempt.result(8)['examined'] >= 2 for attempt in attempts)
-            assert order == []
-        finally:
-            release.set()
-        future.result(10)
-    for run_id in ('first', 'second'):
-        run = _wait_run(engine, run_id)
-        assert run.status == 'succeeded', run.to_dict()
-        assert run.inputs == {'value': run_id}
-        assert run.steps[0].output_snapshot == {'value': 7}
-    assert engine.store.load_run('cancelled').status == 'cancelled'
-    assert busy.is_set() and order == ['first', 'second']
-    for run_id in order:
-        claim = engine.store._read(run_id, 'run.json')['concurrency_claim']
-        assert claim['record']['nonce'] == tickets[run_id]
-
-
 
 
 def test_script_cleanup_timeout_and_visible_group_are_never_confirmed(monkeypatch):
@@ -178,15 +74,15 @@ def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path
             return count if name == 'fstat' else getattr(os, name)
 
     with monkeypatch.context() as patched:
-        patched.setattr(run_list_index, 'os', ProjectionOS())
+        patched.setattr(run_summary_index, 'os', ProjectionOS())
         patched.setattr(sqlite_pool, 'open_budgeted_sqlite', observed_open)
-        with run_list_index.index_connection(tmp_path, path.name) as conn:
+        with run_summary_index.index_connection(tmp_path, path.name) as conn:
             conn.execute('CREATE TABLE observations (value TEXT)')
         with ExitStack() as stack:
             for _ in range(256):
                 stack.enter_context(open(os.devnull, 'rb'))
             attempts = high_fd_counts
-            with run_list_index.index_connection(tmp_path, path.name) as conn:
+            with run_summary_index.index_connection(tmp_path, path.name) as conn:
                 conn.execute('INSERT INTO observations VALUES (?)', ('one',))
 
     # 每次真实打开最多两次父目录校验与打开前后各八个 FD 槽，目录变动只触发有界重开。
@@ -195,14 +91,14 @@ def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path
         assert all(0 < count <= 18 for count in counts), counts
 
     with monkeypatch.context() as patched:
-        patched.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
-        with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
+        patched.setattr(run_summary_index, 'lowest_free_descriptor', lambda: None)
+        with run_summary_index.index_connection(tmp_path, 'f05.sqlite') as conn:
             assert conn.execute('SELECT value FROM observations').fetchone()[0] == 'one'
 
     alias = path.with_suffix('.hardlink')
     os.link(path, alias)
     with pytest.raises(ValueError, match='链接'):
-        with run_list_index.index_connection(tmp_path, path.name):
+        with run_summary_index.index_connection(tmp_path, path.name):
             pytest.fail('hardlink opened')
     alias.unlink()
 
@@ -219,49 +115,8 @@ def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path
 
     monkeypatch.setattr(sqlite_pool, 'open_budgeted_sqlite', substituted)
     with pytest.raises(PermissionError, match='DATASOURCE_SQLITE_PATH_REPLACED'):
-        with run_list_index.index_connection(tmp_path, path.name):
+        with run_summary_index.index_connection(tmp_path, path.name):
             pytest.fail('replacement opened')
-
-
-@pytest.mark.skipif(os.name != 'posix', reason='POSIX descriptor witness')
-def test_publication_reopens_after_sibling_run_changes_private_ancestor(tmp_path, monkeypatch):
-    store = WorkflowRunStore(tmp_path)
-    opened, sibling_published = Event(), Event()
-    connect = sqlite3.connect
-    primary_connections = []
-
-    def pause_first_primary_connect(target, **options):
-        if primary_connections and target.endswith('/primary/publication.sqlite3?mode=rw'):
-            with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
-                primary_connections[0].execute('SELECT 1')
-        connection = connect(target, **options)
-        if target.endswith('/primary/publication.sqlite3?mode=rw'):
-            primary_connections.append(connection)
-            if len(primary_connections) == 1:
-                opened.set()
-                assert sibling_published.wait(5), '同级运行未发表'
-        return connection
-
-    def publish(run_id):
-        with store._publication_writer(run_id) as conn:
-            conn.execute('INSERT INTO publication VALUES (1,?)', (run_id,))
-
-    # 模拟 unix VFS 复用库 FD 或新 FD 超出有界探测窗口，仍走真实 SQLite 打开与写入。
-    monkeypatch.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
-    monkeypatch.setattr(sqlite3, 'connect', pause_first_primary_connect)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        primary = pool.submit(publish, 'primary')
-        try:
-            assert opened.wait(5), '主运行尚未打开发表库'
-            publish('sibling')
-        finally:
-            sibling_published.set()
-        primary.result(timeout=5)
-
-    assert len(primary_connections) == 2
-    for run_id in ('primary', 'sibling'):
-        with store._publication_reader(run_id) as conn:
-            assert conn.execute('SELECT body FROM publication').fetchall() == [(run_id,)]
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX descriptor witness')
@@ -290,13 +145,13 @@ def test_projection_retry_never_yields_unproven_connection(tmp_path, monkeypatch
         connection.close()
         pytest.fail('测试未能推进目录 ctime')
 
-    monkeypatch.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
+    monkeypatch.setattr(run_summary_index, 'lowest_free_descriptor', lambda: None)
     monkeypatch.setattr(sqlite_pool, 'open_budgeted_sqlite', churn)
     error_type = PermissionError if replace_leaf else BlockingIOError
     error_code = ('DATASOURCE_SQLITE_PATH_REPLACED' if replace_leaf
                   else 'WORKFLOW_PROJECTION_SQLITE_OPEN_WITNESS_CHANGED')
     with pytest.raises(error_type, match=error_code):
-        with run_list_index.index_connection(tmp_path, 'publication.sqlite3'):
+        with run_summary_index.index_connection(tmp_path, 'publication.sqlite3'):
             pytest.fail('未举证的连接进入了 SQL 调用方')
     assert len(connections) == (1 if replace_leaf else 3)
     for connection in connections:

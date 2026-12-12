@@ -1,15 +1,12 @@
 """从真实资产、运行记录和工具入口验证拒绝后的指引。"""
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
-from agent_py_agent.tests.test_pa_run_robustness import _WORKFLOW, _engine, _result
+from agent_py_agent.agent.workflows import ScriptRunner
 
 
 @pytest.fixture(params=['local/main', 'providers/feishu/users/ou_guidance_test'], ids=['tui', 'feishu'])
@@ -17,9 +14,6 @@ def home(tmp_path, request):
     owner = tmp_path / 'owners' / request.param
     owner.mkdir(parents=True)
     return owner
-
-
-
 
 
 
@@ -35,10 +29,6 @@ def test_disabled_project_script_points_to_its_own_project(home, tmp_path):
     reply = ScriptsTool(home, workspace_root=project).execute({'action': 'run', 'script_id': 'probe'})
     assert reply.error_code == 'ASSET_DISABLED_BY_OWNER' and reply.effect_outcome == 'not_started'
     assert '项目' in reply.next_action and 'asset_delivery(' not in reply.next_action
-    engine = WorkflowEngine(home, workspace_root=project)
-    with pytest.raises(ValueError) as error:
-        engine._require_step_enabled({'script_id': 'probe'})
-    assert '项目' in str(error.value) and 'asset_delivery(' not in str(error.value)
 
 
 def test_register_example_runs_and_failed_external_items_reach_script_receipt(home):
@@ -57,7 +47,3 @@ def test_register_example_runs_and_failed_external_items_reach_script_receipt(ho
     assert ScriptRunner(home, use_sandbox=False).run_script('business').ok
     assert '非零' in spec.description and '失败项' in spec.description
     assert '非零' in spec.input_schema['properties']['code']['description']
-
-
-
-

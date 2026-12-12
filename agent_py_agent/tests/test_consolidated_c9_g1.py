@@ -17,7 +17,6 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.agent_core import self_map_bootstrap as bootstrap
 from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
     ToolProgressEvent,
     _payload_progress_detail,
@@ -25,20 +24,13 @@ from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
 )
 from agent_py_agent.agent.backends import gateway_helpers as gateway
 from agent_py_agent.agent.backends.base import BackendOptions
-from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.backends.errors import (
     ProviderRequestRejectedError,
-    ProviderTimeoutError,
     is_provider_recoverable_error,
 )
 from agent_py_agent.agent.backends.openai_chat import OpenAICompatibleBackend
 from agent_py_agent.agent.business_spaces import v13_w12_shifts_analytics as module
 from agent_py_agent.agent.business_spaces.v13_store import V13Store
-from agent_py_agent.agent.common.cancellation import (
-    CancellationToken,
-    ToolCancelled,
-    bind_cancellation_token,
-)
 from agent_py_agent.agent.common.log_redaction import redact_sensitive_text
 from agent_py_agent.agent.conversation import runtime, store_io
 from agent_py_agent.agent.conversation.business_access import BusinessError
@@ -59,8 +51,6 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult, ToolSuccessFacts
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
-from agent_py_agent.agent.workflows import WorkflowEngine
-from agent_py_agent.agent.workflows.models import AnalysisContext
 from agent_py_agent.tests import test_v13_w0_harness as harness
 from agent_py_agent.tests.test_committed_model_messages import _payload
 from agent_py_agent.tests.test_display_archive import _owner
