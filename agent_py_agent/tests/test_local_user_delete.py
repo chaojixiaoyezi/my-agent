@@ -237,3 +237,28 @@ def test_legacy_child_and_session_rows_prevent_archival_until_terminal(admin):
     task.write_text('{"status":"done"}')
     result = _delete(tool)
     assert result.ok, result.output
+
+
+def _interrupt_delete(monkeypatch, tool, stage):
+    """在正式删除流程的耐久边界中断一次，不改写账号或目录身份。"""
+    method = getattr(LocalUserLifecycle, stage)
+
+    def interrupted(self, *args, **kwargs):
+        if stage != "_archive_home":
+            method(self, *args, **kwargs)
+        raise OSError("synthetic interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalUserLifecycle, stage, interrupted)
+        failure = _delete(tool)
+    assert not failure.ok and failure.error_code == "STORE_UNAVAILABLE"
+    return failure
+
+
+def test_v1_deleting_record_is_readable_as_suspended(admin, monkeypatch):
+    _, store, tool = admin
+    _interrupt_delete(monkeypatch, tool, "_archive_home")
+    disk = json.loads((store.root / "local_users/alpha.json").read_bytes())
+    assert disk["schema"] == "local-user.v1" and disk["user"]["status"] == "disabled"
+    assert {row.user_id: row.status for row in store.list_users()} == {"alpha": "deleting", "beta": "enabled"}
+    assert _delete(tool).ok

@@ -183,6 +183,19 @@ class LocalUserStore:
             user = parse_local_user(record["user"], uid)
             if type(record["provision"]) is not dict or type(record["operations"]) is not dict:
                 raise ValueError("invalid receipt")
+            # 旧版忽略记录扩展，只看到停用或未发布。新版在同一原子记录中识别删除进度；
+            # 同时接续曾直接落盘 deleting 的中间版本，不能把它当作可启用账号。
+            if "deletion" in record or user.status == "deleting":
+                deletion = record["deletion"]
+                if (type(deletion) is not dict or not isinstance(deletion.get("key"), str)
+                        or "source" not in deletion or user.status not in {"disabled", "provision_failed", "deleting"}):
+                    raise ValueError("invalid deletion receipt")
+                source = deletion["source"]
+                if (type(deletion.get("had_feishu_login", False)) is not bool or source is not None and (
+                        type(source) is not list or len(source) != 2 or not all(type(i) is int for i in source)
+                        or source != record["provision"].get("home_identity"))):
+                    raise ValueError("invalid deletion identity")
+                record["user"]["status"] = "deleting"
             if user.status in {"enabled", "disabled"}:
                 provision = record["provision"]
                 receipt = record["operations"].get(provision.get("operation_id"))
@@ -223,6 +236,9 @@ class LocalUserStore:
     # 函数用途: 保存一个用户的生命周期记录。
     def save(self, user_id, record):
         uid = validate_local_user_id(user_id)
+        if record["user"]["status"] == "deleting":
+            suspended = "disabled" if record["provision"].get("phase") == "committed" else "provision_failed"
+            record = {**record, "user": {**record["user"], "status": suspended}}
         self.write_json(("local_users", f"{uid}.json"), record)
 
     # LLM: 操作锁在用户锁外，二者均在quota/JSON锁外；不在锁内等待模型、批准或进程。
