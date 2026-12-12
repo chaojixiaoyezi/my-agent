@@ -207,3 +207,50 @@ def test_stop_inventory_yields_without_authorizing_a_partial_digest(tmp_path, mo
     assert case.input.read_bytes() == before
     sources, blockers = _stop_sources(case.context, case.home)
     assert not blockers and sources["digest"]
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
+@pytest.mark.parametrize("outcome", ["release", "failure", "replaced"])
+def test_approved_cancel_replays_only_original_closeout(tmp_path, monkeypatch, owner, outcome):
+    from concurrent.futures import Future
+
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+    from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
+
+    service, *_ = _daily_case(tmp_path / owner, 1)
+    service.request("session_close")
+    store = service.state_store
+    control = BackgroundShutdown()
+    future = Future()
+    assert future.set_running_or_notify_cancel()
+    control.bind(SimpleNamespace(_curator_inflight={owner: future}))
+
+    def approve(context, **kwargs):
+        blockers = control.pause_for_restart(deadline=monotonic())
+        proof, = control.prepare_restart_resume(blockers, process_identity=build_process_identity())
+        assert proof["curator_lease_id"] == context.lease_id
+        if outcome == "failure":
+            raise ValueError("provider response")
+        return service._result(status="not_due", reason=context.reason)
+
+    with monkeypatch.context() as patch, control.observe_curator(owner, store):
+        patch.setattr(service, "_execute", approve)
+        result = service.run(reason="session_close", scheduled=True)
+        assert result.status == "not_due"
+    future.set_result(result)
+    before = store.load()
+    assert before.active_lease["phase"] == "executing" and not service.run_log.list()
+    if outcome == "replaced":
+        release_curator_lease(store, before.active_lease["lease_id"])
+        store.acquire(reason="interval", config_revision="replacement", lease_seconds=60)
+        replacement = store.load()
+    control.resume_after_restart_cancel()
+    with control.observe_curator(owner, store):
+        after = store.load()
+        if outcome == "replaced":
+            assert after == replacement and not service.run_log.list()
+            return
+        assert not after.active_lease and after.pending_reason_generations == before.pending_reason_generations
+        assert after.consecutive_failures == int(outcome == "failure")
+        assert len(service.run_log.list()) == int(outcome == "failure")
+        assert service.run(reason="session_close", scheduled=True).status == "succeeded"
