@@ -3458,9 +3458,6 @@ def _start_scheduler_due_loop(
     return start_gateway_loop_thread("gateway-scheduler-due", controller.run, (stop_event,))
 
 
-# LLM: 返回下一拍前要等的秒数：有活 0、空闲 site.interval、出错 max(interval, 退避)（连续出错翻倍封顶 30 秒，打印限流）。
-#   异常只记账、按限流打印，绝不逃出；循环只随 stop_event 退出。
-# 函数用途: 跑一次后台主循环 tick，返回下一拍前要等的秒数。
 def _supervisor_tick_survives(
     supervisor: _BackgroundMainSupervisor, backoff: LoopErrorBackoff, site: _LoopSite
 ) -> float:
@@ -3478,7 +3475,12 @@ def _supervisor_tick_survives(
     finally:
         loop_health.mark_background_main_tick_finished()
     backoff.record_success()
-    return 0.0 if busy else site.interval
+    if busy:
+        return 0.0
+    # 有空位但仅查过部分 owner 时，按分片节拍继续。完整轮转后恢复空闲间隔。
+    if getattr(supervisor, "_thread_plan_remaining", 0):
+        return min(site.interval, STORAGE_LANE_SLICE_MS / 1000)
+    return site.interval
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -3875,6 +3877,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         schedulers = {_BASE_SCHEDULER_KEY: self._base_scheduler, **self._owner_schedulers}
         self._retain_owner_planner_scopes(set(schedulers))
         if available <= 0:
+            self._thread_plan_remaining = 0
             return
         self._lane_retry.retain_owners(str(key) for key in schedulers)
         candidates: list[tuple[object, BackgroundMainAgentScheduler, list[str]]] = []
@@ -3891,6 +3894,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             if isinstance(key, tuple) and len(key) == 2:
                 active_by_owner.setdefault(key[0], set()).add(str(key[1]))
         owner_count = len(schedulers)
+        remaining = min(owner_count, getattr(self, "_thread_plan_remaining", 0) or owner_count)
         owner_order = _retain_background_owner_order(getattr(self, "_thread_plan_order", ()), schedulers)
         self._thread_plan_order = owner_order
         segments = candidates_planned = 0
@@ -3935,6 +3939,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 self._submit_thread_candidates(candidates, available=available)
         finally:
             self._thread_submit_counts = (segments, candidates_planned)
+            self._thread_plan_remaining = max(0, remaining - segments) if len(self._inflight) < global_limit else 0
 
     def _plan_owner_threads(
         self,
@@ -4419,6 +4424,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         completed = False
         submit_started = None
         self._thread_submit_counts = (0, 0)
+        if draining:
+            self._thread_plan_remaining = 0
         reports: list[object] = []
         def mark_phase(name: str) -> None:
             nonlocal cursor

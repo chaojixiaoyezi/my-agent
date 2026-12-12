@@ -121,6 +121,7 @@ class SchedulerTickProgress:
     def __init__(self):
         self.phase = 0
         self.after = {}
+        self._exhausted_phase = None
         self.history_pending = False
         self._phase_waits = {}
         self._held_log_at = {}
@@ -131,7 +132,7 @@ class SchedulerTickProgress:
 
     def pending(self):
         return bool(
-            self.phase or self._phase_waits or self.history_pending
+            self.phase or self._exhausted_phase or self._phase_waits or self.history_pending
             or any(key is not None for key in self.after.values())
         )
 
@@ -163,6 +164,8 @@ class SchedulerTickProgress:
                 started = time.monotonic()
                 result = None
                 outcome = ""
+                retrying = self._exhausted_phase == name
+                self._exhausted_phase = None
                 try:
                     result = operation(page)
                 except SchedulerHistoryIndexPending:
@@ -174,6 +177,12 @@ class SchedulerTickProgress:
                     raise
                 except SchedulerTickBudgetExhausted as exc:
                     outcome = exc.error_code
+                    # 先给原阶段一个完整分片。连续耗尽则保留游标，下轮再试，
+                    # 避免某一项维护一直挡在预留、派发和通知之前。
+                    if retrying:
+                        self.phase = (self.phase + 1) % len(operations)
+                    else:
+                        self._exhausted_phase = name
                     return
                 except (AssetLockBusy, SchedulerStoreBusyError) as exc:
                     reason = getattr(exc, "error_code", None)
