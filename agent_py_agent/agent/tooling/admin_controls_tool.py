@@ -496,8 +496,15 @@ def _user_control(agent, params):
         root = gateway_paths(agent).root
     allowed = {"action", "owner_id", "user_id"}
     extra = {"create_user": {"password", "display_name", "quotas", "controls"}, "set_user_password": {"password"}, "disable_user": {"reason"}}
-    if set(params) - (allowed | extra.get(params["action"], set())):
-        return _refuse("invalid_changes", "用户管理参数不合法。")
+    action = params["action"]
+    allowed.update(extra.get(action, ()))
+    unexpected = params.keys() - allowed
+    if unexpected:
+        # 仅回显公开参数名，避免把误作键传入的口令写进回执。
+        public = AdminControlsTool.model_spec.input_schema["properties"]
+        fields = "、".join(sorted(unexpected & public.keys())) or "未声明字段"
+        return _refuse("invalid_changes", f"{action} 不接受{fields}。",
+                       next_action=f"请移除多余参数，{action} 仅接受 {'、'.join(sorted(allowed))}。")
     try:
         report = manage_local_users(home, params["action"], params, gateway_root=root)
     except LocalUserInitializationIncomplete as exc:
@@ -525,10 +532,11 @@ def _user_control(agent, params):
 # LLM: 身份/范围类拒绝映射 ADMIN_CONTROL_DENIED，策略文件不可读映射 TOOL_PERSISTENCE_FAILED，参数与目标问题映射
 #   TOOL_INVALID_ARGUMENTS；都在写入前发生（not_started），不留副作用。
 # 函数用途: 生成统一的拒绝回执，带稳定原因码。
-def _refuse(reason: str, message: str) -> ToolHandlerOutcome:
+def _refuse(reason: str, message: str, *, next_action: str = "") -> ToolHandlerOutcome:
     code = _REASON_CODES.get(reason, "TOOL_INVALID_ARGUMENTS")
     return ToolHandlerOutcome(TOOL_NAME, False, json.dumps({"reason": reason, "message": message}, ensure_ascii=False),
-                              error_code=code, effect_outcome="not_started", result_envelope={TOOL_NAME: {"reason": reason}})
+                              error_code=code, effect_outcome="not_started", next_action=next_action,
+                              result_envelope={TOOL_NAME: {"reason": reason}})
 
 
 # LLM: 写入前拒绝，不留副作用；提示模型等待原审批入口的本人确认，不让管理员改走手工命令。
