@@ -401,9 +401,10 @@ def _with_launch_id(params, data, exc=None):
     return {**data, "launch_id": str(launch_id or "")}
 
 
-def _refusal_with_empty_launch_id(params, outcome):
+def _complete_prestart_receipt(params, outcome):
     envelope = getattr(outcome, "result_envelope", None)
-    if outcome is None or not isinstance(params, dict) or params.get("action") != "run" or not isinstance(envelope, dict):
+    if (not isinstance(params, dict) or params.get("action") != "run" or not isinstance(envelope, dict)
+            or outcome.effect_outcome != "not_started" or envelope.get("started") is True):
         return outcome
     err_msg = str(envelope.get("error_message") or envelope.get("error") or outcome.next_action or "")
     body = {
@@ -415,10 +416,14 @@ def _refusal_with_empty_launch_id(params, outcome):
         "error_code": str(outcome.error_code or envelope.get("error_code") or "TOOL_INVALID_ARGUMENTS"),
         "error_message": err_msg,
         "started": False,
+        "phase": "preflight",
+        "effect_outcome": "not_started",
+        "cleanup_failed": False,
+        "next_action": outcome.next_action or err_msg,
         **envelope,
         "launch_id": str(envelope.get("launch_id") or ""),
     }
-    return replace(outcome, output=json.dumps(body, ensure_ascii=False), result_envelope=body)
+    return replace(outcome, output=json.dumps(body, ensure_ascii=False), result_envelope=body, phase=body["phase"])
 
 
 def _cancelled_run_outcome(params, exc):
@@ -962,6 +967,7 @@ def _prestart_error(
     )
     details: dict[str, object] = {
         "effect_outcome": "not_started",
+        "phase": "preflight",
         "launch_id": launch_id,
         "cleanup_failed": False,
         "next_action": message,
@@ -1184,25 +1190,28 @@ def execute_fixed_script(
     active_store = store if store is not None else ScriptStore(resolved_home, workspace_root=resolved_ws)
     try:
         old = active_store.get_script(script_id)
-    except ValueError as exc:
+        if old is None:
+            _, old = load_script(resolved_home, script_id, workspace_root=resolved_ws)
+    except _EntrypointMissing:
+        return _prestart_error(
+            "RESOURCE_NOT_FOUND",
+            f'脚本不存在：未找到 script_id="{script_id}" 的固定脚本，脚本未启动。'
+            '请先调用 scripts(action="find", query="...") 查找现成脚本，或用 scripts(action="save", ...) 新建。',
+        )
+    except OSError as exc:
+        reason = type(exc).__name__ + (f"，errno={exc.errno}" if exc.errno is not None else "")
+        return _prestart_error(
+            "READ_FAILED",
+            f'无法读取脚本 "{script_id}" 的定义（{reason}），脚本未启动。请核对定义文件的读取权限和存储状态后再试。',
+            extra={"stage": "definition_read", "failure_stage": "runtime_gate"},
+        )
+    except (ValueError, KeyError, TypeError) as exc:
         if "脚本代码文件缺失" in str(exc):
             return _prestart_error(
                 "ENTRYPOINT_MISSING",
                 f'脚本代码缺失：固定脚本 "{script_id}" 的入口文件缺失，脚本未启动。请用 scripts(action="save", script_id="{script_id}", ...) 重新保存。',
             )
-        return _prestart_error("TOOL_INVALID_ARGUMENTS", f"脚本定义读取失败：{exc}（脚本未启动）。")
-
-    if old is None:
-        try:
-            _, old = load_script(resolved_home, script_id, workspace_root=resolved_ws)
-        except _EntrypointMissing:
-            return _prestart_error(
-                "RESOURCE_NOT_FOUND",
-                f'脚本不存在：未找到 script_id="{script_id}" 的固定脚本，脚本未启动。'
-                '请先调用 scripts(action="find", query="...") 查找现成脚本，或用 scripts(action="save", ...) 新建。',
-            )
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            return _prestart_error("TOOL_INVALID_ARGUMENTS", f"脚本元数据损坏：{exc}（脚本未启动）。")
+        return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
 
     if old.get("enabled", True) is False:
         err = AssetDisabledError("script", script_id, scope_layer=old.get("scope_layer", "owner"))
@@ -1534,7 +1543,7 @@ class ScriptsTool(BaseTool):
 
     def validate_invocation(self, params, context):
         _ = context
-        return _refusal_with_empty_launch_id(params, _validate(self, params))
+        return _complete_prestart_receipt(params, _validate(self, params))
 
     def _store(self):
         return self.store if self.store is not None else ScriptStore(self.owner_home, workspace_root=self._workspace_root())
@@ -1543,6 +1552,13 @@ class ScriptsTool(BaseTool):
         return self.execute(params, context=context)
 
     def execute(self, params, *, context=None):
+        invalid = self.validate_invocation(params, context)
+        if invalid is not None:
+            return invalid
+        norm_params, _ = _normalize_legacy_script_params(params)
+        return _complete_prestart_receipt(norm_params, self._execute_validated(norm_params, context))
+
+    def _execute_validated(self, norm_params, context):
         from ..contracts.error_taxonomy import error_contract
         from ..user_space.task_credential_material import (
             build_credential_telemetry,
@@ -1551,10 +1567,6 @@ class ScriptsTool(BaseTool):
         from ..user_space.task_credential_storage import CredentialInputError
         from .sandbox import SandboxUnavailable
 
-        invalid = self.validate_invocation(params, context)
-        if invalid is not None:
-            return invalid
-        norm_params, _ = _normalize_legacy_script_params(params)
         action = norm_params["action"]
         try:
             data = _with_launch_id(norm_params, _dispatch(self, norm_params, context=context))

@@ -40,3 +40,20 @@ def test_delivery_failure_after_exit_preserves_launch_and_uncertainty(space, fai
     assert public['error_code'] == 'TOOL_OPERATION_OUTCOME_UNKNOWN'
     assert public['reported_error_code'] == body['error_code'] == 'SCRIPT_RESULT_UNAVAILABLE'
     assert '已启动' in public['reported_output_preview'] and not outcome.retryable
+
+
+def test_definition_read_error_is_a_complete_prestart_receipt(space, monkeypatch):
+    def unreadable(self, script_id):
+        raise PermissionError(13, 'definition unavailable')
+
+    monkeypatch.setattr(ScriptStore, 'get_script', unreadable)
+    outcome = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'unreadable'})
+    body = json.loads(outcome.output)
+    assert not outcome.ok and body['started'] is False and body['ok'] is False
+    assert outcome.error_code == body['error_code'] == 'READ_FAILED'
+    assert body['effect_outcome'] == outcome.effect_outcome == 'not_started'
+    assert body['phase'] == 'preflight' and body['stage'] == 'definition_read'
+    assert body['launch_id'] == '' and body['exit_code'] is None
+    assert body['stdout'] == body['stderr'] == body['stderr_tail'] == ''
+    assert 'unreadable' in body['error_message'] and 'PermissionError' in body['error_message']
+    assert body['next_action']
