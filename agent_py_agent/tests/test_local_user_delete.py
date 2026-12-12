@@ -202,3 +202,38 @@ def test_deleted_identity_never_falls_back_to_main(admin):
     with pytest.raises(HostAPIError) as info:
         managed_portal_owner(store.root, "alpha", "local")
     assert info.value.code == "USER_NOT_FOUND"
+
+
+def test_managed_pin_blocks_and_idle_cache_cannot_reactivate_deleted_home(admin):
+    from agent_py_agent.agent.gateway_parts.managed_owner_runtime import ManagedOwnerPool
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+
+    agent, store, tool = admin
+    pool = agent._managed_owner_pool = ManagedOwnerPool(store.root, host_options=agent.config)
+    owner = store.owner_home("alpha").identity
+    with pool.acquire_pinned(owner) as cached:
+        assert _delete(tool).error_code == "USER_HAS_RUNNING_WORK"
+        assert store.require_enabled("alpha")
+    result = _delete(tool)
+    assert result.ok, result.output
+    assert not pool.hard_agents()
+    with pytest.raises(HostAPIError):
+        with pool.pin(cached):
+            pytest.fail("已归档实例不得再租用")
+
+
+def test_legacy_child_and_session_rows_prevent_archival_until_terminal(admin):
+    _, store, tool = admin
+    home = store.owner_home("alpha")
+    state = home.agents_dir / "fixture/state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"status":"active"}')
+    assert _delete(tool).error_code == "USER_HAS_RUNNING_WORK"
+    state.write_text('{"status":"done"}')
+    task = canonical_conversation_root(home) / "session_tasks/fixture.json"
+    task.parent.mkdir(parents=True, exist_ok=True)
+    task.write_text('{"status":"running"}')
+    assert _delete(tool).error_code == "USER_HAS_RUNNING_WORK"
+    task.write_text('{"status":"done"}')
+    result = _delete(tool)
+    assert result.ok, result.output

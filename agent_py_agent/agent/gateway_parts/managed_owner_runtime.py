@@ -259,14 +259,16 @@ class ManagedOwnerPool:
         self._close(ready)
         return None if entry is None else entry.agent
 
+    def detach_idle_user(self, uid):
+        """账号锁下只摘除空闲实例；有构造或未归还租用时不改变池。关闭留给锁外。"""
+        with self._lock:
+            if (any(key[0] == uid for key in self._building)
+                    or any(entry.key[0] == uid and entry.pins for entry in self._by_agent.values())):
+                return None
+            return [self._retire_locked(key) for key in tuple(self._entries) if key[0] == uid]
+
     # LLM: 只读计数，不代表持久任务完成。
     # 函数用途: 返回缓存、构造中与租用中的受管实例数。
-    def in_use(self, uid):
-        """同时核验正构造和已退役但尚未释放的原实例。"""
-        with self._lock:
-            return (any(key[0] == uid for key in self._building)
-                    or any(entry.key[0] == uid and entry.pins for entry in self._by_agent.values()))
-
     def gauges(self) -> dict[str, int]:
         with self._lock:
             return {"cached": len(self._entries), "building": len(self._building),

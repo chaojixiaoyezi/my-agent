@@ -197,22 +197,38 @@ def delete_local_user(agent, params, *, gateway_root, authorize):
     store = LocalUserStore(agent.home_paths.root)
     uid = local_user_id(params)
     user = store.get(uid)
-    result = LocalUserLifecycle(store, revalidate=authorize).delete(
-        uid, actor_owner=OwnerIdentity.local_main(),
-        expected_revision=params.get("expected_revision", user.revision if user else None),
-        running_work=lambda uid: _has_local_user_work(agent, store.owner_home(uid), gateway_root))
+    detached = []
+    pool = getattr(agent, "_managed_owner_pool", None)
+
+    def running(target):
+        if _has_local_user_work(store.owner_home(target), gateway_root):
+            return True
+        if pool is not None:
+            idle = pool.detach_idle_user(target)
+            if idle is None:
+                return True
+            detached.extend(idle)
+        return False
+
+    try:
+        result = LocalUserLifecycle(store, revalidate=authorize).delete(
+            uid, actor_owner=OwnerIdentity.local_main(),
+            expected_revision=params.get("expected_revision", user.revision if user else None),
+            running_work=running)
+    finally:
+        if detached:
+            pool.close_idle(detached)
     return {"ok": True, "owner_id": f"local/{uid}", "action": "delete_user", **result}
 
 
-def _has_local_user_work(agent, home, gateway_root):
+def _has_local_user_work(home, gateway_root):
     from contextlib import closing
     from types import SimpleNamespace
 
+    from ..conversation.agent_activity import owner_has_active_subagents
     from ..conversation.session_tasks import SESSION_TASK_TERMINAL_STATUSES
     from ..conversation.task_state import conversation_task_link_is_terminal
     from ..plugin_host.gateway_runtime import runtime_rows
-    from ..subagents.services.persistence.owner_capacity import registered_owner_creation_workspaces
-    from ..subagents.services.persistence.run_index import SubagentRunIndex
     from ..user_space.managed_dispatch_recovery import (
         canonical_conversation_root,
         legacy_conversation_root,
@@ -223,9 +239,6 @@ def _has_local_user_work(agent, home, gateway_root):
     from .request_owner_binding import frozen_request_owner
 
     uid = home.identity.owner_id
-    pool = getattr(agent, "_managed_owner_pool", None)
-    if pool is not None and pool.in_use(uid):
-        return True
     scoped = SimpleNamespace(owner_home_dir=home.home_dir, owner_workspace_dir=home.workspace_dir)
     paths = runtime_paths_for_agent(SimpleNamespace(), home.home_dir, scoped)
     # 先 pending 后 processing，覆盖认领时的原子移动。收到取消并不是已经结束。
@@ -255,25 +268,10 @@ def _has_local_user_work(agent, home, gateway_root):
             active, errors = _managed_scheduler(home).active_runs_by_job()
             if active or errors:
                 return True
-        # 管理列表会截断到最近 200 个线程，不能用作删除依据。
-        users = LocalUserStore(home.root)
-        for path in home.agents_dir.glob("*/state.json"):
-            state = users.read_json(path.relative_to(home.root).parts)
-            if state and state.get("status") in {"queued", "running", "active", "claimed", "waiting"}:
-                return True
-        workspaces = {paths["subagent_workspace"], *registered_owner_creation_workspaces(scoped)}
-        for workspace in workspaces:
-            if not workspace.resolve().is_relative_to(home.home_dir):
-                raise ValueError("unverified workspace")
-            index = workspace / SubagentRunIndex.filename
-            if index.is_symlink():
-                raise ValueError("unverified run index")
-            if index.exists() and SubagentRunIndex(workspace, read_only=True).active_counts()[0]:
-                return True
+        return owner_has_active_subagents(home, scoped, paths["subagent_workspace"])
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         raise HostAPIError("HOST_NOT_READY", 503, message=(
             f"无法完整核实运行状态（{type(exc).__name__}），未删除。请稍后重试或保留账号。")) from None
-    return False
 
 
 # LLM: 启停始终提交读取到的准确修订，原生 lifecycle 负责撤销；启用只清管理员 disabled，不顺带放开其它开关。

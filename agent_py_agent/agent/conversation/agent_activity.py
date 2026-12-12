@@ -1657,6 +1657,45 @@ def close_task_creation_root(workspace, task_store, link) -> None:
         pass
 
 
+def owner_has_active_subagents(home, scoped, workspace):
+    """治理列表只展示最近 200 项。归档必须另核实每个旧状态及所有已登记的运行索引。"""
+    import os
+
+    from ..common.nofollow_fs import open_directory_beneath
+    from ..subagents.services.persistence.owner_capacity import registered_owner_creation_workspaces
+    from ..subagents.services.persistence.run_index import SubagentRunIndex
+    from ..user_space.local_user_store import LocalUserStore
+
+    accounts = LocalUserStore(home.root)
+    parts = home.agents_dir.relative_to(home.root).parts
+    try:
+        directory = open_directory_beneath(home.root, parts, require_dir_fd=True)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        raise ValueError("unverified agent directory")
+                    if entry.is_dir(follow_symlinks=False):
+                        state = accounts.read_json((*parts, entry.name, "state.json"))
+                        if state and state.get("status") in {"queued", "running", "active", "claimed", "waiting"}:
+                            return True
+        finally:
+            os.close(directory)
+
+    for project in {workspace, *registered_owner_creation_workspaces(scoped)}:
+        if not project.is_relative_to(home.home_dir) or project.resolve() != project:
+            raise ValueError("unverified workspace")
+        index = project / SubagentRunIndex.filename
+        if index.is_symlink():
+            raise ValueError("unverified run index")
+        if index.exists() and SubagentRunIndex(project, read_only=True).active_counts()[0]:
+            return True
+    return False
+
+
 def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):
     """沿 owner 既有项目登记和持久到期提示推进一个有界退役页。"""
     import sqlite3
