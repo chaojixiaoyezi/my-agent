@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...common.text_file_window import artifact_stats as _artifact_stats
 from ...model_visible_refs import current_model_ref, current_model_ref_list
 from ...runtime_errors import runtime_error_report
 from ...subagents.context_bundle_contracts import declared_output_refs
@@ -248,26 +249,6 @@ def _looks_like_existing_path(value: str) -> bool:
         return Path(text).expanduser().is_file()
     except OSError:
         return False
-
-
-def _artifact_stats(paths: list[str]) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    for raw in paths:
-        path = Path(raw).expanduser()
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        row: dict[str, object] = {"path": str(raw), "size_bytes": stat.st_size}
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            rows.append(row)
-            continue
-        row["line_count"] = len(text.splitlines())
-        row["char_count"] = len(text)
-        rows.append(row)
-    return rows
 
 
 def _dict_list(value: object) -> list[dict[str, object]]:
