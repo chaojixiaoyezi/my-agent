@@ -136,3 +136,21 @@ def test_compacted_thread_cannot_revive_legacy_tools(home):
     saved = store.threads.require(thread.thread_id)
     assert active_tools_for_compact(saved, max_active_discovered=1) == ("scripts",)
     assert store.threads.require(thread.thread_id).metadata == metadata
+
+
+def test_disabled_evolution_request_stays_out_of_skill_fifo(home):
+    from agent_py_agent.agent.capability.skill_learning_store import (
+        REQUEST_SCHEMA_VERSION,
+        SkillLearningStore,
+    )
+
+    store = SkillLearningStore(home / "learning", home / "skills")
+    old = store.requests_dir / "1700000000000-1111111111111111.json"
+    live = store.requests_dir / "1700000000001-2222222222222222.json"
+    base = {"schema_version": REQUEST_SCHEMA_VERSION, "attempts": 0}
+    original = _save(old, {**base, "request_key": "1" * 16, "asset_evolution_run_id": "old",
+                           "asset_evolution_only": True})
+    _save(live, {**base, "request_key": "2" * 16})
+    assert store.pending_requests(refill=True, include_overflow=True) == [live]
+    assert store.read_request(live)["request_key"] == "2" * 16
+    assert old.read_bytes() == original
