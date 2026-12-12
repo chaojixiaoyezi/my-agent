@@ -222,6 +222,21 @@ def test_configure_watchdog_service(case, stable):
 def test_invalid_write_parameters_have_no_effect(case, values):
     result = tool(case, is_admin=True).execute({**values, 'admin_authorized': True})
     assert not result.ok and not list(case.workspace.iterdir()) and not (case.root / 'user').exists()
+    if 'ttl_seconds' in values:
+        assert (result.error_code, result.effect_outcome) == ('TOOL_INVALID_ARGUMENTS', 'not_started')
+        issue = json.loads(result.output)['issues'][0]
+        assert issue['path'] == '$.ttl_seconds' and issue['keyword'] in {'minimum', 'type'}
+        assert result.next_action and 'ttl_seconds' in result.next_action
+
+
+@pytest.mark.parametrize('params', [{}, {'action': 'status', 'synthetic-extra': 'synthetic-value'}])
+def test_governance_correction_only_discloses_declared_fields(case, params):
+    result = tool(case, is_admin=True).execute(params)
+    assert not result.ok and result.effect_outcome == 'not_started'
+    assert result.error_code == 'TOOL_INVALID_ARGUMENTS' and 'action' in result.next_action
+    assert 'synthetic-' not in result.output + result.next_action
+    if not params:
+        assert 'status' in result.next_action and json.loads(result.output)['issues'][0]['path'] == '$.action'
 
 
 # LLM: 文件系统链接或损坏状态不能变成正常运行事实，更不能成为PID终止许可。

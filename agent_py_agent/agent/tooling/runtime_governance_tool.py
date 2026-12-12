@@ -44,7 +44,7 @@ PROC_ROOT = Path('/proc')
 TOOL_NAME = 'runtime_governance'
 WRITES = ('set_maintenance_lock', 'clear_maintenance_lock', 'terminate_orphan', 'configure_watchdog_service', 'reconcile_apply',
           'quarantined_wakes_dismiss', 'quarantined_wakes_replay', 'settle_stale_attempts')
-DENIED = 'PERMISSION_DENIED: Watchdog and runtime control actions require admin identity and explicit admin_authorized=True.'
+DENIED = 'PERMISSION_DENIED：仅管理员主会话可操作。写入前须取得管理员明确同意，并传 admin_authorized=true。'
 MARKER = '.my-agent-private-install.json'
 DEFAULT_UNIT = 'my-agent-gw-supervisor.service'
 SERVICE_FILES = ('gateway.pid', 'gateway_state.json', 'gateway_heartbeat.json', 'adapter.pid', 'adapter_state.json',
@@ -123,14 +123,14 @@ def _exempt_cursor(value):
 # LLM: 所有公开字段走工作流共用的递归脱敏；宿主结果使用现有ToolHandlerOutcome，不引入平行ToolResult协议。
 #   唯一例外是通过文法核验的next_cursor（见 _exempt_cursor），否则第二页永远验不过绑定摘要。
 # 函数用途: 生成结构化治理回执和明确失败状态。
-def _reply(data, error='', *, effect='not_started'):
+def _reply(data, error='', *, effect='not_started', next_action=''):
     cursor = _exempt_cursor(data.get('next_cursor')) if isinstance(data, dict) else None
     data = redact_bearer_values(data)
     if cursor is not None:
         data['next_cursor'] = cursor
     return ToolHandlerOutcome(TOOL_NAME, not error, json.dumps(data, ensure_ascii=False),
                               error_code='ADMIN_CONTROL_DENIED' if error == 'PERMISSION_DENIED' else error, reported_error_code=error,
-                              effect_outcome=effect if error else '', result_envelope={TOOL_NAME: data})
+                              effect_outcome=effect if error else '', next_action=next_action, result_envelope={TOOL_NAME: data})
 
 
 # LLM: 单元名称只能是一个.service文件名，既用于systemctl参数也用于写入，不能注入路径或systemd指令。
@@ -473,8 +473,18 @@ class RuntimeGovernanceTool(BaseTool):
         action = params.get('action') if isinstance(params, dict) else None
         if action in WRITES and (not self._admin() or params.get('admin_authorized') is not True):
             return _reply({'error': DENIED}, 'PERMISSION_DENIED')
-        if not validate_tool_input(params, self.model_spec.input_schema).ok:
-            return _reply({'error': '参数不符合治理工具Schema'}, 'TOOL_INVALID_ARGUMENTS')
+        schema = self.model_spec.input_schema
+        validation = validate_tool_input(params, schema)
+        if not validation.ok:
+            issue = validation.issues[0]
+            if issue.keyword == 'additionalProperties':
+                return _reply({'error': '含未声明的治理参数。'}, 'TOOL_INVALID_ARGUMENTS',
+                              next_action='请移除多余参数，仅可使用 ' + '、'.join(schema['properties']) + '。')
+            expected = json.dumps(issue.expected, ensure_ascii=False)
+            correction = (f'请补充必填参数 {issue.path}，只查状态用 {self.model_spec.hints.examples[0]}。'
+                          if issue.keyword == 'required' else f'请按 {issue.keyword}={expected} 修正 {issue.path} 后重试。')
+            return _reply({'error': f'{issue.path} 不符合 {issue.keyword} 约束。', 'issues': [issue.to_dict()]},
+                          'TOOL_INVALID_ARGUMENTS', next_action=correction)
         try:
             if action == 'settle_stale_attempts':
                 return self._settle_stale_attempts(params)
