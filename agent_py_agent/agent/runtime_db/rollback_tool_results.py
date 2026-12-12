@@ -38,18 +38,6 @@ _BLOB_OWNER_VALUE = TOOL_RESULT_BLOB_SCHEMA
 _BLOB_PRIOR_KEY = "tool_result_blob_prior_schema_generation"
 _OUTCOME_SCHEMA = "managed_operation.v1"
 _PRIOR_GENERATIONS = frozenset({"absent", "0", "1"})
-_RECEIPT_KEYS = (
-    "state",
-    "owner",
-    "prior_generation",
-    "checked",
-    "converted",
-    "remaining",
-    "cursor",
-    "error_code",
-    "effect_outcome",
-    "next_action",
-)
 _CURSOR_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.:@-]+")
 
 

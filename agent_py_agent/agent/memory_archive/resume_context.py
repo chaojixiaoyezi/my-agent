@@ -208,10 +208,6 @@ def _has_resume_trigger(user_prompt: str) -> bool:
     return bool(_ID_PATTERN.search(text))
 
 
-def has_resume_trigger(user_prompt: str) -> bool:
-    return _has_resume_trigger(user_prompt)
-
-
 def _resume_args(query: str) -> SimpleNamespace:
 
     return SimpleNamespace(

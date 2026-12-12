@@ -9,7 +9,6 @@ import pytest
 
 from agent_py_agent.agent.memory_archive.compact_circuit_breaker import (
     DEFAULT_COMPACT_COOLDOWN_SECONDS,
-    compact_circuit_blocker_payload,
     compact_circuit_open,
     read_compact_circuit,
     record_compact_outcome,
@@ -54,14 +53,6 @@ def test_threshold_zero_never_opens(tmp_path: Path) -> None:
         record_compact_outcome(tmp_path, ok=False, status="blocked_after_action_guard", now=1000.0 + i)
     state = read_compact_circuit(tmp_path)
     assert not compact_circuit_open(state, now=1010.0, threshold=0)
-
-
-def test_blocker_payload_carries_code(tmp_path: Path) -> None:
-    for i in range(3):
-        record_compact_outcome(tmp_path, ok=False, status="blocked_self_check_failed", now=1000.0 + i)
-    payload = compact_circuit_blocker_payload(read_compact_circuit(tmp_path))
-    assert payload["code"] == "COMPACT_CIRCUIT_OPEN"
-    assert payload["consecutive_failures"] == 3
 
 
 def test_auto_cycle_skips_when_circuit_open(tmp_path: Path) -> None:

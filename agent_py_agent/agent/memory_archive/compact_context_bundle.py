@@ -105,11 +105,6 @@ def compact_context_bundle_summary(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def main_context_bundle_recommended_paths(payload: dict[str, Any]) -> list[str]:
-    ref = str(payload.get("ref", "") or "")
-    return [ref] if ref else []
-
-
 def _summary_payload(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "ref": str(path),
@@ -181,6 +176,5 @@ def _load_error(path: Path, exc: BaseException) -> dict[str, Any]:
 __all__ = [
     "compact_context_bundle_summary",
     "load_main_context_bundle_ref",
-    "main_context_bundle_recommended_paths",
     "main_context_bundle_source_refs",
 ]

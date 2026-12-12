@@ -487,12 +487,6 @@ def build_compact_apply_lineage(request: CompactApplyLineageRequest) -> dict[str
     }
 
 
-def finalize_apply_payload(request: CompactApplyFinalizeRequest) -> None:
-    """Attach validation outputs and write metadata plus ledgers."""
-    with locked_json_path(request.paths["ledger_jsonl"]):
-        _finalize_apply_payload_unlocked(request)
-
-
 def _finalize_apply_payload_unlocked(request: CompactApplyFinalizeRequest) -> None:
     _attach_compaction_gate(request.payload, request.restore_refs, request.work_state)
     self_check = _attach_self_check(request)
@@ -893,7 +887,6 @@ __all__ = [
     "compact_candidate_counts",
     "compact_risk_level",
     "compact_scope_hash",
-    "finalize_apply_payload",
     "ledger_record",
     "render_compact_context_markdown",
     "restore_refs_payload",
