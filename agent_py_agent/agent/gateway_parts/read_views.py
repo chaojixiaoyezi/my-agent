@@ -400,9 +400,16 @@ class ReadView:
     def _stale(self, entry: _Scope, snapshot: ViewSnapshot) -> bool:
         if entry.last_error or snapshot.applied_seq < entry.write_seq:
             return True
-        if time.monotonic() - snapshot.published_monotonic >= self.refresh_interval_seconds:
+        age = time.monotonic() - snapshot.published_monotonic
+        stamp = entry.stamp
+        if stamp is None:
+            return age >= self.refresh_interval_seconds
+        # 目录代次覆盖不了原地写；完整快照仍定期复核，缺口与冷启动沿用原刷新节拍。
+        if age >= self.refresh_interval_seconds and (
+            snapshot.coverage != "complete" or snapshot.stamp is None or age >= 60.0
+        ):
             return True
-        return entry.stamp is not None and _safe_stamp(entry.stamp) != snapshot.stamp
+        return _safe_stamp(stamp) != snapshot.stamp
 
     # 函数用途: 踢刷新线程并在上限内等待满足 done 的发布（或一次失败的构建），返回当时的快照。
     def _kick_and_wait(self, entry: _Scope, done: Callable[[ViewSnapshot], bool], timeout: float):
