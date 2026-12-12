@@ -207,7 +207,7 @@ def test_legacy_attention_wake_defers_when_history_index_read_is_busy(tmp_path, 
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-def test_deleted_route_exhausts_notice_attempts_and_releases_owner(tmp_path, owner, monkeypatch):
+def test_deleted_route_retains_retry_and_releases_owner_until_due(tmp_path, owner, monkeypatch):
     from agent_py_agent.agent.owner_wake_discovery import (
         _has_due_scheduler_fact,
         _retirement_scheduler_present,
@@ -233,10 +233,16 @@ def test_deleted_route_exhausts_notice_attempts_and_releases_owner(tmp_path, own
 
     notice, = repo.get_job(job['job_id'])['attention']['notices']
     assert (notice['status'], notice['attempts'], notice.get('last_status')) == (
-        'undelivered', NOTICE_ATTEMPTS_MAX_COUNT, 'no_route')
+        'pending', 1, 'no_route')
+    assert notice['retry_at'] > current
     assert not _attention_wakes(store) and not agent.delivery_service.sent
-    assert not _has_due_scheduler_fact(home)
-    assert not _retirement_scheduler_present(home, _RetirementRead(clock[0] + 30, home=home), current)
+    deadlines = []
+    assert not _has_due_scheduler_fact(home, deadline_out=deadlines)
+    assert notice['retry_at'] in deadlines
+    read = _RetirementRead(clock[0] + 30, home=home)
+    assert not _retirement_scheduler_present(home, read, current)
+    assert read.future_due == notice['retry_at']
+    assert _retirement_scheduler_present(home, _RetirementRead(clock[0] + 30, home=home), notice['retry_at'])
 
 
 @pytest.mark.parametrize('owner', OWNERS)

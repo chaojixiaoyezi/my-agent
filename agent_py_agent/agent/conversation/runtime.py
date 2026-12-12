@@ -33,7 +33,7 @@ from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 from ..runtime_errors import compact_error_message, fallback_error_code
-from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD
+from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD, request_attention_flush
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
 from ..settings.runtime_guard_config import runtime_guard_int
 from ..settings.thread_model_selection import is_model_configuration_unavailable
@@ -344,6 +344,7 @@ class ChannelMessageRuntime:
         from .goal_progress_fuse import reset_goal_progress_fuse
 
         reset_goal_progress_fuse(self.store, thread.thread_id)
+        request_attention_flush(self.runtime.agent)
         if request.get("run_background", True):
             self.runtime.run_once(
                 {
@@ -3536,7 +3537,7 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
             elif job_id != signal.root_task_id:
                 job_id = ''
             with bound_delivery_channels(agent, _configured_runtime_channels(runtime)):
-                flushed = not job_id or flush_attention(agent, job_id, expected_thread_id=target_thread_id)
+                flushed = not job_id or flush_attention(agent, job_id, now=current, expected_thread_id=target_thread_id)
             if flushed:
                 scheduler._mark_signal(signal, current, handled)
                 scheduler._wake_retry_after.pop(wake_id, None)
@@ -5408,13 +5409,41 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
         job = scheduler.scheduler_service.repository.get_job(job_id, include_deleted=True) if job_id else None
     except (OSError, ValueError, KeyError, LookupError):
         return False
-    return isinstance(job, dict) and job.get('status') != 'deleted'
+    return (isinstance(job, dict) and job.get('status') != 'deleted'
+            and signal.root_task_id not in (job.get('delivery_final') or {}))
+
+
+def _settle_lost_result(scheduler, signal):
+    from ..scheduler.alert_delivery import frozen_delivery_loss
+    from .background_delivery import flush_attention
+    from .required_user_action import required_notice
+
+    cached = cached_owner_delivery(signal)
+    if not cached or signal.root_task_id != signal.metadata.get('scheduler_run_id'):
+        return False
+    request = BackgroundRunRequest(thread_id=signal.thread_id, task_id=signal.root_task_id, reason=signal.reason,
+                                   wake_signal=signal.to_dict())
+    agent = scheduler.runtime.agent
+    if required_notice(agent, request) is not None:
+        return False
+    lost = frozen_delivery_loss(agent, request, frozen_owner_delivery(cached))
+    if lost is None:
+        return False
+    reason = '原通知会话的绑定已更换或解除，本轮结果未能送到那里。'
+    if not scheduler.scheduler_service.repository.record_terminal_delivery(
+            request.task_id, delivery_status='failed', delivery_reason=reason, lost=lost):
+        raise BlockingIOError('投递记录已变化，保留原唤醒重新核对')
+    flush_attention(agent, signal.metadata['scheduler_job_id'], channels=scheduler.runtime.channels)
+    return True
 
 
 # 硬门：没有冻结载荷就结案，绝不落到模型或业务工具执行路径。
 # 函数用途: 只重投已冻结的本轮结果，不领取调度、不执行任何业务。
 def _delivery_only_execution(scheduler, signal, *, now: float) -> _WakeExecution:
     refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
+    if refreshed is not None and _settle_lost_result(scheduler, refreshed):
+        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
+        return _WakeExecution(terminal=True)
     execution = _redeliver_frozen_wake(scheduler, refreshed, now=now) if refreshed is not None else None
     if execution is None:
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)

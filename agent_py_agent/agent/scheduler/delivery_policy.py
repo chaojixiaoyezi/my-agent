@@ -186,7 +186,27 @@ def validate_repository_delivery(repository, raw):
     policy = normalize_delivery(raw)
     if not policy.get('targets'):
         return policy
-    return validate_delivery_targets(_repository_delivery_agent(repository), policy)
+    agent = _repository_delivery_agent(repository)
+    available = {row['binding_id']: row for row in available_delivery_targets(agent)}
+    targets = []
+    for spec in policy['targets']:
+        if spec['target_kind'] == 'channel_binding':
+            row = verified_target_row(available, spec)
+            # 只有管理员身份的代次会改变引用。保存已经核实的三元组给提醒，冻结结果仍须验证原代次。
+            if not row['local'] and agent.home_paths.owner_kind == 'main':
+                spec = {**spec, **{k: row[k] for k in ('channel', 'account_id', 'chat_id') if row[k]}}
+        targets.append(spec)
+    return {**policy, 'targets': targets}
+
+
+def verified_notice_target(available, target):
+    """旧引用只有在同一 owner 的活跃目录中精确匹配同一人、同一会话时才可恢复。"""
+    fields = ('channel', 'account_id', 'chat_id')
+    if target['binding_id'] not in available and all(target.get(key) for key in fields):
+        matches = [row for row in available.values() if all(row[key] == target[key] for key in fields)]
+        if len(matches) == 1:
+            return matches[0]
+    return verified_target_row(available, target)
 
 
 # LLM: 与仓库写前验证复用同一准确owner/home及认证账，不创建Agent或新身份。

@@ -578,7 +578,7 @@ class _SchedulerJobOperations:
             now=current,
         ))
         from .delivery_policy import validate_repository_delivery
-        validate_repository_delivery(self, normalized.get("delivery"))
+        normalized["delivery"] = validate_repository_delivery(self, normalized.get("delivery"))
         for rule in normalized.get("rules", []):
             validate_repository_delivery(self, rule.get("delivery"))
         from .event_source_lifecycle import validate_event_job
@@ -653,7 +653,7 @@ class _SchedulerJobOperations:
                 base = single_job_before_restore(job)
             updated = sync_definition_generations(_updated_job(base, patch, now=current), job)
             from .delivery_policy import validate_repository_delivery
-            validate_repository_delivery(self, updated.get("delivery"))
+            updated["delivery"] = validate_repository_delivery(self, updated.get("delivery"))
             for rule in updated.get("rules", []):
                 validate_repository_delivery(self, rule.get("delivery"))
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
@@ -766,7 +766,7 @@ class _SchedulerJobOperations:
     # P1-1：本轮已按执行结果收口、投递记为 pending 时，同一唤醒重投完成后把最终投递状态记到原 job 的有界映射
     #   （终态历史每个 run 只有一行，不改写）；history() 读出时按它补上最终状态。只接受本 owner 仍为 pending 的终态。
     # 函数用途: 记录已结束运行的最终投递状态，返回是否写入。
-    def record_terminal_delivery(self, run_id, *, delivery_status, delivery_reason):
+    def record_terminal_delivery(self, run_id, *, delivery_status, delivery_reason, lost=None):
         with self._mutation_scope() as (store, admission):
             if not run_id or run_id in store["runs"]:
                 return False
@@ -779,6 +779,27 @@ class _SchedulerJobOperations:
             if terminal is None or terminal.get("owner") != self.owner or not isinstance(job, dict):
                 return False
             now = time.time()
+            if lost is not None:
+                from .monitor_attention import queue_delivery_failure
+                # 旧唤醒、并发补账和已外发路线都不能被较早的失效观察覆盖。
+                if (job.get('status') == 'deleted' or terminal.get('wake_signal_id') != lost.wake_id
+                        or run_id in (job.get('delivery_final') or {})):
+                    return False
+                if lost.event_key:
+                    outbox = job.get('delivery_outbox') or {}
+                    key = f'{run_id}:{lost.event_key}'
+                    targets = outbox.get(key)
+                    if not targets or targets != lost.receipts:
+                        return False
+                    for row in targets.values():
+                        if row.get('state') == 'pending' and not row.get('external_sent'):
+                            row.update(state='superseded', delivery_status='failed', updated_at=now,
+                                       error_code='SCHEDULE_DELIVERY_TARGET_UNAUTHORIZED')
+                        row['run_delivery_complete'] = True
+                    _compact_delivery_outbox(outbox, key)
+                job = queue_delivery_failure(job, run_id, delivery_reason, now)
+                job['version'] += 1
+                update_attention_due(store, job, now)
             final = {key: value for key, value in (job.get("delivery_final") or {}).items() if key != run_id}
             final[run_id] = {"delivery_status": str(delivery_status), "delivery_reason": str(delivery_reason),
                              "at": now}
@@ -2017,12 +2038,18 @@ class _SchedulerRunOperations:
             batches = _notice_batches(store)
             if batches.get(frozen['route']) != frozen:
                 return
+            checked_routes = {}
             for key, ids in frozen['members'].items():
                 job, _ = self._parse_job(store['jobs'].get(key))
                 if job is None:
                     continue
                 if status == 'no_route' and expected_versions is not None and job['version'] != expected_versions.get(key):
                     continue
+                if expected_versions is None or job['version'] == expected_versions.get(key):
+                    if member_routes is not None and key in member_routes:
+                        checked_routes[key] = member_routes[key]
+                    elif status != 'deferred' and not (job.get('delivery') or {}).get('targets'):
+                        checked_routes[key] = (frozen['route'],)
                 result = status
                 if member_routes is not None and key in member_routes:
                     result = dict.fromkeys(member_routes[key])
@@ -2030,10 +2057,10 @@ class _SchedulerRunOperations:
                 updated = record_notice_results(job, dict.fromkeys(ids, result), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)
-            # 成员已投递、删除或耗尽次数时移除旧批次，绑定迁移也不能留下永久冻结记录。
+            # 已迁移的目的地不再拥有此成员。未核对或并发换版的其它成员仍保留原批次。
             for route, batch in list(batches.items()):
                 if not any(r['status'] == 'pending' and r['notice_id'] in ids and route_notice_pending(r, route)
-                           for key, ids in batch['members'].items()
+                           for key, ids in batch['members'].items() if key not in checked_routes or route in checked_routes[key]
                            for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
                     del batches[route]
             if batches:

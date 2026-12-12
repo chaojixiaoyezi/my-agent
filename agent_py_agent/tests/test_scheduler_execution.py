@@ -74,8 +74,9 @@ def test_isolated_execution_does_not_load_origin_history_and_redelivery_does_not
     assert case.store.tasks.load(run["run_id"]).thread_id == run["thread_id"]
 
 
-def test_origin_reset_keeps_frozen_delivery_without_guessing_new_thread(tmp_path):
-    case = execution_case(tmp_path)
+@pytest.mark.parametrize('feishu_owner', [False, True])
+def test_origin_reset_explains_failure_without_guessing_new_thread(tmp_path, feishu_owner):
+    case = execution_case(tmp_path, feishu_owner=feishu_owner)
     case.scheduler.tick(now=1000)
     # 使用原 ThreadStore 创建和绑定变更真实索引，模拟同一通道换到新会话。
     case.store.threads._create({"channel": "feishu", "channel_conversation_id": "chat-isolated", "channel_user_id": "open-1",
@@ -83,8 +84,13 @@ def test_origin_reset_keeps_frozen_delivery_without_guessing_new_thread(tmp_path
     case.channels.status = "sent"
     case.scheduler.tick(now=delivery_retry_at(case, case.signal))
     assert len(case.backend.prompts) == 1 and len(case.channels.attempts) == 1
-    pending = case.store.wakes.pending_one(case.signal.wake_signal_id)
-    assert pending is not None and pending.metadata["owner_delivery"]["content"] == "已按计划完成。"
+    assert case.store.wakes.pending_one(case.signal.wake_signal_id) is None
+    history, errors = case.agent.scheduler_repository.history()
+    assert not errors and history[0]['response'] == "已按计划完成。"
+    assert history[0]['delivery_status'] == 'failed' and '绑定' in history[0]['delivery_reason']
+    # 没有可证实的个人主会话，仅保留原因，不用旧会话或新占用者接收原文。
+    notice, = case.agent.scheduler_repository.get_job(case.job['job_id'])['attention']['notices']
+    assert '绑定' in notice['text'] and '回复' in notice['text'] and '已按计划完成' not in notice['text']
 
 
 def test_repeated_materialization_preserves_compact_and_model_selection(tmp_path):
