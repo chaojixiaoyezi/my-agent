@@ -91,6 +91,7 @@ def _run_saved_script(agent: SimpleAgent, script_id: str, interpreter: str):
     code = "print('{}')" if interpreter == "python3" else "printf '{}\\n'"
     saved = tool.execute({
         "action": "save",
+        "effects": "read_only",
         "script_id": script_id,
         "description": "测试描述",
         "code": code,

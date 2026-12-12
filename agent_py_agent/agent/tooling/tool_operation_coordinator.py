@@ -804,7 +804,7 @@ def _unknown_claim_result(
     result = _operation_error(
         request.tool_name,
         "TOOL_OPERATION_OUTCOME_UNKNOWN",
-        "此前执行可能已经产生副作用，但目标系统尚未给出可证明的终态；本次调用未执行，系统不会自动重做，请人工核验目标系统状态。",
+        "此前相同操作可能已生效，本次未执行。请先只读核对目标系统的结果，确认前不要重做。",
         reported_error_code=reported,
     )
     if prior.next_action:

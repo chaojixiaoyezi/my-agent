@@ -924,7 +924,7 @@ def test_scripts_list_keeps_readable_scripts_when_one_record_is_broken(tmp_path)
     from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 
     tool = ScriptsTool(tmp_path)
-    registered = tool.execute({'action': 'save', 'script_id': 'good_one', 'code': 'print("{}")\n',
+    registered = tool.execute({'action': 'save', 'effects': 'read_only', 'script_id': 'good_one', 'code': 'print("{}")\n',
                                'description': '可读脚本'})
     assert registered.ok, registered.output
     broken = tmp_path / 'scripts' / 'broken_one'

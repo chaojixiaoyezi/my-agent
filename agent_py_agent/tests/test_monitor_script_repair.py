@@ -51,7 +51,8 @@ with open("cursor", "wb") as f:
 class _Recorder(EchoBackend):
     name = 'repair-test'
 
-    def __init__(self, code):
+    def __init__(self, code, effects):
+        self.effects = effects
         self.code = code
         self.prompts = []
 
@@ -61,7 +62,7 @@ class _Recorder(EchoBackend):
             return ModelResponse(text='上游暂时不可用。', backend=self.name)
         text = '已提交修复。'
         if len(self.prompts) == 1:
-            payload = {'action': 'save', 'script_id': 'probe',
+            payload = {'action': 'save', 'effects': self.effects, 'script_id': 'probe',
                        'description': '修好巡检，只保存进度', 'code': self.code}
             return ModelResponse(text='', backend=self.name, tool_use_blocks=[
                 {'id': 'repair', 'name': 'scripts', 'input': payload}])
@@ -122,7 +123,7 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
     channels.status = 'sent' if kind == 'user' else 'not_applicable'
     agent.scheduler_service.monitor_jitter_window_seconds = 0
     fixed = {'fixed': 'print(\'{"ok":true}\')\n', 'incomplete': 'open("cursor", "w").write("1")\n'}.get(case, _FIXED)
-    model = agent.backend = _Recorder(None if case == 'transient' else fixed)
+    model = agent.backend = _Recorder(None if case == 'transient' else fixed, "external" if case == "incomplete" else "read_only")
     runtime = BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': runtime.store,
                                              'scheduler_service': agent.scheduler_service})
@@ -227,7 +228,7 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         refused = spaces._tool(space, 'scripts', {'action': 'save', 'script_id': 'probe', 'repair': choice})
         assert not refused.ok and refused.error_code == 'ASSET_CHANGE_APPROVAL_REQUIRED'
         agent._current_run_params = bound
-        scripts(action='save', description='用户手动修改', code='print(7)\n')
+        scripts(action='save', effects='read_only', description='用户手动修改', code='print(7)\n')
         stale = spaces._tool(space, 'scripts', {'action': 'save', 'script_id': 'probe', 'repair': choice})
         assert not stale.ok and stale.error_code == 'ASSET_REVISION_CONFLICT'
         scripts(action='save', repair={**choice, 'decision': 'pause'})
@@ -272,6 +273,7 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
                                                 'repair': {**choice, 'decision': 'auto'}})
         assert not replay.ok and replay.error_code == 'ASSET_REVISION_CONFLICT'
     assert ScriptStore(home).get_script('probe')['code'] == fixed
+    assert ScriptStore(home).get_script('probe')['metadata']['effects'] == model.effects
     assert bool(repo.get_job(job_id).get('allow_self_repair')) == (decision == 'auto')
     spaces._release(space)
     tick()
@@ -282,7 +284,7 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
     if case == 'fixed' and kind == 'user':
         # 确认“以后自动修”在下一次真实故障生效，不能仅改投影。
         _foreground(space)
-        _save_script(space, 'probe', broken)
+        _save_script(space, 'probe', broken, effects='read_only')
         spaces._release(space)
         model.prompts.clear()
         tick()

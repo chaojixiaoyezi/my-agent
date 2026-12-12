@@ -44,6 +44,7 @@ def test_scripts_tool_compact_spec_under_token_budget_and_five_actions():
         "limit",
         "offset",
         "repair",
+        "effects",
         "script_id",
         "description",
         "code",
@@ -76,6 +77,7 @@ def test_feishu_user_save_find_view_run_and_delete(tmp_path):
         "scripts",
         {
             "action": "save",
+            "effects": "read_only",
             "script_id": "order_anomaly_check",
             "description": "巡检异常订单状态，没有异常时静默不打印，发现异常时输出摘要。",
             "code": (
@@ -91,12 +93,13 @@ def test_feishu_user_save_find_view_run_and_delete(tmp_path):
     saved_body = json.loads(saved.output)
     assert saved_body["saved"] is True and saved_body["script_id"] == "order_anomaly_check"
 
-    # Replace via save again (no expected_revision or effects required)
+    # Replace via save again (no expected_revision required)
     replaced = _tool(
         space,
         "scripts",
         {
             "action": "save",
+            "effects": "read_only",
             "script_id": "order_anomaly_check",
             "description": "巡检异常订单状态（v2），无异常不输出。",
             "code": (
@@ -193,7 +196,7 @@ def test_drawer_persists_across_runs_with_credentials_and_delete_removes_it(tmp_
     assert _tool(
         space,
         "scripts",
-        {"action": "save", "script_id": "cursor_sync", "description": "保存增量游标到持久化抽屉", "code": code},
+        {"action": "save", "effects": "external", "script_id": "cursor_sync", "description": "保存增量游标到持久化抽屉", "code": code},
     ).ok
 
     run1 = _tool(space, "scripts", {"action": "run", "script_id": "cursor_sync", "credentials": [PORTAL]})
@@ -240,7 +243,7 @@ def test_legacy_declared_systems_bound_explicit_credentials_and_save_keeps_disab
     _no_secret(space, allowed.output, refused.output)
 
     store.set_enabled("legacy_portal", False)
-    saved = _tool(space, "scripts", {"action": "save", "script_id": "legacy_portal",
+    saved = _tool(space, "scripts", {"action": "save", "effects": "read_only", "script_id": "legacy_portal",
                                      "description": "改一下说明", "code": "print('still ok')\n"})
     assert saved.ok, saved.output
     assert store.get_script("legacy_portal")["enabled"] is False
@@ -276,7 +279,7 @@ def test_two_credentials_reach_child_via_tool_and_run_fixed_script(tmp_path):
     assert _tool(
         space,
         "scripts",
-        {"action": "save", "script_id": "dual_login", "description": "先后登录门户 A 与日志系统 B", "code": code},
+        {"action": "save", "effects": "read_only", "script_id": "dual_login", "description": "先后登录门户 A 与日志系统 B", "code": code},
     ).ok
 
     # 1. Via host tool-call path (used by model and scheduler pre_script)
@@ -299,6 +302,7 @@ def test_two_credentials_reach_child_via_tool_and_run_fixed_script(tmp_path):
         "scripts",
         {
             "action": "save",
+            "effects": "read_only",
             "script_id": "single_legacy_param",
             "description": "兼容旧单凭据参数",
             "code": (
@@ -361,6 +365,7 @@ def test_precise_prestart_and_runtime_errors_never_mask_as_outcome_unknown(tmp_p
         "scripts",
         {
             "action": "save",
+            "effects": "external",
             "script_id": "step_fail_probe",
             "description": "模拟步骤失败的固定脚本",
             "code": (
@@ -445,7 +450,7 @@ def test_precise_prestart_and_runtime_errors_never_mask_as_outcome_unknown(tmp_p
     # Distinct error codes across the 4 pre-start error categories
     assert len({missing_cred.error_code, unknown_script.error_code, bad_inputs.error_code, no_ctx.error_code}) == 4
 
-    # 允许出站且未声明副作用的脚本：保留原始错误，退出码不能替外部操作结算。
+    # 允许出站且可能外写的脚本：保留原始错误，退出码不能替外部操作结算。
     uncertain = _tool(space, "scripts", {"action": "run", "script_id": "step_fail_probe"})
     details = uncertain.metadata["handler_details"]
     assert not uncertain.ok and not uncertain.retryable
@@ -537,6 +542,7 @@ def test_legacy_script_with_data_sources_still_runs_and_preserves_sources_on_sav
         "scripts",
         {
             "action": "save",
+            "effects": "read_only",
             "script_id": "legacy_ds_report",
             "description": "保留旧数据源连接并输出配置与查询结果",
             "code": (
@@ -566,6 +572,7 @@ def test_cross_build_save_on_new_tree_loads_and_runs_on_1208_base155(tmp_path):
         "scripts",
         {
             "action": "save",
+            "effects": "read_only",
             "script_id": "cross_build_probe",
             "description": "验证 12-11 保存的固定脚本在 12-08 (155d6e71a) 可正常加载与运行",
             "code": (

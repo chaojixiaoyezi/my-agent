@@ -440,7 +440,7 @@ def _seed_script(case, code=_SOURCE, *, inputs=(), book=None):
     )
     saved = case.store.save_script(descriptor, code)
     if book is not None:
-        args = {'action': 'save', 'script_id': 'sample', 'description': '测试描述', 'code': code}
+        args = {'action': 'save', 'effects': 'read_only', 'script_id': 'sample', 'description': '测试描述', 'code': code}
         result, value = _wire(case, args)
         assert result.ok, value
         _observe(case, book, args, result, 'save')

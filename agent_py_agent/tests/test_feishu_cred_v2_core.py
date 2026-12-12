@@ -720,7 +720,7 @@ def test_renamed_owner_card_retires_old_alias_and_reference(card_tool, explicit_
     probe = ('import json, os\n'
              'with open(os.environ["MY_AGENT_CREDENTIAL_FILE"]) as f:\n'
              f'    print({{{old!r}: "retired", {new!r}: "current"}}[json.load(f)["credential_ref"]])\n')
-    assert pool._tool(tool, "scripts", {"action": "save", "script_id": "probe", "description": "核对卡片",
+    assert pool._tool(tool, "scripts", {"action": "save", "effects": "read_only", "script_id": "probe", "description": "核对卡片",
                                         "code": probe}).ok
 
     def run(alias):
