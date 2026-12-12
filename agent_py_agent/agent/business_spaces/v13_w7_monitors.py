@@ -15,7 +15,6 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ..assets.datasource_store import DatasourceStore
 from ..assets.script_store import ScriptStore
 from ..assets.script_store_support import delivery_scheduler
 from ..assets.skill_adapter import get_owner_skill_descriptor
@@ -88,7 +87,7 @@ def _epoch(value):
 # LLM: 私有 owner 字段不能进入闭合 MonitorRule DTO。
 # 函数用途: 投影规则的完整公开字段。
 def _view(row):
-    result = {key: deepcopy(value) for key, value in row.items() if key != 'owner_id' and not key.startswith('_')}
+    result = {key: deepcopy(value) for key, value in row.items() if key not in ('owner_id', 'datasource_ids') and not key.startswith('_')}
     if row.get('_scheduler_pending', {}).get('deleting') or row.get('schedule') is None:
         result['scheduler_job_id'] = None
     return result
@@ -126,15 +125,13 @@ def _schedule(value):
 
 
 # LLM: 引用检查只读，不测试连接、读取秘密或执行脚本。
-# 函数用途: 核验本 owner 的脚本、Skill、数据源和 MITRE 引用。
+# 函数用途: 核验本 owner 的脚本、Skill 和 MITRE 引用。
 def _references(call, row):
     try:
         if row.get('script_id') is not None and ScriptStore(call.owner_home).get_script(row['script_id']) is None:
             raise FileNotFoundError('script')
         for skill_id in row.get('skill_ids', []):
             get_owner_skill_descriptor(call.owner_home, skill_id)
-        for datasource_id in row.get('datasource_ids', []):
-            DatasourceStore(call.owner_home).get_datasource_spec(datasource_id)
     except (FileNotFoundError, KeyError) as error:
         raise HostAPIError('RESOURCE_NOT_FOUND', 404) from error
     except ValueError as error:
@@ -177,8 +174,8 @@ def _assistant(call, space_id):
 # 函数用途: 渲染原生调度或单次工作的检测定义。
 def _instruction(row):
     fields = ('rule_id', 'space_id', 'name', 'severity', 'query', 'script_id',
-              'skill_ids', 'datasource_ids', 'exclusions')
-    return '按以下结构化规则使用固定脚本、已授权 Skill 与数据源执行检测；遵守排除项，不扩大权限。\n' + canonical_json(
+              'skill_ids', 'exclusions')
+    return '按以下结构化规则使用固定脚本与已授权 Skill 执行检测；遵守排除项，不扩大权限。\n' + canonical_json(
         {key: row[key] for key in fields if key in row})
 
 
@@ -400,7 +397,7 @@ def create_rule(call, *, origin='manual', commit=None):
            'description': params.get('description', ''), 'enabled': params.get('enabled', False),
            'severity': params['severity'], 'query': params['query'], 'schedule': _schedule(params.get('schedule')),
            'script_id': params.get('script_id'), 'skill_ids': params.get('skill_ids', []),
-           'datasource_ids': params.get('datasource_ids', []), 'mitre_techniques': params.get('mitre_techniques', []),
+           'mitre_techniques': params.get('mitre_techniques', []),
            'tags': params.get('tags', []), 'exclusions': [], 'origin': origin,
            'scheduler_job_id': None, 'last_run': None, 'revision': 1, 'created_at': at, 'updated_at': at}
     _mirror_limits(row)

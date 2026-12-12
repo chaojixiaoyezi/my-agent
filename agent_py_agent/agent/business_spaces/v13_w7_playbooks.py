@@ -479,7 +479,6 @@ def _scoped_targets(call, space_id):
             if workflow is not None:
                 descriptor = workflow.descriptor.to_dict()
                 result.extend(descriptor['access_targets'])
-                result.extend(descriptor['data_sources'])
         cursor = page['next_cursor']
         if cursor is None:
             break
@@ -494,7 +493,6 @@ def _scoped_targets(call, space_id):
         if (meta.get('space_id') == space_id or space_id in meta.get('space_ids', [])
                 or script['id'] in linked):
             result.extend(script.get('access_targets', []))
-            result.extend(script.get('data_sources', []))
     return result
 
 
@@ -510,16 +508,14 @@ def _scope_check(call, selected):
         return {'in_scope': False, 'reasons': ['目标检查需要明确业务空间']}
     space = _space(call)
     allowed = _scoped_targets(call, space['space_id'])
-    keys = ('target_id', 'datasource_id', 'source_id', 'endpoint', 'host_id', 'host', 'ip', 'url')
+    keys = ('target_id', 'endpoint', 'host_id', 'host', 'ip', 'url')
     matches = []
     for row in allowed:
-        fields = {**row.get('extra', {}), **row.get('query_scope', {}), **row}
-        if 'source_id' in fields:
-            fields['datasource_id'] = fields['source_id']
+        fields = {**row.get('extra', {}), **row}
         if (any(key in target and target[key] == fields.get(key) for key in keys)
                 and all(key in fields and value == fields[key] for key, value in target.items())):
             matches.append(row)
-    return {'in_scope': bool(matches), 'reasons': [] if matches else ['目标不在该空间已声明的数据源或访问范围']}
+    return {'in_scope': bool(matches), 'reasons': [] if matches else ['目标不在该空间已声明的访问范围']}
 
 
 # LLM: Schema 和范围只做纯预检；目录可见不签发执行或审批许可。

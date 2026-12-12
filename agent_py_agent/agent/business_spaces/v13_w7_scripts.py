@@ -138,7 +138,7 @@ def project_script(record, *, detail=False):
     if detail:
         result.update({'code': record['code'], 'entrypoint': record['entrypoint'],
             'interpreter': record['interpreter'], 'timeout_seconds': record['timeout_seconds'],
-            'io_contract': record['io_contract'], 'data_sources': record.get('data_sources', [])})
+            'io_contract': record['io_contract']})
     return redact_sensitive_value(result)
 
 
