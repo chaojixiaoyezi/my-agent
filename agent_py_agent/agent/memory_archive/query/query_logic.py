@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,30 +24,23 @@ from .resume_guidance import ResumeGuidanceRequest, build_resume_guidance
 
 __all__ = [
     "ArchiveFilterOptions",
-    "ArchiveQueryRequest",
-    "ArchiveQueryResponse",
     "CollectArchiveRecordsParams",
     "FilterArchiveRecordsParams",
-    "RawArchiveCollectOptions",
-    "ResumeContext",
     "ResumeGuidanceRequest",
     "apply_filters",
     "archive_filters_from_args",
     "build_resume_guidance",
     "collect_archive_records",
     "collect_gateway_payloads",
-    "collect_raw_archive_records",
     "collect_resume_task_ids",
     "collect_task_payloads",
     "evaluate_filters",
-    "execute_archive_query",
     "filter_by_fields",
     "filter_by_level",
     "filter_by_query_text",
     "filter_by_time_window",
     "filter_archive_records",
     "local_hit_payload",
-    "paginate_records",
     "resume_local_query",
     "strip_sort_keys",
     "task_recovery_read_paths",
@@ -81,98 +74,6 @@ class ArchiveFilterOptions:
     level: int | None = None
 
 
-@dataclass
-class ArchiveQueryRequest:
-    """normalized query parameters for archive search."""
-
-    query: str = ""
-    since: str | None = None
-    until: str | None = None
-    level: int | None = None
-    layer: str = "all"
-    date_key: str | None = None
-    limit: int = 100
-    filters: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass
-class ArchiveQueryResponse:
-    """normalized archive search response with pagination info."""
-
-    records: list[dict[str, Any]] = field(default_factory=list)
-    total: int = 0
-    page: int = 1
-    page_size: int = 100
-    has_more: bool = False
-
-    @property
-    def pages(self) -> int:
-        """Return total number of pages."""
-        if self.page_size <= 0:
-            return 1
-        return (self.total + self.page_size - 1) // self.page_size
-
-
-@dataclass(frozen=True)
-class RawArchiveCollectOptions:
-    layer: str
-    date_key: str | None
-    limit: int
-    level: int | None = None
-
-
-@dataclass
-class ResumeContext:
-    """context object for memory resume operations."""
-
-    archive_matches: list[dict[str, Any]] = field(default_factory=list)
-    local_hits: list[dict[str, Any]] = field(default_factory=list)
-    task_payloads: list[dict[str, Any]] = field(default_factory=list)
-    gateway_payloads: list[dict[str, Any]] = field(default_factory=list)
-    guidance: dict[str, Any] = field(default_factory=dict)
-
-
-def execute_archive_query(
-    root: Path,
-    request: ArchiveQueryRequest,
-) -> ArchiveQueryResponse:
-
-    records = collect_raw_archive_records(
-        root,
-        RawArchiveCollectOptions(request.layer, request.date_key, request.limit, request.level),
-    )
-    filtered = apply_filters(
-        records,
-        ArchiveFilterOptions(
-            query=request.query,
-            filters=request.filters,
-            since=request.since,
-            until=request.until,
-            level=request.level,
-        ),
-    )
-    return paginate_records(
-        filtered,
-        page=request.page if hasattr(request, "page") else 1,
-        page_size=request.page_size if hasattr(request, "page_size") else 100,
-    )
-
-
-def collect_raw_archive_records(
-    root: Path,
-    options: RawArchiveCollectOptions,
-) -> list[dict[str, Any]]:
-    return collect_archive_records(
-        root,
-        params=CollectArchiveRecordsParams(
-            layer=options.layer,
-            date_key=options.date_key,
-            limit=options.limit,
-            level=options.level,
-        ),
-    )
-
-
 def apply_filters(
     records: list[dict[str, Any]],
     options: ArchiveFilterOptions,
@@ -182,26 +83,6 @@ def apply_filters(
         for record in records
         if evaluate_filters(record, options=options)
     ]
-
-
-def paginate_records(
-    records: list[dict[str, Any]],
-    *,
-    page: int = 1,
-    page_size: int = 100,
-) -> ArchiveQueryResponse:
-
-    total = len(records)
-    start = (page - 1) * page_size
-    end = start + page_size
-    page_records = records[start:end]
-    return ArchiveQueryResponse(
-        records=page_records,
-        total=total,
-        page=page,
-        page_size=page_size,
-        has_more=end < total,
-    )
 
 
 def collect_archive_records(
