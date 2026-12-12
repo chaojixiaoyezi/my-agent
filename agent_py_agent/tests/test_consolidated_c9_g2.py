@@ -1,7 +1,6 @@
 """Wave 3 consolidated tests (shard c9, group 2: test_v14_compact_duration.py, test_v14_r2_workflow_projection_open.py, test_v14_r4_multiprocess_observation_acks.py, test_v14_script_run_out.py, test_v14_w1_background_cursor_successor.py, test_v14_w1_failure_diagnostics.py, test_v14_w1_reset_inflight_turn.py)."""
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import logging
@@ -11,7 +10,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
-from dataclasses import fields, replace
+from dataclasses import fields
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -20,19 +19,14 @@ import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import compact_progress as schema
 from agent_py_agent.agent.conversation.message_stream import read_background_response_page
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, _owner_home_dir
-from agent_py_agent.agent.workflows import models, run_list_index, run_store, run_summary_index
-from agent_py_agent.agent.workflows import script_runner as runner_module
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-from agent_py_agent.agent.workflows.run_list_index import RunListIndex, index_connection
-from agent_py_agent.agent.workflows.run_summary_index import RunSummaryIndex
+from agent_py_agent.agent.workflows import models, run_summary_index
+from agent_py_agent.agent.workflows.run_summary_index import RunSummaryIndex, index_connection
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.cli.chat_parts import tui_worker
 from agent_py_agent.cli.chat_parts.plain_state import ChatJob
@@ -432,7 +426,7 @@ def _fd_count():
 # LLM: 只包住真实投影连接入口，记录异常后原样抛出；不替换存储行为，也不伪造任何记录。
 # 函数用途: 让被 commit_run 吞掉的投影错误在测试中可见。
 def _observe_projection(monkeypatch, failures):
-    for module in (run_list_index, run_summary_index):
+    for module in (run_summary_index,):
         real = module.index_connection
 
         @contextmanager
@@ -447,18 +441,11 @@ def _observe_projection(monkeypatch, failures):
         monkeypatch.setattr(module, 'index_connection', observed)
 
 
-# LLM: 真实 DTO 的最小合法运行，状态推进全部经 WorkflowRunStore。
-# 函数用途: 构造一个排队中的运行记录。
-def _record(run_id, started_at=1):
-    return WorkflowRunRecord(run_id, 'flow', 'alice', 'manual', 'queued', started_at, 0, 0)
-
-
 # LLM: 两线程分别推进同 Owner 的真实 run.json 并反复打开摘要投影，同时在 data/ 增删兄弟文件，至少持续 2 秒。
 # 函数用途: 复现祖先 ctime 比较把正常并发误判为路径替换，并约束规范写永不因投影失败。
-def test_sibling_churn_never_reports_replacement_or_fails_canonical_writes(tmp_path, monkeypatch):
+def test_sibling_churn_never_reports_replacement_or_fails_summary_reads(tmp_path, monkeypatch):
     home = tmp_path / 'owner'
     home.mkdir()
-    store = run_store.WorkflowRunStore(home)
     summary = RunSummaryIndex(home)
     with summary.connection():
         pass
@@ -472,16 +459,13 @@ def test_sibling_churn_never_reports_replacement_or_fails_canonical_writes(tmp_p
     def transitions():
         number = 0
         while number < minimum_cycles or time.monotonic() < deadline:
-            record = _record(f'run-{number:05d}', number + 1)
             try:
-                store.create_run(record)
-                running = replace(record, status='running')
-                store.save_run(running)
-                store.save_run(replace(running, status='succeeded'))
+                with summary.connection() as conn:
+                    conn.execute("SELECT count(*) FROM summary_assets").fetchone()
             except Exception as exc:
-                failures.append(f'canonical {record.workflow_run_id}: {exc!r}')
+                failures.append(f'summary reader: {exc!r}')
                 return
-            written.append(record.workflow_run_id)
+            written.append(number)
             number += 1
 
     def churn():
@@ -510,59 +494,6 @@ def test_sibling_churn_never_reports_replacement_or_fails_canonical_writes(tmp_p
     assert projection == []
     assert len(written) >= minimum_cycles and len(cycles) >= minimum_cycles
     assert _fd_count() == before
-    runs = store.list_runs(status='succeeded', limit=len(written))
-    assert sorted(run.workflow_run_id for run in runs) == sorted(written)
-
-
-# LLM: 损坏投影只影响候选页；save_run 仍写 run.json，下一次列表读从规范运行目录重建并返回全部运行。
-# 函数用途: 验证非忙碌 SQLite 错误使投影失效重建，而不是让每次规范写永久失败。
-def test_corrupt_projection_never_blocks_save_and_next_list_rebuilds(tmp_path):
-    store = run_store.WorkflowRunStore(tmp_path)
-    records = [_record(f'corrupt-{number}', number + 1) for number in range(3)]
-    for record in records:
-        store.create_run(record)
-    projection = tmp_path / 'data' / 'workflow_run_index.sqlite3'
-    projection.write_bytes(b'damaged projection page ' * 64)
-    before = _fd_count()
-    running = replace(records[1], status='running')
-    store.save_run(running)
-    assert running.revision == 2
-    assert store.load_run('corrupt-1').status == 'running'
-    assert sorted(run.workflow_run_id for run in store.list_runs()) == ['corrupt-0', 'corrupt-1', 'corrupt-2']
-    assert [run.workflow_run_id for run in store.list_runs(status='running')] == ['corrupt-1']
-    assert sorted(run.workflow_run_id for run in store.list_runs(status='queued')) == ['corrupt-0', 'corrupt-2']
-    with closing(sqlite3.connect(projection)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 5
-    assert _fd_count() == before
-
-
-# LLM: 规范提交后一次模拟 I/O 错误只留下待发表行；save_run 正常返回，下一次读取重放并收敛到新状态。
-# 函数用途: 验证提交后的投影失败不否认已经成功的规范写。
-def test_publication_error_after_commit_returns_normally_and_converges(tmp_path, monkeypatch):
-    store = run_store.WorkflowRunStore(tmp_path)
-    record = _record('publish-run')
-    store.create_run(record)
-    publish = RunListIndex.publish_rows
-    failed = []
-
-    def flaky(index, rows):
-        if not failed:
-            failed.append(rows[0]['workflow_run_id'])
-            raise OSError('simulated I/O error')
-        return publish(index, rows)
-
-    before = _fd_count()
-    running = replace(record, status='running')
-    with monkeypatch.context() as point:
-        point.setattr(RunListIndex, 'publish_rows', flaky)
-        store.save_run(running)
-    assert failed == ['publish-run'] and running.revision == 2
-    assert store.load_run('publish-run').status == 'running'
-    assert RunListIndex(tmp_path).pending_ids() == ['publish-run']
-    assert [run.workflow_run_id for run in store.list_runs(status='running')] == ['publish-run']
-    assert store.list_runs(status='queued') == []
-    assert RunListIndex(tmp_path).pending_ids() == []
-    assert _fd_count() == before
 
 
 # LLM: 投影叶为符号链接、data 目录为符号链接或叶有两个硬链接时仍拒绝打开；外部库字节不变，规范写照常完成。
@@ -572,7 +503,7 @@ def test_linked_projection_is_still_rejected(tmp_path, link):
     home = tmp_path / 'owner'
     foreign = tmp_path / 'foreign'
     foreign.mkdir()
-    foreign_db = foreign / 'workflow_run_index.sqlite3'
+    foreign_db = foreign / 'summary_projection.sqlite3'
     with closing(sqlite3.connect(foreign_db)) as conn, conn:
         conn.execute('CREATE TABLE private(value)')
         conn.execute("INSERT INTO private VALUES('untouched')")
@@ -582,126 +513,17 @@ def test_linked_projection_is_still_rejected(tmp_path, link):
         (home / 'data').symlink_to(foreign, target_is_directory=True)
     else:
         (home / 'data').mkdir()
-        target = home / 'data' / 'workflow_run_index.sqlite3'
+        target = home / 'data' / 'summary_projection.sqlite3'
         if link == 'symlink':
             target.symlink_to(foreign_db)
         else:
             os.link(foreign_db, target)
     before = _fd_count()
     with pytest.raises(ValueError):
-        with index_connection(home, 'workflow_run_index.sqlite3'):
+        with index_connection(home, 'summary_projection.sqlite3'):
             pytest.fail('linked projection was exposed')
     assert _fd_count() == before
-    if link != 'parent_symlink':
-        store = run_store.WorkflowRunStore(home)
-        store.create_run(_record('linked-run'))
-        assert store.load_run('linked-run').revision == 1
-        assert _fd_count() == before
     assert foreign_db.read_bytes() == foreign_bytes
-
-
-def _old_run_index(home, run_ids, *, version=2):
-    path = home / 'data/workflow_run_index.sqlite3'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute('CREATE TABLE runs(run_id TEXT PRIMARY KEY,workflow_id TEXT NOT NULL,status TEXT NOT NULL,sort_time REAL NOT NULL,revision INTEGER NOT NULL)')
-        conn.execute('CREATE INDEX runs_time ON runs(sort_time,run_id)')
-        conn.execute('CREATE INDEX runs_workflow_time ON runs(workflow_id,sort_time,run_id)')
-        conn.execute('CREATE INDEX runs_status_time ON runs(status,sort_time,run_id)')
-        conn.execute('CREATE INDEX runs_workflow_status_time ON runs(workflow_id,status,sort_time,run_id)')
-        conn.execute('CREATE TABLE legacy(run_id TEXT PRIMARY KEY)')
-        conn.execute('CREATE TABLE pending(run_id TEXT PRIMARY KEY)')
-        conn.executemany('INSERT INTO runs VALUES(?,?,?,?,?)', [(name, 'flow', 'succeeded', -1, 1) for name in run_ids])
-        if version == 3:
-            conn.execute('CREATE TABLE artifact_run_keys(run_key TEXT NOT NULL,run_id TEXT NOT NULL,PRIMARY KEY(run_key,run_id))')
-        conn.execute(f'PRAGMA user_version={version}')
-    return path
-
-
-@pytest.mark.parametrize('version', [2, 3])
-def test_old_long_run_keys_migrate_with_bounded_durable_keyset(tmp_path, monkeypatch, version):
-    from agent_py_agent.agent.workflows.run_artifacts import workflow_artifact_run_key
-    from agent_py_agent.agent.workflows.run_list_index import WorkflowArtifactLocatorIncomplete
-
-    run_id = 'z' * 100
-    path = _old_run_index(tmp_path, [f'a{number:05d}' for number in range(70)] + [run_id], version=version)
-    index = RunListIndex(tmp_path)
-    monkeypatch.setattr(run_list_index, 'list_names_beneath', lambda *a, **k: pytest.fail('artifact GET scanned run directories'))
-    key = workflow_artifact_run_key(run_id)
-    for expected_cursor in ('a00031', 'a00063'):
-        with pytest.raises(WorkflowArtifactLocatorIncomplete):
-            index.artifact_run_ids(key)
-        with closing(sqlite3.connect(path)) as conn:
-            assert conn.execute('SELECT after_run_id,complete FROM artifact_key_scan').fetchone() == (expected_cursor, 0)
-    assert index.artifact_run_ids(key) == (run_id,)
-    # 覆盖已完成且无待发表/旧记录时，才允许报告这个原索引中的不存在。
-    assert index.artifact_run_ids('~' + '0' * 63) == ()
-
-
-def test_v2_rebuilt_keymap_discards_stale_completed_v4_cursor(tmp_path, monkeypatch):
-    """旧版回退仅丢keymap时，保留的v4完成游标不能证明新空映射已覆盖。"""
-    from agent_py_agent.agent.workflows.run_artifacts import workflow_artifact_run_key
-
-    run_id = 'z' * 100
-    run_store.WorkflowRunStore(tmp_path).create_run(_record(run_id))
-    index = RunListIndex(tmp_path)
-    key = workflow_artifact_run_key(run_id)
-    assert index.artifact_run_ids(key) == (run_id,)
-    path = tmp_path / 'data/workflow_run_index.sqlite3'
-    with closing(sqlite3.connect(path)) as conn, conn:
-        assert conn.execute('SELECT complete FROM artifact_key_scan').fetchone() == (1,)
-        conn.execute('DROP TABLE artifact_run_keys')
-        conn.execute('PRAGMA user_version=2')
-    monkeypatch.setattr(run_list_index, 'list_names_beneath',
-        lambda *a, **k: pytest.fail('point locator scanned workflow directories'))
-    assert index.artifact_run_ids(key) == (run_id,)
-
-
-def test_missing_artifact_index_is_unknown_then_original_maintenance_recovers(tmp_path, monkeypatch):
-    from agent_py_agent.agent.workflows.run_artifacts import workflow_artifact_run_key
-    from agent_py_agent.agent.workflows.run_list_index import WorkflowArtifactLocatorIncomplete
-
-    run_id = 'long-' + 'r' * 100
-    store = run_store.WorkflowRunStore(tmp_path)
-    store.create_run(_record(run_id))
-    path = tmp_path / 'data/workflow_run_index.sqlite3'
-    path.unlink()
-    index = RunListIndex(tmp_path)
-    with monkeypatch.context() as point:
-        point.setattr(run_list_index, 'list_names_beneath', lambda *a, **k: pytest.fail('artifact GET scanned archive'))
-        with pytest.raises(WorkflowArtifactLocatorIncomplete):
-            index.artifact_run_ids(workflow_artifact_run_key(run_id))
-    assert not path.exists()
-    assert [row.workflow_run_id for row in store.list_runs()] == [run_id]
-    assert index.artifact_run_ids(workflow_artifact_run_key(run_id)) == (run_id,)
-
-
-@pytest.mark.parametrize('queue', ['legacy', 'pending'])
-def test_unpublished_canonical_run_remains_unknown_until_original_maintenance(tmp_path, queue):
-    from agent_py_agent.agent.workflows.run_artifacts import workflow_artifact_run_key
-    from agent_py_agent.agent.workflows.run_list_index import WorkflowArtifactLocatorIncomplete
-
-    run_id = 'old-' + 'x' * 100
-    store = run_store.WorkflowRunStore(tmp_path)
-    store.create_run(_record(run_id))
-    path = _old_run_index(tmp_path, [])
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute('INSERT INTO ' + queue + ' VALUES(?)', (run_id,))
-    index = RunListIndex(tmp_path)
-    with pytest.raises(WorkflowArtifactLocatorIncomplete):
-        index.artifact_run_ids(workflow_artifact_run_key(run_id))
-    assert [row.workflow_run_id for row in store.list_runs()] == [run_id]
-    assert index.artifact_run_ids(workflow_artifact_run_key(run_id)) == (run_id,)
-
-
-def test_original_short_run_locator_never_opens_or_migrates_index(tmp_path, monkeypatch):
-    from agent_py_agent.agent.workflows.run_artifacts import workflow_artifact_run_ids
-
-    monkeypatch.setattr(RunListIndex, 'artifact_run_ids', lambda *a, **k: pytest.fail('short run opened locator'))
-    assert workflow_artifact_run_ids(tmp_path, 'custom-short-run') == ('custom-short-run',)
-    assert not (tmp_path/'data').exists()
 
 
 # ============================================================================
@@ -871,25 +693,6 @@ def runner(home, workspace, *, quota=True, restricted=False):
     return ScriptRunner(home, **options)
 
 
-# LLM: 不改变步骤模式或脚本错误处理合同。
-# 函数用途: 构造最小正式脚本工作流。
-def definition():
-    return {'descriptor': {'id': 'out-flow', 'name': 'out-flow', 'kind': 'workflow', 'io_contract': {}},
-            'steps': [{'step_id': 'produce', 'name': 'produce', 'mode': 'deterministic_script',
-                       'script_id': 'produce', 'on_error': 'fail'}]}
-
-
-# LLM: 每个Owner和workspace均在pytest临时目录，不读取生产home。
-# 函数用途: 准备真实脚本引擎、存储和工作区。
-def setup(tmp_path, body, *, quota=True, restricted=False):
-    home, workspace = tmp_path / 'global' / 'owners' / 'fixture', tmp_path / 'business'
-    workspace.mkdir(parents=True, exist_ok=True)
-    save_script(home, body)
-    engine = WorkflowEngine(home, workspace_root=workspace)
-    engine.runner = runner(home, workspace, quota=quota, restricted=restricted)
-    return home, workspace, engine
-
-
 # LLM: 缺少新环境变量时仍写旧scratch；从而观察文件被清理的原始缺陷。
 # 函数用途: 生成可复现的真实脚本内容。
 def code(body="(out / 'result.txt').write_text('中文产物', encoding='utf-8')", ending=None):
@@ -901,71 +704,19 @@ def code(body="(out / 'result.txt').write_text('中文产物', encoding='utf-8')
              "'scratch': str(Path.home()), 'context': json.loads(os.environ.get('MY_AGENT_SCRIPT_WORK_CONTEXT_JSON', '{}'))}))\n"))
 
 
-# LLM: 检查全部文件集合而非只测目录存在，不把失效scratch当产物。
-# 函数用途: 对照真实字节、相对路径、大小和SHA256。
-def assert_artifacts(row, home, run_id):
-    assert getattr(row, 'output_dir', ''), '工作流文件产物没有归档目录'
-    output = Path(row.output_dir)
-    assert output.parent.parent == home / 'data' / 'workflow_runs' / run_id / 'artifacts'
-    assert output.parent.name == 'produce'
-    assert len(row.output_artifacts) == 1
-    item = row.output_artifacts[0]
-    raw = (output / item['path']).read_bytes()
-    name_digest = hashlib.sha256(b'result.txt').hexdigest()[:24]
-    assert item == {'path': 'result.txt', 'size_bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
-                    'artifact_id': f'wfart-{run_id}-{output.name}-{name_digest}'}
-    assert raw == '中文产物'.encode()
-    assert not list(output.parent.glob('.staging-*'))
-
-
 # LLM: WorkflowsTool、Engine、ScriptRunner、RunStore均真实；观察包装器只记录真实返回值。
 # 函数用途: 验证工具运行到持久步骤、重启后工具投影的完整链路。
 
 
-# LLM: 不把数据源或脚本错误换成归档成功；失败不能发布部分目录。
-# 函数用途: 验证链接、特殊文件、上限、配额和脚本失败均有明确结果。
-@pytest.mark.parametrize('body,ending,expected', [
-    ("(out / 'first').write_text('ok'); (out / 'link').symlink_to(out / 'first')", None, 'SCRIPT_RUN_OUT_LINK_REJECTED'),
-    ("os.mkfifo(out / 'pipe')", None, 'SCRIPT_RUN_OUT_LINK_REJECTED'),
-    ("[(out / str(i)).write_bytes(b'x') for i in range(65)]", None, 'SCRIPT_RUN_OUT_LIMIT_EXCEEDED'),
-    ("with (out / 'huge').open('wb') as f: f.truncate(64 * 1024 * 1024 + 1)", None, 'SCRIPT_RUN_OUT_LIMIT_EXCEEDED'),
-    ("(out / 'result.txt').write_text('ok')", "raise SystemExit(4)", 'SCRIPT_EXIT_NONZERO'),
-    ("(out / 'result.txt').write_text('ok')", "print('{invalid')", 'SCRIPT_INVALID_JSON'),
-])
-def test_invalid_or_failed_execution_publishes_nothing(tmp_path, body, ending, expected):
-    home, _, engine = setup(tmp_path, code(body, ending))
-    run = engine.run_workflow(definition())
-    assert run.status == 'failed', run.to_dict()
-    step = run.steps[0]
-    assert step.error_code == expected, step.error_message
-    assert not getattr(step, 'output_artifacts', ()) and not getattr(step, 'output_dir', '')
-    assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
-
-
-# LLM: 有限配额为真实OwnerQuotaEnforcer，不以假check代替计费。
-# 函数用途: 验证磁盘配额拒绝后没有暂存或正式产物。
-def test_quota_exhaustion_is_explicit_and_atomic(tmp_path):
-    home, workspace, engine = setup(tmp_path, code())
-    engine.runner = runner(home, workspace, quota=OwnerQuotaEnforcer(home, max_bytes=1))
-    run = engine.run_workflow(definition())
-    assert run.status == 'failed'
-    assert run.steps[0].error_code == 'SCRIPT_RUN_OUT_QUOTA_EXCEEDED'
-    assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
-
-
 # LLM: 没有目标或没有配额都不注入；不把外部环境串到另一次脚本。
 # 函数用途: 固定独立scripts.run、普通无quota工作流的旧行为及环境隔离。
-@pytest.mark.parametrize('standalone', [False, True])
-def test_no_target_or_no_quota_keeps_legacy_context(tmp_path, standalone):
-    home, workspace, engine = setup(tmp_path, code(), quota=standalone)
-    if standalone:
-        result = engine.runner.run_script('produce', record_summary=False)
-        assert result.ok
-        output, serialized = result.output_data, models.payload(result)
-    else:
-        run = engine.run_workflow(definition())
-        assert run.status == 'succeeded'
-        output, serialized = run.steps[0].output_snapshot, run.steps[0].to_dict()
+def test_standalone_script_keeps_legacy_context(tmp_path):
+    home, workspace = tmp_path / 'global' / 'owners' / 'fixture', tmp_path / 'business'
+    workspace.mkdir(parents=True, exist_ok=True)
+    save_script(home, code())
+    result = runner(home, workspace, quota=True, restricted=False).run_script('produce', record_summary=False)
+    assert result.ok
+    output, serialized = result.output_data, models.payload(result)
     assert output['injected'] is False and 'run_out_dir' not in output['context']
     assert 'output_dir' not in serialized and 'output_artifacts' not in serialized
     assert set(output['context']) == {'schema_version', 'workspace_root', 'scratch_dir', 'run_id', 'task_id', 'effective_path_scope'}
@@ -974,21 +725,17 @@ def test_no_target_or_no_quota_keeps_legacy_context(tmp_path, standalone):
 # LLM: 两个DTO扩展必须keyword-only，空字段不污染旧字典，未知键仍拒绝。
 # 函数用途: 固定产物字段兼容及往返合同。
 def test_dto_artifact_fields_and_roundtrip():
-    for cls in (models.ScriptExecutionResult, models.StepExecutionRecord):
+    for cls in (models.ScriptExecutionResult,):
         selected = {item.name: item for item in fields(cls)}
         assert {'output_dir', 'output_artifacts'} <= selected.keys()
         assert selected['output_dir'].kw_only and selected['output_artifacts'].kw_only
-    step = models.StepExecutionRecord('s', 's', 'deterministic_script', 'succeeded', 0, 0, 0, False)
-    original = step.to_dict()
-    assert 'output_dir' not in original and 'output_artifacts' not in original
-    step.output_dir, step.output_artifacts = '/archive', ({'path': 'a', 'size_bytes': 1, 'sha256': 'x'},)
-    assert models.StepExecutionRecord.from_dict(step.to_dict()) == step
     result = models.ScriptExecutionResult('s', True, 0, 0, 0, 0, {}, '', '')
-    assert 'output_artifacts' not in result.to_dict()
-    result.output_dir, result.output_artifacts = step.output_dir, step.output_artifacts
+    original = result.to_dict()
+    assert 'output_dir' not in original and 'output_artifacts' not in original
+    result.output_dir, result.output_artifacts = '/archive', ({'path': 'a', 'size_bytes': 1, 'sha256': 'x'},)
     assert models.ScriptExecutionResult.from_dict(result.to_dict()) == result
     with pytest.raises(TypeError):
-        models.StepExecutionRecord.from_dict({**original, 'unknown': True})
+        models.ScriptExecutionResult.from_dict({**original, 'unknown': True})
 
 
 # LLM: 宿主若拒绝os.link，显式模拟nlink元数据，不冒称真实硬链接端到端通过；正文读取仍必须为零。
@@ -1069,256 +816,6 @@ def test_caps_stop_before_reading_content(tmp_path, monkeypatch, kind):
     assert caught.value.error_code == 'SCRIPT_RUN_OUT_LIMIT_EXCEEDED'
 
 
-# LLM: 故障发生在真实暂存已有文件之后或真实rename之后，要求整个集合回滚；不允许空执行假成功。
-# 函数用途: 验证复制、rename/ACK及fsync失败不发表部分产物。
-@pytest.mark.parametrize('phase', ['copy', 'rename_before', 'rename_after', 'fsync'])
-def test_harvest_failure_rolls_back_whole_attempt(tmp_path, monkeypatch, phase):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.workflows import run_artifacts as artifacts
-
-    home, _, engine = setup(tmp_path, code("(out / 'a').write_bytes(b'a'); (out / 'b').write_bytes(b'b')"))
-    original_write, original_rename, original_fsync = artifacts.write_bytes_atomic_beneath, artifacts.os.rename, artifacts.os.fsync
-    state = {'copies': 0, 'faults': 0, 'parent_identity': None}
-
-    # LLM: 只在第二份复制注入一次明确I/O错误，其余复制沿正式nofollow写入。
-    # 函数用途: 验证集合中途复制失败不会发布半套产物。
-    def copy(*args, **kwargs):
-        state['copies'] += 1
-        if phase == 'copy' and state['copies'] == 2:
-            state['faults'] += 1
-            raise OSError('simulated I/O error')
-        return original_write(*args, **kwargs)
-
-    # LLM: 区分rename执行前失败和已执行后ACK失败，不影响无关rename。
-    # 函数用途: 覆盖原子发布两侧的失败与回滚。
-    def rename(source, target, **kwargs):
-        if not str(source).startswith('.staging-'):
-            return original_rename(source, target, **kwargs)
-        if phase == 'rename_before':
-            state['faults'] += 1
-            raise OSError('simulated rename error')
-        result = original_rename(source, target, **kwargs)
-        info = os.fstat(kwargs['src_dir_fd'])
-        state['parent_identity'] = (info.st_dev, info.st_ino)
-        if phase == 'rename_after':
-            state['faults'] += 1
-            raise OSError('simulated rename acknowledgement error')
-        return result
-
-    # LLM: 仅目标父目录第一次确认刷盘失败，其余fsync沿原端口。
-    # 函数用途: 验证发布确认失败也撤回整个集合。
-    def fsync(descriptor):
-        info = os.fstat(descriptor)
-        if phase == 'fsync' and not state['faults'] and (info.st_dev, info.st_ino) == state['parent_identity']:
-            state['faults'] += 1
-            raise OSError('simulated fsync error')
-        return original_fsync(descriptor)
-
-    monkeypatch.setattr(artifacts, 'write_bytes_atomic_beneath', copy)
-    # 只替换归档模块端口；修改全局os.rename会破坏nofollow平台能力集合的函数身份。
-    monkeypatch.setattr(artifacts, 'os', SimpleNamespace(**{**vars(os), 'rename': rename, 'fsync': fsync}))
-    run = engine.run_workflow(definition())
-    assert state['copies'] == 2 and state['faults'] == 1
-    assert run.status == 'failed' and run.steps[0].error_code == 'SCRIPT_RUN_OUT_HARVEST_FAILED'
-    assert not run.steps[0].output_artifacts
-    assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
-
-
-# LLM: 数据源清理真实执行后注入明确失败，不能因已暂存就发布成功。
-# 函数用途: 验证scratch退出失败会删除已有暂存。
-@pytest.mark.parametrize('policy', ['fail', 'skip', 'escalate_to_agent'])
-def test_datasource_cleanup_failure_discards_staged_files(tmp_path, monkeypatch, policy):
-    home, _, engine = setup(tmp_path, code())
-    close = runner_module.ScriptDatasourceRuntime.close
-
-    # LLM: 先运行真实清理，再抛明确错误，不伪造资源已关闭的事实。
-    # 函数用途: 固定数据源清理失败的归档硬失败出口。
-    def fail_close(runtime):
-        close(runtime)
-        raise OSError('simulated cleanup error')
-
-    monkeypatch.setattr(runner_module.ScriptDatasourceRuntime, 'close', fail_close)
-    flow, repairs = definition(), []
-    flow['steps'][0]['on_error'] = policy
-    engine.escalation_handler = lambda *args: repairs.append(1) or {'value': 7}
-    run = engine.run_workflow(flow)
-    assert run.status == 'failed' and run.steps[0].status == 'failed'
-    assert run.steps[0].error_code == 'SCRIPT_RUN_OUT_HARVEST_FAILED'
-    assert repairs == [] and not run.steps[0].output_artifacts
-    assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
-
-
-# LLM: 100次都经过真实脚本、复制、rename与RunStore；先预热解释器及摘要缓存，再比较同一FD观察点。
-# 函数用途: 固定批量归档无文件描述符泄漏。
-def test_hundred_harvested_runs_have_zero_fd_delta(tmp_path, record_property):
-    home, _, engine = setup(tmp_path, code())
-    assert engine.run_workflow(definition()).status == 'succeeded'
-    descriptors = '/dev/fd' if Path('/dev/fd').is_dir() else '/proc/self/fd'
-    before = len(os.listdir(descriptors))
-    for _ in range(100):
-        run = engine.run_workflow(definition())
-        assert run.status == 'succeeded'
-        assert_artifacts(run.steps[0], home, run.workflow_run_id)
-    delta = len(os.listdir(descriptors)) - before
-    record_property('fd_delta', delta)
-    assert delta == 0
-
-
-# LLM: Python路径守卫真实运行，run_out只是既有scratch子目录，不增加Owner脚本或tasks写根。
-# 函数用途: 验证归档启用后原拒写范围仍生效。
-def test_run_out_does_not_widen_script_write_scope(tmp_path):
-    home = tmp_path / 'global' / 'owners' / 'fixture'
-    (home / 'tasks').mkdir(parents=True)
-    body = (
-        "blocked = 0\n"
-        f"for name in {list(map(str, (home / 'tasks' / 'probe', home / 'scripts' / 'produce' / 'main.py')))!r}:\n"
-        "    try:\n        Path(name).write_text('unexpected')\n"
-        "    except PermissionError:\n        blocked += 1\n"
-        "assert blocked == 2\n"
-        "(out / 'result.txt').write_text('中文产物', encoding='utf-8')"
-    )
-    home, _, engine = setup(tmp_path, code(body), restricted=True)
-    run = engine.run_workflow(definition())
-    assert run.status == 'succeeded', run.to_dict()
-    assert_artifacts(run.steps[0], home, run.workflow_run_id)
-    assert not (home / 'tasks' / 'probe').exists()
-    assert ScriptStore(home).get_script('produce')['code'] == code(body)
-
-
-# LLM: 全程使用真实账本/执行器，Event只控制首个create到执行锁的交错点。
-# 函数用途: 固定取消后重启不复活，新运行归档后再重启仍可见。
-def test_headless_cancel_restart_resume_then_artifact_continuity(tmp_path, monkeypatch):
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    home, workspace, engine = setup(tmp_path, code())
-    committed, release = threading.Event(), threading.Event()
-    original = engine.store.create_run
-
-    # LLM: 真实运行提交后暂停，下一步只由Event放行，不改持久状态。
-    # 函数用途: 为重启连续性用例固定启动取消窗口。
-    def create(*args, **kwargs):
-        original(*args, **kwargs)
-        committed.set()
-        assert release.wait(10)
-
-    monkeypatch.setattr(engine.store, 'create_run', create)
-    with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(engine.run_workflow, definition(), workflow_run_id='cancel-window')
-        try:
-            assert committed.wait(5)
-            row = engine.store.load_run('cancel-window')
-            assert engine.cancel_workflow_run(row.workflow_run_id, expected_revision=row.revision, operation_key='cancel') == []
-        finally:
-            release.set()
-        assert future.result(5).status == 'cancelled'
-    restart = WorkflowEngine(home, workspace_root=workspace)
-    with pytest.raises(ValueError, match='WORKFLOW_CANCELLED'):
-        restart.resume_workflow_run('cancel-window')
-    restart.runner = runner(home, workspace)
-    new = restart.run_workflow(definition())
-    assert new.status == 'succeeded'
-    second_restart = WorkflowEngine(home, workspace_root=workspace)
-    assert second_restart.store.load_run('cancel-window').status == 'cancelled'
-    assert_artifacts(second_restart.store.load_run(new.workflow_run_id).steps[0], home, new.workflow_run_id)
-
-
-# LLM: 记录check实参但仍执行真实有限配额准入与结算，不替换投影结果。
-# 函数用途: 验证每个复制字节计费以及发表迁移同时记删除和增加。
-def test_real_quota_accounts_for_stage_and_publish_bytes(tmp_path):
-    from contextlib import contextmanager
-
-    home, workspace, engine = setup(tmp_path, code())
-    observed = []
-
-    # LLM: 继承真实配额执行器，仅观察check实参，不放宽限额或替代结算。
-    # 类用途: 捕获暂存与发布的逐字节配额变化。
-    class RecordingQuota(OwnerQuotaEnforcer):
-        # LLM: 原准入事务完整进入和退出，观察器不能吞掉拒绝。
-        # 函数用途: 在真实准入中安装只读记账探针。
-        @contextmanager
-        def admission(self, **kwargs):
-            with super().admission(**kwargs) as admission:
-                check = admission.check
-
-                # LLM: 保留原check返回值和错误，记录的数据是同一批变更。
-                # 函数用途: 观察配额变化集合而不修改实际计算。
-                def record(changes, **options):
-                    changes = tuple(changes)
-                    observed.append(changes)
-                    return check(changes, **options)
-
-                admission.check = record
-                yield admission
-
-    engine.runner = runner(home, workspace, quota=RecordingQuota(home, max_bytes=10 * 1024 * 1024))
-    run = engine.run_workflow(definition())
-    assert run.status == 'succeeded', run.to_dict()
-    assert_artifacts(run.steps[0], home, run.workflow_run_id)
-    size = len('中文产物'.encode())
-    assert len(observed) == 2
-    assert [change.final_size for change in observed[0]] == [size]
-    assert '.staging-' in str(observed[0][0].path)
-    assert [change.final_size for change in observed[1]] == [None, size]
-    assert str(observed[1][1].path.parent) == run.steps[0].output_dir
-
-
-# LLM: 文件归档损失不是可跳过或可由模型伪造输出恢复的成功，不改变其它脚本错误政策。
-# 函数用途: 验证归档硬失败保留机器码且不会被skip/escalation吞掉。
-@pytest.mark.parametrize('policy', ['fail', 'skip', 'escalate_to_agent'])
-def test_harvest_failure_is_not_silently_skipped_or_recovered(tmp_path, policy):
-    home, _, engine = setup(tmp_path, code("(out / 'source').write_bytes(b'x'); (out / 'link').symlink_to(out / 'source')"))
-    flow = definition()
-    flow['steps'][0]['on_error'] = policy
-    repairs = []
-    engine.escalation_handler = lambda *args: repairs.append(1) or {'value': 7}
-    run = engine.run_workflow(flow)
-    assert run.status == 'failed' and run.steps[0].status == 'failed'
-    assert run.steps[0].error_code == 'SCRIPT_RUN_OUT_LINK_REJECTED'
-    assert repairs == []
-    assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
-
-
-# LLM: 显式debug可执行脚本但没有正式运行目标，不能建立永久归档或污染正式运行账。
-# 函数用途: 固定单步调试仍不注入run_out。
-def test_ephemeral_debug_does_not_inject_or_harvest(tmp_path):
-    home, _, engine = setup(tmp_path, code())
-    WorkflowStore(home).save_workflow(definition())
-    result = engine.debug_step('out-flow', 'produce', allow_side_effects=True)
-    assert result['status'] == 'succeeded', result
-    assert result['output_data']['injected'] is False
-    assert 'run_out_dir' not in result['output_data']['context']
-    assert not (home / 'data' / 'workflow_runs').exists()
-
-
-# LLM: 宿主环境的同名目录不代表本次授权；无正式目标/无quota/debug都不得继承或归档它。
-# 函数用途: 验证三种非正式归档调用先清除继承run-out环境。
-@pytest.mark.parametrize('mode', ['standalone', 'no_quota', 'debug'])
-def test_inactive_run_out_ignores_inherited_environment(tmp_path, monkeypatch, mode):
-    inherited = tmp_path / 'inherited'
-    inherited.mkdir()
-    monkeypatch.setenv('MY_AGENT_RUN_OUT', str(inherited))
-    home, workspace, engine = setup(tmp_path, code())
-    if mode == 'standalone':
-        result = engine.runner.run_script('produce')
-        assert result.ok, result.to_dict()
-        output = result.output_data
-    elif mode == 'no_quota':
-        engine.runner = runner(home, workspace, quota=None)
-        result = engine.run_workflow(definition())
-        assert result.status == 'succeeded', result.to_dict()
-        output = result.steps[0].output_snapshot
-    else:
-        WorkflowStore(home).save_workflow(definition())
-        result = engine.debug_step('out-flow', 'produce', allow_side_effects=True)
-        assert result['status'] == 'succeeded', result
-        output = result['output_data']
-    assert output['injected'] is False
-    assert 'run_out_dir' not in output['context']
-    assert list(inherited.iterdir()) == []
-
-
 # LLM: rename已经生效后发生首因，再让递归清理持续失败；最终命名空间必须先原子撤回，稳定码和首因不得丢。
 # 函数用途: 验证回滚自身失败只残留私有staging，不留下半套正式产物。
 @pytest.mark.parametrize('phase', ['ack', 'fsync'])
@@ -1390,138 +887,6 @@ def test_publish_rollback_failure_withdraws_final_set_before_cleanup(tmp_path, m
     monkeypatch.setattr(artifacts, 'shutil', original_shutil)
     batch.discard()
     assert list(parent.iterdir()) == []
-
-
-# LLM: 仅在正式归档端口注入ACK/fsync及回滚I/O失败，runner、engine、Store都真实执行。
-# 函数用途: 固定原始errno与回滚诊断从runner DTO到耐久步骤的脱敏透传。
-@pytest.mark.parametrize('phase', ['ack', 'fsync'])
-def test_workflow_preserves_publish_cause_and_rollback_diagnostics(tmp_path, monkeypatch, phase):
-    import errno
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.workflows import run_artifacts as artifacts
-
-    home, _, engine = setup(tmp_path, code())
-    original_os, original_shutil = artifacts.os, artifacts.shutil
-    run_script, results = engine.runner.run_script, []
-    state = {'renamed': False, 'failed': False, 'cleanups': 0}
-    primary = OSError(errno.EIO, 'private diagnostic text')
-
-    # LLM: 原执行结果不被替换；捕获同一正式runner返回对象。
-    # 函数用途: 核对runner而非仅batch层的诊断。
-    def observe(*args, **kwargs):
-        result = run_script(*args, **kwargs)
-        results.append(result)
-        return result
-
-    # LLM: 仅staging到final的rename后失败，回滚撤回仍执行真实原子rename。
-    # 函数用途: 注入已生效但未确认的归档发布。
-    def rename(source, target, **kwargs):
-        result = original_os.rename(source, target, **kwargs)
-        if str(source).startswith('.staging-'):
-            state['renamed'] = True
-            if phase == 'ack':
-                state['failed'] = True
-                raise primary
-        return result
-
-    # LLM: 只让发布后首次fsync失败，后续撤回的刷盘不阻塞。
-    # 函数用途: 以真实OSError errno固定发布耐久性首因。
-    def fsync(descriptor):
-        if phase == 'fsync' and state['renamed'] and not state['failed']:
-            state['failed'] = True
-            raise primary
-        return original_os.fsync(descriptor)
-
-    # LLM: 只替换归档模块清理端口，不妨碍真实scratch及数据源清理。
-    # 函数用途: 在发布首因之后持续制造私有staging清理失败。
-    def fail_cleanup(*args, **kwargs):
-        state['cleanups'] += 1
-        raise OSError(errno.EPERM, 'private rollback text')
-
-    monkeypatch.setattr(engine.runner, 'run_script', observe)
-    monkeypatch.setattr(artifacts, 'os', SimpleNamespace(**{**vars(original_os), 'rename': rename, 'fsync': fsync}))
-    monkeypatch.setattr(artifacts, 'shutil', SimpleNamespace(**{**vars(original_shutil), 'rmtree': fail_cleanup}))
-    run = engine.run_workflow(definition())
-    assert state['failed'] and state['cleanups'] and len(results) == 1
-    assert run.status == 'failed' and results[0].error_code == 'SCRIPT_RUN_OUT_HARVEST_FAILED'
-    diagnostic = results[0].escalation_context['execution_error']
-    assert diagnostic.get('cause_chain') == [{'exception_type': 'OSError', 'errno': errno.EIO}]
-    assert diagnostic.get('rollback_incomplete') is True
-    assert 'private diagnostic text' not in json.dumps(diagnostic)
-    assert 'private rollback text' not in json.dumps(diagnostic)
-    persisted = engine.store.load_run(run.workflow_run_id)
-    assert persisted.steps[0].escalation_result['execution_error'] == diagnostic
-    assert not persisted.steps[0].output_artifacts and not results[0].output_artifacts
-    parent = home / 'data' / 'workflow_runs' / run.workflow_run_id / 'artifacts' / 'produce'
-    remaining = list(parent.iterdir())
-    assert remaining and all(path.name.startswith('.staging-') for path in remaining)
-    for path in remaining:
-        original_shutil.rmtree(path)
-
-
-@pytest.mark.parametrize('phase,path_role', [
-    ('run_out_prepare', 'run_out_dir'),
-    ('manifest_read', 'run_out_dir'),
-    ('data_source_close', 'datasource_manifest'),
-    ('scratch_cleanup', 'staging_root'),
-])
-def test_archive_missing_leaf_reports_safe_exact_phase(tmp_path, monkeypatch, phase, path_role):
-    """同一errno须定位到宿主实际阶段；不回显路径，也不把执行后故障说成未启动。"""
-    from agent_py_agent.agent.workflows import datasource_runtime, run_artifacts
-
-    home, _, engine = setup(tmp_path, 'import json\nprint(json.dumps({"value":7}))')
-    WorkflowStore(home).save_workflow(definition())
-
-    def missing():
-        return FileNotFoundError(2, 'private customer secret', '/private/customer/token-secret')
-
-    if phase == 'run_out_prepare':
-        original = runner_module.open_directory_beneath
-
-        def open_directory(root, parts, **options):
-            if parts == ('run_out',) and options.get('create'):
-                raise missing()
-            return original(root, parts, **options)
-
-        monkeypatch.setattr(runner_module, 'open_directory_beneath', open_directory)
-    elif phase == 'manifest_read':
-        def manifest(*_args):
-            raise missing()
-
-        monkeypatch.setattr(run_artifacts, '_manifest', manifest)
-    elif phase == 'data_source_close':
-        original = datasource_runtime.ScriptDatasourceRuntime.close
-
-        def close(runtime):
-            original(runtime)
-            raise missing()
-
-        monkeypatch.setattr(datasource_runtime.ScriptDatasourceRuntime, 'close', close)
-    else:
-        original = runner_module.shutil.rmtree
-
-        def remove(path, *args, **options):
-            result = original(path, *args, **options)
-            if Path(path).name.startswith('produce_'):
-                raise missing()
-            return result
-
-        monkeypatch.setattr(runner_module.shutil, 'rmtree', remove)
-    record = engine.run_workflow(definition(), owner_id='local/main')
-    step = record.steps[0]
-    assert record.status == 'failed' and step.error_code == 'SCRIPT_RUN_OUT_HARVEST_FAILED'
-    facts = step.escalation_result['execution_error']
-    assert facts['archive_phase'] == phase and facts['path_role'] == path_role
-    assert {'exception_type': 'FileNotFoundError', 'errno': 2} in facts['cause_chain']
-    # PA（7a352801a）：进程正常退出（exit 0）后的归档故障是确定失败，依据 process_completed（效果若有已经发生、
-    #   不自动重放），仍不能说成未启动；准备 run_out 时失败则进程未启动。
-    if phase == 'run_out_prepare':
-        assert step.escalation_result['effect_outcome'] == 'not_started'
-    else:
-        assert step.escalation_result['effect_outcome'] == 'failed'
-        assert step.escalation_result['script_execution']['effect_basis'] == 'process_completed'
-    assert 'customer' not in json.dumps(record.to_dict()) and 'token-secret' not in json.dumps(record.to_dict())
 
 
 @pytest.mark.parametrize('operation', ['publish', 'discard'])

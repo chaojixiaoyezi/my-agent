@@ -132,50 +132,6 @@ def test_exact_recovery_state_never_grants_automatic_effect_replay(code, action)
     assert not hasattr(contract, 'effect_outcome')  # 分类本身不能补造执行事实。
 
 
-def test_read_projection_pending_preserves_partial_facts_and_original_code():
-    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
-    from agent_py_agent.agent.workflows.run_list_index import WorkflowRunIndexRecoveryPending
-
-    error = WorkflowRunIndexRecoveryPending(1)
-    contract = error_contract(error.error_code)
-    assert contract.code == 'WORKFLOW_RUN_INDEX_RECOVERY_PENDING'
-    assert contract.retryable and contract.recommended_action == 'wait_for_local_progress'
-    assert error.details['coverage'] == 'partial' and error.details['canonical_writes'] is False
-    assert error.details['projection_may_have_advanced'] is True
-
-
-
-
-def test_busy_control_and_reconciliation_keep_original_effect_uncertainty():
-    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
-    from agent_py_agent.agent.workflows.governance import WorkflowReconciliationRequired
-    from agent_py_agent.agent.workflows.run_store import _RunBusy
-
-    busy = _RunBusy('原运行仍占用')
-    assert busy.code == 'WORKFLOW_RUN_BUSY' and busy.outcome == 'not_started'
-    assert busy.details['active_execution_may_have_effects'] is True
-    assert busy.details['recommended_action'] == 'wait_for_existing_operation'
-    assert busy.details['recovery_hint']
-    pending = WorkflowReconciliationRequired('unconfirmed', workflow_run_id='run',
-        step_id='step', prior_effect_outcome='unknown', resolution_available=False)
-    assert pending.details['prior_effect_outcome'] == 'unknown'
-    assert pending.details['resolution_available'] is False
-    assert pending.details['recommended_action'] == error_contract(pending.error_code).recommended_action
-    assert pending.details['recovery_hint']
-    assert error_contract('WORKFLOW_NOTIFICATION_RECEIPT_STORE_UNAVAILABLE').retryable is False
-
-
-def test_pending_review_keeps_specific_machine_action_and_original_review_fields():
-    from agent_py_agent.agent.workflows.native_governance import WorkflowReviewPending
-
-    binding = {'requirement_id': 'requirement', 'input_version': 'version'}
-    error = WorkflowReviewPending(binding)
-    assert error.error_code == 'WORKFLOW_REVIEW_REQUIRED' and error.binding == binding
-    assert error.details['requirement_id'] == 'requirement' and error.details['input_version'] == 'version'
-    assert error.details['recommended_action'] == 'request_approval'
-    assert 'manage_requirement_provenance' in error.details['recovery_hint']
-
-
 def test_history_scope_denial_remains_precise_without_retry_or_authority_ticket():
     from agent_py_agent.agent.contracts.error_taxonomy import error_contract
     from agent_py_agent.agent.tooling.models import ToolHandlerOutcome

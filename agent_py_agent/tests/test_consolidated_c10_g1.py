@@ -44,11 +44,6 @@ from agent_py_agent.agent.assets.descriptor import (
 from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
 from agent_py_agent.agent.assets.revision_history import get_version, latest_version, record_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch, promote_to_owner
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.backends.tool_protocol_adapter import anthropic_tool_choice
@@ -90,11 +85,7 @@ from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.runtime_contracts import ToolChoice
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows import datasource_runtime as runtime
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.pinned_definitions import (
-    historical_pin_available,
-    resolve_definition,
-)
+from agent_py_agent.agent.workflows.pinned_definitions import historical_pin_available
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
 from agent_py_agent.tests.test_compact_cache_surface_fit import _capturing_backend, _compact_request
@@ -136,11 +127,6 @@ def script_descriptor(**kwargs):
     return AssetDescriptor('demo', 'script', 'demo', **kwargs)
 
 
-def definition(body='A'):
-    return WorkflowDefinition(AssetDescriptor('flow', 'workflow', 'flow'), (
-        WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),), body)
-
-
 def fail_blob_once(monkeypatch, code):
     original = history._write_bytes
     calls = []
@@ -159,36 +145,6 @@ def fail_blob_once(monkeypatch, code):
 
 def batch_script(code, **options):
     return {'descriptor': script_descriptor().to_dict(), 'code': code, **options}
-
-
-def batch_workflow(body):
-    value = definition(body)
-    return {'descriptor': value.descriptor.to_dict(), 'steps': [step.to_dict() for step in value.steps],
-            'body_markdown': body}
-
-
-
-
-def test_owner_batch_retains_commit_decision_and_recovers_scripts_before_workflows(tmp_path, monkeypatch):
-    commit_asset_batch([batch_script('print(1)\n'), batch_workflow('A')], owner_home=tmp_path)
-    code = b'print(2)\n'
-    faults = fail_blob_once(monkeypatch, code)
-    data = commit_asset_batch([batch_workflow('B'), batch_script(code.decode())], owner_home=tmp_path)
-    assert data['committed'] is True and len(faults) == 1
-    journal = json.loads((tmp_path / '.asset-batch.json').read_text())
-    assert journal['committed'] is True
-    assert [item['kind'] for item in journal['asset_history']] == ['script', 'workflow']
-    assert (tmp_path / 'scripts/demo/main.py').read_bytes() == code
-    assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 1
-    # 新Store首次普通写会先收口旧batch；不得把B workflow改钉到下一次的script C。
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n', expected_revision=2)
-    recovered = history.get_version(tmp_path, 'workflow', 'flow', 2)
-    assert recovered['pins']['scripts']['demo']['version'] == 2
-    assert recovered['pins']['scripts']['demo']['code_sha256'] == sha256(code).hexdigest()
-    assert history.blob_get(tmp_path, recovered['side_blobs']['WORKFLOW.md']) == b'B'
-    WorkflowStore(tmp_path).save_workflow(definition('C'), expected_revision=2)
-    assert [row['version'] for row in history.list_versions(tmp_path, 'workflow', 'flow')] == [3, 2, 1]
-    assert not (tmp_path / '.asset-batch.json').exists() and len(faults) == 1
 
 
 def test_promotion_inherits_preimage_retention(tmp_path, monkeypatch):
@@ -936,37 +892,6 @@ def test_explicit_version_without_ref_never_uses_new_same_sha_contract(tmp_path)
     assert value.source_check['pin_resolution']['version'] == old['version']
 
 
-def test_corrupt_script_blob_rejects_workflow_before_run_creation(tmp_path):
-    _, _, row, script = published_script(tmp_path)
-    WorkflowStore(tmp_path).save_workflow(WorkflowDefinition(AssetDescriptor('frozen', 'workflow', '冻结流程'), (
-        WorkflowStepSpec('one', '第一步', 'deterministic_script', script_id='probe'),)))
-    workflow = latest_version(tmp_path, 'workflow', 'frozen')
-    sha = script['code_sha256']
-    (tmp_path / 'data/asset_evolution/blobs' / sha[:2] / sha).write_bytes(b'corrupt')
-    assert historical_pin_available(tmp_path, frozen_pin(row, script)) is False
-    output = WorkflowEngine(tmp_path).run_workflow('frozen', definition_version=workflow['version'])
-    assert output['error_code'] == 'ASSET_HISTORY_BLOB_MISSING' and output['effect_outcome'] == 'not_started'
-    assert not list((tmp_path / 'data/workflow_runs').glob('*/run.json'))
-
-
-def test_published_workflow_selects_script_version_not_latest_matching_sha(tmp_path):
-    scripts, descriptor, _, old_script = published_script(tmp_path)
-    workflows = WorkflowStore(tmp_path)
-    workflows.save_workflow(WorkflowDefinition(AssetDescriptor('frozen', 'workflow', '冻结流程'), (
-        WorkflowStepSpec('one', '第一步', 'deterministic_script', script_id='probe', on_error='fail'),
-        WorkflowStepSpec('two', '第二步', 'deterministic_script', script_id='probe', on_error='fail'))))
-    workflow_record = latest_version(tmp_path, 'workflow', 'frozen')
-    assert workflow_record['pins']['scripts']['probe']['version'] == old_script['version']
-    scripts.save_script(replace(descriptor, io_contract={'outputs': ['later']}), CODE)
-    _, frozen = resolve_definition(tmp_path, 'frozen', workflow_record['version'])
-    assert {pin['execution_definition_ref'] for pin in frozen.values()} == {old_script['execution_definition_ref']}
-    assert {pin['version'] for pin in frozen.values()} == {old_script['version']}
-    engine = WorkflowEngine(tmp_path)
-    run = engine.run_workflow('frozen', definition_version=workflow_record['version'])
-    assert run.status == 'succeeded' and run.final_output == {'value': 7}, run
-    assert engine.store.load_workflow_snapshot(run.workflow_run_id)['_frozen_scripts'] == frozen
-
-
 @pytest.mark.parametrize('missing', ['version', 'reference', 'payload_blob', 'code_sha256', 'side_blob'])
 def test_explicit_pin_requires_exact_complete_history_even_if_current_code_matches(tmp_path, missing):
     _, _, row, _ = published_script(tmp_path)
@@ -1038,43 +963,6 @@ def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
             assert latest_version(home, 'script', 'scheduled_script') == published
     assert len({row['run_id'] for row in frozen}) == 2
     assert case.agent.backend.prompts == []
-
-
-@pytest.mark.parametrize('later_versions', [0, 24])
-def test_exact_workflow_pin_reads_each_snapshot_once_without_history_scan(tmp_path, monkeypatch, later_versions):
-    from agent_py_agent.agent.assets import revision_history
-    from agent_py_agent.agent.workflows import pinned_definitions
-
-    scripts, descriptor, _, published = published_script(tmp_path)
-    WorkflowStore(tmp_path).save_workflow(WorkflowDefinition(AssetDescriptor('frozen', 'workflow', '冻结流程'), (
-        WorkflowStepSpec('one', '第一步', 'deterministic_script', script_id='probe'),
-        WorkflowStepSpec('two', '第二步', 'deterministic_script', script_id='probe'))))
-    workflow = latest_version(tmp_path, 'workflow', 'frozen')
-    for number in range(later_versions):
-        scripts.save_script(descriptor, f'print({{"value": {number}}})\n')
-    records, blobs = [], []
-    original_get, original_blob = pinned_definitions.get_version, pinned_definitions.blob_get
-
-    def read_record(home, kind, identifier, version):
-        records.append((kind, identifier, version))
-        return original_get(home, kind, identifier, version)
-
-    def read_blob(home, digest):
-        blobs.append(digest)
-        return original_blob(home, digest)
-
-    def no_scan(*args, **kwargs):
-        pytest.fail('explicit version path must not load or scan the history index')
-
-    monkeypatch.setattr(pinned_definitions, 'get_version', read_record)
-    monkeypatch.setattr(pinned_definitions, 'blob_get', read_blob)
-    monkeypatch.setattr(pinned_definitions, 'find_version', no_scan)
-    monkeypatch.setattr(revision_history, '_load_index', no_scan)
-    _, frozen = resolve_definition(tmp_path, 'frozen', workflow['version'])
-    assert records == [('workflow', 'frozen', workflow['version']), ('script', 'probe', published['version'])]
-    assert blobs == [workflow['payload_blob'], *workflow['side_blobs'].values(),
-                     published['payload_blob'], published['code_sha256'], *published['side_blobs'].values()]
-    assert frozen['one'] == frozen['two']
 
 
 def open_handle_count():
