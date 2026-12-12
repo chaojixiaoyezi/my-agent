@@ -244,3 +244,21 @@ def test_other_methods_not_added(ui_server, method):
     for path, _ in ASSETS.values():
         status, _, _ = exchange(ui_server, method, path)
         assert status == (404 if method == "POST" else 501)
+
+
+def test_ui_error_precedence_and_disconnect(monkeypatch):
+    replies = []
+    handler = SimpleNamespace(_send_json=lambda status, data: replies.append((status, data)))
+
+    def fail(_handler):
+        raise failure
+
+    monkeypatch.setattr(ui, "_native_source", fail)
+    for serve in ui.handle_business_ui, ui.handle_business_ui_app_js:
+        replies.clear()
+        for failure in (ui.HostAPIError("DENIED", 401), ValueError(), BrokenPipeError()):
+            serve(handler, None)
+        assert replies == [(401, {"error": {"code": "DENIED"}}), (403, {"error": {"code": "CAPABILITY_DENIED"}})]
+        failure = OSError("write failure")
+        with pytest.raises(OSError, match="write failure"):
+            serve(handler, None)

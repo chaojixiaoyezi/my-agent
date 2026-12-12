@@ -97,9 +97,7 @@ def _read_ui_file(filename: str) -> str:
         raise _BusinessUIResourceError(filename, error) from error
 
 
-# LLM: 提供同源认证的工作台HTML托管，严格限制CSP与无缓存并注入当前Owner与用户的会话CSRF Token。
-# 函数用途: 响应 GET /client/business/ui，验证宿主凭据，注入 meta CSRF token 并返回 HTML。
-def handle_business_ui(handler, server) -> None:
+def _serve_business_ui(handler, server, content_type: str, render) -> None:
     try:
         headers = getattr(handler, "headers", None)
         if headers is not None and headers.get("Sec-Fetch-Site") == "cross-site":
@@ -107,79 +105,59 @@ def handle_business_ui(handler, server) -> None:
             return
         if not _native_source(handler):
             return
-        context, services = native_business_context(handler, server)
-        owner_id = services.host.home_paths.owner_id
-        user_id = getattr(context, "subject_id", "") or ""
-        csrf_token = generate_csrf_token(server, owner_id, str(user_id))
+        body = render(handler, server).encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        if handler.command != "HEAD":
+            handler.wfile.write(body)
+    except _BusinessUIResourceError as error:
+        handler._send_json(error.status, {"error": error.to_payload(), "effect_outcome": error.outcome})
+    except HostAPIError as error:
+        handler._send_json(error.status, {"error": {"code": error.code}})
+    except (BusinessError, ValueError):
+        handler._send_json(403, {"error": {"code": "CAPABILITY_DENIED"}})
+    except OSError as exc:
+        if not _is_client_disconnect_error(exc):
+            raise
 
-        raw_html = _read_ui_file("index.html")
 
-        injected_html = raw_html.replace(
-            '<meta name="csrf-token" content="">',
-            f'<meta name="csrf-token" content="{csrf_token}">',
-        ).replace(
-            '<meta name="my-agent-csrf" content="">',
-            f'<meta name="my-agent-csrf" content="{csrf_token}">',
+def _business_ui_html(handler, server) -> str:
+    context, services = native_business_context(handler, server)
+    owner_id = services.host.home_paths.owner_id
+    user_id = getattr(context, "subject_id", "") or ""
+    csrf_token = generate_csrf_token(server, owner_id, str(user_id))
+
+    raw_html = _read_ui_file("index.html")
+
+    injected_html = raw_html.replace(
+        '<meta name="csrf-token" content="">',
+        f'<meta name="csrf-token" content="{csrf_token}">',
+    ).replace(
+        '<meta name="my-agent-csrf" content="">',
+        f'<meta name="my-agent-csrf" content="{csrf_token}">',
+    )
+    if '<meta name="my-agent-csrf"' not in injected_html:
+        injected_html = injected_html.replace(
+            "<head>",
+            f'<head>\n  <meta name="my-agent-csrf" content="{csrf_token}">',
         )
-        if '<meta name="my-agent-csrf"' not in injected_html:
-            injected_html = injected_html.replace(
-                "<head>",
-                f'<head>\n  <meta name="my-agent-csrf" content="{csrf_token}">',
-            )
-
-        body = injected_html.encode("utf-8")
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/html; charset=utf-8")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")
-        handler.send_header("Cache-Control", "no-store")
-        handler.send_header("X-Content-Type-Options", "nosniff")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
-        if handler.command != "HEAD":
-            handler.wfile.write(body)
-    except _BusinessUIResourceError as error:
-        handler._send_json(error.status, {"error": error.to_payload(), "effect_outcome": error.outcome})
-    except HostAPIError as error:
-        handler._send_json(error.status, {"error": {"code": error.code}})
-    except (BusinessError, ValueError):
-        handler._send_json(403, {"error": {"code": "CAPABILITY_DENIED"}})
-    except OSError as exc:
-        if not _is_client_disconnect_error(exc):
-            raise
+    return injected_html
 
 
-# LLM: 托管业务工作台核心脚本；强制与HTML使用相同的安全头与同源凭据门禁。
-# 函数用途: 响应 GET /client/business/ui/app.js，验证凭据并返回前端脚本。
+def _business_ui_javascript(handler, server) -> str:
+    native_business_context(handler, server)
+    return _read_ui_file("app.js")
+
+
+def handle_business_ui(handler, server) -> None:
+    _serve_business_ui(handler, server, "text/html; charset=utf-8", _business_ui_html)
+
+
 def handle_business_ui_app_js(handler, server) -> None:
-    try:
-        headers = getattr(handler, "headers", None)
-        if headers is not None and headers.get("Sec-Fetch-Site") == "cross-site":
-            handler._send_json(403, {"error": {"code": "CAPABILITY_DENIED"}})
-            return
-        if not _native_source(handler):
-            return
-        native_business_context(handler, server)
-
-        js_content = _read_ui_file("app.js")
-
-        body = js_content.encode("utf-8")
-        handler.send_response(200)
-        handler.send_header("Content-Type", "application/javascript; charset=utf-8")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")
-        handler.send_header("Cache-Control", "no-store")
-        handler.send_header("X-Content-Type-Options", "nosniff")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
-        if handler.command != "HEAD":
-            handler.wfile.write(body)
-    except _BusinessUIResourceError as error:
-        handler._send_json(error.status, {"error": error.to_payload(), "effect_outcome": error.outcome})
-    except HostAPIError as error:
-        handler._send_json(error.status, {"error": {"code": error.code}})
-    except (BusinessError, ValueError):
-        handler._send_json(403, {"error": {"code": "CAPABILITY_DENIED"}})
-    except OSError as exc:
-        if not _is_client_disconnect_error(exc):
-            raise
+    _serve_business_ui(handler, server, "application/javascript; charset=utf-8", _business_ui_javascript)
