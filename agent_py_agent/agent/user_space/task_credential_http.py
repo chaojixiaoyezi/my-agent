@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from http.cookies import SimpleCookie
+from html.parser import HTMLParser
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
 
@@ -26,7 +26,9 @@ from ..tooling.host_output_redaction import credential_echo_variants, turn_crede
 from ..tooling.models import ToolHandlerOutcome
 from ..tooling.web_fetch_runtime import RawResponseParts
 from . import task_credentials
+from .task_credential_cookies import LoginCookieError, LoginCookies, header_values
 from .task_credential_forms import assert_credential_record_signature
+from .task_credential_schema import credential_ready_expired
 from .task_credential_storage import CredentialInputError, read_credential_row
 from .task_credential_verification import credential_http_status, credential_response_outcome
 from .task_credentials import (
@@ -251,53 +253,29 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
             _register_pre_send_secrets(turn_red, secrets, credential_use=credential_use)
             result = guarded_send(auth_req)
         elif row['authentication'] == 'login':
-            session = _login_headers(
-                agent,
-                path,
-                row,
-                values,
-                request,
-                guarded_send,
-                cipher,
-                turn_red=turn_red,
-                credential_use=credential_use,
-                known_secrets=secrets,
-                first_send=True,
-                outbound_count_fn=lambda: outbound_count,
-                business_request_sent=False,
-            )
-            if isinstance(session, ToolHandlerOutcome):
-                secret_tuple = tuple(dict.fromkeys(secrets))
-                return _with_credential_selection(session, selection), secret_tuple
-            headers, session_secrets = session
-            secrets.extend((*session_secrets, *headers.values()))
-            auth_req = _authenticated(request, headers, row['origin'])
-            result = guarded_send(auth_req)
-            # 仅 GET/HEAD 可在明确 401 后重试；变更请求不重做未知副作用。
-            if request.method in {'GET', 'HEAD'} and _unauthorized(result):
-                refresh_row = {**row, 'session_expires_at': 0}
-                session = _login_headers(
-                    agent,
-                    path,
-                    refresh_row,
-                    values,
-                    request,
-                    guarded_send,
-                    cipher,
-                    turn_red=turn_red,
-                    credential_use=credential_use,
-                    known_secrets=secrets,
-                    first_send=False,
-                    outbound_count_fn=lambda: outbound_count,
-                    business_request_sent=True,
-                )
+            def register(issued):
+                secrets.extend(issued)
+                return _register_post_send_secrets(turn_red, issued, credential_use=credential_use)
+
+            for attempt in range(2):
+                jar = LoginCookies(config)
+                session = _login_headers(agent, path, row, values, request, guarded_send, cipher,
+                                         jar=jar, register=register, refresh=bool(attempt), scope=scope,
+                                         turn_red=turn_red, credential_use=credential_use, tracked=secrets,
+                                         outbound_count_fn=lambda: outbound_count)
                 if isinstance(session, ToolHandlerOutcome):
-                    secret_tuple = tuple(dict.fromkeys(secrets))
-                    return _with_credential_selection(session, selection), secret_tuple
-                headers, session_secrets = session
-                secrets.extend((*session_secrets, *headers.values()))
+                    return _with_credential_selection(session, selection), tuple(dict.fromkeys(secrets))
+                headers = session
                 auth_req = _authenticated(request, headers, row['origin'])
-                result = guarded_send(auth_req)
+                result = _session_send(auth_req, guarded_send, jar, register, business=True)
+                # 仅 GET/HEAD 可在明确 401 后刷新一次，写请求始终只发送一次。
+                if not attempt and request.method in {'GET', 'HEAD'} and _unauthorized(result):
+                    continue
+                if config['cookies'] and jar.changed and not _unauthorized(result):
+                    updated = dict(headers)
+                    jar.apply(updated, request.url, business=True)
+                    _save_session(agent, path, row, cipher, jar, updated, rotating=True)
+                break
         else:
             raise ValueError('宿主认证方式无效')
         secret_tuple = tuple(dict.fromkeys(secrets))
@@ -314,6 +292,9 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
             elif result.protected_resource_check is not None:
                 result = replace(result, protected_resource_check=proof)
         return _with_credential_selection(result, selection), secret_tuple
+    except LoginCookieError as exc:
+        raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE', str(exc),
+                                   stage='execution', effect_outcome='failed') from None
     finally:
         values.clear()
 
@@ -567,102 +548,207 @@ def _signed_headers(config, values, request):
     return {config['header']: signature}
 
 
-# LLM: cache只存同源密文，原ready helper/generation阻止旧登录覆盖；会话期限始终有限，原ready不限期不使session无限期；不持锁发网络。
-# 函数用途: 取得会话或同源登录，保留原typed失败；成功才在原锁内保存有限Cookie/Token/CSRF密文。
-def _login_headers(
-    agent,
-    path,
-    row,
-    values,
-    request,
-    send,
-    cipher,
-    *,
-    turn_red=None,
-    credential_use=None,
-    known_secrets: list[str] | None = None,
-    first_send: bool = True,
-    outbound_count_fn: Callable[[], int] | None = None,
-    business_request_sent: bool = False,
-):
+def _session_send(request, send, jar, register, *, business=False, login=False):
+    def receive(url, headers, follow):
+        issued = jar.receive(url, headers)
+        if issued and not register(issued):
+            raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE',
+                '已收到源站 Cookie，但回合脱敏额度已满，已扣留输出。请核对远端结果后在新回合继续。',
+                stage='execution', effect_outcome='failed')
+        if follow is not None:
+            updated = dict(follow.headers)
+            jar.apply(updated, follow.url, business=business)
+            return updated
+
+    response = send(replace(request, on_intermediate_response=receive))
+    if isinstance(response, RawResponseParts):
+        if credential_origin(response.url) != request.authorization_origin:
+            raise CredentialInputError('CREDENTIAL_BINDING_INVALID',
+                '认证响应已离开原卡同源地址，未继续发送。请核对登录页、跳转地址的协议、主机和端口。',
+                stage='execution', effect_outcome='failed')
+        if not login and header_values(response.headers, 'Set-Cookie'):
+            receive(response.url, response.headers, None)
+            response = replace(response, headers={k: v for k, v in response.headers.items() if k.lower() != 'set-cookie'})
+    return response
+
+
+def _login_current(row, latest):
+    return (latest.get('status') == 'ready' and latest.get('generation') == row['generation']
+            and latest.get('ciphertext') == row['ciphertext'] and latest.get('verification_status') != 'rejected'
+            and not credential_ready_expired(latest, now=time.time()))
+
+
+def _save_session(agent, path, row, cipher, jar, headers, *, rotating=False):
+    config = row['auth_config']
+    valid = not config['cookies'] or ('Cookie' in headers and
+                                     (not config['csrf_cookie'] or config['csrf_header'] in headers))
+    encoded = jar.dump(headers) if config['cookies'] else headers
+    ciphertext = cipher.encrypt(json.dumps(encoded).encode()).decode() if valid else None
+    with _credential_mutation(agent, path) as admission:
+        latest = read_json_object_report(path, context='credentials.session').payload
+        now = time.time()
+        if not _login_current(row, latest):
+            if rotating:
+                return
+            raise ValueError('登录期间原凭据已失效')
+        # 同代并发响应也不能把较新的登录或轮换覆盖回旧快照。
+        if latest.get('session_ciphertext') != row.get('session_ciphertext'):
+            return
+        if valid:
+            deadline = latest['ready_expires_at']
+            expiry = latest['session_expires_at'] if rotating else now + config['session_seconds']
+            latest.update(session_ciphertext=ciphertext,
+                          session_expires_at=min(expiry, deadline) if deadline > 0 else expiry)
+            row.update(session_ciphertext=ciphertext, session_expires_at=latest['session_expires_at'])
+        else:
+            latest.pop('session_ciphertext', None)
+            latest.pop('session_expires_at', None)
+        _save_credential_row(admission, path, latest)
+    jar.changed = False
+
+
+class _HiddenInput(HTMLParser):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+        self.value = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'input' and self.value is None:
+            fields = dict(attrs)
+            if (fields.get('type') or '').lower() == 'hidden' and fields.get('name') == self.name:
+                self.value = fields.get('value')
+
+
+def _preflight_value(step, page):
+    if 'header' in step:
+        values = header_values(page.headers, step['header'])
+        token = values[0] if len(values) == 1 else None
+    elif 'json_path' in step:
+        token = json.loads(page.body)
+        for key in step['json_path']:
+            token = token[key]
+    else:
+        parser = _HiddenInput(step['hidden_input'])
+        parser.feed(page.body.decode('utf-8', errors='replace'))
+        parser.close()
+        token = parser.value
+    if not isinstance(token, str) or not token.strip() or '\r' in token or '\n' in token:
+        raise ValueError('登录页令牌缺失')
+    return token
+
+
+def _browser_hint(row):
+    return f'如需网页 JS 或人工验证，请用 browser-lite fill(credential_ref="{row["credential_ref"]}", field=...) 并请用户完成验证。'
+
+
+def _preflight(row, request, send, jar, register):
+    step = row['auth_config']['preflight']
+    page = _session_send(replace(request, url=step['url'], method='GET', data=None, headers={},
+                                 authorization_origin=row['origin']), send, jar, register)
+    status = credential_http_status(page)
+    if not isinstance(page, RawResponseParts) or status is None or not 200 <= status < 300:
+        code = getattr(page, 'error_code', '') or 'CREDENTIAL_INPUT_UNAVAILABLE'
+        reason = f'HTTP {status}' if status else code
+        hint = '请核对 preflight.url 及跳转地址，确保与原卡同源且可访问。' + _browser_hint(row)
+        return ToolHandlerOutcome('web_fetch', False, f'登录页 GET 未成功（{reason}），未提交账号密码。' + hint,
+            error_code=code, effect_outcome='failed', next_action=hint,
+            result_envelope={'http_status': status, 'login_request_sent': False})
+    try:
+        token = _preflight_value(step, page)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        source = next(k for k in ('hidden_input', 'header', 'json_path') if k in step)
+        hint = f'请核对登录页和 preflight.{source}，如需修改配置请用 update。' + _browser_hint(row)
+        return ToolHandlerOutcome('web_fetch', False, '登录页未找到声明的非空令牌，未提交账号密码。' + hint,
+            error_code='CREDENTIAL_INPUT_UNAVAILABLE', effect_outcome='failed', next_action=hint,
+            result_envelope={'http_status': status, 'login_request_sent': False, 'token_source': source})
+    if not register([token]):
+        return ToolHandlerOutcome('web_fetch', False, '已读取登录页，回合脱敏额度已满，未提交账号密码。请在新回合继续。',
+            error_code='CREDENTIAL_INPUT_UNAVAILABLE', effect_outcome='failed',
+            result_envelope={'http_status': status, 'login_request_sent': False})
+    return token
+
+
+def _recheck_after_preflight(agent, scope, row, url):
+    # GET 可能跨过取消、换卡或成员变更。只复核原引用，不能拿旧明文跟随池里的新卡。
+    try:
+        latest = _credential_for_use(agent, row['credential_ref'], scope, url)
+        assert_credential_record_signature(agent, latest)
+    except ValueError:
+        latest = {}
+    if (latest.get('credential_ref') != row['credential_ref'] or not _login_current(row, latest)
+            or latest.get('auth_config') != row['auth_config'] or not tool_approval_scope_is_current(agent, scope)):
+        raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE',
+            '读取登录页后原任务或凭据授权已失效，未提交账号密码。请在当前会话用 status 核对原引用。',
+            stage='credential_recheck', effect_outcome='failed')
+
+
+def _login_headers(agent, path, row, values, request, send, cipher, *, jar, register, refresh, scope,
+                   turn_red, credential_use, tracked, outbound_count_fn):
     config = row['auth_config']
     if credential_origin(config['url']) != row['origin']:
         raise ValueError('登录地址必须同源')
-    active_turn = turn_red if turn_red is not None else turn_credential_redaction(agent)
-    tracked = known_secrets if known_secrets is not None else list(values.values())
-    if row.get('session_ciphertext') and time.time() < float(row.get('session_expires_at', 0)):
+    if 'preflight' in config and credential_origin(config['preflight']['url']) != row['origin']:
+        raise CredentialInputError('CREDENTIAL_BINDING_INVALID',
+            'preflight.url 与原卡不同源，未发送请求。请核对协议、主机和端口。')
+    if not refresh and row.get('session_ciphertext') and time.time() < float(row.get('session_expires_at', 0)):
         headers = json.loads(cipher.decrypt(row['session_ciphertext'].encode()))
-        session_secrets = _extract_session_secrets(config, headers)
-        _authenticated(request, headers, row['origin'])
-        tracked.extend((*session_secrets, *headers.values()))
-        if first_send:
-            _register_pre_send_secrets(active_turn, tracked, credential_use=credential_use)
-        return headers, session_secrets
+        if config['cookies']:
+            tracked.extend(jar.restore(headers, request.url))
+        if not config['cookies'] or ('Cookie' in headers and
+                                      (not config['csrf_cookie'] or config['csrf_header'] in headers)):
+            _authenticated(request, headers, row['origin'])
+            tracked.extend(_extract_session_secrets(config, headers))
+            _register_pre_send_secrets(turn_red, tracked, credential_use=credential_use)
+            return headers
+        jar.entries.clear()
 
-    body, content_type, encoding = _encode_login_body(config, values)
-    if first_send:
-        _register_pre_send_secrets(active_turn, tracked, credential_use=credential_use)
-    login = replace(
-        request,
-        url=config['url'],
-        method='POST',
-        data=body,
-        headers={'Content-Type': content_type},
-        authorization_origin=row['origin'],
-    )
-    raw_response = send(login)
+    if not refresh:
+        _register_pre_send_secrets(turn_red, tracked, credential_use=credential_use)
+    token = None
+    if 'preflight' in config:
+        token = _preflight(row, request, send, jar, register)
+        if isinstance(token, ToolHandlerOutcome):
+            return token
+        _recheck_after_preflight(agent, scope, row, request.url)
+    body, content_type, encoding = _encode_login_body(config, values, token)
+    login = replace(request, url=config['url'], method='POST', data=body,
+                    headers={'Content-Type': content_type, **jar.headers(config['url'])},
+                    authorization_origin=row['origin'])
+    jar.issued = False
+    raw_response = _session_send(login, send, jar, register, login=True)
+    # 最终登录响应的 Cookie 与 Token 一次登记，额度不足时保留真实提交阶段。
+    issued = jar.receive(raw_response.url, raw_response.headers) if isinstance(raw_response, RawResponseParts) else []
     if credential_http_status(raw_response) == 415:
         return _login_415_outcome(row, raw_response, encoding=encoding, content_type=content_type)
     challenge = _login_verification_challenge(row, raw_response)
-    if challenge is not None and not isinstance(raw_response, RawResponseParts):
+    if challenge is not None:
         return challenge
     response = credential_response_outcome(agent, path, row, raw_response, login_response=True)
     if isinstance(response, ToolHandlerOutcome):
-        return response
-    if not isinstance(response, RawResponseParts):
-        raise ValueError('宿主登录未成功')
+        if credential_http_status(response) == 401:
+            return response
+        hint = '请核对登录地址、请求字段和访问权限。' + _browser_hint(row)
+        return replace(response, output=response.output + hint, next_action=hint)
     try:
-        headers = _session_headers(config, response)
-    except (ValueError, KeyError, TypeError):
-        if challenge is not None:
-            return challenge
-        return ToolHandlerOutcome('web_fetch', False, '登录响应缺少声明的有效会话信息，无法完成认证；未判定凭据错误。',
-            error_code='CREDENTIAL_INPUT_UNAVAILABLE', result_envelope={'http_status': response.status})
-    session_secrets = _extract_session_secrets(config, headers)
-    new_session_values = (*session_secrets, *headers.values())
-    tracked.extend(new_session_values)
-    with _credential_mutation(agent, path) as admission:
-        from .task_credential_schema import credential_ready_expired
-        latest = read_json_object_report(path, context='credentials.session').payload
-        now = time.time()
-        if (latest.get('status') != 'ready' or latest.get('generation') != row['generation']
-                or latest.get('verification_status') == 'rejected' or credential_ready_expired(latest, now=now)):
-            raise ValueError('登录期间原凭据已失效')
-        deadline = latest['ready_expires_at']
-        session_deadline = now + config['session_seconds']
-        latest.update(session_ciphertext=cipher.encrypt(json.dumps(headers).encode()).decode(),
-                      session_expires_at=min(session_deadline, deadline) if deadline > 0 else session_deadline)
-        _save_credential_row(admission, path, latest)
-    if not _register_post_send_secrets(active_turn, new_session_values, credential_use=credential_use):
-        sent_count = outbound_count_fn() if callable(outbound_count_fn) else 1
-        return _post_login_withheld_outcome(
-            row,
-            response.status,
-            outbound_requests=max(1, int(sent_count)),
-            business_request_sent=business_request_sent,
-        )
-    return headers, session_secrets
+        headers = _session_headers(config, response, jar, request.url)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        hint = '请核对登录响应中的 token_path、Cookie 和 csrf_cookie。' + _browser_hint(row)
+        return ToolHandlerOutcome('web_fetch', False, '登录响应缺少声明的有效会话信息，未判定凭据错误。' + hint,
+            error_code='CREDENTIAL_INPUT_UNAVAILABLE', effect_outcome='failed', next_action=hint,
+            result_envelope={'http_status': response.status})
+    _save_session(agent, path, row, cipher, jar, headers)
+    if not register([*issued, *_extract_session_secrets(config, headers)]):
+        return _post_login_withheld_outcome(row, response.status, outbound_requests=outbound_count_fn(),
+                                            business_request_sent=refresh)
+    return headers
 
 
-def _extract_session_secrets(config: dict, headers: dict[str, str]) -> tuple[str, ...]:
+def _extract_session_secrets(config, headers):
     secrets = list(headers.values())
     if config['token_path']:
         secrets.append(headers[config['token_header']][len(config['token_prefix']):])
-    if config['cookies']:
-        cookies = SimpleCookie()
-        cookies.load(headers['Cookie'])
-        secrets.extend(cookie.value for cookie in cookies.values())
-    return tuple(secrets)
+    return secrets
 
 
 def _post_login_withheld_outcome(
@@ -708,12 +794,14 @@ def _post_login_withheld_outcome(
     )
 
 
-def _encode_login_body(config: dict, values: dict) -> tuple[bytes, str, str]:
+def _encode_login_body(config: dict, values: dict, token=None) -> tuple[bytes, str, str]:
     """按声明的 body_encoding（缺省 json，可选 form）序列化同源登录字段，不猜字段或客户端加密。"""
     encoding = config.get('body_encoding', 'json')
     if encoding not in {'json', 'form'}:
         raise ValueError('登录请求体编码方式无效')
     payload = {key: values[field] for key, field in config['body_fields'].items()}
+    if token is not None:
+        payload[config['preflight']['body_field']] = token
     if encoding == 'form':
         return urlencode(payload).encode('utf-8'), 'application/x-www-form-urlencoded', 'form'
     return json.dumps(payload).encode('utf-8'), 'application/json', 'json'
@@ -766,16 +854,16 @@ def _login_verification_challenge(row: dict, response) -> ToolHandlerOutcome | N
     if isinstance(response, RawResponseParts) and response.body:
         try:
             parsed = json.loads(response.body)
-        except (ValueError, UnicodeError, TypeError):
+        except (ValueError, UnicodeError, TypeError, RecursionError):
             parsed = None
         if isinstance(parsed, dict):
             if parsed.get('captcha_required') is True or parsed.get('challenge_type') == 'captcha':
                 kind = 'captcha'
-            elif parsed.get('mfa_required') is True or parsed.get('challenge_type') in {'mfa', 'otp', 'totp'}:
+            elif parsed.get('mfa_required') is True or parsed.get('challenge_type') in ('mfa', 'otp', 'totp'):
                 kind = 'mfa'
             elif parsed.get('verification_required') is True:
                 kind = 'human_verification'
-    elif status == 428:
+    if not kind and status == 428:
         kind = 'mfa'
     if not kind:
         return None
@@ -796,7 +884,7 @@ def _login_verification_challenge(row: dict, response) -> ToolHandlerOutcome | N
         False,
         (
             f'登录请求已提交，源站要求人工验证（{kind}）；原凭据 {effective_ref} 仍保留且未被判定错误，'
-            '请向用户说明当前已到达人工验证阶段并请用户完成对应验证，禁止重新发送密码卡。'
+            '请向用户说明当前已到达人工验证阶段并请用户完成对应验证，禁止重新发送密码卡。' + _browser_hint(row)
         ),
         error_code='CREDENTIAL_INPUT_UNAVAILABLE',
         effect_outcome='failed',
@@ -807,7 +895,9 @@ def _login_verification_challenge(row: dict, response) -> ToolHandlerOutcome | N
 
 # LLM: Header/token/cookie 只从结构化响应解析，禁止换行/framing；不将响应正文或登录结果返回模型。
 # 函数用途: 从同源登录响应生成 Cookie、CSRF 与 Token 请求头。
-def _session_headers(config, response):
+def _session_headers(config, response, jar, url):
+    if not isinstance(response, RawResponseParts) or not 200 <= response.status < 300:
+        raise ValueError('登录没有成功')
     headers = {}
     if config['token_path']:
         token = json.loads(response.body)
@@ -816,18 +906,12 @@ def _session_headers(config, response):
         if not isinstance(token, str) or not token or '\r' in token or '\n' in token:
             raise ValueError('登录令牌无效')
         headers[config['token_header']] = config['token_prefix'] + token
-    cookies = SimpleCookie()
     if config['cookies']:
-        values = response.headers.get_all('Set-Cookie', []) if hasattr(response.headers, 'get_all') else [response.headers.get('Set-Cookie', '')]
-        for value in values:
-            cookies.load(value)
-        if not cookies:
+        headers.update(jar.headers(url, business=True))
+        if 'Cookie' not in headers or (not jar.issued and not config['token_path']):
             raise ValueError('登录没有返回 Cookie')
-        headers['Cookie'] = '; '.join(key+'='+morsel.value for key, morsel in cookies.items())
-        if name := config['csrf_cookie']:
-            if name not in cookies:
-                raise ValueError('登录没有返回 CSRF Cookie')
-            headers[config['csrf_header']] = cookies[name].value
+        if config['csrf_cookie'] and config['csrf_header'] not in headers:
+            raise ValueError('登录没有返回 CSRF Cookie')
     if any('\r' in value or '\n' in value for value in headers.values()):
         raise ValueError('登录认证头无效')
     return headers

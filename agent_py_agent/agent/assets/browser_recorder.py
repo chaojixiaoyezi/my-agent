@@ -256,15 +256,6 @@ def list_recording_sessions(owner_home: Path) -> list[dict[str, object]]:
     return [get_recording_session(owner_home, name[:-5]) for name in sorted(names) if name.startswith('rec_') and name.endswith('.json')]
 
 
-# LLM: 同一记录锁覆盖读改写，不能在STOPPED/COMPILED后继续追加，失败保原修订。
-# 函数用途: 保存UI或受控浏览器提交的一批动作。
-def append_recorded_actions(owner_home: Path, recording_id: str, actions: Sequence[Mapping[str, object]]) -> dict[str, object]:
-    with _record_lock(owner_home, _RECORDINGS):
-        value = _append(get_recording_session(owner_home, recording_id), actions)
-        _write_record(owner_home, _RECORDINGS, value, 'recording_id')
-    return value
-
-
 # LLM: 最终动作与停止状态一次写入，重复无最终动作停止幂等；不声称采集器或浏览器已停止。
 # 函数用途: 冻结动作轨迹，返回参数发现结果供预览。
 def stop_recording_session(owner_home: Path, recording_id: str, *, final_actions: Sequence[Mapping[str, object]] | None = None) -> dict[str, object]:

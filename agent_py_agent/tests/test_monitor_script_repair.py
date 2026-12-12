@@ -28,6 +28,13 @@ from agent_py_agent.tests.test_monitor_pre_script_e2e import _create_monitor, _s
 from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
 
 _BROKEN = 'raise SystemExit(3)\n'
+_TRANSIENT = '''
+from pathlib import Path
+marker = Path("attempt")
+if not marker.exists():
+    marker.touch()
+    raise SystemExit(1)
+'''
 _FIXED = 'print("", end="")\n'
 _LEAK = '''
 import json, os, pathlib
@@ -50,6 +57,8 @@ class _Recorder(EchoBackend):
 
     def generate(self, prompt, **kwargs):
         self.prompts.append(str(kwargs.get('messages')) + str(prompt))
+        if self.code is None:
+            return ModelResponse(text='上游暂时不可用。', backend=self.name)
         text = '已提交修复。'
         if len(self.prompts) == 1:
             payload = {'action': 'save', 'script_id': 'probe',
@@ -78,7 +87,9 @@ def _foreground(space):
 
 
 @pytest.mark.parametrize(('case', 'kind'), [
-    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete', 'threshold', 'conflict') for kind in ('user', 'main')),
+    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete', 'threshold', 'conflict', 'transient')
+      for kind in ('user', 'main')),
+    *((case, kind) for case in ('receipt', 'edited') for kind in ('user', 'main')),
     ('pause', 'user'),
 ])
 def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
@@ -91,7 +102,7 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         spaces._submit(space, spaces.PORTAL, secret=spaces._secret(kind, 'repair'))
         targets.append(spaces.PORTAL)
     thread = _foreground(space)
-    broken = {'quarantine': _LEAK, 'incomplete': _LARGE}.get(case, _BROKEN)
+    broken = {'quarantine': _LEAK, 'incomplete': _LARGE, 'transient': _TRANSIENT}.get(case, _BROKEN)
     if case == 'fixed':
         ScriptStore(home).save_script(AssetDescriptor('probe', 'script', '巡检', metadata={'effects': 'read_only'}), broken)
         target, _ = resolve_execution_target(agent, {'kind': 'script', 'asset_id': 'probe'})
@@ -111,7 +122,7 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
     channels.status = 'sent' if kind == 'user' else 'not_applicable'
     agent.scheduler_service.monitor_jitter_window_seconds = 0
     fixed = {'fixed': 'print(\'{"ok":true}\')\n', 'incomplete': 'open("cursor", "w").write("1")\n'}.get(case, _FIXED)
-    model = agent.backend = _Recorder(fixed)
+    model = agent.backend = _Recorder(None if case == 'transient' else fixed)
     runtime = BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': runtime.store,
                                              'scheduler_service': agent.scheduler_service})
@@ -134,6 +145,17 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
     assert row['status'] == 'failed' and job['consecutive_failures'] == 1
     assert row['error_code'] == {'quarantine': 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED',
                                  'incomplete': 'SCRIPT_DRAWER_SCAN_INCOMPLETE'}.get(case, 'SCRIPT_EXIT_NONZERO')
+    if case == 'transient':
+        assert row['pre_script_observation']['exit_code'] == 1 and len(model.prompts) == 1
+        assert not row.get('script_repair') and not get_draft(home, 'script', 'probe')
+        assert job['status'] == 'active' and not job.get('script_repair')
+        assert job['failure_streak']['count'] == job['attention']['episode']['count'] == 1
+        assert len(messages()) == 1 and job['attention']['last_sent']['event'] == 'first_failure'
+        tick()
+        recovered = repo.get_job(job_id)
+        assert recovered['last_run_status'] == 'done' and recovered['consecutive_failures'] == 0
+        assert not recovered['attention'].get('episode') and len(model.prompts) == 1
+        return
     assert any('ASSET_CHANGE_APPROVAL_REQUIRED' in p for p in model.prompts)
     draft = get_draft(home, 'script', 'probe')
     assert draft and blob_get(home, draft['code_sha256']) == fixed.encode()
@@ -175,7 +197,9 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         assert reads and len(model.prompts) == 2
         assert get_draft(home, 'script', 'probe') == draft
         assert ScriptStore(home).get_script('probe')['code'] == broken
-        assert repo.get_job(other['job_id'])['status'] == 'paused'
+        second = repo.get_job(other['job_id'])
+        assert second['status'] == 'active' and second['last_run_status'] == 'failed'
+        assert not second.get('script_repair') and repo.get_job(job_id)['script_repair'] == job['script_repair']
         return
     if case == 'pre':
         from agent_py_agent.agent.scheduler.monitor_attention import rearm_notices
@@ -212,6 +236,34 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         assert ScriptStore(home).get_script('probe')['code'] == 'print(7)\n'
         assert not get_draft(home, 'script', 'probe')
         return
+    if case in ('receipt', 'edited'):
+        from agent_py_agent.agent.scheduler.monitor_attention import record_notice_results
+        from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+
+        publish = ScriptsTool._save
+
+        def interleave(tool, params, old):
+            saved = publish(tool, params, old)
+            current = repo.get_job(job_id)
+            if case == 'receipt':
+                reminder, = current['attention']['notices']
+                repo.update_job_attention(job_id, lambda live: record_notice_results(
+                    live, {reminder['notice_id']: 'sent'}, now=reminder['retry_at']))
+            else:
+                repo.update_job(job_id, patch={'prompt': '调整后的巡检'}, expected_version=current['version'])
+            return saved
+
+        monkeypatch.setattr(ScriptsTool, '_save', interleave)
+        if case == 'edited':
+            result = spaces._tool(space, 'scripts', {'action': 'save', 'script_id': 'probe',
+                                                    'repair': {**choice, 'decision': 'auto'}})
+            assert not result.ok and result.error_code == 'TOOL_OPERATION_OUTCOME_UNKNOWN'
+            assert json.loads(result.output)['reported_error_code'] == 'SCHEDULER_REPAIR_RESUME_FAILED'
+            assert ScriptStore(home).get_script('probe')['code'] == fixed
+            changed = repo.get_job(job_id)
+            assert changed['status'] == 'paused' and changed['prompt'] == '调整后的巡检'
+            assert not changed.get('allow_self_repair') and not changed.get('script_repair')
+            return
     decision = 'auto' if case == 'fixed' else 'approve'
     scripts(action='save', repair={**choice, 'decision': decision})
     assert not get_draft(home, 'script', 'probe')

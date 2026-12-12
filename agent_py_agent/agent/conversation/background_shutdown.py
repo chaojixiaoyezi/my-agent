@@ -84,7 +84,7 @@ def commit_background_slice(operation, *, owner, watermark=None, settle=True, al
 
 def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None,
                            settle: bool = True, background_closeout: bool = False,
-                           allow_stopping: bool = False) -> object:
+                           allow_stopping: bool = False, curator_closeout: bool = False) -> object:
     """在原控制器登记同步提交责任，门关闭时在正文执行前拒绝。"""
     from ..gateway_parts.restart_service import restart_draining, restart_phase
 
@@ -103,7 +103,10 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
     def register():
         token = object()
         with control.lock:
-            if item is not None and background_closeout:
+            if curator_closeout and _CURATOR_SLICE.get():
+                # 结算与交接证明共用原登记门。可逆暂停仍要收回原租约，否则排空与整理线程会互等。
+                refused = control.stopping or control._restart_handoff_approved
+            elif item is not None and background_closeout:
                 # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
                 # 普通停止仍可结算中断，已停放片的执行权由接班进程核收。
                 refused = (control._restart_handoff_approved or item.restart_parked or item.finished
@@ -423,18 +426,16 @@ def _lane_ref(lane):
     return None
 
 
-def wait_for_curator_restart_decision():
-    """原策展片等宿主裁决；取消后可结算，换代保留原租约给接班进程。"""
+def check_maintenance_admission():
+    """在可丢弃的规划边界让出执行权。已开始的事务不在这里中断。"""
+    item = _CURRENT.get()
+    control = item.owner if item is not None else _COMMIT_CONTROL.get()
+    if control is None:
+        return
     from ..gateway_parts.restart_service import restart_draining
 
-    control = _COMMIT_CONTROL.get() if _CURATOR_SLICE.get() else None
-    if control is None:
-        return False
-    with control._restart_decision:
-        control._restart_decision.wait_for(
-            lambda: control.stopping or not (control.restart_paused or restart_draining()),
-        )
-        return not control.stopping
+    if not control.admit_maintenance_stage() or restart_draining():
+        raise BackgroundAdmissionClosed("网关正在排空，未提交的维护将在下次扫描时继续。")
 
 
 def _queued_future(future):
@@ -467,7 +468,6 @@ class BackgroundShutdown:
     # 函数用途: 建立一个Gateway代次的进程内停止交接。
     def __init__(self):
         self.lock = threading.RLock()
-        self._restart_decision = threading.Condition(self.lock)
         self.stopping = False
         self.restart_paused = False
         self.deadline = 0.0
@@ -515,7 +515,6 @@ class BackgroundShutdown:
                 self.deadline = time.monotonic() + wait
                 if self._restart_deadline is not None:
                     self.deadline = min(self.deadline, self._restart_deadline)
-            self._restart_decision.notify_all()
             slices = tuple(self.slices)
             for item in slices:
                 if item.lane in self._restart_handoff_lanes:
@@ -671,7 +670,6 @@ class BackgroundShutdown:
             self._restart_wake_proofs.clear()
             self._restart_handoff_approved = False
             self._restart_deadline = None
-            self._restart_decision.notify_all()
 
     # LLM: ContextVar只跟随原job与其copy_context；finally不改执行账，只移除已核清观察，未知继续保留。
     # 函数用途: 在原后台工作函数外包住本片控制，阻止停止后的新claim开始。

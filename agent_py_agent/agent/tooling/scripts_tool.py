@@ -1510,7 +1510,8 @@ def _decide_repair(tool, script_id, decision, old):
                 with description_scope(tool.owner_home, 'script', script_id, options['description']):
                     saved = tool._save({**options, 'script_id': script_id, 'code': code.decode(),
                                         'expected_revision': payload['base_revision']}, old)
-                updated = repo.resume_job(job_id, expected_version=job['version'], repair_decision=action)
+                updated = repo.resume_job(job_id, expected_version=None, repair_decision=action,
+                                          expected_repair=repair)
     except HostActorError as exc:
         _reject_repair(exc.error_code, '当前身份无权决定这个监控的修复，未修改。请由创建人在原会话确认。')
     except (SchedulerRepositoryError, OSError, ValueError) as exc:

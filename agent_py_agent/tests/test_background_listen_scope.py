@@ -552,7 +552,7 @@ def test_registry_authority_failures_keep_owned_host_for_reaping(reap_probe, mon
     state.process.kill.assert_not_called()
 
 
-@pytest.mark.parametrize("removal", ["clear", "clear_live", "prune", "hydrate", "hydrate_live", "replace", "replace_live"])
+@pytest.mark.parametrize("removal", ["clear", "clear_live", "prune", "replace", "replace_live"])
 def test_registry_retains_hosts_across_record_removal_until_next_operation(reap_probe, monkeypatch, removal):
     state = reap_probe
     if removal.endswith("live"):
@@ -562,8 +562,6 @@ def test_registry_retains_hosts_across_record_removal_until_next_operation(reap_
     elif removal == "prune":
         monkeypatch.setattr(registry_module, "_MAX_FINISHED_COUNT", 0)
         state.registry._prune_finished_locked(state.root)
-    elif removal.startswith("hydrate"):
-        assert state.registry._hydrate_store_locked(state.root) == []
     else:
         replacement = {**state.payload, "pid": 43, "pid_birth_token": "host:new"}
         assert state.registry._cache_payload(replacement, state.root).process is None
@@ -616,7 +614,7 @@ def test_registry_pending_reap_is_deduplicated_and_bounded(reap_probe):
     assert registry._pending_reap == processes[:64], "达到上限也不得逐出先前持有的句柄"
 
 
-@pytest.mark.parametrize("operation", ["clear", "prune", "hydrate", "replace"])
+@pytest.mark.parametrize("operation", ["clear", "prune", "replace"])
 def test_registry_full_reap_queue_keeps_record_until_capacity_returns(reap_probe, monkeypatch, operation):
     state = reap_probe
     pending = [Mock() for _ in range(64)]
@@ -630,8 +628,6 @@ def test_registry_full_reap_queue_keeps_record_until_capacity_returns(reap_probe
         elif operation == "prune":
             monkeypatch.setattr(registry_module, "_MAX_FINISHED_COUNT", 0)
             state.registry._prune_finished_locked(state.root)
-        elif operation == "hydrate":
-            state.registry._hydrate_store_locked(state.root)
         else:
             state.registry._cache_payload({**state.payload, "pid": 43}, state.root)
     assert state.registry._processes[key] is state.record

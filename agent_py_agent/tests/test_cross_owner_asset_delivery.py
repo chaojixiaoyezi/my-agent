@@ -1549,30 +1549,9 @@ def test_round2_notification_final_state_and_retry(kit, status):
     assert json.loads(path.read_text())['status'] == status
 
 
-# LLM: 消费只持久领取队列，不冒充外部通道送达；终态投递不得再次出队。
-# 函数用途: 验证通道/数量过滤、幂等消费和prepared中断对账。
-def test_round2_notification_consumer_is_durable_and_filtered(kit):
-    import json
-
-    seed_delivery_bundle(kit)
-    sent = [kit.service.send_bundle('local/main', 'local/alice', 'script', 'collect') for _ in range(3)]
-    kit.service.reject_delivery('local/alice', sent[0]['delivery_id'])
-    path = kit.alice / 'data/asset_delivery/notifications' / (sent[1]['delivery_id'] + '.json')
-    path.write_text(json.dumps({**json.loads(path.read_text()), 'status': 'prepared'}))
-    consume = getattr(kit.service, 'consume_notifications', None)
-    assert callable(consume), '缺少生产队列消费入口'
-    assert consume('local/alice', channel='feishu')['notifications'] == []
-    rows = consume('local/alice', channel='local', limit=1)['notifications']
-    assert len(rows) == 1 and rows[0]['status'] == 'dispatched' and rows[0]['dispatched_at']
-    assert len(consume('local/alice')['notifications']) == 1
-    assert consume('local/alice')['notifications'] == []
-
-
-# LLM: 队列只能取发送时冻结的接收通道，不能消费被改写路由的记录并交给外部发送器。
-# 函数用途: 钉住通知通道、接收人及幂等键的消费完整性。
 @pytest.mark.parametrize('key,value', [('channel', 'feishu'), ('recipient_open_id', 'ou_other'),
     ('idempotency_key', 'other')])
-def test_round2_consumer_rejects_modified_routing(kit, key, value):
+def test_round2_inbox_rejects_modified_routing(kit, key, value):
     import json
 
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
@@ -1582,7 +1561,7 @@ def test_round2_consumer_rejects_modified_routing(kit, key, value):
     path = kit.alice / 'data/asset_delivery/notifications' / (sent['delivery_id'] + '.json')
     path.write_text(json.dumps({**json.loads(path.read_text()), key: value}))
     with pytest.raises(AssetDeliveryError) as failure:
-        kit.service.consume_notifications('local/alice')
+        kit.service.list_inbox('local/alice')
     assert failure.value.error_code == 'DELIVERY_STORE_CORRUPT'
 
 

@@ -940,21 +940,6 @@ class ProcessRegistry:
             self._processes[key] = fresh
         return fresh
 
-    def _hydrate_store_locked(self, store_root: str | Path) -> list[dict[str, object]]:
-        root = Path(store_root).expanduser().resolve(strict=False)
-        with self._root_lock(str(root)):
-            records, errors = ProcessSessionStore(root).list_records()
-            if errors:
-                return errors
-            present = {str(payload["session_id"]) for payload in records}
-            with self._lock:
-                missing = [key for key in self._processes if key[0] == str(root) and key[1] not in present]
-            for key in missing:
-                self._discard_cached(key)
-            for payload in records:
-                self._cache_payload(payload, root)
-            return errors
-
     # LLM: 只裁剪确认终态；磁盘仅操作当前调用目录，不能因其它 owner 的损坏影响本次交接。
     #   先poll原待回收句柄，裁剪记录前将未退出host留待回收；不能改变业务终态或发信号。
     # 函数用途: 限制已完成缓存数量，并在本次启动所属的原目录裁剪历史。

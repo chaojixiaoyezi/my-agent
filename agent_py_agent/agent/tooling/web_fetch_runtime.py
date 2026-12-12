@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import zlib
+from collections.abc import Callable
 from dataclasses import InitVar, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -68,6 +69,8 @@ class FetchRawRequest:
     max_bytes: int | None = None
     authorization_origin: str = ""
     config: InitVar[object | None] = None
+    # 重定向与 HTTP 错误不返回 RawResponseParts。仅让宿主认证栈在丢弃响应头前处理会话。
+    on_intermediate_response: Callable | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     # LLM: 缺失或无效配置沿旧百万字节兜底；不接受 bool、非整数或非正预算，不改调用者显式覆盖。
     # 函数用途: 为本次请求冻结可用于读取和逐层解压的同一字节上限。
@@ -129,6 +132,7 @@ class _HopOutcome:
     redirect_to: str
     result: RawResponseParts | ToolHandlerOutcome | None
     status: int = 0
+    response_headers: Any = field(default=None, repr=False)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -273,8 +277,12 @@ def fetch_raw_response(request: FetchRawRequest, *, format_http_error, resolve_p
                 if credential_origin(outcome.redirect_to) != request.authorization_origin:
                     return ToolHandlerOutcome(request.tool, False, "私人认证请求不能跨 origin 重定向", error_code="TOOL_PERMISSION_DENIED")
             request = _redirect_request(request, url, outcome.redirect_to, outcome.status)
+            if request.on_intermediate_response:
+                request = replace(request, headers=request.on_intermediate_response(url, outcome.response_headers, request))
             url, body = request.url, request.data
             continue
+        if request.on_intermediate_response and outcome.response_headers is not None:
+            request.on_intermediate_response(url, outcome.response_headers, None)
         return outcome.result
     return ToolHandlerOutcome(request.tool, False, "重定向次数过多", error_code="TOO_MANY_REDIRECTS")
 
@@ -291,11 +299,11 @@ def _do_hop(hop: _HopReq, format_http_error) -> _HopOutcome:
                 raise ToolCancelled("cancelled")
             location = _redirect_target(resp, hop.url)
             if location:
-                return _HopOutcome(location, None, resp.status)
+                return _HopOutcome(location, None, resp.status, resp.headers)
             result = _finalize_hop(hop, resp, format_http_error)
             if _connection_timed_out(conn):
                 raise TimeoutError()
-            return _HopOutcome("", result)
+            return _HopOutcome("", result, response_headers=resp.headers if resp.status >= 400 else None)
     except (ToolCancelled, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
         # 连接或读取被取消/超时/断流时使用同一结构化网络结果。
         return _HopOutcome("", _network_failure(hop.request.tool, TimeoutError() if _connection_timed_out(conn) else exc))

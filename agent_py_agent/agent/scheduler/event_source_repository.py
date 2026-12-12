@@ -130,6 +130,7 @@ class SchedulerEventSourceOperations:
             active_runs = self._runs_for_jobs(store, {job["job_id"] for job in event_jobs})
             reserved, expired_projection = self._reserve_event_views(store, views, active_runs, current, limit)
             if reserved:
+                reserved = self._freeze_legacy_reservations(store, reserved)
                 self._write_store_unlocked(store, admission)
         if expired_projection and not reserved:
             self._refresh_elapsed_event_projection(current)

@@ -125,7 +125,10 @@ def _goal_response(
 class GetGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="get_goal",
-        description="只读当前目标及历史、状态、预算、用量和耗时。历史记录不代表待办。",
+        description=(
+            "查本会话有无正在执行的长期目标，省略 target_run_id。按当前目标状态回答，不用列子代理。"
+            "也可查目标历史、预算、用量和耗时，历史记录不代表待办。"
+        ),
         input_schema={"type": "object", "properties": {
             "target_run_id": {"type": "string", "description": "直属子代理运行编号，默认自己。"},
             "metadata_only": {"type": "boolean", "description": "隐藏目标正文和名称。"},

@@ -100,30 +100,10 @@ def _writer(owner_home):
         yield conn
 
 
-# LLM: 只读打开（mode=ro），不取原锁、不建库建表；库或指定表缺失时给出 None（table=None 只要求库存在），
-#   读路径因此不会为空 owner 建库。
-# 函数用途: 取得本 owner 摘要库的只读连接。
-@contextmanager
 def _reader(owner_home, table='asset_candidates'):
-    from ..io.sqlite_pool import open_budgeted_sqlite
-    from .usage_store import usage_db_path
+    from .usage_store import readonly_usage_connection
 
-    path = usage_db_path(_root(owner_home))
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        yield None
-        return
-    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
-        yield None
-        return
-    with closing(open_budgeted_sqlite(path, path.as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-        try:
-            ready = table is None or conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-        except sqlite3.Error:
-            ready = None
-        yield conn if ready else None
+    return readonly_usage_connection(_root(owner_home), table)
 
 
 # LLM: 时间统一为带本机时区的 ISO 8601，0 或缺失返回空串。
@@ -987,89 +967,6 @@ def set_candidate_rewire(owner_home, *, job_id, workflow_id, status, compared=0,
         return 0
 
 
-# LLM: 用户说"把 X 固定下来"：路径必须在当前工作区/owner 下且是 .py/.sh/.bash（脚本）或 .md/.txt（skill）；先按内容 sha 找
-#   已有候选（有则走 approve），没有就按各监控窗口内的指纹找来源监控（找不到也照样登记，只是不声明 uses），新建一条
-#   已固化候选，同一文件以后不再重复提议。
-# 函数用途: 按路径立即固化一个脚本或文档。
-def promote_path(owner_home, path, *, name=None, description=None, actor, workspace_root=None, window_days=None,
-                 effects=None, require_effects=False) -> dict:
-    paths = _home(owner_home)
-    owner_dir = Path(paths.owner_home_dir)
-    text = str(path or '').strip()
-    lowered = text.lower()
-    kind = 'script' if _interpreter(lowered)[0] else 'skill' if lowered.endswith(_DOC_SUFFIXES) else ''
-    if not kind or '\0' in text or '..' in Path(text).parts:
-        raise AssetCandidateError('CANDIDATE_PATH_INVALID', '只支持工作区内的 .py/.sh/.bash 脚本或 .md/.txt 文档')
-    if _SECRET_PATH.search(text):
-        raise AssetCandidateError('SOURCE_SECRET_PATH', '疑似凭据文件不能固化')
-    # 用户点名固化只接受工作区内的文件（工具当前项目或 owner 工作区），owner 根下的数据目录不算。
-    roots = [str(root) for root in dict.fromkeys((workspace_root, getattr(paths, 'owner_workspace_dir', None))) if root]
-    absolute = text if text.startswith('/') else ''
-    for root in ([] if absolute else roots):
-        if os.path.isfile(os.path.join(root, text)):
-            absolute = os.path.join(root, text)
-            break
-    if not absolute or not any(os.path.realpath(absolute).startswith(os.path.realpath(root).rstrip('/') + '/')
-                               for root in roots):
-        raise AssetCandidateError('CANDIDATE_PATH_INVALID', f'文件不在当前工作区或不存在：{text}')
-    try:
-        with open(absolute, 'rb') as handle:
-            sha = hashlib.sha256(handle.read(4 * 1024 * 1024 + 1)).hexdigest()
-    except OSError:
-        raise AssetCandidateError('SOURCE_UNAVAILABLE', f'文件不可读：{text}') from None
-    with _reader(owner_dir) as conn:
-        rows = [] if conn is None else conn.execute(
-            'SELECT candidate_id,kind,job_id,fingerprint,status,created_at,updated_at,payload FROM asset_candidates '
-            "WHERE kind=? AND json_extract(payload,'$.evidence.content_sha256')=? ORDER BY created_at",
-            (kind, sha)).fetchall()
-    for row in rows:
-        if row[4] in _PROMOTED:
-            raise AssetCandidateError('CANDIDATE_ALREADY_SETTLED', f'已经固化：{text}',
-                                      detail={'status': row[4], 'asset': _view(row)['promoted_asset'],
-                                              'candidate_id': row[0]})
-    if kind == 'script':
-        # 声明缺失或非法在登记候选之前就拒绝，不留下半截记录。
-        validate_effects_declaration(effects, required=require_effects)
-    if rows:
-        return approve_candidate(owner_dir, rows[0][0], name=name, description=description, actor=actor,
-                                 workspace_root=workspace_root, effects=effects, require_effects=require_effects)
-    shown = os.path.relpath(absolute, next(root for root in roots
-                                           if os.path.realpath(absolute).startswith(os.path.realpath(root).rstrip('/') + '/')))
-    job_id, evidence = _find_source_monitor(owner_dir, kind, sha, window_days or promotion_settings()[0])
-    evidence = evidence or {'path': shown, 'content_sha256': sha, 'rounds': 0, 'occurrences': 0,
-                            'window_days': window_days or promotion_settings()[0], 'sample_run_ids': [],
-                            'first_seen': '', 'last_seen': '', 'asset_id': ''}
-    evidence = {**evidence, 'path': shown}
-    from .usage_fingerprints import fingerprint_of
-
-    fingerprint = fingerprint_of('script' if kind == 'script' else 'doc_read', (shown, sha))
-    evidence['fingerprint'] = 'sha256:' + fingerprint
-    now = time.time()
-    payload = {'evidence': evidence, 'proposal': _proposal(kind, evidence, None), 'promoted_asset': None,
-               'rewire': {'status': 'not_started'}, 'uses': None, 'blocked': None}
-    candidate_id = candidate_id_of(kind, job_id, fingerprint)
-    with _writer(owner_dir) as conn:
-        conn.execute('INSERT OR IGNORE INTO asset_candidates VALUES(?,?,?,?,?,?,?,?)',
-                     (candidate_id, kind, job_id, fingerprint, 'pending', now, now,
-                      json.dumps(payload, ensure_ascii=False, allow_nan=False)))
-    return approve_candidate(owner_dir, candidate_id, name=name, description=description, actor=actor,
-                             workspace_root=workspace_root, effects=effects, require_effects=require_effects)
-
-
-# LLM: 只读各监控窗口内的指纹统计，按内容 sha 找轮次最多的那个监控；找不到返回 ('', None)。
-# 函数用途: 为按路径固化找来源监控与证据。
-def _find_source_monitor(owner_home, kind, sha, window_days) -> tuple[str, dict | None]:
-    from .asset_usage import fingerprint_rounds
-
-    best = ('', None, 0)
-    wanted = 'script' if kind == 'script' else 'doc_read'
-    for job in _monitors(owner_home):
-        for row in fingerprint_rounds(owner_home, str(job['job_id']), window_days=window_days):
-            if row['kind'] == wanted and row['content_sha256'] == sha and row['rounds'] > best[2]:
-                best = (str(job['job_id']), _evidence(row, window_days), row['rounds'])
-    return best[0], best[1]
-
-
 # LLM: 一拍内：按 job_id 轮转（游标存状态表，超时下拍续上）检测各监控候选并入表，再按 脚本 → skill → 工作流 的顺序
 #   自动固化最多 max_promotions 个 pending 候选（被挡的按退避时间跳过，补声明 uses 的也在这里重试）；全程只读 S3 合同
 #   查询、绝不调用模型，单拍受 max_seconds 预算约束。
@@ -1268,11 +1165,11 @@ def _production_calls(owner_home, run_id: str, started_at: float, *, deadline: f
 
 
 def _index_marks(owner_home) -> dict:
-    from .asset_usage import _reader as usage_reader
     from .usage_store import _state as usage_state
+    from .usage_store import readonly_usage_connection
 
     try:
-        with usage_reader(owner_home) as conn:
+        with readonly_usage_connection(owner_home) as conn:
             return usage_state(conn, 'index_marks', {}) if conn is not None else {}
     except sqlite3.Error:
         return {}

@@ -14,7 +14,6 @@ from dataclasses import astuple, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
@@ -225,32 +224,6 @@ class _DeliveryStorage:
             else view['notification_event'])
         event = {**event, 'status': envelope['status'], 'resolved_at': envelope['updated_at']}
         self._put_json(home, (*_BASE, 'notifications', envelope['delivery_id'] + '.json'), event, admission)
-
-    # LLM: 仅当前接收方quota→delivery锁下领取queued；返回dispatched是耐久消费凭据，不代表实际IM发送或用户可见。
-    # 函数用途: 对账中断后按通道和有界数量消费生产通知队列，同条记录不重复领取。
-    def consume_notifications(self, recipient_owner_id: str, *, channel: str | None = None,
-                              limit: int = 50) -> dict[str, Any]:
-        if channel is not None and (not isinstance(channel, str) or not channel):
-            raise ValueError('channel必须是非空字符串或None')
-        if type(limit) is not int or not 1 <= limit <= 500:
-            raise ValueError('limit必须是1到500的整数')
-        home, dispatched = self._home(recipient_owner_id), []
-        with self._write_scope((home,)) as admissions:
-            self._recover_notifications(home, recipient_owner_id, admissions[home])
-            for name in sorted(list_names_beneath(home, (*_BASE, 'notifications'))):
-                if not name.endswith('.json'):
-                    continue
-                identifier = safe_asset_id(name[:-5])
-                envelope = self._envelope(home, recipient_owner_id, identifier)
-                event = self._inbox_notification(home, envelope)['notification_event']
-                if event['status'] != 'queued' or channel is not None and event.get('channel') != channel:
-                    continue
-                event = {**event, 'status': 'dispatched', 'dispatched_at': _timestamp()}
-                self._put_json(home, (*_BASE, 'notifications', name), event, admissions[home])
-                dispatched.append(event)
-                if len(dispatched) >= limit:
-                    break
-        return {'ok': True, 'notifications': dispatched}
 
     # LLM: 队列身份、接收通道和幂等键必须与已核包裹重建值一致；不以旧内嵌事件冒充入队，冷读不补写。
     # 函数用途: 让收件箱消费者看到当前真实通知状态，缺记录时明确标成missing。

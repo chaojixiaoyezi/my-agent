@@ -638,12 +638,6 @@ class ProcessSessionTransaction:
             raise TypeError("managed execution stop requires exact scope")
         return self._request_stop(scope, include_terminal=include_terminal, session_ids=session_ids).receipt
 
-    # 调用方先撤销安装授权，才停止同一插件代次的共享资源并核验终态退出证据。
-    def request_stop_activation(self, scope: ProcessActivationScope) -> ProcessSessionCommitReceipt:
-        if not isinstance(scope, ProcessActivationScope):
-            raise TypeError("managed activation stop requires exact scope")
-        return self._request_stop(scope).receipt
-
     def request_stop_with_coverage(
         self, scope: ProcessExecutionScope | ProcessActivationScope, *, include_terminal: bool = False,
         session_ids: frozenset[str] | None = None,
@@ -1470,11 +1464,6 @@ class ProcessSessionStore:
             matched.append(deepcopy(record))
         return ProcessSessionListReport(matched, [deepcopy(error) for error in errors])
 
-    # LLM: 便捷查询沿同一report实现，不能独立过滤或回写缓存；需读错误的调用方用report入口。
-    # 函数用途: 返回已深拷贝的待通知候选列表。
-    def list_pending_completion_records(self, *, owner_key: str = "", task_id: str = "", cheap_checks: bool = True) -> list[dict[str, object]]:
-        return self.list_pending_completion_records_report(owner_key=owner_key, task_id=task_id, cheap_checks=True).records
-
     # LLM: 私有只读底座永远是全量记录和错误，冷读移交新对象或逐文件缓存中的共享只读对象；公开API负责复制，兼容参数不再选分支。
     #   信任在读前冻结，发布时只核目录身份；不因慢读跨过保护窗口而将旧视图变可信。
     #   普通列表和完成候选都只观察原子发表，不获取写锁。同根同模式的并发未命中合并读取。
@@ -1602,16 +1591,6 @@ class ProcessSessionStore:
             return ProcessSessionCommitReceipt("", ())
         with self.transaction() as transaction:
             return transaction.request_stop(scope, include_terminal=include_terminal)
-
-    # LLM: 入口只选择已登记资源，不替代安装表撤销；空清单不证明没有尚未登记的启动，必须配合相同准入边界。
-    # 函数用途: 冻结一个 owner/插件/代次的共享资源，保持缺失目录查询无副作用。
-    def request_stop_activation(self, scope: ProcessActivationScope) -> ProcessSessionCommitReceipt:
-        if not isinstance(scope, ProcessActivationScope):
-            raise TypeError("managed activation stop requires exact scope")
-        if not self.root.exists():
-            return ProcessSessionCommitReceipt("", ())
-        with self.transaction() as transaction:
-            return transaction.request_stop_activation(scope)
 
     def request_stop_with_coverage(
         self, scope: ProcessExecutionScope | ProcessActivationScope, *, include_terminal: bool = False,

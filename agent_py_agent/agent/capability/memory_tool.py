@@ -70,7 +70,8 @@ def build_remember_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="remember",
         description=(
-            "提交事实、事件或项目知识候选，正式保存须用户完整预览确认。画像和长期偏好用 update_persona，勿存秘密。"
+            "用户明确要记住事实、事件或项目知识时，用 add 提交候选，正式保存须用户完整预览确认。"
+            "画像和长期偏好用 update_persona，勿存秘密。"
             "先 list 再替换或删除。correct 反馈已展示的记忆，带原编号、版本和 verdict，待审。"
         ),
         input_schema=_remember_input_schema(scope_schema, operation_schema),

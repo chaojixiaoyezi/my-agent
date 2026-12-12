@@ -268,8 +268,9 @@ class SchedulerTickProgress:
                 if job is not None and job["job_id"] == job_id:
                     try:
                         if any(notice_needs_rearm(n, force=force) for n in notices):
-                            job = repo.update_job_attention(job_id, lambda current: rearm_notices(current, force=force),
-                                                            expected_version=job['version'])
+                            job = repo.update_job_attention(
+                                job_id, lambda current: rearm_notices(current, force=force, now=now),
+                                expected_version=job['version'], now=now)
                         _AttentionWake(job_id).publish(service, job=job, now=now)
                     except SchedulerTickBudgetExhausted:
                         # 当前键仍由作业账本持有。续页从同批其它作业继续。
@@ -367,18 +368,25 @@ class _AttentionWake:
             pending = pending_attention_notices(job, now=clock)
             if not pending:
                 return
-            from ..conversation.background_delivery import (
-                _delivery_failure_routes,
-                attention_routes,
-            )
-            from .delivery_policy import _repository_delivery_agent
+            creator_notices = [item for item in pending if item.get('event') == 'creator_pause']
+            if creator_notices:
+                pending = creator_notices
+                from .thread_fallback import creator_pause_route
+                destination = creator_pause_route(repo, store, job)
+                thread = destination[0] if destination else None
+            else:
+                from ..conversation.background_delivery import (
+                    _delivery_failure_routes,
+                    attention_routes,
+                )
+                from .delivery_policy import _repository_delivery_agent
 
-            agent = getattr(getattr(service, 'round_supervision', None), 'agent', None) or _repository_delivery_agent(repo)
-            routes = (attention_routes(agent, job, decision=False)
-                      if any(n['event'] != 'delivery_failed' for n in pending) else {})
-            if any(n['event'] == 'delivery_failed' for n in pending):
-                routes.update(_delivery_failure_routes(agent, job))
-            thread = next((dest[0] for dest in routes.values() if dest), None)
+                agent = getattr(getattr(service, 'round_supervision', None), 'agent', None) or _repository_delivery_agent(repo)
+                routes = (attention_routes(agent, job, decision=False)
+                          if any(n['event'] != 'delivery_failed' for n in pending) else {})
+                if any(n['event'] == 'delivery_failed' for n in pending):
+                    routes.update(_delivery_failure_routes(agent, job))
+                thread = next((dest[0] for dest in routes.values() if dest), None)
             if thread is not None:
                 try:
                     store.wakes.raise_signal({

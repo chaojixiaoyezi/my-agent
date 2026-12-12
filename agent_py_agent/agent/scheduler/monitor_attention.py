@@ -33,6 +33,8 @@ PENDING_NOTICES_MAX_COUNT = 32
 NOTICE_ATTEMPTS_MAX_COUNT = 9
 # 持续失败时最多等两小时；重连和本人新消息可以提前唤起。
 NOTICE_RETRY_CAP_SECONDS = 7200
+# 升级时仅逐条恢复最近一周耗尽重试的旧提醒；新版持续重试不受此限。
+LEGACY_NOTICE_REPLAY_SECONDS = 7 * 86400
 # foreach 部分失败（PB：运行 failed，失败项单列）是业务结果，不计入同因退避，也不记为未确认轮次。
 PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 # 调度恢复给"执行者进程已死亡"的轮次记的收口码（recovery.settle_dead_run）：这一轮被打断，结果未确认。
@@ -238,18 +240,18 @@ def record_model_choice(job, run, now):
     return {**job, 'attention': attention}
 
 
-def _bounded_notices(job, notices, now):
+def _bounded_notices(job, notices, now, *, merged=0):
     """优先保留待裁决项和已有回执，不修改已用投递键所对应的正文。"""
     # 为独立的延迟提醒预留一个位置。
     limit = PENDING_NOTICES_MAX_COUNT - int(not any(row['event'] == 'pickup_delay' for row in notices))
-    if len(notices) <= limit:
+    if not merged and len(notices) <= limit:
         return notices
     ranked = sorted(((i, row) for i, row in enumerate(notices) if row['event'] != 'notice_overflow'), key=lambda pair: (
         pair[1]['event'] in ('pickup_delay', 'model_paused', 'script_repair'),
         pair[1]['event'] in STALL_DECISIONS or pair[1]['event'] == 'uncertain',
         bool(pair[1].get('route_receipts') or pair[1].get('attempts')), pair[0]))
     keep = {i for i, _ in ranked[-(limit - 1):]}
-    dropped = sum(int(n.get('merged_count', 1)) for i, n in enumerate(notices) if i not in keep)
+    dropped = merged + sum(int(n.get('merged_count', 1)) for i, n in enumerate(notices) if i not in keep)
     summary = _notice('notice_overflow', 'backlog',
         f"监控「{monitor_name(job)}」有 {dropped} 条积压提醒已合并。请回复「查看详情」或「暂停监控」。", now)
     summary['merged_count'] = dropped
@@ -262,6 +264,26 @@ def queue_delivery_failure(job, run_id, reason, now):
     text = f"监控「{monitor_name(job)}」{reason}请回复「查看结果」或「更改通知会话」。"
     notice = _notice('delivery_failed', run_id, text, now)
     notice['notice_id'] = 'delivery-' + run_id
+    attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
+    return {**job, 'attention': attention}
+
+
+def record_manual_pause(job, paused_by, now):
+    """同一次状态转换记录操作者并排队，重复暂停不会覆盖首个操作者。"""
+    job = {**job, 'paused_by': dict(paused_by)}
+    creator = job.get('creator')
+    if not creator or creator == paused_by:
+        return job
+    if job['owner']['kind'] == 'group':
+        # 创建人已离群，私信不带群名、任务内容或成员身份。
+        text = (f"你创建的群监控（{monitor_ref(job)}）已被群成员暂停。可以保持暂停，"
+                "也可以回到原群后说「恢复监控」。")
+    else:
+        who = '本机管理员' if paused_by.get('local') else '另一位操作者'
+        text = (f"你创建的监控「{monitor_name(job)}」（{monitor_ref(job)}）已被{who}暂停。"
+                "可以保持暂停，也可以回复「恢复监控」。")
+    notice = _notice('creator_pause', 'manual_pause', text, now)
+    attention = dict(job.get('attention') or {})
     attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
     return {**job, 'attention': attention}
 
@@ -425,7 +447,8 @@ def _uncertain_text(job, item, facts, run, *, overflow: int = 0) -> str:
     before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
     text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
             f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，"
-            "系统不会自动重做，后续轮次照常执行。请回复「已发生」「未发生」或「重做一次」。")
+            "系统不会自动重做，后续轮次照常执行。请回复「已发生」「未发生」或「重做一次」。"
+            f"我会替你处理（监控编号 {job['job_id']}，助手调用 schedule 的 settle）。")
     script_id = str(facts.get('script_id') or '')
     if facts.get('script_effects') in ('', 'undeclared') and script_id:
         text += f" 脚本 {script_id} 还没声明副作用，可以让我核对并补充声明。"
@@ -649,10 +672,18 @@ def retryable_notices(job):
                  and type(item.get('attempts', 0)) is int)
 
 
+def _stale_legacy_notice(item, now):
+    if item.get('status') != 'undelivered':
+        return False
+    created = item.get('created_at')
+    return type(created) not in (int, float) or created < now - LEGACY_NOTICE_REPLAY_SECONDS
+
+
 def pending_attention_notices(job, *, now=None):
     clock = time.time() if now is None else now
+    # 旧唤醒或轮次收口可能先于调度扫描，过期项留给写事务统一合并。
     return tuple(item for item in retryable_notices(job) if item.get('event') not in STALL_DECISIONS
-                 and item.get('retry_at', 0) <= clock)
+                 and item.get('retry_at', 0) <= clock and not _stale_legacy_notice(item, clock))
 
 
 def notice_needs_rearm(item, *, force):
@@ -662,10 +693,16 @@ def notice_needs_rearm(item, *, force):
     return item.get('status') == 'undelivered' or bool(force and item.get('retry_at'))
 
 
-def rearm_notices(job, *, force):
-    """旧版耗尽次数的记录原地恢复。提前重试只清时间，不清尝试次数、已发回执和冻结键。"""
+def rearm_notices(job, *, force, now=None):
+    """合并过期旧提醒，其余原地恢复，保留尝试次数、已发回执和冻结键。"""
+    clock = time.time() if now is None else now
     attention = deepcopy(job['attention'])
+    kept, merged = [], 0
     for item in attention['notices']:
+        if _stale_legacy_notice(item, clock):
+            merged += int(item.get('merged_count', 1))
+            continue
+        kept.append(item)
         if not notice_needs_rearm(item, force=force):
             continue
         for row in (item, *item.get('route_receipts', {}).values()):
@@ -673,6 +710,8 @@ def rearm_notices(job, *, force):
                 row['status'] = 'pending'
                 if force:
                     row['retry_at'] = 0
+    if merged:
+        attention['notices'] = _bounded_notices(job, kept, clock, merged=merged)
     return {**job, 'attention': attention}
 
 
@@ -755,12 +794,22 @@ def round_decision_text(job, run) -> str:
     return '  结果未确认:待裁决' if decision is None else f"  裁决:{labels.get(decision, str(decision))}"
 
 
-# 函数用途: 记录用户/agent 对某个未确认轮次的裁决（只改 attention，原运行由 workflows settle 收口）。
-def record_uncertain_decision(job: dict, index: int, decision: str, *, now: float) -> dict:
-    attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
-    items = attention.get('uncertain', [])
-    items[index] = {**items[index], 'decision': decision, 'decided_at': now}
-    return {**job, 'attention': attention}
+def open_occurrences(job):
+    attention = job.get('attention') or {}
+    return [item for item in attention.get('uncertain', ()) if isinstance(item, Mapping) and item.get('decision') is None]
+
+
+def record_uncertain_decision(job, run_id, decision, *, now, channel, redo_run_id=''):
+    """序号只供展示。写入时按原轮身份核对，不能把已处理的决定顺延到别的轮次。"""
+    changed = {**job, 'attention': deepcopy(job.get('attention') or {})}
+    matches = [item for item in open_occurrences(changed) if item.get('scheduler_run_id') == run_id]
+    if not run_id or len(matches) != 1 or job.get('status') == 'deleted':
+        return None
+    item, = matches
+    item.update(decision=decision, decided_at=now, decided_via=channel or 'slash_command')
+    if redo_run_id:
+        item['redo_run_id'] = redo_run_id
+    return changed
 
 
 def update_attention_due(store, job, now):

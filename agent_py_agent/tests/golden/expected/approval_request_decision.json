@@ -227,7 +227,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "4896ee1305f5b1270e34fc91db46a128048790e3f878451fbf1d76ec971c76b8",
+    "body_hash": "e337708a12f51c73b46afcb905cec740341deb097d6f55eb61645bb0375328da",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1357,7 +1357,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -1498,7 +1498,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login可选body_encoding=json|form、preflight 预取登录页），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -1625,11 +1625,11 @@
                     "additionalProperties": false,
                     "properties": {
                       "name": {
-                        "description": "自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。",
+                        "description": "字段名，如api_key，勿填秘密。",
                         "type": "string"
                       },
                       "label": {
-                        "description": "安全输入卡向用户展示的可读字段标题（如API密钥）。",
+                        "description": "卡片字段标题。",
                         "type": "string"
                       }
                     },
@@ -1642,16 +1642,20 @@
                   "type": "array"
                 },
                 "auth_config": {
-                  "description": "可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。",
+                  "description": "勿填秘密。login填同源url、body_fields映射及cookies=true或token_path。signature填签名配置。",
                   "properties": {
                     "body_encoding": {
                       "default": "json",
-                      "description": "仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。",
+                      "description": "登录编码，默认json。",
                       "enum": [
                         "json",
                         "form"
                       ],
                       "type": "string"
+                    },
+                    "preflight": {
+                      "description": "两步登录先GET同源url。用hidden_input（隐藏框名）、header（响应头名）或json_path（字段名数组）取令牌，随Cookie提交到body_field指定的字段。",
+                      "type": "object"
                     }
                   },
                   "type": "object"
@@ -2184,7 +2188,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "c77a42a16ed53b65cd0549ca7a4eaca5b4b5498acafed94208725ac0bcf3bd40",
+    "body_hash": "d449a4998ba81cb0f1700b308c000663e5f448328c98a02069f6bf0b18bd1a61",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -3337,7 +3341,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -3478,7 +3482,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login可选body_encoding=json|form、preflight 预取登录页），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -3605,11 +3609,11 @@
                     "additionalProperties": false,
                     "properties": {
                       "name": {
-                        "description": "自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。",
+                        "description": "字段名，如api_key，勿填秘密。",
                         "type": "string"
                       },
                       "label": {
-                        "description": "安全输入卡向用户展示的可读字段标题（如API密钥）。",
+                        "description": "卡片字段标题。",
                         "type": "string"
                       }
                     },
@@ -3622,16 +3626,20 @@
                   "type": "array"
                 },
                 "auth_config": {
-                  "description": "可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。",
+                  "description": "勿填秘密。login填同源url、body_fields映射及cookies=true或token_path。signature填签名配置。",
                   "properties": {
                     "body_encoding": {
                       "default": "json",
-                      "description": "仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。",
+                      "description": "登录编码，默认json。",
                       "enum": [
                         "json",
                         "form"
                       ],
                       "type": "string"
+                    },
+                    "preflight": {
+                      "description": "两步登录先GET同源url。用hidden_input（隐藏框名）、header（响应头名）或json_path（字段名数组）取令牌，随Cookie提交到body_field指定的字段。",
+                      "type": "object"
                     }
                   },
                   "type": "object"
@@ -4129,7 +4137,7 @@
           "type": "function",
           "function": {
             "name": "update_persona",
-            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看返回的设定条目，未写名称就如实说明。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
+            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看 content 中的生效人设（含管理员底稿）。只问显示名就只回名字，不改设置。正文不全或名称冲突时说明无法核实。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -4263,7 +4271,7 @@
     "timestamp": 5,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "455811cd730a6eb18eea4b8dcb3264a5cbaa5c11df70fe0fa43277c6cc8b5d2c",
+    "body_hash": "b68e2a354c105c28ed112034d8b8abeb412dc26ec27580a8ee5d7cb61158eebd",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -5439,7 +5447,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -5580,7 +5588,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login可选body_encoding=json|form、preflight 预取登录页），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -5707,11 +5715,11 @@
                     "additionalProperties": false,
                     "properties": {
                       "name": {
-                        "description": "自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。",
+                        "description": "字段名，如api_key，勿填秘密。",
                         "type": "string"
                       },
                       "label": {
-                        "description": "安全输入卡向用户展示的可读字段标题（如API密钥）。",
+                        "description": "卡片字段标题。",
                         "type": "string"
                       }
                     },
@@ -5724,16 +5732,20 @@
                   "type": "array"
                 },
                 "auth_config": {
-                  "description": "可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。",
+                  "description": "勿填秘密。login填同源url、body_fields映射及cookies=true或token_path。signature填签名配置。",
                   "properties": {
                     "body_encoding": {
                       "default": "json",
-                      "description": "仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。",
+                      "description": "登录编码，默认json。",
                       "enum": [
                         "json",
                         "form"
                       ],
                       "type": "string"
+                    },
+                    "preflight": {
+                      "description": "两步登录先GET同源url。用hidden_input（隐藏框名）、header（响应头名）或json_path（字段名数组）取令牌，随Cookie提交到body_field指定的字段。",
+                      "type": "object"
                     }
                   },
                   "type": "object"
@@ -6231,7 +6243,7 @@
           "type": "function",
           "function": {
             "name": "update_persona",
-            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看返回的设定条目，未写名称就如实说明。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
+            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看 content 中的生效人设（含管理员底稿）。只问显示名就只回名字，不改设置。正文不全或名称冲突时说明无法核实。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
             "parameters": {
               "additionalProperties": false,
               "properties": {

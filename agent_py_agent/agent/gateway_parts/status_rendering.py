@@ -1162,6 +1162,19 @@ def render_gateway_status(agent: SimpleAgent, paths: GatewayPaths) -> list[str]:
     return lines
 
 
+def render_drain_progress(phase: str | None = None) -> str:
+    """按本代排空阶段展示恢复范围，不公开其他会话的身份或执行引用。"""
+    if phase is None:
+        from .restart_service import restart_phase
+
+        phase = restart_phase()["phase"]
+    stage = {"turn_wait": "正在等待当前回合和后台任务收尾", "tool_drain": "正在等待工具写入完成",
+             "exiting": "正在核对后台任务和写入结果"}.get(phase)
+    if not stage:
+        return ""
+    return f"网关{stage}。下次启动会自动续办未完成的记忆整理和可恢复任务，结果不明的操作不会自动重做。"
+
+
 def render_background_roots(rows: list[dict[str, object]], *, preserve_host_paths: bool = False) -> list[str]:
     """把已授权的后台根投影为单行条目，供会话状态文本和终端共用。"""
     lines = []

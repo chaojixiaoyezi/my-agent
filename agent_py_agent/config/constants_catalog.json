@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2101,
+  "count": 2102,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12042,6 +12042,14 @@
       "unit": "个路径",
       "category": "上限预算",
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
+    },
+    {
+      "name": "LEGACY_NOTICE_REPLAY_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "升级时仅逐条恢复最近一周耗尽重试的旧提醒；新版持续重试不受此限。"
     },
     {
       "name": "NOTICE_ATTEMPTS_MAX_COUNT",

@@ -1979,7 +1979,8 @@ agent_py_agent/
 |-- agent_py_agent/agent/conversation/input_tool_boundary.py # 归档后退出待输入工作片
 |-- agent_py_agent/agent/conversation/task_rejected_actions.py # 原任务准确审批拒绝结果
 |-- agent_py_agent/agent/user_space/task_credential_schema.py # 私人密文字段及有效期合同
-|-- agent_py_agent/agent/user_space/task_credential_http.py # 原宿主HTTP的引用登录、会话与签名
+|-- agent_py_agent/agent/user_space/task_credential_http.py # 宿主同源登录、可选登录页令牌预取、会话与签名
+|-- agent_py_agent/agent/user_space/task_credential_cookies.py # 登录和业务响应的同源 Cookie 轮换、路径与有效期
 |-- agent_py_agent/agent/user_space/feishu_oauth.py # 当前本人授权、密文token和刷新
 |-- agent_py_agent/agent/user_space/feishu_authorization.py # 飞书功能权限、应用后台链接与本人授权配置事实
 |-- agent_py_agent/agent/adapter/feishu_user_history.py # 本人OAuth可见私聊/群会话发现与有界历史读取
@@ -2002,6 +2003,7 @@ agent_py_agent/
 |-- agent_py_agent/tests/test_task_input_capacity.py # 原TaskStore锁内并发32容量和拒绝回滚
 |-- agent_py_agent/tests/test_im_task_input_status.py # 同源状态区分运行、待输入和子阻塞
 |-- agent_py_agent/tests/test_task_credential_http.py # 引用登录、CSRF、签名和同源边界
+|-- agent_py_agent/tests/test_task_credential_preflight.py # 两步登录、会话轮换、同源拒绝与脱敏
 |-- agent_py_agent/tests/test_feishu_cli_backend.py # 私有运输、停止与未知写入
 |-- agent_py_agent/tests/test_feishu_oauth.py # 本人授权回调、撤销与身份负例
 |-- agent_py_agent/tests/test_feishu_oauth_intranet.py # 内网回调规则、仅回调监听与私聊粘贴回调地址
