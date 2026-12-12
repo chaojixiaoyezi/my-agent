@@ -1,4 +1,4 @@
-# LLM: 原持久 outbox 与 claim 仍是唯一投递事实；普通控制、会话设置和状态查询各用一个线程。
+# LLM: 原持久 outbox 与 claim 仍是唯一投递事实；普通控制、未绑定停止、会话设置和状态查询各用一个线程。
 # 模块用途: 对账控制命令并隔离模型/档位选择与慢控制，断线后沿原身份继续。
 from __future__ import annotations
 
@@ -150,14 +150,8 @@ class TuiControlOperationEntry:
         return entry
 
 
-# LLM: One session-level worker owns normal retry timing. An exact manual-Compact stop receives a
-# single persisted urgent dispatch so it cannot queue behind the blocking Compact POST it must
-# cancel; one shared in-flight claim still prevents duplicate side effects.
-# 类用途: 统一处理控制命令对账，并让精确 Compact 停止绕过被停止请求占用的普通队列。
+# 未绑定停止不排在慢控制请求之后；精确 Compact 停止的一次抢发也共用同一持久行和领取权。
 class TuiControlOperationReconciler:
-    # LLM: Construction restores rows before starting the sole daemon; disk errors are surfaced
-    # through on_error and never replaced by an empty outbox.
-    # 函数用途: 创建控制命令对账器，恢复未完成行并按需启动后台线程。
     def __init__(
         self,
         *,
@@ -196,6 +190,8 @@ class TuiControlOperationReconciler:
         self._unconfirmed_message_ids: set[str] = set()
         self._live_status_entries: dict[str, TuiControlOperationEntry] = {}
         self._worker: threading.Thread | None = None
+        self._stop_worker: threading.Thread | None = None
+        self._stop_due = False
         self._settings_worker: threading.Thread | None = None
         self._status_worker: threading.Thread | None = None
         from .tui_setting_enqueue import SettingEnqueuer
@@ -275,6 +271,11 @@ class TuiControlOperationReconciler:
             self._settings_wake.set()
             if entry.command_kind == "status":
                 self._status_wake.set()
+            if _unbound_stop(saved):
+                # 复用落盘队列的条件；独立标记防止普通车道先清掉唤醒信号。
+                with self._setting_enqueuer.condition:
+                    self._stop_due = True
+                    self._setting_enqueuer.condition.notify_all()
 
     # LLM: 只允许本会话设置进入后台持久化，不把所有控制扩成异步；此返回不表示已经落盘或服务器已保存。
     # 函数用途: 把设置交给一个有界后台保存队列，立即归还输入线程。
@@ -298,7 +299,10 @@ class TuiControlOperationReconciler:
                 return
             for attr, name, wake, select in (
                 ("_worker", "control", self._wake,
-                 lambda: _lane_entries(self._read_entries(), False)),
+                 lambda: [row for row in _lane_entries(self._read_entries(), False) if not _unbound_stop(row)]),
+                ("_stop_worker", "stop", None,
+                 lambda: sorted((row for row in self._read_entries().values() if _unbound_stop(row)),
+                                key=lambda row: row.sequence)),
                 ("_settings_worker", "setting", self._settings_wake,
                  lambda: _lane_entries(self._read_entries(), True)),
                 ("_status_worker", "status", self._status_wake, self._status_entries),
@@ -324,7 +328,7 @@ class TuiControlOperationReconciler:
 
     # 函数用途: 按原退避循环处理各通道可派发的行。
     def _run(
-        self, wake: threading.Event,
+        self, wake: threading.Event | None,
         select: Callable[[], list[TuiControlOperationEntry]],
     ) -> None:
         while not self.stop_event.is_set():
@@ -347,12 +351,17 @@ class TuiControlOperationReconciler:
             except Exception as exc:
                 self.on_error(exc)
                 timeout = min(self.maximum_delay, max(self.initial_delay, 0.25))
-            wake.wait(timeout)
-            wake.clear()
+            if wake is None:
+                with self._setting_enqueuer.condition:
+                    self._setting_enqueuer.condition.wait_for(lambda: self._stop_due or self.stop_event.is_set(), timeout)
+                    self._stop_due = False
+            else:
+                wake.wait(timeout)
+                wake.clear()
 
     # LLM: The urgent lane is allowed only for a structured exact Compact target. It performs one
     # normal reconciliation attempt after the durable row exists; retry/backoff ownership remains
-    # with the sole session worker and no fresh operation identity is ever generated.
+    # with the stop worker and no fresh operation identity is ever generated.
     # 函数用途: 立即派发一次精确 Compact 停止，避免它排在仍阻塞的 Compact 请求后面。
     def _dispatch_urgent(self, entry: TuiControlOperationEntry) -> None:
         if self.stop_event.is_set() or not self._claim_entry(entry.message_id):
@@ -683,6 +692,10 @@ def is_session_setting(entry) -> bool:
     return bool(command and command.valid and command.kind == entry.command_kind and (
         command.kind == "model" and command.operation == "select"
         or command.kind == "effort" and command.operation in {"set", "reset"}))
+
+
+def _unbound_stop(row: TuiControlOperationEntry) -> bool:
+    return row.command_kind == "stop" and not row.operation_id
 
 
 # LLM: sequence 在原 outbox 锁中分配，旧记录缺字段按原顺序恢复；普通命令保序，停止可越过等待重试的普通命令。

@@ -1158,3 +1158,40 @@ def test_expiring_stop_cannot_remove_another_terminals_get_only_row(tmp_path, mo
     other = _reconciler(tmp_path, submit=None, status=None)
     first._reconcile_one(stop)
     assert not events and other._read_entries()["original"].operation_id == "bound"
+
+
+def test_stop_worker_bypasses_an_inflight_new_including_retry(tmp_path):
+    calls = []
+    release = []
+    started = []
+
+    def submit(entry):
+        calls.append(entry.message_id)
+        if entry.command_kind == "new":
+            started.append(True)
+            until = time.monotonic() + 3
+            while not release and time.monotonic() < until:
+                time.sleep(0.005)
+        elif entry.attempts == 0:
+            return ConversationControlResult("stop", False, "暂不可用", control_state="transport_unknown")
+        return ConversationControlResult(entry.command_kind, True, "完成", control_state="completed")
+
+    reconciler = _reconciler(tmp_path, submit=submit, status=pytest.fail)
+    reconciler.stop_event.clear()
+    try:
+        reconciler.enqueue(TuiControlOperationEntry("slow", "/new", "new"))
+        until = time.monotonic() + 2
+        while not started and time.monotonic() < until:
+            time.sleep(0.005)
+        assert started
+        deadline = time.monotonic() + 1
+        reconciler.enqueue(TuiControlOperationEntry("stop", "/stop", "stop", expected_turn_id="turn"))
+        while len(calls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert calls == ["slow", "stop", "stop"] and time.monotonic() < deadline
+    finally:
+        release.append(True)
+        reconciler.stop_event.set()
+        for worker in (reconciler._worker, reconciler._settings_worker, getattr(reconciler, "_stop_worker", None)):
+            if worker is not None:
+                worker.join(timeout=2)
