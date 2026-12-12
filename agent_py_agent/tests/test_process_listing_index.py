@@ -291,3 +291,28 @@ def test_pending_warm_projection_without_current_index(listing, monkeypatch):
         report.records[0]["completion_target"].clear()
     assert not scans
     assert store._load_records_projection_cached(pending_only=True)[0] == tuple(expected)
+
+
+@pytest.mark.skipif(not storage._STAT_BY_DIR_FD, reason="requires directory-relative metadata")
+@pytest.mark.parametrize("cut", [False, True])
+def test_discard_unmatched_directory_metadata(listing, monkeypatch, cut):
+    store, _, _ = listing
+    old = time.time() - 10
+    for record in _full(store):
+        os.utime(store.record_path(record["session_id"]), (old, old))
+    clock = [0.0]
+    original = storage.read_process_record
+
+    def read(root, sid):
+        if cut:
+            clock[0] += 0.02
+        return original(root, sid)
+
+    # 仅模拟 fstat 返回不一致的元数据，目录和文件始终不变。
+    mismatch = SimpleNamespace(st_dev=-1, st_ino=-1)
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "fstat": lambda _: mismatch}))
+    monkeypatch.setattr(storage, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    monkeypatch.setattr(storage, "read_process_record", read)
+    rows, errors = store._scan_records_projection(scan_budget={"max_ms": 10})
+    assert str(store.root) not in storage._PROCESS_RECORD_FILES_CACHE
+    assert not rows and errors[0]["reason"] == ("deadline" if cut else "directory_changed")

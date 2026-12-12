@@ -345,7 +345,9 @@ def _process_record_files(root: Path) -> _ProcessRecordFiles:
 
 # LLM: 超时只保留已验证的逐文件进度，绝不推进整轮核对时刻或发表目录投影。
 # 函数用途: 用本次扫描的逐文件结果整体替换该根映射，按常驻 owner 容量做 LRU 淘汰。
-def _store_process_record_files(root: Path, files: _ProcessRecordFiles) -> None:
+def _store_process_record_files(root: Path, files: _ProcessRecordFiles, *, dir_fd: int | None = None) -> None:
+    if dir_fd is not None and not os.path.samestat(os.fstat(dir_fd), root.lstat()):
+        raise ProcessSessionScanIncomplete("directory_changed")
     key = str(root)
     with _PROCESS_RECORDS_PROJECTION_LOCK:
         _PROCESS_RECORD_FILES_CACHE[key] = files
@@ -623,18 +625,26 @@ class ProcessSessionTransaction:
                 for name, _ in islice(names, visited, None):
                     if name in previous.entries:
                         current[name] = previous.entries[name]
-                _store_process_record_files(self.root, _ProcessRecordFiles(current, previous.validated_at))
+                try:
+                    _store_process_record_files(
+                        self.root, _ProcessRecordFiles(current, previous.validated_at), dir_fd=dir_fd,
+                    )
+                except (OSError, ProcessSessionScanIncomplete):
+                    pass  # 进度只作优化，仍向调用者报告原截止原因。
             raise
+        else:
+            if previous is not None:
+                self.listed_unverified = reused_unverified
+                validated_at = previous.validated_at if reused_unverified else scanned_at
+                pending = None if errors else tuple(
+                    (r["session_id"], process_completion_task(r)) for r in records if _completion_pending(r)
+                )
+                _store_process_record_files(
+                    self.root, _ProcessRecordFiles(current, validated_at, pending), dir_fd=dir_fd,
+                )
         finally:
             if dir_fd is not None:
                 os.close(dir_fd)
-        if previous is not None:
-            self.listed_unverified = reused_unverified
-            validated_at = previous.validated_at if reused_unverified else scanned_at
-            pending = None if errors else tuple(
-                (r["session_id"], process_completion_task(r)) for r in records if _completion_pending(r)
-            )
-            _store_process_record_files(self.root, _ProcessRecordFiles(current, validated_at, pending))
         return records, errors
 
     # LLM: v1 沿原逐记录锁，v2/v3/v4 共用 revision CAS 和 redo；旧版本原样更新，不能迁移或覆盖坏记录。
@@ -884,7 +894,9 @@ class ProcessSessionTransaction:
     def _invalidate_deferred_list(self, *, same_stamp: bool) -> None:
         key = str(self.root)
         with _PROCESS_RECORDS_PROJECTION_LOCK:
-            _PROCESS_RECORDS_PROJECTION_CACHE.pop(key, None)
+            # 已换代的目录会自然未命中，保留旧完整投影，直至下一次完整读取替换。
+            if same_stamp:
+                _PROCESS_RECORDS_PROJECTION_CACHE.pop(key, None)
             files = _PROCESS_RECORD_FILES_CACHE.get(key)
             if files is not None:
                 _PROCESS_RECORD_FILES_CACHE[key] = replace(files, pending=None)
