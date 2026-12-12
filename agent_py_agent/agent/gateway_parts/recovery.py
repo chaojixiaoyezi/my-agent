@@ -37,7 +37,7 @@ from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_res
 from ..io.bounded_directory import DirectoryCursor
 from ..io.readonly_sqlite import ProjectionReadUnavailableError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
-from .inbox_fairness import release_gateway_inbox
+from .inbox_fairness import note_inbox_terminal, release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     _transient_read_failure,
@@ -3150,6 +3150,8 @@ def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_ide
     forget_finished_active_request(paths.inbox, path.name)
     if path.parent == paths.inbox:
         release_gateway_inbox(paths, canonical.stem)
+    elif path.parent == paths.processing:
+        note_inbox_terminal(paths, canonical.stem)
     release_moved_lock_sidecar(path)
 
 

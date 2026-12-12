@@ -15,6 +15,7 @@ from collections.abc import Hashable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
@@ -43,6 +44,10 @@ _ABORTED_TICKETS_LOCK = threading.Lock()
 _ABORTED_TICKETS: OrderedDict[str, None] = OrderedDict()
 # 入队账本在内存中保留的已撤销票据数量上限。
 _ABORTED_TICKETS_LIMIT = 4096
+# 只保存唤醒提示。提示换代、淘汰或重启都不影响账本的到期复核。
+_RETURN_HINTS: OrderedDict[Path, OrderedDict[str, object | None]] = OrderedDict()
+# 同一进程短期保留归还提示的 Gateway 根数上限。
+_RETURN_ROOTS_LIMIT = 8
 # 网关入队达到容量上限时建议客户端等待的时间。
 _INBOX_RETRY_AFTER = 2  # 健康 D09 完成吞吐约 0.59 请求/秒，跨一个完成窗口后再重试。
 
@@ -370,11 +375,38 @@ def _remove(paths, request_id: str, ticket: str | None = None) -> None:
             conn.execute("DELETE FROM inbox_reservations WHERE request_id=? AND ticket=?", (request_id, ticket))
 
 
+def _schedule_return(paths, request_id, *, confirmed=False):
+    from .request_event_hub import publish_request_wake
+
+    root = paths.root
+    with _ABORTED_TICKETS_LOCK:
+        hints = _RETURN_HINTS.get(root)
+        if confirmed and (not hints or request_id not in hints):
+            return
+        if hints is None:
+            hints = _RETURN_HINTS[root] = OrderedDict()
+            if len(_RETURN_HINTS) > _RETURN_ROOTS_LIMIT:
+                _RETURN_HINTS.popitem(last=False)
+        _RETURN_HINTS.move_to_end(root)
+        hints[request_id] = object()
+        hints.move_to_end(request_id, last=False)
+        if len(hints) > _ABORTED_TICKETS_LIMIT:
+            hints.popitem()
+    publish_request_wake(paths, "", "inbox_return")
+
+
+def note_inbox_terminal(paths: GatewayPaths, request_id: str) -> None:
+    """领取归还曾推迟时，终态确认后再提示一次，避免等待下一轮到期。"""
+    if _RETURN_HINTS:
+        _schedule_return(paths, request_id, confirmed=True)
+
+
 def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> None:
     """原请求移出 inbox 或已绑定到活动轮时归还；物理失败交有界对账。"""
     try:
         _remove(paths, request_id)
     except (sqlite3.Error, OSError, ValueError) as exc:
+        _schedule_return(paths, request_id)
         logging.getLogger(__name__).warning("GATEWAY_INBOX_RETURN_DEFERRED error_type=%s", type(exc).__name__)
 
 
@@ -467,7 +499,7 @@ def _matches_reservation(payload: dict, request_id: str, owner: str) -> bool:
     ) == owner
 
 
-def _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline):
+def _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline, *, maintenance=False):
     from .input_delivery_service import read_gateway_input_receipt
     from .io import gateway_request_deadline_scope, read_json_snapshot
     from .response_renderer import read_gateway_terminal_envelope_report
@@ -477,6 +509,8 @@ def _reservation_left_inbox(paths, request_id, owner, source, pid, started, tick
         return False
     processing = paths.processing / name
     if _is_regular(processing):
+        if maintenance:
+            return False  # 主动核账不能仅凭在途文件推断已完成。
         report = read_json_snapshot(processing, deadline=deadline)
         return not report.load_error and _matches_reservation(report.payload, request_id, owner)
 
@@ -504,33 +538,78 @@ def _reservation_left_inbox(paths, request_id, owner, source, pid, started, tick
 
     with _ABORTED_TICKETS_LOCK:
         aborted = ticket in _ABORTED_TICKETS
-    return aborted or _original_process_is_gone(pid, started)
+    return aborted or (not maintenance and _original_process_is_gone(pid, started))
+
+
+def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -> float | None:
+    """取半页即时提示并为持久到期票保留位置。返回下次复核前的最长等待秒数。"""
+    limit = min(_RECHECK_LIMIT, max(1, limit))
+    with _ABORTED_TICKETS_LOCK:
+        hints = _RETURN_HINTS.get(paths.root, {})
+        page = {}
+        for key, token in islice(hints.items(), max(1, limit // 2)):
+            if token is None:
+                break
+            page[key] = token
+    try:
+        _, wait = _reap_page(paths, limit, page, slice_ms)
+    except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
+        logging.getLogger(__name__).debug("GATEWAY_INBOX_RECHECK_DEFERRED error_type=%s", type(exc).__name__)
+        return 0.0
+    return wait
 
 
 def _reap(paths) -> bool:
-    """只在触额度时核最多一页，精确读取原回执，未知保留。"""
+    """原拒绝路径仍只核一页持久到期票。"""
+    released, _ = _reap_page(paths, _RECHECK_LIMIT)
+    return released
+
+
+def _reap_page(paths, limit, hints=None, slice_ms=None):
     from .io import _armed_request_deadline
 
+    maintenance = hints is not None
     now = time.time()
     deadline = time.monotonic() + _LEDGER_WAIT_SECONDS
     armed = _armed_request_deadline()
     if armed is not None:
         deadline = min(deadline, armed.deadline)
-    with _connect(paths, wait=max(0.0, deadline - time.monotonic())) as conn:
+    # 先在独立短预算里拿到账本页。连接准备不能吃光后续凭据核验片。
+    wait = max(0.0, deadline - time.monotonic())
+    if maintenance:
+        wait = min(wait, _ledger_return_wait(paths))
+    with _connect(paths, wait=wait) as conn:
         if conn is None:
-            return False
-        due = conn.execute("""
-            SELECT request_id, ticket, owner, source, pid, process_start FROM inbox_reservations
-            WHERE probe_at <= ? ORDER BY probe_at LIMIT ?
-        """, (now, _RECHECK_LIMIT)).fetchall()
+            return False, None
+        columns = "SELECT request_id, ticket, owner, source, pid, process_start FROM inbox_reservations"
+        due = []
+        if hints:
+            marks = ",".join("?" for _ in hints)
+            due = conn.execute(f"{columns} WHERE request_id IN ({marks})", tuple(hints)).fetchall()
+        older = conn.execute(
+            f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
+        ).fetchall()
+        due.extend(row for row in older if not hints or row[0] not in hints)
+        due = due[:limit]
+        if not due and maintenance:
+            first = conn.execute("SELECT min(probe_at) FROM inbox_reservations").fetchone()[0]
     if not due:
-        return False
+        if not maintenance:
+            return False, None
+        if hints:
+            _finish_hints(paths, hints, (), (), ())
+            return False, 0.0
+        return False, None if first is None else max(0.0, first - time.time())
+    if maintenance:
+        deadline = min(deadline, time.monotonic() + slice_ms / 1000)
     retire, defer = [], []
     for request_id, ticket, owner, source, pid, started in due:
         if time.monotonic() >= deadline:
             break
         try:
-            transitioned = _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline)
+            args = paths, request_id, owner, source, pid, started, ticket, deadline
+            transitioned = (_reservation_left_inbox(*args, maintenance=True) if maintenance
+                            else _reservation_left_inbox(*args))
             # 状态读取期间可能回队，写入时仍须按原票据做 CAS。
             transitioned = transitioned and not _is_regular(paths.inbox / f"{request_id}.json")
         except (OSError, ValueError, DataCorruptionError, sqlite3.Error):
@@ -544,18 +623,46 @@ def _reap(paths) -> bool:
         else:
             defer.append((now + _RECOVERY_RECHECK_DELAY, request_id, ticket))
     if not retire and not defer:
-        return False
+        return False, 0.0
     # 读片用尽仍可提交片内已核实的决定。归还写入只使用自身短预算。
-    with _connect(paths, wait=_ledger_return_wait(paths), respect_request_deadline=False) as conn:
+    with _connect(paths, wait=_ledger_return_wait(paths), respect_request_deadline=False,
+                  require_budget_before_commit=not maintenance) as conn:
         if conn is None:
-            return False
+            return False, 0.0
         conn.executemany("UPDATE inbox_reservations SET probe_at=? WHERE request_id=? AND ticket=?", defer)
         retired = conn.executemany("DELETE FROM inbox_reservations WHERE request_id=? AND ticket=?", retire)
         released = retired.rowcount > 0
     with _ABORTED_TICKETS_LOCK:
         for _, ticket in retire:
             _ABORTED_TICKETS.pop(ticket, None)
-    return released
+    if maintenance:
+        _finish_hints(paths, hints, due, retire, defer)
+    return released, 0.0
+
+
+def _finish_hints(paths, page, due, retire, defer):
+    # 只消费已处理的那一代提示。读写期间抵达的终态唤醒不能被旧页清掉。
+    present = {row[0] for row in due}
+    waiting = {key for _, key, _ in defer}
+    returned = {key for key, _ in retire}
+    with _ABORTED_TICKETS_LOCK:
+        hints = _RETURN_HINTS.get(paths.root)
+        if not hints:
+            return
+        for key in returned:
+            if hints.get(key) is None:
+                hints.pop(key, None)
+        for key, token in page.items():
+            if hints.get(key) is not token:
+                continue
+            if key in waiting:
+                # 在途请求保留一个非活跃标记，只在终态确认时重新唤醒。
+                hints[key] = None
+                hints.move_to_end(key)
+            elif key in returned or key not in present:
+                del hints[key]
+        if not hints:
+            del _RETURN_HINTS[paths.root]
 
 
 @contextmanager
@@ -597,4 +704,5 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
             except (sqlite3.Error, OSError, ValueError):
                 # 本调用已退出且明确没有原承诺。后续对账带同一 ticket 验证撤销。
                 _remember_aborted(ticket)
+                _schedule_return(paths, request_id)
         raise

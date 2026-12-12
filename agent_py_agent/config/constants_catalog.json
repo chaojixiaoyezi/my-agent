@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2082,
+  "count": 2083,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7482,6 +7482,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "本轮无法确认入队票据状态时重新检查前的等待时间。"
+    },
+    {
+      "name": "_RETURN_ROOTS_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 8,
+      "unit": "",
+      "category": "上限预算",
+      "description": "同一进程短期保留归还提示的 Gateway 根数上限。"
     },
     {
       "name": "_CONSUMED_RECEIPT_STAMP_MAX_ENTRIES",
