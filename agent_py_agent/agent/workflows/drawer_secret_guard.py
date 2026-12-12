@@ -15,7 +15,7 @@ from ..common.nofollow_fs import (
     open_directory_beneath,
 )
 from ..path_access_policy import HOST_SECRET_DIR_NAME, agent_home_root_for_owner
-from ..tooling.host_output_redaction import credential_echo_variants
+from ..tooling.host_output_redaction import _material_raw_values, credential_echo_variants
 
 
 def quarantine_dir(owner: Path) -> Path:
@@ -55,7 +55,7 @@ class DrawerSecretGuard:
             with self.descriptors:
                 if self.drawer_fd is None or not capture.get('started'):
                     return error, stdout, stderr
-                values = (v for _, material in capture['cred_lease_materials'] for v in material.values.values())
+                values = (v for _, material in capture['cred_lease_materials'] for v in _material_raw_values(material))
                 patterns = tuple(value.encode() for value in credential_echo_variants(values))
                 if patterns:
                     self._scan(self.drawer_fd, (), patterns)
