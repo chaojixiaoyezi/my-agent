@@ -168,8 +168,10 @@ def test_tui_exit_always_stops_client_threads(monkeypatch, failure):
 
     monkeypatch.setattr(tui, "patch_stdout", nullcontext)
     monkeypatch.setattr(tui, "_cprint", lambda *_args: None)
+    stops = []
     context = SimpleNamespace(
         app=SimpleNamespace(run=run), pre_run=None,
+        on_stop=lambda: stops.append((context.stop_event.is_set(), context.refresh_stop.is_set())),
         stop_event=threading.Event(), refresh_stop=threading.Event(),
         session_manager=SimpleNamespace(touch_session=lambda *_args, **_kwargs: None),
         current_session_id="resource-exit",
@@ -179,7 +181,7 @@ def test_tui_exit_always_stops_client_threads(monkeypatch, failure):
             tui._run_tui_loop(context)
     else:
         assert tui._run_tui_loop(context) == 0
-    assert context.stop_event.is_set() and context.refresh_stop.is_set()
+    assert stops == [(True, True)]
 
 
 def test_stream_diagnostics_have_text_and_identity_budgets():

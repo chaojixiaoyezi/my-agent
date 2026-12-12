@@ -527,13 +527,14 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
         tui_runtime=tui_runtime,
         agent_navigation=agent_navigation,
     )
-    # direct 与 preflight 只有一个启动入口；原先仅用作布尔值的 Event 改给后台审批观察。
+    # direct 与 preflight 只有一个启动入口，无需额外等待信号。
     worker_started = False
-    approval_wake = threading.Event()
 
     def stop_workers() -> None:
-        approval_wake.set()
         params.jobs.shutdown()
+        panels = getattr(app, "_my_agent_plugin_panels", None)
+        if panels is not None:
+            panels.close()
 
     # LLM: worker 只能在 direct 模式立即启动，或在真实 Gateway readiness 成功后启动一次；排队输入可以等待但不能抢跑失败连接。
     # 函数用途: 幂等启动当前 TUI 的 worker 与刷新线程。
@@ -550,7 +551,7 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
             from .tui_background_agents import start_business_observation
             from .tui_background_approvals import start_background_approval_observation
 
-            start_background_approval_observation(params.agent, agent_navigation, refresh_stop, approval_wake)
+            start_background_approval_observation(params.agent, agent_navigation, refresh_stop)
             start_business_observation(params.agent, agent_navigation, refresh_stop)
             _start_upgrade_follow(params, refs, app)
 

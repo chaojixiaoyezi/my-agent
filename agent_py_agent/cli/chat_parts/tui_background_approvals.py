@@ -35,14 +35,11 @@ def _approval_page(status, result):
     return root, rows, cursor, coverage == 'complete'
 
 
-def start_background_approval_observation(agent, navigation, stop_event, wake):
-    def selected():
-        snapshot = navigation.snapshot()
-        return (snapshot.active_agent_id, snapshot.active_thread_id)
+def start_background_approval_observation(agent, navigation, stop_event):
+    selected = navigation.background_approval_target
 
     def observe():
-        current, view, runtime, next_read = ('', ''), None, None, 0.0
-        root_generation = _reset_generation(navigation.root_runtime)
+        current, view, runtime, next_read = None, None, None, 0.0
         cursor, observed_root, ready = None, None, None
         membership = ExternalPermissionObservation()
 
@@ -60,40 +57,20 @@ def start_background_approval_observation(agent, navigation, stop_event, wake):
                     'conversation_id': navigation.root_runtime.session_id,
                     'operation': 'close', 'view': old})
 
-        def view_changed(selected_runtime):
-            try:
-                if previous is not None:
-                    previous(selected_runtime)
-            finally:
-                wake.set()
-
-        def reset_changed():
-            if root_generation != _reset_generation(navigation.root_runtime):
-                wake.set()
-
-        # 先订阅，再读页面；读取/发送期间的切换也必须打断下一次等待。
-        with navigation._lock:
-            previous = navigation._view_change
-            navigation._view_change = view_changed
-        navigation.root_runtime.store.subscribe(reset_changed)
         try:
             while not stop_event.is_set():
-                target = selected()
-                observed_generation = _reset_generation(navigation.root_runtime)
-                if observed_generation != root_generation:
+                if selected() != current:
                     close()
-                    current, root_generation = target, observed_generation
-                    # 原会话reset后，须重新进入后台页；滞后显示不能自动续旧兴趣。
-                if target != current:
-                    close()
-                    current, next_read = target, 0.0
-                    if all(target):
-                        view = {'agent_id': target[0], 'view_id': uuid4().hex}
+                    if stop_event.is_set():
+                        break
+                    # close 也可能经过网络，不能按发起前的旧页面再次打开。
+                    current, next_read = selected(), 0.0
+                    if current is not None:
+                        view = {'agent_id': current[0], 'view_id': uuid4().hex}
                         runtime = navigation.root_runtime
                 if view is not None and time.monotonic() >= next_read:
                     frozen, target_runtime, target_key = dict(view), runtime, current
                     generation = _reset_generation(target_runtime)
-                    source_generation = root_generation
                     body = {
                         'conversation_id': navigation.root_runtime.session_id,
                         'operation': 'observe', 'view': frozen,
@@ -102,8 +79,7 @@ def start_background_approval_observation(agent, navigation, stop_event, wake):
                         body['cursor'] = cursor
                     status, result = _post_approval(agent, '/client/agent-approval-view', body)
                     next_read = time.monotonic() + 5
-                    if (selected() != target_key or generation != _reset_generation(target_runtime)
-                            or source_generation != _reset_generation(navigation.root_runtime)):
+                    if stop_event.is_set() or selected() != target_key or generation != _reset_generation(target_runtime):
                         continue
                     page = _approval_page(status, result)
                     if page is None or cursor is not None and page[0] != observed_root:
@@ -118,11 +94,10 @@ def start_background_approval_observation(agent, navigation, stop_event, wake):
 
                         def decide(run_id, request, decision, *, original=frozen, key=target_key,
                                    root_task_id=root, original_runtime=target_runtime,
-                                   original_generation=generation, original_source_generation=source_generation):
+                                   original_generation=generation):
                             # 离开/重入同名页也有不同view；迟到按钮不能借新界面复活。
                             if (selected() != key or view != original or runtime is not original_runtime
                                     or original_generation != _reset_generation(original_runtime)
-                                    or original_source_generation != _reset_generation(navigation.root_runtime)
                                     or not root_task_id or (verified := ready) is None or verified[0] != root_task_id
                                     or not verified[1].includes(original['view_id'], run_id, request)):
                                 return {'ok': False, 'error_code': 'BACKGROUND_APPROVAL_VIEW_INACTIVE'}
@@ -143,12 +118,10 @@ def start_background_approval_observation(agent, navigation, stop_event, wake):
                             # 保留原连续翻页节奏，不能因取消空闲轮询而连续挤占网关。
                             next_read = time.monotonic() + .2
                         cursor = continuation
-                wake.wait(None if view is None else max(0.0, next_read - time.monotonic()))
-                wake.clear()
+                # 页外每秒只查一次本地目标；页内保留 5 秒读与 0.2 秒翻页，退出复用 refresh_stop。
+                delay = 1.0 if view is None else min(1.0, max(0.0, next_read - time.monotonic()))
+                stop_event.wait(delay)
         finally:
-            with navigation._lock:
-                if navigation._view_change is view_changed:
-                    navigation._view_change = previous
             close()
 
     thread = threading.Thread(target=observe, name='tui-background-approval-view', daemon=True)

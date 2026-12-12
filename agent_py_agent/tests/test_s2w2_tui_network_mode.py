@@ -12,6 +12,7 @@ import time
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -332,9 +333,13 @@ def test_real_prompt_toolkit_network_preflight_reaches_workers(startup_gateway, 
     from agent_py_agent.cli.chat_parts import tui
 
     monkeypatch.setattr(chat, "_has_prompt_toolkit", lambda: True)
+
+    # 只统计 TUI 启动器自己创建的信号，不改标准库和其他线程。
+    events = Mock(wraps=threading.Event)
+    monkeypatch.setattr(tui, "threading", SimpleNamespace(Event=events))
     ready = []
     def started(*, params):
-        ready.append(params.tui_runtime.store.snapshot())
+        ready.append((params.tui_runtime.store.snapshot(), params))
         params.app_ref[0].exit(result=0)
         params.stop_event.set()
     monkeypatch.setattr(tui, "_start_worker_threads", started)
@@ -342,7 +347,11 @@ def test_real_prompt_toolkit_network_preflight_reaches_workers(startup_gateway, 
         result = chat.cmd_chat(_startup_args(startup_gateway))
     assert result == 0
     assert len(ready) == 1
-    assert not ready[0].active_blocks
+    frame, worker = ready[0]
+    assert not frame.active_blocks
+    assert worker.jobs.is_shutdown
+    assert events.call_count == 2  # stop_event 和 refresh_stop
+    assert worker.app_ref[0]._my_agent_plugin_panels._closed
 
 
 def test_bound_network_post_retains_group_owner(startup_gateway, monkeypatch):

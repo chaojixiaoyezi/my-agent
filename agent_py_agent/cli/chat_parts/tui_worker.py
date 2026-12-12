@@ -194,6 +194,7 @@ def _tui_prepare_gateway_job(cfg: TuiWorkerConfig, job: Any) -> None:
 
 # LLM: 每个 dequeue 精确 begin/finalize 一次；Gateway 观察退出/运输超时只记 unknown，本地确认中断才收口。
 # show-prompt 在 begin 声明延迟回答，其余轮仍逐 token 显示。
+# stop_event 只在任务之间检查，不能唤醒空闲的 get()；退出还必须调用 jobs.shutdown()。
 # 函数用途: 后台循环串行处理聊天任务，必要时保证完整 prompt 先于最终回答显示。
 def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
     runtime = _required_runtime(cfg)

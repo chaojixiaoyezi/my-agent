@@ -261,44 +261,58 @@ def test_static_frame_parks_until_store_invalidates_then_keeps_terminal_frame(mo
     assert not runtime.needs_periodic_refresh()
 
 
-def test_approval_wakes_on_navigation_and_reset_but_not_idle(monkeypatch):
+def test_approval_checks_navigation_reset_and_exit_within_one_second(monkeypatch):
     from agent_py_agent.cli.chat_parts import tui_background_approvals as observation
     from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
     from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 
     root = TuiRuntime("approval")
     navigation = TuiAgentNavigationState(root)
-    old_callback = Mock()
-    navigation.set_view_change_callback(old_callback)
-    view = SimpleNamespace(active_agent_id="", active_thread_id="")
-    monkeypatch.setattr(navigation, "snapshot", lambda: view)
-    calls, delays, signals = [], [], []
+    rows = [dict(kind="background_main", navigation_id=name, agent_id=name, thread_id="t-" + name)
+            for name in ("a", "b")]
+    navigation.business_agents = SimpleNamespace(
+        navigation_rows=lambda _space: rows, load_root=lambda: None, lines=lambda *_a, **_k: [],
+        count=2, running_count=0, read_denied=False,
+    )
+    monkeypatch.setattr(navigation, "_load_business_conversation", lambda *_: None)
+    calls, delays = [], []
+    now = 0.0
 
     def post(_agent, _path, body):
-        calls.append(body["operation"])
+        calls.append((now, body["operation"], body["view"]["agent_id"], body["view"]["view_id"]))
         return 200, {"ok": True, "root_task_id": "", "agent_permission_requests": [], "coverage": "complete"}
 
-    def wait(delay=None):
+    def wait(delay):
+        nonlocal now
+        assert delay == 1.0
+        now += delay
         delays.append(delay)
-        assert not signals
-        if len(delays) == 1:
-            root.set_notice("notice", duration_seconds=1)
-            assert not signals
-            view.active_agent_id, view.active_thread_id = "a", "t"
-            navigation._view_change(root)
-            assert signals
-        elif len(delays) == 2:
-            root.publish_conversation_reset("new")
-            assert signals
+        if now == 2:
+            assert navigation.move_selection(1) and navigation.enter_selected()
+            assert navigation.move_selection(1) and navigation.enter_selected()
+        elif now == 3:
+            assert navigation.back() and navigation.move_selection(1) and navigation.enter_selected()
+        elif now == 4:
+            root.publish_conversation_reset("reset")
+        elif now == 5:
+            assert navigation.back() and navigation.enter_selected()
+        elif now == 6:
+            # 同一秒内离开又重入同名页也必须换兴趣，旧按钮不能复用。
+            assert navigation.back() and navigation.enter_selected()
+        elif now == 7:
+            root.publish_conversation_reset("reset-again")
+            assert navigation.back() and navigation.enter_selected()
 
-    wake = SimpleNamespace(wait=wait, set=lambda: signals.append(True), clear=signals.clear)
-    stop = SimpleNamespace(is_set=lambda: len(delays) == 3)
+    stop = SimpleNamespace(is_set=lambda: len(delays) >= 13, wait=wait)
     monkeypatch.setattr(observation, "threading", SimpleNamespace(
         Thread=lambda *, target, **_kwargs: SimpleNamespace(start=target)))
-    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(observation, "_post_approval", post)
-    observation.start_background_approval_observation(object(), navigation, stop, wake)
-    assert delays == [None, 5, None]
-    assert calls == ["observe", "close"]
-    old_callback.assert_called_once_with(root)
-    assert navigation._view_change is old_callback
+    observation.start_background_approval_observation(object(), navigation, stop)
+    assert [item[:3] for item in calls] == [
+        (2, "observe", "a"), (3, "close", "a"), (3, "observe", "b"), (4, "close", "b"),
+        (5, "observe", "b"), (6, "close", "b"), (6, "observe", "b"), (7, "close", "b"),
+        (7, "observe", "b"), (12, "observe", "b"), (13, "close", "b"),
+    ]
+    assert len({item[3] for item in calls}) == 5
+    assert calls[-1][3] == calls[-2][3] == calls[-3][3]

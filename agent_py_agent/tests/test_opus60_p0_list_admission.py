@@ -423,7 +423,6 @@ def test_tui_refresh_is_single_flight_and_marks_busy():
 
 def test_tui_observation_backs_off_with_jitter_up_to_cap(monkeypatch):
     waits = []
-    stop = threading.Event()
 
     class _Stop:
         def is_set(self):
@@ -443,12 +442,9 @@ def test_tui_observation_backs_off_with_jitter_up_to_cap(monkeypatch):
 
     monkeypatch.setattr(tui_agents, "TuiBackgroundAgents", _Projection)
     monkeypatch.setattr(tui_agents, "business_client_for_agent", lambda *a, **k: None)
-    import agent_py_agent.cli.chat_parts.tui_background_approvals as approvals
-    monkeypatch.setattr(approvals, "start_background_approval_observation", lambda *a: None)
     monkeypatch.setattr(tui_agents.random, "uniform", lambda low, high: 1.0)
     navigation = SimpleNamespace(root_runtime=SimpleNamespace(session_id="s"), update_business_agents=lambda p: None)
     thread = tui_agents.start_business_observation(SimpleNamespace(config=None), navigation, _Stop())
     thread.join(5)
-    stop.set()
     assert waits[:5] == [5.0, 10.0, 20.0, 40.0, 60.0]
     assert max(waits) == tui_agents.TUI_LIST_BUSY_BACKOFF_MAX_SECONDS

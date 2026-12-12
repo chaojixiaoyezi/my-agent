@@ -202,14 +202,32 @@ def test_submit_uses_panel_interception_before_background_command(monkeypatch):
     assert len(calls) == 1
 
 
-def test_last_panel_retires_idle_worker_and_reopen_restarts_it():
-    board = PluginPanelBoard(_Fetch(), lambda: None)
+def test_last_panel_parks_and_reuses_worker_until_close(monkeypatch):
+    fetch = _Fetch()
+    board = PluginPanelBoard(fetch, lambda: None)
+    condition = board._condition
+    original_wait = condition.wait
+    waits = []
+
+    def record_wait(timeout=None):
+        if threading.current_thread() is board._thread:
+            waits.append(timeout)
+            condition.notify_all()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(condition, "wait", record_wait)
     try:
-        for _ in range(2):
-            assert board.toggle("p", "one") == "opened"
-            worker = board._thread
+        assert board.toggle("p", "one") == "opened"
+        worker = board._thread
+        with condition:
+            assert condition.wait_for(lambda: bool(fetch.calls), timeout=2)
             assert board.toggle("p", "one") == "closed"
-            worker.join(1.5)
-            assert not worker.is_alive()
+            assert condition.wait_for(lambda: None in waits, timeout=2)
+            before = len(fetch.calls)
+            assert board.toggle("p", "one") == "opened"
+            assert board._thread is worker
+            assert condition.wait_for(lambda: len(fetch.calls) > before, timeout=2)
     finally:
         board.close()
+    worker.join(2)
+    assert not worker.is_alive()

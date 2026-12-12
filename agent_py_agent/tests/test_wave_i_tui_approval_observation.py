@@ -30,16 +30,17 @@ def _run_observer(monkeypatch, owner, responses, after_poll):
     from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 
     navigation = TuiAgentNavigationState(runtime)
-    navigation.snapshot = lambda: SimpleNamespace(
-        active_agent_id='background-agent', active_thread_id='background-thread',
-    )
+    navigation.background_approval_target = lambda: ('background-agent', 'background-thread', 1)
     agent = SimpleNamespace(owner_identity=owner.identity)
-    requests, decisions = [], []
-    clock = SimpleNamespace(now=0.0)
+    requests, decisions, timestamps = [], [], []
+    clock = SimpleNamespace(now=0.0, polled=0)
 
-    def wait(_interval):
-        clock.now += 6
-        after_poll(len(requests), runtime, decisions)
+    def wait(interval):
+        assert 0 < interval <= 1
+        clock.now += interval
+        if clock.polled != len(requests):
+            clock.polled = len(requests)
+            after_poll(clock.polled, runtime, decisions)
 
     def post(original_agent, path, payload, *, timeout):
         assert original_agent.owner_identity == owner.identity
@@ -51,6 +52,9 @@ def _run_observer(monkeypatch, owner, responses, after_poll):
             return 200, {'ok': True}
         assert payload['operation'] == 'observe'
         response = responses[len(requests)]
+        if payload.get('cursor'):
+            assert clock.now - timestamps[-1] == pytest.approx(.2)
+        timestamps.append(clock.now)
         requests.append(payload)
         if isinstance(response, OSError):
             raise response
@@ -63,12 +67,11 @@ def _run_observer(monkeypatch, owner, responses, after_poll):
         def start(self):
             self.target()
 
-    stop = SimpleNamespace(is_set=lambda: len(requests) == len(responses))
-    wake = SimpleNamespace(wait=wait, clear=lambda: None, set=lambda: None)
+    stop = SimpleNamespace(is_set=lambda: clock.polled == len(responses), wait=wait)
     monkeypatch.setattr(observation, 'threading', SimpleNamespace(Thread=InlineThread))
     monkeypatch.setattr(observation, 'time', SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(observation, 'post_gateway_json', post)
-    observation.start_background_approval_observation(agent, navigation, stop, wake)
+    observation.start_background_approval_observation(agent, navigation, stop)
     return requests, decisions
 
 

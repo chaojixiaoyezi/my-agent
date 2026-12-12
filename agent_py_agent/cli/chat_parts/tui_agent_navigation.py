@@ -141,6 +141,8 @@ class TuiAgentNavigationState:
         self._business_loading: set[str] = set()
         self._business_messages: dict[str, dict[str, None]] = {}
         self._business_targets: dict[str, dict] = {}
+        self._business_visit = 0
+        self._business_entry_generation = 0
         self._business_history: dict[str, dict] = {}
         self._business_tools: dict[str, dict[str, str]] = {}
         self._business_visible: tuple | None = None
@@ -211,6 +213,15 @@ class TuiAgentNavigationState:
                          'updated' if exists else 'started', block_id,
                          {'source_kind': 'business_agents', 'display': {'lines': self.business_agents.lines(selected, space_id=space_id)}})
 
+    def background_approval_target(self) -> tuple[str, str, int] | None:
+        # 观察间隔内可能离开再进入同名页。只有本轮会话显式进入的那一次才接受审批。
+        with self._lock:
+            target = self._business_targets.get(self._path[-1]) if self._path else None
+            if (not target or not target.get('agent_id') or not target.get('thread_id')
+                    or self._business_entry_generation != self.root_runtime.conversation_reset_generation):
+                return None
+            return target['agent_id'], target['thread_id'], self._business_visit
+
     # LLM: Enter仅使用已观察的稳定节点，不从名称推断目标或创建任务。
     # 函数用途: 展开根、空间、续页或准确后台会话。
     def _enter_business_selected(self) -> bool:
@@ -234,6 +245,8 @@ class TuiAgentNavigationState:
                     thread_id = row.get('thread_id') or row['agent_id']
                     key = 'business:' + thread_id
                     self._business_targets[key] = {**row, 'thread_id': thread_id}
+                    self._business_visit += 1
+                    self._business_entry_generation = self.root_runtime.conversation_reset_generation
                     self._path.append(key)
             else:
                 row = None
