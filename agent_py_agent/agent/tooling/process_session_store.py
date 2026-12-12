@@ -335,7 +335,7 @@ def _process_record_files(root: Path) -> _ProcessRecordFiles:
         return files
 
 
-# LLM: 只由完整走完的持锁扫描发布；预算超限或异常中断的扫描不发布，旧映射仍要逐文件核指纹才会被复用。
+# LLM: 超时只保留已验证的逐文件进度，绝不推进整轮核对时刻或发表目录投影。
 # 函数用途: 用本次扫描的逐文件结果整体替换该根映射，按常驻 owner 容量做 LRU 淘汰。
 def _store_process_record_files(root: Path, files: _ProcessRecordFiles) -> None:
     key = str(root)
@@ -607,6 +607,14 @@ class ProcessSessionTransaction:
                     errors.append(report)
             if clock() >= deadline:
                 raise ProcessSessionScanIncomplete("deadline")
+        except ProcessSessionScanIncomplete as exc:
+            if exc.reason == "deadline" and previous is not None and current:
+                # 名称以本次完整枚举为界，绝不累积已删除文件；保留旧表中未及检查的尾部。
+                for name, _ in names:
+                    if name not in current and name in previous.entries:
+                        current[name] = previous.entries[name]
+                _store_process_record_files(self.root, _ProcessRecordFiles(current, previous.validated_at))
+            raise
         finally:
             if dir_fd is not None:
                 os.close(dir_fd)

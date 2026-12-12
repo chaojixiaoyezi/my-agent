@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2091,
+  "count": 2092,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14202,6 +14202,14 @@
       "unit": "毫秒",
       "category": "其它",
       "description": "默认全量枚举每见一个目录项追加的毫秒额度，显式预算不受影响。"
+    },
+    {
+      "name": "_PROCESS_SESSION_SCAN_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/tooling/process_session_store.py",
+      "value": 100000,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "完整目录和待通知候选共用扫描条数上限。"
     },
     {
       "name": "_DEFAULT_WAIT_SECONDS",

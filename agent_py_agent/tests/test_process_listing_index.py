@@ -146,3 +146,51 @@ def test_single_listing_fd_and_view_equivalence(listing, monkeypatch):
         assert result["projection_ok"] and result["total"] == len(expected)
         assert [row["session_id"] for row in result["items"]] == ["bg-first", "bg-last"]
         check()
+
+
+def test_deadline_keeps_verified_files_not_partial_projection(listing, monkeypatch):
+    store, _, _ = listing
+    expected = _full(store)
+    old = time.time() - 10
+    for record in expected:
+        os.utime(store.record_path(record["session_id"]), (old, old))
+    os.utime(store.root, (old, old))
+    clock, reads = [0.0], []
+    original = storage.read_process_record
+
+    def read(root, sid):
+        clock[0] += 0.02
+        reads.append(sid)
+        return original(root, sid)
+
+    monkeypatch.setattr(storage, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    monkeypatch.setattr(storage, "read_process_record", read)
+    for count in range(1, len(expected) + 1):
+        rows, errors = store._scan_records_projection(scan_budget={"max_ms": 10})
+        assert not rows and errors[0]["reason"] == "deadline"
+        assert storage._lookup_process_records_projection(store.root) is None
+        saved = storage._process_record_files(store.root)
+        assert saved.validated_at == 0 and len(saved.entries) == count
+    assert store._scan_records_projection(scan_budget={"max_ms": 10}) == (expected, [])
+    assert reads == [r["session_id"] for r in expected]
+    assert storage._process_record_files(store.root).validated_at > 0
+
+
+def test_pending_commit_defers_all_projected_reads_without_installation(listing):
+    from agent_py_agent.agent.tooling import process_session_commit as commits
+
+    store, _, _ = listing
+    before = _full(store)[0]
+    entry = {"before_digest": commits._record_digest(before),
+             "record": {**before, "revision": before["revision"] + 1, "stop_requested": True}}
+    redo = {"schema": commits._REDO_SCHEMA, "transaction_id": "a" * 32, "entries": [entry]}
+    marker = store.root / storage._REDO_FILE
+    marker.write_text(json.dumps(redo), encoding="utf-8")
+    for task in ("", "one"):
+        report = store.list_pending_completion_records_report(task_id=task)
+        assert not report.records and report.load_errors[0]["transaction_id"] == redo["transaction_id"]
+    for active_only in (False, True):
+        rows, errors = store.list_records(active_only=active_only)
+        assert not rows and errors[0]["transaction_id"] == redo["transaction_id"]
+    assert json.loads(marker.read_text(encoding="utf-8")) == redo
+    assert _full(store)[0] == before
