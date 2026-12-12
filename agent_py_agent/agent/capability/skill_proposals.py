@@ -717,24 +717,6 @@ class SkillProposalService:
                                                 read_error=SkillProposalError)
 
 
-# LLM: 资格只看结构化字段：MemoryCandidate、lesson 类型、subagent_lesson 来源（排除 model_inferred 自省）、同时具备
-#   task 与 run 来源、状态仍有效、正文未脱敏且 hash 形状合法；不读取正文做任何判断。
-# 函数用途: 判断一条记忆候选能否生成 Skill 提案。
-def lesson_candidate_eligible(candidate: object) -> bool:
-    if not isinstance(candidate, MemoryCandidate):
-        return False
-    return (
-        candidate.candidate_type == "lesson"
-        and candidate.origin == "subagent_lesson"
-        and bool(candidate.source_task_ids)
-        and bool(candidate.source_run_ids)
-        and candidate.status in _ACTIVE_SOURCE_STATUSES
-        and not candidate.content_redacted_at
-        and bool(str(candidate.content or "").strip())
-        and bool(_SHA256_RE.fullmatch(str(candidate.content_hash or "")))
-    )
-
-
 # LLM: 纯有界分类器：直接校验原始 candidate.content 与真实来源 scope 元数据，绝不把 render_lesson_draft() 模板头
 #   与触发节计入判断，也不赋予入队或发布权限；格式异常、超长或缺少 scope 一律收口为普通 lesson。
 # 函数用途: 将一条 lesson 候选互斥判定为普通记忆 ('lesson') 或自动技能 ('skill')。
@@ -1244,7 +1226,6 @@ __all__ = [
     "SkillProposalSource",
     "SkillProposalTarget",
     "build_lesson_proposal",
-    "lesson_candidate_eligible",
     "lesson_carrier",
     "lesson_skill_name",
     "render_lesson_draft",

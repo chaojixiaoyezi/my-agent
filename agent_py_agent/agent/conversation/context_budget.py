@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..contracts.subagent_completion import completion_service_window_facts
+from ..contracts.subagent_completion import completion_lesson_facts, completion_service_window_facts
 from ..memory_archive.tokens import estimate_tokens
 from .projection_numbers import nonnegative_int as _safe_nonnegative_int
 
@@ -327,6 +327,7 @@ def _bounded_subagent_completion_item(
             limit=ref_limit,
         ),
         "observed_at": value.get("observed_at", 0.0),
+        **completion_lesson_facts(value),
         **completion_service_window_facts(value),
     }
     if preview != message:

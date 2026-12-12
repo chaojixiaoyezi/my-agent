@@ -13,6 +13,7 @@ from .capability_scope import (
     _delete_only_request,
     capability_request_declares_target,
     child_memory_denied,
+    child_memory_request_denied,
     grant_command_allowlist,
     request_scope_snapshot,
     scoped_constraints,
@@ -389,9 +390,16 @@ def settle_capability_request(manager, run_id, request_id, *, registry=None, ext
         if existing:
             assessment = assess_routine_capability_request(
                 task, replace(request, requested_tools=existing), extra_safe_roots=extra_safe_roots)
-    if child_memory_denied(manager, task, assessment.tools or request.requested_tools,
-                           assessment.path_scope or _requested_paths(request), commands=request.requested_commands):
-        return _defer(CHILD_MEMORY_WRITE_DENIED, CHILD_MEMORY_REFUSAL)
+    if child_memory_request_denied(manager, task, request) or (
+        assessment.eligible and child_memory_denied(manager, task, assessment.tools, assessment.path_scope,
+                                                    commands=request.requested_commands)
+    ):
+        if request.status == "OPEN":
+            from .capability_route_service import settle_child_memory_denial
+
+            settle_child_memory_denial(manager, task, request)
+        return CapabilitySettlement(reason_code=CHILD_MEMORY_WRITE_DENIED, message=CHILD_MEMORY_REFUSAL,
+                                    escalation_target="")
     if not assessment.eligible:
         code = assessment.blockers[0].partition(":")[0]
         return _defer(code)
@@ -532,15 +540,18 @@ def requeue_revoked_grants(manager, task, denials):
                     or proof.get("parent_run_id") != current.parent_id or grant.request_scope.get("revoked_reason_code")):
                 continue
             denial = denials[original.id]
+            grant.expires_at = now
+            grant.request_scope = {**grant.request_scope, "revoked_reason_code": denial.reason_code,
+                                   "revoked_message": denial.message}
+            current.updated_at = now
+            if denial.reason_code == CHILD_MEMORY_WRITE_DENIED:
+                continue
             pending = find_equivalent_capability_request(current.capability_requests, original)
             if pending is None:
                 pending = replace(original, id=_new_id("capreq"), status="OPEN", created_at=now)
                 current.capability_requests.append(pending)
                 renewed.append((pending, denial))
-            grant.expires_at = now
-            grant.request_scope = {**grant.request_scope, "revoked_reason_code": denial.reason_code,
-                                   "revoked_message": denial.message, "replacement_request_id": pending.id}
-            current.updated_at = now
+            grant.request_scope["replacement_request_id"] = pending.id
 
     committed = manager.mutate(task.id, renew, expected_revision=task.state_revision)
     return [(committed, request, denial) for request, denial in renewed]

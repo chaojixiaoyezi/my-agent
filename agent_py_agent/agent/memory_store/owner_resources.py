@@ -138,10 +138,7 @@ def build_owner_skill_carrier_enqueue(home_paths, config_provider):
         SkillLearningRuntime(backend=None, snapshot_provider=lambda: None, config_provider=config_provider),
     )
 
-    def enqueue(items):
-        return learning.enqueue_lesson_candidates(items, curator_admitted=True)
-
-    return enqueue
+    return learning.enqueue_lesson_candidates
 
 
 def build_owner_memory_promotion(config: object, home_paths: object, resources: OwnerMemoryResources, *,

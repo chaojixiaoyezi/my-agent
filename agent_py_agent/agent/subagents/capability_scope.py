@@ -509,6 +509,12 @@ def resolve_capability_scope_path(
         return None
 
 
+def child_memory_request_denied(manager, task, request) -> bool:
+    # 授权时目录有优先级，但两组显式声明均不能包含用户记忆写入目标。
+    return child_memory_denied(manager, task, requested_capability_tool_names(request),
+        [*(request.path_scope or ()), *(request.cwd_scope or ())], commands=request.requested_commands)
+
+
 def child_memory_denied(manager, task, tools, paths, *, commands=()) -> bool:
     """写权限和命令工作区不含用户记忆，仅读取的工具保留原范围。"""
     from ..common.owner_memory import MEMORY_WRITE_TOOLS, owner_memory_target

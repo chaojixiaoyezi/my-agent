@@ -6,6 +6,7 @@ from __future__ import annotations
 """Tool wrapper for grant-backed subagent exec requests."""
 
 import json
+import platform
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -155,14 +156,14 @@ class ControlledExecTool(BaseTool):
 
 def _child_sandbox(boundary, owner, decision):
     from ..attempt.sandbox import AttemptExecutionSandbox, AttemptSandboxSpec
+    from ..common.owner_memory import owner_memory_roots
 
     cwd = Path(decision.cwd)
     return AttemptExecutionSandbox(AttemptSandboxSpec(
         attempt_view=cwd, staging_root=cwd, shared_workspace=owner, owner_home=owner,
-        protected_persona_root=owner, implicit_attempt_write_roots=False,
-        extra_write_roots=tuple(Path(root) for root in decision.audit["allowed_roots"]),
-        protected_write_paths=tuple(Path(path) for path in boundary["locked_files"]),
-        write_scope_denied_roots=tuple(Path(path) for path in boundary.get("forbidden_write_roots", ())),
+        # grant 仍校验命令与 cwd。构建缓存、临时文件等隐式写入沿用命令原权限。
+        protected_persona_root=owner, full_access=True,
+        protected_write_paths=tuple(owner_memory_roots(owner)),
         network_access=boundary.get("network_access_mode") != "disabled",
     ))
 
@@ -237,16 +238,21 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
             _trash_payload(trash_result, grant.id, plan.reason),
         )
     if exec_request.apply and plan.allowed and plan.action == "execute_shell":
-        from ..attempt.sandbox import SandboxUnavailableError
+        from .sandbox import MissingMemoryMount, SandboxUnavailable
 
         try:
             sandbox = _child_sandbox(request.write_boundary, Path(owner), plan.shell_decision) if owner else None
             execution = execute_shell_command(shell_request_from_controlled_exec(exec_request),
                                               host_credential_env_names=request.host_credential_env_names, sandbox=sandbox)
-        except SandboxUnavailableError:
+        except SandboxUnavailable as exc:
+            system = platform.system()
+            backend = {"Linux": "bwrap", "Darwin": "Seatbelt"}.get(system, "命令沙箱")
+            reason = ("缺少必要的只读挂载源" if isinstance(exc, MissingMemoryMount)
+                      else f"{backend} 不可用或未通过隔离检查")
+            action = "请让父级在有权限的环境执行该命令，或改用已授权的文件工具。"
             return ToolHandlerOutcome("controlled_exec", False,
-                "当前平台无法建立只读保护，命令未启动。请使用已授权的文件工具，把经验写进结果交给主代理决定。",
-                error_code="SANDBOX_UNAVAILABLE", effect_outcome="not_started")
+                f"{system} {reason}，无法安全保护用户记忆和人格文件，命令未启动。{action}",
+                error_code="SANDBOX_UNAVAILABLE", effect_outcome="not_started", next_action=action)
         if execution.cleanup_required:
             return ToolHandlerOutcome(
                 "controlled_exec",

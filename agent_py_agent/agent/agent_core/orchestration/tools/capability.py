@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ....capability.pack_tool_grant import pack_linked_tool_names
+from ....common.owner_memory import CHILD_MEMORY_PARENT_NOTICE, CHILD_MEMORY_WRITE_DENIED
 from ....common.strict_json import load_strict_json
 from ....contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from ....runtime_errors import runtime_error_report
@@ -30,8 +31,11 @@ from ....subagents.capability_route_service import (
     capability_resolution_signal,
     default_capability_staging,
     queue_capability_continuation,
+    record_child_memory_denial,
 )
 from ....subagents.capability_scope import (
+    child_memory_denied,
+    child_memory_request_denied,
     direct_parent_tool_authority,
     partition_capability_paths_by_owner,
     requested_capability_tool_names,
@@ -189,14 +193,24 @@ class ResolveCapabilityRequestsTool(BaseTool):
         task = self.agent.subagents.load(run_id)
         outcome, outcome_ids, redirected_ids = _committed_outcome(task, decision, resolved, redirected)
         _queue_redirect_guidance(self.agent, run_id, redirected, reason)
+        # 拒绝不可委派的申请已经结清，不能把它当成仍待修正的参数错误来阻止续跑。
+        denied_ids = [row["request_id"] for row in errors
+                      if row.get("error_code") == CHILD_MEMORY_WRITE_DENIED and row.get("status") == "CLOSED"]
+        if denied_ids:
+            append_capability_resolution_guidance(
+                getattr(self.agent, "conversation_store", None), run_id, outcome="denied",
+                request_ids=denied_ids, reason=CHILD_MEMORY_WRITE_DENIED,
+            )
+            if not outcome:
+                outcome, outcome_ids, reason = "denied", denied_ids, CHILD_MEMORY_WRITE_DENIED
         continuation = _queue_resolved_child_continuation(
             self.agent,
             task,
             decision=decision,
             resolved=resolved,
-            errors=errors,
+            errors=[row for row in errors if row.get("status") != "CLOSED"],
             outcome=outcome,
-            request_ids=list(dict.fromkeys([*outcome_ids, *redirected_ids])),
+            request_ids=list(dict.fromkeys([*outcome_ids, *redirected_ids, *denied_ids])),
         )
         task = self.agent.subagents.load(run_id)
         if outcome:
@@ -291,6 +305,10 @@ class ResolveCapabilityRequestsTool(BaseTool):
     def _judge_one(self, ctx: _ResolveContext, request: Any, errors: list[dict[str, object]]) -> dict[str, object] | None:
         try:
             if ctx.decision == "grant":
+                if child_memory_request_denied(self.agent.subagents, ctx.task, request):
+                    record_child_memory_denial(self.agent.subagents, ctx.task, request)
+                    return _refusal(request.id, CHILD_MEMORY_WRITE_DENIED, CHILD_MEMORY_PARENT_NOTICE,
+                                    {"status": "CLOSED"})
                 return self._mark_grant(ctx, request)
             return _deny_one(request, ctx.reason)
         except Exception as exc:
@@ -384,18 +402,16 @@ class ResolveCapabilityRequestsTool(BaseTool):
         linked_allowed = (getattr(ctx.task, "attributes", {}).get("pack_linked_tools_allowed") is True)
         linked = (pack_linked_tool_names(self.agent.current_skill_snapshot(), requested_skills)
                   if requested_skills and linked_allowed else ())
-        from ....common.owner_memory import CHILD_MEMORY_REFUSAL, CHILD_MEMORY_WRITE_DENIED
         from ....subagents.capability_auto_grant import (
             ROUTINE_GRANT_TOOLS,
             explicit_inheritance_denial,
         )
-        from ....subagents.capability_scope import child_memory_denied
         from ....subagents.role_templates import active_model_subagent_tools
 
         if child_memory_denied(self.agent.subagents, ctx.task, [*requested_tool_names, *linked],
                                requested_roots, commands=request.requested_commands):
-            return _refusal(request.id, "MISSING_CAPABILITY", CHILD_MEMORY_REFUSAL,
-                            {"reason_code": CHILD_MEMORY_WRITE_DENIED})
+            return _refusal(request.id, CHILD_MEMORY_WRITE_DENIED,
+                            "不能追加用户记忆写权限，本次未授权。请移除该权限后裁决原申请，或拒绝并让子代理用 record_lesson 交回经验。")
         recheck = bool(ctx.task.parent_id and ROUTINE_GRANT_TOOLS.intersection(tools))
         if recheck:
             requested_tool_names = active_model_subagent_tools(requested_tool_names)
@@ -874,7 +890,7 @@ def _refusal(request_id: str, error_code: str, error: str, facts: dict[str, obje
     return {"ok": False, "request_id": request_id, "error": error, "error_code": error_code, **(facts or {})}
 
 
-# LLM: 裁决已跑完并返回完整 resolved/errors 时，结果是确定的：errors 里的申请在无副作用的裁决阶段就被拒，
+# LLM: 裁决已跑完并返回完整 resolved/errors 时，结果是确定的：errors 里 status=CLOSED 的申请已被拒绝并结清，其他错误没有授予权限，
 #   resolved 的已原子落账，二者都写在 payload 里。失败时必须带登记表里的错误码（取第一条 error 的码）并声明
 #   effect_outcome="failed"，否则 tool_operation_coordinator 会把“handler 已执行的无码失败”记成
 #   TOOL_OPERATION_OUTCOME_UNKNOWN/manual_review，操作行停在 UNKNOWN（2026-09-30 真实模型 G03 缺陷 D2）。

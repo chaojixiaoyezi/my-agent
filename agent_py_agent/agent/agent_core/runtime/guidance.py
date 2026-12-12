@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...contracts.subagent_completion import (
+    completion_lesson_facts,
     completion_service_window_facts,
     completion_takeover_hint_facts,
     completion_tool_failure_halt_facts,
@@ -1137,6 +1138,7 @@ def _task_event_payload(event: WakeSignal) -> dict[str, object]:
         "status": str(metadata.get("status") or ""),
         "task_id": str(metadata.get("task_id") or ""),
         "created_at": event.created_at,
+        **completion_lesson_facts(metadata),
         **completion_service_window_facts(metadata),
         # 授权阶段同码连续失败收口的结构化事实（原因码/工具/错误码/次数/参数名），经合同投影裁剪。
         **completion_tool_failure_halt_facts(metadata),

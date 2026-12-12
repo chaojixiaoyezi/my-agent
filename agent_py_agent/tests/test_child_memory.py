@@ -75,6 +75,9 @@ def test_auto_request_and_sweep(agent, bind_test_subagent_run):
     agent.subagents.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
         problem="整理", needed_capability="write_file", requested_tools=["write_file"], path_scope=[str(target)]))
     assert not auto_grant_open_requests(agent.subagents, child.id, registry=agent.tools)
+    request, = agent.subagents.load(child.id).capability_requests
+    assert request.status == "CLOSED" and request.constraints["resolution_code"] == "CHILD_MEMORY_WRITE_DENIED"
+    assert "record_lesson" in outcome.output
 
 
 @pytest.mark.parametrize("tool", ["remember", "write_file"])
@@ -87,6 +90,9 @@ def test_explicit_parent_cannot_grant(agent, tool):
         dict(run_id=child.id, request_id=req.id, decision="grant", reason="核对"))
     assert not result.ok and "主代理" in result.output and "结果" in result.output
     assert not agent.subagents.load(child.id).capability_grants
+    assert result.error_code == "CHILD_MEMORY_WRITE_DENIED" and "已拒绝" in result.output
+    assert json.loads(result.output)["outcome"] == "denied"
+    assert agent.subagents.load(child.id).capability_requests[0].status == "CLOSED"
 
 
 def test_granted_workspace_without_constraints(agent, bind_test_subagent_run):
@@ -145,6 +151,12 @@ def test_closeout_only_delivers_lessons(agent):
     lessons = _output(ctx)["lessons"]
     assert lessons[0] == "回填前核对版本" and LESSON_A["title"] in lessons[1]
     assert not agent.memory_candidates.list()
+    from agent_py_agent.agent.agent_core.runner.prompt_context_summary import (
+        _direct_child_prompt_row,
+    )
+    from agent_py_agent.agent.subagents.direct_parent_lifecycle import _direct_child_context_row
+
+    assert _direct_child_prompt_row(_direct_child_context_row(agent.subagents.load(child.id)))["lessons"] == lessons
 
 
 def test_main_keeps_memory(agent):
@@ -204,6 +216,24 @@ def test_wake_delivers_lesson_to_main(agent):
     assert wake.reason == "subagent_runner_finished"
     delivered = json.loads(Path(wake.metadata["output_json"]).read_text())
     assert LESSON_A["title"] in delivered["lessons"][0]
+    from agent_py_agent.agent.agent_core.runtime.guidance import _task_event_payload
+    from agent_py_agent.agent.contracts.subagent_completion import (
+        subagent_completion_context_from_observations,
+    )
+    from agent_py_agent.agent.conversation.background_context import model_visible_wake_signal
+    from agent_py_agent.agent.conversation.context_budget import (
+        BackgroundContextBudget,
+        _bounded_subagent_completion_item,
+    )
+
+    visible = model_visible_wake_signal(wake.to_dict())["metadata"]
+    foreground, issues = subagent_completion_context_from_observations(
+        store.observations.recent(thread.thread_id), root_task_ids={child.root_id})
+    assert not issues
+    item, = foreground["items"]
+    bounded = _bounded_subagent_completion_item(item, BackgroundContextBudget(), ref_limit=2)
+    for payload in (visible, item, bounded, _task_event_payload(wake)):
+        assert LESSON_A["title"] in payload["lessons"][0]
     assert not agent.memory_candidates.list()
 
 
@@ -355,3 +385,214 @@ def test_controlled_exec_memory_grant_refused(agent, bind_test_subagent_run):
     result = CapabilityRequestTool(agent).execute(dict(problem="整理", requested_tools=["controlled_exec"],
         path_scope=[str(agent.home_paths.owner_memory_dir)]))
     assert not result.ok and result.error_code == "CHILD_MEMORY_WRITE_DENIED"
+
+
+def test_bounded_handoff(agent):
+    from agent_py_agent.agent.subagents.runner_completion_payload import completion_handoff_payload
+
+    task = _child(agent)
+    original = [str(i) + "核" * 400 for i in range(7)]
+    assert completion_handoff_payload(task, None, {"lessons": original})["lessons"] == [
+        value[:300] for value in original[:5]]
+    assert "lessons" not in completion_handoff_payload(task, None, {"lessons": [None, {}, 4, " "]})
+
+
+def test_curator_skips_child_thread(agent):
+    from agent_py_agent.agent.conversation.agent_thread import ensure_subagent_thread
+    from agent_py_agent.agent.conversation.learning_source import user_dialogue_projection
+    from agent_py_agent.agent.memory_store.curator_inputs import (
+        CuratorMessageSource,
+        _audit_window_excluded_thread_ids,
+        _collect_messages,
+    )
+    from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+
+    store = agent.conversation_store
+    child = _child(agent)
+    child.attributes["learning_source"] = user_dialogue_projection()
+    thread = ensure_subagent_thread(agent.subagents, child)
+    main = store.threads.get_or_create(dict(canonical_user_id="test", channel=agent.home_paths.owner_provider,
+        owner_id=agent.home_paths.owner_id, channel_conversation_id="sample", channel_user_id="test"))
+    for target in (thread, main):
+        store.messages.append(dict(thread_id=target.thread_id, role="user", content="核对",
+                                   metadata={"learning_source": user_dialogue_projection()}))
+    source = CuratorMessageSource(store)
+    for budget in (None, RetentionScanBudget.default(SimpleNamespace(retention_scan_slice_ms=5000))):
+        rows, errors = _collect_messages(source=source, cursors={}, limit=20, max_chars=8000, budget=budget)
+        assert not errors and [row.thread_id for row in rows] == [main.thread_id]
+    events = [SimpleNamespace(thread_id=t.thread_id) for t in (thread, main)]
+    excluded, errors, _ = _audit_window_excluded_thread_ids(source, events)
+    assert not errors and excluded == {thread.thread_id}
+
+
+def test_old_lesson_requires_review(agent):
+    from agent_py_agent.agent.memory_store.candidate_models import (
+        CandidateObservation,
+        MemoryCandidate,
+        MemoryScope,
+    )
+
+    row = agent.memory_candidates.observe(CandidateObservation(
+        candidate_type="lesson", origin="subagent_lesson", content="核对版本", subject_key="project.review",
+        scope=MemoryScope("project", "project:review"), source_task_ids=("source",), source_run_ids=("child",),
+        promotion_target="lesson"))
+    old = MemoryCandidate.from_record({**row.to_record(), "promotion_mode": "auto_eligible"})
+    assert old.promotion_mode == row.promotion_mode == "manual_required"
+
+
+@pytest.mark.parametrize("tools", [["remember"], ["read_file", "update_persona"]])
+def test_create_memory_refused(agent, tools):
+    parent = "main-parent"
+    agent._current_run_params = RunParams(request_id=parent, run_id=parent, task_id=parent)
+    with bind_creation_tool_authority(agent.tools.runtime_snapshot(run_id=parent, wait_for_mcp=False)):
+        result = CreateSubagentsTool(agent).execute(dict(items=[dict(goal="整理", allowed_tools=tools)], defer_start=True))
+    assert not result.ok and result.error_code == "CHILD_MEMORY_WRITE_DENIED"
+    assert result.effect_outcome == "not_started" and tools[-1] in result.output and "record_lesson" in result.output
+
+
+def test_cwd_memory_refused(agent, bind_test_subagent_run):
+    child = _child(agent)
+    bind_test_subagent_run(agent, child.id)
+    result = CapabilityRequestTool(agent).execute(dict(problem="核对", requested_tools=["run_command"],
+        path_scope=[str(agent.home_paths.owner_home_dir / "workspace")], cwd_scope=[str(agent.home_paths.owner_memory_dir)]))
+    assert not result.ok and result.error_code == "CHILD_MEMORY_WRITE_DENIED" and "record_lesson" in result.output
+    assert not agent.subagents.load(child.id).capability_requests
+
+
+def test_route_memory_denied(agent):
+    manager = agent.subagents
+    child = _child(agent)
+    manager.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+        problem="核对", needed_capability="remember", requested_tools=["remember"]))
+    router = SimpleNamespace(search=lambda *args, **kwargs: [])
+    route = manager.capability.route_capability_requests
+    preview, = route(router, run_ids=[child.id]).records
+    assert manager.load(child.id).capability_requests[0].status == "OPEN"
+    record, = route(router, run_ids=[child.id], apply=True).records
+    request, = manager.load(child.id).capability_requests
+    assert request.status == "CLOSED" and request.constraints["resolution_code"] == "CHILD_MEMORY_WRITE_DENIED"
+    assert record.status == "DENIED" and "已拒绝" in record.message and "主代理" in record.message
+    assert preview.status == "WOULD_DENY" and "已拒绝" not in preview.message
+
+
+def test_revoked_memory_not_requeued(agent):
+    from agent_py_agent.agent.subagents.capability_auto_grant import (
+        current_context_grants,
+        requeue_revoked_grants,
+    )
+    from agent_py_agent.agent.subagents.models import CapabilityGrant
+
+    manager = agent.subagents
+    child = _child(agent)
+    request = manager.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+        problem="整理", needed_capability="remember", requested_tools=["remember"]))
+
+    def legacy(task):
+        task.capability_requests[0].status = "GRANTED"
+        task.capability_grants.append(CapabilityGrant(id="old", request_id=request.id, grant_to_run_id=task.id,
+            tools=["remember"], request_scope={"parent_tool_authority": {"parent_run_id": task.parent_id}}))
+
+    manager.mutate(child.id, legacy)
+    task = manager.load(child.id)
+    denials = {}
+    assert not list(current_context_grants(manager, task, denials=denials))
+    assert not requeue_revoked_grants(manager, task, denials)
+    task = manager.load(child.id)
+    assert [r.status for r in task.capability_requests] == ["GRANTED"]
+    assert task.capability_grants[0].request_scope["revoked_reason_code"] == "CHILD_MEMORY_WRITE_DENIED"
+
+
+def _approved_command(agent, command, *, network="enabled"):
+    from agent_py_agent.agent.tooling.controlled_exec import (
+        ControlledExecToolRequest,
+        execute_controlled_exec_tool,
+    )
+
+    child = _child(agent)
+    owner = agent.home_paths.owner_home_dir
+    workspace = owner / "workspace"
+    boundary = _boundary(agent, child)
+    boundary["network_access_mode"] = network
+    boundary["controlled_exec_grants"] = [dict(grant_id="approved", request_id="req", run_id=child.id,
+        command_allowlist=[command[0]], path_scope=[str(workspace)], output_budget={"timeout_seconds": 10})]
+    return execute_controlled_exec_tool(ControlledExecToolRequest(
+        params={"command": command, "cwd": str(workspace), "apply": True},
+        workspace_root=owner, write_boundary=boundary))
+
+
+def test_exec_temp_and_cache(agent, monkeypatch, tmp_path):
+    from agent_py_agent.tests.test_host_files_access import _sandbox_ready
+
+    if not _sandbox_ready():
+        pytest.skip("当前平台没有可用的命令沙箱")
+    cache = tmp_path / "build" / ".cache"
+    cache.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(cache.parent))
+    before = agent.home_paths.owner_memory_md.stat().st_mtime_ns
+    temp = _approved_command(agent, ["mktemp"])
+    cached = _approved_command(agent, ["touch", str(cache / "stamp")], network="disabled")
+    denied = _approved_command(agent, ["touch", str(agent.home_paths.owner_memory_md)])
+    persona = _approved_command(agent, ["touch", str(agent.home_paths.owner_agents_md)])
+    assert not persona.ok
+    assert (temp.ok, cached.ok, denied.ok) == (True, True, False), (temp.output, cached.output, denied.output)
+    assert (cache / "stamp").exists() and agent.home_paths.owner_memory_md.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+def test_exec_unavailable(agent, monkeypatch, system):
+    from agent_py_agent.agent.attempt import sandbox
+
+    monkeypatch.setattr(sandbox.platform, "system", lambda: system)
+
+    def unavailable(self):
+        raise sandbox.SandboxUnavailableError("SANDBOX_UNAVAILABLE")
+
+    monkeypatch.setattr(sandbox.AttemptExecutionSandbox, "require_ready", unavailable)
+    result = _approved_command(agent, ["mktemp"])
+    assert result.error_code == "SANDBOX_UNAVAILABLE" and result.effect_outcome == "not_started"
+    assert system in result.output and "父级" in result.output and "经验" not in result.output
+
+
+def _linux_spec(agent, bwrap):
+    from agent_py_agent.agent.tooling.sandbox import SandboxSpec
+
+    owner = agent.home_paths.owner_home_dir
+    return SandboxSpec(owner_home=owner, workspace=owner / "workspace", bwrap_path=bwrap, full_access=True,
+        read_only_paths=tuple(Path(path) for path in _boundary(agent, _child(agent))["locked_files"]))
+
+
+def test_missing_memory_mounts(agent):
+    from agent_py_agent.agent.tooling.sandbox import SandboxUnavailable, build_bwrap_argv
+
+    owner = agent.home_paths.owner_home_dir
+    archive = owner / "memory_archive"
+    assert not archive.exists()
+    spec = _linux_spec(agent, "bwrap")
+    argv = build_bwrap_argv(spec)
+    index = argv.index(str(archive))
+    assert argv[index - 1:index + 3] == ["--tmpfs", str(archive), "--remount-ro", str(archive)]
+    agent.home_paths.owner_memory_policy_json.unlink()
+    with pytest.raises(SandboxUnavailable, match="MEMORY"):
+        build_bwrap_argv(spec)
+    assert not agent.home_paths.owner_memory_policy_json.exists()
+
+
+def test_linux_memory_creation(agent):
+    import subprocess
+
+    from agent_py_agent.agent.tooling.sandbox import build_bwrap_argv, find_bwrap, probe_sandbox
+
+    bwrap = find_bwrap()
+    if not bwrap:
+        pytest.skip("需要 Linux 和可用的 bwrap 才能执行真实挂载测试")
+    readiness = probe_sandbox(bwrap_path=bwrap)
+    if not readiness.ready:
+        pytest.skip(f"bwrap 隔离自检未通过 {readiness.code}")
+    owner = agent.home_paths.owner_home_dir
+    archive = owner / "memory_archive"
+    assert not archive.exists()
+    argv = build_bwrap_argv(_linux_spec(agent, bwrap))
+    result = subprocess.run([*argv, "--", "sh", "-c",
+        'touch ./ok && ! touch ../memory_archive/entry && ! touch ../memory.md'], timeout=10)
+    assert result.returncode == 0 and (owner / "workspace/ok").exists()
+    assert not (archive / "entry").exists()

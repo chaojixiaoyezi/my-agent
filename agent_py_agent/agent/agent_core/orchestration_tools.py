@@ -756,7 +756,10 @@ def _prepare_create_subagents(agent: SimpleAgent, params: dict[str, object]) -> 
             error_code="TOOL_INVALID_ARGUMENTS",
             effect_outcome="not_started",
         )
-    prepared = _prepare_items(agent, items, params)
+    try:
+        prepared = _prepare_items(agent, items, params)
+    except DelegationConstraintError as exc:
+        return _not_started_create_result(exc)
     migration = params.get("__input_migration") or {}
     projection = migration.get("create_projection") or {}
     if isinstance(prepared, PreparedSubagentCreation) and projection.get("single") is True:

@@ -62,11 +62,8 @@ def seed_proposals_from_candidates(service: SkillProposalService, candidates: li
     from agent_py_agent.agent.capability.asset_promotion import register_asset
     from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
 
-    eligible = [item for item in candidates if skill_proposals.lesson_candidate_eligible(item)]
-    if not eligible:
-        return []
     now = skill_proposals._utc_now()
-    drafts = [skill_proposals.build_lesson_proposal(item, now=now) for item in eligible]
+    drafts = [skill_proposals.build_lesson_proposal(item, now=now) for item in candidates]
     with service._locked():
         created = [service._create_if_absent(item) for item in drafts]
     result = [item for item in created if item is not None]
@@ -194,47 +191,6 @@ def test_scenario_wording_labels_applies_when_not_goal(tmp_path: Path) -> None:
     ), "lesson-ffffffffffff").when_to_use
     assert bare == "处理与来源子代理任务相似的工作时参考。"
     assert "任务目标" not in bare
-
-
-def test_non_lesson_model_inferred_and_provenance_less_candidates_are_ignored(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path)
-    def historical_candidate(kind, origin):
-        return ctx.candidates.observe(CandidateObservation(
-            candidate_type=kind, origin=origin, content="核对范围", subject_key=f"historical.{origin}",
-            scope=MemoryScope("project", "project:project-root", applies_when=GOAL),
-            source_task_ids=("project-root",), source_run_ids=("run-1",),
-        ))
-
-    finding = historical_candidate("long_term_fact", "subagent_finding")
-    inferred = historical_candidate("lesson", "model_inferred")
-    orphan = ctx.candidates.observe(
-        CandidateObservation(
-            candidate_type="lesson",
-            content="没有任务来源的经验不能生成提案。",
-            subject_key="subagent.lesson.orphan",
-            scope=MemoryScope("project", "project:orphan"),
-            origin="subagent_lesson",
-            evidence_refs=({"source_ref": "manual-note"},),
-            promotion_target="lesson",
-        )
-    )
-    mislabeled = ctx.candidates.observe(
-        CandidateObservation(
-            candidate_type="long_term_fact",
-            content="类型不是 lesson 的候选即使标成子代理经验也不能生成提案。",
-            subject_key="subagent.lesson.mislabeled",
-            scope=MemoryScope("project", "project:project-root"),
-            origin="subagent_lesson",
-            source_task_ids=("project-root",),
-            source_run_ids=("run-1",),
-        )
-    )
-    ignored = [finding, inferred, orphan, mislabeled, SimpleNamespace(candidate_type="lesson")]
-
-    assert (inferred.candidate_type, inferred.origin, orphan.status) == ("lesson", "model_inferred", "pending_review")
-    assert (mislabeled.origin, mislabeled.status) == ("subagent_lesson", "pending_review")
-    assert seed_proposals_from_candidates(ctx.service, ignored) == []
-    assert not ctx.home.owner_skill_proposals_dir.exists()
 
 
 def test_curator_migration_keeps_skill_proposal_directory(tmp_path: Path) -> None:

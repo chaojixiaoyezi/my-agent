@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2084,
+  "count": 2086,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4634,6 +4634,22 @@
       "unit": "个",
       "category": "其它",
       "description": "默认在结果里展示的已完成子代理条数；太多会把结果摘要撑长。"
+    },
+    {
+      "name": "_COMPLETION_LESSON_CHARS",
+      "file": "agent_py_agent/agent/contracts/subagent_completion.py",
+      "value": 300,
+      "unit": "字符",
+      "category": "其它",
+      "description": "每条经验预览的字符上限，完整正文保留在任务结果。"
+    },
+    {
+      "name": "_COMPLETION_LESSON_COUNT",
+      "file": "agent_py_agent/agent/contracts/subagent_completion.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "每个孩子交回的经验预览最多包含的条数。"
     },
     {
       "name": "_TOOL_FAILURE_HALT_LIST_COUNT",

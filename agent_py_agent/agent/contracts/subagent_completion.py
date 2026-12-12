@@ -10,6 +10,10 @@ CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION = (
 )
 # 默认在结果里展示的已完成子代理条数；太多会把结果摘要撑长。
 DEFAULT_VISIBLE_SUBAGENT_COMPLETION_COUNT = 12
+# 每个孩子交回的经验预览最多包含的条数。
+_COMPLETION_LESSON_COUNT = 5
+# 每条经验预览的字符上限，完整正文保留在任务结果。
+_COMPLETION_LESSON_CHARS = 300
 # 子代理因同一错误码在授权阶段连续失败而收口时，随完成信封交给直属父级的结构化事实版本。
 TOOL_FAILURE_HALT_SCHEMA_VERSION = "subagent-tool-failure-halt.v1"
 # 收口事实只保留原因码、工具、错误码、阶段、次数和参数名；参数值与输出正文一律不进入事件。
@@ -24,6 +28,16 @@ SUBAGENT_TAKEOVER_HINT_SCHEMA_VERSION = "subagent-takeover-hint.v1"
 # 接替提示指向的派工工具与参数名：只描述既有 create_subagents 合同，不新增入口。
 _TAKEOVER_HINT_TOOL = "create_subagents"
 _TAKEOVER_HINT_FIELD = "replacement_for_run_ids"
+
+
+def completion_lesson_facts(value: object) -> dict[str, list[str]]:
+    """仅投影经验正文，拒绝把对象或其他非文本字段带进父级上下文。"""
+    raw = value.get("lessons") if isinstance(value, dict) else None
+    if not isinstance(raw, list):
+        return {}
+    lessons = [text for item in raw[:_COMPLETION_LESSON_COUNT]
+               if isinstance(item, str) and (text := item[:_COMPLETION_LESSON_CHARS].strip())]
+    return {"lessons": lessons} if lessons else {}
 
 
 # LLM: Parent-facing completion context must be derived only from typed observation fields and
@@ -133,6 +147,7 @@ def _subagent_completion_item(
             path_from_mapping=True,
         ),
         "observed_at": observed_at,
+        **completion_lesson_facts(metadata),
         **completion_service_window_facts(metadata),
         **completion_tool_failure_halt_facts(metadata),
         **completion_takeover_hint_facts(metadata),
@@ -258,6 +273,7 @@ __all__ = [
     "SUBAGENT_TAKEOVER_HINT_SCHEMA_VERSION",
     "TOOL_FAILURE_HALT_SCHEMA_VERSION",
     "completion_service_window_facts",
+    "completion_lesson_facts",
     "completion_takeover_hint_facts",
     "completion_tool_failure_halt_facts",
     "subagent_completion_context_from_observations",

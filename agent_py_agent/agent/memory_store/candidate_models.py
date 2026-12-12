@@ -599,7 +599,7 @@ def host_promotion_mode(candidate: object) -> str:
         and candidate_type in {"long_term_fact", "event", "project"}
     ):
         target = "long_term"
-    if action not in {"add", "replace", "remove", "merge"}:
+    if origin == "subagent_lesson" or action not in {"add", "replace", "remove", "merge"}:
         return "manual_required"
     if target == "long_term":
         if candidate_type == "working_agreement":
@@ -647,7 +647,6 @@ def host_promotion_mode(candidate: object) -> str:
             "user_explicit",
             "tool_verified",
             "model_inferred",
-            "subagent_lesson",
             "reviewed",
         }
         if candidate_type != "lesson" or not allowed_origin:

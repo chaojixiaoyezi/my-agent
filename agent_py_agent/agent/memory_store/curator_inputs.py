@@ -759,7 +759,7 @@ def _collect_messages(
 def _thread_packet(frame, *, compact=False):
     thread = frame.record
     metadata = getattr(thread, "metadata", {}) or {}
-    projected = {"learning_excluded": metadata.get("learning_excluded") is True,
+    projected = {"learning_excluded": _thread_learning_excluded(thread),
                  "bot_mode": "query_readonly" if metadata.get("bot_mode") == "query_readonly" else ""}
     derived = derive_source_projection(metadata)
     if derived is not None:
@@ -1085,7 +1085,8 @@ def _cold_thread_key(store, thread_id: str, cursor: str):
 def _thread_learning_excluded(thread: object) -> bool:
     metadata = getattr(thread, "metadata", None)
     return isinstance(metadata, dict) and (
-        metadata.get("learning_excluded") is True or metadata.get("bot_mode") == "query_readonly"
+        metadata.get("thread_kind") == "agent" or metadata.get("learning_excluded") is True
+        or metadata.get("bot_mode") == "query_readonly"
     )
 
 

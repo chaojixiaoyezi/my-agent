@@ -99,6 +99,10 @@ class CapabilityRequestTool(BaseTool):
         settlement = settle_capability_request(
             self.agent.subagents, request.run_id, record.id, registry=getattr(self.agent, "tools", None),
         )
+        from ..common.owner_memory import CHILD_MEMORY_WRITE_DENIED
+
+        if settlement.reason_code == CHILD_MEMORY_WRITE_DENIED:
+            return _capability_error(settlement.message, error_code=settlement.reason_code)
         if record.status == "GRANTED" and settlement.grant is None:
             renewed = renew_inherited_requests(self.agent, request.run_id, {record.id})
             if renewed:
@@ -297,10 +301,9 @@ def _capability_request_input(agent: object, params: dict[str, object]) -> Capab
     if not capability_request_declares_target(record_params := _record_params(normalized, problem)):
         return _missing_capability_target_error()
     from ..common.owner_memory import CHILD_MEMORY_REFUSAL, CHILD_MEMORY_WRITE_DENIED
-    from ..subagents.capability_scope import child_memory_denied
+    from ..subagents.capability_scope import child_memory_request_denied
 
-    if child_memory_denied(manager, task, [*requested_tools, *requested_mcp_tools],
-                           record_params.path_scope or record_params.cwd_scope, commands=record_params.requested_commands):
+    if child_memory_request_denied(manager, task, record_params):
         return _capability_error(CHILD_MEMORY_REFUSAL, error_code=CHILD_MEMORY_WRITE_DENIED)
     return CapabilityRequestToolInput(
         run_id=run_id,

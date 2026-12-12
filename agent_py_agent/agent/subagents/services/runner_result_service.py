@@ -211,6 +211,13 @@ class SubAgentRunnerResultService:
     # LLM: 纯内存组装最终 canonical 字段（摘要、当前步骤、阻塞），不做任何 IO；首个终态保存由提交准备统一完成。
     # 函数用途: 在收口事实落盘前把本次结果的最终任务字段写到 task 上。
     def _assemble_final_task_fields(self, task: SubAgentTask, params: _PostResultSideEffectParams) -> None:
+        from ...contracts.subagent_completion import completion_lesson_facts
+
+        if not params.dry_run:
+            if preview := completion_lesson_facts(params.output_payload):
+                task.attributes["completion_lessons"] = preview
+            else:
+                task.attributes.pop("completion_lessons", None)
         parsed = params.parsed
         if parsed.found and parsed.ok:
             task.latest_summary = parsed.summary or task.latest_summary

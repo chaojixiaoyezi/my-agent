@@ -427,7 +427,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
             ),
             (
                 "CHILD_MEMORY_WRITE_DENIED",
-                "子代理不能写入用户记忆。请把经验写进任务结果，由主代理决定是否记录。",
+                "子代理不能写入用户记忆。请用 record_lesson 把经验交回任务结果，由主代理决定是否记录。",
             ),
             (
                 "PATH_HOST_STATE_WRITE_BLOCKED",

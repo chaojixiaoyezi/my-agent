@@ -1023,6 +1023,10 @@ class SandboxUnavailable(RuntimeError):
     """bwrap 不可用或未通过安全自检；owner-scoped 调用方必须拒绝执行。"""
 
 
+class MissingMemoryMount(SandboxUnavailable):
+    """缺失的文件不能让 bwrap 在真实用户目录创建空挂载点。"""
+
+
 def _bwrap_binary_stat_key(bwrap: str) -> tuple[str, int, int, int, int] | None:
     try:
         st = os.stat(bwrap)
@@ -1726,6 +1730,28 @@ def _append_final_mount_protections(argv: list[str], spec: SandboxSpec) -> None:
         _append_hidden_mounts(argv, spec.hidden_paths)
 
 
+def _protect_missing_memory_mounts(argv: list[str], spec: SandboxSpec) -> None:
+    """只保护宿主已列为绝对只读的记忆根，不给其他可选路径增加挂载。"""
+    if not spec.read_only_paths:
+        return
+    from ..common.owner_memory import owner_memory_roots
+
+    roots = owner_memory_roots(spec.owner_home)
+    protected = roots.keys() & set(spec.read_only_paths)
+    if not protected:
+        return
+    mounts = _mount_snapshot(argv)
+    for path in sorted(protected):
+        mount = _effective_mount(path, mounts)
+        if mount is None or not mount.writable or _persona_projected_source(path, mounts) != path:
+            continue
+        # 已挂载的只读源若消失，强制 ro-bind 本身会拒绝启动。缺失目录用只读空视图，
+        # 缺失文件不能照搬该做法，否则会在宿主留下同名目录或损坏的空策略文件。
+        if not roots[path] or path.is_symlink() or path.exists():
+            raise MissingMemoryMount("SANDBOX_UNAVAILABLE: MEMORY_READONLY_MOUNT_MISSING")
+        argv.extend(("--tmpfs", str(path), "--remount-ro", str(path)))
+
+
 # LLM: 原完整底图与人格保护完成后才套资源启动器；原网络/owner/别名/新session标志均不变，不在父进程施加限制。
 #   宿主独占单文件遮罩排在全部挂载与人格占位之后、--chdir 之前，任何业务重挂都不能再压过它。
 # 函数用途: 组合原沙箱与人格拒写，确保新增祖先挂载不会擦掉既有安全限制或合法B7重挂。
@@ -1740,6 +1766,7 @@ def build_bwrap_argv(spec: SandboxSpec) -> list[str]:
     _append_final_mount_protections(argv, spec)
     # 父目录已只读或最终被隐藏覆盖的侧车 try-bind 不改变视图：先省略，单文件遮罩再按最终挂载计算。
     mounted = _without_redundant_sidecar_mounts([*argv, *placeholders])
+    _protect_missing_memory_mounts(mounted, spec)
     masks = _hidden_file_masks(mounted, spec.hidden_paths)
     cred_mounts = _credential_file_bwrap_mounts(spec.bwrap_path, spec.credential_file)
     egress = spec.egress_socket_dir
