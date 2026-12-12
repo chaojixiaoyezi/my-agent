@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...backends.reasoning_control import REASONING_LEVELS
+from ...backends.reasoning_levels import REASONING_LEVELS
 
 _CREATE_ITEM_PARAMETER_SCHEMA: dict[str, Any] = {
     "goal": {"type": "string", "minLength": 1},
@@ -24,7 +24,7 @@ _CREATE_ITEM_PARAMETER_SCHEMA: dict[str, Any] = {
     "role": {"type": "string"},
     "agent_name": {"type": "string"},
     "model": {"type": ["string", "null"]},
-    # 智能程度档位；枚举与 backends/reasoning_control.REASONING_LEVELS 一致，省略则继承当前会话的档位。
+    # 智能程度档位；枚举与 backends/reasoning_levels.REASONING_LEVELS 一致，省略则继承当前会话的档位。
     "effort": {"type": "string", "enum": list(REASONING_LEVELS)},
     "tool_preset": {"type": "string", "enum": ["coding", "read_only", "none"]},
     "allowed_tools": {"type": "array", "items": {"type": "string"}},

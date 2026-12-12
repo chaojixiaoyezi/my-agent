@@ -85,6 +85,11 @@ import pytest
         exc.attempt_facts = {}
         assert "compact_attempt" not in runtime_error_report(exc)
     """),
+    ("backends.reasoning_control", """
+        from agent_py_agent.agent.agent_core.orchestration.tool_spec_schemas import create_parameter_schema
+        item = create_parameter_schema(input_media=True)["items"]["items"]["properties"]
+        assert "ultra" in item["effort"]["enum"] and "input_media_refs" in item
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
