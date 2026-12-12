@@ -1,4 +1,5 @@
 """真实凭据卡、固定脚本沙箱和监控池共用的抽屉隔离回归。"""
+import base64
 import json
 import os
 import stat
@@ -10,10 +11,14 @@ import pytest
 
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
 from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
+from agent_py_agent.agent.gateway_parts.private_interaction_service import (
+    resolve_private_interaction,
+)
 from agent_py_agent.agent.tooling.host_output_redaction import (
     credential_echo_variants,
     turn_credential_redaction,
 )
+from agent_py_agent.agent.user_space.task_credentials import request_credential_card
 from agent_py_agent.tests import test_space_shared_credential_pool as pool
 from agent_py_agent.tests.test_monitor_pre_script_e2e import _create_monitor, _round, _save_script
 
@@ -80,6 +85,90 @@ if opts.get("wait"):
 '''
 
 
+@pytest.mark.parametrize('kind', ('main', 'user'))
+@pytest.mark.parametrize('username_bytes', (6, 7, 8))
+def test_basic_auth_drawer(tmp_path, kind, username_bytes):
+    space = pool._space(tmp_path, kind)
+    agent = space.agent
+    username = 'u' * username_bytes
+    secret = pool._secret(kind, 'basic')
+    ref, _ = request_credential_card(agent, url=pool.PORTAL, authentication='basic')
+    row = pool._row(space, ref)
+    body = {key: row[key] for key in ('reference', 'message_id', 'chat_id')}
+    body.update(decision='submit', fields={'username': username, 'secret': secret})
+    assert resolve_private_interaction(agent, body, channel='feishu', actor_id=space.actor)['ok']
+    _save_script(space, 'basic_cache', '''
+import base64, json, os
+from pathlib import Path
+with open(os.environ['MY_AGENT_CREDENTIAL_FILE']) as f:
+    values = json.load(f)['values']
+pair = (values['username'] + ':' + values['secret']).encode()
+Path('header').write_bytes(b'Basic ' + base64.b64encode(pair))
+''')
+    result = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'basic_cache', 'credentials': [pool.PORTAL]})
+    receipt = json.loads(result.output)
+    assert receipt['started'] and receipt['exit_code'] == 0
+    header = Path(agent.home_paths.owner_home_dir) / 'script_data' / 'basic_cache' / 'header'
+    encoded = base64.b64encode(f'{username}:{secret}'.encode())
+    survived = header.is_file() and header.read_bytes() == b'Basic ' + encoded
+    assert not survived
+    assert not result.ok and receipt['error_code'] == 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED'
+    assert not header.exists()
+    moved, = (agent.home_paths.root / 'secrets' / 'drawer_quarantine').glob('*/*')
+    intact = moved.read_bytes() == b'Basic ' + encoded
+    assert intact
+    visible = json.dumps([result.output, result.metadata, space.texts], default=str)
+    assert not any(value in visible for value in (secret, encoded.decode()))
+
+
+@pytest.mark.parametrize('kind', ('main', 'user'))
+@pytest.mark.parametrize('write_secrets', (False, True))
+def test_drawer_card_fields(tmp_path, kind, write_secrets):
+    space = pool._space(tmp_path, kind)
+    agent = space.agent
+    username = 'operator'
+    # 自定义字段即使名字像账号也使用密码控件。卡片允许只有一个空白字符的密码。
+    fields = dict(username=username, password=chr(9), token=chr(167), api_key=chr(182),
+                  cookie=chr(164), account=pool._secret(kind, 'custom'))
+    options = pool.CredentialCardOptions(fields=[{'name': name, 'label': name} for name in fields])
+    ref, _ = request_credential_card(agent, url=pool.PORTAL, authentication='collected', options=options)
+    row = pool._row(space, ref)
+    body = {key: row[key] for key in ('reference', 'message_id', 'chat_id')}
+    body.update(decision='submit', fields=fields)
+    assert resolve_private_interaction(agent, body, channel='feishu', actor_id=space.actor)['ok']
+    _save_script(space, 'account_state', '''
+import json, os, sys
+from pathlib import Path
+with open(os.environ['MY_AGENT_CREDENTIAL_FILE']) as f:
+    values = json.load(f)['values']
+username = values.pop('username')
+if json.load(sys.stdin)['write_secrets']:
+    for name, value in values.items():
+        Path(name).write_text(value)
+else:
+    Path(username + '.state').touch()
+    Path('log').write_text('logged in as ' + username)
+''')
+    result = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'account_state',
+                        'credentials': [pool.PORTAL], 'inputs': {'write_secrets': write_secrets}})
+    receipt = json.loads(result.output)
+    assert receipt['started'] and receipt['exit_code'] == 0
+    drawer = Path(agent.home_paths.owner_home_dir) / 'script_data' / 'account_state'
+    quarantine = agent.home_paths.root / 'secrets' / 'drawer_quarantine'
+    if write_secrets:
+        assert not result.ok and receipt['error_code'] == 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED'
+        assert not any(drawer.iterdir())
+        intact = sorted(p.read_text() for p in quarantine.glob('*/*')) == sorted(
+            value for name, value in fields.items() if name != 'username')
+        assert intact
+    else:
+        log = drawer / 'log'
+        kept = (drawer / (username + '.state')).is_file()
+        intact = log.is_file() and log.read_text() == 'logged in as ' + username
+        assert (result.ok, kept, intact, quarantine.exists()) == (True, True, True, False)
+        assert receipt['error_code'] == ''
+
+
 def _timeout_after_write(monkeypatch, ready):
     from agent_py_agent.agent.tooling import process_registry
     from agent_py_agent.agent.workflows import script_runner
@@ -101,6 +190,60 @@ def _timeout_after_write(monkeypatch, ready):
 
     monkeypatch.setattr(script_runner, 'time', clock)
     monkeypatch.setattr(process_registry, 'observe_owned_posix_root', poll)
+
+
+@pytest.mark.parametrize('kind', ('main', 'user'))
+def test_existing_cursor_directory(tmp_path, kind):
+    space = pool._space(tmp_path, kind)
+    agent = space.agent
+    drawer = Path(agent.home_paths.owner_home_dir) / 'script_data' / 'sync'
+    quarantine = agent.home_paths.root / 'secrets' / 'drawer_quarantine'
+    _save_script(space, 'sync', r'''
+import json, os, sys
+from pathlib import Path
+
+folder = Path("snapshots")
+assert (folder / "offset").read_text() == "710223"
+if json.load(sys.stdin).get("write"):
+    with open(os.environ["MY_AGENT_CREDENTIAL_FILE"]) as f:
+        values = json.load(f)["values"]
+    Path("pending").rename(folder / (values["secret"] + "-new"))
+    (folder / "state").write_text(values["secret"])
+''')
+    folder = drawer / 'snapshots'
+    folder.mkdir(parents=True)
+    cursor = folder / 'offset'
+    cursor.write_text('710223')
+    (folder / 'state').touch()
+    (drawer / 'pending').mkdir()
+    before = folder.stat()
+    reference, _ = pool.request_credential_card(agent, url=pool.PORTAL, authentication='basic',
+                                                options=pool.CredentialCardOptions())
+    row = pool._row(space, reference)
+    body = {key: row[key] for key in ('reference', 'message_id', 'chat_id')}
+    fields = {'username': 'operator', 'secret': folder.name[:4]}
+    body.update(decision='submit', fields=fields)
+    assert pool.resolve_private_interaction(agent, body, channel='feishu', actor_id=space.actor)['ok']
+    assert folder.stat().st_ctime_ns == before.st_ctime_ns
+
+    params = {'action': 'run', 'script_id': 'sync', 'credentials': [pool.PORTAL]}
+    read = pool._tool(space, 'scripts', params)
+    receipt = json.loads(read.output)
+    assert receipt['started'] and receipt['exit_code'] == 0
+    intact = cursor.is_file() and cursor.read_text() == '710223'
+    assert (read.ok, receipt['error_code'], intact, quarantine.exists()) == (True, '', True, False)
+    assert folder.stat().st_ctime_ns == before.st_ctime_ns
+
+    # 写入子项会改变父目录时间，但父目录本身没有改名。
+    write = pool._tool(space, 'scripts', {**params, 'inputs': {'write': True}})
+    receipt = json.loads(write.output)
+    assert not write.ok and receipt['exit_code'] == 0
+    assert receipt['error_code'] == 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED'
+    assert '[已隐藏]/[已隐藏]' in receipt['error_message'] and '[已隐藏]/state' in receipt['error_message']
+    assert not any(value in write.output for value in credential_echo_variants(fields.values()))
+    assert os.path.samestat(before, folder.stat()) and list(folder.iterdir()) == [cursor]
+    assert cursor.read_text() == '710223'
+    assert sorted(path.is_dir() for path in quarantine.glob('*/*')) == [False, True]
 
 
 @pytest.mark.parametrize('kind', ('main', 'user'))
@@ -200,7 +343,9 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             assert not quarantine.exists()
             return
         if case == 'large':
-            assert result.ok and 'SCRIPT_DRAWER_SCAN_INCOMPLETE' in receipt['stderr_tail']
+            assert not result.ok and receipt['exit_code'] == 0
+            assert receipt['error_code'] == 'SCRIPT_DRAWER_SCAN_INCOMPLETE'
+            assert receipt['error_code'] in receipt['stderr_tail']
             assert '8388608' in receipt['stderr_tail'] and 'history' in receipt['stderr_tail']
             assert not quarantine.exists()
             return

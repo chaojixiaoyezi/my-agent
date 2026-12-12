@@ -1,6 +1,7 @@
 """监控先跑脚本端到端：真实 scripts 工具、真实宿主工具调用与监控池，只把模型轮换成记录器。"""
 import json
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -154,6 +155,47 @@ def test_two_bound_systems_reach_the_unattended_script_and_the_second_round_is_q
     row = next(item for item in rows if item['run_id'] == second.run_id)
     assert row['status'] == 'done' and row.get('delivery_reason') == 'pre_script_quiet'
     assert int(row.get('model_call_count') or 0) == 0
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('leased', (True, False))
+def test_large_drawer_quiet_only_without_lease(tmp_path, kind, leased):
+    space = P._space(tmp_path, kind)
+    if leased:
+        P._submit(space, P.PORTAL, secret=P._secret(kind, 'monitor'))
+    _save_script(space, 'history', '''
+import json, os
+data = b'watermark'
+if 'MY_AGENT_CREDENTIAL_FILE' in os.environ:
+    with open(os.environ['MY_AGENT_CREDENTIAL_FILE']) as f:
+        data = json.load(f)['values']['secret'].encode()
+with open('history.bin', 'wb') as f:
+    f.seek(8 * 1024 * 1024 + 64)
+    f.write(data)
+''')
+    job_id = _create_monitor(space, 'history', targets=[P.PORTAL] if leased else [])
+    done = _round(space, job_id)
+    path = Path(space.agent.home_paths.owner_home_dir) / 'script_data' / 'history' / 'history.bin'
+    with path.open('rb') as f:
+        f.seek(8 * 1024 * 1024 + 64)
+        persisted = f.read() == (space.secrets[0].encode() if leased else b'watermark')
+    assert persisted
+    repo = space.agent.scheduler_repository
+    rows, errors = repo.history(job_id=job_id)
+    assert not errors
+    quiet = any(row['run_id'] == done.run_id and row['status'] == 'done'
+                and row['delivery_reason'] == 'pre_script_quiet' and row['model_call_count'] == 0 for row in rows)
+    if not leased:
+        assert quiet and not done.model
+        return
+    assert not quiet, f'pre_script_quiet={quiet}'
+    assert len(done.model) == 1
+    observation = repo.get_active_run(done.run_id)['pre_script_observation']
+    assert observation['status'] == 'failed' and observation['exit_code'] == 0 and not observation['stdout']
+    assert observation['error_code'] == 'SCRIPT_DRAWER_SCAN_INCOMPLETE'
+    prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert all(text in prompt for text in ('SCRIPT_DRAWER_SCAN_INCOMPLETE', 'history.bin', '8388608', '未读'))
+    assert not any(secret in prompt or secret in str(observation) for secret in space.secrets)
 
 
 @pytest.mark.parametrize('kind', ('user', 'main'))

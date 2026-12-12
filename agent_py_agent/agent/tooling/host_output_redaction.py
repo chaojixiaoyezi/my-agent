@@ -70,11 +70,11 @@ class _CredentialSecretTuple(tuple):
         raise TypeError('credential secret snapshot is non-serializable')
 
 
-def credential_echo_variants(values: Iterable[str]) -> tuple[str, ...]:
+def credential_echo_variants(values: Iterable[str], *, include_whitespace: bool = False) -> tuple[str, ...]:
     """生成携卡字段值的确定性回显变体（原文、JSON转义、URL/表单编码、标准与URL-safe Base64含去padding），按长度降序。"""
     variants: set[str] = set()
     for raw in values:
-        if not isinstance(raw, str) or not raw or not raw.strip():
+        if not isinstance(raw, str) or not raw or (not include_whitespace and not raw.strip()):
             continue
         variants.add(raw)
         ascii_escaped = json.dumps(raw, ensure_ascii=True)[1:-1]
@@ -100,8 +100,8 @@ def credential_echo_variants(values: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(variants, key=len, reverse=True))
 
 
-def _material_raw_values(material: object) -> tuple[str, ...]:
-    """从 CredentialMaterial 提取全部字段原值及 HTTP Basic 组合，供变体扩展与回合注册共用。"""
+def _material_raw_values(material: object, *, include_field: Callable[[str], bool] | None = None) -> tuple[str, ...]:
+    """只对独立原值按字段筛选，HTTP Basic 组合始终使用完整材料。回合脱敏默认保留全部字段。"""
     raw_map = getattr(material, 'values', None)
     if not isinstance(raw_map, Mapping):
         return ()
@@ -111,7 +111,8 @@ def _material_raw_values(material: object) -> tuple[str, ...]:
     for key, val in raw_map.items():
         if not isinstance(val, str) or not val:
             continue
-        collected.append(val)
+        if include_field is None or include_field(key):
+            collected.append(val)
         lowered = str(key or '').strip().lower()
         if lowered in {'username', 'user', 'account', 'login', 'email'}:
             users.append(val)

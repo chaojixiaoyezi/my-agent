@@ -36,6 +36,7 @@ from .task_credential_schema import (
     CredentialValidationError,
     collection_fields,
     credential_auth_config,
+    credential_field_is_secret,
     credential_fields,
     credential_header_name,
     credential_ready_expired,
@@ -541,15 +542,15 @@ def _save_credential_row(admission,path,row,*,blocking=True):
 # 函数用途: 在原表单说明使用范围；账号为普通文本、其它凭据遮蔽且从不预填，内部控件名不与业务字段冲突。
 def credential_card(row):
     browser_hint = '\n已绑定供此浏览器填表及当前获准工具使用。' if row.get('browser_consumer') else ''
-    is_owner = row.get('access_scope') == 'owner'
-    if is_owner:
-        inputs = [{
-            'tag': 'input',
-            'name': field['name'],
-            'required': True,
-            **({'input_type': 'text'} if field['name'] == 'username' else {'input_type': 'password', 'show_icon': True}),
-            'label': {'tag': 'plain_text', 'content': field['label']},
-        } for field in row.get('fields', credential_fields(row['authentication']))]
+    inputs = [{
+        'tag': 'input',
+        'name': field['name'],
+        'required': True,
+        **({'input_type': 'password', 'show_icon': True} if credential_field_is_secret(field['name'])
+           else {'input_type': 'text'}),
+        'label': {'tag': 'plain_text', 'content': field['label']},
+    } for field in row.get('fields', credential_fields(row['authentication']))]
+    if row.get('access_scope') == 'owner':
         submit_text = '更新并保存凭据' if row.get('replaces_ref') else '保存凭据'
         submit = {
             'tag': 'button',
@@ -579,13 +580,6 @@ def credential_card(row):
                 {'tag': 'action', 'actions': [cancel]},
             ],
         }
-    inputs = [{
-        'tag': 'input',
-        'name': field['name'],
-        'required': True,
-        **({'input_type': 'text'} if field['name'] == 'username' else {'input_type': 'password', 'show_icon': True}),
-        'label': {'tag': 'plain_text', 'content': field['label']},
-    } for field in row.get('fields', credential_fields(row['authentication']))]
     if not row.get('target_url', row.get('origin')):
         inputs.insert(0, {'tag': 'input', 'name': 'target_url', 'required': True, 'label': {'tag': 'plain_text', 'content': '目标链接'}})
     inputs.extend({

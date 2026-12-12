@@ -14,6 +14,11 @@ class CredentialValidationError(ValueError):
     """仅供宿主公开固定的校验提示，禁止拼接参数值、路径或底层异常正文。"""
 
 
+def credential_field_is_secret(name: str) -> bool:
+    """卡片的账号控件为普通文本，其余凭据字段（包括自定义字段）均为密码控件。"""
+    return name != 'username'
+
+
 # LLM: 字段标识是准确映射，不用 label/自然语言推断用途；一到八字段均按秘密处理。
 # 函数用途: 标准认证生成默认表单，其它方式必须提供明确字段；所有值只由私人卡回调取得。
 def credential_fields(authentication: str, fields: object = None) -> list[dict[str, str]]:
