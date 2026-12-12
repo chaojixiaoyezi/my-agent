@@ -664,7 +664,7 @@ def _execute(owner_agent, command, *, surface, label, usage_provider, max_im_ste
         max_steps = max_im_steps if surface == 'im' else None
         item = {
             **item,
-            'draft': _draft_facts(home, item['id']),
+            'draft': {'exists': False},
             'step_lines': format_workflow_step_lines(
                 item.get('step_specs') or (), edges=item.get('edges') or (),
                 asset_lookup=lookup, max_lines=max_steps,
@@ -928,20 +928,6 @@ def _row(home, kind, raw, metadata, used_by, monitors, block):
     return row
 
 
-# LLM: 只读草稿叶元信息，不读 blob；坏草稿只显示未知。
-# 函数用途: 详情里展示是否有未发布草稿。
-def _draft_facts(home, workflow_id):
-    from ..assets.revision_history import get_draft
-
-    try:
-        draft = get_draft(home, 'workflow', workflow_id)
-    except (OSError, ValueError):
-        return {'exists': None}
-    if draft is None:
-        return {'exists': False}
-    return {'exists': True, 'updated_at': draft.get('updated_at', ''), 'base_version': draft.get('base_version')}
-
-
 # LLM: ISO 时间按 owner 时区显示到分钟；缺失显示"暂无"。
 # 函数用途: 格式化时间。
 def _time(value, zone):
@@ -1100,11 +1086,6 @@ def render_asset_detail(kind, row, *, surface='local', usage=None, zone=None, ma
             cleaned_error = clean_view_text(str(summary['last_error']))[:200]
             if cleaned_error:
                 lines.append(f'  最近错误：{cleaned_error}')
-    draft = row.get('draft')
-    if isinstance(draft, dict) and draft.get('exists'):
-        base = draft.get('base_version')
-        lines.append(f"草稿：有未发布草稿（更新于 {_time(draft.get('updated_at'), zone)}"
-                     f"{f'，基于 v{base}' if base else ''}）")
     if isinstance(usage, dict):
         window = usage.get('window_days') if type(usage.get('window_days')) is int else 30
         if kind == 'skill':

@@ -321,3 +321,46 @@ def test_script_version_redirect(home):
         result = tool.execute({"action": "run", "script_id": "collect", "inputs": {}, key: 1})
         assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS"
         assert result.effect_outcome == "not_started" and 'scripts(action="view")' in result.next_action
+
+
+def test_retired_workflow_draft_cannot_be_overwritten(home):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.plugin_host.asset_graph_v2_handlers import _save as save_asset
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+
+    root = home / "data/asset_evolution"
+    path = root / "drafts/workflow/flow.json"
+    before = _save(path, {"schema_version": "asset_draft.v1", "kind": "workflow", "asset_id": "flow",
+                          "created_at": "2026-12-11T00:00:00Z", "payload_blob": "a" * 64})
+    request = SimpleNamespace(home=home, owner_id=home.name, payload={"kind": "workflow", "id": "flow",
+                              "definition": {"descriptor": {"name": "历史草稿"}, "steps": []}, "draft": True})
+    with pytest.raises(HostAPIError) as error:
+        save_asset(request)
+    assert error.value.outcome == "not_started" and "固定脚本" in error.value.message
+    assert path.read_bytes() == before and not (root / "blobs").exists()
+
+
+def test_draft_candidates_stay_dormant(home):
+    import time
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.assets import asset_candidates as candidates
+
+    home.mkdir(parents=True, exist_ok=True)
+    paths = SimpleNamespace(owner_home_dir=home, owner_id=home.name)
+    with candidates._writer(home) as conn:
+        for kind in ("workflow", "script"):
+            conn.execute("INSERT INTO asset_candidates VALUES(?,?,?,?,'pending',1,1,?)",
+                         (kind, kind, "job_old", kind, json.dumps({"evidence": {"sequence": []}})))
+    old = candidates._row(home, "workflow")
+    assert [item["kind"] for item in candidates.list_candidates(home)["items"]] == ["script"]
+    for operation in (candidates.approve_candidate, candidates.reject_candidate):
+        with pytest.raises(candidates.AssetCandidateError, match="固定脚本"):
+            operation(paths, "workflow", actor="agent")
+    with candidates._writer(home) as conn:
+        conn.execute("UPDATE asset_candidates SET status='rejected' WHERE kind='script'")
+    counts = {"promoted": 0, "blocked": 0}
+    candidates._auto_promote(paths, counts, now=time.time(), deadline=time.monotonic() + 5, limit=16, workspace_root=None)
+    assert counts == {"promoted": 0, "blocked": 0} and candidates._row(home, "workflow") == old
+    assert not (home / "data/asset_evolution").exists()

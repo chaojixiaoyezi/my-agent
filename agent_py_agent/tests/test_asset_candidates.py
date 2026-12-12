@@ -21,7 +21,6 @@ from agent_py_agent.agent.assets import asset_usage, usage_store
 from agent_py_agent.agent.assets.asset_description import description_view
 from agent_py_agent.agent.assets.description_scope import description_scope, read_description_blocks
 from agent_py_agent.agent.assets.descriptor import asset_descriptor_from_definition
-from agent_py_agent.agent.assets.revision_history import blob_get, get_draft
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.conversation.store import ConversationStore
@@ -206,9 +205,9 @@ def _items(home, **filters):
 
 
 # 检测 + 自动登记（1x/2x，两类 owner）：门槛、窗口、monitor/tools/tmp 下脚本、文档读取、序列；资产内容原样、R2 描述、
-# 不注入 skill、工作流草稿；监控 uses + 描述追加 + 历史；提示词不变；S4 描述请求；重复运行幂等；多监控复用同内容资产。
+# 不注入 skill；监控 uses + 描述追加 + 历史；提示词不变；S4 描述请求；重复运行幂等；多监控复用同内容资产。
 @pytest.mark.parametrize(("owner_kind", "monitors"), [("local", 1), ("feishu", 1), ("feishu", 2)])
-def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path, backfill, owner_kind, monitors):
+def test_job50_detection_auto_registers_script_and_skill(tmp_path, backfill, owner_kind, monitors):
     built = _build(tmp_path, owner_kind, monitors=monitors, register=True)
     home, owner = built["home"], Path(built["home"].owner_home_dir)
     stats = {row["path"]: row for row in asset_usage.fingerprint_rounds(owner, built["jobs"][0], window_days=3, now=NOW)}
@@ -219,17 +218,14 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
 
     result = ac.refresh_owner_asset_candidates(None, home, now=NOW)
     assert result["executed"] is True and result["partial"] is False, result
-    assert result["new"] == 6 * monitors and result["promoted"] == 6 * monitors, result
+    assert result["new"] == 5 * monitors and result["promoted"] == 5 * monitors, result
     items = _items(home)
-    assert Counter(item["status"] for item in items) == {"auto_promoted": 6 * monitors}
+    assert Counter(item["status"] for item in items) == {"auto_promoted": 5 * monitors}
     per_kind = Counter(item["kind"] for item in items)
-    assert per_kind == {"script": 4 * monitors, "skill": monitors, "workflow": monitors}
+    assert per_kind == {"script": 4 * monitors, "skill": monitors}
     script_paths = {item["evidence"]["path"] for item in items if item["kind"] == "script"}
     assert script_paths == set(SEQUENCE)  # 不含已登记、低于门槛、窗口外、heredoc 与模板
     assert {item["evidence"]["path"] for item in items if item["kind"] == "skill"} == {"monitor/ROUND_PROCEDURE.md"}
-    flow = next(item for item in items if item["kind"] == "workflow")
-    assert [step["path"] for step in flow["evidence"]["sequence"]] == SEQUENCE
-    assert flow["evidence"]["rounds"] >= 3 and flow["rewire"] == {"status": "not_started"}
 
     scripts = ScriptStore(owner)
     expected_ids = {"monitor/run_round.sh": "run_round", "monitor/judge.py": "judge", "tools/rz_search.py": "rz_search",
@@ -247,11 +243,6 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
     assert meta["enabled"] is False and description_view(meta["asset_description"])["text"]
     assert FILES["monitor/ROUND_PROCEDURE.md"] in (owner / "skills" / "round_procedure" / "SKILL.md").read_text()
     assert [path.name for path in (owner / "skills").iterdir() if path.name.startswith("round")] == ["round_procedure"]
-
-    draft = get_draft(owner, "workflow", flow["promoted_asset"]["id"])
-    payload = json.loads(blob_get(owner, draft["payload_blob"]))
-    assert [step["script_id"] for step in payload["steps"]] == ["run_round", "judge", "rz_search", "sum_bundle"]
-    assert all(step["mode"] == "deterministic_script" for step in payload["steps"])
 
     expected_uses = [{"kind": "script", "id": value} for value in ("run_round", "judge", "rz_search", "sum_bundle")]
     for job_id in built["jobs"]:
@@ -271,20 +262,20 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
     assert ac.refresh_owner_asset_candidates(None, home, now=NOW + 60) == {"executed": False, "reason": "not_due"}
     again = ac.run_owner_asset_candidates(home, now=NOW + 60)
     assert again["new"] == 0 and again["promoted"] == 0 and again["declared"] == 0
-    assert len(_items(home)) == 6 * monitors
+    assert len(_items(home)) == 5 * monitors
     assert [path.name for path in (owner / "skills").iterdir() if path.name.startswith("round")] == ["round_procedure"]
 
 
-# 规模（10x，local/main）：60 个候选与设计一致；首拍按每拍登记上限分几拍追平；稳态拍无新增；候选表增长有界。
+# 规模（10x，local/main）：50 个候选与设计一致；首拍按每拍登记上限分几拍追平；稳态拍无新增；候选表增长有界。
 # Gateway 形状（E2E 实测）：会话不记 cwd，轮次在 owner 根下的任务目录 tasks/fixture 里按相对路径跑脚本；S3 每次调用记下
-#   working_dir，S5 自动固化据此找到源文件（此前退避 SOURCE_UNAVAILABLE、工作流草稿永远等不到）；两类 owner 同口径。
+#   working_dir，S5 自动固化据此找到源文件（此前退避 SOURCE_UNAVAILABLE）；两类 owner 同口径。
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
 def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tmp_path, backfill, owner_kind):
     built = _build(tmp_path, owner_kind, register=True, gateway_shape=True)
     home, owner, workspace = built["home"], Path(built["home"].owner_home_dir), built["workspace"]
     result = ac.refresh_owner_asset_candidates(None, home, now=NOW)
-    assert result["promoted"] == 6 and result["blocked"] == 0, result
-    assert Counter(item["status"] for item in _items(home)) == {"auto_promoted": 6}
+    assert result["promoted"] == 5 and result["blocked"] == 0, result
+    assert Counter(item["status"] for item in _items(home)) == {"auto_promoted": 5}
     scripts = ScriptStore(owner)
     for rel, script_id in {"monitor/run_round.sh": "run_round", "monitor/judge.py": "judge",
                            "tools/rz_search.py": "rz_search", "tmp/sum_bundle.py": "sum_bundle"}.items():
@@ -292,10 +283,6 @@ def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tm
     assert FILES["monitor/ROUND_PROCEDURE.md"] in (owner / "skills" / "round_procedure" / "SKILL.md").read_text()
     with closing(sqlite3.connect(usage_store.usage_db_path(owner))) as conn:
         assert {row[0] for row in conn.execute("SELECT DISTINCT cwd FROM usage_invocations")} == {str(workspace)}
-
-
-# agent 能看到有哪些工作流：真实检测链生成的工作流草稿出现在 workflows list 的 drafts 里并标出来源监控；不给 ID 的影子
-#   入口（monitor_workflow_candidate）能把它原样发布成版本 1（S5 草稿可直接发布），再次解析不重复发布；两类 owner 同口径。
 
 
 # 越界读防护：监控每轮按绝对路径调用 owner 根外的脚本，S3 照记内容 sha；scoped owner 的自动固化绝不读入（候选退避
@@ -353,12 +340,12 @@ def test_job50_10x_detection_catches_up_in_bounded_passes(tmp_path, backfill):
     while passes[-1]["partial"] and len(passes) < 10:
         passes.append(ac.run_owner_asset_candidates(home, now=NOW + len(passes)))
     assert not passes[-1]["partial"] and len(passes) <= 6, passes
-    assert sum(item["new"] for item in passes) == 60 and sum(item["promoted"] for item in passes) == 60
+    assert sum(item["new"] for item in passes) == 50 and sum(item["promoted"] for item in passes) == 50
     assert all(item["promoted"] <= 16 for item in passes)
     steady = ac.run_owner_asset_candidates(home, now=NOW + 900)
     assert (steady["new"], steady["promoted"], steady["monitors"], steady["partial"]) == (0, 0, 10, False)
     assert Counter((item["kind"], item["status"]) for item in _items(home)) == {
-        ("script", "auto_promoted"): 40, ("skill", "auto_promoted"): 10, ("workflow", "auto_promoted"): 10}
+        ("script", "auto_promoted"): 40, ("skill", "auto_promoted"): 10}
     with closing(sqlite3.connect(usage_store.usage_db_path(home.owner_home_dir))) as conn:
         assert conn.execute("SELECT sum(length(payload)) FROM asset_candidates").fetchone()[0] < 256 * 1024
     owner = Path(home.owner_home_dir)
@@ -367,13 +354,13 @@ def test_job50_10x_detection_catches_up_in_bounded_passes(tmp_path, backfill):
     assert len(backfill) == 50
 
 
-# 拒绝持久化且永不再提议（同监控与另一个监控）；拒绝的脚本让依赖它的工作流草稿被挡；已固化的候选不能再拒绝。
+# 拒绝持久化且永不再提议（同监控与另一个监控）；已固化的候选不能再拒绝。
 def test_rejected_fingerprint_is_persisted_and_never_proposed_again(tmp_path, backfill):
     built = _build(tmp_path, "feishu", per_day=6)
     home = built["home"]
     detected = ac.run_owner_asset_candidates(home, now=NOW, max_promotions=0)
-    # 未预先登记 registered.py：5 个脚本（含 registered）+ 1 个 skill + 1 个工作流（取轮次最多的序列）。
-    assert detected["new"] == 7 and detected["promoted"] == 0
+    # 未预先登记 registered.py：5 个脚本（含 registered）+ 1 个 skill。
+    assert detected["new"] == 6 and detected["promoted"] == 0
     pending = {item["evidence"]["path"]: item for item in _items(home, status="pending")}
     target = pending["tmp/sum_bundle.py"]
     rejected = ac.reject_candidate(home.owner_home_dir, target["candidate_id"], reason="一次性脚本，不要固化 api_key=sk-live-1234567890abcdef1234",
@@ -409,9 +396,7 @@ def test_rejected_fingerprint_is_persisted_and_never_proposed_again(tmp_path, ba
     sums = [item for item in items if item["evidence"].get("path") == "tmp/sum_bundle.py"]
     assert [(item["status"], item["source_monitor"]["id"]) for item in sums] == [("rejected", built["jobs"][0])]
     assert ScriptStore(Path(home.owner_home_dir)).get_script("sum_bundle") is None
-    flow = next(item for item in items if item["kind"] == "workflow")
-    assert flow["status"] == "pending" and flow["blocked"]["code"] == "SCRIPTS_NOT_PROMOTED"
-    assert flow["blocked"]["retry_after"] > NOW + 1 and result["blocked"] == 1
+    assert result["blocked"] == 0 and all(item["kind"] != "workflow" for item in items)
     promoted = next(item for item in items if item["status"] == "auto_promoted" and item["kind"] == "script")
     with pytest.raises(ac.AssetCandidateError) as caught:
         ac.reject_candidate(home.owner_home_dir, promoted["candidate_id"], actor="agent")
