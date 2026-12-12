@@ -140,3 +140,11 @@ def test_monitor_pool_full_closes_the_round_as_skipped_without_model(tmp_path, m
     repository, claim, calls = _round(tmp_path, monkeypatch, {"status": "skipped", "error_code": "SCHEDULER_MONITOR_POOL_FULL"})
     assert calls["model"] == []
     assert calls["finished"][-1]["status"] == "skipped"
+
+
+def test_prestart_refusal_explains_owner_action_without_repair(tmp_path, monkeypatch):
+    _, _, calls = _round(tmp_path, monkeypatch, pre_script.observation_from_result(
+        False, {"started": False, "error_code": "CREDENTIAL_NOT_AUTHORIZED", "error_message": "原卡已撤销"}))
+    prompt = _prompt(calls)
+    assert "脚本未运行" in prompt and "CREDENTIAL_NOT_AUTHORIZED" in prompt and "原卡已撤销" in prompt
+    assert "重新绑定" in prompt and "scripts save" not in prompt and "脚本出错了" not in prompt

@@ -859,6 +859,7 @@ def _prestart_error(
 def _format_credential_prestart_error(
     exc: BaseException,
     *,
+    monitor: bool = False,
     failed_target: str = "",
     cred_ref: str = "",
 ) -> tuple[ScriptRunResult, dict[str, object]]:
@@ -889,7 +890,20 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if reason == "missing":
+    if monitor and classified["error_code"] == "CREDENTIAL_TASK_NOT_ACTIVE":
+        code = classified["error_code"]
+        msg = classified["next_action"] = (str(exc) if classified["detail_stage"] == "monitor_authority"
+                                           else "本轮执行已失效或已停止，脚本未启动，无需操作。")
+        classified["detail_stage"] = "monitor_authority"
+    elif classified["detail_stage"] in ("monitor_adoption", "monitor_authority") and isinstance(exc, CredentialInputError):
+        code = exc.code
+        target_label = str(space.get("target") or "")
+        msg = classified["next_action"] = str(exc)
+    elif classified["detail_stage"] == "monitor_binding":
+        code = classified["error_code"]
+        classified["next_action"] = "请由本人核对卡片，再用 schedule update 重新绑定 credential_targets。"
+        msg = f"凭据目标 {target_label}：{classified['message']} {classified['next_action']}"
+    elif reason == "missing":
         code = "CREDENTIAL_NOT_FOUND"
         label = target_label or "<未指定目标>"
         msg = (
@@ -1232,6 +1246,7 @@ def execute_fixed_script(
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         return _format_credential_prestart_error(
             exc,
+            monitor=getattr(credential_use, "pre_script_authority", None) is not None,
             failed_target=current_target,
             cred_ref=str(explicit_credential_ref or ""),
         )
@@ -1400,6 +1415,7 @@ def execute_fixed_script(
                 ref = lease.credential_ref
             return _format_credential_prestart_error(
                 exc,
+                monitor=getattr(credential_use, "pre_script_authority", None) is not None,
                 failed_target=failed_target,
                 cred_ref=str(ref or ""),
             )
@@ -1595,6 +1611,7 @@ class ScriptsTool(BaseTool):
         self.runner_options_provider = runner_options_provider
         self.run_params_provider = run_params_provider
         self.scheduled_script = None
+        self.pre_script_authority = None
 
     def _change_approval(self, params, action):
         if not callable(self.run_params_provider):
@@ -1825,6 +1842,8 @@ class ScriptsTool(BaseTool):
                     self.owner_home, workspace_root=self._workspace_root(), **self.runner_options_provider()
                 )
             cred_use = getattr(context, "credential_use", None) if context is not None else None
+            if self.pre_script_authority is not None and cred_use is not None:
+                cred_use.pre_script_authority = self.pre_script_authority
             auth_check = getattr(context, "execution_authority_check", None) if context is not None else None
             run_params = self.run_params_provider() if callable(self.run_params_provider) else None
             run_id = str(getattr(run_params, "run_id", "") or "")

@@ -1685,6 +1685,9 @@ def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack 
     建立失败必须 fail-closed，绝不回退到共享 main agent 串户。
     """
     owner = _resolve_request_owner_identity(agent, request_payload)
+    if isinstance(lease_stack, _ClaimOwnerLeases) and lease_stack.previous is not None:
+        if lease_stack.previous.owner != owner or MANAGED_BUSINESS_INGRESS_KEY in request_payload:
+            raise OwnerScopeUnavailableError("等待构造期间请求归属已变化，请核对原请求身份。")
     if MANAGED_BUSINESS_INGRESS_KEY in request_payload:
         if managed_paths is None or lease_stack is None:
             raise OwnerScopeUnavailableError("受管请求需要同一原受理路径和 owner 租用。")
@@ -1779,6 +1782,14 @@ def _is_transient_owner_resolution_error(exc: BaseException) -> bool:
     return False
 
 
+class _ClaimOwnerLeases(ExitStack):
+    """仅可停泊的请求使用，重入仍走原身份解析及原子租用。"""
+
+    def __init__(self, previous):
+        super().__init__()
+        self.previous = previous
+
+
 # LLM: Persisted owner identity remains authoritative; transient pool/SQLite/index errors keep their transient type so workers can requeue.
 # 函数用途: 取得唯一owner实例，可将原子租用交给调用方栈；瞬时容量/锁冲突不误判成永久身份错误。
 def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None = None):
@@ -1788,9 +1799,16 @@ def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None
         return agent
     _record_active_owner(agent, owner)  # 登记进共享活跃表,让后台主代理循环能逐 owner tick 叫回
     try:
+        if isinstance(lease_stack, _ClaimOwnerLeases):
+            if lease_stack.previous is not None:
+                lease_stack.previous.future.result()  # 只传播构造错误，旧代可能已经退役。
+                lease_stack.previous = None
+            return lease_stack.enter_context(_owner_pool(agent).acquire_pinned(owner, foreground=True))
         if lease_stack is not None:
             return lease_stack.enter_context(_owner_pool(agent).acquire_pinned(owner))
         return _owner_pool(agent).get(owner)
+    except owner_scoped_pool.OwnerBuildPending:
+        raise
     except Exception as exc:
         if _is_transient_owner_resolution_error(exc):
             raise
@@ -2083,6 +2101,19 @@ def _process_claimed_gateway_request_path_steps(
     claim: GatewayClaim | None = None,
     park=True,
 ):
+    previous = None
+    while True:
+        leases = _ClaimOwnerLeases(previous) if park else ExitStack()
+        # 恢复时只让租用栈持有构造 Future，以便查错后立即释放旧代。
+        previous = None
+        previous = yield from _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park, leases)
+        if not isinstance(previous, owner_scoped_pool.OwnerBuildPending):
+            return previous
+        # 未进业务、未取得 pin。释放工位，醒来重新读取原领取、取消和身份。
+        yield ParkedFutureGroup([previous.future])
+
+
+def _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park, leases):
     if (claim is None or processing_path != claim.path
             or processing_path != paths.processing / f"{claim.request_id}.json"
             or not claim.execution_attempt_id or claim.lease_epoch <= 0):
@@ -2144,10 +2175,12 @@ def _process_claimed_gateway_request_path_steps(
             )
         return True
 
-    with ExitStack() as leases:
+    with leases:
         try:
             request_agent = _resolve_request_agent(agent, request_payload, leases, **(
                 {"managed_paths": paths} if MANAGED_BUSINESS_INGRESS_KEY in request_payload else {}))
+        except owner_scoped_pool.OwnerBuildPending as pending:
+            return pending.with_traceback(None)
         except OwnerScopeUnavailableError as exc:
             return _fail_owner_scope_unavailable(
                 paths,

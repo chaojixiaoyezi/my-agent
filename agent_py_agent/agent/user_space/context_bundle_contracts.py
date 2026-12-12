@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.value_parsing import text_value as _text
-from ..contracts.tool_manifest_contract import tool_manifest_payload
-from .context_bundle_tool_manifest import build_tool_manifest_summary
+from .context_bundle_tool_manifest import build_snapshot_manifest_summary
 
 # 主上下文捆的最大提示段 1600 字符：够放身份/范围/契约摘要，又不至于挤占实际对话预算。
 MAIN_CONTEXT_BUNDLE_PROMPT_MAX_CHARS = 1600
@@ -99,14 +98,13 @@ def _tool_manifest(request: Any, home_paths: Any | None) -> dict[str, Any]:
             allowed_tools=None,
             owner_type=_owner_type(request),
         )
-    payload = tool_manifest_payload(snapshot)
-    payload["tool_load_errors"] = [
+    errors = [
         dict(item)
         for item in _sequence(getattr(request, "tool_runtime_errors", ()))
         if isinstance(item, dict)
     ]
-    return build_tool_manifest_summary(
-        payload, home_paths, save=bool(getattr(request, "save", True))
+    return build_snapshot_manifest_summary(
+        snapshot, home_paths, errors, save=bool(getattr(request, "save", True))
     )
 
 

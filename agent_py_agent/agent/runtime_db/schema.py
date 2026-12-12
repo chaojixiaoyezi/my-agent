@@ -686,7 +686,11 @@ _read_runtime_schema_generation = read_runtime_schema_generation
 
 def ensure_tool_result_blob_schema_generation(conn: sqlite3.Connection) -> bool:
     """在当前写事务内原子发布 tool_result_blob.v1 代际围栏，返回本次是否首次升代。"""
-    metadata_present, generation, raw_value = _read_runtime_schema_generation(conn)
+    return _publish_blob_generation(conn, _read_runtime_schema_generation(conn))
+
+
+def _publish_blob_generation(conn, header):
+    metadata_present, generation, raw_value = header
     if not metadata_present:
         raise ValueError('STORE_SCHEMA_INVALID')
     if generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
@@ -723,12 +727,16 @@ _has_live_tool_result_blobs = has_live_tool_result_blobs
 
 def adopt_tool_result_blob_generation_in_tx(conn: sqlite3.Connection) -> bool:
     """在当前写事务内为已有未打标外置引用的库原子写入代际 2 与 prior/owner 元数据。"""
-    metadata_present, generation, _ = _read_runtime_schema_generation(conn)
+    return _adopt_verified_blob_generation(conn, _read_runtime_schema_generation(conn))
+
+
+def _adopt_verified_blob_generation(conn, header):
+    metadata_present, generation, _ = header
     if not metadata_present or generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
         return False
     if not _has_live_tool_result_blobs(conn):
         return False
-    return ensure_tool_result_blob_schema_generation(conn)
+    return _publish_blob_generation(conn, header)
 
 
 _adopt_tool_result_blob_generation_in_tx = adopt_tool_result_blob_generation_in_tx
@@ -736,8 +744,23 @@ _adopt_tool_result_blob_generation_in_tx = adopt_tool_result_blob_generation_in_
 
 # LLM: metadata是原runtime.db唯一header；只查询，不建表，不将忙或坏库当代际0。先发R1到所有写者后才允许提升代际。
 # 函数用途: 每次借用可写连接前拒绝较新存储，旧库缺header按0处理。
-def require_runtime_schema_generation(conn: sqlite3.Connection, *, metadata_present: bool | None = None) -> None:
-    _read_runtime_schema_generation(conn, metadata_present=metadata_present)
+def require_runtime_schema_generation(
+    conn: sqlite3.Connection, *, metadata_present: bool | None = None,
+) -> tuple[bool, int, str | None]:
+    return _read_runtime_schema_generation(conn, metadata_present=metadata_present)
+
+
+def _verify_runtime_borrow(conn, identity, *, metadata_present=None):
+    # data_version 只能在同一物理连接内比较。先取版本再读 header，避免把旧结论盖到并发提交的新版本。
+    physical = getattr(conn, "_target", conn)
+    if identity is None or not isinstance(physical, TrackedSQLiteConnection) or conn.in_transaction:
+        require_runtime_schema_generation(conn, metadata_present=metadata_present)
+        return
+    stamp = identity, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]
+    if getattr(physical, "_verified_runtime_schema", None) == stamp:
+        return
+    present, _, _ = require_runtime_schema_generation(conn, metadata_present=metadata_present)
+    physical._verified_runtime_schema = stamp if present else None
 
 
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
@@ -777,8 +800,12 @@ class RuntimeWriteFence:
                 if self._write_key is not None:
                     health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, self._write_key)
             try:
-                require_runtime_schema_generation(self._connection)
-                _adopt_tool_result_blob_generation_in_tx(self._connection)
+                # 首写总在写锁内重读。DDL 不一定增加 total_changes，回滚也不沿用写前凭据。
+                physical = getattr(self._connection, "_target", self._connection)
+                if isinstance(physical, TrackedSQLiteConnection):
+                    physical._verified_runtime_schema = None
+                header = require_runtime_schema_generation(self._connection)
+                _adopt_verified_blob_generation(self._connection, header)
             except BaseException:
                 self._connection.rollback()
                 raise
@@ -1127,7 +1154,8 @@ class RuntimeSchemaMixin:
                     present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
                     if not present and self._install_runtime_schema(conn):
                         logger.warning("SQLITE_SCHEMA_REINSTALLED store=runtime_db path=%s", self.db_path)
-                    require_runtime_schema_generation(conn, metadata_present=True)
+                    identity = runtime_db_identity(self.db_path) if isinstance(conn, TrackedSQLiteConnection) else None
+                    _verify_runtime_borrow(conn, identity, metadata_present=True)
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
             if not read_only and not existing_only:
                 try:
@@ -1195,14 +1223,14 @@ class RuntimeSchemaMixin:
                         if deadline is not None:
                             conn.set_progress_handler(None, 0)
                 return
-            with self._runtime_connection_scope() as conn:
+            with self._runtime_connection_scope(identity) as conn:
                 yield conn
         except BaseException as error:
             self._observe_runtime_db_error(error, identity)
             raise
 
     @contextmanager
-    def _runtime_connection_scope(self) -> Iterator[sqlite3.Connection]:
+    def _runtime_connection_scope(self, identity=None) -> Iterator[sqlite3.Connection]:
         # 只读借用由 _runtime_connection 直接打开，不经过可触发恢复写入的通用作用域。
         if getattr(self, "existing_only", False):
             conn = self._runtime_connect()
@@ -1215,7 +1243,7 @@ class RuntimeSchemaMixin:
             finally:
                 _close_runtime_after_error(conn, original)
             return
-        # 本次借用若刚新开物理连接，_runtime_connect 已在同一连接核过代际；复用缓存连接时仍逐借用重核。
+        # 本次借用若刚新开物理连接，_runtime_connect 已在同一连接核过代际；复用时核对物理连接上的已验证版本。
         fresh = []
 
         def connect():
@@ -1226,5 +1254,5 @@ class RuntimeSchemaMixin:
         # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
         with scoped_guarded_connection(self.db_path, False, connect, shared=_RUNTIME_PARKING_OPENER.get()) as conn:
             if not fresh:
-                require_runtime_schema_generation(conn)
+                _verify_runtime_borrow(conn, identity)
             yield RuntimeWriteFence(conn, self.db_path)

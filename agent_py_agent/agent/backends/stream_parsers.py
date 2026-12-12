@@ -21,6 +21,7 @@ from .errors import (
     ProviderTransientError,
     ProviderUsageLimitError,
 )
+from .think_prefix import ThinkPrefixSplitter
 
 
 # LLM: 流事件同时承载用户可见文本、规范化工具调用和仅供下一轮回放的厂商原生 assistant 块；三类消费者必须彼此隔离。
@@ -132,6 +133,8 @@ _SSE_CONTEXT_WINDOW_MARKERS = (
 def _stream_error_details(event: dict[str, Any]) -> tuple[dict[str, str], bool]:
     raw = event.get("error")
     top = {key: event[key] for key in ("code", "message", "param") if key in event}
+    if event.get("object") == "error" and "type" in event:
+        top["type"] = event["type"]
     truncated = False
     if isinstance(raw, str):
         raw = {**top, "message": raw}
@@ -181,13 +184,17 @@ def _stream_error(event: dict[str, Any]) -> Exception:
 
 def _is_stream_error(obj: dict[str, Any]) -> bool:
     error = obj.get("error")
-    return obj.get("type") == "error" or isinstance(error, dict) or (isinstance(error, str) and bool(error))
+    return (
+        obj.get("object") == "error" or obj.get("type") == "error"
+        or isinstance(error, dict) or (isinstance(error, str) and bool(error))
+    )
 
 
 # LLM: SSE delta 是增量；工具参数过程只投影计数，完整工具仍在流结束解析，不能据进度提前执行。
 # 函数用途: 分离正文、思考和工具准备进度，保持空 thinking 字段及多工具独立序号。
 def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
     tool_acc = _OpenAIToolCallAccumulator()
+    content_splitter = ThinkPrefixSplitter()
     reasoning_parts: list[str] = []
     reasoning_present = False
     saw_done = False
@@ -205,7 +212,6 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
         raw_delta = choice.get("delta")
         delta = raw_delta if isinstance(raw_delta, dict) else {}
-        content = delta.get("content")
         field_present, reasoning = openai_reasoning_field(delta)
         reasoning_present = reasoning_present or field_present
         finish_reason = str(choice.get("finish_reason") or "") or finish_reason
@@ -213,10 +219,24 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         if isinstance(reasoning, str) and reasoning:
             reasoning_parts.append(reasoning)
             yield StreamEvent(thinking_content=reasoning)
+        content = delta.get("content")
+        if content:
+            thinking, content = content_splitter.split(str(content))
+            if thinking:
+                reasoning_present = True
+                reasoning_parts.append(thinking)
+                yield StreamEvent(thinking_content=thinking)
         for progress in tool_acc.consume(delta.get("tool_calls")):
             yield StreamEvent(tool_input_progress=progress)
         if content or usage:
             yield StreamEvent(content=str(content or ""), usage=usage or None)
+    thinking, content = content_splitter.finish_split()
+    if thinking:
+        reasoning_present = True
+        reasoning_parts.append(thinking)
+        yield StreamEvent(thinking_content=thinking)
+    if content:
+        yield StreamEvent(content=content)
     for progress in tool_acc.completed_progress():
         yield StreamEvent(tool_input_progress=progress)
     blocks, parse_failed = tool_acc.finish()
@@ -235,13 +255,53 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
     )
 
 
-# LLM: OpenAI tool index 是流内身份，原始 JSON 只在累积器内保存；观察器不能取得半截参数。
-# 类用途: 分别拼接并行工具参数，并对外提供不含业务内容的字符进度。
 class _OpenAIToolCallAccumulator:
     # LLM: 每个响应独立实例，禁止跨模型调用复用工具缓冲或序号。
     # 函数用途: 初始化单次响应的工具参数缓冲。
     def __init__(self) -> None:
         self._calls: dict[int, dict[str, str]] = {}
+        self._indexed_slots: dict[int, int] = {}
+        self._unindexed_slots: set[int] = set()
+        self._id_slots: dict[str, int] = {}
+        self._next_slot = 0
+
+    def _free_slot(self) -> int:
+        while self._next_slot in self._calls:
+            self._next_slot += 1
+        return self._next_slot
+
+    def _slot(self, index: int | None, call_id: str) -> int:
+        known_id = self._id_slots.get(call_id)
+        if index is not None:
+            if index in self._indexed_slots:
+                return self._indexed_slots[index]
+            if known_id is not None and known_id in self._unindexed_slots:
+                slot = known_id
+                self._unindexed_slots.remove(slot)
+            else:
+                slot = index if index not in self._calls else self._free_slot()
+            self._indexed_slots[index] = slot
+            return slot
+        if known_id is not None:
+            return known_id
+        if len(self._calls) == 1:
+            slot = next(iter(self._calls))
+            if not call_id or not self._calls[slot]["id"]:
+                return slot
+        if not call_id and self._calls:
+            raise ProviderResponseError(
+                "模型供应商的并行工具参数片段缺少工具序号和调用 ID，无法确定归属。"
+                "本轮未执行工具，可以重试。",
+                error_code="MODEL_TOOL_ARGUMENTS_INVALID",
+                details={"stage": "openai_tool_delta_identity"},
+            )
+        slot = self._free_slot()
+        self._unindexed_slots.add(slot)
+        return slot
+
+    def _ordered_slots(self) -> list[int]:
+        indexed = [self._indexed_slots[index] for index in sorted(self._indexed_slots)]
+        return indexed + sorted(self._unindexed_slots)
 
     # LLM: 这里只接受供应商结构化 index/name/arguments；返回计数不代表 JSON 合法或调用已执行。
     # 函数用途: 收集本帧各工具的增量，并返回开始或进行中的脱敏快照。
@@ -252,23 +312,33 @@ class _OpenAIToolCallAccumulator:
         for raw in raw_calls:
             if not isinstance(raw, dict):
                 continue
+            raw_index = raw.get("index")
             try:
-                index = int(raw.get("index", 0) or 0)
+                index = int(raw_index or 0) if raw_index is not None else None
             except (TypeError, ValueError):
                 continue
-            new = index not in self._calls
-            call = self._calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
-            call["id"] += str(raw.get("id") or "")
+            call_id = str(raw.get("id") or "")
+            slot = self._slot(index, call_id)
+            new = slot not in self._calls
+            call = self._calls.setdefault(slot, {"id": "", "name": "", "arguments": ""})
+            if call_id and call_id != call["id"]:
+                old_id = call["id"]
+                if self._id_slots.get(old_id) == slot:
+                    del self._id_slots[old_id]
+                call["id"] += call_id
+                self._id_slots[call["id"]] = slot
             function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
-            call["name"] += str(function.get("name") or "")
+            name = str(function.get("name") or "")
+            if name != call["name"]:
+                call["name"] += name
             call["arguments"] += str(function.get("arguments") or "")
-            progress.append(self._progress(index, call, "started" if new else "streaming"))
+            progress.append(self._progress(slot, call, "started" if new else "streaming"))
         return progress
 
     # LLM: ready 仅关闭临时展示；finish 仍独立检查完整 JSON，截断不能通过此事件获得执行许可。
     # 函数用途: 在流收尾时关闭每个已开始工具的准备进度。
     def completed_progress(self) -> list[dict[str, Any]]:
-        return [self._progress(index, call, "ready") for index, call in sorted(self._calls.items())]
+        return [self._progress(slot, self._calls[slot], "ready") for slot in self._ordered_slots()]
 
     # LLM: 白名单与 Anthropic 共用，不暴露 call id、路径、JSON 或正文，也不建立新工具账。
     # 函数用途: 生成可供界面节流器使用的工具名、序号及累计字符数。
@@ -281,9 +351,9 @@ class _OpenAIToolCallAccumulator:
     # 函数用途: 按流内 index 顺序返回已见工具名，供未完成响应识别被丢弃的工具。
     def tool_names(self) -> tuple[str, ...]:
         return tuple(
-            str(self._calls[index]["name"] or "").strip()
-            for index in sorted(self._calls)
-            if str(self._calls[index]["name"] or "").strip()
+            self._calls[slot]["name"].strip()
+            for slot in self._ordered_slots()
+            if self._calls[slot]["name"].strip()
         )
 
     # LLM: 参数必须是完整 JSON 对象；坏块不能猜成空对象，整轮失败由响应边界统一处理。
@@ -291,8 +361,8 @@ class _OpenAIToolCallAccumulator:
     def finish(self) -> tuple[list[dict[str, Any]], bool]:
         blocks: list[dict[str, Any]] = []
         parse_failed = False
-        for index in sorted(self._calls):
-            call = self._calls[index]
+        for slot in self._ordered_slots():
+            call = self._calls[slot]
             try:
                 parsed = json.loads(call["arguments"])
             except (json.JSONDecodeError, TypeError):

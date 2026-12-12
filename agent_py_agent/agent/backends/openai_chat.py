@@ -22,11 +22,9 @@ from .errors import (
 from .http import HttpBackend, bounded_output_tokens, provider_stream_scope, request_stream_lines
 from .provider_headers import endpoint_parts
 from .reasoning_control import (
-    EmptyThinkPrefixStripper,
     ReasoningPayloadLimits,
     chat_template_thinking_fields,
     reasoning_payload_fields,
-    strip_empty_think_prefix,
 )
 from .reply_diagnostics import provider_completion_facts
 from .request_budget import RequestTokenBudget
@@ -38,6 +36,7 @@ from .response_completion import (
 )
 from .stream_parsers import StreamCompletion, openai_reasoning_field
 from .structured_output_mode import json_object_prompt
+from .think_prefix import ThinkPrefixSplitter
 from .tool_protocol_adapter import tools_for_choice
 from .usage_metadata import (
     collect_openai_stream_with_completion,
@@ -371,27 +370,13 @@ class OpenAICompatibleBackend(HttpBackend):
         stream = request_stream_lines(lines, (
             "/chat/completions", openai_stream_payload(payload), headers,
             observers.first_event_timeout_seconds, observers.total_deadline_seconds))
-        stripper = EmptyThinkPrefixStripper() if on_chunk is not None else None
-
-        def _filtered_on_chunk(chunk: str) -> None:
-            if stripper is None or on_chunk is None:
-                return
-            cleaned = stripper.feed(chunk)
-            if cleaned:
-                on_chunk(cleaned)
-
         with provider_stream_scope(stream):
             text, usage, blocks, completion = collect_openai_stream_with_completion(
                 stream,
-                on_chunk=_filtered_on_chunk if on_chunk is not None else None,
+                on_chunk=on_chunk,
                 on_thinking_delta=observers.on_thinking_delta,
                 on_tool_input_progress=observers.on_tool_input_progress,
             )
-        if stripper is not None:
-            tail = stripper.finish()
-            if tail and on_chunk is not None:
-                on_chunk(tail)
-        text = strip_empty_think_prefix(text)
         assistant_blocks = _openai_assistant_content_blocks(
             reasoning=_openai_reasoning_from_completion(completion),
             text=text,
@@ -444,9 +429,12 @@ def _openai_non_stream_response(
         reasoning_present, reasoning_text = openai_reasoning_field(message)
         if not (reasoning_present or any(field in message for field in ("content", "tool_calls"))):
             raise ValueError("message has neither content, reasoning, nor tool_calls")
-        text = strip_empty_think_prefix(str(message.get("content") or ""))
-        # vLLM 0.34 等新网关把思考写在 reasoning；与流式解析共用同一取字段规则。
-        reasoning = (reasoning_text or "") if reasoning_present else None
+        splitter = ThinkPrefixSplitter()
+        inline, text = splitter.split(str(message.get("content") or ""))
+        inline_tail, text_tail = splitter.finish_split()
+        inline += inline_tail
+        text += text_tail
+        reasoning = (reasoning_text or "") + inline if reasoning_present or inline else None
         blocks, malformed, dropped_names = _openai_tool_use_blocks(message)
     except Exception as exc:
         raise ProviderResponseError(

@@ -481,34 +481,55 @@ def scheduled_run_actor(service, run):
 # 隔离线程固定原来源；本地聊天仍不签发 IM actor，业务工具沿原来源核验本地身份。
 def scheduled_execution_metadata(service, run):
     actor = scheduled_run_actor(service, run)
-    if actor is None and run.get('creator') == {'local': True}:
-        from ..conversation.channels import LOCAL_PRIVATE_CHANNELS
+    if actor is not None:
+        return {EXECUTION_ORIGIN_KEY: {"source_thread_id": actor.source_thread_id, "kind": "scheduled",
+            "operation_key": actor.entry_request_id, "binding": actor.binding()}}
+    if run.get('pre_script') and run.get('credential_targets'):
+        if run['owner']['provider'] == 'feishu' and run['owner']['kind'] == 'user':
+            # 隔离线程不能把宿主标记当成本机身份，也不为旧记录伪造飞书发起人。
+            return {}
+        if owner_managed_monitor(service, run):
+            return {EXECUTION_ORIGIN_KEY: local_execution_origin(service, run)}
+    if run.get('creator') == {'local': True}:
+        return {EXECUTION_ORIGIN_KEY: local_execution_origin(service, run)}
+    return {}
 
-        context = run.get('execution_context') or {}
-        source = service.conversation_store.threads.require(run['origin_thread_id'])
-        if (run.get('owner') != service.repository.owner
-                or run['owner'].get('provider') != 'local' or run['owner'].get('kind') not in {'main', 'user'}
-                or source.owner_id != run['owner']['id']
-                or source.owner_home != str(service.repository.quota_enforcer.owner_root)
-                or context.get('origin_thread_id') != source.thread_id
-                or EXECUTION_ORIGIN_KEY in source.metadata):
-            raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
-        bindings = context.get('origin_bindings')
-        if not isinstance(bindings, list):
-            raise HostActorError('CHANNEL_ACTOR_IDENTITY_INVALID')
-        # 顺序沿用受理时冻结的绑定；不能用此后更活跃的聊天替换原来源。
-        binding = next((row for row in bindings if isinstance(row, dict)
-                        and row.get('channel') in LOCAL_PRIVATE_CHANNELS), None)
-        if binding is None or not any(
-                (row.channel, row.channel_conversation_id, row.channel_user_id)
-                == (binding.get('channel'), binding.get('channel_conversation_id'), binding.get('channel_user_id'))
-                for row in source.channel_bindings):
-            raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
-        return {EXECUTION_ORIGIN_KEY: {'source_thread_id': source.thread_id, 'kind': 'scheduled',
-            'operation_key': str(run['run_id']), 'binding': {'channel': binding['channel'],
-                'conversation_id': binding['channel_conversation_id'], 'actor_id': binding['channel_user_id']}}}
-    return ({EXECUTION_ORIGIN_KEY: {"source_thread_id": actor.source_thread_id, "kind": "scheduled",
-        "operation_key": actor.entry_request_id, "binding": actor.binding()}} if actor is not None else {})
+
+def owner_managed_monitor(service, run):
+    from .creator_access import local_owner_managed
+
+    if run.get('creator') is not None or run['owner']['provider'] != 'local' or run['owner']['kind'] != 'main':
+        return False
+    job = service.repository.get_job(run['job_id'], include_deleted=True)
+    return local_owner_managed(service.repository, job)
+
+
+def local_execution_origin(service, run):
+    from ..conversation.channels import LOCAL_PRIVATE_CHANNELS
+
+    context = run.get('execution_context') or {}
+    source = service.conversation_store.threads.require(run['origin_thread_id'])
+    if (run.get('owner') != service.repository.owner
+            or run['owner'].get('provider') != 'local' or run['owner'].get('kind') not in {'main', 'user'}
+            or source.owner_id != run['owner']['id']
+            or source.owner_home != str(service.repository.quota_enforcer.owner_root)
+            or context.get('origin_thread_id') != source.thread_id
+            or EXECUTION_ORIGIN_KEY in source.metadata):
+        raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
+    bindings = context.get('origin_bindings')
+    if not isinstance(bindings, list):
+        raise HostActorError('CHANNEL_ACTOR_IDENTITY_INVALID')
+    # 顺序沿用受理时冻结的绑定；不能用此后更活跃的聊天替换原来源。
+    binding = next((row for row in bindings if isinstance(row, dict)
+                    and row.get('channel') in LOCAL_PRIVATE_CHANNELS), None)
+    if binding is None or not any(
+            (row.channel, row.channel_conversation_id, row.channel_user_id)
+            == (binding.get('channel'), binding.get('channel_conversation_id'), binding.get('channel_user_id'))
+            for row in source.channel_bindings):
+        raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+    return {'source_thread_id': source.thread_id, 'kind': 'scheduled',
+        'operation_key': str(run['run_id']), 'binding': {'channel': binding['channel'],
+            'conversation_id': binding['channel_conversation_id'], 'actor_id': binding['channel_user_id']}}
 
 
 # LLM: 只迁移尚未开工且与原 run 精确匹配的旧 isolated 线程；来源由冻结 creator/context 提供，原线程锁内再复核，不升级未知或活跃身份。

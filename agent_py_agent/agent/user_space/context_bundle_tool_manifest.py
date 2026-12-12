@@ -9,12 +9,19 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 from typing import Any
 
+from ..common import hot_json
 from ..common.json_io import ensure_private_directory_chain, write_private_text_file_atomic
+from ..contracts.tool_manifest_contract import (
+    manifest_failure_catalog,
+    manifest_failure_fields,
+    tool_manifest_payload,
+)
 
 # 摘要形状版本：目标已有 v3 内联完整清单，v4 显式表示摘要 + manifest_ref；完整内容继续沿用原 v3 合同。
 # 旧内联快照仍由 tools 字段显式识别，不把旧 schema_version=3 静默改成引用语义。
@@ -41,8 +48,8 @@ class ToolManifestLoadError(Exception):
 # LLM: 规范文本 = 紧凑分隔符 + sort_keys + 原样中文；清单文件字节就是这份文本，
 #   所以 sha256 既是对内容的哈希也是对文件的哈希——校验时对读到的字节重算，被改一个字节都会被抓到。
 # 函数用途: 生成清单文件的规范 JSON 文本（内容哈希与文件字节的唯一来源）。
-def manifest_content_text(content: dict[str, Any]) -> str:
-    return json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+def manifest_content_text(content: object) -> str:
+    return hot_json.dumps(content, ensure_ascii=False, sort_keys=True, compact=True)
 
 
 # LLM: 清单内容去掉每次运行都不同的字段（run_id / snapshot_hash）和与 tools 重复的 tool_runtimes；
@@ -68,25 +75,40 @@ def _memory_archive_root(home_paths: Any) -> Path:
 
 # LLM: 写入寻址与读取校验共用 SHA-256，改动需同步验证清单旧引用。
 # 函数用途: 对字节串计算 sha256 十六进制摘要（文本与文件校验共用同一实现）。
-def _sha256_bytes(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
+def _sha256_bytes(*parts: bytes) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def _manifest_matches(path: Path, parts: list[bytes]) -> bool:
+    # 公共目录或工具列表可能单段就有数百 KiB。复用时限制临时读缓冲，并拒绝末尾多余的字节。
+    with path.open("rb") as handle:
+        for part in parts:
+            for offset in range(0, len(part), io.DEFAULT_BUFFER_SIZE):
+                size = min(io.DEFAULT_BUFFER_SIZE, len(part) - offset)
+                chunk = handle.read(size)
+                if len(chunk) != size or not part.startswith(chunk, offset):
+                    return False
+        return not handle.read(1)
 
 
 # LLM: 内容相同只刷新 mtime；缺失或字节损坏时原子修复；所有路径均按当前 owner 归档解析，不能写越界链接。
 #   touch 是清理保护事实；失败时拒绝发布新快照引用，不依赖已经结束的引用扫描兜底。
 # 函数用途: 写入或复用本 owner 的内容寻址清单，返回诊断用路径；写入保持 0600 私有原子语义。
-def _store_manifest_text(home_paths: Any, sha: str, text: str) -> str:
+def _store_manifest_text(home_paths: Any, sha: str, parts: list[bytes]) -> str:
     archive = Path(os.path.abspath(_memory_archive_root(home_paths)))
     directory = archive.joinpath(*_TOOL_MANIFEST_DIR_PARTS)
     path = directory / f"{sha}.json"
     _assert_manifest_owner_boundary(archive, path, str(path))
     try:
-        unchanged = path.read_bytes() == text.encode("utf-8")
+        unchanged = _manifest_matches(path, parts)
     except FileNotFoundError:
         unchanged = False
     if not unchanged:
         ensure_private_directory_chain(archive, directory)
-        write_private_text_file_atomic(path, text, ensure_parent_private=False)
+        write_private_text_file_atomic(path, b"".join(parts).decode("utf-8"), ensure_parent_private=False)
     else:
         try:
             os.utime(path)
@@ -111,6 +133,40 @@ def _assert_manifest_owner_boundary(archive: Path, path: Path, ref: str) -> Path
     return resolved
 
 
+# 只保留一版公共错误目录。并发未命中可独立编码，整对发表；用户、权限和工具数据均不入缓存。
+_encoded_catalog = None
+
+
+def _encoded_failure_fields() -> dict[str, bytes]:
+    global _encoded_catalog
+    catalog = manifest_failure_catalog()
+    cached = _encoded_catalog
+    if cached is not None and cached[0] == catalog:
+        return cached[1]
+    encoded = {key: manifest_content_text(value).encode("utf-8")
+               for key, value in manifest_failure_fields(*catalog).items()}
+    _encoded_catalog = catalog, encoded
+    return encoded
+
+
+def build_snapshot_manifest_summary(
+    snapshot: object, home_paths: Any | None, errors: list[dict[str, Any]], *, save: bool,
+) -> dict[str, Any]:
+    payload = tool_manifest_payload(snapshot, include_failure_catalog=False)
+    payload["tool_load_errors"] = errors
+    content = tool_manifest_file_content(payload)
+    # 顶层只按原 sort_keys 顺序连接完整 JSON 值。所有字符串（包括键）仍由同一个编码器转义。
+    fields = _encoded_failure_fields()
+    parts = [b"{"]
+    for key in sorted(content.keys() | fields.keys()):
+        if len(parts) > 1:
+            parts.append(b",")
+        value = fields[key] if key in fields else manifest_content_text(content[key]).encode("utf-8")
+        parts.extend((manifest_content_text(key).encode("utf-8"), b":", value))
+    parts.append(b"}")
+    return _manifest_summary(payload, home_paths, parts, save=save)
+
+
 # LLM: 摘要只留小字段 + 引用；只有 save=True 且存在 owner home 时才写清单文件——"不保存快照"必须
 #   没有落盘副作用。save=False 时 manifest_ref 留空、sha 照填，读取端见到空 ref 就报
 #   tool_manifest_not_persisted（见 load_bundle_tool_manifest）。manifest_ref 只作展示与诊断，
@@ -120,12 +176,17 @@ def build_tool_manifest_summary(
     payload: dict[str, Any], home_paths: Any | None, *, save: bool
 ) -> dict[str, Any]:
     content = tool_manifest_file_content(payload)
-    text = manifest_content_text(content)
-    sha = _sha256_bytes(text.encode("utf-8"))
+    return _manifest_summary(payload, home_paths, [manifest_content_text(content).encode("utf-8")], save=save)
+
+
+def _manifest_summary(
+    payload: dict[str, Any], home_paths: Any | None, parts: list[bytes], *, save: bool,
+) -> dict[str, Any]:
+    sha = _sha256_bytes(*parts)
     if home_paths is None or not save:
         manifest_ref = ""
     else:
-        manifest_ref = _store_manifest_text(home_paths, sha, text)
+        manifest_ref = _store_manifest_text(home_paths, sha, parts)
     return {
         "schema_name": str(payload.get("schema_name") or ""),
         "schema_version": TOOL_MANIFEST_SUMMARY_SCHEMA_VERSION,
@@ -229,6 +290,7 @@ def _parse_manifest_bytes(raw: bytes, ref: str) -> dict[str, Any]:
 
 __all__ = [
     "ToolManifestLoadError",
+    "build_snapshot_manifest_summary",
     "build_tool_manifest_summary",
     "load_bundle_tool_manifest",
     "manifest_content_text",

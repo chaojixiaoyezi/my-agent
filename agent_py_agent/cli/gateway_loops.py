@@ -1228,9 +1228,18 @@ class _DispatcherMaintenanceLanes:
             #   开启时没有另发 hub("terminal") 的本进程终态写入也能唤醒。
             projection = site is _PROJECTION_SITE
             fallback = self._projection_wake if projection else self._reconcile_wake
-            unregister = register_recovery_change_waker(self._dispatcher.paths.root,
-                                                         "terminal" if projection else "receipt",
-                                                         signal.wake if signal is not None else fallback.set)
+            notify = signal.wake if signal is not None else fallback.set
+            with ExitStack() as hooks:
+                hooks.callback(register_recovery_change_waker(
+                    self._dispatcher.paths.root, "terminal" if projection else "receipt", notify,
+                ))
+                if not projection:
+                    from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
+
+                    hooks.callback(subscribe_request_wake(
+                        self._dispatcher.paths, "", notify, kinds=("inbox_return",),
+                    ))
+                unregister = hooks.pop_all().close
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
                 else self._stop_proof_wake if site is _CLOSING_SITE
                 else self._netns_manager.cleanup_wake if site is _NETNS_CLEANUP_SITE
@@ -1758,7 +1767,9 @@ class _RequestDispatcher:
                 and not any(summary.get(key) for key in ("checked", "errors", "terminal_unknown_errors",
                                                          "deferred_busy"))
                 and self._receipt_domain_settled()):
-            return LaneIdle(0.75)
+            wait = self.__dict__.get("_inbox_recheck_wait")
+            if wait is None or wait > 0:
+                return LaneIdle(0.75, wait)
         return max(0.75, delay)
 
     # LLM: 只读证明，失败（含投影忙、库缺失）一律按未追平处理；回执目录不存在时域为空。
@@ -2091,9 +2102,13 @@ class _RequestDispatcher:
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
     def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> dict | None:
+        from ..agent.gateway_parts.inbox_fairness import reconcile_gateway_inbox
+
         config = getattr(self.bootstrap_agent, "config", None)
         entries = getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
         max_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        # 各用独立片，入箱账本忙时仍给原输入回执完整时间。
+        self._inbox_recheck_wait = reconcile_gateway_inbox(self.paths, limit=entries, slice_ms=max_ms)
         deadline = time.monotonic() + max_ms / 1000
 
         summary = reconcile_gateway_input_receipts(
@@ -4661,7 +4676,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 self._drop_owner_planner_scope(key)
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
-                self._owner_schedulers[key] = self._new_owner_scheduler(scoped_agent)
+                try:
+                    self._owner_schedulers[key] = self._new_owner_scheduler(scoped_agent)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "GATEWAY_OWNER_SCHEDULER_INIT_FAILED owner_instance=%x error_type=%s "
+                        "effect_outcome=not_started next_action=retry_on_next_sync",
+                        key, type(exc).__name__,
+                    )
 
     def _new_owner_scheduler(self, agent):
         scheduler = _build_background_scheduler(agent, self._channels)
