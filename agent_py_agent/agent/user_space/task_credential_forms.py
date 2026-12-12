@@ -95,7 +95,11 @@ def credential_submission_values(row, fields, origin_for):
             raise CredentialFormValidationError('target_url', 'invalid_url') from None
     else:
         target = row.get('target_url', row['origin'])
-        origin = origin_for(target)
+        # 已绑定的地址来自原记录，损坏时不能把它当成本次可改的输入参数。
+        try:
+            origin = origin_for(target)
+        except CredentialValidationError:
+            raise ValueError('原凭据卡绑定的目标地址无效') from None
         if 'target_url' in cleaned:
             try:
                 cleaned_origin = origin_for(cleaned['target_url'].strip())

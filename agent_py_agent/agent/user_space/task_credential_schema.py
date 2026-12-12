@@ -125,7 +125,7 @@ def _login_config(config: dict, names: set[str]) -> dict:
         raise CredentialValidationError("登录 auth_config 含未支持的字段，请只保留 url、body_fields 和所需的登录选项。")
     encoding = config.get("body_encoding", "json")
     if not isinstance(encoding, str) or encoding not in {"json", "form"}:
-        raise CredentialValidationError("auth_config.body_encoding 仅支持 json 或 form。")
+        raise CredentialValidationError("auth_config.body_encoding 登录请求体编码方式无效，仅支持 json 或 form。")
     mapping = config.get("body_fields")
     if not isinstance(mapping, dict) or not mapping or any(
         not isinstance(k, str) or not _NAME.fullmatch(k) or not isinstance(v, str) or v not in names

@@ -449,7 +449,7 @@ def _reuse_credential_request(agent, previous, row, scope, url, refresh_ref):
     if conflict or (not refresh_ref and previous.get('scope') != row['scope']):
         if conflict in {'origin', 'authentication', 'header_name', 'job_id', 'fields', 'auth_config', 'access_scope', 'alias'}:
             parameter = 'url' if conflict == 'origin' else conflict
-            raise CredentialValidationError(f'{parameter} 与原卡申请不一致，请核对原参数，变更时另发新申请。')
+            raise CredentialValidationError(f'同一调用参数冲突，{parameter} 与原卡申请不一致。请核对原参数，变更时另发新申请。')
         raise CredentialValidationError('本次调用与原卡的发起人或会话不一致，请从原会话核对 credential_ref。')
     if previous.get('delivery_state') == 'started' and not previous.get('message_id'):
         raise CredentialInputError('CREDENTIAL_DELIVERY_RECONCILIATION_REQUIRED',
