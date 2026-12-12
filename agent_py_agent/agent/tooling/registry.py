@@ -518,19 +518,28 @@ def _search_deferred_tool_result(
     category: str = "",
 ) -> ToolHandlerOutcome:
     requested = list(dict.fromkeys(names or []))
-    exact = snapshot.runtime(query) if query else None
     unavailable_names = {name for name, _code, _reason in snapshot.unavailable_tools}
     aliases = retired_tool_aliases()
-    if (exact is not None or query in unavailable_names or query in aliases
-            or query in tool_aliases.RENAMED_TOOLS or query == "business_spaces"):
-        requested = list(dict.fromkeys([*requested, query]))
+    query_names = []
+    if query and (snapshot.runtime(query) is not None or query in unavailable_names or query in aliases
+                  or query in tool_aliases.RENAMED_TOOLS or query == "business_spaces"):
+        query_names = [query]
+    elif tool_aliases.RENAMED_TOOLS:
+        # 旧名只按完整标识符解析，后跟用途时仍走同一个授权与动作检查。
+        for match in re.finditer(r"[\w.-]+", query):
+            word = match.group()
+            if word in tool_aliases.RENAMED_TOOLS and word not in query_names:
+                query_names.append(word)
+                if len(query_names) == limit:
+                    break
+    requested.extend(name for name in query_names if name not in requested)
     specs, not_found, unavailable, renamed_aliases = _resolve_tool_search_names(
         registry,
         snapshot,
         requested,
     )
     candidates = []
-    if query and query not in requested:
+    if query and not query_names:
         seen = {spec.name for spec in specs}
         for spec, score, load in _deferred_tool_search_hits(registry, query, snapshot, limit, category):
             if spec.name in seen:

@@ -78,3 +78,12 @@ def test_redirect_avoids_sibling_parameters(call, monkeypatch):
         forbidden = next(reversed(extra))
         assert f"action={action}" in guidance and forbidden not in guidance
         assert forbidden not in redirect.metadata["error_details"]["allowed_parameters"]
+
+
+def test_renamed_query_resolves_exact_token_only(call, monkeypatch):
+    old = "legacy_skill_status"
+    monkeypatch.setitem(RENAMED_TOOLS, old, ("skill_transfer", "status"))
+    receipt = _search(call, query=f"{old} 查看状态")
+    assert receipt["loaded_for_next_model_call"] == ["skill_transfer"]
+    assert receipt["renamed_aliases"][0]["action"] == "status"
+    assert "renamed_aliases" not in _search(call, query=f"other_{old} 查看状态")
