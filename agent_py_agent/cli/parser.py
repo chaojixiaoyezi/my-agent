@@ -86,15 +86,7 @@ def build_parser(extension_registry: ExtensionRegistry | None = None) -> argpars
     from .credential_commands import add_credential_subcommands
 
     add_credential_subcommands(subparsers)
-    from .space_commands import cmd_space, cmd_team
 
-    for namespace, handler, help_desc in (
-        ('space', cmd_space, '本人业务空间管理'),
-        ('team', cmd_team, '后台团队管理'),
-    ):
-        business = subparsers.add_parser(namespace, help=help_desc)
-        business.add_argument('business_args', nargs=argparse.REMAINDER)
-        business.set_defaults(func=handler, business_namespace=namespace)
     if extension_registry is not None:
         subparsers.begin_extensions()
         extension_registry.register_cli_commands(subparsers)

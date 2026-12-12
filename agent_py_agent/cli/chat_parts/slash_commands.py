@@ -52,7 +52,6 @@ def handle_common_slash_command(
         _handle_tell_command,
         _handle_permissions_command,
         _handle_plugin_command,
-        _handle_business_command,
         _handle_control_command,
         _handle_remember_command,
         _handle_memory_command,
@@ -64,30 +63,6 @@ def handle_common_slash_command(
         if result is not None:
             return result
     return False
-
-
-# LLM: 目录来自显式模式选定的宿主；原 revision 与命令交互引用分别传递，不借聊天回合或模型执行权限。
-# 函数用途: 在输入线程外提交插件管理或业务空间/团队/流程命令，并展示原宿主结果。
-def _handle_business_command(user, ctx, include_plain_help):
-    del include_plain_help
-    head, _, tail = user.strip().partition(" ")
-    command = parse_conversation_control(user)
-    cmd_kind = command.kind if (command is not None and command.kind in {"space", "team"}) else (head[1:] if head in {"/space", "/team"} else "")
-    if cmd_kind not in {"space", "team"}:
-        return None
-    from .tui_business_spaces import handle_tui_business_command
-
-    try:
-        return handle_tui_business_command(
-            user,
-            agent=ctx.agent,
-            print_line=ctx.print_line,
-            session_id=str(getattr(ctx, "conversation_id", "") or ""),
-        )
-    except Exception as exc:
-        errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
-        ctx.print_line(f"业务命令执行失败（{type(exc).__name__}{errno_part}）；未重试，也未切换到其它宿主。")
-        return True
 
 
 def _handle_plugin_command(user: str, ctx: SlashCommandContext, include_plain_help: bool) -> bool | None:
@@ -137,6 +112,11 @@ def _handle_control_command(
         return True
     if command is None:
         return None
+    if command.kind in {"space", "team"}:
+        from ...agent.conversation.control_commands import retired_business_command_result
+
+        ctx.print_line(retired_business_command_result(command).message)
+        return True
     if not command.valid:
         ctx.print_line(command.usage)
         return True
