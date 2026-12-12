@@ -21,7 +21,6 @@ from agent_py_agent.agent.common.cancellation import (
 from agent_py_agent.agent.tooling.action_policy import ActionPolicy, ActionPolicyRequest
 from agent_py_agent.agent.tooling.background_process_launch import start_background_process
 from agent_py_agent.agent.tooling.process_registry import process_registry
-from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
     process_session_store_root,
@@ -671,23 +670,11 @@ def test_process_session_authority_store_is_outside_owner_sandbox(tmp_path: Path
 
 def test_process_session_terminal_state_never_regresses_to_running(tmp_path: Path) -> None:
     store = ProcessSessionStore(tmp_path / "authority")
-    running = {
-        "schema": LEGACY_PROCESS_SESSION_SCHEMA,
-        "session_id": "bg-terminal-monotonic",
-        "pid": 12345,
-        "pid_birth_token": "birth-a",
-        "started_at": 1.0,
-        "status": "running",
-        "access_scope": {
-            "owner_id": "owner-a",
-            "conversation_id": "thread-a",
-            "owner_home": "/owners/alice",
-        },
-    }
-    store.write(running)
-    store.write({**running, "status": "killed", "finished_at": 2.0})
+    from agent_py_agent.tests.test_process_session_store import _running
 
-    effective = store.write(running)
+    running = store.write(_running("bg-terminal-monotonic"))
+    killed = store.write({**running, "status": "killed", "finished_at": 2.0})
+    effective = store.write({**running, "revision": killed["revision"]})
 
     assert effective["status"] == "killed"
     assert store.load("bg-terminal-monotonic").record["status"] == "killed"
@@ -707,7 +694,7 @@ def test_configured_background_shell_profile_adds_session_companion() -> None:
 
 
 @pytest.mark.parametrize("phase", ["before", "during"])
-@pytest.mark.parametrize("schema", ["managed_process_session.v2", "managed_process_session.v3", "managed_process_session.v4"])
+@pytest.mark.parametrize("schema", ["managed_process_session.v3", "managed_process_session.v4"])
 def test_managed_network_observer_excludes_reused_roots(tmp_path, monkeypatch, phase, schema):
     from agent_py_agent.agent.tooling import process_network_status as network
     from agent_py_agent.agent.tooling import process_registry as registry_module

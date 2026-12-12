@@ -10,13 +10,20 @@ from .process_scope import ProcessActivationScope
 
 PROCESS_SESSION_SCHEMA = "managed_process_session.v4"
 ACTIVATION_PROCESS_SESSION_SCHEMA = "managed_process_session.v3"
-TASK_PROCESS_SESSION_SCHEMA = "managed_process_session.v2"
-MANAGED_PROCESS_SESSION_SCHEMAS = frozenset({PROCESS_SESSION_SCHEMA, ACTIVATION_PROCESS_SESSION_SCHEMA,
-                                          TASK_PROCESS_SESSION_SCHEMA})
-LEGACY_PROCESS_SESSION_SCHEMA = "managed_process_session.v1"
+MANAGED_PROCESS_SESSION_SCHEMAS = frozenset({PROCESS_SESSION_SCHEMA, ACTIVATION_PROCESS_SESSION_SCHEMA})
+_RETIRED_PROCESS_RECORD_FORMATS = frozenset({"managed_process_session.v1", "managed_process_session.v2"})
 PROCESS_TERMINAL_STATUSES = frozenset({"exited", "killed", "not_started"})
 _SESSION_ID_RE = re.compile(r"^bg-[A-Za-z0-9][A-Za-z0-9-]{0,95}$")
 _EXECUTION_KEYS = frozenset({"owner_home", "thread_id", "root_task_id", "run_id", "attempt_id"})
+
+
+class RetiredProcessRecord(ValueError):
+    """已退役的持久记录占用原 ID，不参与当前会话读写。"""
+
+
+def is_retired_process_record(record: dict[str, object]) -> bool:
+    schema = record.get("schema")
+    return isinstance(schema, str) and schema in _RETIRED_PROCESS_RECORD_FORMATS
 
 
 # LLM: 文件定位只接受已有 bg ID 语法；不得从路径、命令或通知正文生成资源身份。
@@ -33,8 +40,8 @@ def validate_process_record(record: object) -> dict[str, object]:
     if not isinstance(record, dict):
         raise TypeError("managed process session record must be an object")
     schema = record.get("schema")
-    if schema == LEGACY_PROCESS_SESSION_SCHEMA:
-        return _validate_legacy_record(record)
+    if is_retired_process_record(record):
+        raise RetiredProcessRecord("retired managed process session format")
     if not isinstance(schema, str) or schema not in MANAGED_PROCESS_SESSION_SCHEMAS:
         raise ValueError("unsupported managed process session schema")
     payload = dict(record)
@@ -60,10 +67,6 @@ def validate_process_record(record: object) -> dict[str, object]:
 # LLM: v3/v4 共享连接不能携带任务/通知身份，v2 不能夹带激活；归属校验不代替原安装表的执行准入。
 # 函数用途: 明确区分普通任务和共享插件资源，拒绝混绑 owner 或借用首个业务调用的身份。
 def _validate_activation_scope(payload: dict[str, object]) -> None:
-    if payload["schema"] == TASK_PROCESS_SESSION_SCHEMA:
-        if "activation_scope" in payload:
-            raise ValueError("v2 managed process cannot declare activation scope")
-        return
     if "activation_scope" not in payload:
         raise ValueError("managed process activation scope required")
     value = payload["activation_scope"]
@@ -230,48 +233,6 @@ def _validate_cleanup_evidence(termination) -> None:
                 raise ValueError("invalid managed session cleanup receipt")
 
 
-# LLM: 保留 v1 的显式读取合同；它的附加字段不会让 v1 获得 v2 的任务停止授权。
-# 函数用途: 读取旧安装创建的已绑定进程，沿原 session 访问边界管理，不猜测迁移执行归属。
-def _validate_legacy_record(record: dict[str, object]) -> dict[str, object]:
-    payload = dict(record)
-    session_id = validate_session_id(str(payload.get("session_id") or "").strip())
-    try:
-        pid, started_at = int(payload.get("pid") or 0), float(payload.get("started_at") or 0.0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("invalid managed process numeric fields") from exc
-    if pid <= 0 or started_at <= 0:
-        raise ValueError("managed process pid and started_at are required")
-    birth = str(payload.get("pid_birth_token") or "").strip()
-    if not birth:
-        raise ValueError("managed process pid_birth_token is required")
-    status = str(payload.get("status") or "")
-    if status not in {"running", "exited", "killed"}:
-        raise ValueError("invalid managed process status")
-    scope = payload.get("access_scope")
-    if not isinstance(scope, dict):
-        raise ValueError("managed process access_scope is required")
-    owner, conversation = (
-        str(scope.get("owner_id") or "").strip(),
-        str(scope.get("conversation_id") or "").strip(),
-    )
-    if not owner or not conversation:
-        raise ValueError("managed process access_scope is not bound")
-    _validate_completion_target(payload.get("completion_target") or {}, conversation)
-    payload.update(
-        session_id=session_id,
-        pid=pid,
-        pid_birth_token=birth,
-        started_at=started_at,
-        status=status,
-        access_scope={
-            "owner_id": owner,
-            "conversation_id": conversation,
-            "owner_home": str(scope.get("owner_home") or ""),
-        },
-    )
-    return payload
-
-
 # LLM: 完成目标只是已声明的投递地址；其线程必须等于访问会话，不参与执行归属选择。
 # 函数用途: 拒绝跨会话或不完整的完成通知地址，保留关闭通知时的空对象。
 def _validate_completion_target(target: object, conversation_id: str) -> None:
@@ -295,20 +256,15 @@ def merge_process_record(
     keys = ("schema", "session_id", "access_scope", "completion_target")
     if any(existing.get(key, {}) != incoming.get(key, {}) for key in keys):
         raise ValueError("managed process immutable authority conflict")
-    managed = existing["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS
-    if managed:
-        _assert_v2_authority(existing, incoming)
-    elif any(existing.get(key) != incoming.get(key) for key in ("pid", "pid_birth_token")):
-        raise ValueError("managed process immutable instance conflict")
+    _assert_v2_authority(existing, incoming)
     merged = dict(incoming)
     if existing.get("completion_notice_id"):
         merged["completion_notice_id"] = existing["completion_notice_id"]
-    if managed:
-        for key in ("stop_requested", "handoff_confirmed", "child_launch_started"):
-            merged[key] = existing[key] or incoming[key]
+    for key in ("stop_requested", "handoff_confirmed", "child_launch_started"):
+        merged[key] = existing[key] or incoming[key]
     old, new = existing["status"], incoming["status"]
     terminal = old in PROCESS_TERMINAL_STATUSES and not (old == "exited" and new == "killed")
-    if managed and ("termination" in existing or "termination" in incoming):
+    if "termination" in existing or "termination" in incoming:
         previous = existing.get("termination") or {}
         updated = incoming.get("termination") or {}
         cleanup = previous.get("cleanup")
@@ -321,7 +277,7 @@ def merge_process_record(
         controls = {
             key: merged[key]
             for key in ("stop_requested", "handoff_confirmed", "child_launch_started", "termination")
-            if managed and key in merged
+            if key in merged
         }
         if existing.get("finished_at") is None and merged.get("finished_at") is not None:
             controls["finished_at"] = merged["finished_at"]

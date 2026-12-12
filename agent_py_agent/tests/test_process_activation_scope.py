@@ -18,7 +18,6 @@ from agent_py_agent.agent.tooling.process_scope import (
 )
 from agent_py_agent.agent.tooling.process_session_commit import ProcessSessionCommitPendingError
 from agent_py_agent.agent.tooling.process_session_records import (
-    TASK_PROCESS_SESSION_SCHEMA,
     validate_process_record,
 )
 from agent_py_agent.agent.tooling.process_session_store import (
@@ -43,15 +42,6 @@ def shared_record(session_id="bg-plugin", *, scope=ACTIVATION, status="starting"
     return result
 
 
-# LLM: 显式使用旧 v2 原字段，不把新字段写进旧协议；调用方只能保留原版本更新。
-# 函数用途: 为跨版本恢复测试构造旧任务预留。
-def previous_record(session_id="bg-previous"):
-    value = _reservation(session_id, schema=TASK_PROCESS_SESSION_SCHEMA)
-    value.pop("activation_scope")
-    value.pop("retain_until_consumed")
-    return value
-
-
 def test_task_stop_and_activation_stop_select_disjoint_scopes_and_generations(tmp_path):
     store = ProcessSessionStore(tmp_path)
     variants = [ACTIVATION, replace(ACTIVATION, activation_id="b" * 64),
@@ -59,7 +49,7 @@ def test_task_stop_and_activation_stop_select_disjoint_scopes_and_generations(tm
     for index, scope in enumerate(variants):
         store.write(shared_record(f"bg-plugin-{index}", scope=scope))
     store.write(_reservation())
-    store.write(previous_record())
+    store.write(_reservation("bg-previous"))
     receipt = store.request_stop(SCOPE)
     assert {r["session_id"] for r in receipt.records} == {"bg-a", "bg-previous"}
     selected = store.request_stop_with_coverage(ACTIVATION).receipt
@@ -94,16 +84,11 @@ def test_shared_record_refuses_business_and_conflicting_identity(section, field,
         validate_process_record(row)
 
 
-def test_new_schema_requires_scope_and_old_schema_cannot_smuggle_it():
+def test_current_schema_requires_scope():
     value = _reservation()
     value.pop("activation_scope")
     value.pop("retain_until_consumed")
     with pytest.raises(ValueError, match="scope required"):
-        validate_process_record(value)
-    value["schema"] = TASK_PROCESS_SESSION_SCHEMA
-    assert "activation_scope" not in validate_process_record(value)
-    value["activation_scope"] = None
-    with pytest.raises(ValueError, match="v2 managed process"):
         validate_process_record(value)
 
 
@@ -132,35 +117,9 @@ def test_prune_retains_activation_terminal_evidence_and_stop_can_revisit_it(tmp_
     assert len(frozen) == 1 and frozen[0]["stop_requested"] and frozen[0]["status"] == "exited"
 
 
-def test_old_v2_redo_recovers_without_schema_migration(tmp_path, monkeypatch):
+def test_managed_version_keeps_unknown_host_loss_and_exact_cleanup_path(tmp_path, monkeypatch):
     store = ProcessSessionStore(tmp_path)
-    original = commit.write_json_file_atomic_unlocked
-
-    def fail_install(path, value):
-        if path.name == "bg-previous.json":
-            raise OSError("interrupted after old redo commit")
-        return original(path, value)
-
-    monkeypatch.setattr(commit, "write_json_file_atomic_unlocked", fail_install)
-    with pytest.raises(ProcessSessionCommitPendingError):
-        store.write(previous_record())
-    monkeypatch.setattr(commit, "write_json_file_atomic_unlocked", original)
-    record = store.load("bg-previous").record
-    assert record["schema"] == TASK_PROCESS_SESSION_SCHEMA and "activation_scope" not in record
-    before = store.record_path(record["session_id"]).read_bytes()
-    assert store.load(record["session_id"]).record == record
-    assert store.record_path(record["session_id"]).read_bytes() == before
-    updated = store.write({**record, "stop_requested": True})
-    assert updated["schema"] == TASK_PROCESS_SESSION_SCHEMA and updated["revision"] == record["revision"] + 1
-    changed = {**updated, "schema": _reservation()["schema"], "activation_scope": None, "retain_until_consumed": False}
-    with pytest.raises(ValueError, match="authority conflict"):
-        store.write(changed)
-
-
-@pytest.mark.parametrize("previous", [False, True])
-def test_both_managed_versions_keep_unknown_host_loss_and_exact_cleanup_path(tmp_path, monkeypatch, previous):
-    store = ProcessSessionStore(tmp_path)
-    row = store.write(previous_record() if previous else _reservation())
+    row = store.write(_reservation())
     registry = ProcessRegistry()
     monkeypatch.setattr(registry_module, "_process_instance_terminated", lambda *_: True)
     state = registry.status(row["session_id"], store_root=store.root)
@@ -172,7 +131,6 @@ def test_both_managed_versions_keep_unknown_host_loss_and_exact_cleanup_path(tmp
         return cleanup_module.ProcessSessionCleanup(selected, False)
 
     monkeypatch.setattr(cleanup_module, "stop_process_session", cleanup)
-    monkeypatch.setattr(registry, "_kill_legacy", lambda *_: pytest.fail("must not use v1 cleanup"))
     outcome = registry.kill(row["session_id"], store_root=store.root)
     assert len(calls) == 1 and calls[0]["schema"] == row["schema"]
     assert outcome["status"] == "unknown" and outcome["termination"]["confirmed"] is False

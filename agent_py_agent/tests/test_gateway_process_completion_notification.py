@@ -59,7 +59,7 @@ def _completed(agent):
         completion_target=target,
         store_root=str(root),
     )
-    proc.persisted_snapshot = {"schema": "managed_process_session.v1"}
+    proc.persisted_snapshot = {"schema": PROCESS_SESSION_SCHEMA}
     payload = proc.to_record()
     payload.update(
         schema=PROCESS_SESSION_SCHEMA,

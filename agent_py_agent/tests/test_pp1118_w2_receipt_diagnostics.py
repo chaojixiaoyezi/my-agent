@@ -86,7 +86,6 @@ def _valid_receipt_dict(request_id: str = "gwreq-msg-w2", *, state: str = "consu
         ("owner_invalid", "INPUT_RECEIPT_OWNER_BINDING_INVALID", "prepared_request.host_request_owner.v1", "consumed"),
         ("transport_non_v3", "INPUT_RECEIPT_TRANSPORT_REQUIRES_V3", "transport", "consumed"),
         ("updated_at", "INPUT_RECEIPT_TIMESTAMP_INVALID", "updated_at", "consumed"),
-        ("legacy_schema", "INPUT_RECEIPT_LEGACY_SCHEMA", "schema_version", "consumed"),
     ],
 )
 def test_blank_or_invalid_receipt_field_yields_distinct_diagnostics(
@@ -121,8 +120,6 @@ def test_blank_or_invalid_receipt_field_yields_distinct_diagnostics(
         payload["transport"] = {"unexpected": True}
     elif case_name == "updated_at":
         payload["updated_at"] = "not-a-timestamp"
-    elif case_name == "legacy_schema":
-        payload["schema_version"] = "gateway_input_receipt.v1"
 
     write_json_file_atomic(delivery.gateway_input_receipt_path(paths, request_id), payload)
 

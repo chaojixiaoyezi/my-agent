@@ -29,7 +29,12 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
 )
 from ..tooling.process_registry import process_registry
-from ..tooling.process_session_records import validate_process_record, validate_session_id
+from ..tooling.process_session_records import (
+    RetiredProcessRecord,
+    is_retired_process_record,
+    validate_process_record,
+    validate_session_id,
+)
 from ..tooling.process_session_store import process_session_store_root
 from .background_process_owner import canonical_observation_owner_id
 from .process_events import _managed_instance_still_live
@@ -242,6 +247,8 @@ def _owner_session_snapshots(home: Path, *, active_only: bool = False):
             snapshots = (_SessionSnapshot(str(root), error=type(exc).__name__,
                 error_errno=exc.errno if isinstance(exc, OSError) else None),)
         for snapshot in snapshots:
+            if snapshot.payload is None and not snapshot.error:
+                continue
             if not snapshot.error and snapshot.session_id in seen:
                 continue
             if not snapshot.error:
@@ -391,6 +398,8 @@ def _file_snapshot(root: Path, session_id: str, home: Path, *,
         payload = raw if isinstance(raw, dict) else None
         payload = _validate_session_payload(raw, session_id, home)
         snapshot = _SessionSnapshot(session_id, payload, mtime_ns=before[2], verified_at=now)
+    except RetiredProcessRecord:
+        snapshot = _SessionSnapshot(session_id, mtime_ns=before[2], verified_at=now)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
         snapshot = _SessionSnapshot(session_id, _error_scope_payload(payload), type(exc).__name__,
                                     before[2] if before else 0, verified_at=now,
@@ -483,7 +492,7 @@ def inspect_background_process(owner_home: Path, session_id: str, *, thread_id: 
     for root in _session_directories(home):
         try:
             payload = _read_session(root, selected, home)
-        except FileNotFoundError:
+        except (FileNotFoundError, RetiredProcessRecord):
             continue
         if thread_id and _record_thread_id(payload) != thread_id:
             raise KeyError(selected)
@@ -549,15 +558,15 @@ def _read_session_payload(root: Path, session_id: str) -> object:
 
 # LLM: 只允许已绑定v1的access缺省home延后至完整schema验证；其它显式空home、坏类型和owner冲突继续先拒绝。
 # 函数用途: 精确区分owner归属拒绝与其它元数据错误，供列表和详情共享。
-def _validate_session_attribution(payload: dict, *, home: Path | None = None, legacy_empty_home: bool = False) -> None:
+def _validate_session_attribution(payload: dict, *, home: Path | None = None) -> None:
     invalid_scope = any(payload.get(key) is not None and not isinstance(payload[key], dict) for key in _SCOPE_FIELDS)
     invalid_attribution = False
     for name in ("access_scope", "execution_scope", "activation_scope"):
         scope = payload.get(name)
         if isinstance(scope, dict) and (
             ((scope.get("owner_home") == "" or payload.get("schema") in {
-                "managed_process_session.v2", "managed_process_session.v3", "managed_process_session.v4"
-            } and scope.get("owner_home") is None) and not (name == "access_scope" and legacy_empty_home))
+                "managed_process_session.v3", "managed_process_session.v4"
+            } and scope.get("owner_home") is None))
             or name == "activation_scope" and scope.get("owner_id") == ""
         ):
             raise _OwnerMismatchError("invalid_session_attribution")
@@ -598,21 +607,15 @@ def _validate_session_attribution(payload: dict, *, home: Path | None = None, le
 def _validate_session_payload(payload: object, selected: str, home: Path) -> dict:
     if not isinstance(payload, dict) or payload.get("session_id") != selected:
         raise ValueError("process session identity mismatch")
+    if is_retired_process_record(payload):
+        raise RetiredProcessRecord("retired managed process session format")
     expected = canonical_observation_owner_id(home)
-    access = payload.get("access_scope")
-    legacy_default = (payload.get("schema") == "managed_process_session.v1" and isinstance(access, dict)
-                      and access.get("owner_home") in (None, ""))
-    if legacy_default:
-        owner, thread = access.get("owner_id"), access.get("conversation_id")
-        if (not expected or owner != expected or type(thread) is not str or not thread
-                or thread.strip() != thread):
-            raise _OwnerMismatchError("legacy observation owner unproven")
-    _validate_session_attribution(payload, home=home, legacy_empty_home=legacy_default)
+    _validate_session_attribution(payload, home=home)
     if expected and any(scope.get("owner_id") not in (None, "", expected) for scope in _raw_record_scopes(payload)):
         raise _OwnerMismatchError("process owner identity mismatch")
     if payload.get("schema"):
         payload = validate_process_record(payload)
-        _validate_session_attribution(payload, home=home, legacy_empty_home=legacy_default)
+        _validate_session_attribution(payload, home=home)
     return payload
 
 

@@ -545,7 +545,6 @@ def _policy(root, threshold, *, revision=1):
     path = paths.root / "config" / "deployment_policy.json"
     path.write_text(json.dumps({"schema_version": "deployment-policy.v1", "revision": revision, "runtime_guards": {
         "repeat_fail_threshold": threshold,
-        "main_agent_auto_resume_attempt_limit": threshold,
         "provider_transient_redispatch_limit": threshold,
     }}), encoding="utf-8")
     return path
@@ -659,3 +658,17 @@ def test_planner_and_capability_sweep_prefilters_consume_agent_frozen_guard(tmp_
     _policy(first, 20, revision=3)
     _policy(other, 20, revision=3)
     assert update_pending_work_state(agent) is True
+
+
+def test_deployment_policy_ignores_retired_resume_key_in_existing_file(tmp_path):
+    paths = _home(tmp_path)
+    paths.config_dir.mkdir()
+    path = paths.config_dir / "deployment_policy.json"
+    original = json.dumps({"schema_version": "deployment-policy.v1", "revision": 7,
+                           "runtime_guards": {"main_agent_auto_resume_attempt_limit": 3,
+                                              "repeat_fail_threshold": 12}}).encode()
+    path.write_bytes(original)
+    policy = policy_module.load_deployment_policy(trusted_host_paths=paths)
+    assert policy.to_dict()["runtime_guards"] == {"repeat_fail_threshold": 12}
+    assert "main_agent_auto_resume_attempt_limit" not in policy.runtime_guards.values
+    assert path.read_bytes() == original

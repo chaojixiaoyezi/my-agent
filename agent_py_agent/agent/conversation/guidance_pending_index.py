@@ -29,7 +29,6 @@ from .observation_index import (
     _directory_stamp,
     _forget_schema,
     _identity,
-    _legacy_slice,
     _ObservationReadSnapshotChanged,
     _quiet_sources_settled,
     _reader,
@@ -98,9 +97,8 @@ class GuidancePendingIndex(ObservationIndex):
 
     def _projection_rebuild_proof(self):
         journal = _identity(self.journal_path)
-        legacy = _identity(self.storage.guidance_delivered_path)
         directory = _directory_stamp(self.storage.root)
-        return (journal, legacy, directory[:2]) if directory and (journal or legacy) else None
+        return (journal, directory[:2]) if directory and journal else None
 
     # LLM: S3-11b：工厂只开连接、设行工厂（固定设置），不执行 SQL，作用域命中或停放借出时不调用它也不缺任何借用状态；
     #   每次借用的 busy_timeout、synchronous 与安装核对都在 _prepare_bounded。
@@ -155,51 +153,6 @@ class GuidancePendingIndex(ObservationIndex):
         conn.executemany('INSERT INTO acks VALUES (?,?) ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE acks.at<=0', pairs)
         conn.executemany("DELETE FROM pending WHERE id=? AND ? > 0 AND EXISTS (SELECT 1 FROM entries e WHERE e.id=pending.id AND e.dedupe='')", pairs)
 
-    # LLM: 原delivered锁必须保留try-lock；legacy只读且每次最多128项，游标与追加日志投影同事务。
-    # 函数用途: 迁移旧送达map的一个固定切片。
-    def _legacy_guidance(self, conn, work, *, blocking=True, deadline=None):
-        path = self.storage.guidance_delivered_path
-        with locked_json_path(path, blocking=blocking):
-            check_io_deadline(deadline)
-            identity = _identity(path)
-            stamp = json.dumps(identity)
-            previous = self._get(conn, 'legacy_stamp', '')
-            offset = int(self._get(conn, 'legacy_offset'))
-            complete = self._get(conn, 'legacy_complete') == '1'
-            if identity is None:
-                if previous not in ('', 'null') and offset and not complete:
-                    raise DataCorruptionError('unfinished guidance delivered map is missing')
-                self._put(conn, 'legacy_stamp', stamp)
-                self._put(conn, 'legacy_complete', 1)
-                return True
-            if previous != stamp:
-                offset, complete = 0, False
-            if complete:
-                return True
-            pairs, after, complete, consumed = _legacy_slice(path, offset)
-            if _identity(path) != identity:
-                raise GuidanceIndexIncomplete('guidance delivered map changed during migration')
-            valid = []
-            for key, raw in pairs:
-                try:
-                    value = float(raw or 0)
-                except (ValueError, TypeError):
-                    continue
-                if math.isfinite(value) and value > 0:
-                    row = conn.execute('SELECT at FROM acks WHERE id=?', (key,)).fetchone()
-                    if not row or row[0] <= 0:
-                        valid.append((key, value))
-            if valid:
-                check_io_deadline(deadline)
-                end, _written = self._append(valid)
-                self._install(conn, valid)
-                self._journal_checkpoint(conn, end)
-            self._put(conn, 'legacy_stamp', stamp)
-            self._put(conn, 'legacy_offset', after)
-            self._put(conn, 'legacy_complete', int(complete))
-            work['bytes_read'] += consumed
-            return complete
-
     # LLM: 只有独立日志已fsync才移动投影游标；崩溃重放保持幂等。
     # 函数用途: 保存退休日志精确位置和身份。
     def _journal_checkpoint(self, conn, end):
@@ -210,12 +163,10 @@ class GuidancePendingIndex(ObservationIndex):
 
     # LLM: 每次最多恢复一个日志切片和一个legacy切片；未知ID只有两源追平才可当未退休。
     # 函数用途: 推进退休事实恢复并返回完整性。
-    def _prepare_acks(self, conn, *, blocking=True, deadline=None):
+    def _prepare_acks(self, conn, *, deadline=None):
         work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
         complete = self._sync(conn, work)
         check_io_deadline(deadline)
-        if complete:
-            complete = self._legacy_guidance(conn, work, blocking=blocking, deadline=deadline)
         self.last_work = work
         return complete
 
@@ -243,7 +194,7 @@ class GuidancePendingIndex(ObservationIndex):
             break
         check_io_deadline(deadline)
         with self._connection(blocking=blocking, deadline=deadline) as conn:
-            complete = self._prepare_acks(conn, blocking=blocking, deadline=deadline)
+            complete = self._prepare_acks(conn, deadline=deadline)
             found = self._lookup(conn, ids)
         if not complete and any(key not in found for key in ids):
             raise GuidanceIndexIncomplete('guidance delivered recovery is partial')
@@ -251,8 +202,7 @@ class GuidancePendingIndex(ObservationIndex):
 
     def _acks_current(self, conn):
         return (self._get(conn, 'generation', '') == 'guidance_pending.v1'
-                and self._journal_current(conn)
-                and self._legacy_current(conn, self.storage.guidance_delivered_path))
+                and self._journal_current(conn))
 
     # LLM: ack只受新日志恢复约束，不依赖整个legacy map；重复正ack不追加，不重写旧map。
     # 函数用途: 持久退休明确指定的内部消息ID。
@@ -692,7 +642,7 @@ class GuidancePendingIndex(ObservationIndex):
 
     def _quiet_signature(self, scope):
         target_type, target_id, _limit, _include_delivered = scope
-        return (_identity(self.journal_path), _identity(self.storage.guidance_delivered_path),
+        return (_identity(self.journal_path),
                 _identity(self.storage.guidance_path(target_type, target_id)),
                 _directory_stamp(self.dirty_dir))
 

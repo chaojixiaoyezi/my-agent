@@ -29,7 +29,6 @@ from ..common.directory_lock import locked_private_directory
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     locked_json_path,
-    write_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
@@ -65,9 +64,9 @@ from .process_session_commit import (
     recover_process_commit,
 )
 from .process_session_records import (
-    LEGACY_PROCESS_SESSION_SCHEMA,
     MANAGED_PROCESS_SESSION_SCHEMAS,
     PROCESS_TERMINAL_STATUSES,
+    RetiredProcessRecord,
     merge_process_record,
     validate_process_record,
     validate_session_id,
@@ -576,6 +575,8 @@ class ProcessSessionTransaction:
                     reused_unverified = reused_unverified or unverified
                 if record is not None:
                     records.append(record)
+            except RetiredProcessRecord:
+                continue
             except (OSError, TypeError, ValueError) as exc:
                 report = process_session_error_report(exc, "process_session_store.validate", path=self.root / name)
                 report["coverage"] = "partial"
@@ -600,15 +601,6 @@ class ProcessSessionTransaction:
         if (not (self.root / f"{session_id}.json").exists()
                 and (self.root / "finished" / f"{session_id}.json").exists()):
             raise ProcessSessionRevisionConflict("archived process records are read-only")
-        if incoming["schema"] == LEGACY_PROCESS_SESSION_SCHEMA:
-            path = self.root / f"{incoming['session_id']}.json"
-            with locked_json_path(path):
-                existing = self.load(incoming["session_id"])
-                effective = merge_process_record(existing, incoming) if existing else incoming
-                write_json_file_atomic_unlocked(path, effective)
-                path.chmod(0o600)
-            self.list_changes[session_id] = effective
-            return effective
         existing, effective = self._prepare_managed(incoming)
         return self._commit([(existing, effective)]).records[0]
 
@@ -976,7 +968,10 @@ def _read_completion_candidate(root: Path, session_id: str) -> dict[str, object]
         return None
     if raw is None:
         return None
-    return _decode_active_process_record(session_id, raw)
+    try:
+        return _decode_active_process_record(session_id, raw)
+    except RetiredProcessRecord:
+        return None
 
 
 def _decode_active_process_record(session_id: str, raw: bytes) -> dict[str, object]:
@@ -1148,6 +1143,8 @@ class ProcessSessionStore:
                         if raw is not None:
                             read_bytes += len(raw)
                             row = _process_list_row(session_id, _decode_active_process_record(session_id, raw))
+                    except RetiredProcessRecord:
+                        pass
                     except ManagedFileReadLimitExceeded as exc:
                         if exc.observed_bytes <= min(max_bytes, _PROCESS_SESSION_RECORD_MAX_BYTES):
                             break
@@ -1309,7 +1306,10 @@ class ProcessSessionStore:
             if not self.root.exists():
                 return ProcessSessionLoadReport({})
             with self.transaction() as transaction:
-                return ProcessSessionLoadReport(transaction.load(session_id) or {})
+                try:
+                    return ProcessSessionLoadReport(transaction.load(session_id) or {})
+                except RetiredProcessRecord:
+                    return ProcessSessionLoadReport({})
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             return ProcessSessionLoadReport(
                 {}, process_session_error_report(exc, "process_session_store.load", path=self.root)
@@ -1406,6 +1406,8 @@ class ProcessSessionStore:
                             or _record_digest(record) != digest):
                         raise ValueError("process record differs from its writer-published projection")
                     records.append(record)
+                except RetiredProcessRecord:
+                    continue
                 except (OSError, TypeError, ValueError, RecursionError) as exc:
                     errors.append(process_session_error_report(
                         ProcessSessionScanIncomplete(f"page_record_{type(exc).__name__}"),

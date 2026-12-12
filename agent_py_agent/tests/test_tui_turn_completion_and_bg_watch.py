@@ -2241,15 +2241,11 @@ def test_b1r2_directory_growth_during_scan_cannot_claim_complete(tmp_path, monke
 # 函数用途: 构造无schema、合法v1/v4后台记录，不创建或启动真实进程。
 def _b1r3_payload(home, version):
     from agent_py_agent.agent.tooling.process_session_records import (
-        LEGACY_PROCESS_SESSION_SCHEMA,
         PROCESS_SESSION_SCHEMA,
     )
 
     payload = {"session_id": "bg-corrupt", "status": "exited", "thread_id": "other-thread"}
-    if version == "legacy":
-        payload.update(schema=LEGACY_PROCESS_SESSION_SCHEMA, pid=99999999, pid_birth_token="fixture", started_at=1.0,
-                       access_scope={"owner_id": "fixture", "conversation_id": "other-thread", "owner_home": str(home)})
-    elif version == "managed":
+    if version == "managed":
         payload.update(schema=PROCESS_SESSION_SCHEMA, status="not_started", revision=0,
                        activation_scope=None, retain_until_consumed=False,
                        access_scope={"owner_id": "fixture", "conversation_id": "other-thread", "owner_home": str(home)},
@@ -2267,7 +2263,7 @@ def _b1r3_payload(home, version):
 
 # LLM: 三种版本均保留原拒绝、文件不变与ValueError兼容断言；owner字段另须携带明确拒绝双字段。
 # 函数用途: 验证全量归属反例及owner分类不会误标其它字段。
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("location", [None, "metadata"])
 @pytest.mark.parametrize("field", ["thread_id", "conversation_id", "owner_home", "task_id", "request_id"])
 @pytest.mark.parametrize("value", [23, False, [], {}, " \t"])
@@ -2292,7 +2288,7 @@ def test_b1r3_normal_parse_rejects_invalid_attribution(tmp_path, version, locati
         bg._validate_session_payload(payload, path.stem, home)
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("location", ["access_scope", "execution_scope", "completion_target", "metadata", "scope"])
 @pytest.mark.parametrize("value", [False, 0, [], ""])
 def test_b1r3_normal_parse_rejects_present_nonmapping_scope(tmp_path, version, location, value):
@@ -2308,7 +2304,7 @@ def test_b1r3_normal_parse_rejects_present_nonmapping_scope(tmp_path, version, l
         bg._validate_session_payload(payload, "bg-corrupt", home)
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("field", ["thread_id", "conversation_id", "owner_home", "task_id", "request_id"])
 @pytest.mark.parametrize("difference", ["distinct", "whitespace"])
 def test_b1r3_normal_parse_rejects_conflicting_attribution(tmp_path, version, field, difference):
@@ -2326,7 +2322,7 @@ def test_b1r3_normal_parse_rejects_conflicting_attribution(tmp_path, version, fi
         bg._validate_session_payload(payload, "bg-corrupt", home)
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 def test_b1r3_valid_normal_records_remain_valid_and_filtered(tmp_path, version):
     home = tmp_path / "owner"
     root = _b1_records(home, count=1)
@@ -2398,7 +2394,7 @@ def test_b1r4_native_shared_mcp_does_not_poison_any_thread(tmp_path, version):
     assert bg._record_thread_id(payload) == "" and _files(home) == before
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("location", [None, "metadata"])
 @pytest.mark.parametrize("field", ["owner_id", "thread_id", "conversation_id", "owner_home", "task_id", "request_id"])
 def test_b1r4_normal_empty_strings_are_unbound(tmp_path, version, location, field):
@@ -2413,7 +2409,7 @@ def test_b1r4_normal_empty_strings_are_unbound(tmp_path, version, location, fiel
     assert bg.list_background_processes(home)["total"] == 2
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("location", [None, "access_scope", "execution_scope", "completion_target", "metadata", "scope", "activation_scope"])
 @pytest.mark.parametrize("value", [23, True, [], {}, " \t\n"])
 def test_b1r4_normal_owner_id_type_is_strict(tmp_path, version, location, value):
@@ -2433,7 +2429,7 @@ def test_b1r4_normal_owner_id_type_is_strict(tmp_path, version, location, value)
         bg._validate_session_payload(payload, "bg-corrupt", home)
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 def test_b1r4_top_level_owner_id_conflict_fails_closed(tmp_path, version):
     home = tmp_path / "owner"
     root = _b1_records(home, count=1)
@@ -2447,7 +2443,7 @@ def test_b1r4_top_level_owner_id_conflict_fails_closed(tmp_path, version):
         bg._validate_session_payload(payload, "bg-corrupt", home)
 
 
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("value", [False, [], "bad-scope"])
 def test_b1r4_activation_scope_requires_mapping_or_none(tmp_path, version, value):
     home = tmp_path / "owner"
@@ -2462,7 +2458,7 @@ def test_b1r4_activation_scope_requires_mapping_or_none(tmp_path, version, value
 
 
 @pytest.mark.parametrize("field", ["owner_id", "owner_home"])
-@pytest.mark.parametrize("version", ["schemaless", "legacy", "managed"])
+@pytest.mark.parametrize("version", ["schemaless", "managed"])
 def test_b1r4_activation_owner_conflict_is_not_ignored(tmp_path, field, version):
     home = tmp_path / "owner"
     root = _b1_records(home, count=1)

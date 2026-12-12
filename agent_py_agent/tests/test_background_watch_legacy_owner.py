@@ -13,71 +13,21 @@ from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope, Proce
 
 # LLM: 仅创建临时普通单链接v1文件，回传原字节与stat供零写入断言。
 # 函数用途: 准备历史进程读取样本，不启动或探测真实PID。
-def _legacy(home, *, value="", owner="local/main", thread="history", omit=False):
+def _record(home, *, owner="local/main", thread="history"):
     root = home / ".background_jobs/process_sessions"
     root.mkdir(parents=True, exist_ok=True)
-    access = {"owner_id": owner, "conversation_id": thread}
-    if not omit:
-        access["owner_home"] = value
-    payload = {"schema": "managed_process_session.v1", "session_id": "bg-legacy",
-               "pid": 123, "pid_birth_token": "historical-birth", "started_at": 100,
-               "finished_at": 200, "status": "exited", "command": "historical command",
-               "access_scope": access}
+    from agent_py_agent.tests.test_process_session_store import _running
+
+    payload = _running(
+        "bg-legacy", status="exited", finished_at=200, started_at=100,
+        access_scope={"owner_id": owner, "conversation_id": thread, "owner_home": str(home)},
+        execution_scope={"owner_home": str(home), "thread_id": thread, "root_task_id": "task",
+                         "run_id": "run", "attempt_id": "attempt"},
+    )
     path = root / "bg-legacy.json"
     path.write_text(json.dumps(payload))
     os.utime(path, (100, 100))
     return path, payload
-
-
-# LLM: 冷热两次必须保持原字节及元数据；跨线程过滤先于任何PID/日志访问。
-# 函数用途: 验证三种历史缺省home合法且不连坐健康线程。
-@pytest.mark.parametrize("value,omit", [("", False), (None, False), (None, True)])
-def test_r1_r2_legacy_empty_home_readonly_and_thread_filter(tmp_path, monkeypatch, value, omit):
-    home = tmp_path / "owners/local/main"
-    path, _ = _legacy(home, value=value, omit=omit)
-    before = (path.read_bytes(), path.stat())
-    monkeypatch.setattr(bg, "_managed_instance_still_live", lambda *a: pytest.fail("terminal or foreign PID probe"))
-    monkeypatch.setattr(bg, "_log_tail", lambda *a: pytest.fail("foreign log read"))
-    bg._clear_background_process_view_cache()
-    for _ in range(2):
-        other = bg.list_background_processes(home, thread_id="healthy")
-        assert other["projection_ok"] is True and other["errors"] == []
-        assert other["items"] == []
-        own = bg.list_background_processes(home, thread_id="history")
-        assert own["projection_ok"] is True
-        assert [row["session_id"] for row in own["items"]] == ["bg-legacy"]
-    assert (path.read_bytes(), path.stat()) == before
-    with pytest.raises(KeyError):
-        bg.inspect_background_process(home, "bg-legacy", thread_id="healthy")
-
-
-# LLM: 非字面缺省或外owner不能获v1豁免；保留原硬拒绝分类。
-# 函数用途: 验证空白、坏类型和错home拒绝。
-@pytest.mark.parametrize("value", [" ", 0, False, [], {}, "/different-owner"])
-def test_r4_legacy_invalid_home_remains_hard_rejection(tmp_path, value):
-    home = tmp_path / "owners/local/main"
-    _legacy(home, value=value)
-    result = bg.list_background_processes(home, thread_id="history")
-    assert not result["projection_ok"] and result["items"] == []
-    assert result["errors"][0]["error_code"] == "OWNER_MISMATCH"
-
-
-# LLM: ID不能来自v1转换或默认管理员猜测；原始声明必须与回验布局相同。
-# 函数用途: 验证坏owner或真实跨owner记录无法兼容。
-@pytest.mark.parametrize("owner", ["local/other", "", " ", None, 123, [], {}])
-def test_r4_legacy_owner_must_match_trusted_layout(tmp_path, owner):
-    home = tmp_path / "owners/local/main"
-    _legacy(home, owner=owner)
-    result = bg.list_background_processes(home, thread_id="history")
-    assert not result["projection_ok"] and not result["items"]
-
-
-# LLM: basename近似不是身份；无规范布局的旧入口保持保守拒绝。
-# 函数用途: 确认非规范home不能借历史缺省认领管理员。
-def test_r3_noncanonical_home_has_no_empty_home_compatibility(tmp_path):
-    home = tmp_path / "arbitrary-main"
-    _legacy(home)
-    assert not bg.list_background_processes(home, thread_id="history")["projection_ok"]
 
 
 # LLM: 纯构造准入先于任何Store/文件/进程动作，不以cwd补全缺失身份。
@@ -97,7 +47,7 @@ def test_r10_new_launch_rejects_missing_or_conflicting_home_before_side_effects(
 # 函数用途: 验证原入口与可信入口一致、冲突拒绝且详情不借旧缓存。
 def test_r3_r8_context_revalidation_and_detail(tmp_path):
     home = tmp_path / "owners/local/main"
-    path, payload = _legacy(home)
+    path, payload = _record(home)
     log = home / "history.log"
     log.write_text("one\ntwo\n")
     payload["output_file"] = str(log)
@@ -128,10 +78,10 @@ def test_r3_r8_context_revalidation_and_detail(tmp_path):
     ("providers/feishu/groups/group-a", "providers/feishu/groups/group-a")])
 def test_r3_owner_layout_roundtrip(tmp_path, parts, owner):
     home = tmp_path / "owners" / parts
-    _legacy(home, owner=owner)
+    _record(home, owner=owner)
     assert bg.list_background_processes(home, thread_id="history", expected_owner_id=owner)["projection_ok"]
     descendant = home / "nested"
-    _legacy(descendant, owner=owner)
+    _record(descendant, owner=owner)
     assert not bg.list_background_processes(descendant, thread_id="history")["projection_ok"]
 
 
@@ -141,7 +91,7 @@ def test_r3_owner_layout_roundtrip(tmp_path, parts, owner):
     {"metadata": {"owner_id": "local/other"}}, {"execution_scope": {"owner_home": ""}}])
 def test_r4_r7_full_native_validation_still_required(tmp_path, changes):
     home = tmp_path / "owners/local/main"
-    path, payload = _legacy(home)
+    path, payload = _record(home)
     payload.update(changes)
     path.write_text(json.dumps(payload))
     for _ in range(2):

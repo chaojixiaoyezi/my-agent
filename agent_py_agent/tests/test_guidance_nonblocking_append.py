@@ -23,7 +23,7 @@ def message(tmp_path):
     return store, payload
 
 
-@pytest.mark.parametrize('resource', ['dedupe', 'canonical_read', 'canonical_write', 'delivered',
+@pytest.mark.parametrize('resource', ['dedupe', 'canonical_read', 'canonical_write',
                                       'turn_read', 'turn_write', 'input_read', 'input_write', 'queue'])
 def test_nonblocking_append_releases_its_locks_and_repairs_original_entry(message, resource):
     store, payload = message
@@ -32,13 +32,11 @@ def test_nonblocking_append_releases_its_locks_and_repairs_original_entry(messag
     turn = storage.guidance_turn_index_path('turn', 'key')
     input_ref = storage.guidance_input_index_path('input')
     lock_path = {'dedupe': canonical.with_name('.' + canonical.name + '.transition'),
-                 'canonical_read': canonical, 'canonical_write': canonical, 'delivered': storage.guidance_delivered_path,
+                 'canonical_read': canonical, 'canonical_write': canonical,
                  'turn_read': turn, 'turn_write': turn, 'input_read': input_ref, 'input_write': input_ref,
                  'queue': storage.guidance_path('request', 'turn')}[resource]
-    if resource in {'canonical_read', 'delivered', 'turn_read', 'input_read'}:
+    if resource in {'canonical_read', 'turn_read', 'input_read'}:
         store.guidance.append_once(payload, dedupe_key='key')
-    if resource == 'delivered':
-        write_json_file_atomic(lock_path, {})
     if resource == 'dedupe':
         lock = locked_file_transition(lock_path)
     elif resource.endswith('_write') or resource == 'queue':

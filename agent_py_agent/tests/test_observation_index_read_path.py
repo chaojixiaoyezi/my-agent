@@ -289,21 +289,6 @@ def test_unprojected_ack_replays_before_answering(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.parametrize('kind', ['observation', 'guidance'])
-def test_changed_legacy_fact_invalidates_quiet_and_read_snapshot(tmp_path, kind):
-    store = ConversationStore(tmp_path / 'conversations')
-    index = _index(store, kind)
-    _ack(index, kind, ['known'])
-    assert _query(index, kind) == []
-    path = (store.storage.observation_handled_path if kind == 'observation'
-            else store.storage.guidance_delivered_path)
-    path.write_text('{"legacy": 30}', encoding='utf-8')
-    with sqlite3.connect(index.path) as keeper:
-        keeper.execute('SELECT 1 FROM meta').fetchone()
-        assert _lookup(index, kind, ['legacy']) == {'legacy': 30}
-    assert _query(index, kind) == []
-
-
-@pytest.mark.parametrize('kind', ['observation', 'guidance'])
 def test_read_deadline_still_applies_and_closes_connection(tmp_path, monkeypatch, kind):
     index = _index(ConversationStore(tmp_path / 'conversations'), kind)
     assert _query(index, kind) == []
@@ -367,7 +352,6 @@ def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch,
     thread = store.threads.get_or_create({'canonical_user_id': 'u', 'channel': owner.provider,
         'channel_conversation_id': 'c', 'channel_user_id': 'u', 'now': 1}).thread_id
     first = store.observations.append({'thread_id': thread, 'requires_main_agent': True})
-    store.storage.observation_handled_path.write_text('{"legacy": 10}', encoding='utf-8')
     index.ack(['journal'], 20)
     assert index.maintenance()['coverage'] == 'complete'
     assert [event.observation_id for event in index.pending(20)] == [first.observation_id]
@@ -379,7 +363,7 @@ def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch,
     new_dev = index.journal_path.lstat().st_dev
     old_dev = new_dev + 1
     with index._connection() as conn:
-        for key in ('journal_identity', 'journal_stamp', 'legacy_stamp'):
+        for key in ('journal_identity', 'journal_stamp'):
             saved = json.loads(index._get(conn, key))
             index._put(conn, key, json.dumps([old_dev, *saved[1:]]))
         _, separator, suffix = index._get(conn, 'directory').partition(':')
@@ -387,7 +371,7 @@ def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch,
         (saved_source,) = conn.execute('SELECT stamp FROM sources').fetchone()
         conn.execute('UPDATE sources SET stamp=?', (json.dumps([old_dev, *json.loads(saved_source)[1:]]),))
         expected_cursors = {key: index._get(conn, key) for key in (
-            'directory_offset', 'directory_complete', 'legacy_offset', 'legacy_complete',
+            'directory_offset', 'directory_complete',
         )}
 
     if append:
@@ -400,7 +384,6 @@ def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch,
         pytest.fail('仅设备号变化不应重扫观察目录')
 
     with monkeypatch.context() as checked:
-        checked.setattr(observation_module, '_legacy_slice', no_discovery)
         checked.setattr(observation_module.os, 'scandir', no_discovery)
         restarted = ConversationStore(store.storage.root, initialize=False).observations._index
         work = restarted.maintenance()
@@ -412,14 +395,14 @@ def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch,
     if second is not None:
         expected_events.add(second.observation_id)
     assert {event.observation_id for event in restarted.pending(20)} == expected_events
-    assert restarted.handled(['journal', 'legacy', 'late']) == (
-        {'journal': 20, 'legacy': 10, 'late': 30} if append else {'journal': 20, 'legacy': 10}
+    assert restarted.handled(['journal', 'late']) == (
+        {'journal': 20, 'late': 30} if append else {'journal': 20}
     )
     with restarted._connection() as conn:
         assert {key: restarted._get(conn, key) for key in expected_cursors} == expected_cursors
         assert int(restarted._get(conn, 'journal_offset')) == restarted.journal_path.stat().st_size
         assert restarted._get(conn, 'directory').startswith(f'{new_dev}:')
-        for key in ('journal_identity', 'journal_stamp', 'legacy_stamp'):
+        for key in ('journal_identity', 'journal_stamp'):
             assert json.loads(restarted._get(conn, key))[0] == new_dev
         stamp, offset, complete = conn.execute('SELECT stamp, offset, complete FROM sources').fetchone()
         assert json.loads(stamp)[0] == new_dev

@@ -1,8 +1,7 @@
 # LLM: SQLite 只作定位；新 ack 的权威是独立私有追加日志，损坏投影可按持久字节游标重放。
-# 模块用途: 按 ID 保存确认并以固定切片迁移 legacy 和观察账，不在热路读取或改写整图。
+# 模块用途: 按 ID 保存确认并以固定切片索引观察账，不在热路读取或改写整图。
 from __future__ import annotations
 
-import codecs
 import errno
 import itertools
 import json
@@ -191,59 +190,6 @@ def _reader(path):
         os.close(fd)
 
 
-# LLM: 只解析一段顶层 flat map，游标位于键值对后；超大单项不放宽全局 1MiB 限制。
-# 函数用途: 在 64KiB/128 项上限内读取 legacy JSON 对象的下一切片。
-def _legacy_slice(path, offset):
-    with _reader(path) as handle:
-        handle.seek(offset)
-        raw = handle.read(65536)
-        eof = handle.tell() == os.fstat(handle.fileno()).st_size
-    text = codecs.getincrementaldecoder("utf-8")().decode(raw, final=eof)
-    decoder = json.JSONDecoder()
-    pos, pairs = 0, []
-    if offset == 0:
-        pos = len(text) - len(text.lstrip())
-        if text[pos:pos + 1] != "{":
-            raise ObservationIndexError("legacy observation handled map is not an object")
-        pos += 1
-    committed = pos
-    for _ in range(128):
-        start = pos
-        pos = len(text) - len(text[pos:].lstrip())
-        if text[pos:pos + 1] == "}":
-            if text[pos + 1:].strip() or not eof:
-                raise ObservationIndexError("legacy observation handled map has trailing data")
-            return pairs, offset + len(raw), True, len(raw)
-        if offset or pairs:
-            if text[pos:pos + 1] != ",":
-                if not eof and pairs:
-                    break
-                raise ObservationIndexError("legacy observation handled separator is invalid")
-            pos += 1
-            pos = len(text) - len(text[pos:].lstrip())
-        try:
-            key, pos = decoder.raw_decode(text, pos)
-            if not isinstance(key, str):
-                raise ObservationIndexError("legacy observation handled ID is invalid")
-            pos = len(text) - len(text[pos:].lstrip())
-            if text[pos:pos + 1] != ":":
-                raise ObservationIndexError("legacy observation handled value is invalid")
-            pos += 1
-            pos = len(text) - len(text[pos:].lstrip())
-            value, pos = decoder.raw_decode(text, pos)
-            # 读取块恰好在数字中间时不能提前接受其前缀。
-            if pos == len(text) and not eof:
-                raise json.JSONDecodeError("incomplete value", text, pos)
-        except (ValueError, IndexError) as exc:
-            if not eof and pairs:
-                pos = start
-                break
-            raise ObservationIndexError("legacy observation handled map is unreadable or an entry exceeds 64KiB") from exc
-        pairs.append((key, value))
-        committed = pos
-    return pairs, offset + len(text[:committed].encode("utf-8")), False, len(raw)
-
-
 # LLM: 同 owner 的投影与 ack 日志用相同锁序；派生表可丢弃，独立确认日志绝不截断。
 # 类用途: 提供精确确认、只读迁移和 pending 候选索引。
 class ObservationIndex:
@@ -287,9 +233,8 @@ class ObservationIndex:
         if hasattr(self, 'source'):
             return _identity(self.source)
         journal = _identity(self.journal_path)
-        legacy = _identity(self.storage.observation_handled_path)
         directory = _directory_stamp(self.storage.observations_dir)
-        return (journal, legacy, directory) if directory and (journal or legacy) else None
+        return (journal, directory) if directory and journal else None
 
     # LLM: ack 与 pending 同事务更新；全局及 thread 两种访问均有匹配的排序索引。
     # 函数用途: 初始化私有 WAL 数据库。
@@ -537,12 +482,8 @@ class ObservationIndex:
                 and self._get(conn, "journal_identity", "") == json.dumps(identity[:2])
                 and self._get(conn, "journal_stamp", "") == json.dumps(identity))
 
-    def _legacy_current(self, conn, path):
-        return (self._get(conn, "legacy_complete") == "1"
-                and self._get(conn, "legacy_stamp", "") == json.dumps(_identity(path)))
-
     def _quiet_signature(self, scope=None):
-        return (_identity(self.journal_path), _identity(self.storage.observation_handled_path),
+        return (_identity(self.journal_path),
                 _directory_stamp(self.storage.observations_dir))
 
     # LLM: 同一回合轮流询问多个 scope（插话的 thread/request/agent_run/task 目标、观察的不同 wake）；单槽空结果
@@ -729,57 +670,6 @@ class ObservationIndex:
         work["json_decodes"] += len(pairs)
         return offset + consumed == identity[2]
 
-    # LLM: legacy 永远只读；有效确认追加到独立日志后才移动游标，重放不会撤销或重写既有确认。
-    # 函数用途: 迁移下一批旧 flat map，返回是否已完整覆盖。
-    def _legacy(self, conn, work):
-        path = self.storage.observation_handled_path
-        identity = _identity(path)
-        stamp = json.dumps(identity)
-        previous = self._get(conn, "legacy_stamp", "")
-        offset = int(self._get(conn, "legacy_offset"))
-        complete = self._get(conn, "legacy_complete") == "1"
-        if identity is None:
-            if previous and offset and not complete:
-                raise ObservationIndexError("unfinished legacy observation map is missing")
-            self._put(conn, "legacy_stamp", stamp)
-            self._put(conn, "legacy_complete", 1)
-            return True
-        if previous != stamp:
-            saved = json.loads(previous) if previous else None
-            if saved and offset <= identity[2] and _unchanged_after_remount(path, saved, identity):
-                self._put(conn, "legacy_stamp", stamp)
-            else:
-                offset, complete = 0, False
-        if complete:
-            return True
-        pairs, after, complete, consumed = _legacy_slice(path, offset)
-        if _identity(path) != identity:
-            raise ObservationIndexIncomplete("legacy observation map changed during migration")
-        valid = []
-        for key, raw in pairs:
-            try:
-                value = float(raw or 0)
-            except (ValueError, TypeError):
-                continue
-            if math.isfinite(value) and value > 0:
-                existing = conn.execute("SELECT at FROM acks WHERE id=?", (key,)).fetchone()
-                if not existing or existing[0] <= 0:
-                    valid.append((key, value))
-        if valid:
-            end, written = self._append(valid)
-            self._install(conn, valid)
-            self._put(conn, "journal_offset", end)
-            journal = _identity(self.journal_path)
-            self._put(conn, "journal_identity", json.dumps(journal[:2]))
-            self._put(conn, "journal_stamp", json.dumps(journal))
-            work["bytes_written"] += written
-        self._put(conn, "legacy_stamp", stamp)
-        self._put(conn, "legacy_offset", after)
-        self._put(conn, "legacy_complete", int(complete))
-        work["bytes_read"] += consumed
-        work["json_decodes"] += len(pairs) * 2
-        return complete
-
     # LLM: 对有限 ID 列表逐主键查询；不创建与历史等大的 dict 或 IN 参数列表。
     # 函数用途: 查询请求涉及的 ack 时间。
     def _lookup(self, conn, ids):
@@ -817,7 +707,7 @@ class ObservationIndex:
 
     # LLM: 已持久确认的 ID 不受旧 map 缺失/损坏影响；unknown 必须先完成 bounded 迁移才能当作未处理。
     # 函数用途: 为当前候选读取精确处理时间。
-    def handled(self, ids, *, include_legacy=True):
+    def handled(self, ids):
         ids = list(dict.fromkeys(ids))
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         complete, result = False, {}
@@ -826,10 +716,7 @@ class ObservationIndex:
             try:
                 with self._read_connection() as conn:
                     if conn is not None and self._journal_current(conn):
-                        candidate = self._lookup(conn, ids)
-                        if (not include_legacy or all(candidate.get(key, 0) > 0 for key in ids)
-                                or self._legacy_current(conn, self.storage.observation_handled_path)):
-                            fast_result = candidate
+                        fast_result = self._lookup(conn, ids)
             except _ObservationReadSnapshotChanged:
                 continue
             if fast_result is not None:
@@ -837,24 +724,12 @@ class ObservationIndex:
                 return fast_result
             break
         with self._connection() as conn:
-            synced = self._sync(conn, work)
-            result = self._lookup(conn, ids)
-            complete = synced and (not include_legacy or all(result.get(key, 0) > 0 for key in ids) or self._legacy(conn, work))
-            if complete:
-                result = self._lookup(conn, ids)
+            complete = self._sync(conn, work)
+            result = self._lookup(conn, ids) if complete else {}
         self.last_work = work
         if not complete:
-            raise ObservationIndexIncomplete("legacy observation ack coverage is partial; retry continues its cursor")
+            raise ObservationIndexIncomplete("observation ack coverage is partial; retry continues its cursor")
         return result
-
-    # LLM: 小 legacy 快照可做本轮精确查找，迁移仍走相同固定批次与持久游标，不整图改写。
-    # 函数用途: 仅推进 ack 迁移，不读取观察历史。
-    def migrate_legacy(self):
-        work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
-        with self._connection() as conn:
-            complete = self._sync(conn, work) and self._legacy(conn, work)
-        self.last_work = work
-        return complete
 
     def _directory_stamp_str(self):
         try:
@@ -1042,11 +917,10 @@ class ObservationIndex:
             fast_work = None
             try:
                 with self._read_connection(blocking=False) as conn:
-                    if (conn is not None and self._sources_current_readonly(conn, persist_remap=True)
-                            and self._legacy_current(conn, self.storage.observation_handled_path)):
+                    if conn is not None and self._sources_current_readonly(conn, persist_remap=True):
                         fast_work = {
                             "bytes_read": 0, "bytes_written": 0, "json_decodes": 0,
-                            "load_errors": [], "legacy_offset": int(self._get(conn, "legacy_offset")),
+                            "load_errors": [],
                             "coverage": "complete",
                         }
             except _ObservationReadSnapshotChanged:
@@ -1066,12 +940,10 @@ class ObservationIndex:
         with self._connection() as conn:
             try:
                 synced = self._sync(conn, work)
-                legacy = self._legacy(conn, work) if synced else False
                 sources = self._refresh(conn, work) if synced else False
-                complete = synced and legacy and sources
+                complete = synced and sources
             except ObservationIndexError as exc:
                 work["load_errors"].append({"message": str(exc), "type": type(exc).__name__})
-            work["legacy_offset"] = int(self._get(conn, "legacy_offset"))
         work["coverage"] = "complete" if complete else "partial"
         self.last_work = work
         return work
@@ -1130,54 +1002,52 @@ class ObservationIndex:
                     options["confirm_schema"] = self._planning_schema_ready
                 with self._read_connection(blocking=False, **options) as conn:
                     if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
-                        probe = self._candidates(conn, 1, wake, thread_id)
-                        if not probe or self._legacy_current(conn, self.storage.observation_handled_path):
-                            rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
-                            fast_cursor = None
-                            if paging and len(rows) > limit:
-                                rows = rows[:limit]
-                                fast_cursor = (rows[-1]["due"], rows[-1]["id"])
-                            fast_result = []
-                            fast_ok = True
-                            last = None
-                            for row in rows:
-                                if deadline is not None and time.monotonic() >= deadline:
-                                    if last is None:
-                                        raise ObservationIndexIncomplete("observation planning deadline expired")
-                                    fast_cursor = (last["due"], last["id"])
-                                    break
-                                last = row
-                                ack = conn.execute("SELECT at FROM acks WHERE id=?", (row["id"],)).fetchone()
-                                if ack and ack[0] > 0:
-                                    continue
-                                path = self.storage.observations_dir / row["path"]
-                                try:
-                                    with _reader(path) as handle:
-                                        handle.seek(row["offset"])
-                                        raw = handle.read(row["length"])
-                                    work["bytes_read"] += len(raw)
-                                    work["json_decodes"] += 1
-                                    event = ObservationEvent.from_dict(json.loads(raw))
-                                except (FileNotFoundError, ObservationIndexError, ValueError, TypeError, KeyError):
-                                    fast_ok = False
-                                    break
-                                if (event.observation_id != row["id"]
-                                        or (thread_id is not None and event.thread_id != thread_id)):
-                                    fast_ok = False
-                                    break
-                                if event.handled_at <= 0 and ((wake is not None and event.wake_signal_id == wake) or
-                                                               (wake is None and (event.requires_main_agent or event.requires_llm_report))):
-                                    fast_result.append(event)
-                                else:
-                                    fast_ok = False
-                                    break
-                            if fast_ok:
-                                fast_payload = (
-                                    fast_result,
-                                    fast_cursor,
-                                    len(rows),
-                                    min((row["due"] for row in rows), default=math.inf),
-                                )
+                        rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
+                        fast_cursor = None
+                        if paging and len(rows) > limit:
+                            rows = rows[:limit]
+                            fast_cursor = (rows[-1]["due"], rows[-1]["id"])
+                        fast_result = []
+                        fast_ok = True
+                        last = None
+                        for row in rows:
+                            if deadline is not None and time.monotonic() >= deadline:
+                                if last is None:
+                                    raise ObservationIndexIncomplete("observation planning deadline expired")
+                                fast_cursor = (last["due"], last["id"])
+                                break
+                            last = row
+                            ack = conn.execute("SELECT at FROM acks WHERE id=?", (row["id"],)).fetchone()
+                            if ack and ack[0] > 0:
+                                continue
+                            path = self.storage.observations_dir / row["path"]
+                            try:
+                                with _reader(path) as handle:
+                                    handle.seek(row["offset"])
+                                    raw = handle.read(row["length"])
+                                work["bytes_read"] += len(raw)
+                                work["json_decodes"] += 1
+                                event = ObservationEvent.from_dict(json.loads(raw))
+                            except (FileNotFoundError, ObservationIndexError, ValueError, TypeError, KeyError):
+                                fast_ok = False
+                                break
+                            if (event.observation_id != row["id"]
+                                    or (thread_id is not None and event.thread_id != thread_id)):
+                                fast_ok = False
+                                break
+                            if event.handled_at <= 0 and ((wake is not None and event.wake_signal_id == wake) or
+                                                           (wake is None and (event.requires_main_agent or event.requires_llm_report))):
+                                fast_result.append(event)
+                            else:
+                                fast_ok = False
+                                break
+                        if fast_ok:
+                            fast_payload = (
+                                fast_result,
+                                fast_cursor,
+                                len(rows),
+                                min((row["due"] for row in rows), default=math.inf),
+                            )
             except _ObservationReadSnapshotChanged:
                 continue
             except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
@@ -1205,12 +1075,9 @@ class ObservationIndex:
         with self._connection() as conn:
             synced = self._sync(conn, work)
             sources = self._refresh(conn, work) if synced else False
-            rows = self._candidates(conn, 1, wake, thread_id)
-            # 没有候选也必须推进 migration；现代 ack 已知完整时才可忽略坏旧图。
-            legacy = self._legacy(conn, work) if synced and rows else True
-            complete = synced and sources and legacy
+            rows = []
+            complete = synced and sources
             if complete:
-                # 本批 legacy 可能刚移除前页 handled 引用，重取同一个有界页面，不能误报空待处理。
                 rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
                 if paging and len(rows) > limit:
                     rows = rows[:limit]

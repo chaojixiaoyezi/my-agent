@@ -12,32 +12,6 @@ from agent_py_agent.tests.test_s2_9_usage_index_connection_lifetime import _requ
 from agent_py_agent.tests.test_s8_4_owner_usage_index_merge import _make_legacy, _store
 
 
-# 函数用途: 本线程没有自己的原账（同目录别的线程有）时，旧库退役在改写投影之前就延期，旧库原样保留。
-def test_q08_retirement_without_its_own_ledger_defers_before_touching_the_projection(tmp_path, monkeypatch):
-    usage, (sibling, orphan) = _store(tmp_path / "owner", 2)
-    try:
-        usage.append_once(_request(sibling, 1))
-        index = _make_legacy(usage, orphan)
-        # 构造旧库时触发的窗口维护可能仍持原账锁，先等它完成再删除原账。
-        assert usage.wait_window_sources(10)
-        index.source.unlink()
-        assert index._projection_rebuild_proof() == {"siblings": True}
-        prepared = []
-
-        # 函数用途: 记下投影是否被准备（改写）。
-        def prepare(*args, **kwargs):
-            prepared.append(args)
-            return True
-
-        monkeypatch.setattr(index, "prepare", prepare)
-        before = index.legacy_path.read_bytes()
-        result = owner_usage_index.migrate_and_retire_legacy_thread_usage_db(index.source, index.thread_id, index)
-        assert result == {"status": "deferred", "reason": "coverage_incomplete"}
-        assert prepared == [] and index.legacy_path.read_bytes() == before
-    finally:
-        assert usage.wait_window_sources(10)
-
-
 # 函数用途: 冷播种时同名同长但摘要不同的封存段、没有摘要的旧映射都撤下从头重放；摘要相同的保留原进度与定位。
 def test_q07_seed_replays_same_size_segments_whose_digest_changed(tmp_path):
     usage, [thread_id] = _store(tmp_path / "owner", 1)

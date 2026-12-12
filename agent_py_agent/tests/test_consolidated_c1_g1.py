@@ -79,9 +79,6 @@ from agent_py_agent.agent.subagents.run_budget import (
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndexUnavailable,
 )
-from agent_py_agent.agent.subagents.services.recovery.orchestrator import (
-    RecoveryOrchestrationRequest,
-)
 from agent_py_agent.agent.tooling.package_build_tool import PackageBuildTool
 from agent_py_agent.agent.user_space.directory_paging import directory_page
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -191,7 +188,6 @@ def test_scoped_domain_reads_do_not_hydrate_unrelated_history(tmp_path, monkeypa
         lambda: manager.kernel_snapshot(SubagentKernelQuery(scope="conversation_thread", conversation_thread_id="thread-current")),
         lambda: manager.kernel_snapshot(SubagentKernelQuery(scope="task_workspace", task_workspace_dir=root.task_workspace_dir)),
         lambda: build_subagent_run_budget_report(SubagentRunBudgetRequest(manager, root_id=root.id)),
-        lambda: manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest(run_ids=[child.id])),
         lambda: prepare_subagent_stops(SimpleNamespace(subagents=manager), [CancelSubagentTaskRequest(root, "stop", False)]),
     )
     for number, operation in enumerate(operations):
@@ -283,8 +279,6 @@ def test_corrupt_selected_canonical_is_unknown_before_any_stop_signal(tmp_path, 
         prepare_subagent_stops(SimpleNamespace(subagents=manager), [CancelSubagentTaskRequest(task, "stop", False)])
     snapshot = manager.kernel_snapshot(SubagentKernelQuery(root_id=task.id))
     assert snapshot.load_errors and snapshot.warnings and snapshot.runs == []
-    report = manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest(run_ids=[task.id]))
-    assert report.load_errors and report.steps == []
 
 
 def test_partial_and_replaced_index_never_fall_back_to_owner_history(tmp_path, monkeypatch):
@@ -398,40 +392,6 @@ def test_failed_parent_and_reused_takeover_remain_in_exact_recovery_scope(tmp_pa
     result = manager.create_takeover_run(TakeoverRunRequest(source_run_id=source.id, reason="retry"))
     assert not result.created and result.takeover_run_id == replacement.id
     assert not any(run_id.startswith("history-") for run_id in reads)
-
-
-def test_retry_exhaustion_is_not_lost_when_recovery_hydrates_only_root(tmp_path):
-    from agent_py_agent.agent.capability.config import CapabilityConfig
-    from agent_py_agent.tests.test_opt_recovery_counters import _slice
-
-    manager = SubAgentManager(tmp_path)
-    manager.recovery_capability_config = lambda: CapabilityConfig(subagent_no_progress_attempt_limit=2)
-    task = manager.create_run(goal="耗尽重试", thought="", plan=[])
-    for number in (1, 2):
-        _slice(manager, task.id, number, failed=True)
-    report = manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest(run_ids=[task.id]))
-    assert report.steps[0].strategy_snapshot["no_progress_fuse"] is True
-    assert not report.steps[0].requires_dispatch
-
-
-def test_automatic_recovery_keeps_terminal_closeout_candidates_and_drops_completed_obligations(tmp_path, monkeypatch):
-    from agent_py_agent.agent.subagents.services.runtime_closeout import (
-        RUNTIME_CLOSEOUT_ATTR,
-        RUNTIME_CLOSEOUT_SCHEMA,
-    )
-
-    manager = SubAgentManager(tmp_path)
-    task = manager.create_run(goal="失败但收口未结", thought="", plan=[])
-    task.status = "FAILED"
-    task.attributes[RUNTIME_CLOSEOUT_ATTR] = {"schema_version": RUNTIME_CLOSEOUT_SCHEMA}
-    manager.save(task)
-    _r7_a_w6_history(manager, 100)
-    reads = _reads(manager, monkeypatch)
-    report = manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest())
-    assert [step.run_id for step in report.steps] == [task.id]
-    assert not any(run_id.startswith("history-") for run_id in reads)
-    manager.mutate(task.id, lambda current: current.attributes.pop(RUNTIME_CLOSEOUT_ATTR, None))
-    assert manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest()).steps == []
 
 
 def test_limited_probe_selects_ids_before_reading_real_work_orders(tmp_path, monkeypatch):

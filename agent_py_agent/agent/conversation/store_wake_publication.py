@@ -42,7 +42,6 @@ from .thread_ledger_segments import (
 from .wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
 
 _SCHEMA = "wake_dedupe.v2"
-_LEGACY_SCHEMA = "wake_dedupe.v1"
 # 发布记录字段：准备时观察账最后封存段号，配对观察跨封存段查找的下界。
 _SEALED_SEQ_FIELD = "observation_sealed_through_seq"
 _TASK_GUARDS = ContextVar("wake_task_responsibility_guards", default=())
@@ -428,6 +427,8 @@ def root_wake_pending(storage, roots, ignore_id, limit):
                 signal = _read_existing_identity(storage, wake_id)
                 if signal is None and key:
                     record = _read_record(storage.wake_dedupe_path(thread_id, key))
+                    if record and _is_retired_wake_receipt(record):
+                        continue
                     if record and record.get('phase') == 'prepared':
                         _, signal = _frozen_pair(record, thread_id, key)
                 if signal is None or (signal.wake_signal_id, signal.thread_id) != (wake_id, thread_id):
@@ -490,6 +491,10 @@ def _read_record(path: Path) -> dict[str, Any] | None:
     return payload
 
 
+def _is_retired_wake_receipt(record: dict[str, Any]) -> bool:
+    return record.get("schema_version") == "wake_dedupe.v1"
+
+
 # LLM: ID 必须符合原通用不透明身份合同，读取持久记录不能借路径字段跨出队列。
 # 函数用途: 从结构化记录建立信号对象并核对基本身份与状态。
 def _signal(payload: dict[str, Any]) -> WakeSignal:
@@ -530,22 +535,6 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
             raise DataCorruptionError("wake publication signal conflicts with frozen content")
         return existing
     return None
-
-
-# LLM: 同一观察 ID 只能对应一行完整原负载；原账损坏时不能追加后假报修复成功。
-#   观察账的所有写者（观察追加、配对发布、封段）都持该账原写锁整行写入；读者也持同一把锁，才不会把兄弟发布者
-#   正在追加的半行当成坏账（#207）。持锁仍读到的坏行/半行是真实损坏，照旧报错并带记录族与线程键。
-#   普通写者到阈值会把已确认的前缀封存进 archive 段（整份活动账也可能整体移入段里），所以活动账查不到时还要查封存段；
-#   旧回执没有发布准备时的段号下界，只能从新到旧逐段打开、找到即停（每个旧键迁移一次），途中缺段则保持未迁移可重试。
-# 函数用途: 在原观察账写锁内查固定事件，供旧版回执迁移使用；非阻塞发布只透传同一把锁的非阻塞语义。
-def _find_observation(storage: ConversationStorage, thread_id: str, observation_id: str,
-                      *, blocking: bool = True) -> ObservationEvent | None:
-    path = storage.observation_path(thread_id)
-    if not path.exists() and not archive_dir_for(path).exists():
-        return None
-    with locked_json_path(path, **({} if blocking else {"blocking": False})):
-        return (_find_observation_unlocked(path, thread_id, observation_id)
-                or _find_sealed_observation_unlocked(path, observation_id, after_seq=None))
 
 
 # LLM: 调用方必须已持该观察账原写锁（locked_json_path）；锁内不会有在途追加。发布安装先按写者同一协议封住崩溃残尾，
@@ -698,26 +687,6 @@ def _prepare(signal: WakeSignal, observation: ObservationEvent | None, retain_ha
     }
 
 
-# LLM: v1 只能从其已发布信号和原观察升级；缺失内容不准从新请求伪造，查询不执行迁移。
-# 函数用途: 在原锁内显式迁移健康的旧回执，保留旧信号身份及处理状态。
-def _migrate_legacy(storage: ConversationStorage, record: dict[str, Any], incoming: WakeSignal,
-                    *, paired: bool, retain_handled: bool, blocking: bool = True) -> dict[str, Any]:
-    if record.get("thread_id") != incoming.thread_id or record.get("dedupe_key") != incoming.dedupe_key:
-        raise DataCorruptionError("legacy wake receipt identity conflicts")
-    identity = str(record.get("wake_signal_id") or "")
-    validate_opaque_id(identity, kind="wake_signal_id")
-    existing = _read_existing_identity(storage, identity)
-    if existing is None or (existing.thread_id, existing.dedupe_key) != (incoming.thread_id, incoming.dedupe_key):
-        raise DataCorruptionError("legacy wake receipt has no matching signal")
-    observation = (_find_observation(storage, existing.thread_id, existing.observation_id, blocking=blocking)
-                   if paired else None)
-    if paired and (observation is None or observation.wake_signal_id != identity):
-        raise DataCorruptionError("legacy wake receipt has no complete paired observation")
-    migrated = {**_prepare(existing, observation, retain_handled), "phase": "published"}
-    migrated["migration"] = {"from_schema": _LEGACY_SCHEMA, "wake_signal_id": identity}
-    return migrated
-
-
 # LLM: 旧版回执和只读查询按原两个队列、handled、结案位置及结案归档查精确 ID，不全局猜同名或内容。
 # 函数用途: 读取一个旧信号身份，缺失与损坏保持不同结果。
 def _read_existing_identity(storage: ConversationStorage, identity: str) -> WakeSignal | None:
@@ -785,10 +754,10 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
     path = storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
     with signal_responsibility_guard(storage, signal, blocking=blocking), locked_file_transition(path, blocking=blocking):
         record = _read_record(path)
-        if record is not None and record.get("schema_version") == _LEGACY_SCHEMA:
-            record = _migrate_legacy(storage, record, signal, paired=observation is not None,
-                                     retain_handled=retain_handled, blocking=blocking)
-            write_private_json_file_atomic_unlocked(path, record)
+        if record is not None and _is_retired_wake_receipt(record):
+            # 旧收据保留原键占位，禁止覆盖或重新投递。
+            raise DataCorruptionError("wake dedupe key belongs to a retired receipt",
+                                      record_family="conversation.wakes", invariant="retired_wake_dedupe_key")
         if record is not None:
             previous_observation, frozen = _frozen_pair(record, signal.thread_id, signal.dedupe_key)
             if record["retain_handled"] != retain_handled or (previous_observation is None) != (observation is None):
@@ -833,15 +802,8 @@ def published_signal(storage: ConversationStorage, thread_id: str, key: str) -> 
         return None
     path = storage.wake_dedupe_path(thread_id, key)
     record = _read_record(path)
-    if record is None:
+    if record is None or _is_retired_wake_receipt(record):
         return None
-    if record.get("schema_version") == _LEGACY_SCHEMA:
-        if record.get("thread_id") != thread_id or record.get("dedupe_key") != key:
-            raise DataCorruptionError("legacy wake receipt identity conflicts")
-        signal = _read_existing_identity(storage, str(record.get("wake_signal_id") or ""))
-        if signal is None or (signal.thread_id, signal.dedupe_key) != (thread_id, key):
-            raise DataCorruptionError("legacy wake receipt has no matching signal")
-        return signal
     _, frozen = _frozen_pair(record, thread_id, key)
     if record["phase"] == "prepared":
         return None
@@ -860,21 +822,18 @@ def _task_locator_fact(storage, thread_id, task_id, locator):
         record = _read_record(storage.wake_dedupe_path(thread_id, key))
         if record is None:
             raise DataCorruptionError("task wake publication is missing")
-        if record.get("schema_version") == _LEGACY_SCHEMA:
-            if (record.get("thread_id"), record.get("dedupe_key"), record.get("wake_signal_id")) != (thread_id, key, wake_id):
-                raise DataCorruptionError("legacy task wake publication conflicts")
-            signal = _read_existing_identity(storage, wake_id)
-        else:
-            _, frozen = _frozen_pair(record, thread_id, key)
-            if frozen.wake_signal_id != wake_id:
-                # 上一代结案后同键可以再发布；只允许忽略准确旧ID的已结案引用。
-                previous = _read_existing_identity(storage, wake_id)
-                if previous is not None and previous.status != "pending":
-                    return None
-                raise DataCorruptionError("task wake locator identity conflicts")
-            signal = _installed_signal(storage, frozen)
-            if record["phase"] == "prepared" and signal is None:
-                signal, phase = frozen, "prepared"
+        if _is_retired_wake_receipt(record):
+            return None
+        _, frozen = _frozen_pair(record, thread_id, key)
+        if frozen.wake_signal_id != wake_id:
+            # 上一代结案后同键可以再发布；只允许忽略准确旧ID的已结案引用。
+            previous = _read_existing_identity(storage, wake_id)
+            if previous is not None and previous.status != "pending":
+                return None
+            raise DataCorruptionError("task wake locator identity conflicts")
+        signal = _installed_signal(storage, frozen)
+        if record["phase"] == "prepared" and signal is None:
+            signal, phase = frozen, "prepared"
     else:
         signal = _read_existing_identity(storage, wake_id)
     if signal is None:
@@ -919,10 +878,8 @@ def _projection_source(storage, path, *, receipt):
         signal = _signal(record)
         if path.stem != signal.wake_signal_id:
             raise DataCorruptionError("task wake filename identity conflicts")
-    elif record.get("schema_version") == _LEGACY_SCHEMA:
-        signal = _read_existing_identity(storage, str(record.get("wake_signal_id") or ""))
-        if signal is None or (signal.thread_id, signal.dedupe_key) != (record.get("thread_id"), record.get("dedupe_key")):
-            raise DataCorruptionError("legacy task publication has no canonical signal")
+    elif _is_retired_wake_receipt(record):
+        return None
     else:
         _, frozen = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
         if not (frozen.root_task_id or frozen.source_agent_id or session_task_identity(frozen)):

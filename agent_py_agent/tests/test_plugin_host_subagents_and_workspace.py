@@ -226,7 +226,8 @@ def test_git_projection_of_authorized_workspace(case, monkeypatch):
 def test_background_stop_uses_real_owner_store(case):
     root = process_session_store_root(case.root, case.root)
     store = ProcessSessionStore(root)
-    record = {"schema": "managed_process_session.v2", "session_id": "bg-unit-one", "revision": 0,
+    record = {"schema": "managed_process_session.v4", "session_id": "bg-unit-one", "revision": 0,
+              "activation_scope": None, "retain_until_consumed": False,
               "access_scope": {"owner_id": case.home.owner_id, "owner_home": str(case.root), "conversation_id": "thread-one"},
               "execution_scope": {"owner_home": str(case.root), "thread_id": "thread-one", "root_task_id": "root", "run_id": "run", "attempt_id": "attempt"},
               "completion_target": {}, "launcher_pid": os.getpid(), "launcher_birth_token": "unit-not-signalled",

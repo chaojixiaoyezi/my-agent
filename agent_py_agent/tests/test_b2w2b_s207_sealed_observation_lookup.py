@@ -143,37 +143,6 @@ def test_retry_after_seal_finds_the_sealed_observation_instead_of_appending_a_co
     assert opened == ["seg-000002.jsonl"]
 
 
-# 函数用途: 旧版 v1 回执的配对观察被确认并封存（部分前缀或整份活动账）后，新版再次发布在封存段找回原行并迁移到 v2。
-@pytest.mark.parametrize("seal", ["acknowledged_prefix", "whole_ledger"])
-def test_legacy_receipt_migrates_when_its_observation_was_sealed(tmp_path, seal):
-    store, thread = _parent(tmp_path)
-    observation, wake = _completion(thread.thread_id, "child-a")
-    original, signal = store.wakes.append_observation(observation, wake)
-    receipt = store.storage.wake_dedupe_path(thread.thread_id, wake["dedupe_key"])
-    # 旧写者（wake_dedupe.v1）落盘的回执只有这五个字段；信号与观察行同形。
-    receipt.write_text(json.dumps({"schema_version": "wake_dedupe.v1", "thread_id": signal.thread_id,
-                                   "dedupe_key": signal.dedupe_key, "wake_signal_id": signal.wake_signal_id,
-                                   "updated_at": signal.created_at}), encoding="utf-8")
-    ledger = store.storage.observation_path(thread.thread_id)
-    store.observations.mark_handled([original.observation_id], now=25.0)
-    if seal == "acknowledged_prefix":
-        _append_and_seal(store, thread.thread_id, "next independent observation")
-    else:
-        with json_io.locked_json_path(ledger):
-            assert seal_if_due(ledger, max_bytes=1) is not None
-        assert not ledger.exists()
-    assert _locations(ledger, original.observation_id) == {"seg-000001.jsonl": 1}
-
-    restarted = ConversationStore(store.storage.root)
-    returned, again = restarted.wakes.append_observation(observation, wake)
-
-    assert again.wake_signal_id == signal.wake_signal_id and returned == original
-    migrated = json.loads(receipt.read_text(encoding="utf-8"))
-    assert migrated["schema_version"] == "wake_dedupe.v2" and migrated["phase"] == "published"
-    assert migrated["migration"] == {"from_schema": "wake_dedupe.v1", "wake_signal_id": signal.wake_signal_id}
-    assert _locations(ledger, original.observation_id) == {"seg-000001.jsonl": 1}
-
-
 # 函数用途: 清单列出的封存段不见了即覆盖不完整：发布保持 prepared 并报可恢复错误，不追加副本，也不判坏账。
 def test_missing_sealed_segment_keeps_publication_prepared_without_a_copy(tmp_path, monkeypatch):
     store, thread = _parent(tmp_path)

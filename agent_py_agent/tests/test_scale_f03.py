@@ -25,10 +25,8 @@ def _store(root):
 
 # LLM: 旧格式使用长 ID 和缩进，确保 25k 案例确实跨过原 1MiB 上限。
 # 函数用途: 写只读迁移输入，返回原字节。
-def _legacy(store, count):
-    raw = json.dumps({f"obs-{i:032x}": 10 for i in range(count)}, indent=2).encode()
-    store.storage.observation_handled_path.write_bytes(raw)
-    return raw
+def _ack_history(store, count):
+    store.observations.mark_handled([f"obs-{i:032x}" for i in range(count)], now=10)
 
 
 # LLM: 每轮维护仍只跑产品固定切片；上限防止游标丢失形成无限循环。
@@ -40,26 +38,6 @@ def _drain(index):
         if result["coverage"] == "complete":
             return
     pytest.fail("migration cursor did not converge")
-
-
-# LLM: 固定 pending 数而增长已处理历史，ack 不能读取/重写 legacy 全图。
-# 函数用途: 在 0/1/8 × 1k/25k 规模检查实际 ack 和 pending。
-@pytest.mark.parametrize("history", [1000, 25000])
-@pytest.mark.parametrize("pending", [0, 1, 8])
-def test_ack_above_legacy_cap_and_pending_scale(tmp_path, history, pending):
-    store, thread = _store(tmp_path / "owner")
-    raw = _legacy(store, history)
-    if history == 25000:
-        assert len(raw) > 1024 * 1024
-    events = [store.observations.append({"thread_id": thread, "requires_main_agent": True,
-        "summary": str(i), "now": 20 + i}) for i in range(pending)]
-    store.observations.mark_handled(["fresh-ack"], now=40)
-    assert store.storage.observation_handled_path.read_bytes() == raw
-    _drain(store.observations._index)
-    for _ in range(4):
-        assert [e.observation_id for e in store.observations.unhandled_requiring_main()] == [e.observation_id for e in events]
-    store.observations.mark_handled([e.observation_id for e in events], now=50)
-    assert ConversationStore(store.storage.root).observations.unhandled_requiring_main() == []
 
 
 # LLM: 使用多个独立 store 和同步起跑，不能用 mock 替代文件锁和 SQLite 事务。
@@ -88,31 +66,9 @@ def test_concurrent_duplicate_ack_is_idempotent(tmp_path):
     assert store.observations.unhandled_requiring_main() == []
 
 
-# LLM: 未读到 legacy 尾部前必须显式 partial，不能将未知 ID 解释为未处理。
-# 函数用途: 验证固定字节切片、重启游标和只读 legacy。
-def test_legacy_resume_never_resurfaces_unmigrated_ack(tmp_path):
-    from agent_py_agent.agent.conversation.observation_index import ObservationIndexIncomplete
-    store, thread = _store(tmp_path / "owner")
-    raw = _legacy(store, 25000)
-    store.observations.append({"thread_id": thread, "_observation_id": f"obs-{24999:032x}",
-        "requires_main_agent": True})
-    with pytest.raises(ObservationIndexIncomplete):
-        store.observations.unhandled_requiring_main()
-    first = store.observations._index.maintenance()
-    assert first["coverage"] == "partial"
-    assert first["legacy_offset"] > 0
-    assert first["bytes_read"] <= 131072
-    restarted = ConversationStore(store.storage.root)
-    second = restarted.observations._index.maintenance()
-    assert second["legacy_offset"] > first["legacy_offset"]
-    _drain(restarted.observations._index)
-    assert restarted.observations.unhandled_requiring_main() == []
-    assert store.storage.observation_handled_path.read_bytes() == raw
-
-
 # LLM: 索引是可重建投影，独立 append-only ack journal 才是新确认事实源。
 # 函数用途: 验证投影损坏恢复不丢 ack，legacy 错误仍明确暴露。
-def test_corruption_rebuild_and_legacy_error(tmp_path):
+def test_corruption_rebuild_recovers_journal(tmp_path):
     from agent_py_agent.agent.conversation.observation_index import ObservationIndexError
     store, thread = _store(tmp_path / "owner")
     event = store.observations.append({"thread_id": thread, "requires_main_agent": True})
@@ -121,15 +77,6 @@ def test_corruption_rebuild_and_legacy_error(tmp_path):
     index.path.write_bytes(b"not sqlite")
     assert ConversationStore(store.storage.root).observations.unhandled_requiring_main() == []
     assert index.journal_path.exists()
-    legacy, thread = _store(tmp_path / "legacy")
-    legacy.observations.append({"thread_id": thread, "requires_main_agent": True})
-    legacy.storage.observation_handled_path.write_text("{broken")
-    with pytest.raises(ObservationIndexError):
-        legacy.observations.unhandled_requiring_main()
-    legacy.storage.observation_handled_path.write_text("{}")
-    assert len(legacy.observations.unhandled_requiring_main()) == 1
-
-
 # LLM: 真正增长观察 JSONL 和已处理 ID 两条历史轴；计数器只包真实 IO，不替代结果。
 # 函数用途: 证明常规 ack/pending 的读取字节、解析和 FD 不随历史增长。
 @pytest.mark.parametrize("history", [1000, 25000])
@@ -137,7 +84,7 @@ def test_corruption_rebuild_and_legacy_error(tmp_path):
 def test_real_history_io_and_fd_are_bounded(tmp_path, monkeypatch, history, pending):
     from agent_py_agent.agent.conversation import observation_index as module
     store, thread = _store(tmp_path / "owner")
-    _legacy(store, history)
+    _ack_history(store, history)
     path = store.storage.observation_path(thread)
     with path.open("w") as handle:
         for i in range(history):
@@ -375,7 +322,7 @@ def test_large_ack_journal_resumes_at_complete_record_boundaries(tmp_path, domai
     for _ in range(8):
         index = index_for(ConversationStore(store.storage.root))
         try:
-            found = (index.handled(ids, include_legacy=False) if domain == "observations"
+            found = (index.handled(ids) if domain == "observations"
                      else index.delivered_many(ids))
         except (ObservationIndexIncomplete, GuidanceIndexIncomplete):
             found = None
@@ -489,11 +436,11 @@ def test_ack_sync_checkpoints_opened_inode_after_concurrent_append(tmp_path, mon
 
     with monkeypatch.context() as patch:
         patch.setattr(module.os, "open", append_before_open)
-        assert index.handled(["first", "second"], include_legacy=False) == {"first": 10, "second": 20}
+        assert index.handled(["first", "second"]) == {"first": 10, "second": 20}
     assert appended == [True]
     # 同长权限刷新只改变 ctime，下一次查询仍须认可刚提交的精确确认。
     os.chmod(index.journal_path, 0o600)
-    assert index.handled(["first", "second"], include_legacy=False) == {"first": 10, "second": 20}
+    assert index.handled(["first", "second"]) == {"first": 10, "second": 20}
     with index._connection() as conn:
         assert index._journal_current(conn)
 
@@ -534,11 +481,11 @@ def test_ack_sync_retries_concurrently_completed_tail_from_line_start(tmp_path, 
     with monkeypatch.context() as patch:
         patch.setattr(module, "_reader", reader)
         with pytest.raises(module.ObservationIndexIncomplete):
-            index.handled(["first", "second"], include_legacy=False)
+            index.handled(["first", "second"])
     with index._connection() as conn:
         assert int(index._get(conn, "journal_offset")) == first_end
         assert index._lookup(conn, ["first"]) == {"first": 10}
-    assert index.handled(["first", "second"], include_legacy=False) == {"first": 10, "second": 20}
+    assert index.handled(["first", "second"]) == {"first": 10, "second": 20}
 
 
 @pytest.mark.parametrize("raw", [b'{"id":"one","at":1}', b"x" * 65537, b"{broken\n"],
@@ -550,7 +497,7 @@ def test_ack_sync_still_rejects_malformed_records(tmp_path, raw):
     index = store.observations._index
     index.journal_path.write_bytes(raw)
     with pytest.raises(ObservationIndexError) as error:
-        index.handled(["one"], include_legacy=False)
+        index.handled(["one"])
     assert type(error.value) is ObservationIndexError
     assert index.journal_path.read_bytes() == raw
 

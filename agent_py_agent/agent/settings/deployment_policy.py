@@ -120,7 +120,6 @@ class RuntimeGuardPolicy(_PolicyNode):
     provider_supply_backoff_base_seconds: int = field(default=30, metadata={"description": "服务商供给不足的初始退避秒数"})
     provider_supply_backoff_max_seconds: int = field(default=900, metadata={"description": "服务商供给不足的单次退避最长秒数"})
     provider_transient_redispatch_limit: int = field(default=8, metadata={"description": "服务商暂态失败后重新投递的次数上限"})
-    main_agent_auto_resume_attempt_limit: int = field(default=3, metadata={"description": "主代理中断后自动恢复尝试次数上限"})
     _source_path: str = field(default="", init=False, repr=False, compare=False)
     _loaded_at: float = field(default=0.0, init=False, repr=False, compare=False)
     _configured_fields: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -475,7 +474,11 @@ def _load_deployment_policy_uncached(trusted_host_paths: MyAgentHomePaths) -> De
         raw = _read_deployment_policy_source(trusted_host_paths)
         if raw is None:
             return DeploymentPolicy()
-        return deployment_policy_from_dict(json.loads(raw.decode("utf-8"), object_pairs_hook=_json_object))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_object)
+        guards = data.get("runtime_guards") if isinstance(data, dict) else None
+        if isinstance(guards, dict):
+            guards.pop("main_agent_auto_resume_attempt_limit", None)
+        return deployment_policy_from_dict(data)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         raise DeploymentPolicyError() from None
 

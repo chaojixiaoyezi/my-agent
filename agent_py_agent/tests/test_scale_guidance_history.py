@@ -25,7 +25,7 @@ def test_guidance_pending_and_recent_cost_does_not_grow_with_history(tmp_path, m
     path = store.storage.guidance_path("thread", "target")
     path.parent.mkdir(exist_ok=True)
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    store.storage.guidance_delivered_path.write_text(json.dumps({row["guidance_id"]: 1 for row in rows[:history]}))
+    store.guidance.ledger.mark_delivered([row["guidance_id"] for row in rows[:history]], now=1)
     factory = getattr(store.guidance.ledger, "pending_index", None)
     if factory:
         for _ in range(history // 64 + 10):
@@ -279,34 +279,6 @@ def test_guidance_retirement_survives_projection_damage(tmp_path, damage):
     assert [item.guidance_id for item in found] == [entries[-1].guidance_id]
     assert len(reopened.guidance.recent('thread', 'target', limit=0)) == len(entries)
     assert not store.storage.guidance_delivered_path.exists()
-
-
-# LLM: 未迁移旧ack不能解释成未送达；写新ack不被旧map大小阻塞，迁移游标由冷进程接续。
-# 函数用途: 验证固定切片与unknown fail-closed，不读取整个legacy map。
-def test_guidance_legacy_partial_resumes_and_unknown_never_replays(tmp_path):
-    from agent_py_agent.agent.conversation.guidance_pending_index import GuidanceIndexIncomplete
-
-    store = ConversationStore(tmp_path / 'conversations')
-    entry = store.guidance.append({'target_type': 'thread', 'target_id': 'target', 'message': 'legacy'})
-    payload = {f'old-{n}': 2 for n in range(300)}
-    payload[entry.guidance_id] = 7
-    store.storage.guidance_delivered_path.write_text(json.dumps(payload))
-    with pytest.raises(GuidanceIndexIncomplete):
-        store.guidance.ledger.delivered_at(entry.guidance_id)
-    index = store.guidance.ledger.pending_index()
-    with sqlite3.connect(index.path) as conn:
-        offset = int(conn.execute("SELECT value FROM meta WHERE key='legacy_offset'").fetchone()[0])
-    assert 0 < offset < store.storage.guidance_delivered_path.stat().st_size
-    store.guidance.ledger.mark_delivered(['new-id'], now=9)
-    reopened = ConversationStore(store.storage.root)
-    for _ in range(10):
-        if reopened.guidance.ledger.pending_index().refresh('thread', 'target'):
-            break
-    else:
-        pytest.fail('legacy guidance migration did not converge')
-    assert reopened.guidance.ledger.delivered_at(entry.guidance_id) == 7
-    assert reopened.guidance.ledger.delivered_at('new-id') == 9
-    assert reopened.guidance.pending('thread', 'target') == []
 
 
 # LLM: 新SQLite锁与原queue/delivered锁同样必须遵守try-lock，不在短预算里等待默认5秒。

@@ -20,7 +20,6 @@ from agent_py_agent.agent.tooling.process_registry import (
 )
 from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
 from agent_py_agent.agent.tooling.process_session_records import (
-    LEGACY_PROCESS_SESSION_SCHEMA,
     PROCESS_SESSION_SCHEMA,
 )
 from agent_py_agent.agent.tooling.process_session_store import (
@@ -110,7 +109,7 @@ def test_completion_ttl_runs_without_candidates_and_is_throttled_per_root(tmp_pa
 
 # LLM: 测试使用真实持久存储与伪终态进程记录，不启动或杀宿主进程。
 # 函数用途: 组装隔离 owner/thread 的旧 v1 或 v4 普通任务记录，验证通知重入与权限边界。
-def _fixture(tmp_path, status="exited", *, managed=False, stopped=False):
+def _fixture(tmp_path, status="exited", *, stopped=False):
     owner = tmp_path / "owner"
     store = ConversationStore(owner / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "a", "channel": "tui", "channel_conversation_id": "a"})
@@ -124,20 +123,19 @@ def _fixture(tmp_path, status="exited", *, managed=False, stopped=False):
     record = BackgroundProcess("bg-test-notice", "test", 99999999, 1.0,
         access_scope=ProcessAccessScope("a", thread.thread_id, str(owner)), pid_birth_token="test",
         status=status, exit_code=0, completion_target=target, store_root=str(root))
-    record.persisted_snapshot = {"schema": LEGACY_PROCESS_SESSION_SCHEMA}
+    record.persisted_snapshot = {"schema": PROCESS_SESSION_SCHEMA}
     payload = record.to_record()
-    if managed:
-        child_known = status in {"running", "unknown", "exited", "killed"}
-        payload.update(schema=PROCESS_SESSION_SCHEMA, revision=0, activation_scope=None, retain_until_consumed=False,
-                       execution_scope={"owner_home": str(owner), "thread_id": thread.thread_id,
-                                        "root_task_id": "task-a", "run_id": "run-a", "attempt_id": "attempt-a"},
-                       launcher_pid=os.getpid(), launcher_birth_token=capture_process_birth_token(os.getpid()),
-                       pid=99999999 if child_known else 0, pid_birth_token="test" if child_known else "",
-                       child_pid=99999998 if child_known else 0, child_pid_birth_token="test-child" if child_known else "",
-                       reserved_at=1.0, started_at=1.0 if child_known else 0, child_launch_started=child_known,
-                       handoff_confirmed=child_known, stop_requested=stopped,
-                       finished_at=2.0 if status in {"exited", "killed", "not_started"} else None,
-                       exit_code=0 if status in {"exited", "killed"} else None)
+    child_known = status in {"running", "unknown", "exited", "killed"}
+    payload.update(schema=PROCESS_SESSION_SCHEMA, revision=0, activation_scope=None, retain_until_consumed=False,
+                   execution_scope={"owner_home": str(owner), "thread_id": thread.thread_id,
+                                    "root_task_id": "task-a", "run_id": "run-a", "attempt_id": "attempt-a"},
+                   launcher_pid=os.getpid(), launcher_birth_token=capture_process_birth_token(os.getpid()),
+                   pid=99999999 if child_known else 0, pid_birth_token="test" if child_known else "",
+                   child_pid=99999998 if child_known else 0, child_pid_birth_token="test-child" if child_known else "",
+                   reserved_at=1.0, started_at=1.0 if child_known else 0, child_launch_started=child_known,
+                   handoff_confirmed=child_known, stop_requested=stopped,
+                   finished_at=2.0 if status in {"exited", "killed", "not_started"} else None,
+                   exit_code=0 if status in {"exited", "killed"} else None)
     authority.write(payload)
     process_registry.clear()
     return agent, params, authority
@@ -677,9 +675,12 @@ def test_late_completion_passes_scheduler_and_claim_admission(tmp_path, monkeypa
     agent = SimpleAgent(AgentConfig(model_backend="echo", enable_tools=False), prepared.home_paths.owner_home_dir)
     agent.conversation_store = store = prepared.conversation_store
     root = process_session_store_root(agent.effective_workspace_root, agent.home_paths.owner_home_dir)
-    record = authority.load("bg-test-notice").record
-    record["access_scope"]["owner_home"] = str(agent.home_paths.owner_home_dir)
-    ProcessSessionStore(root).write(record)
+    destination = ProcessSessionStore(root)
+    if destination.root != authority.root:
+        record = authority.load("bg-test-notice").record
+        record["access_scope"]["owner_home"] = str(agent.home_paths.owner_home_dir)
+        record["execution_scope"]["owner_home"] = str(agent.home_paths.owner_home_dir)
+        destination.write({**record, "revision": 0})
     calls = []
 
     class Backend:
@@ -739,14 +740,15 @@ def test_notified_receipt_survives_stale_registry_write(tmp_path):
     agent, _, authority = _fixture(tmp_path)
     stale = authority.load("bg-test-notice").record
     reconcile_process_completions(agent)
-    authority.write(stale)
+    with pytest.raises(ValueError, match="revision conflict"):
+        authority.write(stale)
     assert authority.load("bg-test-notice").record["completion_notice_id"]
     assert reconcile_process_completions(agent) == 0
 
 
 @pytest.mark.parametrize("status", ["starting", "running", "unknown", "not_started", "killed"])
 def test_managed_only_confirmed_natural_exit_can_publish_completion(tmp_path, status):
-    agent, _, authority = _fixture(tmp_path, status, managed=True)
+    agent, _, authority = _fixture(tmp_path, status)
     assert reconcile_process_completions(agent) == 0
     assert not agent.conversation_store.wakes.pending(limit=0)
     record = authority.load("bg-test-notice").record
@@ -754,19 +756,19 @@ def test_managed_only_confirmed_natural_exit_can_publish_completion(tmp_path, st
 
 
 def test_managed_natural_completion_survives_cas_and_stopped_exit_never_wakes(tmp_path):
-    agent, _, authority = _fixture(tmp_path / "natural", managed=True)
+    agent, _, authority = _fixture(tmp_path / "natural")
     before = authority.load("bg-test-notice").record
     assert reconcile_process_completions(agent) == 1
     assert authority.load("bg-test-notice").record["revision"] > before["revision"]
     assert reconcile_process_completions(agent) == 0
-    stopped, _, stopped_authority = _fixture(tmp_path / "stopped", managed=True, stopped=True)
+    stopped, _, stopped_authority = _fixture(tmp_path / "stopped", stopped=True)
     assert reconcile_process_completions(stopped) == 0
     assert not stopped.conversation_store.wakes.pending(limit=0)
     assert stopped_authority.load("bg-test-notice").record["completion_notice_id"] == "explicit_stop"
 
 
 def test_store_read_failure_keeps_pending_completion_for_retry(tmp_path):
-    agent, params, authority = _fixture(tmp_path, managed=True)
+    agent, params, authority = _fixture(tmp_path)
     agent.conversation_store.tasks.bind({"thread_id": params.task_attributes["conversation_thread_id"],
                                         "task_id": params.task_id, "status": "completed", "goal": "test"})
     assert reconcile_process_completions(agent) == 1
@@ -782,7 +784,7 @@ def test_live_managed_process_skips_registry_probe_and_unknown_not_pending(tmp_p
 
     from agent_py_agent.agent.tooling import process_registry as registry_module
 
-    agent, _params, authority = _fixture(tmp_path / "live", status="running", managed=True)
+    agent, _params, authority = _fixture(tmp_path / "live", status="running")
     record = dict(authority.load("bg-test-notice").record)
     (authority.root / "bg-test-notice.json").unlink()
     record["session_id"] = "bg-live-notice"
@@ -815,7 +817,7 @@ def test_live_managed_process_skips_registry_probe_and_unknown_not_pending(tmp_p
     assert authority.load("bg-live-notice").record["status"] == "unknown"
 
     # Terminal record refreshes local registry cache and polls attached Popen handle.
-    term_agent, _term_params, term_auth = _fixture(tmp_path / "term", status="running", managed=True)
+    term_agent, _term_params, term_auth = _fixture(tmp_path / "term", status="running")
     running_rec = dict(term_auth.load("bg-test-notice").record)
     (term_auth.root / "bg-test-notice.json").unlink()
     running_rec["revision"] = 0
@@ -831,7 +833,7 @@ def test_live_managed_process_skips_registry_probe_and_unknown_not_pending(tmp_p
     cached = process_registry._processes.get((str(term_auth.root.resolve(strict=False)), "bg-test-notice"))
     assert cached is not None and cached.is_terminal()
 
-    unknown_agent, unknown_params, _ = _fixture(tmp_path / "unknown", status="unknown", managed=True)
+    unknown_agent, unknown_params, _ = _fixture(tmp_path / "unknown", status="unknown")
     assert not owner_has_pending_process_completions(unknown_agent.home_paths.owner_home_dir)
     assert not task_has_pending_process_completion(unknown_agent, unknown_params.task_id)
 

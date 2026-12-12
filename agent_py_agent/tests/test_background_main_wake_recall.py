@@ -758,7 +758,6 @@ def _completion_churn_case(tmp_path, status='exited'):
     from agent_py_agent.agent.tooling.process_registry import BackgroundProcess
     from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
     from agent_py_agent.agent.tooling.process_session_records import (
-        LEGACY_PROCESS_SESSION_SCHEMA,
         PROCESS_SESSION_SCHEMA,
     )
     from agent_py_agent.agent.tooling.process_session_store import (
@@ -775,16 +774,16 @@ def _completion_churn_case(tmp_path, status='exited'):
     record = BackgroundProcess('bg-churn', 'synthetic', 99999999, 1.0, status=status, exit_code=0, pid_birth_token='synthetic',
         access_scope=ProcessAccessScope('local', thread.thread_id, str(owner)), completion_target=target,
         output_file=str(tmp_path / 'process.log'))
-    record.persisted_snapshot = {'schema': LEGACY_PROCESS_SESSION_SCHEMA}
+    record.persisted_snapshot = {'schema': PROCESS_SESSION_SCHEMA}
     authority = ProcessSessionStore(root)
     payload = record.to_record()
-    if status == 'unknown':
-        payload.update(schema=PROCESS_SESSION_SCHEMA, revision=0, activation_scope=None, retain_until_consumed=False,
-            execution_scope={'owner_home': str(owner), 'thread_id': thread.thread_id, 'root_task_id': 'task-churn',
-                'run_id': 'run-churn', 'attempt_id': 'attempt-churn'},
-            launcher_pid=99999997, launcher_birth_token='synthetic-launcher', child_pid=99999998,
-            child_pid_birth_token='synthetic-child', reserved_at=1.0, child_launch_started=True,
-            handoff_confirmed=True, stop_requested=False, exit_code=None, finished_at=None)
+    payload.update(schema=PROCESS_SESSION_SCHEMA, revision=0, activation_scope=None, retain_until_consumed=False,
+        execution_scope={'owner_home': str(owner), 'thread_id': thread.thread_id, 'root_task_id': 'task-churn',
+            'run_id': 'run-churn', 'attempt_id': 'attempt-churn'},
+        launcher_pid=99999997, launcher_birth_token='synthetic-launcher', child_pid=99999998,
+        child_pid_birth_token='synthetic-child', reserved_at=1.0, child_launch_started=True,
+        handoff_confirmed=True, stop_requested=False, exit_code=0 if status == 'exited' else None,
+        finished_at=2.0 if status == 'exited' else None)
     authority.write(payload)
     return process_events, agent, authority
 

@@ -174,7 +174,7 @@ def _shelf_evidence(storage, thread):
 def _guidance_evidence(store, thread):
     index = store.guidance.ledger.pending_index()
     paths = (store.storage.guidance_path("thread", thread.thread_id), index.dirty_dir,
-             index.journal_path, store.storage.guidance_delivered_path)
+             index.journal_path)
     versions = tuple((path, _stamp(path)) for path in paths)
     if index.pending_presence("thread", thread.thread_id) is not False:
         raise ValueError("idle_guidance_obligation_or_unknown")
