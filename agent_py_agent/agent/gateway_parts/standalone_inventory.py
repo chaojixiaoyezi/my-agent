@@ -50,6 +50,7 @@ from .standalone_runtime_inventory import (
     StopInventoryBlocked,
     _same_database,
     _sqlite_facilities,
+    check_inventory_deadline,
     responsibility_digest,
     runtime_responsibility_snapshot,
 )
@@ -82,6 +83,7 @@ def _directory_names(descriptor):
 # LLM: namespace只记原目录身份与完整名称，不跟链接、不截断；最终全snapshot再读比较。
 # 函数用途: 取得一个准确目录的稳定无写投影，缺失目录与空目录保持区分。
 def _directory(root, parts):
+    check_inventory_deadline()
     try:
         descriptor = _directory_descriptor(root, parts)
     except FileNotFoundError:
@@ -180,6 +182,7 @@ def _native_namespaces(home, owners, namespaces):
 # LLM: 完整raw读取后立即记摘要；超限/坏UTF8/重复键/危险路径不转空值。
 # 函数用途: 读取原JSON责任并绑定准确ref，不在摘要中保存正文。
 def _json(root, parts, files):
+    check_inventory_deadline()
     raw = read_bytes_beneath(root, parts, max_bytes=4 * 1024 * 1024, require_dir_fd=True)
     if raw is None:
         raise ValueError("standalone_source_disappeared")
@@ -219,6 +222,7 @@ def _host_command_request(name):
 # LLM: 普通库存只读探测；cleanup仅正常stop持生命周期锁时传入，删除仍须原FD非阻塞独占锁及末核。
 # 函数用途: 核空闲空锁、报告超24h无数据文件的孤儿；缺fcntl、活锁、危险类型始终失败关闭。
 def _settled_approval_lock(root, parts, files, *, cleanup=False, grace_seconds=24 * 60 * 60):
+    check_inventory_deadline()
     ref = "/".join(parts)
     try:
         import fcntl
@@ -439,6 +443,7 @@ def _legacy_completed_control(row, name):
 
 
 def _request_facility_kind(paths, parts, name):
+    check_inventory_deadline()
     """只认可 processing 与 control_operations 的原作者可生成的正式文件、锁、分片和暂存名。"""
     from .control_operation_service import gateway_control_operation_path
     from .paths import claimed_request_chunk_path

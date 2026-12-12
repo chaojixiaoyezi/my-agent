@@ -41,6 +41,7 @@ from ..agent.auth.configuration import (
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
+from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..agent.gateway_parts import (
     GatewayPaths,
     gateway_paths,
@@ -83,6 +84,7 @@ from ..agent.gateway_parts.http_service import (
     start_http_server,
 )
 from ..agent.gateway_parts.io import (
+    gateway_terminal_cleanup_scope,
     read_json_file,
     read_json_file_report,
     update_json_file_atomic,
@@ -2050,8 +2052,14 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     if (termination_status == "stopped" and exit_code == 0 and cleanup_report.get("drain_complete")
             and not (handover_result and handover_result.get("forced_after_drain_timeout"))):
         try:
-            record_standalone_stop_observation(lifecycle, run_context, cleanup_report)
-            record_standalone_stop(run_context, lifecycle, cleanup_report)
+            # 已发表交接标记，附加盘点不可占满等待旧进程退出的时间。
+            cutoff = time.monotonic() + SHUTDOWN_WAIT_SECONDS
+            for limit in (restart_publish_deadline, getattr(stop_event, "cleanup_deadline", None)):
+                if limit is not None:
+                    cutoff = min(cutoff, limit)
+            with gateway_terminal_cleanup_scope(deadline=cutoff):
+                record_standalone_stop_observation(lifecycle, run_context, cleanup_report)
+                record_standalone_stop(run_context, lifecycle, cleanup_report)
         except Exception as stop_obs_exc:
             logging.getLogger(__name__).warning("gateway stop observation failed: %s", stop_obs_exc)
     if termination_kind == "planned_restart" and exit_code == 0 and handover_result and handover_result.get("handover_allowed"):

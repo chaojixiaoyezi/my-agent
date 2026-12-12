@@ -192,3 +192,18 @@ def test_drain_during_skill_source_check_keeps_proposal_and_cursor(tmp_path, mon
     assert _proposal_path(ctx).read_bytes() == proposal
     assert service.prune_orphaned(batch_count=32) == 0
     assert cursor.exists() and _proposal_path(ctx).read_bytes() == proposal
+
+
+def test_stop_inventory_yields_without_authorizing_a_partial_digest(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.io import gateway_terminal_cleanup_scope
+    from agent_py_agent.agent.gateway_parts.standalone_stop_writer import _stop_sources
+    from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
+
+    case = stopped_home(tmp_path, monkeypatch)
+    before = case.input.read_bytes()
+    with gateway_terminal_cleanup_scope(deadline=monotonic()):
+        sources, blockers = _stop_sources(case.context, case.home)
+    assert not sources and blockers == [{"reason": "stop_inventory_deadline", "ref": "canonical_sources"}]
+    assert case.input.read_bytes() == before
+    sources, blockers = _stop_sources(case.context, case.home)
+    assert not blockers and sources["digest"]
