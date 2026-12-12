@@ -50,7 +50,6 @@ from ..settings.defaults import config_value_or_default
 from . import http_handlers, openai_compat_routes
 from .bounded_http_server import GatewayBoundedHTTPServer
 from .http_handlers import (
-    handle_admin_summary,
     handle_ask,
     handle_client_history,
     handle_client_notices,
@@ -64,8 +63,6 @@ from .http_handlers import (
     handle_input_status,
     handle_progress,
     handle_result,
-    handle_session_bind,
-    handle_session_channels,
     handle_status,
     collect_gateway_status,
     _STATUS_COUNTS_REFRESH_SECONDS,
@@ -89,8 +86,6 @@ from ..path_access_policy import agent_home_root_for_owner
 if TYPE_CHECKING:
     from ..agent.core import SimpleAgent
     from ..auth.middleware import AuthMiddleware
-    from ..session.admin_query import AdminCrossChannelQuery
-    from ..session.cross_channel import CrossChannelSession
     from .paths import GatewayPaths
 
 
@@ -118,8 +113,6 @@ def _route_module(relative_name: str):
 @fast_frozen
 @dataclass(frozen=True, slots=True)
 class GatewayHTTPServerParams:
-    cross_channel: CrossChannelSession | None = None
-    admin_query: AdminCrossChannelQuery | None = None
     auth_middleware: AuthMiddleware | None = None
     bind_host: str = "127.0.0.1"  # 默认仅本机可达，非回环地址须配鉴权。
     agent: SimpleAgent | None = None
@@ -535,15 +528,6 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
     def _handle_stop(self) -> None:
         handle_stop(self, _server_instance)
 
-    def _handle_session_channels(self) -> None:
-        handle_session_channels(self, _server_instance)
-
-    def _handle_session_bind(self) -> None:
-        handle_session_bind(self, _server_instance)
-
-    def _handle_admin_summary(self) -> None:
-        handle_admin_summary(self, _server_instance)
-
 
 # LLM: 独立监听只服务浏览器授权回调这一条 GET；其它方法与路径一律 404，不经宿主凭据门，也不暴露任何 Gateway API。
 # 类用途: feishu_oauth_callback_listen 监听器的请求处理器，复用原回调处理器与有界连接管理。
@@ -642,18 +626,14 @@ class GatewayHTTPServer:
         paths: GatewayPaths,
         *,
         params: GatewayHTTPServerParams | None = None,
-        cross_channel: CrossChannelSession | None = None,
-        admin_query: AdminCrossChannelQuery | None = None,
         auth_middleware: AuthMiddleware | None = None,
     ):
-        server_params = params or GatewayHTTPServerParams(cross_channel, admin_query, auth_middleware)
+        server_params = params or GatewayHTTPServerParams(auth_middleware=auth_middleware)
         from .business_api_v13_gap158_w1 import install_actions
 
         install_actions()
         self.port = port
         self.paths = paths
-        self.cross_channel = server_params.cross_channel
-        self.admin_query = server_params.admin_query
         self.auth_middleware = server_params.auth_middleware
         self.bind_host = server_params.bind_host
         self.agent = server_params.agent
@@ -921,14 +901,12 @@ def start_http_server(
     paths: GatewayPaths,
     *,
     params: GatewayHTTPServerParams | None = None,
-    cross_channel: CrossChannelSession | None = None,
-    admin_query: AdminCrossChannelQuery | None = None,
     auth_middleware: AuthMiddleware | None = None,
 ) -> GatewayHTTPServer:
     server = GatewayHTTPServer(
         port,
         paths,
-        params=params or GatewayHTTPServerParams(cross_channel, admin_query, auth_middleware),
+        params=params or GatewayHTTPServerParams(auth_middleware=auth_middleware),
     )
     server.start()
     return server

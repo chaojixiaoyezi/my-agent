@@ -336,8 +336,6 @@ def test_loopback_request_delays_are_isolated_and_first_receipt_wins(tmp_path, m
 def test_http_params_keep_dataclass_value_semantics():
     @dataclass(frozen=True)
     class PlainParams:
-        cross_channel: object = None
-        admin_query: object = None
         auth_middleware: object = None
         bind_host: str = "127.0.0.1"
         agent: object = None
