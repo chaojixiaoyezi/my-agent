@@ -71,18 +71,34 @@ def test_scripts_find_removed_workflow_by_name_or_id(tmp_path, monkeypatch, iden
         (WorkflowStepSpec("read", "取数", "script", script_id="weekly"),
          WorkflowStepSpec("report", "汇总", "agent_task", depends_on=("read",), description="列出本周异常")),
     )
-    WorkflowStore(home).save_workflow(definition)
+    store = WorkflowStore(home, workspace_root=agent.effective_workspace_root)
+    store.save_workflow(definition)
+    store.save_workflow(WorkflowDefinition(
+        AssetDescriptor("project-flow", "workflow", "项目周报"), definition.steps,
+    ), target_scope="workspace")
+    WorkflowStore.for_global_admin(tmp_path / "home").save_workflow(WorkflowDefinition(
+        AssetDescriptor("global-flow", "workflow", "全局周报"), definition.steps,
+    ))
     path = home / "workflows" / "weekly-flow" / "workflow.json"
     before = path.read_bytes()
 
     def find(query):
         return _ok(_tool(agent, "scripts", action="find", query=query))["legacy_workflow"]
 
-    hit = find("销售周报")
-    assert hit == find("weekly-flow")
+    expected = {
+        query: ("found", row.descriptor.id)
+        for row in store.list_workflows()
+        for query in (row.descriptor.id, row.descriptor.name, f"workflow:{row.descriptor.id}")
+    }
+    assert {asset_id for _, asset_id in expected.values()} == {"weekly-flow", "project-flow", "global-flow"}
+    results = {query: find(query) for query in expected}
+    assert {query: (row["status"], row.get("workflow_id")) for query, row in results.items()} == expected
+    hit = results["销售周报"]
+    assert hit == results["weekly-flow"]
     assert hit["read_only"] is True and hit["workflow_id"] == "weekly-flow"
     assert "已去掉的工作流" in hit["note"] and "pre_script" in hit["note"]
-    assert hit["steps"] == [step.to_dict() for step in definition.steps]
+    for row in results.values():
+        assert row["read_only"] is True and row["steps"] == [step.to_dict() for step in definition.steps]
     missing = find("weekly-flow-old")
     assert missing["status"] == "not_found" and "没有这个工作流" in missing["note"]
     assert "工作流已去掉" in missing["note"] and "固定脚本" in missing["note"] and "监控" in missing["note"]

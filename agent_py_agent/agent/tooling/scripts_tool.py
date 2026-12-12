@@ -530,20 +530,23 @@ def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
     ]
 
 
-def _find_legacy_workflow(owner_home: Path, query: str) -> dict:
-    from ..assets import plain_asset_error_reason
+def _find_legacy_workflow(owner_home: Path, workspace_root: Path | None, query: str) -> dict:
+    from ..assets import _global_roots, plain_asset_error_reason
+    from ..assets.workflow_store import normalize_workflow_asset_id
     from ..assets.workspace_assets import WorkspaceAssetOverlay
 
-    # 只读视图复用 WorkflowStore 解码，不恢复旧事务，也不引入项目或其他用户的定义。
+    # 沿用 WorkflowStore 的项目、个人、全局覆盖顺序，无项目时也只读，不恢复旧事务。
     errors = []
     try:
-        rows = WorkspaceAssetOverlay(owner_home=owner_home).list_assets("workflow", errors=errors)
+        overlay = WorkspaceAssetOverlay(workspace_root, owner_home=owner_home, builtin_roots=_global_roots(owner_home, ()))
+        rows = overlay.list_assets("workflow", errors=errors)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         rows = []
         errors = [{"reason": plain_asset_error_reason(exc)}]
 
     key = query.strip()
-    matches = [row for row in rows if row["id"] == key] or [row for row in rows if row["name"] == key]
+    id_key = normalize_workflow_asset_id(key)
+    matches = [row for row in rows if row["id"] == id_key] or [row for row in rows if row["name"] == key]
     if len(matches) > 1:
         return {
             "status": "ambiguous",
@@ -1719,9 +1722,10 @@ class ScriptsTool(BaseTool):
                 descriptor_of=lambda row: row,
                 id_key="script_id",
             )
+            workspace_root = store.workspace_root if self.store is None else self._workspace_root()
             result: dict[str, object] = {
                 "scripts": [{"script_id": item["script_id"], "description": item["description"]} for item in hits],
-                "legacy_workflow": _find_legacy_workflow(self.owner_home, params["query"]),
+                "legacy_workflow": _find_legacy_workflow(self.owner_home, workspace_root, params["query"]),
             }
             if errors:
                 result["unreadable"] = [{"script_id": entry["id"], "reason": entry["reason"]} for entry in errors]
