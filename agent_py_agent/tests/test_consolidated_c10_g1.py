@@ -20,7 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
@@ -33,7 +32,6 @@ from agent_py_agent.agent.agent_core import (
 from agent_py_agent.agent.agent_core import (
     _tool_loop_service as tool_loop,
 )
-from agent_py_agent.agent.assets import revision_history as history
 from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.descriptor import (
     AccessTarget,
@@ -49,7 +47,7 @@ from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStepSpec,
     WorkflowStore,
 )
-from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch, promote_to_owner
+from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.backends.tool_protocol_adapter import anthropic_tool_choice
 from agent_py_agent.agent.capability.asset_evolution import (
@@ -125,90 +123,14 @@ from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
 from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, result
 
 # ==========================================================================
-# Source: agent_py_agent/tests/test_v15_rework_asset_history_recovery.py
-# R5：真实工具回滚、提交后单次 I/O 错误与冷实例恢复。
-#
-# 审计归档未附 probes/test_asset_history_regressions.py；按任务规格重建三个断言。
-# 基线必须在绑定相等和 B 历史存在断言处失败，而非配置或 CAS 检查失败。
-# ==========================================================================
+# 资产提交和中断恢复。
 
 def script_descriptor(**kwargs):
     return AssetDescriptor('demo', 'script', 'demo', **kwargs)
 
 
-def definition(body='A'):
-    return WorkflowDefinition(AssetDescriptor('flow', 'workflow', 'flow'), (
-        WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),), body)
-
-
-def fail_blob_once(monkeypatch, code):
-    original = history._write_bytes
-    calls = []
-
-    def write(home, parts, data):
-        if data == code and not calls:
-            calls.append(data)
-            raise OSError('simulated I/O error')
-        return original(home, parts, data)
-
-    monkeypatch.setattr(history, '_write_bytes', write)
-    return calls
-
-
-
-
 def batch_script(code, **options):
     return {'descriptor': script_descriptor().to_dict(), 'code': code, **options}
-
-
-def batch_workflow(body):
-    value = definition(body)
-    return {'descriptor': value.descriptor.to_dict(), 'steps': [step.to_dict() for step in value.steps],
-            'body_markdown': body}
-
-
-
-
-def test_owner_batch_retains_commit_decision_and_recovers_scripts_before_workflows(tmp_path, monkeypatch):
-    commit_asset_batch([batch_script('print(1)\n'), batch_workflow('A')], owner_home=tmp_path)
-    code = b'print(2)\n'
-    faults = fail_blob_once(monkeypatch, code)
-    data = commit_asset_batch([batch_workflow('B'), batch_script(code.decode())], owner_home=tmp_path)
-    assert data['committed'] is True and len(faults) == 1
-    journal = json.loads((tmp_path / '.asset-batch.json').read_text())
-    assert journal['committed'] is True
-    assert [item['kind'] for item in journal['asset_history']] == ['script', 'workflow']
-    assert (tmp_path / 'scripts/demo/main.py').read_bytes() == code
-    assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 1
-    # 新Store首次普通写会先收口旧batch；不得把B workflow改钉到下一次的script C。
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n', expected_revision=2)
-    recovered = history.get_version(tmp_path, 'workflow', 'flow', 2)
-    assert recovered['pins']['scripts']['demo']['version'] == 2
-    assert recovered['pins']['scripts']['demo']['code_sha256'] == sha256(code).hexdigest()
-    assert history.blob_get(tmp_path, recovered['side_blobs']['WORKFLOW.md']) == b'B'
-    WorkflowStore(tmp_path).save_workflow(definition('C'), expected_revision=2)
-    assert [row['version'] for row in history.list_versions(tmp_path, 'workflow', 'flow')] == [3, 2, 1]
-    assert not (tmp_path / '.asset-batch.json').exists() and len(faults) == 1
-
-
-def test_promotion_inherits_preimage_retention(tmp_path, monkeypatch):
-    home, workspace = tmp_path / 'home', tmp_path / 'project'
-    workspace.mkdir()
-    ScriptStore(home).save_script(script_descriptor(), 'print(1)\n')
-    ScriptStore(home, workspace_root=workspace).save_script(script_descriptor(), 'print(2)\n', target_scope='workspace')
-    faults = fail_blob_once(monkeypatch, b'print(2)\n')
-    assert promote_to_owner('script', 'demo', workspace_root=workspace, owner_home=home,
-                            expected_revision=1)['committed'] is True
-    assert not (workspace / '.agent/data/asset_evolution').exists()
-    assert ScriptStore(home).delete_script('demo') is True
-    recovered = history.find_version(home, 'script', 'demo', code_sha256=sha256(b'print(2)\n').hexdigest())
-    assert recovered is not None and len(faults) == 1
-
-
-
-
-
-
 
 
 @contextmanager
@@ -244,37 +166,9 @@ def test_precommit_outcomes_never_publish_candidate_or_leak_fds(tmp_path, monkey
                 store.save_script(script_descriptor(), 'print(2)\n')
             assert rejected == ['print(2)\n']
             assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(1)\n'
-            assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 1
         ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n')
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(3)\n'
-        if outcome != 'success':
-            assert history.find_version(tmp_path, 'script', 'demo', code_sha256=sha256(b'print(2)\n').hexdigest()) is None
-            assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == [2, 1]
-
-
-def test_interrupted_postcommit_callback_recovers_prepared_proof(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import version_hook
-
-    store = ScriptStore(tmp_path)
-    store.save_script(script_descriptor(), 'print(1)\n')
-    original = version_hook.record_committed
-
-    def interrupt(*args):
-        raise KeyboardInterrupt()
-
-    with no_fd_growth():
-        monkeypatch.setattr(version_hook, 'record_committed', interrupt)
-        with pytest.raises(KeyboardInterrupt):
-            store.save_script(script_descriptor(), 'print(2)\n')
-        assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(2)\n'
-        assert history.pending_publication(tmp_path, 'script', 'demo')['phase'] == 'prepared'
-        monkeypatch.setattr(version_hook, 'record_committed', original)
-        ScriptStore(tmp_path).delete_script('demo')
-        assert history.blob_get(tmp_path, history.get_version(tmp_path, 'script', 'demo', 2)['code_sha256']) == b'print(2)\n'
-
-
-
-
+        assert not (tmp_path / 'data/asset_evolution/versions').exists()
 
 
 @pytest.mark.parametrize('committed', [False, True])
@@ -300,9 +194,9 @@ def test_batch_interruption_recovers_only_the_committed_snapshot(tmp_path, monke
             journal = json.loads((tmp_path / '.asset-batch.json').read_text())
             assert journal['committed'] is True
         monkeypatch.setattr(batch, '_finish_batch' if committed else '_put_text', original)
+        recovered = ScriptStore(tmp_path).get_script('demo')
+        assert recovered['code'] == ('print(2)\n' if committed else 'print(1)\n')
         ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n')
-        found = history.find_version(tmp_path, 'script', 'demo', code_sha256=sha256(b'print(2)\n').hexdigest())
-        assert (found is not None) is committed
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(3)\n'
         assert not (tmp_path / '.asset-batch.json').exists()
 
@@ -310,15 +204,14 @@ def test_batch_interruption_recovers_only_the_committed_snapshot(tmp_path, monke
 
 
 def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import version_hook
 
     ScriptStore(tmp_path).save_script(script_descriptor(), 'print(1)\n')
     entered, release, attempted = Event(), Event(), Event()
     guard, observed = Lock(), {'active': 0, 'peak': 0, 'calls': 0}
-    original = version_hook._publish
+    original = ScriptStore._write
     results, errors = [], []
 
-    def publish(store, pending):
+    def publish(store, *args, **kwargs):
         with guard:
             observed['active'] += 1
             observed['calls'] += 1
@@ -326,7 +219,7 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         try:
             entered.set()
             assert release.wait(10), 'bounded release timed out'
-            return original(store, pending)
+            return original(store, *args, **kwargs)
         finally:
             with guard:
                 observed['active'] -= 1
@@ -339,7 +232,7 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         except Exception as exc:
             errors.append(exc)
 
-    monkeypatch.setattr(version_hook, '_publish', publish)
+    monkeypatch.setattr(ScriptStore, '_write', publish)
     first = Thread(target=save, args=('print(2)\n',))
     second = Thread(target=save, args=('print(3)\n',), kwargs={'second': True})
     with no_fd_growth():
@@ -359,7 +252,7 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         assert len(results) == len(errors) == 1
         assert isinstance(errors[0], ValueError) and str(errors[0]).startswith('ASSET_REVISION_CONFLICT:')
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(2)\n'
-        assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == [2, 1]
+        assert ScriptStore(tmp_path).get_script('demo')['revision'] == 2
 
 
 

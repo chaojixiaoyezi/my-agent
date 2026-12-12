@@ -26,7 +26,7 @@ from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.tests.legacy_asset_records import legacy_monitor
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor, legacy_versions
 from agent_py_agent.tests.test_monitor_direct_model_scope import (
     FEISHU_USER,
     _owner_agent,
@@ -121,6 +121,7 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     job = create_monitor(owner_agent, kind=kind, identifier=identifier, location=location)
     frozen = (job['rules'][0] if location == 'rule' else job)['execution_target']['execution_definition_ref']
     assert frozen == execution_definition_ref(kind, identifier, old)
+    legacy_versions(home, kind, identifier, 1, code=old['code'].encode(), ref=frozen['definition_sha256'])
     assert get_version(home, kind, identifier, 1)['execution_definition_ref'] == frozen['definition_sha256']
     if location == 'binding':
         legacy_monitor(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
@@ -148,7 +149,8 @@ def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, 
     home = owner_agent.home_paths.owner_home_dir
     identifier = 'x' * 128 if change == 'deleted' else f'target_{kind}'
     script_id = identifier if kind == 'script' else 'target_script'
-    save_script(owner_agent, script_id, 'old')
+    old = save_script(owner_agent, script_id, 'old')
+    legacy_versions(home, kind, identifier, 1, code=old['code'].encode())
     if kind == 'workflow':
         store = WorkflowStore(home)
         save_workflow(owner_agent, identifier, script_step(script_id))

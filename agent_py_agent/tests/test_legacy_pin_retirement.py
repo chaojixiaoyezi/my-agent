@@ -87,3 +87,36 @@ def test_old_trial_cannot_roll_back_current_code(home):
     assert service.process("old")["routes"] == []
     assert service.process("old")["duplicate"]
     assert trial.read_bytes() == before
+
+
+def test_live_script_ignores_publications_and_leaves_them_intact(home):
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.revision_history import peek_latest_version
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
+    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
+    from agent_py_agent.tests.legacy_asset_records import legacy_versions
+
+    root = home / "data/asset_evolution"
+    local = home.name == "main"
+    legacy_versions(home, "script", "collect", 564 if local else 15)
+    if local:
+        legacy_versions(home, "workflow", "flow", 504)
+        assert peek_latest_version(home, "workflow", "flow")["version"] == 504
+    for folder, schema in (("pending", "asset_publication"), ("compat", "asset_compat"), ("drafts", "asset_draft")):
+        _save(root / folder / "script/collect.json", {"schema_version": schema + ".v1",
+              "kind": "script", "asset_id": "collect", "phase": "prepared", "snapshot": {}, "edges": []})
+
+    def snapshot():
+        return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    store = ScriptStore(home)
+    desc = AssetDescriptor("collect", "script", "合成查询")
+    store.save_script(desc, 'print(1)')
+    commit_asset_batch([{"kind": "script", "id": desc.id, "descriptor": desc.to_dict(),
+                         "expected_revision": 1, "code": 'print(\'{"current": true}\')'}], owner_home=home)
+    result = ScriptRunner(home, use_sandbox=False, restrict_to_roots=True).run_script(desc.id)
+    assert result.ok and result.output_data == {"current": True}
+    assert store.delete_script(desc.id)
+    assert snapshot() == before

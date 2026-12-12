@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import time
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -15,22 +13,14 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import (
-    AccessTarget,
     AssetDescriptor,
-    CredentialBindingRef,
-    DataSourceSpec,
 )
-from agent_py_agent.agent.assets.revision_history import blob_get, latest_version, record_version
+from agent_py_agent.agent.assets.revision_history import blob_get, latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.scheduler.execution import _bind_pinned_tool, _execute_target_tool
-from agent_py_agent.agent.scheduler.execution_policy import (
-    ExecutionTargetError,
-    resolve_execution_target,
-)
+from agent_py_agent.agent.scheduler.execution import _execute_target_tool
 from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.agent.workflows.datasource_runtime import (
-    bind_script_execution_record,
     script_execution_record,
     script_history_record,
 )
@@ -51,6 +41,8 @@ def case(tmp_path, monkeypatch):
     descriptor = AssetDescriptor(id='binding', kind='script', name='调度绑定')
     current = store.save_script(descriptor, SOURCE)
     assert current['revision'] == 1
+    from agent_py_agent.tests.legacy_asset_records import legacy_versions
+    legacy_versions(home, 'script', 'binding', 1, code=SOURCE.encode())
     version = latest_version(home, 'script', 'binding')
     assert version['version'] == version['storage_revision'] == 1
     payload = json.loads(blob_get(home, version['payload_blob']))
