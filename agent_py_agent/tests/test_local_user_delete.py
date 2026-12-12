@@ -403,9 +403,17 @@ def test_feishu_mapping_change_survives_interruption_before_receipt(admin, monke
 
 def test_disable_drain_then_delete_via_admin_and_ordinary_queue(admin, monkeypatch):
     from agent_py_agent.agent.backends import http
-    from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
-    from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
-    from agent_py_agent.agent.gateway_parts.request_worker import _process_claimed_gateway_request_path
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.queue_service import (
+        claim_request,
+        ensure_gateway_folders,
+    )
+    from agent_py_agent.agent.gateway_parts.request_worker import (
+        _process_claimed_gateway_request_path,
+    )
     from agent_py_agent.tests.test_mega_business_api_actions import native_request
 
     agent, store, tool = admin

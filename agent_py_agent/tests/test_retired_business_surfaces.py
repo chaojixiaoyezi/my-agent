@@ -198,7 +198,7 @@ def test_retired_config_non_default_values_warn_without_exposing_contents(tmp_pa
 
     path.write_text(yaml_rows(defaults))
     assert not any(key in notice for notice in load_config(path).config_warnings for key in defaults)
-    overrides = {key: True for key in defaults}
+    overrides = dict.fromkeys(defaults, True)
     overrides.update(acp_bridge_agents={"synthetic-hidden": {}}, business_spaces_enabled=False,
                      max_background_agents=5, max_background_agents_per_user=1, background_agent_idle_retire_hours=24)
     original = yaml_rows(overrides)
