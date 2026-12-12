@@ -3,16 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
-
-
-@dataclass(frozen=True)
-class IdempotencyDecision:
-    key: str
-    action: str
-    existing_ids: list[str] = field(default_factory=list)
-    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,14 +57,6 @@ def operation_idempotency_key(run_id: str, operation_id: str) -> str:
     return f"idem:operation:{digest}"
 
 
-def decide_idempotency(operation: str, payload: dict[str, Any], existing_ids: list[str] | None = None) -> IdempotencyDecision:
-    key = idempotency_key(operation, payload)
-    ids = [str(item) for item in (existing_ids or []) if str(item)]
-    if ids:
-        return IdempotencyDecision(key=key, action="reuse_existing", existing_ids=ids, reason="same_idempotency_key")
-    return IdempotencyDecision(key=key, action="create_new", existing_ids=[], reason="no_existing_match")
-
-
 def _stable_digest(value: object) -> str:
     text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
@@ -89,8 +73,6 @@ def _normalize(value: object) -> object:
 
 
 __all__ = [
-    "IdempotencyDecision",
-    "decide_idempotency",
     "idempotency_key",
     "operation_id",
     "operation_idempotency_key",

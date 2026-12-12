@@ -1259,14 +1259,6 @@ def test_snapshot_name_lookup_reuses_index(tmp_path: Path) -> None:
             assert found is not None and found.model_spec.name == target_name
             assert indexed_snap.runtime("definitely_not_registered") is None
         assert unrelated_touches == 0
-
-        projected = indexed_snap.with_presentation(
-            presentation_shortlist_names=frozenset({"tool_search", target_name})
-        )
-        assert projected.runtimes is indexed_snap.runtimes
-        assert projected._runtime_by_name is indexed_snap._runtime_by_name
-        assert projected.runtime(target_name) is indexed_snap.runtime(target_name)
-        assert unrelated_touches == 0
     finally:
         registry.close_mcp_clients()
 

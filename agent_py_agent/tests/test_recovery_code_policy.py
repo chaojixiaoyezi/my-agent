@@ -18,11 +18,8 @@ from agent_py_agent.agent.contracts.recovery import (
     RecoveryEnvelopeRequest,
     action_status,
     code_policy,
-    hard_stop_code,
-    recovering_code,
     recovery_category,
     recovery_envelope_from_gate_payload,
-    repairable_code,
 )
 from agent_py_agent.agent.contracts.state_machine import (
     RunStateFacts,
@@ -39,9 +36,9 @@ AGENT_ROOT = REPO_ROOT / "agent_py_agent" / "agent"
 def test_unknown_code_fails_closed_to_blocked():
     """未知错误码不能被推导成可修复/可恢复，必须落到 blocked + REPORT_BLOCKER。"""
     code = "ZZZ_TOTALLY_UNKNOWN_FAMILY"
-    assert not repairable_code(code)
-    assert not recovering_code(code)
-    assert not hard_stop_code(code)
+    assert code_policy(code).disposition != "repairable"
+    assert code_policy(code).disposition != "recovering"
+    assert code_policy(code).disposition != "hard_stop"
     assert recovery_category(code) == "contract"
     assert action_status("NEED_REPAIR", code) == "blocked"
     envelope = recovery_envelope_from_gate_payload(
@@ -114,7 +111,7 @@ def test_ordinary_input_uncertainty_keeps_exact_codes_without_automatic_replay()
         assert contract.code == code and contract.category == "state"
         assert contract.retryable is False
         assert contract.recommended_action == RecoveryAction.MANUAL_REVIEW.value
-        assert not repairable_code(code) and not recovering_code(code)
+        assert code_policy(code).disposition not in {"repairable", "recovering"}
 
 
 def test_exact_code_policy_wins_over_family_prefix():
@@ -123,9 +120,9 @@ def test_exact_code_policy_wins_over_family_prefix():
     assert code_policy("TARGET_COVERAGE_MISSING").repair_action == RecoveryAction.CONTINUE.value
     assert code_policy("TARGET_COVERAGE_OTHER").repair_action == ""
     # STATE_CHECKSUM_MISMATCH 是硬停；STATE_TRANSITION_* 可修复；裸 STATE_* 既非修复也非恢复
-    assert hard_stop_code("STATE_CHECKSUM_MISMATCH")
-    assert repairable_code("STATE_TRANSITION_INVALID")
-    assert not repairable_code("STATE_SOMETHING_ELSE")
+    assert code_policy("STATE_CHECKSUM_MISMATCH").disposition == "hard_stop"
+    assert code_policy("STATE_TRANSITION_INVALID").disposition == "repairable"
+    assert code_policy("STATE_SOMETHING_ELSE").disposition != "repairable"
 
 
 def test_stale_owner_epoch_preserves_fence_without_automatic_retry():
@@ -137,7 +134,7 @@ def test_stale_owner_epoch_preserves_fence_without_automatic_retry():
     assert contract.category == "state"
     assert contract.retryable is False
     assert contract.recommended_action == RecoveryAction.MANUAL_REVIEW.value
-    assert not repairable_code(contract.code) and not recovering_code(contract.code)
+    assert code_policy(contract.code).disposition not in {"repairable", "recovering"}
     assert "重放" in contract.recovery_hint and "代次" in contract.recovery_hint
 
 
@@ -202,7 +199,7 @@ def test_feishu_login_username_errors_require_manual_card_actions():
         contract = error_contract(code)
         assert contract.code == code and contract.category == category
         assert contract.recommended_action == action.value and contract.retryable is False
-        assert not repairable_code(code) and not recovering_code(code)
+        assert code_policy(code).disposition not in {"repairable", "recovering"}
         assert next_step in contract.recovery_hint and "凭据和锁状态未变" in contract.recovery_hint
 
 
@@ -305,7 +302,7 @@ def test_missing_run_intent_locator_preserves_unknown_without_replay(tmp_path):
     assert contract.code == "RUN_INTENT_LOCATOR_MISSING"
     assert contract.category == "state" and contract.retryable is False
     assert contract.recommended_action == RecoveryAction.CHANGE_STRATEGY.value
-    assert not repairable_code(contract.code) and not recovering_code(contract.code)
+    assert code_policy(contract.code).disposition not in {"repairable", "recovering"}
 
 
 def test_all_used_error_codes_are_registered():

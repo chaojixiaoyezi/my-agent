@@ -382,18 +382,6 @@ def action_status(status: str, code: str) -> str:
     return "blocked"
 
 
-def repairable_code(code: str) -> bool:
-    return code_policy(code).disposition == "repairable"
-
-
-def recovering_code(code: str) -> bool:
-    return code_policy(code).disposition == "recovering"
-
-
-def hard_stop_code(code: str) -> bool:
-    return code_policy(code).disposition == "hard_stop"
-
-
 def recovery_category(code: str) -> str:
     return code_policy(code).category
 
@@ -458,47 +446,6 @@ def recovery_envelope_from_gate_payload(request: RecoveryEnvelopeRequest) -> Rec
         message_zh=_envelope_message(request.gate, envelope_status, actions),
         evidence=dict(request.evidence or {}),
     )
-
-
-def recovery_actions_from_gate_decisions(decisions: list[Any] | tuple[Any, ...]) -> list[dict[str, Any]]:
-    actions: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for payload in _decision_payloads(decisions):
-        _append_recovery_actions(actions, seen, payload)
-    return actions
-
-
-def _decision_payloads(decisions: list[Any] | tuple[Any, ...]) -> list[dict[str, Any]]:
-    return [payload for decision in decisions if isinstance(payload := _decision_payload(decision), dict)]
-
-
-def _decision_payload(decision: Any) -> dict[str, Any] | None:
-    payload = decision.to_dict() if hasattr(decision, "to_dict") else decision
-    return payload if isinstance(payload, dict) else None
-
-
-def _append_recovery_actions(
-    actions: list[dict[str, Any]], seen: set[tuple[str, str, str]], payload: dict[str, Any],
-) -> None:
-    recovery = payload.get("recovery")
-    raw_actions = recovery.get("actions") if isinstance(recovery, dict) else None
-    for action in raw_actions if isinstance(raw_actions, list) else []:
-        if isinstance(action, dict):
-            _append_unique_action(actions, seen, action)
-
-
-def _append_unique_action(
-    actions: list[dict[str, Any]], seen: set[tuple[str, str, str]], action: dict[str, Any],
-) -> None:
-    identity = (
-        str(action.get("source_gate") or ""),
-        str(action.get("code") or ""),
-        str(action.get("recommended_action") or ""),
-    )
-    if identity in seen:
-        return
-    seen.add(identity)
-    actions.append(dict(action))
 
 
 def _finding_payload(item: dict[str, Any]) -> dict[str, Any]:
@@ -648,13 +595,10 @@ __all__ = [
     "RecoveryEnvelope",
     "RecoveryEnvelopeRequest",
     "action_status",
-    "hard_stop_code",
     "known_recovery_action_values",
     "next_status",
     "recovery_action_value",
-    "recovery_actions_from_gate_decisions",
     "recovery_category",
     "recovery_envelope_from_gate_payload",
     "recommended_action",
-    "repairable_code",
 ]

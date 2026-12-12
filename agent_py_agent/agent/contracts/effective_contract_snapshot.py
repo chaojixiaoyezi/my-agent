@@ -25,14 +25,6 @@ class EffectiveContractSnapshot:
     required_action_assessment: dict[str, Any] | None = None
 
 
-@dataclass(frozen=True)
-class EffectiveContractValidation:
-    ok: bool
-    error_codes: tuple[str, ...]
-    findings: tuple[dict[str, object], ...]
-    recovery: dict[str, object] | None = None
-
-
 def build_effective_contract_snapshot(
     *,
     run_id: str,
@@ -62,25 +54,6 @@ def build_effective_contract_snapshot(
         required_actions=required_actions,
         required_action_assessment=dict(required_action_assessment or {}),
     )
-
-
-def validate_replay_effective_contract(
-    runlog_entry: dict[str, Any],
-    snapshot: EffectiveContractSnapshot,
-) -> EffectiveContractValidation:
-    expected = text_value(runlog_entry.get("contract_hash"))
-    if expected == snapshot.contract_hash:
-        return _validation(())
-    return _validation(("EFFECTIVE_CONTRACT_HASH_MISMATCH",))
-
-
-def validate_run_contract_snapshot(run_record: dict[str, Any]) -> EffectiveContractValidation:
-    codes: list[str] = []
-    if not text_value(run_record.get("effective_contract_ref")):
-        codes.append("EFFECTIVE_CONTRACT_REF_MISSING")
-    if not text_value(run_record.get("contract_hash")):
-        codes.append("EFFECTIVE_CONTRACT_HASH_MISSING")
-    return _validation(tuple(codes))
 
 
 def _merge_layer(
@@ -142,20 +115,7 @@ def _contract_hash(contract: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _validation(codes: tuple[str, ...]) -> EffectiveContractValidation:
-    findings = tuple({"code": code} for code in codes)
-    return EffectiveContractValidation(
-        ok=not codes,
-        error_codes=codes,
-        findings=findings,
-        recovery=recovery_for_findings("effective_contract_snapshot", findings),
-    )
-
-
 __all__ = [
     "EffectiveContractSnapshot",
-    "EffectiveContractValidation",
     "build_effective_contract_snapshot",
-    "validate_replay_effective_contract",
-    "validate_run_contract_snapshot",
 ]

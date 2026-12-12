@@ -15,7 +15,6 @@ from pathlib import Path
 from ..common.home_paths import MyAgentHomePaths as MyAgentHomePaths
 from ..common.home_paths import home_paths as home_paths
 from ..common.home_paths import resolve_my_agent_home as resolve_my_agent_home
-from ..common.home_paths import v2_home_path_fields as v2_home_path_fields
 from ..common.json_io import write_private_json_file_atomic
 from ..common.nofollow_fs import create_private_file_beneath, ensure_private_dir
 from .home_layout_v2 import v2_home_directories, v2_seed_files, v2_seed_jsons

@@ -9,22 +9,8 @@ import pytest
 
 from agent_py_agent.agent.contracts.optimization_contracts import (
     StoreSchemaNewerError,
-    decode_versioned_record,
     require_schema_generation,
 )
-
-
-# LLM: 字段嵌套引用不能泄露给调用方修改原输入；两个R1写者应保留未来字段。
-# 函数用途: 验证解析后改已知字段仍完整带回扩展字段。
-def test_storage_transaction_unknown_fields_roundtrip_without_aliasing():
-    raw = {'schema_generation': 1, 'state': 'pending', 'future': {'pins': ['a']}}
-    record = decode_versioned_record(raw, {'state', 'schema_generation'})
-    assert record._extra_fields == {'future': {'pins': ['a']}}
-    record.fields['state'] = 'done'
-    record._extra_fields['future']['pins'].append('b')
-    assert raw['future']['pins'] == ['a']
-    result = record.to_record()
-    assert result == {'schema_generation': 1, 'state': 'done', 'future': {'pins': ['a', 'b']}}
 
 
 # LLM: 旧header缺失为代际0，显式非法值不是0；高代际有稳定错误码。

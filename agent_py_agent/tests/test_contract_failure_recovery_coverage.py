@@ -1,14 +1,8 @@
-# LLM: 开发专用离线合同只在唯一离线测试中导入；其余六节点必须只依赖正式发行模块并验证原恢复断言。
-# 模块用途: 按原发行边界分开开发校验器与运行时恢复回执，避免离线依赖阻止整份真实包测试收集。
 from __future__ import annotations
 
 from agent_py_agent.agent.contracts.artifact_acceptance_models import (
     ArtifactAcceptanceReport,
     ArtifactFinding,
-)
-from agent_py_agent.agent.contracts.effective_contract_snapshot import (
-    build_effective_contract_snapshot,
-    validate_replay_effective_contract,
 )
 from agent_py_agent.agent.contracts.evidence_contract import EvidenceContractReport
 from agent_py_agent.agent.contracts.gates.models import GateDecision, GateFinding
@@ -24,17 +18,6 @@ def _assert_recovery(payload: object) -> None:
     assert recovery["status"] in {"repair_required", "needs_user_input", "recovering", "blocked"}
     assert recovery["actions"]
     assert recovery["actions"][0]["message_zh"]
-
-
-# LLM: 这里只调用正式包内校验器；原输入与逐项ok=False/恢复断言保留。
-# 函数用途: 用正式合同构造失败，确保包内运行仍返回结构化恢复事实。
-def test_runtime_contract_validation_failures_return_recovery() -> None:
-    snapshot = build_effective_contract_snapshot(run_id="run-1", layers=({"artifacts": {"required": []}},))
-    for result in [
-        validate_replay_effective_contract({"contract_hash": "sha256:old"}, snapshot),
-    ]:
-        assert result.ok is False
-        _assert_recovery(result)
 
 
 def test_artifact_and_evidence_reports_include_recovery_when_rejected() -> None:

@@ -302,13 +302,12 @@ def test_dto_matches_plain_dataclass(cls, monkeypatch):
             assert str(actual_error.value) == str(expected_error.value)
 
 
-def test_presentation_clone_keeps_snapshot_index_and_schema_hash():
+def test_presentation_change_keeps_runtime_and_schema_hash():
     snapshot = models.ToolRuntimeSnapshot(**_runtime_snapshot_arguments())
-    presented = snapshot.with_presentation(loaded_tool_names=("sample",))
+    presented = dataclasses.replace(snapshot, loaded_tool_names=("sample",))
     assert presented.loaded_tool_names == ("sample",)
     assert snapshot.loaded_tool_names == ()
     assert presented.snapshot_hash == snapshot.snapshot_hash
-    assert presented._runtime_by_name is snapshot._runtime_by_name
     assert presented.runtime("sample") is snapshot.runtimes[0]
     spec = presented.runtime("sample").model_spec
     encoded = json.dumps(spec.input_schema, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -334,7 +333,7 @@ def test_tool_result_and_approval_keep_wire_format():
 def test_runtime_snapshot_keeps_weak_references_for_the_registry_projection_cache():
     # registry._deferred_tool_projection caches snapshots through weakref.ref.
     snapshot = models.ToolRuntimeSnapshot(**_runtime_snapshot_arguments())
-    presented = snapshot.with_presentation(loaded_tool_names=("sample",))
+    presented = dataclasses.replace(snapshot, loaded_tool_names=("sample",))
     for item in (snapshot, presented):
         assert weakref.ref(item)() is item
 

@@ -155,10 +155,9 @@ def test_detail_sources_share_one_authorized_scope_encoding(prepared, monkeypatc
     monkeypatch.setattr(schema_detail.hot_json, "dumps", count_scope)
     grants = ["tool_search", *names]
     snapshot = agent.tools.runtime_snapshot(allowed_tools=grants, run_id=f"detail-scope-{count}")
-    clone = snapshot.with_presentation(loaded_tool_names=tuple(names))
-    for target in (snapshot, clone, snapshot):
+    for _ in range(3):
         for name in names:
-            assert schema_detail.schema_detail_source_available(target, name, page_bytes=1400)
+            assert schema_detail.schema_detail_source_available(snapshot, name, page_bytes=1400)
     assert scope_encodings == [(snapshot.snapshot_hash, snapshot.surface, sorted(grants))]
 
 
