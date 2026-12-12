@@ -21,7 +21,6 @@ from ..path_access_policy import (
     host_state_for_path,
 )
 from .contracts import AuthorizedCall, DomainResult
-from .contracts import validate_artifact_read as _validate_artifact_read
 from .errors import HostAPIError
 from .memory import _ObservationCursors, _owner_bytes, _page, _payload, _read_context, _result
 from .schemas import canonical_json
@@ -41,12 +40,6 @@ class ArtifactTaskScope:
     workspace_root: Path
     read_roots: tuple[Path, ...]
     created_by_installation_ref: str | None = None
-
-
-# LLM: 复用A0唯一closed schema，path/owner等未知或身份注入字段在任何领域IO前拒绝。
-# 函数用途: 验证制品ref、固定hash及分片字节范围。
-def validate_artifact_read(payload: dict) -> dict:
-    return _validate_artifact_read(payload)
 
 
 # LLM: 不resolve外部注册路径；保留原组件，在FD遍历之前拒绝相对路径、点段与非owner路径。

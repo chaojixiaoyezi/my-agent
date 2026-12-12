@@ -1,5 +1,5 @@
-# LLM: 路径来自已授权owner；这里只保存偏好及投影限制，不授予工具权限，运行时接线归W5/W6。
-# 模块用途: 维护12项内置插件的owner默认/线程覆盖，并提供只读运行限制投影。
+# LLM: 路径来自已授权owner；这里只保存偏好，不授予工具权限，运行时接线归W5/W6。
+# 模块用途: 维护12项内置插件的owner默认/线程覆盖。
 from __future__ import annotations
 
 import re
@@ -15,13 +15,6 @@ from .errors import HostAPIError
 
 BUILTIN_PLUGIN_IDS = ("persona", "agent-instructions", "time-context", "tool-bash", "tool-pwsh", "tool-fs",
                       "tool-fs-search", "tool-jobs", "tool-schedule", "local-skills", "goal-runner", "skill-recorder")
-# 原跨平台run_command/PTY共用shell入口；不能返回并不存在的run_powershell来假装完成裁剪。
-_TOOLS = {"tool-bash": ("run_command", "terminal_session"), "tool-pwsh": ("run_command", "terminal_session"),
-    "tool-fs": ("read_file", "write_file", "edit_file", "apply_patch", "read_artifact"),
-    "tool-fs-search": ("list_files", "find_files", "search_text"), "tool-jobs": ("process_session",),
-    "tool-schedule": ("schedule",), "local-skills": ("skill_search", "skill_feedback"),
-    "goal-runner": ("create_goal", "get_goal", "update_goal"), "skill-recorder": ("skill_summarize",)}
-
 
 # LLM: 固定owner数据叶且拒已知链接；thread_id只是映射键，不参与文件路径拼接。
 # 函数用途: 校验可信owner下的状态位置和可选线程编号。
@@ -70,13 +63,3 @@ def toggle_builtin_plugin(owner_home, *, plugin_id: str, enabled: bool, thread_i
         switches[plugin_id] = enabled
         write_private_json_file_atomic_unlocked(path, data)
     return list_builtin_plugins(owner_home, thread_id=thread_id)
-
-
-# LLM: 纯读取投影可供turn裁剪；未知或未接线消费者不得据此宣称已实施运行限制。
-# 函数用途: 将禁用插件转换成工具名称和四类提示词/技能跳过标志。
-def resolve_builtin_plugin_restrictions(owner_home, *, thread_id: str = "") -> dict[str, Any]:
-    disabled = [row["plugin_id"] for row in list_builtin_plugins(owner_home, thread_id=thread_id)["plugins"] if not row["enabled"]]
-    return {"disabled_plugin_ids": disabled,
-        "disabled_tool_names": sorted({tool for plugin in disabled for tool in _TOOLS.get(plugin, ())}),
-        "skip_persona": "persona" in disabled, "skip_agent_instructions": "agent-instructions" in disabled,
-        "skip_time_context": "time-context" in disabled, "skip_local_skills": "local-skills" in disabled}

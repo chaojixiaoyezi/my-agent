@@ -175,10 +175,6 @@ def business_action_spec(action: str) -> BusinessActionSpec:
     return business_action_specs()[action]
 
 
-def business_plugin_action(native_action: str) -> str:
-    return business_action_spec(native_action).plugin_action
-
-
 @lru_cache(maxsize=1)
 def business_plugin_actions() -> frozenset[str]:
     """静态目录集合，含独立运输动作；不缓存权限、Owner或动态ready。"""
