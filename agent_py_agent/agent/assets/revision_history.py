@@ -1,12 +1,10 @@
-"""资产草稿、已知问题的共享存储与提炼草稿维护。"""
+"""已知问题的侧账本与提炼草稿维护。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import stat
 import unicodedata
-from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -15,32 +13,14 @@ from pathlib import Path
 from . import (
     MAX_ASSET_BYTES,
     _verify_directory_beneath,
-    list_names_beneath,
     locked_json_path,
     read_bytes_beneath,
     safe_asset_id,
     write_text_atomic_beneath,
 )
-from .asset_metadata import strip_host_managed_metadata
 
-VOLATILE_DESCRIPTOR_KEYS: tuple[str, ...] = (
-    'revision', 'scope_layer', 'source_scope', 'workspace_root', 'runtime_summary',
-    'last_run_at', 'last_status', 'last_duration_ms', 'run_count',
-    'consecutive_failures', 'last_error', 'created_at', 'updated_at',
-    'published_at', 'recorded_at',
-)
 _HISTORY_KINDS = ('script', 'workflow', 'skill', 'monitor')
 _HISTORY_PARTS = ('data', 'asset_evolution')
-
-
-class AssetHistoryError(ValueError):
-    """历史存储的结构化失败；不回显载荷或代码。"""
-
-    # LLM: 错误码属于W1合同，调用方按code分支而非解析说明文字。
-    # 函数用途: 保存机器可读错误码。
-    def __init__(self, code, message=''):
-        self.code = code
-        super().__init__(code + (': ' + message if message else ''))
 
 
 # LLM: kind和ID是唯一外部路径段，不清洗成另一个身份。
@@ -59,16 +39,7 @@ def _integer(value, *, minimum=0):
     return value
 
 
-# LLM: digest只认完整小写十六进制，不允许路径或前缀别名。
-# 函数用途: 生成安全blob相对路径。
-def _blob_parts(digest):
-    if not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
-        raise ValueError('invalid blob digest')
-    return (*_HISTORY_PARTS, 'blobs', digest[:2], digest)
-
-
-# LLM: 与_AssetStore复用同一线程/进程锁原语；各侧账本共用该资产锁，配额另锁。
-# 函数用途: 在受控目录内串行化一个资产的历史操作。
+# 侧账本沿用原资产锁，回退时仍与旧程序互斥。
 @contextmanager
 def _asset_lock(owner_home, kind, asset_id, *, blocking: bool = True):
     _identity(kind, asset_id)
@@ -80,7 +51,6 @@ def _asset_lock(owner_home, kind, asset_id, *, blocking: bool = True):
         yield
 
 
-# LLM: JSON序列化唯一且拒绝非有限数值，指纹和blob使用相同字节。
 # 函数用途: 生成规范JSON。
 def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
@@ -97,23 +67,6 @@ def _read_json(owner_home, parts):
 # 函数用途: 原子保存一份历史JSON。
 def _write_json(owner_home, parts, value):
     write_text_atomic_beneath(Path(owner_home), parts, _canonical(value) + '\n')
-
-
-# LLM: 通过既有assets符号复用同一二进制writer；延迟导入避免wave2 store hook初始化环。
-# 函数用途: 原子保存原始字节，不做编码转换。
-def _write_bytes(owner_home, parts, data):
-    from .workspace_assets import write_bytes_atomic_beneath
-
-    write_bytes_atomic_beneath(Path(owner_home), parts, data)
-
-
-# LLM: 只枚举指定集合，缺失视为空；链接及其他IO错误沿原nofollow边界失败。
-# 函数用途: 读取一个受控目录的成员名。
-def _names(owner_home, parts):
-    try:
-        return list_names_beneath(Path(owner_home), parts)
-    except FileNotFoundError:
-        return []
 
 
 # LLM: 时间只用于审计和TTL，不决定资产权限；统一持久化UTC。
@@ -133,163 +86,6 @@ def _single_line(text, *, limit):
     return ' '.join(''.join(char for char in text
                            if not unicodedata.category(char).startswith('C')
                            and char not in '\u2028\u2029').split())[:limit].strip()
-
-
-# LLM: 内部空行和缩进保持，只有行尾空白、换行表示和末尾空行不影响版本。
-# 函数用途: 规范化代码文本。
-def normalize_code_text(text: str) -> str:
-    return '\n'.join(line.rstrip(' \t') for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')).rstrip('\n')
-
-
-# LLM: 内容指纹不是raw blob身份；surrogateescape保持任意原始字节无损区分。
-# 函数用途: 为规范化代码计算指纹。
-def code_fingerprint(code: bytes | str) -> str:
-    text = code.decode('utf-8', errors='surrogateescape') if isinstance(code, bytes) else code
-    return 'sha256:' + hashlib.sha256(normalize_code_text(text).encode('utf-8', errors='surrogateescape')).hexdigest()
-
-
-# LLM: workflow嵌套/平铺传输统一为canonical平铺定义；剥离运行投影，正文和用户字段仍参与版本语义。
-# 函数用途: 生成跨Store和显式发布入口一致的可冻结定义副本。
-def _payload_copy(payload):
-    if not isinstance(payload, Mapping):
-        raise ValueError('history payload must be an object')
-    descriptor = payload.get('descriptor')
-    if isinstance(descriptor, Mapping) and descriptor.get('kind') == 'workflow':
-        payload = {**descriptor, **{key: value for key, value in payload.items() if key != 'descriptor'}}
-    clean = {key: value for key, value in payload.items() if key not in VOLATILE_DESCRIPTOR_KEYS}
-    if clean.get('kind') == 'script':
-        for key in ('code', 'entrypoint_path', 'execution_definition_ref'):
-            clean.pop(key, None)
-    if 'metadata' in clean:
-        clean['metadata'] = strip_host_managed_metadata(clean['metadata'])[0]
-        for key in ('_run_summary_generation', '_run_summary_spool'):
-            clean['metadata'].pop(key, None)
-    return json.loads(_canonical(clean))
-
-
-# LLM: 规范载荷与payload_blob共用序列化，不含运行统计和宿主metadata。
-# 函数用途: 为资产定义计算稳定指纹。
-def payload_fingerprint(payload: Mapping) -> str:
-    return 'sha256:' + hashlib.sha256(_canonical(_payload_copy(payload)).encode('utf-8')).hexdigest()
-
-
-# LLM: 侧文件是安全单叶名，None表示不存在；大小写别名不允许覆盖同一个物理叶。
-# 函数用途: 校验并复制侧文件快照。
-def _side_files(side_files):
-    if side_files is None:
-        return {}
-    if not isinstance(side_files, Mapping):
-        raise ValueError('side files must be an object')
-    clean = {}
-    names = set()
-    for name, text in side_files.items():
-        safe_asset_id(name)
-        if name.casefold() in names or text is not None and not isinstance(text, str):
-            raise ValueError('invalid side file')
-        names.add(name.casefold())
-        if text is not None:
-            clean[name] = text
-    return clean
-
-
-# LLM: 组合格式是跨分片合同；侧文件排序，删除标记不成为实体内容。
-# 函数用途: 计算一份完整资产快照的去重指纹。
-def asset_fingerprint(*, payload: Mapping, code: bytes | str | None = None,
-                      side_files: Mapping[str, str | None] | None = None) -> str:
-    sides = _side_files(side_files)
-    code_fp = code_fingerprint(code) if code is not None else ''
-    raw = f'code={code_fp}\npayload={payload_fingerprint(payload)}\nside='
-    raw += ','.join(f'{name}:{code_fingerprint(sides[name])}' for name in sorted(sides))
-    return 'sha256:' + hashlib.sha256(raw.encode('utf-8')).hexdigest()
-
-
-# LLM: 只统计固定blob集合中的规范键，不枚举Owner其他状态；调用方持Owner配额锁。
-# 函数用途: 计算Owner已有blob字节数。
-def _blob_total_bytes(owner_home):
-    total = 0
-    for prefix in _names(owner_home, (*_HISTORY_PARTS, 'blobs')):
-        if re.fullmatch(r'[0-9a-f]{2}', prefix) is None:
-            continue
-        parts = (*_HISTORY_PARTS, 'blobs', prefix)
-        parent = _verify_directory_beneath(Path(owner_home), parts)
-        for name in _names(owner_home, parts):
-            if re.fullmatch(r'[0-9a-f]{64}', name) is None or not name.startswith(prefix):
-                continue
-            info = (parent / name).lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError('invalid blob leaf')
-            total += info.st_size
-    return total
-
-
-# LLM: 配额检查和写入共用Owner锁；已存在的相同字节不再次占配额。
-# 函数用途: 按原始字节SHA保存blob。
-def blob_put(owner_home, data: bytes, *, max_total_bytes: int = 268435456) -> str:
-    if not isinstance(data, bytes):
-        raise ValueError('blob data must be bytes')
-    _integer(max_total_bytes)
-    digest = hashlib.sha256(data).hexdigest()
-    home = Path(owner_home)
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root = _verify_directory_beneath(home, _HISTORY_PARTS, create=True)
-    with locked_json_path(root / '.blob-quota'):
-        previous = blob_get(home, digest)
-        if previous is not None:
-            return digest
-        if _blob_total_bytes(home) + len(data) > max_total_bytes:
-            raise AssetHistoryError('ASSET_HISTORY_QUOTA_EXCEEDED')
-        _write_bytes(home, _blob_parts(digest), data)
-    return digest
-
-
-# LLM: blob损坏和缺失都不能作为另一份代码；缺失返回None，身份损坏明确报错。
-# 函数用途: 按完整SHA读取原始blob。
-def blob_get(owner_home, sha256: str) -> bytes | None:
-    raw = read_bytes_beneath(Path(owner_home), _blob_parts(sha256), max_bytes=MAX_ASSET_BYTES * 16)
-    if raw is not None and hashlib.sha256(raw).hexdigest() != sha256:
-        raise AssetHistoryError('ASSET_HISTORY_BLOB_MISSING', 'blob digest mismatch')
-    return raw
-
-# LLM: 快照所有blob先落盘，缺省code不是空代码；侧文件的删除标记不存blob。
-# 函数用途: 冻结定义、代码和侧文件为内容寻址对象。
-def _snapshot_blobs(owner_home, payload, code, side_files):
-    return {'payload_blob': blob_put(owner_home, _canonical(_payload_copy(payload)).encode('utf-8')),
-            'code_sha256': blob_put(owner_home, code) if code is not None else None,
-            'side_blobs': {name: blob_put(owner_home, text.encode('utf-8')) for name, text in sorted(side_files.items())}}
-
-
-# LLM: 草稿可覆盖但不占正式版本；code和side仍只存内容寻址对象。
-# 函数用途: 在资产锁内保存一份草稿。
-def save_draft(owner_home, kind, asset_id, *, payload: Mapping, code: bytes | None = None,
-               side_files: Mapping[str, str | None] | None = None, base_version: int | None = None) -> dict:
-    _identity(kind, asset_id)
-    if code is not None and not isinstance(code, bytes):
-        raise ValueError('draft code must be bytes')
-    if base_version is not None:
-        _integer(base_version, minimum=1)
-    sides = _side_files(side_files)
-    fingerprint = asset_fingerprint(payload=payload, code=code, side_files=sides)
-    with _asset_lock(owner_home, kind, asset_id):
-        previous = get_draft(owner_home, kind, asset_id)
-        now = _iso_time()
-        draft = {'schema_version': 'asset_draft.v1', 'kind': kind, 'asset_id': asset_id,
-                 'base_version': base_version, 'fingerprint': fingerprint,
-                 **_snapshot_blobs(owner_home, payload, code, sides),
-                 'created_at': previous['created_at'] if previous else now, 'updated_at': now}
-        _write_json(owner_home, (*_HISTORY_PARTS, 'drafts', kind, f'{asset_id}.json'), draft)
-        return draft
-
-
-# LLM: 原子读取草稿，不隐式发布或加载任何当前代码。
-# 函数用途: 读取一个资产的草稿。
-def get_draft(owner_home, kind, asset_id) -> dict | None:
-    _identity(kind, asset_id)
-    draft = _read_json(owner_home, (*_HISTORY_PARTS, 'drafts', kind, f'{asset_id}.json'))
-    if draft is not None and (not isinstance(draft, dict) or draft.get('schema_version') != 'asset_draft.v1'
-                              or draft.get('kind') != kind or draft.get('asset_id') != asset_id):
-        raise ValueError('invalid asset draft')
-    return draft
-
 
 
 # 资产辅助状态完整扫描后再次扫描的最小间隔秒数。

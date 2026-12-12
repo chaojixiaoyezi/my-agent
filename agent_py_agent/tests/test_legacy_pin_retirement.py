@@ -364,3 +364,35 @@ def test_draft_candidates_stay_dormant(home):
     candidates._auto_promote(paths, counts, now=time.time(), deadline=time.monotonic() + 5, limit=16, workspace_root=None)
     assert counts == {"promoted": 0, "blocked": 0} and candidates._row(home, "workflow") == old
     assert not (home / "data/asset_evolution").exists()
+
+
+def test_pending_review_does_not_reopen_archived_code(home):
+    import hashlib
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.orchestration.tools.requirement_review_material import (
+        workflow_review_material,
+    )
+    from agent_py_agent.agent.workflows.native_governance import review_binding
+
+    raw = b"print('old script')"
+    digest = hashlib.sha256(raw).hexdigest()
+    path = home / "data/asset_evolution/blobs" / digest[:2] / digest
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    spec = {"step_id": "review", "mode": "deterministic_script", "script_id": "collect", "name": "审核"}
+    snapshot = {"descriptor": {"id": "flow", "kind": "workflow", "name": "旧流程",
+                               "metadata": {"workflow_review_policy": {"steps": ["review"]}}},
+                "steps": [spec], "_frozen_scripts": {"review": {"script_id": "collect", "code_sha256": digest}}}
+    step = SimpleNamespace(**spec, status="failed", error_code="WORKFLOW_REVIEW_REQUIRED", input_snapshot={},
+                           escalation_result={"attempt_id": "first", "effect_started": False})
+    run = SimpleNamespace(owner_id=home.name, workflow_run_id="pending", scope_snapshot={}, business_context={},
+                          status="paused_for_resume", steps=[step], execution_definition_ref="a" * 64)
+    binding = review_binding(run, step, snapshot)
+    step.escalation_result["pending_review"] = binding
+    requirement = SimpleNamespace(root=str(home), task_id=run.workflow_run_id, owner_ref=run.owner_id,
+                                  requirement_id=binding["requirement_id"], input_version=binding["input_version"])
+    material = workflow_review_material(home, run, requirement, snapshot)
+    assert material["coverage"] == "partial" and "code" not in material["script"]
+    assert material["script"]["reason_code"] == "SCRIPT_HISTORY_RETIRED"
+    assert path.read_bytes() == raw

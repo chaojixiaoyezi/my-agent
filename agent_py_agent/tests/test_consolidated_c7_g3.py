@@ -14,7 +14,7 @@ Sources:
 [test_v15_w10_topic_seed.py] 告警根与主群 M0 的首消息种子、重试恢复和准确线程隔离。
 [test_v15_w11_delegate_retirement.py] delegate退役入口不再读写偏好或启动任何执行。
 [test_v15_w11_route_command.py] W11路由使用真实线程存储；受理快照不得因后续开关变化而漂移。
-[test_v15_w1_revision_history.py] 验证内容寻址历史、发布版本与兼容链，不执行历史脚本。
+[test_v15_w1_revision_history.py] 验证资产锁的路径边界与争用。
 [test_v15_w2_skill_bindings.py] P1.1-b：目录与快照共享绑定并集，元数据消费不提前读取Skill正文。
 """
 
@@ -28,7 +28,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Barrier
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -45,7 +44,6 @@ from agent_py_agent.agent.capability.skill_snapshot import (
     SkillSnapshotError,
 )
 from agent_py_agent.agent.command_catalog import CommandAccessContext, render_command_help
-from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.conversation.control_commands import (
     ConversationControlCommand,
     parse_conversation_command,
@@ -684,132 +682,14 @@ def test_legacy_empty_owner_does_not_accept_foreign_route_metadata(tmp_path, mon
 # Source: agent_py_agent/tests/test_v15_w1_revision_history.py
 # =============================================================================
 
-# LLM: 所有读写均在tmp_path，路径约定来自跨分片合同。
-# 函数用途: 返回测试历史根。
-def _root(home):
-    return home / 'data' / 'asset_evolution'
-
-
-# LLM: 描述符只提供执行所需定义，不读取真实用户资产。
-# 函数用途: 为测试构造独立脚本定义。
-def _payload():
-    return {'id': 'demo', 'kind': 'script', 'entrypoint': 'main.py',
-            'metadata': {'source_system': 'local'}, 'io_contract': {'outputs': ['result']}}
-
-
-# LLM: 字节身份与原store读出的UTF-8代码及现有pin计算式相同。
-# 函数用途: 验证原始blob身份、幂等和二进制无损。
-def test_blob_raw_identity_and_store_pin(tmp_path):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    code = 'print("result")\r\n'
-    row = ScriptStore(tmp_path).save_script(AssetDescriptor('demo', 'script', 'Demo'), code)
-    expected = hashlib.sha256(row['code'].encode('utf-8')).hexdigest()
-    actual = history.blob_put(tmp_path, code.encode('utf-8'))
-    assert actual == expected
-    assert history.blob_put(tmp_path, code.encode('utf-8'), max_total_bytes=0) == actual
-    assert history.blob_get(tmp_path, actual) == code.encode('utf-8')
-    assert history.blob_get(tmp_path, '0' * 64) is None
-    raw = b'\x00\xff\x80\r\n'
-    sha = history.blob_put(tmp_path, raw)
-    assert sha == hashlib.sha256(raw).hexdigest()
-    assert (_root(tmp_path) / 'blobs' / sha[:2] / sha).read_bytes() == raw
-
-
-# LLM: 指纹忽略行尾和末尾空行，不忽略缩进或内部空行。
-# 函数用途: 验证精确代码规范化合同。
-def test_code_fingerprint_normalization():
-    assert history.normalize_code_text('if True:\r\n  x = 1 \t\r\n\r\n') == 'if True:\n  x = 1'
-    first = history.code_fingerprint(b'if True:\n  x = 1\n')
-    assert first is not None
-    assert first == history.code_fingerprint('if True:\r\n  x = 1 \t\r\n\r\n')
-    assert first != history.code_fingerprint('if True:\n    x = 1\n')
-    assert first != history.code_fingerprint('if True:\n\n  x = 1\n')
-
-
-# LLM: 执行外统计和宿主metadata不参与指纹，来源系统和用户参数参与。
-# 函数用途: 验证载荷的规范JSON、易变字段剥离和不可变输入。
-def test_payload_and_asset_fingerprint():
-    payload = _payload()
-    before = json.dumps(payload, sort_keys=True)
-    expected = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                                         separators=(',', ':')).encode()).hexdigest()
-    fingerprint = history.payload_fingerprint(payload)
-    assert fingerprint == 'sha256:' + expected
-    assert history.payload_fingerprint(payload | {'revision': 9, 'scope_layer': 'workspace',
-        'source_scope': 'workspace', 'workspace_root': '/not-used', 'runtime_summary': {'run_count': 5},
-        'created_at': 'later', 'updated_at': 'later', 'last_run_at': 'later', 'run_count': 5}) == fingerprint
-    other = payload | {'metadata': payload['metadata'] | {'used_by': ['ignored'], 'version': 4}}
-    assert history.payload_fingerprint(other) == fingerprint
-    assert history.payload_fingerprint(payload | {'metadata': {'source_system': 'changed'}}) != fingerprint
-    code_fp = history.code_fingerprint(b'print(1)\n')
-    side_fp = history.code_fingerprint('note\n')
-    raw = f'code={code_fp}\npayload={fingerprint}\nside=README.md:{side_fp}'
-    expected_asset = 'sha256:' + hashlib.sha256(raw.encode()).hexdigest()
-    assert history.asset_fingerprint(payload=payload, code=b'print(1)\n', side_files={'README.md': 'note\n'}) == expected_asset
-    assert history.asset_fingerprint(payload=payload, side_files={}) == history.asset_fingerprint(payload=payload, side_files={'removed.md': None})
-    assert json.dumps(payload, sort_keys=True) == before
-
-
-def test_drafts_prune_and_published_retention(tmp_path):
-    result = history.save_draft(tmp_path, 'script', 'demo', payload=_payload(), code=b'draft',
-        side_files={'README.md': 'draft'}, base_version=2)
-    assert isinstance(result, dict)
-    assert 'version' not in result and result['base_version'] == 2
-    assert history.get_draft(tmp_path, 'script', 'demo') == result
-    assert not (tmp_path / 'data/asset_evolution/versions').exists()
-
-
-# LLM: 配额按Owner原始字节计算；重复blob不多计，独立写者不能共用最后空间。
-# 函数用途: 验证配额边界、并发准入和隔离。
-def test_blob_quota_concurrent_admission(tmp_path):
-    assert history.blob_put(tmp_path, b'abc', max_total_bytes=3) == hashlib.sha256(b'abc').hexdigest()
-    with pytest.raises(history.AssetHistoryError) as error:
-        history.blob_put(tmp_path, b'd', max_total_bytes=3)
-    assert error.value.code == 'ASSET_HISTORY_QUOTA_EXCEEDED'
-    other = tmp_path / 'other'
-    barrier = Barrier(2)
-
-    # LLM: 两个资产共用Owner blob配额，返回结构化准入结果。
-    # 函数用途: 同时竞争三字节配额。
-    def put(raw):
-        barrier.wait(timeout=10)
-        try:
-            return history.blob_put(other, raw, max_total_bytes=3)
-        except history.AssetHistoryError as exc:
-            return exc.code
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(put, (b'one', b'two')))
-    assert results.count('ASSET_HISTORY_QUOTA_EXCEEDED') == 1
-
-
 # LLM: 用户段必须是安全单段，非法输入在发生任何状态写入前拒绝。
-# 函数用途: 验证kind、ID、digest及侧文件路径边界。
+# 函数用途: 验证资产锁的 kind 和 ID。
 @pytest.mark.parametrize('kind,asset_id', [('unknown', 'demo'), ('script', '../demo'), ('script', '/absolute'), ('script', 'x/y')])
 def test_invalid_asset_identity(tmp_path, kind, asset_id):
     with pytest.raises(ValueError):
-        history.save_draft(tmp_path, kind, asset_id, payload={})
-    assert not _root(tmp_path).exists()
-
-
-# LLM: 标识与文件名不能穿越；所有历史读写入口共用相同校验。
-# 函数用途: 验证错误版本、摘要hash和侧文件均被拒绝。
-def test_invalid_blob_and_side_names(tmp_path):
-    with pytest.raises(ValueError):
-        history.blob_get(tmp_path, '../bad')
-    with pytest.raises(ValueError):
-        history.save_draft(tmp_path, 'script', 'demo', payload={}, side_files={'../bad': 'text'})
-
-
-# LLM: Windows不支持dir_fd时走既有portable原子写，不引入fcntl。
-# 函数用途: 验证替代文件系统入口上的真实往返。
-def test_portable_atomic_storage(tmp_path, monkeypatch):
-    monkeypatch.setattr(nofollow_fs, '_supports_dir_fd', lambda: False)
-    result = history.save_draft(tmp_path, 'script', 'demo', payload=_payload(), code=b'pass\n')
-    assert isinstance(result, dict)
-    assert history.get_draft(tmp_path, 'script', 'demo') == result
-    assert history.blob_get(tmp_path, result['code_sha256']) == b'pass\n'
+        with history._asset_lock(tmp_path, kind, asset_id):
+            pytest.fail('非法资产标识取得了锁')
+    assert not (tmp_path / 'data' / 'asset_evolution').exists()
 
 
 # LLM: 原资产锁默认阻塞语义保持，维护调用blocking=False须在真实竞争时立即拒绝，锁文件不删除。

@@ -626,26 +626,16 @@ def test_dag_resume_preserves_succeeded_sibling_validates_ancestors_and_scopes_s
     sc_run = sc_engine.run_workflow(sc_def, workflow_run_id='dag-script-scope')
     assert sc_run.status in ('failed', 'paused_for_resume')
 
-    # 修改已成功旁路 sibling sc_b 并删去其历史快照：恢复 step_a 不得因 unrelated step_b 触发 SCRIPT_REVISION_DRIFT
-    frozen_b = sc_engine.store.load_workflow_snapshot(sc_run.workflow_run_id)['_frozen_scripts']['step_b']
-    blob_b = script_dir / 'data/asset_evolution/blobs' / frozen_b['code_sha256'][:2] / frozen_b['code_sha256']
-    if blob_b.exists():
-        blob_b.unlink()
+    # 修改已成功旁路 sibling sc_b ：恢复 step_a 不得因 unrelated step_b 触发 SCRIPT_REVISION_DRIFT
     flag_file.write_text('ok', encoding='utf-8')
     scripts.save_script(AssetDescriptor(id='sc_b', kind='script', name='sc_b'), 'print(\'{"b":999}\')')
     resumed_without_drift = sc_engine.resume_workflow_run(sc_run.workflow_run_id, from_step_id='step_a')
     assert resumed_without_drift.status == 'succeeded'
 
-    # 修改下游依赖 step_join 的脚本并删去其历史快照：恢复 step_a 时必须拦下并等待 allow_script_drift
+    # 修改下游依赖 step_join 的脚本：恢复 step_a 时必须拦下并等待 allow_script_drift
     flag_file.write_text('fail', encoding='utf-8')
     sc_run_2 = sc_engine.run_workflow(sc_def, workflow_run_id='dag-script-downstream')
     assert sc_run_2.status in ('failed', 'paused_for_resume')
-    frozen_join = sc_engine.store.load_workflow_snapshot(sc_run_2.workflow_run_id)['_frozen_scripts']['step_join']
-    blob_join = (
-        script_dir / 'data/asset_evolution/blobs' / frozen_join['code_sha256'][:2] / frozen_join['code_sha256']
-    )
-    if blob_join.exists():
-        blob_join.unlink()
     flag_file.write_text('ok', encoding='utf-8')
     scripts.save_script(
         AssetDescriptor(id='sc_join', kind='script', name='sc_join'),

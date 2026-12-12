@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from pathlib import Path
 
 from ....common.log_redaction import redact_sensitive_value
-from ....common.nofollow_fs import read_bytes_beneath
 from ....workflows.governance import pending_review_not_started
 from ....workflows.models import redact_bearer_values
 from ....workflows.native_governance import review_binding
@@ -105,25 +103,13 @@ def workflow_review_material(owner_home, run, requirement, snapshot):
     if isinstance(pin, dict):
         data['script'] = projection.value({key: pin.get(key) for key in
             ('script_id', 'version', 'code_sha256', 'execution_definition_ref', 'source_scope')})
-        digest = pin.get('code_sha256')
-        try:
-            if not isinstance(digest, str) or re.fullmatch('[0-9a-f]{64}', digest) is None:
-                raise ReviewMaterialError('FROZEN_SCRIPT_HASH_MISSING')
-            raw = read_bytes_beneath(Path(owner_home), ('data', 'asset_evolution', 'blobs', digest[:2], digest), max_bytes=16384)
-            if raw is None:
-                raise ReviewMaterialError('FROZEN_SCRIPT_BLOB_MISSING')
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise ReviewMaterialError('FROZEN_SCRIPT_HASH_MISMATCH')
-            code = raw.decode('utf-8')
-            redacted = redact_bearer_values(code)
-            data['script'].update(code=redacted, code_redacted=redacted != code, coverage='complete')
-        except (OSError, ValueError, UnicodeError) as error:
-            data['script'].update(coverage='unavailable', reason_code=str(error) if isinstance(error, ReviewMaterialError)
-                                  else 'FROZEN_SCRIPT_READ_' + type(error).__name__,
-            recommended_action='repair_evidence_refs',
-            recovery_hint='请从原候选所属Owner与审核范围获取受审版本的冻结脚本证据；核对版本和摘要后再登记审核，当前不能批准、执行或改读最新版本。')
+        # 只投影待审身份。历史正文已退役，也不能改读当前脚本冒充受审材料。
+        data['script'].update(
+            coverage='unavailable', reason_code='SCRIPT_HISTORY_RETIRED',
+            recommended_action='review_current_fixed_script',
+            recovery_hint='历史脚本正文已停用，原审核材料不完整，不能据此批准或执行。请另行核对固定脚本的当前内容。')
     data['limits'] = {'projection_characters': 24576, 'projection_nodes': 256, 'depth': 8,
-                      'items_per_container': 32, 'upstream_steps': 16, 'script_bytes': 16384}
+                      'items_per_container': 32, 'upstream_steps': 16, 'script_bytes': 0}
     data.update(coverage='partial' if projection.truncated or data.get('script', {}).get('coverage') == 'unavailable'
                 else 'complete', truncated=projection.truncated)
     return data

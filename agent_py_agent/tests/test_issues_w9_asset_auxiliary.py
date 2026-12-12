@@ -100,11 +100,11 @@ def evolution_request(setup, name, *, processed=True, age=15):
     return home.owner_home_dir.joinpath(*parts)
 
 
-# LLM: 草稿保存与blob发布均用原writer，测试不手建不存在的schema。
-# 函数用途: 生成可到期的history草稿。
+# 仿旧格式放置草稿，维护入口只应跳过它。
 def draft(setup, name, *, age=15):
     home, now = setup
-    value = history.save_draft(home.owner_home_dir, 'script', name, payload={'kind': 'script', 'id': name}, code=b'def main(inputs): return {}\n')
+    value = {'schema_version': 'asset_draft.v1', 'kind': 'script', 'asset_id': name, 'payload_blob': 'a' * 64,
+             'code_sha256': 'b' * 64, 'side_blobs': {}, 'base_version': None, 'fingerprint': 'c' * 64}
     value.update(created_at=(now - timedelta(days=age)).isoformat(), updated_at=(now - timedelta(days=age)).isoformat())
     parts = ('data', 'asset_evolution', 'drafts', 'script', name + '.json')
     write_evolution_json(home.owner_home_dir, parts, value)
@@ -122,7 +122,7 @@ def automatic(setup, *, family='a' * 64, age=15):
     return home.owner_home_dir / 'data' / 'asset_extractions' / (value['proposal_id'] + '.json')
 
 
-# LLM: 候选实际writer保存code_sha256 blob；TTL只退休JSON。
+# 已退役的候选只读保留，不进入提炼草稿的 TTL 清理。
 # 函数用途: 创建到期候选并回填测试时间。
 def candidate(setup, name='candidate', *, age=31):
     home, now = setup
