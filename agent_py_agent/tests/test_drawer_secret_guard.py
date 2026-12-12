@@ -169,6 +169,52 @@ else:
         assert receipt['error_code'] == ''
 
 
+@pytest.mark.parametrize('kind', ('main', 'user'))
+@pytest.mark.parametrize('stored', (False, True), ids=('requested', 'stored'))
+def test_drawer_signing_key(tmp_path, kind, stored):
+    space = pool._space(tmp_path, kind)
+    signing = {'authentication': 'signature', 'auth_config': {
+        'algorithm': 'hmac-sha256', 'secret_field': 'username', 'parts': [{'request': 'method'}]}}
+    request = pool._tool(space, 'request_credentials', {
+        'operation': 'request', 'url': pool.PORTAL, 'fields': [{'name': 'username', 'label': '账号'}],
+        **({'authentication': 'collected'} if stored else signing)})
+    assert request.ok
+    ref = json.loads(request.output)['credential_ref']
+    row = pool._row(space, ref)
+    key = pool._secret(kind, 'signing')
+    body = {name: row[name] for name in ('reference', 'message_id', 'chat_id')}
+    body.update(decision='submit', fields={'username': key})
+    assert resolve_private_interaction(space.agent, body, channel='feishu', actor_id=space.actor)['ok']
+    if stored:
+        # 旧卡可在收集后绑定签名，换宿主后只能从原有 v2 记录恢复用途。
+        configured = pool._tool(space, 'request_credentials', {
+            'operation': 'configure', 'credential_ref': ref, **signing})
+        assert configured.ok
+        pool._release(space)
+        space = pool._space(tmp_path, kind)
+    row = pool._row(space, ref)
+    assert row['schema_version'] == 'task_credential.v2' and row['status'] == 'ready'
+    assert row['authentication'] == 'signature' and row['auth_config']['secret_field'] == 'username'
+    _save_script(space, 'signature_state', '''
+import json, os
+from pathlib import Path
+with open(os.environ['MY_AGENT_CREDENTIAL_FILE']) as f:
+    Path('state').write_text(json.load(f)['values']['username'])
+''')
+    result = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'signature_state',
+                                          'credentials': [pool.PORTAL]})
+    receipt = json.loads(result.output)
+    assert receipt['started'] and receipt['exit_code'] == 0
+    home = space.agent.home_paths
+    state = Path(home.owner_home_dir) / 'script_data' / 'signature_state' / 'state'
+    moved = list((home.root / 'secrets' / 'drawer_quarantine').glob('*/*'))
+    survived = state.is_file() and state.read_text() == key
+    intact = len(moved) == 1 and moved[0].read_text() == key
+    exposed = key in json.dumps([result.output, result.metadata, space.texts], default=str)
+    assert (result.ok, survived, state.exists(), intact, exposed) == (False, False, False, True, False)
+    assert receipt['error_code'] == 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED'
+
+
 def _timeout_after_write(monkeypatch, ready):
     from agent_py_agent.agent.tooling import process_registry
     from agent_py_agent.agent.workflows import script_runner

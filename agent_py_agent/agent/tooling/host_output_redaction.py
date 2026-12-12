@@ -100,18 +100,19 @@ def credential_echo_variants(values: Iterable[str], *, include_whitespace: bool 
     return tuple(sorted(variants, key=len, reverse=True))
 
 
-def _material_raw_values(material: object, *, include_field: Callable[[str], bool] | None = None) -> tuple[str, ...]:
-    """只对独立原值按字段筛选，HTTP Basic 组合始终使用完整材料。回合脱敏默认保留全部字段。"""
+def _material_raw_values(material: object, *, secrets_only: bool = False) -> tuple[str, ...]:
+    """独立原值按租约角色筛选，HTTP Basic 组合、回合脱敏和无角色材料均使用完整字段。"""
     raw_map = getattr(material, 'values', None)
     if not isinstance(raw_map, Mapping):
         return ()
+    secret_fields = getattr(material, 'secret_fields', None) if secrets_only else None
     collected: list[str] = []
     users: list[str] = []
     secrets_list: list[str] = []
     for key, val in raw_map.items():
         if not isinstance(val, str) or not val:
             continue
-        if include_field is None or include_field(key):
+        if secret_fields is None or key in secret_fields:
             collected.append(val)
         lowered = str(key or '').strip().lower()
         if lowered in {'username', 'user', 'account', 'login', 'email'}:

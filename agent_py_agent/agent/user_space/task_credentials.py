@@ -35,11 +35,11 @@ from .task_credential_groups import (
 from .task_credential_schema import (
     collection_fields,
     credential_auth_config,
-    credential_field_is_secret,
     credential_fields,
     credential_header_name,
     credential_ready_expired,
     credential_seconds,
+    credential_secret_fields,
 )
 from .task_credential_storage import CredentialInputError, credential_stage, read_credential_row
 
@@ -87,6 +87,7 @@ class CredentialMaterial:
     actor_id: str = field(default='', repr=False)
     thread_id: str = field(default='', repr=False)
     browser_consumer: Mapping[str, str] | None = field(default=None, repr=False)
+    secret_fields: frozenset[str] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -108,6 +109,8 @@ class CredentialMaterial:
         ):
             raise ValueError('凭据材料字段值无效')
         object.__setattr__(self, 'values', MappingProxyType(dict(self.values)))
+        if self.secret_fields is not None:
+            object.__setattr__(self, 'secret_fields', frozenset(self.secret_fields))
         if self.browser_consumer is not None:
             if not isinstance(self.browser_consumer, Mapping):
                 raise ValueError('凭据浏览器消费者绑定无效')
@@ -509,8 +512,7 @@ def credential_card(row):
         'tag': 'input',
         'name': field['name'],
         'required': True,
-        **({'input_type': 'password', 'show_icon': True} if credential_field_is_secret(field['name'])
-           else {'input_type': 'text'}),
+        **({'input_type': 'text'} if field['name'] == 'username' else {'input_type': 'password', 'show_icon': True}),
         'label': {'tag': 'plain_text', 'content': field['label']},
     } for field in row.get('fields', credential_fields(row['authentication']))]
     if row.get('access_scope') == 'owner':
@@ -1015,6 +1017,8 @@ def authorized_credential_material(
                 effect_outcome='not_started',
             )
         raw_values = dict(decoded)
+        # 新旧卡都从本次核验的同一代记录取认证用途，不依赖发卡时的输入控件。
+        secret_fields = credential_secret_fields(declared_names, locked_row.get('auth_config'))
         normalized_origin = credential_origin(locked_row['origin'])
         private_target = str(locked_row.get('target_url') or normalized_origin)
         effective_generation = int(locked_row.get('generation', 1))
@@ -1044,6 +1048,7 @@ def authorized_credential_material(
             origin=normalized_origin,
             target_url=private_target,
             values=raw_values,
+            secret_fields=secret_fields,
             requested_credential_ref=reference,
             access_scope=effective_scope,
             owner_id=owner_key,

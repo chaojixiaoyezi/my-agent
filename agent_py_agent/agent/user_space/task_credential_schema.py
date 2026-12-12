@@ -10,9 +10,13 @@ _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
 _FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "proxy-authorization"})
 
 
-def credential_field_is_secret(name: str) -> bool:
-    """卡片的账号控件为普通文本，其余凭据字段（包括自定义字段）均为密码控件。"""
-    return name != 'username'
+def credential_secret_fields(names: set[str], auth_config: object) -> frozenset[str]:
+    """请求和后续配置都已校验字段引用。仅未被选作密钥的普通账号可单独留存。"""
+    if not isinstance(auth_config, dict):
+        return frozenset(names)
+    # Basic、Bearer 和自定义头固定使用 secret，签名可指定任意声明字段。
+    selected = auth_config.get('secret_field')
+    return frozenset(name for name in names if name != 'username' or name == selected)
 
 
 # LLM: 字段标识是准确映射，不用 label/自然语言推断用途；一到八字段均按秘密处理。
