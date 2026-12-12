@@ -2313,7 +2313,6 @@ agent_py_agent/
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
 |   |   |-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
-|   |   `-- pinned_targets.py # 调度器历史目标解析，不以草稿或当前定义替代固定版本
 |   `-- workflows/
 |       |-- analysis_gate.py # 消费结构化查询健康事实阻断分析，不检查模型正文或另建状态
 |       |-- analysis_isolation.py # 选择单步研判隔离模式，本模块不建立会话、回忆记忆或挂载工具

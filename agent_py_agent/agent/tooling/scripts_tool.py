@@ -32,7 +32,6 @@ from ..assets.descriptor import (
     AssetDescriptor,
     asset_descriptor_from_definition,
     clean_json,
-    execution_definition_ref,
 )
 from ..assets.lookup import asset_page
 from ..assets.script_store import ScriptStore, _logic_ref
@@ -187,6 +186,8 @@ def _validate_scripts_params(tool, params):
             f"参数不符合 scripts Schema（问题字段：{paths}）：object 请传真实对象如 {{}}、array 请传真实数组如 []，"
             "动作仅限 find/view/save/run/delete，删除未声明字段后重试。"
         )
+        if isinstance(schema_params, dict) and {"version", "pinned_version", "expected_script_pin"} & schema_params.keys():
+            advice = '固定脚本已取消历史版本选择，未执行。请去掉版本参数，用 scripts(action="view") 核对当前脚本后再 run。'
         return _outcome(
             "scripts",
             {
@@ -950,6 +951,7 @@ def execute_fixed_script(
     workspace_root: Path | None = None,
     authority_check: Any = None,
     explicit_credential_ref: str | None = None,
+    scheduled_script: tuple[str, str, str] | None = None,
 ) -> tuple[ScriptRunResult, dict[str, object]]:
     """执行固定脚本并返回 (ScriptRunResult, 扩展回执字典)。"""
     from ..assets.delivery_contracts import AssetDisabledError
@@ -1063,6 +1065,20 @@ def execute_fixed_script(
                 f'脚本代码缺失：固定脚本 "{script_id}" 的入口文件缺失，脚本未启动。请用 scripts(action="save", script_id="{script_id}", ...) 重新保存。',
             )
         return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
+
+    launch_scope = contextlib.nullcontext()
+    if scheduled_script is not None:
+        from ..assets.descriptor import execution_definition_ref
+        from ..workflows.datasource_runtime import bind_script_execution_record
+
+        if targets or explicit_credential_ref:
+            return _prestart_error(
+                "CREDENTIAL_NOT_AUTHORIZED", "定时直接执行不接受交互凭据，脚本未启动。请在监控上绑定凭据。"
+            )
+        # 调度已按本轮定义登记副作用，授权后只允许执行相同作用域与内容的当前记录。
+        if scheduled_script != (script_id, old.get("source_scope", "owner"), execution_definition_ref(old, kind="script")):
+            return _prestart_error("SCRIPT_REVISION_DRIFT", "固定脚本在调度后已变化，未启动。请核对当前脚本后重试。")
+        launch_scope = bind_script_execution_record(resolved_home, script_id, resolved_ws, old)
 
     if old.get("enabled", True) is False:
         err = AssetDisabledError("script", script_id, scope_layer=old.get("scope_layer", "owner"))
@@ -1285,15 +1301,16 @@ def execute_fixed_script(
             run_options = {"require_json_output": False}
 
     try:
-        raw = run_script_with_datasources(
-            resolved_home,
-            script_id,
-            clean_inputs,
-            runner=exec_runner,
-            workspace_root=resolved_ws,
-            timeout_seconds=timeout_seconds,
-            options=run_options,
-        )
+        with launch_scope:
+            raw = run_script_with_datasources(
+                resolved_home,
+                script_id,
+                clean_inputs,
+                runner=exec_runner,
+                workspace_root=resolved_ws,
+                timeout_seconds=timeout_seconds,
+                options=run_options,
+            )
     except ToolCancelled as exc:
         if getattr(exc, "script_result", None) is not None:
             cancelled_res, cancelled_details = _project_raw_result(exc.script_result)
@@ -1355,6 +1372,7 @@ class ScriptsTool(BaseTool):
         self.workspace_root, self.workspace_root_provider = workspace_root, workspace_root_provider
         self.runner_options_provider = runner_options_provider
         self.run_params_provider = run_params_provider
+        self.scheduled_script = None
 
     def _change_approval(self, params, action):
         if not callable(self.run_params_provider):
@@ -1561,6 +1579,7 @@ class ScriptsTool(BaseTool):
                 workspace_root=self._workspace_root(),
                 authority_check=auth_check,
                 explicit_credential_ref=params.get("credential_ref"),
+                scheduled_script=self.scheduled_script,
             )
             envelope: dict[str, object] = {
                 "ok": run_res.ok,

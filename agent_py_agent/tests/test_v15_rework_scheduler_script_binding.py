@@ -22,7 +22,6 @@ from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.agent.workflows.datasource_runtime import (
     script_execution_record,
-    script_history_record,
 )
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_schedule_control import _agent
@@ -54,8 +53,7 @@ def case(tmp_path, monkeypatch):
     # LLM: 记录原数据源 resolver 绑定的执行记录，不替代 runner 或进程边界。
     # 函数用途: 观察 runner 次数、有效权限和历史身份。
     def counted(runner, script_id, inputs=None, **options):
-        calls.append((script_execution_record(home, script_id, runner.workspace_root),
-                      script_history_record(home, script_id, runner.workspace_root), options))
+        calls.append((script_execution_record(home, script_id, runner.workspace_root), options))
         return original(runner, script_id, inputs, **options)
 
     monkeypatch.setattr(ScriptRunner, 'run_script', counted)
@@ -88,10 +86,9 @@ def test_first_publication_reaches_runner_once_through_runtime(case):
     data = json.loads(output)
     assert execution.result.ok and data['ok'] and data['exit_code'] == 0, data
     assert data['output_data'] == {'version': 1}
-    assert data['source_check']['pin_resolution'] == {'mode': 'current'}
     assert len(case.calls) == len(case.processes) == 1
-    current, history, _options = case.calls[0]
-    assert current['revision'] == 1 and history is None
+    current, _options = case.calls[0]
+    assert current['revision'] == 1
 
 
 # LLM: runtime 的 owner 校验必须先于执行，不能把另一 Owner 的 handler 与本地历史拼装。
@@ -146,7 +143,6 @@ def test_runtime_cleanup_has_zero_fd_delta(case, monkeypatch, mode):
             expected = 'ASSET_DISABLED_BY_OWNER' if mode == 'disabled' else 'SCRIPT_CONFIGURATION_ERROR'
             assert data['error_code'] == expected
         assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
-        assert script_history_record(case.home, 'binding', case.tool._workspace_root()) is None
         assert getattr(case.agent, '_current_run_params', None) is before_params
     leaked = _fd_snapshot() - before
     assert not leaked, {'mode': mode, 'new_fds': sorted(leaked)}
@@ -162,14 +158,11 @@ def test_selected_content_lost_after_scheduler_resolution_is_closed_and_clean(ca
     original = ToolRegistry.execute_tool
     removed = []
 
-    # LLM: 执行器保持原实现，只控制既存发布 blob 在真实模块边界消失的时机。
-    # 函数用途: 给第二次历史读取制造确定性的缺失反例。
+    # 在工具实际执行前改写脚本，旧文件仍可读也不能放行。
     def remove_before_handler(registry, call, **kwargs):
         if call.tool_name == 'scripts' and not removed:
             case.store.save_script(case.descriptor, SOURCE.replace('1', '2'))
-            digest = case.version['code_sha256']
-            (case.home / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
-            removed.append(digest)
+            removed.append(case.store.get_script('binding')['revision'])
         return original(registry, call, **kwargs)
 
     monkeypatch.setattr(ToolRegistry, 'execute_tool', remove_before_handler)
@@ -177,7 +170,6 @@ def test_selected_content_lost_after_scheduler_resolution_is_closed_and_clean(ca
     execution, output = _execute(case, request_id='r2-lost')
     data = json.loads(output)
     assert removed and not execution.result.ok and data['error_code'] == 'SCRIPT_REVISION_DRIFT', data
-    assert data['source_check']['pin_resolution']['mode'] == 'missing'
     assert len(case.calls) == len(case.processes) == 1  # 只有预热实际运行。
     assert not (_fd_snapshot() - before)
     assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
@@ -217,8 +209,7 @@ def test_cancelled_late_result_cannot_revive_task_or_overlap_scope(case, monkeyp
             try:
                 return _execute(case, request_id=identifier)
             finally:
-                cleaned.append((script_execution_record(case.home, 'binding', case.tool._workspace_root()),
-                                script_history_record(case.home, 'binding', case.tool._workspace_root())))
+                cleaned.append(script_execution_record(case.home, 'binding', case.tool._workspace_root()))
 
     pool = case.agent.scheduler_service.monitor_pool
     future = pool.submit(case.home, 'same-monitor', identifier, dispatch)
@@ -243,7 +234,7 @@ def test_cancelled_late_result_cannot_revive_task_or_overlap_scope(case, monkeyp
         assert repo.agent_run_for_run_id(identifier)['current_attempt_id'] == attempt_id
         assert tasks.load(identifier).status == 'cancelled'
         assert len(case.calls) == len(case.processes) == 1
-        assert cleaned == [(None, None)]
+        assert cleaned == [None]
         assert not list((case.home / 'tmp/script_exec').iterdir())
     finally:
         release.set()

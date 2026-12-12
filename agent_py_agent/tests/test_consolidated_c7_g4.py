@@ -2,41 +2,25 @@
 
 Sources:
 - agent_py_agent/tests/test_v15_w8_monitor_refs.py
-- agent_py_agent/tests/test_v15_w8_stale_continuity.py
 - agent_py_agent/tests/test_wave9_idle_and_multilevel_compact.py
 - agent_py_agent/tests/test_wave9_new_session_and_alert_delivery.py
 
 [test_v15_w8_monitor_refs.py] 监控投影只消费结构化引用和运行记录，不从任务正文猜依赖。
-[test_v15_w8_stale_continuity.py] 历史版本延续：精确内容身份、缺失原因及显式兼容升级。
 """
 
-import hashlib
 import json
-from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.monitor_adapter import (
     get_monitor_descriptor,
     list_monitor_descriptors,
 )
-from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.conversation import store_threads
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.scheduler.execution_policy import (
-    ExecutionTargetError,
-    execution_definition_ref,
-    resolve_execution_target,
-)
 from agent_py_agent.agent.settings.config import AgentConfig
 
 # =============================================================================
@@ -142,39 +126,6 @@ def test_monitor_public_refs_roundtrip_as_asset_descriptor(tmp_path, kind):
     assert descriptor.refs.to_dict() == raw['metadata']['asset_refs']
     assert AssetDescriptor.from_dict(descriptor.to_dict()) == descriptor
     assert raw == original
-
-
-# =============================================================================
-# Source: agent_py_agent/tests/test_v15_w8_stale_continuity.py
-# =============================================================================
-
-# LLM: ScriptTool继续走原执行和结果封装，只有宿主复制的dispatch携带冻结pin。
-# 函数用途: 验证数据源执行seam确实接收旧代码SHA。
-def test_script_tool_passes_expected_pin_to_original_seam(tmp_path, monkeypatch):
-    from agent_py_agent.agent.scheduler import execution
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-    from agent_py_agent.agent.workflows import datasource_runtime
-
-    bind = getattr(execution, '_bind_pinned_tool', None)
-    assert callable(bind)
-    store = ScriptStore(tmp_path)
-    definition = store.save_script(AssetDescriptor(id='collect', kind='script', name='采集'), 'print(1)')
-    pin = {'script_id': 'collect', 'code_sha256': hashlib.sha256(b'print(1)').hexdigest()}
-    calls = []
-
-    # LLM: 只替代尚未合入的W6执行端口，参数必须到达真实工具调用边界。
-    # 函数用途: 接收并记录脚本固定身份。
-    def seam(owner_home, script_id, inputs=None, *, runner=None, workspace_root=None,
-             expected_script_pin=None, timeout_seconds=None, override_data_sources=None):
-        calls.append(expected_script_pin)
-        return {'ok': True, 'output_data': {'version': 1}}
-
-    monkeypatch.setattr(datasource_runtime, 'run_script_with_datasources', seam)
-    original = ScriptsTool(tmp_path, store=store)
-    pinned = bind(original, {'kind': 'script', 'asset_id': 'collect', 'expected_script_pin': pin}, definition)
-    result = pinned.execute({'action': 'run', 'script_id': 'collect', 'inputs': {}})
-    assert result.ok and calls == [pin]
-    assert original._dispatch.__func__ is ScriptsTool._dispatch
 
 
 # =============================================================================
