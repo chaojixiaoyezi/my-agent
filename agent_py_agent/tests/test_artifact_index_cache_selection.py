@@ -49,3 +49,21 @@ def test_positive_cache_reuse_still_rejects_changed_index(index_cache, reference
         stream.write(b'\xff\n')
     with pytest.raises(UnicodeDecodeError):
         reader.prepare_tool_output_artifact_read(request)
+
+
+def test_appended_index_keeps_one_generation_not_a_history_of_trees(index_cache):
+    _, index, cache = index_cache
+    first = reader._parsed_artifact_index(index, literal_ref="stored")
+    for n in range(12):
+        row = {"kind": "tool_output", "call_id": "stored", "scoped_call_id": f"op-{n}",
+               "path": f"out-{n}.json", "sequence": n}
+        with index.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+        current = reader._parsed_artifact_index(index, literal_ref="stored")
+        assert current[1][f"op-{n}"] == [row]
+        assert [r["sequence"] for r in current[1]["stored"][1:]] == list(range(n + 1))
+        assert reader._parsed_artifact_index(index, literal_ref="stored") is current
+    # 在途旧读取者仍有原快照；LRU 不应额外钉住每次追加前的整份索引。
+    assert len(first[1]["stored"]) == 1
+    assert len(cache.entries) == 1
+    assert 0 < cache.bytes <= cache.max_bytes
