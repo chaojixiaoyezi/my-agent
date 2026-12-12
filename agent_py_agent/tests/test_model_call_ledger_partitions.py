@@ -196,6 +196,38 @@ def test_generation_empty_text_keeps_original_estimate_when_output_usage_is_miss
     assert ledger.records()[0].provider_usage_fields == ()
 
 
+def test_only_observed_purposes_reside_but_every_summary_is_complete_and_detached():
+    ledger = ModelCallLedger()
+    _start(ledger, purpose="decision", auxiliary=True)
+    ledger.finished(ModelCallFinishParams("call", output_tokens=7))
+    scopes = tuple(ledger._scope_aggregates.values())
+    assert len(scopes) == 2
+    assert all(set(scope.purpose_totals) == {"decision"} for scope in scopes)
+
+    first = ledger.cumulative_summary(request_id="request")
+    buckets = first["purpose_breakdown"]
+    assert list(buckets) == ["schema", "main", "auxiliary", "decision", "probe:tool_capability"]
+    assert buckets["decision"]["output_tokens"] == 7
+    buckets["main"]["status_counts"]["finished"] = 42
+    buckets["auxiliary"]["usage_breakdown"]["provider"]["input_tokens"] = 42
+    assert buckets["auxiliary"]["status_counts"]["finished"] == 0
+    assert buckets["main"]["usage_breakdown"]["provider"]["input_tokens"] == 0
+    assert all(set(scope.purpose_totals) == {"decision"} for scope in scopes)
+
+    _start(ledger, "later", purpose="probe:tool_capability")
+    ledger.finished(ModelCallFinishParams("later", output_tokens=3))
+    assert all(set(scope.purpose_totals) == {"decision", "probe:tool_capability"} for scope in scopes)
+    latest = ledger.cumulative_summary(request_id="request")
+    assert latest["usage_scope_id"] == first["usage_scope_id"]
+    assert latest["output_tokens"] == 10
+    updated = latest["purpose_breakdown"]
+    assert updated == ledger.cumulative_summary(run_id="run")["purpose_breakdown"]
+    assert updated["main"] == updated["auxiliary"]
+    assert updated["main"]["status_counts"]["finished"] == 0
+    assert updated["probe:tool_capability"]["output_tokens"] == 3
+    assert buckets["probe:tool_capability"]["output_tokens"] == 0
+
+
 def test_purpose_totals_survive_detail_pruning_and_namespace_shared_logical_ids():
     ledger = ModelCallLedger(options=ModelCallLedgerOptions(max_records=2))
     purposes = ({}, {"auxiliary": True, "purpose": "compact"}, {"auxiliary": True, "purpose": "decision"})

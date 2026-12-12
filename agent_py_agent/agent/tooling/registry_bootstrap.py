@@ -11,7 +11,7 @@ from ._filesystem_edit import EditFileTool
 from ._filesystem_find import FindFilesTool
 from ._filesystem_list import ListFilesTool
 from ._filesystem_patch import ApplyPatchTool
-from ._filesystem_read import ReadFileTool, filesystem_access_options
+from ._filesystem_read import FileSystemTool, ReadFileTool, filesystem_access_options
 from ._filesystem_search import SearchTextTool
 from ._filesystem_write import WriteFileTool, WriteFileToolOptions
 from .artifact import ReadArtifactTool
@@ -69,18 +69,22 @@ def _register_filesystem_tools(registry: Any, params: Any) -> None:
         enable_file_syntax_diagnostics=registry.enable_file_syntax_diagnostics,
         live_config=registry,
     )
-    registry.register(
-        ListFilesTool(registry.workspace_root, params.max_entries, workspace_roots, access_options)
-    )
-    registry.register(
-        FindFilesTool(registry.workspace_root, params.max_matches, workspace_roots, access_options)
-    )
-    registry.register(
-        ReadFileTool(registry.workspace_root, params.max_chars, workspace_roots, access_options)
-    )
-    registry.register(
-        SearchTextTool(registry.workspace_root, params.max_matches, workspace_roots, access_options)
-    )
+    # 每个构造器仍然解析当时的环境和链接。仅在这一批内复用相等的冻结策略，
+    # 避免每个文件工具长期持有一整套重复的 Path 和路径分段。
+    shared_policy = None
+
+    def register_file(tool: FileSystemTool) -> None:
+        nonlocal shared_policy
+        if shared_policy is None:
+            shared_policy = tool.path_access_policy
+        elif tool.path_access_policy == shared_policy:
+            tool.path_access_policy = shared_policy
+        registry.register(tool)
+
+    register_file(ListFilesTool(registry.workspace_root, params.max_entries, workspace_roots, access_options))
+    register_file(FindFilesTool(registry.workspace_root, params.max_matches, workspace_roots, access_options))
+    register_file(ReadFileTool(registry.workspace_root, params.max_chars, workspace_roots, access_options))
+    register_file(SearchTextTool(registry.workspace_root, params.max_matches, workspace_roots, access_options))
     registry.register(
         ReadArtifactTool(
             getattr(params, "artifact_root", None) or registry.workspace_root,
@@ -89,7 +93,7 @@ def _register_filesystem_tools(registry: Any, params: Any) -> None:
             index_lookup_timeout_ms=getattr(getattr(params, "live_config", None), "tool_artifact_index_lookup_timeout_ms", None),
         )
     )
-    registry.register(
+    register_file(
         WriteFileTool(
             registry.workspace_root,
             workspace_roots,
@@ -102,8 +106,8 @@ def _register_filesystem_tools(registry: Any, params: Any) -> None:
             ),
         )
     )
-    registry.register(ApplyPatchTool(registry.workspace_root, workspace_roots, access_options))
-    registry.register(EditFileTool(registry.workspace_root, workspace_roots, access_options))
+    register_file(ApplyPatchTool(registry.workspace_root, workspace_roots, access_options))
+    register_file(EditFileTool(registry.workspace_root, workspace_roots, access_options))
     registry._plugin_file_source_enabled = registry.plugins_enabled
 
 

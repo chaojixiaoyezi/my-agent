@@ -54,6 +54,68 @@ def registry(tmp_path, owner="test/user/a", **options):
     ))
 
 
+def test_file_policy_is_shared_only_within_one_registration(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling._filesystem_read import FileSystemTool
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    local = home / "owners" / "local" / "main"
+    remote = home / "owners" / "providers" / "feishu" / "users" / "reader"
+    monkeypatch.setenv("TEST_TOOL_ROOT", str(tmp_path / "first"))
+    parent = registry(tmp_path, owner_scope_root=str(local), path_dangerous_roots=["$TEST_TOOL_ROOT"])
+
+    def file_policy(tools):
+        handlers = [tool for tool in tools.tools.values() if isinstance(tool, FileSystemTool)]
+        assert len(handlers) > 1
+        first = handlers[0].path_access_policy
+        assert all(tool.path_access_policy is first for tool in handlers)
+        return first
+
+    try:
+        original = file_policy(parent)
+        monkeypatch.setenv("TEST_TOOL_ROOT", str(tmp_path / "second"))
+        view = parent.with_access_policy(
+            access_mode="restricted", path_access_mode="normal", owner_scope_root=str(remote),
+        )
+        try:
+            current = file_policy(view)
+            assert current.dangerous_roots == ((tmp_path / "second").resolve(),)
+            assert current.check(remote / "SOUL.md").allowed
+            assert current.check(local / "SOUL.md").code == "PATH_CROSS_OWNER_BLOCKED"
+            assert original.dangerous_roots == ((tmp_path / "first").resolve(),)
+            assert original.check(local / "SOUL.md").allowed
+            assert original.check(remote / "SOUL.md").code == "PATH_CROSS_OWNER_BLOCKED"
+        finally:
+            view.close_mcp_clients()
+    finally:
+        parent.close_mcp_clients()
+
+
+def test_registration_keeps_a_changed_resolved_root(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling._filesystem_read import FileSystemTool
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("TEST_TOOL_ROOT", str(first))
+    register = ToolRegistry.register
+    policies = []
+
+    def change_root_after_registration(self, tool, **kwargs):
+        register(self, tool, **kwargs)
+        if isinstance(tool, FileSystemTool):
+            policies.append(tool.path_access_policy)
+            if len(policies) == 1:
+                monkeypatch.setenv("TEST_TOOL_ROOT", str(second))
+
+    monkeypatch.setattr(ToolRegistry, "register", change_root_after_registration)
+    tools = registry(tmp_path, path_dangerous_roots=["$TEST_TOOL_ROOT"])
+    try:
+        assert len(policies) > 1
+        assert policies[0].dangerous_roots == (first.resolve(),)
+        assert all(policy.dangerous_roots == (second.resolve(),) for policy in policies[1:])
+    finally:
+        tools.close_mcp_clients()
+
+
 # LLM: Missing new API is an explicit contract failure before any attempt to invoke it.
 # 函数用途: 在真实注册表上接入借用并断言成功。
 def borrow(child, parent):
@@ -813,6 +875,8 @@ def test_capacity_requeue_rejects_stale_claim_or_existing_target(tmp_path, chang
 
 
 def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
+    import json
+
     base, paths, claim, payload = _capacity_canary_claim(tmp_path)
     effects = []
 
@@ -826,5 +890,5 @@ def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
         requests._process_claimed_gateway_request_path(base, paths, claim.path, 'worker', claim=claim)
     assert effects == [claim.request_id]
     assert claim.path.exists() and not (paths.inbox / claim.path.name).exists()
-    assert requests.read_json_file(claim.path)['execution_attempt_id'] == payload['execution_attempt_id']
+    assert json.loads(claim.path.read_text())['execution_attempt_id'] == payload['execution_attempt_id']
     assert base._owner_pool.pinned_count == 0
