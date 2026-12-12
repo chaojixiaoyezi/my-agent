@@ -223,13 +223,14 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
 
 
 def model_read_deadline(remaining=None):
-    from ..backends.provider_backoff import provider_preflight_deadline
+    from ..backends.provider_backoff import current_provider_circuit_deadline
     from ..backends.request_scope import provider_request_deadline
     from ..concurrency.retry import retry_remaining_seconds
     from ..settings.runtime_guard_config import RuntimeGuardPolicy
 
     now = time.monotonic()
-    deadlines = [provider_preflight_deadline(), provider_request_deadline()]
+    # 供应商连续故障期只从真实失败开始；不能从健康请求创建时扣除重试预算。
+    deadlines = [current_provider_circuit_deadline(), provider_request_deadline()]
     deadlines.extend(now + value for value in (remaining, retry_remaining_seconds()) if value is not None)
     active = [value for value in deadlines if value is not None]
     return min(active) if active else now + RuntimeGuardPolicy().provider_transient_auto_resume_total_budget_seconds

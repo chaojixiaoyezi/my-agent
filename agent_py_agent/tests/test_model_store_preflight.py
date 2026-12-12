@@ -260,3 +260,20 @@ def test_runner_interruption_after_invocation_is_not_a_skip(store, monkeypatch):
     with pytest.raises(InterruptedError):
         store.call(lambda: store.read("runner"))
     assert store.reads == [("runner", 0)] and not store.events
+
+
+def test_healthy_scope_age_does_not_expire_preflight(store):
+    with provider_backoff.provider_retry_scope(slot_release=False, budget_seconds=1) as scope:
+        # 已有很长一段健康执行，尚未发生过供应商失败；不应从 turn 开始扣故障期。
+        store.now = scope._started_monotonic + 2
+        with retry.bind_retry_remaining(lambda: 3.0):
+            assert operations.model_read_deadline() == store.now + 3
+            assert store.call().text == "ok"
+        assert len(store.sent) == 1 and not scope.failure_count and scope.remaining() is None
+
+
+def test_shorter_request_caps_active_retry_deadline(store, monkeypatch):
+    monkeypatch.setattr(provider_backoff, "time", SimpleNamespace(monotonic=store.monotonic, time=lambda: 100.0))
+    with (provider_backoff.provider_retry_scope(slot_release=False, deadline_wall=110) as scope,
+          provider_backoff.provider_attempt_scope(scope), retry.bind_retry_remaining(lambda: 0.51)):
+        assert operations.model_read_deadline() == pytest.approx(0.51)

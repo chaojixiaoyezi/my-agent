@@ -635,20 +635,6 @@ def current_provider_circuit_deadline() -> float | None:
         return scope._deadline_monotonic
 
 
-def provider_preflight_deadline() -> float | None:
-    """取实际物理调用的剩余期限；初次失败前也受宿主给定的预算约束，不创建故障期。"""
-    attempt = _ATTEMPT.get()
-    scope = attempt.retry_scope if attempt is not None else _RETRY_SCOPE.get()
-    if scope is None:
-        return None
-    with scope._lock:
-        if scope._deadline_monotonic is not None:
-            return scope._deadline_monotonic
-        if scope.budget_seconds > 0:
-            return scope._started_monotonic + scope.budget_seconds
-    return None
-
-
 def check_provider_retry_start(scope: ProviderRetryScope, *, check_eligibility: bool = True) -> None:
     from ..concurrency.interrupt import wait_interruptibly
 
