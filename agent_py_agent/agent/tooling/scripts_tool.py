@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..assets import AssetPostCommitReadbackError, safe_asset_id, valid_skill_reference
+from ..assets import AssetPostCommitReadbackError, safe_asset_id
 from ..assets.asset_dependents import (
     AssetActionError,
     change_approval_error,
@@ -250,82 +250,6 @@ def _validate_scripts_params(tool, params):
             effect_outcome="not_started",
             failure_stage="validation",
             next_action=msg,
-        )
-    return None
-
-
-# 函数用途: 共用 Schema 及按动作必填项校验（scripts 走五动作精简规则，workflows_tool 继续复用下方的旧分支）。
-def _validate(tool, params):
-    name = tool.model_spec.name
-    if name == "scripts":
-        return _validate_scripts_params(tool, params)
-    validation = validate_tool_input(params, tool.model_spec.input_schema)
-    if not validation.ok:
-        advice = (
-            "按issues[].path修正对应字段；object用真实对象如{}、array用真实数组如[]，"
-            "删除未声明字段，不要原样重试或传序列化JSON字符串。"
-        )
-        return _outcome(
-            name,
-            {
-                "error": "参数不符合工具Schema",
-                "issues": [issue.to_dict() for issue in validation.issues[:8]],
-                "issues_truncated": len(validation.issues) > 8,
-                "effect_outcome": "not_started",
-                "next_action": advice,
-            },
-            False,
-            "TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-            next_action=advice,
-        )
-    if "skill_id" in params:
-        try:
-            valid_skill_reference(params["skill_id"])
-        except (TypeError, ValueError) as exc:
-            return _outcome(
-                name,
-                {"error": str(exc)},
-                False,
-                "TOOL_INVALID_ARGUMENTS",
-                effect_outcome="not_started",
-                next_action="请传入合法的 Skill 稳定引用（先通过 skill_search 查询准确 skill_id）。",
-            )
-    action = params["action"]
-    required = [] if action in ("list", "status", "promote_draft", "promote", "reject_candidate") else ["workflow_id"]
-    if action == "search":
-        required = ["query"]
-    if action == "rollback":
-        required += ["to_version", "expected_revision"]
-    if action == "diff":
-        required += ["from_version"]
-    if action == "versions" and params.get("limit", 20) > 50:
-        return _outcome(
-            name,
-            {"error": "版本列表limit必须为1至50"},
-            False,
-            "TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-            next_action="将 limit 调整到 1 至 50 之间后再查询。",
-        )
-    if action in ("resume", "inspect_run"):
-        required = ["workflow_run_id"]
-    if action == "settle_run":
-        required = ["workflow_run_id", "decision"]
-    if action in ("save", "draft"):
-        required += ["source_ref" if action == "save" and "source_ref" in params else "definition"]
-    if action in ("update_sources", "record_candidate"):
-        required += ["source_id"] + (["candidate"] if action == "record_candidate" else [])
-    if action in ("bind_skill", "unbind_skill"):
-        required += ["step_id", "skill_id"]
-    if any(k not in params or params[k] is None or params[k] == "" for k in required):
-        return _outcome(
-            name,
-            {"error": "缺少条件必填参数", "required": required},
-            False,
-            "TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-            next_action=f"补齐动作 {action} 所需的必填参数 {required} 后再调用。",
         )
     return None
 
@@ -1529,7 +1453,7 @@ class ScriptsTool(BaseTool):
 
     def validate_invocation(self, params, context):
         _ = context
-        return _refusal_with_empty_launch_id(params, _validate(self, params))
+        return _refusal_with_empty_launch_id(params, _validate_scripts_params(self, params))
 
     def _store(self):
         return self.store if self.store is not None else ScriptStore(self.owner_home, workspace_root=self._workspace_root())
