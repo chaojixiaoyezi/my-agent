@@ -260,3 +260,21 @@ def test_learning_generation_invalidates_old_tree_before_deadline(tmp_path, monk
     path.write_text(path.read_text(encoding="utf-8").replace("旧说明", "新说明"), encoding="utf-8")
     generation[0] = "version-two"
     assert service.snapshot_for().resolve("method").description == "新说明"
+
+
+def test_discovery_resolves_only_enabled_roots_once(tmp_path, monkeypatch):
+    plugin = tmp_path / "plugin"
+    provider = Mock(return_value=[(plugin, "plugin:alpha")])
+    service = _service(tmp_path, plugin_roots=provider)
+    policy = service.policy_provider()
+    policy.enabled_skill_sources = ("owner", "workspace")
+    workspace = tmp_path / "run"
+    expected = tuple(root for root in service.base_roots(workspace) if root.source in policy.enabled_skill_sources)
+    expected += (skills.SkillRoot(plugin.resolve(), "plugin:alpha"),)
+    resolve = Mock(wraps=skills.os.path.realpath)
+    monkeypatch.setattr(skills.os.path, "realpath", resolve)
+    assert service._skill_roots(workspace, policy) == expected
+    assert resolve.call_count <= len(expected)
+    provider.return_value = []
+    assert service._skill_roots(workspace, policy) == expected[:-1]
+    assert provider.call_count == 2

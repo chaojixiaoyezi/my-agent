@@ -561,6 +561,9 @@ class SkillsService:
     #   主工作区根只补同一 workspace 来源的 .agents/.agent skills 两个目录，排在标准根之后，同名时运行任务目录优先。
     # 函数用途: 返回当前工作区、默认工作区、Owner、共享、内置与主工作区的去重根。
     def base_roots(self, workspace_root: Path, primary_workspace_root: Path | None = None) -> tuple[SkillRoot, ...]:
+        return _dedupe_roots(self._base_root_candidates(workspace_root, primary_workspace_root))
+
+    def _base_root_candidates(self, workspace_root: Path, primary_workspace_root: Path | None) -> list[SkillRoot]:
         primary = () if primary_workspace_root is None else (
             (Path(primary_workspace_root) / ".agents/skills", "workspace"),
             (Path(primary_workspace_root) / ".agent/skills", "workspace"))
@@ -568,8 +571,8 @@ class SkillsService:
                   (Path(self.home_paths.shared_builtin_dir), "builtin"),
                   *primary,
                   *((path, "workspace") for path in self._extra_roots))
-        return _dedupe_roots([SkillRoot(path, source) for path, source in skill_catalog_roots(
-            self.home_paths.owner_home_dir, workspace_root, extras)])
+        return [SkillRoot(path, source) for path, source in skill_catalog_roots(
+            self.home_paths.owner_home_dir, workspace_root, extras)]
 
     # LLM: 原来源过滤与优先级不变；只复用规范根声明，插件根仍最后且只在真实发现入口调用。
     # 函数用途: 给普通方法发现生成原授权根集合，不增加扫描或来源授权。
@@ -580,7 +583,8 @@ class SkillsService:
         primary_workspace_root: Path | None = None,
     ) -> tuple[SkillRoot, ...]:
         enabled = set(policy.enabled_skill_sources)
-        roots = [root for root in self.base_roots(workspace_root, primary_workspace_root)
+        # 只按来源过滤声明；插件也装配完后统一解析一次，仍以来源和真实路径去重。
+        roots = [root for root in self._base_root_candidates(workspace_root, primary_workspace_root)
                  if not enabled or root.source in enabled]
         # 插件 Skill 由插件启用这一显式操作授权，不受旧的来源名单限制（已有 owner 的名单不含 plugin），
         # 但排在最后、优先级最低，不能覆盖同名的工作区/用户/内置 Skill；总闸关闭时上面已返回空快照

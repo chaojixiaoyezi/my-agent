@@ -13,6 +13,7 @@ from threading import Lock
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import _openat_file, open_directory_beneath, read_bytes_beneath
+from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import DataCorruptionError
 from .io import read_json_snapshot, validated_gateway_request_fingerprint
 
@@ -24,7 +25,7 @@ _ACTIVE_ATTEMPTS = set()
 @contextmanager
 def terminal_closeout_attempt(paths, request_id, attempt_id):
     """相同原执行代次的初次收尾与本进程恢复只能有一个在执行。"""
-    key = (paths.root.resolve(), request_id, attempt_id)
+    key = (registry_directory_key(paths.root), request_id, attempt_id)
     with _ATTEMPTS_LOCK:
         acquired = key not in _ACTIVE_ATTEMPTS
         if acquired:

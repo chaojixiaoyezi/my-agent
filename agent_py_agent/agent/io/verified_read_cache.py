@@ -226,6 +226,14 @@ def resolve_directory_cached(path: Path | str) -> Path:
     return resolved
 
 
+def registry_directory_key(root: Path) -> Path:
+    """只生成进程内登记键；不缓存路径权限，文件读写仍由各自的原入口核验。"""
+    # 相对路径保留 resolve 原语义（尤其不要把字面量 ~ 展开成用户目录）。
+    if not root.is_absolute() or os.name == "nt":
+        return root.resolve()
+    return resolve_directory_cached(root)
+
+
 # LLM: 只给测试与运维清空进程内两份缓存；不触碰文件系统。
 # 函数用途: 清空已核读结果与路径解析缓存。
 def clear_verified_read_cache() -> None:
@@ -241,5 +249,6 @@ __all__ = [
     "clear_verified_read_cache",
     "projection_file_stamp",
     "read_verified_projection_keys",
+    "registry_directory_key",
     "resolve_directory_cached",
 ]

@@ -58,6 +58,7 @@ from ..conversation.control_commands import (
 from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
 from ..io.sqlite_scope import sqlite_connection_scope
+from ..io.verified_read_cache import registry_directory_key
 from ..observability import health_metrics
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -220,7 +221,7 @@ class _GatewayConversationContext:
 
 def gateway_conversation_scheduler(paths, agent=None):
     """同一 Gateway 根只在组合时读一次worker数，弱注册表不延长宿主寿命。"""
-    key = (os.getpid(), str(paths.root.resolve()))
+    key = (os.getpid(), str(registry_directory_key(paths.root)))
     with _CONVERSATION_CONTEXT_LOCK:
         context = _CONVERSATION_CONTEXTS.get(key)
         if context is None and agent is not None:

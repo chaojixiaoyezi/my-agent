@@ -47,6 +47,7 @@ from ..conversation.tool_context_window import (
     TERMINAL_TOOL_FOLD_METADATA_KEY,
     build_conversation_terminal_tool_fold,
 )
+from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..tooling.operation_verification import public_operation_verification
 from ..turn_end import normalize_turn_end_reason, result_turn_end_reason
@@ -110,7 +111,7 @@ def _thread_append_lock(store: object, thread_id: str) -> _ThreadAppendLock:
         resolved_root = ""
     else:
         try:
-            resolved_root = str(Path(root).resolve())
+            resolved_root = str(registry_directory_key(Path(root)))
         except OSError:
             resolved_root = str(Path(root).absolute())
     key = (resolved_root, str(thread_id))
