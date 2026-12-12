@@ -429,7 +429,11 @@ def test_acquire_reverse_order_no_deadlock(ctx):
             workspace_epoch=1,
         )
     # 释放后反向申请成功。
-    assert repo.release_locks(["y", "x"], holder_instance=holder) == 2
+    with repo.transaction() as conn:
+        assert conn.execute(
+            "DELETE FROM resource_locks WHERE canonical_scope IN ('x','y') AND holder_instance = ?",
+            (holder,),
+        ).rowcount == 2
     locks = repo.acquire_locks(
         ["y", "x"],
         holder_instance="proc-2",
@@ -497,7 +501,10 @@ def test_expired_lock_not_handed_to_second_writer(ctx):
         workspace_epoch=1,
         lease_seconds=1,
     )
-    expired = repo.expired_locks(now=10**18)  # 模拟未来：lease 已过期
+    with repo._runtime_connection() as conn:
+        expired = conn.execute(
+            "SELECT canonical_scope FROM resource_locks WHERE lease_expires_at < ?", (10**18,)
+        ).fetchall()
     assert [lock["canonical_scope"] for lock in expired] == ["w"]
     # 过期 ≠ 可抢占：第二 writer 仍被 UNIQUE 拒绝，须先对账/终止旧持有者。
     with pytest.raises(RuntimeConflictError, match="资源锁冲突"):
@@ -508,19 +515,6 @@ def test_expired_lock_not_handed_to_second_writer(ctx):
             attempt_generation=1,
             workspace_epoch=1,
         )
-
-
-def test_release_idempotent(ctx):
-    chain, repo = ctx
-    repo.acquire_locks(
-        ["w"],
-        holder_instance="proc-1",
-        attempt_id=chain["attempt_id"],
-        attempt_generation=1,
-        workspace_epoch=1,
-    )
-    assert repo.release_locks(["w"], holder_instance="proc-1") == 1
-    assert repo.release_locks(["w"], holder_instance="proc-1") == 0
 
 
 # ------------------------------------------------------------------- mutation
@@ -545,7 +539,11 @@ def test_unscoped_mutation_is_dirty(ctx):
     repo.mark_mutation_dirty(
         canonical_scope="", reason="unscoped shell write", attempt_id=chain["attempt_id"]
     )
-    assert [r["canonical_scope"] for r in repo.workspace_dirty()] == [""]
+    with repo._runtime_connection() as conn:
+        dirty = conn.execute(
+            "SELECT canonical_scope FROM resource_mutations WHERE state = 'DIRTY'"
+        ).fetchall()
+    assert [r["canonical_scope"] for r in dirty] == [""]
 
 
 # ------------------------------------------------------------ claim/binding

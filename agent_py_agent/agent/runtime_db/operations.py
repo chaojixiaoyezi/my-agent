@@ -153,11 +153,6 @@ def holder_is_alive(pid: int, start_token: str = "") -> bool:
     return start_time_matches(str(start_token), process_start_time(int(pid)))
 
 
-# G.12 mutation 状态。
-MUT_MUTATING = "MUTATING"
-MUT_STABLE = "STABLE"
-MUT_DIRTY = "DIRTY"
-
 # 存量发布记录的终态供独立运行库盘点使用。
 PUB_COMMITTED = "COMMITTED"
 
@@ -652,37 +647,6 @@ class RuntimeOperationsMixin:
         assert row is not None
         return row
 
-    def release_locks(
-        self,
-        scopes: list[str],
-        *,
-        holder_instance: str,
-    ) -> int:
-        """释放本 holder 的资源锁（幂等：无锁也返回 0）。"""
-        ordered = sorted({str(s).strip() for s in scopes if str(s).strip()})
-        if not ordered:
-            return 0
-        with self._runtime_connection() as conn:
-            released = 0
-            for scope in ordered:
-                released += conn.execute(
-                    "DELETE FROM resource_locks WHERE canonical_scope = ? AND holder_instance = ?",
-                    (scope, holder_instance),
-                ).rowcount
-            conn.commit()
-        return released
-
-    def expired_locks(self, now: float | None = None) -> list[sqlite3.Row]:
-        """G.8：lease 过期的锁。过期 ≠ 持有者死亡——第二 writer 必须先在
-        进程层终止/对账旧持有者，否则标 UNKNOWN/dirty。"""
-        now = time.time() if now is None else now
-        with self._runtime_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM resource_locks WHERE lease_expires_at < ?",
-                (now,),
-            ).fetchall()
-        return list(rows)
-
     # --------------------------------------------------------- 资源 mutation
     def begin_mutation(self, *, canonical_scope: str, attempt_id: str) -> sqlite3.Row:
         """STABLE→MUTATING（CAS）。对应 G.12：writer 动身前先声明。"""
@@ -786,11 +750,3 @@ class RuntimeOperationsMixin:
                 "SELECT * FROM resource_mutations WHERE canonical_scope = ?",
                 (canonical_scope,),
             ).fetchone()
-
-    def workspace_dirty(self) -> list[sqlite3.Row]:
-        """任何 DIRTY mutation → 阻止发布/验收/交付（G.14）。"""
-        with self._runtime_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM resource_mutations WHERE state = 'DIRTY'"
-            ).fetchall()
-        return list(rows)

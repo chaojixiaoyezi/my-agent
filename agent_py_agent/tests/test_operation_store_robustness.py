@@ -248,7 +248,7 @@ def test_p3_unknown_finish_inlines_single_transaction(tmp_path, monkeypatch):
     assert claim.action == "execute"
     # UNKNOWN 收尾不得走 repo 独立方法：单事务内联完成后三个断言必须成立
     monkeypatch.setattr(repo, "mark_operation_unknown", _THROWER, raising=False)
-    monkeypatch.setattr(repo, "release_locks", _THROWER)
+    monkeypatch.setattr(repo, "release_locks", _THROWER, raising=False)
     monkeypatch.setattr(repo, "mark_mutation_dirty", _THROWER)
     record = store_obj.finish_tool_operation(
         ToolOperationCompletionRequest(
@@ -306,7 +306,7 @@ def test_p4_success_finish_inlines_single_transaction(tmp_path, monkeypatch):
     )
     assert claim.action == "execute"
     monkeypatch.setattr(repo, "settle_operation", _THROWER)
-    monkeypatch.setattr(repo, "release_locks", _THROWER)
+    monkeypatch.setattr(repo, "release_locks", _THROWER, raising=False)
     monkeypatch.setattr(repo, "mark_mutation_stable", _THROWER)
     record = store_obj.finish_tool_operation(
         ToolOperationCompletionRequest(
