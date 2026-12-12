@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2086,
+  "count": 2088,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7098,6 +7098,22 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单条命令帧最大 4 MiB：足够承载大工具输出，又防止无界消息撑爆内存。"
+    },
+    {
+      "name": "_CONTROL_FULL_AUDIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "即使目录一直静置也重新核验所有控制回执的间隔。"
+    },
+    {
+      "name": "_CONTROL_RECHECK_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 128,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每根可单独复核的控制回执数量上限，超出时保留完整扫描。"
     },
     {
       "name": "_CONTROL_RETENTION_MAX_CURSORS",

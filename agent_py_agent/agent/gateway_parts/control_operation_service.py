@@ -94,10 +94,12 @@ _CONTROL_OPERATION_ID = re.compile(r"^gwctl-msg-[0-9a-f]{32}$")
 # 各根只保留一个续扫句柄，上限防止长期开启的维护进程累计句柄。
 _CONTROL_RETENTION_MAX_CURSORS = 32
 _CONTROL_RETENTION_SCANS = OrderedDict()
-# S4-5g：各根一份退役整轮证明（目录戳、整轮所见最早的未到龄终态回执时刻），与续扫句柄共用上限与锁。
+# 证明只覆盖稳定历史。未决操作仍逐轮驱动，损坏文件只缓存身份，不保存正文。
 _CONTROL_RETENTION_PROOFS = OrderedDict()
-# S4-5g：各根跨片累计的本轮证据（起始目录戳、最早未到龄终态时刻、是否有阻断条目），随续扫句柄一起续用。
-_CONTROL_RETENTION_PASSES = {}
+# 每根可单独复核的控制回执数量上限，超出时保留完整扫描。
+_CONTROL_RECHECK_LIMIT = 128
+# 即使目录一直静置也重新核验所有控制回执的间隔。
+_CONTROL_FULL_AUDIT_SECONDS = 3600
 # S4-5g：目录 mtime 距本轮开始不足这么多秒时不发整轮证明（粗粒度时间戳下同一时钟格内的新增可能不改 mtime）。
 _CONTROL_RETENTION_RACY_STAMP_SECONDS = 2.0
 # S4-5g：「目录过新」判定读真实墙钟与文件 mtime 比较，导入时单独绑定，替换本模块 time 属性（只控单调时钟）的调用方不受影响。
@@ -387,10 +389,9 @@ def _control_receipt_stat(directory, name):
     return os.lstat(directory / name)
 
 
-# 返回整轮证明的到期依据：未到龄终态返回更新时间，无恢复义务的非终态仅等目录变化，
-# 其余未核实条目或活跃恢复义务使整轮证明失效。
-def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, deadline, result, fence):
-    name = entry.name
+# 返回最早到龄依据。损坏时只记本版指纹，未核实或有恢复义务时返回 None，保留单项复核。
+def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, deadline, result, fence,
+                            damaged=None) -> float | tuple | None:
     operation_id = name.removesuffix('.json')
     result["examined"] += 1
     try:
@@ -398,16 +399,25 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
         info = _control_receipt_stat(directory, name)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return
+        version = _control_retention_stamp(info)
+        if damaged == version:
+            return damaged
         if time.monotonic() >= deadline:
             return
         with segment_stage("receipt_read"):
             raw = _control_retention_raw(paths.root, name)
         if raw is None or time.monotonic() >= deadline:
             return
-        with segment_stage("receipt_validate"):
-            receipt = GatewayControlOperationReceipt.from_dict(load_strict_json(raw))
+        try:
+            with segment_stage("receipt_validate"):
+                payload = load_strict_json(raw)
+                if not isinstance(payload, dict):
+                    return version
+                receipt = GatewayControlOperationReceipt.from_dict(payload)
+        except (ValueError, DataCorruptionError, TypeError, KeyError, OverflowError, RecursionError):
+            return version
         if receipt.operation_id != operation_id:
-            return
+            return version
         needs_stop_recovery = (receipt.command_kind == "stop" and receipt.stop_manifest is not None
                                and _stop_needs_drive(receipt))
         if needs_stop_recovery:
@@ -462,97 +472,133 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
 
 
 # LLM: S4-5g：目录戳取设备、inode、大小、mtime、ctime；回执写口都是同目录原子替换，新增、替换、删除都会改它。
-# 函数用途: 把回执目录的 stat 结果压成可比较的目录戳。
-def _control_directory_stamp(info):
+# 函数用途: 把目录或单个回执的 stat 结果压成可比较的版本。
+def _control_retention_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-# 整轮起止目录戳相同，且每条回执均无到期退役或恢复工作，才允许跳过后续扫描。
-# 最早回执到期或目录变化即撤销证明。
-# 函数用途: 续读一片回执并累计本轮证据，干净扫完整轮时登记该根的退役证明。
-def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, result, fence):
+@dataclass(frozen=True)
+class _ControlRetentionProof:
+    stamp: tuple
+    oldest: float
+    audit_after: float
+    recheck: tuple[tuple[str, tuple | None], ...]
+
+
+@dataclass
+class _ControlRetentionScan:
+    stamp: tuple
+    audit_after: float
+    entries: Any = None
+    oldest: float = math.inf
+    remaining: dict[str, tuple | None] = field(default_factory=dict)
+    recheck: dict[str, tuple | None] = field(default_factory=dict)
+    interrupted: tuple[str, tuple | None] | None = None
+    blocked: bool = False
+
+    def close(self):
+        if self.entries is not None:
+            self.entries.close()
+
+    def take(self):
+        if self.interrupted is not None:
+            item, self.interrupted = self.interrupted, None
+            return item
+        if self.entries is None:
+            return self.remaining.popitem() if self.remaining else None
+        entry = next(self.entries, None)
+        return (entry.name, None) if entry is not None else None
+
+
+def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, result, fence, proof):
     key = paths.root
     info = os.fstat(directory) if fence.native else directory.lstat()
-    identity = info.st_dev, info.st_ino
+    stamp = _control_retention_stamp(info)
     with _CONTROL_RETENTION_SCAN_LOCK:
-        cached = _CONTROL_RETENTION_SCANS.pop(key, None)
-        tally = _CONTROL_RETENTION_PASSES.pop(key, None)
+        scan = _CONTROL_RETENTION_SCANS.pop(key, None)
         _CONTROL_RETENTION_PROOFS.pop(key, None)
-    if cached is not None and cached[0] != identity:
-        cached[1].close()
-        cached = None
-    if cached is None or tally is None:
-        tally = {"stamp": _control_directory_stamp(info), "oldest": math.inf, "blocked": False,
-                 "racy": info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS}
-    entries = cached[1] if cached is not None else os.scandir(directory)
+    if scan is not None and scan.stamp[:2] != stamp[:2]:
+        scan.close()
+        scan = None
+    if scan is None:
+        if proof is not None and proof.stamp == stamp:
+            scan = _ControlRetentionScan(stamp, proof.audit_after, oldest=proof.oldest,
+                                         remaining=dict(proof.recheck))
+        else:
+            scan = _ControlRetentionScan(
+                stamp, time.monotonic() + _CONTROL_FULL_AUDIT_SECONDS, entries=os.scandir(directory),
+                blocked=info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS,
+            )
     try:
         for _ in range(max_entries):
             if time.monotonic() >= deadline:
                 break
-            entry = next(entries, None)
-            if entry is None:
-                _publish_control_retention_proof(key, directory, tally, fence)
+            resumed = scan.interrupted is not None
+            item = scan.take()
+            if item is None:
+                _publish_control_retention_proof(key, directory, scan, fence)
                 return
-            if entry.name.endswith(".json") and _CONTROL_OPERATION_ID.fullmatch(entry.name[:-5]):
-                retention_stamp = _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff,
-                                                          deadline=deadline, result=result, fence=fence)
-                if retention_stamp is None:
-                    tally["blocked"] = True
+            name, damaged = item
+            if not name.endswith(".json") or not _CONTROL_OPERATION_ID.fullmatch(name[:-5]):
+                continue
+            outcome = _retire_control_receipt(paths, directory, info, name, cutoff=cutoff,
+                                              deadline=deadline, result=result, fence=fence, damaged=damaged)
+            if outcome is None and not resumed and time.monotonic() >= deadline:
+                # 已取出但来不及核实，下一片优先重试一次；持续超时的单项转入轮转，不能饿死后页。
+                scan.interrupted = item
+                break
+            if outcome is None or isinstance(outcome, tuple):
+                if len(scan.recheck) < _CONTROL_RECHECK_LIMIT:
+                    scan.recheck[name] = outcome
                 else:
-                    tally["oldest"] = min(tally["oldest"], retention_stamp)
+                    scan.blocked = True
+            else:
+                scan.oldest = min(scan.oldest, outcome)
         result["budget_exhausted"] = True
         with _CONTROL_RETENTION_SCAN_LOCK:
-            _CONTROL_RETENTION_SCANS[key] = (identity, entries)
-            _CONTROL_RETENTION_PASSES[key] = tally
-            while len(_CONTROL_RETENTION_SCANS) > _CONTROL_RETENTION_MAX_CURSORS:
-                dropped, cursor = _CONTROL_RETENTION_SCANS.popitem(last=False)
-                _CONTROL_RETENTION_PASSES.pop(dropped, None)
-                cursor[1].close()
-        entries = None
+            replaced = _CONTROL_RETENTION_SCANS.pop(key, None)
+            _CONTROL_RETENTION_SCANS[key] = scan
+            if len(_CONTROL_RETENTION_SCANS) > _CONTROL_RETENTION_MAX_CURSORS:
+                _, replaced = _CONTROL_RETENTION_SCANS.popitem(last=False)
+        scan = None
+        if replaced is not None:
+            replaced.close()
     finally:
-        if entries is not None:
-            entries.close()
+        if scan is not None:
+            scan.close()
 
 
-# LLM: S4-5g：扫到目录尾后再取一次目录戳，与本轮起始戳相同才说明本轮没有漏看新条目；阻断、戳变，或本轮开始时
-#   目录 mtime 还在「过新」窗口内（同一时钟格内的新增可能不改 mtime）时都不登记，等下一轮目录静下来再证明。
-# 函数用途: 干净整轮结束时登记（目录戳，最早未到龄终态时刻）作为该根的退役证明。
-def _publish_control_retention_proof(key, directory, tally, fence):
-    if tally["blocked"] or tally["racy"]:
+def _publish_control_retention_proof(key, directory, scan, fence):
+    if scan.blocked:
         return
-    try:
-        info = os.fstat(directory) if fence.native else directory.lstat()
-    except OSError:
+    info = os.fstat(directory) if fence.native else directory.lstat()
+    if _control_retention_stamp(info) != scan.stamp:
         return
-    if _control_directory_stamp(info) != tally["stamp"]:
-        return
+    proof = _ControlRetentionProof(scan.stamp, scan.oldest, scan.audit_after, tuple(scan.recheck.items()))
     with _CONTROL_RETENTION_SCAN_LOCK:
-        _CONTROL_RETENTION_PROOFS[key] = (tally["stamp"], tally["oldest"])
+        _CONTROL_RETENTION_PROOFS[key] = proof
         while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:
             _CONTROL_RETENTION_PROOFS.popitem(last=False)
 
 
-# LLM: S4-5g：只在（目录戳不变）且（本次截止线仍不晚于证明里最早的未到龄终态时刻，即还没有任何回执到龄）时放行跳过；
-#   一次 lstat，不开目录链、不取栅栏、不清点代次。读不到、戳变或已到期都撤销证明并走原整片扫描。
-# 函数用途: 判断该根本片能否凭上一轮整轮证明跳过退役扫描。
+# 目录变化、最早到龄或整轮复核到期均撤销证明。仅无复核项的静置目录可以完全跳过。
 def _control_retention_proven(paths, *, cutoff):
     key = paths.root
     with _CONTROL_RETENTION_SCAN_LOCK:
         proof = _CONTROL_RETENTION_PROOFS.get(key)
     if proof is None:
-        return False
-    stamp, oldest = proof
+        return None
     try:
         info = os.lstat(Path(paths.root) / "control_operations")
-        current = _control_directory_stamp(info) if stat.S_ISDIR(info.st_mode) else None
+        current = _control_retention_stamp(info) if stat.S_ISDIR(info.st_mode) else None
     except OSError:
         current = None
-    if current == stamp and cutoff <= oldest:
-        return True
+    if current == proof.stamp and cutoff <= proof.oldest and time.monotonic() < proof.audit_after:
+        return proof
     with _CONTROL_RETENTION_SCAN_LOCK:
-        if _CONTROL_RETENTION_PROOFS.get(key) == proof:
+        if _CONTROL_RETENTION_PROOFS.get(key) is proof:
             _CONTROL_RETENTION_PROOFS.pop(key, None)
-    return False
+    return None
 
 
 # LLM: S4-5g：整轮证明成立时直接返回空结果（budget_exhausted=False），车道据此进入空载退避；证明不成立走原整片逻辑，
@@ -569,7 +615,8 @@ def prune_terminal_control_operations(
         result["budget_exhausted"] = True
         return result
     # S4-5g：上一轮干净整轮证明仍成立（目录未变、还没有回执到龄）时本片无事可做，不重扫全部回执。
-    if _control_retention_proven(paths, cutoff=now - retention_days * 86400):
+    proof = _control_retention_proven(paths, cutoff=now - retention_days * 86400)
+    if proof is not None and not proof.recheck:
         return result
     deadline = time.monotonic() + max_ms / 1000
     # 缺少 dir_fd/no-follow 目录能力的宿主（如 Windows）走已校验路径链的可移植分支，其余保持原描述符链。
@@ -584,7 +631,7 @@ def prune_terminal_control_operations(
             if fence is None:
                 return result
             _scan_control_receipts(paths, directory, cutoff=now - retention_days * 86400,
-                                   max_entries=max_entries, deadline=deadline, result=result, fence=fence)
+                                   max_entries=max_entries, deadline=deadline, result=result, fence=fence, proof=proof)
     except (OSError, ValueError, TypeError, KeyError):
         pass  # 无法核验回执时结束本片，保留原件。
     finally:
