@@ -280,8 +280,9 @@ def test_live_precompute_overlapping_main_request_keeps_main_answer(tmp_path, mo
             main_sent.set()
 
     monkeypatch.setattr(_Socket, "send", overlapped)
+    # 把第三次主请求放在预摘要启动线与同步压缩线之间，给工具目录长度变化留出余量。
     monkeypatch.setattr(agent.tools.tools["read_file"], "execute",
-                        lambda _params: ToolHandlerOutcome(tool="read_file", ok=True, output="x" * 280_000))
+                        lambda _params: ToolHandlerOutcome(tool="read_file", ok=True, output="x" * 300_000))
     assert _run(agent, thread, prior, records).response == "完成"
     assert held[:1] == [True], "预先摘要须在第三次主请求上线后才发出"
     assert [call["compact"] for call in probe.calls][:4] == [False, False, False, True]
