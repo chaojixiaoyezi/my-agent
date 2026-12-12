@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -43,6 +44,7 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
     sqlite_connection_reuse,
 )
+from ..io.verified_read_cache import _directory_real_path
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
 from .maintenance import execute_runtime_statement
@@ -61,6 +63,13 @@ from .recovery_guard import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SCHEMA_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+_SCHEMA_STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
+_VERIFIED_READONLY_TABLES: dict[
+    tuple[str, tuple[int, int], str],
+    tuple[tuple[int, int], tuple[int, int] | None, int],
+] = {}
 
 SALVAGE_REQUEST_SUFFIX = ".salvage-request"
 CORRUPTION_RESULT_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
@@ -1228,6 +1237,166 @@ class RuntimeSchemaMixin:
         except BaseException as error:
             self._observe_runtime_db_error(error, identity)
             raise
+
+    def has_verified_readonly_join_tables(self, table: str) -> bool:
+        global _VERIFIED_READONLY_TABLES
+        if table not in {"tool_operations", "artifact_records"}:
+            return False
+        target = Path(os.path.abspath(self.db_path))
+        key_prefix = str(target)
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        can_fast_verify = (
+            getattr(self, "read_only", False)
+            and not getattr(self, "existing_only", False)
+            and os.name != "nt"
+            and _SCHEMA_OPEN_BY_DIR_FD
+            and _SCHEMA_STAT_BY_DIR_FD
+            and bool(o_dir and o_nofollow)
+        )
+        if can_fast_verify:
+            euid = os.geteuid()
+            ruid = os.getuid() if hasattr(os, "getuid") else euid
+            parent = target.parent
+            parent_fd = -1
+            if ruid == euid:
+                try:
+                    parent_fd = os.open(parent, os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0))
+                    parent_info = os.fstat(parent_fd)
+                    if (
+                        _directory_real_path(parent_fd) == os.fsencode(str(parent))
+                        and parent_info.st_uid == euid
+                        and not (parent_info.st_mode & 0o022)
+                    ):
+                        info = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                        db_id = (info.st_dev, info.st_ino)
+                        cached = _VERIFIED_READONLY_TABLES.get((key_prefix, db_id, table))
+                        if (
+                            cached is not None
+                            and stat.S_ISREG(info.st_mode)
+                            and info.st_nlink == 1
+                            and info.st_uid == euid
+                            and bool(info.st_mode & stat.S_IRUSR)
+                            and info.st_size >= 4096
+                            and cached[2] == euid
+                            and (parent_info.st_dev, parent_info.st_ino) == cached[0]
+                        ):
+                            intent_absent = False
+                            try:
+                                os.stat(target.name + ".recovery-intent.json", dir_fd=parent_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                intent_absent = True
+                            journal_absent = False
+                            if intent_absent:
+                                try:
+                                    os.stat(target.name + "-journal", dir_fd=parent_fd, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    journal_absent = True
+                            lock_ok = False
+                            if intent_absent and journal_absent:
+                                try:
+                                    lock_info = os.stat(
+                                        target.name + ".generation.lock",
+                                        dir_fd=parent_fd,
+                                        follow_symlinks=False,
+                                    )
+                                except FileNotFoundError:
+                                    lock_ok = cached[1] is None
+                                else:
+                                    lock_ok = (
+                                        stat.S_ISREG(lock_info.st_mode)
+                                        and lock_info.st_nlink == 1
+                                        and lock_info.st_uid == euid
+                                        and not (lock_info.st_mode & 0o077)
+                                        and (lock_info.st_dev, lock_info.st_ino) == cached[1]
+                                    )
+                            if lock_ok:
+                                wal_ok = True
+                                wal_present = False
+                                shm_present = False
+                                for suffix in ("-wal", "-shm"):
+                                    try:
+                                        side = os.stat(target.name + suffix, dir_fd=parent_fd, follow_symlinks=False)
+                                    except FileNotFoundError:
+                                        continue
+                                    if not (stat.S_ISREG(side.st_mode) and side.st_nlink == 1 and side.st_uid == euid):
+                                        wal_ok = False
+                                        break
+                                    if suffix == "-wal":
+                                        wal_present = True
+                                    else:
+                                        shm_present = True
+                                if wal_ok and not (wal_present and not shm_present):
+                                    return True
+                except OSError:
+                    pass
+                finally:
+                    if parent_fd >= 0:
+                        os.close(parent_fd)
+        try:
+            with self._runtime_connection() as conn:
+                conn.execute(
+                    "SELECT 1 FROM " + table + " x JOIN agent_runs ar ON ar.agent_run_id=x.agent_run_id "
+                    "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id LIMIT 0"
+                )
+        except (OSError, sqlite3.Error, ValueError):
+            return False
+        if can_fast_verify:
+            euid = os.geteuid()
+            ruid = os.getuid() if hasattr(os, "getuid") else euid
+            parent = target.parent
+            parent_fd = -1
+            if ruid == euid:
+                try:
+                    parent_fd = os.open(parent, os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0))
+                    parent_info = os.fstat(parent_fd)
+                    if (
+                        _directory_real_path(parent_fd) == os.fsencode(str(parent))
+                        and parent_info.st_uid == euid
+                        and not (parent_info.st_mode & 0o022)
+                    ):
+                        info = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                        lock_id: tuple[int, int] | None = None
+                        lock_valid = True
+                        try:
+                            lock_info = os.stat(
+                                target.name + ".generation.lock",
+                                dir_fd=parent_fd,
+                                follow_symlinks=False,
+                            )
+                        except FileNotFoundError:
+                            lock_id = None
+                        else:
+                            if (
+                                stat.S_ISREG(lock_info.st_mode)
+                                and lock_info.st_nlink == 1
+                                and lock_info.st_uid == euid
+                                and not (lock_info.st_mode & 0o077)
+                            ):
+                                lock_id = (lock_info.st_dev, lock_info.st_ino)
+                            else:
+                                lock_valid = False
+                        if (
+                            lock_valid
+                            and stat.S_ISREG(info.st_mode)
+                            and info.st_nlink == 1
+                            and info.st_uid == euid
+                            and bool(info.st_mode & stat.S_IRUSR)
+                            and info.st_size >= 4096
+                        ):
+                            cache = _VERIFIED_READONLY_TABLES
+                            cache_key = (key_prefix, (info.st_dev, info.st_ino), table)
+                            cache_val = ((parent_info.st_dev, parent_info.st_ino), lock_id, euid)
+                            if len(cache) >= 512:
+                                _VERIFIED_READONLY_TABLES = {cache_key: cache_val}
+                            else:
+                                cache[cache_key] = cache_val
+                except OSError:
+                    pass
+                finally:
+                    if parent_fd >= 0:
+                        os.close(parent_fd)
+        return True
 
     @contextmanager
     def _runtime_connection_scope(self, identity=None) -> Iterator[sqlite3.Connection]:

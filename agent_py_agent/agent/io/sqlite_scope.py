@@ -599,7 +599,9 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
     S3-11b：prepare(conn) 放每次借用的工作（按本次期限的 busy_timeout、读事务、按次的安装核对）。工厂只做固定设置，
     复用的连接也照样经过 prepare，等价于每次新开；prepare 失败时这条连接按借用失败退役，不会被缓存或停放。
     """
-    if (not read_only and runtime_db_recovery_pending(path) and runtime_db_corruption_recovery_pending(path)
+    recovery_pending = runtime_db_recovery_pending(path)
+    recovery_clear = not recovery_pending
+    if (not read_only and recovery_pending and runtime_db_corruption_recovery_pending(path)
             and not runtime_db_exclusive_owned(path)):
         from .sqlite_recovery import recover_sqlite_database
 
@@ -608,6 +610,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
             error = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
             error.sqlite_recovery = report
             raise error
+        recovery_clear = False
     rebuilt = False
 
     def rebuildable(error):
@@ -634,22 +637,23 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
             rebuild(error)
             return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
 
-    def borrow():
+    def borrow(checked: bool = False):
         return scoped_guarded_connection(path, read_only, guarded_connect, shared=shared,
-                                         prepare=prepare, admission_wait_seconds=admission_wait_seconds)
+                                         prepare=prepare, admission_wait_seconds=admission_wait_seconds,
+                                         _recovery_checked=checked)
 
     if prepare is None:
-        with borrow() as conn:
+        with borrow(recovery_clear) as conn:
             yield conn
         return
     with ExitStack() as stack:
         try:
-            conn = stack.enter_context(borrow())
+            conn = stack.enter_context(borrow(recovery_clear))
         except BaseException as error:
             if rebuilt or not rebuildable(error):
                 raise
             rebuild(error)
-            conn = stack.enter_context(borrow())
+            conn = stack.enter_context(borrow(False))
         yield conn
 
 
@@ -780,9 +784,10 @@ def scoped_projection_read(path, connect, *, generation):
 # 函数用途: 为已有代次门的工厂选择作用域缓存、停放复用或短连接。
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
-                              *, shared=None, prepare=None, admission_wait_seconds=None) -> Iterator[sqlite3.Connection]:
+                              *, shared=None, prepare=None, admission_wait_seconds=None,
+                              _recovery_checked: bool = False) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
-    if runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
+    if not _recovery_checked and runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")
     try:

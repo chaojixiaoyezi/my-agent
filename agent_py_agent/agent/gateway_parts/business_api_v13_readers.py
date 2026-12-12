@@ -655,6 +655,9 @@ class _OwnerReaders:
     def opens_table(self, table):
         if self.repo is None or table not in {'tool_operations', 'artifact_records'}:
             return False
+        checker = getattr(self.repo, 'has_verified_readonly_join_tables', None)
+        if callable(checker):
+            return checker(table)
         try:
             with self.repo._runtime_connection() as conn:
                 conn.execute('SELECT 1 FROM ' + table + ' x JOIN agent_runs ar ON ar.agent_run_id=x.agent_run_id '
