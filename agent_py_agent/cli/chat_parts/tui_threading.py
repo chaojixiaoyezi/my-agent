@@ -1455,14 +1455,19 @@ class _RefreshCadence:
         self.changed_at = time.monotonic()
         self.lock = threading.Lock()
         self.subscribed: WeakSet[object] = WeakSet()
+        self.parked = False
+        self.last_delay = TUI_REFRESH_INTERVAL_SECONDS
 
     # LLM: 仅当前store事件能重置安静计时；旧页的迟到更新不能让当前页持续快刷。
     # 函数用途: 在发布时立即记录最近显示事件时间。
     def changed(self, store):
         with self.lock:
             if store is self.store:
-                self.changed_at = time.monotonic()
-                self.signals.event.set()
+                now = time.monotonic()
+                wake = self.parked or self.last_delay > TUI_REFRESH_INTERVAL_SECONDS or now - self.changed_at >= 2.0
+                self.changed_at = now
+                if wake:
+                    self.signals.event.set()
 
     # LLM: store无revision时用其不可变snapshot强身份；未知旧替身沿初始快拍，小于250ms的测试覆盖值是上限。
     # 函数用途: 返回当前页下一拍间隔，切换页或快照变化立即恢复快拍。
@@ -1471,18 +1476,18 @@ class _RefreshCadence:
         reader = getattr(store, "snapshot", None)
         snapshot = reader() if callable(reader) else None
         now = time.monotonic()
+        base = TUI_REFRESH_INTERVAL_SECONDS
         with self.lock:
             if runtime is not self.runtime or store is not self.store or snapshot is not self.snapshot:
                 self.runtime, self.store, self.snapshot = runtime, store, snapshot
                 self.changed_at = now
             quiet = max(0.0, now - self.changed_at)
+            chosen = base if base < .25 else (1.0 if quiet >= 10 else .5 if quiet >= 2 else base)
+            self.last_delay = chosen
         if store is not None and store not in self.subscribed and callable(getattr(store, "subscribe", None)):
             self.subscribed.add(store)
             store.subscribe(lambda: self.changed(store))
-        base = TUI_REFRESH_INTERVAL_SECONDS
-        if base < .25:
-            return base
-        return 1.0 if quiet >= 10 else .5 if quiet >= 2 else base
+        return chosen
 
 
 # LLM: 只有当前runtime需要动画才invalidate；安静期退避不改变typed事件的即时重绘或业务状态。
@@ -1509,9 +1514,26 @@ def _refresh_loop(
             if app_ref[0] is not None and active_runtime.needs_periodic_refresh():
                 app_ref[0].invalidate()
             elif cadence.store in cadence.subscribed and active_runtime is cadence.runtime:
-                # 先完成原有动画/终帧检查，再停钟。订阅在检查前已生效，期间的更新仍留在 event。
-                if cadence.signals.wait(None):
-                    break
+                # 先置 parked 再复核快照/活动状态，避免快拍跳过唤醒导致停钟丢事件。
+                with cadence.lock:
+                    cadence.parked = True
+                    changed = (
+                        cadence.store.snapshot() is not cadence.snapshot
+                        if callable(getattr(cadence.store, "snapshot", None))
+                        else False
+                    )
+                try:
+                    if active_runtime.needs_periodic_refresh():
+                        if app_ref[0] is not None:
+                            app_ref[0].invalidate()
+                        continue
+                    if changed:
+                        continue
+                    if cadence.signals.wait(None):
+                        break
+                finally:
+                    with cadence.lock:
+                        cadence.parked = False
     finally:
         cadence.signals.close()
 
