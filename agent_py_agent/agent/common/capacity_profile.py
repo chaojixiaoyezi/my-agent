@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
 
+# 一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。
+SQLITE_FDS_PER_CONNECTION_COUNT = 4
 # NOFILE 软限的目标上界：单进程 26 万个 FD 已远超 64C 的设计负载。
 NOFILE_TARGET_MAX_COUNT = 262144
 # owner 常驻内存 p95 的初值（字节），需在 Linux 扫参后校准。
@@ -411,8 +413,6 @@ def _physical_cap(kind: str | None, profile: dict | None) -> int | None:
     if kind == "sqlite_fd_budget":
         # 60TUI-W1：连接数口径的 FD 预算——每条受管 SQLite 连接约占 4 个 FD（库、-wal、-shm、代次锁侧车），
         #   单库连接上限不得超过 FD 预算能容纳的连接数；进程级 SQLite 上限另在账本里同时生效。
-        from ..io.sqlite_pool import SQLITE_FDS_PER_CONNECTION_COUNT
-
         return max(1, budget // SQLITE_FDS_PER_CONNECTION_COUNT)
     return budget
 

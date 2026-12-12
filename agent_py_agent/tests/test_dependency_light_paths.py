@@ -30,6 +30,11 @@ import pytest
         from agent_py_agent.agent.plugin_commands import render_mcp_server_section
         assert render_mcp_server_section(object()) == "MCP 服务：没有配置。"
     """),
+    ("io.sqlite_pool", """
+        from agent_py_agent.agent.common.capacity_profile import _physical_cap
+        profile = {"inputs": {"nofile": {"usable": 256}}, "derived": {"fd_reserve": {"value": 64}}}
+        assert _physical_cap("sqlite_fd_budget", profile) == 48
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
