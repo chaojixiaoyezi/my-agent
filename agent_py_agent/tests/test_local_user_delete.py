@@ -100,7 +100,7 @@ def test_running_work_keeps_everything(admin, source):
     before = store.read_record("alpha")
     denied = _delete(tool)
     assert not denied.ok and denied.error_code == "USER_HAS_RUNNING_WORK" and denied.effect_outcome == "not_started"
-    assert "停止" in denied.output and "保留" in denied.output
+    assert all(word in denied.next_action for word in ("停用", "停止", "再删除", "保留"))
     assert store.read_record("alpha") == before and (home.home_dir / "quota.json").exists()
 
 
@@ -378,6 +378,16 @@ def test_delete_recovery_hints_are_actionable_and_revision_bound(admin, monkeypa
     assert _delete(tool).ok
 
 
+def test_create_explains_unregistered_home_without_adopting_it(admin):
+    _, store, tool = admin
+    home = store.owner_home("orphan").home_dir
+    home.mkdir()
+    result = tool.execute({"action": "create_user", "user_id": "orphan"})
+    assert not result.ok and result.error_code == "USER_UNMANAGED"
+    assert "目录" in result.next_action and "未登记" in result.next_action and "换" in result.next_action
+    assert store.get("orphan") is None and home.is_dir()
+
+
 def test_feishu_mapping_change_survives_interruption_before_receipt(admin, monkeypatch):
     _, store, tool = admin
     db = SessionLockStore(store.root / "session_lock/private_chat_locks.db")
@@ -389,3 +399,34 @@ def test_feishu_mapping_change_survives_interruption_before_receipt(admin, monke
     result = _delete(tool)
     assert result.ok and json.loads(result.output)["feishu_login_mapping_cleared"] is True
     assert json.loads(_delete(tool).output)["feishu_login_mapping_cleared"] is True
+
+
+def test_disable_drain_then_delete_via_admin_and_ordinary_queue(admin, monkeypatch):
+    from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
+    from agent_py_agent.agent.gateway_parts.request_worker import _process_claimed_gateway_request_path
+    from agent_py_agent.tests.test_mega_business_api_actions import native_request
+
+    agent, store, tool = admin
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    monkeypatch.setattr(http, "post_json", lambda *_: pytest.fail("停用后未开始的回合不能请求模型"))
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
+    server.start()
+    try:
+        status, _, response = native_request((server, agent), "POST", "/ask", {
+            "goal": "合成任务", "conversation_id": "fixture", "metadata": {"message_id": "fixture-message"},
+        }, user="alpha", headers={"X-Channel": "local", "X-Conversation-Id": "fixture"})
+        assert status == 202
+        blocked = _delete(tool)
+        assert blocked.error_code == "USER_HAS_RUNNING_WORK" and "停用" in blocked.next_action
+        assert tool.execute({"action": "disable_user", "user_id": "alpha"}).ok
+        assert store.get("alpha").status == "disabled"
+        request_id = json.loads(response)["request_id"]
+        claim = claim_request(paths, paths.inbox / (request_id + ".json"))
+        assert claim and _process_claimed_gateway_request_path(agent, paths, claim.path, claim.lease_owner, claim=claim)
+        assert not claim.path.exists()
+        assert _delete(tool).ok and store.get("alpha") is None
+    finally:
+        server.stop()

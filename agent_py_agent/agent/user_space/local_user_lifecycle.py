@@ -278,7 +278,8 @@ class LocalUserLifecycle:
         self._check_feishu_login_username(uid)
         homes = (self.store.owner_home(uid).home_dir, self.store.root / "owners" / "providers" / "local" / "users" / uid)
         if any(home.exists() or home.is_symlink() for home in homes):
-            raise HostAPIError("USER_UNMANAGED", 409)
+            raise HostAPIError("USER_UNMANAGED", 409, message=(
+                "同名用户目录已存在但未登记，未创建账号，也未改动目录。请保留原目录并换一个账号名，或取消创建。"))
         timestamp = now_utc()
         previous = self.store.deletion_receipt(uid)
         revision = previous["revision"] + 1 if previous else 1
@@ -463,7 +464,9 @@ class LocalUserLifecycle:
                     raise HostAPIError("USER_STATE_CONFLICT", 409, message="用户目录已被替换，未删除。请先核实原目录归属。")
                 if user.has_running_work or running_work(uid):
                     raise HostAPIError("USER_HAS_RUNNING_WORK", 409,
-                        message="该账号还有排队或运行中的工作，未删除。请选择先停止工作再删除，或保留账号。")
+                        message=("该账号尚有排队或运行中的工作，未删除。请选择先停用账号，等待在途工作停止后再删除，或保留账号。"
+                                 if user.status != "disabled" else
+                                 "账号已停用，仍有工作未结束，未删除。请等待在途工作停止后再删除，或保留账号。"))
                 self.check_authority()
                 record["deletion"] = {"source": identity, "key": secrets.token_hex(16)}
                 record["user"].update(status="deleting", revision=user.revision + 1, updated_at=now_utc())

@@ -126,7 +126,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "USER_HAS_RUNNING_WORK", "state",
         RecoveryAction.REQUEST_USER_INPUT,
-        "用户仍有在途工作，账号未删除。请管理员决定先停止工作再删除，或保留账号。",
+        "账号仍有在途工作，未删除。请管理员决定先停用账号，等工作停止后再删除，或保留账号。",
     ),
     error_entry(
         "USER_DISABLED", "permission",
@@ -416,9 +416,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
     error_entry(
-        'USER_UNMANAGED', 'runtime',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        'USER_UNMANAGED', 'state',
+        RecoveryAction.REQUEST_USER_INPUT,
+        '已存在未登记的同名目录，账号未创建。请保留原目录并换一个账号名，或取消创建。',
     ),
     error_entry(
         "CREDENTIAL_ATTACHMENT_WITHHELD", "permission",
