@@ -366,7 +366,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "SCHEDULE_NO_UNSETTLED_OCCURRENCE", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "这个监控没有待裁决的未确认轮次；用 schedule get 查看 attention，或直接用 workflows settle_run 指定原运行。",
+        "没有匹配的待确认轮次。用 schedule get 查看 unsettled，不要改选其他轮次或自动补跑。",
     ),
     error_entry(
         "ASSET_DESCRIPTION_STALE", "tool",
@@ -710,10 +710,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     )),
     error_entry(
         'SCHEDULER_RUN_OUTCOME_UNKNOWN', 'state', RecoveryAction.MANUAL_REVIEW,
-        '本轮外部效果未确认，勿自动补跑。先调 schedule(action="history", job_id=...)。系统仅提醒一次，后续轮次照常；请本人用 /schedule settle 选已发生或未发生，有原工作流待裁决时也可选重做一次。',
+        '本轮外部效果未确认，勿自动补跑。先调 schedule(action="history", job_id=...)。系统仅提醒一次，后续轮次照常；等本人决定后调 schedule(action="settle", job_id=..., decision=...)，已发生用 done，未发生用 not_done，明确要求重做一次才用 redo。',
     ),
     error_entry('SCHEDULER_STORE_BUSY', 'state', RecoveryAction.RETRY_AFTER_BACKOFF, '只读快照持续变化，稍后重试同一查询；此事实不允许重新执行写控制或未知结果的运行。', retryable=True),
-    error_entry('SCHEDULER_ARGUMENTS_INVALID', 'validation', RecoveryAction.REPAIR_TOOL_ARGUMENTS, '按 /schedule 的准确参数格式重发；无效控制没有读取或改变监控。'),
+    error_entry('SCHEDULER_ARGUMENTS_INVALID', 'validation', RecoveryAction.REPAIR_TOOL_ARGUMENTS, '本次未改变监控。核对 schedule 参数，多轮待确认时先问本人，再带准确 run_id 调 settle。'),
     *(error_entry(code, 'state', RecoveryAction.CHANGE_STRATEGY, '原事件监控已经暂停、取消、更新或无法确认准确运行；本次副作用没有获准开始。读取原监控和执行状态，不自动重放或改用其它会话。')
       for code in (
         'SCHEDULER_EVENT_EFFECT_RETIRED',
@@ -956,15 +956,15 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     *error_entries_with_hint(
         ('SCHEDULED_TASK_ERROR', 'SCHEDULED_TASK_FAILED',),
         'orchestration', RecoveryAction.CHANGE_STRATEGY,
-        '定时轮次失败或超时。调 schedule(action="history", job_id=...) 看错误与效果回执；结果未知时沿原提醒请本人用 /schedule settle 裁决。改绑定资产前核对 allow_self_repair 或请本人批准。',
+        '定时轮次失败或超时。调 schedule(action="history", job_id=...) 看错误与效果回执；结果未知时等本人在会话中决定后调 schedule(action="settle", job_id=..., decision=...)。改绑定资产前核对 allow_self_repair 或请本人批准。',
     ),
     error_entry(
         'SCHEDULED_TASK_INTERRUPTED', 'orchestration', RecoveryAction.MANUAL_REVIEW,
-        '网关停止时本轮中断，勿自动补跑。先调 schedule(action="history", job_id=...)。后续轮次照常；沿原提醒请本人用 /schedule settle 选已发生或未发生，有原工作流待裁决时也可选重做一次。',
+        '网关停止时本轮中断，勿自动补跑。先调 schedule(action="history", job_id=...)。后续轮次照常；沿原提醒等本人决定后调 schedule(action="settle", job_id=..., decision=...)，已发生用 done，未发生用 not_done，明确要求重做一次才用 redo。',
     ),
     error_entry(
         'SCHEDULED_TASK_TIMEOUT', 'network', RecoveryAction.CHANGE_STRATEGY,
-        '定时轮次失败或超时。调 schedule(action="history", job_id=...) 看错误与效果回执；结果未知时沿原提醒请本人用 /schedule settle 裁决。改绑定资产前核对 allow_self_repair 或请本人批准。',
+        '定时轮次失败或超时。调 schedule(action="history", job_id=...) 看错误与效果回执；结果未知时等本人在会话中决定后调 schedule(action="settle", job_id=..., decision=...)。改绑定资产前核对 allow_self_repair 或请本人批准。',
     ),
     error_entry(
         'SCHEDULER_DEGRADED', 'orchestration',
@@ -1729,7 +1729,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'SCHEDULER_POSTCHECK_UNAVAILABLE', 'storage', RecoveryAction.MANUAL_REVIEW,
-        '路径不可读、越界或超限，本轮产物未能核验。先调 schedule(action="history", job_id=...) 查 postcheck_checks；有待裁决轮次时沿原提醒请本人用 /schedule settle 决定，勿自动重跑。',
+        '路径不可读、越界或超限，本轮产物未能核验。先调 schedule(action="history", job_id=...) 查 postcheck_checks；有待裁决轮次时等本人在会话中决定后调 schedule(action="settle", job_id=..., decision=...)，勿自动重跑。',
     ),
     error_entry(
         "SCRIPT_CREDENTIAL_ARTIFACT_BLOCKED", "permission",

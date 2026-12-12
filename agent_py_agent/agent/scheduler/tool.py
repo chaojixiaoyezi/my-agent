@@ -29,6 +29,7 @@ from ..tooling.models import (
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.group_authorization_context import group_capability_guard
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
+from .control import SETTLE_WORDS, settle_monitor_occurrence
 from .delivery_policy import (
     ScheduleDeliveryTargetUnauthorized,
     available_delivery_targets,
@@ -89,6 +90,7 @@ _ACTIONS = {
     "delivery_targets": "查通知目标",
     "pause": "暂停触发",
     "resume": "恢复触发",
+    "settle": "按本人决定结清",
     "delete": "删除并停跑",
     "takeover": "接管通知",
     "execution": "查执行和等待",
@@ -147,6 +149,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             f"{file_event_limit}，先说明，同意定时轮询后再创建；event_source限已授权飞书群成员或机器人消息。"
             "最快60秒，群建改需/group授权。create必填name/description/prompt/schedule_kind及时间或事件；改逻辑须同步改description。"
             "提醒delivery.mode=origin，纯巡检local，指定渠道先查delivery_targets。点名或查上次先get(name)，确认没有就停止并告知。"
+            "结果未确认只按本人决定调 schedule(action=settle,job_id,decision)：已发生 done，未发生或不用 not_done，重做一次 redo。"
+            "优先带提醒的 run_id，多轮不明先问本人。停掉重跑先 cancel 再 run_now，调长间隔用 update。"
         ),
         input_schema={
             "type": "object",
@@ -157,6 +161,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "action": {"type": "string", "enum": list(_ACTIONS),
                            "description": "；".join(f"{key} {usage}" for key, usage in _ACTIONS.items())},
                 "job_id": {"type": "string", "description": "get/history用ID"},
+                "decision": {"type": "string", "enum": list(SETTLE_WORDS), "description": "settle 必填"},
+                "run_id": {"type": "string", "description": "settle 的原运行编号"},
+                "occurrence_number": {"type": "integer", "minimum": 1, "description": "无 run_id 时的待确认序号"},
                 "query": {"type": "string", "description": "search模糊关键词"},
                 "name": {"type": "string", "description": "get/search精确查全名、别名或ID"},
                 "description": {"type": "string", "description": "简明说明"},
@@ -259,6 +266,7 @@ class ScheduleTool(BaseTool):
                         ("update_delivery", "mutating"),
                         ("pause", "mutating"),
                         ("resume", "mutating"),
+                        ("settle", "mutating"),
                         ("delete", "dangerous"),
                         ("takeover", "mutating"),
                         ("execution", "read_only"),
@@ -267,6 +275,7 @@ class ScheduleTool(BaseTool):
                         ("run_now", "dangerous"),
                     ),
                 ),),
+                by_parameter_combinations=(((("action", "settle"), ("decision", "redo")), "dangerous"),),
             ),
             idempotency_policy=IdempotencyPolicy("operation"),
             resource_scopes=ResourceScopePolicy(parameter_names=("job_id",),
@@ -434,15 +443,20 @@ class ScheduleTool(BaseTool):
             return _error("job_id 必填", "TOOL_INVALID_ARGUMENTS")
         if action != "create" and not _visible_jobs(self.agent, [repository.get_job(job_id, include_deleted=action == 'delete')]):
             return _error("目标监控不属于当前发起人，已拒绝操作", "SCHEDULER_NOT_AUTHORIZED")
+        actor = None
         if action not in {'create', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from .control import authorize_job
+            current_job = repository.get_job(job_id)
             if self._host_authorizer is not None:
-                self._host_authorizer(repository.get_job(job_id), action)
+                self._host_authorizer(current_job, action)
             else:
                 thread_id, _task = _conversation_scope(self.agent)
-                authorize_job(repository, repository.get_job(job_id, include_deleted=action == 'delete'),
-                    resolve_host_actor(self.agent, thread_id), home_root=getattr(getattr(self.agent, 'home_paths', None), 'root', None),
+                actor = resolve_host_actor(self.agent, thread_id)
+                authorize_job(repository, current_job, actor,
+                    home_root=getattr(getattr(self.agent, 'home_paths', None), 'root', None),
                     agent=self.agent, operation=action, host_foreground_interactive=self._foreground_admin())
+            if action == 'settle':
+                return self._settle(repository, current_job, actor, params)
         if action == 'revert':
             if set(params) - {'action', 'job_id', 'expected_version', 'metadata_only', '__tool_call_id', '__run_scope'}:
                 return _error('改回去只需要 job_id，其他参数都去掉。', 'TOOL_INVALID_ARGUMENTS')
@@ -514,14 +528,37 @@ class ScheduleTool(BaseTool):
             if action == "create":
                 outcome = self._create(repository, params, prepared, asset_input)
             else:
-                outcome = self._mutate_existing(repository, action, params, prepared, asset_input)
+                outcome = self._mutate_existing(repository, action, params, prepared, asset_input, actor=actor)
         if targets is not None and outcome.ok:
             outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
         return _with_creator_display(self.agent, outcome)
 
+    def _settle(self, repository, job, actor, params):
+        from ..assets.asset_dependents import unattended_run
+        from ..runtime_context import current_subagent_run_id
+
+        current = getattr(self.agent, '_current_run_params', None)
+        if (self._host_authorizer is not None or not _FOREGROUND_SCOPE_ALLOWED.get() or current is None
+                or unattended_run(current) or current_subagent_run_id(self.agent)
+                or actor != getattr(current, 'host_channel_actor', None)):
+            return _error("只能在本人直接对话中确认这一轮，未记录、未重做。", "SCHEDULER_NOT_AUTHORIZED",
+                          next_action="等待本人在会话中决定，不要自动重试。")
+        decision = params.get('decision')
+        number, run_id = params.get('occurrence_number'), params.get('run_id', '')
+        if not isinstance(decision, str) or decision not in SETTLE_WORDS:
+            return _error("settle 需要本人决定：decision 填 done、not_done 或 redo。", "TOOL_INVALID_ARGUMENTS")
+        if (('occurrence_number' in params and (type(number) is not int or number < 1))
+                or ('run_id' in params and (not isinstance(run_id, str) or not run_id.strip() or number is not None))):
+            return _error("请用提醒中的 run_id，或从 1 开始的 occurrence_number，不能同时提供。", "TOOL_INVALID_ARGUMENTS")
+        facts = settle_monitor_occurrence(self.agent, repository, job, decision, number, actor=actor,
+                                          channel=actor.channel if actor else 'local', run_id=run_id)
+        if not facts['ok']:
+            return _error(facts['text'], facts['error_code'], next_action=facts['text'])
+        return _success('settle', {'job_id': job['job_id'], **facts})
+
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
     # 函数用途: 执行已授权监控变更；显式整体通知更新清除旧规则覆盖，只改未来策略，不重置执行统计。
-    def _mutate_existing(self, repository, action, params, prepared, asset_input=None):
+    def _mutate_existing(self, repository, action, params, prepared, asset_input=None, *, actor):
         job_id = str(params.get('job_id') or '').strip()
         if action == "run_now":
             from .control import reserve_requested_run
@@ -531,7 +568,8 @@ class ScheduleTool(BaseTool):
         if isinstance(expected_version, ToolHandlerOutcome):
             return expected_version
         if action == "pause":
-            job = repository.pause_job(job_id, expected_version=expected_version)
+            from .control import pause_monitor
+            job = pause_monitor(repository, job_id, expected_version, actor)
         elif action == "resume":
             job = repository.resume_job(job_id, expected_version=expected_version)
         elif action in {'delete', 'takeover', 'cancel', 'recover'}:
@@ -989,7 +1027,13 @@ def _lookup_monitor(agent, repository, action, params, metadata_only):
         job, metadata_only=metadata_only, active_run=active_runs.get(str(job["job_id"])),
     ), include_history=True, metadata_only=metadata_only)
     if not metadata_only:
+        from .monitor_attention import open_occurrences
+
         _label_job_targets(detail)
+        if pending := open_occurrences(job):
+            detail['unsettled'] = [
+                {'occurrence_number': i, 'run_id': item['scheduler_run_id'], 'at': iso_from_timestamp(item['at'])}
+                for i, item in enumerate(pending, 1)]
     return _success(action, {"found": True, "job": detail, "load_error_codes": run_errors})
 
 
@@ -1314,6 +1358,8 @@ def _job_projection(
         payload["delivery"] = {key: value for key, value in payload["delivery"].items() if key in {"mode", "reply_policy", "include_origin"}}
         return payload
     payload["creator"] = job.get("creator")
+    if job.get("paused_by"):
+        payload["paused_by"] = job["paused_by"]
     payload["name"] = job["name"]
     payload["creator_display"] = job.get("creator_display") or "创建者身份待核验"
     pre_script = str(job.get("pre_script") or "").strip() or None
