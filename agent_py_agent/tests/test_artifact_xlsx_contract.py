@@ -4,7 +4,10 @@ from pathlib import Path
 
 from agent_py_agent.agent.contracts.artifact_acceptance import validate_artifact
 from agent_py_agent.agent.contracts.artifact_acceptance_models import ArtifactAcceptanceRequest
-from agent_py_agent.agent.contracts.staged_checkpoint import staged_checkpoint_findings
+from agent_py_agent.agent.contracts.staged_checkpoint import (
+    StagedEvidenceRequest,
+    staged_json_evidence_findings,
+)
 from agent_py_agent.tests.support.xlsx_fixtures import write_xlsx_fixture
 
 
@@ -126,150 +129,26 @@ def test_xlsx_acceptance_warns_unsourced_staged_source_json(tmp_path: Path) -> N
     assert {finding.severity for finding in report.findings} == {"warning"}
 
 
-def test_staged_checkpoint_rejects_blank_required_column_values(tmp_path: Path) -> None:
-    source = tmp_path / "outputs/table_report/source_data.json"
-    source.parent.mkdir(parents=True)
-    source.write_text(
-        """
-{
-  "sheets": [
-    {
-      "name": "汇总",
-      "columns": ["记录名", "地址", "指标值"],
-      "rows": [{"记录名": "", "地址": "https://example.com", "指标值": "估算"}]
-    }
-  ]
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    findings = staged_checkpoint_findings(
-        [
-            {
-                "preferred_path": "outputs/table_report/table_report.xlsx",
-                "validation_contract": {
-                    "required_columns": ["记录名", "地址", "指标值"],
-                    "staging_contract": {"checkpoint_refs": ["outputs/table_report/source_data.json"]},
-                },
-            }
-        ],
-        tmp_path,
-    )
-
-    assert {finding["code"] for finding in findings} == {"STAGED_JSON_REQUIRED_COLUMN_EMPTY_VALUES"}
+def _evidence(root: Path, contract: dict[str, object]) -> list[dict[str, object]]:
+    return staged_json_evidence_findings(StagedEvidenceRequest("outputs/table_report/source_data.json", root, contract))
 
 
-def test_staged_checkpoint_routes_non_json_csv_through_artifact_validator(tmp_path: Path) -> None:
-    checkpoint = tmp_path / "outputs/table_report/source_data.csv"
-    checkpoint.parent.mkdir(parents=True)
-    checkpoint.write_text("project,stars\n", encoding="utf-8")
-
-    findings = staged_checkpoint_findings(
-        [
-            {
-                "preferred_path": "outputs/table_report/table_report.xlsx",
-                "validation_contract": {
-                    "staging_contract": {
-                        "checkpoint_refs": ["outputs/table_report/source_data.csv"],
-                    },
-                    "min_data_rows": 1,
-                    "required_columns": ["project", "stars"],
-                },
-            }
-        ],
-        tmp_path,
-    )
-
-    assert any(finding["code"] == "CSV_INSUFFICIENT_DATA_ROWS" for finding in findings)
-
-
-def test_staged_checkpoint_findings_use_validation_contract_shape_and_evidence(tmp_path: Path) -> None:
-    source = tmp_path / "outputs/table_report/source_data.json"
-    source.parent.mkdir(parents=True)
-    source.write_text(
-        '{"sheets":[{"name":"汇总","rows":[{"记录名":"demo","地址":"https://example.com","指标值":"估算"}]}]}',
-        encoding="utf-8",
-    )
-
-    findings = staged_checkpoint_findings(
-        [
-            {
-                "preferred_path": "outputs/table_report/table_report.xlsx",
-                "validation_contract": {
-                    "required_sheets_min": 2,
-                    "required_columns": ["记录名", "地址", "指标值"],
-                    "staging_contract": {
-                        "checkpoint_refs": [
-                            "outputs/table_report/source_data.json",
-                            "outputs/table_report/table_report.xlsx",
-                        ]
-                    },
-                    "evidence_contract": {"required_fields": ["记录名", "地址", "指标值"], "require_verified": True},
-                },
-            }
-        ],
-        tmp_path,
-    )
-
-    codes = {finding["code"] for finding in findings}
-    assert "STAGED_JSON_TOO_FEW_SHEETS" in codes
-    assert "EVIDENCE_REQUIRED_FIELD_MISSING" in codes
-
-
-def test_staged_checkpoint_rejects_absolute_path_outside_workspace(tmp_path: Path) -> None:
+def test_staged_evidence_rejects_absolute_path_outside_workspace(tmp_path: Path) -> None:
     outside = tmp_path.parent / "outside-source.json"
-    outside.write_text('{"rows":[{"name":"outside"}]}', encoding="utf-8")
-
-    findings = staged_checkpoint_findings(
-        [
-            {
-                "preferred_path": "outputs/report.xlsx",
-                "validation_contract": {
-                    "staging_contract": {"checkpoint_refs": [str(outside)]},
-                },
-            }
-        ],
-        tmp_path,
+    findings = staged_json_evidence_findings(
+        StagedEvidenceRequest(str(outside), tmp_path, {"required_fields": ["name"]})
     )
-
     assert [finding["code"] for finding in findings] == ["STAGED_ARTIFACT_PATH_OUTSIDE_WORKSPACE"]
 
 
-def test_staged_checkpoint_evidence_allows_pending_claims_until_final_gate(tmp_path: Path) -> None:
+def test_staged_evidence_allows_pending_claims_until_final_gate(tmp_path: Path) -> None:
     _write_pending_source(tmp_path)
-    base_item = _pending_evidence_contract_item()
-
-    findings = staged_checkpoint_findings([base_item], tmp_path)
-
+    contract = {"required_fields": ["指标值"], "require_verified": True}
+    findings = _evidence(tmp_path, contract)
     assert "EVIDENCE_CLAIM_UNVERIFIED" not in {finding["code"] for finding in findings}
 
-    strict_item = {
-        **base_item,
-        "validation_contract": {
-            **base_item["validation_contract"],
-            "evidence_contract": {
-                "required_fields": ["指标值"],
-                "require_verified": True,
-                "staging_require_verified": True,
-            },
-        },
-    }
-    strict_findings = staged_checkpoint_findings([strict_item], tmp_path)
+    strict_findings = _evidence(tmp_path, {**contract, "staging_require_verified": True})
     assert "EVIDENCE_CLAIM_UNVERIFIED" in {finding["code"] for finding in strict_findings}
-
-
-def _pending_evidence_contract_item() -> dict[str, object]:
-    return {
-        "preferred_path": "outputs/table_report/table_report.xlsx",
-        "validation_contract": {
-            "staging_contract": {
-                "checkpoint_refs": ["outputs/table_report/source_data.json"],
-                "source_json_ref": "outputs/table_report/source_data.json",
-            },
-            "evidence_contract": {"required_fields": ["指标值"], "require_verified": True},
-        },
-    }
 
 
 def _write_pending_source(root: Path) -> None:
@@ -296,20 +175,25 @@ def _write_pending_source(root: Path) -> None:
     )
 
 
-def test_staged_checkpoint_rejects_metric_kind_mismatch(tmp_path: Path) -> None:
+def test_staged_evidence_rejects_metric_kind_mismatch(tmp_path: Path) -> None:
     _write_metric_mismatch_source(tmp_path)
-
-    findings = staged_checkpoint_findings([_metric_mismatch_contract_item()], tmp_path)
-
+    findings = _evidence(tmp_path, {
+        "required_fields": ["指标值"],
+        "require_verified": True,
+        "metric_contracts": [{"field": "指标值", "expected_kind": "time_window_delta", "required_window": True}],
+    })
     assert "METRIC_KIND_MISMATCH" in {finding["code"] for finding in findings}
 
 
-def test_staged_checkpoint_evidence_accepts_declared_estimates(tmp_path: Path) -> None:
+def test_staged_evidence_accepts_declared_estimates(tmp_path: Path) -> None:
     _write_estimated_source(tmp_path)
-
-    findings = staged_checkpoint_findings([_estimated_evidence_contract_item()], tmp_path)
-
-    assert findings == []
+    assert _evidence(tmp_path, {
+        "allowed_value_types": ["exact", "estimated"],
+        "min_confidence": 0.5,
+        "require_methodology_for_estimates": True,
+        "require_verified": True,
+        "required_fields": ["指标值"],
+    }) == []
 
 
 def _write_estimated_source(root: Path) -> None:
@@ -378,39 +262,3 @@ def _write_metric_mismatch_source(root: Path) -> None:
 """.strip(),
         encoding="utf-8",
     )
-
-
-def _metric_mismatch_contract_item() -> dict[str, object]:
-    return {
-        "preferred_path": "outputs/table_report/table_report.xlsx",
-        "validation_contract": {
-            "required_columns": ["记录名", "地址", "指标值"],
-            "staging_contract": {"checkpoint_refs": ["outputs/table_report/source_data.json"]},
-            "evidence_contract": {"required_fields": ["指标值"], "require_verified": True},
-            "metric_contracts": [
-                {
-                    "field": "指标值",
-                    "expected_kind": "time_window_delta",
-                    "required_window": True,
-                }
-            ],
-        },
-    }
-
-
-def _estimated_evidence_contract_item() -> dict[str, object]:
-    return {
-        "preferred_path": "outputs/table_report/table_report.xlsx",
-        "validation_contract": {
-            "required_sheets_min": 1,
-            "required_columns": ["记录名", "地址", "指标值"],
-            "staging_contract": {"checkpoint_refs": ["outputs/table_report/source_data.json"]},
-            "evidence_contract": {
-                "allowed_value_types": ["exact", "estimated"],
-                "min_confidence": 0.5,
-                "require_methodology_for_estimates": True,
-                "require_verified": True,
-                "required_fields": ["指标值"],
-            },
-        },
-    }

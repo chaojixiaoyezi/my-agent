@@ -1,4 +1,3 @@
-# Staged checkpoint context
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,60 +5,6 @@ from dataclasses import dataclass
 from ..common.value_parsing import sequence_strings
 
 
-@dataclass(frozen=True)
-class StagedCheckpointContext:
-    ref: str
-    required_columns: list[str]
-    required_sheets_min: int
-    evidence_contract: dict[str, object]
-    validation_contract: dict[str, object]
-
-
-def staged_checkpoint_contexts(
-    item: dict[str, object],
-    preferred_paths: set[str],
-) -> list[StagedCheckpointContext]:
-    contract = item.get("validation_contract")
-    staging = contract.get("staging_contract") if isinstance(contract, dict) else None
-    refs = staging.get("checkpoint_refs") if isinstance(staging, dict) else None
-    if not isinstance(contract, dict) or not isinstance(staging, dict) or not isinstance(refs, list):
-        return []
-    source_ref = str(staging.get("source_json_ref") or "").strip()
-    return [
-        StagedCheckpointContext(
-            ref=ref_text,
-            required_columns=sequence_strings(contract.get("required_columns")),
-            required_sheets_min=_positive_int(contract.get("required_sheets_min")),
-            evidence_contract=_evidence_contract(contract, ref_text, source_ref),
-            validation_contract=dict(contract),
-        )
-        for ref in refs
-        if (ref_text := str(ref).strip()) and ref_text not in preferred_paths
-    ]
-
-
-def _evidence_contract(contract: dict[str, object], ref: str, source_ref: str) -> dict[str, object]:
-    if source_ref and ref != source_ref:
-        return {}
-    evidence = contract.get("evidence_contract")
-    result = dict(evidence) if isinstance(evidence, dict) else {}
-    metrics = contract.get("metric_contracts")
-    if isinstance(metrics, list):
-        result["metric_contracts"] = [dict(item) for item in metrics if isinstance(item, dict)]
-    return result
-
-
-def _positive_int(value: object) -> int:
-    try:
-        parsed = int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-    return max(parsed, 0)
-
-
-__all__ = ["StagedCheckpointContext", "staged_checkpoint_contexts"]
-
-# Tabular checkpoint shape validation
 def contains_nonempty_list(value: object) -> bool:
     if isinstance(value, list):
         return bool(value) and any(list_item_has_data(item) for item in value)
@@ -261,35 +206,6 @@ def artifact_path(ref: str, task_workspace: Path) -> Path:
     return path
 
 
-def json_checkpoint_status(
-    path: Path,
-    required_columns: list[str] | None = None,
-    required_sheets_min: int = 0,
-) -> dict[str, str]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        return {"code": "STAGED_JSON_INVALID", "parse_error": str(exc)}
-    except json.JSONDecodeError as exc:
-        return {"code": "STAGED_JSON_INVALID", "parse_error": str(exc)}
-    if not contains_nonempty_list(value):
-        return {"code": "STAGED_JSON_NO_ROWS"}
-    if shape_issue := tabular_json_shape_issue(
-        value,
-        required_columns=required_columns,
-        required_sheets_min=required_sheets_min,
-    ):
-        return shape_issue
-    return {"code": "OK"}
-
-
-__all__ = ["artifact_path", "json_checkpoint_status"]
-
-
-# Staged checkpoint acceptance
-from dataclasses import dataclass
-
-from .artifact_collection_contract import collection_contract_finding_dicts
 from .contract_trace import trace_entry, with_contract_trace
 from .delivery_quality_checks import delivery_quality_metric_findings
 from .evidence_contract import (
@@ -312,107 +228,6 @@ class StagedEvidenceRequest:
     task_workspace: Path
     evidence_contract: dict[str, object]
     options: StagedEvidenceOptions = StagedEvidenceOptions()
-
-
-@dataclass(frozen=True)
-class StagedCheckpointOptions:
-    required_columns: list[str] | None = None
-    required_sheets_min: int = 0
-    validation_contract: dict[str, object] | None = None
-
-
-_DEFAULT_STAGED_CHECKPOINT_OPTIONS = StagedCheckpointOptions()
-
-
-def staged_checkpoint_findings(
-    items: list[dict[str, object]],
-    task_workspace: Path,
-) -> list[dict[str, object]]:
-    findings: list[dict[str, object]] = []
-    preferred_paths = {str(item.get("preferred_path") or item.get("path") or "") for item in items}
-    for item in items:
-        contexts = staged_checkpoint_contexts(item, preferred_paths)
-        for context in contexts:
-            findings.extend(
-                one_staged_checkpoint_findings(
-                    context.ref,
-                    task_workspace,
-                    StagedCheckpointOptions(
-                        context.required_columns,
-                        context.required_sheets_min,
-                        context.validation_contract,
-                    ),
-                )
-            )
-            findings.extend(
-                staged_json_evidence_findings(
-                    StagedEvidenceRequest(
-                        context.ref,
-                        task_workspace,
-                        context.evidence_contract,
-                        StagedEvidenceOptions(emit_path_findings=False),
-                    )
-                )
-            )
-        if contexts:
-            findings.extend(collection_contract_finding_dicts(contexts[0].validation_contract, task_workspace))
-    return findings
-
-
-def one_staged_checkpoint_findings(
-    ref: str,
-    task_workspace: Path,
-    options: StagedCheckpointOptions = _DEFAULT_STAGED_CHECKPOINT_OPTIONS,
-) -> list[dict[str, object]]:
-    try:
-        path = artifact_path(ref, task_workspace)
-    except ValueError:
-        return [_path_outside_workspace_finding(ref, task_workspace, "Staged checkpoint path is outside task workspace.")]
-    if not path.exists():
-        return [_finding("STAGED_ARTIFACT_MISSING", ref, path, {"message": "Staged checkpoint does not exist."})]
-    if path.is_file() and path.stat().st_size <= 0:
-        return [_finding("STAGED_ARTIFACT_EMPTY", ref, path, {"message": "Staged checkpoint is empty."})]
-    if path.suffix.lower() != ".json":
-        return _artifact_validation_findings(ref, path, task_workspace, options.validation_contract or {})
-    return _json_checkpoint_findings(
-        ref,
-        path,
-        options,
-    )
-
-
-def _artifact_validation_findings(
-    ref: str,
-    path: Path,
-    task_workspace: Path,
-    validation_contract: dict[str, object],
-) -> list[dict[str, object]]:
-    from .artifact_acceptance import validate_artifact
-    from .artifact_acceptance_models import ArtifactAcceptanceRequest
-
-    checkpoint_contract = dict(validation_contract)
-    checkpoint_contract.pop("validator", None)
-    report = validate_artifact(
-        ArtifactAcceptanceRequest(
-            path=path,
-            workspace_root=task_workspace,
-            validation_contract=checkpoint_contract,
-        )
-    )
-    return [
-        with_contract_trace(
-            {
-                **finding.to_dict(),
-                "stage_ref": ref,
-                "artifact_kind": report.artifact_kind,
-            },
-            (
-                trace_entry("staged_checkpoint_acceptance", ref=ref, path=path),
-                trace_entry("artifact_acceptance", code=finding.code),
-            ),
-        )
-        for finding in report.findings
-    ]
 
 
 def staged_json_evidence_findings(request: StagedEvidenceRequest) -> list[dict[str, object]]:
@@ -518,26 +333,6 @@ def _metric_finding_dicts(findings: object, ref: str, path: Path) -> list[dict[s
     ]
 
 
-def _json_checkpoint_findings(
-    ref: str,
-    path: Path,
-    options: StagedCheckpointOptions,
-) -> list[dict[str, object]]:
-    status = json_checkpoint_status(
-        path,
-        required_columns=options.required_columns,
-        required_sheets_min=options.required_sheets_min,
-    )
-    code = status["code"]
-    if code == "STAGED_JSON_INVALID":
-        return [_finding(code, ref, path, {"message": "Staged JSON checkpoint is invalid or truncated.", "parse_error": status.get("parse_error", "")})]
-    if code == "STAGED_JSON_NO_ROWS":
-        return [_finding(code, ref, path, {"message": "Staged JSON checkpoint has no data rows."})]
-    if code != "OK":
-        return [_finding(code, ref, path, dict(status))]
-    return []
-
-
 def _float_value(value: object) -> float:
     try:
         return float(value or 0.0)
@@ -588,10 +383,6 @@ def _finding(code: str, ref: str, path: Path, detail: dict[str, object] | None =
 __all__ = [
     "StagedEvidenceOptions",
     "StagedEvidenceRequest",
-    "StagedCheckpointOptions",
     "artifact_path",
-    "json_checkpoint_status",
-    "one_staged_checkpoint_findings",
     "staged_json_evidence_findings",
-    "staged_checkpoint_findings",
 ]
