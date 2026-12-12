@@ -32,19 +32,6 @@ class ProtocolIssue:
 
 
 @dataclass(frozen=True)
-class ProtocolValidationReport:
-
-    ok: bool
-    issues: list[ProtocolIssue] = dataclass_field(default_factory=list)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "ok": self.ok,
-            "issues": [issue.to_dict() for issue in self.issues],
-        }
-
-
-@dataclass(frozen=True)
 class TaskAddress:
 
     schema_version: str
@@ -111,23 +98,6 @@ def build_task_envelope(task: SubAgentTask, *, all_tasks: list[SubAgentTask] | N
         context_refs=_context_refs(task),
         audit={"created_at": _task_float(task, "created_at"), "updated_at": _task_float(task, "updated_at"), "contract_version": "v1"},
     )
-
-
-# LLM: 预检只守住能启动任务的客观字段，不得要求质量验收清单。
-# 函数用途: 检查线协议是否至少包含可执行的任务目标。
-def validate_task_envelope(envelope: TaskEnvelope) -> ProtocolValidationReport:
-    issues: list[ProtocolIssue] = []
-    if not envelope.goal.strip():
-        issues.append(_protocol_issue("missing_goal", "goal", "TaskEnvelope.goal is required."))
-    return ProtocolValidationReport(ok=not issues, issues=issues)
-
-
-def task_envelope_dict(task: SubAgentTask, *, all_tasks: list[SubAgentTask] | None = None) -> dict[str, object]:
-    return build_task_envelope(task, all_tasks=all_tasks).to_dict()
-
-
-def _protocol_issue(code: str, field: str, message: str) -> ProtocolIssue:
-    return ProtocolIssue(kind="ProtocolError", code=code, field=field, message=message)
 
 
 def _task_text(task: object, name: str) -> str:
@@ -224,11 +194,8 @@ def _request_is_open(item: object) -> bool:
 
 __all__ = [
     "ProtocolIssue",
-    "ProtocolValidationReport",
     "TaskAddress",
     "TaskEnvelope",
     "build_task_address",
     "build_task_envelope",
-    "task_envelope_dict",
-    "validate_task_envelope",
 ]

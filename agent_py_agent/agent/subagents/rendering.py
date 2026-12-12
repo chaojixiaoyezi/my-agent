@@ -19,19 +19,26 @@ def _summary_lines(summary: dict[str, int]) -> list[str]:
     return [f"- {key}: {summary[key]}" for key in sorted(summary)]
 
 
-def render_dispatch_markdown(report: DispatchReport) -> str:
+def _report_header_lines(title, report, total_label, *, section=None) -> list[str]:
     mode = "dry-run" if report.dry_run else "apply"
     lines = [
-        "# SUBAGENT DISPATCH",
+        f"# {title}",
         "",
         f"- generated_at: {report.generated_at}",
         f"- mode: {mode}",
-        f"- total_records: {report.summary.get('total', 0)}",
+        f"- {total_label}: {report.summary.get('total', 0)}",
         "",
         "## Summary",
         "",
+        *_summary_lines(report.summary),
     ]
-    lines.extend(_summary_lines(report.summary))
+    if section:
+        lines.extend(["", f"## {section}", ""])
+    return lines
+
+
+def render_dispatch_markdown(report: DispatchReport) -> str:
+    lines = _report_header_lines("SUBAGENT DISPATCH", report, "total_records")
     lines.extend(_dispatch_completion_gate_lines(report.records))
     lines.extend(["", "## Records", ""])
     if not report.records:
@@ -99,21 +106,7 @@ def _dispatch_runner_line(record) -> str:
 
 
 def render_dispatch_watch_markdown(report: DispatchWatchReport) -> str:
-    mode = "dry-run" if report.dry_run else "apply"
-    lines = [
-        "# SUBAGENT DISPATCH WATCH",
-        "",
-        f"- generated_at: {report.generated_at}",
-        f"- mode: {mode}",
-        f"- total_cycles: {report.summary.get('total', 0)}",
-        "",
-        "## Summary",
-        "",
-        *_summary_lines(report.summary),
-        "",
-        "## Cycles",
-        "",
-    ]
+    lines = _report_header_lines("SUBAGENT DISPATCH WATCH", report, "total_cycles", section="Cycles")
     if not report.records:
         lines.append("- 暂无 watch 循环记录")
     for record in report.records[:200]:
@@ -127,21 +120,7 @@ def render_dispatch_watch_markdown(report: DispatchWatchReport) -> str:
 
 
 def render_parent_planner_markdown(report: ParentPlannerReport) -> str:
-    mode = "dry-run" if report.dry_run else "apply"
-    lines = [
-        "# PARENT PLANNER",
-        "",
-        f"- generated_at: {report.generated_at}",
-        f"- mode: {mode}",
-        f"- total_records: {report.summary.get('total', 0)}",
-        "",
-        "## Summary",
-        "",
-        *_summary_lines(report.summary),
-        "",
-        "## Records",
-        "",
-    ]
+    lines = _report_header_lines("PARENT PLANNER", report, "total_records", section="Records")
     if not report.records:
         lines.append("- 暂无 planner 记录")
     for record in report.records[:200]:
@@ -273,21 +252,7 @@ def render_action_rescue_packet_lines(packet: dict[str, object]) -> list[str]:
 
 
 def render_action_apply_markdown(report: ActionApplyReport) -> str:
-    mode = "dry-run" if report.dry_run else "apply"
-    lines = [
-        "# SUBAGENT ACTION APPLY",
-        "",
-        f"- generated_at: {report.generated_at}",
-        f"- mode: {mode}",
-        f"- total_records: {report.summary.get('total', 0)}",
-        "",
-        "## Summary",
-        "",
-        *_summary_lines(report.summary),
-        "",
-        "## Records",
-        "",
-    ]
+    lines = _report_header_lines("SUBAGENT ACTION APPLY", report, "total_records", section="Records")
     if not report.records:
         lines.append("- 暂无动作记录")
     for record in report.records[:100]:
@@ -309,21 +274,7 @@ def render_action_apply_markdown(report: ActionApplyReport) -> str:
 
 
 def render_capability_route_markdown(report: CapabilityRouteReport) -> str:
-    mode = "dry-run" if report.dry_run else "apply"
-    lines = [
-        "# SUBAGENT CAPABILITY ROUTE",
-        "",
-        f"- generated_at: {report.generated_at}",
-        f"- mode: {mode}",
-        f"- total_records: {report.summary.get('total', 0)}",
-        "",
-        "## Summary",
-        "",
-        *_summary_lines(report.summary),
-        "",
-        "## Records",
-        "",
-    ]
+    lines = _report_header_lines("SUBAGENT CAPABILITY ROUTE", report, "total_records", section="Records")
     if not report.records:
         lines.append("- 暂无待路由能力请求")
     for record in report.records[:100]:

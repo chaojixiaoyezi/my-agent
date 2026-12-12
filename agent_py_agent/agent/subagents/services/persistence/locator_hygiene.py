@@ -1088,16 +1088,6 @@ def _classify(owner_home, run_dir, *, now, active_run_ids, pinned_run_ids, slim_
     return result
 
 
-# LLM: 公共只读分类默认七/三十日；无副作用，损坏或不安全目录一律返回保护而非推测可删。
-# 函数用途: 给调用方和dry-run查看单个投影当前属于哪类。
-def classify_agent_projection_dir(owner_home: Path, run_dir: Path, *, now: float | None = None,
-                                  active_run_ids: set[str] | None = None, pinned_run_ids: set[str] | None = None) -> dict[str, Any]:
-    info = _classify(Path(owner_home), Path(run_dir), now=time.time() if now is None else float(now),
-                     active_run_ids=active_run_ids, pinned_run_ids=pinned_run_ids,
-                     slim_after_days=7.0, archive_after_days=30.0)
-    return {key: value for key, value in info.items() if key in {"run_id", "classification", "reason", "age_seconds"}}
-
-
 # LLM: 使用原字段保留结果，既有compact能补足轻量state；不改变canonical状态或伪造运行统计。
 # 函数用途: 构造归档与瘦身共用的稳定摘要结构。
 def _compact(payload: dict[str, Any], run_id: str) -> dict[str, Any]:

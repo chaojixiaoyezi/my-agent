@@ -51,15 +51,15 @@ from agent_py_agent.agent.subagents.kernel import SubagentKernelQuery
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
 from agent_py_agent.agent.subagents.models import (
+    DISPATCH_INELIGIBLE_STATUSES,
     FailureType,
     SubAgentParsedOutput,
     SubAgentRunnerResult,
-    task_is_dispatch_ineligible,
+    VerificationEvidence,
 )
 from agent_py_agent.agent.subagents.services.base import CreateRunParams
 from agent_py_agent.agent.subagents.services.lifecycle import (
     RecordCapabilityRequestParams,
-    RecordEvidenceParams,
     SetStatusParams,
 )
 from agent_py_agent.agent.subagents.services.output_alignment import (
@@ -290,7 +290,7 @@ def test_failure_introspection_split_spawns_real_subtasks_when_enabled(tmp_path:
     split_ids = data["split_into"]
     assert split_ids and split_ids == reloaded.attributes["split_into"]
     assert reloaded.status == "TAKEN_OVER"
-    assert task_is_dispatch_ineligible(reloaded) is True
+    assert reloaded.status in DISPATCH_INELIGIBLE_STATUSES
     assert reloaded.child_ids == split_ids
 
     # 子任务：真实落盘、可 load、PLANNING 可派工、goal/plan/谱系正确
@@ -299,7 +299,7 @@ def test_failure_introspection_split_spawns_real_subtasks_when_enabled(tmp_path:
         assert sub.parent_id == reloaded.id
         assert sub.depth == reloaded.depth + 1
         assert sub.status == "PLANNING"
-        assert task_is_dispatch_ineligible(sub) is False
+        assert sub.status not in DISPATCH_INELIGIBLE_STATUSES
         assert f"第{index}部分" in sub.goal
         canonical = Path(sub.agent_run_workspace_dir) / "canonical_state.json"
         assert canonical.exists(), f"子任务 {sub_id} 的 canonical_state.json 未落盘"
@@ -438,10 +438,10 @@ def test_status_transitions_persist_and_cancel_is_terminal(tmp_path: Path) -> No
     assert manager.load(task.id).status == "RUNNING"
 
     # 证据可以独立记录，但不再是 DONE 的机器前置门。
-    manager.lifecycle.record_evidence(
-        task.id,
-        RecordEvidenceParams(kind="test", summary="pytest 通过", command="pytest -q", ok=True),
-    )
+    current = manager.load(task.id)
+    current.evidence.append(VerificationEvidence(kind="test", summary="pytest 通过", command="pytest -q", ok=True))
+    current.verification_status = "VERIFIED"
+    manager.save(current)
     manager.lifecycle.set_status(SetStatusParams(run_id=task.id, status="DONE"))
     done = manager.load(task.id)
     assert done.status == "DONE"
@@ -456,7 +456,7 @@ def test_status_transitions_persist_and_cancel_is_terminal(tmp_path: Path) -> No
     cancelled = manager.load(cancelled_task.id)
     assert cancelled.status == "CANCELLED"
     assert cancelled.failure_type == "cancelled"
-    assert task_is_dispatch_ineligible(cancelled) is True
+    assert cancelled.status in DISPATCH_INELIGIBLE_STATUSES
 
     # 非法状态被协议层拒绝（fail closed）
     with pytest.raises(ValueError):

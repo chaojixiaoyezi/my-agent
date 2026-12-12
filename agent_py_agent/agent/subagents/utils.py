@@ -32,13 +32,6 @@ def _merge_list(left: list[str], right: list[str]) -> list[str]:
     return merged
 
 
-def _apply_paths(task: SubAgentTask, paths: dict[str, object]) -> None:
-    """把路径字典写回任务对象。"""
-
-    for key, value in paths.items():
-        setattr(task, key, value)
-
-
 def _apply_missing_paths(task: SubAgentTask, paths: dict[str, object]) -> None:
     """只补齐缺失路径，避免覆盖已有工单位置。"""
 

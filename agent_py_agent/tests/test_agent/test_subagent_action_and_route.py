@@ -18,10 +18,10 @@ from agent_py_agent.agent.capability import CapabilityRouter
 from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.subagents.models import VerificationEvidence
 from agent_py_agent.agent.subagents.services.lifecycle import (
     RecordCapabilityGrantParams,
     RecordCapabilityRequestParams,
-    RecordEvidenceParams,
 )
 
 
@@ -292,6 +292,11 @@ def test_subagent_action_apply_repairs_work_order():
         assert Path(task.output_json).exists()
         assert (agent.subagents.workspace / "subagent_action_apply_report.json").exists()
         assert (agent.subagents.workspace / "SUBAGENT_ACTION_APPLY.md").exists()
+        markdown = (agent.subagents.workspace / "SUBAGENT_ACTION_APPLY.md").read_text(encoding="utf-8")
+        assert markdown.startswith(
+            f"# SUBAGENT ACTION APPLY\n\n- generated_at: {report.generated_at}\n- mode: apply\n"
+            f"- total_records: {report.summary['total']}\n\n## Summary\n\n"
+        )
 
 
 def _record_scoped_web_fetch(agent, task_id: str, root: Path):
@@ -356,6 +361,11 @@ def test_subagent_capability_route_grants_tool():
         _assert_scoped_http_grant(routed, applied, grant_root)
         assert (agent.subagents.workspace / "subagent_capability_route_report.json").exists()
         assert (agent.subagents.workspace / "SUBAGENT_CAPABILITY_ROUTE.md").exists()
+        markdown = (agent.subagents.workspace / "SUBAGENT_CAPABILITY_ROUTE.md").read_text(encoding="utf-8")
+        assert markdown.startswith(
+            f"# SUBAGENT CAPABILITY ROUTE\n\n- generated_at: {applied.generated_at}\n- mode: apply\n"
+            f"- total_records: {applied.summary['total']}\n\n## Summary\n\n"
+        )
         assert (agent.subagents.workspace / "subagent_capability_route_log.jsonl").exists()
 
 
@@ -603,7 +613,10 @@ def test_subagent_execution_context_uses_only_grants():
                                "description": "发起 HTTP 请求并返回状态码和响应摘要", "risk_level": "low", "source": "builtin", "path": ""}],
             reason="父代理授权低风险接口健康检查。",
         ))
-        agent.subagents.lifecycle.record_evidence(task.id, RecordEvidenceParams(kind="command", summary="接口 smoke test 通过", command="python3 smoke_api.py"))
+        current = agent.subagents.load(task.id)
+        current.evidence.append(VerificationEvidence(kind="command", summary="接口 smoke test 通过", command="python3 smoke_api.py"))
+        current.verification_status = "VERIFIED"
+        agent.subagents.save(current)
 
         context = agent.subagents.runner_context.write_execution_context(task.id, max_cards=1)
         payload = json.loads(Path(context.execution_context_json).read_text(encoding="utf-8"))

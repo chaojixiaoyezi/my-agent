@@ -99,21 +99,6 @@ def test_task_envelope_write_contract_includes_granted_filesystem_roots(tmp_path
     assert payload["write_contract"]["product_write_roots"] == [str(product_root)]
 
 
-def test_protocol_validation_reports_structured_errors(tmp_path: Path) -> None:
-    from agent_py_agent.agent.subagents.protocol import build_task_envelope, validate_task_envelope
-
-    manager = SubAgentManager(tmp_path)
-    task = manager.create_run(goal="", thought="", plan=[], role="worker")
-    task.acceptance_checks = []
-    manager.save(task)
-
-    report = validate_task_envelope(build_task_envelope(manager.load(task.id), all_tasks=manager.list_runs()))
-
-    assert report.ok is False
-    assert [issue.code for issue in report.issues] == ["missing_goal"]
-    assert report.issues[0].kind == "ProtocolError"
-
-
 def test_tool_preflight_reports_missing_tool_and_write_root_without_stripping_basics(tmp_path: Path) -> None:
     from agent_py_agent.agent.subagents.protocol import build_task_envelope
     from agent_py_agent.agent.subagents.protocol_preflight import run_tool_preflight

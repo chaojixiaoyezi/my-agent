@@ -3,7 +3,7 @@ from __future__ import annotations
 """LLM: verifies lifecycle mutations route through SubAgentLifecycleService.
 
 给人看的解释：
-这个测试确保能力请求、授权、证据和状态更新 service 化后仍保持旧 API 行为。
+这个测试确保能力请求、授权和状态更新 service 化后仍保持旧 API 行为。
 """
 
 from agent_py_agent.agent.subagents.manager import SubAgentManager
@@ -11,7 +11,6 @@ from agent_py_agent.agent.subagents.services.lifecycle import (
     RecordCapabilityGapParams,
     RecordCapabilityGrantParams,
     RecordCapabilityRequestParams,
-    RecordEvidenceParams,
 )
 
 
@@ -45,7 +44,6 @@ def test_subagent_lifecycle_service_records_capabilities_and_status(tmp_path) ->
             risk_level="low",
         ),
     )
-    evidence = manager.lifecycle.record_evidence(task.id, RecordEvidenceParams(kind="test", summary="passed"))
     updated = manager.lifecycle.set_status(task.id, "DONE")
 
     loaded = manager.load(task.id)
@@ -55,7 +53,6 @@ def test_subagent_lifecycle_service_records_capabilities_and_status(tmp_path) ->
     assert grant.command_allowlist == ["pytest"]
     assert loaded.capability_requests[0].output_budget["stdout_bytes"] == 4096
     assert loaded.capability_grants[0].path_scope == ["/workspace/project"]
-    assert evidence.ok is True
     assert updated.status == "DONE"
     assert "search_text" in loaded.allowed_tools
     assert "read_file" in loaded.allowed_tools

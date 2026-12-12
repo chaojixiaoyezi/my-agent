@@ -130,23 +130,6 @@ def record_tool_failure_ledger(
     task.attributes[TOOL_FAILURE_LEDGER_ATTR] = ledger
 
 
-# LLM: 对账投影:error_code → 次数;空 error_code 归 UNSPECIFIED。读 attributes
-#   原始 dict(canonical_state.json 回读形态),容错任意脏数据。
-# 函数用途: 把账本聚合成"错误码:次数",给 closeout 的 unresolved_children 做
-#   "模型转述 vs 系统事实"对照展示。
-def tool_failure_code_counts(attrs: object) -> dict[str, int]:
-    attrs = attrs if isinstance(attrs, dict) else {}
-    ledger = attrs.get(TOOL_FAILURE_LEDGER_ATTR)
-    failures = ledger.get("failures") if isinstance(ledger, dict) else None
-    counts: dict[str, int] = {}
-    for item in failures if isinstance(failures, list) else []:
-        if not isinstance(item, dict):
-            continue
-        code = str(item.get("error_code") or "").strip() or "UNSPECIFIED"
-        counts[code] = counts.get(code, 0) + 1
-    return counts
-
-
 # LLM: 只读账本里经合同投影校验过的 halt;版本不符或字段损坏按"没有收口事实"处理,不猜不补。
 #   reason_code 区分授权阶段连续失败与同一调用同一失败两种收口,消费方按它选择说明文字。
 # 函数用途: 取出最近一次 attempt 因连续失败而收口的结构化事实,供完成信封交给父级。
@@ -373,7 +356,6 @@ __all__ = [
     "ledger_tool_failure_halt",
     "record_tool_failure_ledger",
     "recent_tool_failure",
-    "tool_failure_code_counts",
     "tool_failure_halt",
     "tool_failure_progress_summary",
     "tool_failure_streak",

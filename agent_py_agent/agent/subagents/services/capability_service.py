@@ -107,9 +107,8 @@ class SubAgentCapabilityService:
         run_ids: list[str] | None = None,
         limit: int = 0,
     ) -> CapabilityRouteReport:
-        options = _capability_route_options(params, apply=apply, run_ids=run_ids, limit=limit)
-        report = self.route_capability_requests(router, config, params=options)
-        write_capability_route_report_files(self.manager, report, apply=options.apply)
+        report = self.route_capability_requests(router, config, params=params, apply=apply, run_ids=run_ids, limit=limit)
+        write_capability_route_report_files(self.manager, report, apply=not report.dry_run)
         return report
 
     # LLM: owner 路径裁决先于包申请、历史授权和语义候选；包与其它能力的混合申请必须整条

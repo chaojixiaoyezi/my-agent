@@ -11,7 +11,6 @@ import pytest
 from agent_py_agent.agent.common.json_io import read_json_object
 from agent_py_agent.agent.subagents.utils import (
     _apply_missing_paths,
-    _apply_paths,
     _merge_list,
     _new_id,
     _write_if_missing,
@@ -124,25 +123,6 @@ class TestReadJsonObject:
         """读取不存在文件返回空对象。"""
         result = read_json_object(tmp_path / "nonexistent.json", parse_nested_string=True)
         assert result == {}
-
-
-class TestApplyPaths:
-    """_apply_paths 函数测试。"""
-
-    def test_apply_paths_basic(self):
-        """验证基本属性设置。"""
-        task = MagicMock()
-        task.nonexistent_attr = None
-        _apply_paths(task, {"attr1": "value1", "attr2": "value2"})
-        assert task.attr1 == "value1"
-        assert task.attr2 == "value2"
-
-    def test_apply_paths_overwrites(self):
-        """验证覆盖已有值。"""
-        task = MagicMock()
-        task.existing = "old"
-        _apply_paths(task, {"existing": "new"})
-        assert task.existing == "new"
 
 
 class TestApplyMissingPaths:

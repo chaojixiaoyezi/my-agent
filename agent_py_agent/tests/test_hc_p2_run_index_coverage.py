@@ -27,7 +27,7 @@ def test_cold_missing_corrupt_and_legacy_reads_do_not_migrate_or_create(tmp_path
         before = inventory(directory) if directory.exists() else None
         reader = SubagentRunIndex(directory, read_only=True)
         with pytest.raises(SubagentRunIndexUnavailable):
-            reader.owner_capacity_snapshot(["anything"])
+            reader.known_ids(["anything"])
         assert (inventory(directory) if directory.exists() else None) == before
 
     assert_unavailable(tmp_path / "missing")
@@ -59,9 +59,8 @@ def test_committed_capacity_includes_known_terminal_and_pending_only_in_current_
     before_a, before_b = inventory(a_path), inventory(b_path)
 
     reader = SubagentRunIndex(a_path, read_only=True)
-    assert reader.owner_capacity_snapshot(["a-open", "a-closed", "a-pending", "b-private"]) == (
-        2, {"a-open", "a-closed", "a-pending"},
-    )
+    assert reader.active_counts()[0] == 2
+    assert reader.known_ids(["a-open", "a-closed", "a-pending", "b-private"]) == {"a-open", "a-closed", "a-pending"}
     assert {
         key: value for key, value in inventory(a_path).items() if not key.endswith("-shm")
     } == {key: value for key, value in before_a.items() if not key.endswith("-shm")}
@@ -71,10 +70,10 @@ def test_committed_capacity_includes_known_terminal_and_pending_only_in_current_
     with a.connect(write=True) as db:
         db.execute("UPDATE meta SET value=0 WHERE key='complete'")
     with pytest.raises(SubagentRunIndexUnavailable, match="partial"):
-        reader.owner_capacity_snapshot(["a-open"])
+        reader.known_ids(["a-open"])
 
 
-def test_owner_snapshot_uses_one_sql_transaction_during_concurrent_commit(tmp_path, monkeypatch):
+def test_known_ids_uses_one_sql_transaction_during_concurrent_commit(tmp_path, monkeypatch):
     writer = SubagentRunIndex(tmp_path)
     writer.upsert(task("initial"))
     reader = SubagentRunIndex(tmp_path, read_only=True)
@@ -86,10 +85,11 @@ def test_owner_snapshot_uses_one_sql_transaction_during_concurrent_commit(tmp_pa
         reached.set()
         if not committed.wait(8):
             raise AssertionError("writer could not commit while read snapshot was pinned")
+        assert db.execute("SELECT count(*) FROM runs WHERE active=1").fetchone() == (1,)
         return original(db, candidate_ids)
 
     monkeypatch.setattr(SubagentRunIndex, "_known_ids", staticmethod(barrier))
-    thread = Thread(target=lambda: answers.append(reader.owner_capacity_snapshot(["initial", "new"])))
+    thread = Thread(target=lambda: answers.append(reader.known_ids(["initial", "new"])))
     thread.start()
     try:
         assert reached.wait(8)
@@ -98,8 +98,9 @@ def test_owner_snapshot_uses_one_sql_transaction_during_concurrent_commit(tmp_pa
         committed.set()
         thread.join(8)
     assert not thread.is_alive()
-    assert answers == [(1, {"initial"})]
-    assert reader.owner_capacity_snapshot(["initial", "new"]) == (2, {"initial", "new"})
+    assert answers == [{"initial"}]
+    assert reader.active_counts()[0] == 2
+    assert reader.known_ids(["initial", "new"]) == {"initial", "new"}
 
 
 def test_creation_generation_tracks_effective_commits_not_checkout_or_rollback(tmp_path):
@@ -181,11 +182,12 @@ def test_incomplete_wal_is_unavailable_without_recreating_missing_shm(tmp_path):
         before = inventory(tmp_path)
         reader = SubagentRunIndex(tmp_path, read_only=True)
         with pytest.raises(SubagentRunIndexUnavailable):
-            reader.owner_capacity_snapshot(["present"])
+            reader.known_ids(["present"])
         assert inventory(tmp_path) == before
     finally:
         parked.replace(shm)
-    assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
+    assert reader.active_counts()[0] == 1
+    assert reader.known_ids(["present"]) == {"present"}
 
 
 @pytest.mark.parametrize("persist_sidecars", [True, False])
@@ -199,6 +201,7 @@ def test_last_writer_close_keeps_committed_snapshot_available(tmp_path, monkeypa
     invalidate(writer.path)
     before = inventory(tmp_path)
     reader = SubagentRunIndex(tmp_path, read_only=True)
-    assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
+    assert reader.active_counts()[0] == 1
+    assert reader.known_ids(["present"]) == {"present"}
     assert inventory(tmp_path).keys() == before.keys()
     assert inventory(tmp_path)[writer.path.name] == before[writer.path.name]

@@ -25,7 +25,6 @@ from .policies import (
 from .result_contexts import OutputPayloadContext, RunnerResultContext
 from .result_structured import (
     _create_capability_requests_from_parsed,
-    _create_evidence_from_parsed,
     _merge_actual_tools,
     _merge_task_tools,
     _normalize_parsed_fields,
@@ -225,7 +224,6 @@ __all__ = [
     "_build_output_payload",
     "_build_runner_result",
     "_create_capability_requests_from_parsed",
-    "_create_evidence_from_parsed",
     "_dict_list",
     "_merge_actual_tools",
     "_merge_task_tools",

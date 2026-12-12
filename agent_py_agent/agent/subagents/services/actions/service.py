@@ -89,16 +89,10 @@ class SubAgentActionService:
 
         from ...rendering import render_action_apply_markdown
 
-        opts = ActionApplyOptions.from_values(
-            options,
-            apply=apply,
-            action_filter=action_filter,
-            run_id=run_id,
-            take_over_by=take_over_by,
-            locked_files=locked_files,
-            limit=limit,
+        report = self.apply_actions(
+            config, options, apply=apply, action_filter=action_filter, run_id=run_id,
+            take_over_by=take_over_by, locked_files=locked_files, limit=limit,
         )
-        report = self.apply_actions(config, opts)
         (self.manager.workspace / "subagent_action_apply_report.json").write_text(
             json.dumps(asdict(report), ensure_ascii=False, indent=2),
             encoding="utf-8",

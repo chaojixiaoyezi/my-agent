@@ -43,7 +43,12 @@ def _service():
     import importlib.util
     name = "agent_py_agent.agent.subagents.services.persistence.locator_hygiene"
     assert importlib.util.find_spec(name) is not None, "缺少孤儿投影维护服务"
-    return __import__(name, fromlist=["classify_agent_projection_dir"])
+    return __import__(name, fromlist=["_classify"])
+
+
+def _classify_projection(service, home, run, now):
+    return service._classify(home, run, now=now, active_run_ids=None, pinned_run_ids=None,
+                             slim_after_days=7.0, archive_after_days=30.0)
 
 
 # LLM: 缺失工作区、非终态以及七日/三十日边界共同决定结构化分类。
@@ -55,7 +60,7 @@ def _service():
 ])
 def test_classification(tmp_path, status, days, dangling, expected):
     home, run, now, _ = _projection(tmp_path, status=status, days=days, dangling=dangling)
-    assert _service().classify_agent_projection_dir(home, run, now=now)["classification"] == expected
+    assert _classify_projection(_service(), home, run, now)["classification"] == expected
 
 
 @pytest.mark.parametrize("status", ["CHANNEL_ERROR", "TAKEN_OVER"])
@@ -82,7 +87,7 @@ def test_terminal_failures_and_takeovers_maintain_original_result(tmp_path, stat
 def test_status_outside_terminal_protocol_does_not_authorize_archive(tmp_path, status):
     home, run, now, _ = _projection(tmp_path, status=status, days=40)
     service = _service()
-    assert service.classify_agent_projection_dir(home, run, now=now)["reason"] == "nonterminal_or_unknown"
+    assert _classify_projection(service, home, run, now)["reason"] == "nonterminal_or_unknown"
     assert service.maintain_owner_agent_projections(home, now=now)["archived_dirs"] == 0
     assert (run / "events.jsonl").exists()
 
@@ -101,7 +106,7 @@ def test_terminal_status_still_requires_closed_runtime_and_consumed_wake(tmp_pat
         (queue / "wake.json").write_text(json.dumps({"status": "pending", "source": {"run_id": "child"}}))
 
     service = _service()
-    assert service.classify_agent_projection_dir(home, run, now=now)["reason"] == "runtime_or_wake_active"
+    assert _classify_projection(service, home, run, now)["reason"] == "runtime_or_wake_active"
     assert service.maintain_owner_agent_projections(home, now=now)["archived_dirs"] == 0
     assert (run / "events.jsonl").exists()
 
@@ -192,7 +197,7 @@ def test_runtime_active_or_unreadable_is_protected(tmp_path, broken):
         (home / "runtime.db").write_bytes(b"not sqlite")
     else:
         RuntimeRepository(home / "runtime.db").record_run_creation(owner_id="local/main", goal="g", run_id="child")
-    assert _service().classify_agent_projection_dir(home, run, now=now)["classification"] == "active_or_protected"
+    assert _classify_projection(_service(), home, run, now)["classification"] == "active_or_protected"
     assert _service().maintain_owner_agent_projections(home, now=now)["removed_dirs"] == 0
     assert run.exists()
 
@@ -279,7 +284,7 @@ def test_unread_parent_wake_file_protects_projection(tmp_path):
     queue = home / "conversations/wake_queue/normal"
     queue.mkdir(parents=True)
     (queue / "wake.json").write_text(json.dumps({"status": "pending", "source": {"run_id": "child"}}))
-    assert _service().classify_agent_projection_dir(home, run, now=now)["classification"] == "active_or_protected"
+    assert _classify_projection(_service(), home, run, now)["classification"] == "active_or_protected"
     _service().maintain_owner_agent_projections(home, now=now)
     assert run.exists()
 

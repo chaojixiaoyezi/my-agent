@@ -707,10 +707,12 @@ def test_a03_classify_skips_runtime_and_wake_for_ineligible_and_caches_wake_once
         lambda oh: collect_calls.append(oh) or orig_collect(oh),
     )
 
-    assert hygiene.classify_agent_projection_dir(home.owner_home_dir, running_young, now=now)["classification"] == "active_or_protected"
-    assert hygiene.classify_agent_projection_dir(home.owner_home_dir, running_old_ws, now=now)["classification"] == "active_or_protected"
-    assert hygiene.classify_agent_projection_dir(home.owner_home_dir, done_young, now=now)["classification"] == "active_or_protected"
-    assert hygiene.classify_agent_projection_dir(home.owner_home_dir, done_stub, now=now)["classification"] == "terminal_compact_stub_only"
+    from agent_py_agent.tests.test_subagent_locator_hygiene import _classify_projection
+
+    assert _classify_projection(hygiene, home.owner_home_dir, running_young, now)["classification"] == "active_or_protected"
+    assert _classify_projection(hygiene, home.owner_home_dir, running_old_ws, now)["classification"] == "active_or_protected"
+    assert _classify_projection(hygiene, home.owner_home_dir, done_young, now)["classification"] == "active_or_protected"
+    assert _classify_projection(hygiene, home.owner_home_dir, done_stub, now)["classification"] == "terminal_compact_stub_only"
 
     dry = hygiene.maintain_owner_agent_projections(home.owner_home_dir, now=now, dry_run=True, after="")
     assert dry["scanned_dirs"] == 4

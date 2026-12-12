@@ -169,7 +169,6 @@ SUBAGENT_DEAD_STATUSES = frozenset({
     TaskStatus.CHANNEL_ERROR.value,
     TaskStatus.TIMEOUT.value,
 })
-SUBAGENT_RESOLVED_TERMINAL_STATUSES = SUBAGENT_HANDLED_TERMINAL_STATUSES
 
 
 def normalize_task_status(value: object) -> str:
@@ -299,20 +298,10 @@ def task_has_ended_status(task: object) -> bool:
     return task_status_in(getattr(task, "status", ""), SUBAGENT_ENDED_STATUSES)
 
 
-def task_is_dispatch_ineligible(task: object) -> bool:
-    return task_status_in(getattr(task, "status", ""), DISPATCH_INELIGIBLE_STATUSES)
-
-
 def task_is_handled_after_parent_timeout(task: object) -> bool:
     if task_is_completed(task):
         return True
     return task_status_in(getattr(task, "status", ""), SUBAGENT_HANDLED_TERMINAL_STATUSES)
-
-
-def task_needs_continuation(task: object, *, closed_statuses: frozenset[str] | set[str]) -> bool:
-    if task_status_in(getattr(task, "status", ""), closed_statuses):
-        return False
-    return not task_is_completed(task)
 
 
 @dataclass
@@ -446,7 +435,6 @@ __all__ = [
     "SUBAGENT_FAILURE_STATUSES",
     "SUBAGENT_HANDLED_TERMINAL_STATUSES",
     "SUBAGENT_RECOVERY_CLOSED_STATUSES",
-    "SUBAGENT_RESOLVED_TERMINAL_STATUSES",
     "SUBAGENT_REUSABLE_STATUSES",
     "SUBAGENT_TASK_STATUSES",
     "SUBAGENT_TERMINAL_STATUSES",
@@ -461,10 +449,8 @@ __all__ = [
     "task_has_ended_status",
     "task_has_failure_status",
     "task_has_status",
-    "task_is_dispatch_ineligible",
     "task_is_completed",
     "task_is_handled_after_parent_timeout",
-    "task_needs_continuation",
     "task_replacement_successor",
     "task_status_in",
     "task_takeover_disposition",
