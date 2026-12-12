@@ -513,6 +513,7 @@ class SchedulerJobCreateRequest:
     notice_policy: object = field(default=None, kw_only=True)
     pre_script: object = field(default=None, kw_only=True)
     pre_script_inputs: object = field(default=None, kw_only=True)
+    credential_targets: list[str] | None = field(default=None, kw_only=True)
     # 调度工具 create 才携带：描述、声明引用、新建依据与 R1 守卫（monitor_state.MonitorAssetChange）；其它入口保持 None。
     asset_change: object = field(default=None, kw_only=True)
 
@@ -555,6 +556,30 @@ class _SchedulerJobOperations:
             self.conversation_store, self.owner["id"], scheduler_job_thread_ids(job),
         )
 
+    @contextmanager
+    def _credential_projection(self, job, admission):
+        """先更新 12-11 的有界副本，主账原子替换才发布定义。调用方持原调度写锁。"""
+        from ..user_space.task_credential_verification import bind_job_credential_targets
+        from .recovery import _repository_owner_home
+
+        stamp = self._claim_store_generation()
+        try:
+            restore = bind_job_credential_targets(_repository_owner_home(self), job['job_id'],
+                                                  job['credential_targets'], admission=admission)
+        except (OSError, ValueError) as exc:
+            raise SchedulerStateError(
+                f"监控凭据目标写入失败（{type(exc).__name__}），未提交监控定义。",
+                error_code="CREDENTIAL_STORAGE_UNAVAILABLE",
+                details={"effect_outcome": "not_started", "next_action": "存储恢复后，重新提交同一组脚本和凭据目标。"},
+            ) from exc
+        try:
+            yield
+        except BaseException:
+            # 写主账可能在原子替换后才报错，此时不能将副本退回旧代。
+            if self._claim_store_generation() == stamp:
+                restore()
+            raise
+
     # LLM: 别名由原 due_index 分配，复合规则和旧单任务仍写同一个 store。
     # 函数用途: 在原owner仓库登记计划；新多通道目标写前复核原认证账，不允许直调仓库绕过工具权限。
     def create_job(
@@ -584,13 +609,14 @@ class _SchedulerJobOperations:
                 ):
                     self._sync_due_index_unlocked(store)
                     return deepcopy(job), True
-            if request.asset_change is not None:
-                from .monitor_state import admit_new_monitor
-                normalized = admit_new_monitor(self, store, normalized, request.asset_change, admission, now=current)
-            from .monitor_state import next_alias
-            normalized["alias"] = self.due_index.allocate_job_alias() if self.due_index is not None else next_alias(store)
-            store["jobs"][str(normalized["job_id"])] = normalized
-            self._write_store_unlocked(store, admission, source_changed_job_ids=(normalized['job_id'],))
+            with self._credential_projection(normalized, admission) if normalized.get("credential_targets") else nullcontext():
+                if request.asset_change is not None:
+                    from .monitor_state import admit_new_monitor
+                    normalized = admit_new_monitor(self, store, normalized, request.asset_change, admission, now=current)
+                from .monitor_state import next_alias
+                normalized["alias"] = self.due_index.allocate_job_alias() if self.due_index is not None else next_alias(store)
+                store["jobs"][str(normalized["job_id"])] = normalized
+                self._write_store_unlocked(store, admission, source_changed_job_ids=(normalized['job_id'],))
         return deepcopy(normalized), False
 
     # LLM: 复用同代只读快照，schema/owner校验和原排序保留；公开结果仍为独立可变记录。
@@ -641,6 +667,10 @@ class _SchedulerJobOperations:
             if getattr(asset_change, 'restore_single', False) and job.get('rules'):
                 from .monitor_state import single_job_before_restore
                 base = single_job_before_restore(job)
+            has_binding = "credential_targets" in patch
+            if has_binding:
+                patch = dict(patch)
+                base = {**base, "credential_targets": normalize_credential_targets(patch.pop("credential_targets"))}
             updated = sync_definition_generations(_updated_job(base, patch, now=current), job)
             from .delivery_policy import validate_repository_delivery
             validate_repository_delivery(self, updated.get("delivery"))
@@ -649,18 +679,21 @@ class _SchedulerJobOperations:
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
             validate_event_job(updated)
             updated = cancel_retired_event_runs(store, updated, now=current)
-            after_commit = []
-            if asset_change is not None:
-                from .monitor_state import apply_monitor_asset_change
-                updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current,
-                                                     after_commit=after_commit)
-            store["jobs"][job_id] = updated
-            if (updated.get('attention') or {}).get('change_revision') != (job.get('attention') or {}).get('change_revision'):
-                update_attention_due(store, updated, current)
-            from .monitor_state import disabled_rule_ids
-            disabled=disabled_rule_ids(job,updated)
-            cancelled=self._cancel_waiting_runs_unlocked(store,job_id,current,'rule_disabled',rule_ids=disabled) if disabled else []
-            self._write_store_unlocked(store, admission,history_records=cancelled, source_changed_job_ids=(job_id,))
+            with self._credential_projection(updated, admission) if has_binding else nullcontext():
+                after_commit = []
+                if asset_change is not None:
+                    from .monitor_state import apply_monitor_asset_change
+                    updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current,
+                                                         after_commit=after_commit)
+                store["jobs"][job_id] = updated
+                if (updated.get('attention') or {}).get('change_revision') != (job.get('attention') or {}).get('change_revision'):
+                    update_attention_due(store, updated, current)
+                from .monitor_state import disabled_rule_ids
+                disabled = disabled_rule_ids(job, updated)
+                cancelled = self._cancel_waiting_runs_unlocked(
+                    store, job_id, current, 'rule_disabled', rule_ids=disabled,
+                ) if disabled else []
+                self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
             for finish in after_commit:
                 finish()
         return deepcopy(updated)
@@ -1035,27 +1068,6 @@ class _SchedulerJobOperations:
         return deepcopy(deleted)
 
 
-@dataclass
-class _ReservationTargets:
-    """同一批预约只在首个先跑脚本处读一次有界的 owner 绑定账，不缓存卡片或引用。"""
-
-    repository: SchedulerRepository
-    by_job: dict[str, list[str]] | None = None
-
-    def for_job(self, job):
-        from ..user_space.task_credential_verification import all_job_credential_targets
-        from .recovery import _repository_owner_home
-
-        if job["owner"] != self.repository.owner:
-            return []
-        if self.by_job is None:
-            self.by_job = all_job_credential_targets(_repository_owner_home(self.repository))
-        return list(self.by_job.get(job["job_id"], ()))
-
-
-_RESERVATION_TARGETS = ContextVar("scheduler_reservation_targets", default=None)
-
-
 # LLM: run 的预留、领取与终态只写原 owner 仓库；错过周期和退避不创建第二个执行者，恢复仍服从原 claim CAS。
 # 类用途: 管理定时运行的单次身份、实际开工和结果历史，修改时联测过期与交付重试。
 # LLM: 可选内容投影只排除不存在的候选，规则与取消仍在原写事务重核，不缓存时间结论。
@@ -1237,9 +1249,7 @@ class _SchedulerReservationOperations:
                 page.resume_phase = True
                 return []
             source, store, active_runs = sweep.inputs
-            # 分页预约在写事务外生成草稿，重基及续拍沿用草稿里的目标。
-            with _RESERVATION_TARGETS.set(_ReservationTargets(self)):
-                reserved, skipped = plan_reservations(store, page.prepared_keys(candidates), active_runs)
+            reserved, skipped = plan_reservations(store, page.prepared_keys(candidates), active_runs)
             sweep.inputs = None
             if not reserved and not skipped:
                 page.complete_keys()
@@ -2650,8 +2660,7 @@ class _SchedulerStoreSupport:
                     store = current.editable_rows()
                 else:
                     store = self._with_claim_clock(deepcopy(current.store))
-            with _RESERVATION_TARGETS.set(_ReservationTargets(self)):
-                yield store, admission
+            yield store, admission
 
     def _with_claim_clock(self, store: Mapping[str, Any], *, readonly: bool = False) -> Mapping[str, Any]:
         # 缓存只保存原始 JSON，跨进程续租不会被旧缓存盖掉。
@@ -4924,6 +4933,10 @@ def _new_job_payload(
     delivery = normalize_delivery(request.delivery)
     notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
     pre = normalize_pre_script(request.pre_script, request.pre_script_inputs)
+    if request.credential_targets is not None:
+        pre["credential_targets"] = normalize_credential_targets(request.credential_targets)
+    elif pre:
+        pre["credential_targets"] = []
     thread = request.thread_id
     if not thread:
         raise ScheduleValidationError("thread_id is required")
@@ -5046,6 +5059,28 @@ _PRE_SCRIPT_ID = re.compile(r"[^\s/\\]{1,128}")
 _PRE_SCRIPT_INPUTS_MAX_BYTES = 8192
 
 
+# LLM: 只做形态校验与规范化（origin或系统别名），不读凭据、不改调度账；非法项明确拒绝不猜。
+# 函数用途: 规范化监控声明的凭据目标列表。
+def normalize_credential_targets(raw) -> list[str]:
+    from ..user_space.task_credential_groups import parse_credential_target
+    from ..user_space.task_credential_storage import CredentialInputError
+    from ..user_space.task_credential_verification import SPACE_CREDENTIAL_JOB_TARGETS_COUNT
+    from .monitor_state import MonitorAssetInputError
+
+    if not isinstance(raw, list) or len(raw) > SPACE_CREDENTIAL_JOB_TARGETS_COUNT:
+        raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS",
+                                     f"credential_targets 必须是最多 {SPACE_CREDENTIAL_JOB_TARGETS_COUNT} 项的字符串数组")
+    normalized: list[str] = []
+    for item in raw:
+        try:
+            _kind, value = parse_credential_target(item)
+        except CredentialInputError as exc:
+            raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS", str(exc)) from exc
+        if value not in normalized:
+            normalized.append(value)
+    return normalized
+
+
 # 函数用途: 规范监控保存的先跑脚本名与输入；空名表示不先跑脚本。
 def normalize_pre_script(script_id: object, inputs: object = None) -> dict[str, object]:
     name = str(script_id or "").strip()
@@ -5145,10 +5180,12 @@ def _reserved_run(
         "error_code": "",
         "error_message": "",
     }
+    # 空列表和缺少绑定证明的旧定义都不能按 job_id 借用其它代次的目标。
+    if job.get("pre_script") or "credential_targets" in job:
+        targets = job.get("credential_targets")
+        payload["credential_targets"] = targets.copy() if isinstance(targets, list) else []
     if job.get("pre_script"):
-        targets = _RESERVATION_TARGETS.get()
-        payload.update(pre_script=str(job["pre_script"]), pre_script_inputs=deepcopy(job.get("pre_script_inputs") or {}),
-                       credential_targets=targets.for_job(job) if targets is not None else [])
+        payload.update(pre_script=str(job["pre_script"]), pre_script_inputs=deepcopy(job.get("pre_script_inputs") or {}))
     if (job.get('schedule') or {}).get('kind') == 'event_source':
         state = job['event_source_state'][str(job.get('rule_id') or '')]
         payload.update(event_source={'generation': state['generation'], 'source': deepcopy(job['schedule']['source'])}, event_batch=[])

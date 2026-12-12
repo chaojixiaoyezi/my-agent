@@ -196,6 +196,7 @@ def test_host_error_after_the_script_still_reaches_the_model(tmp_path, kind, mon
 def test_pre_script_only_uses_targets_at_reservation(tmp_path, kind, bound):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor, CredentialBindingRef
     from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.user_space.task_credential_material import HostCredentialUse
     from agent_py_agent.agent.user_space.task_credential_verification import (
         bind_job_credential_targets,
     )
@@ -212,12 +213,83 @@ def test_pre_script_only_uses_targets_at_reservation(tmp_path, kind, bound):
         'import json, os\nprint("targets=" + ",".join(json.loads(os.getenv("MY_AGENT_CREDENTIAL_FILES", "{}"))))\n')
     job_id = _create_monitor(space, 'snapshot', targets)
     repo = space.agent.scheduler_repository
+    if not bound:
+        # 即使旧账声称有目标也不能为新一轮授权。
+        with space.agent.owner_quota.admission() as admission:
+            bind_job_credential_targets(space.agent.home_paths.owner_home_dir, job_id, [P.LOG_ALIAS], admission=admission)
     reserved = repo.reserve_manual_run(job_id)
     if bound:
-        bind_job_credential_targets(space.agent, job_id, [P.PORTAL_ORIGIN])
+        result = ScheduleTool(space.agent).execute({
+            'action': 'update', 'job_id': job_id, 'credential_targets': [P.PORTAL_ORIGIN]})
+        assert result.ok, result.error_code
+        assert repo.get_job(job_id)['definition_generation'] == reserved['definition_generation'] + 1
     done = _round(space, job_id, reserved=reserved)
     row = repo.get_active_run(done.run_id)
     observation = row['pre_script_observation']
     assert observation['status'] == 'output', observation
     assert observation['stdout'].strip() == 'targets=' + ','.join(targets)
     assert row['credential_targets'] == targets
+    use = HostCredentialUse(space.agent, space.agent._current_run_params, turn_redaction=None, redaction=None)
+    assert use.job_credential_targets() == targets
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('case', ('timed', 'manual', 'write_failure'))
+def test_monitor_edit_publishes_script_and_targets_together(tmp_path, monkeypatch, kind, case):
+    from agent_py_agent.agent.user_space import task_credential_verification as ledger
+
+    space = P._space(tmp_path, kind)
+    agent = space.agent
+    repo = agent.scheduler_repository
+    home = agent.home_paths.owner_home_dir
+    for suffix, portal in (('a', P.PORTAL), ('b', P.LOG_PORTAL)):
+        target = f'site-{suffix}'
+        P._submit(space, portal, secret=P._secret(kind, suffix), alias=target)
+        _save_script(space, f'sync_{suffix}', (
+            'import json, os\n'
+            'targets = list(json.loads(os.getenv("MY_AGENT_CREDENTIAL_FILES", "{}")))\n'
+            f'print("matched" if targets == [{target!r}] else "mismatch")\n'))
+    job_id = _create_monitor(space, 'sync_a', targets=['site-a'])
+    before = repo.get_job(job_id)
+    reserved = []
+    update = repo.update_job
+
+    def reserve_before_tool_returns(*args, **kwargs):
+        # 仓库刚释放原写锁，工具尚未返回。旧实现此时才开始写新目标。
+        job = update(*args, **kwargs)
+        if case == 'timed':
+            reserved.extend(repo.reserve_due_runs(now=job['next_run_at']))
+        elif case == 'manual':
+            reserved.append(repo.reserve_manual_run(job_id))
+        return job
+
+    def fail_binding(path, *_args, **_kwargs):
+        assert path == ledger._jobs_path(home)
+        raise OSError('binding write denied')
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(repo, 'update_job', reserve_before_tool_returns)
+        if case == 'write_failure':
+            hooks.setattr(ledger, 'write_private_json_file_atomic_unlocked', fail_binding)
+        result = ScheduleTool(agent).execute({
+            'action': 'update', 'job_id': job_id, 'description': '每十分钟用乙系统脚本和凭据巡检。',
+            'pre_script': 'sync_b', 'credential_targets': ['site-b'], '__tool_call_id': uuid.uuid4().hex})
+
+    current = repo.get_job(job_id)
+    if case == 'write_failure':
+        assert not result.ok
+        assert current == before
+        assert result.error_code == 'CREDENTIAL_STORAGE_UNAVAILABLE'
+        assert result.effect_outcome == 'not_started' and result.next_action
+        reserved.append(repo.reserve_manual_run(job_id))
+        expected = ('sync_a', ['site-a'], before['definition_generation'])
+    else:
+        assert result.ok, result.error_code
+        expected = ('sync_b', ['site-b'], before['definition_generation'] + 1)
+    run, = reserved
+    assert (run['pre_script'], run['credential_targets'], run['definition_generation']) == expected
+    assert (current['pre_script'], current['credential_targets'], current['definition_generation']) == expected
+    assert ledger.job_credential_targets(home, job_id) == expected[1]
+    done = _round(space, job_id, reserved=run)
+    observation = repo.get_active_run(done.run_id)['pre_script_observation']
+    assert observation['status'] == 'output' and observation['stdout'].strip() == 'matched'

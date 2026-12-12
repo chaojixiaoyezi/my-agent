@@ -483,12 +483,13 @@ class HostCredentialUse:
     # LLM: 只读当前空间池与监控声明，不授权、不解密；供隐式解析判断候选目标是否存在。
     # 函数用途: 读取当前计划运行所属监控声明的凭据目标列表（非计划运行返回空）。
     def job_credential_targets(self) -> list[str]:
-        from .task_credential_verification import current_consumer, job_credential_targets
+        from .task_credential_verification import current_consumer_run
 
         with self._bound_run_params():
             try:
-                _task, job_id = current_consumer(self._agent)
-                return job_credential_targets(self._agent.home_paths.owner_home_dir, job_id) if job_id else []
+                _task, run = current_consumer_run(self._agent)
+                targets = run.get('credential_targets')
+                return targets.copy() if isinstance(targets, list) else []
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 return []
 

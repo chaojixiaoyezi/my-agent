@@ -34,7 +34,7 @@ _ACTION_FIELDS = frozenset({'prompt', 'schedule', 'execution', 'execution_target
 # 规则级失败串是运行计数而非规则定义；落盘收在监控顶层此键下，旧版本规则字段白名单不认识规则内的该字段。
 _RULE_FAILURE_STREAKS_KEY = 'rule_failure_streaks'
 _DEFINITION_FIELDS = ('schedule', 'prompt', 'use_llm', 'tool', 'execution', 'execution_target',
-    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'policy', 'delivery', 'enabled',
+    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'credential_targets', 'policy', 'delivery', 'enabled',
     'depends_on', 'condition', 'skill_refs', 'misfire_grace_seconds', 'notification_binding')
 
 
@@ -849,6 +849,9 @@ def stage_monitor_snapshot(repository, job, admission, rows, current, revision, 
     snapshot = {'revision': revision, 'logic': monitor_logic_projection(job), 'description': current,
                 'rule_display': {r['id']: {k: r.get(k) for k in ('name', 'delivery')} for r in job.get('rules') or []},
                 'single_execution': job.get('execution'), 'single_policy': job.get('policy')}
+    # 单改目标仍沿用原有描述规则，回退逻辑时必须把当时的脚本和目标一起恢复。
+    if 'credential_targets' in job:
+        snapshot['credential_targets'] = job['credential_targets']
     staged = [*rows, snapshot]
     _write_monitor_snapshots(repository, job, admission, staged)
     if len(staged) > MONITOR_UNDO_HISTORY_COUNT:

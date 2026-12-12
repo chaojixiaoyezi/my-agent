@@ -69,6 +69,7 @@ from .repository import (
     SchedulerNotFoundError,
     SchedulerRepositoryError,
     SchedulerStateError,
+    normalize_credential_targets,
 )
 from .rules import RULES_DEPRECATED_MESSAGE
 from .schedule import ScheduleValidationError, build_schedule, iso_from_timestamp, parse_instant
@@ -356,6 +357,7 @@ class ScheduleTool(BaseTool):
             outcome = _error(
                 str(exc), exc.error_code,
                 effect_outcome=str(exc.details.get("effect_outcome") or ("not_started" if metadata_only else "unknown")),
+                next_action=exc.details.get("next_action", ""),
                 metadata_only=metadata_only,
                 exception_type=type(exc).__name__,
             )
@@ -520,25 +522,17 @@ class ScheduleTool(BaseTool):
                 refusal = _self_repair_refusal(self.agent)
                 if refusal is not None:
                     return refusal
-        targets = params.get("credential_targets") if action in {"create", "update"} else None
-        if targets is not None:
-            targets = _credential_targets(targets)
-            if isinstance(targets, ToolHandlerOutcome):
-                return targets
-            params = {key: value for key, value in params.items() if key != "credential_targets"}
-            if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS) and not asset_input["present"]:
-                job = repository.get_job(job_id)
-                outcome = _success(action, {"job": _job_projection(job, include_prompt=True),
-                                            "settings_summary": _settings_summary(self.agent, job)})
-                return _with_credential_targets(self.agent, outcome, job_id, targets)
+        if action == "create" and "credential_targets" in params:
+            # 在可能创建后台线程前拒绝非法目标。仓库对所有写入口统一规范化。
+            normalize_credential_targets(params["credential_targets"])
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
                 outcome = self._create(repository, params, prepared, asset_input)
             else:
                 outcome = self._mutate_existing(repository, action, params, prepared, asset_input)
-        if targets is not None and outcome.ok:
-            outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
+        if outcome.ok and action in {"create", "update"} and "credential_targets" in params:
+            outcome = _with_credential_targets(self.agent, outcome, params["credential_targets"])
         return _with_creator_display(self.agent, outcome)
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
@@ -583,6 +577,8 @@ class ScheduleTool(BaseTool):
                     expected_version=expected_version,
                     asset_change=change,
                 )
+            if "credential_targets" in patch:
+                params["credential_targets"] = job["credential_targets"]
             if change is not None:
                 return _monitor_write_success(self.agent, repository, action, job, change.description,
                                               warn=asset_input["present"])
@@ -663,10 +659,14 @@ class ScheduleTool(BaseTool):
                 delivery=delivery,
                 creator=creator,
                 asset_change=MonitorAssetChange(description=description, allow_self_repair=asset_input["allow_self_repair"]),
+                credential_targets=params.get("credential_targets"),
                 **pre_fields,
             )
         )
         outcome = _monitor_write_success(self.agent, repository, "create", job, description, warn=not deduped)
+        if "credential_targets" in params:
+            # 包括请求号重放，预检只读实际提交的目标，仍在退出群权限锁后执行。
+            params["credential_targets"] = job.get("credential_targets", [])
         payload = json.loads(outcome.output)
         payload["deduplicated"] = deduped
         return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
@@ -675,7 +675,8 @@ class ScheduleTool(BaseTool):
     # 函数用途: 组装监控更新 patch，并在原 CAS 前校验目标、执行策略与前置脚本存在性。
     def _update_patch(self, repository, job_id: str, params: dict[str, object], prepared) -> dict[str, object] | ToolHandlerOutcome:
         patch: dict[str, object] = {}
-        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "delivery"):
+        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "delivery",
+                    "credential_targets"):
             if key in params:
                 patch[key] = params[key]
         if "pre_script" in params or "pre_script_inputs" in params:
@@ -912,6 +913,9 @@ def prepare_monitor_revert(agent, repository, job):
     saved = snapshot['logic']
     restore_single = saved['rules'] is None and bool(job.get('rules'))
     patch = {}
+    if 'credential_targets' in snapshot or 'credential_targets' in job:
+        # 旧前像没有可证明的授权，不能把当前目标带给恢复出的脚本。
+        patch['credential_targets'] = snapshot.get('credential_targets', [])
     if saved['rules'] is None:
         definition = {key: saved.get(key) for key in ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck')}
         if 'pre_script' in saved or job.get('pre_script'):
@@ -1381,41 +1385,11 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
     return payload
 
 
-_UPDATE_FIELD_KEYS = frozenset({
-    "name", "prompt", "pre_script", "pre_script_inputs", "misfire_grace_seconds", "policy", "notice_policy",
-    "execution", "delivery", "skill_ids", "schedule_kind", "at", "after_seconds", "every_seconds",
-    "anchor_at", "cron", "timezone", "event_source", "delivery_policy", "notify_mode",
-})
-
-
-# LLM: 只做形态校验与规范化（origin或系统别名），不读凭据、不改调度账；非法项明确拒绝不猜。
-# 函数用途: 规范化监控声明的凭据目标列表。
-def _credential_targets(raw):
-    from ..user_space.task_credential_groups import parse_credential_target
-    from ..user_space.task_credential_storage import CredentialInputError
-    from ..user_space.task_credential_verification import SPACE_CREDENTIAL_JOB_TARGETS_COUNT
-
-    if not isinstance(raw, list) or len(raw) > SPACE_CREDENTIAL_JOB_TARGETS_COUNT:
-        return _error(f"credential_targets 必须是最多 {SPACE_CREDENTIAL_JOB_TARGETS_COUNT} 项的字符串数组", "TOOL_INVALID_ARGUMENTS")
-    normalized: list[str] = []
-    for item in raw:
-        try:
-            _kind, value = parse_credential_target(item)
-        except CredentialInputError as exc:
-            return _error(str(exc), "TOOL_INVALID_ARGUMENTS")
-        if value not in normalized:
-            normalized.append(value)
-    return normalized
-
-
-# LLM: 绑定只存目标文本（不存引用），运行时每次按当前空间池解析；预检只报告可用性与发卡指引，不阻断创建、不解密。
-# 函数用途: 保存监控凭据目标并把逐项预检结果并入调度回执。
-def _with_credential_targets(agent, outcome, job_id, targets):
+def _with_credential_targets(agent, outcome, targets):
+    """只预检实际提交的目标，请求号重放也不改绑。"""
     from ..user_space.task_credential_groups import select_space_credential, space_credential_error
     from ..user_space.task_credential_storage import CredentialInputError
-    from ..user_space.task_credential_verification import bind_job_credential_targets
 
-    bind_job_credential_targets(agent, job_id, targets)
     report = []
     for target in targets:
         try:
