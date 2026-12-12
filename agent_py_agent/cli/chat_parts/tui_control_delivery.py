@@ -27,7 +27,12 @@ from ...agent.gateway_parts.io import (
     read_json_file_report,
     write_json_file_atomic,
 )
-from .control_runtime import CONTROL_SETTLED_STATES, control_result_needs_poll, control_retry_delay
+from .control_runtime import (
+    CONTROL_RETRY_WINDOW_SECONDS,
+    CONTROL_SETTLED_STATES,
+    control_result_needs_poll,
+    control_retry_delay,
+)
 
 _CONTROL_OUTBOX_SCHEMA = "tui_control_operation_outbox.v1"
 _THREAD_BOUND_OUTBOX_SCHEMA = "tui_thread_bound_control_outbox.v2"
@@ -63,8 +68,11 @@ class TuiControlOperationEntry:
     stop_expires_at: float | None = None
     stop_outcome_unknown: bool = False
     retry_notice_sent: bool = False
+    setting_expires_at: float | None = None
 
     def __post_init__(self):
+        if self.setting_expires_at is None and self.command_kind in {"model", "effort"} and is_session_setting(self):
+            object.__setattr__(self, "setting_expires_at", time.time() + CONTROL_RETRY_WINDOW_SECONDS)
         if self.command_kind == "stop" and not self.operation_id and self.stop_expires_at is None:
             from ...agent.gateway_parts.stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
 
@@ -89,6 +97,7 @@ class TuiControlOperationEntry:
             "attempts": self.attempts,
             **({"retry_notice_sent": True} if self.retry_notice_sent else {}),
             "next_attempt_at": self.next_attempt_at,
+            **({"setting_expires_at": self.setting_expires_at} if self.setting_expires_at is not None else {}),
             "sequence": self.sequence,
             "model_payload": self.model_payload,
             **({"stop_expires_at": self.stop_expires_at} if self.stop_expires_at is not None else {}),
@@ -115,7 +124,13 @@ class TuiControlOperationEntry:
                 expires = 0.0
             if not operation:
                 next_attempt_at = min(next_attempt_at, expires)
+        setting_deadline = payload.get("setting_expires_at") if kind in {"model", "effort"} else None
+        if setting_deadline is not None:
+            if type(setting_deadline) not in (int, float) or not math.isfinite(setting_deadline):
+                raise ValueError("TUI setting retry deadline is invalid")
+            next_attempt_at = min(next_attempt_at, setting_deadline)
         entry = cls(
+            setting_expires_at=setting_deadline,
             stop_expires_at=expires,
             retry_notice_sent=payload.get("retry_notice_sent") is True,
             stop_outcome_unknown=payload.get("stop_outcome_unknown") is True or expires == 0.0,
@@ -417,6 +432,18 @@ class TuiControlOperationReconciler:
                 if not entry.operation_id:
                     # 另一个进程可能在替换后、同步目录前退出。确认同一行仍可恢复再发首次 POST。
                     reaffirm_durable_commit(self.path, "state")
+        if entry.setting_expires_at is not None and time.time() >= entry.setting_expires_at:
+            result = ConversationControlResult(
+                entry.command_kind, False, "两分钟内未能确认设置是否生效，已停止重试。请先核对当前设置，再决定是否重新设置。",
+                operation_id=entry.operation_id, delivery_status="unknown", control_state="terminal_unknown",
+            )
+
+            def expired():
+                self._setting_enqueuer.results.complete(entry, result)
+                self.on_terminal_unknown(entry, result)
+
+            self._finish(entry, expired, require_current=True)
+            return
         if entry.command_kind == "stop" and not entry.operation_id and time.time() >= entry.stop_expires_at:
             self._expire_stop(entry)
             return
@@ -463,6 +490,8 @@ class TuiControlOperationReconciler:
         delay = control_retry_delay(attempts, self.initial_delay, self.maximum_delay)
         now = time.time()
         next_attempt_at = now + delay
+        if entry.setting_expires_at is not None:
+            next_attempt_at = min(next_attempt_at, entry.setting_expires_at)
         if entry.command_kind == "stop" and not operation_id:
             # 丢失应答可能发生在服务端提交之后，后一次明确未执行不能抹去前一次的不确定性。
             if (result.details or {}).get("effect_outcome") != "not_started":

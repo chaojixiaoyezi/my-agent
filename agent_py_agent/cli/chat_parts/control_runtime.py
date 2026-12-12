@@ -93,6 +93,7 @@ class ChatControlExecution:
     state: ChatControlState
     tui_streaming: bool = False
     stop_expires_at: float | None = field(default=None, kw_only=True)
+    setting_expires_at: float | None = field(default=None, kw_only=True)
     on_control_retry: Callable[[str], object] | None = field(default=None, kw_only=True)
     on_status_sync: Callable[[bool], object] | None = field(default=None, kw_only=True)
 
@@ -230,8 +231,9 @@ def _execute_gateway_control(
 
     def send(path, data, remaining):
         nonlocal last_error, stop_outcome_unknown
-        if execution.stop_expires_at is not None:
-            remaining = min(remaining, execution.stop_expires_at - time.time())
+        expires_at = execution.stop_expires_at if command.kind == "stop" else execution.setting_expires_at
+        if expires_at is not None:
+            remaining = min(remaining, expires_at - time.time())
             if remaining < 0.1:
                 return 0, {}
         try:

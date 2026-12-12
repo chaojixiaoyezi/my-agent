@@ -1226,3 +1226,32 @@ def test_retried_text_setting_and_new_keep_session_order(tmp_path, kind, command
     for _ in range(2):
         worker._reconcile_one(_lane_entries(worker._read_entries(), True)[0])
     assert saves == ["original", "successor"] and not worker._read_entries()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_setting_retry_window_survives_restart_and_releases_new(tmp_path, monkeypatch, bound):
+    from agent_py_agent.cli.chat_parts.control_runtime import CONTROL_RETRY_WINDOW_SECONDS
+
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    calls, events = [], []
+
+    def submit(entry):
+        calls.append(entry.message_id)
+        return ConversationControlResult("effort", False, "忙", delivery_status="rejected",
+                                         operation_id="op" if bound else "", error_code="GATEWAY_LOCK_BUSY",
+                                         control_state="executing" if bound else "transport_unknown",
+                                         details={"effect_outcome": "not_started", "retryable": True})
+
+    worker = _reconciler(tmp_path, submit=submit, status=pytest.fail)
+    worker.enqueue(TuiControlOperationEntry("setting", "/effort high", "effort"))
+    worker.enqueue(TuiControlOperationEntry("switch", "/new", "new"))
+    worker._reconcile_one(worker._read_entries()["setting"])
+    assert not _lane_entries(worker._read_entries(), False)
+    now += CONTROL_RETRY_WINDOW_SECONDS
+    restored = _reconciler(tmp_path, submit=submit, status=pytest.fail, callbacks=events)
+    events.clear()
+    restored._reconcile_one(restored._read_entries()["setting"])
+    assert calls == ["setting"]
+    assert events == [("unknown", "setting", "op" if bound else "")]
+    assert [row.message_id for row in _lane_entries(restored._read_entries(), False)] == ["switch"]
