@@ -158,6 +158,8 @@ class _Registry:
         self.entries: dict[Path, set[_Entry]] = {}
         # S3-7：每个 (库路径, 池种类) 一个跨线程共享的空闲栈（后进先出），只放已缓存、未借出的条目。
         self.idle: dict[tuple, list[_Entry]] = {}
+        # 每个栈仍按后进先出借用。跨栈按实际归还次序回收，与后台轮转游标无关。
+        self.idle_lru: OrderedDict[_Entry, None] = OrderedDict()
         self.next_retirement = float("-inf")
         self.retirement_order = OrderedDict()
         self.retirement_slice_lock = threading.Lock()
@@ -180,7 +182,9 @@ class _Registry:
 
     def push_idle(self, entry: _Entry) -> None:
         with self.lock:
+            entry.idle_since = _now()
             self.idle.setdefault((entry.state.path, entry.cache_kind), []).append(entry)
+            self.idle_lru[entry] = None
 
     # 函数用途: 取该池种类最近归还的一条空闲条目；栈空返回 None（取到的条目仍须由调用方在条目锁下确认可借）。
     def pop_idle(self, key: tuple) -> _Entry | None:
@@ -189,6 +193,7 @@ class _Registry:
             if not stack:
                 return None
             entry = stack.pop()
+            self.idle_lru.pop(entry, None)
             if not stack:
                 del self.idle[key]
             return entry
@@ -203,6 +208,8 @@ class _Registry:
             with entry.lock:
                 entry.generation = -1
                 entry.closed = False
+                with self.lock:
+                    self.idle_lru.pop(entry, None)
             raise
         if entry.capacity is not None:
             entry.capacity.release()
@@ -211,6 +218,7 @@ class _Registry:
             group = self.entries[path]
             group.remove(entry)
             del self.retirement_order[entry]
+            self.idle_lru.pop(entry, None)
             if not group:
                 del self.entries[path]
             key = path, entry.cache_kind
@@ -271,15 +279,38 @@ class _Registry:
                     retired = 1
             yield retired
 
-    def evict_idle(self, *, lane, requester, path=None, cache_only=False):
+    def reclaim_oldest_idle(self) -> bool:
+        from ..runtime_db.recovery_guard import evict_parked_runtime_connection
+
+        # 两处空闲登记锁不嵌套。若候选已借出或归还过，放弃本次可选回收。
+        with self.lock:
+            entry = next(iter(self.idle_lru), None)
+            since = entry.idle_since if entry is not None else None
+        if evict_parked_runtime_connection(before=since):
+            return True
+        if entry is None:
+            return False
+        with entry.lock:
+            if (entry.closed or entry.leased or entry.generation < 0 or entry.capacity.lane != "ordinary"
+                    or entry.idle_since != since):
+                return False
+            with self.lock:
+                if entry not in self.idle_lru:
+                    return False
+                del self.idle_lru[entry]
+                entry.closed = True
+        try:
+            self.close(entry)
+        except Exception:
+            _log_idle_close_failure(entry)
+            return False
+        return True
+
+    def evict_idle(self, *, lane, requester, path=None):
         """压力下只退一条同车道的空闲实体；在全局登记锁外关闭。"""
         with self.lock:
-            if cache_only:
-                # 只是争取复用，不遍历所有连接，也不抢当前请求已留用的连接。
-                candidates = next(iter(self.idle.values()), ())[:1]
-            else:
-                groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
-                candidates = tuple(entry for group in groups for entry in group)
+            groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
+            candidates = tuple(entry for group in groups for entry in group)
         for entry in candidates:
             with entry.lock:
                 if entry.closed or entry.leased or entry.generation < 0 or entry.capacity.lane != lane:
@@ -288,7 +319,7 @@ class _Registry:
             try:
                 self.close(entry)
             except Exception:
-                if entry.state.path == requester and not cache_only:
+                if entry.state.path == requester:
                     raise
                 _log_idle_close_failure(entry)
                 return False
@@ -1448,10 +1479,9 @@ def reclaim_scope_cache_slot(path):
     with ledger.lock:
         if ledger.cached[database] >= database_room or ledger.cache_total < process_room:
             return False
-    from ..runtime_db.recovery_guard import evict_parked_runtime_connection
+    from .sqlite_scope import evict_idle_scope_connection
 
-    return (_REGISTRY.evict_idle(lane="ordinary", requester=database, cache_only=True)
-            or evict_parked_runtime_connection())
+    return evict_idle_scope_connection(None) or _REGISTRY.reclaim_oldest_idle()
 
 
 def register_connection_pool(pool) -> None:
@@ -1938,7 +1968,6 @@ class PooledSqlite:
     def _release(registry: _Registry, entry: _Entry, *, keep: bool) -> None:
         with entry.lock:
             entry.leased = False
-            entry.idle_since = _now()
             entry.closed = not keep or entry.generation != entry.state.current_generation()
             closed = entry.closed
             if not closed:

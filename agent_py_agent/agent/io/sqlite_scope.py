@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar, Token
@@ -159,7 +160,7 @@ class _ConnectionScope:
     thread_id: int = field(default_factory=threading.get_ident)
     thread: threading.Thread = field(default_factory=threading.current_thread)
     closed: bool = field(default=False, init=False)
-    entries: dict[_ScopeKey, _ConnectionEntry] = field(default_factory=dict)
+    entries: OrderedDict[_ScopeKey, _ConnectionEntry] = field(default_factory=OrderedDict)
     uncached: dict[int, sqlite3.Connection] = field(default_factory=dict, init=False)
 
 
@@ -326,6 +327,7 @@ def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEn
             _discard_entry(scope, key)
             return
         entry.in_use = False
+        scope.entries.move_to_end(key)
         mark_runtime_connection_idle(entry.conn, True)
     except Exception as cleanup_error:  # noqa: BLE001 退役坏连接，不覆盖原业务结果
         if sqlite_error_details(cleanup_error).get("category") == "structural":

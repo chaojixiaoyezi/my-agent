@@ -24,6 +24,7 @@ from agent_py_agent.agent.io.sqlite_scope import (
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.schema import parked_runtime_connection_reuse
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.subagents.services.persistence import run_index
 from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
@@ -43,7 +44,7 @@ def isolated_sqlite_cache(monkeypatch):
             registry.retire_idle(float("inf"))
             for path in tuple(capacity.cached):
                 retire_parked_runtime_connections(path)
-            assert not registry.entries and not capacity.by_type
+            assert not registry.entries and not registry.idle_lru and not capacity.by_type
 
 
 def _observe_opens(repo, monkeypatch):
@@ -212,6 +213,10 @@ def test_turn_reuses_sibling_projections_under_idle_pressure(home, monkeypatch, 
 
     monkeypatch.setattr(local, "_connect", observed_local)
     with sqlite_connection_scope(True):
+        # 首次同时借出，两个槽位都不可抢占。归还后再逐项借用。
+        with repo._runtime_connection() as runtime, local._connection() as projection:
+            assert runtime.execute("SELECT 1 FROM metadata LIMIT 1").fetchone()
+            assert projection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         for _ in range(3):
             with repo._runtime_connection() as db:
                 assert db.execute("SELECT 1 FROM metadata LIMIT 1").fetchone()
@@ -341,3 +346,69 @@ def test_short_or_locked_open_does_not_reclaim(home, monkeypatch, isolated_sqlit
         assert db.execute("PRAGMA busy_timeout").fetchone()[0] == expected
         assert not sqlite_pool.physical_sqlite_close_confirmed(old.conn)
         assert sqlite_pool._CAPACITY.cache_total == 1
+
+
+@pytest.fixture
+def peer(tmp_path, home):
+    return next(path for owner in _OWNERS if (path := resolve_owner_home(tmp_path, owner).home_dir) != home)
+
+
+def test_scope_reclaims_own_oldest_idle_before_peer(home, peer, monkeypatch, isolated_sqlite_cache):
+    _cache_limit(monkeypatch, 3)
+    repo = RuntimeRepository(home / "runtime.db")
+    local = LocalStore(home / "local.db")
+    other = RuntimeRepository(home / "other.db")
+    index = _warm_index(peer / "workspace")
+    warm, = sqlite_pool._REGISTRY.entries[index.path]
+    opened = _observe_opens(repo, monkeypatch)
+    with sqlite_connection_scope(True):
+        with repo._runtime_connection():
+            pass
+        with local._connection():
+            pass
+        with repo._runtime_connection():
+            pass
+        assert len(opened) == 1
+        with other._runtime_connection():
+            assert sqlite_pool._CAPACITY.cache_total == 3
+            assert not sqlite_pool.physical_sqlite_close_confirmed(warm.conn)
+            assert not sqlite_pool.physical_sqlite_close_confirmed(opened[0])
+            assert not sqlite_pool._CAPACITY.cached[local.db_path]
+            assert sqlite_pool._CAPACITY.cached[other.db_path] == 1
+
+
+def test_scope_uses_oldest_idle_across_pool_stacks(home, peer, monkeypatch, isolated_sqlite_cache):
+    _cache_limit(monkeypatch, 3)
+    repo = RuntimeRepository(home / "runtime.db")
+    warm = _warm_index(peer / "workspace")
+    registry = sqlite_pool._REGISTRY
+    # 较早创建的栈先归还两条，中间另一库也归还一条。仅退役第一条后，最老空闲项在第二个栈。
+    with warm.connect():
+        with warm.connect():
+            pass
+        oldest = next(entry for entry in registry.entries[warm.path] if not entry.leased)
+        cold = _warm_index(home / "workspace")
+    assert registry.retire_idle(oldest.idle_since + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS, path=warm.path) == 1
+    _cache_limit(monkeypatch, 2)
+    with sqlite_connection_scope(True), repo._runtime_connection():
+        assert warm.path in registry.entries
+        assert cold.path not in registry.entries
+        assert sqlite_pool._CAPACITY.cached[repo.db_path] == 1
+
+
+@pytest.mark.parametrize("park_first", [True, False])
+def test_scope_compares_parked_and_pooled_idle_times(home, peer, monkeypatch, isolated_sqlite_cache, park_first):
+    _cache_limit(monkeypatch, 2)
+    repo = RuntimeRepository(home / "runtime.db")
+    parked = RuntimeRepository(peer / "runtime.db")
+    if not park_first:
+        index = _warm_index(home / "workspace")
+    with parked_runtime_connection_reuse("lease-test"), parked._runtime_connection():
+        pass
+    if park_first:
+        index = _warm_index(home / "workspace")
+    assert sqlite_pool._CAPACITY.cache_total == 2
+    with sqlite_connection_scope(True), repo._runtime_connection():
+        assert sqlite_pool._CAPACITY.cached[parked.db_path] == int(not park_first)
+        assert sqlite_pool._CAPACITY.cached[index.path] == int(park_first)
+        assert sqlite_pool._CAPACITY.cached[repo.db_path] == 1
