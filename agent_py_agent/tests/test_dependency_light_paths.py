@@ -12,6 +12,10 @@ import pytest
         result = decode_tool_input("session_search", {"query": "q", "current_thread": True, "cursor": 2}, version=1)
         assert result == ("session_search", {"query": "q", "mode": "thread_search"})
     """),
+    ("scheduler.delivery_policy", """
+        from agent_py_agent.agent.plugin_host.action_specs_v2_portal import portal_v2_action_specs
+        assert any(s.name == "monitors.delivery.update" for s in portal_v2_action_specs())
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"

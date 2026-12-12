@@ -91,6 +91,7 @@ scripts/
 
 ```text
 agent_py_agent/agent/contracts/
+|-- delivery_schema.py        # 插件门户和调度共用的通知目标与严重程度定义
 |-- session_search.py         # 检索工具和旧输入解码共用的模式字段表
 |-- recovery_actions.py       # 恢复信封和错误目录共用的动作枚举
 `-- errors/                   # 按域维护错误码、处置动作和引导，统一拒绝重复码

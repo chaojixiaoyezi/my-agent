@@ -1,0 +1,19 @@
+"""通知目标的公开形状和严重程度顺序，供门户声明与调度校验共用。"""
+
+SEVERITY_RANK = {"debug": 0, "info": 1, "informational": 1, "normal": 1, "notice": 2, "low": 2,
+    "warn": 3, "warning": 3, "medium": 3, "error": 4, "high": 4, "critical": 5, "fatal": 5, "urgent": 6, "emergency": 6}
+
+DELIVERY_SCHEMA = {"type": "object", "properties": {
+    "mode": {"type": "string", "enum": ["origin", "local", "none", "bound", "multi", "primary_only", "dual_deliver", "fallback_on_failure", "severity_routed"],
+             "description": "origin 跟随同通道/new；local/none 仅内部留档；bound/multi只向delivery_targets返回的已认证绑定投递。"},
+    "targets": {"type": "array", "maxItems": 16, "items": {"type": "object", "properties": {
+        "target_kind": {"enum": ["origin", "local", "channel_binding"]}, "binding_id": {"type": "string"},
+        "channel": {"type": "string"}, "chat_id": {"type": "string"}, "account_id": {"type": "string"},
+        "severities": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string"}},
+        "min_severity": {"type": "string", "enum": sorted(SEVERITY_RANK)}},
+        "required": ["target_kind"], "additionalProperties": False}},
+    "include_origin": {"type": "boolean"},
+    "follow_latest_channel_session": {"type": "boolean", "default": True},
+    "reply_policy": {"type": "string", "enum": ["always", "explicit"],
+                     "description": "缺省always保留逐轮回执；origin+explicit使用受管完成协议，只有明确公开意图才通知，无对外事项可内部成功。"}},
+    "required": ["mode"], "additionalProperties": False}
