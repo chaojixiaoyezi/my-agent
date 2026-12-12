@@ -1240,12 +1240,14 @@ class GatewayAdapterDeliveryWorker:
         return config if isinstance(config, AgentConfig) else AgentConfig()
 
     def _run(self) -> None:
+        from ..gateway_parts.http_lanes import http_stop_lane_workers
         from ..settings.config import MAX_IM_INGRESS_STAGE_WORKER_COUNT
         from ..settings.live_switches import refresh_live_switches
 
         config = self._runtime_config()
         self.store.audit_slice_ms = config.retention_scan_slice_ms
-        # 线程按需创建，配置收紧时只停止接领新阶段，既有租约与专用控制槽继续推进。
+        # 跨会话并发上限跟随宿主停止池。同一会话仍只派发一个队头，普通入站热调不占用停止槽。
+        control_capacity = http_stop_lane_workers()
         auth_jobs: Queue[Callable[[Callable[[], bool]], None]] = Queue(maxsize=1)
         auth_busy = threading.Event()
         auth_stop = threading.Event()
@@ -1268,7 +1270,7 @@ class GatewayAdapterDeliveryWorker:
         try:
             with (
                 ThreadPoolExecutor(max_workers=MAX_IM_INGRESS_STAGE_WORKER_COUNT, thread_name_prefix="gateway-im-stage") as ordinary,
-                ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-im-control") as control,
+                ThreadPoolExecutor(max_workers=control_capacity, thread_name_prefix="gateway-im-control") as control,
             ):
                 capacity = config.im_ingress_stage_workers
                 active = {False: {}, True: {}}
@@ -1298,7 +1300,7 @@ class GatewayAdapterDeliveryWorker:
                             capacity = min(MAX_IM_INGRESS_STAGE_WORKER_COUNT, max(1, config.im_ingress_stage_workers))
                         except (OSError, ValueError, RuntimeError) as exc:
                             _LOGGER.debug("gateway ingress configuration refresh failed error_type=%s", type(exc).__name__)
-                        for urgent, executor, slots in ((False, ordinary, capacity), (True, control, 1)):
+                        for urgent, executor, slots in ((False, ordinary, capacity), (True, control, control_capacity)):
                             running = active[urgent]
                             for key, future in tuple(running.items()):
                                 if not future.done():

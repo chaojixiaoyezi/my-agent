@@ -757,10 +757,9 @@ class _ChannelIngressCoordinator:
                 accepted = submission.delivery_status == "accepted" or (
                     submission.ok and not submission.delivery_status and not needs_watcher
                 )
-                if accepted:
+                if accepted and record.state != INGRESS_STOP_REPLY_PENDING:
                     self._manager._discard_interrupted_reply(record, submission.request_id or submission.target_turn_id)
-                    if submission.ok and not needs_watcher:
-                        return GatewayIngressAdvance("completed")
+                # 清理被中断的回复后先释放停止队头。本条命令仍经原操作号投递唯一结论。
                 if ingress_lane(record)[1]:
                     return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
             if needs_watcher:
@@ -778,12 +777,17 @@ class _ChannelIngressCoordinator:
                     progress_handle=handle,
                 )
             reply_id = submission.operation_id or request_id
+            message = submission.message
+            if submission.kind == "stop" and not message:
+                from ..conversation.control_commands import unconfirmed_stop_message
+
+                message = unconfirmed_stop_message()
             # S12：控制回执里宿主给出的路径展示事实覆盖本条入站消息的路由元数据，同敏感命令出口。
             msg.metadata["host_path_display"] = submission.host_path_display
             sent = self._manager._send_gateway_reply(
                 msg,
                 reply_id,
-                submission.message or "系统命令没有返回结果。",
+                message or "系统命令没有返回结果。",
             )
             if not sent:
                 raise RuntimeError("gateway control reply delivery was not accepted")

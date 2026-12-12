@@ -1603,20 +1603,18 @@ def validate_stop_manifest(value: object) -> None:
             raise DataCorruptionError("gateway pending authority close is invalid")
 
 
-# LLM: 首次执行中途结束（期限到或进程退出）时 acted 未知：重跑只补上仍在运行的候选；已带停止标记或已有终态的候选
-#   请求、已不再活动的候选根任务，按耐久证据计入 acted，让退出证明覆盖它们。
-# 函数用途: 从冻结候选的耐久状态里找出已被停止的目标。
 def evidence_stop_targets(agent: object, paths, scope, manifest: dict) -> dict[str, list[str]]:
+    """恢复中断的首送时只补记实际选中的目标。同一会话的其它候选即使已结束也不能充当停止回执。"""
     from .control_service import _request_agent_for_scope
-    candidates = manifest["candidates"]
+    selected = frozen_stop_delivery_targets(manifest)
     generations = _manifest_request_generations(manifest)
-    requests = [request_id for request_id in candidates["requests"]
+    requests = [request_id for request_id in selected["requests"]
                 if _terminal_for_generation(paths, request_id, generations) or _cancel_marked(paths, request_id, generations)]
     roots: list[str] = []
-    if candidates["roots"]:
+    if selected["roots"]:
         try:
             store = _request_agent_for_scope(agent, scope).conversation_store
-            for task_id in candidates["roots"]:
+            for task_id in selected["roots"]:
                 link, error = store.tasks.load_report(task_id)
                 if error is None and (link is None or link.status != "active"):
                     roots.append(task_id)
@@ -1625,9 +1623,9 @@ def evidence_stop_targets(agent: object, paths, scope, manifest: dict) -> dict[s
     stopped_roots = set(roots)
     turns = [turn for turn, ref in manifest.get("turn_claims", {}).items() if ref[1] in stopped_roots]
     processes = []
-    if candidates["processes"]:
+    if selected["processes"]:
         owner = _request_agent_for_scope(agent, scope)
-        for session_id in candidates["processes"]:
+        for session_id in selected["processes"]:
             record, _ = _frozen_process_record(owner, manifest, session_id)
             if record and record.get("stop_requested") is True:
                 processes.append(session_id)
@@ -1716,6 +1714,42 @@ def _request_delivery_state(paths, generations, request_id):
     return reason
 
 
+def _cancelled_root_before_takeover(repo, paths, scope, manifest, root, row):
+    """同一前台主任务已由独立新回合接管时，仅读取原停止的取消证据，绝不给新代执行权。"""
+    from ..runtime_db.repository import BACKGROUND_INVOCATION_SOURCES, attempt_row_invocation_source
+    from .control_operation_service import gateway_control_operation_id
+    from .control_service import _stop_request_thread_id
+    from .request_binding import gateway_runtime_authority
+    from .response_renderer import read_gateway_terminal_envelope_report
+
+    generations = manifest.get("stop_request_generations") or {}
+    expected = generations.get(root)
+    if (not row or not expected or not expected[0] or not expected[2]
+            or root not in manifest.get("stop_requests", ()) or root not in manifest.get("stop_roots", ())
+            or not scope.metadata.get("message_id")):
+        return None
+    run, attempt_id = expected[2:]
+    if row["agent_run_id"] != run or row["current_attempt_id"] == attempt_id:
+        return None
+    original = repo.get_attempt(attempt_id)
+    successor = repo.get_attempt(row["current_attempt_id"])
+    source = attempt_row_invocation_source(successor)
+    if (not original or original["agent_run_id"] != run or original["status"] != "cancelled"
+            or not original["ended_at"] or not source or source in BACKGROUND_INVOCATION_SOURCES
+            or successor["agent_run_id"] != run or successor["attempt_generation"] <= original["attempt_generation"]):
+        return None
+    report = read_gateway_terminal_envelope_report(paths.terminal / f"{root}.json", request_id=root, include_sealed=True)
+    payload = report.payload
+    if (report.load_error or report.durability_pending or not payload or payload.get("cancel_requested") is not True
+            or payload["terminal_response"].get("status") != "interrupted"
+            or payload.get("tool_stop_fence") != gateway_control_operation_id(scope)
+            or not _request_generation_matches(generations, root, payload)
+            or gateway_runtime_authority(payload, root).get("task_id") != root
+            or [_stop_request_thread_id(payload), run, attempt_id] not in manifest.get("stop_attempts", ())):
+        return None
+    return run, attempt_id
+
+
 def outstanding_stop_scope(agent, paths, scope, manifest, acted):
     """仍欠首送的原代走原取消入口，最终写入在原回合/任务锁内再验身份。"""
     missing = missing_stop_deliveries(manifest, acted)
@@ -1731,7 +1765,7 @@ def outstanding_stop_scope(agent, paths, scope, manifest, acted):
     for run_id, att_id in attempts:
         if run_id and att_id:
             attempts_by_run.setdefault(str(run_id), set()).add(str(att_id))
-    roots, processes = [], []
+    roots, processes, settled_roots = [], [], []
     unavailable = {}
     waiting = False
     if missing["roots"] or missing["processes"]:
@@ -1745,6 +1779,10 @@ def outstanding_stop_scope(agent, paths, scope, manifest, acted):
                 continue
             try:
                 row = repo.main_agent_run_for_task(root) if attempts else None
+                if ((root in acted["requests"] or states.get(root) == "acted")
+                        and _cancelled_root_before_takeover(repo, paths, scope, manifest, root, row)):
+                    settled_roots.append(root)
+                    continue
             except (OSError, sqlite3.Error, RecoverableRuntimeError) as exc:
                 # 此根的数据库暂不可核。兄弟照常投递，同一冻结窗内只重验原代。
                 waiting = True
@@ -1778,7 +1816,7 @@ def outstanding_stop_scope(agent, paths, scope, manifest, acted):
     selected = {"requests": requests, "roots": roots, "processes": processes,
                 "turns": [pair for pair in manifest["candidates"]["turns"] if pair[1] in turns]}
     return {**manifest, "candidates": selected, "_delivery_root_attempts": attempts, "_request_delivery_states": states,
-            "_unavailable_deliveries": unavailable, "_awaiting_delivery_source": waiting}
+            "_settled_roots": settled_roots, "_unavailable_deliveries": unavailable, "_awaiting_delivery_source": waiting}
 
 
 def classify_missing_stop_deliveries(agent, paths, scope, manifest, acted):
@@ -1792,8 +1830,8 @@ def classify_missing_stop_deliveries(agent, paths, scope, manifest, acted):
             manifest = _with_delivery_failure(manifest, "request_delivery", state)
     # 请求可能在上一拍读取 acted 后正式结清，只接收原代已取消或已提交终态的回执。
     settled = [key for key, state in states.items() if state == "acted"]
-    if settled:
-        manifest = {**manifest, "acted": merge_acted(acted, {"requests": settled})}
+    if settled or delivery["_settled_roots"]:
+        manifest = {**manifest, "acted": merge_acted(acted, {"requests": settled, "roots": delivery["_settled_roots"]})}
     deliverable = any(delivery["candidates"].values()) or stop_ptys_await_delivery(manifest)
     return manifest, deliverable, delivery["_awaiting_delivery_source"] or "awaiting_original" in states.values()
 
@@ -2129,7 +2167,7 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
             if observed_reasons and len(pending) <= _STOP_PENDING_DETAIL_RECORDS:
                 causes["request", request_id] = observed_reasons
     if acted["roots"] or acted["turns"] or acted["processes"] or manifest.get("activated_first_claims"):
-        pending.extend(_owner_missing_proofs(agent, scope, manifest, acted, causes))
+        pending.extend(_owner_missing_proofs(agent, paths, scope, manifest, acted, causes))
     roots = set(acted["roots"]) | set(acted["requests"])
     claims = manifest.get("turn_claims", {})
     roots.update(claims[turn][1] for turn in acted["turns"] if turn in claims)
@@ -2213,7 +2251,7 @@ def request_missing_proofs(paths, request_id: str, generations=None, *, reasons=
     return missing
 
 
-def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[str, str, list[str]]]:
+def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[tuple[str, str, list[str]]]:
     from ..common.fast_dataclass import fast_replace
     from ..concurrency.interrupt import is_interruptible_registered
     from ..conversation.control_commands import (
@@ -2239,7 +2277,10 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
             causes["root", task_id] = ["owner_resource_inventory_unavailable"]
         return ([("root", task_id, unknown) for task_id in roots]
                 + [(kind[:-1], target_id, unknown) for kind in ("turns", "processes") for target_id in acted[kind]])
-    running_roots = {str(row.get("root_task_id") or "") for row in running}
+    running_attempts = {}
+    for row in running:
+        root = str(row.get("root_task_id") or "")
+        running_attempts.setdefault(root, set()).add(str(row.get("attempt_id") or ""))
     running_sessions = {str(row.get("session_id") or "") for row in running}
     pending = []
     frozen_claims = manifest.get("turn_claims", {})
@@ -2260,10 +2301,8 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
             link, error = store.tasks.load_report(task_id)
         except Exception:  # noqa: BLE001 - 任务链接读不出按未证明
             link, error = None, {"error_type": "unreadable"}
-        frozen = frozen_roots.get(task_id)
-        if error is not None or (frozen is None and link is not None and link.status == "active"):
-            observations.append("task_link_unreadable" if error is not None else "task_link_active")
-            missing += ["cancel_delivered", "terminal_committed"]
+        frozen = frozen_roots[task_id][2:] if task_id in frozen_roots else None
+        takeover = None
         exec_active = False
         if frozen is not None and repo is None:
             observations.append("runtime_attempt_store_unavailable")
@@ -2273,9 +2312,13 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
             try:
                 if frozen is None:
                     row = repo.main_agent_run_for_task(task_id) or repo.agent_run_for_run_id(task_id)
+                    if task_id in acted["requests"]:
+                        takeover = _cancelled_root_before_takeover(repo, paths, scope, manifest, task_id, row)
+                        frozen = takeover
+                if frozen is None:
                     exec_active = row is not None and repo.has_active_exec_lock(str(row["agent_run_id"]))
                 else:
-                    _, _, run, attempt_id = frozen
+                    run, attempt_id = frozen
                     attempt = repo.get_attempt(attempt_id)
                     lock = repo.get_agent_run_exec_lock(run)
                     if (attempt is None or attempt["agent_run_id"] != run
@@ -2289,6 +2332,9 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
                 observations.append("runtime_execution_state_unreadable")
                 note_root_gap(task_id, unknown, observations)
                 continue
+        if error is not None or (frozen is None and link is not None and link.status == "active"):
+            observations.append("task_link_unreadable" if error is not None else "task_link_active")
+            missing += ["cancel_delivered", "terminal_committed"]
         blockers = _local_exit_blockers(task_id)
         if task_id in activated:
             ref = activated[task_id]
@@ -2309,7 +2355,15 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
         if errors:
             blockers.append("process_inventory_unreadable")
         resources = activated.get(task_id)
-        if (running_sessions.intersection(resources[6]["processes"]) if resources else task_id in running_roots):
+        attempts = running_attempts.get(task_id, ())
+        if resources:
+            process_running = bool(running_sessions.intersection(resources[6]["processes"]))
+        elif takeover:
+            # 只有接管证据完整时才能排除新代进程。缺少尝试身份的旧登记仍阻断退出证明。
+            process_running = takeover[1] in attempts or "" in attempts
+        else:
+            process_running = bool(attempts)
+        if process_running:
             blockers.append("managed_process_running")
         if blockers:
             observations.extend(blockers)
@@ -2541,10 +2595,10 @@ def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None 
 
 
 def stop_handoff_available(paths, receipt, *, backlogged: bool = False) -> bool:
-    from .http_lanes import stop_handoff_allowed
+    from .http_lanes import http_lane_queued_requests, stop_handoff_allowed
 
-    # 首次进停止处理器时已有排队者也能先让出工位。原义务和正常唤醒必须都已可用。
-    if not stop_handoff_allowed.get() and not backlogged:
+    # 原清单落盘和首送期间也可能开始排队。同 ID 重放可沿同一义务让出工位。
+    if not stop_handoff_allowed.get() and not backlogged and not http_lane_queued_requests():
         return False
     key = _root_key(paths)
     with _LOCK:

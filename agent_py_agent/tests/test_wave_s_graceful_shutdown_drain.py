@@ -275,3 +275,69 @@ def test_host_drain_allows_curator_slice_to_finish_after_local_wait(tmp_path, mo
         assert report["drain_complete"], report["background_blockers"]
         assert finished and finished[0] <= clock.now < stop.cleanup_deadline < 5
         assert not control.blockers()
+
+
+@pytest.mark.parametrize("release_after", [3.0, None])
+def test_ordinary_drain_fences_new_model_turns_and_waits_for_real_holders(tmp_path, monkeypatch, release_after):
+    from agent_py_agent.agent.contracts.model_call_ledger import (
+        ModelCallAdmissionClosedError,
+        ModelCallFinishParams,
+        ModelCallLedger,
+        ModelCallStartedParams,
+    )
+
+    clock = _Clock()
+    monkeypatch.setattr(process, "time", clock)
+    stop = process._GatewayHostStop()
+    context = SimpleNamespace(
+        agent=SimpleNamespace(config=SimpleNamespace(gateway_stop_timeout=5)),
+        paths=gateway_paths_from_root(tmp_path), process_started_at=0, process_identity={},
+        background_shutdown=background_shutdown.BackgroundShutdown(),
+    )
+    request = GatewayRunCleanupRequest(context, 123, stop, _Thread(clock), _Thread(clock), _Thread(clock), None)
+    for name in ("_cancel_active_decisions", "_mark_host_shutdown_executors", "_record_surviving_background_sessions",
+                 "_flush_decision_reach_counts", "_write_gateway_heartbeat"):
+        monkeypatch.setattr(process, name, Mock(return_value=0))
+
+    def start(ledger, key):
+        return ledger.started(ModelCallStartedParams(call_id=key, backend="echo", model="echo", input_tokens=1))
+
+    ledger = ModelCallLedger()
+    start(ledger, "in-progress")
+    token = ledger.retain_call("in-progress")
+    late = ModelCallLedger()
+    admitted = []
+
+    def next_round():
+        try:
+            admitted.append(start(late, "next-round"))
+        except ModelCallAdmissionClosedError:
+            pass
+
+    stop.subscribe_dispatch_stop(next_round)
+    released = []
+
+    def advance(seconds):
+        clock.now += seconds
+        if not released and release_after is not None and clock.now >= release_after:
+            # 宿主先关门，原模型在释放最后一个句柄之前仍可提交真实结果。
+            assert ledger.record("in-progress").status == "started"
+            ledger.finished(ModelCallFinishParams(call_id="in-progress", output_tokens=12))
+            token.release()
+            released.append(clock.now)
+
+    monkeypatch.setattr(clock, "sleep", advance)
+    try:
+        result = process._cmd_gateway_run_cleanup(request)
+        assert not admitted and not late.records()
+        assert result["interrupted_model_calls"] == 0
+        if release_after is not None:
+            assert result["drain_complete"] and not result["background_blockers"]
+            assert released and release_after <= clock.now < stop.cleanup_deadline
+            assert ledger.record("in-progress").status == "finished"
+        else:
+            assert not result["drain_complete"] and clock.now == stop.cleanup_deadline
+            assert result["background_blockers"] == [{"reason": "model_call_retained", "ref": "in-progress"}]
+            assert ledger.record("in-progress").status == "started"
+    finally:
+        token.release()

@@ -408,7 +408,10 @@ def _ensure_control_operation_reconciler(
     existing = getattr(params, "control_operation_reconciler", None)
     if existing is not None:
         return existing
-    from ...agent.conversation.control_commands import parse_conversation_control
+    from ...agent.conversation.control_commands import (
+        parse_conversation_control,
+        unconfirmed_stop_message,
+    )
     from .control_runtime import (
         ChatControlExecution,
         ChatControlState,
@@ -451,6 +454,7 @@ def _ensure_control_operation_reconciler(
             agent=params.agent,
             use_gateway=True,
             tui_streaming=True,
+            stop_expires_at=entry.stop_expires_at,
             on_status_sync=publish_status_sync if command.kind == "status" else None,
             state=ChatControlState(
                 running=bool(entry.expected_turn_id),
@@ -537,7 +541,7 @@ def _ensure_control_operation_reconciler(
             # 后台主回合已经让出时没有 turn_interrupted 事件；只用短 notice 会在
             # 子代理名单刷新前消失，让用户看不出 /stop 是否生效。沿用 会话运行时 的
             # 稳定历史反馈：只投影服务端回执，不据文案猜测任何 run 已到终态。
-            runtime.write_console(result.message or "停止请求已完成。")
+            runtime.write_console(result.message or unconfirmed_stop_message())
             return
         if entry.command_kind == "steer":
             if result.delivery_status == "accepted":
@@ -573,6 +577,9 @@ def _ensure_control_operation_reconciler(
     # 函数用途: 告知用户控制副作用无法确认且系统不会自动重复执行。
     def on_terminal_unknown(entry, result) -> None:
         if entry.command_kind == "status" and runtime.notice_kind() == "gateway_status_busy":
+            return
+        if entry.command_kind == "stop":
+            runtime.write_console(result.message or unconfirmed_stop_message())
             return
         if entry.command_kind == "compact":
             runtime.publish_manual_compact_terminal(

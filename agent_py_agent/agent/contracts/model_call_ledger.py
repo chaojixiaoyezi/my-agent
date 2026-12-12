@@ -1181,7 +1181,7 @@ def _register_ledger_admission(ledger: ModelCallLedger) -> weakref.ReferenceType
     return weakref.ref(ledger, discard)
 
 
-# LLM: 只读本进程准入表的关门原因（停机结清之后才有，进程内不重开），不改任何状态。账本登记新调用时用它拒绝；
+# LLM: 只读本进程准入表的关门原因（停机开始后生效，进程内不重开），不改任何状态。账本登记新调用时用它拒绝；
 #   “停机后不再发起新工作”的调用方（例如自动派发入口 background.dispatch.auto_start_tasks）也读这一个结构化事实，不另设标记。
 # 函数用途: 返回本进程模型调用准入的关门原因；还没关门返回 None。
 def model_call_admission_closure() -> ModelCallAdmissionClosure | None:
@@ -1198,17 +1198,25 @@ def _require_call_admission() -> None:
         raise ModelCallAdmissionClosedError(closure)
 
 
-# LLM: 宿主停机结清的唯一入口：先在准入表锁内置关门原因并取全部在册账本，放锁后逐本在账本锁内把仍在途（started/
+def seal_model_call_admission(closure: ModelCallAdmissionClosure) -> ModelCallAdmissionClosure:
+    """只封住新调用。原调用和物理句柄仍须独立结算。"""
+    registry = _ADMISSION_REGISTRY
+    with registry.lock:
+        if registry.closure is None:
+            registry.closure = closure
+        return registry.closure
+
+
+# LLM: 宿主停机结清的唯一入口：确认关门后取全部在册账本，放锁后逐本在账本锁内把仍在途（started/
 #   first_token）的调用记成 failed（带关门原因的类型与错误码）。已终态记录不动，迟到的成功/失败也不重开（首个终态规则）；
 #   重复调用沿用第一次的关门原因，只返回本次新结清的记录（已无在途则为空）。返回记录供宿主写停机事件，这里不写盘。
 #   物理线程可能仍在退出：迟到的 HTTP 观察照常写进 failed 记录，保留句柄照常释放，见 provider_attempt / ModelCallRetention。
 # 函数用途: 关闭本进程模型调用准入，把所有账本里仍在途的调用记成被停机中断，返回被结清的记录。
 def close_model_call_admission(closure: ModelCallAdmissionClosure) -> tuple[ModelCallRecord, ...]:
+    closure = seal_model_call_admission(closure)
     registry = _ADMISSION_REGISTRY
     with registry.lock:
-        if registry.closure is None:
-            registry.closure = closure
-        closure, ledgers = registry.closure, list(registry.ledgers)
+        ledgers = list(registry.ledgers)
     return tuple(record for ledger in ledgers for record in _fail_open_calls(ledger, closure))
 
 
@@ -1402,5 +1410,6 @@ __all__ = [
     "close_model_call_admission",
     "find_model_call_admission_error",
     "model_call_admission_closure",
+    "seal_model_call_admission",
     "summarize_model_call_records",
 ]

@@ -54,7 +54,7 @@ HTTP_CALLBACK_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
 HTTP_FAST_LANE_WORKERS_COUNT = 2
 # 状态车道（/status、/metrics）一次请求从入车道起到开工前取锁的单调截止秒数（L07）。
 HTTP_STATUS_LANE_DEADLINE_SECONDS = 2.0
-# 其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。
+# 普通请求从入车道计时。停止票据保留原有界队列席位，处理器的取锁预算在出队时开始。
 HTTP_REQUEST_DEADLINE_SECONDS = 10.0
 
 
@@ -194,6 +194,10 @@ class _LaneTicket:
         self._closed = False
         self._ready = threading.Event()
 
+    def queue_deadline(self, timeout):
+        # 已入队的停止请求不能因前一批仍在落盘而被撤销。关闭和提交失败仍沿原票据回收。
+        return None if self.lane == 'stop' else self.enqueued_at + timeout
+
     # LLM: 只有仍排队的票据可以进入处理器。
     # 函数用途: 原子领取运行权。
     def claim_running(self) -> bool:
@@ -330,7 +334,9 @@ class _ReadinessShard:
         key = next(self._sequence)
         with self._lock:
             self.queued[key] = ticket
-        self._schedule(ticket.enqueued_at + self.router.queue_timeout_seconds, key, True)
+        deadline = ticket.queue_deadline(self.router.queue_timeout_seconds)
+        if deadline is not None:
+            self._schedule(deadline, key, True)
         return key
 
     def retire_ticket(self, key):
@@ -631,7 +637,8 @@ class HTTPLaneRouter:
     def _run_ticket(self, ticket):
         ticket._ready.wait()
         start = time.monotonic()
-        if start >= ticket.enqueued_at + self.queue_timeout_seconds:
+        deadline = ticket.queue_deadline(self.queue_timeout_seconds)
+        if deadline is not None and start >= deadline:
             if ticket.claim_expired():
                 record_lane_dequeue(ticket.lane, start - ticket.enqueued_at, expired=True)
                 ticket.reject_once(self.server, reason="HTTP_QUEUE_EXPIRED")
@@ -644,11 +651,12 @@ class HTTPLaneRouter:
         # 本票已出队；探针只数同一执行器里仍在排队的其它票，供处理器内的可选等待让出 worker。
         queue = getattr(ticket.executor, '_work_queue', None)
         backlog = _lane_backlog.set(queue.qsize if queue is not None else None)
-        # 从实际入队点算一次单调截止，交给共用 HTTP 分发器沿用。
+        # 排队时长仍如实上报。只有无排队截止的票据从开工算处理预算。
         budget = HTTP_STATUS_LANE_DEADLINE_SECONDS if ticket.lane == 'status' else HTTP_REQUEST_DEADLINE_SECONDS
+        budget_start = start if deadline is None else ticket.enqueued_at
         handed_off = False
         try:
-            with gateway_request_deadline_scope(budget, http=True, enqueued_at=ticket.enqueued_at):
+            with gateway_request_deadline_scope(budget, http=True, enqueued_at=budget_start):
                 handed_off = self.server._finish_http_request(ticket.request, ticket.client_address)
         finally:
             stop_handoff_allowed.reset(handoff)

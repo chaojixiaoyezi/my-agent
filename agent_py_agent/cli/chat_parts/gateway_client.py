@@ -53,6 +53,8 @@ def request_gateway_with_retry(
         if remaining < 0.1:
             break
         status, body = send(remaining)
+        if turn_stop and body.get("operation_id"):
+            break  # 服务端已指定原操作的对账入口，后续只查该回执。
         if status == 503:
             busy_count += 1
             if on_busy_exhausted is not None and busy_count == len(GATEWAY_BUSY_RETRY_DELAYS):
