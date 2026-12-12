@@ -221,3 +221,26 @@ def test_input_reconcile_regression_guard_steady_zero_opens_and_hot_coalescing(t
         paths, agent, limit=16, deadline=time.monotonic() + 5.0,
     )
     assert ro_opens[0] <= 2, f"expected <=2 readonly SQLite opens on hot read-only pass, got {ro_opens[0]}"
+
+
+def test_due_reservation_finishes_read_scope_before_reconciliation(tmp_path, monkeypatch):
+    root = tmp_path / "gateway"
+    paths = gateway_paths_from_root(root)
+    paths.inbox.mkdir(parents=True, mode=0o700)
+    (paths.inbox / "pending.json").write_text('{"id":"pending"}', encoding="utf-8")
+    connect = inbox_fairness._connect
+    with connect(paths, create=True) as db:
+        db.execute("INSERT INTO inbox_reservations VALUES (?,?,?,?,?,?,?,?)",
+                   ("pending", "ticket", "local/main", 1, "http", 0, None, time.time() - 1))
+
+    completed = []
+
+    @contextmanager
+    def track_scope(*args, **kwargs):
+        with connect(*args, **kwargs) as db:
+            yield db
+        completed.append("read" if kwargs.get("respect_request_deadline", True) else "write")
+
+    monkeypatch.setattr(inbox_fairness, "_connect", track_scope)
+    assert inbox_fairness._reap_page(paths, 16, hints=(), slice_ms=75) == (False, 0.0)
+    assert completed == ["read", "write"]

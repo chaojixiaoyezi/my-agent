@@ -660,9 +660,10 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
                 older = conn.execute(
                     f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
                 ).fetchall()
-                if older:
-                    raise _InboxDueFound(older[:limit])
-                return conn.execute("SELECT min(probe_at) FROM inbox_reservations").fetchone()[0]
+                if not older:
+                    return conn.execute("SELECT min(probe_at) FROM inbox_reservations").fetchone()[0]
+            # 正常读完再退出缓存探测，保留连接退出时的身份复核与预算检查。
+            raise _InboxDueFound(older[:limit])
 
         try:
             first = read_verified_projection_keys(
