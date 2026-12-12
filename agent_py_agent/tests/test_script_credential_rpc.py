@@ -172,9 +172,12 @@ def test_run_socket_is_private_scoped_and_closed(tmp_path):
     import stat
 
     from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
+    from agent_py_agent.agent.workflows.script_runner import _credential_socket_directory
 
     env = {}
-    with credential_rpc({}, tmp_path, None, "read_only", env) as (path, start):
+    with _credential_socket_directory() as root, credential_rpc(
+        {}, tmp_path, None, "read_only", env, socket_root=root,
+    ) as (path, start):
         start(os.getpid())
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
@@ -261,14 +264,45 @@ print("rejected")
         assert first.ok, first.error_code
 
 
+def test_peer_child_in_new_session():
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.workflows.credential_rpc import _run_peer
+    from agent_py_agent.agent.workflows.script_runner import _credential_socket_directory
+
+    code = """
+import socket, sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(5)
+    client.connect(sys.argv[1])
+    client.recv(1)
+"""
+    with _credential_socket_directory() as root, socket.socket(socket.AF_UNIX) as listener:
+        address = str(root / "child.sock")
+        listener.settimeout(5)
+        listener.bind(address)
+        listener.listen()
+        with subprocess.Popen([sys.executable, "-I", "-c", code, address], start_new_session=True) as child:
+            with listener.accept()[0] as conn:
+                assert os.getpgid(child.pid) == child.pid
+                assert _run_peer(conn, os.getpid())
+        assert child.returncode == 0
+
+
 def test_rpc_staging_file(tmp_path):
     import stat
     from pathlib import Path
 
     from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
+    from agent_py_agent.agent.workflows.script_runner import _credential_socket_directory
 
     env = {}
-    with credential_rpc({}, tmp_path, None, "read_only", env):
+    with _credential_socket_directory() as root, credential_rpc(
+        {}, tmp_path, None, "read_only", env, socket_root=root,
+    ):
         assert "MY_AGENT_CREDENTIAL_RPC_TOKEN" not in set(env)
         path = Path(env["MY_AGENT_CREDENTIAL_RPC_TOKEN_FILE"])
         assert path.parent == tmp_path and stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -282,11 +316,14 @@ def test_linux_rpc_socket_root(tmp_path, monkeypatch):
     from pathlib import Path
 
     from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
+    from agent_py_agent.agent.workflows.script_runner import _credential_socket_directory
 
     with tempfile.TemporaryDirectory() as runtime:
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setenv("XDG_RUNTIME_DIR", runtime)
-        with credential_rpc({}, tmp_path, None, "read_only", {}) as (path, _start):
+        with _credential_socket_directory() as root, credential_rpc(
+            {}, tmp_path, None, "read_only", {}, socket_root=root,
+        ) as (path, _start):
             assert path.parent.parent in (Path("/dev/shm"), Path(runtime).resolve())
         assert not path.parent.exists()
 

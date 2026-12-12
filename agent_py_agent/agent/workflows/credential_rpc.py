@@ -6,11 +6,9 @@ import hmac
 import json
 import os
 import secrets
-import shutil
 import socket
 import struct
 import sys
-import tempfile
 import threading
 from contextlib import contextmanager, suppress
 from contextvars import copy_context
@@ -56,12 +54,13 @@ def _run_peer(conn, root_pid):
             if pid <= 1:
                 return False
             if sys.platform == "darwin":
-                from ..tooling.process_registry import _darwin_kernel_process_record
+                from ..common.process_identity import _darwin_info
 
-                record = _darwin_kernel_process_record(pid)
-                if record is None:
+                info, _ = _darwin_info(pid)
+                # proc_bsdinfo 前五个 uint32 为 flags、status、xstatus、pid、ppid。
+                if info is None or info.prefix[3] != pid:
                     return False
-                pid = record[0].kp_eproc.e_ppid
+                pid = info.prefix[4]
             else:
                 stat = Path(f"/proc/{pid}/stat").read_bytes()
                 pid = int(stat.rsplit(b")", 1)[1].split()[1])
@@ -164,34 +163,10 @@ def _token_file(scratch, token):
 
 
 @contextmanager
-def _socket_directory():
-    if sys.platform != "linux":
-        with tempfile.TemporaryDirectory(prefix="cr-") as root:
-            yield Path(root)
-        return
-
-    # bwrap 会重挂 /tmp；与出站代理共用选址，避免在持久用户临时区留下挂载点。
-    from ..attempt.egress_broker import EgressUnavailable, _default_socket_root
-    from ..attempt.sandbox import SandboxUnavailableError
-
-    try:
-        directory = _default_socket_root()
-    except EgressUnavailable as exc:
-        refusal = SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.reason}")
-        refusal.inner_code = exc.reason
-        refusal.next_action = "脚本未启动。请恢复宿主 /dev/shm 或 XDG_RUNTIME_DIR 的写入权限后重试。"
-        raise refusal from exc
-    try:
-        yield directory
-    finally:
-        shutil.rmtree(directory)
-
-
-@contextmanager
-def credential_rpc(targets, scratch, network, effects, env):
+def credential_rpc(targets, scratch, network, effects, env, *, socket_root):
     run = _Run(targets, scratch, network, effects)
-    with _socket_directory() as root, socket.socket(socket.AF_UNIX) as listener:
-        path = root.resolve() / "rpc.sock"
+    with socket.socket(socket.AF_UNIX) as listener:
+        path = socket_root.resolve() / "rpc.sock"
         listener.bind(str(path))
         path.chmod(0o600)
         listener.listen(8)

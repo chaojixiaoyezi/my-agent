@@ -850,6 +850,29 @@ def _resolve_staging_network_scope(owner_home, network_enabled, network_egress):
     raise refusal
 
 
+@contextmanager
+def _credential_socket_directory():
+    if sys.platform != "linux":
+        with tempfile.TemporaryDirectory(prefix="cr-") as root:
+            yield Path(root)
+        return
+
+    # bwrap 会重挂 /tmp；与出站代理共用选址，避免在持久用户临时区留下挂载点。
+    from ..attempt.egress_broker import EgressUnavailable, _default_socket_root
+
+    try:
+        directory = _default_socket_root()
+    except EgressUnavailable as exc:
+        refusal = SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.reason}")
+        refusal.inner_code = exc.reason
+        refusal.next_action = "脚本未启动。请恢复宿主 /dev/shm 或 XDG_RUNTIME_DIR 的写入权限后重试。"
+        raise refusal from exc
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
+
+
 def require_script_credential_network(enabled, access):
     if enabled and access:
         return
@@ -1962,10 +1985,12 @@ class ScriptRunner:
                         rpc_targets[map_key] = (lease, material)
                         cred_files_map[map_key] = str(cf.env_path)
                 from .credential_rpc import credential_rpc
+
                 rpc_stack = cred_stack.enter_context(ExitStack())
                 capture['close_rpc'] = rpc_stack.close
+                socket_root = rpc_stack.enter_context(_credential_socket_directory())
                 rpc_socket, capture['start_rpc'] = rpc_stack.enter_context(credential_rpc(
-                    rpc_targets, folder, network_egress, script_effects(metadata), env))
+                    rpc_targets, folder, network_egress, script_effects(metadata), env, socket_root=socket_root))
                 if interpreter != 'python3':
                     python, runtime_read_roots = _interpreter_runtime('python3')
                     env.update(PYTHONPATH=str(sdk_root.parent), PYTHONSAFEPATH='1', PYTHONDONTWRITEBYTECODE='1',
