@@ -259,7 +259,12 @@ def test_approved_cancel_replays_only_original_closeout(tmp_path, monkeypatch, o
 @pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
 def test_pause_before_next_model_group_keeps_first_commit(tmp_path, monkeypatch, owner):
     from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
-    from agent_py_agent.tests.test_curator_thread_model_routing import _EchoBackend, _routing, _service, _two_threads
+    from agent_py_agent.tests.test_curator_thread_model_routing import (
+        _EchoBackend,
+        _routing,
+        _service,
+        _two_threads,
+    )
 
     root = tmp_path / owner
     store, first, second, messages = _two_threads(root)
@@ -341,3 +346,104 @@ def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, m
             release.set()
         assert future.result(3).status == "not_due"
         assert state == service.state_store.restart_lease_snapshot()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_successor_rechecks_timed_out_inventory_before_retiring_locks(tmp_path, monkeypatch, changed):
+    import json
+    from functools import partial
+
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.gateway_parts import standalone_stop_writer as writer
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import StopInventoryBlocked
+    from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _turn_lock
+
+    case = stopped_home(tmp_path, monkeypatch)
+    cleanup = {**json.loads(case.old_raw)["standalone_stop"]["cleanup"], "surviving_background_sessions": 0}
+
+    def expired(home):
+        raise StopInventoryBlocked("stop_inventory_deadline", "重新盘点", "canonical_sources")
+
+    with standalone_lifecycle_guard(case.paths.root) as held, monkeypatch.context() as patch:
+        patch.setattr(writer, "prepare_standalone_read_facilities", expired)
+        state = writer.record_standalone_stop(case.context, held, cleanup)
+    fact = state["standalone_stop"]
+    assert fact["sources"] is None and fact["blockers"][0]["reason"] == "stop_inventory_deadline"
+    _, identity = _old_birth(True)
+    state.update(pid=identity["pid"], process_identity=identity)
+    fact.update(process_identity=identity)
+    io.write_json_file_atomic(case.paths.state, state)
+    entered, resume = Event(), Event()
+    inventory = writer.standalone_inventory
+    workers = []
+
+    def inventory_pass(*args, **kwargs):
+        from threading import current_thread
+
+        result = inventory(*args, **kwargs)
+        if not workers:
+            workers.append(current_thread())
+            entered.set()
+            assert resume.wait(5)
+        elif changed:
+            result["diagnostics"]["changed"] = True
+        return result
+
+    monkeypatch.setattr(writer, "standalone_inventory", inventory_pass)
+    with standalone_lifecycle_guard(case.paths.root) as held, io.gateway_lock_retirement_scope(
+        case.paths, held, recheck_inventory=partial(writer.recheck_stop_inventory, case.paths, case.config),
+    ) as drained:
+        try:
+            assert not drained and entered.wait(5)
+            assert not io.gateway_lock_writers_drained(case.paths)
+            with io.gateway_turn_transition(case.paths, "pending"):
+                assert _turn_lock(case.paths, "pending").is_file()
+        finally:
+            resume.set()
+        workers[0].join(5)
+        assert not workers[0].is_alive()
+        assert io.gateway_lock_writers_drained(case.paths) is not changed
+        with io.gateway_turn_transition(case.paths, "pending"):
+            io.write_json_file_atomic(case.paths.terminal / "pending.json", {
+                "id": "pending", "schema_version": "gateway_terminal_request.v1",
+                "status": "done", "turn_phase": "closed",
+            })
+            assert io.retire_gateway_turn_transition(case.paths, "pending") is not changed
+        assert _turn_lock(case.paths, "pending").exists() is changed
+    assert not io.gateway_lock_writers_drained(case.paths)
+
+
+@pytest.mark.parametrize("stage", ["validation", "digest"])
+def test_stop_budget_checked_inside_long_inventory_pass(monkeypatch, stage):
+    from agent_py_agent.agent.gateway_parts import standalone_runtime_inventory as inventory
+
+    expired = False
+
+    def deadline():
+        if expired:
+            raise inventory.StopInventoryBlocked("stop_inventory_deadline", "接班后重新核对")
+        return monotonic() + 1
+
+    class Rows(list):
+        def __iter__(self):
+            nonlocal expired
+            for index in range(4096):
+                if index == 1:
+                    expired = True
+                assert index < 2048, "盘点到期后仍在读取后续记录"
+                yield {"task_id": str(index), "owner_id": "local/main"}
+
+    sample = {"tasks": [{"task_id": str(i), "owner_id": "普通用户"} for i in range(4096)]}
+    original_digest = inventory.responsibility_digest(sample)
+    monkeypatch.setattr(inventory, "check_inventory_deadline", deadline)
+    if stage == "digest":
+        assert inventory.responsibility_digest(sample) == original_digest
+    with pytest.raises(inventory.StopInventoryBlocked, match="stop_inventory_deadline"):
+        rows = dict.fromkeys(inventory._COLUMNS, ())
+        rows["tasks"] = Rows([None] * 4096)
+        if stage == "validation":
+            inventory._validate_runtime_rows(rows, "local/main")
+        else:
+            inventory.responsibility_digest(rows)

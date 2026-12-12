@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from types import SimpleNamespace
 
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.strict_json import load_strict_json
@@ -20,13 +21,13 @@ from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
 # LLM: 旧宿主尚存，native launcher不在此处假判dead；同进程调用只读原ledger，完整物理死亡必须后继fresh核。
 # 函数用途: 捕获正常停止时实际责任摘要和明确阻断，不把读取错误当空库存。
-def _stop_sources(context, home):
+def _stop_sources(context, home, *, check_launcher=False):
     try:
         prepare_standalone_read_facilities(home)
-        before = standalone_inventory(home, context.config, context.paths, check_launcher=False)
+        before = standalone_inventory(home, context.config, context.paths, check_launcher=check_launcher)
         open_calls = sum(record.status in {"started", "first_token"}
                          for _ledger, record, _retained in model_call_drain_snapshot())
-        after = standalone_inventory(home, context.config, context.paths, check_launcher=False)
+        after = standalone_inventory(home, context.config, context.paths, check_launcher=check_launcher)
         if before != after:
             raise StopInventoryBlocked("stop_sources_changed", "完成原责任收尾后正常停止。")
         blockers = [] if not open_calls else [{"reason": "model_calls_unsettled", "ref": "model_call_ledger"}]
@@ -38,6 +39,15 @@ def _stop_sources(context, home):
         return None, [{"reason": exc.reason, "ref": exc.ref}]
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return None, [{"reason": "stop_sources_unreadable", "ref": "canonical_sources"}]
+
+
+def recheck_stop_inventory(paths, config, original_home):
+    """旧进程退出后复核同一数据根，同时核启动者，不授予原停机清理权。"""
+    home = home_paths(configured_home_root(config)).root
+    if str(home) != original_home:
+        return None
+    sources, blockers = _stop_sources(SimpleNamespace(paths=paths, config=config), home, check_launcher=True)
+    return None if blockers else sources
 
 
 # LLM: 仅NORMAL_STOP_KINDS采集正常停机事实；planned_restart沿原持锁交接，不扫描库存；原state CAS保持。
@@ -64,6 +74,9 @@ def record_standalone_stop(context, lifecycle, cleanup):
             "cleanup": {key: cleanup[key] for key in ("drain_complete", "alive_threads", "interrupted_model_calls",
                 "host_shutdown_executors", "surviving_background_sessions")},
             "sources": sources, "blockers": blockers}
+    if blockers == [{"reason": "stop_inventory_deadline", "ref": "canonical_sources"}]:
+        # 进程内账本只在原代可见。后继只能补核磁盘，不能用自己的空账本替上代作证。
+        fact["model_calls_drained"] = not model_call_drain_snapshot()
     # LLM: 原state事务内重核完整raw与实际原锁，任何漂移不覆盖；只追加本次fact，不宣称physicalquiet。
     # 函数用途: 保存同一正常终止投影中的版本化来源。
     def update(current):

@@ -32,6 +32,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 from ..agent.auth.configuration import (
@@ -104,7 +105,10 @@ from ..agent.gateway_parts.restart_service import (
     restart_startup_timing,
 )
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
-from ..agent.gateway_parts.standalone_stop_writer import record_standalone_stop
+from ..agent.gateway_parts.standalone_stop_writer import (
+    recheck_stop_inventory,
+    record_standalone_stop,
+)
 
 # LLM: 就绪判据只有一份实现，位于 agent.gateway_parts.status_rendering：state/heartbeat 任一匹配 PID、
 #   且记录属于本次 spawn 的那一代（not_before − 容差）、且 status=running 才算就绪。这里只导入转发，
@@ -1867,7 +1871,9 @@ def _cmd_gateway_run_timed(args) -> int:
 
             require_standalone_sources(paths, lifecycle)
             # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
-            stack.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
+            stack.enter_context(gateway_lock_retirement_scope(
+                paths, lifecycle, recheck_inventory=partial(recheck_stop_inventory, paths, args._gateway_frozen_config),
+            ))
             with measure_restart_startup("db_open"):
                 _heal_runtime_db_before_agent(args)
             with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:
