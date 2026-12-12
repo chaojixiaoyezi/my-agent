@@ -277,6 +277,7 @@ def verify_model_read(operation, deadline):
                 if time.monotonic() < deadline:
                     continue
             exc._busy_retry_exhausted = True
+            exc.error_code = "LOCAL_MODEL_STORE_BUSY"
             raise
         check_stop()
         check_budget()

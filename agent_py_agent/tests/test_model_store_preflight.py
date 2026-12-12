@@ -142,3 +142,33 @@ def test_no_deadline_uses_default_budget(store):
     with recovery_guard.model_read_budget(deadline):
         assert recovery_guard.model_read_timeout_ms() == 250
     assert recovery_guard.model_read_timeout_ms() is None
+
+
+@pytest.mark.parametrize("error", [
+    sqlite3.OperationalError("capacity"), sqlite3.OperationalError("timeout"),
+    RuntimeDatabaseDeferred("sqlite_connection_capacity_process", effect_outcome="not_started"),
+    recovery_guard.RuntimeDatabaseRecoveryRequired("timeout"),
+])
+def test_local_error_never_retries_provider(error):
+    from agent_py_agent.agent.contracts.provider_error_classifier import ProviderFailureReason, classify_provider_error
+
+    result = classify_provider_error(error)
+    assert result.reason is ProviderFailureReason.UNKNOWN and not result.retryable
+    with pytest.raises(sqlite3.Error):
+        resume._raise_unless_provider_transient(error)
+
+
+def test_exhaustion_explains_local_pressure(store, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message, gateway_im_error_message
+    from agent_py_agent.agent.runtime_errors import fallback_error_code
+    from agent_py_agent.agent.settings.runtime_guard_config import RuntimeGuardPolicy
+
+    store.blocked_until = 5
+    monkeypatch.setattr(resume, "wait_interruptibly", lambda delay: pytest.fail("unexpected provider pause"))
+    with (provider_backoff.provider_retry_scope(slot_release=False) as scope,
+          retry.bind_retry_remaining(lambda: 0.51 - store.now), pytest.raises(sqlite3.Error) as caught):
+        resume.run_with_provider_transient_auto_resume(store.call, policy=RuntimeGuardPolicy())
+    assert not scope.failure_count and not scope.first_failed_wall and not store.sent
+    render = gateway_im_error_message if store.owner.startswith("feishu/") else gateway_client_error_message
+    message = render(fallback_error_code(caught.value))
+    assert "本地" in message and "未发送" in message and "继续" in message
