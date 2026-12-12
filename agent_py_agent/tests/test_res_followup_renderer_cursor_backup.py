@@ -1,4 +1,4 @@
-"""缺失终态、显式审计缺口与备份清单的故障边界；仅操作临时目录。"""
+"""缺失终态与显式审计缺口的故障边界；仅操作临时目录。"""
 from __future__ import annotations
 
 import inspect
@@ -11,11 +11,6 @@ import pytest
 from agent_py_agent.agent.gateway_parts import response_renderer as renderer
 from agent_py_agent.agent.memory_store import curator_audit_cursor as audit
 from agent_py_agent.agent.memory_store.curator_inputs import _audit_input, _collect_audit
-from agent_py_agent.agent.user_space.home_backup import (
-    create_home_backup_snapshot,
-    restore_home_backup_snapshot_checked,
-    verify_home_backup_snapshot,
-)
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.tests.support.curator_scan_cases import make_audit
 
@@ -168,82 +163,3 @@ def test_empty_cursor_is_not_an_operator_gap(tmp_path, caplog):
     with pytest.raises(ValueError, match="owner or cursor"):
         _accept_gap(request, expected_root=root, expected_cursor="")
     assert "AUDIT_CURSOR_GAP_ACCEPTED" not in caplog.text
-
-
-def _backup_case(tmp_path):
-    home = ensure_my_agent_home(tmp_path / "home")
-    live = home.owner_memory_dir / "note.md"
-    live.parent.mkdir(parents=True, exist_ok=True)
-    live.write_text("original backup content", encoding="utf-8")
-    snapshot = create_home_backup_snapshot(home, reason="synthetic recovery test")
-    live.write_text("current live content must survive refusal", encoding="utf-8")
-    return home, snapshot.backup_dir, live
-
-
-@pytest.mark.parametrize("fault", ["missing", "directory", "corrupt_manifest", "missing_checksums", "bad_checksums", "wrong_mode"])
-def test_invalid_snapshot_manifest_refuses_checked_restore_without_live_writes(tmp_path, fault):
-    home, backup, live = _backup_case(tmp_path)
-    path = backup / "manifest.json"
-    manifest = json.loads(path.read_text())
-    if fault in {"missing", "directory"}:
-        path.unlink()
-        if fault == "directory":
-            path.mkdir()
-    elif fault == "corrupt_manifest":
-        path.write_text("{")
-    else:
-        if fault == "missing_checksums":
-            manifest.pop("checksums")
-        elif fault == "bad_checksums":
-            manifest["checksums"] = []
-        else:
-            manifest["mode"] = "manifest_only"
-        path.write_text(json.dumps(manifest))
-    before = live.read_bytes()
-    verdict = verify_home_backup_snapshot(backup)
-    assert verdict.ok is False and verdict.checked == 0
-    assert verdict.mismatches == ("manifest.json",)
-    with pytest.raises(ValueError, match="拒绝恢复"):
-        restore_home_backup_snapshot_checked(home, backup)
-    assert live.read_bytes() == before
-
-
-@pytest.mark.parametrize("fault", ["empty_checksums", "older_subset", "unlisted_payload"])
-def test_every_payload_requires_a_manifest_checksum_before_restore(tmp_path, fault):
-    home, backup, live = _backup_case(tmp_path)
-    manifest_path = backup / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    relative = str(live.relative_to(home.root))
-    if fault == "unlisted_payload":
-        relative = "unlisted/payload.txt"
-        payload = backup / "files" / relative
-        payload.parent.mkdir(parents=True)
-        payload.write_text("unverified payload", encoding="utf-8")
-    elif fault == "empty_checksums":
-        manifest["checksums"] = {}
-    else:
-        manifest["checksums"].pop(relative)
-    manifest_path.write_text(json.dumps(manifest))
-    before = live.read_bytes()
-    verdict = verify_home_backup_snapshot(backup)
-    assert verdict.ok is False and relative in verdict.mismatches
-    with pytest.raises(ValueError, match="拒绝恢复"):
-        restore_home_backup_snapshot_checked(home, backup)
-    assert live.read_bytes() == before
-    assert not (home.root / "unlisted/payload.txt").exists()
-
-
-def test_valid_empty_snapshot_remains_valid(tmp_path):
-    backup = tmp_path / "empty-snapshot"
-    backup.mkdir()
-    (backup / "manifest.json").write_text(json.dumps({"mode": "snapshot", "checksums": {}}))
-    verdict = verify_home_backup_snapshot(backup)
-    assert verdict.ok is True and verdict.checked == 0 and verdict.mismatches == ()
-
-
-def test_intact_snapshot_still_restores_the_verified_original_content(tmp_path):
-    home, backup, live = _backup_case(tmp_path)
-    assert verify_home_backup_snapshot(backup).ok is True
-    result = restore_home_backup_snapshot_checked(home, backup)
-    assert str(live) in result.restored_paths
-    assert live.read_text(encoding="utf-8") == "original backup content"

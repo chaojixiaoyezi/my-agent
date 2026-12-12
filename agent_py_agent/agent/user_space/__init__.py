@@ -17,8 +17,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "MainContextBundleResult": ("context_bundle", "MainContextBundleResult"),
     "build_main_context_bundle": ("context_bundle", "build_main_context_bundle"),
     "latest_main_context_bundle_path": ("context_bundle", "latest_main_context_bundle_path"),
-    "HomeBackupManifest": ("home_backup", "HomeBackupManifest"),
-    "create_home_backup_manifest": ("home_backup", "create_home_backup_manifest"),
     "HomeIndexRebuildResult": ("home_index_rebuild", "HomeIndexRebuildResult"),
     "rebuild_home_indexes": ("home_index_rebuild", "rebuild_home_indexes"),
     "AgentIndexRef": ("home_indexes", "AgentIndexRef"),

@@ -71,7 +71,6 @@ def test_home_doctor_reports_backup_requests_and_grants(tmp_path: Path) -> None:
         CreateCapabilityRequest,
         create_capability_request,
     )
-    from agent_py_agent.agent.user_space.home_backup import create_home_backup_snapshot
     from agent_py_agent.agent.user_space.home_doctor import build_home_doctor_report
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.temporary_grants import (
@@ -81,7 +80,9 @@ def test_home_doctor_reports_backup_requests_and_grants(tmp_path: Path) -> None:
 
     home = ensure_my_agent_home(tmp_path)
     now = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    create_home_backup_snapshot(home, reason="doctor")
+    manifest = home.system_backups_dir / "backup_20260601T000000Z" / "manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text('{"mode":"snapshot","reason":"doctor"}', encoding="utf-8")
     create_capability_request(
         home,
         CreateCapabilityRequest(
