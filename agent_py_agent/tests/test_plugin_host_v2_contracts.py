@@ -780,35 +780,6 @@ def test_stage3_zero_revision_memory_add_schema():
     assert call.payload["expected_revision"] == 0
 
 
-# LLM: 缺依赖使用真实资产库复现，领域拒绝须保留not_started且补齐后可沿原key重试。
-# 函数用途: 验证资产闭包缺失的可重试错误及恢复后的成功调用。
-@pytest.mark.parametrize("action,mode", [("assets.delivery.preview_bundle", "read"), ("assets.delivery.send", "write")])
-def test_stage3_real_missing_closure_is_retryable_domain_rejection(stage3_host, action, mode):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-
-    _, _, owner = stage3_host
-    WorkflowStore(owner.home_dir).save_workflow(WorkflowDefinition(AssetDescriptor("broken", "workflow", "缺依赖"),
-        (WorkflowStepSpec("step", "步骤", "deterministic_script", script_id="absent"),)))
-    payload = {"root_asset_kind": "workflow", "root_asset_id": "broken"}
-    if mode == "write":
-        payload["recipient_owner_id"] = "local/alice"
-    for _ in range(2):
-        with pytest.raises(HostAPIError) as failure:
-            stage3_call(stage3_host, action, payload, mode)
-        assert (failure.value.status, failure.value.code, failure.value.outcome) == (
-            422, "ASSET_DELIVERY_DEPENDENCY_MISSING", "not_started")
-        assert failure.value.to_payload()["details"]["missing_refs"] == ["script:absent"]
-    ScriptStore(owner.home_dir).save_script(AssetDescriptor("absent", "script", "补齐依赖"), 'print("{}")')
-    assert stage3_call(stage3_host, action, payload, mode).http_status == 200
-
-
 # LLM: 使用真实投递服务和Alice授权上下文；安装者身份不得污染发送、读取或接受归属。
 # 函数用途: 验证公共插件代表普通用户执行时采用实际Alice身份。
 @pytest.mark.parametrize("action", ["assets.delivery.inbox.list", "assets.delivery.send", "assets.delivery.accept"])

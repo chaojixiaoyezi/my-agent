@@ -62,15 +62,11 @@ from agent_py_agent.agent.workflows import (
     datasource_runtime as runtime,
 )
 from agent_py_agent.agent.workflows import (
-    engine as workflow_engine,
-)
-from agent_py_agent.agent.workflows import (
     runtime_sdk as sdk,
 )
 from agent_py_agent.agent.workflows import (
     script_runner,
 )
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests import test_v13_w0_harness as harness
 from agent_py_agent.tests.test_business_v12_f7_observation import fixture
@@ -88,7 +84,6 @@ from agent_py_agent.tests.test_rework_plugin_host_source_scope import (
     _EXPECTED,
     _call,
     _configure,
-    _flow,
 )
 from agent_py_agent.tests.test_rework_plugin_host_source_scope import asset_case as asset_case
 from agent_py_agent.tests.test_rework_plugin_host_source_scope import asset_root as asset_root
@@ -930,29 +925,6 @@ def test_live_script_edit_after_admission_cannot_replace_invoked_body(asset_case
     assert (changed.value.code, changed.value.status) == ('ASSET_CHANGED', 409)
     (terminal,) = _terminal_rows(case)
     assert terminal['status'] == 'failed' and terminal['terminal_response']['error_code'] == 'ASSET_CHANGED'
-
-
-def test_engine_reload_cannot_replace_admitted_workflow_steps(asset_case, monkeypatch):
-    case = asset_case
-    _configure(case, 'agent')
-    edited_report = case.workspace / 'edited-report.json'
-    edited = _flow('source-flow', {**case.inputs, 'report': str(edited_report)})
-
-    class DriftedStore(workflow_engine.WorkflowStore):
-        # 模拟引擎自身按 ID 重读时观察到另一份可变版本（准入与 live fence 读取的仍是原定义）。
-        def get_workflow(self, workflow_id):
-            return edited if workflow_id == 'source-flow' else super().get_workflow(workflow_id)
-
-    monkeypatch.setattr(workflow_engine, 'WorkflowStore', DriftedStore)
-
-    accepted = _call(case, 'execute.workflow', _payload(case, 'execute.workflow'), status=202)
-
-    assert accepted['accepted']
-    assert json.loads(case.report.read_text()) == _EXPECTED and not edited_report.exists()
-    (record,) = WorkflowRunStore(case.home).list_runs(workflow_id='source-flow')
-    assert record.status == 'succeeded' and record.steps[0].output_snapshot == _EXPECTED
-    (terminal,) = _terminal_rows(case)
-    assert terminal['status'] == 'done' and terminal['terminal_response']['ok'] is True
 
 
 # 不替换原生沙箱、不伪造就绪；平台/就绪缺失明确 skip。

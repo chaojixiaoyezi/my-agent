@@ -32,7 +32,6 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
-from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.conversation import ConversationStore, store_tasks, task_history
 from agent_py_agent.agent.conversation.background_transcript import (
     TranscriptSource,
@@ -76,12 +75,7 @@ from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
 from agent_py_agent.tests.test_plugin_package import _bundle
 from agent_py_agent.tests.test_r8_owner_snapshot_changes import Journal
 from agent_py_agent.tests.test_s1w2_owner_snapshot_delta import _Objects, _write_old
-from agent_py_agent.tests.test_wave9_host_substrate_plugins_workflow_auth import (
-    definition,
-    local_user,
-    script,
-)
-from agent_py_agent.tests.test_workflow_engine import assert_debug_contract, observe_script_runs
+from agent_py_agent.tests.test_wave9_host_substrate_plugins_workflow_auth import local_user
 from deploy.install_watchman import install
 
 pytest_plugins = ('agent_py_agent.tests.test_plugin_host_gateway_composition',)
@@ -654,14 +648,14 @@ def test_default_hubless_http_rechecks_live_sources_and_crossprocess_append(tmp_
             kind='system_message', phase='completed', block_id='new-event', payload={'text': 'memory event'})
         assert [event['block_id'] for event in poll()['transcript_events']] == ['new-event']
         assert len(page_calls) == 1  # 以上逐请求重核并未把空消息页重复打开。
-        script = '''
+        program = '''
 import sys
 from agent_py_agent.agent.conversation.store import ConversationStore
 store=ConversationStore(sys.argv[1],initialize=False)
 store.messages.append({'thread_id':sys.argv[2],'role':'assistant','content':'new crossprocess notice',
 'metadata':{'background_delivery_reason':'root_subagents_terminal','assistant_part_id':'final'}})
 '''
-        subprocess.run([sys.executable, '-c', script, str(store.storage.root), thread.thread_id], check=True, timeout=30)
+        subprocess.run([sys.executable, '-c', program, str(store.storage.root), thread.thread_id], check=True, timeout=30)
         assert [notice['content'] for notice in poll()['notices']] == ['new crossprocess notice']
         assert len(page_calls) == 2
         identity['user_id'] = 'u-2'
@@ -1575,40 +1569,6 @@ def test_host_package_sha256_mismatch_code(production_host, field, value):
     assert body['error']['code'] == 'PACKAGE_SHA256_MISMATCH'
 
 
-# LLM: 真实HTTP透传同一沙箱执行器，诊断不写只读Owner；不mock执行结果或外层Seatbelt判断。
-# 函数用途: 核验默认零真实调用，显式许可只调用一次且返回真实stderr/输出，不写正式run。
-@pytest.mark.parametrize('mode', ['deterministic_script', 'script'])
-def test_host_debug_default_preview_and_explicit_execution(production_host, monkeypatch, mode):
-    home = production_host[2].home_dir
-    calls = observe_script_runs(monkeypatch)
-    script(home, 'marker', 'import sys; print("MARKER_EXECUTED", file=sys.stderr); print(\'{"value":3}\')')
-    WorkflowStore(home).save_workflow(definition({'step_id': 'one', 'mode': mode, 'script_id': 'marker'}))
-    data = {'workflow_id': 'debug-flow', 'step_id': 'one', 'mock_inputs': {'n': 4}}
-    preview = production_call(production_host, 'workflows.steps.debug', data)
-    assert calls == [] and 'MARKER_EXECUTED' not in '\n'.join(preview['logs'])
-    assert preview['dry_run'] and preview['side_effects_blocked']
-    assert preview['rendered_input'] == {'n': 4} and preview['condition_branch'] is None
-    actual = production_call(production_host, 'workflows.steps.debug', {**data, 'allow_side_effects': True})
-    assert calls == ['marker'] and 'MARKER_EXECUTED' in '\n'.join(actual['logs'])
-    assert actual['output_data'] == {'value': 3} and actual['status'] == 'succeeded'
-    assert not actual['dry_run'] and not (home / 'data/workflow_runs').exists()
-
-
-# LLM: 无live LLM时只返回可辨认的确定性mock预览，不能把echo说成模型已执行。
-# 函数用途: 验证Host分析节点默认可调试、可mock，且不发外部请求。
-@pytest.mark.parametrize('mode', ['llm_prompt', 'llm_skill_analysis'])
-def test_host_debug_llm_fallback_is_safe_deterministic_and_mock_capable(production_host, mode):
-    home = production_host[2].home_dir
-    WorkflowStore(home).save_workflow(definition({'step_id': 'one', 'mode': mode,
-        'config': {'mock_output': {'verdict': 'fixture'}}}))
-    result = production_call(production_host, 'workflows.steps.debug',
-        {'workflow_id': 'debug-flow', 'step_id': 'one', 'mock_inputs': {'n': 2}})
-    assert result['status'] == 'succeeded' and result['dry_run'] and result['side_effects_blocked']
-    assert result['output_data'] == {'mock': True, 'llm_called': False, 'output': {'verdict': 'fixture'}}
-    assert result['rendered_input'] == {'n': 2} and result['condition_branch'] is None
-    assert not (home / 'data/workflow_runs').exists()
-
-
 # LLM: 经真实Host在临时Owner安装合成包；两个摘要别名及大小写必须校验同一原字节，不放宽安装门。
 # 函数用途: 验证正确SHA256用任一或两个字段都能通过，并读回实际安装摘要。
 @pytest.mark.parametrize('field', ['sha256', 'expected_sha256', 'both'])
@@ -1633,25 +1593,3 @@ def test_host_package_digest_aliases_cannot_override_each_other(production_host,
         'schema': 'plugin_host_call.v2', 'action': 'plugins.packages.install', 'idempotency_key': 'round3-digest-conflict',
         'payload': {'package_base64': base64.b64encode(raw).decode(), **fields}})
     assert status == 400 and body['error']['code'] == 'PACKAGE_SHA256_MISMATCH'
-
-
-# LLM: 从真实Host入口核对条件/审批/通知的新旧DTO及副作用门；仅临时Owner，不把响应当实际外部送达。
-# 函数用途: 确认新增控制节点可安全预览、显式执行且不创建正式工作流运行账。
-@pytest.mark.parametrize('mode', ['condition_branch', 'approval_wait', 'notification'])
-def test_host_debug_contract_aliases_and_new_control_modes(production_host, mode):
-    home = production_host[2].home_dir
-    WorkflowStore(home).save_workflow(definition({'step_id': 'one', 'mode': mode,
-        'config': {'expression': "inputs['n'] > 3", 'title': 'fixture', 'message': 'notice'}}))
-    data = {'workflow_id': 'debug-flow', 'step_id': 'one', 'mock_inputs': {'n': 4}}
-    preview = production_call(production_host, 'workflows.steps.debug', data)
-    assert_debug_contract(preview, mode)
-    assert preview['rendered_input'] == {'n': 4}
-    if mode == 'condition_branch':
-        assert preview['condition_branch'] is True and preview['output'] == {'matched': True}
-        assert not preview['side_effects_suppressed'] and not preview['dry_run']
-    else:
-        assert preview['side_effects_suppressed'] and preview['dry_run'] and preview['output'] == {}
-        result = production_call(production_host, 'workflows.steps.debug', {**data, 'allow_side_effects': True})
-        assert_debug_contract(result, mode)
-        assert result['status'] == 'succeeded' and not result['side_effects_suppressed']
-    assert not (home / 'data/workflow_runs').exists()

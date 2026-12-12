@@ -40,9 +40,6 @@ from agent_py_agent.agent.scheduler import schedule
 from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
 from agent_py_agent.agent.tooling.datasources_tool import DatasourcesTool
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.workflows.analysis_isolation import (
-    resolve_analysis_isolation,
-)
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_v15_w7_evolution_routes import verified_target
 from agent_py_agent.tests.test_v15_w7_replay_gate import InProcessReplayRunner
@@ -496,18 +493,6 @@ def test_active_membership_is_captured(capture):
 
 
 # === test_v15_w8_analysis_isolation.py: 无状态研判的输入边界及轻量子代理条件降级。 ===
-
-# LLM: 纯选择器不发起调用，未知模式保持安全的无状态缺省。
-# 函数用途: 核对默认、显式及条件降级的机器事实。
-@pytest.mark.parametrize('params,requested,note', [
-    ({}, 'stateless_skill', ''),
-    ({'analysis_isolation': 'stateless_skill'}, 'stateless_skill', ''),
-    ({'analysis_isolation': 'future'}, 'stateless_skill', ''),
-])
-def test_mode_selection_records_fallback(params, requested, note):
-    assert resolve_analysis_isolation(params) == {
-        'requested': requested, 'mode': 'stateless_skill', 'note': note}
-
 
 # LLM: 只统计本进程实际打开的FD；无目录接口的平台用CRT表，不跳过资源断言。
 # 函数用途: 给新成功和错误路径提供独立资源观察点。

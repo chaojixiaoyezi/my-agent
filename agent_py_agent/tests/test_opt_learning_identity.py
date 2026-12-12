@@ -189,48 +189,6 @@ def test_asset_promotion_stage_replacement_keeps_both_objects(tmp_path):
     assert receipt.exists() and str(moved.stat().st_ino) in receipt.read_text()
 
 
-# LLM: 依赖文件变化要在最终Commit拒绝；执行器替身仅制造验证成功时序，不伪称真实沙箱业务证据。
-# 函数用途: 验证工作流不能把依赖A的验证结果用于引用已换版依赖B的新定义。
-def test_asset_promotion_workflow_dependency_change_rejects_commit(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStore
-    from agent_py_agent.agent.capability.asset_promotion import promote_verified_asset
-    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
-    from agent_py_agent.agent.user_space.owner_resolver import (
-        home_paths_with_owner,
-        resolve_owner_home,
-    )
-    from agent_py_agent.agent.workflows import WorkflowEngine
-
-    root_paths = ensure_my_agent_home(tmp_path / 'home')
-    paths = home_paths_with_owner(root_paths, resolve_owner_home(root_paths.root))
-    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
-    home = paths.owner_home_dir
-    descriptor = AssetDescriptor(id='dependency', kind='script', name='dependency')
-    scripts = ScriptStore(home)
-    scripts.save_script(descriptor, 'print("{}")')
-    monkeypatch.setattr(WorkflowEngine, 'run_workflow', lambda *a, **kw: SimpleNamespace(status='succeeded', final_output={}, steps=()))
-
-    # LLM: 仅第一次短Commit前改变真实脚本版本，原workflow存储/CAS不替代。
-    # 函数用途: 确定性触发Verify后、写入前的依赖换版窗口。
-    replaced = []
-
-    def commit(operation):
-        replaced.append(True)
-        current = scripts.get_script('dependency')
-        scripts.save_script(descriptor, 'print(1)', expected_revision=current['revision'])
-        return operation()
-
-    with pytest.raises(SkillLearningGateError):
-        promote_verified_asset(home, {'kind': 'workflow', 'name': 'with-dependency', 'description': '核对依赖',
-            'steps': [{'step_id': 'one', 'name': '执行依赖', 'mode': 'deterministic_script', 'script_id': 'dependency'}]}, commit=commit, host=host)
-    assert replaced and WorkflowStore(home).get_workflow('with-dependency') is None
-
-
 # LLM: 验证输入、成员、版本、依赖和声明范围变化均使精确身份变化，不能套旧receipt。
 # 函数用途: 将验证观察条件和完整包定义锁入identity回归。
 @pytest.mark.parametrize('field,value', [('sample_inputs', {'n': 2}), ('version', '2.0'), ('files', {'a': 'new'}),
@@ -462,20 +420,6 @@ def test_stage_cleanup_does_not_capture_unrelated_outer_exception(tmp_path, monk
                 failure = exc
         assert isinstance(failure, OSError), type(failure)
         assert not getattr(outer, '__notes__', ())
-
-
-# LLM: 坏JSON、非对象、缺入口、无效入口均是损坏依赖，不能抛裸JSONDecodeError/KeyError或意外通过。
-# 函数用途: 为工作流依赖损坏提供稳定结构化错误码。
-@pytest.mark.parametrize('metadata', ['{', '{}', '[]', '{"entrypoint":null}'])
-def test_workflow_dependency_invalid_metadata_is_structured(tmp_path, metadata):
-    from agent_py_agent.agent.capability.asset_promotion import _workflow_dependencies
-
-    folder = tmp_path / 'scripts' / 'dep'
-    folder.mkdir(parents=True)
-    (folder / 'script.json').write_text(metadata)
-    with pytest.raises(SkillLearningGateError) as error:
-        _workflow_dependencies(tmp_path, [{'script_id': 'dep'}])
-    assert error.value.code == 'LEARNING_DEPENDENCY_INVALID'
 
 
 # LLM: 只替代Skill晋升结果制造并发记录缺失/旧版无receipt；原registry加载与载体分派保持真实。

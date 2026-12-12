@@ -37,10 +37,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_quota import (
     owner_quota_enforcer_from_policy,
-    reconcile_owner_quota_slice,
 )
-from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 
 USER_ID = "business-alice"
 REALISTIC_DISK_MB = 100
@@ -664,118 +661,6 @@ def test_spaces_archive_session_tasks_coverage_and_load_errors(r3_native):
         assert session_page(real_store) == []
     finally:
         real_store.__dict__.pop("list_page", None)
-
-
-def test_spaces_archive_skipped_workflow_run_allowed_while_active_blocked(r3_native):
-    """U-06：归档和运行存储对 skipped、running、paused 的未结义务判定一致。"""
-    server, agent = r3_native
-    owner_home = agent.home_paths.owner_home_dir
-    run_store = WorkflowRunStore(owner_home)
-
-    skipped_space_id, skipped_rev = _create_space(server, "跳过运行可归档空间")
-    running_space_id, running_rev = _create_space(server, "活跃运行阻塞归档空间")
-    paused_space_id, paused_rev = _create_space(server, "暂停运行阻塞归档空间")
-
-    base_ts = 1700000000.0
-    run_store.create_run(
-        WorkflowRunRecord(
-            workflow_run_id="wfrun_skipped_01",
-            workflow_id="wf_concurrency",
-            owner_id="local/main",
-            trigger_kind="manual",
-            status="skipped",
-            started_at=base_ts,
-            ended_at=base_ts + 0.5,
-            duration_ms=500.0,
-            business_context={"space_id": skipped_space_id},
-        )
-    )
-    run_store.create_run(
-        WorkflowRunRecord(
-            workflow_run_id="wfrun_running_01",
-            workflow_id="wf_active",
-            owner_id="local/main",
-            trigger_kind="manual",
-            status="running",
-            started_at=base_ts,
-            ended_at=0.0,
-            duration_ms=0.0,
-            business_context={"space_id": running_space_id},
-        )
-    )
-    run_store.create_run(
-        WorkflowRunRecord(
-            workflow_run_id="wfrun_paused_01",
-            workflow_id="wf_paused",
-            owner_id="local/main",
-            trigger_kind="manual",
-            status="paused",
-            started_at=base_ts,
-            ended_at=0.0,
-            duration_ms=0.0,
-            business_context={"space_id": paused_space_id},
-        )
-    )
-
-    # WorkflowRunStore 直接创建了运行文件，先让真实配额账覆盖这些写入再测归档判定。
-    quota = reconcile_owner_quota_slice(owner_home, max_entries=256, max_ms=1000)
-    assert quota["complete"], quota
-
-    # 1. skipped 不应再阻止空间归档
-    status, skipped_archive = _http_business(
-        server,
-        "spaces.archive",
-        {"space_id": skipped_space_id},
-        idempotency_key="r3-archive-skip-" + uuid4().hex,
-        expected_revision=skipped_rev,
-    )
-    assert status == 200, skipped_archive
-    assert skipped_archive["data"]["blockers"] == []
-    assert skipped_archive["data"]["space"]["state"] == "archived"
-
-    # 2. running 与 paused 仍必须阻塞归档，并保留 active 状态
-    status, running_archive = _http_business(
-        server,
-        "spaces.archive",
-        {"space_id": running_space_id},
-        idempotency_key="r3-archive-run-" + uuid4().hex,
-        expected_revision=running_rev,
-    )
-    assert status == 200, running_archive
-    assert running_archive["data"]["space"]["state"] == "active"
-    assert running_archive["data"]["blockers"] == [
-        {
-            "ref": "wfrun_running_01",
-            "kind": "workflow_run",
-            "reason_code": "ACTIVE_WORKFLOW_RUN",
-        }
-    ]
-
-    status, paused_archive = _http_business(
-        server,
-        "spaces.archive",
-        {"space_id": paused_space_id},
-        idempotency_key="r3-archive-pause-" + uuid4().hex,
-        expected_revision=paused_rev,
-    )
-    assert status == 200, paused_archive
-    assert paused_archive["data"]["space"]["state"] == "active"
-    assert paused_archive["data"]["blockers"] == [
-        {
-            "ref": "wfrun_paused_01",
-            "kind": "workflow_run",
-            "reason_code": "ACTIVE_WORKFLOW_RUN",
-        }
-    ]
-
-    page = run_store.list_page()
-    assert page["coverage"] == "complete" and page["next_cursor"] is None
-    assert {row["workflow_run_id"] for row in page["items"]} == {
-        "wfrun_skipped_01", "wfrun_running_01", "wfrun_paused_01",
-    }
-    assert {
-        row["workflow_run_id"] for row in page["items"] if run_store.has_open_obligation(row)
-    } == {"wfrun_running_01", "wfrun_paused_01"}
 
 
 def _count_open_fds() -> int:

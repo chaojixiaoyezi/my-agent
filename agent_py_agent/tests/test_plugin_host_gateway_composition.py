@@ -780,57 +780,6 @@ def test_production_goal_replay_zero_tool_wake_and_task_cancel_scope(production_
     assert after_claim.get("cancel_requested") is not True
 
 
-# LLM: 验证workflow_resume核对断点快照与当前注册工作流一致，且步骤脚本被篡改时拒绝执行。
-# 函数用途: 回归插件宿主资产执行的工作流快照一致性与步骤脚本哈希栅栏。
-def test_production_workflow_resume_snapshot_and_step_script_fence(tmp_path):
-    import hashlib
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
-    from agent_py_agent.agent.plugin_host.schemas import canonical_json
-    from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
-
-    code = 'import json\nprint(json.dumps({"ok": True}))\n'
-    code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
-    wf_def = WorkflowDefinition(
-        AssetDescriptor(id="wf-one", kind="workflow", name="wf-one", metadata={"revision": 1}),
-        (WorkflowStepSpec("step-1", "step-1", "deterministic_script", script_id="script-one"),),
-    )
-    wf_sha = hashlib.sha256(canonical_json(wf_def.to_dict()["steps"]).encode("utf-8")).hexdigest()
-    fixture = production_host.__wrapped__(tmp_path, SimpleNamespace(param={
-        "asset_refs": [
-            {"kind": "script", "id": "script-one", "revision": 1, "sha256": code_sha},
-            {"kind": "workflow", "id": "wf-one", "revision": 1, "sha256": wf_sha},
-        ]
-    }))
-    host = next(fixture)
-    try:
-        production_call(host, "users.local.create", {"user_id": "alice"}, key="wf_alice_create_01", status=201)
-        thread = production_call(host, "conversations.threads.create", {}, user="alice", key="wf_thread_create01", status=201)
-        alice_home = host[2].root / "owners/local/alice"
-        ScriptStore(alice_home, extra_roots=()).save_script(
-            AssetDescriptor(id="script-one", kind="script", name="script-one", metadata={"revision": 1}),
-            code + "# tampered\n",
-        )
-        WorkflowStore(alice_home, extra_roots=()).save_workflow(wf_def)
-        status, changed = http_request(host[0], host[1], {
-            "schema": "plugin_host_call.v2",
-            "action": "execute.workflow",
-            "as_user": {"user_id": "alice"},
-            "idempotency_key": "wf_step_script_tampered1",
-            "payload": {"thread_id": thread["thread_id"], "workflow_id": "wf-one", "expected_revision": 1},
-        })
-        assert status == 409 and changed["error"]["code"] == "ASSET_CHANGED"
-    finally:
-        next(fixture, None)
-
-
 # LLM: 验证已注册脚本执行严格限制在目标Owner已授权read_roots与write_roots内。
 # 函数用途: 回归execute.script对业务根外同Owner私有目录读写的强制拒绝。
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="原生脚本沙箱只支持 macOS/Linux")

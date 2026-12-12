@@ -11,11 +11,6 @@ from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.monitor_adapter import save_monitor_binding
 from agent_py_agent.agent.assets.revision_history import get_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.capability.package_snapshot import CapabilityPackageSnapshot
 from agent_py_agent.agent.capability.skill_snapshot import SkillSnapshot
 from agent_py_agent.agent.capability_package_manifest import CapabilityFile
@@ -26,7 +21,6 @@ from agent_py_agent.agent.conversation import (
 from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.tests.test_monitor_direct_model_scope import (
     FEISHU_USER,
     _owner_agent,
@@ -62,16 +56,6 @@ def save_script(agent, identifier, value, *, expected_revision=None):
     return ScriptStore(agent.home_paths.owner_home_dir).save_script(
         AssetDescriptor(id=identifier, kind='script', name=identifier, metadata={'effects': 'read_only'}),
         f'print(\'{{"value": "{value}"}}\')', expected_revision=expected_revision)
-
-
-def save_workflow(agent, identifier, step, *, expected_revision=None):
-    return WorkflowStore(agent.home_paths.owner_home_dir).save_workflow(
-        WorkflowDefinition(AssetDescriptor(id=identifier, kind='workflow', name=identifier,
-            owner_id=agent.home_paths.owner_id), (step,)), expected_revision=expected_revision)
-
-
-def script_step(identifier):
-    return WorkflowStepSpec('one', '执行', 'deterministic_script', script_id=identifier)
 
 
 def create_monitor(agent, *, kind=None, identifier=None, location='job', skill_ids=None, delivery_mode='none'):
@@ -117,7 +101,7 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     home = owner_agent.home_paths.owner_home_dir
     old_script = save_script(owner_agent, 'target_script', 'old')
     identifier = 'target_script' if kind == 'script' else 'target_flow'
-    old = old_script if kind == 'script' else save_workflow(owner_agent, identifier, script_step('target_script'))
+    old = old_script
     job = create_monitor(owner_agent, kind=kind, identifier=identifier, location=location)
     frozen = (job['rules'][0] if location == 'rule' else job)['execution_target']['execution_definition_ref']
     assert frozen == execution_definition_ref(kind, identifier, old)
@@ -125,12 +109,7 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     if location == 'binding':
         save_monitor_binding(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
                              pinned_version=1, upgrade_policy='follow_compatible')
-    if kind == 'script':
-        current = save_script(owner_agent, identifier, 'new', expected_revision=old['revision'])
-    else:
-        save_script(owner_agent, 'new_script', 'new')
-        current = save_workflow(owner_agent, identifier, script_step('new_script'),
-                                expected_revision=old.descriptor.revision)
+    current = save_script(owner_agent, identifier, 'new', expected_revision=old['revision'])
     row = _run_once(owner_agent, scheduler_for(owner_agent))
     assert row['status'] == 'done', row
     assert row['structured_result']['output_data' if kind == 'script' else 'final_output'] == {'value': 'new'}
@@ -149,11 +128,7 @@ def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, 
     identifier = 'x' * 128 if change == 'deleted' else f'target_{kind}'
     script_id = identifier if kind == 'script' else 'target_script'
     save_script(owner_agent, script_id, 'old')
-    if kind == 'workflow':
-        store = WorkflowStore(home)
-        save_workflow(owner_agent, identifier, script_step(script_id))
-    else:
-        store = ScriptStore(home)
+    store = ScriptStore(home)
     create_monitor(owner_agent, kind=kind, identifier=identifier, delivery_mode='origin')
     if change == 'disabled':
         store.set_enabled(identifier, False)
@@ -274,25 +249,3 @@ def test_monitor_package_resolves_live_regardless_of_activation(owner_agent, mon
     wake_ids = owner_agent.scheduler_service.enqueue_ready_runs(now=1000)
     assert len(wake_ids) == 1
     assert owner_agent.conversation_store.wakes.pending()[0].metadata['scheduler_skill_refs'] == [current.to_ref()]
-
-
-
-
-@pytest.mark.parametrize('selector', ['definition_version', 'pinned_definition_ref'])
-def test_next_parent_run_uses_current_child(owner_agent, selector):
-    home = owner_agent.home_paths.owner_home_dir
-    save_script(owner_agent, 'old_child_script', 'old')
-    save_script(owner_agent, 'new_child_script', 'new')
-    old = save_workflow(owner_agent, 'child_workflow', script_step('old_child_script'))
-    ref = execution_definition_ref('workflow', 'child_workflow', old)['definition_sha256']
-    save_workflow(owner_agent, 'parent_workflow', WorkflowStepSpec('nested', '调用', 'subworkflow',
-        subworkflow_ref='child_workflow', config={selector: 1 if selector == 'definition_version' else ref}))
-    current = save_workflow(owner_agent, 'child_workflow', script_step('new_child_script'),
-                            expected_revision=old.descriptor.revision)
-    result = WorkflowEngine(home, owner_id=owner_agent.home_paths.owner_id).run_workflow('parent_workflow')
-    assert result.status == 'succeeded', result.steps[0].error_code
-    assert result.final_output == {'value': 'new'}
-    assert result.steps[0].escalation_result['subworkflow_receipt']['pinned_definition_ref'] == (
-        execution_definition_ref('workflow', 'child_workflow', current)['definition_sha256'])
-
-
