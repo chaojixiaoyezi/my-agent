@@ -218,10 +218,13 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
         lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
         directory_options = {"read_only": True} if existing_parent else {}
+        lock_attempts: list[int] = []
         with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(
                 path, **directory_options) as (parent_fd, verify), locked_json_path(
                 path, blocking=blocking, **lock_options,
-                birth_commit=(lambda _: _existing_parent_lock(path, parent_fd, verify)) if existing_parent else None):
+                birth_commit=(lambda _: _existing_parent_lock(path, parent_fd, verify)) if existing_parent
+                else ((lambda fallback: _parent_fd_lock_birth(parent_fd, path.name + ".lock", fallback, lock_attempts))
+                      if parent_fd is not None else None)):
             entered_lock = True
             try:
                 check_io_deadline(deadline)
@@ -302,6 +305,22 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         if not entered_lock and not isinstance(error, BlockingIOError):
             # 父链验证失败仍须收回旧连接。未获得路径锁或已有截止的调用方没有该租约。
             discard_budgeted_writer(path)
+        raise
+
+
+def _parent_fd_lock_birth(parent_fd: int, leaf: str, fallback, attempts: list[int]) -> int:
+    from ..common.nofollow_fs import _open_lock_leaf
+
+    attempts.append(1)
+    if len(attempts) > 1:
+        return fallback()
+    descriptor = _open_lock_leaf(parent_fd, leaf, exclusive=False)
+    try:
+        if os.fstat(descriptor).st_mode & 0o077:
+            os.fchmod(descriptor, 0o600)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
         raise
 
 

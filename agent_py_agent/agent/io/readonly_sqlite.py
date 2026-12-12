@@ -12,6 +12,7 @@ from pathlib import Path
 from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
 from ..common.json_io import check_io_deadline
 from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
+from .verified_read_cache import _directory_real_path
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
@@ -230,7 +231,8 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
             if trusted.st_mode & forbidden:
                 raise PermissionError("projection directory is no longer private")
 
-        verify()
+        if _directory_real_path(descriptor) != os.fsencode(str(path.parent)):
+            verify()
         yield descriptor, verify
     finally:
         for _directory, held in reversed(chain):
@@ -397,8 +399,10 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                         verify_read()
 
             native_timeout = max(0.0, timeout) if blocking else 0.0
+            connect_verified = False
 
             def connect():
+                nonlocal connect_verified
                 check_io_deadline(deadline)
                 budget = native_timeout if deadline is None or not blocking else max(0.0, deadline - time.monotonic())
                 uri = path.as_uri() + "?mode=ro"
@@ -432,6 +436,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                         raise
                     if cold_wal:
                         probe._verified_cold_wal = True
+                        connect_verified = True
                         return probe
                     try:
                         probe.close()
@@ -441,7 +446,11 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     check_io_deadline(deadline)
                 return sqlite3.connect(uri, uri=True, timeout=budget, factory=_ProjectionSQLiteConnection, **options)
 
+            opened_new = False
+
             def open_guarded():
+                nonlocal opened_new
+                opened_new = True
                 return guarded_runtime_connect(
                     path, connect, readonly_parent_fd=parent_fd, generation_present=generation_guarded,
                     readonly_reservation=lambda: reserve_readonly_sqlite_connection(path, deadline=capacity_deadline),
@@ -453,7 +462,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                                 if generation_guarded and not stable_wal_snapshot and deadline is None else None)
             with scoped_projection_read(path, open_guarded, generation=cache_generation) as db:
                 check_read_cancelled()
-                verify_read()
+                if opened_new and not connect_verified:
+                    verify_read()
                 check_io_deadline(deadline)
                 stage = "started"
                 try:

@@ -389,11 +389,17 @@ def _advance_managed_directory_stamp(
                    (f"{span.head}|{encoded}", span.expires))
 
 
-def _ready_scan_start(inbox: Path, stamp: str, deadline: float | None) -> str:
+def _ready_scan_start(inbox: Path, stamp: str, deadline: float | None, *, chains=None) -> str:
     sample = _pending_ready_directory_stamp(inbox)
     if sample is None or sample[0] != stamp:
         return stamp
     origin = stamp
+    if chains is not None:
+        for chain in chains:
+            if chain.head == stamp:
+                origin = chain.origin
+                break
+        return f"{stamp}|{sample[1]}|{origin}"
     try:
         with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
             for chain in _managed_directory_chains(db):
@@ -925,15 +931,36 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
 
 
 def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
-                     has_hints: bool, limit: int):
+                     has_hints: bool, limit: int, *, hint_names: tuple[str, ...] = ()):
     page = None
+    chains = None
+    prefetched_rows = None
+
+    def _prefetch_on_db(db, page_tuple):
+        sweep_row, audit_row, dirty_rows, audit_rows, is_settled = page_tuple
+        if is_settled:
+            return None, None
+        loaded_chains = tuple(_managed_directory_chains(db))
+        loaded_rows = None
+        cand_names = tuple(dict.fromkeys((*hint_names, *dirty_rows, *audit_rows)))
+        scan_val, cookie_val, complete_val = sweep_row
+        stamp_val = scan_val.partition("|")[0]
+        rescan_val = complete_val and cookie_val == "managed" and audit_row[1] <= now and not audit_row[0]
+        will_scan_dir = (complete_val and (stamp_val != current or rescan_val)) or (not complete_val)
+        if not will_scan_dir and cand_names:
+            loaded_rows = {row[0]: row[1:] for row in db.execute(
+                f"""SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests
+                    WHERE name IN ({','.join('?' for _ in cand_names)})""", cand_names)}
+        return loaded_chains, loaded_rows
+
     if db_path.exists():
         try:
             with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
                 if db.execute("PRAGMA user_version").fetchone() == (3,):
                     page = _ready_page_rows(db, current, now, has_hints, limit)
                     if _has_backoff_extension(db) and projection_uses_wal(db):
-                        return (*page, False)
+                        chains, prefetched_rows = _prefetch_on_db(db, page)
+                        return (*page, False, chains, prefetched_rows)
         except ProjectionReadUnavailableError as exc:
             if exc.reason != "sqlite_hot_journal":
                 raise
@@ -947,9 +974,11 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
             migrating = advance_backoff_migration(db)
     budget.check("snapshot")
     if page is not None:
-        return (*page, migrating)
+        return (*page, migrating, chains, prefetched_rows)
     with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-        return (*_ready_page_rows(db, current, now, has_hints, limit), migrating)
+        page = _ready_page_rows(db, current, now, has_hints, limit)
+        chains, prefetched_rows = _prefetch_on_db(db, page)
+        return (*page, migrating, chains, prefetched_rows)
 
 
 def _ready_page_rows(db: sqlite3.Connection, current: str, now: float, has_hints: bool, limit: int):
@@ -1144,8 +1173,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
     with segment_stage("snapshot"):
-        sweep, audit, dirty, audit_names, settled, migrating = _read_ready_page(
-            db_path, budget, current, now, bool(hints), limit,
+        sweep, audit, dirty, audit_names, settled, migrating, chains, prefetched_rows = _read_ready_page(
+            db_path, budget, current, now, bool(hints), limit, hint_names=tuple(hints),
         )
     if settled:
         if not migrating and on_settled is not None:
@@ -1157,15 +1186,15 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     # 受管链无法区分恰好夹在规范写入采样窗口内的外部写入，下一轮审计重扫原目录。
     rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
     if (complete and (stamp != current or rescan)) or (not complete and not cookie):
-        scan, cookie, complete = _ready_scan_start(inbox, current, budget.deadline), "", False
+        scan, cookie, complete = _ready_scan_start(inbox, current, budget.deadline, chains=chains), "", False
         stamp = current
     budget.check("discover")
     with segment_stage("directory"):
         found, next_cookie, eof = directory_page(inbox, cookie, limit=limit) if not complete else ((), cookie, True)
     directory_names = tuple(name for name in found if name.endswith(".json") and _valid_leaf(name))
     names = tuple(dict.fromkeys((*hints, *dirty, *audit_names, *directory_names)))
-    rows = {}
-    if names:
+    rows = prefetched_rows if prefetched_rows is not None and not directory_names and complete else {}
+    if names and not rows and not (prefetched_rows is not None and not directory_names and complete):
         budget.check("snapshot")
         with segment_stage("row_lookup"), private_projection_connection(
                 db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
