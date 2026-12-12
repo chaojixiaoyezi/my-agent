@@ -169,30 +169,30 @@ def _read_artifact_runtime_policy(default_read_chars: int) -> ToolRuntimePolicy:
 class ReadArtifactTool(BaseTool):
     model_spec = ToolModelSpec(
         name="read_artifact",
-        description="显式读取已外置 tool-output artifact 的正文切片；不能读取任意文件路径。",
+        description="按回执引用分段读或搜索外置工具输出，勿填文件路径。",
         input_schema={
             "type": "object",
             "properties": {
                 "artifact_ref": {
                     "type": "string",
-                    "description": "工具结果给出的逻辑 artifact_ref（优先 scoped_call_id）；不要填写或猜内部文件路径。",
+                    "description": "回执的 artifact_ref，优先 scoped_call_id",
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "mode=slice 时从正文第几个字符开始读取，默认 0；head/tail/search 会忽略它。",
+                    "description": "仅 slice 用，字符偏移从 0 起",
                 },
                 "max_chars": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "最多读取多少字符；0 表示读取全部。",
+                    "description": "字符上限，0 读全部",
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["slice", "head", "tail", "search"],
-                    "description": "读取模式，默认 slice；tail 直接返回真实末尾且不再需要向后续读。",
+                    "description": "默认 slice，head 读开头，tail 读真实末尾",
                 },
-                "query": {"type": "string", "description": "mode=search 时要搜索的关键词。"},
+                "query": {"type": "string", "description": "search 的关键词"},
             },
             "required": ["artifact_ref"],
             "additionalProperties": False,

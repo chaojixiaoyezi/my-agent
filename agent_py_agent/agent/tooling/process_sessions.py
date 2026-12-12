@@ -57,10 +57,8 @@ class ProcessSessionTool(BaseTool):
     model_spec = ToolModelSpec(
         name="process_session",
         description=(
-            "管理 run_command(run_in_background=true) 启动的后台命令，"
-            "支持 list/status/wait/network_status/stop。session_id 是唯一稳定的管理句柄；"
-            "network_status 是宿主机对受管进程树的权威只读观测，run_command 沙箱可能看不到其中的监听 PID；"
-            "服务对外可达必须区分真实监听进程、主机防火墙与外部验证。"
+            "管理 run_command 后台命令。list 列出，status 查状态，wait 等待，stop 停止。"
+            "network_status 核对宿主监听和防火墙，对外可达需另验。"
         ),
         input_schema={
             "type": "object",
@@ -68,37 +66,34 @@ class ProcessSessionTool(BaseTool):
                 "action": {
                     "type": "string",
                     "enum": ["list", "status", "wait", "network_status", "stop"],
-                    "description": "后台进程动作。",
+                    "description": "后台操作",
                 },
                 "session_id": {
                     "type": "string",
-                    "description": (
-                        "status/wait/network_status/stop 所需的后台 session id；"
-                        "不要猜测或传操作系统 PID。"
-                    ),
+                    "description": "除 list 外必填后台 session_id，勿传 PID",
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": PROCESS_SESSION_PAGE_MAX,
-                    "description": "list 每页上限，默认 50。达到上限时复制 next_cursor 继续读取。",
+                    "description": "list 每页条数，默认 50",
                 },
                 "cursor": {
                     "type": "string",
                     "maxLength": 256,
-                    "description": "list 下一页的 next_cursor。若返回 cursor_generation_changed，从第一页重启读取。",
+                    "description": "list 续传 next_cursor，换代从头查",
                 },
                 "timeout_seconds": {
                     "type": "number",
                     "minimum": 0,
                     "maximum": _MAX_WAIT_SECONDS,
-                    "description": "请求等待秒数，默认30、协议最大600；宿主默认每片最多30秒后交回控制，届满不代表进程失败，保留原session_id继续查询或停止。",
+                    "description": "wait 秒数，默认 30。到时仍在运行则保留原句柄等通知",
                 },
                 "port": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65535,
-                    "description": "network_status 可选端口；填写后只核对这个端口是否由该受管进程监听。",
+                    "description": "network_status 只核对该端口",
                 },
             },
             "required": ["action"],

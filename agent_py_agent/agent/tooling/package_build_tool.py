@@ -82,21 +82,8 @@ class PackageBuildTool(BaseTool):
     model_spec = ToolModelSpec(
         name=PACKAGE_BUILD_TOOL,
         description=(
-            "仅在用户明确要求打包可分发能力包（CAPABILITY.md）或插件时使用；普通 Skill（SKILL.md）不走此工具，"
-            "原生固定脚本使用 scripts 工具。把整理好的目录打成能力包（kind=capability_pack，方法、模板、检查清单、离线小工具）或文件型插件包"
-            "（kind=plugin，要运行的程序/工具）。只打包、不安装：成功后回执给出 sha256、两个自动装开关的当前状态、"
-            "开关命令原文和下一步（用 package_install 传这个 sha256 安装）。source_dir 写目录路径：写文件回执里的相对路径"
-            "按当前工作目录算，也可以写绝对路径；目录要在你读得到的地方（任务工作区即可）；"
-            "能力包 declaration 至少写 plugin_id、version、summary、capability（description、keywords、entry_document），"
-            "files 可省（自动收录目录里的普通文件，隐藏文件与根目录 declaration.json 除外）。"
-            "summary、capability.description、capability.keywords 都用你和用户对话时用的语言写；原项目是另一种语言时两种都写"
-            "（如中文说明、中英文关键词），让目录展示和关键词推荐匹配用户的说法。插件 declaration 要写全（不读目录里的"
-            " declaration.json）：plugin_id、version、summary、entry、files（每项 path 与 executable）、platforms、actions、"
-            "default_action、tools、settings_schema，照内置技能 write-my-agent-plugin 的模板写，不带 events/tool_gates/permissions。"
-            "能力包可选 mcp_servers（只能一个服务）：写 name、root、entry（command 相对 root）、platforms、permissions.network、"
-            "tool_catalog（declared/pinned_on_enable）、tools，服务文件放 root 下，不用 npx/uvx 这类运行时下载代码的启动器。"
-            "origin 写学自哪里（仓库地址@提交，或“自己写的”），license 写来源的许可证。"
-            "文件里有密钥或模型读不到的文件会整包拒绝。"
+            "仅本机管理员按用户明确要求打包能力包（CAPABILITY.md）或插件，排除 SKILL.md 和 scripts。"
+            "先查 declaration 格式。只打包，安装另用 package_install 传回执的 sha256。"
         ),
         input_schema={
             "type": "object",
@@ -104,12 +91,24 @@ class PackageBuildTool(BaseTool):
                 "kind": {
                     "type": "string",
                     "enum": [KIND_CAPABILITY_PACK, KIND_PLUGIN],
-                    "description": "打包产物类型：capability_pack 表示方法/模板/检查清单能力包，plugin 表示可运行的文件型插件包",
+                    "description": "方法或模板选 capability_pack，可运行插件选 plugin",
                 },
-                "source_dir": {"type": "string", "description": "要打包的目录：写文件回执里的相对路径，或绝对路径"},
-                "declaration": {"type": "object", "description": "包声明（不含摘要和协议版本）"},
-                "origin": {"type": "string", "description": "学自哪里：仓库地址@提交，或“自己写的”"},
-                "license": {"type": "string", "description": "来源的许可证，如 MIT、Apache-2.0；自己写的填“自有”"},
+                "source_dir": {"type": "string", "description": "可读目录，相对当前目录或绝对路径。排除密钥和链接"},
+                "declaration": {
+                    "type": "object",
+                    "description": (
+                        "填 plugin_id、version、summary。能力包加 capability（description、keywords、entry_document），"
+                        "省略 files 自动收录普通文件，跳过隐藏项和根 declaration.json。"
+                        "summary、capability.description、capability.keywords 采用和用户对话时用的语言，"
+                        "原项目用另一种语言时写双语（如中英文），便于目录展示和关键词推荐。"
+                        "能力包可加一个 mcp_servers 服务，填 name、root、entry（command 相对 root）、platforms、"
+                        "permissions.network、tool_catalog（declared/pinned_on_enable）、tools，文件放 root 下，禁用 npx/uvx。"
+                        "插件按 write-my-agent-plugin 模板加 entry、files（path、executable）、platforms、actions、"
+                        "default_action、tools、settings_schema，勿带 events、tool_gates、permissions。"
+                    ),
+                },
+                "origin": {"type": "string", "description": "仓库地址@提交或“自己写的”"},
+                "license": {"type": "string", "description": "来源许可证或“自有”"},
             },
             "required": ["kind", "source_dir", "declaration", "origin", "license"],
             "additionalProperties": False,
@@ -123,7 +122,7 @@ class PackageBuildTool(BaseTool):
                 '{"kind":"capability_pack","source_dir":"packs/review-pack","declaration":{"plugin_id":"review-pack","version":"0.1.0","summary":"审查清单能力包"},"origin":"自己写的","license":"自有"}',
             ),
             default_deferred=True,
-            deferred_summary="把整理好的外部学习能力包或插件目录打成包（不用于普通Skill或scripts）",
+            deferred_summary="按用户明确要求打包能力包或插件，不安装",
         ),
     )
     # 打包只写宿主 learnpack 存储（内容寻址，重放无害）；按原操作账去重。

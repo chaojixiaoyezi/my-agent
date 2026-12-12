@@ -48,7 +48,8 @@ _SCHEMA_HASHES = {
     'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
     'request_credentials': '7f22e1744ba665ecb3cd656e0e1298b889b88f8c18d8fcdb8761a8eb6d5018cb',
     'update_goal': '390f15d94028bcccbf55e1a7532acc3ad803090bcdd2081f3ba5f259150ed680',
-    'package_build': '0272c8997985e250c437530980369f6621b3c412b25e99ed688d46e40c7a209a',
+    # 打包格式和双语提示移入 declaration，供 schema_request 按字段读取。
+    'package_build': '549103e839535678b535b1ba5e6fcb7dda082f2c28a66bbd4bda57da1012e15e',
 }
 # M01 review: request_credentials routes collected refs to run_command/browser-lite fill or configure+web_fetch (FC1).
 # R3-1 空间凭据池：说明改为一空间一池、web_fetch 自动匹配、credential_target/credential_targets 与 401/403/不可达分类。
