@@ -75,3 +75,27 @@ def test_pinned_user_turn_preserves_due_wake_without_claim_churn(tmp_path, owner
     assert thread in scheduler.ready_thread_ids(now=now + 4)
     assert agent.scheduler_service.claim_wake(wake, now=now + 4).status == "claimed"
     assert agent.scheduler_service.claim_wake(wake, now=now + 4).status == "busy"
+
+
+def _interval(repo, job, seconds, grace):
+    return repo.update_job(job["job_id"], expected_version=job["version"], now=900, patch={
+        "schedule": {"kind": "every", "every_seconds": seconds, "anchor_at": 1000, "timezone": "UTC"},
+        "misfire_grace_seconds": grace,
+    })
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("seconds,grace,now,slot", [(600, 300, 1301, 1000), (60, 60, 1121, 1120)])
+def test_late_interval_keeps_one_current_slot_without_drift(tmp_path, owner, seconds, grace, now, slot):
+    _, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, seconds, grace)
+    assert job["next_run_at"] == 1000 and job["policy"]["misfire"] == "skip"
+    (run,) = repo.reserve_due_runs(now=now, limit=1)
+    assert run["scheduled_for"] == slot and run["dispatch_after"] == now
+    assert repo.get_job(job["job_id"])["next_run_at"] == slot + seconds
+    assert not repo.reserve_due_runs(now=now + 1)
+    history, errors = repo.history(job_id=job["job_id"])
+    assert not errors
+    assert [(row["scheduled_for"], row["error_code"]) for row in history] == (
+        [] if slot == 1000 else [(1000, "SCHEDULER_MISFIRE_GRACE_EXPIRED")]
+    )

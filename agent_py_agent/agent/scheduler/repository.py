@@ -1284,7 +1284,7 @@ class _SchedulerReservationOperations:
             raise
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
             # 配额拒绝发生在历史和主账写入之前。保留未消费的键，当前扫描切为逐条提交。
-            if (not plan.skipped or len(plan.skipped) + len(plan.reserved) <= 1
+            if (not plan.skipped or len({(r['job_id'], r.get('rule_id')) for r in chain(plan.skipped, plan.reserved)}) <= 1
                     or isinstance(exc, OwnerQuotaUnavailable) and exc.reason_code != "reconciliation_pending"):
                 raise
             sweep.draft = None
@@ -1321,11 +1321,13 @@ class _SchedulerReservationOperations:
                 released = occurrence.get("released_at")
                 if type(released) in (int, float) and scheduled_for <= released <= current:
                     grace_start = released
-            lateness = max(0.0, current - grace_start)
-            if lateness > int(job["misfire_grace_seconds"]) and normalize_policy(job.get("policy"))["misfire"] == "skip":
+            slot = _due_pickup_slot(job, current, scheduled_for, grace_start, overlap=occurrence is not None)
+            if slot != scheduled_for:
                 skipped.append(_terminal_misfire_run(job, scheduled_for=scheduled_for, now=current))
+            if slot is None:
                 view = _advance_after_misfire(job, current)
             else:
+                scheduled_for = slot
                 view = _advance_after_reservation(job, current)
                 if not condition_matches(store["jobs"][job_id], job, current):
                     skipped_run = _terminal_misfire_run(job, scheduled_for=scheduled_for, now=current)
@@ -5174,6 +5176,23 @@ def _terminal_misfire_run(
         "error_code": "SCHEDULER_MISFIRE_GRACE_EXPIRED",
         "error_message": "scheduled occurrence exceeded its configured misfire grace",
     }
+
+
+def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
+    """返回唯一可预留时点。过期旧时点单独留痕，不替下一正常时点作跳过决定。"""
+    if normalize_policy(job.get("policy"))["misfire"] == "coalesce":
+        return scheduled_for
+    grace = int(job["misfire_grace_seconds"])
+    schedule = job["schedule"]
+    if (not overlap and not job.get("rule_id") and schedule["kind"] == "every"
+            and grace == default_misfire_grace_seconds(schedule)):
+        interval = int(schedule["every_seconds"])
+        if current < scheduled_for + interval:
+            return scheduled_for
+        # 宽限覆盖整个间隔时，最新自然时点始终可用。按锚点直接定位，停机再久也只领一次。
+        if grace >= interval:
+            return compute_next_run(schedule, after=current) - interval
+    return scheduled_for if current - grace_start <= grace else None
 
 
 def _advance_after_reservation(job: dict[str, object], now: float) -> dict[str, object]:
