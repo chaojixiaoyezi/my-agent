@@ -13,6 +13,7 @@ from pathlib import Path
 from queue import Full
 from typing import TYPE_CHECKING, Any
 
+from .control_runtime import ACTIVE_TURN_RETRY_INITIAL_SECONDS, ACTIVE_TURN_RETRY_MAX_SECONDS
 from .plain_state import ChatJob
 from .slash_commands import is_show_prompt_command
 from .tui import _tui_handle_command
@@ -21,11 +22,6 @@ from .tui_params import TuiHandleCommandParams
 
 if TYPE_CHECKING:
     from .tui_keybindings import TuiCreateKeybindingsParams
-
-# 活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试
-ACTIVE_TURN_RETRY_INITIAL_SECONDS = 0.25
-# 活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合
-ACTIVE_TURN_RETRY_MAX_SECONDS = 3.0
 
 
 # LLM: 只读 tui_idle_poll_max_seconds；缺配置或非法值返回 0，由对账器回落到原 maximum_delay。

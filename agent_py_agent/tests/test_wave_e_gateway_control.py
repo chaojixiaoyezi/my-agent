@@ -682,12 +682,15 @@ def test_expired_new_never_publishes(gateway, channel, mode):
     code, reply = _submit_control(gateway, channel, "/new", "prior")
     assert code == 200 and reply["control_state"] == "completed" and not reply["ok"], reply
     assert reply["error_code"] == "THREAD_SUCCESSOR_BINDING_UNCONFIRMED" and not reply["details"]["view_reset"]
+    assert ("两分钟" in reply["message"]) == (mode != "legacy")
+    assert "已停止自动切换" in reply["message"]
     assert _bound_thread(gateway, channel).thread_id == current
     assert _submit_control(gateway, channel, "/new", "prior") == (code, reply)
 
 
 @pytest.mark.parametrize("channel", ["chat", "feishu"])
-def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog):
+@pytest.mark.parametrize("marker", [{"cancel_requested": True}, {"tool_stop_fence": "stop-operation"}])
+def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog, marker):
     import logging
 
     from agent_py_agent.agent.conversation.compact_guard import raise_if_compact_interrupted
@@ -696,7 +699,7 @@ def test_compact_stop_is_a_normal_cancellation(gateway, channel, caplog):
     agent, paths, _ = gateway
     request_id = "compact-stop"
     path = paths.processing / f"{request_id}.json"
-    request = {"id": request_id, "channel": channel, "execution_attempt_id": "attempt", "cancel_requested": True}
+    request = {"id": request_id, "channel": channel, "execution_attempt_id": "attempt", **marker}
     write_json_file_atomic(path, request)
     context = {"request_id": request_id, "request": request, "request_path": path}
     with pytest.raises(InterruptedError) as raised:
@@ -783,3 +786,24 @@ def test_stop_http_during_compact_check(gateway, channel, monkeypatch, caplog):
     operations.drain_stop_obligations(agent, paths)
     code, replay = _submit_control(gateway, channel, "/stop", "compact-stop")
     assert code == 200 and replay["control_state"] == "completed" and replay["operation_id"] == stop["operation_id"], replay
+
+
+def test_setting_marker_skips_batch_wait_but_still_syncs(gateway, monkeypatch):
+    import sys
+
+    from agent_py_agent.agent.gateway_parts import durable_commit
+
+    if sys.platform != "darwin":
+        pytest.skip("仅 Darwin 受理写使用介质屏障")
+    assert _submit_control(gateway, "chat", "/verbose off", "initial")[0] == 200
+    ready = []
+    finish = durable_commit._finish_sync_group
+
+    def observe(fd, key, batch):
+        if key[2] == "admission":
+            ready.append(batch.ready.is_set())
+        return finish(fd, key, batch)
+
+    monkeypatch.setattr(durable_commit, "_finish_sync_group", observe)
+    assert _submit_control(gateway, "chat", "/route true", "route-marker")[0] == 200
+    assert ready == [True]

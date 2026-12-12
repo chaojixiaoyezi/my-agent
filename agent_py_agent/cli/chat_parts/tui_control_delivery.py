@@ -1,4 +1,4 @@
-# LLM: 原持久 outbox 与 claim 仍是唯一投递事实；普通控制、会话设置和状态查询各用一个线程。
+# LLM: 原持久 outbox 与 claim 仍是唯一投递事实；普通控制、未绑定停止、会话设置和状态查询各用一个线程。
 # 模块用途: 对账控制命令并隔离模型/档位选择与慢控制，断线后沿原身份继续。
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import random
 import threading
 import time
 from collections.abc import Callable
@@ -20,7 +19,7 @@ from pathlib import Path
 from ...agent.conversation.control_commands import (
     ConversationControlResult,
     control_retry_notice,
-    unconfirmed_stop_message,
+    unreadable_stop_message,
 )
 from ...agent.gateway_parts.durable_commit import reaffirm_durable_commit, sync_moved_source
 from ...agent.gateway_parts.io import (
@@ -28,6 +27,7 @@ from ...agent.gateway_parts.io import (
     read_json_file_report,
     write_json_file_atomic,
 )
+from .control_runtime import CONTROL_SETTLED_STATES, control_result_needs_poll, control_retry_delay
 
 _CONTROL_OUTBOX_SCHEMA = "tui_control_operation_outbox.v1"
 _THREAD_BOUND_OUTBOX_SCHEMA = "tui_thread_bound_control_outbox.v2"
@@ -150,14 +150,8 @@ class TuiControlOperationEntry:
         return entry
 
 
-# LLM: One session-level worker owns normal retry timing. An exact manual-Compact stop receives a
-# single persisted urgent dispatch so it cannot queue behind the blocking Compact POST it must
-# cancel; one shared in-flight claim still prevents duplicate side effects.
-# 类用途: 统一处理控制命令对账，并让精确 Compact 停止绕过被停止请求占用的普通队列。
+# 未绑定停止不排在慢控制请求之后；精确 Compact 停止的一次抢发也共用同一持久行和领取权。
 class TuiControlOperationReconciler:
-    # LLM: Construction restores rows before starting the sole daemon; disk errors are surfaced
-    # through on_error and never replaced by an empty outbox.
-    # 函数用途: 创建控制命令对账器，恢复未完成行并按需启动后台线程。
     def __init__(
         self,
         *,
@@ -196,6 +190,8 @@ class TuiControlOperationReconciler:
         self._unconfirmed_message_ids: set[str] = set()
         self._live_status_entries: dict[str, TuiControlOperationEntry] = {}
         self._worker: threading.Thread | None = None
+        self._stop_worker: threading.Thread | None = None
+        self._stop_due = False
         self._settings_worker: threading.Thread | None = None
         self._status_worker: threading.Thread | None = None
         from .tui_setting_enqueue import SettingEnqueuer
@@ -275,6 +271,11 @@ class TuiControlOperationReconciler:
             self._settings_wake.set()
             if entry.command_kind == "status":
                 self._status_wake.set()
+            if _unbound_stop(saved):
+                # 复用落盘队列的条件；独立标记防止普通车道先清掉唤醒信号。
+                with self._setting_enqueuer.condition:
+                    self._stop_due = True
+                    self._setting_enqueuer.condition.notify_all()
 
     # LLM: 只允许本会话设置进入后台持久化，不把所有控制扩成异步；此返回不表示已经落盘或服务器已保存。
     # 函数用途: 把设置交给一个有界后台保存队列，立即归还输入线程。
@@ -302,7 +303,10 @@ class TuiControlOperationReconciler:
                 return
             for attr, name, wake, select in (
                 ("_worker", "control", self._wake,
-                 lambda: _lane_entries(self._read_entries(), False)),
+                 lambda: [row for row in _lane_entries(self._read_entries(), False) if not _unbound_stop(row)]),
+                ("_stop_worker", "stop", None,
+                 lambda: sorted((row for row in self._read_entries().values() if _unbound_stop(row)),
+                                key=lambda row: row.sequence)),
                 ("_settings_worker", "setting", self._settings_wake,
                  lambda: _lane_entries(self._read_entries(), True)),
                 ("_status_worker", "status", self._status_wake, self._status_entries),
@@ -328,7 +332,7 @@ class TuiControlOperationReconciler:
 
     # 函数用途: 按原退避循环处理各通道可派发的行。
     def _run(
-        self, wake: threading.Event,
+        self, wake: threading.Event | None,
         select: Callable[[], list[TuiControlOperationEntry]],
     ) -> None:
         while not self.stop_event.is_set():
@@ -351,12 +355,17 @@ class TuiControlOperationReconciler:
             except Exception as exc:
                 self.on_error(exc)
                 timeout = min(self.maximum_delay, max(self.initial_delay, 0.25))
-            wake.wait(timeout)
-            wake.clear()
+            if wake is None:
+                with self._setting_enqueuer.condition:
+                    self._setting_enqueuer.condition.wait_for(lambda: self._stop_due or self.stop_event.is_set(), timeout)
+                    self._stop_due = False
+            else:
+                wake.wait(timeout)
+                wake.clear()
 
     # LLM: The urgent lane is allowed only for a structured exact Compact target. It performs one
     # normal reconciliation attempt after the durable row exists; retry/backoff ownership remains
-    # with the sole session worker and no fresh operation identity is ever generated.
+    # with the stop worker and no fresh operation identity is ever generated.
     # 函数用途: 立即派发一次精确 Compact 停止，避免它排在仍阻塞的 Compact 请求后面。
     def _dispatch_urgent(self, entry: TuiControlOperationEntry) -> None:
         if self.stop_event.is_set() or not self._claim_entry(entry.message_id):
@@ -429,16 +438,16 @@ class TuiControlOperationReconciler:
                 "控制操作状态暂时无法确认。",
                 control_state="transport_unknown",
             )
-        if entry.command_kind == "status" and result.control_state not in _SETTLED_CONTROL_STATES:
+        if entry.command_kind == "status" and result.control_state not in CONTROL_SETTLED_STATES:
             self._finish(entry, lambda: self.on_terminal_unknown(entry, result))
             return
         operation_id = str(result.operation_id or entry.operation_id).strip()
-        if result.control_state in _SETTLED_CONTROL_STATES and not _control_result_needs_poll(result):
+        if result.control_state in CONTROL_SETTLED_STATES and not control_result_needs_poll(result):
             self._setting_enqueuer.results.complete(entry, result)
         # S1-4（D-4）：physical_exit_unconfirmed 是 stop 的结论（取消已送达、退出未能确认），与完成一样展示服务端文案后
         #   结束本行；stop_convergence_pending 仍是进行中，落到下面的退避继续 GET。
         if (result.control_state in {"completed", "physical_exit_unconfirmed"}
-                and not _control_result_needs_poll(result)):
+                and not control_result_needs_poll(result)):
             self._finish(entry, lambda: self.on_complete(entry, result))
             return
         elif (
@@ -455,8 +464,7 @@ class TuiControlOperationReconciler:
             self._finish(entry, lambda: self.on_conflict(entry))
             return
         attempts = entry.attempts + 1
-        base = min(self.maximum_delay, self.initial_delay * (2 ** min(attempts, 12)))
-        delay = min(self.maximum_delay, base * random.uniform(0.8, 1.2))
+        delay = control_retry_delay(attempts, self.initial_delay, self.maximum_delay)
         now = time.time()
         next_attempt_at = now + delay
         if entry.command_kind == "stop" and not operation_id:
@@ -470,7 +478,7 @@ class TuiControlOperationReconciler:
         if entry.command_kind == "stop" and entry.operation_id and result.control_state in {"", "transport_unknown"}:
             if now >= (entry.stop_expires_at or 0):
                 unknown = ConversationControlResult(
-                    "stop", False, unconfirmed_stop_message("停止回执在期限内无法读取，无法确认目标是否已退出。"),
+                    "stop", False, unreadable_stop_message(),
                     operation_id=entry.operation_id, error_code="STOP_STATUS_UNCONFIRMED",
                     delivery_status="unknown", control_state="terminal_unknown",
                 )
@@ -659,17 +667,6 @@ def _control_entry_identity(
     )
 
 
-# LLM: `/btw` remains pending until delivery is accepted or rejected even though execution of the
-# wrapper operation itself is completed.
-# 函数用途: 判断控制结果是否仍需按 operation_id 只读轮询。
-# 服务端不再推进的控制状态；其余状态（含 stop_convergence_pending）继续按退避对账。
-_SETTLED_CONTROL_STATES = frozenset({"completed", "terminal_unknown", "rejected", "conflict", "physical_exit_unconfirmed"})
-
-
-def _control_result_needs_poll(result: ConversationControlResult) -> bool:
-    return result.kind == "steer" and result.delivery_status in {"", "unknown"}
-
-
 # LLM: Session ids are hashed before filename construction so user/channel text cannot escape the
 # Gateway client_outbox directory.
 # 函数用途: 返回一个 TUI 会话的控制操作 outbox 文件。
@@ -689,29 +686,38 @@ def is_session_setting(entry) -> bool:
         or command.kind == "effort" and command.operation in {"set", "reset"}))
 
 
+def _unbound_stop(row: TuiControlOperationEntry) -> bool:
+    return row.command_kind == "stop" and not row.operation_id
+
+
 # LLM: sequence 在原 outbox 锁中分配，旧记录缺字段按原顺序恢复；普通命令保序，停止可越过等待重试的普通命令。
 # 函数用途: 选择当前通道可处理的原行，不写另一本队列账。
 def _lane_entries(entries, settings):
-    rows = sorted(
-        (row for row in entries.values()
-         if row.command_kind != "status" and is_session_setting(row) == settings),
-        key=lambda row: row.sequence,
-    )
-    if settings:
-        return rows[:1]
+    # 仅 /new 是设置的会话边界。两者按原入队顺序互等，不能让重试跨到新会话；
+    # 慢 Compact 等其它控制仍可旁路，已有操作号的只读查询始终可推进。
+    rows = sorted(entries.values(), key=lambda row: row.sequence)
     stops, selected = [], []
-    post_selected = False
+    post_selected = setting_pending = False
     for row in rows:
-        if not row.operation_id:
-            if row.command_kind == "stop":
-                stops.append(row)
-            elif post_selected:
-                continue
-            else:
-                selected.append(row)
-            post_selected = True
-        else:
+        if row.command_kind == "status":
+            continue
+        if is_session_setting(row):
+            if settings:
+                return [row]
+            setting_pending = True
+            continue
+        if settings:
+            if row.command_kind == "new":
+                return []
+            continue
+        if row.operation_id:
             selected.append(row)
+            continue
+        if _unbound_stop(row):
+            stops.append(row)
+        elif not post_selected and not (row.command_kind == "new" and setting_pending):
+            selected.append(row)
+        post_selected = True
     return stops + selected
 
 

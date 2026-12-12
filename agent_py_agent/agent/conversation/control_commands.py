@@ -148,6 +148,14 @@ class NamedConversationWorkStatus:
     elapsed_seconds: float = 0.0
 
 
+# 普通终端明确拒收后的总重试期限，与网关原窗口切换的恢复期限一致。
+CONTROL_RETRY_WINDOW_SECONDS = 120.0
+
+
+def new_session_retry_ended_message(reason: str) -> str:
+    return f"{reason}，已停止自动切换。你可以继续当前会话，或决定另开会话。"
+
+
 def control_retry_notice(error_code, delivery_status, details, message) -> str:
     """只展示网关明确拒收且允许原消息重试的原因，运输异常正文不回显。"""
     if (error_code and delivery_status == "rejected" and isinstance(details, dict)
@@ -155,6 +163,10 @@ def control_retry_notice(error_code, delivery_status, details, message) -> str:
             and isinstance(message, str)):
         return message.strip()
     return ""
+
+
+def unreadable_stop_message() -> str:
+    return unconfirmed_stop_message("停止回执在期限内无法读取，无法确认目标是否已退出。")
 
 
 def unconfirmed_stop_message(reason: str = "") -> str:

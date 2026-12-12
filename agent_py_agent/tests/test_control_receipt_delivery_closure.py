@@ -200,3 +200,55 @@ def test_claimed_never_sends_even_with_inconsistent_terminal_delivery_value():
     worker.enqueue(pending)
     assert worker.run_once() == 0 and sent == []
     assert store.terminal_receipt(pending.operation_id) is None and len(store.pending()) == 1
+
+
+@pytest.mark.parametrize("kind,recover", [("stop", False), ("stop", True), ("steer", False)])
+def test_failed_control_reads_expire_only_unconfirmed_stops(tmp_path, monkeypatch, kind, recover):
+    import time
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from agent_py_agent.agent.gateway_parts.stop_convergence import (
+        STOP_CONVERGENCE_DEADLINE_SECONDS,
+    )
+
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    delivered = []
+    manager = ChannelManager(gateway_port=18123, delivery_state_dir=tmp_path / "delivery")
+    worker = manager._reply_delivery
+    worker._deliver_response = lambda row, text: delivered.append((row.stable_id, text)) or True
+    pending = PendingGatewayReply(
+        request_id="turn", operation_id="operation", receipt_id="operation", control_kind=kind,
+        channel="feishu", user_id="actor", message_id="incoming", conversation_id="conversation",
+        watch_kind="control_receipt", created_at=now[0],
+    )
+    worker.enqueue(pending)
+
+    def poll(request, *, timeout):
+        assert request.full_url.endswith("/control-status/operation")
+        if recover and now[0] >= pending.created_at + STOP_CONVERGENCE_DEADLINE_SECONDS:
+            response = MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value = json.dumps({
+                "operation_id": "operation", "receipt_id": "operation", "kind": "stop", "request_id": "turn",
+                "control_state": "completed", "delivery_status": "rejected", "message": "目标已经结束。",
+            }).encode()
+            return response
+        raise HTTPError(request.full_url, 503, "busy", {}, BytesIO(b'{"error_code":"CONTROL_OPERATION_RECEIPT_CORRUPT"}'))
+
+    monkeypatch.setattr("agent_py_agent.agent.adapter.manager.open_authenticated_request", poll)
+    now[0] += STOP_CONVERGENCE_DEADLINE_SECONDS - 1
+    assert worker.run_once() == 0 and not delivered and worker.store.pending()
+    now[0] += 1
+    if kind == "steer":
+        assert worker.run_once() == 0 and not delivered and worker.store.pending()
+        return
+    assert worker.run_once() == 1 and worker.run_once() == 0
+    assert not worker.store.pending()
+    (identity, text), = delivered
+    assert identity == pending.stable_id
+    if recover:
+        assert text == "目标已经结束。"
+    else:
+        assert "停止回执在期限内无法读取" in text and "再决定是否重新停止" in text

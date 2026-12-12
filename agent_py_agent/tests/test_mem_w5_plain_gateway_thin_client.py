@@ -378,3 +378,73 @@ def test_plain_gateway_stream_steer_stop_new_and_next_turn(tmp_path, monkeypatch
         assert all(thread is None or not thread.is_alive()
                    for thread in (gateway_thread, plain_thread, listener_thread, *http_threads))
         assert jobs.unfinished_tasks == 0
+
+
+@pytest.mark.parametrize("command", ["/new", "/verbose full"])
+@pytest.mark.parametrize("outcome", ["success", "expiry", "uncertain", "bound", "read_failure", "lost_reply"])
+def test_plain_refused_control_retries_only_before_effect(monkeypatch, capsys, command, outcome):
+    from contextlib import nullcontext
+
+    from agent_py_agent.agent.gateway_parts.control_service import control_resource_refusal
+    from agent_py_agent.cli.chat_parts import control_runtime, plain
+
+    now = [1000.0]
+    posts, waits, gets = [], [], []
+    kind = command.split()[0][1:]
+    refusal = control_resource_refusal(kind, BlockingIOError()).to_dict()
+    refusal.update(control_state="prepared", retryable=True, effect_outcome="not_started")
+    final = {"kind": kind, "ok": True, "message": "操作已完成。", "control_state": "completed"}
+
+    def sleep(delay):
+        waits.append(delay)
+        now[0] += delay
+
+    def post(path, body, *, timeout):
+        posts.append((path, body))
+        assert len(posts) < 400
+        if outcome == "success" and len(posts) == 3:
+            return 200, final
+        if outcome == "uncertain":
+            return 503, {**refusal, "details": {"retryable": True, "effect_outcome": "unknown"},
+                         "effect_outcome": "unknown", "message": "无法确认。"}
+        if outcome == "lost_reply" and len(posts) == 2:
+            raise TimeoutError()
+        if outcome in {"bound", "read_failure"} and len(posts) == 2:
+            return 202, {"ok": True, "kind": kind, "operation_id": "bound", "control_state": "executing"}
+        return 503, refusal
+
+    def get(path, **kwargs):
+        gets.append(path)
+        if outcome == "read_failure":
+            if len(gets) == 1:
+                raise TimeoutError()
+            return 503, {}
+        return 200, {**final, "operation_id": "bound"}
+
+    monkeypatch.setattr(control_runtime, "time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0], sleep=sleep,
+    ))
+    agent = SimpleNamespace(config=SimpleNamespace(gateway_port=18123), post_gateway_json=post, get_gateway_json=get)
+    cfg = SimpleNamespace(agent=agent, user=command, args=SimpleNamespace(memory_limit=10), runtime_inject=[],
+                          prompt_files=[], use_gateway=True, state_lock=nullcontext(), is_running_ref=[False],
+                          pending_jobs_ref=[0], running_prompt_ref=[""], running_started_at_ref=[0],
+                          current_session_id="plain-session", running_request_id_ref=[""], local_run_ref=[None])
+    assert plain._handle_shared_slash_command(cfg)
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert all(p == posts[0] for p in posts) and posts[0][1]["metadata"]["message_id"]
+    if outcome == "uncertain":
+        assert len(posts) == 1 and not waits and lines == ["无法确认。"]
+    else:
+        assert len(posts) > 1 and waits and max(waits) <= 3
+        assert lines.count(refusal["message"]) == 1
+        if outcome == "read_failure":
+            assert len(posts) == 2 and len(gets) > 1 and set(gets) == {"/control-status/bound"}
+            assert 115 <= sum(waits) <= 120 and "未能确认" in lines[-1] and "未生效" not in lines[-1]
+        elif outcome == "lost_reply":
+            assert len(posts) == 2 and not gets and "无法确认" in lines[-1] and "未生效" not in lines[-1]
+        elif outcome == "expiry":
+            assert 115 <= sum(waits) <= 120 and "已停止" in lines[-1] and "未生效" in lines[-1]
+        else:
+            assert len(posts) == (2 if outcome == "bound" else 3)
+            assert gets == (["/control-status/bound"] if outcome == "bound" else [])
+            assert lines[-1] == final["message"]
