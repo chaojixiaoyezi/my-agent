@@ -752,7 +752,7 @@ class _SchedulerJobOperations:
     # P1-1：本轮已按执行结果收口、投递记为 pending 时，同一唤醒重投完成后把最终投递状态记到原 job 的有界映射
     #   （终态历史每个 run 只有一行，不改写）；history() 读出时按它补上最终状态。只接受本 owner 仍为 pending 的终态。
     # 函数用途: 记录已结束运行的最终投递状态，返回是否写入。
-    def record_terminal_delivery(self, run_id, *, delivery_status, delivery_reason):
+    def record_terminal_delivery(self, run_id, *, delivery_status, delivery_reason, lost=None):
         with self._mutation_scope() as (store, admission):
             if not run_id or run_id in store["runs"]:
                 return False
@@ -765,6 +765,27 @@ class _SchedulerJobOperations:
             if terminal is None or terminal.get("owner") != self.owner or not isinstance(job, dict):
                 return False
             now = time.time()
+            if lost is not None:
+                from .monitor_attention import queue_delivery_failure
+                # 旧唤醒、并发补账和已外发路线都不能被较早的失效观察覆盖。
+                if (job.get('status') == 'deleted' or terminal.get('wake_signal_id') != lost.wake_id
+                        or run_id in (job.get('delivery_final') or {})):
+                    return False
+                if lost.event_key:
+                    outbox = job.get('delivery_outbox') or {}
+                    key = f'{run_id}:{lost.event_key}'
+                    targets = outbox.get(key)
+                    if not targets or targets != lost.receipts:
+                        return False
+                    for row in targets.values():
+                        if row.get('state') == 'pending' and not row.get('external_sent'):
+                            row.update(state='superseded', delivery_status='failed', updated_at=now,
+                                       error_code='SCHEDULE_DELIVERY_TARGET_UNAUTHORIZED')
+                        row['run_delivery_complete'] = True
+                    _compact_delivery_outbox(outbox, key)
+                job = queue_delivery_failure(job, run_id, delivery_reason, now)
+                job['version'] += 1
+                update_attention_due(store, job, now)
             final = {key: value for key, value in (job.get("delivery_final") or {}).items() if key != run_id}
             final[run_id] = {"delivery_status": str(delivery_status), "delivery_reason": str(delivery_reason),
                              "at": now}

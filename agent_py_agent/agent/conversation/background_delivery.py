@@ -1499,6 +1499,24 @@ def _verified_primary_route(agent, job):
     return None
 
 
+def _delivery_failure_routes(agent, job):
+    """绑定失效原因只给本人。没有默认会话时仍可使用本人原来的本机会话。"""
+    route = _primary_attention_route(agent, job)
+    if route is None and agent.home_paths.owner_kind == 'main':
+        from ..scheduler.thread_fallback import load_attention_thread
+        source = load_attention_thread(agent.conversation_store, job.get('source_thread_id') or job['thread_id'])
+        if (source and source.owner_id == agent.home_paths.owner_id
+                and source.owner_home == str(agent.home_paths.owner_home_dir)):
+            for binding in source.channel_bindings:
+                if not supports_transcript_delivery(binding.channel):
+                    continue
+                current, error = agent.conversation_store.threads.resolve_report(channel=binding.channel,
+                    channel_user_id=binding.channel_user_id, channel_conversation_id=binding.channel_conversation_id)
+                if not error and current and current.thread_id == source.thread_id:
+                    return {'owner': (source, 'internal', source.thread_id)}
+    return {'owner': route[:3] if route else None}
+
+
 def attention_routes(agent, job, *, decision):
     """按实际收件人去重。仅提醒可回到本人的主会话，业务结果不走此入口。"""
     import json
@@ -1584,15 +1602,19 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
-    explicit = bool((job.get('delivery') or {}).get('targets'))
-    routes = attention_routes(agent, job, decision=selection is not None)
+    ordinary = (attention_routes(agent, job, decision=selection is not None)
+                if any(n['event'] != 'delivery_failed' for n in pending) else {})
+    failures = (_delivery_failure_routes(agent, job) if any(n['event'] == 'delivery_failed' for n in pending) else {})
     if expected_route is not None:
-        routes = {expected_route: routes.get(expected_route)}
-    if expected_thread_id and any(routes.values()) and not any(
-            dest and dest[0].thread_id == expected_thread_id for dest in routes.values()):
+        ordinary = {expected_route: ordinary.get(expected_route)}
+    destinations = [dest for dest in (*ordinary.values(), *failures.values()) if dest]
+    if expected_thread_id and destinations and not any(dest[0].thread_id == expected_thread_id for dest in destinations):
         return {}
     results = {}
     for item in pending:
+        owner_only = item['event'] == 'delivery_failed'
+        explicit = not owner_only and bool((job.get('delivery') or {}).get('targets'))
+        routes = failures if owner_only else ordinary
         text = notice_display_text(item)
         base_key = item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}"
         statuses = {}

@@ -5403,13 +5403,41 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
         job = scheduler.scheduler_service.repository.get_job(job_id, include_deleted=True) if job_id else None
     except (OSError, ValueError, KeyError, LookupError):
         return False
-    return isinstance(job, dict) and job.get('status') != 'deleted'
+    return (isinstance(job, dict) and job.get('status') != 'deleted'
+            and signal.root_task_id not in (job.get('delivery_final') or {}))
+
+
+def _settle_lost_result(scheduler, signal):
+    from ..scheduler.alert_delivery import frozen_delivery_loss
+    from .background_delivery import flush_attention
+    from .required_user_action import required_notice
+
+    cached = cached_owner_delivery(signal)
+    if not cached or signal.root_task_id != signal.metadata.get('scheduler_run_id'):
+        return False
+    request = BackgroundRunRequest(thread_id=signal.thread_id, task_id=signal.root_task_id, reason=signal.reason,
+                                   wake_signal=signal.to_dict())
+    agent = scheduler.runtime.agent
+    if required_notice(agent, request) is not None:
+        return False
+    lost = frozen_delivery_loss(agent, request, frozen_owner_delivery(cached))
+    if lost is None:
+        return False
+    reason = '原通知会话的绑定已更换或解除，本轮结果未能送到那里。'
+    if not scheduler.scheduler_service.repository.record_terminal_delivery(
+            request.task_id, delivery_status='failed', delivery_reason=reason, lost=lost):
+        raise BlockingIOError('投递记录已变化，保留原唤醒重新核对')
+    flush_attention(agent, signal.metadata['scheduler_job_id'], channels=scheduler.runtime.channels)
+    return True
 
 
 # 硬门：没有冻结载荷就结案，绝不落到模型或业务工具执行路径。
 # 函数用途: 只重投已冻结的本轮结果，不领取调度、不执行任何业务。
 def _delivery_only_execution(scheduler, signal, *, now: float) -> _WakeExecution:
     refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
+    if refreshed is not None and _settle_lost_result(scheduler, refreshed):
+        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
+        return _WakeExecution(terminal=True)
     execution = _redeliver_frozen_wake(scheduler, refreshed, now=now) if refreshed is not None else None
     if execution is None:
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)

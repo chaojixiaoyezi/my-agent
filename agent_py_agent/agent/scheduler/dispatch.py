@@ -362,11 +362,17 @@ class _AttentionWake:
             pending = pending_attention_notices(job, now=clock)
             if not pending:
                 return
-            from ..conversation.background_delivery import attention_routes
+            from ..conversation.background_delivery import (
+                _delivery_failure_routes,
+                attention_routes,
+            )
             from .delivery_policy import _repository_delivery_agent
 
-            agent = getattr(getattr(service, 'round_supervision', None), 'agent', None)
-            routes = attention_routes(agent or _repository_delivery_agent(repo), job, decision=False)
+            agent = getattr(getattr(service, 'round_supervision', None), 'agent', None) or _repository_delivery_agent(repo)
+            routes = (attention_routes(agent, job, decision=False)
+                      if any(n['event'] != 'delivery_failed' for n in pending) else {})
+            if any(n['event'] == 'delivery_failed' for n in pending):
+                routes.update(_delivery_failure_routes(agent, job))
             thread = next((dest[0] for dest in routes.values() if dest), None)
             if thread is not None:
                 try:

@@ -205,6 +205,16 @@ def _bounded_notices(job, notices, now):
     return [n for i, n in enumerate(notices) if i in keep] + [summary]
 
 
+def queue_delivery_failure(job, run_id, reason, now):
+    """原结果永远不改投。单独排队的原因不含结果、地址或原文。"""
+    attention = dict(job.get('attention') or {})
+    text = f"监控「{monitor_name(job)}」{reason}请回复「查看结果」或「更改通知会话」。"
+    notice = _notice('delivery_failed', run_id, text, now)
+    notice['notice_id'] = 'delivery-' + run_id
+    attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
+    return {**job, 'attention': attention}
+
+
 def queue_monitor_change(job, revision, summary, preview, now):
     attention = dict(job.get('attention') or {})
     if revision <= attention.get('change_revision', 0):
