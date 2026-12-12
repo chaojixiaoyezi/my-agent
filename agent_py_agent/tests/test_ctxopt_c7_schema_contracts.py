@@ -11,6 +11,7 @@ from agent_py_agent.agent.agent_core.orchestration.tool_specs import (
     build_create_subagents_model_spec,
     build_task_progress_model_spec,
 )
+from agent_py_agent.agent.capability.memory_search_tool import build_memory_search_model_spec
 from agent_py_agent.agent.capability.memory_tool import build_remember_model_spec
 from agent_py_agent.agent.capability.skill_search_tool import build_skill_search_model_spec
 from agent_py_agent.agent.contracts.error_taxonomy import classify_error, error_contract
@@ -18,6 +19,7 @@ from agent_py_agent.agent.conversation.goal_tools import UpdateGoalTool
 from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError, validate_model
 from agent_py_agent.agent.settings.services import _normalize
 from agent_py_agent.agent.tooling import audit_records_tool as audit
+from agent_py_agent.agent.tooling.channel_messages_tool import ChannelMessagesTool
 from agent_py_agent.agent.tooling.package_build_tool import PackageBuildTool
 from agent_py_agent.agent.tooling.package_install_tool import PackageInstallTool
 from agent_py_agent.agent.tooling.task_credential_tool import RequestCredentialsTool
@@ -77,7 +79,8 @@ def _specs():
     specs = [build_create_subagents_model_spec(), build_task_progress_model_spec(),
              build_skill_search_model_spec(), build_remember_model_spec(),
              audit.AuditRecordsTool.model_spec, RequestCredentialsTool(None).model_spec,
-             UpdateGoalTool.model_spec, PackageBuildTool.model_spec, PackageInstallTool.model_spec]
+             UpdateGoalTool.model_spec, PackageBuildTool.model_spec, PackageInstallTool.model_spec,
+             build_memory_search_model_spec(), ChannelMessagesTool.model_spec]
     result = {spec.name: spec for spec in specs}
     result['create_subagents_media'] = build_create_subagents_model_spec(input_media=True)
     return result
@@ -124,9 +127,10 @@ def test_input_contract_is_unchanged(name):
 
 
 # LLM: Check exact reviewed candidates without retaining the former long prose.
-# 函数用途: 验证七个描述确实替换为任务给出的候选版本。
+# 函数用途: 核对已审定的说明文字。
 @pytest.mark.parametrize('name', ['create_subagents', 'task_progress', 'skill_search',
-                                 'remember', 'audit_records', 'request_credentials', 'update_goal'])
+                                 'remember', 'audit_records', 'request_credentials', 'update_goal',
+                                 'memory_search', 'channel_messages'])
 def test_description_matches_candidate(name):
     assert _sha(_specs()[name].description) == _DESCRIPTION_HASHES[name]
 
@@ -264,5 +268,7 @@ _DESCRIPTION_HASHES = {
     'create_subagents': '401587150a826337d30bc785eb34633f55bc569224e86e25c09007f0f17cfd53',
     'task_progress': '94d82078e87c120893bf3a7eeb0b0da2d7e6ad3253b5ac592903c46595bdb4a5',
     'remember': '76559007c2450169afa2b3bdafce8c7743ea7ec0b67673240f7acbe9c258a234',
-    'request_credentials': 'a8f0810f612fcfd6472079020ecf32e2c19b764844b76b4c5ad159f58d38cfec',
+    'request_credentials': 'f52e6aeff61ce9b36dee644bb1e22658107b851b94db69f04a27ea5effeb83a4',
+    'memory_search': '76bc3cecf07b2d896983ee76a03e3578e233bd355099dda78157b05c03429b05',
+    'channel_messages': 'c22b941c0c12027b5a2e1d965090c1e3888cad1960046cc2cd1be09bb9966124',
 }

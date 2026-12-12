@@ -35,7 +35,8 @@ _SEARCH_FIELDS = ('query', 'chat_type', 'chat_ids', 'sender_type', 'start_time',
 # 函数用途: 声明当前群有界历史、本人会话与消息搜索及覆盖事实，保留默认折叠提示。
 def _model_spec():
     return ToolModelSpec(name="channel_messages", description=(
-        "只读飞书历史，status 只查读取权限。只问能否发消息时，按当前会话已知能力回答，不明就说明无法确认，勿试发。"
+        "只读飞书历史，status 只查读取权限。只问能否发消息时，只看当前会话已知的飞书发送能力，"
+        "无需查看其他会话或远端节点。无法确认就直说，勿试发。"
         "list 读当前群。私聊用 selector=user，先 list_chats 取 chat_id 再 list，或 search 搜消息找人。"
         "本人授权用 feishu_auth。时间戳 create_time 为毫秒。按 coverage 和 has_more 判断范围，话题回复可能不全。"),
         input_schema={"type": "object", "additionalProperties": False,

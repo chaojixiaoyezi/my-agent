@@ -233,7 +233,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "123948d68a8551f8549b0aff904ad52b195d24ea12f2ab3573e9de2f326493bd",
+    "body_hash": "08810340c38d8817c9569212ccb94cd957ca99a743dfa156f60652e59a984a46",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -333,7 +333,7 @@
           "type": "function",
           "function": {
             "name": "find_files",
-            "description": "按 glob 找路径，不搜正文。默认跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。",
+            "description": "按 glob 找路径，不搜正文。默认跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。查指定目录里的全名时，完整查完仍无匹配就回答没有，不用再列目录。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -425,7 +425,7 @@
           "type": "function",
           "function": {
             "name": "search_text",
-            "description": "只在当前本地工作区搜正则，原文用 literal=true。不联网、不做语义搜索。跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。",
+            "description": "在本地工作区搜正则，原文用 literal=true。默认跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。只问哪些文件含文字时用 files_with_matches，按要求只回文件名。按编号查表时指定文件 path 和正文模式，匹配完整编号。已确认唯一命中且能读出字段时，只回所问字段。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -1057,7 +1057,7 @@
           "type": "function",
           "function": {
             "name": "task_progress",
-            "description": "读写可选进度清单，不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。status 和 checks 值只用 pending/in_progress/done/skipped/blocked。有证据才标 done。返工传原 id、status=in_progress 和 correction=true。",
+            "description": "查当前会话的待办用 read，省略 run_id。没有未完成项就回答，不用查目标或监控。进度清单不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。status 和 checks 值只用 pending/in_progress/done/skipped/blocked。有证据才标 done。返工传原 id、status=in_progress 和 correction=true。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -1259,7 +1259,7 @@
           "type": "function",
           "function": {
             "name": "get_goal",
-            "description": "只读当前目标及历史、状态、预算、用量和耗时。历史记录不代表待办。",
+            "description": "查本会话有无正在执行的长期目标，省略 target_run_id。按当前目标状态回答，不用列子代理。也可查目标历史、预算、用量和耗时，历史记录不代表待办。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -1504,7 +1504,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -1631,11 +1631,11 @@
                     "additionalProperties": false,
                     "properties": {
                       "name": {
-                        "description": "自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。",
+                        "description": "字段名，如api_key，勿填秘密。",
                         "type": "string"
                       },
                       "label": {
-                        "description": "安全输入卡向用户展示的可读字段标题（如API密钥）。",
+                        "description": "卡片字段标题。",
                         "type": "string"
                       }
                     },
@@ -1648,16 +1648,20 @@
                   "type": "array"
                 },
                 "auth_config": {
-                  "description": "可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。",
+                  "description": "勿填秘密。login填同源url、body_fields映射及cookies=true或token_path。signature填签名配置。",
                   "properties": {
                     "body_encoding": {
                       "default": "json",
-                      "description": "仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。",
+                      "description": "登录编码，默认json。",
                       "enum": [
                         "json",
                         "form"
                       ],
                       "type": "string"
+                    },
+                    "preflight": {
+                      "description": "两步登录先GET同源url。用hidden_input（隐藏框名）、header（响应头名）或json_path（字段名数组）取令牌，随Cookie提交到body_field指定的字段。",
+                      "type": "object"
                     }
                   },
                   "type": "object"
@@ -1677,7 +1681,7 @@
                   "type": "integer"
                 },
                 "operation": {
-                  "description": "凭据操作枚举：request发安全输入卡（缺省默认）、find按真实URL同origin查找可用引用、list列已授权引用、status查credential_ref状态、configure为已存引用绑定认证方案、update更新原引用、share共享本人旧群卡、revoke撤销引用。",
+                  "description": "request发卡（默认）、find按URL查引用、list列已授权引用、status按引用查状态和别名、configure绑认证、update更新、share共享本人旧群卡、revoke撤销。",
                   "enum": [
                     "request",
                     "status",
@@ -1691,7 +1695,7 @@
                   "type": "string"
                 },
                 "credential_ref": {
-                  "description": "宿主返回的不透明引用，不是账号、密码或其它内容；查询原卡保存状态用status。find不能携带本字段。",
+                  "description": "宿主返回的不透明引用，status必填，find不能携带。",
                   "type": "string"
                 },
                 "credential_name": {
@@ -1777,7 +1781,7 @@
           "type": "function",
           "function": {
             "name": "create_subagents",
-            "description": "将独立工作派给直属子代理。items 每项必填 goal，写清共同目录、独占范围、交付物与验收。同批立即并发，文字顺序无效。相互依赖或可能写同一文件或模块时分批。遵守用户指定的分工，自己负责的工作勿转交，勿重复下级工作。沿用原工作区授权，output_files 不授予权限、不锁定写集。承接未完成项时在 covers 复制原 id。生命周期事件自动通知父级，无需轮询。核验后再整合交付。",
+            "description": "将独立工作派给直属子代理。items 每项必填 goal，写清共同目录、独占范围、交付物与验收。同批立即并发，文字顺序无效。相互依赖或可能写同一文件或模块时分批。遵守用户指定的分工，自己负责的工作勿转交，勿重复下级工作。用户要求独立读取时，先委派，按要求填 agent_name，在 goal 写明路径和问题，勿先读写目标文件。沿用原工作区授权，output_files 不授予权限、不锁定写集。承接未完成项时在 covers 复制原 id。生命周期事件自动通知父级，无需轮询。核验后再整合交付。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -2190,7 +2194,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "7202a7900922888adfdc4155cda2c8e9f224ee82d4bffddf4e4a496ffd593db3",
+    "body_hash": "87077f440a191a0f800c5f196a652142073bb6784bc873d208ead7753235b64d",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -2294,7 +2298,7 @@
           "type": "function",
           "function": {
             "name": "find_files",
-            "description": "按 glob 找路径，不搜正文。默认跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。",
+            "description": "按 glob 找路径，不搜正文。默认跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。查指定目录里的全名时，完整查完仍无匹配就回答没有，不用再列目录。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -2386,7 +2390,7 @@
           "type": "function",
           "function": {
             "name": "search_text",
-            "description": "只在当前本地工作区搜正则，原文用 literal=true。不联网、不做语义搜索。跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。",
+            "description": "在本地工作区搜正则，原文用 literal=true。默认跳过归档，8 秒未扫完须缩小 path。勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。只问哪些文件含文字时用 files_with_matches，按要求只回文件名。按编号查表时指定文件 path 和正文模式，匹配完整编号。已确认唯一命中且能读出字段时，只回所问字段。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -3018,7 +3022,7 @@
           "type": "function",
           "function": {
             "name": "task_progress",
-            "description": "读写可选进度清单，不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。status 和 checks 值只用 pending/in_progress/done/skipped/blocked。有证据才标 done。返工传原 id、status=in_progress 和 correction=true。",
+            "description": "查当前会话的待办用 read，省略 run_id。没有未完成项就回答，不用查目标或监控。进度清单不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。status 和 checks 值只用 pending/in_progress/done/skipped/blocked。有证据才标 done。返工传原 id、status=in_progress 和 correction=true。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -3220,7 +3224,7 @@
           "type": "function",
           "function": {
             "name": "get_goal",
-            "description": "只读当前目标及历史、状态、预算、用量和耗时。历史记录不代表待办。",
+            "description": "查本会话有无正在执行的长期目标，省略 target_run_id。按当前目标状态回答，不用列子代理。也可查目标历史、预算、用量和耗时，历史记录不代表待办。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -3465,7 +3469,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -3592,11 +3596,11 @@
                     "additionalProperties": false,
                     "properties": {
                       "name": {
-                        "description": "自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。",
+                        "description": "字段名，如api_key，勿填秘密。",
                         "type": "string"
                       },
                       "label": {
-                        "description": "安全输入卡向用户展示的可读字段标题（如API密钥）。",
+                        "description": "卡片字段标题。",
                         "type": "string"
                       }
                     },
@@ -3609,16 +3613,20 @@
                   "type": "array"
                 },
                 "auth_config": {
-                  "description": "可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。",
+                  "description": "勿填秘密。login填同源url、body_fields映射及cookies=true或token_path。signature填签名配置。",
                   "properties": {
                     "body_encoding": {
                       "default": "json",
-                      "description": "仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。",
+                      "description": "登录编码，默认json。",
                       "enum": [
                         "json",
                         "form"
                       ],
                       "type": "string"
+                    },
+                    "preflight": {
+                      "description": "两步登录先GET同源url。用hidden_input（隐藏框名）、header（响应头名）或json_path（字段名数组）取令牌，随Cookie提交到body_field指定的字段。",
+                      "type": "object"
                     }
                   },
                   "type": "object"
@@ -3638,7 +3646,7 @@
                   "type": "integer"
                 },
                 "operation": {
-                  "description": "凭据操作枚举：request发安全输入卡（缺省默认）、find按真实URL同origin查找可用引用、list列已授权引用、status查credential_ref状态、configure为已存引用绑定认证方案、update更新原引用、share共享本人旧群卡、revoke撤销引用。",
+                  "description": "request发卡（默认）、find按URL查引用、list列已授权引用、status按引用查状态和别名、configure绑认证、update更新、share共享本人旧群卡、revoke撤销。",
                   "enum": [
                     "request",
                     "status",
@@ -3652,7 +3660,7 @@
                   "type": "string"
                 },
                 "credential_ref": {
-                  "description": "宿主返回的不透明引用，不是账号、密码或其它内容；查询原卡保存状态用status。find不能携带本字段。",
+                  "description": "宿主返回的不透明引用，status必填，find不能携带。",
                   "type": "string"
                 },
                 "credential_name": {
@@ -3738,7 +3746,7 @@
           "type": "function",
           "function": {
             "name": "create_subagents",
-            "description": "将独立工作派给直属子代理。items 每项必填 goal，写清共同目录、独占范围、交付物与验收。同批立即并发，文字顺序无效。相互依赖或可能写同一文件或模块时分批。遵守用户指定的分工，自己负责的工作勿转交，勿重复下级工作。沿用原工作区授权，output_files 不授予权限、不锁定写集。承接未完成项时在 covers 复制原 id。生命周期事件自动通知父级，无需轮询。核验后再整合交付。",
+            "description": "将独立工作派给直属子代理。items 每项必填 goal，写清共同目录、独占范围、交付物与验收。同批立即并发，文字顺序无效。相互依赖或可能写同一文件或模块时分批。遵守用户指定的分工，自己负责的工作勿转交，勿重复下级工作。用户要求独立读取时，先委派，按要求填 agent_name，在 goal 写明路径和问题，勿先读写目标文件。沿用原工作区授权，output_files 不授予权限、不锁定写集。承接未完成项时在 covers 复制原 id。生命周期事件自动通知父级，无需轮询。核验后再整合交付。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
