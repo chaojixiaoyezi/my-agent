@@ -950,7 +950,19 @@ def _review_decisions(response, count):
     return rows
 
 
-def review_pending_capabilities(agent, params):
+def _review_stamp(paths):
+    if not paths:
+        return None
+    try:
+        info = paths[0].lstat()
+    except FileNotFoundError:
+        return (str(paths[0]),)
+    except OSError:
+        return None
+    return str(paths[0]), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def review_pending_capabilities(agent, params, *, watermarks=()):
     """只做一次无工具结构化选择。保留原收件箱，异常不重试也不代替在途工具回执。"""
     try:
         from ....conversation import auxiliary_model_call
@@ -962,15 +974,30 @@ def review_pending_capabilities(agent, params):
         if warning or not principal.run_id:
             return
         state = params.live_archive_state
-        page = pending_inbox_page(agent, limit=BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT)
-        if not page["items"]:
+        stamp = _review_stamp(watermarks)
+        if stamp and state.get("_capability_review_stamp") == (principal.run_id, stamp):
             return
         if deployment_capability_config(agent.home_paths).parent_capability_review_enabled is not True:
             return
+        page = pending_inbox_page(agent, limit=BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT)
+        items = [item for item in page["items"] if item["request_state"] == "OPEN"
+                 and item["handling_parent"]["run_id"] == principal.run_id]
+        ids = [(item["applicant"]["run_id"], item["request_id"]) for item in items]
+        coverage = page["coverage"]
+        # 只记读页前的版本，扫描或模型调用期间的新通知必须触发下一次读取。
+        seen = (principal.run_id, stamp) if not (coverage["child_load_errors"] or coverage["index_errors"]) else None
+        if state.get("_capability_review_ids") == ids:
+            state["_capability_review_stamp"] = seen
+            return
         available = params.tool_runtime_snapshot.available_tool_names
-        batch, facts = [], []
-        for item in page["items"]:
-            candidate = _review_candidate(agent, principal.run_id, item, available)
+        batch, facts, cache = [], [], {}
+        previous = state.get("_capability_review_candidates", {})
+        for item, identity in zip(items, ids, strict=True):
+            key = (*identity, item["applicant"]["state_revision"])
+            # 只复用同一页内的候选，提交仍重新核对身份、申请、父权限和实时目录。
+            candidate = (previous[key] if key[-1] is not None and key in previous
+                         else _review_candidate(agent, principal.run_id, item, available))
+            cache[key] = candidate
             if not candidate:
                 continue
             fact = {"index": len(batch), "scope": item["scope"], "reason": item["reason"]}
@@ -978,10 +1005,11 @@ def review_pending_capabilities(agent, params):
                 continue
             batch.append(candidate)
             facts.append(fact)
-        ids = [(child, request.id) for child, request in batch]
-        if not batch or state.get("_capability_review_ids") == ids:
-            return
+        state["_capability_review_stamp"] = seen
+        state["_capability_review_candidates"] = cache
         state["_capability_review_ids"] = ids
+        if not batch:
+            return
         response = auxiliary_model_call.generate_auxiliary_model_response(auxiliary_model_call.AuxiliaryModelCallRequest(
             agent, json.dumps({"task": getattr(params, "user_prompt", "")[:2000], "requests": facts}, ensure_ascii=False),
             tools=[], response_schema=_REVIEW_SCHEMA, purpose="parent_capability_review",

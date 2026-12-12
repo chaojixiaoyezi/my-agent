@@ -210,21 +210,26 @@ def approval_watermarks(agent, params):
     if "resolve_capability_requests" not in getattr(snapshot, "available_tool_names", ()):
         return ()
     if getattr(params, "context_scope", "") == "task_local":
-        # 嵌套父级不收根会话的通知，只观察自己所在的运行索引变更。
-        persistence = getattr(getattr(agent, "subagents", None), "persistence", None)
-        path = getattr(getattr(persistence, "run_index", None), "path", None)
-        return (path, Path(f"{path}-wal")) if isinstance(path, Path) else ()
-    storage = getattr(getattr(agent, "conversation_store", None), "storage", None)
-    root = getattr(storage, "wake_queue_dir", None)
-    return (root / "urgent",) if isinstance(root, Path) else ()
+        from ...subagents.runner_completion_wake import child_request_marker
+
+        marker = child_request_marker(getattr(agent, "subagents", None), getattr(params, "run_id", ""))
+        return (marker,) if marker else ()
+    store = getattr(agent, "conversation_store", None)
+    observation = getattr(getattr(store, "storage", None), "observation_path", None)
+    if not callable(observation):
+        return ()
+    thread = (getattr(params, "task_attributes", None) or {}).get("conversation_thread_id")
+    thread = thread or _thread_id_for_task(store, durable_task_id(params))[0]
+    return (observation(thread),) if thread else ()
 
 
 def review_pending_capabilities(agent, params):
-    if not approval_watermarks(agent, params):
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    if "resolve_capability_requests" not in getattr(snapshot, "available_tool_names", ()):
         return False
     from ..orchestration.tools.capability import review_pending_capabilities as review
 
-    return review(agent, params)
+    return review(agent, params, watermarks=approval_watermarks(agent, params))
 
 
 # 函数用途: 给下一模型轮带入新消息与孩子结果，避免孙代理完成时仍按旧快照收尾。
@@ -240,10 +245,15 @@ def inject_pending_turn_input(agent: object, params: object, *, now: float | Non
     from .turn_trigger import lifecycle_wake_trigger
 
     trigger = lifecycle_wake_trigger(getattr(params, "turn_trigger", None))
-    nested = bool(current_subagent_run_id(agent) and any(
-        item.get("open_capability_request_count") for item in observed_direct_children(params).values()))
+    notices = tuple((key, item["capability_notice_key"]) for key, item in observed_direct_children(params).items()
+                    if item.get("capability_notice_key")) if current_subagent_run_id(agent) else ()
+    nested = bool(notices)
     if (nested or (trigger and trigger.reason == "subagent_capability_request_open")
             or any(event.reason == "subagent_capability_request_open" for event in events)):
+        state = getattr(params, "live_archive_state", None)
+        if isinstance(state, dict) and (events or state.get("_capability_review_notices") != notices):
+            state.pop("_capability_review_stamp", None)
+            state["_capability_review_notices"] = notices
         if review_pending_capabilities(agent, params) and nested:
             refresh_runtime_direct_children_snapshot(agent, params)
     if not events:

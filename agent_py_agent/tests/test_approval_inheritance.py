@@ -411,7 +411,9 @@ def test_waiting_parent_reviews_only_exact_children(tmp_path, monkeypatch, respo
         tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=parent, wait_for_mcp=False),
         task_attributes={"conversation_thread_id": thread.thread_id}, live_archive_state={}, tool_context=[])
     request = SimpleNamespace(agent=agent, params=params)
-    assert store.storage.wake_queue_dir / "urgent" in tool_wait_input._input_watermark_paths(request)
+    paths = tool_wait_input._input_watermark_paths(request)
+    assert store.storage.wake_queue_dir / "urgent" not in paths
+    assert store.storage.observation_path(thread.thread_id) in paths
     tool_wait_input.reply_to_pending_input(request)
     tool_wait_input.reply_to_pending_input(request)
     assert len(calls) == (0 if response == "unavailable" else 1)
@@ -586,3 +588,72 @@ def test_shared_root_is_not_a_child_workspace(tmp_path, bind_test_subagent_run, 
     else:
         assert body["status"] == "OPEN" and body["reason_code"] == "PARENT_WRITE_LIMIT"
         assert not agent.subagents.load(child.id).capability_grants
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_review_tracks_direct_parent_only(tmp_path, monkeypatch, channel):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.orchestration.tools import capability
+    from agent_py_agent.agent.agent_core.runtime import guidance
+    from agent_py_agent.agent.agent_core.tool_loop.tool_wait_input import _stamp
+    from agent_py_agent.agent.conversation import auxiliary_model_call
+    from agent_py_agent.agent.runtime_context import restore_current_subagent_context, set_current_subagent_context
+
+    agent, target = _host(tmp_path, channel)
+    manager = agent.subagents
+    tools = ["read_file", "write_file", "resolve_capability_requests"]
+    parent, other = [manager.create_run(goal="汇总", thought="等待", plan=["核对"], allowed_tools=tools,
+        extra_write_roots=[str(target)]).id for _ in range(2)]
+    params = SimpleNamespace(request_id=parent, run_id=parent, task_id=parent, attempt_id="", context_scope="task_local",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=parent, allowed_tools=tools, wait_for_mcp=False),
+        task_attributes={}, live_archive_state={}, tool_context=[])
+    paths = guidance.approval_watermarks(agent, params)
+
+    def stamp():
+        return tuple(map(_stamp, paths))
+
+    def submit(parent_id):
+        child = _child(agent, parent_id)
+        result = CapabilityRequestTool(agent).execute(dict(run_id=child.id, problem="核对",
+            requested_tools=["write_file"], path_scope=[str(target)], risk_level="high"))
+        assert json.loads(result.output)["status"] == "OPEN"
+        return child.id
+
+    calls, checked = [], []
+    original = capability._review_candidate
+
+    def candidate(agent, parent, item, available):
+        checked.append(item["applicant"]["run_id"])
+        return original(agent, parent, item, available)
+
+    def defer(request):
+        size = len(json.loads(request.prompt)["requests"])
+        calls.append(size)
+        return SimpleNamespace(text=json.dumps({"decisions": [
+            {"index": i, "decision": "defer", "reason": "待定"} for i in range(size)]}))
+
+    def review():
+        old = set_current_subagent_context(agent, run_id=parent)
+        try:
+            guidance.review_pending_capabilities(agent, params)
+        finally:
+            restore_current_subagent_context(agent, old)
+
+    monkeypatch.setattr(capability, "_review_candidate", candidate)
+    monkeypatch.setattr(auxiliary_model_call, "generate_auxiliary_model_response", defer)
+    before = stamp()
+    submit(other)
+    unrelated = stamp()
+    first = submit(parent)
+    assert stamp() != unrelated
+    review()
+    review()
+    second = submit(parent)
+    review()
+    assert checked == [first, second] and calls == [1, 2]
+    assert unrelated == before
+    manager.mutate(first, lambda task: setattr(task, "status", "BLOCKED"))
+    third = submit(parent)
+    review()
+    assert sorted(checked[2:]) == sorted([first, third]) and calls == [1, 2, 3]
