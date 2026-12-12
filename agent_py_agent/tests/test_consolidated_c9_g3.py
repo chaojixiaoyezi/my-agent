@@ -20,11 +20,11 @@ from agent_py_agent.agent.capability import turn_recommendations as module
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
-from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
-from agent_py_agent.tests.test_v15_w6_pinned_code_run import (
+from agent_py_agent.tests.test_script_runner_local_contract import (
     CountingLocalRunner,
     save_transient_version,
 )
+from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
 from agent_py_agent.tests.test_workflow_script_engine import script, step, workflow
 
 # ============================================================================

@@ -120,3 +120,19 @@ def test_live_script_ignores_publications_and_leaves_them_intact(home):
     assert result.ok and result.output_data == {"current": True}
     assert store.delete_script(desc.id)
     assert snapshot() == before
+
+
+def test_compacted_thread_cannot_revive_legacy_tools(home):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.conversation.tool_discovery import active_tools_for_compact
+
+    store = ConversationStore(home / "workspace/conversations")
+    thread = store.threads.create()
+    metadata = {**thread.metadata, "discovered_tool_history": ["workflows", "scripts"],
+                "pinned_tool_names": ["workflows"], "pending_discovered_tools": ["scripts"]}
+    store.threads.update_atomic(thread.thread_id, lambda row: replace(row, compact_generation=1, metadata=metadata))
+    saved = store.threads.require(thread.thread_id)
+    assert active_tools_for_compact(saved, max_active_discovered=1) == ("scripts",)
+    assert store.threads.require(thread.thread_id).metadata == metadata

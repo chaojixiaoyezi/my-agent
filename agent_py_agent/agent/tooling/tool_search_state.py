@@ -92,22 +92,21 @@ def merge_loop_loaded_tool_names(params: object, names: object) -> None:
         loaded.update(discovered)
 
 
-# LLM: 仅显式边界调用；默认32项不意外回收普通会话的工具前缀；显式限额、pins与新近性优先级保持。
+# LLM: 仅显式边界调用；默认32项不意外回收普通会话的工具前缀；显式限额与新近性优先级保持。
 # 函数用途: 按原发现顺序保留活跃工具，只有明确更小上限或超过会话容量才收缩。
 def resolve_active_loaded_tool_names(
     discovered_names: Sequence[str], *, recent_used_tool_names: Collection[str] = (),
-    pinned_tool_names: Collection[str] = (), max_active_discovered: int = MAX_SESSION_DISCOVERED_TOOLS,
+    max_active_discovered: int = MAX_SESSION_DISCOVERED_TOOLS,
 ) -> tuple[str, ...]:
     if type(max_active_discovered) is not int or max_active_discovered < 0:
         raise ValueError("max_active_discovered must be a non-negative integer")
     history = ordered_tool_names(discovered_names)
-    pins = ordered_tool_names(pinned_tool_names)
-    selected = set(pins)
+    selected = set()
     for name in _retention_priority(discovered_names, recent_used_tool_names):
         if len(selected) >= max_active_discovered:
             break
         selected.add(name)
-    return tuple(name for name in ordered_tool_names([*history, *pins]) if name in selected)
+    return tuple(name for name in history if name in selected)
 
 
 # LLM: 与 resolve_active_loaded_tool_names 同一口径：近期实际使用在前，其余按发现新近性；纯计算，可含重复名。

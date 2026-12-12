@@ -225,7 +225,7 @@ def test_idle_cas_abort_discards_candidate_and_keeps_approval_cursor(summary_cas
         assert kwargs["expected_user_activity_generation"] == row.metadata["user_activity_generation"]
         if mutation == "tool_surface":
             store.threads.update_atomic(thread_id, lambda current: replace(
-                current, metadata={**current.metadata, "pinned_tool_names": ["read_file"]},
+                current, metadata={**current.metadata, "pending_discovered_tools": ["read_file"]},
             ))
         else:
             store.threads.record_user_activity(thread_id, now=7400.0, request_id="second-user")

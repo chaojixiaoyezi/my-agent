@@ -133,7 +133,7 @@ def exposure_revision(thread: object) -> str:
                      tuple(sorted(revisions.items())) if isinstance(revisions, dict) else ())
     value = (
         getattr(thread, "loaded_tool_names", ()), discovery,
-        metadata.get("pending_discovered_tools", ()), metadata.get("pinned_tool_names", ()),
+        metadata.get("pending_discovered_tools", ()),
     )
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, default=str,
                                      separators=(",", ":")).encode()).hexdigest()

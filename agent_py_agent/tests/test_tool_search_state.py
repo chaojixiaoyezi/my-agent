@@ -49,15 +49,13 @@ def test_ordered_recovery_preserves_discovery_sequence():
 
 
 # LLM: 活跃集合只供明确任务/Compact 边界选择，不定时撤回工具，不修改完整历史。
-# 函数用途: 验证 pinned、最近使用、最近发现的优先级及稳定输出顺序。
-def test_active_selection_keeps_pins_and_recent_without_mutating_history():
+def test_active_selection_keeps_recent_without_mutating_history():
     from agent_py_agent.agent.tooling import tool_search_state as state
 
     resolve = getattr(state, "resolve_active_loaded_tool_names", None)
     assert callable(resolve)
     history = ("a", "b", "c", "d", "e", "f")
-    assert resolve(history, recent_used_tool_names=("b",), pinned_tool_names=("a",), max_active_discovered=3) == ("a", "b", "f")
-    assert resolve(history, pinned_tool_names=("a", "b"), max_active_discovered=1) == ("a", "b")
+    assert resolve(history, recent_used_tool_names=("b",), max_active_discovered=3) == ("b", "e", "f")
     assert resolve(history, max_active_discovered=0) == ()
     assert history == ("a", "b", "c", "d", "e", "f")
 

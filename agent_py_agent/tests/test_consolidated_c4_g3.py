@@ -46,7 +46,7 @@ from agent_py_agent.agent.tooling.runtime_contracts import (
     ProviderToolCapability,
     ToolProtocolSnapshot,
 )
-from agent_py_agent.tests.test_compactcall_websocket import _Probe, _setup
+from agent_py_agent.tests.test_compactcall_websocket import _setup
 
 # === Consolidated from: agent_py_agent/tests/test_v15_w1_asset_metadata.py ===
 # 验证资产元数据的确定性归一化，不读取用户状态。
@@ -1009,24 +1009,6 @@ def next_turn(agent, thread, *, allowed=None, scope='conversation', user_prompt=
     return params, resolve_native_tools(agent, params)
 
 
-# LLM: 比较完整数组序列化字节，不只比较工具集合；资产删除不能回收已发现的schema。
-# 函数用途: 验证三轮、重建参数与资产删除后的原生前缀不变。
-def test_turns_one_to_three_persist_both_names_and_never_unmount(tmp_path, monkeypatch):
-    agent, thread = setup_case(tmp_path, monkeypatch)
-    first_params, first = next_turn(agent, thread, user_prompt='请运行 fixed-query')
-    current = agent.conversation_store.threads.require(thread.thread_id)
-    assert current.loaded_tool_names == ('scripts',)
-    assert current.metadata['pinned_tool_names'] == ['scripts']
-    assert current.metadata['discovered_tool_history'] == ['scripts']
-    assert {'scripts'} <= first_params.loaded_tool_names
-    second = next_turn(agent, thread)[1]
-    ScriptStore(agent.home_paths.owner_home_dir).delete_script('fixed-query')
-    third = next_turn(agent, thread)[1]
-    assert json.dumps(first, ensure_ascii=False) == json.dumps(second, ensure_ascii=False) == json.dumps(third, ensure_ascii=False)
-    assert [row['name'] for row in first][-1:] == ['scripts']
-    assert agent.conversation_store.threads.require(thread.thread_id).metadata['pinned_tool_names'] == ['scripts']
-
-
 # LLM: 正式tool_search只发现名称，执行权仍由快照决定；持久化和下一轮恢复必须保序。
 # 函数用途: 验证新发现恰好追加一个工具而不插入旧前缀。
 def test_real_tool_search_appends_exactly_one_and_survives_next_turn(tmp_path, monkeypatch):
@@ -1042,38 +1024,7 @@ def test_real_tool_search_appends_exactly_one_and_survives_next_turn(tmp_path, m
     after = resolve_native_tools(agent, params)
     assert after == [*before, next(row for row in after if row['name'] == 'package_build')]
     assert next_turn(agent, thread)[1] == after
-    assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == ('scripts', 'package_build')
-
-
-# LLM: 走正式Compact提交与线程重载，仅供应商响应是固定本地返回，不联网。
-# 函数用途: 验证强制压缩后固定资产工具仍活跃且wire不变。
-def test_forced_compaction_keeps_asset_pins_active(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.compact import (
-        ConversationCompactOptions,
-        prepare_conversation_context,
-    )
-    from agent_py_agent.agent.conversation.compact_provider_surface import (
-        ConversationCompactModelSurface,
-    )
-
-    agent, thread = setup_case(tmp_path, monkeypatch)
-    params, before = next_turn(agent, thread, user_prompt='请运行 fixed-query')
-    _Probe(monkeypatch, False, live=False)
-    for prior_role in ("user", "assistant"):
-        agent.conversation_store.messages.append({
-            "thread_id": thread.thread_id, "role": prior_role,
-            "content": "需要压缩归档的资产历史记录。" * 2_000,
-            "metadata": {"conversation_request_id": f"prior-pad-{prior_role}"},
-        })
-    current = agent.conversation_store.threads.require(thread.thread_id)
-    result = prepare_conversation_context(agent, agent.conversation_store, current,
-        options=ConversationCompactOptions(force=True, model_surface=ConversationCompactModelSurface(
-            thread_id=thread.thread_id, loaded_tool_names=('scripts',))))
-    assert result.compacted and result.thread.compact_generation == 1
-    stored = agent.conversation_store.threads.require(thread.thread_id)
-    assert stored.loaded_tool_names == ('scripts',)
-    assert stored.metadata['pinned_tool_names'] == ['scripts']
-    assert next_turn(agent, thread)[1] == before
+    assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == ('package_build',)
 
 
 # LLM: 子代理身份使用正式线程本地context，隔离范围和空资产不能由拥有工具本身变成挂载资格。
@@ -1099,16 +1050,3 @@ def test_ineligible_contexts_do_not_mount(tmp_path, monkeypatch, case):
     finally:
         if previous is not None:
             restore_current_subagent_context(agent, previous)
-
-
-# LLM: 白名单交集和模型可见资格都不能被持久pin或历史绕过。
-# 函数用途: 验证允许scripts时挂载，之后收紧权限不泄露旧工具。
-def test_allowed_tools_only_reduce_mount_and_execution_surface(tmp_path, monkeypatch):
-    agent, thread = setup_case(tmp_path, monkeypatch)
-    params, wire = next_turn(agent, thread, allowed=['tool_search', 'scripts'], user_prompt='请运行 fixed-query')
-    assert params.loaded_tool_names == {'scripts'}
-    assert {row['name'] for row in wire} == {'tool_search', 'scripts'}
-    assert agent.conversation_store.threads.require(thread.thread_id).metadata['pinned_tool_names'] == ['scripts']
-    params, wire = next_turn(agent, thread, allowed=['tool_search'])
-    assert {row['name'] for row in wire} == {'tool_search'}
-    assert agent.conversation_store.threads.require(thread.thread_id).metadata['pinned_tool_names'] == ['scripts']
