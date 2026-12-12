@@ -95,7 +95,7 @@ def _payload(outcome) -> dict[str, object]:
     return json.loads(outcome.output)
 
 
-def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path, monkeypatch) -> None:
+def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path) -> None:
     agent, owner_home, repository, _store, _thread_id = _feishu_agent(tmp_path)
     _save_owner_script(owner_home, "check_inbox")
     _save_owner_script(owner_home, "check_orders")
@@ -139,18 +139,20 @@ def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path, monke
     assert stored["pre_script"] == "check_inbox"
     assert stored["pre_script_inputs"] == {"folder": "inbox", "limit": 20}
 
-    fetched = _payload(tool.execute({"action": "get", "job_id": job_id}))["job"]
+    listed = _payload(tool.execute({"action": "list"}))["jobs"]
+    assert len(listed) == 1
+    assert listed[0]["job_id"] == job_id
+    assert listed[0]["pre_script_enabled"] is True
+    assert "pre_script" not in listed[0]
+    assert "pre_script_inputs" not in listed[0]
+    assert "version" not in listed[0]
+    assert listed[0]["definition_generation"] == 1
+
+    fetched = _payload(tool.execute({"action": "get", "job_id": listed[0]["job_id"]}))["job"]
     assert fetched["pre_script"] == "check_inbox"
     assert fetched["pre_script_inputs"] == {"folder": "inbox", "limit": 20}
     assert "version" not in fetched
     assert fetched["definition_generation"] == 1
-
-    listed = _payload(tool.execute({"action": "list"}))["jobs"]
-    assert len(listed) == 1
-    assert listed[0]["pre_script"] == "check_inbox"
-    assert listed[0]["pre_script_inputs"] == {"folder": "inbox", "limit": 20}
-    assert "version" not in listed[0]
-    assert listed[0]["definition_generation"] == 1
 
     bad_update = tool.execute(
         {
@@ -190,6 +192,9 @@ def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path, monke
     assert cleared.ok, cleared.output
     assert _payload(cleared)["job"]["pre_script"] is None
     assert _payload(cleared)["job"]["pre_script_inputs"] is None
+    [listed_after_clear] = _payload(tool.execute({"action": "list"}))["jobs"]
+    assert listed_after_clear["job_id"] == job_id
+    assert listed_after_clear["pre_script_enabled"] is False
 
 
 def test_rules_create_and_update_are_refused_with_exact_message(tmp_path: Path) -> None:

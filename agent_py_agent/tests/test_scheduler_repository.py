@@ -577,6 +577,18 @@ def _opt7_candidate_case(tmp_path):
     return service, observation, candidate
 
 
+def _candidate_read_spy(monkeypatch, entry_point):
+    original = getattr(candidates_module, entry_point)
+    calls = []
+
+    def read(path, **kwargs):
+        calls.append(path)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(candidates_module, entry_point, read)
+    return calls
+
+
 # LLM: from_record仍执行真实schema校验；计数只观察建模是否被缓存省掉。
 # 函数用途: 统计候选完整模型解析次数。
 def _candidate_model_spy(monkeypatch):
@@ -598,8 +610,10 @@ def _candidate_model_spy(monkeypatch):
 def test_opt7_candidates_cache_skips_parse_and_deep_clones(tmp_path, monkeypatch):
     service, _observation, candidate = _opt7_candidate_case(tmp_path)
     calls = _candidate_model_spy(monkeypatch)
-    reads = _jsonl_read_spy(monkeypatch, candidates_module)
+    reads = _candidate_read_spy(monkeypatch, "_parse_candidate_ledger")
     first = service.list()[0]
+    assert reads == [service.path]
+    reads.clear()
     first.content = "caller changed"
     first.scope["scope_key"] = "caller"
     first.source_message_refs[0]["message_id"] = "caller"
@@ -679,17 +693,22 @@ def test_opt7_candidates_cache_never_hides_corruption(tmp_path, monkeypatch, bad
         "schema": b"{}\n", "duplicate": original + original,
     }[bad]
     service.path.write_bytes(corrupt)
-    reads = _jsonl_read_spy(monkeypatch, candidates_module)
+    reads = _candidate_read_spy(monkeypatch, "_parse_candidate_ledger")
+    # 重复的 v2 头在全量解析前拒绝。单独记录两次读取，避免把缓存的错误当作重新校验。
+    header_reads = _candidate_read_spy(monkeypatch, "read_manifest") if bad == "duplicate" else None
     messages = []
-    for _ in range(2):
+    for attempt in (1, 2):
         with pytest.raises(candidates_module.CandidateStoreCorruptError) as error:
             service.list()
         messages.append(str(error.value))
         assert service.path.read_bytes() == corrupt
-        if bad == 'duplicate':
+        if header_reads is not None:
             assert isinstance(error.value.__cause__, json.JSONDecodeError)
+            assert header_reads == [service.path] * attempt
+            assert reads == []
+        else:
+            assert reads == [service.path] * attempt
     assert messages[0] == messages[1]
-    assert len(reads) == (0 if bad == "duplicate" else 2)
     service.path.write_bytes(original)
     calls = _candidate_model_spy(monkeypatch)
     assert service.get(candidate.candidate_id) == candidate
@@ -1069,11 +1088,7 @@ def test_candidate_get_and_locked_snapshot_single_deepcopy_on_cache_hit(tmp_path
     def no_history(_rows):
         raise AssertionError('exact candidate lookup must not iterate history')
     monkeypatch.setattr(candidate_ledger.CandidateRows, '__iter__', no_history)
-    monkeypatch.setattr(
-        candidates_module,
-        "read_jsonl_objects_report",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("cache hit should avoid disk reload")),
-    )
+    reads = _candidate_read_spy(monkeypatch, "_parse_candidate_ledger")
     fetched = service.get(second.candidate_id)
     assert fetched == second
     assert copied_ids == [second.candidate_id] and len(parsed) == 1
@@ -1087,6 +1102,7 @@ def test_candidate_get_and_locked_snapshot_single_deepcopy_on_cache_hit(tmp_path
     assert parsed[-1]["candidate_id"] == second.candidate_id
     with pytest.raises(KeyError):
         service.get("mc_missing")
+    assert reads == []
 
 
 @pytest.mark.parametrize('invalid', [None, 7, [], {'cancel_pending_run_ids': None}])

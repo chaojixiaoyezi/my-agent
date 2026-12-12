@@ -19,15 +19,8 @@ from agent_py_agent.agent.contracts.errors import error_contract
         ('SCHEDULED_TASK_FAILED', 'change_strategy', False, 'schedule(action="history"'),
         ('SCHEDULED_TASK_TIMEOUT', 'change_strategy', False, 'schedule(action="history"'),
         ('SCHEDULER_WAKE_QUARANTINED', 'change_strategy', False, 'schedule(action="pause"'),
-        ('WORKFLOW_FAILED', 'manual_review', False, 'workflows(action="inspect_run"'),
-        ('WORKFLOW_EXECUTION_FAILED', 'manual_review', False, 'workflows(action="inspect_run"'),
-        ('WORKFLOW_RUN_REVISION_CONFLICT', 'change_strategy', False, 'expected_revision'),
-        ('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN', 'change_strategy', False, '无需裁决'),
-        ('WORKFLOW_RUN_NOT_UNSETTLED', 'change_strategy', False, 'workflows(action="inspect_run"'),
-        ('WORKFLOW_SETTLE_DECISION_INVALID', 'repair_tool_arguments', True, 'workflows(action="settle_run"'),
-        ('WORKFLOW_SETTLE_DECISION_NOT_PERMITTED', 'request_approval', False, 'workflows(action="settle_run"'),
-        ('WORKFLOW_RECONCILIATION_REQUIRED', 'change_strategy', False, 'workflows(action="settle_run"'),
-        ('WORKFLOW_RECYCLED', 'request_user_input', False, 'workflows.restore'),
+        ('WORKFLOW_SETTLE_DECISION_INVALID', 'repair_tool_arguments', True, '未执行重做。请在原监控核对本轮，选择已发生或未发生。'),
+        ('WORKFLOW_RECONCILIATION_REQUIRED', 'change_strategy', False, '请核对原运行的操作和效果，未确认前不要重做。可在原监控记录本轮是否发生。'),
         ('SCRIPT_EXIT_NONZERO', 'manual_review', False, 'stderr_tail'),
         ('SCRIPT_TIMEOUT', 'manual_review', False, 'stderr_tail'),
         ('SCRIPT_TASK_FAILED', 'manual_review', False, 'tasks.get'),
@@ -122,3 +115,19 @@ def test_model_receives_actionable_error_contract(code, action, retryable, instr
     assert contract.retryable is retryable
     if instruction:
         assert instruction in contract.recovery_hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "WORKFLOW_FAILED",
+        "WORKFLOW_EXECUTION_FAILED",
+        "WORKFLOW_RUN_REVISION_CONFLICT",
+        "WORKFLOW_RUN_CLOSED_BY_NEWER_RUN",
+        "WORKFLOW_RUN_NOT_UNSETTLED",
+        "WORKFLOW_SETTLE_DECISION_NOT_PERMITTED",
+        "WORKFLOW_RECYCLED",
+    ],
+)
+def test_retired_workflow_errors_use_unknown_error_contract(code):
+    assert error_contract(code) is error_contract("UNKNOWN_ERROR")
