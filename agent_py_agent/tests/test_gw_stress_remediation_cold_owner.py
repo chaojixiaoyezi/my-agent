@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts import managed_owner_runtime
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import managed_owner_pool_for_agent
 from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool, _missing_owner_home
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.settings.deployment_policy import update_deployment_policy
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
@@ -147,6 +148,46 @@ def test_failed_cold_warmup_is_reported_and_retried_on_later_ticks(monkeypatch):
     supervisor._sync_owner_schedulers()
     assert attempts == ["flaky", "flaky"] and len(supervisor._owner_schedulers) == 1
     supervisor._owner_warmup_executor.shutdown(wait=True)
+
+
+def test_owner_scheduler_failure_keeps_current_tick_running(tmp_path, monkeypatch, caplog):
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "host"),
+                         gateway_per_user_owner_scoping=True)
+    base = SimpleAgent(config, tmp_path)
+    supervisor = gateway_loops._BackgroundMainSupervisor(
+        GatewayRunContext(agent=base, paths=SimpleNamespace(), config_path=tmp_path / "config.yaml"))
+    try:
+        pool = supervisor._ensure_owner_pool()
+        failing_owner = OwnerIdentity.provider_user("feishu", "failing")
+        ready_owner = OwnerIdentity.provider_user("feishu", "ready")
+        policy = update_deployment_policy(
+            trusted_host_paths=base.home_paths, expected_revision=0,
+            changes={"runtime_guards": {"provider_supply_backoff_max_seconds": 10**400}},
+        )
+        failing = pool.get(failing_owner)
+        update_deployment_policy(
+            trusted_host_paths=base.home_paths, expected_revision=policy.revision,
+            changes={"runtime_guards": {"provider_supply_backoff_max_seconds": 900}},
+        )
+        ready = pool.get(ready_owner)
+        supervisor._registry.record(failing_owner)
+        supervisor._registry.record(ready_owner)
+        assert pool.hard_agents() == [failing, ready]
+
+        supervisor._next_owner_retire_at = float("inf")
+        supervisor._next_wake_rescan_at = float("inf")
+        phases = []
+        monkeypatch.setattr(supervisor, "_run_due_curators", lambda: phases.append("curators"))
+        monkeypatch.setattr(supervisor, "_submit_ready_thread_ticks", lambda: phases.append("submit"))
+        supervisor.tick()
+
+        assert list(supervisor._owner_schedulers) == [id(ready)]
+        assert supervisor._base_scheduler.runtime.agent is base
+        assert phases == ["curators", "submit"]
+        assert "GATEWAY_OWNER_SCHEDULER_INIT_FAILED" in caplog.text
+        assert "error_type=OverflowError" in caplog.text
+    finally:
+        supervisor.shutdown()
 
 
 # ---- R5：真实受管池 + 真实普通池（共享名额）上的冷构建调度、停机可见与清理 ----
