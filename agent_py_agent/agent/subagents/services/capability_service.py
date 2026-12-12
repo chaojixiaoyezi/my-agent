@@ -151,11 +151,12 @@ class SubAgentCapabilityService:
                 task,
                 requested_tool_names,
             )
-            if not parent_authority.unavailable_tools:
-                # 直属父级已经持有全部 exact 工具时，OPEN request 必须留给父级模型裁决；
-                # 语义 CapabilityRouter 没有匹配 card 不能抢先把它关闭成 GAP。
+            if task.parent_id or not parent_authority.unavailable_tools:
+                # 目录命中只是候选。委派边缺权时也不能让匹配卡片代替父级授权。
                 return _parent_resolution_record(task, request, query, hits, parent_authority)
         selected_hits = _hits_matching_requested_scope(request, selected_hits)
+        if task.parent_id and any(hit.card.kind in {"tool", "mcp"} for hit in selected_hits):
+            return _parent_resolution_record(task, request, query, hits)
         selected_cards, granted_skills, granted_tools, reasons = extract_selected_hits_data(selected_hits)
         if existing_grant := existing_delete_trash_grant(task, request):
             return route_existing_capability_grant(
@@ -199,10 +200,14 @@ def _parent_resolution_record(
     authority: object | None = None,
 ) -> CapabilityRouteRecord:
     request_scope = {"capability_request": request_scope_snapshot(request)}
-    message = "申请包含显式能力包引用；保留 OPEN，等待直属父级按当前快照结构化 grant/deny。"
+    message = "能力目录命中不能代替授权；请直属父级核对所需能力后用 resolve_capability_requests 裁决。"
     if authority is not None:
         request_scope["parent_tool_authority"] = authority.to_dict()
-        message = "申请工具均在直属父级当前权限内；保留 OPEN，等待直属父级结构化 grant/deny。"
+        if authority.unavailable_tools:
+            message = ("直属父级缺少工具 " + "、".join(authority.unavailable_tools)
+                       + "，尚未授权。请父级向上级申请，或拒绝本次申请并改用已有工具。")
+        else:
+            message = "直属父级持有所申请的工具；请核对其余范围后用 resolve_capability_requests 裁决。"
     return CapabilityRouteRecord(
         id=f"parent-resolution:{request.id}",
         run_id=task.id,

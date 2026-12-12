@@ -129,3 +129,256 @@ def test_live_registry_narrows_creation(tmp_path, bind_test_subagent_run):
     payload, _ = _ask(agent, child, target, bind_test_subagent_run)
     assert payload["reason_code"] == "PARENT_TOOL_UNAVAILABLE"
     assert not agent.subagents.load(child.id).capability_grants
+
+
+def test_grant_reuse_and_live_revocation(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    first, _ = _ask(agent, child, target, bind_test_subagent_run)
+    second, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert first["request_id"] == second["request_id"]
+    assert second["status"] == "GRANTED" and second["next_action"] == "runtime_context_refresh"
+    execute_approval_mode_operation(agent.home_paths, "set", "ask")
+    context = agent.subagents.runner_context.build_execution_context(child.id)
+    assert "write_file" not in context.allowed_tools
+    assert str(target) not in context.write_boundary["capability_write_roots"]
+    assert len(agent.subagents.load(child.id).capability_grants) == 1
+
+
+def test_retargeted_grant_never_rebound(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "GRANTED"
+    target.symlink_to(target.parent / "other")
+    context = agent.subagents.runner_context.build_execution_context(child.id)
+    assert "write_file" not in context.allowed_tools
+    assert str(target.resolve()) not in context.write_boundary["capability_write_roots"]
+
+
+def test_catalog_match_cannot_supply_missing_parent_authority(tmp_path):
+    from agent_py_agent.agent.capability.router import CapabilityCard, CapabilitySearchHit
+
+    agent, target = _host(tmp_path)
+    manager = agent.subagents
+    child = _child(agent, tools=["read_file"])
+    request = manager.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+        problem="生成报告", needed_capability="write_file", requested_tools=["write_file"], path_scope=[str(target)]))
+    hit = CapabilitySearchHit(CapabilityCard("tool:write_file", "tool", "write_file", "写入"), 1.0, [])
+    record = manager.capability._route_capability_request(
+        manager.load(child.id), request, query="write_file", hits=[hit], selected_hits=[hit], apply=True)
+    assert record.status == "PARENT_RESOLUTION_REQUIRED"
+    assert not manager.load(child.id).capability_grants
+
+
+def test_child_edge_change_before_commit(tmp_path, bind_test_subagent_run, monkeypatch):
+    agent, target = _host(tmp_path)
+    manager = agent.subagents
+    child = _child(agent)
+    original = manager.lifecycle.record_capability_grant
+
+    def change_edge(run_id, params):
+        manager.mutate(run_id, lambda task: setattr(task, "parent_id", "other-parent"))
+        return original(run_id, params)
+
+    monkeypatch.setattr(manager.lifecycle, "record_capability_grant", change_edge)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "OPEN" and payload["reason_code"] == "CAPABILITY_REQUEST_CHANGED"
+    assert not manager.load(child.id).capability_grants
+
+
+def test_declared_root_identity_is_checked_on_resume(tmp_path, bind_test_subagent_run):
+    from agent_py_agent.agent.path_access_policy import freeze_delegable_scope
+
+    agent, _ = _host(tmp_path, "local")
+    project = tmp_path / "project"
+    project.mkdir()
+    parent = "main-parent"
+    scope = freeze_delegable_scope({"allowed_write_roots": [str(project)]}, agent.home_paths.owner_home_dir,
+                                  owner_id=agent.home_paths.owner_id, task_id=parent, run_id=parent)
+    snapshot = agent.tools.runtime_snapshot(run_id=parent, wait_for_mcp=False)
+    child = agent.subagents.create_run(
+        goal="更新项目", thought="验证", plan=["写入"], parent_id=parent, root_id=parent, depth=1,
+        allowed_tools=["read_file"], parent_delegable_scope=scope, extra_write_roots=[str(project)],
+        parent_access_mode="full-access",
+        attributes={DIRECT_PARENT_TOOL_AUTHORITY_ATTR: creation_tool_authority_snapshot(snapshot)})
+    payload, _ = _ask(agent, child, project / "output", bind_test_subagent_run)
+    assert payload["status"] == "GRANTED"
+    project.rename(tmp_path / "old")
+    project.mkdir()
+    context = agent.subagents.runner_context.build_execution_context(child.id)
+    assert "write_file" not in context.allowed_tools
+
+
+def test_path_only_grant_never_introduces_a_tool(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    bind_test_subagent_run(agent, child.id)
+    result = CapabilityRequestTool(agent).execute({"problem": "读取资料", "path_scope": [str(target)]})
+    payload = json.loads(result.output)
+    assert payload["status"] == "GRANTED" and payload["granted_tools"] == ["read_file"]
+    assert "write_file" not in agent.subagents.runner_context.build_execution_context(child.id).allowed_tools
+
+
+def test_sibling_batch_uses_each_child_authority(tmp_path):
+    from agent_py_agent.agent.agent_core.orchestration.dispatch.capability_auto_sweep import (
+        auto_capability_sweep,
+    )
+    from agent_py_agent.agent.conversation.models import WakeSignal
+
+    agent, target = _host(tmp_path)
+    children = [_child(agent), _child(agent), _child(agent, tools=["read_file"])]
+    for child in children:
+        agent.subagents.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+            problem="写入", needed_capability="write_file", requested_tools=["write_file"], path_scope=[str(target)]))
+    signal = WakeSignal(wake_signal_id="wake", thread_id="thread", root_task_id="main-parent",
+        parent_agent_id="main-parent", source_agent_id=children[0].id, reason="subagent_capability_request_open",
+        urgency="urgent", metadata={"run_id": children[0].id, "events": [
+            {"source_agent_id": c.id, "parent_agent_id": c.parent_id, "root_task_id": c.root_id,
+             "reason": "subagent_capability_request_open", "metadata": {"run_id": c.id}} for c in children]})
+    result = auto_capability_sweep(agent, signal)
+    assert result["auto_granted"] == 2
+    assert [len(agent.subagents.load(c.id).capability_grants) for c in children] == [1, 1, 0]
+
+
+def test_parent_revoked_between_decision_and_resume(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    manager = agent.subagents
+    parent = manager.create_run(goal="汇总", thought="等待", plan=["收取"], allowed_tools=["read_file"])
+    request = manager.lifecycle.record_capability_request(parent.id, RecordCapabilityRequestParams(
+        problem="汇总", needed_capability="write_file", requested_tools=["write_file"]))
+    manager.lifecycle.record_capability_grant(parent.id, RecordCapabilityGrantParams(
+        request_id=request.id, tools=["write_file"], path_scope=[str(target)]))
+    child = _child(agent, parent.id)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "GRANTED"
+    manager.mutate(parent.id, lambda task: setattr(task.capability_grants[0], "expires_at", time.time() - 1))
+    context = manager.runner_context.build_execution_context(child.id)
+    assert "write_file" not in context.allowed_tools and not context.write_boundary["capability_write_roots"]
+
+
+def test_repeated_request_after_revocation_is_not_pending(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    first, _ = _ask(agent, child, target, bind_test_subagent_run)
+    execute_approval_mode_operation(agent.home_paths, "set", "ask")
+    second, envelope = _ask(agent, child, target, bind_test_subagent_run)
+    assert first["request_id"] == second["request_id"]
+    assert second["next_action"] == "review_grant_scope" and second["effective"] is False
+    assert second["reason_code"] == "OWNER_CONFIRMATION_REQUIRED" and "runtime_transition" not in envelope
+
+
+def test_nested_write_tool_alone_cannot_extend_parent_roots(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    parent = agent.subagents.create_run(goal="汇总", thought="检查", plan=["汇总"], allowed_tools=["write_file"])
+    child = _child(agent, parent.id)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "OPEN" and payload["reason_code"] == "PARENT_WRITE_LIMIT"
+    assert not agent.subagents.load(child.id).capability_grants
+
+
+def test_creation_evidence_removed_before_resume(tmp_path, bind_test_subagent_run):
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "GRANTED"
+    agent.subagents.mutate(child.id, lambda task: task.attributes.pop(DIRECT_PARENT_TOOL_AUTHORITY_ATTR))
+    assert "write_file" not in agent.subagents.runner_context.build_execution_context(child.id).allowed_tools
+
+
+def test_changed_target_before_persistence(tmp_path, bind_test_subagent_run, monkeypatch):
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    original = agent.subagents.lifecycle.record_capability_grant
+
+    def change_target(run_id, params):
+        target.symlink_to(target.parent / "different")
+        return original(run_id, params)
+
+    monkeypatch.setattr(agent.subagents.lifecycle, "record_capability_grant", change_target)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "OPEN" and payload["reason_code"] == "CAPABILITY_PATH_CHANGED"
+    assert not agent.subagents.load(child.id).capability_grants
+
+
+def test_live_tool_rechecks_owner_without_child_revision(tmp_path, bind_test_subagent_run):
+    from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
+    from agent_py_agent.agent.agent_core.runtime.capability_refresh import (
+        refresh_subagent_capabilities,
+    )
+    from agent_py_agent.agent.runtime_context import (
+        restore_current_subagent_context,
+        set_current_subagent_context,
+    )
+
+    agent, target = _host(tmp_path)
+    child = _child(agent)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "GRANTED"
+
+    def start(task):
+        task.status = "RUNNING"
+        task.runner_active_attempt_id = "active"
+
+    agent.subagents.mutate(child.id, start)
+    params = ToolLoopExecuteParams(user_prompt="生成报告", memories=[], runtime_injections=[], prompt_files=[],
+        tool_catalog_section="", tool_recommendations_section="", tool_context=[], effective_on_chunk=None,
+        allowed_tools=["read_file"], write_boundary={}, task_attributes={}, request_id="request", run_id=child.id,
+        task_id=child.root_id, one_shot_tool_calls=set(), executed_tools=[], archive_tool_calls=[], attempt_id="active",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(allowed_tools=["read_file"], run_id=child.id))
+    previous = set_current_subagent_context(agent, run_id=child.id, attempt_id="active")
+    try:
+        live = refresh_subagent_capabilities(agent, params)
+        assert "write_file" in live.tool_runtime_snapshot.available_tool_names
+        execute_approval_mode_operation(agent.home_paths, "set", "ask")
+        checked = refresh_subagent_capabilities(agent, live, tool_name="write_file")
+        assert "write_file" not in checked.tool_runtime_snapshot.available_tool_names
+        assert str(target) not in checked.write_boundary["capability_write_roots"]
+    finally:
+        restore_current_subagent_context(agent, previous)
+
+
+def test_protected_sibling_run_is_not_parent_workspace(tmp_path, bind_test_subagent_run):
+    agent, _ = _host(tmp_path)
+    child = _child(agent)
+    target = agent.home_paths.owner_runs_dir / "sibling" / "data"
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "OPEN" and payload["reason_code"] == "PARENT_WRITE_LIMIT"
+    assert not agent.subagents.load(child.id).capability_grants
+
+
+def test_explicit_resolution_respects_nested_write_limit(tmp_path):
+    from agent_py_agent.agent.core import ResolveCapabilityRequestsTool
+    from agent_py_agent.agent.runtime_context import (
+        restore_current_subagent_context,
+        set_current_subagent_context,
+    )
+
+    agent, target = _host(tmp_path)
+    parent = agent.subagents.create_run(goal="汇总", thought="等待", plan=["检查"], allowed_tools=["write_file"])
+    child = _child(agent, parent.id)
+    req = agent.subagents.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+        problem="汇总", needed_capability="write_file", requested_tools=["write_file"], path_scope=[str(target)]))
+    previous = set_current_subagent_context(agent, run_id=parent.id)
+    try:
+        result = ResolveCapabilityRequestsTool(agent).execute(
+            dict(run_id=child.id, request_id=req.id, decision="grant", reason="汇总"))
+        assert not result.ok and result.error_code == "PATH_OUTSIDE_WORKSPACE"
+        assert json.loads(result.output)["errors"][0]["reason_code"] == "PARENT_WRITE_LIMIT"
+        assert not agent.subagents.load(child.id).capability_grants
+    finally:
+        restore_current_subagent_context(agent, previous)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_authority_gap_names_next_decider(tmp_path, bind_test_subagent_run, nested):
+    agent, target = _host(tmp_path)
+    parent = "main-parent"
+    if nested:
+        parent = agent.subagents.create_run(goal="汇总", thought="核实", plan=["判断"], allowed_tools=["read_file"]).id
+    child = _child(agent, parent, ["read_file"])
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "OPEN"
+    assert payload["escalation_target"] == ("parent_of_parent" if nested else "owner")
+    assert "write_file" in payload["message"]
+    assert not agent.subagents.load(child.id).capability_grants

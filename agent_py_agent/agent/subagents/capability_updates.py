@@ -24,7 +24,8 @@ def capability_authority_fields(task):
     return (task.base_allowed_tools, task.allowed_tools, task.effective_permissions,
             task.capability_grants, [(r.id, r.from_run_id, r.status) for r in task.capability_requests],
             task.allowed_write_roots, task.forbidden_write_roots, task.context_manifest,
-            (task.attributes or {}).get('delegation_constraints'))
+            (task.attributes or {}).get('delegation_constraints'), task.locked_files,
+            task.delegable_scope_record, (task.attributes or {}).get('direct_parent_tool_authority'))
 
 
 class _SubscriptionHub:

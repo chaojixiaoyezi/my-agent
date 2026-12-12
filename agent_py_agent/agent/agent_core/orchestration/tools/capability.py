@@ -301,6 +301,8 @@ class ResolveCapabilityRequestsTool(BaseTool):
                 selected_cards=list(record.get("capability_cards") or []), hit_count=0)
             scope = {**dict(params.request_scope or {}), "resolved_by": "resolve_capability_requests",
                      "parent_tool_authority": dict(record.get("parent_tool_authority") or {})}
+            if record.get("recheck_parent_scope"):
+                scope["outside_task"] = False
             if "delegation_lineage" in record:
                 scope["delegation_lineage"] = record["delegation_lineage"]
             grant = self.agent.subagents.lifecycle.record_capability_grant(
@@ -372,6 +374,15 @@ class ResolveCapabilityRequestsTool(BaseTool):
         linked_allowed = (getattr(ctx.task, "attributes", {}).get("pack_linked_tools_allowed") is True)
         linked = (pack_linked_tool_names(self.agent.current_skill_snapshot(), requested_skills)
                   if requested_skills and linked_allowed else ())
+        from ....subagents.capability_auto_grant import (
+            ROUTINE_GRANT_TOOLS,
+            explicit_inheritance_denial,
+        )
+        from ....subagents.role_templates import active_model_subagent_tools
+
+        recheck = bool(ctx.task.parent_id and ROUTINE_GRANT_TOOLS.intersection(tools))
+        if recheck:
+            requested_tool_names = active_model_subagent_tools(requested_tool_names)
         authority = direct_parent_tool_authority(
             self.agent,
             ctx.task,
@@ -383,6 +394,11 @@ class ResolveCapabilityRequestsTool(BaseTool):
             return _refusal(request.id, "MISSING_CAPABILITY", "申请工具超出直属父级当前可用工具快照，未授权。",
                             {"unavailable_tools": unavailable,
                              "parent_tool_authority": authority.to_dict()})
+        if recheck:
+            denial = explicit_inheritance_denial(self.agent.subagents, ctx.task, tools, allowed_roots, authority)
+            if denial:
+                code = "PATH_OUTSIDE_WORKSPACE" if denial.reason_code == "PARENT_WRITE_LIMIT" else "MISSING_CAPABILITY"
+                return _refusal(request.id, code, denial.message, {"reason_code": denial.reason_code})
         skills, capability_cards, skill_error = _resolved_skill_grant(
             self.agent,
             requested_skills,
@@ -400,6 +416,8 @@ class ResolveCapabilityRequestsTool(BaseTool):
             "capability_cards": capability_cards,
             "parent_tool_authority": authority.to_dict(),
         }
+        if recheck:
+            record["recheck_parent_scope"] = True
         if rejected_roots:
             record["rejected_write_roots"] = rejected_roots
         if receipt is not None:

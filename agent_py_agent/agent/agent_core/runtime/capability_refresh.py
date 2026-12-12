@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from ...path_access_policy import effective_owner_scope_root
 from ...runtime_context import current_subagent_attempt_id, current_subagent_run_id
-from ...subagents.capability_authority import task_tool_authority, valid_task_grants
+from ...subagents.capability_authority import task_tool_authority
 from ...subagents.capability_updates import observe_capability_updates, subscribe_capability_updates
 from ...subagents.services.runner_context_service import _runner_allowed_tools
 
@@ -81,7 +81,11 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name):
         # 先采用已通知epoch/已到期grant，再按缓存的依赖集合决定真实调用是否需要权威复核。
         params = refresh_subagent_capabilities(agent, params)
         if tool_name in params._capability_recheck_tools:
-            observe_capability_updates(agent.subagents, agent.subagents.load(run_id))
+            latest = agent.subagents.load(run_id)
+            observe_capability_updates(agent.subagents, latest)
+            # 父级撤权、路径改指或用户策略变更不会推进孩子的 epoch。
+            if any("outside_task" in (g.request_scope or {}) for g in latest.capability_grants):
+                params = replace(params, _capability_update_epoch=-1)
             return refresh_subagent_capabilities(agent, params)
         return params
     epoch, task = source.current()
@@ -94,7 +98,9 @@ def _refresh_current_capabilities(agent, params, run_id, attempt, *, tool_name):
     if source.identity[3] != agent.home_paths.owner_id:
         raise PermissionError('CAPABILITY_REFRESH_OWNER_MISMATCH: canonical授权不属于当前宿主owner；未采用。')
     previous = params.tool_runtime_snapshot
-    grants = valid_task_grants(task, now=now)
+    from ...subagents.capability_auto_grant import current_context_grants
+
+    grants = list(current_context_grants(agent.subagents, task, now=now))
     authority_tools, ambiguous = task_tool_authority(task, grants=grants)
     allowed = _runner_allowed_tools(task, authority_tools)
     # task授权只是上界；本轮正式关闭工具时，刷新不得把已冻结的空工具面重新打开。
