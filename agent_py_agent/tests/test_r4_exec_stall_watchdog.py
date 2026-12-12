@@ -293,3 +293,17 @@ def test_tool_commit_reports_the_owner_directory_wait(tmp_path, monkeypatch):
             assert not (directory / "tool_calls.jsonl").exists()
         assert pending.result(timeout=5).call_id == "tool-read"
     assert len((directory / "tool_calls.jsonl").read_text().splitlines()) == 1
+
+
+def test_wait_slot_is_native_thread_local_and_restores_nested_scope():
+    assert type(stall._local) is threading.local
+    assert stall.mark_wait("unregistered") is None
+    watch = stall.ExecStallWatch(cap=1, seconds=1, cpu_cores=1)
+    with watch.worker(), watch.worker():
+        token = stall.mark_wait("outer")
+        assert token is not None
+        nested = stall.mark_wait("inner")
+        stall.restore_wait(nested)
+        assert token[0].wait.kind == "outer"
+        stall.restore_wait(token)
+    assert stall.mark_wait("exited") is None

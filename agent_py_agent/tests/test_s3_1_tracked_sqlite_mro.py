@@ -71,3 +71,30 @@ def test_budgeted_tracked_connection_still_closes_cooperatively(tmp_path, monkey
     # 混入类的 super().close() 先走受跟踪关闭（登记释放），物理关闭确认后才归还容量。
     assert released == ["_BudgetedTrackedSQLiteConnection"]
     assert connection._capacity_ticket is None and sqlite_pool.physical_sqlite_close_confirmed(connection)
+
+
+@pytest.mark.parametrize(("method", "args"), [
+    ("execute", ("SELECT 1",)),
+    ("executemany", ("INSERT INTO sample VALUES (?)", [(1,), (2,)])),
+    ("executescript", ("INSERT INTO sample VALUES (3);",)),
+])
+def test_native_shortcut_tracks_cursor_and_first_error(method, args):
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:", factory=TrackedSQLiteConnection)) as conn:
+        conn.execute("CREATE TABLE sample (v INTEGER)")
+        direct = conn.cursor()
+        assert type(direct) is _TrackedSQLiteCursor
+        shortcut = getattr(conn, method)(*args)
+        assert type(shortcut) is sqlite3.Cursor
+        assert shortcut in conn._lease_cursors and direct in conn._lease_cursors
+        with pytest.raises(sqlite3.OperationalError) as exc:
+            getattr(conn, method)("INVALID SQL", *args[1:])
+        assert conn._lease_error is exc.value
+        with pytest.raises(sqlite3.OperationalError):
+            direct.execute("INVALID DIRECT")
+        assert conn._lease_error is exc.value
+        conn.close_lease_cursors()
+        for cursor in (shortcut, direct):
+            with pytest.raises(sqlite3.ProgrammingError):
+                cursor.fetchone()
