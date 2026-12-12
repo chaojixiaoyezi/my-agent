@@ -15,9 +15,7 @@ from .gateway_state_bounds import fit_or_refuse
 from .io import update_json_file_atomic
 from .standalone_inventory import prepare_standalone_read_facilities, standalone_inventory
 from .standalone_runtime_inventory import StopInventoryBlocked, responsibility_digest
-
-STANDALONE_STOP_SCHEMA = "gateway_standalone_stop.v1"
-NORMAL_STOP_KINDS = frozenset({"planned_stop", "signal_shutdown", "planned_update_stop"})
+from .standalone_stop_facts import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
 
 # LLM: 旧宿主尚存，native launcher不在此处假判dead；同进程调用只读原ledger，完整物理死亡必须后继fresh核。

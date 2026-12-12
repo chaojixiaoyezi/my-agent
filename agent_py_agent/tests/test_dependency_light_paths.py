@@ -16,6 +16,16 @@ import pytest
         from agent_py_agent.agent.plugin_host.action_specs_v2_portal import portal_v2_action_specs
         assert any(s.name == "monitors.delivery.update" for s in portal_v2_action_specs())
     """),
+    ("gateway_parts.standalone_stop", """
+        from pathlib import Path
+        from types import SimpleNamespace
+        from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+        try:
+            with gateway_lock_retirement_scope(SimpleNamespace(root=Path.cwd()), None):
+                raise AssertionError
+        except ValueError as exc:
+            assert str(exc) == "gateway_lock_retirement_requires_original_standalone_lifecycle"
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
