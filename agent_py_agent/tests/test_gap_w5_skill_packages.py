@@ -1081,3 +1081,11 @@ def test_dirs_create_rechecks_parent_binding_before_and_after_effect(host, monke
     assert (moved / 'references').exists() is (when == 'during_mkdir')
     _assert_error(code, lambda: packages.dirs_create(call))
     assert attempts == [True]
+
+
+def test_package_receipt_does_not_redecorate_per_write(host, monkeypatch):
+    def unexpected(*_):
+        pytest.fail("receipt rebuilt the error boundary decorator")
+
+    monkeypatch.setattr(packages, "wraps", unexpected)
+    assert _upload(host)["skill"]["source"] == "owner"

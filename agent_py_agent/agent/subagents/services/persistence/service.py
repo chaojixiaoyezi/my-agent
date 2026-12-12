@@ -1444,28 +1444,23 @@ def _pending_locator_updates(service, task, *, observe=None):
             yield path, locator
 
 
-# LLM: 只改已存在孩子的生命周期元数据；可选selection在同canonical锁内末核，复用原reader，不构造manager、目录或工作单。
-# 函数用途: 在子代理状态锁内更新选定字段，并保留未知字段。
+@contextmanager
 def _bounded_canonical_guard(guard_path: Path):
-    from contextlib import contextmanager
-
     from ....concurrency.retry import retry_remaining_seconds
 
-    @contextmanager
-    def _guard():
-        remaining = retry_remaining_seconds()
-        if remaining is None:
-            with locked_json_path(guard_path):
-                yield
-        else:
-            if remaining <= 0:
-                raise BlockingIOError("canonical guard deadline expired")
-            with locked_json_path(guard_path, deadline_s=time.monotonic() + remaining):
-                yield
-
-    return _guard()
+    remaining = retry_remaining_seconds()
+    if remaining is None:
+        with locked_json_path(guard_path):
+            yield
+    else:
+        if remaining <= 0:
+            raise BlockingIOError("canonical guard deadline expired")
+        with locked_json_path(guard_path, deadline_s=time.monotonic() + remaining):
+            yield
 
 
+# LLM: 只改已存在孩子的生命周期元数据；可选selection在同canonical锁内末核，复用原reader，不构造manager、目录或工作单。
+# 函数用途: 在子代理状态锁内更新选定字段，并保留未知字段。
 def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Callable[[SubAgentTask], None], *, selection=None) -> SubAgentTask:
     run_id = validate_opaque_id(run_id, kind="run_id")
     locator_path = Path(workspace) / run_id / "task.json"

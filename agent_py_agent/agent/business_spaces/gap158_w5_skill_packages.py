@@ -498,7 +498,7 @@ def _receipt(call, mutate):
 
     v13_require_access(call)
     precommit_denial = [None]
-    def work():
+    def work(call):
         from ..gateway_parts.business_api_v13 import v13_require_access
 
         effect = False
@@ -528,7 +528,7 @@ def _receipt(call, mutate):
             raise
     def guarded_work():
         # 先把未提交的原文件系统错误按既有领域边界归类，再交回执封存；未知事实保持 HostAPIError。
-        return _boundary(lambda _call: work())(call)
+        return _invoke_with_boundary(call, work)
 
     try:
         return mcp.receipted(call, guarded_work, collection='skill_operations', scope='owner')
@@ -539,28 +539,32 @@ def _receipt(call, mutate):
         raise
 
 
+def _invoke_with_boundary(call, function):
+    from ..gateway_parts.business_api_v13 import v13_require_access
+
+    v13_require_access(call)
+    try:
+        return function(call)
+    except (BusinessError, HostAPIError):
+        raise
+    except FileNotFoundError as error:
+        raise BusinessError('RESOURCE_NOT_FOUND') from error
+    except (NoFollowPathError, NotADirectoryError, IsADirectoryError) as error:
+        code = ('PATH_OUTSIDE_WORKSPACE' if call.action in
+                {'skills_pkg.files.read', 'skills_pkg.files.write', 'skills_pkg.files.delete'}
+                else 'STATE_CONFLICT' if call.action in {'skills_pkg.upload_zip', 'skills_pkg.dirs.create'}
+                else 'HOST_NOT_READY')
+        raise BusinessError(code) from error
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise BusinessError('INVALID_SCHEMA') from error
+    except OSError as error:
+        raise BusinessError('HOST_NOT_READY') from error
+
+
 def _boundary(function):
     @wraps(function)
     def invoke(call: V13Call) -> dict:
-        from ..gateway_parts.business_api_v13 import v13_require_access
-
-        v13_require_access(call)
-        try:
-            return function(call)
-        except (BusinessError, HostAPIError):
-            raise
-        except FileNotFoundError as error:
-            raise BusinessError('RESOURCE_NOT_FOUND') from error
-        except (NoFollowPathError, NotADirectoryError, IsADirectoryError) as error:
-            code = ('PATH_OUTSIDE_WORKSPACE' if call.action in
-                    {'skills_pkg.files.read', 'skills_pkg.files.write', 'skills_pkg.files.delete'}
-                    else 'STATE_CONFLICT' if call.action in {'skills_pkg.upload_zip', 'skills_pkg.dirs.create'}
-                    else 'HOST_NOT_READY')
-            raise BusinessError(code) from error
-        except (ValueError, TypeError, UnicodeError) as error:
-            raise BusinessError('INVALID_SCHEMA') from error
-        except OSError as error:
-            raise BusinessError('HOST_NOT_READY') from error
+        return _invoke_with_boundary(call, function)
     return invoke
 
 

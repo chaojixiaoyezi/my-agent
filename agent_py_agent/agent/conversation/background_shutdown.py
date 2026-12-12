@@ -83,11 +83,46 @@ def commit_background_slice(operation, *, owner, watermark=None, settle=True, al
                                   background_closeout=True, allow_stopping=allow_stopping)
 
 
+@contextmanager
+def _register_commit(control, item, operation, *, owner, watermark, curator_closeout, background_closeout,
+                     allow_stopping):
+    from ..gateway_parts.restart_service import restart_phase
+
+    token = object()
+    with control.lock:
+        if curator_closeout and (curator := _CURATOR_SLICE.get()) is not None:
+            # 结算与交接证明共用原登记门。可逆暂停仍要收回原租约，否则排空与整理线程会互等。
+            refused = control.stopping or control._restart_handoff_approved
+            if not control.stopping and control._restart_handoff_approved:
+                store = curator[1]
+                control._deferred_curator_closeouts[store.path] = (store, watermark, operation)
+        elif item is not None and background_closeout:
+            # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
+            # 普通停止仍可结算中断，已停放片的执行权由接班进程核收。
+            refused = (control._restart_handoff_approved or item.restart_parked or item.finished
+                       or (not allow_stopping and (control.stopping or item.draining)))
+        else:
+            phase = restart_phase()["phase"]
+            refused = (control.stopping or control.restart_paused or control._restart_handoff_approved
+                       or phase in {"tool_drain", "exiting"}
+                       or (item is not None and (item.draining or item.finished))
+                       or (phase == "turn_wait" and item is None and _CURATOR_SLICE.get() is None))
+        if refused:
+            raise BackgroundCommitRefused(owner, watermark)
+        control._committing[token] = owner
+        control._commit_revision += 1
+    try:
+        yield
+    finally:
+        with control.lock:
+            del control._committing[token]
+
+
 def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None,
                            settle: bool = True, background_closeout: bool = False,
                            allow_stopping: bool = False, curator_closeout: bool = False) -> object:
     """在原控制器登记同步提交责任，门关闭时在正文执行前拒绝。"""
-    from ..gateway_parts.restart_service import restart_draining, restart_phase
+    from ..gateway_parts.restart_service import restart_draining
 
     item = _CURRENT.get()
     control = item.owner if item is not None else _COMMIT_CONTROL.get()
@@ -100,42 +135,15 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
     if scope is not None and scope.admitted:
         return operation()
 
-    @contextmanager
-    def register():
-        token = object()
-        with control.lock:
-            if curator_closeout and (curator := _CURATOR_SLICE.get()) is not None:
-                # 结算与交接证明共用原登记门。可逆暂停仍要收回原租约，否则排空与整理线程会互等。
-                refused = control.stopping or control._restart_handoff_approved
-                if not control.stopping and control._restart_handoff_approved:
-                    store = curator[1]
-                    control._deferred_curator_closeouts[store.path] = (store, watermark, operation)
-            elif item is not None and background_closeout:
-                # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
-                # 普通停止仍可结算中断，已停放片的执行权由接班进程核收。
-                refused = (control._restart_handoff_approved or item.restart_parked or item.finished
-                           or (not allow_stopping and (control.stopping or item.draining)))
-            else:
-                phase = restart_phase()["phase"]
-                refused = (control.stopping or control.restart_paused or control._restart_handoff_approved
-                           or phase in {"tool_drain", "exiting"}
-                           or (item is not None and (item.draining or item.finished))
-                           or (phase == "turn_wait" and item is None and _CURATOR_SLICE.get() is None))
-            if refused:
-                raise BackgroundCommitRefused(owner, watermark)
-            control._committing[token] = owner
-            control._commit_revision += 1
-        try:
-            yield
-        finally:
-            with control.lock:
-                del control._committing[token]
-
+    registration = _register_commit(
+        control, item, operation, owner=owner, watermark=watermark, curator_closeout=curator_closeout,
+        background_closeout=background_closeout, allow_stopping=allow_stopping,
+    )
     if scope is not None:
-        scope.stack.enter_context(register())
+        scope.stack.enter_context(registration)
         scope.admitted = True
         return operation()
-    with register():
+    with registration:
         return operation()
 
 
