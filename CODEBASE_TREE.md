@@ -4048,6 +4048,7 @@ agent_py_agent/
 |   |   `-- tool_input_schema.py       # 工具参数有限 JSON Schema 纠正/完整校验与脱敏问题路径
 |   |-- tooling/                       # 唯一 ToolRuntime/ActionPolicy/ToolExecutor、写入边界与结果投影
 |   |   |-- mcp_client.py             # MCP 配置、握手、当前连接及永久关闭；目录发布核对同一连接
+|   |   |-- mcp_server_facts.py       # 已有 MCP 连接与发布状态的只读投影，不加载注册流程
 |   |   |-- mcp_declarations.py       # MCP 逐工具声明表：审批只能更严、观察声明解析、按发现到的工具核对、发布结果事实
 |   |   |-- mcp_transport.py          # 固定进程与出生身份、请求队列、读写线程和原进程树清理
 |   |   |-- mcp_managed_process.py    # 插件 MCP 接原托管管道、资源锁准入和原生清理回执

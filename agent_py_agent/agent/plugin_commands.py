@@ -21,6 +21,7 @@ from .command_binding import (
 )
 from .command_catalog import COMMAND_INDEX, system_slash_command_name
 from .plugin_events.confirmation import event_description, gate_description
+from .tooling.mcp_server_facts import mcp_server_facts
 
 _PLUGIN_ID = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,63}\Z")
 
@@ -173,14 +174,13 @@ def render_plugin_help(namespace: PluginNamespace, actions: tuple[CommandActionS
 # LLM: 仅从包的公开动作和设置 schema 生成展示文本；示例不是授权、参数值或模型指令，不能写回安装状态。
 #   普通中文示例只取非 display 动作（按结构化 kind 判断）；只有展示动作时改为说明面板只能用命令打开。
 # 函数用途: 给插件详情和成功启用回执生成同一张简短使用卡，不读取私有设置或启动插件。
-# LLM: /plugins list 的 MCP 段：只投影 tooling.mcp_registration.mcp_server_facts 的结构化事实（服务名、是否运行、发布状态
+# LLM: /plugins list 的 MCP 段：只投影 mcp_server_facts 的结构化事实（服务名、是否运行、发布状态
 #   published/rejected/unavailable、工具数、原因码与提醒），不含命令、环境或路径；publication 为 None 的客户端（插件客户端，
 #   或尚未走完发布链）不列，插件已在上面的列表里。registry 为 None 表示当前 owner 的实例没有加载，如实写明。
 # 函数用途: 把 MCP 服务的运行与发布事实渲染成 /plugins list 末尾的一段文字（TUI 与 IM 同一份）。
 def render_mcp_server_section(registry: object | None) -> str:
     if registry is None:
         return "MCP 服务：当前实例未加载，没有运行事实。"
-    from .tooling.mcp_registration import mcp_server_facts
 
     rows = [fact for fact in mcp_server_facts(registry) if isinstance(fact.get("publication"), dict)]
     if not rows:

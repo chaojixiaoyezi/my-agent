@@ -26,6 +26,10 @@ import pytest
         except ValueError as exc:
             assert str(exc) == "gateway_lock_retirement_requires_original_standalone_lifecycle"
     """),
+    ("tooling.mcp_registration", """
+        from agent_py_agent.agent.plugin_commands import render_mcp_server_section
+        assert render_mcp_server_section(object()) == "MCP 服务：没有配置。"
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
