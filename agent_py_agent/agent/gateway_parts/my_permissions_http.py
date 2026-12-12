@@ -68,7 +68,7 @@ def _caller_owner_home(handler, base, *, metadata=None):
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
     from .control_service import resolve_gateway_scope_owner
     from .http_handlers import _gateway_control_scope, _request_channel
-    from .managed_workspace_submit import managed_portal_owner, require_managed_portal_principal
+    from .managed_portal import managed_portal_owner, require_managed_portal_principal
 
     base_home = base.home_paths
     user_id, channel = _request_channel(handler)

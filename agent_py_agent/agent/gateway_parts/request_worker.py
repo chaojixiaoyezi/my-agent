@@ -85,7 +85,7 @@ from . import (
     input_delivery_service,
     io,
     managed_owner_runtime,
-    managed_workspace_submit,
+    managed_portal,
     queue_service,
     queued_steer_expiry,
     recovery,
@@ -792,7 +792,7 @@ def _request_pool_has_capacity(agent, payload: dict) -> bool:
         return False
 
     try:
-        return managed_workspace_submit.managed_business_ingress_owner(payload) == owner and managed_pool.peek(owner) is not None
+        return managed_portal.managed_ingress_owner(payload) == owner and managed_pool.peek(owner) is not None
     except ValueError:
         return False
 
@@ -1479,7 +1479,7 @@ def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack 
         if managed_paths is None or lease_stack is None:
             raise OwnerScopeUnavailableError("受管请求需要同一原受理路径和 owner 租用。")
         try:
-            managed = managed_workspace_submit.managed_business_ingress_owner(request_payload)
+            managed = managed_portal.managed_ingress_owner(request_payload)
             read_options = {"blocking": False} if managed_ready_only else {}
             if managed != owner or not input_delivery_service.require_gateway_prepared_identity(
                     managed_paths, request_payload, **read_options):

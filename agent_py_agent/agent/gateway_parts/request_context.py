@@ -1194,9 +1194,9 @@ def revalidated_request_workspace(agent, request: dict, *, thread=None):
 
     managed_personal = False
     if MANAGED_BUSINESS_INGRESS_KEY in request:
-        from .managed_workspace_submit import managed_business_ingress_owner
+        from .managed_portal import managed_ingress_owner
 
-        managed_personal = managed_business_ingress_owner(request) is not None
+        managed_personal = managed_ingress_owner(request) is not None
     if managed_personal and ("workspace" not in request or GATEWAY_WORKSPACE_RECEIPT_KEY not in request):
         raise GatewayWorkspaceScopeError("原受管请求缺少工作区声明或受理快照。请核对原回执和已接受的请求记录。")
     if GATEWAY_WORKSPACE_RECEIPT_KEY not in request:

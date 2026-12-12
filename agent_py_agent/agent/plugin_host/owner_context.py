@@ -79,7 +79,7 @@ def require_unmanaged_pool_owner(config, owner, *, home_root=None):
     if store.get(uid) is not None:
         store.require_enabled(uid)
         raise HostAPIError("MANAGED_USER_BUSINESS_SCOPE_REQUIRED", 403, message=(
-            "已登记账号的旧工作区提交入口已退役。本次请求未入队。请联系账号管理员核对受管工作区的提交授权。"))
+            "已登记账号不能使用共享执行实例。请从本人门户的普通会话发送消息。"))
 
 
 # LLM: A侧核验后投影的原来源，不含token；本数据本身不是授权凭证。

@@ -18,11 +18,6 @@ from agent_py_agent.tests.test_mega_business_api_actions import (  # noqa: F401
     native_request,
 )
 
-# P1-2 待 owner 决定：受管本地用户唯一的提交入口（/client/business sessions.submit）已随业务空间移除，
-# submit_managed_workspace 暂无调用方。下列经该入口的用例原样保留、标记跳过，不在此替 owner 选定方案；
-# 决定后按所选入口移植或删除（P1-2：精简提交入口 / 通用路径服务受管用户 / 显式退役受管用户）。
-P1_2_PENDING = pytest.mark.skip(reason="P1-2 待 owner 决定：受管工作区提交入口 /client/business sessions.submit 已随业务空间移除")
-
 
 @pytest.fixture
 def portal(background_http):  # noqa: F811
@@ -43,21 +38,21 @@ def _workspace(accounts, user):
     return path
 
 
-def _call(portal, action, params=None, *, user="alice", conversation="portal-alice", channel="local",
+def _call(portal, params, *, user="alice", conversation="portal-alice", channel="local",
           credential="local", extra_headers=None, key="portal-managed-input-one"):
     server, base, _accounts, _lifecycle = portal
     token = {"local": server._local_client_credential, "deployment": server.auth_middleware.auth_token,
              "none": ""}[credential]
-    body = {"action": action, "request_id": "portal-test-request", "params": params or {}}
-    if action == "sessions.submit":
-        body["idempotency_key"] = key
-    status, _, raw = native_request((server, base), "POST", "/client/business", body, user=user,
+    body = {**params, "conversation_id": conversation}
+    if key:
+        body["metadata"] = {"message_id": key}
+    status, _, raw = native_request((server, base), "POST", "/ask", body, user=user,
                                     headers={"X-Gateway-Token": token, "X-Channel": channel,
                                              "X-Conversation-Id": conversation, **(extra_headers or {})})
     return status, json.loads(raw)
 
 
-def _metadata_thread(portal, source="models"):
+def _metadata_thread(portal):
     from agent_py_agent.agent.gateway_parts.managed_owner_runtime import managed_owner_config
     from agent_py_agent.agent.gateway_parts.owner_conversation_store import (
         owner_conversation_store_from_config,
@@ -67,12 +62,8 @@ def _metadata_thread(portal, source="models"):
     server, base, accounts, _ = portal
     conversation = "portal-alice"
     headers = {"X-Channel": "local", "X-Conversation-Id": conversation, "X-Gateway-Token": server._local_client_credential}
-    if source == "models":
-        base.config.gateway_per_user_owner_scoping = True
-        route, body = "/client/models", {"operation": "list", "conversation_id": conversation}
-    else:
-        route, body = "/client/business", {"action": "sessions.space.set", "request_id": "space-init",
-            "idempotency_key": "session-space-before-submit", "expected_revision": 0, "params": {"space_id": None}}
+    base.config.gateway_per_user_owner_scoping = True
+    route, body = "/client/models", {"operation": "list", "conversation_id": conversation}
     status, _, reply = native_request((server, base), "POST", route, body, user="alice", headers=headers)
     assert status == 200, reply
     home = home_paths_with_owner(base.home_paths, accounts.owner_home("alice"))
@@ -104,29 +95,27 @@ def test_idle_managed_status_without_receipt_does_not_use_the_bootstrap_owner(po
     assert (getattr(base, "_owner_pool", None), getattr(base, "_managed_owner_pool", None)) == pools
 
 
-@P1_2_PENDING
-@pytest.mark.parametrize(("source", "explicit"), [("models", False), ("models", True), ("space", False), ("space", True)])
-def test_metadata_only_thread_accepts_its_first_managed_workspace(portal, source, explicit):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_metadata_only_thread_accepts_its_first_managed_workspace(portal, explicit):
     server, _, accounts, _ = portal
-    threads, before = _metadata_thread(portal, source)
+    threads, before = _metadata_thread(portal)
     cwd = _workspace(accounts, "alice")
     params = {"goal": "请读取项目说明", "workspace": {"cwd": str(cwd)}}
     if explicit:
         params["thread_id"] = before.thread_id
-    status, response = _call(portal, "sessions.submit", params)
-    assert status == 202 and response["data"]["thread_id"] == before.thread_id, response
+    status, response = _call(portal, params)
+    assert status == 202, response
     bound = threads.require(before.thread_id)
     assert (bound.cwd, bound.runtime_workspace_roots) == (str(cwd), (str(cwd),))
     assert bound.revision == before.revision + 1
     assert (bound.model_profile_id, bound.model_selection_revision) == (before.model_profile_id, before.model_selection_revision)
-    assert before.metadata.get("session_space.v1") == bound.metadata.get("session_space.v1")
-    payload = read_json_file(server.paths.inbox / (response["data"]["request_id"] + ".json"))
+    payload = read_json_file(server.paths.inbox / (response["request_id"] + ".json"))
+    assert payload["conversation"]["thread_id"] == before.thread_id
     assert payload["gateway_workspace_receipt"]["workspace_path"] == str(cwd)
-    assert _call(portal, "sessions.submit", params) == (status, response)
+    assert _call(portal, params) == (status, response)
     assert threads.require(before.thread_id).revision == bound.revision
 
 
-@P1_2_PENDING
 def test_competing_managed_first_workspaces_queue_one_scope(portal):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -140,46 +129,44 @@ def test_competing_managed_first_workspaces_queue_one_scope(portal):
 
     def submit(cwd):
         barrier.wait(timeout=5)
-        return _call(portal, "sessions.submit", {"goal": "请读取项目说明", "workspace": {"cwd": str(cwd)}},
+        return _call(portal, {"goal": "请读取项目说明", "workspace": {"cwd": str(cwd)}},
                      key="first-workspace-" + cwd.name)
 
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(submit, (first, second)))
     assert sorted(status for status, _ in results) == [202, 400], results
-    winner, = [response["data"] for status, response in results if status == 202]
+    winner, = [response for status, response in results if status == 202]
     loser, = [response for status, response in results if status == 400]
-    assert loser["error"]["code"] == "GATEWAY_WORKSPACE_INVALID" and loser["effect_outcome"] == "not_started"
+    assert loser["error_code"] == "GATEWAY_WORKSPACE_INVALID" and loser["effect_outcome"] == "not_started"
     assert [path.stem for path in server.paths.inbox.glob("*.json")] == [winner["request_id"]]
     assert threads.require(before.thread_id).cwd == winner["workspace_path"]
 
 
-@P1_2_PENDING
 @pytest.mark.parametrize("used", [False, True])
 def test_managed_submit_cannot_first_bind_old_or_used_blank_thread(portal, used):
     from dataclasses import replace
 
     server, _, accounts, _ = portal
-    threads, thread = _metadata_thread(portal, "space")
+    threads, thread = _metadata_thread(portal)
     if used:
         threads.record_user_activity(thread.thread_id, request_id="earlier-turn")
     else:
         threads.update_atomic(thread.thread_id, lambda latest: replace(latest, metadata={
             key: value for key, value in latest.metadata.items() if key != "metadata_workspace_unbound"}))
     before = threads.require(thread.thread_id)
-    status, result = _call(portal, "sessions.submit", {"goal": "读取项目", "workspace": {"cwd": str(_workspace(accounts, "alice"))}})
-    assert status == 400 and result["error"]["code"] == "GATEWAY_WORKSPACE_INVALID"
+    status, result = _call(portal, {"goal": "读取项目", "workspace": {"cwd": str(_workspace(accounts, "alice"))}})
+    assert status == 400 and result["error_code"] == "GATEWAY_WORKSPACE_INVALID"
     assert result["effect_outcome"] == "not_started" and not list(server.paths.inbox.glob("*.json"))
     assert threads.require(thread.thread_id) == before
 
 
-@P1_2_PENDING
 def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import managed_workspace_submit
+    from agent_py_agent.agent.gateway_parts import managed_portal
 
     server, _, accounts, _ = portal
-    threads, before = _metadata_thread(portal, "space")
+    threads, before = _metadata_thread(portal)
     cwd = _workspace(accounts, "alice")
-    bind = managed_workspace_submit._bound_thread
+    bind = managed_portal._bound_thread
 
     def replace_after_binding(*args, **kwargs):
         bound = bind(*args, **kwargs)
@@ -187,16 +174,15 @@ def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, 
         cwd.mkdir()
         return bound
 
-    monkeypatch.setattr(managed_workspace_submit, "_bound_thread", replace_after_binding)
-    status, result = _call(portal, "sessions.submit", {"goal": "读取项目", "workspace": {"cwd": str(cwd)}})
-    assert status == 400 and result["error"]["code"] == "GATEWAY_WORKSPACE_INVALID"
+    monkeypatch.setattr(managed_portal, "_bound_thread", replace_after_binding)
+    status, result = _call(portal, {"goal": "读取项目", "workspace": {"cwd": str(cwd)}})
+    assert status == 400 and result["error_code"] == "GATEWAY_WORKSPACE_INVALID"
     assert result["effect_outcome"] == "committed" and threads.require(before.thread_id).cwd == str(cwd)
     assert not list(server.paths.inbox.glob("*.json")) and not list((server.paths.root / "input_receipts").glob("*.json"))
 
 
 
 
-@P1_2_PENDING
 @pytest.mark.parametrize("account", ["enabled", "disabled", "deleted"])
 def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch, account):
     from uuid import uuid4
@@ -228,11 +214,11 @@ def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch
     execute_model_profile_operation(base, "set_initial", {"profile_id": profile})
     provider = ScriptedWire()
     monkeypatch.setattr(http, "post_json", provider)
-    status, accepted = _call(portal, "sessions.submit", {
+    status, accepted = _call(portal, {
         "goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "alice"))},
     })
     assert status == 202, accepted
-    request_id = accepted["data"]["request_id"]
+    request_id = accepted["request_id"]
     headers = {"X-Channel": "local", "X-Conversation-Id": "portal-alice"}
 
     def get(route, user="alice"):
@@ -282,7 +268,7 @@ def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch
 @pytest.mark.parametrize(("scenario", "code"), [
     ("missing_credential", "LOCAL_CREDENTIAL_REQUIRED"),
     ("disabled", "USER_DISABLED"),
-    ("web", "GATEWAY_WORKSPACE_INVALID"),
+    ("group", "GATEWAY_WORKSPACE_INVALID"),
     ("foreign", "GATEWAY_WORKSPACE_INVALID"),
     ("foreign_root", "GATEWAY_WORKSPACE_INVALID"),
     ("owner_state_root", "GATEWAY_WORKSPACE_INVALID"),
@@ -291,7 +277,6 @@ def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch
     ("other_thread", "GATEWAY_WORKSPACE_INVALID"),
     ("delegated_control", "DELEGATED_SCOPE_DENIED"),
 ])
-@P1_2_PENDING
 def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
     server, _, accounts, lifecycle = portal
     cwd = _workspace(accounts, "alice")
@@ -300,8 +285,8 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
         options["credential"] = "none"
     elif scenario == "disabled":
         lifecycle.disable("alice", idempotency_key="portal-managed-disable-alice")
-    elif scenario == "web":
-        options["channel"] = "web"
+    elif scenario == "group":
+        options["extra_headers"] = {"X-Channel-Chat-Type": "group"}
     elif scenario == "cross_site":
         options["extra_headers"] = {"Sec-Fetch-Site": "cross-site"}
     elif scenario == "other_thread":
@@ -320,14 +305,15 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
             target = cwd / "broken"
             target.symlink_to(cwd / "missing")
         params["workspace"] = {"cwd": str(target), "roots": [str(target)]}
-    status, result = _call(portal, "sessions.submit", params, **options)
-    assert status in {400, 403} and result["error"]["code"] == code, result
-    assert result["effect_outcome"] == "not_started"
+    status, result = _call(portal, params, **options)
+    assert status in {400, 403} and result["error_code"] == code, result
+    if scenario != "missing_credential":
+        assert result["effect_outcome"] == "not_started"
     if scenario == "disabled":
         assert status == 403 and result["error"]["retryable"] is False
         receipt = ToolResult(
-            call_id=result["request_id"], tool_name="sessions.submit", status="failed",
-            error_code=result["error"]["code"], effect_outcome=result["effect_outcome"],
+            call_id="synthetic", tool_name="admin_controls", status="failed",
+            error_code=result["error_code"], effect_outcome=result["effect_outcome"],
         ).to_dict()
         assert receipt["error_category"] == "permission"
         assert receipt["recommended_action"] == "report_blocker"
@@ -340,42 +326,36 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
 
 
 
-@pytest.mark.parametrize("disabled", [False, True])
-def test_generic_ask_cannot_submit_managed_owner(portal, disabled):
-    server, base, accounts, lifecycle = portal
-    path = _workspace(accounts, "alice")
-    if disabled:
-        lifecycle.disable("alice", idempotency_key="portal-ask-disable-alice")
-    status, _, raw = native_request((server, base), "POST", "/ask", {
-        "goal": "从普通入口请求执行", "workspace": {"cwd": str(path), "roots": [str(path)]},
-        "host_managed_business_ingress.v1": {"user_id": "alice", "conversation_id": "portal-alice", "thread_id": "external"},
-        "metadata": {"message_id": "portal-generic-attempt"},
-    }, user="alice", headers={"X-Channel": "local"})
-    payload = json.loads(raw)
-    assert status == 403, payload
-    assert payload["error_code"] == ("USER_DISABLED" if disabled else "MANAGED_USER_BUSINESS_SCOPE_REQUIRED")
-    assert payload["effect_outcome"] == "not_started"
-    assert not list(server.paths.inbox.glob("*.json"))
+@pytest.mark.parametrize("key", [None, "ordinary-id"])
+def test_ordinary_message_uses_personal_workspace_without_caller_scope(portal, key):
+    server, _, accounts, _ = portal
+    status, result = _call(portal, {"goal": "普通对话", "host_managed_business_ingress.v1": {"user_id": "bob"}}, key=key)
+    assert status == 202, result
+    row = read_json_file(server.paths.inbox / (result["request_id"] + ".json"))
+    assert row["owner_id"] == "local/alice" and row["source"] == "http:local"
+    assert row["gateway_workspace_receipt"]["workspace_path"] == str(accounts.owner_home("alice").home_dir / "workspace")
 
 
-@P1_2_PENDING
 def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import managed_workspace_submit
+    from agent_py_agent.agent.gateway_parts import managed_portal
 
     server, _, accounts, lifecycle = portal
     cwd = _workspace(accounts, "alice")
-    bind = managed_workspace_submit._bound_thread
+    bind = managed_portal._bound_thread
     written = []
 
     def disable_after_binding(*args, **kwargs):
         thread_id, workspace, created = bind(*args, **kwargs)
         assert created
         written.append(thread_id)
-        lifecycle.disable("alice", idempotency_key="portal-ask-disable-after-binding")
+        # 确定性交错：模拟存储端在二次校验前已发表停用，不嵌套获取同一账号锁。
+        record = accounts.read_record("alice")
+        record["user"].update(status="disabled", revision=2)
+        accounts.save("alice", record)
         return thread_id, workspace, created
 
-    monkeypatch.setattr(managed_workspace_submit, "_bound_thread", disable_after_binding)
-    status, response = _call(portal, "sessions.submit", {
+    monkeypatch.setattr(managed_portal, "_bound_thread", disable_after_binding)
+    status, response = _call(portal, {
         "goal": "项目目录摘要", "workspace": {"cwd": str(cwd), "roots": [str(cwd)]},
     })
     assert status == 403 and response["error"]["code"] == "USER_DISABLED", response
@@ -384,7 +364,6 @@ def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatc
     assert not list((server.paths.root / "input_receipts").glob("*.json"))
 
 
-@P1_2_PENDING
 def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
@@ -394,11 +373,11 @@ def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
 
     def submit(user, key):
         path = _workspace(accounts, user)
-        status, result = _call(portal, "sessions.submit", {
+        status, result = _call(portal, {
             "goal": "项目摘要", "workspace": {"cwd": str(path), "roots": [str(path)]},
         }, user=user, conversation=f"managed-{user}", key=key)
         assert status == 202, result
-        return read_json_file(server.paths.inbox / f"{result['data']['request_id']}.json")
+        return read_json_file(server.paths.inbox / f"{result['request_id']}.json")
 
     alice = submit("alice", "saturated-pool-alice")
     with ExitStack() as lease:
@@ -413,3 +392,74 @@ def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
         assert shared.gauges()["total_live_instances"] == 1
     bob = submit("bob", "saturated-pool-bob")
     assert not request_worker._request_pool_has_capacity(base, bob)
+
+
+# 函数用途: 走真实受理→认领→处理→对账链，把一条本人门户输入推进到终态未知并返回其原请求编号与参数。
+def _terminal_unknown_submission(portal, monkeypatch):  # noqa: F811
+    from uuid import uuid4
+
+    from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+        raise_if_input_reconcile_unsettled,
+        reconcile_gateway_input_receipts,
+    )
+    from agent_py_agent.agent.gateway_parts.queue_service import (
+        claim_request,
+        ensure_gateway_folders,
+    )
+    from agent_py_agent.agent.gateway_parts.request_worker import (
+        _process_claimed_gateway_request_path,
+    )
+    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+    from agent_py_agent.tests.test_session_task_real_chain import ScriptedWire
+
+    server, base, accounts, _lifecycle = portal
+    ensure_gateway_folders(server.paths)
+    base.config.stream_enabled = False
+    profile = str(uuid4())
+    execute_model_profile_operation(base, "add", {"profile_id": profile, "profile": {
+        "model_backend": "openai_compatible", "model_name": "managed-receipt-stub",
+        "api_base": "http://127.0.0.1:9/v1", "api_key": "synthetic-model-credential",
+    }})
+    execute_model_profile_operation(base, "set_initial", {"profile_id": profile})
+    monkeypatch.setattr(http, "post_json", ScriptedWire())
+    params = {"goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "alice"))}}
+    status, accepted = _call(portal, params)
+    assert status == 202, accepted
+    request_id = accepted["request_id"]
+    claim = claim_request(server.paths, server.paths.inbox / f"{request_id}.json")
+    assert claim is not None
+    assert _process_claimed_gateway_request_path(base, server.paths, claim.path, claim.lease_owner, claim=claim)
+    summary = reconcile_gateway_input_receipts(server.paths, base)
+    raise_if_input_reconcile_unsettled(summary)
+    receipt = read_gateway_input_receipt(server.paths, request_id, snapshot_only=True)
+    assert receipt.state == "terminal_unknown", receipt
+    return request_id, params, receipt
+
+
+def test_terminal_replay_reports_original_request_identity_without_replay(portal, monkeypatch):  # noqa: F811
+    server = portal[0]
+    request_id, params, receipt = _terminal_unknown_submission(portal, monkeypatch)
+    for _ in range(2):
+        status, replay = _call(portal, params)
+        assert status == 202 and replay["request_id"] == request_id
+        assert replay["input_state"] == "terminal_unknown" and replay["delivery_status"] == "unknown"
+        assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True) == receipt
+        assert not (server.paths.inbox / f"{request_id}.json").exists()
+
+
+def test_terminal_replay_with_changed_input_still_conflicts(portal, monkeypatch):  # noqa: F811
+    server = portal[0]
+    request_id, params, receipt = _terminal_unknown_submission(portal, monkeypatch)
+    status, conflict = _call(portal, {**params, "goal": "另一条输入"})
+    assert status == 409 and conflict["error_code"] == "IDEMPOTENCY_CONFLICT", conflict
+    assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True) == receipt
+
+
+def test_other_user_with_same_key_gets_independent_acceptance(portal, monkeypatch):  # noqa: F811
+    request_id, _params, _receipt = _terminal_unknown_submission(portal, monkeypatch)
+    accounts = portal[2]
+    status, accepted = _call(portal,
+                             {"goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "bob"))}},
+                             user="bob", conversation="portal-bob")
+    assert status == 202 and accepted["request_id"] != request_id, accepted

@@ -137,7 +137,7 @@ def _managed(agent):
 
 
 @pytest.mark.parametrize(("user", "code"), (
-    ("portal-alice", "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"), ("portal-disabled", "USER_DISABLED"),
+    ("portal-alice", None), ("portal-disabled", "USER_DISABLED"),
 ))
 def test_managed_local_ask_never_enters_general_pool(tmp_path, monkeypatch, user, code):
     with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
@@ -145,6 +145,12 @@ def test_managed_local_ask_never_enters_general_pool(tmp_path, monkeypatch, user
         root = owners[user].home_dir
         state = _snapshot(paths, root)
         status, payload = _post(server, agent, "/ask", _message("ordinary input"), user=user, channel="local")
+        if code is None:
+            assert status == 202, payload
+            queued = json.loads((paths.inbox / (payload["request_id"] + ".json")).read_bytes())
+            assert queued["owner_id"] == f"local/{user}"
+            assert getattr(agent, "_owner_pool", None) is None
+            return
         assert status == 403, payload
         assert _error(payload) == (code, "not_started")
         assert _snapshot(paths, root) == state

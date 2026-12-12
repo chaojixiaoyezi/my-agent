@@ -1704,14 +1704,14 @@ def _resolve_receipt_conversation_store(paths: GatewayPaths, agent: object, rece
 
 
 def _settle_unavailable_managed_receipt(paths, agent, receipt, error, *, busy_skip):
-    from .managed_workspace_submit import managed_business_ingress_owner
+    from .managed_portal import managed_ingress_owner
 
     record = receipt.prepared_request
     if MANAGED_BUSINESS_INGRESS_KEY not in record:
         raise error
     code = error.error_code
     if code == "TARGET_DENIED":
-        owner = managed_business_ingress_owner(record)
+        owner = managed_ingress_owner(record)
         try:
             LocalUserStore(agent.home_paths.root).require_enabled(owner.owner_id)
         except HostAPIError as unavailable:
