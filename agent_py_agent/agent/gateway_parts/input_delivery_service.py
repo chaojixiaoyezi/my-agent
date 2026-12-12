@@ -133,51 +133,32 @@ class GatewayInputReceipt:
             payload["migration"] = dict(self.migration)
         return payload
 
-    # 函数用途: 校验并恢复普通消息回执，同时明确记录旧版字段含义的迁移决定。
+    # 函数用途: 校验并恢复普通消息回执，。
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GatewayInputReceipt:
         schema = str(data.get("schema_version") or "").strip()
         raw_state = str(data.get("state") or "").strip()
-        if schema in {"gateway_input_receipt.v1", _INPUT_RECEIPT_SCHEMA} and "transport" in data:
+        if schema == _INPUT_RECEIPT_SCHEMA and "transport" in data:
             raise _receipt_corruption(
                 "gateway input receipt contains an unexpected transport field",
                 "INPUT_RECEIPT_TRANSPORT_REQUIRES_V3", "transport", raw_state,
             )
-        if schema == "gateway_input_receipt.v1":
-            legacy_disposition = str(data.get("disposition") or "pending").strip()
-            state = {
-                "pending": "pending",
-                "active_turn": "terminal_unknown",
-                "queued": "queued",
-            }.get(legacy_disposition, "")
-            migration = {
-                "from_schema": "gateway_input_receipt.v1",
-                "from_disposition": legacy_disposition,
-                "decision": "prepared_request_missing_requires_same_digest_repair",
-                "migrated_at": time.time(),
-            }
-            prepared_request: dict[str, Any] = {}
-            prepared_payload_digest = ""
-            guidance_key = ""
-            client_message_id = ""
-            target_turn_id = str(data.get("target_turn_id") or "").strip()
-        elif schema == _INPUT_RECEIPT_SCHEMA:
-            state = raw_state
-            prepared = data.get("prepared_request")
-            prepared_request = dict(prepared) if isinstance(prepared, dict) else {}
-            prepared_payload_digest = str(data.get("prepared_payload_digest") or "").strip()
-            guidance_key = str(data.get("guidance_dedupe_key") or "").strip()
-            client_message_id = str(data.get("client_message_id") or "").strip()
-            target_turn_id = str(data.get("target_turn_id") or "").strip()
-            raw_migration = data.get("migration")
-            migration = dict(raw_migration) if isinstance(raw_migration, dict) else {}
-        else:
+        if schema != _INPUT_RECEIPT_SCHEMA:
             raise _receipt_corruption(
                 "gateway input receipt is invalid",
                 "INPUT_RECEIPT_SCHEMA_UNSUPPORTED",
                 "schema_version",
                 raw_state,
             )
+        state = raw_state
+        prepared = data.get("prepared_request")
+        prepared_request = dict(prepared) if isinstance(prepared, dict) else {}
+        prepared_payload_digest = str(data.get("prepared_payload_digest") or "").strip()
+        guidance_key = str(data.get("guidance_dedupe_key") or "").strip()
+        client_message_id = str(data.get("client_message_id") or "").strip()
+        target_turn_id = str(data.get("target_turn_id") or "").strip()
+        raw_migration = data.get("migration")
+        migration = dict(raw_migration) if isinstance(raw_migration, dict) else {}
         if state not in _INPUT_RECEIPT_STATES:
             raise _receipt_corruption(
                 "gateway input receipt is invalid",
@@ -320,6 +301,10 @@ class GatewayInputPreparation:
     prepare_request: Callable | None = field(default=None, repr=False, compare=False)
 
 
+def _is_retired_input_receipt(payload: dict) -> bool:
+    return payload.get("schema_version") == "gateway_input_receipt.v1"
+
+
 def load_or_prepare_gateway_input_request_locked(
     paths: GatewayPaths, request: GatewayInputPreparation,
 ) -> tuple[GatewayInputReceipt, bool]:
@@ -350,6 +335,13 @@ def load_or_prepare_gateway_input_request_locked(
         return _commit_fresh_gateway_input(
             paths, receipt, prepared_request, prepare_request, reserve_first=True,
         ), True
+    if _is_retired_input_receipt(report.payload):
+        # 旧记录保留原请求 ID，重试不能覆盖原回执或重复执行。
+        _record_input_submission_outcome(request_id, "not_started")
+        raise _receipt_corruption(
+            "原输入回执属于已停用的版本，请用新的消息重新提交。",
+            "INPUT_RECEIPT_LEGACY_SCHEMA", "schema_version",
+        )
     receipt = GatewayInputReceipt.from_dict(report.payload)
     if (
         receipt.request_id != request_id
@@ -455,13 +447,8 @@ def read_gateway_input_receipt(
                 "<file>",
             )
         return None
-    if report.payload.get("schema_version") == "gateway_input_receipt.v1":
-        raise _receipt_corruption(
-            "legacy gateway input receipt requires same-input retry migration",
-            "INPUT_RECEIPT_LEGACY_SCHEMA",
-            "schema_version",
-            str(report.payload.get("state") or "").strip(),
-        )
+    if _is_retired_input_receipt(report.payload):
+        return None
     receipt = GatewayInputReceipt.from_dict(report.payload)
     _validate_prepared_request(receipt)
     if snapshot_only and receipt.request_id != request_id:
@@ -1444,6 +1431,9 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
         payload, readable, _raw, _version = _read_json_dict_unlocked_report(path)
         if not readable or not payload:
             raise DataCorruptionError("gateway input projection source is unreadable")
+        if _is_retired_input_receipt(payload):
+            index.acknowledge("receipt", path.stem, version, stamp)
+            return
         receipt = GatewayInputReceipt.from_dict(payload)
         _validate_prepared_request(receipt)
         if receipt.request_id != path.stem:
