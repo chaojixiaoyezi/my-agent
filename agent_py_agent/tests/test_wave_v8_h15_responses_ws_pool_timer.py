@@ -51,7 +51,10 @@ def scheduled_pools(monkeypatch):
 
 
 def _advance(clock, scheduler, now):
-    clock.now = now
+    # 推进虚拟时间不会缩短系统条件变量的真实等待；由测试时钟显式中断旧等待。
+    with scheduler._cv:
+        clock.now = now
+        scheduler._cv.notify()
     settled = threading.Event()
     # 同一工作线程先执行已到期的回调，再执行这个同步点。
     scheduler.start(DeferredCall(settled.set), 0)

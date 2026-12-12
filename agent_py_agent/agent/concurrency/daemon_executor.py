@@ -312,6 +312,7 @@ class SharedDeferredCalls:
         self._thread = None
         self._pending = {}
         self._cancelled = 0
+        self._idle_since = None
 
     def _reset_after_fork(self) -> None:
         # 子进程仅能安排自己的期限，不能恢复父进程的线程、持锁对象或执行上下文。
@@ -322,6 +323,12 @@ class SharedDeferredCalls:
         with self._cv, call._lock:
             if call.fn is None:
                 return
+            self._idle_since = None
+            # 只在登记时清理已取消的堆顶；它不能遮住后方更晚的有效期限。
+            while self._cancelled and self._heap[0][2] not in self._pending:
+                heapq.heappop(self._heap)
+                self._cancelled -= 1
+            earlier = not self._heap or deadline < self._heap[0][0]
             call._schedulers.add(self)
             self._pending[call] = self._pending.get(call, 0) + 1
             heapq.heappush(self._heap, (deadline, next(self._seq), call))
@@ -329,7 +336,8 @@ class SharedDeferredCalls:
                 kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
                 self._thread = threading.Thread(target=self._run, name=self._name, daemon=True, **kwargs)
                 self._thread.start()
-            self._cv.notify()
+            elif earlier:
+                self._cv.notify()
 
     def _cancel(self, call: DeferredCall) -> None:
         with self._cv:
@@ -339,17 +347,18 @@ class SharedDeferredCalls:
                 self._heap[:] = [item for item in self._heap if item[2] in self._pending]
                 heapq.heapify(self._heap)
                 self._cancelled = 0
-            self._cv.notify()
+            if not self._pending:
+                self._idle_since = _monotonic()
 
     def _next_call(self):
-        idle_deadline = None
         with self._cv:
             while True:
                 if not self._heap:
                     # 流式尾块的相邻窗口通常在一秒内接续，避免每个窗口新起线程。
                     now = _monotonic()
-                    if idle_deadline is None:
-                        idle_deadline = now + self._idle_grace
+                    if self._idle_since is None:
+                        self._idle_since = now
+                    idle_deadline = self._idle_since + self._idle_grace
                     if idle_deadline <= now:
                         # start 与退场共用条件锁，随后补入的任务一定能唤起工作线程。
                         self._thread = None
@@ -362,10 +371,10 @@ class SharedDeferredCalls:
                     heapq.heappop(self._heap)
                     self._cancelled -= 1
                     continue
-                idle_deadline = None
                 remaining = deadline - _monotonic()
                 if remaining > 0:
-                    self._cv.wait(min(remaining, threading.TIMEOUT_MAX))
+                    # 取消不唤醒；即使最后一个远期任务被取消，仍须按原空闲宽限退场。
+                    self._cv.wait(min(remaining, self._idle_grace, threading.TIMEOUT_MAX))
                     continue
                 heapq.heappop(self._heap)
                 with call._lock:
