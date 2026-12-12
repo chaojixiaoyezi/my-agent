@@ -61,17 +61,6 @@ def is_rerun_mode(mode: RecoveryMode) -> bool:
     return mode.is_rerun()
 
 
-def is_takeover_mode(mode: RecoveryMode) -> bool:
-    return mode.is_takeover()
-
-
-def recovery_mode_or_manual(mode: RecoveryMode | None) -> RecoveryMode:
-    """Return the structured mode, or manual review when no mode exists."""
-    if isinstance(mode, RecoveryMode):
-        return mode
-    return RecoveryMode.MANUAL_REVIEW_MISSING_REFS
-
-
 def recovery_mode_from_protocol_value(value: object) -> RecoveryMode:
     """Parse an exact wire value from serialized recovery strategy payloads."""
     if isinstance(value, RecoveryMode):
@@ -88,7 +77,5 @@ __all__ = [
     "TAKEOVER_MODES",
     "action_for_recovery_mode",
     "is_rerun_mode",
-    "is_takeover_mode",
     "recovery_mode_from_protocol_value",
-    "recovery_mode_or_manual",
 ]

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.nofollow_fs import ensure_private_dir
-from .adapter_late import _record_late_pending
 from .io import read_json_file_report, write_json_file_atomic
 from .logging import _report_gateway_side_effect_error
 from .paths import AdapterPaths, GatewayPaths
@@ -80,7 +79,6 @@ def _process_single_adapter_message(
         response = _timeout_adapter_gateway_response(
             _AdapterTimeoutContext(request_id, payload, request_path, started_at, context.timeout)
         )
-        _record_late_pending(adapter_paths_obj, request_id, context.timeout)
     adapter_response = _build_adapter_outbox_response(
         {
             "message_id": message_id,

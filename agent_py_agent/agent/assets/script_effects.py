@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 SCRIPT_EFFECTS_KEY = 'effects'
-# 模型可声明的三类；每类一句话含义同时用于工具说明与拒绝回执。
+# 新保存只分两类。旧记录和候选固化仍认识 idempotent。
+SCRIPT_SAVE_EFFECTS = ('read_only', 'external')
+
 SCRIPT_EFFECTS_MEANINGS: dict[str, str] = {
     'read_only': '只读取和计算：除了本次输出之外不改动任何东西（文件、数据库、消息、远端系统都不改）；失败或重跑都没有外部影响。',
     'idempotent': '可能写外部系统，但用同样输入重复执行结果相同（例如按主键覆盖写）；重跑安全。',
@@ -22,7 +24,12 @@ class ScriptEffectsError(ValueError):
 def script_effects(record) -> str:
     metadata = record.get('metadata') if isinstance(record, dict) else None
     value = metadata.get(SCRIPT_EFFECTS_KEY) if isinstance(metadata, dict) else None
-    return value if value in SCRIPT_EFFECTS_MEANINGS else SCRIPT_EFFECTS_UNDECLARED
+    return value if isinstance(value, str) and value in SCRIPT_EFFECTS_MEANINGS else SCRIPT_EFFECTS_UNDECLARED
+
+
+def allows_external_effects(record) -> bool:
+    """宿主在受理投递或代理外部写请求前，按实际绑定的脚本定义检查。"""
+    return script_effects(record) != 'read_only'
 
 
 # 函数用途: 生成给模型/用户看的声明说明，列出允许值和各自含义。

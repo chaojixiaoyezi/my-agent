@@ -22,8 +22,8 @@ _PROBE = (
 )
 
 
-def _save_script(space, script_id, code):
-    result = P._tool(space, 'scripts', {'action': 'save', 'script_id': script_id, 'description': '合成巡检脚本', 'code': code})
+def _save_script(space, script_id, code, *, effects='external'):
+    result = P._tool(space, 'scripts', {'action': 'save', 'effects': effects, 'script_id': script_id, 'description': '合成巡检脚本', 'code': code})
     assert result.ok, result.output
 
 
@@ -137,7 +137,7 @@ def test_two_bound_systems_reach_the_unattended_script_and_the_second_round_is_q
     space = P._space(tmp_path, kind)
     P._submit(space, P.LOG_PORTAL, secret=P._secret(kind, 'log'), alias=P.LOG_ALIAS)
     P._submit(space, P.PORTAL, secret=P._secret(kind, 'portal'), alias='ops-portal')
-    saved = P._tool(space, 'scripts', {'action': 'save', 'script_id': 'two_systems',
+    saved = P._tool(space, 'scripts', {'action': 'save', 'effects': 'external', 'script_id': 'two_systems',
                                        'description': '登录两个系统，有新情况才打印', 'code': _TWO_SYSTEMS})
     assert saved.ok, saved.output
     job_id = _create_monitor(space, 'two_systems', targets=(P.LOG_ALIAS, 'ops-portal'))

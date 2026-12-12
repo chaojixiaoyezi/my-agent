@@ -358,7 +358,7 @@ def test_admitted_limit_20_applies_after_linked_wake_and_recovery_filtering(
     assert admitted_batches == [ready_obs_ids[:20], ready_obs_ids[20:]]
 
 
-def test_incomplete_index_and_corrupt_legacy_still_propagate_on_scoped_path(
+def test_incomplete_index_and_corrupt_ack_still_propagate_on_scoped_path(
     tmp_path: Path, monkeypatch
 ) -> None:
     store = ConversationStore(tmp_path / "conversations")
@@ -414,7 +414,7 @@ def test_incomplete_index_and_corrupt_legacy_still_propagate_on_scoped_path(
         }
     )
     _warm_observation_index(corrupt_store)
-    corrupt_store.storage.observation_handled_path.write_bytes(b"{broken")
+    corrupt_store.observations._index.journal_path.write_bytes(b"{broken\n")
 
     with pytest.raises(ObservationIndexError):
         corrupt_store.observations.unhandled_requiring_main(

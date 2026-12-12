@@ -212,13 +212,6 @@ class _LedgerPass:
         if raw is None:
             raise _Keep("dedupe_unreadable")
         schema = raw.get("schema_version")
-        identity = raw.get("wake_signal_id")
-        if schema == "wake_dedupe.v1":
-            if identity == signal.wake_signal_id:
-                raise _Keep("legacy_dedupe")
-            if isinstance(identity, str) and identity and raw.get("thread_id") == signal.thread_id and raw.get("dedupe_key") == signal.dedupe_key:
-                return None, None
-            raise _Keep("dedupe_identity")
         if schema != "wake_dedupe.v2":
             raise _Keep("dedupe_schema")
         try:

@@ -13,6 +13,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
@@ -77,6 +78,7 @@ from .runtime_contracts import (
     ToolResult,
     ToolResultRef,
     ToolSuccessFacts,
+    tool_arguments_hash,
 )
 from .tool_input_completion import (
     ToolInputCompletionContext,
@@ -522,9 +524,18 @@ def _execute_authorized(
     observed_request = replace(request, on_handler_started=handler_started)
     try:
         storage_namespace = _operation_identity(call, runtime)
-        outcome = _invoke_with_operation_policy(
-            observed_request, call, runtime, decision, started_at, storage_namespace=storage_namespace,
-        )
+        # 宿主在占位和执行期间绑定同一份定义。审批与模型历史始终使用原调用参数。
+        bind_inputs = getattr(runtime.handler, "bind_operation_inputs", None)
+        use_binding = callable(bind_inputs) and request.business_effect is None and decision.resolved_effect != "read_only"
+        with bind_inputs(call.arguments) if use_binding else nullcontext() as bound:
+            if isinstance(bound, ToolHandlerOutcome):
+                denial = apply_tool_execution_facts(bound, failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False)
+                return _pre_handler_failure_execution(request, call, runtime, decision, progress, denial)
+            bound_args_hash = tool_arguments_hash(bound) if bound is not None else ""
+            outcome = _invoke_with_operation_policy(
+                observed_request, call, runtime, decision, started_at, storage_namespace=storage_namespace,
+                bound_args_hash=bound_args_hash,
+            )
     finally:
         liveness.close()
     # 原执行回执给出的时间独立于后续脱敏或归档投影，旧回执缺字段时保持未知。
@@ -546,6 +557,7 @@ def _execute_authorized(
         duration_ms=_elapsed_ms(started_at),
         input_sources=sources,
         storage_namespace=storage_namespace,
+        bound_args_hash=bound_args_hash,
     )
     if result.failure_stage == ToolFailureStage.PERSISTENCE.value:
         states.append("persistence_failed")
@@ -1118,6 +1130,7 @@ def _invoke_with_operation_policy(
     started_at: float | None = None,
     *,
     storage_namespace: str | None = None,
+    bound_args_hash: str = "",
 ) -> ToolHandlerOutcome:
     if started_at is None:
         started_at = time.monotonic()
@@ -1201,7 +1214,7 @@ def _invoke_with_operation_policy(
             task_id=_task_id(request),
             operation_id=call.operation_id,
             tool_name=op_identity,
-            args_hash=call.args_hash,
+            args_hash=bound_args_hash or call.args_hash,
             idempotency_key=call.idempotency_key,
             idempotency_scope='business' if request.business_effect is not None else runtime.runtime_policy.idempotency_policy.scope,
             idempotency_namespace=op_identity,
@@ -1678,6 +1691,7 @@ def _canonical_result(
     duration_ms: int,
     input_sources: tuple[ToolInputSource, ...],
     storage_namespace: str = "",
+    bound_args_hash: str = "",
 ) -> ToolResult:
     operation = _operation_from_outcome(call, outcome)
     effect_outcome = _effect_outcome(decision, outcome, operation)
@@ -1692,6 +1706,10 @@ def _canonical_result(
         "handler_details": dict(outcome.result_envelope or {}),
         "plugin_gate_decisions": decision.evidence.get(PLUGIN_GATE_DECISION_EVIDENCE_KEY) or [],
     }
+    metadata.pop("bound_call_args_hash", None)
+    if bound_args_hash and operation is not None:
+        metadata["bound_call_args_hash"] = call.args_hash
+        operation = replace(operation, args_hash=bound_args_hash)
     metadata.pop("operation_reference", None)
     if storage_namespace:
         action = call.arguments.get("action")

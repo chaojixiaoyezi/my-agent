@@ -882,6 +882,7 @@ class _SchedulerJobOperations:
         expected_version: int | None,
         now: float | None = None,
         repair_decision: str = "",
+        expected_repair: dict | None = None,
     ) -> dict[str, object]:
         current = _now(now)
         candidate = self.get_job(job_id)
@@ -889,7 +890,13 @@ class _SchedulerJobOperations:
         with self._target_admission(candidate), self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
             require_current_monitor(job)
-            if repair_decision and not (job.get('script_repair') and job.get('paused_reason') == 'script_repair'):
+            # 发布脚本期间通知回执也会推进版本。在原写事务内按完整提案和定义代次比较，避免重读后再竞态。
+            if repair_decision and (
+                not expected_repair or expected_repair.get('state') != 'staged'
+                or job['status'] != 'paused' or job.get('paused_reason') != 'script_repair'
+                or job.get('script_repair') != expected_repair
+                or definition_generation(job) != expected_repair.get('generation')
+            ):
                 raise SchedulerConflictError('监控已变化，请重新核对修复。')
             if job.get('script_repair'):
                 from .script_repair import clear_repair

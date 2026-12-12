@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2083,
+  "count": 2082,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5548,14 +5548,6 @@
       "description": "不是供应商题数上限。"
     },
     {
-      "name": "MAX_COOLDOWN_FILE_BYTES",
-      "file": "agent_py_agent/agent/conversation/decision_policy.py",
-      "value": 32768,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "文件字节上限：进程内表最多 512 条 × 单条约 60 字节的留量，超限拒绝读写，退避回退到进程内。"
-    },
-    {
       "name": "_BASE_COOLDOWN_SECONDS",
       "file": "agent_py_agent/agent/conversation/decision_policy.py",
       "value": 30.0,
@@ -6090,14 +6082,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "每个索引实例最多记住的空结果查询范围数，超出时淘汰最早记住的"
-    },
-    {
-      "name": "LEGACY_USAGE_RETIREMENT_SLICE_COUNT",
-      "file": "agent_py_agent/agent/conversation/owner_usage_index.py",
-      "value": 32,
-      "unit": "个",
-      "category": "其它",
-      "description": "旧库退役每片最多检查的物理目录条目。"
     },
     {
       "name": "OWNER_USAGE_CACHE_BYTES",
@@ -12002,6 +11986,14 @@
       "unit": "个路径",
       "category": "上限预算",
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
+    },
+    {
+      "name": "LEGACY_NOTICE_REPLAY_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "升级时仅逐条恢复最近一周耗尽重试的旧提醒；新版持续重试不受此限。"
     },
     {
       "name": "NOTICE_ATTEMPTS_MAX_COUNT",

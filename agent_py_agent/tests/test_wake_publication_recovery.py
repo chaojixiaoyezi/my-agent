@@ -175,34 +175,6 @@ def test_retain_handled_is_decided_under_same_lock_during_concurrent_publish(tmp
     assert len(store.observations.recent(wake["thread_id"], limit=0)) == 1
 
 
-@pytest.mark.parametrize("handled", [False, True])
-@pytest.mark.parametrize("retain", [False, True])
-def test_v1_receipt_query_is_read_only_and_migration_is_explicit(tmp_path, handled, retain):
-    store, observation, wake = _fixture(tmp_path, retain_handled=retain)
-    original_observation, signal = store.wakes.append_observation(observation, wake)
-    if handled:
-        store.wakes.mark_handled(signal.wake_signal_id)
-    path = store.storage.wake_dedupe_path(wake["thread_id"], wake["dedupe_key"])
-    path.write_text(json.dumps({"schema_version": "wake_dedupe.v1", "thread_id": signal.thread_id,
-                                "dedupe_key": signal.dedupe_key, "wake_signal_id": signal.wake_signal_id,
-                                "updated_at": signal.created_at}))
-    before = path.read_bytes()
-    for lock_path in store.storage.root.rglob("*.lock"):
-        lock_path.unlink()
-    files_before = sorted(str(item.relative_to(store.storage.root)) for item in store.storage.root.rglob("*"))
-    assert store.wakes.delivery_receipt(signal.thread_id, signal.dedupe_key) == ("handled" if handled else "pending")
-    assert path.read_bytes() == before
-    assert sorted(str(item.relative_to(store.storage.root)) for item in store.storage.root.rglob("*")) == files_before
-    returned_observation, returned = store.wakes.append_observation({**observation, "summary": "新请求"}, wake)
-    migrated = json.loads(path.read_text())
-    assert migrated["schema_version"] == "wake_dedupe.v2"
-    assert migrated["migration"] == {"from_schema": "wake_dedupe.v1", "wake_signal_id": signal.wake_signal_id}
-    if handled and not retain:
-        assert returned.wake_signal_id != signal.wake_signal_id
-    else:
-        assert returned.wake_signal_id == signal.wake_signal_id and returned_observation == original_observation
-
-
 @pytest.mark.parametrize("content", ["not-json", "{}", '{"schema_version":"unknown"}'])
 def test_corrupt_receipt_cannot_be_cleared_or_replaced(tmp_path, content):
     store, observation, wake = _fixture(tmp_path)
@@ -232,19 +204,6 @@ def test_cached_owner_delivery_is_preserved_by_publication_replay(tmp_path):
     store.wakes.cache_delivery(signal.wake_signal_id, {"text": "已冻结外发正文"})
     _, replay = store.wakes.append_observation(observation, wake)
     assert replay.metadata["owner_delivery"] == {"text": "已冻结外发正文"}
-
-
-def test_v1_incomplete_observation_is_not_rebuilt_from_new_request(tmp_path):
-    store, observation, wake = _fixture(tmp_path)
-    _, signal = store.wakes.append_observation(observation, wake)
-    store.storage.observation_path(wake["thread_id"]).unlink()
-    path = store.storage.wake_dedupe_path(wake["thread_id"], wake["dedupe_key"])
-    path.write_text(json.dumps({"schema_version": "wake_dedupe.v1", "thread_id": signal.thread_id,
-                                "dedupe_key": signal.dedupe_key, "wake_signal_id": signal.wake_signal_id}))
-    before = path.read_bytes()
-    with pytest.raises(DataCorruptionError, match="complete paired observation"):
-        store.wakes.append_observation({**observation, "summary": "不可伪造原观察"}, wake)
-    assert path.read_bytes() == before and len(_signal_ids(store)) == 1
 
 
 @pytest.mark.parametrize("consume", [False, True])

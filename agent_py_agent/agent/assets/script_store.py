@@ -86,6 +86,13 @@ def _logic_ref(record):
     return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
 
 
+def script_logic_changed(previous, current):
+    # 声明会改变失败重试和投递权限，不能当成只改描述绕过原审批。
+    from .script_effects import script_effects
+
+    return script_effects(previous) != script_effects(current) or _logic_ref(previous) != _logic_ref(current)
+
+
 class ScriptDrawerError(ValueError):
     def __init__(self, code: str, message: str):
         self.error_code = code
@@ -285,7 +292,7 @@ class ScriptStore(_AssetStore):
             from .description_scope import merge_description
             metadata, write_description = merge_description(
                 target.owner_home, 'script', descriptor.id, descriptor.metadata, created=old is None,
-                logic_changed=lambda: _logic_ref(descriptor.to_dict() | options | {'code': code}) != _logic_ref(old),
+                logic_changed=lambda: script_logic_changed(old, descriptor.to_dict() | options | {'code': code}),
                 owner_id=descriptor.owner_id)
             descriptor = replace(descriptor, metadata=metadata)
             files = {entrypoint: code}

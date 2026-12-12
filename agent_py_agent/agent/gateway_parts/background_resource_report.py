@@ -48,7 +48,6 @@ from ..tooling.process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
     PROCESS_SESSION_SCHEMA,
     PROCESS_TERMINAL_STATUSES,
-    TASK_PROCESS_SESSION_SCHEMA,
 )
 from ..tooling.process_session_store import ProcessSessionStore, process_session_store_root
 
@@ -551,7 +550,6 @@ def cleanup_session_leftover_processes(frozen: SessionLeftoverStop) -> list[dict
     return reports
 
 
-_EXECUTION_PROCESS_SESSION_SCHEMAS = frozenset({PROCESS_SESSION_SCHEMA, TASK_PROCESS_SESSION_SCHEMA})
 # 调度里 "unknown" 不能视作明确终态，必须单独保留。
 _SCHEDULER_SETTLED_STATUSES = frozenset({"done", "failed", "cancelled", "skipped"})
 _SCHEDULER_ACTIVE_STATUSES = frozenset({"queued", "claimed", "running", "waiting"})
@@ -983,7 +981,7 @@ def _classify_execution_record(
     effective_now: float,
 ) -> dict[str, Any]:
     facts = background_process_facts(record)
-    if record.get("schema") not in _EXECUTION_PROCESS_SESSION_SCHEMAS or record.get("activation_scope") is not None:
+    if record.get("schema") != PROCESS_SESSION_SCHEMA or record.get("activation_scope") is not None:
         return {**facts, "classification": "unknown", "reason": "activation_or_non_execution_schema"}
 
     scope_raw = record.get("execution_scope")

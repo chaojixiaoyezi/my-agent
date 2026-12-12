@@ -883,17 +883,6 @@ def test_cold_partial_never_claims_complete_empty_and_recovery_continues(tmp_pat
     assert cold.observations.unhandled_requiring_main_report(first.thread_id) == ([completion], [])
 
 
-def test_bad_legacy_confirmation_stays_typed_unknown_not_empty(tmp_path):
-    store, first, _second = _store(tmp_path)
-    _append(store, first, 1)
-    store.storage.observation_handled_path.write_bytes(b'{broken')
-    events, errors = store.observations.unhandled_requiring_main_report(first.thread_id)
-    assert events == [] and errors
-    assert errors[0]['error_type'] == 'ObservationIndexError'
-    assert errors[0]['coverage'] == 'partial'
-    assert store.storage.observation_handled_path.read_bytes() == b'{broken'
-
-
 def test_thread_projection_never_returns_foreign_canonical_event(tmp_path):
     store, first, second = _store(tmp_path)
     foreign = _append(store, second, 1)

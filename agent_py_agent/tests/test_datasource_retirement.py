@@ -45,7 +45,8 @@ def test_legacy_records_are_inert(tmp_path, kind):
     assert set(root.iterdir()) == {p for p in before if p.parent == root}
     assert set(manifest.parent.iterdir()) == {manifest}
     assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}
-    saved = _tool(space, "scripts", {"action": "save", "script_id": "report", "description": "更新报告", "code": code})
+    saved = _tool(space, "scripts", {"action": "save", "effects": "read_only", "script_id": "report",
+                                      "description": "更新报告", "code": code})
     assert saved.ok, saved.error_code
     assert json.loads(script.read_text())["data_sources"] == []
 

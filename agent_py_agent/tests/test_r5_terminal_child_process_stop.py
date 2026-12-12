@@ -1,6 +1,7 @@
 """R5 回归：业务已终态子代理仍持活受管进程时必须被选入停止清单并物理清理，且补齐 pending attempt 查询。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -27,7 +28,6 @@ from agent_py_agent.agent.tooling.process_registry import (
 )
 from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope, ProcessExecutionScope
 from agent_py_agent.agent.tooling.process_session_cleanup import stop_process_session
-from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
     process_session_store_root,
@@ -339,9 +339,9 @@ def test_retained_terminal_and_activation_records_excluded_without_growing_stop_
     )
 
     # 4) 旧 v1 记录（无 execution_scope）应被静默忽略，不阻塞停止。
-    store.write(
+    store.record_path("bg-legacy-v1").write_text(json.dumps(
         {
-            "schema": LEGACY_PROCESS_SESSION_SCHEMA,
+            "schema": "managed_process_session.v1",
             "session_id": "bg-legacy-v1",
             "pid": 33331,
             "pid_birth_token": "birth-legacy",
@@ -349,7 +349,7 @@ def test_retained_terminal_and_activation_records_excluded_without_growing_stop_
             "status": "running",
             "access_scope": access,
         }
-    )
+    ))
 
     # 5) 唯一真正仍活的托管子进程（对应 DONE 子代理 child_live）。
     with ExitStack() as stack:

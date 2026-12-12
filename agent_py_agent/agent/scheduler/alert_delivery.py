@@ -335,10 +335,9 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
         return None
     frozen = options.get('frozen_retry')
     if not frozen:
-        from .script_repair import needs_decision
+        from .script_repair import suppress_repair_reply
 
-        if needs_decision(run):
-            # 决策问题只经原监控提醒发一次，模型诊断不再另投或写入本地会话。
+        if suppress_repair_reply(run):
             from ..conversation.background_delivery import _uncommitted_delivery
 
             return _uncommitted_delivery('', 'suppressed')

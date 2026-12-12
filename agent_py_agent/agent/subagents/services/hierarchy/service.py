@@ -17,11 +17,6 @@ from ..leadership_recovery import (
     SubAgentLeadershipRecoveryApplier,
     SubAgentLeadershipRecoveryPlanner,
 )
-from ..recovery.orchestrator import (
-    RecoveryOrchestrationReport,
-    RecoveryOrchestrationRequest,
-    SubAgentRecoveryOrchestrator,
-)
 from .recovery import (
     HierarchyRecoveryRequest,
     HierarchyRecoveryResult,
@@ -42,13 +37,6 @@ class SubAgentHierarchyService:
     def build_hierarchy_recovery_packet(self, *, params: HierarchyRecoveryRequest) -> HierarchyRecoveryResult:
         result = SubAgentHierarchyRecoveryService(self.manager).build_packet(params)
         return trace_hierarchy_recovery_result(self.manager, result)
-
-    def orchestrate_recovery(
-        self,
-        *,
-        params: RecoveryOrchestrationRequest,
-    ) -> RecoveryOrchestrationReport:
-        return SubAgentRecoveryOrchestrator(self.manager).orchestrate(params)
 
     def plan_leadership_recovery(
         self,

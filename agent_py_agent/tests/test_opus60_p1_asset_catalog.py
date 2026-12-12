@@ -494,3 +494,53 @@ def test_catalog_worker_abnormal_exit_releases_suspended_generator(tmp_path, mon
     with wa._CATALOG_LOCK:
         assert not wa._CATALOG_REFRESH_PENDING
         assert wa._CATALOG_REFRESH_WORKER is None
+
+
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_first_turn_reuses_committed_recommendation_rows(tmp_path, monkeypatch, provider):
+    from agent_py_agent.agent.capability.turn_recommendations import build_recommendation_index
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+    identity = OwnerIdentity.local_main() if provider == "local" else OwnerIdentity.provider_user(provider, "tester")
+    home = resolve_owner_home(tmp_path, identity).home_dir
+    (home / "scripts").mkdir(parents=True)
+    (home / "data" / "monitors").mkdir(parents=True)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    scripts = tuple({"kind": "script", "id": f"s{i}", "name": f"s{i}", "metadata": {}, "code": "pass"}
+                    for i in range(1024))
+    badges = tuple({"kind": "monitor", "id": f"m{i}", "name": f"m{i}", "metadata": {"alias": f"watch{i}"},
+                    "refs": [{"kind": "script", "id": f"s{i}"}]} for i in range(1024))
+    wa._remember_catalog(home, "script", wa._catalog_stamp(home, "script"), scripts)
+    wa._remember_catalog(home, "monitor", wa._monitor_catalog_stamp(home), badges)
+
+    def inventory():
+        rows, complete = overlay.committed_catalog_view("script")
+        assert complete and len(rows) == wa._CATALOG_PAGE_ROWS and "code" not in rows[0]
+        return rows, wa.committed_monitor_badges(home, allow_stale=True)
+
+    calls = [0, 0]
+    project, decode = wa._catalog_row, AssetDescriptor.from_dict
+
+    def counted_project(row):
+        calls[0] += 1
+        return project(row)
+
+    def counted_decode(raw):
+        calls[1] += 1
+        return decode(raw)
+
+    monkeypatch.setattr(wa, "_catalog_row", counted_project)
+    monkeypatch.setattr(AssetDescriptor, "from_dict", staticmethod(counted_decode))
+    rows, monitors = inventory()
+    mounted = build_recommendation_index(rows, monitors=monitors)
+    assert mounted.match("watch0")[0]["id"] == "s0"
+    monitors[0]["metadata"]["alias"] = "changed"
+    cold_calls = calls[:]
+    calls[:] = [0, 0]
+    fresh, badges = inventory()
+    assert build_recommendation_index(fresh, monitors=badges) is mounted
+    assert calls == [0, 0], "同一已提交页不应在首轮挂载和推荐间重复脱敏和解码"
+    assert max(cold_calls) <= len(rows) + len(monitors), "已校验的节点连边不需要重建描述符"
+    updated = build_recommendation_index(rows, monitors=monitors)
+    assert updated.match("changed")[0]["id"] == "s0" and not updated.match("watch0")
+    assert mounted.match("watch0")[0]["id"] == "s0"

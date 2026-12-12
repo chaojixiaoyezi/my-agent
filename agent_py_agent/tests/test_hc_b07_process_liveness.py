@@ -202,7 +202,7 @@ def test_uninstalled_damaged_redo_is_reported_without_recovery(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="校验实际 POSIX 停止与出生身份")
 def test_slow_stop_does_not_block_other_owner_or_reverse_exit(tmp_path, monkeypatch):
-    from agent.tooling import process_registry as lifecycle
+    from agent.tooling import process_session_cleanup as lifecycle
 
     root = tmp_path / "slow"
     other = tmp_path / "fast"
@@ -211,26 +211,20 @@ def test_slow_stop_does_not_block_other_owner_or_reverse_exit(tmp_path, monkeypa
     entered, release = threading.Event(), threading.Event()
     try:
         token = capture_process_birth_token(process.pid)
-        payload = store.write({
-            "schema": storage.LEGACY_PROCESS_SESSION_SCHEMA,
-            "session_id": "bg-shared-name",
-            "pid": process.pid,
-            "pid_birth_token": token,
-            "started_at": time.time(),
-            "status": "running",
-            "access_scope": {"owner_id": "owner-a", "conversation_id": "local"},
-        })
+        payload = store.write(_page_record("bg-shared-name", owner="owner-a", thread="local",
+                                           started=time.time(), pid=process.pid, pid_birth_token=token,
+                                           child_pid=process.pid, child_pid_birth_token=token))
         registry = ProcessRegistry()
         registry.attach(payload, process, root)
-        original = lifecycle.terminate_process_tree
+        original = lifecycle.stop_process_session
 
-        def delayed(pid, proc, *, expected_birth_token):
-            assert (pid, proc, expected_birth_token) == (process.pid, process, token)
+        def delayed(selected_store, selected, *, host_process):
+            assert selected["pid"] == process.pid and host_process is process
             entered.set()
             assert release.wait(3)
-            return original(pid, proc, expected_birth_token=expected_birth_token)
+            return original(selected_store, selected, host_process=host_process)
 
-        monkeypatch.setattr(lifecycle, "terminate_process_tree", delayed)
+        monkeypatch.setattr(lifecycle, "stop_process_session", delayed)
         with ThreadPoolExecutor(max_workers=2) as workers:
             stop = workers.submit(registry.kill, "bg-shared-name", None, root)
             try:
@@ -252,28 +246,31 @@ def test_slow_stop_does_not_block_other_owner_or_reverse_exit(tmp_path, monkeypa
         process.wait(timeout=3)
 
 
-def _legacy_page_record(session_id, *, owner="owner", thread="thread", started=2.0):
-    return {
-        "schema": storage.LEGACY_PROCESS_SESSION_SCHEMA,
-        "session_id": session_id, "pid": 301, "pid_birth_token": "fixture:birth",
-        "started_at": started, "status": "running",
+def _page_record(session_id, *, owner="owner", thread="thread", started=2.0, **changes):
+    from agent_py_agent.tests.test_process_session_store import _running
+
+    return _running(session_id, **{
+        "started_at": started,
         "access_scope": {"owner_id": owner, "conversation_id": thread, "owner_home": ""},
-    }
+        "execution_scope": {"owner_home": "", "thread_id": thread, "root_task_id": "task",
+                            "run_id": "run", "attempt_id": "attempt"},
+        **changes,
+    })
 
 
-def test_writer_publishes_legacy_pages_with_scope_and_stable_cursor(tmp_path):
+def test_writer_publishes_existing_pages_with_scope_and_stable_cursor(tmp_path):
     store = storage.ProcessSessionStore(tmp_path)
     scope = ProcessAccessScope("owner", "thread")
-    legacy = _legacy_page_record("bg-legacy", started=5.0)
+    legacy = _page_record("bg-legacy", started=5.0)
     store.record_path("bg-legacy").write_text(json.dumps(legacy))
     before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
     cold = store.list_page(scope, limit=1)
     assert cold.load_errors[0]["reason"] == "projection_uninitialized"
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
-    store.write(_legacy_page_record("bg-a", started=5.0))
-    store.write(_legacy_page_record("bg-b", started=4.0))
-    store.write(_legacy_page_record("bg-hidden", thread="another-thread", started=9.0))
+    store.write(_page_record("bg-a", started=5.0))
+    store.write(_page_record("bg-b", started=4.0))
+    store.write(_page_record("bg-hidden", thread="another-thread", started=9.0))
     first = store.list_page(scope, limit=1)
     assert not first.load_errors
     assert [row["session_id"] for row in first.records] == ["bg-a"]
@@ -300,8 +297,8 @@ def test_writer_publishes_legacy_pages_with_scope_and_stable_cursor(tmp_path):
 def test_damaged_list_page_never_repairs_records_and_writer_recovers_projection(tmp_path):
     store = storage.ProcessSessionStore(tmp_path)
     scope = ProcessAccessScope("owner", "thread")
-    store.write(_legacy_page_record("bg-a", started=9.0))
-    store.write(_legacy_page_record("bg-b"))
+    store.write(_page_record("bg-a", started=9.0))
+    store.write(_page_record("bg-b"))
     path = store.record_path("bg-a")
     path.write_bytes(b"{bad-record")
     page = store.list_page(scope, limit=3)
@@ -312,13 +309,13 @@ def test_damaged_list_page_never_repairs_records_and_writer_recovers_projection(
 
     from agent.tooling.process_session_commit import _process_list_path
 
-    path.write_text(json.dumps(_legacy_page_record("bg-a", started=9.0)))
+    path.write_text(json.dumps(_page_record("bg-a", started=9.0)))
     projection = _process_list_path(store.root)
     projection.write_bytes(b"malformed projection")
     broken = store.list_page(scope, limit=3)
     assert broken.load_errors[0]["reason"] == "projection_DatabaseError"
     assert projection.read_bytes() == b"malformed projection"
-    store.write(_legacy_page_record("bg-c", started=1.0))
+    store.write(_page_record("bg-c", started=1.0))
     restored = store.list_page(scope, limit=3)
     assert not restored.load_errors
     assert [row["session_id"] for row in restored.records] == ["bg-a", "bg-b", "bg-c"]
@@ -376,8 +373,8 @@ def test_due_retention_reclaims_a_bounded_freelist_and_lists_preserve_it(tmp_pat
     owner.mkdir()
     root = storage.process_session_store_root(owner, owner)
     store = storage.ProcessSessionStore(root)
-    store.write(_legacy_page_record("bg-first"))
-    store.write(_legacy_page_record("bg-next", started=1.0))
+    store.write(_page_record("bg-first"))
+    store.write(_page_record("bg-next", started=1.0))
     projection = _process_list_path(root)
     with closing(sqlite3.connect(projection)) as db, db:
         db.execute("CREATE TABLE temporary_slots (data BLOB)")

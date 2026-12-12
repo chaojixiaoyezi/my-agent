@@ -49,17 +49,32 @@ def b5_reap_probe(monkeypatch):
     return SimpleNamespace(module=module, entry=entry, calls=calls)
 
 
+def _b5_current_payload(process):
+    from dataclasses import asdict
+
+    from agent_py_agent.tests.test_process_session_store import _running
+
+    access = process.access_scope
+    return _running(
+        process.session_id, pid=process.pid, pid_birth_token=process.pid_birth_token,
+        child_pid=process.pid, child_pid_birth_token=process.pid_birth_token,
+        started_at=process.started_at, command=process.command, status=process.status,
+        finished_at=process.finished_at, exit_code=process.exit_code,
+        access_scope=asdict(access),
+        execution_scope={"owner_home": access.owner_home, "thread_id": access.conversation_id,
+                         "root_task_id": "task", "run_id": "run", "attempt_id": "attempt"},
+    )
+
+
 # LLM: 只用合成记录接管，merge 保持真实；probe 的 PID=1 永远不得进入登记回调。
 # 函数用途: 验证真正接管会通知，而普通出生观察不会通知，回调快照不污染缓存。
 def test_b5_spawn_hook_is_creation_only_and_copies_snapshot(monkeypatch, tmp_path):
     from agent_py_agent.agent.tooling import process_registry as module
-    from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 
     observed = []
     proc = module.BackgroundProcess("bg-test", "test", 987654321, 1.0,
                                     access_scope=module.ProcessAccessScope("test-owner", "test-thread"),
-                                    pid_birth_token="birth-test",
-                                    persisted_snapshot={"schema": LEGACY_PROCESS_SESSION_SCHEMA})
+                                    pid_birth_token="birth-test")
     registry = module.ProcessRegistry()
     monkeypatch.setattr(registry, "_visible_record_locked", lambda *_: proc)
     monkeypatch.setattr(registry, "_prune_finished_locked", lambda *_: None)
@@ -69,6 +84,8 @@ def test_b5_spawn_hook_is_creation_only_and_copies_snapshot(monkeypatch, tmp_pat
     try:
         module.capture_process_birth_token(1)
         assert not observed
+        proc.persisted_snapshot = _b5_current_payload(proc)
+        proc.child_pid = proc.persisted_snapshot["child_pid"]
         registry.attach(proc.to_record(), SimpleNamespace(pid=proc.pid), tmp_path)
         assert len(observed) == 1
         assert observed[0] is not proc
@@ -129,12 +146,10 @@ def test_b5_capture_wraps_direct_launch_and_imported_alias(monkeypatch):
 
     from agent_py_agent.agent.tooling import background_process_launch as launch
     from agent_py_agent.agent.tooling import process_registry as module
-    from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 
     proc = module.BackgroundProcess("bg-test", "test", 987654321, 1.0,
-                                    pid_birth_token="birth-test",
-                                    persisted_snapshot={"schema": LEGACY_PROCESS_SESSION_SCHEMA})
-    hosted = SimpleNamespace(record=proc.to_record(), store_root=Path("/test/store"), process=None)
+                                    pid_birth_token="birth-test")
+    hosted = SimpleNamespace(record=_b5_current_payload(proc), store_root=Path("/test/store"), process=None)
     # LLM: 返回合成启动结果，绝不调用 OS 或创建真实进程。
     # 函数用途: 为直接启动和导入别名提供同一可识别结果。
     def original(*args, **kwargs):
@@ -206,11 +221,9 @@ def test_b5_scope_follows_fixture_instance(scope, expired, expected):
 def test_b5_old_launch_alias_binds_current_test(monkeypatch):
     from agent_py_agent.agent.tooling import background_process_launch as launch
     from agent_py_agent.agent.tooling import process_registry as module
-    from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 
-    proc = module.BackgroundProcess("bg-test", "test", 987654321, 1.0, pid_birth_token="birth-test",
-                                    persisted_snapshot={"schema": LEGACY_PROCESS_SESSION_SCHEMA})
-    hosted = SimpleNamespace(record=proc.to_record(), store_root=Path("/test/store"), process=None)
+    proc = module.BackgroundProcess("bg-test", "test", 987654321, 1.0, pid_birth_token="birth-test")
+    hosted = SimpleNamespace(record=_b5_current_payload(proc), store_root=Path("/test/store"), process=None)
     monkeypatch.setattr(launch, "start_background_process", lambda *args, **kwargs: hosted)
     first = SimpleNamespace(entries={}, lock=threading.Lock(), patch=pytest.MonkeyPatch())
     second = SimpleNamespace(entries={}, lock=threading.Lock(), patch=pytest.MonkeyPatch())
@@ -363,13 +376,11 @@ def test_b5_unconfirmed_reap_keeps_diagnostic(monkeypatch, failure):
 @pytest.fixture(scope="module")
 def b5_shared_cached_process(tmp_path_factory):
     from agent_py_agent.agent.tooling import process_registry as module
-    from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 
     store = module.ProcessSessionStore(tmp_path_factory.mktemp("b5-shared-store"))
     proc = module.BackgroundProcess("bg-b5-shared-cache", "test", 987654323, 1.0,
-        access_scope=module.ProcessAccessScope("owner-b5", "thread-b5"), pid_birth_token="shared-birth",
-        persisted_snapshot={"schema": LEGACY_PROCESS_SESSION_SCHEMA})
-    payload = store.write(proc.to_record())
+        access_scope=module.ProcessAccessScope("owner-b5", "thread-b5"), pid_birth_token="shared-birth")
+    payload = store.write(_b5_current_payload(proc))
     exit_code = {"value": None}
     handle = SimpleNamespace(pid=proc.pid, poll=lambda: exit_code["value"])
     record = module.process_registry.attach(payload, handle, store.root)
@@ -474,15 +485,14 @@ def test_b5_child_fallback_birth_and_group_guards(b5_reap_probe, monkeypatch, un
 @pytest.mark.parametrize("explicit_root", [True, False])
 def test_b5_forget_preserves_other_owner_mapping(tmp_path, explicit_root):
     from agent_py_agent.agent.tooling import process_registry as module
-    from agent_py_agent.agent.tooling.process_session_records import LEGACY_PROCESS_SESSION_SCHEMA
 
     registry = module.ProcessRegistry()
     roots = [module.ProcessSessionStore(tmp_path / name) for name in ("owner-a", "owner-b")]
     for index, store in enumerate(roots):
         proc = module.BackgroundProcess("bg-same", "test", 987654330 + index, 1.0,
             access_scope=module.ProcessAccessScope(f"owner-{index}", "thread-b5"), pid_birth_token="birth-test",
-            status="exited", exit_code=0, finished_at=2.0, persisted_snapshot={"schema": LEGACY_PROCESS_SESSION_SCHEMA})
-        registry._cache_payload(store.write(proc.to_record()), store.root)
+            status="exited", exit_code=0, finished_at=2.0)
+        registry._cache_payload(store.write(_b5_current_payload(proc)), store.root)
     registry.forget("bg-same", store_root=roots[0].root if explicit_root else None)
     assert len(registry._processes) == (1 if explicit_root else 2)
     assert registry.get("bg-same", store_root=roots[1].root) is not None

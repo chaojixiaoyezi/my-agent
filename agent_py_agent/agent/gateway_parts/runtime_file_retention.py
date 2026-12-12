@@ -526,7 +526,13 @@ def _entry_guard(paths, directory, path):
 # 客户端outbox存储的是未确认集合，不是每行终态日志；只有规范空集合才是可移动终态。
 def _terminal_timestamp(paths, directory, path, row):
     if directory == 'input_receipts':
-        from .input_delivery_service import GatewayInputReceipt, _validate_prepared_request
+        from .input_delivery_service import (
+            GatewayInputReceipt,
+            _is_retired_input_receipt,
+            _validate_prepared_request,
+        )
+        if _is_retired_input_receipt(row):
+            return None
         receipt = GatewayInputReceipt.from_dict(row)
         _validate_prepared_request(receipt)
         if receipt.request_id != path.stem or receipt.state != 'consumed' or receipt.reconcile_error:

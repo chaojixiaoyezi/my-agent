@@ -168,14 +168,6 @@ def test_subagent_unreadable_artifact_is_unknown_progress(tmp_path, monkeypatch)
     assert task._extra_fields["no_progress_unknown_count"] == 1
     strategy = build_subagent_recovery_strategy(SubagentRecoveryStrategyRequest(task))
     assert strategy.to_dict()["no_progress_unknown_count"] == 1
-    from agent_py_agent.agent.subagents.services.recovery.orchestrator import (
-        RecoveryOrchestrationRequest,
-    )
-
-    report = manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest(run_ids=[task.id]))
-    assert report.to_dict()["steps"][0]["strategy_snapshot"]["no_progress_unknown_count"] == 1
-    ledger = json.loads((tmp_path / "subagent_recovery_ledger.jsonl").read_text().splitlines()[-1])
-    assert ledger["strategy_snapshot"]["no_progress_unknown_count"] == 1
 
 
 # LLM: 读满1MiB但仍有声明产物未读时必须返回未知，不可用前四件的部分指纹冒充全集。
@@ -256,10 +248,6 @@ def test_blocked_real_lifecycle_stops_at_retry_budget(tmp_path, failure, limit):
 @pytest.mark.parametrize("key", ["failure_retry_count", "provider_retry_count", "no_progress_count", "recovery_history_unknown_count"])
 @pytest.mark.parametrize("value", [True, False, -1, "1", None])
 def test_corrupted_counter_read_only_load_fails_closed(tmp_path, key, value):
-    from agent_py_agent.agent.subagents.services.recovery.orchestrator import (
-        RecoveryOrchestrationRequest,
-    )
-
     manager = SubAgentManager(tmp_path)
     task = manager.create_run(goal="只读坏账", thought="不经save准入", plan=["读取"])
     _slice(manager, task.id, 1, failed=True)
@@ -278,16 +266,6 @@ def test_corrupted_counter_read_only_load_fails_closed(tmp_path, key, value):
     assert strategy.blocked_by == ["recovery_history_unknown"]
     assert not strategy.no_progress_fuse
     assert "人工复核" in strategy.runner_instruction
-    report = manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest(run_ids=[task.id]))
-    step = report.steps[0]
-    assert step.orchestration_action == "manual_review"
-    assert step.requires_human
-    assert not step.requires_dispatch
-    assert step.blocked_by == ["recovery_history_unknown"]
-    ledger = json.loads((tmp_path / "subagent_recovery_ledger.jsonl").read_text().splitlines()[-1])
-    assert ledger["orchestration_action"] == "manual_review"
-    assert ledger["requires_dispatch"] is False
-    assert ledger["blocked_by"] == ["recovery_history_unknown"]
     assert path.read_bytes() == original
 
 
@@ -347,10 +325,6 @@ def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, monke
     from agent_py_agent.agent.subagents.services.lifecycle_runner_attempts import (
         prepare_runner_attempt,
     )
-    from agent_py_agent.agent.subagents.services.recovery.orchestrator import (
-        RecoveryOrchestrationRequest,
-    )
-
     config_path = tmp_path / "explicit-capability.yaml"
     config_path.write_text(f"subagent_no_progress_attempt_limit: {limit}\n")
     agent = SimpleNamespace(
@@ -369,8 +343,6 @@ def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, monke
     for number in range(1, 5):
         task = _slice(manager, task.id, number, failed=True)
     assert task._extra_fields["no_progress_count"] == 4
-    report = manager.hierarchy.orchestrate_recovery(params=RecoveryOrchestrationRequest(run_ids=[task.id]))
-    assert report.steps[0].strategy_snapshot["no_progress_fuse"] is fused
     tree = manager.hierarchy.build_hierarchy_recovery_packet(params=HierarchyRecoveryRequest(root_run_id=task.id))
     assert tree.nodes[0].no_progress_fuse is fused
     started = prepare_runner_attempt(manager, task.id)

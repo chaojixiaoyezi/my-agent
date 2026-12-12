@@ -13,7 +13,6 @@ from agent_py_agent.agent.tooling.process_registry import (
     capture_process_birth_token,
 )
 from agent_py_agent.agent.tooling.process_session_store import (
-    LEGACY_PROCESS_SESSION_SCHEMA,
     ProcessSessionStore,
 )
 
@@ -49,15 +48,15 @@ def _attached_child(registry, store, session_id):
     ) as proc:
         birth_token = capture_process_birth_token(proc.pid)
         assert birth_token
-        record = store.write({
-            "schema": LEGACY_PROCESS_SESSION_SCHEMA,
-            "session_id": session_id,
-            "pid": proc.pid,
-            "pid_birth_token": birth_token,
-            "started_at": time.time(),
-            "status": "running",
-            "access_scope": {"owner_id": "reaper-test", "conversation_id": "local"},
-        })
+        from agent_py_agent.tests.test_process_session_store import _running
+
+        record = store.write(_running(
+            session_id, pid=proc.pid, child_pid=proc.pid, pid_birth_token=birth_token,
+            child_pid_birth_token=birth_token, started_at=time.time(),
+            access_scope={"owner_id": "reaper-test", "conversation_id": "local", "owner_home": str(store.root)},
+            execution_scope={"owner_home": str(store.root), "thread_id": "local", "root_task_id": "task",
+                             "run_id": "run", "attempt_id": "attempt"},
+        ))
         registry.attach(record, proc, store.root)
         yield proc
 

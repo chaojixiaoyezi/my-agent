@@ -104,22 +104,7 @@ class TestChunkStream:
         _assert_private_dir(chunk.parent)
 
 
-# LLM: adapter 延迟回执回归只写隔离目录，覆盖追加、重写及队列建目录；必须保留请求身份与原数据可读性。
-# 类用途: 核对延迟消息索引与适配器目录不会暴露给其它系统用户。
-class TestAdapterLate:
-    # LLM: adapter 回归直接写 late_pending，要求 0600 及真实 request_id/timeout 往返，不能用空文件替代记录。
-    # 函数用途: 验证记录一个待检查延迟请求时保存私有且完整的索引。
-    def test_record_late_pending_private(self, tmp_path: Path) -> None:
-        from agent_py_agent.agent.gateway_parts.adapter_late import _record_late_pending
-
-        paths = _adapter_paths(tmp_path)
-        _record_late_pending(paths, "req_1", 30.0)
-        late = tmp_path / "late_pending.jsonl"
-        _assert_private_file(late)
-        entry = json.loads(late.read_text(encoding="utf-8").splitlines()[0])
-        assert entry["request_id"] == "req_1"
-        assert entry["original_timeout"] == 30.0
-
+class TestAdapterDirectories:
     # LLM: adapter 回归由产品 _ensure_adapter_dirs 建全部五个队列目录，逐个核 0700，不预建或事后修权限。
     # 函数用途: 验证适配器首次准备收发目录时全部按私有模式创建。
     def test_adapter_dirs_private(self, tmp_path: Path) -> None:

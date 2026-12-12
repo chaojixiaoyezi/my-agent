@@ -33,6 +33,8 @@ PENDING_NOTICES_MAX_COUNT = 32
 NOTICE_ATTEMPTS_MAX_COUNT = 9
 # 持续失败时最多等两小时；重连和本人新消息可以提前唤起。
 NOTICE_RETRY_CAP_SECONDS = 7200
+# 升级时仅逐条恢复最近一周耗尽重试的旧提醒；新版持续重试不受此限。
+LEGACY_NOTICE_REPLAY_SECONDS = 7 * 86400
 # foreach 部分失败（PB：运行 failed，失败项单列）是业务结果，不计入同因退避，也不记为未确认轮次。
 PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 # 调度恢复给"执行者进程已死亡"的轮次记的收口码（recovery.settle_dead_run）：这一轮被打断，结果未确认。
@@ -238,18 +240,18 @@ def record_model_choice(job, run, now):
     return {**job, 'attention': attention}
 
 
-def _bounded_notices(job, notices, now):
+def _bounded_notices(job, notices, now, *, merged=0):
     """优先保留待裁决项和已有回执，不修改已用投递键所对应的正文。"""
     # 为独立的延迟提醒预留一个位置。
     limit = PENDING_NOTICES_MAX_COUNT - int(not any(row['event'] == 'pickup_delay' for row in notices))
-    if len(notices) <= limit:
+    if not merged and len(notices) <= limit:
         return notices
     ranked = sorted(((i, row) for i, row in enumerate(notices) if row['event'] != 'notice_overflow'), key=lambda pair: (
         pair[1]['event'] in ('pickup_delay', 'model_paused', 'script_repair'),
         pair[1]['event'] in STALL_DECISIONS or pair[1]['event'] == 'uncertain',
         bool(pair[1].get('route_receipts') or pair[1].get('attempts')), pair[0]))
     keep = {i for i, _ in ranked[-(limit - 1):]}
-    dropped = sum(int(n.get('merged_count', 1)) for i, n in enumerate(notices) if i not in keep)
+    dropped = merged + sum(int(n.get('merged_count', 1)) for i, n in enumerate(notices) if i not in keep)
     summary = _notice('notice_overflow', 'backlog',
         f"监控「{monitor_name(job)}」有 {dropped} 条积压提醒已合并。请回复「查看详情」或「暂停监控」。", now)
     summary['merged_count'] = dropped
@@ -670,10 +672,18 @@ def retryable_notices(job):
                  and type(item.get('attempts', 0)) is int)
 
 
+def _stale_legacy_notice(item, now):
+    if item.get('status') != 'undelivered':
+        return False
+    created = item.get('created_at')
+    return type(created) not in (int, float) or created < now - LEGACY_NOTICE_REPLAY_SECONDS
+
+
 def pending_attention_notices(job, *, now=None):
     clock = time.time() if now is None else now
+    # 旧唤醒或轮次收口可能先于调度扫描，过期项留给写事务统一合并。
     return tuple(item for item in retryable_notices(job) if item.get('event') not in STALL_DECISIONS
-                 and item.get('retry_at', 0) <= clock)
+                 and item.get('retry_at', 0) <= clock and not _stale_legacy_notice(item, clock))
 
 
 def notice_needs_rearm(item, *, force):
@@ -683,10 +693,16 @@ def notice_needs_rearm(item, *, force):
     return item.get('status') == 'undelivered' or bool(force and item.get('retry_at'))
 
 
-def rearm_notices(job, *, force):
-    """旧版耗尽次数的记录原地恢复。提前重试只清时间，不清尝试次数、已发回执和冻结键。"""
+def rearm_notices(job, *, force, now=None):
+    """合并过期旧提醒，其余原地恢复，保留尝试次数、已发回执和冻结键。"""
+    clock = time.time() if now is None else now
     attention = deepcopy(job['attention'])
+    kept, merged = [], 0
     for item in attention['notices']:
+        if _stale_legacy_notice(item, clock):
+            merged += int(item.get('merged_count', 1))
+            continue
+        kept.append(item)
         if not notice_needs_rearm(item, force=force):
             continue
         for row in (item, *item.get('route_receipts', {}).values()):
@@ -694,6 +710,8 @@ def rearm_notices(job, *, force):
                 row['status'] = 'pending'
                 if force:
                     row['retry_at'] = 0
+    if merged:
+        attention['notices'] = _bounded_notices(job, kept, clock, merged=merged)
     return {**job, 'attention': attention}
 
 

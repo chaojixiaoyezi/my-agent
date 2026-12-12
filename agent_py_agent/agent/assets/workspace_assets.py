@@ -192,6 +192,19 @@ def _catalog_row(row):
     return clean_json({key: value for key, value in row.items() if key not in _CATALOG_HIDDEN_FIELDS})
 
 
+class _CatalogRows(tuple):
+    def __init__(self, rows):
+        self._display = {}
+
+    def display_row(self, index):
+        # 只投影遮蔽后选中的一页。并发首读可分别计算，换代时随原快照释放。
+        row = self._display.get(index)
+        if row is None:
+            row = _catalog_row(self[index])
+            self._display[index] = row
+        return clone_json_value(row)
+
+
 def _directory_stamp(root, parts):
     try:
         path = _verify_directory_beneath(root, parts)
@@ -318,11 +331,12 @@ def committed_monitor_badges(root, *, allow_stale=False):
         rows = _committed_display_rows(root, 'monitor', _monitor_catalog_stamp)
     else:
         rows = _committed_catalog_rows(root, 'monitor', _monitor_catalog_stamp(root))
-    return [_catalog_row(row) for row in rows[:_CATALOG_PAGE_ROWS]]
+    return [rows.display_row(i) for i in range(min(len(rows), _CATALOG_PAGE_ROWS))]
 
 
 def _remember_catalog(root, kind, stamp, rows, *, verified_at=None, complete=True):
     key = root, kind
+    rows = _CatalogRows(rows)
     with _CATALOG_LOCK:
         existing = _CATALOG_SNAPSHOTS.get(key)
         if (not complete and existing is not None and existing[3] and existing[0] == stamp
@@ -590,13 +604,16 @@ class WorkspaceAssetOverlay:
                     continue
             else:
                 rows = _committed_catalog_rows(root, asset_kind, _catalog_stamp(root, asset_kind))
-            for row in rows[:_CATALOG_PAGE_ROWS]:
+            for i, row in enumerate(rows[:_CATALOG_PAGE_ROWS]):
                 if row['id'] not in found:
-                    found[row['id']] = row, layer
+                    found[row['id']] = rows, i, layer
             if len(found) > _CATALOG_PAGE_ROWS:
                 found = {key: found[key] for key in sorted(found)[:_CATALOG_PAGE_ROWS]}
-        rows = [_project(_catalog_row(found[key][0]), found[key][1], self.workspace_root) for key in sorted(found)]
-        return rows, complete
+        page = []
+        for key in sorted(found):
+            rows, index, layer = found[key]
+            page.append(_project(rows.display_row(index), layer, self.workspace_root))
+        return page, complete
 
     # LLM: 规则合并按低到高顺序保留全部正文，项目根AGENTS及.agent/AGENTS均参与；正文不是文件权限。
     # 函数用途: 返回规则来源、有界正文与路径，供会话人格快照入口显式使用。

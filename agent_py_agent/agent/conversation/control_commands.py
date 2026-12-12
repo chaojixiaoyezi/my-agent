@@ -898,7 +898,11 @@ def render_conversation_task_status(
         "running": "运行中",
         "stopping": "正在停止",
     }
+    from ..gateway_parts.status_rendering import render_background_roots, render_drain_progress
+
     lines = [f"状态：{labels.get(status.state, '空闲')}"]
+    if notice := render_drain_progress():
+        lines.append(notice)
     if status.user_role:
         lines.append(f"用户身份：{status.user_role}")
     if status.permission_mode:
@@ -920,8 +924,6 @@ def render_conversation_task_status(
     if status.queued_count:
         lines.append(f"等待中的消息：{status.queued_count}")
     if status.background_roots:
-        from ..gateway_parts.status_rendering import render_background_roots
-
         lines.extend(render_background_roots(status.background_roots, preserve_host_paths=keep))
     if status.monitors:
         facts = status.monitors

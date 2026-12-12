@@ -5,13 +5,15 @@
 import hashlib
 import json
 import re
+from collections import deque
 from copy import deepcopy
 from dataclasses import fields
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 
 from ..assets.descriptor import AssetDescriptor
-from ..assets.topology import build_asset_topology
+from ..assets.topology import _connect
 from ..common.nofollow_fs import read_bytes_beneath
 from .inbound_indicators import extract_indicators
 
@@ -47,10 +49,10 @@ def _strings(value, *, limit=16, max_bytes=128):
 
 # LLM: 标准描述符负责安全ID与脱敏，额外存储字段不进入索引；损坏记录不影响其他候选。
 # 函数用途: 取得只含匹配所需稳定字段的资产投影。
-def _inventory_rows(values):
+def _validate_inventory(values):
     allowed = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
     result = []
-    for value in values if isinstance(values, (list, tuple)) else ():
+    for value in values:
         try:
             # 同次已验证值不重新构造；to_dict仍逐次净化可变嵌套字段，外部JSON仍完整校验。
             if type(value) is AssetDescriptor:
@@ -67,6 +69,45 @@ def _inventory_rows(values):
         metadata = row['metadata']
         result.append({key: row[key] for key in ('kind', 'id', 'name', 'source_scope', 'revision', 'io_contract', 'refs')} | {
             'metadata': {key: metadata[key] for key in ('trigger_matchers', 'hidden', 'composition', 'alias', 'stable_id') if key in metadata}})
+    return result
+
+
+# 只保留整批输入摘要和校验后的最小投影，不驻留原始描述、运行记录或调用方可变容器。
+_inventory_pages = deque(maxlen=8)
+
+
+def _plain_json(value):
+    # JSON 编码会把非字符串键、元组及标量子类转成别的类型，这些输入仍由原合同直接判定。
+    if type(value) is dict:
+        return all(type(key) is str and _plain_json(item) for key, item in value.items())
+    if type(value) is list:
+        return all(_plain_json(item) for item in value)
+    return value is None or type(value) in (str, int, bool, float)
+
+
+def _inventory_page(values):
+    if not _plain_json(values):
+        return _validate_inventory(values)
+    try:
+        source = json.dumps(values, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+    except ValueError:
+        return _validate_inventory(values)
+    digest = hashlib.sha256(source).digest()
+    for key, payload in _inventory_pages.copy():
+        if key == digest:
+            return json.loads(payload)
+    # 从同一快照校验，避免调用方并发修改导致缓存键与投影错配。并发未命中可各自计算。
+    rows = _validate_inventory(json.loads(source))
+    if len(source) <= 1024 * 1024:
+        _inventory_pages.append((digest, json.dumps(rows, ensure_ascii=False, separators=(',', ':'))))
+    return rows
+
+
+def _inventory_rows(values):
+    result = []
+    # 首轮挂载、逐轮推荐的技能选择可能不同，按连续同类目录分别复用，保留原始并列顺序。
+    for _, group in groupby(values, key=lambda row: row.get('kind') if type(row) is dict else None):
+        result.extend(_inventory_page(list(group)))
     found = {}
     for row in sorted(result, key=_order):
         found.setdefault((row['kind'], row['id']), row)
@@ -116,10 +157,11 @@ def _event_sources(text):
 # LLM: 拓扑只是描述符的纯投影，循环以seen截断，隐藏composition仅转向准确base_workflow_id。
 # 函数用途: 建立可见子依赖及每个目标继承的监控别名。
 def _topology_fields(rows):
-    graph = build_asset_topology([AssetDescriptor(row['id'], row['kind'], row['name'], refs=row['refs']).to_dict() for row in rows])
-    children = {f"{row['kind']}:{row['id']}": [] for row in rows}
+    # 已校验、去重的行只需要有序连边，不必重建描述符或枚举全部简单环。
     by_key = {f"{row['kind']}:{row['id']}": row for row in rows}
-    for edge in graph['edges']:
+    nodes = {key: {field: row[field] for field in ('kind', 'id', 'name', 'refs')} for key, row in by_key.items()}
+    children = {key: [] for key in by_key}
+    for edge in _connect(nodes):
         children.setdefault(edge['from'], []).append(edge['to'])
     aliases = {key: [] for key in by_key}
     for row in rows:

@@ -28,7 +28,6 @@ from agent_py_agent.agent.tooling.process_registry import ProcessTerminationRece
 from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope, ProcessExecutionScope
 from agent_py_agent.agent.tooling.process_session_commit import ProcessSessionCommitPendingError
 from agent_py_agent.agent.tooling.process_session_records import (
-    LEGACY_PROCESS_SESSION_SCHEMA,
     PROCESS_SESSION_SCHEMA,
 )
 from agent_py_agent.agent.tooling.process_session_retention import maintain_process_sessions_lane
@@ -669,7 +668,7 @@ store.write({**target, "stop_requested": True})
     assert [record for record in page.records if record["session_id"] == committed["session_id"]] == [committed]
 
 
-def test_ownerless_legacy_list_keeps_first_write_pagination(tmp_path):
+def test_ownerless_existing_list_keeps_first_write_pagination(tmp_path):
     workspace = tmp_path.resolve()
     store = ProcessSessionStore(process_session_store_root(workspace))
     assert store.root == workspace / ".background_jobs" / "process_sessions"
@@ -677,8 +676,8 @@ def test_ownerless_legacy_list_keeps_first_write_pagination(tmp_path):
     scope = ProcessAccessScope("local/main", "session-a")
     legacy_ids = [f"bg-legacy-{index:04d}" for index in range(128)]
     for session_id in reversed(legacy_ids):
-        record = _running(session_id, schema=LEGACY_PROCESS_SESSION_SCHEMA, access_scope=asdict(scope))
-        record.pop("execution_scope")
+        record = _running(session_id, access_scope=asdict(scope),
+                          execution_scope={**asdict(SCOPE), "owner_home": "", "thread_id": scope.conversation_id})
         store.record_path(session_id).write_text(json.dumps(record), encoding="utf-8")
 
     added = store.write(_running(
@@ -754,22 +753,6 @@ def test_invalid_v2_authority_fails_before_any_directory_creation(tmp_path, chan
     with pytest.raises((ValueError, TypeError)):
         store.write(_reservation(**changes))
     assert not store.root.exists()
-
-
-def test_legacy_record_remains_explicit_and_cannot_enter_task_stop(tmp_path):
-    store = ProcessSessionStore(tmp_path)
-    legacy = _running("bg-legacy", schema=LEGACY_PROCESS_SESSION_SCHEMA)
-    legacy.pop("execution_scope")
-    store.write(legacy)
-    store.write(_reservation())
-    receipt = store.request_stop(SCOPE)
-    assert [record["session_id"] for record in receipt.records] == ["bg-a"]
-    loaded = store.load("bg-legacy").record
-    assert loaded["schema"] == LEGACY_PROCESS_SESSION_SCHEMA
-    assert "execution_scope" not in loaded
-    assert not loaded["stop_requested"]
-    store.write({**legacy, "status": "killed", "finished_at": 4})
-    assert store.write(legacy)["status"] == "killed"
 
 
 def test_compare_and_swap_rejects_stale_writer_and_keeps_stop_intent(tmp_path):
@@ -968,7 +951,7 @@ def test_invalid_redo_blocks_every_entry_point_without_partial_install(
         case "duplicate":
             redo["entries"][-1] = redo["entries"][0]
         case "legacy":
-            redo["entries"][-1]["record"] = _running("bg-b", schema=LEGACY_PROCESS_SESSION_SCHEMA)
+            redo["entries"][-1]["record"] = _running("bg-b", schema="managed_process_session.v1")
         case "revision":
             redo["entries"][-1]["record"]["revision"] += 1
         case "authority":

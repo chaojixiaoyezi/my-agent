@@ -26,12 +26,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
-from ..common.json_io import read_json_object
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
 from .process_scope import ProcessAccessScope
 from .process_session_records import (
-    LEGACY_PROCESS_SESSION_SCHEMA,
     MANAGED_PROCESS_SESSION_SCHEMAS,
     PROCESS_TERMINAL_STATUSES,
 )
@@ -44,7 +42,6 @@ if TYPE_CHECKING:
     from ..attempt.egress_broker import SandboxEgressPlan
     from ..common.darwin_process_types import KinfoProc
 
-HOST_STATE_SCHEMA = "background_process_host.v1"  # 仅供已发布 v1 记录读取旧终态文件。
 _IS_WINDOWS = os.name == "nt"
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 _LOGGER = logging.getLogger(__name__)
@@ -725,32 +722,23 @@ class ProcessRegistry:
         if record.is_terminal():
             self._reap_popen_or_retain_locked(record.process, wait_seconds=0.05)
             return
-        if record.persisted_snapshot.get("schema") in MANAGED_PROCESS_SESSION_SCHEMAS:
-            pid = record.pid or record.persisted_snapshot["launcher_pid"]
-            birth = record.pid_birth_token or record.persisted_snapshot["launcher_birth_token"]
-            if not _process_instance_terminated(pid, birth) or record.status == "unknown":
-                return
-            try:
-                with ProcessSessionStore(record.store_root).transaction() as transaction:
-                    current = transaction.load(record.session_id)
-                    if current is None:
-                        raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
-                    # 刚读取的较新终态或实例绑定优先，不能把旧观察写给不同的启动阶段。
-                    if current == record.persisted_snapshot:
-                        current = transaction.write({**current, "status": "unknown"})
-                    self._cache_payload(current, Path(record.store_root))
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                self._discard_cached((record.store_root, record.session_id))
-                raise ProcessSessionAuthorityError(process_session_error_report(exc, "process_registry.refresh")) from exc
+        pid = record.pid or record.persisted_snapshot["launcher_pid"]
+        birth = record.pid_birth_token or record.persisted_snapshot["launcher_birth_token"]
+        if not _process_instance_terminated(pid, birth) or record.status == "unknown":
             return
-        return_code = record.process.poll() if record.process is not None else None
-        if (record.process is not None and return_code is None) or (record.process is None and _same_process(record.pid, record.pid_birth_token)):
-            return
-        host_state = _host_terminal_state(record.host_state_file)
-        record.status = "exited"
-        record.exit_code = int(host_state["exit_code"]) if host_state.get("exit_code") is not None else return_code
-        record.finished_at = float(host_state.get("finished_at") or time.time())
-        self._persist_locked(record)
+        try:
+            with ProcessSessionStore(record.store_root).transaction() as transaction:
+                current = transaction.load(record.session_id)
+                if current is None:
+                    raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
+                # 刚读取的较新终态或实例绑定优先，不能把旧观察写给不同的启动阶段。
+                if current == record.persisted_snapshot:
+                    current = transaction.write({**current, "status": "unknown"})
+                self._cache_payload(current, Path(record.store_root))
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            self._discard_cached((record.store_root, record.session_id))
+            raise ProcessSessionAuthorityError(process_session_error_report(exc, "process_registry.refresh")) from exc
+        return
 
     # LLM: 状态与日志来自同一个范围内的当前记录；PID 不进入模型摘要。
     # 函数用途: 查询后台进度和最近输出。
@@ -861,68 +849,22 @@ class ProcessRegistry:
                 return None
             payload, process = record.to_record(), record.process
             root = Path(record.store_root)
-            if payload["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS:
-                from .process_session_cleanup import stop_process_session
+            from .process_session_cleanup import stop_process_session
 
-                cleanup = stop_process_session(ProcessSessionStore(root), payload, host_process=process)
-                if cleanup.authority_missing:
-                    # 与旧版路径同一口径：权威记录不见了就是权威读不出，不是“停止未确认”（这时一个信号都没发）。
-                    raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
-                summary = BackgroundProcess.from_record(cleanup.record, store_root=root).to_summary()
-                stored_cleanup = (cleanup.record.get("termination") or {}).get("cleanup")
-                if isinstance(stored_cleanup, dict):
-                    summary["termination"] = deepcopy(stored_cleanup)
-                else:
-                    summary["termination"] = {
-                        "confirmed": cleanup.confirmed,
-                        "instances": [serialize_cleanup_receipt(r) for r in cleanup.terminations],
-                    }
-                return summary
-            return self._kill_legacy(record, access_scope)
-
-    # LLM: 已发布 v1 仅按原 session 管理，不推导 task 身份；原出生标识必须传入终止快照边界。
-    #   发信号之后的失败（第二次读记录出错，或记录已经不在了）一律改抛 ProcessSessionCleanupError：
-    #   那时信号已经发出，可能已有副作用，不能让它退化成「发信号前失败」的 AuthorityError。
-    # 函数用途: 保留旧记录的显式句柄停止，确认失败时不登记 killed。
-    def _kill_legacy(self, record: BackgroundProcess, access_scope: ProcessAccessScope | None) -> dict[str, Any]:
-        self._refresh_locked(record)
-        if record.is_terminal():
-            return {"session_id": record.session_id, "status": "already_exited" if record.status == "exited" else record.status,
-                    "exit_code": record.exit_code, "message": "进程已经结束，无需终止。"}
-        receipt = terminate_process_tree(record.pid, record.process, expected_birth_token=record.pid_birth_token)
-        # 信号已经发出：此后无论读记录还是持久化失败，都属于「清理结果未定」。捕获范围与托管路径 stop_process_session
-        # 一致：旧格式写盘失败会直接抛 OSError / ValueError（write_json_file_atomic_unlocked、validate_process_record），
-        # 不能逃出工具变成 TOOL_ERROR；ProcessSessionAuthorityError 本身属于 RuntimeError。
-        try:
-            current = self._visible_record_locked(record.session_id, access_scope, record.store_root)
-            if current is None:
+            cleanup = stop_process_session(ProcessSessionStore(root), payload, host_process=process)
+            if cleanup.authority_missing:
+                # 与旧版路径同一口径：权威记录不见了就是权威读不出，不是“停止未确认”（这时一个信号都没发）。
                 raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
-            if receipt.confirmed and not current.is_terminal():
-                current.status, current.finished_at, current.exit_code = "killed", time.time(), receipt.return_code
-                self._persist_locked(current)
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            raise self._legacy_cleanup_unresolved(record, receipt, exc) from exc
-        summary = current.to_summary()
-        summary.update(signal=receipt.method, termination=asdict(receipt))
-        return summary
-
-    # LLM: 只把「已发信号之后」的权威故障翻译成 cleanup 语义，回执原样带上供人工核对；
-    #   已确认的终止不会被降级成未发生，也不触发自动重做。
-    # 函数用途: 构造 legacy 停止在发信号后失败时的清理未定异常。
-    @staticmethod
-    def _legacy_cleanup_unresolved(
-        record: BackgroundProcess,
-        receipt: ProcessTerminationReceipt,
-        cause: Exception,
-    ) -> Any:
-        from .process_session_cleanup import ProcessSessionCleanupError
-
-        return ProcessSessionCleanupError(
-            cause,
-            record.to_record(),
-            (receipt,),
-            True,
-        )
+            summary = BackgroundProcess.from_record(cleanup.record, store_root=root).to_summary()
+            stored_cleanup = (cleanup.record.get("termination") or {}).get("cleanup")
+            if isinstance(stored_cleanup, dict):
+                summary["termination"] = deepcopy(stored_cleanup)
+            else:
+                summary["termination"] = {
+                    "confirmed": cleanup.confirmed,
+                    "instances": [serialize_cleanup_receipt(r) for r in cleanup.terminations],
+                }
+            return summary
 
     # LLM: 每轮观察原 Store 的阶段变化，单调时长退避且截断到剩余预算；取消仅释放等待，不能推断child已结束。
     # 函数用途: 在宿主取消和超时范围内等待同一个 session 的可信终态。
@@ -998,14 +940,6 @@ class ProcessRegistry:
             self._processes[key] = fresh
         return fresh
 
-    # LLM: 此入口只写已发布 v1 的观察更新；v2/v3 必须在原事务重读，不能强换 revision 写旧缓存。
-    # 函数用途: 保存旧会话终态并吸收实际提交结果。
-    def _persist_locked(self, record: BackgroundProcess) -> None:
-        if record.persisted_snapshot.get("schema") != LEGACY_PROCESS_SESSION_SCHEMA:
-            raise ValueError("v2 updates require a current store transaction")
-        effective = ProcessSessionStore(record.store_root).write(record.to_record())
-        self._cache_payload(effective, Path(record.store_root))
-
     # LLM: 只裁剪确认终态；磁盘仅操作当前调用目录，不能因其它 owner 的损坏影响本次交接。
     #   先poll原待回收句柄，裁剪记录前将未退出host留待回收；不能改变业务终态或发信号。
     # 函数用途: 限制已完成缓存数量，并在本次启动所属的原目录裁剪历史。
@@ -1033,29 +967,6 @@ class ProcessRegistry:
         for key in keys:
             with self._root_lock(key[0]):
                 self._discard_cached(key)
-
-
-# LLM: Host state is never used while the recorded PID identity is alive. Once
-# the host is gone it may contribute only exit_code/finished_at, never scope or PID.
-# 函数用途: 读取托管进程留下的真实命令退出码；损坏或未结束时返回空事实。
-def _host_terminal_state(state_file: str) -> dict[str, object]:
-    if not str(state_file or "").strip():
-        return {}
-    payload = read_json_object(Path(state_file))
-    if (
-        str(payload.get("schema") or "") != HOST_STATE_SCHEMA
-        or str(payload.get("status") or "") != "exited"
-    ):
-        return {}
-    result: dict[str, object] = {}
-    try:
-        if payload.get("exit_code") is not None:
-            result["exit_code"] = int(payload["exit_code"])
-        if payload.get("finished_at") is not None:
-            result["finished_at"] = float(payload["finished_at"])
-    except (TypeError, ValueError):
-        return {}
-    return result
 
 
 def _pid_alive(pid: int) -> bool:
