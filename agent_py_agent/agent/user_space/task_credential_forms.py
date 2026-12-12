@@ -4,6 +4,8 @@
 # 模块用途: 校验原凭据卡与认证配置，群共享使用和管理保持分权，秘密只在原加密链保存。
 from __future__ import annotations
 
+from .task_credential_schema import CredentialValidationError
+
 # LLM: 仅原卡授权后的parser可抛此类型；字段和文案来自固定枚举，不保存表单、URL或底层异常，HTTP与适配器须同步保留安全分类。
 # 类用途: 把可改正的表单错误与身份、期限或任务失效分开，不读取或写入任何存储。
 CREDENTIAL_FORM_ERROR_FIELDS: tuple[str, ...] = ("fields", "username", "secret", "target_url")
@@ -125,12 +127,16 @@ def credential_submitter(row, body):
 # 函数用途: 统一不同认证方案或不同auth_config/header_name时的文案与诊断，避免两条拒绝分支漂移。
 def _credential_already_configured_error(row):
     from .task_credentials import CredentialInputError
+    authentication = row['authentication']
+    if authentication not in ('basic', 'bearer', 'header', 'login', 'signature'):
+        return CredentialInputError('CREDENTIAL_BINDING_INVALID',
+            'credential_ref 的认证方式无效，请重新申请凭据卡。', stage='record_management')
     return CredentialInputError(
         'CREDENTIAL_BINDING_INVALID',
-        f"凭据已配置为 {row['authentication']} 认证，直接交 web_fetch 使用即可；若需更换认证方式请重新申请或更新。",
+        f"凭据已配置为 {authentication} 认证，可直接交 web_fetch。若需更改 authentication、auth_config 或 header_name，请用 update。",
         stage='record_management',
         effect_outcome='not_started',
-        diagnostic={'reason': 'authentication_already_configured', 'current_authentication': row['authentication']},
+        diagnostic={'reason': 'authentication_already_configured', 'current_authentication': authentication},
     )
 
 
@@ -167,10 +173,12 @@ def configure_credential(agent, reference, *, authentication, auth_config=None, 
         credential_origin,
         credential_path,
     )
-    current = agent._current_run_params
+    current = getattr(agent, '_current_run_params', None)
+    if current is None:
+        raise CredentialValidationError('当前没有活动任务，请从原会话配置该 credential_ref。')
     scope = tool_approval_scope(agent, str(current.run_id or current.task_id))
     if not scope.active or not tool_approval_scope_is_current(agent, scope):
-        raise ValueError('原任务执行已失效')
+        raise CredentialValidationError('原任务执行已失效，请从原会话配置该 credential_ref。')
     path = credential_path(agent.home_paths.owner_home_dir, reference)
     observed = read_json_object_report(path, context='credentials.configure_preflight').payload
     _assert_credential_scope(agent, observed, scope, observed.get('origin', ''), operation='configure')
@@ -180,7 +188,7 @@ def configure_credential(agent, reference, *, authentication, auth_config=None, 
         if authentication == 'collected':
             raise CredentialInputError(
                 'TOOL_INVALID_ARGUMENTS',
-                'configure 必须指定具体认证方案（basic/bearer/header/signature/login），不能设为 collected。',
+                'configure 的 authentication 须选 basic、bearer、header、signature 或 login，不能设为 collected。',
                 stage='record_management',
                 effect_outcome='not_started',
                 diagnostic={'reason': 'authentication_target_collected'},
@@ -200,10 +208,10 @@ def configure_credential(agent, reference, *, authentication, auth_config=None, 
         fields = credential_fields(authentication, row['fields'])
         config = credential_auth_config(authentication, auth_config, fields)
         normalized_header = credential_header_name(header_name)
-        if authentication == 'login' and credential_origin(config['url']) != row['origin']:
+        if authentication == 'login' and credential_origin(config['url'], parameter='auth_config.url') != row['origin']:
             raise CredentialInputError(
                 'CREDENTIAL_BINDING_INVALID',
-                '登录地址必须属于同一接口 origin。',
+                'auth_config.url 必须与原卡系统地址同源，请核对协议、主机和端口。',
                 stage='record_management',
                 effect_outcome='not_started',
                 diagnostic={'reason': 'login_origin_mismatch'},
@@ -231,8 +239,10 @@ def assert_credential_reissue_scope(agent, row, scope):
     from ..conversation.tool_approval_scope import tool_approval_scope_is_current
     from .owner_resolver import owner_identity_from_config
 
-    if not row or not scope.active or not tool_approval_scope_is_current(agent, scope):
-        raise ValueError('当前重发请求执行已失效')
+    if not row:
+        raise CredentialValidationError('待更新的凭据不存在，请用 operation=list 核对 credential_ref。')
+    if not scope.active or not tool_approval_scope_is_current(agent, scope):
+        raise CredentialValidationError('当前重发请求执行已失效，请从原会话更新该 credential_ref。')
     owner = asdict(owner_identity_from_config(agent.config))
     channel, actor = approval_recipient(agent, scope)
     original_scope = row.get('scope', {})
@@ -244,16 +254,16 @@ def assert_credential_reissue_scope(agent, row, scope):
     if (row.get('owner') != owner or row.get('channel') != channel
             or actor not in {row.get('actor_id'), row.get('submitter_actor_id')}
             or not row.get('message_id') or not row.get('chat_id')):
-        raise ValueError('无权重新收集此凭据')
+        raise CredentialValidationError('无权重新收集此凭据，请用原申请人或填写人已收到的 credential_ref。')
     # 子代理scope.thread_id是child线程，比较原任务的canonical来源线程，而非展示线程。
     original, error = agent.conversation_store.tasks.load_report(original_scope.get('root_task_id', ''))
     current, current_error = agent.conversation_store.tasks.load_report(scope.root_task_id)
     if not cross_thread_allowed:
         if error or current_error or original is None or current is None or original.thread_id != current.thread_id:
-            raise ValueError('凭据重发不属于原会话')
+            raise CredentialValidationError('凭据重发不属于原会话，请回到原会话更新该 credential_ref。')
     else:
         if current_error or current is None:
-            raise ValueError('凭据重发不属于原会话')
+            raise CredentialValidationError('凭据重发不属于原会话，请在有效会话更新该 credential_ref。')
     assert_credential_record_signature(agent, row)
 
 
@@ -315,7 +325,7 @@ def verify_credential_row_signature_for_home(owner_home, row):
     except (KeyError, TypeError, ValueError, UnicodeError):
         valid = False
     if not valid:
-        raise ValueError('原凭据卡身份无法核验')
+        raise CredentialValidationError('原凭据卡身份无法核验，请核对 credential_ref 并重新申请有效卡片。')
 
 
 # LLM: 只核原row的宿主MAC和完整身份，不解密、不读取模型字段、不改变授权；旧缺access_scope严格按task。
@@ -344,14 +354,14 @@ def share_credential(agent, reference):
 
     current = getattr(agent, '_current_run_params', None)
     if current is None:
-        raise ValueError('当前任务无效')
+        raise CredentialValidationError('当前任务无效，请从原群会话共享该 credential_ref。')
     scope = tool_approval_scope(agent, str(current.run_id or current.task_id))
     if not scope.active or not tool_approval_scope_is_current(agent, scope):
-        raise ValueError('当前任务无效')
+        raise CredentialValidationError('当前任务无效，请从原群会话共享该 credential_ref。')
     path = credential_path(agent.home_paths.owner_home_dir, reference)
     observed = read_json_object_report(path, context='credentials.share_preflight').payload
     if observed.get('status') != 'ready' or observed.get('presentation', {}).get('kind') != 'group':
-        raise ValueError('只有已保存的原群卡凭据可供本群共享')
+        raise CredentialValidationError('只有已保存的原群卡凭据可供本群共享，请核对 credential_ref。')
     assert_credential_record_signature(agent, observed)
     group_credential_access(agent, {**observed, 'access_scope': 'group'}, scope, operation='share')
     import base64
@@ -363,7 +373,7 @@ def share_credential(agent, reference):
         row = read_json_object_report(path, context='credentials.share').payload
         _assert_credential_unchanged(agent, observed, row, scope)
         if row.get('access_scope', 'task') not in {'task', 'group'}:
-            raise ValueError('凭据使用范围无效')
+            raise CredentialValidationError('该 credential_ref 的使用范围无效，请选择本群的旧任务卡。')
         if row.get('access_scope') != 'group':
             encoded = row['reference'].split('.')[1]
             payload = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))

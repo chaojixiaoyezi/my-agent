@@ -21,7 +21,7 @@ from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from .group_authorization import group_chat_id
 from .group_authorization_context import current_group_authority, group_operation_actor
 from .owner_resolver import owner_identity_from_config
-from .task_credential_schema import credential_ready_expired
+from .task_credential_schema import CredentialValidationError, credential_ready_expired
 from .task_credential_storage import CredentialInputError, credential_stage
 
 _RETIRED = frozenset({'revoked', 'cancelled', 'failed'})
@@ -99,8 +99,10 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
     from .task_credential_forms import assert_credential_record_signature
     from .task_credentials import credential_usable_in_task
 
-    if operation not in {'list', 'find'} or not isinstance(name, str) or len(name) > 128:
-        _denied('群凭据发现参数无效。')
+    if operation not in {'list', 'find'}:
+        _denied('查找群凭据请将 operation 设为 list 或 find。')
+    if not isinstance(name, str) or len(name) > 128:
+        _denied('credential_name 须为不超过 128 个字符的名称。')
     current = getattr(agent, '_current_run_params', None)
     if current is None:
         _denied('当前凭据调用已失效。')
@@ -108,7 +110,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
     actor, owner, chat = _context(agent, scope, require_enabled=False)
     origin = _origin(url) if url else ''
     if operation == 'find' and not origin:
-        _denied('查找凭据需要准确的接口地址。')
+        _denied('operation=find 需要完整的系统 url。')
     all_rows = _rows(agent, owner, chat, include_task=True)
     rows = [row for row in all_rows if _access_scope(row) == 'group']
     signed_own_tasks = []
@@ -241,8 +243,10 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
 # LLM: 个人站点凭据按owner/actor/origin发现，不跨人/跨群，支持list和find操作，不返回密码或密文。
 # 函数用途: 列出或查找本人在当前站点已就绪的个人凭据，供跨任务自动复用。
 def discover_owner_credentials(agent, *, url: str = '', name: str = '', operation: str = 'list') -> dict:
-    if operation not in {'list', 'find'} or not isinstance(name, str) or len(name) > 128:
-        _denied('个人凭据发现参数无效。')
+    if operation not in {'list', 'find'}:
+        _denied('查找个人凭据请将 operation 设为 list 或 find。')
+    if not isinstance(name, str) or len(name) > 128:
+        _denied('credential_name 须为不超过 128 个字符的名称。')
     home = agent.home_paths
     if getattr(home, 'owner_kind', '') == 'group':
         _denied('当前来源不支持个人凭据查询。')
@@ -256,7 +260,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
     owner = asdict(owner_identity_from_config(agent.config))
     origin = _origin(url) if url else ''
     if operation == 'find' and not origin:
-        _denied('查找凭据需要准确的接口地址。')
+        _denied('operation=find 需要完整的系统 url。')
     owner_home = home.owner_home_dir
     with credential_stage('owner_discovery'):
         try:
@@ -661,11 +665,11 @@ def _origin(url):
     from .task_credentials import credential_origin
 
     if not isinstance(url, str):
-        _denied('接口地址格式无效。')
+        _denied('url 须为完整的 http 或 https 地址。')
     try:
         return credential_origin(url) if url else ''
-    except ValueError:
-        _denied('接口地址格式无效。')
+    except CredentialValidationError as exc:
+        _denied(str(exc))
 
 
 # LLM: 只投影明确公开的标量；名称属于用户非秘密标签，其余任意metadata不透传；认证方式仅放行已知枚举，未知记录标unknown。
@@ -729,10 +733,10 @@ def normalize_credential_alias(value) -> str:
     if value is None or value == '':
         return ''
     if not isinstance(value, str):
-        raise ValueError('系统别名无效')
+        raise CredentialValidationError('alias 须为文本，请提供系统别名。')
     alias = value.strip().lower()
     if not _ALIAS_RE.fullmatch(alias):
-        raise ValueError('系统别名无效：只允许小写字母、数字、点、下划线和连字符，最长 64 个字符')
+        raise CredentialValidationError('alias 须以小写字母或数字开头，只用小写字母、数字、点、下划线和连字符，最长 64 个字符')
     return alias
 
 

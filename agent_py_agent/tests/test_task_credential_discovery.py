@@ -526,3 +526,24 @@ def test_cold_card_real_registry_request_without_url_sends_only_host_form(tmp_pa
     assert facts['status']=='waiting_input' and facts['request_delivery']['status']=='confirmed'
     assert facts['origin']==''
     assert {'target_url','username','secret'} <= {item.get('name') for item in sent[0][1]['elements'][1]['elements']}
+
+
+def test_only_host_validation_messages_are_public(discovery_tool, monkeypatch, caplog):
+    from agent_py_agent.agent.conversation.host_actor import HostActorError
+
+    tool, _, _ = discovery_tool
+    marker = "synthetic-private-exception"
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr("agent_py_agent.agent.tooling.task_credential_tool.request_credential_card", fail)
+    for failure in (ValueError(marker), KeyError(marker), HostActorError("CHANNEL_ACTOR_IDENTITY_CONFLICT")):
+        result = tool.execute({"operation": "request"})
+        assert not result.ok and result.effect_outcome == "not_started"
+        assert result.result_envelope["credential_error"]["stage"] == "execution"
+        assert marker not in str(result) and marker not in caplog.text
+        if isinstance(failure, HostActorError):
+            assert result.error_code == failure.error_code and str(failure) in result.output
+        else:
+            assert result.error_code == "CREDENTIAL_BINDING_INVALID"

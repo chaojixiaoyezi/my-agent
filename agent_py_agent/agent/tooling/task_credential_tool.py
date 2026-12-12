@@ -7,7 +7,9 @@ import logging
 
 from ..capability.runtime_config_reload import capability_config_for_agent
 from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
+from ..conversation.host_actor import HostActorError
 from ..conversation.tool_approval_scope import ToolApprovalScopeUnavailable
+from ..user_space.task_credential_schema import CredentialValidationError
 from ..user_space.task_credential_storage import credential_stage, read_credential_row
 from ..user_space.task_credentials import (
     CredentialCardOptions,
@@ -81,7 +83,7 @@ class RequestCredentialsTool(BaseTool):
     def execute(self, params):
         config = capability_config_for_agent(self.agent)
         if config is None or not config.im_task_credentials_enabled:
-            return _credential_error('TOOL_UNAVAILABLE', '当前未启用私人凭据输入。')
+            return _credential_error('TOOL_UNAVAILABLE', '当前未启用私人凭据输入，请先确认是否启用 im_task_credentials_enabled，勿在聊天中发送密码。')
         operation = params.get('operation', 'request')
         invalid = _invalid_operation_arguments(operation, params)
         if invalid is not None:
@@ -99,7 +101,7 @@ class RequestCredentialsTool(BaseTool):
                     **({'access_scope': params['access_scope']} if 'access_scope' in params else {})))
             row = read_credential_row(credential_path(self.agent.home_paths.owner_home_dir, reference),
                 stage='result_read', effect_outcome='unknown')
-            if not all(key in row for key in ('origin', 'status', 'expires_at')):
+            if not all(key in row for key in ('origin', 'status', 'expires_at')) or (row.get('status') == 'pending' and not row.get('input_id')):
                 raise CredentialInputError('CREDENTIAL_RECORD_INVALID', '已发送卡片的原记录不可读取，请先核对原操作。',
                     stage='result_read', effect_outcome='unknown')
             result = {'credential_ref': reference, 'origin': row['origin'], 'status': row['status'], 'expires_at': row.get('ready_expires_at', row['expires_at']),
@@ -115,7 +117,7 @@ class RequestCredentialsTool(BaseTool):
                 envelope['input_dependency']['request_delivery'] = result['request_delivery']
             return ToolHandlerOutcome('request_credentials', True, json.dumps(result), result_envelope=envelope)
         except ToolApprovalScopeUnavailable:
-            return _credential_error('CREDENTIAL_TASK_NOT_ACTIVE', '当前任务执行范围不可用，未发送凭据卡。',
+            return _credential_error('CREDENTIAL_TASK_NOT_ACTIVE', '当前任务执行范围不可用，未发送凭据卡，请从原会话重新发起。',
                 stage='execution_scope', effect_outcome='not_started')
         except CredentialInputError as exc:
             exc.diagnostic['operation_id'] = str(params.get('__tool_call_id') or '')
@@ -123,11 +125,20 @@ class RequestCredentialsTool(BaseTool):
         except ImportError:
             return _credential_error('CREDENTIAL_ENCRYPTION_UNAVAILABLE', '私人凭据加密依赖不可用，请管理员修复；勿在群里发送密码。')
         except (ValueError, KeyError) as exc:
-            from ..conversation.host_actor import HostActorError
-            code = exc.error_code if isinstance(exc, HostActorError) else 'CREDENTIAL_BINDING_INVALID'
-            return _credential_error(code, '凭据参数或原发起人/任务绑定无法核验，未完成卡片操作。',
+            # 只公开宿主专用异常。普通 ValueError、KeyError 可能含完整地址、路径或秘密字段值。
+            code = 'CREDENTIAL_BINDING_INVALID'
+            if isinstance(exc, HostActorError):
+                code = exc.error_code
+                message = str(exc)
+            elif isinstance(exc, CredentialValidationError):
+                message = str(exc)
+            elif isinstance(exc, KeyError):
+                message = '凭据操作缺少必要记录字段，请在原会话用 operation=list 核对 credential_ref。'
+            else:
+                message = '凭据操作未通过宿主校验，请在原会话核对发起人和 operation，保留原 url 与 access_scope。'
+            return _credential_error(code, message,
                 stage='execution', effect_outcome='not_started',
-                diagnostic={'operation': str(operation), 'exception_type': type(exc).__name__})
+                diagnostic={'operation': operation, 'exception_type': type(exc).__name__})
         except (OSError, RuntimeError) as exc:
             return _credential_error('CREDENTIAL_STORAGE_UNAVAILABLE', '凭据前置检查不可用，未发送卡片。',
                 stage='preflight', effect_outcome='not_started', diagnostic={'exception_type': type(exc).__name__,
@@ -137,10 +148,10 @@ class RequestCredentialsTool(BaseTool):
 # LLM: 仅按声明检查模型参数组合，不读存储、不碰凭据；动作不在枚举内沿用原ValueError处理的绑定错误，缺参与find冲突保持原安全文案。
 # 函数用途: 在副作用前返回参数错误回执，避免把缺参混报成发卡结果未知。
 def _invalid_operation_arguments(operation, params):
-    if operation not in {'request', 'update', 'status', 'revoke', 'configure', 'share', 'list', 'find'}:
-        return _credential_error('CREDENTIAL_BINDING_INVALID', '凭据参数或原发起人/任务绑定无法核验，未完成卡片操作。',
+    if operation not in ('request', 'update', 'status', 'revoke', 'configure', 'share', 'list', 'find'):
+        return _credential_error('CREDENTIAL_BINDING_INVALID', 'operation 须选 request、update、status、revoke、configure、share、list 或 find。',
             stage='execution', effect_outcome='not_started',
-            diagnostic={'operation': str(operation), 'exception_type': 'ValueError'})
+            diagnostic={'exception_type': 'ValueError'})
     if operation == 'find' and 'credential_ref' in params:
         return _credential_error('TOOL_INVALID_ARGUMENTS',
             'find 按真实 URL 发现，不能同时携带 credential_ref；查询原引用保存状态请用 operation=status。')
@@ -151,8 +162,9 @@ def _invalid_operation_arguments(operation, params):
         required += ('credential_ref',)
     if operation == 'find':
         required += ('url',)
-    if any(not isinstance(params.get(name), str) or not params[name].strip() for name in required):
-        return _credential_error('TOOL_INVALID_ARGUMENTS', '凭据参数缺失：' + '、'.join(required) + '；未发送卡片。')
+    missing = [name for name in required if not isinstance(params.get(name), str) or not params[name].strip()]
+    if missing:
+        return _credential_error('TOOL_INVALID_ARGUMENTS', f'{operation} 请补充非空的 {"、".join(missing)}，未发送卡片。')
     return None
 
 
@@ -170,22 +182,22 @@ def _dispatch_existing_credential_operation(agent, operation, params):
         requested_scope = params.get("access_scope", "")
         if requested_scope is None:
             requested_scope = ""
-        if requested_scope not in {"", "owner", "group"}:
-            raise ValueError("凭据发现使用范围无效")
+        if requested_scope not in ("", "owner", "group"):
+            raise CredentialValidationError("find 和 list 的 access_scope 只支持 owner 或 group，查询任务卡请用 status 和 credential_ref。")
 
         home_paths = getattr(agent, "home_paths", None)
         owner_kind = getattr(home_paths, "owner_kind", "group")
         if requested_scope == "group" and owner_kind != "group":
             raise CredentialInputError(
                 "CREDENTIAL_NOT_AUTHORIZED",
-                "当前来源不能发现群共享凭据。",
+                "个人会话不能查询群共享凭据，查个人凭据请设 access_scope=owner。",
                 stage="group_authorization",
                 effect_outcome="not_started",
             )
         if requested_scope == "owner" and owner_kind == "group":
             raise CredentialInputError(
                 "CREDENTIAL_NOT_AUTHORIZED",
-                "群来源不能发现个人站点凭据。",
+                "群会话不能查询个人凭据，查本群凭据请设 access_scope=group。",
                 stage="group_authorization",
                 effect_outcome="not_started",
             )
