@@ -726,6 +726,12 @@ class _SchedulerJobOperations:
                 "updated_at": current,
                 "version": int(job["version"]) + 1,
             }, job, retire=True)
+            # 恢复已经回答了暂停请求。离线期间积压的旧问题不能在重连时再要求用户恢复。
+            attention = updated.get('attention') or {}
+            notices = attention.get('notices') or ()
+            if any(item['event'] == 'model_paused' for item in notices):
+                updated['attention'] = {**attention, 'notices': [n for n in notices if n['event'] != 'model_paused']}
+                update_attention_due(store, updated, current)
             store["jobs"][job_id] = updated
             self._write_store_unlocked(store, admission, source_changed_job_ids=(job_id,))
         return deepcopy(updated)

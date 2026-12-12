@@ -212,3 +212,22 @@ def test_transient_provider_failure_preserves_same_wake(monitor, monkeypatch):
     assert c.repo.get_active_run(run["run_id"])["status"] == "queued"
     assert c.store.wakes.pending_one(run["wake_signal_id"])
     assert not c.notices() and c.repo.get_job(c.job_id)["status"] == "active"
+
+
+def test_resume_retires_unsent_model_pause_before_reconnect(monitor):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+
+    c = monitor
+    service = c.agent.scheduler_service
+    for _ in range(2):
+        run = c.reserve()
+        signal = c.store.wakes.pending_one(run["wake_signal_id"])
+        claim = service.claim_wake(signal, now=time.time()).claim
+        c.repo.mark_run_running(claim.run_id, claim.claim_id, now=time.time())
+        service.finish(claim, status="failed", error_code="MODEL_NOT_CONFIGURED")
+        c.store.wakes.mark_handled(signal.wake_signal_id, now=time.time())
+        paused = c.repo.get_job(c.job_id)
+        assert paused["status"] == "paused"
+        assert c.repo.resume_job(c.job_id, expected_version=paused["version"])["status"] == "active"
+    assert flush_attention(c.agent, c.job_id)
+    assert c.notices() == []
