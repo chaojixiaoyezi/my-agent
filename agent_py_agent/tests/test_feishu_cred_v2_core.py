@@ -616,6 +616,17 @@ def test_card_refusals_name_the_field_without_echoing_values(card_tool, caplog):
     assert marker not in caplog.text and not sent
 
 
+def _submit_card(agent, result, **fields):
+    assert result.ok and result.handler_executed
+    ref = json.loads(result.output)["credential_ref"]
+    path = credential_path(agent.home_paths.owner_home_dir, ref)
+    row = read_json_object_report(path, context="test").payload
+    body = {key: row[key] for key in ("reference", "message_id", "chat_id")}
+    body.update(decision="submit", fields={**fields, "secret": uuid.uuid4().hex})
+    assert resolve_private_interaction(agent, body, channel="feishu", actor_id="ou_synthetic")["ok"]
+    return ref, row
+
+
 def test_task_card_explains_non_reusable_scope(card_tool):
     tool, sent = card_tool
     result = _execute_card(tool.agent, operation="request")
@@ -624,6 +635,15 @@ def test_task_card_explains_non_reusable_scope(card_tool):
     assert card == result.metadata["handler_details"]["credential"] and card["access_scope"] == "task"
     assert all(word in card["scope_notice"] for word in ("本次会话", "监控", "后续任务", "长期", "url"))
     assert card["scope_notice"] in result.output
+
+    # 卡内私填的路径可继续绑定，不能在新卡、模型回执或唤醒中公开。
+    target = "https://example.invalid/private-path"
+    _, original = _submit_card(tool.agent, result, username="synthetic", target_url=target)
+    updated = _execute_card(tool.agent, operation="update", credential_ref=original["credential_ref"])
+    _, replacement = _submit_card(tool.agent, updated, username="synthetic")
+    assert replacement["access_scope"] == "task" and replacement["target_url"] == target
+    assert not replacement.get("public_target_url")
+    assert "private-path" not in str(sent[-1]) and "private-path" not in str(updated)
 
 
 def test_two_admitted_card_calls_have_separate_confirmed_receipts(card_tool):
@@ -657,3 +677,44 @@ def test_two_admitted_card_calls_have_separate_confirmed_receipts(card_tool):
         assert row["delivery_state"] == "confirmed" and row["input_id"] == dependency["input_id"]
         ids.add(row["input_id"])
     assert len(ids) == 2 and ids == set(agent.conversation_store.tasks.load(current.task_id).input_dependency_refs)
+
+
+def test_update_inherits_owner_target_and_rotates_the_pool_only_on_submit(card_tool):
+    from agent_py_agent.agent.user_space.task_credential_groups import select_space_credential
+
+    tool, sent = card_tool
+    agent = tool.agent
+    url = "https://example.invalid/api"
+    alias = "example-service"
+
+    original = _execute_card(agent, operation="request", url=url, access_scope="owner", alias=alias, authentication="basic")
+    old, first = _submit_card(agent, original, username="synthetic")
+    change = dict(credential_ref=old, authentication="header", header_name="X-API-Key")
+    configured = _execute_card(agent, operation="configure", **change)
+    assert not configured.ok and "update" in configured.output
+    updated = _execute_card(agent, operation="update", **change)
+    assert select_space_credential(agent, alias).credential_ref == old
+    new, replacement = _submit_card(agent, updated, target_url=url)
+    assert new != old and replacement["replaces_ref"] == old and replacement["alias"] == alias
+    assert replacement["access_scope"] == "owner" and replacement["schema_version"] == "task_credential.v2"
+    assert replacement["target_url"] == url and replacement["origin"] == first["origin"]
+    assert replacement["ttl_seconds"] == 0 and "scope_notice" not in updated.output
+    assert select_space_credential(agent, alias).credential_ref == new
+    assert len(sent) == 2
+
+
+def test_update_refuses_to_change_the_original_target_or_scope(card_tool, caplog):
+    tool, sent = card_tool
+    url = "https://example.invalid/api"
+    original = _execute_card(tool.agent, operation="request", url=url, access_scope="owner")
+    assert original.ok
+    ref = json.loads(original.output)["credential_ref"]
+    marker = "synthetic-invalid-value"
+    for changes in ({"url": url + "/" + marker}, {"url": ""}, {"access_scope": "task"}):
+        result = _execute_card(tool.agent, operation="update", credential_ref=ref, **changes)
+        assert not result.ok and result.handler_executed
+        assert result.reported_error_code == "CREDENTIAL_BINDING_INVALID" and result.effect_outcome == "not_started"
+        assert all(term in result.output for term in ("url", "access_scope", "request", "保留"))
+        assert next(iter(changes)) in result.output.split("与原卡")[0]
+        assert marker not in str(result)
+    assert marker not in caplog.text and len(sent) == 1

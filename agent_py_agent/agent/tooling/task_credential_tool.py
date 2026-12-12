@@ -100,7 +100,7 @@ class RequestCredentialsTool(BaseTool):
             handled = _dispatch_existing_credential_operation(self.agent, operation, params)
             if handled is not None:
                 return handled
-            reference, _scope = request_credential_card(self.agent, url=params.get('url',''), authentication=params.get('authentication','collected'),
+            reference, _scope = request_credential_card(self.agent, url=params.get('url'), authentication=params.get('authentication','collected'),
                 header_name=params.get('header_name','Authorization'), job_id=params.get('job_id',''),
                 call_id=str(params.get('__tool_call_id') or ''), options=CredentialCardOptions(fields=params.get('fields'),
                     auth_config=params.get('auth_config'), collection_mode=params.get('collection_mode','username_password'), ttl_seconds=params.get('ttl_seconds'),
