@@ -140,6 +140,11 @@ class SchedulerTickProgress:
         repo = service.repository
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         supervisor = getattr(service, "round_supervision", None)
+        # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
+        # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
+        future = getattr(supervisor, "future", None)
+        if self.phase and future is not None and not future.done():
+            return
         operations = (
             *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("asset", lambda page: _asset_phase(repo)),

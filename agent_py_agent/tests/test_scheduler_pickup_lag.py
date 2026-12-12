@@ -6,6 +6,7 @@ import pytest
 from agent_py_agent.agent.scheduler.repository import SchedulerTickBudgetExhausted
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_conveyor_m19_segment_yield import _supervisor_with_ready_owners
+from agent_py_agent.tests.test_scheduler_stall_watchdog import _tick
 from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case, _job_runs
 
 
@@ -38,9 +39,8 @@ def test_exhausted_cancel_slice_cannot_starve_due_and_dispatch(tmp_path, owner, 
         raise SchedulerTickBudgetExhausted("本片已用尽", error_code="SCHEDULER_TICK_BUDGET_EXHAUSTED")
 
     monkeypatch.setattr(repo, "pending_cancellation_run_page", exhausted)
-    service = agent.scheduler_service
-    for _ in range(8):
-        service.prepare_tick_slice(now=job["next_run_at"], deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+    # 每片只结清已提交的监督页，八片内仍必须走完预留和派发。
+    _tick(agent, job["next_run_at"], steps=8)
     assert len(attempts) >= 2
     (run,) = _job_runs(repo, job["job_id"])
     assert run["wake_signal_id"] and run["scheduled_for"] == job["next_run_at"]
@@ -122,7 +122,6 @@ def test_late_interval_keeps_one_current_slot_without_drift(tmp_path, owner, sec
 @pytest.mark.parametrize("owner", OWNERS)
 @pytest.mark.parametrize("cause", ["queued", "grace"])
 def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cause):
-    from agent_py_agent.tests.test_scheduler_stall_watchdog import _tick
     from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import _notices
 
     agent, repo, job = _case(tmp_path, owner)
@@ -178,3 +177,46 @@ def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cau
             assert not repo.reserve_due_runs(now=now + 60 * step + 6)
         advance(now + 190, 6)
         assert len(_notices(agent, job)) == 2
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_supervision_commit_does_not_skip_due_phase(tmp_path, owner, monkeypatch):
+    from threading import Event, get_ident
+
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+
+    agent, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, 60, 60)
+    service = agent.scheduler_service
+    service.enqueue_ready_runs(now=1000)
+    second, _ = repo.create_job(SchedulerJobCreateRequest(
+        name="另一计划", prompt="检查", thread_id=job["thread_id"], now=1100,
+        schedule={"kind": "every", "every_seconds": 60, "anchor_at": 1180, "timezone": "UTC"},
+    ))
+    entered, release = Event(), Event()
+    write, main = repo._write_store_unlocked, get_ident()
+
+    def hold_observation(*args, **kwargs):
+        if get_ident() != main:
+            entered.set()
+            assert release.wait(10)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "_write_store_unlocked", hold_observation)
+
+    def tick():
+        service.prepare_tick_slice(now=1180, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+
+    try:
+        tick()
+        assert entered.wait(5)
+        for _ in range(3):
+            tick()
+        assert "due" not in service._tick_progress._phase_waits
+    finally:
+        release.set()
+        service.round_supervision.future.result(timeout=10)
+    for _ in range(4):
+        tick()
+    (run,) = _job_runs(repo, second["job_id"])
+    assert run["wake_signal_id"] and run["scheduled_for"] == 1180
