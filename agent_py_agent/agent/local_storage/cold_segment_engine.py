@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import stat
+import threading
+import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -35,6 +38,69 @@ def write_frame_chunks(stream: BinaryIO, chunks: Iterable[bytes]) -> None:
 
 def file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
+
+
+_idle_scans = threading.local()
+
+
+class IdleStorageScan:
+    """只复用本线程单片核完的来源。过大、跨片、争用或出错均继续走原扫描。"""
+
+    def __init__(self, index: Path, *policy):
+        self.key = (index.absolute(), policy)
+        self.stamps = {}
+        self.valid = True
+        self.cache = vars(_idle_scans).setdefault("entries", {})
+
+    def unchanged(self, now: float) -> bool:
+        previous = self.cache.pop(self.key, None)
+        if previous is not None:
+            audit, due, stamps = previous
+            try:
+                if (time.monotonic() < audit and now < due
+                        and all(self._stamp(path) == stamp for path, stamp in stamps.items())):
+                    self.cache[self.key] = previous
+                    return True
+            except OSError:
+                pass
+        index = self.key[0]
+        self.watch(index)
+        for suffix in ("-wal", "-journal"):
+            self.watch(index.with_name(index.name + suffix))
+        return False
+
+    @staticmethod
+    def _stamp(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise OSError("存储源类型不可复用")
+        return file_stamp(info)
+
+    def watch(self, path: Path, *, parent_tracked=False):
+        if not self.valid or path in self.stamps:
+            return
+        try:
+            stamp = self._stamp(path)
+        except OSError:
+            self.valid = False
+            return
+        # 不存在的分片由父目录代次覆盖，避免每拍为每个 owner 重查 256 个空目录。
+        if stamp is None and parent_tracked:
+            return
+        if len(self.stamps) >= 64:
+            self.valid = False
+            return
+        self.stamps[path] = stamp
+
+    def remember(self, due: float = float("inf")):
+        if not self.valid:
+            return
+        if len(self.cache) >= 1024:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[self.key] = time.monotonic() + 3600, due, self.stamps
 
 
 def unlink_verified_leaf(

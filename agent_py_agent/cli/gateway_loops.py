@@ -3176,7 +3176,6 @@ class _GatewayStorageMigrationController:
         self._owner_slot = 0
         self._owner_yielded = False
         self._pass_progress = False
-        self._pass_scan_progress = False
         self._pack_pause = 0.0
         self._quiet_slot = False
         self._host_next_at = 0.0
@@ -3437,7 +3436,6 @@ class _GatewayStorageMigrationController:
             self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
         self._quiet_slot = receipt.get("complete") is True and not (packed_or_unlinked or errors or failure)
         self._pass_progress |= packed_or_unlinked
-        self._pass_scan_progress |= partial_scan
         return receipt.get("complete") is False and (packed_or_unlinked or partial_scan)
 
     def _cpu_pause(self, wall: float, cpu: float) -> float:
@@ -3449,11 +3447,9 @@ class _GatewayStorageMigrationController:
         self._owner_pass_end = False
         self._host_started_in_pass = False
         self._quiet_slot = False
-        progressed = self._pass_progress or self._pass_scan_progress
-        if self._pass_scan_progress and not self._pass_progress:
-            # 仅检查项有继续点，按一个片间隔接续，避免反复遇到保护记录时空转。
-            self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
-        self._pass_progress = self._pass_scan_progress = False
+        # 续点已落盘，跨 owner 一轮只有实际归档、合包或回收才需要快续。
+        progressed = self._pass_progress
+        self._pass_progress = False
         return progressed
 
 

@@ -1477,8 +1477,140 @@ def test_gateway_legacy_pack_paces_scan_continuation_and_exposes_single_fault(tm
     assert controller._pack_slice("tool_result_blobs", base) is False
     assert controller._end_pass() is False
     assert controller._pack_slice("tool_result_blobs", base) is True
-    assert controller._end_pass() is True and controller._pack_pause >= 0.075
+    assert controller._end_pass() is False and controller._pack_pause >= 0.075
     assert controller._pack_slice("tool_result_blobs", base) is False
     assert controller._end_pass() is False
     assert "TOOL_RESULT_PACK_INDEX_UNAVAILABLE" in caplog.text
     assert "/private/fixture" not in caplog.text
+
+
+@pytest.mark.parametrize("lane", ["tool", "compact", "terminal"])
+@pytest.mark.parametrize("relative", ["local/main", "providers/feishu/users/idle"])
+def test_idle_legacy_no_sqlite_writes_and_source_changes_resume(tmp_path, monkeypatch, relative, lane):
+    import sqlite3
+
+    from agent_py_agent.agent.conversation import store_io
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
+        compact_legacy_gateway_terminal_slice,
+    )
+    from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
+
+    home = tmp_path / "owners" / relative
+    raw = b'{"output":"idle"}'
+    digest = hashlib.sha256(raw).hexdigest()
+    if lane == "tool":
+        source = home.joinpath(*blobs.legacy_parts(digest))
+        pack, root = blobs.compact_legacy_tool_result_blobs_slice, home
+    elif lane == "compact":
+        root = home / "compact"
+        source = root / "evidence" / "thread" / (digest + ".json")
+        pack = store_io.compact_legacy_compact_evidence_slice
+    else:
+        root = gateway_paths_from_root(home / "workspace/runtime/services/gateway")
+        source = root.terminal / ".ignored"
+        pack = compact_legacy_gateway_terminal_slice
+    source.parent.mkdir(parents=True)
+    if lane != "terminal":
+        source.write_bytes(raw)
+
+    def step(now):
+        receipt = pack(root, max_ms=2000, now=now, unlink_grace_seconds=100)
+        assert receipt["complete"] and not receipt.get("errors") and not receipt.get("error"), receipt
+        return receipt
+
+    assert step(1000)["packed"] == int(lane != "terminal")
+    statements = []
+    connect = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    assert step(1001)["unlinked"] == 0
+    assert not [sql for sql in statements if sql.startswith(("INSERT", "UPDATE", "DELETE", "BEGIN IMMEDIATE"))]
+    if lane != "terminal":
+        statements.clear()
+        assert step(1002)["unlinked"] == 0 and not statements
+        assert step(1100)["unlinked"] == 1 and not source.exists()
+        step(1101)
+        source.write_bytes(raw)
+        assert step(1102)["visited" if lane == "compact" else "scanned"] > 0
+        assert step(1202)["unlinked"] == 1
+
+
+def test_idle_upgrade_paces_owners_and_rechecks_changed_index(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.runtime_db import operation_index_maintenance as indexes
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+
+    owners = tmp_path / "owners"
+    local, scoped = owners / "local/main", owners / "providers/feishu/users/idle"
+    for owner in (local, scoped):
+        owner.mkdir(parents=True)
+        (owner / "runtime.db").touch()
+    worker = AutomaticStorageUpgrade(SimpleNamespace(config=SimpleNamespace(runtime_db_operation_index_budget_ms=20)),
+                                     owners, local, 60)
+    calls, waits = [], []
+
+    def inspect(owner, config, *, is_idle):
+        calls.append(owner)
+        return {"status": "already_present"}
+
+    def wait(delay):
+        waits.append(delay)
+        return delay >= 60 or len(waits) > 10
+
+    monkeypatch.setattr(indexes, "advance_owner_operation_created_index", inspect)
+    monkeypatch.setattr(worker, "_next_owner", iter([local, scoped, None]).__next__)
+    worker.run(SimpleNamespace(wait=wait, is_set=lambda: bool(waits and waits[-1] >= 60)))
+    assert calls == [local, scoped] and 0 < waits[0] < 60
+    for owner in (local, scoped):
+        worker._store_progress.clear()
+        assert worker._advance_owner(owner, lambda: True)
+        assert calls == [local, scoped]
+    (scoped / "runtime.db-wal").touch()
+    worker._store_progress.clear()
+    assert worker._advance_owner(scoped, lambda: True)
+    assert calls == [local, scoped, scoped]
+
+
+def test_idle_shadow_rechecks_on_wal_and_audit_but_keeps_backup_expiration(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.local_storage import shadow_rebuild
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+
+    owner = tmp_path / "owners/providers/feishu/users/idle"
+    database = owner / "data/local_store/local.db"
+    database.parent.mkdir(parents=True)
+    database.touch()
+    config = AgentConfig(runtime_db_operation_index_budget_ms=0, local_store_shadow_rebuild_budget_seconds=1)
+    worker = AutomaticStorageUpgrade(SimpleNamespace(config=config), tmp_path / "owners", None, 60)
+    calls, expiration = [], []
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    def shadow(db, **kwargs):
+        calls.append(db)
+        return {"status": "not_started", "performed": False, "reason": "shadow_background_below_size"}
+
+    monkeypatch.setattr(shadow_rebuild, "automatic_shadow_rebuild_step", shadow)
+    monkeypatch.setattr(worker, "_advance_backup_expiration", lambda *args: expiration.append(args[1]))
+    for i in range(4):
+        if i == 2:
+            database.with_name("local.db-wal").touch()
+        if i == 3:
+            clock[0] += 3601
+        worker._store_progress.clear()
+        for _ in range(4):
+            if worker._advance_owner(owner, lambda: True):
+                break
+        else:
+            pytest.fail("本地库发现未到轮尾")
+    assert expiration == [database] * 4
+    assert calls == [database] * 3
