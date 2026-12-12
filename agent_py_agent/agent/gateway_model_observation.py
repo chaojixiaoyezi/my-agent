@@ -519,6 +519,7 @@ class ForegroundSupply:
         self.prefix = ""
         self.sampled = False
         self.history_ready = False
+        self._provisional = None
 
     def eligible(self, agent, params):
         return (not self.sampled and agent is self.context.agent and params.request_id == self.context.request_id
@@ -532,6 +533,8 @@ class ForegroundSupply:
         stop = ("在飞书私聊的进度卡片中选中对应分支，点「停止当前分支」，再点「确认停止」。"
                 if self.channel == "feishu" else "等本轮结束后，在这个会话的主界面按 Esc 停止活动的后台任务。")
         other = f"备用模型（{self.alternate}）也连不上。" if self.alternate else ""
+        if not other and self._provisional:
+            other = "还没找到能处理这段会话全部内容的备用模型。"
         raise ForegroundSupplyUnavailable(
             f"从 {clock_text(self.since)} 起，模型服务（{self.original}）一直连不上。{other}"
             f"这条消息还没处理。等待模型恢复的后台任务会自动重试。要停止任务，{stop}"
@@ -561,16 +564,25 @@ class ForegroundSupply:
         from .agent_core.native_tool_protocol import select_tool_protocol
         from .agent_core.tool_request_projection import candidate_input_modality_decision
 
-        self.original = _supply_public_name(agent.config, "本会话原模型")
         selection = self.selection
+        if not self._provisional:
+            self.original = _supply_public_name(agent.config, "本会话原模型")
+        self.alternate = self.prefix = ""
+        probing = ""
         try:
             generation = model_catalog_generation(agent.home_paths)
+            # 冷探针先于历史装配。仅允许本轮刚绑定的临时候选在原目录代次内让位。
+            expected = selection
+            if self._provisional:
+                expected, original_generation = self._provisional
+                if generation != original_generation or current_model_selection(agent) is not expected:
+                    self.unavailable()
             view = execute_model_profile_operation(agent, "list", {}, thread_id=selection.thread_id,
                                                    read_only=True, blocking=False)
             routes = {row["id"]: row for row in alternate_supply_routes(view, selection.profile_id)}
             allowed = _request_modality_filter(self.context, routes).applicable_profile_ids
             for key in routes:
-                if key not in allowed:
+                if key not in allowed or key == expected.profile_id:
                     continue
                 config = selected_model_config(agent, profile_id=key)
                 deps = prepare_model_dependencies(agent, config)
@@ -578,7 +590,7 @@ class ForegroundSupply:
                     continue
                 thread = agent.conversation_store.threads.require(selection.thread_id)
                 _require_owner(agent, thread)
-                if (current_model_selection(agent) != selection or thread.model_selection_revision != selection.revision
+                if (current_model_selection(agent) != expected or thread.model_selection_revision != selection.revision
                         or thread.model_profile_id != selection.profile_id
                         or generation != model_catalog_generation(agent.home_paths)):
                     break
@@ -590,9 +602,10 @@ class ForegroundSupply:
                         history = prepare_model_selection_history(agent, params, thread)
                         if candidate_input_modality_decision(history, config.model_input_modalities).status != "applicable":
                             continue
-                        self.alternate = _supply_public_name(config, "备用模型")
+                        probing = _supply_public_name(config, "备用模型")
                         protocol = select_tool_protocol(agent, run_id=params.run_id, request_id=params.request_id,
                                                         runtime_snapshot=params.tool_runtime_snapshot)
+                        probing = ""
                 if (generation != model_catalog_generation(agent.home_paths)
                         or agent.conversation_store.threads.require(thread.thread_id).model_selection_revision != selection.revision):
                     break
@@ -600,12 +613,16 @@ class ForegroundSupply:
                 if params is not None:
                     self._commit_history(params, replace(history, tool_protocol_snapshot=protocol))
                     self.history_ready = True
+                    self._provisional = None
+                else:
+                    self._provisional = candidate, generation
                 self.alternate = _supply_public_name(config, "备用模型")
                 self.prefix = f"这个会话原来用的模型（{self.original}）现在连不上，这次先用 {self.alternate} 回答你。"
                 return
         except (ProviderTransientError, ProviderTimeoutError) as exc:
             if not is_supply_outage(exc):
                 raise
+            self.alternate = probing
         except InterruptedError:
             raise
         except (OSError, ModelProfileError):
@@ -620,9 +637,10 @@ class ForegroundSupply:
             thread = agent.conversation_store.threads.require(self.selection.thread_id)
             history = prepare_model_selection_history(agent, params, thread)
             if candidate_input_modality_decision(history, agent.config.model_input_modalities).status != "applicable":
-                self.unavailable()
+                return self._activate(agent, params)
             self._commit_history(params, history)
             self.history_ready = True
+            self._provisional = None
 
     @staticmethod
     def _commit_history(params, history):

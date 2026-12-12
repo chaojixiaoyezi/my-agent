@@ -127,3 +127,26 @@ def test_route_aliases_keep_preferred_authorized_row(tui):
     assert alternate_supply_routes(view, shared) == [rows[2]]
     assert alternate_supply_routes(view, alias) == [rows[2]]
     assert not alternate_supply_routes({**view, "profiles": rows[:2]}, shared)
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+def test_historical_media_rechecks_cold_alternate(turn, compatible):
+    from agent_py_agent.agent.backends.tool_ir import UserTurn
+
+    turn.params.tool_ir_history.append(UserTurn("", media=({"sha256": "a" * 64, "media_type": "image/png"},)))
+    if compatible:
+        turn.add("vision", "明月", ("text", "image"))
+    turn.failures["春风"] = ProviderTransientError("synthetic")
+    _, turn.params.tool_protocol_snapshot = loop_support._tool_snapshots_for_run(turn.agent, turn.params)
+    assert turn.probes == ["春风", "清晨"]
+    if compatible:
+        turn.supply.first_sample(turn.agent, turn.params)
+        assert turn.probes == ["春风", "清晨", "明月"]
+        assert turn.agent.config.model_name == turn.params.tool_protocol_snapshot == "明月"
+        assert "春风" in turn.supply.prefix and "明月" in turn.supply.prefix
+        assert turn.params.tool_ir_history[0].media
+    else:
+        with pytest.raises(gateway.ForegroundSupplyUnavailable) as caught:
+            turn.supply.first_sample(turn.agent, turn.params)
+        assert "春风" in str(caught.value) and "也连不上" not in str(caught.value)
+        assert not turn.supply.prefix
