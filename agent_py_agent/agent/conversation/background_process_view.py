@@ -222,18 +222,13 @@ def _snapshot_size(key: str, snapshot: _SessionSnapshot) -> int:
     return total
 
 
-# LLM: 原nofollow入口只读打开真实根，权限/链接/类型错误不伪装成缺失；FD用完立即关闭。
-# 函数用途: 读取目录ino/mtime/size指纹，同时确认它仍可安全打开。
-def _directory_stat_key(root: Path) -> tuple[int, int, int]:
-    if not _supports_dir_fd():
-        metadata = _portable_directory(root, (), create=False).lstat()
-        return metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
-    descriptor = open_directory_beneath(root, ())
-    try:
-        metadata = os.fstat(descriptor)
-        return metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
-    finally:
-        os.close(descriptor)
+# LLM: 目录在本次扫描内只打开一次；路径前后检查不能只看已固定的描述符。
+# 函数用途: 读取当前路径的目录指纹；非 dir_fd 平台保留原逐段检查。
+def _directory_stat_key(root: Path) -> tuple[int, ...]:
+    metadata = root.lstat() if _supports_dir_fd() else _portable_directory(root, (), create=False).lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise NoFollowPathError("process record root is not a directory")
+    return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
 
 
 # LLM: 目录错误与同名坏文件不得去重；仅有效记录按原优先级保留首项，错误保留真实errno，不将未知错误解释为瞬态。
@@ -311,6 +306,15 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
         if not allow_initial_missing:
             raise
         return ()
+    descriptor = open_directory_beneath(root, ()) if _supports_dir_fd() else None
+    try:
+        return _read_directory_snapshot(root, home, before, descriptor)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _read_directory_snapshot(root: Path, home: Path, before: tuple[int, ...], dir_fd: int | None):
     now = time.monotonic()
     key = (str(home.resolve()), str(root.resolve()))
     entry = _lookup_directory_cache(key)
@@ -326,13 +330,13 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
     # 先复核本轮命中的快照，避免加载缺失项时淘汰尚未读取的有效快照。
     if not expired:
         for session_id in session_ids:
-            snapshot = _cached_file_snapshot(root, session_id, home)
+            snapshot = _cached_file_snapshot(root, session_id, home, dir_fd=dir_fd)
             if snapshot is not None:
                 cached[session_id] = snapshot
-    snapshots = tuple(cached.get(session_id) or _file_snapshot(root, session_id, home, force_read=True)
+    snapshots = tuple(cached.get(session_id) or _file_snapshot(root, session_id, home, force_read=True, dir_fd=dir_fd)
                       for session_id in session_ids)
     after = _directory_stat_key(root)
-    if after != before:
+    if after != before or (dir_fd is not None and not os.path.samestat(os.fstat(dir_fd), root.lstat())):
         oversized = _directory_record_names(root) is None
         code = "DIRECTORY_RECORD_LIMIT_EXCEEDED" if oversized else "DIRECTORY_CHANGED_DURING_READ"
         return _directory_projection_error(root, key, code)
@@ -344,8 +348,9 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
 
 # LLM: 类型及多链接门与原reader一致；mtime/size之外加ctime防同inode原位改写，键同时绑定home防跨owner复用。
 # 函数用途: 取普通单链接元数据文件的安全代次指纹。
-def _file_stat_key(path: Path) -> tuple[int, ...]:
-    metadata = path.lstat()
+def _file_stat_key(path: Path | tuple[int, str]) -> tuple[int, ...]:
+    metadata = (os.stat(path[1], dir_fd=path[0], follow_symlinks=False)
+                if isinstance(path, tuple) else path.lstat())
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
         raise NoFollowPathError("process record is not a regular single-link file")
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size, metadata.st_ctime_ns
@@ -356,7 +361,7 @@ def _file_cache_key(root: Path, session_id: str, home: Path) -> str:
     return "\0".join((str(home), str(root), session_id))
 
 
-def _verified_file_snapshot(path: Path, candidate: _SessionSnapshot | None,
+def _verified_file_snapshot(path: Path | tuple[int, str], candidate: _SessionSnapshot | None,
                             before: tuple[int, ...], now: float) -> _SessionSnapshot | None:
     if (candidate is not None and candidate.stat_key == before
             and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS
@@ -365,11 +370,12 @@ def _verified_file_snapshot(path: Path, candidate: _SessionSnapshot | None,
     return None
 
 
-def _cached_file_snapshot(root: Path, session_id: str, home: Path) -> _SessionSnapshot | None:
+def _cached_file_snapshot(root: Path, session_id: str, home: Path, *, dir_fd: int | None) -> _SessionSnapshot | None:
     candidate = _FILE_CACHE.get(_file_cache_key(root, session_id, home))
     if candidate is None:
         return None
-    path, now = root / f"{session_id}.json", time.monotonic()
+    name, now = f"{session_id}.json", time.monotonic()
+    path = (dir_fd, name) if dir_fd is not None else root / name
     try:
         before = _file_stat_key(path)
         if cache_entry_trustworthy(before[2]):
@@ -383,8 +389,9 @@ def _cached_file_snapshot(root: Path, session_id: str, home: Path) -> _SessionSn
 # LLM: 仅复用同代可信文件；owner专用异常保留结构化code及原归属，普通错误不误标权限，不缓存动态探活。
 # 函数用途: 读取真实记录并保留owner拒绝分类，让缓存和实时列表具有相同错误语义。
 def _file_snapshot(root: Path, session_id: str, home: Path, *,
-                   force_read: bool = False) -> _SessionSnapshot:
-    path, now = root / f"{session_id}.json", time.monotonic()
+                   force_read: bool = False, dir_fd: int | None = None) -> _SessionSnapshot:
+    name, now = f"{session_id}.json", time.monotonic()
+    path = (dir_fd, name) if dir_fd is not None else root / name
     key = _file_cache_key(root, session_id, home)
     payload, before, trusted = None, None, False
     try:

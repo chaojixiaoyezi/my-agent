@@ -1063,7 +1063,7 @@ def _prepare_stop_selection_scope(agent: object, identities: tuple[str, ...] = (
         store_root = process_session_store_root(owner_home, owner_home)
         if store_root.exists():
             try:
-                records, errors = ProcessSessionStore(store_root).list_records()
+                records, errors = ProcessSessionStore(store_root).list_records(active_only=True)
             except Exception:  # noqa: BLE001 进程表异常时退回完整谱系选择，宁保不漏
                 return nullcontext()
             if errors:

@@ -255,6 +255,21 @@ def read_completion_task(root, stamp, task_id, limit):
                             'WHERE c.task_id=? LIMIT ?', (task_id, limit + 1)).fetchall()
 
 
+def read_pending_completions(root: Path, stamp: str, task_id: str, limit: int):
+    """只认写者标记覆盖的代次；保留缺失的正文索引行，让读者回退整次查询。"""
+    with _read_process_list_db(root) as conn:
+        conn.execute("BEGIN")
+        if not conn.execute(
+            "SELECT 1 FROM publication JOIN completion_coverage USING(generation) WHERE stamp=?", (stamp,)
+        ).fetchone():
+            raise ProcessListProjectionUnavailable("completion_coverage_unavailable")
+        query = ("SELECT c.session_id, s.digest, c.task_id FROM completion_tasks c "
+                 "LEFT JOIN sessions s USING(session_id) ")
+        if task_id:
+            query += "WHERE c.task_id=? "
+        return conn.execute(query + "LIMIT ?", (task_id, limit + 1) if task_id else (limit + 1,)).fetchall()
+
+
 def read_process_list_page(
     root: Path, scope_key: str, stamp: str, cursor: str, limit: int, *, include_generation: bool = False,
 ) -> tuple[list[tuple[str, str]], str] | tuple[list[tuple[str, str]], str, str]:

@@ -314,7 +314,7 @@ def list_running_background_processes(
     store_root: str | Path,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     store = ProcessSessionStore(Path(store_root))
-    records, errors = store.list_records()
+    records, errors = store.list_records(active_only=True)
     running = [
         background_process_facts(record)
         for record in records
