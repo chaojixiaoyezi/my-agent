@@ -11,8 +11,8 @@ from pathlib import Path
 
 from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
 from ..common.json_io import check_io_deadline
+from ..common.nofollow_fs import directory_real_path as _directory_real_path
 from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
-from .verified_read_cache import _directory_real_path
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd

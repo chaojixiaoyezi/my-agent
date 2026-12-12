@@ -261,3 +261,37 @@ def test_p2_1_fifo_lock_leaf_refused_without_opening(tmp_path: Path, monkeypatch
         assert select.select([reader_fd], [], [], 0) == ([], [], []), "FIFO reader was woken/EOF by existing lock handle"
     finally:
         os.close(reader_fd)
+
+
+def test_p3_1_single_realpath_and_lock_helpers(monkeypatch) -> None:
+    from agent_py_agent.agent import path_access_policy
+    from agent_py_agent.agent.capability import agents_source_files, agents_source_read_lock
+    from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.io import readonly_sqlite, verified_read_cache
+    from agent_py_agent.agent.runtime_db import recovery_guard
+
+    canonical = path_access_policy.directory_real_path
+    assert nofollow_fs.directory_real_path is canonical
+    assert path_access_policy._directory_real_path is canonical
+    assert verified_read_cache._directory_real_path is canonical
+    assert readonly_sqlite._directory_real_path is canonical
+    assert agents_source_files._directory_real_path is canonical
+    assert agents_source_read_lock._directory_real_path is canonical
+    assert not hasattr(recovery_guard, "_open_generation_lock_fast")
+
+    # Simulate Linux /proc/self/fd fallback: no per-call os.path.isdir and " (deleted)" is rejected.
+    isdir_calls = [0]
+    orig_isdir = os.path.isdir
+
+    def counting_isdir(target):
+        isdir_calls[0] += 1
+        return orig_isdir(target)
+
+    monkeypatch.setattr(path_access_policy, "_F_GETPATH", None)
+    monkeypatch.setattr(path_access_policy, "_HAS_PROC_SELF_FD", True)
+    monkeypatch.setattr(os.path, "isdir", counting_isdir)
+    monkeypatch.setattr(os, "readlink", lambda _p: "/tmp/gone (deleted)")
+    assert canonical(99) is None
+    monkeypatch.setattr(os, "readlink", lambda _p: "/private/tmp/live_dir")
+    assert canonical(99) == b"/private/tmp/live_dir"
+    assert isdir_calls[0] == 0

@@ -645,16 +645,18 @@ def path_scope_regime(owner_scope_root: object, path_access_mode: object) -> str
     return PATH_SCOPE_FULL if normalize_path_access_mode(path_access_mode) == PATH_ACCESS_MODE_FULL else PATH_SCOPE_NORMAL
 
 
+# macOS F_GETPATH 返回缓冲区字节数（MAXPATHLEN）
+_GETPATH_BUFFER_BYTES = 1024
 _F_GETPATH = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
-_GETPATH_ZERO_BUFFER = bytes(1024)
+_GETPATH_BUFFER = bytes(_GETPATH_BUFFER_BYTES)
 _HAS_PROC_SELF_FD = os.name != "nt" and _F_GETPATH is None and os.path.isdir("/proc/self/fd")
 _RESOLVED_ROOT_DIRS: dict[str, tuple[Path, tuple[int, int], bytes]] = {}
 
 
-def _kernel_dir_realpath(descriptor: int) -> bytes | None:
+def directory_real_path(descriptor: int) -> bytes | None:
     try:
         if _F_GETPATH is not None:
-            return bytes(fcntl.fcntl(descriptor, _F_GETPATH, _GETPATH_ZERO_BUFFER)).split(b"\0", 1)[0] or None
+            return bytes(fcntl.fcntl(descriptor, _F_GETPATH, _GETPATH_BUFFER)).split(b"\0", 1)[0] or None
         if _HAS_PROC_SELF_FD:
             real = os.readlink(f"/proc/self/fd/{descriptor}")
             if real and not real.endswith(" (deleted)"):
@@ -662,6 +664,9 @@ def _kernel_dir_realpath(descriptor: int) -> bytes | None:
     except OSError:
         return None
     return None
+
+
+_directory_real_path = directory_real_path
 
 
 def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
@@ -672,7 +677,7 @@ def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
         return None
     try:
         info = os.fstat(descriptor)
-        real = _kernel_dir_realpath(descriptor)
+        real = _directory_real_path(descriptor)
     except OSError:
         return None
     finally:

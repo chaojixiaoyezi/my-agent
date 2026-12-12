@@ -6,8 +6,13 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
-from ..io.verified_read_cache import _directory_real_path
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    open_directory_beneath,
+)
+from ..common.nofollow_fs import (
+    directory_real_path as _directory_real_path,
+)
 from ._agents_contract_fields import AgentsContractError
 
 _HELD = threading.local()

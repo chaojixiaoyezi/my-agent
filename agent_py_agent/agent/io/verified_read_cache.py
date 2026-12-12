@@ -14,11 +14,7 @@ from collections.abc import Callable, Hashable, Iterable
 from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None
+from ..common.nofollow_fs import directory_real_path as _directory_real_path
 
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
@@ -28,8 +24,6 @@ VERIFIED_READ_CACHE_ENTRIES_COUNT = 512
 VERIFIED_READ_REUSE_MAX_SECONDS = 60.0
 # 路径解析结果缓存的条目上限（进程内 LRU）
 RESOLVED_DIRECTORY_CACHE_ENTRIES_COUNT = 256
-# macOS F_GETPATH 返回缓冲区字节数（MAXPATHLEN）
-_GETPATH_BUFFER_BYTES = 1024
 
 # 侧车只核身份与类型（-shm 会被读者经 mmap 改写、代次锁只承载 flock，时间戳不代表数据代次）。
 _IDENTITY_ONLY_SUFFIXES = frozenset({"-shm", ".generation.lock"})
@@ -39,23 +33,6 @@ _STAMP_SUFFIXES = ("", "-wal", "-journal", ".recovery-intent.json", "-shm", ".ge
 _LOCK = threading.Lock()
 _ENTRIES: OrderedDict[tuple, tuple] = OrderedDict()
 _RESOLVED: OrderedDict[str, tuple[Path, tuple[int, int], bytes]] = OrderedDict()
-
-
-# LLM: 只认内核给出的打开目录当前真实路径；平台不提供时返回 None，调用方据此整段关闭复用（等价于原行为）。
-# 函数用途: 返回已打开目录 FD 当前所在的真实路径（macOS F_GETPATH、Linux /proc/self/fd），不可得为 None。
-def _directory_real_path(descriptor: int) -> bytes | None:
-    if fcntl is None:
-        return None
-    getpath = getattr(fcntl, "F_GETPATH", None)
-    try:
-        if getpath is not None:
-            raw = fcntl.fcntl(descriptor, getpath, bytes(_GETPATH_BUFFER_BYTES))
-            return bytes(raw).split(b"\0", 1)[0] or None
-        if os.path.isdir("/proc/self/fd"):
-            return os.fsencode(os.readlink(f"/proc/self/fd/{descriptor}")) or None
-    except OSError:
-        return None
-    return None
 
 
 # LLM: 版本只取 lstat 事实；时间戳按 cache_freshness 的“够老才可信”判定另行检查。仅身份侧车不带 size/时间。

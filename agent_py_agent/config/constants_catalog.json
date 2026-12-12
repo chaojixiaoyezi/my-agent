@@ -9028,14 +9028,6 @@
       "description": "已核读结果不重做完整链式核验时最多复用的秒数（祖先目录权限漂移最迟在这个间隔内被原核验发现）"
     },
     {
-      "name": "_GETPATH_BUFFER_BYTES",
-      "file": "agent_py_agent/agent/io/verified_read_cache.py",
-      "value": 1024,
-      "unit": "字节",
-      "category": "其它",
-      "description": "macOS F_GETPATH 返回缓冲区字节数（MAXPATHLEN）"
-    },
-    {
       "name": "_BATCH_DELAY_SECONDS",
       "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
       "value": 0.015,
@@ -11082,6 +11074,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "模块用途: 为现有路径门扩展同owner来源保护，原凭据和整机服务队列规则保持原样。"
+    },
+    {
+      "name": "_GETPATH_BUFFER_BYTES",
+      "file": "agent_py_agent/agent/path_access_policy.py",
+      "value": 1024,
+      "unit": "字节",
+      "category": "其它",
+      "description": "macOS F_GETPATH 返回缓冲区字节数（MAXPATHLEN）"
     },
     {
       "name": "ERROR_BACKOFF_SECONDS",
