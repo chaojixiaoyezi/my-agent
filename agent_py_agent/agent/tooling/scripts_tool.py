@@ -1064,6 +1064,10 @@ def _format_credential_prestart_error(
             f"凭据缺失：{label} 没有可用的卡片凭据（本空间无该系统凭据），脚本未启动。"
             f"请让用户通过安全凭据卡提供 {label} 的账号（可调用 {card_hint}）。"
         )
+    elif reason == "replaced":
+        code = "CREDENTIAL_INPUT_UNAVAILABLE"
+        msg = f"脚本未启动。{classified['message']}"
+        classified["next_action"] = classified["message"]
     elif reason in ("unusable", "disabled", "unconfigured") or classified["error_code"] == "CREDENTIAL_INPUT_UNAVAILABLE":
         code = "CREDENTIAL_INPUT_UNAVAILABLE"
         prefix = f"{target_label} 的" if target_label else ""

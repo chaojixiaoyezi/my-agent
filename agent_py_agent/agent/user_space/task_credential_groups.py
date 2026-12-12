@@ -988,6 +988,18 @@ def authorize_space_caller(agent, pool_scope, scope=None):
     return scope
 
 
+def _replacement_alias(members, replaced, reference, now):
+    # 只用替换链给出修正提示，绝不把后继当作旧别名的授权。环路或失效的后继不作推荐。
+    seen = set()
+    while reference in replaced:
+        if reference in seen:
+            return ''
+        seen.add(reference)
+        reference = replaced[reference]
+    successor = next((row for row in members if row['credential_ref'] == reference), None)
+    return str(successor.get('alias') or '') if successor and credential_row_usable(successor, now=now) else ''
+
+
 # LLM: 只读当前owner目录；authorize=False 仅用于随后必经原授权门（web_fetch认证器）的预选，避免重复成员REST。
 # 函数用途: 按R4顺序为目标(origin或别名)选择本空间当前可用凭据，并触发去重的到期提醒。
 def select_space_credential(agent, target, *, consumer='any', explicit_ref='', authorize=True, scope=None,
@@ -1002,18 +1014,27 @@ def select_space_credential(agent, target, *, consumer='any', explicit_ref='', a
 
     with credential_stage('space_pool_read'):
         rows, _unreadable = read_space_credential_rows(home)
-        matching = pool_member_rows(home, owner, pool_scope, rows, match=(kind, value))
-    if require_origin:
-        matching = [row for row in matching if row.get('origin') == require_origin]
-    submitted = [row for row in matching if credential_was_submitted(row)]
+        # 别名只能缩小待验签的站点范围。改名后旧行仍存为 ready，必须让同源新卡参与退役判定。
+        if kind == 'alias' and not require_origin:
+            origins = {row['origin'] for row in rows if row.get('alias') == value and isinstance(row.get('origin'), str)}
+            rows = (row for row in rows if isinstance(row.get('origin'), str) and row['origin'] in origins)
+            members = pool_member_rows(home, owner, pool_scope, rows)
+        else:
+            members = pool_member_rows(home, owner, pool_scope, rows, match=('origin', require_origin or value))
+    submitted = [row for row in members if _matches(row, kind, value) and credential_was_submitted(row)]
     if not submitted:
         return SpaceCredentialSelection('missing', kind, value, pool_scope, origin=value if kind == 'origin' else '',
                                         alias=value if kind == 'alias' else '')
     if authorize:
         authorize_space_caller(agent, pool_scope, scope)
-    replaced = superseded_credentials(matching)
+    replaced = superseded_credentials(members)
     now = time.time() if now is None else now
     current = [row for row in submitted if row['credential_ref'] not in replaced]
+    if kind == 'alias' and not current:
+        sample = next((row for row in submitted if row['credential_ref'] == explicit_ref), None)
+        sample = sample or min(submitted, key=selection_key)
+        alias = _replacement_alias(members, replaced, sample['credential_ref'], now)
+        return SpaceCredentialSelection('replaced', kind, value, pool_scope, origin=sample['origin'], alias=alias)
     usable = [row for row in current if credential_row_usable(row, now=now, consumer=consumer)]
     if notify_expiry:
         _notify_expiring(agent, current, now)
@@ -1061,7 +1082,13 @@ def space_credential_error(selection: SpaceCredentialSelection, *, stage='creden
     url_hint = selection.origin or ('https://<目标系统地址>' if selection.target_kind == 'alias' else selection.target)
     alias_hint = f', alias="{selection.alias or selection.target}"' if selection.target_kind == 'alias' else ''
     card = f'request_credentials(operation="request", url="{url_hint}"{alias_hint})'
-    if selection.status == 'unconfigured':
+    if selection.status == 'replaced':
+        card = 'request_credentials(operation="list")'
+        if selection.alias:
+            message = f'凭据 {label} 已改名为 {selection.alias}，未使用旧卡。请改传 {selection.alias}，需要引用时用 {card} 查询。'
+        else:
+            message = f'凭据 {label} 已被替换，未使用旧卡。请用 {card} 查询当前可用的别名或引用。'
+    elif selection.status == 'unconfigured':
         message = (f'本空间该系统凭据尚未配置 HTTP 认证方案（{label}）；本次未注入凭据。'
                    f'请对已有引用调用 request_credentials(operation="configure", ...) 后重试，或改用 run_command/scripts 读取原字段。')
     elif selection.status == 'unusable':

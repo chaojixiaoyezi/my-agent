@@ -703,6 +703,58 @@ def test_update_inherits_owner_target_and_rotates_the_pool_only_on_submit(card_t
     assert len(sent) == 2
 
 
+@pytest.mark.parametrize("explicit_url", [True, False], ids=["explicit-url", "inherited-url"])
+def test_renamed_owner_card_retires_old_alias_and_reference(card_tool, explicit_url, monkeypatch):
+    from agent_py_agent.agent.user_space.task_credential_material import HostCredentialUse
+    from agent_py_agent.tests import test_space_shared_credential_pool as pool
+
+    tool, _ = card_tool
+    agent = tool.agent
+    url = "https://example.invalid/api"
+    original = _execute_card(agent, operation="request", url=url, alias="portal-a", authentication="bearer")
+    old, _ = _submit_card(agent, original)
+    update = _execute_card(agent, operation="update", credential_ref=old, alias="portal-b",
+                           authentication="bearer", **({"url": url} if explicit_url else {}))
+    assert update.ok and update.handler_executed
+    new = json.loads(update.output)["credential_ref"]
+    probe = ('import json, os\n'
+             'with open(os.environ["MY_AGENT_CREDENTIAL_FILE"]) as f:\n'
+             f'    print({{{old!r}: "retired", {new!r}: "current"}}[json.load(f)["credential_ref"]])\n')
+    assert pool._tool(tool, "scripts", {"action": "save", "script_id": "probe", "description": "核对卡片",
+                                        "code": probe}).ok
+
+    def run(alias):
+        return pool._tool(tool, "scripts", {"action": "run", "script_id": "probe", "credentials": [alias]})
+
+    # 旧卡仍可用时取得租约，在实际启动前提交新卡，覆盖排队期间发生的替换。
+    verify = HostCredentialUse.verify_execution_current
+
+    def submit_before_launch(self, **kwargs):
+        if kwargs.get("credential_ref") == old:
+            _submit_card(agent, update)
+        verify(self, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HostCredentialUse, "verify_execution_current", submit_before_launch)
+        queued = run("portal-a")
+    entries = {item["credential_ref"]: item for item in pool._ledger(tool)["credentials"]}
+    assert new != old and entries[old]["effective_status"] == "revoked" and entries[old]["replaced_by"] == new
+    stale = run("portal-a")
+    fresh = run("portal-b")
+    seen, _ = pool._network(monkeypatch)
+    by_ref = pool._tool(tool, "web_fetch", {"url": url, "credential_ref": old})
+
+    assert fresh.ok
+    outputs = [result.metadata["handler_details"]["stdout"].strip() for result in (stale, queued, fresh)]
+    assert (outputs, len(seen)) == (["", "", "current"], 0)
+    for result in (stale, queued):
+        assert not result.ok and result.error_code == "CREDENTIAL_INPUT_UNAVAILABLE"
+        assert result.effect_outcome == "not_started" and json.loads(result.output)["started"] is False
+        assert "portal-a" in result.output and "portal-b" in result.output and "改名" in result.output
+    assert not by_ref.ok and by_ref.error_code == "CREDENTIAL_INPUT_UNAVAILABLE"
+    assert "portal-b" in by_ref.output
+
+
 def test_update_refuses_to_change_the_original_target_or_scope(card_tool, caplog):
     tool, sent = card_tool
     url = "https://example.invalid/api"
