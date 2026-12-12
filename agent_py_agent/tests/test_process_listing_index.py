@@ -1,0 +1,91 @@
+"""只操作单个临时 owner 的普通记录；不探测系统进程或联系外部服务。"""
+from __future__ import annotations
+
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.tooling import process_session_store as storage
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+from agent_py_agent.tests.test_process_session_store import _running
+
+
+@pytest.fixture(params=["local", "feishu"])
+def listing(tmp_path, request):
+    identity = (OwnerIdentity.local_main() if request.param == "local"
+                else OwnerIdentity.provider_user("feishu", "ou_fixture"))
+    owner = resolve_owner_home(tmp_path, identity)
+    home = owner.home_dir
+    home.mkdir(parents=True, exist_ok=True)
+    store = storage.ProcessSessionStore(storage.process_session_store_root(home, home))
+    target = dict(store_root=str(home / "conversations"), thread_id="thread-a", task_id="one", run_id="run-a")
+    done = dict(status="exited", finished_at=4.0, exit_code=0)
+
+    def put(sid, **fields):
+        record = _running(sid, **fields)
+        record["execution_scope"]["owner_home"] = str(home)
+        record["access_scope"].update(owner_home=str(home), owner_id=owner.owner_id)
+        return store.write(record)
+
+    put("bg-first", completion_target=target)
+    put("bg-last", completion_target={**target, "task_id": "two"}, **done)
+    put("bg-quiet", completion_target=target, completion_notice_id="delivered", **done)
+    put("bg-plain", **done)
+    return store, home, put
+
+
+def _full(store):
+    records, errors = storage.ProcessSessionTransaction(store.root).list_records()
+    assert not errors
+    return records
+
+
+def _compare_pending(store):
+    expected = [r for r in _full(store) if r["completion_target"] and not r["completion_notice_id"]]
+    for task in ("", "one", "two", "unknown"):
+        report = store.list_pending_completion_records_report(task_id=task)
+        assert not report.load_errors
+        assert report.records == [r for r in expected if not task or r["completion_target"]["task_id"] == task]
+
+
+def test_pending_index_validates_candidates_without_listing(listing, monkeypatch):
+    store, _, put = listing
+    assert store.list_projection_current()
+    scans = []
+    original = os.scandir
+
+    def counted(root):
+        scans.append(root)
+        return original(root)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "scandir": counted}))
+        for task, expected in (("", ["bg-first", "bg-last"]), ("one", ["bg-first"]), ("unknown", [])):
+            report = store.list_pending_completion_records_report(task_id=task)
+            assert not report.load_errors and [r["session_id"] for r in report.records] == expected
+        assert not scans
+    _compare_pending(store)
+    put("bg-added", completion_target=_full(store)[0]["completion_target"])
+    _compare_pending(store)
+    # 普通记录原位更新不改变目录代次；摘要失配必须退回读取当前正文。
+    path = store.record_path("bg-first")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["command"] = "updated"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    _compare_pending(store)
+    moved = path.rename(path.with_suffix(".saved"))
+    _compare_pending(store)
+    moved.rename(path)
+    store.record_path("bg-last").unlink()
+    _compare_pending(store)
+
+
+def test_pending_defers_uninstalled_commit(listing):
+    store, _, _ = listing
+    marker = store.root / storage._REDO_FILE
+    marker.write_text("{}", encoding="utf-8")
+    report = store.list_pending_completion_records_report()
+    assert not report.records and report.load_errors[0]["error_code"] == "PROCESS_SESSION_AUTHORITY_UNREADABLE"
+    assert marker.exists()
