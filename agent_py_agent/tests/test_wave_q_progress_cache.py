@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,15 +109,15 @@ def test_read_racing_atomic_replace_discards_detached_snapshot(tmp_path, monkeyp
     row = owner_root / "canonical_state.json"
     row.parent.mkdir(parents=True)
     _publish(row, _canonical_state("child", "DONE"))
-    load = json.load
+    loads = json.loads
 
-    def replace_during_load(handle):
-        payload = load(handle)
+    def replace_during_load(raw, *args, **kwargs):
+        payload = loads(raw, *args, **kwargs)
         _publish(row, _canonical_state("child", "RUNNING"))
         return payload
 
     with monkeypatch.context() as patch:
-        patch.setattr(dispatch.json, "load", replace_during_load)
+        patch.setattr(dispatch.json, "loads", replace_during_load)
         assert dispatch._read_canonical_progress_row(owner_root, row) is None
 
     assert dispatch._read_canonical_progress_row(owner_root, row)["status"] == "RUNNING"
@@ -126,14 +127,52 @@ def test_owner_uses_separate_cache_entry_even_for_same_file(tmp_path, monkeypatc
     local, feishu = (tmp_path / "owners" / scope for scope in _SCOPE_PATHS)
     row = tmp_path / "canonical_state.json"
     _publish(row, _canonical_state("child", "RUNNING"))
-    load = json.load
+    original = Path.open
     reads = []
 
-    def count_load(handle):
-        reads.append(handle.name)
-        return load(handle)
+    def count_open(path, *args, **kwargs):
+        if path == row:
+            reads.append(path)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(dispatch.json, "load", count_load)
+    monkeypatch.setattr(Path, "open", count_open)
     for owner in (local, feishu, local, feishu):
         assert dispatch._read_canonical_progress_row(owner, row)["status"] == "RUNNING"
-    assert reads == [str(row), str(row)]
+    assert reads == [row, row]
+
+
+def test_many_finished_children_keep_only_capped_wire_bytes(tmp_path, monkeypatch):
+    cache = OrderedDict()
+    monkeypatch.setattr(dispatch, "_canonical_progress_cache", cache)
+    monkeypatch.setattr(dispatch, "_CANONICAL_PROGRESS_CACHE_MAX_COUNT", 8)
+    for index in range(32):
+        row = tmp_path / f"child-{index}.json"
+        data = {"id": index, "attributes": {"covers": [{"text": "合成样例🌿"} for _ in range(24)]}}
+        wire = json.dumps(data, ensure_ascii=False)
+        _publish(row, wire)
+        first = dispatch._read_canonical_progress_row(tmp_path, row)
+        first["attributes"]["covers"][0]["text"] = "caller"
+        second = dispatch._read_canonical_progress_row(tmp_path, row)
+        assert second == data
+        assert len(cache) <= 8
+    assert len(cache) == 8
+    for (_, path), (_, retained) in cache.items():
+        assert type(retained) is bytes and retained == path.read_bytes()
+
+
+def test_canonical_rows_still_require_utf8_without_bom(tmp_path):
+    row = tmp_path / "canonical_state.json"
+    for encoding, error in (("utf-16", UnicodeDecodeError), ("utf-8-sig", json.JSONDecodeError)):
+        row.write_bytes(_canonical_state("child", "DONE").encode(encoding))
+        with pytest.raises(error):
+            dispatch._read_canonical_progress_row(tmp_path, row)
+
+
+def test_oversized_progress_row_is_read_but_never_cached(tmp_path, monkeypatch):
+    cache = OrderedDict()
+    monkeypatch.setattr(dispatch, "_canonical_progress_cache", cache)
+    row = tmp_path / "canonical_state.json"
+    data = {"id": "child", "value": "大" * (dispatch._CANONICAL_PROGRESS_CACHE_MAX_ITEM_BYTES // 2)}
+    _publish(row, json.dumps(data, ensure_ascii=False))
+    assert dispatch._read_canonical_progress_row(tmp_path, row) == data
+    assert not cache
