@@ -86,6 +86,11 @@ def build_parser(extension_registry: ExtensionRegistry | None = None) -> argpars
     from .credential_commands import add_credential_subcommands
 
     add_credential_subcommands(subparsers)
+    # 已退役的 space/team 仍占用原名字：任何参数都只得到一句明确的“已移除”，不落入 argparse 报错。
+    for name in ("space", "team"):
+        retired = subparsers.add_parser(name, help=argparse.SUPPRESS, add_help=False)
+        retired.add_argument("removed_args", nargs=argparse.REMAINDER)
+        retired.set_defaults(func=_retired_business_command, retired_command=name)
 
     if extension_registry is not None:
         subparsers.begin_extensions()
@@ -97,6 +102,19 @@ def build_parser(extension_registry: ExtensionRegistry | None = None) -> argpars
     doctor.add_argument("--compat-view", choices=["v1"], default="", help=argparse.SUPPRESS)
     doctor.add_argument("--scope", choices=["runtime", "memory", "all"], default="memory")
     return parser
+
+
+_RETIRED_COMMAND_TEXT = {
+    "space": "my-agent space 已移除：业务空间已并入普通会话，原会话和历史都保留，不需要任何操作，直接在会话里继续即可。",
+    "team": "my-agent team 已移除：命名后台代理和团队已退役，派活直接在会话里说明，需要时会自动委派给子代理。",
+}
+
+
+# LLM: 不加载配置、不连 Gateway、不执行任何旧业务；只输出固定说明并以非零码结束。
+# 函数用途: 处理已退役的 space/team 命令。
+def _retired_business_command(args) -> int:
+    print(_RETIRED_COMMAND_TEXT[args.retired_command], file=sys.stderr)
+    return 2
 
 
 # LLM: Fast parser intentionally registers only interactive commands and never loads extensions.

@@ -51,3 +51,15 @@ def test_gateway_returns_a_clear_retirement_reply(name, channel):
     assert not result.ok and result.error_code == "COMMAND_REMOVED"
     assert f"/{name} 已移除" in result.message
     assert result.details["side_effect_state"] == "not_started"
+
+
+@pytest.mark.parametrize("name", ("space", "team"))
+def test_cli_retired_command_prints_removed_instead_of_argparse_error(name, tmp_path, capsys):
+    from agent_py_agent.cli.parser import main
+
+    config = tmp_path / "config.yaml"
+    config.write_text("model_backend: echo\n", encoding="utf-8")
+    assert main(["--config", str(config), name, "list", "--all"]) == 2
+    captured = capsys.readouterr()
+    assert f"my-agent {name} 已移除" in captured.err
+    assert "invalid choice" not in captured.err and "usage:" not in captured.err
