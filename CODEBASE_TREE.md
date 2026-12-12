@@ -29,7 +29,6 @@ agent_py_agent/agent/
 |-- runtime_db/tool_result_blobs.py       # 工具结果正文封段、定位及旧文件恢复
 |-- runtime_db/tool_result_segments.py    # 工具结果段格式与发布校验
 |-- user_space/automatic_storage_upgrade.py # Gateway 就绪后自动升级旧库
-`-- user_space/cold_segments.py            # 冷段发布、定位和续点
 scripts/
 |-- bench_stage12_real.py                  # 隔离真实数据与双渠道运行入口
 |-- build_prod_scale_fixture.py            # 真实库克隆和放大入口
