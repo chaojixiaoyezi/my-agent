@@ -1,6 +1,6 @@
 # LLM: ORCH-01..06 集成贯通测试：
 # 1. 真实 Agent 注册检验：manage_handoff_board 与 manage_requirement_provenance 为默认延迟收起工具（default_deferred=True），
-#    首轮保持 28 项未延迟工具面不变，tool_search 可发现并按需加载；
+#    首轮直出 27 项，tool_search 可发现并按需加载交接板和需求溯源；
 # 2. PRO-MSG-031(2) 身份证明门禁检验：execute_scoped 未证明身份时失败关闭（REQUESTER_IDENTITY_UNPROVEN, not_started），
 #    证明身份后放行；
 # 3. CreateSubagentsTool 结构化委托约束（ORCH-06）：max_cumulative_children=1 跨生命周期不可逆（子代理终止后不释放配额），
@@ -70,7 +70,7 @@ def integrated_agent(tmp_path: Path) -> SimpleAgent:
 
 
 def test_real_agent_registered_deferred_tools(integrated_agent: SimpleAgent) -> None:
-    """ORCH-04/05 tools registered with default_deferred=True; surface is 28 and tool_search discovers them."""
+    """交接板与需求溯源已注册，按需搜索后可用。"""
     tools = integrated_agent.tools
 
     assert "manage_handoff_board" in tools.tools
@@ -82,10 +82,12 @@ def test_real_agent_registered_deferred_tools(integrated_agent: SimpleAgent) -> 
     assert board_tool.model_spec.hints.default_deferred is True
     assert prov_tool.model_spec.hints.default_deferred is True
 
-    # 首轮未延迟模型工具数量严格保持 28 项（含 list_pending_requests）
+    # 记忆和技能反馈按需加载，申请收件箱仍直接可用。
     visible = {spec.name for spec in tools.model_visible_specs()}
-    assert len(visible) == 28, sorted(visible)
-    assert "remember" in tools.tools and "remember" not in visible
+    assert len(visible) == 27, sorted(visible)
+    assert {"remember", "skill_feedback"} <= set(tools.tools)
+    assert {"remember", "skill_feedback"}.isdisjoint(visible)
+    assert "list_pending_requests" in visible
     assert "manage_handoff_board" not in visible
     assert "manage_requirement_provenance" not in visible
 

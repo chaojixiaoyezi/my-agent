@@ -45,8 +45,9 @@ _SCHEMA_HASHES = {
     'create_subagents_media': '7d8c5a740ddb73f7d6e9a9a200834c0a43e284794ca935577b6354ec16f0a3e4',
     'task_progress': '19c1da2f85e49ae0dd39905eaebef4a6109662f73cd96f0a3055a790beabeaba',
     'remember': '6e5247f608933ef1a19e67393c556ce68b1703a6927e49fd189a4effd63c03ba',
-    # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
-    'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
+    # 技能检索和审计只精简中文说明，结构约束与游标语义保持不变。
+    'skill_search': '0d700a6cb832477927f005285ee38f3a4e9f5373dc738cb4df5dd069e23bb56a',
+    'audit_records': '671f12ba14664cf9368fcb4f28a5366f6428cfc8675357b1c0382bdd1a8b9cda',
     'request_credentials': '9efdd567efc357ab2a7a23340b3a5606ec449dba2376abf2a077c9e7934dc388',
     'update_goal': 'f9156b55a894e257e2111fc5193b3d6dd406e01e5546b65e5f361feba1476e41',
     # 打包格式和双语提示移入 declaration，供 schema_request 按字段读取。
@@ -60,11 +61,11 @@ _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
     'update_goal': '16054062ae7aef2b7dac49f478d334484b81256395af833269c0db9a50483da0',
     'task_progress': '631629320ffcc5dcaaa3d0f3b697d9066a69ae09fd530d695cbd6c4280f9b188',
-    'skill_search': '0231a850bb9f382aeb8a288f22db59da46c236a7fa0b91cc87148596cf538547',
+    'skill_search': '74aaf2a9765ded25a75d1d4f93770bfa891fb86b0bf9593a771a5f0f3a741688',
     'remember': 'ffca44e00346e6369415f45d0673fa9585f247ef8c6c702c9fd1754de7d7c206',
     'create_subagents': 'ad176f66559221beea4c8c0dde2348086bdecda95d3d7ff74b942b4d9dd89521',
     'request_credentials': '59f5069852b823aac89e6527934a5941aa5679bab8dbc88706ff7c4b995d53b4',
-    'audit_records': '7840cb38479495190236671b35db4a09bf8e45b1cf7f50521baef2136b58a0c9',
+    'audit_records': '1ceff33be0da344da95719da2845095ee1919ed2eec7d6b1ce8fd9336a83ee81',
 }
 
 

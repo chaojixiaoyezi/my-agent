@@ -1182,6 +1182,19 @@ def test_datasource_save_spec_rejection_is_before_any_store_write(store, monkeyp
     assert not store.owner_home.exists()
 
 
+def test_datasource_invalid_secret_shape_names_field_without_value(store):
+    from agent_py_agent.agent.tooling.datasources_tool import DatasourcesTool
+
+    tool = DatasourcesTool(store.owner_home, store=store)
+    result = tool.execute({'action': 'save', 'secret_payload': 'synthetic-private-value'})
+    assert not result.ok and result.error_code == 'TOOL_INVALID_ARGUMENTS'
+    assert result.effect_outcome == 'not_started' and not store.owner_home.exists()
+    issue = result.result_envelope['error_details']['issues'][0]
+    assert issue['path'] == '$.secret_payload' and issue['expected'] == 'object'
+    assert 'secret_payload' in result.next_action
+    assert 'synthetic-private-value' not in result.output + result.next_action + str(result.result_envelope)
+
+
 def test_datasource_save_open_kind_options_and_inline_credentials_survive_precheck(store):
     from agent_py_agent.agent.tooling.datasources_tool import DatasourcesTool
 

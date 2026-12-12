@@ -40,18 +40,15 @@ class SkillSummarizeTool(BaseTool):
     model_spec = ToolModelSpec(
         name=SKILL_SUMMARIZE_TOOL,
         description=(
-            "用户明确让你把做法或经验总结成内部技能时调用：把那次的活连同那次召回的相关记忆交给自学习流水线总结（同一套闸门、版本和回退）。"
-            "target 按用户的话选：要总结这一轮正在做的活填 current，要在这一轮动手做活之后再调（做完收尾时总结；还没动手就先去做）；"
-            "只有用户要的确实是刚才已经做完的那次活，才填 previous。"
-            "回执写明总结的是哪一次，照它告诉用户。focus 写用户想总结的重点（可省）。"
-            "只总结你自己的做法和经验，不搬外部原文；外部 agent 的方法请做成能力包。"
+            "仅在用户明确要求时，把自己的做法和相关记忆交给自学习生成待确认技能。"
+            "按回执说明总结了哪次任务，不搬外部原文。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "target": {"type": "string", "enum": ["current", "previous"],
-                           "description": "current=这一轮正在做的活；previous=这个会话里刚做完的那次活"},
-                "focus": {"type": "string", "description": "用户想总结的重点，一两句话"},
+                           "description": "本轮动手后选 current，指定本会话刚完成的任务才选 previous"},
+                "focus": {"type": "string", "description": "总结重点"},
             },
             "required": ["target"],
             "additionalProperties": False,
@@ -62,7 +59,7 @@ class SkillSummarizeTool(BaseTool):
             avoid_when=("学外部 agent 的方法（做成能力包）", "记一个具体事实（用 remember）"),
             keywords=("总结", "内部技能", "自学习"),
             default_deferred=True,
-            deferred_summary="用户让你把这次的做法总结成内部技能时，交给自学习流水线",
+            deferred_summary="按用户要求把做法总结成内部技能",
         ),
     )
     # current 只改服务内存里的标记，previous 会经服务写学习请求与账本；按原操作账去重。

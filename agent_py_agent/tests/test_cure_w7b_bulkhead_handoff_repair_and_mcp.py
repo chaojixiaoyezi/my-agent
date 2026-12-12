@@ -173,7 +173,7 @@ def test_handoff_board_single_agent_rejection_and_list_cases(tmp_path: Path) -> 
     # 3.1 Spec description check
     spec = build_manage_handoff_board_model_spec()
     assert "仅用于多代理协作" in spec.description
-    assert "单代理进度请用 Todo" in spec.description
+    assert "单代理进度请用 Todo" in spec.description and "task_progress" in spec.description
 
     # 3.2 Foreground single agent with canonical owner/thread/task and zero subagents
     agent = SimpleAgent(
@@ -234,6 +234,7 @@ def test_handoff_board_single_agent_rejection_and_list_cases(tmp_path: Path) -> 
     assert reject_res.effect_outcome == "not_started"
     assert reject_res.result_envelope["retryable"] is False
     assert reject_res.result_envelope["next_action"] == "use_todo_tool"
+    assert "task_progress" in reject_res.output
 
     # 3.3 Multi-agent context with real child subagent and canonical ownership allows open_case
     agent.subagents.create_run(

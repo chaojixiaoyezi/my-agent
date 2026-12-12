@@ -1404,8 +1404,8 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         visible = ag.tools.specs(include_orchestration=True, runtime_snapshot=snap)
         upfront = ag.tools.model_visible_specs(runtime_snapshot=snap)
         assert "memory_search" in snap.available_tool_names
-        assert {"memory_search", "remember"} <= {spec.name for spec in visible}
-        assert {"memory_search", "remember"}.isdisjoint(spec.name for spec in upfront)
+        assert {"memory_search", "remember", "skill_feedback"} <= {spec.name for spec in visible}
+        assert {"memory_search", "remember", "skill_feedback"}.isdisjoint(spec.name for spec in upfront)
 
         def _chars(specs: list[ToolModelSpec]) -> int:
             return sum(
@@ -1434,12 +1434,12 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         # 1) 精确核验默认注册表工具数量与分层可见指标
         assert off_metrics["registered"] == 67
         assert off_metrics["visible"] == 62
-        assert off_metrics["upfront"] == 28
+        assert off_metrics["upfront"] == 27
         assert off_metrics["business_names"] == []
         assert 30_000 <= off_metrics["upfront_chars"] < off_metrics["visible_chars"]
 
         # 注意：_make_business_agent(all_105_ready=True) 同时就绪了 business_assets_versions_accept，
-        # 因此再核对出厂默认 SimpleAgent(business_spaces_enabled=True) 的精确基线计数（70 / 65 / 28）
+        # 因此再核对出厂默认 SimpleAgent(business_spaces_enabled=True) 的精确基线计数（70 / 65 / 27）
         default_home = tmp_path / "default-biz-home"
         monkeypatch.setenv("MY_AGENT_HOME", str(default_home))
         default_on_agent = SimpleAgent(
@@ -1457,9 +1457,9 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
             def_upfront = default_on_agent.tools.model_visible_specs(runtime_snapshot=def_snap)
             assert len(default_on_agent.tools.tools) == 70
             assert len(def_visible) == 65
-            assert len(def_upfront) == 28
-            assert "memory_search" in {spec.name for spec in def_visible}
-            assert "memory_search" not in {spec.name for spec in def_upfront}
+            assert len(def_upfront) == 27
+            assert {"memory_search", "remember", "skill_feedback"} <= {spec.name for spec in def_visible}
+            assert {"memory_search", "remember", "skill_feedback"}.isdisjoint(spec.name for spec in def_upfront)
             assert sorted(s.name for s in def_visible if s.name.startswith("business_")) == [
                 "business_activity",
                 "business_execution",
@@ -1468,7 +1468,7 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         finally:
             default_on_agent.tools.close_mcp_clients()
 
-        assert on_metrics["upfront"] == 28
+        assert on_metrics["upfront"] == 27
         assert {
             "business_activity",
             "business_execution",
