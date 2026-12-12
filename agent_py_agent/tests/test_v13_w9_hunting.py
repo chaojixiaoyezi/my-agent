@@ -1,8 +1,7 @@
-"""#93：真实 loopback HTTP 与原生 SQLite/存储；模型仅替换 echo 输出。"""
+"""#93：真实 loopback HTTP 与原生存储；模型仅替换 echo 输出。"""
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace

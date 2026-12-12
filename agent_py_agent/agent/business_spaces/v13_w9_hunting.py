@@ -6,7 +6,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from ..plugin_host.errors import HostAPIError
-from .v13_w9_datasources import (
+from .v13_w9_common import (
     w9_check_query,
     w9_get,
     w9_list,
