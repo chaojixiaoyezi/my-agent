@@ -1554,6 +1554,11 @@ def _registered_ask_user(handler, server, user_id, channel):
     return None
 
 
+def _send_personal_control_error(handler, exc):
+    handler._send_json(exc.status, {"ok": False, "error_code": exc.code, "effect_outcome": exc.outcome,
+                                    "error": exc.to_payload(), "message": exc.message})
+
+
 @contextmanager
 def _admit_portal_user(server, user):
     if user is None:
@@ -1633,18 +1638,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
     user_id, channel = _request_channel(handler)
     try:
         registered = _registered_ask_user(handler, server, user_id, channel)
-        if registered is not None:
-            control = parse_conversation_control(str(body.get("goal", body.get("prompt", ""))),
-                                                 reject_unknown_slash=True)
-            if read_only and (turn_input or control is not None and not _delegated_control_allowed(control)):
-                _deny_delegated_http_control(handler)
-                return
-            if body.get("kind", "ask") != "ask" or turn_input or control is not None:
-                raise HostAPIError("MANAGED_USER_BUSINESS_SCOPE_REQUIRED", 403,
-                    message="此入口仅接受本人的普通对话，控制操作未执行。请在门户选择会话后发送正文。")
     except HostAPIError as exc:
-        handler._send_json(exc.status, {"ok": False, "error_code": exc.code,
-                                         "effect_outcome": "not_started", "error": exc.to_payload()})
+        _send_personal_control_error(handler, exc)
         return
     body.pop("system_task", None)
     kind = body.get("kind", "ask")
@@ -1652,13 +1647,13 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
         if read_only:
             _deny_delegated_http_control(handler)
             return
-        _handle_session_lifecycle_signal(
-            handler,
-            server,
-            body,
-            user_id=user_id,
-            channel=channel,
-        )
+        from .managed_portal import personal_control_server
+
+        try:
+            with personal_control_server(server, registered) as service:
+                _handle_session_lifecycle_signal(handler, service, body, user_id=user_id, channel=channel)
+        except HostAPIError as exc:
+            _send_personal_control_error(handler, exc)
         return
     if kind != "ask":
         handler._send_json(400, {"error": f"unsupported kind: {kind}"})
@@ -1675,6 +1670,14 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
     if server is None:
         handler._send_json(500, {"error": "server not initialized"})
         return
+    if registered is not None:
+        metadata = body.get("metadata")
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        if not str(metadata.get("message_id") or "").strip():
+            metadata["message_id"] = request_id_factory()
+        if "thread_id" in body:
+            metadata["thread_id"] = body["thread_id"]
+        body["metadata"] = metadata
     command = parse_conversation_control(goal, reject_unknown_slash=True)
     if command is not None:
         if turn_input:
@@ -1697,16 +1700,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
             return
         # goal优先于prompt；body.command不得覆盖/ask词法结果，原正文对象与handler路径均保持。
         _dispatch_parsed_conversation_control(handler, server, {**body, 'command': goal},
-                                              command, goal, user_id, channel, read_only=read_only)
+                                              command, goal, user_id, channel, read_only=read_only, registered=registered)
         return
-    if registered is not None:
-        metadata = body.get("metadata")
-        metadata = dict(metadata) if isinstance(metadata, dict) else {}
-        if not str(metadata.get("message_id") or "").strip():
-            metadata["message_id"] = request_id_factory()
-        if "thread_id" in body:
-            metadata["thread_id"] = body["thread_id"]
-        body["metadata"] = metadata
     request_id, client_input_digest = _http_idempotent_request_identity(
         body,
         goal=goal,
@@ -1724,7 +1719,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
             request_id=request_id,
             client_input_digest=client_input_digest,
             registered=registered,
-            allow_active_turn=(registered is None and delivery_intent != "queue" and not read_only
+            allow_active_turn=(delivery_intent != "queue" and not read_only
                                and (turn_input or "workspace" not in body)),
         )
         return
@@ -1828,9 +1823,13 @@ def _handle_idempotent_ordinary_ask(
                                         user=registered)
         return _prepare_http_gateway_input(server, scope, prepared)
 
+    from .managed_portal import personal_control_server
+
     try:
         with (
             track_gateway_input_submission(request_id) as submission,
+            (personal_control_server(server, registered, resident_only=True)
+             if registered is not None and allow_active_turn else nullcontext(server)) as active_server,
             gateway_input_transition(server.paths, request_id),
             _admit_portal_user(server, registered),
         ):
@@ -1850,9 +1849,9 @@ def _handle_idempotent_ordinary_ask(
                 if owner is None or owner.owner_id != registered.user_id:
                     raise HostAPIError("IDEMPOTENCY_CONFLICT", 409, message="原消息归属不同，请更换消息编号。")
             delegated = (receipt.prepared_request.get(IM_DISPATCH_KEY) or {}).get("mode") == "delegated"
-            if created and receipt.state == "pending" and allow_active_turn and not delegated:
+            if created and receipt.state == "pending" and allow_active_turn and not delegated and active_server is not None:
                 active_turn = _route_ask_to_active_turn(
-                    server,
+                    active_server,
                     body=routed_body,
                     prepared_request=receipt.prepared_request,
                     goal=goal,
@@ -1866,10 +1865,9 @@ def _handle_idempotent_ordinary_ask(
                     guidance_binding = None
                     binding_unreadable = False
                     try:
-                        owner_agent = request_worker._resolve_request_agent(
-                            server.agent,
-                            receipt.prepared_request,
-                        )
+                        # 当前账号事务和输入锁仍在；复用已租用的同一代，不重入受管池。
+                        owner_agent = (active_server.agent if registered is not None else
+                                       request_worker._resolve_request_agent(server.agent, receipt.prepared_request))
                         guidance_binding = gateway_input_guidance_binding(
                             receipt,
                             owner_agent.conversation_store,
@@ -1932,13 +1930,16 @@ def _handle_idempotent_ordinary_ask(
         return
     if receipt.state in {"pending", "active_pending", "terminal_unknown"}:
         try:
-            owner_agent = request_worker._resolve_request_agent(server.agent, receipt.prepared_request)
-            reconcile_gateway_input_request(
-                server.paths,
-                request_id=request_id,
-                conversation_store=owner_agent.conversation_store,
-                target_terminal=(receipt.state == "terminal_unknown"),
-            )
+            with ExitStack() as leases:
+                owner_agent = (request_worker._resolve_request_agent(
+                    server.agent, receipt.prepared_request, leases, managed_paths=server.paths)
+                    if registered is not None else request_worker._resolve_request_agent(server.agent, receipt.prepared_request))
+                reconcile_gateway_input_request(
+                    server.paths,
+                    request_id=request_id,
+                    conversation_store=owner_agent.conversation_store,
+                    target_terminal=(receipt.state == "terminal_unknown"),
+                )
             receipt = read_gateway_input_receipt(server.paths, request_id) or receipt
         except GatewayLockDeadlineExpired:
             raise
@@ -2101,8 +2102,14 @@ def handle_client_turn_stop(handler, server) -> None:
         body = handler._read_json()
         if _deny_scoped_mutation(handler, body):
             return
-        with _authenticated_control_capacity(handler):
-            result = control_service.execute_client_turn_stop((handler, server), body)
+        from .managed_portal import personal_control_server
+
+        registered = _registered_ask_user(handler, server, *_request_channel(handler))
+        with _authenticated_control_capacity(handler), personal_control_server(server, registered) as service:
+            result = control_service.execute_client_turn_stop((handler, service), body)
+    except HostAPIError as exc:
+        _send_personal_control_error(handler, exc)
+        return
     except GatewayLockDeadlineExpired as error:
         send_gateway_lock_busy(handler, error)
         return
@@ -2168,17 +2175,34 @@ def handle_control(handler, server) -> None:
         channel = str(body.get("channel") or channel).strip()
     if not _require_http_conversation_id(handler, body):
         return
+    try:
+        registered = _registered_ask_user(handler, server, user_id, channel)
+    except HostAPIError as exc:
+        if read_only and exc.code == "USER_DISABLED":
+            # 已有 /control 只读客户端从命令结果读取停用状态；仍不执行命令、不写控制回执。
+            result = ConversationControlResult(command.kind, False, "账号已停用，请联系管理员确认是否重新启用。",
+                error_code=exc.code, details={"effect_outcome": exc.outcome})
+            handler._send_json(200, {**result.to_dict(), "status": "control", "disposition": "system_command",
+                                    "control_state": "completed", "delivery_status": "rejected"})
+        else:
+            _send_personal_control_error(handler, exc)
+        return
     # 普通 /ask 虽共用下游分派，却不能获得明确 /control 的宿主配额预留。
     with _authenticated_control_capacity(handler, enabled=command.kind in {"stop", "new", "approve", "deny"}):
-        _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, read_only=read_only)
+        _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel,
+                                              read_only=read_only, registered=registered)
 
 
-def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, *, read_only):
+def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, *,
+                                          read_only, registered=None):
+    from .managed_portal import personal_control_server
 
     if server.agent is None:
         handler._send_json(500, {'error': 'server control service not initialized'})
         return
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+    if registered is not None:
+        scope = fast_replace(scope, resolved_owner=registered.owner, all_user_access=False)
     with delegated_read_only_scope(read_only):
         if command.kind == "status":
 
@@ -2199,7 +2223,11 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
             result.setdefault("delivery_status", "accepted")
             handler._send_json(200, result)
             return
-    _handle_persistent_control_operation(handler, server, command=command, command_text=command_text, scope=scope)
+    try:
+        with personal_control_server(server, registered) as service:
+            _handle_persistent_control_operation(handler, service, command=command, command_text=command_text, scope=scope)
+    except HostAPIError as exc:
+        _send_personal_control_error(handler, exc)
 
 
 # LLM: HTTP控制先准备原持久操作再执行；AGENTS及记忆候选只在当前认证栈封印实际命令，丢响应不重复副作用。

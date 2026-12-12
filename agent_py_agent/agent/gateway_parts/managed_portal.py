@@ -1,6 +1,7 @@
 """本人门户提交只生产原 Gateway 收件记录和受限 worker 归属。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
@@ -53,6 +54,32 @@ def require_managed_portal_principal(handler, owner, root, user_id, channel):
         raise HostAPIError("GATEWAY_WORKSPACE_INVALID", 403, message="请使用已登记的本地普通用户本人和个人工作区。")
     store = LocalUserStore(root)
     return store.require_enabled(principal.owner_id)
+
+
+@contextmanager
+def personal_control_server(server, user, *, resident_only=False):
+    """只在本次调用内借本人受限实例。原 Gateway 队列和回执不变，不能替换共享 server.agent。"""
+    if user is None:
+        yield server
+        return
+    from ..user_space.managed_owner_generation import bind_managed_owner_generation
+    from .managed_owner_runtime import managed_owner_pool_for_agent
+
+    # 普通消息仅探测已有执行者；首次入队不为插话构造冷 Agent，也不在账号事务中重入池。
+    pool = (getattr(server.agent, "_managed_owner_pool", None) if resident_only
+            else managed_owner_pool_for_agent(server.agent))
+    if pool is None:
+        yield None
+        return
+    with pool.acquire_pinned(user.owner, resident_only=resident_only) as agent:
+        if agent is None:
+            yield None
+            return
+        generation = agent._managed_owner_generation
+        if generation.user_id != user.user_id or generation.account_revision != user.revision:
+            raise HostAPIError("USER_REVISION_CHANGED", 409, message="账号状态已变化，控制未执行。请刷新本人会话重试。")
+        with bind_managed_owner_generation(generation):
+            yield SimpleNamespace(agent=agent, paths=server.paths, plugin_event_hub=getattr(server, "plugin_event_hub", None))
 
 
 def managed_ingress_owner(record):

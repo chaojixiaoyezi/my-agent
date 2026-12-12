@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import ExitStack
 from secrets import token_hex
 
@@ -39,14 +40,14 @@ def _workspace(accounts, user):
 
 
 def _call(portal, params, *, user="alice", conversation="portal-alice", channel="local",
-          credential="local", extra_headers=None, key="portal-managed-input-one"):
+          credential="local", extra_headers=None, key="portal-managed-input-one", route="/ask"):
     server, base, _accounts, _lifecycle = portal
     token = {"local": server._local_client_credential, "deployment": server.auth_middleware.auth_token,
              "none": ""}[credential]
     body = {**params, "conversation_id": conversation}
     if key:
-        body["metadata"] = {"message_id": key}
-    status, _, raw = native_request((server, base), "POST", "/ask", body, user=user,
+        body["metadata"] = {**params.get("metadata", {}), "message_id": key}
+    status, _, raw = native_request((server, base), "POST", route, body, user=user,
                                     headers={"X-Gateway-Token": token, "X-Channel": channel,
                                              "X-Conversation-Id": conversation, **(extra_headers or {})})
     return status, json.loads(raw)
@@ -395,11 +396,28 @@ def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
     assert not request_worker._request_pool_has_capacity(base, bob)
 
 
-# 函数用途: 走真实受理→认领→处理→对账链，把一条本人门户输入推进到终态未知并返回其原请求编号与参数。
-def _terminal_unknown_submission(portal, monkeypatch):  # noqa: F811
+# 函数用途: 仅替换模型传输，沿用真实受理、认领、控制与回执结算。
+def _scripted_provider(base, monkeypatch):
     from uuid import uuid4
 
     from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+    from agent_py_agent.tests.test_session_task_real_chain import ScriptedWire
+
+    base.config.stream_enabled = False
+    profile = str(uuid4())
+    execute_model_profile_operation(base, "add", {"profile_id": profile, "profile": {
+        "model_backend": "openai_compatible", "model_name": "managed-receipt-stub",
+        "api_base": "http://127.0.0.1:9/v1", "api_key": token_hex(20),
+    }})
+    execute_model_profile_operation(base, "set_initial", {"profile_id": profile})
+    wire = ScriptedWire()
+    monkeypatch.setattr(http, "post_json", wire)
+    return wire
+
+
+# 函数用途: 走真实受理→认领→处理→对账链，把一条本人门户输入推进到终态未知并返回其原请求编号与参数。
+def _terminal_unknown_submission(portal, monkeypatch):  # noqa: F811
     from agent_py_agent.agent.gateway_parts.input_delivery_service import (
         raise_if_input_reconcile_unsettled,
         reconcile_gateway_input_receipts,
@@ -411,19 +429,10 @@ def _terminal_unknown_submission(portal, monkeypatch):  # noqa: F811
     from agent_py_agent.agent.gateway_parts.request_worker import (
         _process_claimed_gateway_request_path,
     )
-    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
-    from agent_py_agent.tests.test_session_task_real_chain import ScriptedWire
 
     server, base, accounts, _lifecycle = portal
     ensure_gateway_folders(server.paths)
-    base.config.stream_enabled = False
-    profile = str(uuid4())
-    execute_model_profile_operation(base, "add", {"profile_id": profile, "profile": {
-        "model_backend": "openai_compatible", "model_name": "managed-receipt-stub",
-        "api_base": "http://127.0.0.1:9/v1", "api_key": "synthetic-model-credential",
-    }})
-    execute_model_profile_operation(base, "set_initial", {"profile_id": profile})
-    monkeypatch.setattr(http, "post_json", ScriptedWire())
+    _scripted_provider(base, monkeypatch)
     params = {"goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "alice"))}}
     status, accepted = _call(portal, params)
     assert status == 202, accepted
@@ -474,3 +483,159 @@ def test_personal_queue_remains_readable_by_previous_ingress(portal):
     assert row["owner_id"] == accounts.owner_home("alice").owner_id
     assert row["source"] == "business:sessions.submit" and row["metadata"]["ingress_source"] == "http:local"
     assert row["metadata"]["channel"] == "local"
+
+
+@pytest.mark.parametrize("route", ["/ask", "/control", "/client/turn-stop"])
+def test_personal_controls_switch_thread_and_preserve_ordinary_entry(portal, route):
+    from agent_py_agent.agent.gateway_parts.control_operation_service import (
+        read_gateway_control_operation,
+    )
+
+    server, base, _, _ = portal
+    command_key = "command" if route == "/control" else "goal"
+    code, first = _call(portal, {"goal": "第一轮"}, key="first")
+    assert code == 202, first
+    row = read_json_file(server.paths.inbox / (first["request_id"] + ".json"))
+    old_thread = row["conversation"]["thread_id"]
+    stop = ({"thread_id": old_thread, "message_id": "stop"} if route == "/client/turn-stop" else
+            {command_key: "/stop"})
+    code, stopped = _call(portal, stop, route=route, key="stop")
+    assert code in {200, 202} and stopped["kind"] == "stop" and stopped["ok"], stopped
+    receipt = read_gateway_control_operation(server.paths, stopped["operation_id"])
+    assert (receipt.owner_provider, receipt.owner_kind, receipt.owner_id) == ("local", "user", "alice")
+    assert not receipt.all_user_access and receipt.conversation_id == "portal-alice"
+    assert not (server.paths.inbox / (first["request_id"] + ".json")).exists()
+    route = "/ask" if route == "/client/turn-stop" else route
+    code, new = _call(portal, {command_key: "/new"}, route=route, key="new")
+    assert code == 200 and new["ok"] and new["details"]["binding_confirmed"], new
+    assert _call(portal, {command_key: "/new"}, route=route, key="new") == (code, new)
+    assert new["details"]["thread_id"] != old_thread
+    code, after = _call(portal, {"goal": "新的一轮"}, key="next")
+    assert code == 202, after
+    queued = read_json_file(server.paths.inbox / (after["request_id"] + ".json"))
+    assert queued["conversation"]["thread_id"] == new["details"]["thread_id"]
+    assert queued["owner_id"] == "local/alice"
+    assert not base.conversation_store.threads.resolve(channel="local", channel_conversation_id="portal-alice",
+                                                      channel_user_id="alice")
+
+
+@pytest.mark.parametrize("goal", ["/help", "/status", "/fixture-unknown"])
+def test_personal_control_read_views_never_enqueue_a_message(portal, goal):
+    server, base, _, _ = portal
+    code, result = _call(portal, {"goal": goal})
+    assert code == 200 and result["kind"] == (goal[1:] if goal != "/fixture-unknown" else "unsupported"), result
+    assert result["ok"] is (goal != "/fixture-unknown")
+    assert not list(server.paths.inbox.glob("*.json"))
+    assert not base.conversation_store.threads.resolve(channel="local", channel_conversation_id="portal-alice",
+                                                     channel_user_id="alice")
+
+
+def test_personal_close_reaches_own_session_lifecycle(portal, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import control_service
+
+    seen = []
+    original = control_service.request_memory_curator_for_session
+
+    def observe(agent, *, event):
+        seen.append((agent.home_paths.owner_id, event))
+        return original(agent, event=event)
+
+    monkeypatch.setattr(control_service, "request_memory_curator_for_session", observe)
+    code, result = _call(portal, {"kind": "session_lifecycle", "event": "close"})
+    assert code == 202 and result["disposition"] == "memory_curator_request", result
+    assert seen == [("local/alice", "close")]
+    assert not list(portal[0].paths.inbox.glob("*.json"))
+
+
+@pytest.mark.parametrize("stop_after_ack", [False, True], ids=["pending", "consumed"])
+@pytest.mark.parametrize("route", ["/ask", "/client/turn-input"])
+def test_running_personal_turn_steers_once_then_stops_and_starts_fresh(portal, route, monkeypatch, stop_after_ack):
+    from agent_py_agent.agent.agent_core import _tool_loop_service
+    from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.gateway_parts.queue_service import (
+        claim_request,
+        ensure_gateway_folders,
+    )
+    from agent_py_agent.agent.gateway_parts.request_worker import (
+        _process_claimed_gateway_request_path,
+    )
+
+    server, base, accounts, _ = portal
+    ensure_gateway_folders(server.paths)
+    wire = _scripted_provider(base, monkeypatch)
+    code, first = _call(portal, {"goal": "第一轮"}, key="running")
+    assert code == 202, first
+    request_id = first["request_id"]
+    claim = claim_request(server.paths, server.paths.inbox / f"{request_id}.json")
+    assert claim
+    old_thread = read_json_file(claim.path)["conversation"]["thread_id"]
+    # 两种停止时机都由真实收件账裁决：未被模型消费的输入不能丢，已消费的绝不能重投。
+    replies = {}
+    acknowledge = _tool_loop_service.acknowledge_injected_turn_input
+
+    def after_ack(agent, params, **kwargs):
+        count = acknowledge(agent, params, **kwargs)
+        if count and "join" in replies and "stop" not in replies:
+            joined = replies["join"][1]
+            receipt = read_gateway_input_receipt(server.paths, joined["request_id"], snapshot_only=True)
+            guidance = agent.conversation_store.guidance.receipt(receipt.guidance_dedupe_key)
+            if guidance and guidance.status == "consumed":
+                replies["stop"] = _call(portal, {"goal": "/stop"}, key="stop")
+        return count
+
+    def respond(request):
+        response = wire(request)
+        if wire.calls and not replies:
+            fields = {"goal": "补充说明"}
+            if route == "/client/turn-input":
+                fields["metadata"] = {"expected_turn_id": request_id}
+            replies["join"] = _call(portal, fields, key="join", route=route)
+            replies["replay"] = _call(portal, fields, key="join", route=route)
+            replies["queued_at_join"] = bool(list(server.paths.inbox.glob("*.json")))
+            if stop_after_ack:
+                # 原工具循环执行一次只读动作，给补充输入一个真实的下一次模型消费机会。
+                return wire._reply(request.payload, None, ("list_files", {"path": "."}))
+            replies["stop"] = _call(portal, {"goal": "/stop"}, key="stop")
+        return response
+
+    if stop_after_ack:
+        monkeypatch.setattr(_tool_loop_service, "acknowledge_injected_turn_input", after_ack)
+    monkeypatch.setattr(http, "post_json", respond)
+    assert _process_claimed_gateway_request_path(base, server.paths, claim.path, claim.lease_owner, claim=claim)
+    assert "join" in replies
+    code, joined = replies["join"]
+    assert code == 202 and joined.get("target_turn_id") == request_id, joined
+    assert joined["input_state"] == "active_pending" and replies["replay"] == replies["join"]
+    # 停止可让 worker 先于最初的 HTTP 回包退出。只等该回包，不重发请求。
+    deadline = time.monotonic() + 8
+    while "stop" not in replies and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not replies["queued_at_join"] and "stop" in replies
+    status, stopped = replies["stop"]
+    assert status in {200, 202} and stopped["kind"] == "stop" and stopped["ok"], stopped
+    assert not claim.path.exists()
+    terminal = read_json_file(server.paths.done / f"{request_id}.json")
+    assert terminal["status"] == "interrupted" and terminal["cancel_requested"]
+    input_id = joined["request_id"]
+    receipt = read_gateway_input_receipt(server.paths, input_id, snapshot_only=True)
+    assert receipt.target_turn_id == request_id
+    service = base._managed_owner_pool.peek(accounts.owner_home("alice").identity)
+    guidance = service.conversation_store.guidance.receipt(receipt.guidance_dedupe_key)
+    assert guidance.status == ("consumed" if stop_after_ack else "rejected")
+    pending = server.paths.inbox / f"{input_id}.json"
+    if stop_after_ack:
+        assert receipt.state == "consumed" and not pending.exists()
+    else:
+        # 与普通入口一致：中断先到，未消费的原输入只回到同一编号、原线程的队列。
+        assert receipt.state == "queued" and list(server.paths.inbox.glob("*.json")) == [pending]
+        assert read_json_file(pending)["conversation"]["thread_id"] == old_thread
+    code, switched = _call(portal, {"goal": "/new"}, key="new")
+    assert code == 200 and switched["ok"] and switched["details"]["thread_id"] != old_thread, switched
+    code, next_turn = _call(portal, {"goal": "独立的一轮"}, key="next")
+    assert code == 202 and next_turn["input_state"] == "queued", next_turn
+    queued = read_json_file(server.paths.inbox / (next_turn["request_id"] + ".json"))
+    assert queued["conversation"]["thread_id"] == switched["details"]["thread_id"]
+    assert queued["owner_id"] == accounts.owner_home("alice").owner_id
+    assert not next_turn.get("target_turn_id") and queued["request_id"] != input_id
+    if not stop_after_ack:
+        assert read_json_file(pending)["conversation"]["thread_id"] == old_thread

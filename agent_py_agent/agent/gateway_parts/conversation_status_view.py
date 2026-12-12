@@ -277,7 +277,7 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
         owner_key, key = _private_scope_key(scope)
     else:
         try:
-            owner = request_worker._resolve_request_owner_from_config(config, payload, home_root)
+            owner = scope.resolved_owner or request_worker._resolve_request_owner_from_config(config, payload, home_root)
         except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError):
             return _scope_unavailable()
         owner_key, key = _scope_key(scope, owner)
