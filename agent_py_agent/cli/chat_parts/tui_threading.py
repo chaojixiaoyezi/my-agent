@@ -1579,7 +1579,10 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
                 navigation._background_watch_scope = scope
                 _reset_background_watch_cache(navigation)
     owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", None)
-    result = list_background_processes(Path(home), thread_id=thread_id, expected_owner_id=owner_id)
+    watch_active = bool(getattr(navigation.snapshot(), "background_watch_active", False))
+    result = list_background_processes(
+        Path(home), thread_id=thread_id, active_only=not watch_active, expected_owner_id=owner_id,
+    )
     if not result["projection_ok"]:
         if _background_watch_hard_projection(result):
             raise PermissionError("background process permission or owner check failed")
