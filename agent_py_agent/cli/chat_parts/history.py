@@ -140,40 +140,10 @@ def _paired_gateway_chat_turns(
     max_turns: int,
 ) -> tuple[tuple[str, str], ...]:
     from ...agent.conversation.channels import LOCAL_CHAT_SOURCE
-    from ...agent.conversation.models import is_audit_background_transcript_entry
+    from ...agent.conversation.history_display import paired_history_messages
 
-    user_by_request: dict[str, str] = {}
-    assistant_by_request: dict[str, str] = {}
-    request_order: list[str] = []
-    for row in rows:
-        if (
-            str(getattr(row, "channel", "") or "") != LOCAL_CHAT_SOURCE
-            or is_audit_background_transcript_entry(row)
-        ):
-            continue
-        metadata = getattr(row, "metadata", {})
-        request_id = str(
-            metadata.get("gateway_request_id") if isinstance(metadata, dict) else ""
-        ).strip()
-        role = str(getattr(row, "role", "") or "").strip().lower()
-        content = str(getattr(row, "content", "") or "")
-        if not request_id or not content:
-            continue
-        if role == "user":
-            if request_id not in user_by_request:
-                request_order.append(request_id)
-            user_by_request[request_id] = content
-        elif (
-            role == "assistant"
-            and request_id in user_by_request
-            and str(metadata.get("assistant_part_id") or "final") == "final"
-        ):
-            assistant_by_request[request_id] = content
-    complete = tuple(
-        (user_by_request[request_id], assistant_by_request[request_id])
-        for request_id in request_order
-        if request_id in assistant_by_request
-    )
+    local_rows = (row for row in rows if str(getattr(row, "channel", "") or "") == LOCAL_CHAT_SOURCE)
+    complete = tuple((user, assistant) for _, user, assistant in paired_history_messages(local_rows))
     limit = max(1, int(max_turns or 1))
     return complete[-limit:]
 
