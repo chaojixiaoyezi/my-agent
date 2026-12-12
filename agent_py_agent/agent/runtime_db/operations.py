@@ -43,12 +43,6 @@ OP_SUCCEEDED = "SUCCEEDED"
 OP_FAILED = "FAILED"
 OP_CANCELLED = "CANCELLED"
 OP_UNKNOWN = "UNKNOWN"
-_OPERATION_STATES = frozenset(
-    {OP_CLAIMED, OP_EXECUTING, OP_SUCCEEDED, OP_FAILED, OP_CANCELLED, OP_UNKNOWN}
-)
-#: G.5：CANCELLED 只允许能证明 handler 未启动（handler_started_at=0）的操作。
-_CANCELLABLE_FROM = (OP_CLAIMED,)
-
 # R1-03 收口闸：agent_runs 终态单一权威（v5 六轮评审闭合）。
 # '' 是旧 /ask 路径初始值，按 created 兼容映射（迁移红线，不得误伤）。
 AGENT_RUN_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
@@ -170,9 +164,6 @@ PUB_COMMITTED = "COMMITTED"
 # R4（K 节）outbox 状态机（K.3/K.4/K.6）：
 # PENDING → IN_FLIGHT（claim 租约）→ ACKED（provider 确认）| FAILED（退避重试）
 # FAILED 重试超限 → DEAD_LETTER（可查询、可人工重放，K.6）。
-# reconcile（K.3）：provider query 确认实际副作用 —— confirmed 落 ACKED，
-# absent/unknown 回 PENDING 退避（at-least-once：宁可重发不可丢）。
-OUTBOX_PENDING = "PENDING"
 OUTBOX_IN_FLIGHT = "IN_FLIGHT"
 OUTBOX_ACKED = "ACKED"
 OUTBOX_FAILED = "FAILED"
@@ -180,10 +171,6 @@ OUTBOX_DEAD_LETTER = "DEAD_LETTER"
 
 #: K.6：投递重试上限，超限进 dead-letter（完整证据保留，可人工重放）。
 MAX_DELIVERY_ATTEMPT_COUNT = 8
-
-# inbox 状态（K.4）：重复投递由 effect_key UNIQUE 去重，只处理一次。
-INBOX_RECEIVED = "RECEIVED"
-INBOX_PROCESSED = "PROCESSED"
 
 #: 默认资源锁租期（秒）。lease 过期 ≠ 持有者死亡（G.8），reconcile 前不得
 #: 直接把资源交给第二 writer。
@@ -557,51 +544,6 @@ class RuntimeOperationsMixin:
                 f"当前={current['current_attempt_id'] if current else '?'}/"
                 f"gen={current['current_attempt_generation'] if current else '?'})"
             )
-
-    def mark_operation_unknown(
-        self,
-        operation_id: str,
-        reason: str,
-    ) -> sqlite3.Row:
-        """G.4：EXECUTING owner 消失/timeout/无法证明零副作用 → UNKNOWN。
-
-        outcome_json 保留 claim 元数据（holder/lease/resource_scopes/幂等身份），
-        reason 并入 unknown_reason 键（与 _record_from_row 读取侧一致）——整段
-        覆盖会抹掉 resource_scopes，使 settle 失败后的锁释放/标 DIRTY 拿不到
-        scope（B 切片 d 红点 + f2 sibling 撞锁）。
-        """
-        now = time.time()
-        with self._runtime_connection() as conn:
-            row = conn.execute(
-                "SELECT outcome_json FROM tool_operations WHERE operation_id = ?",
-                (operation_id,),
-            ).fetchone()
-            outcome_json = row["outcome_json"] if row is not None else None
-            updated = conn.execute(
-                """
-                UPDATE tool_operations
-                SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
-                WHERE operation_id = ? AND settled_at = 0
-                """,
-                (_unknown_operation_outcome(outcome_json, reason), now, operation_id),
-            ).rowcount
-            if updated != 1:
-                raise RuntimeConflictError(
-                    f"operation 已 settled,禁止标记 UNKNOWN: {operation_id}"
-                )
-            conn.commit()
-        row = self.get_operation(operation_id)
-        assert row is not None
-        return row
-
-    def can_reopen_operation(self, operation_id: str) -> bool:
-        """G.3：仅 CLAIMED 且 handler 未启动时可安全 reopen。"""
-        op = self.get_operation(operation_id)
-        return (
-            op is not None
-            and str(op["status"]) == OP_CLAIMED
-            and int(op["handler_started_at"]) == 0
-        )
 
     # ------------------------------------------------------------ 资源锁
     def acquire_locks(

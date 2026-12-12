@@ -36,7 +36,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage.tool_operations import (
     TOOL_OPERATION_RUNNING,
     TOOL_OPERATION_SUCCEEDED,
@@ -47,7 +46,6 @@ from agent_py_agent.agent.local_storage.tool_operations import (
     ToolOperationReopenRequest,
     new_tool_operation_holder,
 )
-from agent_py_agent.agent.runtime_db.execution_mode import ExecutionMode
 from agent_py_agent.agent.runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     ToolOperationAuthorityRequest,
@@ -249,7 +247,7 @@ def test_p3_unknown_finish_inlines_single_transaction(tmp_path, monkeypatch):
     )
     assert claim.action == "execute"
     # UNKNOWN 收尾不得走 repo 独立方法：单事务内联完成后三个断言必须成立
-    monkeypatch.setattr(repo, "mark_operation_unknown", _THROWER)
+    monkeypatch.setattr(repo, "mark_operation_unknown", _THROWER, raising=False)
     monkeypatch.setattr(repo, "release_locks", _THROWER)
     monkeypatch.setattr(repo, "mark_mutation_dirty", _THROWER)
     record = store_obj.finish_tool_operation(

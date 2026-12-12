@@ -153,30 +153,6 @@ def test_operation_cancelled_requires_not_started(ctx):
     assert cancelled["status"] == "CANCELLED"
 
 
-def test_operation_unknown(ctx):
-    chain, repo = ctx
-    op = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="run_command",
-    )
-    repo.mark_operation_executing(op["operation_id"])
-    unknown = repo.mark_operation_unknown(op["operation_id"], "owner 消失")
-    assert unknown["status"] == "UNKNOWN"
-
-
-def test_operation_reopen_only_claimed(ctx):
-    chain, repo = ctx
-    idle = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="write",
-    )
-    assert repo.can_reopen_operation(idle["operation_id"])
-    repo.mark_operation_executing(idle["operation_id"])
-    assert not repo.can_reopen_operation(idle["operation_id"])
-
-
 # ------------------------------------------------- G4 补（3.txt G4-2/3/4）
 def test_g4_mark_operation_atomic_start_gate(ctx):
     """G4 补 3：原子 start 门——create 与 mark 之间发生 takeover 也无法把
