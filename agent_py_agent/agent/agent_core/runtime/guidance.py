@@ -205,6 +205,28 @@ def _subagent_workspace_is_empty(manager):
     return empty
 
 
+def approval_watermarks(agent, params):
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    if "resolve_capability_requests" not in getattr(snapshot, "available_tool_names", ()):
+        return ()
+    if getattr(params, "context_scope", "") == "task_local":
+        # 嵌套父级不收根会话的通知，只观察自己所在的运行索引变更。
+        persistence = getattr(getattr(agent, "subagents", None), "persistence", None)
+        path = getattr(getattr(persistence, "run_index", None), "path", None)
+        return (path, Path(f"{path}-wal")) if isinstance(path, Path) else ()
+    storage = getattr(getattr(agent, "conversation_store", None), "storage", None)
+    root = getattr(storage, "wake_queue_dir", None)
+    return (root / "urgent",) if isinstance(root, Path) else ()
+
+
+def review_pending_capabilities(agent, params):
+    if not approval_watermarks(agent, params):
+        return False
+    from ..orchestration.tools.capability import review_pending_capabilities as review
+
+    return review(agent, params)
+
+
 # 函数用途: 给下一模型轮带入新消息与孩子结果，避免孙代理完成时仍按旧快照收尾。
 def inject_pending_turn_input(agent: object, params: object, *, now: float | None = None, user_input_only: bool = False) -> bool:
     """Inject user steering and structured task events at one model safe point."""
@@ -215,6 +237,15 @@ def inject_pending_turn_input(agent: object, params: object, *, now: float | Non
     if _has_unseen_direct_child_result(agent, params):
         guidance_injected = refresh_runtime_direct_children_snapshot(agent, params) or guidance_injected
     events = _task_events_not_yet_injected(params, _pending_task_events(agent, params))
+    from .turn_trigger import lifecycle_wake_trigger
+
+    trigger = lifecycle_wake_trigger(getattr(params, "turn_trigger", None))
+    nested = bool(current_subagent_run_id(agent) and any(
+        item.get("open_capability_request_count") for item in observed_direct_children(params).values()))
+    if (nested or (trigger and trigger.reason == "subagent_capability_request_open")
+            or any(event.reason == "subagent_capability_request_open" for event in events)):
+        if review_pending_capabilities(agent, params) and nested:
+            refresh_runtime_direct_children_snapshot(agent, params)
     if not events:
         return guidance_injected
     context = _render_task_events(events)

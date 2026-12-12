@@ -370,6 +370,115 @@ def test_explicit_resolution_respects_nested_write_limit(tmp_path):
         restore_current_subagent_context(agent, previous)
 
 
+@pytest.mark.parametrize("response", ["batch", "invalid", "unavailable", "blocked", "removed"])
+def test_waiting_parent_reviews_only_exact_children(tmp_path, monkeypatch, response):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input
+    from agent_py_agent.agent.conversation import auxiliary_model_call
+
+    agent, target = _host(tmp_path)
+    store = agent.conversation_store
+    thread = store.threads.get_or_create(dict(canonical_user_id="test", channel="feishu",
+        owner_id=agent.home_paths.owner_id, channel_conversation_id="review", channel_user_id="test"))
+    parent = "main-parent"
+    store.tasks.bind(dict(thread_id=thread.thread_id, task_id=parent, goal="汇总", status="active"))
+    agent._current_run_params = RunParams(request_id=parent, run_id=parent, task_id=parent)
+    children = [_child(agent, tools=["read_file"] if response == "unavailable" else None) for _ in range(2)]
+    for child in children:
+        store.tasks.bind(dict(thread_id=thread.thread_id, task_id=child.id, goal="确认", status="active"))
+        out = CapabilityRequestTool(agent).execute(dict(run_id=child.id, problem="检查高风险操作",
+            requested_tools=["write_file"], path_scope=[str(target)], risk_level="high"))
+        assert json.loads(out.output)["status"] == "OPEN"
+        if response == "blocked":
+            agent.subagents.mutate(child.id, lambda task: setattr(task, "status", "BLOCKED"))
+    calls = []
+
+    def decide(request):
+        calls.append(request)
+        assert request.tools == [] and request.run_id == parent
+        assert len(json.loads(request.prompt)["requests"]) == 2
+        if response == "removed":
+            agent.tools.disabled_tool_names.add("write_file")
+        return SimpleNamespace(text=json.dumps({"decisions": [
+            {"index": 0, "decision": "grant", "reason": "可写入已分配范围"},
+            {"index": 0 if response == "invalid" else 1, "decision": "deny", "reason": "请由父级汇总"},
+        ]}))
+
+    monkeypatch.setattr(auxiliary_model_call, "generate_auxiliary_model_response", decide)
+    params = SimpleNamespace(request_id=parent, run_id=parent, task_id=parent, attempt_id="",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=parent, wait_for_mcp=False),
+        task_attributes={"conversation_thread_id": thread.thread_id}, live_archive_state={}, tool_context=[])
+    request = SimpleNamespace(agent=agent, params=params)
+    assert store.storage.wake_queue_dir / "urgent" in tool_wait_input._input_watermark_paths(request)
+    tool_wait_input.reply_to_pending_input(request)
+    tool_wait_input.reply_to_pending_input(request)
+    assert len(calls) == (0 if response == "unavailable" else 1)
+    tasks = [agent.subagents.load(c.id) for c in children]
+    states = sorted(t.capability_requests[0].status for t in tasks)
+    if response == "removed":
+        assert "GRANTED" not in states
+    else:
+        assert states == (["CLOSED", "GRANTED"] if response in {"batch", "blocked"} else ["OPEN", "OPEN"])
+    assert sum(len(t.capability_grants) for t in tasks) == int(response in {"batch", "blocked"})
+
+
+@pytest.mark.parametrize("state", ["idle", "yielded"])
+def test_parent_review_at_model_boundary(tmp_path, monkeypatch, state):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime import guidance
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.agent_core.runtime.turn_trigger import (
+        TURN_TRIGGER_LIFECYCLE_WAKE,
+        TurnTrigger,
+    )
+    from agent_py_agent.agent.conversation import auxiliary_model_call
+    from agent_py_agent.agent.runtime_context import (
+        restore_current_subagent_context,
+        set_current_subagent_context,
+    )
+
+    agent, target = _host(tmp_path, "local")
+    manager = agent.subagents
+    parent = "main-parent"
+    if state == "yielded":
+        parent = manager.create_run(goal="汇总", thought="等待", plan=["检查"],
+            allowed_tools=["write_file", "resolve_capability_requests"], extra_write_roots=[str(target)]).id
+    child = _child(agent, parent)
+    if state == "yielded":
+        assert mark_parent_waiting_for_direct_children(manager, parent, [child.id])
+    outcome = CapabilityRequestTool(agent).execute(dict(run_id=child.id, problem="核对写入",
+        requested_tools=["write_file"], path_scope=[str(target)], risk_level="high"))
+    assert json.loads(outcome.output)["status"] == "OPEN"
+    agent._current_run_params = RunParams(request_id=parent, run_id=parent, task_id=parent)
+    calls = []
+
+    def decide(request):
+        calls.append(request)
+        return SimpleNamespace(text=json.dumps({"decisions": [{"index": 0, "decision": "deny", "reason": "由父级汇总"}]}))
+
+    monkeypatch.setattr(auxiliary_model_call, "generate_auxiliary_model_response", decide)
+    monkeypatch.setattr(guidance, "inject_pending_guidance", lambda *args, **kwargs: False)
+    params = SimpleNamespace(request_id=parent, run_id=parent, task_id=parent, attempt_id="",
+        context_scope="task_local" if state == "yielded" else "conversation",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=parent, wait_for_mcp=False),
+        task_attributes={}, live_archive_state={}, tool_context=[], runtime_injections=[],
+        turn_trigger=TurnTrigger(TURN_TRIGGER_LIFECYCLE_WAKE, reason="subagent_capability_request_open")
+        if state == "idle" else None)
+    if state == "yielded":
+        previous = set_current_subagent_context(agent, run_id=parent)
+    try:
+        guidance.refresh_runtime_direct_children_snapshot(agent, params)
+        guidance.inject_pending_turn_input(agent, params)
+        assert len(calls) == 1 and calls[0].tools == []
+        assert manager.load(child.id).capability_requests[0].status == "CLOSED"
+    finally:
+        if state == "yielded":
+            restore_current_subagent_context(agent, previous)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_authority_gap_names_next_decider(tmp_path, bind_test_subagent_run, nested):
     agent, target = _host(tmp_path)

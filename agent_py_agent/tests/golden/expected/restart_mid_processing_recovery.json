@@ -362,7 +362,7 @@
     "timestamp": 5,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "85fb6c236e126671cc00bd7e6895bc475cb7bba9fa722e0a9d71d29a81dd6bca",
+    "body_hash": "1f2d185c776faa24cdd1b1ca2e1eff882d20fdfbe30e887130e7412bce16a962",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1633,7 +1633,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。固定脚本用 agent_py_agent.runtime_sdk 的 credential_request(target, method, path_or_url)，collected 先 configure。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
