@@ -38,9 +38,7 @@ from .handoff import (
     render_compact_resume_context_block,
 )
 from .io import (
-    read_compact_apply_artifacts,
     read_compact_apply_artifacts_report,
-    read_json_object,
     read_json_object_report,
     resolve_compact_metadata_path,
 )
