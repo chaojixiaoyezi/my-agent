@@ -1,4 +1,4 @@
-"""S3 R1：按 owner 的使用账高频刷新（Gateway 调度历史片与独立 CLI 入口）、按需抽取 extract_rounds_now、工具索引增量扫描。
+"""S3 R1：按 owner 的使用账高频刷新（Gateway 调度历史片与独立 CLI 入口）、工具索引增量扫描。
 
 local/main 与飞书 scoped owner 同口径；大索引只读新追加字节，压缩换名/原地改写/截断时整份重扫一次。
 """
@@ -224,34 +224,6 @@ def test_cli_owner_maintenance_entry_refreshes_without_waiting_for_daily_retenti
     assert _rows(home, "SELECT coverage FROM usage_rounds") == [("complete",)]
 
 
-@pytest.mark.parametrize("owner", ["local", "feishu"])
-def test_extract_rounds_now_is_idempotent_and_reports_unfinished_and_unknown_runs(tmp_path, owner):
-    home = _owners(tmp_path)[owner]
-    repo = _repository(home)
-    job_id = _job(repo)
-    done = _round(repo, home, job_id, BASE, EXIT10, seconds=278)
-    running, _claim = _running(repo, home, job_id, BASE + 1200, EXIT0)
-    unknown, malformed = "srun_" + "f" * 32, "srun_not_a_run"
-    first = usage_store.extract_rounds_now(home, [done, running, unknown, malformed, done])
-    assert first == {done: "complete", running: "not_finished", unknown: "not_found", malformed: "not_found"}
-    stamp = _rows(home, "SELECT extracted_at,tool_calls FROM usage_rounds WHERE run_id=?", (done,))
-    assert stamp[0][1] == 5
-    # 再次调用不重写已抽取的轮次；owner 根目录路径与 home 对象同口径。
-    again = usage_store.extract_rounds_now(home.owner_home_dir, [done, running])
-    assert again == {done: "complete", running: "not_finished"}
-    assert _rows(home, "SELECT extracted_at,tool_calls FROM usage_rounds WHERE run_id=?", (done,)) == stamp
-    assert _rows(home, "SELECT count(*) FROM usage_invocations WHERE run_id=?", (done,)) == [(5,)]
-
-
-def test_extract_rounds_now_over_budget_leaves_pending_for_maintenance(tmp_path):
-    home = _owners(tmp_path)["feishu"]
-    repo = _repository(home)
-    run_id = _round(repo, home, _job(repo), BASE, EXIT0)
-    assert usage_store.extract_rounds_now(home, [run_id], budget_seconds=0) == {run_id: "pending"}
-    usage_store.run_owner_usage_maintenance(home, now=BASE + 600)
-    assert usage_store.extract_rounds_now(home, [run_id], budget_seconds=0) == {run_id: "complete"}
-
-
 def test_incremental_scan_reads_only_new_bytes_and_still_finds_rows_written_before_the_cursor(tmp_path, monkeypatch):
     home = _owners(tmp_path)["local"]
     repo = _repository(home)
@@ -318,27 +290,6 @@ def test_rotation_rewrite_or_truncation_falls_back_to_one_full_rescan(tmp_path, 
     marks = json.loads(_rows(home, "SELECT payload FROM usage_state WHERE key='index_marks'")[0][0])
     entry = marks["blobs/tool_outputs/index.jsonl"]
     assert entry["id"] == [path.stat().st_dev, path.stat().st_ino] and len(entry["marks"]) == 1
-
-
-def test_extract_rounds_now_never_scans_a_large_index_from_the_start(tmp_path, monkeypatch):
-    home = _owners(tmp_path)["local"]
-    repo = _repository(home)
-    job_id = _job(repo)
-    _noise(home, 700)
-    clock = _clock(monkeypatch, BASE)
-    reads = _scan_spy(monkeypatch)
-    early = _round(repo, home, job_id, BASE, EXIT0)
-    # 还没有扫描标记：需要整份扫描，按需抽取不读，留 pending 给维护拍。
-    assert usage_store.extract_rounds_now(home, [early]) == {early: "pending"}
-    assert reads == []
-    clock[0] = BASE + 600
-    usage_store.run_owner_usage_maintenance(home, now=BASE + 600)
-    size = _index(home).stat().st_size
-    late = _round(repo, home, job_id, BASE + 1800, EXIT10)
-    clock[0] = BASE + 2200
-    assert usage_store.extract_rounds_now(home, [late, early]) == {late: "complete", early: "complete"}
-    assert reads[-1][0] == size - 64 * 1024
-    assert _rows(home, "SELECT tool_calls FROM usage_rounds WHERE run_id=?", (late,)) == [(5,)]
 
 
 def test_old_sealed_segments_are_skipped_by_name():

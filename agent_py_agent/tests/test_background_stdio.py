@@ -220,7 +220,7 @@ def test_exact_activation_stop_preserves_another_activation_and_business_task(tm
         business = launch.start_background_process(base)
         hosted.append(business)
         store = ProcessSessionStore(base.store_root)
-        selected = store.request_stop_activation(scope)
+        selected = store.request_stop_with_coverage(scope).receipt
         assert [row["session_id"] for row in selected.records] == [first.record["session_id"]]
         cleanup = stop_process_session(store, selected.records[0], host_process=first.process)
         assert cleanup.confirmed

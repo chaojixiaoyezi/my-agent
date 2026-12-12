@@ -10,8 +10,6 @@ SCRIPT_EFFECTS_MEANINGS: dict[str, str] = {
 }
 # 宿主自动登记（候选固化、草稿提升、资产图采纳）显式写入的值；按 external 对待，通知里请 agent 补声明。
 SCRIPT_EFFECTS_UNDECLARED = 'undeclared'
-# 只有这三种依据能证明同一次执行可以自动重放；process_completed 说明脚本已跑完、效果已发生。
-REPLAY_SAFE_EFFECT_BASES = frozenset({'sandbox_no_network', 'declared_read_only', 'declared_idempotent'})
 
 
 class ScriptEffectsError(ValueError):
@@ -32,11 +30,6 @@ def effects_guidance() -> str:
     values = '；'.join(f'{name}：{meaning}' for name, meaning in SCRIPT_EFFECTS_MEANINGS.items())
     return (f'effects 是脚本副作用声明，取值 read_only、idempotent、external 之一（{values}）。'
             '只有脚本除了自身输出之外什么都不改时才声明 read_only；拿不准就声明 external。')
-
-
-# 函数用途: 给出补声明的一行命令，供通知、/status 与拒绝回执复用。
-def declare_effects_command(script_id: str) -> str:
-    return f'scripts update script_id={script_id} effects=read_only|idempotent|external'
 
 
 # 函数用途: 校验模型提交的 effects；required=True（新建或改了逻辑）时缺失即拒绝，不替模型补默认值。

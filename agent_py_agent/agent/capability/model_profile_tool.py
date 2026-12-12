@@ -61,7 +61,8 @@ _EMBEDDING_REFUSALS = {"PARAMETER_BOUNDARY": "TOOL_PERMISSION_DENIED", "EMBEDDIN
 _PROFILE_ID_ACTIONS = frozenset({"select", "set_default", "delete_model", "probe"})
 _PROVIDER_ID_ACTIONS = frozenset({"save_provider", "delete_provider"})
 _DESCRIPTION = (
-    "主会话管理模型。list 取编号，select 切本会话，set_default 设新会话默认。discover 列远端模型，probe 实测连接。"
+    "主会话管理模型。只查可选对话型号用 list，从 profiles 取 available=true 的项，按 model_name 去重，只回型号。"
+    "list 也取编号，select 切本会话，set_default 设新会话默认。discover 列远端模型，probe 实测连接。"
     "add 快捷新增，save_provider/save_model 保存，delete_provider 须审批。密钥只传一次，禁止复述。"
     "共享、初始和语义记忆设置仅限管理员。向量模型取 semantic_memory.choices，变更后重启生效，needs_user_choice 时请用户决定。"
 )

@@ -201,6 +201,24 @@ def _open_readonly_lock_beneath(root, parts):
     return open_readonly_file_beneath(root, parts)
 
 
+def check_readonly_asset_lock(root, parts, descriptor, *, label='资产锁'):
+    """重新打开同名锁，拒绝读取期间出现、消失或被替换的锁。"""
+    try:
+        current = _open_readonly_lock_beneath(root, parts)
+    except FileNotFoundError:
+        if descriptor is not None:
+            raise BlockingIOError(f'{label}已消失，请重试') from None
+        return
+    try:
+        if descriptor is None:
+            raise BlockingIOError(f'{label}已出现，请重试')
+        before, after = os.fstat(descriptor), os.fstat(current)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise BlockingIOError(f'{label}已变化，请重试')
+    finally:
+        os.close(current)
+
+
 # LLM: 只有显式写操作可调用create=True；逐段从授权workspace打开.agent，不resolve内部链接。
 # 函数用途: 校验或创建项目资产根，冷读缺失时仅返回词法位置。
 def workspace_asset_home(workspace_root, *, create=False):
@@ -602,23 +620,8 @@ class _AssetStore:
         finally:
             os.close(descriptor)
 
-    # LLM: 对照持有FD和nofollow重开的同名锁；无锁读取期间出生新锁、旧锁消失或换inode均失败关闭，不修改任何叶。
-    # 函数用途: 防止全局锁等待或读取期间的身份变化击穿一致性。
     def _check_readonly_lock(self, descriptor):
-        try:
-            current = _open_readonly_lock_beneath(self.owner_home, (self.collection, '.assets.lock'))
-        except FileNotFoundError:
-            if descriptor is not None:
-                raise BlockingIOError('全局资产锁已消失，请重试') from None
-            return
-        try:
-            if descriptor is None:
-                raise BlockingIOError('全局资产锁已出现，请重试')
-            expected, observed = os.fstat(descriptor), os.fstat(current)
-            if (expected.st_dev, expected.st_ino) != (observed.st_dev, observed.st_ino):
-                raise BlockingIOError('全局资产锁已变化，请重试')
-        finally:
-            os.close(current)
+        check_readonly_asset_lock(self.owner_home, (self.collection, '.assets.lock'), descriptor, label='全局资产锁')
 
     # LLM: 写者先取跨资产根锁再取原集合锁；全局只读视图只打开已有锁且拒绝未完成批量，不创建或chmod。
     # 函数用途: 为领域存储提供与实际来源匹配的读写临界区。

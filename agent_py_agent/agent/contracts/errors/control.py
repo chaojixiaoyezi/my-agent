@@ -1329,7 +1329,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'RUN_OUTCOME_UNKNOWN', 'runtime', RecoveryAction.MANUAL_REVIEW,
-        '运行结果未确认，勿重试写操作。定时轮先调 schedule(action="history", job_id=...)，沿原提醒请本人用 /schedule settle 裁决；其他运行只读核对原任务回执。',
+        '运行结果未确认，勿重试写操作。定时轮先调 schedule(action="history", job_id=...)，等本人在会话中决定后调 schedule(action="settle", job_id=..., decision=...)；其他运行只读核对原任务回执。',
     ),
     error_entry(
         'RUN_SNAPSHOT_MUST_BE_OBJECT', 'runtime',

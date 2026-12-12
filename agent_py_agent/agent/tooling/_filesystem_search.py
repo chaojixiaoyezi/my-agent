@@ -325,8 +325,10 @@ def build_search_text_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="search_text",
         description=(
-            "只在当前本地工作区搜正则，原文用 literal=true。不联网、不做语义搜索。跳过归档，8 秒未扫完须缩小 path。"
+            "在本地工作区搜正则，原文用 literal=true。默认跳过归档，8 秒未扫完须缩小 path。"
             "勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。"
+            "只问哪些文件含文字时用 files_with_matches，按要求只回文件名。"
+            "按编号查表时指定文件 path 和正文模式，匹配完整编号。已确认唯一命中且能读出字段时，只回所问字段。"
         ),
         input_schema={
             "type": "object",

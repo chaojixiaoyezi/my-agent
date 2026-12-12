@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .usage_store import usage_db_path
+from .usage_store import readonly_usage_connection
 
 _TOOL_CALL_COVERAGE = ("complete", "target")
 
@@ -28,29 +27,6 @@ def _iso(value) -> str | None:
     return datetime.fromtimestamp(float(value)).astimezone().isoformat() if value else None
 
 
-# LLM: 只读打开（mode=ro），库不存在、不是常规文件或使用账表不存在时给出 None；连接退出即关闭。
-# 函数用途: 取得本 owner 使用账的只读连接。
-@contextmanager
-def _reader(owner_home):
-    from ..io.sqlite_pool import open_budgeted_sqlite
-
-    path = usage_db_path(owner_home)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        yield None
-        return
-    if not path.is_file() or path.is_symlink() or info.st_size == 0:
-        yield None
-        return
-    with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
-        try:
-            ready = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_skill_outcomes'").fetchone()
-        except sqlite3.Error:
-            ready = None
-        yield conn if ready else None
-
-
 # LLM: 平均值保留 1 位小数，分母为 0 时给 0；占比保留 4 位小数。
 # 函数用途: 安全求均值。
 def _avg(total, count, digits=1) -> float:
@@ -66,7 +42,7 @@ def monitor_usage(owner_home, job_id, *, window_days=7, now=None) -> dict:
     empty = {"job_id": job_id, "window_days": window_days, "rounds": 0, "avg_seconds": 0.0, "avg_tool_calls": 0.0,
              "by_outcome": [], "command_mix": {"fixed_script": 0.0, "adhoc_inline": 0.0, "template": 0.0},
              "same_round_retries": 0, "coverage": {"rounds_extracted": 0, "rounds_pending": 0, "rounds_without_calls": 0}}
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return empty
         rows = conn.execute(
@@ -118,7 +94,7 @@ def asset_usage(owner_home, kind, asset_id, *, window_days=7, now=None) -> dict:
         return _skill_usage(owner_home, asset_id, since, current, window_days)
     result = {"kind": kind, "id": asset_id, "window_days": window_days, "runs": 0, "failures": 0, "last_status": "",
               "by_monitor": [], "fingerprint_hits": 0}
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return result
         rows = conn.execute("SELECT source,job_id,count,failures,outcome,ended_at FROM run_asset_usage "
@@ -153,7 +129,7 @@ def _skill_usage(owner_home, skill_id, since, current, window_days) -> dict:
     result = {"kind": "skill", "id": skill_id, "window_days": window_days, "carried_injections": 0, "active_uses": 0,
               "distinct_tasks": 0, "helped": 0, "hurt": 0, "lifecycle": lifecycle,
               "last_active_use_at": None, "by_version": []}
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return result
         events = conn.execute("SELECT event,task_key,version,at FROM usage_skill_events WHERE skill_id=? AND at>=? "
@@ -202,33 +178,12 @@ def _skill_lifecycle(owner_home, skill_id) -> tuple[dict | None, dict[str, str]]
              "uses_to_establish": uses_to_establish(maint)}, names)
 
 
-# LLM: "高频"排行口径：按窗口内主动使用涉及的不同任务数降序，再按主动使用次数降序、skill 名升序；
-#   只统计有过主动使用的 skill，携带注入只作附带数字、不参与排序。最多 limit 项。
-# 函数用途: 给出 skill 高频排行。
-def frequent_skills(owner_home, *, window_days=7, now=None, limit=50) -> list[dict]:
-    from .usage_store import _ACTIVE_SKILL_EVENTS, _CARRIED_SKILL_EVENTS
-
-    since, current = _window(window_days, now)
-    active = ",".join(f"'{event}'" for event in sorted(_ACTIVE_SKILL_EVENTS))
-    carried = ",".join(f"'{event}'" for event in sorted(_CARRIED_SKILL_EVENTS))
-    with _reader(owner_home) as conn:
-        if conn is None:
-            return []
-        rows = conn.execute(
-            f"SELECT skill_id,count(DISTINCT CASE WHEN event IN ({active}) AND task_key<>'' THEN task_key END) AS tasks,"
-            f"sum(event IN ({active})) AS uses,sum(event IN ({carried})) FROM usage_skill_events "
-            "WHERE at>=? AND at<=? GROUP BY skill_id HAVING uses>0 ORDER BY tasks DESC, uses DESC, skill_id LIMIT ?",
-            (since, current, int(limit))).fetchall()
-    return [{"id": skill_id, "distinct_tasks": tasks, "active_uses": uses, "carried_injections": carried_count}
-            for skill_id, tasks, uses, carried_count in rows]
-
-
 # LLM: 汇总一个监控在窗口内观察到的已登记资产与未登记指纹（执行器镜像行不属于任何监控，不出现）；
 #   每项给出出现次数与涉及轮次数，按轮次数、次数降序，最多 limit 项。
 # 函数用途: 列出监控实际用到的资产与指纹，供描述引用与候选使用。
 def observed_refs(owner_home, job_id, *, window_days=3, now=None, limit=500) -> list[dict]:
     since, current = _window(window_days, now)
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return []
         rows = conn.execute(
@@ -246,7 +201,7 @@ def observed_refs(owner_home, job_id, *, window_days=3, now=None, limit=500) -> 
 # 函数用途: 列出监控每个执行指纹的跨轮次统计。
 def fingerprint_rounds(owner_home, job_id, *, window_days=3, now=None, limit=500) -> list[dict]:
     since, current = _window(window_days, now)
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return []
         rows = conn.execute(
@@ -271,7 +226,7 @@ def fingerprint_rounds(owner_home, job_id, *, window_days=3, now=None, limit=500
 # LLM: 单轮调用按原发生顺序返回（主记录与同一调用里的附加脚本记录都在内）；是 Wave 2 影子运行对比的输入。
 # 函数用途: 返回一轮定时执行的有序调用序列。
 def round_invocations(owner_home, run_id) -> list[dict]:
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return []
         rows = conn.execute("SELECT kind,fingerprint,path,content_sha256,args,exit_code,started_at,asset_id "
@@ -285,7 +240,7 @@ def round_invocations(owner_home, run_id) -> list[dict]:
 #   新到旧去重。早期构建的表没有 cwd 列、库或表不存在时返回空列表。
 # 函数用途: 返回某监控调用某个脚本/文档时用过的工作目录，供 S5 自动固化找源文件。
 def invocation_dirs(owner_home, job_id, path, content_sha256, *, limit=64) -> list[str]:
-    with _reader(owner_home) as conn:
+    with readonly_usage_connection(owner_home) as conn:
         if conn is None:
             return []
         try:

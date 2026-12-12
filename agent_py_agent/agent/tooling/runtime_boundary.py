@@ -71,7 +71,7 @@ def exact_read_boundary_error(
     if allowed is None:
         return ""
     target = _resolved_path(arguments.get("path", "."), workspace_root)
-    if target is not None and any(_is_relative_to(target, root) for root in allowed):
+    if target is not None and any(target.is_relative_to(root) for root in allowed):
         return ""
     return "只能读取当前任务结构化授权的输入或本 run 工作目录。"
 
@@ -164,7 +164,7 @@ def _model_owner_home_alias_path(
         candidate = owner_root.joinpath(*suffix_parts).resolve(strict=False)
     except (OSError, RuntimeError, ValueError):
         return ""
-    if not _is_relative_to(candidate, owner_root):
+    if not candidate.is_relative_to(owner_root):
         return ""
     return str(candidate)
 
@@ -213,14 +213,6 @@ def _resolved_path(raw: object, workspace_root: Path) -> Path | None:
         return path.resolve(strict=False)
     except (OSError, RuntimeError):
         return None
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 # LLM: 非文件工具（如委托约束）同样会收到模型复用的展示别名；只按调用方给定的 owner 家目录还原，不授予权限。

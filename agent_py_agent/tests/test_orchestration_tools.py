@@ -121,6 +121,7 @@ def test_create_subagents_inherits_current_task_workspace(tmp_path):
 # LLM: 开关改为实时门控，不改变子代理工具的执行授权上界或恢复已删的旧工具。
 # 函数用途: 验证关闭子代理时快照和模型目录均不开放编排工具。
 def test_subagent_tools_are_unavailable_when_subagents_disabled(tmp_path):
+    from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
 
@@ -141,6 +142,10 @@ def test_subagent_tools_are_unavailable_when_subagents_disabled(tmp_path):
     for name in ("create_subagents", "list_agents", "cancel_subagents", "send_guidance"):
         assert (name, "TOOL_UNAVAILABLE", "disabled by enable_subagents") in snapshot.unavailable_tools
     assert hidden.isdisjoint({spec.name for spec in agent.tools.specs(include_orchestration=True)})
+    refusal = CreateSubagentsTool(agent).execute({"items": [{"goal": "独立核对"}]})
+    assert not refusal.ok and refusal.error_code == "TOOL_UNAVAILABLE"
+    assert refusal.effect_outcome == "not_started"
+    assert "必须由子代理独立完成" in refusal.output
 
 
 def test_model_surface_has_no_manual_subagent_dispatch_tools(tmp_path):

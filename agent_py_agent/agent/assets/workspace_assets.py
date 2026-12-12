@@ -43,6 +43,7 @@ from . import (
     asset_root_reading,
     asset_writer_holds_generation,
     bounded_asset_locks,
+    check_readonly_asset_lock,
     flock_shared_bounded,
     next_asset_revision,
     note_asset_root_changed,
@@ -152,35 +153,16 @@ def _read_lock_file(root, parts, root_lock):
             flock_shared_bounded(descriptor)
         elif descriptor is not None:
             _flock_shared_descriptor(descriptor)
-        _check_lock(root, parts, descriptor)
+        check_readonly_asset_lock(root, parts, descriptor)
         try:
             with asset_root_reading(root) if root_lock else nullcontext():
                 yield
         finally:
-            _check_lock(root, parts, descriptor)
+            check_readonly_asset_lock(root, parts, descriptor)
     finally:
         if descriptor is not None:
             _funlock_descriptor(descriptor)
             os.close(descriptor)
-
-
-# LLM: 锁的存在与身份是机械观察，不能凭文件名或正文把未持有的锁当成一致快照。
-# 函数用途: 核对只读锁尚为同一单链接普通文件。
-def _check_lock(root, parts, descriptor):
-    try:
-        current = _open_readonly_lock_beneath(root, parts)
-    except FileNotFoundError:
-        if descriptor is not None:
-            raise BlockingIOError('资产锁已消失，请重试') from None
-        return
-    try:
-        if descriptor is None:
-            raise BlockingIOError('资产锁已出现，请重试')
-        before, after = os.fstat(descriptor), os.fstat(current)
-        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            raise BlockingIOError('资产锁已变化，请重试')
-    finally:
-        os.close(current)
 
 
 # LLM: 内部视图不运行Store构造器，避免mkdir；领域解码与已有Store相同，所有写口保持禁止。

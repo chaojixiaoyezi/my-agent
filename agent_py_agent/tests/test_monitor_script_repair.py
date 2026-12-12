@@ -8,7 +8,8 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.script_store import ScriptStore, _logic_ref, read_script_repair
+from agent_py_agent.agent.assets.revision_history import read_script_repair
+from agent_py_agent.agent.assets.script_store import ScriptStore, _logic_ref
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.conversation import (

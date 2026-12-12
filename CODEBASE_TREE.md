@@ -1496,7 +1496,7 @@ agent_py_agent/
 |   |-- lookup.py # 监控和固定脚本查询共用的分页与续页回执
 |   |-- monitor_adapter.py # 只读投影监控计划、引用与旧绑定，独立旧绑定显示为停用
 |   |-- script_effects.py # 脚本副作用声明 effects 词表与启动后失败的效果裁决（确定失败/结果未确认）
-|   |-- script_store.py # Owner 固定脚本原子存储与监控修复待确认记录
+|   |-- script_store.py # Owner 固定脚本原子存储
 |   |-- skill_adapter.py # Owner Skill frontmatter 向统一 AssetDescriptor 适配
 |   |-- topology.py # Monitor/Workflow/Script/Skill 自由组合拓扑图与环路检测
 |   `-- workflow_store.py # 旧工作流的只读覆盖目录和步骤查询
@@ -1983,7 +1983,8 @@ agent_py_agent/
 |-- agent_py_agent/agent/conversation/input_tool_boundary.py # 归档后退出待输入工作片
 |-- agent_py_agent/agent/conversation/task_rejected_actions.py # 原任务准确审批拒绝结果
 |-- agent_py_agent/agent/user_space/task_credential_schema.py # 私人密文字段及有效期合同
-|-- agent_py_agent/agent/user_space/task_credential_http.py # 原宿主HTTP的引用登录、会话与签名
+|-- agent_py_agent/agent/user_space/task_credential_http.py # 宿主同源登录、可选登录页令牌预取、会话与签名
+|-- agent_py_agent/agent/user_space/task_credential_cookies.py # 登录和业务响应的同源 Cookie 轮换、路径与有效期
 |-- agent_py_agent/agent/user_space/feishu_oauth.py # 当前本人授权、密文token和刷新
 |-- agent_py_agent/agent/user_space/feishu_authorization.py # 飞书功能权限、应用后台链接与本人授权配置事实
 |-- agent_py_agent/agent/adapter/feishu_user_history.py # 本人OAuth可见私聊/群会话发现与有界历史读取
@@ -2006,6 +2007,7 @@ agent_py_agent/
 |-- agent_py_agent/tests/test_task_input_capacity.py # 原TaskStore锁内并发32容量和拒绝回滚
 |-- agent_py_agent/tests/test_im_task_input_status.py # 同源状态区分运行、待输入和子阻塞
 |-- agent_py_agent/tests/test_task_credential_http.py # 引用登录、CSRF、签名和同源边界
+|-- agent_py_agent/tests/test_task_credential_preflight.py # 两步登录、会话轮换、同源拒绝与脱敏
 |-- agent_py_agent/tests/test_feishu_cli_backend.py # 私有运输、停止与未知写入
 |-- agent_py_agent/tests/test_feishu_oauth.py # 本人授权回调、撤销与身份负例
 |-- agent_py_agent/tests/test_feishu_oauth_intranet.py # 内网回调规则、仅回调监听与私聊粘贴回调地址
@@ -2299,7 +2301,7 @@ agent_py_agent/
 |   |   |-- asset_dependents.py # 结构化资产依赖反查、监控引用投影及更新 CAS 预检
 |   |   |-- asset_metadata.py # 资产归属和触发提示归一、宿主管理字段剥离，不授予执行权限
 |   |   |-- pitfalls.py # 按资产 ID 维护已知陷阱侧账本，不修改描述符或发布版本
-|   |   `-- revision_history.py # 已知问题的侧账本与提炼草稿维护
+|   |   `-- revision_history.py # 监控修复草稿、已知问题侧账本与提炼草稿维护
 |   |-- capability/
 |   |   |-- asset_evolution_replay.py # 候选依赖回放闸，原始输入只用于临时 stage，回执不携快照正文
 |   |   |-- inbound_indicators.py # 有界提取入站指标供方法软推荐，不读取附件或执行动作

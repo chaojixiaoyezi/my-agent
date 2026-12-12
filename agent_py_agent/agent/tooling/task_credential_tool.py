@@ -47,19 +47,23 @@ class RequestCredentialsTool(BaseTool):
         self.model_spec = ToolModelSpec(name='request_credentials', description=(
             '用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。'
             'authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。'
-            '被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。'
-            '已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。'
-            '群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。'
+            '被拒按提示修正，保留url和access_scope，改范围先告知用户。'
+            '已有credential_ref用status查安全状态和别名。仅有别名无法核实，未获授权也不能判定不存在。只查询时不发卡。'
+            'find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。'
+            '群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。'
             'web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。'
-            '无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。'),
+            '无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。'
+            'collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。'),
             input_schema={'type':'object','properties':{'url':{'type':'string','description':'find须提供真实目标URL，按同origin发现；不得编造占位URL代查已有引用，已有ref用status。'}, 'authentication':{'type':'string','enum':['collected','basic','bearer','header','login','signature'],'description':'认证注入方案枚举：collected安全保存原始秘密字段（可直接传给run_command的credential_ref、browser-lite的fill(credential_ref,field)，或configure后再交web_fetch）；basic/bearer/header/login/signature由宿主向同origin请求注入秘密。'},
             'collection_mode':{'type':'string','enum':['username_password','password'], 'description':'常规账号密码或仅密码使用本项；宿主自动生成相应秘密字段，以及缺失的目标链接、可选名称和备注。'},'header_name':{'type':'string','description':'HTTP认证请求头名称（默认Authorization；如authentication=header时可填X-API-Key等单行头名）。'},'job_id':{'type':'string','description':'可选。绑定当前请求者名下已存在定时监控任务的精确job_id。'},
-            'fields':{'type':'array','description':'需要自定义秘密字段时才传；常规账号密码优先使用collection_mode。目标链接、可选名称和备注由宿主表单提供，不要在此重复声明。', 'items':{'type':'object','properties':{'name':{'type':'string','description':'自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。'},'label':{'type':'string','description':'安全输入卡向用户展示的可读字段标题（如API密钥）。'}},'required':['name','label'],'additionalProperties':False}},
-            'auth_config':{'type':'object','properties':{'body_encoding':{'type':'string','enum':['json','form'],'default':'json','description':'仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。'}},'description':'可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。'},'ttl_seconds':{
+            'fields':{'type':'array','description':'需要自定义秘密字段时才传；常规账号密码优先使用collection_mode。目标链接、可选名称和备注由宿主表单提供，不要在此重复声明。', 'items':{'type':'object','properties':{'name':{'type':'string','description':'字段名，如api_key，勿填秘密。'},'label':{'type':'string','description':'卡片字段标题。'}},'required':['name','label'],'additionalProperties':False}},
+            'auth_config':{'type':'object','properties':{'body_encoding':{'type':'string','enum':['json','form'],'default':'json','description':'登录编码，默认json。'},
+                'preflight':{'type':'object','description':'两步登录先GET同源url。用hidden_input（隐藏框名）、header（响应头名）或json_path（字段名数组）取令牌，随Cookie提交到body_field指定的字段。'}},
+                'description':'勿填秘密。login填同源url、body_fields映射及cookies=true或token_path。signature填签名配置。'},'ttl_seconds':{
                 VALIDATION_HINT_KEY:TTL_HINT.format(maximum=31536000),
                 'type':'integer','minimum':0,'maximum':31536000,'anyOf':[{'maximum':0},{'minimum':60}],
                 'description':'保存后有效秒数为 0 或 60 到 31536000 的整数。0 持续复用到认证拒绝或撤销。个人长期使用请保留 url 和 access_scope=owner，省略 ttl_seconds。不改变填写期限。'},
-            'operation':{'type':'string','enum':['request','status','update','configure','revoke','list','find','share'],'description':'凭据操作枚举：request发安全输入卡（缺省默认）、find按真实URL同origin查找可用引用、list列已授权引用、status查credential_ref状态、configure为已存引用绑定认证方案、update更新原引用、share共享本人旧群卡、revoke撤销引用。'},'credential_ref':{'type':'string','description':'宿主返回的不透明引用，不是账号、密码或其它内容；查询原卡保存状态用status。find不能携带本字段。'},
+            'operation':{'type':'string','enum':['request','status','update','configure','revoke','list','find','share'],'description':'request发卡（默认）、find按URL查引用、list列已授权引用、status按引用查状态和别名、configure绑认证、update更新、share共享本人旧群卡、revoke撤销。'},'credential_ref':{'type':'string','description':'宿主返回的不透明引用，status必填，find不能携带。'},
             'credential_name':{'type':'string','description':'find可选名称筛选；名称只是查找元数据，不能扩大权限。'},
             'alias':{VALIDATION_HINT_KEY:ALIAS_HINT,'type':'string','pattern':'^[a-z0-9][a-z0-9._-]{0,63}$','description':'request/update可选系统别名（如ops-log-portal），任务可用credential_target按别名复用本空间凭据。'},
             'expiry_warning_seconds':{VALIDATION_HINT_KEY:EXPIRY_WARNING_HINT,'type':'integer','minimum':0,'maximum':31536000,'description':'可选：到期前多少秒提醒本空间管理员。'},

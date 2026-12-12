@@ -400,7 +400,7 @@ def _build_bwrap_base_argv(spec: SandboxSpec) -> list[str]:
             "/dev",
         ]
         if spec.write_scope_denied_roots:
-            _append_write_scope_mounts(argv, _normalized_write_roots(spec.write_roots, preserve_nested=True), spec.write_scope_denied_roots)
+            _append_write_scope_mounts(argv, _normalized_roots(spec.write_roots, preserve_nested=True), spec.write_scope_denied_roots)
         _append_readonly_mounts(argv, spec.read_only_paths)
         _append_hidden_mounts(argv, spec.hidden_paths)
         argv += ["--chdir", str(spec.workspace)]
@@ -439,9 +439,9 @@ def _build_bwrap_base_argv(spec: SandboxSpec) -> list[str]:
     for ro in _NETWORK_RO_FILES:  # DNS + TLS 证书,外网/https 必需
         if Path(ro).exists():
             argv += ["--ro-bind", ro, ro]
-    write_roots = _normalized_write_roots(spec.write_roots, preserve_nested=bool(spec.write_scope_denied_roots))
-    read_roots = _normalized_read_roots(
-        spec.public_ro_roots, spec.preserve_public_read_root_aliases
+    write_roots = _normalized_roots(spec.write_roots, preserve_nested=bool(spec.write_scope_denied_roots))
+    read_roots = _normalized_roots(
+        spec.public_ro_roots, preserve_nested=spec.preserve_public_read_root_aliases
     )
     # 会话运行时 的 split filesystem policy 同样先给进程可读根，再只对明确 writable roots
     # 开写权限。顺序不能反：read root 可以是 write root 的父目录。
@@ -525,10 +525,10 @@ def _allowlist_root_argv(bwrap: str, spec: SandboxSpec) -> list[str]:
     _append_allowlist_scaffold(argv, mount_roots)
     argv += ["--dev", "/dev", *_proc_mount_args()]
     _append_allowlist_system_mounts(argv, spec.system_read_roots)
-    for root in _preserved_read_roots(spec.public_ro_roots):
+    for root in _normalized_roots(spec.public_ro_roots, preserve_nested=True):
         if root.exists():
             argv += ["--ro-bind", str(root), str(root)]
-    _append_write_scope_mounts(argv, _normalized_write_roots(spec.write_roots, preserve_nested=bool(spec.write_scope_denied_roots)), spec.write_scope_denied_roots)
+    _append_write_scope_mounts(argv, _normalized_roots(spec.write_roots, preserve_nested=bool(spec.write_scope_denied_roots)), spec.write_scope_denied_roots)
     _append_allowlist_symlink_aliases(argv, spec)
     _append_hidden_mounts(argv, spec.hidden_paths)
     _append_readonly_mounts(argv, spec.read_only_paths)
@@ -572,8 +572,8 @@ def _append_allowlist_system_mounts(argv: list[str], roots: tuple[Path, ...]) ->
 def _append_allowlist_symlink_aliases(argv: list[str], spec: SandboxSpec) -> None:
     roots = (*spec.public_ro_roots, *(spec.write_roots or ()))
     mounted_directories = [
-        root for root in (*spec.system_read_roots, *_preserved_read_roots(spec.public_ro_roots),
-                          *_normalized_write_roots(spec.write_roots))
+        root for root in (*spec.system_read_roots, *_normalized_roots(spec.public_ro_roots, preserve_nested=True),
+                          *_normalized_roots(spec.write_roots))
         if Path(root).is_dir()
     ]
     for target, alias in _symlink_root_aliases(roots):
@@ -634,7 +634,7 @@ def _read_only_root_argv(bwrap: str, spec: SandboxSpec) -> list[str]:
         "--ro-bind", "/", "/", "--dev", "/dev", *_proc_mount_args(),
     ]
     _append_hidden_root_remounts(argv, spec)
-    _append_write_scope_mounts(argv, _normalized_write_roots(spec.write_roots, preserve_nested=bool(spec.write_scope_denied_roots)), spec.write_scope_denied_roots)
+    _append_write_scope_mounts(argv, _normalized_roots(spec.write_roots, preserve_nested=bool(spec.write_scope_denied_roots)), spec.write_scope_denied_roots)
     _append_symlink_aliases(argv, spec)
     _append_readonly_mounts(argv, spec.read_only_paths)
     argv += ["--chdir", str(spec.workspace)]
@@ -645,23 +645,22 @@ def _read_only_root_argv(bwrap: str, spec: SandboxSpec) -> list[str]:
 #   符号链接别名以 --symlink 重建，写根仍按原权限挂回。allowlist 独立走 _allowlist_root_argv，不修改本路径。
 # 函数用途: 在 hide_home 的整根只读视图里隐藏指定根，再恢复插件工作目录和授权读根。
 def _append_hidden_root_remounts(argv: list[str], spec: SandboxSpec) -> None:
-    hidden = _normalized_read_roots(spec.hidden_paths)
+    hidden = _normalized_roots(spec.hidden_paths)
     if not hidden:
         return
     for root in hidden:
         if root.is_dir():
             argv += ["--tmpfs", str(root)]
-    reexpose = (spec.workspace, *_normalized_read_roots(
-        spec.public_ro_roots, spec.preserve_public_read_root_aliases
+    reexpose = (spec.workspace, *_normalized_roots(
+        spec.public_ro_roots, preserve_nested=spec.preserve_public_read_root_aliases
     ))
     for path in reexpose:
         if path.exists():
             argv += ["--ro-bind", str(path), str(path)]
 
 
-# LLM: 有祖先禁止规则时不得合并窄授权，否则编译后会失去覆盖该禁止的事实；无禁止时保留原简化。
-# 函数用途: 规范化 Linux 写挂载根，按实际边界决定是否保留父子根。
-def _normalized_write_roots(raw_roots: tuple[Path, ...] | None, *, preserve_nested: bool = False) -> tuple[Path, ...]:
+# 收窄读需要恢复每个授权别名，写入遇到祖先禁令时也须保留子根。
+def _normalized_roots(raw_roots: tuple[Path, ...] | None, *, preserve_nested: bool = False) -> tuple[Path, ...]:
     if raw_roots is None:
         return ()
     roots: list[Path] = []
@@ -679,29 +678,6 @@ def _normalized_write_roots(raw_roots: tuple[Path, ...] | None, *, preserve_nest
             continue
         roots = [existing for existing in roots if not _is_relative_to(existing, root)]
         roots.append(root)
-    return tuple(roots)
-
-
-def _normalized_read_roots(
-    raw_roots: tuple[Path, ...], preserve_aliases: bool = False
-) -> tuple[Path, ...]:
-    # LLM: 标准 shell 读根按 realpath 合并；收窄读保留每个授权根的真实目标，别名由统一 symlink helper 重建。
-    # 函数用途: 规范只读挂载根，并在受限形态下避免把别名当作挂载目标。
-    if preserve_aliases:
-        return _preserved_read_roots(raw_roots)
-    return _canonical_read_roots(raw_roots)
-
-
-# LLM: symlink destination 不能作为 bwrap bind mount 目标；收窄读只挂 strict realpath，入口另用 --symlink 恢复。
-# 函数用途: 得到不包含符号链接目的地的受限只读挂载根。
-def _preserved_read_roots(raw_roots: tuple[Path, ...]) -> tuple[Path, ...]:
-    roots: list[Path] = []
-    for raw in raw_roots:
-        try:
-            resolved = Path(raw).expanduser().resolve(strict=False)
-        except (OSError, RuntimeError):
-            continue
-        roots = list(dict.fromkeys((*roots, resolved)))
     return tuple(roots)
 
 
@@ -729,24 +705,6 @@ def _append_symlink_aliases(argv: list[str], spec: SandboxSpec) -> None:
     roots = (*spec.public_ro_roots, *(spec.write_roots or ()))
     for target, alias in _symlink_root_aliases(roots):
         argv += ["--symlink", str(target), str(alias)]
-
-
-# LLM: 非收窄读调用沿用 realpath 祖先合并，保持已有 bwrap shell 挂载集合不变。
-# 函数用途: 合并普通只读根中的重复路径与子根。
-def _canonical_read_roots(raw_roots: tuple[Path, ...]) -> tuple[Path, ...]:
-    roots: list[Path] = []
-    for raw in raw_roots:
-        try:
-            root = Path(raw).expanduser().resolve(strict=False)
-        except (OSError, RuntimeError):
-            continue
-        if any(_is_relative_to(root, existing) for existing in roots):
-            continue
-        roots = [existing for existing in roots if not _is_relative_to(existing, root)]
-        roots.append(root)
-    return tuple(roots)
-
-
 
 
 # LLM: 普通拒写只收紧已可见的同源挂载，不能增加读权；祖先RO重挂保留已有效的隐藏与窄授权，不创建宿主文件。
@@ -934,7 +892,7 @@ def _record_mount_overlap_index(
         latest_in_subtree[parent_str] = index
 
 
-# LLM: 按精确/子树最新下标直接定位与 _readonly_mount_unchanged 逆序扫描完全一致的首个交叠挂载。
+# LLM: 按精确路径和子树的最新下标定位最后一个交叠挂载。
 # 函数用途: 用路径深度级查表判断只读保护路径是否已被同次挂载覆盖且未发生子挂载变更。
 def _readonly_mount_unchanged_indexed(
     path_str: str,
@@ -961,22 +919,6 @@ def _readonly_mount_unchanged_indexed(
         and not mount.alias
         and mount.arguments == ("--ro-bind", target_str, target_str)
     )
-
-
-# LLM: 只去重精确原参或同源硬RO祖先；逆序遇首个交叠后停止，后发RW、异源RO、alias或空覆盖均不能证明子树未变。
-# 函数用途: 核对精确或祖先覆盖是否仍生效，避免冗余挂载又不漏掉需要重新加固的子树。
-def _readonly_mount_unchanged(path: Path, arguments: tuple[str, str, str], mounts: Sequence[_MountProjection]) -> bool:
-    for mount in reversed(mounts):
-        if _lexically_within(mount.target, path) or _lexically_within(path, mount.target):
-            if mount.target == path and mount.arguments == arguments:
-                return True
-            if (arguments == ("--ro-bind", str(path), str(path))
-                    and _lexically_within(path, mount.target)
-                    and not mount.writable and not mount.alias
-                    and mount.arguments == ("--ro-bind", str(mount.target), str(mount.target))):
-                return True
-            return False
-    return False
 
 
 # LLM: 对非软链接隐藏目录复用已解析父目录，避免对每个Owner的托管子目录重复逐级realpath；软链接仍完整resolve并核验目标为目录。
@@ -1772,7 +1714,7 @@ def _defer_strict_hidden_mounts(argv: list[str], spec: SandboxSpec) -> None:
 # LLM: 末尾普通deny与首次挂载共用可见性闸，不重露根或tmpfs；更窄明确授权仍保留，绝对readonly与最终严格隐藏不变。
 # 函数用途: 在人格加固后收束原写边界和隐藏范围，所有恢复仅消费同次已挂视图。
 def _append_final_mount_protections(argv: list[str], spec: SandboxSpec) -> None:
-    allowed = _normalized_write_roots(spec.write_roots, preserve_nested=True)
+    allowed = _normalized_roots(spec.write_roots, preserve_nested=True)
     for path, writable in ordered_write_scope_roots(allowed, spec.write_scope_denied_roots):
         if not writable and path.exists() and _scope_readonly_mount_visible(path, argv):
             _append_mount_preserving_children(argv, ("--ro-bind", str(path), str(path)))

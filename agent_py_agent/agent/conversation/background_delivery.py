@@ -1602,6 +1602,21 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
+    results = {}
+    creator_notices = [item for item in pending if item.get('event') == 'creator_pause']
+    if creator_notices:
+        from ..scheduler.thread_fallback import creator_pause_route
+        destination = creator_pause_route(agent.scheduler_repository, agent.conversation_store, job)
+        for item in creator_notices:
+            if expected_thread_id and destination and destination[0].thread_id != expected_thread_id:
+                continue
+            key = item['notice_id']
+            routed = {**item, 'dispatch_key': f"monitor-attention:{job['job_id']}:{key}"}
+            results[key] = (_deliver_attention(agent, service, job, routed, destination, decision=True, exact_local=True)
+                            if destination else 'no_route')
+        pending = [item for item in pending if item.get('event') != 'creator_pause']
+        if not pending:
+            return results
     ordinary = (attention_routes(agent, job, decision=selection is not None)
                 if any(n['event'] != 'delivery_failed' for n in pending) else {})
     failures = (_delivery_failure_routes(agent, job) if any(n['event'] == 'delivery_failed' for n in pending) else {})
@@ -1609,8 +1624,7 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
         ordinary = {expected_route: ordinary.get(expected_route)}
     destinations = [dest for dest in (*ordinary.values(), *failures.values()) if dest]
     if expected_thread_id and destinations and not any(dest[0].thread_id == expected_thread_id for dest in destinations):
-        return {}
-    results = {}
+        return results
     for item in pending:
         owner_only = item['event'] == 'delivery_failed'
         explicit = not owner_only and bool((job.get('delivery') or {}).get('targets'))

@@ -1,6 +1,7 @@
-"""已知问题的侧账本与提炼草稿维护。"""
+"""监控修复草稿、已知问题侧账本与提炼草稿维护。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import stat
@@ -16,6 +17,7 @@ from . import (
     locked_json_path,
     read_bytes_beneath,
     safe_asset_id,
+    unlink_file_beneath,
     write_text_atomic_beneath,
 )
 
@@ -86,6 +88,49 @@ def _single_line(text, *, limit):
     return ' '.join(''.join(char for char in text
                            if not unicodedata.category(char).startswith('C')
                            and char not in '\u2028\u2029').split())[:limit].strip()
+
+
+# 调用方沿用脚本管理写锁。每个脚本只有一个待确认槽，不读取或覆盖旧版本库的草稿。
+def _repair_parts(script_id):
+    digest = hashlib.sha256(safe_asset_id(script_id).encode()).hexdigest()
+    return ('data', 'asset_evolution', 'script_repairs', digest[:2], digest + '.json')
+
+
+def _repair_refs(raw, code):
+    return {'payload_blob': hashlib.sha256(raw).hexdigest(), 'code_sha256': hashlib.sha256(code.encode()).hexdigest()}
+
+
+def save_script_repair(home, script_id, payload, code):
+    text = json.dumps({'script_id': script_id, 'payload': payload, 'code': code},
+                      ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    raw = text.encode()
+    if len(raw) > MAX_ASSET_BYTES:
+        raise ValueError('修复草稿超过脚本大小上限，未暂存。请精简脚本后再提交。')
+    write_text_atomic_beneath(home, _repair_parts(script_id), text)
+    return _repair_refs(raw, code)
+
+
+def read_script_repair(home, script_id):
+    raw = read_bytes_beneath(home, _repair_parts(script_id), max_bytes=MAX_ASSET_BYTES)
+    if raw is None:
+        return None, {}
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get('script_id') != script_id
+            or not isinstance(value.get('code'), str) or not isinstance(value.get('payload'), dict)):
+        raise ValueError('修复草稿与脚本不符或内容损坏，未修改。请核对当前脚本和监控。')
+    code = value['code']
+    return {**_repair_refs(raw, code), 'code': code}, value['payload']
+
+
+def delete_draft(owner_home, kind, asset_id, *, expected) -> bool:
+    """脚本管理写锁内只清理本次决定对应的修复草稿，保留旧版本库和后来的提案。"""
+    if kind != 'script':
+        raise ValueError('仅可清理固定脚本的监控修复草稿')
+    current, _ = read_script_repair(owner_home, asset_id)
+    if not current or any(current[key] != expected.get(key) for key in ('payload_blob', 'code_sha256')):
+        return False
+    unlink_file_beneath(owner_home, _repair_parts(asset_id))
+    return True
 
 
 # 资产辅助状态完整扫描后再次扫描的最小间隔秒数。

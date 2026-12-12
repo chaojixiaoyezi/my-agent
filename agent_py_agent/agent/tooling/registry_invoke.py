@@ -898,14 +898,6 @@ def _path_matches_boundary_refs(target: Path, refs: object, workspace_root: Path
     return False
 
 
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
 def _is_same_path(left: Path, right: Path) -> bool:
     return left.resolve(strict=False) == right.resolve(strict=False)
 

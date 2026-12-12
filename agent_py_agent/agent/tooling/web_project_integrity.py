@@ -96,7 +96,7 @@ def _nearest_site_root(path: Path, workspace_root: Path) -> Path | None:
         return None
     start = path.parent if path.is_file() or path.suffix else path
     for candidate in (start, *start.parents):
-        if not _inside(candidate, workspace_root):
+        if not candidate.is_relative_to(workspace_root):
             break
         if _is_host_root(candidate):
             break
@@ -119,14 +119,6 @@ def _is_host_root(path: Path) -> bool:
         path.parent.name in {"users", "groups"} and path.parent.parent.parent.name == "providers"
         and path.parent.parent.parent.parent.name == "owners"
     )
-
-
-def _inside(candidate: Path, workspace_root: Path) -> bool:
-    try:
-        candidate.relative_to(workspace_root)
-        return True
-    except ValueError:
-        return False
 
 
 def _site_root_ref(site_root: Path, workspace_root: Path) -> str:

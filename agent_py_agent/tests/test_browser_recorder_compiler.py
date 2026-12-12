@@ -29,8 +29,9 @@ def test_recording_lifecycle_and_parameter_detection(tmp_path):
     assert isinstance(started, dict)
     assert started['status'] == 'RECORDING'
     rid = started['recording_id']
-    recorder.append_recorded_actions(tmp_path, rid, [{'action_type': 'fill', 'selector': '#keyword', 'value': '手机', 'param_name': 'keyword'}])
-    result = recorder.stop_recording_session(tmp_path, rid, final_actions=[{'action_type': 'click', 'selector': '#search'}])
+    result = recorder.stop_recording_session(tmp_path, rid, final_actions=[
+        {'action_type': 'fill', 'selector': '#keyword', 'value': '手机', 'param_name': 'keyword'},
+        {'action_type': 'click', 'selector': '#search'}])
     assert result['status'] == 'STOPPED'
     assert [a['seq'] for a in result['action_trace']] == [1, 2, 3]
     assert [a['action_type'] for a in result['action_trace']] == ['goto', 'fill', 'click']
@@ -38,7 +39,7 @@ def test_recording_lifecycle_and_parameter_detection(tmp_path):
     assert recorder.get_recording_session(tmp_path, rid) == result
     assert len(recorder.list_recording_sessions(tmp_path)) == 1
     with pytest.raises(ValueError, match='STATE'):
-        recorder.append_recorded_actions(tmp_path, rid, [])
+        recorder.stop_recording_session(tmp_path, rid, final_actions=[])
 
 
 # LLM: 方案拒绝发生在首次持久化前；不得靠URL正文作为可执行代码。
@@ -242,10 +243,10 @@ def test_live_route_origin_guard(tmp_path, monkeypatch, url, expected):
 
 # LLM: 整批新动作只有校验后才保存，坏URL不应导致前面的合法click已追加。
 # 函数用途: 验证失败追加保持原记录不变。
-def test_append_invalid_action_batch_does_not_partially_persist(tmp_path):
+def test_stop_invalid_action_batch_does_not_partially_persist(tmp_path):
     session = recorder.start_recording_session(tmp_path, start_url='https://example.test/')
     with pytest.raises(ValueError):
-        recorder.append_recorded_actions(tmp_path, session['recording_id'], [
+        recorder.stop_recording_session(tmp_path, session['recording_id'], final_actions=[
             {'action_type': 'click', 'selector': '#ok'}, {'action_type': 'goto', 'url': 'file:///etc/passwd'}])
     assert recorder.get_recording_session(tmp_path, session['recording_id']) == session
 

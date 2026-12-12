@@ -2,8 +2,6 @@
 # 模块用途: 判定工具硬授权并保留精确动作上界，防止跨代、预设合并或能力申请时扩大权限。
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from .versioned_input_decoder import business_domain_actions, retired_tool_aliases
 
 CATALOG_ONLY_TOOL_GRANT = "tool_search:catalog"
@@ -91,12 +89,6 @@ def normalize_tool_grants(tools: list[str]) -> list[str]:
             continue
         _emit_bare(raw)
     return result
-
-
-# LLM: 纯授权归一；合并角色或预设前冻结旧目录与业务叶窄意图，显式完整tool_search不因同存旧名误收窄，已有令牌始终优先。
-# 函数用途: 将旧目录名与业务别名变为规范工具加动作限制，避免后续默认工具覆盖窄意图。
-def canonical_discovery_grants(tools: list[str]) -> list[str]:
-    return normalize_tool_grants(tools)
 
 
 def action_ceilings(grants: list[str]) -> dict[str, frozenset[str]]:
@@ -219,32 +211,6 @@ def snapshot_tool_grants(snapshot) -> list[str]:
     return [*available, *dict.fromkeys(tokens)]
 
 
-# LLM: 工具授权只接受机器 allowlist、owner 禁用表和默认隐藏表；空 capability 标签不参与判定。
-# 类用途: 为注册表执行门提供最小且可审计的硬权限输入。
-@dataclass(frozen=True)
-class ToolAuthContext:
-    allowed: set[str] | None
-    disabled: set[str]
-    default_hidden: set[str]
-
-
-def registry_auth_error(
-    tool_name: str,
-    context: ToolAuthContext,
-) -> str:
-    return _tool_auth_error(tool_name, context)
-
-
-def registry_auth_error_code(tool_name: str, context: ToolAuthContext) -> str:
-    if tool_name in context.disabled:
-        return "TOOL_NOT_ALLOWED"
-    if context.allowed is None and tool_name in context.default_hidden:
-        return "TOOL_NOT_ALLOWED"
-    if context.allowed is not None and tool_name not in context.allowed:
-        return "TOOL_NOT_ALLOWED"
-    return ""
-
-
 # LLM: 快照和展示求交共用规范授权名，保留精确 tool:action 上界令牌；孤立令牌不授予任何权限，无IO。
 # 函数用途: 将显式白名单归一成集合，保留未限制与空授权的区别。
 def allowed_tool_set(allowed_tools: list[str] | None) -> set[str] | None:
@@ -253,27 +219,13 @@ def allowed_tool_set(allowed_tools: list[str] | None) -> set[str] | None:
     return set(normalize_tool_grants([str(item) for item in allowed_tools if item is not None and str(item).strip()]))
 
 
-def _tool_auth_error(tool_name: str, context: ToolAuthContext) -> str:
-    if tool_name in context.disabled:
-        return f"工具被当前 owner 策略禁用: {tool_name}"
-    if context.allowed is None and tool_name in context.default_hidden:
-        return f"工具仅限内部显式授权: {tool_name}"
-    if context.allowed is not None and tool_name not in context.allowed:
-        return f"工具未授权: {tool_name}"
-    return ""
-
-
 __all__ = [
     "CATALOG_ONLY_TOOL_GRANT",
-    "ToolAuthContext",
     "action_ceilings",
     "allowed_tool_set",
-    "canonical_discovery_grants",
     "creation_snapshot_tool_grants",
     "intersect_tool_grants",
     "normalize_tool_grants",
-    "registry_auth_error",
-    "registry_auth_error_code",
     "snapshot_search_can_load",
     "snapshot_tool_grants",
 ]

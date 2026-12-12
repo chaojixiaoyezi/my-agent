@@ -48,6 +48,7 @@ from .models import (
 )
 
 TOOL_NAME = "admin_controls"
+_CURRENT_ASSISTANT_READ_HINT = "查询当前助手请停止管理查询。" + PERSONA_READ_HINT
 # list 最多列出的用户数
 _MAX_OWNERS_COUNT = 200
 _ACTION_ALIASES = {"list_owners": "list", "set_controls": "set", "grant_resource": "resource_grant",
@@ -151,7 +152,7 @@ class AdminControlsTool(BaseTool):
             "仅本机管理员主会话按明确要求操作。list_owners/get 查用户，set_controls 改权限，resources 查资源授权。"
             "本地账号、记忆、资产、任务与审核治理限本地用户。飞书登录名用 *_feishu_login_username。网络策略先 get_network_policy，仅管理员前台或绑定私聊。"
             "改他人或群人格先 get_user_persona，再 set_user_persona 带 expected_revision 和所改文件全文，每次须本人确认。群设置影响全群。"
-            + PERSONA_READ_HINT
+            + _CURRENT_ASSISTANT_READ_HINT
         ),
         input_schema={
             "type": "object",
@@ -323,7 +324,7 @@ class AdminControlsTool(BaseTool):
         refusal = self._caller_refusal()
         if refusal is not None:
             if action in {"get_user", "get_user_persona"}:
-                refusal.next_action = PERSONA_READ_HINT
+                refusal.next_action = _CURRENT_ASSISTANT_READ_HINT
             return refusal
         if action == _HUMAN_CONFIRMED_ACTION:
             # 直接调用不持执行器的人工批准证明，人格写入只能经原审批入口。
@@ -338,7 +339,7 @@ class AdminControlsTool(BaseTool):
             outcome = (_user_control(self._agent, params) if action in _USER_ACTIONS
                        else _managed_control(home, params, config_provider=lambda: self._agent.config))
             if not outcome.ok and action in {"get_user", "get_user_persona"}:
-                outcome.next_action += PERSONA_READ_HINT
+                outcome.next_action += _CURRENT_ASSISTANT_READ_HINT
             return outcome
         params = dict(params, action=_ACTION_ALIASES.get(action, action))
         action = params["action"]

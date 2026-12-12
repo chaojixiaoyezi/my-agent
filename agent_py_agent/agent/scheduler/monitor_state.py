@@ -40,7 +40,7 @@ _ACTION_FIELDS = frozenset({'prompt', 'schedule', 'execution', 'execution_target
 # 规则级失败串是运行计数而非规则定义；落盘收在监控顶层此键下，旧版本规则字段白名单不认识规则内的该字段。
 _RULE_FAILURE_STREAKS_KEY = 'rule_failure_streaks'
 _DEFINITION_FIELDS = ('schedule', 'prompt', 'use_llm', 'tool', 'execution', 'execution_target',
-    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'policy', 'delivery', 'enabled',
+    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'credential_targets', 'policy', 'delivery', 'enabled',
     'depends_on', 'condition', 'skill_refs', 'misfire_grace_seconds', 'notification_binding')
 
 
@@ -605,7 +605,8 @@ _DESCRIPTION_SIDECAR_MAX_BYTES = 256 * 1024
 # SCHEDULER_RECENT_MONITOR_EXISTS 回执里最多列出的候选监控数。
 _RECENT_MONITOR_CANDIDATES_MAX_COUNT = 8
 # R2 视为"逻辑"的 job 顶层字段；规则内除名称和通知外的定义字段另按规则比较。
-_LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'skill_refs')
+_LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'pre_script', 'pre_script_inputs',
+                   'credential_targets', 'skill_refs')
 _FAILURE_POLICY_KEYS = ('on_failure', 'failure_pause_after', 'failure_backoff_seconds')
 _RULE_NON_LOGIC_KEYS = frozenset({'name', 'delivery'})
 
@@ -736,6 +737,7 @@ def monitor_logic_projection(job) -> dict:
 
     job = job if isinstance(job, dict) else {}
     projection = {key: job.get(key) for key in _LOGIC_JOB_KEYS}
+    projection['credential_targets'] = job.get('credential_targets', [])
     if not job.get('rules'):
         from .policy import normalize_policy
         policy = normalize_policy(job.get('policy'))
@@ -957,34 +959,37 @@ def apply_monitor_asset_change(repository, before: dict, after: dict, change: Mo
         result.pop('rule_uses', None)
     changed = logic_changed_keys(before, result)
     reverting = change.reverted_revision is not None
-    if reverting and change.reverted_revision != (before.get('attention') or {}).get('change_revision'):
-        raise MonitorAssetInputError('ASSET_REVISION_CONFLICT', '监控已经再次修改，请核对最新变更后再决定是否改回去。')
     # 重新解析旧目标后可能正好等于当前目标。撤销仍是一份新的变更，保留它自己的前像与通知。
     record_change = bool(changed) or reverting
-    if change.require_description:
+    targets_only = changed == ['credential_targets']
+    if change.require_description and not targets_only:
         require_description_for_logic_change(record_change, change.description)
     description = change.description
-    if changed and not change.require_description and not (isinstance(description, str) and description.strip()):
-        description = monitor_description_from_definition(result)
-    if isinstance(description, str) and description.strip():
-        job_id = str(result['job_id'])
-        current = read_description_block(repository.root, job_id, owner=repository.owner)
-        if record_change:
-            snapshots, current = prior_monitor_snapshots(repository, before, current)
-        block = apply_description(current, description, by_kind=change.by_kind, by_display=change.by_display,
-                                  now=now, change_summary=_change_summary(change, changed,
-                                                                          first=description_view(current)['revision'] == 0))
-        if record_change:
-            from .monitor_attention import queue_monitor_change
-            # 旧旁路文件可能被手动删除。已经提交的提醒版本不能复用。
-            revision = max(block['revision'], (before.get('attention') or {}).get('change_revision', 0) + 1)
-            block['revision'] = block['history'][-1]['revision'] = revision
-            stage_monitor_snapshot(repository, before, admission, snapshots, current, revision, after_commit)
-            summary = block['history'][-1]['summary']
-            if change.notice_detail:
-                summary += '。' + change.notice_detail
-            result = queue_monitor_change(result, revision, summary, description_first_line(block), now)
-        _write_description_block(repository, job_id, block, admission)
+    supplied = isinstance(description, str) and description.strip()
+    if not record_change and not supplied:
+        return result
+    job_id = str(result['job_id'])
+    current = read_description_block(repository.root, job_id, owner=repository.owner)
+    if record_change:
+        snapshots, current = prior_monitor_snapshots(repository, before, current)
+    if not supplied:
+        # 只改目标也要留前像。沿用已提交的说明，旧监控缺说明时才按定义生成。
+        previous = description_view(current)['text'] if targets_only else ''
+        description = previous or monitor_description_from_definition(result)
+    block = apply_description(current, description, by_kind=change.by_kind, by_display=change.by_display,
+                              now=now, change_summary=_change_summary(change, changed,
+                                                                      first=description_view(current)['revision'] == 0))
+    if record_change:
+        from .monitor_attention import queue_monitor_change
+        # 旧旁路文件可能被手动删除。已经提交的提醒版本不能复用。
+        revision = max(block['revision'], (before.get('attention') or {}).get('change_revision', 0) + 1)
+        block['revision'] = block['history'][-1]['revision'] = revision
+        stage_monitor_snapshot(repository, before, admission, snapshots, current, revision, after_commit)
+        summary = block['history'][-1]['summary']
+        if change.notice_detail:
+            summary += '。' + change.notice_detail
+        result = queue_monitor_change(result, revision, summary, description_first_line(block), now)
+    _write_description_block(repository, job_id, block, admission)
     return result
 
 

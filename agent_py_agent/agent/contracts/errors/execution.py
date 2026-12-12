@@ -3035,7 +3035,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     _error_entry(
         'POSTCHECK_ROOT_UNAVAILABLE', 'storage', RecoveryAction.MANUAL_REVIEW,
-        '无法确认原执行目录，产物核验结果未知。先调 schedule(action="history", job_id=...) 查 postcheck_checks；有待裁决轮次时沿原提醒请本人用 /schedule settle 决定，勿重跑。',
+        '无法确认原执行目录，产物核验结果未知。先调 schedule(action="history", job_id=...) 查 postcheck_checks；有待裁决轮次时等本人在会话中决定后调 schedule(action="settle", job_id=..., decision=...)，勿重跑。',
     ),
     _state_change_strategy(
         code="SOURCE_CHANGED",

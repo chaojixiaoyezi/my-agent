@@ -84,12 +84,10 @@ def test_public_fields_with_history():
     assert fields['description_history'][0]['summary'] == '首次写入描述'
 
 
-def test_metadata_helpers_do_not_mutate_caller():
-    metadata = {'other': 1}
+def test_description_block_returns_independent_copy():
     block = ad.apply_description(None, '描述', by_kind='agent', now=1.0)
-    merged = ad.with_description_block(metadata, block)
-    assert metadata == {'other': 1}
-    assert ad.description_block_of(merged) == block
+    extracted = ad.description_block_of({ad.DESCRIPTION_KEY: block})
+    assert extracted == block and extracted is not block
     assert ad.description_block_of(None) is None
     assert ad.description_block_of({'asset_description': 'bad'}) is None
 

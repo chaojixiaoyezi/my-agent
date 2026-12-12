@@ -36,13 +36,8 @@ from ..assets.descriptor import (
     execution_definition_ref,
 )
 from ..assets.lookup import asset_page
-from ..assets.script_store import (
-    ScriptStore,
-    _logic_ref,
-    delete_script_repair,
-    read_script_repair,
-    save_script_repair,
-)
+from ..assets.revision_history import delete_draft, read_script_repair, save_script_repair
+from ..assets.script_store import ScriptStore, _logic_ref
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
 from .input_schema import validate_tool_input
@@ -1540,9 +1535,7 @@ def _decide_repair(tool, script_id, decision, old):
     if repair.get('payload_blob'):
         # 调用方已持有脚本的管理写锁。绝不能删掉后来的草稿，清理失败也不退回已提交的决定。
         try:
-            current, _ = read_script_repair(tool.owner_home, script_id)
-            if current and current['payload_blob'] == repair['payload_blob'] and current['code_sha256'] == repair.get('code_sha256'):
-                delete_script_repair(tool.owner_home, script_id)
+            delete_draft(tool.owner_home, 'script', script_id, expected=repair)
         except (OSError, ValueError) as exc:
             result['warning'] = f'决定已生效，旧草稿清理失败（{type(exc).__name__}），无需重新确认。'
     return result
