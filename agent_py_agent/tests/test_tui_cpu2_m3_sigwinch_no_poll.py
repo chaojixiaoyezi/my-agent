@@ -2,12 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
-import pty
 import signal
 import struct
-import termios
 import threading
 from unittest.mock import Mock
 
@@ -39,11 +36,19 @@ def _build_app(tmp_path):
 
 
 def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
+    import fcntl
+    import termios
+
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 @pytest.mark.skipif(getattr(signal, "SIGWINCH", None) is None, reason="POSIX SIGWINCH required")
 def test_posix_main_thread_sigwinch_triggers_redraw_with_new_pty_size(tmp_path):
+    # 仅此用例需要 POSIX 终端模块；Windows 仍需收集并验证轮询回退。
+    import fcntl
+    import pty
+    import termios
+
     master_fd, slave_fd = pty.openpty()
     try:
         _set_pty_winsize(slave_fd, 24, 80)
