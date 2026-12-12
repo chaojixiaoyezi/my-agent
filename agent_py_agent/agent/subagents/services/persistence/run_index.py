@@ -1928,14 +1928,6 @@ class SubagentRunIndex:
                 (root_id,),
             ).fetchone() is not None
 
-    def owner_capacity_snapshot(self, candidate_ids) -> tuple[int, set[str]]:
-        """只在同一个项目的单一已提交事务中读取容量、已见身份和覆盖证据。"""
-        with self.committed() as db:
-            db.execute("BEGIN")
-            self._require_coverage(db)
-            active = db.execute("SELECT count(*) FROM runs WHERE active=1").fetchone()[0]
-            return active, self._known_ids(db, candidate_ids)
-
     # LLM: covers 的 closed 唯一集合是 DONE 与 handled terminal；FAILED/BLOCKED 等仍占原 Todo，不能套容量 ended。
     # 函数用途: 按原列表顺序挑出同一父级仍未收口的直属孩子供 canonical 复核。
     def active_child_ids(self, parent_id: str) -> list[str]:
@@ -1946,32 +1938,6 @@ class SubagentRunIndex:
                 "SELECT l.run_id FROM run_lookup l JOIN runs r ON r.run_id=l.run_id "
                 "WHERE l.parent_id=? AND l.cover_open=1 ORDER BY r.updated DESC,l.run_id",
                 (text_value(parent_id),))]
-
-    def active_child_ids_with_pending(self, parent_id: str) -> tuple[list[str], list[str]]:
-        """同一读快照分离同一父级的已提交未收口直属孩子与未结提交 run_id，不因单条未结提交失败整域。"""
-        parent = text_value(parent_id)
-        with self.committed() as db:
-            db.execute("BEGIN")
-            self._require_coverage(db)
-            committed: list[str] = []
-            pending: list[str] = []
-            for run_id, is_pending in db.execute(
-                "SELECT l.run_id,r.pending FROM run_lookup l JOIN runs r ON r.run_id=l.run_id "
-                "WHERE l.parent_id=? AND l.cover_open=1 ORDER BY r.updated DESC,l.run_id",
-                (parent,),
-            ):
-                (pending if is_pending else committed).append(run_id)
-            pending.extend(
-                row[0]
-                for row in db.execute(
-                    "SELECT r.run_id FROM runs r INDEXED BY runs_pending "
-                    "LEFT JOIN pending_commits p ON p.run_id=r.run_id WHERE r.pending=1 AND ("
-                    f"{self._PENDING_SCOPE_UNKNOWN} OR json_extract(p.recovery,'$.scope.parent_id')=? "
-                    "OR EXISTS (SELECT 1 FROM run_lookup l WHERE l.run_id=r.run_id AND l.parent_id=?))",
-                    (parent, parent),
-                )
-            )
-            return committed, sorted(set(pending))
 
     # LLM: 这里只比较持久化身份等值，不计算或扩大权限；合约解析复用原 helper，最终 _same_* 仍由调用方复核。
     # 函数用途: 精确检索三种复用候选，保留原 reversed(list_runs) 顺序及 root/role wildcard 语义。

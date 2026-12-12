@@ -65,7 +65,8 @@ def test_root_scoped_create_queries_do_not_recover_other_root_pending(tmp_path, 
         finally:
             both_observed.set()
         worker.result(timeout=5)
-    assert index.owner_capacity_snapshot([first.id, second.id]) == (2, {first.id, second.id})
+    assert index.active_counts()[0] == 2
+    assert index.known_ids([first.id, second.id]) == {first.id, second.id}
 
 
 def test_legacy_unscoped_pending_stays_unknown_and_blocks_create_numbers(tmp_path):

@@ -17,7 +17,6 @@ from .model_capabilities import (
     is_pending_capability_status,
 )
 from .models import (
-    SUBAGENT_FAILURE_STATUSES,
     FailureType,
     TaskStatus,
     VerificationStatus,
@@ -34,8 +33,6 @@ from .models import (
 from .policies import _status_from_structured_output, _verification_from_runner_status
 from .runner_display_projection import runner_display_label
 from .service_window import service_window_remaining_seconds
-
-_RUNNER_FAILURE_STATUSES = SUBAGENT_FAILURE_STATUSES
 
 
 @dataclass(frozen=True)

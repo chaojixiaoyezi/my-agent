@@ -86,7 +86,6 @@ logger = logging.getLogger(__name__)
 _LEDGER_NAME = "ledger.json"
 # 所有者子代理容量账本允许读取的最大字节数。
 _OWNER_CAPACITY_MAX_LEDGER_BYTES = 2 * 1024 * 1024
-_INDEX_NAME = ".run-index.sqlite3"
 # 当前线程正在提交的本批预留；锁内重新准备时容量快照不把自己的预留再算一遍。
 _BOUND_RESERVATION: ContextVar[str] = ContextVar("subagent_owner_reservation", default="")
 # 跨库结算时把 .run-index 已提交的 outbox 版本传给 settle_capacity_changes，并回传已在 capacity.sqlite3 确认的版本。
@@ -103,12 +102,8 @@ _STAGE_VERSIONS: ContextVar[dict[str, int] | None] = ContextVar("subagent_capaci
 _STAGE_PRUNE_EPOCH: ContextVar[tuple[str, int] | None] = ContextVar(
     "subagent_capacity_stage_prune_epoch", default=None,
 )
-_SETTLE_PRUNE_EPOCH: ContextVar[tuple[str, int] | None] = ContextVar(
-    "subagent_capacity_settle_prune_epoch", default=None,
-)
 _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
 _IN_FLIGHT_INTENTS: dict[tuple[str, str, str], int] = {}
-_INTENT_PRUNE_EPOCHS: OrderedDict[str, tuple[str, int]] = OrderedDict()
 _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
 _ACTIVE_CAPACITY_SNAPSHOTS: dict[str, int] = {}
 _RECLAIM_SWEEP_LOCK = threading.Lock()
@@ -187,15 +182,6 @@ def _bind_stage_prune_epoch(epoch: tuple[str, int] | None):
         yield
     finally:
         _STAGE_PRUNE_EPOCH.reset(token)
-
-
-@contextmanager
-def _bind_settlement_prune_epoch(epoch: tuple[str, int] | None):
-    token = _SETTLE_PRUNE_EPOCH.set(epoch)
-    try:
-        yield
-    finally:
-        _SETTLE_PRUNE_EPOCH.reset(token)
 
 
 @contextmanager
@@ -817,19 +803,6 @@ def _read_project_prune_epoch(directory: Path | None, project: str) -> tuple[str
         return None
 
 
-def _record_intent_prune_epoch(token: str, project: str, prune_epoch: int) -> None:
-    with _IN_FLIGHT_INTENTS_LOCK:
-        _INTENT_PRUNE_EPOCHS[token] = (project, int(prune_epoch))
-        _INTENT_PRUNE_EPOCHS.move_to_end(token)
-        if len(_INTENT_PRUNE_EPOCHS) > _MIGRATION_PAGE * _MIGRATION_PAGE:
-            _INTENT_PRUNE_EPOCHS.popitem(last=False)
-
-
-def _pop_intent_prune_epoch(token: str) -> tuple[str, int] | None:
-    with _IN_FLIGHT_INTENTS_LOCK:
-        return _INTENT_PRUNE_EPOCHS.pop(token, None)
-
-
 def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, now=None):
     if row is None:
         if version is None:
@@ -974,7 +947,6 @@ def stage_capacity_changes(index, local, changes):
                 "WHERE occupancy.generation!=excluded.generation OR occupancy.version<?",
                 versioned_rows,
             )
-    _record_intent_prune_epoch(token, project, current_prune_epoch)
     intent = (projection, project, generation, token, staged_changes)
     collector = _PRE_STAGE_COLLECTOR.get()
     if collector is not None:
@@ -986,7 +958,6 @@ def settle_capacity_changes(intent):
     if intent is None:
         return
     projection, project, generation, token, changes = intent
-    _pop_intent_prune_epoch(token)
     try:
         with projection.connect(write=True) as db:
             for run_id, row in changes.items():
@@ -1002,11 +973,9 @@ def settle_capacity_changes(intent):
 
 def _apply_versioned_occupancy(
     db, project, generation, run_id, row, version, now, *,
-    expected_token=None, expected_prune_epoch=None,
+    expected_token=None,
 ):
-    proj_gen, current_prune_epoch, current_pruned_floor = _project_prune_fences(db, project)
-    if expected_prune_epoch is not None and current_prune_epoch != expected_prune_epoch:
-        return False
+    proj_gen, _, current_pruned_floor = _project_prune_fences(db, project)
     if proj_gen == generation and version is not None and int(version) <= current_pruned_floor:
         return False
     existing = db.execute(
@@ -1046,22 +1015,14 @@ def _apply_versioned_occupancy(
 def _settle_run_intent(db, project, generation, run_id, token, row):
     versions = _SETTLEMENT_VERSIONS.get() or {}
     confirmed = _SETTLEMENT_CONFIRMED.get()
-    bound_prune_epoch = _SETTLE_PRUNE_EPOCH.get()
-    expected_prune_epoch = (
-        int(bound_prune_epoch[1])
-        if bound_prune_epoch is not None and bound_prune_epoch[0] == project
-        else None
-    )
     version = versions.get(run_id)
     if version is not None:
         if _apply_versioned_occupancy(
             db, project, generation, run_id, row, version, time.time(),
-            expected_token=token, expected_prune_epoch=expected_prune_epoch,
+            expected_token=token,
         ):
             if confirmed is not None:
                 confirmed[run_id] = version
-        return
-    if expected_prune_epoch is not None and _project_prune_fences(db, project)[1] != expected_prune_epoch:
         return
     if db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                   (project, run_id)).fetchone() == (generation, token):
@@ -1080,35 +1041,6 @@ def _read_capacity_snapshot(directory, reader):
             if attempt == 2:
                 raise
             time.sleep(0.002)
-
-
-def _publication_evidence(db, workspace, generation, run_ids):
-    _require_owner_coverage(db, (workspace, generation), publication=True)
-    settled = _known_ids(db, workspace, run_ids, settled=True, generation=generation)
-    in_flight = {
-        run_id for run_id in run_ids if db.execute(
-            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND generation=? AND intent IS NOT NULL",
-            (workspace, run_id, generation),
-        ).fetchone()
-    }
-    return settled, in_flight
-
-
-def _read_publication_evidence(directory, local, workspace, generation, run_ids):
-    settled, in_flight = _read_capacity_snapshot(
-        directory, lambda db: _publication_evidence(db, workspace, generation, run_ids),
-    )
-    missing = set(run_ids) - settled - in_flight
-    if missing:
-        # 容量迁移不重写已终结历史。只有本批准确 ID、同一索引代次的已提交行可补齐发表证明。
-        with local.committed() as db:
-            db.execute("BEGIN")
-            settled.update(run_id for run_id in missing if db.execute(
-                "SELECT 1 FROM runs WHERE run_id=? AND active=0 AND pending=0", (run_id,),
-            ).fetchone())
-        if _index_generation(local) != generation:
-            raise OwnerCapacityUnavailable("核实预留发表时项目索引代次已变化")
-    return settled, in_flight
 
 
 def _read_reservation_settlement_evidence(directory, local, workspace, generation, run_ids):
@@ -1195,13 +1127,13 @@ def _require_owner_coverage(db, required_project=None, *, publication=False):
     return db.execute("SELECT value FROM residual_total").fetchone()[0]
 
 
-def _known_ids(db, workspace, run_ids, *, settled=False, generation=None):
+def _known_ids(db, workspace, run_ids, *, generation=None):
     return {
         run_id for run_id in run_ids
         if db.execute(
-            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND (intent IS NULL OR (?=0 AND active=1)) "
+            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND (intent IS NULL OR active=1) "
             "AND (? IS NULL OR generation=?)",
-            (workspace, run_id, int(settled), generation, generation),
+            (workspace, run_id, generation, generation),
         ).fetchone()
     }
 
@@ -2617,7 +2549,7 @@ def _reset_capacity_after_fork():
     global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_FOLLOWUP, _MIGRATION_THREAD
     global _MIGRATION_STOP, _MIGRATION_CURRENT, _MIGRATION_GATEWAY_ROOTS, _PROJECT_DEFERRALS
     global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
-    global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS, _INTENT_PRUNE_EPOCHS
+    global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS
     global _ACTIVE_SNAPSHOTS_LOCK, _ACTIVE_CAPACITY_SNAPSHOTS
     global _RECLAIM_SWEEP_LOCK, _RECLAIM_SWEEP_STATE
     global _INDEX_GENERATION_LOCK, _INDEX_GENERATION_CACHE
@@ -2645,7 +2577,6 @@ def _reset_capacity_after_fork():
     _SUPERVISION_CHECKED = OrderedDict()
     _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
     _IN_FLIGHT_INTENTS = {}
-    _INTENT_PRUNE_EPOCHS = OrderedDict()
     _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
     _ACTIVE_CAPACITY_SNAPSHOTS = {}
     _RECLAIM_SWEEP_LOCK = threading.Lock()
@@ -2981,25 +2912,13 @@ def _reclaim_expired(directory, ledger, now, *, min_expires_at: float = 0.0):
                     local = SubagentRunIndex(workspace, read_only=True)
                     generation = _index_generation(local)
                     recorded_gen = row.get("project_generation", generation)
-                    if recorded_gen != generation and not _legacy_generation_matches_inode(
+                    stale_generation = recorded_gen != generation and not _legacy_generation_matches_inode(
                         recorded_gen, local.path, generation,
-                    ):
-                        # 新代索引不能证明旧代的发表状态，须确认创建者已退出。
-                        if _reservation_creator_gone(row):
-                            with _owner_transaction(directory):
-                                current = _read_ledger(directory)
-                                if current["reservations"].get(reservation_id) == row:
-                                    del current["reservations"][reservation_id]
-                                    write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, current)
-                                    freed += row["count"]
-                                    _bump_health(
-                                        {
-                                            "reclaimed_expired_reservations": 1,
-                                            "reclaimed_expired_slots": row["count"],
-                                        }
-                                    )
+                    )
+                    # 新代索引不能证明旧代的发表状态，须确认创建者已退出。
+                    if stale_generation and not _reservation_creator_gone(row):
                         continue
-                    if not unique_ids:
+                    if stale_generation or not unique_ids:
                         with _owner_transaction(directory):
                             current = _read_ledger(directory)
                             if current["reservations"].get(reservation_id) == row:

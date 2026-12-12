@@ -12,6 +12,7 @@ import pytest
 from agent_py_agent.agent.collaboration.models import AgentCapability, CollaborationCase
 from agent_py_agent.agent.collaboration.store import CollaborationStore
 from agent_py_agent.agent.subagents.manager import SubAgentManager
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 # LLM: 读取当前测试进程的内核累计物理写字节；不以 JSON 长度、文件增长或工具调用次数冒充写入量。
@@ -86,7 +87,7 @@ def test_pending_target_lookup_ignores_closed_history(tmp_path, monkeypatch):
         assert not migration["errors"] and migration["complete"] is True, migration
         assert migration["remaining"] == 0
         case = store.open_case({"thread_id": "thread", "title": "当前工作"})
-        request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["target"], "question": "核对"})
+        request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["target"], "question": "核对"})
         scans = []
         original_glob = Path.glob
 
@@ -113,12 +114,12 @@ def test_pending_target_lookup_ignores_closed_history(tmp_path, monkeypatch):
 def test_native_write_cannot_stamp_over_preexisting_bad_canonical_row(tmp_path, writer):
     store = CollaborationStore(tmp_path / "collaboration")
     case = store.open_case({"thread_id": "thread"})
-    request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["target"]})
+    request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["target"]})
     source = store._evidence_path(case.case_id) if writer == "evidence" else store._requests_path(case.case_id)
     with source.open("a") as stream:
         stream.write("not-valid-json\n")
     if writer == "request":
-        store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["target"]})
+        seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["target"]})
     elif writer == "evidence":
         store.submit_evidence({"case_id": case.case_id, "request_id": request.request_id, "source_agent_id": "other"})
     elif writer == "case":
@@ -139,8 +140,8 @@ def test_migration_rejects_cross_case_rows_without_polluting_healthy_case(tmp_pa
     store = CollaborationStore(tmp_path / "collaboration")
     case_a = store.open_case({"thread_id": "a"})
     case_b = store.open_case({"thread_id": "b"})
-    own = store.request_collaboration({"case_id": case_a.case_id, "target_agent_ids": ["a"]})
-    request_b = store.request_collaboration({"case_id": case_b.case_id, "question": "healthy", "target_agent_ids": ["b"]})
+    own = seed_request(store, {"case_id": case_a.case_id, "target_agent_ids": ["a"]})
+    request_b = seed_request(store, {"case_id": case_b.case_id, "question": "healthy", "target_agent_ids": ["b"]})
     if kind == "request":
         foreign = replace(request_b, question="polluted", target_agent_ids=("intruder",)).to_dict()
         path = store._requests_path(case_a.case_id)
@@ -160,6 +161,16 @@ def test_migration_rejects_cross_case_rows_without_polluting_healthy_case(tmp_pa
         store.history_index.commit_event(case_a.case_id, store._history_signature(case_a.case_id), request=request_b)
 
 
+def _active_agents(store, feature=None):
+    store.history_index.migrate_roster()
+    with store.history_index.connect() as db:
+        if feature is None:
+            return {row[0] for row in db.execute("SELECT agent_id FROM active_agents")}
+        return {row[0] for row in db.execute(
+            "SELECT agent_id FROM active_agents JOIN agent_features USING(agent_id) WHERE feature=?", (feature,),
+        )}
+
+
 # LLM: pytest 名册生命周期回归；删除的只是临时来源，不删除历史责任。
 # 函数用途: 检查退场身份仍能找到自己尚未完成的工作。
 def test_roster_source_removal_keeps_historical_identity_and_open_responsibility(tmp_path):
@@ -170,18 +181,17 @@ def test_roster_source_removal_keeps_historical_identity_and_open_responsibility
     store = CollaborationStore(root)
     assert store.agent_capabilities_report()[0][0].agent_id == "a"
     case = store.open_case({"thread_id": "thread"})
-    request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["a"]})
+    request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["a"]})
     path.write_text("{}")
     capabilities, error = store.agent_capabilities_report()
     assert error is None and [item.agent_id for item in capabilities] == ["a"]
-    matches, error = store.match_agents_report()
-    assert not matches and error is None
+    assert not _active_agents(store)
     rows, errors = store.pending_requests_for_agent_report(agent_id="a")
     assert not errors and [row["request_id"] for row in rows] == [request.request_id]
     path.write_text(json.dumps({"a": {"agent_id": "a", "status": "available", "role": "reappeared"}}))
     capabilities, error = store.agent_capabilities_report()
     assert error is None and capabilities[0].role == "reappeared"
-    assert [item.agent_id for item in store.match_agents()] == ["a"]
+    assert _active_agents(store) == {"a"}
 
 
 # LLM: pytest 流解析回归；用固定小块输入验证完整数字边界，不改变解析契约。
@@ -211,7 +221,7 @@ def test_completed_canonical_repair_notifies_exact_invalidation_and_resumes(tmp_
     root = tmp_path / "collaboration"
     store = CollaborationStore(root)
     case = store.open_case({"thread_id": "thread"})
-    request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["a"]})
+    request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["a"]})
     target = "a"
     if mode == "case":
         store.update_case_status(case.case_id, status="closed")
@@ -245,7 +255,7 @@ def test_completed_canonical_repair_notifies_exact_invalidation_and_resumes(tmp_
 def test_later_success_repairs_all_previous_failed_canonical_commit(tmp_path, monkeypatch, failed_event):
     store = CollaborationStore(tmp_path / "collaboration")
     case = store.open_case({"thread_id": "thread"})
-    initial = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["a"]})
+    initial = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["a"]})
 
     def fail_commit(*args, **kwargs):
         raise OSError("after canonical append")
@@ -254,10 +264,10 @@ def test_later_success_repairs_all_previous_failed_canonical_commit(tmp_path, mo
         fault.setattr(store.history_index, "commit_event", fail_commit)
         with pytest.raises(OSError, match="after canonical"):
             if failed_event == "request":
-                store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["a"]})
+                seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["a"]})
             else:
                 store.submit_evidence({"case_id": case.case_id, "request_id": initial.request_id, "source_agent_id": "a"})
-    store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["a"]})
+    seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["a"]})
     responded = {item.request_id for item in store.case_evidence(case.case_id) if item.source_agent_id == "a"}
     expected = {item.request_id for item in store.case_requests(case.case_id)} - responded
     for live in (store, CollaborationStore(store.root)):
@@ -320,7 +330,7 @@ def test_first_case_publication_holds_original_lock_against_recovery(tmp_path, m
                 creating.result(timeout=10)
             recovering.result(timeout=10)
     assert not store.history_index.dirty_cases()
-    request = store.request_collaboration({"case_id": observed["case_id"], "target_agent_ids": ["a"]})
+    request = seed_request(store, {"case_id": observed["case_id"], "target_agent_ids": ["a"]})
     rows, errors = CollaborationStore(store.root).pending_requests_for_agent_report(agent_id="a")
     assert not errors and [row["request_id"] for row in rows] == [request.request_id]
 
@@ -340,8 +350,9 @@ def test_native_agent_upsert_failure_rolls_back_identity_active_and_features(tmp
         store.register_agent(AgentCapability(agent_id="native", role="changed", capabilities=("new",)))
     rows, error = store.agent_capabilities_report()
     assert error is None and rows == [original]
-    assert store.match_agents(required_capabilities=["old"]) == [original]
-    assert not store.match_agents(required_capabilities=["new"])
+    assert _active_agents(store) == {"native"}
+    with store.history_index.connect() as db:
+        assert db.execute("SELECT agent_id,feature FROM agent_features").fetchall() == [("native", "old")]
 
 
 # LLM: pytest 迁移重启回归；保留临时检查点，native 行优先规则不能被旧来源覆盖。
@@ -382,7 +393,7 @@ def test_pending_official_entry_sql_work_stays_bounded_and_reuses_target_connect
 
     store = CollaborationStore(tmp_path / "collaboration")
     case = store.open_case({"thread_id": "thread"})
-    request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["a", "alias", "b"]})
+    request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["a", "alias", "b"]})
     original = store.history_index.connect
     measurements = []
     previous = 0
@@ -434,9 +445,10 @@ def test_pending_alias_responses_statuses_order_limit_and_reopen(tmp_path):
     case = store.open_case({"thread_id": "thread", "now": 10})
     requests = {}
     for offset, status in enumerate(("requested", "completed", "blocked", "declined")):
-        requests[status] = store.request_collaboration({"case_id": case.case_id, "now": 20 + offset,
-                                                       "status": status, "target_agent_ids": ["a", "alias"],
-                                                       "priority": "high" if status == "completed" else "normal"})
+        requests[status] = seed_request(store, {
+            "case_id": case.case_id, "now": 20 + offset, "target_agent_ids": ["a", "alias"],
+            "priority": "high" if status == "completed" else "normal",
+        })
         if status != "requested":
             requests[status] = store.update_request_status({"case_id": case.case_id, "request_id": requests[status].request_id, "status": status})
     rows, errors = store.pending_requests_for_agent_report(agent_id="a", agent_name="alias", limit=0)
@@ -525,7 +537,7 @@ def test_foreign_same_request_id_does_not_replace_last_owned_snapshot(tmp_path, 
 
     store = CollaborationStore(tmp_path / "collaboration")
     case = store.open_case({"thread_id": "thread"})
-    request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["old"]})
+    request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["old"]})
     request = store.update_request_status({"case_id": case.case_id, "request_id": request.request_id,
                                            "status": "rerouted", "target_agent_ids": ["new"]})
     foreign = replace(request, case_id="foreign-case", target_agent_ids=("foreign",))
@@ -553,13 +565,13 @@ def test_deleted_legacy_source_retires_only_legacy_active_projection(tmp_path, r
     store = CollaborationStore(root)
     native = AgentCapability(agent_id="native", capabilities=("research",))
     store.register_agent(native)
-    assert {row.agent_id for row in store.match_agents(required_capabilities=["research"])} == {"legacy", "native"}
+    assert _active_agents(store, "research") == {"legacy", "native"}
     case = store.open_case({"thread_id": "thread"})
-    request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["legacy"]})
+    request = seed_request(store, {"case_id": case.case_id, "target_agent_ids": ["legacy"]})
     path.unlink()
     if restart:
         store = CollaborationStore(root)
-    assert [row.agent_id for row in store.match_agents(required_capabilities=["research"])] == ["native"]
+    assert _active_agents(store, "research") == {"native"}
     rows, error = store.agent_capabilities_report()
     assert error is None and {row.agent_id for row in rows} == {"legacy", "native"}
     assert [row["request_id"] for row in store.pending_requests_for_agent(agent_id="legacy")] == [request.request_id]

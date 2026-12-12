@@ -20,9 +20,6 @@ from .router import (
     tokenize,
 )
 from .runtime_config_models import (
-    CapabilityConfigPatch,
-    CapabilityConfigPatchRequest,
-    CapabilityConfigPatchResult,
     CapabilityConfigReloadResult,
     CapabilityConfigSnapshot,
 )
@@ -39,9 +36,6 @@ from .skills import SkillCard, parse_skill_file
 __all__ = [
     "CapabilityCard",
     "CapabilityConfig",
-    "CapabilityConfigPatch",
-    "CapabilityConfigPatchRequest",
-    "CapabilityConfigPatchResult",
     "CapabilityConfigReloadResult",
     "CapabilityRouter",
     "CapabilitySearchHit",

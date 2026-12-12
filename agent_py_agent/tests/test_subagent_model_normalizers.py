@@ -62,28 +62,6 @@ class TestListValue:
         assert _list_value(42) == [42]
 
 
-class TestStringListValue:
-    """测试 _string_list_value() 函数。"""
-
-    def test_filters_none_and_empty(self):
-        """过滤 None 和空字符串。"""
-        from agent_py_agent.agent.subagents.services.persistence.model_normalizers import (
-            _string_list_value,
-        )
-
-        result = _string_list_value([None, "", "valid"])
-        assert result == ["valid"]
-
-    def test_converts_to_strings(self):
-        """转换为字符串。"""
-        from agent_py_agent.agent.subagents.services.persistence.model_normalizers import (
-            _string_list_value,
-        )
-
-        result = _string_list_value([1, 2, 3])
-        assert result == ["1", "2", "3"]
-
-
 class TestNormalizeQualityContract:
     """测试 _normalize_quality_contract() 函数。"""
 

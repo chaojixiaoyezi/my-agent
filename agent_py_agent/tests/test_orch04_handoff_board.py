@@ -368,7 +368,7 @@ def test_external_mailbox_adapter_security_and_sync(
         symlink_inbox.unlink()
     os.symlink(str(fake_target), str(symlink_inbox))
 
-    _msgs, quarantined = adapter.read_actor_messages(layout)
+    _msgs, quarantined, _ = adapter._read_actor_batch(layout, {})
     assert len(quarantined) >= 1
     assert "SYMLINK_FORBIDDEN" in str(quarantined[0].get("error_code"))
     symlink_inbox.unlink()
@@ -378,7 +378,7 @@ def test_external_mailbox_adapter_security_and_sync(
     raw = b'{"action": "ping"}\n' * 20000
     assert len(raw) > adapter.max_file_bytes
     large_inbox.write_bytes(raw)
-    messages, quarantined = adapter.read_actor_messages(layout)
+    messages, quarantined, _ = adapter._read_actor_batch(layout, {})
     assert messages
     assert quarantined == []
     assert len(messages) == adapter.max_file_bytes // len(b'{"action": "ping"}\n')
@@ -390,7 +390,7 @@ def test_external_mailbox_adapter_security_and_sync(
         '{"action": "valid_1"}\n{invalid_json}\n"just_a_string"\n{"action": "valid_2"}\n',
         encoding="utf-8",
     )
-    valid_msgs, quarantined = adapter.read_actor_messages(layout)
+    valid_msgs, quarantined, _ = adapter._read_actor_batch(layout, {})
     assert len(valid_msgs) == 2
     assert valid_msgs[0]["action"] == "valid_1"
     assert valid_msgs[1]["action"] == "valid_2"
@@ -543,7 +543,7 @@ def test_manage_handoff_board_tool_scoped_gate_and_actions(
     assert sync_res.ok
 
 
-def test_date_bucketed_archiving_and_cursor_pagination(
+def test_closed_item_cursor_pagination(
     collab_store: CollaborationStore,
     handoff_service: HandoffBoardService,
 ) -> None:
@@ -575,18 +575,6 @@ def test_date_bucketed_archiving_and_cursor_pagination(
     page3 = handoff_service.list_items(case_id=case_id, limit=2, cursor=page2["next_cursor"])
     assert len(page3["items"]) == 1
     assert page3["next_cursor"] is None
-
-    # 日期分桶归档测试
-    archived_ids = handoff_service.archive_closed_items(case_id=case_id, now=2000.0)
-    assert len(archived_ids) == 5
-
-    # 验证目录结构存在 YYYY-MM-DD
-    assert handoff_service.archive_dir.exists()
-    date_dirs = list(handoff_service.archive_dir.glob("*"))
-    assert len(date_dirs) >= 1
-    # 目录名符合 YYYY-MM-DD
-    bucket_name = date_dirs[0].name
-    assert len(bucket_name.split("-")) == 3
 
 
 def test_tool_error_handling_and_input_validation(
@@ -686,7 +674,7 @@ def test_external_mailbox_path_traversal_forbidden(tmp_path: Path) -> None:
     object.__setattr__(bad_layout, "actor_inbox_path", outside_file)
 
     # 读取应当被安全拦截
-    msgs, quarantined = adapter.read_actor_messages(bad_layout)
+    msgs, quarantined, _ = adapter._read_actor_batch(bad_layout, {})
     assert len(msgs) == 0
     assert len(quarantined) == 1
     assert "PATH_TRAVERSAL_FORBIDDEN" in str(quarantined[0].get("error_code"))
@@ -1035,11 +1023,10 @@ def test_scenario_e_concurrent_publish_race_enforces_writeset_overlap(
     assert len(items) == 1
 
 
-def test_scenario_f_archive_closed_items_pruning_and_active_index(
+def test_scenario_f_closed_items_excluded_from_active_index(
     collab_store: CollaborationStore,
     handoff_service: HandoffBoardService,
 ) -> None:
-    """(f) archive_closed_items pruning closed case JSONL from active list_all_handoff_items(state="published") scan."""
     case_a = collab_store.open_case({"thread_id": "ta"})
     case_b = collab_store.open_case({"thread_id": "tb"})
 
@@ -1064,16 +1051,7 @@ def test_scenario_f_archive_closed_items_pruning_and_active_index(
     )
     handoff_service.close_item(case_id=case_b.case_id, item_id=item_b.item_id, reason="done")
 
-    # The committed projection exposes the open case before and after archive.
     assert case_a.case_id in collab_store.list_all_handoff_items(state="published")[0].case_id
-
-    # Archive closed items
-    archived = handoff_service.archive_closed_items(case_id=case_b.case_id)
-    assert "item-b-closed" in archived
-
-    # Case B JSONL should be pruned/unlinked since all its items were closed and archived
-    case_b_path = collab_store.handoff_items_dir / f"{case_b.case_id}.jsonl"
-    assert not case_b_path.exists()
 
     # Querying published items consults active index and only returns Case A's item
     published_items = collab_store.list_all_handoff_items(state="published", limit=10)

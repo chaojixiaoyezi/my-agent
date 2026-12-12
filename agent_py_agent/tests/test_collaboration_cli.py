@@ -7,6 +7,7 @@ from unittest.mock import patch
 from agent_py_agent.agent.collaboration import AgentCapability
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def test_collaboration_list_summarizes_cases_and_pending_requests(tmp_path, capsys) -> None:
@@ -174,7 +175,7 @@ def _agent_with_collaboration_case(tmp_path, *, with_evidence: bool) -> SimpleAg
     agent.collaboration_store.register_agent(AgentCapability(agent_id="source-a", capabilities=("query",)))
     agent.collaboration_store.register_agent(AgentCapability(agent_id="source-b", capabilities=("query",)))
     case = agent.collaboration_store.open_case({'thread_id': thread.thread_id, 'task_id': "task-1", 'title': "跨源协作入口", 'summary': "需要多代理补证据。", 'priority': "urgent", 'created_by': "source-a", 'now': 3.0})
-    request = agent.collaboration_store.request_collaboration({'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'required_capabilities': ("query",), 'question': "请补充证据。", 'now': 4.0})
+    request = seed_request(agent.collaboration_store, {'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'required_capabilities': ("query",), 'question': "请补充证据。", 'now': 4.0})
     if with_evidence:
         agent.collaboration_store.submit_evidence({'case_id': case.case_id, 'request_id': request.request_id, 'source_agent_id': "source-b", 'matched': True, 'summary': "找到证据。", 'evidence_refs': ("artifact://source-b/e1",), 'now': 5.0})
     return agent

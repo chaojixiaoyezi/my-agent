@@ -10,7 +10,6 @@ from .model_normalizers import (
     _normalize_nested_model,
     _normalize_quality_contract,
     _normalize_status_report,
-    _string_list_value,
 )
 from .projections import sync_derived_projections
 from .service import SubAgentListRunsReport, SubAgentPersistenceService
@@ -27,6 +26,5 @@ __all__ = [
     "_normalize_nested_model",
     "_normalize_quality_contract",
     "_normalize_status_report",
-    "_string_list_value",
     "sync_derived_projections",
 ]

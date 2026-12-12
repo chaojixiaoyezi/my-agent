@@ -23,7 +23,7 @@ from .models import (
     VerificationEvidence,
     WorkOrderValidation,
 )
-from .parsing import parse_parent_planner_output, parse_subagent_runner_output
+from .parsing import parse_parent_planner_output
 from .reports import (
     ActionApplyRecord,
     ActionApplyReport,
@@ -82,5 +82,4 @@ __all__ = [
     "VerificationEvidence",
     "WorkOrderValidation",
     "parse_parent_planner_output",
-    "parse_subagent_runner_output",
 ]

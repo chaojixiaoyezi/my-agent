@@ -22,6 +22,7 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def test_coordinator_wakes_main_agent_when_collaboration_request_is_blocked(tmp_path) -> None:
@@ -92,7 +93,7 @@ def _blocked_collaboration_fixture(tmp_path):
     store = CollaborationStore(tmp_path / "collaboration")
     store.register_agent(AgentCapability(agent_id="source-b", capabilities=("query",)))
     case = store.open_case({'thread_id': thread.thread_id, 'task_id': "task-1", 'title': "响应者阻塞", 'summary': "需要主代理知道协作阻塞。", 'priority': "normal", 'created_by': "source-a", 'now': 10.0})
-    request = store.request_collaboration({'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'required_capabilities': ("query",), 'question': "请补充证据。", 'now': 11.0})
+    request = seed_request(store, {'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'required_capabilities': ("query",), 'question': "请补充证据。", 'now': 11.0})
     store.update_request_status({'case_id': case.case_id, 'request_id': request.request_id, 'status': "blocked", 'actor_agent_id': "source-b", 'summary': "目标来源不可访问，需要主代理换策略。", 'now': 12.0})
     return conversation, thread, store, case
 
@@ -105,7 +106,7 @@ def _urgent_evidence_fixture(tmp_path):
     store.register_agent(AgentCapability(agent_id="source-a", capabilities=("query", "api")))
     store.register_agent(AgentCapability(agent_id="source-b", capabilities=("query", "database")))
     case = store.open_case({'thread_id': thread.thread_id, 'task_id': "task-1", 'title': "需要主代理处理的协作事件", 'summary': "跨源证据已经足够，需要主代理判断。", 'priority': "urgent", 'created_by': "source-a", 'required_capabilities': ("query",), 'now': 10.0})
-    request = store.request_collaboration({'case_id': case.case_id, 'requester_agent_id': "source-a", 'required_capabilities': ("query",), 'question': "补充证据。", 'deadline_at': 30.0, 'now': 11.0})
+    request = seed_request(store, {'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'required_capabilities': ("query",), 'question': "补充证据。", 'deadline_at': 30.0, 'now': 11.0})
     store.submit_evidence({'case_id': case.case_id, 'request_id': request.request_id, 'source_agent_id': "source-b", 'matched': True, 'summary': "补充证据支持升级。", 'evidence_refs': ("artifact://source-b/evidence-1",), 'confidence': 0.9, 'now': 12.0})
     return conversation, thread, store, case
 
@@ -117,7 +118,7 @@ def _expired_request_fixture(tmp_path):
     store = CollaborationStore(tmp_path / "collaboration")
     store.register_agent(AgentCapability(agent_id="source-b", capabilities=("query",)))
     case = store.open_case({'thread_id': thread.thread_id, 'task_id': "task-1", 'title': "超时协作 case", 'summary': "请求过期后要留下结构化状态。", 'priority': "normal", 'created_by': "source-a", 'now': 3.0})
-    request = store.request_collaboration({'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'question': "请补充证据。", 'deadline_at': 10.0, 'now': 4.0})
+    request = seed_request(store, {'case_id': case.case_id, 'requester_agent_id': "source-a", 'target_agent_ids': ("source-b",), 'question': "请补充证据。", 'deadline_at': 10.0, 'now': 4.0})
     return conversation, thread, store, case, request
 
 
@@ -171,7 +172,8 @@ def _owner_two_case_handoff_fixture(tmp_path: Path):
             "now": 10.0,
         }
     )
-    req_a = store.request_collaboration(
+    req_a = seed_request(
+        store,
         {
             "case_id": case_a.case_id,
             "requester_agent_id": "source-a",
@@ -202,7 +204,8 @@ def _owner_two_case_handoff_fixture(tmp_path: Path):
             "now": 20.0,
         }
     )
-    req_b = store.request_collaboration(
+    req_b = seed_request(
+        store,
         {
             "case_id": case_b.case_id,
             "requester_agent_id": "source-a",

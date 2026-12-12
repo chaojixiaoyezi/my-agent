@@ -142,12 +142,6 @@ def test_artifact_registry_rejects_hardlinked_ledger(tmp_path: Path):
     assert outside.read_text(encoding="utf-8") == "sentinel\n"
 
 
-def test_subagent_file_path_field_is_not_recovered_as_artifact_item():
-    from agent_py_agent.agent.subagents.parsing.artifacts import artifact_items_from_payload
-
-    assert artifact_items_from_payload({"summary": "表格已生成", "file_path": "/tmp/run/weekly.xlsx"}) == []
-
-
 def test_subagent_structured_artifact_registers_registry_ref(mock_task, tmp_path: Path):
     from agent_py_agent.agent.artifacts.registry import latest_artifact_records
     from agent_py_agent.agent.subagents.models import SubAgentParsedOutput

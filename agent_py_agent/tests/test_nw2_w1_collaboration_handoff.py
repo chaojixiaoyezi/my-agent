@@ -32,6 +32,7 @@ from agent_py_agent.agent.collaboration.handoff_board import HandoffBoardService
 from agent_py_agent.agent.collaboration.history_index import HandoffCoverageError
 from agent_py_agent.agent.common.opaque_id import OpaqueIdError
 from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def _make_conversation_thread(tmp_path: Path):
@@ -169,7 +170,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
             "now": 100.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": open_case.case_id,
             "requester_agent_id": "source-a",
@@ -212,7 +214,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
             "now": 130.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": open_two.case_id,
             "requester_agent_id": "source-a",
@@ -233,7 +236,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
             "now": 132.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": dirty_case.case_id,
             "requester_agent_id": "source-a",
@@ -1283,7 +1287,7 @@ def test_nw2r2_p1_01_missing_inbox_returns_empty_with_zero_errors(
     adapter = ExternalMailboxAdapter(allowed_roots=[coord_root], max_file_bytes=262144)
 
     assert not layout.actor_inbox_path.exists()
-    msgs, quarantined = adapter.read_actor_messages(layout)
+    msgs, quarantined, _ = adapter._read_actor_batch(layout, {})
     assert msgs == []
     assert quarantined == []
 
@@ -1296,7 +1300,7 @@ def test_nw2r2_p1_01_missing_inbox_returns_empty_with_zero_errors(
 
     # Dangling symlink must still be rejected as SYMLINK_FORBIDDEN rather than treated as missing.
     os.symlink(str(tmp_path / "missing_target.jsonl"), str(layout.actor_inbox_path))
-    sym_msgs, sym_quarantined = adapter.read_actor_messages(layout)
+    sym_msgs, sym_quarantined, _ = adapter._read_actor_batch(layout, {})
     assert sym_msgs == []
     assert len(sym_quarantined) == 1
     assert sym_quarantined[0]["error_code"] == "SYMLINK_FORBIDDEN"

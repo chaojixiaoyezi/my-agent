@@ -123,38 +123,6 @@ class CapabilityCard:
     path: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    # LLM: Skill 与能力包只渲染各自公开引用；包内文件不会通过能力卡自动进入上下文。
-    # 函数用途: 渲染可发现短卡和对应读取方式，不读取正文或增加权限。
-    def render_compact(self, *, max_chars: int = 0) -> str:
-        """渲染短卡片。
-
-        `max_chars=0` 表示不限制。这里先用字符数估算，未来接 tokenizer 后
-        再替换成精确 token 控制。"""
-
-        lines = [
-            f"- {self.kind}:{self.name} [{self.risk_level}]",
-            f"  说明：{self.description}",
-        ]
-        if self.capabilities:
-            lines.append(f"  能力：{', '.join(self.capabilities)}")
-        if self.when_to_use:
-            lines.append(f"  何时使用：{'; '.join(self.when_to_use[:3])}")
-        if self.not_when_to_use:
-            lines.append(f"  不适用：{'; '.join(self.not_when_to_use[:2])}")
-        if self.side_effects:
-            lines.append(f"  副作用：{', '.join(self.side_effects)}")
-        if self.kind == "skill" and self.metadata.get("stable_id"):
-            lines.append(
-                f"  正文：调用 skill_search，action=get，skill_id={self.metadata['stable_id']}"
-            )
-        elif self.kind == "capability_package":
-            lines.append(f"  正文：调用 skill_search，action=get，package_id={self.metadata['package_id']}")
-        text = "\n".join(lines)
-        if max_chars and len(text) > max_chars:
-            return text[:max_chars] + "\n  ... 已截断"
-        return text
-
-
 @dataclass
 class CapabilitySearchHit:
     """能力检索命中结果。"""
@@ -431,24 +399,6 @@ class CapabilityRouter:
         if effective_limit == 0:
             return hits
         return hits[:effective_limit]
-
-    def render_candidates(
-        self,
-        query: str,
-        *,
-        limit: int | None = None,
-        kinds: set[str] | None = None,
-    ) -> str:
-        """把候选能力渲染成给代理看的短说明。"""
-
-        hits = self.search(query, limit=limit, kinds=kinds)
-        if not hits:
-            return "# Candidate Capabilities\n当前没有明显匹配的 skill/tool card。"
-        blocks: list[str] = []
-        for hit in hits:
-            reason_text = "；".join(hit.reasons) or "与当前能力缺口相关"
-            blocks.append(f"{hit.card.render_compact()}\n  推荐理由：{reason_text}")
-        return "# Candidate Capabilities\n" + "\n\n".join(blocks)
 
     # LLM: 仅复用 scoped search 的元数据评分；先按宿主选中集合过滤再限数，完整读取参数随卡保留，不预读、不 pin、不授予权限。
     #   推荐门槛（learnpack 第 6 步）：没有宿主一次选择时只推荐 has_strong_match 的包（声明的名称、能力或关键词整个出现在提问里），

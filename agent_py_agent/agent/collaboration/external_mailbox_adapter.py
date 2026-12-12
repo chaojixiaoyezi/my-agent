@@ -116,7 +116,7 @@ def _legacy_offset(stream, lines, size, window):
     return 0
 
 
-def _resume_cursor(stream, info, parent, previous, window, start_line):
+def _resume_cursor(stream, info, parent, previous, window):
     cursor = {
         "v": 2, "offset": 0, "st_dev": info.st_dev, "st_ino": info.st_ino, "generation": 0,
     }
@@ -140,14 +140,14 @@ def _resume_cursor(stream, info, parent, previous, window, start_line):
                 cursor["discard_start"] = discard_start
         return cursor
 
-    lines = previous.get("processed_lines", start_line)
+    lines = previous.get("processed_lines", 0)
     file_size = previous.get("file_size", 0)
     if type(lines) is int and lines > 0 and type(file_size) is int and 0 <= file_size <= info.st_size:
         cursor["offset"] = _legacy_offset(stream, lines, info.st_size, window)
     return cursor
 
 
-def _parse_mailbox_window(data, cursor, window, start_line):
+def _parse_mailbox_window(data, cursor, window):
     messages, quarantined = [], []
     offset = cursor["offset"]
 
@@ -171,7 +171,7 @@ def _parse_mailbox_window(data, cursor, window, start_line):
         return messages, quarantined
 
     cursor["offset"] = offset + end
-    for index, line in enumerate(data[:end].split(b"\n")[:-1], start_line + 1):
+    for index, line in enumerate(data[:end].split(b"\n")[:-1], 1):
         next_offset = offset + len(line) + 1
         raw = line.strip()
         if raw:
@@ -407,7 +407,7 @@ class ExternalMailboxAdapter:
             )
         return resolved
 
-    def _read_actor_batch(self, layout, previous, *, start_line=0):
+    def _read_actor_batch(self, layout, previous):
         path = layout.actor_inbox_path
         phase = "open_or_stat_failed"
         try:
@@ -415,10 +415,10 @@ class ExternalMailboxAdapter:
             with _mailbox_file(root, parts, os.O_RDONLY) as (fd, info, parent):
                 phase = "read_failed"
                 with os.fdopen(fd, "rb", buffering=0, closefd=False) as stream:
-                    cursor = _resume_cursor(stream, info, parent, previous, self.max_file_bytes, start_line)
+                    cursor = _resume_cursor(stream, info, parent, previous, self.max_file_bytes)
                     stream.seek(cursor["offset"])
                     data = _read_window(stream, min(self.max_file_bytes, info.st_size - cursor["offset"]))
-            messages, quarantined = _parse_mailbox_window(data, cursor, self.max_file_bytes, start_line)
+            messages, quarantined = _parse_mailbox_window(data, cursor, self.max_file_bytes)
             return messages, quarantined, cursor
         except FileNotFoundError:
             return [], [], None
@@ -436,16 +436,6 @@ class ExternalMailboxAdapter:
             "Mailbox data must be a file below an allowed root",
             error_code="PATH_TRAVERSAL_FORBIDDEN",
         )
-
-    def read_actor_messages(
-        self,
-        layout: ExternalMailboxLayout,
-        *,
-        start_line: int = 0,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """按旧行号入口读取一页完整记录。持续同步使用持久化字节游标。"""
-        messages, quarantined, _ = self._read_actor_batch(layout, {}, start_line=start_line)
-        return messages, quarantined
 
     def write_coordinator_message(
         self,

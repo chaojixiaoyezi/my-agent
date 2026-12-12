@@ -36,30 +36,6 @@ def _budget(root):
     return path,{'schema_version':'skill-learning-budget.v1','date':today,'calls':calls,'pending':pending}
 
 
-# LLM: 只读预检避免全局已满时反复消耗owner额度；真正保留仍需锁内重读。
-# 函数用途: 判断是否值得进入owner计数事务，不调用模型。
-def deployment_learning_available(root, limit):
-    if root is None or limit<=0:
-        return True
-    _,row = _budget(root)
-    return row['calls']<limit
-
-
-# LLM: 所有owner共享同一文件锁，发模型请求前保留，失败也计数；0为明确不限。
-# 函数用途: 原子占用一次部署级自学调用额度，防并发突破上限。
-def reserve_deployment_learning(root, limit):
-    if root is None or limit<=0:
-        return True
-    path = Path(root)/'data'/'skill_learning_budget.json'
-    with locked_json_path(path):
-        path,row = _budget(root)
-        if row['calls']>=limit:
-            return False
-        row['calls']+=1
-        write_json_file_atomic_unlocked(path,row)
-    return True
-
-
 def admit_learning_attempt(store, path, request, *, root, global_limit, owner_limit):
     """用原部署预算的未结准入记录，连同 owner 日计数恢复同一次扣额。"""
     attempt = learning_attempt_token(request)

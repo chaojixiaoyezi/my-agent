@@ -710,7 +710,7 @@ def test_stage_b_v2_5_real_lesson_heat_telemetry_and_missing_memory_self_heal(tm
 
     ctx = _self_map_ctx(agent)
     projection = self_map_memory.memory_projection(ctx)
-    telemetry = self_map_memory.memory_telemetry(ctx)
+    telemetry = self_map_memory._memory_telemetry_and_status(ctx)[0]
     assert projection.errors == ()
     assert projection.counts["lessons_active_count"] == 2
     assert projection.counts["lesson_archive_days"] == 15

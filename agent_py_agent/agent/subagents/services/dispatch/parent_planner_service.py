@@ -87,8 +87,3 @@ class SubAgentParentPlannerService:
             ),
         )
         return report
-
-    def append_parent_planner_log(self, record: ParentPlannerRecord) -> None:
-        from ..parent_planner_builder import ParentPlannerLogAppender
-
-        ParentPlannerLogAppender.append(record, self.manager.workspace, self.manager)

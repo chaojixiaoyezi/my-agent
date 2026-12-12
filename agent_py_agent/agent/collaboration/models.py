@@ -16,10 +16,6 @@ def new_case_id() -> str:
     return new_id("case")
 
 
-def new_request_id() -> str:
-    return new_id("creq")
-
-
 def new_evidence_id() -> str:
     return new_id("ev")
 
@@ -435,5 +431,4 @@ __all__ = [
     "new_decision_id",
     "new_evidence_id",
     "new_handoff_item_id",
-    "new_request_id",
 ]

@@ -182,7 +182,7 @@ def test_one_pass_skips_4097_known_missing_and_1531_inactive_rows(tmp_path):
     assert _reserve(manager, cap=1).admitted
 
     # 已终结的历史不进入容量投影，原预留仍可按准确 ID 证明已发表。
-    known, in_flight = oc._read_publication_evidence(
+    known, in_flight, _ = oc._read_reservation_settlement_evidence(
         aggregate.workspace, legacy, str(legacy.workspace), oc._index_generation(legacy),
         ["inactive-00000", "inactive-01530", "not-published"],
     )

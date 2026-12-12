@@ -11,6 +11,7 @@ from agent_py_agent.agent.collaboration import AgentCapability
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def _gateway_agent(tmp_path, *, scoping: bool) -> SimpleAgent:
@@ -46,7 +47,8 @@ def test_owner_a_case_and_requests_invisible_to_owner_b(tmp_path) -> None:
     case = alice.collaboration_store.open_case(
         {"thread_id": "t", "task_id": "task-a", "title": "公司A机密协作", "created_by": "a-src", "now": 1.0}
     )
-    alice.collaboration_store.request_collaboration(
+    seed_request(
+        alice.collaboration_store,
         {"case_id": case.case_id, "requester_agent_id": "a-src", "target_agent_ids": ("a-helper",),
          "question": "机密问题", "now": 2.0}
     )

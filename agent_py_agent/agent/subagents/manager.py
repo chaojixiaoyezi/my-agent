@@ -156,9 +156,6 @@ class SubAgentManager(SubagentKernelMixin):
             allowed_tools=allowed_tools,
         )
 
-    def register_card(self, card: SubAgentCard) -> None:
-        self.cards[card.name] = card
-
     # LLM: 原公开创建入口透传完整规范参数及可选的同一准备对象；身份复核、物化、权限和父链仍唯一归 base_service，不在 facade 重建任务。
     # 函数用途: 创建子代理，或提交宿主已只读准备的同一任务；职责短标题仍只用于展示。
     def create_run(

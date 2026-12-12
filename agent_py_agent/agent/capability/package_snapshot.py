@@ -113,11 +113,6 @@ class CapabilityPackageSnapshot:
             card.update(mcp_runtime=self.mcp_runtime, mcp_tool_count=len(self.mcp_tool_names))
         return card
 
-    # LLM: 详情仅加公开声明，不预读入口正文或把资源转全局Skill。
-    # 函数用途: 生成能力包公开详情。
-    def to_detail(self):
-        return {**self.to_card(), 'description': self.description, 'keywords': list(self.keywords), 'entry_document': self.entry_document}
-
     # LLM: 稳定引用标识包的公开能力，版本与撤销身份必须另查 to_ref，不能只靠这个名称续用新安装。
     # 函数用途: 返回可保存在现有 allowed_skills 中的包级引用。
     @property

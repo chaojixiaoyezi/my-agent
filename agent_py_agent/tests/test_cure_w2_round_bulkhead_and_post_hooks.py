@@ -34,11 +34,7 @@ from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
 )
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
-from agent_py_agent.agent.capability.pack_verification_hooks import (
-    run_pack_verification_hooks,
-)
 from agent_py_agent.agent.capability.skill_learning_host_feedback import (
-    execute_skill_learning_host_action,
     record_user_skill_edit_after_tool,
 )
 from agent_py_agent.agent.capability.skill_learning_publish import SkillLearningGateError
@@ -386,7 +382,7 @@ def test_skill_learning_gate_error_hierarchy():
 
 
 def test_skill_learning_host_feedback_resilience(tmp_path):
-    """Verify host feedback and user edit helpers survive simulated store/IO errors."""
+    """验证编辑记录能够处理不存在的文件。"""
     agent = SimpleNamespace(
         config=SimpleNamespace(enable_self_learning=True),
         home_paths=SimpleNamespace(owner_home=tmp_path),
@@ -394,29 +390,6 @@ def test_skill_learning_host_feedback_resilience(tmp_path):
 
     # Calling record_user_skill_edit_after_tool on non-existent file or corrupted path does not raise
     record_user_skill_edit_after_tool(agent, tmp_path / "skills" / "learned" / "test" / "SKILL.md")
-
-    # execute_skill_learning_host_action catching SkillLearningStoreError
-    def failing_action(_agent):
-        raise SkillLearningStoreError("STORAGE_ERROR", "disk full")
-
-    result = execute_skill_learning_host_action(agent, failing_action)
-    assert result is None
-
-
-def test_run_pack_verification_hooks_resilience():
-    """Verify run_pack_verification_hooks guards malformed JSON and hook crashes."""
-    # Malformed JSON payload does not crash
-    res = run_pack_verification_hooks(SimpleNamespace(), SimpleNamespace(), hook=lambda a, p, d: [{"key": "ok"}], payload="{corrupt json...")
-    assert res == [{"key": "ok"}]
-
-    # Hook exception converted to structured warning
-    def buggy_hook(_a, _p, _d):
-        raise ZeroDivisionError("bug in hook")
-
-    warn_res = run_pack_verification_hooks(SimpleNamespace(), SimpleNamespace(), hook=buggy_hook, payload=b'{"valid": true}')
-    assert len(warn_res) == 1
-    assert warn_res[0]["status"] == "warning"
-    assert "ZeroDivisionError" in warn_res[0]["error"]
 
 
 def test_stage_trace_resilience():

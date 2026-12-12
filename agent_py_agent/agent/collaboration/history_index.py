@@ -416,32 +416,12 @@ class CollaborationHistoryIndex:
                 db.execute("INSERT OR IGNORE INTO roster_seen VALUES (?)", (capability.agent_id,))
             db.execute("INSERT OR REPLACE INTO meta VALUES ('roster_offset',?)", (str(offset),))
 
-    # LLM: 全集读取保留公开报告语义；候选查询另走活跃行，不能让历史身份丢失。
+    # LLM: 全集读取保留公开报告语义，不能让历史身份丢失。
     # 函数用途: 返回所有已登记身份的独立能力模型。
     def agents(self):
         self.migrate_roster()
         with self.connect() as db:
             return [AgentCapability.from_dict(json.loads(row[0])) for row in db.execute("SELECT payload FROM agents ORDER BY rowid")]
-
-    # LLM: 候选只查活跃投影；历史身份不删除，能力条件按原精确集合语义。
-    # 函数用途: 分页挑选可用代理，不加载整张历史名册。
-    def matching_agents(self, required, exclude, limit):
-        self.migrate_roster()
-        sql = "SELECT a.payload FROM active_agents v JOIN agents a ON a.agent_id=v.agent_id WHERE a.agent_id<>?"
-        values = [exclude]
-        for feature in sorted(required):
-            sql += " AND EXISTS(SELECT 1 FROM agent_features f WHERE f.agent_id=a.agent_id AND f.feature=?)"
-            values.append(feature)
-        sql += " ORDER BY v.load,a.agent_id"
-        if limit > 0:
-            sql += " LIMIT ?"
-            values.append(limit)
-        with self.connect() as db:
-            cursor = db.execute(sql, values)
-            rows = []
-            for page in iter(lambda: cursor.fetchmany(self.PAGE_SIZE), []):
-                rows.extend(AgentCapability.from_dict(json.loads(item[0])) for item in page)
-            return rows
 
     # LLM: 精确指纹读不遍历历史；写者在原 case 锁内以此核验自己将要改写的规范版本。
     # 函数用途: 读取一个已发表 case 的来源指纹。

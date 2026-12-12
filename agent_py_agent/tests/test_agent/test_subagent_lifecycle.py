@@ -18,7 +18,6 @@ from agent_py_agent.agent.subagents.services.lifecycle import (
     RecordCapabilityGapParams,
     RecordCapabilityGrantParams,
     RecordCapabilityRequestParams,
-    RecordEvidenceParams,
 )
 
 

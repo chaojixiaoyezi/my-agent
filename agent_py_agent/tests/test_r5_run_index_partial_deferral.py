@@ -69,10 +69,6 @@ def test_run_index_recovery_page_and_active_children_split_pending_from_healthy(
     assert set(page.run_ids) == {"run-healthy", "run-sibling", "child-healthy"}
     assert set(page.pending_ids) == {"run-pending", "child-pending"}
 
-    committed_children, pending_children = index.active_child_ids_with_pending("parent-1")
-    assert committed_children == ["child-healthy"]
-    assert pending_children == ["child-pending"]
-
     # 严格写路径仍拒绝未结提交，保留原有规范提交保护。
     with pytest.raises(SubagentRunIndexUnavailable) as exc:
         index.active_child_ids("parent-1")
@@ -83,8 +79,6 @@ def test_run_index_recovery_page_and_active_children_split_pending_from_healthy(
         db.execute("UPDATE meta SET value=0 WHERE key='complete'")
     with pytest.raises(SubagentRunIndexUnavailable, match="coverage is partial"):
         index.recovery_page(limit=10, tolerate_pending=True)
-    with pytest.raises(SubagentRunIndexUnavailable, match="coverage is partial"):
-        index.active_child_ids_with_pending("parent-1")
 
 
 def test_supervision_partial_scope_defers_only_pending_run_while_healthy_sibling_proceeds(

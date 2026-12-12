@@ -18,7 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
-from weakref import WeakKeyDictionary, WeakValueDictionary
+from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
@@ -60,8 +60,6 @@ _NAME_MAX_CHARS = 128
 _DESCRIPTION_MAX_CHARS = 1024
 _PROCESS_SKILL_DIR_CACHE: dict[tuple[str, str], SkillManifestItem] = {}
 _PROCESS_BUILTIN_ROOT_CACHE: dict[tuple, _SkillTreeState] = {}
-# 旧的独立签名读口没有服务宿主，状态只随调用方仍持有的 SkillRoot 存活。
-_ROOT_SIGNATURE_STATES: WeakKeyDictionary[SkillRoot, dict] = WeakKeyDictionary()
 _PROCESS_SKILL_CACHE_LOCK = threading.RLock()
 # 服务内发现入口：服务调用 _build_manifest 时设置，按根合流发现并复用未变私有目录；直接调用时为空，行为不变。
 _SERVICE_ROOT_DISCOVERY: ContextVar[Callable[[SkillRoot], tuple[list, list]] | None] = ContextVar(
@@ -588,19 +586,6 @@ class SkillsService:
         if self.plugin_roots is not None:
             roots.extend(SkillRoot(Path(path), source) for path, source in self.plugin_roots())
         return _dedupe_roots(roots)
-
-
-# 独立签名读口保留立即复核语义；代次参数仅兼容已有显式宿主，不作为正常热路径的开关。
-def _roots_signature(roots: tuple[SkillRoot, ...], *, immutable_generations=None, tree_cache=None) -> str:
-    generations = immutable_generations if isinstance(immutable_generations, dict) else {}
-    parts = []
-    for root in roots:
-        cache = tree_cache
-        if cache is None and root.source != "builtin":
-            with _PROCESS_SKILL_CACHE_LOCK:
-                cache = _ROOT_SIGNATURE_STATES.setdefault(root, {})
-        parts.append(_root_signature_part(root, generations, cache, validate=True))
-    return hashlib.sha256(b"".join(parts)).hexdigest()
 
 
 # 来源和真实存在的路径参与身份；缺失根为空分量，不能让工作区名称挤占内容缓存。

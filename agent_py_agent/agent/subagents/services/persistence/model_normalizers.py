@@ -121,10 +121,6 @@ def _list_value(value: object) -> list[object]:
     return [value]
 
 
-def _string_list_value(value: object) -> list[str]:
-    return [str(item) for item in _list_value(value) if item not in (None, "")]
-
-
 def _float_value(value: object, default: float = 0.0) -> float:
     try:
         return float(value)

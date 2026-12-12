@@ -6,7 +6,6 @@ import json
 import pytest
 
 from agent_py_agent.agent.subagents.models import SubAgentParsedOutput
-from agent_py_agent.agent.subagents.parsing import parse_subagent_runner_output
 from agent_py_agent.agent.subagents.result_processors import (
     OutputPayloadContext,
     _build_output_payload,
@@ -75,22 +74,15 @@ def test_process_structured_output_records_evidence_packets_and_findings(mock_ta
 
 
 def test_process_structured_output_records_coverage_records(mock_task):
-    text = """
-    [SUBAGENT_RESULT]
-    {
-      "status": "DONE",
-      "coverage_records": [
-        {
-          "covered_run_id": "bad-leaf",
-          "covered_by_run_id": "good-leaf",
-          "reason": "good leaf produced the same market section",
-          "artifact_refs": ["artifact://good-report"]
-        }
-      ]
-    }
-    [/SUBAGENT_RESULT]
-    """
-    parsed = parse_subagent_runner_output(text)
+    parsed = SubAgentParsedOutput(
+        found=True, ok=True, status="DONE",
+        coverage_records=[{
+            "covered_run_id": "bad-leaf",
+            "covered_by_run_id": "good-leaf",
+            "reason": "good leaf produced the same market section",
+            "artifact_refs": ["artifact://good-report"],
+        }],
+    )
     mock_task.attributes = {}
 
     _process_structured_output(mock_task, parsed, 123456.0, None)

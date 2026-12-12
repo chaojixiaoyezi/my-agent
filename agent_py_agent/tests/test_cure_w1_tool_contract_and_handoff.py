@@ -26,7 +26,6 @@ from agent_py_agent.agent.agent_core.orchestration.tools.requirement_provenance_
     RequirementProvenanceTool,
 )
 from agent_py_agent.agent.collaboration.handoff_board import (
-    HandoffBoard,
     HandoffBoardService,
 )
 from agent_py_agent.agent.collaboration.store import CollaborationStore
@@ -395,4 +394,3 @@ def test_handoff_board_tool_lifecycle_and_zero_lock_files(tmp_path: Path) -> Non
 
     # Verify HandoffBoardTool alias
     assert HandoffBoardTool is ManageHandoffBoardTool
-    assert HandoffBoard is HandoffBoardService

@@ -786,13 +786,7 @@ def _volatile_prompt_updates(prepared: PromptRenderInput) -> tuple[tuple[str, st
     ) if text)
 
 
-# LLM: Skill 展示选择通过当前 request 传递；不影响 prompt 文件、owner 上下文和隔离范围。
-# 函数用途: 组织稳定内容，只使用准备层给出的固定人格；其它文件与名卡仍按原规则读取。
-def _dynamic_prompt_text(builder: PromptBuilder, request: PromptBuildRequest, persona: list[str]) -> str:
-    return "\n".join(chunk for _name, chunks in _dynamic_prompt_parts(builder, request, persona) for chunk in chunks)
-
-
-# LLM: RF-W5：与原 _dynamic_prompt_text 同一采集顺序（提示文件 → 人格 → Skill/方法索引），按组件分组返回，
+# LLM: 保留采集顺序（提示文件 → 人格 → Skill/方法索引），按组件分组返回，
 #   拼接字节不变；组件名只供摘要诊断。
 # 函数用途: 返回动态提示的分组片段。
 def _dynamic_prompt_parts(builder: PromptBuilder, request: PromptBuildRequest,

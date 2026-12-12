@@ -22,8 +22,6 @@ MAX_SKILL_BYTES = 4 * 1024 * 1024
 MAX_FRONTMATTER_BYTES = 256 * 1024
 # 技能元数据映射和列表允许的最大嵌套层数。
 MAX_FRONTMATTER_DEPTH_COUNT = 32
-# 兼容现有调用方的旧导入名，数值及生产读取点统一使用带单位的新常量。
-MAX_FRONTMATTER_DEPTH = MAX_FRONTMATTER_DEPTH_COUNT
 _LIST_FIELDS = ("tags", "platforms", "capabilities", "tools_required")
 
 
@@ -51,22 +49,6 @@ class SkillCard:
     risk_level: str = "low"
     source: str = "workspace"
     enabled: bool = True
-
-    def render_compact(self) -> str:
-        """渲染给模型看的短卡片。"""
-
-        parts = [
-            f"- skill:{self.name} [{self.scope}/{self.risk_level}]",
-            f"  说明：{self.description}",
-        ]
-        if self.when_to_use:
-            parts.append(f"  何时使用：{self.when_to_use}")
-        if self.capabilities:
-            parts.append(f"  能力：{', '.join(self.capabilities)}")
-        if self.tools_required:
-            parts.append(f"  需要工具：{', '.join(self.tools_required)}")
-        return "\n".join(parts)
-
 
 # LLM: Card共用codec与canonical skill_meta.json运行闸；侧文件显式enabled优先，缺省沿frontmatter/default True。
 # 函数用途: 从明确路径有界读取Skill Card，不执行正文。

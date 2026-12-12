@@ -51,9 +51,6 @@ from .persistence.model_normalizers import (
 )
 from .run_authority import write_create_run_authority
 
-if TYPE_CHECKING:
-    from ..models import SubAgentCard
-
 
 # LLM: CreateRunParams is the sole normalized creation contract shared by root
 # and recursive subagent paths. Description is display-only and must never be
@@ -476,10 +473,6 @@ class SubAgentBaseService:
             )
             tasks.append(task)
         return tasks
-
-    def register_card(self, card: SubAgentCard) -> None:
-        """Register a subagent role card."""
-        self.manager.cards[card.name] = card
 
     # LLM: 原创建锁串行线程/DB/canonical 发布，权威未提交失败时回滚本次新建的孤立子线程与目标，绝不删复用旧线程。
     # 函数用途: 创建孩子及独立会话，传递宿主首次准备材料；复用准备时拒绝输入、父代次、权限或对象漂移。

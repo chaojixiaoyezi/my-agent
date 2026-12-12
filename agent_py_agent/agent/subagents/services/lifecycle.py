@@ -28,7 +28,6 @@ from ..models import (
     FailureType,
     SubAgentTask,
     TaskStatus,
-    VerificationEvidence,
     known_failure_type,
     normalize_task_status,
     task_status_in,
@@ -135,18 +134,6 @@ class RecordCapabilityRequestParams:
     risk_level: str = ""
     alternatives_attempted: list[str] | None = None
     escalation_target: str = ""
-
-
-@dataclass(frozen=True)
-class RecordEvidenceParams:
-    """Params bundle for record_evidence."""
-
-    kind: str
-    summary: str
-    command: str = ""
-    path: str = ""
-    url: str = ""
-    ok: bool = True
 
 
 @dataclass(frozen=True)
@@ -411,33 +398,6 @@ class SubAgentLifecycleService:
 
         self.manager.mutate(run_id, _redirect_reducer)
         return committed[0]
-
-    def record_evidence(
-        self,
-        run_id: str,
-        params: RecordEvidenceParams,
-    ) -> VerificationEvidence:
-        task = self.manager.load(run_id)
-        evidence = VerificationEvidence(
-            kind=params.kind,
-            summary=params.summary,
-            command=params.command,
-            path=params.path,
-            url=params.url,
-            ok=params.ok,
-            created_at=time.time(),
-        )
-        task.evidence.append(evidence)
-        task.verification_status = "VERIFIED" if params.ok else "FAILED"
-        task.updated_at = time.time()
-        self.manager.save(task)
-        return evidence
-
-    def touch_heartbeat(self, run_id: str) -> None:
-        task = self.manager.load(run_id)
-        task.heartbeat_at = time.time()
-        task.updated_at = task.heartbeat_at
-        self.manager.save(task)
 
     def set_status(
         self,

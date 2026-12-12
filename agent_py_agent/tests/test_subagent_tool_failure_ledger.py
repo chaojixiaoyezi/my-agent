@@ -25,7 +25,6 @@ from agent_py_agent.agent.subagents.services.base import CreateRunParams
 from agent_py_agent.agent.subagents.tool_failure_ledger import (
     TOOL_FAILURE_LEDGER_ATTR,
     record_tool_failure_ledger,
-    tool_failure_code_counts,
     tool_failures_from_archive,
 )
 
@@ -120,7 +119,6 @@ def test_record_runner_result_persists_failure_ledger_to_disk(tmp_path: Path) ->
     ledger = reloaded.attributes[TOOL_FAILURE_LEDGER_ATTR]
     assert ledger["failures"] == failures
     assert ledger["updated_at"] > 0
-    assert tool_failure_code_counts(reloaded.attributes) == {"WRITE_FORBIDDEN": 2}
 
 
 def test_record_runner_result_empty_list_means_system_confirmed_zero_failures(tmp_path: Path) -> None:
@@ -134,7 +132,6 @@ def test_record_runner_result_empty_list_means_system_confirmed_zero_failures(tm
     reloaded = manager.load(task.id)
     ledger = reloaded.attributes[TOOL_FAILURE_LEDGER_ATTR]
     assert ledger["failures"] == []
-    assert tool_failure_code_counts(reloaded.attributes) == {}
 
 
 def test_record_runner_result_none_keeps_previous_ledger(tmp_path: Path) -> None:

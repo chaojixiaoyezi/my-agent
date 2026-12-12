@@ -51,13 +51,6 @@ class PackageSelectionMaterial:
     def response_schema(self) -> dict:
         return json.loads(self._schema_json)
 
-    # LLM: 仅返回冻结原引用的副本，不重新解析安装或推测新代次。
-    # 函数用途: 供宿主持久 claim、鲜活授权复核及入口读取使用准确引用。
-    @property
-    def candidate_refs(self) -> tuple[dict[str, str], ...]:
-        return tuple(dict(row) for row in self._references)
-
-
 # LLM: selected 仅代表模型返回合法候选，绝不代表授权/读取/入模；warning 不含正文，用量次数来自原辅助调用账。
 #   failure 只在辅助调用抛异常时非空，是无正文的结构化原因，只供回执落盘，不进模型上下文。
 # 类用途: 返回选择、明确空选或可选阶段失败，供宿主继续原主任务。

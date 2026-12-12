@@ -5,8 +5,8 @@
 #   1. Submission != receipt != acceptance 单向状态机
 #   2. 稳定 ID 与 payload 摘要去重（一致则幂等返回，冲突则 IDEMPOTENCY_CONFLICT 失败关闭）
 #   3. 同 case 下活跃交接项的 exclusive_write_set 互斥判定（重叠则 HANDOFF_WRITESET_OVERLAP 失败关闭）
-#   4. 归档按 YYYY-MM-DD/ 日期分桶与有界游标分页。
-# 模块用途: 统一管理多代理（内部 run 与外部交互式助手）的交接项生命周期、送达确认、验收判定与归档。
+#   4. 有界游标分页。
+# 模块用途: 统一管理多代理（内部 run 与外部交互式助手）的交接项生命周期、送达确认、验收判定。
 """Native collaboration handoff board service and state machine."""
 
 from __future__ import annotations
@@ -17,13 +17,12 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Callable
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..common.nofollow_fs import ensure_private_dir
-from ..gateway_parts.io import write_json_file_atomic
 from .models import (
     CollaborationCase,
     EvidencePacket,
@@ -137,7 +136,6 @@ class HandoffBoardService:
         self.store = store
         self.conversation_store = conversation_store
         self.workspace_root = Path(workspace_root).resolve() if workspace_root else None
-        self.archive_dir = self.store.root / "archived_handoff_items"
 
     def _require_existing_case(self, case_id: str) -> CollaborationCase:
         if not case_id or not isinstance(case_id, str):
@@ -274,6 +272,19 @@ class HandoffBoardService:
             self.store.append_handoff_item(new_item)
             return new_item
 
+    @contextmanager
+    def _locked_item(
+        self, case_id: str, item_id: str, now: float | None,
+    ) -> Iterator[tuple[HandoffBoardItem, float]]:
+        self._require_existing_case(case_id)
+        with self.store.handoff_case_lock(case_id):
+            self.store.load_case(case_id)
+            current_time_val = float(now if now is not None else time.time())
+            item = self.store.load_handoff_item(case_id, item_id)
+            if item is None:
+                raise HandoffError(f"Handoff item not found: {item_id} in case {case_id}")
+            yield item, current_time_val
+
     # LLM: 记录传输层投递凭据，将交接项由 published 推进到 delivered。
     # 函数用途: 登记交付传输结果，支持幂等去重。
     def record_delivery(
@@ -285,14 +296,7 @@ class HandoffBoardService:
         delivery_id: str = "",
         now: float | None = None,
     ) -> HandoffBoardItem:
-        self._require_existing_case(case_id)
-        with self.store.handoff_case_lock(case_id):
-            self.store.load_case(case_id)
-            current_time_val = float(now if now is not None else time.time())
-            item = self.store.load_handoff_item(case_id, item_id)
-            if item is None:
-                raise HandoffError(f"Handoff item not found: {item_id} in case {case_id}")
-
+        with self._locked_item(case_id, item_id, now) as (item, current_time_val):
             delivery_key = delivery_id.strip() or f"deliv_{item_id}"
             receipt_digest = compute_payload_digest(delivery_receipt)
 
@@ -320,21 +324,10 @@ class HandoffBoardService:
             meta = copy.deepcopy(item.metadata)
             meta["delivery_digest"] = receipt_digest
 
-            updated = HandoffBoardItem(
-                item_id=item.item_id,
-                case_id=item.case_id,
-                request_id=item.request_id,
-                responsible_actor=item.responsible_actor,
-                actor_kind=item.actor_kind,
-                frozen_input_version=item.frozen_input_version,
-                exclusive_write_set=item.exclusive_write_set,
+            updated = replace(
+                item,
                 state="delivered",
                 delivery_receipt=merged_receipt,
-                recipient_ack=item.recipient_ack,
-                acceptance_verdict=item.acceptance_verdict,
-                evidence_ids=item.evidence_ids,
-                idempotency_key=item.idempotency_key,
-                created_at=item.created_at,
                 updated_at=current_time_val,
                 metadata=meta,
             )
@@ -353,14 +346,7 @@ class HandoffBoardService:
         ack_id: str = "",
         now: float | None = None,
     ) -> HandoffBoardItem:
-        self._require_existing_case(case_id)
-        with self.store.handoff_case_lock(case_id):
-            self.store.load_case(case_id)
-            current_time_val = float(now if now is not None else time.time())
-            item = self.store.load_handoff_item(case_id, item_id)
-            if item is None:
-                raise HandoffError(f"Handoff item not found: {item_id} in case {case_id}")
-
+        with self._locked_item(case_id, item_id, now) as (item, current_time_val):
             ack_key = ack_id.strip() or f"ack_{item_id}"
             ack_digest = compute_payload_digest(recipient_ack)
 
@@ -397,21 +383,10 @@ class HandoffBoardService:
             meta = copy.deepcopy(item.metadata)
             meta["ack_digest"] = ack_digest
 
-            acked_item = HandoffBoardItem(
-                item_id=item.item_id,
-                case_id=item.case_id,
-                request_id=item.request_id,
-                responsible_actor=item.responsible_actor,
-                actor_kind=item.actor_kind,
-                frozen_input_version=item.frozen_input_version,
-                exclusive_write_set=item.exclusive_write_set,
+            acked_item = replace(
+                item,
                 state="acked",
-                delivery_receipt=item.delivery_receipt,
                 recipient_ack=dict(recipient_ack),
-                acceptance_verdict=item.acceptance_verdict,
-                evidence_ids=item.evidence_ids,
-                idempotency_key=item.idempotency_key,
-                created_at=item.created_at,
                 updated_at=current_time_val,
                 metadata=meta,
             )
@@ -431,14 +406,7 @@ class HandoffBoardService:
         submission_id: str = "",
         now: float | None = None,
     ) -> HandoffBoardItem:
-        self._require_existing_case(case_id)
-        with self.store.handoff_case_lock(case_id):
-            self.store.load_case(case_id)
-            current_time_val = float(now if now is not None else time.time())
-            item = self.store.load_handoff_item(case_id, item_id)
-            if item is None:
-                raise HandoffError(f"Handoff item not found: {item_id} in case {case_id}")
-
+        with self._locked_item(case_id, item_id, now) as (item, current_time_val):
             all_evidence_ids = list(item.evidence_ids)
             for eid in evidence_ids:
                 s_eid = str(eid).strip()
@@ -486,21 +454,10 @@ class HandoffBoardService:
             if submission_payload:
                 meta["submission_payload"] = submission_payload
 
-            submitted_item = HandoffBoardItem(
-                item_id=item.item_id,
-                case_id=item.case_id,
-                request_id=item.request_id,
-                responsible_actor=item.responsible_actor,
-                actor_kind=item.actor_kind,
-                frozen_input_version=item.frozen_input_version,
-                exclusive_write_set=item.exclusive_write_set,
+            submitted_item = replace(
+                item,
                 state="submitted",  # 铁律：永远不能自动 accepted！
-                delivery_receipt=item.delivery_receipt,
-                recipient_ack=item.recipient_ack,
-                acceptance_verdict=item.acceptance_verdict,
                 evidence_ids=tuple(all_evidence_ids),
-                idempotency_key=item.idempotency_key,
-                created_at=item.created_at,
                 updated_at=current_time_val,
                 metadata=meta,
             )
@@ -522,14 +479,7 @@ class HandoffBoardService:
         frozen_input_version: str = "",
         submission_digest: str = "",
     ) -> HandoffBoardItem:
-        self._require_existing_case(case_id)
-        with self.store.handoff_case_lock(case_id):
-            self.store.load_case(case_id)
-            current_time_val = float(now if now is not None else time.time())
-            item = self.store.load_handoff_item(case_id, item_id)
-            if item is None:
-                raise HandoffError(f"Handoff item not found: {item_id} in case {case_id}")
-
+        with self._locked_item(case_id, item_id, now) as (item, current_time_val):
             if reviewer_principal.strip() == item.responsible_actor:
                 raise HandoffError(
                     "SELF_REVIEW_FORBIDDEN: responsible_actor cannot accept own handoff item",
@@ -589,21 +539,10 @@ class HandoffBoardService:
             if isinstance(meta["verdict_history"], list):
                 meta["verdict_history"].append(verdict_record)
 
-            updated_item = HandoffBoardItem(
-                item_id=item.item_id,
-                case_id=item.case_id,
-                request_id=item.request_id,
-                responsible_actor=item.responsible_actor,
-                actor_kind=item.actor_kind,
-                frozen_input_version=item.frozen_input_version,
-                exclusive_write_set=item.exclusive_write_set,
+            updated_item = replace(
+                item,
                 state=verdict,
-                delivery_receipt=item.delivery_receipt,
-                recipient_ack=item.recipient_ack,
                 acceptance_verdict=verdict_record,
-                evidence_ids=item.evidence_ids,
-                idempotency_key=item.idempotency_key,
-                created_at=item.created_at,
                 updated_at=current_time_val,
                 metadata=meta,
             )
@@ -620,33 +559,14 @@ class HandoffBoardService:
         reason: str = "",
         now: float | None = None,
     ) -> HandoffBoardItem:
-        self._require_existing_case(case_id)
-        with self.store.handoff_case_lock(case_id):
-            self.store.load_case(case_id)
-            current_time_val = float(now if now is not None else time.time())
-            item = self.store.load_handoff_item(case_id, item_id)
-            if item is None:
-                raise HandoffError(f"Handoff item not found: {item_id} in case {case_id}")
-
+        with self._locked_item(case_id, item_id, now) as (item, current_time_val):
             meta = copy.deepcopy(item.metadata)
             meta["closed_reason"] = reason
             meta["closed_at"] = current_time_val
 
-            closed_item = HandoffBoardItem(
-                item_id=item.item_id,
-                case_id=item.case_id,
-                request_id=item.request_id,
-                responsible_actor=item.responsible_actor,
-                actor_kind=item.actor_kind,
-                frozen_input_version=item.frozen_input_version,
-                exclusive_write_set=item.exclusive_write_set,
+            closed_item = replace(
+                item,
                 state="closed",
-                delivery_receipt=item.delivery_receipt,
-                recipient_ack=item.recipient_ack,
-                acceptance_verdict=item.acceptance_verdict,
-                evidence_ids=item.evidence_ids,
-                idempotency_key=item.idempotency_key,
-                created_at=item.created_at,
                 updated_at=current_time_val,
                 metadata=meta,
             )
@@ -684,70 +604,6 @@ class HandoffBoardService:
             next_cursor = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
         return {"items": items, "total_count": count, "next_cursor": next_cursor}
 
-    # LLM: 将已 closed 或 accepted 的陈旧交接项归档到按 YYYY-MM-DD/ 分桶的目录中。
-    # 函数用途: 定期归档终态交接项，保持主活跃账本紧凑。
-    def archive_closed_items(
-        self,
-        *,
-        case_id: str | None = None,
-        before_timestamp: float | None = None,
-        now: float | None = None,
-    ) -> list[str]:
-        current_time_val = float(now if now is not None else time.time())
-        archived_ids: list[str] = []
-
-        if case_id:
-            target_case_ids = [case_id]
-        else:
-            if not self.store.handoff_items_dir.exists():
-                return archived_ids
-            target_case_ids = [
-                p.stem for p in sorted(self.store.handoff_items_dir.glob("*.jsonl"))
-            ]
-
-        for cid in target_case_ids:
-            with self.store.handoff_case_lock(cid):
-                case_items = self.store.case_handoff_items(cid)
-                archived_for_this_case: set[str] = set()
-
-                for item in case_items:
-                    if item.state not in {"closed", "accepted"}:
-                        continue
-                    if before_timestamp is not None and item.updated_at > before_timestamp:
-                        continue
-
-                    dt = datetime.fromtimestamp(item.updated_at or current_time_val, tz=timezone.utc)
-                    date_bucket = dt.strftime("%Y-%m-%d")
-                    bucket_dir = self.archive_dir / date_bucket
-                    ensure_private_dir(bucket_dir)
-
-                    dest_path = bucket_dir / f"{item.item_id}.json"
-                    write_json_file_atomic(dest_path, item.to_dict())
-                    archived_ids.append(item.item_id)
-                    archived_for_this_case.add(item.item_id)
-
-                if archived_for_this_case:
-                    remaining_items = [
-                        it for it in case_items
-                        if it.item_id not in archived_for_this_case and it.state != "closed"
-                    ]
-                    self.store.rewrite_case_handoff_items(cid, remaining_items)
-
-        return archived_ids
-
-    def read_case_entries(self, case_id: str) -> list[HandoffBoardItem]:
-        self._require_existing_case(case_id)
-        items = []
-        after = ("", 0)
-        while True:
-            page, _, next_key = self.store.history_index.handoff_page(
-                case_id=case_id, state=None, actor=None, after=after, limit=200,
-            )
-            items.extend(HandoffBoardItem.from_dict(row) for row in page)
-            if next_key is None:
-                return items
-            after = next_key
-
     def block(
         self,
         *,
@@ -780,11 +636,8 @@ class HandoffBoardService:
     read = list_items
 
 
-HandoffBoard = HandoffBoardService
-
 __all__ = [
     "FrozenInputVersionMismatchError",
-    "HandoffBoard",
     "HandoffBoardService",
     "HandoffError",
     "HandoffWriteSetOverlapError",

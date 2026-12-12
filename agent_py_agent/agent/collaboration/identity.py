@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from .models import CollaborationRequest
 from .store_common import strings
 
 
@@ -30,21 +29,3 @@ def request_update_targets(*, explicit_targets: object, metadata: dict[str, Any]
     if targets:
         return targets
     return ()
-
-
-def candidate_target_agent_ids(request: CollaborationRequest) -> list[str]:
-    """Expose current structured alternate routing candidates."""
-    candidates: list[str] = []
-    for key in ("candidate_target_agent_ids",):
-        _append_candidates(candidates, request, key)
-    return candidates
-
-
-def _append_candidates(candidates: list[str], request: CollaborationRequest, key: str) -> None:
-    for item in strings(_listish(request.metadata.get(key))):
-        if item not in candidates and item not in request.target_agent_ids:
-            candidates.append(item)
-
-
-def _listish(value: object) -> object:
-    return value if isinstance(value, (list, tuple)) else [value]

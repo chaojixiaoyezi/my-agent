@@ -81,15 +81,6 @@ def _merge_actual_tools(params: MergeActualToolsParams):
     return ignored_tools
 
 
-def _create_evidence_from_parsed(parsed, now):
-    count = 0
-    for item in parsed.evidence:
-        summary = str(item.get("summary", "")).strip()
-        if summary:
-            count += 1
-    return count
-
-
 # LLM: 只消费同canonical task的真实grants复用权限；模型结果文字不能创建批准，联查lifecycle入口同去重合同。
 # 函数用途: 将解析出的申请登记到当前任务，已经真实授权的相同完整范围不因措辞变化再次排队。
 def _create_capability_requests_from_parsed(task, parsed, now):
