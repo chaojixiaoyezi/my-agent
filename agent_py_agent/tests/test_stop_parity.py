@@ -8,7 +8,10 @@ from agent_py_agent.agent.gateway_parts import input_delivery_service as deliver
 from agent_py_agent.agent.gateway_parts.input_identity import http_input_identity
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
+from agent_py_agent.agent.gateway_parts.request_owner_binding import (
+    REQUEST_OWNER_KEY,
+    frozen_request_owner,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 
