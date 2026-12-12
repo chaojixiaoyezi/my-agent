@@ -191,7 +191,7 @@ def build_record_lesson_model_spec() -> ToolModelSpec:
         description=(
             "把本次工作中形成的一条【以后同类任务可复用的具体做法】记进本 run 的经验账本（lessons.jsonl）。"
             "可选，不影响任务是否完成；只记可复用做法，不记本任务的事实结论。"
-            f"同样内容重复调用只记一次，每个 run 最多 {MAX_LESSONS_PER_RUN_COUNT} 条；经验随结果交回父级，由主代理决定是否写入用户记忆。"
+            f"同样内容重复调用只记一次，每个 run 最多 {MAX_LESSONS_PER_RUN_COUNT} 条；经验预览随结果逐级交回，主代理可查原文并决定是否写入用户记忆。"
         ),
         input_schema={
             "type": "object",

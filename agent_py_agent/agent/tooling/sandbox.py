@@ -1745,11 +1745,33 @@ def _protect_missing_memory_mounts(argv: list[str], spec: SandboxSpec) -> None:
         mount = _effective_mount(path, mounts)
         if mount is None or not mount.writable or _persona_projected_source(path, mounts) != path:
             continue
-        # 已挂载的只读源若消失，强制 ro-bind 本身会拒绝启动。缺失目录用只读空视图，
-        # 缺失文件不能照搬该做法，否则会在宿主留下同名目录或损坏的空策略文件。
-        if not roots[path] or path.is_symlink() or path.exists():
-            raise MissingMemoryMount("SANDBOX_UNAVAILABLE: MEMORY_READONLY_MOUNT_MISSING")
-        argv.extend(("--tmpfs", str(path), "--remount-ro", str(path)))
+        # 文件不能用 tmpfs 或空挂载点，交给宿主种子入口独占恢复后再挂只读。
+        if path.is_symlink():
+            raise MissingMemoryMount("记忆路径不是普通文件或目录，命令未启动。请改用已授权文件工具并让父级核对目录。")
+        if roots[path] and not path.exists():
+            argv.extend(("--tmpfs", str(path), "--remount-ro", str(path)))
+        elif not roots[path]:
+            _append_memory_seed_mount(argv, spec.owner_home, path)
+        else:
+            raise MissingMemoryMount("无法确认记忆目录只读，命令未启动。请改用已授权文件工具并让父级核对目录。")
+
+
+def _append_memory_seed_mount(argv: list[str], owner: Path, path: Path) -> None:
+    from ..path_access_policy import agent_home_root_for_owner, owner_home_containing
+    from ..user_space.home_layout_v2 import restore_owner_memory_seed
+
+    try:
+        root = agent_home_root_for_owner(owner)
+        if root is not None and owner_home_containing(path, root) == owner and not path.exists():
+            restore_owner_memory_seed(root, owner, path)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("不是独立普通文件")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise MissingMemoryMount(
+            "无法恢复并只读挂载记忆导航或策略文件，命令未启动。请改用已授权文件工具并让父级核对用户目录。"
+        ) from error
+    argv.extend(("--ro-bind", str(path), str(path)))
 
 
 # LLM: 原完整底图与人格保护完成后才套资源启动器；原网络/owner/别名/新session标志均不变，不在父进程施加限制。

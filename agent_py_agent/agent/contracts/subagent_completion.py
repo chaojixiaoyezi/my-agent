@@ -11,7 +11,7 @@ CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION = (
 # 默认在结果里展示的已完成子代理条数；太多会把结果摘要撑长。
 DEFAULT_VISIBLE_SUBAGENT_COMPLETION_COUNT = 12
 # 每个孩子交回的经验预览最多包含的条数。
-_COMPLETION_LESSON_COUNT = 5
+COMPLETION_LESSON_COUNT = 5
 # 每条经验预览的字符上限，完整正文保留在任务结果。
 _COMPLETION_LESSON_CHARS = 300
 # 子代理因同一错误码在授权阶段连续失败而收口时，随完成信封交给直属父级的结构化事实版本。
@@ -30,14 +30,26 @@ _TAKEOVER_HINT_TOOL = "create_subagents"
 _TAKEOVER_HINT_FIELD = "replacement_for_run_ids"
 
 
-def completion_lesson_facts(value: object) -> dict[str, list[str]]:
-    """仅投影经验正文，拒绝把对象或其他非文本字段带进父级上下文。"""
-    raw = value.get("lessons") if isinstance(value, dict) else None
-    if not isinstance(raw, list):
+def completion_lesson_facts(
+    value: object, *, max_string_chars: int = 0, max_list_items: int = 0,
+) -> dict[str, object]:
+    """只投影经验预览；二次裁剪保留原计数，绝不把残缺步骤标作全文。"""
+    if not isinstance(value, dict) or not isinstance(value.get("lessons"), list):
         return {}
-    lessons = [text for item in raw[:_COMPLETION_LESSON_COUNT]
-               if isinstance(item, str) and (text := item[:_COMPLETION_LESSON_CHARS].strip())]
-    return {"lessons": lessons} if lessons else {}
+    texts = [text for item in value["lessons"] if isinstance(item, str) and (text := item.strip())]
+    if not texts:
+        return {}
+    count = min(COMPLETION_LESSON_COUNT, max_list_items) if max_list_items > 0 else COMPLETION_LESSON_COUNT
+    limit = min(_COMPLETION_LESSON_CHARS, max_string_chars) if max_string_chars > 0 else _COMPLETION_LESSON_CHARS
+    marker = "…[截断]" if limit >= 5 else "…"
+    previews = [text if len(text) <= limit else text[:limit - len(marker)] + marker for text in texts[:count]]
+    total = value.get("lessons_total")
+    total = max(len(texts), total if type(total) is int else 0)
+    facts: dict[str, object] = {"lessons": previews}
+    if value.get("lessons_truncated") is True or total > len(previews) or previews != texts:
+        facts.update(lessons_truncated=True, lessons_total=total, lessons_omitted=total - len(previews),
+                     lessons_read_tool="list_agents")
+    return facts
 
 
 # LLM: Parent-facing completion context must be derived only from typed observation fields and
@@ -267,6 +279,7 @@ def _nonnegative_int(value: object) -> int:
         return 0
 
 __all__ = [
+    "COMPLETION_LESSON_COUNT",
     "CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION",
     "DEFAULT_VISIBLE_SUBAGENT_COMPLETION_COUNT",
     "SUBAGENT_COMPLETION_SCHEMA_VERSION",

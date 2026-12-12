@@ -7,12 +7,15 @@ from __future__ import annotations
 
 """Runner result recording and debrief persistence service."""
 
+import hashlib
 import time
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
+from ...contracts.subagent_completion import COMPLETION_LESSON_COUNT, completion_lesson_facts
 from .. import debug_trace, runner_completion_wake
+from ..direct_parent_lifecycle import direct_child_scope_matches
 from ..lesson_ledger import (
     LEDGER_ABSENT,
     LessonLedgerReport,
@@ -26,7 +29,13 @@ from ..manager_runner_result_payload import (
     _ExtractedOutput,
     apply_status_and_build_payload,
 )
-from ..models import SubAgentParsedOutput, SubAgentRunnerResult, SubAgentTask, TaskStatus
+from ..models import (
+    SubAgentParsedOutput,
+    SubAgentRunnerResult,
+    SubAgentTask,
+    TaskStatus,
+    task_has_ended_status,
+)
 from ..result_processors import (
     RunnerResultContext,
     _append_runner_debrief_content,
@@ -94,6 +103,63 @@ def _merge_lesson_ledger(task: SubAgentTask, extracted: _ExtractedOutput) -> Non
     ledger = read_lesson_ledger(str(getattr(task, "agent_run_lessons_jsonl", "") or ""), run_id=str(task.id or ""))
     extracted.lesson_ledger = ledger
     extracted.lessons = merge_lesson_texts(extracted.lessons, ledger.entries)
+
+
+def _lesson_key(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _merge_terminal_lessons(manager, task: SubAgentTask, ctx: BuildAndPersistContext) -> None:
+    """按派工顺序读取本树直属终态快照；只传有界预览，不递归扫描或复制下级私有正文。"""
+    own = list(dict.fromkeys(text for value in ctx.lessons if isinstance(value, str) and (text := value.strip())))
+    child_ids = list(dict.fromkeys(task.child_ids))
+    if not own and not child_ids:
+        return
+    payload = ctx.output_payload
+    keys = [_lesson_key(text) for text in own]
+    seen = set(keys)
+    merged = own.copy()
+    sources = []
+    omitted = 0
+    truncated = False
+    if child_ids:
+        report = manager.list_runs_by_ids_report(child_ids)
+        children = {child.id: child for child in report.runs}
+        if report.load_errors:
+            payload["lesson_snapshot_errors"] = len(report.load_errors)
+        for child_id in child_ids:
+            child = children.get(child_id)
+            if child is None or not direct_child_scope_matches(task, child) or not task_has_ended_status(child):
+                continue
+            source = child.attributes.get("completion_lessons")
+            facts = completion_lesson_facts(source)
+            if not facts:
+                continue
+            sources.append(child.id)
+            omitted += facts.get("lessons_omitted", 0)
+            truncated |= facts.get("lessons_truncated") is True
+            fingerprints = source.get("lesson_keys")
+            for index, text in enumerate(facts["lessons"]):
+                key = (fingerprints[index] if isinstance(fingerprints, list) and index < len(fingerprints)
+                       and isinstance(fingerprints[index], str) else _lesson_key(text))
+                if key in seen:
+                    continue
+                seen.add(key)
+                if len(merged) < COMPLETION_LESSON_COUNT:
+                    merged.append(text)
+                    keys.append(key)
+                else:
+                    omitted += 1
+    if not merged:
+        return
+    # 本轮原文始终归本轮结果，预览没有的后续内容沿子节点按需读回。
+    ctx.lessons = payload["lessons"] = merged
+    payload["structured_output"]["lesson_count"] = len(merged)
+    payload["lesson_keys"] = keys[:COMPLETION_LESSON_COUNT]
+    if sources:
+        payload.update(lessons_own_count=len(own), lesson_child_ids=sources)
+    if omitted or truncated:
+        payload.update(lessons_total=len(merged) + omitted, lessons_truncated=True)
 
 
 # LLM: 只在账本存在时写附注，状态/采用/拒绝数都是结构化计数，账本不存在时保持旧日志格式。
@@ -211,10 +277,10 @@ class SubAgentRunnerResultService:
     # LLM: 纯内存组装最终 canonical 字段（摘要、当前步骤、阻塞），不做任何 IO；首个终态保存由提交准备统一完成。
     # 函数用途: 在收口事实落盘前把本次结果的最终任务字段写到 task 上。
     def _assemble_final_task_fields(self, task: SubAgentTask, params: _PostResultSideEffectParams) -> None:
-        from ...contracts.subagent_completion import completion_lesson_facts
-
         if not params.dry_run:
             if preview := completion_lesson_facts(params.output_payload):
+                # 摘要仅用于跨级按完整正文去重；模型只消费 completion_lesson_facts 白名单。
+                preview["lesson_keys"] = params.output_payload.get("lesson_keys", [])
                 task.attributes["completion_lessons"] = preview
             else:
                 task.attributes.pop("completion_lessons", None)
@@ -287,6 +353,8 @@ class SubAgentRunnerResultService:
             _RunnerResultBuildParams(params, extracted, now),
             task,
         )
+        if not params.dry_run:
+            _merge_terminal_lessons(self.manager, task, build_ctx)
         result = self._build_and_persist_result(build_ctx)
         side_effects = _PostResultSideEffectParams(
             output_payload, params.dry_run, extracted.parsed, extracted.lesson_ledger

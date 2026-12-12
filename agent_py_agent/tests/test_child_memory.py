@@ -392,8 +392,10 @@ def test_bounded_handoff(agent):
 
     task = _child(agent)
     original = [str(i) + "核" * 400 for i in range(7)]
-    assert completion_handoff_payload(task, None, {"lessons": original})["lessons"] == [
-        value[:300] for value in original[:5]]
+    handoff = completion_handoff_payload(task, None, {"lessons": original})
+    assert handoff["lessons"] == [value[:295] + "…[截断]" for value in original[:5]]
+    assert handoff["lessons_total"] == 7 and handoff["lessons_omitted"] == 2
+    assert handoff["lessons_truncated"] and handoff["lessons_read_tool"] == "list_agents"
     assert "lessons" not in completion_handoff_payload(task, None, {"lessons": [None, {}, 4, " "]})
 
 
@@ -538,7 +540,7 @@ def test_exec_temp_and_cache(agent, monkeypatch, tmp_path):
     assert (cache / "stamp").exists() and agent.home_paths.owner_memory_md.stat().st_mtime_ns == before
 
 
-@pytest.mark.parametrize("system", ["Windows", "Linux"])
+@pytest.mark.parametrize("system", ["Windows", "Linux", "Darwin"])
 def test_exec_unavailable(agent, monkeypatch, system):
     from agent_py_agent.agent.attempt import sandbox
 
@@ -550,7 +552,9 @@ def test_exec_unavailable(agent, monkeypatch, system):
     monkeypatch.setattr(sandbox.AttemptExecutionSandbox, "require_ready", unavailable)
     result = _approved_command(agent, ["mktemp"])
     assert result.error_code == "SANDBOX_UNAVAILABLE" and result.effect_outcome == "not_started"
-    assert system in result.output and "父级" in result.output and "经验" not in result.output
+    label = "macOS" if system == "Darwin" else system
+    assert label in result.output and "经验" not in result.output
+    assert result.output.index("文件工具") < result.output.index("父级")
 
 
 def _linux_spec(agent, bwrap):
@@ -562,7 +566,9 @@ def _linux_spec(agent, bwrap):
 
 
 def test_missing_memory_mounts(agent):
-    from agent_py_agent.agent.tooling.sandbox import SandboxUnavailable, build_bwrap_argv
+    from dataclasses import replace
+
+    from agent_py_agent.agent.tooling.sandbox import build_bwrap_argv
 
     owner = agent.home_paths.owner_home_dir
     archive = owner / "memory_archive"
@@ -571,10 +577,13 @@ def test_missing_memory_mounts(agent):
     argv = build_bwrap_argv(spec)
     index = argv.index(str(archive))
     assert argv[index - 1:index + 3] == ["--tmpfs", str(archive), "--remount-ro", str(archive)]
-    agent.home_paths.owner_memory_policy_json.unlink()
-    with pytest.raises(SandboxUnavailable, match="MEMORY"):
-        build_bwrap_argv(spec)
-    assert not agent.home_paths.owner_memory_policy_json.exists()
+    for selected in (spec, replace(spec, full_access=False, write_roots=(owner,))):
+        for target in (agent.home_paths.owner_memory_policy_json, agent.home_paths.owner_memory_hot_md):
+            original = target.read_text()
+            target.unlink()
+            mounts = build_bwrap_argv(selected)
+            assert any(mounts[i:i + 3] == ["--ro-bind", str(target), str(target)] for i in range(len(mounts)))
+            assert target.read_text() == original
 
 
 def test_linux_memory_creation(agent):
@@ -596,3 +605,202 @@ def test_linux_memory_creation(agent):
         'touch ./ok && ! touch ../memory_archive/entry && ! touch ../memory.md'], timeout=10)
     assert result.returncode == 0 and (owner / "workspace/ok").exists()
     assert not (archive / "entry").exists()
+
+def _lesson_child(agent, parent):
+    task = agent.subagents.create_run(goal="复核", thought="收集", plan=["核对"], parent_id=parent.id,
+        root_id=parent.root_id, depth=parent.depth + 1, allowed_tools=["read_file"])
+    agent.subagents.add_child(parent.id, task.id)
+    return SimpleNamespace(manager=agent.subagents, agent=agent, task=task, tool=RecordLessonTool(agent))
+
+
+def _lesson_parent(agent):
+    store = agent.conversation_store
+    task = _child(agent)
+    thread = store.threads.get_or_create(dict(canonical_user_id="test", channel=agent.home_paths.owner_provider,
+        owner_id=agent.home_paths.owner_id, channel_conversation_id="sample", channel_user_id="test"))
+    store.tasks.bind(dict(thread_id=thread.thread_id, task_id=task.id, goal="整理", status="active"))
+    return SimpleNamespace(manager=agent.subagents, agent=agent, task=task, tool=RecordLessonTool(agent))
+
+
+def _lesson_surfaces(parent):
+    from agent_py_agent.agent.agent_core.runtime.guidance import _task_event_payload
+    from agent_py_agent.agent.contracts.subagent_completion import (
+        subagent_completion_context_from_observations,
+    )
+    from agent_py_agent.agent.conversation.background_context import model_visible_wake_signal
+
+    store = parent.agent.conversation_store
+    wake, = [item for item in store.wakes.pending() if item.source_agent_id == parent.task.id]
+    foreground, issues = subagent_completion_context_from_observations(
+        store.observations.recent(wake.thread_id), root_task_ids={parent.task.root_id})
+    assert not issues
+    item, = foreground["items"]
+    return model_visible_wake_signal(wake.to_dict())["metadata"], item, _task_event_payload(wake)
+
+
+def _done_lessons(*lessons):
+    return SubAgentParsedOutput(found=True, ok=True, status="DONE", summary="已完成", lessons=list(lessons))
+
+
+def test_grandchild_lesson_delivery(agent):
+    parent = _lesson_parent(agent)
+    child = _lesson_child(agent, parent.task)
+    assert _record(child, LESSON_A).ok
+    assert _natural_result(child, _done_lessons("共同经验")).ok
+    assert _natural_result(parent, _done_lessons("自己的经验", "共同经验")).ok
+    expected = ["自己的经验", "共同经验", _output(child)["lessons"][-1]]
+    assert LESSON_A["title"] in expected[-1]
+    for surface in _lesson_surfaces(parent):
+        assert surface["lessons"] == expected
+    assert _output(parent)["lessons"] == expected
+    assert not agent.memory_candidates.list()
+
+
+def test_deep_lesson_count_and_report(agent):
+    from agent_py_agent.agent.agent_core.orchestration.tools.list_agents import ListAgentsTool
+    from agent_py_agent.agent.agent_core.runner.prompt_context_summary import (
+        _direct_child_prompt_row,
+    )
+    from agent_py_agent.agent.subagents.direct_parent_lifecycle import _direct_child_context_row
+
+    parent = _lesson_parent(agent)
+    child = _lesson_child(agent, parent.task)
+    leaf = _lesson_child(agent, child.task)
+    full = "核对" * 240 + "最后复核清单"
+    assert _record(leaf, {**LESSON_A, "procedure": full}).ok
+    assert _natural_result(leaf).ok
+    assert _natural_result(child, _done_lessons("共同", "第二", "第三", "第四")).ok
+    assert _natural_result(parent, _done_lessons("共同", "第五")).ok
+    row = _direct_child_prompt_row(_direct_child_context_row(agent.subagents.load(leaf.task.id)))
+    assert row["lessons"][0].endswith("…[截断]") and row["lessons_truncated"]
+    for surface in _lesson_surfaces(parent):
+        assert surface["lessons"] == ["共同", "第五", "第二", "第三", "第四"]
+        assert surface["lessons_omitted"] == 1 and surface["lessons_total"] == 6
+        assert surface["lessons_truncated"] and surface["lessons_read_tool"] == "list_agents"
+    tool = ListAgentsTool(agent)
+    for node, source in ((parent, child), (child, leaf), (leaf, None)):
+        reply = tool.execute({"run_id": node.task.id})
+        assert reply.ok
+        report = json.loads(reply.result_envelope["tool_output_policy"]["live_prompt_output"])["lesson_report"]
+        assert report["run_id"] == node.task.id and "output_json" not in report
+        if source:
+            assert report["child_run_ids"] == [source.task.id]
+        else:
+            assert full in report["lessons"][0]
+
+
+def test_many_lessons_fit_background_budget(agent):
+    from agent_py_agent.agent.conversation.context_budget import (
+        BackgroundContextPayloadRequest,
+        bounded_background_context_payload,
+    )
+    from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
+
+    rows = [dict(task_id=f"child-{i}", root_task_id="root", completion_message="结果" * 250,
+                 final_report_ref=f"reports/{i}/final_report.md", lessons=[str(j) + "甲" * 299 for j in range(5)])
+            for i in range(12)]
+    result = bounded_background_context_payload(BackgroundContextPayloadRequest(
+        bundle={}, agent_tree={}, active_wake_signal={"metadata": {"batch": rows}}, pending_wake_signals=[],
+        subagent_completions={"items": rows}))
+    assert estimate_tokens(result) <= 8000
+    assert not result["_projection"].get("protected_facts_exceed_budget")
+    for projected in (result["active_wake_signal"]["metadata"]["batch"], result["subagent_completions"]["items"]):
+        assert len(projected) == len(rows)
+        for row, original in zip(projected, rows, strict=True):
+            assert row["final_report_ref"] == original["final_report_ref"]
+            assert row["lessons_truncated"] and row["lessons_read_tool"] == "list_agents"
+            assert row["lessons_total"] == 5 and row["lessons_omitted"] == 5 - len(row["lessons"])
+            assert row["lessons"][0].endswith("…[截断]")
+    assert len(rows[0]["lessons"]) == 5 and len(rows[0]["lessons"][0]) == 300
+
+
+def test_exec_owner_policy_shape(agent):
+    from agent_py_agent.agent.common.owner_memory import owner_memory_roots
+    from agent_py_agent.agent.tooling.controlled_exec import _child_sandbox
+
+    owner = agent.home_paths.owner_home_dir
+    spec = _child_sandbox({}, owner, SimpleNamespace(cwd=owner / "workspace")).spec
+    assert spec.write_scope_denied_roots == (agent.home_paths.root / "owners",)
+    assert spec.extra_write_roots == (owner,) and not spec.implicit_attempt_write_roots
+    assert spec.protected_write_paths == tuple(owner_memory_roots(owner))
+
+
+def test_failed_command_guidance(agent, monkeypatch):
+    from agent_py_agent.agent.subagents.shell_gateway import plan_shell_command
+    from agent_py_agent.agent.subagents.shell_gateway_execution import ShellGatewayExecutionResult
+    from agent_py_agent.agent.tooling import controlled_exec
+
+    def failed(request, **kwargs):
+        return ShellGatewayExecutionResult(plan_shell_command(request), executed=True, exit_code=1)
+
+    monkeypatch.setattr(controlled_exec, "execute_shell_command", failed)
+    result = _approved_command(agent, ["pwd"])
+    assert not result.ok and result.error_code == "COMMAND_FAILED" and result.effect_outcome == "failed"
+    assert "record_lesson" in result.next_action and "record_lesson" in result.render_for_prompt()
+    assert json.loads(result.output)["execution"]["exit_code"] == 1
+
+
+def test_linux_missing_memory_files_ordinary_command(agent):
+    from agent_py_agent.agent.tooling.registry_invoke import (
+        AuthorizedToolDispatchRequest,
+        _tool_params_with_runtime_boundary,
+    )
+    from agent_py_agent.agent.tooling.sandbox import find_bwrap, probe_sandbox
+    from agent_py_agent.tests.test_host_files_access import _shell
+
+    bwrap = find_bwrap()
+    if not bwrap or not probe_sandbox(bwrap_path=bwrap).ready:
+        pytest.skip("需要 Linux 和通过自检的 bwrap")
+    home = agent.home_paths
+    owner = home.owner_home_dir
+    shell = _shell({"root": home.root, "main": owner}, scoped=True)
+    params = _tool_params_with_runtime_boundary(AuthorizedToolDispatchRequest(
+        tool_name="run_command", tool=shell, tool_params={}, workspace_root=owner,
+        write_boundary=_boundary(agent, _child(agent))))
+    sandbox = {key: value for key, value in params.items() if key.startswith("__sandbox_")}
+    for run in (lambda: shell.execute({"command": "pwd", "working_dir": str(owner), **sandbox}),
+                lambda: _approved_command(agent, ["pwd"])):
+        home.owner_memory_policy_json.unlink()
+        home.owner_memory_hot_md.unlink()
+        result = run()
+        assert result.ok, result.output
+        assert home.owner_memory_hot_md.read_text().strip()
+        assert json.loads(home.owner_memory_policy_json.read_text())["schema_version"] == "memory-policy.v1"
+
+
+def test_identical_preview_prefixes_and_omissions_climb(agent):
+    from agent_py_agent.agent.agent_core.orchestration.tools.list_agents import ListAgentsTool
+
+    parent = _lesson_parent(agent)
+    child = _lesson_child(agent, parent.task)
+    leaf = _lesson_child(agent, child.task)
+    prefix = "按清单核实" * 70
+    entries = [prefix + "一", prefix + "二", "丙", "丁", "戊", "己", "庚"]
+    assert _natural_result(leaf, _done_lessons(*entries)).ok
+    assert _natural_result(child, _done_lessons(entries[0])).ok
+    assert _natural_result(parent).ok
+    for surface in _lesson_surfaces(parent):
+        assert surface["lessons_total"] == 7 and surface["lessons_omitted"] == 2
+        assert len(surface["lessons"]) == 5 and surface["lessons"][0] == surface["lessons"][1]
+        assert surface["lessons"][0].endswith("…[截断]") and "lesson_keys" not in surface
+    report = json.loads(ListAgentsTool(agent).execute({"run_id": leaf.task.id}).output)["lesson_report"]
+    assert report["lessons"] == entries
+
+
+def test_lesson_budget_measures_rendered_context():
+    from agent_py_agent.agent.conversation.background_context import (
+        PreparedBackgroundContext,
+        render_background_context,
+    )
+    from agent_py_agent.agent.conversation.context_budget import BackgroundContextPayloadRequest
+    from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
+
+    rows = [dict(task_id=f"child-{i}", root_task_id="root", completion_message="结果" * 250,
+                 final_report_ref=f"reports/{i}/final_report.md", lessons=[str(j) + "甲" * 299 for j in range(5)])
+            for i in range(12)]
+    payload = BackgroundContextPayloadRequest(
+        bundle={}, agent_tree={}, active_wake_signal={"metadata": {"batch": rows}}, pending_wake_signals=[],
+        subagent_completions={"items": rows})
+    rendered = render_background_context(PreparedBackgroundContext(payload, (), {}, (), False))
+    assert estimate_tokens(rendered) <= 8000 and "protected_facts_exceed_budget" not in rendered
+    assert "lessons_truncated" in rendered and "list_agents" in rendered
