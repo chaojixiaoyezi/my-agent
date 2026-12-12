@@ -34,7 +34,7 @@ from ..plugin_host.errors import HostAPIError
 from ..plugin_host.schemas import canonical_json, thaw, validate_object
 from ..tooling.input_schema import canonicalize_tool_input_schema, validate_tool_input
 from ..tooling.runtime_contracts import tool_arguments_hash
-from ..workflows.datasource_runtime import run_script_with_datasources
+from ..workflows.datasource_runtime import run_bound_script
 from ..workflows.script_runner import ScriptRunner
 from .v13_store import v13_store_for
 
@@ -657,7 +657,7 @@ def _run_low(call, store, script, row, inputs):
         'code_sha256': hashlib.sha256(script['code'].encode()).hexdigest(),
         'source_scope': script.get('source_scope', 'owner')}
     try:
-        result = run_script_with_datasources(call.owner_home, script['id'], inputs,
+        result = run_bound_script(call.owner_home, script['id'], inputs,
             runner=ScriptRunner(call.owner_home, workspace_root=store.workspace_root,
                 owner_scope_root=call.owner_home, agent_home_root=call.context.host.home_paths.root,
                 **_owner_script_network(call.context.host)),

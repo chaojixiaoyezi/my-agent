@@ -69,14 +69,14 @@ def test_monitor_uses_output_contract_of_bound_revision(space, monkeypatch, add_
     old, new = (flexible, declared) if add_outputs else (declared, flexible)
     store.save_script(old, """print('{"count":1}')""")
     job_id = _create_monitor(space, "counter")
-    run = datasource_runtime.run_script_with_datasources
+    run = datasource_runtime.run_bound_script
 
     def publish_then_run(*args, **kwargs):
         # 工具已查过旧版，数据源运行器尚未绑定本次尝试的代码与合同。
         store.save_script(new, 'from pathlib import Path\nPath("ran_new").touch()', expected_revision=1)
         return run(*args, **kwargs)
 
-    monkeypatch.setattr(datasource_runtime, "run_script_with_datasources", publish_then_run)
+    monkeypatch.setattr(datasource_runtime, "run_bound_script", publish_then_run)
     done = _round(space, job_id)
     assert (owner / "script_data" / "counter" / "ran_new").is_file()
     repo = space.agent.scheduler_repository

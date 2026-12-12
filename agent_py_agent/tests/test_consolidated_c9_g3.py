@@ -661,7 +661,7 @@ def test_unmapped_analysis_really_receives_prior_outputs(tmp_path, monkeypatch):
                 timeout_seconds=None, override_data_sources=None, options=None):
         return ScriptExecutionResult('collect', True, 0, 1, 1, 2, {'value': 1}, '', '')
 
-    monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_script_with_datasources', execute)
+    monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_bound_script', execute)
     run = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills:
         seen.append(context.prior_outputs) or {'decision': 'ok'}).run_workflow(
             workflow(step(), step('judge', mode='llm_skill_analysis')))
@@ -709,7 +709,7 @@ def observe_seam(monkeypatch):
         return ScriptExecutionResult(script_id, True, 0, 1, 1, 2,
                                      {'value': expected_script_pin['code_sha256']}, '', '')
 
-    monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_script_with_datasources', execute)
+    monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_bound_script', execute)
     return seen
 
 

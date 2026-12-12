@@ -337,12 +337,12 @@ def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id='', claim
     return tool
 
 
-# LLM: 原ScriptTool已校验并授权；宿主固定pin只传给已有数据源执行seam，runner选项仍来自原宿主。
+# LLM: 原ScriptTool已校验并授权；宿主固定pin只传给脚本执行入口，runner选项仍来自原宿主。
 # 函数用途: 在脚本工具的单次run中传递历史代码身份。
 def _pinned_script_dispatch(tool, target, params, *, context=None):
     from ..tooling.scripts_tool import _plain
     from ..user_space.task_credential_storage import CredentialInputError
-    from ..workflows.datasource_runtime import run_script_with_datasources
+    from ..workflows.datasource_runtime import run_bound_script
     from ..workflows.script_runner import ScriptRunner
     if params.get('credential_ref') is not None:
         raise CredentialInputError(
@@ -356,9 +356,9 @@ def _pinned_script_dispatch(tool, target, params, *, context=None):
     runner = tool.runner
     if runner is None and tool.runner_options_provider is not None:
         runner = ScriptRunner(tool.owner_home, workspace_root=tool._workspace_root(), **tool.runner_options_provider())
-    return _plain(run_script_with_datasources(tool.owner_home, target['asset_id'], params.get('inputs', {}),
+    return _plain(run_bound_script(tool.owner_home, target['asset_id'], params.get('inputs', {}),
         runner=runner, workspace_root=tool._workspace_root(), expected_script_pin=target['expected_script_pin'],
-        timeout_seconds=params.get('timeout_seconds'), override_data_sources=params.get('override_data_sources')))
+        timeout_seconds=params.get('timeout_seconds')))
 
 
 # 函数用途: 以宿主身份经正常 scripts 工具入口跑一次先跑脚本（始终用最新代码，凭据只用监控绑定的系统）。

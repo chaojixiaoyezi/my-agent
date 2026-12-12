@@ -100,12 +100,8 @@ def asset_topology(home, owner_id, root=None):
 def _project_asset(home, record, original=None):
     if record.get('kind') != 'script' or record.get('missing'):
         return record
-    from .workflows.datasource_runtime import project_script_asset_fields
-    keys = ('script_name', 'summary', 'device_name', 'log_source_name', 'source_bindings', 'source_check')
     source = original or record
-    projection = ({key: source[key] for key in keys} if all(key in source for key in keys)
-                  else project_script_asset_fields(home, source))
-    return {**record, **projection}
+    return {**record, 'script_name': source['name'], 'summary': source.get('summary', '')}
 
 
 # LLM: Skill 路径沿适配器同序发现并核对元数据ID；不把ID当目录，不接受额外根。

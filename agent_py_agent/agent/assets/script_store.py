@@ -199,11 +199,9 @@ class ScriptStore(_AssetStore):
         super().__init__(owner_home, "scripts", "script.json", extra_roots=extra_roots, is_admin=is_admin,
                          workspace_root=workspace_root)
 
-    # LLM: 返回副本以原Owner和授权workspace计算，不写回实时源状态或改变描述符。
-    # 函数用途: 给脚本统一投影四个展示字段和源差异。
-    def _project_record(self, record):
-        from ..workflows.datasource_runtime import project_script_asset_fields
-        return {**record, **project_script_asset_fields(self.owner_home, record, workspace_root=self.workspace_root)} if record is not None else None
+    @staticmethod
+    def _project_record(record):
+        return {**record, 'script_name': record['name']} if record is not None else None
 
     # LLM: 只投影本次已提交的定义快照，不能用并发新聚合覆盖显式摘要或fold快照；错误阶段保持。
     # 函数用途: 给保存/更新读回隐藏内部摘要元数据，不改变本次写入返回的摘要时点。

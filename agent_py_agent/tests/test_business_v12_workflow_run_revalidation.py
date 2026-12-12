@@ -148,7 +148,7 @@ def test_revocation_between_steps_refuses_the_next_side_effect_before_its_script
     flow['definition']['steps'].append({'step_id': 'calc2', 'name': 'calc2', 'mode': 'deterministic_script',
                                         'script_id': 'calc'})
     ok(native, 'workflows.create', flow, idempotency_key='mid-flow-create-001')
-    scripts, real = [], workflow_engine.run_script_with_datasources
+    scripts, real = [], workflow_engine.run_bound_script
 
     # LLM: 首步真实脚本完成后经领域服务移出范围，验证次步在副作用开始前被拒。
     # 函数用途: 构造两步之间的确定性范围撤销。
@@ -165,7 +165,7 @@ def test_revocation_between_steps_refuses_the_next_side_effect_before_its_script
         return result
 
     _trusted = SimpleNamespace(owner_id=agent.home_paths.owner_id, authorize=lambda action, facts: True)
-    monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', run_then_revoke)
+    monkeypatch.setattr(workflow_engine, 'run_bound_script', run_then_revoke)
     receipt = ok(native, 'workflows.run', {'workflow_ref': 'mid-flow', 'space_id': space},
                  idempotency_key='mid-flow-run-000001')
     record = WorkflowRunStore(agent.home_paths.owner_home_dir).load_run(receipt['workflow_run_id'])
@@ -786,7 +786,7 @@ def test_different_run_queues_while_changed_intent_cancel_and_failed_callback_se
     def fail_script(*args, **kwargs):
         raise RuntimeError('deterministic script step error')
 
-    monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', fail_script)
+    monkeypatch.setattr(workflow_engine, 'run_bound_script', fail_script)
     ok(native, 'workflow_runs.cancel', {'workflow_run_id': holder2}, idempotency_key='r3m-cancel-holder-02',
        expected_revision=store.load_run(holder2).revision)
     deadline = time.monotonic() + 20
@@ -1009,7 +1009,7 @@ def test_native_initial_202_cold_owner_maintenance(native, change, monkeypatch):
     successor_claimed, allow_lock_probe, lock_busy = (threading.Event() for _ in range(3))
     execute_start = WorkflowEngine._execute_frozen_start
     drive = WorkflowEngine._drive
-    run_script = workflow_engine.run_script_with_datasources
+    run_script = workflow_engine.run_bound_script
 
     def executing_claim(engine, run_id):
         proof = engine.store._read(run_id, 'run.json', concurrent_publication=True,
@@ -1046,7 +1046,7 @@ def test_native_initial_202_cold_owner_maintenance(native, change, monkeypatch):
 
     monkeypatch.setattr(WorkflowEngine, '_execute_frozen_start', observe_start)
     monkeypatch.setattr(WorkflowEngine, '_drive', observe_drive)
-    monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', observe_script)
+    monkeypatch.setattr(workflow_engine, 'run_bound_script', observe_script)
 
     def hold():
         entered.set()

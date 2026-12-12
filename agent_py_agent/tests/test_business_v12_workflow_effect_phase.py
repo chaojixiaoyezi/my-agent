@@ -134,7 +134,7 @@ def test_step_named_cancel_requires_run_permission_and_revalidates_archived_spac
     [spare] = [row.workflow_run_id for row in _runs(agent) if row.workflow_run_id not in before_ids]
 
     # 运行中途在首步calc完成后归档空间：次步虽名为cancel，仍须按副作用复核冻结空间并在脚本启动前拒绝。
-    executed_scripts, real_run = [], workflow_engine.run_script_with_datasources
+    executed_scripts, real_run = [], workflow_engine.run_bound_script
 
     # LLM: 在首步脚本执行完成后经原生HTTP入口归档冻结空间，检测次步cancel是否在脚本前被拒。
     # 函数用途: 构造首步与名为cancel的次步之间的空间归档状态变化。
@@ -147,10 +147,10 @@ def test_step_named_cancel_requires_run_permission_and_revalidates_archived_spac
                idempotency_key='flag5-archive-mid-001', expected_revision=rev)
         return result
 
-    monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', run_then_archive)
+    monkeypatch.setattr(workflow_engine, 'run_bound_script', run_then_archive)
     receipt = ok(native, 'workflows.run', {'workflow_ref': 'flag5-cancel-flow', 'space_id': space},
                  idempotency_key='flag5-mid-archive-run1')
-    monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', real_run)
+    monkeypatch.setattr(workflow_engine, 'run_bound_script', real_run)
 
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     record = store.load_run(receipt['workflow_run_id'])

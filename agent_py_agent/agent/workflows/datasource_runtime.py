@@ -1,4 +1,4 @@
-"""冻结数据源授权、查询健康回执与历史pin解析；执行仍交原脚本沙箱。"""
+"""脚本工作区、运行身份与子进程绑定；执行仍交原脚本沙箱。"""
 # LLM: 仅冻结合同可绑定；debug的record_summary=False禁止源通知写账，其它SDK权限和进程沙箱不变。
 # 模块用途: 归一声明、创建只读签名清单并固定本次运行的数据源权限快照。
 from __future__ import annotations
@@ -10,35 +10,29 @@ import math
 import os
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
 from types import MappingProxyType
 
 from ..assets import safe_asset_id
 from ..assets.datasource_store import DatasourceStore, secret_values
 from ..assets.descriptor import (
-    AssetDescriptor,
     DataSourceSpec,
     clean_json,
     execution_definition_ref,
 )
-from ..assets.source_manifest import load_manifest, should_emit_alert
 from ..common.log_redaction import credential_echo_variants
 from ..common.nofollow_fs import (
     append_text_beneath,
-    open_readonly_file_beneath,
     read_text_beneath,
     unlink_file_beneath,
     write_text_atomic_beneath,
 )
-from ..concurrency.retry import jittered_backoff
 
 _RUNTIME_BINDINGS = ContextVar('datasource_runtime_bindings', default=None)
 MANIFEST_ENV = 'MY_AGENT_DATASOURCE_RUNTIME_MANIFEST'
@@ -47,8 +41,6 @@ _FROZEN_MANIFEST = None
 _SCRIPT_WORKSPACE = ContextVar('script_workspace', default=None)
 _ASSET_IM_NOTIFIER = ContextVar('asset_im_notifier', default=None)
 _SCRIPT_EXECUTION_RECORD = ContextVar('script_execution_record', default=None)
-_SOURCE_CHECK_TIMESTAMPS = OrderedDict()
-_SOURCE_CHECK_TIMESTAMP_LOCK = RLock()
 
 
 def script_execution_pin(script_id, row):
@@ -105,140 +97,6 @@ def script_workspace_root(owner_home):
     return current[1] if current and current[0] == Path(owner_home).absolute() else None
 
 
-# LLM: 展示字段不属于AssetDescriptor；只取权威字段并复用严格模型，不持久化源检查结果。
-# 函数用途: 从完整脚本记录或描述符取得统一源声明。
-def _script_descriptor(record):
-    if isinstance(record, AssetDescriptor):
-        return record.to_dict()
-    record = record.get('descriptor', record)
-    names = {item.name for item in fields(AssetDescriptor)}
-    return AssetDescriptor.from_dict({key: value for key, value in record.items() if key in names}).to_dict()
-
-
-# LLM: 名称只投影声明/已登记安全options，不参与权限；显式绑定名优先，用于发现同ID连接换源。
-# 函数用途: 构造固定三字段源绑定。
-def _source_binding(source_id, scope):
-    return {'source_id': source_id, **{key: value if isinstance(value := scope.get(key), str) else ''
-            for key in ('device_name', 'log_source_name')}}
-
-
-# LLM: 无enabled顶层字段的旧连接采用options.enabled；不改变原DatasourceConnectionSpec契约。
-# 函数用途: 读取已登记连接是否被明确停用。
-def _source_enabled(row):
-    return row.get('enabled', row.get('options', {}).get('enabled', True)) is not False
-
-
-# LLM: 文件检查不越出原Owner/workspace，nofollow持FD取大小；SQL仅原声明查询且强制read合同，不做网络探测。
-# 函数用途: 检查一个已登记源是否缺失或在本次有界查询中为空。
-def _source_content_status(owner_home, store, source, row, workspace_root):
-    from ..assets.datasource_store import database_path
-    from .runtime_sdk import query_sql
-
-    scope, options = source['query_scope'], row.get('options', {})
-    path = options.get('path') or options.get('file_path') or row.get('database_path')
-    try:
-        if path and path != ':memory:':
-            path = database_path(path, owner_home, workspace_root)
-            root = next(root for root in (Path(owner_home).absolute(), *([Path(workspace_root).absolute()] if workspace_root else []))
-                        if path.is_relative_to(root))
-            fd = open_readonly_file_beneath(root, path.relative_to(root).parts)
-            try:
-                if os.fstat(fd).st_size == 0:
-                    return 'empty_sources'
-            finally:
-                os.close(fd)
-        sql = scope.get('query') or scope.get('sql')
-        if sql and row['kind'] == 'sqlite':
-            declared = [DataSourceSpec(source['source_id'], source['system'], query_scope={'access': 'read'})]
-            with bind_runtime_datasources(store, declared, workspace_root=workspace_root):
-                if not query_sql(source['source_id'], sql, scope.get('params')):
-                    return 'empty_sources'
-    except Exception:
-        return 'missing_sources'
-    return ''
-
-
-# LLM: 仅缓存展示时间不缓存健康状态，Owner/workspace/版本/声明隔离且有界；显式检查刷新，同一状态的读取稳定。
-# 函数用途: 为本次实际检查结果补充稳定或显式刷新的时间戳。
-def _stamp_source_check(owner_home, descriptor, bindings, check, workspace_root, refresh):
-    key = (str(Path(owner_home).resolve()), str(Path(workspace_root).resolve()) if workspace_root else '',
-           descriptor['id'], descriptor.get('revision'), hashlib.sha256(_canonical(descriptor['data_sources'])).digest())
-    state = _canonical([bindings, check])
-    with _SOURCE_CHECK_TIMESTAMP_LOCK:
-        previous = _SOURCE_CHECK_TIMESTAMPS.pop(key, None)
-        stamp = previous[1] if not refresh and previous and previous[0] == state else datetime.now(timezone.utc).isoformat()
-        _SOURCE_CHECK_TIMESTAMPS[key] = (state, stamp)
-        while len(_SOURCE_CHECK_TIMESTAMPS) > 512:
-            _SOURCE_CHECK_TIMESTAMPS.popitem(last=False)
-    check['checked_at'] = stamp
-    return bindings, check
-
-
-def _source_reachable_in_scope(owner_home, row, workspace_root) -> bool:
-    from ..assets.datasource_store import database_path
-
-    options = row.get('options', {})
-    path = options.get('path') or options.get('file_path') or row.get('database_path')
-    if not path or path == ':memory:':
-        return True
-    try:
-        database_path(path, owner_home, workspace_root)
-    except (OSError, ValueError):
-        return False
-    return True
-
-
-# LLM: 每次只读检查真实连接/内容；仅空连接目录的非空被动参数兼容旧脚本，不授予SDK权限；缺失优先于空源和新增。
-# 函数用途: 比较脚本冻结绑定和当前连接，不执行脚本；普通读回可保持展示时间稳定。
-def evaluate_script_source_check(owner_home: str | Path, record_or_descriptor: Mapping | AssetDescriptor, *, workspace_root=None, refresh_timestamp=True):
-    descriptor = _script_descriptor(record_or_descriptor)
-    sources = descriptor['data_sources']
-    check = {'status': 'not_applicable' if not sources else 'ok', 'added_sources': [],
-             'missing_sources': [], 'empty_sources': []}
-    if not sources:
-        return _stamp_source_check(owner_home, descriptor, [], check, workspace_root, refresh_timestamp)
-    store = DatasourceStore(owner_home)
-    # 当前Store总是包含全部登记连接，停用状态由options投影，不传尚不存在的include_disabled参数。
-    rows = store.list_datasources(workspace_root=workspace_root)
-    by_id, bindings = {row['datasource_id']: row for row in rows}, []
-    for source in sources:
-        row = by_id.get(source['source_id'])
-        binding = _source_binding(source['source_id'], {**(row or {}).get('options', {}), **source['query_scope']})
-        bindings.append(binding)
-        scope = source.get('query_scope')
-        if (row is None and not rows and isinstance(scope, dict) and scope
-                and not any(key in scope for key in ('device_name', 'log_source_name', 'path', 'file_path',
-                    'database_path', 'query', 'sql', 'access'))
-                and not source.get('device_name') and not source.get('log_source_name')):
-            continue
-        changed = row and any(binding[key] and binding[key] != row.get('options', {}).get(key, '')
-                              for key in ('device_name', 'log_source_name') if key in row.get('options', {}))
-        issue = ('missing_sources' if row is None or not _source_enabled(row) or changed else
-                 _source_content_status(owner_home, store, source, row, workspace_root))
-        if issue:
-            check[issue].append(binding)
-    bound = {item['source_id'] for item in bindings}
-    systems, devices = {source['system'] for source in sources}, {row['device_name'] for row in bindings if row['device_name']}
-    for row in rows:
-        options = row.get('options', {})
-        if (row['datasource_id'] not in bound and _source_enabled(row)
-                and (options.get('system', row['kind']) in systems or options.get('device_name') in devices)
-                and _source_reachable_in_scope(owner_home, row, workspace_root)):
-            check['added_sources'].append(_source_binding(row['datasource_id'], options))
-    check['status'] = next((status for key, status in (('missing_sources', 'source_missing'),
-        ('empty_sources', 'source_empty'), ('added_sources', 'source_added')) if check[key]), 'ok')
-    return _stamp_source_check(owner_home, descriptor, bindings, check, workspace_root, refresh_timestamp)
-
-
-# LLM: 派生字段不写回或授权；默认稳定展示时间，显式check_sources刷新，实际源健康每次重查。
-# 函数用途: 给所有脚本统一投影展示字段及源差异。
-def project_script_asset_fields(owner_home: str | Path, record: Mapping, *, workspace_root=None, refresh_timestamp=False):
-    descriptor = _script_descriptor(record)
-    bindings, check = evaluate_script_source_check(owner_home, descriptor, workspace_root=workspace_root, refresh_timestamp=refresh_timestamp)
-    return {'script_name': descriptor['name'], 'summary': descriptor['summary'], 'source_bindings': bindings,
-            'source_check': check, **{key: ', '.join(dict.fromkeys(row[key] for row in bindings if row[key]))
-                                     for key in ('device_name', 'log_source_name')}}
-
 
 # LLM: 通道回调由宿主原投递链注入，owner必须一致；不从通知正文、配置文件或脚本取得发送权限。
 # 函数用途: 在本调用栈绑定可用IM outbox的入队回调，退出不保留通道句柄。
@@ -252,7 +110,7 @@ def bind_asset_im_notifier(owner_home, notifier):
 
 
 # LLM: 本Owner固定nofollow账本先落盘；可用的宿主outbox回调仅入队，缺通道或失败不影响原业务；queued不冒称已送达。
-# 函数用途: 记录源差异或工作流断点通知，并尽力交给当前活跃IM通道。
+# 函数用途: 记录资产通知，并尽力交给当前活跃IM通道。
 def emit_asset_im_notification(owner_home: str | Path, *, event_type: str, title: str, message: str, payload: Mapping):
     notice = clean_json({'event_type': event_type, 'title': title, 'message': message,
                          'payload': dict(payload), 'created_at': datetime.now(timezone.utc).isoformat()})
@@ -278,20 +136,6 @@ def emit_asset_im_notification(owner_home: str | Path, *, event_type: str, title
 emit_Asset_im_notification = emit_asset_im_notification
 
 
-# LLM: 显式空列表/被动dict清除本次预检声明，非空列表补充检查；原SDK仍使用原授权合同，覆盖不持久化。
-# 函数用途: 按本次有效覆盖检查源健康，不复用旧展示结果。
-def _execution_source_check(owner_home, record, overrides, workspace_root):
-    if overrides is None or not isinstance(overrides, (dict, list, tuple)):
-        return evaluate_script_source_check(owner_home, record, workspace_root=workspace_root)[1]
-    descriptor = _script_descriptor(record)
-    sources = {} if not overrides or isinstance(overrides, dict) else {source['source_id']: source for source in descriptor['data_sources']}
-    for value in (() if isinstance(overrides, dict) else overrides):
-        source = DataSourceSpec.from_dict(value).to_dict()
-        sources[source['source_id']] = source
-    descriptor['data_sources'] = list(sources.values())
-    return evaluate_script_source_check(owner_home, descriptor, workspace_root=workspace_root)[1]
-
-
 # LLM: revision仅属于可变存储摘要；SHA与显式执行身份共同约束当前合同，不允许同代码的新合同冒充旧定义。
 # 函数用途: 判断当前冻结记录是否满足执行身份，而不是比较摘要写回次数。
 def _execution_pin_matches(script_id, record, expected):
@@ -308,7 +152,7 @@ def _execution_pin_matches(script_id, record, expected):
 
 
 # LLM: 硬门失败零执行且保留明确机器码、合同与源状态，不伪造退出成功或调用模型恢复。
-# 函数用途: 构造源或版本预检失败的标准脚本结果。
+# 函数用途: 构造版本预检失败的标准脚本结果。
 def _preflight_failure(script_id, record, code, check):
     from .models import ScriptExecutionResult
     stamp = time.time()
@@ -422,82 +266,9 @@ def _resolve_execution_pin(owner_home, script_id, record, expected):
         return None, None, missing, None
 
 
-# LLM: 仅多源且有实际可用源的manifest脚本可以降级；原SDK权限和单源硬门不变。
-# 函数用途: 判断当前预检是否允许隔离部分失败来源。
-def _partial_source_mode(record, check, manifest):
-    declared = {row['source_id'] for row in record.get('data_sources', [])}
-    unavailable = {row['source_id'] for key in ('missing_sources', 'empty_sources') for row in check.get(key, [])}
-    return manifest is not None and len(declared) >= 2 and bool(declared - unavailable)
-
-
-# LLM: 字典替身与原dataclass共用字段读取，不改变真实runner接口。
-# 函数用途: 读取一次脚本结果的结构化字段。
-def _result_field(result, name, default=None):
-    return result.get(name, default) if isinstance(result, dict) else getattr(result, name, default)
-
-
-# LLM: receipt永远保留红灯；debug零落盘，健康账IO失败仅影响去重，发送仍走原宿主出口。
-# 函数用途: 尽力发送当前Owner的有界红灯通知。
-def _emit_query_alerts(owner_home, source_system, health, *, now):
-    for alert in health['auth_alerts']:
-        try:
-            emit = should_emit_alert(owner_home, source_system, alert['source_id'], alert['credential_ref'], now=now)
-        except (OSError, ValueError, TypeError):
-            emit = True
-        if emit:
-            emit_asset_im_notification(owner_home, event_type='AUTH_OR_ENDPOINT_EXPIRED',
-                title='数据源需要处理', message=alert['source_id'] + ': AUTH_OR_ENDPOINT_EXPIRED', payload=alert)
-
-
-# LLM: 预检已证明缺失的源不能被脚本自报ok覆盖；只投影有界副本，不改原输出。
-# 函数用途: 将已知缺失来源叠加到健康裁决输入。
-def _preflight_source_report(source_report, check, *, max_sources=64):
-    if not isinstance(source_report, dict) or not isinstance(source_report.get('sources'), list):
-        return source_report
-    missing = {row['source_id'] for row in check.get('missing_sources', [])}
-    if not missing:
-        return source_report
-    # 多保留一行让归一器仍能观察截断，不遍历不可信长列表或抹掉真实命中输出。
-    rows = [{**row, 'status': 'offline', 'hit_count': 0, 'http_status': None, 'error_code': 'SOURCE_MISSING'}
-            if isinstance(row, dict) and isinstance(row.get('source_id'), str) and row['source_id'] in missing
-            else row for row in source_report['sources'][:max_sources + 1]]
-    return {**source_report, 'sources': rows}
-
-
-# LLM: query_health唯一来自纯规则，嵌入scripts_tool实际渲染的source_check，不解析模型回复。
-# 函数用途: 合并健康回执、pin解析及可见指引。
-def _query_result(owner_home, result, record, check, manifest, retries, resolution, *, notify, now):
-    from .query_health import build_query_health
-
-    output = _result_field(result, 'output_data', {})
-    error = _result_field(result, 'error_code', '')
-    report = output.get('source_report') if isinstance(output, dict) else None
-    health = build_query_health(_preflight_source_report(report, check),
-        manifest, retries, error, declared_sources=record.get('data_sources', []))
-    if resolution.get('mode') == 'history' and error == 'SCRIPT_REVISION_DRIFT':
-        resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-    previous = _result_field(result, 'source_check', {})
-    merged = {**(previous if isinstance(previous, dict) else {}), **check,
-              'query_health': health, 'pin_resolution': resolution}
-    if notify and manifest is not None:
-        _emit_query_alerts(owner_home, manifest['source_system'], health, now=now)
-    if isinstance(result, dict):
-        return {**result, 'source_check': merged}
-    result.source_check = merged
-    return result
-
-
-# LLM: metadata只保存清单键，不授予访问权限；错误类型视作未声明。
-# 函数用途: 读取当前脚本显式关联的Owner清单。
-def _bound_source_manifest(owner_home, record):
-    metadata = record.get('metadata', {})
-    system = metadata.get('source_system') if isinstance(metadata, dict) else None
-    return load_manifest(owner_home, system) if isinstance(system, str) and system else None
-
-
 # LLM: 时限从接缝入口开始，非法时限仍交原runner返回其原配置错误，不新增解释路径。
-# 函数用途: 取得包含预检和退避的整步截止时间。
-def _query_deadline(record, options, started):
+# 函数用途: 取得包含预检的整步截止时间。
+def _script_deadline(record, options, started):
     try:
         timeout = float(options.get('timeout_seconds', record.get('timeout_seconds') or 30))
     except (ValueError, TypeError, OverflowError):
@@ -505,63 +276,23 @@ def _query_deadline(record, options, started):
     return started + timeout if math.isfinite(timeout) and 0 < timeout <= 3600 else None
 
 
-# LLM: 只重试结构化瞬态失败；清理未知或已交接外部投递不重放，最多两次且不重置步骤预算。
-# 函数用途: 在原runner上执行有界的幂等重试并记录实际重试。
-def _run_query_attempts(owner_home, script_id, inputs, runner, record, history, workspace_root, options,
-                        *, deadline, max_retries=2, base_delay_seconds=0.1, max_delay_seconds=1.0):
-    from .query_health import retry_is_safe, transient_failure_code
-
-    retries, result = [], None
-    while True:
-        attempt_options = dict(options)
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                result = result or _preflight_failure(script_id, record, 'SCRIPT_TIMEOUT', {})
-                break
-            attempt_options['timeout_seconds'] = remaining
-        with bind_script_execution_record(owner_home, script_id, workspace_root, record, history_record=history):
-            result = runner.run_script(script_id, inputs, **attempt_options)
-        output = _result_field(result, 'output_data', {})
-        code = transient_failure_code(output.get('source_report') if isinstance(output, dict) else None,
-                                      _result_field(result, 'error_code', ''))
-        context = _result_field(result, 'escalation_context', {})
-        uncertain = (isinstance(context, dict) and bool(context.get('cleanup_error'))
-                     or bool(_result_field(result, 'delivery_receipts', ()))
-                     or _result_field(result, 'effect_outcome') == 'unknown')
-        if (not code or uncertain or not retry_is_safe(record) or len(retries) >= max_retries
-                or deadline is None):
-            break
-        delay = jittered_backoff(len(retries) + 1, base_delay=base_delay_seconds, max_delay=max_delay_seconds)
-        if delay >= deadline - time.monotonic():
-            break
-        time.sleep(delay)
-        if time.monotonic() >= deadline:
-            break
-        retries.append({'attempt': len(retries) + 1, 'error_code': code, 'delay_ms': delay * 1000})
-    return result, retries
-
-
 # LLM: 历史代码保持当前授权上限；仅预期pin的版本/修订要求合法存储身份，旧记录默认revision=0不作拒绝依据。
-# 函数用途: 兼容旧无版本脚本并保留正式pin拒绝门，继续解析合同、隔离源失败及有界重试，debug不写账。
-def run_script_with_datasources(
+# 函数用途: 校验版本后仅运行一次，不根据脚本输出重放。
+def run_bound_script(
     owner_home, script_id, inputs=None, *, runner=None, workspace_root=None, expected_script_pin=None,
-    timeout_seconds=None, override_data_sources=None, network_access=None, options=None, now=None,
+    timeout_seconds=None, network_access=None, options=None,
 ):
     from .script_runner import ScriptRunner, _EntrypointMissing, load_script
 
     started = time.monotonic()
-    instant = time.time() if now is None else now
     bound = script_execution_record(owner_home, script_id, workspace_root)
     if (expected_script_pin is not None and bound is not None
             and (expected_script_pin.get('revision') or 'version' in expected_script_pin)
             and (type(bound.get('revision')) is not int or bound['revision'] < 1)):
         resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-        return _query_result(owner_home, _preflight_failure(script_id, {}, 'SCRIPT_REVISION_DRIFT', {}),
-            {}, {}, None, [], resolution, notify=False, now=instant)
+        return _preflight_failure(script_id, {}, 'SCRIPT_REVISION_DRIFT', {'pin_resolution': resolution})
     run_opts = dict(options or {})
-    for key, val in (('timeout_seconds', timeout_seconds), ('override_data_sources', override_data_sources),
-                     ('network_access', network_access)):
+    for key, val in (('timeout_seconds', timeout_seconds), ('network_access', network_access)):
         if val is not None:
             run_opts[key] = val
     with bind_script_workspace(owner_home, workspace_root):
@@ -570,31 +301,29 @@ def run_script_with_datasources(
         except _EntrypointMissing:
             code = 'SCRIPT_REVISION_DRIFT' if expected_script_pin and expected_script_pin.get('code_sha256') else 'ENTRYPOINT_MISSING'
             resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-            return _query_result(owner_home, _preflight_failure(script_id, {}, code, {}), {}, {},
-                None, [], resolution, notify=False, now=instant)
+            return _preflight_failure(script_id, {}, code, {'pin_resolution': resolution})
         current = record
         record, history, resolution, historical_network = _resolve_execution_pin(owner_home, script_id, record, expected_script_pin)
-        manifest = _bound_source_manifest(owner_home, current)
+        check = {'pin_resolution': resolution}
         if record is None:
-            check = current.get('source_check', {})
-            return _query_result(owner_home, _preflight_failure(script_id, current, 'SCRIPT_REVISION_DRIFT', check),
-                current, check, manifest, [], resolution, notify=False, now=instant)
+            return _preflight_failure(script_id, current, 'SCRIPT_REVISION_DRIFT', check)
         if historical_network is False:
             run_opts['network_access'] = False
-        check = _execution_source_check(owner_home, record, run_opts.get('override_data_sources'), workspace_root)
-        status = check['status']
-        notify = run_opts.get('record_summary', True)
-        if status in ('source_missing', 'source_empty', 'source_added') and notify and manifest is None:
-            emit_asset_im_notification(owner_home, event_type=status, title=str(record.get('name', script_id)),
-                message=f'{script_id}: {status}', payload={'script_id': script_id, 'source_check': check})
-        if status == 'source_empty' or status == 'source_missing' and not _partial_source_mode(record, check, manifest):
-            code = 'DATASOURCE_MISSING' if status == 'source_missing' else 'DATASOURCE_EMPTY'
-            return _query_result(owner_home, _preflight_failure(script_id, record, code, check), record, check,
-                manifest, [], resolution, notify=notify, now=instant)
-        result, retries = _run_query_attempts(owner_home, script_id, inputs,
-            runner or ScriptRunner(owner_home, workspace_root=workspace_root), record, history, workspace_root, run_opts,
-            deadline=_query_deadline(record, run_opts, started))
-        return _query_result(owner_home, result, record, check, manifest, retries, resolution, notify=notify, now=instant)
+        deadline = _script_deadline(record, run_opts, started)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _preflight_failure(script_id, record, 'SCRIPT_TIMEOUT', check)
+            run_opts['timeout_seconds'] = remaining
+        runner = runner or ScriptRunner(owner_home, workspace_root=workspace_root)
+        with bind_script_execution_record(owner_home, script_id, workspace_root, record, history_record=history):
+            result = runner.run_script(script_id, inputs, **run_opts)
+        if isinstance(result, dict):
+            return {**result, 'source_check': check}
+        if resolution.get('mode') == 'history' and result.error_code == 'SCRIPT_REVISION_DRIFT':
+            check = {'pin_resolution': {'mode': 'missing', 'reason': 'history_blob_missing'}}
+        result.source_check = check
+        return result
 
 
 # LLM: 签名与完整快照摘要使用相同严格规范JSON；不把dict插入顺序、空白或非有限浮点当授权依据。

@@ -63,7 +63,7 @@ from .datasource_runtime import (
     bind_script_execution_record,
     bind_script_workspace,
     emit_asset_im_notification,
-    run_script_with_datasources,
+    run_bound_script,
 )
 from .datasource_runtime import script_execution_pin as _script_pin
 from .models import (
@@ -2562,7 +2562,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             with bind_run_out_target(self.owner_home, run.workflow_run_id, record.step_id,
                     record.escalation_result.get('attempt_id', ''), enabled=not run.ephemeral_debug), \
                     bind_script_execution_record(self.owner_home, record.script_id, self.workspace_root, metadata):
-                result = run_script_with_datasources(self.owner_home, record.script_id, record.input_snapshot,
+                result = run_bound_script(self.owner_home, record.script_id, record.input_snapshot,
                     runner=self.runner, workspace_root=self.workspace_root, timeout_seconds=spec.get('timeout_seconds'),
                     expected_script_pin=frozen if frozen is not None else current, **options)
         # 只消费runner的启动事实；退出码/超时仅说明进程终止，不能证明外部写入没有发生。
