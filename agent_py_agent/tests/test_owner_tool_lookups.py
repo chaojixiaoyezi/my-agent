@@ -32,6 +32,24 @@ def monitor(owner):
         now=1000.0))[0]
 
 
+@pytest.mark.parametrize("owner", [IDENTITIES[1]], indirect=True, ids=["feishu"])
+def test_monitor_identifiers_and_overlapping_keyword(owner, monitor):
+    keys = (monitor["alias"], monitor["job_id"])
+    results = [_read(owner, "schedule", action=action, name=key) for action in ("get", "search") for key in keys]
+    target = "warehouse-temp-watch"
+    fuzzy = _read(owner, "schedule", action="search", query=target)
+    assert [r["found"] for r in results] == [True] * 4, (keys, fuzzy["jobs"])
+    for action in ("get", "search"):
+        miss = _read(owner, "schedule", action=action, name=target)
+        assert miss["found"] is False and miss["jobs"] == [] and monitor["name"] not in str(miss)
+        assert "脚本" in miss["message"] and "停止" in miss["message"]
+    for result in results:
+        rows = [result["job"]] if "job" in result else result["jobs"]
+        assert [row["job_id"] for row in rows] == [monitor["job_id"]]
+    assert not fuzzy["found"] and fuzzy["jobs"][0]["job_id"] == monitor["job_id"]
+    assert "仅为关键词匹配" in fuzzy["message"] and "不列举" in fuzzy["message"]
+
+
 def test_monitor_name_search_is_conclusive_only_for_complete_reads(owner, monitor, monkeypatch):
     job = monitor
     missing = "absent-ledger"

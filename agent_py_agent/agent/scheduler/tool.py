@@ -80,7 +80,7 @@ if TYPE_CHECKING:
 _ACTIONS = {
     "create": "登记新监控，不立即跑",
     "list": "按下次运行时间分页查看",
-    "search": "按全名 name 或关键词 query 找 ID",
+    "search": "name 精确查 ID，query 按关键词搜索",
     "get": "按 name 或 job_id 查详情",
     "update": "改监控定义",
     "revert": "撤销上次修改",
@@ -161,7 +161,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                            "description": "\n".join(f"{key} {usage}" for key, usage in _ACTIONS.items())},
                 "job_id": {"type": "string", "description": "监控 ID"},
                 "query": {"type": "string", "description": "search 关键词"},
-                "name": {"type": "string", "description": "名称，get/search 精确匹配"},
+                "name": {"type": "string", "description": "get/search 精确查全名、别名或 ID"},
                 "description": {"type": "string", "description": "给人看的简明说明"},
                 "prompt": {"type": "string", "description": "到点执行的一段话"},
                 "pre_script": {"type": ["string", "null"], "description": "已有固定脚本 ID（无输出跳过模型，空值清除）"},
@@ -999,7 +999,7 @@ def _lookup_monitor(agent, repository, action, params, metadata_only):
         rows, errors = repository.list_jobs()
         visible = _visible_jobs(agent, rows)
         key = name or query
-        matches = [row for row in visible if row["name"] == key]
+        matches = [row for row in visible if key in (row["name"], row.get("alias"), row["job_id"])]
         if action == "search" or len(matches) != 1 or errors:
             payload = _monitor_matches(repository, params, matches, visible, errors, key,
                                        fuzzy=action == "search" and not name, metadata_only=metadata_only)
@@ -1020,17 +1020,18 @@ def _monitor_matches(repository, params, matches, visible, errors, key, *, fuzzy
     if errors:
         payload["message"] = "部分监控无法读取，未查全。请告知用户，稍后再查。"
     elif not matches:
-        target = "该名称的" if metadata_only else f"名为「{key}」的"
-        payload["message"] = f"已查遍当前用户可见的全部监控，没有{target}监控。只查这个名字时请停止查询，直接告诉用户。"
+        target = "该标识" if metadata_only else f"「{key}」"
+        payload["message"] = (f"已查遍当前用户可见的全部监控，没有与{target}完全匹配的监控。"
+                              "点名查有无或上次运行时请停止查询，直接告诉用户没有，不查脚本、文件或其他会话。")
     elif len(matches) > 1:
-        payload["message"] = "有多个同名监控，请先确认目标，再按 job_id 查询。"
+        payload["message"] = "有多个监控匹配，请先确认目标，再按 job_id 查询。"
     else:
-        payload["message"] = "已找到同名监控。查上次结果用 history，传该 job_id 和 limit=1。"
+        payload["message"] = "已找到监控。查上次结果用 history，传该 job_id 和 limit=1。"
 
     if fuzzy and not matches:
         jobs, page = _search_monitors(repository, visible, key, params)
         if page["total"]:
-            payload["message"] += "下列仅为关键词匹配。"
+            payload["message"] += "下列仅为关键词匹配，点名查询时不列举。"
             payload["match_kind"] = "keyword"
     else:
         rows, page = asset_page(matches, params)
