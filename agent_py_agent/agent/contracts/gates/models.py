@@ -1,13 +1,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..recovery import RecoveryAction, RecoveryEnvelopeRequest, recovery_envelope_from_gate_payload
-
-GateValidator = Callable[["GateContext"], "GateDecision"]
 
 
 @dataclass(frozen=True)
@@ -24,18 +21,6 @@ class GateFinding:
             "message": self.message,
             "evidence": dict(self.evidence),
         }
-
-
-@dataclass(frozen=True)
-class GateContext:
-    phase: str
-    payload: Any = None
-    request_id: str = ""
-    run_id: str = ""
-    task_id: str = ""
-    scope: dict[str, Any] = field(default_factory=dict)
-    contract: dict[str, Any] = field(default_factory=dict)
-    refs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -290,4 +275,4 @@ def _dedupe_refs(refs: list[str]) -> list[str]:
     return result
 
 
-__all__ = ["GateContext", "GateDecision", "GateFinding", "GateValidator"]
+__all__ = ["GateDecision", "GateFinding"]

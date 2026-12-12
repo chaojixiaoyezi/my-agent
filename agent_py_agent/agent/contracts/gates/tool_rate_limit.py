@@ -99,13 +99,6 @@ class ToolRateLimitLedger:
                 "consecutive_failures": record.consecutive_failures,
             },
         )
-    def record_attempt(self, facts: ToolRateLimitFacts) -> ToolRateLimitRecord:
-        identity = require_identity(facts)
-        record = self._records.get(identity) or ToolRateLimitRecord(*identity)
-        attempts = window_attempts(record, facts.now, window_seconds(self.policy)) + (float(facts.now),)
-        updated = replace(record, attempt_timestamps=attempts)
-        self._upsert(updated)
-        return updated
     def record_failure(self, facts: ToolRateLimitFacts) -> ToolRateLimitRecord:
         identity = require_identity(facts)
         record = self._records.get(identity) or ToolRateLimitRecord(*identity)

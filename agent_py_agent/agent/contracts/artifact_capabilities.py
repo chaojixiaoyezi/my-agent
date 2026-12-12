@@ -17,10 +17,6 @@ class ArtifactCapability:
     builder_key: str = ""
     known: bool = False
 
-    @property
-    def binary_like(self) -> bool:
-        return bool(self.mime_type and not self.mime_type.startswith(("text/", "application/json", "application/xml")))
-
 
 _KNOWN_VALIDATORS = {
     "csv": "csv",

@@ -9,38 +9,13 @@ from zipfile import BadZipFile
 
 from ...common.value_parsing import sequence_strings
 from ..artifact_structured_contracts import _normalized_markdown_heading
-from ..recovery import RecoveryAction
-from .models import GateDecision, GateFinding
+from .models import GateFinding
 
 _DEFAULT_PLACEHOLDER_TOKENS = ("__FILL", "__TODO__", "PLACEHOLDER", "TODO", "TBD", "TO_BE_FILLED")
 _FINDING_MESSAGES = {
     "DOCUMENT_SECTION_TOO_THIN": "Document section content is thinner than the declared contract.",
     "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED": "Document contains too much placeholder content.",
 }
-
-
-def evaluate_document_content_quality_gate(
-    *,
-    artifact_ref: str,
-    workspace_root: Path | str | None = None,
-    contract: dict[str, Any] | None = None,
-) -> GateDecision:
-    path = _document_path(artifact_ref, workspace_root)
-    if path is None:
-        return GateDecision.repair(
-            "document_content_quality",
-            [_finding("DOCUMENT_PATH_OUTSIDE_WORKSPACE", artifact_ref=artifact_ref)],
-            recommended_action=RecoveryAction.REPAIR_DOCUMENT_ARTIFACT.value,
-        )
-    findings = document_content_quality_findings(path, workspace_root=workspace_root, contract=contract or {})
-    if findings:
-        return GateDecision.repair(
-            "document_content_quality",
-            findings,
-            recommended_action=RecoveryAction.REPAIR_DOCUMENT_ARTIFACT.value,
-            evidence={"artifact_ref": str(path), "finding_count": len(findings)},
-        )
-    return GateDecision.allow("document_content_quality", evidence={"artifact_ref": str(path)})
 
 
 def document_content_quality_findings(
@@ -169,19 +144,6 @@ def _text_layer_findings(path: Path, facts: DocumentContentFacts, contract: dict
     ]
 
 
-def _document_path(ref: str, workspace_root: Path | str | None) -> Path | None:
-    path = Path(str(ref or "")).expanduser()
-    if not str(path):
-        return None
-    if path.is_absolute():
-        resolved = path.resolve(strict=False)
-    elif workspace_root is not None:
-        resolved = (Path(workspace_root) / path).resolve(strict=False)
-    else:
-        resolved = path.resolve(strict=False)
-    return None if _outside_workspace(resolved, workspace_root) else resolved
-
-
 def _outside_workspace(path: Path, workspace_root: Path | str | None) -> bool:
     if workspace_root is None:
         return False
@@ -255,7 +217,6 @@ __all__ = [
     "DocumentContentFacts",
     "DocumentSection",
     "document_content_quality_findings",
-    "evaluate_document_content_quality_gate",
     "extract_document_content_facts",
 ]
 

@@ -8,9 +8,6 @@ from pathlib import Path
 from ...settings.defaults import default_agent_config
 from .models import GateDecision, GateFinding
 
-# Trust levels sorted by privilege desc
-TRUST_LEVELS = ("system", "manual", "agent_generated", "external")
-
 INSTALL_POLICY: dict[str, dict[str, str]] = {
     #               safe       caution    dangerous
     "system":         {"safe": "allow", "caution": "allow", "dangerous": "allow"},
@@ -84,10 +81,6 @@ class SkillScanResult:
     verdict: str
     findings: tuple[SkillGuardFinding, ...] = ()
     summary: str = ""
-
-    @property
-    def has_critical(self) -> bool:
-        return any(f.severity == "critical" for f in self.findings)
 
     @property
     def has_high(self) -> bool:

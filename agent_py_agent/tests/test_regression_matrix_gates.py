@@ -7,7 +7,6 @@ from pathlib import Path
 from agent_py_agent.agent.contracts.gates.command_policy import evaluate_command_policy
 from agent_py_agent.agent.contracts.gates.compaction_gate import (
     CompactionGateFacts,
-    compaction_gate_snapshot,
     evaluate_compaction_gate,
 )
 from agent_py_agent.agent.contracts.gates.network_safety import (
@@ -94,13 +93,13 @@ class TestScenario6RecoveryPacketCorrupted:
         assert any("MISSING_RECOVERY_PACKET" in f.code for f in decision.findings)
 
     def test_post_compact_detects_lost_recovery(self):
-        pre = compaction_gate_snapshot({
+        pre = {
             "task_id": "t1", "run_id": "r1",
             "contract": {"id": "c1"},
             "approval_refs": ["a1"], "artifact_refs": {"f1": "/f"},
             "recovery_packet": {"pid": "rp1"},
             "pending_actions": ["do_x"], "failed_actions": [],
-        })
+        }
         post = dict(pre)
         del post["recovery_packet"]
         facts = CompactionGateFacts(
@@ -116,13 +115,13 @@ class TestScenario6RecoveryPacketCorrupted:
 # ============================================================
 class TestScenario7CompactResumeRework:
     def test_compact_preserved_allows_continue(self):
-        pre = compaction_gate_snapshot({
+        pre = {
             "task_id": "t1", "run_id": "r1",
             "contract": {"id": "c1"},
             "approval_refs": ["a1"], "artifact_refs": {"f1": "/f"},
             "recovery_packet": {"pid": "rp1"},
             "pending_actions": ["write"], "failed_actions": [],
-        })
+        }
         post = dict(pre)
         post["pending_actions"] = ["verify"]
         facts = CompactionGateFacts(
@@ -132,7 +131,7 @@ class TestScenario7CompactResumeRework:
         assert decision.allowed
 
     def test_compact_lost_contract_blocks(self):
-        pre = compaction_gate_snapshot({"contract": {"id": "c1"}})
+        pre = {"contract": {"id": "c1"}}
         post = dict(pre)
         del post["contract"]
         facts = CompactionGateFacts(
