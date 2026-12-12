@@ -2297,7 +2297,6 @@ agent_py_agent/
 |   |   `-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据
 |   |-- capability/
 |   |   |-- asset_evolution_replay.py # 候选依赖回放闸，原始输入只用于临时 stage，回执不携快照正文
-|   |   |-- asset_evolution_routes.py # 已有脚本演进的发布、草稿及教训分流，沿结构化证据裁决
 |   |   |-- inbound_indicators.py # 有界提取入站指标供方法软推荐，不读取附件或执行动作
 |   |   |-- method_tree.py # 描述符驱动的方法树与固定目录，不读取正文、不写存储或执行资产
 |   |   `-- turn_recommendations.py # 当前 Owner 方法匹配和侧文件软推荐，仅投影到逐轮动态尾段

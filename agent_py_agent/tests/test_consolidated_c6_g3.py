@@ -221,9 +221,7 @@ def test_g4_replay_failure_refuses(tmp_path):
     assert result is None
     assert store.get_script('sample')['code'] == old['code']
     assert store.get_script('sample')['revision'] == old['revision']
-    proposals = list((tmp_path / 'data' / 'asset_evolution' / 'candidates' / 'script' / 'sample').glob('*.json'))
-    assert len(proposals) == 1
-    assert json.loads(proposals[0].read_text())['reason'] == 'ASSET_DEPENDENT_REPLAY_FAILED'
+    assert not (tmp_path / "data/asset_evolution/candidates").exists()
 
 
 # LLM: 通过路径使用原commit/CAS与真实store，内存执行器只替换不可移植OS沙箱。

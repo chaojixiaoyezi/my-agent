@@ -20,10 +20,6 @@ from agent_py_agent.agent.assets.turn_extractor import (
     propose_assets_from_turns,
     save_evolution_draft,
 )
-from agent_py_agent.agent.capability.asset_evolution_routes import (
-    save_evolution_proposal,
-    write_evolution_json,
-)
 from agent_py_agent.agent.common.directory_lock import locked_private_directory
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation.store import ConversationStore
@@ -88,7 +84,12 @@ def drain(setup, *, cursor=None, items=128, now=None):
     pytest.fail('auxiliary lane did not complete: ' + repr(rows[-1]))
 
 
-# 函数用途: 生成有确定业务身份的过期或未处理请求。
+def write_evolution_json(home, parts, value):
+    path = home.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
 def evolution_request(setup, name, *, processed=True, age=15):
     home, now = setup
     value = {'schema_version': 'asset_evolution_request.v1', 'run_id': name, 'evidence_tags': ['query_failed']}
@@ -126,7 +127,7 @@ def automatic(setup, *, family='a' * 64, age=15):
 # 函数用途: 创建到期候选并回填测试时间。
 def candidate(setup, name='candidate', *, age=31):
     home, now = setup
-    value = save_evolution_proposal(home.owner_home_dir, name, 'def main(inputs):\n return {}\n')
+    value = {'schema_version': 'asset_evolution_candidate.v1', 'candidate_id': 'legacy'}
     value['created_at'] = (now - timedelta(days=age)).isoformat()
     parts = ('data', 'asset_evolution', 'candidates', 'script', name, value['candidate_id'] + '.json')
     write_evolution_json(home.owner_home_dir, parts, value)
