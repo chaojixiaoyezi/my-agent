@@ -4,11 +4,39 @@
 import os
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    open_directory_beneath,
+)
+from ..common.nofollow_fs import (
+    directory_real_path as _directory_real_path,
+)
 from ._agents_contract_fields import AgentsContractError
 
 _HELD = threading.local()
+_DEFAULT_OPEN_DIRECTORY_BENEATH = open_directory_beneath
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+
+
+def _open_nofollow_home(home) -> int:
+    target = Path(home)
+    o_dir = getattr(os, 'O_DIRECTORY', 0)
+    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    if (open_directory_beneath is _DEFAULT_OPEN_DIRECTORY_BENEATH
+            and target.is_absolute() and os.path.normpath(str(target)) == str(target)
+            and _OPEN_BY_DIR_FD and o_dir and o_nofollow):
+        flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, 'O_CLOEXEC', 0)
+        try:
+            descriptor = os.open(target, flags)
+        except OSError:
+            descriptor = -1
+        if descriptor >= 0:
+            if _directory_real_path(descriptor) == os.fsencode(str(target)):
+                return descriptor
+            os.close(descriptor)
+    return open_directory_beneath(target.anchor, target.parts[1:], require_dir_fd=True)
 
 
 # LLM: owner目录本身为无副作用同步锚点；来源写者在旧配置锁外持EX，读者持SH，网络抓取不得持锁。
@@ -17,7 +45,7 @@ _HELD = threading.local()
 def source_read_boundary(home, *, writing=False):
     descriptor = None
     try:
-        descriptor = open_directory_beneath(home.anchor, home.parts[1:], require_dir_fd=True)
+        descriptor = _open_nofollow_home(home)
         with _held_home_boundary(home, descriptor, writing):
             yield
     except (ImportError, OSError, NoFollowPathError) as error:
@@ -61,7 +89,7 @@ def _thread_holds():
 # LLM: 等锁期间或业务执行中目录被替换时不能把旧目录锁当作新目录保护。
 # 函数用途: 复核仍在使用原owner目录，而不是同名替换对象。
 def _verify_home(home, expected):
-    current = open_directory_beneath(home.anchor, home.parts[1:], require_dir_fd=True)
+    current = _open_nofollow_home(home)
     try:
         actual = os.fstat(current)
         if (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino):

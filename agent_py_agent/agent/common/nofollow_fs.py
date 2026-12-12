@@ -21,8 +21,30 @@ from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 
+try:
+    from ..path_access_policy import directory_real_path
+except ImportError:  # pragma: no cover - flat layout in my_agent_plugin_api SDK
+    from .path_access_policy import directory_real_path
+
 # dir_fd 是解释器构建能力；受管文件热路径只读取启动时的布尔结果。
 _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
+
+
+def open_verified_nofollow_directory(directory: str | Path) -> int:
+    target = Path(os.path.abspath(directory))
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if _supports_dir_fd() and o_dir and o_nofollow:
+        flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            descriptor = os.open(target, flags)
+        except OSError:
+            descriptor = -1
+        if descriptor >= 0:
+            if directory_real_path(descriptor) == os.fsencode(str(target)):
+                return descriptor
+            os.close(descriptor)
+    return open_directory_beneath(Path(target.anchor), target.parts[1:], require_dir_fd=True)
 
 _LAST_APPEND_PRE_STAMP: ContextVar[tuple[int, int, int, int, int] | None] = ContextVar(
     "nofollow_last_append_pre_stamp", default=None,
@@ -862,6 +884,32 @@ def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[
     return descriptor
 
 
+def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
+    target = Path(os.path.abspath(lock_path))
+    parent = target.parent
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if _supports_dir_fd() and o_dir and o_nofollow:
+        dir_flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parent_fd = os.open(parent, dir_flags)
+        except OSError:
+            parent_fd = -1
+        if parent_fd >= 0:
+            try:
+                descriptor = _open_lock_leaf(parent_fd, target.name, exclusive=False)
+                try:
+                    if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+                        os.fchmod(descriptor, 0o600)
+                except OSError:
+                    pass
+                return descriptor
+            finally:
+                os.close(parent_fd)
+    anchor, missing = split_existing_anchor(parent)
+    return open_private_lock_beneath_tightened(anchor, (*missing, target.name))
+
+
 # LLM: 缺少 dir_fd 时仍检查父链、锁叶子与打开后身份；无法承诺 POSIX 的目录替换竞态强度。
 #   exclusive=True 时不落进"已存在就打开"分支：把 FileExistsError 原样抛给调用方当互斥信号。
 # 函数用途: 在 portable 平台打开永久锁，拒绝已有链接或特殊文件，不截断原锁。
@@ -1348,9 +1396,12 @@ __all__ = [
     "ensure_private_dir",
     "tighten_private_dir",
     "create_private_file_beneath",
+    "directory_real_path",
     "resolve_existing_symlink_anchor",
     "split_existing_anchor",
+    "open_private_lock_at_path_tightened",
     "open_private_lock_beneath",
+    "open_verified_nofollow_directory",
     "list_names_beneath",
     "open_directory_beneath",
     "open_readonly_file_beneath",

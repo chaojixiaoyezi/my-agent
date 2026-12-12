@@ -389,11 +389,17 @@ def _advance_managed_directory_stamp(
                    (f"{span.head}|{encoded}", span.expires))
 
 
-def _ready_scan_start(inbox: Path, stamp: str, deadline: float | None) -> str:
+def _ready_scan_start(inbox: Path, stamp: str, deadline: float | None, *, chains=None) -> str:
     sample = _pending_ready_directory_stamp(inbox)
     if sample is None or sample[0] != stamp:
         return stamp
     origin = stamp
+    if chains is not None:
+        for chain in chains:
+            if chain.head == stamp:
+                origin = chain.origin
+                break
+        return f"{stamp}|{sample[1]}|{origin}"
     try:
         with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
             for chain in _managed_directory_chains(db):
@@ -937,10 +943,18 @@ def _query_ready_rows(db: sqlite3.Connection, names: tuple[str, ...]) -> dict:
             WHERE name IN ({','.join('?' for _ in names)})""", names)}
 
 
+def _needs_ready_scan_start(sweep: tuple, audit: tuple, current: str, now: float) -> bool:
+    scan, cookie, complete = sweep
+    stamp = scan.partition("|")[0]
+    rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
+    return bool((complete and (stamp != current or rescan)) or (not complete and not cookie))
+
+
 def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
                           hint_names: tuple[str, ...], limit: int):
     has_hints = bool(hint_names)
     page = None
+    chains = None
     prefetched_rows = None
     if db_path.exists():
         try:
@@ -960,7 +974,9 @@ def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, n
                                         prefetched_rows = _query_ready_rows(db, names)
                                 else:
                                     prefetched_rows = {}
-                        return (*page, False, prefetched_rows)
+                            elif _needs_ready_scan_start(sweep, audit, current, now):
+                                chains = _managed_directory_chains(db)
+                        return (*page, False, chains, prefetched_rows)
         except ProjectionReadUnavailableError as exc:
             if exc.reason != "sqlite_hot_journal":
                 raise
@@ -974,9 +990,13 @@ def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, n
             migrating = advance_backoff_migration(db)
     budget.check("snapshot")
     if page is not None:
-        return (*page, migrating, None)
+        return (*page, migrating, None, None)
     with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-        return (*_ready_page_rows(db, current, now, has_hints, limit), migrating, None)
+        page = _ready_page_rows(db, current, now, has_hints, limit)
+        sweep, audit, _dirty, _audit_names, settled = page
+        if not settled and _needs_ready_scan_start(sweep, audit, current, now):
+            chains = _managed_directory_chains(db)
+        return (*page, migrating, chains, None)
 
 
 def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
@@ -986,7 +1006,7 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
 
         def probe(_key):
             result = _read_ready_page_open(db_path, budget, current, now, (), limit)
-            sweep, audit, _dirty, _audit_names, settled, migrating, _rows = result
+            sweep, audit, _dirty, _audit_names, settled, migrating, _chains, _rows = result
             if settled and not migrating:
                 return (sweep, audit)
             raise _ReadyPageBypass(result)
@@ -999,7 +1019,7 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
             return bypassed.result
         sweep, audit = cached
         if sweep[2] and sweep[0] == current and audit[1] > now:
-            return sweep, audit, (), (), True, False, None
+            return sweep, audit, (), (), True, False, None, None
     return _read_ready_page_open(db_path, budget, current, now, hint_names, limit)
 
 
@@ -1195,7 +1215,7 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
     with segment_stage("snapshot"):
-        sweep, audit, dirty, audit_names, settled, migrating, prefetched_rows = _read_ready_page(
+        sweep, audit, dirty, audit_names, settled, migrating, chains, prefetched_rows = _read_ready_page(
             db_path, budget, current, now, bool(hints), limit, hint_names=tuple(hints),
         )
     if settled:
@@ -1208,7 +1228,7 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     # 受管链无法区分恰好夹在规范写入采样窗口内的外部写入，下一轮审计重扫原目录。
     rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
     if (complete and (stamp != current or rescan)) or (not complete and not cookie):
-        scan, cookie, complete = _ready_scan_start(inbox, current, budget.deadline), "", False
+        scan, cookie, complete = _ready_scan_start(inbox, current, budget.deadline, chains=chains), "", False
         stamp = current
     budget.check("discover")
     with segment_stage("directory"):
