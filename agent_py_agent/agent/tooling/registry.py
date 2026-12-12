@@ -352,36 +352,35 @@ class ToolSearchTool(BaseTool):
     model_spec = ToolModelSpec(
         name="tool_search",
         description=(
-            "action=catalog查询本人完整工具目录、不可用原因及执行边界，不加载工具；默认action=search。"
-            "按工具名查询完整参数，或按能力搜索当前授权的折叠工具。一次搜索即会在下一次模型调用中展开命中工具的 Schema，同一线程累计加载并跨 Compact 恢复，"
-            "不需要再次调用或填写选择参数。schema_request 只读取指定工具的公开参数详情，不加载工具。"
-            "当任务需要 /goal 生命周期、外部协作、web、vision 或 MCP，而当前工具列表里没有对应工具时使用。"
+            "缺工具时按名称或用途查找，如固定脚本、定时监控、记忆、技能、网页、飞书授权与消息、跨会话协作、"
+            "人格、模型、配置、数据源、业务空间、后台代理、账号管理、图像或 MCP。"
+            "默认 search，命中后下次调用可用，同线程压缩后保留。catalog 查目录、不可用原因和执行边界，schema_request 查参数，均不加载。"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "catalog"], "description": "catalog只接收action；search按query/names搜索并加载。"},
-                "query": {"type": "string", "minLength": 1, "description": "描述需要的工具能力或工具名；普通搜索用 query 或 names。"},
+                "action": {"type": "string", "enum": ["search", "catalog"], "description": "catalog 只传 action。"},
+                "query": {"type": "string", "minLength": 1, "description": "搜索时填用途或工具名，也可用 names"},
                 "names": {"type": "array", "minItems": 1, "maxItems": 16,
                           "items": {"type": "string", "minLength": 1},
-                          "description": "精确工具名批量加载，最多16项；只在当前授权快照内查找。"},
-                "category": {"type": "string", "description": "可选，只筛选 query 的模糊搜索类别。"},
+                          "description": "批量加载已授权的精确工具名"},
+                "category": {"type": "string", "description": "仅筛选模糊搜索的类别"},
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 20,
-                    "description": "可选。query 搜索时最多返回多少个精简候选，默认 3。",
+                    "description": "query 候选上限，默认 3",
                 },
                 "schema_request": {
                     "type": "object",
-                    "description": "单独使用或配 action=search。和 query、names、category、limit 互斥。",
+                    "description": "单独传或仅配 action=search",
                     "properties": {
                         "name": {"type": "string", "minLength": 1, "maxLength": 256,
-                                 "description": "当前授权范围内的精确工具名。"},
+                                 "description": "已授权工具名"},
                         "pointer": {"type": "string", "maxLength": 1024,
-                                    "description": "RFC 6901 JSON Pointer，省略或空字符串读取根。"},
+                                    "description": "RFC 6901 指针，默认空串读根"},
                         "cursor": {"type": "string", "minLength": 1, "maxLength": 1024,
-                                   "description": "沿用上页 next_cursor 和同一 name/pointer。"},
+                                   "description": "续用 next_cursor，保持 name/pointer"},
                     },
                     "required": ["name"],
                     "additionalProperties": False,

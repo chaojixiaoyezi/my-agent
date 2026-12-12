@@ -148,3 +148,9 @@ def test_package_read_needs_explicit_get(call):
     schema = _search(call, names=["skill_search"])["tools"][0]["input_schema"]
     hint = schema["properties"]["action"]["description"]
     assert "能力包" in hint and 'action="get"' in hint
+
+
+def test_discovery_description_names_deferred_domains(call):
+    description = _search(call, names=["tool_search"])["tools"][0]["description"]
+    for domain in ("脚本", "监控", "记忆", "技能", "网页", "飞书", "消息", "模型", "配置", "数据源", "人格"):
+        assert domain in description
