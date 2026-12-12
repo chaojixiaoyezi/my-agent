@@ -494,7 +494,7 @@ def _mark_blocked_query(agent, ctx):
     if (not getattr(getattr(agent, 'config', None), 'enable_self_learning', False)
             or not ctx.do_save or ctx.context_scope == 'task_local'):
         return
-    from ..assets.mutation_ledger import query_analysis_blocked
+    from ..capability.asset_evolution_replay import query_analysis_blocked
 
     if any(query_analysis_blocked(row) for row in ctx.archive_tool_calls or ()):
         ctx.tool_runtime_evidence['evidence_tags'] = ['query_failed']

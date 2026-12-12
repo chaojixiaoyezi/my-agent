@@ -2291,7 +2291,6 @@ agent_py_agent/
 |   |-- assets/
 |   |   |-- asset_dependents.py # 结构化资产依赖反查、版本与监控绑定只读投影及更新 CAS 预检
 |   |   |-- asset_metadata.py # 资产归属和触发提示归一、宿主管理字段剥离，不授予执行权限
-|   |   |-- mutation_ledger.py # 回合内代码变更与成功执行身份账，收口时冻结已执行字节
 |   |   |-- pitfalls.py # 按资产 ID 维护已知陷阱侧账本，不修改描述符或发布版本
 |   |   |-- revision_history.py # Owner 资产内容寻址快照、不可变发布历史及可修复索引
 |   |   `-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据

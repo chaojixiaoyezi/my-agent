@@ -1,6 +1,8 @@
 """确定性依赖回放闸；原始输入仅在临时stage使用，返回结果不含快照正文。"""
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -9,11 +11,54 @@ from ..assets.descriptor import (
     access_target_requires_network,
     output_contract_fields,
 )
-from ..assets.mutation_ledger import evolution_value_hash, query_analysis_blocked
 from ..assets.script_store import ScriptStore
 from ..assets.workflow_store import WorkflowStore
 from ..workflows import ScriptRunner
 from ..workflows.run_store import WorkflowRunStore
+
+
+# LLM: 只解码对象或有界JSON，不解释工具正文的自然语言。
+# 函数用途: 读取结构化回执。
+def evolution_receipt(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and len(value) <= 1048576:
+        try:
+            decoded = json.loads(value)
+            return decoded if isinstance(decoded, dict) else {}
+        except ValueError:
+            pass
+    return {}
+
+
+# LLM: 限深限宽遍历已知回执容器，缺失或坏类型不阻断原工具。
+# 函数用途: 判断本次查询是否被明确阻止分析。
+def query_analysis_blocked(receipt, *, depth=0):
+    if depth > 8:
+        return False
+    value = evolution_receipt(receipt)
+    source = value.get('source_check')
+    health = source.get('query_health') if isinstance(source, dict) else None
+    if isinstance(health, dict) and health.get('analysis_blocked') is True:
+        return True
+    health = value.get('query_health')
+    if isinstance(health, dict) and health.get('analysis_blocked') is True:
+        return True
+    for key in ('result', 'output', 'data', 'receipt', 'escalation_result'):
+        if query_analysis_blocked(value.get(key), depth=depth + 1) if key in value else False:
+            return True
+    for key in ('steps', 'results', 'tool_results'):
+        rows = value.get(key)
+        if isinstance(rows, (list, tuple)) and any(query_analysis_blocked(row, depth=depth + 1) for row in rows[:64]):
+            return True
+    return False
+
+
+# LLM: JSON输出身份不包含原始输入或输出；不接受非有限数值。
+# 函数用途: 给执行快照计算可比较哈希。
+def evolution_value_hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
 # LLM: 只读取正式描述符字段；执行选项与展示投影不进入严格schema。

@@ -37,7 +37,7 @@ _EXCLUDED_SOURCES = frozenset({"background_main_agent"})
 # LLM: 全部是结构化判据；子代理（task_local）、后台唤醒/定时/Goal 续跑回合、不落盘的回合和工具轮数不足的回合都不学。
 # 函数用途: 判断这次收口是否值得登记学习请求。
 def learning_request_eligible(ctx: object, min_tool_rounds: int) -> bool:
-    from ..assets.mutation_ledger import query_analysis_blocked
+    from .asset_evolution_replay import query_analysis_blocked
     evidence = getattr(ctx, 'tool_runtime_evidence', {}) or {}
     return (
         'query_failed' not in evidence.get('evidence_tags', [])

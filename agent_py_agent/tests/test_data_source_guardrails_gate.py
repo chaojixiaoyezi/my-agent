@@ -442,6 +442,6 @@ def test_query_failed_receipt_blocks_learning(gate_home, batched):
     assert run.status == 'failed'
     if batched:
         assert run.steps[0].error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
-    from agent_py_agent.agent.assets.mutation_ledger import query_analysis_blocked
+    from agent_py_agent.agent.capability.asset_evolution_replay import query_analysis_blocked
 
     assert query_analysis_blocked(run.to_dict())
