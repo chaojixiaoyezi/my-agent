@@ -37,15 +37,8 @@ def default_memory_route_index_md() -> str:
     return "# Memory Routing Index\n\n此文件由正式 lesson 元数据确定性生成。\n"
 
 
-# LLM: 旧调用方若仍读取默认 lessons 只得到空集合，不能恢复硬编码经验。
-# 函数用途: 明确默认不创建任何正式 lesson。
-def default_memory_lessons() -> dict[str, str]:
-    return {}
-
-
 __all__ = [
     "default_memory_hot_md",
-    "default_memory_lessons",
     "default_memory_md",
     "default_memory_route_index_md",
 ]

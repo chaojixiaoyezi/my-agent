@@ -15,7 +15,6 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
-from types import SimpleNamespace
 
 from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ..conversation.business_access import BusinessError
@@ -23,42 +22,17 @@ from ..path_access_policy import HOST_CONFIG_OWNER_PARTS, PathAccessPolicy
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.workspace_v2_handlers import _forbid_internal
 from ..user_space.owner_epoch import read_owner_epoch
-
-try:
-    from .gap158_limits import (
-        FS_SEARCH_MAX_CONCURRENT,
-        FS_SEARCH_MAX_FILE_BYTES,
-        FS_WATCH_EVENT_RING,
-        FS_WATCH_IDLE_EXPIRY_SECONDS,
-        FS_WATCH_MAX_ENTRIES_PER_SCAN,
-        FS_WATCH_MAX_GENERATION_ENTRIES,
-        FS_WATCH_MAX_OPEN_CURSORS,
-        FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER,
-        FS_WATCH_MIN_SCAN_INTERVAL_SECONDS,
-    )
-except ModuleNotFoundError as error:
-    # LLM: 仅目标 W0 模块缺失可回退，其内部依赖故障或缺常量必须原样暴露。
-    # 模块用途: 保存冻结兼容默认值，规范模块名仍可被测试独立替换。
-    if error.name != __package__ + '.gap158_limits':
-        raise
-    _fallback_limits = SimpleNamespace(
-        fs_search_max_concurrent=2,
-        fs_search_max_file_bytes=1048576,
-        fs_watch_event_ring=1024,
-        fs_watch_idle_expiry_seconds=900,
-        fs_watch_max_entries_per_scan=5000,
-        fs_watch_max_subscriptions_per_owner=8,
-        fs_watch_min_scan_interval_seconds=1.0,
-    )
-    FS_SEARCH_MAX_CONCURRENT = _fallback_limits.fs_search_max_concurrent
-    FS_SEARCH_MAX_FILE_BYTES = _fallback_limits.fs_search_max_file_bytes
-    FS_WATCH_EVENT_RING = _fallback_limits.fs_watch_event_ring
-    FS_WATCH_IDLE_EXPIRY_SECONDS = _fallback_limits.fs_watch_idle_expiry_seconds
-    FS_WATCH_MAX_ENTRIES_PER_SCAN = _fallback_limits.fs_watch_max_entries_per_scan
-    FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER = _fallback_limits.fs_watch_max_subscriptions_per_owner
-    FS_WATCH_MIN_SCAN_INTERVAL_SECONDS = _fallback_limits.fs_watch_min_scan_interval_seconds
-    FS_WATCH_MAX_GENERATION_ENTRIES = FS_WATCH_MAX_ENTRIES_PER_SCAN * 10
-    FS_WATCH_MAX_OPEN_CURSORS = 64
+from .gap158_limits import (
+    FS_SEARCH_MAX_CONCURRENT,
+    FS_SEARCH_MAX_FILE_BYTES,
+    FS_WATCH_EVENT_RING,
+    FS_WATCH_IDLE_EXPIRY_SECONDS,
+    FS_WATCH_MAX_ENTRIES_PER_SCAN,
+    FS_WATCH_MAX_GENERATION_ENTRIES,
+    FS_WATCH_MAX_OPEN_CURSORS,
+    FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER,
+    FS_WATCH_MIN_SCAN_INTERVAL_SECONDS,
+)
 
 _state_lock = threading.RLock()
 _owner_states = OrderedDict()

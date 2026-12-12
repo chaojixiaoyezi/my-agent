@@ -468,11 +468,11 @@ def test_home_status_reports_provider_identity_indexes(tmp_path: Path):
     from agent_py_agent.agent.user_space.home_runtime_query import home_runtime_status
     from agent_py_agent.agent.user_space.identity_store import (
         ProviderIdentityRecord,
-        link_provider_identity,
     )
+    from agent_py_agent.tests.support.home_records import seed_provider_identity
 
     home = ensure_my_agent_home(tmp_path)
-    link_provider_identity(
+    seed_provider_identity(
         home,
         ProviderIdentityRecord(provider="feishu", provider_subject_id="ou_1", owner_kind="user", owner_id="ou_1"),
     )

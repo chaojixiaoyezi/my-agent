@@ -11,12 +11,12 @@ from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.identity_store import (
     ProviderIdentityRecord,
-    link_provider_identity,
-    resolve_owner_from_provider_identity,
 )
+from agent_py_agent.agent.user_space.local_user_channel_policy import require_local_user_channel
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUser, LocalUserStore
 from agent_py_agent.agent.user_space.user_auth import _feishu_owner
+from agent_py_agent.tests.support.home_records import seed_provider_identity
 from agent_py_agent.tests.test_dual_bot_sessions_and_rollover import (
     business_call,
     host_member,
@@ -272,8 +272,8 @@ def test_t2_discovered_provider_index_disappearance_fails_closed(tmp_path, monke
 
 def test_t2_membership_native_provider_same_name_does_not_block(tmp_path):
     service = account(tmp_path)
-    link_provider_identity(home_paths(tmp_path), ProviderIdentityRecord("feishu", "ou_native", "user", "alice"))
-    link_provider_identity(home_paths(tmp_path), ProviderIdentityRecord("local", "ou_admin", "main", "main"))
+    seed_provider_identity(home_paths(tmp_path), ProviderIdentityRecord("feishu", "ou_native", "user", "alice"))
+    seed_provider_identity(home_paths(tmp_path), ProviderIdentityRecord("local", "ou_admin", "main", "main"))
     assert service.set_audit_group_membership("alice", in_audit_group=True)["in_audit_group"] is True
 
 
@@ -335,27 +335,23 @@ def test_t4_shared_interpreter_and_readiness_contract(tmp_path, monkeypatch):
 def test_t1_new_binding_denied_before_any_write(tmp_path):
     record = ProviderIdentityRecord("local", "ou_alice", "user", "alice")
     with pytest.raises(HostAPIError, match="MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED"):
-        link_provider_identity(home_paths(tmp_path), record)
+        require_local_user_channel(record, "im")
     assert list(tmp_path.iterdir()) == []
 
 
 def test_t1_legacy_binding_and_auth_mapping_are_denied(tmp_path):
-    home = home_paths(tmp_path)
     path = tmp_path / "identity/provider_identity/feishu.jsonl"
     path.parent.mkdir(parents=True)
     row = ProviderIdentityRecord("local", "ou_alice", "user", "alice").to_dict()
     path.write_text(json.dumps(row) + "\n")
-    with pytest.raises(HostAPIError, match="MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED"):
-        resolve_owner_from_provider_identity(home, provider="feishu", provider_subject_id="ou_alice")
     with pytest.raises(HostAPIError, match="MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED"):
         _feishu_owner(tmp_path, "ou_alice", row)
     assert not (tmp_path / "owners/local/alice").exists()
 
 
 def test_t1_admin_and_native_feishu_bindings_are_preserved(tmp_path):
-    home = home_paths(tmp_path)
-    assert link_provider_identity(home, ProviderIdentityRecord("feishu", "ou_native", "user", "ou_native")).is_file()
-    assert link_provider_identity(home, ProviderIdentityRecord("local", "ou_admin", "main", "main")).is_file()
+    require_local_user_channel(ProviderIdentityRecord("feishu", "ou_native", "user", "ou_native"), "im")
+    require_local_user_channel(ProviderIdentityRecord("local", "ou_admin", "main", "main"), "im")
     assert _feishu_owner(tmp_path, "ou_native", None).provider == "feishu"
 
 

@@ -8,7 +8,6 @@ from .errors import (
     error_contract,
     tool_failure_taxonomy,
 )
-from .errors.models import RecoveryBlockReason as RecoveryBlockReason
 
 __all__ = [
     "ERROR_CONTRACTS",

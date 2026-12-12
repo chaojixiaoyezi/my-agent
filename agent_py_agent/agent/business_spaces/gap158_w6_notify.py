@@ -88,16 +88,7 @@ def _resolve_bounded(host, timeout):
 
 
 def _limit(name):
-    """W0 未合入时只用明确有界的函数内默认值，不复制常量目录。"""
-    defaults = {'NOTIFY_CHANNELS_MAX_PER_OWNER': 20, 'NOTIFY_DRAIN_BATCH': 10, 'NOTIFY_WORKERS': 2}
-    try:
-        limits = importlib.import_module(__package__ + '.gap158_limits')
-    except ModuleNotFoundError as error:
-        if error.name != __package__ + '.gap158_limits':
-            raise
-        return defaults[name]
-    value = getattr(limits, name, defaults[name])
-    return value if type(value) is int and value > 0 else defaults[name]
+    return getattr(importlib.import_module('.gap158_limits', __package__), name)
 
 
 def _json(value):

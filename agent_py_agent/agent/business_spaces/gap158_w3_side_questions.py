@@ -9,7 +9,6 @@ from contextlib import ExitStack
 from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..conversation.auxiliary_model_call import (
@@ -23,20 +22,8 @@ from ..settings.model_scope import (
     model_dependencies_scope,
     prepare_model_dependencies,
 )
+from . import gap158_limits as _limits
 from .v13_store import _page_rows, v13_store_for
-
-try:
-    from importlib import import_module
-
-    _limits = import_module(__package__ + '.gap158_limits')
-except ModuleNotFoundError as error:
-    if error.name != __package__ + '.gap158_limits':
-        raise
-    # 并行切片尚未合入基础设施时按合同默认值启动，不生成第二份常量目录。
-    _limits = SimpleNamespace(SIDE_QUESTIONS_MAX_PER_CONVERSATION=50,
-        SIDE_QUESTIONS_MAX_CONCURRENT_PER_OWNER=2, SIDE_QUESTION_WORKERS=4,
-        SIDE_QUESTION_EVENT_RING=256, SIDE_QUESTION_CONTEXT_MAX_MESSAGES=40,
-        SIDE_QUESTION_CONTEXT_MAX_CHARS=120000)
 
 _executor = DurableDaemonThreadPoolExecutor(max_workers=_limits.SIDE_QUESTION_WORKERS, thread_name_prefix='side-question')
 _lock = threading.RLock()

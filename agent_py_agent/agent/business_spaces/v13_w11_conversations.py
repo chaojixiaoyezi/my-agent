@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -20,7 +19,7 @@ from ..gateway_parts.business_api_v13 import (
 from ..plugin_host.contracts import DomainResult
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.schemas import thaw
-from .v13_store import _page_rows, v13_store_for
+from .v13_store import _page_rows, v13_digest, v13_store_for
 
 # 上下文类型只映射到拥有该集合的分片，读数仍按当前 owner 复核。
 _CONTEXT_COLLECTIONS = {'alert': 'soc_alerts', 'case': 'soc_cases', 'rule': 'monitor_rules'}
@@ -35,13 +34,6 @@ _AI_ACTIONS = (
 )
 _CONVERSATION_FIELDS = ('conversation_id', 'thread_id', 'agent_id', 'space_id', 'title', 'archived',
     'context_ref', 'last_message_at', 'revision', 'created_at', 'updated_at')
-
-
-# LLM: 幂等键与参数指纹只依赖严格 JSON，不从自然语言猜意图。
-# 函数用途: 生成稳定的十六进制摘要。
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
 # LLM: 时间只来自注入时钟，统一输出可排序的 UTC 时间。
@@ -208,10 +200,10 @@ def _conversation_for(call, *, context_ref, context_space, title, label):
     if selected is not None and selected != context_space:
         raise HostAPIError('RESOURCE_NOT_FOUND', 404)
     space = v13_resolve_space(call, selected or context_space)
-    key = 'conversation-' + _digest([call.action, call.idempotency_key])[:48]
+    key = 'conversation-' + v13_digest([call.action, call.idempotency_key])[:48]
     row = _create(call, space_id=space['space_id'], title=_title(title, label, context_ref),
         context_ref=context_ref, idempotency_key=key,
-        params_digest=_digest([call.action, call.params]))
+        params_digest=v13_digest([call.action, call.params]))
     if row['space_id'] != context_space:
         raise HostAPIError('RESOURCE_NOT_FOUND', 404)
     return space['space_id'], row
@@ -259,7 +251,7 @@ def _dispatch(call, *, space_id, conversation, instruction):
             'conversation_id': row['conversation_id'], 'task_id': task_id, 'thread_id': row['thread_id']}
 
     return DomainResult(202, store.transaction('conversations', mutate,
-        idempotency_key=call.idempotency_key, params_digest=_digest([call.action, call.params])))
+        idempotency_key=call.idempotency_key, params_digest=v13_digest([call.action, call.params])))
 
 
 # LLM: 脚本动作只来自声明了该上下文类型的元数据，未声明即不出现。
@@ -324,7 +316,7 @@ def create_conversation(call):
             raise HostAPIError('RESOURCE_NOT_FOUND', 404)
     title = _title(params.get('title'), 'Copilot', params.get('context_ref'))
     row = _create(call, space_id=space['space_id'], title=title, context_ref=params.get('context_ref'),
-        idempotency_key=call.idempotency_key, params_digest=_digest([call.action, call.params]))
+        idempotency_key=call.idempotency_key, params_digest=v13_digest([call.action, call.params]))
     return {'conversation': row}
 
 
@@ -364,7 +356,7 @@ def archive_conversation(call):
         return {'conversation': _view(row)}
 
     return _record_store(call, observed).transaction('conversations', mutate, idempotency_key=call.idempotency_key,
-        params_digest=_digest([call.action, call.params, call.expected_revision]))
+        params_digest=v13_digest([call.action, call.params, call.expected_revision]))
 
 
 # LLM: 解释只读已授权上下文事实，默认空间取真实记录，客户端经既有stream订阅进度。

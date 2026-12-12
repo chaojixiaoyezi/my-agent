@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from agent_py_agent.agent.contracts.gates.compaction_gate import (
     CompactionGateFacts,
-    compaction_gate_snapshot,
     evaluate_compaction_gate,
 )
 
@@ -113,30 +112,3 @@ class TestPostCompactChecks:
         )
         decision = evaluate_compaction_gate(facts)
         assert decision.allowed is True
-
-
-class TestCompactionGateSnapshot:
-    def test_snapshot_preserves_fields(self):
-        snap = compaction_gate_snapshot({
-            "task_id": "task-1",
-            "run_id": "run-1",
-            "contract": {"id": "c1"},
-            "approval_refs": ["a1", "a2"],
-            "artifact_refs": {"out": "/tmp/o"},
-            "recovery_packet": {"pid": "rp-1"},
-            "pending_actions": ["write", "send"],
-            "failed_actions": [],
-        })
-        assert snap["task_id"] == "task-1"
-        assert snap["run_id"] == "run-1"
-        assert snap["contract"] == 1
-        assert snap["approval_refs"] == 2
-        assert snap["recovery_packet"] == 1
-        assert snap["pending_actions"] == 2
-        assert snap["failed_actions"] == 0
-
-    def test_snapshot_handles_none(self):
-        snap = compaction_gate_snapshot()
-        assert snap["task_id"] == ""
-        assert snap["contract"] is None
-        assert snap["approval_refs"] is None

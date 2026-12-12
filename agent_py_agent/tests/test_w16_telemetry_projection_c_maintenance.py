@@ -52,10 +52,10 @@ def test_owner_maintenance_indexes_healthy_calls_past_bad_row_while_retention_pa
     from agent_py_agent.agent.user_space.home_index_rebuild import maintain_home_indexes_lane
     from agent_py_agent.agent.user_space.home_indexes import (
         TaskIndexRef,
-        latest_task_refs,
         register_task_ref,
     )
     from agent_py_agent.agent.user_space.storage_lanes import resolve_storage_lane
+    from agent_py_agent.tests.support.home_records import index_rows
     assert resolve_storage_lane('global_indexes') is maintain_home_indexes_lane
     canonical = Path(home) / 'runs' / 'day' / 'canonical'
     (canonical / 'work').mkdir(parents=True)
@@ -65,7 +65,7 @@ def test_owner_maintenance_indexes_healthy_calls_past_bad_row_while_retention_pa
     state = advance(None)
     assert {'task_call_telemetry', 'global_indexes'} <= set(state['preservation_lanes']['ran'])
     assert 'global_indexes' not in state['preservation_lanes']['fallback_kinds']
-    assert latest_task_refs(home_paths, owner_id='local/main')[0]['status'] == 'done'
+    assert index_rows(home_paths.global_index_active_tasks_jsonl, owner_id='local/main')[0]['status'] == 'done'
     assert state['deletion_enabled'] is False
     assert source.read_bytes() == raw
     assert (home_paths.owner_cache_dir / 'old.tmp').exists()

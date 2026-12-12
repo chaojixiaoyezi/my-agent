@@ -22,7 +22,6 @@ from .network_safety import (
 _PATH_KEYS = frozenset({"path", "file_path", "target_path", "output_path", "working_dir", "cwd", "directory"})
 _URL_KEYS = frozenset({"url", "endpoint", "webhook_url"})
 _COMMAND_KEYS = frozenset({"command", "cmd", "argv"})
-_PRIVATE_HOSTS = frozenset({"localhost"})
 
 # LLM: 私网总开关由宿主传入，逐调用显式 False 可收紧部署设置；本事实对象不读取环境或增加授权。
 # 类用途: 保存工具参数预检所需的同一次路径和网络设置。

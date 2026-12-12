@@ -50,12 +50,7 @@ from ..gateway_parts.business_api_v13_contracts import V13Call
 from ..plugin_host.errors import HostAPIError
 from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
 from . import gap158_w5_mcp_servers as mcp
-
-try:
-    from .gap158_limits import SKILL_PACKAGE_FILE_MAX_BYTES, SKILL_ZIP_MAX_COMPRESSION_RATIO
-except ImportError:
-    # W0 未合入时由宿主明确授权沿用同值，不另建数值配置权威。
-    SKILL_PACKAGE_FILE_MAX_BYTES, SKILL_ZIP_MAX_COMPRESSION_RATIO = 1048576, 100
+from .gap158_limits import SKILL_PACKAGE_FILE_MAX_BYTES, SKILL_ZIP_MAX_COMPRESSION_RATIO
 
 _RESOURCE_DIRS = frozenset(('references', 'templates', 'scripts'))
 _PAGE_KEY = os.urandom(32)

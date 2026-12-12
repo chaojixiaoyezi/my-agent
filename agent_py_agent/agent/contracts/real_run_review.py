@@ -1,7 +1,11 @@
 # Real-run review data model
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from ..common.bounded_walk import bounded_walk
 
@@ -100,8 +104,6 @@ class RealRunReview:
         }
 
 
-__all__ = ["FailurePattern", "RealRunRecord", "RealRunReview"]
-
 # Real-run review classification rules
 TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("artifact_missing", ("ARTIFACT_MISSING", "STAGED_ARTIFACT_MISSING")),
@@ -173,15 +175,7 @@ P1_TAGS = frozenset({
     "local_progress_blocked",
 })
 
-__all__ = ["P0_TAGS", "P1_TAGS", "STAGE_BY_TAG", "TAG_RULES"]
-
 # Real-run review fact scan
-import json
-import re
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
-
 _MARKER_RE = re.compile(r"\[([A-Z][A-Z0-9_]+)\]")
 _REPORT_NAME_PARTS = ("report", "acceptance", "validation", "execution")
 _LOG_NAMES = frozenset({"stdout.txt", "stderr.txt", "events.jsonl"})
@@ -361,26 +355,6 @@ def _size_allowed(path: Path, limit: int) -> bool:
         return False
 
 
-def _ordered_unique(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        result.append(value)
-    return tuple(result)
-
-
-def _rel(path: Path, root: Path) -> str:
-    try:
-        return str(path.resolve().relative_to(root.resolve()))
-    except ValueError:
-        return str(path)
-
-
-__all__ = ["CollectedFacts", "ReviewScanLimits", "json_facts", "marker_facts", "review_scan_limits"]
-
 # Real-run review rendering
 def render_real_run_review_markdown(review: RealRunReview) -> str:
     lines = [
@@ -427,8 +401,6 @@ def _record_table_header() -> list[str]:
         "|---|---|---|---|---|---|",
     ]
 
-
-__all__ = ["render_real_run_review_markdown"]
 
 # Real-run review entrypoints
 

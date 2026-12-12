@@ -1,7 +1,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 
 from .error_taxonomy import error_contract
@@ -22,15 +21,12 @@ WAITING_STATES = frozenset({"WAITING_FOR_TOOL", "WAITING_FOR_CHILD", "WAITING_FO
 # 显式任务控制暂停：非终态、不可派工、不可修复的等待；只有精确清理后的同 run 显式恢复才回到 PENDING。
 PAUSED_STATES = frozenset({TaskStatus.PAUSED.value})
 REGISTERED_STATES = SUBAGENT_TASK_STATUSES | ACTIVE_STATES | WAITING_STATES
-REPAIRABLE_STATES = frozenset({"BLOCKED", "FAILED"})
-VERIFIED_STATES = frozenset({"VERIFIED"})
 VERIFICATION_STATES = frozenset({"UNVERIFIED", "VERIFIED", "FAILED"})
 HEALTHY_CHANNEL_STATES = frozenset({"", "OK", "UNKNOWN"})
 CHANNEL_STATES = frozenset({"", "OK", "UNKNOWN", "BROKEN"})
 INVALID_STATUS_FALLBACK = "BLOCKED"
 INVALID_VERIFICATION_FALLBACK = "UNVERIFIED"
 INVALID_CHANNEL_FALLBACK = "BROKEN"
-LOGGER = logging.getLogger(__name__)
 _BLOCKED_REASON_BY_FAILURE = {
     "TOOL_UNAVAILABLE": "blocked_tool_unavailable",
     "WRITE_FORBIDDEN": "blocked_write_forbidden",

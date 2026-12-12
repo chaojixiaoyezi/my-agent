@@ -8,7 +8,6 @@ import pytest
 from agent_py_agent.agent.contracts.gates.tool_guardrail import (
     ToolGuardrailConfig,
     ToolGuardrailFacts,
-    args_hash_for_guardrail,
     evaluate_tool_guardrail_gate,
     record_tool_guardrail_result,
     result_hash_for_guardrail,
@@ -255,23 +254,6 @@ class TestRecordToolGuardrailResult:
         facts = ToolGuardrailFacts("pwd", "new_hash")
         new_records = record_tool_guardrail_result(records, facts, max_records=256)
         assert len(new_records) == 256
-
-
-class TestArgsHashForGuardrail:
-    def test_same_args_same_hash(self):
-        h1 = args_hash_for_guardrail("pwd", {"cwd": "/tmp"})
-        h2 = args_hash_for_guardrail("pwd", {"cwd": "/tmp"})
-        assert h1 == h2
-
-    def test_different_args_different_hash(self):
-        h1 = args_hash_for_guardrail("pwd", {"cwd": "/tmp"})
-        h2 = args_hash_for_guardrail("pwd", {"cwd": "/var"})
-        assert h1 != h2
-
-    def test_different_tool_different_hash(self):
-        h1 = args_hash_for_guardrail("pwd", {})
-        h2 = args_hash_for_guardrail("ls", {})
-        assert h1 != h2
 
 
 class TestResultHashForGuardrail:

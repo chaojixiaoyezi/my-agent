@@ -10,13 +10,12 @@ from agent_py_agent.agent.user_space.home_index_rebuild import (
 )
 from agent_py_agent.agent.user_space.home_indexes import (
     TaskIndexRef,
-    latest_run_refs,
-    latest_task_refs,
     publish_workspace_refs,
     register_task_ref,
 )
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, validate_lane_receipt
+from agent_py_agent.tests.support.home_records import index_rows
 
 
 def setup_workspace(tmp_path, status='DONE', run_status=None):
@@ -33,8 +32,8 @@ def setup_workspace(tmp_path, status='DONE', run_status=None):
 def test_committed_done_cannot_be_republished_active(tmp_path):
     home, root = setup_workspace(tmp_path)
     assert publish_workspace_refs(home, task_id='task', run_id='run', root=root)['status'] == 'published'
-    assert latest_task_refs(home)[0]['status'] == 'done'
-    assert latest_run_refs(home)[0]['status'] == 'done'
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'done'
+    assert index_rows(home.global_index_active_runs_jsonl)[0]['status'] == 'done'
     size = home.global_index_active_tasks_jsonl.stat().st_size
     publish_workspace_refs(home, task_id='task', run_id='run', root=root)
     assert home.global_index_active_tasks_jsonl.stat().st_size == size
@@ -44,8 +43,8 @@ def test_committed_done_cannot_be_republished_active(tmp_path):
 def test_task_and_slice_status_remain_distinct(tmp_path):
     home, root = setup_workspace(tmp_path, 'RUNNING', 'DONE')
     publish_workspace_refs(home, task_id='task', run_id='run', root=root)
-    assert latest_task_refs(home)[0]['status'] == 'active'
-    assert latest_run_refs(home)[0]['status'] == 'done'
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'active'
+    assert index_rows(home.global_index_active_runs_jsonl)[0]['status'] == 'done'
 
 
 def test_page_preview_apply_owner_cursor_and_budget(tmp_path):
@@ -58,7 +57,7 @@ def test_page_preview_apply_owner_cursor_and_budget(tmp_path):
     assert home.global_index_active_tasks_jsonl.read_bytes() == before
     applied = reconcile_home_index_page(home, owner_id=home.owner_id, budget=budget, apply=True)
     assert applied['repaired'] == 1
-    assert latest_task_refs(home)[0]['status'] == 'done'
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'done'
     rejected = reconcile_home_index_page(home, owner_id='local/other', cursor=preview['next_cursor'])
     assert rejected['errors'][0]['code'] == 'INVALID_INDEX_CURSOR'
 
@@ -84,7 +83,7 @@ def test_reconcile_commit_gate_rechecks_resumed_generation(tmp_path):
                                       commit_transition=resume_before_commit)
     assert report['protected'] == 1
     assert report['effect_outcome'] == 'not_started'
-    assert latest_task_refs(home)[0]['status'] == 'active'
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'active'
 
 
 def test_sparse_long_history_bounds_visited_work(tmp_path):
@@ -156,8 +155,8 @@ def test_committed_execution_proof_survives_active_task_projection(tmp_path):
     state.update(terminal_run_id='run', runtime_status='ok', finished_at='2026-11-16T00:00:00Z')
     state_path.write_text(json.dumps(state))
     publish_workspace_refs(home, task_id='task', run_id='run', root=root)
-    assert latest_task_refs(home)[0]['status'] == 'active'
-    assert latest_run_refs(home)[0]['status'] == 'done'
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'active'
+    assert index_rows(home.global_index_active_runs_jsonl)[0]['status'] == 'done'
 
 
 def test_compaction_discards_replaced_source_generation(tmp_path):
@@ -240,7 +239,7 @@ def test_external_append_cannot_leave_old_publisher_cache_authoritative(tmp_path
     with home.global_index_active_tasks_jsonl.open('a') as sink:
         sink.write(json.dumps(dict(owner_id=home.owner_id, task_id='task', task_path=str(root), status='active')) + '\n')
     publish_workspace_refs(home, task_id='task', run_id='run', root=root)
-    assert latest_task_refs(home)[0]['status'] == 'done'
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'done'
 
 
 def test_late_archive_waiting_on_canonical_lock_observes_resumed_run(tmp_path):

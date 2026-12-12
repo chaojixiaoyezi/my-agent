@@ -22,11 +22,13 @@ def test_same_tool_args_rate_limit_blocks_after_budget() -> None:
         ToolRateLimitFacts,
         ToolRateLimitLedger,
         ToolRateLimitPolicy,
+        ToolRateLimitRecord,
     )
 
-    ledger = ToolRateLimitLedger(policy=ToolRateLimitPolicy(max_calls=2, window_seconds=10))
-    ledger.record_attempt(ToolRateLimitFacts(tool_name="web_fetch", args_hash="sha256:a", now=100.0))
-    ledger.record_attempt(ToolRateLimitFacts(tool_name="web_fetch", args_hash="sha256:a", now=101.0))
+    ledger = ToolRateLimitLedger(
+        policy=ToolRateLimitPolicy(max_calls=2, window_seconds=10),
+        records=(ToolRateLimitRecord("web_fetch", "sha256:a", attempt_timestamps=(100.0, 101.0)),),
+    )
 
     decision = ledger.check(ToolRateLimitFacts(tool_name="web_fetch", args_hash="sha256:a", now=102.0))
 
@@ -40,13 +42,16 @@ def test_zero_max_calls_is_unlimited() -> None:
         ToolRateLimitFacts,
         ToolRateLimitLedger,
         ToolRateLimitPolicy,
+        ToolRateLimitRecord,
     )
 
-    ledger = ToolRateLimitLedger(policy=ToolRateLimitPolicy(max_calls=0, window_seconds=60))
     for offset in range(8):
+        ledger = ToolRateLimitLedger(
+            policy=ToolRateLimitPolicy(max_calls=0, window_seconds=60),
+            records=(ToolRateLimitRecord("web_fetch", "sha256:a", attempt_timestamps=tuple(range(100, 100 + offset))),),
+        )
         facts = ToolRateLimitFacts(tool_name="web_fetch", args_hash="sha256:a", now=100.0 + offset)
         assert ledger.check(facts).allowed is True
-        ledger.record_attempt(facts)
 
 
 def test_rate_limit_uses_args_hash_as_part_of_key() -> None:
@@ -54,10 +59,13 @@ def test_rate_limit_uses_args_hash_as_part_of_key() -> None:
         ToolRateLimitFacts,
         ToolRateLimitLedger,
         ToolRateLimitPolicy,
+        ToolRateLimitRecord,
     )
 
-    ledger = ToolRateLimitLedger(policy=ToolRateLimitPolicy(max_calls=1, window_seconds=30))
-    ledger.record_attempt(ToolRateLimitFacts(tool_name="web_fetch", args_hash="sha256:a", now=10.0))
+    ledger = ToolRateLimitLedger(
+        policy=ToolRateLimitPolicy(max_calls=1, window_seconds=30),
+        records=(ToolRateLimitRecord("web_fetch", "sha256:a", attempt_timestamps=(10.0,)),),
+    )
 
     decision = ledger.check(ToolRateLimitFacts(tool_name="web_fetch", args_hash="sha256:b", now=11.0))
 
@@ -96,10 +104,13 @@ def test_rate_limit_block_carries_model_facing_message() -> None:
         ToolRateLimitFacts,
         ToolRateLimitLedger,
         ToolRateLimitPolicy,
+        ToolRateLimitRecord,
     )
 
-    ledger = ToolRateLimitLedger(policy=ToolRateLimitPolicy(max_calls=1, window_seconds=30))
-    ledger.record_attempt(ToolRateLimitFacts(tool_name="read_file", args_hash="sha256:b", now=50.0))
+    ledger = ToolRateLimitLedger(
+        policy=ToolRateLimitPolicy(max_calls=1, window_seconds=30),
+        records=(ToolRateLimitRecord("read_file", "sha256:b", attempt_timestamps=(50.0,)),),
+    )
     decision = ledger.check(ToolRateLimitFacts(tool_name="read_file", args_hash="sha256:b", now=51.0))
 
     assert decision.allowed is False

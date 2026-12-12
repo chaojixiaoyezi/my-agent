@@ -14,10 +14,10 @@ from agent_py_agent.agent.gateway_parts.private_interaction_service import (
 )
 from agent_py_agent.agent.user_space.identity_store import (
     ProviderIdentityRecord,
-    link_provider_identity,
 )
 from agent_py_agent.agent.user_space.interaction_refs import sign_interaction_reference
 from agent_py_agent.agent.user_space.task_credentials import submit_credential_card
+from agent_py_agent.tests.support.home_records import seed_provider_identity
 from agent_py_agent.tests.test_background_tool_approval import background
 from agent_py_agent.tests.test_credential_callback_replay import _card
 from agent_py_agent.tests.test_im_model_cards import callback, setup, submit
@@ -35,7 +35,7 @@ def _cancel_body(body,actor=None):
 def test_credential_cancel_works_locked_audits_and_does_not_wake(tmp_path,kind,monkeypatch):
     agent,path,payload,body = _card(tmp_path,kind)
     actor = 'ou_member' if kind=='group' else payload['actor_id']
-    link_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu',actor,'user',actor,display_name='合成操作者'))
+    seed_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu',actor,'user',actor,display_name='合成操作者'))
     agent.config.feishu_session_lock_enabled=True
     monkeypatch.setattr("agent_py_agent.agent.capability.runtime_config_reload.capability_config_for_agent",lambda *_:SimpleNamespace(im_task_credentials_enabled=False))
     monkeypatch.setattr('agent_py_agent.agent.gateway_parts.private_interaction_service._resolve_request_agent_for_owner',lambda *_:agent)

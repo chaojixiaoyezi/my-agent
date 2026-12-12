@@ -8,7 +8,7 @@ from agent_py_agent.agent.contracts.artifact_acceptance import (
 )
 from agent_py_agent.agent.contracts.artifact_collection_mapping import mapping_findings
 from agent_py_agent.agent.contracts.gates.document_content import (
-    evaluate_document_content_quality_gate,
+    document_content_quality_findings,
 )
 
 
@@ -16,8 +16,8 @@ def test_document_content_quality_rejects_thin_required_sections(tmp_path: Path)
     report = tmp_path / "report.md"
     report.write_text("# 摘要\n这是一段足够的摘要内容。\n\n# 结果\n__FILL__\n", encoding="utf-8")
 
-    decision = evaluate_document_content_quality_gate(
-        artifact_ref=str(report),
+    findings = document_content_quality_findings(
+        report,
         workspace_root=tmp_path,
         contract={
             "required_sections": ["摘要", "结果"],
@@ -26,10 +26,10 @@ def test_document_content_quality_rejects_thin_required_sections(tmp_path: Path)
         },
     )
 
-    assert decision.allowed is False
-    assert "DOCUMENT_SECTION_TOO_THIN" in decision.finding_codes
-    assert "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED" in decision.finding_codes
-    action = decision.to_dict()["recovery"]["actions"][0]
+    assert findings
+    assert "DOCUMENT_SECTION_TOO_THIN" in {finding.code for finding in findings}
+    assert "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED" in {finding.code for finding in findings}
+    action = findings[0].to_dict()
     assert action["evidence"]["current_state"]
     assert action["evidence"]["required_state"]
 
@@ -41,14 +41,13 @@ def test_document_content_quality_reads_html_sections(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    decision = evaluate_document_content_quality_gate(
-        artifact_ref=str(report),
+    findings = document_content_quality_findings(
+        report,
         workspace_root=tmp_path,
         contract={"required_sections": ["摘要"], "min_chars_per_section": 12},
     )
 
-    assert decision.allowed is True
-    assert not decision.finding_codes
+    assert findings == []
 
 
 def test_source_item_coverage_rejects_metadata_only_mapping(tmp_path: Path) -> None:
@@ -92,8 +91,8 @@ def test_document_content_quality_uses_contract_tokens_for_plain_language_placeh
     report = tmp_path / "report.md"
     report.write_text("# 摘要\n这是一段足够的摘要内容。\n\n# 结果\n待补充\n", encoding="utf-8")
 
-    default_decision = evaluate_document_content_quality_gate(
-        artifact_ref=str(report),
+    default_findings = document_content_quality_findings(
+        report,
         workspace_root=tmp_path,
         contract={
             "required_sections": ["摘要", "结果"],
@@ -101,8 +100,8 @@ def test_document_content_quality_uses_contract_tokens_for_plain_language_placeh
             "max_placeholder_ratio": 0.05,
         },
     )
-    explicit_decision = evaluate_document_content_quality_gate(
-        artifact_ref=str(report),
+    explicit_findings = document_content_quality_findings(
+        report,
         workspace_root=tmp_path,
         contract={
             "required_sections": ["摘要", "结果"],
@@ -112,5 +111,5 @@ def test_document_content_quality_uses_contract_tokens_for_plain_language_placeh
         },
     )
 
-    assert "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED" not in default_decision.finding_codes
-    assert "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED" in explicit_decision.finding_codes
+    assert "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED" not in {finding.code for finding in default_findings}
+    assert "DOCUMENT_PLACEHOLDER_RATIO_EXCEEDED" in {finding.code for finding in explicit_findings}

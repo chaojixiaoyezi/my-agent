@@ -32,7 +32,7 @@ def git(root, *args):
 # 函数用途: 为每个测试建立独立仓库、身份、时钟和状态。
 @pytest.fixture
 def fixture(tmp_path, monkeypatch):
-    """W0 未接入时只注入测试上界和两个宿主接缝，不伪造 limits/fs 模块。"""
+    """只替换测试上界和两个宿主接缝，保留生产限额与文件系统入口。"""
     owner = tmp_path / 'owner'
     workspace = owner / 'workspace'
     root = workspace / 'repo'
@@ -704,12 +704,8 @@ def test_regression_metadata_stat_open_replacement(fixture, monkeypatch):
     assert target.read_text() == 'b' * 40 + '\n'
 
 
-# LLM: 缺 W0 时直接读取生产函数，禁止通过 fixture 替身冒充可用依赖。
-# 函数用途: 逐项核对计划中冻结的 SCM 和扫描上界。
-def test_regression_frozen_limits_fallback_exact(fixture, monkeypatch):
+def test_shared_limits_and_live_module_lookup(fixture, monkeypatch):
     from agent_py_agent.agent import business_spaces
-    monkeypatch.delattr(business_spaces, 'gap158_limits', raising=False)
-    monkeypatch.delitem(sys.modules, business_spaces.__name__ + '.gap158_limits', raising=False)
     bounds = fixture.production_limits()
     assert {name: getattr(bounds, name) for name in (
         'SCM_MAX_SUBSCRIPTIONS_PER_OWNER', 'SCM_MAX_STATUS_ENTRIES', 'SCM_MAX_LOG_ENTRIES',
@@ -720,12 +716,12 @@ def test_regression_frozen_limits_fallback_exact(fixture, monkeypatch):
             'SCM_GIT_TIMEOUT_SECONDS': 15, 'SCM_MIN_REFRESH_INTERVAL_SECONDS': 1.0,
             'FS_WATCH_MAX_ENTRIES_PER_SCAN': 5000}
     supplied = SimpleNamespace(SCM_MAX_STATUS_ENTRIES=7)
-    monkeypatch.setattr(business_spaces, 'gap158_limits', supplied, raising=False)
+    monkeypatch.setitem(sys.modules, business_spaces.__name__ + '.gap158_limits', supplied)
     assert fixture.production_limits() is supplied
 
 
 # LLM: 不替换 FS/epoch/limits；冷请求真实读规范 RuntimeDB，并经过真实 Git 写链路。
-# 函数用途: 联测 SCM 对 FS 工作根、代次撤销与 W0 缺失兼容的实际依赖。
+# 函数用途: 联测 SCM 对 FS 工作根、代次撤销与 公共限额的实际依赖。
 def test_regression_real_fs_epoch_and_limits_integration(fixture, monkeypatch):
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.runtime_db.schema import runtime_db_path

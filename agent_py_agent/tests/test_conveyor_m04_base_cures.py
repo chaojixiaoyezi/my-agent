@@ -33,8 +33,6 @@ from agent_py_agent.agent.user_space.home_index_rebuild import reconcile_home_in
 from agent_py_agent.agent.user_space.home_indexes import (
     RunIndexRef,
     TaskIndexRef,
-    latest_run_refs,
-    latest_task_refs,
     replace_home_index_snapshots,
 )
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
@@ -43,6 +41,7 @@ from agent_py_agent.agent.workflows import datasource_runtime, script_runner
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests._credential_test_helpers import _active, _agent
+from agent_py_agent.tests.support.home_records import index_rows
 from agent_py_agent.tests.test_f155_w8_index_convergence import setup_workspace
 from agent_py_agent.tests.test_fc2_credential_shell_boundary import _submit_custom_card
 
@@ -219,7 +218,7 @@ def test_same_inode_truncation_after_full_page_prefetch_is_detected_and_resumes(
         cursor = reports[-1]['next_cursor']
     assert cursor == '', reports
     # 截短抹掉了第一次修复写入的 done 行；只有重读同一身份的剩余字节才会再次修复，最终索引与权威状态一致。
-    assert latest_task_refs(home)[0]['status'] == 'done', reports
+    assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'done', reports
 
 
 # ---------------------------------------------------------- L22 / D08.7 ----
@@ -351,7 +350,7 @@ def test_atomic_index_replacement_during_page_is_detected_and_rereads_published_
     assert replaced and replaced[0] != inode
     assert any(err['code'] == 'INDEX_SOURCE_CHANGED' for err in report['errors']), report
     assert report['partial'] is True, report
-    refs = latest_task_refs(home) if phase == 'task' else latest_run_refs(home)
+    refs = index_rows(path)
     # 替换带入的 other-task 过期 active 行必须在同一次重读里按权威 DONE 修复，而不是带着旧 inode 的证明宣告完成。
     assert {row['task_id']: row['status'] for row in refs} == {'task': 'done', 'other-task': 'done'}, (report, refs)
 

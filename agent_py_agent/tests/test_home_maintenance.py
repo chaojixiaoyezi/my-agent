@@ -67,39 +67,23 @@ def test_home_doctor_reports_dangling_index_and_retention_advice(tmp_path: Path)
 def test_home_doctor_reports_backup_requests_and_grants(tmp_path: Path) -> None:
     from datetime import timedelta
 
-    from agent_py_agent.agent.user_space.capability_requests import (
-        CreateCapabilityRequest,
-        create_capability_request,
-    )
-    from agent_py_agent.agent.user_space.home_backup import create_home_backup_snapshot
     from agent_py_agent.agent.user_space.home_doctor import build_home_doctor_report
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.temporary_grants import (
-        CreateTemporaryGrant,
-        create_temporary_grant,
-    )
 
     home = ensure_my_agent_home(tmp_path)
     now = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    create_home_backup_snapshot(home, reason="doctor")
-    create_capability_request(
-        home,
-        CreateCapabilityRequest(
-            requested_by="agent-1",
-            capability="tool:browser",
-            reason="需要网页检查",
-            expires_at=(now + timedelta(hours=1)).isoformat(),
-        ),
-    )
-    create_temporary_grant(
-        home,
-        CreateTemporaryGrant(
-            granted_to="agent-1",
-            capability="filesystem.write",
-            path_prefix=str(home.owner_workspace_dir),
-            expires_at=(now + timedelta(hours=1)).isoformat(),
-        ),
-    )
+    manifest = home.system_backups_dir / "backup_20260601T000000Z" / "manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text('{"mode":"snapshot","reason":"doctor"}', encoding="utf-8")
+    expires = (now + timedelta(hours=1)).isoformat()
+    (home.owner_capability_requests_dir / "request_1.json").write_text(json.dumps({
+        "request_id": "request_1", "requested_by": "agent-1", "capability": "tool:browser",
+        "status": "open", "reason": "需要网页检查", "expires_at": expires,
+    }), encoding="utf-8")
+    (home.owner_temporary_grants_dir / "grant_1.json").write_text(json.dumps({
+        "grant_id": "grant_1", "granted_to": "agent-1", "capability": "filesystem.write",
+        "status": "active", "path_prefix": str(home.owner_workspace_dir), "expires_at": expires,
+    }), encoding="utf-8")
 
     report = build_home_doctor_report(home)
 
@@ -370,16 +354,12 @@ def test_home_retention_cli_plans_and_applies_owner_cleanup(tmp_path: Path, caps
 
 def test_home_index_rebuild_recreates_task_run_and_agent_refs(tmp_path: Path) -> None:
     from agent_py_agent.agent.user_space.home_index_rebuild import rebuild_home_indexes
-    from agent_py_agent.agent.user_space.home_indexes import (
-        latest_agent_refs,
-        latest_run_refs,
-        latest_task_refs,
-    )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.run_workspace import (
         EnsureRunWorkspaceRequest,
         ensure_run_workspace,
     )
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path)
     ensure_run_workspace(
@@ -407,14 +387,14 @@ def test_home_index_rebuild_recreates_task_run_and_agent_refs(tmp_path: Path) ->
 
     assert dry.applied is False
     assert len(dry.task_refs) == 1
-    assert latest_task_refs(home, owner_id=home.owner_id) == []
+    assert index_rows(home.global_index_active_tasks_jsonl, owner_id=home.owner_id) == []
 
     applied = rebuild_home_indexes(home, apply=True)
 
     assert applied.applied is True
-    assert [ref["task_id"] for ref in latest_task_refs(home, owner_id=home.owner_id)] == ["task-rebuild"]
-    assert [ref["run_id"] for ref in latest_run_refs(home, owner_id=home.owner_id)] == ["run-rebuild"]
-    assert [ref["agent_id"] for ref in latest_agent_refs(home, owner_id=home.owner_id)] == ["agent-rebuild"]
+    assert [ref["task_id"] for ref in index_rows(home.global_index_active_tasks_jsonl, owner_id=home.owner_id)] == ["task-rebuild"]
+    assert [ref["run_id"] for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)] == ["run-rebuild"]
+    assert [ref["agent_id"] for ref in index_rows(home.global_index_active_agents_jsonl, owner_id=home.owner_id)] == ["agent-rebuild"]
     assert len(home.global_index_active_tasks_jsonl.read_text(encoding="utf-8").splitlines()) == 1
 
     home.global_index_active_tasks_jsonl.write_text(
@@ -455,13 +435,13 @@ def test_home_index_rebuild_cli_defaults_to_dry_run(tmp_path: Path, capsys) -> N
 
 def test_home_index_rebuild_keeps_provider_task_refs_isolated(tmp_path: Path) -> None:
     from agent_py_agent.agent.user_space.home_index_rebuild import rebuild_home_indexes
-    from agent_py_agent.agent.user_space.home_indexes import latest_run_refs, latest_task_refs
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
     from agent_py_agent.agent.user_space.run_workspace import (
         EnsureRunWorkspaceRequest,
         ensure_run_workspace,
     )
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path)
     owner_a = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "ou_a"))
@@ -484,10 +464,10 @@ def test_home_index_rebuild_keeps_provider_task_refs_isolated(tmp_path: Path) ->
 
     rebuild_home_indexes(home, apply=True)
 
-    assert [ref["task_id"] for ref in latest_task_refs(home, owner_id=owner_a.owner_id)] == ["shared-task"]
-    assert [ref["task_id"] for ref in latest_task_refs(home, owner_id=owner_b.owner_id)] == ["shared-task"]
-    assert [ref["run_id"] for ref in latest_run_refs(home, owner_id=owner_a.owner_id)] == ["run-a"]
-    assert [ref["run_id"] for ref in latest_run_refs(home, owner_id=owner_b.owner_id)] == ["run-b"]
+    assert [ref["task_id"] for ref in index_rows(home.global_index_active_tasks_jsonl, owner_id=owner_a.owner_id)] == ["shared-task"]
+    assert [ref["task_id"] for ref in index_rows(home.global_index_active_tasks_jsonl, owner_id=owner_b.owner_id)] == ["shared-task"]
+    assert [ref["run_id"] for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=owner_a.owner_id)] == ["run-a"]
+    assert [ref["run_id"] for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=owner_b.owner_id)] == ["run-b"]
 
 
 def _task_workspace(tasks_root: Path, task_id: str, status: str, updated_at: str) -> Path:

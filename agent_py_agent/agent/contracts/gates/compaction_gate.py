@@ -18,15 +18,6 @@ REQUIRED_COMPACT_FIELDS = frozenset({
     "failed_actions",
 })
 
-# Dangerous action patterns that must not repeat after compaction
-_REPEAT_GUARD_PATTERNS = frozenset({
-    "tool_call",
-    "file_write",
-    "shell_exec",
-    "network_request",
-    "approval_request",
-})
-
 
 @dataclass(frozen=True)
 class CompactionGateFacts:
@@ -116,35 +107,8 @@ def _post_compact_check(facts: CompactionGateFacts) -> GateDecision:
     })
 
 
-def compaction_gate_snapshot(state: dict[str, object] | None = None) -> dict[str, object]:
-    s = state or {}
-    return {
-        "task_id": s.get("task_id", ""),
-        "run_id": s.get("run_id", ""),
-        "contract": _ref_snapshot(s.get("contract")),
-        "approval_refs": _ref_snapshot(s.get("approval_refs")),
-        "artifact_refs": _ref_snapshot(s.get("artifact_refs")),
-        "recovery_packet": _ref_snapshot(s.get("recovery_packet")),
-        "pending_actions": _ref_snapshot(s.get("pending_actions")),
-        "failed_actions": _ref_snapshot(s.get("failed_actions")),
-    }
-
-
-def _ref_snapshot(value: object) -> object:
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)):
-        return len(value)
-    if isinstance(value, dict):
-        return len(value)
-    if isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)[:200]
-
-
 __all__ = [
     "CompactionGateFacts",
     "REQUIRED_COMPACT_FIELDS",
-    "compaction_gate_snapshot",
     "evaluate_compaction_gate",
 ]

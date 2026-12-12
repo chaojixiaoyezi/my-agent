@@ -55,13 +55,6 @@ def has_current_human_approval(facts: ApprovalBindingFacts, now: float) -> bool:
     return False
 
 
-def approval_id_for_binding(facts: ApprovalBindingFacts | Mapping[str, object]) -> str:
-    decision = evaluate_approval_binding_gate(facts)
-    if decision.allowed:
-        return str(decision.evidence.get("approval_id") or "")
-    return ""
-
-
 def _base_identity_matches(action: Mapping[object, object], facts: ApprovalBindingFacts) -> bool:
     status = str(action.get("status") or "").strip()
     if status and status != "APPROVED":
@@ -114,4 +107,4 @@ def _safe_action_evidence(action: Mapping[object, object]) -> dict[str, object]:
     }
 
 
-__all__ = ["ApprovalBindingFacts", "approval_id_for_binding", "evaluate_approval_binding_gate"]
+__all__ = ["ApprovalBindingFacts", "evaluate_approval_binding_gate"]

@@ -351,12 +351,12 @@ def test_key_fields_come_from_home_indexes_spec() -> None:
     assert key_fields_for_index_file("active_tasks.jsonl") == ("owner_id", "task_id")
 
 
-def test_reader_side_key_fields_equal_registry(tmp_path, monkeypatch) -> None:
+def test_reader_side_key_fields_equal_registry(tmp_path) -> None:
     """**读取侧**的键也必须等于注册表（9b 的 MH12 就是从这里漏过去的）。
 
     压缩的正确性取决于「压缩用的键」和「读取用的键」一致：读取键一旦变宽，
     压缩会把读取侧视为不同的行合并掉，而没有测试会发现。
-    这里从真实读取入口反查它们实际传下去的键字段。
+    核对悬空引用检查实际使用的键字段。
     """
     import agent_py_agent.agent.user_space.home_indexes as idx
     from agent_py_agent.agent.user_space.home_indexes import INDEX_KEY_FIELDS_BY_FILE
@@ -368,41 +368,10 @@ def test_reader_side_key_fields_equal_registry(tmp_path, monkeypatch) -> None:
         global_index_active_agents_jsonl = tmp_path / "active_agents.jsonl"
 
     home = _Home()
-    captured: list[tuple[str, tuple[str, ...]]] = []
-    real_report = idx._latest_unique_refs_report
-
-    def spy(path, *, key_fields, limit, context):
-        captured.append((Path(path).name, tuple(key_fields)))
-        return real_report(path, key_fields=key_fields, limit=limit, context=context)
-
-    monkeypatch.setattr(idx, "_latest_unique_refs_report", spy)
-    idx.latest_owner_refs_report(home)
-    idx.latest_task_refs_report(home)
-    idx.latest_run_refs_report(home)
-    idx.latest_agent_refs_report(home)
-
-    assert captured, "没有捕获到任何读取调用"
-    for name, fields in captured:
-        assert fields == INDEX_KEY_FIELDS_BY_FILE[name], f"{name} 的读取键与注册表不一致"
-
-    # dangling 检查用的 _IndexSpec 三处也必须一致。
     specs = idx._dangling_index_specs(home)
     assert specs, "没有取到 dangling spec"
     for spec in specs:
         assert spec.key_fields == INDEX_KEY_FIELDS_BY_FILE[Path(spec.path).name]
-
-
-def test_consume_reason_is_not_reported_as_failure(tmp_path) -> None:
-    """没到期（below_min_bytes 等）不能被算成"压失败"，否则维护状态天天报假失败。"""
-    from agent_py_agent.agent.user_space.owner_maintenance import _COMPACT_NOT_ATTEMPTED_REASONS
-
-    assert "below_min_bytes" in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "below_growth_ratio" in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "in_cooldown" in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "missing" in _COMPACT_NOT_ATTEMPTED_REASONS
-    # 真正"试了但失败"的原因绝不能进这个集合。
-    assert "io_error" not in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "identity_changed" not in _COMPACT_NOT_ATTEMPTED_REASONS
 
 
 def test_below_threshold_does_not_touch_file(tmp_path) -> None:

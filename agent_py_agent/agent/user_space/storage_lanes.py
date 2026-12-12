@@ -259,14 +259,6 @@ def owner_conversation_roots(home) -> tuple[Path, ...]:
     return tuple(roots)
 
 
-# LLM: 复用原发现器并惰性导入以避免维护模块循环导入；不新建数据库。
-# 函数用途: 返回所有者本地存储候选及原发现错误。
-def owner_local_store_databases(home) -> tuple[list[Path], list[dict]]:
-    from .owner_maintenance import _local_store_database_paths
-
-    return _local_store_database_paths(Path(home.owner_home_dir), include_event_files=True)
-
-
 # LLM: 覆盖项只接受约定范围的真正整数，坏文件与非法值均采用原默认值，不回写策略。
 # 函数用途: 读取一个可选的留存天数覆盖项。
 def owner_retention_override(home, key: str, default: int) -> int:

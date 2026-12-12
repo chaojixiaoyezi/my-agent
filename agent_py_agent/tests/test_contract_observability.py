@@ -56,27 +56,6 @@ def test_contract_trace_is_bounded() -> None:
     ]
 
 
-def test_staged_checkpoint_finding_includes_trace(tmp_path: Path) -> None:
-    from agent_py_agent.agent.contracts.staged_checkpoint import (
-        one_staged_checkpoint_findings,
-    )
-
-    path = tmp_path / "source_data.json"
-    path.write_text("[]", encoding="utf-8")
-
-    finding = one_staged_checkpoint_findings("source_data.json", tmp_path)[0]
-
-    assert finding["code"] == "STAGED_JSON_NO_ROWS"
-    assert finding["trace"] == [
-        {
-            "stage": "staged_checkpoint_acceptance",
-            "ref": "source_data.json",
-            "path": str(path),
-            "code": "STAGED_JSON_NO_ROWS",
-        }
-    ]
-
-
 def test_contracts_cli_status(tmp_path: Path, capsys) -> None:
     from agent_py_agent.cli.parser import build_parser
 

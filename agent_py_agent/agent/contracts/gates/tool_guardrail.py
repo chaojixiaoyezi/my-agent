@@ -321,15 +321,6 @@ def consecutive_same_failure_count(
     return count
 
 
-def args_hash_for_guardrail(tool_name: str, args: object) -> str:
-    try:
-        canonical = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    except (TypeError, ValueError):
-        canonical = str(args)
-    raw = f"{tool_name}:{canonical}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
 def result_hash_for_guardrail(result: str | None) -> str:
     if not result:
         return ""
@@ -438,7 +429,6 @@ def _action_block_evidence(evidence: dict[str, Any], cfg: ToolGuardrailConfig) -
 __all__ = [
     "ToolGuardrailConfig",
     "ToolGuardrailFacts",
-    "args_hash_for_guardrail",
     "evaluate_tool_guardrail_gate",
     "is_guardrail_rejection",
     "record_tool_guardrail_result",

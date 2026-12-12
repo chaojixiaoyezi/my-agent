@@ -94,8 +94,8 @@ def fallback_case(tmp_path, *, target=True, mode='isolated', group=True, im_crea
     from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
     from agent_py_agent.agent.user_space.identity_store import (
         ProviderIdentityRecord,
-        link_provider_identity,
     )
+    from agent_py_agent.tests.support.home_records import seed_provider_identity
     from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
     agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / 'home'), enable_tools=False,
@@ -109,7 +109,7 @@ def fallback_case(tmp_path, *, target=True, mode='isolated', group=True, im_crea
     source = store.threads.get_or_create({**fields, 'channel': 'chat', 'channel_user_id': 'local',
         'channel_conversation_id': 'source'})
     if group:
-        link_provider_identity(agent.home_paths, ProviderIdentityRecord(provider='feishu',
+        seed_provider_identity(agent.home_paths, ProviderIdentityRecord(provider='feishu',
             provider_subject_id='oc_synthetic', owner_kind='group', owner_id='oc_synthetic'))
     else:
         bind_admin_channel_identity(agent.home_paths.root, 'feishu', 'ou_synthetic')

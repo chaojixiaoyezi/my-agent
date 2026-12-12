@@ -111,9 +111,9 @@ from agent_py_agent.agent.task_progress import (
     read_task_progress,
     write_task_progress,
 )
-from agent_py_agent.agent.user_space.home_indexes import latest_task_refs
 from agent_py_agent.tests._gateway_history_helpers import context_history, history_source_of
 from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
+from agent_py_agent.tests.support.home_records import index_rows
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
 
@@ -4697,7 +4697,7 @@ def test_gateway_followup_archive_reuses_active_task_workspace(tmp_path):
 
     assert written == str(workspace)
     assert not (workspace.parent / "后台正常吗-gw-second").exists()
-    refs = latest_task_refs(agent.home_paths, owner_id=agent.home_paths.owner_id)
+    refs = index_rows(agent.home_paths.global_index_active_tasks_jsonl, owner_id=agent.home_paths.owner_id)
     assert any(ref["task_id"] == "gw-first" and ref["task_path"] == str(workspace) for ref in refs)
 
 
@@ -4767,7 +4767,7 @@ def test_background_child_archive_cannot_overwrite_parent_goal_workspace_or_inde
     stored = agent.conversation_store.tasks.active_report(conversation.thread_id)[0][0]
     assert stored.goal == "做图书馆运营方案"
     assert stored.task_path == str(workspace)
-    refs = latest_task_refs(agent.home_paths, owner_id=agent.home_paths.owner_id)
+    refs = index_rows(agent.home_paths.global_index_active_tasks_jsonl, owner_id=agent.home_paths.owner_id)
     parent = next(ref for ref in refs if ref["task_id"] == "task-library")
     assert parent["title"] == "做图书馆运营方案"
     assert parent["task_path"] == str(workspace)

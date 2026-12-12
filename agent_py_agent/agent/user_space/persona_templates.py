@@ -109,7 +109,6 @@ _LEGACY_FACTORY_AGENTS_OWNER_KINDS = {
     "9dde3b6273dd9cd4d76366ab131f6092f91cff46aa37f53398ae5cae29e7615c": "user",
     "f215c7e54b420c9f1c1e4c8a4c6a0dd4b36471cdf68f7edf8b5d77564c4c2617": "group",
 }
-LEGACY_FACTORY_AGENTS_TEMPLATE_SHA256S = frozenset(_LEGACY_FACTORY_AGENTS_OWNER_KINDS)
 FACTORY_AGENTS_SEED_VERSION = 2
 
 
@@ -134,7 +133,6 @@ def persona_templates_for_owner(owner_kind: object) -> tuple[str, str, str]:
 
 __all__ = [
     "FACTORY_AGENTS_SEED_VERSION",
-    "LEGACY_FACTORY_AGENTS_TEMPLATE_SHA256S",
     "factory_agents_seed_for_sha256",
     "AGENTS_TEMPLATE",
     "GROUP_AGENTS_TEMPLATE",

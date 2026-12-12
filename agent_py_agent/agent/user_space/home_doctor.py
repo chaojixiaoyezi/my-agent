@@ -590,10 +590,3 @@ class DoctorService:
             "routing": common["routing"], "archive": common["archive"],
             "migration": migration.to_dict(), "retention": retention.to_dict(),
         }
-
-
-
-# LLM: 显式 raw_index 与 owner 默认索引的优先级全部委托统一解析器；本函数不判断内容有效性或创建文件。
-# 函数用途: 将工作根、可选索引和 Home 路径解析为诊断读取目标。
-def _resolve_index_path(root: Path, raw_index: str | None, *, home_paths=None) -> Path:
-    return resolve_route_index_target(root, raw_index, home_paths=home_paths).path

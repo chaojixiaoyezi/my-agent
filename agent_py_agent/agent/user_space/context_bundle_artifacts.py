@@ -13,6 +13,7 @@ from ..common.json_io import (
     write_private_text_file_atomic,
 )
 from ..memory_archive.compact_tool_output_refs import tool_output_source_refs
+from .run_workspace import _identity_values
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ def update_main_context_bundle_artifacts(request: MainContextBundleArtifactUpdat
         if bundle_report.load_error:
             result["load_error"] = bundle_report.load_error
         return result
-    scope = _scope(request)
+    scope = _identity_values(request)
     if payload.get("tool_index_sources_complete") is False:
         return {"ok": False, "status": "incomplete_tool_index_sources", "artifact_count": 0}
     window = _tool_index_window(path, payload)
@@ -91,14 +92,6 @@ def _tool_index_window(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
         return window
     payload["tool_index_since_ns"] = since
     return {**window, "marks": marks, "modified_since_ns": since}
-
-
-def _scope(request: MainContextBundleArtifactUpdateRequest) -> dict[str, str]:
-    return {
-        "request_id": str(request.request_id or "").strip(),
-        "run_id": str(request.run_id or "").strip(),
-        "task_id": str(request.task_id or "").strip(),
-    }
 
 
 def _has_scope(scope: dict[str, str]) -> bool:

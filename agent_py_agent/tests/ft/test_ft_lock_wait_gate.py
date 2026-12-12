@@ -180,7 +180,6 @@ CASES: list[tuple[str, str]] = [
     ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_effective_config', 'M12_effective_config'),
     ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_owner_policy_bundle', 'M12_owner_policy_bundle'),
     ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_owner_policy_bundle_report', 'M12_owner_policy_bundle_report'),
-    ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_owner_disk_usage', 'M12_owner_disk_usage'),
     ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_effective_owner_policy', 'M12_effective_owner_policy'),
     ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_learning_exclusion_entry', 'M12_learning_exclusion_entry'),
     ('agent_py_agent.tests.test_conveyor_m12_cure_a_profiled.g1_case_conversation_thread', 'M12_conversation_thread'),

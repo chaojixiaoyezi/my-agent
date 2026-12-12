@@ -31,19 +31,9 @@ _owner_states = OrderedDict()
 _lock = threading.RLock()
 
 
-# LLM: W0 未合并只采用冻结合同的同名默认值，依赖内部导入错误不能被吞掉。
-# 函数用途: 读取正式上界或计划授权的精确兼容值。
 def _limits():
-    try:
-        from . import gap158_limits
-    except ImportError as error:
-        if error.name not in (__package__, __package__ + '.gap158_limits'):
-            raise
-        return SimpleNamespace(SCM_MAX_SUBSCRIPTIONS_PER_OWNER=8, SCM_MAX_STATUS_ENTRIES=2000,
-            SCM_MAX_LOG_ENTRIES=50, SCM_MAX_PATHS_PER_ACTION=200, SCM_GIT_TIMEOUT_SECONDS=15,
-            SCM_MIN_REFRESH_INTERVAL_SECONDS=1.0, FS_WATCH_MAX_ENTRIES_PER_SCAN=5000,
-            FS_WATCH_IDLE_EXPIRY_SECONDS=900)
-    return gap158_limits
+    from importlib import import_module
+    return import_module('.gap158_limits', __package__)
 
 
 # LLM: 仅复用正式 FS 身份接口，缺依赖不构造伪造代次。

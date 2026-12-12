@@ -7,7 +7,6 @@ CAS，只在 V13 边界做参数投影、递归脱敏和幂等回执；不新建
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from contextlib import ExitStack
@@ -24,28 +23,21 @@ from ..runtime_db.operations import RuntimeConflictError
 from ..user_space.home_layout import home_paths
 from ..user_space.owner_access import is_complete_local_admin_owner
 from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
-from .v13_store import v13_store_for
-
-
-# LLM: 摘要只参与幂等键派生和回执指纹，不进入展示、日志或授权判断。
-# 函数用途: 生成稳定的 sha256 十六进制摘要。
-def _digest(value):
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+from .v13_store import v13_digest, v13_store_for
 
 
 # LLM: 原生安装/命令回执要求稳定操作号；同一 owner、动作和幂等键的重送必须落到同一操作。
 # 函数用途: 从 V13 调用身份派生原生可接受的操作编号。
 def _operation_id(call):
-    return "v13-" + _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:40]
+    return "v13-" + v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:40]
 
 
 # LLM: 原生命令按 channel/conversation/actor 绑定线程，重送换 request_id 不能换线程。
 # 函数用途: 为同一次幂等操作生成稳定的会话键。
 def _conversation_id(call):
     if call.idempotency_key:
-        return "v13-" + _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:32]
-    return "v13-read-" + _digest([call.owner_id, call.request_id])[:32]
+        return "v13-" + v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:32]
+    return "v13-read-" + v13_digest([call.owner_id, call.request_id])[:32]
 
 
 # LLM: 时间只来自注入时钟，保证测试与运行时看到同一结构化事实。
@@ -445,8 +437,8 @@ def _receipted(call, mutate):
 
     v13_require_access(call)
     store = v13_store_for(call)
-    identity = _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])
-    fingerprint = _digest([call.action, call.params, call.expected_revision])
+    identity = v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])
+    fingerprint = v13_digest([call.action, call.params, call.expected_revision])
     claim = uuid4().hex
 
     # LLM: claim 只标记本次执行者，不把参数或秘密存入回执；同键异参由原 Store 拒绝。

@@ -155,13 +155,6 @@ def _without_sample_links(call, rows):
         and not set(row.get('alert_ids', [])).intersection(sample_ids)]
 
 
-# LLM: 对外 helper 不写账本，输入调用身份仍经过原生授权。
-# 函数用途: 取得按 owner、space、样本过滤的集合记录。
-def load_soc_records(call, collection):
-    rows, _clean = _records(call, collection)
-    return _without_sample_links(call, rows) if collection in {'soc_cases', 'soc_feedback'} else rows
-
-
 # LLM: 反馈按时间与主键确定性选最新，未来反馈不改变历史统计。
 # 函数用途: 得到终点前每条告警的最终人工裁定。
 def effective_verdicts(feedback, *, until):

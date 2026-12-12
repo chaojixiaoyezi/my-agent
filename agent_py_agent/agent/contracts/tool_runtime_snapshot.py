@@ -97,57 +97,6 @@ class ToolRuntimeSnapshot:
         detail_scope = hot_json.dumps((digest, self.surface, grants), ensure_ascii=False, compact=True)
         _set_snapshot_schema_detail_scope_id(self, hashlib.sha256(detail_scope.encode("utf-8")).hexdigest())
 
-    def with_presentation(
-        self,
-        *,
-        loaded_tool_names: tuple[str, ...] | None = None,
-        preloaded_tool_names: tuple[str, ...] | None = None,
-        presentation_deferred_names: frozenset[str] | None | object = ...,
-        presentation_shortlist_names: frozenset[str] | None | object = ...,
-    ) -> ToolRuntimeSnapshot:
-        """Clone presentation-only fields while reusing the immutable runtime index when runtimes identity is unchanged."""
-        next_loaded = self.loaded_tool_names if loaded_tool_names is None else loaded_tool_names
-        next_preloaded = self.preloaded_tool_names if preloaded_tool_names is None else preloaded_tool_names
-        next_deferred = (
-            self.presentation_deferred_names
-            if presentation_deferred_names is ...
-            else presentation_deferred_names
-        )
-        next_shortlist = (
-            self.presentation_shortlist_names
-            if presentation_shortlist_names is ...
-            else presentation_shortlist_names
-        )
-        _validate_presentation(
-            (next_loaded, next_preloaded),
-            next_deferred,
-            next_shortlist,
-            self.available_tool_names,
-            self._runtime_by_name,
-        )
-        cloned = object.__new__(ToolRuntimeSnapshot)
-        _set_snapshot_run_id(cloned, self.run_id)
-        _set_snapshot_runtimes(cloned, self.runtimes)
-        _set_snapshot_owner_network_ceiling(cloned, self.owner_network_ceiling)
-        _set_snapshot_available_tool_names(cloned, self.available_tool_names)
-        _set_snapshot_unavailable_tools(cloned, self.unavailable_tools)
-        _set_snapshot_allowed_tools(cloned, self.allowed_tools)
-        _set_snapshot_snapshot_hash(cloned, self.snapshot_hash)
-        _set_snapshot_owner_type(cloned, self.owner_type)
-        _set_snapshot_loaded_tool_names(cloned, next_loaded)
-        _set_snapshot_preloaded_tool_names(cloned, next_preloaded)
-        _set_snapshot_presentation_deferred_names(cloned, next_deferred)
-        _set_snapshot_presentation_shortlist_names(cloned, next_shortlist)
-        _set_snapshot_catalog_specs(cloned, self.catalog_specs)
-        _set_snapshot_deferred_categories(cloned, self.deferred_categories)
-        _set_snapshot_default_deferral_enabled(cloned, self.default_deferral_enabled)
-        _set_snapshot_surface(cloned, self.surface)
-        _set_snapshot_surface_eager_names(cloned, self.surface_eager_names)
-        _set_snapshot__runtime_by_name(cloned, self._runtime_by_name)
-        _set_snapshot__unavailable_tool_names(cloned, self._unavailable_tool_names)
-        _set_snapshot_schema_detail_scope_id(cloned, self.schema_detail_scope_id)
-        return cloned
-
     @property
     def specs(self) -> tuple[ToolModelSpec, ...]:
         """Derived model specs; the runtime bindings remain the authority."""
@@ -173,22 +122,6 @@ _set_snapshot__unavailable_tool_names = slot_setter(ToolRuntimeSnapshot, "_unava
 _set_snapshot_snapshot_hash = slot_setter(ToolRuntimeSnapshot, "snapshot_hash")
 _set_snapshot_schema_detail_scope_id = slot_setter(ToolRuntimeSnapshot, "schema_detail_scope_id")
 _set_snapshot__runtime_by_name = slot_setter(ToolRuntimeSnapshot, "_runtime_by_name")
-_set_snapshot_run_id = slot_setter(ToolRuntimeSnapshot, "run_id")
-_set_snapshot_owner_network_ceiling = slot_setter(ToolRuntimeSnapshot, "owner_network_ceiling")
-_set_snapshot_runtimes = slot_setter(ToolRuntimeSnapshot, "runtimes")
-_set_snapshot_available_tool_names = slot_setter(ToolRuntimeSnapshot, "available_tool_names")
-_set_snapshot_unavailable_tools = slot_setter(ToolRuntimeSnapshot, "unavailable_tools")
-_set_snapshot_allowed_tools = slot_setter(ToolRuntimeSnapshot, "allowed_tools")
-_set_snapshot_owner_type = slot_setter(ToolRuntimeSnapshot, "owner_type")
-_set_snapshot_loaded_tool_names = slot_setter(ToolRuntimeSnapshot, "loaded_tool_names")
-_set_snapshot_preloaded_tool_names = slot_setter(ToolRuntimeSnapshot, "preloaded_tool_names")
-_set_snapshot_presentation_deferred_names = slot_setter(ToolRuntimeSnapshot, "presentation_deferred_names")
-_set_snapshot_presentation_shortlist_names = slot_setter(ToolRuntimeSnapshot, "presentation_shortlist_names")
-_set_snapshot_catalog_specs = slot_setter(ToolRuntimeSnapshot, "catalog_specs")
-_set_snapshot_deferred_categories = slot_setter(ToolRuntimeSnapshot, "deferred_categories")
-_set_snapshot_default_deferral_enabled = slot_setter(ToolRuntimeSnapshot, "default_deferral_enabled")
-_set_snapshot_surface = slot_setter(ToolRuntimeSnapshot, "surface")
-_set_snapshot_surface_eager_names = slot_setter(ToolRuntimeSnapshot, "surface_eager_names")
 
 
 def _validate_presentation(

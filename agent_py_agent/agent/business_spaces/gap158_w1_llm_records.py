@@ -12,24 +12,12 @@ import time
 from contextlib import contextmanager
 from itertools import combinations, islice
 from pathlib import Path
-from types import SimpleNamespace
 
 from ..plugin_host.errors import HostAPIError
 from ..runtime_context import current_task_attributes
 from ..runtime_db.schema import runtime_db_path
 from ..settings.parameter_changes import mask_value
-
-try:
-    from . import gap158_limits as _limits
-except ImportError:
-    # W0 未合入时仍严格使用接口契约默认值，不增加第二份配置来源。
-    _limits = SimpleNamespace(
-        LLM_RECORDS_METADATA_MAX_BYTES=4096,
-        LLM_RECORDS_AGGREGATE_DEFAULT_WINDOW_SECONDS=604800,
-        LLM_RECORDS_AGGREGATE_MAX_WINDOW_SECONDS=2678400,
-        LLM_RECORDS_AGGREGATE_MAX_MODELS=200,
-        LLM_RECORDS_PRUNE_BATCH_ROWS=500,
-    )
+from . import gap158_limits as _limits
 
 _cursor_key = os.urandom(32)
 _table_ddl = """CREATE TABLE IF NOT EXISTS llm_call_records (

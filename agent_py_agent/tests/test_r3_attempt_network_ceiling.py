@@ -41,7 +41,7 @@ def _child(agent, snapshot, **kwargs):
 def test_old_attempt_shell_and_descendants_keep_disabled_ceiling(gateway, tmp_path, request):
     agent = _resident(gateway, tmp_path, request)
     _set_network(gateway, False)
-    frozen = _snapshot(agent, "old").with_presentation(loaded_tool_names=())
+    frozen = _snapshot(agent, "old")
     assert "run_command" in frozen.available_tool_names
     _set_network(gateway, True)
     fresh = _snapshot(agent, "new")

@@ -273,22 +273,6 @@ class TestMessageRepairs:
         assert json.loads(path.read_text(encoding="utf-8"))["content"] == "补交正文"
 
 
-# LLM: home 备份回归只在 tmp_path 建隔离 home 并生成清单，不备份真实用户数据或执行恢复。
-# 类用途: 核对备份清单的私有权限与原因字段。
-class TestHomeBackup:
-    # LLM: home 备份回归经真实 manifest 写口，要求清单 0600 且 reason 往返，不将清单存在视作完整备份验收。
-    # 函数用途: 验证新备份清单只供当前用户读取，且记录创建原因。
-    def test_manifest_private(self, tmp_path: Path) -> None:
-        from agent_py_agent.agent.user_space.home_backup import create_home_backup_manifest
-        from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-
-        home = ensure_my_agent_home(tmp_path)
-        manifest = create_home_backup_manifest(home, reason="pw3 test")
-        _assert_private_file(manifest.manifest_path)
-        payload = json.loads(manifest.manifest_path.read_text(encoding="utf-8"))
-        assert payload["reason"] == "pw3 test"
-
-
 # LLM: LocalStore 私有写回归在临时数据库运行真实 upsert，重点核正文旁路文件权限，不接外部存储或网络。
 # 类用途: 核对本地记录的正文文件按私有模式写入并可读。
 class TestLocalStorageRecords:

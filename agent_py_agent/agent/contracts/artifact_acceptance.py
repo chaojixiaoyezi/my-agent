@@ -43,7 +43,7 @@ from .artifact_structured_contracts import (
 from .artifact_xlsx_contract import (
     required_columns_with_blank_values,
 )
-from .gates.document_content import document_content_quality_findings
+from .gates.document_content import _outside_workspace, document_content_quality_findings
 
 ArtifactValidator = Callable[[ArtifactAcceptanceRequest], ArtifactAcceptanceReport]
 
@@ -160,61 +160,6 @@ def _missing_report(path: Path, *, kind: str) -> ArtifactAcceptanceReport:
         location=str(path),
     )
     return ArtifactAcceptanceReport(ok=False, artifact_ref=str(path), artifact_kind=kind, findings=[finding])
-
-
-def _outside_workspace(path: Path, workspace_root: Path | None) -> bool:
-    if workspace_root is None:
-        return False
-    try:
-        path.resolve(strict=False).relative_to(Path(workspace_root).resolve(strict=False))
-        return False
-    except ValueError:
-        return True
-
-
-def validation_workspace_root_for_item(
-    item: dict[str, object],
-    path: Path,
-    workspace_root: Path,
-) -> Path:
-    resolved_path = path.expanduser().resolve(strict=False)
-    workspace = workspace_root.expanduser().resolve(strict=False)
-    if _path_is_under(resolved_path, workspace):
-        return workspace
-    return _matching_allowed_output_root(item, resolved_path, workspace) or workspace
-
-
-def _matching_allowed_output_root(item: dict[str, object], resolved_path: Path, workspace: Path) -> Path | None:
-    roots = item.get("allowed_output_roots")
-    if not isinstance(roots, list):
-        return None
-    for raw in roots:
-        root = _resolve_allowed_output_root(raw, workspace, resolved_path)
-        if root is not None and _path_is_under(resolved_path, root):
-            return root
-    return None
-
-
-def _resolve_allowed_output_root(raw: object, workspace: Path, resolved_path: Path) -> Path | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    try:
-        candidate = Path(text).expanduser()
-        root = candidate.resolve(strict=False) if candidate.is_absolute() else (workspace / candidate).resolve(strict=False)
-    except (OSError, RuntimeError):
-        return None
-    if root == resolved_path and root.suffix:
-        return root.parent
-    return root
-
-
-def _path_is_under(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def _outside_workspace_report(path: Path) -> ArtifactAcceptanceReport:
@@ -704,5 +649,4 @@ __all__ = [
     "artifact_ref_payload",
     "validate_artifact",
     "validate_html_artifact",
-    "validation_workspace_root_for_item",
 ]

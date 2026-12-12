@@ -137,7 +137,6 @@ def test_owner_maintenance_persists_archive_permission_receipt(tmp_path, monkeyp
         "action_count": 0,
     })
     monkeypatch.setattr(owner_maintenance, "_reclaim_text_vector_cache_orphans", lambda *_args: (0, ""))
-    monkeypatch.setattr(owner_maintenance, "_compact_global_indexes", lambda *_args, **_kwargs: ([], []))
 
     owner_maintenance.run_owner_retention_if_due(home, now=1.0)
 
@@ -203,7 +202,6 @@ def test_owner_maintenance_reports_archive_tighten_error(tmp_path, monkeypatch):
         "action_count": 0,
     })
     monkeypatch.setattr(owner_maintenance, "_reclaim_text_vector_cache_orphans", lambda *_args: (0, ""))
-    monkeypatch.setattr(owner_maintenance, "_compact_global_indexes", lambda *_args, **_kwargs: ([], []))
 
     def raising_tighten(*_args, **_kwargs):
         raise OSError("injected archive tighten failure")

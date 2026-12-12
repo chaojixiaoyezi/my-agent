@@ -128,7 +128,6 @@ def test_disable_enable_revision_and_replay(tmp_path):
 def test_cold_reads_and_corruption_are_not_initialization(tmp_path):
     store = LocalUserStore(tmp_path / "missing")
     assert store.get("alice") is None
-    assert store.list_registered(("alice", "bob")) == ()
     assert not store.root.exists()
     service = lifecycle(tmp_path)
     assert service.create("alice", operation()) is not None

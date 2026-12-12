@@ -127,14 +127,16 @@ def test_cli_continuation_root_thread_drift_stops_before_model(tmp_path):
 
 
 def test_cli_learning_exclusion_limits_original_ingress_and_child(tmp_path):
+    from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.conversation.learning_source import child_projection_from_parent
     from agent_py_agent.agent.user_space.owner_policy import (
         LearningExclusionEntry,
-        append_learning_exclusions,
+        append_learning_exclusions_locked,
     )
 
     agent = _agent(tmp_path)
-    append_learning_exclusions(agent.home_paths, (LearningExclusionEntry("cli-source-request"),))
+    with locked_json_path(agent.home_paths.owner_memory_policy_json):
+        append_learning_exclusions_locked(agent.home_paths, (LearningExclusionEntry("cli-source-request"),))
     bound = bind_cli_run_conversation(agent, _params(), "用户正文不取消政策排除")
     source = bound.task_attributes["learning_source"]
     assert source["can_learn"] is False
@@ -154,14 +156,16 @@ def test_cli_unreadable_learning_policy_never_grants_child_learning(tmp_path):
 
 
 def test_cli_excluded_actual_remember_preserves_original_promotion_denial(tmp_path):
+    from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.user_space.owner_policy import (
         LearningExclusionEntry,
-        append_learning_exclusions,
+        append_learning_exclusions_locked,
     )
     from agent_py_agent.tests.test_cli_run_conversation import _RememberOnceBackend
 
     agent = _agent(tmp_path)
-    append_learning_exclusions(agent.home_paths, (LearningExclusionEntry("cli-source-request"),))
+    with locked_json_path(agent.home_paths.owner_memory_policy_json):
+        append_learning_exclusions_locked(agent.home_paths, (LearningExclusionEntry("cli-source-request"),))
     agent.backend = _RememberOnceBackend()
     agent.run("请长期记住：我的阅读清单代号是雪松。", params=_params())
     candidate = agent.memory_candidates.list()[0]
