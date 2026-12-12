@@ -66,7 +66,7 @@ def _agent(root: Path, **overrides) -> SimpleAgent:
 def test_batch4_stop_scans_only_migration_eligible_termination(tmp_path, monkeypatch, kind):
     from unittest.mock import Mock
 
-    from agent_py_agent.agent.gateway_parts import standalone_stop as stop
+    from agent_py_agent.agent.gateway_parts import standalone_stop_writer as stop
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 
     paths = _paths(tmp_path)

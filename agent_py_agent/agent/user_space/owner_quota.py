@@ -34,12 +34,14 @@ from ..common.bounded_walk import (
     checkpoint_scandir as _quota_scandir,
 )
 from ..common.cancellation import ToolCancelled, cancellation_requested
+from ..common.global_write_commit import GlobalWriteCommitUnavailable
 from ..common.json_io import JsonObjectReadReport, locked_json_path, read_json_object_report
 from ..common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..common.owner_write_errors import BackgroundCommitRefused
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 
 _QUOTA_LOCK_BASENAME = ".owner-quota"
@@ -1017,9 +1019,6 @@ def _locked_owner_quota(path: Path, *, blocking: bool = True, birth_commit=None,
         raise OwnerQuotaLockContention("owner quota lock is busy") from exc
     except (OSError, RuntimeError, ValueError) as exc:
         if birth_commit is not None:
-            from ..common.global_write_commit import GlobalWriteCommitUnavailable
-            from ..conversation.background_shutdown import BackgroundCommitRefused
-
             if isinstance(exc, (GlobalWriteCommitUnavailable, BackgroundCommitRefused)):
                 raise
         raise OwnerQuotaUnavailable("owner quota lock is unavailable") from exc

@@ -21,7 +21,7 @@ from ..tooling.registry_auth import (
     snapshot_tool_grants,
 )
 from ..tooling.versioned_input_decoder import business_domain_actions, retired_tool_aliases
-from .model_capabilities import CapabilityRequest
+from .model_capabilities import DIRECT_PARENT_TOOL_AUTHORITY_ATTR, CapabilityRequest
 from .model_task import SubAgentTask
 from .utils import _merge_list
 
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 
 _DELETE_COMMAND_REQUESTS = frozenset({"rm", "rmdir", "unlink"})
 _SHELL_CAPABILITY_HINTS = frozenset({"shell", "controlled_exec"})
-DIRECT_PARENT_TOOL_AUTHORITY_ATTR = "direct_parent_tool_authority"
 _CREATION_TOOL_AUTHORITY: ContextVar[dict[str, object] | None] = ContextVar(
     "subagent_creation_tool_authority",
     default=None,

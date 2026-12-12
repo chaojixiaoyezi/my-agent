@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from ..contracts.session_search import SESSION_SEARCH_MODES
 from ..conversation.host_actor import HostActorError
 from ..local_storage.search import ThreadSearch, record_thread_id, search_records_in_thread
 from ..memory_store.daily_index import DAILY_EVENT_SOURCE_TYPE, visible_daily_hits
@@ -54,15 +55,6 @@ _SCROLL_CONTENT_CHARS = 2_000
 # 浏览当前会话历史时默认取多少条。
 _THREAD_BROWSE_DEFAULT_COUNT = 20
 _HISTORICAL_TASK_REF_STATUSES = frozenset({"done", "failed", "interrupted"})
-# 模型面与handler共用模式表，旧输入只在版本化边界转换。
-SESSION_SEARCH_MODES = {
-    "search": (("query",), ("query", "limit", "source_type")),
-    "recent": ((), ("limit", "source_type")),
-    "around": (("around_id",), ("around_id", "window", "source_type")),
-    "message": (("message_id",), ("message_id", "thread_id", "offset", "max_chars")),
-    "thread_search": (("query",), ("query", "limit", "source_type")),
-    "thread_browse": ((), ("limit", "cursor")),
-}
 try:
     from ..contracts.error_taxonomy import TOOL_SCHEMA_INVALID_MODE_COMBINATION
 except ImportError:

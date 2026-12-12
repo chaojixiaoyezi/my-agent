@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+DIRECT_PARENT_TOOL_AUTHORITY_ATTR = "direct_parent_tool_authority"
 CAPABILITY_REQUEST_OPEN_STATUS = "OPEN"
 CAPABILITY_REQUEST_TERMINAL_STATUSES = frozenset({"GRANTED", "GAP", "CLOSED"})
 CAPABILITY_REQUEST_CURRENT_STATUSES = frozenset({

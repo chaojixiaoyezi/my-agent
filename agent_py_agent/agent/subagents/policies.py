@@ -4,9 +4,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-from agent_py_agent.agent.capability import CapabilitySearchHit
-from agent_py_agent.agent.capability.config import CapabilityConfig
+from typing import TYPE_CHECKING
 
 from .model_capabilities import is_pending_capability_status
 from .models import (
@@ -23,6 +21,10 @@ from .models import (
     task_status_in,
 )
 from .reports import ActionPlanItem, DueCheckIssue, SubAgentBoardItem
+
+if TYPE_CHECKING:
+    from ..capability import CapabilitySearchHit
+    from ..capability.config import CapabilityConfig
 
 ISSUE_MISSING_WORK_ORDER_FILES = "missing_work_order_files"
 ISSUE_RUN_TIMEOUT = "run_timeout"

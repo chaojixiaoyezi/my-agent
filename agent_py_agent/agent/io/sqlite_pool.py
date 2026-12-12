@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import ClassVar
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
+from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from .sqlite_connection import TrackedSQLiteConnection
@@ -29,8 +30,6 @@ from .sqlite_connection import TrackedSQLiteConnection
 SQLITE_POOL_IDLE_TIMEOUT_SECONDS = 60
 # 借用触发的后台清退片的墙钟预算（毫秒），常规维护仍使用已配置的留存分片预算。
 SQLITE_CHECKOUT_RETIREMENT_SLICE_MS = 75
-# 一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。
-SQLITE_FDS_PER_CONNECTION_COUNT = 4
 # 为续租与控制面保留的 FD 余量：普通新连接在余量低于此数时先回收闲置连接，仍不足则延后，最后这些 FD 只给续租/控制。
 SQLITE_FD_RESERVE_COUNT = 64
 # 进程内普通 SQLite 连接准入容量的默认下界。

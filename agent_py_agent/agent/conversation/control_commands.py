@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
-from ..backends.reasoning_control import REASONING_LEVELS
+from ..backends.reasoning_levels import REASONING_LEVELS
 from ..command_catalog import (
     match_conversation_command,
     system_slash_command_name,
@@ -418,7 +418,7 @@ _EFFORT_USAGE = (f"用法：/effort [{'|'.join(REASONING_LEVELS)}|default]；/ef
 _EFFORT_WORDS = frozenset((*REASONING_LEVELS, "default", "help", "probe"))
 
 
-# LLM: 档位取值直接来自 backends/reasoning_control.REASONING_LEVELS，含 xhigh/ultra；default 清除本会话设置；probe 手动检测当前模型
+# LLM: 档位取值直接来自 backends/reasoning_levels.REASONING_LEVELS，含 xhigh/ultra；default 清除本会话设置；probe 手动检测当前模型
 #   （settings/reasoning_probe）；revert 只接一个至少 6 位的字母数字编号。current/status 视同查看。
 # 函数用途: 把 `/effort` 的各种写法解析成结构化控制（查看、设置、帮助、检测、撤销）。
 def _effort_command(trailing: object) -> ConversationControlCommand:

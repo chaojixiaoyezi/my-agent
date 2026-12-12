@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from .model_capabilities import DIRECT_PARENT_TOOL_AUTHORITY_ATTR
 from .model_task import QualityContract
 from .role_templates import (
     DIRECT_CHILD_CONTROL_TOOLS,
@@ -70,7 +71,6 @@ def _tools_within_creation_scope(tools, attributes):
         creation_snapshot_tool_grants,
         intersect_tool_grants,
     )
-    from .capability_scope import DIRECT_PARENT_TOOL_AUTHORITY_ATTR
     from .role_templates import CAPABILITY_REQUEST_TOOL, RECORD_LESSON_TOOL
 
     value = attributes.get(DIRECT_PARENT_TOOL_AUTHORITY_ATTR) if isinstance(attributes, dict) else None

@@ -18,7 +18,8 @@ from ..settings.config import load_config
 from ..settings.model_scope import deployment_model_config
 from ..settings.user_config_capability import masked_structure, user_config_path
 from ..tooling.mcp_client import MCPError, MCPServerConfig
-from ..tooling.mcp_registration import MCPProxyTool, mcp_server_facts, refresh_registered_mcp_client
+from ..tooling.mcp_registration import MCPProxyTool, refresh_registered_mcp_client
+from ..tooling.mcp_server_facts import mcp_server_facts
 from .v13_store import _page_rows, v13_store_for
 
 

@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..contracts.error_taxonomy import error_contract
+from ..contracts.session_search import SESSION_SEARCH_MODES
 
 
 # LLM: sol2分类表未集成时仅补这个已约定的参数错误；其余未知码保持原UNKNOWN_ERROR，禁止注册或热改全局表。
@@ -52,8 +53,6 @@ def decode_tool_input(name, params, *, version=2):
 # LLM: v1仍先核原字段类型和范围，再沿真实优先级选有效字段；显式mode不得混进旧语法。
 # 函数用途: 将旧会话检索的六种隐式形态转换为规范mode。
 def _session_v1(values):
-    from ..capability.session_search_tool import SESSION_SEARCH_MODES
-
     strings = {"query", "around_id", "source_type", "message_id", "thread_id"}
     bounds = {"limit": (1, 20), "window": (1, 20), "offset": (0, None),
         "max_chars": (200, 20000), "cursor": (0, None)}
