@@ -192,6 +192,7 @@ class _ProcessRecordsProjection:
     records: tuple[dict[str, object], ...]
     errors: tuple[dict[str, object], ...]
     verified_at: float
+    active_records: tuple[dict[str, object], ...]
 
 
 # 便宜检查下,距最近一次全量读取(事务 + glob + 逐文件读)超过这个秒数就无条件重读一次:
@@ -307,8 +308,10 @@ def _store_process_records_projection(
     after = _process_dir_stat_key(root)
     if before is None or after is None or after != before:
         return
+    stored = tuple(records) if take_ownership else tuple(deepcopy(record) for record in records)
     entry = _ProcessRecordsProjection(
-        stat_key=after, records=tuple(records) if take_ownership else tuple(deepcopy(record) for record in records),
+        stat_key=after, records=stored,
+        active_records=tuple(r for r in stored if r["status"] not in PROCESS_TERMINAL_STATUSES),
         errors=tuple(errors) if take_ownership else tuple(deepcopy(error) for error in errors),
         verified_at=time.time(),
     )
@@ -1338,10 +1341,11 @@ class ProcessSessionStore:
                 return _read_completion_candidate(self.root, session_id)
 
     def list_records(
-        self, *, cheap_checks: bool = True, max_entries: int | None = None, max_ms: float | None = None
+        self, *, cheap_checks: bool = True, max_entries: int | None = None, max_ms: float | None = None,
+        active_only: bool = False,
     ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
         budget = {key: value for key, value in (("max_entries", max_entries), ("max_ms", max_ms)) if value is not None}
-        records, errors = self._load_records_projection_cached(cheap_checks=True, scan_budget=budget)
+        records, errors = self._load_records_projection_cached(scan_budget=budget, active_only=active_only)
         return [deepcopy(record) for record in records], [deepcopy(error) for error in errors]
 
     def list_projection_current(self) -> bool:
@@ -1507,7 +1511,7 @@ class ProcessSessionStore:
     #   这样的结果不发布为目录投影，目录投影始终来自逐个核对过的扫描。
     # 函数用途: 复用目录内容投影，不缓存通知结论或暴露可变对象给外部。
     def _load_records_projection_cached(self, *, cheap_checks: bool = True, scan_budget: dict | None = None,
-                                        pending_only: bool = False, task_id: str = ""):
+                                        pending_only: bool = False, task_id: str = "", active_only: bool = False):
         started = time.monotonic()
         timeout = (scan_budget or {}).get("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
         hit = None if pending_only else _lookup_process_records_projection(self.root)
@@ -1518,7 +1522,7 @@ class ProcessSessionStore:
                 return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
             if (time.monotonic() - started) * 1000 >= timeout:
                 return self._incomplete_list("deadline")
-            return hit.records, hit.errors
+            return (hit.active_records if active_only else hit.records), hit.errors
         if not math.isfinite(timeout) or timeout <= 0:
             exc = ValueError("invalid process record scan budget")
             return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
@@ -1526,12 +1530,17 @@ class ProcessSessionStore:
         key = (str(self.root), pending_only, *sorted((scan_budget or {}).items()))
         if task_id:
             key += (task_id,)
-        return self._bounded_list_read(
+        records, errors = self._bounded_list_read(
             key,
             lambda: self._scan_records_projection(scan_budget=scan_budget, pending_only=pending_only, task_id=task_id),
             started + timeout / 1000,
             self._incomplete_list,
         )
+
+        # 冷读与普通查询合并后再选子集，原目录投影和共享批次不得被过滤。
+        if active_only:
+            records = [r for r in records if r["status"] not in PROCESS_TERMINAL_STATUSES]
+        return records, errors
 
     def _bounded_list_read(self, key, operation, deadline, unavailable):
         with _PROCESS_RECORDS_PROJECTION_LOCK:

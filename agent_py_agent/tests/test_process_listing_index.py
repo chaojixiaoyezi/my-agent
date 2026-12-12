@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -89,3 +90,28 @@ def test_pending_defers_uninstalled_commit(listing):
     report = store.list_pending_completion_records_report()
     assert not report.records and report.load_errors[0]["error_code"] == "PROCESS_SESSION_AUTHORITY_UNREADABLE"
     assert marker.exists()
+
+
+def test_active_projection_only_copies_nonterminal_records(listing, monkeypatch):
+    store, _, put = listing
+    put("bg-second")
+    old = time.time() - 10
+    os.utime(store.root, (old, old))
+    expected = [r for r in _full(store) if r["status"] not in storage.PROCESS_TERMINAL_STATUSES]
+    copied, clone = [], storage.deepcopy
+
+    def count(record):
+        copied.append(record["session_id"])
+        return clone(record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "deepcopy", count)
+        for _ in range(2):
+            copied.clear()
+            records, errors = store.list_records(active_only=True)
+            assert not errors and records == expected
+            assert copied == [r["session_id"] for r in expected]
+            records[0]["execution_scope"]["run_id"] = "changed"
+    assert store.list_records() == (_full(store), [])
+    store.record_path("bg-first").unlink()
+    assert store.list_records(active_only=True) == (expected[1:], [])
