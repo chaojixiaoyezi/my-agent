@@ -621,7 +621,22 @@ def _reap(paths) -> bool:
     return released
 
 
+class _InboxReapDone(Exception):
+    __slots__ = ("result",)
+
+    def __init__(self, result):
+        self.result = result
+
+
+class _InboxDueFound(Exception):
+    __slots__ = ("due",)
+
+    def __init__(self, due):
+        self.due = due
+
+
 def _reap_page(paths, limit, hints=None, slice_ms=None):
+    from ..io.verified_read_cache import read_verified_projection_keys
     from .io import _armed_request_deadline
 
     maintenance = hints is not None
@@ -634,21 +649,47 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
     wait = max(0.0, deadline - time.monotonic())
     if maintenance:
         wait = min(wait, _ledger_return_wait(paths))
-    with _connect(paths, wait=wait) as conn:
-        if conn is None:
-            return False, None
-        columns = "SELECT request_id, ticket, owner, source, pid, process_start FROM inbox_reservations"
-        due = []
-        if hints:
-            marks = ",".join("?" for _ in hints)
-            due = conn.execute(f"{columns} WHERE request_id IN ({marks})", tuple(hints)).fetchall()
-        older = conn.execute(
-            f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
-        ).fetchall()
-        due.extend(row for row in older if not hints or row[0] not in hints)
-        due = due[:limit]
-        if not due and maintenance:
-            first = conn.execute("SELECT min(probe_at) FROM inbox_reservations").fetchone()[0]
+    columns = "SELECT request_id, ticket, owner, source, pid, process_start FROM inbox_reservations"
+    due = None
+    first = None
+    if maintenance and not hints:
+        def _probe_next(_key):
+            with _connect(paths, wait=wait) as conn:
+                if conn is None:
+                    raise _InboxReapDone((False, None))
+                older = conn.execute(
+                    f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
+                ).fetchall()
+                if older:
+                    raise _InboxDueFound(older[:limit])
+                return conn.execute("SELECT min(probe_at) FROM inbox_reservations").fetchone()[0]
+
+        try:
+            first = read_verified_projection_keys(
+                _ledger(paths), ("next_probe",), _probe_next, scope=str(paths.root),
+            )["next_probe"]
+        except _InboxReapDone as done:
+            return done.result
+        except _InboxDueFound as found:
+            due = found.due
+        else:
+            if first is None or first > now:
+                return False, None if first is None else max(0.0, first - time.time())
+    if due is None:
+        with _connect(paths, wait=wait) as conn:
+            if conn is None:
+                return False, None
+            due = []
+            if hints:
+                marks = ",".join("?" for _ in hints)
+                due = conn.execute(f"{columns} WHERE request_id IN ({marks})", tuple(hints)).fetchall()
+            older = conn.execute(
+                f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
+            ).fetchall()
+            due.extend(row for row in older if not hints or row[0] not in hints)
+            due = due[:limit]
+            if not due and maintenance:
+                first = conn.execute("SELECT min(probe_at) FROM inbox_reservations").fetchone()[0]
     if not due:
         if not maintenance:
             return False, None
