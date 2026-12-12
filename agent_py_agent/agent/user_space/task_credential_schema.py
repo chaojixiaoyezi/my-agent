@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from urllib.parse import urlsplit
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
@@ -17,6 +18,29 @@ TTL_HINT = "ttl_seconds 须为 0 或 60 到 {maximum} 的整数。个人长期�
 
 class CredentialValidationError(ValueError):
     """仅供宿主公开固定的校验提示，禁止拼接参数值、路径或底层异常正文。"""
+
+
+# LLM: origin 来自结构 URL，禁止内嵌密码和片段；实际出站许可继续由原 web_fetch 网络门逐跳裁决。
+# 函数用途: 将接口 URL 规范为凭据允许发送的准确 origin。
+def credential_origin(url, *, parameter='url'):
+    # urlsplit 和 port 的异常可能带原地址或用户输入，不能直接转交工具。
+    if not isinstance(url, str):
+        raise CredentialValidationError(f'{parameter} 须为完整的 http 或 https 地址。')
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise CredentialValidationError(f'{parameter} 地址格式无效，请检查主机名和 IPv6 方括号。') from None
+    if parts.scheme not in {'http','https'} or not parts.hostname:
+        raise CredentialValidationError(f'{parameter} 须为包含主机名的完整 http 或 https 地址。')
+    if parts.username or parts.password:
+        raise CredentialValidationError(f'{parameter} 不能包含账号或密码，请只在安全卡中填写凭据。')
+    if parts.fragment:
+        raise CredentialValidationError(f'{parameter} 不能包含片段，请移除 # 及其后内容。')
+    try:
+        port = parts.port
+    except ValueError:
+        raise CredentialValidationError(f'{parameter} 端口无效，请填写 1 到 65535 的整数或省略端口。') from None
+    return f'{parts.scheme}://{parts.hostname.lower()}:{port or (443 if parts.scheme=="https" else 80)}'
 
 
 def credential_secret_fields(names: set[str], auth_config: object) -> frozenset[str]:
@@ -122,6 +146,7 @@ def _login_config(config: dict, names: set[str]) -> dict:
     allowed = {
         "url",
         "body_fields",
+        "preflight",
         "body_encoding",
         "token_path",
         "token_header",
@@ -171,7 +196,40 @@ def _login_config(config: dict, names: set[str]) -> dict:
     }
     if encoding == "form":
         result["body_encoding"] = "form"
+    if "preflight" in config:
+        result["preflight"] = _preflight_config(config["preflight"], mapping, config["url"])
     return result
+
+
+def _preflight_config(step, mapping, login_url):
+    # 登录地址由发卡和 configure 对原卡校验，预取页和 POST 必须共享该 origin。
+    if not isinstance(step, dict):
+        raise CredentialValidationError("auth_config.preflight 须为对象，请指定 url、body_field 和一个令牌来源。")
+    origin = credential_origin(step.get("url"), parameter="auth_config.preflight.url")
+    if origin != credential_origin(login_url, parameter="auth_config.url"):
+        raise CredentialValidationError("auth_config.preflight.url 必须与登录地址和原卡同源，请核对协议、主机和端口。")
+    target = step.get("body_field")
+    if not _form_key(target) or target in mapping:
+        raise CredentialValidationError("preflight.body_field 请填独立的表单字段名，不能覆盖 body_fields。")
+    sources = set(step) - {"url", "body_field"}
+    if len(sources) != 1 or not sources <= {"hidden_input", "header", "json_path"}:
+        raise CredentialValidationError("preflight 请仅指定 hidden_input、header 或 json_path 之一。")
+    source = sources.pop()
+    value = step[source]
+    if source == "json_path":
+        if not isinstance(value, list) or not 1 <= len(value) <= 8 or not all(map(_form_key, value)):
+            raise CredentialValidationError("preflight.json_path 请填 1 到 8 层的 JSON 字段名数组。")
+        value = list(value)
+    elif source == "header":
+        if not isinstance(value, str) or not _HEADER.fullmatch(value) or value.lower() in {"cookie", "set-cookie"}:
+            raise CredentialValidationError("preflight.header 请填令牌响应头名，例如 X-CSRF-Token，不能使用 Cookie。")
+    elif not _form_key(value):
+        raise CredentialValidationError("preflight.hidden_input 请填隐藏输入框的 name。")
+    return {"url": step["url"], "body_field": target, source: value}
+
+
+def _form_key(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", value) is not None
 
 
 # LLM: 签名只读取准确声明的原始字段和本次 HTTP 请求事实，输出固定头；不会提供签名 oracle 给任意目标。

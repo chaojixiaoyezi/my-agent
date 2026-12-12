@@ -38,6 +38,7 @@ from agent_py_agent.tests.ctxopt_c7_contract_snapshot import (
 # M01 review: request_credentials adds optional auth_config.body_encoding json|form plus description text (FC1, fa2e6ebf8).
 # 发卡拒绝新增宿主专用提示，提供方投影不变。有效期仍只接受 0 或 60 到 31536000，数值边界单列以保留超界提示。
 # R3-1 空间凭据池：request_credentials 只新增可选 alias(系统别名)/expiry_warning_seconds，credential_name 说明去掉“本人优先”；其余结构零改。
+# 两步登录新增可选 auth_config.preflight，保留表单编码和浏览器入口。
 _SCHEMA_HASHES = {
     **_SCHEMA_HASHES,
     # 精简派工、进度与目标说明，派工哈希直接覆盖含审核字段的完整原生定义。
@@ -48,7 +49,7 @@ _SCHEMA_HASHES = {
     # 技能检索和审计只精简中文说明，结构约束与游标语义保持不变。
     'skill_search': 'a600a76616279d5e4c9dde1ffa0de5d083a3b414cf3050b7a7257e757878aec6',
     'audit_records': '671f12ba14664cf9368fcb4f28a5366f6428cfc8675357b1c0382bdd1a8b9cda',
-    'request_credentials': '80e1e94c05116365637f49346e5ef8e1f3612a4047f4c66ae1c2808afcfb1324',
+    'request_credentials': '425bdbd261431ec57cebe3aa912f880b019cd8077e9d946631a0d5da5386a7c6',
     'update_goal': 'f9156b55a894e257e2111fc5193b3d6dd406e01e5546b65e5f361feba1476e41',
     # 打包格式和双语提示移入 declaration，供 schema_request 按字段读取。
     'package_build': '549103e839535678b535b1ba5e6fcb7dda082f2c28a66bbd4bda57da1012e15e',
@@ -65,7 +66,7 @@ _DESCRIPTION_HASHES = {
     'skill_search': '72f0664286f9fc4e6e8675c6c38b2bdcc77f63fa4bcadbac41128c747ff8c182',
     'remember': 'ffca44e00346e6369415f45d0673fa9585f247ef8c6c702c9fd1754de7d7c206',
     'create_subagents': 'ad176f66559221beea4c8c0dde2348086bdecda95d3d7ff74b942b4d9dd89521',
-    'request_credentials': '59f5069852b823aac89e6527934a5941aa5679bab8dbc88706ff7c4b995d53b4',
+    'request_credentials': '12e3922caf0e15e3281e12f2e0c621021a817d2a4f12f5a0afbd9518799b4dae',
     'audit_records': '1ceff33be0da344da95719da2845095ee1919ed2eec7d6b1ce8fd9336a83ee81',
 }
 
@@ -252,3 +253,16 @@ def test_create_review_hint_is_optional_and_does_not_open_legacy_shape(name):
     current['items'][0]['review_requirement_id'] = 'requirement'
     current['items'][0]['trusted_review'] = True
     assert not validate_tool_input(current, schema).ok
+
+# p2-desc + broker-b2（12-11 合并）：按真模型测试收紧说明；request_credentials 增加 preflight 两步登录。
+_SCHEMA_HASHES = {
+    **_SCHEMA_HASHES,
+    'request_credentials': 'd01d40675b93c6f1fa22bdd308f655e78057d5ec5abc2b51d3fdd4f418b639e8',
+}
+_DESCRIPTION_HASHES = {
+    **_DESCRIPTION_HASHES,
+    'create_subagents': '401587150a826337d30bc785eb34633f55bc569224e86e25c09007f0f17cfd53',
+    'task_progress': '94d82078e87c120893bf3a7eeb0b0da2d7e6ad3253b5ac592903c46595bdb4a5',
+    'remember': '76559007c2450169afa2b3bdafce8c7743ea7ec0b67673240f7acbe9c258a234',
+    'request_credentials': 'a8f0810f612fcfd6472079020ecf32e2c19b764844b76b4c5ad159f58d38cfec',
+}

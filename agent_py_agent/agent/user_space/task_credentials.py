@@ -39,6 +39,7 @@ from .task_credential_schema import (
     credential_auth_config,
     credential_fields,
     credential_header_name,
+    credential_origin,
     credential_ready_expired,
     credential_seconds,
     credential_secret_fields,
@@ -53,29 +54,6 @@ def _cipher(home, *, existing_only=False):
     from cryptography.fernet import Fernet
     key = hmac.digest(interaction_key(home, create=not existing_only), b'task-credentials.v1', 'sha256')
     return Fernet(base64.urlsafe_b64encode(key))
-
-
-# LLM: origin 来自结构 URL，禁止内嵌密码和片段；实际出站许可继续由原 web_fetch 网络门逐跳裁决。
-# 函数用途: 将接口 URL 规范为凭据允许发送的准确 origin。
-def credential_origin(url, *, parameter='url'):
-    # urlsplit 和 port 的异常可能带原地址或用户输入，不能直接转交工具。
-    if not isinstance(url, str):
-        raise CredentialValidationError(f'{parameter} 须为完整的 http 或 https 地址。')
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        raise CredentialValidationError(f'{parameter} 地址格式无效，请检查主机名和 IPv6 方括号。') from None
-    if parts.scheme not in {'http','https'} or not parts.hostname:
-        raise CredentialValidationError(f'{parameter} 须为包含主机名的完整 http 或 https 地址。')
-    if parts.username or parts.password:
-        raise CredentialValidationError(f'{parameter} 不能包含账号或密码，请只在安全卡中填写凭据。')
-    if parts.fragment:
-        raise CredentialValidationError(f'{parameter} 不能包含片段，请移除 # 及其后内容。')
-    try:
-        port = parts.port
-    except ValueError:
-        raise CredentialValidationError(f'{parameter} 端口无效，请填写 1 到 65535 的整数或省略端口。') from None
-    return f'{parts.scheme}://{parts.hostname.lower()}:{port or (443 if parts.scheme=="https" else 80)}'
 
 
 # LLM: 引用只能是不可穿越目录的宿主编号；这不是新工作区，所有读写仍在 H2 私密目录。
