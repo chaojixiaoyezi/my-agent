@@ -7,11 +7,19 @@ import os
 import shutil
 import sqlite3
 import stat
-import sys
 import uuid
+from contextlib import ExitStack
 from dataclasses import fields, replace
+from pathlib import Path
 
-from ..common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    _openat_directory,
+    _supports_dir_fd,
+    ensure_private_dir,
+    open_directory_beneath,
+    read_bytes_beneath,
+)
 from . import (
     _FATAL_ASSET_READ_ERRORS,
     MAX_ASSET_BYTES,
@@ -93,42 +101,105 @@ def _logic_ref(record):
     return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
 
 
-# 函数用途: 校验无符号链接后递归清理脚本持久化抽屉目录 <owner_home>/script_data/<script_id>/。
-def remove_script_drawer(owner_home: os.PathLike | str, script_id: str) -> bool:
-    from pathlib import Path
+class ScriptDrawerError(ValueError):
+    def __init__(self, code: str, message: str):
+        self.error_code = code
+        super().__init__(message)
 
-    safe_asset_id(script_id)
-    base = Path(owner_home).absolute() / "script_data"
-    try:
-        base_stat = base.lstat()
-    except FileNotFoundError:
-        return False
-    if stat.S_ISLNK(base_stat.st_mode) or not stat.S_ISDIR(base_stat.st_mode):
-        raise ValueError("script_data 路径无效")
-    drawer = base / script_id
-    try:
-        drawer_stat = drawer.lstat()
-    except FileNotFoundError:
-        return False
-    if stat.S_ISLNK(drawer_stat.st_mode) or not stat.S_ISDIR(drawer_stat.st_mode):
-        raise ValueError("script_data 脚本目录无效")
-    root = drawer.resolve(strict=False)
 
-    def _on_err(func, target, _exc_info):
+def _portable_drawer_identity(drawer: Path, *, create: bool = False) -> tuple[tuple[int, int], ...]:
+    # 无 dir_fd 的平台逐层复核，创建下一级前也要拒绝 Windows 目录联接。
+    owner = drawer.parent.parent
+    identities = []
+    for path in (owner, drawer.parent, drawer):
+        if create and path != owner:
+            ensure_private_dir(path, canonical_root=owner)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or path.is_junction():
+            raise NoFollowPathError("脚本数据目录含链接或非目录")
+        identities.append((info.st_dev, info.st_ino))
+    return tuple(identities)
+
+
+def prepare_script_drawer(owner_home: Path, script_id: str, stack: ExitStack):
+    """创建或打开抽屉，保留原目录身份至运行结束，供沙箱准备和启动前复核。"""
+    parts = ("script_data", safe_asset_id(script_id))
+    drawer = owner_home.joinpath(*parts)
+    use_fd = _supports_dir_fd()
+    try:
+        if use_fd:
+            observed = []
+            fd = open_directory_beneath(owner_home, parts, create=True, observations=observed)
+            stack.callback(os.close, fd)
+            expected = tuple(observed)
+        else:
+            expected = _portable_drawer_identity(drawer, create=True)
+    except OSError as exc:
+        raise ScriptDrawerError(
+            "SCRIPT_DRAWER_UNAVAILABLE",
+            "无法安全打开脚本数据目录，脚本未启动。请确认目录可访问且各级都不是链接后重试。",
+        ) from exc
+
+    def verify():
         try:
-            target_path = Path(target)
-            parent = target_path.parent
-            if (parent == root or root in parent.parents) and not parent.is_symlink():
-                os.chmod(parent, 0o700)
-            if not target_path.is_symlink():
-                os.chmod(target_path, 0o700)
-            func(target)
-        except OSError:
-            pass
+            if use_fd:
+                os.close(open_directory_beneath(owner_home, parts, expected_identities=expected))
+            elif _portable_drawer_identity(drawer) != expected:
+                raise NoFollowPathError("脚本数据目录身份变化")
+        except OSError as exc:
+            raise ScriptDrawerError(
+                "SCRIPT_DRAWER_CHANGED",
+                "脚本数据目录已变化或无法复核，脚本未启动。请确认原数据目录已恢复后重试。",
+            ) from exc
 
-    callback = {"onexc": _on_err} if sys.version_info >= (3, 12) else {"onerror": _on_err}
-    shutil.rmtree(drawer, **callback)
-    return not drawer.exists()
+    return drawer, verify
+
+
+def remove_script_drawer(owner_home: os.PathLike | str, script_id: str) -> bool:
+    """只删除已核验的 script_data 父目录下的一个抽屉。"""
+    safe_asset_id(script_id)
+    owner = Path(owner_home).absolute()
+    if not _supports_dir_fd():
+        drawer = owner / "script_data" / script_id
+        try:
+            _portable_drawer_identity(drawer)
+        except FileNotFoundError:
+            return False
+        shutil.rmtree(drawer)
+        return True
+
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise NoFollowPathError("当前平台不支持按目录描述符安全删除脚本数据")
+    try:
+        parent = open_directory_beneath(owner, ("script_data",), require_dir_fd=True)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            target = os.stat(script_id, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(target.st_mode):
+            raise ValueError("script_data 脚本目录无效")
+
+        def retry_readonly(func, path, exc):
+            # 只修复已打开的抽屉内父目录，不对可被换掉的路径或硬链接文件 chmod。
+            parts = Path(path).parts
+            if (not isinstance(exc, PermissionError) or func not in (os.unlink, os.rmdir)
+                    or len(parts) < 2 or parts[0] != script_id or ".." in parts):
+                raise exc
+            with ExitStack() as stack:
+                current = parent
+                for part in parts[:-1]:
+                    current = _openat_directory(current, part)
+                    stack.callback(os.close, current)
+                os.fchmod(current, 0o700)
+                func(parts[-1], dir_fd=current)
+
+        shutil.rmtree(script_id, dir_fd=parent, onexc=retry_readonly)
+        return True
+    finally:
+        os.close(parent)
 
 
 # LLM: 每个写操作共用根锁及原集合锁；workspace仅用于读取覆盖，写入必须显式指定，路径不从投影恢复。

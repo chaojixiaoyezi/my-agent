@@ -1105,6 +1105,9 @@ def _runtime_error_message(
         return f'脚本已停用："{script_id}" 当前处于停用状态。{hint}'
     if code == "ENTRYPOINT_MISSING":
         return f'脚本代码缺失：固定脚本 "{script_id}" 的入口代码文件不存在或为空，未启动。请用 scripts save 重新保存。'
+    # 运行器给出的合同诊断含缺失键或类型，不让脚本自己打印的进度覆盖它。
+    if message := escalation.get("error_message"):
+        return str(message)
     detail = stderr_tail.strip()
     if detail:
         # 摘要只取 stderr 最后一行（通常是异常或脚本写的失败原因）：回溯中间行带内部临时路径和 ^~ 标记，
@@ -1467,6 +1470,7 @@ def execute_fixed_script(
         if "require_json_output" in runner_params or any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in runner_params.values()
         ):
+            # 固定脚本允许纯文本或静默，实际绑定版本的输出声明由运行器强制执行。
             run_options = {"require_json_output": False}
 
     try:

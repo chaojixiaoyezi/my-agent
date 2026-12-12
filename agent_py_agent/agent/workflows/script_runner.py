@@ -31,7 +31,7 @@ from ..assets.descriptor import (
 )
 from ..assets.revision_history import AssetHistoryError, materialize_script
 from ..assets.script_effects import classify_started_failure, script_effects
-from ..assets.script_store import ScriptStore
+from ..assets.script_store import ScriptDrawerError, ScriptStore, prepare_script_drawer
 from ..attempt.egress_broker import SandboxEgressPlan, plan_sandbox_egress
 from ..attempt.sandbox import (
     AttemptExecutionSandbox,
@@ -45,7 +45,7 @@ from ..common.credential_artifact_paths import (
     is_blocked_credential_debug_path,
     path_contains_credential_echo,
 )
-from ..common.log_redaction import redact_sensitive_value
+from ..common.log_redaction import redact_sensitive_output_text, redact_sensitive_value
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
@@ -1124,6 +1124,8 @@ def _recheck_before_launch(cred_leases: tuple[ScriptCredentialLease, ...], captu
     staging_network_check = capture.get('staging_network_check')
     if staging_network_check is not None:
         staging_network_check()
+    if drawer_check := capture.get('drawer_check'):
+        drawer_check()
 
 
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
@@ -1241,13 +1243,16 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
             # 排队等名额就耗尽了期限：进程没有启动，按未启动的超时交回（started 保持未置位）。
             capture['error_code'] = 'SCRIPT_TIMEOUT'
             return None, '', f'timeout waiting for subprocess admission ({exc})', 'SCRIPT_TIMEOUT', {}
-        if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
+        stderr_size = os.fstat(stderr.fileno()).st_size
+        if os.fstat(stdout.fileno()).st_size + stderr_size > MAX_OUTPUT_BYTES:
             error = error or 'SCRIPT_OUTPUT_LIMIT'
         capture['error_code'] = error
         stdout.seek(0)
-        stderr.seek(0)
         raw_out = stdout.read(MAX_OUTPUT_BYTES)
-        raw_err = stderr.read(PREVIEW_CHARS * 4)
+        # 预算内保留完整上下文，脱敏后再分别截取首尾，避免把跨截断点的凭据拆开。
+        # 超限进程也只从文件末尾回读至多一个输出预算。
+        stderr.seek(max(0, stderr_size - MAX_OUTPUT_BYTES))
+        raw_err = stderr.read(MAX_OUTPUT_BYTES)
         if cred_redaction is not None:
             from ..tooling.host_output_redaction import HostOutputStreamRedactor
 
@@ -1814,14 +1819,9 @@ class ScriptRunner:
         clock = time.monotonic()
         root = self.owner_home / 'tmp' / 'script_exec'
         ensure_private_dir(root, canonical_root=self.owner_home)
-        drawer_base = self.owner_home / 'script_data'
-        ensure_private_dir(drawer_base, canonical_root=self.owner_home)
-        drawer_dir = drawer_base / script_id
-        ensure_private_dir(drawer_dir, canonical_root=self.owner_home)
         staging_root = Path(tempfile.mkdtemp(prefix=f'{script_id}_', dir=root))
         folder = staging_root
         capture['scratch_folder'] = folder
-        capture['drawer_dir'] = drawer_dir
         ds_runtime = None
         cred_stack = ExitStack()
         cred_files: list = []
@@ -1829,6 +1829,9 @@ class ScriptRunner:
         # 出站规划持有路由租约：脚本进程组由 _execute 回收后，在本上下文退出时释放。
         egress: SandboxEgressPlan | None = None
         try:
+            drawer_dir, drawer_check = prepare_script_drawer(self.owner_home, script_id, cred_stack)
+            capture['drawer_dir'] = drawer_dir
+            capture['drawer_check'] = drawer_check
             history = script_history_record(self.owner_home, script_id, self.workspace_root)
             if history is not None:
                 try:
@@ -1928,6 +1931,7 @@ class ScriptRunner:
             system_read_roots = system_read_roots_for_platform() if exact_read_scope and sys.platform in ('darwin', 'linux') else ()
             if exact_read_scope and interpreter == 'python3':
                 runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(executable))
+            drawer_check()
             if exact_read_scope:
                 _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, *ds_runtime.read_roots),
                                            self.owner_scope_root, self.agent_home_root)
@@ -2082,7 +2086,6 @@ class ScriptRunner:
         cred_entries = _normalized_runner_cred_entries(self)
         cred_leases = tuple(lease for _target, lease in cred_entries)
         has_cred = bool(cred_leases)
-        parse_envelope = _parse_result_envelope if require_json_output else _parse_flexible_script_output
         # 每次启动尝试在第一道启动前闸门之前取得唯一 launch_id；重试同一逻辑任务会得到新值，不能用可重现的 run_id 代替。
         launch_id = uuid.uuid4().hex
         started_at, timer = time.time(), time.monotonic()
@@ -2099,6 +2102,10 @@ class ScriptRunner:
             inputs = payload({} if inputs is None else inputs)
             with self._prepare(script_id, inputs, timeout_seconds, override_data_sources, network_access, capture=capture) as prepared:
                 metadata, sources, execution = prepared
+                # 工具初查后脚本可能已更新。两条解析路径都以本次绑定的代码和输出合同为准。
+                contract = metadata.get('io_contract', {})
+                strict_output = require_json_output or any(output_contract_fields(contract))
+                parse_envelope = _parse_result_envelope if strict_output else _parse_flexible_script_output
                 # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
                 drawer = DrawerSecretGuard(self.owner_home, script_id) if capture.get('cred_lease_materials') else None
@@ -2117,7 +2124,7 @@ class ScriptRunner:
                 scratch_folder = Path(capture.get('scratch_folder') or execution[1])
                 if capture.get('run_out_target') is not None and not error and exit_code == 0 and not cleanup:
                     capture['phase'] = 'finalize'
-                    output, intents, error = parse_envelope(stdout, metadata.get('io_contract', {}))
+                    output, intents, error = parse_envelope(stdout, contract)
                     envelope_parsed = True
                     if not error:
                         if has_cred:
@@ -2136,7 +2143,7 @@ class ScriptRunner:
                 error = 'SCRIPT_EXIT_NONZERO'
             if not error and not envelope_parsed:
                 capture['phase'] = 'finalize'
-                output, intents, error = parse_envelope(stdout, metadata.get('io_contract', {}))
+                output, intents, error = parse_envelope(stdout, contract)
             if cleanup:
                 error = error or 'SCRIPT_CLEANUP_ERROR'
             if not error:
@@ -2183,7 +2190,7 @@ class ScriptRunner:
                 error = 'SCRIPT_REVISION_DRIFT'
             if isinstance(exc, AssetDisabledError):
                 error = exc.error_code
-            if isinstance(exc, (ScriptInputTransportError, ManagedOwnerGenerationError, RunOutError)):
+            if isinstance(exc, (ScriptInputTransportError, ScriptDrawerError, ManagedOwnerGenerationError, RunOutError)):
                 error = exc.error_code
             stderr = str(exc)
             execution_error = {'exception_type': type(exc).__name__, 'errno': getattr(exc, 'errno', None), 'message': str(exc)}
@@ -2224,6 +2231,8 @@ class ScriptRunner:
                     inputs = turn_red.redact_value(inputs)
                     sources = turn_red.redact_value(sources)
                     delivery_receipts = list(turn_red.redact_value(delivery_receipts))
+        if stderr and not has_cred:
+            stderr = redact_sensitive_output_text(stderr)
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
         # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
         #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。
@@ -2240,7 +2249,9 @@ class ScriptRunner:
                    'io_contract': metadata.get('io_contract', {})}
         if cleanup:
             context['cleanup_error'] = cleanup
-        if contract_message := output_contract_error_message(error, output, metadata.get('io_contract', {}), stdout=stdout):
+        if error in ('SCRIPT_DRAWER_UNAVAILABLE', 'SCRIPT_DRAWER_CHANGED'):
+            context['error_message'] = stderr
+        elif contract_message := output_contract_error_message(error, output, metadata.get('io_contract', {}), stdout=stdout):
             context['error_message'] = contract_message
         if execution_error:
             context['execution_error'] = execution_error
