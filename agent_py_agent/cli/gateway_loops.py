@@ -119,6 +119,7 @@ from ..agent.settings.thread_model_selection import (
 from ..agent.user_space.owner_maintenance import (
     OwnerMaintenanceResult,
     owner_maintenance_due,
+    owner_maintenance_target,
     owner_retention_maintenance_at,
     run_owner_retention_if_due,
 )
@@ -2813,6 +2814,12 @@ class _OwnerWakeHints:
         )
 
         current = time.time()
+        with owner_maintenance_target(home, writing=False) as current_owner:
+            if not current_owner:
+                with self._notice_lock:
+                    if not self._closed:
+                        self._publish(owner, "maintenance", None)
+                return
         marker = _read_fts_maintenance_state(_maintenance_state_path(Path(home)))
         due = owner_retention_maintenance_at(home, now=current, marker=marker)
         if due is not None:
@@ -6403,9 +6410,14 @@ class _GatewayOwnerMaintenanceController:
             self._scheduler_history_scoped.pop(key, None)
             return
         scoped_home = home_paths_with_owner(self._base_home, owner)
+
+        def advance():
+            # 历史续片也会刷新资产用量，不受 retention 到期与否控制。
+            with owner_maintenance_target(scoped_home.owner_home_dir) as current_owner:
+                return current_owner and self._advance_scheduler_history(scoped_home)
+
         catching_up = _commit_gateway_background(
-            getattr(self, "_shutdown_control", None),
-            lambda: self._advance_scheduler_history(scoped_home),
+            getattr(self, "_shutdown_control", None), advance,
             owner=identity.owner_id, watermark="scheduler_history_index",
         )
         # 每个续片机会轮到队尾，已登记的大欠账不会被刚发现的 owner 挤掉。

@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -128,12 +129,14 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
         require_agent_managed_owner_generation(agent, "request_admission")
     except Exception:
         return None
-    _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
-    _advance_cli_storage_migration(home, now=now, config=getattr(agent, "config", None))
-    refresh_owner_asset_usage(agent, home, now=now)
-    # 固化候选与修复任务（S5）：紧跟使用账刷新，同一间隔；不调用模型，故障内部隔离。
-    refresh_owner_asset_candidates(agent, home, now=now)
-    run_owner_description_backfill(agent, home, now=now)
+    with owner_maintenance_target(home.owner_home_dir) as current_owner:
+        if not current_owner:
+            return None
+        _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
+        _advance_cli_storage_migration(home, now=now, config=getattr(agent, "config", None))
+        refresh_owner_asset_usage(agent, home, now=now)
+        refresh_owner_asset_candidates(agent, home, now=now)
+        run_owner_description_backfill(agent, home, now=now)
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
@@ -374,10 +377,53 @@ def advance_scheduler_history_slice(
     return SchedulerHistoryMaintenance(checkpoint, progressed, logged_at, error)
 
 
+@contextmanager
+def owner_maintenance_target(owner_home: str | Path, *, writing: bool = True):
+    """发现页可能过期。实际写片沿原账号事务复核注册状态与目录身份，不在归档后补建家目录。"""
+    home = Path(owner_home)
+    if home.parent.parts[-2:] != ("owners", "local") or home.name == "main":
+        yield True
+        return
+    if not home.is_dir():
+        yield False
+        return
+
+    from ..plugin_host.errors import HostAPIError
+    from ..plugin_host.owner_context import validate_local_user_id
+    from .local_user_store import LocalUserStore
+
+    try:
+        uid = validate_local_user_id(home.name)
+    except HostAPIError:
+        # 非注册表编号的旧本地 owner 仍沿原维护语义。
+        yield True
+        return
+    store = LocalUserStore(home.parents[2])
+    record = store.read_record(uid)
+    if record is None:
+        # 历史普通本地 owner 可能从未登记，不能给只读发现创建账号锁或跳过其存量维护。
+        yield store.deletion_receipt(uid) is None and home.is_dir()
+        return
+    with store.locked(("local_users", f"{uid}.json")) if writing else nullcontext():
+        if writing:
+            record = store.read_record(uid)
+        if record is None or record["user"]["status"] not in {"enabled", "disabled"}:
+            yield False
+            return
+        try:
+            identity = store.directory_identity(("owners", "local", uid))
+        except FileNotFoundError:
+            identity = None
+        yield identity is not None and identity == record["provision"].get("home_identity")
+
+
 def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -> bool:
     from ..local_storage.fts_upgrade import next_upgrade_at
 
     home = Path(owner_home)
+    with owner_maintenance_target(home, writing=False) as current_owner:
+        if not current_owner:
+            return False
     current = float(now if now is not None else time.time())
     previous = _read_fts_maintenance_state(_maintenance_state_path(home))
     maintenance_fence(previous)
@@ -723,6 +769,13 @@ def run_owner_retention_if_due(
     current = float(now if now is not None else time.time())
     if not owner_maintenance_due(home.owner_home_dir, now=current):
         return OwnerMaintenanceResult(False, 'not_due')
+    with owner_maintenance_target(home.owner_home_dir) as current_owner:
+        if not current_owner:
+            return OwnerMaintenanceResult(False, 'not_due')
+        return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+
+
+def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config):
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with locked_json_path(state_path):
@@ -1402,6 +1455,7 @@ def _timestamp(value: object) -> float:
 __all__ = [
     "OwnerMaintenanceResult",
     "owner_maintenance_due",
+    "owner_maintenance_target",
     "owner_retention_maintenance_at",
     "run_owner_retention_if_due",
     "owner_lock_sidecar_dirs",
@@ -1652,10 +1706,13 @@ def advance_requested_candidate_index(base_home, config, commit_owner, *, on_cor
     from ..memory_store.candidate_index_repair import step
 
     def advance(home):
-        report = _advance_candidate_read_index(
-            home, lambda operation: commit_owner(home.owner_id, operation), config=config, raise_on_error=True,
-        )
-        return report is None or not report['pending']
+        with owner_maintenance_target(home.owner_home_dir) as current_owner:
+            if not current_owner:
+                return True
+            report = _advance_candidate_read_index(
+                home, lambda operation: commit_owner(home.owner_id, operation), config=config, raise_on_error=True,
+            )
+            return report is None or not report['pending']
 
     return step(base_home, advance, on_corrupt=on_corrupt)
 

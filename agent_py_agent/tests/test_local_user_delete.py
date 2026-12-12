@@ -239,6 +239,12 @@ def test_legacy_child_and_session_rows_prevent_archival_until_terminal(admin):
     assert result.ok, result.output
 
 
+def _stale_home(agent, store):
+    from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
+
+    return home_paths_with_owner(agent.home_paths, store.owner_home("alpha"))
+
+
 def _interrupt_delete(monkeypatch, tool, stage):
     """在正式删除流程的耐久边界中断一次，不改写账号或目录身份。"""
     method = getattr(LocalUserLifecycle, stage)
@@ -253,6 +259,67 @@ def _interrupt_delete(monkeypatch, tool, stage):
         failure = _delete(tool)
     assert not failure.ok and failure.error_code == "STORE_UNAVAILABLE"
     return failure
+
+
+def test_stale_maintenance_cannot_recreate_deleted_home(admin, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        owner_maintenance_due,
+        run_owner_retention_if_due,
+    )
+    from agent_py_agent.tests.test_gateway_owner_maintenance import _controller_for
+
+    agent, store, tool = admin
+    stale = _stale_home(agent, store)
+    identity = store.owner_home("alpha").identity
+    assert _delete(tool).ok
+    due = owner_maintenance_due(stale.owner_home_dir)
+    report = run_owner_retention_if_due(stale)
+    _controller_for(agent.home_paths, monkeypatch)._run_scoped_owner(identity, 200_000, [])
+    assert not due and not report.ran and not stale.owner_home_dir.exists()
+    assert tool.execute({"action": "create_user", "user_id": "alpha"}).ok
+    assert store.require_enabled("alpha")
+
+
+def test_delete_after_due_probe_is_rechecked_before_maintenance_write(admin, monkeypatch):
+    from agent_py_agent.agent.user_space import owner_maintenance
+
+    agent, store, tool = admin
+    stale = _stale_home(agent, store)
+    due = owner_maintenance.owner_maintenance_due
+
+    def select_then_delete(path, *, now):
+        assert due(path, now=now)
+        assert _delete(tool).ok
+        return True
+
+    monkeypatch.setattr(owner_maintenance, "owner_maintenance_due", select_then_delete)
+    report = owner_maintenance.run_owner_retention_if_due(stale)
+    assert not report.ran and not stale.owner_home_dir.exists()
+    assert store.get("alpha") is None
+
+
+def test_deleting_never_runs_maintenance_before_move(admin, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        owner_maintenance_due,
+        run_owner_retention_if_due,
+    )
+    from agent_py_agent.tests.test_gateway_owner_maintenance import _controller_for
+
+    agent, store, tool = admin
+    home = _stale_home(agent, store)
+    assert owner_maintenance_due(home.owner_home_dir)
+    _interrupt_delete(monkeypatch, tool, "_archive_home")
+    assert not owner_maintenance_due(home.owner_home_dir)
+    assert not run_owner_retention_if_due(home).ran
+    history = home.owner_scheduler_history_jsonl
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.touch()
+    controller = _controller_for(agent.home_paths, monkeypatch)
+    calls = []
+    monkeypatch.setattr(controller, "_advance_scheduler_history", lambda home: calls.append(home))
+    controller._run_scoped_owner(store.owner_home("alpha").identity, 200_000, [])
+    assert not calls and not (home.owner_data_dir / "maintenance.json").exists()
+    assert _delete(tool).ok
 
 
 def test_v1_deleting_record_is_readable_as_suspended(admin, monkeypatch):
