@@ -38,7 +38,6 @@ from ..assets.descriptor import (
     execution_definition_ref,
 )
 from ..assets.script_store import ScriptStore, _logic_ref
-from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
 from .input_schema import validate_tool_input
@@ -68,7 +67,7 @@ _SCRIPTS_DESCRIPTION = (
 )
 
 
-# 函数用途: 串行化同 Owner 同类资产的管理写动作；只读与 run 动作不持定义目录锁（workflows_tool 仍复用本函数）。
+# 只有保存和删除需要串行修改同一用户的脚本定义。
 def _dispatch(tool, params, *, context=None):
     from ..workflows.datasource_runtime import _ASSET_IM_NOTIFIER, bind_asset_im_notifier
 
@@ -79,33 +78,9 @@ def _dispatch(tool, params, *, context=None):
         else nullcontext()
     )
     action = params["action"]
-    wants_context = (
-        params.get("credential_ref") is not None
-        or params.get("credential_target") is not None
-        or params.get("credentials") is not None
-        or action in ("run", "settle_run")
-    )
-    dispatch_kwargs = {"context": context} if (context is not None and wants_context) else {}
-    readonly_or_run = (
-        "find",
-        "view",
-        "list",
-        "get",
-        "preview",
-        "run",
-        "resume",
-        "inspect_run",
-        "check_sources",
-        "versions",
-        "diff",
-        "impact",
-        "status",
-        "complete_draft",
-        "promote",
-        "reject_candidate",
-    )
+    dispatch_kwargs = {"context": context} if context is not None and action == "run" else {}
     with ctx:
-        if action in readonly_or_run:
+        if action in _SCRIPTS_READ_ACTIONS or action == "run":
             return tool._dispatch(params, **dispatch_kwargs)
         tool.owner_home.mkdir(parents=True, exist_ok=True)
         collection = tool.model_spec.name
@@ -113,21 +88,7 @@ def _dispatch(tool, params, *, context=None):
 
         _verify_directory_beneath(tool.owner_home, (collection,), create=True)
         with locked_json_path(tool.owner_home / collection / ".tool-actions"):
-            if collection == "scripts":
-                return tool._dispatch(params, **dispatch_kwargs)
-            summary = params.get("summary_line", "")
-            if action == "promote_draft":
-                summary = "promoted_from_draft=" + params["draft_id"]
-            with version_operation(
-                summary_line=summary,
-                restored_from=params.get("to_version") if action == "rollback" else None,
-            ) as state:
-                data = tool._dispatch(params, **dispatch_kwargs)
-                return (
-                    {**data, "version_recording": state["recording"]}
-                    if isinstance(data, dict) and state["recording"]
-                    else data
-                )
+            return tool._dispatch(params, **dispatch_kwargs)
 
 
 # 函数用途: 校验注入的 Store 或 Runner 与工具 Owner 一致。
