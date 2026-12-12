@@ -380,29 +380,29 @@ class WebSearchTool(BaseTool):
         self.network_egress_policy = None
         self.model_spec = ToolModelSpec(
             name="web_search",
-            description="按关键词搜索公开网页，返回结构化候选来源 URL、标题和摘要。",
+            description="搜网页链接、标题和摘要。域名筛选互斥，正文用 web_fetch。",
             input_schema={
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "必填，普通搜索关键词；只作为搜索引擎查询，不从自然语言推断任务事实。",
+                        "description": "公开搜索词",
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": self.max_results,
-                        "description": f"最多返回多少条候选结果，范围 1-{self.max_results}。",
+                        "description": "结果数上限",
                     },
                     "allowed_domains": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "只保留这些域名及其子域名；不能和 blocked_domains 同时使用。",
+                        "description": "仅这些域名及子域",
                     },
                     "blocked_domains": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "排除这些域名及其子域名；不能和 allowed_domains 同时使用。",
+                        "description": "排除这些域名及子域",
                     },
                 },
                 "required": ["query"],

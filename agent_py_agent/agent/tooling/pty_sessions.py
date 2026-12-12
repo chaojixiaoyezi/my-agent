@@ -1126,10 +1126,8 @@ class TerminalSessionTool(BaseTool):
     model_spec = ToolModelSpec(
         name="terminal_session",
         description=(
-            "启动并操作真实 PTY 交互终端会话，支持 list/start/write/read/resize/close。"
-            "start 立即返回 session_id，进程可继续运行；用 read 读取后续输出，用 write 输入。"
-            "不接受 run_in_background；非交互后台命令使用 run_command 的该参数。"
-            "resize 必须使用结构化 columns/rows；发送终端 ESC 文本不能代替真实尺寸调整。"
+            "交互终端用 PTY。start 立即返回 session_id，list 查会话，凭原句柄 read、write、resize 或 close。"
+            "非交互后台用 run_command。"
         ),
         input_schema={
             "type": "object",
@@ -1137,37 +1135,37 @@ class TerminalSessionTool(BaseTool):
                 "action": {
                     "type": "string",
                     "enum": ["list", "start", "write", "read", "resize", "close"],
-                    "description": "要执行的终端会话动作。",
+                    "description": "终端操作",
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "本工具 start/list 返回的 PTY 句柄；不能填 run_command 的后台进程编号。",
+                    "description": "仅用 start/list 的 PTY 句柄",
                 },
-                "command": {"type": "string", "description": "start 所需命令。"},
+                "command": {"type": "string", "description": "start 必填命令"},
                 "working_dir": {
                     "type": "string",
-                    "description": "start 的工作目录；省略时使用本轮可信有效目录。",
+                    "description": "start 默认本轮目录",
                 },
-                "data": {"type": "string", "description": "write 写入的文本。"},
-                "append_newline": {"type": "boolean", "description": "write 后是否追加换行。"},
-                "cursor": {"type": "integer", "minimum": 0, "description": "read 的增量游标。"},
+                "data": {"type": "string", "description": "write 输入文本"},
+                "append_newline": {"type": "boolean", "description": "write 后加换行"},
+                "cursor": {"type": "integer", "minimum": 0, "description": "read 续读游标"},
                 "max_bytes": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": _MAX_BUFFER_BYTES,
-                    "description": "read 最多返回的字节数。",
+                    "description": "read 字节上限",
                 },
                 "columns": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": _MAX_TERMINAL_COLUMN_COUNT,
-                    "description": "resize 后的终端列数。",
+                    "description": "resize 必填列数",
                 },
                 "rows": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": _MAX_TERMINAL_ROW_COUNT,
-                    "description": "resize 后的终端行数。",
+                    "description": "resize 必填行数",
                 },
             },
             "required": ["action"],

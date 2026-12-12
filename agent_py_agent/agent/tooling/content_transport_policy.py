@@ -85,12 +85,7 @@ def long_content_avoidance_rule() -> str:
 
 def write_file_content_parameter_detail(max_inline_chars: int = MAX_INLINE_WRITE_CONTENT_CHARS) -> str:
     limit = inline_write_content_limit(max_inline_chars)
-    return (
-        "会直接成为文件的新内容；原文件存在时会被整体覆盖。长文件应使用 "
-        "write_file mode=\"append\" 分段追加，"
-        f"单次 inline content 推荐不超过 {limit} 字符；如果合法工具调用已经包含更长正文，"
-        "工具层会自动落盘，但后续请改用小块追加或 data_base64。"
-    )
+    return f'文本每次建议不超过 {limit} 字符，首块覆盖，后续用 mode="append"。'
 
 
 def tool_content_transport_protocol(max_inline_chars: int = MAX_INLINE_WRITE_CONTENT_CHARS) -> str:
