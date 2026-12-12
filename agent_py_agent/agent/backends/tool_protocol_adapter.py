@@ -20,6 +20,7 @@ from ..tooling.runtime_contracts import (
     ToolChoice,
     ToolProtocolSnapshot,
 )
+from ..tooling.tool_aliases import resolve_tool_redirect
 from .text_protocol_parser import (
     _TEXT_CLOSE,
     _TEXT_OPEN,
@@ -44,6 +45,7 @@ class ToolProtocolViolation:
     detail: str
     source_protocol: str
     evidence_preview: str = ""
+    reported_error_code: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -51,6 +53,7 @@ class ToolProtocolViolation:
             "detail": self.detail,
             "source_protocol": self.source_protocol,
             "evidence_preview": self.evidence_preview,
+            **({"reported_error_code": self.reported_error_code} if self.reported_error_code else {}),
         }
 
 
@@ -226,13 +229,17 @@ def _native_tool_calls(request: ProviderToolCallRequest) -> ProviderToolCallResu
             )
             continue
         if runtime is None:
+            # 快照外的名字在协议层就会被拒绝，不得伪造 ToolCall 交给执行器。
+            redirect = resolve_tool_redirect(request.runtime_snapshot, tool_name)
             violations.append(
                 ToolProtocolViolation(
                     "TOOL_UNAVAILABLE",
-                    (f"native block {index} names a tool outside the run snapshot. "
+                    (f"{redirect.message}。本次未执行。{redirect.next_action}" if redirect else
+                     f"native block {index} names a tool outside the run snapshot. "
                      "Use an exact tool name from this request or reply without tools."),
                     "native",
                     tool_name[:160],
+                    reported_error_code="TOOL_RETIRED_REDIRECT" if redirect else "",
                 )
             )
             continue

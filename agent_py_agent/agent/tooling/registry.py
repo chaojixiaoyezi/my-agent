@@ -33,6 +33,7 @@ from ..contracts.tool_manifest_contract import tool_manifest_payload
 from ..memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
 from ..path_access_policy import effective_owner_scope_root, path_scope_regime
 from ..settings.defaults import default_config_int
+from . import tool_aliases
 from .asset_delivery_tool import register_asset_delivery_tool
 from .audit_group_tools import register_audit_group_tools
 from .content_transport_policy import (
@@ -520,7 +521,8 @@ def _search_deferred_tool_result(
     exact = snapshot.runtime(query) if query else None
     unavailable_names = {name for name, _code, _reason in snapshot.unavailable_tools}
     aliases = retired_tool_aliases()
-    if exact is not None or query in unavailable_names or query in aliases or query == "business_spaces":
+    if (exact is not None or query in unavailable_names or query in aliases
+            or query in tool_aliases.RENAMED_TOOLS or query == "business_spaces"):
         requested = list(dict.fromkeys([*requested, query]))
     specs, not_found, unavailable, renamed_aliases = _resolve_tool_search_names(
         registry,
@@ -609,6 +611,20 @@ def _resolve_tool_search_names(registry: Any, snapshot: ToolRuntimeSnapshot, nam
             if runtime.model_spec.name not in seen_specs:
                 specs.append(runtime.model_spec)
                 seen_specs.add(runtime.model_spec.name)
+            continue
+        if name in tool_aliases.RENAMED_TOOLS:
+            redirect = tool_aliases.resolve_tool_redirect(snapshot, name)
+            if redirect is None:
+                not_found.append(name)
+                continue
+            spec = redirect.spec
+            renamed_aliases.append({
+                "requested": name, "target": spec.name, "action": redirect.action,
+                "authorized": True, "available": True, "redirect_only": True, "message": redirect.message,
+            })
+            if spec.name not in seen_specs:
+                specs.append(spec)
+                seen_specs.add(spec.name)
             continue
         if name == "business_spaces":
             redirect = dead_business_spaces_redirect({})
@@ -1562,22 +1578,6 @@ def _disabled_actions_for_tool(name: str, disabled_names: set[str]) -> frozenset
     return frozenset(blocked)
 
 
-def _branch_action_set(branch: object) -> set[str] | None:
-    if not isinstance(branch, dict):
-        return None
-    props = branch.get("properties")
-    act_prop = props.get("action") if isinstance(props, dict) else None
-    if not isinstance(act_prop, dict):
-        return None
-    if isinstance(act_prop.get("const"), str) and act_prop["const"].strip():
-        return {act_prop["const"].strip()}
-    raw_enum = act_prop.get("enum")
-    if isinstance(raw_enum, list):
-        vals = {str(v).strip() for v in raw_enum if isinstance(v, str) and str(v).strip()}
-        return vals or set()
-    return None
-
-
 def _collect_schema_refs(node: object, out: set[tuple[str, str]]) -> None:
     if isinstance(node, dict):
         ref = node.get("$ref")
@@ -1613,7 +1613,7 @@ def _prune_schema_for_actions(schema: dict[str, Any], allowed_actions: frozenset
             continue
         kept_branches: list[Any] = []
         for branch in branches:
-            branch_acts = _branch_action_set(branch)
+            branch_acts = tool_aliases.branch_action_set(branch)
             if branch_acts is not None:
                 overlap = branch_acts & allowed_actions
                 if not overlap:
