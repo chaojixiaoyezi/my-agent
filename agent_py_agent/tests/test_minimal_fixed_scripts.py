@@ -48,6 +48,7 @@ def test_scripts_tool_compact_spec_under_token_budget_and_five_actions():
         "code",
         "interpreter",
         "inputs",
+        "test_mode",
         "credentials",
         "timeout_seconds",
     }

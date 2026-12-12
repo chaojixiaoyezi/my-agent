@@ -54,6 +54,11 @@ from .tool_spec import _spec
 _SCRIPTS_READ_ACTIONS = ("find", "view")
 _SCRIPTS_DANGEROUS_ACTIONS = ("run", "delete")
 
+_OFFLINE_TRIAL_HINT = (
+    '开发时先用 run 传 script_id、test_mode="offline" 和测试用的 inputs。'
+    '离线试跑只写临时目录，不联网、不用凭据或数据源、不投递。正式运行省略 test_mode。'
+)
+
 _SCRIPTS_DESCRIPTION = (
     "保存、查找、查看、运行和删除固定脚本。"
     "长期要做、不用动脑子的活（如定时拉取数据、巡检状态、核对账目）保存为固定脚本重复使用；修改脚本直接再次 save 覆盖。\n"
@@ -240,6 +245,8 @@ def _validate_scripts_params(tool, params):
     extra_used = [k for k in forbidden_by_action.get(action, ()) if norm_params.get(k) is not None]
     if action != "find":
         extra_used.extend(k for k in ("limit", "offset", "exact") if k in norm_params)
+    if action != "run" and "test_mode" in norm_params:
+        extra_used.append("test_mode")
     if extra_used:
         msg = f"参数组合无效：动作 {action} 不接受参数 {extra_used}；请移除这些字段后重试。"
         return _outcome(
@@ -644,6 +651,7 @@ def _build_scripts_spec():
                 "type": "object",
                 "description": "run 可选：传给脚本 stdin 与 MY_AGENT_SCRIPT_INPUT_JSON 的对象。",
             },
+            "test_mode": {"type": "string", "enum": ["offline"], "description": _OFFLINE_TRIAL_HINT},
             "credentials": {
                 "type": "array",
                 "maxItems": 16,
@@ -929,7 +937,10 @@ def _runtime_error_message(
     if detail:
         # 摘要只取 stderr 最后一行（通常是异常或脚本写的失败原因）：回溯中间行带内部临时路径和 ^~ 标记，
         #   摘要会进监控失败提醒；完整 stderr_tail 另在结果里交给模型。
-        return f"脚本执行失败（退出码 {exit_code}）：{detail.splitlines()[-1].strip()[:600]}"
+        cause = detail.splitlines()[-1].strip()[:600]
+        if exit_code is None:
+            return cause
+        return f"脚本执行失败（退出码 {exit_code}）：{cause}"
     if exit_code is not None and exit_code != 0:
         return f"脚本执行失败（退出码 {exit_code}）：脚本未在 stderr 说明失败步骤与原因。"
     exec_msg = str((escalation.get("execution_error") or {}).get("message") or "").strip()
@@ -950,6 +961,7 @@ def execute_fixed_script(
     workspace_root: Path | None = None,
     authority_check: Any = None,
     explicit_credential_ref: str | None = None,
+    offline_test: bool = False,
 ) -> tuple[ScriptRunResult, dict[str, object]]:
     """执行固定脚本并返回 (ScriptRunResult, 扩展回执字典)。"""
     from ..assets.delivery_contracts import AssetDisabledError
@@ -1023,6 +1035,10 @@ def execute_fixed_script(
     else:
         targets = [item.strip() for item in credential_targets]
 
+    if offline_test and (targets or explicit_credential_ref):
+        return _prestart_error(
+            "TOOL_INVALID_ARGUMENTS", "离线试跑不使用凭据，脚本未启动。请移除凭据参数，改用 inputs 提供测试数据。",
+        )
     if targets and (credential_use is None or not callable(getattr(credential_use, "resolve_space_target", None))):
         return _prestart_error(
             "CREDENTIAL_NOT_AUTHORIZED",
@@ -1134,7 +1150,7 @@ def execute_fixed_script(
                         ),
                     )
                 )
-        elif credential_targets is None:
+        elif credential_targets is None and not offline_test:
             # 只有省略参数的旧调用可自动选卡；显式空列表表示本轮不使用凭据。
             raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
             if raw_refs and credential_use is not None and callable(getattr(credential_use, "resolve_space_target", None)):
@@ -1245,6 +1261,17 @@ def execute_fixed_script(
             "launch_id": str(_rfield(raw_res, "launch_id", "") or ""),
             "cleanup_failed": cleanup_failed,
         }
+        if started and not ok and effect_outcome == "unknown" and not offline_test:
+            advice = (
+                f'{err_msg.rstrip("。")}。请向用户说明脚本已启动，外部结果未确认。'
+                f'请核对目标系统的写入记录、消息投递回执和 script_data/{script_id}/ 中的进度。'
+                '确认前勿重跑，修改脚本也无法确认上次的结果。'
+            )
+            details["next_action"] = turn_red.public_text(advice) if turn_red is not None else advice
+        if offline_test:
+            details.update(test_mode="offline", notice="仅离线试跑，未联网、未投递，未更新正式数据目录。")
+            if started and effect_outcome == "failed":
+                details["next_action"] = "离线试跑失败。请根据 stderr_tail 检查 inputs 和代码，修正后再离线试跑。"
         for passthrough_key in (
             "phase",
             "execution_definition_ref",
@@ -1283,6 +1310,13 @@ def execute_fixed_script(
         ):
             # 固定脚本允许纯文本或静默，实际绑定版本的输出声明由运行器强制执行。
             run_options = {"require_json_output": False}
+
+    if offline_test:
+        if type(exec_runner) is not ScriptRunner:
+            return _prestart_error(
+                "SCRIPT_CONFIGURATION_ERROR", "当前运行器无法保证离线隔离，脚本未启动。请用 view 检查代码与输入。",
+            )
+        run_options = {"require_json_output": False, "offline_test": True, "record_summary": False}
 
     try:
         raw = run_script_with_datasources(
@@ -1561,6 +1595,7 @@ class ScriptsTool(BaseTool):
                 workspace_root=self._workspace_root(),
                 authority_check=auth_check,
                 explicit_credential_ref=params.get("credential_ref"),
+                offline_test=params.get("test_mode") == "offline",
             )
             envelope: dict[str, object] = {
                 "ok": run_res.ok,
@@ -1689,6 +1724,7 @@ class ScriptsTool(BaseTool):
             "interpreter": saved.get("interpreter", options["interpreter"]),
             "timeout_seconds": saved.get("timeout_seconds", options["timeout_seconds"]),
             "revision": saved.get("revision", 1),
+            "test_hint": _OFFLINE_TRIAL_HINT,
         }
         if note:
             out["monitor_usage_note"] = note
