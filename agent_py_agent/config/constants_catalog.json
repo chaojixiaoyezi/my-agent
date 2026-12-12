@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2088,
+  "count": 2089,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7132,6 +7132,14 @@
       "description": "S4-5g：目录 mtime 距本轮开始不足这么多秒时不发整轮证明（粗粒度时间戳下同一时钟格内的新增可能不改 mtime）。"
     },
     {
+      "name": "_NEW_SESSION_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "原窗口即使一直空闲，也只在首次接收后两分钟内允许恢复切换。"
+    },
+    {
       "name": "_STOP_LANE_STEP_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
       "value": 10.0,
@@ -7369,7 +7377,7 @@
       "value": 10.0,
       "unit": "秒",
       "category": "其它",
-      "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
+      "description": "普通请求从入车道计时。停止票据保留原有界队列席位，处理器的取锁预算在出队时开始。"
     },
     {
       "name": "PARKED_CLOSE_JOIN_SECONDS",

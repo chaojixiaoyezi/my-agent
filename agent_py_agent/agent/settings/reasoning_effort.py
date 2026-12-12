@@ -165,11 +165,13 @@ def request_reasoning_options(agent: object, params: object, backend: object, *,
 # LLM: 只改线程自己的档位字段；C 可显式非阻塞，原默认消费者仍阻塞。空串清除覆盖，非法值拒绝。
 # 函数用途: 保存或清除某个会话的智能程度档位。
 def set_thread_reasoning_level(store: object, thread_id: str, level: str, *, blocking: bool = True) -> object:
+    from .thread_setting_write import setting_updater
+
     normalized = normalize_reasoning_level(level) if level else ""
     if level and not normalized:
         raise ValueError(f"智能程度只接受：{'、'.join(REASONING_LEVELS)}")
     return store.threads.update_atomic(
-        thread_id, lambda latest: replace(latest, **{THREAD_FIELD: normalized}),
+        thread_id, setting_updater(lambda latest: replace(latest, **{THREAD_FIELD: normalized})),
         **({} if blocking else {"blocking": False}),
     )
 

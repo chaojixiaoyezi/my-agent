@@ -20,13 +20,18 @@ def new_session_result(store, thread_id, *, title="", binding=None, validate=Non
                 background_notice,
                 details={"count": background_root_count}, dedupe_key=f"new-session-roots:{new.thread_id}",
             ))
-        return ConversationControlResult("new", True,
-            f"旧会话 {thread_id} 已归档到历史；新会话 {new.thread_id} 已在当前目录启用。"
-            "后台任务、托管进程和监控继续运行，同通道通知将跟随新会话。"
-            + (f"\n{background_notice}" if background_notice else ""),
-            details={"thread_id": new.thread_id, "predecessor_thread_id": thread_id,
-                     "workspace_root": new.workspace_root, "cwd": new.cwd,
-                     "background_tasks_continued": True, "view_reset": True})
+        return new_session_success(thread_id, new, background_notice)
     except (ValueError, KeyError) as exc:
         return ConversationControlResult("new", False, "新会话未创建，原会话和后台任务均保留。",
                                          error_code=str(exc))
+
+
+def new_session_success(thread_id, new, background_notice=""):
+    """正常提交与读回共用结果，读回不重复投递后台通知。"""
+    return ConversationControlResult("new", True,
+        f"旧会话 {thread_id} 已归档到历史；新会话 {new.thread_id} 已在当前目录启用。"
+        "后台任务、托管进程和监控继续运行，同通道通知将跟随新会话。"
+        + (f"\n{background_notice}" if background_notice else ""),
+        details={"thread_id": new.thread_id, "predecessor_thread_id": thread_id,
+                 "workspace_root": new.workspace_root, "cwd": new.cwd,
+                 "background_tasks_continued": True, "view_reset": True})

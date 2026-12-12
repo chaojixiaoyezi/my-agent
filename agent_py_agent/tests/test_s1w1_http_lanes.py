@@ -1110,3 +1110,43 @@ def test_host_callback_completes_while_general_workers_wait_on_it():
         srv.server_close()
         thread.join(1)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("advance_before_tracking", [True, False])
+def test_admitted_stop_survives_both_queue_expiry_paths(server, monkeypatch, advance_before_tracking):
+    from agent_py_agent.agent.gateway_parts.io import gateway_request_remaining_seconds
+
+    router = server._lanes
+    shard = router.shards[0]
+    track, run = shard.track_ticket, router._run_ticket
+    remaining = []
+
+    def age(ticket):
+        ticket.enqueued_at -= http_lanes.HTTP_REQUEST_DEADLINE_SECONDS + 1
+
+    def register(ticket):
+        if advance_before_tracking:
+            age(ticket)
+        key = track(ticket)
+        if advance_before_tracking:
+            shard._expire_due(time.monotonic())
+        return key
+
+    def dequeue(ticket):
+        ticket._ready.wait()
+        if not advance_before_tracking:
+            age(ticket)
+        run(ticket)
+
+    def handle(handler):
+        remaining.append(gateway_request_remaining_seconds())
+        handler.do_GET()
+
+    monkeypatch.setattr(shard, "track_ticket", register)
+    monkeypatch.setattr(router, "_run_ticket", dequeue)
+    monkeypatch.setattr(Handler, "do_POST", handle)
+    with request(server, "POST", "/client/turn-stop") as client:
+        payload = response(client)
+        assert payload.count(b"200 OK") == 1, payload
+    assert len(remaining) == 1 and remaining[0] > 0
+    eventually(lambda: router._lane_slots["stop"]._value == server.max_outstanding_requests)

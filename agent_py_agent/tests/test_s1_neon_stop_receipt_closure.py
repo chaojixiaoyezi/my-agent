@@ -282,9 +282,12 @@ def test_untracked_leftovers_never_let_the_stop_receipt_claim_completion(gateway
     assert _obligations(gateway) == []
     # IM 观察者看到不会再变的未确认结论即收口，不永久轮询。
     receipt = operations.read_gateway_control_operation(gateway[1], body["operation_id"], read_only=True)
-    worker, _pending, _current, attempts, _messages, _seen = delivery_case(tmp_path, monkeypatch, receipt)
-    assert worker.run_once() == 0 and attempts == []
-    assert worker.store.terminal_receipt(receipt.operation_id)["disposition"] == "unknown"
+    worker, _pending, _current, attempts, messages, _seen = delivery_case(
+        tmp_path, monkeypatch, replace(receipt, user_id="ou_actor"))
+    assert worker.run_once() == 1 and worker.run_once() == 0
+    assert len(attempts) == len(messages) == 1
+    assert body["message"] in next(iter(messages.values()))[1]
+    assert worker.store.terminal_receipt(receipt.operation_id)["disposition"] == "sent"
     assert worker.store.pending() == []
 
 
@@ -331,6 +334,12 @@ def test_completed_receipt_with_unknown_delivery_closes_unless_steer(kind, relea
         control_kind=kind, channel="feishu", user_id="ou_actor", message_id="om_control",
         conversation_id="oc_group", watch_kind="control_receipt")
     worker.enqueue(pending)
+    if kind == "stop":
+        assert worker.run_once() == 1 and worker.run_once() == 0
+        assert [text for _, text in sent] == ["合成未知投递"]
+        assert store.terminal_receipt(pending.operation_id)["disposition"] == "sent"
+        assert store.pending() == []
+        return
     assert worker.run_once() == 0 and sent == []
     terminal = store.terminal_receipt(pending.operation_id)
     if released:

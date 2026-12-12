@@ -91,6 +91,7 @@ class GatewayIngressRecord:
     claim_epoch: int = 0
     claim_expires_at: float = 0.0
     auth_expired: bool = False
+    retry_notice_sent: bool = False
 
     # LLM: owner 编号来自配置宿主在 route_message 解析后的元数据；纯运输测试和旧记录的空值不表示主 owner。
     # 函数用途: 对外投影明确记录归属，不通过物理队列位置猜 owner。
@@ -181,6 +182,7 @@ class GatewayIngressRecord:
             claim_epoch=max(0, int(data.get("claim_epoch") or 0)),
             claim_expires_at=max(0.0, float(data.get("claim_expires_at") or 0.0)),
             auth_expired=data.get("auth_expired") is True,
+            retry_notice_sent=data.get("retry_notice_sent") is True,
         )
 
 
@@ -564,6 +566,7 @@ class GatewayIngressStore:
         *,
         owner: str,
         epoch: int,
+        retry_notice_sent: bool = False,
     ) -> GatewayIngressRecord | None:
         attempts = record.processing_attempts + 1
         delay = min(60.0, max(1.0, 2.0 ** min(attempts - 1, 6)))
@@ -573,6 +576,7 @@ class GatewayIngressStore:
             replace(
                 record,
                 processing_attempts=attempts,
+                retry_notice_sent=record.retry_notice_sent or retry_notice_sent,
                 next_attempt_at=now + delay,
                 updated_at=now,
             ),
@@ -1148,6 +1152,7 @@ class GatewayAdapterDeliveryWorker:
                 )
                 self.store.defer_claimed(
                     claimed,
+                    retry_notice_sent=getattr(exc, "retry_notice_sent", False) is True,
                     owner=self._claim_owner,
                     epoch=claimed.claim_epoch,
                 )
@@ -1240,12 +1245,14 @@ class GatewayAdapterDeliveryWorker:
         return config if isinstance(config, AgentConfig) else AgentConfig()
 
     def _run(self) -> None:
+        from ..gateway_parts.http_lanes import http_stop_lane_workers
         from ..settings.config import MAX_IM_INGRESS_STAGE_WORKER_COUNT
         from ..settings.live_switches import refresh_live_switches
 
         config = self._runtime_config()
         self.store.audit_slice_ms = config.retention_scan_slice_ms
-        # 线程按需创建，配置收紧时只停止接领新阶段，既有租约与专用控制槽继续推进。
+        # 跨会话并发上限跟随宿主停止池。同一会话仍只派发一个队头，普通入站热调不占用停止槽。
+        control_capacity = http_stop_lane_workers()
         auth_jobs: Queue[Callable[[Callable[[], bool]], None]] = Queue(maxsize=1)
         auth_busy = threading.Event()
         auth_stop = threading.Event()
@@ -1268,7 +1275,7 @@ class GatewayAdapterDeliveryWorker:
         try:
             with (
                 ThreadPoolExecutor(max_workers=MAX_IM_INGRESS_STAGE_WORKER_COUNT, thread_name_prefix="gateway-im-stage") as ordinary,
-                ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-im-control") as control,
+                ThreadPoolExecutor(max_workers=control_capacity, thread_name_prefix="gateway-im-control") as control,
             ):
                 capacity = config.im_ingress_stage_workers
                 active = {False: {}, True: {}}
@@ -1298,7 +1305,7 @@ class GatewayAdapterDeliveryWorker:
                             capacity = min(MAX_IM_INGRESS_STAGE_WORKER_COUNT, max(1, config.im_ingress_stage_workers))
                         except (OSError, ValueError, RuntimeError) as exc:
                             _LOGGER.debug("gateway ingress configuration refresh failed error_type=%s", type(exc).__name__)
-                        for urgent, executor, slots in ((False, ordinary, capacity), (True, control, 1)):
+                        for urgent, executor, slots in ((False, ordinary, capacity), (True, control, control_capacity)):
                             running = active[urgent]
                             for key, future in tuple(running.items()):
                                 if not future.done():

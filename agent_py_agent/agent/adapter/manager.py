@@ -554,19 +554,19 @@ def _gateway_poll_quarantine_reason(endpoint: str, status_code: int, denial_code
     return f"gateway_{endpoint}_{category}_http_{code}"
 
 
-def _gateway_http_error_code(exc: HTTPError) -> str:
-    """错误体只能消费一次。只取顶层机器码，响应过大或不可读时按 HTTP 状态处理。"""
+def _gateway_http_error_body(exc: HTTPError) -> dict:
+    """错误体只能消费一次。响应过大或不可读时按 HTTP 状态处理。"""
     try:
         with exc:
             payload = json.loads(exc.read(16384))
     except Exception:  # noqa: BLE001 响应解码失败不能覆盖原 HTTP 状态。
-        return ""
-    return _structured_error_code(payload.get("error_code")) if isinstance(payload, dict) else ""
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def _gateway_poll_denial_code(exc: HTTPError) -> str:
     # 保留既有对账合同。普通限流和服务端故障只按状态等待，无需读错误体。
-    return _gateway_http_error_code(exc) if exc.code in {401, 403, 404} else ""
+    return _structured_error_code(_gateway_http_error_body(exc).get("error_code")) if exc.code in {401, 403, 404} else ""
 
 
 def _ask_auth_denial_error(denial_code: str) -> LocalClientCredentialError:
@@ -714,6 +714,12 @@ class _ChannelIngressCoordinator:
         except LocalClientCredentialError as exc:
             return {"ok": False, "kind": "credential_error", "error_code": exc.reason_code, "message": str(exc)}
         except HTTPError as exc:
+            notice = getattr(exc, "retry_notice", "")
+            if notice and not record.retry_notice_sent:
+                # 原消息派生独立投递键，进程在发送后、退避落盘前退出也不会覆盖最终回复。
+                exc.retry_notice_sent = self._manager._send_gateway_reply(
+                    _gateway_ingress_message(record), f"retry-{record.ingress_id}", notice,
+                )
             if getattr(exc, "quarantine_category", None) == "config":
                 return _gateway_ask_input_receipt(exc.code, exc.error_code)
             raise
@@ -757,10 +763,9 @@ class _ChannelIngressCoordinator:
                 accepted = submission.delivery_status == "accepted" or (
                     submission.ok and not submission.delivery_status and not needs_watcher
                 )
-                if accepted:
+                if accepted and record.state != INGRESS_STOP_REPLY_PENDING:
                     self._manager._discard_interrupted_reply(record, submission.request_id or submission.target_turn_id)
-                    if submission.ok and not needs_watcher:
-                        return GatewayIngressAdvance("completed")
+                # 清理被中断的回复后先释放停止队头。本条命令仍经原操作号投递唯一结论。
                 if ingress_lane(record)[1]:
                     return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
             if needs_watcher:
@@ -778,12 +783,17 @@ class _ChannelIngressCoordinator:
                     progress_handle=handle,
                 )
             reply_id = submission.operation_id or request_id
+            message = submission.message
+            if submission.kind == "stop" and not message:
+                from ..conversation.control_commands import unconfirmed_stop_message
+
+                message = unconfirmed_stop_message()
             # S12：控制回执里宿主给出的路径展示事实覆盖本条入站消息的路由元数据，同敏感命令出口。
             msg.metadata["host_path_display"] = submission.host_path_display
             sent = self._manager._send_gateway_reply(
                 msg,
                 reply_id,
-                submission.message or "系统命令没有返回结果。",
+                message or "系统命令没有返回结果。",
             )
             if not sent:
                 raise RuntimeError("gateway control reply delivery was not accepted")
@@ -1874,7 +1884,14 @@ class ChannelManager:
             with open_authenticated_request(req, timeout=30) as resp:
                 result = json.loads(resp.read().decode("utf-8", "replace"))
         except HTTPError as exc:
-            code = _gateway_http_error_code(exc)
+            from ..conversation.control_commands import control_retry_notice
+
+            body = _gateway_http_error_body(exc)
+            code = _structured_error_code(body.get("error_code"))
+            if exc.code == 503 and body.get("control_state") == "prepared":
+                exc.retry_notice = control_retry_notice(
+                    code, body.get("delivery_status"), body.get("details"), body.get("message"),
+                )
             # 响应只能读一次。退避日志和 FIFO 回执共享机器码，直接调用者仍收到原 HTTPError。
             exc.error_code = code
             if _gateway_poll_http_wait(exc.code, code):

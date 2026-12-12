@@ -324,8 +324,8 @@ class TestChannelManagerRouteMessage:
         assert pending[0].request_id == "stable-input-1"
         assert pending[0].watch_kind == "input_receipt"
 
-    def test_stop_discards_old_pending_reply_and_progress_placeholder(self) -> None:
-        manager = ChannelManager(gateway_port=8420)
+    def test_stop_discards_old_pending_reply_and_progress_placeholder(self, tmp_path: Path) -> None:
+        manager = ChannelManager(gateway_port=18420, delivery_state_dir=tmp_path)
         dummy = DummyAdapter()
         dummy.adapter_name = "feishu"
         manager.register_adapter(dummy)
@@ -355,18 +355,24 @@ class TestChannelManagerRouteMessage:
                 "control",
                 kind="stop",
                 ok=True,
-                message="已收到停止请求。",
+                message="原回合已停止。",
+                delivery_status="accepted",
+                control_state="completed",
+                operation_id="stop-operation", receipt_id="stop-operation",
             ),
         ), patch.object(dummy, "clear_progress_placeholder") as clear, patch.object(
             manager, "_send_gateway_reply", return_value=True
         ) as send_reply:
             assert manager.route_message(msg) is True
             assert manager._delivery_worker.run_once() == 1
+            assert manager._delivery_worker.run_once() == 0
 
         assert manager._reply_delivery.store.pending() == []
         assert manager._reply_delivery.store.was_sent("req-live") is True
         clear.assert_called_once_with("ou_123", "typing-handle")
-        send_reply.assert_not_called()
+        send_reply.assert_called_once_with(
+            replace(msg, metadata={"host_path_display": ""}), "stop-operation", "原回合已停止。",
+        )
 
     def test_stop_without_live_turn_returns_structured_rejection(self) -> None:
         manager = ChannelManager(gateway_port=8420)
@@ -624,12 +630,12 @@ class TestChannelManagerRouteMessage:
         assert not thread.is_alive()
         assert provider_attempts == []
 
-    def test_stop_terminal_unknown_closes_as_durable_unknown(
+    def test_stop_terminal_unknown_sends_one_uncertainty_reply_without_discard(
         self,
         tmp_path: Path,
     ) -> None:
         manager = ChannelManager(
-            gateway_port=8420,
+            gateway_port=18420,
             delivery_state_dir=tmp_path / "delivery",
         )
         dummy = DummyAdapter()
@@ -670,23 +676,27 @@ class TestChannelManagerRouteMessage:
                 delivery_status="unknown",
                 control_kind="stop",
             ),
-        ), patch.object(dummy, "clear_progress_placeholder") as clear, patch.object(
+        ), patch.object(manager, "_send_gateway_reply", return_value=True) as sent, patch.object(
             manager,
             "_discard_interrupted_reply",
         ) as discard:
             assert manager.route_message(msg) is True
-            assert manager._delivery_worker.run_once() == 1
+            # 本拍完成入站移交和一条独立停止回复。
+            assert manager._delivery_worker.run_once() == 2
+            assert manager._delivery_worker.run_once() == 0
 
         discard.assert_not_called()
-        clear.assert_called_once_with("ou_123", "typing-stop")
+        sent.assert_called_once()
+        assert "无法确认" in sent.call_args.args[2]
+        assert sent.call_args.args[3] == "typing-stop"
+        assert sent.call_args.args[1] == "gwctl-msg-stop-unknown"
         assert manager._reply_delivery.store.pending() == []
         receipt = GatewayReplyDeliveryStore(
             tmp_path / "delivery"
         ).terminal_receipt("gwctl-msg-stop-unknown")
         assert receipt is not None
         assert receipt["request_id"] == ""
-        assert receipt["disposition"] == "unknown"
-        assert receipt["reason"] == "control_stop_terminal_unknown"
+        assert receipt["disposition"] == "sent"
 
     def test_removed_btw_clear_is_not_sent_to_model(self) -> None:
         manager = ChannelManager(gateway_port=8420)

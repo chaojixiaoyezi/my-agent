@@ -1229,18 +1229,20 @@ class ThreadStore:
         *,
         now: float | None = None,
     ) -> ConversationThread:
+        from ..settings.thread_setting_write import setting_updater
+
         normalized = str(level or "off").strip().lower()
         if normalized not in {"off", "on", "full", "stream"}:
             raise ValueError("verbose level must be one of: off, on, full, stream")
         current = now if now is not None else time.time()
         return self.update_atomic(
             thread_id,
-            lambda latest: replace(
+            setting_updater(lambda latest: replace(
                 latest,
                 verbose_level=normalized,
                 metadata={**latest.metadata, "verbose_level_source": "user"},
                 updated_at=max(latest.updated_at, current),
-            ),
+            )),
         )
 
     # LLM: store_threads 的持久化合同：按线程身份读回记录，需要错误明细时调用 load_report；修改须同步本领域调用方与存储回归。

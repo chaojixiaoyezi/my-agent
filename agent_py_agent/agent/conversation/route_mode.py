@@ -5,6 +5,7 @@ import hashlib
 from dataclasses import replace
 
 from ..runtime_errors import DataCorruptionError
+from ..settings.thread_setting_write import raise_if_setting_busy, setting_updater
 from .control_commands import ConversationControlResult
 
 
@@ -104,7 +105,7 @@ def set_route_mode(agent, thread, enabled: bool, *, actor_id: str = "", channel:
             return replace(current, metadata={**current.metadata, "route_mode.v1": state}, revision=current.revision + 1)
 
         try:
-            saved = threads.update_atomic(thread.thread_id, update)
+            saved = threads.update_atomic(thread.thread_id, setting_updater(update))
             return _read_setting(agent.home_paths, saved, actor_id)
         except RuntimeError as error:
             if str(error) != "ROUTE_REVISION_CONFLICT" or attempt:
@@ -134,6 +135,7 @@ def execute_route_control(agent, command, thread, *, actor_id: str = "", channel
             message += _legacy_migration_hint(agent, actor_id, channel)
         return ConversationControlResult("route", True, message, details={**setting, 'background_agents': capacity})
     except (OSError, ValueError, RuntimeError) as error:
+        raise_if_setting_busy(error)
         return ConversationControlResult("route", False, f"当前会话路由设置不可用：{error}")
 
 

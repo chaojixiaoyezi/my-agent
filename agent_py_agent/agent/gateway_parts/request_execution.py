@@ -2209,6 +2209,7 @@ def _observe_gateway_execution_failure(agent, context, response, error):
         approval_retirement_obligation,
         find_approval_retirement_error,
     )
+    from ..conversation.compact_guard import CompactInterruptedByUser
     from .request_errors import request_resource_exit_unconfirmed
 
     request, path = context["request"], context["request_path"]
@@ -2237,7 +2238,9 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     if request_resource_exit_unconfirmed(error) or debt is not None:
         # 外层错误不冒充原native写诊断/收口；只保原异常链与Future，不能将清理故障洗成ordinary终态。
         return True
-    if type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding and _matches_original_runtime_stop(context, error):
+    if (type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding and _matches_original_runtime_stop(context, error)
+            or isinstance(error, CompactInterruptedByUser)
+            and request_binding.gateway_cancel_requested(path, context["request_id"])):
         _apply_cancelled_gateway_response(response)
         response["interruption_reason"] = "request_cancelled"
         return False

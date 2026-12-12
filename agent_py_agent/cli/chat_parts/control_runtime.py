@@ -68,6 +68,7 @@ class ChatControlExecution:
     use_gateway: bool
     state: ChatControlState
     tui_streaming: bool = False
+    stop_expires_at: float | None = field(default=None, kw_only=True)
     on_status_sync: Callable[[bool], object] | None = field(default=None, kw_only=True)
 
 
@@ -200,14 +201,22 @@ def _execute_gateway_control(
     from .gateway_client import request_gateway_with_retry
 
     last_error = None
+    stop_outcome_unknown = False
 
     def send(path, data, remaining):
-        nonlocal last_error
+        nonlocal last_error, stop_outcome_unknown
+        if execution.stop_expires_at is not None:
+            remaining = min(remaining, execution.stop_expires_at - time.time())
+            if remaining < 0.1:
+                return 0, {}
         try:
             status, body = _post_chat_control(execution, port, path, data, remaining)
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
             last_error = exc
+            stop_outcome_unknown = True
             return 0, {}
+        if command.kind == "stop" and body.get("effect_outcome") != "not_started":
+            stop_outcome_unknown = True
         if not status:
             last_error = OSError("gateway client transport returned no status")
         return status, body
@@ -232,7 +241,10 @@ def _execute_gateway_control(
             stop_payload["expected_turn_id"] = expected_turn_id
         if not scoped_stop and expected_execution is not None:
             stop_payload["expected_execution"] = expected_execution
-        deadline = time.monotonic() + 10.0
+        budget = 10.0
+        if execution.stop_expires_at is not None:
+            budget = min(budget, execution.stop_expires_at - time.time())
+        deadline = time.monotonic() + budget
         status, body = request_gateway_with_retry(
             lambda remaining: send("/client/turn-stop", stop_payload, remaining),
             deadline=deadline, turn_stop=True,
@@ -249,15 +261,17 @@ def _execute_gateway_control(
                 if 0 < status < 500:
                     result = _gateway_control_result_from_body("stop", {**body, "_http_status": status})
                     return fast_replace(result, message=f"{result.message}\n当前 Gateway 仅支持停止当前线程。")
-        elif status not in {0, 503}:
+        elif status:
             result = _gateway_control_result_from_body("stop", {**body, "_http_status": status})
             if status == 404:
                 return fast_replace(result, control_state="rejected")
             if status < 429 or result.operation_id:
                 return result
+        # 一轮运输预算耗尽不等于服务端已给出终态。持久 outbox 仍按原消息号与原目标退避。
         return ConversationControlResult(
-            "stop", False, "停止结果尚未确认。请先用 /status 核实当前状态，再决定是否发送新的 /stop。",
-            delivery_status="unknown", control_state="terminal_unknown",
+            "stop", False, "尚未收到本次停止的确认。", error_code=str(body.get("error_code") or "STOP_TRANSPORT_UNCONFIRMED"),
+            delivery_status="unknown", control_state="transport_unknown",
+            details={"effect_outcome": "unknown" if stop_outcome_unknown else "not_started"},
         )
 
     for _attempt in range(2):
@@ -401,10 +415,16 @@ def _gateway_control_result_from_body(
     elif (http_status == 200 and fallback_kind == "status" and not control_state
           and not body.get("operation_id") and _is_finished_status_snapshot(body)):
         control_state = "completed"
+    kind = str(body.get("kind") or fallback_kind or "unsupported")
+    message = body.get("message") or body.get("error")
+    if kind == "stop" and not message and control_state in {"terminal_unknown", "physical_exit_unconfirmed"}:
+        from ...agent.conversation.control_commands import unconfirmed_stop_message
+
+        message = unconfirmed_stop_message()
     return ConversationControlResult(
-        str(body.get("kind") or fallback_kind or "unsupported"),
+        kind,
         bool(body.get("ok")),
-        str(body.get("message") or body.get("error") or "控制命令没有返回结果。"),
+        str(message or "控制命令没有返回结果。"),
         request_id=str(body.get("request_id") or ""),
         status=_conversation_task_status_from_body(body.get("task_status")),
         delivery_status=delivery_status,

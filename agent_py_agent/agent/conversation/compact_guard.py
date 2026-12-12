@@ -257,6 +257,10 @@ class ConversationCompactCircuitOpenError(ConversationCompactError):
     category = "conversation_compact_circuit"
 
 
+class CompactInterruptedByUser(InterruptedError):
+    """仅由成功读取的停止信号触发，检查器自身故障仍按异常处理。"""
+
+
 # LLM: 会话、活动回合归档及原生IR压缩必须共用同一中断语义；检查点或CAS前抛出取消，已成功CAS绝不事后回滚。
 # 函数用途: 在压缩的模型调用、内存候选、恢复点和最终提交前统一检查用户停止信号。
 def raise_if_compact_interrupted(check: CompactInterruptCheck | None) -> None:
@@ -264,10 +268,10 @@ def raise_if_compact_interrupted(check: CompactInterruptCheck | None) -> None:
         return
     try:
         interrupted = bool(check())
-    except Exception:
-        interrupted = True
+    except Exception as exc:
+        raise InterruptedError("conversation compact interrupt check failed") from exc
     if interrupted:
-        raise InterruptedError("conversation compact interrupted by user")
+        raise CompactInterruptedByUser("conversation compact interrupted by user")
 
 
 # LLM: 优先保留有界的完整用户与助手回合后缀，再以不保留尾部的分区重试一次，防止单个巨大近期回合让压缩完全不可行。
