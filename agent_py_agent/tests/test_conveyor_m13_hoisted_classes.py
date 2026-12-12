@@ -9,9 +9,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 _HOISTED_CLASSES = {
     "agent.owner_snapshot_files": ("_WindowsApiInfo", "_WindowsFdModeBasicInfo"),
     "agent.tooling.audit_requests_topic": ("_ScopeOwnersCandidateOwners",),
-    "agent.capability.asset_evolution_routes": ("_LiftEvolutionLiteralsLift",),
     "agent.capability.skill_learning": (),
-    "agent.capability.asset_evolution": ("_EvolutionFamilyFingerprintNormalize",),
     "agent.memory_store.daily": ("_QuotaAdmissionContext",),
     "agent.memory_store.candidates": ("_QuotaAdmissionContext",),
     "agent.common.nofollow_fs": ("_WindowsChangeQueryBasicInfo",),

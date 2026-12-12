@@ -14,9 +14,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.context_compactor import RuntimeCompactPolicy
-from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
-from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
-from agent_py_agent.agent.capability.asset_evolution_routes import write_evolution_json
 from agent_py_agent.agent.common.json_io import write_private_text_file_atomic
 from agent_py_agent.agent.conversation import ConversationStore, message_scan
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
@@ -222,15 +219,15 @@ def _display(store, home, thread_id, now, *, days):
 
 
 def _evolution(home, now, *, name, processed):
-    value = freeze_asset_mutations(home.owner_home_dir,
-        {'asset_mutations': {'evidence_tags': ['query_failed']}}, run_id=name)
+    value = {'schema_version': 'asset_evolution_request.v1', 'run_id': name, 'evidence_tags': ['query_failed']}
     if processed:
-        assert AssetEvolutionService(home.owner_home_dir).process(name)['status'] == 'query_failed'
         value['result'] = {'status': 'query_failed', 'notices': [], 'routes': []}
     value['created_at'] = datetime.fromtimestamp(now - 15 * 86400, timezone.utc).isoformat()
     parts = ('data', 'asset_evolution', 'requests', name + '.json')
-    write_evolution_json(home.owner_home_dir, parts, value)
-    return home.owner_home_dir.joinpath(*parts)
+    path = home.owner_home_dir.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+    return path
 
 
 def _live_owner(home, now, *, managed_process=True):
@@ -377,7 +374,7 @@ def _assert_retired(world):
     assert (world.projection / 'subagent_compact.json').is_file()
     task = world.live.store.session_tasks.require(world.task.task_id)
     assert task.status == 'done' and task.goal == task.summary == '' and 'payload_retired' in task.metadata
-    assert not world.output.exists() and not world.evolution.exists()
+    assert not world.output.exists() and world.evolution.exists()
     for message in world.messages:
         row, errors = world.live.store.messages.by_id_report(world.active.thread_id, message.message_id)
         assert not errors and row == message

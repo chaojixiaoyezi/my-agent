@@ -2296,7 +2296,6 @@ agent_py_agent/
 |   |   |-- revision_history.py # Owner 资产内容寻址快照、不可变发布历史及可修复索引
 |   |   `-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据
 |   |-- capability/
-|   |   |-- asset_evolution.py # 后台资产演进服务与确定性分类路由，发布依据结构化证据
 |   |   |-- asset_evolution_replay.py # 候选依赖回放闸，原始输入只用于临时 stage，回执不携快照正文
 |   |   |-- asset_evolution_routes.py # 已有脚本演进的发布、草稿及教训分流，沿结构化证据裁决
 |   |   |-- inbound_indicators.py # 有界提取入站指标供方法软推荐，不读取附件或执行动作

@@ -20,15 +20,9 @@ from agent_py_agent.agent.assets.descriptor import (
     DataSourceSpec,
     IOContract,
 )
-from agent_py_agent.agent.assets.mutation_ledger import (
-    AssetMutationLedger,
-    freeze_asset_mutations,
-)
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.source_manifest import load_manifest, save_manifest
 from agent_py_agent.agent.assets.workflow_store import WorkflowStore
-from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
-from agent_py_agent.agent.capability.asset_evolution_routes import read_evolution_json
 from agent_py_agent.agent.workflows import datasource_runtime
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
@@ -438,9 +432,9 @@ def test_foreach_parent_failure_also_gates_downstream_analysis(gate_home):
 
 
 # LLM: 直接消费真实工作流回执；整体成功的部分批失败也必须携带 query_failed。
-# 函数用途: 验证从引擎健康投影到 W7 冻结、持久请求及自主演进硬门的接线。
+# 函数用途: 验证引擎健康投影仍禁止将失败查询用于学习。
 @pytest.mark.parametrize('batched', [False, True], ids=['failed-run', 'partial-success'])
-def test_query_failed_receipt_cannot_produce_an_evolution_candidate(gate_home, batched):
+def test_query_failed_receipt_blocks_learning(gate_home, batched):
     gate = _make_gate(gate_home)
     run = _run_batches(gate) if batched else _run(gate, _report([
         _source('events-a', 'transient_error', 0), _source('events-b', 'transient_error', 0)]))
@@ -448,23 +442,6 @@ def test_query_failed_receipt_cannot_produce_an_evolution_candidate(gate_home, b
     assert run.status == 'failed'
     if batched:
         assert run.steps[0].error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
-    state = {}
-    AssetMutationLedger().observe(
-        state, 'workflows', {'action': 'run', 'workflow_id': run.workflow_id}, run.to_dict(),
-        owner_home=gate.home, workspace_root=gate.home, call_id='guardrails-call')
-    request = freeze_asset_mutations(gate.home, state, run_id=run.workflow_run_id,
-                                     thread_id='guardrails-thread')
-    assert request is not None
-    assert request['evidence_tags'] == ['query_failed']
-    assert request['targets'] == [] and request['executions'] == []
-    parts = ('data', 'asset_evolution', 'requests', run.workflow_run_id + '.json')
-    assert read_evolution_json(gate.home, parts) == request
-    service = AssetEvolutionService(gate.home, maintenance_mode='autonomous')
-    result = service.process(run.workflow_run_id)
-    assert result == {'status': 'query_failed', 'notices': [], 'routes': []}
-    persisted = read_evolution_json(gate.home, parts)
-    assert persisted['evidence_tags'] == ['query_failed'] and persisted['result'] == result
-    repeated = service.process(run.workflow_run_id)
-    assert repeated == {**result, 'duplicate': True}
-    assert not (gate.home / 'data/asset_evolution/candidates').exists()
-    assert not (gate.home / 'data/asset_extractions').exists()
+    from agent_py_agent.agent.assets.mutation_ledger import query_analysis_blocked
+
+    assert query_analysis_blocked(run.to_dict())

@@ -15,13 +15,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.assets import revision_history as history
-from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
 from agent_py_agent.agent.assets.turn_extractor import (
     commit_extracted_assets,
     propose_assets_from_turns,
     save_evolution_draft,
 )
-from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
 from agent_py_agent.agent.capability.asset_evolution_routes import (
     save_evolution_proposal,
     write_evolution_json,
@@ -90,13 +88,11 @@ def drain(setup, *, cursor=None, items=128, now=None):
     pytest.fail('auxiliary lane did not complete: ' + repr(rows[-1]))
 
 
-# LLM: 请求通过真实freeze落盘；已处理标记由真实service生成，然后仅回填测试时间。
 # 函数用途: 生成有确定业务身份的过期或未处理请求。
 def evolution_request(setup, name, *, processed=True, age=15):
     home, now = setup
-    value = freeze_asset_mutations(home.owner_home_dir, {'asset_mutations': {'evidence_tags': ['query_failed']}}, run_id=name)
+    value = {'schema_version': 'asset_evolution_request.v1', 'run_id': name, 'evidence_tags': ['query_failed']}
     if processed:
-        assert AssetEvolutionService(home.owner_home_dir).process(name)['status'] == 'query_failed'
         value['result'] = {'status': 'query_failed', 'notices': [], 'routes': []}
     value['created_at'] = (now - timedelta(days=age)).isoformat()
     parts = ('data', 'asset_evolution', 'requests', name + '.json')
@@ -307,7 +303,6 @@ def test_real_writers_ttl_matrix_and_exact_usage(setup):
     assert all(not path.exists() for path in expired)
     assert all(path.exists() for path in retained)
     assert all(path.read_bytes() == value for path, value in protected.items())
-    assert AssetEvolutionService(root).process('processed')['status'] == 'absent'
     published_rows = history.list_versions(root, 'script', 'published', limit=200)
     assert len(published_rows) == 101
     assert history.get_version(root, 'script', 'published', 1)['legacy'] is False

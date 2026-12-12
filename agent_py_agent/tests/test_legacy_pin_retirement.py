@@ -74,18 +74,20 @@ def test_thread_discovery_does_not_mount_assets(home):
 
 
 def test_old_trial_cannot_roll_back_current_code(home):
-    from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
 
     root = home / "data/asset_evolution"
     trial = root / "trials/collect.json"
     before = _save(trial, {"schema_version": "asset_evolution_trial.v1", "asset_id": "collect",
                            "promoted_version": 2, "promoted_definition_ref": "a" * 64,
                            "promoted_sha256": "b" * 64, "base_version": 1, "active": True})
-    _save(root / "requests/old.json", {"schema_version": "asset_evolution_request.v1", "run_id": "old",
+    original = _save(root / "requests/old.json", {"schema_version": "asset_evolution_request.v1", "run_id": "old",
           "executions": [{"asset_id": "collect", "execution": {"sha256": "b" * 64, "call_id": "c"}}]})
-    service = AssetEvolutionService(home)
-    assert service.process("old")["routes"] == []
-    assert service.process("old")["duplicate"]
+    scripts = ScriptStore(home)
+    scripts.save_script(AssetDescriptor("collect", "script", "采集"), "print(3)")
+    assert scripts.get_script("collect")["code"].strip() == "print(3)"
+    assert (root / "requests/old.json").read_bytes() == original
     assert trial.read_bytes() == before
 
 

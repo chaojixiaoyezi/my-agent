@@ -35,9 +35,6 @@ from agent_py_agent.agent.agent_core.tool_context.live_summary import (
 from agent_py_agent.agent.agent_core.tool_context.reducer import (
     _externalized_result_summary,
 )
-from agent_py_agent.agent.capability.asset_evolution import (
-    route_evolution_lesson,
-)
 from agent_py_agent.agent.capability.memory_search_tool import MemorySearchTool
 from agent_py_agent.agent.capability.persona_tool import (
     UpdatePersonaTool,
@@ -66,12 +63,6 @@ from agent_py_agent.agent.runtime_errors import (
 from agent_py_agent.agent.scheduler.precheck import PrecheckToolFailure
 from agent_py_agent.agent.scheduler.repository import SchedulerNotFoundError
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
-from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
-from agent_py_agent.agent.tooling._filesystem_search import SearchTextTool
-from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool
-from agent_py_agent.agent.tooling.controlled_exec import ControlledExecTool
-from agent_py_agent.agent.tooling.datasources_tool import DatasourcesTool
-from agent_py_agent.agent.tooling.gateway_status import GatewayStatusTool
 from agent_py_agent.agent.tooling.mcp_client import MCPError, MCPToolInfo
 from agent_py_agent.agent.tooling.mcp_registration import build_proxy_tool
 from agent_py_agent.agent.tooling.models import (
@@ -86,7 +77,6 @@ from agent_py_agent.agent.tooling.registry_invoke import (
     _format_tool_exception,
     structured_tool_error,
 )
-from agent_py_agent.agent.tooling.result_display import artifact_read_display
 from agent_py_agent.agent.tooling.runtime_contracts import (
     ToolFailureFacts,
     ToolResult,
@@ -553,7 +543,6 @@ def test_tier4_capability_plugins_and_orchestration_clarity(tmp_path: Path) -> N
     assert gst_out.error_code == "TOOL_UNAVAILABLE" and gst_out.effect_outcome == "not_started"
 
     assert SendGuidanceTool is not None
-    assert callable(route_evolution_lesson)
     assert UpdatePersonaTool is not None
 
 
