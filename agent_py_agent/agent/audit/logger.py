@@ -454,25 +454,6 @@ class AuditLogger:
 
     # 便捷方法
 
-    def log_create_task(
-        self,
-        task_id: str,
-        user_id: str,
-        channel: str,
-        details: dict[str, Any] | None = None,
-    ) -> AuditEntry:
-        """记录创建任务。"""
-        return self.log(
-            LogParams(
-                action=AuditAction.CREATE_TASK,
-                user_id=user_id,
-                channel=channel,
-                target_type="task",
-                target_id=task_id,
-                details=details,
-            )
-        )
-
     def log_dispatch(
         self,
         task_id: str,

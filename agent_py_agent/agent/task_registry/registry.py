@@ -174,12 +174,6 @@ class TaskRegistry:
                 for row in rows
             ]
 
-    def remove_task(self, task_id: str) -> None:
-
-        with self._store._connection() as conn:
-            conn.execute("DELETE FROM task_registry WHERE task_id = ?", (task_id,))
-            conn.commit()
-
     def update_task_status(self, task_id: str, status: str, *, expected_status: str | None = None) -> bool:
         """原子改状态。expected_status 给定时做 CAS(仅当前状态匹配才改,防丢更新/迟到写覆盖);
         并默认拒绝把终态(done/cancelled/abandoned…)改回非终态(防终态被复活)。返回是否真改了。"""
@@ -206,20 +200,3 @@ class TaskRegistry:
             )
             conn.commit()
             return cursor.rowcount > 0
-
-    def get_task_timestamps(self, task_id: str) -> dict | None:
-        """获取任务的时间戳信息。"""
-
-        with self._store._connection() as conn:
-            cursor = conn.execute(
-                "SELECT created_at, updated_at FROM task_registry WHERE task_id = ?",
-                (task_id,),
-            )
-            row = cursor.fetchone()
-
-        if row:
-            return {
-                "created_at": row[0],
-                "updated_at": row[1],
-            }
-        return None

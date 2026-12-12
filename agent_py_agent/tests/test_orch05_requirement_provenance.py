@@ -1435,7 +1435,7 @@ def test_acceptance_invalidates_old_events_then_recovers_with_fresh_tests_and_re
     repo.link_verification(context, requirement_id='REQ', event_ids=[old['id']], observation_scope=scope)
     repo.record_acceptance(context, AcceptanceRecord('accepted-v1', 'REQ', 'acceptor', 'v1'))
     # 无关路径不失效，未变版本保持原事件与review可复用。
-    assert repo.invalidate_edited_paths(context, root=record.root, paths=['docs/unrelated.md']) == []
+    assert repo.mark_edited(context, root=record.root, paths=['docs/unrelated.md'])['invalidated_requirements'] == []
     assert repo.get_requirement('owner', 'REQ').to_dict()['current_verification_event_ids'] == [old['id']]
     repo.bind_requirement(context, record)
     assert repo.record_acceptance(context, AcceptanceRecord('reuse', 'REQ', 'acceptor', 'v1')).review_id == 'review-1'
@@ -1443,7 +1443,7 @@ def test_acceptance_invalidates_old_events_then_recovers_with_fresh_tests_and_re
     if change == 'version':
         repo.bind_requirement(context, replace(record, input_version=version))
     else:
-        assert repo.invalidate_edited_paths(context, root=record.root, paths=['src/a.py']) == ['REQ']
+        assert repo.mark_edited(context, root=record.root, paths=['src/a.py'])['invalidated_requirements'] == ['REQ']
     req = repo.get_requirement('owner', 'REQ')
     assert req.verification_invalidated_event_id >= old['id']
     assert req.verification_event_ids == (old['id'],)  # 历史引用保留，当前有效集合另由边界派生。
@@ -1508,7 +1508,7 @@ def test_old_database_migration_preserves_valid_refs_and_fences_preexisting_inva
     repo, context, record, old = _reviewed_requirement(tmp_path, scope='full')
     repo.bind_requirement(context, replace(record, requirement_id='UNCHANGED', watched_paths=('docs/b.md',)))
     repo.link_verification(context, requirement_id='UNCHANGED', event_ids=[old['id']], observation_scope='module_only')
-    repo.invalidate_edited_paths(context, root=record.root, paths=['src/a.py'])
+    repo.mark_edited(context, root=record.root, paths=['src/a.py'])
     # 创建真实旧列布局；只移除新列，所有原历史表/事件/关联内容不改。
     with sqlite3.connect(repo.db_path) as conn:
         columns = [row[1] for row in conn.execute('PRAGMA table_info(requirement_links)')

@@ -158,11 +158,6 @@ class SandboxEgressPlan:
         default_factory=lambda: [None], init=False, compare=False, repr=False,
     )
 
-    # 函数用途: 返回 egress=<事实> 文本；没有 owner 出站层时为空串。
-    @property
-    def fact_text(self) -> str:
-        return f"egress={self.fact}" if self.fact else ""
-
     @property
     def netns_handle(self) -> NetnsEgressHandle | None:
         return self._netns_handle_box[0]
