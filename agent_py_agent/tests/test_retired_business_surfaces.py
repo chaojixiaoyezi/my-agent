@@ -1,7 +1,21 @@
+"""仅用合成配置和原集合事务验证退役边界。"""
+import json
+from dataclasses import fields
+from types import SimpleNamespace
+
 import pytest
 
 from agent_py_agent.agent.command_catalog import COMMAND_INDEX
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.plugin_host.action_specs import action_spec
+from agent_py_agent.agent.plugin_host.errors import HostAPIError
+from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.tooling.action_policy import get_snapshot
+from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
+from agent_py_agent.agent.tooling.registry_auth import normalize_tool_grants
+from agent_py_agent.agent.tooling.versioned_input_decoder import RETIRED_BUSINESS_TOOLS
+from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore
+from agent_py_agent.tests.test_schedule_control import _agent
 
 
 @pytest.mark.parametrize("name", ("space", "team"))
@@ -95,3 +109,51 @@ def test_request_with_retired_space_reports_not_started_unless_it_had_started(ow
     else:
         assert response["effect_outcome"] == "not_started"
         assert "没有执行" in response["user_error"] and "重新发送" in response["user_error"]
+
+
+@pytest.mark.parametrize("group,collection,row,key", [
+    ("intercept.rules", "policy_command_rules",
+     {"rule_id": "fixture", "name": "synthetic", "tool": "fixture", "enabled": True, "priority": 1,
+      "decision": "deny", "created_at": 1, "updated_at": 1}, "fixture"),
+    ("intercept.tool_config", "policy_tool_config",
+     {"tool": "fixture", "default_decision": "ask", "judge_enabled": False}, "fixture"),
+    ("intercept.judge", "policy_judge_config",
+     {"enabled": False, "timeout_seconds": 1, "max_calls_per_hour": 1}, "default"),
+    ("scope_policy.rules", "scope_rules",
+     {"rule_id": "r", "kind": "domain_deny", "pattern": "example.invalid", "enabled": True, "priority": 2}, "r"),
+    ("scope_policy.task_rules", "scope_task_rules",
+     {"rule_id": "r", "task_id": "t", "kind": "domain_deny", "pattern": "example.invalid",
+      "enabled": True, "priority": 2}, "r"),
+    ("scope_policy.task_scope", "scope_task_scopes",
+     {"task_id": "t", "workspace_subpaths": [], "network": "none"}, "t"),
+    ("scope_policy.task_constraints", "scope_task_constraints",
+     {"task_id": "t", "constraint_id": "c", "kind": "tool_denylist", "tools": ["fixture"]}, "c"),
+])
+def test_admin_can_inspect_and_retire_only_approved_revision(tmp_path, group, collection, row, key):
+    agent = _agent(tmp_path)
+    home = agent.home_paths.owner_home_dir
+    store = OwnerServiceStore(home, action="fixture")
+    tool = AdminControlsTool(agent)
+    entry = {**row, "owner_id": store.owner_id}
+    store.transaction(collection, lambda data: data.update({key: entry}) or {"ok": True},
+                      idempotency_key="fixture", params_digest="fixture")
+    params = {"owner_id": store.owner_id, "policy_group": group}
+    read = tool.execute({"action": "list_policy_rules", **params})
+    assert read.ok, read.output
+    view = json.loads(read.output)
+    assert view["rules"][0]["rule_id"] == key and view["revision"] == 1
+    write = {"action": "remove_policy_rule", "rule_id": key, "idempotency_key": "fixture-remove",
+             "expected_revision": 1, **params}
+    assert tool.execute(write).error_code == "HUMAN_RESPONSE_REQUIRED"
+    assert tool.execute_scoped(write, None).error_code == "HUMAN_RESPONSE_REQUIRED"
+    proof = SimpleNamespace(human_approval_check=lambda: None)
+    assert tool.execute_scoped(dict(write, expected_revision=0), proof).error_code == "REVISION_CONFLICT"
+    assert store.get(collection, key) == entry
+    if group == "intercept.rules":
+        assert get_snapshot(home, "command")["rules"] == [row]
+    result = tool.execute_scoped(write, proof)
+    assert result.ok and json.loads(result.output)["revision"] == 2
+    assert tool.execute_scoped(write, proof).output == result.output
+    assert store.get(collection, key) is None
+    if group == "intercept.rules":
+        assert not get_snapshot(home, "command")["rules"]

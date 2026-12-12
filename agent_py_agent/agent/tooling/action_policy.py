@@ -1416,6 +1416,52 @@ def _belongs(row, owner_id, task_id=None):
             and (task_id is None or row.get('task_id') == task_id))
 
 
+def manage_existing_policy(home, params, *, authorize):
+    """仅治理仍生效的旧规则；不开放任意集合名、写入正文或已退役的任务创建接口。"""
+    import hashlib
+
+    group = params.get("policy_group")
+    if type(group) is not str or group not in _policy_collections or not authorize():
+        raise BusinessError("INVALID_SCHEMA")
+    collection, shape, field, _ = _policy_collections[group]
+    owner = home.owner_id
+    action = params["action"]
+    required = {"action", "owner_id", "policy_group"}
+    if action == "list_policy_rules" and set(params) == required:
+        store = OwnerServiceStore.read_only(home.owner_home_dir)
+        rows, revision = store._record_view(collection, None, all_rows=True)
+        rules = []
+        for row in rows:
+            if not _belongs(row, owner):
+                raise BusinessError("CAPABILITY_DENIED")
+            public = _public_policy_row(row, shape)
+            # 仅列可供管理员核对和退役的标识与效果，不回显提示、路径或命令参数。
+            summary = {k: public[k] for k in ("tool", "task_id", "kind", "decision", "enabled",
+                       "default_decision", "network", "priority") if k in public}
+            rules.append({"rule_id": public[field] if field else "default", **summary})
+        return {"owner_id": owner, "policy_group": group, "revision": revision, "rules": rules}
+
+    identity = params.get("rule_id")
+    revision = params.get("expected_revision")
+    if (action != "remove_policy_rule" or set(params) != required | {"rule_id", "expected_revision", "idempotency_key"}
+            or type(identity) is not str or not identity or type(revision) is not int or revision < 0):
+        raise BusinessError("INVALID_SCHEMA")
+
+    def remove(records):
+        row = records.get(identity)
+        if not _belongs(row, owner) or (row.get(field) if field else "default") != identity:
+            raise BusinessError("REVISION_CONFLICT")
+        del records[identity]
+        return {"owner_id": owner, "policy_group": group, "rule_id": identity, "revision": revision + 1,
+                "deleted": True}
+
+    store = OwnerServiceStore(home.owner_home_dir, owner_id=owner, subject_id="local/main", action=action,
+                              authorize=authorize)
+    digest = hashlib.sha256(json.dumps([owner, group, identity]).encode()).hexdigest()
+    return store.transaction(collection, remove, expected_revision=revision, params_digest=digest,
+                             idempotency_key=params["idempotency_key"])
+
+
 def _workspace_paths(root, paths):
     result = []
     for value in paths:

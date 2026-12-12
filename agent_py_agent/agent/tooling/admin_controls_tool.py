@@ -1,5 +1,5 @@
 # LLM: 管理员工具只供可信管理员主代理；已授权管理操作免逐次确认，执行时仍核 local/main 与主代理身份。
-#   例外：set_user_persona 跨 owner 改写人格，归 dangerous 且每次须本人一键确认（auto/Full Access 不免除）。
+#   例外：改写人格或移除已有策略，归 dangerous 且每次须本人一键确认（auto/Full Access 不免除）。
 #   账号沿原 LocalUserLifecycle/Store；控制与资源仍写目标原 tool_policy.json，密码只进原账号散列字段。
 #   本地用户名和规范 owner 引用只用于定位目标，不从模型参数或自然语言取得管理员身份。
 #   改动须同步 owner_admin_controls、audit_records 工具、错误码块与 test_decision_audit_controls。
@@ -55,8 +55,8 @@ _ACTION_ALIASES = {"list_owners": "list", "set_controls": "set", "grant_resource
                    "revoke_resource": "resource_revoke"}
 _USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user", "delete_user"})
 _NETWORK_ACTIONS = frozenset({"get_network_policy", "update_network_policy"})
-# 唯一须本人逐次确认的动作：跨 owner 改写人格正文/模式。
-_HUMAN_CONFIRMED_ACTION = "set_user_persona"
+# 须本人逐次确认：跨 owner 改写人格或移除现行策略。
+_HUMAN_CONFIRMED_ACTIONS = ("set_user_persona", "remove_policy_rule")
 # 拒绝原因码到错误码：身份/范围类是权限拒绝，策略文件坏了按持久化阻塞，其余按参数错误
 _REASON_CODES = {"not_admin": "ADMIN_CONTROL_DENIED", "admin_self_only": "ADMIN_CONTROL_DENIED",
                  "policy_unreadable": "TOOL_PERSISTENCE_FAILED"}
@@ -152,6 +152,7 @@ class AdminControlsTool(BaseTool):
             "仅本机管理员主会话按明确要求操作。list_owners/get 查用户，set_controls 改权限，resources 查资源授权。"
             "delete_user 仅删空闲本地账号并归档目录。飞书登录名用 *_feishu_login_username。网络策略先 get_network_policy，仅管理员前台或绑定私聊。"
             "改他人或群人格先 get_user_persona，再 set_user_persona 带 expected_revision 和所改文件全文，每次须本人确认。群设置影响全群。"
+            "旧策略先 list_policy_rules，再凭原 revision、rule_id 和防重键 remove_policy_rule，须本人确认。"
             + _CURRENT_ASSISTANT_READ_HINT
         ),
         input_schema={
@@ -160,8 +161,12 @@ class AdminControlsTool(BaseTool):
                 "action": {"type": "string", "enum": ["get", "list_owners", "set_controls", "grant_resource", "revoke_resource",
                     "create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user", "delete_user",
                     "list", "set", "resources", "resource_grant", "resource_revoke", "get_network_policy", "update_network_policy",
-                    *GOVERNANCE_TOOL_ACTIONS, *FEISHU_LOGIN_USERNAME_OPERATIONS.values()], "description": "按目标选动作，勿自行开启跨用户审计。"},
+                    "list_policy_rules", "remove_policy_rule", *GOVERNANCE_TOOL_ACTIONS, *FEISHU_LOGIN_USERNAME_OPERATIONS.values()], "description": "按目标选动作，勿自行开启跨用户审计。"},
                 **_described_governance_schema(),
+                "policy_group": {"type": "string", "enum": ["intercept.rules", "intercept.tool_config",
+                    "intercept.judge", "scope_policy.rules", "scope_policy.task_rules", "scope_policy.task_scope",
+                    "scope_policy.task_constraints"], "description": "现行旧策略组，同时传规范 owner_id。"},
+                "rule_id": {"type": "string", "description": "从该组策略列表原样复制。"},
                 "owner_id": {"type": "string", "description": "规范 ID、open_id、登录名或唯一显示名。重名用规范 ID。"},
                 "expected_sha256": {"type": "string", "description": "更新网络必填，复制 permissions_sha256 或 absent。"},
                 "expected_owner_id": {"type": "string", "description": "按名称更新网络须复制 policy.owner_id。"},
@@ -249,11 +254,11 @@ class AdminControlsTool(BaseTool):
             deferred_summary="管理账号、授权、网络、人格及受管用户",
         ),
     )
-    # LLM: 仅 set_user_persona 归 dangerous 并要求本人一键确认（auto/Full Access 也不免除）；其余动作沿原 read_only/mutating 不弹窗。
+    # LLM: 人格写入与旧策略移除归 dangerous 并要求本人一键确认（auto/Full Access 也不免除）；其余动作沿原 read_only/mutating 不弹窗。
     runtime_policy = ToolRuntimePolicy(
         effect_resolver=EffectResolverPolicy("mutating", by_parameter=(("action", (*((action, "read_only") for action in
-            ("list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", FEISHU_LOGIN_USERNAME_READ_ACTION, *GOVERNANCE_READ_ACTIONS)),
-            (_HUMAN_CONFIRMED_ACTION, "dangerous"))),)),
+            ("list_policy_rules", "list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", FEISHU_LOGIN_USERNAME_READ_ACTION, *GOVERNANCE_READ_ACTIONS)),
+            *((action, "dangerous") for action in _HUMAN_CONFIRMED_ACTIONS))),)),
         approval_policy=ApprovalPolicy("always", always_effects=("dangerous",), require_human=True),
         sandbox_policy=SandboxPolicy("none"),
         concurrency_policy=ConcurrencyPolicy("serial"),
@@ -284,7 +289,7 @@ class AdminControlsTool(BaseTool):
     #   写入前拒绝，后台/定时/自主回合不能以模式或参数代替本人点击。其余动作原样委托 execute。
     # 函数用途: 在统一调用入口核验 set_user_persona 的本人确认，再进入原治理领域服务。
     def execute_scoped(self, params: dict, context) -> ToolHandlerOutcome:
-        if params.get("action") != _HUMAN_CONFIRMED_ACTION:
+        if params.get("action") not in _HUMAN_CONFIRMED_ACTIONS:
             return self.execute(params)
         refusal = self._caller_refusal()
         if refusal is not None:
@@ -295,8 +300,41 @@ class AdminControlsTool(BaseTool):
                 raise PermissionError("HUMAN_RESPONSE_REQUIRED")
             proof()
         except PermissionError:
-            return _human_confirmation_required()
+            return _human_confirmation_required(params["action"])
+        if params["action"] == "remove_policy_rule":
+            return self._policy_control(params)
         return _managed_control(self._agent.home_paths, params, config_provider=lambda: self._agent.config)
+
+    def _policy_control(self, params):
+        from contextlib import nullcontext
+
+        from ..user_space.local_user_store import LocalUserStore
+        from .action_policy import manage_existing_policy
+
+        home = self._agent.home_paths
+        owner = params.get("owner_id")
+        target = owner_home_paths_by_id(home, owner)
+        if target is None or target.owner_id != owner or not target.owner_home_dir.is_dir():
+            return _refuse("invalid_changes", "请先用 list_owners 核对已建档的规范 owner_id。")
+        guard = nullcontext()
+        if owner.startswith("local/") and owner != "local/main":
+            guard = LocalUserStore(home.root).locked(("local_users", owner.split("/")[-1] + ".json"))
+        try:
+            with guard:
+                stat = target.owner_home_dir.stat(follow_symlinks=False)
+
+                def authorized():
+                    return (self._caller_refusal() is None
+                            and os.path.samestat(stat, target.owner_home_dir.stat(follow_symlinks=False)))
+
+                result = manage_existing_policy(target, params, authorize=authorized)
+        except (ValueError, RuntimeError, OSError) as error:
+            code = getattr(error, "code", "TOOL_PERSISTENCE_FAILED")
+            message = (f"未能确认策略操作（{code}）。请用规范 owner_id 和 policy_group 重查原组；"
+                       "移除时复制同一项 rule_id、expected_revision 并填写 idempotency_key，不要盲目重试。")
+            return ToolHandlerOutcome(TOOL_NAME, False, message, error_code=code,
+                effect_outcome=getattr(error, "effect_outcome", getattr(error, "outcome", "unknown")))
+        return ToolHandlerOutcome(TOOL_NAME, True, json.dumps(result, ensure_ascii=False))
 
     # LLM: 每次执行都重核真实 local/main 与主代理身份；不读模型参数或显示名。
     # 函数用途: 返回非管理员或子代理调用的统一拒绝，可执行时返回 None。
@@ -326,9 +364,11 @@ class AdminControlsTool(BaseTool):
             if action in {"get_user", "get_user_persona"}:
                 refusal.next_action = _CURRENT_ASSISTANT_READ_HINT
             return refusal
-        if action == _HUMAN_CONFIRMED_ACTION:
+        if action in _HUMAN_CONFIRMED_ACTIONS:
             # 直接调用不持执行器的人工批准证明，人格写入只能经原审批入口。
-            return _human_confirmation_required()
+            return _human_confirmation_required(action)
+        if action == "list_policy_rules":
+            return self._policy_control(params)
         if action in FEISHU_LOGIN_USERNAME_OPERATIONS.values():
             return _feishu_login_username_control(home, params)
         if {"open_id", "login_username"} & params.keys():
@@ -582,9 +622,9 @@ def _refuse(reason: str, message: str, *, next_action: str = "") -> ToolHandlerO
 
 # LLM: 写入前拒绝，不留副作用；提示模型等待原审批入口的本人确认，不让管理员改走手工命令。
 # 函数用途: 生成人格写入缺少有效本人确认时的统一拒绝回执。
-def _human_confirmation_required() -> ToolHandlerOutcome:
+def _human_confirmation_required(action) -> ToolHandlerOutcome:
     report = {"reason": "human_confirmation_required",
-              "message": "set_user_persona 需要管理员在确认框中本人一键批准这一次调用；本次未写入。"}
+              "message": f"{action} 需要管理员在确认框中本人一键批准这一次调用；本次未写入。"}
     return ToolHandlerOutcome(TOOL_NAME, False, json.dumps(report, ensure_ascii=False), error_code="HUMAN_RESPONSE_REQUIRED",
                               effect_outcome="not_started", result_envelope={TOOL_NAME: {"reason": report["reason"]}})
 
