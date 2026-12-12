@@ -715,7 +715,9 @@ def classify_credential_exception(
         code = str(exc.code or "CREDENTIAL_INPUT_UNAVAILABLE")
         eff = str(exc.effect_outcome or effect_outcome)
         raw_stage = str(exc.stage or default_stage)
-        if code == "TOOL_INVALID_ARGUMENTS":
+        if code == "NETWORK_DISABLED":
+            next_action = "请确认本次脚本允许联网并取得网络授权后重试。离线运行请移除凭据和网络请求。"
+        elif code == "TOOL_INVALID_ARGUMENTS":
             if tool_name == 'scripts':
                 next_action = ('请用 scripts(action="run", script_id=原脚本ID, credentials=["https://<目标系统地址>"])；'
                                'credentials 传非空系统 URL 或别名数组，勿传空串或明文。')

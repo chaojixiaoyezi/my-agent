@@ -9,6 +9,8 @@ import socket
 
 def credential_request(target, method, path_or_url, *, headers=None, body=None):
     """用本轮绑定的目标发同源请求。body 返回字节，大响应改用临时文件 body_path。"""
+    if os.environ.get("MY_AGENT_CREDENTIAL_RPC_NETWORK_DISABLED") == "1":
+        raise RuntimeError("NETWORK_DISABLED：本次运行未开放网络，未发送。请取得网络授权后重试，或移除网络请求。")
     path = os.environ.get("MY_AGENT_CREDENTIAL_RPC_SOCKET")
     token_file = os.environ.get("MY_AGENT_CREDENTIAL_RPC_TOKEN_FILE")
     if not path or not token_file:

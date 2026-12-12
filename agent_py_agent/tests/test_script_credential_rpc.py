@@ -312,3 +312,34 @@ except RuntimeError as exc:
     assert server.request_paths == ["/large"]
     assert result.ok and "CREDENTIAL_RESPONSE_HEADERS_TOO_LARGE" in result.output
     assert "已发送" in result.output and "CREDENTIAL_RPC_INTERRUPTED" not in result.output
+
+
+@pytest.mark.parametrize("kind", ["user", "main"])
+def test_network_off_prestart(tmp_path, kind):
+    space = pool._space(tmp_path, kind)
+    pool._submit(space, pool.PORTAL, secret=pool._secret(kind, "offline"), alias="api")
+    _write_permissions(space.agent.home_paths, {"enabled": False})
+    result = _run(space, "print('unexpected launch')", "api")
+    assert result.error_code == "NETWORK_DISABLED"
+    assert not result.ok and result.effect_outcome == "not_started"
+    details = result.metadata["handler_details"]
+    assert details["started"] is False and details["exit_code"] is None
+    assert "网络" in result.output and "未启动" in result.output and "网络" in details["next_action"]
+    assert "绑定卡片" not in result.output
+
+
+def test_sdk_offline_vs_unbound(tmp_path):
+    space = pool._space(tmp_path, "user")
+    code = """
+from agent_py_agent.runtime_sdk import credential_request
+try:
+    credential_request("api", "GET", "/")
+except RuntimeError as exc:
+    print(str(exc).split("：")[0])
+"""
+    assert pool._tool(space, "scripts", {"action": "save", "script_id": "sdk_check", "code": code,
+                                          "description": "确认网络状态", "effects": "read_only"}).ok
+    for enabled, expected in ((True, "CREDENTIAL_NOT_AUTHORIZED"), (False, "NETWORK_DISABLED")):
+        _write_permissions(space.agent.home_paths, {"enabled": enabled})
+        result = pool._tool(space, "scripts", {"action": "run", "script_id": "sdk_check"})
+        assert result.ok and expected in result.output, result.error_code

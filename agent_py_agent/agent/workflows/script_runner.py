@@ -850,6 +850,18 @@ def _resolve_staging_network_scope(owner_home, network_enabled, network_egress):
     raise refusal
 
 
+def require_script_credential_network(enabled, access):
+    if enabled and access:
+        return
+    from ..user_space.task_credential_storage import CredentialInputError
+
+    reason = ('当前空间或上级权限已关闭网络' if not enabled else '本次运行或脚本访问范围未开放网络')
+    raise CredentialInputError(
+        'NETWORK_DISABLED', f'{reason}，无法使用卡片，脚本未启动。',
+        stage='runtime_gate', effect_outcome='not_started',
+    )
+
+
 def _network_sandbox_refusal(reason):
     """只接受系统出站边界；外层 Seatbelt 的存在无法证明外层网络策略。"""
     refusal = SandboxUnavailableError(f'SANDBOX_UNAVAILABLE: {reason}')
@@ -1866,7 +1878,10 @@ class ScriptRunner:
             entrypoint = safe_path(folder, metadata.get('entrypoint', 'main.py'))
             write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
                                       metadata['code'], file_mode=0o700)
-            requested_network = not offline_test and _network_access(metadata, network_access) and self.network_enabled
+            access = not offline_test and _network_access(metadata, network_access)
+            if has_cred:
+                require_script_credential_network(self.network_enabled, access)
+            requested_network = access and self.network_enabled
             egress = plan_sandbox_egress(network_egress, network_access=requested_network)
             net_allowed = egress.network_access
             if egress.fact:
@@ -1893,6 +1908,8 @@ class ScriptRunner:
             env = _environment(metadata, folder, input_json,
                 host_credential_env_names=self.host_credential_env_names, work_context=context,
                 drawer_dir=drawer_dir)
+            if not net_allowed:
+                env['MY_AGENT_CREDENTIAL_RPC_NETWORK_DISABLED'] = '1'
             if target is not None:
                 env['MY_AGENT_RUN_OUT'] = str(folder / 'run_out')
             sdk_root = Path(__file__).resolve().parents[2]
@@ -1944,17 +1961,15 @@ class ScriptRunner:
                     if map_key:
                         rpc_targets[map_key] = (lease, material)
                         cred_files_map[map_key] = str(cf.env_path)
-                if net_allowed:
-                    from .credential_rpc import credential_rpc
-
-                    rpc_stack = cred_stack.enter_context(ExitStack())
-                    capture['close_rpc'] = rpc_stack.close
-                    rpc_socket, capture['start_rpc'] = rpc_stack.enter_context(credential_rpc(
-                        rpc_targets, folder, network_egress, script_effects(metadata), env))
-                    if interpreter != 'python3':
-                        python, runtime_read_roots = _interpreter_runtime('python3')
-                        env.update(PYTHONPATH=str(sdk_root.parent), PYTHONSAFEPATH='1', PYTHONDONTWRITEBYTECODE='1',
-                                   PATH=str(Path(python).parent) + os.pathsep + env.get('PATH', os.defpath))
+                from .credential_rpc import credential_rpc
+                rpc_stack = cred_stack.enter_context(ExitStack())
+                capture['close_rpc'] = rpc_stack.close
+                rpc_socket, capture['start_rpc'] = rpc_stack.enter_context(credential_rpc(
+                    rpc_targets, folder, network_egress, script_effects(metadata), env))
+                if interpreter != 'python3':
+                    python, runtime_read_roots = _interpreter_runtime('python3')
+                    env.update(PYTHONPATH=str(sdk_root.parent), PYTHONSAFEPATH='1', PYTHONDONTWRITEBYTECODE='1',
+                               PATH=str(Path(python).parent) + os.pathsep + env.get('PATH', os.defpath))
                 env[CREDENTIAL_FILE_ENV] = str(cred_files[0].env_path)
                 env[CREDENTIAL_FILES_ENV] = json.dumps(cred_files_map, ensure_ascii=False)
                 capture['cred_material'] = lease_materials[0][1]
