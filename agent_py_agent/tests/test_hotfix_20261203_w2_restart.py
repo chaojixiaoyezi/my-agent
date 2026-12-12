@@ -314,9 +314,9 @@ def test_curator_handoff_requires_original_durable_lease(context, tmp_path, wron
 
 
 @pytest.mark.parametrize("raises", [False, True])
-@pytest.mark.parametrize("handoff_accepted", [False, True])
-def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
-    context, tmp_path, monkeypatch, raises, handoff_accepted,
+@pytest.mark.parametrize("phase", ["paused", "approved", "stopped"])
+def test_curator_empty_or_failure_settlement_respects_commit_gate(
+    context, tmp_path, raises, phase,
 ):
     from agent_py_agent.agent.memory_store import curator as module
     from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
@@ -329,15 +329,8 @@ def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
     control = context.background_shutdown
     future = Future()
     control.bind(SimpleNamespace(_curator_inflight={"current": future}))
-    executing, release, awaiting_decision = threading.Event(), threading.Event(), threading.Event()
+    executing, release = threading.Event(), threading.Event()
     wrote_failure = []
-    original_wait = module.wait_for_curator_restart_decision
-
-    def wait_for_decision():
-        awaiting_decision.set()
-        return original_wait()
-
-    monkeypatch.setattr(module, "wait_for_curator_restart_decision", wait_for_decision)
 
     def execute(_run, **_options):
         executing.set()
@@ -367,20 +360,22 @@ def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
     worker.start()
     try:
         assert executing.wait(3)
-        control.pause_for_restart(deadline=time.monotonic())
+        blockers = control.pause_for_restart(deadline=time.monotonic())
         before = store.restart_lease_snapshot()
-        release.set()
-        assert awaiting_decision.wait(3)
-        assert not wrote_failure and store.restart_lease_snapshot() == before
-        if handoff_accepted:
+        if phase == "approved":
+            proof, = control.prepare_restart_resume(blockers, process_identity=build_process_identity())
+            assert proof["curator_lease_id"] == run.lease_id
+        elif phase == "stopped":
             control.stop()
-            assert future.result(3)[0].status == "not_due"
-            assert not wrote_failure and store.restart_lease_snapshot() == before
-        else:
-            control.resume_after_restart_cancel()
-            assert future.result(3)[0].status == ("failed" if raises else "empty")
+        release.set()
+        status = future.result(3)[0].status
+        if phase == "paused":
+            assert control.restart_paused and status == ("failed" if raises else "empty")
             assert bool(wrote_failure) == raises
             assert not store.restart_lease_snapshot().active_lease
+        else:
+            assert status == "not_due"
+            assert not wrote_failure and store.restart_lease_snapshot() == before
     finally:
         release.set()
         control.stop()
