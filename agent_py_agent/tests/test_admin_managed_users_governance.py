@@ -169,29 +169,24 @@ def test_memory_injection_edit_delete_uses_formal_owner_store(managed):
     assert not service.list_memories("alice")["memories"]
 
 
-def test_asset_provision_installs_workflow_script_closure_and_toggles(managed):
+def test_asset_provision_installs_script_closure_and_toggles(managed):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
     from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
 
     root, service, home = managed
     source = root / "owners/local/main"
     ScriptStore(source).save_script(AssetDescriptor("source-code", "script", "Source code"), "print('hello')")
-    definition = WorkflowDefinition(AssetDescriptor("work", "workflow", "Work"),
-        (WorkflowStepSpec("step", "Step", "deterministic_script", script_id="source-code"),))
-    WorkflowStore(source).save_workflow(definition)
-    delivered = service.provision_assets("alice", "workflow", "work", auto_enable=False)
+    from agent_py_agent.agent.assets.descriptor import AssetRefs
+    ScriptStore(source).save_script(AssetDescriptor("work", "script", "Work",
+        refs=AssetRefs(scripts=("source-code",))), "pass")
+    delivered = service.provision_assets("alice", "script", "work", auto_enable=False)
     assert delivered is not None
-    target = WorkflowStore(home.home_dir).get_workflow("work")
-    assert target is not None and target.descriptor.metadata["enabled"] is False
-    assert target.descriptor.metadata["delivery_provenance"]["provisioned_by_admin"] is True
+    target = ScriptStore(home.home_dir).get_script("work")
+    assert target is not None and target["metadata"]["enabled"] is False
+    assert target["metadata"]["delivery_provenance"]["provisioned_by_admin"] is True
     assert ScriptStore(home.home_dir).get_script("source-code")["code"] == "print('hello')"
-    service.toggle_asset("alice", "workflow", "work", True)
-    assert WorkflowStore(home.home_dir).get_workflow("work").descriptor.metadata["enabled"] is True
+    service.toggle_asset("alice", "script", "work", True)
+    assert ScriptStore(home.home_dir).get_script("work")["metadata"]["enabled"] is True
 
 
 def test_dispatch_targets_own_conversation_and_queue_not_admin(managed):
@@ -372,7 +367,7 @@ def test_overview_aggregates_real_owner_counts_and_account_controls(managed):
     assert overview["disk_usage_bytes"] > 0
     assert overview["memory_counts"]["memories"] == 1
     assert overview["pending_governance_reviews_count"] == 1
-    assert set(overview["asset_counts"]) == {"workflows", "monitors", "scripts", "skills"}
+    assert set(overview["asset_counts"]) == {"monitors", "scripts", "skills"}
     assert "decision_model_allowed" in overview["controls"]
     assert "active_recent_count" in overview["task_counts"]
 
@@ -426,42 +421,26 @@ def test_admin_tool_preserves_persona_cas_and_denies_ordinary_actor(managed):
     assert service.get_persona("alice")["SOUL.md"] == "tool persona"
 
 
-@pytest.mark.parametrize("kind", ["script", "workflow"])
+@pytest.mark.parametrize("kind", ["script"])
 def test_stage3_provision_and_toggle_drive_canonical_execution_gates(managed, kind):
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDisabledError
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
     from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
-    from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+    from agent_py_agent.agent.workflows import ScriptRunner
 
     root, service, home = managed
     source = root / "owners/local/main"
-    if kind == "script":
-        ScriptStore(source).save_script(AssetDescriptor("gateasset", kind, "Gate asset"), 'print("{}")')
-    else:
-        WorkflowStore(source).save_workflow(WorkflowDefinition(AssetDescriptor("gateasset", kind, "Gate asset"), ()))
+    ScriptStore(source).save_script(AssetDescriptor("gateasset", kind, "Gate asset"), 'print("{}")')
     service.provision_assets("alice", kind, "gateasset", auto_enable=False)
-    runner = ScriptRunner(home.home_dir, use_sandbox=False) if kind == "script" else WorkflowEngine(home.home_dir)
+    runner = ScriptRunner(home.home_dir, use_sandbox=False)
     for step, enabled in enumerate((False, True, False)):
         if step:
             service.toggle_asset("alice", kind, "gateasset", enabled)
-        if kind == "script":
-            descriptor = ScriptStore(home.home_dir).get_script("gateasset")
-            assert descriptor["enabled"] is enabled
-            assert descriptor["metadata"]["enabled"] is enabled
-            result = runner.run_script("gateasset")
-            assert result.ok is enabled
-            assert result.error_code == ("" if enabled else "ASSET_DISABLED_BY_OWNER")
-        else:
-            definition = WorkflowStore(home.home_dir).get_workflow("gateasset")
-            assert definition.enabled is enabled and definition.descriptor.enabled is enabled
-            assert definition.descriptor.metadata["enabled"] is enabled
-            if enabled:
-                assert runner.run_workflow("gateasset").status == "succeeded"
-            else:
-                with pytest.raises(AssetDisabledError) as caught:
-                    runner.run_workflow("gateasset")
-                assert caught.value.error_code == "ASSET_DISABLED_BY_OWNER"
+        descriptor = ScriptStore(home.home_dir).get_script("gateasset")
+        assert descriptor["enabled"] is enabled
+        assert descriptor["metadata"]["enabled"] is enabled
+        result = runner.run_script("gateasset")
+        assert result.ok is enabled
+        assert result.error_code == ("" if enabled else "ASSET_DISABLED_BY_OWNER")
 
 
 @pytest.mark.parametrize("enabled_at_snapshot", [True, False])
@@ -1046,7 +1025,7 @@ def test_r2_admin_tool_consumes_exact_review_ticket_once(managed):
 
 
 @pytest.mark.parametrize("operation", ["provision_assets", "toggle_asset"])
-@pytest.mark.parametrize("kind,asset_id", [("script", "absent"), ("workflow", "absent"), ("skill", "absent"), ("monitor", "job_absent")])
+@pytest.mark.parametrize("kind,asset_id", [("script", "absent"), ("skill", "absent"), ("monitor", "job_absent")])
 def test_r2_missing_assets_return_not_started_domain_error(managed, operation, kind, asset_id):
     _root, service, _home = managed
     kwargs = {"enabled": True} if operation == "toggle_asset" else {}

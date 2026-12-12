@@ -5,14 +5,12 @@
 # 独审补证: 资源文件名秘密、目录FD释放，以及子进程在入箱前后直接退出的通知恢复；不以异常finally模拟进程中断。
 # Round2来源: 真实Scheduler安装/启停、通知终态/消费、根缺失404及未加引号短秘密；全部在临时Owner验证，不代表外部通道已送达。
 # Round3来源: R3-2/R3-3；真实子进程os._exit覆盖双存储undo、提交后回执重试及due索引，扩充YAML列表/数字PIN扫描；不代表断电或真实worker验收。
-from dataclasses import replace
 
 import pytest
 
 from agent_py_agent.agent.assets import topology
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor, AssetRefs
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 
 # LLM: 合成短值不依赖供应商形状或共享日志扫描；大小写和连接符必须走同一敏感键合同。
 # 常量用途: 覆盖基本词、camelCase、snake_case、kebab-case及带业务前缀的完整末尾片段。
@@ -424,20 +422,6 @@ def test_script_store_persists_and_toggles_enabled(tmp_path):
     assert result.enabled is True and store.get_script('sample')['enabled'] is True
 
 
-# LLM: WorkflowDefinition与其descriptor共享生效状态，任一显式False不得因旧格式缺省True而复活。
-# 函数用途: 验证工作流双层序列化、原存储格式及显式开启。
-def test_workflow_enabled_is_preserved_in_definition_and_store(tmp_path):
-    assert 'enabled' in WorkflowDefinition.__dataclass_fields__
-    definition = WorkflowDefinition.from_dict({'descriptor': {'id': 'flow', 'kind': 'workflow', 'name': '流程'},
-        'steps': [], 'enabled': False})
-    assert definition.enabled is False and definition.descriptor.enabled is False
-    store = WorkflowStore(tmp_path)
-    assert store.save_workflow(definition).enabled is False
-    assert store.get_workflow('flow').descriptor.enabled is False
-    assert store.set_enabled('flow', True).enabled is True
-    assert WorkflowDefinition(replace(definition.descriptor, enabled=False), ()).enabled is False
-
-
 # LLM: 提取器只返回根可达实际资产，依赖在前；不能调用用于展示的指数级简单环枚举。
 # 函数用途: 验证闭包包含传递依赖、排除无关资产并保持依赖顺序。
 def test_closure_is_dependency_first_without_cycle_enumeration(monkeypatch):
@@ -482,47 +466,6 @@ def test_disabled_script_never_reaches_process_execution(tmp_path, monkeypatch):
     outcome = script_runner.ScriptRunner(tmp_path, use_sandbox=False).run_script('stop')
     assert outcome.ok is False and outcome.error_code == 'ASSET_DISABLED_BY_OWNER'
     assert calls == [] and not (tmp_path / 'data/script_exec').exists()
-
-
-# LLM: run与resume均检查当前canonical开关，冻结旧快照不能在Owner停用后绕过运行闸。
-# 函数用途: 验证工作流关闭后新建和续跑均拒绝。
-@pytest.mark.parametrize('resume', [False, True])
-def test_disabled_workflow_rejects_new_and_resumed_runs(tmp_path, resume):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-
-    store = WorkflowStore(tmp_path)
-    definition = store.save_workflow(WorkflowDefinition(AssetDescriptor('flow', 'workflow', '流程'), ()))
-    engine = WorkflowEngine(tmp_path)
-    record = engine.run_workflow('flow') if resume else None
-    store.set_enabled('flow', False)
-    with pytest.raises(ValueError) as error:
-        engine.resume_workflow_run(record.workflow_run_id) if resume else engine.run_workflow(definition)
-    assert error.value.error_code == 'ASSET_DISABLED_BY_OWNER'
-
-
-# LLM: 步骤引用关闭的脚本或Skill属于硬门，不走on_error=skip或分析兜底。
-# 函数用途: 验证工作流引用资产的真实禁用检查发生在执行前。
-@pytest.mark.parametrize('kind,reference', [('script', 'dep'), ('skill', 'dep'), ('skill', 'owner:dep')])
-def test_workflow_step_cannot_execute_disabled_dependency(tmp_path, monkeypatch, kind, reference):
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStepSpec
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-
-    if kind == 'script':
-        ScriptStore(tmp_path).save_script(AssetDescriptor('dep', kind, '依赖', enabled=False), 'print("{}")')
-        step = WorkflowStepSpec('s', '步骤', 'deterministic_script', script_id='dep', on_error='skip')
-    else:
-        path = tmp_path / 'skills/dep/SKILL.md'
-        path.parent.mkdir(parents=True)
-        path.write_text('---\nname: dep\ndescription: fixture\nenabled: false\n---\n合成技能。')
-        step = WorkflowStepSpec('s', '步骤', 'llm_skill_analysis', skill_ids=(reference,), on_error='skip')
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: pytest.fail('禁用Skill不得分析'))
-    monkeypatch.setattr(engine.runner, 'run_script', lambda *args, **kwargs: pytest.fail('禁用脚本不得执行'))
-    result = engine.run_workflow(WorkflowDefinition(AssetDescriptor('flow', 'workflow', '流程'), (step,)))
-    assert result.status == 'failed' and result.steps[0].error_code == 'ASSET_DISABLED_BY_OWNER'
-    message = result.steps[0].error_message
-    assert f'（{kind}，{reference}）' in message and '本人名下同一资产的描述符 id' in message
-    for instruction in ('是否启用', '本人同意后', '现有审批', 'asset_delivery(action="toggle"', 'enabled=true', '读回启用状态'):
-        assert instruction in message
 
 
 @pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/ou_fixture'])
@@ -652,18 +595,16 @@ def kit(tmp_path):
 
 
 # LLM: 用真实Store和Skill正文构造完整闭包，测试不绕过领域定义去伪造可安装包。
-# 函数用途: 创建一个工作流、脚本及带资源的Skill样本。
+# 函数用途: 创建入口脚本、依赖脚本及带资源的Skill样本。
 def seed_delivery_bundle(kit):
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStepSpec
-
     ScriptStore(kit.main).save_script(AssetDescriptor('collect', 'script', '采集'), 'print("{}")\n')
     path = kit.main / 'skills/guide/SKILL.md'
     path.parent.mkdir(parents=True)
     path.write_text('---\nname: guide\ndescription: fixture\n---\n合成分析方法。\n')
     (path.parent / 'references').mkdir()
     (path.parent / 'references/rules.txt').write_text('合成规则。')
-    WorkflowStore(kit.main).save_workflow(WorkflowDefinition(AssetDescriptor('flow', 'workflow', '流程'),
-        (WorkflowStepSpec('s', '分析', 'hybrid', script_id='collect', skill_ids=('owner:guide',)),)))
+    ScriptStore(kit.main).save_script(AssetDescriptor('flow', 'script', '入口',
+        refs=AssetRefs(scripts=('collect',), skills=('guide',))), 'print("{}")')
 
 
 # LLM: 不创建锁的只读入口必须保持冷Owner目录和文件原样；目标排除发送方本人。
@@ -685,19 +626,19 @@ def test_delivery_bundle_installs_canonical_assets_disabled_by_default(kit):
     import json
 
     seed_delivery_bundle(kit)
-    preview = kit.service.preview_bundle('local/main', 'workflow', 'flow')
+    preview = kit.service.preview_bundle('local/main', 'script', 'flow')
     assert preview.get('ok') is True
     assert preview['closure_summary']['total_assets_count'] == 3
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert sent.get('ok') is True and sent['status'] == 'pending'
-    assert not (kit.alice / 'workflows/flow/workflow.json').exists()
+    assert not (kit.alice / 'scripts/flow/script.json').exists()
     delivery = sent['delivery_id']
     assert (kit.alice / 'data/asset_delivery/inbox' / delivery / 'envelope.json').is_file()
     assert (kit.main / 'data/asset_delivery/outbox' / (delivery + '.json')).is_file()
     accepted = kit.service.accept_delivery('local/alice', delivery)
     assert accepted.get('ok') is True and accepted['status'] == 'accepted'
     assert ScriptStore(kit.alice).get_script('collect')['enabled'] is False
-    assert WorkflowStore(kit.alice).get_workflow('flow').enabled is False
+    assert ScriptStore(kit.alice).get_script('flow')['enabled'] is False
     assert (kit.alice / 'skills/guide/references/rules.txt').read_text() == '合成规则。'
     meta = json.loads((kit.alice / 'skills/guide/skill_meta.json').read_text())
     assert meta['enabled'] is False and meta['metadata']['delivery_provenance']['delivery_id'] == delivery
@@ -708,18 +649,18 @@ def test_delivery_bundle_installs_canonical_assets_disabled_by_default(kit):
 
 
 # LLM: 同包所有ID映射必须统一重写，不能只改根名；原有接收方脚本保留，不隐式覆盖。
-# 函数用途: 验证keep_both_rename对工作流步骤和refs的闭包重写。
+# 函数用途: 验证keep_both_rename对脚本refs的闭包重写。
 def test_delivery_conflict_renames_dependencies_and_rewrites_references(kit):
     seed_delivery_bundle(kit)
     ScriptStore(kit.alice).save_script(AssetDescriptor('collect', 'script', '已有'), 'print("old")')
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert sent.get('ok') is True
     result = kit.service.accept_delivery('local/alice', sent['delivery_id'])
     assert result.get('ok') is True
-    flow = WorkflowStore(kit.alice).get_workflow('flow')
-    renamed = flow.steps[0].script_id
+    flow = ScriptStore(kit.alice).get_script('flow')
+    renamed, = flow['refs']['scripts']
     assert renamed.startswith('collect_from_') and renamed != 'collect'
-    assert flow.descriptor.refs.scripts == (renamed,)
+    assert list(flow['refs']['scripts']) == [renamed]
     assert ScriptStore(kit.alice).get_script('collect')['code'] == 'print("old")'
     assert ScriptStore(kit.alice).get_script(renamed)['enabled'] is False
 
@@ -732,14 +673,14 @@ def test_delivery_block_reject_and_feishu_event(kit):
     seed_delivery_bundle(kit)
     assert kit.service.update_blocklist('local/alice', 'add', 'local/main').get('ok') is True
     with pytest.raises(AssetDeliveryError) as error:
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+        kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert error.value.error_code == 'DELIVERY_BLOCKED_BY_RECIPIENT'
     assert kit.service.list_inbox('local/alice')['deliveries'] == []
     kit.service.update_blocklist('local/alice', 'remove', 'local/main')
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert kit.service.reject_delivery('local/alice', sent['delivery_id'], '合成拒绝')['status'] == 'rejected'
     assert not (kit.alice / 'scripts/collect/script.json').exists()
-    sent = kit.service.send_bundle('local/main', 'providers/feishu/users/ou_fixture', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'providers/feishu/users/ou_fixture', 'script', 'flow')
     assert sent.get('ok') is True
     event = sent['notification_event']
     assert event['channel'] == 'feishu' and event['recipient_open_id'] == 'ou_fixture'
@@ -784,21 +725,21 @@ def test_delivery_tool_binds_owner_and_rejects_forged_identity(kit):
     props = sender.model_spec.input_schema['properties']
     assert not {'sender_owner_id', 'owner_id', 'sender_role', 'auto_accept', 'auto_enable', 'initial_enabled'} & props.keys()
     invalid = sender.execute({'action': 'send', 'sender_role': 'admin_provision',
-        'recipient_owner_id': 'local/alice', 'asset_kind': 'workflow', 'asset_id': 'flow'})
+        'recipient_owner_id': 'local/alice', 'asset_kind': 'script', 'asset_id': 'flow'})
     assert invalid.ok is False and invalid.error_code == 'TOOL_INVALID_ARGUMENTS'
     outcome = sender.execute({'action': 'send', 'recipient_owner_id': 'local/alice',
-        'asset_kind': 'workflow', 'asset_id': 'flow'})
+        'asset_kind': 'script', 'asset_id': 'flow'})
     assert outcome.ok is True
     delivery = json.loads(outcome.output)['delivery_id']
     accepted = receiver.execute({'action': 'accept', 'delivery_id': delivery})
     assert accepted.ok is True
-    assert WorkflowStore(kit.alice).get_workflow('flow').enabled is False
+    assert ScriptStore(kit.alice).get_script('flow')['enabled'] is False
 
 
 # LLM: slash解析不接触磁盘，普通文本和伪前缀不获控制权；处理器首个身份来自宿主实参。
 # 函数用途: 验证任务单命令语法、明确参数错误与独立领域处理器。
-@pytest.mark.parametrize('suffix', ['inbox', 'targets', 'preview workflow:flow',
-    'send local/alice workflow:flow 合成备注', 'accept dlv_fixture overwrite',
+@pytest.mark.parametrize('suffix', ['inbox', 'targets', 'preview script:flow',
+    'send local/alice script:flow 合成备注', 'accept dlv_fixture overwrite',
     'reject dlv_fixture 合成原因', 'enable script:collect', 'disable skill:guide',
     'block local/bob', 'unblock local/bob'])
 def test_delivery_slash_parser_and_handler(kit, suffix):
@@ -870,7 +811,7 @@ def test_failed_send_cleans_stage_and_next_send_reaps_crash_orphan(kit, monkeypa
 
     monkeypatch.setattr(kit.service, '_put_json', fail_receipt)
     with pytest.raises(OSError):
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+        kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     staging = kit.alice / 'data/asset_delivery/staging'
     assert not list(staging.iterdir())
     assert kit.service.list_inbox('local/alice')['deliveries'] == []
@@ -878,22 +819,21 @@ def test_failed_send_cleans_stage_and_next_send_reaps_crash_orphan(kit, monkeypa
     orphan.mkdir()
     (orphan / 'payload.bin').write_bytes(b'crash fixture')
     monkeypatch.setattr(kit.service, '_put_json', original)
-    assert kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')['ok'] is True
+    assert kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')['ok'] is True
     assert not orphan.exists() and not list(staging.iterdir())
 
 
 # LLM: 仅使用大小写不同的安全ID，不依赖当前文件系统大小写行为；跳过须引用实际保留的canonical身份。
 # 函数用途: 验证skip策略不会把同包工作流指向不存在或身份不匹配的资产。
 def test_skip_casefold_conflict_rewrites_to_existing_canonical_id(kit):
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStepSpec
 
     ScriptStore(kit.main).save_script(AssetDescriptor('COLLECT', 'script', '来包'), 'print("{}")')
     ScriptStore(kit.alice).save_script(AssetDescriptor('collect', 'script', '已有'), 'print("{}")')
-    WorkflowStore(kit.main).save_workflow(WorkflowDefinition(AssetDescriptor('flow', 'workflow', '流程'),
-        (WorkflowStepSpec('s', '步骤', 'deterministic_script', script_id='COLLECT'),)))
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    ScriptStore(kit.main).save_script(AssetDescriptor('flow', 'script', '入口',
+        refs=AssetRefs(scripts=('COLLECT',))), 'print("{}")')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     kit.service.accept_delivery('local/alice', sent['delivery_id'], 'skip')
-    assert WorkflowStore(kit.alice).get_workflow('flow').steps[0].script_id == 'collect'
+    assert ScriptStore(kit.alice).get_script('flow')['refs']['scripts'][0] == 'collect'
     assert ScriptStore(kit.alice).get_script('collect')['name'] == '已有'
 
 
@@ -929,7 +869,7 @@ def test_failed_reject_ack_cannot_be_reversed_by_accept(kit, monkeypatch):
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 
     seed_delivery_bundle(kit)
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     original = kit.service._put_json
 
     # LLM: 仅拦截最终拒绝回执，来源回执和原pending包裹保持真实。
@@ -946,7 +886,7 @@ def test_failed_reject_ack_cannot_be_reversed_by_accept(kit, monkeypatch):
     with pytest.raises(AssetDeliveryError) as error:
         kit.service.accept_delivery('local/alice', sent['delivery_id'])
     assert error.value.error_code == 'DELIVERY_STATE_CONFLICT'
-    assert not (kit.alice / 'workflows/flow/workflow.json').exists()
+    assert not (kit.alice / 'scripts/flow/script.json').exists()
 
 
 # LLM: 安装后回执失败不意味着未安装；用户随后编辑的正式资产不得被重命名重装或覆盖。
@@ -1021,7 +961,7 @@ def round2_seed_monitor(kit, composite):
     schedule = {'kind': 'every', 'every_seconds': 60, 'anchor_at': 0}
     action = {'tool_name': 'scripts', 'arguments': {'script_id': 'collect'}}
     rules = [{'id': 'first', 'name': '执行流程', 'use_llm': False, 'schedule': schedule,
-        'tool': {'name': 'workflows', 'arguments': {'workflow_id': 'flow'}}, 'precheck': action}] if composite else None
+        'tool': {'name': 'scripts', 'arguments': {'script_id': 'flow'}}, 'precheck': action}] if composite else None
     job, _ = round2_repo(kit.main, 'local/main').create_job(SchedulerJobCreateRequest(
         name='监控合成定义', prompt='仅用于测试', thread_id=thread.thread_id,
         schedule=schedule, precheck=action, rules=rules, skill_refs=[{'stable_id': 'owner:guide',
@@ -1049,7 +989,7 @@ def test_round2_monitor_export_install_toggle_real_scheduler(kit, composite):
     action = job['rules'][0]['precheck'] if composite else job['precheck']
     assert action['arguments']['script_id'] == installed['collect'] != 'collect'
     if composite:
-        assert job['rules'][0]['tool']['arguments']['workflow_id'] == installed['flow']
+        assert job['rules'][0]['tool']['arguments']['script_id'] == installed['flow']
     binding_path = kit.alice / 'data/monitors' / (job['job_id'] + '.json')
     before = json.loads(binding_path.read_text())
     for enabled in (True, False):
@@ -1700,10 +1640,9 @@ def test_round2_monitor_overwrite_rollback_and_retry(kit, monkeypatch):
 
 # LLM: 走真实发送与冻结payload，不把对裸文本的检测通过外推JSON编码后的工作流正文也已替换。
 # 函数用途: 验证三类资产里的未引号短秘密既能拒绝，也能在显式替换后完整移除。
-@pytest.mark.parametrize('kind', ['script', 'skill', 'workflow'])
+@pytest.mark.parametrize('kind', ['script', 'skill'])
 @pytest.mark.parametrize('literal', ['password: abc123', 'API_KEY=short1'])
 def test_round2_unquoted_secret_service_payload_has_no_original(kit, kind, literal):
-    import json
 
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 
@@ -1714,15 +1653,6 @@ def test_round2_unquoted_secret_service_payload_has_no_original(kit, kind, liter
         path = kit.main / 'skills/fixture/SKILL.md'
         path.parent.mkdir(parents=True)
         path.write_text('---\nname: fixture\ndescription: fixture\n---\n' + literal + '\n')
-    else:
-        WorkflowStore(kit.main).save_workflow(WorkflowDefinition(AssetDescriptor(identifier, kind, '合成流程'),
-            (), body_markdown=literal + '\n'))
-        path = kit.main / 'workflows/fixture/workflow.json'
-        metadata = json.loads(path.read_text())
-        # 真实Store会先clean正文；将合成原始字节写回临时副本，才能验投递是否在clean前硬拒绝。
-        metadata['body_markdown'] = literal + '\n'
-        path.write_text(json.dumps(metadata, ensure_ascii=False))
-        assert literal in json.loads(path.read_text())['body_markdown']
     with pytest.raises(AssetDeliveryError) as failure:
         kit.service.send_bundle('local/main', 'local/alice', kind, identifier)
     assert failure.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
@@ -1860,20 +1790,19 @@ def test_casefold_ambiguous_target_without_exact_match_is_rejected(kit, monkeypa
 def test_missing_dependency_service_and_tool_preserve_domain_details(kit, action):
     import json
 
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStepSpec
     from agent_py_agent.agent.tooling.asset_delivery_tool import AssetDeliveryTool
 
-    definition = WorkflowDefinition(AssetDescriptor('incomplete', 'workflow', '缺依赖'),
-        (WorkflowStepSpec('s', '缺失脚本', 'deterministic_script', script_id='absent'),))
-    WorkflowStore(kit.main).save_workflow(definition)
+    ScriptStore(kit.main).save_script(AssetDescriptor('incomplete', 'script', '缺依赖',
+        refs=AssetRefs(scripts=('absent',))), 'pass')
+
     invoke = kit.service.preview_bundle if action == 'preview' else kit.service.send_bundle
-    args = ('local/main', 'workflow', 'incomplete') if action == 'preview' else (
-        'local/main', 'local/alice', 'workflow', 'incomplete')
+    args = ('local/main', 'script', 'incomplete') if action == 'preview' else (
+        'local/main', 'local/alice', 'script', 'incomplete')
     with pytest.raises(ValueError) as error:
         invoke(*args)
     assert error.value.error_code == 'ASSET_DELIVERY_DEPENDENCY_MISSING'
     assert error.value.details['missing_refs'] == ['script:absent']
-    params = {'action': action, 'asset_kind': 'workflow', 'asset_id': 'incomplete'}
+    params = {'action': action, 'asset_kind': 'script', 'asset_id': 'incomplete'}
     if action == 'send':
         params['recipient_owner_id'] = 'local/alice'
     result = AssetDeliveryTool(kit.root, 'local/main').execute(params)
@@ -1895,7 +1824,7 @@ def test_tool_preserves_closure_error_from_downstream_adapter(kit, monkeypatch):
         raise topology.AssetClosureError(['script:absent'])
 
     monkeypatch.setattr(tool.service, 'preview_bundle', missing)
-    result = tool.execute({'action': 'preview', 'asset_kind': 'workflow', 'asset_id': 'incomplete'})
+    result = tool.execute({'action': 'preview', 'asset_kind': 'script', 'asset_id': 'incomplete'})
     assert result.reported_error_code == 'ASSET_DELIVERY_DEPENDENCY_MISSING'
     payload = json.loads(result.output)
     assert payload['error_code'] == 'ASSET_DELIVERY_DEPENDENCY_MISSING'
@@ -1943,7 +1872,7 @@ def test_notification_is_durable_queued_and_visible_to_inbox(kit, recipient, hom
     from agent_py_agent.agent.assets.delivery_service import AssetDeliveryService
 
     seed_delivery_bundle(kit)
-    sent = kit.service.send_bundle('local/main', recipient, 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', recipient, 'script', 'flow')
     assert sent['notification_status'] == 'queued'
     path = getattr(kit, home_name) / 'data/asset_delivery/notifications' / (sent['delivery_id'] + '.json')
     event = json.loads(path.read_bytes())
@@ -1969,7 +1898,7 @@ def test_notification_write_failure_does_not_report_send_success(kit, monkeypatc
 
     monkeypatch.setattr(kit.service, '_put_json', fail_notification)
     with pytest.raises(OSError, match='synthetic notification fault'):
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+        kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert kit.service.list_inbox('local/alice')['deliveries'] == []
     assert not list((kit.main / 'data/asset_delivery/outbox').glob('*.json'))
 
@@ -2013,7 +1942,7 @@ def test_datasource_secret_symlink_is_rejected_without_reading_target(kit):
     directory.mkdir(parents=True)
     (directory / 'bad.json').symlink_to(kit.alice / 'unreadable-fixture.json')
     with pytest.raises(AssetDeliveryError) as error:
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+        kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert error.value.error_code == 'ASSET_DELIVERY_SECRET_SCAN_FAILED'
     assert kit.service.list_inbox('local/alice')['deliveries'] == []
 
@@ -2071,7 +2000,7 @@ def test_inbox_rename_failure_removes_queued_notification(kit, monkeypatch):
 
     monkeypatch.setattr(kit.service, '_publish_stage', fail_publish)
     with pytest.raises(OSError, match='synthetic inbox publication failure'):
-        kit.service.send_bundle('local/main', 'providers/feishu/users/ou_fixture', 'workflow', 'flow')
+        kit.service.send_bundle('local/main', 'providers/feishu/users/ou_fixture', 'script', 'flow')
     assert kit.service.list_inbox('providers/feishu/users/ou_fixture')['deliveries'] == []
     assert not list((kit.feishu / 'data/asset_delivery/notifications').glob('*.json'))
 
@@ -2080,7 +2009,7 @@ def test_inbox_notification_tracks_consumed_status_without_writes(kit):
     import json
 
     seed_delivery_bundle(kit)
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     path = kit.alice / 'data/asset_delivery/notifications' / (sent['delivery_id'] + '.json')
     event = json.loads(path.read_bytes())
     event['status'] = 'delivered'
@@ -2132,7 +2061,7 @@ else:
             os._exit(73)
         return put(home, parts, value, admission)
     service._put_json = interrupt_promotion
-service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+service.send_bundle('local/main', 'local/alice', 'script', 'flow')
 '''
     result = subprocess.run([sys.executable, '-c', code, str(kit.root), 'after' if after_inbox else 'before'],
         cwd=Path(__file__).resolve().parents[2], capture_output=True, timeout=30)
@@ -2145,7 +2074,7 @@ service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
         assert len(rows) == 1 and rows[0]['notification_status'] == 'prepared'
     else:
         assert rows == []
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow')
     assert sent['notification_status'] == 'queued'
     if after_inbox:
         assert json.loads(orphan.read_bytes())['status'] == 'queued'
@@ -2219,48 +2148,21 @@ def test_h01_h02_secret_shapes_blocked_in_delivery_and_safe_projection(sample, t
     assert "PRIVATE_BODY_PAYLOAD_XYZ987" not in projected["message"]
 
 
-def test_unconditional_delivery_reads_current_dependency_after_preview(kit):
-    """未提供前置摘要的旧发送语义确实读取当前内容，不能当审核快照。"""
-    import json
-    from hashlib import sha256
-
-    from agent_py_agent.agent.assets.script_store_support import delivery_json
-    from agent_py_agent.agent.workflows.governance import workflow_candidate_hash
-
-    seed_delivery_bundle(kit)
-    frozen_release = WorkflowDefinition(AssetDescriptor('release', 'workflow', '发布'), ()).to_dict()
-    frozen_release['steps'] = [{'step_id': 'send', 'mode': 'tool_call', 'tool_spec': {
-        'tool_name': 'asset_delivery', 'arguments': {
-            'action': 'send', 'asset_kind': 'workflow', 'asset_id': 'flow',
-            'recipient_owner_id': 'local/alice'}}}]
-    reviewed_hash = workflow_candidate_hash(frozen_release)
-    preview = kit.service.preview_bundle('local/main', 'workflow', 'flow')
-    reviewed_bundle = sha256(delivery_json(preview['bundled_assets'])).hexdigest()
-    (kit.main / 'skills/guide/references/rules.txt').write_text('审核后改变的合成规则。')
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
-    assert workflow_candidate_hash(frozen_release) == reviewed_hash
-    receipt = json.loads((kit.main / 'data/asset_delivery/outbox' / (sent['delivery_id'] + '.json')).read_text())
-    assert receipt['bundle_sha256'] != reviewed_bundle
-    payload = kit.alice / 'data/asset_delivery/inbox' / sent['delivery_id'] / 'payload/skill/guide/references/rules.txt'
-    assert payload.read_text() == '审核后改变的合成规则。'
-
-
 @pytest.mark.parametrize('changed', ['root', 'dependency', 'attachment'])
 def test_delivery_expected_bundle_rejects_changed_closure_before_any_publish(kit, changed, monkeypatch):
-    from dataclasses import replace
 
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 
     seed_delivery_bundle(kit)
-    expected = kit.service.preview_bundle('local/main', 'workflow', 'flow')['bundle_sha256']
+    expected = kit.service.preview_bundle('local/main', 'script', 'flow')['bundle_sha256']
     if changed == 'root':
-        store = WorkflowStore(kit.main)
-        store.save_workflow(replace(store.get_workflow('flow'), body_markdown='更改后的根内容。'))
+        ScriptStore(kit.main).save_script(AssetDescriptor('flow', 'script', '入口',
+            refs=AssetRefs(scripts=('collect',), skills=('guide',))), 'print("changed")')
     elif changed == 'dependency':
         ScriptStore(kit.main).save_script(AssetDescriptor('collect', 'script', '采集'), 'print("changed")\n')
     else:
         (kit.main / 'skills/guide/references/rules.txt').write_text('更改后的附件。')
-    actual = kit.service.preview_bundle('local/main', 'workflow', 'flow')['bundle_sha256']
+    actual = kit.service.preview_bundle('local/main', 'script', 'flow')['bundle_sha256']
     assert actual != expected
 
     def no_write_scope(*args):
@@ -2268,7 +2170,7 @@ def test_delivery_expected_bundle_rejects_changed_closure_before_any_publish(kit
 
     monkeypatch.setattr(kit.service, '_write_scope', no_write_scope)
     with pytest.raises(AssetDeliveryError) as raised:
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow', expected_bundle_sha256=expected)
+        kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow', expected_bundle_sha256=expected)
     error = raised.value.to_dict()
     assert error['error_code'] == 'ASSET_DELIVERY_BUNDLE_CHANGED'
     assert error['expected_bundle_sha256'] == expected and error['actual_bundle_sha256'] == actual
@@ -2285,12 +2187,12 @@ def test_delivery_preview_digest_is_deterministic_and_matches_published_receipt(
     from agent_py_agent.agent.assets.script_store_support import delivery_json
 
     seed_delivery_bundle(kit)
-    first = kit.service.preview_bundle('local/main', 'workflow', 'flow')
-    second = kit.service.preview_bundle('local/main', 'workflow', 'flow')
+    first = kit.service.preview_bundle('local/main', 'script', 'flow')
+    second = kit.service.preview_bundle('local/main', 'script', 'flow')
     assert first['bundle_sha256'] == second['bundle_sha256']
     assert first['bundle_sha256'] == sha256(delivery_json(first['bundled_assets'])).hexdigest()
     assert first['closure_summary']['total_assets_count'] == 3
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow',
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow',
         expected_bundle_sha256=first['bundle_sha256'])
     receipt = json.loads((kit.main / 'data/asset_delivery/outbox' / (sent['delivery_id'] + '.json')).read_text())
     assert receipt['bundle_sha256'] == first['bundle_sha256']
@@ -2300,7 +2202,7 @@ def test_delivery_precondition_checks_exact_snapshot_that_is_published(kit, monk
     from agent_py_agent.agent.assets import delivery_service
 
     seed_delivery_bundle(kit)
-    expected = kit.service.preview_bundle('local/main', 'workflow', 'flow')['bundle_sha256']
+    expected = kit.service.preview_bundle('local/main', 'script', 'flow')['bundle_sha256']
     original = delivery_service.snapshot_delivery_bundle
     calls = []
 
@@ -2311,46 +2213,10 @@ def test_delivery_precondition_checks_exact_snapshot_that_is_published(kit, monk
         return items
 
     monkeypatch.setattr(delivery_service, 'snapshot_delivery_bundle', snapshot_then_mutate)
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow', expected_bundle_sha256=expected)
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow', expected_bundle_sha256=expected)
     assert len(calls) == 1
     payload = kit.alice / 'data/asset_delivery/inbox' / sent['delivery_id'] / 'payload/skill/guide/references/rules.txt'
     assert payload.read_text() == '合成规则。'
-
-
-def test_delivery_tool_runtime_hook_uses_bound_owner_once_and_reports_stale_digest(kit, monkeypatch):
-    import json
-
-    from agent_py_agent.agent.tooling.asset_delivery_tool import AssetDeliveryTool
-
-    seed_delivery_bundle(kit)
-    tool = AssetDeliveryTool(kit.root, 'local/main')
-    params = {'action': 'send', 'asset_kind': 'workflow', 'asset_id': 'flow', 'recipient_owner_id': 'local/alice'}
-    calls, original = [], tool.service.preview_bundle
-
-    def preview(*args, **kwargs):
-        calls.append((args, kwargs))
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(tool.service, 'preview_bundle', preview)
-    assert tool.workflow_review_precondition_action({'action': 'inbox'}) is None
-    read_action = tool.workflow_review_precondition_action({**params, 'owner_id': 'local/bob',
-        'expected_bundle_sha256': '0' * 64, 'note': '此字段不得变成读取授权'})
-    assert read_action == {'action': 'preview', 'asset_kind': 'workflow', 'asset_id': 'flow',
-        'include_dependencies': True, 'allow_secret_placeholder_replace': False}
-    assert not calls
-    assert tool.workflow_review_precondition({'action': 'inbox'}) is None
-    assert not calls
-    constraint = tool.workflow_review_precondition({**params, 'owner_id': 'local/bob'})
-    assert len(calls) == 1 and calls[0][0][0] == 'local/main'
-    (kit.main / 'skills/guide/references/rules.txt').write_text('审核之后改变。')
-    result = tool.execute({**params, **constraint})
-    assert result.ok is False and result.error_code == 'STALE_VERSION'
-    assert result.reported_error_code == 'ASSET_DELIVERY_BUNDLE_CHANGED'
-    assert result.effect_outcome == 'not_started'
-    details = json.loads(result.output)
-    assert details['expected_bundle_sha256'] == constraint['expected_bundle_sha256']
-    assert details['actual_bundle_sha256'] != details['expected_bundle_sha256']
-    assert not (kit.alice / 'data/asset_delivery').exists()
 
 
 def test_delivery_digest_precondition_uses_same_redacted_bytes_as_send(kit):
@@ -2358,21 +2224,11 @@ def test_delivery_digest_precondition_uses_same_redacted_bytes_as_send(kit):
 
     seed_delivery_bundle(kit)
     (kit.main / 'skills/guide/references/config.json').write_text('{"api_key":"synthetic-sensitive-value"}')
-    preview = kit.service.preview_bundle('local/main', 'workflow', 'flow', allow_secret_placeholder_replace=True)
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow',
+    preview = kit.service.preview_bundle('local/main', 'script', 'flow', allow_secret_placeholder_replace=True)
+    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 'flow',
         expected_bundle_sha256=preview['bundle_sha256'], allow_secret_placeholder_replace=True)
     receipt = json.loads((kit.main / 'data/asset_delivery/outbox' / (sent['delivery_id'] + '.json')).read_text())
     assert receipt['bundle_sha256'] == preview['bundle_sha256']
-
-
-def test_delivery_review_hook_preserves_specific_source_failure(kit):
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-    from agent_py_agent.agent.tooling.asset_delivery_tool import AssetDeliveryTool
-
-    tool = AssetDeliveryTool(kit.root, 'local/main')
-    with pytest.raises(AssetDeliveryError) as raised:
-        tool.workflow_review_precondition({'action': 'send', 'asset_kind': 'workflow', 'asset_id': 'missing'})
-    assert raised.value.error_code == 'ASSET_NOT_FOUND'
 
 
 @pytest.mark.parametrize('expected', ['', 'X' * 64, '0' * 63, 123])
@@ -2380,7 +2236,7 @@ def test_delivery_service_rejects_malformed_expected_digest_without_delivery_wri
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 
     with pytest.raises(AssetDeliveryError) as raised:
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'missing', expected_bundle_sha256=expected)
+        kit.service.send_bundle('local/main', 'local/alice', 'script', 'missing', expected_bundle_sha256=expected)
     assert raised.value.error_code == 'ASSET_DELIVERY_BUNDLE_PRECONDITION_INVALID'
     assert raised.value.to_dict()['effect_outcome'] == 'not_started'
     assert not (kit.main / 'data/asset_delivery').exists()
@@ -2389,9 +2245,9 @@ def test_delivery_service_rejects_malformed_expected_digest_without_delivery_wri
 
 def test_delivery_explicitly_excluded_dependencies_do_not_change_bundle_digest(kit):
     seed_delivery_bundle(kit)
-    first = kit.service.preview_bundle('local/main', 'workflow', 'flow', include_dependencies=False)
+    first = kit.service.preview_bundle('local/main', 'script', 'flow', include_dependencies=False)
     (kit.main / 'skills/guide/references/rules.txt').write_text('本次明确不连带的依赖修改。')
-    second = kit.service.preview_bundle('local/main', 'workflow', 'flow', include_dependencies=False)
+    second = kit.service.preview_bundle('local/main', 'script', 'flow', include_dependencies=False)
     assert first['bundle_sha256'] == second['bundle_sha256']
     assert first['closure_summary']['total_assets_count'] == 1
 

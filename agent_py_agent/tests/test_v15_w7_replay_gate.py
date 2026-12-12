@@ -22,7 +22,6 @@ from agent_py_agent.agent.capability.asset_promotion import bind_promotion_host
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
 from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home, home_paths_with_owner
-from agent_py_agent.agent.workflows.models import StepExecutionRecord
 
 
 # LLM: 只执行测试内自建代码；真实staging权限/清理和store协议仍照常运行。
@@ -76,8 +75,7 @@ def versioned_store(bound_replay_owner, monkeypatch):
 # LLM: input/output来自同一StepExecutionRecord，含敏感样本仅留临时工作区。
 # 函数用途: 构造可回放成功记录。
 def replay_sample(value=3):
-    return StepExecutionRecord('step1', 'check', 'deterministic_script', 'succeeded', 1, 2, 1, False,
-                               script_id='sample', input_snapshot={'x': value, 'private_input': 'sample-input-only'},
+    return SimpleNamespace(script_id='sample', input_snapshot={'x': value, 'private_input': 'sample-input-only'},
                                output_snapshot={'result': value + 1})
 
 
