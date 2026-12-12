@@ -2064,6 +2064,23 @@ def handle_client_turn_stop(handler, server) -> None:
         if _deny_scoped_mutation(handler, body):
             return
         with _authenticated_control_capacity(handler):
+            # 飞书保留原 /ask 信封和回执摘要；仅改执行车道。/interrupt 不得升级为整个线程停止。
+            user_id, channel = _request_channel(handler)
+            if channel == "feishu" and isinstance(body, dict) and body.get("kind") == "ask":
+                prompt = body.get("prompt")
+                command = parse_conversation_control(prompt, allow_scoped_stop=True)
+                if not command or not command.valid or command.kind != "stop":
+                    raise ValueError("此入口只接受有效的停止命令。")
+                if command.operation not in {"session", "thread"}:
+                    _dispatch_parsed_conversation_control(handler, server, body, command, prompt,
+                                                          user_id, channel, read_only=False)
+                    return
+                scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+                scope = fast_replace(scope, metadata={**scope.metadata, "stop_scope": command.operation,
+                                                      "target_thread_id": command.target_id})
+                _handle_persistent_control_operation(handler, server, command=ConversationControlCommand("stop"),
+                                                     command_text="/stop", scope=scope)
+                return
             result = control_service.execute_client_turn_stop((handler, server), body)
     except GatewayLockDeadlineExpired as error:
         send_gateway_lock_busy(handler, error)

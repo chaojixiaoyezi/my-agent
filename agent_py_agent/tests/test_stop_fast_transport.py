@@ -393,3 +393,34 @@ def test_stop_pool_hands_off_before_unlock_and_preserves_original_generation(gat
     operations.drain_stop_obligations(gateway[0], paths)
     assert read_json_file(paths.terminal / original.name)["terminal_response"]["status"] == "cancelled"
     assert successor.exists() and not read_json_file(successor).get("cancel_requested")
+
+
+@pytest.mark.parametrize("content", ["/stop", "/stop all"])
+def test_feishu_stop_escapes_expired_ask_queue(gateway, tmp_path, monkeypatch, content):
+    from agent_py_agent.agent.adapter.manager import ChannelManager, configure_gateway_client
+    from agent_py_agent.agent.adapter.protocol import IncomingMessage
+
+    agent, paths, server = gateway
+    _, thread = _owner_thread(gateway, "feishu")
+    queued = _queue_for_thread(gateway, "feishu", thread.thread_id, "queued")
+    manager = ChannelManager(server.server.server_address[1], delivery_state_dir=tmp_path / "delivery")
+    configure_gateway_client(manager, agent)
+    lanes = server.server._lanes
+    run = lanes._run_ticket
+
+    def backlog(ticket):
+        # 只模拟排队时间；真实路由、票据过期、鉴权、控制回执与取消路径不替换。
+        ticket.enqueued_at -= lanes.queue_timeout_seconds + 1
+        return run(ticket)
+
+    monkeypatch.setattr(lanes, "_run_ticket", backlog)
+    msg = IncomingMessage(channel="feishu", user_id="wave-user", conversation_id="wave-session",
+                          message_id="stop-over-backlog", content=content,
+                          metadata={"feishu_chat_type": "p2p", "feishu_chat_id": "wave-session"})
+    assert _post(gateway, "feishu", "/ask", {"goal": "ordinary"})[0] == 503
+    reply = manager._submit_gateway_ask(msg)
+    assert reply.kind == "stop" and reply.operation_id, reply
+    receipt = operations.read_gateway_control_operation(paths, reply.operation_id)
+    assert receipt.channel_chat_type == "p2p" and receipt.channel_chat_id == "wave-session"
+    assert receipt.stop_scope == ("session" if content == "/stop all" else "")
+    assert read_json_file(paths.terminal / queued.name)["terminal_response"]["status"] == "cancelled"
