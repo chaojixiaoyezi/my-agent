@@ -1613,7 +1613,7 @@ class OwnerServiceStore:
 # 类用途: 为元数据回调提供准确事实点查与不可覆盖的本笔事实增量。
 class _MetadataChanges(dict):
     def __init__(self, current, rows):
-        super().__init__(_copy(current))
+        dict.__init__(self, _copy(current))
         self.rows, self.facts, self.seen = rows, {}, {}
 
     # 每个事实在本事务最多点查一次，副本不能篡改已提交事实。

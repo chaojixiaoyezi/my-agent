@@ -1573,7 +1573,7 @@ class _ClaimOwnerLeases(ExitStack):
     """仅可停泊的请求使用，重入仍走原身份解析及原子租用。"""
 
     def __init__(self, previous):
-        super().__init__()
+        ExitStack.__init__(self)
         self.previous = previous
 
 
