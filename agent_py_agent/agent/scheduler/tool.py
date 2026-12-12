@@ -362,7 +362,7 @@ class ScheduleTool(BaseTool):
                 exception_type=type(exc).__name__,
             )
             outcome.result_envelope.update({key: exc.details[key] for key in (
-                "asset_batch_pending", "next_action",
+                "asset_batch_pending", "next_action", "committed", "job_id",
             ) if key in exc.details})
             return outcome
         except (OSError, SchedulerRepositoryError, ValueError) as exc:

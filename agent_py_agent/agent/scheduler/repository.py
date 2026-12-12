@@ -616,15 +616,17 @@ class _SchedulerJobOperations:
         return frozen
 
     @contextmanager
-    def _credential_projection(self, job, admission):
-        """先更新 12-11 的有界副本，主账原子替换才发布定义。调用方持原调度写锁。"""
+    def _credential_projection(self, job, admission, *, switching_script=False):
+        """跨脚本换绑先撤旧授权，提交主账后再授权。中途退出时 12-11 至多读到空绑定。"""
         from ..user_space.task_credential_verification import bind_job_credential_targets
         from .recovery import _repository_owner_home
 
         stamp = self._claim_store_generation()
+        home = _repository_owner_home(self)
+        targets = job['credential_targets']
+        defer_grant = switching_script and bool(targets)
         try:
-            restore = bind_job_credential_targets(_repository_owner_home(self), job['job_id'],
-                                                  job['credential_targets'], admission=admission)
+            restore = bind_job_credential_targets(home, job['job_id'], [] if defer_grant else targets, admission=admission)
         except (OSError, ValueError) as exc:
             raise SchedulerStateError(
                 f"监控凭据目标写入失败（{type(exc).__name__}），未提交监控定义。",
@@ -638,6 +640,19 @@ class _SchedulerJobOperations:
             if self._claim_store_generation() == stamp:
                 restore()
             raise
+        if defer_grant:
+            try:
+                bind_job_credential_targets(home, job['job_id'], targets, admission=admission)
+            except (OSError, ValueError, OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
+                raise SchedulerStateError(
+                    f"新脚本和凭据目标已提交，旧版凭据账同步失败（{type(exc).__name__}）。",
+                    error_code="CREDENTIAL_STORAGE_UNAVAILABLE",
+                    details={
+                        "effect_outcome": "unknown", "committed": True, "job_id": job['job_id'],
+                        "next_action": "不要重做脚本切换或撤销。回滚前请用 schedule get 核对当前定义，"
+                                       "再用 update 原样提交 job_id 和 credential_targets 同步旧账。",
+                    },
+                ) from exc
 
     # LLM: 别名由原 due_index 分配，复合规则和旧单任务仍写同一个 store。
     # 函数用途: 在原owner仓库登记计划；新多通道目标写前复核原认证账，不允许直调仓库绕过工具权限。
@@ -716,6 +731,7 @@ class _SchedulerJobOperations:
                      isinstance(rule, dict) and rule.get("enabled", True) for rule in patch["rules"]
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
+            original = store['jobs'].get(str(job_id or '').strip())
             job = self._require_mutable_job(store, job_id, expected_version, freeze_queued=True)
             # 撤销的前像须在写兼容账以前核对，冲突时连临时授权也不能投影。
             revision = getattr(asset_change, 'reverted_revision', None)
@@ -737,12 +753,12 @@ class _SchedulerJobOperations:
                 patch = dict(patch)
                 base = {**base, "credential_targets": normalize_credential_targets(patch.pop("credential_targets"))}
             updated = _updated_job(base, patch, now=current)
-            script_changed = not has_binding and _monitor_scripts(job) != _monitor_scripts(updated)
-            if script_changed:
+            scripts = _monitor_scripts(updated)
+            script_changed = _monitor_scripts(job) != scripts
+            if script_changed and not has_binding:
                 updated['credential_targets'] = []
             if has_binding and updated['credential_targets']:
                 # 12-11 按监控编号晚读目标。不能把新授权投影给仍可能在旧版启动的另一脚本。
-                scripts = _monitor_scripts(updated)
                 for run in self._runs_for_jobs(store, {job_id}):
                     if (run.get('credential_targets') != updated['credential_targets']
                             and not _run_script_matches(scripts, run)):
@@ -761,9 +777,12 @@ class _SchedulerJobOperations:
                 validate_repository_delivery(self, rule.get("delivery"))
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
             validate_event_job(updated)
+            if script_changed and job['credential_targets'] and 'credential_targets' not in original:
+                # 旧账是首次换脚本前唯一的绑定证明。撤销副本前先落盘原定义，避免进程中断丢失原授权。
+                self._write_store_unlocked(store, admission)
             updated = cancel_retired_event_runs(store, updated, now=current)
             if has_binding or script_changed:
-                projection = self._credential_projection(updated, admission)
+                projection = self._credential_projection(updated, admission, switching_script=script_changed)
             else:
                 projection = nullcontext()
             with projection:
@@ -783,7 +802,7 @@ class _SchedulerJobOperations:
                 self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
             for finish in after_commit:
                 finish()
-            if receipt is not None and script_changed and job['credential_targets']:
+            if receipt is not None and script_changed and not has_binding and job['credential_targets']:
                 receipt['credential_targets_cleared'] = True
         return deepcopy(updated)
 

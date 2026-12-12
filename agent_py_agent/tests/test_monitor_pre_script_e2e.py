@@ -411,3 +411,56 @@ def test_detached_legacy_round_requires_provably_empty_binding(tmp_path, kind, b
     else:
         claim = repo.claim_run(run_id, lease_seconds=60)
         assert claim['status'] == 'claimed' and claim['credential_targets'] == []
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_rollback_never_sees_other_script_grant_during_pair_switch(tmp_path, monkeypatch, kind):
+    from agent_py_agent.agent.user_space import task_credential_verification as ledger
+
+    space = P._space(tmp_path, kind)
+    repo = space.agent.scheduler_repository
+    home = space.agent.home_paths.owner_home_dir
+    for script in ('sync_a', 'sync_b'):
+        _save_script(space, script, _PROBE)
+    job_id = _create_monitor(space, 'sync_b', ['site-b'])
+    with repo._mutation_scope() as (store, admission):
+        del store['jobs'][job_id]['credential_targets']
+        repo._write_store_unlocked(store, admission)
+
+    write = repo._write_store_unlocked
+    boundary = []
+
+    def observe_write(store, *args, **kwargs):
+        if store['jobs'][job_id]['pre_script'] == 'sync_a':
+            disk = json.loads(repo.store_path.read_text())['jobs'][job_id]
+            boundary.append((disk['pre_script'], disk.get('credential_targets'), ledger.job_credential_targets(home, job_id)))
+        return write(store, *args, **kwargs)
+
+    monkeypatch.setattr(repo, '_write_store_unlocked', observe_write)
+    tool = ScheduleTool(space.agent)
+    updated = tool.execute({'action': 'update', 'job_id': job_id, 'description': '使用甲系统。',
+                            'pre_script': 'sync_a', 'credential_targets': ['site-a']})
+    assert updated.ok, updated.error_code
+    assert boundary == [('sync_b', ['site-b'], [])]
+    assert repo.get_job(job_id)['credential_targets'] == ledger.job_credential_targets(home, job_id) == ['site-a']
+
+    # 新定义已发布，旧版副本的最后一步单独失败。不能谎报主体未提交，也不能退回甲的授权。
+    bind = ledger.bind_job_credential_targets
+
+    def fail_publish(owner, key, targets, **kwargs):
+        if targets == ['site-b'] and json.loads(repo.store_path.read_text())['jobs'][key]['pre_script'] == 'sync_b':
+            raise OSError('projection unavailable')
+        return bind(owner, key, targets, **kwargs)
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(ledger, 'bind_job_credential_targets', fail_publish)
+        failed = tool.execute({'action': 'update', 'job_id': job_id, 'description': '切回乙系统。',
+                               'pre_script': 'sync_b', 'credential_targets': ['site-b']})
+    assert not failed.ok and failed.error_code == 'CREDENTIAL_STORAGE_UNAVAILABLE'
+    assert failed.effect_outcome == 'unknown' and not failed.retryable and failed.next_action
+    assert failed.result_envelope['committed'] is True and failed.result_envelope['job_id'] == job_id
+    committed = repo.get_job(job_id)
+    assert (committed['pre_script'], committed['credential_targets']) == ('sync_b', ['site-b'])
+    assert ledger.job_credential_targets(home, job_id) == []
+    repaired = tool.execute({'action': 'update', 'job_id': job_id, 'credential_targets': ['site-b']})
+    assert repaired.ok and ledger.job_credential_targets(home, job_id) == ['site-b']
