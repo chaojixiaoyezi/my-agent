@@ -281,3 +281,50 @@ def test_stop_interrupts_only_the_selected_task_of_one_owner(gateway, provider):
         for worker in workers:
             worker.join(3)
             assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_stop_closes_actual_compact_summary_streams(gateway, provider, channel):
+    from agent_py_agent.agent.conversation import compact
+    from agent_py_agent.agent.runtime_context import RunScope, RunScopeBinding, bind_run_scope
+
+    owner, thread = _owner_thread(gateway, channel)
+    pending = _queue_for_thread(gateway, channel, thread.thread_id, "compact-turn")
+    _, main = _bind_run(owner, claim_request(gateway[1], pending), thread)
+    manager = owner.subagents
+    child = manager.create_run(goal="child", parent_id="main", root_id="main", depth=1)
+    child_attempt = manager.lifecycle.prepare_runner_attempt(child.id).runner_active_attempt_id
+    outcomes = {}
+
+    def invoke(label, run, attempt):
+        agent = _model_agent(owner, provider, label)
+        agent.config = owner.config
+        scope = RunScopeBinding(RunScope(run_id=run, attempt_id=attempt), is_subagent=label == "child")
+        try:
+            with bind_run_scope(agent, scope):
+                call = compact._CompactSummaryCall(request_id=pending.stem, run_id=run, thread_id=thread.thread_id)
+                outcomes[label] = compact._summarize_once(agent, "synthetic", {}, (), call=call)
+        except Exception as exc:
+            outcomes[label] = exc
+
+    workers = [threading.Thread(target=invoke, args=args) for args in (
+        ("main", "main", main["attempt_id"]), ("child", child.id, child_attempt))]
+    for worker in workers:
+        worker.start()
+    try:
+        assert _until(lambda: len(provider.active) == 2 or outcomes) and not outcomes, outcomes
+        start = time.monotonic()
+        code, reply = _post(gateway, channel, "/client/turn-stop", {"message_id": "stop-compact"})
+        assert code in {200, 202}, reply
+        assert _until(lambda: len(provider.closed) == 2, timeout=2), provider.closed
+        delays = {label: end - start for label, end in provider.closed.items()}
+        print(channel, "compact stop to EOF (s)", delays)
+        assert min(delays.values()) >= 0 and max(delays.values()) < 2
+        assert _until(lambda: len(outcomes) == 2)
+        assert all(isinstance(exc, InterruptedError) for exc in outcomes.values()), outcomes
+        assert sorted(provider.opened) == ["child", "main"]
+    finally:
+        _release_connections(provider)
+        for worker in workers:
+            worker.join(3)
+            assert not worker.is_alive()

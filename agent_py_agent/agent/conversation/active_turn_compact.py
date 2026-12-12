@@ -757,7 +757,7 @@ def _active_turn_replacement_summary(
             backend=getattr(agent, "backend", None),
             agent=agent,
             request_id=str(request.request_id or ""),
-            run_id=scope_id,
+            run_id=scope_id, attempt_id=request.attempt_id,
             task_id=scope_id,
             thread_id=run_thread_id(request),
             task_prompt=str(request.task_prompt or "继续当前任务。"),

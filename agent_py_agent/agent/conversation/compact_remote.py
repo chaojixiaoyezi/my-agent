@@ -44,6 +44,7 @@ class RemoteCompactionRequest:
     # 主请求的校准事实（本地估算 ÷ 供应商实际）：预算检查按它换算，None 按原始上界。10-08 生产复盘：原始上界把装得下的
     #   请求瘦身，最早的工具输出换了占位，前缀只命中 system + 工具目录。
     calibration: CompactRequestCalibration | None = None
+    attempt_id: str = ""
 
 
 # LLM: 只读结构化事实：配置开关 + 后端能力方法；没有 backend 或方法不存在都算不可用。
@@ -74,7 +75,7 @@ def request_remote_compaction(request: RemoteCompactionRequest) -> dict[str, Any
             agent=request.agent, prompt=request.prompt, messages=messages, tools=request.tools,
             system_instruction=request.system_instruction, request_id=request.request_id, run_id=request.run_id,
             task_id=request.task_id, thread_id=request.thread_id, purpose=REMOTE_COMPACTION_PURPOSE,
-            compaction_trigger=True,
+            compaction_trigger=True, attempt_id=request.attempt_id,
         )
         auxiliary = freeze_compact_request_budget(auxiliary,
             input_tokens=calibrated_compact_request_tokens(_request_tokens(auxiliary), request.calibration))
@@ -105,7 +106,7 @@ def _messages_within_budget(request: RemoteCompactionRequest) -> list[dict[str, 
     source = CompactMessageSource(lambda: iter(request.messages))
     auxiliary = AuxiliaryModelCallRequest(agent=request.agent, prompt=request.prompt, tools=request.tools,
         system_instruction=request.system_instruction, thread_id=request.thread_id,
-        purpose=REMOTE_COMPACTION_PURPOSE, compaction_trigger=True)
+        purpose=REMOTE_COMPACTION_PURPOSE, compaction_trigger=True, attempt_id=request.attempt_id)
 
     # LLM: 原样与瘦身来源使用同一完整计量；包含真实局部控制项及末尾trigger，不触发HTTP。
     # 函数用途: 计算候选远端压缩输入的原始上界。

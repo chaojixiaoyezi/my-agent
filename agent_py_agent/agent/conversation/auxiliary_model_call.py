@@ -123,6 +123,12 @@ class AuxiliaryModelCallRequest:
     token_budget: RequestTokenBudget | None = None
     input_calibration: CompactRequestCalibration | None = field(default=None, repr=False, compare=False)
 
+    def __post_init__(self):
+        if _is_compact_purpose(self.purpose):
+            from ..runtime_context import compact_attempt_id
+
+            object.__setattr__(self, "attempt_id", compact_attempt_id(self.agent, self.attempt_id))
+
 
 # LLM: 只进行一次逻辑分派，后端仍拥有内部 schema/传输重试；不把一次分派宣称成一次 HTTP，旧 generate 不改。
 # 函数用途: 调用普通或结构化辅助模型并沿原账统计；失败与取消仍传播，观察者不能改变结果。

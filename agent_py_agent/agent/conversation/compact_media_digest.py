@@ -60,6 +60,7 @@ class MediaDigestContext:
     task_id: str = ""
     thread_id: str = ""
     interrupt_check: CompactInterruptCheck | None = None
+    attempt_id: str = ""
 
 
 # 类用途: 一次看图小请求覆盖的行与其媒体事实（图块数、sha、字节）。
@@ -111,7 +112,7 @@ def _digest_request(agent: object, context: MediaDigestContext) -> AuxiliaryMode
         agent=agent, prompt=conversation_compact_provider_prompt(surface, _MEDIA_DIGEST_INSTRUCTION), messages=None,
         tools=list(surface.tools) if surface.tools is not None else None, system_instruction=surface.system_instruction,
         request_id=context.request_id, run_id=context.run_id, task_id=context.task_id, purpose=MEDIA_DIGEST_PURPOSE,
-        thread_id=context.thread_id,
+        thread_id=context.thread_id, attempt_id=context.attempt_id,
     )
 
 

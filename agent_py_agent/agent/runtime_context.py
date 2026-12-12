@@ -251,6 +251,15 @@ def current_subagent_attempt_id(agent: object) -> str:
     return state.scope.attempt_id if state is not None and state.is_subagent else ""
 
 
+def compact_attempt_id(agent: object, attempt_id: str = "") -> str:
+    """在停泊或切换线程前固定实际执行轮；不以会话、请求号或压缩计量号推断身份。"""
+    runner = current_subagent_attempt_id(agent)
+    if runner or attempt_id:
+        return runner or attempt_id
+    scope = current_run_scope(agent)
+    return scope.attempt_id if scope else ""
+
+
 def current_task_attributes(agent: object) -> dict[str, object] | None:
     state = _current_run_state(agent)
     if state is not None and state.is_subagent:
@@ -300,6 +309,7 @@ __all__ = [
     "ThreadLocalAgentAttribute",
     "bind_run_scope",
     "current_run_scope",
+    "compact_attempt_id",
     "current_subagent_attempt_id",
     "current_subagent_run_id",
     "current_task_attributes",

@@ -1966,6 +1966,7 @@ def _native_live_summary_request(
         agent=agent,
         request_id=str(getattr(params, "request_id", "") or ""),
         run_id=str(getattr(params, "run_id", "") or ""),
+        attempt_id=str(getattr(params, "attempt_id", "") or ""),
         task_id=str(getattr(params, "task_id", "") or ""),
         thread_id=surface.thread_id,
         task_prompt=str(getattr(params, "user_prompt", "") or ""),
