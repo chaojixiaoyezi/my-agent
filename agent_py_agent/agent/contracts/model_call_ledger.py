@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import count
@@ -298,7 +299,7 @@ class ModelCallRecord:
 
 # LLM: 原累计及用途分区共用计数实现，不建第二账本；同 call_id 更新按差值累计耗时，时钟缺失保留覆盖计数。
 # 类用途: 增量累计调用、HTTP 尝试、token 和耗时，供总计与各用途分区使用同一计算规则。
-@dataclass
+@dataclass(slots=True)
 class _ModelCallTotals:
     logical_call_counts: dict[tuple[str, str], int] = field(default_factory=dict)
     closed_logical_call_count: int = 0
@@ -533,11 +534,12 @@ def model_call_purpose(record: ModelCallRecord) -> str:
 
 
 # 类用途: 在同一个 scope 内维护累计值和用途分区。
-@dataclass
+@dataclass(slots=True)
 class _ModelCallAggregate(_ModelCallTotals):
     retry_logical_call_ids: dict[tuple[str, str], str] = field(default_factory=dict)
     usage_scope_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    purpose_totals: dict[str, _ModelCallTotals] = field(default_factory=lambda: {name: _ModelCallTotals() for name in _PURPOSE_BUCKETS})
+    # 仅写入时按实际用途建桶。大多数 request/run 只有一个用途，空桶中的字典和集合不应常驻。
+    purpose_totals: dict[str, _ModelCallTotals] = field(default_factory=lambda: defaultdict(_ModelCallTotals))
 
     # LLM: 同一新 call_id 同步进入总账和唯一用途桶；两处更新均由外层 ledger 锁保护。
     # 函数用途: 登记一次新调用，并保留其用途分区计数。
@@ -551,14 +553,14 @@ class _ModelCallAggregate(_ModelCallTotals):
         _ModelCallTotals.observe_update(self, previous, current)
         self.purpose_totals[model_call_purpose(current)].observe_update(previous, current)
 
-    # LLM: 分区只有统计字段，不含独立代次或嵌套分区；旧持久事件未声明分区时不能事后猜测用途。
-    # 函数用途: 在原累计摘要中附加三类调用的用量和尝试统计。
     def to_summary(self) -> dict[str, object]:
+        # 读摘要不填充账本，仍按固定顺序为每个用途生成独立的嵌套快照。
+        empty = _ModelCallTotals()
         return {
             **_ModelCallTotals.to_summary(self),
             "purpose_breakdown": {
                 "schema": "model_call_purpose_breakdown.v1",
-                **{name: totals.to_summary() for name, totals in self.purpose_totals.items()},
+                **{name: self.purpose_totals.get(name, empty).to_summary() for name in _PURPOSE_BUCKETS},
             },
         }
 
@@ -1022,8 +1024,13 @@ class ModelCallLedger:
         """只为仍可重试的输入保留身份；已关闭组再次发送时签发新 ID，不复用旧组。"""
         scope = _selected_scope_key(request_id=request_id, run_id=run_id) or ("request", "")
         with self._lock:
-            aggregate = self._scope_aggregates.setdefault(scope, _ModelCallAggregate())
-            return aggregate.retry_logical_call_ids.setdefault((purpose, identity), f"{identity}:{uuid.uuid4().hex}")
+            aggregate = self._scope_aggregates.get(scope)
+            if aggregate is None:
+                aggregate = self._scope_aggregates[scope] = _ModelCallAggregate()
+            key = (purpose, identity)
+            if key not in aggregate.retry_logical_call_ids:
+                aggregate.retry_logical_call_ids[key] = f"{identity}:{uuid.uuid4().hex}"
+            return aggregate.retry_logical_call_ids[key]
 
     def close_logical_call(self, *, request_id: str, run_id: str, purpose: str, logical_call_id: str) -> None:
         """宿主证明不会再重试后仅压实逻辑计数；物理回报与 residency 保留权不变。"""
