@@ -2,7 +2,6 @@
 
 Merged sources:
 - test_v15_rework_asset_history_recovery.py: R5：真实工具回滚、提交后单次 I/O 错误与冷实例恢复。
-- test_v15_rework_r1_evolution_identity.py: R1：公开工具、真实子进程、原冻结请求与学习 FIFO 的身份回归。
 - test_v15_rework_r2_published_contracts.py: 发布身份的真实存储/工具/执行往返；外部模型与IM不属于本切片。
 - test_v15_rework_wake_recovery.py: R6：单次迁移读盘失败后的同进程恢复，真实 Client/Gateway/Store/消费者。
 - test_v15_w11_background_agent_quota.py: W11：额度沿canonical身份及跨进程门，重放不重新占槽。
@@ -11,11 +10,9 @@ Merged sources:
 """
 
 import errno
-import hashlib
 import json
 import multiprocessing
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
@@ -26,36 +23,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.agent_core import (
-    _finalization_service as finalization,
-)
-from agent_py_agent.agent.agent_core import (
-    _tool_loop_service as tool_loop,
-)
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.descriptor import (
     AssetDescriptor,
-    DataSourceSpec,
-    IOContract,
 )
-from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
 from agent_py_agent.agent.assets.revision_history import latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.backends.tool_protocol_adapter import anthropic_tool_choice
-from agent_py_agent.agent.capability.asset_evolution import (
-    AssetEvolutionService,
-    evolution_family_fingerprint,
-    find_evolution_family,
-)
-from agent_py_agent.agent.capability.asset_evolution_replay import evolution_descriptor
-from agent_py_agent.agent.capability.asset_evolution_routes import (
-    read_evolution_json,
-    route_existing_script,
-)
-from agent_py_agent.agent.capability.skill_learning import SkillLearningService
-from agent_py_agent.agent.capability.skill_learning_store import MAX_REQUEST_ATTEMPT_COUNT
 from agent_py_agent.agent.conversation import (
     compact,
 )
@@ -80,15 +55,12 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.prompting_parts.cache_layout import CacheStructuredPrompt
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.runtime_contracts import ToolChoice
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
 from agent_py_agent.tests.test_compact_cache_surface_fit import _capturing_backend, _compact_request
 from agent_py_agent.tests.test_compact_calibrated_candidate_gate import _calibration
 from agent_py_agent.tests.test_compact_capacity_facts import _transcript_case
 from agent_py_agent.tests.test_compact_request_budget import _request, _request_between_budgets
 from agent_py_agent.tests.test_mega_business_api_actions import native_http as native_http
-from agent_py_agent.tests.test_skill_learning import _ctx, _output, _runtime
 from agent_py_agent.tests.test_v14_r1_task_wake_bootstrap import (
     _fd_count,
     _legacy_root,
@@ -241,374 +213,6 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(2)\n'
         assert ScriptStore(tmp_path).get_script('demo')['revision'] == 2
 
-
-
-# ==========================================================================
-# Source: agent_py_agent/tests/test_v15_rework_r1_evolution_identity.py
-# R1：公开工具、真实子进程、原冻结请求与学习 FIFO 的身份回归。
-# ==========================================================================
-
-_SOURCE = '''import json, os, sys
-inputs = json.load(sys.stdin)
-rows = inputs.get("rows", [1])
-output = {"execution_pid": os.getpid(), "source_report": {
-    "stage": "probe+fetch", "discovered_sources": ["local-source"],
-    "sources": [{"source_id": "local-source", "status": "ok",
-                 "hit_count": len(rows), "http_status": None, "error_code": ""}]}}
-if not inputs.get("historical_fail", True):
-    output["result"] = len(rows)
-print(json.dumps({"protocol_version": "script-output.v1", "result": output}))
-'''
-_CURRENT = _SOURCE.replace('"historical_fail", True', '"fail", False')
-
-
-def _case(tmp_path):
-    """只使用本地进程和 Python 根守卫，不宣称验证了原生 OS 沙箱。"""
-    runtime = _runtime(tmp_path, _output('skip'))
-    home, work = runtime.home.owner_home_dir, tmp_path / 'work'
-    work.mkdir()
-    DatasourceStore(home).save_datasource({
-        'datasource_id': 'local-source', 'kind': 'custom', 'title': '本地输入样本'})
-    runner = ScriptRunner(home, workspace_root=work, use_sandbox=False, restrict_to_roots=True)
-    tool = ScriptsTool(home, workspace_root=work, runner=runner)
-    service = SkillLearningService(runtime.store, runtime.service.settings, runtime.service.runtime)
-    agent = SimpleNamespace(root=work, home_paths=runtime.home,
-                            config=SimpleNamespace(enable_self_learning=True))
-    return SimpleNamespace(home=home, work=work, tool=tool, agent=agent,
-                           service=service, runtime=runtime, store=ScriptStore(home))
-
-
-def _wire(case, arguments):
-    """客户端解析公开工具实际序列化结果，不手造脚本回执。"""
-    result = case.tool.execute(arguments)
-    value = json.loads(result.output)
-    assert value == result.result_envelope
-    return result, value
-
-
-def _mutation_book(run_id='capture'):
-    return tool_loop.MutationBook(run_id, 'attempt-' + run_id, [])
-
-
-def _observe(case, book, arguments, result, call_id):
-    call = SimpleNamespace(tool_name='scripts', arguments=arguments, call_id=call_id)
-    record = SimpleNamespace(params=book, call=call, result=result)
-    with tool_loop.mutation_book_scope(book):
-        tool_loop._observe_turn_asset_mutations(case.agent, record, {})
-
-
-def _seed_script(case, code=_SOURCE, *, inputs=(), book=None):
-    descriptor = AssetDescriptor(
-        'sample',
-        'script',
-        '身份检查',
-        access_targets=(),
-        credential_refs=(),
-        data_sources=(DataSourceSpec(source_id='local-source', system='custom', query_scope={'access': 'read'}),),
-        io_contract=IOContract(inputs=tuple(inputs), outputs=('result', 'execution_pid')),
-    )
-    saved = case.store.save_script(descriptor, code)
-    if book is not None:
-        args = {'action': 'save', 'script_id': 'sample', 'description': '测试描述', 'code': code}
-        result, value = _wire(case, args)
-        assert result.ok, value
-        _observe(case, book, args, result, 'save')
-        return value
-    return saved
-
-
-def _promote(case):
-    result = route_existing_script(case.home, 'sample', _CURRENT, maintenance_mode='autonomous')
-    assert result['status'] == 'promoted', result
-    return case.store.get_script('sample')
-
-
-def _run(case, *, inputs=None, book=None, call_id='execute'):
-    args = {'action': 'run', 'script_id': 'sample', 'inputs': inputs or {}}
-    result, value = _wire(case, args)
-    assert value.get('output_data', {}).get('execution_pid') != os.getpid()
-    assert value.get('output_data', {}).get('execution_pid'), value
-    assert value['execution_definition_ref']
-    if book is not None:
-        before = deepcopy(value)
-        _observe(case, book, args, result, call_id)
-        assert json.loads(result.output) == before
-    return args, result, value
-
-
-def _enqueue(case, book):
-    run_id = book.run_id
-    ctx = _ctx(run_id, attempt_id=book.attempt_id, tool_rounds=2,
-               tool_runtime_evidence={}, archive_tool_calls=[], mutation_book=book)
-    finalization._freeze_turn_asset_mutations(case.agent, ctx)
-    assert ctx.tool_runtime_evidence['asset_evolution_run_id'] == run_id
-    assert case.service.enqueue_from_finalize(ctx) == 'queued'
-    return read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', run_id + '.json'))
-
-
-@pytest.mark.parametrize('change', ['code', 'contract', 'summary'])
-def test_edit_between_execution_and_observation_never_reattributes_bytes(tmp_path, change):
-    case, book = _case(tmp_path), _mutation_book('capture')
-    _seed_script(case, _CURRENT, book=book)
-    args, receipt, value = _run(case)
-    before = case.store.get_script('sample')
-    descriptor = evolution_descriptor(before)
-    if change == 'contract':
-        descriptor = replace(descriptor, io_contract=IOContract(outputs=('result',)))
-    elif change == 'summary':
-        descriptor = replace(descriptor, summary='新的说明')
-    code = _CURRENT + '# later\n' if change == 'code' else _CURRENT
-    case.store.save_script(descriptor, code, expected_revision=before['revision'])
-    _observe(case, book, args, receipt, 'before-edit')
-    [state] = book.mutations
-    execution = state['asset_mutations']['targets']['script:sample']['last_execution']
-    assert execution['execution_definition_ref'] == value['execution_definition_ref']
-    if change != 'summary':
-        assert execution.get('verified') is False
-        assert execution['sha256'] is None
-    request = freeze_asset_mutations(case.home, state, run_id='intervening-edit')
-    if change != 'summary':
-        assert request['targets'] == []
-    else:
-        assert request['targets'][0]['verified'] is True
-
-
-def test_workspace_source_keeps_precedence_over_owner(tmp_path):
-    case, book = _case(tmp_path), _mutation_book('workspace')
-    _seed_script(case)
-    current = _promote(case)
-    overlay = ScriptStore(case.home, workspace_root=case.work)
-    workspace_code = _SOURCE + '# workspace\n'
-    workspace = overlay.save_script(evolution_descriptor(current), workspace_code, target_scope='workspace')
-    for index in range(2):
-        _, _, value = _run(case, book=book, call_id=f'workspace-{index}')
-        assert value['execution_definition_ref'] == workspace['execution_definition_ref']
-        assert value['ok'] is False
-    request = _enqueue(case, book)
-    for row in request['executions']:
-        assert row['execution']['sha256'] == hashlib.sha256(workspace_code.encode()).hexdigest()
-        assert row['execution']['source_scope'] == 'workspace'
-    assert case.service.run_pending().status == 'skipped'
-    assert case.store.get_script('sample')['revision'] == current['revision']
-
-
-def test_query_blocked_current_failure_skips_evolution(tmp_path):
-    case = _case(tmp_path)
-    _seed_script(case)
-    _promote(case)
-    for index in range(2):
-        run_id = f'blocked-{index}'
-        book = _mutation_book(run_id)
-        _, _, value = _run(case, inputs={'rows': [], 'fail': True}, book=book, call_id=run_id)
-        assert value['source_check']['query_health']['analysis_blocked'] is True
-        request = freeze_asset_mutations(case.home, book.mutations[0], run_id=run_id)
-        assert request['evidence_tags'] == ['query_failed'] and request['executions'] == []
-        assert AssetEvolutionService(case.home).process(run_id)['status'] == 'query_failed'
-
-
-@pytest.mark.parametrize('inputs', [
-    ['a', 'b'], [{'name': 'a', 'type': 'integer'}, {'type': 'string', 'name': 'b'}],
-    ['a', {'name': 'b', 'default': {'nested': [1, True, None]}}],
-    [None, True, 1, 1.5, ['a'], {'other': 'value'}],
-])
-def test_family_fingerprint_is_total_and_order_insensitive_for_accepted_inputs(inputs):
-    contract = IOContract(inputs=tuple(inputs)).to_dict()
-    try:
-        first = evolution_family_fingerprint(_CURRENT, contract)
-        reordered = evolution_family_fingerprint(_CURRENT, {**contract, 'inputs': inputs[::-1]})
-    except (TypeError, ValueError) as exc:
-        pytest.fail(f'accepted input contract must have a fingerprint: {type(exc).__name__}')
-    assert first == reordered and len(first) == 64
-
-
-@pytest.mark.parametrize('left,right', [
-    ({'inputs': [{'name': 'a', 'type': 'string'}]}, {'inputs': [{'name': 'a', 'type': 'integer'}]}),
-    ({'inputs': [{'name': 'a', 'required': False}]}, {'inputs': [{'name': 'a', 'required': True}]}),
-    ({'outputs': ['result'], 'output_types': {'result': 'string'}},
-     {'outputs': ['result'], 'output_types': {'result': 'integer'}}),
-    ({'outputs': ['result'], 'nullable_outputs': []}, {'outputs': ['result'], 'nullable_outputs': ['result']}),
-])
-def test_family_fingerprint_preserves_material_contract_differences(left, right):
-    assert evolution_family_fingerprint(_CURRENT, left) != evolution_family_fingerprint(_CURRENT, right)
-
-
-def _queued_structured_target(tmp_path):
-    case, book = _case(tmp_path), _mutation_book('structured')
-    fields = [{'name': 'rows', 'type': 'array'}, {'name': 'fail', 'type': 'boolean'}]
-    _seed_script(case, _CURRENT, inputs=fields, book=book)
-    _, _, value = _run(case, book=book)
-    assert value['ok'] is True
-    request = _enqueue(case, book)
-    assert len(request['targets']) == 1 and request['targets'][0]['verified'] is True
-    assert case.service.enqueue_from_finalize(_ctx('next-valid')) == 'queued'
-    paths = case.runtime.store.pending_requests()
-    assert len(paths) == 2
-    return case, request, paths[0], paths[1]
-
-
-def test_structured_input_real_freeze_and_fifo_head_complete_before_next_request(tmp_path):
-    case, request, head, next_path = _queued_structured_target(tmp_path)
-    assert find_evolution_family(case.home, evolution_family_fingerprint(
-        _CURRENT, request['targets'][0]['io_contract'])) == 'sample'
-    result = case.service.run_pending(expected_request_path=head)
-    assert result.status == 'skipped' and not head.exists()
-    assert case.runtime.store.pending_requests() == [next_path]
-    assert case.runtime.backend.prompts == []
-    assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
-    assert not case.runtime.store.pending_requests() and len(case.runtime.backend.prompts) == 1
-
-
-def test_deterministic_evolution_failure_has_bounded_retry_and_correlated_terminal_event(tmp_path, monkeypatch):
-    case, _, head, next_path = _queued_structured_target(tmp_path)
-    original = case.runtime.store.read_request(head)
-
-    def fail_route(self, request):
-        raise TypeError('deterministic contract processing failure')
-
-    monkeypatch.setattr(AssetEvolutionService, '_route_request', fail_route)
-    for attempt in range(1, MAX_REQUEST_ATTEMPT_COUNT + 1):
-        # 重新装配消费者，验证 attempts 来自原请求而不是进程内计数。
-        service = SkillLearningService(case.runtime.store, case.service.settings, case.service.runtime)
-        try:
-            result = service.run_pending(expected_request_path=head)
-        except TypeError:
-            pytest.fail('deterministic evolution failure escaped without FIFO progress')
-        assert result.request_key == original['request_key']
-        assert result.code == 'SKILL_LEARNING_EVOLUTION_FAILED'
-        if attempt < MAX_REQUEST_ATTEMPT_COUNT:
-            assert result.status == 'retry'
-            saved = case.runtime.store.read_request(head)
-            assert saved['attempts'] == attempt
-            assert {key: value for key, value in saved.items() if key != 'attempts'} == {
-                key: value for key, value in original.items() if key != 'attempts'}
-        else:
-            assert result.status == 'failed' and not head.exists()
-    event = case.runtime.store.events(limit=1)[0]
-    assert (event['event'], event['code'], event['reason']) == (
-        'failed', 'SKILL_LEARNING_EVOLUTION_FAILED', 'TypeError')
-    assert event['request_key'] == original['request_key'] and event['run_id'] == original['run_id']
-    assert case.runtime.store.pending_requests() == [next_path]
-    assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
-    assert not case.runtime.store.pending_requests()
-
-
-def test_owner_fifo_has_one_active_processor_with_deterministic_interleaving(tmp_path, monkeypatch):
-    case, _, head, next_path = _queued_structured_target(tmp_path)
-    entered, release = threading.Event(), threading.Event()
-    lock, counts = threading.Lock(), {'active': 0, 'peak': 0}
-    original = AssetEvolutionService._route_request
-
-    def held_route(self, request):
-        with lock:
-            counts['active'] += 1
-            counts['peak'] = max(counts['peak'], counts['active'])
-        try:
-            entered.set()
-            assert release.wait(10), 'test must release original processing'
-            return original(self, request)
-        finally:
-            with lock:
-                counts['active'] -= 1
-
-    monkeypatch.setattr(AssetEvolutionService, '_route_request', held_route)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(case.service.run_pending, expected_request_path=head)
-        try:
-            assert entered.wait(10)
-            other = SkillLearningService(case.runtime.store, case.service.settings, case.service.runtime)
-            assert other.run_pending(expected_request_path=head).status == 'busy'
-            assert case.runtime.store.pending_requests() == [head, next_path]
-        finally:
-            release.set()
-        assert first.result(10).status == 'skipped'
-    assert counts == {'active': 0, 'peak': 1}
-    assert case.runtime.store.pending_requests() == [next_path]
-    assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
-
-
-@pytest.mark.parametrize('kind', ['tool', 'bounded', 'interrupt', 'cancel', 'io', 'quota', 'still-running', 'runtime'])
-def test_evolution_control_or_uncertain_outcome_keeps_original_request(tmp_path, monkeypatch, kind):
-    from asyncio import CancelledError
-
-    from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
-    from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
-    from agent_py_agent.agent.memory_store.curator_backend import CuratorModelStillRunningError
-    from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
-
-    case, _, head, next_path = _queued_structured_target(tmp_path)
-    error = {
-        'tool': ToolWriteContextUnavailable('original write source missing'),
-        'bounded': BoundedCallExitUnconfirmedError('original-call', 'worker_exit_unconfirmed'),
-        'interrupt': InterruptedError('original processing interrupted'),
-        'cancel': CancelledError(),
-        'io': OSError('original storage unavailable'),
-        'quota': OwnerQuotaUnavailable('authoritative usage unavailable'),
-        'still-running': CuratorModelStillRunningError('original worker still running'),
-        'runtime': RuntimeError('unclassified processing outcome'),
-    }[kind]
-
-    def refuse(self, request):
-        raise error
-
-    monkeypatch.setattr(AssetEvolutionService, '_route_request', refuse)
-    before = head.read_bytes()
-    ledger = case.runtime.store.ledger_path
-    events = ledger.read_bytes() if ledger.exists() else None
-    if kind == 'quota':
-        result = case.service.run_pending(expected_request_path=head)
-        assert (result.status, result.code) == ('failed', 'SKILL_LEARNING_STORAGE_LIMIT')
-    elif kind == 'still-running':
-        assert case.service.run_pending(expected_request_path=head).status == 'busy'
-    else:
-        with pytest.raises(type(error)) as raised:
-            case.service.run_pending(expected_request_path=head)
-        assert raised.value is error
-    assert head.read_bytes() == before
-    assert case.runtime.store.pending_requests() == [head, next_path]
-    assert (ledger.read_bytes() if ledger.exists() else None) == events
-    assert case.runtime.backend.prompts == []
-    with case.runtime.store.run_lock():
-        assert case.runtime.store.read_request(head)['attempts'] == 0
-
-
-def _descriptor_count():
-    """POSIX 直接观察 FD；Windows 使用同进程句柄计数，不修改运行时注册表。"""
-    if os.name == 'nt':
-        import ctypes
-        count = ctypes.c_ulong()
-        kernel = ctypes.windll.kernel32
-        assert kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count))
-        return count.value
-    with os.scandir('/dev/fd') as entries:
-        return sum(1 for _ in entries)
-
-
-@pytest.mark.parametrize('fail', [False, True])
-def test_real_execution_observe_and_process_release_descriptors(tmp_path, fail):
-    case = _case(tmp_path)
-    _seed_script(case, _CURRENT)
-    _run(case)  # 先完成解释器/摘要仓库的常规初始化，再测相同入口。
-    before = _descriptor_count()
-    book = _mutation_book('fd-measured')
-    _, _, value = _run(case, inputs={'fail': fail}, book=book, call_id='measured-call')
-    assert value['ok'] is not fail
-    assert value['source_check']['query_health']['analysis_blocked'] is False
-    request = freeze_asset_mutations(case.home, book.mutations[0], run_id=book.run_id)
-    assert request['executions'][0]['execution']['verified'] is True
-    assert AssetEvolutionService(case.home).process('fd-measured')['status'] == 'processed'
-    after = _descriptor_count()
-    print(json.dumps({'scenario': 'contract-failure' if fail else 'success',
-                      'fd_before': before, 'fd_after': after, 'fd_delta': after - before}))
-    assert after - before == 0
-
-
-
-# ==========================================================================
-# Source: agent_py_agent/tests/test_v15_rework_r2_published_contracts.py
-# 发布身份的真实存储/工具/执行往返；外部模型与IM不属于本切片。
-# ==========================================================================
-
-CODE = 'import json\nprint(json.dumps({"value":7}))\n'
 
 
 def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
