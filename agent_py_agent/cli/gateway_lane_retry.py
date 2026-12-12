@@ -221,6 +221,17 @@ class BackgroundLaneRetry:
                              and not (row.waiting_for_model or row.waiting_for_environment
                                       or row.waiting_for_storage or row.waiting_for_user_input))
 
+    def cooling_deadline(self, owner: str, threads: frozenset[str]) -> float:
+        """记录已被清除时立即复查，避免旧冷却延误新任务。"""
+        with self._lock:
+            deadline = math.inf
+            for thread in threads:
+                row = self._failures.get((owner, thread))
+                if row is None:
+                    return 0.0
+                deadline = min(deadline, row.retry_at)
+            return deadline
+
     # LLM: 只丢弃已离开本 supervisor 的 owner 临时投影；不能改原事件和任务。
     # 函数用途: owner 缓存淘汰时一并回收退避记录。
     def retain_owners(self, owners: Iterable[str]) -> None:
