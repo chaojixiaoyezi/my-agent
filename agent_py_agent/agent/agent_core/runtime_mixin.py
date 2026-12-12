@@ -41,9 +41,8 @@ from ..runtime_context import (
     current_task_attributes,
     run_scope_for_owner,
 )
-from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES, RuntimeRepository
+from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
-from ..runtime_db.schema import runtime_db_path
 from ..settings.live_switches import refresh_live_switches
 from ..settings.runtime_guard_config import RuntimeGuardPolicy
 from ._finalization_service import FinalizationService
@@ -206,12 +205,6 @@ class SimpleAgentRuntimeMixin:
 
     # LLM: 仅在工具轮边界更新方法目录；复用宿主scope入口保留child/hash/包版本限制，不直接扫不受限roots。
     # 函数用途: 让本轮新写Skill在下一轮可发现，同时沿用SkillsService的目录签名缓存。
-    def prepare_notification_outbox_repository(self) -> RuntimeRepository:
-        """在本 owner 的运行库接入既有通知 outbox。"""
-        repo = RuntimeRepository(runtime_db_path(self.home_paths.owner_home_dir))
-        repo.prepare_outbox_pages()
-        return repo
-
     def refresh_current_skill_snapshot_if_needed(self):
         workspace = (getattr(self, "_current_run_task_workspace", "")
                      or getattr(self, "effective_workspace_root", "") or getattr(self, "root", "."))

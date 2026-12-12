@@ -62,19 +62,6 @@ def _host(paths):
                            config=SimpleNamespace(allowed_private_hosts=[]))
 
 
-def _notify_config():
-    return SimpleNamespace(notify_delivery_enabled=True, tool_http_timeout=5, allowed_private_hosts=(), gateway_port=None)
-
-
-# ----------------------------------------------------------------- 通知
-
-
-
-
-
-
-
-
 # ----------------------------------------------------------------- 脚本
 
 

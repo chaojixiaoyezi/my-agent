@@ -1572,12 +1572,7 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
 
 def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool | None:
     from .conversation.process_events import owner_has_pending_process_completions
-    from .scheduler.notification_binding import notification_deadline
 
-    notify_due = notification_deadline(owner_home)
-    if notify_due is not None:
-        _add_deadline(deadline_out, notify_due)
-        return True
     partial = False
     for store_root in _store_roots(owner_home):
         complete, has_signals, due = owner_wake_schedule(

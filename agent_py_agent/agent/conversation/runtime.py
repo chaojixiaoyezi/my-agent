@@ -5167,10 +5167,6 @@ class _BackgroundSchedulerTickMixin:
         self._scheduler_storage_wait = wait
         if not wait.ready(now):
             return
-        def notify():
-            if agent is not None:
-                from ..scheduler.notification_binding import resume_notifications
-                resume_notifications(agent, now=now)
 
         from .background_delivery import bound_delivery_channels
 
@@ -5185,10 +5181,9 @@ class _BackgroundSchedulerTickMixin:
                     else:
                         self.scheduler_service.reconcile_waiting_runs(now=now)
                     self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
-                    notify()
                 else:
                     wake_ids = self.scheduler_service.prepare_tick_slice(
-                        now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
+                        now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
                     )
                     if wake_ids:
                         # 只留最近一页定位提示。执行权仍取自原唤醒、调度租约和会话车道。
