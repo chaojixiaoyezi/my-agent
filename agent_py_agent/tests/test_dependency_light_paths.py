@@ -35,6 +35,12 @@ import pytest
         profile = {"inputs": {"nofile": {"usable": 256}}, "derived": {"fd_reserve": {"value": 64}}}
         assert _physical_cap("sqlite_fd_budget", profile) == 48
     """),
+    ("subagents.capability_scope", """
+        from agent_py_agent.agent.subagents.role_contracts import _tools_within_creation_scope
+        assert _tools_within_creation_scope(["read_file"], {}) == ["read_file"]
+        snapshot = {"schema_version": "direct_parent_tool_authority.v1", "available_tool_names": []}
+        assert _tools_within_creation_scope(["read_file"], {"direct_parent_tool_authority": snapshot}) == []
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
