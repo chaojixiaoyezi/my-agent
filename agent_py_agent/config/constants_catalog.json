@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2084,
+  "count": 2088,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7100,6 +7100,22 @@
       "description": "单条命令帧最大 4 MiB：足够承载大工具输出，又防止无界消息撑爆内存。"
     },
     {
+      "name": "_CONTROL_FULL_AUDIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "即使目录一直静置也重新核验所有控制回执的间隔。"
+    },
+    {
+      "name": "_CONTROL_RECHECK_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 128,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每根可单独复核的控制回执数量上限，超出时保留完整扫描。"
+    },
+    {
       "name": "_CONTROL_RETENTION_MAX_CURSORS",
       "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
       "value": 32,
@@ -8002,6 +8018,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "SQLite 收尾时终态投影索引允许保留的日志大小。"
+    },
+    {
+      "name": "_RECOVERY_FULL_AUDIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "目录即使静置也必须重新开始完整发现的最长间隔。"
     },
     {
       "name": "MAX_PUSH_BYTES",
@@ -16402,6 +16426,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。"
+    },
+    {
+      "name": "_EMPTY_DEADLINE_RETRY_CAP_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "未领取工作就耗尽时限时最多等四个普通节拍，避免将暂不可证的空页延后到完整空载上限。"
     },
     {
       "name": "_GATEWAY_VIEW_MARKS_MAX_COUNT",

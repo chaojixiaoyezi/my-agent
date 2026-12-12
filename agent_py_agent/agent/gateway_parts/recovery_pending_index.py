@@ -50,6 +50,8 @@ _WAL_PROJECTION_SUFFIXES = (
     ("channel-delivery", "ingress", "index.sqlite3"),
 )
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
+# 目录即使静置也必须重新开始完整发现的最长间隔。
+_RECOVERY_FULL_AUDIT_SECONDS = 3600
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
 _CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[[], None], ...]] = {}
 _CHANGE_WAKERS_LOCK = threading.Lock()
@@ -557,6 +559,8 @@ class RecoveryPendingIndex:
         self.root = Path(root)
         self.blocking, self.deadline = blocking, deadline
         self.path = self.root / "projection_state" / _RECOVERY_INDEX_FILENAME
+        # 本实例的刷新是否推进了目录发现游标（含走完一轮）；限时车道据此区分真进展与仅超时的空拍。
+        self.discovery_advanced = False
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -682,13 +686,19 @@ class RecoveryPendingIndex:
                           f"WHERE kind=? AND request_id IN ({slots})", (kind, *keys))
         return {key: (version, pending, stamp) for key, version, pending, stamp in rows}
 
-    def _read_refresh_snapshot(self, kind: str):
+    def _read_refresh_snapshot(self, kind: str, *, idle_directory: Path | None = None):
         """优先走只读连接读取刷新游标与待审计页，缺库或待迁移时再回退单次写连接。"""
         progress_key = f"progress_{kind}"
 
         def read_from(db):
             database_identity = _regular_identity(self.path)
             position = self._refresh_position(db, kind)
+            if idle_directory is not None:
+                count = self._idle_count(db, kind, idle_directory, position, database_identity)
+                if count is not None and db.execute(
+                    "SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,),
+                ).fetchone() is None:
+                    return count
             sequence = self._get(db, "sequence", "0")
             progress = self._get(db, progress_key, "0")
             after = _get_inproc_audit_cursor(self.path, database_identity, kind, position[0])
@@ -733,7 +743,11 @@ class RecoveryPendingIndex:
             raise ValueError("invalid recovery projection kind")
         directory = Path(directory)
         with segment_stage("refresh_snapshot"):
-            database_identity, position, sequence, progress, after, rows = self._read_refresh_snapshot(kind)
+            snapshot = self._read_refresh_snapshot(kind)
+        return self._refresh_from_snapshot(kind, directory, snapshot, force=force)
+
+    def _refresh_from_snapshot(self, kind, directory, snapshot, *, force):
+        database_identity, position, sequence, progress, after, rows = snapshot
         check_io_deadline(self.deadline)
         snapshot_sequence, snapshot_progress = sequence, progress
         db_after, previous_identity, db_cookie, directory_stamp, db_pass_stamp, scan_after = position
@@ -839,6 +853,7 @@ class RecoveryPendingIndex:
                 _set_inproc_scan_cursor(
                     self.path, database_identity, kind, directory_identity, next_cookie, pass_stamp, db_marker,
                 )
+                self.discovery_advanced = True
             _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
             return tuple(audited)
 
@@ -885,9 +900,10 @@ class RecoveryPendingIndex:
                 self._set(db, f"cookie_{kind}", "" if complete else next_cookie)
                 if complete:
                     self._set(db, f"directory_{kind}", pass_stamp)
-                    self._set(db, f"scan_after_{kind}", time.time() + 3600)
+                    self._set(db, f"scan_after_{kind}", time.time() + _RECOVERY_FULL_AUDIT_SECONDS)
         if scan:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
+            self.discovery_advanced = self.discovery_advanced or new_row_safe
         _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
         if invalid:
             _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
@@ -896,16 +912,55 @@ class RecoveryPendingIndex:
     # LLM: 候选只取pending部分索引并按持久调用方位置轮转；坏行或不断插入的新前缀不能重置旧积压。
     # 函数用途: 取得至多128个待核键及其确切版本。
     def page(self, kind: str, *, after: str = "", limit: int = 128) -> tuple[tuple[str, int], ...]:
-        count = max(0, min(128, int(limit)))
         with self._read_connection() as db:
-            rows = db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
-                              "AND request_id>? ORDER BY request_id LIMIT ?", (kind, after, count)).fetchall()
-            if len(rows) < count and after:
-                check_io_deadline(self.deadline)
-                rows += db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
-                                   "AND request_id<=? ORDER BY request_id LIMIT ?",
-                                   (kind, after, count-len(rows))).fetchall()
-            return tuple((projection_key(key), version) for key, version in rows)
+            return self._page(db, kind, after, limit)
+
+    def _page(self, db, kind, after, limit):
+        count = max(0, min(128, int(limit)))
+        rows = db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
+                          "AND request_id>? ORDER BY request_id LIMIT ?", (kind, after, count)).fetchall()
+        if len(rows) < count and after:
+            check_io_deadline(self.deadline)
+            rows += db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
+                               "AND request_id<=? ORDER BY request_id LIMIT ?",
+                               (kind, after, count-len(rows))).fetchall()
+        return tuple((projection_key(key), version) for key, version in rows)
+
+    def maintenance_page(self, kind: str, directory: Path, *, after: str, limit: int,
+                         audit_due: bool = False) -> tuple[tuple[tuple[str, int], ...], int | None]:
+        """同一快照领取已登记页。仅完整静置的空页附带隔离计数，写者仍走原登记和确认。"""
+        if kind not in {"terminal", "receipt"} or limit <= 0:
+            raise ValueError("invalid recovery maintenance page")
+        # 回执先发现再领取，非空时沿用同一次快照推进发现；终态先领取，不能让慢审计饿死已登记页。
+        if kind == "receipt":
+            with segment_stage("refresh_snapshot"):
+                snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
+            if isinstance(snapshot, int):
+                return (), snapshot
+            self._refresh_from_snapshot(kind, directory, snapshot, force=False)
+            return self.page(kind, after=after, limit=limit), None
+        with self._read_connection() as db:
+            page = self._page(db, kind, after, limit)
+            if page or audit_due or not projection_uses_wal(db):
+                return page, None
+            return (), self._idle_count(db, kind, directory, self._refresh_position(db, kind),
+                                        _regular_identity(self.path))
+
+    def _idle_count(self, db, kind, directory, position, database_identity) -> int | None:
+        _, identity, cookie, stamp, _, scan_after = position
+        if cookie or not 0 < float(scan_after or 0) - time.time() <= _RECOVERY_FULL_AUDIT_SECONDS:
+            return None
+        if _has_active_inproc_scan_cursor(self.path, database_identity, kind, position[1:]):
+            return None
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return None
+        current = f"{info.st_dev}:{info.st_ino}"
+        if (not stat.S_ISDIR(info.st_mode) or identity != current
+                or stamp != f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}"):
+            return None
+        return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
     # LLM: 调用方在canonical原锁内已复核当前权威；只确认领取版本，不能清掉tick期间更晚的写前登记。
     # 函数用途: CAS确认单条恢复投影，保留并发提交的新责任。
@@ -976,6 +1031,12 @@ class RecoveryPendingIndex:
             raise ValueError("invalid recovery projection kind")
         with self._read_connection() as db:
             return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
+
+    # 函数用途: 只读取指定键的当前版本与待核态，供停放到期按键复核；索引里已没有的键不返回。
+    def versions(self, kind: str, keys) -> tuple[tuple[str, int, int], ...]:
+        with self._read_connection() as db:
+            rows = self._page_entries(db, kind, tuple(keys))
+        return tuple((key, version, pending) for key, (version, pending, _stamp) in rows.items())
 
     def terminal_work_state(self) -> tuple[bool, int]:
         """同一只读快照分别读可运行投影及隔离数量。"""

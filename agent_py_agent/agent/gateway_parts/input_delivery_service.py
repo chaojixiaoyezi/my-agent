@@ -84,6 +84,8 @@ _RECEIPT_DIR_CACHE_LOCK = threading.Lock()
 # 输入回执目录扫描缓存的最大目录数量。
 _RECEIPT_DIR_CACHE_MAX_COUNT = 32
 _receipt_page_versions: ContextVar[tuple[str, tuple[tuple[str, int], ...]] | None] = ContextVar("receipt_page_versions", default=None)
+_receipt_idle_count: ContextVar[int | None] = ContextVar("receipt_idle_count", default=None)
+_receipt_discovery_advanced: ContextVar[bool] = ContextVar("receipt_discovery_advanced", default=False)
 _receipt_consumer_ack: ContextVar[bool] = ContextVar("receipt_consumer_ack", default=False)
 _periodic_reconcile_busy_skip: ContextVar[bool] = ContextVar("periodic_reconcile_busy_skip", default=False)
 _RECEIPT_DIR_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], tuple[str, ...], tuple[Path, ...]]] = OrderedDict()
@@ -1236,12 +1238,18 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
     if time_expired():
         summary["yielded"] = True
         return summary
+    idle_token = _receipt_idle_count.set(None)
+    advanced_token = _receipt_discovery_advanced.set(False)
     token = _receipt_consumer_ack.set(True)
     try:
         # S1-6（V2-W11）：单进程主路径分阶段计时（candidates/settle/ack/quarantine/cursor），只在段守卫的收集作用域内
         #   生效，慢段日志据此带出 stages=；不改对账语义、返回摘要与异常。
         with segment_stage("candidates"):
             page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
+            idle_count = _receipt_idle_count.get()
+            if not page and idle_count is not None:
+                summary.update(quarantined=idle_count, receipt_domain_settled=True)
+                return summary
     except BlockingIOError:
         if time_expired():
             summary["yielded"] = True
@@ -1257,6 +1265,10 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
         return summary
     finally:
         _receipt_consumer_ack.reset(token)
+        _receipt_idle_count.reset(idle_token)
+        if _receipt_discovery_advanced.get():
+            summary["discovery_advanced"] = True
+        _receipt_discovery_advanced.reset(advanced_token)
     if not page and time_expired():
         summary["yielded"] = True
         return summary
@@ -2297,8 +2309,15 @@ def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int =
     trustworthy = stamp is not None
     index = RecoveryPendingIndex(directory.parent, blocking=not _receipt_consumer_ack.get(),
                                  deadline=gateway_cleanup_deadline())
-    index.refresh("receipt", directory)
-    page = index.page("receipt", after=after, limit=limit)
+    if index.deadline is not None and _receipt_consumer_ack.get() and limit > 0:
+        try:
+            page, idle_count = index.maintenance_page("receipt", directory, after=after, limit=limit)
+        finally:
+            _receipt_discovery_advanced.set(index.discovery_advanced)
+        _receipt_idle_count.set(idle_count)
+    else:
+        index.refresh("receipt", directory)
+        page = index.page("receipt", after=after, limit=limit)
     _receipt_page_versions.set((str(directory.parent), page))
     candidates = tuple(directory / f"{request_id}.json" for request_id, _version in page)
     names = tuple(path.name for path in candidates)

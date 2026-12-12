@@ -466,6 +466,8 @@ _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_ret
 _NETNS_CLEANUP_SITE = _LoopSite("dispatcher", "gateway_netns_cleanup.iteration", "netns-cleanup")
 # T4-16：本进程有停放连接时控制回执退役车道空载等待的上限秒数；外部恢复要等该车道扫到才关停放连接（SH 挡着 EX）。
 GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS = 2.0
+# 未领取工作就耗尽时限时最多等四个普通节拍，避免将暂不可证的空页延后到完整空载上限。
+_EMPTY_DEADLINE_RETRY_CAP_SECONDS = 3.0
 # 派发循环停止后等待维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
 _MAINTENANCE_LANE_JOIN_SECONDS = 2.0
 # 未到宽限的孤儿锁候选到龄时提前开下一轮清扫，但两轮之间至少隔这么多秒，避免候选接连到龄时整目录反复重扫。
@@ -1752,13 +1754,18 @@ class _RequestDispatcher:
         delay, summary = self._run_lane_segment_result(
             _RECONCILE_SITE, self._reconcile_backoff, lambda: self._reconcile_inputs_once(yield_to_dispatch=False),
         )
-        if (not delay and isinstance(summary, dict) and not summary.get("yielded")
+        if (not delay and isinstance(summary, dict)
                 and not any(summary.get(key) for key in ("checked", "errors", "terminal_unknown_errors",
-                                                         "deferred_busy"))
-                and self._receipt_domain_settled()):
+                                                         "deferred_busy"))):
             wait = self.__dict__.get("_inbox_recheck_wait")
             if wait is None or wait > 0:
-                return LaneIdle(0.75, wait)
+                if summary.get("yielded"):
+                    # 只对空拍耗尽时限短退避，不能把让路、忙锁或已领取的工作当作空载证明。
+                    if summary.get("deadline_yield"):
+                        cap = _EMPTY_DEADLINE_RETRY_CAP_SECONDS
+                        return LaneIdle(0.75, min(cap, wait) if wait is not None else cap)
+                elif summary.get("receipt_domain_settled") or self._receipt_domain_settled():
+                    return LaneIdle(0.75, wait)
         return max(0.75, delay)
 
     # LLM: 只读证明，失败（含投影忙、库缺失）一律按未追平处理；回执目录不存在时域为空。
@@ -2003,6 +2010,7 @@ class _RequestDispatcher:
         startup, self._terminal_projection_startup = self._terminal_projection_startup, False
         limit, self._projection_page_full = 16, True
         self._projection_page_deferred = True
+        self._projection_deadline_yield = False
         page: dict = {}
         try:
             projected, errors = repair_gateway_terminal_projections(
@@ -2038,9 +2046,12 @@ class _RequestDispatcher:
         # 本拍未满一页：现存待结算条目已全部看过一遍；只有积压追平中才会满页。S5-1c：满页按本拍领取的待核页条数算（含只需确认
         #   的行），积压只剩“确认即可”的行时也保持平常节拍；替身没回报页条数时沿用处理数。
         self._projection_page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
-        self._projection_page_deferred = bool(
-            page.get("budget_exhausted") or page.get("scan_pending") or time.monotonic() >= deadline
-        )
+        expired = page.get("budget_exhausted") or time.monotonic() >= deadline
+        self._projection_page_deferred = bool(expired or page.get("scan_pending"))
+        # 推进了发现游标（真进展）或游标锁忙（争用）都不按“仅超时”退避，沿 0.75 秒节拍续跑。
+        self._projection_deadline_yield = bool(expired and not (
+            page.get("selected") or projected or errors or page.get("discovery_advanced")
+            or page.get("cursor_contended")))
 
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
     #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
@@ -2054,12 +2065,15 @@ class _RequestDispatcher:
         from ..agent.gateway_parts.recovery import _terminal_directory_stamp
 
         idle = self.__dict__.setdefault("_projection_idle_backoff", IdleBackoff())
-        if self.__dict__.get("_projection_page_deferred", False):
-            self._projection_progress = None
-            idle.reset()
-            return 0.0
         stamp = _terminal_directory_stamp(self.paths.terminal)
         same_directory = stamp is not None and stamp == self.__dict__.get("_projection_stamp")
+        if self.__dict__.get("_projection_page_deferred", False):
+            self._projection_progress = None
+            self._projection_stamp = stamp
+            if same_directory and self.__dict__.get("_projection_deadline_yield"):
+                return idle.next_wait(LaneIdle(0.75, _EMPTY_DEADLINE_RETRY_CAP_SECONDS))
+            idle.reset()
+            return 0.0
         page_full = self.__dict__.get("_projection_page_full", True)
         progress = self._projection_progress_signature() if same_directory and page_full else None
         stalled = progress is not None and progress == self.__dict__.get("_projection_progress")
@@ -2105,6 +2119,10 @@ class _RequestDispatcher:
             should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
         )
         raise_if_input_reconcile_unsettled(summary)
+        # 本片推进了回执发现游标是真进展，不算仅超时的空拍。
+        if (not yield_to_dispatch and summary and summary.get("yielded") and not summary.get("discovery_advanced")
+                and time.monotonic() >= deadline):
+            summary["deadline_yield"] = True
         return summary
 
     # LLM: 控制操作回执退役段：每个维护轮跑一片 prune（天数、条数、毫秒预算都取自已加载配置），并回收一次空闲 SQLite 连接。
