@@ -162,6 +162,7 @@ class SemanticSummaryRequest:
     agent: Any = None
     request_id: str = ""
     run_id: str = ""
+    attempt_id: str = field(default="", kw_only=True)
     task_id: str = ""
     thread_id: str = ""
 
@@ -177,6 +178,7 @@ class LiveToolHistorySummaryRequest:
     agent: Any = None
     request_id: str = ""
     run_id: str = ""
+    attempt_id: str = field(default="", kw_only=True)
     task_id: str = ""
     thread_id: str = ""
     task_prompt: str = ""
@@ -461,6 +463,7 @@ def _remote_live_compaction(request: LiveToolHistorySummaryRequest, messages: li
         agent=request.agent, prompt=_compact_cache_safe_prompt(request.provider_prompt, ""), messages=messages,
         tools=list(request.tools) or None, system_instruction=request.system_instruction,
         request_id=request.request_id, run_id=request.run_id, task_id=request.task_id, thread_id=request.thread_id,
+        attempt_id=request.attempt_id,
         calibration=request.calibration,
     ))
 
@@ -969,6 +972,7 @@ def _resolve_generate(request: SemanticSummaryRequest) -> Callable[[str], str] |
                     prompt=prompt,
                     request_id=request.request_id,
                     run_id=request.run_id,
+                    attempt_id=request.attempt_id,
                     task_id=request.task_id,
                     thread_id=request.thread_id,
                     purpose="compact_carried_summary",
@@ -1040,6 +1044,7 @@ def _resolve_generate_with_messages(
                     system_instruction=request.system_instruction,
                     request_id=request.request_id,
                     run_id=request.run_id,
+                    attempt_id=request.attempt_id,
                     task_id=request.task_id,
                     thread_id=request.thread_id,
                     purpose="compact_live_tool_summary",

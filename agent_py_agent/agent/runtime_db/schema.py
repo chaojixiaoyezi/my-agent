@@ -27,7 +27,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from types import EllipsisType
@@ -42,9 +42,11 @@ from ..io.sqlite_scope import (
     shareable_open_requested,
     sqlite_connection_factory,
     sqlite_connection_reuse,
+    sqlite_connection_scope,
 )
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
+from .identity import runtime_db_identity
 from .maintenance import execute_runtime_statement
 from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
@@ -54,24 +56,18 @@ from .recovery_guard import (
     close_runtime_connection,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
+    model_read_timeout_ms,
     parked_runtime_facts,
     runtime_db_exclusive_owned,
     runtime_db_recovery_error,
     runtime_db_recovery_pending,
+    sqlite_attempt_busy_timeout,
 )
 
 logger = logging.getLogger(__name__)
 
 SALVAGE_REQUEST_SUFFIX = ".salvage-request"
 CORRUPTION_RESULT_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
-
-
-def runtime_db_identity(path: Path) -> tuple[int, int] | None:
-    try:
-        info = os.lstat(path)
-        return info.st_dev, info.st_ino
-    except FileNotFoundError:
-        return None
 
 
 def runtime_db_corruption_details(error: BaseException) -> dict[str, object]:
@@ -1138,12 +1134,16 @@ class RuntimeSchemaMixin:
 
         # 函数用途: 在代次门内原生打开运行库；可停放打开时先记下打开前的库与代次锁身份。
         def open_native():
+            remaining = model_read_timeout_ms()
+            initial_ms = busy_timeout_ms if remaining is None else min(busy_timeout_ms, remaining)
             if shareable:
                 birth.append(parked_runtime_facts(self.db_path))
-            return sqlite3.connect(address, timeout=busy_timeout_ms / 1000, uri=read_only or existing_only, factory=factory, **options)
+            return sqlite3.connect(address, timeout=initial_ms / 1000, uri=read_only or existing_only, factory=factory, **options)
 
+        remaining = model_read_timeout_ms()
+        wait = None if remaining is None else remaining / 1000
         conn = guarded_runtime_connect(
-            self.db_path, open_native, admission_wait_seconds=0.0 if existing_only else None,
+            self.db_path, open_native, admission_wait_seconds=0.0 if existing_only else wait,
         )
         conn.row_factory = sqlite3.Row
         try:
@@ -1156,7 +1156,6 @@ class RuntimeSchemaMixin:
                         logger.warning("SQLITE_SCHEMA_REINSTALLED store=runtime_db path=%s", self.db_path)
                     identity = runtime_db_identity(self.db_path) if isinstance(conn, TrackedSQLiteConnection) else None
                     _verify_runtime_borrow(conn, identity, metadata_present=True)
-            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
             if not read_only and not existing_only:
                 try:
                     conn.execute("PRAGMA journal_mode=WAL")
@@ -1167,6 +1166,7 @@ class RuntimeSchemaMixin:
                 #   existing_only 的维护连接（runtime_history 通道的批量删除与检查点）同样要设；它只改句柄字段、不取锁。
                 conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         except BaseException as error:
             _close_runtime_after_error(conn, error)
             raise
@@ -1191,6 +1191,13 @@ class RuntimeSchemaMixin:
             finally:
                 native.rollback()
 
+    @contextmanager
+    def _short_parked_runtime_connection(self, opener: str) -> Iterator[sqlite3.Connection]:
+        """独立短租，退出即归还停放栈；不能并入调用者可能跨网络等待的连接缓存。"""
+        with (sqlite_connection_scope(enabled=False), parked_runtime_connection_reuse(opener),
+              self._runtime_connection() as conn):
+            yield conn
+
     # LLM: 原F1只按path/read_only缓存；新增C existing_only须独立短连接，不能继承或污染原30秒rw预算。
     #   Count0/read_only及transaction原生命周期保持，不flush旧缓存，不自动提交。
     # 函数用途: 借用原库连接，C现存库写入结束即关闭，正常请求仍用原F1作用域。
@@ -1207,6 +1214,11 @@ class RuntimeSchemaMixin:
                 if runtime_db_recovery_pending(self.db_path):
                     raise RuntimeDatabaseDeferred('recovery_intent')
                 timeout = 0.0 if self.existing_only else 30.0
+                remaining = model_read_timeout_ms()
+                if remaining is not None and not self.existing_only:
+                    timeout = min(timeout, remaining / 1000)
+                    cutoff = time.monotonic() + timeout
+                    deadline = min(cutoff, deadline) if deadline is not None else cutoff
                 with readonly_sqlite_connection(
                     self.db_path, blocking=not self.existing_only, deadline=deadline,
                     timeout=timeout, require_private_directory=False,
@@ -1236,7 +1248,9 @@ class RuntimeSchemaMixin:
             conn = self._runtime_connect()
             original = None
             try:
-                yield RuntimeWriteFence(conn, self.db_path)
+                remaining = model_read_timeout_ms()
+                with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
+                    yield RuntimeWriteFence(conn, self.db_path)
             except BaseException as error:
                 original = error
                 raise
@@ -1253,6 +1267,8 @@ class RuntimeSchemaMixin:
 
         # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
         with scoped_guarded_connection(self.db_path, False, connect, shared=_RUNTIME_PARKING_OPENER.get()) as conn:
-            if not fresh:
-                _verify_runtime_borrow(conn, identity)
-            yield RuntimeWriteFence(conn, self.db_path)
+            remaining = model_read_timeout_ms()
+            with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
+                if not fresh:
+                    _verify_runtime_borrow(conn, identity)
+                yield RuntimeWriteFence(conn, self.db_path)

@@ -334,6 +334,8 @@ def gateway_client_error_message(error_code: object) -> str:
             "请核对运行诊断；确认旧执行已经停止后，可用 /goal resume 显式恢复目标。"
         ),
         "MODEL_PROFILE_UNAVAILABLE": "当前会话绑定的模型档案不可用或已被移除，请使用 /model 切换可用模型后重试。",
+        "LOCAL_MODEL_STORE_BUSY": "本地存储持续繁忙，重试后仍无法确认执行状态，本次模型请求未发送。请稍后发送“继续”。",
+        "MODEL_PREFLIGHT_TIMEOUT": "确认执行状态前等待时间已用完，本次模型请求未发送。请稍后发送“继续”。",
         "RUNTIME_DB_RECOVERY_DEFERRED": "运行时数据库正在执行短暂恢复维护，本轮尚未开始执行；请稍后重试。",
         "AGENTS_WRITE_USER_ONLY": (
             "AGENTS规则修改须由用户通过 /agents 显式预览确认；"

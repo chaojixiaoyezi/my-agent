@@ -454,7 +454,7 @@ def _ensure_control_operation_reconciler(
             agent=params.agent,
             use_gateway=True,
             tui_streaming=True,
-            stop_expires_at=entry.stop_expires_at,
+            stop_expires_at=entry.stop_expires_at, setting_expires_at=entry.setting_expires_at,
             on_status_sync=publish_status_sync if command.kind == "status" else None,
             state=ChatControlState(
                 running=bool(entry.expected_turn_id),

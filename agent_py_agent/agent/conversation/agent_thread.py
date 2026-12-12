@@ -211,7 +211,7 @@ def prepare_subagent_thread_turn(
         thread,
         options=ConversationCompactOptions(
             current_prompt=str(prompt or ""),
-            exclude_request_id=selected_attempt,
+            exclude_request_id=selected_attempt, attempt_id=attempt_id,
             source=source,
             force=bool(force),
             progress_callback=progress_callback,

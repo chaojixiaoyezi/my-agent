@@ -227,6 +227,7 @@ class ConversationContextUsage:
 # 类用途: 统一压缩输入、停止检查与缓存面；闲置输入同时固定活动代及规范消息指纹。
 @dataclass(frozen=True)
 class ConversationCompactOptions:
+    attempt_id: str = field(default="", kw_only=True)
     current_prompt: str = ""
     exclude_request_id: str = ""
     force: bool = False
@@ -272,6 +273,7 @@ class _CompactRunRequest:
     standalone_usage: bool = False
     request_id: str = ""
     run_id: str = ""
+    attempt_id: str = field(default="", kw_only=True)
     task_id: str = ""
     custom_instructions: str = ""
     progress_callback: Callable[[dict[str, object]], object] | None = None
@@ -329,6 +331,7 @@ class _CompactSummaryCall:
     custom_instructions: str = ""
     request_id: str = ""
     run_id: str = ""
+    attempt_id: str = field(default="", kw_only=True)
     task_id: str = ""
     thread_id: str = ""
     compact_generation: int = 0
@@ -702,6 +705,8 @@ def _prepare_compact_request(
             code="COMPACT_CIRCUIT_OPEN",
         )
 
+    from ..runtime_context import compact_attempt_id
+
     operation_id = f"transcript:{uuid.uuid4().hex}"
     request = _CompactRunRequest(
         agent=agent,
@@ -716,6 +721,7 @@ def _prepare_compact_request(
         attempted_at=attempted_at,
         operation_id=operation_id,
         standalone_usage=not str(options.exclude_request_id or "").strip(),
+        attempt_id=compact_attempt_id(agent, options.attempt_id),
         request_id=(
             str(options.exclude_request_id or "").strip()
             or f"conversation-compact:{operation_id}"
@@ -1642,6 +1648,7 @@ def _prepare_compact_candidate_summary(
                 custom_instructions=request.custom_instructions,
                 request_id=request.request_id,
                 run_id=request.run_id,
+                attempt_id=request.attempt_id,
                 task_id=request.task_id,
                 compact_generation=request.thread.compact_generation,
                 provider_surface=(replace(provider_surface, transcript_prefix=None)
@@ -2340,7 +2347,11 @@ def _summarize_once(
     *,
     call: _CompactSummaryCall | None = None,
 ) -> str:
+    from ..runtime_context import compact_attempt_id
+
     selected_call = _prefix_media_summary_call(agent, call or _CompactSummaryCall(), rows)
+    if not selected_call.attempt_id:
+        selected_call = replace(selected_call, attempt_id=compact_attempt_id(agent))
     from ..backends.message_adapter import AnthropicMessageAdapter
     from .compact_tool_summary import compact_tool_summary_history, compact_tool_summary_text
 
@@ -2409,6 +2420,7 @@ def _summarize_once(
         system_instruction=system_instruction,
         request_id=selected_call.request_id,
         run_id=selected_call.run_id,
+        attempt_id=selected_call.attempt_id,
         task_id=selected_call.task_id,
         purpose="conversation_compact_summary",
         thread_id=selected_call.thread_id,
@@ -2488,7 +2500,7 @@ def _remote_transcript_summary(agent, selected_call, message_source) -> str:
         agent=agent, prompt=conversation_compact_provider_prompt(surface, ""), messages=message_source,
         tools=list(surface.tools) if surface.tools is not None else None, system_instruction=surface.system_instruction,
         request_id=selected_call.request_id, run_id=selected_call.run_id, task_id=selected_call.task_id,
-        thread_id=selected_call.thread_id, calibration=selected_call.calibration,
+        thread_id=selected_call.thread_id, calibration=selected_call.calibration, attempt_id=selected_call.attempt_id,
     ))
     if record is None:
         return ""
@@ -2597,6 +2609,7 @@ def _media_digest_context(call: _CompactSummaryCall) -> MediaDigestContext:
     return MediaDigestContext(
         surface=call.provider_surface, compact_generation=call.compact_generation, request_id=call.request_id,
         run_id=call.run_id, task_id=call.task_id, thread_id=call.thread_id, interrupt_check=call.interrupt_check,
+        attempt_id=call.attempt_id,
     )
 
 

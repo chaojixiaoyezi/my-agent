@@ -1874,9 +1874,13 @@ class ChannelManager:
     ) -> GatewayAskSubmission:
         import urllib.request
 
-        # 渠道身份保持不变；迁移期虽仍信任回环，客户端已经按后续强制合同带宿主凭据。
+        from .ingress_index import ingress_stop_control
+
+        # 与入站优先级同一解析器；旧持久正文也按准备后实际提交的结构化控制选择车道。
+        stop = ingress_stop_control(payload.get("prompt")) if msg.channel == "feishu" else None
+        route = "/client/turn-stop" if stop is not None else "/ask"
         req = urllib.request.Request(
-            f"http://127.0.0.1:{self.gateway_port}/ask",
+            f"http://127.0.0.1:{self.gateway_port}{route}",
             data=json.dumps(payload).encode("utf-8"),
             headers=_gateway_identity_headers(msg, self._reply_poll_client.credentials),
         )

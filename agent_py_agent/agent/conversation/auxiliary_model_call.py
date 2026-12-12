@@ -54,6 +54,7 @@ from ..contracts.model_call_ledger import (
 )
 from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..memory_archive import estimate_tokens
+from ..runtime_db.operations import model_transport_scope
 from ..tooling.runtime_contracts import ToolChoice
 from .compact_calibration import CompactRequestCalibration, calibrated_compact_request_tokens
 
@@ -121,6 +122,12 @@ class AuxiliaryModelCallRequest:
     on_observation: Callable[[AuxiliaryModelCallObservation], None] | None = field(default=None, repr=False, compare=False)
     token_budget: RequestTokenBudget | None = None
     input_calibration: CompactRequestCalibration | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        if _is_compact_purpose(self.purpose):
+            from ..runtime_context import compact_attempt_id
+
+            object.__setattr__(self, "attempt_id", compact_attempt_id(self.agent, self.attempt_id))
 
 
 # LLM: 只进行一次逻辑分派，后端仍拥有内部 schema/传输重试；不把一次分派宣称成一次 HTTP，旧 generate 不改。
@@ -410,7 +417,13 @@ def _invoke_auxiliary_generate(
     with provider_runtime_scope(request.agent, request), provider_transport_scope(transport_purpose), provider_attempt_observer(
         _observe_provider_attempt, cache_diagnostics=_is_compact_purpose(request.purpose),
     ):
-        with global_llm_admission_slot(), owner_model_activity_scope(request.agent):
+        with (sqlite_connection_scope(enabled=False),
+              model_transport_scope(request.agent, getattr(request, "attempt_id", ""),
+                                    remaining=call.timeouts.total_deadline_seconds) as verify,
+              global_llm_admission_slot(after_wait=verify or raise_if_cancelled),
+              owner_model_activity_scope(request.agent)):
+            if is_interrupted():
+                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
             from ..user_space.managed_owner_generation import require_managed_owner_generation
 
             # 准入槽等待之后、后端调用之前复核受管原代次。
@@ -421,9 +434,8 @@ def _invoke_auxiliary_generate(
             try:
                 if request.on_submitted is not None:
                     request.on_submitted(call_id)
-                with sqlite_connection_scope(enabled=False):
-                    return _call_backend(generate, request, on_chunk, timeouts=call.timeouts,
-                                         budget_state=call.token_budget_state)
+                return _call_backend(generate, request, on_chunk, timeouts=call.timeouts,
+                                     budget_state=call.token_budget_state)
             finally:
                 llm_inflight(-1)
 

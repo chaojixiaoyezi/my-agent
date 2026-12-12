@@ -16,11 +16,15 @@ INGRESS_PENDING_AUTH = "pending_auth"
 INGRESS_STOP_REPLY_PENDING = "stop_reply_pending"
 
 
-def ingress_lane(record) -> tuple[str, bool]:
+def ingress_stop_control(content):
     from ..conversation.control_commands import parse_conversation_control
 
-    command = parse_conversation_control(record.content, allow_scoped_stop=True) if record.kind == 'message' else None
-    urgent = (command is not None and command.kind == 'stop' and command.valid
+    command = parse_conversation_control(content, allow_scoped_stop=True)
+    return command if command is not None and command.kind == "stop" and command.valid else None
+
+
+def ingress_lane(record) -> tuple[str, bool]:
+    urgent = (record.kind == "message" and ingress_stop_control(record.content) is not None
               and record.state not in {INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"})
     scope = json.dumps((record.channel, record.conversation_id or record.user_id, urgent), separators=(',', ':'))
     return scope, urgent

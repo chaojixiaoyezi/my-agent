@@ -25,12 +25,15 @@ import os
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
 from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
+from ..concurrency.interrupt import is_interrupted, register_interruptible, remember_stopped_name
+from .identity import runtime_db_identity
 from .operation_index_contract import (
     TOOL_OPERATION_CREATED_INDEX,
     tool_operation_created_index_present,
@@ -219,6 +222,117 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
     return validate_opaque_id(opaque_id, kind=kind)
 
 
+def model_read_deadline(remaining=None):
+    from ..backends.provider_backoff import current_provider_circuit_deadline
+    from ..backends.request_scope import provider_request_deadline
+    from ..concurrency.retry import retry_remaining_seconds
+    from ..settings.runtime_guard_config import RuntimeGuardPolicy
+
+    now = time.monotonic()
+    # 供应商连续故障期只从真实失败开始；不能从健康请求创建时扣除重试预算。
+    deadlines = [current_provider_circuit_deadline(), provider_request_deadline()]
+    deadlines.extend(now + value for value in (remaining, retry_remaining_seconds()) if value is not None)
+    active = [value for value in deadlines if value is not None]
+    return min(active) if active else now + RuntimeGuardPolicy().provider_transient_auto_resume_total_budget_seconds
+
+
+def verify_model_read(operation, deadline):
+    """只重试尚未发出请求的准入读取。所有连接已归还后才退避，不重启原期限。"""
+    from ..common.cancellation import current_cancellation_token, raise_if_cancelled
+    from ..concurrency.interrupt import wait_interruptibly
+    from ..concurrency.retry import jittered_backoff
+    from .recovery_guard import (
+        RuntimeDatabaseDeferred,
+        is_transient_sqlite_busy_error,
+        model_read_budget,
+    )
+
+    def check_stop():
+        if is_interrupted():
+            raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+        raise_if_cancelled()
+
+    def check_budget():
+        if time.monotonic() >= deadline:
+            error = RuntimeDatabaseDeferred("model_preflight_deadline", effect_outcome="not_started", retryable=False)
+            error.error_code = "MODEL_PREFLIGHT_TIMEOUT"
+            raise error
+
+    attempt = 0
+    while True:
+        check_stop()
+        check_budget()
+        try:
+            with model_read_budget(deadline):
+                result = operation()
+        except sqlite3.OperationalError as exc:
+            check_stop()
+            if not is_transient_sqlite_busy_error(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                attempt = min(10, attempt + 1)
+                delay = jittered_backoff(attempt, base_delay=0.025, max_delay=1.0)
+                delay = min(remaining, delay, 1.0)
+                if current_cancellation_token() is None:
+                    wait_interruptibly(delay)
+                else:
+                    wait_interruptibly(delay, wake_on_cancel=True)
+                check_stop()
+                if time.monotonic() < deadline:
+                    continue
+            exc._busy_retry_exhausted = True
+            exc.error_code = "LOCAL_MODEL_STORE_BUSY"
+            raise
+        check_stop()
+        check_budget()
+        return result
+
+
+def _model_attempt_name(repo, attempt_id):
+    # attempt_id 是本库主键，不是全局身份；不同 owner 即使碰巧同号，也不共享中断名。
+    identity = runtime_db_identity(repo.db_path)
+    if identity is None:
+        raise FileNotFoundError("执行数据库不存在，无法绑定模型请求的停止身份。")
+    return f"model-transport:{identity}\0{attempt_id}"
+
+
+@contextmanager
+def model_transport_scope(agent, attempt_id, *, runner_admission=None, remaining=None):
+    """物理调用先登记、后查围栏，直至最后一次传输/退避结束。无执行轮的独立调用保持原中断链。"""
+    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None) if attempt_id else None
+    name = _model_attempt_name(repo, attempt_id) if isinstance(repo, RuntimeOperationsMixin) else None
+    if name is None and runner_admission is None:
+        yield
+        return
+    with register_interruptible(name) if name is not None else nullcontext():
+        from .recovery_guard import RuntimeDatabaseDeferred
+
+        deadline = model_read_deadline(remaining)
+
+        def read_stop():
+            # 与上层请求缓存隔离；短租、超时复原和归还都在排队/发送之前完成。
+            with repo._short_parked_runtime_connection("runtime_db.stop_fence_probe") as conn:
+                if _model_attempt_name(repo, attempt_id) != name:
+                    raise RuntimeDatabaseDeferred("connection_generation_conflict")
+                return conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone()
+
+        def verify():
+            if runner_admission is not None:
+                # runner 原有的同快照查询已含停止围栏；注册后和排队后均查原执行权及任务记录。
+                runner_admission(deadline)
+                if name is not None and _model_attempt_name(repo, attempt_id) != name:
+                    raise RuntimeDatabaseDeferred("connection_generation_conflict")
+                return
+            if verify_model_read(read_stop, deadline):
+                remember_stopped_name(name)
+                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+
+        verify()
+        # 只有实际排队才需在无槽状态重读，不能拿排队前的旧结果判断异进程停止。
+        yield verify
+
+
 class RuntimeOperationsMixin:
     # ------------------------------------------------------------- 三层 fence
     def publish_thread_stop(self, roots: list, stop_id: str, *, deadline: float | None = None) -> bool:
@@ -238,6 +352,7 @@ class RuntimeOperationsMixin:
                 finally:
                     conn.execute(f"PRAGMA busy_timeout={timeout}")
             complete = True
+            fenced = set()
             for thread_id, run_id, attempt_id in roots:
                 root = conn.execute(
                     "SELECT r.task_run_id,t.thread_id FROM agent_runs r JOIN task_runs tr ON tr.task_run_id=r.task_run_id "
@@ -253,14 +368,19 @@ class RuntimeOperationsMixin:
                 thread_id = root["thread_id"]
                 conn.execute("INSERT OR IGNORE INTO thread_stop_fences VALUES (?, ?, ?)",
                              (attempt_id, thread_id, stop_id))
-                conn.execute(
+                fenced.add(attempt_id)
+                inserted = conn.execute(
                     "INSERT OR IGNORE INTO thread_stop_fences(attempt_id,thread_id,stop_id) "
                     "SELECT a.attempt_id, ?, ? FROM agent_runs r JOIN agent_attempts a "
                     "ON a.attempt_id=r.current_attempt_id WHERE r.task_run_id=? "
-                    "AND r.status IN ('', 'created') AND a.status IN ('pending', 'running')",
+                    "AND r.status IN ('', 'created') AND a.status IN ('pending', 'running') RETURNING attempt_id",
                     (thread_id, stop_id, root["task_run_id"]),
                 )
+                fenced.update(row[0] for row in inserted.fetchall())
             conn.commit()
+        # 先提交再通知原代的物理 worker，既不持有写事务，也无需等 runner 盘点、退出证明或下一块数据。
+        for attempt in fenced:
+            remember_stopped_name(_model_attempt_name(self, attempt), notify=True)
         return complete
 
     def register_id_path(self, opaque_id: str, *, kind: str) -> str:

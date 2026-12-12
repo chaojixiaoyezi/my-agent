@@ -154,6 +154,13 @@ def gateway_durability_write_scope(path: Path, phase: str):
         _GATEWAY_DURABILITY_WRITE.reset(token)
 
 
+class GatewayInitialWriteConflict(FileExistsError):
+    """另一提交者已经发表了首次回执。"""
+
+
+gateway_initial_write_path: ContextVar[Path | None] = ContextVar("gateway_initial_write_path", default=None)
+
+
 def write_json_file(path: Path, payload: dict) -> None:
     write_json_file_atomic(path, payload)
 
@@ -220,6 +227,8 @@ def write_json_file_atomic(
     with _private_json_lock(path, blocking=blocking):
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
+        if gateway_initial_write_path.get() == path and (_version is not None or os.path.lexists(path)):
+            raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
         from .recovery_pending_index import record_canonical_change
 
@@ -635,6 +644,21 @@ def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueu
             yield record
     finally:
         _REQUEST_DEADLINE.reset(token)
+
+
+@contextmanager
+def gateway_stop_lock_scope(deadline: float):
+    """停止共享单个单调截止点；原 HTTP 操作身份、后台清理期限不变。"""
+    record = _gateway_request_deadline()
+    if record is None or not record.http or record.cleanup:
+        yield
+        return
+    previous = record.deadline, record.post_action_commit_deadline
+    record.deadline = record.post_action_commit_deadline = deadline
+    try:
+        yield
+    finally:
+        record.deadline, record.post_action_commit_deadline = previous
 
 
 def gateway_request_remaining_seconds() -> float | None:

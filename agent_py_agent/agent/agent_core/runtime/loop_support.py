@@ -2110,6 +2110,7 @@ def _tool_context_with_optional_semantic_summary(
             agent=agent,
             request_id=str(getattr(request_context, "request_id", "") or ""),
             run_id=str(getattr(request_context, "run_id", "") or ""),
+            attempt_id=str(getattr(request_context, "attempt_id", "") or ""),
             task_id=str(getattr(request_context, "task_id", "") or ""),
             thread_id=run_thread_id(request_context),
         )

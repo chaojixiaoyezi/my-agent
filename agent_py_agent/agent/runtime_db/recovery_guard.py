@@ -103,6 +103,28 @@ SETTLE_BUSY_TIMEOUT_MS = 2500
 SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS = 1500
 
 
+# 模型准入单次 SQLite 读取等待上限，重试总时长另受本轮剩余预算限制。
+_MODEL_FENCE_BUSY_TIMEOUT_MS = 250
+# 只在模型准入短读期间限制新开连接和停放连接的等待，归还后恢复原预算。
+_MODEL_READ_DEADLINE = ContextVar("model_read_deadline", default=None)
+
+
+@contextmanager
+def model_read_budget(deadline: float):
+    token = _MODEL_READ_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _MODEL_READ_DEADLINE.reset(token)
+
+
+def model_read_timeout_ms() -> int | None:
+    deadline = _MODEL_READ_DEADLINE.get()
+    if deadline is None:
+        return None
+    return min(_MODEL_FENCE_BUSY_TIMEOUT_MS, max(0, int((deadline - time.monotonic()) * 1000)))
+
+
 # 函数用途: 在当前写尝试期间把连接的 busy_timeout 收窄到指定毫秒数，并在安全归还前恢复原值。
 @contextmanager
 def sqlite_attempt_busy_timeout(conn: Any, timeout_ms: int):

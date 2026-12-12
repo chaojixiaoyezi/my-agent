@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -48,7 +49,7 @@ from ..conversation.tool_discovery import (
     finish_compact_response,
     retire_compact_retry,
 )
-from ..io.sqlite_scope import release_idle_scope_connections
+from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..llm_scale import hot_path
 from ..model_guidance import provider_system_instruction
 from ..model_request_selection import _HOST as _MODEL_REQUEST_SELECTION_HOST
@@ -60,6 +61,7 @@ from ..runtime_context import (
     current_subagent_attempt_id,
     current_subagent_run_id,
 )
+from ..runtime_db.operations import model_read_deadline, model_transport_scope, verify_model_read
 from ..scheduler.effect_scope import SchedulerEffectRejected, scheduler_effect_scope
 from ..settings.defaults import config_value_or_default
 from ..settings.reasoning_effort import (
@@ -302,11 +304,11 @@ class _CallLiveness:
             waiter.close()
 
     # 复核 runner 持久资格；operation 只能发布内存状态。
-    def run_if_current(self, operation) -> bool:
-        # 原执行轮冻结在提交线程。排队取槽后读取持久事实，数据库等待不占本调用的取消锁。
+    def run_if_current(self, operation, *, deadline=None) -> bool:
+        # 读取原执行轮的持久事实时不占名额或取消锁；成功后才在锁内确认活性。
         if self._runner_admission is not None:
             try:
-                self._runner_admission()
+                _check_runner_model_admission(self._runner_admission, deadline=deadline)
             except Exception:
                 # 状态读取失败只证明本次未发送；把具体异常交还原调用方，不伪造停止。
                 self.runner_admission_failed = True
@@ -969,12 +971,17 @@ def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
     return require_current_attempt
 
 
-def _check_runner_model_admission(runner_admission: Callable[[], None] | None) -> None:
+def _check_runner_model_admission(runner_admission: Callable[[], None] | None, *, deadline=None) -> None:
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
     if runner_admission is not None:
-        runner_admission()
+        def read_runner():
+            # 不并入调用方长期作用域；runner_control 自有短租在退避或排队前归还。
+            with sqlite_connection_scope(enabled=False):
+                runner_admission()
+
+        verify_model_read(read_runner, model_read_deadline() if deadline is None else deadline)
 
 
 def _trace_model_start(request: ModelGenerateParams) -> None:
@@ -1959,6 +1966,37 @@ def _generate_backend_response(
         backend.request_timeout = original
 
 
+@contextmanager
+def _model_generation_admission(state, profile_wait):
+    """登记停止身份和复核原执行权在槽外；只有进入成功才交给实际调用记账。"""
+    admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
+    preflight_wait = profile_wait
+    fence = state.liveness._stop_fence
+    if fence is not None and fence[1] is not None:
+        wall_remaining = max(0.0, fence[1] - time.monotonic())
+        preflight_wait = min(wall_remaining, profile_wait) if profile_wait is not None else wall_remaining
+    runner = state.liveness._runner_admission is not None
+
+    def verify_runner(deadline):
+        if not state.liveness.run_if_current(lambda: None, deadline=deadline):
+            _raise_abandoned_before_send(state)
+
+    admitted = False
+    try:
+        with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
+                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait) as verify,
+              hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
+              owner_model_activity_scope(state.agent)):
+            admitted = True
+            yield runner
+    except InterruptedError:
+        # 注册本身或等槽期间就可能收到停止；进入之后仍由原发送边界处理。
+        if runner and not admitted:
+            state.liveness.runner_admission_failed = True
+            state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
+        raise
+
+
 # LLM: 原observer/并发槽内核对宿主最终请求，再提交child/guidance；发送前拒绝HTTP为零，网络开始后不跨模型重发；owner占用随实际worker退出释放。
 # 函数用途: 调用真实模型后端，记录物理尝试、耗时、并发与费用；排队事件只交当前用户显示。
 def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState):
@@ -1995,10 +2033,14 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         components_unavailable_reason=_prompt_components_unavailable_reason(prompt),
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
-        admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
-        with hot_path.global_llm_admission_slot(**admission_options), owner_model_activity_scope(state.agent):
+        with _model_generation_admission(state, profile_wait) as runner:
             llm_inflight(1)
             try:
+                if is_interrupted():
+                    if runner:
+                        state.liveness.runner_admission_failed = True
+                        raise _RunnerModelStoppedBeforeSend("原执行轮已被停止，模型请求未发送。")
+                    raise InterruptedError("原执行轮已被停止，模型请求未发送。")
                 _workflow_request_limits(backend, state.params)
                 _register_call_before_send(backend, prompt, state)
                 response = _do_backend_generate(backend, prompt, state)
@@ -2093,7 +2135,7 @@ def _raise_abandoned_before_send(state: _ModelGenerationState) -> None:
 
 
 def _register_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
-    if not state.liveness.run_if_current(lambda: None):
+    if not state.liveness.commit_if_current(lambda: None):
         _raise_abandoned_before_send(state)
     _mark_call_before_send(backend, prompt, state)
 
