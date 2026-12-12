@@ -605,6 +605,16 @@ def get_draft(owner_home, kind, asset_id) -> dict | None:
     return draft
 
 
+# LLM: 只删草稿叶，不删blob或正式版本，读取和删除共用资产锁。
+# 函数用途: 删除指定草稿并返回是否存在。
+def delete_draft(owner_home, kind, asset_id) -> bool:
+    with _asset_lock(owner_home, kind, asset_id):
+        if get_draft(owner_home, kind, asset_id) is None:
+            return False
+        unlink_file_beneath(Path(owner_home), (*_HISTORY_PARTS, 'drafts', kind, f'{asset_id}.json'))
+        return True
+
+
 # LLM: 无法确认时间或结构的对象保留，不把未知当过期。
 # 函数用途: 判定一个辅助对象是否超过TTL。
 def _expired(value, now, days):
