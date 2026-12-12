@@ -206,17 +206,17 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
     home = getattr(manager, "home_paths", None)
     if (home is None or not task.owner or task.owner != manager.owner_id or task.owner != home.owner_id
             or str(home.owner_home_dir) != manager.owner_scope_root or task_status_in(task.status, SUBAGENT_TERMINAL_STATUSES)):
-        return "OWNER_OR_RUN_MISMATCH"
+        return _defer("OWNER_OR_RUN_MISMATCH")
     policy = read_owner_tool_policy(home)
     disabled = policy.get("disabled_tools", [])
     if not isinstance(disabled, list) or set(tools).intersection(disabled):
-        return "PARENT_TOOL_UNAVAILABLE"
+        return _defer("PARENT_TOOL_UNAVAILABLE")
     if outside_task:
         mode = policy.get("permission_mode") or deployment_approval_config(home).owner_default_permission_mode
         if mode not in {"auto", "full-access"}:
-            return "OWNER_CONFIRMATION_REQUIRED"
+            return _defer("OWNER_CONFIRMATION_REQUIRED")
     if partition_capability_paths_by_owner(manager, task, paths).rejected_paths:
-        return "PATH_OUTSIDE_OWNER_SCOPE"
+        return _defer("PATH_OUTSIDE_OWNER_SCOPE")
     gate = PathAccessPolicy.from_values(owner_scope_root=home.owner_home_dir, agent_home_root=home.root)
     writes = WRITE_TOOL_NAMES.intersection(tools) or "run_command" in tools
     external = _work_roots(task, home.owner_home_dir)
@@ -227,50 +227,50 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
     for raw in paths:
         path = Path(raw)
         if not path.is_absolute() or path.resolve() != path:
-            return "CAPABILITY_PATH_CHANGED"
+            return _defer("CAPABILITY_PATH_CHANGED")
         if writes:
             # 子代理执行门允许更具体的根覆盖祖先禁写项，故在生成根之前先核对全部任务命名空间。
             if (path == home.owner_home_dir or _within_any(raw, forbidden)
                     or any(root.is_relative_to(path) for root in forbidden)):
-                return "PARENT_WRITE_LIMIT"
+                return _defer("PARENT_WRITE_LIMIT")
             if path.is_relative_to(home.owner_home_dir):
                 namespace = path.relative_to(home.owner_home_dir).parts[0].casefold()
                 if any(namespace == name for name, _ in TASK_ROOT_LAYOUT):
                     task_root = task_root_containing(path, home.owner_home_dir)
                     if not any(task_root in root.parents and path.is_relative_to(root) for root in own):
-                        return "PARENT_WRITE_LIMIT"
+                        return _defer("PARENT_WRITE_LIMIT")
         if not path.is_relative_to(home.owner_home_dir):
             outside_owner.append(path)
             if not any(path.is_relative_to(root) for root in external):
-                return "PATH_OUTSIDE_OWNER_SCOPE"
+                return _defer("PATH_OUTSIDE_OWNER_SCOPE")
         decision = gate.check_with_external_roots(path, external)
         if writes and decision.allowed:
             decision = gate.host_write_decision(path)
         if not decision.allowed:
-            return decision.code
+            return _defer(decision.code, decision.message)
     if denial := _scope_denial(task, tools, paths):
-        return denial
+        return _defer(denial)
     if source == "parent_creation_runtime_snapshot":
         from ..tooling.registry_auth import creation_snapshot_tool_grants
         from .capability_scope import task_creation_tool_authority
 
         if task.parent_id != task.root_id:
-            return "PARENT_RUN_MISSING"
+            return _defer("PARENT_RUN_MISSING")
         held = creation_snapshot_tool_grants(task_creation_tool_authority(task))
-        return "" if set(tools).issubset(held) else "PARENT_AUTHORITY_UNPROVEN"
+        return None if set(tools).issubset(held) else _defer("PARENT_AUTHORITY_UNPROVEN")
     if source != "parent_run_execution_context":
-        return "PARENT_AUTHORITY_UNPROVEN"
+        return _defer("PARENT_AUTHORITY_UNPROVEN")
     if task.parent_id in ancestors or task.parent_id == task.id:
-        return "PARENT_RUN_MISMATCH"
+        return _defer("PARENT_RUN_MISMATCH")
     parent = manager.load(task.parent_id)
     if not direct_child_scope_matches(parent, task) or task_has_ended_status(parent):
-        return "PARENT_RUN_MISMATCH"
+        return _defer("PARENT_RUN_MISMATCH")
     if outside_owner:
         parent_roots = _work_roots(parent, home.owner_home_dir)
         if any(not any(p.is_relative_to(root) for root in parent_roots) for p in outside_owner):
-            return "PATH_OUTSIDE_OWNER_SCOPE"
+            return _defer("PATH_OUTSIDE_OWNER_SCOPE")
     if denial := _scope_denial(parent, tools, paths):
-        return denial
+        return _defer(denial)
     from .capability_authority import task_tool_authority
     from .services.runner_context_service import _runner_allowed_tools
 
@@ -285,16 +285,16 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
         denied = [Path(r).resolve() for r in (*parent.forbidden_write_roots, *parent.locked_files)]
         if any(not _within_any(p, roots) or _within_any(p, denied)
                or any(r.is_relative_to(p) for r in denied) for p in paths):
-            return "PARENT_WRITE_LIMIT"
+            return _defer("PARENT_WRITE_LIMIT")
     held = _runner_allowed_tools(parent, task_tool_authority(parent, grants=valid)[0])
-    return "" if set(tools).issubset(held) else "PARENT_TOOL_UNAVAILABLE"
+    return None if set(tools).issubset(held) else _defer("PARENT_TOOL_UNAVAILABLE")
 
 
 def _authority_denial(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset()):
     try:
         return _check_inheritance(manager, task, tools, paths, outside_task=outside_task, source=source, ancestors=ancestors)
     except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
-        return "PARENT_AUTHORITY_UNPROVEN"
+        return _defer("PARENT_AUTHORITY_UNPROVEN")
 
 
 def _defer(code, message=""):
@@ -326,7 +326,7 @@ def _defer(code, message=""):
             "DELEGATION_WRITE_LIMIT": "路径超出委派写入目录，请改用已分配的输出目录。",
             "DELEGATION_READ_LIMIT": "路径超出委派读取范围，请由父级提供已授权输入。",
             "CAPABILITY_PATH_CHANGED": "路径指向已变化，请重新核对实际目录。",
-        }.get(code, "路径受宿主保护，请改用当前任务的工作目录。")
+        }[code]
     return CapabilitySettlement(reason_code=code, message="未自动授权。" + message)
 
 
@@ -371,10 +371,10 @@ def settle_capability_request(manager, run_id, request_id, *, registry=None, ext
             return _defer("PARENT_AUTHORITY_UNPROVEN", "无法核实当前工具目录，未授权。请由直属父级核对工具权限。")
         if not set(tools).issubset(current.available_tool_names):
             return _defer("PARENT_TOOL_UNAVAILABLE", "当前工具目录已收窄，未授权。请由父级核对可用工具后调整方案。")
-        code = _authority_denial(manager, task, tools, assessment.path_scope,
+        denial = _authority_denial(manager, task, tools, assessment.path_scope,
                                  outside_task=outside, source=authority.authority_source)
-        if code:
-            return _defer(code)
+        if denial:
+            return denial
         proof = {"parent_tool_authority": authority.to_dict(), "outside_task": outside}
     if request.status == "GRANTED":
         for grant in current_context_grants(manager, task):
@@ -410,9 +410,8 @@ def explicit_inheritance_denial(manager, task, tools, paths, authority):
     required = active_model_subagent_tools(tools)
     if not set(required).issubset(authority.grantable_tools):
         return _defer("PARENT_TOOL_UNAVAILABLE")
-    code = _authority_denial(manager, task, required, paths,
+    return _authority_denial(manager, task, required, paths,
                              outside_task=False, source=authority.authority_source)
-    return _defer(code) if code else None
 
 
 def auto_grant_routine_request(manager, run_id, request_id, *, extra_safe_roots=()):

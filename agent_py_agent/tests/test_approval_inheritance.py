@@ -657,3 +657,17 @@ def test_review_tracks_direct_parent_only(tmp_path, monkeypatch, channel):
     third = submit(parent)
     review()
     assert sorted(checked[2:]) == sorted([first, third]) and calls == [1, 2, 3]
+
+
+@pytest.mark.parametrize("target_name, code, step", [
+    ("SOUL.md", "PERSONA_WRITE_REQUIRES_TOOL", "update_persona"),
+    ("config", "PATH_HOST_CONFIG_WRITE_BLOCKED", "user_config"),
+    ("workspace/runtime", "PATH_HOST_STATE_WRITE_BLOCKED", "宿主运行状态"),
+])
+def test_gate_refusal_gives_actual_next_step(tmp_path, bind_test_subagent_run, target_name, code, step):
+    agent, _ = _host(tmp_path)
+    child = _child(agent)
+    target = agent.home_paths.owner_home_dir / target_name
+    body, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert body["status"] == "OPEN" and body["reason_code"] == code
+    assert step in body["message"]
