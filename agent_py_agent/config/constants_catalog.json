@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2083,
+  "count": 2084,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7442,6 +7442,14 @@
       "unit": "张票据",
       "category": "上限预算",
       "description": "入队账本在内存中保留的已撤销票据数量上限。"
+    },
+    {
+      "name": "_INBOX_RECHECK_WARNING_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一 Gateway 入箱账本持续复核失败时两次告警之间的最短间隔。"
     },
     {
       "name": "_INBOX_RETRY_AFTER",

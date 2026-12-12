@@ -1,5 +1,6 @@
 """输入维护独立归还已确认的入箱票据，不等下一次拒绝。"""
 
+import logging
 import subprocess
 import sys
 import time
@@ -282,3 +283,25 @@ def test_successful_release_only_clears_observed_hint(dispatcher, monkeypatch, n
     monkeypatch.setattr(request_event_hub, "publish_request_wake", lambda *_: wakes.append(True))
     inbox.note_inbox_terminal(paths, "ask")
     assert bool(wakes) is new_wake
+
+
+@pytest.mark.parametrize("failure", ["busy", "schema"])
+def test_persistent_ledger_failure_warns_once_and_allows_idle(dispatcher, monkeypatch, caplog, failure):
+    paths = dispatcher.paths
+    pending = write_gateway_request(paths, _request(OwnerIdentity.provider_user("feishu", "ou_example")))
+
+    def busy(*args, **kwargs):
+        raise BlockingIOError
+
+    with monkeypatch.context() as patch:
+        if failure == "busy":
+            patch.setattr(inbox, "_connect", busy)
+        else:
+            with inbox._connect(paths) as conn:
+                conn.execute("PRAGMA user_version=99")
+        waits = [dispatcher._reconcile_lane_step() for _ in range(3)]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING
+                and "GATEWAY_INBOX_RECHECK_DEFERRED" in r.getMessage()]
+    assert len(warnings) == 1
+    assert all(isinstance(wait, loops.LaneIdle) and wait.due_seconds is None for wait in waits)
+    assert pending.exists()

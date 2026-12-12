@@ -46,6 +46,9 @@ _ABORTED_TICKETS: OrderedDict[str, None] = OrderedDict()
 _ABORTED_TICKETS_LIMIT = 4096
 # 同一进程短期保留归还提示的 Gateway 根数上限。
 _RETURN_ROOTS_LIMIT = 8
+# 同一 Gateway 入箱账本持续复核失败时两次告警之间的最短间隔。
+_INBOX_RECHECK_WARNING_SECONDS = 30.0
+_RECHECK_WARNED_AT: OrderedDict[Path, float] = OrderedDict()
 # 网关入队达到容量上限时建议客户端等待的时间。
 _INBOX_RETRY_AFTER = 2  # 健康 D09 完成吞吐约 0.59 请求/秒，跨一个完成窗口后再重试。
 
@@ -239,7 +242,10 @@ def _connect(
                     verify()
                     if _regular_identity(path) != identity:
                         raise OSError("gateway inbox ledger changed during connect")
-                    if conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if version not in (0, 1):
+                        raise OSError("gateway inbox ledger schema is unsupported")
+                    if version == 1:
                         conn.execute("PRAGMA synchronous=NORMAL")
                         conn.execute("PRAGMA cache_size=-256")
                         conn.execute("PRAGMA journal_size_limit=262144")
@@ -579,8 +585,31 @@ def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -
     try:
         _, wait = _reap_page(paths, limit, page, slice_ms)
     except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
-        logging.getLogger(__name__).debug("GATEWAY_INBOX_RECHECK_DEFERRED error_type=%s", type(exc).__name__)
-        return 0.0
+        from .loop_health import loop_health
+
+        code = "GATEWAY_INBOX_RECHECK_DEFERRED"
+        sqlite_code = getattr(exc, "sqlite_errorcode", 0)
+        if (isinstance(exc, (BlockingIOError, TimeoutError))
+                or (sqlite_code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+            loop_health.note_loop_deferral("dispatcher")
+        else:
+            loop_health.note_loop_error("dispatcher", code, exc)
+        with _ABORTED_TICKETS_LOCK:
+            now = time.monotonic()
+            last = _RECHECK_WARNED_AT.get(paths.root)
+            warn = last is None or now - last >= _INBOX_RECHECK_WARNING_SECONDS
+            if warn:
+                _RECHECK_WARNED_AT[paths.root] = now
+                _RECHECK_WARNED_AT.move_to_end(paths.root)
+                if len(_RECHECK_WARNED_AT) > _RETURN_ROOTS_LIMIT:
+                    _RECHECK_WARNED_AT.popitem(last=False)
+        if warn:
+            logging.getLogger(__name__).warning(
+                "%s error_type=%s sqlite_code=%s 入箱归还未确认，保留票据等待自动复核",
+                code, type(exc).__name__, sqlite_code,
+            )
+        # 不把账本故障当作即时待办。回执仍独立推进，空载时沿车道原有上限退避。
+        return None
     return wait
 
 
