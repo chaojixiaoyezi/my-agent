@@ -187,6 +187,56 @@ def _notice(event, cause_key, text, now) -> dict:
             'created_at': now, 'attempts': 0, 'status': 'pending'}
 
 
+def missing_monitor_model(run):
+    # 只认宿主或工具的终态码。未确认的副作用仍走原裁决，不能按缺模型暂停后续轮次。
+    return (run.get('status') == 'failed' and run.get('error_code') == 'MODEL_NOT_CONFIGURED'
+            and attention_tracks(run) and not run.get('cancel_initiated_by')
+            and not run_is_uncertain(run) and not is_partial_result(run))
+
+
+def pause_for_missing_model(job, run, now):
+    reason = '原模型不可用，也没有可用的默认模型'
+    notice = _notice('model_paused', run['error_code'],
+        f"监控「{monitor_name(job)}」已暂停。{reason}，本轮未完成。"
+        "请回复想改用哪个模型，或等模型可用后告诉我恢复监控。", now)
+    attention = dict(job.get('attention') or {})
+    attention['notices'] = [*attention.get('notices', ()), notice]
+    result = {'last_run_status': run['status'], 'last_error_code': run['error_code']}
+    if job.get('rules'):
+        # 保留规则的启用状态，整项监控恢复时仍按原规则运行。
+        job = {**job, 'rules': [{**r, **result} if r['id'] == run['rule_id'] else r for r in job['rules']]}
+    return {**job, 'status': 'paused', 'paused_at': now, 'paused_reason': reason,
+            **result, 'last_run_at': now,
+            'updated_at': now, 'version': job['version'] + 1, 'attention': attention}
+
+
+def record_model_choice(job, run, now):
+    """按规则保留当前一次替代，恢复原模型后允许下一次独立故障再次提醒。"""
+    if (not attention_tracks(run) or run_is_uncertain(run) or run.get('delivery_reason') == 'pre_script_quiet'
+            or direct_round(run) and not run.get('model_call_count')):
+        return job
+    key = str(run.get('rule_id') or '')
+    attention = dict(job.get('attention') or {})
+    choices = dict(attention.get('model_fallbacks') or {})
+    profile = run.get('model_fallback_profile_id')
+    if profile:
+        choice = {'profile_id': profile, 'generation': run.get('definition_generation', 1)}
+        if choices.get(key) == choice:
+            return job
+        live = {rule['id'] for rule in job.get('rules') or ()} or {''}
+        choices = {k: v for k, v in choices.items() if k in live}
+        choices[key] = choice
+        notice = _notice('model_fallback', key,
+            f"监控「{monitor_name(job)}」原来的模型不可用，本轮已改用你的默认模型。", now)
+        attention['notices'] = [*attention.get('notices', ()), notice]
+    elif run.get('status') == 'done' and key in choices:
+        del choices[key]
+    else:
+        return job
+    attention['model_fallbacks'] = choices
+    return {**job, 'attention': attention}
+
+
 def queue_monitor_change(job, revision, summary, preview, now):
     attention = dict(job.get('attention') or {})
     if revision <= attention.get('change_revision', 0):

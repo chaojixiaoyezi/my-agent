@@ -119,7 +119,7 @@ def defer_read(watch, now, error):
 # 唤醒索引失读时也须由维护工位投递，不能依赖同一条受损的唤醒队列。
 STALL_DECISIONS = frozenset({'stall_escalation', 'stall_uncertain', 'wake_read_unavailable'})
 # 单个监控的变更和延迟按原会话投递，不与跨监控的停滞裁决合并。
-JOB_WAKE_EVENTS = frozenset({'monitor_changed', 'pickup_delay'})
+JOB_WAKE_EVENTS = frozenset({'monitor_changed', 'pickup_delay', 'model_paused', 'model_fallback'})
 
 
 def next_notice_time(job, now, *, events=STALL_DECISIONS | JOB_WAKE_EVENTS):
