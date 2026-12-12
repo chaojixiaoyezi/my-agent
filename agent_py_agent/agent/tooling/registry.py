@@ -529,8 +529,11 @@ def _search_deferred_tool_result(
     )
     candidates = []
     if query and query not in requested:
+        term = query.casefold()
         for spec, score in _deferred_tool_search_hits(registry, query, snapshot, limit, category):
-            if score >= MIN_RECOMMENDED_TOOL_SCORE or query.lower() in {word.lower() for word in spec.keywords}:
+            # 明确按目录中的短用途词查找时允许直接加载，仍由原检索器过滤停用词、限制范围和数量。
+            purpose_match = score > 0 and len(term) >= 2 and term in spec.hints.deferred_summary.casefold()
+            if score >= MIN_RECOMMENDED_TOOL_SCORE or purpose_match or any(term == word.casefold() for word in spec.keywords):
                 if spec.name not in {item.name for item in specs}:
                     specs.append(spec)
             elif score > 0 and spec.name not in {item.name for item in specs}:
