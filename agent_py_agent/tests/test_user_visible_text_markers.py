@@ -11,7 +11,6 @@ import pytest
 
 from agent_py_agent.agent.conversation.channels import project_user_reply
 from agent_py_agent.agent.conversation.user_visible_text import (
-    contains_internal_protocol,
     sanitize_user_visible_text,
 )
 
@@ -41,7 +40,7 @@ def test_bracket_subscript_in_plain_prose_is_kept(sample: str) -> None:
     result = sanitize_user_visible_text(f"说明如下：\n{sample}\n以上。")
     assert result.removed_protocol is False
     assert sample in result.content
-    assert contains_internal_protocol(sample) is False
+    assert sanitize_user_visible_text(sample).removed_protocol is False
 
 
 @pytest.mark.parametrize("sample", _SUBSCRIPT_SAMPLES)
@@ -163,7 +162,7 @@ def test_projection_status_for_subscript_is_not_internal(sample: str) -> None:
 
 
 def test_contains_internal_protocol_is_false_for_subscript_prose() -> None:
-    assert contains_internal_protocol(_TRUNCATED_EXCERPT) is False
+    assert sanitize_user_visible_text(_TRUNCATED_EXCERPT).removed_protocol is False
 
 
 def test_uppercase_tool_marker_alone_on_line_is_stripped() -> None:
@@ -227,7 +226,7 @@ def test_internal_node_marker_whole_line_removes_only_its_own_line(marker: str) 
 ])
 def test_internal_node_marker_does_not_hide_quotes_code_or_non_protocol_text(sample: str) -> None:
     assert sanitize_user_visible_text(sample).content == sample
-    assert not contains_internal_protocol(sample)
+    assert not sanitize_user_visible_text(sample).removed_protocol
 
 
 @pytest.mark.parametrize("indent", ["    ", "\t"])

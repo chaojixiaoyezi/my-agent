@@ -1537,13 +1537,6 @@ def freeze_main_only_task_resources(scope: Any) -> Any:
     return FrozenTaskResources(freeze_process_stop(scope), FrozenSubagentStops())
 
 
-def has_model_request_wall_timeout(agent: Any) -> bool:
-    """保留旧公开配置查询；有超时配置不代表存在 worker，更不代表其退出未知。"""
-    from ..agent_core.model.call_runtime import model_request_timeout_seconds
-
-    return model_request_timeout_seconds(agent) > 0
-
-
 __all__ = [
     "SESSION_TASK_ACCEPTED",
     "SESSION_TASK_CANCELLED",
@@ -1558,5 +1551,4 @@ __all__ = [
     "bind_session_task_turns",
     "cleanup_frozen_runner_stop",
     "freeze_main_only_task_resources",
-    "has_model_request_wall_timeout",
 ]

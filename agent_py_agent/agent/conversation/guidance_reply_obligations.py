@@ -1,7 +1,6 @@
 """已消费本人输入的公开回复欠账；只保存身份，不复制正文或凭据。"""
 from __future__ import annotations
 
-import sqlite3 as sqlite3
 from contextlib import closing
 
 from ..runtime_errors import DataCorruptionError

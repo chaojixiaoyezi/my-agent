@@ -26,7 +26,6 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..io import sqlite_scope
 from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
-from ..io.sqlite_probe import _opened_sqlite_header
 from ..io.sqlite_scope import (
     connect_projection_sqlite,
     owns_connection_scope,
@@ -40,7 +39,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_recovery_pending,
 )
 from ..user_space.directory_paging import directory_page
-from .observation_index import _close_failed_factory
+from .projection_sqlite import close_failed_factory
 
 _REBUILD_BATCH = 128
 # 展示游标只保留短时查询边界，过期后从首页重新建立。
@@ -171,10 +170,6 @@ def _is_verified_display_dir_transition(root_key: str, meta_dir_stamp: str, curr
 
 class _ListProjectionNeedsMigration(Exception):
     """只读路径发现投影库仍处于旧日志模式或身份已切换，需退回写路径一次性迁移/重建。"""
-
-
-class _ListProjectionReadFallback(Exception):
-    """只读快路在校验阶段发现投影缺失、未追平或陈旧，需退出只读连接后走写路径。"""
 
 
 def _probe_key(path: Path) -> Path:
@@ -515,7 +510,7 @@ class SessionListIndex:
                 raw.execute("PRAGMA cache_size=-1024").close()
                 return raw
             except BaseException as error:
-                _close_failed_factory(raw, error)
+                close_failed_factory(raw, error)
                 raise
 
         def prepare(conn):
@@ -579,7 +574,7 @@ class SessionListIndex:
                     _configure_writable_projection(raw, timeout=5.0)
                     return raw
                 except BaseException as error:
-                    _close_failed_factory(raw, error)
+                    close_failed_factory(raw, error)
                     raise
 
             prev_ms = 5000
@@ -609,7 +604,7 @@ class SessionListIndex:
 
     def _install_projection_schema(self, conn: sqlite3.Connection, key: tuple[str, int, int, str] | None) -> None:
         # C5：建表与 schema_version 读取在同一写事务内完成，提交成功后才记 memo；中途失败由
-        #   _close_failed_factory 关连接回滚、不记 memo；WAL 等 PRAGMA 已在事务外执行。
+        #   close_failed_factory 关连接回滚、不记 memo；WAL 等 PRAGMA 已在事务外执行。
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE IF NOT EXISTS entries (path TEXT PRIMARY KEY, sort_at REAL, filter_key TEXT, stamp TEXT, generation INTEGER)")
         conn.execute("CREATE INDEX IF NOT EXISTS list_order ON entries(filter_key, sort_at DESC, path DESC)")
@@ -658,7 +653,7 @@ class SessionListIndex:
             self._ensure_projection_ready(conn, seed_revision=True)
             return conn
         except BaseException as error:
-            _close_failed_factory(conn, error)
+            close_failed_factory(conn, error)
             raise
 
     def _meta(self, conn, key, default=""):
@@ -1588,12 +1583,6 @@ class SessionListIndex:
         epoch = self._meta(conn, "page_epoch")
         key = "generation" if self._tracks_task_changes else "revision"
         return f"{epoch}:{self._meta(conn, key, '0')}"
-
-    def _projection_header(self):
-        if os.name == "nt":
-            with self.path.open("rb") as stream:
-                return stream.read(20)
-        return _opened_sqlite_header(self.path)
 
     def _published_pages(self, keys, *, limit, cursor=None, deadline=None):
         """从已完成的发布读取定位快照；原文复核不持有 SQLite 事务。"""

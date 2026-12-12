@@ -44,6 +44,7 @@ from agent_py_agent.agent.scheduler.execution_policy import (
     resolve_execution_target,
 )
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 
 # =============================================================================
 # Source: agent_py_agent/tests/test_v15_w8_monitor_refs.py
@@ -414,7 +415,7 @@ def test_user_activity_is_explicit_and_not_summary_activity(conversation):
     assert first.metadata["user_activity_generation"] == 1
     duplicate = record(row.thread_id, request_id="input-one", now=200.0)
     assert duplicate.metadata["user_activity_generation"] == 1
-    summary = store.threads.update_summary(row.thread_id, "metadata only", now=300.0)
+    summary = set_thread_summary(store.threads, row.thread_id, "metadata only", now=300.0)
     assert summary.metadata["last_user_activity_at"] == 100.0
     second = record(row.thread_id, request_id="input-two", now=400.0)
     assert second.metadata["user_activity_generation"] == 2

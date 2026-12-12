@@ -159,14 +159,6 @@ def test_projection_to_facts_requires_owner():
         ls.projection_to_facts(ls.user_dialogue_projection(), owner="", thread_id="thread-1")
 
 
-def test_all_sources_learnable_requires_nonempty_and_all_learnable():
-    learnable = ls.projection_to_facts(ls.user_dialogue_projection(), owner=OWNER, thread_id="t")
-    unlearnable = ls.projection_to_facts(ls.unknown_projection(), owner=OWNER, thread_id="t")
-    assert ls.all_sources_learnable([]) is False
-    assert ls.all_sources_learnable([learnable]) is True
-    assert ls.all_sources_learnable([learnable, unlearnable]) is False
-
-
 def test_thread_source_projection_rejects_bad_records():
     assert ls.thread_source_projection(None) is None
     assert ls.thread_source_projection("user_dialogue") is None

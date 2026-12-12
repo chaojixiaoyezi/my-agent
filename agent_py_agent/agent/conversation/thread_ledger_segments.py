@@ -148,10 +148,6 @@ def read_manifest(archive_dir: Path) -> dict:
     return result
 
 
-def iter_segment_paths(archive_dir: Path) -> list[Path]:
-    return [archive_dir / entry["file"] for entry in read_manifest(archive_dir)["segments"]]
-
-
 def _publish(directory: Path, manifest: dict) -> None:
     # 固定小首行让普通追加 O(1) 检查 prepared；段列表仅在封段、历史读取或冷恢复时解析。
     header = {"schema": manifest["schema"], "coverage": manifest["coverage"], "pending": manifest.get("pending"),

@@ -22,6 +22,7 @@ from ..common.json_io import locked_json_path, write_private_json_file_atomic_un
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_file_beneath
 from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
 from .observation_index import _identity, _stat_identity
+from .projection_sqlite import close_failed_factory, readonly_rows
 from .session_list_index import _projection_ddl_current, _remember_projection_ddl
 from .store_io import safe_file_stem
 
@@ -155,11 +156,7 @@ class UsageSourceIndex:
                 _remember_projection_ddl(key, version)
             return conn
         except BaseException as error:
-            try:
-                conn.close()
-            except BaseException as cleanup:
-                object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
-                object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
+            close_failed_factory(conn, error, assign=object.__setattr__)
             raise
 
     # LLM: 只在跨进程写锁内借连接；BEGIN IMMEDIATE 与提交/回滚都在借用处，S3-11a 停放复用的连接因此与新开等价。
@@ -241,19 +238,10 @@ class UsageSourceIndex:
         before = _identity(self.path)
         if before is None:
             raise ValueError('usage source index unavailable; coverage=unknown')
+
         def connect():
-            # S3-10h：工厂只设行工厂；query_only 与 BEGIN 在借用处执行，可在作用域里复用。
-            conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0, reusable=True)
-            try:
-                conn.row_factory = sqlite3.Row
-                return conn
-            except BaseException as error:
-                try:
-                    conn.close()
-                except BaseException as cleanup:
-                    object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
-                    object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
-                raise
+            return readonly_rows(connect_projection_sqlite, self.path, timeout=0.0, assign=object.__setattr__)
+
         with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0, shared="usage_sources.read") as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')

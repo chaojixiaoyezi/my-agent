@@ -15,7 +15,7 @@ from ..common.cancellation import ToolCancelled
 from ..memory_archive import estimate_tokens
 from .authority import (
     AGENT_THREAD_ID_ATTR,
-    CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR,
+    conversation_transcript_is_authoritative,
 )
 from .compact_calibration import CompactRequestCalibration, calibrated_compact_request_tokens
 from .compact_checkpoint import committed_live_tool_compact_source_refs
@@ -232,7 +232,7 @@ def model_visible_active_turn_tool_calls(
         _assert_context_thread(task_attributes, compact_context)
         if compact_context.view.source_tool_refs and not compact_context.view.summary.strip():
             raise OSError("Compact 来源已覆盖但适用摘要缺失")
-    if not values or not _transcript_authoritative(task_attributes):
+    if not values or not conversation_transcript_is_authoritative(task_attributes):
         return values
     if compact_context is not None:
         refs = compact_context.view.source_tool_refs
@@ -256,7 +256,7 @@ def compact_carried_active_turn_archive(
     records: list[dict[str, object]],
     request: ActiveTurnArchiveCompactRequest,
 ) -> ActiveTurnArchiveCompactResult:
-    if not _transcript_authoritative(request.task_attributes):
+    if not conversation_transcript_is_authoritative(request.task_attributes):
         return ActiveTurnArchiveCompactResult(thread=thread)
     visible = model_visible_active_turn_tool_calls(
         agent,
@@ -1097,15 +1097,6 @@ def _emit_progress(
         raise
     except Exception:
         return
-
-
-# LLM: This helper accepts only the typed transcript-authority flag; user text cannot enable writes.
-# 函数用途: 判断本轮是否允许把恢复压缩提交到唯一会话账本。
-def _transcript_authoritative(attributes: object) -> bool:
-    return bool(
-        isinstance(attributes, Mapping)
-        and attributes.get(CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR) is True
-    )
 
 
 __all__ = [

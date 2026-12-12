@@ -40,6 +40,7 @@ from agent_py_agent.agent.settings.decision_settings_projection import (
 )
 from agent_py_agent.agent.settings.decision_settings_schema import empty_decision_settings
 from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 from agent_py_agent.tests.test_decision_model_profiles import decision
 from agent_py_agent.tests.test_decision_settings import patch
 from agent_py_agent.tests.test_gateway_request_runtime_errors import _make_agent
@@ -546,8 +547,7 @@ def test_selection_input_drops_landmarks_bounds_text_and_states_candidate_facts_
     monkeypatch.setattr(model_observation, "MODEL_SELECTION_SUMMARY_MAX_CHARS", summary_limit)
     monkeypatch.setattr(model_observation, "MODEL_SELECTION_PROMPT_MAX_CHARS", prompt_limit)
     semantic = "语义摘要" * 20
-    fixture.agent.conversation_store.threads.update_summary(
-        fixture.thread_id, semantic + "\n\n## Exact Conversation Landmarks (non-authoritative)\n- user: LANDMARK-TEXT")
+    set_thread_summary(fixture.agent.conversation_store.threads, fixture.thread_id, semantic + "\n\n## Exact Conversation Landmarks (non-authoritative)\n- user: LANDMARK-TEXT")
     backend = install_backend(monkeypatch, fixture)
     capture_main(monkeypatch)
     request_execution._run_gateway_ask(fixture.context)

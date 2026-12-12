@@ -274,7 +274,7 @@ def test_wake_schedule_projects_deadline_and_canonical_publish(tmp_path, monkeyp
     assert refresh() == (True, False, None)
     policy = store.progress.create({"thread_id": thread.thread_id, "interval_seconds": 100, "now": 200})
     assert refresh() == (True, False, 300)
-    updated = store.progress.expedite(policy.policy_id, due_at=250, now=210)
+    updated = store.progress.mark_failed(policy.policy_id, backoff_seconds=40, failure_count=1, now=210)
     assert updated.next_due_at == 250
     assert refresh() == (True, False, 250)
     signal = store.wakes.raise_signal({"thread_id": thread.thread_id, "reason": "agent_event"})

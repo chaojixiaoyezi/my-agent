@@ -57,6 +57,7 @@ from agent_py_agent.agent.prompting_parts.cache_layout import prompt_cache_layou
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
 from agent_py_agent.tests._gateway_history_helpers import context_history
+from agent_py_agent.tests.support.conversation_fixtures import summary_with_conversation_landmarks
 
 
 # LLM: 真实Gateway/恢复宿主/来源与provider builder，仅摘要故障和完整请求估算注入；摘要期不额外保存旧历史。
@@ -1009,7 +1010,6 @@ def test_compact_landmarks_survive_later_generation_without_suffix_duplication()
 def test_long_final_answers_cannot_displace_short_user_requirements_from_landmarks():
     from agent_py_agent.agent.conversation.compact_landmarks import (
         LandmarkOptions,
-        summary_with_conversation_landmarks,
     )
     from agent_py_agent.agent.memory_archive import estimate_tokens
 
@@ -1038,7 +1038,6 @@ def test_long_final_answers_cannot_displace_short_user_requirements_from_landmar
 def test_landmark_user_overflow_prefers_recent_requests_without_growing_budget():
     from agent_py_agent.agent.conversation.compact_landmarks import (
         LandmarkOptions,
-        summary_with_conversation_landmarks,
     )
     from agent_py_agent.agent.memory_archive import estimate_tokens
 

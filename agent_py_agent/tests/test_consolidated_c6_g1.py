@@ -79,6 +79,7 @@ from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_lane_retry, gateway_loops
 from agent_py_agent.tests import test_v13_w0_harness as harness
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 from agent_py_agent.tests.test_gateway_agent_control_service import (
     _bound_agent_tree,
     _child_approval_request,
@@ -1932,7 +1933,7 @@ def test_inbound_marker_uses_user_activity_not_background_updates(tmp_path):
     thread = store.threads.get_or_create({"channel": "chat", "channel_conversation_id": "inbound-test"})
     scheduler = SimpleNamespace(store=store)
     original = gateway_loops._thread_inbound_marker(scheduler, thread.thread_id)
-    store.threads.update_summary(thread.thread_id, summary="background summary")
+    set_thread_summary(store.threads, thread.thread_id, summary="background summary")
     assert gateway_loops._thread_inbound_marker(scheduler, thread.thread_id) == original
     store.threads.record_user_activity(thread.thread_id, request_id="inbound-new")
     assert gateway_loops._thread_inbound_marker(scheduler, thread.thread_id) != original

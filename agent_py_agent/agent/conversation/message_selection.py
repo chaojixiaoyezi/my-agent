@@ -36,7 +36,6 @@ from .message_scan import (
     message_source_changed,
     transcript_manifest,
 )
-from .message_scan import scan_message_snapshot as scan_message_snapshot
 from .models import MessageLogEntry
 from .store_io import ImmutableIndexNodeMissing, json_row, jsonl_error
 from .transcript_generation import ctime_settled, follow, observe

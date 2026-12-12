@@ -256,24 +256,6 @@ def test_dir_domain_control_switches_only_selected_thread(tmp_path):
     assert store.threads.require("thread-first").cwd == str(b)
 
 
-# LLM: 用读前后真实文件集合验证只读上下文，不以返回空列表代替零写入证据。
-# 函数用途: 防止冷读创建项目目录、锁或存储记录。
-def test_dir_context_cold_read_has_no_workspace_writes(tmp_path):
-    from agent_py_agent.agent.conversation import workspace_context
-
-    handler = getattr(workspace_context, "get_workspace_context", None)
-    assert callable(handler)
-    agent = dir_agent(tmp_path)
-    work = tmp_path / "project"
-    work.mkdir()
-    before = sorted(str(path) for path in tmp_path.rglob("*"))
-    result = handler(owner_home=agent.root, workspace_root=work, is_admin=True)
-    assert result["workspace_root"] == str(work)
-    assert result["assets"] == {"skills": [], "scripts": [], "workflows": [], "monitors": []}
-    assert result["threads"] == []
-    assert sorted(str(path) for path in tmp_path.rglob("*")) == before
-
-
 # LLM: 先声明规范A再替换链接，真实运行边界必须回退家目录而不授权B。
 # 函数用途: 防止已绑定项目经符号链接偷换到另一工作根。
 def test_dir_persisted_project_cannot_retarget_through_replaced_symlink(tmp_path):

@@ -22,7 +22,6 @@ from .models import ThreadModelUsageEvent
 from .observation_index import (
     ObservationIndex,
     ObservationIndexError,
-    _close_failed_factory,
     _identity,
     _reader,
 )
@@ -33,6 +32,7 @@ from .owner_usage_index import (
     owner_usage_db_path,
     usage_write_transaction,
 )
+from .projection_sqlite import close_failed_factory, readonly_rows
 from .store_usage import (
     _PURPOSES,
     _UNKNOWN_PURPOSE_KEY_MAX_COUNT,
@@ -146,7 +146,7 @@ class UsageIndex(ObservationIndex):
                     ensure_owner_usage_schema(conn)
             return conn
         except BaseException as error:
-            _close_failed_factory(conn, error)
+            close_failed_factory(conn, error)
             raise
 
     # 函数用途: 从当前线程的投影读取一个游标字段。
@@ -463,19 +463,10 @@ class UsageIndex(ObservationIndex):
         database = _identity(self.path)
         if database is None:
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
+
         def connect():
-            # 工厂只设行工厂，query_only 与 BEGIN 在每次借用处执行。
-            conn = connect_projection_sqlite(self.path, read_only=True, timeout=5, reusable=True)
-            try:
-                conn.row_factory = sqlite3.Row
-                return conn
-            except BaseException as error:
-                try:
-                    conn.close()
-                except BaseException as cleanup:
-                    object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
-                    object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
-                raise
+            return readonly_rows(connect_projection_sqlite, self.path, timeout=5, assign=object.__setattr__)
+
         with scoped_connection(self.path, True, connect,
                                shared=_usage_connection_sharing("usage_index.read")) as conn:
             conn.execute('PRAGMA query_only=ON')

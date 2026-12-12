@@ -41,7 +41,6 @@ from .store_wake_attempts import WakeAttemptStore
 from .store_wake_publication import (
     publication_receipt,
     publish_deduped,
-    rebuild_task_responsibility_index,
     recover_task_responsibility_index,
     register_task_locator,
     remove_task_locator,
@@ -329,11 +328,6 @@ class WakeStore:
     # 函数用途: 返回准确任务的待处理wake/prepared引用及读取错误。
     def task_responsibility_report(self, thread_id, session_task_id):
         return task_responsibility_report(self.storage, thread_id, session_task_id)
-
-    # LLM: 显式维护入口，不在热查询隐式调用；重建只改派生定位，不改变唤醒状态。
-    # 函数用途: 在热路径之外为旧库建立可核验的任务级覆盖。
-    def rebuild_task_responsibility_index(self):
-        return rebuild_task_responsibility_index(self.storage)
 
     # LLM: 显式可写恢复；complete只查metadata，unknown按原owner/index门串行重建，失败保留queued义务并传播原错误。
     # 函数用途: 在resume/restore/drain取任何task共享门前恢复派生覆盖，不把报告改成写入口。

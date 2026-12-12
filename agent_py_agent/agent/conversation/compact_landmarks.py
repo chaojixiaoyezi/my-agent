@@ -107,21 +107,6 @@ def landmark_options(agent: object) -> LandmarkOptions:
     return LandmarkOptions(landmark_budget_tokens=budget, recall_hint=recall)
 
 
-# LLM: 语义摘要里已有的旧备份段先剥掉再追加新段，保证全文只有一段；没有任何候选原话时原样返回语义摘要。
-# 函数用途: 给语义摘要追加有预算的原话备份段，并报告备份段占用的 token。
-def summary_with_conversation_landmarks(
-    summary: str,
-    previous_summary: str,
-    rows: Sequence[MessageLogEntry],
-    *,
-    options: LandmarkOptions,
-    redact: Callable[[str], str] | None = None,
-) -> LandmarkedSummary:
-    return render_landmarked_summary(
-        semantic_summary_text(summary), landmark_source(previous_summary, rows, redact=redact), options,
-    )
-
-
 # LLM: 只读；流式遍历原始行，每行正文用完即弃，只留编号和整行 token 数。redact 见 LandmarkSource。
 # 函数用途: 第一遍：收集上一代备份行与本次被压缩行里的候选原话。
 def landmark_source(
@@ -472,5 +457,4 @@ __all__ = [
     "landmark_source",
     "render_landmarked_summary",
     "semantic_summary_text",
-    "summary_with_conversation_landmarks",
 ]

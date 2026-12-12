@@ -21,6 +21,7 @@ from agent_py_agent.agent.conversation import (
 from agent_py_agent.agent.conversation import thread_ledger_segments as segments
 from agent_py_agent.agent.conversation.models import ObservationEvent
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.tests.support.conversation_fixtures import segment_paths
 
 
 @pytest.fixture
@@ -67,7 +68,7 @@ def test_usage_three_seals_exact_totals_and_byte_cursor_pages(ledger_store, monk
     assert len(manifest["segments"]) == 3
     assert manifest["coverage"] == "complete"
     assert _active_size(path) < maximum
-    for entry, sealed in zip(manifest["segments"], segments.iter_segment_paths(segments.archive_dir_for(path)), strict=True):
+    for entry, sealed in zip(manifest["segments"], segment_paths(segments.archive_dir_for(path)), strict=True):
         raw = sealed.read_bytes()
         assert entry["bytes"] == len(raw)
         assert entry["rows"] == raw.count(b"\n")
@@ -147,7 +148,7 @@ def test_missing_archive_data_stays_partial_and_does_not_fabricate_zero(ledger_s
     events = [store.model_usage.append_once(_request(thread, number)) for number in range(3)]
     directory = segments.archive_dir_for(store.model_usage._path(thread))
     if damage == "segment":
-        segments.iter_segment_paths(directory)[1].unlink()
+        segment_paths(directory)[1].unlink()
     else:
         (directory / "manifest.json").unlink()
     manifest = segments.read_manifest(directory)
@@ -168,7 +169,7 @@ def test_truncated_archive_rebuild_finishes_at_eof_with_partial_coverage(ledger_
     for number in range(2):
         store.model_usage.append_once(_request(thread, number))
     index = store.model_usage._index(thread)
-    path = segments.iter_segment_paths(segments.archive_dir_for(index.source))[0]
+    path = segment_paths(segments.archive_dir_for(index.source))[0]
     raw = path.read_bytes()
     path.write_bytes(raw[:raw.index(b"\n") + 1])
     index.path.unlink()
@@ -243,7 +244,7 @@ def test_all_handled_observations_can_seal_whole_active_and_missing_files_report
         recent, errors = store.observations.recent_report(thread, limit=2)
     assert not errors and [event.observation_id for event in recent] == ["handled-1", "handled-2"]
     assert store.observations.unhandled_requiring_main(limit=0) == []
-    segments.iter_segment_paths(directory)[-1].unlink()
+    segment_paths(directory)[-1].unlink()
     rows, errors = store.observations.recent_report(thread, limit=5)
     assert [event.observation_id for event in rows] == ["handled-0", "handled-1"]
     assert any(error.get("coverage") == "partial" for error in errors)
@@ -285,7 +286,7 @@ def test_prepared_prefix_recovery_does_not_duplicate_or_drop_rows(tmp_path, monk
             segments.seal_if_due(path, max_bytes=20, sealable_prefix_end=boundary)
     with locked_json_path(path):
         segments.recover_pending(path)
-    paths = segments.iter_segment_paths(segments.archive_dir_for(path))
+    paths = segment_paths(segments.archive_dir_for(path))
     assert b"".join(item.read_bytes() for item in [*paths, path]) == raw
     assert not segments.read_manifest(segments.archive_dir_for(path)).get("pending")
 
@@ -420,7 +421,7 @@ def test_segment_paths_are_ordered_and_rebuilt_with_unknown_carry(tmp_path):
     directory.mkdir(parents=True)
     for sequence in (3, 1, 2):
         (directory / f"seg-{sequence:06d}.jsonl").write_bytes(b"{}\n")
-    assert [path.name for path in segments.iter_segment_paths(directory)] == [f"seg-{sequence:06d}.jsonl" for sequence in (1, 2, 3)]
+    assert [path.name for path in segment_paths(directory)] == [f"seg-{sequence:06d}.jsonl" for sequence in (1, 2, 3)]
     manifest = segments.read_manifest(directory)
     assert manifest["coverage"] == "partial"
     assert all(entry["carry"] is None for entry in manifest["segments"])

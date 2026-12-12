@@ -46,7 +46,6 @@ LOCAL_TARGET_CHANNELS = frozenset({"chat", "cli", "local", "tui", "gateway-cli",
 
 # guidance metadata 里标记来源的结构化键与取值；注入渲染据此把会话消息呈现为宿主事件而非用户原话。
 SESSION_MESSAGE_ORIGIN_KIND = "session_message"
-SESSION_MESSAGE_ORIGIN_THREAD_KEY = "origin_thread_id"
 # 宿主事件标记：渲染会话消息时写在最前面，明确它不是用户原话。
 SESSION_MESSAGE_HOST_EVENT_MARKER = "[SESSION_MESSAGE_HOST_EVENT]"
 # 唤醒信封 metadata 里记"这次唤醒投递的是哪条消息"的字段：值是那条消息的 guidance 幂等键，

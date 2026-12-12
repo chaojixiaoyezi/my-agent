@@ -31,11 +31,11 @@ from agent_py_agent.agent.conversation import ConversationStore, thread_ledger_s
 from agent_py_agent.agent.conversation import store_wake_publication as publication
 from agent_py_agent.agent.conversation.thread_ledger_segments import (
     archive_dir_for,
-    iter_segment_paths,
     read_manifest_header,
     seal_if_due,
 )
 from agent_py_agent.agent.runtime_errors import DataCorruptionError, RecoverableRuntimeError
+from agent_py_agent.tests.support.conversation_fixtures import segment_paths
 
 
 # 函数用途: 在临时目录建立父会话存储和线程，不触碰真实 owner。
@@ -75,7 +75,7 @@ def _append_and_seal(store, thread_id: str, summary: str):
 # 函数用途: 统计某个观察 ID 在活动账和各封存段里的行数，按文件名汇总。
 def _locations(ledger: Path, observation_id: str) -> dict[str, int]:
     found = {}
-    for source in [*iter_segment_paths(archive_dir_for(ledger)), ledger]:
+    for source in [*segment_paths(archive_dir_for(ledger)), ledger]:
         if source.exists():
             hits = sum(json.loads(line).get("observation_id") == observation_id
                        for line in source.read_bytes().decode("utf-8").splitlines() if line.strip())
@@ -112,7 +112,7 @@ def test_retry_after_seal_finds_the_sealed_observation_instead_of_appending_a_co
     store.observations.mark_handled([older.observation_id], now=6.0)
     tail = _append_and_seal(store, thread.thread_id, "older tail")
     store.observations.mark_handled([tail.observation_id], now=8.0)
-    assert [path.name for path in iter_segment_paths(archive_dir_for(ledger))] == ["seg-000001.jsonl"]
+    assert [path.name for path in segment_paths(archive_dir_for(ledger))] == ["seg-000001.jsonl"]
 
     observation, wake = _completion(thread.thread_id, "child-a")
     frozen = _publish_with_failed_receipt(store, monkeypatch, observation, wake)
@@ -247,7 +247,7 @@ def _sealed_history(store, thread_id: str, segments: int) -> Path:
         tail = _append_and_seal(store, thread_id, f"tail {index}")
         store.observations.mark_handled([tail.observation_id], now=7.0 + index)
     directory = archive_dir_for(store.storage.observation_path(thread_id))
-    assert [path.name for path in iter_segment_paths(directory)] == [
+    assert [path.name for path in segment_paths(directory)] == [
         f"seg-{sequence:06d}.jsonl" for sequence in range(1, segments + 1)]
     return directory
 

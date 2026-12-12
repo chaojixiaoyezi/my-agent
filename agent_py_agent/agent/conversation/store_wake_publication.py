@@ -937,13 +937,6 @@ def _projection_source(storage, path, *, receipt):
         return signal, required
     return None
 
-# LLM: 明确写入口，ownerSH→索引EX与所有发布/确认/replay互斥；新库原子替换，失败也发布unknown而不留下旧空覆盖。
-# 函数用途: 显式重建旧库或损坏投影；不在查询或每task热路径触发。
-def rebuild_task_responsibility_index(storage: ConversationStorage) -> None:
-    with _publication_guard(storage.root, blocking=True), _task_index_guard(storage, exclusive=True):
-        _rebuild_task_index_locked(storage)
-
-
 # LLM: 调用方已持ownerSH→索引EX；只读当前队列与原发布账，临时库先提交unknown再填定位，finally原子替换并fsync目录。
 # 函数用途: 在已持锁内从canonical重建定位库，供显式重建与初始化升级共用。
 def _rebuild_task_index_locked(storage: ConversationStorage) -> None:

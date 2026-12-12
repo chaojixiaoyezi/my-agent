@@ -18,7 +18,6 @@ from agent_py_agent.agent.conversation.agent_control import (
     read_agent_view,
     resolve_agent_permission,
     send_agent_guidance,
-    stop_agent,
 )
 from agent_py_agent.agent.conversation.agent_tool_approval import (
     list_pending_agent_tool_approvals,
@@ -41,6 +40,34 @@ from agent_py_agent.agent.subagents.direct_parent_lifecycle import (
 )
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
+
+
+def _stop_and_wait(agent, **request):
+    # 等待真实清理线程退出后再检查父级投递和重放，避免把接纳当成完成。
+    delivery = []
+    workers = []
+    deliver = agent_control_module._deliver_stopped_agent_to_parent
+
+    def observe(*args, **kwargs):
+        result = deliver(*args, **kwargs)
+        delivery.append(result)
+        return result
+
+    def start_thread(**kwargs):
+        worker = threading.Thread(**kwargs)
+        workers.append(worker)
+        return worker
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_control_module, "_deliver_stopped_agent_to_parent", observe)
+        patch.setattr(agent_control_module, "threading", SimpleNamespace(Thread=start_thread))
+        receipt = enqueue_agent_stop(agent, **request)
+        assert receipt["ok"] and receipt["status"] == "accepted"
+        worker, = workers
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+    result, = delivery
+    return result
 
 
 def _bound_agent_tree(tmp_path):
@@ -247,13 +274,12 @@ def test_owner_can_view_steer_stop_and_reopen_terminal_child(tmp_path) -> None:
         }
     )
 
-    stopped = stop_agent(
+    delivery = _stop_and_wait(
         agent,
         scope=scope,
         run_id=child.id,
         operation_id="agent-stop-1",
     )
-    assert stopped["status"] == "cancelled"
     assert agent.subagents.load(grandchild.id).status == "CANCELLED"
     child_authority = agent.subagents.runtime_db.agent_run_for_run_id(child.id)
     grandchild_authority = agent.subagents.runtime_db.agent_run_for_run_id(
@@ -263,7 +289,7 @@ def test_owner_can_view_steer_stop_and_reopen_terminal_child(tmp_path) -> None:
     assert grandchild_authority is not None
     assert child_authority["status"] == "cancelled"
     assert grandchild_authority["status"] == "cancelled"
-    assert stopped["result"]["parent_delivery"]["status"] == "delivered"
+    assert delivery["status"] == "delivered"
     signals = agent.conversation_store.wakes.pending(limit=0)
     assert len(signals) == 1
     assert signals[0].reason == "subagent_runner_finished"
@@ -271,13 +297,14 @@ def test_owner_can_view_steer_stop_and_reopen_terminal_child(tmp_path) -> None:
     assert signals[0].metadata["status"] == "CANCELLED"
     terminal_view = read_agent_view(agent, scope=scope, run_id=child.id)
     assert terminal_view["terminal"] is True
-    replayed_stop = stop_agent(
+    replayed_stop = enqueue_agent_stop(
         agent,
         scope=scope,
         run_id=child.id,
         operation_id="agent-stop-1",
     )
-    assert replayed_stop["status"] == "preserved"
+    assert replayed_stop["status"] == "confirmed"
+    assert replayed_stop["replayed"] is True
     delivered_replay = send_agent_guidance(
         agent,
         scope=scope,
@@ -316,18 +343,16 @@ def test_owner_stop_grandchild_immediately_resumes_waiting_direct_parent(
         record_start,
     )
 
-    stopped = stop_agent(
+    delivery = _stop_and_wait(
         agent,
         scope=scope,
         run_id=grandchild.id,
         operation_id="agent-stop-grandchild-1",
     )
 
-    assert stopped["status"] == "cancelled"
     assert agent.subagents.load(grandchild.id).status == "CANCELLED"
     assert parent_wait_blocks_dispatch(agent.subagents.load(parent.id)) is False
     assert started == [parent.id]
-    delivery = stopped["result"]["parent_delivery"]
     assert delivery["status"] == "delivered"
     assert delivery["parent_run_id"] == parent.id
     assert delivery["resume_requested"] is True
@@ -364,19 +389,17 @@ def test_owner_stop_grandchild_resumes_parent_while_sibling_keeps_running(
         record_start,
     )
 
-    stopped = stop_agent(
+    delivery = _stop_and_wait(
         agent,
         scope=scope,
         run_id=grandchild.id,
         operation_id="agent-stop-grandchild-with-sibling",
     )
 
-    assert stopped["status"] == "cancelled"
     assert agent.subagents.load(grandchild.id).status == "CANCELLED"
     assert agent.subagents.load(sibling.id).status == "RUNNING"
     assert parent_wait_blocks_dispatch(agent.subagents.load(parent.id)) is False
     assert started == [parent.id]
-    delivery = stopped["result"]["parent_delivery"]
     assert delivery["reason"] == "child_attention_required"
     assert delivery["resume_requested"] is True
 

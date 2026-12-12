@@ -33,6 +33,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_corruption_recovery_pending,
 )
 from .models import ObservationEvent
+from .projection_sqlite import close_failed_factory, readonly_rows
 
 # 安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。
 _INSTALLED_MAX_ENTRIES_COUNT = 1024
@@ -126,15 +127,6 @@ class _ObservationReadSnapshotChanged(BlockingIOError):
 
     def __init__(self, message: str = "projection snapshot changed during read"):
         super().__init__(errno.EAGAIN, message)
-
-
-def _close_failed_factory(conn, error):
-    """保留首因与未关闭物理连接，代次门由通用工厂登记而非提前释放。"""
-    try:
-        conn.close()
-    except BaseException as cleanup:
-        error.sqlite_cleanup_error = cleanup
-        error.sqlite_unclosed_factory_connection = conn
 
 
 def _stat_identity(info):
@@ -332,7 +324,7 @@ class ObservationIndex:
                     _remember_schema(self.path, key)
             return conn
         except BaseException as error:
-            _close_failed_factory(conn, error)
+            close_failed_factory(conn, error)
             raise
 
     # LLM: S3-11b：工厂只开连接、设行工厂（固定设置）；busy_timeout（按本次 blocking 与期限）、读事务与 meta 探测都在
@@ -474,13 +466,7 @@ class ObservationIndex:
             conn = None
             with ExitStack() as stack:
                 def connect():
-                    raw = connect_projection_sqlite(self.path, read_only=True, timeout=5, reusable=True)
-                    try:
-                        raw.row_factory = sqlite3.Row
-                        return raw
-                    except BaseException as error:
-                        _close_failed_factory(raw, error)
-                        raise
+                    return readonly_rows(connect_projection_sqlite, self.path, timeout=5)
 
                 schema_ready = False
 

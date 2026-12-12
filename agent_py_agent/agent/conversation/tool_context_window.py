@@ -15,6 +15,7 @@ from ..common.log_redaction import redact_sensitive_value
 from ..memory_archive.tool_output_externalizer import model_visible_tool_parameters
 from ..tooling.output_projection import project_tool_output_body
 from .authority import conversation_transcript_is_authoritative
+from .projection_numbers import nonnegative_int as _nonnegative_int
 
 # 工具上下文窗口默认 48000 字符上限：防止单轮输入过大。
 _DEFAULT_MAX_CHARS = 48_000
@@ -504,15 +505,6 @@ def _positive_max_chars(value: object) -> int:
     except (TypeError, ValueError):
         return _DEFAULT_MAX_CHARS
     return parsed if parsed > 0 else _DEFAULT_MAX_CHARS
-
-
-# LLM: Persisted numeric projections must fail closed to zero and never raise during prompt load.
-# 函数用途: 将工具折叠里的计数规范成非负整数。
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 # LLM: Persisted epoch values are untrusted; NaN/Infinity/negative values must not keep hot

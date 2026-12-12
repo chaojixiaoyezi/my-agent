@@ -27,9 +27,6 @@ from agent_py_agent.agent.conversation.store_wake_attempts import (
     WAKE_REPLAY_PENDING_CONFLICT,
     WakeAttemptStart,
 )
-from agent_py_agent.agent.conversation.store_wake_quarantine_archive import (
-    archive_stale_wake_quarantine,
-)
 from agent_py_agent.agent.conversation.wake_poison import (
     WAKE_POISON_SAME_CAUSE_LIMIT_COUNT,
     WAKE_VERDICT_FAILURE,
@@ -170,7 +167,7 @@ def test_preview_is_read_only_and_confirm_replays_with_an_event(tmp_path, capsys
 def test_refusals_change_nothing(tmp_path):
     agent, store, thread_id = _agent(tmp_path)
     archived = _quarantined(store, thread_id)
-    archive_stale_wake_quarantine(store.storage, current=QUARANTINED_AT + 30 * 86400.0)
+    assert store.gc_stale_ledger_records(now=QUARANTINED_AT + 30 * 86400.0)["archived_wake_quarantine"] == 1
     conflicted = _quarantined(store, thread_id)
     store.storage.wake_signal_path(conflicted).write_text(json.dumps(conflicted.to_dict()), encoding="utf-8")
 

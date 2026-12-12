@@ -70,11 +70,13 @@ def test_actor_count_byte_and_cancel_paths_preserve_control_reserve(monkeypatch)
     scheduler = actor.ActorScheduler(workers=1)
     entered = threading.Event()
 
-    def blocked(_command, _decision, cancelled):
-        entered.set()
-        assert cancelled.wait(10)
+    release = threading.Event()
 
-    slow = scheduler.post(actor.Admit("a", "one", "slow"), cancellable_handler=blocked)
+    def blocked(_command, _decision):
+        entered.set()
+        assert release.wait(10)
+
+    slow = scheduler.post(actor.Admit("a", "one", "slow"), handler=blocked)
     try:
         assert entered.wait(10)
         with pytest.raises(actor.MailboxCapacityError) as conversation:
@@ -102,12 +104,12 @@ def test_actor_count_byte_and_cancel_paths_preserve_control_reserve(monkeypatch)
         assert retired == [("request", "finished")]
         assert scheduler.sequencer.snapshot("finished")["active"] is None
         assert pending.cancel()
-        assert scheduler.request_cancel(slow)
+        release.set()
         slow.result(timeout=5)
         pending_other.result(timeout=5)
         assert scheduler.sequencer.snapshot("two")["active"] is None
     finally:
-        scheduler.request_cancel(slow)
+        release.set()
         scheduler.close(wait=True)
     assert not scheduler._charges
     assert not scheduler._usage

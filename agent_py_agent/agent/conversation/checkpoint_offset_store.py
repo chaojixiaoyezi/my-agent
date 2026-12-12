@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..io.sqlite_scope import scoped_connection, sqlite_connection_factory
+from .projection_sqlite import close_failed_factory
 
 
 def validator_identity(validator):
@@ -83,11 +84,7 @@ class CheckpointOffsetStore:
                         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
                 return conn
             except BaseException as primary:
-                try:
-                    conn.close()
-                except BaseException as cleanup:
-                    primary.sqlite_cleanup_error = cleanup
-                    primary.sqlite_unclosed_factory_connection = conn
+                close_failed_factory(conn, primary)
                 raise
 
         with scoped_connection(self.path, read_only=not write, connect=connect) as conn:

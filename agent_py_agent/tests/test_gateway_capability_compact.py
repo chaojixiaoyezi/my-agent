@@ -16,8 +16,8 @@ from agent_py_agent.agent.capability import decision_recommendation as recommend
 from agent_py_agent.agent.capability.skill_search_tool import SkillSearchTool
 from agent_py_agent.agent.conversation.compact_provider_surface import (
     ConversationCompactModelSurface,
-    conversation_compact_provider_messages,
     conversation_compact_provider_prompt,
+    conversation_compact_provider_source,
     prepare_conversation_compact_provider_surface,
 )
 from agent_py_agent.agent.conversation.native_history import provider_history_messages_from_rows
@@ -84,7 +84,7 @@ def test_compact_preserves_selected_stable_prefix_schema_and_typed_dynamic_cards
     assert dict(prepared.volatile_sections)["prompt.tool_recommendations"] == dict(layout.volatile_sections)["prompt.tool_recommendations"]
     assert "method-059" not in prepared.stable_prompt_prefix
     assert "workspace:method-001" not in prepared.stable_prompt_prefix
-    dynamic = json.dumps(conversation_compact_provider_messages("", 0, [], volatile_sections=prepared.volatile_sections), ensure_ascii=False)
+    dynamic = json.dumps(list(conversation_compact_provider_source("", 0, [], volatile_sections=prepared.volatile_sections)), ensure_ascii=False)
     assert ("workspace:method-001" in dynamic) is (choice is None)
     assert "BODY-ONLY" not in dynamic and "method-059" not in dynamic
     assert str(conversation_compact_provider_prompt(prepared, "压缩要求")).endswith("压缩要求")

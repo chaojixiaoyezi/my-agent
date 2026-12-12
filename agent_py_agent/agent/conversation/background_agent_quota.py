@@ -203,11 +203,3 @@ class BackgroundAgentQuota:
                                    (self.owner_id, identifier))
         except FileNotFoundError:
             return
-
-
-# LLM: 只读业务语义；可推进可丢弃定位索引，不创建线程/任务、不运行模型、不修改生命周期。
-# 函数用途: 向route/TUI等可信宿主调用者提供同Owner真实limit/used/available及覆盖事实。
-def background_agent_quota_summary(host, *, actor):
-    from .background_agents import BackgroundAgentService
-
-    return BackgroundAgentService(host).quota_summary(actor=actor)

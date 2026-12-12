@@ -33,6 +33,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import ModelProfileError
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 
 
 def _fix3_background_supervisor(store):
@@ -2822,7 +2823,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
             "now": 10.0,
         }
     )
-    store.threads.update_summary(thread.thread_id, "创建前安全摘要-银杏31", now=10.25)
+    set_thread_summary(store.threads, thread.thread_id, "创建前安全摘要-银杏31", now=10.25)
     store.messages.append(
         {
             "thread_id": thread.thread_id,
@@ -2872,7 +2873,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
             "now": 13.0,
         }
     )
-    store.threads.update_summary(thread.thread_id, "后来污染摘要-红杉99", now=14.0)
+    set_thread_summary(store.threads, thread.thread_id, "后来污染摘要-红杉99", now=14.0)
     store.messages.append(
         {
             "thread_id": thread.thread_id,
@@ -6735,7 +6736,7 @@ def test_failed_policy_run_records_backoff_and_retires_after_three(tmp_path) -> 
     assert retired.enabled is False
     assert retired.metadata["failure_count"] == 3
     assert retired.metadata["retired_at"] == 50.0
-    assert retired.policy_id not in {p.policy_id for p in store.progress.due(now=60.0)}
+    assert retired.policy_id not in {p.policy_id for p in store.progress.list(enabled_only=True) if p.next_due_at <= 60.0}
 
 
 # LLM: 测试替身，只在 generate 抛出给定的 typed 供应异常；不联网、不读配置。
@@ -6806,7 +6807,7 @@ def test_environment_fault_policy_runs_never_count_toward_retirement(tmp_path, e
         after = store.progress.load(policy.policy_id)
         assert after is not None and after.enabled is True
         assert "failure_count" not in after.metadata and "retired_at" not in after.metadata
-    assert policy.policy_id in {p.policy_id for p in store.progress.due(now=60.0)}
+    assert policy.policy_id in {p.policy_id for p in store.progress.list(enabled_only=True) if p.next_due_at <= 60.0}
 
 
 def test_successful_policy_run_resets_failure_accounting(tmp_path) -> None:

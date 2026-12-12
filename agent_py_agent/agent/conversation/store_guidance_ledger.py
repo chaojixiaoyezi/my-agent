@@ -213,6 +213,35 @@ class GuidanceLedger:
     # 函数用途: 维持该原账本步骤；到期保已提交事实并让原调用方门外处理，不回滚或重放模型。
     def ensure_queue_entry(self, entry: GuidanceEntry, *, blocking: bool = True, deadline: float | None = None) -> None:
         self._pending.ensure_queue_entry(entry, blocking=blocking, deadline=deadline)
+
+    def validate_batch_receipts(self, items, *, label: str, validate) -> None:
+        # 逐条在原回执锁内核验，任何错误均先释放锁再退出批次。
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise DataCorruptionError(f"conversation guidance {label} item is invalid")
+            guidance_id = str(item.get("guidance_id") or "").strip()
+            dedupe_key = str(item.get("dedupe_key") or "").strip()
+            if not guidance_id or guidance_id in seen_ids:
+                raise DataCorruptionError(f"conversation guidance {label} item id conflicts")
+            seen_ids.add(guidance_id)
+            if not dedupe_key:
+                continue
+            if dedupe_key in seen_keys:
+                raise DataCorruptionError(f"conversation guidance {label} receipt key conflicts")
+            seen_keys.add(dedupe_key)
+            receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
+            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
+            with locked_file_transition(transition):
+                receipt = self.read_receipt(receipt_path)
+                metadata = (
+                    receipt.entry.metadata
+                    if receipt is not None and isinstance(receipt.entry.metadata, dict)
+                    else {}
+                )
+                validate(guidance_id, receipt, metadata)
+
     # LLM: GuidanceLedger：原子更新原送达索引；这是内部无幂等消息的退休事实，不能替代幂等回执的消费确认。
     # 函数用途: 原子更新非幂等内部消息的送达投影，并供确认批次修复使用。
     def mark_delivered(
@@ -223,13 +252,6 @@ class GuidanceLedger:
             return
         delivered_at = now if now is not None else time.time()
         self._pending.mark_delivered(ids, delivered_at)
-
-    # LLM: GuidanceLedger：送达索引是投影；保留旧无效数值的忽略语义，不在读取时推进消费状态。
-    # 函数用途: 读取已有送达索引，忽略不可解析的旧数值，不推进回执状态。
-    # LLM: 原默认blocking=True/deadline=None保持；短窗显式False贯通原JSON/JSONL锁，拿锁/读后/下一副作用前核同一预算，不将busy视为空。
-    # 函数用途: 维持该原账本步骤；到期保已提交事实并让原调用方门外处理，不回滚或重放模型。
-    def read_delivered(self, *, blocking: bool = True, deadline: float | None = None) -> dict[str, float]:
-        return self._pending.all_delivered(blocking=blocking, deadline=deadline)
 
     # LLM: GuidanceLedger：改绑只覆盖同键、同旧回合的输入反查；修改须联测恢复中断后的索引修复。
     # 函数用途: 同步更新普通消息回执的反向索引，保证恢复后查询指向新的子代理 attempt。

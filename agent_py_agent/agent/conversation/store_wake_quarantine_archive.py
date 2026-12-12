@@ -24,23 +24,6 @@ from .store_layout import ConversationStorage
 WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS = 14 * 24 * 3600
 
 
-# LLM: 只在账本整理周期（ConversationStore.gc_stale_ledger_records）调用；逐条独立，一条失败或撞名不影响其它条。
-#   返回实际移动的文件数（记录、坏账留档、读不出的信封各算一个）。不读 replayed/，不删除任何文件。
-# 函数用途: 把超过保留期的唤醒结案记录与两类留档移进 quarantine/archive/；会移动文件。
-def archive_stale_wake_quarantine(
-    storage: ConversationStorage, *, current: float, retention_seconds: float = WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS,
-) -> int:
-    archive = storage.wake_quarantine_archive_dir
-    moved = sum(_archive_record(storage, path, current, retention_seconds)
-                for path in _json_files(storage.wake_quarantine_dir))
-    moved += sum(_archive_loose(path, archive / "unreadable" / path.name, current, retention_seconds)
-                 for path in _json_files(storage.wake_quarantine_unreadable_dir))
-    moved += sum(_archive_loose(path, archive / "ledger" / path.name, current, retention_seconds)
-                 for path in _json_files(storage.wake_quarantine_ledger_dir)
-                 if not (storage.wake_quarantine_dir / path.name).exists())
-    return moved
-
-
 # LLM: 在这条唤醒的结案锁里重读记录再判断，避免与并发的结案或重放交错；文件名不是合法唤醒 ID 的杂项文件不碰。
 #   记录移走后再移它的坏账留档（有才移），两者都在同一把锁里。
 # 函数用途: 判断一条顶层结案记录是否超过保留期，超过就连同坏账留档一起移进归档；返回移动的文件数。
@@ -108,12 +91,6 @@ def _file_settled_at(path: Path) -> float:
     return max(stat.st_mtime, stat.st_ctime)
 
 
-# LLM: 只列顶层普通文件，不递归：archive/、replayed/、unreadable/、ledger/ 这些子目录由调用方分别处理。
-# 函数用途: 列出一个目录顶层的 JSON 文件（目录不存在时为空），不含子目录。
-def _json_files(directory: Path) -> list[Path]:
-    return sorted(path for path in directory.glob("*.json") if path.is_file()) if directory.is_dir() else []
-
-
 # LLM: 管理员显式撤销一条已结案唤醒：在它自己的结案锁里把结案记录（或读不出的信封留档）原样移进 archive/，坏账留档一并移走，
 #   再写 archive/dismissed/<id>.json 回执；从不写回 pending、不执行它。归档后重放按 WAKE_REPLAY_ARCHIVED 拒绝，同键再发布
 #   返回原结案信号，后续由会话侧账留存通道照常清理。归档位置已有同名文件时不覆盖、不写回执。
@@ -148,6 +125,5 @@ def dismiss_quarantined_wake(storage: ConversationStorage, wake_signal_id: str, 
 
 __all__ = [
     "WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS",
-    "archive_stale_wake_quarantine",
     "dismiss_quarantined_wake",
 ]

@@ -24,7 +24,6 @@ from agent_py_agent.agent.conversation.store_wake_attempts import (
 )
 from agent_py_agent.agent.conversation.store_wake_quarantine_archive import (
     WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS,
-    archive_stale_wake_quarantine,
 )
 from agent_py_agent.agent.conversation.wake_poison import (
     WAKE_POISON_SAME_CAUSE_LIMIT_COUNT,
@@ -67,8 +66,8 @@ def test_records_move_only_after_fourteen_days_by_quarantined_at(tmp_path):
     _quarantine(store, young, at=QUARANTINED_AT + 2 * DAY)
     current = QUARANTINED_AT + WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS + 1.0
 
-    assert archive_stale_wake_quarantine(store.storage, current=QUARANTINED_AT + WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS) == 0
-    assert archive_stale_wake_quarantine(store.storage, current=current) == 1
+    assert store.gc_stale_ledger_records(now=QUARANTINED_AT + WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS)["archived_wake_quarantine"] == 0
+    assert store.gc_stale_ledger_records(now=current)["archived_wake_quarantine"] == 1
 
     assert not store.storage.wake_quarantine_path(old.wake_signal_id).exists()
     assert json.loads(store.storage.wake_quarantine_archive_path(old.wake_signal_id).read_text())["wake_signal_id"] \
@@ -88,9 +87,9 @@ def test_a_preserved_corrupt_ledger_moves_with_its_record_and_not_before(tmp_pat
     _quarantine(store, signal, decision=ledger_corrupt_decision())
     preserved = store.storage.wake_quarantine_ledger_path(signal.wake_signal_id)
     archived_ledger = store.storage.wake_quarantine_archive_dir / "ledger" / preserved.name
-    assert archive_stale_wake_quarantine(store.storage, current=QUARANTINED_AT + DAY) == 0
+    assert store.gc_stale_ledger_records(now=QUARANTINED_AT + DAY)["archived_wake_quarantine"] == 0
     # 记录按结案时间已满 14 天；坏账按文件时间（真实时间）还很新，只能是随记录一起移过去的。
-    assert archive_stale_wake_quarantine(store.storage, current=QUARANTINED_AT + 15 * DAY) == 2
+    assert store.gc_stale_ledger_records(now=QUARANTINED_AT + 15 * DAY)["archived_wake_quarantine"] == 2
     assert archived_ledger.read_bytes() == b"\x00 corrupt ledger" and not preserved.exists()
     assert store.storage.wake_quarantine_archive_path(signal.wake_signal_id).exists()
 
@@ -105,7 +104,7 @@ def test_a_young_record_keeps_its_old_looking_ledger_in_place(tmp_path):
     # 记录按结案时间只有 1 天；坏账按文件时间已有 30 天，但它有记录对应，只能随记录一起走。
     _quarantine(store, signal, at=current - DAY, decision=ledger_corrupt_decision())
 
-    assert archive_stale_wake_quarantine(store.storage, current=current) == 0
+    assert store.gc_stale_ledger_records(now=current)["archived_wake_quarantine"] == 0
     assert store.storage.wake_quarantine_ledger_path(signal.wake_signal_id).exists()
 
 
@@ -124,8 +123,8 @@ def test_loose_files_use_max_mtime_ctime(tmp_path):
     os.utime(unreadable, (now - 30 * DAY, now - 30 * DAY))
     assert store.wakes.attempts.quarantined_count() == 1, "读不出的信封留档也算已结案"
 
-    assert archive_stale_wake_quarantine(store.storage, current=now + 13 * DAY) == 0
-    assert archive_stale_wake_quarantine(store.storage, current=now + 15 * DAY) == 2
+    assert store.gc_stale_ledger_records(now=now + 13 * DAY)["archived_wake_quarantine"] == 0
+    assert store.gc_stale_ledger_records(now=now + 15 * DAY)["archived_wake_quarantine"] == 2
     assert (store.storage.wake_quarantine_archive_dir / "unreadable" / unreadable.name).read_bytes() == b"{broken envelope"
     assert (store.storage.wake_quarantine_archive_dir / "ledger" / "wake-orphan.json").read_bytes() == b"orphan ledger"
     assert store.wakes.attempts.quarantined() == ([], []) and store.wakes.attempts.quarantined_count() == 0
@@ -139,8 +138,8 @@ def test_an_unreadable_top_level_record_falls_back_to_file_time(tmp_path):
     record.write_text("{not json", encoding="utf-8")
     now = time.time()
 
-    assert archive_stale_wake_quarantine(store.storage, current=now + 13 * DAY) == 0
-    assert archive_stale_wake_quarantine(store.storage, current=now + 15 * DAY) == 1
+    assert store.gc_stale_ledger_records(now=now + 13 * DAY)["archived_wake_quarantine"] == 0
+    assert store.gc_stale_ledger_records(now=now + 15 * DAY)["archived_wake_quarantine"] == 1
     assert store.storage.wake_quarantine_archive_path(signal.wake_signal_id).read_text(encoding="utf-8") == "{not json"
 
 
@@ -156,7 +155,7 @@ def test_replayed_history_collisions_and_stray_files_are_left_alone(tmp_path):
     stray = store.storage.wake_quarantine_dir / "not a wake id!.json"
     stray.write_text("{}", encoding="utf-8")
 
-    assert archive_stale_wake_quarantine(store.storage, current=time.time() + 30 * DAY) == 0
+    assert store.gc_stale_ledger_records(now=time.time() + 30 * DAY)["archived_wake_quarantine"] == 0
     history = store.storage.wake_replayed_dir / replayed_signal.wake_signal_id / "1.json"
     assert history.exists(), "replayed/ 是重放次数的唯一权威，不能被归档"
     assert occupied.read_text(encoding="utf-8") == '{"keep": true}'
@@ -167,7 +166,7 @@ def test_archiving_keeps_publication_semantics_and_blocks_replay(tmp_path):
     store = _store(tmp_path)
     signal = _raise(store, key="stask-1:body")
     _quarantine(store, signal)
-    assert archive_stale_wake_quarantine(store.storage, current=QUARANTINED_AT + 15 * DAY) == 1
+    assert store.gc_stale_ledger_records(now=QUARANTINED_AT + 15 * DAY)["archived_wake_quarantine"] == 1
 
     again = _raise(store, key="stask-1:body")
     assert again.wake_signal_id == signal.wake_signal_id and again.status == WAKE_STATUS_FAILED_PERMANENTLY
@@ -184,7 +183,7 @@ def test_an_archived_unreadable_envelope_is_refused_as_archived(tmp_path):
     signal = _raise(store)
     store.storage.wake_signal_path(signal).write_bytes(b"{broken envelope")
     _quarantine(store, signal)
-    assert archive_stale_wake_quarantine(store.storage, current=time.time() + 15 * DAY) == 1
+    assert store.gc_stale_ledger_records(now=time.time() + 15 * DAY)["archived_wake_quarantine"] == 1
 
     replay = store.wakes.attempts.replay(signal.wake_signal_id, now=time.time())
     assert (replay.ok, replay.error_code) == (False, WAKE_REPLAY_ARCHIVED)

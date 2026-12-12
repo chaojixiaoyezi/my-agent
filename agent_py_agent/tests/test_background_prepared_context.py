@@ -13,6 +13,7 @@ from agent_py_agent.agent.conversation.history_seed import (
     seed_text_messages,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 
 
 def _setup(tmp_path):
@@ -150,8 +151,7 @@ def test_detached_history_rejects_summary_created_after_task(tmp_path):
         "status": "active", "work_kind": "goal", "work_name": "saved-A",
         "cancellation_scope": "detached", "now": 100.0,
     })
-    later_thread = store.threads.update_summary(
-        thread.thread_id, "未来兄弟任务摘要", now=200.0
+    later_thread = set_thread_summary(store.threads, thread.thread_id, "未来兄弟任务摘要", now=200.0
     )
     result = history_module.background_conversation_history_seed(
         agent, store, later_thread, _request(thread, task_id="task-A")

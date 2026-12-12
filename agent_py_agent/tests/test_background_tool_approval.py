@@ -14,10 +14,10 @@ from agent_py_agent.agent.contracts.tool_approval import (
 from agent_py_agent.agent.conversation.agent_activity import BackgroundMainActivitySink
 from agent_py_agent.agent.conversation.agent_control import (
     AgentControlError,
+    enqueue_agent_stop,
     read_agent_view,
     resolve_agent_permission,
     send_agent_guidance,
-    stop_agent,
 )
 from agent_py_agent.agent.conversation.agent_tool_approval import list_pending_agent_tool_approvals
 from agent_py_agent.agent.core import SimpleAgent
@@ -296,7 +296,7 @@ def test_background_approval_rejects_modified_request(background):
 @pytest.mark.parametrize("operation, extra", [
     (read_agent_view, {}),
     (send_agent_guidance, {"message": "继续工作", "message_id": "message-control"}),
-    (stop_agent, {"operation_id": "stop-control"}),
+    (enqueue_agent_stop, {"operation_id": "stop-control"}),
 ])
 def test_main_approval_does_not_open_child_control_endpoints(background, operation, extra):
     ctx = background

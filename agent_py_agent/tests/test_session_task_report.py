@@ -14,7 +14,6 @@ from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.session_task_report import (
     TaskTurnOutcome,
     close_out_turn,
-    outcome_from_error,
     report_task_result,
     task_for_turn,
 )
@@ -124,12 +123,6 @@ def test_report_requires_a_real_sender(tmp_path) -> None:
     agent = _agent(tmp_path)
 
     assert report_task_result(agent, {"task_id": "stask-1", "status": "done"}) is False
-
-
-def test_outcome_from_error_maps_terminal_state() -> None:
-    assert outcome_from_error(None) is True
-    assert outcome_from_error(ValueError("boom")) is False
-    assert outcome_from_error(None, interrupted=True) is False
 
 
 def test_reported_message_is_json_safe_structured_text(tmp_path) -> None:

@@ -152,13 +152,12 @@ def test_model_cannot_complete_an_objective_edited_since_its_request(tmp_path):
 
 
 def test_stop_child_pauses_only_its_own_goal(tmp_path):
-    from agent_py_agent.agent.conversation.agent_control import stop_agent
+    from agent_py_agent.tests.test_gateway_agent_control_service import _stop_and_wait
 
     agent, scope, child = _bound_agent_tree(tmp_path)
     goal = agent.conversation_store.goals.create({"thread_id": child.agent_thread_id,
                                                 "task_id": child.id, "objective": "子代理的长目标"})
-    stopped = stop_agent(agent, scope=scope, run_id=child.id, operation_id="stop-child-goal")
-    assert stopped["ok"] is True
+    _stop_and_wait(agent, scope=scope, run_id=child.id, operation_id="stop-child-goal")
     assert agent.conversation_store.goals.load(goal.thread_id).status == "paused"
 
 

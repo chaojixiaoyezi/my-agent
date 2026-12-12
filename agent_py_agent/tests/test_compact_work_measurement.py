@@ -152,11 +152,11 @@ def measure_compaction(agent, thread, monkeypatch, rows: int = 20_000):
 
 
 def install_scan_counters(monkeypatch, counts, count):
-    from agent_py_agent.agent.conversation import message_selection, store_messages
+    from agent_py_agent.agent.conversation import store_messages
     from agent_py_agent.agent.conversation.message_replay import MessageSnapshotRows
 
     validate, entries = store_messages._validate_all, store_messages._validated_entries
-    scan, replay = message_selection.scan_message_snapshot, MessageSnapshotRows.__iter__
+    replay = MessageSnapshotRows.__iter__
 
     def measured_validate(path):
         result = validate(path)
@@ -178,17 +178,11 @@ def install_scan_counters(monkeypatch, counts, count):
     def measured_entries(*args):
         return counted_iterator(entries(*args), args[2])
 
-    def measured_scan(*args, **kwargs):
-        result = scan(*args, **kwargs)
-        counts['full_parse_passes'] += 1
-        return result
-
     def measured_replay(rows):
         return counted_iterator(replay(rows), len(rows))
 
     monkeypatch.setattr(store_messages, '_validate_all', measured_validate)
     monkeypatch.setattr(store_messages, '_validated_entries', measured_entries)
-    monkeypatch.setattr(message_selection, 'scan_message_snapshot', measured_scan)
     monkeypatch.setattr(MessageSnapshotRows, '__iter__', measured_replay)
 
 

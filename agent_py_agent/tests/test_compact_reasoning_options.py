@@ -325,8 +325,8 @@ def _live_compact_provider_context() -> SimpleNamespace:
     from agent_py_agent.agent.backends.tool_ir import UserTurn
     from agent_py_agent.agent.conversation.compact_provider_surface import (
         ConversationCompactProviderSurface,
-        conversation_compact_provider_messages,
         conversation_compact_provider_prompt,
+        conversation_compact_provider_source,
     )
     from agent_py_agent.agent.memory_archive.compact_semantic_summary import _live_summary_prompt
 
@@ -341,9 +341,9 @@ def _live_compact_provider_context() -> SimpleNamespace:
         volatile_sections=(("prompt.tool_recommendations", "动态工具说明"),),
     )
     provider_prompt = conversation_compact_provider_prompt(surface, "")
-    provider_history = conversation_compact_provider_messages(
+    provider_history = list(conversation_compact_provider_source(
         "", 0, (), volatile_sections=surface.volatile_sections,
-    )
+    ))
     messages = [
         *provider_history,
         *AnthropicMessageAdapter().to_provider_messages(history),

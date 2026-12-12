@@ -24,6 +24,7 @@ from .background_transcript import (
     BACKGROUND_TRANSCRIPT_EVENT_PHASES,
     BACKGROUND_TRANSCRIPT_SCHEMA,
 )
+from .projection_numbers import int_or_zero as _safe_int
 from .store_io import read_jsonl_tail_report
 
 AGENT_TRANSCRIPT_MAX_EVENTS = 1024
@@ -266,16 +267,6 @@ def _valid_agent_transcript_row(row: object, run_id: str) -> bool:
         and isinstance(row.get("payload"), dict)
         and _safe_int(row.get("seq")) > 0
     )
-
-
-# LLM: Cursor coercion affects display pagination only and never writes a
-# lifecycle field, so malformed values safely become zero.
-# 函数用途: 将展示游标规范成整数。
-def _safe_int(value: object) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 __all__ = [

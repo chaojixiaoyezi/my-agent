@@ -35,7 +35,6 @@ from agent_py_agent.agent.conversation.compact_landmarks import (
     carry_live_landmarks,
     landmark_options,
     semantic_summary_text,
-    summary_with_conversation_landmarks,
 )
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
 from agent_py_agent.agent.conversation.compact_provider_surface import (
@@ -56,6 +55,7 @@ from agent_py_agent.agent.tooling.host_output_redaction import (
     turn_credential_redaction,
 )
 from agent_py_agent.tests._tool_runtime_harness import canonical_history_call
+from agent_py_agent.tests.support.conversation_fixtures import summary_with_conversation_landmarks
 
 
 # 函数用途: 造一条用户消息行。

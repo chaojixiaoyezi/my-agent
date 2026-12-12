@@ -1120,45 +1120,6 @@ def _record_verified_append(path, cache_key, index, before, entry, manifest, ded
         _publish_dedupe_index(cache_key, index)
 
 
-# LLM: 固定LF尾界内严格解析，空白仍计hash；可选地址visitor只生成临时引用，原inode及取消在读取边界检查。
-# 函数用途: 不保存全量正文地扫描canonical消息及原行地址，坏行、截断或换文件拒绝整个来源。
-def scan_message_snapshot(path: Path, thread_id: str, through: int, visitor, *, address_visitor=None,
-                          expected_identity=None, interrupt_check=None) -> str:
-    import hashlib
-
-    from .compact_guard import raise_if_compact_interrupted
-
-    raise_if_compact_interrupted(interrupt_check)
-    digest = hashlib.sha256()
-    try:
-        handle = path.open("rb")
-    except FileNotFoundError:
-        if through == 0:
-            return digest.hexdigest()
-        raise
-    with handle:
-        stat = os.fstat(handle.fileno())
-        if expected_identity is not None and expected_identity != (stat.st_dev, stat.st_ino):
-            raise message_source_changed(thread_id, "canonical message source changed during selection",
-                                         invariant="stable_source_during_selection")
-        _validate_boundary(handle, through, handle.seek(0, 2))
-        handle.seek(0)
-        while handle.tell() < through:
-            raise_if_compact_interrupted(interrupt_check)
-            offset = handle.tell()
-            line = handle.readline(through - handle.tell())
-            if not line.endswith(b"\n"):
-                raise DataCorruptionError("canonical transcript truncated during source scan")
-            digest.update(line)
-            entry = _message_from_line(line, thread_id, skip_blank=True)
-            if entry is not None:
-                visitor(entry)
-                if address_visitor is not None:
-                    address_visitor(entry, offset, len(line), hashlib.sha256(line).digest())
-            del entry, line
-        raise_if_compact_interrupted(interrupt_check)
-    return digest.hexdigest()
-
 
 # LLM: 只封印逻辑布局及已提交前缀；设备号不进入代次摘要，读口不写修复。
 # 函数用途: 计算可跨启动验证的轮转身份，不把物理挂载身份持久化为授权。

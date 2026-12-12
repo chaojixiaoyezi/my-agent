@@ -10,6 +10,8 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 
+from .projection_numbers import nonnegative_int as _nonnegative_int
+
 CONVERSATION_COMPACT_PROGRESS_SCHEMA = "conversation_compaction_progress.v1"
 
 COMPACT_SOURCE_TRANSCRIPT = "conversation_transcript"
@@ -178,16 +180,6 @@ def _safe_error_code(value: object) -> str:
     return "".join(
         character if character.isalnum() else "_" for character in str(value or "").upper()
     )[:96].strip("_")
-
-
-# LLM: Numeric display fields accept ordinary JSON scalars but never raise across
-# the projection boundary; negative and malformed values collapse to zero.
-# 函数用途: 把进度计数安全转成非负整数。
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 __all__ = [
