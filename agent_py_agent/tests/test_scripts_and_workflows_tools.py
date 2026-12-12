@@ -946,12 +946,15 @@ def test_script_cancellation_reaps_own_process_group_and_preserves_other_run(tmp
 
 
 @pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/ou_fixture'])
-def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner):
+@pytest.mark.parametrize('network_enabled', [True, False], ids=['default', 'no-network'])
+def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner, network_enabled):
     from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
     from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
     from agent_py_agent.tests.test_tool_operation_idempotency import _registry
 
-    tool = api[0](tmp_path / 'owners' / owner)
+    home = tmp_path / 'owners' / owner
+    tool = api[0](home) if network_enabled else api[0](home, runner=ScriptRunner(home, network_enabled=False))
     register(tool, code='print("plain text")')
     registry = _registry(tmp_path, LocalStore(tmp_path / 'operations.db', enable_fts=False), tool, owner_id=owner)
     ok_plain = execute_approved_registry_test_call(registry, 'scripts', {'action': 'run', 'script_id': 'collect'})
@@ -963,11 +966,18 @@ def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner):
         registry, 'scripts', {'action': 'run', 'script_id': 'collect_fail'}, call_id='test-call-fail'
     )
     assert result.handler_executed and not result.ok, result.output
-    receipt = result.metadata['handler_details']
+    public = json.loads(result.output)
+    receipt = result.metadata['handler_details'] if network_enabled else public
     assert receipt['exit_code'] == 2 and receipt['error_code'] == 'SCRIPT_EXIT_NONZERO'
-    assert result.reported_error_code == json.loads(result.output)['reported_error_code'] == 'SCRIPT_EXIT_NONZERO'
-    assert result.effect_outcome == receipt['effect_outcome'] == 'unknown'
-    assert result.error_code == 'TOOL_OPERATION_OUTCOME_UNKNOWN' and not result.retryable
+    if network_enabled:
+        assert result.reported_error_code == public['reported_error_code'] == 'SCRIPT_EXIT_NONZERO'
+        assert result.effect_outcome == receipt['effect_outcome'] == 'unknown'
+        assert result.error_code == 'TOOL_OPERATION_OUTCOME_UNKNOWN' and not result.retryable
+        assert receipt['escalation_context']['effect_basis'] == 'undetermined'
+    else:
+        assert result.error_code == 'SCRIPT_EXIT_NONZERO'
+        assert receipt['effect_outcome'] == result.effect_outcome == 'failed'
+        assert receipt['escalation_context']['effect_basis'] == 'sandbox_no_network'
 
 
 def test_scripts_list_keeps_readable_scripts_when_one_record_is_broken(tmp_path):
