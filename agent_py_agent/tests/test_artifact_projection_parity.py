@@ -46,3 +46,29 @@ def test_bounded_registry_refs():
         assert selected[0] is not first and selected[1] is not second
         with pytest.raises(TypeError):
             project(rows, limit=None)
+
+
+def test_heading_prefixes():
+    from agent_py_agent.agent.contracts.artifact_structured_contracts import (
+        _normalized_markdown_heading as artifact,
+    )
+    from agent_py_agent.agent.contracts.gates.document_content import (
+        _normalized_markdown_heading as gate,
+    )
+
+    for value, expected in (
+        (" 第三章：IV、2.3） Straße ", "strasse"),
+        ("一、 第一节Ａ B", "ａb"),
+        ("１２.３： 标 题", "标题"),
+        ("", ""),
+        (None, ""),
+    ):
+        assert artifact(value) == gate(value) == expected
+
+    class InvalidHeading:
+        def __str__(self):
+            raise ValueError("invalid heading")
+
+    for normalize in artifact, gate:
+        with pytest.raises(ValueError):
+            normalize(InvalidHeading())

@@ -8,6 +8,7 @@ from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from ...common.value_parsing import sequence_strings
+from ..artifact_structured_contracts import _normalized_markdown_heading
 from ..recovery import RecoveryAction
 from .models import GateDecision, GateFinding
 
@@ -236,27 +237,6 @@ def _placeholder_ratio(text: str, tokens: list[str]) -> tuple[float, list[str]]:
     return chars / total, hits
 
 
-_LEADING_MARKDOWN_SECTION_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:[一二三四五六七八九十百千]+|[IVXLCDM]+)\s*[、.．:：)）\\-]\s*"
-    r"|(?:第\s*[一二三四五六七八九十百千0-9]+\s*[章节部篇]?)\s*[、.．:：)）\\-]?\s*"
-    r"|(?:\d+(?:\.\d+)*)\s*[、.．:：)）\\-]?\s*"
-    r")",
-    re.I,
-)
-
-
-def _normalized_markdown_heading(value: str) -> str:
-    text = str(value or "").strip()
-    previous = ""
-    while text and text != previous:
-        previous = text
-        text = _LEADING_MARKDOWN_SECTION_RE.sub("", text).strip()
-    text = re.sub(r"\s+", "", text)
-    text = re.sub(r"[、,，.．:：;；\\-—_（）()\\[\\]【】]+", "", text)
-    return text.casefold()
-
-
 def _int_value(value: object, *, default: int = 0) -> int:
     try:
         return int(value)
@@ -281,7 +261,6 @@ __all__ = [
 
 
 # ---- 原 document/content_extractors.py 并入 ----
-import re
 import zipfile
 from dataclasses import dataclass
 from html import unescape
