@@ -1,5 +1,7 @@
 """输入维护独立归还已确认的入箱票据，不等下一次拒绝。"""
 
+import subprocess
+import sys
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -63,6 +65,12 @@ def test_failed_claim_refund_wakes_and_frees_before_probe(dispatcher, monkeypatc
         attempts.append(args[1])
         raise BlockingIOError
 
+    def busy_proof(path):
+        if path == paths.processing / pending.name:
+            raise OSError
+        return regular(path)
+
+    regular = inbox._is_regular
     lanes = loops._DispatcherMaintenanceLanes(dispatcher)
     woken = []
 
@@ -73,7 +81,10 @@ def test_failed_claim_refund_wakes_and_frees_before_probe(dispatcher, monkeypatc
                 claim = queue_service.claim_request(paths, pending)
             woken.append(lanes._reconcile_wake.is_set())
             assert claim is not None and _stock(paths) == stock
-            dispatcher._reconcile_lane_step()
+            # 在途文件不可读时，仍须保留票据并等待终态唤醒。
+            with monkeypatch.context() as patch:
+                patch.setattr(inbox, "_is_regular", busy_proof)
+                dispatcher._reconcile_lane_step()
             assert _stock(paths) == stock
             lanes._reconcile_wake.clear()
             _finish(paths, claim)
@@ -101,7 +112,16 @@ def test_periodic_reconciliation_needs_confirmed_terminal_and_current_ticket(dis
         claim = queue_service.claim_request(paths, pending)
     _stock(paths, expire=True)
     dispatcher._reconcile_lane_step()
-    assert _stock(paths) == stock and claim.path.exists()
+    assert not _stock(paths) and claim.path.exists()
+    # 回队另行计费，用新票验证没有终态持久确认时不能归还。
+    claim.path.replace(pending)
+    assert inbox.track_gateway_inbox_requeue(paths, payload)
+    requeued = _stock(paths)
+    assert requeued[0][0] != stock[0][0]
+    stock = requeued
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_service, "release_gateway_inbox", lambda *_: None)
+        claim = queue_service.claim_request(paths, pending)
     terminal = _finish(paths, claim)
     marker = terminal_confirmation_path(terminal)
     saved = marker.read_bytes()
@@ -143,3 +163,38 @@ def test_aborted_return_survives_busy_first_maintenance_slice(dispatcher, monkey
     assert _stock(paths) and ticket in inbox._ABORTED_TICKETS
     dispatcher._reconcile_lane_step()
     assert not _stock(paths) and ticket not in inbox._ABORTED_TICKETS
+
+
+@pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_example")],
+                         ids=["local-main", "feishu"])
+@pytest.mark.parametrize("state", ["processing", "orphan"])
+def test_first_due_pass_restores_saturated_admission(dispatcher, monkeypatch, owner, state):
+    paths = dispatcher.paths
+    payload = _request(owner)
+    if state == "processing":
+        pending = write_gateway_request(paths, payload)
+
+        def busy(*args):
+            raise BlockingIOError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox, "_remove", busy)
+            claim = queue_service.claim_request(paths, pending)
+        assert claim is not None and claim.path.exists() and not pending.exists()
+    else:
+        # 持久预约后、首次写文件前退出。使用已经回收的本次子进程身份。
+        with inbox.reserve_gateway_inbox(paths, payload, source="request"):
+            pass
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            assert child.wait() == 0
+        with inbox._connect(paths) as conn:
+            conn.execute("UPDATE inbox_reservations SET pid=?, process_start=NULL", (child.pid,))
+
+    original = _stock(paths, expire=True)
+    assert original
+    dispatcher._reconcile_lane_step()
+    after_step = _stock(paths)
+    assert write_gateway_request(paths, dict(payload, id="next")).exists()
+    assert not after_step and _stock(paths)[0][0] != original[0][0]
+    if state == "processing":
+        assert claim.path.exists()

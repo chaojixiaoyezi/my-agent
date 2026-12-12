@@ -499,7 +499,7 @@ def _matches_reservation(payload: dict, request_id: str, owner: str) -> bool:
     ) == owner
 
 
-def _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline, *, maintenance=False):
+def _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline):
     from .input_delivery_service import read_gateway_input_receipt
     from .io import gateway_request_deadline_scope, read_json_snapshot
     from .response_renderer import read_gateway_terminal_envelope_report
@@ -509,8 +509,6 @@ def _reservation_left_inbox(paths, request_id, owner, source, pid, started, tick
         return False
     processing = paths.processing / name
     if _is_regular(processing):
-        if maintenance:
-            return False  # 主动核账不能仅凭在途文件推断已完成。
         report = read_json_snapshot(processing, deadline=deadline)
         return not report.load_error and _matches_reservation(report.payload, request_id, owner)
 
@@ -538,7 +536,7 @@ def _reservation_left_inbox(paths, request_id, owner, source, pid, started, tick
 
     with _ABORTED_TICKETS_LOCK:
         aborted = ticket in _ABORTED_TICKETS
-    return aborted or (not maintenance and _original_process_is_gone(pid, started))
+    return aborted or _original_process_is_gone(pid, started)
 
 
 def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -> float | None:
@@ -607,9 +605,8 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
         if time.monotonic() >= deadline:
             break
         try:
-            args = paths, request_id, owner, source, pid, started, ticket, deadline
-            transitioned = (_reservation_left_inbox(*args, maintenance=True) if maintenance
-                            else _reservation_left_inbox(*args))
+            # 领取即退出待领额度，主动维护和拒绝复核共用同一组凭据。
+            transitioned = _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline)
             # 状态读取期间可能回队，写入时仍须按原票据做 CAS。
             transitioned = transitioned and not _is_regular(paths.inbox / f"{request_id}.json")
         except (OSError, ValueError, DataCorruptionError, sqlite3.Error):
