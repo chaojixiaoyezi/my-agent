@@ -49,6 +49,7 @@ from .models import (
     EffectResolverPolicy,
     ResourceScopePolicy,
     ToolAvailability,
+    ToolDeclaration,
     ToolHandlerOutcome,
     ToolInvocationContext,
     ToolModelHints,
@@ -1771,7 +1772,8 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
             continue
         if surface_eager_tool:
             surface_eager.add(name)
-        spec = getattr(tool, "model_spec", None)
+        declaration = ToolDeclaration(tool)
+        spec = declaration.model_spec
         exposure = getattr(tool, "exposure", None)
         # B1-R3：工具类显式声明 hidden_when_unavailable=True 时（结构属性，不看名字或原因文案），不可用就整体不进
         # 本次快照：目录、不可用列表、self_context 与 tool_search 都看不到它的名字/类别/原因；其它工具的不可用诊断不变。
@@ -1821,16 +1823,16 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
         if not availability.available:
             unavailable.append((name, availability.error_code or "TOOL_UNAVAILABLE", availability.reason))
             continue
-        runtime = _snapshot_runtime(name, tool, availability, regime)
+        runtime = _snapshot_runtime(name, declaration, availability, regime)
         if declared_actions and len(effective_actions) < len(declared_actions):
             narrowed_spec = (
                 spec
-                if (runtime.model_spec is getattr(tool, "model_spec", None)
+                if (runtime.model_spec is declaration.model_spec
                     and tool_ceiling is not None
                     and effective_actions == ceiling_actions)
                 else _apply_tool_action_narrowing(tool, runtime.model_spec, frozenset(effective_actions))
             )
-            runtime = fast_replace(runtime, model_spec=narrowed_spec)
+            runtime = fast_replace(runtime, model_spec=narrowed_spec, _declaration=declaration)
         runtimes.append(runtime)
     available_names = frozenset(runtime.model_spec.name for runtime in runtimes)
     return ToolRuntimeSnapshot(
@@ -2642,13 +2644,15 @@ def _render_recommended_tools(
 #   读取范围换一份同名、同 input_schema 的说明（schema_hash 不变，ToolModelSpec 构造时会复核）；只认类上真正定义的方法，
 #   替身/mock 的自动属性不算。范围只来自结构化 regime，不读模型参数或自然语言。
 # 函数用途: 为快照组装一个工具的运行时绑定，并让工具说明与本 run 的路径范围一致。
-def _snapshot_runtime(name: str, tool: object, availability: ToolAvailability, regime: str) -> ToolRuntime:
+def _snapshot_runtime(name: str, declaration: ToolDeclaration, availability: ToolAvailability, regime: str) -> ToolRuntime:
+    tool = declaration.handler
     scoped = getattr(type(tool), "model_spec_for_path_scope", None)
-    model_spec = scoped(tool, regime) if callable(scoped) else getattr(tool, "model_spec", None)
+    model_spec = scoped(tool, regime) if callable(scoped) else declaration.model_spec
     runtime_policy = getattr(tool, "runtime_policy", None)
     if not isinstance(model_spec, ToolModelSpec) or not isinstance(runtime_policy, ToolRuntimePolicy):
         raise TypeError(f"registered tool must declare ToolModelSpec and ToolRuntimePolicy: {name}")
-    return ToolRuntime(model_spec=model_spec, runtime_policy=runtime_policy, handler=tool, availability=availability)
+    return ToolRuntime(model_spec=model_spec, runtime_policy=runtime_policy, handler=tool, availability=availability,
+                       _declaration=declaration)
 
 
 # LLM: 每轮快照复核实时门；旧装配缺少可选配置时门控仍关闭，异常不得放行工具或执行副作用。
