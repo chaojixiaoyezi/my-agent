@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, TypeAlias
+from uuid import uuid4
 
 from ..runtime_errors import RecoverableRuntimeError
 from .compact_headroom import FloorProof, exposure_revision
@@ -91,6 +93,146 @@ class ConversationCompactError(RecoverableRuntimeError):
         self.capacity = capacity
         self.recovery_facts = recovery_facts
         self.fixed_floor_proof = fixed_floor_proof
+
+
+@dataclass
+class CompactAttemptBudget:
+    """同一次候选的物理调用账本：remaining 是缓存、纠正、缩窗及底层重试共用且永不回补的重试配额；
+    冻结来源的每个连续片段只在覆盖位置严格前进时得到一次首发额度，有效片段的数量由来源长度与请求几何决定。"""
+
+    remaining: int
+    consumed_by_stage: dict[str, int]
+    empty_count: int = 0
+    exhausted_cause: str = ""
+    attempt_id: str = field(default_factory=lambda: uuid4().hex, repr=False, compare=False, kw_only=True)
+    source_frontier: int = field(default=-1, compare=False, kw_only=True)
+    source_grant_pending: bool = field(default=False, repr=False, compare=False, kw_only=True)
+    # S1-6（V2-W9）：最近一次物理调用的终态计数（finish_reason / completion_tokens / reasoning_tokens / content_chars），
+    #   不含正文与 prompt；只供尝试结束时的事实与错误摘要使用，不参与任何判定。
+    last_response: dict[str, object] = field(default_factory=dict, repr=False, compare=False, kw_only=True)
+
+    def consume(self, stage: str) -> bool:
+        if stage == "segment" and self.source_grant_pending:
+            # 片段首发只用已验证推进授予的额度；同一位置之后的缩窗重发、纠正与传输重试照常扣重试配额。
+            self.source_grant_pending = False
+        elif self.remaining > 0:
+            self.remaining -= 1
+        else:
+            self.exhausted_cause = stage
+            return False
+        self.consumed_by_stage[stage] = self.consumed_by_stage.get(stage, 0) + 1
+        return True
+
+    # 函数用途: 与 consume 同一判定，供发送前的准入检查使用，不扣减任何额度。
+    def admits(self, stage: str) -> bool:
+        return (stage == "segment" and self.source_grant_pending) or self.remaining > 0
+
+    # 函数用途: 来源冻结后，为严格前进且仍在来源范围内的片段起点授予一次首发额度；空回复、错误和纠正不推进位置，不能回补。
+    def grant_source_segment(self, offset: int, extent: int) -> bool:
+        if not 0 <= offset < extent or offset <= self.source_frontier:
+            return False
+        self.source_frontier = offset
+        self.source_grant_pending = True
+        return True
+
+    # 函数用途: 记下最近一次物理调用的终态计数；reasoning_tokens 只在供应方上报时保留，非法值记 None。
+    def note_response(self, *, finish_reason: object, completion_tokens: object, reasoning_tokens: object,
+                      content_chars: object) -> None:
+        counts = {name: value if type(value) is int and 0 <= value < 2**63 else None for name, value in (
+            ("completion_tokens", completion_tokens), ("reasoning_tokens", reasoning_tokens),
+            ("content_chars", content_chars))}
+        reasoning = counts.pop("reasoning_tokens")
+        self.last_response = {"finish_reason": finish_reason if _finish_label(finish_reason) else None, **counts,
+                              **({"reasoning_tokens": reasoning} if reasoning is not None else {})}
+
+
+class CompactAttemptExhausted(ConversationCompactError):
+    """仅记录已知尝试事实，混合失败不能归因为全空。"""
+
+    def __init__(self, budget: CompactAttemptBudget, stage: str, *, handoff_failure: str = "") -> None:
+        self.attempt_facts = {
+            "compact_attempt_id": budget.attempt_id,
+            "remaining": budget.remaining,
+            "consumed_by_stage": dict(budget.consumed_by_stage),
+            "empty_count": budget.empty_count,
+            "exhausted_cause": stage,
+            "source_frontier": budget.source_frontier,
+            "finish_reason": budget.last_response.get("finish_reason"),
+            "completion_tokens": budget.last_response.get("completion_tokens"),
+            "content_chars": budget.last_response.get("content_chars"),
+            **({"reasoning_tokens": budget.last_response["reasoning_tokens"]}
+               if "reasoning_tokens" in budget.last_response else {}),
+        }
+        all_empty = 0 < budget.empty_count == sum(budget.consumed_by_stage.values())
+        code = "COMPACT_EMPTY_BUDGET_EXHAUSTED" if all_empty else "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
+        if handoff_failure:
+            error = compact_handoff_unavailable(handoff_failure)
+            super().__init__(str(error), code=error.code)
+            return
+        super().__init__(
+            f"摘要尝试结束（{stage}，已观察空回复 {budget.empty_count} 次）。"
+            "旧检查点及其覆盖游标保留；请缩小待摘要来源或核查摘要模型后继续。",
+            code=code,
+        )
+
+
+_COMPACT_SEND_STAGES = frozenset({"cached", "auxiliary", "segment", "segment_repair", "transient"})
+_COMPACT_EXHAUSTED_STAGES = _COMPACT_SEND_STAGES | {
+    "cached_fallback", "cached_empty_no_variant", "segment_empty_no_variant", "vision_empty_no_variant",
+}
+
+
+def public_compact_attempt_facts(exc: BaseException) -> dict[str, object]:
+    """允许原恢复包装透传同码事实；仅发布摘要尝试编号、阶段和计数。"""
+    if not isinstance(exc, ConversationCompactError):
+        return {}
+    attempt = exc if isinstance(exc, CompactAttemptExhausted) else exc.__cause__
+    if not isinstance(attempt, CompactAttemptExhausted) or attempt.code != exc.code:
+        return {}
+    facts = attempt.attempt_facts
+    if type(facts) is not dict:
+        return {}
+    attempt_id = facts.get("compact_attempt_id")
+    counts = facts.get("consumed_by_stage")
+    cause = facts.get("exhausted_cause")
+    if (type(attempt_id) is not str or len(attempt_id) != 32
+            or any(char not in "0123456789abcdef" for char in attempt_id)
+            or type(cause) is not str or cause not in _COMPACT_EXHAUSTED_STAGES
+            or type(counts) is not dict or len(counts) > len(_COMPACT_SEND_STAGES)
+            or any(key not in _COMPACT_SEND_STAGES or type(value) is not int or not 0 <= value < 2**63
+                   for key, value in counts.items())):
+        return {}
+    remaining, empty, frontier = (facts.get(key) for key in ("remaining", "empty_count", "source_frontier"))
+    if (type(remaining) is not int or not 0 <= remaining < 2**63
+            or type(empty) is not int or not 0 <= empty <= sum(counts.values())
+            or type(frontier) is not int or not -1 <= frontier < 2**63):
+        return {}
+    # S1-6（V2-W9）：最近一次调用的终态计数；缺省为 None，reasoning_tokens 只在供应方上报时出现。
+    finish = facts.get("finish_reason")
+    observed = {name: facts.get(name) for name in ("completion_tokens", "content_chars", "reasoning_tokens")
+                if name != "reasoning_tokens" or name in facts}
+    if ((finish is not None and not _finish_label(finish))
+            or any(value is not None and (type(value) is not int or not 0 <= value < 2**63)
+                   for value in observed.values())):
+        return {}
+    return {
+        "compact_attempt_id": attempt_id, "remaining": remaining, "consumed_by_stage": dict(counts),
+        "empty_count": empty, "exhausted_cause": cause, "source_frontier": frontier,
+        "finish_reason": finish, **observed,
+    }
+
+
+# 函数用途: 终态标签只收有界机器码（与摘要诊断同一形状），其余一律不发表。
+def _finish_label(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value) is not None
+
+
+def compact_handoff_unavailable(reason: str) -> ConversationCompactError:
+    return ConversationCompactError(
+        f"没有可提交的七节交接摘要（{reason}）。旧检查点与其覆盖游标已保留。"
+        "请检查摘要模型能否按要求输出完整交接，再从原检查点继续。",
+        code="COMPACT_EMPTY_SUMMARY",
+    )
 
 
 class CompactSurfaceSupersededError(ConversationCompactError):
@@ -480,7 +622,11 @@ def compact_failure_progress_fields(exc: BaseException) -> dict[str, object]:
 
 
 __all__ = [
+    "CompactAttemptBudget",
+    "CompactAttemptExhausted",
     "CompactCapacityFacts",
+    "compact_handoff_unavailable",
+    "public_compact_attempt_facts",
     "CompactRecoveryFacts",
     "CompactInterruptCheck",
     "ConversationCompactCircuitOpenError",

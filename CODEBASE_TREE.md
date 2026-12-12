@@ -3914,7 +3914,7 @@ agent_py_agent/
 |   |   |-- compact_remote.py            # 服务端压缩（Codex 路线）共享助手：触发请求、预算与瘦身、provider_compaction 记录与兼容性判断
 |   |   |-- compact_landmarks.py        # 压缩摘要末尾原话备份：按 token 随窗口放大、带消息编号、放不下保留头尾、省略列编号与回查说明
 |   |   |-- compact_tool_refs.py        # 从匹配原生工具往返保留原样路径线索，不靠模型摘要记忆目录
-|   |   |-- compact_guard.py            # 结构化完整回合选择、连续失败冷却与 typed compact 错误
+|   |   |-- compact_guard.py            # 结构化完整回合选择、连续失败冷却、摘要尝试账本与错误事实
 |   |   |-- compact_checkpoint_scan.py  # 同次固定EOF临时行地址与hash读取，不新增持久索引
 |   |   |-- compact_checkpoint.py       # 原提交链v3检查点、版本封印与scope/base精确来源
 |   |   |-- compact_scope.py            # 全线程、任务和活动轮的结构化摘要适用范围

@@ -349,7 +349,7 @@ def _accept_live_summary(request: LiveToolHistorySummaryRequest, summary: str) -
     starts, code = _live_section_offsets(summary)
     if code:
         if request.agent is not None:
-            from ..conversation.compact_request_budget import compact_handoff_unavailable
+            from ..conversation.compact_guard import compact_handoff_unavailable
 
             raise compact_handoff_unavailable(code)
         reason = (

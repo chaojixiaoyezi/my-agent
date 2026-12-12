@@ -28,6 +28,7 @@ from ..conversation.compact_calibration import (
     calibrated_compact_request_tokens,
 )
 from ..conversation.compact_guard import (
+    CompactAttemptExhausted,
     CompactCapacityFacts,
     CompactRecoveryFacts,
     ConversationCompactError,
@@ -44,7 +45,6 @@ from ..conversation.compact_projection import (
     ConversationCompactView,
 )
 from ..conversation.compact_provider_surface import ConversationCompactProviderSurface
-from ..conversation.compact_request_budget import CompactAttemptExhausted
 from ..conversation.compact_tool_summary import sent_retained_ir
 from ..conversation.tool_discovery import (
     CommittedCompactProof,

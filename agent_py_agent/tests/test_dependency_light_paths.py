@@ -78,6 +78,13 @@ import pytest
             except GlobalWriteCommitUnavailable as exc:
                 assert exc is refusal
     """),
+    ("conversation.compact_request_budget", """
+        from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
+        from agent_py_agent.agent.runtime_errors import runtime_error_report
+        exc = ConversationCompactError("无效尝试", code="COMPACT_ATTEMPT_BUDGET_EXHAUSTED")
+        exc.attempt_facts = {}
+        assert "compact_attempt" not in runtime_error_report(exc)
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"

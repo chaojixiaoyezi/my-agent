@@ -560,6 +560,7 @@ def _compact_diagnostic_fields(exc: BaseException) -> dict[str, Any]:
         CompactCapacityFacts,
         CompactRecoveryFacts,
         ConversationCompactError,
+        public_compact_attempt_facts,
     )
 
     if not isinstance(exc, ConversationCompactError):
@@ -584,8 +585,6 @@ def _compact_diagnostic_fields(exc: BaseException) -> dict[str, Any]:
         isinstance(cause, ConversationCompactError) and getattr(cause, "attempt_facts", None) is not None
     )
     if has_attempt:
-        from .conversation.compact_request_budget import public_compact_attempt_facts
-
         attempt = public_compact_attempt_facts(exc)
         if attempt:
             output.update(
