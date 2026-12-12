@@ -44,11 +44,14 @@ if TYPE_CHECKING:
 
 _TARGET_ATTR = {"soul": "owner_soul_md", "user": "owner_user_md", "agents": "owner_agents_md"}
 _PERSONA_ACTIONS = ["add", "list", "replace", "remove", "batch", "history", "rollback", "status"]
+PERSONA_READ_HINT = '若只读当前助手的显示名称和人设，请用 update_persona(action="list", target="soul")。'
 _PERSONA_DESCRIPTION = (
-    "维护每轮生效的个人设定。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。"
+    PERSONA_READ_HINT
+    + "看返回的设定条目，未写名称就如实说明。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。"
     "agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。"
 )
 _PERSONA_USE_CASES = (
+    PERSONA_READ_HINT,
     "用户说怎么称呼他 / 自我介绍身份角色 / 表达长期偏好 → target=user(直接写)",
     "用户明确要求长期调整性格/语气/风格 → target=soul，由统一审批门裁决",
     "用户规则的查看 → target=agents；学到的工作约定先成为长期记忆候选，待用户审核确认",
@@ -64,6 +67,9 @@ _PERSONA_KEYWORDS = (
     "称呼",
     "我是做",
     "人设",
+    "显示名称",
+    "助手名字",
+    "人格",
     "画像",
     "性格",
     "语气",
@@ -72,8 +78,8 @@ _PERSONA_KEYWORDS = (
     "写进设定",
 )
 _PERSONA_PARAMETERS = {
-    "action": "默认 add，回退前用 history 查版本。",
-    "target": "user 画像、soul 语气或 agents 规则。",
+    "action": "只读条目用 list，status 仅诊断。默认 add，回退前用 history 查版本。",
+    "target": "soul 助手名称和人设、user 用户画像、agents 规则。",
     "content": "增改必填单行描述。",
     "entry_id": "替换或删除必填 list 的原编号。",
     "source_quote": (
@@ -110,6 +116,7 @@ _PERSONA_PARAMETER_SCHEMA = {
     },
 }
 _PERSONA_EXAMPLES = (
+    '{"tool":"update_persona","action":"list","target":"soul"}',
     '{"tool":"update_persona","target":"user","content":"称呼:松果"}',
     '{"tool":"update_persona","action":"batch","target":"user","operations":[{"action":"add","content":"称呼:松果"},{"action":"add","content":"回答偏好:简洁"}]}',
     '{"tool":"update_persona","action":"list","target":"user"}',
@@ -173,7 +180,8 @@ def build_update_persona_model_spec() -> ToolModelSpec:
             keywords=_PERSONA_KEYWORDS,
             examples=_PERSONA_EXAMPLES,
             default_deferred=True,
-            deferred_summary="写 USER 画像和偏好，AGENTS 只读，SOUL 写入须审批",
+            deferred_summary="助手显示名称和人设只读 list + target=soul。USER 画像，AGENTS 只读，SOUL 写须审批",
+            schema_error_hint=PERSONA_READ_HINT,
         ),
     )
 
@@ -220,6 +228,8 @@ class UpdatePersonaTool(BaseTool):
         if isinstance(request, ToolHandlerOutcome):
             request.effect_outcome = "not_started"
             request.failure_stage = "validation"
+            if not request.next_action:
+                request.next_action = PERSONA_READ_HINT
             return request
         from ..conversation.learning_source import thread_source_projection
 

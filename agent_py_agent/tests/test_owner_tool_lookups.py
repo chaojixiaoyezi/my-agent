@@ -6,6 +6,7 @@ import pytest
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
 from agent_py_agent.tests.test_asset_search_actions import IDENTITIES, _agent
 
 
@@ -78,6 +79,30 @@ def test_lists_are_bounded_and_pageable(owner, monitor, monkeypatch):
         assert second[key] and not {row[field] for row in first[key]} & {row[field] for row in second[key]}
         last = _read(owner, tool, **args, offset=size - 1)
         assert len(last[key]) == 1 and not last["has_more"] and last["next_offset"] is None
+
+
+def test_persona_read_and_wrong_tool_recovery(owner, tmp_path):
+    persona = owner.tools.tools["update_persona"]
+    path = owner.home_paths.owner_soul_md
+    path.write_text("# SOUL\n- 显示名称为云舟\n- 用语简洁\n", encoding="utf-8")
+    before = path.read_bytes()
+    expected = ("显示名称", "只读", "list", "soul")
+    for text in (persona.model_spec.description, persona.model_spec.hints.deferred_summary):
+        assert all(part in text for part in expected)
+    read = execute_canonical_test_call(tmp_path, tools={"update_persona": persona}, tool_name="update_persona",
+                                       arguments={"action": "list", "target": "soul"})
+    assert read.decision.resolved_effect == "read_only" and read.result.ok
+    assert "云舟" in read.result.output and "用语简洁" in read.result.output and path.read_bytes() == before
+    for name in ("update_persona", "user_config"):
+        wrong = execute_canonical_test_call(tmp_path, tools={name: owner.tools.tools[name]}, tool_name=name,
+                                            arguments={"action": "get", "target": "soul"}).result
+        assert not wrong.ok and not wrong.handler_executed
+        assert all(part in wrong.render_for_model_prompt() for part in ("update_persona", "list", "soul"))
+    from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
+
+    refused = AdminControlsTool(owner).execute({"action": "get_user_persona", "target_owner_id": "local/main"})
+    assert not refused.ok and refused.effect_outcome == "not_started"
+    assert all(part in refused.next_action for part in ("update_persona", "list", "soul"))
 
 
 def test_missing_skill_is_a_scoped_read_result(owner):

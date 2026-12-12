@@ -318,6 +318,9 @@ def _schema_decision(call: ToolCall, runtime: ToolRuntime) -> ActionDecision | N
                                       code=correction_code, example_text=runtime.model_spec.hints.examples[0])
         evidence["error_details"] = facts
         evidence["next_action"] = "按 error_details.json_path 和 expected_type 修正参数，参考 example 后重新提交。"
+    elif runtime.model_spec.hints.schema_error_hint:
+        # 校验先于工具执行，工具自身的拒绝提示到不了这里。只补下一步，不改变裁决。
+        evidence["next_action"] = runtime.model_spec.hints.schema_error_hint
     conflict = next(
         (
             row.get("details")
