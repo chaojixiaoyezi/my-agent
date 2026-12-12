@@ -10,9 +10,16 @@ import socket
 def credential_request(target, method, path_or_url, *, headers=None, body=None):
     """用本轮绑定的目标发同源请求。body 返回字节，大响应改用临时文件 body_path。"""
     path = os.environ.get("MY_AGENT_CREDENTIAL_RPC_SOCKET")
-    token = os.environ.get("MY_AGENT_CREDENTIAL_RPC_TOKEN")
-    if not path or not token:
+    token_file = os.environ.get("MY_AGENT_CREDENTIAL_RPC_TOKEN_FILE")
+    if not path or not token_file:
         raise RuntimeError("CREDENTIAL_NOT_AUTHORIZED：未发送。请在运行脚本时用 credentials 绑定卡片。")
+    try:
+        with open(token_file, "rb") as stream:
+            token = stream.read(65).decode("ascii")
+        if len(token) != 64:
+            raise ValueError
+    except (OSError, ValueError):
+        raise RuntimeError("CREDENTIAL_NOT_AUTHORIZED：本轮凭证文件不可用，未发送。请在原脚本运行期间使用 SDK。") from None
     packet = json.dumps({"op": "http", "token": token, "target": target, "method": method,
                          "path_or_url": path_or_url, "headers": headers, "body": body},
                         ensure_ascii=False, allow_nan=False).encode() + b"\n"

@@ -167,13 +167,15 @@ print("checked")
 
 
 def test_run_socket_is_private_scoped_and_closed(tmp_path):
+    import os
     import socket
     import stat
 
     from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
 
     env = {}
-    with credential_rpc({}, tmp_path, None, "read_only", env) as path:
+    with credential_rpc({}, tmp_path, None, "read_only", env) as (path, start):
+        start(os.getpid())
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
         with socket.socket(socket.AF_UNIX) as conn:
@@ -181,3 +183,94 @@ def test_run_socket_is_private_scoped_and_closed(tmp_path):
             conn.sendall(b'{"op":"http","token":"invalid"}\n')
             assert json.loads(conn.recv(4096))["error_code"] == "CREDENTIAL_NOT_AUTHORIZED"
     assert not path.exists() and not path.parent.exists()
+
+
+@pytest.mark.parametrize("kind", ["user", "main"])
+def test_concurrent_run_rejected_before_dispatch(tmp_path, monkeypatch, kind):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.workflows.credential_rpc import _Run
+
+    owner = pool._space(tmp_path, kind)
+    local = owner if kind == "main" else pool._space(tmp_path, "main")
+    pool._submit(owner, pool.PORTAL, secret=pool._secret(kind, "parallel"), alias="api")
+    drawer = owner.agent.home_paths.owner_home_dir / "script_data" / "inspect_site"
+    dispatched = []
+    dispatch = _Run.dispatch
+
+    def observe(run, call):
+        dispatched.append(True)
+        return dispatch(run, call)
+
+    monkeypatch.setattr(_Run, "dispatch", observe)
+    params = owner.agent._current_run_params
+    if local is owner:
+        from dataclasses import replace
+
+        local.agent._current_run_params = replace(params, run_id="other-local-run")
+
+    def hold():
+        owner.agent._current_run_params = params
+        return _run(owner, """
+import os, time
+from pathlib import Path
+Path("pending").write_text(os.environ["MY_AGENT_CREDENTIAL_RPC_SOCKET"])
+Path("pending").rename("ready")
+while not Path("release").exists():
+    time.sleep(0.02)
+print("finished")
+""", "api")
+
+    # 夹具只转交套接字地址。空帧不得到达任何凭据逻辑，即使两个进程属于同一用户。
+    code = """
+import json, os, socket, sys
+assert "MY_AGENT_CREDENTIAL_RPC_SOCKET" not in os.environ
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(3)
+    try:
+        client.connect(json.load(sys.stdin)["address"])
+    except (FileNotFoundError, PermissionError):
+        assert sys.platform == "linux"
+    else:
+        client.sendall(b"{}\\n")
+        assert json.loads(client.recv(4096))["error_code"] == "CREDENTIAL_NOT_AUTHORIZED"
+print("rejected")
+"""
+    saved = pool._tool(local, "scripts", {"action": "save", "script_id": "other_run", "code": code,
+                                           "description": "检查本次进程隔离", "effects": "read_only"})
+    assert saved.ok, saved.error_code
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        active = executor.submit(hold)
+        try:
+            deadline = time.monotonic() + 15
+            while not (drawer / "ready").exists() and not active.done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if active.done():
+                pytest.fail(f"first run ended early: {active.result().error_code}")
+            address = (drawer / "ready").read_text()
+            other = pool._tool(local, "scripts", {"action": "run", "script_id": "other_run",
+                                                   "inputs": {"address": address}})
+            assert other.ok and "rejected" in other.output, other.error_code
+            assert not active.done()
+            assert not dispatched
+        finally:
+            if drawer.is_dir():
+                (drawer / "release").touch()
+        first = active.result()
+        assert first.ok, first.error_code
+
+
+def test_rpc_staging_file(tmp_path):
+    import stat
+    from pathlib import Path
+
+    from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
+
+    env = {}
+    with credential_rpc({}, tmp_path, None, "read_only", env):
+        assert "MY_AGENT_CREDENTIAL_RPC_TOKEN" not in set(env)
+        path = Path(env["MY_AGENT_CREDENTIAL_RPC_TOKEN_FILE"])
+        assert path.parent == tmp_path and stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert path.stat().st_size == 64
+    assert not path.exists()

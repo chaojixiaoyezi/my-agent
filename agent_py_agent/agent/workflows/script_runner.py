@@ -1209,7 +1209,10 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))['process_start_ms'] += (running - launching) * 1000
                     deadline, error = time.monotonic() + run_timeout, ''
                     birth, natural_exit = '', False
+                    cancel_rpc = None
                     try:
+                        if start_rpc := capture.pop('start_rpc', None):
+                            cancel_rpc = start_rpc(process.pid)
                         birth = capture_owned_process_birth(process.pid)
                         # Linux 只绑定本次启动的精确 procfs 身份，弱文本指纹不能补建准入范围。
                         if os.name == 'posix' and (sys.platform == 'darwin'
@@ -1229,6 +1232,8 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                                 break
                             time.sleep(0.01)
                     finally:
+                        if cancel_rpc is not None:
+                            cancel_rpc()
                         capture['error_code'] = error
                         if os.name == 'nt' and natural_exit:
                             # Windows 普通直执行的原名额只承载 Popen。本次没有发树终止命令或观察作业对象。
@@ -1944,7 +1949,7 @@ class ScriptRunner:
 
                     rpc_stack = cred_stack.enter_context(ExitStack())
                     capture['close_rpc'] = rpc_stack.close
-                    rpc_socket = rpc_stack.enter_context(credential_rpc(
+                    rpc_socket, capture['start_rpc'] = rpc_stack.enter_context(credential_rpc(
                         rpc_targets, folder, network_egress, script_effects(metadata), env))
                     if interpreter != 'python3':
                         python, runtime_read_roots = _interpreter_runtime('python3')
@@ -2002,6 +2007,7 @@ class ScriptRunner:
                     deny_gateway_ports=denied_ports if net_allowed else (),
                     credential_file=first_cred_file,
                     credential_rpc=rpc_socket,
+                    restrict_process_info=True,
                     egress_route=egress.route,
                 ))
                 if _can_apply_sandbox(sandbox, strict=self.strict_sandbox or has_cred):

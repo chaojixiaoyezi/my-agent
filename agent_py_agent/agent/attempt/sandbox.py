@@ -256,6 +256,7 @@ class AttemptSandboxSpec:
     deny_gateway_ports: tuple[int, ...] = ()
     # 仅宿主源配置投影，同步 run 默认环境必须剥离这些准确来源，不影响文件/网络授权。
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
+    restrict_process_info: bool = field(default=False, kw_only=True)
     # C4：仅当前受控子进程可见的只读无名凭据 FD 绑定（默认 None 保持既有规则逐字节不变）。
     credential_rpc: Path | None = field(default=None, kw_only=True, repr=False)
     credential_file: ChildCredentialFile | None = field(default=None, kw_only=True, repr=False)
@@ -1100,7 +1101,9 @@ def _spec_rules(spec: AttemptSandboxSpec, *, persona_paths: tuple[Path, ...] | N
     read_rules = _allowlist_read_rules(spec) if spec.read_mode == "allowlist" else _private_read_rules(spec)
     rpc = ([f"(allow network-outbound (remote unix-socket (literal {_seatbelt_string_literal(str(spec.credential_rpc))})))"]
            if spec.credential_rpc else [])
-    return [*_macos_cross_owner_rules(spec), *read_rules, *write_denies, *_macos_git_write_denies(spec),
+    process_rules = (["(deny process-info* (require-all (require-not (target self)) (require-not (target children))))"]
+                     if spec.restrict_process_info else [])
+    return [*process_rules, *_macos_cross_owner_rules(spec), *read_rules, *write_denies, *_macos_git_write_denies(spec),
             *_ancestor_write_denies(spec, persona_paths=persona_paths), *_pattern_write_denies(spec.protected_write_patterns),
             *_pattern_write_denies(spec.protected_directory_write_patterns, directories=True),
             *_pattern_write_denies(spec.protected_directory_unlink_patterns, directories=True, unlink_only=True),

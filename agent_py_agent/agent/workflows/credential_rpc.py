@@ -4,8 +4,11 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import os
 import secrets
 import socket
+import struct
+import sys
 import tempfile
 import threading
 from contextlib import contextmanager, suppress
@@ -17,7 +20,7 @@ from ..common.cancellation import (
     bind_cancellation_token,
     register_cancellation_callback,
 )
-from ..common.nofollow_fs import write_bytes_atomic_beneath
+from ..common.nofollow_fs import unlink_file_beneath, write_bytes_atomic_beneath
 from ..user_space.task_credential_schema import credential_origin
 
 
@@ -29,6 +32,41 @@ def _target_key(target):
     # 调度存储已补齐默认端口。URL 只按同源匹配，别名仍只匹配绑定的别名。
     text = target.strip().lower()
     return credential_origin(target) if text.startswith(("http://", "https://")) else text
+
+
+def _run_peer(conn, root_pid):
+    # PID 只取内核的连接对端。启动器已用新会话隔开各轮，bwrap 还会另建会话。
+    try:
+        if sys.platform == "darwin":
+            # Python 的 Darwin socket 模块未导出 SOL_LOCAL / LOCAL_PEERPID。
+            pid = conn.getsockopt(0, 2)
+        elif sys.platform == "linux":
+            pid, _, _ = struct.unpack("iII", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        else:
+            return False
+        if pid <= 0 or root_pid <= 0:
+            return False
+        if os.getpgid(pid) == root_pid:
+            return True
+        # 只追溯这个连接的祖先，不扫描进程表，缺失或过深均拒绝。
+        for _ in range(64):
+            if pid == root_pid:
+                return True
+            if pid <= 1:
+                return False
+            if sys.platform == "darwin":
+                from ..tooling.process_registry import _darwin_kernel_process_record
+
+                record = _darwin_kernel_process_record(pid)
+                if record is None:
+                    return False
+                pid = record[0].kp_eproc.e_ppid
+            else:
+                stat = Path(f"/proc/{pid}/stat").read_bytes()
+                pid = int(stat.rsplit(b")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError, struct.error):
+        return False
+    return False
 
 
 class _Run:
@@ -70,7 +108,7 @@ class _Run:
             reply.update(body=None, body_path=str(self.scratch / name))
         return reply
 
-    def serve(self, listener):
+    def serve(self, listener, root_pid):
         with bind_cancellation_token(self.cancel):
             while not self.cancel.cancelled:
                 try:
@@ -81,6 +119,11 @@ class _Run:
                     return
                 with conn, self.cancel.register_callback(lambda: _shutdown(conn)):
                     conn.settimeout(3)
+                    if not _run_peer(conn, root_pid):
+                        reply = _error("CREDENTIAL_NOT_AUTHORIZED", "连接不属于本轮，未发送。请在本轮脚本内使用 SDK。")
+                        with suppress(OSError):
+                            conn.sendall(json.dumps(reply).encode() + b"\n")
+                        continue
                     try:
                         with conn.makefile("rb") as stream:
                             line = stream.readline(2 << 20)
@@ -103,6 +146,16 @@ def _shutdown(sock):
 
 
 @contextmanager
+def _token_file(scratch, token):
+    name = ".rpc-" + secrets.token_hex(12)
+    write_bytes_atomic_beneath(scratch, (name,), token.encode("ascii"), file_mode=0o600, durable=False)
+    try:
+        yield scratch / name
+    finally:
+        unlink_file_beneath(scratch, (name,))
+
+
+@contextmanager
 def credential_rpc(targets, scratch, network, effects, env):
     run = _Run(targets, scratch, network, effects)
     with tempfile.TemporaryDirectory(prefix="cr-") as root, socket.socket(socket.AF_UNIX) as listener:
@@ -111,14 +164,22 @@ def credential_rpc(targets, scratch, network, effects, env):
         path.chmod(0o600)
         listener.listen(8)
         listener.settimeout(0.2)
-        env.update(MY_AGENT_CREDENTIAL_RPC_SOCKET=str(path), MY_AGENT_CREDENTIAL_RPC_TOKEN=run.token)
-        worker = threading.Thread(target=copy_context().run, args=(run.serve, listener), daemon=True)
-        with register_cancellation_callback(run.cancel.cancel):
+        worker = None
+
+        def start(root_pid):
+            # 先监听，Popen 返回后才开始 accept，避免快速子进程抢在身份绑定前发起首请求。
+            nonlocal worker
+            worker = threading.Thread(target=copy_context().run, args=(run.serve, listener, root_pid), daemon=True)
             worker.start()
+            return run.cancel.cancel
+
+        with _token_file(scratch, run.token) as token_file, register_cancellation_callback(run.cancel.cancel):
+            env.update(MY_AGENT_CREDENTIAL_RPC_SOCKET=str(path), MY_AGENT_CREDENTIAL_RPC_TOKEN_FILE=str(token_file))
             try:
-                yield path
+                yield path, start
             finally:
                 run.cancel.cancel()
                 _shutdown(listener)
                 listener.close()
-                worker.join()
+                if worker is not None and worker.ident is not None:
+                    worker.join()
