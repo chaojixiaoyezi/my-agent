@@ -2,22 +2,14 @@
 # 模块用途: 分层保存工作流、节点配置、Skill绑定和摘要，保留原scope/CAS及执行权限边界。
 from __future__ import annotations
 
-import hashlib
-import json
 import math
-import time
-import uuid
 from collections.abc import Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 
-from ..common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ..plugin_host.errors import HostAPIError
 from . import (
-    MAX_ASSET_BYTES,
     _AssetStore,
     canonical_skill_name,
-    next_asset_revision,
     positive_timeout,
     safe_asset_id,
     valid_skill_reference,
@@ -29,9 +21,6 @@ from .descriptor import (
     workflow_output_contract_version,
 )
 from .descriptor import execution_definition_ref as _asset_execution_definition_ref
-from .workflow_package_template import (
-    WorkflowTemplateError,
-)
 
 WORKFLOW_STEP_MODES = ("deterministic_script", "llm_skill_analysis", "hybrid",
                        "http_request", "script_transform", "condition", "tool_call", "llm_prompt", "subworkflow",
@@ -385,145 +374,6 @@ class WorkflowStore(_AssetStore):
         canvas = {key: values.pop(key) for key in ('edges', 'schedule_ids', 'datasource_ids') if key in values}
         return WorkflowDefinition.from_any({"descriptor": values, "steps": steps, "body_markdown": body, **canvas})
 
-    # LLM: 更新不隐式创建记录；缺失由调用方处理，不回退到其它Owner。
-    # 函数用途: 为挂载和摘要更新取得现有定义。
-    def _required(self, workflow_id):
-        definition = self._get(workflow_id)
-        if definition is None:
-            raise KeyError(workflow_id)
-        return definition
-
-    # LLM: 同锁提交refs/steps/正文后读回权威记录；提交后读失败按独立阶段抛出，不能报告未开始。
-    # 函数用途: 写入已经校验的工作流，供多个写入口共用。
-    def _save(self, definition):
-        previous = self._get(definition.descriptor.id)
-        if previous is not None:
-            owner = previous.descriptor.owner_id
-            if owner and definition.descriptor.owner_id and definition.descriptor.owner_id != owner:
-                raise PermissionError('WORKFLOW_OWNER_MISMATCH')
-            # 更新、回滚、绑定和完成计时共用此锁内写口；空旧凭据也不能被一次正文保存冒领。
-            definition = replace(definition, descriptor=replace(definition.descriptor, owner_id=owner))
-        metadata = dict(definition.descriptor.metadata)
-        # 创建时的派生出处不是可编辑正文；所有写入口都沿锁内原记录保留它。
-        if previous is not None and 'derived_from' in previous.descriptor.metadata:
-            metadata['derived_from'] = previous.descriptor.metadata['derived_from']
-        if previous is None:
-            metadata['_run_summary_generation'] = uuid.uuid4().hex
-        elif '_run_summary_generation' in previous.descriptor.metadata:
-            metadata['_run_summary_generation'] = previous.descriptor.metadata['_run_summary_generation']
-        else:
-            metadata.pop('_run_summary_generation', None)
-        # 描述块不进 metadata，只由描述作用域写旁路文件；R2 在锁内对照旧定义判定，旁路文件在定义落盘前提交。
-        from .description_scope import merge_description
-        metadata, write_description = merge_description(
-            self.owner_home, 'workflow', definition.descriptor.id, metadata, created=previous is None,
-            logic_changed=lambda: _logic_ref(definition.to_dict()) != _logic_ref(previous.to_dict()),
-            owner_id=definition.descriptor.owner_id)
-        definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
-        definition = with_workflow_step_refs(definition)
-        payload = definition.descriptor.to_dict() | {"steps": [step.to_dict() for step in definition.steps],
-                                                    "body_markdown": definition.body_markdown}
-        payload.update({key: value for key, value in definition.to_dict().items()
-                        if key in ('edges', 'schedule_ids', 'datasource_ids')})
-        if write_description is not None:
-            write_description()
-        self._write(payload, {"WORKFLOW.md": definition.body_markdown or None})
-        saved = self._readback_after_commit(definition.descriptor.id)
-        return saved
-
-    # LLM: 输入共用严格from_any，显式scope选写根；锁内CAS及宿主归属保护，普通metadata不能认领或撤销隐藏组合。
-    # 函数用途: 创建或替换Owner/项目工作流，汇总引用并返回递增revision。
-    def save_workflow(self, definition, *, target_scope='owner', expected_revision=None):
-        definition = WorkflowDefinition.from_any(definition)
-        target = self._target_store(target_scope)
-        with target._locked():
-            old = target._get(definition.descriptor.id)
-            derived = definition.descriptor.metadata.get('derived_from')
-            if isinstance(derived, dict) and (
-                    old is None or old.descriptor.metadata.get('derived_from') != derived):
-                raise WorkflowTemplateError('WORKFLOW_TEMPLATE_SOURCE_HOST_ONLY')
-            next_asset_revision(old.descriptor.to_dict() if old else None, expected_revision)
-            validate_definition_eligibility(definition)
-            definition = register_workflow_output_contract(definition, old)
-            # 普通正文编辑不能借 metadata 改宿主范围、治理或操作回执。
-            metadata = dict(definition.descriptor.metadata)
-            for key in ('hidden', 'composition'):
-                metadata.pop(key, None)
-                if old and key in old.descriptor.metadata:
-                    metadata[key] = old.descriptor.metadata[key]
-            if old and 'composition' in old.descriptor.metadata:
-                metadata.pop('base_workflow_pin', None)
-                if 'base_workflow_pin' in old.descriptor.metadata:
-                    metadata['base_workflow_pin'] = old.descriptor.metadata['base_workflow_pin']
-            if old and '_run_summary_spool' in old.descriptor.metadata:
-                metadata['_run_summary_spool'] = old.descriptor.metadata['_run_summary_spool']
-                if definition.descriptor.runtime_summary == type(old.descriptor.runtime_summary)():
-                    definition = replace(definition, descriptor=replace(definition.descriptor,
-                        runtime_summary=old.descriptor.runtime_summary))
-            metadata.pop(BUSINESS_WORKFLOW_METADATA, None)
-            if old and BUSINESS_WORKFLOW_METADATA in old.descriptor.metadata:
-                state = json.loads(json.dumps(old.descriptor.metadata[BUSINESS_WORKFLOW_METADATA]))
-                if workflow_content_changed(definition, old):
-                    state['last_content_edit_at'] = time.time()
-                    if state['scope']['scope_mode'] == 'unassigned':
-                        state['orphan_since'] = state['last_content_edit_at']
-                metadata[BUSINESS_WORKFLOW_METADATA] = state
-            definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
-            return target._save(definition)
-
-    def apply_business_operation(self, workflow_id, *, action, intent, idempotency_key,
-                                 expected_revision, revision_target, transform):
-        """宿主领域命令复用原资产事务；范围、正文和重放回执在同一 canonical JSON。"""
-        safe_asset_id(workflow_id)
-        if not isinstance(idempotency_key, str) or not 0 < len(idempotency_key.encode('utf-8')) <= 256:
-            raise ValueError('IDEMPOTENCY_KEY_REQUIRED')
-        identity = hashlib.sha256(idempotency_key.encode('utf-8')).hexdigest()
-        raw = json.dumps({'action': action, 'intent': intent, 'expected_revision': expected_revision},
-                         sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-        fingerprint = hashlib.sha256(raw.encode('utf-8')).hexdigest()
-        with self._locked():
-            previous = self._get(workflow_id)
-            state = (previous.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA, {}) if previous else {})
-            operations = dict(state.get('operations', {}))
-            if receipt := operations.get(identity):
-                if receipt['fingerprint'] != fingerprint:
-                    raise WorkflowOperationConflict('IDEMPOTENCY_CONFLICT')
-                return json.loads(json.dumps(receipt['result']))
-            if revision_target is not None:
-                if previous is None:
-                    raise KeyError(workflow_id)
-                actual = (state.get('scope', {}).get('scope_revision', 0) if revision_target == 'scope'
-                          else previous.descriptor.revision)
-                if type(expected_revision) is not int or expected_revision != actual:
-                    raise WorkflowOperationConflict(
-                        'REVISION_CONFLICT', f'REVISION_CONFLICT: expected={expected_revision}, actual={actual}')
-            updated, result = transform(previous)
-            if action in ('workflows.create', 'workflows.update'):
-                validate_definition_eligibility(updated)
-            next_revision = next_asset_revision(previous.descriptor.to_dict() if previous else None)
-            # transform 用下个正式 revision 形成回执；读回 ACK 失败仍沿同键重放，不重复正文写。
-            result = json.loads(json.dumps(result, allow_nan=False))
-            state = json.loads(json.dumps(updated.descriptor.metadata[BUSINESS_WORKFLOW_METADATA]))
-            operations[identity] = {'fingerprint': fingerprint, 'result': result, 'revision': next_revision}
-            state['operations'] = operations
-            updated = replace(updated, descriptor=replace(updated.descriptor,
-                metadata={**updated.descriptor.metadata, BUSINESS_WORKFLOW_METADATA: state}))
-            self._save(updated)
-            return result
-
-    def register_run_locked(self, workflow_id, callback, *, guard=None):
-        """在资产锁内重读工作流当前状态与范围并完成首个运行登记，返回前立即释放资产锁。"""
-        from . import asset_root_lock_held
-
-        norm_id = normalize_workflow_asset_id(workflow_id)
-        safe_asset_id(norm_id)
-        scope = nullcontext() if asset_root_lock_held(self.owner_home) else self._locked()
-        with scope:
-            current = self._get(norm_id)
-            if callable(guard):
-                guard(current)
-            return callback(current)
-
     # LLM: 项目冷读只用readonly视图，坏记录不回退；返回值不能决定后续更新写根。
     # 函数用途: 依项目、Owner、全局优先级读取工作流定义。
     # LLM: 规范化ID以支持workflow:前缀寻址；工作区覆盖优先，读回完整定义或全局候选 (BIZ-005)。
@@ -532,10 +382,10 @@ class WorkflowStore(_AssetStore):
         workflow_id = normalize_workflow_asset_id(workflow_id)
         safe_asset_id(workflow_id)
         if self.workspace_root is not None:
-            return self._summary_projection(next(iter(self._overlay_definitions(workflow_id)), None))
+            return next(iter(self._overlay_definitions(workflow_id)), None)
         with self._locked():
             definition = self._get(workflow_id)
-        return self._summary_projection(definition if definition is not None else self._global_get(workflow_id))
+        return definition if definition is not None else self._global_get(workflow_id)
 
     # LLM: 有workspace复用只读覆盖入口，不创建.agent；同ID只读取首个实际来源，单条损坏按项隔离。
     # 函数用途: 合并项目、Owner及全局工作流，按ID稳定返回定义。
@@ -546,52 +396,6 @@ class WorkflowStore(_AssetStore):
         with self._locked():
             records = self._local_records(errors=errors, failed_ids=failed_ids)
         return self._merge_globals(records, errors=errors, failed_ids=failed_ids)
-
-    def _delete(self, workflow_id):
-        deleted = super()._delete(workflow_id)
-        if deleted:
-            from .description_scope import remove_description_block
-            # 同锁内尽力清掉描述旁路文件；定义已删，清理失败不改删除结果，同 ID 重建时 merge_description 会把残留当过期处理。
-            try:
-                remove_description_block(self.owner_home, 'workflow', workflow_id)
-            except (OSError, ValueError):
-                pass
-        return deleted
-
-    # LLM: 仅本Owner原根锁/集合锁内改变运行闸；两层enabled同步，不修改步骤、凭据或运行快照。
-    # 函数用途: 显式开启或停用已存在工作流，返回正式存储读回值。
-    def set_enabled(self, workflow_id: str, enabled: bool) -> WorkflowDefinition:
-        if type(enabled) is not bool:
-            raise ValueError('enabled必须是布尔值')
-        with self._locked():
-            definition = self._required(workflow_id)
-            return self._save(replace(definition, enabled=enabled,
-                descriptor=replace(definition.descriptor, enabled=enabled)))
-
-    # LLM: attach/detach同用锁内命令，模式检查不可只留在工具wrapper；精确引用不去前缀。
-    # 函数用途: 动态给现有工作流步骤挂载一个Skill。
-    def attach_skill_to_step(self, workflow_id, step_id, skill_id):
-        return self._change_skill_binding(workflow_id, step_id, skill_id, remove=False)
-
-    # LLM: 在原根/集合锁内查模式、只替目标步重算refs；完全相同的绑定不写盘或推进revision，不接受裸路径。
-    # 函数用途: 幂等执行Skill挂载或解绑，避免两个存储权威和丢更新。
-    def _change_skill_binding(self, workflow_id, step_id, skill_id, *, remove):
-        valid_skill_reference(skill_id)
-        safe_asset_id(step_id)
-        with self._locked():
-            definition = self._required(workflow_id)
-            target = next((step for step in definition.steps if step.step_id == step_id), None)
-            if target is None:
-                raise KeyError(step_id)
-            if target.mode not in ("llm_skill_analysis", "hybrid"):
-                raise ValueError("目标必须是现有分析或混合步骤")
-            skills = (tuple(value for value in target.skill_ids if value != skill_id) if remove
-                      else tuple(dict.fromkeys((*target.skill_ids, skill_id))))
-            if skills == target.skill_ids:
-                return definition
-            steps = tuple(replace(step, skill_ids=skills)
-                          if step.step_id == step_id else step for step in definition.steps)
-            return self._save(register_workflow_output_contract(replace(definition, steps=steps), definition))
 
     # LLM: 覆盖读取复用原来源顺序、批量检查和只读锁，不经会丢画布字段的描述符清单投影；高优先级坏项同样遮蔽低层。
     # 函数用途: 在不改共享overlay格式的前提下返回完整工作流值对象。
@@ -623,105 +427,3 @@ class WorkflowStore(_AssetStore):
             if requested and found:
                 break
         return [found[key] for key in sorted(found)]
-
-    # LLM: 只为摘要选择来源，无锁快照不能供执行；实际fold仍须锁内重读权威定义。
-    # 函数用途: 不取资产根锁读取工作流原子元数据。
-    def _summary_snapshot(self, workflow_id):
-        try:
-            raw = read_bytes_beneath(self.owner_home, (self.collection, workflow_id, self.filename),
-                                     max_bytes=MAX_ASSET_BYTES, snapshot_retries=2 if _supports_dir_fd() else 0)
-        except FileNotFoundError:
-            return None
-        if raw is None:
-            return None
-        data = json.loads(raw)
-        if not isinstance(data, dict) or data.get('id') != workflow_id:
-            raise ValueError('资产元数据ID与目录不匹配')
-        return self._decode_definition(data)
-
-    # LLM: 公开读直取一个聚合，不遍历运行历史、不ACK、不把私有迁移凭据当定义内容。
-    # 函数用途: 兼容执行后立即读取最新事务摘要的旧调用方。
-    def _summary_projection(self, definition):
-        if definition is None or definition.descriptor.scope_layer != 'owner':
-            return definition
-        from ..workflows.run_summary_spool import project
-        descriptor = definition.descriptor
-        summary = project(self.owner_home, 'workflow', descriptor.id, descriptor.runtime_summary, descriptor.metadata)
-        return replace(definition, descriptor=replace(descriptor, runtime_summary=summary))
-
-    # LLM: 项目/全局命中绝不向同名Owner资产追加，不把来源选择变成事务恢复。
-    # 函数用途: 返回摘要目标快照及其是否允许在Owner落盘。
-    def _summary_source(self, workflow_id):
-        safe_asset_id(workflow_id)
-        if self.workspace_root is not None:
-            from . import workspace_asset_home
-            selected = self._global_view(workspace_asset_home(self.workspace_root))._summary_snapshot(workflow_id)
-            if selected is not None:
-                return selected, False
-        selected = self._summary_snapshot(workflow_id)
-        if selected is not None:
-            return selected, not self._read_only
-        for root in self._global_roots:
-            selected = self._global_view(root)._summary_snapshot(workflow_id)
-            if selected is not None:
-                return self._mark_global(selected), False
-        raise KeyError(workflow_id)
-
-    # LLM: 非阻塞事务不取资产根锁；摘要不影响执行事实，run_id用于持久幂等。
-    # 函数用途: 提交本Owner工作流摘要，可同步保存固定大小定义快照。
-    def record_run_summary(self, workflow_id, status, duration_ms, run_at=None, *, last_error='', blocking=True, run_id=''):
-        from ..workflows import run_summary_spool
-        if type(blocking) is not bool:
-            raise ValueError('blocking必须是布尔值')
-        selected, writable = self._summary_source(workflow_id)
-        if not writable:
-            return selected
-        run_summary_spool.record(self.owner_home, 'workflow', workflow_id,
-            dict(run_id=run_id, status=status, duration_ms=duration_ms, run_at=run_at, last_error=last_error),
-            selected.descriptor.runtime_summary, selected.descriptor.metadata)
-        return self.fold_run_summaries(workflow_id) if blocking else selected
-
-    # LLM: SQLite同事务保存摘要和凭据，定义写回与ACK可重放，业务metadata仍沿原写口。
-    # 函数用途: 显式迁移旧输入并保存一个工作流摘要快照，不写项目和全局来源。
-    def fold_run_summaries(self, workflow_id):
-        from ..workflows import run_summary_spool
-        selected, writable = self._summary_source(workflow_id)
-        if not writable:
-            return selected
-        with self._locked():
-            definition = self._required(workflow_id)
-            descriptor = definition.descriptor
-            # LLM: 摘要与去重凭据同一资产事务发表，治理时间戳仍写回原业务metadata。
-            # 函数用途: 提交本次合并结果，成功后才允许spool清理。
-            def commit(summary, metadata):
-                self._save(replace(definition, descriptor=replace(descriptor, runtime_summary=summary, metadata=metadata)))
-            run_summary_spool.fold(self.owner_home, 'workflow', workflow_id, descriptor.runtime_summary, descriptor.metadata, commit)
-            return self._readback_after_commit(workflow_id)
-
-    def _record_completed_run(self, record, workflow_snapshot):
-        """仅消费已发表的运行终态；锁内重读，只推进业务计时，不回写冻结正文或归属。"""
-        from ..workflows.run_store import _concurrency_settled
-        source = (workflow_snapshot or {}).get('descriptor', {})
-        if (record.status not in ('succeeded', 'failed', 'cancelled')
-                or not _concurrency_settled(record)
-                or source.get('scope_layer', 'owner') != 'owner'
-                or source.get('source_scope', 'owner') != 'owner'
-                or source.get('owner_id') != record.owner_id
-                or BUSINESS_WORKFLOW_METADATA not in source.get('metadata', {})
-                or type(record.ended_at) not in (int, float)
-                or not math.isfinite(record.ended_at) or record.ended_at <= 0):
-            return
-        with self._locked():
-            current = self._get(record.workflow_id)
-            if (current is None or current.descriptor.owner_id != record.owner_id
-                    or BUSINESS_WORKFLOW_METADATA not in current.descriptor.metadata):
-                return
-            state = json.loads(json.dumps(current.descriptor.metadata[BUSINESS_WORKFLOW_METADATA]))
-            previous = state.get('last_run_at')
-            if previous is not None and previous >= record.ended_at:
-                return
-            state['last_run_at'] = record.ended_at
-            if state['scope']['scope_mode'] == 'unassigned':
-                state['orphan_since'] = max(state.get('orphan_since') or record.ended_at, record.ended_at)
-            self._save(replace(current, descriptor=replace(current.descriptor,
-                metadata={**current.descriptor.metadata, BUSINESS_WORKFLOW_METADATA: state})))
