@@ -742,6 +742,13 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
                 roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
                 if target.task_id:
                     bound_tasks.add(target.task_id)
+                # 精确前台目标会跳过下面的 live 遍历。请求先收取消、根任务准入暂忙时，
+                # 原停止车道仍须能凭冻结代次补送该根，不能只核运输回执。
+                if target.kind == "request" and target.turn_id in requests and binding["task_id"] in candidates["roots"]:
+                    request = active.linked_request or active
+                    if not _request_is_detached(request):
+                        bound_tasks.add(binding["task_id"])
+                        manifest["stop_roots"].append(binding["task_id"])
         if "expected_execution" in scope.metadata or (target and active and not wide):
             continue
         live = by_thread.get(thread, [])

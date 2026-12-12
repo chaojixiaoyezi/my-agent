@@ -423,6 +423,9 @@ def test_a_legacy_untyped_partial_stays_unconfirmed_even_when_every_proof_holds(
     assert final.state == "physical_exit_unconfirmed", final.result
     assert final.stop_manifest["acted_partial"] is True
     assert final.result["details"]["convergence"]["proofs"] == dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, True)
+    payload = operations.gateway_control_operation_status_payload(final)
+    assert payload["details"]["convergence"]["manifest_missing"] == ["acted_target_coverage"]
+    assert "实际处理的目标" in payload["message"] and payload["delivery_status"] == "unknown"
 
 
 def test_first_claim_process_selection_is_persisted_and_used_by_a_fresh_context(env, monkeypatch):
@@ -669,3 +672,64 @@ def test_a_transient_task_link_read_failure_in_the_redo_stays_pending(env, monke
     assert final.state == "completed" and final.result["ok"] is True, final.result
     assert "authority_close" not in final.stop_manifest.get("fence_errors", {})
     assert len(closes) == 2 and hot.cleaned == ["bg-main"] and _attempt_status(hot) == "cancelled"
+
+
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, monkeypatch, channel):
+    from agent_py_agent.tests.test_gateway_conversation_control import (
+        _bind_live_main_request,
+        _hold_foreground_lane,
+    )
+
+    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    base = SimpleAgent(AgentConfig(
+        model_backend="echo", my_agent_home=str(tmp_path / "home"), gateway_per_user_owner_scoping=True,
+    ), tmp_path)
+    paths = gateway_paths(base)
+    ensure_gateway_folders(paths)
+    scope = control_service.GatewayControlScope("tester", channel, "session")
+    owner = control_service.resolve_gateway_scope_agent(base, scope)
+    assert (owner is base) == (channel == "chat")
+    path = paths.processing / "message.json"
+    write_json_file(path, {
+        **control_service._scope_request_payload(scope), "id": "message", "status": "processing", "turn_phase": "open",
+    })
+    _hold_foreground_lane(base, path)
+    _bind_live_main_request(owner, path)
+    _reconcile_legacy_processing(paths)
+    store = owner.conversation_store
+    thread = store.threads.get_or_create(read_json_file(path)["conversation"])
+    store.tasks.bind({"task_id": "message", "thread_id": thread.thread_id, "status": "active"})
+    repo = owner.subagents.runtime_db
+    prepare = control_service._prepare_main_task_stop
+    refused = []
+
+    def prepare_busy(*args):
+        if refused:
+            return prepare(*args)
+        with monkeypatch.context() as patch:
+            calls = _refuse(patch, repo, "main_agent_run_for_task", error=lambda: RuntimeDatabaseDeferred(
+                "sqlite_connection_capacity_database", effect_scope="database_connection_admission",
+                effect_outcome="not_started",
+            ))
+            try:
+                return prepare(*args)
+            finally:
+                refused.extend(calls)
+
+    monkeypatch.setattr(control_service, "_prepare_main_task_stop", prepare_busy)
+    hot = SimpleNamespace(agent=base, paths=paths, path=path, control_scope=scope)
+    first = _stop(hot, stop_scope="thread", target_thread_ids=[thread.thread_id])
+    assert refused and first.stop_manifest["candidates"]["roots"] == ["message"], first.result
+    assert first.stop_manifest["acted"]["requests"] == ["message"]
+    assert first.stop_manifest["acted"]["roots"] == []
+    assert first.stop_manifest["stop_roots"] == ["message"] and first.stop_manifest["pending_first_delivery"]
+    assert not first.stop_manifest.get("acted_partial")
+    _commit_terminal(SimpleNamespace(agent=owner, paths=paths, path=path))
+    _restart(monkeypatch)
+    final = Context().run(_drive, hot, first.operation_id, until=lambda row: row.state != "stop_convergence_pending")
+    proof = final.result["details"]["convergence"]
+    assert final.state == "completed" and final.result["ok"], (final.stop_manifest, proof)
+    assert proof["manifest_complete"] and proof["proofs"] == dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, True)
+    assert final.stop_manifest["acted"]["roots"] == ["message"]
+    assert store.tasks.load("message").status != "active"

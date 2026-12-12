@@ -1411,7 +1411,7 @@ def _stop_delivery_status(result, manifest, proofs) -> str:
 
 def _project_stop_delivery(result, manifest, state):
     """新发表、同 ID 重放和旧件冷读共用冻结回执里的投递证据，不在查询时发起停止。"""
-    from .stop_convergence import whole_stop_proofs
+    from .stop_convergence import STOP_PROOF_NAMES, whole_stop_proofs
 
     details = result.get("details") or {}
     convergence = details.get("convergence")
@@ -1433,6 +1433,14 @@ def _project_stop_delivery(result, manifest, state):
         refusal = "原停止请求已被拒绝。" if status == "rejected" else ""
         scope_status = "首次受理时的请求范围仍待核实" if manifest.get("pending_queue_coverage") else "首次受理时目标清单不完整"
         result["message"] = f"{lead}{refusal}{scope_status}，无法确认整个范围的停止投递与退出。请用同一 operation_id 核实。"
+        return
+    if (state == "physical_exit_unconfirmed" and manifest.get("acted_partial")
+            and isinstance(proofs, dict) and all(proofs.get(key) is True for key in STOP_PROOF_NAMES)):
+        # 旧回执只留下部分投递标记，不能用已知目标的四证补造遗漏的执行身份。
+        result["details"] = {**details, "convergence": {
+            **convergence, "manifest_complete": False, "manifest_missing": ["acted_target_coverage"],
+        }}
+        result["message"] = "原停止回执未记全实际处理的目标。已记录的目标均已退出，但无法确认是否覆盖全部选中目标。"
         return
     if state != "stop_convergence_pending":
         return
@@ -1827,7 +1835,8 @@ def gateway_control_operation_status_payload(
         )
         manifest = receipt.stop_manifest
         if (receipt.state == "stop_convergence_pending" or receipt.state == "physical_exit_unconfirmed"
-                and manifest and (not manifest["complete"] or manifest.get("pending_queue_coverage"))):
+                and manifest and (not manifest["complete"] or manifest.get("pending_queue_coverage")
+                                  or manifest.get("acted_partial"))):
             _project_stop_delivery(payload, receipt.stop_manifest, receipt.state)
         if (receipt.state == "completed" and receipt.command_kind != "steer"
                 and "delivery_status" not in receipt.result):

@@ -475,6 +475,7 @@ class BackgroundShutdown:
         self.stopping = False
         self.restart_paused = False
         self.deadline = 0.0
+        self._host_deadline: float | None = None
         self.supervisor = None
         self.slices = set()
         self._finished_rechecks = OrderedDict()
@@ -788,7 +789,15 @@ class BackgroundShutdown:
     # 函数用途: 在第一次停止的绝对期限内等待原工作返回，超时保留准确阻塞。
     def wait(self, *, deadline: float | None = None):
         with self.lock:
-            cutoff = self.deadline if deadline is None else min(self.deadline, deadline)
+            # 调度循环的局部等待结束后，宿主还可用本次普通停机的剩余预算核收原片。
+            # 只接受首次绝对期限，重复清理不能续期，也不能放宽计划交接的上限。
+            cutoff = self.deadline
+            if deadline is not None:
+                if self.stopping and self._restart_deadline is None and not self._restart_handoff_approved:
+                    if self._host_deadline is None:
+                        self._host_deadline = deadline
+                    cutoff = self._host_deadline
+                cutoff = min(cutoff, deadline)
             scoped = deadline is not None or self._restart_deadline is not None
         scope = gateway_terminal_cleanup_scope(deadline=cutoff) if scoped else nullcontext()
         with scope:
