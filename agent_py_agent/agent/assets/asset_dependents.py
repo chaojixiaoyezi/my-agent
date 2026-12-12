@@ -12,7 +12,7 @@ from .asset_metadata import (
 from .descriptor import AssetDescriptor
 from .monitor_adapter import list_monitor_descriptors, list_monitor_refs
 from .pitfalls import read_known_pitfalls
-from .revision_history import get_draft, latest_version, list_versions
+from .revision_history import get_draft
 from .script_store import ScriptStore
 from .skill_adapter import list_owner_skill_descriptors
 from .topology import build_asset_topology
@@ -80,14 +80,11 @@ def require_revision(owner_home, kind, asset_id, current_revision, expected_revi
             'dependents': [{key: row[key] for key in ('kind', 'id')} for row in used]})
 
 
-# LLM: 版本只加载五条元信息，count取无删号发布序列的最新编号；不加载全量blob。
 # 函数用途: 生成两个get共用的L1字段。
 def asset_projection(owner_home, kind, asset_id, metadata, *, workspace_root=None, skill_snapshot=None):
-    latest = latest_version(owner_home, kind, asset_id)
     return {'used_by': dependents(owner_home, kind, asset_id, workspace_root=workspace_root, skill_snapshot=skill_snapshot),
             'known_pitfalls': read_known_pitfalls(owner_home, kind, asset_id, limit=5),
-            'versions': {'latest': latest['version'] if latest else 0, 'count': latest['version'] if latest else 0,
-                         'recent': list_versions(owner_home, kind, asset_id, limit=5)},
+            'versions': {'latest': 0, 'count': 0, 'recent': []},
             'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
             'member_of': normalize_member_of(metadata.get('member_of')), 'source_system': metadata.get('source_system', '')}
 
@@ -332,16 +329,14 @@ def save_lenient_workflow_draft(owner_home, value: dict, workflow_id: str, *, ow
     """保存工作流草稿（不写入正式工作流目录）。"""
     from pathlib import Path
 
-    from .revision_history import latest_version, save_draft
+    from .revision_history import save_draft
 
     home = Path(owner_home)
     payload, stripped = lenient_workflow_draft_payload(value, workflow_id, owner_id=owner_id)
-    latest = latest_version(home, 'workflow', workflow_id)
     draft = save_draft(
         home, 'workflow', workflow_id,
         payload=payload,
         side_files={'WORKFLOW.md': payload.get('body_markdown') or None},
-        base_version=latest['version'] if latest else None,
     )
     return {'draft': draft, 'published': False, 'stripped_metadata_keys': stripped}
 

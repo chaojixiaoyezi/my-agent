@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import get_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
@@ -121,8 +120,8 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     job = create_monitor(owner_agent, kind=kind, identifier=identifier, location=location)
     frozen = (job['rules'][0] if location == 'rule' else job)['execution_target']['execution_definition_ref']
     assert frozen == execution_definition_ref(kind, identifier, old)
-    legacy_versions(home, kind, identifier, 1, code=old['code'].encode(), ref=frozen['definition_sha256'])
-    assert get_version(home, kind, identifier, 1)['execution_definition_ref'] == frozen['definition_sha256']
+    historical = legacy_versions(home, kind, identifier, 1, code=old['code'].encode(), ref=frozen['definition_sha256'])
+    assert historical['execution_definition_ref'] == frozen['definition_sha256']
     if location == 'binding':
         legacy_monitor(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
                              pinned_version=1, upgrade_policy='follow_compatible')
@@ -161,7 +160,7 @@ def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, 
         store.set_enabled(identifier, False)
     else:
         getattr(store, 'delete_' + kind)(identifier)
-    assert get_version(home, kind, identifier, 1)
+    assert (home / 'data/asset_evolution/versions' / kind / identifier / 'v1.json').is_file()
     scheduler = scheduler_for(owner_agent)
     owner_agent.delivery_service.status = 'sent'
     row = _run_once(owner_agent, scheduler)

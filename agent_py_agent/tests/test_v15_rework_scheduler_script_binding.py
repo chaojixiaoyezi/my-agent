@@ -15,7 +15,7 @@ from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import (
     AssetDescriptor,
 )
-from agent_py_agent.agent.assets.revision_history import blob_get, latest_version
+from agent_py_agent.agent.assets.revision_history import blob_get
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.scheduler.execution import _execute_target_tool
 from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
@@ -41,8 +41,7 @@ def case(tmp_path, monkeypatch):
     current = store.save_script(descriptor, SOURCE)
     assert current['revision'] == 1
     from agent_py_agent.tests.legacy_asset_records import legacy_versions
-    legacy_versions(home, 'script', 'binding', 1, code=SOURCE.encode())
-    version = latest_version(home, 'script', 'binding')
+    version = legacy_versions(home, 'script', 'binding', 1, code=SOURCE.encode())
     assert version['version'] == version['storage_revision'] == 1
     payload = json.loads(blob_get(home, version['payload_blob']))
     assert 'revision' not in payload

@@ -93,7 +93,6 @@ def test_old_trial_cannot_roll_back_current_code(home):
 
 def test_live_script_ignores_publications_and_leaves_them_intact(home):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.revision_history import peek_latest_version
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
     from agent_py_agent.agent.workflows.script_runner import ScriptRunner
@@ -104,7 +103,7 @@ def test_live_script_ignores_publications_and_leaves_them_intact(home):
     legacy_versions(home, "script", "collect", 564 if local else 15)
     if local:
         legacy_versions(home, "workflow", "flow", 504)
-        assert peek_latest_version(home, "workflow", "flow")["version"] == 504
+        assert (root / "versions/workflow/flow/v504.json").is_file()
     for folder, schema in (("pending", "asset_publication"), ("compat", "asset_compat"), ("drafts", "asset_draft")):
         _save(root / folder / "script/collect.json", {"schema_version": schema + ".v1",
               "kind": "script", "asset_id": "collect", "phase": "prepared", "snapshot": {}, "edges": []})

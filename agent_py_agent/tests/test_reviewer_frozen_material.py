@@ -15,8 +15,11 @@ from agent_py_agent.tests.test_leaf_provenance_review import invoke, leaf  # noq
 def pending(case, *, business=None):
     home = case.agent.home_paths.owner_home_dir
     scripts = ScriptStore(home)
-    scripts.save_script(AssetDescriptor(id='release-review', kind='script', name='待审脚本'),
+    published = scripts.save_script(AssetDescriptor(id='release-review', kind='script', name='待审脚本'),
                         'import json\nprint(json.dumps({"value": 7}))')
+    # 已存在的旧审核材料仍须按摘要读取，当前保存不会生成历史副本。
+    from agent_py_agent.tests.legacy_asset_records import legacy_versions
+    legacy_versions(home, 'script', 'release-review', 1, code=published['code'].encode())
     store = WorkflowRunStore(home)
     gov = NativeWorkflowGovernance(None, store, owner_home=home, owner_id=case.owner, author_provider=lambda: 'parent-run')
     engine = WorkflowEngine(home, workspace_root=case.agent.root, run_authorizer=gov.require_effect,

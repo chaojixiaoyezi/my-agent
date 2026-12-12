@@ -203,13 +203,7 @@ def _status(request, node) -> str:
     return 'enabled' if node.get('enabled', True) is not False else 'disabled'
 
 
-# LLM: 工作流、固定脚本优先发布历史的版本号（与 /workflow、/script 一致），监控是逻辑版本，skill 用描述符版本。
-# 函数用途: 返回一行的版本文本。
 def _version(request, node) -> str:
-    if node['kind'] in ('workflow', 'script') and node.get('scope_layer', 'owner') == 'owner':
-        from ..assets.asset_graph_reads import published_version
-
-        return published_version(request.home, node['kind'], node['id'], node.get('version'))
     return str(node.get('version') or '')
 
 
@@ -512,7 +506,6 @@ class _FlowLoader:
         return self.skills
 
     def asset(self, kind, asset_id):
-        from ..assets.asset_graph_reads import published_version
         from ..assets.description_scope import read_description_block, skill_description_fields
 
         if kind == 'workflow':
@@ -528,8 +521,7 @@ class _FlowLoader:
             from ..assets.asset_description import description_view
 
             return {'kind': kind, 'id': asset_id, 'name': row.get('name') or asset_id,
-                    'version': published_version(self.request.home, 'script', asset_id, row.get('version')) if owner_layer
-                    else str(row.get('version') or ''), 'description': description_view(block)['text']}
+                    'version': str(row.get('version') or ''), 'description': description_view(block)['text']}
         if kind == 'skill':
             row = self._skill_rows().get(asset_id)
             if row is None:

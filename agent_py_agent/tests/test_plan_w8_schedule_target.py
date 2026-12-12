@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import get_version, latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
@@ -104,8 +103,7 @@ def test_pinned_target_runs_once_with_no_outer_model_and_ignores_summary_revisio
 def test_changed_asset_executes_current_content_even_with_published_history(tmp_path):
     case = asset_case(tmp_path)
     old = case.scripts.get_script("scheduled_script")
-    legacy_versions(case.scripts.owner_home, "script", "scheduled_script", 1, code=old["code"].encode())
-    historical = latest_version(case.scripts.owner_home, "script", "scheduled_script")
+    historical = legacy_versions(case.scripts.owner_home, "script", "scheduled_script", 1, code=old["code"].encode())
     assert historical["version"] == historical["storage_revision"] == 1
     current = case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
         'print(\'{"ok":true,"value":9}\')', expected_revision=old["revision"])
@@ -130,15 +128,13 @@ def test_changed_asset_executes_current_content_even_with_published_history(tmp_
 def test_changed_asset_runs_with_missing_old_history(tmp_path, missing):
     case = asset_case(tmp_path)
     home = case.scripts.owner_home
-    legacy_versions(home, "script", "scheduled_script", 1)
-    historical = latest_version(home, "script", "scheduled_script")
-    assert get_version(home, "script", "scheduled_script", 1) == historical
+    historical = legacy_versions(home, "script", "scheduled_script", 1)
     old = case.scripts.get_script("scheduled_script")
     current = case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
         'print(\'{"ok":true,"value":9}\')', expected_revision=old["revision"])
     if missing == "version":
         (home / "data/asset_evolution/versions/script/scheduled_script/v1.json").unlink()
-        assert get_version(home, "script", "scheduled_script", 1) is None
+        assert not (home / "data/asset_evolution/versions/script/scheduled_script/v1.json").exists()
     else:
         digest = historical[missing]
         (home / "data/asset_evolution/blobs" / digest[:2] / digest).unlink()

@@ -1555,15 +1555,8 @@ def list_repairs(owner_home, *, status='open', limit=50) -> list[dict]:
              'created_at': _iso(row[5]), 'updated_at': _iso(row[6]), **json.loads(row[7])} for row in rows]
 
 
-# LLM: 版本号统一用版本历史的最新发布版本（与工作流运行的 definition_version 同一编号，无锁只读）；没有历史记录的旧资产
-#   退回 Store revision 并加 r 前缀，两种编号不会互相误判相等；资产不存在返回空串。
-# 函数用途: 读取资产当前版本号（字符串）。
 def _current_version(owner_home, kind, asset_id) -> str:
-    from .revision_history import peek_latest_version
-
-    latest = peek_latest_version(owner_home, kind, asset_id)
-    if latest and latest.get('version'):
-        return str(latest['version'])
+    # 只认可当前存储修订，旧发布编号不能授权新候选。
     if kind == 'skill':
         meta = _skill_meta(Path(owner_home), asset_id)
         return f"r{meta.get('revision', 1)}" if meta else ''

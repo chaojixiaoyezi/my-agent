@@ -1,4 +1,4 @@
-"""Owner资产的内容寻址历史；发布记录不可变，索引可修复，不执行代码。"""
+"""资产草稿、已知问题的共享存储与提炼草稿维护。"""
 from __future__ import annotations
 
 import hashlib
@@ -19,7 +19,6 @@ from . import (
     locked_json_path,
     read_bytes_beneath,
     safe_asset_id,
-    unlink_file_beneath,
     write_text_atomic_beneath,
 )
 from .asset_metadata import strip_host_managed_metadata
@@ -32,8 +31,6 @@ VOLATILE_DESCRIPTOR_KEYS: tuple[str, ...] = (
 )
 _HISTORY_KINDS = ('script', 'workflow', 'skill', 'monitor')
 _HISTORY_PARTS = ('data', 'asset_evolution')
-_INDEX_FIELDS = ('version', 'fingerprint', 'code_sha256', 'execution_definition_ref',
-                 'published_at', 'legacy', 'restored_from', 'summary_line')
 
 
 class AssetHistoryError(ValueError):
@@ -253,323 +250,12 @@ def blob_get(owner_home, sha256: str) -> bytes | None:
         raise AssetHistoryError('ASSET_HISTORY_BLOB_MISSING', 'blob digest mismatch')
     return raw
 
-
-# LLM: 内容寻址对象不可变，直接复用完整身份校验。
-# 函数用途: 判断指定blob是否存在。
-def blob_exists(owner_home, sha256: str) -> bool:
-    return blob_get(owner_home, sha256) is not None
-
-
-# LLM: 发布记录只通过固定kind、ID和正整数版本寻址，不扫描其他资产。
-# 函数用途: 读取并验证一个不可变版本记录。
-def _record(owner_home, kind, asset_id, version):
-    parts = (*_HISTORY_PARTS, 'versions', kind, asset_id, f'v{version}.json')
-    record = _read_json(owner_home, parts)
-    if record is not None and (not isinstance(record, dict)
-            or record.get('schema_version') != 'asset_version.v1'
-            or record.get('kind') != kind or record.get('asset_id') != asset_id
-            or type(record.get('version')) is not int or record['version'] != version
-            or not all(key in record for key in _INDEX_FIELDS)):
-        raise ValueError('invalid immutable version record')
-    return record
-
-
-# LLM: 索引行只保留合同元信息，不把完整代码或描述符加载到列表。
-# 函数用途: 从发布记录投影索引行。
-def _index_row(record):
-    return {key: record[key] for key in _INDEX_FIELDS}
-
-
-# LLM: 重建只在索引缺失、损坏或存在未索引后继时执行；记录按数字而非文件名排序。
-# 函数用途: 确定性重建版本索引。
-def _rebuild_index(owner_home, kind, asset_id, *, deleted_at=None):
-    versions = sorted(int(match[1]) for name in _names(owner_home, (*_HISTORY_PARTS, 'versions', kind, asset_id))
-                      if (match := re.fullmatch(r'v([1-9][0-9]*)\.json', name)))
-    rows = [_index_row(_record(owner_home, kind, asset_id, version)) for version in versions]
-    index = {'schema_version': 'asset_version_index.v1', 'kind': kind, 'asset_id': asset_id,
-             'latest': versions[-1] if versions else 0, 'deleted_at': deleted_at, 'versions': rows}
-    if rows or deleted_at is not None:
-        _write_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json'), index)
-    return index
-
-
-# LLM: 结构和身份校验不采信索引中的外部路径或版本别名。
-# 函数用途: 校验索引形状。
-def _valid_index(index, kind, asset_id):
-    if (not isinstance(index, dict) or index.get('schema_version') != 'asset_version_index.v1'
-            or index.get('kind') != kind or index.get('asset_id') != asset_id
-            or type(index.get('latest')) is not int or index['latest'] < 0
-            or not isinstance(index.get('versions'), list)):
-        return False
-    versions = index['versions']
-    return (all(isinstance(row, dict) and type(row.get('version')) is int and row['version'] > 0
-                and all(key in row for key in _INDEX_FIELDS) for row in versions)
-            and [row['version'] for row in versions] == sorted({row['version'] for row in versions})
-            and index['latest'] == (versions[-1]['version'] if versions else 0))
-
-
-# LLM: 调用者持资产锁；补写索引失败后留下的记录必须先被认领，绝不覆盖其版本号。
-# 函数用途: 取得可信索引，必要时从不可变记录修复。
-def _load_index(owner_home, kind, asset_id):
-    parts = (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json')
-    try:
-        index = _read_json(owner_home, parts)
-    except (OSError, ValueError, UnicodeDecodeError):
-        index = None
-    if _valid_index(index, kind, asset_id):
-        latest = index['latest']
-        record = _record(owner_home, kind, asset_id, latest) if latest else None
-        successor = _record(owner_home, kind, asset_id, latest + 1)
-        if successor is None and (not latest or record is not None and _index_row(record) == index['versions'][-1]):
-            return index
-    deleted_at = index.get('deleted_at') if isinstance(index, dict) else None
-    return _rebuild_index(owner_home, kind, asset_id, deleted_at=deleted_at)
-
-
 # LLM: 快照所有blob先落盘，缺省code不是空代码；侧文件的删除标记不存blob。
 # 函数用途: 冻结定义、代码和侧文件为内容寻址对象。
 def _snapshot_blobs(owner_home, payload, code, side_files):
     return {'payload_blob': blob_put(owner_home, _canonical(_payload_copy(payload)).encode('utf-8')),
             'code_sha256': blob_put(owner_home, code) if code is not None else None,
             'side_blobs': {name: blob_put(owner_home, text.encode('utf-8')) for name, text in sorted(side_files.items())}}
-
-
-# LLM: 待发表证据只按一个资产点读，区别于canonical undo；prepared必须由原Store核对提交事实后才可发表。
-# 函数用途: 读取一份有界的快照发表义务，未知或损坏状态不当作空。
-def pending_publication(owner_home, kind, asset_id):
-    _identity(kind, asset_id)
-    value = _read_json(owner_home, (*_HISTORY_PARTS, 'pending', kind, f'{asset_id}.json'))
-    if value is not None and (not isinstance(value, dict)
-            or value.get('schema_version') != 'asset_publication.v1'
-            or value.get('kind') != kind or value.get('asset_id') != asset_id
-            or value.get('phase') not in ('prepared', 'committed')
-            or not isinstance(value.get('snapshot'), dict)):
-        raise ValueError('invalid pending asset publication')
-    return value
-
-
-# LLM: 原Store持root/canonical锁，历史锁只写证据，不反向取得canonical锁；完整正文独立于会失败的blob writer。
-# 函数用途: 原子保留准确payload、代码、侧文件和依赖身份直到发表被确认。
-def retain_publication(owner_home, kind, asset_id, snapshot, *, committed=False):
-    with _asset_lock(owner_home, kind, asset_id):
-        value = {'schema_version': 'asset_publication.v1', 'kind': kind, 'asset_id': asset_id,
-                 'phase': 'committed' if committed else 'prepared', 'snapshot': snapshot}
-        _write_json(owner_home, (*_HISTORY_PARTS, 'pending', kind, f'{asset_id}.json'), value)
-    return value
-
-
-# LLM: 只有原Store的未提交判定或不可变发表ACK后清除；不清理其它资产或任何正式记录。
-# 函数用途: 确认一个资产的待发表证据已完成。
-def acknowledge_publication(owner_home, kind, asset_id):
-    with _asset_lock(owner_home, kind, asset_id):
-        unlink_file_beneath(Path(owner_home), (*_HISTORY_PARTS, 'pending', kind, f'{asset_id}.json'))
-
-
-# LLM: 原Store持root/canonical锁；只取_asset_lock，按内容摘要幂等保留证据，仅清仍等于原义务的活动槽，不删隔离叶。
-# 函数用途: 隔离不能发表的准确快照，避免同ID重建修订撞号或误清新提交。
-def quarantine_publication(owner_home, kind, asset_id, pending, *, error_code) -> dict:
-    _identity(kind, asset_id)
-    record = {'schema_version': 'asset_publication_unpublishable.v1', 'kind': kind,
-              'asset_id': asset_id, 'error_code': str(error_code), 'quarantined_at': _iso_time(),
-              'publication': pending}
-    revision = int(pending['snapshot'].get('storage_revision') or 0)
-    digest = hashlib.sha256(_canonical(pending).encode('utf-8')).hexdigest()[:16]
-    parts = (*_HISTORY_PARTS, 'pending', kind, f'{asset_id}.unpublishable.{revision}.{digest}.json')
-    with _asset_lock(owner_home, kind, asset_id):
-        if _read_json(owner_home, parts) is None:
-            _write_json(owner_home, parts, record)
-        active = (*_HISTORY_PARTS, 'pending', kind, f'{asset_id}.json')
-        # 已经出现另一份义务时，只保留本次旧证据，不删除新活动槽。
-        if _read_json(owner_home, active) == pending:
-            unlink_file_beneath(Path(owner_home), active)
-    return record
-
-
-# LLM: 发布版本与storage_revision独立；仅显式WORKFLOW.md、同存储修订或未指定修订、同定义且无正文/侧文件的workflow可补全；新修订、pin变化和回滚仍追加版本，CAS不变。
-# 函数用途: 在跨片保存入口之间去重、受限补全或追加完整正式版本。
-def record_version(owner_home, kind, asset_id, *, payload: Mapping, code: bytes | None = None,
-                   side_files: Mapping[str, str | None] | None = None,
-                   execution_definition_ref: str | None = None, storage_revision: int | None = None,
-                   pins: Mapping | None = None, summary_line: str = '', published_at: str | None = None,
-                   legacy: bool = False, restored_from: int | None = None,
-                   expected_latest: int | None = None) -> dict:
-    _identity(kind, asset_id)
-    if code is not None and not isinstance(code, bytes) or type(legacy) is not bool:
-        raise ValueError('invalid version snapshot')
-    if pins is not None and not isinstance(pins, Mapping):
-        raise ValueError('pins must be an object')
-    for value in (storage_revision, expected_latest):
-        if value is not None:
-            _integer(value)
-    if restored_from is not None:
-        _integer(restored_from, minimum=1)
-    sides = _side_files(side_files)
-    payload = _payload_copy(payload)
-    if kind == 'workflow':
-        if 'WORKFLOW.md' in sides:
-            payload['body_markdown'] = sides['WORKFLOW.md']
-        elif side_files is None and payload.get('body_markdown'):
-            sides['WORKFLOW.md'] = payload['body_markdown']
-    fingerprint = asset_fingerprint(payload=payload, code=code, side_files=sides)
-    published = _iso_time(published_at)
-    summary = _single_line(summary_line, limit=120)
-    frozen_pins = json.loads(_canonical(dict(pins))) if pins is not None else {'scripts': {}, 'skills': {}, 'workflows': {}}
-    base_pin = payload.get('metadata', {}).get('base_workflow_pin') if kind == 'workflow' else None
-    if base_pin is not None:
-        if not isinstance(base_pin, Mapping):
-            raise ValueError('invalid base workflow pin')
-        base_id = safe_asset_id(base_pin.get('id'))
-        base_version = _integer(base_pin.get('version'), minimum=1)
-        if get_version(owner_home, 'workflow', base_id, base_version) is None:
-            raise AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-        workflows = frozen_pins.setdefault('workflows', {})
-        if not isinstance(workflows, dict) or base_id in workflows and workflows[base_id] != {'version': base_version}:
-            raise ValueError('conflicting base workflow pin')
-        workflows[base_id] = {'version': base_version}
-    with _asset_lock(owner_home, kind, asset_id):
-        index = _load_index(owner_home, kind, asset_id)
-        latest = index['latest']
-        if expected_latest is not None and expected_latest != latest:
-            raise AssetHistoryError('ASSET_VERSION_CONFLICT')
-        previous = _record(owner_home, kind, asset_id, latest) if latest else None
-        blobs = _snapshot_blobs(owner_home, payload, code, sides)
-        if (kind == 'workflow' and previous is not None and not previous.get('side_blobs')
-                and restored_from is None
-                and (storage_revision is None or storage_revision == previous.get('storage_revision'))
-                and side_files is not None and 'WORKFLOW.md' in sides):
-            prev_payload = _payload_copy(json.loads(_required_blob(owner_home, previous['payload_blob'])))
-            if (not prev_payload.get('body_markdown')
-                    and {**prev_payload, 'body_markdown': ''} == {**payload, 'body_markdown': ''}):
-                record = {**previous, 'fingerprint': fingerprint, **blobs,
-                          'pins': {**previous.get('pins', {}), **frozen_pins}}
-                if record != previous:
-                    _write_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, asset_id, f'v{latest}.json'), record)
-                    index = {**index, 'versions': [*index['versions'][:-1], _index_row(record)]}
-                    _write_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json'), index)
-                return {'created': False, 'version': latest, 'record': record}
-        if (previous is not None and previous['fingerprint'] == fingerprint
-                and (kind != 'workflow' or pins is None or previous.get('pins', {}) == frozen_pins)):
-            # 原始换行不同仍保留blob，供按raw code_sha256冻结的在途读取者使用。
-            return {'created': False, 'version': latest, 'record': previous}
-        version = latest + 1
-        record = {'schema_version': 'asset_version.v1', 'kind': kind, 'asset_id': asset_id,
-                  'version': version, 'fingerprint': fingerprint, **blobs,
-                  'execution_definition_ref': execution_definition_ref, 'storage_revision': storage_revision,
-                  'pins': frozen_pins, 'summary_line': summary, 'published_at': published,
-                  'legacy': legacy, 'restored_from': restored_from}
-        record_parts = (*_HISTORY_PARTS, 'versions', kind, asset_id, f'v{version}.json')
-        if _read_json(owner_home, record_parts) is not None:
-            raise AssetHistoryError('ASSET_VERSION_CONFLICT')
-        _write_json(owner_home, record_parts, record)
-        index = {**index, 'latest': version, 'deleted_at': None,
-                 'versions': [*index['versions'], _index_row(record)]}
-        _write_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json'), index)
-        return {'created': True, 'version': version, 'record': record}
-
-
-# LLM: 最新版本只来自已落盘记录，索引投影损坏时先修复。
-# 函数用途: 读取最新发布记录。
-def latest_version(owner_home, kind, asset_id) -> dict | None:
-    with _asset_lock(owner_home, kind, asset_id):
-        latest = _load_index(owner_home, kind, asset_id)['latest']
-        return _record(owner_home, kind, asset_id, latest) if latest else None
-
-
-# LLM: 只读查看专用：不取资产锁、不建目录、不重建索引；索引经原子替换写入，读到的总是某个完整索引，坏或缺返回 None。
-# 函数用途: 无锁读取资产最新发布版本的索引行，供列表视图逐项显示版本号。
-def peek_latest_version(owner_home, kind, asset_id) -> dict | None:
-    _identity(kind, asset_id)
-    try:
-        index = _read_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json'))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-    if not _valid_index(index, kind, asset_id) or not index['latest']:
-        return None
-    return index['versions'][-1]
-
-
-# LLM: 不使用当前代码兜底，删除资产后仍可按原编号读取。
-# 函数用途: 精确读取一个发布版本。
-def get_version(owner_home, kind, asset_id, version: int) -> dict | None:
-    _identity(kind, asset_id)
-    _integer(version, minimum=1)
-    return _record(owner_home, kind, asset_id, version)
-
-
-# LLM: 所有显式过滤条件同时成立；先在索引筛选，只读取最新命中的一份记录。
-# 函数用途: 通过代码SHA、执行身份或指纹定位历史。
-def find_version(owner_home, kind, asset_id, *, code_sha256: str | None = None,
-                 execution_definition_ref: str | None = None, fingerprint: str | None = None) -> dict | None:
-    filters = {'code_sha256': code_sha256, 'execution_definition_ref': execution_definition_ref, 'fingerprint': fingerprint}
-    with _asset_lock(owner_home, kind, asset_id):
-        rows = _load_index(owner_home, kind, asset_id)['versions']
-        match = next((row for row in reversed(rows) if all(value is None or row[key] == value
-                                                          for key, value in filters.items())), None)
-        return _record(owner_home, kind, asset_id, match['version']) if match else None
-
-
-# LLM: 返回有界元信息窗口，不加载所有历史正文。
-# 函数用途: 按新到旧列出发布版本。
-def list_versions(owner_home, kind, asset_id, *, limit: int = 20) -> list[dict]:
-    _identity(kind, asset_id)
-    _integer(limit)
-    if limit == 0:
-        return []
-    with _asset_lock(owner_home, kind, asset_id):
-        return list(reversed(_load_index(owner_home, kind, asset_id)['versions'][-limit:]))
-
-
-# LLM: 仅软删除索引，不触及记录、代码或其他被固定的blob。
-# 函数用途: 标记原资产已删除。
-def mark_deleted(owner_home, kind, asset_id, *, deleted_at: str) -> None:
-    deleted = _iso_time(deleted_at)
-    with _asset_lock(owner_home, kind, asset_id):
-        index = _load_index(owner_home, kind, asset_id)
-        _write_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json'),
-                    {**index, 'deleted_at': deleted})
-
-
-# LLM: blob必须精确存在且hash匹配，不能从当前资产补齐缺失快照。
-# 函数用途: 读取一个历史快照必需对象。
-def _required_blob(owner_home, digest):
-    if digest is None:
-        raise AssetHistoryError('ASSET_HISTORY_BLOB_MISSING')
-    raw = blob_get(owner_home, digest)
-    if raw is None:
-        raise AssetHistoryError('ASSET_HISTORY_BLOB_MISSING')
-    return raw
-
-
-# LLM: 先读取并核验全部对象再写staging；不执行代码，不用当前版本兜底。
-# 函数用途: 将指定脚本快照落成独立执行目录。
-def materialize_script(owner_home, record: Mapping, staging_root) -> Path:
-    if not isinstance(record, Mapping) or record.get('kind') != 'script':
-        raise ValueError('materialization requires a script record')
-    asset_id, version = record.get('asset_id'), record.get('version')
-    _identity('script', asset_id)
-    _integer(version, minimum=1)
-    if record.get('schema_version') != 'asset_version.v1':
-        raise AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-    payload = json.loads(_required_blob(owner_home, record.get('payload_blob')))
-    if not isinstance(payload, dict):
-        raise ValueError('invalid materialization payload')
-    entrypoint = safe_asset_id(payload.get('entrypoint', 'main.py'))
-    side_blobs = record.get('side_blobs', {})
-    if not isinstance(side_blobs, Mapping):
-        raise ValueError('invalid side blob map')
-    files = {entrypoint: _required_blob(owner_home, record.get('code_sha256'))}
-    names = {entrypoint.casefold()}
-    for name, digest in side_blobs.items():
-        safe_asset_id(name)
-        if name.casefold() in names:
-            raise ValueError('duplicate materialized filename')
-        names.add(name.casefold())
-        files[name] = _required_blob(owner_home, digest)
-    staging = Path(staging_root)
-    staging.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name, raw in files.items():
-        _write_bytes(staging, (asset_id, f'v{version}', name), raw)
-    return staging / asset_id / f'v{version}'
 
 
 # LLM: 草稿可覆盖但不占正式版本；code和side仍只存内容寻址对象。
@@ -605,32 +291,6 @@ def get_draft(owner_home, kind, asset_id) -> dict | None:
     return draft
 
 
-# LLM: 只列草稿叶名（<资产ID>.json），不读内容；非法名跳过，目录不存在返回空。
-# 函数用途: 列出一类资产当前有草稿的资产 ID。
-def draft_ids(owner_home, kind) -> list[str]:
-    if kind not in _HISTORY_KINDS:
-        raise ValueError('invalid asset history kind')
-    found = []
-    for name in sorted(_names(owner_home, (*_HISTORY_PARTS, 'drafts', kind))):
-        if not name.endswith('.json'):
-            continue
-        try:
-            found.append(safe_asset_id(name[:-5]))
-        except ValueError:
-            continue
-    return found
-
-
-# LLM: 只删草稿叶，不删blob或正式版本，读取和删除共用资产锁。
-# 函数用途: 删除指定草稿并返回是否存在。
-def delete_draft(owner_home, kind, asset_id) -> bool:
-    with _asset_lock(owner_home, kind, asset_id):
-        if get_draft(owner_home, kind, asset_id) is None:
-            return False
-        unlink_file_beneath(Path(owner_home), (*_HISTORY_PARTS, 'drafts', kind, f'{asset_id}.json'))
-        return True
-
-
 # LLM: 无法确认时间或结构的对象保留，不把未知当过期。
 # 函数用途: 判定一个辅助对象是否超过TTL。
 def _expired(value, now, days):
@@ -643,37 +303,6 @@ def _expired(value, now, days):
         return False
     return instant is not None and instant + timedelta(days=days) <= now
 
-
-# LLM: 兼容账本只存结构化回放结论，读取不触发升级或执行。
-# 函数用途: 读取原顺序兼容边。
-def read_compat_edges(owner_home, kind, asset_id) -> list[dict]:
-    _identity(kind, asset_id)
-    ledger = _read_json(owner_home, (*_HISTORY_PARTS, 'compat', kind, f'{asset_id}.json'))
-    if ledger is None:
-        return []
-    if not isinstance(ledger, dict) or ledger.get('schema_version') != 'asset_compat.v1' or not isinstance(ledger.get('edges'), list):
-        raise ValueError('invalid compatibility ledger')
-    return ledger['edges']
-
-
-# LLM: 回放结论只接受三个枚举，锁内重读后追加观察；相同边的最后观察决定后续查询。
-# 函数用途: 记录一次版本兼容性回放结论。
-def record_compat_edge(owner_home, kind, asset_id, *, from_version: int, to_version: int,
-                       verdict: str, replayed: int = 0, evidence_ref: str = '',
-                       recorded_at: str | None = None) -> dict:
-    _identity(kind, asset_id)
-    _integer(from_version, minimum=1)
-    _integer(to_version, minimum=1)
-    _integer(replayed)
-    if to_version <= from_version or verdict not in ('replay_passed', 'replay_failed', 'inconclusive'):
-        raise ValueError('invalid compatibility edge')
-    edge = {'from_version': from_version, 'to_version': to_version, 'verdict': verdict,
-            'replayed': replayed, 'evidence_ref': evidence_ref, 'recorded_at': _iso_time(recorded_at)}
-    with _asset_lock(owner_home, kind, asset_id):
-        edges = read_compat_edges(owner_home, kind, asset_id)
-        _write_json(owner_home, (*_HISTORY_PARTS, 'compat', kind, f'{asset_id}.json'),
-                    {'schema_version': 'asset_compat.v1', 'edges': [*edges, edge]})
-    return edge
 
 
 # 资产辅助状态完整扫描后再次扫描的最小间隔秒数。

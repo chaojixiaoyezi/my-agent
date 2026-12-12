@@ -26,7 +26,6 @@ import pytest
 from agent_py_agent.agent.assets.descriptor import (
     AssetDescriptor,
 )
-from agent_py_agent.agent.assets.revision_history import latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
 from agent_py_agent.agent.backends.base import ModelResponse
@@ -248,7 +247,7 @@ def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
             folded = case.scripts.fold_run_summaries('scheduled_script')
             assert folded['revision'] > initial['revision']
             assert folded['execution_definition_ref'] == initial['execution_definition_ref']
-            assert latest_version(home, 'script', 'scheduled_script') is None
+            assert not (home / 'data/asset_evolution/versions').exists()
     assert len({row['run_id'] for row in frozen}) == 2
     assert case.agent.backend.prompts == []
 

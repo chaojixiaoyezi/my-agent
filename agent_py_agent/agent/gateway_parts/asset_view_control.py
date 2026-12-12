@@ -909,7 +909,6 @@ def _monitors_by_workflow(monitors):
 def _row(home, kind, raw, metadata, used_by, monitors, block):
     from ..assets.asset_description import DESCRIPTION_KEY, public_description_fields
     from ..assets.description_scope import description_preview_block, skill_description_fields
-    from ..assets.revision_history import peek_latest_version
 
     row = {'kind': kind, 'id': raw['id'], 'name': raw.get('name') or raw['id'], 'enabled': raw.get('enabled', True),
            'scope_layer': raw.get('scope_layer', 'owner'), 'used_by': used_by,
@@ -920,8 +919,7 @@ def _row(home, kind, raw, metadata, used_by, monitors, block):
                    source=metadata.get('source', ''), stable_id=metadata.get('stable_id', ''),
                    when_to_use=raw.get('when_to_use', ''), description_truncated=preview.get('truncated') is True)
         return row
-    latest = peek_latest_version(home, kind, raw['id']) if row['scope_layer'] == 'owner' else None
-    row.update(public_description_fields(description_preview_block(block)), version=latest['version'] if latest else None,
+    row.update(public_description_fields(description_preview_block(block)), version=raw.get('version') or None,
                monitors=monitors)
     if kind == 'workflow':
         row['steps'] = [step.get('step_id', '') for step in raw.get('steps', ())]
