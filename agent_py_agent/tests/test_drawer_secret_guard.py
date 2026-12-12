@@ -2,6 +2,7 @@
 import json
 import os
 import stat
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -77,6 +78,29 @@ if opts.get("wait"):
     Path("ready").touch()
     signal.pause()
 '''
+
+
+def _timeout_after_write(monkeypatch, ready):
+    from agent_py_agent.agent.tooling import process_registry
+    from agent_py_agent.agent.workflows import script_runner
+
+    # 只控制存活轮询后的期限检查。启动、进程身份及回收仍使用真实时钟。
+    observe = process_registry.observe_owned_posix_root
+    clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=time.sleep)
+    before = time.monotonic()
+
+    def deadline_tick():
+        clock.monotonic = time.monotonic
+        return time.monotonic() + 1 if ready.is_file() else before
+
+    def poll(process):
+        exited = observe(process)
+        if exited is not True:
+            clock.monotonic = deadline_tick
+        return exited
+
+    monkeypatch.setattr(script_runner, 'time', clock)
+    monkeypatch.setattr(process_registry, 'observe_owned_posix_root', poll)
 
 
 @pytest.mark.parametrize('kind', ('main', 'user'))
@@ -155,6 +179,7 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
                 turn_credential_redaction(agent, current).close()
         else:
             if case == 'timeout':
+                _timeout_after_write(monkeypatch, drawer / 'ready')
                 params.update(inputs={'wait': True}, timeout_seconds=1)
             elif case != 'plain':
                 params['inputs'] = {case: True}
@@ -198,6 +223,7 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             else:
                 assert message in receipt['stderr_tail']
             if case == 'timeout':
+                assert (drawer / 'ready').is_file()
                 assert 'SCRIPT_TIMEOUT' in receipt['stderr_tail'] and receipt['exit_code'] != 0
             if case == 'deadline':
                 assert 'SCRIPT_TIMEOUT' in receipt['stderr_tail'] and receipt['exit_code'] == 0
