@@ -529,7 +529,7 @@ def _run_query_attempts(owner_home, script_id, inputs, runner, record, history, 
         uncertain = (isinstance(context, dict) and bool(context.get('cleanup_error'))
                      or bool(_result_field(result, 'delivery_receipts', ()))
                      or _result_field(result, 'effect_outcome') == 'unknown')
-        if (not code or uncertain or not retry_is_safe(record) or len(retries) >= max_retries
+        if (not code or uncertain or options.get('offline_test') or not retry_is_safe(record) or len(retries) >= max_retries
                 or deadline is None):
             break
         delay = jittered_backoff(len(retries) + 1, base_delay=base_delay_seconds, max_delay=max_delay_seconds)

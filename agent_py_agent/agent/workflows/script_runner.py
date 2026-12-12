@@ -1837,6 +1837,12 @@ class ScriptRunner:
         if not math.isfinite(timeout) or not 0 < timeout <= 3600:
             raise ValueError('脚本超时必须为 (0, 3600] 秒')
         sources = payload(metadata.get('data_sources', {}) if override_data_sources is None else override_data_sources)
+        offline_test = capture.get('offline_test') is True
+        # 只认本次实际绑定的定义。旧数据源可另外授予数据库写权限，必须在解密和启动前拒绝。
+        if offline_test and (has_cred or sources or metadata.get('data_sources')
+                             or (metadata.get('access_contract') or {}).get('data_sources')):
+            raise ValueError('离线试跑不支持凭据和数据源，未启动。请将计算逻辑拆成独立脚本，用 inputs 传测试数据。')
+        extra_writes = () if offline_test else self.extra_write_roots
         input_json = json.dumps(payload(inputs), ensure_ascii=False, allow_nan=False)
         timings['configuration_load_ms'] += (time.monotonic() - clock) * 1000
         clock = time.monotonic()
@@ -1852,7 +1858,8 @@ class ScriptRunner:
         # 出站规划持有路由租约：脚本进程组由 _execute 回收后，在本上下文退出时释放。
         egress: SandboxEgressPlan | None = None
         try:
-            drawer_dir, drawer_check = prepare_script_drawer(self.owner_home, script_id, cred_stack)
+            drawer_dir, drawer_check = prepare_script_drawer(
+                staging_root if offline_test else self.owner_home, script_id, cred_stack)
             capture['drawer_dir'] = drawer_dir
             capture['drawer_check'] = drawer_check
             history = script_history_record(self.owner_home, script_id, self.workspace_root)
@@ -1866,7 +1873,7 @@ class ScriptRunner:
             if history is None:
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
                                           metadata['code'], file_mode=0o700)
-            requested_network = _network_access(metadata, network_access) and self.network_enabled
+            requested_network = not offline_test and _network_access(metadata, network_access) and self.network_enabled
             egress = plan_sandbox_egress(network_egress, network_access=requested_network)
             net_allowed = egress.network_access
             if egress.fact:
@@ -1876,7 +1883,9 @@ class ScriptRunner:
                 raise _network_sandbox_refusal(egress.fact.partition(':')[2])
             denied_ports = gateway_bound_ports()
             context = self._work_context(folder)
-            target = current_run_out_target(self.owner_home) if self.run_out_quota is not None else None
+            if offline_test and context is not None:
+                context['effective_path_scope'] = {**context['effective_path_scope'], 'write_roots': []}
+            target = current_run_out_target(self.owner_home) if self.run_out_quota is not None and not offline_test else None
             if target is not None:
                 try:
                     descriptor = open_directory_beneath(folder, ('run_out',), create=True, require_dir_fd=True)
@@ -1963,7 +1972,7 @@ class ScriptRunner:
                                            self.owner_scope_root, self.agent_home_root)
             child_cwd = folder if history is not None else drawer_dir
             if self.use_sandbox:
-                shared_root = child_cwd if (self.restrict_to_roots or has_cred) else self.owner_home
+                shared_root = child_cwd if (self.restrict_to_roots or has_cred or offline_test) else self.owner_home
                 shared_skill_roots = ()
                 if (sys.platform.startswith('linux') and self.owner_scope_root is not None
                         and self.agent_home_root is not None and not exact_read_scope
@@ -1974,7 +1983,7 @@ class ScriptRunner:
                         shared_skill_roots = (skills,)
                 sandbox = AttemptExecutionSandbox(AttemptSandboxSpec(
                     attempt_view=child_cwd, staging_root=folder, shared_workspace=shared_root, owner_home=shared_root,
-                    extra_write_roots=(folder, drawer_dir, *self.extra_write_roots, *ds_runtime.write_roots),
+                    extra_write_roots=(folder, drawer_dir, *extra_writes, *ds_runtime.write_roots),
                     public_read_roots=tuple(dict.fromkeys((folder, drawer_dir, *runtime_read_roots,
                                                           *self.public_read_roots, *ds_runtime.read_roots,
                                                           *shared_skill_roots))),
@@ -2008,7 +2017,7 @@ class ScriptRunner:
                                           _PYTHON_GUARD_CODE, file_mode=0o700)
                 resolved_folder = folder.resolve(strict=False)
                 resolved_drawer = drawer_dir.resolve(strict=False)
-                write_roots = (resolved_folder, resolved_drawer, *self.extra_write_roots, *ds_runtime.write_roots, Path('/dev'))
+                write_roots = (resolved_folder, resolved_drawer, *extra_writes, *ds_runtime.write_roots, Path('/dev'))
                 persona_paths = tuple(path.resolve(strict=False) for path in persona_process_protected_paths(self.owner_home))
                 guard_cfg = {
                     'read_scope_mode': self.read_scope_mode,
@@ -2101,7 +2110,7 @@ class ScriptRunner:
     # 函数用途: 执行脚本并返回结构化结果，单步调试可显式禁止资产摘要写入。
     def run_script(self, script_id, inputs=None, *, timeout_seconds: int | float | None = None,
                    override_data_sources=None, network_access: bool | None = None, record_summary: bool = True,
-                   require_json_output: bool = True):
+                   require_json_output: bool = True, offline_test: bool = False):
         from ..tooling.sandbox import SandboxUnavailable
         from ..user_space.task_credential_storage import CredentialInputError
 
@@ -2109,6 +2118,8 @@ class ScriptRunner:
             raise ValueError('record_summary必须是布尔值')
         if type(require_json_output) is not bool:
             raise ValueError('require_json_output必须是布尔值')
+        if type(offline_test) is not bool:
+            raise ValueError('offline_test必须是布尔值')
         cred_entries = _normalized_runner_cred_entries(self)
         cred_leases = tuple(lease for _target, lease in cred_entries)
         has_cred = bool(cred_leases)
@@ -2119,6 +2130,7 @@ class ScriptRunner:
         cleanup, capture, execution_error = {}, {'phase': 'preflight', 'timings': dict.fromkeys(_TIMING_FIELDS, 0.0)}, {}
         # 脚本进程与同一 owner 的 shell、沙箱与受控命令共用一个准入份额键（Q-20：受管代次的 user_id 优先，否则 owner 根）。
         capture['admission_owner'] = foreground_admission_owner_key(self.owner_scope_root or self.owner_home)
+        capture['offline_test'] = offline_test
         delivery_receipts = []
         batch, envelope_parsed, output_dir, output_artifacts = None, False, '', ()
         delivery_unverified = False
@@ -2183,7 +2195,8 @@ class ScriptRunner:
                         if turn_red is not None:
                             output = turn_red.redact_value(output)
                             intents = turn_red.redact_value(intents)
-                self._admit_delivery(intents, output, metadata, capture.get('work_context'), receipts=delivery_receipts)
+                if not offline_test:
+                    self._admit_delivery(intents, output, metadata, capture.get('work_context'), receipts=delivery_receipts)
                 if batch is not None and batch.artifacts:
                     output_dir, output_artifacts = batch.publish()
         except ToolCancelled as exc:
@@ -2353,6 +2366,6 @@ class ScriptRunner:
             _stamp_launch_id(propagate, launch_id)
             _stamp_attribute(propagate, 'script_result', result)
             raise propagate
-        if record_summary:
+        if record_summary and not offline_test:
             _record_summary(self.owner_home, result)
         return result
