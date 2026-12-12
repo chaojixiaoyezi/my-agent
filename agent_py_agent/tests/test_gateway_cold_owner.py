@@ -1,6 +1,8 @@
 """领取后冷构造、同代合流与重新租用。"""
 
+import gc
 import json
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
@@ -15,6 +17,10 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 
 class _Resolved(Exception):
+    pass
+
+
+class _OwnerGeneration:
     pass
 
 
@@ -86,7 +92,7 @@ def test_claim_does_not_queue_behind_other_owner(request_owner, monkeypatch, cha
 
 
 @pytest.mark.parametrize("superseded", [False, True])
-def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_owner, superseded):
+def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_owner, monkeypatch, superseded):
     _, pool, steps = request_owner
     owner = OwnerIdentity.provider_user("feishu", "cold")
     entered, release = Event(), Event()
@@ -94,7 +100,7 @@ def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_ow
     def build(*args):
         entered.set()
         assert release.wait(10)
-        return object()
+        return _OwnerGeneration()
 
     pool._builder = build
     with ThreadPoolExecutor(2) as executor:
@@ -109,14 +115,25 @@ def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_ow
         finally:
             release.set()
         previous = creator.result()
+    del creator
     assert wait.ready()
     current = pool.get(owner, force_reload=True)
     assert previous is not current
+    evicted = weakref.ref(previous)
+    del previous
     if superseded:
         with pytest.raises(StopIteration) as result:
             next(request)
         assert result.value.value is False
     else:
+        check_pin = worker._stamp_claim_owner_epoch
+
+        def check_repin(*args):
+            gc.collect()
+            assert evicted() is None
+            return check_pin(*args)
+
+        monkeypatch.setattr(worker, "_stamp_claim_owner_epoch", check_repin)
         assert _resolved(request) is current
     assert not pool._pins and not pool._building
 

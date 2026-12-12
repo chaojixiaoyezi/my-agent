@@ -1587,9 +1587,9 @@ def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None
     _record_active_owner(agent, owner)  # 登记进共享活跃表,让后台主代理循环能逐 owner tick 叫回
     try:
         if isinstance(lease_stack, _ClaimOwnerLeases):
-            previous = lease_stack.previous
-            if previous is not None:
-                previous.future.result()  # 只传播构造错误，旧代可能已经退役。
+            if lease_stack.previous is not None:
+                lease_stack.previous.future.result()  # 只传播构造错误，旧代可能已经退役。
+                lease_stack.previous = None
             return lease_stack.enter_context(_owner_pool(agent).acquire_pinned(owner, foreground=True))
         if lease_stack is not None:
             return lease_stack.enter_context(_owner_pool(agent).acquire_pinned(owner))
@@ -1890,15 +1890,17 @@ def _process_claimed_gateway_request_path_steps(
 ):
     previous = None
     while True:
-        result = yield from _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park, previous)
-        if not isinstance(result, owner_scoped_pool.OwnerBuildPending):
-            return result
+        leases = _ClaimOwnerLeases(previous) if park else ExitStack()
+        # 恢复时只让租用栈持有构造 Future，以便查错后立即释放旧代。
+        previous = None
+        previous = yield from _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park, leases)
+        if not isinstance(previous, owner_scoped_pool.OwnerBuildPending):
+            return previous
         # 未进业务、未取得 pin。释放工位，醒来重新读取原领取、取消和身份。
-        yield ParkedFutureGroup([result.future])
-        previous = result
+        yield ParkedFutureGroup([previous.future])
 
 
-def _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park, previous):
+def _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park, leases):
     if (claim is None or processing_path != claim.path
             or processing_path != paths.processing / f"{claim.request_id}.json"
             or not claim.execution_attempt_id or claim.lease_epoch <= 0):
@@ -1960,7 +1962,7 @@ def _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park
             )
         return True
 
-    with (_ClaimOwnerLeases(previous) if park else ExitStack()) as leases:
+    with leases:
         try:
             request_agent = _resolve_request_agent(agent, request_payload, leases, **(
                 {"managed_paths": paths} if MANAGED_BUSINESS_INGRESS_KEY in request_payload else {}))
