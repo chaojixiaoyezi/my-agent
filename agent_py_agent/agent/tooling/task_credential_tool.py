@@ -79,6 +79,19 @@ class RequestCredentialsTool(BaseTool):
             idempotency_policy=IdempotencyPolicy(scope='operation'),timeout_policy=TimeoutPolicy(seconds=30),
             input_policy=ToolInputPolicy(internal_parameters=('__tool_call_id',), metadata_url_parameters=('url',)))
 
+    @staticmethod
+    def independent_input_request(params):
+        """只声明独立的新申请。更新会替换原卡，不能越过等待边界。"""
+        if params.get('operation', 'request') != 'request':
+            return None
+        from ..user_space.task_credential_groups import normalize_credential_alias
+
+        try:
+            alias = normalize_credential_alias(params.get('alias'))
+        except CredentialValidationError:
+            alias = ''
+        return {'alias': alias} if alias else {}
+
     # LLM: 查询只转交宿主选择结果，不重排/不换账号；参数前置校验与既有引用动作分发分离，request/update公开认证配置状态，执行期绑定异常返回execution阶段结构化诊断。
     # 函数用途: 查找已授权凭据或明确管理/申请原卡；模型仅获安全摘要、引用、认证配置状态及准确状态，不读取秘密。
     def execute(self, params):
@@ -122,6 +135,9 @@ class RequestCredentialsTool(BaseTool):
                 result['status'] = 'waiting_input'
                 envelope['input_dependency'] = {'input_id': row['input_id'], 'status': 'waiting_input', 'expires_at': row['expires_at'], 'verification_status':row.get('verification_status','unverified'), 'replaces_ref':row.get('replaces_ref','')}
                 envelope['input_dependency']['request_delivery'] = result['request_delivery']
+                for key in ('alias', 'origin', 'access_scope', 'scope_notice'):
+                    if result.get(key):
+                        envelope['input_dependency'][key] = result[key]
             return ToolHandlerOutcome('request_credentials', True, json.dumps(result, ensure_ascii=False), result_envelope=envelope)
         except ToolApprovalScopeUnavailable:
             return _credential_error('CREDENTIAL_TASK_NOT_ACTIVE', '当前任务执行范围不可用，未发送凭据卡，请从原会话重新发起。',
@@ -258,4 +274,5 @@ def _credential_error(code, message, *, stage='preflight', effect_outcome='not_s
     logging.getLogger(__name__).warning('credential_tool_failure code=%s stage=%s effect_outcome=%s diagnostic=%s',
         code, stage, effect_outcome, diagnostic or {})
     return ToolHandlerOutcome('request_credentials', False, message, error_code=code,
-        effect_outcome=effect_outcome, result_envelope={'credential_error': {'stage': stage, 'error_code': code, 'diagnostic': diagnostic or {}}})
+        effect_outcome=effect_outcome, result_envelope={'input_request_error': message,
+            'credential_error': {'stage': stage, 'error_code': code, 'diagnostic': diagnostic or {}}})

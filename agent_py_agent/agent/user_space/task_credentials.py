@@ -418,9 +418,14 @@ def _commit_credential_receipt(agent, path, row, receipt):
             _merge_credential_receipt(latest, row, receipt, effect)
             _save_credential_row(admission,path,latest)
     if not receipt.ok:
+        message = '凭据卡没有可验证送达回执，请核对原操作；不要在聊天中发送密码。'
+        if receipt.error_code == 'CHANNEL_CONTROL_PROVIDER_REJECTED':
+            reason = f"（错误码 {diagnostic['provider_code']}）" if 'provider_code' in diagnostic else ''
+            message = f'平台拒绝了这张凭据卡{reason}，未发送。请核对卡片字段和应用权限。'
+        elif receipt.error_code == 'CHANNEL_CONTROL_AUTH_UNAVAILABLE':
+            message = '通道认证不可用，这张卡未发送。请先核对应用授权。'
         raise CredentialInputError(receipt.error_code or 'CREDENTIAL_CARD_NOT_DELIVERED',
-            '凭据卡没有可验证送达回执，请核对原操作；不要在聊天中发送密码。',
-            stage='delivery', effect_outcome=effect, diagnostic=diagnostic)
+            message, stage='delivery', effect_outcome=effect, diagnostic=diagnostic)
 
 
 # LLM: 回执只合并相同签名/input/generation，保护已提交或终止状态；异代不覆盖，仍报告旧发送事实。
@@ -467,6 +472,7 @@ def _reuse_credential_request(agent, previous, row, scope, url, refresh_ref):
 # 函数用途: 登记凭据通用输入，失败时删除新行或恢复先前授权；不发送卡片、泄露异常正文或留永久等待。
 def _register_credential_input(agent, scope, row, path, previous):
     from ..conversation.input_dependencies import create_input_dependency, input_dependency_path
+    from ..conversation.input_dependency_index import TaskInputCapacityExceeded
     try:
         replaces_input_id = ''
         if previous and previous.get('status') == 'pending' and previous.get('scope', {}).get('root_task_id') == row['scope']['root_task_id']:
@@ -482,6 +488,10 @@ def _register_credential_input(agent, scope, row, path, previous):
         with credential_stage('input_rollback'):
             _settle_partial_credential_input(agent, row['input_id'])
             _rollback_credential_row(agent, path, row, previous)
+        if isinstance(exc, TaskInputCapacityExceeded):
+            raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE',
+                '当前任务的待填输入已达上限，这张卡未发送。请先填写或取消已有输入，再单独申请这张卡。',
+                stage='input_registration', diagnostic={'reason_code': 'TASK_INPUT_CAPACITY_EXCEEDED'}) from None
         raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE',
             '原任务私人输入未能登记：请检查任务输入容量、状态与存储；未发送卡片。',
             stage='input_registration', diagnostic={'exception_type': type(exc).__name__,

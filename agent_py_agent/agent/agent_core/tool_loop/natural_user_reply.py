@@ -412,7 +412,9 @@ def _reply_guidance(phase: dict[str, object]) -> str:
         if payload["reply_kind"] == "background_dispatch" else ""
     )
     input_note = (
-        "\n发卡操作成功不等于用户已经提交；pending/waiting_input 且 result_available=false 时尚未收到该项输入，"
+        "\n按别名、系统地址或顺序逐张说明，列出所有确认送达的卡和各自的使用限制。"
+        "只引导填写仍待填且确认送达的卡。逐项说明未发出的原因和下一步，送达未知时先核对，不要重发。"
+        "发卡操作成功不等于用户已经提交。pending/waiting_input 且 result_available=false 时尚未收到该项输入，"
         "不能声称已经取得账号或密码。只有原事实确认 ready 且 result_available=true 才表示已提交，"
         "不透明引用不是账号、密码或其它已填写内容，不能把引用当作内容或推断认证已经验证。"
         "没有实际工具结果证明时，不得虚构已经生成或保存文件、卡片副本或其它产物，"

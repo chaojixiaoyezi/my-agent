@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.private_interaction_service import (
 from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
+from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.task_credentials import credential_path
 from agent_py_agent.tests.test_background_main_agent_runtime import _native_probe
 
@@ -66,7 +67,7 @@ class _InputBackend:
 
 # LLM: 核验 native 实际唯一 canonical 用户消息，而非 prompt 诊断副本；RuntimeFactsTurn 仍沿公共布局追加，不由回执文字推断成功。
 # 函数用途: 确认零工具输入表达收到已发生的执行事实，同时保持薄视图和秘密隔离。
-def _assert_input_reply_execution(backend, tool, kind='input_wait'):
+def _input_reply_facts(backend, kind='input_wait'):
     user_tasks = []
     for message in backend.reply_messages:
         assert message['role'] == 'user'
@@ -84,7 +85,12 @@ def _assert_input_reply_execution(backend, tool, kind='input_wait'):
     assert '发卡操作成功不等于用户已经提交' in content
     assert '不透明引用不是账号、密码或其它已填写内容' in content
     assert '不得虚构已经生成或保存文件' in content
-    facts = payload['facts']
+    assert backend.tool_counts[-1] == 0
+    return payload['facts']
+
+
+def _assert_input_reply_execution(backend, tool, kind='input_wait'):
+    facts = _input_reply_facts(backend, kind)
     execution = facts['turn_execution']
     assert execution['presentation_only'] is True
     assert execution['tool_execution_observed'] is True
@@ -96,20 +102,24 @@ def _assert_input_reply_execution(backend, tool, kind='input_wait'):
     assert len(verification['groups']) == 1
     assert verification['groups'][0]['tool'] == tool
     assert verification['groups'][0]['status'] == 'succeeded'
-    assert backend.tool_counts[-1] == 0
     return facts
 
 
 # LLM: 基础Gateway与owner目录不同；队列/任务/默认group均用原入口，只替换运输和完整官方群成员事实。
 # 函数用途: 把一个普通飞书请求入队，建立其真实 scoped Agent，返回可执行的隔离环境。
-def _queued_input(tmp_path, kind, *, tool='request_credentials', arguments=None):
+def _queued_input(tmp_path, kind, *, tool='request_credentials', arguments=None,
+                  prompt='请发一张信息卡，我填写后继续。', second_receipt=None):
     base = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home'),
         prompt_files=[], enable_plugins=False), tmp_path / 'gateway-host')
     paths = gateway_paths(base)
-    request_id, request_path, response_path = submit_gateway_ask(paths, params=GatewayAskParams(
-        prompt='请发一张信息卡，我填写后继续。', save=False, chat_session_id='oc_synthetic',
-        channel='feishu', channel_user_id='ou_synthetic', canonical_user_id='ou_synthetic',
-        channel_chat_type='group' if kind == 'group' else 'p2p', channel_chat_id='oc_synthetic'))
+    if kind == 'main':
+        bind_admin_channel_identity(base.home_paths.root, 'feishu', 'ou_synthetic')
+        params = GatewayAskParams(prompt=prompt, save=False, chat_session_id='example-tui')
+    else:
+        params = GatewayAskParams(prompt=prompt, save=False, chat_session_id='oc_synthetic',
+            channel='feishu', channel_user_id='ou_synthetic', canonical_user_id='ou_synthetic',
+            channel_chat_type='group' if kind == 'group' else 'p2p', channel_chat_id='oc_synthetic')
+    request_id, request_path, response_path = submit_gateway_ask(paths, params=params)
     owner = _resolve_request_agent(base, json.loads(request_path.read_text()))
     backend = _InputBackend(owner, request_id, tool, arguments)
     owner.backend = backend
@@ -119,7 +129,9 @@ def _queued_input(tmp_path, kind, *, tool='request_credentials', arguments=None)
     # 函数用途: 模拟一张卡成功送达，不访问平台或目标链接。
     def send(target, card, **kwargs):
         sent.append((target, card))
-        return {'message_id': 'om_synthetic', 'chat_id': 'oc_synthetic'}
+        if second_receipt is not None and len(sent) == 2:
+            return second_receipt
+        return {'message_id': f'om_synthetic_{len(sent)}', 'chat_id': 'oc_synthetic'}
 
     # LLM: 仅替代官方完整成员响应，不能替fixture预建任务或扩大真实权限。
     # 函数用途: 为首次群请求提供可核验的合成provider成员事实。
@@ -129,9 +141,121 @@ def _queued_input(tmp_path, kind, *, tool='request_credentials', arguments=None)
             'members_complete': True, 'bot_is_member': True}
     owner.channel_registry.register_adapter('feishu', SimpleNamespace(send_control_card=send, group_authority_snapshot=snapshot),
         capabilities=ChannelCapabilities(control_cards=True, proactive=True))
-    assert owner is not base and gateway_paths(owner).root != paths.root
+    if kind == 'main':
+        assert owner is base and owner.home_paths.owner_kind == 'main'
+    else:
+        assert owner is not base and gateway_paths(owner).root != paths.root
     return SimpleNamespace(base=base, agent=owner, paths=paths, request_id=request_id,
         response_path=response_path, backend=backend, sent=sent)
+
+
+@pytest.mark.parametrize('kind', ['main', 'user'])
+@pytest.mark.parametrize('case', ['both', 'refused', 'write', 'provider', 'schema', 'unknown'])
+def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
+    """同次采样发卡。观察真实原生配对，在等待表达期间提交其中一张。"""
+    from agent_py_agent.agent.agent_core import _tool_loop_service as loop
+    from agent_py_agent.agent.conversation.input_dependencies import input_dependency_path
+
+    receipts = {'provider': {'error_code': 'CHANNEL_CONTROL_PROVIDER_REJECTED', 'provider_code': 230002}, 'unknown': {}}
+    prompt = '请分别为三个系统发凭据卡。' if case == 'unknown' else '请分别为两个系统发凭据卡。'
+    world = _queued_input(tmp_path, kind, prompt=prompt, second_receipt=receipts.get(case))
+    world.base.config.feishu_session_lock_enabled = False
+    store = world.agent.conversation_store
+    calls = [
+        {'id': 'card-a', 'name': 'request_credentials', 'input': {
+            'operation': 'request', 'alias': 'example-a', 'access_scope': 'owner', 'url': 'https://a.example.invalid'}},
+        {'id': 'card-b', 'name': 'request_credentials', 'input': {
+            'alias': 'example-b', 'access_scope': 'owner' if case == 'refused' else 'task'}},
+    ]
+    if case == 'write':
+        calls.append({'id': 'write', 'name': 'write_file', 'input': {'path': 'unrelated.txt', 'content': 'x'}})
+    if case == 'provider':
+        calls.append({'id': 'manage', 'name': 'request_credentials',
+                      'input': {'operation': 'revoke', 'credential_ref': 'unrelated'}})
+    if case == 'schema':
+        calls[1]['input']['ttl_seconds'] = -1
+    if case == 'unknown':
+        calls.append({'id': 'card-c', 'name': 'request_credentials', 'input': {'alias': 'example-c', 'access_scope': 'task'}})
+    pairs, replies = [], []
+    record = loop.record_tool_call_ir
+    generate = world.backend.generate
+
+    def observe(params, *, tool_rounds, call, result):
+        record(params, tool_rounds=tool_rounds, call=call, result=result)
+        pairs.append((call.call_id, result.call_id, result.reported_error_code, result.handler_executed, result.effect_outcome))
+
+    def sample(*args, **kwargs):
+        generate(*args, **kwargs)
+        if world.backend.calls == 1:
+            return ModelResponse(text='', backend=world.backend.name, tool_use_blocks=calls)
+        if case == 'unknown':
+            # 未知副作用走原人工核对收口，保留完整的原生工具配对。
+            return ModelResponse(text='第一张已发出，第二张待核对，第三张未发。', backend=world.backend.name)
+        facts = _input_reply_facts(world.backend)
+        replies.append(facts)
+        if case == 'both' and len(replies) == 1 and len(world.sent) == 2:
+            item = facts['input_dependencies'][0 if kind == 'main' else 1]
+            row = json.loads(input_dependency_path(world.agent, item['input_id']).read_text())
+            card = json.loads(credential_path(world.agent.home_paths.owner_home_dir, row['reference']).read_text())
+            body = {'reference': card['reference'], 'decision': 'submit',
+                'message_id': card['message_id'], 'chat_id': card['chat_id'],
+                'fields': {'username': 'synthetic', 'secret': 'Synthetic-Private-Canary'}}
+            if not card['origin']:
+                body['fields']['target_url'] = 'https://b.example.invalid'
+            assert resolve_private_interaction(world.base, body, channel='feishu', actor_id='ou_synthetic')['ok']
+        items = facts.get('input_dependencies') or [facts['input_dependency']]
+        return ModelResponse(text='已发出' + '、'.join(item.get('alias') or '信息卡' for item in items
+                            if item['request_delivery']['status'] == 'confirmed'), backend=world.backend.name)
+
+    monkeypatch.setattr(loop, 'record_tool_call_ir', observe)
+    world.backend.generate = sample
+    assert _process_gateway_requests(world.base, world.paths) == 1
+    response = json.loads(world.response_path.read_text())
+    assert [pair[:2] for pair in pairs] == [(call['id'], call['id']) for call in calls]
+    assert pairs[0][2:] == ('', True, 'confirmed')
+    errors = {'refused': 'CREDENTIAL_BINDING_INVALID', 'provider': 'CHANNEL_CONTROL_PROVIDER_REJECTED',
+              'schema': 'TOOL_INVALID_ARGUMENTS'}
+    if case == 'unknown':
+        assert pairs[1][2:] == ('CHANNEL_CONTROL_RECEIPT_MISSING', True, 'unknown')
+        assert pairs[2][2:] == ('RUNTIME_TRANSITION_DEFERRED', False, 'not_started')
+        assert len(world.sent) == 2 and world.backend.calls == 2
+        assert response['runtime_reason'] == 'TOOL_OPERATION_OUTCOME_UNKNOWN'
+        assert '没有可验证送达回执' in world.backend.observed
+        assert '前一项输入申请结果未知' in world.backend.observed and '先核对' in world.backend.observed
+        return
+    assert pairs[1][2:] == ((errors[case], case != 'schema', 'not_started') if case in errors else ('', True, 'confirmed'))
+    assert len(world.sent) == (1 if case in {'refused', 'schema'} else 2)
+    assert response['ok'] and response['runtime_reason'] == 'TASK_INPUT_WAIT'
+    assert len(replies) == (2 if case == 'both' else 1)
+    assert 'Synthetic-Private-Canary' not in json.dumps(replies)
+    if case in {'write', 'provider'}:
+        assert pairs[2][2:] == ('RUNTIME_TRANSITION_DEFERRED', False, 'not_started')
+        assert not (world.agent.root / 'unrelated.txt').exists()
+    if case in errors:
+        failure, = replies[0]['input_request_failures']
+        assert failure['alias'] == 'example-b' and failure['error_code'] == errors[case]
+        if case == 'refused':
+            assert 'access_scope=owner' in failure['message'] and '补充' in failure['message'] and 'url' in failure['message']
+        elif case == 'schema':
+            assert 'ttl_seconds' in failure['message'] and '0' in failure['message']
+        else:
+            assert '拒绝' in failure['message'] and '230002' in failure['message'] and '核对' in failure['message']
+        cards = [replies[0]['input_dependency']]
+    else:
+        cards = replies[0]['input_dependencies']
+        assert cards[1]['alias'] == 'example-b' and '仅限本次会话' in cards[1]['scope_notice']
+        assert len({item['input_id'] for item in cards}) == 2
+    assert cards[0]['alias'] == 'example-a' and 'scope_notice' not in cards[0]
+    assert all(item['alias'] in response['response'] for item in cards)
+    assert all(item['status'] == 'pending' and item['request_delivery'] == {'status': 'confirmed'} for item in cards)
+    if case == 'both':
+        cards = replies[1]['input_dependencies']
+        assert [item['alias'] for item in cards] == ['example-a', 'example-b']
+        assert [item['status'] for item in cards] == (['ready', 'pending'] if kind == 'main' else ['pending', 'ready'])
+        assert all(item['request_delivery'] == {'status': 'confirmed'} for item in cards)
+        assert '仅限本次会话' in cards[1]['scope_notice'] and len(store.wakes.pending()) == 1
+    assert set(store.tasks.load(world.request_id).input_dependency_refs) == {
+        item['input_id'] for item in cards if item['status'] == 'pending'}
 
 
 @pytest.mark.parametrize('kind', ['group', 'user'])

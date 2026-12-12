@@ -98,6 +98,8 @@ def test_credential_capacity_failure_rolls_back_new_row_and_sends_no_card(backgr
     result = RequestCredentialsTool(background.agent).execute({'url':'https://example.com/api',
         'authentication':'bearer','__tool_call_id':'capacity-rejected-new-card'})
     assert not result.ok and result.error_code=='CREDENTIAL_INPUT_UNAVAILABLE'
+    assert result.effect_outcome == 'not_started'
+    assert '上限' in result.output and '填写或取消' in result.output
     assert len(sent)==1 and set(path.parent.glob('*.json'))==before
     assert len(background.store.tasks.load(background.task_id).input_dependency_refs)==32
 

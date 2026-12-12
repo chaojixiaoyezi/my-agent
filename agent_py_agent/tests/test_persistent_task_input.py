@@ -86,7 +86,7 @@ def test_generic_input_does_not_inherit_previous_or_untyped_delivery(background,
     )
     row = _dependency(background)
     params = _params(task_id=background.task_id, run_id=background.task_id)
-    params.live_archive_state['waiting_input_delivery'] = ('other-input', 'confirmed')
+    params.live_archive_state['waiting_inputs'] = {row['input_id']: {'request_delivery': {'status': 'confirmed'}}}
     record_input_wait(background.agent, params, SimpleNamespace(ok=True, metadata={'handler_details': {
         'input_dependency': {'input_id': row['input_id'], 'status': 'waiting_input', 'request_delivery': delivery}}}))
     assert prepare_input_wait_reply(background.agent, params)
@@ -419,7 +419,7 @@ def test_blocked_child_private_input_resolves_via_original_root(background, dept
     row = read_json_object_report(credential_path(background.agent.home_paths.owner_home_dir,ref),context='test').payload
     arm_input_dependency(background.agent,row['input_id'])
     params = _params(task_id=root_id, run_id=child.id)
-    params.live_archive_state['waiting_input_id'] = row['input_id']
+    params.live_archive_state['waiting_inputs'] = {row['input_id']: {}}
     assert prepare_input_wait_reply(background.agent, params)
     background.agent.subagents.lifecycle.set_status(child.id,'BLOCKED')
     body = {'reference':row['reference'],'decision':'submit','message_id':row['message_id'],'chat_id':row['chat_id'],
@@ -448,7 +448,7 @@ def test_input_terminal_without_original_pending_wake_fails_explicitly(backgroun
 
     row = _dependency(background)
     params = _params(task_id=background.task_id, run_id=background.task_id)
-    params.live_archive_state['waiting_input_id'] = row['input_id']
+    params.live_archive_state['waiting_inputs'] = {row['input_id']: {}}
     arm_input_dependency(background.agent, row['input_id'])
     assert prepare_input_wait_reply(background.agent, params)
     resolve_input_dependency(background.agent, row['input_id'])
@@ -502,9 +502,15 @@ def test_real_background_claim_is_released_for_pending_input(background):
                 assert not kwargs.get('tools')
                 return ModelResponse(text='请填写已发出的卡片，提交后继续。', backend=self.name)
             if len(self.prompts) == 3:
+                wire = json.dumps(kwargs.get('messages'), ensure_ascii=False)
+                self.resumed_cards = ('example-b' in wire, '仅限本次会话' in wire,
+                                      'request_delivery' in wire, 'SyntheticResumeToken' not in wire)
                 return ModelResponse(text='原任务已沿输入引用恢复。',backend=self.name)
-            return ModelResponse(text='', backend=self.name, tool_use_blocks=[{'id':'bg-private-input',
-                'name':'request_credentials','input':{'url':'https://example.com/api','authentication':'bearer'}}])
+            return ModelResponse(text='', backend=self.name, tool_use_blocks=[
+                {'id': 'bg-private-input', 'name': 'request_credentials',
+                 'input': {'url': 'https://example.com/api', 'authentication': 'bearer', 'alias': 'example-a'}},
+                {'id': 'bg-next-input', 'name': 'request_credentials',
+                 'input': {'access_scope': 'task', 'alias': 'example-b'}}])
     background.agent.backend = backend = Backend()
     runtime = BackgroundMainAgentRuntime(agent=background.agent,store=background.store)
     scheduler = BackgroundMainAgentScheduler({'runtime':runtime,'store':background.store})
@@ -531,3 +537,4 @@ def test_real_background_claim_is_released_for_pending_input(background):
     assert len(backend.prompts) == 3
     scheduler.tick_thread(background.thread.thread_id)
     assert len(backend.prompts) == 3
+    assert backend.resumed_cards == (True, True, True, True)

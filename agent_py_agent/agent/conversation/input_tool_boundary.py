@@ -33,54 +33,55 @@ def record_input_wait(agent, params, result):
         if row.get('status')=='cancelled' and row.get('resolution_delivery')=='retire':
             params.tool_context.append('[task-input-resolution]\n' + json.dumps({'input_id':row['input_id'],'status':row['status'],'result_refs':row.get('result_refs',[])}))
             return
-        state = params.live_archive_state
-        state['waiting_input_id'] = row['input_id']
-        delivery = dependency.get('request_delivery')
-        status = delivery.get('status') if isinstance(delivery, dict) else None
-        state.pop('waiting_input_delivery', None)
-        if isinstance(status, str) and status in {'not_started', 'started', 'unknown', 'confirmed'}:
-            target = (delivery.get('channel'), delivery.get('target_kind')) if isinstance(delivery, dict) else None
-            if status == 'confirmed' and target in _CONFIRMED_DELIVERY_TARGETS:
-                state['waiting_input_delivery'] = (row['input_id'], status, target)
-            else:
-                state['waiting_input_delivery'] = (row['input_id'], status)
+        # 回执限本次表达使用，按输入身份绑定，不能把上一张的送达状态分给下一张。
+        waits = params.live_archive_state.setdefault('waiting_inputs', {})
+        waits[row['input_id']] = _public_request_facts(dependency)
 
 
-# LLM: 输入行仅取白名单，主轮执行仅复用公开归档核验；pending不证明投递，不能带秘密、整包历史、重跑申请或合成回执。
-# 函数用途: 为已armed的准确输入准备一次自然等待回执，匹配本工具的确认事实；已结算输入不重新等待，不创建第二个输入或调度器。
+def _public_request_facts(dependency):
+    facts = {key: dependency[key] for key in ('alias', 'origin', 'access_scope', 'scope_notice')
+             if isinstance(dependency.get(key), str) and dependency[key]}
+    delivery = dependency.get('request_delivery')
+    status = delivery.get('status') if isinstance(delivery, dict) else None
+    if isinstance(status, str) and status in {'not_started', 'started', 'unknown', 'confirmed'}:
+        receipt = facts['request_delivery'] = {'status': status}
+        target = delivery.get('channel'), delivery.get('target_kind')
+        if status == 'confirmed' and all(isinstance(item, str) for item in target) and target in _CONFIRMED_DELIVERY_TARGETS:
+            receipt.update(channel=target[0], target_kind=target[1], delivered_to=_CONFIRMED_DELIVERY_TARGETS[target])
+    return facts
+
+
+def _reply_dependency(row, request):
+    return {**request, **{key: row[key] for key in ('input_id', 'provider', 'status', 'expires_at')},
+            'result_available': row['status'] == 'ready' and bool(row.get('result_refs'))}
+
+
+def _input_facts(items):
+    return {'input_dependency': items[0]} if len(items) == 1 else {'input_dependencies': items}
+
+
 def prepare_input_wait_reply(agent, params):
+    """只要本轮还有待填项，就用一轮零工具回复逐项说明真实结果。"""
     state = getattr(params, 'live_archive_state', None) or {}
-    input_id = state.get('waiting_input_id')
-    if not input_id:
+    failures = state.pop('input_request_failures', [])
+    items = []
+    for input_id, request in state.pop('waiting_inputs', {}).items():
+        row = _input_reply_row(agent, input_id)
+        if row['status'] != 'pending':
+            params.tool_context.append('[task-input-resolution]\n' + json.dumps({
+                'input_id': row['input_id'], 'status': row['status'], 'result_refs': row.get('result_refs', []),
+            }))
+        elif not row.get('armed') or not input_dependency_current(agent, row):
+            raise ValueError('原输入等待范围不可用')
+        items.append(_reply_dependency(row, request))
+    if not any(item['status'] == 'pending' for item in items):
         return False
-    report = read_json_object_report(input_dependency_path(agent, input_id), context='task_input.reply')
-    row = report.payload
-    if report.load_error or not row or row.get('input_id') != input_id:
-        raise ValueError('原输入等待记录不可读')
-    state.pop('waiting_input_id', None)
-    delivery = state.pop('waiting_input_delivery', None)
-    if row.get('status') != 'pending':
-        params.tool_context.append('[task-input-resolution]\n' + json.dumps({
-            'input_id': row['input_id'], 'status': row['status'], 'result_refs': row.get('result_refs', []),
-        }))
-        return False
-    if not row.get('armed') or not input_dependency_current(agent, row):
-        raise ValueError('原输入等待范围不可用')
     from ..agent_core.tool_loop.completion import turn_execution_reply_facts
     from ..agent_core.tool_loop.natural_user_reply import queue_natural_user_reply
 
-    dependency = {key: row[key] for key in ('input_id', 'provider', 'status', 'expires_at')}
-    dependency['result_available'] = False
-    if isinstance(delivery, tuple) and len(delivery) in {2, 3} and delivery[0] == input_id:
-        request_delivery = {'status': delivery[1]}
-        if len(delivery) == 3 and delivery[2] in _CONFIRMED_DELIVERY_TARGETS:
-            channel, target_kind = delivery[2]
-            request_delivery.update(channel=channel, target_kind=target_kind,
-                                    delivered_to=_CONFIRMED_DELIVERY_TARGETS[delivery[2]])
-        dependency['request_delivery'] = request_delivery
     queue_natural_user_reply(params, kind='input_wait', facts={
-        **turn_execution_reply_facts(agent, params),
-        'input_dependency': dependency,
+        **turn_execution_reply_facts(agent, params), **_input_facts(items),
+        **({'input_request_failures': failures} if failures else {}),
         'reply_is_interim': True, 'user_input_required': True,
         'task_continues_without_more_user_input': False, 'input_request_registered': True,
         'current_user_request': str(params.user_prompt or '')[:4000],
@@ -99,23 +100,29 @@ def reconcile_input_wait_reply(agent, params, response):
     phase = pending_natural_user_reply(params)
     if not phase or phase.get('kind') not in {'input_wait', 'input_resume_pending'}:
         return 'normal', response
-    input_id = phase['facts']['input_dependency']['input_id']
-    row = _input_reply_row(agent, input_id)
-    if row['status'] == 'pending':
-        if not row.get('armed') or not input_dependency_current(agent, row):
+    facts = phase['facts']
+    frozen = facts.get('input_dependencies') or [facts['input_dependency']]
+    rows = [_input_reply_row(agent, item['input_id']) for item in frozen]
+    for row in rows:
+        if not input_dependency_current(agent, row) or (row['status'] == 'pending' and not row.get('armed')):
             raise ValueError('原输入等待范围不可用')
-        return 'normal', response
-    if not input_dependency_current(agent, row):
-        raise ValueError('原输入结算范围不可用')
+    items = [_reply_dependency(row, item) for row, item in zip(rows, frozen, strict=True)]
+    if any(row['status'] == 'pending' for row in rows):
+        if items == frozen:
+            return 'normal', response
+        return _refresh_input_reply_phase(phase, items, 'input_wait'), response
+
+    # 同时收到填写与取消时，保留已提交输入的原唤醒，不能因另一张退休结束任务。
+    row = next((item for item in rows if item.get('resolution_delivery') != 'retire'), rows[0])
     pending, thread_id = _remaining_input_reply_row(agent, row)
     if pending is not None:
-        return _refresh_input_reply_phase(phase, pending, 'input_wait'), response
+        return _refresh_input_reply_phase(phase, [_reply_dependency(pending, {})], 'input_wait'), response
     if row.get('resolution_delivery') == 'retire':
         status, reason = 'cancelled', 'TASK_INPUT_CANCELLED'
     else:
-        receipt = agent.conversation_store.wakes.delivery_receipt(thread_id, 'task-input:' + input_id)
+        receipt = agent.conversation_store.wakes.delivery_receipt(thread_id, 'task-input:' + row['input_id'])
         if receipt == 'pending':
-            return _refresh_input_reply_phase(phase, row, 'input_resume_pending'), response
+            return _refresh_input_reply_phase(phase, items, 'input_resume_pending'), response
         status, reason = _consumed_input_reply_status(agent, params, row, receipt)
     discard_pending_natural_user_reply(params)
     return 'finish', replace(response, text='', tool_use_blocks=[], runtime_status=status,
@@ -152,11 +159,14 @@ def _remaining_input_reply_row(agent, row):
 
 # LLM: phase只是原表达的易失事实；变更时由原有界重写生成新正文，不执行工具或重置次数。
 # 函数用途: 用真实输入状态替换过期草稿的事实，保持待用户与待原事件两种等待互不冒充。
-def _refresh_input_reply_phase(phase, row, kind):
-    dependency = {key: row[key] for key in ('input_id', 'provider', 'status', 'expires_at')}
-    changed = phase['kind'] != kind or phase['facts']['input_dependency'] != dependency
+def _refresh_input_reply_phase(phase, items, kind):
+    facts = phase['facts']
+    projected = _input_facts(items)
+    changed = phase['kind'] != kind or any(facts.get(key) != value for key, value in projected.items())
     phase['kind'] = kind
-    phase['facts'].update(input_dependency=dependency, user_input_required=kind == 'input_wait',
+    facts.pop('input_dependency', None)
+    facts.pop('input_dependencies', None)
+    facts.update(projected, user_input_required=kind == 'input_wait',
         task_continues_without_more_user_input=kind == 'input_resume_pending',
         resume_wake_registered=kind == 'input_resume_pending')
     return 'changed' if changed else 'normal'
