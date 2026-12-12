@@ -61,7 +61,12 @@ def http_case(tmp_path, monkeypatch, lock_kind):
         submitted = ask(message)
         if 'first_request' not in seen:
             seen['first_request'] = submitted['request_id']
-        assert dispatcher.tick() == 1
+        deadline = time.monotonic() + 5
+        claimed = dispatcher.tick()
+        while claimed == 0 and time.monotonic() < deadline:
+            time.sleep(.01)
+            claimed = dispatcher.tick()
+        assert claimed == 1
         deadline = time.monotonic() + 5
         while True:
             rows = tuple(dispatcher._request_futures)
@@ -75,6 +80,8 @@ def http_case(tmp_path, monkeypatch, lock_kind):
     finally:
         if 'held_lock' in seen:
             seen.pop('held_lock').__exit__(None, None, None)
+        dispatcher._scan_gate.claims.drain()
+        dispatcher._ready_executor.shutdown(wait=True)
         dispatcher._executor.shutdown(wait=True)
         server.stop()
 

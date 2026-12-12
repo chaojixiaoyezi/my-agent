@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
@@ -51,6 +51,7 @@ from ..conversation.agent_tool_approval import (
     ApprovalRetirementUnconfirmedError,
     approval_retirement_request_observation,
 )
+from ..conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..conversation.control_commands import (
     conversation_request_interrupt_name,
 )
@@ -159,6 +160,7 @@ from .request_owner_binding import (
     admin_channel_identity_for_request as admin_channel_identity_for_request,
 )
 from .request_ready_index import (
+    READY_HINT_LIMIT,
     PendingReadyRecheck,
     ReadyConversationPin,
     ReadySelection,
@@ -168,6 +170,7 @@ from .request_ready_index import (
     select_ready_requests,
 )
 from .response_renderer import read_gateway_terminal_response_file
+from .restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
 from .standalone_sources import StandaloneSourceUnproven, require_standalone_request
 
 if TYPE_CHECKING:
@@ -310,6 +313,313 @@ class ConversationPin:
     execution_attempt_id: str = ""
 
 
+@dataclass(slots=True)
+class _DispatchPage:
+    rows: deque[tuple[int, tuple[str, str, str], _PendingGatewayRequest, float]]
+    outstanding: int = 0
+    blocked: int = 0
+
+
+@dataclass(slots=True)
+class _DispatchWork:
+    operation: Callable
+    submitted: float = field(default=0.0, init=False)
+    started: float = field(default=0.0, init=False)
+    future: Future | None = field(default=None, init=False)
+
+    def run(self):
+        self.started = time.monotonic()
+        return self.operation()
+
+    def ready(self, cutoff: float) -> bool:
+        future = self.future
+        if future is None or future.done():
+            return True
+        # 工位空闲数只是提示。提交后被别的执行片抢先时，仅撤回仍在排队的任务，再由派发线程接手。
+        if not self.started and self.submitted <= cutoff and future.cancel():
+            self.future = None
+            return True
+        return False
+
+    def result(self):
+        return self.run() if self.future is None else self.future.result()
+
+
+@dataclass(slots=True, kw_only=True)
+class _ClaimWork(_DispatchWork):
+    page: _DispatchPage
+    rank: int
+    owner: tuple[str, str, str]
+    conversation: str
+    occupies_slot: bool
+
+
+class GatewayClaimContinuations:
+    """派发线程独占页尾和在途表。单个读页任务推进游标，每个候选独立核准和移交。
+
+    在途认领数受派发线程独占的整数窗口约束（AIMD）：以就绪池规模起步并为上限；认领途中遇到忙信号
+    （索引回退搬运、记录锁截止、入箱归还推迟、序列器试锁忙）每拍减半到不低于 1，干净认领逐条 +1。
+    新 ask 另按执行位余量计入（executor_capacity），认领不会把执行池扇出到执行位上限。"""
+
+    def __init__(self, executor, capacity: int, future_gate, running_bodies: Callable[[], int],
+                 fairness: GatewayLaneFairness, *, ready_executor, exec_stall_watch=None,
+                 poll_seconds: float, window: int | None = None):
+        self._ready_executor = ready_executor
+        self._executor = executor
+        self._capacity = capacity
+        self._window_max = max(1, min(capacity, capacity if window is None else window))
+        self._window = self._window_max
+        self._gate = future_gate
+        self._running_bodies = running_bodies
+        self._watch = exec_stall_watch
+        self._fairness = fairness
+        self._poll_seconds = poll_seconds
+        self._reading: _DispatchWork | None = None
+        self._busy = False
+        self._initial_window = self._window
+        self._hold_page = False
+        self._page = _DispatchPage(deque())
+        self._pending: dict[str, _ClaimWork] = {}
+        self._conversations: set[str] = set()
+        # 本派发者认领时投影锁忙、索引未同步登记的请求名（有界，先进先出）；读页据此免除自己留下的陈旧提示。
+        self._moved: OrderedDict[str, None] = OrderedDict()
+        self._reserved = 0
+        self._failure: Exception | None = None
+        self._closing = False
+        # 普通字段，只由派发线程写：本拍是否真正收取了一页（或目录取样证明无变化），最老未完成认领的单调起点（0 为无）。
+        self.scanned = False
+        self.claim_started = 0.0
+        self.wake: Callable[[], None] | None = None
+
+    @property
+    def page_read_started(self) -> float:
+        """未收取读页任务的单调起点，0 表示没有在途读页。"""
+        return self._reading.started if self._reading is not None else 0.0
+
+    @property
+    def page_submitted(self) -> float:
+        return self._reading.submitted if self._reading is not None else 0.0
+
+    def _run_claim(self, item) -> str:
+        gateway_worker_busy(1)
+        try:
+            with self._watch.worker() if self._watch is not None else nullcontext():
+                return item.run()
+        finally:
+            gateway_worker_busy(-1)
+
+    def _wake(self, _done=None) -> None:
+        # 内部完成只唤醒，不伪造索引变更；空闲读页不会反复触发另一次读页。
+        wake = self.wake
+        if wake is not None:
+            wake()
+
+    def _page_done(self, scan_gate, done) -> None:
+        # 发布唤醒可能已被读页期间的一拍消耗。只有没有新发布的空页才等常规轮询。
+        if (done.cancelled() or done.exception() is not None or done.result()
+                or (not self._hold_page and scan_gate._ready_index_changed.is_set())):
+            self._wake()
+
+    def blockers_locked(self) -> tuple[str, ...]:
+        return tuple(key for key, item in self._pending.items()
+                     if (future := item.future) is None or not future.done() or future.cancelled())
+
+    def _finish(self, key, item, *, draining=False) -> int:
+        try:
+            result = item.result()
+        except Exception as error:
+            side_effect_logging._report_gateway_side_effect_error("dispatch_claim", key, error)
+            if not draining and self._failure is None:
+                self._failure = error
+            return 0
+        finally:
+            with self._gate:
+                del self._pending[key]
+            item.page.outstanding -= 1
+            self._reserved -= int(item.occupies_slot)
+            if item.conversation:
+                self._conversations.remove(item.conversation)
+        if result == "blocked":
+            item.page.blocked += 1
+        if not item.page.rows and not item.page.outstanding:
+            gateway_admission_blocked_set(item.page.blocked)
+        if result == "contended":
+            name = f"{key}.json"
+            self._moved[name] = None
+            self._moved.move_to_end(name)
+            if len(self._moved) > max(self._capacity, READY_HINT_LIMIT):
+                self._moved.popitem(last=False)
+        if item.occupies_slot and result in ("contended", "busy"):
+            # 工位结果与内联认领按同一拍初值减半，忙信号优先于本拍的干净认领。
+            self._busy = True
+            self._window = max(1, self._initial_window // 2)
+        if result in ("claimed", "contended"):
+            self._fairness.served(item.rank, item.owner)
+            if not self._busy:
+                self._window = min(self._window_max, self._window + 1)
+            return 1
+        return 0
+
+    def _collect(self, *, draining=False) -> int:
+        claimed = 0
+        oldest = 0.0
+        now = time.monotonic()
+        cutoff = now - self._poll_seconds
+        deadline = now + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS
+        for key, item in tuple(self._pending.items()):
+            if item.ready(cutoff):
+                claimed += self._finish(key, item, draining=draining)
+                if item.future is None and time.monotonic() >= deadline:
+                    cutoff = 0.0
+            elif item.started and (not oldest or item.started < oldest):
+                oldest = item.started
+        self.claim_started = oldest
+        return claimed
+
+    def _start(self, paths, lane, row, hold_reason: str) -> int:
+        rank, owner, request, wait = row
+        key = request.path.stem
+        conversation = request_conversation_key(request.payload)
+        if conversation and conversation in self._conversations:
+            hold_reason = hold_reason or "conversation_busy"
+        elif not hold_reason and self._reserved + self._running_bodies() >= self._capacity and _memory_gated_request(
+            request.payload, gateway_conversation_execution_identity(request.payload),
+        ):
+            hold_reason = "executor_capacity"
+        item = _ClaimWork(partial(self._attempt, paths, request, lane, wait, hold_reason),
+                          page=self._page, rank=rank, owner=owner, conversation="" if hold_reason else conversation,
+                          occupies_slot=not hold_reason)
+        with self._gate:
+            self._pending[key] = item
+        try:
+            # 物理工位可能已被续片占满。短认领和等待写入均可由派发线程接手，正文仍只在执行池运行。
+            pool = self._ready_executor if hold_reason else self._executor
+            future = None
+            if not pool.saturated():
+                item.submitted = time.monotonic()
+                future = pool.submit(item.run) if hold_reason else pool.submit(self._run_claim, item)
+        except BaseException:
+            with self._gate:
+                del self._pending[key]
+            raise
+        with self._gate:
+            item.future = future
+        item.page.outstanding += 1
+        self._reserved += int(item.occupies_slot)
+        if item.conversation:
+            self._conversations.add(item.conversation)
+
+        if future is None:
+            return self._finish(key, item)
+
+        # 阻塞回执不能自触发下一次无进展的读页；按常规轮询重试。
+        full = bool(self._page.rows) and (len(self._pending) >= self._capacity or self._reserved >= self._window)
+
+        def completed(done):
+            if full or done.cancelled() or done.exception() is not None or done.result() in ("claimed", "contended"):
+                self._wake()
+
+        future.add_done_callback(completed)
+        return 0
+
+    def _attempt(self, paths, request, lane, wait, hold_reason) -> str:
+        if self._closing:
+            return "deferred"
+        if restart_draining():
+            hold_reason = RESTART_DRAIN_HOLD_REASON
+        return _dispatch_candidate(paths, request, lane, wait, hold_reason, self)
+
+    def advance(self, paths, lane, scan_gate, hold_reason) -> int:
+        self.scanned = False
+        self._failure = None
+        self._busy, self._initial_window = False, self._window
+        claimed = self._advance(paths, lane, scan_gate, hold_reason)
+        failure, self._failure = self._failure, None
+        if failure is not None:
+            # 单条异常已逐条记账，本拍其余收取和新认领已完成；只把这一拍记为失败。
+            raise failure
+        return claimed
+
+    def _advance(self, paths, lane, scan_gate, hold_reason) -> int:
+        deadline = time.monotonic() + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS
+        claimed = self._collect()
+        if self._closing:
+            return claimed
+        # 停领页没有调和会话钉住或排序；重启取消后只从正式就绪页重新开始。
+        if self._hold_page and not hold_reason and self._reading is None:
+            self._page.rows.clear()
+        if not self._page.rows and self._reading is not None:
+            if not self._reading.ready(time.monotonic() - self._poll_seconds):
+                return claimed
+            reading, self._reading = self._reading, None
+            self._page = _DispatchPage(reading.result())
+            self.scanned = True
+            if self._hold_page and not hold_reason:
+                self._page.rows.clear()
+                scan_gate.mark_ready_index_changed()
+            # 读页期间收到的变更可能已被本拍的唤醒消费；空页由下面的目录取样直接接手。
+            if self._page.rows and not hold_reason and scan_gate._ready_index_changed.is_set():
+                self._wake()
+        if not self._page.rows:
+            # 先在派发线程取一次目录样本：没有变化就不投读页任务，空闲间隔只剩这一次 stat。
+            if not hold_reason and not scan_gate.should_scan(paths.inbox):
+                _idle_dispatch_upkeep(paths, lane[0], scan_gate)
+                self.scanned = True
+                return claimed
+            self._hold_page = bool(hold_reason)
+            scan_gate.moved_names = frozenset(self._moved)
+            reading = _DispatchWork(partial(_dispatch_page, paths, lane[0], scan_gate, hold_reason, checked=True))
+            if not self._ready_executor.saturated():
+                reading.submitted = time.monotonic()
+                reading.future = self._ready_executor.submit(reading.run)
+                self._reading = reading
+                reading.future.add_done_callback(partial(self._page_done, scan_gate))
+                return claimed
+            self._page = _DispatchPage(reading.run())
+            self.scanned = True
+            if not self._page.rows:
+                return claimed
+        while self._page.rows and len(self._pending) < self._capacity and self._reserved < self._window:
+            row = self._page.rows.popleft()
+            request = row[2]
+            if not request.busy and request.path.stem not in self._pending:
+                claimed += self._start(paths, lane, row, hold_reason)
+            if time.monotonic() >= deadline:
+                if self._page.rows:
+                    self._wake()
+                break
+        if not self._page.outstanding:
+            gateway_admission_blocked_set(self._page.blocked)
+        return claimed
+
+    def drain(self) -> None:
+        self._closing = True
+        self.wake = None
+        deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
+        # 全批共用一个停机预算；超时不撤销认领、不释放未决名额，也不重复派工。
+        while True:
+            self._collect(draining=True)
+            if self._reading is not None and self._reading.future.done():
+                reading, self._reading = self._reading, None
+                try:
+                    reading.result()
+                except Exception as error:
+                    side_effect_logging._report_gateway_side_effect_error("dispatch_page", "", error)
+            if not self._pending and self._reading is None:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, GATEWAY_DISPATCH_LOCK_WAIT_SECONDS))
+        unresolved = list(self._pending)
+        if self._reading is not None:
+            unresolved.append("ready_page")
+        for key in unresolved:
+            side_effect_logging._report_gateway_side_effect_error(
+                "dispatch_claim_drain", key, TimeoutError("派发未在排空期限内返回，保留未决状态等待核对。"),
+            )
+
+
 # LLM: mtime 在扫描**之前**取样（should_scan 里），record_scan 记的就是这份扫描前的值。请求先写 .tmp 再 rename，
 #   rename 若落在 glob 之后、record_scan 之前，目录 mtime 已晚于扫描前取样，下一轮 should_scan 一比对就重扫；
 #   扫描后取样会把这次 rename 记成"已见过"，一轮超过 2 秒粗粒度保护窗口时该文件被永久跳过（2026-09-28 生产事故的
@@ -328,7 +638,7 @@ class GatewayInboxScanGate:
     _FOLDER_RECHECK_SECONDS = 30.0
 
     # LLM: 三个字段的唯一定义处：_last_mtime_ns 是"已见过"基线，_scan_started_mtime_ns 是本轮扫描前样本，
-    #   _scan_required 初始为 True 保证新门第一轮必扫。每个派发者一份，不跨线程共享。
+    #   _scan_required 初始为 True 保证新门第一轮必扫。每个派发者一份，只由当前读页任务推进。
     # 函数用途: 建一个新门，第一轮一定扫描。
     def __init__(self, *, aged_after_seconds: float = 0.0, aged_lock_timeout_ms: int = 0) -> None:
         self._last_mtime_ns: int | None = None
@@ -340,6 +650,9 @@ class GatewayInboxScanGate:
         self._aged_lock_wait_seconds = aged_lock_timeout_ms / 1000
         self._aged_claim_after: tuple[float, str] | None = None
         self._fairness = GatewayLaneFairness()
+        self.claims: GatewayClaimContinuations | None = None
+        # 驻留派发在投读页任务前写入：本派发者移走而索引未登记的请求名，补核按已核对处理。
+        self.moved_names: frozenset[str] = frozenset()
         self._next_due: float | None = None
         self.ready_reconcile_in_background = False
         self.note_ready_stale: Callable[[tuple[str, ...]], None] | None = None
@@ -817,40 +1130,71 @@ def dispatch_pending_requests(
     scan_gate: GatewayInboxScanGate | None = None,
     hold_reason: str = "",
 ) -> int:
-    """两层限流的派发扫描:按 (recovery, created_at) 顺序认领在限内的请求并交给 submit;
-    超限的留在 pending(排队),被限流数入探针。返回本轮认领数。
+    """驻留派发按窗口异步认领，工位饱和时接手短操作；独立同步调用者在本线程完成整页。"""
+    lane = limits, submit
+    if scan_gate is not None and scan_gate.claims is not None:
+        return scan_gate.claims.advance(paths, lane, scan_gate, hold_reason)
+    rows = _dispatch_page(paths, limits, scan_gate, hold_reason)
+    claimed = blocked = 0
+    for rank, owner, request, wait in rows:
+        if request.busy:
+            continue
+        outcome = _dispatch_candidate(paths, request, lane, wait, hold_reason)
+        if outcome == "claimed":
+            if scan_gate is not None:
+                scan_gate._fairness.served(rank, owner)
+            claimed += 1
+        blocked += int(outcome == "blocked")
+    gateway_admission_blocked_set(blocked)
+    return claimed
 
-    公平性:单用户小坑满后扫描继续走到后面用户的请求——先到先服务但不许独吞;
-    坑释放后下一轮扫描按同一顺序补位,任何用户至多再等一个空位周期,不会饿死。
-    """
+
+def _dispatch_candidate(paths, request, lane, wait, hold_reason, claims=None) -> str:
+    try:
+        with gateway_request_deadline_scope(wait):
+            if hold_reason:
+                _record_admission_wait(request, reason=hold_reason)
+                return "blocked"
+            return _dispatch_pending_request(paths, request, lane, claims=claims)
+    except StandaloneSourceUnproven as error:
+        _report_unsupported_request(request.path, error)
+        return "unsupported"
+    except GatewayLockDeadlineExpired:
+        return "busy"
+
+
+# 函数用途: 空闲拍（目录未变）的有界维护：到期补建目录，按节拍修剪会话钉住。
+def _idle_dispatch_upkeep(paths, limits, scan_gate) -> None:
+    if scan_gate.folders_recheck_due():
+        ensure_gateway_folders(paths)
+    _maintain_conversation_pins(paths, limits, scan_gate)
+
+
+def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
     if hold_reason:
         ensure_gateway_folders(paths)
         requests, _, _ = _ready_dispatch_page(paths, scan_gate)
-        for request in requests:
-            if request.busy:
-                continue
-            with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
-                _record_admission_wait(request, reason=hold_reason)
-        return 0
-    if scan_gate is not None and not scan_gate.should_scan(paths.inbox):
-        # S4-5e：空闲拍不再每 0.2 s 补建 6 个目录（9 次系统调用）。待派发目录缺失时 should_scan 取不到样本必扫，同拍补建；
-        #   其余目录在下一次扫描、写者自建父目录或 30 s 有界复查时补建。
-        if scan_gate.folders_recheck_due():
-            ensure_gateway_folders(paths)
-        _maintain_conversation_pins(paths, limits, scan_gate)
-        return 0
+        return deque((0, gateway_inbox_owner(r.payload), r, GATEWAY_DISPATCH_LOCK_WAIT_SECONDS) for r in requests if not r.busy)
+    # checked：驻留派发已在派发线程取过目录样本并决定扫描，这里不再重复取样。
+    if scan_gate is not None and not checked and not scan_gate.should_scan(paths.inbox):
+        _idle_dispatch_upkeep(paths, limits, scan_gate)
+        return deque()
     ensure_gateway_folders(paths)
     if scan_gate is not None:
         scan_gate.note_folders_ensured()
-    # S5-9：每轮真扫描按需刷新一次内存余量（到期才读，最多每秒一次）；本轮新工作都按同一闸门状态准入。
     refresh_memory_admission_gate()
-    claimed = 0
-    blocked = 0
-    requests, deferred_present, durable_pins = _ready_dispatch_page(
-        paths, scan_gate, include_pins=True,
-    )
+    requests, deferred, durable_pins = _ready_dispatch_page(paths, scan_gate, include_pins=True)
     pins = _reconcile_conversation_pins(paths, requests, durable_pins=durable_pins)
     fairness = scan_gate._fairness if scan_gate is not None else GatewayLaneFairness()
+    rows = deque(_dispatch_order(requests, pins, fairness, scan_gate))
+    if scan_gate is not None:
+        # 页内候选在本次扫描后才执行，结果未知时必须保留下轮补扫义务。
+        scan_gate.record_scan(paths.inbox, processed=0, deferred_present=deferred or bool(rows))
+    _maintain_conversation_pins(paths, limits, scan_gate)
+    return rows
+
+
+def _dispatch_order(requests, pins, fairness, scan_gate):
     now = time.time()
     promoted = _promoted_recovery_names(requests, pins, now)
     ordered = _fair_dispatch_order(requests, pins, now, promoted=promoted)
@@ -876,39 +1220,18 @@ def dispatch_pending_requests(
     scheduled = ((rank, owner, request) for rank, by_owner in sorted(lanes.items())
                  for owner, request in fairness.ordered(rank, by_owner))
     for rank, owner, request in scheduled:
-        if request.busy:
-            # L02：记录锁忙只延后本条，不阻塞其余 owner；下一轮必扫。
-            deferred_present = True
-            continue
-        try:
-            wait = (scan_gate._aged_lock_wait_seconds if request.path.name == aged_path
-                    else GATEWAY_DISPATCH_LOCK_WAIT_SECONDS)
-            with gateway_request_deadline_scope(wait):
-                outcome = _dispatch_pending_request(paths, request, (limits, submit))
-        except StandaloneSourceUnproven as error:
-            _report_unsupported_request(request.path, error)
-            outcome = "unsupported"
-        except GatewayLockDeadlineExpired:
-            outcome = "busy"  # 本候选首锁在截止内未取得且未开工：只延后本条，继续扫描其余 owner
-        if outcome == "claimed":
-            fairness.served(rank, owner)
-        claimed += 1 if outcome == "claimed" else 0
-        blocked += 1 if outcome == "blocked" else 0
-        deferred_present = deferred_present or outcome in {"deferred", "busy", "raced"}
-    if scan_gate is not None:
-        # 被限流的请求在 inbox 不产生新 mtime:blocked>0 时视同"还有活",强制下轮重扫补位。
-        scan_gate.record_scan(
-            paths.inbox, processed=claimed, deferred_present=deferred_present or blocked > 0
-        )
-    gateway_admission_blocked_set(blocked)
-    _maintain_conversation_pins(paths, limits, scan_gate)
-    return claimed
+        wait = (scan_gate._aged_lock_wait_seconds if request.path.name == aged_path
+                else GATEWAY_DISPATCH_LOCK_WAIT_SECONDS)
+        yield rank, owner, request, wait
 
 
 # LLM: 单条候选的原派发顺序不变：先偿还封存补交，再看退避，最后准入；整段在候选自己的请求截止作用域内，
 #   首把锁有争用时按截止延后（返回 busy），不阻塞派发线程。
 # 函数用途: 派发一条待处理请求，返回 claimed/blocked/deferred/busy/expired/raced 之一。
-def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayRequest, lane: tuple) -> str:
+def _dispatch_pending_request(
+    paths: GatewayPaths, request: _PendingGatewayRequest, lane: tuple, *,
+    claims: GatewayClaimContinuations | None = None,
+) -> str:
     resumed = queued_steer_expiry.resume_expired_steer(paths, request.path)
     if resumed is not None:
         return "blocked" if resumed == "blocked" else "resumed"
@@ -916,7 +1239,7 @@ def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayReque
         # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
         _record_admission_wait(request, reason="retry_backoff")
         return "deferred"
-    return _admit_and_submit(paths, request, lane)
+    return _admit_and_submit(paths, request, lane, claims=claims)
 
 
 def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGatewayRequest], *,
@@ -1053,6 +1376,8 @@ def _admit_and_submit(
     paths: GatewayPaths,
     request: _PendingGatewayRequest,
     lane: tuple[AdmissionLimits, Callable[[GatewayClaim, str, str], None]],
+    *,
+    claims: GatewayClaimContinuations | None = None,
 ) -> str:
     limits, submit = lane
     user_key = request_user_key(request.payload)
@@ -1110,10 +1435,19 @@ def _admit_and_submit(
         if scheduler is not None:
 
             candidate = Admit(user_key, conversation_key or request.path.stem, request.path.stem)
-            if scheduler.sequencer.decide(candidate).action != "admit":
+            action = scheduler.sequencer.decide(candidate).action
+            if action == "retry":
+                # 序列器试锁忙只是并行认领间的争用：不写等待原因，本条按忙延后（与记录锁截止同义）。
+                return "busy"
+            if action != "admit":
                 _record_admission_wait(request, reason="conversation_busy")
                 return "blocked"
             reserved = candidate
+        # 工位可能在重启开始前入队。拿到名额后再核停领，已移动的请求始终移交。
+        if claims is not None and (claims._closing or restart_draining()):
+            if not claims._closing:
+                _record_admission_wait(request, reason=RESTART_DRAIN_HOLD_REASON)
+            return "deferred"
         claim = claim_request(paths, request.path, admission_snapshot=request.payload)
         if claim is None:
             return "raced"
@@ -1126,7 +1460,8 @@ def _admit_and_submit(
             if reserved is not None:
 
                 scheduler.post(TurnFinished(reserved.owner_key, reserved.conversation_key, reserved.request_id))
-    return "claimed"
+    # 认领成功但途中遇到投影锁或入箱账本忙：仍已移交，只供驻留派发窗口收缩。
+    return "contended" if claims is not None and getattr(claim, "contended", False) else "claimed"
 
 
 
@@ -1151,7 +1486,7 @@ def _admission_record_identity(payload: dict) -> tuple:
     target = metadata.get("expected_turn_id") if isinstance(metadata, dict) else None
     return (
         payload.get("id"), payload.get("kind"), request_user_key(payload), request_conversation_key(payload),
-        gateway_conversation_execution_identity(payload), target,
+        payload.get(REQUEST_OWNER_KEY), payload.get("owner_id"), gateway_conversation_execution_identity(payload), target,
     )
 
 
@@ -1371,7 +1706,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
         try:
             checked = scan_gate._ready_recheck.step(
                 paths.inbox, page, now=now, deadline=time.monotonic() + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS,
-                include_pins=include_pins,
+                include_pins=include_pins, moved=scan_gate.moved_names,
             )
         except (OSError, ValueError, SQLiteError) as exc:
             logging.getLogger(__name__).debug("Gateway pending IDs unavailable (%s): %s", type(exc).__name__, exc)

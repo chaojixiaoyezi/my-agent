@@ -57,6 +57,8 @@ _log = logging.getLogger(__name__)
 _managed_writer_process = uuid.uuid4().hex
 # 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
+# 重排、认领搬运等尚待后台修复的文件名提示共用八页预算。
+READY_HINT_LIMIT = _PAGE * 8
 # 单次发表的候选条数上限，也限制进程内保留的延期观察。
 _READY_WRITE_BATCH_ENTRIES = 16
 # 读原件不持写锁，留出短 CAS、提交及发表后复核的时间。
@@ -131,7 +133,7 @@ def _record_in_coalesce_scope(inbox: Path, name: str) -> bool:
     if entry is None:
         return False
     pending = entry[1]
-    if isinstance(pending, dict) and len(pending) < _PAGE * 8:
+    if isinstance(pending, dict) and len(pending) < READY_HINT_LIMIT:
         pending[name] = None
     return True
 
@@ -153,7 +155,7 @@ def _enqueue_ready_hints(inbox: Path, hints: dict[str, _ReadyHint], *, wake: boo
             if previous is not None:
                 hint = _ReadyHint(hint.retry_publication or previous.retry_publication,
                                   hint.retry_admission or previous.retry_admission)
-            if previous is not None or len(bucket) < _PAGE * 8:
+            if previous is not None or len(bucket) < READY_HINT_LIMIT:
                 bucket[name] = hint
         if not bucket:
             _COALESCED_NAMES.pop(key, None)
@@ -721,8 +723,10 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
 #   T4-01：登记已提交而搬运没完成（任何异常）时，请求仍在待派发目录里、它的索引行却是脏的（对派发不可见），只有维护
 #   车道能补：上抛之前立即唤醒它。搬运已完成后的异常不唤醒（请求已离开待派发目录，脏行隐藏它正是对的）。
 # 函数用途: 认领搬运 pending→processing：先提交脏行，再在投影写锁内 rename。
-def _move_claimed_pending_request(source: Path, target: Path) -> None:
-    """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。"""
+def _move_claimed_pending_request(source: Path, target: Path) -> bool:
+    """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。
+
+    返回 False 表示投影锁忙、索引留给维护车道补登（陈旧行），派发窗口据此收缩。"""
     from .io import release_moved_lock_sidecar
 
     committed = moved = False
@@ -741,15 +745,17 @@ def _move_claimed_pending_request(source: Path, target: Path) -> None:
     except _RETRYABLE:
         if moved:
             _wake_ready_dirty(source.parent)
-            return
+            return False
         if committed:
             raise  # 规范 rename 失败沿原调用方恢复，不能重试搬运。
         _log.debug("Gateway pending move deferred ready indexing for %s", source.name, exc_info=True)
         source.replace(target)
         _wake_ready_dirty(source.parent)
+        return False
     finally:
         if committed and not moved:
             _wake_ready_dirty(source.parent)
+    return True
 
 
 # LLM: S4-5d：登记失败时搬运照常进行，搬运后唤醒就绪索引维护车道补偿；认领搬运走专用路径。
@@ -763,12 +769,12 @@ def move_pending_request(
     *,
     coalesce: bool = False,
     inbox_paths: GatewayPaths | None = None,
-) -> None:
+) -> bool | None:
     if (source.suffix == ".json" and source.parent.name == "pending"
             and source.parent.parent.name == "requests"
             and target == source.parent.with_name("processing") / source.name):
-        _move_claimed_pending_request(source, target)
-        return
+        # 认领搬运把“索引已同步登记”与否交回调用方；其余搬运不返回结果。
+        return _move_claimed_pending_request(source, target)
     is_requeue = (
         target.suffix == ".json"
         and target.parent.name == "pending"
@@ -1297,13 +1303,23 @@ class PendingReadyRecheck:
         self._pin_overflow = False
 
     def step(self, inbox: Path, page: ReadySelection, *, now: float, deadline: float,
-             include_pins: bool) -> ReadySelection:
+             include_pins: bool, moved: frozenset[str] = frozenset()) -> ReadySelection:
         from .request_worker import request_conversation_key
 
         stamp = _inbox_stamp(inbox)
         hints = (*page.stale_names, *page.dirty_names, *_peek_coalesced_ready_names(
             inbox, limit=_READY_WRITE_BATCH_ENTRIES,
         ))
+        if moved:
+            # 调用方自己认领移走、投影锁忙未登记的名字：原件确已不在待派发目录即算核对过（与下面逐条补核的
+            #   missing 同义），不占每步补核额度；同名回队后原件重现，仍按普通提示补核。
+            kept = []
+            for name in hints:
+                if name in moved and projection_file_stamp(inbox / name) == "missing":
+                    self._pins.pop(name, None)
+                else:
+                    kept.append(name)
+            hints = tuple(kept)
         proof = 0
         # 后台已核实当前目录代次且无待补条目时，直接沿权威索引放行，不在前台重扫大目录。
         if self._complete_stamp != stamp and not hints:

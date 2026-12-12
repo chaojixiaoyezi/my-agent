@@ -422,8 +422,8 @@ def note_inbox_terminal(paths: GatewayPaths, request_id: str) -> None:
         _schedule_return(paths, request_id, confirmed=True)
 
 
-def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> None:
-    """原请求移出 inbox 或已绑定到活动轮时归还；物理失败交有界对账。"""
+def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> bool:
+    """原请求移出 inbox 或已绑定到活动轮时归还；物理失败交有界对账并返回 False。"""
     token = None
     if _RETURN_HINTS:
         with _ABORTED_TICKETS_LOCK:
@@ -435,6 +435,7 @@ def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> None:
     except (sqlite3.Error, OSError, ValueError) as exc:
         _schedule_return(paths, request_id)
         logging.getLogger(__name__).warning("GATEWAY_INBOX_RETURN_DEFERRED error_type=%s", type(exc).__name__)
+        return False
     else:
         if token is not None:
             # 归还期间可能再次回队、领取并推迟归还，不能清掉新一代提示。
@@ -445,6 +446,7 @@ def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> None:
                     hints.passive.pop(request_id, None)
                     if not hints:
                         del _RETURN_HINTS[paths.root]
+    return True
 
 
 def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:

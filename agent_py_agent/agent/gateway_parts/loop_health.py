@@ -36,19 +36,32 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
     finished_key = "dispatch_tick_finished_monotonic" if monotonic else "last_dispatch_tick_at"
     started = float(snapshot.get(started_key, 0) or 0)
     finished = float(snapshot.get(finished_key, 0) or 0)
+    # 驻留派发管线的在途起点只供判定，不进 /status 与心跳（形状不变）。
+    public = {key: value for key, value in snapshot.items()
+              if key not in ("dispatch_page_submitted_monotonic", "dispatch_page_read_started_monotonic",
+                             "dispatch_claim_started_monotonic")}
+    submitted = float(snapshot.get("dispatch_page_submitted_monotonic", 0) or 0) if monotonic else 0.0
+    read_started = float(snapshot.get("dispatch_page_read_started_monotonic", 0) or 0) if monotonic else 0.0
+    claim_started = float(snapshot.get("dispatch_claim_started_monotonic", 0) or 0) if monotonic else 0.0
     scan_monotonic = float(snapshot.get("last_dispatch_scan_monotonic", 0) or 0) if monotonic else 0.0
     use_scan = monotonic and scan_monotonic > 0 and math.isfinite(scan_monotonic)
     inflight = bool(snapshot["dispatch_tick_inflight"]) if monotonic else started > finished
     reason, age = "", 0.0
     if (snapshot.get("dispatcher_state") == "running" and (started > 0 or use_scan) and stall_timeout_s > 0
-            and all(math.isfinite(value) for value in (now, started, finished, stall_timeout_s))):
+            and all(math.isfinite(value) for value in (now, started, finished, stall_timeout_s,
+                                                        submitted, read_started, claim_started))):
         if inflight and started > 0 and now - started >= stall_timeout_s:
             reason, age = "tick_wedged", now - started
+        elif read_started > 0 and now - read_started >= stall_timeout_s:
+            reason, age = "page_read_wedged", now - read_started
+        elif claim_started > 0 and now - claim_started >= stall_timeout_s:
+            reason, age = "claim_wedged", now - claim_started
         elif pending_count > 0:
-            baseline = scan_monotonic if use_scan else max(started, finished)
+            # 有真实扫描时只认上次扫描：重投的读页反复慢失败也不能续期。从未扫描时才用当前页固定的提交时刻。
+            baseline = scan_monotonic if use_scan else submitted or max(started, finished)
             if now - baseline >= stall_timeout_s:
                 reason, age = "pending_starved", now - baseline
-    return {**snapshot, "dispatcher_state": "stalled" if reason else snapshot.get("dispatcher_state"),
+    return {**public, "dispatcher_state": "stalled" if reason else snapshot.get("dispatcher_state"),
         "dispatcher_stalled": bool(reason), "dispatcher_stall_reason": reason,
         "dispatcher_stall_age_s": age, "dispatcher_stall_timeout_s": stall_timeout_s}
 
@@ -171,6 +184,9 @@ class GatewayLoopHealth:
         self._tick_started_monotonic = 0.0
         self._tick_finished_monotonic = 0.0
         self._last_dispatch_scan_monotonic = 0.0
+        self._dispatch_page_submitted = 0.0
+        self._dispatch_page_read_started = 0.0
+        self._dispatch_claim_started = 0.0
         self._tick_inflight = False
         self._dispatch_segment = ""
         self._last_segment_ms = 0.0
@@ -259,6 +275,12 @@ class GatewayLoopHealth:
         with self._lock:
             self._last_dispatch_scan_monotonic = time.monotonic()
 
+    def note_dispatch_pipeline(self, page_submitted: float, page_read_started: float, claim_started: float) -> None:
+        with self._lock:
+            self._dispatch_page_submitted = float(page_submitted)
+            self._dispatch_page_read_started = float(page_read_started)
+            self._dispatch_claim_started = float(claim_started)
+
     # 函数用途: 进入维护段时登记当前段名（elapsed_ms 为 None），退出时清除段名并更新本段与最大耗时。
     def note_segment(self, name: str, elapsed_ms: float | None) -> None:
         with self._lock:
@@ -346,6 +368,9 @@ class GatewayLoopHealth:
                 "dispatch_tick_started_monotonic": self._tick_started_monotonic,
                 "dispatch_tick_finished_monotonic": self._tick_finished_monotonic,
                 "last_dispatch_scan_monotonic": self._last_dispatch_scan_monotonic,
+                "dispatch_page_submitted_monotonic": self._dispatch_page_submitted,
+                "dispatch_page_read_started_monotonic": self._dispatch_page_read_started,
+                "dispatch_claim_started_monotonic": self._dispatch_claim_started,
                 "dispatch_tick_inflight": self._tick_inflight,
                 "dispatch_segment": self._dispatch_segment,
                 "last_segment_ms": self._last_segment_ms,

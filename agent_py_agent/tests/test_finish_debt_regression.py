@@ -90,7 +90,12 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
     try:
         submitted = ask('first-retirement')
         seen['first_request'] = submitted['request_id']
-        assert dispatcher.tick() == 1
+        deadline = time.monotonic() + 5
+        claimed = dispatcher.tick()
+        while claimed == 0 and time.monotonic() < deadline:
+            time.sleep(.01)
+            claimed = dispatcher.tick()
+        assert claimed == 1
         future = done_future()
         assert 'error' in seen, {key: seen.get(key) for key in ('publish_error', 'resolver_return')}
         observed_error = future.exception()
@@ -128,5 +133,7 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
         seen['followup_release'].set()
         if 'held_lock' in seen:
             seen.pop('held_lock').__exit__(None, None, None)
+        dispatcher._scan_gate.claims.drain()
+        dispatcher._ready_executor.shutdown(wait=True)
         dispatcher._executor.shutdown(wait=True)
         server.stop()

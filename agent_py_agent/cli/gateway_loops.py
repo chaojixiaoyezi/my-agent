@@ -89,6 +89,7 @@ from ..agent.gateway_parts.recovery import (
 )
 from ..agent.gateway_parts.request_worker import (
     AdmissionLimits,
+    GatewayClaimContinuations,
     admission,
     dispatch_pending_requests,
     terminalize_unhandled_claimed_gateway_request,
@@ -315,6 +316,7 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
     hub = hub_for_paths(paths)
     scan_gate = getattr(dispatcher, "_scan_gate", None)
     ready = None
+    claims = getattr(scan_gate, "claims", None)
     with ExitStack() as subscriptions:
         signal = hub.signal(("dispatch",)) if hub is not None else None
         if signal is not None:
@@ -325,6 +327,9 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
                 wake = ready.set
             else:
                 wake = signal.wake
+
+            if claims is not None:
+                claims.wake = wake
 
             def published() -> None:
                 scan_gate.mark_ready_index_changed()
@@ -346,6 +351,10 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
                 continue
             if signal is not None:
                 interval = hub.fallback_poll_seconds or wait_seconds
+                if claims is not None and (
+                    scan_gate._scan_required or (claims.page_submitted and not claims.page_read_started)
+                ):
+                    interval = min(interval, wait_seconds)
                 if dispatcher.backoff.consecutive_failures:
                     # T5A-30：出错时仍按退避等待，兜底间隔只作下限；否则持续故障（如磁盘满）每个兜底间隔就重试一次。
                     stop_event.wait(max(interval, wait_seconds))
@@ -363,6 +372,20 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
 #   的失败不在这里退避，它们只推迟各自的下次到期，派发轮询保持 0.2 秒。每次 tick 起止都记账本。
 #   看门狗只包本次tick，finally撤销；不把worker里的长用户回合或退避等待误当派发挂起。
 # 函数用途: 跑一次派发 tick，返回下一拍前要等的秒数。
+# LLM: 同步派发每次返回都读完了一页；驻留派发的读页和认领在池上异步完成，只有真正收取了一页（或派发线程的目录取样
+#   证明无变化）才记扫描时刻，并把未收取读页与最老未完成认领的单调起点交给卡死检测（page_read_wedged/claim_wedged）。
+# 函数用途: 派发段返回后登记扫描时刻与派发管线在途起点。
+def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
+    claims = getattr(scan_gate, "claims", None)
+    if claims is None:
+        if completed:
+            loop_health.note_dispatch_scan()
+        return
+    if claims.scanned:
+        loop_health.note_dispatch_scan()
+    loop_health.note_dispatch_pipeline(claims.page_submitted, claims.page_read_started, claims.claim_started)
+
+
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
     loop_health.mark_tick_started()
     site = _LoopSite("dispatcher", "gateway_request_dispatch.tick", "dispatcher", GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
@@ -1485,6 +1508,11 @@ class _RequestDispatcher:
                 config, "gateway_pending_claim_aged_lock_timeout_ms", AgentConfig.gateway_pending_claim_aged_lock_timeout_ms,
             ),
         )
+        self._scan_gate.claims = GatewayClaimContinuations(
+            self._executor, running, self._future_gate, self._continuations.running_bodies,
+            self._scan_gate._fairness, ready_executor=self._ready_executor, exec_stall_watch=watch,
+            window=ready_running, poll_seconds=GATEWAY_REQUEST_POLL_INTERVAL_SECONDS,
+        )
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
         self._startup_processing_recovery = getattr(context, "startup_recovery", None)
         startup = self._startup_processing_recovery
@@ -1535,8 +1563,9 @@ class _RequestDispatcher:
         except Exception as exc:
             self.tick_failed = True
             _note_loop_tick_error(_DISPATCH_SEGMENT_SITE, exc, self.backoff)
+            _note_dispatch_progress(scan_gate, completed=False)
             return 0
-        loop_health.note_dispatch_scan()
+        _note_dispatch_progress(scan_gate, completed=True)
         if scan_gate is not None:
             self._tick_inbox_stamp = scan_gate._last_mtime_ns
         self._redispatched = getattr(self, "_redispatched", 0) + claimed
@@ -1562,13 +1591,13 @@ class _RequestDispatcher:
                 scan_gate=self._scan_gate,
                 hold_reason=hold_reason,
             )
-            loop_health.note_dispatch_scan()
             if not hold_reason:
                 self._tick_inbox_stamp = self._scan_gate._last_mtime_ns
         except Exception as exc:
             # 只有派发段自己失败才让外层守卫退避（没请求可派时）；账本记在 loop "dispatcher" 下，打印按循环退避限流。
             self.tick_failed = True
             _note_loop_tick_error(_DISPATCH_SEGMENT_SITE, exc, self.backoff)
+        _note_dispatch_progress(self._scan_gate, completed=not self.tick_failed)
         try:
             self._run_maintenance_segments()
         except BackgroundCommitRefused:
@@ -2297,7 +2326,13 @@ class _RequestDispatcher:
         """返回原在途领取的结构化证据，不在持锁时等待或读取工作结果。"""
         with self._future_gate:
             requests = tuple(self._request_futures.items())
+            claims = self._scan_gate.claims
+            pending = claims.blockers_locked() if claims is not None else ()
+        handed_off = {claim.request_id for _, (claim, _, _) in requests}
         return [
+            {"reason": "foreground_turn_unsettled", "ref": key, "side_effect_state": "unknown"}
+            for key in pending if key not in handed_off
+        ] + [
             {"reason": "foreground_turn_unsettled", "ref": claim.request_id,
              "execution_attempt_id": claim.execution_attempt_id, "lease_epoch": claim.lease_epoch,
              "side_effect_state": "unknown"}
@@ -2310,6 +2345,8 @@ class _RequestDispatcher:
 
     def shutdown(self, *, cancel_active: bool = False) -> None:
         self._processing_recovery_scan.close()
+        if self._scan_gate.claims is not None:
+            self._scan_gate.claims.drain()
         # 保留执行池处理原请求的关停续片，直到在途物理执行返回。
         self._continuations.drain(cancel_active=cancel_active).result()
         self._ready_executor.shutdown(wait=False)

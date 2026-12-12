@@ -12,6 +12,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runner import worker as runner
 from agent_py_agent.agent.gateway_parts import request_worker as requests
+from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool, PoolCapacityExceededError
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
@@ -875,8 +876,6 @@ def test_capacity_requeue_rejects_stale_claim_or_existing_target(tmp_path, chang
 
 
 def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
-    import json
-
     base, paths, claim, payload = _capacity_canary_claim(tmp_path)
     effects = []
 
@@ -890,5 +889,5 @@ def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
         requests._process_claimed_gateway_request_path(base, paths, claim.path, 'worker', claim=claim)
     assert effects == [claim.request_id]
     assert claim.path.exists() and not (paths.inbox / claim.path.name).exists()
-    assert json.loads(claim.path.read_text())['execution_attempt_id'] == payload['execution_attempt_id']
+    assert read_json_file(claim.path)['execution_attempt_id'] == payload['execution_attempt_id']
     assert base._owner_pool.pinned_count == 0
