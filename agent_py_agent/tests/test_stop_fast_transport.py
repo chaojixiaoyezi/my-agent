@@ -328,3 +328,68 @@ def test_stop_closes_actual_compact_summary_streams(gateway, provider, channel):
         for worker in workers:
             worker.join(3)
             assert not worker.is_alive()
+
+
+@pytest.fixture
+def two_stop_workers(monkeypatch):
+    monkeypatch.setattr(http_lanes, "http_stop_lane_workers", lambda: 2)
+
+
+@pytest.mark.usefixtures("two_stop_workers")
+def test_stop_pool_hands_off_before_unlock_and_preserves_original_generation(gateway, monkeypatch):
+    from contextlib import ExitStack
+
+    from agent_py_agent.agent.gateway_parts import stop_convergence
+
+    _, paths, server = gateway
+    assert server.server._lanes._lane_executors["stop"]._max_workers == 2
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 0.15)
+    _, thread = _owner_thread(gateway, "feishu")
+    original = _queue_for_thread(gateway, "feishu", thread.thread_id, "original")
+    replies, waiting = {}, []
+    transition = operations.gateway_control_operation_transition
+
+    def observe(paths, operation_id):
+        waiting.append(operation_id)
+        return transition(paths, operation_id)
+
+    def stop(message, conversation):
+        replies[message] = _post(gateway, "feishu", "/client/turn-stop",
+                                 {"message_id": message}, conversation=conversation)
+
+    workers, ids = [], []
+    try:
+        with ExitStack() as stack:
+            for message in ("first", "second"):
+                scope = GatewayControlScope("wave-user", "feishu", "wave-session", metadata={"message_id": message})
+                ids.append(operations.gateway_control_operation_id(scope))
+                assert stack.enter_context(operations.try_gateway_control_operation_transition(paths, ids[-1]))
+            monkeypatch.setattr(operations, "gateway_control_operation_transition", observe)
+            for message in ("first", "second"):
+                workers.append(threading.Thread(target=stop, args=(message, "wave-session")))
+                workers[-1].start()
+            assert _until(lambda: set(ids) <= set(waiting))
+            time.sleep(0.2)
+            workers.append(threading.Thread(target=stop, args=("independent", "unrelated")))
+            workers[-1].start()
+            budget = stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS + operations._STOP_RESPONSE_MARGIN_SECONDS
+            workers[-1].join(budget)
+            assert "independent" in replies and replies["independent"][0] in {200, 202}, replies
+            for worker in workers[:2]:
+                worker.join(0.3)
+            for message, operation_id in zip(("first", "second"), ids, strict=True):
+                code, reply = replies[message]
+                assert code == 202 and reply["operation_id"] == operation_id and "正在停止" in reply["message"], reply
+                receipt = operations.read_gateway_control_operation(paths, operation_id, read_only=True)
+                assert original.stem in receipt.stop_manifest["stop_requests"]
+            successor = _queue_for_thread(gateway, "feishu", thread.thread_id, "successor")
+            code, replay = _post(gateway, "feishu", "/client/turn-stop", {"message_id": "first"})
+            assert code == 202 and replay["operation_id"] == ids[0], replay
+            code, conflict = _post(gateway, "feishu", "/client/turn-stop", {"message_id": "first", "scope": "session"})
+            assert code == 409 and conflict["error_code"] == "IDEMPOTENCY_CONFLICT"
+    finally:
+        for worker in workers:
+            worker.join(4)
+    operations.drain_stop_obligations(gateway[0], paths)
+    assert read_json_file(paths.terminal / original.name)["terminal_response"]["status"] == "cancelled"
+    assert successor.exists() and not read_json_file(successor).get("cancel_requested")

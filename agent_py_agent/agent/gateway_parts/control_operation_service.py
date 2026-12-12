@@ -57,8 +57,10 @@ from .event_points import command_completed
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 from .io import (
     GatewayHTTPEffectReference,
+    GatewayInitialWriteConflict,
     GatewayLockDeadlineExpired,
     bind_gateway_http_effect_reference,
+    gateway_initial_write_path,
     gateway_stop_lock_scope,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,
@@ -693,9 +695,12 @@ def execute_gateway_control_operation(
     *,
     command_text: str,
 ) -> GatewayControlOperationReceipt:
-    # /ask、/control、/client/turn-stop 共用此经鉴权的命令边界。只取消普通 HTTP 锁预算，
-    # 原操作锁、目标冻结、同 ID 重放和异步补证均不变。
-    with gateway_stop_lock_scope() if command.kind == "stop" else nullcontext():
+    if command.kind != "stop":
+        return _submit_control_operation(agent, paths, command, scope, command_text)
+    from .stop_convergence import STOP_FIRST_CONVERGENCE_WAIT_SECONDS
+
+    deadline = time.monotonic() + STOP_FIRST_CONVERGENCE_WAIT_SECONDS + _STOP_RESPONSE_MARGIN_SECONDS
+    with gateway_stop_lock_scope(deadline):
         return _submit_control_operation(agent, paths, command, scope, command_text)
 
 
@@ -709,6 +714,24 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
     operation_id, input_digest = gateway_control_operation_identity(scope, digest_text)
     bind_gateway_http_effect_reference(GatewayHTTPEffectReference("control", operation_id))
     operation_input = _ControlOperationInput(command_text, input_digest, secret_command_sha256)
+    try:
+        return _admit_control_operation(agent, paths, command, scope, operation_id, operation_input)
+    except (GatewayInitialWriteConflict, GatewayLockDeadlineExpired) as error:
+        if command.kind != "stop" and not isinstance(error, GatewayInitialWriteConflict):
+            raise
+        saved = read_gateway_control_operation(paths, operation_id, read_only=True)
+        if saved is None:
+            raise
+        if not control_input_matches_receipt(saved, scope, digest_text, input_digest):
+            raise GatewayControlOperationConflict("gateway control message id was reused with different input") from error
+        if saved.command_kind == "stop" and saved.stop_manifest is not None and _stop_needs_drive(saved):
+            from .stop_convergence import restore_stop_obligation
+
+            restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(saved.stop_manifest) or saved.updated_at)
+        return saved
+
+
+def _admit_control_operation(agent, paths, command, scope, operation_id, operation_input):
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if acquired:
             return _execute_gateway_control_operation_locked(
@@ -721,13 +744,18 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
             )
         observed = read_gateway_control_operation(paths, operation_id)
         if observed is not None:
-            if not control_input_matches_receipt(observed, scope, digest_text, input_digest):
+            digest_text = _secret_bound_digest_text(operation_input.command_text, operation_input.secret_command_sha256)
+            if not control_input_matches_receipt(observed, scope, digest_text, operation_input.input_digest):
                 raise GatewayControlOperationConflict(
                     "gateway control message id was reused with different input"
                 )
             if (observed.state != "prepared"
                     or observed.command_kind not in _CONTROL_PREFLIGHT_KINDS and not _is_thread_setting(command)):
                 return observed
+    if command.kind == "stop" and observed is None:
+        # 只以原回执文件锁做首次创建 CAS，不在操作锁外执行取消或推进任何已有回执。
+        # 先冻结本次目标；即使原锁持有者一直不退出，watcher 也只会补送这一代。
+        _record_waiting_stop(agent, paths, operation_id, operation_input, command, scope)
     # 首次回执或准入预检尚未完成时等待原锁，避免把需要重投的提交交给只读对账。
     with gateway_control_operation_transition(paths, operation_id):
         return _execute_gateway_control_operation_locked(
@@ -740,7 +768,30 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
         )
 
 
-# 操作锁覆盖首次受理和执行标记；重复请求沿已持久化的原回执恢复。
+def _record_waiting_stop(agent, paths, operation_id, operation_input, command, scope):
+    from .stop_convergence import (
+        STOP_FIRST_CONVERGENCE_WAIT_SECONDS,
+        freeze_stop_manifest,
+        note_stop_obligation,
+    )
+
+    receipt = _prepare_control_receipt(agent, operation_id, operation_input, command, scope)
+    effect_scope = _receipt_scope(receipt, scope.event_hub)
+    fence = command.operation != "interrupt" and not receipt.target_control_message_id
+    deadline = time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
+    manifest = freeze_stop_manifest(agent, paths, effect_scope, prepare_fence=fence, queue_deadline=deadline)
+    # 空目标及无围栏的中断沿原 executing 恢复协议，不能伪造一个可发布围栏的 prepared。
+    prepare = fence and (_has_frozen_stop_targets(manifest) or _has_incomplete_stop_inventory(manifest))
+    if fence and not prepare:
+        manifest = {**manifest, "frozen_at": time.time()}
+    pending = replace(receipt, stop_manifest=manifest, state="prepared" if prepare else "executing")
+    _validate_control_operation_receipt(pending)
+    with gateway_initial_write_path.set(gateway_control_operation_path(paths, operation_id)):
+        _write_control_receipt(paths, operation_id, pending)
+    note_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
+
+
+# 操作锁覆盖状态推进；重复请求沿已持久化的原回执恢复。
 def _execute_gateway_control_operation_locked(
     agent: object,
     paths: GatewayPaths,
@@ -1116,10 +1167,13 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
     keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
     if keep_prepared:
-        _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
+        with gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id)):
+            _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
-    executing = _begin_frozen_stop(agent, paths, execution_receipt, effect_scope, manifest, fence=fence,
-                                   deadline=wait_until)
+    with (nullcontext() if keep_prepared else
+          gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id))):
+        executing = _begin_frozen_stop(agent, paths, execution_receipt, effect_scope, manifest, fence=fence,
+                                       deadline=wait_until)
     if executing.state != "executing":
         return executing
     if not keep_prepared:
@@ -2240,6 +2294,15 @@ def _load_or_prepare_control_operation_locked(
                 "gateway control message id was reused with different input"
             )
         return existing, True
+    receipt = _prepare_control_receipt(agent, operation_id, operation_input, command, scope)
+    # 停止首次上盘必须同时见证原目标，进程在冻结前退出时没有已确认受理的回执。
+    if command.kind != "stop":
+        with gateway_initial_write_path.set(gateway_control_operation_path(paths, operation_id)):
+            _write_control_receipt(paths, operation_id, receipt)
+    return receipt, False
+
+
+def _prepare_control_receipt(agent, operation_id, operation_input, command, scope):
     digest = operation_input.input_digest
     if _control_input_version(scope) == 6:
         from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -2255,10 +2318,7 @@ def _load_or_prepare_control_operation_locked(
     receipt = _new_control_operation_receipt(scope, command.kind, operation_input.command_text,
         operation_id, digest, secret_command_sha256=operation_input.secret_command_sha256)
     _validate_control_operation_receipt(receipt)
-    # 停止首次上盘必须同时见证原目标，进程在冻结前退出时没有已确认受理的回执。
-    if command.kind != "stop":
-        _write_control_receipt(paths, operation_id, receipt)
-    return receipt, False
+    return receipt
 
 
 # LLM: 普通命令/私卡仍用原版本，密码命令只加原文哈希以重算输入；任何字段都不能从JSON恢复执行源。

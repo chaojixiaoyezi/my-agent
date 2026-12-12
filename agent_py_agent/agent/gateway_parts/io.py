@@ -154,6 +154,13 @@ def gateway_durability_write_scope(path: Path, phase: str):
         _GATEWAY_DURABILITY_WRITE.reset(token)
 
 
+class GatewayInitialWriteConflict(FileExistsError):
+    """另一提交者已经发表了首次回执。"""
+
+
+gateway_initial_write_path: ContextVar[Path | None] = ContextVar("gateway_initial_write_path", default=None)
+
+
 def write_json_file(path: Path, payload: dict) -> None:
     write_json_file_atomic(path, payload)
 
@@ -220,6 +227,8 @@ def write_json_file_atomic(
     with _private_json_lock(path, blocking=blocking):
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
+        if gateway_initial_write_path.get() == path and (_version is not None or os.path.lexists(path)):
+            raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
         from .recovery_pending_index import record_canonical_change
 
@@ -606,7 +615,6 @@ class _GatewayRequestDeadline:
     post_action_commit_deadline: float | None = None
     post_action_commit_seconds: float | None = None
     slow_action_commit_seconds: float | None = None
-    wait_for_stop_locks: bool = False
 
 
 _REQUEST_DEADLINE: ContextVar[_GatewayRequestDeadline | None] = ContextVar("gateway_request_deadline", default=None)
@@ -639,23 +647,23 @@ def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueu
 
 
 @contextmanager
-def gateway_stop_lock_scope():
-    """已解析的 HTTP 停止等待原锁；不丢弃副作用身份，也不改变显式收敛和后台清理期限。"""
+def gateway_stop_lock_scope(deadline: float):
+    """停止共享单个单调截止点；原 HTTP 操作身份、后台清理期限不变。"""
     record = _gateway_request_deadline()
     if record is None or not record.http or record.cleanup:
         yield
         return
-    previous = record.wait_for_stop_locks
-    record.wait_for_stop_locks = True
+    previous = record.deadline, record.post_action_commit_deadline
+    record.deadline = record.post_action_commit_deadline = deadline
     try:
         yield
     finally:
-        record.wait_for_stop_locks = previous
+        record.deadline, record.post_action_commit_deadline = previous
 
 
 def gateway_request_remaining_seconds() -> float | None:
     record = _gateway_request_deadline()
-    if record is None or record.wait_for_stop_locks or (not (record.http or record.cleanup) and record.started):
+    if record is None or (not (record.http or record.cleanup) and record.started):
         return None
     if record.post_action_commit_deadline is not None:
         return max(0.0, record.post_action_commit_deadline - time.monotonic())
@@ -781,7 +789,7 @@ def gateway_cleanup_deadline() -> float | None:
 
 def _armed_request_deadline() -> _GatewayRequestDeadline | None:
     record = _gateway_request_deadline()
-    if record is None or record.wait_for_stop_locks or (not (record.http or record.cleanup) and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
+    if record is None or (not (record.http or record.cleanup) and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
         return None
     return record
 
