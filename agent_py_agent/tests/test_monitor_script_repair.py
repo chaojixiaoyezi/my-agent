@@ -78,10 +78,10 @@ def _foreground(space):
 
 
 @pytest.mark.parametrize(('case', 'kind'), [
-    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete', 'threshold') for kind in ('user', 'main')),
+    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete', 'threshold', 'conflict') for kind in ('user', 'main')),
     ('pause', 'user'),
 ])
-def test_script_repair_through_scheduler(tmp_path, kind, case):
+def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
     space = spaces._space(tmp_path, kind)
     agent = space.agent
     repo = agent.scheduler_repository
@@ -152,6 +152,31 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
     assert len(model.prompts) == count and messages() == [question]
     with pytest.raises(SchedulerConflictError):
         repo.reserve_manual_run(job_id)
+    if case == 'conflict':
+        from agent_py_agent.agent.tooling import scripts_tool
+
+        # 同一脚本的第二个监控也提出修改。原草稿已经读到，随后辅助视图暂时失读。
+        other, _ = repo.create_job(SchedulerJobCreateRequest(
+            name='另一巡检', prompt='检查进度', thread_id=thread, source_thread_id=thread, pre_script='probe',
+            creator=job['creator'], schedule=job['schedule']))
+        model.prompts.clear()
+        model.code = 'print(42)\n'
+        reads = []
+        def read_once(owner_home, ref):
+            if ref == draft['payload_blob']:
+                if reads:
+                    raise OSError('暂时无法读取草稿')
+                reads.append(ref)
+            return blob_get(owner_home, ref)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(scripts_tool, 'blob_get', read_once)
+            scheduler.tick(now=other['next_run_at'] + 1)
+        assert reads and len(model.prompts) == 2
+        assert get_draft(home, 'script', 'probe') == draft
+        assert ScriptStore(home).get_script('probe')['code'] == broken
+        assert repo.get_job(other['job_id'])['status'] == 'paused'
+        return
     if case == 'pre':
         from agent_py_agent.agent.scheduler.monitor_attention import rearm_notices
 

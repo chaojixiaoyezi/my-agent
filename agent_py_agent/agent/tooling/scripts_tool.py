@@ -1373,11 +1373,10 @@ def _record_repair_proposal(tool, params, old, refusal):
     home = tool.owner_home
     # 使用脚本自己的草稿槽。不能覆盖无关草稿或另一监控仍在等用户确认的修改。
     previous, prior = _repair_draft(home, script_id)
-    if previous and prior.get('repair_run_id') != claim.run_id:
-        if not prior or repo.get_active_run(prior['repair_run_id']) or _pending_repairs(tool, script_id):
-            refusal.data.update(staged=False, published=False,
-                error='此脚本已有另一份待确认的修改，本轮未覆盖原脚本或草稿。请先核对已有修改。')
-            return
+    if previous and prior.get('repair_run_id') != claim.run_id and _repair_slot_reserved(repo, prior):
+        refusal.data.update(staged=False, published=False,
+            error='此脚本已有另一份修改或暂时无法核实其状态，本轮未覆盖原脚本或草稿。请先核对已有修改。')
+        return
     latest = latest_version(home, 'script', script_id)
     payload = {'repair_job_id': run['job_id'], 'repair_run_id': claim.run_id,
                'base_revision': old['revision'], 'base_logic': _logic_ref(old),
@@ -1398,6 +1397,19 @@ def _repair_draft(home, script_id):
                 and isinstance(payload.get('options'), dict) and payload['options'].get('description')):
             return draft, payload
     return draft, {}
+
+
+def _repair_slot_reserved(repo, prior):
+    from ..scheduler.repository import SchedulerRepositoryError
+
+    # 展示视图允许失读时省略草稿，写入必须用已读到的归属核实原轮次确已释放。
+    try:
+        if not prior or repo.get_active_run(prior['repair_run_id']):
+            return True
+        job = repo.get_job(prior['repair_job_id'], include_deleted=True)
+    except (SchedulerRepositoryError, OSError, ValueError):
+        return True
+    return job['status'] != 'deleted' and (job.get('script_repair') or {}).get('run_id') == prior['repair_run_id']
 
 
 def _pending_repairs(tool, script_id):
