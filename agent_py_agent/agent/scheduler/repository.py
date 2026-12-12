@@ -1074,7 +1074,8 @@ class _SchedulerReservationOperations:
 
     # LLM: job状态检查后在原锁内对账终态，再沿原rule/活动运行检查预留；失败不提交清理。
     # 函数用途: 手动预约前清掉已完成的旧副本，不绕过任务状态与活动车道。
-    def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None, stopped=None) -> dict[str, object]:
+    def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None,
+                           stopped=None, redo_occurrence: tuple[str, str, int] | None = None) -> dict[str, object]:
         current = _now(now)
         # 目标准入只需调度账本快照，独立资产写者无需阻塞预约；在途批次仍由读口与提交锁内各自检查。
         candidate = self._require_job(
@@ -1122,6 +1123,15 @@ class _SchedulerReservationOperations:
                 dispatch_after=current if history else current + _MANUAL_DISPATCH_DELAY_SECONDS,
                 now=current,
             )
+            if redo_occurrence is not None:
+                from .monitor_attention import record_uncertain_decision
+                original_id, channel, version = redo_occurrence
+                original = self._require_mutable_job(store, job_id, version)
+                changed = record_uncertain_decision(original, original_id, 'redo', now=current,
+                                                    channel=channel, redo_run_id=run['run_id'])
+                if changed is None:
+                    raise SchedulerConflictError('原轮已不再待确认，未重做。请查看最新执行记录。')
+                store['jobs'][job_id] = {**changed, 'version': version + 1}
             store["runs"][str(run["run_id"])] = run
             self._write_store_unlocked(store, admission, history_records=history)
         return deepcopy(run)

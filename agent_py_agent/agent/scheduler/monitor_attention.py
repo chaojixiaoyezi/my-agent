@@ -361,7 +361,8 @@ def _uncertain_text(job, item, facts, run, *, overflow: int = 0) -> str:
     before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
     text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
             f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，"
-            "系统不会自动重做，后续轮次照常执行。请回复「已发生」「未发生」或「重做一次」。")
+            "系统不会自动重做，后续轮次照常执行。请回复「已发生」「未发生」或「重做一次」。"
+            f"我会替你处理（监控编号 {job['job_id']}，助手调用 schedule 的 settle）。")
     script_id = str(facts.get('script_id') or '')
     if facts.get('script_effects') in ('', 'undeclared') and script_id:
         text += f" 脚本 {script_id} 还没声明副作用，可以让我核对并补充声明。"
@@ -654,12 +655,22 @@ def round_decision_text(job, run) -> str:
     return '  结果未确认:待裁决' if decision is None else f"  裁决:{labels.get(decision, str(decision))}"
 
 
-# 函数用途: 记录用户/agent 对某个未确认轮次的裁决（只改 attention，原运行由 workflows settle 收口）。
-def record_uncertain_decision(job: dict, index: int, decision: str, *, now: float) -> dict:
-    attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
-    items = attention.get('uncertain', [])
-    items[index] = {**items[index], 'decision': decision, 'decided_at': now}
-    return {**job, 'attention': attention}
+def open_occurrences(job):
+    attention = job.get('attention') or {}
+    return [item for item in attention.get('uncertain', ()) if isinstance(item, Mapping) and item.get('decision') is None]
+
+
+def record_uncertain_decision(job, run_id, decision, *, now, channel, redo_run_id=''):
+    """序号只供展示。写入时按原轮身份核对，不能把已处理的决定顺延到别的轮次。"""
+    changed = {**job, 'attention': deepcopy(job.get('attention') or {})}
+    matches = [item for item in open_occurrences(changed) if item.get('scheduler_run_id') == run_id]
+    if not run_id or len(matches) != 1 or job.get('status') == 'deleted':
+        return None
+    item, = matches
+    item.update(decision=decision, decided_at=now, decided_via=channel or 'slash_command')
+    if redo_run_id:
+        item['redo_run_id'] = redo_run_id
+    return changed
 
 
 def update_attention_due(store, job, now):

@@ -27,6 +27,7 @@ from ..tooling.models import (
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.group_authorization_context import group_capability_guard
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
+from .control import SETTLE_WORDS, settle_monitor_occurrence
 from .delivery_policy import (
     ScheduleDeliveryTargetUnauthorized,
     available_delivery_targets,
@@ -78,7 +79,7 @@ if TYPE_CHECKING:
 
 _ACTIONS = (
     "create", "list", "search", "get", "update", "revert", "update_delivery", "delivery_targets",
-    "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
+    "pause", "resume", "settle", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
 )
 _REMOVED_PARAMS = frozenset({
     "precheck", "postcheck", "execution_target", "use_llm", "uses", "new_monitor_basis",
@@ -132,7 +133,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "event_source 只订阅已授权的飞书群成员或机器人消息。最快 60 秒；群内建改需 /group 授权。"
             "create 只登记不立即跑（立即跑用 run_now），须带给人看的 description；update 改逻辑须同步改 description。"
             "提醒用 delivery.mode=origin，纯巡检用 local；指定渠道先查 delivery_targets。"
-            "找监控用 search，停用用 pause，删才 delete，撤销用 revert。"
+            "找监控用 search，查看详情用 get/history，暂停用 pause，恢复用 resume，删才 delete，撤销用 revert。"
+            "结果未确认只按本人决定调 schedule(action=settle,job_id,decision)：已发生 done，未发生或不用 not_done，重做一次 redo。"
+            "优先带提醒的 run_id，多轮不明先问本人。停掉重跑先 cancel 再 run_now，调长间隔用 update。"
         ),
         input_schema={
             "type": "object",
@@ -142,6 +145,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "properties": {
                 "action": {"type": "string", "enum": list(_ACTIONS), "description": "操作"},
                 "job_id": {"type": "string", "description": "监控 ID"},
+                "decision": {"type": "string", "enum": list(SETTLE_WORDS), "description": "settle 必填"},
+                "run_id": {"type": "string", "description": "settle 的原运行编号"},
+                "occurrence_number": {"type": "integer", "minimum": 1, "description": "无 run_id 时的待确认序号"},
                 "query": {"type": "string", "description": "search 关键词"},
                 "name": {"type": "string", "description": "名称"},
                 "description": {"type": "string", "description": "给人看的简明说明"},
@@ -242,6 +248,7 @@ class ScheduleTool(BaseTool):
                         ("update_delivery", "mutating"),
                         ("pause", "mutating"),
                         ("resume", "mutating"),
+                        ("settle", "mutating"),
                         ("delete", "dangerous"),
                         ("takeover", "mutating"),
                         ("execution", "read_only"),
@@ -250,6 +257,7 @@ class ScheduleTool(BaseTool):
                         ("run_now", "dangerous"),
                     ),
                 ),),
+                by_parameter_combinations=(((("action", "settle"), ("decision", "redo")), "dangerous"),),
             ),
             idempotency_policy=IdempotencyPolicy("operation"),
             resource_scopes=ResourceScopePolicy(parameter_names=("job_id",),
@@ -443,14 +451,17 @@ class ScheduleTool(BaseTool):
         actor = None
         if action not in {'create', 'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from .control import authorize_job
+            current_job = repository.get_job(job_id)
             if self._host_authorizer is not None:
-                self._host_authorizer(repository.get_job(job_id), action)
+                self._host_authorizer(current_job, action)
             else:
                 thread_id, _task = _conversation_scope(self.agent)
                 actor = resolve_host_actor(self.agent, thread_id)
-                authorize_job(repository, repository.get_job(job_id), actor,
+                authorize_job(repository, current_job, actor,
                     home_root=getattr(getattr(self.agent, 'home_paths', None), 'root', None),
                     agent=self.agent, operation=action, host_foreground_interactive=self._foreground_admin())
+            if action == 'settle':
+                return self._settle(repository, current_job, actor, params)
         if action == 'revert':
             if set(params) - {'action', 'job_id', 'expected_version', 'metadata_only', '__tool_call_id', '__run_scope'}:
                 return _error('改回去只需要 job_id，其他参数都去掉。', 'TOOL_INVALID_ARGUMENTS')
@@ -480,7 +491,12 @@ class ScheduleTool(BaseTool):
                 active_run=active_runs.get(str(job["job_id"])),
             ), include_history=True, metadata_only=metadata_only)
             if not metadata_only:
+                from .monitor_attention import open_occurrences
                 _label_job_targets(detail)
+                if pending := open_occurrences(job):
+                    detail['unsettled'] = [
+                        {'occurrence_number': i, 'run_id': item['scheduler_run_id'], 'at': iso_from_timestamp(item['at'])}
+                        for i, item in enumerate(pending, 1)]
             return _success(
                 action,
                 {
@@ -542,6 +558,29 @@ class ScheduleTool(BaseTool):
         if targets is not None and outcome.ok:
             outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
         return _with_creator_display(self.agent, outcome)
+
+    def _settle(self, repository, job, actor, params):
+        from ..assets.asset_dependents import unattended_run
+        from ..runtime_context import current_subagent_run_id
+
+        current = getattr(self.agent, '_current_run_params', None)
+        if (self._host_authorizer is not None or not _FOREGROUND_SCOPE_ALLOWED.get() or current is None
+                or unattended_run(current) or current_subagent_run_id(self.agent)
+                or actor != getattr(current, 'host_channel_actor', None)):
+            return _error("只能在本人直接对话中确认这一轮，未记录、未重做。", "SCHEDULER_NOT_AUTHORIZED",
+                          next_action="等待本人在会话中决定，不要自动重试。")
+        decision = params.get('decision')
+        number, run_id = params.get('occurrence_number'), params.get('run_id', '')
+        if not isinstance(decision, str) or decision not in SETTLE_WORDS:
+            return _error("settle 需要本人决定：decision 填 done、not_done 或 redo。", "TOOL_INVALID_ARGUMENTS")
+        if (('occurrence_number' in params and (type(number) is not int or number < 1))
+                or ('run_id' in params and (not isinstance(run_id, str) or not run_id.strip() or number is not None))):
+            return _error("请用提醒中的 run_id，或从 1 开始的 occurrence_number，不能同时提供。", "TOOL_INVALID_ARGUMENTS")
+        facts = settle_monitor_occurrence(self.agent, repository, job, decision, number, actor=actor,
+                                          channel=actor.channel if actor else 'local', run_id=run_id)
+        if not facts['ok']:
+            return _error(facts['text'], facts['error_code'], next_action=facts['text'])
+        return _success('settle', {'job_id': job['job_id'], **facts})
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
     # 函数用途: 执行已授权监控变更；显式整体通知更新清除旧规则覆盖，只改未来策略，不重置执行统计。

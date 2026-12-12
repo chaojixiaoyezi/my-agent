@@ -1,4 +1,6 @@
 """监控决定只经宿主身份和结构化工具参数落账。"""
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +16,7 @@ from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-from agent_py_agent.tests.test_scheduler_host_actor import create
+from agent_py_agent.tests.test_scheduler_host_actor import create, group_case
 
 
 @pytest.fixture(params=['tui', 'feishu'])
@@ -78,6 +80,72 @@ def test_owner_controls_across_chat_and_private_entry(personal):
     assert current['attention']['uncertain'][0]['decision'] == 'confirm_done'
 
 
+def test_model_settles_only_the_selected_round_on_user_decision(personal):
+    from agent_py_agent.agent.tooling.input_schema import validate_tool_input
+    from agent_py_agent.agent.tooling.models import tool_effect_for_runtime_policy
+
+    agent, identity, channel = personal
+    _entry(agent, identity, channel)
+    tool, repo = ScheduleTool(agent), agent.scheduler_repository
+    key = create(tool)['job_id']
+    first, second, third = (_unknown(repo, key) for _ in range(3))
+    args = {'action': 'settle', 'job_id': key, 'decision': 'done'}
+    result = tool.execute(args)
+    assert result.error_code == 'SCHEDULER_ARGUMENTS_INVALID', result.output
+    assert first in result.output and third in result.output
+    assert validate_tool_input(args, tool.model_spec.input_schema).ok
+    notice, = repo.get_job(key)['attention']['notices']
+    assert key in notice['text'] and '重做一次' in notice['text'] and '/schedule' not in notice['text']
+    assert 'settle' in tool.model_spec.description and 'settle' in notice['text']
+    detail = json.loads(tool.execute({'action': 'get', 'job_id': key}).output)['job']
+    assert [(r['occurrence_number'], r['run_id']) for r in detail['unsettled']] == list(enumerate((first, second, third), 1))
+    subagent = SimpleNamespace(runtime_snapshot=SimpleNamespace(owner_type='subagent'))
+    assert tool.execute_scoped({**args, 'run_id': first}, subagent).error_code == 'SCHEDULER_NOT_AUTHORIZED'
+    for invalid in ({'decision': '已发生'}, {'occurrence_number': True}, {'occurrence_number': 0}):
+        assert tool.execute({**args, **invalid}).error_code == 'TOOL_INVALID_ARGUMENTS'
+    agent._current_run_params.source = 'scheduler'
+    assert tool.execute({**args, 'decision': 'redo', 'occurrence_number': 1}).error_code == 'SCHEDULER_NOT_AUTHORIZED'
+    agent._current_run_params.source = 'gateway'
+    assert tool.execute({**args, 'occurrence_number': 2}).ok
+    assert tool.execute({**args, 'decision': 'not_done', 'occurrence_number': 1}).ok
+    assert not repo.active_runs_by_job()[0]
+    assert tool.execute({**args, 'decision': 'redo', 'run_id': first}).error_code == 'SCHEDULE_NO_UNSETTLED_OCCURRENCE'
+    redo = {**args, 'decision': 'redo', 'run_id': third}
+    assert validate_tool_input(redo, tool.model_spec.input_schema).ok
+    assert tool_effect_for_runtime_policy(tool.runtime_policy, args) == 'mutating'
+    assert tool_effect_for_runtime_policy(tool.runtime_policy, redo) == 'dangerous'
+    result = tool.execute(redo)
+    assert result.ok, result.output
+    new_id = json.loads(result.output)['redo']['scheduler_run_id']
+    assert repo.get_active_run(new_id)['trigger'] == 'manual'
+    assert tool.execute(redo).error_code == 'SCHEDULE_NO_UNSETTLED_OCCURRENCE'
+    rounds = repo.get_job(key)['attention']['uncertain']
+    assert [(row['scheduler_run_id'], row['decision']) for row in rounds] == [
+        (first, 'confirm_not_done'), (second, 'confirm_done'), (third, 'redo')]
+    assert rounds[-1]['redo_run_id'] == new_id
+
+
+def test_settle_refuses_other_owner_and_group_peer(tmp_path):
+    agent, _, actor, tool = group_case(tmp_path)
+    key = create(tool)['job_id']
+    repo = agent.scheduler_repository
+    _unknown(repo, key)
+    before = repo.get_job(key)
+    for other in (replace(actor, owner_id='providers/feishu/groups/oc_elsewhere'), replace(actor, actor_id='ou_b')):
+        agent._current_run_params.host_channel_actor = other
+        result = tool.execute({'action': 'settle', 'job_id': key, 'decision': 'redo'})
+        assert result.error_code == 'CHANNEL_ACTOR_SCOPE_MISMATCH'
+        assert result.effect_outcome == 'not_started'
+    assert repo.get_job(key) == before and not repo.active_runs_by_job()[0]
+    agent._current_run_params.host_channel_actor = actor
+    adapter = agent.delivery_service.registry.adapter_for('feishu')
+    snapshot = adapter.group_authority_snapshot(actor.conversation_id)
+    adapter.group_authority_snapshot = lambda _: {**snapshot, 'member_ids': ['ou_fixture_owner', 'ou_b']}
+    result = tool.execute({'action': 'settle', 'job_id': key, 'decision': 'redo'})
+    assert result.error_code == 'GROUP_AUTHORIZATION_MEMBER_REQUIRED'
+    assert repo.get_job(key) == before and not repo.active_runs_by_job()[0]
+
+
 def test_cross_actor_pause_notifies_creator_once(personal):
     from agent_py_agent.agent.conversation.background_delivery import flush_attention
     from agent_py_agent.agent.scheduler.dispatch import _AttentionWake
@@ -126,8 +194,6 @@ def test_cross_actor_pause_notifies_creator_once(personal):
 
 
 def test_departed_creator_gets_one_private_pause_notice(tmp_path, monkeypatch):
-    from dataclasses import replace
-
     from agent_py_agent.agent.conversation.background_delivery import flush_attention
     from agent_py_agent.agent.scheduler import creator_access
     from agent_py_agent.tests.test_schedule_control import _agent, _job
