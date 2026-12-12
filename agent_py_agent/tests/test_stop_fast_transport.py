@@ -445,3 +445,20 @@ def test_auxiliary_fence_does_not_pin_idle_connection_during_stream(gateway):
         agent.backend.generate = send
         generate_auxiliary_model_response(AuxiliaryModelCallRequest(agent, "aux", attempt_id="aux"))
     assert observed == [0]
+
+
+def test_model_attempt_key_follows_runtime_database_identity(tmp_path):
+    from agent_py_agent.agent.runtime_db.operations import _model_attempt_name
+
+    original = tmp_path / "owner"
+    original.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(original, target_is_directory=True)
+    one = SimpleNamespace(db_path=original / "runtime.sqlite3")
+    one.db_path.touch()
+    two = SimpleNamespace(db_path=alias / one.db_path.name)
+    key = _model_attempt_name(one, "active")
+    assert _model_attempt_name(two, "active") == key
+    one.db_path.rename(original / "retired")
+    one.db_path.touch()
+    assert _model_attempt_name(one, "active") != key

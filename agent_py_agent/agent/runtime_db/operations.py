@@ -223,7 +223,12 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
 
 def _model_attempt_name(repo, attempt_id):
     # attempt_id 是本库主键，不是全局身份；不同 owner 即使碰巧同号，也不共享中断名。
-    return f"model-transport:{os.path.normcase(os.path.abspath(repo.db_path))}\0{attempt_id}"
+    from .schema import runtime_db_identity
+
+    identity = runtime_db_identity(repo.db_path)
+    if identity is None:
+        raise FileNotFoundError("执行数据库不存在，无法绑定模型请求的停止身份。")
+    return f"model-transport:{identity}\0{attempt_id}"
 
 
 @contextmanager
