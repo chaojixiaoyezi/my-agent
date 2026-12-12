@@ -378,14 +378,6 @@ def tool_output_root(root: str | Path) -> Path:
     return Path(root) / "blobs" / "tool_outputs"
 
 
-# 先返回 owner 根，其后保持 runs、tasks 以及各命名空间内原有的路径排序。
-def tool_output_roots_for_lookup(root: str | Path) -> tuple[Path, ...]:
-    base = Path(root)
-    paths = (tool_output_root(base).resolve(strict=False),
-             *(path.parent for path in historical_tool_output_index_paths(base) if os.path.lexists(path.parent)))
-    return tuple(dict.fromkeys(paths))
-
-
 # LLM: Callers scan metadata-only JSONL indexes, never artifact bodies, when verifying refs.
 #   隐式历史查找把 owner 主索引的封存段（清单登记、旧到新）排在主索引前，读者无需改动即可看到冷行；
 #   显式来源（回合标记/自动 Compact 窗口）只含原 index.jsonl，不展开封存段。
@@ -527,5 +519,4 @@ __all__ = [
     "sealed_tool_output_index_paths_in",
     "tool_output_index_paths_for_lookup",
     "tool_output_root",
-    "tool_output_roots_for_lookup",
 ]

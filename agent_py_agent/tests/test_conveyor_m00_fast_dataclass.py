@@ -33,11 +33,11 @@ import pytest
 
 from agent_py_agent.agent.common import fast_dataclass
 from agent_py_agent.agent.common.fast_dataclass import (
-    check_slots_compat,
     fast_frozen,
     fast_replace,
     slot_setter,
 )
+from agent_py_agent.tests.support.slots_compat import check_slots_compat
 
 # 随机生成的差分类数量（每个类同源生成普通版与 fast 版）。
 GENERATED_CLASS_COUNT = 160

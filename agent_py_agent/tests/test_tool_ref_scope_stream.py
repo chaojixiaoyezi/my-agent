@@ -243,18 +243,17 @@ def test_lookup_keeps_native_order_and_resolved_aliases(tmp_path: Path, monkeypa
     if relative:
         monkeypatch.chdir(root.parent)
         root = Path(root.name)
-    assert tool_output_paths.tool_output_roots_for_lookup(root) == expected
     assert tool_output_paths.tool_output_index_paths_for_lookup(root) == tuple(item / "index.jsonl" for item in expected)
 
 
 def test_lookup_observes_directory_creation_and_removal(tmp_path: Path) -> None:
     canonical = (tmp_path / "blobs/tool_outputs").resolve(strict=False)
-    assert tool_output_paths.tool_output_roots_for_lookup(tmp_path) == (canonical,)
+    assert tuple(path.parent for path in tool_output_paths.tool_output_index_paths_for_lookup(tmp_path)) == (canonical,)
     added = tmp_path / "runs/2026-10-17/new/work/blobs/tool_outputs"
     added.mkdir(parents=True)
-    assert tool_output_paths.tool_output_roots_for_lookup(tmp_path) == (canonical, added.resolve())
+    assert tuple(path.parent for path in tool_output_paths.tool_output_index_paths_for_lookup(tmp_path)) == (canonical, added.resolve())
     added.rmdir()
-    assert tool_output_paths.tool_output_roots_for_lookup(tmp_path) == (canonical,)
+    assert tuple(path.parent for path in tool_output_paths.tool_output_index_paths_for_lookup(tmp_path)) == (canonical,)
 
 
 def test_ref_field_order_and_distinct_storage_facts(tmp_path):

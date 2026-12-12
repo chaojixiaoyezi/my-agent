@@ -170,20 +170,27 @@ def test_is_password_action():
 
 
 def test_handle_password_action_dispatch(tmp_path):
-    from agent.session_lock.feishu_cards import handle_password_action
+    from agent.session_lock.feishu_cards import (
+        build_password_resolved_card,
+        password_action_outcome,
+    )
+
+    def resolved_card(service, value, fields):
+        result = password_action_outcome(service, value, fields)
+        return build_password_resolved_card(ok=result.ok, message=result.message)
 
     svc, _ = _svc(tmp_path)
     # set
-    r = handle_password_action(svc, {"session_lock_action": "pwd_set", "user_id": "u1"}, {"pwd": "Abcd1234"})
+    r = resolved_card(svc, {"session_lock_action": "pwd_set", "user_id": "u1"}, {"pwd": "Abcd1234"})
     assert "✅" in r["elements"][0]["content"]
     # unlock 对
-    r2 = handle_password_action(svc, {"session_lock_action": "pwd_unlock", "user_id": "u1"}, {"pwd": "Abcd1234"})
+    r2 = resolved_card(svc, {"session_lock_action": "pwd_unlock", "user_id": "u1"}, {"pwd": "Abcd1234"})
     assert r2["header"]["template"] == "green"
     # unlock 错(不回显密码)
-    r3 = handle_password_action(svc, {"session_lock_action": "pwd_unlock", "user_id": "u1"}, {"pwd": "nope"})
+    r3 = resolved_card(svc, {"session_lock_action": "pwd_unlock", "user_id": "u1"}, {"pwd": "nope"})
     assert r3["header"]["template"] == "grey" and "nope" not in str(r3)
     # change
-    r4 = handle_password_action(svc, {"session_lock_action": "pwd_change", "user_id": "u1"},
+    r4 = resolved_card(svc, {"session_lock_action": "pwd_change", "user_id": "u1"},
                                 {"old_pwd": "Abcd1234", "new_pwd": "Newpass9"})
     assert svc.unlock("u1", "Newpass9") is True
 

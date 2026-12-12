@@ -187,7 +187,7 @@ def test_ordinary_grandchild_uses_owner_home_even_when_parent_has_legacy_task_ro
 
 
 def test_runtime_lookup_keeps_new_runs_and_old_task_archives(tmp_path):
-    from agent_py_agent.agent.common.tool_output_paths import tool_output_roots_for_lookup
+    from agent_py_agent.agent.common.tool_output_paths import tool_output_index_paths_for_lookup
     from agent_py_agent.agent.user_space.home_runtime_query import _task_state_files
 
     expected_states = []
@@ -202,7 +202,7 @@ def test_runtime_lookup_keeps_new_runs_and_old_task_archives(tmp_path):
         expected_indexes.append(archive)
     home = SimpleNamespace(owner_runs_dir=tmp_path / "runs", owner_tasks_dir=tmp_path / "tasks")
     assert set(_task_state_files(home, None)) == set(expected_states)
-    assert set(tool_output_roots_for_lookup(tmp_path)) == set(expected_indexes)
+    assert {path.parent for path in tool_output_index_paths_for_lookup(tmp_path)} == set(expected_indexes)
 
 
 @pytest.mark.parametrize("identity", ["valid", "foreign", "mismatch", "control_plane"])

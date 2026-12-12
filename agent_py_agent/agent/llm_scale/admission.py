@@ -254,8 +254,3 @@ class LLMAdmission:
     def settle(self, tenant: str, estimated: int, actual: int) -> None:
         """调用后用真实 token 校正预算预扣(估算与实际有出入时纠偏)。"""
         self._budget.settle(tenant, estimated, actual)
-
-    def settle_usd(self, tenant: str, estimated_usd: float, actual_usd: float) -> None:
-        """调用后用真实 USD 成本校正 USD 预算预扣(审计 #19)。未配 USD 预算则无操作。"""
-        if self._usd_budget is not None:
-            self._usd_budget.settle(tenant, estimated_usd, actual_usd)

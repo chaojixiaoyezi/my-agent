@@ -28,7 +28,7 @@ from types import MappingProxyType
 import pytest
 
 from agent_py_agent.agent.common import fast_dataclass
-from agent_py_agent.agent.common.fast_dataclass import check_slots_compat, fast_replace
+from agent_py_agent.agent.common.fast_dataclass import fast_replace
 from agent_py_agent.agent.conversation.control_commands import (
     ConversationControlCommand,
     ConversationControlResult,
@@ -52,6 +52,7 @@ from agent_py_agent.agent.gateway_parts.status_rendering import (
     GatewayStatusRenderContext,
     _GatewayRecordFacts,
 )
+from agent_py_agent.tests.support.slots_compat import check_slots_compat
 
 _RUNNING_REPORT = GatewayRunningReport(4321, True)
 _READINESS = GatewayReadiness("ready", "GATEWAY_READY", 4321, True, True, "running", "state", 10.0, 12.5)

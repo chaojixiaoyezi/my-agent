@@ -13,7 +13,6 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.plugin_host import contracts
 from agent_py_agent.agent.plugin_host.builtin_plugins_v2 import (
     list_builtin_plugins,
-    resolve_builtin_plugin_restrictions,
     toggle_builtin_plugin,
 )
 from agent_py_agent.agent.plugin_host.conversations import (
@@ -330,7 +329,10 @@ CATALOG = {"persona", "agent-instructions", "time-context", "tool-bash", "tool-p
            "tool-jobs", "tool-schedule", "local-skills", "goal-runner", "skill-recorder"}
 
 
-# LLM: 开关与运行限制投影是不同观察点，不声称turn已接线。
+def _disabled_plugins(home, *, thread_id=""):
+    return {row["plugin_id"] for row in list_builtin_plugins(home, thread_id=thread_id)["plugins"] if not row["enabled"]}
+
+
 # 函数用途: 验证12项开关持久化及线程覆盖默认值。
 def test_builtin_catalog_and_thread_override_persist(case):
     initial = list_builtin_plugins(case.home.home_dir)
@@ -339,21 +341,9 @@ def test_builtin_catalog_and_thread_override_persist(case):
     assert all(row["enabled"] for row in initial["plugins"])
     toggle_builtin_plugin(case.home.home_dir, plugin_id="persona", enabled=False)
     toggle_builtin_plugin(case.home.home_dir, plugin_id="persona", enabled=True, thread_id=case.thread.thread_id)
-    assert resolve_builtin_plugin_restrictions(case.home.home_dir)["skip_persona"]
-    assert not resolve_builtin_plugin_restrictions(case.home.home_dir, thread_id=case.thread.thread_id)["skip_persona"]
+    assert "persona" in _disabled_plugins(case.home.home_dir)
+    assert "persona" not in _disabled_plugins(case.home.home_dir, thread_id=case.thread.thread_id)
     assert (case.home.data_dir / "plugin_host" / "builtin_features.json").is_file()
-
-
-@pytest.mark.parametrize("plugin,tool", [("tool-bash", "run_command"), ("tool-pwsh", "run_command"),
-    ("tool-fs", "read_file"), ("tool-fs-search", "search_text"), ("tool-jobs", "process_session"),
-    ("tool-schedule", "schedule"), ("goal-runner", "create_goal"), ("skill-recorder", "skill_summarize")])
-# LLM: 只核实际工具名投影，不发起任何工具执行。
-# 函数用途: 验证各类插件禁用后对应工具在裁剪集合内。
-def test_builtin_disabled_tools_projected(case, plugin, tool):
-    toggle_builtin_plugin(case.home.home_dir, plugin_id=plugin, enabled=False)
-    result = resolve_builtin_plugin_restrictions(case.home.home_dir)
-    assert isinstance(result, dict)
-    assert plugin in result["disabled_plugin_ids"] and tool in result["disabled_tool_names"]
 
 
 @pytest.mark.parametrize("plugin,enabled", [("unknown", False), ("persona", "false")])
@@ -397,7 +387,7 @@ def test_builtin_empty_existing_state_is_corruption_not_default(case):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{}")
     with pytest.raises(HostAPIError) as error:
-        resolve_builtin_plugin_restrictions(case.home.home_dir)
+        list_builtin_plugins(case.home.home_dir)
     assert error.value.code == "CORRUPT_PLUGIN_STATE"
     assert path.read_text() == "{}"
 
@@ -433,11 +423,11 @@ def test_fork_returns_current_thread_settings_not_pre_bind_snapshot(case):
 def test_builtin_helper_is_readonly_and_parallel_writers_keep_both_updates(case):
     home = case.home.home_dir / "new-owner"
     assert not home.exists()
-    assert not resolve_builtin_plugin_restrictions(home)["disabled_plugin_ids"]
+    assert not _disabled_plugins(home)
     assert not home.exists()
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda key: toggle_builtin_plugin(home, plugin_id=key, enabled=False), ["persona", "local-skills"]))
-    assert set(resolve_builtin_plugin_restrictions(home)["disabled_plugin_ids"]) == {"persona", "local-skills"}
+    assert _disabled_plugins(home) == {"persona", "local-skills"}
 
 
 # LLM: 稳定ID不能成为搬运另一连接模型的入口。
@@ -511,14 +501,6 @@ def test_explicit_profile_id_wins_over_another_models_name(case):
     _save_profiles(path, data)
     result = case.service.update_thread_settings({"thread_id": case.thread.thread_id, "model_profile_id": pid})
     assert result["model_profile_id"] == pid
-
-
-# LLM: 当前实现的Windows和POSIX共用shell工具，不存在独立run_powershell。
-# 函数用途: 验证PowerShell开关裁剪真实入口而不是虚构名称。
-def test_pwsh_restriction_covers_actual_shared_shell_entrypoints(case):
-    toggle_builtin_plugin(case.home.home_dir, plugin_id="tool-pwsh", enabled=False)
-    restrictions = resolve_builtin_plugin_restrictions(case.home.home_dir)
-    assert {"run_command", "terminal_session"} <= set(restrictions["disabled_tool_names"])
 
 
 # LLM: 名称只取显式部署配置，不从profile名称猜测。

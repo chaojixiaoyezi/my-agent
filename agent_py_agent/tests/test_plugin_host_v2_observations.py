@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -20,7 +19,6 @@ from agent_py_agent.agent.plugin_host import contracts
 from agent_py_agent.agent.plugin_host.artifacts import (
     ArtifactReadService,
     ArtifactTaskScope,
-    validate_artifact_read,
 )
 from agent_py_agent.agent.plugin_host.contracts import (
     AuthorizedCall,
@@ -129,11 +127,16 @@ def put_artifact(env, data=b"abcdef", name="output/report.bin", ref="art-one"):
     return path, registered
 
 
+def _decode_artifact_read(payload):
+    return decode_call(json.dumps({"schema": "plugin_host_call.v2", "action": "workspace.artifacts.read",
+                                   "payload": payload}).encode())
+
+
 # LLM: 覆盖派单指定红灯，不得偷偷保留path后门。
 # 函数用途: 验证原始路径参数被明确拒绝。
 def test_artifact_reader_has_no_raw_path_escape_hatch():
     with pytest.raises(HostAPIError) as caught:
-        validate_artifact_read({"artifact_ref": "artifact-example", "expected_sha256": "a" * 64,
+        _decode_artifact_read({"artifact_ref": "artifact-example", "expected_sha256": "a" * 64,
                                 "path": "/another-owner/private"})
     assert (caught.value.code, caught.value.status) == ("INVALID_SCHEMA", 400)
 
@@ -145,7 +148,7 @@ def test_artifact_reader_has_no_raw_path_escape_hatch():
                                   {"expected_sha256": "z" * 64}])
 def test_artifact_read_closed_schema(extra):
     with pytest.raises(HostAPIError) as caught:
-        validate_artifact_read({"artifact_ref": "art-one", "expected_sha256": "a" * 64, **extra})
+        _decode_artifact_read({"artifact_ref": "art-one", "expected_sha256": "a" * 64, **extra})
     assert caught.value.code == "INVALID_SCHEMA"
 
 

@@ -289,12 +289,12 @@ def test_plan_outcomes(origin):
         assert plan_sandbox_egress({"mode": "open"}, network_access=True, broker=broker).route is None
         assert plan_sandbox_egress({"mode": "public_only"}, network_access=False, broker=broker).network_access is False
         invalid = plan_sandbox_egress({"mode": "bogus"}, network_access=True, broker=broker)
-        assert (invalid.network_access, invalid.fact_text) == (False, "egress=unavailable:EGRESS_POLICY_INVALID")
+        assert (invalid.network_access, invalid.fact) == (False, "unavailable:EGRESS_POLICY_INVALID")
         other = plan_sandbox_egress({"mode": "public_only"}, network_access=True, platform_name="Windows", broker=broker)
         assert other.fact == "unavailable:EGRESS_PLATFORM_UNSUPPORTED"
         routed = plan_sandbox_egress({"mode": "allowlist", "allow": [f"127.0.0.1:{origin}"], "owner_id": "u1"},
                                      network_access=True, platform_name="Darwin", broker=broker)
-        assert routed.network_access and routed.route.kind == "tcp" and routed.fact_text == "egress=allowlist"
+        assert routed.network_access and routed.route.kind == "tcp" and routed.fact == "allowlist"
     finally:
         broker.close()
     closed = plan_sandbox_egress({"mode": "public_only"}, network_access=True, platform_name="Darwin", broker=broker)

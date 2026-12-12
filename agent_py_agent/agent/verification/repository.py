@@ -598,52 +598,6 @@ class VerificationEvidenceRepository:
                 invalidated.append(req_id)
         return invalidated
 
-    # LLM: 外部显式调用路径变更失效入口，支持附加新输入版本校验。
-    # 函数用途: 主动使匹配监控路径或版本变更的需求项失效。
-    def invalidate_edited_paths(
-        self,
-        context: VerificationContext,
-        *,
-        root: str | Path,
-        paths: list[str],
-        new_input_version: str | None = None,
-    ) -> list[str]:
-        root_text = str(Path(root).expanduser().resolve(strict=False))
-        now_text = _utc_now()
-        with self._connection() as conn:
-            invalidated = self._invalidate_requirements_on_paths(
-                conn,
-                owner_ref=context.owner_ref,
-                root=root_text,
-                paths=paths,
-                now_text=now_text,
-            )
-            if new_input_version is not None and new_input_version.strip():
-                rows = conn.execute(
-                    "SELECT requirement_id, input_version FROM requirement_links WHERE owner_ref = ?",
-                    (context.owner_ref,),
-                ).fetchall()
-                watermark = _owner_verification_high_watermark(conn, context.owner_ref)
-                for r in rows:
-                    if r["requirement_id"] in invalidated:
-                        continue
-                    if r["input_version"] != new_input_version.strip():
-                        conn.execute(
-                            """
-                            UPDATE requirement_links
-                            SET review_status = 'stale',
-                                acceptance_status = 'invalidated',
-                                invalidation_reason = 'INPUT_VERSION_CHANGED',
-                                verification_invalidated_event_id = MAX(verification_invalidated_event_id, ?),
-                                updated_at = ?
-                            WHERE owner_ref = ? AND requirement_id = ?
-                            """,
-                            (watermark, now_text, context.owner_ref, r["requirement_id"]),
-                        )
-                        invalidated.append(r["requirement_id"])
-            conn.commit()
-            return invalidated
-
     # LLM: 注册或更新需求项绑定关系，若输入版本发生变更则将既有评审与验收自动标为过期失效。
     # 函数用途: 登记需求到监控路径与初始输入版本的关联事实。
     def bind_requirement(

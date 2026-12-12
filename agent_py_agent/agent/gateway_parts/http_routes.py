@@ -39,8 +39,6 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/input-status/*", "_handle_input_status", "credential"),
         GatewayHTTPRoute("/control-status/*", "_handle_control_status", "credential"),
         GatewayHTTPRoute("/progress/*", "_handle_progress", "credential"),
-        GatewayHTTPRoute("/sessions/*/channels", "_handle_session_channels", "admin"),
-        GatewayHTTPRoute("/admin/summary", "_handle_admin_summary", "admin"),
         GatewayHTTPRoute("/admin/network-policies", "handle_network_egress_list", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/admin/network-policies/get", "handle_network_egress_get", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/admin/network-policies/audit", "handle_network_egress_audit", "admin", ".network_egress_admin_http"),
@@ -87,7 +85,6 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/portal-auth/verify-password", "handle_portal_auth_verify_password", "portal_token", ".portal_auth_http"),
         GatewayHTTPRoute("/portal-auth/introspect", "handle_portal_auth_introspect", "portal_token", ".portal_auth_http"),
         GatewayHTTPRoute("/stop", "_handle_stop", "admin"),
-        GatewayHTTPRoute("/sessions/*/bind", "_handle_session_bind", "admin"),
     ),
 }
 

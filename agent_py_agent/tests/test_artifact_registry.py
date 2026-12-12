@@ -142,39 +142,6 @@ def test_artifact_registry_rejects_hardlinked_ledger(tmp_path: Path):
     assert outside.read_text(encoding="utf-8") == "sentinel\n"
 
 
-def test_artifact_registry_records_logical_file_group(tmp_path: Path):
-    from agent_py_agent.agent.artifacts.registry import (
-        ArtifactGroupRegistration,
-        latest_artifact_records,
-        register_artifact_group,
-    )
-
-    site = tmp_path / "outputs" / "site"
-    site.mkdir(parents=True)
-    html = site / "index.html"
-    css = site / "styles.css"
-    html.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
-    css.write_text("body { color: black; }", encoding="utf-8")
-    registered = register_artifact_group(
-        ArtifactGroupRegistration(
-            workspace_root=tmp_path,
-            paths=[html, css],
-            artifact_id="site_bundle",
-            run_id="run-1",
-            source="test",
-        )
-    )
-
-    record = latest_artifact_records(tmp_path)["site_bundle"]
-    assert registered.status == "ready"
-    assert record.path == str(site.resolve())
-    assert record.metadata["artifact_type"] == "file_group"
-    assert [row["relative_path"] for row in record.metadata["members"]] == [
-        "outputs/site/index.html",
-        "outputs/site/styles.css",
-    ]
-
-
 def test_subagent_file_path_field_is_not_recovered_as_artifact_item():
     from agent_py_agent.agent.subagents.parsing.artifacts import artifact_items_from_payload
 

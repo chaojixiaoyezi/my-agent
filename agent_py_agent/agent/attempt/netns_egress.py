@@ -651,11 +651,6 @@ class NetnsEgressPlan:
     policy_sha256: str = ""
     explicit_topology: bool = False
 
-    @property
-    def policy_text(self) -> str:
-        return self.netns_nftables_policy
-
-
 def _canonical_gateway_ports(gateway_ports: Iterable[int]) -> tuple[int, ...]:
     ports = {DEFAULT_PROTECTED_GATEWAY_PORT}
     for port in gateway_ports:
@@ -1609,10 +1604,6 @@ class NetnsEgressHandle:
         return {"emitted": report.audit_flushed, "dropped": report.audit_dropped,
                 "errors": report.audit_errors, "pending": report.audit_pending}
 
-    @property
-    def teardown_attempted(self) -> bool:
-        return self._teardown_attempted
-
     def request_cleanup(self) -> bool:
         if self._on_pending is None:
             return False
@@ -2241,25 +2232,6 @@ class NetnsEgressManager:
             self._require_veth_generation(links, generation)
         return (links is not None, plan.network_access and table_exists([], topo.host_table_name),
                 namespace_exists and table_exists([ready.ip_path, "netns", "exec", topo.netns_name], topo.table_name))
-
-    def teardown_all(self) -> tuple[NetnsTeardownReport, ...]:
-        with self._lock:
-            handles = list(self._handles)
-        return tuple(handle.teardown() for handle in handles)
-
-    def flush_pending_audit(self) -> dict[str, int]:
-        """重试所有待清理或运行中句柄的冻结审计批次，并在收口条件满足时完成注销。"""
-        with self._lock:
-            handles = list(self._handles)
-        totals = {"emitted": 0, "dropped": 0, "errors": 0, "pending": 0}
-        for handle in handles:
-            stats = handle.flush_netns_audit()
-            totals["emitted"] += int(stats.get("emitted", 0))
-            totals["dropped"] += int(stats.get("dropped", 0))
-            totals["errors"] += int(stats.get("errors", 0))
-            totals["pending"] += int(stats.get("pending", 0))
-        return totals
-
 
 _DEFAULT_NETNS_LOCK = threading.Lock()
 _DEFAULT_NETNS_MANAGER: NetnsEgressManager | None = None

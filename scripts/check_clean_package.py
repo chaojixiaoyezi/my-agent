@@ -226,12 +226,6 @@ def _git_worktree_findings(root: Path, tracked: Sequence[str]) -> list[PackageFi
     return findings
 
 
-# LLM: 保留旧 Python 调用接口，但语义升级为返回所有 error 路径；warning 不作为 offender。
-# 函数用途: 兼容原有调用方，返回使目录检查失败的路径列表。
-def check_directory(root: Path) -> list[str]:
-    return [item.path for item in check_directory_findings(root) if item.severity == "error"]
-
-
 # LLM: archive path 必须防绝对路径和 .. 穿越；它是制品可安全解包的客观硬门。
 # 函数用途: 判断归档成员名是否可能逃出解包目录。
 def _unsafe_archive_path(name: str) -> bool:
@@ -359,12 +353,6 @@ def check_zip_findings(
             max_member_bytes=max_member_bytes,
             wheel_release_stamp=_wheel_release_stamp(archive) if zip_path.suffix == ".whl" else None,
         )
-
-
-# LLM: 保留旧 tarball API，只返回错误路径；新调用方优先使用结构化 findings。
-# 函数用途: 兼容原有调用方，返回 tar 制品中的阻塞路径列表。
-def check_tarball(tar_path: Path) -> list[str]:
-    return [item.path for item in check_tarball_findings(tar_path) if item.severity == "error"]
 
 
 # LLM: CLI 输出必须限制明细数量，同时保留总数/总字节，避免海量 untracked 文件刷爆终端。

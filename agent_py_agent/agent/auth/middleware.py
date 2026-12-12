@@ -223,17 +223,6 @@ class AuthMiddleware:
         return self._peer_trusted(peer_ip, headers)
 
 
-# LLM: 真实header副本不得dict合并，身份只由原凭据/角色门裁决；无middleware保留显式单机合同。
-# 函数用途: 从原HTTP请求提取准确身份，不把冲突头当缺头管理员。
-def extract_user_from_request(handler) -> tuple[str, str]:
-    """从 HTTP handler 的 headers 提取 user_id 和 channel(按对端可信度)。"""
-    mw = getattr(handler, "_auth_middleware", None)
-    if mw is None:
-        return ("admin", "chat")
-    headers = handler.headers
-    return mw.extract_identity(headers, _handler_peer_ip(handler))
-
-
 # LLM: 保留原HTTPMessage的全部字段副本后查原Action/target，不改业务授权或角色规则。
 # 函数用途: 为原handler按真实宿主和用户身份执行权限检查，歧义不进入业务。
 def require_permission(handler, action: Action, target_user_id: str | None = None) -> bool:

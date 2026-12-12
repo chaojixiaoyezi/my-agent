@@ -1,7 +1,5 @@
 # LLM: 本文件钉住第三批宿主私有写（pw3）：改动过的写入点新文件必须 0600、新目录 0700、
 #   原子写不留半截、旧数据照常可读。任何一个写入点退回普通写时，这些用例必须变红。
-#   optimistic_lock 的版本锁记录在子代理工作区（用户可见产出区），按 ds10/ds1 裁定不收私、
-#   恢复原样，不在本批覆盖（17j sclk 段已登记"非私有状态目录，未改"）。
 # 模块用途: 验证 pw3 各写入点的权限与原子性契约，不测业务语义。
 
 from __future__ import annotations
@@ -234,43 +232,6 @@ class TestSessionManager:
         root.mkdir()
         os.chmod(root, 0o755)
         SessionManager(SimpleNamespace(session_workspace=str(root), user_id="u1"))
-        assert _mode(root) == 0o755, f"existing dir mode changed to {oct(_mode(root))}"
-
-
-# LLM: 跨通道会话回归只保存本地通道映射，不外发消息；新建私有、存量根不变两项合同必须同时保留。
-# 类用途: 核对 channels 文件往返和跨通道会话目录权限。
-class TestCrossChannel:
-    # LLM: 跨通道回归由真实保存口写 channels，核 0600/0700 和原映射往返，不以模拟 JSON 代产品写入。
-    # 函数用途: 验证通道状态映射以私有文件保存且内容不变。
-    def test_save_channels_private_and_readable(self, tmp_path: Path) -> None:
-        from agent_py_agent.agent.session.cross_channel import CrossChannelSession
-
-        store = CrossChannelSession(SimpleNamespace(session_workspace=str(tmp_path / "sessions")))
-        store._save_channels("sess1", {"telegram": {"active": True}})
-        path = tmp_path / "sessions" / "sess1" / "channels.json"
-        _assert_private_file(path)
-        _assert_private_dir(path.parent)
-        assert json.loads(path.read_text(encoding="utf-8")) == {"telegram": {"active": True}}
-
-    # LLM: 跨通道回归在 umask 022 下让产品自行建根，仍须 0700；退出测试恢复进程 umask。
-    # 函数用途: 验证跨通道会话的新根目录不依赖外部默认权限。
-    def test_channel_root_created_private_under_umask_022(self, tmp_path: Path) -> None:
-        from agent_py_agent.agent.session.cross_channel import CrossChannelSession
-
-        root = tmp_path / "sessions"
-        with _umask(0o022):
-            CrossChannelSession(SimpleNamespace(session_workspace=str(root)))
-        _assert_private_dir(root)
-
-    # LLM: 跨通道回归固定已有 0755 根，初始化不能 chmod；与新建根用例成对保护“不改存量目录”的边界。
-    # 函数用途: 验证跨通道初始化尊重现有目录权限。
-    def test_channel_root_existing_permissions_unchanged(self, tmp_path: Path) -> None:
-        from agent_py_agent.agent.session.cross_channel import CrossChannelSession
-
-        root = tmp_path / "sessions"
-        root.mkdir()
-        os.chmod(root, 0o755)
-        CrossChannelSession(SimpleNamespace(session_workspace=str(root)))
         assert _mode(root) == 0o755, f"existing dir mode changed to {oct(_mode(root))}"
 
 

@@ -1,4 +1,4 @@
-# LLM: S7-2 + S7-3 单元测试：覆盖出生身份交接（PID + birth_token + 可选 spawn_nonce）、单调状态机、
+# LLM: S7-2 + S7-3 单元测试：覆盖出生身份交接（PID + birth_token + 可选 spawn_nonce）、
 #   Linux pidfd 先开后验再发信号、无后台长期准入占槽、前台 shell -> sandbox 同线程重入只占 1 槽、
 #   准入上限/公平排队/超时形态转换/未确认退出保槽，以及 subagents/process_control 与 cli/dispatch_background 的 PID 复用防护。
 # 模块用途: 锁定 W4 全部监督与准入不变量；所有测试派生子进程与线程均在 finally 精确回收。
@@ -30,11 +30,8 @@ from agent_py_agent.agent.common.subprocess_admission import (
 )
 from agent_py_agent.agent.common.subprocess_supervision import (
     SubprocessBirthIdentity,
-    SubprocessExitReceipt,
-    can_transition_lifecycle,
     new_spawn_nonce,
     pidfd_signal_verified,
-    transition_subprocess_lifecycle,
     verify_birth_handshake,
 )
 from agent_py_agent.agent.subagents import process_control
@@ -85,36 +82,6 @@ def _clean_admission_and_hosted_state():
 # ============================================================================
 # 1. S7-2 Lifecycle State Machine & Birth Handshake
 # ============================================================================
-
-
-def test_subprocess_lifecycle_transitions_are_strictly_monotonic():
-    assert can_transition_lifecycle("spawn_intent", "birth_handshake")
-    assert can_transition_lifecycle("spawn_intent", "spawn_failed")
-    assert can_transition_lifecycle("birth_handshake", "running")
-    assert can_transition_lifecycle("running", "exit_receipt")
-    assert can_transition_lifecycle("running", "exit_unconfirmed")
-    assert can_transition_lifecycle("exit_unconfirmed", "exit_receipt")
-
-    assert transition_subprocess_lifecycle("spawn_intent", "birth_handshake") == "birth_handshake"
-    assert transition_subprocess_lifecycle("birth_handshake", "running") == "running"
-    assert transition_subprocess_lifecycle("running", "exit_unconfirmed") == "exit_unconfirmed"
-    assert transition_subprocess_lifecycle("exit_unconfirmed", "exit_receipt") == "exit_receipt"
-
-    for current, target in (
-        ("exit_receipt", "running"),
-        ("exit_receipt", "birth_handshake"),
-        ("spawn_failed", "running"),
-        ("running", "spawn_intent"),
-        ("running", "birth_handshake"),
-        ("spawn_intent", "running"),
-        ("unknown_state", "running"),
-    ):
-        assert not can_transition_lifecycle(current, target)
-        with pytest.raises(ValueError):
-            transition_subprocess_lifecycle(current, target)
-
-    receipt = SubprocessExitReceipt(confirmed=True, return_code=0, reason="exited", finished_at=1.0)
-    assert receipt.confirmed is True and receipt.return_code == 0
 
 
 def test_birth_handshake_verifies_pid_birth_token_and_spawn_nonce():

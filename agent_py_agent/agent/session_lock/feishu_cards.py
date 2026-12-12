@@ -189,21 +189,11 @@ def password_action_outcome(
     return PasswordActionOutcome(ok, msg, pending=not ok, resume_pending=ok)
 
 
-# LLM: 卡片渲染只消费原密码结果，不供运行时读取颜色判定认证；实际密码副作用归 password_action_outcome。
-# 函数用途: 为直接卡片调用方生成不含密码的已决展示，保持现有卡片响应格式。
-def handle_password_action(
-    service: UnlockService, value: dict[str, Any], form_value: dict[str, Any]
-) -> dict[str, Any]:
-    result = password_action_outcome(service, value, form_value)
-    return build_password_resolved_card(ok=result.ok, message=result.message)
-
-
 __all__ = [
     "PWD_ACTION_FIELD",
     "PasswordActionOutcome",
     "build_password_card",
     "build_password_resolved_card",
-    "handle_password_action",
     "is_password_action",
     "password_action_outcome",
 ]

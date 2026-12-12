@@ -1301,7 +1301,8 @@ def test_n1_shell_pty_and_plugin_sandbox_l2_netns_wiring(tmp_path, monkeypatch):
         bg_ok = tool._start_background_command("echo bg", tmp_path, (None, None, None), access_scope=access_scope)
         assert bg_ok.ok is True
         assert mgr.active_count() == 1
-        assert mgr.teardown_all()[0].ok and mgr.active_count() == 0
+        active, = mgr._handles
+        assert active.teardown().ok and mgr.active_count() == 0
     finally:
         bg_proc.terminate()
         bg_proc.wait(timeout=5)
@@ -1383,9 +1384,10 @@ def test_n2_partial_teardown_retains_handle_lease_and_retries_remaining_steps(tm
     # 第二次重试仅跑未完成的 host_veth_delete / netns_delete，不重复执行已清理的 host_nft_delete
     cmds.clear()
     fail_veth = False
-    reports = mgr.teardown_all()
-    assert len(reports) == 1 and reports[0].ok is True
-    assert reports[0].errors == ()
+    assert mgr._handles == {handle}
+    report = handle.teardown()
+    assert report.ok is True
+    assert report.errors == ()
     assert handle.torn_down
     assert mgr.active_count() == 0
     assert handle._subnet_lease.released
@@ -1746,9 +1748,10 @@ def test_p1_5_lease_release_oserror_retains_handle_and_retries_cleanly(tmp_path)
     assert len(json.loads(state_file.read_text(encoding="utf-8"))) == 1
 
     should_fail = False
-    reports = mgr.teardown_all()
-    assert len(reports) == 1 and reports[0].ok is True
-    assert reports[0].errors == ()
+    assert mgr._handles == {handle}
+    report = handle.teardown()
+    assert report.ok is True
+    assert report.errors == ()
     assert handle.torn_down
     assert mgr.active_count() == 0
     assert len(json.loads(state_file.read_text(encoding="utf-8"))) == 0
@@ -1830,14 +1833,15 @@ def test_p1_6_audit_sqlite_lock_contention_freezes_batch_and_recovers_idempotent
         assert handle._spool_path is not None and handle._spool_path.exists()
         return mgr, handle
 
-    # 1) 经 manager.teardown_all() 恢复冻结审计并幂等验证
+    # 1) 经 handle.teardown() 恢复冻结审计并幂等验证
     mgr1, h1 = _provision_locked_and_teardown("att-p16-teardown")
-    reports = mgr1.teardown_all()
-    assert len(reports) == 1 and reports[0].ok is True
-    assert reports[0].audit_flushed == 1
-    assert reports[0].audit_pending == 0
-    assert reports[0].audit_errors == 0
-    assert reports[0].errors == ()
+    assert mgr1._handles == {h1}
+    report = h1.teardown()
+    assert report.ok is True
+    assert report.audit_flushed == 1
+    assert report.audit_pending == 0
+    assert report.audit_errors == 0
+    assert report.errors == ()
     assert h1.torn_down
     assert mgr1.active_count() == 0
     assert json.loads((lease_dir / "leases.json").read_text(encoding="utf-8")) == {}
@@ -1849,9 +1853,9 @@ def test_p1_6_audit_sqlite_lock_contention_freezes_batch_and_recovers_idempotent
     entries = [e for e in store.page(owner_id=owner.owner_id)["entries"] if e.get("attempt_id") == "att-p16-teardown"]
     assert len(entries) == 1 and entries[0]["packets"] == 9 and entries[0]["protocol"] == "netns"
 
-    # 2) 经 manager.flush_pending_audit() 也可恢复冻结审计并完成注销
+    # 2) 经 handle.flush_netns_audit() 也可恢复冻结审计并完成注销
     mgr2, h2 = _provision_locked_and_teardown("att-p16-flush")
-    flush_stats = mgr2.flush_pending_audit()
+    flush_stats = h2.flush_netns_audit()
     assert flush_stats == {"emitted": 1, "dropped": 0, "errors": 0, "pending": 0}
     assert h2.torn_down
     assert mgr2.active_count() == 0

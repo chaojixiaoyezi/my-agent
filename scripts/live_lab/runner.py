@@ -230,24 +230,8 @@ class LabRunner:
         self._reporter.log(message)
 
 
-class LiveLab:
-    """coordinates isolated config, visible execution, transcript, and summaries.
-
-    你可以把它理解成一个测试主持人：先布置一个不会污染仓库的小房间，
-    然后按顺序把任务交给 my-agent，并把过程全部记下来。"""
-
-    def __init__(self, args: argparse.Namespace) -> None:
-        self.args = args
-        self._session = LabSessionManager(args)
-        self._reporter = LabReporter(self._session, args)
-        self._runner = LabRunner(self._session, self._reporter, args)
-        self.results: list[dict[str, object]] = []
-
-    def setup(self) -> None:
-        """creates the isolated live-lab workspace and config."""
-        self._session.setup()
-        self._reporter.log_header()
-        self._reporter.log_model_preflight()
+class _LabSessionProxyMixin:
+    """让套件和单个用例共用会话路径、报告与命令转发。"""
 
     @property
     def created(self) -> bool:
@@ -329,9 +313,6 @@ class LiveLab:
         """executes a subprocess, captures output, and enforces failures."""
         return self._runner.run_command(command, timeout=timeout, allow_fail=allow_fail, input_text=input_text)
 
-    def record_case_telemetry(self, case_name: str, telemetry: Mapping[str, Any]) -> None:
-        self._runner.record_case_telemetry(case_name, telemetry)
-
     def log_output(self, label: str, value: str) -> None:
         """prints a captured output block only when it is non-empty."""
         self._reporter.log_output(label, value)
@@ -343,6 +324,29 @@ class LiveLab:
     def should_stop(self) -> bool:
         """checks the cooperative stop file before starting each case."""
         return self._runner.should_stop()
+
+
+class LiveLab(_LabSessionProxyMixin):
+    """coordinates isolated config, visible execution, transcript, and summaries.
+
+    你可以把它理解成一个测试主持人：先布置一个不会污染仓库的小房间，
+    然后按顺序把任务交给 my-agent，并把过程全部记下来。"""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self._session = LabSessionManager(args)
+        self._reporter = LabReporter(self._session, args)
+        self._runner = LabRunner(self._session, self._reporter, args)
+        self.results: list[dict[str, object]] = []
+
+    def setup(self) -> None:
+        """creates the isolated live-lab workspace and config."""
+        self._session.setup()
+        self._reporter.log_header()
+        self._reporter.log_model_preflight()
+
+    def record_case_telemetry(self, case_name: str, telemetry: Mapping[str, Any]) -> None:
+        self._runner.record_case_telemetry(case_name, telemetry)
 
     def run_suite(self) -> int:
         """executes selected cases, records pass/fail/skip, and writes summary."""
@@ -376,11 +380,6 @@ def _isolated_subprocess_env(
     )
 
 
-def _utf8_env(session: Any = None, *, refuse_host_env: bool = False) -> dict[str, str]:
-    env, _prov = _isolated_subprocess_env(session, refuse_host_env=refuse_host_env)
-    return env
-
-
 def _run_case_wrapper(runner: LabRunner, case_name: str) -> None:
     """Bridge that exposes the old LiveLab surface to scripts.live_lab.cases."""
     from .cases import run_case as _orig_run_case
@@ -388,7 +387,7 @@ def _run_case_wrapper(runner: LabRunner, case_name: str) -> None:
     _orig_run_case(_LabInterface(runner), case_name)
 
 
-class _LabInterface:
+class _LabInterface(_LabSessionProxyMixin):
     """Thin adapter that exposes LabRunner as the older LiveLab case surface."""
 
     def __init__(self, runner: LabRunner) -> None:
@@ -397,91 +396,6 @@ class _LabInterface:
         self._session = runner._session
         self.args = runner.args
 
-    @property
-    def created(self) -> bool:
-        return bool(getattr(self._session, "created", False))
-
-    @property
-    def run_root(self) -> Path:
-        return self._session.run_root
-
-    @property
-    def prompts_dir(self) -> Path:
-        return self._session.prompts_dir
-
-    @property
-    def responses_dir(self) -> Path:
-        return self._session.responses_dir
-
-    @property
-    def summary_path(self) -> Path:
-        return self._session.summary_path
-
-    @property
-    def transcript_path(self) -> Path:
-        return self._session.transcript_path
-
-    @property
-    def fixture_root(self) -> Path:
-        return self._session.fixture_root
-
-    @property
-    def config_path(self) -> Path:
-        return self._session.config_path
-
-    @property
-    def gateway_wait_timeout(self) -> int:
-        return self._session.gateway_wait_timeout
-
-    @property
-    def stop_file(self) -> Path:
-        return self._session.stop_file
-
-    @property
-    def isolated_home(self) -> Path:
-        return getattr(self._session, "isolated_home", self._session.run_root / "home")
-
-    @property
-    def owner_home_dir(self) -> Path | None:
-        return getattr(self._session, "owner_home_dir", None)
-
-    @property
-    def owner_compact_dir(self) -> Path | None:
-        return getattr(self._session, "owner_compact_dir", None)
-
-    @property
-    def owner_tool_policy_json(self) -> Path | None:
-        return getattr(self._session, "owner_tool_policy_json", None)
-
-    @property
-    def process_store_root(self) -> Path | None:
-        return getattr(self._session, "process_store_root", None)
-
-    @property
-    def turn_usage_records(self) -> list[dict[str, Any]]:
-        return list(getattr(self._session, "turn_usage_records", ()))
-
-    def log(self, message: str = "") -> None:
-        self._reporter.log(message)
-
-    def section(self, title: str) -> None:
-        self._reporter.section(title)
-
-    def agent_command(self, *parts: str) -> list[str]:
-        return self._runner.agent_command(*parts)
-
-    def run_command(self, command: list[str], *, timeout=None, allow_fail=False, input_text=None) -> CommandResult:
-        return self._runner.run_command(command, timeout=timeout, allow_fail=allow_fail, input_text=input_text)
-
     def record_case_telemetry(self, case_name: str, telemetry: Mapping[str, Any]) -> None:
         if hasattr(self._runner, "record_case_telemetry"):
             self._runner.record_case_telemetry(case_name, telemetry)
-
-    def log_output(self, label: str, value: str) -> None:
-        self._reporter.log_output(label, value)
-
-    def record_prompt(self, case_name: str, prompt: str, *, label: str = "PROMPT SENT TO MY-AGENT") -> Path:
-        return self._runner.record_prompt(case_name, prompt, label=label)
-
-    def should_stop(self) -> bool:
-        return self._runner.should_stop()

@@ -17,7 +17,7 @@ import time
 from contextlib import closing
 from hashlib import file_digest, sha256
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 REPO = Path(__file__).resolve().parents[1]
@@ -630,19 +630,6 @@ def event(key: str, token: str, conversation_id: str, actor: str = CALLBACK_USER
                         'content': json.dumps({'text': '/status'})},
         },
     }
-
-
-def wait_gateway(port: int, headers: dict, proc: subprocess.Popen) -> int:
-    stop = time.monotonic() + 120
-    while time.monotonic() < stop and proc.poll() is None:
-        try:
-            status, _ = request(port, '/status', headers=headers)
-            if status == 200:
-                return status
-        except (URLError, OSError):
-            pass
-        time.sleep(0.25)
-    raise RuntimeError(f'隔离 Gateway 未就绪，子进程状态={proc.poll()}，见 gateway.log')
 
 
 def main() -> None:

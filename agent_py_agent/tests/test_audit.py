@@ -255,21 +255,6 @@ class TestAuditLogger(unittest.TestCase):
 
         self.assertEqual(entry.status, "error")
 
-    def test_log_create_task(self):
-        """测试便捷方法创建任务。"""
-        logger = AuditLogger(self.config)
-
-        entry = logger.log_create_task(
-            task_id="new-task",
-            user_id="creator",
-            channel="chat",
-            details={"title": "Test Task"},
-        )
-
-        self.assertEqual(entry.action, "CREATE_TASK")
-        self.assertEqual(entry.target_id, "new-task")
-
-
 # LLM: 显式绑定测试owner根，索引不通过审计文件父目录猜测身份。
 # 类用途: 验证原审计查询、分页、聚合和清理合同。
 class TestAuditQuery(unittest.TestCase):

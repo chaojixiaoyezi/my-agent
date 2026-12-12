@@ -12,8 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.auth.manager import AuthManager
-from agent_py_agent.agent.auth.middleware import AuthMiddleware, extract_user_from_request
+from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.gateway_parts import http_service
+from agent_py_agent.agent.gateway_parts.http_handlers import _request_channel
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -46,10 +47,10 @@ def listener(tmp_path, monkeypatch):
     reached = []
     def echo(handler):
         reached.append(handler.path)
-        handler._send_json(200, {"identity": list(extract_user_from_request(handler))})
+        handler._send_json(200, {"identity": list(_request_channel(handler))})
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_ask", echo)
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_result", echo)
-    monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_session_bind", echo)
+    monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_stop", echo)
     middleware = AuthMiddleware(AuthManager(admin_user_id="admin", auth_enabled=True),
                                 auth_token=ensure_local_client_credential(tmp_path / "configured-token-fixture"))
     server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"),
@@ -87,14 +88,14 @@ def test_uncredentialed_loopback_is_rejected_and_counts_only_template(listener):
     headers = {"X-User-Id": "fixture-user", "X-Channel": "feishu"}
     for method, path, request_headers in [("POST", "/ask", headers),
           ("GET", "/result/fixture-request-A", {}), ("GET", "/result/fixture-request-B?since=2", {}),
-          ("POST", "/sessions/fixture-session/bind", {})]:
+          ("POST", "/stop", {})]:
         status, body = _request(port, method, path, request_headers)
         assert status == 403 and body["error_code"] == "LOCAL_CREDENTIAL_REQUIRED"
         assert "identity" not in body
     assert server.fixture_reached_handlers == []
 
     facts = _observations(server, port)
-    assert set(facts) == {"/ask", "/result/*", "/sessions/*/bind"}
+    assert set(facts) == {"/ask", "/result/*", "/stop"}
     assert facts["/result/*"]["count"] == 2 and facts["/ask"]["count"] == 1
     for row in facts.values():
         assert set(row) == {"count", "last_at"}
@@ -164,7 +165,7 @@ def test_uncredentialed_remote_and_unknown_peer_are_never_trusted(listener):
 
 def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypatch):
     monkeypatch.setattr(http_service.GatewayHTTPHandler, "_handle_ask",
-                        lambda h: h._send_json(200, {"identity": list(extract_user_from_request(h))}))
+                        lambda h: h._send_json(200, {"identity": list(_request_channel(h))}))
     server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"))
     server.start()
     try:
@@ -176,12 +177,12 @@ def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypa
 
 
 # LLM: 直接遍历规范路由表并经真实HTTP分发逐条验证；固定数量、唯一性与安全档位，不运行真实业务处理器。
-# 函数用途: 确认60条已审路由共用唯一注册表，新增HEAD仅限两个业务UI入口，安全档位不变。
+# 函数用途: 确认57条已审路由共用唯一注册表，新增HEAD仅限两个业务UI入口，安全档位不变。
 def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, monkeypatch):
     routes = getattr(http_service, "GATEWAY_HTTP_ROUTES", None)
     assert routes is not None, "分发和观察须复用同一张结构化路由表"
     pairs = [(method, route.template, route.access_tier) for method, group in routes.items() for route in group]
-    assert len(pairs) == 60 and len({(method, template) for method, template, _ in pairs}) == 60
+    assert len(pairs) == 57 and len({(method, template) for method, template, _ in pairs}) == 57
     # #201 本人只读权限视图：GET 读本人快照，POST 只给结构化只读拒绝；均需宿主凭据。
     assert {(method, path, tier) for method, path, tier in pairs if path == "/client/my-permissions"} == {
         ("GET", "/client/my-permissions", "credential"), ("POST", "/client/my-permissions", "credential"),
@@ -228,8 +229,6 @@ def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, mon
         ("GET", "/portal-auth/status"), ("POST", "/portal-auth/verify-password"), ("POST", "/portal-auth/introspect"),
     }
     assert {path for _, path, tier in pairs if tier == "admin"} == {
-        "/sessions/*/channels",
-        "/admin/summary",
         "/admin/network-policies",
         "/admin/network-policies/get",
         "/admin/network-policies/audit",
@@ -238,7 +237,6 @@ def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, mon
         "/admin/network-policies/defaults/update",
         "/admin/skills/shared/refresh",
         "/stop",
-        "/sessions/*/bind",
     }
     # 所有路由真正经过 do_GET/do_POST/do_HEAD，未知路径404；只替换业务处理，不并排造观察路由表。
     called = []
@@ -274,8 +272,11 @@ def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, mon
             else:
                 assert _request(port, method, template.replace("*", "fixture-id")) == (200, {"route": template})
             assert called[-1] == template
-        assert len(called) == len(pairs) == 60
+        assert len(called) == len(pairs) == 57
         assert _request(port, "GET", "/no-route")[0] == 404
+        for method, path in (("GET", "/sessions/fixture-session/channels"), ("POST", "/sessions/fixture-session/bind"),
+                             ("GET", "/admin/summary")):
+            assert _request(port, method, path)[0] == 404
     finally:
         server.stop()
 

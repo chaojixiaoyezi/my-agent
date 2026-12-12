@@ -253,13 +253,6 @@ def project_request_state(*, receipt_state: str, claim_state: str, cancellation_
     return receipt_state if receipt_state in {"queued", "admission_wait"} else "unknown"
 
 
-# LLM: 路径、哈希与owner的真实复验仍由制品领域完成。
-# 函数用途: 提供稳定的制品参数校验入口。
-def validate_artifact_read(payload: dict) -> dict:
-    reject_identity_injection(payload)
-    return action_spec("workspace.artifacts.read").validate_payload(payload)
-
-
 # LLM: 单一授权实现惰性导入以免与DTO循环依赖。
 # 函数用途: 经真实来源核验调用。
 def authorize_call(ingress: PluginIngressSource, call: Call) -> AuthorizedCall:

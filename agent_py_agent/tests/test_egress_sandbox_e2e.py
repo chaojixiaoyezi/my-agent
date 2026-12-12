@@ -306,7 +306,7 @@ def test_live_broker_down_fails_closed(root):
     try:
         plan = plan_sandbox_egress({"mode": "allowlist", "allow": [f"127.0.0.1:{allowed.server_address[1]}"]},
                                    network_access=True, platform_name="Darwin", broker=broker)
-        assert (plan.network_access, plan.route, plan.fact_text) == (False, None, "egress=unavailable:EGRESS_BROKER_CLOSED")
+        assert (plan.network_access, plan.route, plan.fact) == (False, None, "unavailable:EGRESS_BROKER_CLOSED")
         sandbox = AttemptExecutionSandbox(_spec(root, network_access=plan.network_access, egress_route=plan.route))
         if not sandbox.probe().ready:
             pytest.skip("sandbox-exec 不可用")

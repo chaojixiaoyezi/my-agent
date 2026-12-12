@@ -165,24 +165,6 @@ class TestAuditLogger:
         data = json.loads(lines[0])
         assert data["action"] == "CREATE_TASK"
 
-    def test_log_create_task_helper(self, tmp_path: Path):
-        """log_create_task 便捷方法。"""
-        from agent_py_agent.agent.audit.logger import AuditLogger
-
-        class MockConfig:
-            audit_log_path = str(tmp_path / "audit")
-
-        logger = AuditLogger(MockConfig())
-
-        entry = logger.log_create_task(
-            task_id="task_001",
-            user_id="user1",
-            channel="chat",
-            details={"goal": "测试任务"},
-        )
-
-        assert entry is not None
-
     def test_log_update_task_helper(self, tmp_path: Path):
         """log_update_task 便捷方法。"""
         from agent_py_agent.agent.audit.logger import AuditLogger

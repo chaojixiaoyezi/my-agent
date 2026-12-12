@@ -260,35 +260,6 @@ class TestTaskQuery:
         assert results[1]["task_id"] == "task-old"
 
 
-class TestTaskRemoval:
-    """测试任务删除功能。"""
-
-    def test_remove_existing_task(self, registry):
-        """测试删除存在的任务。
-
-        验证任务可以被正确删除。
-        """
-        task_id = "task-to-delete"
-        registry.register_task(
-            task_id=task_id,
-            status=TaskStatus.RUNNING.value,
-            goal="要删除的任务",
-        )
-
-        registry.remove_task(task_id)
-        result = registry.lookup_task(task_id)
-        assert result is None
-
-    def test_remove_nonexistent_task_no_error(self, registry):
-        """测试删除不存在的任务不报错。
-
-        验证删除不存在的任务不会抛出异常。
-        """
-        # 不应该抛出异常
-        registry.remove_task("nonexistent-task")
-        assert True
-
-
 class TestConcurrentTaskOperations:
     """测试并发任务操作。"""
 

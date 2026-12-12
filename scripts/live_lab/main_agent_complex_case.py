@@ -13,7 +13,6 @@ from .main_agent_complex_large_log import (
 )
 
 _main_large_log_prompt = main_large_log_prompt
-_seed_large_log = seed_large_log
 _assert_large_log_report = assert_large_log_report
 
 def case_main_tool_failure_recovery(lab) -> None:

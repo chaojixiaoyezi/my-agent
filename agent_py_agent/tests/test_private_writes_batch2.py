@@ -15,7 +15,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from agent_py_agent.agent.common.json_io import (
-    append_jsonl_capped,
     append_private_jsonl_capped,
     append_private_jsonl_records,
     read_jsonl_objects,
@@ -74,16 +73,16 @@ def test_private_capped_append_keeps_last_n(tmp_path: Path) -> None:
     assert [row["n"] for row in read_jsonl_objects(path)] == [2, 3, 4]
 
 
-def test_private_capped_content_matches_public_capped(tmp_path: Path) -> None:
-    public = tmp_path / "public.jsonl"
+def test_private_capped_content_matches_original_format(tmp_path: Path) -> None:
+    expected = []
     private = tmp_path / "private.jsonl"
 
     for index in range(5):
         record = {"index": index, "note": "中文", "nested": {"b": [1, 2], "a": None}}
-        append_jsonl_capped(public, record, max_records=3)
+        expected.append(json.dumps(record, ensure_ascii=False) + "\n")
         append_private_jsonl_capped(private, record, max_records=3)
 
-    assert private.read_bytes() == public.read_bytes()
+    assert private.read_bytes() == "".join(expected[-3:]).encode("utf-8")
 
 
 def test_private_batch_append_creates_private_file(tmp_path: Path) -> None:

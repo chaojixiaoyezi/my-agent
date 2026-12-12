@@ -43,7 +43,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from ..user_space.task_credential_material import ChildCredentialFile
@@ -654,12 +654,6 @@ class AttemptExecutionSandbox:
             # persona 文件在可写区内也保持只读。顺序不能调换。
             lines.extend(persona_denies)
         return "\n".join(lines)
-
-    @staticmethod
-    def sandbox_readiness_dict() -> dict[str, Any]:
-        """跨平台 readiness 汇总（诊断/CLI 用）。"""
-        return {"platform": platform.system()}
-
 
 # LLM: 只缓存已格式化的不可变规则，键含规范cwd/owner/写根/网络以及全部额外边界；不缓存来源、目录或就绪裁决。
 # 函数用途: 有界复用完整profile字符串，最多保留128个不同边界。

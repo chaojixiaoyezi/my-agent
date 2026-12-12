@@ -488,7 +488,7 @@ def test_all_102_native_plugin_bijections_modes_and_schema_closures():
     for row in rows:
         spec = native[row["action"]]
         assert module.business_action_spec(row["action"]) is spec
-        assert module.business_plugin_action(row["action"]) == row["plugin_action"]
+        assert module.business_action_spec(row["action"]).plugin_action == row["plugin_action"]
         assert module.business_native_action(row["plugin_action"]) == row["action"]
         assert spec.metadata == row
         host = action_spec(row["plugin_action"])
