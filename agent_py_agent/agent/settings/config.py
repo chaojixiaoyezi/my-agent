@@ -2730,16 +2730,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "deployment": True,
         },
     )
-    # 旁问会增加模型调用；默认关闭，不创建额外任务或后台执行器。
-    side_questions_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
     # 默认退避与现有模型 HTTP 重试常量一致；各实例独立持有列表。
     model_retry_backoff_seconds: list[float] = field(
         default_factory=lambda: [2.0, 5.0, 15.0],
@@ -2853,58 +2843,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "tunable_validate": _non_negative_int,
         },
     )
-    # 自定义工具沿本人插件权限；默认关闭，不加载或执行任何新工具。
-    custom_tools_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # 通知出站投递默认关闭；不改变原有通知路径或网络授权。
-    notify_delivery_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # 远程运维更新只预留部署开关；默认关闭且不能由模型自助开启。
-    ops_remote_update_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # ACP 桥接会启动外部进程；默认关闭，配置构造本身不启动进程。
-    acp_bridge_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # ACP 命令与允许环境变量仅由部署 YAML 定义，参数中心不提供写入口。
-    acp_bridge_agents: dict[str, Any] = field(default_factory=dict, kw_only=True, metadata={"deployment": True})
-    # 浏览器终端默认关闭，仍沿原 PTY 生命周期及本人权限边界。
-    web_terminal_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
     # 新外部来源 owner（providers/<p>/users|groups/<id>）首次 permissions.json 的 network 随包默认，逐字节等于改动前种子；
     #   生效值以管理员文档 <my_agent_home>/config/new_owner_network_defaults.json 为准，用到时现读。
     new_owner_network_template_external: dict[str, Any] = field(
@@ -3002,7 +2940,9 @@ def load_config(config_path: str | Path) -> AgentConfig:
 
         raw["force_compact_trigger_percent"] = normalize_memory_settings(raw)[0].force_compact_trigger_percent
     # 切代只忽略旧文件中的字段，保留原配置字节供回滚。
-    for key in ("business_spaces_enabled", "max_background_agents",
+    for key in ("side_questions_enabled", "custom_tools_enabled", "ops_remote_update_enabled",
+                "acp_bridge_enabled", "acp_bridge_agents", "web_terminal_enabled", "notify_delivery_enabled",
+                "business_spaces_enabled", "max_background_agents",
                 "max_background_agents_per_user", "background_agent_idle_retire_hours"):
         raw.pop(key, None)
     # 先做类型验证和默认值归一（在过滤未知 key 之前）

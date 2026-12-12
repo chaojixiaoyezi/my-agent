@@ -9,7 +9,7 @@ from agent_py_agent.agent.command_catalog import COMMAND_INDEX
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.plugin_host.action_specs import action_spec
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
-from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.tooling.action_policy import get_snapshot
 from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
 from agent_py_agent.agent.tooling.registry_auth import normalize_tool_grants
@@ -109,6 +109,17 @@ def test_request_with_retired_space_reports_not_started_unless_it_had_started(ow
     else:
         assert response["effect_outcome"] == "not_started"
         assert "没有执行" in response["user_error"] and "重新发送" in response["user_error"]
+
+
+def test_orphan_switches_are_not_advertised(tmp_path):
+    retired = {"side_questions_enabled", "custom_tools_enabled", "ops_remote_update_enabled",
+               "acp_bridge_enabled", "acp_bridge_agents", "web_terminal_enabled", "notify_delivery_enabled"}
+    assert not retired.intersection(f.name for f in fields(AgentConfig))
+    path = tmp_path / "legacy.yaml"
+    original = "".join(key + ": true\n" for key in sorted(retired))
+    path.write_text(original)
+    config = load_config(path)
+    assert not any(hasattr(config, key) for key in retired) and path.read_text() == original
 
 
 @pytest.mark.parametrize("group,collection,row,key", [
