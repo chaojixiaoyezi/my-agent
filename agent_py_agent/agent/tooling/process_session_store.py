@@ -193,6 +193,7 @@ class _ProcessRecordsProjection:
     errors: tuple[dict[str, object], ...]
     verified_at: float
     active_records: tuple[dict[str, object], ...]
+    pending_records: tuple[dict[str, object], ...]
 
 
 # 便宜检查下,距最近一次全量读取(事务 + glob + 逐文件读)超过这个秒数就无条件重读一次:
@@ -318,6 +319,7 @@ def _store_process_records_projection(
     entry = _ProcessRecordsProjection(
         stat_key=after, records=stored,
         active_records=tuple(r for r in stored if r["status"] not in PROCESS_TERMINAL_STATUSES),
+        pending_records=tuple(r for r in stored if _completion_pending(r)),
         errors=tuple(errors) if take_ownership else tuple(deepcopy(error) for error in errors),
         verified_at=time.time() if verified_at is None else verified_at,
     )
@@ -1578,7 +1580,7 @@ class ProcessSessionStore:
                                         pending_only: bool = False, task_id: str = "", active_only: bool = False):
         started = time.monotonic()
         timeout = (scan_budget or {}).get("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
-        hit = None if pending_only else _lookup_process_records_projection(self.root)
+        hit = _lookup_process_records_projection(self.root)
         if hit is not None:
             try:
                 _raise_if_process_redo_pending(self.root)
@@ -1586,6 +1588,8 @@ class ProcessSessionStore:
                 return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
             if (time.monotonic() - started) * 1000 >= timeout:
                 return self._incomplete_list("deadline")
+            if pending_only:
+                return hit.pending_records, hit.errors
             return (hit.active_records if active_only else hit.records), hit.errors
         if not math.isfinite(timeout) or timeout <= 0:
             exc = ValueError("invalid process record scan budget")

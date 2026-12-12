@@ -268,3 +268,26 @@ def test_deadline_carries_only_unvisited_tail(listing, monkeypatch, changed):
     saved = storage._process_record_files(store.root)
     assert saved.validated_at == previous.validated_at
     assert saved.entries == {k: v for k, v in previous.entries.items() if k != path.name}
+
+
+def test_pending_warm_projection_without_current_index(listing, monkeypatch):
+    store, _, _ = listing
+    old = time.time() - 10
+    os.utime(store.root, (old, old))
+    assert not store.list_projection_current()
+    rows, errors = store.list_records()
+    assert not errors
+    expected = [r for r in rows if storage._completion_pending(r)]
+    scans = []
+
+    def counted(root):
+        scans.append(root)
+        return os.scandir(root)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "scandir": counted}))
+    for _ in range(2):
+        report = store.list_pending_completion_records_report()
+        assert not report.load_errors and report.records == expected
+        report.records[0]["completion_target"].clear()
+    assert not scans
+    assert store._load_records_projection_cached(pending_only=True)[0] == tuple(expected)
