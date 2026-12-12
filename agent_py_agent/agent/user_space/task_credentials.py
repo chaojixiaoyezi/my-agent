@@ -33,6 +33,7 @@ from .task_credential_groups import (
     new_credential_access_scope,
 )
 from .task_credential_schema import (
+    EXPIRY_WARNING_HINT,
     CredentialValidationError,
     collection_fields,
     credential_auth_config,
@@ -229,11 +230,33 @@ class CredentialCardOptions:
     expiry_warning_seconds: int | None = None
 
 
+def _credential_update_binding(agent, scope, reference, url, access_scope):
+    from .task_credential_forms import assert_credential_reissue_scope
+
+    path = credential_path(agent.home_paths.owner_home_dir, reference)
+    previous = read_credential_row(path, stage='reissue_preflight')
+    assert_credential_reissue_scope(agent, previous, scope)
+    target = previous.get('target_url') or previous.get('origin') or ''
+    original_scope = previous.get('access_scope', 'task')
+    if (previous.get('credential_ref') != reference or original_scope not in ('task', 'owner', 'group')
+            or (target and credential_origin(target) != previous.get('origin'))):
+        raise CredentialValidationError('原卡目标或范围与记录不符，请核对 credential_ref，另用 request 申请新卡。')
+    conflict = []
+    if url is not None and url != target:
+        conflict.append('url')
+    if access_scope and access_scope != original_scope:
+        conflict.append('access_scope')
+    if conflict:
+        raise CredentialValidationError(
+            f"update 的 {'、'.join(conflict)} 与原卡不一致。请保留原 url 和 access_scope（可省略），要改请用 request 申请新卡。")
+    return previous, target, original_scope
+
+
 # LLM: 新群授权显式落原row并签名；原actor/输入/监控仍为出处，group只改变使用范围，个人与旧task不推断升级。
 # 函数用途: 为活动任务发布有界卡片，群默认共享、个人限定任务；发送意图仍先落原记录。
-def request_credential_card(agent, *, url='', authentication='collected', header_name='Authorization', job_id='', call_id='', options=None):
+def request_credential_card(agent, *, url=None, authentication='collected', header_name='Authorization', job_id='', call_id='', options=None):
     options = options or CredentialCardOptions()
-    fields, auth_config, ttl_seconds, refresh_ref = options.fields, options.auth_config, options.ttl_seconds, options.refresh_ref
+    fields, auth_config, refresh_ref = options.fields, options.auth_config, options.refresh_ref
     current = getattr(agent, '_current_run_params', None)
     if current is None:
         raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '当前没有可绑定的活动任务，未发送凭据卡。')
@@ -249,8 +272,14 @@ def request_credential_card(agent, *, url='', authentication='collected', header
     capability = capability_config_for_agent(agent)
     if capability is None:
         raise CredentialInputError('TOOL_UNAVAILABLE', '凭据有效期配置不可用，未发送卡片。', stage='configuration', effect_outcome='not_started')
-    if options.access_scope not in ('', 'owner', 'task', 'group'):
+    requested_scope = options.access_scope
+    if requested_scope not in ('', 'owner', 'task', 'group'):
         raise CredentialValidationError('access_scope 须选 owner、group 或 task。')
+    observed = None
+    if refresh_ref:
+        observed, url, requested_scope = _credential_update_binding(agent, scope, refresh_ref, url, requested_scope)
+    elif url is None:
+        url = ''
     origin = credential_origin(url) if url else ''
     from .task_credential_groups import normalize_credential_alias
 
@@ -258,18 +287,18 @@ def request_credential_card(agent, *, url='', authentication='collected', header
     warning_seconds = options.expiry_warning_seconds
     if warning_seconds is not None and (isinstance(warning_seconds, bool) or not isinstance(warning_seconds, int)
                                         or not 0 <= warning_seconds <= 31536000):
-        raise CredentialValidationError('expiry_warning_seconds 须为 0 到 31536000 的整数秒，或省略使用默认值。')
-    if options.access_scope == 'owner':
+        raise CredentialValidationError(EXPIRY_WARNING_HINT)
+    if requested_scope == 'owner':
         if owner_identity_from_config(agent.config).owner_kind == 'group':
             raise CredentialValidationError('群来源不能登记个人站点凭据。access_scope=owner 请在个人会话申请，本群共享用 group。')
         if not origin:
             raise CredentialInputError('CREDENTIAL_BINDING_INVALID', 'access_scope=owner 必须绑定系统地址，请补充完整的 http 或 https url。')
         access_scope = 'owner'
-    elif options.access_scope == 'task':
+    elif requested_scope == 'task':
         access_scope = 'task'
     else:
         access_scope = new_credential_access_scope(agent, scope, url=url)
-        if options.access_scope == 'group' and access_scope != 'group':
+        if requested_scope == 'group' and access_scope != 'group':
             if owner_identity_from_config(agent.config).owner_kind == 'group':
                 raise CredentialValidationError('本群未启用共享凭据，不能申请 access_scope=group。请先确认是否启用群共享。')
             raise CredentialValidationError('个人会话不能申请 access_scope=group。长期使用请设为 owner 并保留系统 url。')
@@ -296,7 +325,9 @@ def request_credential_card(agent, *, url='', authentication='collected', header
     if authentication == 'login' and origin and credential_origin(auth_config['url'], parameter='auth_config.url') != origin:
         raise CredentialValidationError('auth_config.url 必须与系统 url 同源，请核对协议、主机和端口。')
     browser_consumer = _approved_browser_consumer(agent)
-    public_target_url = _public_credential_target_url(url, origin) if origin else ''
+    # 卡内私填的路径不能在更新时变成模型可见的唤醒元数据。
+    public_target_url = _public_credential_target_url(url, origin) if origin and (
+        observed is None or observed.get('public_target_url')) else ''
     with credential_stage("key_reference", key_validation=True):
         identity = json.dumps({'scope':_scope_identity(scope),'call_id':call_id},sort_keys=True).encode()
         reference = refresh_ref or 'cred_'+(hmac.digest(interaction_key(home,create=True),identity,'sha256').hex()[:32] if call_id else uuid.uuid4().hex)
@@ -322,7 +353,7 @@ def request_credential_card(agent, *, url='', authentication='collected', header
         row['public_target_url'] = public_target_url
     if warning_seconds is not None:
         row['expiry_warning_seconds'] = warning_seconds
-    path, previous, reused = _persist_credential_request(agent, row, scope, refresh_ref)
+    path, previous, reused = _persist_credential_request(agent, row, scope, observed)
     if reused:
         return row['credential_ref'], scope
     _register_credential_input(agent, scope, row, path, None if row.get('replaces_ref') else previous)
@@ -340,21 +371,15 @@ def request_credential_card(agent, *, url='', authentication='collected', header
 
 # LLM: 重发身份/实时成员在原锁外核验，锁内CAS同次观察；成功替换沿原replaces_ref/generation留出处，不另建目录或alias。
 # 函数用途: 保存或复用卡片请求，旧ready保留到新输入完成，待填取消不会使旧授权退休。
-def _persist_credential_request(agent, row, scope, refresh_ref):
+def _persist_credential_request(agent, row, scope, observed):
     home = agent.home_paths.owner_home_dir
     path = credential_path(home, row['credential_ref'])
-    observed = None
-    if refresh_ref:
-        from .task_credential_forms import assert_credential_reissue_scope
-        observed = read_credential_row(path, stage='reissue_preflight')
-        assert_credential_reissue_scope(agent, observed, scope)
+    refresh_ref = row['credential_ref'] if observed is not None else ''
     with credential_stage('record_prepare'):
         with _credential_mutation(agent,path) as admission:
             previous = read_credential_row(path, stage='record_read')
             if observed is not None:
                 _assert_credential_unchanged(agent, observed, previous, scope)
-            if refresh_ref and not previous:
-                raise CredentialValidationError('待更新的凭据不存在，请用 operation=list 核对 credential_ref。')
             if _reuse_credential_request(agent, previous, row, scope, row['origin'], refresh_ref):
                 row.update(previous)
                 return path, previous, True
@@ -604,10 +629,13 @@ def credential_card(row):
     target = '监控 ' + row['job_id'] if row['job_id'] else '当前任务'
     usage = ('本群成员可让助手复用；优先使用自己填写的账号，主动取消后可使用本群其它账号。'
              if row.get('access_scope') == 'group' else '仅限原发起人的当前任务或已绑定监控。')
+    display_url = row.get('target_url') or row.get('origin')
+    if row.get('replaces_ref') and not row.get('public_target_url'):
+        display_url = row.get('origin')
     return {
         'config': {'wide_screen_mode': True, 'update_multi': True},
         'elements': [
-            {'tag': 'div', 'text': {'tag': 'plain_text', 'content': f"{target}需要接口凭据：{row.get('target_url') or row['origin'] or '请填写目标链接'}\n{usage}\n输入不进入聊天、模型或记忆。{browser_hint}"}},
+            {'tag': 'div', 'text': {'tag': 'plain_text', 'content': f"{target}需要接口凭据：{display_url or '请填写目标链接'}\n{usage}\n输入不进入聊天、模型或记忆。{browser_hint}"}},
             {'tag': 'form', 'name': '_credential_form', 'elements': [*inputs, submit]},
             {'tag': 'action', 'actions': [cancel]},
         ],
@@ -1390,7 +1418,8 @@ def list_credentials_for_owner(home_paths):
 # 函数用途: 在凭据管理锁内防止检查后被换代、撤销或换提供者，避免持文件锁访问飞书。
 def _assert_credential_unchanged(agent, observed, current, scope):
     keys = ('schema_version', 'owner', 'channel', 'actor_id', 'submitter_actor_id', 'scope', 'job_id',
-            'origin', 'access_scope', 'generation', 'status', 'verification_status', 'ready_expires_at',
+            'origin', 'target_url', 'public_target_url', 'access_scope', 'generation', 'status',
+            'verification_status', 'ready_expires_at',
             'expires_at', 'reference', 'ciphertext', 'authentication', 'auth_config', 'header_name',
             'browser_consumer')
     if (not tool_approval_scope_is_current(agent, scope)

@@ -48,7 +48,7 @@ def validation_case(tmp_path, monkeypatch, kind='user'):
     # LLM: 只在原卡request入口重发无目标版本，原签名、代次和输入退休继续由产品完成。
     # 函数用途: 给临时HTTP执行链生成同一可改正表单。
     def missing_target_card(root, owner_kind):
-        agent, _path, old, _body = _card(root, owner_kind)
+        agent, _path, old, _body = _card(root, owner_kind, url='')
         ref, _ = tc.request_credential_card(agent, options=tc.CredentialCardOptions(
             refresh_ref=old['credential_ref'], access_scope='task'), call_id='validation')
         path = tc.credential_path(agent.home_paths.owner_home_dir, ref)

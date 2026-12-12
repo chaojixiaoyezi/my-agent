@@ -146,10 +146,11 @@ def test_next_request_same_thread_can_reissue_without_reading_old_credentials(ba
     task_id = _next_request(background)
     with pytest.raises(ValueError):
         credential_headers(background.agent, ref, 'https://example.com/api')
-    updated, _ = request_credential_card(background.agent, url='', options=CredentialCardOptions(refresh_ref=ref, collection_mode='password'))
+    updated, _ = request_credential_card(background.agent, options=CredentialCardOptions(refresh_ref=ref, collection_mode='password'))
     new = read_json_object_report(credential_path(background.agent.home_paths.owner_home_dir, updated), context='test').payload
     assert new['scope']['root_task_id'] == task_id
-    assert new['authentication'] == 'collected' and new['origin'] == ''
+    assert new['authentication'] == 'collected' and new['origin'] == old['origin']
+    assert new['access_scope'] == 'task' and new['target_url'] == old['target_url']
     assert {field['name'] for field in new['fields']} == {'secret'}
     if ready:
         assert submit_credential_card(background.agent, old, body)['decision'] == 'ready'

@@ -21,7 +21,7 @@ from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from .group_authorization import group_chat_id
 from .group_authorization_context import current_group_authority, group_operation_actor
 from .owner_resolver import owner_identity_from_config
-from .task_credential_schema import CredentialValidationError, credential_ready_expired
+from .task_credential_schema import ALIAS_HINT, CredentialValidationError, credential_ready_expired
 from .task_credential_storage import CredentialInputError, credential_stage
 
 _RETIRED = frozenset({'revoked', 'cancelled', 'failed'})
@@ -736,7 +736,7 @@ def normalize_credential_alias(value) -> str:
         raise CredentialValidationError('alias 须为文本，请提供系统别名。')
     alias = value.strip().lower()
     if not _ALIAS_RE.fullmatch(alias):
-        raise CredentialValidationError('alias 须以小写字母或数字开头，只用小写字母、数字、点、下划线和连字符，最长 64 个字符')
+        raise CredentialValidationError(ALIAS_HINT)
     return alias
 
 

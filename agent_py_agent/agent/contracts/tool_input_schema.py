@@ -31,6 +31,8 @@ _NO_COERCION = object()
 EXCLUSIVE_ARGUMENT_GROUPS_KEY = "x-exclusive-argument-groups"
 # 封闭对象上的 {常被写错的字段名: 应写到哪里}；文字属于 Schema，不来自调用参数。
 MISPLACED_FIELD_HINTS_KEY = "x-misplaced-field-hints"
+# 只用于当前节点的失败提示，不能改变校验结论或参数取值。
+VALIDATION_HINT_KEY = "x-validation-hint"
 
 
 # LLM: issue 只保存结构化路径和约束事实；展示文案由上层 gate 根据这些字段生成。
@@ -97,7 +99,8 @@ class ToolInputValidation:
 
     @property
     def primary_error_code(self) -> str:
-        keywords = {item.keyword for item in self.issues}
+        # 枚举分支原先只报组合错误。细化字段时保留执行器的错误分类。
+        keywords = {(item.details or {}).get("composition_keyword", item.keyword) for item in self.issues}
         if "exclusiveArguments" in keywords:
             return "TOOL_INVALID_ARGUMENTS"
         if "required" in keywords:
@@ -352,6 +355,17 @@ def _validate_node(
     if not isinstance(schema, dict):
         return
     resolved = _resolved_schema(schema, root_schema)
+    start = len(issues)
+    _validate_resolved_node(value, resolved, root_schema=root_schema, path=path, depth=depth, issues=issues)
+    hint = resolved.get(VALIDATION_HINT_KEY)
+    if isinstance(hint, str) and hint.strip():
+        for index in range(start, len(issues)):
+            issue = issues[index]
+            if issue.path == path:
+                issues[index] = replace(issue, details={**(issue.details or {}), "validation_hint": hint[:400]})
+
+
+def _validate_resolved_node(value, resolved, *, root_schema, path, depth, issues):
     if not _validate_compositions(
         value,
         resolved,
@@ -418,16 +432,21 @@ def _validate_compositions(
                 if keyword == 'anyOf' or matches > 1:
                     break
             elif isinstance(value, dict) and not matches:
-                selector = _matching_schema_constants(value, branch, root_schema)
+                selector, by_enum = _matching_schema_constants(value, branch, root_schema, schema)
                 if selector:
                     identified += 1
                     if identified == 1:
-                        selected_issues = [replace(issue, details={
-                            'schema_selector': selector, **(issue.details or {})}) for issue in branch_issues]
+                        facts = {'schema_selector': selector}
+                        if by_enum:
+                            facts['composition_keyword'] = keyword
+                        selected_issues = [replace(issue, details={**facts, **(issue.details or {})})
+                                           for issue in branch_issues]
         valid = matches >= 1 if keyword == "anyOf" else matches == 1
         if not valid:
             if not matches and identified == 1:
                 issues.extend(selected_issues[:_MAX_ISSUE_COUNT - len(issues)])
+            elif not matches and not identified and (invalid := _invalid_object_enum(value, schema, root_schema, path, keyword)):
+                issues.append(invalid)
             else:
                 issues.append(ToolInputIssue(keyword, path, keyword, _json_type(value),
                     {'multiple_matches': matches > 1, 'branch_count': len(branches)}))
@@ -446,25 +465,54 @@ def _validate_compositions(
     return True
 
 
-def _matching_schema_constants(value: dict, branch: object, root_schema: dict) -> dict:
+def _invalid_object_enum(value, schema, root_schema, path, keyword):
+    """未选中任何分支时，优先指出对象本身已经明确禁止的枚举值。"""
+    properties = schema.get("properties")
+    if isinstance(value, dict) and isinstance(properties, dict):
+        for name, prop in properties.items():
+            if name not in value or not isinstance(prop, dict):
+                continue
+            field = _resolved_schema(prop, root_schema)
+            choices = field.get("enum")
+            if isinstance(choices, list) and choices and not any(_json_equal(value[name], item) for item in choices):
+                return ToolInputIssue("enum", _child_path(path, name), choices, _json_type(value[name]),
+                                      {"composition_keyword": keyword, **(_field_type_details(field) or {})})
+    return None
+
+
+def _matching_schema_constants(value: dict, branch: object, root_schema: dict, parent: dict) -> tuple[dict, bool]:
     if not isinstance(branch, dict):
-        return {}
+        return {}, False
     properties = _resolved_schema(branch, root_schema).get('properties')
     if not isinstance(properties, dict):
-        return {}
+        return {}, False
+    parent_fields = parent.get('properties')
     selector = {}
+    by_enum = False
     for name, prop in properties.items():
         if not isinstance(prop, dict):
             continue
         if '$ref' in prop:
             prop = _resolved_schema(prop, root_schema)
         if 'const' in prop:
-            if name not in value or not _json_equal(value[name], prop['const']):
-                return {}
-            # 只记录公开 schema 声明的标量，不把调用正文写进回执。
-            if isinstance(prop['const'], (str, bool, int, float)) and len(selector) < 4:
-                selector[name[:128]] = prop['const'][:128] if isinstance(prop['const'], str) else prop['const']
-    return selector
+            choices = [prop['const']]
+        elif isinstance(choices := prop.get('enum'), list) and choices:
+            # 单值与 const 等价。多值只用于父层已声明的枚举分组，仍须唯一命中分支。
+            field = parent_fields.get(name) if isinstance(parent_fields, dict) else None
+            if len(choices) > 1 and not (isinstance(field, dict) and 'enum' in _resolved_schema(field, root_schema)):
+                continue
+            by_enum = True
+        else:
+            continue
+        if name not in value:
+            return {}, False
+        match = next((item for item in choices if _json_equal(value[name], item)), _NO_COERCION)
+        if match is _NO_COERCION:
+            return {}, False
+        # 只记录公开 schema 声明的标量，不把调用正文写进回执。
+        if isinstance(match, (str, bool, int, float)) and len(selector) < 4:
+            selector[name[:128]] = match[:128] if isinstance(match, str) else match
+    return selector, by_enum
 
 
 def _field_type_details(schema):
@@ -862,6 +910,7 @@ def _child_path(parent: str, key: str) -> str:
 __all__ = [
     "EXCLUSIVE_ARGUMENT_GROUPS_KEY",
     "MISPLACED_FIELD_HINTS_KEY",
+    "VALIDATION_HINT_KEY",
     "ToolInputCoercion",
     "ToolInputIssue",
     "ToolInputNormalization",

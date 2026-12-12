@@ -1986,6 +1986,9 @@ def _render_validation_issue(item: dict[str, object]) -> str:
     keyword = str(item.get("keyword") or "").strip()
     details = item.get('details')
     facts = details if isinstance(details, dict) else {}
+    hint = facts.get('validation_hint')
+    if isinstance(hint, str) and hint.strip():
+        return f"{path}: {hint[:400]}"
     expected_type = facts.get('expected_type')
     array_hint = '；请传 JSON 空数组 []' if facts.get('requires_empty_array') is True else ''
     # 宿主不替模型补空值：必填的数组/对象没有内容也要显式写出，空字符串要改成真正的空数组/空对象。
@@ -2010,6 +2013,8 @@ def _render_validation_issue(item: dict[str, object]) -> str:
         if (isinstance(values, list) and 0 < len(values) <= 12
                 and all(value is None or isinstance(value, (str, int, float, bool)) for value in values)):
             return f"{path}: 只能是 {'、'.join(json.dumps(value, ensure_ascii=False)[:64] for value in values)} 之一"
+        if facts.get("composition_keyword") and isinstance(values, list) and len(values) > 12:
+            return f"{path}: 请从该字段声明的 {len(values)} 个可选值中选择一个"
     if keyword in ('minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'):
         rendered = _render_length_boundary_issue(path, keyword, item.get('expected'), facts)
         if rendered:

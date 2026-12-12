@@ -460,3 +460,25 @@ def test_local_ref_visibility_preserves_cycles_siblings_and_independent_fields()
     assert result['right']['properties']['children']['type'] == 'array'
     assert value['left'] == {'$ref': '#/$defs/Node', 'description': '左'}
     assert root['$defs']['Node']['properties']['children']['type'] == 'array'
+
+
+def test_enum_branch_diagnostics_preserve_rejection_and_do_not_guess():
+    branch = {"properties": {"action": {"$ref": "#/$defs/read"}}, "required": ["action", "item"]}
+    schema = {"$defs": {"read": {"enum": ["read"]}},
+              "properties": {"action": {"enum": ["read", "edit", "save"]}},
+              "oneOf": [branch, {"properties": {"action": {"enum": ["edit", "save"]}},
+                                 "required": ["action", "data"]}]}
+    for action, field in (("read", "item"), ("save", "data")):
+        result = validate_tool_input({"action": action}, schema)
+        issue, = result.issues
+        assert result.primary_error_code == "TOOL_INVALID_ARGUMENTS"
+        assert (issue.path, issue.keyword) == ("$." + field, "required")
+        assert issue.details["schema_selector"] == {"action": action}
+        assert validate_tool_input({"action": action, field: 1}, schema).ok
+    invalid, = validate_tool_input({"action": "private-sentinel"}, schema).issues
+    assert (invalid.path, invalid.keyword) == ("$.action", "enum")
+    assert "private-sentinel" not in str(invalid)
+    schema["oneOf"].append({"properties": {"action": {"const": "read"}}, "required": ["other"]})
+    for value in ({"action": "read"}, {"action": "read", "item": 1, "other": 1}, {}):
+        issue, = validate_tool_input(value, schema).issues
+        assert (issue.path, issue.keyword) == ("$", "oneOf")
