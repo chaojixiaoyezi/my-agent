@@ -20,7 +20,7 @@ from pathlib import Path
 from ...agent.conversation.control_commands import (
     ConversationControlResult,
     control_retry_notice,
-    unconfirmed_stop_message,
+    unreadable_stop_message,
 )
 from ...agent.gateway_parts.durable_commit import reaffirm_durable_commit, sync_moved_source
 from ...agent.gateway_parts.io import (
@@ -466,7 +466,7 @@ class TuiControlOperationReconciler:
         if entry.command_kind == "stop" and entry.operation_id and result.control_state in {"", "transport_unknown"}:
             if now >= (entry.stop_expires_at or 0):
                 unknown = ConversationControlResult(
-                    "stop", False, unconfirmed_stop_message("停止回执在期限内无法读取，无法确认目标是否已退出。"),
+                    "stop", False, unreadable_stop_message(),
                     operation_id=entry.operation_id, error_code="STOP_STATUS_UNCONFIRMED",
                     delivery_status="unknown", control_state="terminal_unknown",
                 )

@@ -1963,8 +1963,22 @@ class GatewayReplyDeliveryWorker(
         if self._poll_control_receipt is None:
             _LOGGER.error("gateway control receipt watcher has no poller operation_id=%s", record.operation_id)
             return None
-        result = self._poll_control_receipt(record)
+        try:
+            result = self._poll_control_receipt(record)
+        except InterruptedError:
+            raise
+        except OSError:
+            if record.control_kind != "stop":
+                raise
+            result = None
         if result is None:
+            if record.control_kind == "stop":
+                from ..conversation.control_commands import unreadable_stop_message
+                from ..gateway_parts.stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+                # 本次仍先读原回执；只有读不到时才在原投递领取权内回送一次未确认结论。
+                if time.time() >= record.created_at + STOP_CONVERGENCE_DEADLINE_SECONDS:
+                    return partial(self._deliver_final, text=unreadable_stop_message())
             return None
         if ((result.control_kind and result.control_kind != record.control_kind)
                 or (result.target_turn_id and result.target_turn_id != record.request_id)):

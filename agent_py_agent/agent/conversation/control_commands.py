@@ -157,6 +157,10 @@ def control_retry_notice(error_code, delivery_status, details, message) -> str:
     return ""
 
 
+def unreadable_stop_message() -> str:
+    return unconfirmed_stop_message("停止回执在期限内无法读取，无法确认目标是否已退出。")
+
+
 def unconfirmed_stop_message(reason: str = "") -> str:
     explanation = reason or "原停止回执缺少结果说明，无法确认目标是否已退出。"
     return f"{explanation}请先核对原任务是否仍在运行，再决定是否重新停止该任务。"
