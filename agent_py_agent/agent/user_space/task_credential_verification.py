@@ -192,6 +192,19 @@ def _jobs_path(owner_home) -> Path:
     return Path(owner_home).joinpath(*_LEDGER_PARTS, 'jobs.json')
 
 
+def read_job_binding_ledger(owner_home) -> dict:
+    """迁移和改写前严格读取旧账。展示读口会把损坏当作空账，不能用于接管绑定。"""
+    path = _jobs_path(owner_home)
+    text = read_text_beneath(Path(owner_home), path.relative_to(owner_home).parts)
+    if text is None:
+        return {'schema': 'credential-job-targets.v1', 'jobs': {}}
+    payload = json.loads(text)
+    if (not isinstance(payload, dict) or payload.get('schema') != 'credential-job-targets.v1'
+            or not isinstance(payload.get('jobs'), dict) or len(payload['jobs']) > SPACE_CREDENTIAL_JOB_BINDING_COUNT):
+        raise ValueError('旧版监控凭据账格式无效')
+    return payload
+
+
 # LLM: 读取沿no-follow原语；缺失返回空对象，损坏只计为空并记日志类型，不把正文写入日志。
 # 函数用途: 安全读取一份账文件。
 def _read(owner_home, path: Path) -> dict:
@@ -222,7 +235,8 @@ def _ledger_write(owner_home, path: Path, quota=None, *, admission=None):
         raise RuntimeError('凭据账写入缺少owner配额')
     with (quota.admission() if admission is None else nullcontext(admission)) as admission:
         with locked_json_path(path):
-            state = {'payload': _read(owner_home, path), 'changed': False}
+            payload = read_job_binding_ledger(owner_home) if path == _jobs_path(owner_home) else _read(owner_home, path)
+            state = {'payload': payload, 'changed': False}
             yield state
             if state['changed']:
                 text = json.dumps(state['payload'], ensure_ascii=False, sort_keys=True)
@@ -469,7 +483,7 @@ def bind_job_credential_targets(owner_home, job_id, targets, *, admission):
     path = _jobs_path(owner_home)
     with _ledger_write(owner_home, path, admission=admission) as state:
         before = dict(state['payload'])
-        jobs = dict(before['jobs']) if isinstance(before.get('jobs'), dict) else {}
+        jobs = dict(before['jobs'])
         if targets:
             jobs[job] = {'targets': list(targets)[:SPACE_CREDENTIAL_JOB_TARGETS_COUNT], 'updated_at': time.time()}
         else:

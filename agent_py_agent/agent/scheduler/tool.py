@@ -566,6 +566,7 @@ class ScheduleTool(BaseTool):
                 if current.get("rules"):
                     patch["rules"] = [{key: value for key, value in rule.items()
                         if key not in _RUNTIME_FIELDS and key != "delivery"} for rule in current["rules"]]
+            receipt = {}
             if not patch and change.allow_self_repair is None:
                 set_monitor_description(repository, job_id, change.description, by_kind="agent",
                                         change_summary="仅更新描述", expected_version=expected_version)
@@ -576,12 +577,13 @@ class ScheduleTool(BaseTool):
                     patch=patch,
                     expected_version=expected_version,
                     asset_change=change,
+                    receipt=receipt,
                 )
             if "credential_targets" in patch:
                 params["credential_targets"] = job["credential_targets"]
             if change is not None:
                 return _monitor_write_success(self.agent, repository, action, job, change.description,
-                                              warn=asset_input["present"])
+                                              warn=asset_input["present"], cleared=receipt.get('credential_targets_cleared', False))
         return _success(action, {"job": _job_projection(job, include_prompt=True)})
 
     # LLM: 原 tool actor 与命令共用控制服务；不可从参数替换收件人、身份或取消范围，仍由原 job CAS 验证。
@@ -1089,9 +1091,13 @@ def _with_monitor_detail(repository, job: dict[str, object], projection: dict[st
 
 # LLM: 提示只在本次确实写了描述时计算，资产目录每次调用只读一次；提示不阻断、不回滚已提交的写入。
 # 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
-def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool) -> ToolHandlerOutcome:
+def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool,
+                           cleared: bool = False) -> ToolHandlerOutcome:
     projection = _with_monitor_detail(repository, job, _job_projection(job, include_prompt=True), include_history=False)
     payload: dict[str, object] = {"job": projection, "settings_summary": _settings_summary(agent, job)}
+    if cleared:
+        payload["credential_targets_cleared"] = True
+        payload["next_action"] = "脚本已更换或移除，已清除原凭据绑定。如需重新绑定，请用 schedule update 提交 job_id 和新的 credential_targets。"
     if warn:
         warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
         if warnings:

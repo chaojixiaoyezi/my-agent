@@ -338,3 +338,48 @@ def test_monitor_revert_pairs_script_with_targets_and_rejects_stale_undo(tmp_pat
     assert revoked['description_revision'] == edit['description_revision'] + 1
     undo.write_bytes(current)
     assert check_pair('sync_a', ['site-a'])['prompt'] == prompt
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_legacy_binding_adopted_once_and_script_change_clears_rollback_ledger(tmp_path, kind):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.user_space import task_credential_verification as ledger
+
+    space = P._space(tmp_path, kind)
+    repo = space.agent.scheduler_repository
+    for script in ('sync_a', 'sync_b'):
+        _save_script(space, script, _PROBE)
+    job_id = _create_monitor(space, 'sync_a', ['site-a'])
+    # 12-11 只把目标写在凭据账里，调度账没有此字段。
+    with repo._mutation_scope() as (store, admission):
+        old = store['jobs'][job_id]
+        del old['credential_targets']
+        repo._write_store_unlocked(store, admission)
+    page = SchedulerTickPage(float('inf'), limit=1)
+    run, = repo.reserve_due_runs(now=old['next_run_at'], page=page)
+    adopted = repo.get_job(job_id)
+    assert run['credential_targets'] == adopted['credential_targets'] == ['site-a']
+    assert adopted['definition_generation'] == old['definition_generation']
+    assert repo.get_active_run(run['run_id'])['credential_targets'] == ['site-a']
+
+    tool = ScheduleTool(space.agent)
+    update = tool.execute({'action': 'update', 'job_id': job_id, 'pre_script': 'sync_b', 'description': '改用乙系统。'})
+    assert update.ok, update.error_code
+    result = json.loads(update.output)
+    assert result['credential_targets_cleared'] and 'credential_targets' in result['next_action']
+    assert repo.get_job(job_id)['credential_targets'] == []
+    assert job_id not in P._ledger(space)['job_targets']
+    assert repo.get_active_run(run['run_id'])['credential_targets'] == ['site-a']
+    repo.cancel_job_runs(job_id, expected_version=None)
+    pending = repo.reserve_manual_run(job_id)
+    # 12-11 启动排队中的乙脚本时会读最新账本，此时不能提前恢复甲的授权。
+    refused = tool.execute({'action': 'revert', 'job_id': job_id})
+    assert not refused.ok and refused.error_code == 'SCHEDULER_CONFLICT'
+    assert refused.effect_outcome == 'not_started' and refused.next_action
+    assert repo.get_active_run(pending['run_id'])['credential_targets'] == []
+    assert job_id not in P._ledger(space)['job_targets']
+    # 已接管过的空绑定不再信任旧账，即使旧版本又写入了目标。
+    with space.agent.owner_quota.admission() as admission:
+        ledger.bind_job_credential_targets(space.agent.home_paths.owner_home_dir, job_id, ['site-a'], admission=admission)
+    repo.cancel_job_runs(job_id, expected_version=None)
+    assert repo.reserve_manual_run(job_id)['credential_targets'] == []

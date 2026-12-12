@@ -556,6 +556,45 @@ class _SchedulerJobOperations:
             self.conversation_store, self.owner["id"], scheduler_job_thread_ids(job),
         )
 
+    def _adopt_job_targets(self, store, job, *, ledger=None):
+        """只在原写锁内接管缺字段的旧定义。显式空列表同样是已经接管的证明。"""
+        if 'credential_targets' in job:
+            return job
+        from ..user_space.task_credential_verification import read_job_binding_ledger
+        from .recovery import _repository_owner_home
+
+        key = job['job_id']
+        try:
+            if ledger is None:
+                ledger = {}
+            if 'jobs' not in ledger:
+                ledger.update(read_job_binding_ledger(_repository_owner_home(self)))
+            entry = ledger['jobs'].get(key, {'targets': []})
+            targets = entry.get('targets') if isinstance(entry, dict) else None
+            if targets != normalize_credential_targets(targets):
+                raise ValueError('旧版目标格式无效')
+        except (OSError, ValueError) as exc:
+            raise SchedulerStateError(
+                f"旧版监控 {key} 的凭据账无法读取或目标格式无效，未接管绑定。",
+                error_code="CREDENTIAL_STORAGE_UNAVAILABLE",
+                details={"effect_outcome": "not_started", "next_action": "请恢复该空间的凭据账后重试。"},
+            ) from exc
+        adopted = {**job, 'credential_targets': targets.copy()}
+        store['jobs'][key] = adopted
+        return adopted
+
+    def _freeze_legacy_reservations(self, store, runs):
+        """到期页可在锁外生成，旧账只在提交时读一次，不能写回可重试的草稿。"""
+        ledger = {}
+        frozen = []
+        for run in runs:
+            if 'credential_targets' not in run:
+                job = self._adopt_job_targets(store, store['jobs'][run['job_id']], ledger=ledger)
+                run = {**run, 'credential_targets': job['credential_targets'].copy()}
+                store['runs'][run['run_id']] = run
+            frozen.append(run)
+        return frozen
+
     @contextmanager
     def _credential_projection(self, job, admission):
         """先更新 12-11 的有界副本，主账原子替换才发布定义。调用方持原调度写锁。"""
@@ -649,6 +688,7 @@ class _SchedulerJobOperations:
         expected_version: int | None,
         now: float | None = None,
         asset_change: object = None,
+        receipt: dict | None = None,
     ) -> dict[str, object]:
         current = _now(now)
         guard = (self._target_admission(self.get_job(job_id))
@@ -656,7 +696,7 @@ class _SchedulerJobOperations:
                      isinstance(rule, dict) and rule.get("enabled", True) for rule in patch["rules"]
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
-            job = self._require_mutable_job(store, job_id, expected_version)
+            job = self._require_mutable_job(store, job_id, expected_version, freeze_queued=True)
             # 撤销的前像须在写兼容账以前核对，冲突时连临时授权也不能投影。
             revision = getattr(asset_change, 'reverted_revision', None)
             if revision is not None and revision != (job.get('attention') or {}).get('change_revision'):
@@ -676,7 +716,22 @@ class _SchedulerJobOperations:
             if has_binding:
                 patch = dict(patch)
                 base = {**base, "credential_targets": normalize_credential_targets(patch.pop("credential_targets"))}
-            updated = sync_definition_generations(_updated_job(base, patch, now=current), job)
+            updated = _updated_job(base, patch, now=current)
+            script_changed = not has_binding and _monitor_scripts(job) != _monitor_scripts(updated)
+            if script_changed:
+                updated['credential_targets'] = []
+            if has_binding and updated['credential_targets']:
+                # 12-11 按监控编号晚读目标。不能把新授权投影给仍可能在旧版启动的另一脚本。
+                scripts = _monitor_scripts(updated)
+                for run in self._runs_for_jobs(store, {job_id}):
+                    if (run.get('credential_targets') != updated['credential_targets']
+                            and not _run_script_matches(scripts, run)):
+                        raise SchedulerStateError(
+                            "旧轮仍使用另一脚本，回滚时可能拿到新凭据，本次未修改监控。",
+                            error_code="SCHEDULER_CONFLICT",
+                            details={"effect_outcome": "not_started", "next_action": "请等旧轮结束或取消后，再提交脚本和 credential_targets。"},
+                        )
+            updated = sync_definition_generations(updated, job)
             if asset_change is None and job.get('credential_targets', []) != updated.get('credential_targets', []):
                 from .monitor_state import MonitorAssetChange
                 asset_change = MonitorAssetChange()
@@ -687,7 +742,11 @@ class _SchedulerJobOperations:
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
             validate_event_job(updated)
             updated = cancel_retired_event_runs(store, updated, now=current)
-            with self._credential_projection(updated, admission) if has_binding else nullcontext():
+            if has_binding or script_changed:
+                projection = self._credential_projection(updated, admission)
+            else:
+                projection = nullcontext()
+            with projection:
                 after_commit = []
                 if asset_change is not None:
                     from .monitor_state import apply_monitor_asset_change
@@ -704,6 +763,8 @@ class _SchedulerJobOperations:
                 self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
             for finish in after_commit:
                 finish()
+            if receipt is not None and script_changed and job['credential_targets']:
+                receipt['credential_targets_cleared'] = True
         return deepcopy(updated)
 
     def pause_job(
@@ -1105,6 +1166,7 @@ class _SchedulerReservationOperations:
                     details={"effect_outcome": "not_started"},
                 )
             self._reconcile_history_runs_unlocked(store, job_id=job_id)
+            job = self._adopt_job_targets(store, job)
             if job.get("rules"):
                 from .monitor_state import manual_rule
                 job = manual_rule(job, rule_id, current)
@@ -1156,6 +1218,7 @@ class _SchedulerReservationOperations:
             self._reconcile_history_runs_unlocked(store, job_id=job_id)
             if self._job_has_active_run(store, job_id):
                 raise SchedulerConflictError("scheduler job already has an active run")
+            job = self._adopt_job_targets(store, job)
             if job.get("rules"):
                 from .monitor_state import manual_rule
                 job = manual_rule(job, rule_id, current)
@@ -1218,6 +1281,7 @@ class _SchedulerReservationOperations:
             views = (view for job in jobs for view in due_rule_views(job, current))
             reserved, skipped = self._reserve_due_views(store, views, active_runs, current, limit)
             if reserved or skipped or reconciled:
+                reserved = self._freeze_legacy_reservations(store, reserved)
                 self._write_store_unlocked(store, admission, history_records=skipped)
         return deepcopy(reserved)
 
@@ -1284,12 +1348,16 @@ class _SchedulerReservationOperations:
                     sweep.draft = replace(plan, rebase_pending=True)
                     page.resume_phase = True
                     return []
-                store, encoding = plan.store, plan.encoding
+                store, encoding, reserved = plan.store, plan.encoding, plan.reserved
                 if current_source is not plan.source:
                     store = plan.patch.rebase(plan.source, current_source)
-                    encoding = self._encode_store_write(store)
+                    encoding = None
+                if any('credential_targets' not in run for run in reserved):
+                    store = {**store, 'jobs': dict(store['jobs']), 'runs': dict(store['runs'])}
+                    reserved = self._freeze_legacy_reservations(store, reserved)
+                    encoding = None
                 self._write_store_unlocked(
-                    store, admission, history_records=plan.skipped, prepared=encoding,
+                    store, admission, history_records=plan.skipped, prepared=encoding or self._encode_store_write(store),
                     history_proof=plan.history,
                 )
         except SchedulerStoreBusyError as exc:
@@ -1316,7 +1384,7 @@ class _SchedulerReservationOperations:
         page.examined = plan.examined
         sweep.draft = None
         page.complete_keys()
-        return deepcopy(plan.reserved)
+        return deepcopy(reserved)
 
     def _reserve_due_views(self, store, views, active_runs, current, limit):
         from .monitor_state import condition_matches, merge_rule_view
@@ -1629,6 +1697,9 @@ class _SchedulerRunOperations:
                 return None
             if _job_run_blocker(self, store, run) is not None:
                 return None
+            if 'credential_targets' not in run:
+                job = self._adopt_job_targets(store, self._require_job(store, run['job_id']))
+                run = _legacy_run_targets(job, run)
             claim_epoch = int(run.get("claim_epoch") or 0) + 1
             claim_id = f"claim_{claim_epoch}_{uuid.uuid4().hex}"
             claimed = {
@@ -3240,6 +3311,8 @@ class _SchedulerStoreSupport:
         store: dict[str, Any],
         job_id: str,
         expected_version: int | None,
+        *,
+        freeze_queued: bool = False,
     ) -> dict[str, object]:
         job = self._require_job(store, job_id)
         if job["status"] == "deleted":
@@ -3254,6 +3327,13 @@ class _SchedulerStoreSupport:
             error.next_action = ("监控不用传版本号：去掉 expected_version 原样重试，宿主按当前内容改；"
                                  "不放心时先用 schedule get 看一眼当前定义。")
             raise error
+        if 'credential_targets' not in job:
+            job = self._adopt_job_targets(store, job)
+            if freeze_queued:
+                # 在更改定义前固定 12-11 旧轮的绑定。无法核对的旧轮仍允许单独取消。
+                for run in self._runs_for_jobs(store, {job_id}):
+                    if run['status'] == 'queued' and 'credential_targets' not in run:
+                        store['runs'][run['run_id']] = _legacy_run_targets(job, run)
         return job
 
     def _require_run(self, store: dict[str, Any], run_id: str) -> dict[str, object]:
@@ -4943,7 +5023,7 @@ def _new_job_payload(
     pre = normalize_pre_script(request.pre_script, request.pre_script_inputs)
     if request.credential_targets is not None:
         pre["credential_targets"] = normalize_credential_targets(request.credential_targets)
-    elif pre:
+    else:
         pre["credential_targets"] = []
     thread = request.thread_id
     if not thread:
@@ -5125,6 +5205,45 @@ def _updated_pre_script_fields(job, patch):
     return {"pre_script": None, "pre_script_inputs": None} if ("pre_script" in job or "pre_script" in patch) else {}
 
 
+def _direct_script(view):
+    target = view.get('execution_target') or {}
+    if target.get('kind') == 'script':
+        return target['asset_id']
+    tool = view.get('tool') or {}
+    if tool.get('name') == 'scripts':
+        return tool['arguments'].get('script_id')
+    return None
+
+
+def _monitor_scripts(job):
+    """只比较脚本引用，包括旧监控的直接执行目标和工具规则。"""
+    return job.get('pre_script'), {view.get('id', ''): script for view in job.get('rules') or [job]
+                                   if (script := _direct_script(view))}
+
+
+def _run_script_matches(scripts, run):
+    pre_script, direct = scripts
+    return pre_script == run.get('pre_script') and direct.get(run.get('rule_id', '')) == _direct_script(run)
+
+
+def _legacy_run_targets(job, run):
+    """旧排队轮不能借用不同脚本或不同代次的授权。"""
+    from .monitor_state import _view
+
+    rule = next((r for r in job.get('rules') or () if r['id'] == run.get('rule_id')), None)
+    view = _view(job, rule) if rule else job
+    if job['credential_targets'] and (
+        bool(job.get('rules')) != bool(rule) or run.get('owner') != job.get('owner')
+        or not run_matches_definition(view, run) or not _run_script_matches(_monitor_scripts(job), run)
+    ):
+        raise SchedulerStateError(
+            "旧排队轮与当前监控的脚本或定义代次不一致，无法确认原凭据绑定，未启动。",
+            error_code="SCHEDULER_CONFLICT",
+            details={"effect_outcome": "not_started", "next_action": "请先取消旧轮，再核对监控脚本和 credential_targets 后重新运行。"},
+        )
+    return {**run, 'credential_targets': job['credential_targets'].copy()}
+
+
 # LLM: New durable runs start at epoch 0; every executable claim advances it and embeds it in claim_id for CAS validation.
 # 函数用途: 构造初始 queued run，冻结通知策略、带版本通知绑定及 scheduler 持久字段，供普通领取与恢复流程沿同一 epoch 递增。
 def _reserved_run(
@@ -5188,10 +5307,9 @@ def _reserved_run(
         "error_code": "",
         "error_message": "",
     }
-    # 空列表和缺少绑定证明的旧定义都不能按 job_id 借用其它代次的目标。
-    if job.get("pre_script") or "credential_targets" in job:
-        targets = job.get("credential_targets")
-        payload["credential_targets"] = targets.copy() if isinstance(targets, list) else []
+    # 旧定义在锁内提交时接管，锁外草稿须保留缺字段与显式空列表的区别。
+    if "credential_targets" in job:
+        payload["credential_targets"] = job["credential_targets"].copy()
     if job.get("pre_script"):
         payload.update(pre_script=str(job["pre_script"]), pre_script_inputs=deepcopy(job.get("pre_script_inputs") or {}))
     if (job.get('schedule') or {}).get('kind') == 'event_source':
