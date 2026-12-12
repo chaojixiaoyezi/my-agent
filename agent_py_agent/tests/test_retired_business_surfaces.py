@@ -63,3 +63,35 @@ def test_cli_retired_command_prints_removed_instead_of_argparse_error(name, tmp_
     captured = capsys.readouterr()
     assert f"my-agent {name} 已移除" in captured.err
     assert "invalid choice" not in captured.err and "usage:" not in captured.err
+
+
+@pytest.mark.parametrize("recovery", (False, True), ids=("queued", "resumed_turn"))
+@pytest.mark.parametrize("owner", ("local/main", "providers/feishu/users/ou_fixture"))
+def test_request_with_retired_space_reports_not_started_unless_it_had_started(owner, recovery):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts import request_execution
+    from agent_py_agent.agent.gateway_parts.request_binding import _ACTIVE_TURN_RECOVERY_SCHEMA
+    from agent_py_agent.agent.gateway_parts.request_space import (
+        REQUEST_SPACE_KEY,
+        RetiredRequestSpaceError,
+    )
+
+    request = {"id": "req-space", "prompt": "继续", REQUEST_SPACE_KEY: {
+        "owner_id": owner, "actor_id": "fixture-user", "thread_id": "fixture-thread",
+        "space_id": "fixture-space", "revision": 3, "source": "thread"}}
+    if recovery:
+        request["active_turn_recovery"] = {"schema_version": _ACTIVE_TURN_RECOVERY_SCHEMA, "request_id": "req-space"}
+    context = SimpleNamespace(request=request, request_id="req-space")
+    with pytest.raises(RetiredRequestSpaceError) as refused:
+        request_execution._run_gateway_ask_with_model(context)
+    response = {}
+    agent = SimpleNamespace(config=SimpleNamespace())
+    request_execution._apply_gateway_request_failure(agent, {"request": request, "request_id": "req-space"},
+                                                     response, refused.value)
+    assert response["error_code"] == "REQUEST_SPACE_RETIRED"
+    if recovery:
+        assert response["effect_outcome"] == "unknown" and "原效果未确认" in response["user_error"]
+    else:
+        assert response["effect_outcome"] == "not_started"
+        assert "没有执行" in response["user_error"] and "重新发送" in response["user_error"]

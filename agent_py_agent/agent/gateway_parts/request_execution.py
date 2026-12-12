@@ -543,7 +543,8 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
 
     request = context.request
     if request.get(request_space.REQUEST_SPACE_KEY) is not None:
-        raise request_space.RetiredRequestSpaceError()
+        raise request_space.RetiredRequestSpaceError(
+            started=request_binding.gateway_request_is_active_turn_recovery(request, context.request_id))
     prompt = str(request.get("prompt") or request.get("goal") or "").strip()
     if not prompt:
         raise ValueError(_EMPTY_PROMPT_MESSAGE)
@@ -2019,7 +2020,7 @@ def _apply_gateway_request_failure(agent, context, response, error):
         response["effect_outcome"] = "not_started"
     if isinstance(error, request_space.RetiredRequestSpaceError):
         response["user_error"] = str(error)
-        response["effect_outcome"] = "unknown"
+        response["effect_outcome"] = error.effect_outcome
     from ..conversation.compact_guard import ConversationCompactError
     from ..runtime_errors import runtime_error_report
 

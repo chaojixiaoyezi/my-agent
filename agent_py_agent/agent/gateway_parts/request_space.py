@@ -23,7 +23,11 @@ def read_legacy_request_space(request, *, owner_id, thread_id, actor_id):
 class RetiredRequestSpaceError(ValueError):
     error_code = "REQUEST_SPACE_RETIRED"
 
-    def __init__(self):
+    # 拒绝发生在任何模型步骤之前：排队中从未开始的请求如实报未执行；
+    #   只有重启前已开始、现续跑的回合（结构化恢复标记）原效果仍未确认。
+    def __init__(self, *, started: bool = False):
+        self.effect_outcome = "unknown" if started else "not_started"
         super().__init__(
             "旧请求绑定了已移除的业务空间，原效果未确认，本次未重新执行。请在原会话查看已有结果，确认后再发送新请求。"
+            if started else "这条请求绑定了已移除的业务空间，没有执行。请在当前会话重新发送一次。"
         )
