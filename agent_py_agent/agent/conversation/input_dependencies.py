@@ -28,7 +28,7 @@ from ..common.json_io import (
 )
 from ..user_space.owner_quota import OwnerQuotaChange
 from ..user_space.owner_resolver import owner_identity_from_config
-from .input_dependency_index import update_task_input_refs
+from .input_dependency_index import TaskInputCapacityExceeded, update_task_input_refs
 
 _TERMINAL_INPUT_STATUSES = frozenset({'ready','cancelled','expired','revoked','failed'})
 # 输入依赖记录进程内缓存的最大条目数。
@@ -114,10 +114,10 @@ def create_input_dependency(agent, scope, *, input_id, provider, expires_at, ref
             if any(previous.get(key) != row[key] for key in keys):
                 raise ValueError('同一输入依赖绑定冲突')
             if previous['status'] == 'pending' and not available:
-                raise ValueError('TASK_INPUT_CAPACITY_EXCEEDED')
+                raise TaskInputCapacityExceeded()
             return previous
         if not available:
-            raise ValueError('TASK_INPUT_CAPACITY_EXCEEDED')
+            raise TaskInputCapacityExceeded()
         return row
     if replaces_input_id:
         previous = read_json_object_report(input_dependency_path(agent, replaces_input_id), context='task_input.replace').payload

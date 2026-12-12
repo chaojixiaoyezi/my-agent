@@ -11,6 +11,13 @@ from .agent_tool_approval import AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT
 from .models import ThreadTaskLink
 
 
+class TaskInputCapacityExceeded(ValueError):
+    """保留原错误码，调用方按类型区分槽位已满与登记失败。"""
+
+    def __init__(self):
+        super().__init__('TASK_INPUT_CAPACITY_EXCEEDED')
+
+
 # LLM: refs 只是查找投影；容量检查与 persist 回调共用原 TaskStore 锁；replaces_input_id仅在persist成功后原子退休旧槽，不能更改任务状态。
 # 函数用途: 原子维护准确任务的输入引用，最多沿原私交互上限保留32条，终态移除后放槽。
 def update_task_input_refs(agent, task_id: str, input_id: str, *, remove: bool = False, persist=None, replaces_input_id: str = ""):
@@ -38,7 +45,7 @@ def update_task_input_refs_from_store(store, task_id: str, input_id: str, *, rem
         else:
             retain = not remove
             if retain and not available:
-                raise ValueError('TASK_INPUT_CAPACITY_EXCEEDED')
+                raise TaskInputCapacityExceeded()
         if retain:
             refs.append(input_id)
         return replace(link, input_dependency_refs=tuple(refs)).to_dict()

@@ -467,6 +467,7 @@ def _reuse_credential_request(agent, previous, row, scope, url, refresh_ref):
 # 函数用途: 登记凭据通用输入，失败时删除新行或恢复先前授权；不发送卡片、泄露异常正文或留永久等待。
 def _register_credential_input(agent, scope, row, path, previous):
     from ..conversation.input_dependencies import create_input_dependency, input_dependency_path
+    from ..conversation.input_dependency_index import TaskInputCapacityExceeded
     try:
         replaces_input_id = ''
         if previous and previous.get('status') == 'pending' and previous.get('scope', {}).get('root_task_id') == row['scope']['root_task_id']:
@@ -482,6 +483,10 @@ def _register_credential_input(agent, scope, row, path, previous):
         with credential_stage('input_rollback'):
             _settle_partial_credential_input(agent, row['input_id'])
             _rollback_credential_row(agent, path, row, previous)
+        if isinstance(exc, TaskInputCapacityExceeded):
+            raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE',
+                '当前任务的待填输入已达上限，这张卡未发送。请先填写或取消已有输入，再单独申请这张卡。',
+                stage='input_registration', diagnostic={'reason_code': 'TASK_INPUT_CAPACITY_EXCEEDED'}) from None
         raise CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE',
             '原任务私人输入未能登记：请检查任务输入容量、状态与存储；未发送卡片。',
             stage='input_registration', diagnostic={'exception_type': type(exc).__name__,
