@@ -2,14 +2,14 @@
 # 模块用途: 守住12-11用户决定：固定脚本、监控都能按大白话找，和 skill_search 同一套打分；中文查询里的少见词
 #   （"周报"）不被"统计/汇总/报告"这类处处都有的词压下去（MiniMax 第 5 轮 s61：周报排在 8 名外，模型重写了一遍）。
 
+import json
+
 import pytest
 
 from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
     WorkflowStore,
 )
 from agent_py_agent.agent.capability.router import CapabilityCard, rank_cards
@@ -66,19 +66,20 @@ def test_scripts_search_finds_the_weekly_report_first(tmp_path, monkeypatch, ide
 def test_scripts_find_removed_workflow_by_name_or_id(tmp_path, monkeypatch, identity):
     agent = _agent(tmp_path, monkeypatch, identity)
     home = agent.home_paths.owner_home_dir
-    definition = WorkflowDefinition(
-        AssetDescriptor("weekly-flow", "workflow", "销售周报"),
-        (WorkflowStepSpec("read", "取数", "script", script_id="weekly"),
-         WorkflowStepSpec("report", "汇总", "agent_task", depends_on=("read",), description="列出本周异常")),
-    )
+    steps = [
+        {"step_id": "read", "name": "取数", "mode": "script", "script_id": "weekly"},
+        {"step_id": "report", "name": "汇总", "mode": "agent_task", "depends_on": ["read"], "description": "列出本周异常"},
+    ]
     store = WorkflowStore(home, workspace_root=agent.effective_workspace_root)
-    store.save_workflow(definition)
-    store.save_workflow(WorkflowDefinition(
-        AssetDescriptor("project-flow", "workflow", "项目周报"), definition.steps,
-    ), target_scope="workspace")
-    WorkflowStore.for_global_admin(tmp_path / "home").save_workflow(WorkflowDefinition(
-        AssetDescriptor("global-flow", "workflow", "全局周报"), definition.steps,
-    ))
+    for root, key, name in (
+        (home, "weekly-flow", "销售周报"),
+        (agent.effective_workspace_root / ".agent", "project-flow", "项目周报"),
+        (tmp_path / "home", "global-flow", "全局周报"),
+    ):
+        path = root / "workflows" / key / "workflow.json"
+        path.parent.mkdir(parents=True)
+        row = AssetDescriptor(key, "workflow", name).to_dict()
+        path.write_text(json.dumps({**row, "steps": steps}), encoding="utf-8")
     path = home / "workflows" / "weekly-flow" / "workflow.json"
     before = path.read_bytes()
 
@@ -98,7 +99,7 @@ def test_scripts_find_removed_workflow_by_name_or_id(tmp_path, monkeypatch, iden
     assert hit["read_only"] is True and hit["workflow_id"] == "weekly-flow"
     assert "已去掉的工作流" in hit["note"] and "pre_script" in hit["note"]
     for row in results.values():
-        assert row["read_only"] is True and row["steps"] == [step.to_dict() for step in definition.steps]
+        assert row["read_only"] is True and row["steps"] == steps
     missing = find("weekly-flow-old")
     assert missing["status"] == "not_found" and "没有这个工作流" in missing["note"]
     assert "工作流已去掉" in missing["note"] and "固定脚本" in missing["note"] and "监控" in missing["note"]

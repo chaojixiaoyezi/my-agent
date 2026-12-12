@@ -36,7 +36,7 @@ from ..assets.descriptor import (
     execution_definition_ref,
 )
 from ..assets.lookup import asset_page
-from ..assets.revision_history import blob_get, delete_draft, get_draft, latest_version, save_draft
+from ..assets.revision_history import delete_draft, read_script_repair, save_script_repair
 from ..assets.script_effects import (
     SCRIPT_EFFECTS_KEY,
     SCRIPT_SAVE_EFFECTS,
@@ -201,6 +201,8 @@ def _validate_scripts_params(tool, params):
             f"参数不符合 scripts Schema（问题字段：{paths}）：object 请传真实对象如 {{}}、array 请传真实数组如 []，"
             "动作仅限 find/view/save/run/delete，删除未声明字段后重试。"
         )
+        if isinstance(schema_params, dict) and {"version", "pinned_version", "expected_script_pin"} & schema_params.keys():
+            advice = '固定脚本已取消历史版本选择，未执行。请去掉版本参数，用 scripts(action="view") 核对当前脚本后再 run。'
         return _outcome(
             "scripts",
             {
@@ -946,10 +948,6 @@ def _runtime_error_message(
         cause = str(failure.get("message") or failure.get("exception_type") or code)[:300]
         stage = "投递受理" if escalation.get("effect_basis") == "delivery_unverified" else "宿主处理"
         return f'脚本 "{script_id}" 已启动，{stage}时出错（{cause}）。请先核实业务结果和投递状态，勿直接重跑。'
-    if code == "DATASOURCE_MISSING":
-        return f'脚本关联的数据源缺失："{script_id}" 绑定的旧数据源不可用，脚本未启动。请核查数据源配置或改写脚本。'
-    if code == "DATASOURCE_EMPTY":
-        return f'脚本关联的数据源为空："{script_id}" 绑定的数据源当前无可用数据，脚本未启动。'
     if code == "ASSET_DISABLED_BY_OWNER":
         hint = (escalation.get("execution_error") or {}).get("next_action") or "该固定脚本已被停用，未启动。"
         return f'脚本已停用："{script_id}" 当前处于停用状态。{hint}'
@@ -1017,12 +1015,13 @@ def execute_fixed_script(
     authority_check: Any = None,
     explicit_credential_ref: str | None = None,
     offline_test: bool = False,
+    scheduled_script: tuple[str, str, str] | None = None,
 ) -> tuple[ScriptRunResult, dict[str, object]]:
     """执行固定脚本并返回 (ScriptRunResult, 扩展回执字典)。"""
     from ..assets.delivery_contracts import AssetDisabledError
     from ..user_space.task_credential_groups import resolve_execution_credential
     from ..user_space.task_credential_storage import CredentialInputError
-    from ..workflows.datasource_runtime import run_script_with_datasources
+    from ..workflows.datasource_runtime import run_bound_script
     from ..workflows.models import payload
     from ..workflows.script_runner import (
         ScriptCredentialLease,
@@ -1111,6 +1110,19 @@ def execute_fixed_script(
     old = _read_run_definition(active_store, resolved_home, resolved_ws, script_id)
     if isinstance(old, tuple):
         return old
+
+    launch_scope = contextlib.nullcontext()
+    if scheduled_script is not None:
+        from ..workflows.datasource_runtime import bind_script_execution_record
+
+        if targets or explicit_credential_ref:
+            return _prestart_error(
+                "CREDENTIAL_NOT_AUTHORIZED", "定时直接执行不接受交互凭据，脚本未启动。请在监控上绑定凭据。"
+            )
+        # 调度已按本轮定义登记副作用，授权后只允许执行相同作用域与内容的当前记录。
+        if scheduled_script != (script_id, old.get("source_scope", "owner"), execution_definition_ref(old, kind="script")):
+            return _prestart_error("SCRIPT_REVISION_DRIFT", "固定脚本在调度后已变化，未启动。请核对当前脚本后重试。")
+        launch_scope = bind_script_execution_record(resolved_home, script_id, resolved_ws, old)
 
     if old.get("enabled", True) is False:
         err = AssetDisabledError("script", script_id, scope_layer=old.get("scope_layer", "owner"))
@@ -1351,15 +1363,16 @@ def execute_fixed_script(
         run_options = {"require_json_output": False, "offline_test": True, "record_summary": False}
 
     try:
-        raw = run_script_with_datasources(
-            resolved_home,
-            script_id,
-            clean_inputs,
-            runner=exec_runner,
-            workspace_root=resolved_ws,
-            timeout_seconds=timeout_seconds,
-            options=run_options,
-        )
+        with launch_scope:
+            raw = run_bound_script(
+                resolved_home,
+                script_id,
+                clean_inputs,
+                runner=exec_runner,
+                workspace_root=resolved_ws,
+                timeout_seconds=timeout_seconds,
+                options=run_options,
+            )
     except ToolCancelled as exc:
         if getattr(exc, "script_result", None) is not None:
             cancelled_res, cancelled_details = _project_raw_result(exc.script_result)
@@ -1426,12 +1439,10 @@ def _record_repair_proposal(tool, params, old, refusal):
         refusal.data.update(staged=False, published=False,
             error='此脚本已有另一份修改或暂时无法核实其状态，本轮未覆盖原脚本或草稿。请先核对已有修改。')
         return
-    latest = latest_version(home, 'script', script_id)
     payload = {'repair_job_id': run['job_id'], 'repair_run_id': claim.run_id,
                'base_revision': old['revision'], 'base_logic': _logic_ref(old),
                'options': {key: params[key] for key in ('description', SCRIPT_EFFECTS_KEY, 'interpreter', 'timeout_seconds') if key in params}}
-    draft = save_draft(home, 'script', script_id, payload=payload, code=params['code'].encode(),
-                       base_version=latest['version'] if latest else None)
+    draft = save_script_repair(home, script_id, payload, params['code'])
     repo.record_script_repair(claim, {'state': 'staged', 'script_id': script_id,
         'payload_blob': draft['payload_blob'], 'code_sha256': draft['code_sha256']})
     message = '本轮没有修改权限，原脚本未变，修改已暂存。系统会请用户决定，请结束本轮，不要重跑、重复发消息或另建脚本。'
@@ -1439,12 +1450,10 @@ def _record_repair_proposal(tool, params, old, refusal):
 
 
 def _repair_draft(home, script_id):
-    draft = get_draft(home, 'script', script_id)
-    if draft and draft.get('payload_blob'):
-        payload = json.loads(blob_get(home, draft['payload_blob']) or b'{}')
-        if (isinstance(payload, dict) and payload.get('repair_job_id') and payload.get('repair_run_id')
-                and isinstance(payload.get('options'), dict) and payload['options'].get('description')):
-            return draft, payload
+    draft, payload = read_script_repair(home, script_id)
+    if (payload.get('repair_job_id') and payload.get('repair_run_id')
+            and isinstance(payload.get('options'), dict) and payload['options'].get('description')):
+        return draft, payload
     return draft, {}
 
 
@@ -1529,12 +1538,12 @@ def _decide_repair(tool, script_id, decision, old):
                         or not old or old.get('scope_layer', 'owner') != 'owner'
                         or old['revision'] != payload.get('base_revision') or _logic_ref(old) != payload.get('base_logic')):
                     _reject_repair('ASSET_REVISION_CONFLICT', '脚本或暂存的修改已经变化，未覆盖。请查看当前脚本，重新核对后再修改。')
-                code = blob_get(tool.owner_home, draft['code_sha256'])
+                code = draft['code']
                 if not code:
                     _reject_repair('ASSET_HISTORY_BLOB_MISSING', '暂存代码缺失，未修改。请查看当前脚本并重新提出修改。')
                 options = payload['options']
                 with description_scope(tool.owner_home, 'script', script_id, options['description']):
-                    saved = tool._save({**options, 'script_id': script_id, 'code': code.decode(),
+                    saved = tool._save({**options, 'script_id': script_id, 'code': code,
                                         'expected_revision': payload['base_revision']}, old)
                 updated = repo.resume_job(job_id, expected_version=None, repair_decision=action,
                                           expected_repair=repair)
@@ -1553,9 +1562,7 @@ def _decide_repair(tool, script_id, decision, old):
     if repair.get('payload_blob'):
         # 调用方已持有脚本的管理写锁。绝不能删掉后来的草稿，清理失败也不退回已提交的决定。
         try:
-            current = get_draft(tool.owner_home, 'script', script_id) or {}
-            if current.get('payload_blob') == repair['payload_blob']:
-                delete_draft(tool.owner_home, 'script', script_id)
+            delete_draft(tool.owner_home, 'script', script_id, expected=repair)
         except (OSError, ValueError) as exc:
             result['warning'] = f'决定已生效，旧草稿清理失败（{type(exc).__name__}），无需重新确认。'
     return result
@@ -1586,6 +1593,7 @@ class ScriptsTool(BaseTool):
         self.workspace_root, self.workspace_root_provider = workspace_root, workspace_root_provider
         self.runner_options_provider = runner_options_provider
         self.run_params_provider = run_params_provider
+        self.scheduled_script = None
 
     def _change_approval(self, params, action):
         if not callable(self.run_params_provider):
@@ -1833,6 +1841,7 @@ class ScriptsTool(BaseTool):
                 authority_check=auth_check,
                 explicit_credential_ref=params.get("credential_ref"),
                 offline_test=params.get("test_mode") == "offline",
+                scheduled_script=self.scheduled_script,
             )
             envelope: dict[str, object] = {
                 "ok": run_res.ok,
@@ -1928,7 +1937,7 @@ class ScriptsTool(BaseTool):
                 "name": str(prior.get("name") or script_id),
                 "summary": desc_text[:200] if desc_text else str(prior.get("summary") or ""),
                 "access_targets": list(prior.get("access_targets") or []),
-                "data_sources": list(prior.get("data_sources") or []),
+                "data_sources": [],
                 "credential_refs": list(prior.get("credential_refs") or []),
                 "io_contract": dict(prior.get("io_contract") or {}),
                 "tags": list(prior.get("tags") or []),

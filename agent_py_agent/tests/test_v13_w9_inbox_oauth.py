@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import v13_w9_datasources as ds
+from agent_py_agent.agent.business_spaces import v13_w9_common as common
 from agent_py_agent.agent.business_spaces import v13_w9_inbox_oauth as inbox
 from agent_py_agent.agent.gateway_parts import business_api as api
 from agent_py_agent.agent.gateway_parts.remote_push_service import (
@@ -101,7 +101,7 @@ def unit_env(tmp_path, monkeypatch):
     enabled = [True]
     context = api.bind_business_context(host, authorize=lambda action, facts: enabled[0], subject_id='unit-user')
     store = UnitStore()
-    monkeypatch.setattr(ds, '_w9_store', lambda call: store)
+    monkeypatch.setattr(common, '_w9_store', lambda call: store)
     now, provider, jobs = [time.time()], [None], []
 
     # LLM: 此端口仅记录结构化事实；不能算作真实模型任务生命周期验收。
@@ -149,14 +149,6 @@ def _signed(secret, owner, now):
     signature = hmac.digest(secret.encode(), f'{stamp}.{nonce}.{hashlib.sha256(raw).hexdigest()}'.encode(), 'sha256').hex()
     return raw, {'X-Agent-Push-Token': secret, 'X-Agent-Timestamp': stamp,
                  'X-Agent-Nonce': nonce, 'X-Agent-Signature': signature}
-
-
-# LLM: 本模块验证配置与 Vault，不测试 SQLite 磁盘 IO；显式内存规格仍沿原生保存链。
-# 函数用途: 保存一条测试数据源。
-def _datasource(env, identifier='unit-source'):
-    store = ds.w9_datasource_store(env.call('datasources.create'))
-    store.save_datasource({'datasource_id': identifier, 'kind': 'sqlite', 'title': '测试连接', 'database_path': ':memory:'})
-    return identifier
 
 
 # LLM: 应用 URL 是合成输入，不发起网络。
@@ -262,123 +254,6 @@ def test_oauth_app_delete(unit_env):
     assert inbox.delete_oauth_app(call)['deleted'] is True
     with pytest.raises(HostAPIError, match='RESOURCE_NOT_FOUND'):
         inbox.get_oauth_app(unit_env.call('oauth.app.get', {'connector_type': 'unit'}))
-
-
-# LLM: 用持久 verifier 计算真实 challenge，不只测 S256 标签。
-# 函数用途: 验证 PKCE URL、state 绑定与期限。
-def test_oauth_start_builds_pkce_url_and_stores_state(unit_env):
-    identifier = _datasource(unit_env)
-    _oauth_app(unit_env)
-    call = unit_env.call('oauth.start', {'connector_type': 'unit', 'datasource_id': identifier})
-    result = inbox.oauth_start(call)
-    state = unit_env.store.get('oauth_states', result['state'])
-    query = parse_qs(urlsplit(result['authorize_url']).query)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(state['code_verifier'].encode()).digest()).decode().rstrip('=')
-    assert query['state'] == [result['state']]
-    assert query['code_challenge'] == [challenge]
-    assert query['code_challenge_method'] == ['S256'] and query['custom'] == ['kept']
-    assert state['owner_id'] == call.owner_id and state['datasource_id'] == identifier
-    assert state['used'] is False and state['code_verifier'] not in repr(result)
-    assert inbox.oauth_start(call) == result
-    from datetime import datetime
-    assert datetime.fromisoformat(result['expires_at']).timestamp() == pytest.approx(unit_env.now[0] + 600)
-
-
-# LLM: provider 仅替换网络边界，Vault 保存读取仍为真实加密实现。
-# 函数用途: 验证单次交换、重放和敏感值不进记录。
-def test_oauth_complete_exchanges_once_and_stores_tokens_in_vault(unit_env, monkeypatch):
-    monkeypatch.setenv('W9_TEST_OAUTH_SECRET', 'synthetic-app-secret')
-    identifier = _datasource(unit_env)
-    _oauth_app(unit_env)
-    started = inbox.oauth_start(unit_env.call('oauth.start', {'connector_type': 'unit', 'datasource_id': identifier}))
-    calls = []
-
-    # LLM: 先检查 state 耐久变 used，再返回合成响应。
-    # 函数用途: 记录 provider 请求。
-    def exchange_code(*, token_url, client_id, client_secret, code, code_verifier, redirect_uri):
-        assert unit_env.store.get('oauth_states', started['state'])['used'] is True
-        calls.append({'code': code, 'client_secret': client_secret, 'code_verifier': code_verifier})
-        return {'access_token': 'synthetic-access-token', 'refresh_token': 'synthetic-refresh-token'}
-
-    unit_env.provider[0] = SimpleNamespace(exchange_code=exchange_code)
-    call = unit_env.call('oauth.complete', {'state': started['state'], 'code': 'synthetic-code'})
-    result = inbox.oauth_complete(call)
-    assert result['connected'] is True and result['datasource_id'] == identifier
-    assert inbox.oauth_complete(call) == result
-    assert len(calls) == 1 and calls[0]['client_secret'] == 'synthetic-app-secret'
-    assert ds.w9_datasource_store(call).resolve_secret(result['credential_ref'])['access_token'] == 'synthetic-access-token'
-    for text in (repr(unit_env.store.records), repr(unit_env.store.receipts), repr(result)):
-        assert 'synthetic-access-token' not in text and 'synthetic-app-secret' not in text
-    assert calls[0]['code_verifier'] not in repr(unit_env.store.receipts)
-    with pytest.raises(HostAPIError, match='STATE_CONFLICT'):
-        inbox.oauth_complete(replace(call, idempotency_key='different-complete-key'))
-    assert len(calls) == 1
-
-
-# LLM: provider 失败后 state 不可复用；未绑定 provider 不提前消费。
-# 函数用途: 验证 provider 门和失败状态不可逆。
-def test_oauth_failed_exchange_consumes_state_and_provider_gate_does_not(unit_env, monkeypatch):
-    monkeypatch.setenv('W9_TEST_OAUTH_SECRET', 'synthetic-app-secret')
-    identifier = _datasource(unit_env)
-    _oauth_app(unit_env)
-    started = inbox.oauth_start(unit_env.call('oauth.start', {'connector_type': 'unit', 'datasource_id': identifier}))
-    call = unit_env.call('oauth.complete', {'state': started['state'], 'code': 'synthetic-code'})
-    with pytest.raises(HostAPIError, match='HOST_NOT_READY'):
-        inbox.oauth_complete(call)
-    assert unit_env.store.get('oauth_states', started['state'])['used'] is False
-    calls = []
-
-    # LLM: 异常带合成敏感值，公开异常只能保留固定码。
-    # 函数用途: 模拟 provider 连接失败。
-    def exchange_code(*, token_url, client_id, client_secret, code, code_verifier, redirect_uri):
-        calls.append(code)
-        raise RuntimeError('synthetic-sensitive-error')
-
-    unit_env.provider[0] = SimpleNamespace(exchange_code=exchange_code)
-    with pytest.raises(HostAPIError, match='HOST_NOT_READY') as failed:
-        inbox.oauth_complete(call)
-    assert 'synthetic-sensitive-error' not in str(failed.value)
-    assert unit_env.store.get('oauth_states', started['state'])['used'] is True
-    with pytest.raises(HostAPIError, match='STATE_CONFLICT'):
-        inbox.oauth_complete(call)
-    assert len(calls) == 1
-
-
-# LLM: 无效、过期或已用 state 不得调用 provider。
-# 函数用途: 验证单次消费边界。
-@pytest.mark.parametrize('mode', ['unknown', 'expired', 'used', 'other_owner'])
-def test_oauth_state_conflicts(unit_env, mode):
-    identifier = _datasource(unit_env)
-    _oauth_app(unit_env)
-    started = inbox.oauth_start(unit_env.call('oauth.start', {'connector_type': 'unit', 'datasource_id': identifier}))
-    state = started['state']
-    if mode == 'unknown':
-        state = 'unknown-state'
-    elif mode == 'expired':
-        unit_env.now[0] += 601
-    elif mode == 'used':
-        unit_env.store.records['oauth_states'][state]['used'] = True
-    else:
-        unit_env.store.records['oauth_states'][state]['owner_id'] = 'local/other'
-    unit_env.provider[0] = SimpleNamespace(exchange_code=lambda: pytest.fail('provider must not run'))
-    with pytest.raises(HostAPIError, match='STATE_CONFLICT'):
-        inbox.oauth_complete(unit_env.call('oauth.complete', {'state': state, 'code': 'synthetic-code'}))
-
-
-# LLM: 无绑定不自动签发，刷新沿原轮换逻辑。
-# 函数用途: 验证绑定刷新与即时过期。
-def test_refresh_push_token_rotates_bound_token_or_404(unit_env):
-    identifier = _datasource(unit_env)
-    call = unit_env.call('datasources.refresh_push_token', {'datasource_id': identifier, 'grace_hours': 0})
-    with pytest.raises(HostAPIError, match='RESOURCE_NOT_FOUND'):
-        inbox.refresh_push_token(call)
-    minted = inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'bound', 'datasource_id': identifier}))
-    refreshed = inbox.refresh_push_token(call)
-    assert refreshed['token']['datasource_id'] == identifier
-    assert refreshed['token']['token_id'] != minted['token']['token_id']
-    raw, headers = _signed(minted['secret'], call.owner_id, unit_env.now[0])
-    with pytest.raises(RemotePushError, match='REMOTE_PUSH_TOKEN_INVALID'):
-        authenticate_push(unit_env.root / 'remote_push', raw, headers, '127.0.0.1', unit_env.now[0])
 
 
 # LLM: 另一 owner 即使知道指纹也不能操作。
@@ -519,60 +394,6 @@ def test_wire_mint_push_last_used_rotate_revoke(native_http):
     assert status == 200 and other['data']['items'] == []
 
 
-# LLM: App 配置、PKCE、provider 门和 Vault 回执都经真实分派器；只替换外网 provider。
-# 函数用途: 验证 OAuth HTTP 闭环及同 owner 单次消费。
-def test_wire_oauth_and_refresh_bound_token(native_http, monkeypatch):
-    space_id = _wire_space(native_http)
-    # SaaS 连接规格不需要本地数据库文件或外网探测。
-    status, source = _business(native_http, 'datasources.create', {'space_id': space_id,
-        'datasource_id': 'oauth-source', 'name': 'OAuth连接', 'kind': 'https'}, 'wire-source-key-0001')
-    assert status == 200, source
-    params = {'connector_type': 'wire', 'client_id': 'synthetic-client',
-        'client_secret_ref': 'env:W9_WIRE_OAUTH_SECRET', 'authorize_url': 'https://auth.example.test/auth',
-        'token_url': 'https://auth.example.test/token', 'redirect_uri': 'http://localhost/callback'}
-    monkeypatch.setenv('W9_WIRE_OAUTH_SECRET', 'synthetic-wire-app-secret')
-    status, app = _business(native_http, 'oauth.app.upsert', params, 'wire-app-key-0001')
-    assert status == 200, app
-    assert app['data']['app']['has_secret'] is True
-    status, read = _business(native_http, 'oauth.app.get', {'connector_type': 'wire'})
-    assert status == 200 and read['data'] == app['data']
-    status, started = _business(native_http, 'oauth.start',
-        {'connector_type': 'wire', 'datasource_id': 'oauth-source'}, 'wire-start-key-0001')
-    assert status == 200, started
-    state = started['data']['state']
-    status, unbound = _business(native_http, 'oauth.complete', {'state': state, 'code': 'synthetic-code'},
-                              'wire-complete-key-0001')
-    assert status == 503 and unbound['error']['code'] == 'HOST_NOT_READY'
-    calls = []
-
-    # LLM: 仅 provider 网络边界是合成输入，不替换存储或网关行为。
-    # 函数用途: 返回合成 OAuth token。
-    def exchange_code(*, token_url, client_id, client_secret, code, code_verifier, redirect_uri):
-        assert client_secret == 'synthetic-wire-app-secret'
-        calls.append(code)
-        return {'access_token': 'synthetic-wire-access-token'}
-
-    native_http[1].business_v13_providers['oauth_http'] = SimpleNamespace(exchange_code=exchange_code)
-    complete_params = {'state': state, 'code': 'synthetic-code'}
-    status, completed = _business(native_http, 'oauth.complete', complete_params, 'wire-complete-key-0001')
-    assert status == 200 and completed['data']['connected'] is True, completed
-    status, replay = _business(native_http, 'oauth.complete', complete_params, 'wire-complete-key-0001')
-    assert status == 200 and replay['data'] == completed['data'] and len(calls) == 1
-    status, reused = _business(native_http, 'oauth.complete', complete_params, 'wire-other-complete-key')
-    assert status == 409 and reused['error']['code'] == 'STATE_CONFLICT'
-    status, missing = _business(native_http, 'datasources.refresh_push_token', {'datasource_id': 'oauth-source'},
-                               'wire-refresh-missing-key')
-    assert status == 404 and missing['error']['code'] == 'RESOURCE_NOT_FOUND'
-    status, minted = _business(native_http, 'inbox.tokens.mint', {'space_id': space_id,
-        'label': 'bound', 'datasource_id': 'oauth-source'}, 'wire-bound-token-key')
-    assert status == 200, minted
-    status, refreshed = _business(native_http, 'datasources.refresh_push_token',
-        {'datasource_id': 'oauth-source', 'grace_hours': 0}, 'wire-refresh-bound-key')
-    assert status == 200 and refreshed['data']['token']['token_id'] != minted['data']['token']['token_id']
-    status, deleted = _business(native_http, 'oauth.app.delete', {'connector_type': 'wire'}, 'wire-delete-app-key')
-    assert status == 200 and deleted['data']['deleted'] is True
-
-
 # LLM: 同键并发必须只有一次原生副作用与一次 secret-once 响应。
 # 函数用途: 验证并发签发的回执一致性。
 def test_concurrent_mint_commits_one_native_row(unit_env):
@@ -583,67 +404,3 @@ def test_concurrent_mint_commits_one_native_row(unit_env):
     assert results[0]['token']['token_id'] == results[1]['token']['token_id']
     assert sum(result['secret'] != '<redacted>' for result in results) == 1
     assert len(read_push_json(unit_env.root / 'remote_push', 'tokens.json')['tokens']) == 1
-
-
-# LLM: 第一次交换停在真实 provider 边界，第二次不同键不能再次消费同 state。
-# 函数用途: 验证 OAuth 并发单次消费与无嵌套事务等待。
-def test_concurrent_oauth_state_has_one_exchange(unit_env, monkeypatch):
-    monkeypatch.setenv('W9_TEST_OAUTH_SECRET', 'synthetic-app-secret')
-    identifier = _datasource(unit_env)
-    _oauth_app(unit_env)
-    started = inbox.oauth_start(unit_env.call('oauth.start', {'connector_type': 'unit', 'datasource_id': identifier}))
-    entered, release = threading.Event(), threading.Event()
-    calls, results, errors = [], [], []
-
-    # LLM: Event 交错只阻塞网络端口，不在产品中加锁或改变 state。
-    # 函数用途: 保持第一次交换在途。
-    def exchange_code(*, token_url, client_id, client_secret, code, code_verifier, redirect_uri):
-        calls.append(code)
-        entered.set()
-        assert release.wait(10)
-        return {'access_token': 'synthetic-concurrent-token'}
-
-    unit_env.provider[0] = SimpleNamespace(exchange_code=exchange_code)
-    call = unit_env.call('oauth.complete', {'state': started['state'], 'code': 'synthetic-code'})
-
-    # LLM: 线程异常必须交回断言，不让背景失败变成测试成功。
-    # 函数用途: 执行第一次完成。
-    def run():
-        try:
-            results.append(inbox.oauth_complete(call))
-        except Exception as error:
-            errors.append(error)
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    try:
-        assert entered.wait(10)
-        with pytest.raises(HostAPIError, match='STATE_CONFLICT'):
-            inbox.oauth_complete(replace(call, idempotency_key='concurrent-second-complete'))
-    finally:
-        release.set()
-        thread.join(10)
-    assert not thread.is_alive() and not errors
-    assert len(calls) == 1 and len(results) == 1 and results[0]['connected'] is True
-
-
-# LLM: 敏感副作用之前的末核不能被 provider 期间撤权绕过。
-# 函数用途: 验证 provider 返回后撤权阻止 Vault 写入。
-def test_oauth_live_revocation_before_vault_save(unit_env, monkeypatch):
-    monkeypatch.setenv('W9_TEST_OAUTH_SECRET', 'synthetic-app-secret')
-    identifier = _datasource(unit_env)
-    _oauth_app(unit_env)
-    started = inbox.oauth_start(unit_env.call('oauth.start', {'connector_type': 'unit', 'datasource_id': identifier}))
-
-    # LLM: provider 完成即撤权，测试准确覆盖写 Vault 前的观察点。
-    # 函数用途: 返回 token 并撤销实时访问。
-    def exchange_code(*, token_url, client_id, client_secret, code, code_verifier, redirect_uri):
-        unit_env.enabled[0] = False
-        return {'access_token': 'synthetic-revoked-token'}
-
-    unit_env.provider[0] = SimpleNamespace(exchange_code=exchange_code)
-    call = unit_env.call('oauth.complete', {'state': started['state'], 'code': 'synthetic-code'})
-    with pytest.raises(HostAPIError, match='CAPABILITY_DENIED'):
-        inbox.oauth_complete(call)
-    assert not (call.owner_home / 'data' / 'datasource_secrets').exists()
-    assert unit_env.store.get('oauth_states', started['state'])['used'] is True

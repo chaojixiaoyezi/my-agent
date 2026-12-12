@@ -26,6 +26,7 @@ from agent_py_agent.agent.scheduler.repository import (
 )
 from agent_py_agent.agent.scheduler.tool import _skill_refs
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 from agent_py_agent.tests.test_heavy_user_cache_and_recommendation_gate import (
     _await_monitor_badges,
     _CaptureProvider,
@@ -167,7 +168,7 @@ def _heavy_script_case(tmp_path, *, skill_count=20, script_count=60, monitor_cou
     committed = commit_asset_batch(assets, owner_home=home)
     assert committed["committed"] is True and len(committed["items"]) == script_count
     for number in range(monitor_count):
-        monitors.save_monitor_binding(
+        legacy_monitor(
             home, f"monitor-{number}", name=f"监控-{number}", alias=f"job{48 + number}",
             script_ids=[f"fixed-script-{number:03d}"],
             schedule_spec={"kind": "every", "expression": "3600", "enabled": True},
@@ -240,7 +241,7 @@ def _fd_count():
 def test_projection_preserves_source_bytes_and_descriptors(tmp_path):
     agent, _, _, _ = _logical_skill_case(tmp_path, "\u65e5\u62a5")
     home = agent.home_paths.owner_home_dir
-    monitors.save_monitor_binding(home, "binding", name="只读绑定")
+    legacy_monitor(home, "binding", name="只读绑定")
     # 先准备真实只读 SQLite 的 WAL/SHM 设施，再比较包括辅助文件在内的完整树。
     # 持有读连接固定设施寿命，不给投影增加任何生产写入路径。
     index = home / "data/scheduler/history.index.v2.sqlite3"
@@ -264,7 +265,7 @@ def test_corrupt_monitor_badges_do_not_remove_methods(tmp_path):
     agent, _, _, _ = _logical_skill_case(tmp_path, "triage-extra")
     home = agent.home_paths.owner_home_dir
     ScriptStore(home).save_script(AssetDescriptor("keep", "script", "保留方法"), "print(1)\n")
-    monitors.save_monitor_binding(home, "broken")
+    legacy_monitor(home, "broken")
     (home / "data/monitors/broken.json").write_text("[]", encoding="utf-8")
     before = _tree_bytes(home)
     rows = method_descriptors_for_agent(agent)

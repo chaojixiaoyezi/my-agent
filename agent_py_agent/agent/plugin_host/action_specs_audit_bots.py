@@ -38,12 +38,12 @@ def audit_specs():
             "expected_revision": integer(2**63 - 1, 1)}), "manageable_user"),
         _spec("audit_group.owners.list", "read", "audit_group.read", closed({}, page_fields()), "audit_group"),
         _spec("audit_group.assets.summary", "read", "audit_group.read", closed({}, {
-            **owners, **page_fields(), "kind": {"enum": ["monitor", "workflow", "script", "skill"]}}), "audit_group"),
+            **owners, **page_fields(), "kind": {"enum": ["monitor", "script", "skill"]}}), "audit_group"),
         _spec("audit_group.alerts.list", "read", "audit_group.read", closed({}, {
             **filters, "severity": text(32, 1)}), "audit_group"),
         _spec("audit_group.posture.overview", "read", "audit_group.read", closed({}, {**owners, "target_owner": text(128)}), "audit_group"),
         _spec("audit_group.assets.invoke", "async", "audit_group.invoke execute", closed({
-            "source_owner_id": text(128, 1), "kind": {"enum": ["monitor", "monitor_rule", "workflow", "script", "skill"]},
+            "source_owner_id": text(128, 1), "kind": {"enum": ["monitor", "monitor_rule", "script", "skill"]},
             "asset_id": id_schema()}, {"input_params": {"type": "object", "default": {}},
                                       "rule_id": {"type": "string"}}), "audit_group asset"),
     ]

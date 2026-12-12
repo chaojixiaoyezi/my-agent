@@ -97,3 +97,37 @@ def resolve_tool_redirect(snapshot: ToolRuntimeSnapshot, name: str) -> ToolRedir
         del fields["action"]
         required = {k: None for k in required if k in fields}
     return ToolRedirect(name, runtime.model_spec, action, tuple(fields), tuple(required))
+
+
+def retired_datasource_guidance(name: str, arguments: object) -> str:
+    """旧入口不能代为执行脚本，也不能把旧参数或凭据带到新调用。"""
+    if name == "datasources":
+        return "数据源工具已停用，本次未执行。请用固定脚本（scripts）读写专属目录，定时检查用监控（schedule）的 pre_script。"
+    if not isinstance(arguments, dict):
+        return ""
+    if name == "scripts" and (arguments.get("action") in ("update_sources", "record_candidate")
+                              or "data_sources" in arguments or "override_data_sources" in arguments):
+        return "固定脚本（scripts）已停用数据源设置，本次未执行。请用 save 保存代码，run 时用 inputs 传参数、credentials 指定卡片凭据。"
+    if name == "admin_controls" and arguments.get("asset_kind") == "datasource":
+        return "数据源资产已停用，本次未执行。请用固定脚本（scripts）保存处理逻辑，分发时选 asset_kind=script。"
+    return ""
+
+
+def retired_workflow_input(name: str, arguments: object) -> bool:
+    """只认已退役的结构化动作和参数，脚本输入及用户正文保持原样。"""
+    if not isinstance(arguments, dict):
+        return False
+    if name == 'schedule':
+        target = arguments.get('execution_target')
+        return ('workflow_id' in arguments or isinstance(target, dict) and target.get('kind') == 'workflow')
+    if name in ('asset_delivery', 'admin_controls'):
+        return arguments.get('asset_kind') == 'workflow'
+    if name == 'audit_group_invoke_asset':
+        return arguments.get('asset_type') == 'workflow'
+    if name in ('business_activity', 'business_execution', 'business_space'):
+        action = arguments.get('action')
+        params = arguments.get('params')
+        filters = params.get('filter') if isinstance(params, dict) else None
+        return ((isinstance(action, str) and action.startswith(('workflows.', 'workflow_runs.')))
+                or isinstance(filters, dict) and 'workflow_run_id' in filters)
+    return False

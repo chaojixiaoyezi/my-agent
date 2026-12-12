@@ -215,7 +215,8 @@ class SchedulerEventSourceOperations:
 
 
 def _pending_event_keys(job_id, job):
-    if not isinstance(job, Mapping) or job.get("status") != "active":
+    from .monitor_state import retired_workflow
+    if not isinstance(job, Mapping) or job.get("status") != "active" or retired_workflow(job):
         return
     states = job.get("event_source_state")
     if isinstance(states, Mapping):

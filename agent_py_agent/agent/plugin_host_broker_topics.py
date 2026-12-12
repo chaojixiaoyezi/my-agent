@@ -6,9 +6,9 @@ from pathlib import Path
 
 TOPIC_ACTIONS = {'assets_summary': 'assets.list', 'topology': 'assets.topology',
     'recent_tasks': 'telemetry.tasks.list', 'recent_tool_calls': 'telemetry.tool_calls.list',
-    'tool_stats': 'telemetry.tool_stats', 'workflow_runs': 'telemetry.workflows.runs.list',
+    'tool_stats': 'telemetry.tool_stats',
     'workspace_context': 'conversations.threads.workspace.get', 'workspace_assets': 'assets.workspace.list',
-    'datasources': 'datasources.list', 'recordings': 'recorder.sessions.get',
+    'recordings': 'recorder.sessions.get',
     'capability_packages': 'capability_packages.list', 'identity': 'user_space.identity.resolve',
     'background_processes': 'processes.background.list', 'turns': 'conversations.turns.search'}
 
@@ -85,8 +85,7 @@ def asset_topology(home, owner_id, root=None):
     from .assets.script_store import ScriptStore
     from .assets.skill_adapter import list_owner_skill_descriptors
     from .assets.topology import build_asset_topology
-    from .assets.workflow_store import WorkflowStore
-    rows = [*ScriptStore(home).list_scripts(), *WorkflowStore(home).list_workflows(),
+    rows = [*ScriptStore(home).list_scripts(),
             *list_monitor_descriptors(home), *list_owner_skill_descriptors(home)]
     descriptors = [replace(_descriptor(row), owner_id=owner_id) for row in rows]
     result = build_asset_topology(descriptors, root_key=root)
@@ -100,12 +99,8 @@ def asset_topology(home, owner_id, root=None):
 def _project_asset(home, record, original=None):
     if record.get('kind') != 'script' or record.get('missing'):
         return record
-    from .workflows.datasource_runtime import project_script_asset_fields
-    keys = ('script_name', 'summary', 'device_name', 'log_source_name', 'source_bindings', 'source_check')
     source = original or record
-    projection = ({key: source[key] for key in keys} if all(key in source for key in keys)
-                  else project_script_asset_fields(home, source))
-    return {**record, **projection}
+    return {**record, 'script_name': source['name'], 'summary': source.get('summary', '')}
 
 
 # LLM: Skill 路径沿适配器同序发现并核对元数据ID；不把ID当目录，不接受额外根。
@@ -134,7 +129,7 @@ def _query_assets(home, owner_id, action, payload, include_source):
     if action == 'assets.topology':
         return asset_topology(home, owner_id, payload.get('root'))
     kind = payload.get('kind', 'all')
-    if kind not in ('all', 'monitor', 'workflow', 'script', 'skill'):
+    if kind not in ('all', 'monitor', 'script', 'skill'):
         raise ValueError('非法资产类型')
     nodes = asset_topology(home, owner_id)['nodes']
     rows = [row for row in nodes if not row.get('missing') and (kind == 'all' or row['kind'] == kind)]
@@ -150,11 +145,6 @@ def _query_assets(home, owner_id, action, payload, include_source):
         if not include_source:
             return {**row, 'code': '', 'source_redacted': True}
         return {**ScriptStore(home).get_script(row['id']), **row}
-    if kind == 'workflow':
-        from .assets.workflow_store import WorkflowStore
-        from .gateway_parts.plugin_broker_api import public_payload
-        detail = public_payload(WorkflowStore(home).get_workflow(row['id']))
-        return {**detail, **row}
     if kind == 'skill':
         return {**row, 'body_markdown': _skill_body(home, row['id']) if include_source else ''}
     from .assets.monitor_adapter import get_monitor_descriptor
@@ -174,70 +164,15 @@ def _owned_descriptor(payload, owner_id):
     return AssetDescriptor.from_dict(data)
 
 
-# LLM: 工作流绑定按 step_id 合并，保留旧步骤；Skill 绑定走权威 store，不直接改 JSON。
-# 函数用途: 更新工作流步骤或给指定步骤附加 Skill。
-def _bind_workflow(store, payload):
-    from .assets.workflow_store import WorkflowStepSpec
-    if 'skill_id' in payload and 'steps' in payload:
-        raise ValueError('不能混合两种绑定形式')
-    if 'skill_id' in payload:
-        return store.attach_skill_to_step(payload['id'], payload['step_id'], payload['skill_id'])
-    workflow = store.get_workflow(payload['id'])
-    if workflow is None:
-        raise ValueError('工作流不存在')
-    steps = {step.step_id: step for step in workflow.steps}
-    for value in payload['steps']:
-        step = WorkflowStepSpec(**value)
-        steps[step.step_id] = step
-    return store.save_workflow(replace(workflow, steps=tuple(steps.values())))
-
-
 # LLM: 所有变更只委托权威存储；不执行保存的脚本，不维护第二套资产账本。
-# 函数用途: 保存资产、热更新脚本数据源、绑定工作流与监控。
 def mutate_assets(home, owner_id, action, payload):
     from .assets.script_store import ScriptStore
-    from .assets.workflow_store import WorkflowDefinition, WorkflowStepSpec, WorkflowStore
     kind = payload['kind']
-    if action == 'assets.update_sources' and kind == 'script':
-        return ScriptStore(home).update_data_sources(payload['id'], payload['source_id'],
-            query_scope=payload.get('query_scope'), candidate=payload.get('candidate'))
-    if kind == 'monitor' and action in ('assets.save', 'assets.bind'):
-        return _save_monitor(home, owner_id, action, payload)
-    if action == 'assets.bind' and kind == 'workflow':
-        return _bind_workflow(WorkflowStore(home), payload)
-    if action != 'assets.save' or kind not in ('script', 'workflow'):
+    if action != 'assets.save' or kind != 'script':
         raise ValueError('不支持该资产变更')
     descriptor = _owned_descriptor(payload, owner_id)
-    if kind == 'script':
-        options = {key: payload[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds') if key in payload}
-        return ScriptStore(home).save_script(descriptor, payload['code'], **options)
-    steps = tuple(WorkflowStepSpec(**step) for step in payload.get('steps', ()))
-    return WorkflowStore(home).save_workflow(WorkflowDefinition(descriptor, steps, payload.get('body_markdown', '')))
-
-
-# LLM: bind取锁内恢复的绑定快照并携带CAS；投影及保存不持root，refs兼容旧dict，空列表解除绑定，不修改Scheduler。
-# 函数用途: 为监控动态绑定保留名称、计划与其他类型引用。
-def _save_monitor(home, owner_id, action, payload):
-    from .assets import safe_asset_id
-    from .assets.monitor_adapter import get_monitor_descriptor, save_monitor_binding
-    identifier = safe_asset_id(payload['id'])
-    values = {}
-    if action == 'assets.bind':
-        try:
-            old = get_monitor_descriptor(home, identifier, for_update=True)
-        except FileNotFoundError:
-            old = None
-        if old is not None:
-            values = {key: old[key] for key in ('name', 'summary', 'schedule_spec',
-                      'access_targets', 'data_sources', 'credential_refs')}
-            refs = old.get('metadata', {}).get('asset_refs')
-            if not isinstance(refs, dict):
-                refs = old.get('refs') if isinstance(old.get('refs'), dict) else {}
-            values.update({kind + '_ids': refs.get(kind + 's', []) for kind in ('workflow', 'script', 'skill')})
-        # 在保留字段字典建好后携带快照CAS；后续显式请求仍可覆盖版本条件。
-        values['expected_revision'] = old['revision'] if old is not None else 0
-    values.update({key: value for key, value in payload.items() if key not in ('kind', 'id')})
-    return {**save_monitor_binding(home, identifier, **values), 'owner_id': owner_id}
+    options = {key: payload[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds') if key in payload}
+    return ScriptStore(home).save_script(descriptor, payload['code'], **options)
 
 
 # LLM: 复用同一账本与nearest-rank算法；脚本分组只统计scripts/run，分页读全而不截断历史。

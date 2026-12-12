@@ -378,7 +378,7 @@ def test_skill_feedback_remove_and_restore_explicit_human_flow_and_non_learned_r
     arch_rec = _publish_skill(store, "csv-archived-demo")
     exp_rec = _publish_skill(store, "csv-expired-demo")
     cap_rec = _publish_skill(store, "csv-cap-blocked-demo")
-    pinned_rec = _publish_skill(store, "csv-pinned-live")
+    disabled_rec = _publish_skill(store, "csv-disabled-live")
     user_skill_dir = Path(hp.owner_home_dir) / "skills" / "manual-custom"
     user_skill_dir.mkdir(parents=True, exist_ok=True)
     (user_skill_dir / "SKILL.md").write_text("---\nname: manual-custom\ndescription: d\n---\nbody\n", encoding="utf-8")
@@ -426,17 +426,17 @@ def test_skill_feedback_remove_and_restore_explicit_human_flow_and_non_learned_r
     assert expired.error_code == "SKILL_LEARNING_ARCHIVE_EXPIRED"
     assert expired.effect_outcome == "not_started"
 
-    # 上限为 1 且在役全员受 pin 保护时，restore 触发 SKILL_LEARNING_LIMIT_REACHED。
+    # 上限为 1 且在役全员已停用时，restore 触发 SKILL_LEARNING_LIMIT_REACHED。
     with store.state_lock():
         reg = store.load_registry()
         reg, _ = store._transition_archive_locked(reg, arch_rec.name, reason_code="cool_archive")
-        pinned = store.load_registry().skills[pinned_rec.name]
-        pinned_maint = {**pinned.maintenance, "pinned": True}
+        disabled = store.load_registry().skills[disabled_rec.name]
+        disabled_maint = {**disabled.maintenance, "state": "disabled"}
         from dataclasses import replace as _dc_replace
 
         reg2 = store.load_registry()
         store.save_registry(
-            _dc_replace(reg2, skills={**reg2.skills, pinned_rec.name: _dc_replace(pinned, maintenance=pinned_maint)})
+            _dc_replace(reg2, skills={**reg2.skills, disabled_rec.name: _dc_replace(disabled, maintenance=disabled_maint)})
         )
     agent.config.self_learning_max_skills = 1
     limit_err = tool.execute({"action": "restore", "skill_id": f"owner:{cap_rec.name}"})
@@ -453,14 +453,14 @@ def test_skill_feedback_remove_and_restore_explicit_human_flow_and_non_learned_r
             "code": "removed",
             "skill_name": name,
             "version": 1,
-            "sha256": pinned_rec.sha256,
+            "sha256": disabled_rec.sha256,
             "committed": True,
             "outcome": "committed",
             "ledger_appended": False,
             "ledger_error": "OSError",
         },
     )
-    partial = tool.execute({"action": "remove", "skill_id": f"owner:{pinned_rec.name}"})
+    partial = tool.execute({"action": "remove", "skill_id": f"owner:{disabled_rec.name}"})
     assert partial.ok is False
     assert partial.effect_outcome == "unknown"
     assert partial.result_envelope["skill_feedback"]["side_effect_status"] == "partial"

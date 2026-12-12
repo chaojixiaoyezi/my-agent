@@ -1,11 +1,11 @@
 ---
 name: api-onboarding
-description: 从当前 Owner 的接口资料和只读探测结果整理连接配置，再按确认流程注册来源。
+description: 从当前 Owner 的接口资料和只读探测结果整理连接配置，保存为可复用的固定脚本。
 when_to_use: 用户提供新系统 API 文档、截图或明确地址，希望了解如何配置和接入只读接口时。
 tags: API对接, 接口文档, 只读探测, 连接器, 来源配置
 scope: builtin
 risk_level: medium
-tools_required: [read_file, list_files, web_fetch, request_credentials, scripts, datasources]
+tools_required: [read_file, list_files, web_fetch, request_credentials, scripts, schedule]
 ---
 
 # 新系统 API 对接
@@ -42,12 +42,6 @@ python scripts/endpoint_probe.py https://api.example.invalid/health --method HEA
 
 用户补齐 credential_ref 后，通过正式凭据注入工具完成一次已授权只读接口验证，检查真实响应结构和分页；失败保留具体 HTTP 状态或结构化错误，不生成虚假的零命中或健康结论。
 
-草拟 manifest-bound Script，描述输入、输出、访问目标、来源和 credential_ref。脚本须提供 C-SOURCE-REPORT 的 `source_report`：
+使用 `scripts(action="save")` 保存固定脚本，写清用途。运行时用 `inputs` 传非敏感参数，用 `credentials` 指定卡片凭据。可复用的非敏感配置存入脚本专属目录 `MY_AGENT_SCRIPT_DATA_DIR`。
 
-```json
-{"source_report":{"sources":[{"source_id":"example-source","status":"ok","hit_count":1,"http_status":200,"error_code":""}],"discovered_sources":["example-source"],"stage":"probe+fetch"}}
-```
-
-状态仅使用正式枚举 `ok/zero_hits/auth_expired/endpoint_unreachable/not_found/offline/transient_error`；未知、失败和部分覆盖不能变成零条。示例数字不是实测事实。使用描述符 `metadata.source_system` 绑定来源清单，保持来源与 credential_ref 独立；保存前检查当前宿主公开 Schema，不猜尚未可用的接口。
-
-只有用户明确确认且宿主正式入口支持时，才调用 `datasources(action=manifest_register, confirmed=true)` 注册来源；不得直接写宿主清单、不得用确认字段代替用户授权。入口暂不可用就交付草案并明确未注册，不改走旁路。交付当前 Owner 可复用的脚本/工作流准确引用、验证结果和剩余限制，不把草拟、HEAD 探活或预览当成正式业务链路已验证。
+定时检查用监控的 `pre_script`。全部检查成功且无命中时静默退出。有命中时输出摘要，失败或只完成部分检查时输出脱敏诊断，不能把检查失败当作零命中。交付脚本标识、验证结果和剩余限制。

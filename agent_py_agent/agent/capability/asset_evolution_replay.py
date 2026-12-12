@@ -1,6 +1,8 @@
 """确定性依赖回放闸；原始输入仅在临时stage使用，返回结果不含快照正文。"""
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -9,11 +11,52 @@ from ..assets.descriptor import (
     access_target_requires_network,
     output_contract_fields,
 )
-from ..assets.mutation_ledger import evolution_value_hash, query_analysis_blocked
 from ..assets.script_store import ScriptStore
-from ..assets.workflow_store import WorkflowStore
 from ..workflows import ScriptRunner
-from ..workflows.run_store import WorkflowRunStore
+
+
+# LLM: 只解码对象或有界JSON，不解释工具正文的自然语言。
+# 函数用途: 读取结构化回执。
+def evolution_receipt(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and len(value) <= 1048576:
+        try:
+            decoded = json.loads(value)
+            return decoded if isinstance(decoded, dict) else {}
+        except ValueError:
+            pass
+    return {}
+
+
+# LLM: 限深限宽遍历已知回执容器，缺失或坏类型不阻断原工具。
+# 函数用途: 判断本次查询是否被明确阻止分析。
+def query_analysis_blocked(receipt, *, depth=0):
+    if depth > 8:
+        return False
+    value = evolution_receipt(receipt)
+    source = value.get('source_check')
+    health = source.get('query_health') if isinstance(source, dict) else None
+    if isinstance(health, dict) and health.get('analysis_blocked') is True:
+        return True
+    health = value.get('query_health')
+    if isinstance(health, dict) and health.get('analysis_blocked') is True:
+        return True
+    for key in ('result', 'output', 'data', 'receipt', 'escalation_result'):
+        if query_analysis_blocked(value.get(key), depth=depth + 1) if key in value else False:
+            return True
+    for key in ('steps', 'results', 'tool_results'):
+        rows = value.get(key)
+        if isinstance(rows, (list, tuple)) and any(query_analysis_blocked(row, depth=depth + 1) for row in rows[:64]):
+            return True
+    return False
+
+
+# LLM: JSON输出身份不包含原始输入或输出；不接受非有限数值。
+# 函数用途: 给执行快照计算可比较哈希。
+def evolution_value_hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
 # LLM: 只读取正式描述符字段；执行选项与展示投影不进入严格schema。
@@ -36,21 +79,6 @@ def merge_evolution_candidate(name, summary, candidate, existing=None):
     options = {key: candidate.get(key, (existing or {}).get(key, default)) for key, default in
                (('entrypoint', 'main.py'), ('interpreter', 'python3'), ('timeout_seconds', 120))}
     return AssetDescriptor.from_dict(descriptor), options
-
-
-# LLM: 仅扫描有界最近运行窗口，按真实脚本ID和成功状态选最多K份快照；不读其他Owner。
-# 函数用途: 得到依赖工作流最近成功的输入输出对。
-def dependent_replay_samples(owner_home, script_id, *, limit=10, run_window=200):
-    workflows = WorkflowStore(owner_home).list_workflows()
-    dependent_ids = {row.descriptor.id for row in workflows if any(step.script_id == script_id for step in row.steps)}
-    if not dependent_ids:
-        return [], False
-    runs = WorkflowRunStore(owner_home).list_runs(limit=run_window)
-    samples = [step for run in runs if run.workflow_id in dependent_ids for step in run.steps
-               if step.script_id == script_id and step.status == 'succeeded'
-               and not query_analysis_blocked(step.escalation_result)]
-    samples.sort(key=lambda step: step.ended_at, reverse=True)
-    return samples[:limit], True
 
 
 # LLM: 布尔不是整数，合同值类型按JSON语义校验；未知类型已由描述符硬门拒绝。
@@ -76,7 +104,7 @@ def replay_evolution_candidate(owner_home, script_id, code, descriptor, *, optio
     from .skill_learning_publish import SkillLearningGateError
 
     if samples is None:
-        samples, has_dependents = dependent_replay_samples(owner_home, script_id, limit=limit)
+        samples = ()
     selected = list(samples)[:limit]
     network = any(access_target_requires_network(target) for target in descriptor.access_targets)
     if network:

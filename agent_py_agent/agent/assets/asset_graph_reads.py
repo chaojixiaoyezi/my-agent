@@ -11,7 +11,7 @@ from pathlib import Path
 from ..common.nofollow_fs import read_bytes_beneath
 from .asset_description import description_view
 
-ASSET_KINDS = ('monitor', 'workflow', 'script', 'skill')
+ASSET_KINDS = ('monitor', 'script', 'skill')
 # 调度账本 store.json 读取的字节上限（x10 放大夹具约 350 KB）。
 _STORE_MAX_BYTES = 64 * 1024 * 1024
 _QUIET_DELIVERY_MODES = frozenset({'', 'none', 'silent'})
@@ -128,49 +128,6 @@ def monitor_snapshot(view: dict, job: dict) -> dict:
             'uses': view['uses'], 'checks': checks, 'delivery': delivery.get('mode', '')}
 
 
-# LLM: 发布版本号优先（revision_history 无锁只读），没有发布记录时用描述符 version。
-# 函数用途: 返回工作流、固定脚本当前展示用的版本号文本。
-def published_version(owner_home, kind: str, asset_id: str, fallback='') -> str:
-    from .revision_history import peek_latest_version
-
-    try:
-        latest = peek_latest_version(owner_home, kind, asset_id)
-    except (OSError, ValueError):
-        latest = None
-    return str(latest['version']) if latest else str(fallback or '')
-
-
-# LLM: 只读原存储；不存在、隐藏或非 owner 层返回 None。
-# 函数用途: 读取一个 owner 层工作流定义。
-def owner_workflow(owner_home, workflow_id: str):
-    from .workflow_store import WorkflowStore
-
-    try:
-        definition = WorkflowStore(Path(owner_home)).get_workflow(workflow_id)
-    except (OSError, ValueError, KeyError):
-        return None
-    if definition is None or getattr(definition.descriptor, 'scope_layer', 'owner') != 'owner':
-        return None
-    return definition
-
-
-# LLM: 步骤用原 to_dict 形状，画布连线原样；描述块由调用方传入。
-# 函数用途: 生成流程图用的工作流视图。
-def workflow_view(owner_home, definition, block) -> dict:
-    descriptor = definition.descriptor
-    return {'id': descriptor.id, 'name': descriptor.name or descriptor.id,
-            'version': published_version(owner_home, 'workflow', descriptor.id, descriptor.version),
-            'description': description_view(block)['text'], 'steps': [step.to_dict() for step in definition.steps],
-            'edges': [dict(edge) for edge in definition.edges]}
-
-
-# LLM: 只带 W1 约定的步骤字段。
-# 函数用途: 生成 W1 工作流快照。
-def workflow_snapshot(view: dict, summary: str) -> dict:
-    keys = ('step_id', 'name', 'mode', 'script_id', 'skill_ids', 'condition', 'next_step_ids', 'description')
-    return {'id': view['id'], 'name': view['name'], 'version': view['version'], 'summary': summary,
-            'steps': [{key: step.get(key) for key in keys if step.get(key) not in (None, '', [], ())}
-                      for step in view['steps']]}
 
 
 # LLM: 只读原存储；不存在或非 owner 层（全局、工作区）返回 None。记录含代码，供模型理解逻辑。
@@ -223,7 +180,6 @@ def description_states(owner_home) -> list[dict]:
     from .description_scope import skill_description_fields
     from .script_store import ScriptStore
     from .skill_adapter import list_owner_skill_descriptors
-    from .workflow_store import WorkflowStore
 
     home = Path(owner_home).absolute()
     rows = []
@@ -239,14 +195,6 @@ def description_states(owner_home) -> list[dict]:
         for job_id, job in jobs.items():
             add('monitor', job_id, blocks.get(job_id), monitor_logic_version(job))
     except (OSError, ValueError):
-        pass
-    try:
-        workflows = [item.descriptor for item in WorkflowStore(home).list_workflows()
-                     if item.descriptor.scope_layer == 'owner' and item.descriptor.metadata.get('hidden') is not True]
-        blocks = read_asset_blocks(home, 'workflow', [item.id for item in workflows])
-        for descriptor in workflows:
-            add('workflow', descriptor.id, blocks.get(descriptor.id), descriptor.revision)
-    except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
         scripts = [row for row in ScriptStore(home).list_scripts() if row.get('scope_layer', 'owner') == 'owner']

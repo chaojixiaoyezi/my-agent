@@ -21,21 +21,18 @@ from agent_py_agent.agent.assets import asset_usage, usage_store
 from agent_py_agent.agent.assets.asset_description import description_view
 from agent_py_agent.agent.assets.description_scope import description_scope, read_description_blocks
 from agent_py_agent.agent.assets.descriptor import asset_descriptor_from_definition
-from agent_py_agent.agent.assets.revision_history import blob_get, get_draft
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.scheduler.monitor_state import (
     declared_uses,
     monitor_description_block,
-    set_monitor_description,
 )
 from agent_py_agent.agent.scheduler.repository import (
     SchedulerJobCreateRequest,
     SchedulerRepository,
     SchedulerRunFinish,
 )
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -206,9 +203,9 @@ def _items(home, **filters):
 
 
 # 检测 + 自动登记（1x/2x，两类 owner）：门槛、窗口、monitor/tools/tmp 下脚本、文档读取、序列；资产内容原样、R2 描述、
-# 不注入 skill、工作流草稿；监控 uses + 描述追加 + 历史；提示词不变；S4 描述请求；重复运行幂等；多监控复用同内容资产。
+# 不注入 skill；监控 uses + 描述追加 + 历史；提示词不变；S4 描述请求；重复运行幂等；多监控复用同内容资产。
 @pytest.mark.parametrize(("owner_kind", "monitors"), [("local", 1), ("feishu", 1), ("feishu", 2)])
-def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path, backfill, owner_kind, monitors):
+def test_job50_detection_auto_registers_script_and_skill(tmp_path, backfill, owner_kind, monitors):
     built = _build(tmp_path, owner_kind, monitors=monitors, register=True)
     home, owner = built["home"], Path(built["home"].owner_home_dir)
     stats = {row["path"]: row for row in asset_usage.fingerprint_rounds(owner, built["jobs"][0], window_days=3, now=NOW)}
@@ -219,17 +216,14 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
 
     result = ac.refresh_owner_asset_candidates(None, home, now=NOW)
     assert result["executed"] is True and result["partial"] is False, result
-    assert result["new"] == 6 * monitors and result["promoted"] == 6 * monitors, result
+    assert result["new"] == 5 * monitors and result["promoted"] == 5 * monitors, result
     items = _items(home)
-    assert Counter(item["status"] for item in items) == {"auto_promoted": 6 * monitors}
+    assert Counter(item["status"] for item in items) == {"auto_promoted": 5 * monitors}
     per_kind = Counter(item["kind"] for item in items)
-    assert per_kind == {"script": 4 * monitors, "skill": monitors, "workflow": monitors}
+    assert per_kind == {"script": 4 * monitors, "skill": monitors}
     script_paths = {item["evidence"]["path"] for item in items if item["kind"] == "script"}
     assert script_paths == set(SEQUENCE)  # 不含已登记、低于门槛、窗口外、heredoc 与模板
     assert {item["evidence"]["path"] for item in items if item["kind"] == "skill"} == {"monitor/ROUND_PROCEDURE.md"}
-    flow = next(item for item in items if item["kind"] == "workflow")
-    assert [step["path"] for step in flow["evidence"]["sequence"]] == SEQUENCE
-    assert flow["evidence"]["rounds"] >= 3 and flow["rewire"] == {"status": "not_started"}
 
     scripts = ScriptStore(owner)
     expected_ids = {"monitor/run_round.sh": "run_round", "monitor/judge.py": "judge", "tools/rz_search.py": "rz_search",
@@ -247,11 +241,6 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
     assert meta["enabled"] is False and description_view(meta["asset_description"])["text"]
     assert FILES["monitor/ROUND_PROCEDURE.md"] in (owner / "skills" / "round_procedure" / "SKILL.md").read_text()
     assert [path.name for path in (owner / "skills").iterdir() if path.name.startswith("round")] == ["round_procedure"]
-
-    draft = get_draft(owner, "workflow", flow["promoted_asset"]["id"])
-    payload = json.loads(blob_get(owner, draft["payload_blob"]))
-    assert [step["script_id"] for step in payload["steps"]] == ["run_round", "judge", "rz_search", "sum_bundle"]
-    assert all(step["mode"] == "deterministic_script" for step in payload["steps"])
 
     expected_uses = [{"kind": "script", "id": value} for value in ("run_round", "judge", "rz_search", "sum_bundle")]
     for job_id in built["jobs"]:
@@ -271,20 +260,20 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
     assert ac.refresh_owner_asset_candidates(None, home, now=NOW + 60) == {"executed": False, "reason": "not_due"}
     again = ac.run_owner_asset_candidates(home, now=NOW + 60)
     assert again["new"] == 0 and again["promoted"] == 0 and again["declared"] == 0
-    assert len(_items(home)) == 6 * monitors
+    assert len(_items(home)) == 5 * monitors
     assert [path.name for path in (owner / "skills").iterdir() if path.name.startswith("round")] == ["round_procedure"]
 
 
-# 规模（10x，local/main）：60 个候选与设计一致；首拍按每拍登记上限分几拍追平；稳态拍无新增；候选表增长有界。
+# 规模（10x，local/main）：50 个候选与设计一致；首拍按每拍登记上限分几拍追平；稳态拍无新增；候选表增长有界。
 # Gateway 形状（E2E 实测）：会话不记 cwd，轮次在 owner 根下的任务目录 tasks/fixture 里按相对路径跑脚本；S3 每次调用记下
-#   working_dir，S5 自动固化据此找到源文件（此前退避 SOURCE_UNAVAILABLE、工作流草稿永远等不到）；两类 owner 同口径。
+#   working_dir，S5 自动固化据此找到源文件（此前退避 SOURCE_UNAVAILABLE）；两类 owner 同口径。
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
 def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tmp_path, backfill, owner_kind):
     built = _build(tmp_path, owner_kind, register=True, gateway_shape=True)
     home, owner, workspace = built["home"], Path(built["home"].owner_home_dir), built["workspace"]
     result = ac.refresh_owner_asset_candidates(None, home, now=NOW)
-    assert result["promoted"] == 6 and result["blocked"] == 0, result
-    assert Counter(item["status"] for item in _items(home)) == {"auto_promoted": 6}
+    assert result["promoted"] == 5 and result["blocked"] == 0, result
+    assert Counter(item["status"] for item in _items(home)) == {"auto_promoted": 5}
     scripts = ScriptStore(owner)
     for rel, script_id in {"monitor/run_round.sh": "run_round", "monitor/judge.py": "judge",
                            "tools/rz_search.py": "rz_search", "tmp/sum_bundle.py": "sum_bundle"}.items():
@@ -292,10 +281,6 @@ def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tm
     assert FILES["monitor/ROUND_PROCEDURE.md"] in (owner / "skills" / "round_procedure" / "SKILL.md").read_text()
     with closing(sqlite3.connect(usage_store.usage_db_path(owner))) as conn:
         assert {row[0] for row in conn.execute("SELECT DISTINCT cwd FROM usage_invocations")} == {str(workspace)}
-
-
-# agent 能看到有哪些工作流：真实检测链生成的工作流草稿出现在 workflows list 的 drafts 里并标出来源监控；不给 ID 的影子
-#   入口（monitor_workflow_candidate）能把它原样发布成版本 1（S5 草稿可直接发布），再次解析不重复发布；两类 owner 同口径。
 
 
 # 越界读防护：监控每轮按绝对路径调用 owner 根外的脚本，S3 照记内容 sha；scoped owner 的自动固化绝不读入（候选退避
@@ -353,12 +338,12 @@ def test_job50_10x_detection_catches_up_in_bounded_passes(tmp_path, backfill):
     while passes[-1]["partial"] and len(passes) < 10:
         passes.append(ac.run_owner_asset_candidates(home, now=NOW + len(passes)))
     assert not passes[-1]["partial"] and len(passes) <= 6, passes
-    assert sum(item["new"] for item in passes) == 60 and sum(item["promoted"] for item in passes) == 60
+    assert sum(item["new"] for item in passes) == 50 and sum(item["promoted"] for item in passes) == 50
     assert all(item["promoted"] <= 16 for item in passes)
     steady = ac.run_owner_asset_candidates(home, now=NOW + 900)
     assert (steady["new"], steady["promoted"], steady["monitors"], steady["partial"]) == (0, 0, 10, False)
     assert Counter((item["kind"], item["status"]) for item in _items(home)) == {
-        ("script", "auto_promoted"): 40, ("skill", "auto_promoted"): 10, ("workflow", "auto_promoted"): 10}
+        ("script", "auto_promoted"): 40, ("skill", "auto_promoted"): 10}
     with closing(sqlite3.connect(usage_store.usage_db_path(home.owner_home_dir))) as conn:
         assert conn.execute("SELECT sum(length(payload)) FROM asset_candidates").fetchone()[0] < 256 * 1024
     owner = Path(home.owner_home_dir)
@@ -367,13 +352,13 @@ def test_job50_10x_detection_catches_up_in_bounded_passes(tmp_path, backfill):
     assert len(backfill) == 50
 
 
-# 拒绝持久化且永不再提议（同监控与另一个监控）；拒绝的脚本让依赖它的工作流草稿被挡；已固化的候选不能再拒绝。
+# 拒绝持久化且永不再提议（同监控与另一个监控）；已固化的候选不能再拒绝。
 def test_rejected_fingerprint_is_persisted_and_never_proposed_again(tmp_path, backfill):
     built = _build(tmp_path, "feishu", per_day=6)
     home = built["home"]
     detected = ac.run_owner_asset_candidates(home, now=NOW, max_promotions=0)
-    # 未预先登记 registered.py：5 个脚本（含 registered）+ 1 个 skill + 1 个工作流（取轮次最多的序列）。
-    assert detected["new"] == 7 and detected["promoted"] == 0
+    # 未预先登记 registered.py：5 个脚本（含 registered）+ 1 个 skill。
+    assert detected["new"] == 6 and detected["promoted"] == 0
     pending = {item["evidence"]["path"]: item for item in _items(home, status="pending")}
     target = pending["tmp/sum_bundle.py"]
     rejected = ac.reject_candidate(home.owner_home_dir, target["candidate_id"], reason="一次性脚本，不要固化 api_key=sk-live-1234567890abcdef1234",
@@ -409,9 +394,7 @@ def test_rejected_fingerprint_is_persisted_and_never_proposed_again(tmp_path, ba
     sums = [item for item in items if item["evidence"].get("path") == "tmp/sum_bundle.py"]
     assert [(item["status"], item["source_monitor"]["id"]) for item in sums] == [("rejected", built["jobs"][0])]
     assert ScriptStore(Path(home.owner_home_dir)).get_script("sum_bundle") is None
-    flow = next(item for item in items if item["kind"] == "workflow")
-    assert flow["status"] == "pending" and flow["blocked"]["code"] == "SCRIPTS_NOT_PROMOTED"
-    assert flow["blocked"]["retry_after"] > NOW + 1 and result["blocked"] == 1
+    assert result["blocked"] == 0 and all(item["kind"] != "workflow" for item in items)
     promoted = next(item for item in items if item["status"] == "auto_promoted" and item["kind"] == "script")
     with pytest.raises(ac.AssetCandidateError) as caught:
         ac.reject_candidate(home.owner_home_dir, promoted["candidate_id"], actor="agent")
@@ -495,297 +478,3 @@ def test_gateway_and_cli_maintenance_hooks_call_the_candidate_pass(tmp_path, mon
     agent = SimpleNamespace(home_paths=local, root=tmp_path, capability_config_path=str(tmp_path / "missing.yaml"))
     owner_maintenance.maybe_run_cli_owner_maintenance(agent, now=NOW)
     assert order == [("usage", local_id), ("candidates", local_id)]
-
-
-# 预约的整理轮（调度账本里监控自己的活动运行，trigger=workflow_adoption），以及生成提示词时用的证据。
-def _adoption_runs(home):
-    active, errors = _repository(home).active_runs_by_job()
-    assert not errors
-    return [run for run in active.values() if run["trigger"] == "workflow_adoption"]
-
-
-@pytest.fixture
-def evidence(monkeypatch):
-    seen = []
-    real = ac._adoption_prompt
-
-    def capture(job, commands):
-        seen.append(commands)
-        return real(job, commands)
-
-    monkeypatch.setattr(ac, "_adoption_prompt", capture)
-    return seen
-
-
-# 整理轮（agent 自动把监控整理成工作流）：job50 形状（3 天 ×72 轮，脚本 + 同轮重试 + 内联代码 + 查看类模板），
-#   给监控预约一轮整理轮（在监控所在会话、用监控自己的身份跑），证据按样例轮的先后列出固定脚本、原命令、原目录和
-#   退出码分布，写进这一轮的提示词；查看类小工具与早已不跑的脚本（tools/registered.py 只在第一天跑过）不进证据；
-#   同一批命令不再安排。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_monitor_repeating_fixed_scripts_gets_an_adoption_round(tmp_path, backfill, evidence, owner_kind):
-    built = _build(tmp_path, owner_kind, gateway_shape=True)
-    home, job_id = built["home"], built["jobs"][0]
-    result = ac.run_owner_asset_candidates(home, now=NOW)
-    assert result["adoption_runs"] == 1
-    [run] = _adoption_runs(home)
-    assert (run["job_id"], run["thread_id"], run["status"], run["use_llm"]) == (job_id, built["threads"][0], "queued", True)
-    assert run["tool"] is None and run["execution_target"] is None and run["precheck"] is None
-    assert run["creator"] == _repository(home).get_job(job_id)["creator"]
-    [commands] = evidence
-    assert {item["kind"] for item in commands} == {"script"} and [item["path"] for item in commands] == SEQUENCE
-    expected = Counter(str(code) for day in range(3) for position in range(72)
-                       for command, code in _round_calls(0, day, position) if command.endswith("run_round.sh"))
-    first = commands[0]
-    assert first["command"] == "cd monitor && bash run_round.sh" and first["working_dir"] == str(built["workspace"])
-    assert first["exit_codes"] == dict(expected) and first["rounds"] == 216
-    assert commands[1]["command"] == "python3 monitor/judge.py --round 71"
-    prompt = run["prompt"]
-    assert f"job_id={job_id}" in prompt and "workflows save" in prompt and "ok_exit_codes" in prompt
-    assert "schedule update" in prompt and "不能写死" in prompt and "不要执行这个监控原来的巡检业务" in prompt
-    positions = [prompt.index(item["command"]) for item in commands]
-    assert positions == sorted(positions) and f"工作目录：{built['workspace']}；最近 216 轮都在跑" in prompt
-    assert ac.run_owner_asset_candidates(home, now=NOW + 60)["adoption_runs"] == 0
-    assert len(_adoption_runs(home)) == 1
-
-
-# 模块命令（命令模板）：证据带原命令；样例轮里没有的固定命令（隔轮才跑）只给统计，提示词里给命令模板。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_monitor_repeating_a_module_command_adopts_with_the_original_command(tmp_path, backfill, evidence, owner_kind):
-    def calls(monitor, day, position):
-        every_other = [("cd job && python3 -m collector --all", 0)] if position % 2 == 0 else []
-        return [(f"cd job && python3 -m checker --round {day * 72 + position}", 10 if position % 4 else 0),
-                *every_other, ("ls -la job/state", 0), ("git status --short", 0), ("date +%s", 0)]
-
-    built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
-    [run] = _adoption_runs(built["home"])
-    [[command, collector]] = evidence
-    assert command["kind"] == "template" and command["command"] == "cd job && python3 -m checker --round 215"
-    assert command["exit_codes"] == {"0": 54, "10": 162} and command["working_dir"] == str(built["workspace"])
-    assert (collector["command"], collector["rounds"], collector["exit_codes"]) == ("", 108, {"0": 108})
-    assert collector["working_dir"] == str(built["workspace"])
-    assert "1. cd job && python3 -m checker --round 215" in run["prompt"] and "退出码分布：0:54 次，10:162 次" in run["prompt"]
-    assert f"2. （最近一轮里没取到原命令，命令模板 {collector['path']}）" in run["prompt"]
-
-
-# 真实数据 pycron 形状：固定命令只在纯工具规则里跑（模型规则只看日志）不整理；模型规则自己跑同一条命令时才整理，
-#   证据只算模型规则的轮次，整理轮用这条模型规则，来源是监控所在会话。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_fixed_commands_of_tool_rules_do_not_adopt(tmp_path, backfill, evidence, owner_kind):
-    command = "cd pycron && python3 -m pytest -q > pycron/last.log 2>&1; echo PYTEST_EXIT=$?"
-    every = {"kind": "every", "every_seconds": 3600, "anchor_at": NOW - 10 * 86400, "timezone": "UTC"}
-    rules = [{"id": "tests", "name": "跑测试", "enabled": True, "use_llm": False, "schedule": every,
-              "tool": {"name": "run_command", "arguments": {"command": command}}},
-             {"id": "notify", "name": "失败通知", "enabled": True, "use_llm": True, "schedule": every,
-              "prompt": "读 pycron/last.log，失败就通知。"}]
-    llm_runs_it = {"on": False}
-
-    def calls(monitor, day, position):
-        notify = [(command, 0)] if llm_runs_it["on"] else [("tail -3 pycron/last.log", 0)]
-        return {"tests": [(command, 0)], "notify": notify}
-
-    built = _build(tmp_path / "tool", owner_kind, gateway_shape=True, calls=calls, rules=rules, per_day=24)
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 0
-    assert _adoption_runs(built["home"]) == [] and evidence == []
-    llm_runs_it["on"] = True
-    built = _build(tmp_path / "llm", owner_kind, gateway_shape=True, calls=calls, rules=rules, per_day=24)
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
-    [run] = _adoption_runs(built["home"])
-    [[item]] = evidence
-    # 整理轮沿这条规则原来的执行方式（这里是独立线程），来源仍是监控所在会话。
-    assert (run["origin_thread_id"], run["rule_id"], item["command"]) == (built["threads"][0], "notify", command)
-    assert item["rounds"] == 72 and item["exit_codes"] == {"0": 72}
-
-
-# "长期"：同一批固定命令要整个观察窗口都在跑。只在最后一天才开始跑（刚建或刚改流程）的不整理；早就不跑的也不整理。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_young_or_stopped_procedures_do_not_adopt(tmp_path, backfill, evidence, owner_kind):
-    def calls(monitor, day, position):
-        young = [("cd job && python3 -m checker --new", 0)] if day == 2 else []
-        stopped = [("cd job && python3 -m checker --old", 0)] if day == 0 else []
-        return [*young, *stopped, ("date +%s", 0)]
-
-    built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 0
-    assert _adoption_runs(built["home"]) == []
-    # 同一份数据，窗口改成 1 天（用户可配）时最后一天的新流程已攒满窗口。
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW + 60, window_days=1)["adoption_runs"] == 1
-    assert len(_adoption_runs(built["home"])) == 1
-    assert [[item["command"] for item in commands] for commands in evidence] == [["cd job && python3 -m checker --new"]]
-
-
-# 样例轮的原命令读不到（索引超时或已清理）时先不排，下一拍再试；第 3 次仍读不到就只带统计照排。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_adoption_round_waits_for_the_command_text_then_uses_statistics(tmp_path, backfill, evidence, owner_kind,
-                                                                        monkeypatch):
-    def calls(monitor, day, position):
-        return [(f"cd job && python3 -m checker --round {day * 72 + position}", 0), ("date +%s", 0)]
-
-    built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
-    monkeypatch.setattr(ac, "_production_calls", lambda *args, **kwargs: None)
-    states = []
-    for offset in (0, 60, 120):
-        states.append((ac.run_owner_asset_candidates(built["home"], now=NOW + offset)["adoption_runs"],
-                       len(_adoption_runs(built["home"]))))
-    assert states == [(0, 0), (0, 0), (1, 1)]
-    [[item]] = evidence
-    assert item["command"] == "" and item["rounds"] == 216 and item["working_dir"] == str(built["workspace"])
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW + 180)["adoption_runs"] == 0
-
-
-# E2E 实测的 TUI Gateway 形状：每轮在自己的临时目录（owner 根下 runs/<日期>/<轮次摘要>，会被清理）里跑，命令 cd 到绝对
-#   路径。各轮目录不同时证据不给目录（也不用样例轮的目录），提示词写明各轮不同、步骤不写 working_dir；同一目录占多数、
-#   只有个别轮在别处时照给这个目录。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_adoption_evidence_drops_a_working_dir_that_changes_every_round(tmp_path, backfill, evidence, owner_kind):
-    job = tmp_path / "orders" / "job"
-
-    def calls(monitor, day, position):
-        return [(f"cd {job} && python3 -m checker --round {day * 72 + position}", 0), ("date +%s", 0)]
-
-    def own_dir(home, workspace, run_id, begin):
-        return (Path(home.owner_home_dir) / "runs" / datetime.fromtimestamp(begin).date().isoformat()
-                / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:24])
-
-    built = _build(tmp_path / "per_round", owner_kind, gateway_shape=True, calls=calls, round_cwd=own_dir)
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
-    [run] = _adoption_runs(built["home"])
-    [[item]] = evidence
-    assert item["command"] == f"cd {job} && python3 -m checker --round 215"
-    assert (item["working_dir"], item["working_dirs"], item["rounds"]) == ("", 216, 216)
-    assert str(Path(built["home"].owner_home_dir) / "runs") not in run["prompt"]
-    assert "工作目录：各轮不同（216 个，多是每轮自己的临时目录，过后会被清理），步骤不要写 working_dir" in run["prompt"]
-    rounds = iter(range(1000))
-
-    def mostly_fixed(home, workspace, run_id, begin):
-        return own_dir(home, workspace, run_id, begin) if next(rounds) % 5 == 0 else workspace
-
-    built = _build(tmp_path / "mostly_fixed", owner_kind, gateway_shape=True, calls=calls, round_cwd=mostly_fixed)
-    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
-    [run] = _adoption_runs(built["home"])
-    [item] = evidence[-1]
-    assert item["working_dir"] == str(built["workspace"]) and item["working_dirs"] > 1
-    assert f"工作目录：{built['workspace']}；最近 216 轮都在跑" in run["prompt"]
-
-
-# 整理轮不是业务轮：监控正在跑时不预约（busy，不占次数），跑完下一拍再排；整理轮成功不清零、失败不累加监控的连续
-#   失败，也不派生失败调查（监控配了 on_failure 调查门槛也一样）。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_adoption_round_waits_for_the_running_monitor_and_is_not_a_business_round(tmp_path, backfill, owner_kind):
-    built = _build(tmp_path, owner_kind, gateway_shape=True, policy={"on_failure": {"investigate": True, "after_failures": 2}})
-    home, job_id, repo = built["home"], built["jobs"][0], built["repo"]
-
-    def finish(run, status, at):
-        claim = repo.claim_run(run["run_id"], lease_seconds=900, now=at)
-        repo.mark_run_running(run["run_id"], claim["claim_id"], now=at + 1)
-        repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status=status, error_code="X" * (status == "failed"),
-                                                                              now=at + 2))
-
-    def adoption_state():
-        with ac._reader(Path(home.owner_home_dir), "asset_candidate_state") as conn:
-            return ac._state(conn, "adoption", {})[job_id]
-
-    business = repo.reserve_manual_run(job_id, now=NOW - 10)
-    assert ac.run_owner_asset_candidates(home, now=NOW)["adoption_runs"] == 0
-    assert (adoption_state()["status"], adoption_state()["attempts"]) == ("busy", 0), adoption_state()
-    finish(business, "failed", NOW + 1)  # 业务轮失败一次：连续失败 1，未到调查门槛
-    before = repo.get_job(job_id)
-    assert before["consecutive_failures"] == 1 and before["failure_streak"]["count"] == 1
-    assert ac.run_owner_asset_candidates(home, now=NOW + 60)["adoption_runs"] == 1
-    assert (adoption_state()["status"], adoption_state()["attempts"]) == ("sent", 1)
-    [adoption] = _adoption_runs(home)
-    finish(adoption, "done", NOW + 61)
-    adoption = repo.reserve_adoption_run(job_id, prompt="合成整理轮", now=NOW + 120)
-    finish(adoption, "failed", NOW + 121)
-    after = repo.get_job(job_id)
-    assert after["consecutive_failures"] == 1 and after["failure_streak"] == before["failure_streak"]
-    assert after["backoff_until"] == before["backoff_until"] and after["status"] == "active"
-    assert repo.active_runs_by_job()[0] == {}  # 没有派生失败调查
-    history, errors = repo.history()
-    assert not errors and [row["trigger"] for row in history[:2]] == ["workflow_adoption", "workflow_adoption"]
-
-
-# 身份：整理轮是监控自己的一轮，后台参数带监控创建人（TUI 本机创建者 / 飞书原发起人），agent 在这一轮里能 schedule update
-#   这个监控；内部无任务的唤醒回合没有会话和发起人，同一操作被拒（E2E 两个通道实测都是 CHANNEL_ACTOR_IDENTITY_INVALID）。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_adoption_round_can_update_its_own_monitor_with_the_creator_identity(tmp_path, owner_kind):
-    from dataclasses import replace
-
-    from agent_py_agent.agent.capability.config import CapabilityConfig
-    from agent_py_agent.agent.conversation.host_actor import actor_from_scope
-    from agent_py_agent.agent.conversation.runtime import (
-        BackgroundRunRequest,
-        _run_params,
-        wake_signal_payload,
-    )
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.scheduler.tool import ScheduleTool
-    from agent_py_agent.agent.settings import AgentConfig
-
-    config = AgentConfig(my_agent_home=str(tmp_path / "home"), enable_tools=False, orphan_supervision_interval_seconds=0)
-    if owner_kind == "feishu":
-        config = replace(config, my_agent_owner_provider="feishu", my_agent_owner_kind="user", my_agent_owner_id="ou_adopt")
-    agent = SimpleAgent(config, tmp_path)
-    agent._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig(im_scheduled_tasks_background=True))
-    store, home = agent.conversation_store, agent.home_paths
-    if owner_kind == "feishu":
-        source = store.threads.get_or_create({"canonical_user_id": "ou_adopt", "channel": "feishu", "channel_user_id": "ou_adopt",
-            "channel_conversation_id": "oc_adopt", "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir),
-            "cwd": str(tmp_path), "now": 900})
-        actor = actor_from_scope(agent, SimpleNamespace(channel="feishu", channel_user_id="ou_adopt",
-                                                        channel_conversation_id="oc_adopt"), source.thread_id, "create-monitor")
-    else:
-        source = store.threads.create(cwd=str(tmp_path), workspace_root=str(tmp_path), owner_id=home.owner_id,
-                                      owner_home=str(home.owner_home_dir))
-        actor = None
-    agent._current_run_params = SimpleNamespace(request_id="create-monitor", host_channel_actor=actor,
-                                                task_attributes={"conversation_thread_id": source.thread_id})
-    created = ScheduleTool(agent).execute({"action": "create", "description": "每 10 分钟跑一次订单检查。", "name": "订单检查",
-        "prompt": "在 job 目录运行 python3 -m checker，退出码 10 表示有新订单，汇报新订单。", "schedule_kind": "every",
-        "every_seconds": 600})
-    assert created.ok, created.output
-    job = agent.scheduler_repository.list_jobs()[0][0]
-    now = float(job["created_at"]) + 1
-    commands = [{"kind": "template", "path": "cd job && python3 -m checker", "rounds": 216, "exit_codes": {"0": 54, "10": 162},
-                 "command": "cd job && python3 -m checker", "working_dir": str(tmp_path / "job")}]
-    run_id = ac._reserve_adoption_run(home, job, commands, rule_id="", now=now)
-    agent.scheduler_service.enqueue_ready_runs(now=now + 1)
-    [signal] = [wake for wake in store.wakes.pending() if wake.root_task_id == run_id]
-    assert signal.thread_id == job["thread_id"]
-    update = {"action": "update", "job_id": job["job_id"], "description": "每轮先跑工作流 order_check，再按结果汇报。",
-              "prompt": "每轮先 workflows run order_check，再按 return_code 汇报新订单。"}
-    agent._current_run_params = _run_params(signal.thread_id, BackgroundRunRequest(thread_id=signal.thread_id,
-        reason="monitor_workflow_adoption"), agent=agent, thread=store.threads.require(signal.thread_id))
-    refused = ScheduleTool(agent).execute({**update, "expected_version": job["version"]})
-    assert not refused.ok and refused.error_code == "CHANNEL_ACTOR_IDENTITY_INVALID"
-    claim = agent.scheduler_service.claim_wake(signal, now=now + 1).claim
-    agent._current_run_params = _run_params(signal.thread_id, BackgroundRunRequest(thread_id=signal.thread_id,
-        task_id=claim.run_id, reason=signal.reason, wake_signal=wake_signal_payload(signal)), agent=agent,
-        thread=store.threads.require(signal.thread_id))
-    assert (agent._current_run_params.host_channel_actor is None) == (owner_kind == "local")
-    tool = ScheduleTool(agent)
-    current = json.loads(tool.execute({"action": "get", "job_id": job["job_id"]}).output)["job"]
-    assert "version" not in current and isinstance(current["definition_generation"], int)
-    updated = tool.execute(update)
-    assert updated.ok, updated.output
-    assert agent.scheduler_repository.get_job(job["job_id"])["prompt"] == update["prompt"]
-    repository = agent.scheduler_repository
-    repository.mark_run_running(claim.run_id, claim.claim_id, now=now + 2)
-    repository.finish_run(claim.run_id, claim.claim_id, SchedulerRunFinish(status="done", now=now + 3))
-    final = repository.get_job(job["job_id"])
-    assert final["status"] == "active" and final["prompt"] == update["prompt"] and final["consecutive_failures"] == 0
-
-
-def test_monitors_already_fixed_or_not_running_are_not_woken():
-    base = {"job_id": "job_a", "status": "active", "thread_id": "thread-a"}
-    assert ac._llm_rule_ids(base) == {""} and ac._llm_rule_ids({**base, "use_llm": True}) == {""}
-    assert not ac._llm_rule_ids({**base, "use_llm": False, "tool": {"name": "run_command"}})  # 纯工具任务本来就是固定执行
-    assert not ac._llm_rule_ids({**base, "execution_target": {"kind": "workflow", "asset_id": "flow"}})
-    assert not ac._llm_rule_ids({**base, "uses": [{"kind": "workflow", "id": "flow"}]})
-    assert not ac._llm_rule_ids({**base, "status": "paused"}) and not ac._llm_rule_ids({**base, "thread_id": ""})
-    rules = [{"id": "r1", "use_llm": False, "tool": {"name": "run_command"}}, {"id": "r2", "use_llm": True},
-             {"id": "r3", "use_llm": True}]
-    assert ac._llm_rule_ids({**base, "rules": rules}) == {"r2", "r3"}
-    assert ac._llm_rule_ids({**base, "rules": rules, "rule_uses": {"r2": [{"kind": "workflow", "id": "flow"}]}}) == {"r3"}
-    assert ac._llm_rule_ids({**base, "rules": [*rules[:2], {**rules[2], "execution_target": {"kind": "workflow"}}]}) == {"r2"}
-    assert not ac._llm_rule_ids({**base, "rules": rules[:1]})

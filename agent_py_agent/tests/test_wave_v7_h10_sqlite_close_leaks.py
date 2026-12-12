@@ -7,7 +7,6 @@ from contextlib import closing, contextmanager
 
 import pytest
 
-from agent_py_agent.agent.assets import datasource_store
 from agent_py_agent.agent.business_spaces import gap158_w1_llm_records
 from agent_py_agent.agent.gateway_parts import owner_retention
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -218,33 +217,11 @@ def test_row_factory_interruption_releases_connection(tmp_path, monkeypatch, sto
 
 
 @pytest.mark.skipif(os.name == "nt", reason="验证 POSIX 父目录描述符关闭失败")
-@pytest.mark.parametrize("store", ["tombstone", "datasource"])
 @pytest.mark.parametrize("first_failure", ["descriptor", "initialization"])
-def test_parent_fd_error_before_handoff_releases_connection(tmp_path, monkeypatch, store, first_failure):
+def test_parent_fd_error_before_handoff_releases_connection(tmp_path, monkeypatch, first_failure):
     interrupted = _Interrupted("initialization")
-    if store == "tombstone":
-        from agent_py_agent.agent.memory_store import storage_tombstone_index as module
-        opener = _open_rows(tmp_path, store)
-    else:
-        module = datasource_store
-        path = tmp_path / "source.sqlite3"
-        path.touch(mode=0o600)
-        spec = module.DatasourceConnectionSpec("source", "sqlite", "source", database_path=str(path))
-        def opener():
-            return module.open_sqlite(spec)
-
-        if first_failure == "initialization":
-            initial_state = module._sqlite_directory_state
-            checked = False
-
-            def interrupt_recheck(path):
-                nonlocal checked
-                if checked:
-                    raise interrupted
-                checked = True
-                return initial_state(path)
-
-            monkeypatch.setattr(module, "_sqlite_directory_state", interrupt_recheck)
+    from agent_py_agent.agent.memory_store import storage_tombstone_index as module
+    opener = _open_rows(tmp_path, "tombstone")
 
     directory_fd = None
     acquire, release = module.open_directory_beneath, os.close
@@ -266,7 +243,7 @@ def test_parent_fd_error_before_handoff_releases_connection(tmp_path, monkeypatc
 
     monkeypatch.setattr(module, "open_directory_beneath", capture_directory)
     monkeypatch.setattr(os, "close", fail_directory_close)
-    phase = "row_factory" if first_failure == "initialization" and store == "tombstone" else None
+    phase = "row_factory" if first_failure == "initialization" else None
     primary = interrupted if first_failure == "initialization" else close_error
     with _check_failed_open(monkeypatch, phase, interrupted):
         with pytest.raises(type(primary)) as caught:

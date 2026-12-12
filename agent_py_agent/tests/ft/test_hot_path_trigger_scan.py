@@ -69,9 +69,7 @@ HOT_PREFIXES: tuple[str, ...] = (
 NESTED_CLASS_ONLY_PATHS: tuple[str, ...] = (
     "agent/owner_snapshot_files.py",
     "agent/tooling/audit_requests_topic.py",
-    "agent/capability/asset_evolution_routes.py",
     "agent/capability/skill_learning.py",
-    "agent/capability/asset_evolution.py",
     "agent/memory_store/daily.py",
     "agent/memory_store/candidates.py",
     "agent/common/nofollow_fs.py",

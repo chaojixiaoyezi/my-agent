@@ -1308,11 +1308,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
-        'QUERY_FAILED_NO_DATA', 'runtime',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
-    ),
-    error_entry(
         'QUERY_REJECTED', 'runtime',
         RecoveryAction.REPORT_BLOCKER,
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',

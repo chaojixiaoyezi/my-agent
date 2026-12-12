@@ -13,7 +13,6 @@ from agent_py_agent.agent.scheduler.monitor_attention import (
     CANCEL_UNCONFIRMED_CODE,
     apply_attention,
     queue_wake_read_decision,
-    round_workflow_run_id,
 )
 from agent_py_agent.tests.test_scheduler_attention_routes import _pending
 from agent_py_agent.tests.test_scheduler_stall_watchdog import (
@@ -168,109 +167,6 @@ def test_decision_worker_uses_verified_fallback_and_runtime_adapter(tmp_path, ow
     target, key = sent[0]
     assert target == destination.channel_bindings[0].channel_user_id and key
     assert repo.get_job(job['job_id'])['attention']['notices'] == []
-
-
-@pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('shape', ['prior_pause', 'newer_done', 'independent_pause'])
-def test_receipt_workflows_and_retry_pins_select_authoritative_heads(tmp_path, owner, shape):
-    from agent_py_agent.agent.local_storage.tool_operations import (
-        ToolOperationClaimRequest,
-        ToolOperationCompletionRequest,
-        new_tool_operation_holder,
-    )
-    from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
-    from agent_py_agent.agent.tooling.tool_operation_coordinator import _result_payload
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    agent, _, _, run = _round(tmp_path, owner)
-    run = {**run, 'claim_epoch': 3}
-    run_id = run['run_id']
-    first, second = (round_workflow_run_id(run_id, epoch) for epoch in (1, 2))
-    heads = {first: 'paused_for_resume'}
-    receipts = []
-    if shape != 'prior_pause':
-        heads[second] = 'succeeded'
-        receipts.append(first)
-    if shape == 'independent_pause':
-        heads['independent-receipt'] = 'waiting_for_agent'
-        receipts.append('independent-receipt')
-    store = WorkflowRunStore(agent.home_paths.owner_home_dir)
-    for key, state in heads.items():
-        folder = store.run_dir(key)
-        folder.mkdir(parents=True)
-        (folder / 'run.json').write_text(json.dumps({'workflow_run_id': key, 'status': state}))
-    for key in receipts:
-        record = agent.local_store.claim_tool_operation(ToolOperationClaimRequest(owner_id=agent.home_paths.owner_id,
-            run_id=run_id, task_id=run_id, operation_id=key, tool='workflows', args_hash='synthetic',
-            idempotency_key=key, idempotency_scope='operation', idempotency_namespace='workflow-composition',
-            holder=new_tool_operation_holder(), lease_expires_at=time.time()+60)).record
-        agent.local_store.finish_tool_operation(ToolOperationCompletionRequest(owner_id=agent.home_paths.owner_id,
-            run_id=run_id, operation_id=key, holder_id=record.holder_id, generation=record.generation, status='succeeded',
-            result=_result_payload(ToolHandlerOutcome(tool='workflows', ok=True, output='',
-                result_envelope={'workflow_run_id': key}), redacted_input={'action': 'run'})))
-    facts = agent.scheduler_service.round_supervision.observe(run)
-    assert facts.wait == (shape != 'newer_done')
-    assert (first if shape == 'prior_pause' else second) in facts.cursor
-    if shape != 'prior_pause':
-        assert first not in facts.cursor
-    if shape == 'independent_pause':
-        assert 'independent-receipt' in facts.cursor
-
-
-@pytest.mark.parametrize('owner', OWNERS)
-def test_retry_checks_old_structured_workflow_hint_only_without_existing_pin(tmp_path, owner):
-    from agent_py_agent.agent.conversation.task_resources import round_workflow_head
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    agent, _, _, run = _round(tmp_path, owner)
-    workflows = WorkflowRunStore(agent.home_paths.owner_home_dir)
-    old = 'legacy-workflow-receipt'
-    run.update(claim_epoch=3, tool={'name': 'workflows', 'arguments': {'action': 'run', 'workflow_id': 'example'}},
-               structured_result={'workflow_run_id': old})
-    folder = workflows.run_dir(old)
-    folder.mkdir(parents=True)
-    (folder / 'run.json').write_text(json.dumps({'workflow_run_id': old, 'workflow_id': 'example',
-                                                 'status': 'paused_for_resume'}))
-    waiting, cursor = round_workflow_head(agent, run)
-    assert waiting and old in cursor
-    newest = round_workflow_run_id(run['run_id'], 2)
-    folder = workflows.run_dir(newest)
-    folder.mkdir()
-    (folder / 'run.json').write_text(json.dumps({'workflow_run_id': newest, 'workflow_id': 'example',
-                                                 'status': 'succeeded'}))
-    waiting, cursor = round_workflow_head(agent, run)
-    assert not waiting and newest in cursor and old not in cursor
-
-
-@pytest.mark.parametrize('owner', OWNERS)
-def test_retry_pin_scan_resumes_and_rechecks_newer_publication(tmp_path, owner):
-    from agent_py_agent.agent.conversation.task_resources import (
-        EVIDENCE_LIMIT_COUNT,
-        PartialEvidence,
-        round_workflow_head,
-    )
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    agent, _, _, run = _round(tmp_path, owner)
-    epoch = EVIDENCE_LIMIT_COUNT + 2
-    run['claim_epoch'] = epoch
-    workflows = WorkflowRunStore(agent.home_paths.owner_home_dir)
-    def publish(number, state):
-        key = round_workflow_run_id(run['run_id'], number)
-        folder = workflows.run_dir(key)
-        folder.mkdir(parents=True)
-        (folder / 'run.json').write_text(json.dumps({'workflow_run_id': key, 'status': state}))
-        return key
-
-    oldest = publish(1, 'paused_for_resume')
-    with pytest.raises(PartialEvidence) as pending:
-        round_workflow_head(agent, run)
-    run['watchdog']['workflow_pin_scan'] = json.loads(json.dumps(pending.value.cursor))
-    waiting, cursor = round_workflow_head(agent, run)
-    assert waiting and oldest in cursor
-    newest = publish(epoch, 'succeeded')
-    waiting, cursor = round_workflow_head(agent, run)
-    assert not waiting and newest in cursor and oldest not in cursor
 
 
 @pytest.mark.parametrize('owner', OWNERS)

@@ -109,10 +109,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'SINGLE_AGENT_HANDOFF_NOT_NEEDED', 'contract', RecoveryAction.CHANGE_STRATEGY,
         '当前为单代理独立执行，无需跨代理交接。用 task_progress 管理待办，或直接执行目标任务。',
     ),
-    _state_change_strategy(
-        code="ANALYSIS_BLOCKED_NO_DATA",
-        hint="输入携带analysis_blocked，本次分析未派发；核对原查询健康与数据来源，修复数据后显式恢复，不换模型或把无数据当有效结论。",
-    ),
     _state_report_blocker(
         code="SOURCE_MISSING",
         hint="声明的数据来源缺失或不可取得；核对原来源记录和授权，不补造来源、把未知当零结果或越权扩大查询。",
@@ -435,7 +431,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
                     "目标是宿主运行状态（runtime.db、Owner级 skills/ 与家目录根 .agents/skills/、能力包核验记录等），只由宿主写；"
                     "普通 Skill 请写到拒写信息给出的 <owner_home>/workspace/.agents/skills/<skill_id>/SKILL.md"
                     "（cwd 是 Owner 家目录时 <cwd>/.agents/skills 归宿主、不能写；或经 skill_summarize 生成自学习候选）；"
-                    "固化脚本与工作流请直接调用 scripts / workflows 工具（切勿对普通 Skill/工作流调用 package_build）；不要换别的工具或命令去写宿主目录。"
+                    "固定脚本请调用 scripts，旧工作流请用固定脚本和监控重建；不要换别的工具或命令去写宿主目录。"
                 ),
             ),
             (
@@ -1679,38 +1675,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="目标路径包含越界相对段或超出受管根目录；请改用受管工作区内的规范相对路径。",
     ),
     _error_entry(
-        code="SUBWORKFLOW_CYCLE_DETECTED",
-        category="contract",
-        action=RecoveryAction.CHANGE_STRATEGY,
-        hint="检测到嵌套子工作流调用环路；请检查调用链并移除循环引用后再执行。",
-    ),
-    _error_entry(
-        code="SUBWORKFLOW_DISABLED",
-        category="configuration",
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint="当前运行配置未启用嵌套子工作流能力；请如实报告配置状态，不要重复重试。",
-    ),
-    _error_entry(
-        code="SUBWORKFLOW_MAX_DEPTH_EXCEEDED",
-        category="resource",
-        action=RecoveryAction.CHANGE_STRATEGY,
-        hint="嵌套子工作流调用深度超过允许上限；请收敛工作流层级或改为平面步骤编排。",
-    ),
-    _state_change_strategy(
-        code="SUBWORKFLOW_PIN_MISMATCH",
-        hint="子工作流固定版本摘要与当前定义不一致；请先核对目标工作流最新修订后再重新绑定。",
-    ),
-    _error_entry(
-        code="SUBWORKFLOW_REF_INVALID",
-        category="contract",
-        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        hint="子工作流引用标识缺失、格式不合法或目标不存在；请先列出可用工作流核对准确标识。",
-    ),
-    _permission_request_permission(
-        code="SUBWORKFLOW_SCOPE_DENIED",
-        hint="子工作流目标超出当前工作区或所有者授权范围；请使用本作用域内已授权的工作流定义。",
-    ),
-    _error_entry(
         code="SYMLINK_FORBIDDEN",
         category="path",
         action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
@@ -1780,10 +1744,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
             ),
             (
                 'ACTIVE_TASK',
-                '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-            ),
-            (
-                'ACTIVE_WORKFLOW_RUN',
                 '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
             ),
         ),
@@ -2324,26 +2284,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
                 '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
             ),
             (
-                'INVALID_WORKFLOW_ACTION',
-                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-            ),
-            (
-                'INVALID_WORKFLOW_HEALTH_PARAMETERS',
-                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-            ),
-            (
-                'INVALID_WORKFLOW_PARAMETERS',
-                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-            ),
-            (
-                'INVALID_WORKFLOW_REFERENCE',
-                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-            ),
-            (
-                'INVALID_WORKFLOW_SCOPE',
-                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-            ),
-            (
                 'JOB_RESULT_INVALID',
                 '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
             ),
@@ -2672,12 +2612,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     _error_entry(
-        code='REFERENCED_BY_SUBWORKFLOW',
-        category='orchestration',
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    _error_entry(
         code='REFERENCE_COVERAGE_UNKNOWN',
         category='runtime',
         action=RecoveryAction.MANUAL_REVIEW,
@@ -2730,12 +2664,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     _error_entry(
-        code='SOURCE_REPORT_MISSING',
-        category='source',
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
-    ),
-    _error_entry(
         code='SOURCE_ROUTE_AMBIGUOUS',
         category='source',
         action=RecoveryAction.MANUAL_REVIEW,
@@ -2784,16 +2712,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     _runtime_report_blocker(
         code='STRUCTURED_COMMAND_LOG_UNAVAILABLE',
         hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
-    ),
-    _validation_repair_tool_arguments(
-        code='SUBWORKFLOW_COMPLETION_LINK_INVALID',
-        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    _error_entry(
-        code='SUBWORKFLOW_RUN_FAILED',
-        category='orchestration',
-        action=RecoveryAction.CHANGE_STRATEGY,
-        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
     _permission_request_permission(
         code='TARGET_DENIED',
@@ -2923,12 +2841,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     _error_entry(
         code='UNCERTAIN_EFFECT_REPLAY_FORBIDDEN',
         category='permission',
-        action=RecoveryAction.MANUAL_REVIEW,
-        hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
-    ),
-    _error_entry(
-        code='UNKNOWN_WORKFLOW_ACTION',
-        category='orchestration',
         action=RecoveryAction.MANUAL_REVIEW,
         hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
     ),

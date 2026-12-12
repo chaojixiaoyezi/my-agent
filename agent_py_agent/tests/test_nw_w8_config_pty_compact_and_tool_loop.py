@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.agent_core import _tool_loop_service
 from agent_py_agent.agent.agent_core.finalization_compact_auto import (
     _compact_auto_continue_depth_exhausted,
     _max_compact_auto_continue_depth,
@@ -741,39 +740,3 @@ def test_w8_36_truncated_length_zero_tool_calls_routes_into_bounded_continuation
     )
     assert err_decision.action == "break"
     assert err_decision.counters.truncated_output_repairs == 0
-
-
-# ------------------------------------------------------------------
-# 6. Item #37 — Asset Mutation Isolation Between Attempts
-# ------------------------------------------------------------------
-
-
-def test_w8_37_asset_mutation_book_keeps_nested_attempts_separate(tmp_path: Path) -> None:
-    agent = SimpleNamespace(
-        root=tmp_path,
-        home_paths=SimpleNamespace(owner_home_dir=tmp_path),
-        config=SimpleNamespace(enable_self_learning=True),
-    )
-    first = _tool_loop_service.MutationBook("run", "attempt-1", [])
-    second = _tool_loop_service.MutationBook("run", "attempt-2", [])
-
-    def observe(book, tool_name: str, path: str) -> None:
-        record = SimpleNamespace(
-            params=book,
-            call=SimpleNamespace(tool_name=tool_name, arguments={"path": path}, call_id=tool_name),
-            result=SimpleNamespace(ok=True, output={}, error_code=""),
-        )
-        _tool_loop_service._observe_turn_asset_mutations(agent, record, {})
-
-    (tmp_path / "candidate.py").write_text("pass\n", encoding="utf-8")
-    with _tool_loop_service.mutation_book_scope(first):
-        observe(first, "read_file", "candidate.py")
-        with _tool_loop_service.mutation_book_scope(second):
-            observe(first, "write_file", "candidate.py")
-            observe(second, "write_file", "candidate.py")
-        assert _tool_loop_service.current_mutation_book(first.run_id, first.attempt_id) is first
-
-    [first_state] = first.mutations
-    [second_state] = second.mutations
-    assert not first_state["asset_mutations"]["targets"]
-    assert len(second_state["asset_mutations"]["targets"]) == 1

@@ -62,19 +62,3 @@ def test_native_registration_real_client_http(background_http, sampled_owner, mo
             'content_sha256': record.sha256}})
     assert result['ok'], result
     assert result['effect_outcome'] == 'committed'
-
-
-def test_workflow_registration_real_client_http(background_http):
-    import hashlib
-
-    from agent_py_agent.tests.test_workflow_business_artifact_download import archived
-
-    _, agent = background_http
-    wire_business_host_ports(agent)
-    _, task, _, artifact_id, _, raw = archived(background_http)
-    result = client_for(background_http).call('assets.register', {
-        'space_id': task.metadata['business_context']['space_id'], 'name': '工作流原生产物',
-        'kind': 'document', 'artifact_ref': {'artifact_id': artifact_id,
-            'version_ref': hashlib.sha256(raw).hexdigest()}})
-    assert result['ok'], result
-    assert result['effect_outcome'] == 'committed'

@@ -15,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.script_store_support import delivery_scheduler
@@ -922,10 +921,9 @@ def test_scheduler_pending_creation_is_drained_before_new_version(world, monkeyp
 
 
 # LLM: 存在检查针对原生资产，不扫描其它 owner，也不执行连接测试。
-# 函数用途: 验证缺脚本/Skill/数据源为 404，完整引用可被保存。
+# 函数用途: 验证缺脚本/Skill为 404，完整引用可被保存。
 def test_reference_existence_and_native_schedule_validation(world):
-    for field, value in [('script_id', 'missing-script'), ('skill_ids', ['missing-skill']),
-                         ('datasource_ids', ['missing-datasource'])]:
+    for field, value in [('script_id', 'missing-script'), ('skill_ids', ['missing-skill'])]:
         with pytest.raises(HostAPIError) as absent:
             _local(world, 'monitors.rules.create', {**_draft(world.sid), field: value})
         assert absent.value.code == 'RESOURCE_NOT_FOUND'
@@ -942,11 +940,9 @@ def test_reference_existence_and_native_schedule_validation(world):
     skill = world.home / 'skills' / 'analysis-skill'
     skill.mkdir(parents=True)
     (skill / 'SKILL.md').write_text('---\nname: analysis-skill\ndescription: 分析\n---\n只读分析。', encoding='utf-8')
-    DatasourceStore(world.home).save_datasource({'datasource_id': 'source-a', 'title': '源',
-                                               'kind': 'sqlite', 'database_path': ':memory:'})
     result = _local(world, 'monitors.rules.create', {**_draft(world.sid), 'script_id': 'detector',
-        'skill_ids': ['analysis-skill'], 'datasource_ids': ['source-a'], 'mitre_techniques': ['T1059.001']})
-    assert result['rule']['script_id'] == 'detector' and result['rule']['datasource_ids'] == ['source-a']
+        'skill_ids': ['analysis-skill'], 'mitre_techniques': ['T1059.001']})
+    assert result['rule']['script_id'] == 'detector' and result['rule']['skill_ids'] == ['analysis-skill']
 
 
 # LLM: 生命周期代理复用原实时调用和回执，不能靠重写存储绕过原生调度。

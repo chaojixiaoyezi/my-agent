@@ -1812,12 +1812,8 @@ def _initial_loop_loaded_tool_names(
         for name in tuple(getattr(action, "allowed_tools", ()) or ())
     }
     loaded = {*reconstructed.loaded_tool_names, *required_tool_names, *thread_loaded_tools(agent, params)}
-    snapshot = getattr(seed, "tool_runtime_snapshot", None)
     presented = _turn_preload_tool_names(agent, params, seed, getattr(params, "task_attributes", None) or {})
-    from ...conversation.tool_discovery import (
-        mount_thread_asset_tools,
-        persist_turn_preloaded_tools,
-    )
+    from ...conversation.tool_discovery import persist_turn_preloaded_tools
 
     if params.source != "background_main_agent" and presented:  # 后台保持精确白名单；前台沿线程保持粘性。
         # 工具发现缓存钉住、或本 Compact 代已有模型调用（暖段）时，新预载只记入线程发现史，本缓存段原生工具表不变，
@@ -1825,7 +1821,6 @@ def _initial_loop_loaded_tool_names(
         presented -= persist_turn_preloaded_tools(agent, params, presented,
                                                   warm_segment=_warm_provider_segment(agent, params))
     loaded.update(presented)
-    loaded.update(mount_thread_asset_tools(agent, params, runtime_snapshot=snapshot))
     return loaded
 
 

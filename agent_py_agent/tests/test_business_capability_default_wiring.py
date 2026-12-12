@@ -4,7 +4,6 @@ import json
 import pytest
 
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.business_api import _local_business_services
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 
@@ -32,13 +31,6 @@ def test_default_readonly_capability_tools_follow_business_switch(tmp_path, monk
         assert not out.ok
         assert json.loads(out.output)['error']['code'] == 'SPACE_NOT_FOUND'
         assert json.loads(out.output)['effect_outcome'] == 'not_started'
-        services = _local_business_services(agent)
-        # 显式缺失执行端口依然不可用；只读适配不能填造执行端。
-        services.complete_host_wired = False
-        services.workflow_port_source = ('explicit', None, None)
-        services.workflows.context_provider = None
-        services.workflows.engine_factory = None
-        assert not services.ready('workflows.run')
 
 
 def test_session_task_readonly_business_candidates_remain_explicitly_narrowable():
@@ -136,7 +128,7 @@ def test_live_switch_preserves_explicit_capability_port(tmp_path, injection):
         config=SimpleNamespace(business_spaces_enabled=False))
     if injection == 'host':
         host.business_capabilities = port
-    services = BusinessServices(host, spaces=SimpleNamespace(enabled=False), workflows=object(),
+    services = BusinessServices(host, spaces=SimpleNamespace(enabled=False),
         capabilities=port if injection == 'argument' else None)
     if injection == 'setter':
         services.capabilities = port

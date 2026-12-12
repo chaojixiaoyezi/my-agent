@@ -4,6 +4,7 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import plugin_broker_api as broker
 from agent_py_agent.agent.plugin_host_broker_topics import query_broker_topics
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 
 
 # LLM: 为每例提供规范 owner 路径，不初始化真实宿主。
@@ -57,12 +58,10 @@ def test_invalid_topics(homes, topics):
 
 
 # LLM: invoker 缺失时无工具执行，不得另起子进程绕过授权。
-# 函数用途: 四种主动执行都默认关闭。
+# 函数用途: 主动执行默认关闭。
 @pytest.mark.parametrize('action,payload', [
     ('execute.tool', {'tool_name': 'example', 'arguments': {}}),
     ('execute.script', {'script_id': 's'}),
-    ('execute.workflow', {'workflow_id': 'w'}),
-    ('execute.workflow_resume', {'workflow_run_id': 'r'}),
 ])
 def test_execution_requires_invoker(homes, action, payload):
     result = request(homes[0], action, payload)
@@ -95,55 +94,38 @@ def test_invalid_payload(homes, payload):
 
 
 # LLM: 公共接口创建真实资产，所有输入均在临时 owner 内。
-# 函数用途: 保存用于后续拓扑测试的脚本和工作流。
+# 脚本保留反向引用，旧工作流写入应在接触存储前拒绝。
 def seed_assets(home):
-    descriptor = {'id': 's', 'kind': 'script', 'name': '采集',
-                  'data_sources': [{'source_id': 'logs', 'system': 'example',
-                                    'query_scope': {'active_appnames': ['A']}}]}
-    result = request(home, 'assets.save', {'kind': 'script', 'descriptor': descriptor,
-                                         'code': 'print("{}")'})
-    assert result['ok'], result
-    result = request(home, 'assets.save', {'kind': 'workflow', 'descriptor': {
+    for identifier, refs in [('s', {}), ('summary', {'scripts': ['s']})]:
+        descriptor = {'id': identifier, 'kind': 'script', 'name': identifier, 'refs': refs}
+        result = request(home, 'assets.save', {'kind': 'script', 'descriptor': descriptor, 'code': 'print("{}")'})
+        assert result['ok'], result
+    refused = request(home, 'assets.save', {'kind': 'workflow', 'descriptor': {
         'id': 'w', 'kind': 'workflow', 'name': '分析'}, 'steps': []})
-    assert result['ok'], result
+    assert not refused['ok'] and not (home / 'workflows').exists()
 
 
-# LLM: 保存、读取、热更新、绑定、列表与拓扑必须共享真实权威存储。
-# 函数用途: 覆盖四种资产标准 key、反向引用和根子图。
+# 列表、详情与拓扑共享同一组脚本、技能和只读监控引用。
 def test_assets_end_to_end(homes):
     home = homes[0]
     seed_assets(home)
     skill = home / 'skills/k/SKILL.md'
     skill.parent.mkdir(parents=True)
     skill.write_text('---\nname: 分析技能\ndescription: 研判\n---\n技能正文\n')
-    result = request(home, 'assets.bind', {'kind': 'workflow', 'id': 'w', 'steps': [
-        {'step_id': 'collect', 'name': '采集', 'mode': 'deterministic_script', 'script_id': 's'},
-        {'step_id': 'judge', 'name': '研判', 'mode': 'llm_skill_analysis', 'skill_ids': ['k']},
-    ]})
-    assert result['ok'], result
-    result = request(home, 'assets.bind', {'kind': 'monitor', 'id': 'm',
-                                         'name': '监控', 'workflow_ids': ['w']})
-    assert result['ok'], result
-    updated = request(home, 'assets.update_sources', {'kind': 'script', 'id': 's',
-        'source_id': 'logs', 'query_scope': {'active_appnames': ['A', 'B']},
-        'candidate': {'candidate_id': 'C', 'decision': 'ignored', 'evaluated_at': '2026-10-21T00:00:00Z',
-                      'reason': '没有新数据'}})
-    assert updated['ok'], updated
+    legacy_monitor(home, 'm', name='监控', script_ids=['summary'], skill_ids=['k'])
     detail = request(home, 'assets.get', {'kind': 'script', 'id': 's'})['data']
     assert detail['code'] == 'print("{}")'
-    assert detail['used_by']['workflows'] == ['w']
-    assert detail['data_sources'][0]['query_scope']['active_appnames'] == ['A', 'B']
-    assert detail['data_sources'][0]['evaluated_candidates'][0]['decision'] == 'ignored'
+    assert detail['used_by']['scripts'] == ['summary']
     for key in ('access_targets', 'credential_refs', 'io_contract'):
         assert key in detail
     topology = request(home, 'assets.topology', {'root': 'monitor:m'})['data']
     assert {(edge['from'], edge['to']) for edge in topology['edges']} == {
-        ('monitor:m', 'workflow:w'), ('workflow:w', 'script:s'), ('workflow:w', 'skill:k')}
+        ('monitor:m', 'script:summary'), ('script:summary', 'script:s'), ('monitor:m', 'skill:k')}
     rows = request(home, 'assets.list', {'kind': 'all'})['data']
-    assert {row['kind'] for row in rows} == {'monitor', 'workflow', 'script', 'skill'}
+    assert {row['kind'] for row in rows} == {'monitor', 'script', 'skill'}
     assert request(home, 'assets.get', {'kind': 'skill', 'id': 'k'})['data']['body_markdown'].endswith('技能正文\n')
-    assert len(request(home, 'assets.list', {'kind': 'workflow'})['data']) == 1
-    assert request(home, 'assets.get', {'kind': 'monitor', 'id': 'm'})['data']['refs']['workflows'] == ['w']
+    assert not request(home, 'assets.list', {'kind': 'workflow'})['ok']
+    assert request(home, 'assets.get', {'kind': 'monitor', 'id': 'm'})['data']['refs']['scripts'] == ['summary']
 
 
 # LLM: 先通过公开 Broker 调用真实 ledger，再从查询路由验证关联和耗时。
@@ -199,15 +181,11 @@ def test_execution_error_ledger(homes, error, status):
     assert detail['data']['status'] == status
 
 
-# LLM: 脚本和工作流的执行始终穿过原授权 invoker，不另建执行旁路。
-# 函数用途: 验证执行参数映射，保留一次性数据源覆盖和恢复断点。
+# LLM: 脚本执行始终穿过原授权 invoker，不另建执行旁路。
+# 函数用途: 验证执行参数映射，保留输入。
 @pytest.mark.parametrize('action,payload,name,arguments', [
-    ('execute.script', {'script_id': 's', 'inputs': {'x': 1}, 'override_data_sources': []},
-     'scripts', {'action': 'run', 'script_id': 's', 'inputs': {'x': 1}, 'override_data_sources': []}),
-    ('execute.workflow', {'workflow_id': 'w', 'inputs': {}},
-     'workflows', {'action': 'run', 'workflow_id': 'w', 'inputs': {}}),
-    ('execute.workflow_resume', {'workflow_run_id': 'r', 'from_step_id': 'step'},
-     'workflows', {'action': 'resume', 'workflow_run_id': 'r', 'from_step_id': 'step'}),
+    ('execute.script', {'script_id': 's', 'inputs': {'x': 1}},
+     'scripts', {'action': 'run', 'script_id': 's', 'inputs': {'x': 1}}),
 ])
 def test_execution_mapping(homes, action, payload, name, arguments):
     observed = []
@@ -238,7 +216,7 @@ def test_owner_admin_read_scope(homes):
 # 函数用途: 验证组合主题响应和身份注入拒绝。
 def test_topics_real_services(homes):
     seed_assets(homes[0])
-    topics = ['assets_summary', 'topology', 'recent_tasks', 'recent_tool_calls', 'tool_stats', 'workflow_runs']
+    topics = ['assets_summary', 'topology', 'recent_tasks', 'recent_tool_calls', 'tool_stats']
     result = query_broker_topics(homes[0], 'providers/test/users/alice', {'topics': topics})
     assert set(result) == set(topics)
     assert all(row['ok'] for row in result.values()), result
@@ -251,7 +229,7 @@ def test_topics_real_services(homes):
 # 函数用途: 验证真实 ToolHandlerOutcome 的业务结果解包。
 def test_tool_handler_outcome_failure(homes):
     from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
-    result = request(homes[0], 'execute.tool', {'tool_name': 'workflows', 'arguments': {}},
+    result = request(homes[0], 'execute.tool', {'tool_name': 'sample', 'arguments': {}},
         tool_invoker=lambda name, args: ToolHandlerOutcome(
             tool=name, ok=True, output='{"status":"paused_for_resume","password":"private-value"}'))
     assert result['ok'], result
@@ -375,34 +353,14 @@ def test_task_telemetry_full_detail(homes):
     assert detail['duration_ms'] == 1000
 
 
-# LLM: 仅此测试受控允许临时owner的两种工具，使用真实runner/engine，不代表外部HTTP或宿主审批联调。
-# 函数用途: 真实脚本、工作流失败断点和续跑通过Broker完整走通。
-
-
 # LLM: 缺失引用可展示在拓扑，但不能冒充已存在资产；get与list应语义一致。
 # 函数用途: 验证悬空依赖保留在图而不污染可用资产列表。
 def test_dangling_assets(homes):
-    result = request(homes[0], 'assets.save', {'kind': 'workflow', 'descriptor': {
-        'id': 'w', 'kind': 'workflow', 'name': 'w'}, 'steps': [
-        {'step_id': 'a', 'name': 'a', 'mode': 'deterministic_script', 'script_id': 'absent'}]})
-    assert result['ok'], result
+    legacy_monitor(homes[0], 'm', script_ids=['absent'])
     graph = request(homes[0], 'assets.topology')['data']
     assert any(row.get('missing') for row in graph['nodes'])
     assert request(homes[0], 'assets.list', {'kind': 'script'}) == {'ok': True, 'data': []}
     assert request(homes[0], 'assets.get', {'kind': 'script', 'id': 'absent'}) == {'ok': True, 'data': None}
-
-
-# LLM: 动态绑定只修改显式字段，不能丢弃既有调度、名称和其他类型引用。
-# 函数用途: 验证已有监控再次绑定工作流不清空其脚本和调度设置。
-def test_monitor_bind_preserves_unmentioned_fields(homes):
-    first = request(homes[0], 'assets.save', {'kind': 'monitor', 'id': 'm', 'name': 'original',
-        'script_ids': ['s'], 'schedule_spec': {'kind': 'every', 'expression': '60', 'enabled': True}})
-    assert first['ok'], first
-    bound = request(homes[0], 'assets.bind', {'kind': 'monitor', 'id': 'm', 'workflow_ids': ['w']})
-    assert bound['ok'], bound
-    result = request(homes[0], 'assets.get', {'kind': 'monitor', 'id': 'm'})['data']
-    assert result['name'] == 'original' and result['refs']['scripts'] == ['s']
-    assert result['refs']['workflows'] == ['w'] and result['schedule_spec']['enabled'] is True
 
 
 # LLM: 工具失败的真实错误码、拒绝/超时分类必须保留在账本，不能一律归为未知error。
@@ -428,19 +386,6 @@ def test_per_script_statistics(homes):
     assert stats['tools']['scripts']['calls'] == 3
     assert stats['scripts']['s']['calls'] == 2 and stats['scripts']['s']['success_rate'] == .5
     assert stats['scripts']['s']['avg_duration_ms'] == 20 and stats['scripts']['s']['p95_duration_ms'] == 30
-
-
-# LLM: 两种绑定形式必须明确互斥，不允许返回成功却只做其中一部分。
-# 函数用途: 检查混合steps与skill_id请求在任何保存前拒绝。
-def test_mixed_binding_rejected(homes):
-    seed_assets(homes[0])
-    assert request(homes[0], 'assets.bind', {'kind': 'workflow', 'id': 'w', 'steps': [
-        {'step_id': 'a', 'name': 'a', 'mode': 'hybrid', 'script_id': 's'}]})['ok']
-    result = request(homes[0], 'assets.bind', {'kind': 'workflow', 'id': 'w',
-        'step_id': 'a', 'skill_id': 'k', 'steps': []})
-    assert result == {'ok': False, 'error_code': 'BROKER_INVALID_REQUEST'}
-    workflow = request(homes[0], 'assets.get', {'kind': 'workflow', 'id': 'w'})
-    assert workflow['data']['steps'][0]['skill_ids'] == []
 
 
 # LLM: 同一进程处理两个Owner仍只绑定各自账本，禁止普通身份借正文选择目标。
@@ -497,7 +442,7 @@ def test_asset_public_paths(homes):
 
 
 # LLM: grant只读时隐藏源码，但拓扑和标准描述符保留；显式源码权限与内部入口可读脱敏正文。
-# 函数用途: 覆盖脚本、技能、工作流的权限矩阵及参数提权拒绝。
+# 函数用途: 覆盖脚本、技能的权限矩阵及参数提权拒绝。
 @pytest.mark.parametrize('permissions,allowed', [(('read',), False), ((), False),
     (('read', 'assets.source'), True), (('write',), True), (('execute',), True)])
 def test_grant_asset_source_permissions(homes, permissions, allowed):
@@ -506,14 +451,11 @@ def test_grant_asset_source_permissions(homes, permissions, allowed):
     skill.parent.mkdir(parents=True)
     skill.write_text('---\nname: k\n---\nsource body\n')
     service = broker.PluginBrokerService.from_grant(source_grant(homes[0], permissions))
-    for kind, identifier, field in [('script', 's', 'code'), ('skill', 'k', 'body_markdown'),
-                                    ('workflow', 'w', 'body_markdown')]:
+    for kind, identifier, field in [('script', 's', 'code'), ('skill', 'k', 'body_markdown')]:
         detail = service.dispatch('assets.get', {'kind': kind, 'id': identifier,
             'include_asset_source': True, 'host_api': ['assets.source']})['data']
         assert detail['id'] == identifier and detail['kind'] == kind
         assert all(key in detail for key in ('refs', 'data_sources', 'access_targets', 'io_contract'))
-        if kind == 'workflow':
-            assert detail['descriptor']['id'] == 'w' and detail['steps'] == []
         if allowed:
             assert not detail.get('source_redacted', False)
             assert detail[field] == request(homes[0], 'assets.get', {'kind': kind, 'id': identifier})['data'][field]
@@ -536,8 +478,7 @@ def test_query_assets_grant_projection(homes):
 # LLM: 空可信上下文也不能从请求补身份；全部execute动作使用宿主绑定值并记入真实账本。
 # 函数用途: 验证冲突裁决、返回告警、输入不变与实际调用不串身份。
 @pytest.mark.parametrize('action,params', [('execute.tool', {'tool_name': 'sample', 'arguments': {}}),
-    ('execute.script', {'script_id': 's'}), ('execute.workflow', {'workflow_id': 'w'}),
-    ('execute.workflow_resume', {'workflow_run_id': 'wr'})])
+    ('execute.script', {'script_id': 's'})])
 @pytest.mark.parametrize('context', [{}, {'run_id': 'trusted-run', 'task_id': 'trusted-task'}])
 def test_execution_trusted_scope(homes, action, params, context):
     from copy import deepcopy
@@ -603,7 +544,3 @@ def test_source_permission_fail_closed(homes, permissions):
     grant.activation['host_api'] = permissions
     result = service.dispatch('assets.get', {'kind': 'script', 'id': 's'})['data']
     assert result['code'] == '' and result['source_redacted'] is True
-
-
-# LLM: Broker只调用明确授权的本地工具；实际脚本失败与补丁恢复贯穿同一运行账本。
-# 函数用途: 验证新恢复参数经Broker透传后完成真实工作流修复。

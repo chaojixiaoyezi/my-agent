@@ -11,11 +11,7 @@ import zipfile
 import pytest
 
 from agent_py_agent.agent import plugin_package
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.plugin_manifest import PluginPackageError
-from agent_py_agent.agent.workflows import WorkflowEngine
 from agent_py_agent.tests.test_plugin_host_gateway_composition import production_call
 from agent_py_agent.tests.test_plugin_package import _bundle
 
@@ -102,123 +98,6 @@ def test_tar_trailing_archive_members_cannot_hide_after_eof():
     combined = gzip.decompress(tar_bundle()) + gzip.decompress(tar_bundle(name='../hidden'))
     with pytest.raises(PluginPackageError):
         normalize(gzip.compress(combined))
-
-
-# LLM: 只组装原闭合WorkflowStore协议，不注入测试专属执行分支。
-# 函数用途: 为单节点与暂停恢复回归构造最小真实工作流定义。
-def definition(*steps):
-    return {'descriptor': {'name': 'debug-flow', 'id': 'debug-flow', 'kind': 'workflow',
-                           'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-            'steps': [{'name': step['step_id'], **step} for step in steps]}
-
-
-# LLM: 只写测试临时Owner，使用原ScriptStore保存合法代码与IO合同。
-# 函数用途: 准备输出value字段的真实Python脚本资产。
-def script(home, script_id, code):
-    return ScriptStore(home).save_script(AssetDescriptor.from_dict({'name': script_id, 'id': script_id,
-        'kind': 'script', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-        'io_contract': {'outputs': ['value']}}), code, interpreter='python3', entrypoint='main.py')
-
-
-# LLM: 旧真实执行用例显式请求副作用，不删除输出/超时/文件断言；安全默认由新测试直调产品验证。
-# 函数用途: 调用真实单步执行并保留全部原断言，适配新的默认只预览合同。
-def debug(engine, *args, **kwargs):
-    call = getattr(engine, 'debug_step', None)
-    assert callable(call), '缺少不写账的单节点调试入口'
-    kwargs.setdefault('allow_side_effects', True)
-    return call(*args, **kwargs)
-
-
-# LLM: 真脚本执行配合原写端陷阱及前后文件对照，不用mock执行伪装零写入。
-# 函数用途: 验证mock输入、只跑选定节点以及零run/摘要变更。
-def test_debug_only_selected_step_mock_inputs_and_no_ledger_or_summary(tmp_path, monkeypatch):
-    script(tmp_path, 'double', 'import json,sys; print(json.dumps({"value":json.load(sys.stdin)["number"]*2}))')
-    WorkflowStore(tmp_path).save_workflow(definition(
-        {'step_id': 'upstream', 'mode': 'deterministic_script', 'script_id': 'double'},
-        {'step_id': 'selected', 'mode': 'deterministic_script', 'script_id': 'double',
-         'inputs_map': {'number': {'step_id': 'upstream', 'key': 'value'}}}))
-    engine = WorkflowEngine(tmp_path)
-    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob('*.json')}
-    # LLM: 任何被调用的持久写端立即令测试失败，不能静默吞掉写账。
-    # 函数用途: 捕获调试意外调用正式运行或资产摘要保存入口。
-    def forbidden(*args, **kwargs):
-        pytest.fail('debug不能写运行账或推进脚本/工作流摘要')
-    for method in ('create_run', 'save_run', 'save_step_result'):
-        monkeypatch.setattr(engine.store, method, forbidden)
-    monkeypatch.setattr(ScriptStore, 'record_run_summary', forbidden)
-    monkeypatch.setattr(WorkflowStore, 'record_run_summary', forbidden)
-    result = debug(engine, 'debug-flow', 'selected', mock_inputs={'number': 7})
-    assert result['ok'] is True and result['status'] == 'succeeded'
-    assert result['output_data'] == {'value': 14}
-    assert result['workflow_id'] == 'debug-flow' and result['step_id'] == 'selected'
-    assert result['duration_ms'] >= 0 and result['error_detail'] is None
-    assert isinstance(result['logs'], list)
-    assert not (tmp_path / 'data/workflow_runs').exists()
-    assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob('*.json')} == before
-
-
-# LLM: 先真实暂停再调试并恢复同一run，不能新开运行代替恢复验证。
-# 函数用途: 锁定调试不会引入脚本修订漂移。
-def test_debug_does_not_drift_a_paused_real_run(tmp_path):
-    script(tmp_path, 'pause', 'print(\'{"value":1,"_pause_for_resume":true}\')')
-    script(tmp_path, 'tail', 'print(\'{"value":2}\')')
-    WorkflowStore(tmp_path).save_workflow(definition(
-        {'step_id': 'pause', 'mode': 'deterministic_script', 'script_id': 'pause'},
-        {'step_id': 'tail', 'mode': 'deterministic_script', 'script_id': 'tail'}))
-    engine = WorkflowEngine(tmp_path)
-    paused = engine.run_workflow('debug-flow')
-    assert paused.status == 'paused_for_resume'
-    before = ScriptStore(tmp_path).get_script('tail')
-    result = debug(engine, 'debug-flow', 'tail')
-    assert result['status'] == 'succeeded'
-    after = ScriptStore(tmp_path).get_script('tail')
-    # source_check.checked_at是每次真实检查的内存投影；pin及持久摘要必须精确不变。
-    assert {k: v for k, v in after.items() if k != 'source_check'} == {k: v for k, v in before.items() if k != 'source_check'}
-    resumed = engine.resume_workflow_run(paused.workflow_run_id,
-        patched_step_output={'value': 1}, resolution_origin='user')
-    assert resumed.status == 'succeeded'
-    assert all(s.error_code != 'SCRIPT_REVISION_DRIFT' for s in resumed.steps)
-
-
-# LLM: 剩余映射读取注入上游对象，失败和非法预算必须保留原语义。
-# 函数用途: 验证无需上游执行的上下文映射及调试错误结构。
-def test_debug_upstream_context_and_failure_and_timeout(tmp_path):
-    script(tmp_path, 'number', 'import json,sys; print(json.dumps({"value":json.load(sys.stdin)["n"]}))')
-    WorkflowStore(tmp_path).save_workflow(definition(
-        {'step_id': 'before', 'mode': 'deterministic_script', 'script_id': 'number'},
-        {'step_id': 'pick', 'mode': 'deterministic_script', 'script_id': 'number',
-         'inputs_map': {'n': {'step_id': 'before', 'key': 'value'}}}))
-    engine = WorkflowEngine(tmp_path)
-    assert debug(engine, 'debug-flow', 'pick', context_overrides={'before': {'value': 5}})['output_data'] == {'value': 5}
-    failed = debug(engine, 'debug-flow', 'pick')
-    assert failed['ok'] is True and failed['status'] == 'failed' and failed['error_detail']
-    for timeout in (0, -1, float('nan'), True):
-        with pytest.raises(ValueError):
-            debug(engine, 'debug-flow', 'pick', timeout_seconds=timeout)
-
-
-# LLM: 实际子进程睡眠超过预算，不以假runner返回timeout代替超时证明。
-# 函数用途: 验证脚本超时有界且资产文件不变。
-def test_debug_real_script_timeout_is_bounded_and_pin_neutral(tmp_path):
-    script(tmp_path, 'slow', 'import time; time.sleep(8); print(\'{"value":1}\')')
-    WorkflowStore(tmp_path).save_workflow(definition(
-        {'step_id': 'slow', 'mode': 'deterministic_script', 'script_id': 'slow'}))
-    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob('*.json')}
-    result = debug(WorkflowEngine(tmp_path), 'debug-flow', 'slow', timeout_seconds=0.1)
-    assert result['status'] == 'failed' and result['error_detail']['code'] == 'SCRIPT_TIMEOUT'
-    assert result['duration_ms'] < 7000
-    assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob('*.json')} == before
-
-
-# LLM: 真实失败脚本需保留脱敏诊断；不能只验证logs字段存在而允许失败分支丢失内容。
-# 函数用途: 锁定单步调试失败后的stderr预览，且不触发修复回调或正式账本。
-def test_debug_failed_script_retains_diagnostic_logs(tmp_path):
-    script(tmp_path, 'fail', 'import sys; print("node-diagnostic",file=sys.stderr); sys.exit(2)')
-    WorkflowStore(tmp_path).save_workflow(definition(
-        {'step_id': 'fail', 'mode': 'deterministic_script', 'script_id': 'fail'}))
-    result = debug(WorkflowEngine(tmp_path), 'debug-flow', 'fail')
-    assert result['status'] == 'failed'
-    assert any('node-diagnostic' in line for line in result['logs'])
 
 
 # LLM: 导入真实标准库认证模块；缺模块不能由测试fake补齐。
@@ -526,17 +405,9 @@ except HostAPIError as error: print(error.code)
     assert any(value in ('TOTP_CODE_REPLAYED', 'TOTP_INVALID', 'SSO_STATE_REPLAYED') for value in results), results
 
 
-# LLM: 旧受限execute不能隐式升级成管理员空间代码执行。
-# 函数用途: 锁定调试动作的独立批准能力。
-def test_debug_requires_new_explicit_permission_not_legacy_execute():
-    from agent_py_agent.agent.plugin_host.action_specs import required_capabilities
-    assert 'workflows.debug' in required_capabilities('workflows.steps.debug', {'workflow_id': 'flow', 'step_id': 'step'})
-
-
 HOST_CASES = (
     ('plugins.packages.install', 'write', {'package_base64': 'AA=='}),
     ('plugins.packages.lifecycle', 'execute', {'plugin_id': 'sample-peek', 'action': 'status'}),
-    ('workflows.steps.debug', 'execute', {'workflow_id': 'debug-flow', 'step_id': 'one'}),
     ('users.auth.totp.setup', 'execute', {'user_id': 'alice'}),
     ('users.auth.totp.verify', 'execute', {'user_id': 'alice', 'code': '123456'}),
     ('users.auth.totp.disable', 'execute', {'user_id': 'alice', 'code': '123456'}),
@@ -698,8 +569,7 @@ def test_host_lifecycle_dispatches_original_management(production_host, monkeypa
 
 
 # LLM: 原HTTP真实执行用例显式许可副作用，不绕过授权或弱化输出断言，默认预览另有标记文件回归。
-# 函数用途: 核验MFA和显式脚本调试接入正确Owner及无账本执行器。
-def test_host_real_http_totp_and_debug_use_original_owner(production_host):
+def test_host_real_http_totp_uses_original_owner(production_host):
     from agent_py_agent.agent.plugin_host.action_specs import action_specs
     assert 'users.auth.totp.setup' in action_specs()
     production_call(production_host, 'users.local.create', {'user_id': 'alice', 'password': 'TestPassword123!'},
@@ -707,13 +577,6 @@ def test_host_real_http_totp_and_debug_use_original_owner(production_host):
     setup = production_call(production_host, 'users.auth.totp.setup', {'user_id': 'alice'})
     code = auth_module().totp_code(setup['secret'], int(auth_module().time.time()) // 30)
     assert production_call(production_host, 'users.auth.totp.verify', {'user_id': 'alice', 'code': code})['enabled']
-    home = production_host[2].home_dir
-    script(home, 'double', 'print(\'{"value":8}\')')
-    WorkflowStore(home).save_workflow(definition({'step_id': 'one', 'mode': 'deterministic_script', 'script_id': 'double'}))
-    result = production_call(production_host, 'workflows.steps.debug',
-        {'workflow_id': 'debug-flow', 'step_id': 'one', 'allow_side_effects': True})
-    assert result['status'] == 'succeeded' and result['output_data'] == {'value': 8}
-    assert not (home / 'data/workflow_runs').exists()
 
 
 # LLM: 原task登记和artifact注册是真实前置资料，安装仍经过原HTTP权限/哈希/FD读口。

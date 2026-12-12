@@ -235,6 +235,18 @@ class ToolExecutor:
                     "item_allowed_tools_explicit": ["allowed_tools" in item for item in source_items],
                 }
 
+        guidance = tool_aliases.retired_datasource_guidance(name, arguments)
+        if guidance and (name != "datasources" or name not in snapshot.available_tool_names):
+            missing = name == "datasources"
+            decision = ActionDecision("deny", ("TOOL_NOT_IN_RUNTIME_SNAPSHOT" if missing else "TOOL_INVALID_ARGUMENTS",), {
+                "failure_stage": "authorization" if missing else "validation",
+                "reported_error_code": "TOOL_RETIRED_REDIRECT",
+                "unavailable_reason": guidance,
+                "next_action": guidance,
+            })
+            return ToolExecution(original, decision, _decision_result(original, decision, time.monotonic()),
+                                 ("received", "persisted", "projected"))
+
         if name == "business_spaces" and "business_spaces" not in snapshot.available_tool_names:
             redirect = dead_business_spaces_redirect(arguments if isinstance(arguments, dict) else {})
             err_details = {k: v for k, v in redirect.items() if k != "next_action"}
@@ -347,6 +359,15 @@ class ToolExecutor:
                 result,
                 (*states, "persisted", "projected"),
             )
+
+        if not delegated and tool_aliases.retired_workflow_input(request.call.tool_name, request.call.arguments):
+            message = "旧工作流引擎已退役，本次未执行。请把固定步骤写成脚本，用脚本和一段说明重建监控。"
+            decision = ActionDecision("deny", ("TOOL_INVALID_ARGUMENTS",), {
+                "failure_stage": "validation", "boundary_error": message, "next_action": message,
+            })
+            result = _decision_result(request.call, decision, started_at,
+                host_authorization_identity=(request.write_boundary or {}).get("host_authorization_identity"))
+            return ToolExecution(request.call, decision, result, (*states, "validation_failed", "projected"))
 
         call, sources, normalization_error, normalization_details = _normalized_call(request, runtime)
         states.append("normalized")

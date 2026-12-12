@@ -16,7 +16,6 @@ import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor, RuntimeSummary, clean_json
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 from agent_py_agent.agent.workflows import run_summary_spool as spool
 
 
@@ -39,16 +38,10 @@ def next_run_summary(summary, status, duration_ms, run_at=None, last_error=""):
 def asset(tmp_path, kind):
     home = tmp_path / 'app/owners/local/sample'
     descriptor = AssetDescriptor('sample', kind, '摘要样本')
-    if kind == 'script':
-        store = ScriptStore(home)
-        store.save_script(descriptor, 'print(1)')
-        def get():
-            return store.get_script('sample')['runtime_summary']
-    else:
-        store = WorkflowStore(home)
-        store.save_workflow(WorkflowDefinition(descriptor, ()))
-        def get():
-            return store.get_workflow('sample').descriptor.runtime_summary.to_dict()
+    store = ScriptStore(home)
+    store.save_script(descriptor, 'print(1)')
+    def get():
+        return store.get_script('sample')['runtime_summary']
     return store, get
 
 
@@ -108,7 +101,7 @@ def observed_get(get, monkeypatch):
 # LLM: 历史经正式批量导入准备，每个观察点仍由真实非阻塞完成推进并走公开get。
 # 函数用途: 在60秒预算内验证1k和10k历史的固定读取预算及定义不增长。
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_public_get_budget_1k_to_10k(tmp_path, monkeypatch, kind):
     store, get = asset(tmp_path, kind)
     definition = store.owner_home / store.collection / 'sample' / store.filename
@@ -140,7 +133,7 @@ def test_public_get_budget_1k_to_10k(tmp_path, monkeypatch, kind):
 # LLM: 插入次序与摘要排序刻意不同，失败空错误继承及成功清空沿next_run_summary。
 # 函数用途: 验证唯一run_id、乱序到达和错误语义等价于稳定排序后的原fold。
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_order_and_replay_equal_sorted_fold(tmp_path, kind):
     store, get = asset(tmp_path, kind)
     records = [
@@ -220,7 +213,6 @@ def test_summary_signature_and_projection_guard():
             item.kind == item.VAR_KEYWORD for item in parameters.values())
 
     assert valid_signature(ScriptStore.record_run_summary)
-    assert valid_signature(WorkflowStore.record_run_summary)
     assert not valid_signature(lambda **kwargs: None)
 
 
@@ -285,28 +277,17 @@ def test_single_row_aggregate_write_and_direct_read(tmp_path, monkeypatch):
 # LLM: 摘要事务不能改变执行定义身份或偷改CAS版本；显式fold仍沿原资产写事务递增版本。
 # 函数用途: 核对脚本及工作流的引用、版本冲突和普通编辑后的摘要保持。
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_definition_refs_and_revision_cas(tmp_path, kind):
     store, get = asset(tmp_path, kind)
-    if kind == 'script':
-        before = store.get_script('sample')
-        reference, revision = before['execution_definition_ref'], before['revision']
-    else:
-        before = store.get_workflow('sample')
-        reference, revision = before.execution_definition_ref, before.descriptor.revision
+    before = store.get_script('sample')
+    reference, revision = before['execution_definition_ref'], before['revision']
     store.record_run_summary('sample', 'succeeded', 1, '001', blocking=False, run_id='stable')
-    if kind == 'script':
-        after = store.get_script('sample')
-        assert (after['execution_definition_ref'], after['revision']) == (reference, revision)
-    else:
-        after = store.get_workflow('sample')
-        assert (after.execution_definition_ref, after.descriptor.revision) == (reference, revision)
+    after = store.get_script('sample')
+    assert (after['execution_definition_ref'], after['revision']) == (reference, revision)
     store.fold_run_summaries('sample')
     with pytest.raises(ValueError, match='REVISION_CONFLICT'):
-        if kind == 'script':
-            store.save_script(AssetDescriptor('sample', kind, '编辑'), 'print(2)', expected_revision=revision)
-        else:
-            store.save_workflow(before, expected_revision=revision)
+        store.save_script(AssetDescriptor('sample', kind, '编辑'), 'print(2)', expected_revision=revision)
     store.record_run_summary('sample', 'succeeded', 1, '001', blocking=False, run_id='stable')
     assert get()['run_count'] == 1
 
@@ -407,18 +388,14 @@ def summary_transaction_layer(monkeypatch):
 # LLM: 删除后同ID是新生命周期，不能继承旧聚合、凭据或尚未迁移的旧叶。
 # 函数用途: 验证脚本及工作流重新创建后摘要归零，旧run_id在新资产中可以正常累计一次。
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_delete_recreate_isolates_summary_lifecycle(tmp_path, kind):
     store, get = asset(tmp_path, kind)
     store.record_run_summary('sample', 'failed', 1, '001', blocking=True, run_id='reused')
     spool.append(store.owner_home, kind, 'sample',
                  dict(run_id='old-pending', run_at='003', status='failed', duration_ms=9))
-    if kind == 'script':
-        assert store.delete_script('sample')
-        store.save_script(AssetDescriptor('sample', kind, '新生命周期'), 'print(1)')
-    else:
-        assert store.delete_workflow('sample')
-        store.save_workflow(WorkflowDefinition(AssetDescriptor('sample', kind, '新生命周期'), ()))
+    assert store.delete_script('sample')
+    store.save_script(AssetDescriptor('sample', kind, '新生命周期'), 'print(1)')
     assert get()['run_count'] == 0
     store.record_run_summary('sample', 'succeeded', 2, '002', blocking=False, run_id='reused')
     assert get()['run_count'] == 1
@@ -429,7 +406,7 @@ def test_delete_recreate_isolates_summary_lifecycle(tmp_path, kind):
 # LLM: 旧完成先拿到源快照，再由Event安排删除和重建，不能把旧快照的结果写进新生命周期。
 # 函数用途: 确定性交错验证两种资产的并发旧完成不会污染同ID新资产。
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_captured_old_completion_stays_in_old_lifecycle(tmp_path, monkeypatch, kind):
     store, get = asset(tmp_path, kind)
     entered, release = threading.Event(), threading.Event()
@@ -448,12 +425,8 @@ def test_captured_old_completion_stays_in_old_lifecycle(tmp_path, monkeypatch, k
         try:
             assert entered.wait(2)
             fresh = type(store)(store.owner_home)
-            if kind == 'script':
-                assert fresh.delete_script('sample')
-                fresh.save_script(AssetDescriptor('sample', kind, '新生命周期'), 'print(1)')
-            else:
-                assert fresh.delete_workflow('sample')
-                fresh.save_workflow(WorkflowDefinition(AssetDescriptor('sample', kind, '新生命周期'), ()))
+            assert fresh.delete_script('sample')
+            fresh.save_script(AssetDescriptor('sample', kind, '新生命周期'), 'print(1)')
             fresh.record_run_summary('sample', 'succeeded', 2, '002', blocking=False, run_id='fresh')
         finally:
             release.set()
@@ -466,15 +439,15 @@ def test_captured_old_completion_stays_in_old_lifecycle(tmp_path, monkeypatch, k
 # LLM: 强制能力分支时仍使用仓库真实portable读取，不把snapshot重试降级成跟随路径。
 # 函数用途: 核对两种资产在无dir_fd能力时均能取得安全摘要来源快照。
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_summary_snapshot_portable_branch(tmp_path, monkeypatch, kind, summary_transaction_layer):
-    from agent_py_agent.agent.assets import script_store, workflow_store
+    from agent_py_agent.agent.assets import script_store
     from agent_py_agent.agent.common import nofollow_fs
-    from agent_py_agent.agent.workflows import run_list_index
+    from agent_py_agent.agent.workflows import run_summary_index
     store, get = asset(tmp_path, kind)
-    module = script_store if kind == 'script' else workflow_store
+    module = script_store
     connections = []
-    connect = run_list_index.sqlite3.connect
+    connect = run_summary_index.sqlite3.connect
 
     def counted_connect(*args, **kwargs):
         connections.append(True)
@@ -483,9 +456,9 @@ def test_summary_snapshot_portable_branch(tmp_path, monkeypatch, kind, summary_t
     # 此合同验证portable只读快照，不把无dirfd能力借给后续strict私有SQLite写事务。
     with monkeypatch.context() as portable:
         portable.setattr(nofollow_fs, '_supports_dir_fd', lambda: False)
-        portable.setattr(run_list_index, '_supports_dir_fd', lambda: False)
+        portable.setattr(run_summary_index, '_supports_dir_fd', lambda: False)
         portable.setattr(module, '_supports_dir_fd', lambda: False, raising=False)
-        portable.setattr(run_list_index.sqlite3, 'connect', counted_connect)
+        portable.setattr(run_summary_index.sqlite3, 'connect', counted_connect)
         selected = store._summary_snapshot('sample')
         assert not connections
     assert (selected['id'] if kind == 'script' else selected.descriptor.id) == 'sample'

@@ -1,14 +1,13 @@
-"""资产流程图（assets.flow）：以一个监控或工作流为起点，画出触发、步骤、分支、子工作流、通知和引用的资产。
+"""资产流程图（assets.flow）：展示监控的触发、通知和引用的资产。
 
 纯函数模块：只消费调用方（插件宿主资产图处理器）给的加载器，不读写存储、不建锁；只依赖 W0 描述块与标准库。
 加载器约定（缺的资产返回 None）：
 - monitor(job_id) -> {id, name, alias, version, status, description, rules[{id, name, schedule_text, use_llm,
   target{kind, id} | None, uses[{kind, id}], delivery_mode}], uses[{kind, id}], refs{workflows, scripts, skills}}
   单任务监控的 rules 只有一项，id 为空串。
-- workflow(workflow_id) -> {id, name, version, description, steps[步骤字典], edges[{from_step_id, to_step_id, label}]}
-- asset(kind, asset_id) -> {kind, id, name, version, description}（kind 为 workflow、script、skill）
+- asset(kind, asset_id) -> {kind, id, name, version, description}（kind 为 script、skill）
 - observed(job_id, window_days) -> S3 observed_refs 行 [{kind, id, fingerprint, label, rule_id, count, rounds}]
-- catalog() -> [(kind, id, name)]：本 owner 的工作流、固定脚本、skill，供描述引用提示使用
+- catalog() -> [(kind, id, name)]：本 owner 的固定脚本、skill，供描述引用提示使用
 """
 from __future__ import annotations
 
@@ -20,17 +19,12 @@ from .asset_description import mentioned_but_unreferenced
 FLOW_MAX_NODES_COUNT = 500
 # 流程图连线数硬上限，超出截断并给出 FLOW_TRUNCATED 提示。
 FLOW_MAX_EDGES_COUNT = 2000
-# 子工作流最多展开的层数（根工作流为第 0 层）。
-FLOW_SUBWORKFLOW_DEPTH_COUNT = 5
 # 节点标签、分支条件标签最多的字符数。
 FLOW_LABEL_MAX_SIZE = 80
 # 组与步骤说明在流程图里最多带的字符数，全文用 assets.get 读取。
 FLOW_DESCRIPTION_PREVIEW_SIZE = 200
 
-FLOW_ROOT_KINDS = ('monitor', 'workflow')
-_CONDITION_MODES = frozenset({'condition', 'condition_branch'})
-_OPERATORS = {'eq': '=', 'neq': '≠', 'gt': '>', 'gte': '≥', 'lt': '<', 'lte': '≤', 'in': '∈', 'not_in': '∉',
-              'regex': '匹配'}
+FLOW_ROOT_KINDS = ('monitor',)
 
 
 # LLM: 错误码放在消息开头并带冒号，调用方按 code 映射成接口错误。
@@ -51,41 +45,16 @@ def _line(value, limit: int = FLOW_LABEL_MAX_SIZE) -> str:
     return ' '.join(value.split())[:limit]
 
 
-# LLM: 纯函数；只用结构化字段渲染，未知形状退回空串，不执行表达式。
-# 函数用途: 把一个步骤条件渲染成给人看的短标签。
-def condition_label(condition) -> str:
-    if isinstance(condition, str):
-        return _line(condition)
-    if not isinstance(condition, dict):
-        return ''
-    op = condition.get('op')
-    if op in ('and', 'or') and isinstance(condition.get('conditions'), list):
-        joiner = ' 且 ' if op == 'and' else ' 或 '
-        return _line(joiner.join(filter(None, (condition_label(item) for item in condition['conditions']))))
-    ref = condition.get('ref') if op else condition
-    subject = ''
-    if isinstance(ref, dict):
-        subject = '.'.join(str(part) for part in (ref.get('step_id'), ref.get('key')) if part not in (None, ''))
-    if op in ('exists', 'not_exists'):
-        return _line(f"{subject} {'存在' if op == 'exists' else '不存在'}")
-    if op in _OPERATORS:
-        return _line(f"{subject} {_OPERATORS[op]} {json.dumps(condition.get('value'), ensure_ascii=False)}")
-    if 'equals' in condition:
-        return _line(f"{subject} = {json.dumps(condition.get('equals'), ensure_ascii=False)}")
-    return ''
-
-
 # LLM: 状态对象只在一次 build_asset_flow 调用内使用；节点、连线按首次加入的顺序保存，键重复时保留第一次。
 # 类用途: 累积流程图的组、节点、连线和提示，并执行数量上限。
 class _FlowBuilder:
     # LLM: 只保存加载器与本次参数，不做任何 IO。
     # 函数用途: 初始化空流程图。
-    def __init__(self, loader, *, window_days, expand_subworkflows, include_observed):
+    def __init__(self, loader, *, window_days, include_observed):
         self.loader = loader
-        self.window_days, self.expand, self.include_observed = window_days, expand_subworkflows, include_observed
+        self.window_days, self.include_observed = window_days, include_observed
         self.groups, self.nodes, self.edges, self.warnings = {}, {}, {}, []
         self.truncated = {'nodes': 0, 'edges': 0}
-        self.expanded = {}
         self.assets = {}
         self.declared = set()
         self.monitor_declared = set()
@@ -159,145 +128,6 @@ class _FlowBuilder:
         return group
 
 
-# LLM: 纯函数；与原存储同一规则去掉可选的 workflow: 前缀，非文本按没有子工作流。
-# 函数用途: 规范子工作流引用。
-def _workflow_ref(value) -> str:
-    if not isinstance(value, str):
-        return ''
-    return value.split(':', 1)[1] if value.startswith('workflow:') else value
-
-
-# LLM: 纯函数；步骤类型只按 mode 决定，条件分支与通知有自己的节点类型。
-# 函数用途: 返回步骤节点的 (类型, 键前缀)。
-def _step_kind(mode):
-    if mode in _CONDITION_MODES:
-        return 'condition', 'cond'
-    if mode == 'notification':
-        return 'notification', 'notify'
-    return 'step', 'step'
-
-
-# LLM: 纯函数；显式下一跳、画布连线、depends_on 三者取并集，都没有时按步骤顺序串起来（与引擎默认顺序一致）。
-# 函数用途: 计算一个工作流内部的步骤连线 [(from_step, to_step, 画布标签)]。
-def _step_links(steps, canvas):
-    ids = [step['step_id'] for step in steps]
-    known = set(ids)
-    links, seen = [], set()
-    labels = {}
-    for edge in canvas:
-        if isinstance(edge, dict) and edge.get('from_step_id') in known and edge.get('to_step_id') in known:
-            labels.setdefault((edge['from_step_id'], edge['to_step_id']), _line(edge.get('label')))
-
-    def add(source, target):
-        if source in known and target in known and (source, target) not in seen:
-            seen.add((source, target))
-            links.append((source, target))
-
-    for step in steps:
-        for target in step.get('next_step_ids') or ():
-            add(step['step_id'], target)
-    for source, target in labels:
-        add(source, target)
-    for step in steps:
-        for dependency in step.get('depends_on') or ():
-            add(dependency, step['step_id'])
-    if not links:
-        for source, target in zip(ids, ids[1:]):
-            add(source, target)
-    return [(source, target, labels.get((source, target), '')) for source, target in links]
-
-
-# LLM: 纯函数；没有入边的步骤是入口（保持定义顺序）；全部成环时退回第一步。
-# 函数用途: 返回工作流的入口步骤编号列表。
-def _entry_steps(steps, links):
-    targets = {target for _source, target, _label in links}
-    entries = [step['step_id'] for step in steps if step['step_id'] not in targets]
-    return entries or [step['step_id'] for step in steps[:1]]
-
-
-# LLM: 每个工作流在一张图里只展开一次（不同父步骤复用同一份展开）；祖先链上出现自己即成环，不再展开；
-#   超过深度上限也不展开。返回入口节点键，没有展开时返回 None。
-# 函数用途: 展开一个工作流的步骤、分支、子工作流与声明引用。
-def _expand_workflow(builder, workflow_id, *, depth, ancestors):
-    if workflow_id in builder.expanded:
-        return builder.expanded[workflow_id]
-    row = builder.loader.workflow(workflow_id)
-    if row is None:
-        return None
-    group = builder.group('workflow', row)
-    steps = [{**step, 'subworkflow_ref': _workflow_ref(step.get('subworkflow_ref'))}
-             for step in row.get('steps') or () if isinstance(step, dict) and step.get('step_id')]
-    keys = {}
-    for step in steps:
-        node_type, prefix = _step_kind(step.get('mode'))
-        key = f"{prefix}:{workflow_id}/{step['step_id']}"
-        asset = None
-        if step.get('script_id'):
-            asset = ('script', step['script_id'])
-        elif step.get('skill_ids'):
-            asset = ('skill', step['skill_ids'][0])
-        elif step.get('subworkflow_ref'):
-            asset = ('workflow', step['subworkflow_ref'])
-        reference = None
-        if asset is not None:
-            found = builder.asset(*asset)
-            reference = {'kind': asset[0], 'id': asset[1], 'version': str((found or {}).get('version') or '')}
-        position = step.get('ui_position') if isinstance(step.get('ui_position'), dict) and step.get('ui_position') else None
-        text = step.get('description') if isinstance(step.get('description'), str) else ''
-        if builder.node(key, node_type=node_type, mode=step.get('mode') or '', group=group,
-                        label=_line(step.get('name') or step['step_id']),
-                        description=text[:FLOW_DESCRIPTION_PREVIEW_SIZE] or None, asset=reference, ui_position=position):
-            keys[step['step_id']] = key
-    links = _step_links(steps, row.get('edges') or ())
-    entries = [keys[step_id] for step_id in _entry_steps(steps, links) if step_id in keys]
-    builder.expanded[workflow_id] = entries or None
-    by_id = {step['step_id']: step for step in steps}
-    for source, target, canvas_label in links:
-        if source not in keys or target not in keys:
-            continue
-        if by_id[source].get('mode') in _CONDITION_MODES:
-            label = canvas_label or condition_label(by_id[target].get('condition'))
-            builder.edge(keys[source], keys[target], 'branch', label=label)
-        else:
-            builder.edge(keys[source], keys[target], 'next', label=canvas_label)
-    for step in steps:
-        if step['step_id'] not in keys:
-            continue
-        key = keys[step['step_id']]
-        if step.get('script_id'):
-            builder.declared.add(('script', step['script_id']))
-            builder.edge(key, builder.asset_node('script', step['script_id']), 'uses', source='declared')
-        for skill_id in step.get('skill_ids') or ():
-            builder.declared.add(('skill', skill_id))
-            builder.edge(key, builder.asset_node('skill', skill_id), 'uses', source='declared')
-        if step.get('subworkflow_ref'):
-            _link_subworkflow(builder, key, step['subworkflow_ref'], depth=depth, ancestors=ancestors | {workflow_id})
-    _description_warnings(builder, group, row.get('description'), [
-        ('script', step.get('script_id')) for step in steps] + [
-        ('skill', skill_id) for step in steps for skill_id in step.get('skill_ids') or ()] + [
-        ('workflow', step.get('subworkflow_ref')) for step in steps])
-    return builder.expanded[workflow_id]
-
-
-# LLM: 能展开就连到子工作流入口（subworkflow 边）；成环、超深、关闭展开或找不到时连到工作流资产节点。
-# 函数用途: 处理一个子工作流步骤。
-def _link_subworkflow(builder, step_key, workflow_id, *, depth, ancestors):
-    builder.declared.add(('workflow', workflow_id))
-    if builder.expand and workflow_id not in ancestors and depth + 1 <= FLOW_SUBWORKFLOW_DEPTH_COUNT:
-        entries = _expand_workflow(builder, workflow_id, depth=depth + 1, ancestors=ancestors)
-        if entries:
-            for entry in entries:
-                builder.edge(step_key, entry, 'subworkflow')
-            return
-    if builder.expand and workflow_id in ancestors:
-        builder.warnings.append({'code': 'SUBWORKFLOW_CYCLE', 'kind': 'workflow', 'id': workflow_id,
-                                 'detail': f'子工作流 {workflow_id} 成环，未再展开'})
-    elif builder.expand and depth + 1 > FLOW_SUBWORKFLOW_DEPTH_COUNT:
-        builder.warnings.append({'code': 'SUBWORKFLOW_DEPTH_LIMIT', 'kind': 'workflow', 'id': workflow_id,
-                                 'detail': f'子工作流超过 {FLOW_SUBWORKFLOW_DEPTH_COUNT} 层，未再展开'})
-    builder.edge(step_key, builder.asset_node('workflow', workflow_id), 'subworkflow')
-
-
 # LLM: R4 只做 W0 子串提示，连线仍只认结构化 ID；同一组同一资产只提示一次。
 # 函数用途: 生成 DESCRIPTION_REF_MISSING 提示。
 def _description_warnings(builder, group, text, referenced):
@@ -328,32 +158,22 @@ def _monitor_flow(builder, job_id):
                         rule_id=rule_id, use_llm=bool(rule.get('use_llm'))):
             triggers.append((rule_id, key, rule))
     targets = {(rule['target']['kind'], rule['target']['id']) for _rule_id, _key, rule in triggers
-               if isinstance(rule.get('target'), dict) and rule['target'].get('kind') in ('workflow', 'script')}
+               if isinstance(rule.get('target'), dict) and rule['target'].get('kind') == 'script'}
     monitor_refs = [(item['kind'], item['id']) for item in monitor.get('uses') or ()]
     refs = monitor.get('refs') if isinstance(monitor.get('refs'), dict) else {}
-    monitor_refs += [(kind[:-1], asset_id) for kind in ('workflows', 'scripts', 'skills') for asset_id in refs.get(kind) or ()
+    monitor_refs += [(kind[:-1], asset_id) for kind in ('scripts', 'skills') for asset_id in refs.get(kind) or ()
                      if (kind[:-1], asset_id) not in targets]
     for rule_id, key, rule in triggers:
         target = rule.get('target') if isinstance(rule.get('target'), dict) else None
         targeted = set()
-        if target and target.get('kind') == 'workflow':
-            builder.monitor_declared.add(('workflow', target['id']))
-            builder.declared.add(('workflow', target['id']))
-            targeted.add(('workflow', target['id']))
-            entries = _expand_workflow(builder, target['id'], depth=0, ancestors=frozenset())
-            if entries:
-                for entry in entries:
-                    builder.edge(key, entry, 'next')
-            else:
-                builder.edge(key, builder.asset_node('workflow', target['id']), 'next')
-        elif target and target.get('kind') == 'script':
+        if target and target.get('kind') == 'script':
             builder.monitor_declared.add(('script', target['id']))
             builder.declared.add(('script', target['id']))
             targeted.add(('script', target['id']))
             builder.edge(key, builder.asset_node('script', target['id']), 'uses', source='declared')
         rule_uses = [(item['kind'], item['id']) for item in rule.get('uses') or ()]
         for kind, asset_id in dict.fromkeys(rule_uses + monitor_refs):
-            if (kind, asset_id) in targeted:
+            if kind == 'workflow' or (kind, asset_id) in targeted:
                 continue
             builder.monitor_declared.add((kind, asset_id))
             builder.declared.add((kind, asset_id))
@@ -378,14 +198,13 @@ def _observed(builder, job_id, triggers):
     observed = {}
     for row in rows:
         kind, asset_id = row.get('kind'), row.get('id')
-        if kind not in ('script', 'workflow', 'skill') or not asset_id:
+        if kind not in ('script', 'skill') or not asset_id:
             continue
         total = observed.setdefault((kind, asset_id), [0, 0])
         total[0] += int(row.get('count') or 0)
         total[1] += int(row.get('rounds') or 0)
         source = by_rule.get(str(row.get('rule_id') or ''), first)
-        if source is None or kind == 'workflow' and builder.expanded.get(asset_id):
-            # 已展开的工作流本身就是图里的步骤，只计入提示，不再另画资产节点。
+        if source is None:
             continue
         builder.edge(source, builder.asset_node(kind, asset_id), 'uses', source='observed',
                      count=int(row.get('count') or 0), rounds=int(row.get('rounds') or 0),
@@ -430,16 +249,13 @@ def _fit_bytes(nodes, edges, budget):
 
 # LLM: 起点只能是监控或工作流；加载器的读失败按原异常上抛，由调用方映射；结果顺序只取决于输入，重复调用结果相同。
 # 函数用途: 构建 assets.flow 的返回体 {root, groups, nodes, edges, warnings, truncated}。
-def build_asset_flow(root_kind, root_id, loader, *, observed_window_days=3, expand_subworkflows=True,
+def build_asset_flow(root_kind, root_id, loader, *, observed_window_days=3,
                      include_observed=True, max_bytes=None) -> dict:
     if root_kind not in FLOW_ROOT_KINDS:
-        raise AssetFlowError('FLOW_ROOT_UNSUPPORTED', '流程图起点只能是 monitor 或 workflow')
-    builder = _FlowBuilder(loader, window_days=observed_window_days, expand_subworkflows=expand_subworkflows,
+        raise AssetFlowError('FLOW_ROOT_UNSUPPORTED', '流程图起点只能是 monitor')
+    builder = _FlowBuilder(loader, window_days=observed_window_days,
                            include_observed=include_observed)
-    if root_kind == 'monitor':
-        _monitor_flow(builder, root_id)
-    elif _expand_workflow(builder, root_id, depth=0, ancestors=frozenset()) is None and root_id not in builder.expanded:
-        raise AssetFlowError('ASSET_NOT_FOUND', f'当前 owner 没有工作流 {root_id}')
+    _monitor_flow(builder, root_id)
     nodes, edges = list(builder.nodes.values()), list(builder.edges.values())
     dropped_nodes, dropped_edges = builder.truncated['nodes'], builder.truncated['edges']
     if max_bytes is not None:

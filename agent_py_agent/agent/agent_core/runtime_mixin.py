@@ -47,7 +47,6 @@ from ..settings.live_switches import refresh_live_switches
 from ..settings.runtime_guard_config import RuntimeGuardPolicy
 from ._finalization_service import FinalizationService
 from ._runtime_params import FinalizeContext
-from ._tool_loop_service import MutationBook, current_mutation_book, mutation_book_scope
 from .cli_run_conversation import (
     bind_cli_run_conversation,
     persist_cli_run_assistant,
@@ -307,7 +306,6 @@ class SimpleAgentRuntimeMixin:
             request_id=params.request_id,
             attempt_id=params.attempt_id,
             run_id=params.run_id,
-            mutation_book=current_mutation_book(params.run_id, params.attempt_id),
             task_id=params.task_id,
             source=params.source,
             do_save=self.config.auto_save_memory if params.save is None else params.save,
@@ -1289,15 +1287,13 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
                 ),
             )
             _log_run_stage("context_ready", params, started_mono=_run_stage_started)
-            # 账本随已绑定的尝试生存，跨本尝试内的 Compact 参数替换共用。
-            with mutation_book_scope(MutationBook(params.run_id, params.attempt_id, [])):
-                loop_params = _runtime_loop_params(user_prompt, prepared, params)
-                if park:
-                    loop_result = yield from _execute_runtime_loop_steps(agent, loop_params, park=True)
-                else:
-                    loop_result = _execute_runtime_loop(agent, loop_params)
-                _log_run_stage("loop_done", params, started_mono=_run_stage_started)
-                ctx = agent._build_finalize_context(root_user_prompt, prepared, loop_result, params)
+            loop_params = _runtime_loop_params(user_prompt, prepared, params)
+            if park:
+                loop_result = yield from _execute_runtime_loop_steps(agent, loop_params, park=True)
+            else:
+                loop_result = _execute_runtime_loop(agent, loop_params)
+            _log_run_stage("loop_done", params, started_mono=_run_stage_started)
+            ctx = agent._build_finalize_context(root_user_prompt, prepared, loop_result, params)
             finalize = partial(_finalize_runtime_turn, agent, params, ctx)
             if params.source == "background_main_agent" and params.context_scope != "task_local":
                 result = commit_background_slice(

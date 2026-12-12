@@ -23,7 +23,6 @@ from .turn_extractor import (
     _redact,
     _script_spec,
     _skill_markdown,
-    _workflow_spec,
     _write_record,
 )
 
@@ -567,7 +566,7 @@ def _compile_spec(session, script_id, title, overrides):
 
 
 # LLM: 输入是已读取的内存快照；状态、schema、AST沿原合同验证，此函数不取锁、不写盘或启动浏览器。
-# 函数用途: 纯内存构建脚本和可选工作流、Skill预览。
+# 函数用途: 纯内存构建脚本和可选 Skill预览。
 def _compile_preview(session, script_id, title, overrides, options):
     if session['status'] not in {'STOPPED', 'COMPILED'}:
         raise ValueError('RECORDER_STATE_NOT_STOPPED')
@@ -575,8 +574,6 @@ def _compile_preview(session, script_id, title, overrides, options):
     title = _redact(title or session['title'] or '浏览器录制回放')
     spec = _compile_spec(session, script_id, title, overrides)
     result = {'script_spec': spec}
-    if options.get('generate_workflow'):
-        result['workflow_spec'] = _workflow_spec(script_id, title, [spec])
     if options.get('generate_skill'):
         result['skill_markdown'] = _skill_markdown(script_id, title, f'1. 核对录制动作与访问范围。\n2. 提供参数及安全凭据后执行脚本 {script_id}。')
     return result
@@ -586,7 +583,9 @@ def _compile_preview(session, script_id, title, overrides, options):
 # 函数用途: 预览录制编译结果，或经明确保存选项提交脚本和会话状态。
 def compile_recording_to_script(owner_home: Path, *, recording_id: str, script_id: str = '', title: str = '',
                                 parameter_overrides: Mapping[str, Mapping[str, object]] | None = None, **options) -> dict[str, object]:
-    if options.keys() - {'save_to_store', 'scope', 'workspace_root', 'generate_workflow', 'generate_skill'} or type(options.get('save_to_store', False)) is not bool:
+    if 'generate_workflow' in options:
+        raise ValueError('旧工作流引擎已退役，未编译。请去掉 generate_workflow，使用固定脚本或 Skill。')
+    if options.keys() - {'save_to_store', 'scope', 'workspace_root', 'generate_skill'} or type(options.get('save_to_store', False)) is not bool:
         raise ValueError('RECORDER_OPTIONS_INVALID')
     if not options.get('save_to_store', False):
         return _compile_preview(get_recording_session(owner_home, recording_id), script_id, title, parameter_overrides or {}, options)

@@ -552,7 +552,7 @@ def test_listed_parameter_classification_has_exact_counts():
         assert not spec.user_editable and not spec.writable
     for key in ("gateway_restart_mode", "gateway_restart_fast_timeout_seconds"):
         assert registry[key].tier == "deployment" and not registry[key].user_editable
-    for key in ("technical_cutoff_continuation_enabled", "tool_wait_input_reply_enabled", "workflow_auto_dispatch_reviewers"):
+    for key in ("technical_cutoff_continuation_enabled", "tool_wait_input_reply_enabled"):
         assert registry[key].tier == "advanced" and registry[key].effect == "immediate"
     capacity = registry["gateway_llm_inflight_limit"]
     assert capacity.tier == "deployment" and capacity.effect == "restart_gateway" and not capacity.user_editable

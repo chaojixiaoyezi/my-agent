@@ -10,8 +10,19 @@ from zoneinfo import ZoneInfo
 
 from ..conversation.control_commands import ConversationControlResult
 from ..scheduler.control import settle_monitor_occurrence
-from ..scheduler.repository import SchedulerRepositoryError, SchedulerStateError
-from ..scheduler.schedule import ScheduleValidationError, _canonical_zone_name
+from ..scheduler.monitor_state import (
+    retired_workflow,
+)
+from ..scheduler.repository import (
+    SchedulerRepositoryError,
+    SchedulerStateError,
+    require_current_monitor,
+)
+from ..scheduler.schedule import (
+    RETIRED_WORKFLOW_MESSAGE,
+    ScheduleValidationError,
+    _canonical_zone_name,
+)
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import OwnerIdentity
 from .schedule_diagnostics import ScheduleOwnerChanged, schedule_arguments, schedule_failure
@@ -278,6 +289,7 @@ def _collect_monitor_used_refs(owner_home, job) -> tuple[dict[str, list[str]], l
                     refs[key] = list(dict.fromkeys([*refs.get(key, []), asset_id]))
                     if kind == 'workflow' and not target_workflows:
                         target_workflows.append(asset_id)
+    target_workflows.extend(refs.get('workflows', ()))
     return refs, list(dict.fromkeys(target_workflows))
 
 
@@ -323,7 +335,7 @@ def _monitor_detail(
         skill_refs=refs.get('skills', ()),
     )
 
-    lines = []
+    lines = [RETIRED_WORKFLOW_MESSAGE] if retired_workflow(job) else []
     desc_text = trim_description_for_surface(view['text'], surface=surface, max_im_chars=max_im_chars)
     lines.append(f'描述：{desc_text}' if desc_text else '描述：暂无描述')
 
@@ -490,6 +502,8 @@ def _result(ok,text,details=None,*,code=''):
 # LLM: 所有变更走原 version CAS，来源和已预留 run 不改；通知字段不从 prompt 推断。
 # 函数用途: 对原监控应用明确暂停、恢复或通知设置，其它操作只读。
 def _apply_monitor_control(repository, job, operation, parts, actor):
+    if operation == 'resume':
+        require_current_monitor(job)
     if operation in {'pause','resume'} and len(parts)==3:
         from ..scheduler.monitor_state import rule_enable_patch
         updated=repository.update_job(job['job_id'],patch=rule_enable_patch(job,parts[2],operation=='resume'),expected_version=job['version'])

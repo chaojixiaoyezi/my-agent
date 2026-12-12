@@ -36,10 +36,10 @@ from .v13_store import v13_digest, v13_store_for
 # 包内合规声明只认这个目录前缀和固定三段路径，别处的文件不参与合规控制项目录。
 _COMPLIANCE_PREFIX = 'compliance/'
 # 包内内容按一级目录归属，未登记的目录不猜成任何资产类型。
-_CONTENT_BUCKETS = {'skills': 'skills', 'workflows': 'workflows', 'scripts': 'scripts',
+_CONTENT_BUCKETS = {'skills': 'skills', 'scripts': 'scripts',
                     'rules': 'detection_rules', 'detections': 'detection_rules'}
 # 合规映射只能引用这四类运行资产，与 V13ControlMapping 的枚举一致。
-_ASSET_KINDS = ('rule', 'workflow', 'script', 'skill')
+_ASSET_KINDS = ('rule', 'script', 'skill')
 
 
 # LLM: 时间只来自注入时钟，输出可排序 UTC 时间，不读展示时间作为执行事实。
@@ -242,7 +242,7 @@ def _compliance_mappings(snapshot):
 # LLM: 内容清单只按一级目录归属，未声明目录不猜资产；合规映射来自包内结构化声明。
 # 函数用途: 把包快照投影成 V13PackageContents 与声明完整性。
 def _contents(snapshot):
-    grouped = {'skills': [], 'workflows': [], 'scripts': [], 'detection_rules': []}
+    grouped = {'skills': [], 'scripts': [], 'detection_rules': []}
     seen = set()
     for item in snapshot.manifest.files:
         first, _, rest = item.path.partition('/')
@@ -257,7 +257,7 @@ def _contents(snapshot):
             seen.add(ref)
             grouped['skills'].append({'ref': ref, 'name': name, 'summary': ''})
     mappings, complete = _compliance_mappings(snapshot)
-    return {'skills': grouped['skills'][:500], 'workflows': grouped['workflows'][:500],
+    return {'skills': grouped['skills'][:500],
             'scripts': grouped['scripts'][:500], 'detection_rules': grouped['detection_rules'][:1000],
             'compliance_mappings': [{key: row[key] for key in
                 ('framework', 'control_id', 'asset_kind', 'asset_ref')} for row in mappings[:2000]]}, complete
@@ -286,7 +286,7 @@ def _control_catalog(manager, framework):
     return catalog, ('complete' if complete else 'partial')
 
 
-# LLM: 运行事实只从已授权端口读取；规则读 v13 集合、流程读冻结 workflows.get，其余无权威端口即未知。
+# LLM: 运行事实只从已授权端口读取；规则读 v13 集合，其余无权威端口即未知。
 # 函数用途: 评估单个控制项映射资产的真实启用状态。
 def _control_facts(call, control, space_id):
     facts, readable, enabled = [], 0, 0
@@ -300,14 +300,6 @@ def _control_facts(call, control, space_id):
             row = store.get('monitor_rules', ref)
             if row is not None and (space_id is None or row.get('space_id') == space_id):
                 state = row.get('enabled') is True
-        elif kind == 'workflow':
-            try:
-                data = v13_call_frozen(call, 'workflows.get', {'workflow_ref': ref})
-            except HostAPIError:
-                data = None
-            workflow = data.get('workflow') if isinstance(data, dict) else None
-            if isinstance(workflow, dict):
-                state = workflow.get('enabled') is True
         facts.append({'asset_kind': kind, 'asset_ref': ref, 'enabled': state})
         if state is not None:
             readable += 1

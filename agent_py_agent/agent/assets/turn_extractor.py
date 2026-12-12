@@ -33,15 +33,9 @@ from . import (
 )
 from .descriptor import AccessTarget, AssetDescriptor, IOContract
 from .script_store import ScriptStore
-from .workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-    with_workflow_step_refs,
-)
 
 _PROPOSALS = 'asset_extractions'
-_CANDIDATES = {'skill': 'candidate_skills', 'script': 'candidate_scripts', 'workflow': 'candidate_workflows'}
+_CANDIDATES = {'skill': 'candidate_skills', 'script': 'candidate_scripts'}
 _CLI_VALUE = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s'";|&<>]+)'''
 _CLI_SECRET = re.compile(r'(?i)(?<![\w-])(--(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|auth[-_]?token)\s+)(' + _CLI_VALUE + ')')
 _CLI_PASSWORD_CONTEXT = re.compile(r'(?i)(?:^|[\s/])(?:mysql|psql|sshpass|login)(?:\s|$)')
@@ -393,22 +387,6 @@ if __name__ == "__main__":
     return source
 
 
-# LLM: 步骤绑定使用原WorkflowStepSpec与WorkflowDefinition；脚本先行、Skill分析最后，不在此执行。
-# 函数用途: 为提取或浏览器编译构建可直接保存的工作流。
-def _workflow_spec(workflow_id, title, scripts, skills=()):
-    steps = [WorkflowStepSpec(step_id=f'step_{index}', name=script['title'], mode='deterministic_script',
-                              script_id=script['script_id'], inputs_map={name: {'step_id': '$inputs', 'key': name}
-                              for name in script['input_schema'].get('properties', {})})
-             for index, script in enumerate(scripts, 1)]
-    if skills:
-        previous = steps[-1].step_id if steps else '$inputs'
-        steps.append(WorkflowStepSpec(step_id='analysis', name='分析提取结果', mode='llm_skill_analysis',
-                                       skill_ids=tuple(skill['name'] for skill in skills),
-                                       inputs_map={'result': {'step_id': previous}}))
-    return with_workflow_step_refs(WorkflowDefinition(
-        AssetDescriptor(id=workflow_id, kind='workflow', name=title), tuple(steps), '执行前核对参数、访问声明及授权。')).to_dict()
-
-
 # LLM: frontmatter字符串通过JSON转义避免标题注入YAML；正文仅说明步骤，不授执行或发布权。
 # 函数用途: 生成符合Skill字段与章节要求的中文说明。
 def _skill_markdown(name, title, procedure):
@@ -453,13 +431,12 @@ def main(inputs: dict) -> dict:
                                                          'executed': {'type': 'boolean'}}})
 
 
-# LLM: target_types是有限资产种类，workflow自动包含脚本依赖，all只展开当前三类，不猜监控语义。
 # 函数用途: 校验并展开用户选择的提炼类型。
 def _target_types(values):
     if isinstance(values, str) or not values or set(values) - {*_CANDIDATES, 'all'}:
         raise ValueError('EXTRACTION_TARGET_TYPES_INVALID')
     kinds = tuple(_CANDIDATES) if 'all' in values else tuple(dict.fromkeys(values))
-    return (*kinds, 'script') if 'workflow' in kinds and 'script' not in kinds else kinds
+    return kinds
 
 
 # LLM: 同源同scope/type复用稳定提案编号，重复提取不造UUID；预览不落盘，变化内容须新来源/显式编辑。
@@ -487,8 +464,6 @@ def propose_assets_from_turns(conversation_store, *, owner_home: Path, turn_refs
     candidates = analyzer(bundles, kinds) if analyzer is not None else _synthesize(bundles, kinds, proposal_id, title)
     candidates = _redact(candidates, redacted_secrets=redacted_secrets)
     proposal = {key: candidates.get(key, []) if kind in kinds else [] for kind, key in _CANDIDATES.items()}
-    if 'workflow' in kinds and 'skill' not in kinds and not proposal['candidate_workflows']:
-        raise ValueError('TURN_EXTRACTION_EMPTY_CANDIDATES')
     _validate_candidates(proposal)
     proposal.update(proposal_id=proposal_id, status='PREVIEW' if options.get('preview_only') is True else 'DRAFT', revision=1, scope=scope,
                     redacted_secrets=sorted(set(redacted_secrets)),
@@ -507,24 +482,16 @@ def propose_assets_from_turns(conversation_store, *, owner_home: Path, turn_refs
     return proposal
 
 
-# LLM: 纯workflow请求仅以有真实可执行命令证据的回合生成伴随脚本；纯文字或仅非命令工具可单独提Skill，不编造空命令流水线。
 # 函数用途: 确定性合成三类资产的最小结构。
 def _synthesize(bundles, kinds, proposal_id, title):
     prefix = proposal_id.replace('exp_', 'extracted-')
-    script_bundles = bundles
-    if 'workflow' in kinds and 'skill' not in kinds:
-        script_bundles = [bundle for bundle in bundles if bundle['commands_executed']]
-        if not script_bundles:
-            raise ValueError('TURN_EXTRACTION_EMPTY_CANDIDATES')
-    scripts = [_bundle_script(bundle, f'{prefix}_{i}', f'{title} · {i}') for i, bundle in enumerate(script_bundles, 1)] if 'script' in kinds else []
+    scripts = [_bundle_script(bundle, f'{prefix}_{i}', f'{title} · {i}') for i, bundle in enumerate(bundles, 1)] if 'script' in kinds else []
     procedure = '\n'.join(f'{i}. {b["user_prompt"]}\n   检查工具证据：' + ', '.join(c['tool_name'] for c in b['tool_invocations'])
                           for i, b in enumerate(bundles, 1))
     skills = [{'name': prefix, 'title': title, 'body': _skill_markdown(prefix, title, procedure)}] if 'skill' in kinds else []
-    workflows = [_workflow_spec(prefix, title, scripts, skills)] if 'workflow' in kinds else []
-    return dict(candidate_scripts=scripts, candidate_skills=skills, candidate_workflows=workflows)
+    return dict(candidate_scripts=scripts, candidate_skills=skills)
 
 
-# LLM: 校验候选完整性后才创建草稿或正式叶；ID单段、Python AST与原workflow合同都是硬门。
 # 函数用途: 拒绝分析器或编辑选项生成的非法资产。
 def _validate_candidates(proposal):
     for kind, key in _CANDIDATES.items():
@@ -537,14 +504,8 @@ def _validate_candidates(proposal):
             raise ValueError('EXTRACTION_DUPLICATE_ASSET')
 
 
-# LLM: 固定Python/Skill沿原合同校验；workflow须有步骤，旧空定义同样不得发布或当有效草稿返回。
 # 函数用途: 校验单个可发布候选并返回安全ID。
 def _validate_asset(kind, item):
-    if kind == 'workflow':
-        definition = WorkflowDefinition.from_any(item)
-        if not definition.steps:
-            raise ValueError('TURN_EXTRACTION_EMPTY_CANDIDATES')
-        return definition.descriptor.id
     if kind == 'script':
         if item.get('language') != 'python':
             raise ValueError('EXTRACTION_SCRIPT_LANGUAGE_INVALID')
@@ -599,7 +560,7 @@ def save_evolution_draft(owner_home, family, script, *, run_id, thread_id, creat
                 _write_record(owner_home, _PROPOSALS, previous, 'proposal_id')
             return previous
         proposal = {'proposal_id': proposal_id, 'status': 'DRAFT', 'revision': 1, 'scope': 'owner',
-                    'candidate_scripts': [script], 'candidate_skills': [], 'candidate_workflows': [],
+                    'candidate_scripts': [script], 'candidate_skills': [],
                     'created_at': created_at, 'expires_at': (_date(created_at) + timedelta(days=ttl_days)).isoformat(),
                     'redacted_secrets': [], 'workspace_root': '', 'source_turn_refs': [],
                     'family_fingerprint': family, 'evolution_occurrences': [occurrence], 'independent_reuse': False}
@@ -614,7 +575,7 @@ def _select_assets(proposal, selected):
     available = {(kind, _validate_asset(kind, item)): item
                  for kind, key in _CANDIDATES.items() for item in proposal[key]}
     requests = ([{'kind': kind, 'id': asset_id} for kind, asset_id in available] if selected is None else selected)
-    chosen, remap, seen = [], {}, set()
+    chosen, seen = [], set()
     for request in requests:
         kind, source = request.get('kind', request.get('type')), request.get('source_id', request.get('id'))
         if (kind, source) not in available or (kind, source) in seen:
@@ -622,28 +583,21 @@ def _select_assets(proposal, selected):
         seen.add((kind, source))
         item = json.loads(json.dumps(available[kind, source]))
         edits = dict(request.get('overrides', request.get('edits', {})))
-        edits.update({key: request[key] for key in ('title', 'body', 'entry_source', 'script_id', 'workflow_id', 'name') if key in request})
+        edits.update({key: request[key] for key in ('title', 'body', 'entry_source', 'script_id', 'name') if key in request})
         new_id = request.get('new_id', edits.pop('id', source))
         item = _redact(_edit_candidate(kind, item, edits, new_id))
-        remap[kind, source] = _validate_asset(kind, item)
+        _validate_asset(kind, item)
         chosen.append((kind, item))
     if not chosen:
         raise ValueError('EXTRACTION_EMPTY_SELECTION')
     identities = [(kind, _validate_asset(kind, item)) for kind, item in chosen]
     if len(set(identities)) != len(identities):
         raise ValueError('EXTRACTION_DUPLICATE_ASSET')
-    return _remap_workflows(chosen, remap)
+    return chosen
 
 
-# LLM: ID变化同步Skill frontmatter和workflow描述符，编辑结果仍经原值合同验证。
 # 函数用途: 在内存中更新单个选中候选。
 def _edit_candidate(kind, item, edits, new_id):
-    if kind == 'workflow':
-        descriptor = {**item['descriptor'], 'id': safe_asset_id(edits.pop('workflow_id', new_id))}
-        descriptor['name'] = edits.pop('title', descriptor['name'])
-        if 'body' in edits:
-            edits['body_markdown'] = edits.pop('body')
-        return {**item, **edits, 'descriptor': descriptor}
     if kind == 'script':
         if 'body' in edits:
             edits['entry_source'] = edits.pop('body')
@@ -654,24 +608,10 @@ def _edit_candidate(kind, item, edits, new_id):
     return item
 
 
-# LLM: 依赖只按显式旧新ID映射重写，不按名称相似度猜；steps仍走原WorkflowDefinition验证。
-# 函数用途: 同步选中资产重命名后的工作流引用。
-def _remap_workflows(chosen, remap):
-    for kind, item in chosen:
-        if kind != 'workflow':
-            continue
-        for step in item['steps']:
-            step['script_id'] = remap.get(('script', step.get('script_id')), step.get('script_id', ''))
-            step['skill_ids'] = [remap.get(('skill', value), value) for value in step.get('skill_ids', [])]
-        item.update(with_workflow_step_refs(WorkflowDefinition.from_any(item)).to_dict())
-    return chosen
-
-
-# LLM: 新资产正式布局与原ScriptStore/WorkflowStore一致，不创造第二份注册表；所有内容在写前验证。
 # 函数用途: 为整批资产准备全部目标文件。
 def _asset_files(chosen):
     files, assets = {}, []
-    for kind, item in sorted(chosen, key=lambda pair: pair[0] == 'workflow'):
+    for kind, item in chosen:
         asset_id = _validate_asset(kind, item)
         assets.append({'kind': kind, 'id': asset_id})
         if kind == 'script':
@@ -683,12 +623,6 @@ def _asset_files(chosen):
             payload = {**spec['descriptor'], 'entrypoint': 'main.py', 'interpreter': 'python3', 'timeout_seconds': 120}
             files['scripts', asset_id, 'script.json'] = json.dumps(payload, ensure_ascii=False)
             files['scripts', asset_id, 'main.py'] = spec['entry_source']
-        elif kind == 'workflow':
-            definition = with_workflow_step_refs(WorkflowDefinition.from_any(item))
-            payload = {**definition.descriptor.to_dict(), 'steps': [step.to_dict() for step in definition.steps], 'body_markdown': definition.body_markdown}
-            files['workflows', asset_id, 'workflow.json'] = json.dumps(payload, ensure_ascii=False)
-            if definition.body_markdown:
-                files['workflows', asset_id, 'WORKFLOW.md'] = definition.body_markdown
         else:
             files['skills', 'learned', asset_id, 'SKILL.md'] = item['body']
     return files, assets
@@ -708,29 +642,6 @@ def _prepare_files(root, files, scope):
             continue
         raise FileExistsError('EXTRACTION_ASSET_ALREADY_EXISTS')
     return files
-
-
-# LLM: 调用方已持根锁和scripts集合锁；依赖只用_get读取本scope，禁止公开方法再次取根锁。
-# 函数用途: 防止只选择工作流却留下悬空脚本或Skill。
-def _check_dependencies(root, chosen, scripts):
-    selected = {(kind, _validate_asset(kind, item)) for kind, item in chosen}
-    for kind, item in chosen:
-        if kind != 'workflow':
-            continue
-        definition = WorkflowDefinition.from_any(item)
-        for script_id in definition.descriptor.refs.scripts:
-            if ('script', script_id) not in selected and scripts._get(script_id) is None:
-                raise ValueError('EXTRACTION_DEPENDENCY_MISSING: script')
-        for skill in definition.descriptor.refs.skills:
-            if ('skill', skill) not in selected and not _skill_exists(root, skill):
-                raise ValueError('EXTRACTION_DEPENDENCY_MISSING: skill')
-
-
-# LLM: 只在当前资产根查两个规范Skill位置，nofollow读取，不跨Owner枚举。
-# 函数用途: 确认工作流引用的已有技能确实存在。
-def _skill_exists(root, name):
-    return any(read_bytes_beneath(root, parts, max_bytes=MAX_ASSET_BYTES) is not None
-               for parts in [('skills', name, 'SKILL.md'), ('skills', 'learned', name, 'SKILL.md')])
 
 
 # LLM: 只回滚锁内证实不存在的新资产；恢复失败不得报成功，不删除既有文件。
@@ -785,17 +696,15 @@ def commit_extracted_assets(owner_home: Path, *, proposal_id: str, selected_asse
 # 函数用途: 执行一次无覆盖的批量写入并持久保存COMMITTED回执。
 def _commit_batch(home, root, proposal, chosen, scope, key, *, admission=None):
     ensure_private_dir(root)
-    scripts, workflows = ScriptStore(root), WorkflowStore(root)
-    for collection in (scripts.collection, workflows.collection):
+    scripts = ScriptStore(root)
+    for collection in (scripts.collection,):
         _verify_directory_beneath(root, (collection,), create=True)
     with (
         asset_root_lock(root),
         locked_json_path(root / scripts.collection / '.assets'),
-        locked_json_path(root / workflows.collection / '.assets'),
     ):
         files, assets = _asset_files(chosen)
         files = _prepare_files(root, files, scope)
-        _check_dependencies(root, chosen, scripts)
         receipt = {'ok': True, 'proposal_id': proposal['proposal_id'], 'status': 'COMMITTED', 'committed_assets': assets}
         updated = {**proposal, 'status': 'COMMITTED', 'revision': proposal['revision'] + 1,
                    'committed_assets': assets, 'commit_key': key, 'commit_result': receipt}
@@ -810,7 +719,7 @@ def _commit_batch(home, root, proposal, chosen, scope, key, *, admission=None):
             _write_record(home, _PROPOSALS, proposal, 'proposal_id')
             raise
         for parts in files:
-            if parts[0] in (scripts.collection, workflows.collection):
+            if parts[0] in (scripts.collection,):
                 note_asset_root_changed(root, parts[0], parts[1])
     return receipt
 

@@ -648,67 +648,6 @@ def test_space_filtered_multi_page_pagination_zero_dropped_zero_duplicates(tmp_p
     assert paged_a_ids_6 == expected_space_a_ids
 
 
-# LLM: 验证operations.get读取真实WorkflowRunStore记录及路径穿越防御。
-# 函数用途: 测试规范data/workflow_runs/<id>/run.json持久化记录读取与../等非安全ID被拒绝返回OBSERVATION_NOT_FOUND。
-def test_operations_get_canonical_workflow_run_store_and_path_confinement(tmp_path: Path):
-    from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    env = _make_observability_env(tmp_path)
-    wf_store = WorkflowRunStore(tmp_path)
-
-    # 1. 真实 WorkflowRunStore 成功记录 (status='succeeded')
-    succ_record = WorkflowRunRecord(
-        workflow_run_id='wf-run-real-succ',
-        workflow_id='wf-def-test',
-        owner_id=env.owner,
-        trigger_kind='manual',
-        status='succeeded',
-        started_at=1000.0,
-        ended_at=1005.0,
-        duration_ms=5000.0,
-        business_context={'space_id': 'space-a'},
-    )
-    wf_store.save_run(succ_record)
-
-    succ_res = env.service.query('operations.get', {'operation_id': 'wf-run-real-succ'}, actor=env.actor)
-    spec = business_action_spec('operations.get')
-    validate_object(spec.result_schema, succ_res)
-    assert succ_res['operation_id'] == 'wf-run-real-succ'
-    assert succ_res['state'] == 'completed'
-    assert succ_res['target_refs'] == ['space-a']
-    assert succ_res['error'] is None
-
-    # 2. 真实 WorkflowRunStore 失败记录 (status='failed')
-    fail_record = WorkflowRunRecord(
-        workflow_run_id='wf-run-real-fail',
-        workflow_id='wf-def-test',
-        owner_id=env.owner,
-        trigger_kind='manual',
-        status='failed',
-        started_at=1000.0,
-        ended_at=1008.0,
-        duration_ms=8000.0,
-        failed_step_id='step_failed_alpha',
-        business_context={'space_id': 'space-a'},
-    )
-    wf_store.save_run(fail_record)
-
-    fail_res = env.service.query('operations.get', {'operation_id': 'wf-run-real-fail'}, actor=env.actor)
-    validate_object(spec.result_schema, fail_res)
-    assert fail_res['operation_id'] == 'wf-run-real-fail'
-    assert fail_res['state'] == 'failed'
-    assert fail_res['error'] is not None
-    assert fail_res['error']['code'] == 'WORKFLOW_FAILED'
-    assert fail_res['error']['message'] == 'step_failed_alpha'
-
-    # 3. 路径穿越与非法 operation_id 均应安全返回 OBSERVATION_NOT_FOUND
-    unsafe_ids = ['../catalog', '..\\catalog', '.', '..', '/etc/passwd', 'receipts/op-receipt-123']
-    for bad_id in unsafe_ids:
-        with pytest.raises(BusinessError, match='OBSERVATION_NOT_FOUND'):
-            env.service.query('operations.get', {'operation_id': bad_id}, actor=env.actor)
-
-
 class _BizMutatingTool(BaseTool):
     def __init__(self) -> None:
         self.calls = 0

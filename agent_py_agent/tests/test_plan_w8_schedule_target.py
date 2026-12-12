@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import get_version, latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
@@ -21,6 +20,7 @@ from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.legacy_asset_records import legacy_versions
 from agent_py_agent.tests.test_schedule_control import _agent
 from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
@@ -103,7 +103,7 @@ def test_pinned_target_runs_once_with_no_outer_model_and_ignores_summary_revisio
 def test_changed_asset_executes_current_content_even_with_published_history(tmp_path):
     case = asset_case(tmp_path)
     old = case.scripts.get_script("scheduled_script")
-    historical = latest_version(case.scripts.owner_home, "script", "scheduled_script")
+    historical = legacy_versions(case.scripts.owner_home, "script", "scheduled_script", 1, code=old["code"].encode())
     assert historical["version"] == historical["storage_revision"] == 1
     current = case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
         'print(\'{"ok":true,"value":9}\')', expected_revision=old["revision"])
@@ -117,7 +117,6 @@ def test_changed_asset_executes_current_content_even_with_published_history(tmp_
         assert row["execution_definition_ref"] == case.job["execution_target"]["execution_definition_ref"]
         result = row["structured_result"]
         assert result["output_data"] == {"ok": True, "value": 9}
-        assert result["source_check"]["pin_resolution"] == {"mode": "current"}
         assert row["target_start"]["definition"] == execution_definition_ref("script", "scheduled_script", current)
         assert row["model_call_count"] == 0 and not case.agent.backend.prompts
         assert case.scripts.get_script("scheduled_script")["code"] == current["code"]
@@ -129,14 +128,13 @@ def test_changed_asset_executes_current_content_even_with_published_history(tmp_
 def test_changed_asset_runs_with_missing_old_history(tmp_path, missing):
     case = asset_case(tmp_path)
     home = case.scripts.owner_home
-    historical = latest_version(home, "script", "scheduled_script")
-    assert get_version(home, "script", "scheduled_script", 1) == historical
+    historical = legacy_versions(home, "script", "scheduled_script", 1)
     old = case.scripts.get_script("scheduled_script")
     current = case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
         'print(\'{"ok":true,"value":9}\')', expected_revision=old["revision"])
     if missing == "version":
         (home / "data/asset_evolution/versions/script/scheduled_script/v1.json").unlink()
-        assert get_version(home, "script", "scheduled_script", 1) is None
+        assert not (home / "data/asset_evolution/versions/script/scheduled_script/v1.json").exists()
     else:
         digest = historical[missing]
         (home / "data/asset_evolution/blobs" / digest[:2] / digest).unlink()
@@ -221,7 +219,7 @@ def test_local_legacy_migration_does_not_authorize_foreign_owner_or_group(tmp_pa
         authorize_job(group.scheduler_repository, {**job, "owner": group.scheduler_repository.owner})
 
 
-def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_path, monkeypatch):
+def test_execution_stops_on_replacement_after_validation(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.registry import ToolRegistry
 
     case = asset_case(tmp_path, "script")
@@ -239,8 +237,8 @@ def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_p
     case.agent.scheduler_service.enqueue_ready_runs(now=1000)
     case.scheduler.tick(now=1001)
     row = case.agent.scheduler_repository.history()[0][0]
-    assert replaced == [True] and row["status"] == "done", row
-    assert row["structured_result"]["output_data"] == {"ok": True, "value": 7}
+    assert replaced == [True] and row["status"] == "failed", row
+    assert row["error_code"] == "SCRIPT_REVISION_DRIFT"
     assert row["model_call_count"] == 0 and not case.agent.backend.prompts
 
 

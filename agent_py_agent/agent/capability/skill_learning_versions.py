@@ -236,7 +236,6 @@ def _build_memo(
             int(rec.version),
             int(rec.revision),
             state,
-            bool(maint.get("pinned") is True),
             str(maint.get("ownership") or ""),
             exempt,
             bool(version_valid),

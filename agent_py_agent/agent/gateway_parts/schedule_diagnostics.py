@@ -10,12 +10,17 @@ import uuid
 
 from ..conversation.control_commands import ConversationControlResult
 from ..scheduler.repository import SchedulerConflictError, SchedulerNotFoundError
-from ..scheduler.schedule import ScheduleValidationError
+from ..scheduler.schedule import (
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
+    ScheduleValidationError,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _USAGE = ('用法：/schedule [job01]；/schedule history|pause|resume|run|delete|takeover|execution|cancel|recover <job01>；'
           '/schedule notify <job01> origin|local|none；/schedule settle <job01> done|not_done|redo [序号]。')
 _MESSAGES = {
+    RETIRED_WORKFLOW_CODE: RETIRED_WORKFLOW_MESSAGE,
     'SCHEDULER_MEMBERSHIP_UNAVAILABLE': '创建者成员状态待核验：群成员权限、网络或完整分页不可用，未授权代为清理。',
     'SCHEDULER_CURRENT_MEMBER_REQUIRED': '当前操作者不在原群，已拒绝代为清理。',
     'SCHEDULER_CREATOR_STILL_MEMBER': '创建者仍在原群，只有原创建者可管理该监控。',

@@ -3,7 +3,6 @@
 # 模块用途: 统一IM计划的原聊天、后台位置、隔离、模型和预检合同，不保存凭据或另建来源账。
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
 from copy import deepcopy
@@ -19,7 +18,7 @@ from ..conversation.execution_threads import (
 )
 from ..conversation.host_actor import HostActorError, HostChannelActor, resolve_host_actor
 from ..runtime_errors import DataCorruptionError
-from .schedule import ScheduleValidationError
+from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE, ScheduleValidationError
 
 EXECUTION_DEFAULTS = {"mode": "followup", "model_policy": "inherit", "profile_id": ""}
 
@@ -141,8 +140,8 @@ PRECHECK_SCHEMA = {
 EXECUTION_TARGET_SCHEMA = {
     # 公开参数在 handler 中做白名单校验，以便旧调用先丢弃过时的选择器。
     'type': ['object', 'null'], 'additionalProperties': True,
-    'description': '每轮直接执行当前 workflow/script，不启动外层模型。指定 kind、asset_id 和可选的 input_ref.inputs；定义引用由宿主生成。',
-    'properties': {'kind': {'type': 'string', 'enum': ['workflow', 'script']},
+    'description': '每轮直接执行当前 script，不启动外层模型。指定 kind、asset_id 和可选的 input_ref.inputs；定义引用由宿主生成。',
+    'properties': {'kind': {'type': 'string', 'enum': ['script']},
         'asset_id': {'type': 'string'}, 'execution_definition_ref': {'type': 'object'},
         'input_ref': {'type': 'object', 'additionalProperties': False,
             'properties': {'inputs': {'type': 'object'}}, 'required': ['inputs']}},
@@ -162,10 +161,10 @@ def normalize_execution_target(value, *, require_reference=True):
         extra = sorted(map(str, set(value) - allowed)) if isinstance(value, dict) else []
         raise ScheduleValidationError(
             f'execution_target 字段无效{"：不支持 " + "、".join(extra) if extra else "：必须是 JSON 对象"}；'
-            '例: {"kind":"workflow","asset_id":"<工作流ID>","input_ref":{"inputs":{}}}')
+            '例: {"kind":"script","asset_id":"<脚本ID>","input_ref":{"inputs":{}}}')
     kind, identifier = value.get('kind'), value.get('asset_id')
     if kind not in {'workflow', 'script'} or not isinstance(identifier, str):
-        raise ScheduleValidationError('execution_target 需要 workflow/script 与准确 asset_id')
+        raise ScheduleValidationError('execution_target 需要 script 与准确 asset_id')
     safe_asset_id(identifier)
     reference = value.get('execution_definition_ref')
     if reference is not None:
@@ -177,7 +176,7 @@ def normalize_execution_target(value, *, require_reference=True):
                 or any(c not in '0123456789abcdef' for c in reference['definition_sha256'])):
             raise ScheduleValidationError(
                 'execution_definition_ref 必须是宿主固定的原资产定义引用：它由宿主在保存时生成，不要自己填写或从 get 结果复制；'
-                '去掉该字段，只写 execution_target={"kind":"workflow","asset_id":"<ID>","input_ref":{"inputs":{...}}}')
+                '去掉该字段，只写 execution_target={"kind":"script","asset_id":"<ID>","input_ref":{"inputs":{...}}}')
     elif require_reference and 'pinned_version' not in value:
         raise ScheduleValidationError('execution_target 缺少固定 execution_definition_ref')
     inputs = value.get('input_ref', {'inputs': {}})
@@ -187,33 +186,28 @@ def normalize_execution_target(value, *, require_reference=True):
         json.dumps(inputs, allow_nan=False)
     except (ValueError, TypeError) as exc:
         raise ScheduleValidationError('input_ref 必须为有限 JSON') from exc
-    pin = value.get('pinned_version')
-    if 'pinned_version' in value and (type(pin) is not int or pin < 1):
-        raise ScheduleValidationError('pinned_version 必须是正式发布编号')
-    return {'kind': kind, 'asset_id': identifier, 'execution_definition_ref': deepcopy(reference), 'input_ref': deepcopy(inputs),
-            **({'pinned_version': pin} if pin is not None else {})}
+    # 旧记录可能仅有发布编号。允许读取，执行时只认当前定义。
+    return {'kind': kind, 'asset_id': identifier, 'execution_definition_ref': deepcopy(reference), 'input_ref': deepcopy(inputs)}
 
 
 # LLM: 摘要只排除原资产的运行/展示投影和 CAS；代码、步骤、来源、连接声明及执行开关仍属于固定定义。
 # 函数用途: 从原领域读取的完整定义计算稳定执行引用，不执行或保存资产。
 def execution_definition_ref(kind, asset_id, definition):
     from ..assets.descriptor import execution_definition_ref as script_reference
-    from ..assets.workflow_store import execution_definition_ref as workflow_reference
     value = definition.to_dict() if hasattr(definition, 'to_dict') else definition
-    digest = workflow_reference(value, kind=kind) if kind == 'workflow' else script_reference(value, kind=kind)
+    digest = script_reference(value, kind=kind)
     return {'schema_version': 'scheduler_execution_definition.v1', 'kind': kind,
         'asset_id': asset_id, 'definition_sha256': digest}
 
 
 # LLM: 只从当前原工具快照的同 owner 领域 Store 读取，不按参数或资产投影重建路径；可用不等于执行授权。
-# 函数用途: 读取当前定义及摘要；影子候选的显式历史验证仍走原发布记录。
-def resolve_execution_target(agent, value, *, runtime=None, historical=False):
-    if not historical and isinstance(value, dict):
-        value = {key: item for key, item in value.items() if key != 'pinned_version'}
+def resolve_execution_target(agent, value, *, runtime=None):
     target = normalize_execution_target(value, require_reference=False)
     if target is None:
         return None, None
-    name = 'workflows' if target['kind'] == 'workflow' else 'scripts'
+    if target['kind'] != 'script':
+        raise ExecutionTargetError(RETIRED_WORKFLOW_MESSAGE, error_code=RETIRED_WORKFLOW_CODE, reason='workflow_retired')
+    name = 'scripts'
     runtime = runtime or agent.tools.runtime_snapshot(allowed_tools=[name]).runtime(name)
     if runtime is None:
         raise ScheduleValidationError('定时执行目标工具当前不可用')
@@ -221,38 +215,21 @@ def resolve_execution_target(agent, value, *, runtime=None, historical=False):
     if getattr(tool, 'owner_home', None) != agent.home_paths.owner_home_dir:
         raise ScheduleValidationError('执行目标 owner 不一致')
     store = tool._store()
-    definition = (store.get_workflow(target['asset_id']) if target['kind'] == 'workflow'
-                  else store.get_script(target['asset_id']))
+    definition = store.get_script(target['asset_id'])
     kind, identifier = target['kind'], target['asset_id']
-    reference = execution_definition_ref(kind, identifier, definition) if definition is not None else None
-    if historical:
-        from .pinned_targets import resolve_pinned_target
-        return resolve_pinned_target(agent.home_paths.owner_home_dir, target, definition, reference)
     if definition is None:
         raise ExecutionTargetError(
             f'目标已删除或不存在，本轮未执行。你可以让监控改用另一个资产，或暂停监控。原目标为 {kind}:{identifier}。',
             error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE', reason='target_missing',
         )
-    return {**target, 'execution_definition_ref': reference}, definition
-
-
-# LLM: 旧引用只按旧算法对真实内容重新计算，不能因查不到新索引便接受当前替代定义。
-# 函数用途: 为升级前已冻结的调度引用提供字节可核验的兼容比较。
-def _legacy_execution_definition_ref(definition):
-    value = deepcopy(definition.to_dict() if hasattr(definition, 'to_dict') else definition)
-    descriptor = value.get('descriptor', value)
-    for key in ('revision', 'runtime_summary', 'used_by', 'entrypoint_path', 'source_check',
-                'source_system', 'source_binding', 'last_check_result'):
-        descriptor.pop(key, None)
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, allow_nan=False,
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {**target, 'execution_definition_ref': execution_definition_ref(kind, identifier, definition)}, definition
 
 
 # LLM: 机器分类只读取类型及错误码，文案仅供解释；继承原校验异常保持工具旧错误出口。
-# 类用途: 区分目标定义漂移与一般输入失败，不从异常正文推导状态。
+# 类用途: 区分目标不可用与一般输入失败，不从异常正文推导状态。
 class ExecutionTargetError(ScheduleValidationError):
     # LLM: 原错误码不变，额外reason只供结构化展示和验证。
-    # 函数用途: 携带固定版本失败的准确分类。
+    # 函数用途: 携带执行目标不可用的准确分类。
     def __init__(self, message, *, error_code, reason=''):
         super().__init__(message)
         self.error_code = error_code

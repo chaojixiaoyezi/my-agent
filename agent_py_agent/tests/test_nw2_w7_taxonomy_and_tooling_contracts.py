@@ -30,10 +30,9 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_identity
 from agent_py_agent.agent.runtime_errors import fallback_error_code
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
-from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
+from agent_py_agent.agent.tooling.registry import ToolRegistryParams
 from agent_py_agent.agent.tooling.tool_operation_coordinator import _unknown_outcome_result
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
-from agent_py_agent.agent.workflows.business_scope import WORKFLOW_ACTION_FIELDS
 
 
 def _registry_params(workspace: Path, *, live_config: object | None = None) -> ToolRegistryParams:

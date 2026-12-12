@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -10,9 +9,9 @@ import pytest
 from agent_py_agent.agent.conversation import runtime as conversation_runtime
 from agent_py_agent.agent.conversation.control_commands import _monitor_status_text
 from agent_py_agent.agent.scheduler import execution as scheduler_execution
-from agent_py_agent.agent.scheduler import monitor_attention
 from agent_py_agent.agent.scheduler.monitor_attention import (
     NOTICE_ATTEMPTS_MAX_COUNT,
+    NOTICE_RETRY_CAP_SECONDS,
     apply_attention,
     monitor_attention_facts,
     normalize_notice_policy,
@@ -129,7 +128,7 @@ def test_notice_results_are_recorded_and_bounded(job):
         job = record_notice_results(job, {notice_id: 'failed'}, now=2.0)
     notice, = job['attention']['notices']
     assert (notice['status'], notice['attempts']) == ('pending', NOTICE_ATTEMPTS_MAX_COUNT)
-    assert notice['retry_at'] == 2.0 + monitor_attention.NOTICE_RETRY_CAP_SECONDS
+    assert notice['retry_at'] == 2.0 + NOTICE_RETRY_CAP_SECONDS
     sent = record_notice_results(job, {notice_id: 'sent'}, now=3.0)
     assert sent['attention']['notices'] == [] and sent['attention']['last_sent']['event'] == 'first_failure'
     assert _monitor_status_text({'total': 1, 'active': 1, 'paused': 0, 'running_rules': 0, 'queued_rules': 0,
@@ -248,25 +247,6 @@ def test_script_exception_notice_cause_is_the_last_stderr_line(tmp_path, monkeyp
     assert 'Traceback' not in delivered[0] and 'xxxx' not in delivered[0], delivered[0]
 
 
-# 函数用途: 工作流脚本步骤的失败说明是 stderr 的 Python 回溯时，提醒事实里的步骤原因取最后的异常行（与脚本目标同一规则）。
-def test_workflow_script_step_traceback_cause_is_the_exception_line():
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.workflows.run_store import round_attention_facts
-
-    stderr = ('writing side.txt\nTraceback (most recent call last):\n  File "<string>", line 1, in <module>\n'
-              '    import runpy,sys,importlib.util as u\n'
-              "PermissionError: [Errno 13] Permission denied: '/private/tmp/side.txt'\n\n")
-    step = SimpleNamespace(step_id='write', status='failed', error_code='SCRIPT_EXIT_NONZERO', script_id='side',
-                           error_message=stderr, escalation_result={})
-    record = SimpleNamespace(steps=[step], failed_step_id='write', workflow_run_id='wf_1', workflow_id='wf',
-                             status='failed')
-    facts = round_attention_facts(record)
-    assert facts['step_error_message'] == "PermissionError: [Errno 13] Permission denied: '/private/tmp/side.txt'"
-    step.error_message = '步骤 write 失败：\n  输入缺少 path'  # 不是回溯：照旧压成一行
-    assert round_attention_facts(record)['step_error_message'] == '步骤 write 失败： 输入缺少 path'
-
-
 # LLM: MN P-5（2026-12-09 真机 l1）：/schedule settle job115 not_done 1 之后 /schedule history 仍只显示 failed；脚本目标声明了
 #   external，attention.uncertain[*].script_effects 却是空串（回执是账本包装，声明只在预览文字里）。真实跑两轮未确认（TUI 与飞书）：
 #   待裁决项的副作用声明取自脚本库正式记录；裁决一轮后，经 /schedule 控制入口查看的历史里这一轮显示所记裁决，另一轮显示待裁决。
@@ -350,63 +330,3 @@ def test_history_labels_skipped_rounds_as_not_delivered(tmp_path, monkeypatch, o
     lines = result.message.splitlines()[2:]
     assert '  skipped  投递:未投递（本轮跳过）' in lines[0] and '未知' not in lines[0], lines
     assert '投递:未投递' not in lines[1], lines
-
-
-# LLM: RG B4：网关正常停止（SIGTERM/重启/部署）时，已开工的工作流目标轮次被交回队列。重启后再领取：新构建按派生编号撞号
-#   （TOOL_INVALID_ARGUMENTS 运行编号已存在，假失败、无裁决项），旧构建交回的轮次（随机编号）则整轮自动重跑（违背 Q1）。
-#   造出同一状态：领取、记开工、上一次领取建的运行被停止打断（paused_for_resume），再交还领取。
-# 函数用途: 返回 (调度运行, 上一次领取建的工作流运行或 None)；scheme 为 pinned（新构建编号）、legacy（旧构建随机编号）或 not_started。
-def _requeued_after_stop(case, scheme):
-    from pathlib import Path
-
-    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
-    from agent_py_agent.agent.scheduler.service import SchedulerRunClaim
-    from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
-
-    class _Stopped(ScriptRunner):
-        def run_script(self, script_id, inputs=None, **_options):
-            raise InterruptedError('gateway stopping')
-
-    repo = case.agent.scheduler_repository
-    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
-    run = repo.queued_runs(now=1000)[0]
-    claim = repo.claim_run(run['run_id'], lease_seconds=30, now=1001)
-    case.agent.scheduler_service._prepare_task_link(SchedulerRunClaim(run['run_id'], claim['claim_id'], claim), now=1001)
-    repo.mark_run_running(run['run_id'], claim['claim_id'], now=1002)
-    previous = None
-    if scheme != 'not_started':
-        home = Path(case.agent.home_paths.owner_home_dir)
-        engine = WorkflowEngine(home)
-        engine.runner = _Stopped(home)
-        # 首次领取的编号与 e327 的派生式相同（单参数调用在新旧构建上都成立）。
-        pinned = {'workflow_run_id': round_workflow_run_id(run['run_id'])} if scheme == 'pinned' else {}
-        with pytest.raises(InterruptedError) as caught:
-            engine.run_workflow('scheduled_workflow', case.job['execution_target']['input_ref']['inputs'],
-                                owner_id=str(case.agent.home_paths.owner_id or ''), concurrency_policy='skip_if_running',
-                                **pinned)
-        previous = caught.value.record
-        assert previous.status == 'paused_for_resume' and previous.breakpoint['error_type'] == 'InterruptedError'
-    assert repo.release_run_claim(run['run_id'], claim['claim_id'], now=1003)  # 停止路径把本轮交回队列
-    queued = repo.get_active_run(run['run_id'])
-    assert queued['status'] == 'queued' and queued['started_at'] == 1002 and queued['claim_epoch'] == 1
-    return run, previous
-
-
-def _b4r_workflow_case(tmp_path, monkeypatch, owner):
-    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
-
-    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
-    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
-        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
-        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
-    case = w8.asset_case(tmp_path, 'workflow', origin_channel=channel,
-                         delivery={'mode': 'origin', 'reply_policy': 'explicit'})
-    monkeypatch.setattr(type(case.agent.backend), 'probe_tool_capability', lambda self: ProviderToolCapability(
-        self.name, 'local://fixture', 'fixture', False, True, 'test-native'), raising=False)
-    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
-    return case, channel
-
-

@@ -36,7 +36,7 @@ from .delivery_contracts import (
     AssetDeliveryError,
     DeliverySendOptions,
 )
-from .delivery_sanitizer import datasource_secret_values, sanitize_bundle_files
+from .delivery_sanitizer import sanitize_bundle_files
 from .script_store_support import (
     commit_delivery_items,
     delivery_item_manifest,
@@ -78,7 +78,7 @@ def _identity(owner_id):
 # 函数用途: 为预览、入箱及通知共用同一包裹摘要。
 def _bundle_summary(items):
     result = {kind + 's_count': sum(item['descriptor'].kind == kind for item in items)
-        for kind in ('workflow', 'monitor', 'script', 'skill')}
+        for kind in ('monitor', 'script', 'skill')}
     return {**result, 'total_assets_count': len(items),
         'total_bytes': sum(len(raw) for item in items for raw in item['files'].values())}
 
@@ -351,7 +351,6 @@ class AssetDeliveryService(_DeliveryStorage):
         if not isinstance(note, str) or len(note) > 4000:
             raise ValueError('note必须是最多4000字符的文本')
         safe_note = sanitize_bundle_files({'note.txt': note.encode()}, owner_home=sender,
-            extra_secrets=datasource_secret_values(sender),
             allow_secret_placeholder_replace=allow_secret_placeholder_replace)['note.txt'].decode()
         items = snapshot_delivery_bundle(sender, root_asset_kind, root_asset_id,
             include_dependencies=include_dependencies, allow_secret_placeholder_replace=allow_secret_placeholder_replace)
@@ -480,12 +479,9 @@ class AssetDeliveryService(_DeliveryStorage):
     def _toggle_canonical(self, home, kind, identifier, enabled, admission):
         from .script_store import ScriptStore
         from .skill_adapter import SkillAdapter, get_owner_skill_descriptor
-        from .workflow_store import WorkflowStore
 
         if kind == 'script':
             return ScriptStore(home).set_enabled(identifier, enabled).to_dict()
-        if kind == 'workflow':
-            return WorkflowStore(home).set_enabled(identifier, enabled).descriptor.to_dict()
         if kind == 'skill':
             get_owner_skill_descriptor(home, identifier)
             return SkillAdapter(home).set_enabled(identifier, enabled, admission=admission)
@@ -648,7 +644,9 @@ class AssetDeliveryService(_DeliveryStorage):
         for item in assets:
             kind, identifier = item['kind'], safe_asset_id(item['id'])
             key = f'{kind}:{identifier}'
-            if kind not in {'script', 'workflow', 'skill', 'monitor'} or key in result:
+            if kind == 'workflow':
+                raise AssetDeliveryError('ASSET_KIND_INVALID', '旧工作流引擎已退役，未安装。请改用固定脚本和监控。')
+            if kind not in {'script', 'skill', 'monitor'} or key in result:
                 raise AssetDeliveryError('DELIVERY_INTEGRITY_FAILED', '包裹资产身份错误或重复')
             files = item['files']
             if not isinstance(files, list) or sha256(delivery_json(files)).hexdigest() != item['content_sha256']:

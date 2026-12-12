@@ -1,4 +1,4 @@
-"""NW3 W6 verification: INIT-CTX A2/A5/W3-dup, 2B lesson-<hex> filter, 1B signal-driven mount, 3B stopwords."""
+"""NW3 W6 verification: INIT-CTX A2/A5/W3-dup, 2B lesson-<hex> filter, 3B stopwords."""
 from __future__ import annotations
 
 import hashlib
@@ -6,11 +6,6 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 
-import pytest
-
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 from agent_py_agent.agent.capability.method_tree import (
     is_opaque_undescribed_lesson_skill,
     render_method_catalog,
@@ -29,7 +24,6 @@ from agent_py_agent.agent.capability.turn_recommendations import (
     build_recommendation_index,
     render_turn_recommendations,
 )
-from agent_py_agent.agent.conversation.tool_discovery import mount_thread_asset_tools
 from agent_py_agent.agent.tooling.models import (
     KeywordToolSearchProvider,
     ToolModelHints,
@@ -38,7 +32,6 @@ from agent_py_agent.agent.tooling.models import (
     _english_stopwords as TOOL_STOPWORDS,
 )
 from agent_py_agent.agent.tooling.registry import MIN_RECOMMENDED_TOOL_SCORE
-from agent_py_agent.tests.test_compactcall_websocket import _setup
 from agent_py_agent.tests.test_tool_registry import make_test_model_spec
 
 
@@ -306,118 +299,3 @@ def test_2b_excludes_opaque_undescribed_lesson_skills_from_level0_unless_pinned(
     assert search_res.ok and "owner:lesson-deadbeef1234" in search_res.output
     get_res = tool.execute({"action": "get", "skill_id": "owner:lesson-deadbeef1234"})
     assert get_res.ok and "BODY-lesson-deadbeef1234" in get_res.output
-
-
-# ---------------------------------------------------------------------------
-# PD-IC1 / 1B: Signal-driven Turn-1 mount_thread_asset_tools
-# ---------------------------------------------------------------------------
-
-def _setup_asset_thread(tmp_path, monkeypatch, *, with_script: bool = True, with_workflow: bool = True):
-    agent, thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
-    agent.tools.catalog_default_deferral_enabled = True
-    home = agent.home_paths.owner_home_dir
-    if with_script:
-        ScriptStore(home).save_script(
-            AssetDescriptor("fixed-query", "script", "固定脚本", metadata={"trigger_matchers": {"intent_keywords": ["脚本触发词"]}}),
-            "raise AssertionError('never run')",
-        )
-    if with_workflow:
-        WorkflowStore(home).save_workflow(
-            WorkflowDefinition(
-                AssetDescriptor("nightly-sync", "workflow", "夜间工作流", metadata={"trigger_matchers": {"intent_keywords": ["流程触发词"]}}),
-                (),
-                body_markdown="",
-            )
-        )
-    snapshot = agent.tools.runtime_snapshot()
-    return agent, thread, snapshot
-
-
-def test_1b_turn1_plain_greeting_mounts_nothing_and_locks_midturn_prefix(tmp_path, monkeypatch):
-    agent, thread, snapshot = _setup_asset_thread(tmp_path, monkeypatch)
-
-    turn1 = SimpleNamespace(source="user", context_scope="conversation", allowed_tools=None,
-                            task_attributes={"conversation_thread_id": thread.thread_id}, user_prompt="Hello, how are you today?")
-    assert mount_thread_asset_tools(agent, turn1, runtime_snapshot=snapshot) == ()
-    stored = agent.conversation_store.threads.require(thread.thread_id)
-    assert stored.metadata.get("asset_mount_evaluated") is True
-    assert stored.metadata.get("pinned_tool_names", []) == []
-
-    # Turn 2 explicitly mentions assets, yet Turn-1 evaluated lock keeps prefix cache stable.
-    turn2 = SimpleNamespace(source="user", context_scope="conversation", allowed_tools=None,
-                            task_attributes={"conversation_thread_id": thread.thread_id}, user_prompt="请运行 nightly-sync 和 fixed-query")
-    assert mount_thread_asset_tools(agent, turn2, runtime_snapshot=snapshot) == ()
-
-
-def test_1b_preserves_existing_thread_pinned_tool_names(tmp_path, monkeypatch):
-    agent, thread, snapshot = _setup_asset_thread(tmp_path, monkeypatch)
-
-    def seed_old_pins(current):
-        meta = dict(current.metadata)
-        meta["pinned_tool_names"] = ["scripts", "workflows"]
-        return replace(current, loaded_tool_names=("scripts", "workflows"), metadata=meta)
-
-    agent.conversation_store.threads.update_atomic(thread.thread_id, seed_old_pins)
-    turn = SimpleNamespace(source="user", context_scope="conversation", allowed_tools=None,
-                           task_attributes={"conversation_thread_id": thread.thread_id}, user_prompt="继续")
-    mounted = mount_thread_asset_tools(agent, turn, runtime_snapshot=snapshot)
-    assert mounted == ("scripts", "workflows")
-    stored = agent.conversation_store.threads.require(thread.thread_id)
-    assert stored.metadata["pinned_tool_names"] == ["scripts", "workflows"]
-    assert stored.metadata["asset_mount_evaluated"] is True
-
-
-@pytest.mark.parametrize(
-    "case,attrs,prompt,expected",
-    [
-        ("task_attr_script", {"script_id": "fixed-query"}, "继续", ("scripts",)),
-        ("rec_keyword_sc", {}, "需要脚本触发词排查", ("scripts",)),
-        ("prompt_mention_sc", {}, "请运行 fixed-query", ("scripts",)),
-        ("prompt_literal_tools", {}, "查看 workflows 和 scripts", ("scripts",)),
-    ],
-)
-def test_1b_turn1_structured_signals_pin_only_matching_asset_tool(tmp_path, monkeypatch, case, attrs, prompt, expected):
-    agent, thread, snapshot = _setup_asset_thread(tmp_path, monkeypatch)
-    params = SimpleNamespace(
-        source="user",
-        context_scope="conversation",
-        allowed_tools=None,
-        task_attributes={"conversation_thread_id": thread.thread_id, **attrs},
-        user_prompt=prompt,
-    )
-    mounted = mount_thread_asset_tools(agent, params, runtime_snapshot=snapshot)
-    assert mounted == expected, f"case {case} expected {expected}, got {mounted}"
-    stored = agent.conversation_store.threads.require(thread.thread_id)
-    assert stored.metadata["pinned_tool_names"] == list(expected)
-    assert stored.metadata["asset_mount_evaluated"] is True
-
-
-def test_1b_turn1_in_use_skill_binding_pins_only_bound_kind(tmp_path, monkeypatch):
-    agent, thread, snapshot = _setup_asset_thread(tmp_path, monkeypatch)
-    sdir = agent.home_paths.owner_home_dir / "skills" / "sc-only-skill"
-    sdir.mkdir(parents=True)
-    spath = sdir / "SKILL.md"
-    spath.write_text("---\nname: sc-only-skill\ndescription: 只绑定脚本\n---\nBODY\n", encoding="utf-8")
-    entry = SkillSnapshotEntry(
-        stable_id="owner:sc-only-skill",
-        name="sc-only-skill",
-        description="只绑定脚本",
-        path=str(spath),
-        source="owner",
-        category="owner",
-        content_sha256=hashlib.sha256(spath.read_bytes()).hexdigest(),
-        refs={"scripts": ["fixed-query"]},
-    )
-    agent._current_skill_snapshot = SkillSnapshot((entry,), (), "frozen", "local/main", str(tmp_path))
-    agent.current_skill_snapshot = lambda: agent._current_skill_snapshot
-
-    params = SimpleNamespace(
-        source="user",
-        context_scope="conversation",
-        allowed_tools=None,
-        task_attributes={"conversation_thread_id": thread.thread_id},
-        user_prompt="按之前方式继续",
-        in_use_method_ids=("owner:sc-only-skill",),
-    )
-    mounted = mount_thread_asset_tools(agent, params, runtime_snapshot=snapshot)
-    assert mounted == ("scripts",)

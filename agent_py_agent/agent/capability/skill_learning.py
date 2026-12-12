@@ -93,7 +93,6 @@ STATUS_BUSY = "busy"
 STATUS_RETRY = "retry"
 CODE_MODEL_TIMEOUT = "SKILL_LEARNING_MODEL_TIMEOUT"
 CODE_MODEL_FAILED = "SKILL_LEARNING_MODEL_FAILED"
-CODE_EVOLUTION_FAILED = "SKILL_LEARNING_EVOLUTION_FAILED"
 CODE_MERGE_DEFERRED = "SKILL_LEARNING_MERGE_DEFERRED"
 CODE_INEFFECTIVE_RECORDED = "SKILL_LEARNING_INEFFECTIVE_RECORDED"
 CODE_INEFFECTIVE_ROLLED_BACK = "SKILL_LEARNING_INEFFECTIVE_ROLLED_BACK"
@@ -244,7 +243,6 @@ class SkillLearningRunResult:
     code: str = ""
     skill_name: str = ""
     request_key: str = ""
-    evolution_notices: tuple[dict, ...] = field(default=(), kw_only=True)
     source_errno: int | None = field(default=None, kw_only=True)
     effect_outcome: str = field(default="", kw_only=True)
     reason: str = field(default="", kw_only=True)
@@ -509,13 +507,6 @@ class SkillLearningService:
         enabled, live_settings = self._live_state()
         if not enabled:
             return "ineligible"
-        evidence = getattr(ctx, 'tool_runtime_evidence', {}) or {}
-        if evidence.get('asset_evolution_run_id'):
-            request = build_learning_request(ctx, 1)
-            if request is not None:
-                request['asset_evolution_run_id'] = evidence['asset_evolution_run_id']
-                request['asset_evolution_only'] = True
-                return self._enqueue(request)
         if getattr(ctx, 'source', '') == 'background_main_agent':
             from .task_learning_bridge import enqueue_completed_task_learning
 
@@ -888,27 +879,6 @@ class SkillLearningService:
             if exc.code != CODE_SOURCE_UNREADABLE:
                 raise
             return self._retry_source_read(path, request, exc)
-        if request.get('asset_evolution_run_id'):
-            from .asset_evolution import AssetEvolutionService
-            from .asset_promotion import bind_promotion_host
-
-            try:
-                with bind_promotion_host(getattr(self.runtime, "task_completion_host", None)):
-                    result = AssetEvolutionService(
-                        self.store.skills_root.parent,
-                        maintenance_mode=live_settings.maintenance_mode,
-                    ).process(request['asset_evolution_run_id'])
-            except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
-                    OwnerQuotaExceeded, OwnerQuotaUnavailable, SkillLearningStoreError):
-                raise
-            except CuratorModelStillRunningError:
-                return SkillLearningRunResult(STATUS_BUSY, request_key=str(request.get('request_key') or ''))
-            except (TypeError, ValueError, SyntaxError, RecursionError) as exc:
-                # 只给确定性的处理错误记尝试；I/O、中断、撤权和实际未知不消费请求。
-                return self._retry_or_drop(path, request, exc, code=CODE_EVOLUTION_FAILED)
-            if request.get('asset_evolution_only'):
-                finished = self._finish(path, request, _request_event(EVENT_SKIPPED, '', request))
-                return replace(finished, evolution_notices=tuple(result.get('notices', [])))
         # 材料故障不能先花模型预算；确定性失败仍沿原 attempts 有界收口。
         try:
             material = _material(self.store, request, _snapshot_entries(self.runtime.snapshot_provider))
@@ -1819,7 +1789,6 @@ def _config_int(config: object, key: str, default: int) -> int:
 
 
 __all__ = [
-    "CODE_EVOLUTION_FAILED",
     "CODE_INEFFECTIVE_RECORDED",
     "CODE_INEFFECTIVE_RETIRED",
     "CODE_INEFFECTIVE_ROLLED_BACK",

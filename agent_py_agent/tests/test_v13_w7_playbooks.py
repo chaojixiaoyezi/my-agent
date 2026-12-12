@@ -52,96 +52,19 @@ def _call(host, action, params, *, key=None):
                    key or 'playbooks-' + uuid.uuid4().hex, None, lambda: 1793664000.0)
 
 
-# LLM: 定义只包含冻结字段，条件步骤不会触发任何外部动作。
-# 函数用途: 提供可由冻结 workflows.create 保存的最小 DAG。
-def _definition(identity='playbook-test'):
-    return {'descriptor': {'id': identity, 'kind': 'workflow', 'name': '恢复验证剧本',
-                           'summary': '条件检查', 'tags': ['recovery'], 'access_targets': [],
-                           'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-            'steps': [{'step_id': 'check', 'name': '检查条件', 'mode': 'condition',
-                       'condition': True}]}
-
-
-# LLM: 框架 schema 允许文本或对象条件；测试使用确定性的表达式输入。
-# 函数用途: 创建一个有效的纯条件工作流定义。
-def _valid_definition(identity='playbook-test'):
-    value = _definition(identity)
-    value['steps'][0]['condition'] = {'field': 'ready', 'operator': 'eq', 'value': True}
-    return value
-
-
-# LLM: 冻结 CRUD 与新 preview 都从真实 HTTP 入站，没有替换领域处理器。
-# 函数用途: 验证模板等价定义的创建、取回、更新、计划预检与不同用户隔离。
-def test_native_http_workflow_crud_and_dry_run(v13_native):
-    space_id = v13_space(v13_native)
-    definition = _valid_definition()
-    status, created = v13_call(v13_native, 'workflows.create', {'definition': definition,
-        'scope': {'scope_mode': 'spaces', 'space_ids': [space_id]}}, user='business-alice',
-        idempotency_key='playbooks-create-workflow')
-    assert status == 200, created
-    assert created['error'] is None and created['state'] == 'completed'
-    workflow_id = created['data']['workflow_ref']
-    status, fetched = v13_call(v13_native, 'workflows.get', {'workflow_ref': workflow_id}, user='business-alice')
-    assert status == 200 and fetched['data']['workflow']['workflow_ref'] == workflow_id, fetched
-    changed = copy.deepcopy(definition)
-    changed['descriptor']['summary'] = 'updated summary'
-    status, updated = v13_call(v13_native, 'workflows.update', {'workflow_ref': workflow_id, 'definition': changed},
-        user='business-alice', idempotency_key='playbooks-update-workflow',
-        expected_revision=created['data']['definition_revision'])
-    assert status == 200, updated
-    before = list(v13_native[1].home_paths.owner_home_dir.rglob('workflow_runs/*.json'))
-    status, preview = v13_call(v13_native, 'workflows.dry_run', {'workflow_id': workflow_id,
-        'space_id': space_id, 'inputs': {'ready': True}}, user='business-alice')
-    assert status == 200 and preview['error'] is None, preview
-    assert preview['data']['external_side_effects'] == 'none'
-    assert preview['data']['steps'][0]['step_id'] == 'check'
-    assert preview['data']['steps'][0]['side_effects'] == 'none'
-    assert list(v13_native[1].home_paths.owner_home_dir.rglob('workflow_runs/*.json')) == before
-    status, denied = v13_call(v13_native, 'workflows.dry_run', {'workflow_id': workflow_id,
-                             'space_id': space_id}, user='business-bob')
-    assert status == 404 and denied['error']['code'] == 'RESOURCE_NOT_FOUND', denied
-
-
 # LLM: 已冻结的错误名字不能在扩展目录复活，跨片路由只保留明确映射。
 # 函数用途: 验证旧误名和泛 GraphQL 动作被原 HTTP 闭合入口拒绝。
 def test_native_http_frozen_names_graphql_and_route_map(v13_native):
     for action in ('workflows.delete', 'workflows.scope.preview', 'workflows.scope.apply', 'graphql'):
         status, body = v13_call(v13_native, action, {}, user='business-alice')
         assert status == 400 and body['error']['code'] == 'UNSUPPORTED_ACTION', (action, body)
-    assert playbooks.FROZEN_NAME_MAPPING['workflows.delete'] == ('workflows.recycle',)
-    assert playbooks.ROUTE_MAP['POST /api/v1/playbooks/install-template'] == 'workflows.create'
     assert playbooks.ROUTE_MAP['POST /api/v1/business-context/preview'].startswith('business_context.rules.preview')
     assert 'W11 #74' in playbooks.ROUTE_MAP['POST /api/v1/marketplace/install']
 
 
-# LLM: 解析、DAG 和目录引用分别失败，不能把模型任意引用当挂载事实。
-# 函数用途: 验证纯草案终结器与可信上下文核对函数。
-def test_workflow_draft_finalizer_and_reference_guard():
-    definition = _valid_definition()
-    definition['steps'].append({'step_id': 'analyze', 'name': '分析', 'mode': 'llm_skill_analysis',
-                                'skill_ids': ['mounted-skill'], 'script_id': 'mounted-script'})
-    result = {'definition': definition, 'referenced': {'skill_ids': ['mounted-skill'],
-              'script_ids': ['mounted-script'], 'monitor_rule_ids': []}, 'warnings': []}
-    parsed = playbooks.finalize_workflow_draft(json.dumps(result))
-    assert parsed == result
-    assert playbooks.validate_workflow_draft_references(parsed, result['referenced']) == result
-    with pytest.raises(ValueError):
-        playbooks.validate_workflow_draft_references(parsed, {'skill_ids': [], 'script_ids': [], 'monitor_rule_ids': []})
-    wrong = copy.deepcopy(result)
-    wrong['referenced']['script_ids'] = []
-    with pytest.raises(ValueError):
-        playbooks.finalize_workflow_draft(json.dumps(wrong))
-    with pytest.raises((ValueError, HostAPIError)):
-        playbooks.finalize_workflow_draft('```json\n{}\n```')
-    wrong = copy.deepcopy(result)
-    wrong['definition']['steps'][0]['inputs_map'] = {'x': {'step_id': 'absent'}}
-    with pytest.raises(HostAPIError):
-        playbooks.finalize_workflow_draft(json.dumps(wrong))
-
-
 # LLM: 原脚本只是目录数据，源代码主动抛错证明发现与预检未执行它。
 # 函数用途: 在原 ScriptStore 中创建一个有能力声明的固定脚本。
-def _script(call, identity='isolate-endpoint', *, space_id=None, capability='isolate_host', vendor='NativeVendor'):
+def _script(call, identity='isolate-endpoint', *, space_id=None, capability='isolate_host', vendor='NativeVendor', targets=()):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
     from agent_py_agent.agent.assets.script_store import ScriptStore
     metadata = {'capabilities': capability if isinstance(capability, list) else [capability],
@@ -153,7 +76,7 @@ def _script(call, identity='isolate-endpoint', *, space_id=None, capability='iso
         metadata['space_id'] = space_id
     store = ScriptStore(call.owner_home)
     return store.save_script(AssetDescriptor.from_dict({'id': identity, 'kind': 'script', 'name': '隔离目标预检',
-        'owner_id': call.owner_id, 'metadata': metadata}), code="raise RuntimeError('must not execute')\n")
+        'owner_id': call.owner_id, 'metadata': metadata, 'access_targets': list(targets)}), code="raise RuntimeError('must not execute')\n")
 
 
 # LLM: 当前 owner 目录是原生来源；厂商字段大小写比较不能改变原声明。
@@ -186,76 +109,20 @@ def test_live_script_discovery_and_schema_precheck(v13_host):
     assert not bad['valid'] and not bad['scope_check']['in_scope']
 
 
-# LLM: 准备对象也沿原冻结入口，不直接手写工作流正文文件。
-# 函数用途: 在当前可信调用上下文创建真实空间及工作流。
-def _prepare(call, definition):
+def _prepare(call):
     from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_call_frozen
     space = v13_call_frozen(call, 'spaces.create', {'name': '社区测试空间'},
                            idempotency_key='playbooks-community-space')
-    workflow = v13_call_frozen(call, 'workflows.create', {'definition': definition,
-        'scope': {'scope_mode': 'spaces', 'space_ids': [space['space_id']]}},
-        idempotency_key='playbooks-community-create')
-    return space['space_id'], workflow['workflow_ref']
+    return space['space_id']
 
 
-# LLM: 已安装包采用真实激活与成员摘要；不改包文件或启动包内代码。
-# 函数用途: 构造带合法/坏定义的已启用原生内容包。
-def _install_content(call):
-    from agent_py_agent.agent.capability.package_provider import _owner_from_home
-    from agent_py_agent.agent.plugin_activation import PluginActivationRequest
-    from agent_py_agent.agent.plugin_content_activation import PluginContentActivation
-    from agent_py_agent.agent.plugin_install_store import PluginInstallStore
-    from agent_py_agent.agent.plugin_installation import PluginInstallRequest
-    from agent_py_agent.agent.plugin_package import inspect_plugin_package
-    from agent_py_agent.tests.test_capability_package import content_bundle
-    files = {'CAPABILITY.md': b'# Workflow templates',
-             'workflows/recovery.json': json.dumps(_valid_definition('template-recovery')).encode(),
-             'workflows/invalid.json': b'{"not":"workflow"}',
-             'scripts/never.py': b"raise RuntimeError('must not execute')"}
-    store = PluginInstallStore(_owner_from_home(call.owner_home))
-    entry = store.install(PluginInstallRequest(inspect_plugin_package(content_bundle(files=files)),
-                                               'test-install', 0)).installation
-    activation = PluginContentActivation('enable', entry.manifest.plugin_id, entry.package_sha256,
-                                         entry.revision, entry.settings_revision)
-    return store.change_activation(PluginActivationRequest('enable', entry.revision, activation)).installation
-
-
-# LLM: 模板选择必须来自真实包目录，且返回定义确实能被冻结 create 使用。
-# 函数用途: 验证模板包读取、坏条目覆盖提示和模板安装主链。
-def test_templates_use_installed_package_and_report_bad_definition(v13_host):
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStore
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_call_frozen
-    call = _call(v13_host, 'workflows.templates.list', {'tag': 'recovery'})
-    entry = _install_content(call)
-    page = playbooks.list_templates(call)
-    assert page['coverage'] == 'partial' and page['next_cursor'] is None
-    assert len(page['items']) == 1
-    template = page['items'][0]
-    assert template['source'] == 'package' and template['package_id'] == entry.manifest.plugin_id
-    assert template['definition']['descriptor']['id'] == 'template-recovery'
-    origin = template['definition']['descriptor']['metadata']['derived_from']
-    assert origin
-    original_summary = template['definition']['descriptor'].get('summary', '')
-    template['definition']['descriptor']['summary'] = '用户派生的模板说明'
-    created = v13_call_frozen(call, 'workflows.create', {'definition': template['definition']},
-                              idempotency_key='playbooks-install-template')
-    saved = WorkflowStore(call.owner_home).get_workflow(created['workflow_ref'])
-    assert saved.descriptor.metadata['derived_from'] == origin
-    assert saved.descriptor.summary == '用户派生的模板说明'
-    original = playbooks.list_templates(call)['items'][0]
-    assert original['definition']['descriptor'].get('summary', '') == original_summary
-    assert original['definition']['descriptor']['metadata']['derived_from'] == origin
-
-
-# LLM: 目标由空间内原生 workflow 声明，额外 endpoint/url 不能跟着合法 ID 混入。
+# LLM: 目标由空间内固定脚本声明，额外 endpoint/url 不能跟着合法 ID 混入。
 # 函数用途: 验证范围命中、未绑定空间、目标越界与附加字段逃逸。
-def test_live_action_scope_checks_native_workflow_targets(v13_host):
-    definition = _valid_definition()
-    definition['descriptor']['access_targets'] = [{'target_id': 'edr-api', 'type': 'http',
-                                                   'endpoint': 'https://declared.invalid/api'}]
+def test_live_action_scope_checks_native_script_targets(v13_host):
     call = _call(v13_host, 'live_actions.dry_run', {})
-    space_id, workflow_id = _prepare(call, definition)
-    _script(call)
+    space_id = _prepare(call)
+    _script(call, space_id=space_id, targets=[{'target_id': 'edr-api', 'type': 'http',
+                                               'endpoint': 'https://declared.invalid/api'}])
     params = {'space_id': space_id, 'action_ref': 'script:isolate-endpoint',
               'inputs': {'host_id': 'h-1'}, 'target': {'target_id': 'edr-api'}}
     good = playbooks.dry_run_live_action(replace(call, params=params))
@@ -317,109 +184,8 @@ def test_live_mcp_uses_already_published_native_proxy(v13_host):
     assert page['items'] == [] and page['coverage'] == 'partial'
 
 
-# LLM: 唯一替身是模型派发端，目录脚本和作业快照均由真实 Store 读写。
-# 函数用途: 验证仅挂载目录进入 instruction，并钉住独立于 prompt 的可信作业事实。
-def test_workflow_draft_context_is_pinned_before_return(v13_host, monkeypatch):
-    from agent_py_agent.agent.business_spaces.v13_store import v13_store_for
-    from agent_py_agent.agent.gateway_parts import business_api_v13 as foundation
-    from agent_py_agent.agent.plugin_host.contracts import DomainResult
-    call = _call(v13_host, 'workflows.draft_from_prompt', {})
-    space_id, workflow_id = _prepare(call, _valid_definition())
-    _script(call, 'mounted-script', space_id=space_id)
-    _script(call, 'unmounted-script', space_id='different-space')
-    v13_seed(call.owner_home, 'monitor_rules', {'monitor-one': {'rule_id': 'monitor-one',
-        'owner_id': call.owner_id, 'space_id': space_id, 'script_id': 'mounted-script', 'name': '当前监控'}})
-    original = foundation.v13_call_frozen
-    instructions = []
-
-    # LLM: 只有 Skill resolver 的结构事实是合成的，挂载/自动候选刻意不同。
-    # 函数用途: 提供可观察的挂载过滤样本。
-    def frozen(current, action, params, *, idempotency_key=None, expected_revision=None):
-        if action == 'spaces.capabilities.resolve':
-            return {'candidates': [{'method_ref': 'mounted-skill', 'kind': 'skill',
-                     'availability': {'state': 'available'}, 'reason_codes': ['mounted_first'],
-                     'origin': {'source_ref': space_id}}, {'method_ref': 'automatic-skill', 'kind': 'skill',
-                     'availability': {'state': 'available'}, 'reason_codes': ['semantic_match'],
-                     'origin': {'source_ref': 'owner'}}]}
-        return original(current, action, params, idempotency_key=idempotency_key, expected_revision=expected_revision)
-
-    # LLM: 此替身只记录受理作业；不填充任何模型结果，也不代替终结验证。
-    # 函数用途: 按 W0 helper 合同接收目录快照并观察首个受理行。
-    def start(current, kind, instruction, *, space_id=None, agent_id=None, context_facts=None):
-        instructions.append(instruction)
-        v13_seed(current.owner_home, 'async_jobs', {'job-draft-test': {'job_id': 'job-draft-test',
-            'owner_id': current.owner_id, 'kind': kind, 'space_id': space_id, 'state': 'accepted',
-            'context_facts': copy.deepcopy(context_facts),
-            'revision': 0, 'updated_at': '2026-11-02T00:00:00Z'}})
-        return DomainResult(202, {'state': 'accepted', 'operation_id': 'operation-draft',
-                                  'job_id': 'job-draft-test', 'task_id': 'task-draft'})
-
-    monkeypatch.setattr(foundation, 'v13_call_frozen', frozen)
-    monkeypatch.setattr(foundation, 'v13_start_model_job', start)
-    call = replace(call, params={'space_id': space_id, 'prompt': '创建恢复剧本'})
-    accepted = playbooks.draft_from_prompt(call)
-    assert accepted.http_status == 202
-    row = v13_store_for(call).get('async_jobs', 'job-draft-test')
-    facts = row['context_facts']
-    assert facts['skill_ids'] == ['mounted-skill'] and facts['script_ids'] == ['mounted-script']
-    assert facts['monitor_rule_ids'] == ['monitor-one']
-    assert 'unmounted-script' not in instructions[0] and 'automatic-skill' not in instructions[0]
-    assert canonical_facts(facts) in instructions[0]
-
-
-# LLM: 统一 JSON 编码只用于比较实际 instruction 子串。
-# 函数用途: 返回目录快照的稳定编码。
-def canonical_facts(facts):
-    from agent_py_agent.agent.plugin_host.schemas import canonical_json
-    return canonical_json(facts)
-
-
 # LLM: 此测试必须穿过实际通用终结口，不能手动调用 guard 代替接线。
 # 函数用途: 证明合法 JSON 但跨目录的引用被终结为 JOB_RESULT_INVALID。
-
-
-# LLM: 只声称本机真实运输和原后台接单，不把 Echo 当成真实模型草案生成验收。
-# 函数用途: 验证草案 accepted 的准确 202 信封且没有保存工作流。
-def test_native_http_draft_accepts_without_saving_workflow(v13_native, monkeypatch):
-    from agent_py_agent.agent.conversation import session_task_dispatch
-    from agent_py_agent.agent.gateway_parts import business_api_v13 as foundation
-    frozen = foundation.v13_call_frozen
-    report_error = session_task_dispatch.runtime_error_report
-    observed = []
-
-    # LLM: 只增加异常发生位置的观察，不改变原派发器返回或状态。
-    # 函数用途: 诊断原生接单底层失败，避免将未知错误猜成沙箱问题。
-    def report(error, *, context):
-        import traceback
-        print('W7_NATIVE_DISPATCH_FRAMES', traceback.extract_tb(error.__traceback__)[-8:])
-        return report_error(error, context=context)
-
-    monkeypatch.setattr(session_task_dispatch, 'runtime_error_report', report)
-
-    # LLM: 只记录原端口的准确异常链，不改变调用、返回值或就绪判定。
-    # 函数用途: 为真实接单失败保留最短领域观察点。
-    def trace(current, action, params, *, idempotency_key=None, expected_revision=None):
-        try:
-            return frozen(current, action, params, idempotency_key=idempotency_key, expected_revision=expected_revision)
-        except Exception as error:
-            import traceback
-            outcome = getattr(error, 'outcome', None)
-            observed.append((action, traceback.format_exc(), repr(outcome)))
-            if outcome is not None:
-                print('W7_NATIVE_DISPATCH', action, getattr(outcome, 'output', ''))
-            raise
-
-    monkeypatch.setattr(foundation, 'v13_call_frozen', trace)
-    space_id = v13_space(v13_native)
-    status, before = v13_call(v13_native, 'workflows.list', {'space_id': space_id}, user='business-alice')
-    assert status == 200, before
-    status, accepted = v13_call(v13_native, 'workflows.draft_from_prompt',
-        {'space_id': space_id, 'prompt': '生成仅检查输入条件的工作流草案'}, user='business-alice',
-        idempotency_key='playbooks-draft-http-accepted')
-    assert status == 202 and accepted['state'] == 'accepted' and accepted['error'] is None, (accepted, observed)
-    assert accepted['data']['job_id'] and accepted['data']['task_id']
-    status, after = v13_call(v13_native, 'workflows.list', {'space_id': space_id}, user='business-alice')
-    assert status == 200 and after['data']['items'] == before['data']['items'], after
 
 
 # LLM: 脏声明单列为覆盖不足；重复能力不应污染分页或看起来像多条真实动作。
@@ -432,29 +198,3 @@ def test_live_catalog_bad_declarations_are_partial_not_false_complete(v13_host):
     page = playbooks.discover_live_actions(call)
     assert len(page['items']) == 1 and page['coverage'] == 'partial'
     assert page['items'][0]['capability'] == 'isolate_host'
-
-
-# LLM: 单元替换只观察冻结 preview 边界，不能把假计划当作原运行验收。
-# 函数用途: 证明 DryRun 没有其它领域调用，并保留错误与逐步骤副作用投影。
-def test_dry_run_only_calls_frozen_preview(v13_host, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import business_api_v13 as foundation
-    call = _call(v13_host, 'workflows.dry_run', {'workflow_id': 'workflow-ref',
-                                              'space_id': 'space-ref', 'inputs': {'x': 1}})
-    calls = []
-
-    # LLM: 所有其它动作均失败，强制测试不能用执行或模型代替预检。
-    # 函数用途: 提供一个可观察且含被阻断步骤的冻结预览计划。
-    def preview(current, action, params, *, idempotency_key=None, expected_revision=None):
-        calls.append((action, params))
-        assert action == 'workflows.preview'
-        return {'plan': [{'step_id': str(index), 'mode': mode, 'would_execute': index != 0}
-                         for index, mode in enumerate(('http_request', 'tool_call', 'notification',
-                                                       'script', 'agent_task', 'condition_branch', 'llm_prompt'))],
-                'required_capabilities': ['execute'], 'errors': []}
-
-    monkeypatch.setattr(foundation, 'v13_call_frozen', preview)
-    result = playbooks.dry_run(call)
-    assert calls == [('workflows.preview', {'workflow_ref': 'workflow-ref', 'space_id': 'space-ref', 'inputs': {'x': 1}})]
-    assert [row['side_effects'] for row in result['steps']] == ['external'] * 5 + ['none', 'unknown']
-    assert not result['steps'][0]['would_run'] and result['steps'][0]['blocked_reason']
-    assert result['external_side_effects'] == 'none'

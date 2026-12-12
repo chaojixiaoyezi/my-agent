@@ -114,174 +114,6 @@ def ordered_thread_loaded_tools(agent: object, params: object) -> tuple[str, ...
     return normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
 
 
-def _turn1_matched_asset_tools(
-    agent: object,
-    params: object,
-    *,
-    authorized: tuple[str, ...],
-    rows: list[dict],
-    monitors: list[dict],
-) -> tuple[str, ...]:
-    """根据 Turn-1 结构化信号筛选值得首轮预挂的 workflows / scripts 入口。"""
-    from ..capability.method_carry import prompt_method_ids
-    from ..capability.turn_recommendations import (
-        _alias_pattern,
-        _english_stopwords,
-        build_recommendation_index,
-    )
-
-    active_assets = [
-        row for row in rows
-        if row.get("kind") == "script"
-        and row.get("enabled") is True
-        and (row.get("metadata") or {}).get("hidden") is not True
-    ]
-    available_tools = {"scripts"} & set(authorized) if active_assets else set()
-    if not available_tools:
-        return ()
-
-    matched: set[str] = set()
-    attrs = getattr(params, "task_attributes", None)
-    if isinstance(attrs, dict):
-        if attrs.get("script_id") or attrs.get("script_ids"):
-            matched.add("scripts")
-        work_kind = str(attrs.get("work_kind") or attrs.get("asset_kind") or "").strip().casefold()
-        if "script" in work_kind:
-            matched.add("scripts")
-
-    skill_rows_by_id: dict[str, dict] = {}
-    script_ids: set[str] = set()
-    for row in rows:
-        kind = row.get("kind")
-        row_id = str(row.get("id") or "").strip()
-        if kind == "script" and row_id:
-            script_ids.add(row_id)
-        elif kind == "skill":
-            meta = row.get("metadata") or {}
-            for key in (meta.get("stable_id"), row_id, row.get("name")):
-                clean = str(key or "").strip()
-                if clean:
-                    skill_rows_by_id[clean] = row
-
-    def add_skill_bindings(skill_row: dict) -> None:
-        refs = skill_row.get("refs") or {}
-        meta = skill_row.get("metadata") or {}
-        if (isinstance(refs, dict) and refs.get("scripts")) or meta.get("script_ids"):
-            matched.add("scripts")
-
-    method_ids = (
-        *prompt_method_ids(agent),
-        *(getattr(params, "in_use_method_ids", None) or ()),
-        *(getattr(params, "selected_skill_ids", None) or ()),
-        *(getattr(params, "required_skill_ids", None) or ()),
-    )
-    for raw_id in method_ids:
-        clean = str(raw_id or "").strip()
-        if not clean:
-            continue
-        if clean.startswith("script:") or clean in script_ids:
-            matched.add("scripts")
-        else:
-            skill_row = skill_rows_by_id.get(clean.removeprefix("skill:"))
-            if skill_row is not None:
-                add_skill_bindings(skill_row)
-
-    prompt = str(getattr(params, "user_prompt", "") or getattr(params, "root_user_prompt", "") or "")
-    attachments = tuple(getattr(params, "attachments", None) or ())
-    ocr_texts = tuple(getattr(params, "ocr_texts", None) or ())
-    if prompt or attachments or ocr_texts:
-        recs = build_recommendation_index(rows, monitors=monitors).match(
-            prompt, attachments=attachments, ocr_texts=ocr_texts
-        )
-        for item in recs:
-            kind = item.get("kind")
-            if kind == "script":
-                matched.add("scripts")
-            elif kind == "skill":
-                for ref in item.get("bound_methods") or ():
-                    ref_str = str(ref or "")
-                    if ref_str.startswith("script:"):
-                        matched.add("scripts")
-                skill_row = skill_rows_by_id.get(str(item.get("id") or "").strip())
-                if skill_row is not None:
-                    add_skill_bindings(skill_row)
-
-    if prompt:
-        folded = prompt[:65536].casefold()
-        for tool_name in available_tools:
-            if _alias_pattern(tool_name).search(folded):
-                matched.add(tool_name)
-        for row in active_assets:
-            tool_name = "scripts"
-            if tool_name in matched or tool_name not in available_tools:
-                continue
-            for candidate in (row.get("id"), row.get("name")):
-                text = str(candidate or "").casefold().strip()
-                if text and text not in _english_stopwords and _alias_pattern(text).search(folded):
-                    matched.add(tool_name)
-                    break
-
-    return tuple(name for name in authorized if name in (matched & available_tools))
-
-
-# LLM: 仅主线程非隔离范围在首轮按结构化信号预挂命中资产入口，并原子锁定已评估标记以保持会话前缀稳定；
-#   不回收已有线程持久化 pinned_tool_names，不伪造搜索或授予执行权。
-# 函数用途: Turn 1 按结构化信号将命中的 scripts/workflows 挂到本线程，已有引脚与评估后轮次保持稳定。
-def mount_thread_asset_tools(agent: object, params: object, *, runtime_snapshot: object) -> tuple[str, ...]:
-    from ..capability.turn_recommendations import authorized_asset_tools, inventory_for_agent
-    from ..runtime_context import current_subagent_run_id
-
-    attrs = getattr(params, "task_attributes", None) or {}
-    scope = str(getattr(params, "context_scope", "default") or "").strip().lower()
-    if scope in {"task_local", "isolated", "control_plane"} or attrs.get("agent_thread_id") or current_subagent_run_id(agent):
-        return ()
-    thread_id = run_thread_id(params)
-    store = getattr(agent, "conversation_store", None)
-    if not thread_id or store is None:
-        return ()
-    existing = store.threads.load(thread_id)
-    if existing is None:
-        return ()
-    if existing.metadata.get("asset_mount_evaluated") is True:
-        return normalized_loaded_tools(existing.loaded_tool_names)
-
-    allowed = getattr(params, "allowed_tools", None)
-    authorized = authorized_asset_tools(runtime_snapshot, allowed)
-    rows, monitors, _home = inventory_for_agent(agent, runtime_snapshot=runtime_snapshot, allowed_tools=allowed)
-    matched_names = _turn1_matched_asset_tools(
-        agent, params, authorized=authorized, rows=rows, monitors=monitors
-    ) if authorized and rows else ()
-
-    # LLM: 锁内仅合并最新线程的已结构化名称并写入 asset_mount_evaluated=True，保留并发发现顺序与已有 pin。
-    # 函数用途: 原子发布同一线程的 Turn-1 资产挂载裁决。
-    def merge(thread):
-        if thread.metadata.get("asset_mount_evaluated") is True:
-            return thread
-        loaded = normalized_loaded_tools([*thread.loaded_tool_names, *matched_names])
-        metadata = dict(thread.metadata)
-        metadata["asset_mount_evaluated"] = True
-        history = normalized_loaded_tools([*metadata.get("discovered_tool_history", ()), *thread.loaded_tool_names, *matched_names])
-        pins = normalized_loaded_tools([*metadata.get("pinned_tool_names", ()), *matched_names])
-        if history:
-            metadata["discovered_tool_history"] = list(history)
-        if pins:
-            metadata["pinned_tool_names"] = list(pins)
-        if matched_names:
-            _advance_discovery_exposure_epoch(metadata)
-        added = tuple(name for name in matched_names if name not in thread.loaded_tool_names)
-        if added:
-            revisions = discovery_revisions(thread)
-            metadata["discovered_tool_revisions"] = {**revisions, **dict.fromkeys(added, max(revisions.values(), default=0) + 1)}
-        return replace(thread, loaded_tool_names=loaded, metadata=metadata) if (
-            loaded != thread.loaded_tool_names or metadata != thread.metadata) else thread
-
-    try:
-        current = store.threads.update_atomic(thread_id, merge)
-    except FileNotFoundError:
-        return ()
-    return normalized_loaded_tools(current.loaded_tool_names)
-
-
 # LLM: 每个循环仅在首次渲染时取本线程顺序；只写原展示状态，名称仍由loaded set及当前授权快照过滤。
 #   后台回合的本轮展示名排在最前：它们不写回线程，若排在线程已持久名之后，某个名字被前台写进线程就会改变后台工具表次序。
 # 函数用途: 防止跨回合重建的旧集合把持久发现顺序重新按字母排列。
@@ -442,9 +274,7 @@ def _provider_tool_use_names(messages: Iterable[object]) -> Iterable[str]:
 
 
 # LLM: CAS内纯计算（#208 决策 3）：已暴露、仍在发现史内的有序工具表原样保留（内容与顺序都不变），不论是否超过32项、
-#   是否装得下恢复目标；Compact 不对已暴露表做数量截断或体积删减。只有真正待并入的发现（缓存钉住期记录的待并入名、
-#   未暴露的显式 pins）在这一受控发现边界按同一数量规则并入：容量=上限减已暴露数，pins 必入，其余按近期使用与发现
-#   新近性择优，超出容量的待并入名不并入（仍留发现史可重搜）。权限撤销由渲染时的授权快照过滤，不在这里推断。
+# 已暴露工具不缩减，待并入名按剩余容量、保留窗口内的实际使用和发现顺序选择。
 #   admissible_pending 为锁外冻结、已随准入计量的待并入名；给定时锁内只并入其中仍待并入的名字，摘要期间并发记录的
 #   新待并入名留到下一边界，提交的工具表不超出准入实际计量过的那张。
 # 函数用途: 计算 Compact 提交后的工具表：已暴露表不变，只按剩余容量追加真正待并入的发现。
@@ -456,42 +286,35 @@ def active_tools_for_compact(
 ) -> tuple[str, ...]:
     from ..tooling.tool_search_state import resolve_active_loaded_tool_names
 
-    exposed, history, pins, pending = _pending_compact_tools(thread)
+    exposed, history, pending = _pending_compact_tools(thread)
     if admissible_pending is not None:
-        pins = tuple(name for name in pins if name in admissible_pending)
         pending = tuple(name for name in pending if name in admissible_pending)
     shown = frozenset(exposed)
     if not pending:
         return exposed
-    used = frozenset(retained_used_tool_names)
-    merged = frozenset(resolve_active_loaded_tool_names(
-        pending, recent_used_tool_names=recent_used_tool_names,
-        pinned_tool_names=(*pins, *(name for name in pending if name in used and name not in pins)),
-        max_active_discovered=max(0, max_active_discovered - len(exposed)),
+    used = frozenset(retained_used_tool_names).intersection(pending)
+    merged = used.union(resolve_active_loaded_tool_names(
+        tuple(name for name in pending if name not in used), recent_used_tool_names=recent_used_tool_names,
+        max_active_discovered=max(0, max_active_discovered - len(exposed) - len(used)),
     ))
     return (*exposed, *(name for name in history if name in merged and name not in shown))
 
 
-# LLM: 纯读取，不写状态：已暴露表、完整发现史、未暴露的显式 pins，以及真正待并入的名字（pins 在前，其余按发现史的
-#   新近性顺序）。Compact 选择、锁外冻结待并入集合与 CAS 内剩余待并入名共用这一口径。
 #   升级兼容：旧版钉住期发现只写发现史与版本、不写待并入键。只有 Compact 会把名字移出原生表，所以从未提交过 Compact
 #   的线程（代次 0）里，发现史中未暴露的名字只能是待并入发现，按待并入读出；首次提交后代次 ≥1，剩余的由 CAS 写进待并入键，
 #   这一翻译只发生一次。代次 ≥1 的旧状态无法区分待并入与此前 Compact 的有意移出，不翻译，避免每次 Compact 重新引入历史名。
 # 函数用途: 读出线程在 Compact 边界的已暴露表与待并入发现，供选择、冻结与 CAS 同源。
 def _pending_compact_tools(
     thread: object,
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     exposed = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
     metadata = dict(getattr(thread, "metadata", {}) or {})
     history = normalized_loaded_tools([*metadata.get("discovered_tool_history", ()), *exposed])
-    known, shown = frozenset(history), frozenset(exposed)
-    pins = tuple(name for name in normalized_loaded_tools(metadata.get("pinned_tool_names", ()))
-                 if name in known and name not in shown)
+    shown = frozenset(exposed)
     never_compacted = getattr(thread, "compact_generation", 0) == 0
     marked = frozenset(normalized_loaded_tools(metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ())))
-    pending = normalized_loaded_tools([
-        *pins, *(name for name in history if name not in shown and (never_compacted or name in marked))])
-    return exposed, history, pins, pending
+    pending = tuple(name for name in history if name not in shown and (never_compacted or name in marked))
+    return exposed, history, pending
 
 
 # LLM: 调用方在CAS前调用；锁外冻结消息使用序列与当时的待并入名，返回的selector锁内只读最新线程，但只并入冻结时
@@ -503,9 +326,8 @@ def compact_tool_selector(
     from functools import partial
 
     recent = recent_used_tool_names_from_messages(messages)
-    # 使用证据在锁外冻结一次，随 selector 进 CAS，与锁内最新 pins 合并后先于数量截断保护。
     used = frozenset(ordered_tool_names(list(retained_used_tool_names)))
-    admissible = frozenset(_pending_compact_tools(thread)[3])
+    admissible = frozenset(_pending_compact_tools(thread)[2])
     return partial(active_tools_for_compact, recent_used_tool_names=recent, retained_used_tool_names=used,
                    admissible_pending=admissible)
 
@@ -933,9 +755,7 @@ def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[
     baseline = normalized_loaded_tools(thread.loaded_tool_names)
     excluded = {spec.name for spec in visible(allowed_tools=allowed, loaded_tool_names=(),
                                               runtime_snapshot=snapshot)}
-    metadata = getattr(thread, "metadata", None) or {}
     state = getattr(params, "live_archive_state", None) or {}
-    excluded.update(normalized_loaded_tools(metadata.get("pinned_tool_names", ())))
     excluded.update(normalized_loaded_tools(state.get(BACKGROUND_PRESENTATION_ORDER_KEY, ())))
     excluded.update(getattr(snapshot, "preloaded_tool_names", ()) or ())
     excluded.update(getattr(snapshot, "surface_eager_names", ()) or ())
@@ -956,6 +776,7 @@ def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[
         and (runtime := snapshot.runtime(name)) is not None
         and runtime.availability.available and runtime.exposure.model_visible
     }
+    metadata = getattr(thread, "metadata", None) or {}
     history = normalized_loaded_tools(metadata.get("discovered_tool_history", ()))
     seen = frozenset(history)
     # 缺新近性记录的旧条目按原展示次序打平。
@@ -1117,9 +938,9 @@ def compact_discovered_tools(
     concurrent = tuple(name for name in loaded if name not in baseline)
     committed = normalized_loaded_tools([*selected, *concurrent])
     # 已并入原生表的待并入名在同一 CAS 内清除；未并入（容量已满、准入保留原表或摘要期间才记录）的仍待下一边界。
-    #   代次 0 的旧版待并入发现在这里一次性写进待并入键（见 _pending_compact_tools）；pins 另有字段，不重复记。
-    _exposed, _history, pins, waiting = _pending_compact_tools(thread)
-    pending = tuple(name for name in waiting if name not in committed and name not in pins)
+    #   代次 0 的旧版待并入发现在这里一次性写进待并入键（见 _pending_compact_tools）。
+    _exposed, _history, waiting = _pending_compact_tools(thread)
+    pending = tuple(name for name in waiting if name not in committed)
     # CAS 调用方按 metadata.update 合并本结果，删键不会落盘；已有的待并入键全部并入后写成空表，从未有过就不新增。
     if pending or PENDING_DISCOVERED_TOOLS_KEY in metadata:
         metadata[PENDING_DISCOVERED_TOOLS_KEY] = list(pending)

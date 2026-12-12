@@ -11,11 +11,11 @@ from ..workflows.models import redact_bearer_values
 
 READ_ACTIONS = frozenset(('assets.list', 'assets.get', 'assets.topology',
     'capability_packages.list', 'user_space.identity.resolve',
-    'telemetry.tasks.list', 'telemetry.tasks.get', 'telemetry.workflows.runs.list',
-    'telemetry.workflows.runs.get', 'telemetry.tool_calls.list',
+    'telemetry.tasks.list', 'telemetry.tasks.get',
+    'telemetry.tool_calls.list',
     'telemetry.tool_calls.get', 'telemetry.tool_stats'))
-WRITE_ACTIONS = frozenset(('assets.save', 'assets.update_sources', 'assets.bind'))
-EXEC_ACTIONS = frozenset(('execute.tool', 'execute.script', 'execute.workflow', 'execute.workflow_resume'))
+WRITE_ACTIONS = frozenset(('assets.save',))
+EXEC_ACTIONS = frozenset(('execute.tool', 'execute.script'))
 
 
 @dataclass(frozen=True)
@@ -201,6 +201,9 @@ class PluginBrokerService:
                     raise PermissionError
                 if action in WRITE_ACTIONS:
                     raise PermissionError
+            if action == 'assets.bind' or (action == 'assets.save' and payload.get('kind') == 'monitor'):
+                return {'ok': False, 'error_code': 'MONITOR_BINDING_RETIRED', 'effect_outcome': 'not_started',
+                        'error_message': '旧资产绑定已停用，未写入。请用监控的一段说明和可选固定脚本 pre_script，需要的方法写成技能。'}
             if action not in READ_ACTIONS | WRITE_ACTIONS | EXEC_ACTIONS:
                 raise ValueError
             if action in EXEC_ACTIONS and not callable(self.invoker):
@@ -269,8 +272,6 @@ class PluginBrokerService:
         record.update(ended_at=time.time(), duration_ms=round((time.monotonic() - start) * 1000, 3))
         if isinstance(result, dict):
             record['artifact_ref'] = result.get('artifact_ref', '')
-            if name == 'workflows' and isinstance(result.get('workflow_run_id'), str):
-                record['workflow_run_id'] = result['workflow_run_id']
         persisted = True
         try:
             ledger.record_tool_call(record)
@@ -280,28 +281,25 @@ class PluginBrokerService:
             'result': result, 'telemetry_persisted': persisted}
 
 
-# LLM: 身份由Service裁决；恢复补丁/数据源/显式漂移确认只透传给受控工具，不覆盖宿主身份或路径。
+# LLM: 身份由Service裁决；恢复补丁/显式漂移确认只透传给受控工具，不覆盖宿主身份或路径。
 # 函数用途: 将脚本、工作流及其修复恢复动作转换为受控工具调用。
 def _execution_arguments(action, payload):
     if action == 'execute.tool':
         name, arguments = payload['tool_name'], payload.get('arguments', {})
+    elif action == 'execute.script':
+        name = 'scripts'
+        arguments = {'action': 'run', 'script_id': payload['script_id'], 'inputs': payload.get('inputs', {})}
+        if 'override_data_sources' in payload or 'updated_data_sources' in payload:
+            raise ValueError('数据源覆盖已停用，未执行。请用固定脚本（scripts）的 inputs 传入参数。')
     else:
-        mapping = {'execute.script': ('scripts', 'run', 'script_id', ('inputs', 'override_data_sources')),
-                   'execute.workflow': ('workflows', 'run', 'workflow_id', ('inputs',)),
-                   'execute.workflow_resume': ('workflows', 'resume', 'workflow_run_id',
-                                               ('from_step_id', 'patched_step_output', 'updated_data_sources'))}
-        name, operation, id_key, options = mapping[action]
-        arguments = {'action': operation, id_key: payload[id_key]}
-        if operation == 'resume':
-            options = (*options, 'allow_script_drift', 'resolution_origin')
-        arguments.update({key: payload[key] for key in options if key in payload})
-        if operation == 'run':
-            arguments.setdefault('inputs', {})
+        raise ValueError('旧工作流引擎已退役，请改用固定脚本或监控。')
+    if name == 'workflows':
+        raise ValueError('旧工作流引擎已退役，请改用固定脚本或监控。')
     if not isinstance(name, str) or not name or not isinstance(arguments, dict):
         raise ValueError('工具名或参数无效')
     if any(key in arguments for key in ('owner_home', 'is_admin', 'admin', 'target_owner_home')):
         raise PermissionError
-    if name in ('scripts', 'workflows'):
+    if name == 'scripts':
         arguments = {key: value for key, value in arguments.items()
                      if key not in ('owner_id', 'run_id', 'task_id', 'parent_run_id', 'root_run_id')}
     return name, arguments
@@ -330,9 +328,8 @@ def _validate_query(action, payload):
     filters = {'telemetry.tasks.list': {'status', 'trigger_kind', 'since', 'until', 'limit', 'cursor'},
         'telemetry.tool_calls.list': {'task_id', 'run_id', 'workflow_run_id', 'tool_name', 'status',
                                      'min_duration_ms', 'since', 'until', 'limit', 'cursor'},
-        'telemetry.workflows.runs.list': {'workflow_id', 'status', 'limit'},
         'telemetry.tasks.get': {'task_id'}, 'telemetry.tool_calls.get': {'call_id'},
-        'telemetry.workflows.runs.get': {'workflow_run_id'}, 'telemetry.tool_stats': {'since', 'until'}}
+        'telemetry.tool_stats': {'since', 'until'}}
     if payload.keys() - filters[action]:
         raise ValueError('未知查询条件')
     for key in ('limit', 'cursor'):
@@ -346,12 +343,6 @@ def _validate_query(action, payload):
 def _query_telemetry(home, owner_id, action, payload):
     _validate_query(action, payload)
     from ..observability.telemetry_ledger import ToolTelemetryLedger
-    if action.startswith('telemetry.workflows.'):
-        from ..workflows.run_store import WorkflowRunStore
-        store = WorkflowRunStore(home)
-        if action.endswith('.get'):
-            return store.load_run(payload['workflow_run_id'])
-        return store.list_runs(**payload)
     ledger = ToolTelemetryLedger(home, owner_id=owner_id)
     if action.startswith('telemetry.tasks.'):
         from ..observability.task_call_inspector import TaskCallInspector

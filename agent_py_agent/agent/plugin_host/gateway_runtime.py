@@ -271,7 +271,7 @@ class GatewayPluginRequests:
     # LLM: 原receipt/claim/canonical为唯一执行事实；同键重放不重复文件副作用，未知claim拒绝重做。
     # 函数用途: 受理并经原执行器完成有界内置文件操作或已注册资产执行。
     def enqueue(self, context, plan, fence):
-        if plan.action not in {"execute.tool", "execute.script", "execute.workflow", "execute.workflow_resume"}:
+        if plan.action not in {"execute.tool", "execute.script"}:
             raise HostAPIError("ASSET_EXECUTION_NOT_SUPPORTED", 403)
         authorized = context.source
         read = resolve_read_context(authorized)

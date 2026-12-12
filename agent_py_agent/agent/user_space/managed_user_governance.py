@@ -686,7 +686,6 @@ class ManagedUserGovernanceService:
 # 函数用途: 返回治理概览所需的磁盘、记忆、资产、审核和近期任务计数。
 def _managed_overview_counts(home: OwnerHomeResult) -> dict[str, Any]:
     from ..assets.script_store import ScriptStore
-    from ..assets.workflow_store import WorkflowStore
     from .governance_review_store import GovernanceReviewStore
     from .owner_admin_controls import read_owner_admin_controls
     from .owner_quota import owner_logical_usage_bytes
@@ -702,7 +701,6 @@ def _managed_overview_counts(home: OwnerHomeResult) -> dict[str, Any]:
         "memory_counts": {"memories": len(memories["memories"]), "candidates": len(memories["candidates"])},
         "asset_counts": {
             "scripts": len(ScriptStore(home.home_dir).list_scripts()),
-            "workflows": len(WorkflowStore(home.home_dir).list_workflows()),
             "monitors": len(_managed_monitor_rows(home)),
             "skills": sum(1 for path in (home.home_dir / "skills").rglob("SKILL.md") if not path.is_symlink()),
         },
@@ -1287,9 +1285,7 @@ def _managed_monitor_rows(home):
 # 函数用途: 从管理员原空间读取一份完整资产传输值。
 def _managed_asset_payload(home, kind, asset_id):
     from ..assets import safe_asset_id
-    from ..assets.datasource_store import DatasourceStore
     from ..assets.script_store import ScriptStore
-    from ..assets.workflow_store import WorkflowStore
     from .resource_grants import read_resource_grants
 
     safe_asset_id(asset_id)
@@ -1298,15 +1294,8 @@ def _managed_asset_payload(home, kind, asset_id):
         if record is None:
             raise KeyError(asset_id)
         return record
-    if kind == "workflow":
-        record = WorkflowStore(home.home_dir).get_workflow(asset_id)
-        if record is None:
-            raise KeyError(asset_id)
-        return record.to_dict()
     if kind == "monitor":
         return _managed_scheduler(home).get_job(asset_id)
-    if kind == "datasource":
-        return asdict(DatasourceStore(home.home_dir).get_datasource_spec(asset_id))
     if kind == "grant":
         rows = [row for row in read_resource_grants(_managed_home_paths(home)) if row["resource_token"] == asset_id]
         if len(rows) != 1:
@@ -1364,7 +1353,7 @@ class _ManagedAssetClosure:
         self.visiting.add(key)
         value = copy.deepcopy(payload) if payload is not None else _require_managed_asset_payload(self.source, kind, asset_id)
         descriptor = value.get("descriptor", value)
-        if kind in {"script", "workflow"}:
+        if kind == "script":
             if descriptor.get("id") != asset_id or descriptor.get("kind") != kind:
                 raise ValueError("asset identity mismatch")
             if descriptor.get("credential_refs"):
@@ -1377,8 +1366,6 @@ class _ManagedAssetClosure:
             for child in dict.fromkeys(skills):
                 if not child.startswith("builtin:"):
                     self.collect("skill", canonical_skill_name(child))
-            for child in refs.get("workflows", []):
-                self.collect("workflow", child)
         elif kind == "monitor":
             self._monitor_dependencies(value)
         self.visiting.remove(key)
@@ -1411,7 +1398,7 @@ class _ManagedAssetClosure:
 # LLM: 查询原资产是否存在，不使用传输值声称的workspace/root；输入ID已严格验证。
 # 函数用途: 为冲突策略取得目标当前资产。
 def _target_asset_exists(home, kind, asset_id):
-    if kind in {"script", "workflow"}:
+    if kind == "script":
         try:
             _managed_asset_payload(home, kind, asset_id)
             return True
@@ -1421,14 +1408,6 @@ def _target_asset_exists(home, kind, asset_id):
         return any(row["job_id"] == asset_id for row in _managed_monitor_rows(home))
     if kind == "skill":
         return read_bytes_beneath(home.root, ("owners", "local", home.identity.owner_id, "skills", asset_id, "SKILL.md"), max_bytes=2097152) is not None
-    if kind == "datasource":
-        from ..assets.datasource_store import DatasourceStore
-
-        try:
-            DatasourceStore(home.home_dir).get_datasource_spec(asset_id)
-            return True
-        except KeyError:
-            return False
     return False
 
 
@@ -1463,42 +1442,29 @@ def _provision_managed_asset(root, home, kind, asset_id, auto_enable, strategy, 
 def _install_managed_asset(home, source, kind, asset_id, payload, mapping, metadata):
     from ..assets.descriptor import AssetDescriptor
     from ..assets.script_store import ScriptStore
-    from ..assets.workflow_store import WorkflowDefinition, WorkflowStore
 
-    if kind not in {"script", "workflow"}:
+    if kind != "script":
         return _install_other_managed_asset(home, source, kind, asset_id, payload, metadata, mapping)
     descriptor = copy.deepcopy(payload.get("descriptor", payload))
     descriptor = {key: value for key, value in descriptor.items() if key in AssetDescriptor.__dataclass_fields__ or key == "schema_version"}
     descriptor.update(id=asset_id, owner_id=home.owner_id, scope_layer="owner", source_scope="owner", workspace_root="",
                       enabled=metadata["enabled"])
     descriptor["metadata"] = {**descriptor.get("metadata", {}), **metadata}
-    for plural, child_kind in (("scripts", "script"), ("workflows", "workflow"), ("skills", "skill")):
+    for plural, child_kind in (("scripts", "script"), ("skills", "skill")):
         refs = descriptor.get("refs", {})
         if plural in refs:
             refs[plural] = [mapping.get((child_kind, ref), ref) for ref in refs[plural]]
-    if kind == "script":
-        store = ScriptStore(home.home_dir)
-        old = store.get_script(asset_id)
-        return store.save_script(AssetDescriptor.from_dict(descriptor), payload["code"],
-            entrypoint=payload.get("entrypoint", "main.py"), interpreter=payload.get("interpreter", "python3"),
-            timeout_seconds=payload.get("timeout_seconds", 120), expected_revision=old["revision"] if old else 0)
-    steps = copy.deepcopy(payload["steps"])
-    for step in steps:
-        if step.get("script_id"):
-            step["script_id"] = mapping.get(("script", step["script_id"]), step["script_id"])
-        step["skill_ids"] = [mapping.get(("skill", ref.removeprefix("owner:")), ref) for ref in step.get("skill_ids", [])]
-    store = WorkflowStore(home.home_dir)
-    old = store.get_workflow(asset_id)
-    definition = WorkflowDefinition.from_any({"descriptor": descriptor, "steps": steps,
-        "body_markdown": payload.get("body_markdown", ""), "enabled": metadata["enabled"]})
-    return store.save_workflow(definition, expected_revision=old.descriptor.revision if old else 0)
+    store = ScriptStore(home.home_dir)
+    old = store.get_script(asset_id)
+    return store.save_script(AssetDescriptor.from_dict(descriptor), payload["code"],
+        entrypoint=payload.get("entrypoint", "main.py"), interpreter=payload.get("interpreter", "python3"),
+        timeout_seconds=payload.get("timeout_seconds", 120), expected_revision=old["revision"] if old else 0)
 
 
 # LLM: 技能先整体验证并准备身份/初始开关；监控消费已冻结映射，其它资产仍走原存储和身份边界。
 # 函数用途: 安装非脚本工作流的受管资产及来源记录。
 def _install_other_managed_asset(home, source, kind, asset_id, payload, metadata, mapping):
     from ..assets import safe_asset_id
-    from ..assets.datasource_store import DatasourceStore
     from .resource_grants import set_resource_grant
 
     safe_asset_id(asset_id)
@@ -1513,15 +1479,7 @@ def _install_other_managed_asset(home, source, kind, asset_id, payload, metadata
         return _toggle_managed_asset(home, "skill", asset_id, metadata["enabled"])
     if kind == "monitor":
         return _install_managed_monitor(home, asset_id, payload, metadata, mapping)
-    if kind == "datasource":
-        spec = copy.deepcopy(payload)
-        if spec.get("kind") == "sqlite" and spec.get("database_path") not in {None, "", ":memory:"}:
-            raise HostAPIError("DATASOURCE_LOCAL_DATA_MIGRATION_REQUIRED", 409)
-        source_store = DatasourceStore(source.home_dir)
-        secret = source_store.resolve_secret(spec.get("credential_ref", ""))
-        spec.update(datasource_id=asset_id, credential_ref="", scope="owner")
-        result = DatasourceStore(home.home_dir).save_datasource(spec, secret_payload=secret)
-    elif kind == "grant":
+    if kind == "grant":
         result = set_resource_grant(_managed_home_paths(source), _managed_home_paths(home), payload, revoke=not metadata["enabled"])
     else:
         raise ValueError("unsupported asset kind")
@@ -1676,14 +1634,14 @@ def _toggle_managed_monitor(home: OwnerHomeResult, asset_id: str, enabled: bool)
         repo._write_store_unlocked(store, admission, history_records=cancelled)
 
 
-# LLM: 缺资产在无副作用预读阶段拒绝；script/workflow三层闸同事务同步，skill/monitor写原开关，不执行资产。
+# LLM: 缺资产在无副作用预读阶段拒绝；脚本三层闸同事务同步，skill/monitor写原开关，不执行资产。
 # 函数用途: 更新受管资产的原存储启停状态并返回当前值。
 def _toggle_managed_asset(home, kind, asset_id, enabled):
     from ..assets import safe_asset_id
 
     safe_asset_id(asset_id)
     payload = _require_managed_asset_payload(home, kind, asset_id)
-    if kind in {"script", "workflow"}:
+    if kind == "script":
         mapping = {}
         _install_managed_asset(home, home, kind, asset_id, payload, mapping, {"enabled": enabled})
     elif kind == "monitor":
@@ -1730,7 +1688,7 @@ def governance_tool_schema() -> dict[str, Any]:
     fields["expected_revision"] = {"type": "integer", "minimum": 0}
     fields["persona_mode"] = {"type": "string", "enum": sorted(_PERSONA_MODES)}
     fields["operation"] = {"type": "string", "enum": ["add_memory", "edit_memory", "delete_memory", "approve_candidate", "reject_candidate", "clear_stale_candidates"]}
-    fields["asset_kind"] = {"type": "string", "enum": ["workflow", "monitor", "script", "skill", "datasource", "grant"]}
+    fields["asset_kind"] = {"type": "string", "enum": ["monitor", "script", "skill", "grant"]}
     fields["decision"] = {"type": "string", "enum": ["approve", "reject_with_feedback"]}
     return fields
 

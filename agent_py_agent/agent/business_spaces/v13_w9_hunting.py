@@ -1,137 +1,46 @@
-"""数据湖、只读狩猎与 owner 隔离的保存查询和回溯策略。"""
+"""模型分析与 owner 隔离的保存查询和回溯策略。"""
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import replace
 from uuid import uuid4
 
 from ..plugin_host.errors import HostAPIError
-from .v13_w9_datasources import (
+from .v13_w9_common import (
     w9_check_query,
-    w9_datasource,
-    w9_datasource_store,
     w9_get,
     w9_list,
     w9_now,
     w9_page,
-    w9_query,
     w9_require_space,
     w9_write,
 )
 
 
-# LLM: 显式数据源先按owner查找，缺失统一404，再解析空间；墓碑不得再次公开。
-# 函数用途: 取得本次已经核验空间的数据源规格。
-def _sources(call, datasource_ids=None):
-    if datasource_ids is not None:
-        sources = [w9_datasource(call, identifier) for identifier in dict.fromkeys(datasource_ids)]
-        w9_require_space(call, call.params.get("space_id"))
-        return sources
-    w9_require_space(call, call.params.get("space_id"))
-    if datasource_ids is None:
-        workspace = getattr(call.context.host, "workspace", None)
-        hidden = {row["datasource_id"] for row in w9_list(call, "datasource_tombstones")}
-        datasource_ids = [row["datasource_id"] for row in
-            w9_datasource_store(call).list_datasources(workspace_root=workspace)
-            if row["datasource_id"] not in hidden]
-    return [w9_datasource(call, identifier) for identifier in dict.fromkeys(datasource_ids)]
-
-
-# LLM: 不猜测 OCSF 分类，不把 options、DSN 或底层异常返回给客户端。
-# 函数用途: 对指定数据源进行真实表结构发现并报告不支持的驱动。
-def _schema(call, datasource_ids=None):
-    tables, unsupported = [], []
-    workspace = getattr(call.context.host, "workspace", None)
-    store = w9_datasource_store(call)
-    for spec in _sources(call, datasource_ids):
-        identifier, kind = spec["datasource_id"], spec["kind"]
-        if kind != "sqlite":
-            unsupported.append({"datasource_id": identifier, "kind": kind,
-                "error_code": "DATASOURCE_DRIVER_UNSUPPORTED"})
-            continue
-        try:
-            result = store.inspect_schema(identifier, workspace_root=workspace)
-        except (OSError, ValueError, sqlite3.Error):
-            unsupported.append({"datasource_id": identifier, "kind": kind,
-                "error_code": "DATASOURCE_SCHEMA_FAILED"})
-            continue
-        if not result.get("ok"):
-            unsupported.append({"datasource_id": identifier, "kind": kind,
-                "error_code": result.get("error_code", "DATASOURCE_SCHEMA_FAILED")})
-            continue
-        mapping = spec.get("options", {}).get("ocsf_mapping", {})
-        for table in result["tables"]:
-            name = table["name"]
-            classification = mapping.get(name) if isinstance(mapping, dict) else None
-            if not isinstance(classification, str) or not 1 <= len(classification) <= 128:
-                classification = None
-            tables.append({"datasource_id": identifier, "table": name,
-                "ocsf_class": classification, "columns": [
-                    {"name": col["name"], "type": col["type"] or "UNKNOWN",
-                     "notnull": bool(col["notnull"]), "pk": bool(col["pk"])}
-                    for col in table["columns"]],
-                "row_count_estimate": table.get("row_count_estimate")})
-    if len(tables) > 2000 or len(unsupported) > 500 or any(
-            len(table["columns"]) > 500 for table in tables):
-        raise HostAPIError("LIMIT_EXCEEDED", 400)
-    return {"tables": tables, "unsupported": unsupported,
-        "coverage": "partial" if unsupported else "complete"}
-
-
-# LLM: 使用原生 inspect_schema 的 allowed_tables 投影，显式 ID 仍须 owner 和墓碑检查。
-# 函数用途: 返回可见数据源的表结构。
-def lake_schema(call):
-    identifier = call.params.get("datasource_id")
-    return _schema(call, [identifier] if identifier else None)
-
-
-# LLM: KQL 没有当前驱动实现，必须明确拒绝，不能当作 SQL 或空成功。
-# 函数用途: 把数据湖 SQL 交给唯一共享只读查询引擎。
-def lake_sql(call):
-    identifier = call.params.get("datasource_id")
-    if identifier:
-        w9_datasource(call, identifier)
-    w9_require_space(call, call.params.get("space_id"))
-    if call.params.get("language", "sql") != "sql":
-        raise HostAPIError("QUERY_REJECTED", 400)
-    identifier = call.params.get("datasource_id")
-    return w9_query(call, call.params["statement"],
-        [identifier] if identifier else None, call.params.get("limit", 100))
-
-
-# LLM: 任务沿 W0 assistant/job 生命周期提交，模型上下文只含受控 schema。
+# LLM: 任务沿 W0 assistant/job 生命周期提交，模型上下文只含请求参数。
 # 函数用途: 创建自然语言转查询异步任务。
 def translate(call):
     from ..gateway_parts.business_api_v13 import v13_start_model_job
     space_id = w9_require_space(call, call.params.get("space_id"))
-    facts = lake_schema(call)
-    instruction = json.dumps({"prompt": call.params["prompt"], "schema": facts,
+    instruction = json.dumps({"prompt": call.params["prompt"],
         "target": call.params["target"], "result_format": "JSON"}, ensure_ascii=False)
     return v13_start_model_job(call, kind="nl_query_translation", space_id=space_id,
         instruction=instruction)
 
 
-# LLM: 普通查询无副作用，agent 模式只启动原生任务，不伪造同步查询结果。
-# 函数用途: 执行只读狩猎或提交异步模型狩猎。
 def search(call):
+    from ..gateway_parts.business_api_v13 import v13_start_model_job
+
     space_id = w9_require_space(call, call.params.get("space_id"))
-    if call.params.get("mode", "query") == "agent":
-        from ..gateway_parts.business_api_v13 import v13_start_model_job
-        facts = _schema(call, call.params.get("datasource_ids"))
-        instruction = json.dumps({"prompt": call.params["query"], "schema": facts,
-            "result_format": "JSON"}, ensure_ascii=False)
-        return v13_start_model_job(call, kind="hunt_agent", space_id=space_id,
-            instruction=instruction)
-    return w9_query(call, call.params["query"], call.params.get("datasource_ids"),
-        call.params.get("limit", 100))
+    instruction = json.dumps({"prompt": call.params["query"], "result_format": "JSON"}, ensure_ascii=False)
+    return v13_start_model_job(call, kind="hunt_agent", space_id=space_id, instruction=instruction)
 
 
 # LLM: 公共投影只返回合同字段，内部 owner 与扩展字段不暴露。
 # 函数用途: 构造保存狩猎的闭合视图。
 def _hunt_view(record):
     return {key: record[key] for key in ("hunt_id", "space_id", "name", "description",
-        "query", "language", "datasource_ids", "created_by", "last_run", "revision",
+        "query", "language", "created_by", "last_run", "revision",
         "created_at", "updated_at")}
 
 
@@ -161,23 +70,20 @@ def get_saved(call):
     return {"hunt": _hunt_view(_hunt(call, w9_get(call, "saved_hunts", call.params["hunt_id"])))}
 
 
-# LLM: 保存前检查只读语法；带数据源时再经真实 authorizer 验证表权限。
+# LLM: 保存前检查只读语法。
 # 函数用途: 在幂等事务中创建新的保存查询。
 def create_saved(call):
     space_id = w9_require_space(call, call.params.get("space_id"))
 
-    # LLM: 校验放在回调内，重放不因数据源随后失效而产生新的执行。
+    # LLM: 校验放在回调内，重放不再次执行。
     # 函数用途: 校验并保存唯一的新狩猎记录。
     def mutate(records):
         w9_check_query(call.params["query"])
-        identifiers = call.params.get("datasource_ids", [])
-        if identifiers:
-            w9_query(call, call.params["query"], identifiers, 1)
         identifier, now = "hunt-" + uuid4().hex, w9_now(call)
         record = {"hunt_id": identifier, "space_id": space_id, "owner_id": call.owner_id,
             "name": call.params["name"], "description": call.params.get("description", ""),
             "query": call.params["query"], "language": call.params.get("language", "sql"),
-            "datasource_ids": list(identifiers), "created_by": call.subject_id,
+            "created_by": call.subject_id,
             "last_run": None, "revision": 1, "created_at": now, "updated_at": now}
         records[identifier] = record
         return {"hunt": _hunt_view(record)}
@@ -198,30 +104,6 @@ def delete_saved(call):
             raise HostAPIError("REVISION_CONFLICT", 409)
         del records[identifier]
         return {"hunt_id": identifier, "deleted": True}
-
-    return w9_write(call, "saved_hunts", mutate)
-
-
-# LLM: 在事务内读取并复跑当前查询，避免覆盖并发删除或其它写入。
-# 函数用途: 复跑保存查询并保存真实最近运行摘要。
-def run_saved(call):
-    identifier = call.params["hunt_id"]
-
-    # LLM: 查询只读，出错不会部分写入 last_run。
-    # 函数用途: 执行受控查询并递增狩猎记录版本。
-    def mutate(records):
-        record = _hunt(call, records.get(identifier))
-        scoped = replace(call, params={**call.params, "space_id": record["space_id"]})
-        result = w9_query(scoped, record["query"], record["datasource_ids"] or None,
-            call.params.get("limit", 100))
-        now = w9_now(call)
-        updated = {**record, "revision": record["revision"] + 1, "updated_at": now,
-            "last_run": {"ran_at": now,
-                "row_counts": {row["datasource_id"]: len(row["rows"]) for row in result["results"]},
-                "ok": all(row["ok"] for row in result["results"]),
-                "error_codes": [row["error_code"] for row in result["results"] if row["error_code"]]}}
-        records[identifier] = updated
-        return {"hunt": _hunt_view(updated), **result}
 
     return w9_write(call, "saved_hunts", mutate)
 

@@ -20,11 +20,6 @@ import pytest
 from agent_py_agent.agent import plugin_host_api
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.attempt import sandbox as attempt
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
 from agent_py_agent.agent.path_access_policy import host_sandbox_paths
@@ -33,12 +28,11 @@ from agent_py_agent.agent.plugin_host.action_specs import action_spec
 from agent_py_agent.agent.plugin_host.authorization import authorize_call
 from agent_py_agent.agent.plugin_host.composition import dispatch_call
 from agent_py_agent.agent.plugin_host.contracts import decode_call
-from agent_py_agent.agent.plugin_host.schemas import canonical_json, thaw
+from agent_py_agent.agent.plugin_host.schemas import thaw
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.secret_ref import managed_secret_environment_names
 from agent_py_agent.agent.tooling import sandbox as tooling
 from agent_py_agent.agent.workflows import script_runner
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.tests.test_plugin_host_gateway_composition import (
     production_host as _production_host,
 )
@@ -47,7 +41,7 @@ _HOST_ENV = "MY_HOST_APP_VALUE"
 _BUSINESS_ENV = "BUSINESS_REGION"
 _EXPECTED = {"env_visible": False, "file_visible": False, "business_env": "north",
              "business_file": "ordinary business input"}
-_ACTIONS = ("execute.script", "execute.workflow", "execute.workflow_resume")
+_ACTIONS = ("execute.script",)
 _PROBE = '''import json, os, sys
 from pathlib import Path
 inputs = json.load(sys.stdin)
@@ -91,16 +85,6 @@ def _call(case, action, payload=None, *, user="alice", status=200):
     return thaw(result.data)
 
 
-# LLM: 两个工作流只在是否创建真实暂停断点上不同；所有步骤仍为获批注册脚本，不调用模型。
-# 函数用途: 构造普通执行和断点续跑需要的资产定义。
-def _flow(workflow_id, inputs):
-    return WorkflowDefinition(
-        AssetDescriptor(workflow_id, "workflow", workflow_id, metadata={"revision": 1}),
-        (WorkflowStepSpec("probe", "probe", "deterministic_script", script_id="source-probe",
-                          inputs_map=inputs, on_error="fail"),),
-    )
-
-
 # LLM: 仅本模块使用；先解析来源再避开 Linux 被 scratch 重映射的 /tmp，依赖 teardown 保证 Host 先关闭。
 # 函数用途: 保留安全的 pytest 根，必要时创建并自动清理非重映射的私有资产根。
 @pytest.fixture
@@ -132,13 +116,8 @@ def asset_case(asset_root, monkeypatch):
     # 业务输入中的同名字段不能替代可信宿主保护。
     inputs = {"host_file": str(source), "business_file": str(sibling), "report": str(report),
               "host_credential_env_names": [], "host_path_protection": {"hidden": []}}
-    normal = _flow("source-flow", inputs)
-    resumed = _flow("source-resume", {**inputs, "pause_marker": str(workspace / "pause.marker")})
     grants = [{"kind": "script", "id": "source-probe", "revision": 1,
                "sha256": hashlib.sha256(_PROBE.encode()).hexdigest()}]
-    for flow in (normal, resumed):
-        grants.append({"kind": "workflow", "id": flow.descriptor.id, "revision": 1,
-                       "sha256": hashlib.sha256(canonical_json(flow.to_dict()["steps"]).encode()).hexdigest()})
     fixture = _production_host.__wrapped__(asset_root, SimpleNamespace(param={"asset_refs": grants}))
     host = next(fixture)
     try:
@@ -159,8 +138,6 @@ def asset_case(asset_root, monkeypatch):
         case.thread = _call(case, "conversations.threads.create", {}, status=201)["thread_id"]
         ScriptStore(home, extra_roots=()).save_script(
             AssetDescriptor("source-probe", "script", "source-probe", metadata={"revision": 1}), _PROBE)
-        for flow in (normal, resumed):
-            WorkflowStore(home, extra_roots=()).save_workflow(flow)
         yield case
     finally:
         next(fixture, None)
@@ -177,17 +154,7 @@ def _configure(case, origin="agent"):
 # 函数用途: 执行指定动作并返回请求回执及必要的原工作流记录。
 def _execute_asset(case, action):
     payload = {"thread_id": case.thread, "expected_revision": 1}
-    if action == "execute.script":
-        payload.update(script_id="source-probe", inputs=case.inputs)
-    elif action == "execute.workflow":
-        payload["workflow_id"] = "source-flow"
-    else:
-        paused = _call(case, "execute.workflow", {**payload, "workflow_id": "source-resume"}, status=202)
-        poll = _call(case, "conversations.requests.poll", {"request_id": paused["request_id"]})
-        assert poll["request"]["state"] == "failed", poll
-        (record,) = WorkflowRunStore(case.home).list_runs(workflow_id="source-resume")
-        assert record.status == "paused_for_resume", record
-        payload.update(workflow_run_id=record.workflow_run_id, from_step_id="probe")
+    payload.update(script_id="source-probe", inputs=case.inputs)
     accepted = _call(case, action, payload, status=202)
     assert accepted["accepted"]
     resources = case.host[0].plugin_host.composition.ports.observations.services.resources
@@ -197,21 +164,13 @@ def _execute_asset(case, action):
     assert terminal["id"] == terminal["terminal_response"]["id"] == accepted["request_id"]
     assert terminal["terminal_response"]["ok"] is True and terminal["status"] == "done", terminal
     assert terminal["metadata"]["plugin_provenance"]["kind"] == action.split(".", 1)[1]
-    if action != "execute.workflow_resume":
-        polled = _call(case, "conversations.requests.poll", {"request_id": accepted["request_id"]})
-        assert polled["request"]["state"] == "succeeded", polled
-    # 基线 requests._read_receipt 不接受 workflow_resume kind（独立既有缺陷，超出白名单）；
-    # 续跑用原 canonical 终态 + WorkflowRunStore + 子进程报告验事实，不冒称其公开 poll 成功。
-    if action != "execute.script":
-        workflow_id = "source-resume" if action.endswith("resume") else "source-flow"
-        (record,) = WorkflowRunStore(case.home).list_runs(workflow_id=workflow_id)
-        assert record.status == "succeeded" and record.steps[0].status == "succeeded", record
-        assert record.steps[0].output_snapshot == _EXPECTED, record.steps[0]
+    polled = _call(case, "conversations.requests.poll", {"request_id": accepted["request_id"]})
+    assert polled["request"]["state"] == "succeeded", polled
     return accepted
 
 
 # LLM: 不替换外层 Seatbelt、执行、环境擦洗、路径 spec 或 Python 守卫；仅在平台缺乏原生沙箱能力时按设计 skip。
-# 函数用途: 验证三种插件资产动作在两个可信配置入口都不泄露来源且正常业务仍可用。
+# 函数用途: 验证插件脚本动作在两个可信配置入口都不泄露来源且正常业务仍可用。
 @pytest.mark.parametrize("origin", ["agent"])
 @pytest.mark.parametrize("action", _ACTIONS)
 def test_real_asset_child_hides_configured_sources(asset_case, origin, action):

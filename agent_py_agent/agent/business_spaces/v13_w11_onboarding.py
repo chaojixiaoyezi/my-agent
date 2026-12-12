@@ -58,17 +58,6 @@ def _model_facts(call):
     return bool(configured), True
 
 
-# LLM: 数据源清单只枚举owner已登记记录，连接测试和远程请求不在引导状态内发生。
-# 函数用途: 判断当前owner是否登记过连接器。
-def _connector_facts(call):
-    try:
-        from ..assets.datasource_store import DatasourceStore
-        rows = DatasourceStore(call.owner_home).list_datasources()
-    except (AttributeError, ImportError, OSError, TypeError, ValueError, KeyError):
-        return False, False
-    return bool(rows), True
-
-
 # LLM: 空间来源仍走原冻结spaces.list及实时授权；只有来源未就绪才降级为partial。
 # 函数用途: 读取当前owner可见的活跃空间。
 def _space_facts(call):
@@ -135,12 +124,11 @@ def _logo_artifact(call):
             'size_bytes': artifact['size_bytes'], 'content_sha256': artifact['content_sha256']}
 
 
-# LLM: 清单固定六步，done只由本次读取的真实来源决定；缺来源时coverage=partial。
+# LLM: 清单固定五步，done只由本次读取的真实来源决定；缺来源时coverage=partial。
 # 函数用途: 汇总初始化引导状态与已完成步骤。
 def status(call):
     store = v13_store_for(call)
     has_llm, llm_available = _model_facts(call)
-    has_connectors, connectors_available = _connector_facts(call)
     spaces, spaces_available = _space_facts(call)
     onboarding = store.get('onboarding', call.owner_id)
     if onboarding is not None and onboarding.get('owner_id') != call.owner_id:
@@ -153,15 +141,14 @@ def status(call):
         raise BusinessError('RESOURCE_NOT_FOUND')
     steps = [
         {'step': 'llm_configured', 'done': has_llm},
-        {'step': 'connector_added', 'done': has_connectors},
         {'step': 'space_created', 'done': bool([row for row in spaces if row.get('state') == 'active'])},
         {'step': 'sample_data_loaded', 'done': sample_loaded},
         {'step': 'first_rule_enabled', 'done': bool(rules)},
         {'step': 'branding_set', 'done': _branding_view(branding)['configured']},
     ]
-    available = llm_available and connectors_available and spaces_available
+    available = llm_available and spaces_available
     return {'completed_steps': [item['step'] for item in steps if item['done']],
-            'steps': steps, 'has_connectors': has_connectors, 'has_llm': has_llm,
+            'steps': steps, 'has_llm': has_llm,
             'sample_data_loaded': sample_loaded,
             'coverage': 'complete' if available else 'partial'}
 

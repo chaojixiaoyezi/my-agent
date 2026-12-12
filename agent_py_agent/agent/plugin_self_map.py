@@ -40,11 +40,11 @@ def assets_projection(context):
         "count": package_count, "counts": packages.counts or {"authorized": package_count}, "completeness": packages.completeness,
         "next_read": next_read("self_map", {"section": "packages"})})]
     states = {row["name"]: row for row in context.public_context.get("tool_states", ())}
-    for name in ("scripts", "datasources"):
-        state = states.get(name, {}).get("state", "unavailable")
-        candidate = next_read(name, {"action": "list"}) if state == "ready" else next_read("tool_search", {"query": name, "limit": 1})
-        items.append(map_item(name, name, state=state, fields={"kind": "asset_tool", "count": None,
-            "reason": states.get(name, {}).get("reason", "不在本次授权工具面。"), "next_read": candidate}))
+    name = "scripts"
+    state = states.get(name, {}).get("state", "unavailable")
+    candidate = next_read(name, {"action": "find", "query": "脚本名或用途"}) if state == "ready" else next_read("tool_search", {"query": name, "limit": 1})
+    items.append(map_item(name, name, state=state, fields={"kind": "asset_tool", "count": None,
+        "reason": states.get(name, {}).get("reason", "不在本次授权工具面。"), "next_read": candidate}))
     errors = tuple(sorted(set(skills.errors + packages.errors)))
     partial = errors or skills.completeness != "complete" or packages.completeness != "complete"
     return SectionProjection(tuple(items), "partial" if partial else "complete", errors=errors,

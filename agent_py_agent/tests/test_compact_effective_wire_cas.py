@@ -26,7 +26,7 @@ def _commit(store, thread, surface):
     )
 
 
-@pytest.mark.parametrize("mutation", ["expose", "tail_rediscovered", "pin", "revoke"])
+@pytest.mark.parametrize("mutation", ["expose", "tail_rediscovered", "pending", "revoke"])
 def test_effective_surface_rejects_concurrent_change_without_advancing_checkpoint(tmp_path, mutation):
     store = ConversationStore(tmp_path)
     agent = SimpleNamespace(conversation_store=store)
@@ -49,9 +49,9 @@ def test_effective_surface_rejects_concurrent_change_without_advancing_checkpoin
         assert prepared.wait(3)
         if mutation in ("expose", "tail_rediscovered"):
             record_session_discovered_tools(agent, ("third" if mutation == "expose" else "last",), params=params)
-        elif mutation == "pin":
+        elif mutation == "pending":
             store.threads.update_atomic(thread.thread_id, lambda current: replace(
-                current, metadata={**current.metadata, "pinned_tool_names": ["first"]},
+                current, metadata={**current.metadata, "pending_discovered_tools": ["first"]},
             ))
         else:
             authorized = False

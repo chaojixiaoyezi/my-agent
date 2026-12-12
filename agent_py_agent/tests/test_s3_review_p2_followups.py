@@ -31,7 +31,7 @@ from agent_py_agent.agent.io.sqlite_scope import (
     sqlite_connection_scope,
 )
 from agent_py_agent.agent.tooling import owner_tool_scheduler
-from agent_py_agent.agent.workflows import run_list_index
+from agent_py_agent.agent.workflows import run_summary_index
 from agent_py_agent.tests.test_s2_6c_archived_history_hint import (  # noqa: F401 - archived 是夹具
     _execution,
     _lifecycle_service,
@@ -68,7 +68,7 @@ def test_before_connect_runs_after_admission(tmp_path, monkeypatch):
 def test_run_list_projection_takes_its_fd_snapshot_after_admission(tmp_path, monkeypatch):
     order = []
     _admission_order(monkeypatch, order)
-    real_witness = run_list_index.lowest_free_descriptor
+    real_witness = run_summary_index.lowest_free_descriptor
     real_connect = sqlite3.connect
 
     def observe_fd_witness():
@@ -79,11 +79,11 @@ def test_run_list_projection_takes_its_fd_snapshot_after_admission(tmp_path, mon
         order.append("connect")
         return real_connect(target, **options)
 
-    monkeypatch.setattr(run_list_index, "lowest_free_descriptor", observe_fd_witness)
+    monkeypatch.setattr(run_summary_index, "lowest_free_descriptor", observe_fd_witness)
     monkeypatch.setattr(sqlite3, "connect", connect)
     owner = tmp_path / "owner"
     owner.mkdir(mode=0o700)
-    with run_list_index.index_connection(owner, "runs.sqlite3"):
+    with run_summary_index.index_connection(owner, "runs.sqlite3"):
         pass
     assert order[0] == "admitted" and order[-1] == "connect"
     witnesses = order[1:-1]

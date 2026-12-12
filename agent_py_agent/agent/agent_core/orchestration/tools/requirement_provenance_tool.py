@@ -299,12 +299,10 @@ class RequirementProvenanceTool(BaseTool):
                 warnings.append(f"{key} overridden by authoritative run_id '{actor}'")
             bound[key] = actor
         caller_context = self._resolve_context({"task_id": actor})
-        review_material = {}
-        review_requirement = self._leaf_review_scope(bound, caller_context, context, actor, review_material)
+        review_requirement = self._leaf_review_scope(bound, caller_context, context, actor)
         if isinstance(review_requirement, ToolHandlerOutcome):
             return review_requirement
-        outcome = self.execute(bound, _context=caller_context, _review_requirement=review_requirement,
-                               _review_material=review_material or None)
+        outcome = self.execute(bound, _context=caller_context, _review_requirement=review_requirement)
         if warnings:
             payload = json.loads(outcome.output)
             payload["scope_warnings"] = [*payload.get("scope_warnings", []), *warnings]
@@ -312,7 +310,7 @@ class RequirementProvenanceTool(BaseTool):
             outcome.result_envelope = {**outcome.result_envelope, "scope_warnings": warnings}
         return outcome
 
-    def _leaf_review_scope(self, params, owner_context, invocation, actor, review_material=None):
+    def _leaf_review_scope(self, params, owner_context, invocation, actor):
         """叶只登记自己的同工作独立审核；工具名不授予绑定、验收或跨任务权限。"""
         if not current_subagent_run_id(self.agent):
             return None
@@ -381,60 +379,6 @@ class RequirementProvenanceTool(BaseTool):
                         run_id=requirement.task_id)
                     related = target.task_run_id == own.task_run_id
             if not related:
-                # 工作流候选的task_id仍是原workflow run；用其原冻结业务DTO核对同一工作，不另建授权映射。
-                from ....workflows.run_store import WorkflowRunStore
-
-                try:
-                    run = WorkflowRunStore(runtime_owner_root(self.agent)).load_run(requirement.task_id)
-                except FileNotFoundError:
-                    return deny_task_scope()
-                related = (run.owner_id == owner_context.owner_ref and business is not None
-                    and run.business_context == business.to_dict())
-                if (not related and run.owner_id == owner_context.owner_ref and business is None
-                        and not run.business_context and not run.scope_snapshot):
-                    # 原无空间工作流仍有真实作者与派工边；同Owner/TaskRun本身不授予审核权。
-                    if not review_bound:
-                        return deny("REVIEW_REQUIREMENT_BINDING_REQUIRED",
-                            "当前叶未被派给该精确审核候选；未读写。请由原作者通过原派工入口设置review_requirement_id，"
-                            "创建独立reviewer；不要给当前叶补身份、改root或原样重试。")
-                    author = runtime.parent_execution_ref(owner_id=owner_context.owner_ref,
-                        run_id=requirement.author_principal_id)
-                    leaf = runtime.agent_run_for_run_id(actor)
-                    delegation = (runtime.get_delegation(leaf["delegation_id"])
-                                  if leaf is not None and leaf["delegation_id"] else None)
-                    related = (task.parent_id == requirement.author_principal_id
-                        and author.task_run_id == own.task_run_id and author.agent_run_id != own.agent_run_id
-                        and leaf is not None and leaf["parent_agent_run_id"] == author.agent_run_id
-                        and delegation is not None
-                        and delegation["parent_agent_run_id"] == author.agent_run_id
-                        and delegation["child_agent_run_id"] == own.agent_run_id)
-                if related:
-                    bindings = [step.escalation_result.get("pending_review") for step in run.steps]
-                    related = any(isinstance(binding, dict) and binding.get("requirement_id") == requirement_id
-                        and binding.get("input_version") == requirement.input_version for binding in bindings)
-                    if related and params.get("action") == "query_provenance" and review_material is not None:
-                        from .requirement_review_material import (
-                            ReviewMaterialError,
-                            workflow_review_material,
-                        )
-                        try:
-                            review_material.update(workflow_review_material(runtime_owner_root(self.agent), run, requirement,
-                                WorkflowRunStore(runtime_owner_root(self.agent)).load_workflow_snapshot(run.workflow_run_id)))
-                        except ReviewMaterialError as error:
-                            return deny(str(error), "原工作流待审绑定已变化或未证明未执行；未返回材料。请核对原运行，不要据旧票审核或原样重试。")
-                    if params.get("action") == "record_independent_review" and params.get("review_scope", params.get("scope")) != "workflow_effect.v1":
-                        return _provenance_failure("REVIEW_SCOPE_MISMATCH",
-                            "review_scope 必须是 workflow_effect.v1，不能填写评审说明句；未写入。先查询并审阅原候选材料，"
-                            "再按 call_example 登记你自己的结论和证据；不要未经审核照抄通过结论。",
-                            recovery_code="review_original_workflow_material_then_record",
-                            field_details={"field": "review_scope", "actual": params.get("review_scope", params.get("scope")),
-                                "expected": "workflow_effect.v1",
-                                "query_example": {"action": "query_provenance", "requirement_id": requirement_id},
-                                "call_example": {"action": "record_independent_review", "requirement_id": requirement_id,
-                                    "reviewed_input_version": requirement.input_version,
-                                    "review_scope": "workflow_effect.v1", "review_verdict": "changes_requested",
-                                    "evidence_refs": ["<审阅后取得的真实证据引用>"]}})
-            if not related:
                 return deny_task_scope()
             # 先证明同工作，再比较版本/根；无权调用不能用拒绝差异探测其它root的候选内容。
             if params.get("action") == "record_independent_review" and (
@@ -455,8 +399,7 @@ class RequirementProvenanceTool(BaseTool):
     # LLM: 分发并执行具体的溯源动作，捕获业务异常并输出精准结构化回执。
     # 函数用途: 处理具体动作分发与执行。
     def execute(self, params: dict[str, object], *, _context: VerificationContext | None = None,
-                _review_requirement: RequirementProvenanceRecord | None = None,
-                _review_material: dict | None = None) -> ToolHandlerOutcome:
+                _review_requirement: RequirementProvenanceRecord | None = None) -> ToolHandlerOutcome:
         action = str(params.get("action") or "").strip()
         if not action:
             return _provenance_failure("MISSING_ACTION", "必须指定操作动作 action 参数。")
@@ -476,8 +419,7 @@ class RequirementProvenanceTool(BaseTool):
             if action == "record_acceptance":
                 return self._handle_acceptance(params, context, repo, scope_warnings)
             if action == "query_provenance":
-                return self._handle_query(params, context, repo, expected_requirement=_review_requirement,
-                                          review_material=_review_material)
+                return self._handle_query(params, context, repo, expected_requirement=_review_requirement)
 
             return _provenance_failure("UNKNOWN_ACTION", f"不支持的溯源动作: '{action}'")
         except ProvenanceAuthorizationError as exc:
@@ -832,7 +774,6 @@ class RequirementProvenanceTool(BaseTool):
         context: VerificationContext,
         repo: VerificationEvidenceRepository,
         *, expected_requirement: RequirementProvenanceRecord | None = None,
-        review_material: dict | None = None,
     ) -> ToolHandlerOutcome:
         req_id = str(params.get("requirement_id") or "").strip()
         task_id = str(params.get("task_id") or "").strip() or None
@@ -859,38 +800,8 @@ class RequirementProvenanceTool(BaseTool):
             "acceptances": [acc.to_dict() for acc in acceptances],
             "summary": summary,
         }
-        if review_material is not None:
-            payload["workflow_review_material"] = review_material
         envelope = {}
-        if review_material:
-            from .requirement_review_material import ReviewMaterialError, review_material_page
-
-            try:
-                page, visible = review_material_page(review_material, req_id, params.get("material_cursor"))
-            except ReviewMaterialError as error:
-                reason = str(error)
-                messages = {
-                    "REVIEW_MATERIAL_CURSOR_INVALID": "material_cursor格式错误；须为64位小写十六进制SHA256、冒号、1至8位非负十进制偏移，例如<64位sha256>:0。未写入。省略material_cursor按原requirement_id重新query_provenance，原样复制read_example；勿自行拼造游标。",
-                    "REVIEW_MATERIAL_CHANGED": "material_cursor中的旧材料摘要与当前已授权绑定材料的SHA256不符。未写入。丢弃全部旧页，省略material_cursor按原requirement_id重新query_provenance；只拼接同一SHA256的页，不得沿旧偏移继续。",
-                    "REVIEW_MATERIAL_OFFSET_INVALID": "material_cursor偏移越界；偏移必须小于当前冻结材料的total_chars。未写入。不要自行增加偏移；使用上一页next_cursor，若为null则已到末页；缺少上一页时省略游标重新查询。",
-                    "REVIEW_MATERIAL_PAGE_BUDGET_TOO_SMALL": "宿主冻结材料分页的内部传输预算不足，无法容纳当前页或必要绑定摘要。未写入。停止原样重试，不要缩改材料或申请扩大权限；将此精确错误码交原任务或维护者修复分页预算后重新查询。",
-                }
-                cursor = params.get("material_cursor")
-                facts = {"field": "material_cursor", "actual_type": type(cursor).__name__,
-                         "side_effect_state": "not_started"}
-                if isinstance(cursor, str):
-                    facts["actual_chars"] = len(cursor)
-                if reason == "REVIEW_MATERIAL_OFFSET_INVALID":
-                    facts["total_chars"] = len(json.dumps(review_material, ensure_ascii=False,
-                        sort_keys=True, separators=(',', ':')))
-                return _provenance_failure(reason, messages[reason], field_details=facts)
-            if params.get("material_cursor") is not None:
-                payload = page
-            else:
-                payload["material_page"] = page
-            # 原完整机器结果与归档保持不变；模型视图沿既有宿主投影协议，不授予归档读取权。
-            envelope = {"tool_output_policy": {"live_prompt_output": visible, "preserve_prompt_output": True}}
-        elif params.get("material_cursor") is not None:
+        if params.get("material_cursor") is not None:
             return _provenance_failure("REVIEW_MATERIAL_NOT_AVAILABLE",
                 "此查询没有当前已授权的冻结审核材料；未写入。仅用原派工requirement_id查询，不可用游标探测其它任务。")
         return ToolHandlerOutcome(

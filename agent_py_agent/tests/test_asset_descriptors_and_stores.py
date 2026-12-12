@@ -1,5 +1,5 @@
 # LLM: 全部持久化仅使用tmp_path；只跑本片真实描述符/存储/图入口，不接模型或真实Owner。
-# 模块用途: 锁住统一资产协议、原子保存、安全路径、数据源更新、运行计数和拓扑反向引用。
+# 模块用途: 锁住统一资产协议、原子保存、安全路径、数据启停、运行计数和拓扑反向引用。
 import importlib
 import importlib.util
 import inspect
@@ -22,11 +22,12 @@ def api():
 
 
 # LLM: 合成标准资产不含真实地址或凭据；描述符和Store都走公开构造入口。
-# 函数用途: 为每类资产提供具有可编辑数据源的统一测试样本。
+# 函数用途: 为每类资产提供保留旧版字段的统一测试样本。
 def asset(api, kind="script", asset_id="collect", **kwargs):
-    return api.AssetDescriptor(asset_id, kind, asset_id, data_sources=(api.DataSourceSpec(
-        "apps", "logs", {"active_appnames": ["A", "B", "C"]},
-    ),), **kwargs)
+    return api.AssetDescriptor(asset_id, kind, asset_id, data_sources=({
+        "source_id": "apps", "system": "logs", "query_scope": {"active_appnames": ["A", "B", "C"]},
+        "evaluated_candidates": [],
+    },), **kwargs)
 
 
 # LLM: 四类资产必须共用同一JSON契约，恢复不能丢结构或借用可变默认值。
@@ -75,16 +76,6 @@ def test_descriptor_rejects_invalid_fields(api, change):
         api.AssetDescriptor.from_dict(payload)
 
 
-# LLM: 评估结果是结构化状态，不接受自由文案当状态；只允许非负样本数。
-# 函数用途: 验证候选评估的枚举与计数边界。
-def test_candidate_validation(api):
-    candidate = api.EvaluatedCandidate("D", "ignored", "2026-10-21T00:00:00Z", "empty", 0)
-    assert api.EvaluatedCandidate.from_dict(candidate.to_dict()) == candidate
-    for change in ({"decision": "maybe"}, {"sample_count": -1}, {"sample_count": "1"}):
-        with pytest.raises((ValueError, TypeError)):
-            api.EvaluatedCandidate.from_dict(candidate.to_dict() | change)
-
-
 # LLM: 只在临时Owner写脚本，JSON元数据和代码文件必须能由全新Store读回。
 # 函数用途: 验证CRUD、规范路径、owner隔离和代码安全读口。
 def test_script_crud_and_owner_isolation(api, tmp_path):
@@ -101,24 +92,6 @@ def test_script_crud_and_owner_isolation(api, tmp_path):
     assert store.delete_script("collect") is True
     assert store.get_script("collect") is None and store.list_scripts() == []
     assert store.delete_script("collect") is False
-
-
-# LLM: 查询范围按键更新，同一候选的不同评估保留为历史；旧范围和代码不能丢失。
-# 函数用途: 验证active_appnames增删、新源评估备忘与嵌套过滤。
-def test_script_data_source_patch_and_candidate_upsert(api, tmp_path):
-    store = api.ScriptStore(tmp_path)
-    store.save_script(asset(api), "pass\n")
-    candidate = api.EvaluatedCandidate("D", "ignored", "2026-10-21", "no data", 0)
-    store.update_data_sources("collect", "apps", query_scope={"active_appnames": ["A", "C"], "region": "west"}, candidate=candidate)
-    result = store.update_data_sources("collect", "apps", query_scope={"active_appnames": ["A", "C", "E"], "region": None},
-                                       candidate=api.EvaluatedCandidate("D", "active", "2026-10-22", "now has data", 1))
-    source = result["data_sources"][0]
-    assert source["query_scope"] == {"active_appnames": ["A", "C", "E"]}
-    assert len(source["evaluated_candidates"]) == 2
-    assert [item['decision'] for item in source['evaluated_candidates']] == ['ignored', 'active']
-    assert store.get_script("collect")["code"] == "pass\n"
-    with pytest.raises(KeyError):
-        store.update_data_sources("collect", "absent", query_scope={})
 
 
 # LLM: 摘要按run_at/run_id排序；失败与成功阶段用递增时间，不凭随机ID或线程完成顺序判定最近运行。
@@ -165,8 +138,7 @@ def test_script_save_rolls_back_on_metadata_write_failure(api, tmp_path, monkeyp
 # 函数用途: 验证路径穿越、无效超时及错kind拒绝。
 @pytest.mark.parametrize("bad_id", ["../escape", "a/b", "/tmp/escape", ".", "..", "a\\b", ""])
 def test_store_rejects_unsafe_ids(api, tmp_path, bad_id):
-    for store, read, delete in ((api.ScriptStore(tmp_path), "get_script", "delete_script"),
-                                (api.WorkflowStore(tmp_path), "get_workflow", "delete_workflow")):
+    for store, read, delete in ((api.ScriptStore(tmp_path), "get_script", "delete_script"),):
         with pytest.raises(ValueError):
             getattr(store, read)(bad_id)
         with pytest.raises(ValueError):
@@ -221,54 +193,6 @@ def test_store_rejects_corrupt_and_mismatched_metadata(api, tmp_path):
     path.write_text(json.dumps(asset(api, asset_id="other").to_dict() | {"entrypoint": "main.py", "interpreter": "python3", "timeout_seconds": 120}))
     with pytest.raises(ValueError):
         store.get_script("collect")
-
-
-# LLM: 工作流引用按步骤计算、去重；先保存真实脚本依赖以满足历史pin和前像保护，不执行脚本或Skill。
-# 函数用途: 验证定义往返、说明文件、引用推导、挂载、摘要和删除。
-def test_workflow_crud_refs_attach_and_runtime_summary(api, tmp_path):
-    api.ScriptStore(tmp_path).save_script(asset(api, asset_id="script-A"), "pass\n")
-    store = api.WorkflowStore(tmp_path)
-    steps = (api.WorkflowStepSpec("collect", "采集", "deterministic_script", script_id="script-A"),
-             api.WorkflowStepSpec("analyze", "分析", "hybrid", script_id="script-A", skill_ids=("skill-A",),
-                                  skill_tags=("logs",), inputs_map={"message": "collect.output"}))
-    definition = api.WorkflowDefinition(asset(api, "workflow", "daily", refs=api.AssetRefs(monitors=("other",), scripts=("stale",))),
-                                        steps, "# 每日分析\n")
-    saved = store.save_workflow(definition)
-    assert saved.descriptor.refs.scripts == ("script-A",)
-    assert saved.descriptor.refs.skills == ("skill-A",)
-    assert saved.descriptor.refs.monitors == ("other",)
-    assert (tmp_path / "workflows/daily/WORKFLOW.md").read_text() == "# 每日分析\n"
-    assert api.WorkflowStore(tmp_path).get_workflow("daily") == saved
-    assert store.list_workflows() == [saved]
-    attached = store.attach_skill_to_step("daily", "analyze", "skill-B")
-    assert attached.steps[1].skill_ids == ("skill-A", "skill-B")
-    assert store.attach_skill_to_step("daily", "analyze", "skill-B") == attached
-    assert attached.descriptor.refs.skills == ("skill-A", "skill-B")
-    with pytest.raises(KeyError):
-        store.attach_skill_to_step("daily", "absent", "skill-C")
-    updated = store.record_run_summary("daily", "failed", 10, "2026-10-21")
-    assert updated.descriptor.runtime_summary.consecutive_failures == 1
-    assert store.record_run_summary("daily", "succeeded", 2, "2026-10-21").descriptor.runtime_summary.run_count == 2
-    assert store.delete_workflow("daily") is True
-    assert store.get_workflow("daily") is None and store.list_workflows() == []
-    assert store.delete_workflow("daily") is False
-
-
-# LLM: 步骤契约只接受三种模式与正超时；重复step_id会破坏定位，须在保存前拒绝。
-# 函数用途: 验证工作流结构错误边界。
-def test_workflow_validation_and_replacing_empty_body(api, tmp_path):
-    with pytest.raises(ValueError):
-        api.WorkflowStepSpec("s", "bad", "unknown")
-    with pytest.raises(ValueError):
-        api.WorkflowStepSpec("s", "bad", "hybrid", timeout_seconds=0)
-    step = api.WorkflowStepSpec("s", "analysis", "llm_skill_analysis")
-    with pytest.raises(ValueError):
-        api.WorkflowDefinition(asset(api, "workflow"), (step, step))
-    store = api.WorkflowStore(tmp_path)
-    store.save_workflow(api.WorkflowDefinition(asset(api, "workflow"), (step,), "old"))
-    store.save_workflow(api.WorkflowDefinition(asset(api, "workflow"), (), ""))
-    assert not (tmp_path / "workflows/collect/WORKFLOW.md").exists()
-    assert store.get_workflow("collect").descriptor.refs.scripts == ()
 
 
 # LLM: 图投影不得写回原描述符；反向引用由实际正向边重算，循环不得造成无限遍历。
@@ -361,17 +285,6 @@ def test_script_rejects_oversize_before_overwriting(api, tmp_path, field):
     assert store.get_script("collect")["code"] == "old"
 
 
-# LLM: condition是数据声明，允许执行器已有的结构化前序输出比较，不在Store里求值。
-# 函数用途: 验证结构化条件及空字符串默认经过存储往返不丢失。
-def test_workflow_structured_condition_roundtrip(api, tmp_path):
-    condition = {"step_id": "collect", "key": "flag", "equals": True}
-    step = api.WorkflowStepSpec("analyze", "分析", "llm_skill_analysis", condition=condition)
-    store = api.WorkflowStore(tmp_path)
-    store.save_workflow(api.WorkflowDefinition(asset(api, "workflow"), (step,)))
-    assert store.get_workflow("collect").steps[0].condition == condition
-    assert api.WorkflowStepSpec("s", "step", "hybrid").condition == ""
-
-
 # LLM: 回滚再失败不能删除恢复材料或把混合状态返回为成功；下一次锁内读取重试同一undo。
 # 函数用途: 验证中断恢复的恢复失败仍可由新Store完成。
 def test_script_keeps_journal_when_rollback_itself_fails(api, tmp_path, monkeypatch):
@@ -422,29 +335,6 @@ def test_topology_acyclic_deep_chain(api):
     assert graph.get('cycles') == [] and graph['has_cycles'] is False
     assert not any(node['in_cycle'] for node in graph['nodes'])
     assert api.build_asset_topology([]) == {'nodes': [], 'edges': [], 'cycles': [], 'has_cycles': False}
-
-
-# LLM: 候选记录以全部五字段去重而不是candidate_id覆盖，重复提交同一观察才幂等。
-# 函数用途: 复现候选再次评估和普通保存时历史被清空的问题。
-def test_script_preserves_full_candidate_history_across_update_and_save(api, tmp_path):
-    from dataclasses import replace
-    store = api.ScriptStore(tmp_path)
-    store.save_script(asset(api), 'old')
-    first = api.EvaluatedCandidate('D', 'ignored', '2026-10-21T01:00:00Z', 'static', 3)
-    second = api.EvaluatedCandidate('D', 'active', '2026-10-21T02:00:00Z', 'useful', 4)
-    store.update_data_sources('collect', 'apps', candidate=first)
-    store.update_data_sources('collect', 'apps', candidate=second)
-    store.update_data_sources('collect', 'apps', candidate=second)
-    expected = [first.to_dict(), second.to_dict()]
-    assert store.get_script('collect')['data_sources'][0]['evaluated_candidates'] == expected
-    fresh = asset(api, version='2')
-    store.save_script(fresh, 'new')
-    assert store.get_script('collect')['data_sources'][0]['evaluated_candidates'] == expected
-    third = api.EvaluatedCandidate('D', 'active', '2026-10-21T02:00:00Z', 'more samples', 5)
-    source = replace(fresh.data_sources[0], evaluated_candidates=(second, third))
-    saved = store.save_script(replace(fresh, data_sources=(source,)), 'third')
-    assert saved['data_sources'][0]['evaluated_candidates'] == [*expected, third.to_dict()]
-    assert api.ScriptStore(tmp_path).get_script('collect') == saved
 
 
 # LLM: 空摘要代表调用方没有新运行观察，不应把现有计数归零；显式非空摘要仍以新值为准。
@@ -502,53 +392,12 @@ def test_access_target_rejects_raw_endpoint_credentials(api, endpoint):
         api.AccessTarget.from_dict(values)
 
 
-# LLM: 批量和单条更新使用同一五字段去重规则；删除源是显式变更，不能因保历史把源复活。
-# 函数用途: 验证批量候选幂等、字段差异保留及源删除边界。
-def test_candidate_batch_history_dedup_and_removed_source(api, tmp_path):
-    from dataclasses import replace
-    store = api.ScriptStore(tmp_path)
-    store.save_script(asset(api), 'old')
-    first = api.EvaluatedCandidate('D', 'ignored', '2026-10-21', 'empty', 1)
-    observations = [first, replace(first, decision='pending'), replace(first, evaluated_at='2026-10-22'),
-                    replace(first, reason='different'), replace(first, sample_count=2)]
-    saved = store.update_data_sources('collect', 'apps', evaluated_candidates=[*observations, first])
-    assert saved['data_sources'][0]['evaluated_candidates'] == [item.to_dict() for item in observations]
-    store.save_script(replace(asset(api), data_sources=()), 'removed')
-    assert store.get_script('collect')['data_sources'] == []
-    fresh = store.save_script(asset(api), 'recreated')
-    assert fresh['data_sources'][0]['evaluated_candidates'] == []
-
-
 # LLM: 统一密钥形状识别不能被短前缀替换；locale和不透明引用名不是实际密钥。
 # 函数用途: 复现独审指出的sk-普通文本误拒，保留长密钥拒绝用例。
 def test_short_sk_prefix_is_not_a_raw_secret(api):
     endpoint = 'https://example.test/sk-SK/docs'
     assert api.AccessTarget('docs', 'http', endpoint).endpoint == endpoint
     assert api.CredentialBindingRef('vault:team/sk-prod').credential_ref == 'vault:team/sk-prod'
-
-
-# LLM: 直接测资产权威层，不让引擎子类的额外检查掩盖存储契约缺口；无IO。
-# 函数用途: 验证非法错误策略在构造和JSON恢复时均被拒绝。
-@pytest.mark.parametrize('policy', ['ignore', '', 'FAIL'])
-def test_asset_step_rejects_unsupported_on_error(api, policy):
-    values = {'step_id': 's', 'name': 'step', 'mode': 'hybrid', 'on_error': policy}
-    with pytest.raises(ValueError, match=f'Unsupported on_error policy: {policy}'):
-        api.WorkflowStepSpec(**values)
-    with pytest.raises(ValueError, match=f'Unsupported on_error policy: {policy}'):
-        api.WorkflowStepSpec.from_dict(values)
-
-
-# LLM: 两个公开构造入口继续接受同一完整策略集合，资产层是新增权威；无IO。
-# 函数用途: 验证三个合法策略及默认策略仍可正常往返。
-@pytest.mark.parametrize('policy', ['escalate_to_agent', 'fail', 'skip'])
-def test_asset_step_supported_on_error_policies(api, policy):
-    assert getattr(api, 'WORKFLOW_ON_ERROR_POLICIES', None) == ('escalate_to_agent', 'fail', 'skip')
-    models = importlib.import_module('agent_py_agent.agent.workflows.models')
-    assert api.WORKFLOW_ON_ERROR_POLICIES == models.WORKFLOW_ON_ERROR_POLICIES
-    for step_type in (api.WorkflowStepSpec, models.WorkflowStepSpec):
-        step = step_type('s', 'step', 'hybrid', on_error=policy)
-        assert step_type.from_dict(step.to_dict()) == step
-        assert step_type('s', 'step', 'hybrid').on_error == 'escalate_to_agent'
 
 
 # LLM: 老JSON没有错误字段时兼容空串，新增字符串仍必须走统一脱敏；不使用真实凭据。
@@ -565,19 +414,16 @@ def test_runtime_summary_legacy_default_and_error_redaction(api):
         api.RuntimeSummary.from_dict({'last_error': 12})
 
 
-# LLM: 两类Store均使用真实临时资产和磁盘JSON，不以返回对象冒充持久化；无真实Owner写入。
+# LLM: 脚本Store使用真实临时资产和磁盘JSON，不以返回对象冒充持久化；无真实Owner写入。
 # 函数用途: 验证错误落盘脱敏、失败继承、成功清空及新Store读回。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_stores_persist_last_error_and_clear_after_success(api, tmp_path, kind):
-    store = api.ScriptStore(tmp_path) if kind == 'script' else api.WorkflowStore(tmp_path)
+    store = api.ScriptStore(tmp_path)
     parameters = inspect.signature(store.record_run_summary).parameters
     assert 'last_error' in parameters, 'Store尚未支持last_error'
     assert parameters['last_error'].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters['run_at'].default is None and parameters['last_error'].default == ''
-    if kind == 'script':
-        store.save_script(asset(api), 'pass')
-    else:
-        store.save_workflow(api.WorkflowDefinition(asset(api, 'workflow'), ()))
+    store.save_script(asset(api), 'pass')
     path = tmp_path / f'{kind}s/collect/{kind}.json'
     store.record_run_summary('collect', status='failed', duration_ms=12.5, last_error='Bearer <redacted> timeout')
     first = json.loads(path.read_text())['runtime_summary']
@@ -594,7 +440,7 @@ def test_stores_persist_last_error_and_clear_after_success(api, tmp_path, kind):
     final = json.loads(path.read_text())['runtime_summary']
     assert final['consecutive_failures'] == 0 and final['last_error'] == '' and final['run_count'] == 4
     fresh = type(store)(tmp_path)
-    restored = fresh.get_script('collect')['runtime_summary'] if kind == 'script' else fresh.get_workflow('collect').descriptor.runtime_summary.to_dict()
+    restored = fresh.get_script('collect')['runtime_summary']
     assert restored == final
 
 
@@ -618,7 +464,7 @@ def test_script_runner_persists_last_error_through_signature_probe(api, tmp_path
 # LLM: 测试工厂仅接临时根，缺少新增入口时以契约断言报红，不把TypeError冒充功能反例。
 # 函数用途: 为两类存储统一构造Owner或管理员测试实例。
 def scoped_store(api, home, kind, *, admin=False, **options):
-    store_type = api.ScriptStore if kind == 'script' else api.WorkflowStore
+    store_type = api.ScriptStore
     if admin:
         assert callable(getattr(store_type, 'for_global_admin', None)), '尚未实现全局管理员存储入口'
         return store_type.for_global_admin(home, **options)
@@ -627,12 +473,10 @@ def scoped_store(api, home, kind, *, admin=False, **options):
 
 
 # LLM: 测试资产仅含无网络JSON输出或空操作步骤；保存始终走真实公开Store入口。
-# 函数用途: 为脚本和工作流生成同形的层级遮蔽样本。
+# 函数用途: 为脚本生成同形的层级遮蔽样本。
 def save_scoped_asset(api, store, kind, asset_id='shared', version='global'):
     descriptor = asset(api, kind, asset_id, version=version)
-    if kind == 'script':
-        return store.save_script(descriptor, 'print("{}")')
-    return store.save_workflow(api.WorkflowDefinition(descriptor, (api.WorkflowStepSpec('s', 'step', 'hybrid'),)))
+    return store.save_script(descriptor, 'print("{}")')
 
 
 # LLM: 只统一返回对象形状，不重新读取磁盘或改动生产契约。
@@ -652,11 +496,11 @@ def collection_snapshot(path):
 
 # LLM: is_admin必须是宿主传入的精确True，不接受真假等价值；拒绝时不能创建目标根。
 # 函数用途: 验证管理员入口拒绝普通身份且不会先创建全局目录。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('flag', [False, None, 0, 1, 'true'])
 def test_global_admin_rejects_non_true_authority(api, tmp_path, kind, flag):
     root = tmp_path / 'not-created'
-    store_type = api.ScriptStore if kind == 'script' else api.WorkflowStore
+    store_type = api.ScriptStore
     assert callable(getattr(store_type, 'for_global_admin', None))
     with pytest.raises(PermissionError, match='仅管理员可修改全局脚本或工作流'):
         store_type.for_global_admin(root, is_admin=flag)
@@ -665,7 +509,7 @@ def test_global_admin_rejects_non_true_authority(api, tmp_path, kind, flag):
 
 # LLM: 本地与飞书Owner布局均自动寻找owners父根；用户写删只影响覆盖副本，不暴露其它Owner。
 # 函数用途: 验证自动兜底、作用域标记、稳定合并、同ID遮蔽及删除后恢复全局视图。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('relative', ['owners/local/main', 'owners/providers/feishu/users/u1', 'owners/legacy'])
 def test_global_auto_fallback_owner_override_and_delete(api, tmp_path, kind, relative):
     global_store = scoped_store(api, tmp_path, kind)
@@ -692,8 +536,8 @@ def test_global_auto_fallback_owner_override_and_delete(api, tmp_path, kind, rel
 
 
 # LLM: 普通更新必须使用本Owner必需记录；运行摘要遇共享资产只能返回只读投影，不触碰全局锁权限或字节。
-# 函数用途: 验证全局资产的普通删除、源更新、技能挂载和摘要都不跨界写入。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+# 函数用途: 验证全局资产的普通删除、启停和摘要都不跨界写入。
+@pytest.mark.parametrize('kind', ['script'])
 def test_global_readonly_update_and_summary_do_not_write(api, tmp_path, kind):
     publisher = scoped_store(api, tmp_path, kind)
     save_scoped_asset(api, publisher, kind)
@@ -705,44 +549,25 @@ def test_global_readonly_update_and_summary_do_not_write(api, tmp_path, kind):
     assert shared is not None, '缺少全局只读读取'
     assert getattr(user, f'delete_{kind}')('shared') is False
     with pytest.raises(KeyError):
-        if kind == 'script':
-            user.update_data_sources('shared', 'apps', query_scope={'new': True})
-        else:
-            user.attach_skill_to_step('shared', 's', 'skill-new')
+        user.set_enabled('shared', False)
     returned = user.record_run_summary('shared', 'failed', 12, last_error='synthetic failure')
     assert scoped_descriptor(returned)['runtime_summary']['run_count'] == 0
     assert scoped_descriptor(returned)['metadata']['asset_scope'] == 'global'
     assert getattr(user, f'list_{kind}s')()
-    if kind == 'workflow':
-        from types import SimpleNamespace
-
-        from agent_py_agent.agent.workflows.business_scope import (
-            WorkflowPolicyRefusal,
-            WorkflowScopeService,
-        )
-        from agent_py_agent.agent.workflows.orphan_maintenance import cleanup_status
-
-        service = WorkflowScopeService(user.owner_home, owner_id='test-owner', authorize=lambda *args: True)
-        service.store = user
-        assert any(row['reason_code'] == 'READ_ONLY' for row in cleanup_status(service, shared)['blockers'])
-        with pytest.raises(WorkflowPolicyRefusal, match='WORKFLOW_READ_ONLY'):
-            service.execute('workflows.recycle', {'workflow_ref': 'shared'},
-                actor=SimpleNamespace(owner_id='test-owner'), expected_revision=shared.descriptor.revision,
-                idempotency_key='shared-must-remain')
     assert collection_snapshot(collection) == before
     with pytest.raises(KeyError):
         user.record_run_summary('absent', 'failed', 1)
 
 
-# LLM: 全局写入口依赖可信宿主身份布尔值，不自行认证；管理员的原事务、源更新和挂载能力仍可用。
+# LLM: 全局写入口依赖可信宿主身份布尔值，不自行认证；管理员的原事务、启停和挂载能力仍可用。
 # 函数用途: 验证显式管理员可以完整创建、更新、记摘要和删除全局资产。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_global_admin_can_publish_update_and_delete(api, tmp_path, kind):
     admin = scoped_store(api, tmp_path, kind, admin=True, is_admin=True)
     save_scoped_asset(api, admin, kind, 'shared', '1')
     save_scoped_asset(api, admin, kind, 'shared', '2')
     if kind == 'script':
-        admin.update_data_sources('shared', 'apps', query_scope={'region': 'west'})
+        admin.set_enabled('shared', False)
     else:
         admin.attach_skill_to_step('shared', 's', 'skill-new')
     admin.record_run_summary('shared', 'failed', 12, last_error='synthetic failure')
@@ -751,7 +576,7 @@ def test_global_admin_can_publish_update_and_delete(api, tmp_path, kind):
     assert descriptor['version'] == '2' and descriptor['runtime_summary']['run_count'] == 1
     assert descriptor['metadata']['asset_scope'] == 'global'
     if kind == 'script':
-        assert descriptor['data_sources'][0]['query_scope']['region'] == 'west'
+        assert descriptor['enabled'] is False
     else:
         assert descriptor['refs']['skills'] == ['skill-new']
     assert getattr(admin, f'delete_{kind}')('shared') is True
@@ -760,7 +585,7 @@ def test_global_admin_can_publish_update_and_delete(api, tmp_path, kind):
 
 # LLM: 默认全局先于显式extra，同ID只读取首个来源；缺失、重复和Owner自身根不创建或递归查询。
 # 函数用途: 验证额外只读根的稳定优先级、去重和被遮蔽坏记录不干扰有效列表。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_global_extra_roots_order_dedup_and_shadowed_corruption(api, tmp_path, kind):
     default, first, second, missing = (tmp_path / name for name in ('default', 'first', 'second', 'absent'))
     for root, version in ((default, 'default'), (first, 'first'), (second, 'second')):
@@ -781,7 +606,7 @@ def test_global_extra_roots_order_dedup_and_shadowed_corruption(api, tmp_path, k
 
 # LLM: 默认全局不存在或为空时不创建集合、锁或候选根；本Owner原读写语义不变。
 # 函数用途: 验证空全局零侵入及Owner普通资产的完整读回。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('empty_collection', [False, True])
 def test_global_absent_or_empty_is_noninvasive(api, tmp_path, kind, empty_collection):
     collection, missing = tmp_path / f'{kind}s', tmp_path / 'missing-extra'
@@ -798,7 +623,7 @@ def test_global_absent_or_empty_is_noninvasive(api, tmp_path, kind, empty_collec
 
 # LLM: 全局读口必须与Owner同样逐段nofollow；拒绝链接时不得触碰哨兵或返回伪装缺失。
 # 函数用途: 验证全局集合、资产目录和元数据叶符号链接拒绝。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('level', ['collection', 'asset', 'metadata'])
 def test_global_symlink_paths_are_rejected(api, tmp_path, kind, level):
     publisher = scoped_store(api, tmp_path, kind)
@@ -884,7 +709,7 @@ def test_global_script_code_rejects_links(api, tmp_path, monkeypatch, record_pro
 
 # LLM: 根本身也必须nofollow，不因是宿主显式extra就接受符号链接；没有额外写权。
 # 函数用途: 验证额外全局根不能通过链接绕开根校验。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_global_extra_root_symlink_is_rejected(api, tmp_path, kind):
     root, link = tmp_path / 'root', tmp_path / 'linked-root'
     save_scoped_asset(api, scoped_store(api, root, kind), kind)
@@ -898,7 +723,7 @@ def test_global_extra_root_symlink_is_rejected(api, tmp_path, kind):
 
 # LLM: 只读兜底不能执行undo恢复；未提交事务显式失败且留给管理员修复，不把混合版本当成功。
 # 函数用途: 验证全局事务挂起时读取不修改任何字节，管理员仍能沿原机制恢复。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_global_pending_transaction_requires_admin_recovery(api, tmp_path, kind):
     publisher = scoped_store(api, tmp_path, kind)
     save_scoped_asset(api, publisher, kind)
@@ -919,7 +744,7 @@ def test_global_pending_transaction_requires_admin_recovery(api, tmp_path, kind)
 
 # LLM: 本Owner坏记录不能伪装成缺失而回退全局；低优先级坏记录不能覆盖高优先级有效副本。
 # 函数用途: 验证Owner损坏明确失败和Owner遮蔽全局坏JSON的边界。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_global_fallback_does_not_hide_owner_corruption(api, tmp_path, kind):
     save_scoped_asset(api, scoped_store(api, tmp_path, kind), kind)
     home = tmp_path / 'owners/local/main'
@@ -953,7 +778,7 @@ def test_global_script_runner_reads_without_global_summary_write(api, tmp_path):
 
 # LLM: 真实替换临时全局锁叶模拟等待后改名及首次发布竞态；不得把失效锁下的读取当一致快照。
 # 函数用途: 验证全局锁缺失后出生或读取前后换身份时明确拒绝本次结果。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('change', ['born_during_read', 'replaced_after_lock', 'replaced_during_read'])
 def test_global_lock_conflicts_fail_closed(api, tmp_path, monkeypatch, kind, change):
     module = importlib.import_module('agent_py_agent.agent.assets')
@@ -994,7 +819,7 @@ def test_global_lock_conflicts_fail_closed(api, tmp_path, monkeypatch, kind, cha
 
 # LLM: 读取抛错也必须核锁；锁未变保留真实事务错误，锁出生或换身份则提供重试信号，不执行恢复写。
 # 函数用途: 复现独审发现的异常出口跳过锁复核问题。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('change', ['stable', 'born_during_read', 'replaced_during_read'])
 def test_global_lock_change_is_checked_when_read_raises(api, tmp_path, monkeypatch, kind, change):
     module = importlib.import_module('agent_py_agent.agent.assets')
@@ -1054,11 +879,9 @@ def test_definition_errors_identify_field_type_and_safe_example(api, change, fie
     assert '修正此字段' in text
 
 
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 def test_shared_definition_gate_keeps_same_actionable_errors_for_both_asset_kinds(api, kind):
     with pytest.raises(api.AssetDescriptorValidationError) as caught:
         api.asset_descriptor_from_definition({'name': '示例'}, 'test', kind)
     assert caught.value.field == 'descriptor.access_targets'
     assert 'array' in str(caught.value) and '[]' in str(caught.value)
-
-

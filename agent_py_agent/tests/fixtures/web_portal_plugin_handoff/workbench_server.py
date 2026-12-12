@@ -74,15 +74,9 @@ if os.environ.get('MY_AGENT_PORTAL_LEGACY_WORKBENCH') == '1':
         AccessTarget,
         AssetDescriptor,
         AssetRefs,
-        DataSourceSpec,
         IOContract,
     )
     from agent_py_agent.agent.assets.script_store import ScriptStore  # noqa: E402
-    from agent_py_agent.agent.assets.workflow_store import (  # noqa: E402
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
     from agent_py_agent.agent.command_catalog import sensitive_command_name  # noqa: E402
     from agent_py_agent.agent.conversation.control_commands import (  # noqa: E402
         control_command_carries_secret,
@@ -245,13 +239,6 @@ def _sample_payload_for_action(name: str) -> dict[str, Any]:
             "sha256": "a" * 64,
             "arguments": {},
         },
-        "execute.workflow": {
-            "workflow_id": "demo_workflow",
-            "revision": 1,
-            "sha256": "b" * 64,
-            "inputs": {},
-        },
-        "execute.workflow_resume": {"run_id": "run_demo_01", "inputs": {}},
         "tasks.list": {"limit": 20},
         "tasks.get": {"task_id": "task_demo_01"},
         "tasks.events.list": {"task_id": "task_demo_01", "limit": 20},
@@ -279,11 +266,6 @@ def _sample_payload_for_action(name: str) -> dict[str, Any]:
         "assets.workspace.list": {"kind": "all"},
         "assets.workspace.promote": {"workspace_dir": "<existing_workspace_dir>", "asset_kind": "script", "asset_id": "daily"},
         "conversations.threads.fork": {"source_thread_id": "thread_demo_01", "title": "独立分支"},
-        "datasources.list": {},
-        "datasources.save": {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单演示库"}, "scope": "owner", "expected_revision": 0},
-        "datasources.test": {"datasource_id": "orders"},
-        "datasources.schema.inspect": {"datasource_id": "orders"},
-        "datasources.migrate": {"source_id": "orders", "target_spec": {"datasource_id": "orders_next", "kind": "sqlite", "title": "迁移目标"}, "mode": "prepare_and_validate"},
         "conversations.turns.search": {"query": "", "limit": 20, "cursor": 0},
         "assets.extract.from_turns.propose": {"turn_refs": [{"thread_id": "thread_demo_01", "message_id": "message_demo_01"}], "target_types": ["skill"], "scope": "owner"},
         "assets.extract.from_turns.get": {"proposal_id": "proposal_demo_01"},
@@ -291,7 +273,7 @@ def _sample_payload_for_action(name: str) -> dict[str, Any]:
         "recorder.sessions.start": {"start_url": "https://example.com/", "title": "动作导入", "initial_actions": []},
         "recorder.sessions.stop": {"recording_id": "rec_demo_01", "final_actions": []},
         "recorder.sessions.get": {},
-        "recorder.sessions.compile": {"recording_id": "rec_demo_01", "save_to_store": False, "generate_workflow": False, "generate_skill": False},
+        "recorder.sessions.compile": {"recording_id": "rec_demo_01", "save_to_store": False, "generate_skill": False},
         "processes.background.list": {"active_only": False},
         "processes.background.inspect": {"session_id": "session_demo_01", "tail_lines": 80},
     }
@@ -340,7 +322,7 @@ def install_and_activate_v9_plugin(
         (item for item in store.snapshot() if item.manifest.plugin_id == snapshot.manifest.plugin_id),
         None,
     )
-    needed = {"assets.write", "datasources.read", "datasources.write", "recorder.control"}
+    needed = {"assets.write", "recorder.control"}
     if (identity == OwnerIdentity.local_main() and scope == "public" and not use_private_package
             and existing is not None and not needed <= set(existing.manifest.host_api)
             and needed <= set(chosen_caps)):
@@ -552,9 +534,9 @@ class WorkbenchRuntime:
                     ),
                 ),
                 data_sources=(
-                    DataSourceSpec(
-                        "orders-mysql-primary",
-                        "mysql",
+                    dict(
+                        source_id="orders-mysql-primary",
+                        system="mysql",
                         query_scope={
                             "database": "mysql://10.20.1.15:3306/trade_orders",
                             "table": "trade_orders / payment_ledger",
@@ -565,9 +547,9 @@ class WorkbenchRuntime:
                             ],
                         },
                     ),
-                    DataSourceSpec(
-                        "risk-pg-warehouse",
-                        "postgresql",
+                    dict(
+                        source_id="risk-pg-warehouse",
+                        system="postgresql",
                         query_scope={
                             "database": "postgresql://10.20.2.28:5432/risk_dw",
                             "table": "risk_audit_events",
@@ -2519,322 +2501,13 @@ class WorkbenchRuntime:
         start_date: str = "",
         end_date: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
-            norm_owner, owner_dir, main_dir = self._resolve_portal_owner_dirs(owner_id)
-            wf_dir = owner_dir / "workflows"
-            if not wf_dir.exists() or not any(wf_dir.iterdir()):
-                wf_dir = main_dir / "workflows"
-                target_home = main_dir
-            else:
-                target_home = owner_dir
+        return {"ok": True, "owner_id": owner_id, "range": range_key, "workflows": [], "items": []}
 
-            nodes_map, names_map = self._compute_asset_topology_maps(target_home)
-            _, wf_usage_map, _ = self._load_cached_citizen_usage_events(target_home)
-
-            builtin_step_hints: dict[str, str] = {
-                "handoff-method": "调用能力包 [agent-handoff-document] 读取交接检查方法摘要，结合当前 Colab 会话核对 GPU 实例、模型进程、认证 SSH 隧道与客户端实测证据是否齐全。",
-                "validate-handoff": "执行确定性固化脚本「model-deployment-control」(phase=handoff, strict=true)，逐项校验远端接口可达性、CU 费率说明与平台回收限制记录；若缺失关键证据则上报主 Agent 接管决策。",
-                "select-model": "执行确定性固化脚本「model-deployment-control」(phase=selection)，核对目标部署模型分支、开源许可证、显存硬件需求与推理框架兼容性。",
-                "review-method": "调用能力包 [code-review-execution] 读取独立复核规范摘要，对选型清单与计费前置条件做交叉审查。",
-                "preflight": "执行确定性固化脚本「model-deployment-control」(phase=preflight, strict=true)，引用上一步选定模型 ID 校验 Google 账号 CU 余额、费率上限与离线准备证据，防止未授权开机计费。",
-            }
-
-            wstore = WorkflowStore(target_home)
-            definitions = wstore.list_workflows()
-            items: list[dict[str, Any]] = []
-            for wf in definitions:
-                desc = wf.descriptor
-                meta = dict(desc.metadata or {})
-                pos_map = meta.get("node_positions") if isinstance(meta.get("node_positions"), dict) else {}
-                exp_map = meta.get("step_explanations") if isinstance(meta.get("step_explanations"), dict) else {}
-                step_bindings_map = meta.get("step_bindings") if isinstance(meta.get("step_bindings"), dict) else {}
-
-                steps_out: list[dict[str, Any]] = []
-                for idx, st in enumerate(wf.steps):
-                    st_dict = st.to_dict()
-                    pos = pos_map.get(st.step_id)
-                    if not isinstance(pos, dict) or "x" not in pos or "y" not in pos:
-                        pos = {"x": 45 + (idx % 3) * 310, "y": 65 + (idx // 3) * 230}
-                    explanation = str(exp_map.get(st.step_id) or "").strip()
-                    if not explanation or explanation.startswith("加载能力包 [") or explanation.startswith("执行固化脚本「"):
-                        explanation = builtin_step_hints.get(st.step_id) or explanation
-                    if not explanation:
-                        if st.mode == "deterministic_script":
-                            explanation = (
-                                f"执行固定脚本「{st.script_id or st.name}」，传入参数 {json.dumps(st.inputs_map, ensure_ascii=False)}，"
-                                f"完成结构化字段核验（失败策略：{st.on_error}）。"
-                            )
-                        elif st.mode == "llm_skill_analysis":
-                            sk_txt = ", ".join(st.skill_ids) if st.skill_ids else "通用分析能力"
-                            explanation = f"调用大模型并加载技能 [{sk_txt}] 读取方法摘要，结合上下文进行智能分析与核对（超时 {int(st.timeout_seconds)}s）。"
-                        else:
-                            explanation = f"组合执行步骤「{st.name}」，协同固定脚本、技能、子工作流与监控完成阶段校验。"
-
-                    sb = step_bindings_map.get(st.step_id) if isinstance(step_bindings_map.get(st.step_id), dict) else {}
-                    step_script_ids = list(dict.fromkeys(([st.script_id] if st.script_id else []) + [str(x) for x in (sb.get("script_ids") or []) if str(x).strip()]))
-                    step_skill_ids = list(dict.fromkeys(list(st.skill_ids) + [str(x) for x in (sb.get("skill_ids") or []) if str(x).strip()]))
-                    step_workflow_ids = list(dict.fromkeys(str(x) for x in (sb.get("workflow_ids") or []) if str(x).strip()))
-                    step_monitor_ids = list(dict.fromkeys(str(x) for x in (sb.get("monitor_ids") or []) if str(x).strip()))
-
-                    st_dict["script_ids"] = step_script_ids
-                    st_dict["skill_ids"] = step_skill_ids
-                    st_dict["workflow_ids"] = step_workflow_ids
-                    st_dict["monitor_ids"] = step_monitor_ids
-                    st_dict["position"] = {"x": int(pos["x"]), "y": int(pos["y"])}
-                    st_dict["explanation"] = explanation
-                    st_dict["description"] = explanation
-                    steps_out.append(st_dict)
-
-                topo_node = nodes_map.get(f"workflow:{desc.id}") or {}
-                refs_raw = topo_node.get("refs") if isinstance(topo_node.get("refs"), dict) else desc.refs.to_dict()
-                used_by_raw = topo_node.get("used_by") if isinstance(topo_node.get("used_by"), dict) else desc.used_by.to_dict()
-                refs_details, used_by_details = self._format_topology_details(refs_raw, used_by_raw, names_map)
-                usage_stats = self._summarize_usage_window(
-                    wf_usage_map.get(desc.id, []),
-                    range_key=range_key,
-                    start_date=start_date,
-                    end_date=end_date,
-                    fallback_total=int(desc.runtime_summary.run_count or 0),
-                    fallback_last_at=str(desc.runtime_summary.last_run_at or ""),
-                )
-
-                items.append(
-                    {
-                        **desc.to_dict(),
-                        "id": desc.id,
-                        "workflow_id": desc.id,
-                        "name": desc.name,
-                        "summary": desc.summary,
-                        "version": desc.version,
-                        "status": "active",
-                        "last_run_status": desc.runtime_summary.last_status or "ready",
-                        "body_markdown": wf.body_markdown,
-                        "steps": steps_out,
-                        "node_positions": {s["step_id"]: s["position"] for s in steps_out},
-                        "step_explanations": {s["step_id"]: s["explanation"] for s in steps_out},
-                        "refs": refs_raw,
-                        "refs_details": refs_details,
-                        "used_by": used_by_raw,
-                        "used_by_details": used_by_details,
-                        "usage_stats": usage_stats,
-                    }
-                )
-
-            res = {"ok": True, "owner_id": norm_owner, "range": range_key, "workflows": items, "items": items}
-            return res
-
-    # LLM: 将前端编辑的工作流说明、节点列表、步骤四合一组合绑定、步骤解释与画布拖拽坐标持久化到 WorkflowStore (workflow.json + WORKFLOW.md)。
-    # 函数用途: 响应 POST /api/portal/workflows/save 请求。
     def save_portal_workflow(self, body: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            wf_in = dict(body.get("workflow") if isinstance(body.get("workflow"), dict) else body)
-            owner_id = str(body.get("owner_id") or wf_in.get("owner_id") or "local/main")
-            _, owner_dir, main_dir = self._resolve_portal_owner_dirs(owner_id)
-            target_home = main_dir if not (owner_dir / "workflows").exists() else owner_dir
+        raise ValueError("旧工作流引擎已退役，未保存。请使用固定脚本和监控。")
 
-            raw_id = str(wf_in.get("workflow_id") or wf_in.get("id") or "custom-workflow")
-            wf_id = self._sanitize_asset_id(raw_id, prefix="wf")
-
-            wstore = WorkflowStore(target_home)
-            existing = wstore.get_workflow(wf_id)
-
-            raw_steps = wf_in.get("steps") or []
-            steps_specs: list[WorkflowStepSpec] = []
-            node_positions: dict[str, dict[str, int]] = {}
-            step_explanations: dict[str, str] = {}
-            step_bindings: dict[str, dict[str, list[str]]] = {}
-            seen_step_ids: set[str] = set()
-            agg_step_wfs: list[str] = []
-            agg_step_mons: list[str] = []
-
-            for idx, st_raw in enumerate(raw_steps):
-                if not isinstance(st_raw, dict):
-                    continue
-                base_sid = self._sanitize_asset_id(str(st_raw.get("step_id") or f"step-{idx + 1}"), prefix="step")
-                sid = base_sid
-                suffix_idx = 2
-                while sid in seen_step_ids:
-                    sid = f"{base_sid}-{suffix_idx}"
-                    suffix_idx += 1
-                seen_step_ids.add(sid)
-
-                raw_sc_list = list(st_raw.get("script_ids") or [])
-                if st_raw.get("script_id") and st_raw.get("script_id") not in raw_sc_list:
-                    raw_sc_list.insert(0, st_raw["script_id"])
-                step_sc_ids = [
-                    self._sanitize_asset_id(str(sc), prefix="script")
-                    for sc in raw_sc_list
-                    if str(sc).strip()
-                ]
-                script_id = step_sc_ids[0] if step_sc_ids else ""
-
-                skill_ids: list[str] = []
-                for sk in st_raw.get("skill_ids") or []:
-                    if str(sk).strip():
-                        skill_ids.append(self._sanitize_asset_id(str(sk), prefix="skill"))
-
-                step_wf_ids = [
-                    self._sanitize_asset_id(str(w), prefix="wf")
-                    for w in (st_raw.get("workflow_ids") or [])
-                    if str(w).strip() and self._sanitize_asset_id(str(w), prefix="wf") != wf_id
-                ]
-                step_mon_ids = [
-                    str(m).strip()
-                    for m in (st_raw.get("monitor_ids") or [])
-                    if str(m).strip()
-                ]
-                agg_step_wfs.extend(step_wf_ids)
-                agg_step_mons.extend(
-                    self._sanitize_asset_id(str(m), prefix="mon") for m in step_mon_ids
-                )
-
-                step_bindings[sid] = {
-                    "script_ids": step_sc_ids,
-                    "skill_ids": skill_ids,
-                    "workflow_ids": step_wf_ids,
-                    "monitor_ids": step_mon_ids,
-                }
-
-                mode = str(st_raw.get("mode") or "").strip()
-                if mode not in {"deterministic_script", "llm_skill_analysis", "hybrid"}:
-                    if script_id and (skill_ids or step_wf_ids or step_mon_ids):
-                        mode = "hybrid"
-                    elif script_id:
-                        mode = "deterministic_script"
-                    elif step_wf_ids or step_mon_ids:
-                        mode = "hybrid"
-                    else:
-                        mode = "llm_skill_analysis"
-
-                on_error = str(st_raw.get("on_error") or "escalate_to_agent").strip()
-                if on_error not in {"escalate_to_agent", "fail", "skip"}:
-                    on_error = "fail" if on_error == "abort" else ("skip" if on_error == "continue" else "escalate_to_agent")
-
-                inputs_map = st_raw.get("inputs_map")
-                if not isinstance(inputs_map, dict):
-                    inputs_map = {}
-
-                timeout_sec = float(st_raw.get("timeout_seconds") or 120)
-                if timeout_sec <= 0:
-                    timeout_sec = 120.0
-
-                pos = st_raw.get("position")
-                if isinstance(pos, dict) and "x" in pos and "y" in pos:
-                    node_positions[sid] = {"x": int(float(pos["x"])), "y": int(float(pos["y"]))}
-                exp = str(st_raw.get("explanation") or st_raw.get("description") or "").strip()
-                if exp:
-                    step_explanations[sid] = exp
-
-                steps_specs.append(
-                    WorkflowStepSpec(
-                        step_id=sid,
-                        name=str(st_raw.get("name") or sid).strip() or sid,
-                        mode=mode,
-                        script_id=script_id,
-                        skill_ids=tuple(skill_ids),
-                        skill_tags=tuple(str(t) for t in (st_raw.get("skill_tags") or []) if str(t).strip()),
-                        condition=st_raw.get("condition") if isinstance(st_raw.get("condition"), (str, dict)) else "",
-                        on_error=on_error,
-                        inputs_map=inputs_map,
-                        timeout_seconds=timeout_sec,
-                    )
-                )
-
-            if not steps_specs:
-                steps_specs.append(
-                    WorkflowStepSpec(
-                        step_id="step-1",
-                        name="默认步骤",
-                        mode="llm_skill_analysis",
-                        on_error="escalate_to_agent",
-                        timeout_seconds=60,
-                    )
-                )
-
-            io_raw = wf_in.get("io_contract") if isinstance(wf_in.get("io_contract"), dict) else {}
-            inputs = tuple(str(x).strip() for x in (io_raw.get("inputs") or wf_in.get("inputs") or []) if str(x).strip())
-            outputs = tuple(str(x).strip() for x in (io_raw.get("outputs") or wf_in.get("outputs") or []) if str(x).strip())
-
-            base_meta = dict(existing.descriptor.metadata) if existing else {}
-            if isinstance(wf_in.get("metadata"), dict):
-                base_meta.update(wf_in["metadata"])
-            base_meta["node_positions"] = node_positions
-            base_meta["step_explanations"] = step_explanations
-            base_meta["step_bindings"] = step_bindings
-
-            refs_in = wf_in.get("refs") if isinstance(wf_in.get("refs"), dict) else {}
-            prev_refs = existing.descriptor.refs if existing else AssetRefs()
-            raw_ref_wfs = refs_in.get("workflows") if "workflows" in refs_in else list(prev_refs.workflows)
-            raw_ref_mons = refs_in.get("monitors") if "monitors" in refs_in else list(prev_refs.monitors)
-            merged_ref_wfs = tuple(
-                dict.fromkeys(
-                    [self._sanitize_asset_id(str(x), prefix="wf") for x in (raw_ref_wfs or []) if str(x).strip() and self._sanitize_asset_id(str(x), prefix="wf") != wf_id]
-                    + agg_step_wfs
-                )
-            )
-            merged_ref_mons = tuple(
-                dict.fromkeys(
-                    [self._sanitize_asset_id(str(x), prefix="mon") for x in (raw_ref_mons or []) if str(x).strip()]
-                    + agg_step_mons
-                )
-            )
-            new_refs = AssetRefs(
-                workflows=merged_ref_wfs,
-                scripts=prev_refs.scripts,
-                skills=prev_refs.skills,
-                monitors=merged_ref_mons,
-            )
-
-            descriptor = AssetDescriptor(
-                id=wf_id,
-                kind="workflow",
-                name=str(wf_in.get("name") or (existing.descriptor.name if existing else wf_id)).strip() or wf_id,
-                summary=str(wf_in.get("summary") or (existing.descriptor.summary if existing else "")).strip(),
-                version=str(wf_in.get("version") or (existing.descriptor.version if existing else "1.0.0")).strip() or "1.0.0",
-                owner_id=existing.descriptor.owner_id if existing else "",
-                access_targets=existing.descriptor.access_targets if existing else (),
-                data_sources=existing.descriptor.data_sources if existing else (),
-                credential_refs=existing.descriptor.credential_refs if existing else (),
-                io_contract=IOContract(inputs=inputs, outputs=outputs),
-                refs=new_refs,
-                used_by=existing.descriptor.used_by if existing else AssetDescriptor(id=wf_id, kind="workflow", name=wf_id).used_by,
-                runtime_summary=existing.descriptor.runtime_summary if existing else AssetDescriptor(id=wf_id, kind="workflow", name=wf_id).runtime_summary,
-                tags=tuple(str(t) for t in (wf_in.get("tags") or (existing.descriptor.tags if existing else ())) if str(t).strip()),
-                metadata=base_meta,
-            )
-            wf_def = WorkflowDefinition(
-                descriptor=descriptor,
-                steps=tuple(steps_specs),
-                body_markdown=str(wf_in.get("body_markdown") if wf_in.get("body_markdown") is not None else (existing.body_markdown if existing else "")),
-            )
-            wstore.save_workflow(wf_def)
-            self._invalidate_cache()
-            all_wfs = self.get_portal_workflows(owner_id=owner_id)["workflows"]
-            saved_item = next((w for w in all_wfs if w["workflow_id"] == wf_id), all_wfs[0] if all_wfs else {})
-            return {"ok": True, "workflow": saved_item, "workflows": all_wfs}
-
-    # LLM: 从 WorkflowStore 中安全删除指定工作流目录（workflow.json 与 WORKFLOW.md），并返回最新工作流列表。
-    # 函数用途: 响应 POST /api/portal/workflows/delete 请求。
     def delete_portal_workflow(self, body: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            owner_id = str(body.get("owner_id") or "local/main")
-            _, owner_dir, main_dir = self._resolve_portal_owner_dirs(owner_id)
-            target_home = main_dir if not (owner_dir / "workflows").exists() else owner_dir
-            raw_id = str(body.get("workflow_id") or body.get("id") or "").strip()
-            if not raw_id:
-                return {"ok": False, "error": "缺少要删除的工作流 ID"}
-            wf_id = self._sanitize_asset_id(raw_id, prefix="wf")
-            wstore = WorkflowStore(target_home)
-            deleted = wstore.delete_workflow(wf_id)
-            self._invalidate_cache()
-            all_wfs = self.get_portal_workflows(owner_id=owner_id)["workflows"]
-            return {
-                "ok": bool(deleted),
-                "deleted": bool(deleted),
-                "deleted_id": wf_id,
-                "workflows": all_wfs,
-                "message": f"已删除工作流「{wf_id}」" if deleted else f"未找到工作流「{wf_id}」或已删除",
-            }
+        raise ValueError("旧工作流引擎已退役，原文件只读，未删除。")
 
     # LLM: 解析 SKILL.md 顶部的 YAML frontmatter 并返回字段字典与正文内容。
     # 函数用途: 支撑能力包/Skill 列表的摘要索引与详情展示。
@@ -3148,14 +2821,6 @@ class WorkbenchRuntime:
         names_map: dict[str, str] = {}
 
         try:
-            for wf in WorkflowStore(target_home).list_workflows():
-                d = wf.descriptor.to_dict()
-                names_map[f"workflow:{d['id']}"] = str(d.get("name") or d["id"])
-                raw_descs.append({k: v for k, v in d.items() if k in allowed_keys})
-        except Exception:
-            pass
-
-        try:
             for sc in ScriptStore(target_home).list_scripts():
                 sid = str(sc.get("id") or "")
                 if sid:
@@ -3379,10 +3044,10 @@ class WorkbenchRuntime:
 
             ui_assets_in = sc_in.get("assets") if isinstance(sc_in.get("assets"), list) else (sc_in.get("data_assets") or [])
             clean_ui_assets: list[dict[str, Any]] = []
-            data_sources: list[DataSourceSpec] = []
+            data_sources: list[dict[str, Any]] = []
             access_targets: list[AccessTarget] = []
-            existing_ds_map: dict[str, DataSourceSpec] = (
-                {ds.source_id: ds for ds in existing_desc.data_sources} if existing_desc else {}
+            existing_ds_map: dict[str, dict[str, Any]] = (
+                {ds["source_id"]: ds for ds in existing_desc.data_sources if ds.get("source_id")} if existing_desc else {}
             )
 
             for idx, as_raw in enumerate(ui_assets_in):
@@ -3421,11 +3086,11 @@ class WorkbenchRuntime:
                         parsed_secs.append(m_sec.group(1) if m_sec else q.lstrip("•*- ").strip())
                     q_scope["required_sections"] = parsed_secs
                 data_sources.append(
-                    DataSourceSpec(
+                    dict(
                         source_id=aid,
                         system=sys_name,
                         query_scope=q_scope,
-                        evaluated_candidates=prev_ds.evaluated_candidates if prev_ds else (),
+                        evaluated_candidates=prev_ds.get("evaluated_candidates", []) if prev_ds else (),
                     )
                 )
                 is_db = sys_name.lower() in {"mysql", "postgresql", "postgres", "sqlite"}
@@ -3763,49 +3428,8 @@ class WorkbenchRuntime:
                 "items": monitors_out,
             }
 
-    # LLM: 保存指定监控任务绑定的工作流(workflow_ids)、固定脚本(script_ids)与技能(skill_ids)到 data/monitors/<job_id>.json。
-    # 函数用途: 响应 POST /api/portal/monitors/bind 请求，调用官方 monitor_adapter.save_monitor_binding 持久化关联关系。
     def save_portal_monitor_binding(self, body: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            owner_id = str(body.get("owner_id") or "local/main")
-            norm_owner, owner_dir, main_dir = self._resolve_portal_owner_dirs(owner_id)
-            target_home = owner_dir if (owner_dir / "data/scheduler/store.json").exists() else main_dir
-            job_id = str(body.get("job_id") or body.get("monitor_id") or "").strip()
-            if not job_id:
-                return {"ok": False, "error": "缺少监控任务 ID"}
-
-            jobs_list, _, _ = self._load_cached_scheduler_data(target_home)
-            job_obj = next((j for j in jobs_list if str(j.get("job_id") or "") == job_id), {})
-
-            raw_wfs = body.get("workflow_ids") if isinstance(body.get("workflow_ids"), list) else []
-            raw_scs = body.get("script_ids") if isinstance(body.get("script_ids"), list) else []
-            raw_sks = body.get("skill_ids") if isinstance(body.get("skill_ids"), list) else []
-
-            wf_ids = [self._sanitize_asset_id(str(x), prefix="wf") for x in raw_wfs if str(x).strip()]
-            sc_ids = [self._sanitize_asset_id(str(x), prefix="script") for x in raw_scs if str(x).strip()]
-            sk_ids = [self._sanitize_asset_id(str(x), prefix="skill") for x in raw_sks if str(x).strip()]
-
-            descriptor = monitor_adapter.save_monitor_binding(
-                target_home,
-                job_id,
-                name=str(body.get("name") or job_obj.get("name") or job_id),
-                summary=str(body.get("summary") or job_obj.get("prompt") or ""),
-                workflow_ids=wf_ids,
-                script_ids=sc_ids,
-                skill_ids=sk_ids,
-            )
-            self._invalidate_cache()
-            monitors_payload = self.get_portal_monitors(owner_id=norm_owner)
-            updated_mon = next(
-                (m for m in monitors_payload["monitors"] if m["job_id"] == job_id),
-                descriptor,
-            )
-            return {
-                "ok": True,
-                "job_id": job_id,
-                "monitor": updated_mon,
-                "monitors": monitors_payload["monitors"],
-            }
+        return {"ok": False, "error": "旧绑定已停用，未写入。请用监控的一段说明和可选固定脚本 pre_script。"}
 
     # LLM: 查询指定监控任务的触发记录列表与单次预检/告警/交付详情。
     # 函数用途: 响应 GET /api/portal/monitors/runs 请求。

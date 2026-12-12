@@ -56,7 +56,7 @@ def asset_summary(owner, kind, raw):
             "revision": revision, "updated_at": safe_text(raw.get("updated_at", "")),
             "run_count": run_count(runtime.get("run_count", 0)), "last_run_at": timestamp(runtime.get("last_run_at")),
             "last_status": safe_text(runtime.get("last_status", ""), 128),
-            "invocable": enabled and kind in {"script", "skill", "workflow", "monitor"}}
+            "invocable": enabled and kind in {"script", "skill", "monitor"}}
 
 
 # LLM: 时间只消费结构化epoch或ISO字符串，不使用当前时间伪造运行证据。

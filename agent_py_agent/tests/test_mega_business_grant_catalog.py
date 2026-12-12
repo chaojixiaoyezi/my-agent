@@ -57,7 +57,7 @@ def test_exact_vocabulary_and_no_grant_upgrade():
     old = {"read", "write", "chat.history", "chat", "threads.manage", "requests.cancel", "execute",
            "users.read", "users.manage", "act_as_user", "interactions.read", "interactions.respond",
            "tasks.read", "tasks.control", "goals.read", "goals.control", "memory.read", "artifacts.read",
-           "assets.read", "assets.write", "datasources.read", "datasources.write", "recorder.control",
+           "assets.read", "assets.write", "recorder.control",
            "audit_group.read", "audit_group.invoke", "plugins.manage", "workflows.debug"}
     assert host_capabilities() == old | business
     for cap in business:
@@ -75,27 +75,7 @@ def test_exact_vocabulary_and_no_grant_upgrade():
 # LLM: 锁住业务动作目录与Schema包除显式已批可选投影（含FLAG-7 B无上限unresolved_count/omitted_count）外的完整冻结摘要，禁止未授权schema漂移。
 # 函数用途: 校验冻结的完整业务动作目录与Schema捆绑包摘要一致性。
 def _normalize_compatible_schema_additions(api, schemas, definitions):
-    """锁住合法新合同的完整形状后，还原旧视图核验原四个摘要，不忽略未知差额。"""
-    step_warning = {'type': 'object',
-     'properties': {'code': {'type': 'string', 'maxLength': 4096},
-                    'contract_version': {'type': 'integer', 'enum': [1]},
-                    'validation_error': {'type': 'string', 'maxLength': 4096},
-                    'missing_keys': {'type': 'array',
-                                     'items': {'type': 'string', 'maxLength': 512},
-                                     'maxItems': 100},
-                    'null_keys': {'type': 'array',
-                                  'items': {'type': 'string', 'maxLength': 512},
-                                  'maxItems': 100},
-                    'executed_step_count': {'type': 'integer', 'minimum': 0},
-                    'next_action': {'type': 'string', 'maxLength': 4096}},
-     'required': ['code',
-                  'contract_version',
-                  'validation_error',
-                  'missing_keys',
-                  'null_keys',
-                  'executed_step_count',
-                  'next_action'],
-     'additionalProperties': False}
+    """锁住合法新合同的完整形状后，单独校验展示事件与可选字段。"""
     public_step = {'type': 'object',
      'properties': {'workflow_run_id': {'type': 'string'},
                     'workflow_id': {'type': 'string'},
@@ -117,18 +97,6 @@ def _normalize_compatible_schema_additions(api, schemas, definitions):
                   'next_step_ids'],
      'additionalProperties': False}
     for defs in (api["$defs"], schemas["$defs"], definitions):
-        # scope.set 是输入命令，允许已绑定流程显式解除空间；持久 Scope 仍拒绝 spaces+空数组。
-        command = defs.pop("ScopeSetCommand")
-        assert command.pop("description") == "仅供 scope.set。对已绑定空间的流程传 scope_mode=spaces 和 space_ids=[] 会原子转为 unassigned。"
-        expected_command = deepcopy(defs["Scope"])
-        expected_command["oneOf"][1]["properties"]["space_ids"]["minItems"] = 0
-        assert command == expected_command
-        scope_items = defs["Scope"]["oneOf"][1]["properties"]["space_ids"]
-        assert scope_items["items"] == {"$ref": "#/$defs/Id"}
-        scope_items["items"] = deepcopy(defs["Id"])
-        step = defs["WorkflowStepView"]
-        assert "output_contract_warning" not in step["required"]
-        assert step["properties"].pop("output_contract_warning") == step_warning
         assert defs.pop("PublicWorkflowStep") == public_step
         event = defs["PublicModelDisplayEvent"]
         assert not {"thread_id", "task_id"} & set(event["required"])
@@ -142,15 +110,6 @@ def _normalize_compatible_schema_additions(api, schemas, definitions):
             {"properties": {"kind": {"const": "assistant_completed"}}},
             {"properties": {"kind": {"const": "system_message"}, "payload": {"required": ["workflow_step"]}},
              "required": ["thread_id", "task_id"]}]
-    for index, row in enumerate(api["actions"]):
-        if row["action"] == "workflows.scope.set":
-            for params in (row["params_schema"], row["plugin_payload_schema"],
-                           schemas["request_schema"]["oneOf"][index]["properties"]["params"]):
-                assert params["properties"]["scope"] == {"$ref": "#/$defs/ScopeSetCommand"}
-                params["properties"]["scope"] = {"$ref": "#/$defs/Scope"}
-    for defs in (api["$defs"], schemas["$defs"], definitions):
-        assert defs["Breakpoint"]["properties"]["step_id"] == {"$ref": "#/$defs/NullableId"}
-        defs["Breakpoint"]["properties"]["step_id"] = {"$ref": "#/$defs/Id"}
 
 
 def _normalize_observability_extensions(api, schemas, definitions):
@@ -198,8 +157,6 @@ def _normalize_observability_extensions(api, schemas, definitions):
         tool["properties"]["result_ref"] = {"$ref": "#/$defs/NullableId"}
         remove_optional(tool, {"invocation": {"type": "string", "maxLength": 100}})
         remove_optional(defs["PackageMountView"], {"name": {"type": "string", "minLength": 1, "maxLength": 160}})
-        remove_optional(defs["WorkflowStepView"], frozen["workflow_output_artifacts"])
-        remove_optional(defs["WorkflowStepView"], frozen["workflow_retry_observation"])
         assert defs.pop("PublicModelDisplayEvent") == frozen["public_model_display_event"]
         assert defs.pop("ReadView") == read_view
         remove_optional(defs["Result_background_agents_list"], roster_view)
@@ -304,56 +261,6 @@ def test_frozen_full_catalog_and_schema_bundle_hashes():
     for result in task_results:
         assert "result_ref_coverage" not in result["required"]
         assert result["properties"].pop("result_ref_coverage") == {"$ref": "#/$defs/ResultRefCoverage"}
-    # V07-03 只可选追加对象详情：锁住两个新定义与 workflows.get 的可选引用。
-    step_summary_schema = {"type": "object", "properties": {
-        "step_id": {"$ref": "#/$defs/Id"}, "name": {"type": "string", "minLength": 0, "maxLength": 256},
-        "mode": {"type": "string", "minLength": 1, "maxLength": 64},
-        "depends_on": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "maxItems": 100},
-        "conditional": {"type": "boolean"}, "foreach": {"type": "boolean"},
-        "on_error": {"type": "string", "minLength": 0, "maxLength": 64}},
-        "required": ["step_id", "name", "mode", "depends_on", "conditional", "foreach", "on_error"],
-        "additionalProperties": False}
-    detail_schema = {"type": "object", "properties": {
-        "summary": {"type": "string", "minLength": 0, "maxLength": 4096},
-        "io_contract": {"anyOf": [{"$ref": "#/$defs/IOContract"}, {"type": "null"}]},
-        "steps": {"type": "array", "items": {"$ref": "#/$defs/WorkflowStepSummaryView"}, "maxItems": 100},
-        "step_count": {"type": "integer", "minimum": 0}, "coverage": {"$ref": "#/$defs/Coverage"}},
-        "required": ["summary", "io_contract", "steps", "step_count", "coverage"], "additionalProperties": False}
-    detail_results = [definitions["Result_workflows_get"] for definitions in (
-        normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs)]
-    detail_results += [row["result_schema"] for row in normalized_api["actions"] if row["action"] == "workflows.get"]
-    assert len(detail_results) == 4
-    for result in detail_results:
-        assert "detail" not in result["required"]
-        assert result["properties"].pop("detail") == {"$ref": "#/$defs/WorkflowDetailView"}
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        assert definitions.pop("WorkflowStepSummaryView") == step_summary_schema
-        assert definitions.pop("WorkflowDetailView") == detail_schema
-    # WF-07 只可选公开已有 foreach 配置：锁住准确 schema，再规范化比较原冻结目录。
-    foreach_schema = {"type": "object", "properties": {
-        "from": {"type": "string", "minLength": 3, "maxLength": 512},
-        "batch_size": {"type": "integer", "minimum": 1, "maximum": 500},
-        "max_parallel": {"type": "integer", "minimum": 1},
-        "concurrency": {"type": "integer", "minimum": 1},
-        "as": {"type": "string", "minLength": 1, "maxLength": 64},
-        "max_batch_tokens": {"type": ["integer", "null"], "minimum": 1},
-        "on_batch_error": {"type": "string", "enum": ["fail_fast", "continue"]},
-        "mode": {"type": "string", "enum": ["map", "aggregate"]}},
-        "required": ["from"], "additionalProperties": False}
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        step = definitions["WorkflowStepDefinition"]
-        assert "foreach" not in step["required"]
-        assert step["properties"].pop("foreach") == foreach_schema
-    # #49-1仅可选追加画布拓扑字段；先证明不进入required，再规范化比较原冻结目录。
-    canvas = {"WorkflowDefinition": ("datasource_ids", "edges", "schedule_ids"),
-              "WorkflowStepDefinition": ("description", "next_step_ids", "ui_position",
-                                         "retry_policy", "depends_on", "tool_spec", "subworkflow_ref", "notification_spec", "profile")}
-    for definitions in (normalized_api["$defs"], normalized_schemas["$defs"], normalized_defs):
-        for name, added in canvas.items():
-            assert set(added) <= set(definitions[name]["properties"])
-            assert not set(added) & set(definitions[name].get("required", []))
-            for key in added:
-                del definitions[name]["properties"][key]
     # W11 允许无归属后台 Agent，并追加只读工作状态与配额；先锁住新合同，再比较旧摘要。
     quota_fields = ("limit", "used", "available", "available_agents", "unassigned")
     quota_schema = {
@@ -387,10 +294,11 @@ def test_frozen_full_catalog_and_schema_bundle_hashes():
             assert result["properties"].pop("quota") == {"$ref": "#/$defs/BackgroundAgentQuotaView"}
     _normalize_compatible_schema_additions(normalized_api, normalized_schemas, normalized_defs)
     _normalize_observability_extensions(normalized_api, normalized_schemas, normalized_defs)
-    assert digest(normalized_api) == "d7f7859fded58ec5ab3e82a5dc8b1d363c7b45bb9a772deea17dcf54113df737"
-    assert digest(normalized_schemas) == "d7883032c859fa4d2c7d6365d50e77b2d3f2cb6fa77904f355925bbf3dca2d4b"
-    assert digest(normalized_defs) == "c2441120aa06032bd0aba9a5b83075f72d60d34f7cc69cd376b80779a5b9554a"
-    assert digest(normalized_api["actions"]) == "2650124904f6384a5ccfc348bae539b8ed71b39cd6084e94f45b2405886ba021"
+    # 退役后直接锁住完整目录与所有可选字段，防止同一变更夹带其余动作的改动。
+    assert digest(api) == "a276fdb57d62f0f7022a8132559fa5365f3ab843e046487a29e428aa309dc3a8"
+    assert digest(schemas) == "cbed8f99a742d4e2ae86e2167989319705dbac0d437e71fbe136e5474bdf080d"
+    assert digest(module.business_defs()) == "5a01d2664e5f2ee5255261a7d0c4edec5daf2a5be8d7aefee419a54d750fd0bb"
+    assert digest(api["actions"]) == "05fd1b30ac1cca298c1c228dc1c49cd16401a413b5b2047ebc0ba3b89d35f086"
     assert module.BUSINESS_LIST_DEFAULT_ROWS == 50
     assert module.BUSINESS_LIST_MAX_ROWS == 100
     assert api["$defs"] == schemas["$defs"] == module.business_defs()
@@ -415,7 +323,7 @@ def test_task_workflow_ref_is_required_nullable_and_still_validates_ids():
         spec.validate_result({key: value for key, value in sample.items() if key != 'workflow_ref'})
 
 
-def test_legacy_143_actions_remain_byte_equivalent():
+def test_retained_plugin_actions_match_frozen_catalog():
     specs = action_specs()
     # GAP158-W7 新增三个工作区写动作；它们不属于原 143 项冻结合同。
     added_actions = {"workspace.files.mkdir", "workspace.files.write", "workspace.files.delete"}
@@ -428,7 +336,7 @@ def test_legacy_143_actions_remain_byte_equivalent():
                   "schema": spec.payload_schema, "scope_requirements": list(spec.scope_requirements),
                   "any_capabilities": sorted(spec.any_capabilities)}
            for name, spec in specs.items() if not name.startswith("business.") and name not in added_actions}
-    assert len(old) == 143
+    assert len(old) == 140
     # 飞书账号名是原合同唯一批准的变化，先核对完整新 schema，再以原 schema 校验冻结摘要。
     password = {"password": text(4096, 1)}
     user_id = {"user_id": text(256, 1)}
@@ -448,7 +356,7 @@ def test_legacy_143_actions_remain_byte_equivalent():
     ]
     assert canonical_json(old["users.auth.login"]["schema"]) == canonical_json(expected_login)
     old["users.auth.login"]["schema"] = frozen_login
-    assert digest(old) == "d3160bf300b61ec2142131bd4bf7822934e44feda0f43217119865249bdab924"
+    assert digest(old) == "382b98e643e96335d2574bcc58b0c8d392a674238bd1842de7b79e01f137ebd1"
     assert action_spec("tasks.list").validate_payload({"thread_id": "thread-one"}) == {
         "thread_id": "thread-one", "limit": 50}
     assert action_spec("tasks.cancel").mode == "async"
@@ -476,13 +384,13 @@ def assert_local_closure(schema):
         assert isinstance(target, dict)
 
 
-def test_all_102_native_plugin_bijections_modes_and_schema_closures():
+def test_all_native_plugin_bijections_modes_and_schema_closures():
     module = catalog()
     native = module.business_action_specs()
     rows = module.business_api()["actions"]
-    assert len(native) == len(rows) == 102
-    assert Counter(spec.host_mode for spec in native.values()) == {"read": 51, "write": 38, "async": 13}
-    assert len({row["plugin_action"] for row in rows}) == 102
+    assert len(native) == len(rows) == module.business_api()["action_count"] == 81
+    assert Counter(spec.host_mode for spec in native.values()) == {"read": 43, "write": 29, "async": 9}
+    assert len({row["plugin_action"] for row in rows}) == 81
     assert set(action_specs()) == {n for n in action_specs() if not n.startswith("business.")} | {
         row["plugin_action"] for row in rows} | {"business.events.stream"}
     for row in rows:
@@ -521,10 +429,8 @@ def test_all_102_native_plugin_bijections_modes_and_schema_closures():
 
 def test_execution_and_human_ticket_capabilities_are_not_replaced():
     for action in ("background_agents.messages.send", "tasks.submit", "tasks.assign", "tasks.follow_up",
-                   "subagents.messages.send", "workflows.run", "workflow_runs.resume"):
+                   "subagents.messages.send"):
         assert {"business.execute", "execute"} <= required_capabilities("business." + action, {})
-    assert {"business.control", "business.execute", "execute"} <= required_capabilities(
-        "business.workflow_runs.resume", {})
     approve = action_spec("business.approvals.decide")
     assert approve.capabilities == {"business.approve", "interactions.respond"}
     assert "human_ticket" in approve.scope_requirements
@@ -561,7 +467,6 @@ def test_transport_only_stream_is_not_a_domain_action():
     ("tasks.cancel", {"task_id": "task", "include_descendants": False, "expected_revision": 1}, "async"),
     ("tasks.submit", {"space_id": "space", "instruction": "检查"}, "async"),
     ("subagents.messages.send", {"run_id": "run", "text": "指导"}, "async"),
-    ("workflow_runs.resume", {"workflow_run_id": "wrun", "expected_revision": 4}, "async"),
     ("approvals.decide", {"approval_id": "approval", "decision": "denied", "response_ticket": "opaque-ticket",
                           "expected_revision": 1}, "write"),
 ])
@@ -639,37 +544,6 @@ def test_recursive_json_union_allows_scalars_but_stays_bounded():
         validate_object(deep, schema)
 
 
-def workflow_payload():
-    return {"definition": {"descriptor": {"id": "workflow", "kind": "workflow", "name": "流程",
-        "access_targets": [], "data_sources": [], "credential_refs": [{"credential_ref": "opaque-ref"}],
-        "io_contract": {}}, "steps": [{"step_id": "step", "name": "检查", "mode": "tool_call",
-                                      "config": {"tool_name": "read_file"}}]}}
-
-
-@pytest.mark.parametrize("action", ["business.workflows.create", "business.workflows.update"])
-def test_only_exact_workflow_descriptor_credential_reference_is_allowed(action):
-    payload = workflow_payload()
-    if action.endswith("update"):
-        payload.update(workflow_ref="workflow", expected_revision=0)
-    assert decode_call(wire(action, payload, key="operation_key_0001")).action == action
-    mutations = [lambda p: p.update(owner_id="injected"),
-                 lambda p: p["definition"]["descriptor"].update(owner_id="injected"),
-                 lambda p: p["definition"]["descriptor"]["credential_refs"][0].update(credential_ref="中" * 43),
-                 lambda p: p["definition"]["descriptor"]["credential_refs"][0].update(credential_ref={"owner_id": "bad"}),
-                 lambda p: p["definition"]["descriptor"].update(metadata={"credential_ref": "bad"}),
-                 lambda p: p["definition"]["steps"][0]["config"].update(credential_ref="bad"),
-                 lambda p: p["definition"]["steps"][0]["config"].update(__trusted=True)]
-    for mutate in mutations:
-        changed = deepcopy(payload)
-        mutate(changed)
-        with pytest.raises(HostAPIError):
-            decode_call(wire(action, changed, key="operation_key_0001"))
-    with pytest.raises(HostAPIError):
-        decode_call(wire("execute.tool", {"thread_id": "thread", "tool_name": "x", "arguments": {
-            "definition": {"descriptor": {"credential_refs": [{"credential_ref": "bad"}]}}}},
-            key="operation_key_0001"))
-
-
 def test_result_validators_close_data_and_distinguish_accepted_from_completed():
     module = catalog()
     spec = module.business_action_spec("tasks.submit")
@@ -682,11 +556,6 @@ def test_result_validators_close_data_and_distinguish_accepted_from_completed():
         spec.validate_result({**accepted, "operation_id": None}, accepted=True)
     with pytest.raises(HostAPIError):
         module.business_action_spec("spaces.list").validate_result({}, accepted=True)
-    scope = module.business_action_spec("workflows.scope.get")
-    data = {"scope": {"scope_mode": "spaces", "space_ids": ["中" * 43]}, "scope_revision": 1,
-            "origin": {"kind": "host", "source_ref": None, "revision": 1}}
-    with pytest.raises(HostAPIError):
-        scope.validate_result(data)
 
 
 def test_new_business_port_is_optional_and_does_not_claim_handler_wiring():
@@ -774,7 +643,7 @@ def test_every_frozen_action_through_real_decode_native_and_result_validators():
             with pytest.raises(HostAPIError):
                 decode_call(wire(spec.plugin_action, {**payload, "limit": 101}, key=key))
         checked.append(action)
-    assert len(checked) == 102
+    assert len(checked) == 81
 
 
 def test_local_root_pointer_and_matching_object_oneof_units():
@@ -868,26 +737,6 @@ def test_workflow_public_event_addition_preserves_old_assistant_and_requires_ori
             validate_object({key: value for key, value in current.items() if key != missing}, schema)
 
 
-def test_scope_command_expansion_never_makes_empty_spaces_a_persisted_scope():
-    module = catalog()
-    defs = module.business_defs()
-    command = module.standalone_schema(defs['ScopeSetCommand'])
-    persisted = module.standalone_schema(defs['Scope'])
-    for value in ({'scope_mode': 'owner_global', 'space_ids': []},
-                  {'scope_mode': 'spaces', 'space_ids': ['space']},
-                  {'scope_mode': 'unassigned', 'space_ids': []}):
-        assert validate_object(value, command) == validate_object(value, persisted) == value
-    clearing = {'scope_mode': 'spaces', 'space_ids': []}
-    assert validate_object(clearing, command) == clearing
-    with pytest.raises(HostAPIError):
-        validate_object(clearing, persisted)
-    for schema in (command, persisted):
-        with pytest.raises(HostAPIError):
-            validate_object({'scope_mode': 'spaces', 'space_ids': ['space', 'space']}, schema)
-        with pytest.raises(HostAPIError):
-            validate_object({'scope_mode': 'spaces', 'space_ids': ['中' * 64]}, schema)
-
-
 def test_optional_result_coverage_diagnostic_preserves_unknown_source_effect():
     module = catalog()
     schema = module.standalone_schema(module.business_defs()['ResultRefCoverage'])
@@ -935,26 +784,6 @@ def test_message_execution_association_is_optional_and_never_a_tool_ownership_cl
     with pytest.raises(HostAPIError):
         validate_object({**current, 'execution_refs': [{'run_id': 'run', 'attempt_id': 'attempt',
                                                        'exclusive_tool_owner': True}]}, schema)
-
-
-def test_workflow_retry_observation_is_optional_bounded_and_keeps_old_step_dto():
-    module = catalog()
-    schema = module.standalone_schema(module.business_defs()['WorkflowStepView'])
-    old = schema_example(schema, schema)
-    assert 'retry_observation' not in old
-    assert validate_object(old, schema) == old
-    row = {'attempt': 1, 'attempt_id': 'attempt-one', 'error_code': 'PATH_NOT_FOUND',
-           'next_delay_seconds': 3, 'occurred_at': '2026-11-13T00:00:00Z'}
-    observation = {'attempt_count': 2, 'max_attempts': 2, 'current_attempt_id': 'attempt-two',
-                   'history': [row], 'coverage': 'complete'}
-    assert validate_object({**old, 'retry_observation': observation}, schema)
-    for patch in ({'max_attempts': 0}, {'history': [row] * 21}, {'coverage': 'invented'},
-                  {'current_attempt_id': 42}, {'private_input': 'synthetic'}):
-        with pytest.raises(HostAPIError):
-            validate_object({**old, 'retry_observation': {**observation, **patch}}, schema)
-    with pytest.raises(HostAPIError):
-        validate_object({**old, 'retry_observation': {**observation,
-            'history': [{**row, 'error_message': 'synthetic private detail'}]}}, schema)
 
 
 def test_domain_message_result_names_utf8_limit_without_returning_content():

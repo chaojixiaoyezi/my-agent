@@ -23,14 +23,14 @@ def skill_script(raw):
     return asset_identifier(contract["script_id"])
 
 
-# LLM: 仅run动作的脚本/工作流是监控黑盒调用目标；不执行任意工具、计划或通知动作。
+# LLM: 仅run动作的脚本是监控黑盒调用目标；不执行任意工具、计划或通知动作。
 # 函数用途: 将冻结监控工具动作解析为同owner资产引用和输入。
 def monitor_action(rule):
     action = rule.get("tool") or rule.get("precheck") or {}
     name, arguments = action.get("name"), action.get("arguments", {})
-    if rule.get("use_llm", False) or name not in {"scripts", "workflows"} or arguments.get("action") != "run":
+    if rule.get("use_llm", False) or name != "scripts" or arguments.get("action") != "run":
         raise AuditGroupError("AUDIT_GROUP_MONITOR_BLACKBOX_UNSUPPORTED", status_code=409)
-    kind = "script" if name == "scripts" else "workflow"
+    kind = "script"
     return kind, asset_identifier(arguments.get(kind + "_id")), arguments.get("inputs", {})
 
 
@@ -49,14 +49,6 @@ def monitor_rules(raw, rule_id=None):
     if selected[0].get("enabled", True) is not True:
         raise AuditGroupError("ASSET_DISABLED", status_code=409)
     return selected
-
-
-# LLM: 只允许准确owner:技能引用；其它来源无法在source闭包内证明，不能删前缀猜同名。
-# 函数用途: 解析工作流里的同来源技能引用。
-def local_skill_id(value):
-    if type(value) is not str or ":" in value and not value.startswith("owner:"):
-        raise AuditGroupError("ASSET_DEPENDENCY_MISSING", status_code=409)
-    return asset_identifier(value.removeprefix("owner:"))
 
 
 # LLM: 内部正文和定义只保存在repr=False的私有映射里；本类型没有to_dict等公开出口。
@@ -124,17 +116,12 @@ def _dependencies(kind, raw, *, rule_id=None):
     result = []
     if kind == "skill":
         result.append(("script", skill_script(raw)))
-    if kind == "workflow":
-        for step in raw.get("steps", []):
-            if step.get("script_id"):
-                result.append(("script", asset_identifier(step["script_id"])))
-            result.extend(("skill", local_skill_id(value)) for value in step.get("skill_ids", []))
     if kind == "monitor":
         for rule in monitor_rules(raw, rule_id):
             child_kind, child_id, _inputs = monitor_action(rule)
             result.append((child_kind, child_id))
     for collection, ids in raw.get("refs", {}).items():
-        child_kind = {"scripts": "script", "workflows": "workflow", "skills": "skill", "datasources": "datasource"}.get(collection)
+        child_kind = {"scripts": "script", "skills": "skill"}.get(collection)
         if child_kind is not None:
             result.extend((child_kind, asset_identifier(value)) for value in ids)
     return list(dict.fromkeys(result))

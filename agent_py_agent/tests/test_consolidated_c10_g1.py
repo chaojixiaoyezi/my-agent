@@ -2,7 +2,6 @@
 
 Merged sources:
 - test_v15_rework_asset_history_recovery.py: R5：真实工具回滚、提交后单次 I/O 错误与冷实例恢复。
-- test_v15_rework_r1_evolution_identity.py: R1：公开工具、真实子进程、原冻结请求与学习 FIFO 的身份回归。
 - test_v15_rework_r2_published_contracts.py: 发布身份的真实存储/工具/执行往返；外部模型与IM不属于本切片。
 - test_v15_rework_wake_recovery.py: R6：单次迁移读盘失败后的同进程恢复，真实 Client/Gateway/Store/消费者。
 - test_v15_w11_background_agent_quota.py: W11：额度沿canonical身份及跨进程门，重放不重新占槽。
@@ -11,59 +10,26 @@ Merged sources:
 """
 
 import errno
-import hashlib
 import json
 import multiprocessing
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.agent_core import (
-    _finalization_service as finalization,
-)
-from agent_py_agent.agent.agent_core import (
-    _tool_loop_service as tool_loop,
-)
-from agent_py_agent.agent.assets import revision_history as history
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.descriptor import (
-    AccessTarget,
     AssetDescriptor,
-    DataSourceSpec,
-    IOContract,
 )
-from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
-from agent_py_agent.agent.assets.revision_history import get_version, latest_version, record_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
-from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch, promote_to_owner
+from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.backends.tool_protocol_adapter import anthropic_tool_choice
-from agent_py_agent.agent.capability.asset_evolution import (
-    AssetEvolutionService,
-    evolution_family_fingerprint,
-    find_evolution_family,
-)
-from agent_py_agent.agent.capability.asset_evolution_replay import evolution_descriptor
-from agent_py_agent.agent.capability.asset_evolution_routes import (
-    read_evolution_json,
-    route_existing_script,
-)
-from agent_py_agent.agent.capability.skill_learning import SkillLearningService
-from agent_py_agent.agent.capability.skill_learning_store import MAX_REQUEST_ATTEMPT_COUNT
 from agent_py_agent.agent.conversation import (
     compact,
 )
@@ -88,21 +54,12 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.prompting_parts.cache_layout import CacheStructuredPrompt
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.runtime_contracts import ToolChoice
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.workflows import datasource_runtime as runtime
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.pinned_definitions import (
-    historical_pin_available,
-    resolve_definition,
-)
-from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
 from agent_py_agent.tests.test_compact_cache_surface_fit import _capturing_backend, _compact_request
 from agent_py_agent.tests.test_compact_calibrated_candidate_gate import _calibration
 from agent_py_agent.tests.test_compact_capacity_facts import _transcript_case
 from agent_py_agent.tests.test_compact_request_budget import _request, _request_between_budgets
 from agent_py_agent.tests.test_mega_business_api_actions import native_http as native_http
-from agent_py_agent.tests.test_skill_learning import _ctx, _output, _runtime
 from agent_py_agent.tests.test_v14_r1_task_wake_bootstrap import (
     _fd_count,
     _legacy_root,
@@ -122,93 +79,16 @@ from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
 from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
     completed,
 )
-from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, result
 
 # ==========================================================================
-# Source: agent_py_agent/tests/test_v15_rework_asset_history_recovery.py
-# R5：真实工具回滚、提交后单次 I/O 错误与冷实例恢复。
-#
-# 审计归档未附 probes/test_asset_history_regressions.py；按任务规格重建三个断言。
-# 基线必须在绑定相等和 B 历史存在断言处失败，而非配置或 CAS 检查失败。
-# ==========================================================================
+# 资产提交和中断恢复。
 
 def script_descriptor(**kwargs):
     return AssetDescriptor('demo', 'script', 'demo', **kwargs)
 
 
-def definition(body='A'):
-    return WorkflowDefinition(AssetDescriptor('flow', 'workflow', 'flow'), (
-        WorkflowStepSpec('fetch', 'fetch', 'deterministic_script', script_id='demo'),), body)
-
-
-def fail_blob_once(monkeypatch, code):
-    original = history._write_bytes
-    calls = []
-
-    def write(home, parts, data):
-        if data == code and not calls:
-            calls.append(data)
-            raise OSError('simulated I/O error')
-        return original(home, parts, data)
-
-    monkeypatch.setattr(history, '_write_bytes', write)
-    return calls
-
-
-
-
 def batch_script(code, **options):
     return {'descriptor': script_descriptor().to_dict(), 'code': code, **options}
-
-
-def batch_workflow(body):
-    value = definition(body)
-    return {'descriptor': value.descriptor.to_dict(), 'steps': [step.to_dict() for step in value.steps],
-            'body_markdown': body}
-
-
-
-
-def test_owner_batch_retains_commit_decision_and_recovers_scripts_before_workflows(tmp_path, monkeypatch):
-    commit_asset_batch([batch_script('print(1)\n'), batch_workflow('A')], owner_home=tmp_path)
-    code = b'print(2)\n'
-    faults = fail_blob_once(monkeypatch, code)
-    data = commit_asset_batch([batch_workflow('B'), batch_script(code.decode())], owner_home=tmp_path)
-    assert data['committed'] is True and len(faults) == 1
-    journal = json.loads((tmp_path / '.asset-batch.json').read_text())
-    assert journal['committed'] is True
-    assert [item['kind'] for item in journal['asset_history']] == ['script', 'workflow']
-    assert (tmp_path / 'scripts/demo/main.py').read_bytes() == code
-    assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 1
-    # 新Store首次普通写会先收口旧batch；不得把B workflow改钉到下一次的script C。
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n', expected_revision=2)
-    recovered = history.get_version(tmp_path, 'workflow', 'flow', 2)
-    assert recovered['pins']['scripts']['demo']['version'] == 2
-    assert recovered['pins']['scripts']['demo']['code_sha256'] == sha256(code).hexdigest()
-    assert history.blob_get(tmp_path, recovered['side_blobs']['WORKFLOW.md']) == b'B'
-    WorkflowStore(tmp_path).save_workflow(definition('C'), expected_revision=2)
-    assert [row['version'] for row in history.list_versions(tmp_path, 'workflow', 'flow')] == [3, 2, 1]
-    assert not (tmp_path / '.asset-batch.json').exists() and len(faults) == 1
-
-
-def test_promotion_inherits_preimage_retention(tmp_path, monkeypatch):
-    home, workspace = tmp_path / 'home', tmp_path / 'project'
-    workspace.mkdir()
-    ScriptStore(home).save_script(script_descriptor(), 'print(1)\n')
-    ScriptStore(home, workspace_root=workspace).save_script(script_descriptor(), 'print(2)\n', target_scope='workspace')
-    faults = fail_blob_once(monkeypatch, b'print(2)\n')
-    assert promote_to_owner('script', 'demo', workspace_root=workspace, owner_home=home,
-                            expected_revision=1)['committed'] is True
-    assert not (workspace / '.agent/data/asset_evolution').exists()
-    assert ScriptStore(home).delete_script('demo') is True
-    recovered = history.find_version(home, 'script', 'demo', code_sha256=sha256(b'print(2)\n').hexdigest())
-    assert recovered is not None and len(faults) == 1
-
-
-
-
-
-
 
 
 @contextmanager
@@ -244,37 +124,9 @@ def test_precommit_outcomes_never_publish_candidate_or_leak_fds(tmp_path, monkey
                 store.save_script(script_descriptor(), 'print(2)\n')
             assert rejected == ['print(2)\n']
             assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(1)\n'
-            assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 1
         ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n')
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(3)\n'
-        if outcome != 'success':
-            assert history.find_version(tmp_path, 'script', 'demo', code_sha256=sha256(b'print(2)\n').hexdigest()) is None
-            assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == [2, 1]
-
-
-def test_interrupted_postcommit_callback_recovers_prepared_proof(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import version_hook
-
-    store = ScriptStore(tmp_path)
-    store.save_script(script_descriptor(), 'print(1)\n')
-    original = version_hook.record_committed
-
-    def interrupt(*args):
-        raise KeyboardInterrupt()
-
-    with no_fd_growth():
-        monkeypatch.setattr(version_hook, 'record_committed', interrupt)
-        with pytest.raises(KeyboardInterrupt):
-            store.save_script(script_descriptor(), 'print(2)\n')
-        assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(2)\n'
-        assert history.pending_publication(tmp_path, 'script', 'demo')['phase'] == 'prepared'
-        monkeypatch.setattr(version_hook, 'record_committed', original)
-        ScriptStore(tmp_path).delete_script('demo')
-        assert history.blob_get(tmp_path, history.get_version(tmp_path, 'script', 'demo', 2)['code_sha256']) == b'print(2)\n'
-
-
-
-
+        assert not (tmp_path / 'data/asset_evolution/versions').exists()
 
 
 @pytest.mark.parametrize('committed', [False, True])
@@ -300,36 +152,24 @@ def test_batch_interruption_recovers_only_the_committed_snapshot(tmp_path, monke
             journal = json.loads((tmp_path / '.asset-batch.json').read_text())
             assert journal['committed'] is True
         monkeypatch.setattr(batch, '_finish_batch' if committed else '_put_text', original)
+        recovered = ScriptStore(tmp_path).get_script('demo')
+        assert recovered['code'] == ('print(2)\n' if committed else 'print(1)\n')
         ScriptStore(tmp_path).save_script(script_descriptor(), 'print(3)\n')
-        found = history.find_version(tmp_path, 'script', 'demo', code_sha256=sha256(b'print(2)\n').hexdigest())
-        assert (found is not None) is committed
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(3)\n'
         assert not (tmp_path / '.asset-batch.json').exists()
 
 
 
 
-def test_monitor_composition_override_acknowledges_the_shared_snapshot(tmp_path):
-    from agent_py_agent.agent.assets.monitor_composition import save_monitor_composition
-
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(1)\n')
-    WorkflowStore(tmp_path).save_workflow(definition('base'))
-    result = save_monitor_composition(tmp_path, 'watch', 'flow', 1, [])
-    record = history.get_version(tmp_path, 'workflow', result['workflow_id'], result['version'])
-    assert record['pins']['scripts']['demo']['version'] == 1
-    assert history.pending_publication(tmp_path, 'workflow', result['workflow_id']) is None
-
-
 def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import version_hook
 
     ScriptStore(tmp_path).save_script(script_descriptor(), 'print(1)\n')
     entered, release, attempted = Event(), Event(), Event()
     guard, observed = Lock(), {'active': 0, 'peak': 0, 'calls': 0}
-    original = version_hook._publish
+    original = ScriptStore._write
     results, errors = [], []
 
-    def publish(store, pending):
+    def publish(store, *args, **kwargs):
         with guard:
             observed['active'] += 1
             observed['calls'] += 1
@@ -337,7 +177,7 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         try:
             entered.set()
             assert release.wait(10), 'bounded release timed out'
-            return original(store, pending)
+            return original(store, *args, **kwargs)
         finally:
             with guard:
                 observed['active'] -= 1
@@ -350,7 +190,7 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         except Exception as exc:
             errors.append(exc)
 
-    monkeypatch.setattr(version_hook, '_publish', publish)
+    monkeypatch.setattr(ScriptStore, '_write', publish)
     first = Thread(target=save, args=('print(2)\n',))
     second = Thread(target=save, args=('print(3)\n',), kwargs={'second': True})
     with no_fd_growth():
@@ -370,646 +210,8 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
         assert len(results) == len(errors) == 1
         assert isinstance(errors[0], ValueError) and str(errors[0]).startswith('ASSET_REVISION_CONFLICT:')
         assert ScriptStore(tmp_path).get_script('demo')['code'] == 'print(2)\n'
-        assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == [2, 1]
+        assert ScriptStore(tmp_path).get_script('demo')['revision'] == 2
 
-
-
-# ==========================================================================
-# Source: agent_py_agent/tests/test_v15_rework_r1_evolution_identity.py
-# R1：公开工具、真实子进程、原冻结请求与学习 FIFO 的身份回归。
-# ==========================================================================
-
-_SOURCE = '''import json, os, sys
-inputs = json.load(sys.stdin)
-rows = inputs.get("rows", [1])
-output = {"execution_pid": os.getpid(), "source_report": {
-    "stage": "probe+fetch", "discovered_sources": ["local-source"],
-    "sources": [{"source_id": "local-source", "status": "ok",
-                 "hit_count": len(rows), "http_status": None, "error_code": ""}]}}
-if not inputs.get("historical_fail", True):
-    output["result"] = len(rows)
-print(json.dumps({"protocol_version": "script-output.v1", "result": output}))
-'''
-_CURRENT = _SOURCE.replace('"historical_fail", True', '"fail", False')
-
-
-def _case(tmp_path):
-    """只使用本地进程和 Python 根守卫，不宣称验证了原生 OS 沙箱。"""
-    runtime = _runtime(tmp_path, _output('skip'))
-    home, work = runtime.home.owner_home_dir, tmp_path / 'work'
-    work.mkdir()
-    DatasourceStore(home).save_datasource({
-        'datasource_id': 'local-source', 'kind': 'custom', 'title': '本地输入样本'})
-    runner = ScriptRunner(home, workspace_root=work, use_sandbox=False, restrict_to_roots=True)
-    tool = ScriptsTool(home, workspace_root=work, runner=runner)
-    service = SkillLearningService(runtime.store, runtime.service.settings, runtime.service.runtime)
-    agent = SimpleNamespace(root=work, home_paths=runtime.home,
-                            config=SimpleNamespace(enable_self_learning=True))
-    return SimpleNamespace(home=home, work=work, tool=tool, agent=agent,
-                           service=service, runtime=runtime, store=ScriptStore(home))
-
-
-def _wire(case, arguments):
-    """客户端解析公开工具实际序列化结果，不手造脚本回执。"""
-    result = case.tool.execute(arguments)
-    value = json.loads(result.output)
-    assert value == result.result_envelope
-    return result, value
-
-
-def _mutation_book(run_id='capture'):
-    return tool_loop.MutationBook(run_id, 'attempt-' + run_id, [])
-
-
-def _observe(case, book, arguments, result, call_id):
-    call = SimpleNamespace(tool_name='scripts', arguments=arguments, call_id=call_id)
-    record = SimpleNamespace(params=book, call=call, result=result)
-    with tool_loop.mutation_book_scope(book):
-        tool_loop._observe_turn_asset_mutations(case.agent, record, {})
-
-
-def _seed_script(case, code=_SOURCE, *, inputs=(), book=None):
-    descriptor = AssetDescriptor(
-        'sample',
-        'script',
-        '身份检查',
-        access_targets=(),
-        credential_refs=(),
-        data_sources=(DataSourceSpec(source_id='local-source', system='custom', query_scope={'access': 'read'}),),
-        io_contract=IOContract(inputs=tuple(inputs), outputs=('result', 'execution_pid')),
-    )
-    saved = case.store.save_script(descriptor, code)
-    if book is not None:
-        args = {'action': 'save', 'effects': 'read_only', 'script_id': 'sample', 'description': '测试描述', 'code': code}
-        result, value = _wire(case, args)
-        assert result.ok, value
-        _observe(case, book, args, result, 'save')
-        return value
-    return saved
-
-
-def _promote(case):
-    result = route_existing_script(case.home, 'sample', _CURRENT, maintenance_mode='autonomous')
-    assert result['status'] == 'promoted', result
-    return case.store.get_script('sample')
-
-
-def _run(case, *, inputs=None, book=None, call_id='execute'):
-    args = {'action': 'run', 'script_id': 'sample', 'inputs': inputs or {}}
-    result, value = _wire(case, args)
-    assert value.get('output_data', {}).get('execution_pid') != os.getpid()
-    assert value.get('output_data', {}).get('execution_pid'), value
-    assert value['execution_definition_ref']
-    if book is not None:
-        before = deepcopy(value)
-        _observe(case, book, args, result, call_id)
-        assert json.loads(result.output) == before
-    return args, result, value
-
-
-def _enqueue(case, book):
-    run_id = book.run_id
-    ctx = _ctx(run_id, attempt_id=book.attempt_id, tool_rounds=2,
-               tool_runtime_evidence={}, archive_tool_calls=[], mutation_book=book)
-    finalization._freeze_turn_asset_mutations(case.agent, ctx)
-    assert ctx.tool_runtime_evidence['asset_evolution_run_id'] == run_id
-    assert case.service.enqueue_from_finalize(ctx) == 'queued'
-    return read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', run_id + '.json'))
-
-
-def _trial(case):
-    return read_evolution_json(case.home, ('data', 'asset_evolution', 'trials', 'sample.json'))
-
-
-@pytest.mark.parametrize('change', ['code', 'contract', 'summary'])
-def test_edit_between_execution_and_observation_never_reattributes_bytes(tmp_path, change):
-    case, book = _case(tmp_path), _mutation_book('capture')
-    _seed_script(case, _CURRENT, book=book)
-    args, receipt, value = _run(case)
-    before = case.store.get_script('sample')
-    descriptor = evolution_descriptor(before)
-    if change == 'contract':
-        descriptor = replace(descriptor, io_contract=IOContract(outputs=('result',)))
-    elif change == 'summary':
-        descriptor = replace(descriptor, summary='新的说明')
-    code = _CURRENT + '# later\n' if change == 'code' else _CURRENT
-    case.store.save_script(descriptor, code, expected_revision=before['revision'])
-    _observe(case, book, args, receipt, 'before-edit')
-    [state] = book.mutations
-    execution = state['asset_mutations']['targets']['script:sample']['last_execution']
-    assert execution['execution_definition_ref'] == value['execution_definition_ref']
-    if change != 'summary':
-        assert execution.get('verified') is False
-        assert execution['sha256'] is None
-    request = freeze_asset_mutations(case.home, state, run_id='intervening-edit')
-    if change != 'summary':
-        assert request['targets'] == []
-    else:
-        assert request['targets'][0]['verified'] is True
-
-
-@pytest.mark.parametrize('change', ['contract', 'summary'])
-def test_same_code_new_descriptor_supersedes_trial_before_failure_count(tmp_path, change):
-    case = _case(tmp_path)
-    _seed_script(case)
-    current = _promote(case)
-    books = [_mutation_book(f'newer-{index}') for index in range(2)]
-    for index, book in enumerate(books):
-        _run(case, inputs={'fail': True}, book=book, call_id=f'failure-{index}')
-    descriptor = evolution_descriptor(current)
-    if change == 'contract':
-        descriptor = replace(descriptor, io_contract=IOContract(outputs=('result',)))
-    else:
-        descriptor = replace(descriptor, summary='较新的描述符')
-    newer = case.store.save_script(descriptor, _CURRENT, expected_revision=current['revision'])
-    for book in books:
-        _enqueue(case, book)
-        assert case.service.run_pending().status == 'skipped'
-    assert case.store.get_script('sample')['revision'] == newer['revision']
-    assert latest_version(case.home, 'script', 'sample')['version'] == 3
-    assert _trial(case)['active'] is False and _trial(case)['failures'] == 0
-
-
-def test_workspace_source_keeps_precedence_and_cannot_fail_owner_trial(tmp_path):
-    case, book = _case(tmp_path), _mutation_book('workspace')
-    _seed_script(case)
-    current = _promote(case)
-    overlay = ScriptStore(case.home, workspace_root=case.work)
-    workspace_code = _SOURCE + '# workspace\n'
-    workspace = overlay.save_script(evolution_descriptor(current), workspace_code, target_scope='workspace')
-    for index in range(2):
-        _, _, value = _run(case, book=book, call_id=f'workspace-{index}')
-        assert value['execution_definition_ref'] == workspace['execution_definition_ref']
-        assert value['ok'] is False
-    request = _enqueue(case, book)
-    for row in request['executions']:
-        assert row['execution']['sha256'] == hashlib.sha256(workspace_code.encode()).hexdigest()
-        assert row['execution']['source_scope'] == 'workspace'
-    assert case.service.run_pending().status == 'skipped'
-    assert case.store.get_script('sample')['revision'] == current['revision']
-    assert _trial(case)['failures'] == 0
-
-
-def test_query_blocked_current_failure_is_not_a_trial_failure(tmp_path):
-    case = _case(tmp_path)
-    _seed_script(case)
-    _promote(case)
-    for index in range(2):
-        run_id = f'blocked-{index}'
-        book = _mutation_book(run_id)
-        _, _, value = _run(case, inputs={'rows': [], 'fail': True}, book=book, call_id=run_id)
-        assert value['source_check']['query_health']['analysis_blocked'] is True
-        request = freeze_asset_mutations(case.home, book.mutations[0], run_id=run_id)
-        assert request['evidence_tags'] == ['query_failed'] and request['executions'] == []
-        assert AssetEvolutionService(case.home).process(run_id)['status'] == 'query_failed'
-    assert _trial(case)['failures'] == 0
-
-
-@pytest.mark.parametrize('inputs', [
-    ['a', 'b'], [{'name': 'a', 'type': 'integer'}, {'type': 'string', 'name': 'b'}],
-    ['a', {'name': 'b', 'default': {'nested': [1, True, None]}}],
-    [None, True, 1, 1.5, ['a'], {'other': 'value'}],
-])
-def test_family_fingerprint_is_total_and_order_insensitive_for_accepted_inputs(inputs):
-    contract = IOContract(inputs=tuple(inputs)).to_dict()
-    try:
-        first = evolution_family_fingerprint(_CURRENT, contract)
-        reordered = evolution_family_fingerprint(_CURRENT, {**contract, 'inputs': inputs[::-1]})
-    except (TypeError, ValueError) as exc:
-        pytest.fail(f'accepted input contract must have a fingerprint: {type(exc).__name__}')
-    assert first == reordered and len(first) == 64
-
-
-@pytest.mark.parametrize('left,right', [
-    ({'inputs': [{'name': 'a', 'type': 'string'}]}, {'inputs': [{'name': 'a', 'type': 'integer'}]}),
-    ({'inputs': [{'name': 'a', 'required': False}]}, {'inputs': [{'name': 'a', 'required': True}]}),
-    ({'outputs': ['result'], 'output_types': {'result': 'string'}},
-     {'outputs': ['result'], 'output_types': {'result': 'integer'}}),
-    ({'outputs': ['result'], 'nullable_outputs': []}, {'outputs': ['result'], 'nullable_outputs': ['result']}),
-])
-def test_family_fingerprint_preserves_material_contract_differences(left, right):
-    assert evolution_family_fingerprint(_CURRENT, left) != evolution_family_fingerprint(_CURRENT, right)
-
-
-def _queued_structured_target(tmp_path):
-    case, book = _case(tmp_path), _mutation_book('structured')
-    fields = [{'name': 'rows', 'type': 'array'}, {'name': 'fail', 'type': 'boolean'}]
-    _seed_script(case, _CURRENT, inputs=fields, book=book)
-    _, _, value = _run(case, book=book)
-    assert value['ok'] is True
-    request = _enqueue(case, book)
-    assert len(request['targets']) == 1 and request['targets'][0]['verified'] is True
-    assert case.service.enqueue_from_finalize(_ctx('next-valid')) == 'queued'
-    paths = case.runtime.store.pending_requests()
-    assert len(paths) == 2
-    return case, request, paths[0], paths[1]
-
-
-def test_structured_input_real_freeze_and_fifo_head_complete_before_next_request(tmp_path):
-    case, request, head, next_path = _queued_structured_target(tmp_path)
-    assert find_evolution_family(case.home, evolution_family_fingerprint(
-        _CURRENT, request['targets'][0]['io_contract'])) == 'sample'
-    result = case.service.run_pending(expected_request_path=head)
-    assert result.status == 'skipped' and not head.exists()
-    assert case.runtime.store.pending_requests() == [next_path]
-    assert case.runtime.backend.prompts == []
-    assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
-    assert not case.runtime.store.pending_requests() and len(case.runtime.backend.prompts) == 1
-
-
-def test_deterministic_evolution_failure_has_bounded_retry_and_correlated_terminal_event(tmp_path, monkeypatch):
-    case, _, head, next_path = _queued_structured_target(tmp_path)
-    original = case.runtime.store.read_request(head)
-
-    def fail_route(self, request):
-        raise TypeError('deterministic contract processing failure')
-
-    monkeypatch.setattr(AssetEvolutionService, '_route_request', fail_route)
-    for attempt in range(1, MAX_REQUEST_ATTEMPT_COUNT + 1):
-        # 重新装配消费者，验证 attempts 来自原请求而不是进程内计数。
-        service = SkillLearningService(case.runtime.store, case.service.settings, case.service.runtime)
-        try:
-            result = service.run_pending(expected_request_path=head)
-        except TypeError:
-            pytest.fail('deterministic evolution failure escaped without FIFO progress')
-        assert result.request_key == original['request_key']
-        assert result.code == 'SKILL_LEARNING_EVOLUTION_FAILED'
-        if attempt < MAX_REQUEST_ATTEMPT_COUNT:
-            assert result.status == 'retry'
-            saved = case.runtime.store.read_request(head)
-            assert saved['attempts'] == attempt
-            assert {key: value for key, value in saved.items() if key != 'attempts'} == {
-                key: value for key, value in original.items() if key != 'attempts'}
-        else:
-            assert result.status == 'failed' and not head.exists()
-    event = case.runtime.store.events(limit=1)[0]
-    assert (event['event'], event['code'], event['reason']) == (
-        'failed', 'SKILL_LEARNING_EVOLUTION_FAILED', 'TypeError')
-    assert event['request_key'] == original['request_key'] and event['run_id'] == original['run_id']
-    assert case.runtime.store.pending_requests() == [next_path]
-    assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
-    assert not case.runtime.store.pending_requests()
-
-
-def test_duplicate_original_call_in_two_requests_is_idempotent(tmp_path):
-    case = _case(tmp_path)
-    _seed_script(case)
-    _promote(case)
-    args, receipt, _ = _run(case, inputs={'fail': True})
-    for run_id in ('delivery-a', 'delivery-b'):
-        book = _mutation_book(run_id)
-        _observe(case, book, args, receipt, 'original-call')
-        request = _enqueue(case, book)
-        assert request['executions'][0]['execution']['call_id'] == 'original-call'
-        assert case.service.run_pending().status == 'skipped'
-        assert _trial(case)['failures'] == 1 and _trial(case)['seen_calls'] == ['original-call']
-        assert case.store.get_script('sample')['code'] == _CURRENT
-
-
-def test_restore_cas_does_not_overwrite_edit_after_trial_identity_check(tmp_path, monkeypatch):
-    case, book = _case(tmp_path), _mutation_book('cas')
-    _seed_script(case)
-    _promote(case)
-    for index in range(2):
-        _run(case, inputs={'fail': True}, book=book, call_id=f'cas-{index}')
-    request = _enqueue(case, book)
-    saved, original = [], ScriptStore.save_script
-
-    def edit_before_restore(self, descriptor, code, **options):
-        if self.owner_home == case.home and code == _SOURCE and not saved:
-            current = self.get_script('sample')
-            newer = replace(evolution_descriptor(current), summary='恢复提交前的新说明')
-            saved.append(original(self, newer, _CURRENT, expected_revision=current['revision']))
-        return original(self, descriptor, code, **options)
-
-    monkeypatch.setattr(ScriptStore, 'save_script', edit_before_restore)
-    assert case.service.run_pending().status == 'retry'
-    assert len(saved) == 1 and case.store.get_script('sample')['revision'] == saved[0]['revision']
-    assert case.store.get_script('sample')['code'] == _CURRENT
-    assert _trial(case)['failures'] == 1
-    assert case.service.run_pending().status == 'skipped'
-    assert _trial(case)['active'] is False and _trial(case)['failures'] == 1
-    after = read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', 'cas.json'))
-    assert after['executions'] == request['executions']
-    assert latest_version(case.home, 'script', 'sample')['version'] == 3
-
-
-def test_owner_fifo_has_one_active_processor_with_deterministic_interleaving(tmp_path, monkeypatch):
-    case, _, head, next_path = _queued_structured_target(tmp_path)
-    entered, release = threading.Event(), threading.Event()
-    lock, counts = threading.Lock(), {'active': 0, 'peak': 0}
-    original = AssetEvolutionService._route_request
-
-    def held_route(self, request):
-        with lock:
-            counts['active'] += 1
-            counts['peak'] = max(counts['peak'], counts['active'])
-        try:
-            entered.set()
-            assert release.wait(10), 'test must release original processing'
-            return original(self, request)
-        finally:
-            with lock:
-                counts['active'] -= 1
-
-    monkeypatch.setattr(AssetEvolutionService, '_route_request', held_route)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(case.service.run_pending, expected_request_path=head)
-        try:
-            assert entered.wait(10)
-            other = SkillLearningService(case.runtime.store, case.service.settings, case.service.runtime)
-            assert other.run_pending(expected_request_path=head).status == 'busy'
-            assert case.runtime.store.pending_requests() == [head, next_path]
-        finally:
-            release.set()
-        assert first.result(10).status == 'skipped'
-    assert counts == {'active': 0, 'peak': 1}
-    assert case.runtime.store.pending_requests() == [next_path]
-    assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
-
-
-@pytest.mark.parametrize('kind', ['tool', 'bounded', 'interrupt', 'cancel', 'io', 'quota', 'still-running', 'runtime'])
-def test_evolution_control_or_uncertain_outcome_keeps_original_request(tmp_path, monkeypatch, kind):
-    from asyncio import CancelledError
-
-    from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
-    from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
-    from agent_py_agent.agent.memory_store.curator_backend import CuratorModelStillRunningError
-    from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
-
-    case, _, head, next_path = _queued_structured_target(tmp_path)
-    error = {
-        'tool': ToolWriteContextUnavailable('original write source missing'),
-        'bounded': BoundedCallExitUnconfirmedError('original-call', 'worker_exit_unconfirmed'),
-        'interrupt': InterruptedError('original processing interrupted'),
-        'cancel': CancelledError(),
-        'io': OSError('original storage unavailable'),
-        'quota': OwnerQuotaUnavailable('authoritative usage unavailable'),
-        'still-running': CuratorModelStillRunningError('original worker still running'),
-        'runtime': RuntimeError('unclassified processing outcome'),
-    }[kind]
-
-    def refuse(self, request):
-        raise error
-
-    monkeypatch.setattr(AssetEvolutionService, '_route_request', refuse)
-    before = head.read_bytes()
-    ledger = case.runtime.store.ledger_path
-    events = ledger.read_bytes() if ledger.exists() else None
-    if kind == 'quota':
-        result = case.service.run_pending(expected_request_path=head)
-        assert (result.status, result.code) == ('failed', 'SKILL_LEARNING_STORAGE_LIMIT')
-    elif kind == 'still-running':
-        assert case.service.run_pending(expected_request_path=head).status == 'busy'
-    else:
-        with pytest.raises(type(error)) as raised:
-            case.service.run_pending(expected_request_path=head)
-        assert raised.value is error
-    assert head.read_bytes() == before
-    assert case.runtime.store.pending_requests() == [head, next_path]
-    assert (ledger.read_bytes() if ledger.exists() else None) == events
-    assert case.runtime.backend.prompts == []
-    with case.runtime.store.run_lock():
-        assert case.runtime.store.read_request(head)['attempts'] == 0
-
-
-def test_real_restore_committed_readback_failure_keeps_request_and_attempts(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import AssetPostCommitReadbackError
-
-    case, book = _case(tmp_path), _mutation_book('readback')
-    _seed_script(case)
-    current = _promote(case)
-    for index in range(2):
-        _run(case, inputs={'fail': True}, book=book, call_id=f'readback-{index}')
-    frozen = _enqueue(case, book)
-    head = case.runtime.store.pending_requests()[0]
-    before = head.read_bytes()
-    ledger = case.runtime.store.ledger_path
-    events = ledger.read_bytes() if ledger.exists() else None
-    original, committed = ScriptStore._readback_after_commit, []
-
-    def fail_projection(record):
-        raise OSError('single post-commit projection read unavailable')
-
-    def post_commit_readback(self, asset_id):
-        if self.owner_home != case.home:
-            return original(self, asset_id)
-        committed.append(asset_id)
-        # 保留原Store提交、读回与异常包装，只在已提交后的展示读取注入一次真实I/O故障。
-        with monkeypatch.context() as patch:
-            patch.setattr(self, '_project_record', fail_projection)
-            return original(self, asset_id)
-
-    monkeypatch.setattr(ScriptStore, '_readback_after_commit', post_commit_readback)
-    fd_before = _descriptor_count()
-    with pytest.raises(AssetPostCommitReadbackError) as raised:
-        case.service.run_pending(expected_request_path=head)
-    assert isinstance(raised.value.__cause__, OSError)
-    assert committed == ['sample']
-    restored = case.store.get_script('sample')
-    assert restored['code'] == _SOURCE and restored['revision'] > current['revision']
-    assert head.read_bytes() == before and case.runtime.store.read_request(head)['attempts'] == 0
-    assert (ledger.read_bytes() if ledger.exists() else None) == events
-    assert read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', 'readback.json')) == frozen
-    assert _trial(case)['active'] is True
-    with case.runtime.store.run_lock():
-        assert case.runtime.store.pending_requests() == [head]
-    fd_after = _descriptor_count()
-    print(json.dumps({'scenario': 'committed-readback-unknown', 'fd_before': fd_before,
-                      'fd_after': fd_after, 'fd_delta': fd_after - fd_before}))
-    assert fd_after == fd_before
-
-
-def _descriptor_count():
-    """POSIX 直接观察 FD；Windows 使用同进程句柄计数，不修改运行时注册表。"""
-    if os.name == 'nt':
-        import ctypes
-        count = ctypes.c_ulong()
-        kernel = ctypes.windll.kernel32
-        assert kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count))
-        return count.value
-    with os.scandir('/dev/fd') as entries:
-        return sum(1 for _ in entries)
-
-
-@pytest.mark.parametrize('fail', [False, True])
-def test_real_execution_observe_and_process_release_descriptors(tmp_path, fail):
-    case = _case(tmp_path)
-    _seed_script(case, _CURRENT)
-    _run(case)  # 先完成解释器/摘要仓库的常规初始化，再测相同入口。
-    before = _descriptor_count()
-    book = _mutation_book('fd-measured')
-    _, _, value = _run(case, inputs={'fail': fail}, book=book, call_id='measured-call')
-    assert value['ok'] is not fail
-    assert value['source_check']['query_health']['analysis_blocked'] is False
-    request = freeze_asset_mutations(case.home, book.mutations[0], run_id=book.run_id)
-    assert request['executions'][0]['execution']['verified'] is True
-    assert AssetEvolutionService(case.home).process('fd-measured')['status'] == 'processed'
-    after = _descriptor_count()
-    print(json.dumps({'scenario': 'contract-failure' if fail else 'success',
-                      'fd_before': before, 'fd_after': after, 'fd_delta': after - before}))
-    assert after - before == 0
-
-
-
-# ==========================================================================
-# Source: agent_py_agent/tests/test_v15_rework_r2_published_contracts.py
-# 发布身份的真实存储/工具/执行往返；外部模型与IM不属于本切片。
-# ==========================================================================
-
-CODE = 'import json\nprint(json.dumps({"value":7}))\n'
-
-
-def published_script(home):
-    descriptor = AssetDescriptor('probe', 'script', '固定查询', io_contract={'outputs': ['value']},
-        access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),))
-    store = ScriptStore(home)
-    row = store.save_script(descriptor, CODE)
-    return store, descriptor, row, latest_version(home, 'script', 'probe')
-
-
-def frozen_pin(row, published, *, version=True, reference=True):
-    pin = {'script_id': 'probe', 'revision': row['revision'], 'code_sha256': published['code_sha256'],
-           'source_scope': row['source_scope']}
-    if version:
-        pin['version'] = published['version']
-    if reference:
-        pin['execution_definition_ref'] = published['execution_definition_ref']
-    return pin
-
-
-@pytest.mark.parametrize('blocking', [False, True])
-@pytest.mark.parametrize('reference', [False, True])
-def test_normal_summary_fold_does_not_invalidate_execution(tmp_path, blocking, reference):
-    store, _, row, published = published_script(tmp_path)
-    pin = frozen_pin(row, published, version=False, reference=reference)
-    runner = ScriptRunner(tmp_path)
-    first = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
-    assert first.ok and first.output_data == {'value': 7}, first
-    if blocking:
-        store.record_run_summary('probe', 'succeeded', 1, blocking=True, run_id='explicit-fold')
-    else:
-        store.fold_run_summaries('probe')
-    folded = store.get_script('probe')
-    assert folded['revision'] > row['revision']
-    assert folded['execution_definition_ref'] == row['execution_definition_ref']
-    assert latest_version(tmp_path, 'script', 'probe')['version'] == published['version']
-    second = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
-    assert second.ok and second.output_data == {'value': 7}, second
-    assert second.source_check['pin_resolution'] == {'mode': 'current'}
-
-
-@pytest.mark.parametrize('selection,attempts', [('current', 3), ('version', 3), ('old_ref', 1), ('fresh_ref', 3)])
-def test_summary_fold_only_withholds_unproven_legacy_retry_permission(tmp_path, monkeypatch, selection, attempts):
-    descriptor = AssetDescriptor('probe', 'script', '固定副作用',
-        access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='POST'),),
-        metadata={'retry_policy': {'idempotent': True}})
-    store = ScriptStore(tmp_path)
-    row = store.save_script(descriptor, CODE)
-    published = latest_version(tmp_path, 'script', 'probe')
-    store.record_run_summary('probe', 'succeeded', 1, blocking=True, run_id='fold')
-    current = store.get_script('probe')
-    assert current['revision'] > row['revision']
-    pin = None if selection == 'current' else frozen_pin(
-        current if selection == 'fresh_ref' else row, published, version=selection == 'version')
-    runner = CountingRunner([result(error_code='ECONNRESET')])
-    monkeypatch.setattr(runtime.time, 'sleep', lambda delay: None)
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
-    assert not value.ok and value.error_code == 'ECONNRESET'
-    assert len(runner.calls) == attempts
-    assert store.get_script('probe')['metadata']['retry_policy']['idempotent'] is True
-
-
-@pytest.mark.parametrize('old_idempotent,current_idempotent', [(False, True), (True, False)])
-def test_explicit_same_code_version_intersects_both_retry_permissions(tmp_path, monkeypatch,
-        old_idempotent, current_idempotent):
-    old = AssetDescriptor('probe', 'script', '固定副作用',
-        access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='POST'),),
-        metadata={'retry_policy': {'idempotent': old_idempotent}})
-    store = ScriptStore(tmp_path)
-    row = store.save_script(old, CODE)
-    published = latest_version(tmp_path, 'script', 'probe')
-    store.save_script(replace(old, metadata={'retry_policy': {'idempotent': current_idempotent}}), CODE)
-    runner = CountingRunner([result(error_code='ECONNRESET')])
-    monkeypatch.setattr(runtime.time, 'sleep', lambda delay: None)
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner,
-        expected_script_pin=frozen_pin(row, published))
-    assert not value.ok and value.error_code == 'ECONNRESET' and len(runner.calls) == 1
-    assert value.source_check['pin_resolution']['version'] == published['version']
-
-
-def test_explicit_version_without_ref_never_uses_new_same_sha_contract(tmp_path):
-    store, descriptor, row, old = published_script(tmp_path)
-    store.save_script(replace(descriptor, io_contract={'outputs': ['later']}), CODE)
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=ScriptRunner(tmp_path),
-        expected_script_pin=frozen_pin(row, old, reference=False))
-    assert value.ok and value.output_data == {'value': 7}, value
-    assert value.source_check['pin_resolution']['version'] == old['version']
-
-
-def test_corrupt_script_blob_rejects_workflow_before_run_creation(tmp_path):
-    _, _, row, script = published_script(tmp_path)
-    WorkflowStore(tmp_path).save_workflow(WorkflowDefinition(AssetDescriptor('frozen', 'workflow', '冻结流程'), (
-        WorkflowStepSpec('one', '第一步', 'deterministic_script', script_id='probe'),)))
-    workflow = latest_version(tmp_path, 'workflow', 'frozen')
-    sha = script['code_sha256']
-    (tmp_path / 'data/asset_evolution/blobs' / sha[:2] / sha).write_bytes(b'corrupt')
-    assert historical_pin_available(tmp_path, frozen_pin(row, script)) is False
-    output = WorkflowEngine(tmp_path).run_workflow('frozen', definition_version=workflow['version'])
-    assert output['error_code'] == 'ASSET_HISTORY_BLOB_MISSING' and output['effect_outcome'] == 'not_started'
-    assert not list((tmp_path / 'data/workflow_runs').glob('*/run.json'))
-
-
-def test_published_workflow_selects_script_version_not_latest_matching_sha(tmp_path):
-    scripts, descriptor, _, old_script = published_script(tmp_path)
-    workflows = WorkflowStore(tmp_path)
-    workflows.save_workflow(WorkflowDefinition(AssetDescriptor('frozen', 'workflow', '冻结流程'), (
-        WorkflowStepSpec('one', '第一步', 'deterministic_script', script_id='probe', on_error='fail'),
-        WorkflowStepSpec('two', '第二步', 'deterministic_script', script_id='probe', on_error='fail'))))
-    workflow_record = latest_version(tmp_path, 'workflow', 'frozen')
-    assert workflow_record['pins']['scripts']['probe']['version'] == old_script['version']
-    scripts.save_script(replace(descriptor, io_contract={'outputs': ['later']}), CODE)
-    _, frozen = resolve_definition(tmp_path, 'frozen', workflow_record['version'])
-    assert {pin['execution_definition_ref'] for pin in frozen.values()} == {old_script['execution_definition_ref']}
-    assert {pin['version'] for pin in frozen.values()} == {old_script['version']}
-    engine = WorkflowEngine(tmp_path)
-    run = engine.run_workflow('frozen', definition_version=workflow_record['version'])
-    assert run.status == 'succeeded' and run.final_output == {'value': 7}, run
-    assert engine.store.load_workflow_snapshot(run.workflow_run_id)['_frozen_scripts'] == frozen
-
-
-@pytest.mark.parametrize('missing', ['version', 'reference', 'payload_blob', 'code_sha256', 'side_blob'])
-def test_explicit_pin_requires_exact_complete_history_even_if_current_code_matches(tmp_path, missing):
-    _, _, row, _ = published_script(tmp_path)
-    published = record_version(tmp_path, 'script', 'probe', payload=row, code=row['code'].encode(),
-        side_files={'rows.json': 'frozen-rows'}, storage_revision=row['revision'],
-        execution_definition_ref=row['execution_definition_ref'])['record']
-    pin = frozen_pin(row, published)
-    if missing == 'version':
-        pin['version'] += 100
-    elif missing == 'reference':
-        pin['execution_definition_ref'] = 'f' * 64
-    else:
-        digest = published['side_blobs']['rows.json'] if missing == 'side_blob' else published[missing]
-        (tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
-    assert historical_pin_available(tmp_path, pin) is False
-    runner = CountingRunner([result()])
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
-    assert not value.ok and value.error_code == 'SCRIPT_REVISION_DRIFT'
-    assert value.source_check['pin_resolution'] == {'mode': 'missing', 'reason': 'history_blob_missing'}
-    assert not runner.calls
-
-
-def test_exact_version_cannot_be_rebound_to_same_sha_different_reference(tmp_path):
-    store, descriptor, row, old = published_script(tmp_path)
-    store.save_script(replace(descriptor, io_contract={'outputs': ['later']}), CODE)
-    new = latest_version(tmp_path, 'script', 'probe')
-    pin = {**frozen_pin(row, old), 'execution_definition_ref': new['execution_definition_ref']}
-    assert historical_pin_available(tmp_path, pin) is False
-    runner = CountingRunner([result()])
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
-    assert not value.ok and not runner.calls
-    assert get_version(tmp_path, 'script', 'probe', old['version']) == old
 
 
 def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
@@ -1019,7 +221,6 @@ def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
     repository = case.agent.scheduler_repository
     home = case.agent.home_paths.owner_home_dir
     initial = case.scripts.get_script('scheduled_script')
-    published = latest_version(home, 'script', 'scheduled_script')
     frozen = []
     for due in (1000, 1600):
         case.agent.scheduler_service.enqueue_ready_runs(now=due)
@@ -1046,91 +247,11 @@ def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
             folded = case.scripts.fold_run_summaries('scheduled_script')
             assert folded['revision'] > initial['revision']
             assert folded['execution_definition_ref'] == initial['execution_definition_ref']
-            assert latest_version(home, 'script', 'scheduled_script') == published
+            assert not (home / 'data/asset_evolution/versions').exists()
     assert len({row['run_id'] for row in frozen}) == 2
     assert case.agent.backend.prompts == []
 
 
-@pytest.mark.parametrize('later_versions', [0, 24])
-def test_exact_workflow_pin_reads_each_snapshot_once_without_history_scan(tmp_path, monkeypatch, later_versions):
-    from agent_py_agent.agent.assets import revision_history
-    from agent_py_agent.agent.workflows import pinned_definitions
-
-    scripts, descriptor, _, published = published_script(tmp_path)
-    WorkflowStore(tmp_path).save_workflow(WorkflowDefinition(AssetDescriptor('frozen', 'workflow', '冻结流程'), (
-        WorkflowStepSpec('one', '第一步', 'deterministic_script', script_id='probe'),
-        WorkflowStepSpec('two', '第二步', 'deterministic_script', script_id='probe'))))
-    workflow = latest_version(tmp_path, 'workflow', 'frozen')
-    for number in range(later_versions):
-        scripts.save_script(descriptor, f'print({{"value": {number}}})\n')
-    records, blobs = [], []
-    original_get, original_blob = pinned_definitions.get_version, pinned_definitions.blob_get
-
-    def read_record(home, kind, identifier, version):
-        records.append((kind, identifier, version))
-        return original_get(home, kind, identifier, version)
-
-    def read_blob(home, digest):
-        blobs.append(digest)
-        return original_blob(home, digest)
-
-    def no_scan(*args, **kwargs):
-        pytest.fail('explicit version path must not load or scan the history index')
-
-    monkeypatch.setattr(pinned_definitions, 'get_version', read_record)
-    monkeypatch.setattr(pinned_definitions, 'blob_get', read_blob)
-    monkeypatch.setattr(pinned_definitions, 'find_version', no_scan)
-    monkeypatch.setattr(revision_history, '_load_index', no_scan)
-    _, frozen = resolve_definition(tmp_path, 'frozen', workflow['version'])
-    assert records == [('workflow', 'frozen', workflow['version']), ('script', 'probe', published['version'])]
-    assert blobs == [workflow['payload_blob'], *workflow['side_blobs'].values(),
-                     published['payload_blob'], published['code_sha256'], *published['side_blobs'].values()]
-    assert frozen['one'] == frozen['two']
-
-
-def open_handle_count():
-    """POSIX数真实FD；Windows使用对应的进程句柄计数，不建立额外监测进程。"""
-    if os.name == 'nt':
-        import ctypes
-        count = ctypes.c_ulong()
-        kernel = ctypes.windll.kernel32
-        assert kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count))
-        return count.value
-    return len(os.listdir('/dev/fd'))
-
-
-def test_historical_execution_releases_handles_on_success_and_prepare_error(tmp_path, monkeypatch):
-    from agent_py_agent.agent.workflows import script_runner
-
-    store, descriptor, row, published = published_script(tmp_path)
-    store.save_script(descriptor, 'print({"value": 8})\n')
-    pin = frozen_pin(row, published)
-    runner = ScriptRunner(tmp_path)
-    # 先经过一次原生准备、执行和摘要路径，把一次性模块加载排除出泄漏计数。
-    warm = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
-    assert warm.ok and warm.output_data == {'value': 7}, warm
-    before = open_handle_count()
-    success = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
-    assert success.ok and success.output_data == {'value': 7}
-    assert open_handle_count() - before == 0
-    prepared = []
-
-    def unavailable(command, folder, environment, input_json, timeout, capture):
-        prepared.append(Path(folder))
-        raise OSError('simulated process preparation error')
-
-    monkeypatch.setattr(script_runner, '_execute', unavailable)
-    before = open_handle_count()
-    failure = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
-    assert not failure.ok and len(prepared) == 1
-    assert open_handle_count() - before == 0
-    assert not prepared[0].exists() and not list((tmp_path / 'tmp/script_exec').iterdir())
-    assert runtime.script_execution_record(tmp_path, 'probe', None) is None
-    assert runtime.script_history_record(tmp_path, 'probe', None) is None
-
-
-
-# ==========================================================================
 # Source: agent_py_agent/tests/test_v15_rework_wake_recovery.py
 # R6：单次迁移读盘失败后的同进程恢复，真实 Client/Gateway/Store/消费者。
 # ==========================================================================

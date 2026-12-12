@@ -372,6 +372,8 @@ def _format_single_step(index: int, step: dict, next_seq_id: str | None,
     else:
         summary = _step_fallback(clean_view_text(mode) or '步骤', step_id, step_name, step_desc)
 
+    if step_name and step_name != step_id and step_name not in summary:
+        summary = f'{step_name} · {summary}'
     return f'{index}. {step_id}：{summary}{_step_branch_clause(step, next_seq_id, outgoing_edges)}'
 
 
@@ -504,7 +506,7 @@ def resolve_owner_asset_catalog(owner_agent, owner_home, *, workflow_ids=(), scr
             workflows_cache[wid] = {
                 'kind': 'workflow', 'id': wid, 'name': clean_view_text(raw_name) or wid,
                 'description_first_line': short_description_first_line(desc_text, exclude_name=raw_name),
-                'steps': [step.to_dict() for step in defn.steps], 'edges': list(defn.edges),
+                'steps': defn.steps, 'edges': list(defn.edges),
             }
 
     sstore = None
@@ -654,22 +656,6 @@ def _execute(owner_agent, command, *, surface, label, usage_provider, max_im_ste
             kind, False, f'{label}\n当前空间没有{_LABELS[kind]} {wanted}。输入 /{kind} 查看列表。{_notice(view)}',
             details={'load_error_codes': view['errors']}, error_code='ASSET_NOT_FOUND')
     item = {**matches[0], **_full_description(home, kind, matches[0])}
-    if kind == 'workflow':
-        refs = step_asset_refs(item.get('step_specs') or ())
-        lookup = resolve_owner_asset_catalog(
-            owner_agent, home,
-            workflow_ids=refs['workflows'], script_ids=refs['scripts'], skill_refs=refs['skills'],
-            preloaded=view.get('_loaded'),
-        )
-        max_steps = max_im_steps if surface == 'im' else None
-        item = {
-            **item,
-            'draft': _draft_facts(home, item['id']),
-            'step_lines': format_workflow_step_lines(
-                item.get('step_specs') or (), edges=item.get('edges') or (),
-                asset_lookup=lookup, max_lines=max_steps,
-            ),
-        }
     usage = _usage(usage_provider, home, kind, item['id']) if usage_provider else None
     text = render_asset_detail(kind, item, surface=surface, usage=usage, zone=zone)
     return ConversationControlResult(kind, True, fit_im_message(f'{label}\n{text}{_notice(view)}', surface=surface),
@@ -763,21 +749,15 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
     from ..assets.script_store import ScriptStore
     from ..assets.skill_adapter import list_owner_skill_descriptors
     from ..assets.topology import _connect, _index_nodes
-    from ..assets.workflow_store import WorkflowStore
 
     home = Path(owner_agent.home_paths.owner_home_dir).absolute()
     workspace = getattr(owner_agent, 'effective_workspace_root', None)
-    needed = {'script', 'workflow', 'skill', 'monitor'} if used_by else {kind} | (
-        {'monitor'} if kind == 'workflow' else set())
+    needed = {'script', 'skill', 'monitor'} if used_by else {kind}
     errors, notice_errors = [], []
     loaded = {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
     item_errors = {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
     loaders = {
         'script': lambda: ScriptStore(home, workspace_root=workspace).list_scripts(errors=item_errors['script']),
-        'workflow': lambda: [item.descriptor.to_dict() | {'steps': [step.to_dict() for step in item.steps],
-                                                          'edges': list(item.edges)}
-                             for item in WorkflowStore(home, workspace_root=workspace).list_workflows(
-                                 errors=item_errors['workflow'])],
         'skill': lambda: _skills(owner_agent, home, workspace, list_owner_skill_descriptors,
                                  errors=item_errors['skill']),
         'monitor': lambda: list_monitor_refs(home, errors=item_errors['monitor']),
@@ -805,7 +785,7 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
             raw for raw in candidates
             if target_id in (raw['id'], (raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}).get('stable_id'))
         ]
-    if kind in ('script', 'workflow'):
+    if kind == 'script':
         summary_errors = []
         _project_summaries(home, candidates, summary_errors)
         errors.extend(summary_errors)
@@ -822,27 +802,23 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
         for edge in edges:
             if edge['from'] != edge['to'] and edge['from'] in names and not names[edge['from']].get('missing'):
                 incoming.setdefault(edge['to'], set()).add(edge['from'])
-    monitors = _monitors_by_workflow(loaded['monitor'])
     # 列表只读描述预览：一次列目录，只读确有旁路文件的候选 Owner 层资产。
     blocks = read_description_blocks(home, kind, [raw['id'] for raw in candidates
                                                   if raw.get('scope_layer', 'owner') == 'owner'])
     rows = []
     for raw in candidates:
         metadata = raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}
-        if kind == 'workflow' and metadata.get('hidden') is True:
-            continue
         sources = sorted(incoming.get(f"{kind}:{raw['id']}", ()))
         users = [{'kind': names[source]['kind'], 'id': names[source]['id'], 'name': names[source]['name']}
                  for source in sources]
         block = blocks.get(raw['id']) if raw.get('scope_layer', 'owner') == 'owner' else None
-        rows.append(_row(home, kind, raw, metadata, users, monitors.get(raw['id'], {}), block))
+        rows.append(_row(home, kind, raw, metadata, users, block))
     dedup_kind_errors, seen_kind_ids = [], set()
     for failed in sorted(item_errors[kind], key=lambda entry: entry['id']):
         if failed['id'] not in seen_kind_ids:
             seen_kind_ids.add(failed['id'])
             dedup_kind_errors.append(failed)
     return {'owner_home': home, 'errors': errors, 'notice_errors': notice_errors, 'item_errors': dedup_kind_errors,
-            '_loaded': {**loaded, 'workflow_blocks': blocks if kind == 'workflow' else {}},
             kind: sorted(rows, key=lambda row: (row['name'].casefold(), row['id']))}
 
 
@@ -881,35 +857,11 @@ def _project_summaries(home, rows, errors):
         errors.append(f'run_summary:{type(exc).__name__}')
 
 
-# LLM: 与 asset_dependents.bound_monitors 同一判据（引用、绑定、基准/执行目标、组合基准），一次遍历批量建表。
-# 函数用途: 返回 workflow_id -> {monitor_id: 监控名}。
-def _monitors_by_workflow(monitors):
-    result = {}
-    for row in monitors:
-        metadata = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
-        binding = metadata.get('workflow_binding') if isinstance(metadata.get('workflow_binding'), dict) else {}
-        refs = metadata.get('asset_refs') if isinstance(metadata.get('asset_refs'), dict) else {}
-        workflows = {value for value in refs.get('workflows', ()) if isinstance(value, str)}
-        workflows.add(binding.get('workflow_id'))
-        for key in ('base_target', 'execution_target'):
-            target = metadata.get(key)
-            if isinstance(target, dict) and target.get('kind') == 'workflow':
-                workflows.add(target.get('asset_id'))
-        composition = metadata.get('composition')
-        if isinstance(composition, dict):
-            workflows.add(composition.get('base_workflow_id'))
-        for workflow_id in workflows:
-            if isinstance(workflow_id, str):
-                result.setdefault(workflow_id, {})[row['id']] = row.get('name') or row['id']
-    return result
-
-
 # LLM: 行里只放描述预览（工作流与固定脚本来自旁路文件，skill 来自目录预览块）；skill 没有显式块时退回 SKILL.md 描述（版本 0）。
 # 函数用途: 把一个原始描述符整理成视图行。
-def _row(home, kind, raw, metadata, used_by, monitors, block):
+def _row(home, kind, raw, metadata, used_by, block):
     from ..assets.asset_description import DESCRIPTION_KEY, public_description_fields
     from ..assets.description_scope import description_preview_block, skill_description_fields
-    from ..assets.revision_history import peek_latest_version
 
     row = {'kind': kind, 'id': raw['id'], 'name': raw.get('name') or raw['id'], 'enabled': raw.get('enabled', True),
            'scope_layer': raw.get('scope_layer', 'owner'), 'used_by': used_by,
@@ -920,28 +872,8 @@ def _row(home, kind, raw, metadata, used_by, monitors, block):
                    source=metadata.get('source', ''), stable_id=metadata.get('stable_id', ''),
                    when_to_use=raw.get('when_to_use', ''), description_truncated=preview.get('truncated') is True)
         return row
-    latest = peek_latest_version(home, kind, raw['id']) if row['scope_layer'] == 'owner' else None
-    row.update(public_description_fields(description_preview_block(block)), version=latest['version'] if latest else None,
-               monitors=monitors)
-    if kind == 'workflow':
-        row['steps'] = [step.get('step_id', '') for step in raw.get('steps', ())]
-        row['step_specs'] = list(raw.get('steps', ()))
-        row['edges'] = list(raw.get('edges', ()))
+    row.update(public_description_fields(description_preview_block(block)), version=raw.get('version') or None)
     return row
-
-
-# LLM: 只读草稿叶元信息，不读 blob；坏草稿只显示未知。
-# 函数用途: 详情里展示是否有未发布草稿。
-def _draft_facts(home, workflow_id):
-    from ..assets.revision_history import get_draft
-
-    try:
-        draft = get_draft(home, 'workflow', workflow_id)
-    except (OSError, ValueError):
-        return {'exists': None}
-    if draft is None:
-        return {'exists': False}
-    return {'exists': True, 'updated_at': draft.get('updated_at', ''), 'base_version': draft.get('base_version')}
 
 
 # LLM: ISO 时间按 owner 时区显示到分钟；缺失显示"暂无"。
@@ -1005,10 +937,7 @@ def render_asset_list(kind, rows, *, surface='local', usage=None, zone=None, max
     lines = [header]
     for row in shown:
         head = f"{row['name']}（{row['id']}） {_version(row)}"
-        if kind == 'workflow':
-            state = '启用' if row['enabled'] else '停用'
-            lines.append(f"{head} {state} 被{len(row['monitors'])}个监控使用 最近运行 {_last_run(row, zone)}")
-        elif kind == 'script':
+        if kind == 'script':
             summary = row['runtime_summary']
             status = summary.get('last_status', '')
             lines.append(f"{head} 运行{summary.get('run_count', 0)}次 最近状态 {_STATUS.get(status, status or '未运行')} "
@@ -1053,19 +982,6 @@ def _refs_line(refs):
     return '引用：' + ('；'.join(parts) if parts else '无')
 
 
-def _workflow_detail_step_lines(row, surface, *, max_im_steps=25):
-    max_steps = max_im_steps if surface == 'im' else None
-    if isinstance(row.get('step_lines'), list):
-        step_lines = row['step_lines']
-    elif row.get('step_specs'):
-        step_lines = format_workflow_step_lines(row['step_specs'], edges=row.get('edges') or (), max_lines=max_steps)
-    elif row.get('steps'):
-        step_lines = format_workflow_step_lines(row['steps'], edges=row.get('edges') or (), max_lines=max_steps)
-    else:
-        step_lines = []
-    return ['步骤：', *step_lines] if step_lines else ['步骤：无']
-
-
 # LLM: 详情字段固定；usage 只在提供时追加使用统计段。
 # 函数用途: 渲染详情；usage 为该资产的使用统计或 None。
 def render_asset_detail(kind, row, *, surface='local', usage=None, zone=None, max_im_chars=1500):
@@ -1081,8 +997,6 @@ def render_asset_detail(kind, row, *, surface='local', usage=None, zone=None, ma
             lines.append(f"适用场景：{clean_view_text(row['when_to_use'])}")
     else:
         lines.append(f"版本：{_version(row)} · 状态：{state} · 层：{row['scope_layer']}")
-    if kind == 'workflow':
-        lines.extend(_workflow_detail_step_lines(row, surface))
     lines.append(_refs_line(row['refs']))
     used = [f"{_LABELS.get(item['kind'], item['kind'])} {clean_view_text(item['name']) or item['id']}（{item['id']}）"
             for item in row['used_by'] if item['kind'] != 'monitor']
@@ -1102,11 +1016,6 @@ def render_asset_detail(kind, row, *, surface='local', usage=None, zone=None, ma
             cleaned_error = clean_view_text(str(summary['last_error']))[:200]
             if cleaned_error:
                 lines.append(f'  最近错误：{cleaned_error}')
-    draft = row.get('draft')
-    if isinstance(draft, dict) and draft.get('exists'):
-        base = draft.get('base_version')
-        lines.append(f"草稿：有未发布草稿（更新于 {_time(draft.get('updated_at'), zone)}"
-                     f"{f'，基于 v{base}' if base else ''}）")
     if isinstance(usage, dict):
         window = usage.get('window_days') if type(usage.get('window_days')) is int else 30
         if kind == 'skill':

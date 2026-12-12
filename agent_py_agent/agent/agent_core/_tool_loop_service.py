@@ -10,17 +10,15 @@ import logging
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 
 from .. import model_request_selection
-from ..assets.asset_metadata import normalize_member_of
-from ..assets.mutation_ledger import AssetMutationLedger, evolution_receipt
 from ..backends import ModelResponse, tool_ir
 from ..backends.errors import (
     ProviderResponseError,
@@ -269,45 +267,6 @@ class ToolLoopRunResult:
     final_response: ModelResponse | None
     tool_rounds: int
     params: ToolLoopExecuteParams
-
-
-@dataclass
-class MutationBook:
-    """一次执行尝试独占的变更账，使用现有账本的有界状态格式。"""
-
-    run_id: str
-    attempt_id: str
-    mutations: list[dict]
-    registered: bool = False
-    _registration_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
-
-
-@dataclass
-class _MutationBookBinding:
-    book: MutationBook | None
-
-
-_active_mutation_book: ContextVar[_MutationBookBinding | None] = ContextVar("active_mutation_book", default=None)
-
-
-@contextmanager
-def mutation_book_scope(book: MutationBook):
-    binding = _MutationBookBinding(book)
-    token = _active_mutation_book.set(binding)
-    try:
-        yield
-    finally:
-        # 工作线程可能复制上下文，退出时同时释放这些副本里的账本引用。
-        binding.book = None
-        _active_mutation_book.reset(token)
-
-
-def current_mutation_book(run_id: str, attempt_id: str) -> MutationBook | None:
-    binding = _active_mutation_book.get()
-    book = binding.book if binding is not None else None
-    if book is not None and (book.run_id, book.attempt_id) == (run_id, attempt_id):
-        return book
-    return None
 
 
 # LLM: This is one immutable candidate for reducing native history; binding and generation are
@@ -4204,49 +4163,6 @@ def _record_tool_post_archive(agent, record, archive_record, result_rendered):
 
     _record_tool_call_ir_if_native(record, result_rendered)
     tool_discovery.persist_discovered_tools(agent, record.params, archive_record)
-    _observe_turn_asset_mutations(agent, record, archive_record)
-
-
-def _observe_turn_asset_mutations(agent, record, archive_record):
-    """把工具完成事实记在当前尝试的账本中，Compact 参数副本共用同一本账。"""
-    try:
-        if not getattr(getattr(agent, 'config', None), 'enable_self_learning', False):
-            return
-        params = record.params
-        if getattr(params, 'context_scope', '') == 'task_local':
-            return
-        mutation_book = current_mutation_book(getattr(params, 'run_id', ''), getattr(params, 'attempt_id', ''))
-        if mutation_book is None or mutation_book.registered:
-            return
-
-        home = agent.home_paths.owner_home_dir
-        # 原账本聚合目标、执行与归属，整个尝试只维护同一份聚合状态。
-        if not mutation_book.mutations:
-            mutation_book.mutations.append({})
-        state = mutation_book.mutations[0]
-
-        book = state.setdefault('asset_mutations', {'targets': {}, 'evidence_tags': []})
-        members = list(book.get('member_of', []))
-        for method_id in getattr(params, 'in_use_method_ids', ())[:32]:
-            if isinstance(method_id, str) and method_id.startswith('owner:'):
-                members.append({'kind': 'skill', 'id': method_id.partition(':')[2]})
-        attrs = getattr(params, 'task_attributes', {}) or {}
-        for kind in ('skill', 'workflow'):
-            identifier = attrs.get(kind + '_id')
-            if isinstance(identifier, str):
-                members.append({'kind': kind, 'id': identifier.removeprefix('owner:')})
-        book['member_of'] = normalize_member_of(members)
-        value = dict(evolution_receipt(getattr(record.result, 'output', {})))
-        value.update(ok=record.result.ok, error_code=getattr(record.result, 'error_code', ''))
-        args = getattr(record.call, 'arguments', None)
-        if not isinstance(args, dict):
-            args = archive_record.get('parameters', {})
-        AssetMutationLedger().observe(state, getattr(record.call, 'tool_name', '') or archive_record.get('tool', ''),
-            args, value, owner_home=home, workspace_root=agent.root,
-            call_id=getattr(record.call, 'call_id', '') or archive_record.get('call_id', ''),
-            archive_ref=str(archive_record.get('raw_archive_path') or ''))
-    except Exception:
-        return
 
 
 # LLM: 三点沿原归档信封消费结构化事实（web_fetch / run_command 验证或成功写入 stale / 插件观察）；

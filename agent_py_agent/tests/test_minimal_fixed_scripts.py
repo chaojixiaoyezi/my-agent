@@ -1,4 +1,4 @@
-"""最小固定脚本公民（12-11）：五动作、Token 预算、抽屉持久化、多凭据、精确错误、旧数据源与 12-08 跨版本探针。"""
+"""最小固定脚本公民（12-11）：五动作、Token 预算、抽屉持久化、多凭据、精确错误、12-08 跨版本探针。"""
 from __future__ import annotations
 
 import hashlib
@@ -10,8 +10,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 from agent_py_agent.agent.tooling.host_output_redaction import turn_credential_redaction
@@ -484,79 +483,6 @@ def test_precise_prestart_and_runtime_errors_never_mask_as_outcome_unknown(tmp_p
         assert fr_body["escalation_context"]["effect_basis"] == basis
         assert "fetch_invoices" in fr_body["stderr"]
         assert "fetch_invoices" in fr_body["error_message"]
-
-
-def test_legacy_script_with_data_sources_still_runs_and_preserves_sources_on_save(tmp_path):
-    space = _space(tmp_path, "user")
-    owner_home = Path(space.agent.home_paths.owner_home_dir)
-
-    ds_store = DatasourceStore(owner_home)
-    ds_store.save_datasource(
-        {
-            "datasource_id": "metrics_db",
-            "kind": "sqlite",
-            "title": "metrics_db",
-            "database_path": ":memory:",
-            "read_only": True,
-        }
-    )
-    ds_store.save_datasource(
-        {
-            "datasource_id": "metrics_api",
-            "kind": "http_api",
-            "title": "metrics_api",
-            "dsn_template": "https://metrics.example.invalid/v1/daily",
-            "options": {"team": "ops"},
-        },
-        secret_payload={"token": "unit-legacy-ds-token-88"},
-    )
-    legacy_desc = AssetDescriptor(
-        id="legacy_ds_report",
-        kind="script",
-        name="旧数据源日报",
-        data_sources=(
-            DataSourceSpec(source_id="metrics_db", system="sqlite", query_scope={"access": "read"}),
-            DataSourceSpec(source_id="metrics_api", system="http_api", query_scope={"access": "read"}),
-        ),
-    )
-    legacy_code = (
-        "import json\n"
-        "from agent_py_agent.runtime_sdk import get_datasource, query_sql\n"
-        "rows = query_sql('metrics_db', 'SELECT 18 + 24 AS s')\n"
-        "cfg = get_datasource('metrics_api').config\n"
-        "print(json.dumps({'sum': rows[0]['s'], 'team': cfg['options']['team'], 'keys': cfg['credential_keys']}))\n"
-    )
-    ScriptStore(owner_home).save_script(legacy_desc, legacy_code)
-
-    first = _tool(space, "scripts", {"action": "run", "script_id": "legacy_ds_report"})
-    assert first.ok, first.output
-    assert json.loads(json.loads(first.output)["stdout"].strip()) == {
-        "sum": 42,
-        "team": "ops",
-        "keys": ["token"],
-    }
-
-    # Replacing code via minimal save keeps existing legacy data_sources intact
-    updated = _tool(
-        space,
-        "scripts",
-        {
-            "action": "save",
-            "effects": "read_only",
-            "script_id": "legacy_ds_report",
-            "description": "保留旧数据源连接并输出配置与查询结果",
-            "code": (
-                "from agent_py_agent.runtime_sdk import get_datasource, query_sql\n"
-                "rows = query_sql('metrics_db', 'SELECT 7 * 6 AS c')\n"
-                "cfg = get_datasource('metrics_api').config\n"
-                "print(f\"{cfg['options']['team']}={rows[0]['c']}\")\n"
-            ),
-        },
-    )
-    assert updated.ok, updated.output
-    second = _tool(space, "scripts", {"action": "run", "script_id": "legacy_ds_report"})
-    assert second.ok, second.output
-    assert json.loads(second.output)["stdout"].strip() == "ops=42"
 
 
 @pytest.mark.skipif(

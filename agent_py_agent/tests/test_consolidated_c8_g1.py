@@ -1999,22 +1999,21 @@ def _upload(server, space_id, data, *, name='logo.png', key='w11-logo-upload-key
 def test_status_example_empty_params_real_facts(v13_native):  # noqa: F811
     fresh = _completed_w11_onboarding(v13_native, 'onboarding.status', {})
     assert [item['step'] for item in fresh['steps']] == [
-        'llm_configured', 'connector_added', 'space_created',
+        'llm_configured', 'space_created',
         'sample_data_loaded', 'first_rule_enabled', 'branding_set']
     assert fresh['completed_steps'] == []
-    assert fresh['has_connectors'] is False and fresh['has_llm'] is False
+    assert fresh['has_llm'] is False
     assert fresh['sample_data_loaded'] is False
     assert fresh['coverage'] == 'complete'
     space_id = v13_space(v13_native)
     after = _completed_w11_onboarding(v13_native, 'onboarding.status', {})
     assert after['completed_steps'] == ['space_created']
-    assert after['steps'][2] == {'step': 'space_created', 'done': True}
+    assert after['steps'][1] == {'step': 'space_created', 'done': True}
     assert space_id
 
-# LLM: 模型服务商和连接器必须由原设置目录与数据源Store决定，而不是写死的布尔值。
-# 函数用途: 验证状态读取真实模型provider与DatasourceStore，且按owner隔离。
-def test_status_reads_real_model_and_connector_sources(v13_native, tmp_path):  # noqa: F811
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
+# LLM: 模型服务商由原设置目录决定，而不是写死的布尔值。
+# 函数用途: 验证状态读取真实模型provider，且按owner隔离。
+def test_status_reads_real_model(v13_native):  # noqa: F811
     from agent_py_agent.agent.plugin_host.model_settings_v2_handlers import ModelSettingsV2Handlers
 
     v13_space(v13_native)
@@ -2043,17 +2042,11 @@ def test_status_reads_real_model_and_connector_sources(v13_native, tmp_path):  #
         'api_key': 'TEST_KEY_NOT_A_CREDENTIAL', 'models': [{
             'model_name': 'agent-model', 'model_backend': 'openai_compatible',
             'model_context_window_tokens': 32768}]})
-    log = tmp_path / 'sample.log'
-    log.write_text('sample line\n', encoding='utf-8')
-    DatasourceStore(owner_home).save_datasource({
-        'datasource_id': 'sample-logs', 'kind': 'file', 'title': 'sample-logs',
-        'options': {'path': str(log), 'device_name': 'fw-01',
-                    'log_source_name': 'sample.log', 'system': 'logs'}})
     data = _completed_w11_onboarding(v13_native, 'onboarding.status', {})
-    assert data['has_llm'] is True and data['has_connectors'] is True
-    assert {'llm_configured', 'connector_added'} <= set(data['completed_steps'])
+    assert data['has_llm'] is True
+    assert 'llm_configured' in data['completed_steps']
     other = _completed_w11_onboarding(v13_native, 'onboarding.status', {}, user='business-bob')
-    assert other['has_llm'] is False and other['has_connectors'] is False
+    assert other['has_llm'] is False
     assert other['completed_steps'] == []
     assert base.owner_id
 

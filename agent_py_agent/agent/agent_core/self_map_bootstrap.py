@@ -9,7 +9,6 @@ from ..capability.self_map_skills import register_skill_section
 from ..conversation.self_map_context import register_context_section
 from ..conversation.self_map_work import register_work_section
 from ..plugin_self_map import register_install_sections
-from ..tooling.datasources_tool import DatasourcesTool
 from ..tooling.runtime_governance_tool import RuntimeGovernanceTool
 from ..tooling.scripts_tool import ScriptsTool
 from ..tooling.self_map_mcp import register_mcp_section
@@ -187,7 +186,6 @@ def register_self_map(agent):
             agent.tools.register(ScriptsTool(owner_home, agent=agent, workspace_root_provider=ws_provider, im_notifier=im_notifier,
                                              runner_options_provider=runner_options,
                                              run_params_provider=lambda: getattr(agent, '_current_run_params', None)))
-            agent.tools.register(DatasourcesTool(owner_home, workspace_root_provider=ws_provider))
             if is_permission_admin(getattr(agent, 'home_paths', None)):
                 agent.tools.register(RuntimeGovernanceTool(agent, is_admin=True))
     if not getattr(agent.config, "enable_self_map", True):

@@ -241,7 +241,7 @@ def test_child_rechecks_committed_origin_before_reserving_first_request(tmp_path
                 current, compact_checkpoint_id="concurrently-replaced"))
         else:
             agent.conversation_store.threads.update_atomic(task.agent_thread_id, lambda current: replace(
-                current, metadata={**current.metadata, "pinned_tool_names": ["read_file"]}))
+                current, metadata={**current.metadata, "pending_discovered_tools": ["read_file"]}))
         result = commit(agent, params, candidate)
         conflicts.append(result)
         return result

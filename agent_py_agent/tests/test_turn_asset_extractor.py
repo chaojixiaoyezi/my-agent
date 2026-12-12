@@ -11,7 +11,7 @@ import pytest
 
 from agent_py_agent.agent.assets import turn_extractor as extract
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
+from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.conversation.native_history import canonical_native_messages_envelope
 from agent_py_agent.agent.conversation.store import ConversationStore
 
@@ -93,9 +93,8 @@ def test_proposal_is_durable_valid_and_not_published(history):
     result = extract.propose_assets_from_turns(store, owner_home=home, turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
     assert isinstance(result, dict)
     assert result['status'] == 'DRAFT' and result['revision'] == 1
-    assert len(result['candidate_scripts']) == len(result['candidate_skills']) == len(result['candidate_workflows']) == 1
+    assert len(result['candidate_scripts']) == len(result['candidate_skills']) == 1
     ast.parse(result['candidate_scripts'][0]['entry_source'])
-    WorkflowDefinition.from_any(result['candidate_workflows'][0])
     skill = result['candidate_skills'][0]['body']
     assert skill.startswith('---\n') and all(heading in skill for heading in ('## 适用场景', '## 输入参数', '## 标准执行步骤', '## 验收条件'))
     assert extract.get_extraction_proposal(home, result['proposal_id']) == result
@@ -134,13 +133,11 @@ def test_commit_batch_and_idempotent_replay(history, tmp_path, scope):
     with pytest.raises(ValueError, match='REVISION'):
         extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], expected_revision=2)
     receipt = extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], expected_revision=1)
-    assert receipt['ok'] is True and len(receipt['committed_assets']) == 3
+    assert receipt['ok'] is True and len(receipt['committed_assets']) == 2
     assert extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], expected_revision=1) == receipt
     root = project / '.agent' if scope == 'workspace' else home
     scripts = ScriptStore(root).list_scripts()
-    workflows = WorkflowStore(root).list_workflows()
-    assert len(scripts) == len(workflows) == 1
-    assert workflows[0].descriptor.refs.scripts == (scripts[0]['id'],)
+    assert len(scripts) == 1
     assert extract.get_extraction_proposal(home, draft['proposal_id'])['revision'] == 2
 
 
@@ -152,14 +149,14 @@ def test_commit_rolls_back_after_partial_publication(history, monkeypatch):
     assert isinstance(draft, dict)
     original = extract.write_text_atomic_beneath
 
-    # LLM: 仅拦截工作流正式叶，确保已有脚本/Skill先发生真实写入。
+    # LLM: 仅拦截技能正式叶。
     # 函数用途: 注入批量事务中途写入故障。
-    def fail_workflow(root, parts, text, **kwargs):
-        if parts[0] == 'workflows':
+    def fail_skill(root, parts, text, **kwargs):
+        if parts[0] == 'skills':
             raise OSError('injected publication failure')
         return original(root, parts, text, **kwargs)
 
-    monkeypatch.setattr(extract, 'write_text_atomic_beneath', fail_workflow)
+    monkeypatch.setattr(extract, 'write_text_atomic_beneath', fail_skill)
     with pytest.raises(OSError, match='injected'):
         extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'])
     assert ScriptStore(home).list_scripts() == []
@@ -175,30 +172,15 @@ def test_proposal_path_traversal_rejected(tmp_path):
         extract.get_extraction_proposal(tmp_path, '../outside')
 
 
-# LLM: 用户编辑会改变依赖身份，必须同步工作流；提交顺序不受勾选顺序影响。
-# 函数用途: 验证改名、代码编辑和拓扑发布顺序。
-def test_edits_rebind_dependencies_and_publish_in_order(history, monkeypatch):
+def test_edits_publish_renamed_script_and_skill(history):
     home, store, a, _, first, *_ = history
     draft = extract.propose_assets_from_turns(store, owner_home=home, turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
-    workflow, script, skill = draft['candidate_workflows'][0], draft['candidate_scripts'][0], draft['candidate_skills'][0]
-    written, original = [], extract.write_text_atomic_beneath
-
-    # LLM: 记录真实写叶顺序，不替代发布实现。
-    # 函数用途: 观察工作流是否晚于其依赖发表。
-    def capture(root, parts, text, **kwargs):
-        written.append(parts[0])
-        return original(root, parts, text, **kwargs)
-
-    monkeypatch.setattr(extract, 'write_text_atomic_beneath', capture)
+    script, skill = draft['candidate_scripts'][0], draft['candidate_skills'][0]
     extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], selected_assets=[
-        {'kind': 'workflow', 'id': workflow['descriptor']['id']},
         {'kind': 'script', 'id': script['script_id'], 'new_id': 'renamed_script', 'title': '改名脚本', 'body': 'def main(inputs: dict) -> dict:\n    return {"ok": True}\n'},
         {'kind': 'skill', 'id': skill['name'], 'new_id': 'renamed_skill'}])
-    saved = WorkflowStore(home).list_workflows()[0]
-    assert saved.descriptor.refs.scripts == ('renamed_script',)
-    assert saved.descriptor.refs.skills == ('renamed_skill',)
-    assert written.index('workflows') > written.index('scripts')
-    assert written.index('workflows') > written.index('skills')
+    assert ScriptStore(home).get_script('renamed_script')
+    assert (home / 'skills/renamed_skill/SKILL.md').exists()
 
 
 # LLM: 编辑后重名不能覆盖字典中的前一个候选，失败前不得发表任何脚本。
@@ -245,14 +227,9 @@ def test_extracted_script_runs_as_entrypoint(history, tmp_path):
     assert json.loads(result.stdout)['executed'] is False
 
 
-# LLM: 部分勾选不能自动发布未选择依赖，拒绝发生在任何资产叶写入之前。
-# 函数用途: 验证只选择Skill可行、只选悬空工作流拒绝。
-def test_selective_commit_and_dangling_dependency(history):
+def test_selective_commit(history):
     home, store, a, _, first, *_ = history
     draft = extract.propose_assets_from_turns(store, owner_home=home, turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
-    with pytest.raises(ValueError, match='DEPENDENCY_MISSING'):
-        extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], selected_assets=[{
-            'kind': 'workflow', 'id': draft['candidate_workflows'][0]['descriptor']['id']}])
     assert ScriptStore(home).list_scripts() == [] and WorkflowStore(home).list_workflows() == []
     result = extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], selected_assets=[{
         'kind': 'skill', 'id': draft['candidate_skills'][0]['name']}])
@@ -340,7 +317,7 @@ def test_preview_only_never_locks_or_writes(history, monkeypatch):
     result = extract.propose_assets_from_turns(store, owner_home=home, preview_only=True,
         turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
     assert result['status'] in {'PREVIEW', 'DRAFT'} and result['redacted_secrets'] == []
-    assert result['candidate_scripts'] and result['candidate_workflows'] and result['candidate_skills']
+    assert result['candidate_scripts'] and result['candidate_skills']
     assert snapshot() == before
 
 
@@ -387,24 +364,6 @@ def test_preview_only_requires_boolean(history, value):
         extract.propose_assets_from_turns(store, owner_home=home, preview_only=value,
             turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
     assert not (home / 'data' / 'asset_extractions').exists()
-
-
-# LLM: 既有脚本依赖在已持根锁与集合锁内读取，不能调用再次取锁的公开方法。
-# 函数用途: 验证部分选择工作流时能安全复用已入库脚本。
-@pytest.mark.timeout(5)
-def test_commit_workflow_reuses_existing_script_without_nested_root_lock(history):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-
-    home, store, a, _, first, *_ = history
-    draft = extract.propose_assets_from_turns(store, owner_home=home,
-        turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
-    script = draft['candidate_scripts'][0]
-    ScriptStore(home).save_script(AssetDescriptor.from_dict(script['descriptor']), script['entry_source'])
-    receipt = extract.commit_extracted_assets(home, proposal_id=draft['proposal_id'], selected_assets=[
-        {'kind': 'workflow', 'id': draft['candidate_workflows'][0]['descriptor']['id']},
-        {'kind': 'skill', 'id': draft['candidate_skills'][0]['name']}])
-    assert receipt['ok'] is True
-    assert WorkflowStore(home).list_workflows()[0].descriptor.refs.scripts == (script['script_id'],)
 
 
 # LLM: 原有占位符和tuple转list不代表新脱敏；敏感键下的数字或整个对象同样要报告。
@@ -459,42 +418,6 @@ def test_cli_redaction_preserves_unrelated_flags(command):
     markers = []
     assert extract._redact(command, redacted_secrets=markers) == command
     assert markers == []
-
-
-# LLM: workflow单独请求必须连带脚本候选并能一起发布，参数缺省仍只干跑不执行历史命令。
-# 函数用途: 验证现有target_types和asset_types别名都生成完整步骤依赖。
-@pytest.mark.parametrize('selector', ['target_types', 'asset_types'])
-def test_workflow_only_includes_executable_companion_scripts(history, selector):
-    home, store, a, _, first, *_ = history
-    proposal = extract.propose_assets_from_turns(store, owner_home=home, **{selector: ['workflow']},
-        turn_refs=[{'thread_id': a.thread_id, 'message_id': first.message_id}])
-    assert proposal['candidate_scripts'] and proposal['candidate_workflows'] and not proposal['candidate_skills']
-    definition = WorkflowDefinition.from_any(proposal['candidate_workflows'][0])
-    assert definition.steps and definition.descriptor.refs.scripts
-    assert definition.steps[0].script_id == proposal['candidate_scripts'][0]['script_id']
-    result = extract.commit_extracted_assets(home, proposal_id=proposal['proposal_id'])
-    assert {item['kind'] for item in result['committed_assets']} == {'script', 'workflow'}
-
-
-# LLM: 只有闲聊或仅含非命令工具调用（无commands_executed）的回合不能合成空命令工作流；拒绝前不写草稿。
-# 函数用途: 验证workflow提炼源没有可执行命令证据时明确报错（覆盖target_types与asset_types）。
-@pytest.mark.parametrize('selector', ['target_types', 'asset_types'])
-def test_workflow_only_rejects_empty_execution_evidence(history, selector):
-    home, store, a, _, _, second, _ = history
-    with pytest.raises(ValueError, match='^TURN_EXTRACTION_EMPTY_CANDIDATES$'):
-        extract.propose_assets_from_turns(store, owner_home=home, **{selector: ['workflow']},
-            turn_refs=[{'thread_id': a.thread_id, 'message_id': second.message_id}])
-    non_cmd_user = store.messages.append({'thread_id': a.thread_id, 'role': 'user', 'content': '只读文件不跑命令', 'now': 1793000000})
-    non_cmd_native = [
-        {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'r1', 'name': 'read_file', 'input': {'path': 'a.txt'}}]},
-        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'r1', 'content': 'ok'}]},
-    ]
-    store.messages.append({'thread_id': a.thread_id, 'role': 'assistant', 'content': '已读完',
-        'metadata': {'canonical_native_messages': canonical_native_messages_envelope(non_cmd_native)}, 'now': 1793000001})
-    with pytest.raises(ValueError, match='^TURN_EXTRACTION_EMPTY_CANDIDATES$'):
-        extract.propose_assets_from_turns(store, owner_home=home, **{selector: ['workflow']},
-            turn_refs=[{'thread_id': a.thread_id, 'message_id': non_cmd_user.message_id}])
-    assert not (home / 'data/asset_extractions').exists()
 
 
 # LLM: Workflow显式None不能覆盖argv空列表或安全干跑默认值；不执行历史命令。

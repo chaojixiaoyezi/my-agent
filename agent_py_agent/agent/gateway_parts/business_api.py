@@ -9,9 +9,9 @@ import os
 import re
 import secrets
 import sqlite3
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import copy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from threading import Lock, RLock
@@ -70,7 +70,7 @@ def resolve_business_action_spec(action):
 _COMPLETE_HOST_ACTIONS = frozenset({
     'background_agents.suspend', 'background_agents.resume', 'background_agents.restore',
     'background_agents.retire', 'tasks.cancel', 'subagents.messages.send', 'subagents.cancel',
-    'executions.cancel', 'workflows.run', 'workflow_runs.resume',
+    'executions.cancel',
 })
 
 
@@ -107,7 +107,6 @@ class _NativeOwnerAuthorization:
 
     verify: object = field(repr=False)
     channel: str = ''
-    queue_attestor: object = field(default=None, repr=False)
     request_ports: object = field(default=None, repr=False)
 
     def __call__(self, action, facts):
@@ -275,7 +274,7 @@ class _BusinessBackgroundService(BackgroundAgentService):
 
     # LLM: 单次原派发失败仍携原outcome/身份；不解析异常文字，也不重派可能已发表的任务。
     # 函数用途: 把准确业务上下文接入原SessionTask派发，并保留未知回执。
-    def _dispatch_locked(self, request, target, *, actor, idempotency_key, origin_task_id, execution_profile=None):
+    def _dispatch_locked(self, request, target, *, actor, idempotency_key, origin_task_id):
         from ..capability.config import CapabilityConfig
         from ..capability.runtime_config_reload import capability_config_for_agent
         from ..conversation.background_team_lifecycle import background_identity_allows_work
@@ -327,8 +326,7 @@ class _BusinessBackgroundService(BackgroundAgentService):
         outcome = dispatch_session_task(self.host, plan, target, config, count_pair=previous is None,
             host_channel_actor=(actor if isinstance(target.metadata.get(EXECUTION_ORIGIN_KEY), dict)
                                 and target.metadata[EXECUTION_ORIGIN_KEY].get('kind') == 'delegated' else None),
-            business_context_intent=intent, business_context_factory=factory,
-            **({'execution_profile': execution_profile} if execution_profile is not None else {}))
+            business_context_intent=intent, business_context_factory=factory)
         if not outcome.ok:
             raise SessionTaskDispatchError(outcome)
         return json.loads(outcome.output)
@@ -471,39 +469,11 @@ class _BackgroundPort:
         raise HostAPIError('UNSUPPORTED_ACTION')
 
 
-# LLM: 显式宿主端口优先；找不到同Owner引擎时返回none，workflows.run如实HOST_NOT_READY。
-# 函数用途: 为原生/插件/工具业务组合取得工作流运行端口。
-def workflow_run_ports(host, source=None):
-    source = workflow_port_source(host) if source is None else source
-    if source[0] == 'explicit':
-        if not callable(source[1]) or not callable(source[2]):
-            # 显式接线缺一不是匿名运行许可；保留explicit来源，不能借登记回退补另一半。
-            return None, None
-        return source[1], source[2]
-    return None, None
-
-
-# LLM: 端口来源以稳定对象身份表示：显式端口取宿主属性对象本身（缺一仍按显式且如实未就绪）。只读，不创建引擎。
-# 函数用途: 给原生业务服务缓存判定工作流运行端口来源是否变化。
-def workflow_port_source(host):
-    engine_factory = getattr(host, 'workflow_engine_factory', None)
-    context_provider = getattr(host, 'business_context_provider', None)
-    if engine_factory is not None or context_provider is not None:
-        return ('explicit', engine_factory, context_provider)
-    return ('none',)
-
-
-# 函数用途: 按标签相等与端口对象同一判定两次来源是否相同。
-def _same_port_source(previous, current):
-    return (isinstance(previous, tuple) and len(previous) == len(current) and previous[0] == current[0]
-            and all(old is new for old, new in zip(previous[1:], current[1:])))
-
-
 class BusinessServices:
     """静态选择原服务。可选端口由组合根注入，绝不从payload或任意函数名加载。"""
     # LLM: 只绑定当前owner原Store与规范只读库；功能关闭不探测观察来源，显式端口不替换，不缓存actor。
     # 函数用途: 按canonical owner-home装配同一owner的业务查询和事件来源。
-    def __init__(self, host, *, spaces=None, workflows=None, background=None, capabilities=None, projection=None, subscriptions=None):
+    def __init__(self, host, *, spaces=None, background=None, capabilities=None, projection=None, subscriptions=None):
         self.host = host
         self.owner_id = host.home_paths.owner_id
         self.owner_home = Path(host.home_paths.owner_home_dir).resolve()
@@ -511,36 +481,6 @@ class BusinessServices:
         self._default_spaces = spaces is None
         self._subscriptions = subscriptions
         self._default_subscriptions = None
-        if workflows is None:
-            from ..workflows.business_scope import WorkflowScopeService
-            engine_factory, context_provider = workflow_run_ports(host)
-            wf_reader = getattr(host, 'business_workflow_reference_reader', None)
-            if wf_reader is None and hasattr(host, 'business_reference_reader'):
-                legacy_reader = host.business_reference_reader
-                if callable(legacy_reader):
-                    from .business_host_ports import _inspect_callable_arity
-                    if _inspect_callable_arity(legacy_reader) == 1:
-                        wf_reader = legacy_reader
-            if wf_reader is None:
-                # 默认宿主也读取原引用事实源；未知覆盖仍由回收门拒绝。
-                from .business_host_ports import build_default_business_workflow_reference_reader
-                wf_reader = build_default_business_workflow_reference_reader(host)
-            agent_steps_port = getattr(host, 'workflow_agent_steps', None)
-            if agent_steps_port is None and getattr(host, '_business_host_ports_wired', False):
-                from .business_host_ports import build_default_workflow_agent_steps
-                agent_steps_port = build_default_workflow_agent_steps(host)
-            governance = getattr(host, 'business_governance', None)
-            if governance is None:
-                from .business_host_ports import build_default_workflow_governance
-                governance = build_default_workflow_governance(host)
-            workflows = WorkflowScopeService(self.owner_home, owner_id=self.owner_id,
-                authorize=lambda actor, action, ref: actor.authorize(action, {'workflow_ref': ref}),
-                reference_reader=wf_reader,
-                context_provider=context_provider,
-                agent_steps=agent_steps_port,
-                governance=governance,
-                engine_factory=engine_factory)
-        self.workflows = workflows
         self.background = background if background is not None else getattr(host, 'business_background', None)
         self._capabilities = capabilities if capabilities is not None else getattr(host, 'business_capabilities', None)
         self._default_capabilities = self._capabilities is None
@@ -609,7 +549,7 @@ class BusinessServices:
                 if self._default_subscriptions is None or self._default_subscriptions.catalog is not catalog:
                     from .native_subscription_source import native_subscription_service
 
-                    self._default_subscriptions = (native_subscription_service(self.host, catalog, workflows=self.workflows)
+                    self._default_subscriptions = (native_subscription_service(self.host, catalog)
                         if callable(catalog.reference_resolver) else ManagedSubscriptionService(catalog))
                 service = self._default_subscriptions
             elif callable(factory):
@@ -763,11 +703,6 @@ class BusinessServices:
             if action == 'approvals.decide':
                 return callable(self.approvals) and self._observation_ready('approvals.get')
             return self.spaces.action_ready(action)
-        if implementer == 'W3':
-            if spec.metadata['effect'] == 'execute':
-                # 登记回退已随 workflows 工具删除：没有显式端口就如实未就绪（HOST_NOT_READY、not_started），不进引擎后报结果未知。
-                return callable(self.workflows.context_provider) and callable(self.workflows.engine_factory)
-            return self.workflows is not None
         if implementer == 'W2':
             if action in _COMPLETE_HOST_ACTIONS and not self.complete_host_wired:
                 return False
@@ -789,36 +724,8 @@ class BusinessServices:
                     raise
                 return False
 
-        native = context.authorize
-        workflow_authority = (
-            ('native_owner_workflow.v1', self.owner_id, context.subject_id, native.channel)
-            if context in _ISSUED and isinstance(native, _NativeOwnerAuthorization) and native.channel else None
-        )
         return BusinessActor(self.owner_id, context.subject_id, self.spaces,
-            _actor_authorize, content_authorizer=authorizer, native_workflow_authority=workflow_authority)
-
-    def _workflow_with_host_call(self, service, context, action, *, host=None):
-        from copy import copy
-
-        from ..conversation.host_actor import HostChannelActor
-
-        bind = getattr(getattr(service, 'agent_steps', None), 'bind_host_call', None)
-        if not callable(bind):
-            return service
-        background = _BusinessBackgroundService(self, context, host=host)
-
-        def workflow_actor(record):
-            context.check(action, {'owner_id': record.owner_id, 'workflow_ref': record.workflow_id,
-                'workflow_run_id': record.workflow_run_id})
-            current = context.actor_factory(action) if callable(context.actor_factory) else context.actor
-            if not isinstance(current, HostChannelActor):
-                raise BusinessError('ACTOR_REQUIRED')
-            background._actor(current)
-            return current
-
-        local = copy(service)
-        local.agent_steps = bind(background_service=background, actor_provider=workflow_actor)
-        return local
+            _actor_authorize, content_authorizer=authorizer)
 
     # LLM: 每次新建绑定确切观察服务的actor；每一帧/查询仍复核原live上下文。
     # 函数用途: 区分空间操作身份和只读观察身份。
@@ -841,69 +748,10 @@ class BusinessServices:
                 result.append(action)
         return result
 
-    # LLM: 仅插件取消创建调用局部副本；原生适配器、执行宿主及全部其它依赖保持原对象。
-    # 函数用途: 为工作流原任务清理绑定当前实时任务授权，禁止共享handler串用身份。
-    def _workflow_cancel_service(self, context):
-        from copy import copy
-
-        from ..conversation.session_messaging import cancel_owned_session_task
-        from ..workflows.agent_steps import WorkflowAgentSteps
-        from ..workflows.business_scope import WorkflowScopeService
-
-        service = self.workflows
-        if not isinstance(service, WorkflowScopeService):
-            raise HostAPIError('HOST_NOT_READY', 503)
-        if service.agent_steps is None:
-            return service  # 纯脚本取消不需要Agent执行宿主。
-        if not isinstance(service.agent_steps, WorkflowAgentSteps):
-            raise HostAPIError('HOST_NOT_READY', 503)
-        original = service.agent_steps.background_service
-
-        def cancel_handler(task_id, *, actor, idempotency_key):
-            # 只在已知原任务确实需要清理时核宿主；未知派发和已证不存在沿原对账收口。
-            if not isinstance(original, BackgroundAgentService):
-                raise HostAPIError('HOST_NOT_READY', 503)
-            host = original.host
-            paths = getattr(host, 'home_paths', None)
-            if (getattr(paths, 'owner_id', None) != self.owner_id
-                    or context.owner_id != self.owner_id
-                    or service.owner_id != self.owner_id
-                    or Path(paths.owner_home_dir).resolve() != self.owner_home
-                    or Path(context.host.home_paths.owner_home_dir).resolve() != self.owner_home
-                    or Path(service.store.owner_home).resolve() != self.owner_home
-                    or original.store is not getattr(host, 'conversation_store', None)):
-                raise HostAPIError('HOST_NOT_READY', 503)
-            task, _ = original._owned_task(task_id, actor)
-            return cancel_owned_session_task(host, task, include_descendants=True,
-                authorize_task=lambda canonical_task: context.check('tasks.cancel',
-                    {'owner_id': context.owner_id, 'task_id': canonical_task.task_id,
-                     **{key: (canonical_task.metadata.get('business_context') or {}).get(key)
-                        for key in ('space_id', 'project_ref')}}))
-
-        local = copy(service)
-        local.agent_steps = copy(service.agent_steps)
-        local.agent_steps.cancel_handler = cancel_handler
-        return local
-
     # LLM: 扩展和冻结动作共用实时context，扩展才消费额外请求编号。
     # 函数用途: 在同一个请求局部数据作用域内按唯一Spec分派原生领域与扩展handler。
     @observation_request()
     def invoke(self, action, params, context, *, expected_revision=None, idempotency_key='', request_id=''):
-        if action in {'workflows.run', 'workflow_runs.resume'} and callable(context.host_provider):
-            # 执行才租用准确 owner 的宿主；租用覆盖引擎运行，读口不构造执行实例。
-            facts = {'owner_id': self.owner_id, **params}
-            context.check(action, facts)
-            with ExitStack() as stack:
-                host = _BackgroundPort(self)._complete_host(context, stack)
-                context.check(action, facts)
-                if host is not None:
-                    # 完整宿主也沿原显式接线及缓存入口，不能丢掉已启用的后台执行端口。
-                    local = _local_business_services(host)
-                    local_context = replace(context, host_provider=None)
-                    _ISSUED.add(local_context)
-                    return local.invoke(action, params, local_context,
-                        expected_revision=expected_revision, idempotency_key=idempotency_key,
-                        request_id=request_id)
         spec = resolve_business_action_spec(action)
         if spec.metadata['implementer'].startswith('V13-'):
             from .business_api_v13 import v13_invoke
@@ -961,41 +809,6 @@ class BusinessServices:
         implementer = spec.metadata['implementer']
         if implementer == 'W1':
             return self.spaces.call(action, params, actor=actor, **kwargs)
-        if implementer == 'W3':
-            from ..plugin_host.contracts import AuthorizedCall
-            from ..workflows.business_scope import WorkflowPolicyRefusal
-
-            service = (self._workflow_cancel_service(context)
-                if action == 'workflow_runs.cancel' and isinstance(context.actor, AuthorizedCall) else self.workflows)
-            bind = getattr(getattr(service, 'agent_steps', None), 'bind_host_call', None)
-            if (action in ('workflows.run', 'workflow_runs.resume', 'workflow_runs.cancel')
-                    and callable(bind) and not isinstance(context.actor, AuthorizedCall)):
-                service = self._workflow_with_host_call(service, context, action)
-            normalized_params = params
-            if isinstance(params, dict):
-                normalized_params = dict(params)
-                if 'workflow_ref' in normalized_params and isinstance(normalized_params['workflow_ref'], str) and normalized_params['workflow_ref'].startswith('workflow:'):
-                    normalized_params['workflow_ref'] = normalized_params['workflow_ref'][9:]
-                if 'workflow_id' in normalized_params and isinstance(normalized_params['workflow_id'], str) and normalized_params['workflow_id'].startswith('workflow:'):
-                    normalized_params['workflow_id'] = normalized_params['workflow_id'][9:]
-            with ExitStack() as stack:
-                if (action == 'workflow_runs.cancel' and callable(bind)
-                        and not isinstance(context.actor, AuthorizedCall)):
-                    # 原生读取组合没有停止接口；沿原W2控制入口租用准确owner完整实例。
-                    # 租用覆盖整个取消及对账，取得后重核同一live授权，不改共享默认端口。
-                    host = _BackgroundPort(self)._complete_host(context, stack)
-                    context.check(action, {'owner_id': self.owner_id, **normalized_params})
-                    service = self._workflow_with_host_call(service, context, action, host=host)
-                native = context.authorize
-                if (action in ('workflows.run', 'workflow_runs.resume')
-                        and context in _ISSUED and isinstance(native, _NativeOwnerAuthorization)
-                        and callable(native.queue_attestor)):
-                    kwargs['queue_attestor'] = native.queue_attestor
-                try:
-                    return service.execute(action, normalized_params, actor=actor, **kwargs)
-                except WorkflowPolicyRefusal as error:
-                    # 领域在副作用前作出的策略拒绝：结构化 not_started，而不是 OUTCOME_UNKNOWN。
-                    raise BusinessError(error.error_code, details=error.details) from None
         if implementer == 'W2':
             background_context = context if isinstance(self.background, _BackgroundPort) else context.business_context
             return self.background.execute(action, params, actor=context.actor, context=background_context, **kwargs)
@@ -1050,11 +863,7 @@ def _error_code(error):
                               'BACKGROUND_AGENT_LIMIT_REACHED',
                               'SPACE_MISMATCH', 'AGENT_NOT_AVAILABLE', 'IDENTITY_TRANSITION_CONFLICT', 'CONTROLLER_IDENTITY_CONFLICT',
                               'MODEL_PROFILE_UNAVAILABLE', 'SUBAGENT_GUIDANCE_TARGET_NOT_RUNNING', 'SESSION_TASK_RATE_LIMIT',
-                              'WORKFLOW_ALREADY_EXISTS', 'WORKFLOW_READ_ONLY',
-                              'WORKFLOW_REFERENCE_MISMATCH', 'WORKFLOW_RECYCLED', 'WORKFLOW_NOT_ACTIVE',
-                              'WORKFLOW_REFERENCED_OR_COVERAGE_UNKNOWN', 'WORKFLOW_UNASSIGNED',
-                              'WORKFLOW_RECONCILIATION_REQUIRED', 'WORKFLOW_RESOLUTION_UNAVAILABLE',
-                              'WORKFLOW_SPACE_MISMATCH', 'SUBSCRIPTION_REMOVED'} else
+                              'SUBSCRIPTION_REMOVED'} else
               # S2-6c：归档提示同属未找到；只是"可能已归档"，不能断言永久消失，所以不用 410。
               404 if code.endswith('_NOT_FOUND') or code in {'SPACE_SCOPE_MISMATCH', 'RUNTIME_HISTORY_ARCHIVED'} else
               403 if code in {'ACTOR_REQUIRED', 'BUSINESS_ACCESS_DENIED', 'HUMAN_RESPONSE_REQUIRED',
@@ -1274,176 +1083,6 @@ def _native_background_actor(host, scope, action):
         scope.channel, scope.conversation_id, scope.user_id)
 
 
-def _workflow_queue_seal(root, credential, source, record, definition, queue, *, create=False):
-    from ..user_space.interaction_refs import interaction_key
-    from ..user_space.owner_resolver import resolve_owner_home
-    from ..workflows.engine import queued_workflow_binding
-    from ..workflows.models import redact_bearer_values
-
-    key = interaction_key(resolve_owner_home(root).home_dir, create=create)
-    # 与规范运行存储共用脱敏投影，认证材料只作为当前宿主密钥的派生输入。
-    immutable = {
-        'issuer': queue['authority'], 'nonce': queue['nonce'], 'owner_local': queue['owner_local'],
-        'submitter': queue['submitter'],
-        'source': source, 'run': queued_workflow_binding(record),
-        'definition': {k: v for k, v in definition.items() if k != '_initial_queue'},
-    }
-    if create:
-        immutable = redact_bearer_values(immutable)
-    payload = json.dumps(immutable, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-    issuer = hmac.digest(key, b'native-workflow-credential.v1\0' + credential.encode(), 'sha256')
-    return hmac.digest(issuer, b'native-workflow-queue.v1\0' + payload, 'sha256').hex()
-
-
-def _native_workflow_attestor(handler, root, owner, scope):
-    from ..auth.middleware import _handler_peer_ip, _header_count, _header_value
-
-    middleware = getattr(handler, '_auth_middleware', None)
-    headers = getattr(handler, 'headers', None)
-    if middleware is None or headers is None:
-        return None
-    kind = middleware.credential_kind(headers)
-    if kind not in ('local', 'deployment'):
-        return None
-
-    def attest(record, definition, queue, *, create=True):
-        if (middleware.credential_kind(headers) != kind or not middleware.check_trusted(headers, _handler_peer_ip(handler))
-                or middleware.extract_identity(headers, _handler_peer_ip(handler)) != (scope.user_id, scope.channel)):
-            raise BusinessError('CAPABILITY_DENIED', details={
-                'reason': 'original_gateway_credential_changed', 'effect_outcome': 'not_started',
-                'next_action': '原工作流尚未受理，请用本人当前宿主凭据核实身份后重新请求。'})
-        credential = _header_value(headers, middleware.HEADER_TOKEN)
-        source = {'owner': asdict(owner), 'conversation_id': scope.conversation_id, 'kind': kind,
-            'managed': scope.resolved_owner is not None,
-            'role': middleware.get_permission(headers, _handler_peer_ip(handler)).role.value,
-            'user_header': _header_count(headers, middleware.HEADER_USER_ID) == 1
-                           and bool(_header_value(headers, middleware.HEADER_USER_ID)),
-            'channel_header': _header_count(headers, middleware.HEADER_CHANNEL) == 1
-                              and bool(_header_value(headers, middleware.HEADER_CHANNEL))}
-        return {'source': source, 'seal': _workflow_queue_seal(root, credential, source, record, definition, queue, create=create)}
-
-    return attest
-
-
-@contextmanager
-def recover_native_workflow_engine(home, record, definition, *, config=None):
-    """仅取当前运行网关的原生签发者，租用原 owner 执行端口一回。"""
-    from types import SimpleNamespace
-
-    from ..user_space.managed_owner_generation import (
-        bind_managed_owner_generation,
-        require_managed_owner_generation,
-    )
-    from ..user_space.owner_resolver import resolve_owner_home
-    from ..workflows.engine import QueuedWorkflowDeferred
-    from ..workflows.subworkflow_steps import _ACTIVE_SUBWORKFLOW_RUN_CHAIN
-    from . import http_service
-    from .http_handlers import _gateway_control_scope
-    from .request_worker import OwnerScopeUnavailableError
-
-    server = http_service._server_instance
-    base = getattr(server, 'agent', None)
-
-    def listening():
-        return (server is not None and base is not None and http_service._server_instance is server
-                and server.server is not None and not server._stop_event.is_set()
-                and (config is None or base.config is config) and base.home_paths.root == home.root)
-
-    if not listening():
-        raise QueuedWorkflowDeferred('original_gateway_host_unavailable')
-    queue = definition['_initial_queue']
-    proof, authority = queue['host_proof'], queue.get('authority')
-    if (not isinstance(proof, dict) or not isinstance(proof.get('source'), dict) or type(proof.get('seal')) is not str
-            or not isinstance(authority, list) or len(authority) != 4 or authority[0] != 'native_owner_workflow.v1'
-            or any(type(value) is not str or not value for value in authority)
-            or authority[1] != record.owner_id or record.owner_id != home.owner_id):
-        raise QueuedWorkflowDeferred('original_host_proof_invalid')
-    source = proof['source']
-    _, _, subject, channel = authority
-    middleware = server.auth_middleware
-    kind = source.get('kind')
-    if middleware is None or kind not in ('local', 'deployment'):
-        raise QueuedWorkflowDeferred('original_gateway_credential_unavailable')
-    credential = middleware._local_client_credential if kind == 'local' else middleware.auth_token
-    if not credential:
-        raise QueuedWorkflowDeferred('original_gateway_credential_unavailable')
-    try:
-        seal = _workflow_queue_seal(home.root, credential, source, record, definition, queue)
-    except (OSError, ValueError):
-        raise QueuedWorkflowDeferred('original_host_proof_unavailable') from None
-    if not hmac.compare_digest(proof['seal'].encode(), seal.encode()):
-        raise QueuedWorkflowDeferred('original_host_proof_or_credential_changed')
-    headers = {middleware.HEADER_TOKEN: credential}
-    if source['user_header']:
-        headers[middleware.HEADER_USER_ID] = subject
-    if source['channel_header']:
-        headers[middleware.HEADER_CHANNEL] = channel
-    transport = SimpleNamespace(_auth_middleware=middleware, headers=headers)
-    original_scope = _gateway_control_scope(transport, {'conversation_id': source['conversation_id']},
-                                           user_id=subject, channel=channel)
-
-    def check_identity():
-        if not getattr(base.config, 'business_spaces_enabled', False):
-            raise QueuedWorkflowDeferred('current_workflow_host_disabled')
-        if (not listening() or server.auth_middleware is not middleware
-                or middleware.credential_kind(headers) != kind or not middleware.check_trusted(headers)
-                or middleware.extract_identity(headers) != (subject, channel)
-                or middleware.get_permission(headers).role.value != source['role']):
-            raise QueuedWorkflowDeferred('original_gateway_principal_no_longer_verified')
-        try:
-            owner, scope, _ = _native_business_owner(transport, base, original_scope)
-        except OwnerScopeUnavailableError:
-            raise QueuedWorkflowDeferred('original_gateway_owner_no_longer_verified') from None
-        if (asdict(owner) != source['owner'] or (scope.resolved_owner is not None) != source['managed']
-                or resolve_owner_home(home.root, owner).home_dir != home.owner_home_dir):
-            raise QueuedWorkflowDeferred('original_gateway_owner_no_longer_verified')
-        _native_owner_state(home.root, owner)
-        return owner, scope
-
-    owner, scope = check_identity()
-    with ExitStack() as stack:
-        host = owner_complete_host(server, owner, stack)
-        if host.home_paths.owner_id != home.owner_id or host.home_paths.owner_home_dir != home.owner_home_dir:
-            raise QueuedWorkflowDeferred('original_owner_host_mismatch')
-        generation = getattr(host, '_managed_owner_generation', None)
-        if source['managed'] and generation is None:
-            raise QueuedWorkflowDeferred('original_managed_owner_generation_unavailable')
-        stack.enter_context(bind_managed_owner_generation(generation))
-        require_managed_owner_generation('workflow_queue_recovery')
-        if not getattr(host.config, 'business_spaces_enabled', False):
-            raise QueuedWorkflowDeferred('current_workflow_host_disabled')
-        services = _local_business_services(host)
-        if (not callable(services.workflows.engine_factory) or not callable(services.workflows.context_provider)
-                or not services.ready('workflows.run')):
-            raise QueuedWorkflowDeferred('current_workflow_ports_unavailable')
-
-        def authorize(action, facts):
-            check_identity()
-            require_managed_owner_generation('workflow_queue_effect')
-            return (action in {'workflows.run', 'spaces.list', 'spaces.get', 'tasks.assign', 'interfaces.resolve', 'assets.get'}
-                    and facts.get('space_id', record.business_context.get('space_id')) == record.business_context.get('space_id')
-                    and facts.get('binding_id', record.business_context.get('binding_id')) == record.business_context.get('binding_id')
-                    and facts.get('project_ref', record.business_context.get('project_ref')) == record.business_context.get('project_ref'))
-
-        context = bind_business_context(host, authorize=authorize, subject_id=subject,
-            actor_factory=lambda action: _native_background_actor(host, scope, action))
-        service = services._workflow_with_host_call(services.workflows, context, 'workflows.run', host=host)
-        engine = service._engine(services.actor(context))
-        live_authorizer = engine.run_authorizer
-
-        def authorize_run(current, phase):
-            chain = _ACTIVE_SUBWORKFLOW_RUN_CHAIN.get()
-            original = (current.workflow_run_id == record.workflow_run_id and current.workflow_id == record.workflow_id)
-            descendant = (current.trigger_kind == 'subworkflow' and chain and chain[0] == record.workflow_run_id
-                          and current.parent_workflow_run_id == chain[-1])
-            if not (original or descendant) or current.owner_id != record.owner_id:
-                raise QueuedWorkflowDeferred('original_run_binding_changed')
-            return live_authorizer(current, phase)
-
-        engine.run_authorizer = authorize_run
-        yield engine
-
-
 @dataclass(frozen=True)
 class _NativeBusinessSources:
     config: object
@@ -1452,16 +1091,15 @@ class _NativeBusinessSources:
     operations: object
     store_root: Path | None
     base_store: object
-    workflow_ports: tuple
     base_ports: tuple
     install_reference_reader: bool
 
     @classmethod
-    def from_host(cls, host, workflow_ports, base_ports, *, same_owner, install_reference_reader=False):
+    def from_host(cls, host, base_ports, *, same_owner, install_reference_reader=False):
         store = getattr(host, 'conversation_store', None)
         return cls(host.config, host.business_complete_host_wired, getattr(host, '_business_host_ports_wired', False),
                    getattr(host, 'business_operation_store', None), getattr(getattr(store, 'storage', None), 'root', None),
-                   store if same_owner else None, workflow_ports, tuple(base_ports), install_reference_reader)
+                   store if same_owner else None, tuple(base_ports), install_reference_reader)
 
     def matches(self, services):
         if services is None:
@@ -1470,7 +1108,6 @@ class _NativeBusinessSources:
         return (self.config is other.config and self.complete_host == other.complete_host
                 and self.ports_wired == other.ports_wired and self.operations is other.operations
                 and self.store_root == other.store_root and self.base_store is other.base_store
-                and _same_port_source(self.workflow_ports, other.workflow_ports)
                 and self.install_reference_reader == other.install_reference_reader
                 and getattr(services.host, 'business_reference_reader', None) is services._native_reference_reader
                 and len(self.base_ports) == len(other.base_ports)
@@ -1493,7 +1130,6 @@ def _native_business_services(server, host, sources):
 
     services = BusinessServices(host)
     services._native_sources = sources
-    services.workflow_port_source = sources.workflow_ports
     if sources.install_reference_reader:
         def _default_ref_reader(kind, ref_id, _actor, _store=host.conversation_store):
             if kind != 'task':
@@ -1576,29 +1212,22 @@ def native_business_context(handler, server):
     elif getattr(base, 'conversation_store', None) is not None:
         from .owner_conversation_store import owner_conversation_store
         host.conversation_store = owner_conversation_store(base, home, initialize=False)
-    port_source = ('none',)
     ports = []
     if base_home.owner_id == home.owner_id:
         # 只携带同 owner 的原操作只读端口；不把基座工具注册表或执行权暴露到 HTTP 投影。
         host.business_operation_store = getattr(getattr(base, 'tools', None), 'operation_store', None)
-        from ..workflows.native_governance import current_workflow_author
-        host.business_review_author_provider = lambda: current_workflow_author(base)
         # 先取装配标记，再投影端口，避免把装配中的旧端口标为就绪。
         for key in ('_business_host_ports_wired', 'business_projection', 'business_reference_reader',
                     'business_active_references', 'business_governance', 'business_background',
                     'business_capabilities', 'business_subscriptions',
-                    'business_context_provider', 'workflow_engine_factory', 'workflow_agent_steps', 'subagents',
+                    'business_context_provider', 'subagents',
                     'business_v13_providers', 'business_v13_clock',
-                    'business_space_reference_resolver', 'business_workflow_reference_reader',
+                    'business_space_reference_resolver',
                     'task_business_context', 'business_content_authorizer'):
             if hasattr(base, key):
                 port = getattr(base, key)
                 setattr(host, key, port)
                 ports.append((key, port))
-        # 同一Owner才复用基座已登记的owner绑定工作流引擎；其它Owner缺端口时如实未就绪。
-        port_source = workflow_port_source(base)
-        engine_factory, context_provider = workflow_run_ports(base, port_source)
-        host.workflow_engine_factory, host.business_context_provider = engine_factory, context_provider
     elif getattr(base, '_business_host_ports_wired', False):
         from .business_host_ports import wire_business_host_ports
 
@@ -1610,7 +1239,7 @@ def native_business_context(handler, server):
              or getattr(base, 'business_reference_reader', None) is not None))
     for name in _NativeBusinessRequestPorts.__dataclass_fields__:
         setattr(host, name, _native_request_port_unavailable)
-    settings = _NativeBusinessSources.from_host(host, port_source, ports,
+    settings = _NativeBusinessSources.from_host(host, ports,
         same_owner=base_home.owner_id == home.owner_id, install_reference_reader=install_reference_reader)
     services = _native_business_services(server, host, settings)
     host = services.host
@@ -1685,11 +1314,10 @@ def native_business_context(handler, server):
 
     # 提供者只绑定本次已解析的owner；调用时由端口先过同一live check再租用，不缓存宿主或授权。
     # 名册每行仍校验当前规范身份/空间；此发行门只按 owner 和认证头裁决，整次调用前后核对。
-    attestor = _native_workflow_attestor(handler, home.root, owner, scope)
     request_ports = _NativeBusinessRequestPorts(
         business_session_list, business_session_space, business_session_submit, native_admin)
     request_host = _NativeBusinessRequestHost(host, request_ports)
-    context = bind_business_context(request_host, authorize=_NativeOwnerAuthorization(check, channel, attestor, request_ports), subject_id=user_id,
+    context = bind_business_context(request_host, authorize=_NativeOwnerAuthorization(check, channel, request_ports), subject_id=user_id,
         actor_factory=background_actor, host_provider=lambda stack: owner_complete_host(server, owner, stack))
     request_context = ref(context)
     return context, services
@@ -2389,11 +2017,11 @@ def _local_business_services(host):
             getattr(store, 'threads', None), *(getattr(host, name, None) for name in (
                 'business_projection', 'business_reference_reader', 'business_active_references',
                 'business_governance', 'business_background', 'business_capabilities', 'business_subscriptions',
-                'business_context_provider', 'workflow_engine_factory', 'workflow_agent_steps',
+                'business_context_provider',
                 'business_approval_decider', 'business_v13_providers', 'business_v13_clock',
                 'business_v13_gateway_paths',
-                'business_space_reference_resolver', 'business_workflow_reference_reader',
-                'task_business_context', 'business_operation_store')), *workflow_port_source(host))
+                'business_space_reference_resolver',
+                'task_business_context', 'business_operation_store')))
         cached = getattr(host, '_local_business_services_cache', None)
         if (cached is None or cached[0] != key or cached[2].host is not host
                 or any(previous is not current for previous, current in zip(cached[1], sources))):
@@ -2738,8 +2366,8 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'credential_ref': '宿主凭据库中已登记的不透明凭据引用ID（禁止填入明文密钥）。',
     'credential_refs': '工作流声明绑定的凭据引用列表。',
     'cursor': '同动作同筛选沿用 next_cursor，首页或过期时省略。',
-    'data_sources': '工作流声明依赖的数据源规格列表。',
-    'datasource_ids': '工作流启用的已登记数据源ID列表。',
+    'data_sources': '旧版声明，仅用于记录往返，不再执行。',
+    'datasource_ids': '旧版画布字段，不再绑定连接。',
     'decision': '审批或候选评估的裁决结果枚举值。',
     'default_project_ref': '业务空间默认关联的项目引用ID（null 表示不设默认项目）。',
     'default_space_id': '界面绑定默认进入的业务空间ID（取自 spaces.list，null 表示无默认空间）。',
@@ -2843,7 +2471,6 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'step_id': '工作流步骤在同一工作流定义内的唯一标识ID。',
     'steps': '工作流按拓扑组织的所有执行步骤定义列表。',
     'subscription_id': '订阅ID，取自 subscriptions.list 或 subscriptions.create。',
-    'subworkflow_ref': '子工作流步骤调用的目标工作流引用ID（取自 workflows.list）。',
     'summary': '工作流功能的简明摘要描述。',
     'surface_ref': '外部或本地交互界面入口引用标识（如频道会话或面板入口）。',
     'system': '数据源所属外部或本地系统名称。',
@@ -2862,9 +2489,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'until': '按结束时间筛选记录的 ISO-8601 时间戳上界。',
     'version': '工作流描述符声明的版本号字符串。',
     'version_ref': '精确资产或产物版本引用，从 assets.get、assets.versions.list 或 artifacts.list 获取；禁止写 latest。',
-    'workflow_ref': '业务工作流引用ID，从 business_activity(action="workflows.list"|"workflows.create") 获取。',
-    'workflow_run_id': '关联运行实例ID。',
-    'workflows': '工作流描述符引用的关联子工作流ID列表。',
+    'workflow_ref': '已退役的工作流引用，改用固定脚本和监控。',
     'x': '画布节点横坐标数值。',
     'y': '画布节点纵坐标数值。',
 }
@@ -3438,7 +3063,6 @@ def _validate_business_invocation_request(tool_name: str, specs_by_action: dict,
             reject_identity_injection(
                 validated.get('params', {}),
                 spec.action.startswith('users.'),
-                workflow_definition=spec.action in {'workflows.create', 'workflows.update'},
             )
         except HostAPIError as id_err:
             if not getattr(id_err, 'details', None):
@@ -3799,8 +3423,7 @@ def register_business_tools(agent):
     # 原生扩展只宣告已经接通的明确入口；工作流动作不再暴露给模型。
     native_model_actions = ('sessions.space.get', 'sessions.space.set')
     all_specs = [
-        *(spec for spec in business_action_specs().values()
-          if not spec.action.startswith(('workflows.', 'workflow_runs.'))),
+        *business_action_specs().values(),
         *(v13_action_spec(name) for name in native_model_actions),
     ]
     spec_by_action = {spec.action: spec for spec in all_specs}

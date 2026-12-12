@@ -169,16 +169,6 @@ def test_native_http_real_auth_owner_a_b_and_csrf(native_http):
     assert native_request(native_http, 'POST', '/client/business', get, headers={'Origin': 'https://other.invalid'})[0] == 403
 
 
-def test_owner_workflow_maintenance_no_index_is_read_only(host):
-    from agent_py_agent.agent.user_space import owner_maintenance
-    maintain = getattr(owner_maintenance, 'run_owner_workflow_maintenance', None)
-    assert callable(maintain)
-    before = list(host.home_paths.owner_home_dir.parent.rglob('*'))
-    assert maintain(host.home_paths, {}, now=1000, safe_to_delete=False) == {'executed': False, 'reason': 'retention_not_safe'}
-    assert maintain(host.home_paths, {}, now=1000, safe_to_delete=True) == {'executed': False, 'reason': 'no_workflow_index'}
-    assert list(host.home_paths.owner_home_dir.parent.rglob('*')) == before
-
-
 def test_post_commit_revocation_keeps_committed_outcome_and_never_repeats(host, monkeypatch):
     services = api.BusinessServices(host)
     allowed, calls = [True], []
@@ -210,38 +200,6 @@ def test_native_cache_follows_live_feature_enable(native_http):
         {'action': 'spaces.create', 'request_id': 'enabled-create', 'params': {'name': '开关重启后'},
          'idempotency_key': 'live-feature-enable-key'})
     assert status == 200, raw
-
-
-@pytest.mark.parametrize('reference', ['none', 'real_subworkflow', 'unreadable_source'])
-def test_owner_maintenance_uses_real_w3_index_and_preserves_unknown_references(host, reference):
-    from datetime import datetime, timezone
-
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_workflow_maintenance
-    from agent_py_agent.tests.test_business_v12_f4_workflows import definition
-    services = api.BusinessServices(host)
-    services.workflows.clock = lambda: 100.0
-    context = api.bind_business_context(host, authorize=lambda action, facts: True)
-    actor = services.actor(context)
-    services.workflows.execute('workflows.create', {'definition': definition(),
-        'scope': {'scope_mode': 'unassigned', 'space_ids': []}}, actor=actor, idempotency_key='seed-orphan')
-    # 未登记引用的空工作流应回收；真实父定义才是引用权威，缺reader不是引用夹具。
-    if reference != 'none':
-        services.workflows.execute('workflows.create', {'definition': definition('real-parent', steps=[{
-            'step_id': 'child', 'name': '真实引用', 'mode': 'subworkflow', 'subworkflow_ref': 'workflow:daily'}]),
-            'scope': {'scope_mode': 'owner_global', 'space_ids': []}}, actor=actor,
-            idempotency_key='seed-real-parent')
-    if reference == 'unreadable_source':
-        (host.home_paths.owner_home_dir / 'workflows/real-parent/workflow.json').write_text('{broken source')
-    now = datetime.fromtimestamp(40 * 86400, timezone.utc)
-    result = run_owner_workflow_maintenance(host.home_paths, {}, now=now, safe_to_delete=True)
-    assert result['executed'] is True
-    expected = {'recycled': 0, 'skipped': 0, 'failed': 0, 'unknown': 0}
-    expected[{'none': 'recycled', 'real_subworkflow': 'skipped', 'unreadable_source': 'unknown'}[reference]] = 1
-    assert result['counts'] == expected
-    assert run_owner_workflow_maintenance(host.home_paths, {}, now=now, safe_to_delete=True) == result
-    current = services.workflows.execute('workflows.get', {'workflow_ref': 'daily'}, actor=actor)
-    assert current['workflow']['lifecycle'] == ('recycled' if reference == 'none' else 'active')
-    assert services.workflows.store.get_workflow('daily').descriptor.revision == (2 if reference == 'none' else 1)
 
 
 def test_actual_core_registry_reaches_shared_business_api_and_rejects_alias(tmp_path):
@@ -1040,19 +998,3 @@ def test_project_permission_change_at_canonical_factory_preserves_partial_unknow
     assert details['cause_code'] == 'BUSINESS_ACCESS_DENIED' and details['stage'] == 'create_task'
     assert details['retry_same_request'] is False
     assert list(services.host.conversation_store.session_tasks._dedupe_path('unused').parent.glob('*.json'))
-
-
-def test_workflow_descriptor_protocol_rejected_before_canonical_creation_on_wire(background_http):
-    params, _agent = create_background(background_http)
-    server, _ = background_http
-    services = next(item for item in server._business_services.values() if item.owner_id.endswith('/business-alice'))
-    status, result = background_call(background_http, 'workflows.create', {
-        'definition': {'descriptor': {'id': 'bad-protocol', 'kind': 'workflow', 'name': '坏协议输入',
-            'schema_version': '1', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-            'steps': []}, 'scope': {'scope_mode': 'owner_global', 'space_ids': []}},
-        idempotency_key='bad-workflow-protocol')
-    assert status == 400 and result['effect_outcome'] == 'not_started', result
-    assert result['error']['code'] == 'INVALID_SCHEMA'
-    details = {row['key']: row['value'] for row in result['error']['details']}
-    assert details['field'] == 'definition.descriptor.schema_version' and details['expected'] == 'asset_descriptor.v1'
-    assert not (services.owner_home / 'workflows' / 'bad-protocol').exists()

@@ -84,31 +84,12 @@ def task_family_fingerprint(kind, asset):
         signature = [ast_sig, asset.get('input_schema'), asset.get('output_schema')]
         if io_sig:
             signature.append(io_sig)
-    elif kind == 'workflow':
-        steps = asset.get('steps', [])
-        ids = {step.get('step_id', step.get('id')): str(i) for i, step in enumerate(steps)}
-        signature = [{key:value for key,value in step.items() if key not in {'name','step_id','id'} and value not in ('', [], (), {}, None, 'escalate_to_agent', 120, 120.0)} for step in steps]
-        signature = _normalize_step_refs(signature, ids)
-        if io_sig:
-            signature = [signature, io_sig]
     else:
         body = asset.get('body', '')
         body = re.sub(r'\A---\n.*?\n---\n', '', body, flags=re.S)
         body = re.sub(r'^#{1,6}[^\n]*', '', body, flags=re.M)
         signature = re.findall(r'[\w]+', body.casefold())
     return hashlib.sha256(json.dumps([kind, signature], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
-# LLM: 只规范明确的DAG引用字段，业务字面值与未知字段原样；映射一次不级联重写。
-# 函数用途: 对步骤重命名消歧，不把不同业务输入或不同依赖合为同族。
-def _normalize_step_refs(value, ids):
-    if isinstance(value, list):
-        return [_normalize_step_refs(item, ids) for item in value]
-    if not isinstance(value, dict):
-        return value
-    return {key: [ids.get(item, item) for item in val] if key == 'depends_on' and isinstance(val, list)
-            else ids.get(val, val) if key in {'step_id', 'rule_id'} and isinstance(val, str)
-            else _normalize_step_refs(val, ids) for key, val in value.items()}
 
 
 # LLM: 不把退出成功等同业务执行通过。
@@ -133,10 +114,6 @@ def _binding_from_record(kind, record):
             return None
         keys = {item.name for item in fields(AssetDescriptor)} | {'entrypoint', 'interpreter', 'timeout_seconds', 'code'}
         payload = {key: record[key] for key in keys if key in record}
-    elif kind == 'workflow':
-        if not record.enabled:
-            return None
-        payload = record.to_dict()
     else:
         return record.package_sha256 + ':' + record.activation_id if record.enabled else None
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -148,9 +125,6 @@ def _formal_binding(home, kind, name):
     if kind == 'script':
         from ..assets.script_store import ScriptStore
         return _binding_from_record(kind, ScriptStore(home).get_script(name))
-    if kind == 'workflow':
-        from ..assets.workflow_store import WorkflowStore
-        return _binding_from_record(kind, WorkflowStore(home).get_workflow(name))
     from ..plugin_install_store import PluginInstallStore
     from .package_provider import _owner_from_home
     rows = PluginInstallStore(_owner_from_home(home)).snapshot()
@@ -232,7 +206,7 @@ def register_extracted_assets(home, chosen, proposal, scope, *, admission=None):
         registry = store.load_registry()
         _restore_on_failure(store, ('registry.json',), rollback)
         for kind, asset in chosen:
-            identifier = asset['descriptor']['id'] if kind == 'workflow' else asset.get('script_id', asset.get('name'))
+            identifier = asset.get('script_id', asset.get('name'))
             text = asset.get('body', asset.get('entry_source', json.dumps(asset, sort_keys=True)))
             sha = skill_content_sha256(text)
             registry, _ = register_asset_locked(store, registry, kind=kind, asset_id=identifier, asset=asset,
@@ -255,45 +229,6 @@ def register_extracted_assets(home, chosen, proposal, scope, *, admission=None):
 def _restore_on_failure(store, parts, rollback):
     previous = read_text_beneath(store.directory, parts)
     rollback.callback(unlink_file_beneath, store.directory, parts) if previous is None else rollback.callback(write_text_atomic_beneath, store.directory, parts, previous)
-
-
-# LLM: 明确脚本依赖沿nofollow取元数据；坏JSON/非对象/缺入口统一LEARNING_DEPENDENCY_INVALID，缺失另码，不暴露原正文。
-# 函数用途: 为工作流准备最小依赖清单，不复制整库，损坏元数据返回稳定机器错误。
-def _workflow_dependencies(home, steps):
-    from ..assets import safe_asset_id
-    from .skill_learning_publish import SkillLearningGateError
-
-    dependencies = []
-    for step in steps:
-        script_id = step.get('script_id')
-        if script_id:
-            safe_asset_id(script_id)
-            text = read_text_beneath(home, ('scripts', script_id, 'script.json'))
-            if text is None:
-                raise SkillLearningGateError('LEARNING_DEPENDENCY_MISSING')
-            try:
-                entry = json.loads(text)['entrypoint']
-                safe_asset_id(entry)
-            except (ValueError, KeyError, TypeError) as exc:
-                raise SkillLearningGateError('LEARNING_DEPENDENCY_INVALID', {'field': 'entrypoint'}) from exc
-            dependencies.extend((('scripts', script_id, 'script.json'), ('scripts', script_id, entry)))
-        if step.get('skill_ids'):
-            # A text method with executable side resources needs a declared frozen bundle, not a guessed whole-library copy.
-            raise SkillLearningGateError('LEARNING_SKILL_DEPENDENCY_UNFROZEN')
-    return tuple(dict.fromkeys(dependencies))
-
-
-# LLM: 清单只取明确依赖，包含真实文件字节hash且有读上限；调用者不能用自报hash替代宿主读取。
-# 函数用途: 冻结工作流依赖身份，供staging复制和最终Commit双向核对。
-def _dependency_hashes(home, steps):
-    from ..common.nofollow_fs import read_bytes_beneath
-    result = {}
-    for parts in _workflow_dependencies(home, steps):
-        raw = read_bytes_beneath(home, parts, max_bytes=4 * 1024 * 1024, require_dir_fd=True)
-        if raw is None:
-            raise OSError('learning dependency disappeared')
-        result['/'.join(parts)] = hashlib.sha256(raw).hexdigest()
-    return result
 
 
 # LLM: parent/stage FD贯穿复制与yield；with_fd只供宿主发布器取固定FD，清理先随机墓碑改名再比原inode，首因显式捕获。
@@ -620,7 +555,7 @@ def _staging_sandbox_error(reason, next_action):
     })
 
 
-# LLM: 无损合并五个允许字段，依赖回放和沙箱样本验证都在CAS前；失败保留提案，不改既有版本。
+# 依赖回放失败时直接停止发布，保留原脚本。
 # 函数用途: 验证并发布脚本，返回准确提交的binding摘要或None。
 def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_gate=None):
     from ..assets.descriptor import AssetDescriptor
@@ -628,7 +563,6 @@ def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_ga
     from ..attempt.sandbox import SandboxUnavailableError
     from ..workflows import ScriptRunner
     from .asset_evolution_replay import merge_evolution_candidate, replay_evolution_candidate
-    from .asset_evolution_routes import save_evolution_proposal
 
     sstore = ScriptStore(home)
     existing = sstore.get_script(name)
@@ -644,8 +578,6 @@ def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_ga
     gate = replay_evolution_candidate if replay_gate is None else replay_gate
     replay = gate(home, name, code, desc_obj, options=options)
     if replay.get('verdict') != 'passed':
-        save_evolution_proposal(home, name, code, replay=replay, candidate=candidate,
-                                reason='ASSET_DEPENDENT_REPLAY_FAILED', commit=commit)
         return None
     network = _staging_network_args(home)
     with _stage_dir(home, network_egress=network['network_egress']) as staging:
@@ -670,53 +602,6 @@ def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_ga
     except ValueError:
         return None
     return _binding_from_record('script', submitted)
-
-
-# LLM: 工作流隔离执行后由commit回调重核冻结依赖并CAS写入；返回准确正式binding摘要str或None，不接受假analysis_handler。
-# 函数用途: 验证并发布工作流，在原来源短门保依赖身份，返回真实提交版本供精确回执绑定。
-def _promote_workflow_asset(home, name, desc, candidate, *, commit=None):
-    from ..assets.workflow_store import WorkflowDefinition, WorkflowStore
-    from ..workflows import ScriptRunner, WorkflowEngine
-
-    wstore = WorkflowStore(home)
-    existing = wstore.get_workflow(name)
-    if existing is not None and candidate.get('expected_revision') != existing.descriptor.revision:
-        return None
-    target_rev = existing.descriptor.revision if existing is not None else 0
-    defn = WorkflowDefinition.from_any({
-        'descriptor': {'id': name, 'kind': 'workflow', 'name': name, 'summary': desc, 'io_contract': candidate.get('io_contract', {})},
-        'steps': candidate['steps'], 'body_markdown': candidate.get('body_markdown', ''),
-    })
-    dependencies = _workflow_dependencies(home, candidate['steps'])
-    network = _staging_network_args(home)
-    with _stage_dir(home, dependencies=dependencies, dependency_hashes=candidate['_dependency_hashes'],
-                    network_egress=network['network_egress']) as staging:
-        WorkflowStore(staging).save_workflow(defn)
-        eng = WorkflowEngine(staging)
-        eng.runner = ScriptRunner(staging, use_sandbox=True, restrict_to_roots=True, **network)
-        run = eng.run_workflow(defn, inputs=candidate.get('sample_inputs', {}))
-        # 工作流引擎将启动异常放入原步骤回执。只有尚无步骤执行时才签发整个验证未开始。
-        for step in run.steps:
-            if step.error_code == 'SANDBOX_UNAVAILABLE' and all(
-                    item is step or item.status == 'pending' for item in run.steps):
-                raise _staging_sandbox_error(step.error_message, '请恢复宿主系统沙箱及所需出站代理后再验证。')
-        receipt = {'status': run.status, 'executed': True, 'contract_valid': run.status == 'succeeded',
-                   'output': run.final_output if isinstance(run.final_output, dict) else {}}
-        if not business_validated(receipt):
-            return None
-    try:
-        from .skill_learning_promotion import _commit
-        # LLM: 仅本次栈内Commit重核冻结依赖，不能用同script_id替代准确成员hash。
-        # 函数用途: 在最后写门内确认验证依赖仍一致并CAS提交。
-        def save():
-            if _dependency_hashes(home, candidate['steps']) != candidate['_dependency_hashes']:
-                from .skill_learning_publish import SkillLearningGateError
-                raise SkillLearningGateError('LEARNING_DEPENDENCY_CHANGED')
-            return wstore.save_workflow(defn, expected_revision=target_rev)
-        submitted = _commit(commit, save)
-    except ValueError:
-        return None
-    return _binding_from_record('workflow', submitted)
 
 
 def _admin_owner_view(owner, host=None):
@@ -878,7 +763,7 @@ def promote_verified_asset(owner_home, candidate, *, commit=None, host=None):
     home = Path(owner_home).absolute()
     store = SkillLearningStore(home / 'data' / 'skill_learning', home / 'skills')
     if select_asset_carrier(candidate) == 'workflow':
-        candidate['_dependency_hashes'] = _dependency_hashes(home, candidate.get('steps', []))
+        return None
     static = default_machine_promotion_verifier(candidate)
     if static.get('error_code') in {'MANUAL_ONLY_TARGET', 'MACHINE_DRAFT_NAME_INVALID'}:
         raise SkillLearningGateError(static['error_code'])
@@ -919,7 +804,7 @@ def promote_verified_asset(owner_home, candidate, *, commit=None, host=None):
     if (previous.get('state') in {'trial', 'trusted'} and previous.get('identity_sha256') == identity
             and binding and previous.get('formal_binding') == binding):
         return {**previous['verification_receipt'], 'asset_id': name, 'reused': True}
-    handlers = {'script': _promote_script_asset, 'workflow': _promote_workflow_asset, 'capability_package': _promote_package_asset}
+    handlers = {'script': _promote_script_asset, 'capability_package': _promote_package_asset}
     if carrier == 'capability_package':
         binding = _promote_package_asset(home, name, desc, candidate, commit=commit, host=host)
     else:
@@ -929,7 +814,7 @@ def promote_verified_asset(owner_home, candidate, *, commit=None, host=None):
         return None
     if not isinstance(binding, str) or _formal_binding(home, carrier, name) != binding:
         raise SkillLearningGateError('LEARNING_FORMAL_READBACK_FAILED')
-    executed = carrier in {'script', 'workflow'}
+    executed = carrier == 'script'
     receipt = {'carrier': carrier, 'asset_id': name, 'verification_kind': 'runtime_execution' if executed else 'deterministic_static',
                'checks_executed': True, 'executed': executed, 'contract_valid': True, 'sha256': static['sha256'],
                'identity_sha256': identity, 'formal_binding': binding}
@@ -937,8 +822,6 @@ def promote_verified_asset(owner_home, candidate, *, commit=None, host=None):
     # 函数用途: 在原短Commit先重核正式版本再登记，避免与提炼锁序死锁或误签并发版本。
     def record():
         observed_binding = _formal_binding(home, carrier, name)
-        if carrier == 'workflow' and _dependency_hashes(home, candidate['steps']) != candidate['_dependency_hashes']:
-            raise SkillLearningGateError('LEARNING_DEPENDENCY_CHANGED')
         with store.state_lock():
             if observed_binding != binding:
                 raise SkillLearningGateError('LEARNING_FORMAL_REVISION_CHANGED')

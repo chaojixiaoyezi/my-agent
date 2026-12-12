@@ -9,7 +9,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core._tool_loop_service import _mark_unknown_outcome_halt
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.tests import test_space_shared_credential_pool as pool
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
@@ -201,14 +201,13 @@ sys.exit('invalid rows')
         assert not refused.ok and refused.effect_outcome == "not_started"
 
     legacy = AssetDescriptor("legacy", "script", "旧数据源", data_sources=(
-        DataSourceSpec(source_id="archive", system="sqlite", query_scope={"access": "read"}),))
+        {"source_id": "archive", "system": "sqlite", "query_scope": {"access": "read"}},))
     ScriptStore(home).save_script(legacy, "print('unexpected')\n")
     refused = pool._tool(space, "scripts", {**args, "script_id": "legacy"})
     assert not refused.ok and refused.effect_outcome == "not_started" and "数据源" in refused.output
 
 
 def test_offline_trial_requires_system_sandbox_and_rejects_bound_source(tmp_path):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
     from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
     from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 
@@ -220,10 +219,8 @@ def test_offline_trial_requires_system_sandbox_and_rejects_bound_source(tmp_path
     assert denied.error_code == "SANDBOX_UNAVAILABLE" and denied.effect_outcome == "not_started"
     assert json.loads(denied.output)["started"] is False
 
-    DatasourceStore(tmp_path).save_datasource(
-        {"datasource_id": "archive", "kind": "sqlite", "title": "历史数据", "database_path": ":memory:"})
     store.save_script(AssetDescriptor("measure", "script", "计算", data_sources=(
-        DataSourceSpec(source_id="archive", system="sqlite", query_scope={"access": "read"}),)), "print('unexpected')\n")
+        {"source_id": "archive", "system": "sqlite", "query_scope": {"access": "read"}},)), "print('unexpected')\n")
     rejected = ScriptsTool(tmp_path).execute(args)
     assert rejected.error_code == "SCRIPT_CONFIGURATION_ERROR" and rejected.effect_outcome == "not_started"
     assert "数据源" in rejected.next_action and "inputs" in rejected.next_action
@@ -244,14 +241,14 @@ def test_repeat_guard_uses_executed_definition_and_normalized_inputs(tmp_path, m
     repeated = _managed_run(space, {**args, "inputs": {}, "credentials": []})
     assert not repeated.handler_executed and repeated.operation.operation_id == first.operation.operation_id
     store.save_script(descriptor, "print('second')\n")
-    run = datasource_runtime.run_script_with_datasources
+    run = datasource_runtime.run_bound_script
 
     def save_between_claim_and_launch(*pos, **kwargs):
         store.save_script(descriptor, "print('third')\n")
         return run(*pos, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(datasource_runtime, "run_script_with_datasources", save_between_claim_and_launch)
+        patch.setattr(datasource_runtime, "run_bound_script", save_between_claim_and_launch)
         second = _managed_run(space, args)
     assert second.ok and json.loads(second.output)["stdout"].strip() == "second"
     third = _managed_run(space, args)

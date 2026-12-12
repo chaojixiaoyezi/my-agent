@@ -352,7 +352,7 @@ def test_script_runner_mounts_portable_python_runtime_roots(api, tmp_path, monke
     owner = tmp_path / 'owner'
     register(api[0](owner))
     runner = script_runner.ScriptRunner(owner, use_sandbox=True)
-    with runner._prepare('collect', {}, 10, None, None):
+    with runner._prepare('collect', {}, 10, None):
         pass
     assert len(captured_specs) == 1
     assert releases_rt.resolve(strict=False) in captured_specs[0].public_read_roots
@@ -413,10 +413,10 @@ def test_sec_f_prepare_projects_gateway_ports(api, tmp_path, monkeypatch, restri
     owner = tmp_path / 'owner'
     register(api[0](owner))
     runner = script_runner.ScriptRunner(owner, restrict_to_roots=restricted, workspace_root=tmp_path)
-    with runner._prepare('collect', {}, 10, None, network) as prepared:
+    with runner._prepare('collect', {}, 10, network) as prepared:
         assert captured[0].deny_gateway_ports == ((65431,) if network else ())
         if restricted:
-            cfg = json.loads(prepared[2][2]['MY_AGENT_SCRIPT_GUARD_JSON'])
+            cfg = json.loads(prepared[1][2]['MY_AGENT_SCRIPT_GUARD_JSON'])
             assert cfg.get('denied_ports') == [65431]
 
 
@@ -441,7 +441,7 @@ def test_sec_f_prepare_excludes_workspace_ancestors(api, tmp_path, monkeypatch):
     owner = tmp_path / 'owner'
     register(api[0](owner))
     runner = script_runner.ScriptRunner(owner, restrict_to_roots=True, workspace_root=tmp_path)
-    with runner._prepare('collect', {}, 10, None, False):
+    with runner._prepare('collect', {}, 10, False):
         assert owner.resolve() in captured[0].write_scope_denied_roots
         assert all(not tmp_path.resolve().is_relative_to(root) for root in captured[0].write_scope_denied_roots)
     canonical_owner = tmp_path / 'agent_home' / 'owners' / 'local' / 'main'
@@ -450,7 +450,7 @@ def test_sec_f_prepare_excludes_workspace_ancestors(api, tmp_path, monkeypatch):
     canonical_runner = script_runner.ScriptRunner(
         canonical_owner, restrict_to_roots=True, workspace_root=canonical_owner / 'workspace'
     )
-    with canonical_runner._prepare('collect', {}, 10, None, False):
+    with canonical_runner._prepare('collect', {}, 10, False):
         assert canonical_owner.resolve() in captured[1].private_read_roots
         assert (tmp_path / 'agent_home' / 'owners').resolve() in captured[1].private_read_roots
 

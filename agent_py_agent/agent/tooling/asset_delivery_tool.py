@@ -112,7 +112,7 @@ class AssetDeliveryTool(BaseTool):
         {'type': 'object', 'required': ['action'], 'additionalProperties': False, 'properties': {
             'action': {'type': 'string', 'enum': _ACTIONS,
                 'description': 'reject 拒收，blocklist 管屏蔽名单'},
-            'asset_kind': {'type': 'string', 'enum': ['workflow', 'script', 'monitor', 'skill'],
+            'asset_kind': {'type': 'string', 'enum': ['script', 'monitor', 'skill'],
                 'description': 'preview、send、toggle 必填'},
             'asset_id': {**_ID, 'description': '同 asset_kind，填本人资产 ID'},
             'delivery_id': {**_ID, 'description': 'accept、reject 用来件单号'},
@@ -162,22 +162,6 @@ class AssetDeliveryTool(BaseTool):
         _identity(owner_id)
         self.owner_id = owner_id
         self.service = AssetDeliveryService(root_dir)
-
-    def workflow_review_precondition_action(self, arguments):
-        """纯投影送审所需的原preview调用，交原ActionPolicy核只读权限，不读取资产。"""
-        if arguments.get('action') != 'send':
-            return None
-        return {'action': 'preview', 'asset_kind': arguments['asset_kind'], 'asset_id': arguments['asset_id'],
-            'include_dependencies': arguments.get('include_dependencies', True),
-            'allow_secret_placeholder_replace': arguments.get('allow_secret_placeholder_replace', False)}
-
-    def workflow_review_precondition(self, arguments):
-        """宿主核过投影preview权限后调用；复用原读入口且Owner只取工具绑定。"""
-        read_arguments = self.workflow_review_precondition_action(arguments)
-        if read_arguments is None:
-            return None
-        preview = dispatch_delivery_action(self.service, self.owner_id, read_arguments)
-        return {'expected_bundle_sha256': preview['bundle_sha256']}
 
     # LLM: claim前纯校验，不能让非法条件参数先创建配额锁、目录或发件记录。
     # 函数用途: 验证封闭Schema和各动作必填项。

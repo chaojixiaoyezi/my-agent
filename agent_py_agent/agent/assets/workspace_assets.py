@@ -169,9 +169,9 @@ def _read_lock_file(root, parts, root_lock):
 # 函数用途: 为明确来源构造无IO的脚本或工作流只读视图。
 def _store_view(root, kind):
     from .script_store import ScriptStore
-    from .workflow_store import WorkflowStore
+    from .workflow_store import _LegacyView
 
-    cls = ScriptStore if kind == 'script' else WorkflowStore
+    cls = ScriptStore if kind == 'script' else _LegacyView
     view = object.__new__(cls)
     view.owner_home, view.collection, view.filename = root, kind + 's', kind + '.json'
     view._read_only, view.is_admin, view._global_roots, view.workspace_root = True, False, (), None
@@ -184,9 +184,7 @@ def _store_records(root, kind, *, requested=None, excluded=()):
     view = _store_view(root, kind)
     with view._locked():
         values = ({requested: view._get(requested)} if requested is not None else view._local_records(excluded))
-        return [value if kind == 'script' else value.descriptor.to_dict() | {
-            'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
-            for value in values.values() if value is not None]
+        return [value for value in values.values() if value is not None]
 
 
 # 函数用途: 把一行资产记录脱敏为目录行：去掉代码、入口、步骤与正文，其余字段走统一脱敏口。
@@ -378,7 +376,7 @@ def publish_asset_catalog(root, previous_marker, changes):
                         if value is None:
                             rows.pop(asset_id, None)
                         else:
-                            rows[asset_id] = _list_record(kind, value)
+                            rows[asset_id] = value
             _remember_catalog(root, kind, stamp, tuple(rows[key] for key in sorted(rows)), verified_at=verified_at)
         except (OSError, ValueError, TypeError) as exc:
             _LOGGER.warning('ASSET_CATALOG_PUBLISH_FAILED kind=%s error=%s; canonical commit is retained', kind,
@@ -390,13 +388,6 @@ def _collection_contains_only(root, kind, ids):
     directory = _verify_directory_beneath(root, (kind + 's',))
     with os.scandir(directory) as entries:
         return all(entry.name == '.assets.lock' or entry.name in ids for entry in entries)
-
-
-def _list_record(kind, value):
-    if kind == 'script':
-        return value
-    return value.descriptor.to_dict() | {'steps': [step.to_dict() for step in value.steps],
-                                         'body_markdown': value.body_markdown}
 
 
 # LLM: 来源事实由遍历根决定，覆盖任何正文伪造的作用域；scope_layer全局与source_scope内置分别展示。
@@ -492,7 +483,7 @@ class WorkspaceAssetOverlay:
         for _attempt in range(2):
             attempt_errors = [] if errors is not None else None
             initial = tuple(asset_generation_marker(root) for root, _layer in layers)
-            rows = [row for kind in _CATALOG_KINDS for row in (
+            rows = [row for kind in ('script',) for row in (
                 self._merged_catalog(layers, kind)
                 if attempt_errors is None else self._merged_catalog(layers, kind, errors=attempt_errors))]
             found = {}
@@ -869,7 +860,7 @@ def _read_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None
                 with view._locked():
                     locked_view = _store_view(root, kind)
                     locked_view._ids = lambda: list(names)
-                    batch_rows = [_list_record(kind, value)
+                    batch_rows = [value
                                   for value in locked_view._local_records(
                                       (), errors=batch_errors, failed_ids=batch_failed).values()
                                   if value is not None]
@@ -904,9 +895,7 @@ def _decode_store_texts(root, kind, names, texts, *, errors=None, failed_ids=Non
         return value
 
     view._ids, view._text = (lambda: list(names)), text
-    return [value if kind == 'script' else value.descriptor.to_dict() | {
-        'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
-        for value in view._local_records((), errors=errors, failed_ids=failed_ids).values() if value is not None]
+    return [value for value in view._local_records((), errors=errors, failed_ids=failed_ids).values() if value is not None]
 
 
 @contextmanager
@@ -1146,10 +1135,9 @@ def _validate_schedule(spec):
 # 函数用途: 完成单项描述符、语法及schema预检并生成canonical写入计划。
 def _prepare_item(item, scope, workspace):
     from .script_store import _script_options
-    from .workflow_store import WorkflowDefinition, with_workflow_step_refs
 
     descriptor, values, expected = _split_item(item)
-    if descriptor.kind in ('script', 'workflow'):
+    if descriptor.kind == 'script':
         from .asset_metadata import normalize_member_of, normalize_trigger_matchers
         metadata = dict(descriptor.metadata)
         for key, normalize in (('member_of', normalize_member_of), ('trigger_matchers', normalize_trigger_matchers)):
@@ -1169,12 +1157,7 @@ def _prepare_item(item, scope, workspace):
         updates = {('scripts', identifier, options['entrypoint']): values['code']}
         metadata = ('scripts', identifier, 'script.json')
     elif kind == 'workflow':
-        definition = with_workflow_step_refs(WorkflowDefinition.from_any({'descriptor': descriptor.to_dict(), **values}))
-        descriptor = definition.descriptor
-        payload = descriptor.to_dict() | {'steps': [step.to_dict() for step in definition.steps],
-                                          'body_markdown': definition.body_markdown}
-        updates = {('workflows', identifier, 'WORKFLOW.md'): definition.body_markdown or None}
-        metadata = ('workflows', identifier, 'workflow.json')
+        raise ValueError('旧工作流引擎已退役，未写入。请改用固定脚本和监控。')
     elif kind == 'skill':
         updates = _skill_files(descriptor, values)
         metadata, payload = ('skills', identifier, 'skill_meta.json'), descriptor.to_dict()
@@ -1337,20 +1320,12 @@ def _put_text(root, parts, content):
         write_text_atomic_beneath(root, parts, content)
 
 
-# LLM: 先undo再发表资产/job/due；含资产历史义务或v2的耐久提交决定之后只补账，不回滚canonical。
+# LLM: 先undo再发表资产/job/due；旧版资产批次和调度批次都按持久提交位恢复，提交后只补调度账与引用索引。
 # 函数用途: 执行两阶段批量提交，成功时删除暂存和undo才返回。
 def _commit_staged(root, entries, journal, *, admission=None):
     from .script_store_support import apply_scheduler_batch
 
     _decode_journal(_json(journal))
-    from ..workflows.reference_index import mark_pending
-
-    # 批量正文也可能给既有定义增加依赖；必须在第一份canonical发表前留下待确认凭据。
-    for entry in entries:
-        parts = entry['parts']
-        if len(parts) == 3 and parts[0] == 'workflows' and parts[2] == 'workflow.json':
-            _verify_directory_beneath(root, ('workflows',), create=True)
-            mark_pending(_store_view(root, 'workflow'), parts[1])
     write_text_atomic_beneath(root, (_BATCH_FILE,), _json(journal))
     try:
         for entry in entries:
@@ -1365,11 +1340,11 @@ def _commit_staged(root, entries, journal, *, admission=None):
             _put_text(root, parts, entry['content'])
         apply_scheduler_batch(root, journal.get('scheduler_jobs', {}), journal.get('scheduler_runs', {}),
             admission=admission, history=journal.get('scheduler_history', ()))
-        if journal['schema_version'] == 'asset_batch.v2' or journal.get('asset_history'):
+        if journal['schema_version'] == 'asset_batch.v2' or 'asset_history' in journal:
             journal = {**journal, 'committed': True}
             write_text_atomic_beneath(root, (_BATCH_FILE,), _json(journal))
-        if _finish_batch(root, journal, admission=admission):
-            _note_batch_changes(root, entries)
+        _finish_batch(root, journal, admission=admission)
+        _note_batch_changes(root, entries)
     except BaseException:
         current = _text(root, (_BATCH_FILE,), limit=_BATCH_LIMIT)
         decided = _decode_journal(current) if current is not None else journal
@@ -1378,7 +1353,7 @@ def _commit_staged(root, entries, journal, *, admission=None):
         raise
 
 
-# LLM: 已提交决定不可undo；IO或未知回执保留journal并按脚本优先重试，确定性失败由单资产证据承接，不占根事务。
+# 已提交的旧批次继续补调度历史，忽略旧版本发布义务。
 # 函数用途: 幂等补齐已提交批量的取消历史，再清阶段文件和事务记录。
 def _finish_batch(root, journal, *, admission=None):
     from ..common.json_io import append_private_jsonl_records
@@ -1394,22 +1369,8 @@ def _finish_batch(root, journal, *, admission=None):
             admission.check([OwnerQuotaChange(repo.history_path, size, append=True)])
         if history:
             append_private_jsonl_records(repo.history_path, history)
-    for item in journal.get('asset_history', []):
-        view = _store_view(root, item['kind'])
-        view._read_only = False
-        receipt = view._history_notify('save', payload=item['payload'], previous=item['previous'], updates=item['updates'])
-        if receipt is None or (receipt.get('recorded') is not True and receipt.get('retryable', True)):
-            return False
-    from ..workflows.reference_index import publish_committed
-
-    for entry in journal['entries']:
-        parts = entry['parts']
-        if len(parts) == 3 and parts[0] == 'workflows' and parts[2] == 'workflow.json':
-            view = _store_view(root, 'workflow')
-            publish_committed(view, parts[1], view._get(parts[1]))
     _clean_stages(root, journal['entries'])
     unlink_file_beneath(root, (_BATCH_FILE,))
-    return True
 
 
 # LLM: 仅清理本事务记录中的安全暂存叶，既有文件也须为单链接普通文件；不递归删除用户资源。
@@ -1513,8 +1474,7 @@ def _recover_batch(root):
         if journal.get('committed'):
             if journal['schema_version'] == 'asset_batch.v2':
                 _sync_batch_scheduler(root)
-            if not _finish_batch(root, journal):
-                raise OSError('asset batch publication remains pending')
+            _finish_batch(root, journal)
         else:
             _restore_batch(root, entries, journal.get('scheduler_jobs'), journal.get('scheduler_runs'))
     if journal.get('committed'):
@@ -1549,25 +1509,11 @@ def commit_asset_batch(items, *, scope='owner', workspace_root=None, owner_home)
         with _canonical_locks(root, [parts for plan in plans for parts in plan['updates']]):
             _finalize_plans(root, plans)
             entries, journal = _batch_entries(root, plans)
-            if scope == 'owner':
-                from .version_hook import protect_preimage
-                obligations = []
-                for plan in sorted(plans, key=lambda item: item['descriptor'].kind != 'script'):
-                    kind = plan['descriptor'].kind
-                    if kind not in ('script', 'workflow'):
-                        continue
-                    view = _store_view(root, kind)
-                    view._read_only = False
-                    protect_preimage(view, view._read(plan['descriptor'].id))
-                    previous = {entry['parts'][-1]: entry['previous'] for entry in entries
-                                if tuple(entry['parts'][:2]) == tuple(plan['metadata'][:2])}
-                    updates = {parts[-1]: content for parts, content in plan['updates'].items()}
-                    obligations.append({'kind': kind, 'id': plan['descriptor'].id,
-                        'payload': plan['payload'], 'previous': previous, 'updates': updates})
-                if obligations:
-                    journal.update(asset_history=obligations, committed=False)
-                    if len(_json(journal).encode('utf-8')) > _BATCH_LIMIT:
-                        raise ValueError('批量历史恢复记录超过安全预算')
+            if scope == 'owner' and any(plan['descriptor'].kind == 'script' for plan in plans):
+                # 旧版 v1 通过这两个键识别已提交的批次。空列表保留崩溃恢复语义，无需补发任何快照。
+                journal.update(asset_history=[], committed=False)
+                if len(_json(journal).encode('utf-8')) > _BATCH_LIMIT:
+                    raise ValueError('批量恢复记录超过安全预算')
             _commit_staged(root, entries, journal)
             result['items'] = [plan['descriptor'].to_dict() for plan in plans]
     return result
@@ -1630,7 +1576,7 @@ def promote_to_owner(asset_kind, asset_id, *, workspace_root, owner_home, expect
     if asset_kind == 'script':
         item.update({key: record[key] for key in ('code', 'entrypoint', 'interpreter', 'timeout_seconds')})
     elif asset_kind == 'workflow':
-        item.update(steps=record['steps'], body_markdown=record.get('body_markdown', ''))
+        raise ValueError('旧工作流引擎已退役，未发布。请改用固定脚本和监控。')
     elif asset_kind == 'skill':
         item.update(body_markdown=record['body_markdown'], files=resources)
     else:

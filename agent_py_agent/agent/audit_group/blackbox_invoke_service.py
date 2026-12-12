@@ -45,7 +45,7 @@ class AuditGroupBlackboxInvokeService:
     def invoke_asset(self, caller_owner, *, source_owner, asset_type, asset_id,
                      expected_revision=None, inputs=None, rule_id="", timeout_s=30.0):
         asset_type, asset_id, rule_id = normalize_asset_reference(asset_type, asset_id, rule_id)
-        if asset_type not in {"script", "skill", "workflow", "monitor"}:
+        if asset_type not in {"script", "skill", "monitor"}:
             raise AuditGroupError("AUDIT_GROUP_ASSET_NOT_INVOCABLE", status_code=400)
         if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or not 0 < timeout_s <= 3600:
             raise AuditGroupError("INVALID_TIMEOUT", status_code=400)

@@ -40,24 +40,14 @@ def v2_action_specs():
         _spec("conversations.threads.workspace.switch", "write", "threads.manage",
               closed({**thread, **workspace}, {"expected_revision": target["expected_revision"]}), "thread workspace"),
         _spec("assets.workspace.list", "read", "read", closed({}, {**workspace, **thread,
-              "kind": {"enum": ["all", "skill", "script", "workflow", "monitor"], "default": "all"}}),
+              "kind": {"enum": ["all", "skill", "script", "monitor"], "default": "all"}}),
               "thread_if_present workspace"),
         _spec("assets.workspace.promote", "write", "assets.write", closed({**workspace,
-              "asset_kind": {"enum": ["skill", "script", "workflow", "monitor"]}, "asset_id": id_schema()},
+              "asset_kind": {"enum": ["skill", "script", "monitor"]}, "asset_id": id_schema()},
               {"expected_revision": target["expected_revision"]}), "workspace asset"),
         _spec("conversations.threads.fork", "write", "threads.manage",
               closed({"source_thread_id": id_schema()}, {"up_to_message_id": id_schema(),
                      "source_message_id": id_schema(), "title": text(120), **workspace}), "source_thread workspace"),
-        _spec("datasources.list", "read", "datasources.read", closed({}, workspace), "workspace datasource"),
-        _spec("datasources.save", "write", "datasources.write", closed({"spec": {"type": "object"}},
-              {"secret": {"type": "object"}, **target, "expected_revision": integer(2**63 - 1, 0)}), "workspace datasource"),
-        _spec("datasources.test", "read", "datasources.read",
-              closed({"datasource_id": id_schema()}, workspace), "workspace datasource"),
-        _spec("datasources.schema.inspect", "read", "datasources.read",
-              closed({"datasource_id": id_schema()}, workspace), "workspace datasource"),
-        _spec("datasources.migrate", "write", "datasources.write",
-              closed({"source_id": id_schema(), "target_spec": {"type": "object"}},
-                     {**workspace, "mode": {**text(64, 1), "default": "prepare_and_validate"}}), "workspace datasource"),
         _spec("conversations.turns.search", "read", "chat.history", closed({}, {
               "query": {**text(512), "default": ""}, **workspace,
               "thread_ids": {"type": "array", "items": id_schema(), "minItems": 1, "maxItems": 100, "uniqueItems": True},
@@ -65,7 +55,7 @@ def v2_action_specs():
               "limit": {**integer(100, 1), "default": 50}, "cursor": {**integer(2**31 - 1), "default": 0}}), "threads workspace"),
         _spec("assets.extract.from_turns.propose", "write", "chat.history assets.write",
               closed({"turn_refs": turn_refs_schema()}, {**workspace, "scope": target["scope"],
-                     "target_types": {"type": "array", "items": {"enum": ["all", "skill", "script", "workflow", "monitor"]},
+                     "target_types": {"type": "array", "items": {"enum": ["all", "skill", "script", "monitor"]},
                                       "minItems": 1, "maxItems": 5, "uniqueItems": True},
                      "title_hint": {**text(120), "default": ""}}), "threads workspace"),
         _spec("assets.extract.from_turns.get", "read", "read chat.history", closed(proposal), "proposal"),
@@ -81,7 +71,6 @@ def v2_action_specs():
         _spec("recorder.sessions.compile", "write", "recorder.control assets.write", closed(recording, {
               **workspace, "scope": target["scope"], "script_id": id_schema(), "title": text(120),
               "parameter_overrides": {"type": "object"}, "save_to_store": {"type": "boolean", "default": False},
-              "generate_workflow": {"type": "boolean", "default": False},
               "generate_skill": {"type": "boolean", "default": False}}), "recording workspace asset"),
         _spec("processes.background.list", "read", "tasks.read",
               closed({}, {**thread, "active_only": {"type": "boolean", "default": False}}), "thread_if_present process"),
@@ -93,7 +82,7 @@ def v2_action_specs():
 # LLM: Owner字段是待核选择器而非权限；发送身份只能由Host绑定，接受不开放自动开启。
 # 函数用途: 声明九个投递动作及有界闭合参数。
 def delivery_action_specs():
-    kind = {"enum": ["workflow", "monitor", "script", "skill"]}
+    kind = {"enum": ["monitor", "script", "skill"]}
     root = {"root_asset_kind": kind, "root_asset_id": id_schema()}
     asset = {"asset_kind": kind, "asset_id": id_schema()}
     delivery = {"delivery_id": id_schema()}
@@ -135,7 +124,7 @@ def managed_action_specs():
                               **{name: {"type": ["boolean", "null"]} for name in force_aliases}})
     force_policy["anyOf"] = [{"required": [name], "properties": {name: {"type": "boolean"}}} for name in force_aliases]
     scope = "public_only admin_owned"
-    kind = {"enum": ["workflow", "monitor", "script", "skill"]}
+    kind = {"enum": ["monitor", "script", "skill"]}
     asset = {"asset_kind": kind, "asset_id": id_schema()}
     return [
         _spec("users.managed.overview.get", "read", "read users.read", closed({}, target), scope),

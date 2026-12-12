@@ -12,7 +12,6 @@ import pytest
 
 from agent_py_agent.agent.assets import browser_recorder as recorder
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition
 
 
 # LLM: 所有URL都是离线样本，不代表外部连通性已验证。
@@ -84,7 +83,7 @@ def test_compiler_escapes_injection_and_resolves_parameters(tmp_path):
     malicious = "'); __import__('pathlib').Path('PWNED').touch(); #\n"
     session = stopped(tmp_path, [{'action_type': 'fill', 'selector': malicious, 'value': malicious, 'param_name': 'keyword'},
                                  {'action_type': 'select', 'selector': '#region', 'value': 'CN', 'param_name': 'region'}])
-    compiled = recorder.compile_recording_to_script(tmp_path, recording_id=session['recording_id'], generate_workflow=True, generate_skill=True)
+    compiled = recorder.compile_recording_to_script(tmp_path, recording_id=session['recording_id'], generate_skill=True)
     assert isinstance(compiled, dict)
     spec = compiled['script_spec']
     ast.parse(spec['entry_source'])
@@ -96,7 +95,6 @@ def test_compiler_escapes_injection_and_resolves_parameters(tmp_path):
     assert result['planned_steps'][1]['value'] == 'new value'
     assert result['planned_steps'][2]['value'] == 'US'
     assert 'example.test' in json.dumps(spec['access_contract']['network_targets'])
-    WorkflowDefinition.from_any(compiled['workflow_spec'])
     assert compiled['skill_markdown'].startswith('---\n')
     assert recorder.get_recording_session(tmp_path, session['recording_id']) == session
 
@@ -373,8 +371,8 @@ def test_compile_preview_is_read_only_and_keeps_session(tmp_path, monkeypatch, o
     monkeypatch.setattr(recorder, '_record_lock', forbidden)
     monkeypatch.setattr(recorder, '_write_record', forbidden)
     result = recorder.compile_recording_to_script(tmp_path, recording_id=session['recording_id'],
-        generate_workflow=True, generate_skill=True, **options)
-    assert result['script_spec'] and result['workflow_spec'] and result['skill_markdown']
+        generate_skill=True, **options)
+    assert result['script_spec'] and result['skill_markdown']
     assert recorder.get_recording_session(tmp_path, session['recording_id']) == session
     assert snapshot() == before
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..plugin_host.errors import HostAPIError
-from .v13_w9_datasources import w9_list, w9_now, w9_page, w9_write
+from .v13_w9_common import w9_list, w9_now, w9_page, w9_write
 
 
 # LLM: 只公开 hostname；路径、查询、端口和 URL 内用户名密码永不进入投影。

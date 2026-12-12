@@ -1277,7 +1277,7 @@ def test_recovery_notifies_actor_after_original_transition_exit(lane, monkeypatc
 
 DENIED_ACTIONS = {
     'background_agents.messages.send', 'tasks.submit', 'tasks.assign', 'tasks.follow_up',
-    'workflows.run', 'workflow_runs.resume', 'subagents.messages.send',
+    'subagents.messages.send',
     'background_agents.resume', 'background_agents.restore',
 }
 PAYLOADS = {
@@ -1285,8 +1285,6 @@ PAYLOADS = {
     'tasks.submit': {'space_id': 'unstarted-space', 'instruction': 'work'},
     'tasks.assign': {'agent_id': 'unstarted-agent', 'space_id': 'unstarted-space', 'instruction': 'work'},
     'tasks.follow_up': {'task_id': 'unstarted-task', 'instruction': 'work'},
-    'workflows.run': {'workflow_ref': 'unstarted-workflow'},
-    'workflow_runs.resume': {'workflow_run_id': 'unstarted-workflow-run'},
     'subagents.messages.send': {'run_id': 'unstarted-run', 'text': 'work'},
     'background_agents.resume': {'agent_id': 'unstarted-agent'},
     'background_agents.restore': {'agent_id': 'unstarted-agent'},
@@ -1302,7 +1300,7 @@ def test_plugin_execution_is_unready_http_direct_and_live_context(production_hos
         production_call(production_host, 'users.local.create', {'user_id': 'alice'}, key='r2-create-alice-key', status=201)
     authorized = scoped_authorized(production_host, 'business.' + action,
         {**PAYLOADS[action], **({'expected_revision': 1} if action in {
-            'background_agents.resume', 'background_agents.restore', 'workflow_runs.resume'} else {})},
+            'background_agents.resume', 'background_agents.restore'} else {})},
         user='alice' if 'execute' in authorized_caps(action) else None, key='r2-refused-' + action.replace('.', '-'))
     before = _owner_tree(owner.root)
     assert backend.ready('business.' + action) is False

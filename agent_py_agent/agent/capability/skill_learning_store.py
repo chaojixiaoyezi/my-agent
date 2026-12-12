@@ -663,7 +663,7 @@ class SkillLearningStore:
         overflow = self.overflow_requests()
         if not hot and not overflow:
             return []
-        surviving, _superseded = self._classify_requests([*hot, *overflow])
+        surviving, _superseded, _retired = self._classify_requests([*hot, *overflow])
         if hot_only:
             return [path for path in surviving if path.parent == self.requests_dir][:MAX_PENDING_REQUESTS]
         return surviving[:MAX_PENDING_REQUESTS] if hot and not include_overflow else surviving
@@ -673,12 +673,13 @@ class SkillLearningStore:
     def _needs_recovery_or_refill(self) -> bool:
         hot = self._request_paths("requests")
         overflow = self.overflow_requests()
-        surviving, superseded = self._classify_requests([*hot, *overflow])
-        return bool(superseded) or hot != surviving[:MAX_PENDING_REQUESTS]
+        surviving, superseded, retired = self._classify_requests([*hot, *overflow])
+        return bool(superseded) or [path for path in hot if path not in retired] != surviving[:MAX_PENDING_REQUESTS]
 
     # LLM: 只读同文件/同键及可替代上下文；复用入队的同一比较器核轨迹与合并关系，不把相异任务误去重。
     # 函数用途: 识别最新材料及崩溃遗留旧副本，不为发现写盘或建立另一索引。
-    def _classify_requests(self, paths: list[Path], *, deadline: float | None = None) -> tuple[list[Path], list[Path]]:
+    def _classify_requests(self, paths: list[Path], *, deadline: float | None = None) -> tuple[list[Path], list[Path], set[Path]]:
+        retired: set[Path] = set()
         ordered = sorted(paths, key=lambda item: (item.name, 0 if item.parent.name == "requests" else 1))
         seen_names: set[str] = set()
         seen_keys: set[str] = set()
@@ -697,6 +698,10 @@ class SkillLearningStore:
                 if observed.status != "missing":
                     surviving.append((path, False))
                 continue
+            # 旧版演进专用请求既不能消费，也不能当成重复项清掉或随队列回填。
+            if payload.get("asset_evolution_only") is True or payload.get("asset_evolution_run_id"):
+                retired.add(path)
+                continue
             req_key = str(payload["request_key"])
             if path.name in seen_names or req_key in seen_keys or any(
                 _mergeable_requests(payload, kept) for kept in kept_payloads
@@ -709,7 +714,7 @@ class SkillLearningStore:
             surviving.append((path, True))
         # 同名副本先处理未核验的一份，避免健康副本收尾时删掉仍不明的原件。
         surviving.sort(key=lambda item: (item[0].name, item[1]))
-        return [path for path, _readable in surviving], superseded
+        return [path for path, _readable in surviving], superseded, retired
 
     # LLM: 保持13位毫秒前缀文件名协议；同一毫秒突发入队时按既有最大前缀递增1，确保文件名严格单调体现FIFO。
     # 函数用途: 为新入队请求生成严格单调递增的请求文件名。
@@ -726,9 +731,10 @@ class SkillLearningStore:
         if lesson_ref and self._reconcile_lesson_completion_locked(request) is not None:
             return "consumed", None
         options = {} if deadline is None else {"deadline": deadline}
-        self._recover_requests_locked(**options)
+        retired = self._recover_requests_locked(**options)
         check_io_deadline(deadline)
-        pending, overflow = self._request_paths("requests"), self.overflow_requests()
+        pending = [path for path in self._request_paths("requests") if path not in retired]
+        overflow = [path for path in self.overflow_requests() if path not in retired]
         all_paths = [*pending, *overflow]
         if request.get('completion_ref') and not lesson_ref:
             for path in all_paths:
@@ -746,7 +752,7 @@ class SkillLearningStore:
         if any(path.name.endswith(f"-{key}.json") for path in all_paths):
             return "duplicate", None
         check_io_deadline(deadline)
-        name = self._next_request_name(key, all_paths)
+        name = self._next_request_name(key, [*all_paths, *retired])
         if len(pending) >= MAX_PENDING_REQUESTS:
             match = next((path for path in all_paths if self._same_request_context(path, request)), None)
             if match is not None:
@@ -802,12 +808,12 @@ class SkillLearningStore:
 
     # LLM: 在持state锁内清理中断遗留的被替代旧文件，并将全局FIFO最老20条维持在requests/、其余维持在requests_overflow/。
     # 函数用途: 收敛跨区合并中断状态并按全局FIFO补齐热队列，杜绝溢出饿死。
-    def _recover_requests_locked(self, *, deadline: float | None = None) -> None:
+    def _recover_requests_locked(self, *, deadline: float | None = None) -> set[Path]:
         all_paths = [*self._request_paths("requests"), *self.overflow_requests()]
         if not all_paths:
-            return
+            return set()
         options = {} if deadline is None else {"deadline": deadline}
-        surviving, superseded = self._classify_requests(all_paths, **options)
+        surviving, superseded, retired = self._classify_requests(all_paths, **options)
         for old_path in superseded:
             check_io_deadline(deadline)
             if old_path.parent.name in ("requests", "requests_overflow"):
@@ -832,6 +838,7 @@ class SkillLearningStore:
                     except (OSError, UnicodeError):
                         # 单条暂不可移动时，后续记录仍可由两区队列投影消费。
                         continue
+        return retired
 
     # LLM: 请求路径必须是本owner两个固定目录的单个宿主文件名，拒绝外部路径、遍历段及任意目录。
     # 函数用途: 将可信队列路径转换为nofollow读写使用的相对分量。
@@ -1546,7 +1553,7 @@ class SkillLearningStore:
         registry = self._prepare_clean_registry_locked(registry, now=now)
         restored, _, _ = self._checked_restore_target_locked(registry, target)
         current = registry.skills.get(victim)
-        if (current is None or owner_layout_exempt(current) or current.maintenance.get("pinned") is True
+        if (current is None or owner_layout_exempt(current)
                 or current.maintenance.get("ownership") in {"unknown", "user_modified"}
                 or current.maintenance.get("state") in {"archived", "disabled"}):
             raise SkillLearningStoreError(CODE_EVIDENCE_INCOMPLETE, detail={"skill_name": victim})
@@ -2284,7 +2291,6 @@ class SkillLearningStore:
                             "state": "trial",
                             "quality": "trial",
                             "quality_basis": "trial_unproven",
-                            "pinned": False,
                             "baseline_at": float(op.get("created_at") or ts),
                             "independent_uses": 0,
                             "independent_uses_coverage": "exact",
@@ -3144,7 +3150,7 @@ def _prepared_lifecycle_operation(
 
 def publication_record_digest(record: LearnedSkill) -> str:
     payload = record.to_record()
-    # 固定与撤销固定不改变发布正文，可随升级后的登记一并保留。
+    # 与旧版未决发布使用同一摘要，忽略已退役字段。
     payload["maintenance"].pop("pinned", None)
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
