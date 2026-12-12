@@ -289,3 +289,27 @@ def test_regression_guard_projection_and_ready_reconcile_syscalls(tmp_path: Path
     ro_connects[0] = 0
     request_ready_index.reconcile_ready_slice(gw_paths.inbox, stale_names=(leaf.name,))
     assert ro_connects[0] == 1, f"expected 1 read_only projection open on stable-dir reconcile, got {ro_connects[0]}"
+
+
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_ready_prefetch_upgrades_v3_without_managed_coverage(tmp_path, owner_kind):
+    """旧版 v3 已有 backoff_v2，但尚未引入受管目录覆盖表。"""
+    paths = gateway_paths_from_root(_owner_root(tmp_path, owner_kind) / "gateway")
+    request_worker.ensure_gateway_folders(paths)
+    db_path = request_ready_index._database(paths.inbox)
+    with private_projection_connection(db_path) as db:
+        request_ready_index._initialize(db)
+        db.execute("DROP TABLE ready_managed_coverage")
+    user = "local/main" if owner_kind == "local" else "providers/feishu/users/ou_synth_cut2"
+    request = {"id": "sample", "kind": "ask", "status": "pending", "user_id": user, "created_at": 1.0}
+    leaf = paths.inbox / "sample.json"
+    leaf.write_text(json.dumps(request), encoding="utf-8")
+
+    for _ in range(20):
+        if not request_ready_index.reconcile_ready_slice(paths.inbox):
+            break
+    else:
+        pytest.fail("legacy ready index did not settle")
+    assert request_ready_index.select_ready_requests(paths.inbox).candidates == ((leaf, request),)
+    with private_projection_connection(db_path, read_only=True) as db:
+        assert request_ready_index._managed_directory_chains(db) == ()

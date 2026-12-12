@@ -972,22 +972,26 @@ def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, n
             with _ready_page_snapshot(db_path, budget) as db:
                 if db.execute("PRAGMA user_version").fetchone() == (3,):
                     page = _ready_page_rows(db, current, now, has_hints, limit)
+                    sweep, audit, dirty, audit_names, settled = page
+                    scan_start = not settled and _needs_ready_scan_start(sweep, audit, current, now)
                     if _has_backoff_extension(db) and projection_uses_wal(db):
-                        sweep, audit, dirty, audit_names, settled = page
-                        if not settled:
-                            scan, cookie, complete = sweep
-                            stamp = scan.partition("|")[0]
-                            rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
-                            if complete and stamp == current and not rescan:
+                        if not scan_start:
+                            if not settled and sweep[2]:
                                 names = tuple(dict.fromkeys((*hint_names, *dirty, *audit_names)))
                                 if names:
                                     with segment_stage("row_lookup"):
                                         prefetched_rows = _query_ready_rows(db, names)
                                 else:
                                     prefetched_rows = {}
-                            elif _needs_ready_scan_start(sweep, audit, current, now):
-                                chains = _managed_directory_chains(db)
-                        return (*page, False, chains, prefetched_rows)
+                            return (*page, False, None, prefetched_rows)
+                        # 旧 v3 已有退避扩展却没有覆盖表，仅在需要预取链时才核对。
+                        if db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ready_managed_coverage'"
+                        ).fetchone() is not None:
+                            return (*page, False, _managed_directory_chains(db), None)
+                    if scan_start:
+                        # 经原维护写门补表后，页和链必须一起重读。
+                        page = None
         except ProjectionReadUnavailableError as exc:
             if exc.reason != "sqlite_hot_journal":
                 raise
@@ -1237,8 +1241,7 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     scan, cookie, complete = sweep
     stamp = scan.partition("|")[0]
     # 受管链无法区分恰好夹在规范写入采样窗口内的外部写入，下一轮审计重扫原目录。
-    rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
-    if (complete and (stamp != current or rescan)) or (not complete and not cookie):
+    if _needs_ready_scan_start(sweep, audit, current, now):
         scan, cookie, complete = _ready_scan_start(inbox, current, budget.deadline, chains=chains), "", False
         stamp = current
     budget.check("discover")
