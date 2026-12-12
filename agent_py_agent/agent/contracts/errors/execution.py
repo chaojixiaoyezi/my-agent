@@ -2726,12 +2726,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     _error_entry(
-        code='SOURCE_REPORT_MISSING',
-        category='source',
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
-    ),
-    _error_entry(
         code='SOURCE_ROUTE_AMBIGUOUS',
         category='source',
         action=RecoveryAction.MANUAL_REVIEW,

@@ -359,7 +359,6 @@ def save_workflow_definition(
     from pathlib import Path
 
     from .descriptor import asset_descriptor_from_definition, clean_json
-    from .script_store import ScriptStore
     from .workflow_package_template import WorkflowTemplateError
     from .workflow_store import (
         WorkflowDefinition,
@@ -394,14 +393,6 @@ def save_workflow_definition(
         definition,
         descriptor=replace(definition.descriptor, metadata=metadata, owner_id=owner_id),
     )
-    script_store = ScriptStore(home)
-    bindings = {}
-    for step in definition.steps:
-        if step.script_id:
-            script = script_store.get_script(step.script_id)
-            if script is not None:
-                bindings[step.script_id] = script.get('descriptor', {}).get('data_sources', ())
-    definition = with_workflow_step_refs(definition, script_datasources=bindings or None)
     note = (
         monitor_content_update_note(home, 'workflow', workflow_id)
         if previous is not None and workflow_content_changed(definition, previous)

@@ -23,7 +23,7 @@ from . import safe_asset_id
 
 ASSET_KINDS = ("monitor", "workflow", "script", "skill")
 SCHEMA_VERSION = "asset_descriptor.v1"
-REQUIRED_DEFINITION_KEYS = frozenset({'name', 'access_targets', 'data_sources', 'credential_refs', 'io_contract'})
+REQUIRED_DEFINITION_KEYS = frozenset({'name', 'access_targets', 'credential_refs', 'io_contract'})
 _TOKEN_METRICS = frozenset(('tokens', 'max_tokens', 'input_tokens', 'output_tokens', 'total_tokens',
                           'token_count', 'prompt_tokens', 'completion_tokens'))
 # 短sk-前缀也可能是locale或引用名；真实密钥形状由公共redactor统一识别。
@@ -163,7 +163,7 @@ class _Record:
     _FIELD_MOVES = {}
 
     # LLM: dataclass生成构造器调用本钩子；冻结实例只在初始化时归一字段。
-    # 函数用途: 校验并复制类型，拒绝负计数、空标识符和未知种类/评估决定。
+    # 函数用途: 校验并复制类型，拒绝负计数、空标识符和未知种类。
     def __post_init__(self):
         record_type = type(self)
         layout = _BUILTIN_FIELD_LAYOUTS.get(record_type)
@@ -171,11 +171,11 @@ class _Record:
         for name, read, normalize, path, write in normalizers:
             original = read(self)
             value = normalize(original, path)
-            if name in {"id", "source_id", "target_id", "candidate_id", "step_id"}:
+            if name in {"id", "target_id", "step_id"}:
                 safe_asset_id(value)
             if name in {"name", "credential_ref"} and not value.strip():
                 raise ValueError("资产名称或凭据引用不能为空")
-            if name in {"sample_count", "run_count", "consecutive_failures", "last_duration_ms"} and value is not None and value < 0:
+            if name in {"run_count", "consecutive_failures", "last_duration_ms"} and value is not None and value < 0:
                 raise ValueError("运行计数和耗时不能为负")
             if write is None:
                 object.__setattr__(self, name, value)
@@ -184,8 +184,6 @@ class _Record:
         if record_type is not AssetRefs:
             if isinstance(self, AssetDescriptor) and self.kind not in ASSET_KINDS:
                 raise ValueError("未知资产kind")
-            if isinstance(self, EvaluatedCandidate) and self.decision not in {"active", "ignored", "pending"}:
-                raise ValueError("descriptor.data_sources[].evaluated_candidates[].decision 只能是 active、ignored 或 pending")
         if isinstance(self, AssetRefs):
             for name, read in readers:
                 for value in (() if name == 'skill_dir' else read(self)):
@@ -260,27 +258,6 @@ def access_target_requires_network(target) -> bool:
     return (isinstance(kind, str) and kind.casefold() in kinds
             or isinstance(endpoint, str) and endpoint.casefold().startswith(
                 ('http://', 'https://', 'ws://', 'wss://', 'tcp://')))
-
-
-# LLM: 评估决定仅为active/ignored/pending，供调用方避免重复试查，不直接执行源切换。
-# 类用途: 保留新数据源的评估时间、原因和样本数。
-@dataclass(frozen=True)
-class EvaluatedCandidate(_Record):
-    candidate_id: str
-    decision: str
-    evaluated_at: str
-    reason: str = ""
-    sample_count: int = 0
-
-
-# LLM: query_scope是结构化JSON，候选评估独立于活跃查询范围；不调用目标系统。
-# 类用途: 定义查询源、范围和已评估新源。
-@dataclass(frozen=True)
-class DataSourceSpec(_Record):
-    source_id: str
-    system: str
-    query_scope: dict[str, object] = field(default_factory=dict)
-    evaluated_candidates: tuple[EvaluatedCandidate, ...] = ()
 
 
 # LLM: 仅持有不透明credential_ref及说明状态；所有文本字段先拒绝原始密钥，不加载真实凭据。
@@ -441,7 +418,8 @@ class AssetDescriptor(_Record):
     version: str = "1.0.0"
     owner_id: str = ""
     access_targets: tuple[AccessTarget, ...] = ()
-    data_sources: tuple[DataSourceSpec, ...] = ()
+    # 旧版要求这一列，并将其计入版本指纹。只保留 JSON，不解析为权限。
+    data_sources: tuple[dict[str, object], ...] = ()
     credential_refs: tuple[CredentialBindingRef, ...] = ()
     io_contract: IOContract = field(default_factory=IOContract)
     refs: AssetRefs = field(default_factory=AssetRefs)
@@ -491,7 +469,7 @@ class AssetDescriptor(_Record):
 def asset_descriptor_from_definition(data, asset_id, kind) -> AssetDescriptor:
     if not isinstance(data, dict):
         raise AssetDescriptorValidationError('descriptor', 'object', type(data).__name__, '{}')
-    data = {'id': asset_id, 'kind': kind, **data}
+    data = {'id': asset_id, 'kind': kind, 'data_sources': [], **data}
     for name in sorted(REQUIRED_DEFINITION_KEYS):
         if name not in data:
             expected = 'string' if name == 'name' else 'object' if name == 'io_contract' else 'array'

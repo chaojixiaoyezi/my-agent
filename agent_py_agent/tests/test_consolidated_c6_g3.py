@@ -17,7 +17,6 @@ from agent_py_agent.agent.assets.descriptor import (
     AssetDescriptor,
     AssetRefs,
     CredentialBindingRef,
-    DataSourceSpec,
     IOContract,
 )
 from agent_py_agent.agent.assets.monitor_adapter import (
@@ -73,7 +72,6 @@ from agent_py_agent.tests.test_v15_w7_replay_gate import InProcessReplayRunner
 def test_g4_every_descriptor_field_preserved(tmp_path):
     descriptor = AssetDescriptor('sample', 'script', 'Original title', summary='old', version='3.0.0',
         owner_id='owner-a', access_targets=(AccessTarget('http', 'https', 'https://example.invalid', 'GET'),),
-        data_sources=(DataSourceSpec('source', 'system', {'limit': 2}),),
         credential_refs=(CredentialBindingRef('credential-ref-opaque'),),
         refs=AssetRefs(skills=('skill-one',), workflows=('workflow-one',)),
         tags=('tag',), enabled=False, metadata={'trigger_matchers': {'monitor_ids': ['job48']},

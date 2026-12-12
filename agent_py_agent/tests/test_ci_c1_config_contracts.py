@@ -37,7 +37,6 @@ def test_invalid_idle_owner_backoff_reports_warning(raw):
     ("BOT_TOOL_BUDGET_EXCEEDED", "resource", False, RecoveryAction.CHANGE_STRATEGY),
     ("BOT_TOOL_DENIED", "permission", False, RecoveryAction.REQUEST_PERMISSION),
     ("COMMAND_ADMIN_REQUIRED", "permission", False, RecoveryAction.REQUEST_PERMISSION),
-    ("DATASOURCE_CONNECT_FAILED", "tool", False, RecoveryAction.CHANGE_STRATEGY),
     ("GATEWAY_RESTART_DRAINING", "state", True, RecoveryAction.RETRY),
     ("HOST_NOT_READY", "state", False, RecoveryAction.REPORT_BLOCKER),
     ("SCHEDULER_ASSET_RECOVERY_REQUIRED", "state", False, RecoveryAction.MANUAL_REVIEW),

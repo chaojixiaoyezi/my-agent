@@ -74,7 +74,6 @@ if os.environ.get('MY_AGENT_PORTAL_LEGACY_WORKBENCH') == '1':
         AccessTarget,
         AssetDescriptor,
         AssetRefs,
-        DataSourceSpec,
         IOContract,
     )
     from agent_py_agent.agent.assets.script_store import ScriptStore  # noqa: E402
@@ -547,9 +546,9 @@ class WorkbenchRuntime:
                     ),
                 ),
                 data_sources=(
-                    DataSourceSpec(
-                        "orders-mysql-primary",
-                        "mysql",
+                    dict(
+                        source_id="orders-mysql-primary",
+                        system="mysql",
                         query_scope={
                             "database": "mysql://10.20.1.15:3306/trade_orders",
                             "table": "trade_orders / payment_ledger",
@@ -560,9 +559,9 @@ class WorkbenchRuntime:
                             ],
                         },
                     ),
-                    DataSourceSpec(
-                        "risk-pg-warehouse",
-                        "postgresql",
+                    dict(
+                        source_id="risk-pg-warehouse",
+                        system="postgresql",
                         query_scope={
                             "database": "postgresql://10.20.2.28:5432/risk_dw",
                             "table": "risk_audit_events",
@@ -3374,10 +3373,10 @@ class WorkbenchRuntime:
 
             ui_assets_in = sc_in.get("assets") if isinstance(sc_in.get("assets"), list) else (sc_in.get("data_assets") or [])
             clean_ui_assets: list[dict[str, Any]] = []
-            data_sources: list[DataSourceSpec] = []
+            data_sources: list[dict[str, Any]] = []
             access_targets: list[AccessTarget] = []
-            existing_ds_map: dict[str, DataSourceSpec] = (
-                {ds.source_id: ds for ds in existing_desc.data_sources} if existing_desc else {}
+            existing_ds_map: dict[str, dict[str, Any]] = (
+                {ds["source_id"]: ds for ds in existing_desc.data_sources if ds.get("source_id")} if existing_desc else {}
             )
 
             for idx, as_raw in enumerate(ui_assets_in):
@@ -3416,11 +3415,11 @@ class WorkbenchRuntime:
                         parsed_secs.append(m_sec.group(1) if m_sec else q.lstrip("•*- ").strip())
                     q_scope["required_sections"] = parsed_secs
                 data_sources.append(
-                    DataSourceSpec(
+                    dict(
                         source_id=aid,
                         system=sys_name,
                         query_scope=q_scope,
-                        evaluated_candidates=prev_ds.evaluated_candidates if prev_ds else (),
+                        evaluated_candidates=prev_ds.get("evaluated_candidates", []) if prev_ds else (),
                     )
                 )
                 is_db = sys_name.lower() in {"mysql", "postgresql", "postgres", "sqlite"}

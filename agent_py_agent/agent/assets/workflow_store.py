@@ -273,6 +273,7 @@ class WorkflowDefinition(_Record):
     enabled: bool = True
     edges: tuple[dict, ...] = field(default=(), kw_only=True)
     schedule_ids: tuple[str, ...] = field(default=(), kw_only=True)
+    # 仅供旧版画布往返，不据此发现依赖。
     datasource_ids: tuple[str, ...] = field(default=(), kw_only=True)
 
     # LLM: 严格类型后同步定义/描述符运行闸；显式set_enabled须同时替换两字段，不允许缺省True覆盖已禁用描述符。
@@ -351,17 +352,13 @@ class WorkflowDefinition(_Record):
 
 # LLM: steps保留来源精确引用，AssetRefs.skills只放规范裸名称；陈旧派生值不沿用且不授予权限。
 # 函数用途: 保存前去重汇总脚本和Skill引用。
-def with_workflow_step_refs(definition, *, script_datasources: Mapping[str, tuple[str, ...]] | None = None,
-                            schedule_ids: tuple[str, ...] | None = None):
+def with_workflow_step_refs(definition, *, schedule_ids: tuple[str, ...] | None = None):
     scripts = tuple(dict.fromkeys(step.script_id for step in definition.steps if step.script_id))
     skills = tuple(dict.fromkeys(canonical_skill_name(skill) for step in definition.steps for skill in step.skill_ids))
     subworkflows = tuple(dict.fromkeys(normalize_workflow_asset_id(step.subworkflow_ref) for step in definition.steps if step.subworkflow_ref))
     workflows = tuple(dict.fromkeys((*definition.descriptor.refs.workflows, *subworkflows))) if subworkflows else definition.descriptor.refs.workflows
     refs = replace(definition.descriptor.refs, scripts=scripts, skills=skills, workflows=workflows)
     additions = {}
-    if script_datasources is not None:
-        additions['datasource_ids'] = tuple(dict.fromkeys(source for script_id in scripts
-            for source in script_datasources.get(script_id, ())))
     if schedule_ids is not None:
         additions['schedule_ids'] = tuple(dict.fromkeys(schedule_ids))
     return replace(definition, descriptor=replace(definition.descriptor, refs=refs), **additions)

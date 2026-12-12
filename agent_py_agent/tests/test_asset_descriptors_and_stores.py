@@ -22,11 +22,12 @@ def api():
 
 
 # LLM: 合成标准资产不含真实地址或凭据；描述符和Store都走公开构造入口。
-# 函数用途: 为每类资产提供具有可编辑数据源的统一测试样本。
+# 函数用途: 为每类资产提供保留旧版字段的统一测试样本。
 def asset(api, kind="script", asset_id="collect", **kwargs):
-    return api.AssetDescriptor(asset_id, kind, asset_id, data_sources=(api.DataSourceSpec(
-        "apps", "logs", {"active_appnames": ["A", "B", "C"]},
-    ),), **kwargs)
+    return api.AssetDescriptor(asset_id, kind, asset_id, data_sources=({
+        "source_id": "apps", "system": "logs", "query_scope": {"active_appnames": ["A", "B", "C"]},
+        "evaluated_candidates": [],
+    },), **kwargs)
 
 
 # LLM: 四类资产必须共用同一JSON契约，恢复不能丢结构或借用可变默认值。
@@ -73,16 +74,6 @@ def test_descriptor_rejects_invalid_fields(api, change):
     payload = asset(api).to_dict() | change
     with pytest.raises((ValueError, TypeError)):
         api.AssetDescriptor.from_dict(payload)
-
-
-# LLM: 评估结果是结构化状态，不接受自由文案当状态；只允许非负样本数。
-# 函数用途: 验证候选评估的枚举与计数边界。
-def test_candidate_validation(api):
-    candidate = api.EvaluatedCandidate("D", "ignored", "2026-10-21T00:00:00Z", "empty", 0)
-    assert api.EvaluatedCandidate.from_dict(candidate.to_dict()) == candidate
-    for change in ({"decision": "maybe"}, {"sample_count": -1}, {"sample_count": "1"}):
-        with pytest.raises((ValueError, TypeError)):
-            api.EvaluatedCandidate.from_dict(candidate.to_dict() | change)
 
 
 # LLM: 只在临时Owner写脚本，JSON元数据和代码文件必须能由全新Store读回。

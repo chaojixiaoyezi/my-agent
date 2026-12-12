@@ -222,7 +222,7 @@ def _save_monitor(home, owner_id, action, payload):
             old = None
         if old is not None:
             values = {key: old[key] for key in ('name', 'summary', 'schedule_spec',
-                      'access_targets', 'data_sources', 'credential_refs')}
+                      'access_targets', 'credential_refs')}
             refs = old.get('metadata', {}).get('asset_refs')
             if not isinstance(refs, dict):
                 refs = old.get('refs') if isinstance(old.get('refs'), dict) else {}
