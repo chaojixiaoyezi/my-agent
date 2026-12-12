@@ -90,7 +90,7 @@ def test_stopped_live_http_error_closes_without_more_peer_bytes(
                 assert reader_entered.wait(10)
                 assert request_scope.provider_endpoint_counts(request) == (limit, 0)
                 set_interrupt(True, tid[0])
-                assert backoff.open_route_count() == 0
+                assert backoff.acquire(request.url)[1] == 0.0
                 exc, first_failed = job.result(timeout=2)
                 assert isinstance(exc, InterruptedError)
                 assert first_failed == 0
@@ -176,5 +176,5 @@ def test_stop_precedes_error_body_size_limit_when_buffered_bytes_arrive(monkeypa
                 job.result(timeout=5)
         if not stop:
             assert caught.value.error_code == "PROVIDER_RESPONSE_TOO_LARGE"
-        assert backoff.open_route_count() == 0
+        assert backoff.acquire(request.url)[1] == 0.0
         assert client.fileno() == -1

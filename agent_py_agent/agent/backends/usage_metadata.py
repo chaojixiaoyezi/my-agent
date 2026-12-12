@@ -40,14 +40,6 @@ def openai_stream_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return patched
 
 
-def collect_openai_stream(
-    lines: Iterable[str],
-    on_chunk: Callable[[str], None] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    text, usage, _blocks, _completion = collect_openai_stream_with_completion(lines, on_chunk)
-    return text, usage
-
-
 # LLM: OpenAI delta.content 是增量；回调和最终正文使用同一份原文，不能据重复字符改变协议。
 # 函数用途: 收集一次 OpenAI 流并完成思考展示，返回正文、工具、用量和停止事实。
 def collect_openai_stream_with_completion(
@@ -156,28 +148,6 @@ def _complete_openai_thinking(
     return True
 
 
-def collect_anthropic_stream(
-    lines: Iterable[str],
-    on_chunk: Callable[[str], None] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    text, usage, _blocks = collect_anthropic_stream_with_tools(lines, on_chunk)
-    return text, usage
-
-
-def collect_anthropic_stream_with_tools(
-    lines: Iterable[str],
-    on_chunk: Callable[[str], None] | None = None,
-) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
-    """Collect Anthropic SSE into (text, usage, tool_use_blocks).
-
-    Native tool_use path: streamed tool_use blocks are accumulated into the
-    third return value while text/usage collection stays identical to the
-    text-protocol path.
-    """
-    text, usage, blocks, _completion = collect_anthropic_stream_with_completion(lines, on_chunk)
-    return text, usage, blocks
-
-
 # LLM: 该收集器是 Anthropic 文本/思考/工具块与脱敏参数进度的分流边界；
 # thinking complete 必须在原 content_block_stop 处先于后续正文发布，text_delta 逐字追加，不猜累计快照。
 # 函数用途: 收集一次 Anthropic SSE 的正文、用量、工具块和完整性，并按块边界发送思考终态与展示计数。
@@ -187,12 +157,11 @@ def collect_anthropic_stream_with_completion(
     on_thinking_delta: Callable[[str], None] | None = None,
     on_tool_input_progress: Callable[[dict[str, object]], None] | None = None,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]], StreamCompletion]:
-    """Like ``collect_anthropic_stream_with_tools`` but also returns the stream's
-    ``StreamCompletion`` health check (truncation detection for the native path).
+    """Collect text, usage, tool blocks and stream completion.
 
     The fourth value captures the generator's return value (whether ``message_stop``
     was seen, the final ``stop_reason``, and whether a tool_use JSON buffer was left
-    open). Text/3-tuple callers are unaffected.
+    open).
     ``on_thinking_delta`` receives live thinking deltas for rich transcript sinks;
     text/usage callers ignore it.
     A structured ``on_thinking_delta`` observer may expose ``complete(text)``;
@@ -337,10 +306,7 @@ def _emit_chunk(on_chunk: Callable[[str], None] | None, content: str) -> None:
 
 
 __all__ = [
-    "collect_anthropic_stream",
     "collect_anthropic_stream_with_completion",
-    "collect_anthropic_stream_with_tools",
-    "collect_openai_stream",
     "collect_openai_stream_with_completion",
     "merge_usage",
     "openai_stream_payload",

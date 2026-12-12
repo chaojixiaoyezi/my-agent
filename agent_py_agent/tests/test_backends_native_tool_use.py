@@ -12,9 +12,7 @@ from agent_py_agent.agent.backends.base import BackendOptions, ProviderRequestOp
 from agent_py_agent.agent.backends.errors import ProviderResponseError
 from agent_py_agent.agent.backends.stream_parsers import anthropic_stream_events
 from agent_py_agent.agent.backends.usage_metadata import (
-    collect_anthropic_stream,
     collect_anthropic_stream_with_completion,
-    collect_anthropic_stream_with_tools,
 )
 from agent_py_agent.agent.prompting_parts.cache_layout import CacheStructuredPrompt
 
@@ -854,7 +852,7 @@ def test_stream_events_accumulate_input_json_delta_into_block():
 
 
 def test_collect_with_tools_returns_text_usage_and_blocks():
-    text, usage, blocks = collect_anthropic_stream_with_tools(_tool_use_sse_lines())
+    text, usage, blocks, _completion = collect_anthropic_stream_with_completion(_tool_use_sse_lines())
 
     assert text == "ok "
     assert usage == {"input_tokens": 7, "output_tokens": 4}
@@ -957,14 +955,6 @@ def test_stream_thinking_completion_precedes_first_text_callback():
         ("thinking_completed", "先读"),
         ("text", "开始"),
     ]
-
-
-def test_legacy_collect_anthropic_stream_ignores_tool_use_blocks():
-    # The text-protocol collector must keep its old 2-tuple contract.
-    text, usage = collect_anthropic_stream(_tool_use_sse_lines())
-
-    assert text == "ok "
-    assert usage == {"input_tokens": 7, "output_tokens": 4}
 
 
 def test_stream_generate_returns_tool_use_blocks():

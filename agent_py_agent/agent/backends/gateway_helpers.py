@@ -1614,6 +1614,22 @@ class _SplitTimeoutOptions:
     timing: AttemptTiming | None = None
 
 
+# 连接或 TLS 握手不续期，移交前再次检查取消状态。
+def _connect_with_split_timeout(connection: _SplitTimeoutHTTPConnection | _SplitTimeoutHTTPSConnection,
+                                base_connect: Callable) -> None:
+    if connection._provider_open_guard is not None and connection._provider_open_guard.aborted:
+        raise InterruptedError("模型接口请求已被用户停止")
+    base_connect(connection)
+    if connection._provider_open_guard is not None and connection._provider_open_guard.aborted:
+        _abort_http_connection(connection)
+        raise InterruptedError("模型接口请求已被用户停止")
+    if connection._provider_open_guard is not None:
+        connection._provider_open_guard.connected()
+    if connection.sock is not None:
+        remaining = remaining_deadline_seconds(connection._provider_deadline)
+        connection.sock.settimeout(min(connection._provider_read_timeout, remaining) if remaining is not None else connection._provider_read_timeout)
+
+
 # LLM: HTTP 连接必须绑定本 attempt guard，显式总期限不得在连接后重新获得完整读取预算。
 # 类用途: 为 HTTP provider 分离连接和读取限制，保留当前连接取消与总期限事实。
 class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
@@ -1649,17 +1665,7 @@ class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
     # LLM: connect 前后检查 typed abort；已花在 DNS/connect 的时间不会补回读取窗口，迟到连接不能移交。
     # 函数用途: 建立 HTTP 连接，成功后按实际剩余期限设置读取超时。
     def connect(self) -> None:
-        if self._provider_open_guard is not None and self._provider_open_guard.aborted:
-            raise InterruptedError("模型接口请求已被用户停止")
-        http.client.HTTPConnection.connect(self)
-        if self._provider_open_guard is not None and self._provider_open_guard.aborted:
-            _abort_http_connection(self)
-            raise InterruptedError("模型接口请求已被用户停止")
-        if self._provider_open_guard is not None:
-            self._provider_open_guard.connected()
-        if self.sock is not None:
-            remaining = remaining_deadline_seconds(self._provider_deadline)
-            self.sock.settimeout(min(self._provider_read_timeout, remaining) if remaining is not None else self._provider_read_timeout)
+        _connect_with_split_timeout(self, http.client.HTTPConnection.connect)
 
 
 # LLM: HTTPS 与 HTTP 共用 guard/deadline 合同，TLS 完成后读取窗口仍受同一个绝对期限约束。
@@ -1699,17 +1705,7 @@ class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
     # LLM: TLS 完成后复核 abort 和剩余 deadline，不能把停止或总期限过后才建成的连接移交。
     # 函数用途: 建立 HTTPS/TLS 连接并按本次剩余期限设置读取超时。
     def connect(self) -> None:
-        if self._provider_open_guard is not None and self._provider_open_guard.aborted:
-            raise InterruptedError("模型接口请求已被用户停止")
-        http.client.HTTPSConnection.connect(self)
-        if self._provider_open_guard is not None and self._provider_open_guard.aborted:
-            _abort_http_connection(self)
-            raise InterruptedError("模型接口请求已被用户停止")
-        if self._provider_open_guard is not None:
-            self._provider_open_guard.connected()
-        if self.sock is not None:
-            remaining = remaining_deadline_seconds(self._provider_deadline)
-            self.sock.settimeout(min(self._provider_read_timeout, remaining) if remaining is not None else self._provider_read_timeout)
+        _connect_with_split_timeout(self, http.client.HTTPSConnection.connect)
 
 
 # LLM: handler 只把双超时和同一 open guard 注入 urllib 创建的 HTTPConnection；不持有第二取消状态。

@@ -19,16 +19,13 @@ def test_actual_bounded_worker_reports_only_its_original_exit_proof(monkeypatch,
                                             resource_key="report-lost-ack", wait_for_exit=True)
         original = caught.value
         assert born.is_set() and seen["worker"] is original._call_origin.worker
+        assert original._call_origin._exit_error_origin is original
         assert request_resource_exit_unconfirmed(original)
         report = runtime_error_report(original)
         assert report["error_code"] == "BOUNDED_CALL_EXIT_UNCONFIRMED"
         assert report["reason"] == "worker_exit_unconfirmed" and report["call_id"] == original.call_id
         assert report["category"] == "state" and report["recommended_action"] == "manual_review"
         assert not {"captured", "thread", "origin", "context_bundle"}.intersection(report)
-        assert bounded_call.bounded_call_error_origin(original) is not None
-        duplicate = type(original)(original.call_id, original.reason)
-        duplicate._call_origin = original._call_origin
-        assert bounded_call.bounded_call_error_origin(duplicate) is None
 
 
 def test_ordinary_same_code_and_fields_never_gain_runner_authority():

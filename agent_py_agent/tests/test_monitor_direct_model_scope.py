@@ -35,8 +35,7 @@ def test_unconfigured_backend_structured_entry_reports_model_not_configured():
 
     for call in (lambda: backend.generate_structured("x", response_schema={"type": "object"},
                                                      request_options=ProviderRequestOptions(system_instruction="s")),
-                 lambda: backend.generate_structured("x", response_schema={"type": "object"}),
-                 lambda: backend.generate_json("x")):
+                 lambda: backend.generate_structured("x", response_schema={"type": "object"})):
         with pytest.raises(ModelNotConfiguredError) as failure:
             call()
         assert failure.value.error_code == "MODEL_NOT_CONFIGURED"

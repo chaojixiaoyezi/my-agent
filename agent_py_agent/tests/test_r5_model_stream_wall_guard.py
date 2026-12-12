@@ -14,7 +14,7 @@ from agent_py_agent.agent.backends import http
 from agent_py_agent.agent.backends.errors import ProviderTimeoutError, ProviderTransientError
 from agent_py_agent.agent.backends.factory import get_backend
 from agent_py_agent.agent.backends.gateway_helpers import GatewayRequest
-from agent_py_agent.agent.backends.provider_backoff import SHARED_PROVIDER_BACKOFF
+from agent_py_agent.agent.backends.provider_backoff import provider_shared_backoff_open_seconds
 from agent_py_agent.agent.concurrency.interrupt import interrupt_by_name, register_interruptible
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.parameter_changes import ChangeOrigin, WritePaths, set_parameter
@@ -553,7 +553,7 @@ def test_real_socket_post_ttft_silence_wakes_watchdog_closes_connection_and_retu
     # 物理并发槽（limit=1）与共享退避窗口未被卡死或污染
     follow_up = get_backend("openai_compatible", healthy_cfg).generate("after", on_chunk=lambda _c: None)
     assert follow_up.truncated is False and follow_up.text == "ok"
-    assert SHARED_PROVIDER_BACKOFF.open_seconds() == 0.0
+    assert provider_shared_backoff_open_seconds() == 0.0
 
 
 def test_real_socket_late_stop_frame_past_deadline_returns_length_not_stop(

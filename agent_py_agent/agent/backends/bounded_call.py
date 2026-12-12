@@ -63,7 +63,7 @@ class BoundedCallBusyError(RuntimeError):
         RuntimeError.__init__(self, "有界调用资源仍被占用" if reason == "resource_busy" else "有界调用保留容量已满")
 
 
-# LLM: 原_CALLS独占原Thread/InterruptHandle及出生前固定观察；同一次Context只供错误出处只读核对，不授执行权或运行旧Context。
+# LLM: 原_CALLS独占原Thread/InterruptHandle及出生前固定观察。
 # 类用途: 保存一次 callable 的结果与原物理责任，drain 直接读取本对象而不维护第二表。
 @dataclass(eq=False)
 class _Call:
@@ -75,19 +75,16 @@ class _Call:
     worker: threading.Thread | None = None
     result: tuple[bool, object] | None = None
     worker_observation: _ThreadExitObservation | None = None
-    context: contextvars.Context | None = field(default=None, repr=False)
     _worker_observation_origin: _ThreadExitObservation | None = field(default=None, init=False, repr=False)
-    _context_origin: contextvars.Context | None = field(default=None, init=False, repr=False)
     _exit_error_origin: BoundedCallExitUnconfirmedError | None = field(default=None, init=False, repr=False)
-    _exit_reason_origin: str | None = field(default=None, init=False, repr=False)
     interrupt_origin: InterruptHandle = field(init=False)
 
-    # LLM: 原取消句柄、Context及自产错误都是一次绑定事实；普通字段赋值不能重签原物理身份或另一个错误，不增加登记表。
+    # LLM: 原取消句柄及自产错误都是一次绑定事实；普通字段赋值不能重签原物理身份或另一个错误，不增加登记表。
     # 函数用途: 保护原引用不被替换，可见 worker/observation 变化仍由统一身份门报告 unknown。
     def __setattr__(self, name, value):
         if name == "purpose" and name in self.__dict__:
             raise AttributeError("有界调用用途不能重新签发")
-        if (name in ("interrupt_origin", "_worker_observation_origin", "_context_origin", "_exit_error_origin", "_exit_reason_origin")
+        if (name in ("interrupt_origin", "_worker_observation_origin", "_exit_error_origin")
                 and self.__dict__.get(name) is not None
                 and value is not self.__dict__[name]):
             raise AttributeError("有界调用原身份不能替换")
@@ -97,13 +94,6 @@ class _Call:
     # 函数用途: 为准确句柄保留身份校验引用，不复制或认领另一份状态。
     def __post_init__(self) -> None:
         self.interrupt_origin = self.interrupt
-
-    # LLM: 同一次copy_context仍是原Thread的实际运行载体；只保存原引用不复制、不执行，不将context内容持久化或打印。
-    # 函数用途: 在线程出生前记录同一上下文，后续只读核对自产错误的真实出处。
-    def bind_context(self, context: contextvars.Context) -> None:
-        if type(context) is not contextvars.Context or self._context_origin is not None:
-            raise RuntimeError("有界调用上下文不能重复绑定")
-        self.context = self._context_origin = context
 
     # LLM: 先完成纯观察构造再绑定一次原引用；构造失败时尚无 start 责任，已绑定后的 None/副本不能冒充未构建。
     # 函数用途: 出生前同批记录 worker 与唯一原观察，准备失败不遗留已知从未启动的记录。
@@ -147,7 +137,6 @@ def call_with_deadline(
     call = _claim_call(resource_key, handle, optional, purpose=purpose)
     try:
         context = contextvars.copy_context()
-        call.bind_context(context)
         call.bind_worker(threading.Thread(
             target=context.run, args=(_invoke, call, operation, deadline), name=call.call_id, daemon=True,
         ))
@@ -198,24 +187,8 @@ def _original_call_exit_error(call: _Call, reason: str) -> BoundedCallExitUnconf
         if call._exit_error_origin is None:
             error = BoundedCallExitUnconfirmedError(call.call_id, reason)
             error._call_origin = call
-            call._exit_error_origin, call._exit_reason_origin = error, reason
+            call._exit_error_origin = error
         return call._exit_error_origin
-
-
-# LLM: 只读原_CALLS/Call/error/Context同对象与固定字段；已reap、复制、伪造或可见Context换写都无出处，绝不执行捕获Context。
-# 函数用途: 返回自产退出未知错误的原上下文，供宿主严格比对原执行，不证明执行未进入或物理已退出。
-def bounded_call_error_origin(error: BaseException) -> contextvars.Context | None:
-    if type(error) is not BoundedCallExitUnconfirmedError:
-        return None
-    call = getattr(error, "_call_origin", None)
-    with _CALL_LOCK:
-        if (type(call) is not _Call or not any(item is call for item in _CALLS.values())
-                or call._exit_error_origin is not error
-                or error.call_id != call.call_id or error.reason != call._exit_reason_origin
-                or type(call._context_origin) is not contextvars.Context
-                or call.context is not call._context_origin):
-            return None
-        return call._context_origin
 
 
 # LLM: 等待前后核出生前原观察同一性及其不可变Thread身份；None只在原构建前合法，不依据当前副本状态归还责任。

@@ -18,8 +18,8 @@ from agent_py_agent.agent.backends.gateway_helpers import (
     PostTtftStreamBudgetExpired,
 )
 from agent_py_agent.agent.backends.provider_backoff import (
-    SHARED_PROVIDER_BACKOFF,
     provider_retry_scope,
+    provider_shared_backoff_open_seconds,
 )
 from agent_py_agent.agent.backends.provider_headers import provider_session_scope
 from agent_py_agent.agent.backends.request_scope import provider_endpoint_counts
@@ -285,7 +285,7 @@ def test_oauth_ws_continuous_frames_exceeding_limit_returns_length_and_closes_so
     if use_on_chunk:
         assert "".join(chunks) == "alpha beta"
     assert provider_endpoint_counts(seen_req[0]) == (0, 0)
-    assert SHARED_PROVIDER_BACKOFF.open_seconds() == 0.0
+    assert provider_shared_backoff_open_seconds() == 0.0
     assert not isolated_ws_pool._idle
 
 
@@ -317,7 +317,7 @@ def test_oauth_ws_real_loopback_post_ttft_silence_cuts_promptly_and_releases_slo
 
     follow_up = backend.generate("healthy", on_chunk=lambda _c: None)
     assert follow_up.truncated is False and follow_up.text == "ok"
-    assert SHARED_PROVIDER_BACKOFF.open_seconds() == 0.0
+    assert provider_shared_backoff_open_seconds() == 0.0
 
 
 def test_oauth_ws_late_terminal_frame_after_deadline_is_rejected_not_completed(
@@ -449,7 +449,7 @@ def test_oauth_ws_user_stop_wins_over_post_ttft_limit(
         stopper.join(timeout=2.0)
 
     assert loopback_ws_server.peer_disconnected.wait(0.8)
-    assert SHARED_PROVIDER_BACKOFF.open_seconds() == 0.0
+    assert provider_shared_backoff_open_seconds() == 0.0
 
 
 def test_oauth_ws_earlier_explicit_deadline_and_idle_timeout_preserved(
@@ -556,8 +556,7 @@ def test_oauth_ws_reused_pooled_connection_expiry_discards_without_retry_backoff
         assert reused_conn.closed_socket is True
         assert not isolated_ws_pool._idle
         assert provider_endpoint_counts(req2) == (0, 0)
-        assert SHARED_PROVIDER_BACKOFF.open_seconds() == 0.0
-        assert not SHARED_PROVIDER_BACKOFF.active_route_states()
+        assert provider_shared_backoff_open_seconds() == 0.0
 
         # 校验 recv 超时被收紧到不超过 post_ttft 剩余秒数
         assert any(t is not None and t <= 5.0 for t in reused_conn.recv_timeouts)

@@ -77,13 +77,6 @@ class StreamCompletion:
         return bool(self.incomplete_reason or self.stop_reason in {"length", "max_tokens", "content_filter"})
 
 
-def openai_stream_contents(lines: Iterable[str]) -> Iterator[str]:
-    """Yield visible text chunks from OpenAI-compatible SSE data lines."""
-    for event in openai_stream_events(lines):
-        if event.content:
-            yield event.content
-
-
 # 思考原文的字段名：reasoning_content 是 DeepSeek 等沿用的旧名，vLLM（0.9 起，含 0.34）与 OpenRouter
 # 改名为 reasoning（2026-11-27 实测 vLLM 0.34：非流式 message 与流式 delta 都只有 reasoning）。两个都认。
 _OPENAI_REASONING_FIELDS = ("reasoning_content", "reasoning")
@@ -310,13 +303,6 @@ class _OpenAIToolCallAccumulator:
                 continue
             blocks.append({"id": call["id"], "name": call["name"], "input": parsed})
         return blocks, parse_failed
-
-
-def anthropic_stream_contents(lines: Iterable[str]) -> Iterator[str]:
-    """Yield visible text chunks from Anthropic-compatible SSE data lines."""
-    for event in anthropic_stream_events(lines):
-        if event.content:
-            yield event.content
 
 
 # LLM: 解析器必须按 content_block 的真实顺序保存 thinking/text/tool_use，同时只把 text_delta 放进用户可见 content。
@@ -857,10 +843,8 @@ __all__ = [
     "StreamCompletion",
     "StreamEvent",
     "StreamProgress",
-    "anthropic_stream_contents",
     "anthropic_stream_events",
     "json_object_or_none",
-    "openai_stream_contents",
     "openai_stream_events",
     "remember_decoded_line",
 ]

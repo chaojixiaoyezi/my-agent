@@ -91,8 +91,6 @@ def _open_circuit(gate: pb.ProviderBackoff, key: str, *, clock: _FakeClock) -> t
     permit, wait = gate.acquire(key)
     assert permit is not None and wait == 0.0
     gate.finish(permit, outcome="failed")
-    open_until, probing, has_failures, generation, _recovered = gate.route_state(key, wall_now=clock.now)
-    assert (open_until, probing, has_failures, generation) == (0.0, False, False, 0)
     return clock.now + 30.0, 0
 
 
@@ -300,7 +298,7 @@ def test_provider_transient_requeue_persists_backoff_route_and_coalesces_wave(tm
     )
     assert marker is not None
     assert marker["backoff_key"] == expected_key
-    assert marker.get("backoff_generation", 0) == gate.route_generation(expected_key) == 0
+    assert marker.get("backoff_generation", 0) == 0
 
     # 通过 remember_provider_backoff_route 桥接：即使调用方不显式传 backoff_key，重排仍持久化 provider_backoff_key。
     assert recovery.requeue_provider_transient_processing(
@@ -319,7 +317,7 @@ def test_provider_transient_requeue_persists_backoff_route_and_coalesces_wave(tm
     )
     requeued = read_json_file(paths.inbox / "req-wave-0.json")
     assert requeued["active_turn_recovery"]["provider_backoff_key"] == expected_key
-    assert requeued["active_turn_recovery"].get("provider_backoff_generation", 0) == gate.route_generation(expected_key) == 0
+    assert requeued["active_turn_recovery"].get("provider_backoff_generation", 0) == 0
 
     # 模拟 20 条请求的批量重排浪潮：启用合并作用域后，重排期间 0 次逐行索引写，离域仅唤醒一次。
     wave_paths = _make_paths(tmp_path / "wave")

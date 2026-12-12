@@ -300,20 +300,6 @@ class BaseBackend:
             return self.generate(prompt, messages=messages, request_options=request_options)
         return self.generate(prompt, messages=messages)
 
-    # LLM: 基础合同不假装提供 JSON 输出保证；HTTP 子类负责请求级输出限制，需检查摘要调用方。
-    # 函数用途: 将不支持原生 JSON 的后端交回普通生成入口，不修改实例的输出预算。
-    def generate_json(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int | None = None,
-        messages: list[dict[str, Any]] | None = None,
-    ) -> ModelResponse:
-        """Generate one JSON object, with prompt-only fallback by default."""
-
-        del max_tokens
-        return self.generate(prompt, messages=messages)
-
 
 # LLM: 未配置适配器只保持构造与设置入口可用；所有生成和探针明确失败，不模拟模型、不发送网络请求。
 # 类用途: 在新安装尚未选模型时承载空状态，让用户仍可进入 /model。
@@ -345,7 +331,7 @@ class UnconfiguredBackend(BaseBackend):
     ) -> ModelResponse:
         raise self.error
 
-    # 结构化/JSON 入口若沿基类实现，会先因不支持请求级选项抛 TypeError，把"模型未配置"掩盖成程序错误。
+    # 结构化入口若沿基类实现，会先因不支持请求级选项抛 TypeError，把"模型未配置"掩盖成程序错误。
     def generate_structured(
         self,
         prompt: str,
@@ -353,15 +339,6 @@ class UnconfiguredBackend(BaseBackend):
         response_schema: dict[str, Any],
         messages: list[dict[str, Any]] | None = None,
         request_options: ProviderRequestOptions | None = None,
-    ) -> ModelResponse:
-        raise self.error
-
-    def generate_json(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int | None = None,
-        messages: list[dict[str, Any]] | None = None,
     ) -> ModelResponse:
         raise self.error
 

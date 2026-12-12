@@ -198,7 +198,6 @@ def test_actual_http_outer_unknown_preserves_type_and_debt_priority(tmp_path, mo
     from agent_py_agent.agent.agent_core import runtime_mixin
     from agent_py_agent.agent.backends.bounded_call import (
         BoundedCallExitUnconfirmedError,
-        bounded_call_error_origin,
     )
     from agent_py_agent.agent.gateway_parts.request_errors import request_resource_exit_unconfirmed
     from agent_py_agent.tests.test_bounded_call_error_origin import held_call
@@ -209,7 +208,7 @@ def test_actual_http_outer_unknown_preserves_type_and_debt_priority(tmp_path, mo
         def fail_terminal(*args, **kwargs):
             error, call = physical.enter_context(held_call(monkeypatch))
             assert call.worker.is_alive()
-            assert bounded_call_error_origin(error) is call.context
+            assert error._call_origin is call
             actual['error'] = error
             raise error
 

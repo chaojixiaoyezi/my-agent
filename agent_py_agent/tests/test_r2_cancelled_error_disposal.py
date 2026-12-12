@@ -87,7 +87,7 @@ def test_cancelled_http_error_closes_fd_before_stop_and_skips_shared_backoff(
             assert released_with_fd == [-1] * limit
             assert request_scope.provider_endpoint_counts(request) == (0, 0)
             assert retry.first_failed_wall == 0
-            assert backoff.open_route_count() == 0
+            assert backoff.acquire(request.url)[1] == 0.0
         finally:
             set_interrupt(False)
 
@@ -173,6 +173,6 @@ def test_stop_during_admitted_error_read_discards_body_without_backoff(monkeypat
             assert client.fileno() == -1
             assert request_scope.provider_endpoint_counts(request) == (0, 0)
             assert retry.first_failed_wall == 0
-            assert backoff.open_route_count() == 0
+            assert backoff.acquire(request.url)[1] == 0.0
         finally:
             set_interrupt(False)

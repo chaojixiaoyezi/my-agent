@@ -105,14 +105,6 @@ class ProviderBackoff:
 
         return unregister
 
-    @staticmethod
-    def _notify_wakers(wakers: tuple[Callable[[], None], ...]) -> None:
-        for waker in wakers:
-            try:
-                waker()
-            except Exception:
-                pass
-
     def acquire(self, key: str, *, resumed: bool = False) -> tuple[_Attempt | None, float]:
         permit, wait, _change = self.reserve(key, resumed=resumed)
         return permit, wait
@@ -121,34 +113,6 @@ class ProviderBackoff:
         if not key:
             return None, 0.0, None
         return _Attempt(key, _Circuit(), 0, False), 0.0, None
-
-    # 函数用途: 兼容接口：跨会话共享退避已取消，恒返回 0.0。
-    def open_seconds(self, key: str = "") -> float:
-        return 0.0
-
-    # 函数用途: 兼容接口：跨会话共享退避已取消，恒返回 0。
-    def open_route_count(self) -> int:
-        return 0
-
-    # 函数用途: 兼容接口：线路全局代次不再共享，返回 0。
-    def route_generation(self, key: str) -> int:
-        return 0
-
-    # 函数用途: 兼容接口：线路共享退避状态恒健康 (0.0, False, False, 0, False)。
-    def route_state(self, key: str, *, wall_now: float | None = None) -> tuple[float, bool, bool, int, bool]:
-        return 0.0, False, False, 0, False
-
-    # 函数用途: 兼容接口：无全局活跃熔断线路，返回空字典。
-    def active_route_states(self, *, wall_now: float | None = None) -> dict[str, tuple[float, bool, bool, int, bool]]:
-        return {}
-
-    # 函数用途: 兼容接口：不再序列化单探针，恒返回 True 允许认领。
-    def try_claim_dispatch_probe(self, key: str, request_id: str) -> bool:
-        return True
-
-    # 函数用途: 兼容接口：无全局探针占位可释放，恒返回 False。
-    def release_dispatch_probe(self, request_id: str, *, key: str = "", wake: bool = True) -> bool:
-        return False
 
     def independent_delay(
         self,
@@ -176,9 +140,6 @@ class ProviderBackoff:
             return 0.0
         return max(0.0, float(minimum_delay or 0.0))
 
-    # 函数用途: 兼容接口：去全局探针后直接原样返回当前票据。
-    def confirm_probe(self, permit: _Attempt | None) -> _Attempt | None:
-        return permit
 
 
 SHARED_PROVIDER_BACKOFF = ProviderBackoff()
@@ -911,29 +872,9 @@ def provider_shared_backoff_open_seconds(key: str = "") -> float:
     return 0.0
 
 
-# 函数用途: 兼容接口：已移除进程共享熔断阻塞，恒返回 0。
-def provider_shared_backoff_open_routes() -> int:
-    return 0
-
-
 # 函数用途: 兼容接口：登记无阻塞唤醒钩子并返回幂等注销函数。
 def register_provider_backoff_recovery_waker(waker: Callable[[], None]) -> Callable[[], None]:
     return SHARED_PROVIDER_BACKOFF.register_recovery_waker(waker)
-
-
-# 函数用途: 兼容接口：已移除进程共享熔断，线路状态恒返回健康空闲五元组。
-def provider_backoff_route_state(key: str, *, wall_now: float | None = None) -> tuple[float, bool, bool, int, bool]:
-    return 0.0, False, False, 0, False
-
-
-# 函数用途: 兼容接口：已移除进程共享熔断，恒返回空字典。
-def provider_backoff_active_routes(*, wall_now: float | None = None) -> dict[str, tuple[float, bool, bool, int, bool]]:
-    return {}
-
-
-# 函数用途: 兼容接口：不再序列化单探针，恒返回 True 允许认领。
-def try_claim_provider_backoff_probe(key: str, request_id: str) -> bool:
-    return True
 
 
 # 函数用途: 兼容接口：不再占有全局探针配额，恒返回 False。
