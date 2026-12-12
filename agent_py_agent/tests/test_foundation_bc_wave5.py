@@ -93,19 +93,6 @@ def test_b5_ttl_is_never_identity_authority(darwin_observer, monkeypatch):
         dm._FRESH_PROCESS_OBSERVATION.reset(token)
 
 
-# LLM: 原scoped_locks直接调用_get读口也必须新观察，不能只保护统一liveness包装器。
-# 函数用途: 验证缺kernel token时默认直接读口不会以TTL参与锁接管判定。
-def test_b5_scoped_lock_direct_observer_never_uses_ttl(darwin_observer, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import scoped_locks
-
-    _, births, calls = darwin_observer
-    births.clear()
-    first = dm._get_process_start_time(200)
-    monkeypatch.setattr(scoped_locks, "is_pid_alive", lambda _: True)
-    assert scoped_locks._lock_process_stale({"pid": 200, "start_time": first}) is True
-    assert calls == [200, 200]
-
-
 # LLM: ps前后原生出生代改变时不能把跨代观察缓存到任一代。
 # 函数用途: 验证PID复用竞态失败关闭。
 def test_b5_observation_race_does_not_cache_wrong_birth(darwin_observer, monkeypatch):

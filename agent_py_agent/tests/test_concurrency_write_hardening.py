@@ -6,8 +6,8 @@ common/json_io.write_json_file_atomic 的 temp+os.replace),但三条关键路径
 - H4 OptimisticLock.release/set_version:读-查-写之间无 OS 级锁,纯 TOCTOU,
   两进程同读 version=N、同过检查、同写 N+1 → 丢更新(两边都自以为成功)。
 - H5 AuditLogger._write_to_file:裸 open("a")+write,并发 log 行内交错出半行 JSON。
-- H8 gateway daemon_metadata._write_json_file:裸 write_text 非原子,写一半崩溃留半截
-  JSON;半截 scoped-lock 锁文件会让 acquire_scoped_lock 永久拒绝接管,gateway 卡死。
+- H8 gateway daemon_control._write_json_file:裸 write_text 非原子,写一半崩溃留半截
+  JSON，导致 PID 记录无法读取。
 
 所有断言基于确定性事实(最终版本计数、每行 JSON 可解析、文件内容完整),
 不靠 sleep 碰运气。并发用 threading 模拟即可(无需真多进程)。
@@ -30,10 +30,8 @@ from agent_py_agent.agent.audit.logger import (
 )
 from agent_py_agent.agent.concurrency.exceptions import ConcurrencyConflictError
 from agent_py_agent.agent.concurrency.optimistic_lock import OptimisticLock
-from agent_py_agent.agent.gateway_parts.daemon_metadata import (
-    _read_json_file,
-    _write_json_file,
-)
+from agent_py_agent.agent.gateway_parts.daemon_control import _write_json_file
+from agent_py_agent.agent.gateway_parts.daemon_metadata import _read_json_file
 
 
 class _Config:
@@ -226,7 +224,7 @@ def test_h5_audit_format_unchanged(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# H8:daemon_metadata._write_json_file 原子写,并发/重复写不留半截
+# H8:daemon_control._write_json_file 原子写,并发/重复写不留半截
 # ---------------------------------------------------------------------------
 
 

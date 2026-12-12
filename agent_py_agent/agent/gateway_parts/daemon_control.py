@@ -2,7 +2,7 @@
 # 模块用途: 管理原PID记录、后台化、锁与停止请求；本模块不从展示或未知身份签发同代控制权。
 from __future__ import annotations
 
-"""Daemon control: background fork, PID files, graceful shutdown, and scoped locks."""
+"""Daemon control: background fork, PID files, graceful shutdown, and process identity."""
 
 import errno
 import json
@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.heartbeat import _start_fingerprint, start_time_relation
+from ..common.json_io import write_private_text_file_atomic_unlocked
+from ..common.nofollow_fs import ensure_private_dir
 from ..runtime_errors import runtime_error_report
 from .daemon_metadata import (
     _build_pid_record,
@@ -22,7 +24,6 @@ from .daemon_metadata import (
     _process_start_observation,
     _read_json_file,
     _utc_now_iso,
-    _write_json_file,
     build_process_identity,
     complete_process_identity,
     process_host_id,
@@ -31,20 +32,8 @@ from .daemon_metadata import (
 from .daemon_metadata import (
     _get_process_start_time as _get_process_start_time,
 )
-from .daemon_metadata import (
-    _scope_hash as _scope_hash,
-)
 from .process_control import is_pid_alive as _is_pid_alive
 from .process_control import wait_for_pid_exit as _wait_for_pid_exit
-from .runtime_status import WriteRuntimeStatusParams as WriteRuntimeStatusParams
-from .runtime_status import read_runtime_status as read_runtime_status
-from .runtime_status import write_runtime_status as write_runtime_status
-from .scoped_locks import (
-    acquire_scoped_lock as acquire_scoped_lock,
-)
-from .scoped_locks import (
-    release_scoped_lock as release_scoped_lock,
-)
 
 _PID_IDENTITY_UNVERIFIABLE = "GATEWAY_PID_IDENTITY_UNVERIFIABLE"
 
@@ -116,6 +105,16 @@ def check_already_running(pid_path: Path) -> tuple[bool, int | None]:
 
 
 # 鈹€鈹€ PID record with start time (长期助手 pattern) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+
+
+def _write_json_file(path: Path, payload: dict, *, can_replace=None) -> None:
+    ensure_private_dir(path.parent)
+    content = json.dumps(payload)
+    with _flocked_sidecar(path):
+        if can_replace is not None and not can_replace():
+            return
+        # 沿用原 PID 和停止记录的紧凑 JSON 字节与持久性，写入时已持有 sidecar 锁。
+        write_private_text_file_atomic_unlocked(path, content, ensure_parent_private=False, durable=False)
 
 
 def write_pid_record(pid_path: Path, *, process_identity=None, started_at=None) -> None:

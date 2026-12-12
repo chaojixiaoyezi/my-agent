@@ -1,20 +1,13 @@
 """真实文件 I/O 并发竞态测试(不使用 MagicMock 模拟被测对象)。
 
 背景:现有 test_stress_* 系列用 ThreadPoolExecutor + MagicMock,只验证了调度
-逻辑本身,从未触及真实文件系统。atomic write(临时文件 + rename)和
-scoped lock 的正确性只有在真实文件竞态下才能验证。本文件全部使用 tmp_path +
+逻辑本身。原子写的正确性需要用真实文件竞态验证。本文件全部使用 tmp_path +
 真实实现 + threading/ThreadPoolExecutor 构造竞态:
 
 - 场景 a:多线程并发 save 同一个任务 → 验证 canonical_state.json 原子写,
   结束后文件必须是完整合法 JSON,且能被 manager.load 读回;
 - 场景 b:多线程并发 append JSONL 账本(agent.io.jsonl.append_jsonl,内部为
   线程锁 + fcntl.flock 双重锁)→ 行数、行级 JSON 合法性、无交错;
-- 场景 c:scoped lock(gateway_parts.scoped_locks)的进程级单例语义钉子:
-  同进程线程重入=刷新心跳(必须成功),真实子进程抢锁必须失败、其 release
-  不得误删持有者的锁。历史背景:曾有 strict xfail 钉子要求这把锁提供线程
-  互斥,经全仓调用点排查(生产代码零调用,设计用途是 gateway 机器级身份
-  单例)+ 长期助手 ProcessRegistry 对照后定性:线程互斥不是它的契约,线程
-  临界区应使用 threading.Lock(参考 agent/io/jsonl.py 双层锁),故改写;
 - 场景 d:一个线程快速 create_run + shutil.rmtree 任务目录,另一线程并发调
   list_runs_report / indexing.select_runs → 列表操作不得裸抛
   FileNotFoundError(容忍 load_errors 结构化记录);
@@ -26,9 +19,7 @@ scoped lock 的正确性只有在真实文件竞态下才能验证。本文件�
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -39,12 +30,7 @@ from pathlib import Path
 
 import pytest
 
-import agent_py_agent
 from agent_py_agent.agent.concurrency.exceptions import ConcurrencyConflictError
-from agent_py_agent.agent.gateway_parts.scoped_locks import (
-    acquire_scoped_lock,
-    release_scoped_lock,
-)
 from agent_py_agent.agent.io.jsonl import append_jsonl
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.models import CapabilityGrant, CapabilityRequest
@@ -537,117 +523,6 @@ def test_concurrent_jsonl_append_keeps_ledger_lines_intact(tmp_path: Path) -> No
         seen.add((record["thread"], record["seq"]))
     expected = {(idx, seq) for idx in range(thread_count) for seq in range(per_thread)}
     assert seen == expected, "写入记录集合与期望不一致,存在覆盖或交错"
-
-
-# ---------------------------------------------------------------------------
-# 场景 c:scoped lock 进程级单例语义 → 同进程线程重入刷新 + 真实跨进程互斥
-# ---------------------------------------------------------------------------
-
-# 子进程探针:在真实独立进程里抢同一把锁并尝试 release。
-# 预期:抢不到(进程间互斥),release 也删不掉持有者(父进程)的锁文件。
-_CHILD_LOCK_PROBE_CODE = """\
-import json
-import os
-import sys
-
-from agent_py_agent.agent.gateway_parts.scoped_locks import (
-    acquire_scoped_lock,
-    release_scoped_lock,
-)
-
-scope, identity = sys.argv[1], sys.argv[2]
-acquired, holder = acquire_scoped_lock(scope, identity)
-release_scoped_lock(scope, identity)
-print(json.dumps({
-    "pid": os.getpid(),
-    "acquired": bool(acquired),
-    "holder_pid": (holder or {}).get("pid"),
-}))
-"""
-
-
-def test_scoped_lock_process_singleton_reentrant_threads_and_cross_process_mutex(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """钉死 scoped lock 的进程级单例契约:线程重入=刷新,跨进程互斥+释放保护。
-
-    历史背景:此处曾是 strict xfail 钉子,要求这把锁提供进程内线程互斥
-    (8 线程读-改-写计数),实测必然失败(期望 800 实得 ~15)。经全仓调用点
-    排查(acquire/release 生产代码零调用;supervisor.py 的 import 是死引用已删;
-    daemon_control.py 仅作公共 API 转口)与对照组核查(长期助手 ProcessRegistry:
-    进程内并发一律 threading.Lock,pid+start_time 只做进程身份),定性为:
-    线程互斥不是这把锁的契约——同进程任意线程 acquire=持有者重入刷新心跳,
-    是 gateway 身份单例所依赖的特性。线程临界区应使用 threading.Lock
-    (参考 agent/io/jsonl.py 的"线程锁+flock"双层模式),禁止复用这把锁。
-
-    本钉子防两类回归:
-    1) 同进程重入被破坏(例如有人给 _owns_lock 加 thread id)→ 会打断
-       supervisor/gateway 的 heartbeat 刷新;
-    2) 跨进程互斥或释放保护被破坏 → 两个 gateway 进程可同时持有同一身份。
-    """
-
-    state_home = tmp_path / "state"
-    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
-    scope, identity = "io-singleton-test", "gateway-identity"
-
-    # 契约 1:本进程首次 acquire 成功,且没有前任持有者。
-    ok_first, prior = acquire_scoped_lock(scope, identity, metadata={"round": 1})
-    assert ok_first is True, "前置条件失败:首次 acquire 应当成功"
-    assert prior is None, "首次 acquire 不应返回前任持有者记录"
-
-    # 契约 2:同进程另一线程 acquire 同一把锁 = 持有者重入,返回 True 并
-    # 把刷新前的旧记录作为 existing 返回(heartbeat 刷新语义)。
-    thread_result: dict[str, object] = {}
-
-    def reenter() -> None:
-        ok, existing = acquire_scoped_lock(scope, identity, metadata={"round": 2})
-        thread_result["ok"] = ok
-        thread_result["existing"] = existing
-
-    reenter_thread = threading.Thread(target=reenter, daemon=True)
-    reenter_thread.start()
-    reenter_thread.join(timeout=10)
-    assert thread_result.get("ok") is True, (
-        "同进程线程重入 acquire 应返回 True(进程级重入=刷新心跳);"
-        "若此断言失败,说明锁归属被改成了线程维度,会破坏 supervisor 重入刷新语义"
-    )
-    reentered = thread_result.get("existing")
-    assert isinstance(reentered, dict) and reentered.get("metadata") == {"round": 1}, (
-        f"重入时应返回刷新前的上一份锁记录,实际: {reentered!r}"
-    )
-
-    # 契约 3:真实子进程抢同一把锁必须失败,且能读到持有者(本进程)pid;
-    # 子进程的 release 不得删掉本进程仍持有的锁。
-    repo_root = Path(agent_py_agent.__file__).resolve().parents[1]
-    env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
-    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
-    proc = subprocess.run(
-        [sys.executable, "-c", _CHILD_LOCK_PROBE_CODE, scope, identity],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        env=env,
-    )
-    assert proc.returncode == 0, f"子进程探针异常退出:\n{proc.stderr}"
-    probe = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert probe["acquired"] is False, "跨进程互斥被破坏:子进程抢到了本进程持有的锁"
-    assert probe["holder_pid"] == os.getpid(), (
-        f"子进程读到的持有者应是本进程 pid={os.getpid()},实际: {probe['holder_pid']!r}"
-    )
-
-    # 子进程 release 之后,锁必须仍归本进程:重入 acquire 仍成功且记录是自己的。
-    ok_after, existing_after = acquire_scoped_lock(scope, identity, metadata={"round": 3})
-    assert ok_after is True, "释放保护被破坏:子进程 release 删掉了本进程持有的锁"
-    assert isinstance(existing_after, dict) and existing_after.get("pid") == os.getpid(), (
-        f"子进程 release 后锁记录应仍属于本进程,实际: {existing_after!r}"
-    )
-
-    # 契约 4:本进程 release 后锁文件真正消失,新一轮 acquire 是全新持有。
-    release_scoped_lock(scope, identity)
-    ok_fresh, prior_fresh = acquire_scoped_lock(scope, identity)
-    assert ok_fresh is True, "release 后重新 acquire 应当成功"
-    assert prior_fresh is None, "release 后不应残留旧锁记录"
-    release_scoped_lock(scope, identity)
 
 
 # ---------------------------------------------------------------------------

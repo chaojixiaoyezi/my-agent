@@ -48,7 +48,7 @@ def _publish(paths, identity, started_at, *, status="running", request_id=None):
                "started_at": started_at}
     if request_id is not None:
         payload["restart_request_id"] = request_id
-    daemon_metadata._write_json_file(paths.state, payload)
+    daemon_control._write_json_file(paths.state, payload)
     return payload
 
 
@@ -70,7 +70,7 @@ def test_predecessor_failure_and_reused_pid_are_excluded_before_status_selection
     daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
     predecessor = {**identity, "start_time": 99001}
     _publish(paths, predecessor, started_at + 3, status="failed")
-    daemon_metadata._write_json_file(paths.heartbeat, {
+    daemon_control._write_json_file(paths.heartbeat, {
         "pid": identity["pid"], "process_identity": predecessor, "started_at": started_at + 3,
         "status": "running",
     })
@@ -79,22 +79,22 @@ def test_predecessor_failure_and_reused_pid_are_excluded_before_status_selection
     assert gateway_readiness(paths).ready
 
     # 让上代 PID 记录指向同一号码，默认读端不得把编号相同当作进程存活。
-    daemon_metadata._write_json_file(paths.pid, {**predecessor, "kind": "my-agent-gateway"})
+    daemon_control._write_json_file(paths.pid, {**predecessor, "kind": "my-agent-gateway"})
     assert not gateway_readiness(paths).ready
     assert json.loads(paths.pid.read_bytes())["start_time"] == 99001
 
 
 def test_identity_less_legacy_record_retains_timestamp_fallback(birth):
     paths, identity, started_at = birth
-    daemon_metadata._write_json_file(paths.pid, {
+    daemon_control._write_json_file(paths.pid, {
         "pid": identity["pid"], "start_time": identity["start_time"], "updated_at": _iso(started_at + 3),
     })
     legacy = {"pid": identity["pid"], "status": "running"}
-    daemon_metadata._write_json_file(paths.state, {**legacy, "started_at": started_at})
+    daemon_control._write_json_file(paths.state, {**legacy, "started_at": started_at})
     assert not gateway_readiness(paths).ready
-    daemon_metadata._write_json_file(paths.state, {**legacy, "started_at": started_at + 3})
+    daemon_control._write_json_file(paths.state, {**legacy, "started_at": started_at + 3})
     assert gateway_readiness(paths).ready
-    daemon_metadata._write_json_file(paths.state, legacy)
+    daemon_control._write_json_file(paths.state, legacy)
     assert gateway_readiness(paths).ready
 
 
@@ -165,18 +165,18 @@ def test_supervisor_health_respects_authoritative_failure_at_delayed_publication
     heartbeat = {
         **state, "updated_at": time.time(), "dispatcher_alive": True, "dispatcher_state": "running",
     }
-    daemon_metadata._write_json_file(paths.heartbeat, heartbeat)
+    daemon_control._write_json_file(paths.heartbeat, heartbeat)
     config_path = str(tmp_path / "config.yaml")
     supervisor = GatewaySupervisor(config_path, agent=SimpleNamespace(
         config=SimpleNamespace(config_path=config_path),
     ))
     supervisor._paths = paths
     assert supervisor._is_gateway_healthy(quiet_unconfirmed=True)
-    daemon_metadata._write_json_file(paths.heartbeat, {
+    daemon_control._write_json_file(paths.heartbeat, {
         **heartbeat, "process_identity": {**identity, "start_time": 99001},
     })
     assert not supervisor._is_gateway_healthy(quiet_unconfirmed=True)
-    daemon_metadata._write_json_file(paths.heartbeat, heartbeat)
+    daemon_control._write_json_file(paths.heartbeat, heartbeat)
 
     _publish(paths, identity, started_at, status="failed")
     assert gateway_readiness(paths).status == "failed"
@@ -208,7 +208,7 @@ def test_parent_waits_at_pid_writer_gate_while_child_publishes(birth, monkeypatc
     paths, identity, started_at = birth
     parent_entered = threading.Event()
     child_published = threading.Event()
-    flock = daemon_metadata._flocked_sidecar
+    flock = daemon_control._flocked_sidecar
 
     @contextmanager
     def gate(path):
@@ -218,7 +218,7 @@ def test_parent_waits_at_pid_writer_gate_while_child_publishes(birth, monkeypatc
         with flock(path):
             yield
 
-    monkeypatch.setattr(daemon_metadata, "_flocked_sidecar", gate)
+    monkeypatch.setattr(daemon_control, "_flocked_sidecar", gate)
     with ThreadPoolExecutor(max_workers=1) as pool:
         parent = pool.submit(gateway_process._write_gateway_start_files, paths,
                              pid=identity["pid"], command=["parent"], spawned_at=started_at)
@@ -260,7 +260,7 @@ def test_heartbeat_never_inherits_same_pid_older_birth(birth, tmp_path):
     paths, identity, started_at = birth
     old = {**identity, "start_time": 99001}
     payload = _publish(paths, old, started_at + 3)
-    daemon_metadata._write_json_file(paths.heartbeat, payload)
+    daemon_control._write_json_file(paths.heartbeat, payload)
     _write_gateway_heartbeat(paths, _stub_agent(tmp_path), status="starting", pid=identity["pid"])
     heartbeat = json.loads(paths.heartbeat.read_bytes())
     assert heartbeat["process_identity"] == identity
@@ -276,8 +276,10 @@ def test_delayed_pid_cleanup_cannot_remove_successor_file(birth, monkeypatch):
 
     @contextmanager
     def delay_cleanup(path):
-        cleanup_entered.set()
-        assert successor_published.wait(5)
+        # 写入和清理共用同一入口，只暂停后台的旧代清理。
+        if threading.current_thread() is not threading.main_thread():
+            cleanup_entered.set()
+            assert successor_published.wait(5)
         with flock(path):
             yield
 
