@@ -115,7 +115,7 @@ from ...runtime_context import (
 )
 from ...tooling.action_policy import ActionDecision
 from ...tooling.concurrency import ToolConcurrencyDescriptor, describe_tool_concurrency
-from ...tooling.executor import ToolExecution
+from ...tooling.executor import ToolExecution, _render_validation_issues
 from ...tooling.models import tool_effect_for_runtime_policy
 from ...tooling.owner_tool_scheduler import (
     ToolWorkItem,
@@ -276,6 +276,7 @@ class _ToolRoundProgress:
     stateful_orchestration_seen: bool = False
     handled_count: int = 0
     deferred_reason: str = ""
+    input_wait_start: int = 0
 
 
 # LLM: 每段原位绑定实时Compact/描述查询，保留provider顺序与审批；已完成工具轮末由宿主受限入口刷新方法目录。
@@ -610,7 +611,16 @@ def _execute_serial_step(
     handler_state = [False]
     execution = None
     try:
-        if _should_defer_orchestration(progress.stateful_orchestration_seen, call.tool_name):
+        if (progress.input_wait_start
+                and idx - progress.input_wait_start >= agent_tool_approval.AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT):
+            # 即使用户边发边填，单次采样也不能无限申请。真正的剩余容量仍在原任务锁内逐项核验。
+            code = "TASK_INPUT_CAPACITY_EXCEEDED"
+            message = "本轮输入申请已达上限，本项未发送。请先填写或取消已有输入，再分批申请剩余项。"
+            execution = _synthetic_execution(call, ToolResult.failed(
+                call, message, error_code=code, failure_stage="runtime_gate",
+                facts=ToolFailureFacts(metadata={"input_request_error": message}),
+            ), code)
+        elif _should_defer_orchestration(progress.stateful_orchestration_seen, call.tool_name):
             _emit_tool_progress(ToolProgressEvent(request, idx, call, "started", "开始"))
             started_emitted = True
             execution = _synthetic_execution(
@@ -664,6 +674,8 @@ def _execute_serial_step(
         )
     else:
         wrote_output, transition = _record_execution(request, idx, started_at, execution)
+        if not execution.result.ok:
+            _record_input_request_failure(request, call, idx, execution.result)
     progress.handled_count = idx
     progress.subagent_output_written |= wrote_output
     progress.stateful_orchestration_seen |= call.tool_name in _STATEFUL_ORCHESTRATION_TOOLS
@@ -674,11 +686,57 @@ def _execute_serial_step(
             tool_name=call.tool_name,
             idx=idx,
         )
-        _record_runtime_transition_deferred_calls(request, calls, start_idx=idx + 1)
-        progress.deferred_reason = "前一个工具改变了耐久运行上下文"
+        if transition["kind"] == "input_wait" and not progress.input_wait_start:
+            progress.input_wait_start = idx
+    # 等待屏障一直保留到本段结束，中途拒绝一张也不能放行后面的无关写入。
+    unknown_input = (execution is not None and execution.result.effect_outcome == "unknown"
+                     and _independent_input_request(request, call) is not None)
+    if unknown_input or ((transition or progress.input_wait_start)
+                         and not _continues_input_wait(request, calls, idx, execution, transition)):
+        _record_runtime_transition_deferred_calls(request, calls, start_idx=idx + 1, unknown_input=unknown_input)
+        progress.deferred_reason = "前一项输入申请结果未知，须先核对" if unknown_input else "前一个工具改变了耐久运行上下文"
     elif _round_context_over_compact_budget(request, before_context_count):
         _record_remaining_content_calls_as_deferred(request, calls, start_idx=idx + 1)
         progress.deferred_reason = "上下文需要先 compact/resume"
+
+
+def _continues_input_wait(request, calls, idx, execution, transition):
+    if transition and transition["kind"] != "input_wait":
+        return False
+    if idx >= len(calls) or execution is None:
+        return False
+    current, following = calls[idx - 1], calls[idx]
+    return (current.tool_name == following.tool_name and current.call_id != following.call_id
+            and _independent_input_request(request, current) is not None
+            and _independent_input_request(request, following) is not None)
+
+
+def _independent_input_request(request, call):
+    """只认本轮冻结工具的显式声明。空字典表示无需公开标识的独立申请。"""
+    snapshot = getattr(request.params, "tool_runtime_snapshot", None)
+    runtime = snapshot.runtime(call.tool_name) if callable(getattr(snapshot, "runtime", None)) else None
+    describe = getattr(getattr(runtime, "handler", None), "independent_input_request", None)
+    if not callable(describe) or call.schema_hash != runtime.model_spec.schema_hash:
+        return None
+    item = describe(call.arguments)
+    return item if isinstance(item, dict) else None
+
+
+def _record_input_request_failure(request, call, idx, result):
+    # 等待表达没有工具历史。仅传公开标识和宿主诊断，不能复制调用参数或整份工具输出。
+    item = _independent_input_request(request, call)
+    state = getattr(request.params, "live_archive_state", None)
+    if item is None or not isinstance(state, dict):
+        return
+    failures = state.setdefault("input_request_failures", [])
+    if len(failures) >= agent_tool_approval.AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT:
+        return
+    details = result.metadata.get("handler_details") or result.metadata
+    issues = (result.metadata.get("error_details") or {}).get("issues")
+    diagnostic = _render_validation_issues(issues)
+    message = f"未发出，请修正参数。{diagnostic}" if diagnostic else details.get("input_request_error")
+    failures.append({**item, "index": idx, "error_code": result.reported_error_code,
+                     "effect_outcome": result.effect_outcome, "message": message or result.recovery_hint})
 
 
 # LLM: 操作授权键只来自本次 tool_runtime_snapshot 里该工具 runtime policy 的 owner_grant_parameters 声明与结构化参数；
@@ -2122,20 +2180,22 @@ def _record_runtime_transition_deferred_calls(
     calls: list[ToolCall],
     *,
     start_idx: int,
+    unknown_input: bool = False,
 ) -> None:
     _record_unstarted_calls(
         request,
         calls,
         start_idx=start_idx,
-        result_factory=_runtime_transition_deferred_result,
+        result_factory=partial(_runtime_transition_deferred_result, unknown_input=unknown_input),
         phase="deferred",
         status="等待上下文刷新",
     )
 
 
-def _runtime_transition_deferred_result(call: ToolCall) -> ToolResult:
+def _runtime_transition_deferred_result(call: ToolCall, *, unknown_input: bool = False) -> ToolResult:
     return ToolResult.failed(
         call,
+        "前一项输入申请结果未知，本项未执行。请先核对原操作，不要重复申请。" if unknown_input else
         "RUNTIME_TRANSITION_DEFERRED: 前一调用改变了耐久运行上下文；本调用未执行，必须从新快照重新发起。",
         error_code="RUNTIME_TRANSITION_DEFERRED",
         failure_stage="runtime_gate",
