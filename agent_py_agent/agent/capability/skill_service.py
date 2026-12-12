@@ -154,12 +154,18 @@ class _RootScanIncomplete(Exception):
         self.partial = partial
 
 
-class _BoundedTreeCache(OrderedDict):
-    """持有所属 SkillsService 容量回调的目录状态缓存。"""
+class _BoundedTreeCache(OrderedDict[str, tuple[tuple, _SkillTreeState]]):
+    """只保存容量参数，避免目录树经闭包反向持有整份技能服务。"""
 
-    def __init__(self, capacity_provider: Callable[[], int] | None = None) -> None:
+    def __init__(self, cache_entries: int | None = None) -> None:
         super().__init__()
-        self.capacity_provider = capacity_provider
+        self._explicit = cache_entries if type(cache_entries) is int and cache_entries > 0 else None
+        self._floor = self._explicit or _SERVICE_CACHE_MAX_ENTRIES
+
+    def capacity_provider(self) -> int:
+        if self._explicit is not None:
+            return self._explicit
+        return cache_capacity.owner_agents(self._floor) if cache_capacity is not None else self._floor
 
 
 # LLM: 一个服务是 prompt、工具与子代理的唯一快照来源；能力包提供者只给原安装事实的投影，不给私有扫描根。
@@ -192,8 +198,6 @@ class SkillsService:
         self._extra_roots: tuple[Path, ...] = ()
         # 缺失的工作区根不参与身份，相同技能树共用一份内容，工作区仅在出口绑定。
         self._cache: OrderedDict[tuple[str, str], tuple[str, str, tuple[SkillRoot, ...], SkillSnapshot]] = OrderedDict()
-        self._explicit_cache_entries = cache_entries if type(cache_entries) is int and cache_entries > 0 else None
-        self._cache_floor = self._explicit_cache_entries or _SERVICE_CACHE_MAX_ENTRIES
         # _manifest_cache 是最近一次使用的 (roots, signature, manifest, errors)。
         self._manifest_cache: tuple | None = None
         # 内容缓存和清单缓存共同持有根引用，最后一个引用释放时回收该根的发现结果。
@@ -202,7 +206,7 @@ class SkillsService:
         self._root_refs: dict[SkillRoot, tuple[SkillRoot, int]] = {}
         self._contents: dict[str, SkillSnapshot] = {}
         self._content_refs: dict[str, int] = {}
-        self._root_states: OrderedDict[str, tuple[tuple, _SkillTreeState]] = _BoundedTreeCache(lambda: self._capacity)
+        self._root_states = _BoundedTreeCache(cache_entries)
         # 兼容已有宿主观察口，只有 _root_states 持有真实状态。
         self._trees = self._root_states
         # 弱引用保留在途工作区投影的对象身份，历史工作区不再占内容缓存槽。
@@ -220,9 +224,7 @@ class SkillsService:
 
     @property
     def _capacity(self) -> int:
-        if self._explicit_cache_entries is not None:
-            return self._explicit_cache_entries
-        return cache_capacity.owner_agents(self._cache_floor) if cache_capacity is not None else self._cache_floor
+        return self._root_states.capacity_provider()
 
     # LLM: 新根集合须同时清除快照与stat缓存，不能跨来源复用旧manifest。
     # 函数用途: 设置宿主额外根并使发现缓存失效。

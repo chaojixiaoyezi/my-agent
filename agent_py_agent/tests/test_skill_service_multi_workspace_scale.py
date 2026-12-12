@@ -1,5 +1,7 @@
 """技能根按事实共享，工作区绑定与用户策略保持独立。"""
 
+import gc
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from pathlib import Path
@@ -137,6 +139,22 @@ def test_force_reload_and_clear_bypass_root_validation_window(tmp_path, clock):
     path.write_text(path.read_text(encoding="utf-8").replace("第二版", "第三版"), encoding="utf-8")
     service.clear_cache()
     assert service.snapshot_for().resolve("method").description == "第三版"
+
+
+@pytest.mark.parametrize("cache_entries", [None, 3])
+def test_tree_capacity_does_not_keep_released_skill_catalog_alive(tmp_path, cache_entries):
+    _skill(tmp_path / "shared", "method")
+    service = _service(tmp_path, cache_entries=cache_entries)
+    assert service.snapshot_for().resolve("method") is not None
+    reference = weakref.ref(service)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del service
+        assert reference() is None
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def test_capacity_provider_bounds_all_service_caches_and_can_grow(tmp_path, monkeypatch, clock):

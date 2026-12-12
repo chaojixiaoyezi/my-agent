@@ -131,14 +131,21 @@ def owner_config(request, tmp_path):
     return config
 
 
+def _runtime_references(worker):
+    # 不只看已清空的外壳；调度快照、历史解析器和技能树也应随独占 worker 一起退场。
+    return tuple(weakref.ref(part) for part in (
+        worker, worker.scheduler_service, worker.scheduler_repository, worker.skills_service,
+    ))
+
+
 def test_dispose_releases_real_agent_immediately_and_is_idempotent(tmp_path, owner_config, no_cycle_collection):
     worker = SimpleAgent(owner_config, tmp_path)
-    reference = weakref.ref(worker)
+    references = _runtime_references(worker)
     worker.tools.close_mcp_clients()
     worker.dispose_ephemeral_runtime_references()
     worker.dispose_ephemeral_runtime_references()
     del worker
-    assert reference() is None
+    assert all(ref() is None for ref in references)
 
 
 def test_successive_native_workers_release_before_next_slice(tmp_path, owner_config, monkeypatch, no_cycle_collection):
@@ -148,7 +155,7 @@ def test_successive_native_workers_release_before_next_slice(tmp_path, owner_con
 
     def observe_build(agent_type, params):
         worker = build(agent_type, params)
-        references.append(weakref.ref(worker))
+        references.append(_runtime_references(worker))
         return worker
 
     monkeypatch.setattr(runner, "_build_worker_agent", observe_build)
@@ -158,7 +165,7 @@ def test_successive_native_workers_release_before_next_slice(tmp_path, owner_con
             params = runner.RunSubagentWorkerParams(owner_config, tmp_path, task.id, "", True, 1, False, "")
             result = runner._run_subagent_worker(params)
             assert result.run_id == task.id and result.dry_run and result.ok
-            assert references[-1]() is None
+            assert all(ref() is None for ref in references[-1])
         assert len(references) == 4
     finally:
         host.tools.close_mcp_clients()

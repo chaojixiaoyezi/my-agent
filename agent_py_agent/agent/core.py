@@ -764,7 +764,7 @@ class SimpleAgent(
         self.skills_service.learning_explore_percent_provider = None
         self.conversation_store.threads.model_default = None
         self.scheduler_service.cancel_retry_config_provider = None
-        self.scheduler_repository.interval_overlap_policy_provider = None
+        self.scheduler_repository.dispose_ephemeral_runtime_references()
         # 运行中还会按需创建持有本实例的服务（例如 subagent lifecycle）；一起释放正向引用。
         owned.clear()
 
