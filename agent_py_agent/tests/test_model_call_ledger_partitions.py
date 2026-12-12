@@ -478,7 +478,7 @@ def test_single_purpose_retained_graph_and_split_on_late_second_purpose():
                 continue
             seen.add(id(node))
             pending.extend(gc.get_referents(node))
-        assert len(seen) <= 10
+        assert len(seen) <= 6
 
     original = ledger.cumulative_summary(run_id="run-1023")
     original["purpose_breakdown"]["main"]["status_counts"]["finished"] = -1
@@ -500,3 +500,31 @@ def test_single_purpose_retained_graph_and_split_on_late_second_purpose():
         assert main["provider_http_attempt_count"] == result["provider_http_attempt_count"] == 1
         assert decision["provider_http_attempt_count"] == 0
         assert (main["output_tokens"], decision["output_tokens"], result["output_tokens"]) == (3, 7, 10)
+
+
+def test_reopened_retry_and_late_identity_without_a_retained_start():
+    from agent_py_agent.agent.contracts.model_call_ledger import ModelCallRecord, _ModelCallAggregate
+
+    ledger = ModelCallLedger()
+    identity = dict(request_id="request", run_id="run", purpose="main")
+    ids = dict(identity, identity="retry")
+    first = ledger.open_logical_call(**ids)
+    assert ledger.open_logical_call(**ids) == first
+    ledger.close_logical_call(**identity, logical_call_id=first)
+    second = ledger.open_logical_call(**ids)
+    assert second != first
+    ledger.close_logical_call(**identity, logical_call_id=first)
+    assert ledger.open_logical_call(**ids) == second
+    ledger.close_logical_call(**identity, logical_call_id=second)
+
+    # 明细尚在、原 scope 已被裁掉时，迟到回报只能恢复名字，不能补造物理尝试。
+    aggregate = _ModelCallAggregate()
+    record = ModelCallRecord("late", "backend", "model", 0)
+    aggregate.observe_update(record, record)
+    result = aggregate.to_summary()
+    assert result["backends"] == ["backend"] and result["models"] == ["model"]
+    assert result["backend_attempt_counts"] == result["model_attempt_counts"] == {}
+    aggregate.observe_new(record)
+    result = aggregate.to_summary()
+    assert result["backend_attempt_counts"] == {"backend": 1}
+    assert result["model_attempt_counts"] == {"model": 1}

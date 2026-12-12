@@ -306,8 +306,6 @@ class _ModelCallTotals:
     provider_http_attempt_count: int = 0
     provider_http_retry_count: int = 0
     status_counts: dict[str, int] = field(default_factory=dict)
-    backends: set[str] = field(default_factory=set)
-    models: set[str] = field(default_factory=set)
     # 按名记物理尝试次数：同一累计账分几次落盘时，增量行靠次数差值说清“这一行的调用用了哪些后端/模型”。
     backend_attempt_counts: dict[str, int] = field(default_factory=dict)
     model_attempt_counts: dict[str, int] = field(default_factory=dict)
@@ -344,10 +342,8 @@ class _ModelCallTotals:
         self.provider_http_retry_count += max(0, record.provider_attempt_count - 1)
         self.status_counts[record.status] = self.status_counts.get(record.status, 0) + 1
         if record.backend:
-            self.backends.add(record.backend)
             self.backend_attempt_counts[record.backend] = self.backend_attempt_counts.get(record.backend, 0) + 1
         if record.model:
-            self.models.add(record.model)
             self.model_attempt_counts[record.model] = self.model_attempt_counts.get(record.model, 0) + 1
         self._observe_usage_delta(None, record)
         self._observe_latency_delta(None, record)
@@ -382,10 +378,11 @@ class _ModelCallTotals:
             0,
             self.provider_http_retry_count + retry_delta,
         )
+        # 迟到回报可能遇到已裁剪后重建的 scope。零值只保存出现过的名字，不对外报告尝试。
         if current.backend:
-            self.backends.add(current.backend)
+            self.backend_attempt_counts.setdefault(current.backend, 0)
         if current.model:
-            self.models.add(current.model)
+            self.model_attempt_counts.setdefault(current.model, 0)
         self._observe_usage_delta(previous, current)
         self._observe_latency_delta(previous, current)
 
@@ -447,6 +444,8 @@ class _ModelCallTotals:
             status: max(0, int(self.status_counts.get(status, 0)))
             for status in _SUMMARY_STATUSES
         }
+        backends = sorted(self.backend_attempt_counts)
+        models = sorted(self.model_attempt_counts)
         return {
             **self.latency_totals,
             "logical_model_turn_count": logical_count,
@@ -455,10 +454,10 @@ class _ModelCallTotals:
             "provider_http_attempt_count": max(0, self.provider_http_attempt_count),
             "provider_http_retry_count": max(0, self.provider_http_retry_count),
             "status_counts": statuses,
-            "backends": sorted(self.backends),
-            "models": sorted(self.models),
-            "backend_attempt_counts": dict(sorted(self.backend_attempt_counts.items())),
-            "model_attempt_counts": dict(sorted(self.model_attempt_counts.items())),
+            "backends": backends,
+            "models": models,
+            "backend_attempt_counts": {k: self.backend_attempt_counts[k] for k in backends if self.backend_attempt_counts[k]},
+            "model_attempt_counts": {k: self.model_attempt_counts[k] for k in models if self.model_attempt_counts[k]},
             "accounted_input_tokens": max(0, self.accounted_input_tokens),
             "output_tokens": max(0, self.output_tokens),
             "total_tokens": max(
@@ -535,7 +534,7 @@ def model_call_purpose(record: ModelCallRecord) -> str:
 # 类用途: 在同一个 scope 内维护累计值和用途分区。
 @dataclass(slots=True)
 class _ModelCallAggregate(_ModelCallTotals):
-    retry_logical_call_ids: dict[tuple[str, str], str] = field(default_factory=dict)
+    retry_logical_call_ids: dict[tuple[str, str], str] | None = None
     usage_scope_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     _single_purpose: str = ""
     _partitions: dict[str, _ModelCallTotals] | None = None
@@ -553,11 +552,11 @@ class _ModelCallAggregate(_ModelCallTotals):
             if not self._single_purpose or self._single_purpose == purpose:
                 self._single_purpose = purpose
                 return None
-            # 在第二种用途首次入账之前分离旧值。叶子仅有标量、标量集合和计数字典。
+            # 在第二种用途首次入账之前分离旧值。叶子仅有标量和计数字典。
             previous = _ModelCallTotals()
             for item in fields(_ModelCallTotals):
                 value = getattr(self, item.name)
-                setattr(previous, item.name, value.copy() if isinstance(value, (dict, set)) else value)
+                setattr(previous, item.name, value.copy() if isinstance(value, dict) else value)
             self._partitions = {self._single_purpose: previous}
             self._single_purpose = ""
         bucket = self._partitions.get(purpose)
@@ -1053,6 +1052,8 @@ class ModelCallLedger:
             if aggregate is None:
                 aggregate = self._scope_aggregates[scope] = _ModelCallAggregate()
             key = (purpose, identity)
+            if aggregate.retry_logical_call_ids is None:
+                aggregate.retry_logical_call_ids = {}
             if key not in aggregate.retry_logical_call_ids:
                 aggregate.retry_logical_call_ids[key] = f"{identity}:{uuid.uuid4().hex}"
             return aggregate.retry_logical_call_ids[key]
@@ -1070,8 +1071,11 @@ class ModelCallLedger:
                     if totals is not None and totals.logical_call_counts.pop(key, 0):
                         totals.closed_logical_call_count += 1
                 retry_key = (purpose, logical_call_id.rpartition(":")[0])
-                if aggregate.retry_logical_call_ids.get(retry_key) == logical_call_id:
-                    del aggregate.retry_logical_call_ids[retry_key]
+                retries = aggregate.retry_logical_call_ids
+                if retries and retries.get(retry_key) == logical_call_id:
+                    del retries[retry_key]
+                    if not retries:
+                        aggregate.retry_logical_call_ids = None
 
     # LLM: request_id 优先；累计容器的唯一代次随摘要返回，进程重启或 LRU 重建不得沿用旧游标。
     # 函数用途: 查询一次请求的完整累计用量及统计代次，前后台交接复用、真正新调用另计。
