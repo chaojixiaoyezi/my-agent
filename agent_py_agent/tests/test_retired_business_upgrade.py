@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import replace
 
@@ -10,6 +11,7 @@ from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
+    ensure_owner_home,
     home_paths_with_owner,
     resolve_owner_home,
 )
@@ -59,3 +61,90 @@ def test_upgrade_archives_an_orphaned_assignment_and_keeps_original_session(tmp_
     timestamp = receipt.stat().st_mtime_ns
     run_owner_retention_if_due(home)
     assert receipt.stat().st_mtime_ns == timestamp
+
+
+# 下面用例覆盖 P1-1/P2-3：单条坏旧记录不能卡住 owner 维护，收口回报两条路径只发一次。
+_NOW = 1_900_000_000.0
+_DAY = 86400
+
+
+def _owner_store(tmp_path, channel):
+    identity = (OwnerIdentity.local_main() if channel == "chat"
+                else OwnerIdentity.provider_user("feishu", "ou_fixture"))
+    # 按真实安装播种 owner 目录与保留策略，保留阶段才会真正执行。
+    home = home_paths_with_owner(home_paths(tmp_path), ensure_owner_home(tmp_path, identity))
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    sender = store.threads.get_or_create({
+        "channel": channel, "channel_conversation_id": "fixture-chat", "channel_user_id": "fixture-user",
+        "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir)})
+    store.storage.session_tasks_dir.mkdir(exist_ok=True)
+    return home, store, sender
+
+
+def _retirement(home):
+    archive = home.owner_home_dir / "data" / "retired_business" / "v1"
+    return archive, json.loads((archive / "receipt.json").read_bytes())
+
+
+def _legacy_assignment(store, sender, target_id):
+    task = SessionTask("old-assignment", sender.thread_id, target_id, "", status="accepted",
+                       dedupe_key="original-key", task_run_id="original-run",
+                       metadata={"business_context": {"space_id": "old", "task_id": "old-assignment"}})
+    (store.storage.session_tasks_dir / "old-assignment.json").write_text(json.dumps(task.to_dict()))
+    return task
+
+
+@pytest.mark.parametrize("fault", ("torn_thread", "torn_task", "task_id_mismatch"))
+@pytest.mark.parametrize("channel", ("chat", "feishu"))
+def test_bad_legacy_record_is_quarantined_and_owner_maintenance_keeps_running(tmp_path, channel, fault):
+    home, store, _sender = _owner_store(tmp_path, channel)
+    if fault == "torn_thread":
+        bad, code = store.storage.threads_dir / "thread-torn.json", "BUSINESS_RETIREMENT_THREAD_UNREADABLE"
+        bad.write_text('{"thread_id": "thread-to')
+    elif fault == "torn_task":
+        bad, code = store.storage.session_tasks_dir / "task-torn.json", "BUSINESS_RETIREMENT_TASK_UNREADABLE"
+        bad.write_text('{"task_id": "task-to')
+    else:
+        bad, code = store.storage.session_tasks_dir / "task-renamed.json", "BUSINESS_RETIREMENT_TASK_ID_MISMATCH"
+        bad.write_text(json.dumps(SessionTask("task-other", "thread-a", "thread-b", "").to_dict()))
+    original = bad.read_bytes()
+    state_path = home.owner_home_dir / "data" / "maintenance.json"
+
+    results = [run_owner_retention_if_due(home, now=_NOW)]
+    # 首拍即使迁移未完成，保留/FTS/存储维护也已照常落账（坏线程记录让保留按基线报 policy_unavailable）。
+    assert json.loads(state_path.read_bytes())["apply_outcome"] == "applied"
+    for step in range(1, 10):
+        results.append(run_owner_retention_if_due(home, now=_NOW + step * 2 * _DAY))
+        if _retirement(home)[1]["state"] == "complete":
+            break
+    archive, receipt = _retirement(home)
+    assert receipt["state"] == "complete" and receipt["quarantined"] == {code: 1}
+    assert all(result.ran for result in results)
+    quarantined, = [json.loads(path.read_bytes()) for path in archive.glob("quarantine/*/*.json")]
+    assert quarantined["code"] == code and quarantined["attempts"] == 3
+    assert quarantined["source"][-1] == bad.name and quarantined["size"] == len(original)
+    assert quarantined["sha256"] == hashlib.sha256(original).hexdigest()
+    assert bad.read_bytes() == original
+    assert json.loads(state_path.read_bytes())["apply_outcome"] == "applied"
+    timestamp = (archive / "receipt.json").stat().st_mtime_ns
+    run_owner_retention_if_due(home, now=_NOW + 30 * _DAY)
+    assert (archive / "receipt.json").stat().st_mtime_ns == timestamp
+
+
+@pytest.mark.parametrize("channel", ("chat", "feishu"))
+def test_ownerless_sender_assignment_settles(tmp_path, channel):
+    home, store, sender = _owner_store(tmp_path, channel)
+    path = store.storage.threads_dir / (sender.thread_id + ".json")
+    raw = json.loads(path.read_bytes())
+    raw.pop("owner_id")
+    path.write_text(json.dumps(raw))
+    assert store.threads.require(sender.thread_id).owner_id == ""
+    _legacy_assignment(store, sender, "thread-bg-" + "b" * 32)
+
+    for step in range(10):
+        run_owner_retention_if_due(home, now=_NOW + step * 2 * _DAY)
+        if _retirement(home)[1]["state"] == "complete":
+            break
+    assert _retirement(home)[1] == {**_retirement(home)[1], "state": "complete", "quarantined": {}}
+    closed = store.session_tasks.require("old-assignment")
+    assert (closed.status, closed.failure_code) == ("failed", "BUSINESS_RETIREMENT_EFFECT_UNKNOWN")

@@ -321,14 +321,13 @@ def test_controller_internal_typeerror_runs_once_and_preserves_isolation(tmp_pat
         return original(scoped_home, now=now)
 
     monkeypatch.setattr(gateway_loops, 'run_owner_retention_if_due', broken)
+    assert controller.tick(now=200_000)['ran'] == 2
     if scoped:
-        assert controller.tick(now=200_000)['ran'] == 2
         assert calls == [home.owner_home_dir, owners[1].home_dir]
-        assert 'gateway_owner_maintenance.owner' in capsys.readouterr().err
     else:
-        with pytest.raises(TypeError) as raised:
-            controller.tick(now=200_000)
-        assert raised.value is error and not calls
+        # base 与 scoped 同口径隔离（P1-1）：只打印，同拍两个 scoped owner 照常维护。
+        assert calls == [owners[0].home_dir, owners[1].home_dir]
+    assert 'gateway_owner_maintenance.owner' in capsys.readouterr().err
     assert seen.count(target) == 1
 
 
@@ -497,7 +496,14 @@ def test_base_overrun_cannot_permanently_exclude_scoped_owners(tmp_path, monkeyp
     assert len(idle_starts) == (3 if slow_stage == 'idle_compact' else 2)
 
 
-def test_failed_base_overrun_preserves_exception_and_next_scoped_opportunity(tmp_path, monkeypatch, maintenance_clock):
+def _base_errors(capsys, message):
+    return [line for line in capsys.readouterr().err.splitlines()
+            if line.startswith('[gateway-loop-error] ') and message in line]
+
+
+# LLM: base 失败只打印、不出 tick（P1-1）；超时的 base 仍让出下一拍，scoped owner 的续作机会不丢。
+def test_failed_base_overrun_preserves_exception_and_next_scoped_opportunity(tmp_path, monkeypatch, maintenance_clock,
+                                                                              capsys):
     partial = {'owner-000', 'owner-001'}
     controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 2, partial=partial)
     controller.tick(now=200_000)
@@ -512,18 +518,17 @@ def test_failed_base_overrun_preserves_exception_and_next_scoped_opportunity(tmp
 
     monkeypatch.setattr(gateway_loops, 'run_owner_retention_if_due', overrun)
     calls.clear()
+    capsys.readouterr()
     for tick in range(4):
+        result = controller.tick(now=200_001 + tick)
         if tick % 2 == 0:
-            with pytest.raises(OSError) as raised:
-                controller.tick(now=200_001 + tick)
-            assert raised.value is error and controller._base_yield
+            assert len(_base_errors(capsys, str(error))) == 1 and controller._base_yield
         else:
-            result = controller.tick(now=200_001 + tick)
             assert result['ran'] == 1  # 只报告真实scoped服务，不给失败/未执行base造结果。
     assert calls == [owner.home_dir for owner in owners]
 
 
-def test_failed_base_overrun_still_discovers_previously_unknown_owners(tmp_path, monkeypatch, maintenance_clock):
+def test_failed_base_overrun_still_discovers_previously_unknown_owners(tmp_path, monkeypatch, maintenance_clock, capsys):
     partial = {'owner-000', 'owner-001'}
     controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 0, partial=partial)
     controller.tick(now=200_000)
@@ -539,34 +544,41 @@ def test_failed_base_overrun_still_discovers_previously_unknown_owners(tmp_path,
 
     monkeypatch.setattr(gateway_loops, 'run_owner_retention_if_due', overrun)
     calls.clear()
+    capsys.readouterr()
     for tick in range(8):
+        controller.tick(now=200_001 + tick)
         if tick % 2 == 0:
-            with pytest.raises(OSError) as raised:
-                controller.tick(now=200_001 + tick)
-            assert raised.value is error
-        else:
-            controller.tick(now=200_001 + tick)
+            assert len(_base_errors(capsys, str(error))) == 1
         assert len(controller._priority) <= 64
     assert all(owner.home_dir in calls for owner in newcomers)
 
 
-def test_base_cleanup_clock_failure_does_not_replace_source_exception(tmp_path, monkeypatch, maintenance_clock):
+# LLM: base 收尾读时钟失败不能替换原失败：打印的仍是原 OSError，时钟恢复后同拍 scoped owner 照常维护。
+def test_base_cleanup_clock_failure_does_not_replace_source_exception(tmp_path, monkeypatch, maintenance_clock, capsys):
     controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 1)
     source_error = OSError('synthetic original maintenance failure')
     timing_error = RuntimeError('synthetic cleanup clock unavailable')
+    working = gateway_loops.time.monotonic
+    original = gateway_loops.run_owner_retention_if_due
 
     def clock_unavailable():
+        monkeypatch.setattr(gateway_loops.time, 'monotonic', working)
         raise timing_error
 
     def broken(scoped, *, now):
+        if scoped.owner_home_dir != home.owner_home_dir:
+            return original(scoped, now=now)
         monkeypatch.setattr(gateway_loops.time, 'monotonic', clock_unavailable)
         raise source_error
 
     monkeypatch.setattr(gateway_loops, 'run_owner_retention_if_due', broken)
-    with pytest.raises(OSError) as raised:
-        controller.tick(now=200_000)
-    assert raised.value is source_error
-    assert controller._base_yield and controller._discovery_debt
+    capsys.readouterr()
+    controller.tick(now=200_000)
+    printed = _base_errors(capsys, 'synthetic')
+    assert len(printed) == 1 and str(source_error) in printed[0] and str(timing_error) not in printed[0]
+    # 收尾时钟不可读按耗尽处理并让出下拍；发现债已在同拍偿还，scoped owner 已维护。
+    assert controller._base_yield and not controller._discovery_debt
+    assert calls == [owners[0].home_dir]
 
 
 def test_not_due_owner_avoids_full_path_assembly_but_refreshes_hint(tmp_path, monkeypatch, maintenance_clock):

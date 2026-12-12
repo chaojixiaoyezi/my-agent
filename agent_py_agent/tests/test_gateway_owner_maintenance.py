@@ -239,6 +239,72 @@ def test_gateway_owner_maintenance_waits_for_monotonic_startup_grace(tmp_path: P
     assert marker["status"] == "success"
 
 
+def _feishu_owner_with_old_cache(base_home, user):
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+
+    owner = ensure_owner_home(base_home.root, OwnerIdentity.provider_user("feishu", user))
+    old_cache = owner.cache_dir / "old.tmp"
+    old_cache.write_text("old", encoding="utf-8")
+    os.utime(old_cache, (1, 1))
+    policy = json.loads(owner.retention_json.read_text(encoding="utf-8"))
+    policy.update({"cache_days": 1})
+    owner.retention_json.write_text(json.dumps(policy), encoding="utf-8")
+    return owner, old_cache
+
+
+# LLM: local/main 维护抛出任何非提交门异常时，同拍 Feishu scoped owner 仍须维护（P1-1 Gateway 半边）。
+# 函数用途: 验证 base owner 异常只打印、不中断 tick。
+def test_base_owner_failure_does_not_stop_scoped_owner_maintenance(tmp_path, monkeypatch, capsys, maintenance_clock):
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.cli import gateway_loops
+
+    base_home = ensure_my_agent_home(tmp_path)
+    owner, old_cache = _feishu_owner_with_old_cache(base_home, "ou-after-base")
+    original = gateway_loops.run_owner_retention_if_due
+
+    def base_fails(home, **kwargs):
+        if home.owner_home_dir == base_home.owner_home_dir:
+            raise ValueError("BUSINESS_RETIREMENT_THREAD_UNREADABLE")
+        return original(home, **kwargs)
+
+    monkeypatch.setattr(gateway_loops, "run_owner_retention_if_due", base_fails)
+    summary = _tick_after_startup_grace(_controller_for(base_home, monkeypatch), maintenance_clock)
+
+    assert summary["scanned"] == 1 and summary["failed"] == 0
+    assert not old_cache.exists()
+    assert json.loads((owner.data_dir / "maintenance.json").read_text(encoding="utf-8"))["status"] == "success"
+    errors = [json.loads(line.split(" ", 1)[1]) for line in capsys.readouterr().err.splitlines()
+              if line.startswith("[gateway-loop-error] ")]
+    assert [(row["context"], row["worker_id"]) for row in errors] == [("gateway_owner_maintenance.owner", "local/main")]
+
+
+# LLM: 真实坏旧记录同时落在 local/main 与 Feishu owner 上；迁移隔离坏记录，两边保留都照常执行。
+# 函数用途: 端到端验证退役迁移不再卡住任一通道的 owner 维护。
+def test_torn_legacy_records_do_not_stall_tui_or_feishu_maintenance(tmp_path, monkeypatch, maintenance_clock):
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+
+    base_home = ensure_my_agent_home(tmp_path)
+    owner, old_cache = _feishu_owner_with_old_cache(base_home, "ou-torn-record")
+    for root in (base_home.owner_home_dir, owner.home_dir):
+        store = ConversationStore(root / "conversations")
+        store.threads.get_or_create({"channel": "feishu", "channel_conversation_id": "fixture-chat",
+                                     "channel_user_id": "fixture-user", "owner_id": "fixture"})
+        (store.storage.threads_dir / "thread-torn.json").write_text('{"thread_id": "thread-to', encoding="utf-8")
+    controller = _controller_for(base_home, monkeypatch)
+    _tick_after_startup_grace(controller, maintenance_clock)
+    assert not old_cache.exists()
+    for tick in range(1, 16):
+        maintenance_clock.now += 60
+        controller.tick(now=200_000 + tick * 60)
+    for root in (base_home.owner_home_dir, owner.home_dir):
+        marker = json.loads((root / "data" / "maintenance.json").read_text(encoding="utf-8"))
+        assert marker["apply_outcome"] == "applied"
+        receipt = json.loads((root / "data" / "retired_business" / "v1" / "receipt.json").read_text(encoding="utf-8"))
+        assert receipt["state"] == "complete"
+        assert receipt["quarantined"] == {"BUSINESS_RETIREMENT_THREAD_UNREADABLE": 1}
+
+
 # LLM: 只替换已加载repo的清理返回，保留真实分页和cache删除；单owner失败不能中止其它清理及保留。
 # 函数用途: 验证安全清理异常按owner隔离并报告warning。
 def test_h10_h11_cleanup_failure_isolated_before_retention(tmp_path, monkeypatch, maintenance_clock, caplog):

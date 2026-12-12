@@ -965,7 +965,8 @@ def _retire_business_wake(runtime, thread, request):
     if not (legacy_business_thread(thread) or (task is not None and legacy_business_assignment(task))):
         return None
     home = runtime.agent.home_paths
-    if (thread.owner_id != str(home.owner_id)
+    # 早期线程记录没有 owner_id（读出为空串），与维护归档一样按本 owner 旧记录处理。
+    if (thread.owner_id not in ("", str(home.owner_id))
             or (task is not None and task.target_thread_id != thread.thread_id)):
         raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
     task = archive_retired_wake(home, runtime.store, thread, task)

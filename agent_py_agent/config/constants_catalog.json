@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2018,
+  "count": 2020,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14532,6 +14532,14 @@
       "description": ""
     },
     {
+      "name": "_QUARANTINE_RAW_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "隔离归档只留坏记录前 64 KiB 原文（已脱敏）供核查，完整长度与摘要另记，原文件不动。"
+    },
+    {
       "name": "_QUOTA_CATCH_UP_MAX_ENTRIES",
       "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
       "value": 1024,
@@ -14570,6 +14578,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "一次整份拒绝写入摘要日志的原因条数上限；只截断日志，不影响维护状态里的完整 load_errors。"
+    },
+    {
+      "name": "_RETIREMENT_PAGE_ATTEMPTS_COUNT",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": "同一页里读不出、无主或属主不符的记录最多重试三拍，之后隔离并继续分页。"
     },
     {
       "name": "OWNER_QUOTA_PERMANENT_HEADROOM_PERCENT",

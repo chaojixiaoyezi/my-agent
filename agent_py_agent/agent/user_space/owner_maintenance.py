@@ -31,7 +31,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
-from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..common.owner_write_errors import BackgroundCommitRefused, ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..conversation.retired_business import (
     SESSION_SPACE_KEY,
@@ -379,11 +379,12 @@ def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -
 
     home = Path(owner_home)
     current = float(now if now is not None else time.time())
-    if home.is_dir() and retirement_due(home):
-        return True
     previous = _read_fts_maintenance_state(_maintenance_state_path(home))
     maintenance_fence(previous)
     maintenance_fence(previous.get('storage_maintenance', {}))
+    # 已开始未完成的退役迁移按退避自行到期；尚无收据时随下一次到期维护开始，不打乱维护节奏。
+    if home.is_dir() and retirement_due(home, now=current, started_only=True):
+        return True
     due = next_upgrade_at(home, previous, current)
     if due is not None and due <= current:
         return True
@@ -725,12 +726,12 @@ def run_owner_retention_if_due(
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with locked_json_path(state_path):
-        retirement = None
-        if retirement_due(Path(home.owner_home_dir)):
-            retirement = advance_business_retirement(_default_identity_home(home))
         previous = _read_fts_maintenance_state(state_path)
         maintenance_fence(previous)
         maintenance_fence(previous.get('storage_maintenance', {}))
+        retirement = None
+        if retirement_due(Path(home.owner_home_dir), now=current):
+            retirement = _advance_business_retirement_isolated(home, now=current)
         retention_due = _retention_maintenance_due(home.owner_home_dir, now=current)
         try:
             projection = _advance_local_fts_projection(home, previous, current)
@@ -2530,6 +2531,13 @@ _PAGE_ITEMS = 24
 # 这些集合包含旧业务记录。正在使用的通知和命令审批留在各自原存储。
 _COLLECTIONS = frozenset({"autonomy_grants", "autonomy_policy", "scope_rules", "scope_task_rules",
                           "scope_task_scopes", "scope_task_constraints", "policy_command_rules", "policy_tool_config"})
+# 同一页里读不出、无主或属主不符的记录最多重试三拍，之后隔离并继续分页。
+_RETIREMENT_PAGE_ATTEMPTS_COUNT = 3
+# 隔离归档只留坏记录前 64 KiB 原文（已脱敏）供核查，完整长度与摘要另记，原文件不动。
+_QUARANTINE_RAW_BYTES = 64 * 1024
+# 整步失败（收据或归档写不进）按次退避，最长一天；保留、FTS 与存储维护照常运行。
+_RETIREMENT_RETRY_SECONDS = (300, 3600, 86400)
+_RETIREMENT_CONTRACT_ERRORS = (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError, BackgroundCommitRefused)
 
 
 def _read(root, parts):
@@ -2574,7 +2582,8 @@ def _assignment_record(root, parts, task, threads, owner_id):
         return False
     source = threads.load(task.sender_thread_id)
     target = threads.load(task.target_thread_id)
-    if any(thread.owner_id != owner_id for thread in (source, target) if thread is not None):
+    # 早期线程记录没有 owner_id，读出为空串；与 _thread_record 一样按本 owner 目录里的旧记录处理。
+    if any(thread.owner_id not in ("", owner_id) for thread in (source, target) if thread is not None):
         raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
     # 先保存原终态或未决记录。未知效果保留原派发键、绑定和执行引用。
     _archive(root, parts, {
@@ -2605,7 +2614,30 @@ def archive_retired_wake(home, store, thread, task):
     return task
 
 
-def _archive_page(root, owner, store_parts, lane, names):
+def _failure_code(exc):
+    text = str(exc)
+    return text if text.startswith("BUSINESS_RETIREMENT_") else type(exc).__name__
+
+
+def _quarantine(root, source, code, attempts):
+    """坏记录原文件不动：有界原文、长度与摘要连同原因码放进同一 owner 私有归档。"""
+    identity = hashlib.sha256("/".join(source).encode()).hexdigest()
+    try:
+        raw = read_bytes_beneath(root, tuple(source), max_bytes=_MAX_SOURCE_BYTES)
+    except (OSError, ValueError):
+        raw = None
+    _publish(root, (*_ARCHIVE, "quarantine", identity[:2], identity + ".json"), {
+        "source": list(source), "code": code, "attempts": attempts,
+        "size": None if raw is None else len(raw),
+        "sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+        "raw": None if raw is None else redact_bearer_values(
+            raw[:_QUARANTINE_RAW_BYTES].decode("utf-8", errors="replace")),
+    })
+
+
+# LLM: 单条记录失败只记原因码，不挡同页其它记录。
+# 函数用途: 归档一页旧线程或旧派活记录，失败记录交给调用方按页有界重试。
+def _archive_page(root, owner, store_parts, lane, names, failures):
     from ..conversation.session_tasks import SessionTaskStore
 
     storage = ConversationStorage(root.joinpath(*store_parts), initialize=False)
@@ -2615,64 +2647,173 @@ def _archive_page(root, owner, store_parts, lane, names):
         if not name.endswith(".json"):
             continue
         parts = (*store_parts, lane, name)
-        if tasks is None:
-            thread, error = threads.load_report(name[:-5])
-            if error is not None:
-                raise ValueError("BUSINESS_RETIREMENT_THREAD_UNREADABLE")
-            if thread is not None:
-                _thread_record(root, parts, thread, owner)
-        elif (task := tasks.load(name[:-5])) is not None:
+        try:
+            if tasks is None:
+                thread, error = threads.load_report(name[:-5])
+                if error is not None:
+                    raise ValueError("BUSINESS_RETIREMENT_THREAD_UNREADABLE")
+                if thread is not None:
+                    _thread_record(root, parts, thread, owner)
+                continue
+            try:
+                task = tasks.load(name[:-5])
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise ValueError("BUSINESS_RETIREMENT_TASK_UNREADABLE") from exc
+            if task is None:
+                continue
             if task.task_id != name[:-5]:
                 raise ValueError("BUSINESS_RETIREMENT_TASK_ID_MISMATCH")
             if _assignment_record(root, parts, task, threads, owner):
                 tasks.reconcile_legacy_retirement(task)
+        except _RETIREMENT_CONTRACT_ERRORS:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单条旧记录隔离，原因码进入有界重试与隔离归档。
+            failures[parts] = _failure_code(exc)
 
 
-def retirement_due(root: Path) -> bool:
-    state = _read(root, _RECEIPT)
-    return state is None or state.get("state") != "complete"
+def _archive_store_page(root, owner, state, failures, limit):
+    index = state["index"]
+    parts, lane = tuple(state["stores"][index]), state["lane"]
+    names = []
+    try:
+        names, cursor, done = directory_page(root, (*parts, lane), state["cursor"], limit, require_dir_fd=False)
+        _archive_page(root, owner, parts, lane, names, failures)
+    except _RETIREMENT_CONTRACT_ERRORS:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 整个车道读不出时同样有界重试后隔离，不挡其余库。
+        failures[(*parts, lane)] = _failure_code(exc)
+        done = True
+    if not done:
+        return {"cursor": cursor}, len(names)
+    if lane == "threads":
+        return {"lane": "session_tasks", "cursor": {}}, len(names)
+    return {"index": index + 1, "lane": "threads", "cursor": {}}, len(names)
+
+
+def _settle_position(root, owner, state, failures, step):
+    """有失败且未满三次时原位置下拍重试；否则隔离失败记录并前进到 step。"""
+    attempts = int(state.get("attempts") or 0) + 1 if failures else 0
+    if failures and attempts < _RETIREMENT_PAGE_ATTEMPTS_COUNT:
+        # 已归档记录与已收口派活重试时幂等跳过。
+        return {**state, "attempts": attempts}, False
+    quarantined = dict(state.get("quarantined") or {})
+    for source, code in failures.items():
+        _quarantine(root, source, code, attempts)
+        quarantined[code] = quarantined.get(code, 0) + 1
+        _logger.warning("BUSINESS_RETIREMENT_RECORD_QUARANTINED owner=%s code=%s source=%s",
+                        owner, code, "/".join(source))
+    return {**state, **step, "attempts": 0, "quarantined": quarantined}, True
+
+
+def _archive_owner_data(root, owner, failures):
+    catalog = ("data", "business", "catalog.json")
+    for parts in (catalog, *(("data", "business_v13", name + ".json") for name in sorted(_COLLECTIONS))):
+        try:
+            value = _read(root, parts)
+            if value is None:
+                continue
+            if parts == catalog and value.get("owner_id", owner) != owner:
+                raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+            _archive(root, parts, value)
+        except _RETIREMENT_CONTRACT_ERRORS:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 同上，单个旧文件隔离。
+            failures[parts] = _failure_code(exc)
+
+
+def _fresh_receipt(owner):
+    return {"schema": "business_retirement.v1", "owner_id": owner, "state": "pending", "stores": None,
+            "index": 0, "lane": "threads", "cursor": {}, "attempts": 0, "quarantined": {}}
+
+
+def _load_receipt(root, owner):
+    """读不出、形状不符或属主不符的收据先隔离再从头重来；归档按来源幂等，重来不重复改原记录。"""
+    try:
+        state = _read(root, _RECEIPT)
+        if state is None:
+            return _fresh_receipt(owner)
+        if state.get("owner_id") != owner:
+            raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+        if state.get("state") == "complete":
+            return state
+        stores = state.get("stores")
+        if not ((stores is None or (isinstance(stores, list) and all(isinstance(item, list) for item in stores)))
+                and type(state.get("index")) is int and 0 <= state["index"] <= len(stores or ())
+                and state.get("lane") in ("threads", "session_tasks") and isinstance(state.get("cursor"), dict)):
+            raise ValueError("BUSINESS_RETIREMENT_RECEIPT_INVALID")
+        return state
+    except (OSError, ValueError) as exc:
+        _quarantine(root, _RECEIPT, _failure_code(exc), 1)
+        return _fresh_receipt(owner)
+
+
+def retirement_due(root: Path, *, now: float | None = None, started_only: bool = False) -> bool:
+    try:
+        state = _read(root, _RECEIPT)
+    except (OSError, ValueError):
+        return True  # 坏收据由推进步骤隔离后重来。
+    if state is None:
+        return not started_only
+    if state.get("state") == "complete":
+        return False
+    retry_at = state.get("retry_at")
+    current = time.time() if now is None else now
+    return not (isinstance(retry_at, (int, float)) and retry_at > current)
 
 
 def advance_business_retirement(home) -> dict:
-    """在现有 owner 维护事务内推进一页，切代收据只在归档提交后推进。"""
+    """在现有 owner 维护事务内推进；每次至多处理一页记录，坏记录有界重试后隔离，切代收据照常推进。"""
     root = Path(home.owner_home_dir)
     owner = str(home.owner_id)
-    state = _read(root, _RECEIPT)
-    if state is not None and state.get("owner_id") != owner:
-        raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
-    if state is not None and state.get("state") == "complete":
+    state = _load_receipt(root, owner)
+    if state.get("state") == "complete":
         return state
-    if state is None:
-        catalog = ("data", "business", "catalog.json")
-        data = _read(root, catalog)
-        if data is not None:
-            if data.get("owner_id", owner) != owner:
-                raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
-            _archive(root, catalog, data)
-        paths = [("data", "business_v13", name + ".json") for name in sorted(_COLLECTIONS)]
-        for parts in paths:
-            value = _read(root, parts)
-            if value is not None:
-                _archive(root, parts, value)
-        dirs = [list(path.relative_to(root).parts) for path in owner_conversation_roots(home)]
-        state = {"schema": "business_retirement.v1", "owner_id": owner, "state": "pending",
-                 "stores": dirs, "index": 0, "lane": "threads", "cursor": {}}
-    index = state["index"]
-    if index < len(state["stores"]):
-        parts = tuple(state["stores"][index])
-        lane = state["lane"]
-        names, cursor, done = directory_page(root, (*parts, lane), state["cursor"], _PAGE_ITEMS,
-                                              require_dir_fd=False)
-        _archive_page(root, owner, parts, lane, names)
-        if done:
-            if lane == "threads":
-                state.update(lane="session_tasks", cursor={})
-            else:
-                state.update(index=index + 1, lane="threads", cursor={})
-        else:
-            state["cursor"] = cursor
-    if state["index"] == len(state["stores"]):
+    state = {key: value for key, value in state.items() if key not in ("step_failures", "retry_at", "error_code")}
+    advanced = True
+    if state["stores"] is None:
+        failures = {}
+        _archive_owner_data(root, owner, failures)
+        state, advanced = _settle_position(root, owner, state, failures, {
+            "stores": [list(path.relative_to(root).parts) for path in owner_conversation_roots(home)],
+            "index": 0, "lane": "threads", "cursor": {}})
+    # 小 owner 一次维护即可走完；空车道也占一份预算，单次持锁处理量仍以一页为界。
+    budget = _PAGE_ITEMS
+    while advanced and budget > 0 and state["stores"] is not None and state["index"] < len(state["stores"]):
+        failures = {}
+        step, used = _archive_store_page(root, owner, state, failures, budget)
+        state, advanced = _settle_position(root, owner, state, failures, step)
+        budget -= max(used, 1)
+    if state["stores"] is not None and state["index"] == len(state["stores"]):
         state = {"schema": "business_retirement.v1", "owner_id": owner, "state": "complete",
-                 "session_selection": "default", "stores_covered": len(state["stores"])}
+                 "session_selection": "default", "stores_covered": len(state["stores"]),
+                 "quarantined": state.get("quarantined") or {}}
     _publish(root, _RECEIPT, state)
     return state
+
+
+# LLM: 退役迁移与保留、FTS、存储维护隔离；整步失败只在收据记退避（收据也写不进时只留日志），两类执行合同错误照原规矩上抛。
+# 函数用途: 推进一页退役迁移，失败时返回 deferred 而不中断本次 owner 维护。
+def _advance_business_retirement_isolated(home, *, now):
+    try:
+        home = _default_identity_home(home)
+        return advance_business_retirement(home)
+    except _RETIREMENT_CONTRACT_ERRORS:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 迁移失败不能挡住同 owner 其它维护或别的 owner。
+        code = _failure_code(exc)
+        owner = str(getattr(home, "owner_id", "") or "")
+        failures = None
+        try:
+            root = Path(home.owner_home_dir)
+            state = _read(root, _RECEIPT) or _fresh_receipt(owner)
+            failures = int(state.get("step_failures") or 0) + 1
+            if owner and state.get("owner_id") == owner and state.get("state") != "complete":
+                delay = _RETIREMENT_RETRY_SECONDS[min(failures, len(_RETIREMENT_RETRY_SECONDS)) - 1]
+                _publish(root, _RECEIPT, {**state, "step_failures": failures, "retry_at": now + delay,
+                                          "error_code": code})
+        except _RETIREMENT_CONTRACT_ERRORS:
+            raise
+        except Exception:  # noqa: BLE001 - 收据写不进时下拍再试，只留日志。
+            failures = None
+        _logger.warning("BUSINESS_RETIREMENT_DEFERRED owner=%s code=%s step_failures=%s", owner, code, failures)
+        return {"state": "deferred", "error_code": code}
