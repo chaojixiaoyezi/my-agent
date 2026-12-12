@@ -14,7 +14,6 @@
       "agent_py_agent.agent.adapter.feishu_observations",
       "agent_py_agent.agent.adapter.feishu_password_card_control",
       "agent_py_agent.agent.adapter.feishu_profile",
-      "agent_py_agent.agent.adapter.feishu_progress_card",
       "agent_py_agent.agent.adapter.feishu_provider_facts",
       "agent_py_agent.agent.adapter.feishu_user_history",
       "agent_py_agent.agent.adapter.feishu_ws",
@@ -53,7 +52,6 @@
       "agent_py_agent.agent.agent_core.model.selection_refresh",
       "agent_py_agent.agent.agent_core.native_tool_protocol",
       "agent_py_agent.agent.agent_core.orchestration.background.dispatch",
-      "agent_py_agent.agent.agent_core.orchestration.background.dispatch_pool",
       "agent_py_agent.agent.agent_core.orchestration.background.log_retention",
       "agent_py_agent.agent.agent_core.orchestration.capacity",
       "agent_py_agent.agent.agent_core.orchestration.child_result_index",
@@ -85,9 +83,6 @@
       "agent_py_agent.agent.agent_core.orchestration.pending_inbox",
       "agent_py_agent.agent.agent_core.orchestration.planned_delegation",
       "agent_py_agent.agent.agent_core.orchestration.replacements",
-      "agent_py_agent.agent.agent_core.orchestration.tool_grants",
-      "agent_py_agent.agent.agent_core.orchestration.tool_spec_schemas",
-      "agent_py_agent.agent.agent_core.orchestration.tool_specs",
       "agent_py_agent.agent.agent_core.orchestration.tools.cancel",
       "agent_py_agent.agent.agent_core.orchestration.tools.capability",
       "agent_py_agent.agent.agent_core.orchestration.tools.create_session_task",
@@ -96,7 +91,6 @@
       "agent_py_agent.agent.agent_core.orchestration.tools.list_owner_sessions",
       "agent_py_agent.agent.agent_core.orchestration.tools.pending_requests",
       "agent_py_agent.agent.agent_core.orchestration.tools.requirement_provenance_tool",
-      "agent_py_agent.agent.agent_core.orchestration.tools.requirement_review_material",
       "agent_py_agent.agent.agent_core.orchestration.tools.send_session_message",
       "agent_py_agent.agent.agent_core.orchestration.tools.session_task_control",
       "agent_py_agent.agent.agent_core.orchestration_tools",
@@ -146,18 +140,15 @@
       "agent_py_agent.agent.agent_core.tool_context.decision_action_execute",
       "agent_py_agent.agent.agent_core.tool_context.decision_delivery_quality",
       "agent_py_agent.agent.agent_core.tool_context.external_material_order",
-      "agent_py_agent.agent.agent_core.tool_context.reducer",
       "agent_py_agent.agent.agent_core.tool_guard.agent_budget",
       "agent_py_agent.agent.agent_core.tool_guard.agent_budget_stage",
       "agent_py_agent.agent.agent_core.tool_guard.call_guardrail",
       "agent_py_agent.agent.agent_core.tool_guard.call_guardrail_config",
-      "agent_py_agent.agent.agent_core.tool_guard.identical_failure",
       "agent_py_agent.agent.agent_core.tool_ir_compact",
       "agent_py_agent.agent.agent_core.tool_ir_history",
       "agent_py_agent.agent.agent_core.tool_loop.background_public_receipt",
       "agent_py_agent.agent.agent_core.tool_loop.completion",
       "agent_py_agent.agent.agent_core.tool_loop.deferred_schema_reload",
-      "agent_py_agent.agent.agent_core.tool_loop.deliverable_closeout",
       "agent_py_agent.agent.agent_core.tool_loop.display_archive",
       "agent_py_agent.agent.agent_core.tool_loop.model_turn",
       "agent_py_agent.agent.agent_core.tool_loop.natural_user_reply",
@@ -185,28 +176,20 @@
       "agent_py_agent.agent.assets.asset_graph_reads",
       "agent_py_agent.agent.assets.asset_metadata",
       "agent_py_agent.agent.assets.asset_usage",
-      "agent_py_agent.agent.assets.datasource_store",
-      "agent_py_agent.agent.assets.delivery_sanitizer",
       "agent_py_agent.agent.assets.delivery_service",
       "agent_py_agent.agent.assets.description_backfill",
       "agent_py_agent.agent.assets.description_backfill_pass",
       "agent_py_agent.agent.assets.description_generator",
       "agent_py_agent.agent.assets.descriptor",
       "agent_py_agent.agent.assets.monitor_adapter",
-      "agent_py_agent.agent.assets.monitor_composition",
-      "agent_py_agent.agent.assets.mutation_ledger",
       "agent_py_agent.agent.assets.pitfalls",
       "agent_py_agent.agent.assets.revision_history",
       "agent_py_agent.agent.assets.script_store",
       "agent_py_agent.agent.assets.script_store_support",
       "agent_py_agent.agent.assets.skill_adapter",
-      "agent_py_agent.agent.assets.source_manifest",
       "agent_py_agent.agent.assets.topology",
       "agent_py_agent.agent.assets.turn_extractor",
       "agent_py_agent.agent.assets.usage_store",
-      "agent_py_agent.agent.assets.version_diff",
-      "agent_py_agent.agent.assets.version_hook",
-      "agent_py_agent.agent.assets.workflow_package_template",
       "agent_py_agent.agent.assets.workflow_store",
       "agent_py_agent.agent.assets.workspace_assets",
       "agent_py_agent.agent.attempt.egress_audit",
@@ -256,22 +239,10 @@
       "agent_py_agent.agent.backends.responses_websocket",
       "agent_py_agent.agent.backends.responses_wire",
       "agent_py_agent.agent.backends.responses_ws_pool",
-      "agent_py_agent.agent.backends.tool_ir",
-      "agent_py_agent.agent.backends.tool_protocol_adapter",
-      "agent_py_agent.agent.backends.tool_schema",
       "agent_py_agent.agent.backends.typesafe_decision",
       "agent_py_agent.agent.backends.typesafe_decision_wire",
       "agent_py_agent.agent.backends.vision_capability",
       "agent_py_agent.agent.backends.wire_contract",
-      "agent_py_agent.agent.business_spaces.gap158_w1_llm_records",
-      "agent_py_agent.agent.business_spaces.gap158_w1_openai_compat",
-      "agent_py_agent.agent.business_spaces.gap158_w2_judge",
-      "agent_py_agent.agent.business_spaces.gap158_w2_policy_history",
-      "agent_py_agent.agent.business_spaces.gap158_w2_policy_store",
-      "agent_py_agent.agent.business_spaces.gap158_w6_notify",
-      "agent_py_agent.agent.business_spaces.v13_history_rows",
-      "agent_py_agent.agent.business_spaces.v13_store",
-      "agent_py_agent.agent.business_spaces.v13_w12_metrics",
       "agent_py_agent.agent.capability",
       "agent_py_agent.agent.capability.agents_source_cache",
       "agent_py_agent.agent.capability.agents_source_host",
@@ -281,12 +252,9 @@
       "agent_py_agent.agent.capability.agents_source_repository",
       "agent_py_agent.agent.capability.agents_source_switch",
       "agent_py_agent.agent.capability.agents_write_service",
-      "agent_py_agent.agent.capability.asset_evolution",
       "agent_py_agent.agent.capability.asset_evolution_replay",
-      "agent_py_agent.agent.capability.asset_evolution_routes",
       "agent_py_agent.agent.capability.asset_promotion",
       "agent_py_agent.agent.capability.builtin_seed",
-      "agent_py_agent.agent.capability.business_capabilities",
       "agent_py_agent.agent.capability.channel_message_target",
       "agent_py_agent.agent.capability.channel_message_tool",
       "agent_py_agent.agent.capability.decision_candidates",
@@ -308,7 +276,6 @@
       "agent_py_agent.agent.capability.method_usage",
       "agent_py_agent.agent.capability.model_profile_tool",
       "agent_py_agent.agent.capability.pack_commands",
-      "agent_py_agent.agent.capability.pack_tool_grant",
       "agent_py_agent.agent.capability.pack_verification_hooks",
       "agent_py_agent.agent.capability.pack_verification_inputs",
       "agent_py_agent.agent.capability.pack_verification_ledger",
@@ -317,7 +284,6 @@
       "agent_py_agent.agent.capability.pack_verification_service",
       "agent_py_agent.agent.capability.pack_verifier_redaction",
       "agent_py_agent.agent.capability.pack_verifier_runner",
-      "agent_py_agent.agent.capability.package_build",
       "agent_py_agent.agent.capability.package_provider",
       "agent_py_agent.agent.capability.package_read",
       "agent_py_agent.agent.capability.package_resources",
@@ -326,7 +292,6 @@
       "agent_py_agent.agent.capability.package_selection_context",
       "agent_py_agent.agent.capability.package_selection_runtime",
       "agent_py_agent.agent.capability.package_selection_scope",
-      "agent_py_agent.agent.capability.package_snapshot",
       "agent_py_agent.agent.capability.persona_pending",
       "agent_py_agent.agent.capability.persona_repository",
       "agent_py_agent.agent.capability.persona_snapshot_transaction",
@@ -370,8 +335,6 @@
       "agent_py_agent.agent.capability.task_learning_bridge",
       "agent_py_agent.agent.capability.task_references",
       "agent_py_agent.agent.capability.turn_recommendations",
-      "agent_py_agent.agent.capability_package_manifest",
-      "agent_py_agent.agent.capability_verification_manifest",
       "agent_py_agent.agent.collaboration",
       "agent_py_agent.agent.collaboration.coordinator",
       "agent_py_agent.agent.collaboration.coverage",
@@ -383,20 +346,12 @@
       "agent_py_agent.agent.collaboration.request_status",
       "agent_py_agent.agent.collaboration.store",
       "agent_py_agent.agent.collaboration.store_common",
-      "agent_py_agent.agent.command_declarations",
-      "agent_py_agent.agent.common.capacity_profile",
       "agent_py_agent.agent.common.json_io",
-      "agent_py_agent.agent.common.memory_headroom",
       "agent_py_agent.agent.common.sharded_dir_routing",
-      "agent_py_agent.agent.common.subprocess_admission",
-      "agent_py_agent.agent.concurrency",
       "agent_py_agent.agent.concurrency.lease_scheduler",
-      "agent_py_agent.agent.concurrency.optimistic_lock",
       "agent_py_agent.agent.contracts.artifact_acceptance",
       "agent_py_agent.agent.contracts.artifact_openers",
-      "agent_py_agent.agent.contracts.artifact_staged_evidence",
       "agent_py_agent.agent.contracts.gates.skill_guard",
-      "agent_py_agent.agent.contracts.staged_checkpoint",
       "agent_py_agent.agent.contracts.storage_lane_budget",
       "agent_py_agent.agent.conversation.active_turn_compact",
       "agent_py_agent.agent.conversation.active_turn_input",
@@ -407,24 +362,16 @@
       "agent_py_agent.agent.conversation.agent_tool_approval",
       "agent_py_agent.agent.conversation.agent_transcript",
       "agent_py_agent.agent.conversation.approval_transport",
-      "agent_py_agent.agent.conversation.artifact_access",
       "agent_py_agent.agent.conversation.auxiliary_model_call",
-      "agent_py_agent.agent.conversation.background_agent_quota",
-      "agent_py_agent.agent.conversation.background_agents",
-      "agent_py_agent.agent.conversation.background_approval_views",
       "agent_py_agent.agent.conversation.background_claim",
       "agent_py_agent.agent.conversation.background_compact_context",
       "agent_py_agent.agent.conversation.background_compact_recovery",
       "agent_py_agent.agent.conversation.background_context",
       "agent_py_agent.agent.conversation.background_delivery",
       "agent_py_agent.agent.conversation.background_execution",
-      "agent_py_agent.agent.conversation.background_execution_view",
       "agent_py_agent.agent.conversation.background_failed_task",
       "agent_py_agent.agent.conversation.background_goal",
       "agent_py_agent.agent.conversation.background_history_seed",
-      "agent_py_agent.agent.conversation.background_idle_evidence",
-      "agent_py_agent.agent.conversation.background_idle_maintenance",
-      "agent_py_agent.agent.conversation.background_idle_policy_evidence",
       "agent_py_agent.agent.conversation.background_im_progress",
       "agent_py_agent.agent.conversation.background_process_owner",
       "agent_py_agent.agent.conversation.background_process_view",
@@ -432,26 +379,14 @@
       "agent_py_agent.agent.conversation.background_receipt_contract",
       "agent_py_agent.agent.conversation.background_recovery",
       "agent_py_agent.agent.conversation.background_routing",
-      "agent_py_agent.agent.conversation.background_scheduling_view",
       "agent_py_agent.agent.conversation.background_shutdown",
       "agent_py_agent.agent.conversation.background_supply_backoff",
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
       "agent_py_agent.agent.conversation.background_tool_policy",
       "agent_py_agent.agent.conversation.background_transcript",
       "agent_py_agent.agent.conversation.bot_sessions",
       "agent_py_agent.agent.conversation.bot_tool_policy",
-      "agent_py_agent.agent.conversation.business_access",
-      "agent_py_agent.agent.conversation.business_assets",
-      "agent_py_agent.agent.conversation.business_bindings",
-      "agent_py_agent.agent.conversation.business_context",
-      "agent_py_agent.agent.conversation.business_contracts",
-      "agent_py_agent.agent.conversation.business_execution_observation",
-      "agent_py_agent.agent.conversation.business_observability",
-      "agent_py_agent.agent.conversation.business_receipt_rows",
-      "agent_py_agent.agent.conversation.business_spaces",
       "agent_py_agent.agent.conversation.capability_selection_state",
       "agent_py_agent.agent.conversation.checkpoint_offset_store",
-      "agent_py_agent.agent.conversation.claim_activity_projection",
       "agent_py_agent.agent.conversation.claim_execution_binding",
       "agent_py_agent.agent.conversation.compact",
       "agent_py_agent.agent.conversation.compact_carry",
@@ -477,7 +412,6 @@
       "agent_py_agent.agent.conversation.context_usage",
       "agent_py_agent.agent.conversation.control_commands",
       "agent_py_agent.agent.conversation.control_delivery_command",
-      "agent_py_agent.agent.conversation.conversation_actor",
       "agent_py_agent.agent.conversation.decision_audit",
       "agent_py_agent.agent.conversation.decision_model_call",
       "agent_py_agent.agent.conversation.decision_observe_nonblocking",
@@ -525,7 +459,6 @@
       "agent_py_agent.agent.conversation.lifecycle_wake_event",
       "agent_py_agent.agent.conversation.live_tool_compact",
       "agent_py_agent.agent.conversation.local_run_control",
-      "agent_py_agent.agent.conversation.managed_subscriptions",
       "agent_py_agent.agent.conversation.message_cursor",
       "agent_py_agent.agent.conversation.message_cursor_slice",
       "agent_py_agent.agent.conversation.message_replay",
@@ -546,7 +479,6 @@
       "agent_py_agent.agent.conversation.process_events",
       "agent_py_agent.agent.conversation.quoted_context",
       "agent_py_agent.agent.conversation.reasoning_probe",
-      "agent_py_agent.agent.conversation.registered_artifact_observation",
       "agent_py_agent.agent.conversation.required_user_action",
       "agent_py_agent.agent.conversation.route_mode",
       "agent_py_agent.agent.conversation.run_claim",
@@ -557,7 +489,6 @@
       "agent_py_agent.agent.conversation.session_list_index",
       "agent_py_agent.agent.conversation.session_messaging",
       "agent_py_agent.agent.conversation.session_pair_rate",
-      "agent_py_agent.agent.conversation.session_space",
       "agent_py_agent.agent.conversation.session_task_dispatch",
       "agent_py_agent.agent.conversation.session_task_pending_index",
       "agent_py_agent.agent.conversation.session_task_report",
@@ -584,8 +515,6 @@
       "agent_py_agent.agent.conversation.store_wake_publication",
       "agent_py_agent.agent.conversation.store_wake_quarantine_archive",
       "agent_py_agent.agent.conversation.store_wakes",
-      "agent_py_agent.agent.conversation.subagent_message_observation",
-      "agent_py_agent.agent.conversation.task_artifact_observation",
       "agent_py_agent.agent.conversation.task_follow_up",
       "agent_py_agent.agent.conversation.task_history",
       "agent_py_agent.agent.conversation.task_locator",
@@ -611,12 +540,10 @@
       "agent_py_agent.agent.conversation.wake_attempt_tracking",
       "agent_py_agent.agent.conversation.wake_domain_closeout",
       "agent_py_agent.agent.conversation.wake_poison",
-      "agent_py_agent.agent.conversation.workflow_artifact_observation",
       "agent_py_agent.agent.conversation.workspace_context",
       "agent_py_agent.agent.core",
       "agent_py_agent.agent.delivery",
       "agent_py_agent.agent.delivery.control_cards",
-      "agent_py_agent.agent.delivery.execution_view",
       "agent_py_agent.agent.delivery.registry",
       "agent_py_agent.agent.delivery.service",
       "agent_py_agent.agent.gateway_compact_context",
@@ -627,24 +554,9 @@
       "agent_py_agent.agent.gateway_parts.agents_control_service",
       "agent_py_agent.agent.gateway_parts.asset_view_control",
       "agent_py_agent.agent.gateway_parts.audit_service",
-      "agent_py_agent.agent.gateway_parts.background_approval_view",
       "agent_py_agent.agent.gateway_parts.background_resource_report",
       "agent_py_agent.agent.gateway_parts.bounded_http_server",
-      "agent_py_agent.agent.gateway_parts.business_api",
-      "agent_py_agent.agent.gateway_parts.business_api_v13",
-      "agent_py_agent.agent.gateway_parts.business_api_v13_gap158_w1",
-      "agent_py_agent.agent.gateway_parts.business_api_v13_gap158_w2",
-      "agent_py_agent.agent.gateway_parts.business_api_v13_readers",
-      "agent_py_agent.agent.gateway_parts.business_api_v13_session_space",
-      "agent_py_agent.agent.gateway_parts.business_artifact_pages",
-      "agent_py_agent.agent.gateway_parts.business_artifact_stream",
-      "agent_py_agent.agent.gateway_parts.business_artifacts_http",
-      "agent_py_agent.agent.gateway_parts.business_asset_read",
-      "agent_py_agent.agent.gateway_parts.business_event_ingress",
-      "agent_py_agent.agent.gateway_parts.business_host_ports",
       "agent_py_agent.agent.gateway_parts.business_stream_pool",
-      "agent_py_agent.agent.gateway_parts.business_ui_http",
-      "agent_py_agent.agent.gateway_parts.business_upload_registry",
       "agent_py_agent.agent.gateway_parts.channel_health",
       "agent_py_agent.agent.gateway_parts.client_credentials",
       "agent_py_agent.agent.gateway_parts.client_inflight_projection",
@@ -652,7 +564,6 @@
       "agent_py_agent.agent.gateway_parts.client_session_list",
       "agent_py_agent.agent.gateway_parts.command_stream",
       "agent_py_agent.agent.gateway_parts.command_stream_protocol",
-      "agent_py_agent.agent.gateway_parts.compact_operations",
       "agent_py_agent.agent.gateway_parts.control_guidance_payload",
       "agent_py_agent.agent.gateway_parts.control_operation_service",
       "agent_py_agent.agent.gateway_parts.control_service",
@@ -694,12 +605,10 @@
       "agent_py_agent.agent.gateway_parts.model_control_dispatch",
       "agent_py_agent.agent.gateway_parts.model_profile_service",
       "agent_py_agent.agent.gateway_parts.my_permissions_http",
-      "agent_py_agent.agent.gateway_parts.native_subscription_source",
       "agent_py_agent.agent.gateway_parts.network_egress_admin",
       "agent_py_agent.agent.gateway_parts.notice_page_delivery",
       "agent_py_agent.agent.gateway_parts.openai_compat_routes",
       "agent_py_agent.agent.gateway_parts.owner_conversation_store",
-      "agent_py_agent.agent.gateway_parts.owner_resources",
       "agent_py_agent.agent.gateway_parts.owner_retention",
       "agent_py_agent.agent.gateway_parts.paths",
       "agent_py_agent.agent.gateway_parts.permission_bridge",
@@ -733,7 +642,6 @@
       "agent_py_agent.agent.gateway_parts.request_pack_verification_notice",
       "agent_py_agent.agent.gateway_parts.request_prompt",
       "agent_py_agent.agent.gateway_parts.request_ready_index",
-      "agent_py_agent.agent.gateway_parts.request_space",
       "agent_py_agent.agent.gateway_parts.request_worker",
       "agent_py_agent.agent.gateway_parts.response_renderer",
       "agent_py_agent.agent.gateway_parts.restart_control",
@@ -747,11 +655,8 @@
       "agent_py_agent.agent.gateway_parts.session_task_stop",
       "agent_py_agent.agent.gateway_parts.settings_control_service",
       "agent_py_agent.agent.gateway_parts.skill_control_service",
-      "agent_py_agent.agent.gateway_parts.standalone_inventory",
       "agent_py_agent.agent.gateway_parts.standalone_lifecycle",
-      "agent_py_agent.agent.gateway_parts.standalone_runtime_inventory",
       "agent_py_agent.agent.gateway_parts.standalone_sources",
-      "agent_py_agent.agent.gateway_parts.standalone_stop",
       "agent_py_agent.agent.gateway_parts.status_health",
       "agent_py_agent.agent.gateway_parts.status_model_summary",
       "agent_py_agent.agent.gateway_parts.status_projection",
@@ -891,7 +796,6 @@
       "agent_py_agent.agent.memory_store.storage_tombstone_index",
       "agent_py_agent.agent.memory_store.user_profile_dream",
       "agent_py_agent.agent.model_request_selection",
-      "agent_py_agent.agent.observability.memory_longevity",
       "agent_py_agent.agent.observability.message_stage_timeline",
       "agent_py_agent.agent.observability.task_call_inspector",
       "agent_py_agent.agent.observability.task_call_retention",
@@ -900,16 +804,10 @@
       "agent_py_agent.agent.owner_activity_index",
       "agent_py_agent.agent.owner_scoped_pool",
       "agent_py_agent.agent.owner_wake_discovery",
-      "agent_py_agent.agent.plugin_activation",
-      "agent_py_agent.agent.plugin_activation_record",
       "agent_py_agent.agent.plugin_activation_ref",
       "agent_py_agent.agent.plugin_cleanup",
-      "agent_py_agent.agent.plugin_command_catalog",
       "agent_py_agent.agent.plugin_command_service",
-      "agent_py_agent.agent.plugin_commands",
-      "agent_py_agent.agent.plugin_configuration",
       "agent_py_agent.agent.plugin_configure_tool",
-      "agent_py_agent.agent.plugin_content_lifecycle",
       "agent_py_agent.agent.plugin_deactivation",
       "agent_py_agent.agent.plugin_disable_tool",
       "agent_py_agent.agent.plugin_display.service",
@@ -917,23 +815,13 @@
       "agent_py_agent.agent.plugin_environment",
       "agent_py_agent.agent.plugin_environment_plan",
       "agent_py_agent.agent.plugin_environment_process",
-      "agent_py_agent.agent.plugin_events.decision_ledger",
       "agent_py_agent.agent.plugin_events.hub",
-      "agent_py_agent.agent.plugin_events.tool_gate",
       "agent_py_agent.agent.plugin_events.tool_gate_review",
       "agent_py_agent.agent.plugin_files_environment",
-      "agent_py_agent.agent.plugin_host.action_specs",
-      "agent_py_agent.agent.plugin_host.action_specs_asset_graph",
-      "agent_py_agent.agent.plugin_host.action_specs_audit_bots",
-      "agent_py_agent.agent.plugin_host.action_specs_substrate",
-      "agent_py_agent.agent.plugin_host.action_specs_v2_ext",
-      "agent_py_agent.agent.plugin_host.action_specs_v2_portal",
       "agent_py_agent.agent.plugin_host.artifacts",
       "agent_py_agent.agent.plugin_host.asset_graph_v2_handlers",
       "agent_py_agent.agent.plugin_host.audit_bot_v2_handlers",
       "agent_py_agent.agent.plugin_host.authorization",
-      "agent_py_agent.agent.plugin_host.business_action_specs",
-      "agent_py_agent.agent.plugin_host.business_actions",
       "agent_py_agent.agent.plugin_host.capabilities_v2_handlers",
       "agent_py_agent.agent.plugin_host.composition",
       "agent_py_agent.agent.plugin_host.contracts",
@@ -968,34 +856,19 @@
       "agent_py_agent.agent.plugin_host_broker_topics",
       "agent_py_agent.agent.plugin_install_store",
       "agent_py_agent.agent.plugin_install_tool",
-      "agent_py_agent.agent.plugin_installation",
-      "agent_py_agent.agent.plugin_installation_state",
       "agent_py_agent.agent.plugin_invocation",
       "agent_py_agent.agent.plugin_management",
-      "agent_py_agent.agent.plugin_manifest",
-      "agent_py_agent.agent.plugin_manifest_host_v9",
-      "agent_py_agent.agent.plugin_package",
-      "agent_py_agent.agent.plugin_permissions.confirmation",
-      "agent_py_agent.agent.plugin_permissions.display",
       "agent_py_agent.agent.plugin_permissions.enable",
-      "agent_py_agent.agent.plugin_permissions.grants",
       "agent_py_agent.agent.plugin_permissions.host_grants",
-      "agent_py_agent.agent.plugin_permissions.paths",
-      "agent_py_agent.agent.plugin_permissions.records",
       "agent_py_agent.agent.plugin_permissions.sandbox",
-      "agent_py_agent.agent.plugin_permissions.state",
       "agent_py_agent.agent.plugin_release",
-      "agent_py_agent.agent.plugin_removal",
       "agent_py_agent.agent.plugin_remove_tool",
       "agent_py_agent.agent.plugin_runtime",
       "agent_py_agent.agent.plugin_runtime_facts",
       "agent_py_agent.agent.plugin_sandbox",
       "agent_py_agent.agent.plugin_self_map",
       "agent_py_agent.agent.plugin_skills",
-      "agent_py_agent.agent.plugin_update",
       "agent_py_agent.agent.plugin_update_tool",
-      "agent_py_agent.agent.plugin_wheel_layout",
-      "agent_py_agent.agent.plugin_wheels",
       "agent_py_agent.agent.prompting_parts",
       "agent_py_agent.agent.prompting_parts.builder",
       "agent_py_agent.agent.prompting_parts.thread_persona",
@@ -1052,10 +925,8 @@
       "agent_py_agent.agent.scheduler.execution_policy",
       "agent_py_agent.agent.scheduler.history_archive",
       "agent_py_agent.agent.scheduler.history_index",
-      "agent_py_agent.agent.scheduler.monitor_pool",
       "agent_py_agent.agent.scheduler.monitor_state",
       "agent_py_agent.agent.scheduler.notification_binding",
-      "agent_py_agent.agent.scheduler.pinned_targets",
       "agent_py_agent.agent.scheduler.policy",
       "agent_py_agent.agent.scheduler.postcheck",
       "agent_py_agent.agent.scheduler.precheck",
@@ -1130,7 +1001,6 @@
       "agent_py_agent.agent.subagents.manager_collaboration_context",
       "agent_py_agent.agent.subagents.manager_runner_result_payload",
       "agent_py_agent.agent.subagents.manager_work_orders",
-      "agent_py_agent.agent.subagents.policies",
       "agent_py_agent.agent.subagents.probe",
       "agent_py_agent.agent.subagents.process_control",
       "agent_py_agent.agent.subagents.result_artifact_evidence",
@@ -1138,7 +1008,6 @@
       "agent_py_agent.agent.subagents.result_registered_artifacts",
       "agent_py_agent.agent.subagents.result_structured",
       "agent_py_agent.agent.subagents.result_structured_evidence",
-      "agent_py_agent.agent.subagents.role_contracts",
       "agent_py_agent.agent.subagents.run_budget",
       "agent_py_agent.agent.subagents.runner_completion_payload",
       "agent_py_agent.agent.subagents.runner_completion_wake",
@@ -1153,7 +1022,6 @@
       "agent_py_agent.agent.subagents.services.actions.takeover",
       "agent_py_agent.agent.subagents.services.agent_run_state",
       "agent_py_agent.agent.subagents.services.base",
-      "agent_py_agent.agent.subagents.services.board.due_checks",
       "agent_py_agent.agent.subagents.services.board.items",
       "agent_py_agent.agent.subagents.services.board.service",
       "agent_py_agent.agent.subagents.services.budget",
@@ -1164,15 +1032,11 @@
       "agent_py_agent.agent.subagents.services.dispatch.service",
       "agent_py_agent.agent.subagents.services.executor_recovery",
       "agent_py_agent.agent.subagents.services.hierarchy.context",
-      "agent_py_agent.agent.subagents.services.hierarchy.qa_scheduler",
-      "agent_py_agent.agent.subagents.services.hierarchy.recovery",
       "agent_py_agent.agent.subagents.services.hierarchy.schedule_idempotency",
-      "agent_py_agent.agent.subagents.services.hierarchy.scheduled_role",
       "agent_py_agent.agent.subagents.services.hierarchy.scheduler",
       "agent_py_agent.agent.subagents.services.hierarchy.scheduler_models",
       "agent_py_agent.agent.subagents.services.hierarchy.scheduler_results",
       "agent_py_agent.agent.subagents.services.hierarchy.service",
-      "agent_py_agent.agent.subagents.services.hierarchy.tool_policy",
       "agent_py_agent.agent.subagents.services.indexing",
       "agent_py_agent.agent.subagents.services.indexing.service",
       "agent_py_agent.agent.subagents.services.leadership_recovery",
@@ -1190,8 +1054,6 @@
       "agent_py_agent.agent.subagents.services.persistence.projections",
       "agent_py_agent.agent.subagents.services.persistence.run_index",
       "agent_py_agent.agent.subagents.services.persistence.service",
-      "agent_py_agent.agent.subagents.services.qa_role_contract",
-      "agent_py_agent.agent.subagents.services.recovery.orchestrator",
       "agent_py_agent.agent.subagents.services.rescue_policy",
       "agent_py_agent.agent.subagents.services.run_authority",
       "agent_py_agent.agent.subagents.services.runner_context_service",
@@ -1210,12 +1072,10 @@
       "agent_py_agent.agent.task_progress",
       "agent_py_agent.agent.tooling._filesystem_edit",
       "agent_py_agent.agent.tooling._filesystem_find",
-      "agent_py_agent.agent.tooling._filesystem_helpers",
       "agent_py_agent.agent.tooling._filesystem_list",
       "agent_py_agent.agent.tooling._filesystem_patch",
       "agent_py_agent.agent.tooling._filesystem_read",
       "agent_py_agent.agent.tooling._filesystem_search",
-      "agent_py_agent.agent.tooling._filesystem_search_models",
       "agent_py_agent.agent.tooling._filesystem_write",
       "agent_py_agent.agent.tooling.action_policy",
       "agent_py_agent.agent.tooling.admin_controls_tool",
@@ -1230,18 +1090,11 @@
       "agent_py_agent.agent.tooling.channel_messages_tool",
       "agent_py_agent.agent.tooling.compact_policy_tool",
       "agent_py_agent.agent.tooling.computer_use_profile",
-      "agent_py_agent.agent.tooling.concurrency",
       "agent_py_agent.agent.tooling.controlled_exec",
-      "agent_py_agent.agent.tooling.datasources_tool",
       "agent_py_agent.agent.tooling.delegated_scope",
-      "agent_py_agent.agent.tooling.event_observation",
       "agent_py_agent.agent.tooling.executor",
       "agent_py_agent.agent.tooling.feishu_auth_tool",
-      "agent_py_agent.agent.tooling.feishu_cloud_recovery",
       "agent_py_agent.agent.tooling.feishu_cloud_tool",
-      "agent_py_agent.agent.tooling.filesystem_artifact_guard",
-      "agent_py_agent.agent.tooling.filesystem_path_recovery",
-      "agent_py_agent.agent.tooling.filesystem_read_file",
       "agent_py_agent.agent.tooling.gateway_restart_tool",
       "agent_py_agent.agent.tooling.gateway_status",
       "agent_py_agent.agent.tooling.host_commands.approval",
@@ -1253,10 +1106,7 @@
       "agent_py_agent.agent.tooling.mcp_managed_process",
       "agent_py_agent.agent.tooling.mcp_registration",
       "agent_py_agent.agent.tooling.mcp_transport",
-      "agent_py_agent.agent.tooling.models",
       "agent_py_agent.agent.tooling.nested_dispatch",
-      "agent_py_agent.agent.tooling.observation_binding",
-      "agent_py_agent.agent.tooling.operation_verification",
       "agent_py_agent.agent.tooling.owner_tool_scheduler",
       "agent_py_agent.agent.tooling.package_build_tool",
       "agent_py_agent.agent.tooling.package_install_tool",
@@ -1273,16 +1123,12 @@
       "agent_py_agent.agent.tooling.pty_process_lifecycle",
       "agent_py_agent.agent.tooling.pty_sessions",
       "agent_py_agent.agent.tooling.registry",
-      "agent_py_agent.agent.tooling.registry_auth",
       "agent_py_agent.agent.tooling.registry_bootstrap",
       "agent_py_agent.agent.tooling.registry_invoke",
       "agent_py_agent.agent.tooling.registry_rate_limit_policy",
       "agent_py_agent.agent.tooling.remote_agent_push_tool",
-      "agent_py_agent.agent.tooling.runtime_contracts",
       "agent_py_agent.agent.tooling.runtime_governance_tool",
-      "agent_py_agent.agent.tooling.schema_detail",
       "agent_py_agent.agent.tooling.scripts_tool",
-      "agent_py_agent.agent.tooling.segment_planning",
       "agent_py_agent.agent.tooling.self_context",
       "agent_py_agent.agent.tooling.self_map_display",
       "agent_py_agent.agent.tooling.self_map_mcp",
@@ -1294,18 +1140,13 @@
       "agent_py_agent.agent.tooling.skill_summarize_tool",
       "agent_py_agent.agent.tooling.skill_transfer_tool",
       "agent_py_agent.agent.tooling.task_credential_tool",
-      "agent_py_agent.agent.tooling.tool_input_completion",
       "agent_py_agent.agent.tooling.tool_operation_coordinator",
       "agent_py_agent.agent.tooling.tool_program",
-      "agent_py_agent.agent.tooling.tool_spec",
       "agent_py_agent.agent.tooling.user_config_tool",
-      "agent_py_agent.agent.tooling.versioned_input_decoder",
       "agent_py_agent.agent.tooling.web",
       "agent_py_agent.agent.tooling.web_fetch_runtime",
       "agent_py_agent.agent.tooling.web_fetch_tools",
-      "agent_py_agent.agent.tooling.web_http_helpers",
       "agent_py_agent.agent.tooling.web_search",
-      "agent_py_agent.agent.tooling.workspace_scopes",
       "agent_py_agent.agent.user_space.admin_binding_publication",
       "agent_py_agent.agent.user_space.admin_channel_identity",
       "agent_py_agent.agent.user_space.admin_password",
@@ -1319,8 +1160,6 @@
       "agent_py_agent.agent.user_space.feishu_authorization",
       "agent_py_agent.agent.user_space.feishu_cloud_authorization",
       "agent_py_agent.agent.user_space.feishu_oauth",
-      "agent_py_agent.agent.user_space.feishu_sheet_authorization",
-      "agent_py_agent.agent.user_space.feishu_sheet_verification",
       "agent_py_agent.agent.user_space.governance_review_store",
       "agent_py_agent.agent.user_space.group_authorization",
       "agent_py_agent.agent.user_space.group_authorization_context",
@@ -1372,37 +1211,11 @@
       "agent_py_agent.agent.user_space.user_auth",
       "agent_py_agent.agent.verification.repository",
       "agent_py_agent.agent.verification.runtime",
-      "agent_py_agent.agent.workflows.agent_steps",
-      "agent_py_agent.agent.workflows.analysis_isolation",
-      "agent_py_agent.agent.workflows.batching",
-      "agent_py_agent.agent.workflows.business_scope",
-      "agent_py_agent.agent.workflows.concurrency_policy",
-      "agent_py_agent.agent.workflows.conditions",
-      "agent_py_agent.agent.workflows.dag_scheduler",
       "agent_py_agent.agent.workflows.datasource_runtime",
-      "agent_py_agent.agent.workflows.debug_nodes",
-      "agent_py_agent.agent.workflows.engine",
-      "agent_py_agent.agent.workflows.governance",
-      "agent_py_agent.agent.workflows.models",
-      "agent_py_agent.agent.workflows.native_governance",
-      "agent_py_agent.agent.workflows.notification_steps",
-      "agent_py_agent.agent.workflows.orphan_maintenance",
-      "agent_py_agent.agent.workflows.pinned_definitions",
-      "agent_py_agent.agent.workflows.query_health",
-      "agent_py_agent.agent.workflows.reference_index",
-      "agent_py_agent.agent.workflows.reference_sources",
-      "agent_py_agent.agent.workflows.rework",
       "agent_py_agent.agent.workflows.run_artifacts",
-      "agent_py_agent.agent.workflows.run_list_index",
-      "agent_py_agent.agent.workflows.run_store",
       "agent_py_agent.agent.workflows.run_summary_index",
       "agent_py_agent.agent.workflows.run_summary_spool",
-      "agent_py_agent.agent.workflows.runtime_sdk",
-      "agent_py_agent.agent.workflows.script_runner",
-      "agent_py_agent.agent.workflows.step_retry",
-      "agent_py_agent.agent.workflows.step_watermarks",
-      "agent_py_agent.agent.workflows.subworkflow_steps",
-      "agent_py_agent.agent.workflows.tool_steps"
+      "agent_py_agent.agent.workflows.script_runner"
     ],
     [
       "agent_py_agent.agent.adapter.feishu_quoted_media",
@@ -1413,8 +1226,10 @@
       "agent_py_agent.agent.conversation.channels"
     ],
     [
-      "agent_py_agent.agent.business_spaces.v13_w8_alerts",
-      "agent_py_agent.agent.business_spaces.v13_w8_cases"
+      "agent_py_agent.agent.capability_package_manifest",
+      "agent_py_agent.agent.capability_verification_manifest",
+      "agent_py_agent.agent.plugin_manifest",
+      "agent_py_agent.agent.plugin_manifest_host_v9"
     ],
     [
       "agent_py_agent.agent.ingress_queue",
@@ -1423,6 +1238,24 @@
     [
       "agent_py_agent.agent.memory_store.agents_migration",
       "agent_py_agent.agent.memory_store.agents_migration_reconcile"
+    ],
+    [
+      "agent_py_agent.agent.plugin_activation_record",
+      "agent_py_agent.agent.plugin_permissions.grants",
+      "agent_py_agent.agent.plugin_permissions.paths",
+      "agent_py_agent.agent.plugin_permissions.records"
+    ],
+    [
+      "agent_py_agent.agent.plugin_content_lifecycle",
+      "agent_py_agent.agent.plugin_installation"
+    ],
+    [
+      "agent_py_agent.agent.plugin_host.action_specs",
+      "agent_py_agent.agent.plugin_host.action_specs_asset_graph",
+      "agent_py_agent.agent.plugin_host.action_specs_audit_bots",
+      "agent_py_agent.agent.plugin_host.action_specs_substrate",
+      "agent_py_agent.agent.plugin_host.action_specs_v2_ext",
+      "agent_py_agent.agent.plugin_host.action_specs_v2_portal"
     ],
     [
       "agent_py_agent.agent.subagents.context_bundle_refs",
@@ -1555,35 +1388,7 @@
     ],
     [
       "agent_py_agent.agent.assets",
-      "agent_py_agent.agent.assets.version_hook"
-    ],
-    [
-      "agent_py_agent.agent.assets",
       "agent_py_agent.agent.assets.workspace_assets"
-    ],
-    [
-      "agent_py_agent.agent.assets.workflow_store",
-      "agent_py_agent.agent.workflows.conditions"
-    ],
-    [
-      "agent_py_agent.agent.assets.workflow_store",
-      "agent_py_agent.agent.workflows.orphan_maintenance"
-    ],
-    [
-      "agent_py_agent.agent.assets.workflow_store",
-      "agent_py_agent.agent.workflows.reference_index"
-    ],
-    [
-      "agent_py_agent.agent.assets.workflow_store",
-      "agent_py_agent.agent.workflows.rework"
-    ],
-    [
-      "agent_py_agent.agent.assets.workflow_store",
-      "agent_py_agent.agent.workflows.run_store"
-    ],
-    [
-      "agent_py_agent.agent.assets.workflow_store",
-      "agent_py_agent.agent.workflows.run_summary_spool"
     ],
     [
       "agent_py_agent.agent.assets.workspace_assets",
@@ -1606,14 +1411,6 @@
       "agent_py_agent.agent.backends.responses_wire"
     ],
     [
-      "agent_py_agent.agent.business_spaces.gap158_w2_policy_store",
-      "agent_py_agent.agent.gateway_parts.business_api_v13_gap158_w2"
-    ],
-    [
-      "agent_py_agent.agent.business_spaces.v13_w8_alerts",
-      "agent_py_agent.agent.business_spaces.v13_w8_cases"
-    ],
-    [
       "agent_py_agent.agent.capability.agents_source_processes",
       "agent_py_agent.agent.capability.agents_source_repository"
     ],
@@ -1628,18 +1425,6 @@
     [
       "agent_py_agent.agent.capability.memory_tool_recovery",
       "agent_py_agent.agent.capability.memory_tool"
-    ],
-    [
-      "agent_py_agent.agent.capability.method_carry",
-      "agent_py_agent.agent.agent_core.tool_loop.recovery"
-    ],
-    [
-      "agent_py_agent.agent.capability.method_carry",
-      "agent_py_agent.agent.capability.package_selection_authority"
-    ],
-    [
-      "agent_py_agent.agent.capability.method_carry",
-      "agent_py_agent.agent.capability.package_selection_context"
     ],
     [
       "agent_py_agent.agent.capability.pack_verifier_redaction",
@@ -1698,10 +1483,6 @@
       "agent_py_agent.agent.capability_package_manifest"
     ],
     [
-      "agent_py_agent.agent.contracts.staged_checkpoint",
-      "agent_py_agent.agent.contracts.artifact_acceptance"
-    ],
-    [
       "agent_py_agent.agent.conversation.active_turn_compact",
       "agent_py_agent.agent.agent_core.compact_tool_partition"
     ],
@@ -1714,16 +1495,8 @@
       "agent_py_agent.agent.gateway_parts.private_approval_control"
     ],
     [
-      "agent_py_agent.agent.conversation.artifact_access",
-      "agent_py_agent.agent.conversation.business_observability"
-    ],
-    [
       "agent_py_agent.agent.conversation.auxiliary_model_call",
       "agent_py_agent.agent.conversation.compact_request_budget"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_agent_quota",
-      "agent_py_agent.agent.conversation.background_agents"
     ],
     [
       "agent_py_agent.agent.conversation.background_delivery",
@@ -1732,50 +1505,6 @@
     [
       "agent_py_agent.agent.conversation.background_publication_gate",
       "agent_py_agent.agent.conversation.background_transcript"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_scheduling_view",
-      "agent_py_agent.agent.conversation.session_task_report"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.conversation.background_agent_quota"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.conversation.background_agents"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.conversation.background_idle_evidence"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.conversation.managed_subscriptions"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.conversation.session_task_report"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.gateway_parts.session_task_stop"
-    ],
-    [
-      "agent_py_agent.agent.conversation.business_observability",
-      "agent_py_agent.agent.conversation.background_agents"
-    ],
-    [
-      "agent_py_agent.agent.conversation.business_observability",
-      "agent_py_agent.agent.conversation.business_execution_observation"
-    ],
-    [
-      "agent_py_agent.agent.conversation.business_spaces",
-      "agent_py_agent.agent.conversation.business_assets"
-    ],
-    [
-      "agent_py_agent.agent.conversation.business_spaces",
-      "agent_py_agent.agent.conversation.business_bindings"
     ],
     [
       "agent_py_agent.agent.conversation.channels",
@@ -1830,10 +1559,6 @@
       "agent_py_agent.agent.conversation.store_goals"
     ],
     [
-      "agent_py_agent.agent.conversation.host_actor",
-      "agent_py_agent.agent.conversation.session_task_report"
-    ],
-    [
       "agent_py_agent.agent.conversation.input_media",
       "agent_py_agent.agent.conversation.input_media_images"
     ],
@@ -1847,19 +1572,11 @@
     ],
     [
       "agent_py_agent.agent.conversation.message_scan",
-      "agent_py_agent.agent.conversation.compact_guard"
-    ],
-    [
-      "agent_py_agent.agent.conversation.message_scan",
       "agent_py_agent.agent.conversation.compact_summary_view"
     ],
     [
       "agent_py_agent.agent.conversation.message_scan",
       "agent_py_agent.agent.conversation.message_selection"
-    ],
-    [
-      "agent_py_agent.agent.conversation.owner_usage_index",
-      "agent_py_agent.agent.conversation.usage_index"
     ],
     [
       "agent_py_agent.agent.conversation.run_claim",
@@ -1922,20 +1639,8 @@
       "agent_py_agent.agent.conversation.thread_fork_service"
     ],
     [
-      "agent_py_agent.agent.gateway_parts.background_approval_view",
-      "agent_py_agent.agent.gateway_parts.http_handlers"
-    ],
-    [
       "agent_py_agent.agent.gateway_parts.bounded_http_server",
       "agent_py_agent.agent.gateway_parts.http_service"
-    ],
-    [
-      "agent_py_agent.agent.gateway_parts.business_api",
-      "agent_py_agent.agent.gateway_parts.business_artifacts_http"
-    ],
-    [
-      "agent_py_agent.agent.gateway_parts.business_api",
-      "agent_py_agent.agent.gateway_parts.business_ui_http"
     ],
     [
       "agent_py_agent.agent.gateway_parts.client_session_list",
@@ -2038,10 +1743,6 @@
       "agent_py_agent.agent.gateway_parts.standalone_lifecycle"
     ],
     [
-      "agent_py_agent.agent.gateway_parts.io",
-      "agent_py_agent.agent.gateway_parts.standalone_stop"
-    ],
-    [
       "agent_py_agent.agent.gateway_parts.managed_owner_runtime",
       "agent_py_agent.agent.core"
     ],
@@ -2106,10 +1807,6 @@
       "agent_py_agent.agent.gateway_parts.request_worker"
     ],
     [
-      "agent_py_agent.agent.gateway_parts.remote_push_service",
-      "agent_py_agent.agent.gateway_parts.business_event_ingress"
-    ],
-    [
       "agent_py_agent.agent.gateway_parts.request_audit_records",
       "agent_py_agent.agent.gateway_parts.gateway_history_index"
     ],
@@ -2144,10 +1841,6 @@
     [
       "agent_py_agent.agent.gateway_parts.runtime_file_retention",
       "agent_py_agent.agent.gateway_parts.input_delivery_service"
-    ],
-    [
-      "agent_py_agent.agent.gateway_parts.standalone_inventory",
-      "agent_py_agent.agent.gateway_parts.standalone_stop"
     ],
     [
       "agent_py_agent.agent.gateway_parts.stop_convergence",
@@ -2202,10 +1895,6 @@
       "agent_py_agent.agent.memory_store.candidates"
     ],
     [
-      "agent_py_agent.agent.memory_store.generation_manifest",
-      "agent_py_agent.agent.memory_store.jsonl"
-    ],
-    [
       "agent_py_agent.agent.memory_store.promotion_supersede",
       "agent_py_agent.agent.memory_store.promotion"
     ],
@@ -2238,16 +1927,8 @@
       "agent_py_agent.agent.plugin_permissions.records"
     ],
     [
-      "agent_py_agent.agent.plugin_commands",
-      "agent_py_agent.agent.tooling.mcp_registration"
-    ],
-    [
       "agent_py_agent.agent.plugin_environment",
       "agent_py_agent.agent.plugin_files_environment"
-    ],
-    [
-      "agent_py_agent.agent.plugin_environment_plan",
-      "agent_py_agent.agent.plugin_installation"
     ],
     [
       "agent_py_agent.agent.plugin_host.action_specs",
@@ -2327,10 +2008,6 @@
     ],
     [
       "agent_py_agent.agent.runtime_errors",
-      "agent_py_agent.agent.conversation.compact_request_budget"
-    ],
-    [
-      "agent_py_agent.agent.runtime_errors",
       "agent_py_agent.agent.gateway_parts.standalone_sources"
     ],
     [
@@ -2362,16 +2039,8 @@
       "agent_py_agent.agent.conversation.runtime"
     ],
     [
-      "agent_py_agent.agent.scheduler.execution_policy",
-      "agent_py_agent.agent.gateway_parts.business_api"
-    ],
-    [
       "agent_py_agent.agent.scheduler.monitor_state",
       "agent_py_agent.agent.scheduler.repository"
-    ],
-    [
-      "agent_py_agent.agent.scheduler.notification_binding",
-      "agent_py_agent.agent.business_spaces.gap158_w6_notify"
     ],
     [
       "agent_py_agent.agent.scheduler.repository",
@@ -2412,10 +2081,6 @@
     [
       "agent_py_agent.agent.settings.shared_model_catalog",
       "agent_py_agent.agent.settings.model_profiles"
-    ],
-    [
-      "agent_py_agent.agent.settings.user_config_capability",
-      "agent_py_agent.agent.settings.parameter_changes"
     ],
     [
       "agent_py_agent.agent.settings.user_config_capability",
@@ -2486,10 +2151,6 @@
       "agent_py_agent.agent.subagents.services.runtime_closeout"
     ],
     [
-      "agent_py_agent.agent.subagents.services.recovery.orchestrator",
-      "agent_py_agent.agent.subagents.manager"
-    ],
-    [
       "agent_py_agent.agent.subagents.services.takeover.run",
       "agent_py_agent.agent.subagents.manager"
     ],
@@ -2510,10 +2171,6 @@
       "agent_py_agent.agent.tooling.process_session_cleanup"
     ],
     [
-      "agent_py_agent.agent.tooling.versioned_input_decoder",
-      "agent_py_agent.agent.capability.session_search_tool"
-    ],
-    [
       "agent_py_agent.agent.user_space.directory_paging",
       "agent_py_agent.agent.user_space.owner_maintenance"
     ],
@@ -2530,52 +2187,8 @@
       "agent_py_agent.agent.user_space.governance_review_store"
     ],
     [
-      "agent_py_agent.agent.user_space.owner_quota",
-      "agent_py_agent.agent.conversation.background_shutdown"
-    ],
-    [
-      "agent_py_agent.agent.user_space.storage_lanes",
-      "agent_py_agent.agent.user_space.owner_maintenance"
-    ],
-    [
       "agent_py_agent.agent.user_space.task_credential_groups",
       "agent_py_agent.agent.user_space.task_credentials"
-    ],
-    [
-      "agent_py_agent.agent.workflows.analysis_isolation",
-      "agent_py_agent.agent.workflows.agent_steps"
-    ],
-    [
-      "agent_py_agent.agent.workflows.batching",
-      "agent_py_agent.agent.workflows.step_retry"
-    ],
-    [
-      "agent_py_agent.agent.workflows.business_scope",
-      "agent_py_agent.agent.workflows.engine"
-    ],
-    [
-      "agent_py_agent.agent.workflows.business_scope",
-      "agent_py_agent.agent.workflows.governance"
-    ],
-    [
-      "agent_py_agent.agent.workflows.business_scope",
-      "agent_py_agent.agent.workflows.native_governance"
-    ],
-    [
-      "agent_py_agent.agent.workflows.business_scope",
-      "agent_py_agent.agent.workflows.orphan_maintenance"
-    ],
-    [
-      "agent_py_agent.agent.workflows.business_scope",
-      "agent_py_agent.agent.workflows.subworkflow_steps"
-    ],
-    [
-      "agent_py_agent.agent.workflows.concurrency_policy",
-      "agent_py_agent.agent.workflows.engine"
-    ],
-    [
-      "agent_py_agent.agent.workflows.datasource_runtime",
-      "agent_py_agent.agent.workflows.runtime_sdk"
     ],
     [
       "agent_py_agent.agent.workflows.datasource_runtime",
@@ -2615,10 +2228,6 @@
     ]
   ],
   "rank_violations": [
-    [
-      "agent_py_agent.agent.capability.business_capabilities",
-      "agent_py_agent.agent.gateway_parts.business_api"
-    ],
     [
       "agent_py_agent.agent.capability.declarative_index",
       "agent_py_agent.agent.subagents.role_templates"
@@ -2884,22 +2493,6 @@
       "agent_py_agent.agent.agent_core.model.llm_metrics"
     ],
     [
-      "agent_py_agent.agent.conversation.background_agent_quota",
-      "agent_py_agent.agent.gateway_parts.io"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_agents",
-      "agent_py_agent.agent.gateway_parts.io"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_agents",
-      "agent_py_agent.agent.gateway_parts.session_task_stop"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_agents",
-      "agent_py_agent.agent.subagents.cancellation"
-    ],
-    [
       "agent_py_agent.agent.conversation.background_compact_recovery",
       "agent_py_agent.agent.agent_core.compact_request_recovery"
     ],
@@ -2917,10 +2510,6 @@
     ],
     [
       "agent_py_agent.agent.conversation.background_execution",
-      "agent_py_agent.agent.agent_core.model.call_runtime"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_execution",
       "agent_py_agent.agent.agent_core.runtime.loop_models"
     ],
     [
@@ -2934,26 +2523,6 @@
     [
       "agent_py_agent.agent.conversation.background_history_seed",
       "agent_py_agent.agent.agent_core.runtime.context_compactor"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_idle_evidence",
-      "agent_py_agent.agent.subagents.model_capabilities"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_idle_evidence",
-      "agent_py_agent.agent.subagents.services.agent_run_state"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_idle_evidence",
-      "agent_py_agent.agent.subagents.services.persistence.run_index"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_idle_evidence",
-      "agent_py_agent.agent.subagents.services.persistence.service"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_idle_policy_evidence",
-      "agent_py_agent.agent.business_spaces.v13_store"
     ],
     [
       "agent_py_agent.agent.conversation.background_publication_gate",
@@ -3008,22 +2577,6 @@
       "agent_py_agent.agent.gateway_parts.restart_service"
     ],
     [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.gateway_parts.io"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.gateway_parts.session_task_stop"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.subagents.model_capabilities"
-    ],
-    [
-      "agent_py_agent.agent.conversation.background_team_lifecycle",
-      "agent_py_agent.agent.subagents.models"
-    ],
-    [
       "agent_py_agent.agent.conversation.background_tool_policy",
       "agent_py_agent.agent.subagents.role_templates"
     ],
@@ -3042,10 +2595,6 @@
     [
       "agent_py_agent.agent.conversation.bot_sessions",
       "agent_py_agent.agent.gateway_parts.io"
-    ],
-    [
-      "agent_py_agent.agent.conversation.business_context",
-      "agent_py_agent.agent.gateway_parts.business_api"
     ],
     [
       "agent_py_agent.agent.conversation.claim_execution_binding",
@@ -3313,10 +2862,6 @@
     ],
     [
       "agent_py_agent.agent.conversation.runtime",
-      "agent_py_agent.agent.business_spaces.gap158_w6_notify"
-    ],
-    [
-      "agent_py_agent.agent.conversation.runtime",
       "agent_py_agent.agent.subagents.model_capabilities"
     ],
     [
@@ -3397,10 +2942,6 @@
     ],
     [
       "agent_py_agent.agent.conversation.session_tasks",
-      "agent_py_agent.agent.agent_core.model.call_runtime"
-    ],
-    [
-      "agent_py_agent.agent.conversation.session_tasks",
       "agent_py_agent.agent.gateway_parts.io"
     ],
     [
@@ -3454,10 +2995,6 @@
     [
       "agent_py_agent.agent.conversation.store_messages",
       "agent_py_agent.agent.gateway_parts.request_event_hub"
-    ],
-    [
-      "agent_py_agent.agent.conversation.store_observations",
-      "agent_py_agent.agent.gateway_parts.io"
     ],
     [
       "agent_py_agent.agent.conversation.store_progress",
@@ -3708,14 +3245,6 @@
       "agent_py_agent.agent.user_space.storage_lanes"
     ],
     [
-      "agent_py_agent.agent.observability.task_rounds",
-      "agent_py_agent.agent.local_storage.owner_read_index"
-    ],
-    [
-      "agent_py_agent.agent.observability.task_rounds",
-      "agent_py_agent.agent.workflows.models"
-    ],
-    [
       "agent_py_agent.agent.observability.telemetry_ledger",
       "agent_py_agent.agent.local_storage.owner_read_index"
     ],
@@ -3726,22 +3255,6 @@
     [
       "agent_py_agent.agent.observability.telemetry_ledger",
       "agent_py_agent.agent.workflows.models"
-    ],
-    [
-      "agent_py_agent.agent.plugin_host.business_actions",
-      "agent_py_agent.agent.gateway_parts.business_api"
-    ],
-    [
-      "agent_py_agent.agent.plugin_host.business_actions",
-      "agent_py_agent.agent.gateway_parts.business_api_v13_readers"
-    ],
-    [
-      "agent_py_agent.agent.plugin_host.business_actions",
-      "agent_py_agent.agent.gateway_parts.business_host_ports"
-    ],
-    [
-      "agent_py_agent.agent.plugin_host.business_actions",
-      "agent_py_agent.agent.gateway_parts.io"
     ],
     [
       "agent_py_agent.agent.plugin_host.capabilities_v2_handlers",
@@ -3826,10 +3339,6 @@
     [
       "agent_py_agent.agent.plugin_host.goals",
       "agent_py_agent.agent.gateway_parts.goal_control_service"
-    ],
-    [
-      "agent_py_agent.agent.plugin_host.interactions",
-      "agent_py_agent.agent.gateway_parts.private_interaction_service"
     ],
     [
       "agent_py_agent.agent.plugin_host.requests",
@@ -3988,14 +3497,6 @@
       "agent_py_agent.agent.agent_core.tool_runtime_ledger"
     ],
     [
-      "agent_py_agent.agent.scheduler.execution_policy",
-      "agent_py_agent.agent.gateway_parts.business_api"
-    ],
-    [
-      "agent_py_agent.agent.scheduler.notification_binding",
-      "agent_py_agent.agent.business_spaces.gap158_w6_notify"
-    ],
-    [
       "agent_py_agent.agent.scheduler.precheck",
       "agent_py_agent.agent.agent_core.runtime.loop_models"
     ],
@@ -4022,18 +3523,6 @@
     [
       "agent_py_agent.agent.settings.parameter_changes",
       "agent_py_agent.agent.tooling.mcp_client"
-    ],
-    [
-      "agent_py_agent.agent.tooling.action_policy",
-      "agent_py_agent.agent.business_spaces.gap158_w2_judge"
-    ],
-    [
-      "agent_py_agent.agent.tooling.action_policy",
-      "agent_py_agent.agent.business_spaces.gap158_w2_policy_history"
-    ],
-    [
-      "agent_py_agent.agent.tooling.action_policy",
-      "agent_py_agent.agent.business_spaces.gap158_w2_policy_store"
     ],
     [
       "agent_py_agent.agent.tooling.active_service_guard",
@@ -4100,10 +3589,6 @@
       "agent_py_agent.agent.gateway_parts.remote_push_service"
     ],
     [
-      "agent_py_agent.agent.user_space.effective_permissions",
-      "agent_py_agent.agent.business_spaces.v13_store"
-    ],
-    [
       "agent_py_agent.agent.user_space.feishu_oauth",
       "agent_py_agent.agent.gateway_parts.private_interaction_service"
     ],
@@ -4114,10 +3599,6 @@
     [
       "agent_py_agent.agent.user_space.interaction_cancellation",
       "agent_py_agent.agent.gateway_parts.model_control_cards"
-    ],
-    [
-      "agent_py_agent.agent.user_space.owner_maintenance",
-      "agent_py_agent.agent.gateway_parts.business_api"
     ],
     [
       "agent_py_agent.agent.user_space.owner_maintenance",
@@ -4142,10 +3623,6 @@
     [
       "agent_py_agent.agent.user_space.task_credentials",
       "agent_py_agent.agent.gateway_parts.private_interaction_service"
-    ],
-    [
-      "agent_py_agent.agent.workflows.agent_steps",
-      "agent_py_agent.agent.gateway_parts.business_api"
     ],
     [
       "agent_py_agent.agent.workflows.concurrency_policy",
