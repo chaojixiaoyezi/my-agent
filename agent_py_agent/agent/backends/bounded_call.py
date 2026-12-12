@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Hashable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -25,6 +26,17 @@ _CALL_LOCK = threading.Lock()
 # 这是残留资源保护上限，不是业务并发配置；不能由单次调用放大，optional 必须为基础调用保留一席。
 _MAX_RETAINED_CALL_COUNT = 32
 _CALLS: dict[Hashable, _Call] = {}
+_MODEL_LEASE = contextvars.ContextVar("bounded_model_lease", default=None)
+
+
+@contextmanager
+def model_lease_scope(lease_id: str):
+    """只把本次提取的原租约带到调用登记，不从模型用途或线程名推断归属。"""
+    token = _MODEL_LEASE.set(lease_id)
+    try:
+        yield
+    finally:
+        _MODEL_LEASE.reset(token)
 
 
 # LLM: 到期与业务异常独立，不能把此类型当作已确认底层退出或未计费。
@@ -78,12 +90,18 @@ class _Call:
     _worker_observation_origin: _ThreadExitObservation | None = field(default=None, init=False, repr=False)
     _exit_error_origin: BoundedCallExitUnconfirmedError | None = field(default=None, init=False, repr=False)
     interrupt_origin: InterruptHandle = field(init=False)
+    model_lease_id: str | None = field(default_factory=_MODEL_LEASE.get, init=False, repr=False)
+
+    def resumable_model_lease(self):
+        if self.purpose == "model" and not self.starting and self.worker is not None and not _call_identity_reason(self):
+            return self.model_lease_id
+        return None
 
     # LLM: 原取消句柄及自产错误都是一次绑定事实；普通字段赋值不能重签原物理身份或另一个错误，不增加登记表。
     # 函数用途: 保护原引用不被替换，可见 worker/observation 变化仍由统一身份门报告 unknown。
     def __setattr__(self, name, value):
-        if name == "purpose" and name in self.__dict__:
-            raise AttributeError("有界调用用途不能重新签发")
+        if name in ("purpose", "model_lease_id") and name in self.__dict__:
+            raise AttributeError("有界调用用途和租约不能重新签发")
         if (name in ("interrupt_origin", "_worker_observation_origin", "_exit_error_origin")
                 and self.__dict__.get(name) is not None
                 and value is not self.__dict__[name]):

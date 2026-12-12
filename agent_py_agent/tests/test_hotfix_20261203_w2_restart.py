@@ -100,7 +100,9 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
         assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
         successor = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False)
         assert successor["background_resume_refs"] == marker["background_resume_refs"]
-        assert "background_future_unsettled" in capsys.readouterr().err
+        notice = capsys.readouterr().err
+        assert "后台会话或定时任务" in notice and "续办" in notice and marker["request_id"] in notice
+        assert row["claim_id"] not in notice and wake.wake_signal_id not in notice
         store.claims.finish({"thread_id": thread_id, "claim_id": claim.claim_id, "status": "cancelled"})
     reopened = ConversationStore(tmp_path / "conversations")
     pending = reopened.wakes.pending_one(wake.wake_signal_id)
@@ -239,7 +241,8 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
         assert result == (2 if wrong_birth else 0)
         assert sum(request is not None for request in observations) == 1
         output = capsys.readouterr()
-        assert "更新正在等待" in output.out
+        assert "正在等待当前回合和后台任务收尾" in output.out
+        assert "记忆整理" in output.out and "下次启动" not in output.out
         if wrong_birth:
             assert "restart_target_generation_changed" in read_json_file(context.paths.state)["restart_drain"]["reason"]
 
@@ -314,9 +317,9 @@ def test_curator_handoff_requires_original_durable_lease(context, tmp_path, wron
 
 
 @pytest.mark.parametrize("raises", [False, True])
-@pytest.mark.parametrize("handoff_accepted", [False, True])
-def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
-    context, tmp_path, monkeypatch, raises, handoff_accepted,
+@pytest.mark.parametrize("phase", ["paused", "approved", "stopped"])
+def test_curator_empty_or_failure_settlement_respects_commit_gate(
+    context, tmp_path, raises, phase,
 ):
     from agent_py_agent.agent.memory_store import curator as module
     from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
@@ -329,15 +332,8 @@ def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
     control = context.background_shutdown
     future = Future()
     control.bind(SimpleNamespace(_curator_inflight={"current": future}))
-    executing, release, awaiting_decision = threading.Event(), threading.Event(), threading.Event()
+    executing, release = threading.Event(), threading.Event()
     wrote_failure = []
-    original_wait = module.wait_for_curator_restart_decision
-
-    def wait_for_decision():
-        awaiting_decision.set()
-        return original_wait()
-
-    monkeypatch.setattr(module, "wait_for_curator_restart_decision", wait_for_decision)
 
     def execute(_run, **_options):
         executing.set()
@@ -367,20 +363,22 @@ def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
     worker.start()
     try:
         assert executing.wait(3)
-        control.pause_for_restart(deadline=time.monotonic())
+        blockers = control.pause_for_restart(deadline=time.monotonic())
         before = store.restart_lease_snapshot()
-        release.set()
-        assert awaiting_decision.wait(3)
-        assert not wrote_failure and store.restart_lease_snapshot() == before
-        if handoff_accepted:
+        if phase == "approved":
+            proof, = control.prepare_restart_resume(blockers, process_identity=build_process_identity())
+            assert proof["curator_lease_id"] == run.lease_id
+        elif phase == "stopped":
             control.stop()
-            assert future.result(3)[0].status == "not_due"
-            assert not wrote_failure and store.restart_lease_snapshot() == before
-        else:
-            control.resume_after_restart_cancel()
-            assert future.result(3)[0].status == ("failed" if raises else "empty")
+        release.set()
+        status = future.result(3)[0].status
+        if phase == "paused":
+            assert control.restart_paused and status == ("failed" if raises else "empty")
             assert bool(wrote_failure) == raises
             assert not store.restart_lease_snapshot().active_lease
+        else:
+            assert status == "not_due"
+            assert not wrote_failure and store.restart_lease_snapshot() == before
     finally:
         release.set()
         control.stop()

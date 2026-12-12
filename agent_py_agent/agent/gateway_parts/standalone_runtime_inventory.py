@@ -53,17 +53,35 @@ def check_inventory_deadline() -> float | None:
         return None
     cutoff = deadline - _POLL_SECONDS
     if time.monotonic() >= cutoff:
-        raise StopInventoryBlocked("stop_inventory_deadline", "下次正常停机时重新核对完整责任。", "canonical_sources")
+        raise StopInventoryBlocked("stop_inventory_deadline", "保留未核清事实，后继进程重新核对完整责任。", "canonical_sources")
     return cutoff
 
 
-# LLM: 序列只包含规范行结构；不返回goal/outcome/prompt，不按文件页序、WAL或mtime推断业务。
-# 函数用途: 生成可首末比较的内容摘要。
+def _inventory_items(items):
+    """无退出期限的后继核验不逐行计时。停机时在同一表或摘要内分段让出。"""
+    if check_inventory_deadline() is None:
+        yield from items
+        return
+    for index, item in enumerate(items):
+        if index % 256 == 0:
+            check_inventory_deadline()
+        yield item
+
+
 def responsibility_digest(value) -> str:
+    # 行排序仍按原规范 JSON。只在有停机期限的大集合中分段编码，不能返回部分摘要。
+    deadline = check_inventory_deadline()
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if deadline is not None and isinstance(value, dict) and any(
+        isinstance(item, (dict, list, tuple)) for item in value.values()
+    ):
+        digest = hashlib.sha256()
+        for part in _inventory_items(encoder.iterencode(value)):
+            digest.update(part.encode())
+    else:
+        digest = hashlib.sha256(encoder.encode(value).encode())
     check_inventory_deadline()
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    check_inventory_deadline()
-    return hashlib.sha256(raw).hexdigest()
+    return digest.hexdigest()
 
 
 # LLM: 所有拒绝都保留原账，不自动清锁、recover或把unknown变终态。
@@ -94,7 +112,8 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
                     rows = {}
                     for table, columns in _COLUMNS.items():
                         check_inventory_deadline()
-                        rows[table] = [dict(row) for row in conn.execute("SELECT " + columns + " FROM " + table)]
+                        cursor = conn.execute("SELECT " + columns + " FROM " + table)
+                        rows[table] = [dict(row) for row in _inventory_items(cursor)]
                     check_inventory_deadline()
                     _validate_runtime_rows(rows, owner.owner_id)
                 _same_database(owner.home_dir, path.name, origin)
@@ -111,11 +130,11 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
         os.close(descriptor)
     for table in rows:
         rows[table].sort(key=responsibility_digest)
-    tasks = {row["task_id"]: row for row in rows["tasks"]}
-    runs = {row["agent_run_id"]: row for row in rows["agent_runs"]}
-    task_runs = {row["task_run_id"]: row for row in rows["task_runs"]}
+    tasks = {row["task_id"]: row for row in _inventory_items(rows["tasks"])}
+    runs = {row["agent_run_id"]: row for row in _inventory_items(rows["agent_runs"])}
+    task_runs = {row["task_run_id"]: row for row in _inventory_items(rows["task_runs"])}
     executions = {}
-    for attempt in rows["agent_attempts"]:
+    for attempt in _inventory_items(rows["agent_attempts"]):
         run = runs[attempt["agent_run_id"]]
         task = tasks[task_runs[run["task_run_id"]]["task_id"]]
         executions[attempt["attempt_id"]] = (run["run_id"], task["task_id"], task["thread_id"])
@@ -161,20 +180,20 @@ def _same_database(root, name, origin):
 # LLM: task/run只收原created/legacy空串及原终态常量，未知协议拒；已知非终态不等于物理busy，仍核实际attempt/op/lock/refs。
 # 函数用途: 在同一事务内拒绝未结、UNKNOWN与断ref，不修改历史或未来意图。
 def _validate_runtime_rows(rows, owner_id):
-    tasks = {row["task_id"]: row for row in rows["tasks"]}
-    task_runs = {row["task_run_id"]: row for row in rows["task_runs"]}
-    runs = {row["agent_run_id"]: row for row in rows["agent_runs"]}
-    attempts = {row["attempt_id"]: row for row in rows["agent_attempts"]}
-    bindings = {row["binding_id"]: row for row in rows["workspace_bindings"]}
-    for task in tasks.values():
+    tasks = {row["task_id"]: row for row in _inventory_items(rows["tasks"])}
+    task_runs = {row["task_run_id"]: row for row in _inventory_items(rows["task_runs"])}
+    runs = {row["agent_run_id"]: row for row in _inventory_items(rows["agent_runs"])}
+    attempts = {row["attempt_id"]: row for row in _inventory_items(rows["agent_attempts"])}
+    bindings = {row["binding_id"]: row for row in _inventory_items(rows["workspace_bindings"])}
+    for task in _inventory_items(tasks.values()):
         if task["owner_id"] != owner_id:
             _reject("runtime_owner_conflict", task["task_id"])
-    for run in task_runs.values():
+    for run in _inventory_items(task_runs.values()):
         if run["status"] not in RUN_STATUS_LEGACY_CREATED | AGENT_RUN_TERMINAL_STATUSES:
             _reject("runtime_task_run_status_unverifiable", run["task_run_id"])
         if run["task_id"] not in tasks:
             _reject("runtime_task_ref_missing", run["task_run_id"])
-    for run in runs.values():
+    for run in _inventory_items(runs.values()):
         if run["status"] not in RUN_STATUS_LEGACY_CREATED | AGENT_RUN_TERMINAL_STATUSES:
             _reject("runtime_agent_run_status_unverifiable", run["agent_run_id"])
         current = attempts.get(run["current_attempt_id"])
@@ -183,34 +202,34 @@ def _validate_runtime_rows(rows, owner_id):
                 or current["attempt_generation"] != run["current_attempt_generation"]
                 or run["parent_agent_run_id"] and run["parent_agent_run_id"] not in runs):
             _reject("runtime_run_ref_missing", run["agent_run_id"])
-    for attempt in attempts.values():
+    for attempt in _inventory_items(attempts.values()):
         if (attempt["agent_run_id"] not in runs
                 or attempt["status"] not in _QUIESCENT_ATTEMPT_STATUSES | {ATTEMPT_STATUS_PENDING}
                 or attempt["status"] != ATTEMPT_STATUS_PENDING and not attempt["ended_at"]):
             _reject("runtime_attempt_unsettled", attempt["attempt_id"])
-    for op in rows["tool_operations"]:
+    for op in _inventory_items(rows["tool_operations"]):
         attempt = attempts.get(op["attempt_id"])
         if (attempt is None or op["agent_run_id"] != attempt["agent_run_id"]
                 or op["attempt_generation"] != attempt["attempt_generation"]
                 or op["status"] not in {OP_SUCCEEDED, OP_FAILED, OP_CANCELLED}):
             _reject("runtime_operation_unsettled", op["operation_id"])
-    for lock in rows["resource_locks"]:
+    for lock in _inventory_items(rows["resource_locks"]):
         _reject("runtime_execution_lock_present", lock["lock_id"])
-    for binding in bindings.values():
+    for binding in _inventory_items(bindings.values()):
         attempt = attempts.get(binding["attempt_id"])
         if (binding["owner_id"] != owner_id or attempt is None
                 or binding["agent_run_id"] != attempt["agent_run_id"]):
             _reject("runtime_binding_ref_missing", binding["binding_id"])
-    for claim in rows["root_claims"]:
+    for claim in _inventory_items(rows["root_claims"]):
         binding = bindings.get(claim["binding_id"])
         if binding is None or any(claim[key] != binding[key] for key in ("agent_run_id", "attempt_id", "root_path")):
             _reject("runtime_claim_ref_missing", claim["claim_id"])
-    for mutation in rows["resource_mutations"]:
+    for mutation in _inventory_items(rows["resource_mutations"]):
         if mutation["state"] != "STABLE" or mutation["attempt_id"] and mutation["attempt_id"] not in attempts:
             _reject("runtime_mutation_unsettled", mutation["mutation_id"])
-    for publish in rows["publish_operations"]:
+    for publish in _inventory_items(rows["publish_operations"]):
         if publish["status"] != PUB_COMMITTED or publish["attempt_id"] not in attempts or publish["binding_id"] not in bindings:
             _reject("runtime_publish_unsettled", publish["publish_id"])
-    for wake in rows["wake_queue"]:
+    for wake in _inventory_items(rows["wake_queue"]):
         if wake["root_task_id"] not in tasks:
             _reject("runtime_wake_ref_missing", wake["wake_id"])

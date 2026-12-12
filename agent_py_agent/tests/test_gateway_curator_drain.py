@@ -207,3 +207,243 @@ def test_stop_inventory_yields_without_authorizing_a_partial_digest(tmp_path, mo
     assert case.input.read_bytes() == before
     sources, blockers = _stop_sources(case.context, case.home)
     assert not blockers and sources["digest"]
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
+@pytest.mark.parametrize("outcome", ["release", "failure", "replaced"])
+def test_approved_cancel_replays_only_original_closeout(tmp_path, monkeypatch, owner, outcome):
+    from concurrent.futures import Future
+
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+    from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
+
+    service, *_ = _daily_case(tmp_path / owner, 1)
+    service.request("session_close")
+    store = service.state_store
+    control = BackgroundShutdown()
+    future = Future()
+    assert future.set_running_or_notify_cancel()
+    control.bind(SimpleNamespace(_curator_inflight={owner: future}))
+
+    def approve(context, **kwargs):
+        blockers = control.pause_for_restart(deadline=monotonic())
+        proof, = control.prepare_restart_resume(blockers, process_identity=build_process_identity())
+        assert proof["curator_lease_id"] == context.lease_id
+        if outcome == "failure":
+            raise ValueError("provider response")
+        return service._result(status="not_due", reason=context.reason)
+
+    with monkeypatch.context() as patch, control.observe_curator(owner, store):
+        patch.setattr(service, "_execute", approve)
+        result = service.run(reason="session_close", scheduled=True)
+        assert result.status == "not_due"
+    future.set_result(result)
+    before = store.load()
+    assert before.active_lease["phase"] == "executing" and not service.run_log.list()
+    if outcome == "replaced":
+        release_curator_lease(store, before.active_lease["lease_id"])
+        store.acquire(reason="interval", config_revision="replacement", lease_seconds=60)
+        replacement = store.load()
+    control.resume_after_restart_cancel()
+    with control.observe_curator(owner, store):
+        after = store.load()
+        if outcome == "replaced":
+            assert after == replacement and not service.run_log.list()
+            return
+        assert not after.active_lease and after.pending_reason_generations == before.pending_reason_generations
+        assert after.consecutive_failures == int(outcome == "failure")
+        assert len(service.run_log.list()) == int(outcome == "failure")
+        assert service.run(reason="session_close", scheduled=True).status == "succeeded"
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
+def test_pause_before_next_model_group_keeps_first_commit(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.tests.test_curator_thread_model_routing import (
+        _EchoBackend,
+        _routing,
+        _service,
+        _two_threads,
+    )
+
+    root = tmp_path / owner
+    store, first, second, messages = _two_threads(root)
+    default, model = _EchoBackend("default", messages), _EchoBackend("first", messages)
+    service = _service(root, store, _routing(default, model, first))
+    control = BackgroundShutdown()
+    commit = service._commit_batch
+
+    def pause_after_commit(*args, **kwargs):
+        result = commit(*args, **kwargs)
+        control.pause_for_restart(deadline=monotonic())
+        return result
+
+    with monkeypatch.context() as patch, control.observe_curator(owner, service.state_store):
+        patch.setattr(service, "_commit_batch", pause_after_commit)
+        with pytest.raises(BackgroundAdmissionClosed):
+            service.run(reason="admin")
+    assert not default.threads_seen() and model.threads_seen() == [{first}]
+    assert not service.state_store.load().active_lease
+    control.resume_after_restart_cancel()
+    assert service.run(reason="admin").status == "succeeded"
+    assert default.threads_seen() == [{second}] and model.threads_seen() == [{first}]
+
+
+def test_reversible_drain_explains_continuation_in_place(capsys):
+    import os
+
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_drain_progress
+
+    gateway_restart_handover._report_unsuccessful_drain({
+        "phase": "cancelled", "service_cleanup_started": False, "reason": "background_unsettled",
+        "unresolved_operation_refs": [{"reason": "background_curator_future_unsettled", "ref": "private-owner"}],
+    }, os.getpid())
+    for text in (capsys.readouterr().err, render_drain_progress("turn_wait"), render_drain_progress("tool_drain")):
+        assert "原进程" in text and "继续" in text and "记忆整理" in text
+        assert "下次启动" not in text and "private-owner" not in text
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
+def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation.background_shutdown import model_shutdown_blockers
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+
+    service, backend, *_ = _daily_case(tmp_path / owner, 1)
+    service.request("session_close")
+    ready, release = Event(), Event()
+    control = BackgroundShutdown()
+    generate = backend.generate_structured
+
+    def slow(*args, **kwargs):
+        ready.set()
+        assert release.wait(5)
+        return generate(*args, **kwargs)
+
+    def run():
+        with control.observe_curator(owner, service.state_store):
+            return service.run(reason="session_close")
+
+    monkeypatch.setattr(backend, "generate_structured", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run)
+        control.bind(SimpleNamespace(_curator_inflight={owner: future}))
+        try:
+            assert ready.wait(5)
+            control.stop()
+            state = service.state_store.restart_lease_snapshot()
+            blockers = control.blockers() + model_shutdown_blockers()
+            assert {row["reason"] for row in blockers} == {
+                "background_curator_future_unsettled", "bounded_call_retained"}
+            identity = build_process_identity()
+            assert not control.natural_stop_resume_refs(blockers, {**identity, "pid": -1})
+            for extra in ({"reason": "bounded_call_retained", "ref": "unrelated", "purpose": "model"},
+                          {"reason": "background_commit_in_flight"}, {"reason": "model_call_retained"}):
+                assert not control.natural_stop_resume_refs([*blockers, extra], identity)
+            proof, = control.natural_stop_resume_refs(blockers, identity)
+            assert proof["curator_lease_id"] == state.active_lease["lease_id"]
+            assert proof["pending_generation"] == state.pending_reason_generations["session_close"]
+        finally:
+            release.set()
+        assert future.result(3).status == "not_due"
+        assert state == service.state_store.restart_lease_snapshot()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_successor_rechecks_timed_out_inventory_before_retiring_locks(tmp_path, monkeypatch, changed):
+    import json
+    from functools import partial
+
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.gateway_parts import standalone_stop_writer as writer
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import StopInventoryBlocked
+    from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _turn_lock
+
+    case = stopped_home(tmp_path, monkeypatch)
+    cleanup = {**json.loads(case.old_raw)["standalone_stop"]["cleanup"], "surviving_background_sessions": 0}
+
+    def expired(home):
+        raise StopInventoryBlocked("stop_inventory_deadline", "重新盘点", "canonical_sources")
+
+    with standalone_lifecycle_guard(case.paths.root) as held, monkeypatch.context() as patch:
+        patch.setattr(writer, "prepare_standalone_read_facilities", expired)
+        state = writer.record_standalone_stop(case.context, held, cleanup)
+    fact = state["standalone_stop"]
+    assert fact["sources"] is None and fact["blockers"][0]["reason"] == "stop_inventory_deadline"
+    _, identity = _old_birth(True)
+    state.update(pid=identity["pid"], process_identity=identity)
+    fact.update(process_identity=identity)
+    io.write_json_file_atomic(case.paths.state, state)
+    entered, resume = Event(), Event()
+    inventory = writer.standalone_inventory
+    workers = []
+
+    def inventory_pass(*args, **kwargs):
+        from threading import current_thread
+
+        result = inventory(*args, **kwargs)
+        if not workers:
+            workers.append(current_thread())
+            entered.set()
+            assert resume.wait(5)
+        elif changed:
+            result["diagnostics"]["changed"] = True
+        return result
+
+    monkeypatch.setattr(writer, "standalone_inventory", inventory_pass)
+    with standalone_lifecycle_guard(case.paths.root) as held, io.gateway_lock_retirement_scope(
+        case.paths, held, recheck_inventory=partial(writer.recheck_stop_inventory, case.paths, case.config),
+    ) as drained:
+        try:
+            assert not drained and entered.wait(5)
+            assert not io.gateway_lock_writers_drained(case.paths)
+            with io.gateway_turn_transition(case.paths, "pending"):
+                assert _turn_lock(case.paths, "pending").is_file()
+        finally:
+            resume.set()
+        workers[0].join(5)
+        assert not workers[0].is_alive()
+        assert io.gateway_lock_writers_drained(case.paths) is not changed
+        with io.gateway_turn_transition(case.paths, "pending"):
+            io.write_json_file_atomic(case.paths.terminal / "pending.json", {
+                "id": "pending", "schema_version": "gateway_terminal_request.v1",
+                "status": "done", "turn_phase": "closed",
+            })
+            assert io.retire_gateway_turn_transition(case.paths, "pending") is not changed
+        assert _turn_lock(case.paths, "pending").exists() is changed
+    assert not io.gateway_lock_writers_drained(case.paths)
+
+
+@pytest.mark.parametrize("stage", ["validation", "digest"])
+def test_stop_budget_checked_inside_long_inventory_pass(monkeypatch, stage):
+    from agent_py_agent.agent.gateway_parts import standalone_runtime_inventory as inventory
+
+    expired = False
+
+    def deadline():
+        if expired:
+            raise inventory.StopInventoryBlocked("stop_inventory_deadline", "接班后重新核对")
+        return monotonic() + 1
+
+    class Rows(list):
+        def __iter__(self):
+            nonlocal expired
+            for index in range(4096):
+                if index == 1:
+                    expired = True
+                assert index < 2048, "盘点到期后仍在读取后续记录"
+                yield {"task_id": str(index), "owner_id": "local/main"}
+
+    sample = {"tasks": [{"task_id": str(i), "owner_id": "普通用户"} for i in range(4096)]}
+    original_digest = inventory.responsibility_digest(sample)
+    monkeypatch.setattr(inventory, "check_inventory_deadline", deadline)
+    if stage == "digest":
+        assert inventory.responsibility_digest(sample) == original_digest
+    with pytest.raises(inventory.StopInventoryBlocked, match="stop_inventory_deadline"):
+        rows = dict.fromkeys(inventory._COLUMNS, ())
+        rows["tasks"] = Rows([None] * 4096)
+        if stage == "validation":
+            inventory._validate_runtime_rows(rows, "local/main")
+        else:
+            inventory.responsibility_digest(rows)

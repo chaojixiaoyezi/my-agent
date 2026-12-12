@@ -32,6 +32,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 from ..agent.auth.configuration import (
@@ -104,7 +105,10 @@ from ..agent.gateway_parts.restart_service import (
     restart_startup_timing,
 )
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
-from ..agent.gateway_parts.standalone_stop_writer import record_standalone_stop
+from ..agent.gateway_parts.standalone_stop_writer import (
+    recheck_stop_inventory,
+    record_standalone_stop,
+)
 
 # LLM: 就绪判据只有一份实现，位于 agent.gateway_parts.status_rendering：state/heartbeat 任一匹配 PID、
 #   且记录属于本次 spawn 的那一代（not_before − 容差）、且 status=running 才算就绪。这里只导入转发，
@@ -1148,6 +1152,9 @@ def _finish_gateway_run_cleanup(
         interrupted_model_calls = _settle_interrupted_model_calls()
     background_blockers.extend(model_shutdown_blockers())
     drain_complete = drain_complete and not background_blockers
+    resume_refs = []
+    if natural_drain and background_blockers and not alive_threads and not unresolved_refs and background is not None:
+        resume_refs = background.natural_stop_resume_refs(background_blockers, request.context.process_identity)
     host_shutdown_executors = _mark_host_shutdown_executors()
     surviving_background_sessions = _record_surviving_background_sessions(request)
     _flush_decision_reach_counts()
@@ -1177,6 +1184,7 @@ def _finish_gateway_run_cleanup(
         "drain_complete": drain_complete,
         "alive_threads": alive_threads,
         "background_blockers": background_blockers,
+        **({"background_resume_refs": resume_refs} if resume_refs else {}),
         "unresolved_operation_refs": unresolved_refs,
         "interrupted_model_calls": interrupted_model_calls,
         "host_shutdown_executors": host_shutdown_executors,
@@ -1863,7 +1871,9 @@ def _cmd_gateway_run_timed(args) -> int:
 
             require_standalone_sources(paths, lifecycle)
             # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
-            stack.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
+            stack.enter_context(gateway_lock_retirement_scope(
+                paths, lifecycle, recheck_inventory=partial(recheck_stop_inventory, paths, args._gateway_frozen_config),
+            ))
             with measure_restart_startup("db_open"):
                 _heal_runtime_db_before_agent(args)
             with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:
@@ -2042,7 +2052,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             if handover_result is not None:
                 cleanup_report = {**cleanup_report, "cleanup_result": handover_result}
             if (not cleanup_report.get("drain_complete") or handover_result is not None) and not (
-                handover_result and handover_result.get("handover_allowed")
+                (handover_result and handover_result.get("handover_allowed"))
+                or (not planned_marker and cleanup_report.get("background_resume_refs"))
             ):
                 if not (handover_result and handover_result.get("reason") == "restart_marker_publish_deadline"):
                     _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)

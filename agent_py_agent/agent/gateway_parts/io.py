@@ -15,6 +15,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import stat
 import threading
@@ -1026,7 +1027,13 @@ class _TurnLockScope:
     retired_pending: bool = False
 
 
-_DRAINED_LOCK_LIFECYCLES = {}
+@dataclass(slots=True)
+class _LockRetirement:
+    lifecycle: object
+    sources: dict | None
+
+
+_DRAINED_LOCK_LIFECYCLES: dict[Path, _LockRetirement] = {}
 _TURN_LOCK = ContextVar("gateway_turn_lock", default=None)
 _TERMINAL_REPLAY_HELD = threading.local()
 _TURN_BIRTH_GATES = tuple(threading.Lock() for _ in range(256))
@@ -1037,7 +1044,7 @@ class _RetiredTurnSidecar(RuntimeError):
 
 
 @contextmanager
-def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
+def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory=None):
     """复用原启动锁和上代完整停机事实，限定进程内清退权限的存活窗口。"""
     from .daemon_metadata import process_identity_is_live
     from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
@@ -1065,6 +1072,10 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
         return
     identity = fact.get("process_identity")
     cleanup, sources = fact.get("cleanup"), fact.get("sources")
+    deferred = (
+        recheck_inventory is not None and sources is None and fact.get("model_calls_drained") is True
+        and fact.get("blockers") == [{"reason": "stop_inventory_deadline", "ref": "canonical_sources"}]
+    )
     proved = (
         fact.get("schema_version") == STANDALONE_STOP_SCHEMA
         and fact.get("root") == str(paths.root)
@@ -1074,15 +1085,11 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
         and type(state.get("exit_code")) is int and state["exit_code"] == 0
         and fact.get("termination_kind") == state.get("termination_kind")
         and fact.get("termination_kind") in NORMAL_STOP_KINDS
-        and fact.get("blockers") == []
         and isinstance(cleanup, dict) and cleanup.get("drain_complete") is True
         and cleanup.get("alive_threads") == []
         and type(cleanup.get("surviving_background_sessions")) is int
         and cleanup["surviving_background_sessions"] == 0
-        and isinstance(sources, dict) and type(sources.get("open_model_calls")) is int
-        and sources.get("open_model_calls") == 0
-        and isinstance(sources.get("digest"), str) and len(sources["digest"]) == 64
-        and all(digit in "0123456789abcdef" for digit in sources["digest"])
+        and (deferred or (fact.get("blockers") == [] and _complete_stop_sources(sources)))
         and isinstance(identity, dict) and identity == state.get("process_identity")
         and type(identity.get("pid")) is int and identity["pid"] == state.get("pid")
         and identity["pid"] != os.getpid() and process_identity_is_live(identity) is False
@@ -1105,22 +1112,49 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
     if not unchanged:
         yield False
         return
-    _DRAINED_LOCK_LIFECYCLES[root] = lifecycle
+    scope = _LockRetirement(lifecycle, sources)
+    _DRAINED_LOCK_LIFECYCLES[root] = scope
     try:
-        yield True
+        if deferred:
+            # 接班过程不等全库盘点。结果只写本次作用域对象，迟到的结果不能向新一代授予权限。
+            def verify():
+                sources = recheck_inventory(fact.get("home"))
+                if _complete_stop_sources(sources) and _retirement_scope(paths) is scope:
+                    scope.sources = sources
+
+            try:
+                threading.Thread(target=verify, name="gateway-stop-inventory", daemon=True).start()
+            except RuntimeError as exc:
+                logging.getLogger(__name__).warning(
+                    "STOP_INVENTORY_NOT_STARTED error_type=%s lock_retirement=disabled next_action=next_normal_stop",
+                    type(exc).__name__,
+                )
+        yield not deferred
     finally:
         _DRAINED_LOCK_LIFECYCLES.pop(root, None)
 
 
-def gateway_lock_writers_drained(paths: GatewayPaths) -> bool:
-    lifecycle = _DRAINED_LOCK_LIFECYCLES.get(Path(os.path.abspath(paths.root)))
-    if lifecycle is None:
-        return False
+def _complete_stop_sources(sources):
+    return (isinstance(sources, dict) and type(sources.get("open_model_calls")) is int
+            and sources["open_model_calls"] == 0
+            and isinstance(sources.get("digest"), str) and len(sources["digest"]) == 64
+            and all(digit in "0123456789abcdef" for digit in sources["digest"]))
+
+
+def _retirement_scope(paths):
+    scope = _DRAINED_LOCK_LIFECYCLES.get(Path(os.path.abspath(paths.root)))
+    if scope is None:
+        return None
     try:
-        lifecycle.require_held()
+        scope.lifecycle.require_held()
     except (RuntimeError, OSError):
-        return False
-    return True
+        return None
+    return scope
+
+
+def gateway_lock_writers_drained(paths: GatewayPaths) -> bool:
+    scope = _retirement_scope(paths)
+    return scope is not None and scope.sources is not None
 
 
 def _committed_turn_archive_wait_deadline() -> float | None:
@@ -1261,7 +1295,8 @@ def _terminal_replay_transition(path: Path, request_id: str, *, blocking: bool):
 
 def _enter_gateway_turn_authority(stack: ExitStack, paths: GatewayPaths, request_id: str) -> Path:
     transition = _turn_transition_path(paths, request_id)
-    if gateway_lock_writers_drained(paths):
+    # 补核期间也走原出生门，避免一个早到的创建者跨过授权，在清退之后重建旧 inode。
+    if _retirement_scope(paths) is not None:
         token = _TURN_LOCK.set(_TurnLockScope(paths, str(request_id).strip(), transition, threading.get_ident()))
         # 后入栈的锁先释放；释放中的 sidecar 退役仍需当前回合的权威信息。
         stack.callback(_TURN_LOCK.reset, token)
@@ -1366,12 +1401,13 @@ def _open_lock_handle(path: Path):
             return _open_existing_lock_handle(lock_path)
         except FileNotFoundError:
             with _turn_birth_gate(path):
-                if not gateway_lock_writers_drained(turn.paths):
+                scope = _retirement_scope(turn.paths)
+                if scope is None:
                     raise BlockingIOError("gateway_turn_lock_retirement_authority_changed") from None
                 try:
                     return _open_existing_lock_handle(lock_path)
                 except FileNotFoundError:
-                    if _committed_turn(turn.paths, turn.request_id) is not None:
+                    if scope.sources is not None and _committed_turn(turn.paths, turn.request_id) is not None:
                         raise _RetiredTurnSidecar(str(path)) from None
                     descriptor = _open_private_lock_descriptor(lock_path)
     else:

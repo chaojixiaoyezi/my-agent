@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -32,7 +33,7 @@ from .run_claim import conversation_claim_interrupt_name
 _CURRENT: ContextVar[BackgroundSlice | None] = ContextVar('background_shutdown_slice', default=None)
 _COMMIT_CONTROL: ContextVar[BackgroundShutdown | None] = ContextVar('background_commit_control', default=None)
 _SLICE_COMMIT = ContextVar('background_slice_commit', default=None)
-_CURATOR_SLICE: ContextVar[bool] = ContextVar('background_curator_slice', default=False)
+_CURATOR_SLICE = ContextVar('background_curator_slice', default=None)
 # 停止原已提交后台片的有界等待秒数；超时保留未确认责任，不取消长期任务或宣称排空。
 SHUTDOWN_WAIT_SECONDS = 2.0
 # 交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。
@@ -103,9 +104,12 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
     def register():
         token = object()
         with control.lock:
-            if curator_closeout and _CURATOR_SLICE.get():
+            if curator_closeout and (curator := _CURATOR_SLICE.get()) is not None:
                 # 结算与交接证明共用原登记门。可逆暂停仍要收回原租约，否则排空与整理线程会互等。
                 refused = control.stopping or control._restart_handoff_approved
+                if not control.stopping and control._restart_handoff_approved:
+                    store = curator[1]
+                    control._deferred_curator_closeouts[store.path] = (store, watermark, operation)
             elif item is not None and background_closeout:
                 # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
                 # 普通停止仍可结算中断，已停放片的执行权由接班进程核收。
@@ -116,7 +120,7 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
                 refused = (control.stopping or control.restart_paused or control._restart_handoff_approved
                            or phase in {"tool_drain", "exiting"}
                            or (item is not None and (item.draining or item.finished))
-                           or (phase == "turn_wait" and item is None and not _CURATOR_SLICE.get()))
+                           or (phase == "turn_wait" and item is None and _CURATOR_SLICE.get() is None))
             if refused:
                 raise BackgroundCommitRefused(owner, watermark)
             control._committing[token] = owner
@@ -477,6 +481,7 @@ class BackgroundShutdown:
         self._committing: dict[object, str] = {}
         self._commit_revision = 0
         self._curator_stores: dict[str, object] = {}
+        self._deferred_curator_closeouts = {}
         self._restart_handoff_lanes = set()
         self._restart_wake_proofs = {}
         self._restart_handoff_approved = False
@@ -555,9 +560,10 @@ class BackgroundShutdown:
             if self.stopping or self.restart_paused:
                 raise InterruptedError("Gateway 已停止接纳记忆整理阶段")
             self._curator_stores[ref] = state_store
-        token = _CURATOR_SLICE.set(True)
+        token = _CURATOR_SLICE.set((ref, state_store))
         try:
             with self.commit_scope():
+                self._replay_curator_closeout(getattr(state_store, "path", None))
                 yield
         finally:
             _CURATOR_SLICE.reset(token)
@@ -569,6 +575,40 @@ class BackgroundShutdown:
         with self.lock:
             deadline = self._restart_deadline
         return maximum if deadline is None else min(maximum, max(0.0, deadline - time.monotonic()))
+
+    def natural_stop_resume_refs(self, blockers, process_identity):
+        """普通停止只能留下本代可重取的提取租约，以及明确属于这些租约的模型调用。"""
+        from ..backends.bounded_call import bounded_call_drain_snapshot
+
+        lanes, calls = set(), set()
+        for row in blockers:
+            if row["reason"] == "background_curator_future_unsettled":
+                lanes.add(row["ref"])
+            elif row["reason"] == "bounded_call_retained" and row.get("purpose") == "model":
+                calls.add(row["ref"])
+            else:
+                return []
+        with self.lock:
+            if not lanes or not self.stopping or self._committing or self._restart_handoff_approved:
+                return []
+            revision = self._commit_revision
+            stores = {lane: self._curator_stores.get(lane) for lane in lanes}
+        proofs = []
+        for lane, store in stores.items():
+            proof = _curator_restart_lease(store, process_identity)
+            if not proof:
+                return []
+            proofs.append({"lane": lane, "curator": True, "resume": True, **proof})
+        leases = {proof["curator_lease_id"] for proof in proofs}
+        for call in bounded_call_drain_snapshot():
+            if call.resumable_model_lease() not in leases:
+                return []
+            calls.discard(call.call_id)
+        with self.lock:
+            if (calls or self._committing or self._commit_revision != revision
+                    or any(self._curator_stores.get(key) is not store for key, store in stores.items())):
+                return []
+        return proofs
 
     def prepare_restart_resume(self, blockers, *, process_identity=None, deadline=None):
         """逐项核可续原片、已登记的记忆事务与尚未开始的原队列。"""
@@ -670,6 +710,35 @@ class BackgroundShutdown:
             self._restart_wake_proofs.clear()
             self._restart_handoff_approved = False
             self._restart_deadline = None
+            pending = tuple(self._deferred_curator_closeouts)
+        for path in pending:
+            self._replay_curator_closeout(path)
+
+    def _replay_curator_closeout(self, path):
+        # 取消与下一拍可能同时到达。只取走一次，且在放锁前登记，避免第二次交接跨过结算。
+        with self.lock:
+            if self.stopping or self.restart_paused or self._restart_handoff_approved:
+                return
+            pending = self._deferred_curator_closeouts.pop(path, None)
+            if pending is None:
+                return
+            token = object()
+            self._committing[token] = "memory_curator"
+            self._commit_revision += 1
+        store, lease_id, operation = pending
+        try:
+            if store.restart_lease_snapshot().active_lease.get("lease_id") == lease_id:
+                operation()
+        except Exception as exc:
+            with self.lock:
+                self._deferred_curator_closeouts.setdefault(path, pending)
+            logging.getLogger(__name__).warning(
+                "CURATOR_CLOSEOUT_DEFERRED error_type=%s effect_outcome=unknown next_action=retry_same_lease",
+                type(exc).__name__,
+            )
+        finally:
+            with self.lock:
+                del self._committing[token]
 
     # LLM: ContextVar只跟随原job与其copy_context；finally不改执行账，只移除已核清观察，未知继续保留。
     # 函数用途: 在原后台工作函数外包住本片控制，阻止停止后的新claim开始。
