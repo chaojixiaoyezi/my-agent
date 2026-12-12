@@ -181,3 +181,202 @@ def test_moved_claim_keeps_its_slot_until_handoff(tmp_path, monkeypatch):
         d.shutdown()
     assert executions == ["moved"]
     assert counts == [1, -1] and worker.admission.snapshot()["total"] == 0
+
+
+def _feishu(index):
+    return OwnerIdentity.provider_user("feishu", f"ou_window_{index}")
+
+
+def _serve_pages(monkeypatch, pages):
+    monkeypatch.setattr(worker, "_ready_dispatch_page", lambda *a, **k: (pages.pop(0) if pages else [], False, ()))
+
+
+def _next_page(dispatcher, pages, rows):
+    pages.append(rows)
+    dispatcher._scan_gate.mark_ready_index_changed()
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_claim_window_starts_small_halves_on_busy_and_regrows(tmp_path, monkeypatch, owner):
+    monkeypatch.setattr(gateway_loops, "derived_at_least", lambda key, floor: floor)
+    d = _dispatcher(tmp_path, monkeypatch)
+    claims = d._scan_gate.claims
+    start = gateway_loops.GATEWAY_READY_WORKERS_FLOOR_COUNT
+    pages, attempts, executions, waits = [], [], [], []
+    release = Event()
+
+    def claim(paths, path, **kwargs):
+        attempts.append(path.stem)
+        if path.stem.startswith("hold"):
+            release.wait(3)
+            return None
+        if path.stem.startswith("busy"):
+            raise worker.GatewayLockDeadlineExpired("record busy")
+        return SimpleNamespace(request_id=path.stem, contended=path.stem.startswith("stale"))
+
+    def submit(claim, user, conversation):
+        executions.append(claim.request_id)
+        worker.admission.release(user, conversation_key=conversation)
+
+    _serve_pages(monkeypatch, pages)
+    monkeypatch.setattr(worker, "claim_request", claim)
+    monkeypatch.setattr(worker, "_record_admission_wait", lambda r, *, reason: waits.append((r.path.stem, reason)))
+    monkeypatch.setattr(d, "_submit", submit)
+    try:
+        _next_page(d, pages, [_ask(d.paths, _feishu(i), f"hold{i}", f"room{i}") for i in range(2 * start)])
+        _drive(d, lambda: len(attempts) >= start)
+        for _ in range(5):
+            d.tick()
+            time.sleep(0.01)
+        # 在途认领受窗口约束，从就绪池规模起步，不按执行位上限一次扇出。
+        assert len(attempts) == start < 2 * start <= d._scan_gate.claims._capacity
+        release.set()
+        _drive(d, lambda: len(attempts) == 2 * start and not claims._pending)
+        _next_page(d, pages, [_ask(d.paths, owner, "busy0", "busy-room")])
+        _drive(d, lambda: "busy0" in attempts and not claims._pending)
+        busy = claims._window
+        _next_page(d, pages, [_ask(d.paths, owner, "ok0", "ok-room0"), _ask(d.paths, _feishu(90), "ok1", "ok-room1")])
+        _drive(d, lambda: {"ok0", "ok1"} <= set(executions) and not claims._pending)
+        regrown = claims._window
+        _next_page(d, pages, [_ask(d.paths, owner, "stale0", "stale-room")])
+        _drive(d, lambda: "stale0" in executions and not claims._pending)
+        assert (busy, regrown, claims._window) == (start // 2, min(start, start // 2 + 2), min(start, start // 2 + 2) // 2)
+        assert not waits  # 锁忙只延后本条，不写等待原因。
+        assert "stale0.json" in claims._moved
+    finally:
+        release.set()
+        d.shutdown()
+    assert worker.admission.snapshot()["total"] == 0
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_own_stale_moves_do_not_withhold_a_later_arrival(tmp_path, owner):
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready_index
+    from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    worker.ensure_gateway_folders(paths)
+    for i in range(20):
+        write_gateway_request(paths, _ask(paths, _LOCAL if i % 5 == 0 else _feishu(i), f"burst{i:02d}", f"room{i}").payload)
+    for _ in range(50):
+        if not ready_index.reconcile_ready_slice(paths.inbox):
+            break
+    moved = []
+    for i in range(18):
+        # 投影锁忙时的认领回退：原件已移到 processing，干净索引行留成陈旧行，目录变化未登记。
+        name = f"burst{i:02d}.json"
+        (paths.inbox / name).replace(paths.processing / name)
+        moved.append(name)
+    write_gateway_request(paths, _ask(paths, owner, "late", "late-room").payload)
+    gate = worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    gate.moved_names = frozenset(moved)
+    seen = set()
+    for _ in range(5):
+        requests, _, _ = worker._ready_dispatch_page(paths, gate, include_pins=True)
+        seen.update(request.path.stem for request in requests)
+        if "late" in seen:
+            break
+    assert "late" in seen
+    assert not seen & {name[:-5] for name in moved}
+
+
+@pytest.mark.parametrize("stage", ["page_read_wedged", "claim_wedged"])
+def test_wedged_page_read_or_claim_is_reported(tmp_path, monkeypatch, stage):
+    from agent_py_agent.agent.gateway_parts.loop_health import (
+        evaluate_dispatcher_stall,
+        loop_health,
+    )
+
+    d = _dispatcher(tmp_path, monkeypatch)
+    entered, release = Event(), Event()
+    rows = [_ask(d.paths, _REMOTE if stage == "claim_wedged" else _LOCAL, "wedged", "room")]
+
+    def read(*args, **kwargs):
+        if stage == "page_read_wedged":
+            entered.set()
+            release.wait(5)
+        return list(rows), False, ()
+
+    def claim(paths, path, **kwargs):
+        entered.set()
+        release.wait(5)
+        return None
+
+    monkeypatch.setattr(worker, "_ready_dispatch_page", read)
+    monkeypatch.setattr(worker, "claim_request", claim)
+    loop_health.reset()
+    loop_health.mark_started()
+    try:
+        deadline = time.monotonic() + 3
+        while not entered.is_set() and time.monotonic() < deadline:
+            gateway_loops._guarded_dispatch_tick(d)
+            time.sleep(0.005)
+        assert entered.is_set()
+        time.sleep(0.3)
+        for _ in range(3):
+            gateway_loops._guarded_dispatch_tick(d)
+        verdict = evaluate_dispatcher_stall(loop_health.snapshot(), stall_timeout_s=0.2, pending_count=1)
+        assert (verdict["dispatcher_stalled"], verdict["dispatcher_stall_reason"]) == (True, stage)
+        # 新原因只在卡住时出现；/status 与心跳不多出字段。
+        assert not {"dispatch_page_read_started_monotonic", "dispatch_claim_started_monotonic"} & set(verdict)
+        assert not evaluate_dispatcher_stall(loop_health.snapshot(), stall_timeout_s=60, pending_count=1)["dispatcher_stalled"]
+    finally:
+        release.set()
+        d.shutdown()
+        loop_health.reset()
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_one_claim_error_keeps_collecting_and_reports_per_item(tmp_path, monkeypatch, owner):
+    d = _dispatcher(tmp_path, monkeypatch)
+    claims = d._scan_gate.claims
+    pages = [[_ask(d.paths, owner, "boom", "one"), _ask(d.paths, owner, "ok", "two")]]
+    errors, executions = [], []
+
+    def claim(paths, path, **kwargs):
+        if path.stem == "boom":
+            raise RuntimeError("one request failed")
+        return SimpleNamespace(request_id=path.stem)
+
+    def submit(claim, user, conversation):
+        executions.append(claim.request_id)
+        worker.admission.release(user, conversation_key=conversation)
+
+    _serve_pages(monkeypatch, pages)
+    monkeypatch.setattr(worker, "claim_request", claim)
+    monkeypatch.setattr(worker.side_effect_logging, "_report_gateway_side_effect_error",
+                        lambda site, key, exc: errors.append((site, key)))
+    monkeypatch.setattr(d, "_submit", submit)
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not (
+                len(claims._pending) == 2 and all(item.future and item.future.done() for item in claims._pending.values())):
+            d.tick()
+            time.sleep(0.005)
+        assert list(claims._pending) == ["boom", "ok"]
+        d.tick()
+        assert d.tick_failed  # 本拍记失败，但其余完成项照常收取。
+        assert not claims._pending and claims._reserved == 0 and not claims._conversations
+        assert errors == [("dispatch_claim", "boom")] and executions == ["ok"]
+    finally:
+        d.shutdown()
+    assert worker.admission.snapshot()["total"] == 0
+
+
+@pytest.mark.parametrize("owner", [_LOCAL, _REMOTE])
+def test_sequencer_retry_is_busy_without_wait_reason(tmp_path, monkeypatch, owner):
+    d = _dispatcher(tmp_path, monkeypatch)
+    waits, posted = [], []
+    scheduler = SimpleNamespace(sequencer=SimpleNamespace(decide=lambda candidate: SimpleNamespace(action="retry")),
+                                post=posted.append)
+    monkeypatch.setattr(worker, "gateway_conversation_scheduler", lambda paths: scheduler)
+    monkeypatch.setattr(worker, "_record_admission_wait", lambda r, *, reason: waits.append(reason))
+    monkeypatch.setattr(worker, "claim_request", lambda *a, **k: pytest.fail("retry must not claim"))
+    try:
+        request = _ask(d.paths, owner, "contended", "room")
+        assert worker._admit_and_submit(d.paths, request, (d.limits, d._submit)) == "busy"
+        assert waits == [] and posted == []
+    finally:
+        d.shutdown()
+    assert worker.admission.snapshot()["total"] == 0

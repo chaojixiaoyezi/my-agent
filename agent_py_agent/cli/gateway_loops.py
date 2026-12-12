@@ -370,6 +370,20 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
 #   的失败不在这里退避，它们只推迟各自的下次到期，派发轮询保持 0.2 秒。每次 tick 起止都记账本。
 #   看门狗只包本次tick，finally撤销；不把worker里的长用户回合或退避等待误当派发挂起。
 # 函数用途: 跑一次派发 tick，返回下一拍前要等的秒数。
+# LLM: 同步派发每次返回都读完了一页；驻留派发的读页和认领在池上异步完成，只有真正收取了一页（或派发线程的目录取样
+#   证明无变化）才记扫描时刻，并把未收取读页与最老未完成认领的单调起点交给卡死检测（page_read_wedged/claim_wedged）。
+# 函数用途: 派发段返回后登记扫描时刻与派发管线在途起点。
+def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
+    claims = getattr(scan_gate, "claims", None)
+    if claims is None:
+        if completed:
+            loop_health.note_dispatch_scan()
+        return
+    if claims.scanned:
+        loop_health.note_dispatch_scan()
+    loop_health.note_dispatch_pipeline(claims.page_read_started, claims.claim_started)
+
+
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
     loop_health.mark_tick_started()
     site = _LoopSite("dispatcher", "gateway_request_dispatch.tick", "dispatcher", GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
@@ -1493,6 +1507,7 @@ class _RequestDispatcher:
         self._scan_gate.claims = GatewayClaimContinuations(
             self._executor, running, self._future_gate, self._continuations.running_bodies,
             self._scan_gate._fairness, ready_executor=self._ready_executor, exec_stall_watch=watch,
+            window=ready_running,
         )
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
         self._startup_processing_recovery = getattr(context, "startup_recovery", None)
@@ -1544,8 +1559,9 @@ class _RequestDispatcher:
         except Exception as exc:
             self.tick_failed = True
             _note_loop_tick_error(_DISPATCH_SEGMENT_SITE, exc, self.backoff)
+            _note_dispatch_progress(scan_gate, completed=False)
             return 0
-        loop_health.note_dispatch_scan()
+        _note_dispatch_progress(scan_gate, completed=True)
         if scan_gate is not None:
             self._tick_inbox_stamp = scan_gate._last_mtime_ns
         self._redispatched = getattr(self, "_redispatched", 0) + claimed
@@ -1571,13 +1587,13 @@ class _RequestDispatcher:
                 scan_gate=self._scan_gate,
                 hold_reason=hold_reason,
             )
-            loop_health.note_dispatch_scan()
             if not hold_reason:
                 self._tick_inbox_stamp = self._scan_gate._last_mtime_ns
         except Exception as exc:
             # 只有派发段自己失败才让外层守卫退避（没请求可派时）；账本记在 loop "dispatcher" 下，打印按循环退避限流。
             self.tick_failed = True
             _note_loop_tick_error(_DISPATCH_SEGMENT_SITE, exc, self.backoff)
+        _note_dispatch_progress(self._scan_gate, completed=not self.tick_failed)
         try:
             self._run_maintenance_segments()
         except BackgroundCommitRefused:

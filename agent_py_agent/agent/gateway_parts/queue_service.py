@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -98,6 +98,8 @@ class GatewayClaim:
     lease_owner: str
     source_identity: tuple[int, int, int] | None = field(default=None, compare=False, repr=False)
     source_payload: dict | None = field(default=None, compare=False, repr=False)
+    # 认领途中就绪索引投影锁或入箱账本忙、走了补偿路径；只供派发窗口收缩，不参与身份比较。
+    contended: bool = field(default=False, compare=False, repr=False)
 
     @property
     def stem(self) -> str:
@@ -433,7 +435,7 @@ def claim_request(
                 if not_before > claim_now and not deadline_expired:
                     return None
             try:
-                move_pending_request(request_path, processing_path)
+                indexed = move_pending_request(request_path, processing_path)
                 claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                 write_json_file_atomic(processing_path, claimed_payload, durability="state")
                 sync_moved_source(request_path)
@@ -465,9 +467,10 @@ def claim_request(
                 lease_owner=str(claimed_payload.get("lease_owner") or "").strip(),
                 source_identity=claimed_file_identity(processing_path),
                 source_payload=claimed_payload,
+                contended=indexed is False,
             )
-        if claim is not None:
-            release_gateway_inbox(paths, claim.request_id)
+        if claim is not None and release_gateway_inbox(paths, claim.request_id) is False and not claim.contended:
+            claim = replace(claim, contended=True)
     if malformed_response is not None:
         from . import request_timeline
         from .request_event_hub import notify_committed
