@@ -10,16 +10,19 @@ before a record reaches stderr, journald, a file handler, or a third-party
 handler.
 """
 
+import base64
 import json
 import logging
 import re
 import threading
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from types import MappingProxyType
 from typing import Any, BinaryIO
+from urllib.parse import quote, quote_plus
 
 from .mapping_types import is_structured_mapping
 
@@ -52,6 +55,40 @@ _PROTOCOL_CONTROL_KEYS = frozenset({
     "t", "task_id", "text", "thread_id", "tool", "tool_output_policy", "type",
     "unavailable_sources", "verbose_level", "workflow_id", "workflow_run_id",
 })
+
+
+_UNICODE_ESCAPE_RE = re.compile(r'\\u([0-9a-f]{4})')
+_PERCENT_HEX_RE = re.compile(r'%[0-9A-F]{2}')
+
+
+def credential_echo_variants(values: Iterable[str], *, include_whitespace: bool = False) -> tuple[str, ...]:
+    """生成卡片和数据源凭据的确定性回显变体（原文、JSON转义、URL/表单编码、标准与URL-safe Base64含去padding），按长度降序。"""
+    variants: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str) or not raw or (not include_whitespace and not raw.strip()):
+            continue
+        variants.add(raw)
+        ascii_escaped = json.dumps(raw, ensure_ascii=True)[1:-1]
+        variants.add(ascii_escaped)
+        if '\\u' in ascii_escaped:
+            variants.add(_UNICODE_ESCAPE_RE.sub(lambda m: '\\u' + m.group(1).upper(), ascii_escaped))
+        variants.add(json.dumps(raw, ensure_ascii=False)[1:-1])
+        url_forms = {quote(raw, safe=''), quote_plus(raw, safe='')}
+        if '/' in raw:
+            url_forms.add(quote(raw))
+        for encoded in url_forms:
+            variants.add(encoded)
+            if '%' in encoded:
+                variants.add(_PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded))
+        utf8 = raw.encode('utf-8')
+        for encoder in (base64.b64encode, base64.urlsafe_b64encode):
+            encoded = encoder(utf8).decode('ascii')
+            variants.add(encoded)
+            stripped = encoded.rstrip('=')
+            if stripped:
+                variants.add(stripped)
+    variants.discard('')
+    return tuple(sorted(variants, key=len, reverse=True))
 
 
 @contextmanager
@@ -887,6 +924,7 @@ class RedactingFormatter(logging.Formatter):
 
 
 __all__ = [
+    "credential_echo_variants",
     "RedactingFormatter",
     "install_log_redaction",
     "redact_sensitive_text",

@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import islice
 from pathlib import Path
 
-from ..common.log_redaction import redact_sensitive_text
+from ..common.log_redaction import credential_echo_variants, redact_sensitive_text
 from ..common.nofollow_fs import list_names_beneath, read_bytes_beneath
 from .delivery_contracts import MAX_BUNDLE_BYTES, AssetDeliveryError
 
@@ -96,7 +96,7 @@ def datasource_secret_values(owner_home):
             result.update(_secret_strings(_unseal_secret(home, data) if isinstance(data, dict) else data))
     except (OSError, ValueError, TypeError, RecursionError):
         raise AssetDeliveryError('ASSET_DELIVERY_SECRET_SCAN_FAILED', '已配置秘密无法安全读取，投递已停止') from None
-    return tuple(sorted(result))
+    return credential_echo_variants(result, include_whitespace=True)
 
 
 # LLM: 只豁免完整单行模板/变量引用；续行、拼接及字面量默认值不因变量前缀放行，布尔/空值仍仅限未引用值。

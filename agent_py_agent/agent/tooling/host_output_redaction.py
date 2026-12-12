@@ -1,11 +1,9 @@
 """宿主调用的临时凭据投影与回合级脱敏快照；值不进入回执、持久账或环境变量。"""
 from __future__ import annotations
 
-import base64
 import codecs
 import hashlib
 import itertools
-import json
 import re
 import secrets
 import threading
@@ -17,13 +15,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus
 
 from ..common.log_redaction import (
     _CREDENTIAL_REDACTED,
     _PROTOCOL_CONTROL_KEYS,
     bind_active_credential_log_values,
     configured_secret_redaction,
+    credential_echo_variants,
     redact_sensitive_output_text,
     redact_sensitive_text,
     register_active_turn_log_values,
@@ -51,8 +49,6 @@ _MAX_TURN_RAW_BYTES = 512 * 1024
 _MAX_ACTIVE_TURNS_PER_SCOPE_COUNT = 64
 # 进程内同时保留的活动会话脱敏作用域上限。
 _MAX_ACTIVE_SCOPES_COUNT = 1024
-_UNICODE_ESCAPE_RE = re.compile(r'\\u([0-9a-f]{4})')
-_PERCENT_HEX_RE = re.compile(r'%[0-9A-F]{2}')
 
 
 class _CredentialSecretTuple(tuple):
@@ -68,36 +64,6 @@ class _CredentialSecretTuple(tuple):
 
     def __reduce__(self):
         raise TypeError('credential secret snapshot is non-serializable')
-
-
-def credential_echo_variants(values: Iterable[str], *, include_whitespace: bool = False) -> tuple[str, ...]:
-    """生成携卡字段值的确定性回显变体（原文、JSON转义、URL/表单编码、标准与URL-safe Base64含去padding），按长度降序。"""
-    variants: set[str] = set()
-    for raw in values:
-        if not isinstance(raw, str) or not raw or (not include_whitespace and not raw.strip()):
-            continue
-        variants.add(raw)
-        ascii_escaped = json.dumps(raw, ensure_ascii=True)[1:-1]
-        variants.add(ascii_escaped)
-        if '\\u' in ascii_escaped:
-            variants.add(_UNICODE_ESCAPE_RE.sub(lambda m: '\\u' + m.group(1).upper(), ascii_escaped))
-        variants.add(json.dumps(raw, ensure_ascii=False)[1:-1])
-        url_forms = {quote(raw, safe=''), quote_plus(raw, safe='')}
-        if '/' in raw:
-            url_forms.add(quote(raw))
-        for encoded in url_forms:
-            variants.add(encoded)
-            if '%' in encoded:
-                variants.add(_PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded))
-        utf8 = raw.encode('utf-8')
-        for encoder in (base64.b64encode, base64.urlsafe_b64encode):
-            encoded = encoder(utf8).decode('ascii')
-            variants.add(encoded)
-            stripped = encoded.rstrip('=')
-            if stripped:
-                variants.add(stripped)
-    variants.discard('')
-    return tuple(sorted(variants, key=len, reverse=True))
 
 
 def _material_raw_values(material: object, *, secrets_only: bool = False) -> tuple[str, ...]:
@@ -135,7 +101,10 @@ class HostOutputRedaction:
         return redact_host_text(text, secret_values=self.snapshot.secret_values)
 
     def with_credential_values(self, values: Iterable[str]) -> HostOutputRedaction:
-        cred_variants = credential_echo_variants(values)
+        return self.with_credential_variants(credential_echo_variants(values))
+
+    def with_credential_variants(self, cred_variants: Iterable[str]) -> HostOutputRedaction:
+        """合并本次已展开的凭据，避免对密文变体再次编码。"""
         existing_cred = getattr(self.snapshot.secret_values, 'credential_values', ())
         merged_cred = tuple(sorted(set(existing_cred) | set(cred_variants), key=len, reverse=True))
         if not merged_cred:

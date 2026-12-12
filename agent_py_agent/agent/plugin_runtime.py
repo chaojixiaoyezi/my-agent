@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
@@ -15,13 +14,12 @@ import time
 import weakref
 import zipfile
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, quote_plus
 
 from .attempt.netns_egress import NetnsEgressError
 from .attempt.sandbox import SandboxUnavailableError
@@ -35,6 +33,7 @@ from .capability.agents_source_processes import (
 )
 from .common.cancellation import register_cancellation_callback
 from .common.fast_dataclass import fast_replace
+from .common.log_redaction import credential_echo_variants as _credential_variants_from_values
 from .common.nofollow_fs import open_directory_beneath
 from .common.strict_json import load_strict_json
 from .plugin_activation_record import installation_tool_declarations, pinned_catalog_json_from_tools
@@ -2110,30 +2109,6 @@ def _normalize_credential_fill_remote_error(outcome: ToolHandlerOutcome, *, phas
         result_envelope=envelope,
         next_action=hint,
     )
-
-
-def _credential_variants_from_values(values: Iterable[str]) -> tuple[str, ...]:
-    """优先复用 C5 共享 credential_echo_variants，单测独立运行期保留同构本地变体计算。"""
-    from .tooling import host_output_redaction
-
-    shared = getattr(host_output_redaction, "credential_echo_variants", None)
-    if callable(shared):
-        return tuple(shared(values))
-    expanded: set[str] = set()
-    for raw in values:
-        if not isinstance(raw, str) or not raw:
-            continue
-        expanded.update((
-            raw,
-            json.dumps(raw, ensure_ascii=True)[1:-1],
-            json.dumps(raw, ensure_ascii=False)[1:-1],
-            quote(raw, safe=""),
-            quote_plus(raw, safe=""),
-        ))
-        for encoder in (base64.b64encode, base64.urlsafe_b64encode):
-            encoded = encoder(raw.encode("utf-8")).decode("ascii")
-            expanded.update((encoded, encoded.rstrip("=")))
-    return tuple(sorted((v for v in expanded if v), key=len, reverse=True))
 
 
 def _scrub_plugin_outcome(

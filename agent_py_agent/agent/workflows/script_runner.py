@@ -22,7 +22,7 @@ from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 
-from ..assets.datasource_store import redact_datasource_values
+from ..assets.datasource_store import redact_known_values
 from ..assets.delivery_contracts import AssetDisabledError
 from ..assets.descriptor import (
     access_target_requires_network,
@@ -46,6 +46,7 @@ from ..common.credential_artifact_paths import (
     path_contains_credential_echo,
 )
 from ..common.log_redaction import (
+    credential_echo_variants,
     read_redacted_output_window,
     redact_sensitive_output_text,
     redact_sensitive_value,
@@ -70,6 +71,7 @@ from ..path_access_policy import (
 )
 from ..plugin_sandbox import resolve_python_runtime_prefixes
 from ..tooling._subprocess_env_scrub import scrub_subprocess_env
+from ..tooling.host_output_redaction import HostOutputStreamRedactor
 from ..tooling.process_launch_scope import ProcessLaunchScope
 from ..tooling.write_boundary import SandboxWriteProtection, ordered_write_scope_roots
 from ..user_space.managed_owner_generation import (
@@ -1264,20 +1266,19 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
         if stdout_size + stderr_size > MAX_OUTPUT_BYTES:
             error = error or 'SCRIPT_OUTPUT_LIMIT'
         capture['error_code'] = error
-        secrets = cred_redaction.snapshot.secret_values if cred_redaction is not None else ()
-        if max(stdout_size, stderr_size) > MAX_OUTPUT_BYTES:
-            from ..tooling.host_output_redaction import credential_echo_variants
-
-            # 携卡快照已有编码变体，宿主配置和旧脚本的数据源另存原值。
-            raw_values = set(secrets).difference(getattr(secrets, 'credential_values', ()))
-            raw_values.update(capture.get('datasource_secrets', ()))
-            secrets = (*secrets, *raw_values, *credential_echo_variants(raw_values))
+        secrets = capture.get('datasource_variants', ())
+        if cred_redaction is not None:
+            # 只扩展本次子进程的快照，不能把数据源凭据登记到整个回合。
+            if secrets:
+                cred_redaction = cred_redaction.with_credential_variants(secrets)
+            secrets = cred_redaction.snapshot.secret_values
+            if max(stdout_size, stderr_size) > MAX_OUTPUT_BYTES:
+                configured = set(secrets).difference(getattr(secrets, 'credential_values', ()))
+                secrets = (*secrets, *credential_echo_variants(configured))
 
         def read_output(stream, size, *, limit=MAX_OUTPUT_BYTES, tail=False):
             raw = read_redacted_output_window(stream, size=size, limit=limit, tail=tail, secret_values=secrets)
             if cred_redaction is not None:
-                from ..tooling.host_output_redaction import HostOutputStreamRedactor
-
                 redactor = HostOutputStreamRedactor(secret_values=cred_redaction.snapshot.secret_values)
                 raw = redactor.feed(raw) + redactor.finish()
             return raw.decode('utf-8', 'replace')
@@ -1902,7 +1903,9 @@ class ScriptRunner:
             denied_write_roots = tuple(dict.fromkeys((*private_roots, *self.write_protection.denied_roots)))
             hidden_paths = tuple(dict.fromkeys((*host.hidden, *self.host_exclusive_paths)))
             quarantine = quarantine_dir(self.owner_home)
-            if not any(quarantine.is_relative_to(path) for path in hidden_paths) and (has_cred or quarantine.is_dir()):
+            if not any(quarantine.is_relative_to(path) for path in hidden_paths) and (
+                has_cred or capture.get('datasource_variants') or quarantine.is_dir()
+            ):
                 hidden_paths = (*hidden_paths, quarantine)
             if has_cred:
                 from ..user_space.task_credential_material import (
@@ -2131,7 +2134,8 @@ class ScriptRunner:
                 parse_envelope = _parse_result_envelope if strict_output else _parse_flexible_script_output
                 # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
-                drawer = DrawerSecretGuard(self.owner_home, script_id) if capture.get('cred_lease_materials') else None
+                variants = capture.get('datasource_variants', ())
+                drawer = DrawerSecretGuard(self.owner_home, script_id) if capture.get('cred_lease_materials') or variants else None
 
                 def prelaunch_check():
                     _recheck_before_launch(cred_leases, capture)
@@ -2170,6 +2174,9 @@ class ScriptRunner:
             if cleanup:
                 error = error or 'SCRIPT_CLEANUP_ERROR'
             if not error:
+                # 数字口令替换后可能不再是合法 JSON，先按原合同解析，再脱敏交付。
+                if variants and intents:
+                    output, intents = redact_known_values([output, intents], variants)
                 if has_cred:
                     for lease in cred_leases:
                         turn_red = getattr(lease.credential_use, 'turn_redaction', None)
@@ -2247,9 +2254,12 @@ class ScriptRunner:
             stderr += '\n进程组清理失败: ' + cleanup['message']
         # 后置检查可能已撤回进程输出并换成宿主诊断，不能再从旁路带回原首段。
         stderr_head = capture.get('stderr_head') if not execution_error and error == capture.get('error_code') else None
-        output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown = redact_datasource_values(
-            [output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown],
-            capture.get('datasource_secrets', ()))
+        # 完整窗口在字符截断前统一处理，包括没有卡片快照的脚本和宿主追加的诊断。
+        if variants := capture.get('datasource_variants'):
+            (output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown,
+             delivery_receipts) = redact_known_values(
+                [output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown,
+                 delivery_receipts], variants)
         if has_cred:
             for lease in cred_leases:
                 turn_red = getattr(lease.credential_use, 'turn_redaction', None)
