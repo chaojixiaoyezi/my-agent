@@ -179,3 +179,21 @@ def test_scheduler_tick_regression_guard_steady_zero_store_reads(tmp_path, monke
     monkeypatch.setattr(repo, "_tick_store_source", spy_source)
     svc.prepare_tick_slice(now=now + 1.0, deadline=time.monotonic() + 5.0, limit=16, notify=lambda: None)
     assert store_reads[0] == 0, f"expected 0 _tick_store_source reads on steady idle owner, got {store_reads[0]}"
+
+
+def test_idle_notify_failure_keeps_phase_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda _ns: True)
+    repo, svc = _make_owner_scheduler(tmp_path, provider="local", kind="main", owner_id="main", jobs={})
+    now = time.time()
+    svc.prepare_tick_slice(now=now, deadline=time.monotonic() + 5, limit=16, notify=lambda: None)
+    assert svc._tick_progress._idle_proof is not None
+    calls = []
+
+    def notify():
+        calls.append(1)
+        raise OSError("synthetic notification unavailable")
+
+    assert svc.prepare_tick_slice(now=now + 1, deadline=time.monotonic() + 5, limit=16, notify=notify) == []
+    assert calls == [1]
+    assert "notify" in svc._tick_progress._phase_waits
+    assert repo._bounded_store_source is None

@@ -165,7 +165,7 @@ class SchedulerTickProgress:
                 return True
         return False
 
-    def _try_idle_fast_path(self, service, repo, *, now, deadline, notify) -> bool:
+    def _try_idle_fast_path(self, service, repo, *, now) -> bool:
         proof = self._idle_proof
         if (proof is None or self.phase or self.pending() or self.cancel_retries
                 or getattr(service, "round_supervision", None) is not None
@@ -187,9 +187,6 @@ class SchedulerTickProgress:
         if self._history_idle_token(repo) != history_token:
             self._idle_proof = None
             return False
-        with scheduler_tick_deadline(deadline):
-            if time.monotonic() < deadline:
-                notify()
         return True
 
     def _record_idle_proof(self, service, repo) -> None:
@@ -247,8 +244,7 @@ class SchedulerTickProgress:
 
     def run(self, service, *, now, deadline, limit, notify, ready_wake_ids):
         repo = service.repository
-        if self._try_idle_fast_path(service, repo, now=now, deadline=deadline, notify=notify):
-            return
+        idle = self._try_idle_fast_path(service, repo, now=now)
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         supervisor = getattr(service, "round_supervision", None)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
@@ -269,6 +265,9 @@ class SchedulerTickProgress:
             ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
             ("notify", lambda page: notify()),
         )
+        if idle:
+            # 通知仍走原阶段的异常处理、退避和预算续点，不因跳过前面的空阶段改变语义。
+            self.phase = len(operations) - 1
         with scheduler_tick_deadline(deadline):
             while self.phase < len(operations) and time.monotonic() < deadline:
                 name, operation = operations[self.phase]
@@ -342,7 +341,7 @@ class SchedulerTickProgress:
                     return
         if self.phase == len(operations):
             self.phase = 0
-            if not self.pending():
+            if not idle and not self.pending():
                 self._record_idle_proof(service, repo)
                 repo._release_tick_store_source()
 
