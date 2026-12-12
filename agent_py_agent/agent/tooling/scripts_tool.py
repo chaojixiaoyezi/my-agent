@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..assets import AssetPostCommitReadbackError, safe_asset_id, valid_skill_reference
+from ..assets import AssetPostCommitReadbackError, safe_asset_id
 from ..assets.asset_dependents import (
     AssetActionError,
     change_approval_error,
@@ -22,16 +22,13 @@ from ..assets.asset_description import (
     DESCRIPTION_KEY,
     AssetDescriptionError,
     description_view,
-    public_description_fields,
 )
 from ..assets.description_scope import (
-    description_list_fields,
     description_scope,
     read_description_block,
     read_description_blocks,
 )
 from ..assets.descriptor import (
-    SCHEMA_VERSION,
     AssetDescriptor,
     asset_descriptor_from_definition,
     clean_json,
@@ -39,7 +36,6 @@ from ..assets.descriptor import (
 )
 from ..assets.lookup import asset_page
 from ..assets.script_store import ScriptStore, _logic_ref
-from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
 from .input_schema import validate_tool_input
@@ -69,7 +65,7 @@ _SCRIPTS_DESCRIPTION = (
 )
 
 
-# 函数用途: 串行化同 Owner 同类资产的管理写动作；只读与 run 动作不持定义目录锁（workflows_tool 仍复用本函数）。
+# 只有保存和删除需要串行修改同一用户的脚本定义。
 def _dispatch(tool, params, *, context=None):
     from ..workflows.datasource_runtime import _ASSET_IM_NOTIFIER, bind_asset_im_notifier
 
@@ -80,33 +76,9 @@ def _dispatch(tool, params, *, context=None):
         else nullcontext()
     )
     action = params["action"]
-    wants_context = (
-        params.get("credential_ref") is not None
-        or params.get("credential_target") is not None
-        or params.get("credentials") is not None
-        or action in ("run", "settle_run")
-    )
-    dispatch_kwargs = {"context": context} if (context is not None and wants_context) else {}
-    readonly_or_run = (
-        "find",
-        "view",
-        "list",
-        "get",
-        "preview",
-        "run",
-        "resume",
-        "inspect_run",
-        "check_sources",
-        "versions",
-        "diff",
-        "impact",
-        "status",
-        "complete_draft",
-        "promote",
-        "reject_candidate",
-    )
+    dispatch_kwargs = {"context": context} if context is not None and action == "run" else {}
     with ctx:
-        if action in readonly_or_run:
+        if action in _SCRIPTS_READ_ACTIONS or action == "run":
             return tool._dispatch(params, **dispatch_kwargs)
         tool.owner_home.mkdir(parents=True, exist_ok=True)
         collection = tool.model_spec.name
@@ -114,21 +86,7 @@ def _dispatch(tool, params, *, context=None):
 
         _verify_directory_beneath(tool.owner_home, (collection,), create=True)
         with locked_json_path(tool.owner_home / collection / ".tool-actions"):
-            if collection == "scripts":
-                return tool._dispatch(params, **dispatch_kwargs)
-            summary = params.get("summary_line", "")
-            if action == "promote_draft":
-                summary = "promoted_from_draft=" + params["draft_id"]
-            with version_operation(
-                summary_line=summary,
-                restored_from=params.get("to_version") if action == "rollback" else None,
-            ) as state:
-                data = tool._dispatch(params, **dispatch_kwargs)
-                return (
-                    {**data, "version_recording": state["recording"]}
-                    if isinstance(data, dict) and state["recording"]
-                    else data
-                )
+            return tool._dispatch(params, **dispatch_kwargs)
 
 
 # 函数用途: 校验注入的 Store 或 Runner 与工具 Owner 一致。
@@ -296,82 +254,6 @@ def _validate_scripts_params(tool, params):
     return None
 
 
-# 函数用途: 共用 Schema 及按动作必填项校验（scripts 走五动作精简规则，workflows_tool 继续复用下方的旧分支）。
-def _validate(tool, params):
-    name = tool.model_spec.name
-    if name == "scripts":
-        return _validate_scripts_params(tool, params)
-    validation = validate_tool_input(params, tool.model_spec.input_schema)
-    if not validation.ok:
-        advice = (
-            "按issues[].path修正对应字段；object用真实对象如{}、array用真实数组如[]，"
-            "删除未声明字段，不要原样重试或传序列化JSON字符串。"
-        )
-        return _outcome(
-            name,
-            {
-                "error": "参数不符合工具Schema",
-                "issues": [issue.to_dict() for issue in validation.issues[:8]],
-                "issues_truncated": len(validation.issues) > 8,
-                "effect_outcome": "not_started",
-                "next_action": advice,
-            },
-            False,
-            "TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-            next_action=advice,
-        )
-    if "skill_id" in params:
-        try:
-            valid_skill_reference(params["skill_id"])
-        except (TypeError, ValueError) as exc:
-            return _outcome(
-                name,
-                {"error": str(exc)},
-                False,
-                "TOOL_INVALID_ARGUMENTS",
-                effect_outcome="not_started",
-                next_action="请传入合法的 Skill 稳定引用（先通过 skill_search 查询准确 skill_id）。",
-            )
-    action = params["action"]
-    required = [] if action in ("list", "status", "promote_draft", "promote", "reject_candidate") else ["workflow_id"]
-    if action == "search":
-        required = ["query"]
-    if action == "rollback":
-        required += ["to_version", "expected_revision"]
-    if action == "diff":
-        required += ["from_version"]
-    if action == "versions" and params.get("limit", 20) > 50:
-        return _outcome(
-            name,
-            {"error": "版本列表limit必须为1至50"},
-            False,
-            "TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-            next_action="将 limit 调整到 1 至 50 之间后再查询。",
-        )
-    if action in ("resume", "inspect_run"):
-        required = ["workflow_run_id"]
-    if action == "settle_run":
-        required = ["workflow_run_id", "decision"]
-    if action in ("save", "draft"):
-        required += ["source_ref" if action == "save" and "source_ref" in params else "definition"]
-    if action in ("update_sources", "record_candidate"):
-        required += ["source_id"] + (["candidate"] if action == "record_candidate" else [])
-    if action in ("bind_skill", "unbind_skill"):
-        required += ["step_id", "skill_id"]
-    if any(k not in params or params[k] is None or params[k] == "" for k in required):
-        return _outcome(
-            name,
-            {"error": "缺少条件必填参数", "required": required},
-            False,
-            "TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-            next_action=f"补齐动作 {action} 所需的必填参数 {required} 后再调用。",
-        )
-    return None
-
-
 def _raw(value):
     data = value.to_dict() if hasattr(value, "to_dict") else asdict(value) if is_dataclass(value) else value
     if (
@@ -523,21 +405,6 @@ def _outcome(
     return outcome
 
 
-# 以下辅助函数仍被范围外模块（workflows_tool、datasources_tool 等）导入，保留至其退役。
-def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
-    owned = [descriptor_of(row)["id"] for row in rows if descriptor_of(row).get("scope_layer", "owner") == "owner"]
-    blocks = read_description_blocks(owner_home, kind, owned)
-    return [
-        row
-        | description_list_fields(
-            blocks.get(descriptor_of(row)["id"])
-            if descriptor_of(row).get("scope_layer", "owner") == "owner"
-            else None
-        )
-        for row in rows
-    ]
-
-
 def _find_legacy_workflow(owner_home: Path, workspace_root: Path | None, query: str) -> dict:
     from ..assets import _global_roots, plain_asset_error_reason
     from ..assets.workflow_store import normalize_workflow_asset_id
@@ -644,12 +511,6 @@ def _find_scripts(owner_home, workspace_root, rows, params, errors):
     return {**page, **result, "scripts": [{"script_id": card.id, "description": card.description[:200]} for card in cards]}
 
 
-def _get_description_fields(owner_home, kind, descriptor):
-    owned = descriptor.get("scope_layer", "owner") == "owner"
-    block = read_description_block(owner_home, kind, descriptor["id"]) if owned else None
-    return public_description_fields(block, include_history=True)
-
-
 def _description_refusal(name, exc):
     advice = (
         "请在最外层 description 参数里用大白话写清功能说明后重新保存（本次未写入）。"
@@ -742,112 +603,6 @@ def _policy(name, reads, dangerous):
         idempotency_policy=IdempotencyPolicy("operation"),
         resource_scopes=ResourceScopePolicy(mode="none"),
     )
-
-
-_SHARED_ASSET_DEF_DESCRIPTIONS: dict[str, dict[str, str]] = {
-    "AccessTarget": {
-        "target_id": "访问目标稳定标识。",
-        "type": "访问目标类别（如 http、database、filesystem、channel）。",
-        "endpoint": "目标逻辑端点或地址标识（不含明文凭据）。",
-        "method": "访问方式或请求方法（如 GET、POST、SELECT）。",
-        "extra": "目标扩展结构化元数据字典。",
-    },
-    "CredentialBindingRef": {
-        "credential_ref": "隔离凭据库中的凭据引用 ID（不含明文密钥）。",
-        "alias": "资产内部引用的凭据逻辑别名。",
-        "authentication": "凭据注入认证方式（如 bearer、header、basic、query）。",
-        "status": "凭据绑定当前核验状态。",
-    },
-    "EvaluatedCandidate": {
-        "candidate_id": "候选数据源标识。",
-        "decision": "候选源评估决定（active、ignored 或 pending）。",
-        "evaluated_at": "候选源评估时间戳（ISO-8601）。",
-        "reason": "采纳或忽略该候选源的原因说明。",
-        "sample_count": "评估时核验的样本条数。",
-    },
-    "DataSourceSpec": {
-        "source_id": "资产绑定的数据源稳定代号。",
-        "system": "数据源所属外部或本地系统标识。",
-        "query_scope": "绑定的查询范围过滤参数字典。",
-        "evaluated_candidates": "已评估的候选数据源记录列表。",
-    },
-    "IOContract": {
-        "inputs": "声明的输入字段名数组或输入规格描述。",
-        "outputs": "声明的必选输出 JSON 字段名非空字符串数组。",
-        "nullable_outputs": "允许值为 null 的输出字段名数组。",
-        "output_types": "输出字段名到 JSON 类型说明的映射字典。",
-    },
-    "AssetRefs": {
-        "workflows": "关联或引用的工作流 ID 数组。",
-        "scripts": "关联或引用的脚本 ID 数组。",
-        "skills": "关联或引用的 Skill 稳定引用数组。",
-        "monitors": "关联或引用的监控任务 ID 数组。",
-        "skill_dir": "关联的 Skill 目录引用标识。",
-    },
-    "RuntimeSummary": {
-        "run_count": "累计运行总次数。",
-        "consecutive_failures": "最近连续失败次数。",
-        "last_status": "最近一次运行终态标识。",
-        "last_run_at": "最近一次运行时间戳（ISO-8601）。",
-        "last_duration_ms": "最近一次运行耗时毫秒数。",
-        "last_error": "最近一次失败的脱敏错误摘要。",
-    },
-}
-
-_DESCRIPTOR_FIELD_DESCRIPTIONS: dict[str, str] = {
-    "id": "资产稳定唯一 ID。",
-    "kind": "资产固定类型标识。",
-    "name": "资产显示名称。",
-    "summary": "资产职责与用途简短摘要。",
-    "version": "资产语义版本号。",
-    "revision": "存储层乐观并发控制整数 revision。",
-    "owner_id": "资产归属 owner 标识。",
-    "scope_layer": "资产归属作用域层级。",
-    "source_scope": "资产来源范围标识。",
-    "workspace_root": "关联工作区根路径投影。",
-    "access_targets": "声明的访问目标数组。",
-    "data_sources": "声明的数据源规格数组。",
-    "credential_refs": "声明的隔离凭据引用数组。",
-    "io_contract": "输入输出字段契约对象。",
-    "refs": "正向引用的资产集合。",
-    "used_by": "反向引用的上游资产集合。",
-    "runtime_summary": "最近运行统计摘要。",
-    "tags": "资产分类标签数组。",
-    "metadata": "扩展 JSON 元数据对象。",
-    "enabled": "资产是否处于启用状态。",
-    "schema_version": f'资产协议标识（"{SCHEMA_VERSION}"）。',
-}
-
-
-def _annotate_schema_properties(node: dict, descriptions: dict[str, str]) -> None:
-    props = node.get("properties")
-    if not isinstance(props, dict):
-        return
-    for key, text in descriptions.items():
-        field = props.get(key)
-        if isinstance(field, dict) and not field.get("description"):
-            field["description"] = text
-
-
-def _annotate_shared_asset_defs(definitions: dict) -> None:
-    from ..user_space.task_credential_material import CREDENTIAL_REF_PATTERN
-
-    for def_name, mapping in _SHARED_ASSET_DEF_DESCRIPTIONS.items():
-        target = definitions.get(def_name)
-        if isinstance(target, dict):
-            _annotate_schema_properties(target, mapping)
-    credential_ref = definitions.get("CredentialBindingRef", {}).get("properties", {}).get("credential_ref")
-    if isinstance(credential_ref, dict):
-        credential_ref["pattern"] = CREDENTIAL_REF_PATTERN
-        credential_ref["description"] = (credential_ref.get("description") or "") + "没有凭据时传 []。"
-    for desc_name in ("AssetDescriptor", "WorkflowDescriptorInput"):
-        descriptor = definitions.get(desc_name)
-        if isinstance(descriptor, dict):
-            _annotate_schema_properties(descriptor, _DESCRIPTOR_FIELD_DESCRIPTIONS)
-            for ref_field in ("refs", "used_by"):
-                sub = descriptor.get("properties", {}).get(ref_field)
-                if isinstance(sub, dict):
-                    _annotate_schema_properties(sub, _SHARED_ASSET_DEF_DESCRIPTIONS["AssetRefs"])
 
 
 def _build_scripts_spec():
@@ -1634,7 +1389,7 @@ class ScriptsTool(BaseTool):
 
     def validate_invocation(self, params, context):
         _ = context
-        return _complete_prestart_receipt(params, _validate(self, params))
+        return _complete_prestart_receipt(params, _validate_scripts_params(self, params))
 
     def _store(self):
         return self.store if self.store is not None else ScriptStore(self.owner_home, workspace_root=self._workspace_root())

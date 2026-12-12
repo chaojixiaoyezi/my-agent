@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import KW_ONLY, dataclass
-from pathlib import Path
 
 from .request_binding import CAPABILITY_OBSERVATION_KEY, MODEL_OBSERVATION_KEY
 from .response_renderer import OPERATION_VERIFICATION_FAILED, project_gateway_terminal_outcome

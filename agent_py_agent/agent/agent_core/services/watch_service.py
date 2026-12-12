@@ -144,8 +144,6 @@ def watch_subagents(
     if params.interval < 0:
         raise ValueError("interval 不能小于 0。")
 
-    from ...subagents import DispatchWatchReport
-
     cfg = capability_config or CapabilityConfig()
     records = []
     lock_path = agent.subagents.workspace / "subagent_dispatch_watch.lock"
