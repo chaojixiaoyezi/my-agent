@@ -21,7 +21,6 @@ from ..common.nofollow_fs import (
     open_readonly_file_beneath,
     read_tail_snapshot_beneath,
 )
-from ..gateway_parts.io import read_json_file_report
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .models import (
@@ -198,8 +197,6 @@ class ObservationStore:
         self._index = ObservationIndex(storage)
         self._memo_lock = threading.RLock()
         self._handled_cache_fp: tuple | None = None
-        self._legacy_cache_fp: tuple | None = None
-        self._handled_cache_data: dict[str, float] = {}
         self._shard_main_events_cache: OrderedDict[str, tuple[list, tuple[int, int, int, int], tuple[ObservationEvent, ...]]] = OrderedDict()
 
     def planning_pending_page(
@@ -455,7 +452,7 @@ class ObservationStore:
             if not isinstance(thread_id, str) or not thread_id.strip():
                 raise ValueError("未处理观察需要准确线程身份")
             return self._index.pending(limit, thread_id=thread_id)
-        if not self._small_legacy_snapshot():
+        if not self._small_observation_snapshot():
             return self._index.pending(limit)
         index = self.storage.indexes.get("observations")
         paths = index.ordered_paths(self.storage.observations_dir, "*.jsonl")
@@ -506,10 +503,7 @@ class ObservationStore:
 
     # LLM: 旧 ScanIndex 的小集合记忆化保留，但准入先有界探测 16 个分片/合计 64KiB；大历史只能走 pending。
     # 函数用途: 判断当前数据能否在固定预算内沿原读取口完成精确快照。
-    def _small_legacy_snapshot(self):
-        path = self.storage.observation_handled_path
-        if path.exists() and path.stat().st_size > 65536:
-            return False
+    def _small_observation_snapshot(self):
         total, count = 0, 0
         with os.scandir(self.storage.observations_dir) as entries:
             for entry in entries:
@@ -542,51 +536,12 @@ class ObservationStore:
             current = now if now is not None else time.time()
             self._index.ack(ids, current)
 
-    # LLM: 此兼容读口只查询本次实际行 ID；journal 与 legacy 双版本使显式全量扫描的 memo 即时失效。
-    # 函数用途: 获取候选处理时间，不复制 owner 的整张确认表；未知迁移状态明确报错。
     def _read_handled(self, observation_ids=()) -> dict[str, float]:
         with self._memo_lock:
-            ids = list(dict.fromkeys(observation_ids))
-            handled = self._index.handled(ids, include_legacy=False)
-            path = self.storage.observation_handled_path
-            fp = _file_fingerprint(path)
-            journal_fp = _file_fingerprint(self._index.journal_path)
-            self._handled_cache_fp = None
-            if all(handled.get(key, 0) > 0 for key in ids):
-                self._handled_cache_fp = (journal_fp, fp) if journal_fp is not None or fp is not None else None
-                return handled
-            if fp is not None and fp[1] <= 65536:
-                stable = fp == self._legacy_cache_fp
-                if stable:
-                    legacy = self._handled_cache_data
-                else:
-                    report = read_json_file_report(path)
-                    if report.load_error:
-                        raise ObservationIndexError("legacy observation handled map is unreadable")
-                    legacy = {}
-                    for key, value in report.payload.items():
-                        try:
-                            legacy[str(key)] = float(value or 0)
-                        except (ValueError, TypeError):
-                            continue
-                    stable = _file_fingerprint(path) == fp
-                    if stable:
-                        self._legacy_cache_fp, self._handled_cache_data = fp, legacy
-                # 只合并候选；小图可精确查尾部，同时固定批迁移持久事实，不把 partial 当未处理。
-                for key in ids:
-                    if handled.get(key, 0) <= 0 and key in legacy:
-                        handled[key] = legacy[key]
-                if stable:
-                    self._index.migrate_legacy()
-                    self._handled_cache_fp = (_file_fingerprint(self._index.journal_path), fp)
-            elif fp is not None:
-                handled = self._index.handled(ids)
-                self._handled_cache_fp = (_file_fingerprint(self._index.journal_path), fp)
-            else:
-                # 缺失也须核对迁移游标；迁移到一半的旧图删除不能把尾部未知 ack 当未处理。
-                handled = self._index.handled(ids)
-                if journal_fp is not None:
-                    self._handled_cache_fp = (journal_fp, None)
+            before = _file_fingerprint(self._index.journal_path)
+            handled = self._index.handled(observation_ids)
+            after = _file_fingerprint(self._index.journal_path)
+            self._handled_cache_fp = after if before == after else None
             return handled
 
 
