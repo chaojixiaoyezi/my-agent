@@ -106,6 +106,7 @@ from .background_supply_backoff import (
 from .background_supply_backoff import (
     ProviderSupplyBackoff,
     SupplyNotice,
+    SupplyNoticeUnroutable,
     alternate_supply_routes,
     consume_with_supply_guard,
 )
@@ -3478,7 +3479,18 @@ def _supply_task_label(agent, notice: SupplyNotice, run) -> str:
         link, error = agent.conversation_store.tasks.link_report(notice.thread_id, notice.task_id)
         if link and not error and (name := link.work_name.strip()):
             return f"后台任务「{name[:60]}」"
-    return "一项后台任务"
+    return ""
+
+
+def _supply_notice_label(labels, affected, truncated):
+    if not labels:
+        if truncated:
+            return "多项后台任务"
+        return f"{affected} 项后台任务" if affected > 1 else "一项后台任务"
+    names = "、".join(labels)
+    if truncated:
+        return names + "等多项任务"
+    return names + (f"等 {affected} 项" if affected > len(labels) else "")
 
 
 def _has_other_supply_route(agent, thread_id, run) -> bool:
@@ -3513,12 +3525,15 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
 
     agent = scheduler.runtime.agent
     # 这是给 owner 的决定，不是任务结果。只交付到该线程，不带监控的订阅目标或接管绑定。
-    route = attention_route(agent, {"thread_id": notice.thread_id}, decision=True)
-    if not route:
-        return ""
-    thread, channel, target, destination = route
-    if notice.chat and sha256(destination.encode()).hexdigest() != notice.chat:
-        return ""
+    members = notice.members if notice.chat and notice.members else ((notice.thread_id, notice.task_id),)
+    for thread_id, task_id in members:
+        route = attention_route(agent, {"thread_id": thread_id}, decision=True)
+        if route and (not notice.chat or sha256(route[3].encode()).hexdigest() == notice.chat):
+            thread, channel, target, _ = route
+            notice = replace(notice, thread_id=thread_id, task_id=task_id)
+            break
+    else:
+        raise SupplyNoticeUnroutable
     service = resolve_delivery_channels(agent, _configured_runtime_channels(scheduler.runtime))
     if service is None:
         # 纯本地 CLI 可以只有默认的 transcript 服务；外发不能拿默认测试回执冒充已送达。
@@ -3532,7 +3547,6 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
         run = execution_run(agent, notice)
         labels = []
         affected = 0
-        members = notice.members or ((notice.thread_id, notice.task_id),)
         for thread_id, task_id in members:
             # 仅在同一收件聊天里合并任务。成员改绑后不得把名字带到旧聊天。
             if notice.chat and _supply_chat(agent, thread_id) != notice.chat:
@@ -3540,14 +3554,16 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
             affected += 1
             if len(labels) < 3:
                 member = replace(notice, thread_id=thread_id, task_id=task_id)
-                labels.append(_supply_task_label(agent, member, execution_run(agent, member)))
-        if not labels:
+                name = _supply_task_label(agent, member, execution_run(agent, member))
+                if name and name not in labels:
+                    labels.append(name)
+        if not affected:
             return ""
-        label = "、".join(labels) + (f"等 {affected} 项" if affected > 3 else "")
+        label = _supply_notice_label(labels, affected, notice.members_truncated)
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
         problem = "模型服务一直没有响应" if notice.error_type == "timeout" else "一直连接不上模型服务"
-        stop = "告诉我要停止哪一项" if len(labels) > 1 else "告诉我停止这项任务"
+        stop = "告诉我要停止哪一项" if affected > 1 or notice.members_truncated else "告诉我停止这项任务"
         text = (f"{label}从 {clock_text(notice.first_failure_at)} 起，{problem}。"
                 f"我会在 {interval}后自动重试。想继续等就不用回复；也可以直接在这里{stop}。")
         if _has_other_supply_route(agent, notice.thread_id, run):

@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
+from itertools import islice
 from typing import TypeVar
 from uuid import uuid4
 
@@ -26,6 +28,12 @@ QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
 _SUPPLY_NOTICE_FAILURE_COUNT = 6
 # 从本轮首次失败起，达到连续失败次数且满半小时才提醒。
 _SUPPLY_NOTICE_AFTER_SECONDS = 30 * 60
+# 每位用户按最近失败顺序保留的模型线路数。
+_SUPPLY_ROUTE_LIMIT_COUNT = 32
+# 单条线路保留的最近受影响聊天数。
+_SUPPLY_CHAT_LIMIT_COUNT = 64
+# 单个聊天在提醒快照中保留的任务数。
+_SUPPLY_CHAT_MAX_MEMBERS = 64
 
 
 _ACCEPTED_ROUTES: ContextVar[object | None] = ContextVar("background_accepted_routes", default=None)
@@ -107,11 +115,21 @@ def supply_binding_key(agent):
 
 
 def alternate_supply_routes(view, current):
-    # 管理员初始模型同时以 default 和共享编号展示，两行不等于两条路线。
-    initial = view.get("initial_profile") if not view.get("can_share") else None
-    same_route = {"default", initial} if initial and current in {"default", initial} else {current}
-    rows = (row for row in view["profiles"] if row.get("available") and row["id"] not in same_route)
-    return sorted(rows, key=lambda row: row["id"] != view.get("default_selected"))
+    from ..settings.shared_model_catalog import shared_profile_key
+
+    # 只比较已授权行的线路身份；实际选模保留目录给出的原编号和默认优先级。
+    def identity(key):
+        if view.get("can_share"):
+            return shared_profile_key(key) or key
+        return (view.get("initial_profile") or key) if key == "default" else key
+
+    seen = {identity(current)}
+    result = []
+    for row in sorted(view["profiles"], key=lambda row: row["id"] != view.get("default_selected")):
+        if row.get("available") and (key := identity(row["id"])) not in seen:
+            result.append(row)
+            seen.add(key)
+    return result
 
 
 @dataclass(frozen=True)
@@ -127,10 +145,15 @@ class SupplyNotice:
     recovered_label: str = ""
     chat: str = ""
     members: tuple[tuple[str, str], ...] = ()
+    members_truncated: bool = False
 
     @property
     def recovered(self) -> bool:
         return bool(self.recovered_label)
+
+
+class SupplyNoticeUnroutable(Exception):
+    """原聊天已没有可用快照成员；下次失败时重新收集，不改变收件人。"""
 
 
 # 仅送达后返回公开任务名；恢复时原运行可能已经结案，不能重新猜名字。
@@ -150,6 +173,7 @@ class _Chat:
     members: list[tuple[str, str]] = field(default_factory=list)
     notice: SupplyNotice | None = None
     label: str = ""
+    truncated: bool = False
 
 
 @dataclass
@@ -157,18 +181,38 @@ class _Episode:
     first_failure_at: float
     outage_id: str = field(default_factory=lambda: uuid4().hex)
     failures: int = 0
-    chats: dict[str, _Chat] = field(default_factory=dict)
+    chats: OrderedDict[str, _Chat] = field(default_factory=OrderedDict)
+
+
+def _recent_keys(rows, limit):
+    return reversed(tuple(islice(reversed(rows), limit)))
+
+
+def _make_room(rows, limit, pinned):
+    # 在途提醒必须保留到回执结算；淘汰不是模型恢复。
+    if len(rows) < limit:
+        return True
+    victim = next((key for key in rows if not pinned(key)), None)
+    if victim is None:
+        return False
+    del rows[victim]
+    return True
 
 
 def _restore_episode(row):
     episode = _Episode(row["first_failure_at"], row["outage_id"], row["failures"])
-    for key, group in row["chats"].items():
-        members = [tuple(member) for member in group["members"]]
+    trimmed = len(row["chats"]) > _SUPPLY_CHAT_LIMIT_COUNT
+    for key in _recent_keys(row["chats"], _SUPPLY_CHAT_LIMIT_COUNT):
+        group = row["chats"][key]
+        members = [tuple(member) for member in group["members"][:_SUPPLY_CHAT_MAX_MEMBERS]]
+        oversized = len(group["members"]) > len(members)
+        trimmed |= oversized
+        truncated = oversized or group.get("truncated", False)
         notice = group["notice"]
         if notice:
-            notice = SupplyNotice(**notice, members=tuple(members))
-        episode.chats[key] = _Chat(members, notice, group["label"])
-    return episode
+            notice = SupplyNotice(**notice, members=tuple(members), members_truncated=truncated)
+        episode.chats[key] = _Chat(members, notice, group["label"], truncated)
+    return episode, trimmed
 
 
 class ProviderSupplyBackoff:
@@ -177,7 +221,7 @@ class ProviderSupplyBackoff:
         self._base = max(1.0, float(base_seconds))
         self._cap = max(self._base, float(max_seconds))
         self._streaks: dict[str, _Streak] = {}
-        self._episodes: dict[str, _Episode] = {}
+        self._episodes: OrderedDict[str, _Episode] = OrderedDict()
         self._store = store
         self._destination = destination
         self._sending = {}
@@ -187,11 +231,16 @@ class ProviderSupplyBackoff:
         self._path = getattr(getattr(store, "storage", None), "supply_episodes_path", None)
         if self._path:
             with self._guard:
-                for route, row in read_json_object(self._path).items():
+                rows = read_json_object(self._path)
+                trimmed = len(rows) > _SUPPLY_ROUTE_LIMIT_COUNT
+                for route in _recent_keys(rows, _SUPPLY_ROUTE_LIMIT_COUNT):
                     try:
-                        self._episodes[route] = _restore_episode(row)
+                        self._episodes[route], changed = _restore_episode(rows[route])
+                        trimmed |= changed
                     except (KeyError, TypeError, ValueError, AttributeError):
                         _print_supply_event("provider_supply_restore_failed", {"error_type": "invalid_episode"})
+                if trimmed:
+                    self._save()
 
     def _save(self):
         # 单 Gateway 的 owner 内串行原子替换；不写入进程内绑定、异常正文或渠道地址。
@@ -202,10 +251,11 @@ class ProviderSupplyBackoff:
             row = asdict(episode)
             for group in row["chats"].values():
                 if group["notice"]:
-                    del group["notice"]["members"]
+                    del group["notice"]["members"], group["notice"]["members_truncated"]
             payload[key] = row
         try:
-            write_private_json_file_atomic_unlocked(self._path, payload)
+            # 保持最近使用顺序，重启后不按摘要字母序淘汰。
+            write_private_json_file_atomic_unlocked(self._path, payload, sort_keys=False)
         except OSError as exc:
             _print_supply_event("provider_supply_save_failed", {"error_type": type(exc).__name__})
 
@@ -241,10 +291,10 @@ class ProviderSupplyBackoff:
         # 只翻倍上次等待，封顶后不再计算不断增长的 2**n（长期断供也不能溢出）。
         streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
         streak.retry_at = now + streak.delay
-        if notify:
+        if notify and route_key:
             try:
                 chat = self._destination(key) if self._destination else key
-                self._record_outage(route_key or key, chat, key, task_id, now, error_type, streak.delay, notify)
+                self._record_outage(route_key, chat, key, task_id, now, error_type, streak.delay, notify)
             except Exception as exc:  # noqa: BLE001 - 不能因附加提醒打断原退避。
                 _print_supply_event("provider_supply_record_failed", {"error_type": type(exc).__name__})
         return {
@@ -256,13 +306,26 @@ class ProviderSupplyBackoff:
 
     def _record_outage(self, route, chat, thread, task, now, error_type, delay, notify):
         with self._guard:
-            episode = self._episodes.get(route) or self._episodes.setdefault(route, _Episode(now))
+            episode = self._episodes.get(route)
+            if episode is None:
+                if len(self._episodes) >= _SUPPLY_ROUTE_LIMIT_COUNT:
+                    sending = {key for key, _ in self._sending}
+                    if not _make_room(self._episodes, _SUPPLY_ROUTE_LIMIT_COUNT,
+                                      lambda key: self._episodes[key].outage_id in sending):
+                        return
+                self._episodes[route] = episode = _Episode(now)
+            self._episodes.move_to_end(route)
             episode.first_failure_at = min(episode.first_failure_at, now)
             episode.failures += 1
-            if chat:
+            if chat and (chat in episode.chats or _make_room(
+                    episode.chats, _SUPPLY_CHAT_LIMIT_COUNT, lambda key: (episode.outage_id, key) in self._sending)):
                 group = episode.chats.setdefault(chat, _Chat())
+                episode.chats.move_to_end(chat)
                 member = (thread, task)
                 if group.notice is None and member not in group.members:
+                    if len(group.members) >= _SUPPLY_CHAT_MAX_MEMBERS:
+                        group.truncated = True
+                        group.members.pop(0)
                     group.members.append(member)
             if (episode.failures < _SUPPLY_NOTICE_FAILURE_COUNT
                     or now - episode.first_failure_at < _SUPPLY_NOTICE_AFTER_SECONDS):
@@ -275,7 +338,8 @@ class ProviderSupplyBackoff:
                     continue
                 if group.notice is None:
                     group.notice = SupplyNotice(*group.members[0], episode.first_failure_at, error_type, delay,
-                                                episode.outage_id, chat=destination, members=tuple(group.members))
+                                                episode.outage_id, chat=destination, members=tuple(group.members),
+                                                members_truncated=group.truncated)
                 claim = (episode.outage_id, destination)
                 token = object()
                 if self._sending.setdefault(claim, token) is token:
@@ -288,9 +352,15 @@ class ProviderSupplyBackoff:
                     continue
             label = _send_notice(notify, group.notice)
             with self._guard:
-                group.label = label
                 self._sending.pop(claim, None)
                 recovered = self._episodes.get(route) is not episode
+                if label is None:
+                    # 只有原聊天已无有效成员才丢弃快照；普通投递失败仍重试原通知。
+                    if not recovered:
+                        episode.chats.pop(claim[1], None)
+                        self._save()
+                    continue
+                group.label = label
                 if label and not recovered:
                     self._save()
             if recovered and label:  # 模型成功与在途提醒交错时，恢复行紧跟原提醒。
@@ -314,16 +384,14 @@ class ProviderSupplyBackoff:
             for notice in notices:
                 _send_notice(notify, notice)
 
-    def record_success(self, thread_id: str, *, notify: _Notify | None = None) -> int:
-        self.recover_route(str(thread_id), notify)
-        return self.clear_cooldown(thread_id)
 
-
-def _send_notice(notify: _Notify, notice: SupplyNotice) -> str:
+def _send_notice(notify: _Notify, notice: SupplyNotice) -> str | None:
     try:
         if label := notify(notice):
             return label
         error = "not_delivered"
+    except SupplyNoticeUnroutable:
+        return None
     except Exception as exc:  # noqa: BLE001 - 提醒不可打断原退避、唤醒结算或其它会话。
         error = type(exc).__name__
     _print_supply_event("provider_supply_notice_failed", {

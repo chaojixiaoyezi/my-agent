@@ -3332,7 +3332,7 @@ def _model_turn_or_retry_steps(
 
         if (waiting_response := input_wait_expression_failure(agent, loop_params, exc)) is not None:
             return _ModelTurnOutcome('', waiting_response, True, False, provider_response_repairs, loop_params)
-        if is_provider_transient_error(exc):
+        if is_provider_transient_error(exc) or isinstance(exc, ProviderTimeoutError):
             model_request_selection.record_background_outage(agent, loop_params, exc)
             if (supply is not None and not supply.sampled and committed is None and retry_allowed()
                     and not loop_params.executed_tools and not loop_params.archive_tool_calls
