@@ -752,9 +752,11 @@ def test_scale_fifty_systems_multi_account_selection_and_bounded_ledger(tmp_path
                                                   extra=str(extra))
     assert len(ledger_mod.read_credential_notifications(space.agent.home_paths.owner_home_dir)) == \
         ledger_mod.SPACE_CREDENTIAL_NOTIFICATION_ENTRIES
+    home = space.agent.home_paths.owner_home_dir
     for job in range(ledger_mod.SPACE_CREDENTIAL_JOB_BINDING_COUNT + 40):
-        ledger_mod.bind_job_credential_targets(space.agent, f'job-{job}', [f'sys{job % systems:02d}-acct0'])
+        with quota.admission() as admission:
+            ledger_mod.bind_job_credential_targets(home, f'job-{job}', [f'sys{job % systems:02d}-acct0'], admission=admission)
     jobs = ledger_mod.all_job_credential_targets(space.agent.home_paths.owner_home_dir)
     assert len(jobs) == ledger_mod.SPACE_CREDENTIAL_JOB_BINDING_COUNT
-    with pytest.raises(ValueError):
-        ledger_mod.bind_job_credential_targets(space.agent, '../escape', ['x'])
+    with quota.admission() as admission, pytest.raises(ValueError):
+        ledger_mod.bind_job_credential_targets(home, '../escape', ['x'], admission=admission)

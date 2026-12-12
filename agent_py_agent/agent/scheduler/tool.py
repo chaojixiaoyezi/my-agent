@@ -72,6 +72,7 @@ from .repository import (
     SchedulerNotFoundError,
     SchedulerRepositoryError,
     SchedulerStateError,
+    normalize_credential_targets,
 )
 from .rules import RULES_DEPRECATED_MESSAGE
 from .schedule import ScheduleValidationError, build_schedule, iso_from_timestamp, parse_instant
@@ -382,11 +383,12 @@ class ScheduleTool(BaseTool):
             outcome = _error(
                 str(exc), exc.error_code,
                 effect_outcome=str(exc.details.get("effect_outcome") or ("not_started" if metadata_only else "unknown")),
+                next_action=exc.details.get("next_action", ""),
                 metadata_only=metadata_only,
                 exception_type=type(exc).__name__,
             )
             outcome.result_envelope.update({key: exc.details[key] for key in (
-                "asset_batch_pending", "next_action",
+                "asset_batch_pending", "next_action", "committed", "job_id",
             ) if key in exc.details})
             return outcome
         except (OSError, SchedulerRepositoryError, ValueError) as exc:
@@ -512,25 +514,17 @@ class ScheduleTool(BaseTool):
                 refusal = _self_repair_refusal(self.agent)
                 if refusal is not None:
                     return refusal
-        targets = params.get("credential_targets") if action in {"create", "update"} else None
-        if targets is not None:
-            targets = _credential_targets(targets)
-            if isinstance(targets, ToolHandlerOutcome):
-                return targets
-            params = {key: value for key, value in params.items() if key != "credential_targets"}
-            if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS) and not asset_input["present"]:
-                job = repository.get_job(job_id)
-                outcome = _success(action, {"job": _job_projection(job),
-                                            "settings_summary": _settings_summary(self.agent, job)})
-                return _with_credential_targets(self.agent, outcome, job_id, targets)
+        if action == "create" and "credential_targets" in params:
+            # 在可能创建后台线程前拒绝非法目标。仓库对所有写入口统一规范化。
+            normalize_credential_targets(params["credential_targets"])
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
                 outcome = self._create(repository, params, prepared, asset_input)
             else:
                 outcome = self._mutate_existing(repository, action, params, prepared, asset_input, actor=actor)
-        if targets is not None and outcome.ok:
-            outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
+        if outcome.ok and action in {"create", "update"} and "credential_targets" in params:
+            outcome = _with_credential_targets(self.agent, outcome, params["credential_targets"])
         return _with_creator_display(self.agent, outcome)
 
     def _settle(self, repository, job, actor, params):
@@ -588,6 +582,7 @@ class ScheduleTool(BaseTool):
                 if current.get("rules"):
                     patch["rules"] = [{key: value for key, value in rule.items()
                         if key not in _RUNTIME_FIELDS and key != "delivery"} for rule in current["rules"]]
+            receipt = {}
             if not patch and change.allow_self_repair is None:
                 set_monitor_description(repository, job_id, change.description, by_kind="agent",
                                         change_summary="仅更新描述", expected_version=expected_version)
@@ -598,10 +593,13 @@ class ScheduleTool(BaseTool):
                     patch=patch,
                     expected_version=expected_version,
                     asset_change=change,
+                    receipt=receipt,
                 )
+            if "credential_targets" in patch:
+                params["credential_targets"] = job["credential_targets"]
             if change is not None:
                 return _monitor_write_success(self.agent, repository, action, job, change.description,
-                                              warn=asset_input["present"])
+                                              warn=asset_input["present"], cleared=receipt.get('credential_targets_cleared', False))
         return _success(action, {"job": _job_projection(job)})
 
     # LLM: 原 tool actor 与命令共用控制服务；不可从参数替换收件人、身份或取消范围，仍由原 job CAS 验证。
@@ -679,10 +677,14 @@ class ScheduleTool(BaseTool):
                 delivery=delivery,
                 creator=creator,
                 asset_change=MonitorAssetChange(description=description, allow_self_repair=asset_input["allow_self_repair"]),
+                credential_targets=params.get("credential_targets"),
                 **pre_fields,
             )
         )
         outcome = _monitor_write_success(self.agent, repository, "create", job, description, warn=not deduped)
+        if "credential_targets" in params:
+            # 包括请求号重放，预检只读实际提交的目标，仍在退出群权限锁后执行。
+            params["credential_targets"] = job.get("credential_targets", [])
         payload = json.loads(outcome.output)
         payload["deduplicated"] = deduped
         return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
@@ -691,7 +693,8 @@ class ScheduleTool(BaseTool):
     # 函数用途: 组装监控更新 patch，并在原 CAS 前校验目标、执行策略与前置脚本存在性。
     def _update_patch(self, repository, job_id: str, params: dict[str, object], prepared) -> dict[str, object] | ToolHandlerOutcome:
         patch: dict[str, object] = {}
-        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "delivery"):
+        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "delivery",
+                    "credential_targets"):
             if key in params:
                 patch[key] = params[key]
         if "pre_script" in params or "pre_script_inputs" in params:
@@ -928,6 +931,8 @@ def prepare_monitor_revert(agent, repository, job):
     saved = snapshot['logic']
     restore_single = saved['rules'] is None and bool(job.get('rules'))
     patch = {}
+    # 上一版把目标写在前像顶层。更早的前像没有可证明的授权，不能沿用当前绑定。
+    patch['credential_targets'] = saved.get('credential_targets', snapshot.get('credential_targets', []))
     if saved['rules'] is None:
         definition = {key: saved.get(key) for key in ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck')}
         if 'pre_script' in saved or job.get('pre_script'):
@@ -1218,9 +1223,13 @@ def _with_monitor_detail(repository, job: dict[str, object], projection: dict[st
 
 # LLM: 提示只在本次确实写了描述时计算，资产目录每次调用只读一次；提示不阻断、不回滚已提交的写入。
 # 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
-def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool) -> ToolHandlerOutcome:
+def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool,
+                           cleared: bool = False) -> ToolHandlerOutcome:
     projection = _with_monitor_detail(repository, job, _job_projection(job), include_history=False)
     payload: dict[str, object] = {"job": projection, "settings_summary": _settings_summary(agent, job)}
+    if cleared:
+        payload["credential_targets_cleared"] = True
+        payload["next_action"] = "脚本已更换或移除，已清除原凭据绑定。如需重新绑定，请用 schedule update 提交 job_id 和新的 credential_targets。"
     if warn:
         warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
         if warnings:
@@ -1365,6 +1374,8 @@ def _job_projection(
     pre_script = str(job.get("pre_script") or "").strip() or None
     payload["pre_script"] = pre_script
     payload["pre_script_inputs"] = deepcopy(job.get("pre_script_inputs") or {}) if pre_script else None
+    if "credential_targets" in job:
+        payload["credential_targets"] = list(job["credential_targets"])
     if job.get("execution_target") is not None:
         payload["execution_target"] = job.get("execution_target")
     payload["skill_refs"] = job.get("skill_refs") or []
@@ -1510,41 +1521,11 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
     return payload
 
 
-_UPDATE_FIELD_KEYS = frozenset({
-    "name", "prompt", "pre_script", "pre_script_inputs", "misfire_grace_seconds", "policy", "notice_policy",
-    "execution", "delivery", "skill_ids", "schedule_kind", "at", "after_seconds", "every_seconds",
-    "anchor_at", "cron", "timezone", "event_source", "delivery_policy", "notify_mode",
-})
-
-
-# LLM: 只做形态校验与规范化（origin或系统别名），不读凭据、不改调度账；非法项明确拒绝不猜。
-# 函数用途: 规范化监控声明的凭据目标列表。
-def _credential_targets(raw):
-    from ..user_space.task_credential_groups import parse_credential_target
-    from ..user_space.task_credential_storage import CredentialInputError
-    from ..user_space.task_credential_verification import SPACE_CREDENTIAL_JOB_TARGETS_COUNT
-
-    if not isinstance(raw, list) or len(raw) > SPACE_CREDENTIAL_JOB_TARGETS_COUNT:
-        return _error(f"credential_targets 必须是最多 {SPACE_CREDENTIAL_JOB_TARGETS_COUNT} 项的字符串数组", "TOOL_INVALID_ARGUMENTS")
-    normalized: list[str] = []
-    for item in raw:
-        try:
-            _kind, value = parse_credential_target(item)
-        except CredentialInputError as exc:
-            return _error(str(exc), "TOOL_INVALID_ARGUMENTS")
-        if value not in normalized:
-            normalized.append(value)
-    return normalized
-
-
-# LLM: 绑定只存目标文本（不存引用），运行时每次按当前空间池解析；预检只报告可用性与发卡指引，不阻断创建、不解密。
-# 函数用途: 保存监控凭据目标并把逐项预检结果并入调度回执。
-def _with_credential_targets(agent, outcome, job_id, targets):
+def _with_credential_targets(agent, outcome, targets):
+    """只预检实际提交的目标，请求号重放也不改绑。"""
     from ..user_space.task_credential_groups import select_space_credential, space_credential_error
     from ..user_space.task_credential_storage import CredentialInputError
-    from ..user_space.task_credential_verification import bind_job_credential_targets
 
-    bind_job_credential_targets(agent, job_id, targets)
     report = []
     for target in targets:
         try:

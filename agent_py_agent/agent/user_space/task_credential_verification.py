@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -192,6 +192,19 @@ def _jobs_path(owner_home) -> Path:
     return Path(owner_home).joinpath(*_LEDGER_PARTS, 'jobs.json')
 
 
+def read_job_binding_ledger(owner_home) -> dict:
+    """迁移和改写前严格读取旧账。展示读口会把损坏当作空账，不能用于接管绑定。"""
+    path = _jobs_path(owner_home)
+    text = read_text_beneath(Path(owner_home), path.relative_to(owner_home).parts)
+    if text is None:
+        return {'schema': 'credential-job-targets.v1', 'jobs': {}}
+    payload = json.loads(text)
+    if (not isinstance(payload, dict) or payload.get('schema') != 'credential-job-targets.v1'
+            or not isinstance(payload.get('jobs'), dict) or len(payload['jobs']) > SPACE_CREDENTIAL_JOB_BINDING_COUNT):
+        raise ValueError('旧版监控凭据账格式无效')
+    return payload
+
+
 # LLM: 读取沿no-follow原语；缺失返回空对象，损坏只计为空并记日志类型，不把正文写入日志。
 # 函数用途: 安全读取一份账文件。
 def _read(owner_home, path: Path) -> dict:
@@ -216,13 +229,14 @@ def _read(owner_home, path: Path) -> dict:
 # LLM: 写入先过原owner配额再取文件锁；配额来源可为Agent或冷路径inputs.quota，二者都缺时只读不写。
 # 函数用途: 在配额与文件锁内完成一次账文件读改写。
 @contextmanager
-def _ledger_write(owner_home, path: Path, quota):
-    if quota is None:
+def _ledger_write(owner_home, path: Path, quota=None, *, admission=None):
+    if quota is None and admission is None:
         # 写入必须经过原owner磁盘配额；没有配额来源时不落盘（调用方记日志），绝不绕过配额。
         raise RuntimeError('凭据账写入缺少owner配额')
-    with quota.admission() as admission:
+    with (quota.admission() if admission is None else nullcontext(admission)) as admission:
         with locked_json_path(path):
-            state = {'payload': _read(owner_home, path), 'changed': False}
+            payload = read_job_binding_ledger(owner_home) if path == _jobs_path(owner_home) else _read(owner_home, path)
+            state = {'payload': payload, 'changed': False}
             yield state
             if state['changed']:
                 text = json.dumps(state['payload'], ensure_ascii=False, sort_keys=True)
@@ -256,20 +270,24 @@ def _safe_id(value) -> str:
     return text if _ID_RE.fullmatch(text) else ''
 
 
-# LLM: 当前任务/监控标识只从宿主RunParams与原调度账读取；读失败只省略job，不影响工具结果。
-# 函数用途: 取得本次使用者的task_id与job_id，供使用轨迹与消费者列表。
-def current_consumer(agent) -> tuple[str, str]:
+def current_consumer_run(agent):
+    """任务身份和目标同取本轮快照，调度账不可读时不推断绑定。"""
     current = getattr(agent, '_current_run_params', None)
     task_id = _safe_id(getattr(current, 'task_id', '') or getattr(current, 'run_id', ''))
-    job_id = ''
     repository = getattr(agent, 'scheduler_repository', None)
     if task_id and repository is not None:
         try:
             run = repository.get_active_run(task_id)
+            if isinstance(run, dict) and run.get('run_id') == task_id and _safe_id(run.get('job_id')):
+                return task_id, run
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-            run = None
-        job_id = _safe_id((run or {}).get('job_id')) if isinstance(run, dict) else ''
-    return task_id, job_id
+            pass
+    return task_id, {}
+
+
+def current_consumer(agent) -> tuple[str, str]:
+    task_id, run = current_consumer_run(agent)
+    return task_id, _safe_id(run.get('job_id'))
 
 
 # LLM: 账只记录不含秘密的结构化事实；写失败只记日志，绝不阻断或改变工具结果与凭据状态。
@@ -457,16 +475,15 @@ def notify_credential_event(agent, kind, row, *, extra='') -> bool:
     return True
 
 
-# LLM: 目标只存规范化后的origin或系统别名文本，不存ref，轮换后无须改监控；条数有界。
-# 函数用途: 记录(或清除)一个监控声明的凭据目标。
-def bind_job_credential_targets(agent, job_id, targets) -> None:
+def bind_job_credential_targets(owner_home, job_id, targets, *, admission):
+    """只给旧版和账本展示写副本。复用调度事务的配额，返回仅可撤回本次写入的操作。"""
     job = _safe_id(job_id)
-    home = getattr(agent, 'home_paths', None)
-    if not job or home is None:
+    if not job:
         raise ValueError('监控标识无效')
-    path = _jobs_path(home.owner_home_dir)
-    with _ledger_write(home.owner_home_dir, path, _quota_of(agent)) as state:
-        jobs = state['payload'].get('jobs') if isinstance(state['payload'].get('jobs'), dict) else {}
+    path = _jobs_path(owner_home)
+    with _ledger_write(owner_home, path, admission=admission) as state:
+        before = dict(state['payload'])
+        jobs = dict(before['jobs'])
         if targets:
             jobs[job] = {'targets': list(targets)[:SPACE_CREDENTIAL_JOB_TARGETS_COUNT], 'updated_at': time.time()}
         else:
@@ -477,8 +494,15 @@ def bind_job_credential_targets(agent, job_id, targets) -> None:
         state['payload'].update(schema='credential-job-targets.v1', jobs=jobs)
         state['changed'] = True
 
+    def restore():
+        with _ledger_write(owner_home, path, admission=admission) as current:
+            if current['payload'] == state['payload']:
+                current.update(payload=before, changed=True)
 
-# LLM: 只读；返回原样保存的目标文本列表，调用方仍须按当前空间池逐次解析。
+    return restore
+
+
+# 只给展示和兼容性核对读，不能据此授权某一轮。
 # 函数用途: 读取一个监控声明的凭据目标。
 def job_credential_targets(owner_home, job_id) -> list[str]:
     job = _safe_id(job_id)
