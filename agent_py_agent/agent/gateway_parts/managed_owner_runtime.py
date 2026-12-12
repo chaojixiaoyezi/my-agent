@@ -261,6 +261,12 @@ class ManagedOwnerPool:
 
     # LLM: 只读计数，不代表持久任务完成。
     # 函数用途: 返回缓存、构造中与租用中的受管实例数。
+    def in_use(self, uid):
+        """同时核验正构造和已退役但尚未释放的原实例。"""
+        with self._lock:
+            return (any(key[0] == uid for key in self._building)
+                    or any(entry.key[0] == uid and entry.pins for entry in self._by_agent.values()))
+
     def gauges(self) -> dict[str, int]:
         with self._lock:
             return {"cached": len(self._entries), "building": len(self._building),
@@ -316,6 +322,7 @@ class ManagedOwnerPool:
     #   build=False（RC3 仅缓存取用）在无当前代缓存时直接返回 None，不腾位、不构造、不等在途 Future。
     # 函数用途: 取得并租用当前代次的受管Agent。
     def _acquire(self, owner, *, build: bool = True, touch: bool = True):
+        from ..user_space.local_user_store import LocalUserStore
         from ..user_space.managed_owner_generation import current_managed_owner_key
 
         uid = managed_local_user_id(self._root, owner)
@@ -323,30 +330,31 @@ class ManagedOwnerPool:
             raise HostAPIError("TARGET_DENIED", 403)
         digest = managed_config_digest(managed_owner_config(self._root, owner, self._host_options))
         while True:
+            # 与账号的停用、删除共用原短事务。仅在锁内登记租用或构造意图，不构造、不等待。
             try:
-                key = current_managed_owner_key(self._root, uid, config_digest=digest)
+                with LocalUserStore(self._root).locked(("local_users", f"{uid}.json")):
+                    key = current_managed_owner_key(self._root, uid, config_digest=digest)
+                    agent, future, creator = None, None, False
+                    with self._lock:
+                        ready = self._retire_other_generations_locked(key)
+                        entry = self._entries.get(key)
+                        if entry is not None:
+                            entry.pins += 1
+                            if touch:
+                                entry.used_at = time.monotonic()
+                                self._entries.move_to_end(key)
+                            agent = entry.agent
+                        elif build:
+                            future = self._building.get(key)
+                            if future is None:
+                                room, evicted = self._make_room_locked()
+                                ready.extend(evicted)
+                                if room:
+                                    future = self._building[key] = Future()
+                                    creator = True
             except HostAPIError:
-                # 停用、缺失或无法证明当前权威时，已缓存代次一律退役，不再交给调度器或新租用。
                 self._retire_user(uid)
                 raise
-            agent, future, creator = None, None, False
-            with self._lock:
-                ready = self._retire_other_generations_locked(key)
-                entry = self._entries.get(key)
-                if entry is not None:
-                    entry.pins += 1
-                    if touch:
-                        entry.used_at = time.monotonic()
-                        self._entries.move_to_end(key)
-                    agent = entry.agent
-                elif build:
-                    future = self._building.get(key)
-                    if future is None:
-                        room, evicted = self._make_room_locked()
-                        ready.extend(evicted)
-                        if room:
-                            future = self._building[key] = Future()
-                            creator = True
             self._close(ready)
             if agent is not None:
                 return agent

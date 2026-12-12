@@ -124,6 +124,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "已登记账号不能使用共享执行实例。本次请求未入队，请从本人门户的普通会话发送正文。",
     ),
     error_entry(
+        "USER_HAS_RUNNING_WORK", "state",
+        RecoveryAction.REQUEST_USER_INPUT,
+        "用户仍有在途工作，账号未删除。请管理员决定先停止工作再删除，或保留账号。",
+    ),
+    error_entry(
         "USER_DISABLED", "permission",
         RecoveryAction.REPORT_BLOCKER,
         "账号已停用。请联系账户管理员核实启用状态。",

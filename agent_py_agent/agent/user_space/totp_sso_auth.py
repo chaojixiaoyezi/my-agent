@@ -160,6 +160,7 @@ class TotpSSOAuthService:
     def setup_totp(self, user_id):
         uid = self._user(user_id)
         with self._locked():
+            self._user(uid)
             row = _read(self.root, uid + '.json')
             if row.get('enabled'):
                 raise HostAPIError('TOTP_ALREADY_ENABLED', 409)
@@ -222,6 +223,7 @@ class TotpSSOAuthService:
     def verify_totp(self, user_id, code):
         uid = self._user(user_id)
         with self._locked():
+            self._user(uid)
             result = self._verify_locked(uid, code)
             self._user(uid)
             return result
@@ -234,6 +236,7 @@ class TotpSSOAuthService:
     def disable_totp(self, user_id, code_or_admin=None, *, admin=False):
         uid = self._user(user_id)
         with self._locked():
+            self._user(uid)
             if admin is not True:
                 self._verify_locked(uid, code_or_admin)
             _write(self.root, uid + '.json', {'enabled': False, 'auth_epoch': secrets.token_hex(16)})

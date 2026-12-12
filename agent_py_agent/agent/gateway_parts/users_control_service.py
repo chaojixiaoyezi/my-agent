@@ -189,6 +189,93 @@ def manage_local_users(home, action, params, *, gateway_root=None):
             "controls": read_owner_admin_controls(target)}
 
 
+def delete_local_user(agent, params, *, gateway_root, authorize):
+    """只由前台管理员工具调用，不扩展斜杠命令或插件管理权限。"""
+    authorize()
+    if gateway_root is None:
+        raise HostAPIError("HOST_NOT_READY", 503, message="未取得宿主运行队列，未删除。请稍后重试或保留账号。")
+    store = LocalUserStore(agent.home_paths.root)
+    uid = local_user_id(params)
+    user = store.get(uid)
+    result = LocalUserLifecycle(store, revalidate=authorize).delete(
+        uid, actor_owner=OwnerIdentity.local_main(),
+        expected_revision=params.get("expected_revision", user.revision if user else None),
+        running_work=lambda uid: _has_local_user_work(agent, store.owner_home(uid), gateway_root))
+    return {"ok": True, "owner_id": f"local/{uid}", "action": "delete_user", **result}
+
+
+def _has_local_user_work(agent, home, gateway_root):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from ..conversation.session_tasks import SESSION_TASK_TERMINAL_STATUSES
+    from ..conversation.task_state import conversation_task_link_is_terminal
+    from ..plugin_host.gateway_runtime import runtime_rows
+    from ..subagents.services.persistence.owner_capacity import registered_owner_creation_workspaces
+    from ..subagents.services.persistence.run_index import SubagentRunIndex
+    from ..user_space.managed_dispatch_recovery import (
+        canonical_conversation_root,
+        legacy_conversation_root,
+    )
+    from ..user_space.managed_user_governance import _managed_scheduler
+    from ..user_space.runtime_paths import runtime_paths_for_agent
+    from .paths import gateway_paths_from_root
+    from .request_owner_binding import frozen_request_owner
+
+    uid = home.identity.owner_id
+    pool = getattr(agent, "_managed_owner_pool", None)
+    if pool is not None and pool.in_use(uid):
+        return True
+    scoped = SimpleNamespace(owner_home_dir=home.home_dir, owner_workspace_dir=home.workspace_dir)
+    paths = runtime_paths_for_agent(SimpleNamespace(), home.home_dir, scoped)
+    # 先 pending 后 processing，覆盖认领时的原子移动。收到取消并不是已经结束。
+    try:
+        for root in (gateway_root, paths["gateway_workspace"]):
+            queue = gateway_paths_from_root(root)
+            for folder in (queue.inbox, queue.processing):
+                with closing(runtime_rows(SimpleNamespace(root=root), folder)) as rows:
+                    for row in rows:
+                        if (root != gateway_root or row.get("owner_id") == home.owner_id
+                                or frozen_request_owner(row) == home.identity
+                                or row.get("user_id") == uid and (row.get("metadata") or {}).get("channel") == "local"):
+                            return True
+        if not home.home_dir.exists():
+            return False
+        for root in (canonical_conversation_root(home), legacy_conversation_root(home)):
+            with closing(runtime_rows(home, root / "background_claims")) as rows:
+                if any(row.get("status") in {"running", "claimed"} for row in rows):
+                    return True
+            with closing(runtime_rows(home, root / "session_tasks")) as rows:
+                if any(row.get("status") not in SESSION_TASK_TERMINAL_STATUSES for row in rows):
+                    return True
+            with closing(runtime_rows(home, root / "tasks")) as rows:
+                if any(not conversation_task_link_is_terminal(row.get("status")) for row in rows):
+                    return True
+        if home.scheduler_store_json.exists():
+            active, errors = _managed_scheduler(home).active_runs_by_job()
+            if active or errors:
+                return True
+        # 管理列表会截断到最近 200 个线程，不能用作删除依据。
+        users = LocalUserStore(home.root)
+        for path in home.agents_dir.glob("*/state.json"):
+            state = users.read_json(path.relative_to(home.root).parts)
+            if state and state.get("status") in {"queued", "running", "active", "claimed", "waiting"}:
+                return True
+        workspaces = {paths["subagent_workspace"], *registered_owner_creation_workspaces(scoped)}
+        for workspace in workspaces:
+            if not workspace.resolve().is_relative_to(home.home_dir):
+                raise ValueError("unverified workspace")
+            index = workspace / SubagentRunIndex.filename
+            if index.is_symlink():
+                raise ValueError("unverified run index")
+            if index.exists() and SubagentRunIndex(workspace, read_only=True).active_counts()[0]:
+                return True
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        raise HostAPIError("HOST_NOT_READY", 503, message=(
+            f"无法完整核实运行状态（{type(exc).__name__}），未删除。请稍后重试或保留账号。")) from None
+    return False
+
+
 # LLM: 启停始终提交读取到的准确修订，原生 lifecycle 负责撤销；启用只清管理员 disabled，不顺带放开其它开关。
 # 函数用途: 修改账号启停状态并保留管理员其它控制。
 def _change_user_status(lifecycle, home, target, uid, action, params):

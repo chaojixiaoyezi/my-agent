@@ -76,7 +76,7 @@ def require_unmanaged_pool_owner(config, owner, *, home_root=None):
     from ..user_space.local_user_store import LocalUserStore
 
     store = LocalUserStore(root)
-    if store.get(uid) is not None:
+    if store.get(uid) is not None or store.deletion_receipt(uid):
         store.require_enabled(uid)
         raise HostAPIError("MANAGED_USER_BUSINESS_SCOPE_REQUIRED", 403, message=(
             "已登记账号不能使用共享执行实例。请从本人门户的普通会话发送消息。"))

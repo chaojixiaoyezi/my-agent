@@ -81,7 +81,7 @@ def parse_local_user(value, expected_user_id):
         raise ValueError("invalid account")
     if value["user_id"] != expected_user_id:
         raise ValueError("account identity changed")
-    if value["status"] not in {"provisioning", "provision_failed", "enabled", "disabled"}:
+    if value["status"] not in {"provisioning", "provision_failed", "enabled", "disabled", "deleting"}:
         raise ValueError("invalid account status")
     for field in ("revision", "quota_revision"):
         if type(value[field]) is not int or value[field] < 1:
@@ -165,6 +165,13 @@ class LocalUserStore:
 
     # LLM: 文件根固定，单次读取最多2MiB，账户身份与schema双重核验。
     # 函数用途: 读取生命周期内部权威记录。
+    def deletion_receipt(self, user_id):
+        uid = validate_local_user_id(user_id)
+        receipt = self.read_json(("local_users", "deleted", f"{uid}.json"))
+        if receipt is not None and (type(receipt.get("revision")) is not int or receipt["revision"] < 1):
+            raise HostAPIError("STORE_UNAVAILABLE", 503)
+        return receipt
+
     def read_record(self, user_id):
         uid = validate_local_user_id(user_id)
         record = self.read_json(("local_users", f"{uid}.json"))

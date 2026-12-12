@@ -53,7 +53,7 @@ _CURRENT_ASSISTANT_READ_HINT = "查询当前助手请停止管理查询。" + PE
 _MAX_OWNERS_COUNT = 200
 _ACTION_ALIASES = {"list_owners": "list", "set_controls": "set", "grant_resource": "resource_grant",
                    "revoke_resource": "resource_revoke"}
-_USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user"})
+_USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user", "delete_user"})
 _NETWORK_ACTIONS = frozenset({"get_network_policy", "update_network_policy"})
 # 唯一须本人逐次确认的动作：跨 owner 改写人格正文/模式。
 _HUMAN_CONFIRMED_ACTION = "set_user_persona"
@@ -150,7 +150,7 @@ class AdminControlsTool(BaseTool):
         name=TOOL_NAME,
         description=(
             "仅本机管理员主会话按明确要求操作。list_owners/get 查用户，set_controls 改权限，resources 查资源授权。"
-            "本地账号、记忆、资产、任务与审核治理限本地用户。飞书登录名用 *_feishu_login_username。网络策略先 get_network_policy，仅管理员前台或绑定私聊。"
+            "delete_user 仅删空闲本地账号并归档目录。飞书登录名用 *_feishu_login_username。网络策略先 get_network_policy，仅管理员前台或绑定私聊。"
             "改他人或群人格先 get_user_persona，再 set_user_persona 带 expected_revision 和所改文件全文，每次须本人确认。群设置影响全群。"
             + _CURRENT_ASSISTANT_READ_HINT
         ),
@@ -158,7 +158,7 @@ class AdminControlsTool(BaseTool):
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["get", "list_owners", "set_controls", "grant_resource", "revoke_resource",
-                    "create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user",
+                    "create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user", "delete_user",
                     "list", "set", "resources", "resource_grant", "resource_revoke", "get_network_policy", "update_network_policy",
                     *GOVERNANCE_TOOL_ACTIONS, *FEISHU_LOGIN_USERNAME_OPERATIONS.values()], "description": "按目标选动作，勿自行开启跨用户审计。"},
                 **_described_governance_schema(),
@@ -494,6 +494,29 @@ def _target_home(home, owner_id):
 
 # LLM: 权限在 execute 先核；Gateway 根仅从可信配置读；部分创建沿原错误分类保留原报码和恢复详情，不标为未开始。
 # 函数用途: 将账号动作及真实宿主队列交给共享服务，错误不回显秘密。
+def _authorize_delete(agent, run):
+    from ..plugin_host.errors import HostAPIError
+    from ..user_space.owner_access import is_foreground_admin_interactive
+    from .delegated_scope import is_delegated_read_only
+
+    if (run is not None and getattr(agent, "_current_run_params", None) is run
+            and not is_delegated_read_only(getattr(run, "delegated_read_only", False))
+            and is_foreground_admin_interactive(agent, params=run)):
+        actor = getattr(run, "host_channel_actor", None)
+        if actor is not None:
+            if (actor.channel == "feishu" and actor.entry_request_id == run.request_id
+                    and getattr(agent.config, "admin_channel_identity_enabled", False) is True):
+                return
+        else:
+            # 无 IM actor 还不足以证明来自 TUI，需核对当前宿主线程。
+            thread_id = (getattr(run, "task_attributes", None) or {}).get("conversation_thread_id")
+            if thread_id:
+                thread = agent.conversation_store.threads.require(thread_id)
+                if thread.owner_id == "local/main" and any(b.channel in {"tui", "chat"} for b in thread.channel_bindings):
+                    return
+    raise HostAPIError("ADMIN_CONTROL_DENIED", 403, message="删除未执行。仅管理员可从本人前台 TUI 或已绑定的飞书私聊发起。")
+
+
 def _user_control(agent, params):
     from ..gateway_parts.users_control_service import (
         LocalUserInitializationIncomplete,
@@ -506,7 +529,8 @@ def _user_control(agent, params):
         from ..gateway_parts.paths import gateway_paths
         root = gateway_paths(agent).root
     allowed = {"action", "owner_id", "user_id"}
-    extra = {"create_user": {"password", "display_name", "quotas", "controls"}, "set_user_password": {"password"}, "disable_user": {"reason"}}
+    extra = {"create_user": {"password", "display_name", "quotas", "controls"}, "set_user_password": {"password"}, "disable_user": {"reason"},
+             "delete_user": {"expected_revision"}}
     action = params["action"]
     allowed.update(extra.get(action, ()))
     unexpected = params.keys() - allowed
@@ -517,7 +541,13 @@ def _user_control(agent, params):
         return _refuse("invalid_changes", f"{action} 不接受{fields}。",
                        next_action=f"请移除多余参数，{action} 仅接受 {'、'.join(sorted(allowed))}。")
     try:
-        report = manage_local_users(home, params["action"], params, gateway_root=root)
+        if action == "delete_user":
+            from ..gateway_parts.users_control_service import delete_local_user
+
+            run = getattr(agent, "_current_run_params", None)
+            report = delete_local_user(agent, params, gateway_root=root, authorize=lambda: _authorize_delete(agent, run))
+        else:
+            report = manage_local_users(home, params["action"], params, gateway_root=root)
     except LocalUserInitializationIncomplete as exc:
         report = {"ok": False, "action": params["action"], "error_code": exc.code,
                   "message": exc.message, "details": exc.public_details}
@@ -529,7 +559,7 @@ def _user_control(agent, params):
         # 宿主4xx结构化拒绝（如USER_NOT_FOUND）发生在写入前，按其not_started如实回报；5xx（如建号物化失败
         #   已保存失败记录后再报STORE_UNAVAILABLE）或非not_started结局仍可能已写入，沿同文件治理动作保持unknown。
         outcome = "not_started" if exc.status < 500 and exc.outcome == "not_started" else "unknown"
-        hint = "用 list_users 核对本地账号及当前状态，再决定是否改用正确的 user_id 重试。"
+        hint = exc.message if action == "delete_user" else "用 list_users 核对本地账号及当前状态，再决定是否改用正确的 user_id 重试。"
         report = {"ok": False, "action": params["action"], "error": exc.to_payload(), "next_action": hint}
         return ToolHandlerOutcome(TOOL_NAME, False, json.dumps(report, ensure_ascii=False), error_code=exc.code,
                                   effect_outcome=outcome, next_action=hint)

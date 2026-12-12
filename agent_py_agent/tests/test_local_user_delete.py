@@ -1,0 +1,204 @@
+"""通过管理员工具驱动合成账号，两个入口使用宿主实际的线程和绑定。"""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.conversation.host_actor import actor_from_scope
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.session_lock.store import SessionLockStore
+from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
+from agent_py_agent.agent.user_space.admin_channel_identity import (
+    bind_admin_channel_identity,
+    remove_admin_channel_identity,
+)
+from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
+from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+from agent_py_agent.agent.user_space.managed_dispatch_recovery import canonical_conversation_root
+from agent_py_agent.agent.user_space.totp_sso_auth import TotpSSOAuthService
+from agent_py_agent.tests.test_schedule_control import _agent
+
+
+@pytest.fixture(params=["tui", "feishu"])
+def admin(tmp_path, request):
+    agent = _agent(tmp_path)
+    root = agent.home_paths.root
+    store = LocalUserStore(root)
+    lifecycle = LocalUserLifecycle(store)
+    for uid in ("alpha", "beta"):
+        lifecycle.create(uid, idempotency_key="synthetic-creation-" + uid, in_audit_group=True)
+    channel = request.param
+    agent.config.admin_channel_identity_enabled = True
+    actor = None
+    thread = agent.conversation_store.threads.get_or_create({
+        "channel": channel, "channel_conversation_id": "private-one", "channel_user_id": "fixture",
+        "canonical_user_id": "fixture", "owner_id": "local/main", "owner_home": str(agent.home_paths.owner_home_dir),
+    })
+    if channel == "feishu":
+        bind_admin_channel_identity(root, channel, "fixture")
+        actor = actor_from_scope(agent, SimpleNamespace(channel=channel, channel_conversation_id="private-one",
+            channel_user_id="fixture"), thread.thread_id, "fixture-request")
+    agent._current_run_params = RunParams(request_id="fixture-request",
+        task_attributes={"conversation_thread_id": thread.thread_id}, host_channel_actor=actor,
+        host_foreground_interactive=True)
+    return agent, store, AdminControlsTool(agent)
+
+
+def _delete(tool, **params):
+    return tool.execute({"action": "delete_user", "user_id": "alpha", **params})
+
+
+def test_delete_archive_credentials_receipts_alias_and_replay(admin):
+    from secrets import token_hex
+
+    agent, store, tool = admin
+    user = store.get("alpha")
+    root = store.root
+    lifecycle = LocalUserLifecycle(store)
+    lifecycle.set_password("alpha", password=token_hex(15) + "Q9!", idempotency_key="test-password-creation")
+    TotpSSOAuthService(root).setup_totp("alpha")
+    db = SessionLockStore(root / "session_lock/private_chat_locks.db")
+    # 模拟存量重名映射，正常创建时双向互斥。
+    with db._connect() as conn:
+        conn.execute("INSERT INTO private_chat_locks(user_id,login_username,last_activity_at,updated_at) "
+                     "VALUES ('ou_fixture','alpha',0,0)")
+    db.write_credentials("ou_second", login_username="second")
+    home = store.owner_home("alpha").home_dir
+    (home / "workspace/preserve").write_text("synthetic")
+    assert user.in_audit_group and (home / "quota.json").is_file()
+    result = _delete(tool)
+    assert result.ok, result.output
+    report = json.loads(result.output)
+    assert report["status"] == "deleted"
+    archived = root / report["archive"]
+    assert (archived / "workspace/preserve").read_text() == "synthetic"
+    assert not home.exists() and store.get("alpha") is None and store.require_enabled("beta")
+    assert not (root / "local_users_auth/alpha.json").exists()
+    assert not (root / "local_users_auth/.keys/alpha.key").exists()
+    assert not db.login_username("ou_fixture") and db.login_username("ou_second") == "second"
+    assert {json.loads(f.read_bytes())["user_id"] for f in (root / "local_users/operations").glob("*.json")} == {"beta"}
+    again = _delete(tool)
+    assert again.ok and json.loads(again.output)["status"] == "already_deleted"
+    assert (archived / "workspace/preserve").exists()
+    lifecycle.create("alpha", idempotency_key="synthetic-second-creation")
+    assert store.get("alpha").revision > report["revision"] and not (home / "workspace/preserve").exists()
+    assert not _delete(tool, expected_revision=user.revision).ok and store.require_enabled("alpha")
+
+
+@pytest.mark.parametrize("source", ["pending", "processing", "background", "owner_pending"])
+def test_running_work_keeps_everything(admin, source):
+    agent, store, tool = admin
+    home = store.owner_home("alpha")
+    queue = gateway_paths(agent)
+    folder = {"pending": queue.inbox, "processing": queue.processing,
+              "background": canonical_conversation_root(home) / "background_claims",
+              "owner_pending": home.workspace_dir / "runtime/services/gateway/requests/pending"}[source]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "fixture.json").write_text(json.dumps({"owner_id": "local/alpha", "status": "running",
+                                                     "cancel_requested": True}))
+    before = store.read_record("alpha")
+    denied = _delete(tool)
+    assert not denied.ok and denied.error_code == "USER_HAS_RUNNING_WORK" and denied.effect_outcome == "not_started"
+    assert "停止" in denied.output and "保留" in denied.output
+    assert store.read_record("alpha") == before and (home.home_dir / "quota.json").exists()
+
+
+def test_only_live_foreground_admin_may_delete(admin):
+    agent, store, tool = admin
+    run = agent._current_run_params
+    run.host_foreground_interactive = False
+    assert _delete(tool).error_code == "ADMIN_CONTROL_DENIED"
+    run.host_foreground_interactive = True
+    if run.host_channel_actor:
+        remove_admin_channel_identity(store.root, "feishu", "fixture")
+    else:
+        run.task_attributes.clear()
+    assert _delete(tool).error_code == "ADMIN_CONTROL_DENIED"
+    assert store.require_enabled("alpha")
+
+
+def test_absent_home_and_other_queue_owner(admin):
+    agent, store, tool = admin
+    home = store.owner_home("alpha").home_dir
+    home.rename(home.with_name("saved-externally"))
+    queue = gateway_paths(agent).processing
+    queue.mkdir(parents=True, exist_ok=True)
+    (queue / "other.json").write_text('{"owner_id":"local/beta"}')
+    result = _delete(tool)
+    assert result.ok and not json.loads(result.output)["archive"] and store.get("alpha") is None
+
+
+def test_replaced_home_cannot_be_archived(admin):
+    _, store, tool = admin
+    home = store.owner_home("alpha").home_dir
+    home.rename(home.with_name("old"))
+    home.mkdir()
+    before = store.read_record("alpha")
+    denied = _delete(tool)
+    assert not denied.ok and "已被替换" in denied.output
+    assert home.exists() and store.read_record("alpha") == before
+
+
+@pytest.mark.parametrize("phase", ["before_move", "after_move", "before_unlink"])
+def test_crash_retries_exact_archive_and_never_reenables(admin, monkeypatch, phase):
+    from agent_py_agent.agent.user_space import local_user_lifecycle as module
+
+    _, store, tool = admin
+    home = store.owner_home("alpha").home_dir
+    (home / "workspace/preserve").write_text("synthetic")
+
+    class Crash(BaseException):
+        pass
+
+    move = module.os.rename
+
+    def interrupted(*args, **kwargs):
+        if args[0] != "alpha":
+            return move(*args, **kwargs)
+        if phase == "before_move":
+            raise Crash
+        move(*args, **kwargs)
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        if phase == "before_unlink":
+            unlink = module.unlink_file_beneath
+
+            def stop(root, parts):
+                if parts == ("local_users", "alpha.json"):
+                    raise Crash
+                unlink(root, parts)
+            patch.setattr(module, "unlink_file_beneath", stop)
+        else:
+            patch.setattr(module.os, "rename", interrupted)
+        with pytest.raises(Crash):
+            _delete(tool)
+    assert store.get("alpha").status == "deleting"
+    assert not tool.execute({"action": "enable_user", "user_id": "alpha"}).ok
+    result = _delete(tool)
+    assert result.ok, result.output
+    archived = store.root / json.loads(result.output)["archive"]
+    assert (archived / "workspace/preserve").read_text() == "synthetic"
+    assert store.get("alpha") is None
+
+
+def test_queued_dispatch_blocks_deletion(admin):
+    from agent_py_agent.agent.user_space.managed_user_governance import ManagedUserGovernanceService
+
+    _, store, tool = admin
+    result = ManagedUserGovernanceService(store.root).dispatch_task("local/alpha", "合成排队任务")
+    assert result["status"] == "queued"
+    assert _delete(tool).error_code == "USER_HAS_RUNNING_WORK"
+    assert store.require_enabled("alpha")
+
+
+def test_deleted_identity_never_falls_back_to_main(admin):
+    from agent_py_agent.agent.gateway_parts.managed_portal import managed_portal_owner
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+
+    _, store, tool = admin
+    assert _delete(tool).ok
+    with pytest.raises(HostAPIError) as info:
+        managed_portal_owner(store.root, "alpha", "local")
+    assert info.value.code == "USER_NOT_FOUND"

@@ -18,7 +18,19 @@ def managed_portal_owner(root, user_id, channel):
     if channel != "local":
         return None
     owner = OwnerIdentity.provider_user("local", user_id)
-    return owner if owner.owner_id == user_id and managed_local_user_id(root, owner) is not None else None
+    if owner.owner_id != user_id:
+        return None
+    if managed_local_user_id(root, owner) is not None:
+        return owner
+    from ..plugin_host.owner_context import validate_local_user_id
+
+    try:
+        uid = validate_local_user_id(user_id)
+    except HostAPIError:
+        return None
+    if LocalUserStore(root).deletion_receipt(uid):
+        raise HostAPIError("USER_NOT_FOUND", 403, message="账号已删除，未受理消息。请重新选择有效账号。")
+    return None
 
 
 def require_managed_portal_principal(handler, owner, root, user_id, channel):
