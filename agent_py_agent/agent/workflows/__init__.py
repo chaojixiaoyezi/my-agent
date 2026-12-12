@@ -2,15 +2,13 @@
 # 模块用途: 保持公开类导入兼容，避免短超时脚本在无关服务导入中耗尽预算。
 from importlib import import_module
 
-__all__ = ['ScriptExecutionResult', 'StepExecutionRecord', 'WorkflowRunRecord',
-           'ScriptRunner', 'WorkflowEngine', 'WorkflowRunStore']
+__all__ = ['ScriptExecutionResult', 'ScriptRunner']
 
 
 # LLM: 仅解析固定公开名并缓存原类身份；未知属性抛标准AttributeError，不替换SDK验证或执行器。
 # 函数用途: 第一次使用公开类时才导入对应模块。
 def __getattr__(name):
-    modules = {'WorkflowEngine': 'engine', 'ScriptRunner': 'script_runner', 'WorkflowRunStore': 'run_store',
-               'ScriptExecutionResult': 'models', 'StepExecutionRecord': 'models', 'WorkflowRunRecord': 'models'}
+    modules = {'ScriptRunner': 'script_runner', 'ScriptExecutionResult': 'models'}
     if name not in modules:
         raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
     value = getattr(import_module('.' + modules[name], __name__), name)

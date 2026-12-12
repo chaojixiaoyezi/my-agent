@@ -141,33 +141,18 @@ class _BackgroundRunControl(LocalRunControl):
 # LLM: 只回填 core 已发布的身份；异常退出沿原账释放该 attempt 的提交前预留，submitted 未知仍保留，正常 Compact 保持原恢复路径。
 # 函数用途: 原样返回任意业务结果，并在关闭发布门后捕获本次control身份；未发布不回退输入身份。
 def _run_background_model_attempt(agent: object, prompt: str, params: RunParams) -> tuple[object, RunParams]:
-    from ..agent_core.model.call_runtime import (
-        WorkflowProviderLimitUnavailable,
-        workflow_provider_remaining,
-    )
     from ..agent_core.runtime.run_params import run_params_with_request_id
-    from ..backends.errors import ProviderTimeoutError
 
-    params, profile = _apply_session_task_profile(agent, params)
+    _check_retired_session_task(agent, params)
     resolved = run_params_with_request_id(params)
     control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback,
                                     workspace_ref=resolved.workspace_ref)
     try:
-        from ..backends.request_scope import provider_request_budget
-
-        with provider_request_budget(profile.remaining_seconds()) if profile is not None else nullcontext():
-            result = agent.run(prompt, params=replace(resolved, conversation_task_binding_callback=control))
+        result = agent.run(prompt, params=replace(resolved, conversation_task_binding_callback=control))
     except (BackgroundCommitRefused, BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
-    except Exception as exc:
+    except Exception:
         _release_failed_attempt_inputs(agent, resolved.request_id, control.runtime_authority())
-        if profile is not None:
-            if isinstance(exc, WorkflowProviderLimitUnavailable):
-                _settle_profile_provider_failure(agent, params, exc.error_code, str(exc))
-            elif (isinstance(exc, ProviderTimeoutError) and exc.stage == "wall_clock"
-                  and workflow_provider_remaining(resolved) == 0):
-                _settle_profile_provider_failure(agent, params, "TOOL_TIMEOUT",
-                                                 "The read-only workflow deadline expired during model execution.")
         raise
     finally:
         control.finish()
@@ -180,76 +165,25 @@ def _run_background_model_attempt(agent: object, prompt: str, params: RunParams)
         attempt_id=binding.get("attempt_id", ""))
 
 
-def _settle_profile_provider_failure(agent, params, code, summary):
-    from .authority import CONVERSATION_SESSION_TASK_ID_ATTR
-    from .session_tasks import (
-        SESSION_TASK_FAILED,
-        SESSION_TASK_TERMINAL_STATUSES,
-        SessionTaskUpdate,
-    )
-
-    task_id = (params.task_attributes or {}).get(CONVERSATION_SESSION_TASK_ID_ATTR) or params.task_id
-    tasks = agent.conversation_store.session_tasks
-    current = tasks.load(task_id)
-    if current is None or current.status in SESSION_TASK_TERMINAL_STATUSES:
-        return
-    try:
-        tasks.advance(task_id, SessionTaskUpdate(status=SESSION_TASK_FAILED, failure_code=code, summary=summary))
-    except ValueError:
-        current = tasks.load(task_id)
-        if current is None or current.status not in SESSION_TASK_TERMINAL_STATUSES:
-            raise
-
-
-def _apply_session_task_profile(agent, params):
+def _check_retired_session_task(agent, params):
     """以本片 SessionTask 的规范记录为准，唤醒信封只负责定位。"""
     from ..common.cancellation import ToolCancelled
-    from ..workflows.analysis_isolation import (
-        AGENT_TASK_PROFILE_KEY,
-        ReadOnlyAgentTaskProfile,
-        WorkflowIsolationUnavailable,
-    )
     from .authority import CONVERSATION_SESSION_TASK_ID_ATTR
-    from .business_contracts import BusinessExecutionContext
-    from .session_tasks import (
-        SESSION_TASK_FAILED,
-        SESSION_TASK_TERMINAL_STATUSES,
-        SessionTaskUpdate,
-    )
-
     attributes = params.task_attributes or {}
     task_id = attributes.get(CONVERSATION_SESSION_TASK_ID_ATTR)
     if not task_id and isinstance(params.task_id, str) and params.task_id.startswith("stask-"):
         task_id = params.task_id
     if not isinstance(task_id, str) or not task_id:
-        return params, None
+        return
     tasks = getattr(getattr(agent, "conversation_store", None), "session_tasks", None)
     if tasks is None:
-        raise WorkflowIsolationUnavailable()
+        raise PermissionError("SESSION_TASK_AUTHORITY_UNAVAILABLE")
     task = tasks.load(task_id)
     if task is None:
-        raise WorkflowIsolationUnavailable()
-    raw = task.metadata.get(AGENT_TASK_PROFILE_KEY)
-    if raw is None:
-        return params, None
-    profile = ReadOnlyAgentTaskProfile(**raw)
-    context = task.metadata.get("business_context") or {}
-    if (task_id not in (params.task_id, params.run_id)
-            or task.task_id != task_id or task.target_thread_id != attributes.get("conversation_thread_id")
-            or context.get("task_id") != task_id or context.get("owner_id") != profile.owner_id
-            or context.get("space_id") != profile.space_id
-            or getattr(getattr(agent, "home_paths", None), "owner_id", None) != profile.owner_id):
-        raise PermissionError("WORKFLOW_AGENT_DISPATCH_CONTEXT_MISMATCH")
-    if task.status in SESSION_TASK_TERMINAL_STATUSES:
-        raise ToolCancelled("原工作流派活已终结，跳过本次执行")
-    if profile.remaining_seconds() <= 0:
-        tasks.advance(task_id, SessionTaskUpdate(status=SESSION_TASK_FAILED, failure_code="TOOL_TIMEOUT"))
-        raise TimeoutError("工作流派活期限已到，模型和工具未执行")
-    boundary = {**(params.write_boundary or {}), "effect_policy": profile.effect_policy,
-                "read_only_approval": False, "deadline_at": profile.deadline_at,
-                "token_budget": profile.token_budget}
-    return replace(params, save=False, write_boundary=boundary,
-                   business_context=BusinessExecutionContext.from_dict(context)), profile
+        raise PermissionError("SESSION_TASK_AUTHORITY_UNAVAILABLE")
+    # 旧派工不能降级成具有普通写权限的会话任务。
+    if "workflow_execution_profile" in task.metadata:
+        raise ToolCancelled("旧工作流引擎已退役，未执行。请用固定脚本和监控重建任务。")
 
 
 # LLM: agent.run 已退出，只有 core 正式发布的精确 attempt 能证明其预留可释放；原提交批次先修复，不释放 submitted。
