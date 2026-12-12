@@ -112,8 +112,12 @@ def record_background_success(agent, params):
 def record_background_outage(agent, params, error):
     # 只在实际探针或主采样仍绑定原模型时记录；不用后来重读的线程猜测失败线路。
     if getattr(params, "source", "") == "background_main_agent":
-        from .conversation.background_supply_backoff import is_supply_outage, supply_binding_key, supply_route_key
+        bind_background_failure(agent, error)
 
-        if is_supply_outage(error):
-            error.supply_route_key = supply_route_key(agent)
-            error.supply_binding_key = supply_binding_key(agent)
+
+def bind_background_failure(agent, error):
+    from .conversation.background_supply_backoff import is_supply_outage, supply_binding_key, supply_route_key
+
+    if not getattr(error, "supply_route_key", "") and is_supply_outage(error):
+        error.supply_route_key = supply_route_key(agent)
+        error.supply_binding_key = supply_binding_key(agent)

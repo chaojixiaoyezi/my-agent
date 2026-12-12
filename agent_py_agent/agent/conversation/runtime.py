@@ -1637,9 +1637,16 @@ def _invoke_background_main_agent(
     from ..scheduler.execution import scheduled_model_scope
 
     with scheduled_model_scope(runtime.agent, thread, request):
-        return _invoke_background_main_agent_with_model(
-            runtime, thread, request, goal_context, delivery_availability,
-            completed_run_callback=completed_run_callback)
+        try:
+            return _invoke_background_main_agent_with_model(
+                runtime, thread, request, goal_context, delivery_availability,
+                completed_run_callback=completed_run_callback)
+        except Exception as exc:
+            # 预压缩和探针也可能在主采样前失败；只在原模型仍绑定时补齐路线。
+            from ..model_request_selection import bind_background_failure
+
+            bind_background_failure(runtime.agent, exc)
+            raise
 
 
 # LLM: 后台整片复用模型快照；精确完成身份沿宿主回调透传，不进模型参数；已核实Goal/调度来源仍透传宿主事件。

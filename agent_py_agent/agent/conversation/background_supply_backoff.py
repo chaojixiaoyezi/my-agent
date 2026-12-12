@@ -12,8 +12,10 @@ from uuid import uuid4
 
 from ..backends.errors import (
     ProviderQueueTimeoutError,
+    ProviderTimeoutError,
     is_provider_transient_error,
     is_provider_usage_limit_error,
+    provider_error_http_status,
 )
 from ..common.json_io import read_json_object, write_private_json_file_atomic_unlocked
 from ..model_request_selection import collect_background_samples
@@ -26,11 +28,36 @@ _SUPPLY_NOTICE_FAILURE_COUNT = 6
 _SUPPLY_NOTICE_AFTER_SECONDS = 30 * 60
 
 
+def _outage_kind(exc):
+    from .compact_guard import ConversationCompactError, is_compact_transient_provider_failure
+
+    compact = isinstance(exc, ConversationCompactError)
+    if compact:
+        if not is_compact_transient_provider_failure(exc):
+            return ""
+    elif not (is_provider_transient_error(exc) or isinstance(exc, ProviderTimeoutError)):
+        return ""
+    pending, seen = [exc], set()
+    timeout = False
+    while pending and len(seen) < 6:
+        current = pending.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if (is_provider_usage_limit_error(current) or isinstance(current, ProviderQueueTimeoutError)
+                or provider_error_http_status(current) in {409, 429}
+                or getattr(current, "provider_retry_eligible", True) is False
+                or getattr(current, "error_code", "") in {"PROVIDER_RATE_LIMITED", "COMPACT_PROVIDER_RATE_LIMITED"}):
+            return ""
+        timeout |= (isinstance(current, (ProviderTimeoutError, TimeoutError))
+                    or getattr(current, "error_code", "") in {"PROVIDER_TIMEOUT", "COMPACT_PROVIDER_TIMEOUT"})
+        if compact:
+            pending.extend((current.__cause__, current.__context__))
+    return "timeout" if timeout else "unavailable"
+
+
 def is_supply_outage(exc):
-    # 本地排队、撤销重试资格和账号用量限制不证明模型线路断供。
-    return (is_provider_transient_error(exc) and not is_provider_usage_limit_error(exc)
-            and not isinstance(exc, ProviderQueueTimeoutError)
-            and getattr(exc, "provider_retry_eligible", True) is not False)
+    return bool(_outage_kind(exc))
 
 
 def supply_route_key(agent):
@@ -330,16 +357,17 @@ def consume_with_supply_guard(
     return report
 
 
-# LLM: 仅按 is_provider_transient_error 分路；额度耗尽、配置错误和程序异常交回原调度链，不解析错误文字。
+# LLM: 仅按结构化供应异常分路；额度耗尽、配置错误和程序异常交回原调度链，不解析错误文字。
 # 函数用途: 为临时供应失败登记内存退避并打印结构化日志，返回是否已处理该异常。
 def _absorb_provider_supply_failure(
     backoff: ProviderSupplyBackoff, thread_id: str, now: float, exc: BaseException,
     task_id: str, notify: _Notify | None,
 ) -> bool:
-    if not is_provider_transient_error(exc):
+    kind = _outage_kind(exc)
+    if not kind and not is_provider_transient_error(exc):
         return False
-    payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=type(exc).__name__,
-                                     notify=notify if getattr(exc, "supply_route_key", "") else None,
+    payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=kind,
+                                     notify=notify if kind and getattr(exc, "supply_route_key", "") else None,
                                      binding_key=getattr(exc, "supply_binding_key", ""),
                                      route_key=getattr(exc, "supply_route_key", ""))
     payload["error_type"] = exc.__class__.__name__

@@ -132,3 +132,25 @@ def test_restart_before_and_after_notice(case):
     case.backoff = case.restart()
     case.settle(14, sampled=True)
     assert len(case.sent) == 2
+
+
+def test_typed_timeout_compaction_and_conflict(case):
+    from agent_py_agent.agent.backends.errors import ProviderConnectionError, ProviderQueueTimeoutError
+
+    with pytest.raises(ProviderConnectionError):
+        case.fail(0, error=ProviderConnectionError("configuration"))
+    assert not case.sent
+    for i in range(6):
+        case.fail(i, error=ProviderTransientError("conflict", status_code=409))
+    assert not supply.is_supply_outage(ProviderQueueTimeoutError("queue"))
+    conflict = ConversationCompactError("conflict", code="COMPACT_TRANSIENT_FAILURE")
+    conflict.__cause__ = ProviderTransientError("conflict", status_code=409)
+    assert not supply.is_supply_outage(conflict)
+    assert not case.sent
+    for i in range(6, 11):
+        case.fail(i, error=ProviderTimeoutError("timeout"))
+    assert not case.sent
+    compact = ConversationCompactError("compact", code="COMPACT_TRANSIENT_FAILURE")
+    compact.__cause__ = ProviderTransientError("unavailable", status_code=530)
+    case.fail(11, error=compact)
+    assert len(case.sent) == 1
