@@ -63,6 +63,32 @@ def usage_db_path(owner_home) -> Path:
     return Path(owner_home).absolute() / "data" / _DB_NAME
 
 
+@contextmanager
+def readonly_usage_connection(owner_home, table='usage_skill_outcomes'):
+    """只读打开使用账，缺库或缺表时返回 None。table=None 只检查库。"""
+    import sqlite3
+    from contextlib import closing
+
+    from ..io.sqlite_pool import open_budgeted_sqlite
+
+    path = usage_db_path(owner_home)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        yield None
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        yield None
+        return
+    with closing(open_budgeted_sqlite(path, path.as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+        try:
+            ready = table is None or conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        except sqlite3.Error:
+            ready = None
+        yield conn if ready else None
+
+
 # LLM: 复用 RunSummaryIndex.connection（既有 index_connection 短连接 + 原 locked_json_path），只补建本模块的表；
 #   user_version 不改，旧版本按原条件建自己的表，不会因多出的表报错。
 # 函数用途: 打开一个带完整事务的使用账连接（退出时提交，异常回滚）。
@@ -291,10 +317,10 @@ def _page_rows(owner_home, path, run_ids, deadline):
 
 # LLM: 修改时间早于本批下限的索引文件与整段更早的封存段直接跳过；不小于 track_bytes 的文件按扫描标记只读新追加的字节，
 #   小文件整读。读不到的文件记入 unreadable，不让一个坏文件挡住整批；同一调用在多份索引里出现时按调用身份去重。
-#   use_pages 时大文件先查既有偏移页；需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则本批全部轮次记入 deferred；
+#   需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则本批全部轮次记入 deferred；
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
-def collect_round_calls(owner_home, rounds, marks=None, *, use_pages=False, allow_full_scan=False, deadline=None,
+def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024):
     from ..common.tool_output_paths import tool_output_index_paths_for_lookup
 
@@ -326,15 +352,6 @@ def collect_round_calls(owner_home, rounds, marks=None, *, use_pages=False, allo
                 continue
             key = path.relative_to(anchor).as_posix() if path.is_relative_to(anchor) else str(path)
             tracked = info.st_size >= track_bytes
-            if use_pages and tracked and path.is_relative_to(anchor):
-                rows = _page_rows(anchor, path, sorted(wanted), deadline)
-                if rows is not None:
-                    for row in rows:
-                        parsed = _call_from_index_row(row, wanted)
-                        if parsed is not None:
-                            found[parsed[0]].setdefault(parsed[1]["call_id"] or f"anon:{len(found[parsed[0]])}",
-                                                        parsed[1])
-                    continue
             start, keep = _scan_start(marks.get(key), info, descriptor, floor, rewind_bytes=rewind_bytes) if tracked \
                 else (0, False)
             if tracked and start == 0 and not allow_full_scan:
@@ -519,17 +536,17 @@ def _round_skill_events(conn, run_ids) -> dict[str, list[dict]]:
 
 # LLM: 抽取在连接外完成（扫描索引、哈希文件），只有读标记与最后的写入进入短事务；skill 事件读与写同属一次连接。
 #   扫描标记与轮次行同一事务提交（标记只是加速提示，并发写者后写覆盖也只会多读一些字节）；deferred 的轮次不写抽取结果，
-#   只保留/补登 pending，留给维护拍。use_pages / allow_full_scan / deadline 原样交给 collect_round_calls。
+#   只保留/补登 pending，留给维护拍。allow_full_scan / deadline 原样交给 collect_round_calls。
 # 函数用途: 抽取并写入一批轮次，返回本批统计。
-def extract_rounds(owner_home, rounds, *, now=None, use_pages=False, allow_full_scan=False, deadline=None) -> dict:
+def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadline=None) -> dict:
     current = time.time() if now is None else float(now)
     rounds = [item for item in rounds if item is not None]
     if not rounds:
         return {"rounds": 0, "calls": 0, "unreadable": [], "deferred": []}
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
-    calls, unreadable, observed, deferred = collect_round_calls(owner_home, rounds, marks, use_pages=use_pages,
-                                                                allow_full_scan=allow_full_scan, deadline=deadline)
+    calls, unreadable, observed, deferred = collect_round_calls(owner_home, rounds, marks,
+                                                               allow_full_scan=allow_full_scan, deadline=deadline)
     scripts = registered_script_hashes(owner_home)
     hash_file = file_hasher()
     with usage_connection(owner_home) as conn:
@@ -811,73 +828,3 @@ def _terminal_run(home, run_id):
         run, error = parse(rows[0], terminal=True)
         return (run if not error else None), True
     return None, not {"SCHEDULER_HISTORY_INDEX_INCOMPLETE", "SCHEDULER_HISTORY_READ_FAILED"} & set(errors)
-
-
-# LLM: 只读入口（initialize_storage=False）不建目录与投影，只读账本快照里的非终态运行。
-# 函数用途: 判断一个 run 是否仍在执行或排队。
-def _run_active(home, run_id) -> bool:
-    from ..scheduler.repository import SchedulerRepository
-
-    if not Path(home.owner_scheduler_store_json).is_file():
-        return False
-    repository = SchedulerRepository(home.owner_scheduler_dir, owner_provider=home.owner_provider,
-                                     owner_kind=home.owner_kind, owner_id=home.owner_id, initialize_storage=False)
-    return repository.get_active_run(run_id, include_clock=False) is not None
-
-
-# LLM: 给 Wave 2 影子运行在生产轮次结束后、任何调度锁之外调用：只处理给定的 srun 编号；已抽取（非 pending）的直接返回已有
-#   覆盖度（幂等，不重写）；其余按调度历史投影精确查终态，查到才用与维护相同的写路径抽取。工具行先查既有偏移页（按 task_id
-#   定位，不扫文件），页不可用时只按扫描标记读该轮开始以后追加的字节；需要整份扫描（还没有可用标记）或超出 budget_seconds
-#   时不读，记 pending 留给维护拍。读写故障同样只让这些轮次返回 pending（记告警），不向生产收尾路径抛异常。
-#   返回 {run_id: complete|target|no_calls|error|pending|not_finished|not_found}。
-# 函数用途: 按需立即抽取指定的已结束轮次，返回每个 run 的覆盖度。
-def extract_rounds_now(owner_home, run_ids, *, budget_seconds=2.0) -> dict:
-    deadline = time.monotonic() + max(0.0, float(budget_seconds))
-    home = _owner_home_paths(owner_home)
-    wanted = list(dict.fromkeys(str(item or "") for item in run_ids))
-    result = {run_id: "not_found" for run_id in wanted if not _RUN_ID.fullmatch(run_id.encode())}
-    candidates = [run_id for run_id in wanted if run_id not in result]
-    try:
-        _extract_now(home, candidates, result, deadline)
-    except Exception as exc:  # noqa: BLE001 - 按需抽取只是提速，失败的轮次照常由维护拍补抽。
-        _LOGGER.warning("ASSET_USAGE_EXTRACT_NOW_FAILED error_type=%s", type(exc).__name__)
-        result.update({run_id: "pending" for run_id in candidates if run_id not in result})
-    return result
-
-
-# LLM: extract_rounds_now 的主体：先批量读已有覆盖度，再逐个确认终态/活动状态，最后一次抽取并读回覆盖度。
-# 函数用途: 把候选 run 的覆盖度写进 result。
-def _extract_now(home, candidates, result, deadline) -> None:
-    if not candidates:
-        return
-    owner_dir = Path(home.owner_home_dir)
-    marks = ",".join("?" * len(candidates))
-    with usage_connection(owner_dir) as conn:
-        known = dict(conn.execute(f"SELECT run_id,coverage FROM usage_rounds WHERE run_id IN ({marks})",
-                                  candidates).fetchall())
-    rounds = []
-    for run_id in candidates:
-        if known.get(run_id, "pending") != "pending":
-            result[run_id] = known[run_id]
-            continue
-        terminal, authoritative = _terminal_run(home, run_id)
-        facts = round_facts(terminal)
-        if facts is not None:
-            rounds.append(facts)
-        elif terminal is None and _run_active(home, run_id):
-            result[run_id] = "not_finished"
-        else:
-            # 终态存在但从未执行（没有开始时刻）也不是一轮；投影未完整时无法证明，先报 pending。
-            result[run_id] = "not_found" if authoritative else "pending"
-    if not rounds:
-        return
-    if time.monotonic() < deadline:
-        extract_rounds(owner_dir, rounds, use_pages=True, allow_full_scan=False, deadline=deadline)
-    else:
-        with usage_connection(owner_dir) as conn:
-            for facts in rounds:
-                _insert_pending(conn, facts, now=time.time())
-    marks = ",".join("?" * len(rounds))
-    with usage_connection(owner_dir) as conn:
-        result.update(conn.execute(f"SELECT run_id,coverage FROM usage_rounds WHERE run_id IN ({marks})",
-                                   [facts["run_id"] for facts in rounds]).fetchall())
