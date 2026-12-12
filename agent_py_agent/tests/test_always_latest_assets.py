@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.monitor_adapter import save_monitor_binding
 from agent_py_agent.agent.assets.revision_history import get_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
@@ -27,6 +26,7 @@ from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 from agent_py_agent.tests.test_monitor_direct_model_scope import (
     FEISHU_USER,
     _owner_agent,
@@ -123,7 +123,7 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     assert frozen == execution_definition_ref(kind, identifier, old)
     assert get_version(home, kind, identifier, 1)['execution_definition_ref'] == frozen['definition_sha256']
     if location == 'binding':
-        save_monitor_binding(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
+        legacy_monitor(home, job['job_id'], execution_target={'kind': kind, 'asset_id': identifier},
                              pinned_version=1, upgrade_policy='follow_compatible')
     if kind == 'script':
         current = save_script(owner_agent, identifier, 'new', expected_revision=old['revision'])

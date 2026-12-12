@@ -29,7 +29,6 @@ from . import (
 )
 from .asset_metadata import normalize_trigger_matchers
 from .descriptor import AssetDescriptor, execution_target_label
-from .revision_history import get_version, latest_version
 
 
 # LLM: 根由调用方授权，不resolve链接；有界nofollow读，缺失与损坏严格区分，不创建目录。
@@ -57,7 +56,7 @@ def _read_object(home, parts):
 def save_monitor_binding(owner_home, monitor_id, *, name='', summary='', schedule_spec=None, **bindings):
     home, identifier = Path(owner_home).absolute(), safe_asset_id(monitor_id)
     allowed = {'workflow_ids', 'script_ids', 'skill_ids', 'access_targets', 'data_sources', 'credential_refs', 'expected_revision',
-               'alias', 'trigger_matchers', 'pinned_version', 'upgrade_policy', 'appended_steps', 'execution_target'}
+               'alias', 'trigger_matchers'}
     if bindings.keys() - allowed:
         raise TypeError('监控绑定包含未知字段')
     refs = {kind: list(dict.fromkeys(bindings.get(key, ()))) for kind, key in
@@ -77,7 +76,6 @@ def save_monitor_binding(owner_home, monitor_id, *, name='', summary='', schedul
                 if key not in ('metadata', 'refs')}, 'metadata': {**previous.get('metadata', {}), **payload['metadata']},
                 'refs': {kind: refs[kind] if key in bindings else previous.get('refs', {}).get(kind, [])
                          for kind, key in (('workflows', 'workflow_ids'), ('scripts', 'script_ids'), ('skills', 'skill_ids'))}}
-        payload['metadata'] = _binding_pins(home, identifier, payload, bindings)
         payload['revision'] = revision
         descriptor = _monitor_dict(home, identifier, payload, {})
         stored = {**descriptor, 'refs': descriptor['metadata']['asset_refs']}
@@ -330,54 +328,6 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     descriptor['metadata']['asset_refs'] = descriptor['refs']
     structured = [{'kind': kind, 'id': asset_id} for kind in ('workflow', 'script') for asset_id in refs.get(kind + 's', [])]
     return {**descriptor, 'refs': structured, 'schedule_spec': descriptor['metadata']['schedule_spec']}
-
-
-# LLM: 绑定更新在监控锁内只读发布历史；默认固定当前编号，未显式升级不改旧pin。
-# 函数用途: 冻结基础目标、升级策略及可选隐藏组合。
-def _binding_pins(home, identifier, payload, bindings):
-    metadata = dict(payload['metadata'])
-    target = bindings.get('execution_target', metadata.get('base_target'))
-    if 'execution_target' not in bindings:
-        for kind, key in (('workflow', 'workflow_ids'), ('script', 'script_ids')):
-            ids = payload.get('refs', {}).get(kind + 's', [])
-            if key in bindings or target is None:
-                if len(ids) == 1:
-                    target = {'kind': kind, 'asset_id': safe_asset_id(ids[0])}
-    if target is not None:
-        if not isinstance(target, dict) or target.get('kind') not in ('workflow', 'script'):
-            raise ValueError('monitor binding requires a structured asset target')
-        target = {'kind': target['kind'], 'asset_id': safe_asset_id(target['asset_id'])}
-    policy = bindings.get('upgrade_policy', metadata.get('upgrade_policy', 'pinned'))
-    if policy not in ('pinned', 'follow_compatible'):
-        raise ValueError('invalid monitor upgrade_policy')
-    if metadata.get('base_target') != target:
-        metadata.pop('pinned_version', None)
-    metadata.update(base_target=target, upgrade_policy=policy)
-    pin = bindings.get('pinned_version', metadata.get('pinned_version'))
-    if target:
-        latest = latest_version(home, target['kind'], target['asset_id'])
-        pin = latest['version'] if pin is None and latest else pin
-        if pin is not None and (type(pin) is not int or pin < 1 or get_version(home, target['kind'], target['asset_id'], pin) is None):
-            raise ValueError('monitor pin must refer to a published version')
-    elif pin is not None:
-        raise ValueError('monitor pin requires an asset target')
-    metadata['pinned_version'] = pin
-    appended = bindings.get('appended_steps', metadata.get('appended_steps', []))
-    if not isinstance(appended, list):
-        raise ValueError('monitor appended_steps must be a list')
-    metadata['appended_steps'] = appended
-    if appended:
-        if target is None or target['kind'] != 'workflow' or pin is None:
-            raise ValueError('monitor composition requires a published workflow')
-        from .monitor_composition import save_monitor_composition
-        composition = save_monitor_composition(home, identifier, target['asset_id'], pin, appended)
-        metadata.update(composition=composition['composition'], composition_version=composition['version'],
-                        execution_target={'kind': 'workflow', 'asset_id': composition['workflow_id']})
-    else:
-        metadata.pop('composition', None)
-        metadata.pop('composition_version', None)
-        metadata['execution_target'] = target
-    return metadata
 
 
 # LLM: 别名是有界展示token，控制字符和空白不进入目录前缀，也不提供执行权限。
