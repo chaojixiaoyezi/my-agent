@@ -22,10 +22,8 @@ from ..assets.asset_description import (
     DESCRIPTION_KEY,
     AssetDescriptionError,
     description_view,
-    public_description_fields,
 )
 from ..assets.description_scope import (
-    description_list_fields,
     description_scope,
     read_description_block,
     read_description_blocks,
@@ -400,21 +398,6 @@ def _outcome(
     return outcome
 
 
-# 以下辅助函数仍被范围外模块（workflows_tool、datasources_tool 等）导入，保留至其退役。
-def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
-    owned = [descriptor_of(row)["id"] for row in rows if descriptor_of(row).get("scope_layer", "owner") == "owner"]
-    blocks = read_description_blocks(owner_home, kind, owned)
-    return [
-        row
-        | description_list_fields(
-            blocks.get(descriptor_of(row)["id"])
-            if descriptor_of(row).get("scope_layer", "owner") == "owner"
-            else None
-        )
-        for row in rows
-    ]
-
-
 def _find_legacy_workflow(owner_home: Path, query: str) -> dict:
     from ..assets import plain_asset_error_reason
     from ..assets.workspace_assets import WorkspaceAssetOverlay
@@ -481,12 +464,6 @@ def search_owned_assets(owner_home, kind, rows, query, *, limit, descriptor_of, 
         }
         for hit in rank_cards(str(query), cards)[:limit]
     ]
-
-
-def _get_description_fields(owner_home, kind, descriptor):
-    owned = descriptor.get("scope_layer", "owner") == "owner"
-    block = read_description_block(owner_home, kind, descriptor["id"]) if owned else None
-    return public_description_fields(block, include_history=True)
 
 
 def _description_refusal(name, exc):
