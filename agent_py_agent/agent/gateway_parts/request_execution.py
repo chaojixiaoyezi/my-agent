@@ -78,7 +78,11 @@ from ..conversation.model_execution_scope import selected_model_scope
 from ..conversation.quoted_context import gateway_message_references as _gateway_message_references
 from ..conversation.turn_resume_notice import PROVIDER_RESUME_LIMIT_NOTICE, turn_resumed_notice_text
 from ..gateway_compact_context import build_gateway_compact_load_request
-from ..gateway_model_observation import GatewayModelObservation
+from ..gateway_model_observation import (
+    ForegroundSupplyUnavailable,
+    GatewayModelObservation,
+    foreground_supply,
+)
 from ..local_storage.diagnostics import local_store_stage_timing_scope
 from ..memory_archive.compact_tool_output_refs import CARRIED_RUNTIME_ONLY_FIELD
 from ..runtime_db.recovery_guard import is_retryable_projection_read
@@ -747,17 +751,28 @@ def _execute_gateway_conversation_turn_steps(
     with timing_scope as stage_timing:
         if stage_timing is not None:
             observer.model_request_stage_timing = stage_timing
-        if park:
-            result, conversation = yield from _run_gateway_turn_with_conversation_compact_steps(
-                context, prompt, conversation, observer=observer,
-            )
+        supply_prefix = ""
+        if observer is not None and not delegated_read_only:
+            observer.supply = foreground_supply(observer, conversation)
+        try:
+            if park:
+                result, conversation = yield from _run_gateway_turn_with_conversation_compact_steps(
+                    context, prompt, conversation, observer=observer,
+                )
+            else:
+                result, conversation = _run_gateway_turn_with_conversation_compact(context, prompt, conversation, observer=observer)
+        except ForegroundSupplyUnavailable as outage:
+            result = outage.host_result()
         else:
-            result, conversation = _run_gateway_turn_with_conversation_compact(context, prompt, conversation, observer=observer)
+            if observer is not None and observer.supply is not None:
+                supply_prefix = observer.supply.prefix
     # 能力包宿主核验结论（核验账本的结构化事实）同一批发布、同一批随最终回复提交。
     promoted = queue_pack_verification_notice(context, conversation, result)
     promoted += _turn_tool_notices(context, conversation, notices + promoted)
     notices += _publish_gateway_host_notices(context, conversation, notices=promoted)
-    return request_history.persist_gateway_assistant_result(context, conversation, result, host_notices=notices)
+    return request_history.persist_gateway_assistant_result(
+        context, conversation, result, host_notices=notices, supply_prefix=supply_prefix,
+    )
 
 
 # LLM: 只读；本轮工具经 queue_turn_host_notice 排的提示（details.turn_request_id 等于本请求编号），去掉本轮已发布的。

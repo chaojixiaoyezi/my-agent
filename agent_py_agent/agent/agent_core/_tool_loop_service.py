@@ -3279,6 +3279,9 @@ def _model_turn_or_retry_steps(
             getattr(loop_params, "live_archive_state", None))
 
     try:
+        supply = model_request_selection.supply_turn(agent, loop_params) if tool_rounds == 0 else None
+        if supply is not None and not supply.sampled:
+            supply.first_sample(agent, loop_params)
         begin_goal_model_turn(agent, loop_params)
         sample_options = dict(
             retry_allowed=retry_allowed,
@@ -3296,10 +3299,13 @@ def _model_turn_or_retry_steps(
             turn = sample_and_accept_model_response(
                 lambda: next_tool_loop_model_response(agent, loop_params, tool_rounds), **sample_options,
             )
+        if supply is not None:
+            supply.sampled = True
         details = getattr(turn.response, "model_call_diagnostic", None)
         if isinstance(details, dict) and details.get("response_shape") == "empty_final":
             loop_params = turn.params
             raise ProviderResponseError("模型接口返回了空输出", error_code="MODEL_EMPTY_RESPONSE", details=details)
+        model_request_selection.record_background_success(agent, turn.params)
         _clear_first_turn_empty_repair(turn.params)
         # 会话运行时/长期助手 scope stream retries to one sampling request.  A later
         # successful model turn proves the provider recovered, so an isolated
@@ -3326,6 +3332,14 @@ def _model_turn_or_retry_steps(
 
         if (waiting_response := input_wait_expression_failure(agent, loop_params, exc)) is not None:
             return _ModelTurnOutcome('', waiting_response, True, False, provider_response_repairs, loop_params)
+        if is_provider_transient_error(exc):
+            model_request_selection.record_background_outage(agent, loop_params, exc)
+            if (supply is not None and not supply.sampled and committed is None and retry_allowed()
+                    and not loop_params.executed_tools and not loop_params.archive_tool_calls
+                    and not loop_params.live_archive_state.get("_model_output_displayed")
+                    and not _native_compact_interrupted(loop_params)):
+                supply.on_failure(agent, exc, loop_params)
+                return _ModelTurnOutcome("", None, False, True, provider_response_repairs, loop_params)
         if not is_empty_provider_response_error(exc):
             raise
         first_turn = tool_rounds == 0 and not loop_params.executed_tools

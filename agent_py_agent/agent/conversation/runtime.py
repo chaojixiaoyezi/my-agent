@@ -106,6 +106,7 @@ from .background_supply_backoff import (
 from .background_supply_backoff import (
     ProviderSupplyBackoff,
     SupplyNotice,
+    alternate_supply_routes,
     consume_with_supply_guard,
 )
 from .background_tool_policy import (
@@ -1655,9 +1656,16 @@ def _invoke_background_main_agent(
     from ..scheduler.execution import scheduled_model_scope
 
     with scheduled_model_scope(runtime.agent, thread, request):
-        return _invoke_background_main_agent_with_model(
-            runtime, thread, request, goal_context, delivery_availability,
-            completed_run_callback=completed_run_callback)
+        try:
+            return _invoke_background_main_agent_with_model(
+                runtime, thread, request, goal_context, delivery_availability,
+                completed_run_callback=completed_run_callback)
+        except Exception as exc:
+            # 预压缩和探针也可能在主采样前失败；只在原模型仍绑定时补齐路线。
+            from ..model_request_selection import bind_background_failure
+
+            bind_background_failure(runtime.agent, exc)
+            raise
 
 
 # LLM: 后台整片复用模型快照；精确完成身份沿宿主回调透传，不进模型参数；已核实Goal/调度来源仍透传宿主事件。
@@ -3443,6 +3451,7 @@ _MAX_PROGRESS_POLICY_CATCHUP_INTERVALS_COUNT = 4
 def _supply_backoff_from_agent(agent: object) -> ProviderSupplyBackoff:
     guard_policy = getattr(agent, "runtime_guard_policy", None)
     return ProviderSupplyBackoff(
+        store=getattr(agent, "conversation_store", None), destination=partial(_supply_chat, agent),
         base_seconds=runtime_guard_int(
             "provider_supply_backoff_base_seconds", 30, policy=guard_policy
         ),
@@ -3452,37 +3461,45 @@ def _supply_backoff_from_agent(agent: object) -> ProviderSupplyBackoff:
     )
 
 
-def _supply_task_label(agent, thread, notice: SupplyNotice, run) -> str:
-    from ..scheduler.monitor_attention import monitor_name
+def _supply_chat(agent, thread_id):
+    from .background_delivery import attention_route
 
+    route = attention_route(agent, {"thread_id": thread_id}, decision=True)
+    return sha256(route[3].encode()).hexdigest() if route else ""
+
+
+def _supply_task_label(agent, notice: SupplyNotice, run) -> str:
     if run and run.get("job_id"):
-        job = agent.scheduler_repository.get_job(run["job_id"], include_deleted=True)
-        return f"监控「{monitor_name(job)}」"
-    name = ""
+        job = agent.scheduler_repository.get_job(run["job_id"], include_deleted=True) or {}
+        name = str(job.get("name") or job.get("alias") or "").strip()
+        if name:
+            return f"监控「{name[:60]}」"
     if notice.task_id:
-        link, error = agent.conversation_store.tasks.link_report(thread.thread_id, notice.task_id)
-        if link and not error:
-            name = link.work_name
-    # 只用公开名称或稳定标识；不把完整目标、内部提示、异常信息当作任务名。
-    label = name or thread.title or notice.task_id or thread.thread_id
-    return f"后台任务「{label[:60]}」"
+        link, error = agent.conversation_store.tasks.link_report(notice.thread_id, notice.task_id)
+        if link and not error and (name := link.work_name.strip()):
+            return f"后台任务「{name[:60]}」"
+    return "一项后台任务"
 
 
 def _has_other_supply_route(agent, thread_id, run) -> bool:
     from ..settings.model_profiles import execute_model_profile_operation
+    from .execution_threads import execution_origin_thread
 
     try:
+        load = agent.conversation_store.threads.load
+        thread = load(thread_id)
+        if thread is None:
+            return False
+        origin = execution_origin_thread(load, thread)
         view = execute_model_profile_operation(
-            agent, "list", {}, thread_id=(run or {}).get("origin_thread_id") or thread_id, read_only=True, blocking=False,
+            agent, "list", {}, thread_id=(run or {}).get("origin_thread_id") or origin.thread_id,
+            read_only=True, blocking=False,
         )
     except (OSError, ValueError, RuntimeError):
         return False  # 模型目录暂不可读时，不承诺有其他路线，也不丢弃断供提醒。
     policy = (run or {}).get("execution") or {}
     current = policy.get("profile_id") if policy.get("model_policy") == "fixed" else view.get("selected")
-    # 管理员初始模型同时以 default 和共享编号展示，两行不等于两条路线。
-    initial = view.get("initial_profile") if not view.get("can_share") else None
-    same_route = {"default", initial} if initial and current in {"default", initial} else {current}
-    return any(row.get("available") and row["id"] not in same_route for row in view["profiles"])
+    return bool(alternate_supply_routes(view, current))
 
 
 def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
@@ -3499,7 +3516,9 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
     route = attention_route(agent, {"thread_id": notice.thread_id}, decision=True)
     if not route:
         return ""
-    thread, channel, target, _ = route
+    thread, channel, target, destination = route
+    if notice.chat and sha256(destination.encode()).hexdigest() != notice.chat:
+        return ""
     service = resolve_delivery_channels(agent, _configured_runtime_channels(scheduler.runtime))
     if service is None:
         # 纯本地 CLI 可以只有默认的 transcript 服务；外发不能拿默认测试回执冒充已送达。
@@ -3511,15 +3530,30 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
         text = f"{label}的模型服务已恢复。"
     else:
         run = execution_run(agent, notice)
-        label = _supply_task_label(agent, thread, notice, run)
+        labels = []
+        affected = 0
+        members = notice.members or ((notice.thread_id, notice.task_id),)
+        for thread_id, task_id in members:
+            # 仅在同一收件聊天里合并任务。成员改绑后不得把名字带到旧聊天。
+            if notice.chat and _supply_chat(agent, thread_id) != notice.chat:
+                continue
+            affected += 1
+            if len(labels) < 3:
+                member = replace(notice, thread_id=thread_id, task_id=task_id)
+                labels.append(_supply_task_label(agent, member, execution_run(agent, member)))
+        if not labels:
+            return ""
+        label = "、".join(labels) + (f"等 {affected} 项" if affected > 3 else "")
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
-        text = (f"{label}从 {clock_text(notice.first_failure_at)} 起一直连不上模型服务（{notice.error_type}）。"
-                f"我会每隔 {interval}自动重试。想继续等就不用回复；也可以直接在这里告诉我停止这项任务。")
+        problem = "模型服务一直没有响应" if notice.error_type == "timeout" else "一直连接不上模型服务"
+        stop = "告诉我要停止哪一项" if len(labels) > 1 else "告诉我停止这项任务"
+        text = (f"{label}从 {clock_text(notice.first_failure_at)} 起，{problem}。"
+                f"我会在 {interval}后自动重试。想继续等就不用回复；也可以直接在这里{stop}。")
         if _has_other_supply_route(agent, notice.thread_id, run):
             text += "你也可以告诉我切换到另一条已配置的模型线路。"
     event = "recovered" if notice.recovered else "outage"
-    key = f"provider-supply:{notice.outage_id}:{event}"
+    key = f"provider-supply:{notice.outage_id}:{notice.chat}:{event}"
     context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=notice.task_id,
                               mode="proactive", idempotency_key=key)
     metadata = {"background_delivery_reason": f"provider_supply_{event}", "task_id": notice.task_id,
@@ -3754,7 +3788,8 @@ def _consume_wake_signal_batch(
         execution_signal.thread_id,
         current,
         partial(scheduler._run_wake_signal, execution_signal, now=current),
-        task_id=execution_signal.root_task_id, notify=partial(_send_supply_notice, scheduler),
+        task_id=execution_signal.root_task_id or str((execution_signal.metadata or {}).get("session_task_id") or "").strip(),
+        notify=partial(_send_supply_notice, scheduler),
     )
     if report is None and current_slice_stopping():
         return
@@ -6796,6 +6831,8 @@ class BackgroundMainAgentScheduler(
         self.last_progress_policy_suppressed: list[dict[str, object]] = []
         self._last_supervision_at = 0.0
         self._supply_backoff = _supply_backoff_from_agent(self.runtime.agent)
+        if hasattr(self.runtime.agent, "__dict__"):
+            self.runtime.agent._background_supply_backoff = self._supply_backoff
         if supervision := getattr(self.scheduler_service, 'round_supervision', None):
             supervision.provider_ready_at = self._supply_backoff.next_attempt_at
         self._wake_retry_after: dict[str, float] = {}

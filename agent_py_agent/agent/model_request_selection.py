@@ -83,3 +83,33 @@ def request_owns_compact(agent: object, params: object) -> bool:
     host = _HOST.get()
     callback = getattr(host, "owns_compact", None)
     return callback is not None and callback(agent, params) is True
+
+
+def supply_turn(agent, params):
+    turn = getattr(_HOST.get(), "supply", None)
+    return turn if turn is not None and turn.eligible(agent, params) else None
+
+
+def record_background_success(agent, params):
+    if getattr(params, "source", "") == "background_main_agent":
+        from .conversation.background_supply_backoff import observe_background_sample
+
+        observe_background_sample(agent)
+
+
+def record_background_outage(agent, params, error):
+    # 只在实际探针或主采样仍绑定原模型时记录；不用后来重读的线程猜测失败线路。
+    if getattr(params, "source", "") == "background_main_agent":
+        bind_background_failure(agent, error)
+
+
+def bind_background_failure(agent, error):
+    from .conversation.background_supply_backoff import (
+        is_supply_outage,
+        supply_binding_key,
+        supply_route_key,
+    )
+
+    if not getattr(error, "supply_route_key", "") and is_supply_outage(error):
+        error.supply_route_key = supply_route_key(agent)
+        error.supply_binding_key = supply_binding_key(agent)

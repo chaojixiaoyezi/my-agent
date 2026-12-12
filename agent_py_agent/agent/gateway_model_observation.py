@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -11,10 +12,21 @@ from functools import partial
 from types import SimpleNamespace
 
 from .backends.decision_protocol import decision_json
+from .backends.errors import ProviderTransientError
+from .backends.provider_backoff import (
+    current_provider_retry_scope,
+    provider_gateway_retry_active,
+    provider_retry_plan,
+)
 from .command_catalog import system_slash_command_name
 from .common.cancellation import ToolCancelled
 from .contracts.idempotency import operation_id
 from .conversation import decision_service
+from .conversation.background_supply_backoff import (
+    alternate_supply_routes,
+    is_supply_outage,
+)
+from .conversation.channels import LOCAL_PRIVATE_CHANNELS
 from .conversation.decision_reach_counts import (
     CALLED,
     counted_material,
@@ -37,7 +49,21 @@ from .gateway_parts.request_binding import (
 )
 from .settings.decision_settings_projection import decision_point_mode_from_read
 from .settings.defaults import context_window_or_default
-from .settings.model_profiles import SelectedModelRead, execute_model_profile_operation
+from .settings.model_profiles import (
+    ModelProfileError,
+    SelectedModelRead,
+    execute_model_profile_operation,
+    model_catalog_generation,
+    selected_model_config,
+)
+from .settings.model_scope import (
+    activate_model_dependencies,
+    current_model_selection,
+    model_dependencies_scope,
+    model_selection_snapshot,
+    prepare_model_dependencies,
+)
+from .settings.thread_model_selection import _require_owner
 
 _RETAIN_CHOICES = {
     "retain_original": "沿用当前冻结模型。", "need_data": "缺少作出建议的资料。",
@@ -205,6 +231,7 @@ class GatewayModelObservation:
     writer: object | None = field(default=None, repr=False)
     adoption: object | None = field(default=None, repr=False)
     compact_recovery: object | None = field(default=None, repr=False)
+    supply: object | None = field(default=None, repr=False)
 
     # LLM: 宿主钩子只在原 Gateway 请求内存作用域存在；依赖退出晚于 Compact/收尾，任何异常均由原 caller 清理。
     # 函数用途: 包住本次执行并向原 core 暴露安全点，关闭时不读取任何额外状态。
@@ -440,3 +467,169 @@ def _cadence_gate(observation: GatewayModelObservation, thread: object, revision
         note_decision_reach(agent, "model_selection", STRUCTURE_UNCHANGED)
         return {"status": "skipped", "reason": STRUCTURE_UNCHANGED, "candidates_revision": revision}, None
     return None, SelectionStructureMemo(agent.home_paths, thread.thread_id, structure)
+
+
+# 前台首次采样断供：借用本人的另一条可用线路，不重开运行、不替用户保存选择。
+class ForegroundSupplyUnavailable(RuntimeError):
+    """只有原轮尚未产生业务输出或工具效果时，才可转成独立宿主答复。"""
+
+    def host_result(self):
+        from .agent_core.models import AgentRunResult
+
+        return AgentRunResult("", str(self), "host", 0, runtime_source="foreground_supply")
+
+
+def _supply_public_name(config, fallback):
+    from .common.log_redaction import redact_sensitive_text
+
+    value = str(config.model_name or "").strip()
+    # 型号允许任意透传；用户展示不接受网址、凭据、UUID、路径或 Markdown 控制字符。
+    if (not re.fullmatch(r"[\w .+()（）-]{1,100}", value)
+            or re.search(r"[a-fA-F0-9]{8}-[a-fA-F0-9-]{27}|[a-fA-F0-9]{32}|(?:\d+\.){3}\d+|\.[a-zA-Z]{2,}\b", value)
+            or (config.api_key and config.api_key in value) or redact_sensitive_text(value) != value):
+        return fallback
+    return value
+
+
+def foreground_supply(observer, conversation):
+    context = observer.context
+    request, agent = context.request, context.agent
+    channel = getattr(conversation.scope, "channel", "")
+    selection = current_model_selection(agent)
+    if (not selection or selection.selection_source != "thread" or selection.thread_id != conversation.thread_id
+            or selection.resolved_profile_id == "default" or request.get("kind") != "ask"
+            or channel not in LOCAL_PRIVATE_CHANNELS and channel != "feishu"
+            or request.get("system_task") or request.get("host_im_task_ack") or request.get("source") == "plugin"
+            or (request.get("metadata") or {}).get("plugin_execution_policy")
+            or gateway_request_is_active_turn_recovery(request, context.request_id)
+            or request.get("provider_transient_resume") or request.get("restart_resume")
+            or request.get("runtime_authority") or request.get("resume_context")
+            or observer.adoption is not None):
+        return None
+    return ForegroundSupply(context, selection, channel)
+
+
+class ForegroundSupply:
+    def __init__(self, context, selection, channel):
+        self.context = context
+        self.selection = selection
+        self.channel = channel
+        self.since = 0.0
+        self.original = self.alternate = ""
+        self.prefix = ""
+        self.sampled = False
+        self.history_ready = False
+
+    def eligible(self, agent, params):
+        return (not self.sampled and agent is self.context.agent and params.request_id == self.context.request_id
+                and params.source == "gateway" and params.context_scope == "conversation"
+                and not getattr(params, "delegated_read_only", False)
+                and (params.task_attributes or {}).get("conversation_thread_id") == self.selection.thread_id)
+
+    def unavailable(self):
+        from .scheduler.monitor_attention import clock_text
+
+        stop = ("在飞书私聊的进度卡片中选中对应分支，点「停止当前分支」，再点「确认停止」。"
+                if self.channel == "feishu" else "等本轮结束后，在这个会话的主界面按 Esc 停止活动的后台任务。")
+        other = f"备用模型（{self.alternate}）也连不上。" if self.alternate else ""
+        raise ForegroundSupplyUnavailable(
+            f"从 {clock_text(self.since)} 起，模型服务（{self.original}）一直连不上。{other}"
+            f"这条消息还没处理。等待模型恢复的后台任务会自动重试。要停止任务，{stop}"
+        ) from None
+
+    def before_probe(self, agent):
+        backoff = getattr(agent, "_background_supply_backoff", None)
+        if backoff is not None and not self.since:
+            self.since = backoff.active_outage_since(self.selection.thread_id, agent, time.time())
+            if self.since:
+                self._activate(agent)
+
+    def on_failure(self, agent, exc, params=None):
+        if not is_supply_outage(exc):
+            raise exc
+        if self.since:
+            self.unavailable()
+        plan = provider_retry_plan(exc)
+        if params is not None and provider_gateway_retry_active():
+            if not plan or not current_provider_retry_scope().retire_unanswered_call(plan):
+                raise exc
+        self.since = (plan and plan.first_failed_at) or time.time()
+        self._activate(agent, params)
+
+    def _activate(self, agent, params=None):
+        from .agent_core.model.selection_history import prepare_model_selection_history
+        from .agent_core.native_tool_protocol import select_tool_protocol
+        from .agent_core.tool_request_projection import candidate_input_modality_decision
+
+        self.original = _supply_public_name(agent.config, "本会话原模型")
+        selection = self.selection
+        try:
+            generation = model_catalog_generation(agent.home_paths)
+            view = execute_model_profile_operation(agent, "list", {}, thread_id=selection.thread_id,
+                                                   read_only=True, blocking=False)
+            routes = {row["id"]: row for row in alternate_supply_routes(view, selection.profile_id)}
+            allowed = _request_modality_filter(self.context, routes).applicable_profile_ids
+            for key in routes:
+                if key not in allowed:
+                    continue
+                config = selected_model_config(agent, profile_id=key)
+                deps = prepare_model_dependencies(agent, config)
+                if not deps:
+                    continue
+                thread = agent.conversation_store.threads.require(selection.thread_id)
+                _require_owner(agent, thread)
+                if (current_model_selection(agent) != selection or thread.model_selection_revision != selection.revision
+                        or thread.model_profile_id != selection.profile_id
+                        or generation != model_catalog_generation(agent.home_paths)):
+                    break
+                candidate = replace(model_selection_snapshot(thread, config), profile_id=key,
+                                    selection_source="foreground_fallback")
+                deps = replace(deps, selection=candidate)
+                if params is not None:
+                    with model_dependencies_scope(agent, deps):
+                        history = prepare_model_selection_history(agent, params, thread)
+                        if candidate_input_modality_decision(history, config.model_input_modalities).status != "applicable":
+                            continue
+                        self.alternate = _supply_public_name(config, "备用模型")
+                        protocol = select_tool_protocol(agent, run_id=params.run_id, request_id=params.request_id,
+                                                        runtime_snapshot=params.tool_runtime_snapshot)
+                if (generation != model_catalog_generation(agent.home_paths)
+                        or agent.conversation_store.threads.require(thread.thread_id).model_selection_revision != selection.revision):
+                    break
+                activate_model_dependencies(agent, deps, thread_id=thread.thread_id)
+                if params is not None:
+                    self._commit_history(params, replace(history, tool_protocol_snapshot=protocol))
+                    self.history_ready = True
+                self.alternate = _supply_public_name(config, "备用模型")
+                self.prefix = f"这个会话原来用的模型（{self.original}）现在连不上，这次先用 {self.alternate} 回答你。"
+                return
+        except ProviderTransientError as exc:
+            if not is_supply_outage(exc):
+                raise
+        except InterruptedError:
+            raise
+        except (OSError, ModelProfileError):
+            pass
+        self.unavailable()
+
+    def first_sample(self, agent, params):
+        if self.since and not self.history_ready:
+            from .agent_core.model.selection_history import prepare_model_selection_history
+            from .agent_core.tool_request_projection import candidate_input_modality_decision
+
+            thread = agent.conversation_store.threads.require(self.selection.thread_id)
+            history = prepare_model_selection_history(agent, params, thread)
+            if candidate_input_modality_decision(history, agent.config.model_input_modalities).status != "applicable":
+                self.unavailable()
+            self._commit_history(params, history)
+            self.history_ready = True
+
+    @staticmethod
+    def _commit_history(params, history):
+        from .agent_core.model.context_pressure import invalidate_provider_context_observation
+        from .agent_core.model.selection_history import commit_model_selection_history
+        from .settings.reasoning_effort import clear_next_call_reasoning_level
+
+        commit_model_selection_history(params, history)
+        clear_next_call_reasoning_level(params)
+        invalidate_provider_context_observation(params)

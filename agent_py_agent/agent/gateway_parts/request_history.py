@@ -182,6 +182,7 @@ def persist_gateway_assistant_result(
     conversation: request_context.GatewayConversationContext,
     result: object,
     host_notices: tuple[HostNotice, ...] = (),
+    *, supply_prefix: str = "",
 ):
     if is_silent_user_stop(result):
         persist_gateway_partial_result(context, conversation, result, gateway_status="interrupted")
@@ -235,6 +236,10 @@ def persist_gateway_assistant_result(
             persist_gateway_partial_result(context, conversation, result, end_reason="error", gateway_status="failed")
             _persist_gateway_assistant_commentaries(context, conversation, result)
             raise _unavailable_reply_error(context, conversation, result, "模型没有生成可安全交付的自然回复")
+    # 先判定模型正文可公开，再附宿主说明；不可把内部信号拼成正常回复或篡改模型原始历史。
+    if supply_prefix and public_content and outcome["status"] == "done":
+        result.response = public_content = supply_prefix + "\n" + public_content
+        channel_delivery["content"] = public_content
     channel_delivery["artifacts"] = _metadata_artifact_refs(
         getattr(result, "delivery_artifacts", None)
     )
