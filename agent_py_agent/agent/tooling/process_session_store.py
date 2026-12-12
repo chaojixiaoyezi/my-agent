@@ -363,7 +363,16 @@ def _listed_inode(entry: os.DirEntry) -> int | None:
         return None
 
 
-# LLM: 指纹取自跟随链接的 stat，与 read_text 解析同一目标；读前冻结可信，窗口内、读写交错或读失败都只返回不登记。
+def _listed_metadata(root: Path, name: str, dir_fd: int | None):
+    """只读普通单链接文件的元数据，支持时与本次列表共用目录描述符。"""
+    metadata = (os.stat(name, dir_fd=dir_fd, follow_symlinks=False) if dir_fd is not None
+                else os.lstat(os.path.join(root, name)))
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise ValueError("process record is not a regular single-link file")
+    return metadata
+
+
+# LLM: 指纹取自不跟随链接的元数据；读前冻结可信，窗口内、读写交错或读失败都只返回不登记。
 #   缺失文件与原逐条读取一样返回 None；其余 OSError/校验错误原样上抛，由扫描循环记为该文件的读取错误。
 #   inode 只由待通知读取在 60 秒核对期内传入：已结清、可信登记且目录项 inode 未变的文件免 stat 直接复用，
 #   待通知、新出现、被替换和读错的文件仍逐个核对；返回值第二项标记本条是否免核复用。
@@ -373,7 +382,7 @@ def _read_listed_record(
     name: str,
     previous: dict[str, tuple[tuple[int, ...], dict[str, object]]],
     current: dict[str, tuple[tuple[int, ...], dict[str, object]]],
-    *, inode: int | None = None, expected_digest: str | None = None,
+    *, inode: int | None = None, expected_digest: str | None = None, dir_fd: int | None = None,
 ) -> tuple[dict[str, object] | None, bool]:
     if expected_digest is not None:
         # SQLite 只提供位置；按原单条通知入口重读并核验身份，不复用上次目录正文。
@@ -385,13 +394,10 @@ def _read_listed_record(
     if inode is not None and cached is not None and cached[0][1] == inode and not _completion_pending(cached[1]):
         current[name] = cached
         return cached[1], True
-    path = os.path.join(root, name)  # 千级文件逐个 stat，避免每项构造 Path
     try:
-        before = os.stat(path)
+        before = _listed_metadata(root, name, dir_fd)
     except FileNotFoundError:
         return None, False
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError("process record is not a regular file")
     signature = cache_stat_signature(before)
     trusted = cache_entry_trustworthy(before.st_mtime_ns)
     if trusted and cached is not None and cached[0] == signature:
@@ -400,7 +406,7 @@ def _read_listed_record(
     record = read_process_record(root, name[:-len(".json")])
     if trusted and record is not None:
         try:
-            unchanged = cache_stat_signature(os.stat(path)) == signature
+            unchanged = cache_stat_signature(_listed_metadata(root, name, dir_fd)) == signature
         except OSError:
             unchanged = False
         if unchanged:
@@ -575,28 +581,35 @@ class ProcessSessionTransaction:
             scanned_at - previous.validated_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS)
         current: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
         reused_unverified = False
-        for name, inode in sorted(names):
+        dir_fd = open_directory_beneath(self.root, ()) if previous is not None and names and _STAT_BY_DIR_FD else None
+        try:
+            for name, inode in sorted(names):
+                if clock() >= deadline:
+                    raise ProcessSessionScanIncomplete("deadline")
+                try:
+                    if previous is None:
+                        record = self.load(Path(name).stem)
+                    else:
+                        record, unverified = _read_listed_record(
+                            self.root, name, previous.entries, current,
+                            inode=inode if skip_settled else None, dir_fd=dir_fd,
+                        )
+                        reused_unverified = reused_unverified or unverified
+                    if record is not None:
+                        records.append(record)
+                except RetiredProcessRecord:
+                    continue
+                except (OSError, TypeError, ValueError) as exc:
+                    report = process_session_error_report(exc, "process_session_store.validate", path=self.root / name)
+                    report["coverage"] = "partial"
+                    if self.reuse_listed_records:
+                        report["read_side_effects"] = "none"
+                    errors.append(report)
             if clock() >= deadline:
                 raise ProcessSessionScanIncomplete("deadline")
-            try:
-                if previous is None:
-                    record = self.load(Path(name).stem)
-                else:
-                    record, unverified = _read_listed_record(
-                        self.root, name, previous.entries, current, inode=inode if skip_settled else None)
-                    reused_unverified = reused_unverified or unverified
-                if record is not None:
-                    records.append(record)
-            except RetiredProcessRecord:
-                continue
-            except (OSError, TypeError, ValueError) as exc:
-                report = process_session_error_report(exc, "process_session_store.validate", path=self.root / name)
-                report["coverage"] = "partial"
-                if self.reuse_listed_records:
-                    report["read_side_effects"] = "none"
-                errors.append(report)
-        if clock() >= deadline:
-            raise ProcessSessionScanIncomplete("deadline")
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
         if previous is not None:
             self.listed_unverified = reused_unverified
             validated_at = previous.validated_at if reused_unverified else scanned_at

@@ -115,3 +115,34 @@ def test_active_projection_only_copies_nonterminal_records(listing, monkeypatch)
     assert store.list_records() == (_full(store), [])
     store.record_path("bg-first").unlink()
     assert store.list_records(active_only=True) == (expected[1:], [])
+
+
+@pytest.mark.skipif(not storage._STAT_BY_DIR_FD, reason="requires directory-relative metadata")
+def test_single_listing_fd_and_view_equivalence(listing, monkeypatch):
+    from agent_py_agent.agent.conversation import background_process_view as view
+
+    store, home, _ = listing
+    monkeypatch.setattr(view, "_managed_instance_still_live", lambda *_: True)
+    expected = _full(store)
+    original, observed = os.stat, []
+
+    def count(path, *args, **kwargs):
+        if str(path).endswith(".json") and kwargs.get("dir_fd") is not None:
+            observed.append((kwargs["dir_fd"], kwargs.get("follow_symlinks")))
+        return original(path, *args, **kwargs)
+
+    def check():
+        assert len(observed) >= len(expected)
+        assert len({fd for fd, _ in observed}) == 1 and all(follow is False for _, follow in observed)
+        observed.clear()
+
+    proxy = SimpleNamespace(**{**vars(os), "stat": count})
+    monkeypatch.setattr(storage, "os", proxy)
+    monkeypatch.setattr(view, "os", proxy)
+    assert store.list_records() == (expected, [])
+    check()
+    for _ in range(2):
+        result = view.list_background_processes(home, active_only=True)
+        assert result["projection_ok"] and result["total"] == len(expected)
+        assert [row["session_id"] for row in result["items"]] == ["bg-first", "bg-last"]
+        check()
