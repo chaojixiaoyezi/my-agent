@@ -81,12 +81,15 @@ def test_pinned_user_turn_preserves_due_wake_without_claim_churn(tmp_path, owner
     now = max(now, run["dispatch_after"])
     agent.scheduler_service.enqueue_ready_runs(now=now)
     thread = run["thread_id"]
-    with _foreground(store, thread):
+    with _foreground(store, thread) as holder:
         for step in range(3):
             assert scheduler.tick_thread(thread, now=now + step) == []
         pending = repo.get_active_run(run["run_id"])
         assert pending["claim_epoch"] == 0 and not pending["started_at"]
         assert thread not in scheduler.ready_thread_ids(now=now + 3)
+    # 车道已退出时任务仍钉住；同 Gateway 一样，由请求终态按原 claim 释放。
+    assert thread not in scheduler.ready_thread_ids(now=now + 4)
+    assert store.claims.finish({"thread_id": thread, "claim_id": holder["claim_id"], "status": "finished"})
     wake = store.wakes.pending_one(pending["wake_signal_id"])
     assert thread in scheduler.ready_thread_ids(now=now + 4)
     assert agent.scheduler_service.claim_wake(wake, now=now + 4).status == "claimed"
@@ -191,6 +194,7 @@ def test_supervision_commit_does_not_skip_due_phase(tmp_path, owner, monkeypatch
     service.enqueue_ready_runs(now=1000)
     second, _ = repo.create_job(SchedulerJobCreateRequest(
         name="另一计划", prompt="检查", thread_id=job["thread_id"], now=1100,
+        source_thread_id=job["source_thread_id"], creator=job["creator"],
         schedule={"kind": "every", "every_seconds": 60, "anchor_at": 1180, "timezone": "UTC"},
     ))
     entered, release = Event(), Event()
@@ -237,10 +241,12 @@ def test_released_due_covers_wait_and_execution_once(tmp_path, owner, start, end
     job = _interval(repo, job, 60, 60)
     service, scheduler = agent.scheduler_service, _background_scheduler(agent)
     thread = job["thread_id"]
-    with _foreground(agent.conversation_store, thread):
+    with _foreground(agent.conversation_store, thread) as holder:
         service.enqueue_ready_runs(now=1000)
         (run,) = _job_runs(repo, job["job_id"])
         assert scheduler.tick_thread(thread, now=start - 1) == []
+    assert agent.conversation_store.claims.finish({
+        "thread_id": thread, "claim_id": holder["claim_id"], "status": "finished", "now": start})
     assert thread in scheduler.ready_thread_ids(now=start)
     claim = _start_due(agent, run, start)
     at_start = repo.get_job(job["job_id"])["next_run_at"]
@@ -270,3 +276,67 @@ def test_first_interval_expires_before_next_slot(tmp_path, owner, seconds, grace
     (run,) = _job_runs(repo, job["job_id"])
     assert run["scheduled_for"] == next_slot
     assert run["thread_id"] in _background_scheduler(agent).ready_thread_ids(now=next_slot)
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("holder", ["admitted", "pinned", "user_input"])
+def test_foreground_outside_local_registry_keeps_original_wake(tmp_path, owner, holder):
+    import json
+    from dataclasses import asdict
+
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.gateway_parts.queue_service import (
+        claim_request,
+        ensure_gateway_folders,
+    )
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id
+    from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
+
+    agent, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, 60, 60)
+    agent.config.enable_tools = False
+    agent.backend = _Backend()
+    agent.delivery_service = _RetryDelivery()
+    agent.delivery_service.status = "sent"
+    store, scheduler = agent.conversation_store, _background_scheduler(agent)
+    agent.scheduler_service.enqueue_ready_runs(now=1000)
+    (run,) = _job_runs(repo, job["job_id"])
+    thread = run["thread_id"]
+    if holder == "admitted":
+        paths = gateway_paths(agent)
+        ensure_gateway_folders(paths)
+        request = paths.inbox / "opening.json"
+        request.write_text(json.dumps({
+            "id": request.stem, "prompt": "继续", "conversation": {"thread_id": thread},
+            REQUEST_OWNER_KEY: asdict(owner_identity_from_owner_id(agent.home_paths.owner_id)),
+        }), encoding="utf-8")
+        active = claim_request(paths, request)
+        assert active is not None
+    else:
+        # 直接走持久车道，模拟另一个进程或恢复时没有进程内登记的前台。
+        pinned = holder == "pinned"
+        active = store.claims.acquire({
+            "thread_id": thread, "task_id": "gateway:opening" if pinned else "foreground",
+            "reason": "gateway_foreground_turn" if pinned else "user_input",
+            "recover_same_task_only": pinned, "now": 999, "lease_seconds": 3600,
+        })
+        assert active
+    ready = thread in scheduler.ready_thread_ids(now=1000)
+    epochs = []
+    for step in range(4):
+        reports = scheduler.tick_thread(thread, now=1000 + step)
+        pending = repo.get_active_run(run["run_id"])
+        assert not reports and pending and not pending["started_at"]
+        epochs.append(pending["claim_epoch"])
+    assert (ready, epochs) == (False, [0] * 4)
+    if holder == "admitted":
+        active.path.replace(paths.done / active.path.name)
+    else:
+        assert store.claims.finish({"thread_id": thread, "claim_id": active["claim_id"],
+                                    "status": "finished", "now": 1004})
+    assert thread in scheduler.ready_thread_ids(now=1005)
+    scheduler.tick_thread(thread, now=1005)
+    rows, errors = repo.history(job_id=job["job_id"])
+    assert not errors and [(r["run_id"], r["status"]) for r in rows] == [(run["run_id"], "done")]
+    assert len(agent.backend.prompts) == 1
