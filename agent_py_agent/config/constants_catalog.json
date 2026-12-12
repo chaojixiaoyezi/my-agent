@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2018,
+  "count": 2028,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -858,6 +858,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "常量用途: 每个根一次审批目录扫描最多看的条目数；没扫完就记为读不出，不当作没有审批。"
+    },
+    {
+      "name": "_LESSON_REPORT_MAX_BYTES",
+      "file": "agent_py_agent/agent/agent_core/orchestration/tools/list_agents.py",
+      "value": 16777216,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单次点名补读的任务结果文件上限，过大时明确标记无法核实，不把半段正文交给模型。"
     },
     {
       "name": "_MAX_ASSOCIATION_NODES_COUNT",
@@ -4220,12 +4228,28 @@
       "description": "展示与恢复共用同一时窗。"
     },
     {
+      "name": "COMPLETION_LESSON_COUNT",
+      "file": "agent_py_agent/agent/contracts/subagent_completion.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "每个孩子交回的经验预览最多包含的条数。"
+    },
+    {
       "name": "DEFAULT_VISIBLE_SUBAGENT_COMPLETION_COUNT",
       "file": "agent_py_agent/agent/contracts/subagent_completion.py",
       "value": 12,
       "unit": "个",
       "category": "其它",
       "description": "默认在结果里展示的已完成子代理条数；太多会把结果摘要撑长。"
+    },
+    {
+      "name": "_COMPLETION_LESSON_CHARS",
+      "file": "agent_py_agent/agent/contracts/subagent_completion.py",
+      "value": 300,
+      "unit": "字符",
+      "category": "其它",
+      "description": "每条经验预览的字符上限，完整正文保留在任务结果。"
     },
     {
       "name": "_TOOL_FAILURE_HALT_LIST_COUNT",
@@ -4514,6 +4538,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。"
+    },
+    {
+      "name": "_SUPPLY_NOTICE_AFTER_SECONDS",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 1800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "从本轮首次失败起，达到连续失败次数且满半小时才提醒。"
+    },
+    {
+      "name": "_SUPPLY_NOTICE_FAILURE_COUNT",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 6,
+      "unit": "个",
+      "category": "其它",
+      "description": "提醒前同一线路至少连续遇到多少次临时供应故障。"
     },
     {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",
@@ -4866,6 +4906,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "工具引用清单最多保留 24 条：限制 compact 引用体积。"
+    },
+    {
+      "name": "CONTROL_RETRY_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/conversation/control_commands.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "普通终端明确拒收后的总重试期限，与网关原窗口切换的恢复期限一致。"
     },
     {
       "name": "_SETTING_VALUE_MAX_CHARS",
@@ -6492,6 +6540,22 @@
       "description": "单条命令帧最大 4 MiB：足够承载大工具输出，又防止无界消息撑爆内存。"
     },
     {
+      "name": "_CONTROL_FULL_AUDIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "即使目录一直静置也重新核验所有控制回执的间隔。"
+    },
+    {
+      "name": "_CONTROL_RECHECK_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 128,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每根可单独复核的控制回执数量上限，超出时保留完整扫描。"
+    },
+    {
       "name": "_CONTROL_RETENTION_MAX_CURSORS",
       "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
       "value": 32,
@@ -6745,7 +6809,7 @@
       "value": 10.0,
       "unit": "秒",
       "category": "其它",
-      "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
+      "description": "普通请求从入车道计时。停止票据保留原有界队列席位，处理器的取锁预算在出队时开始。"
     },
     {
       "name": "PARKED_CLOSE_JOIN_SECONDS",
@@ -7418,6 +7482,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "SQLite 收尾时终态投影索引允许保留的日志大小。"
+    },
+    {
+      "name": "_RECOVERY_FULL_AUDIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "目录即使静置也必须重新开始完整发现的最长间隔。"
     },
     {
       "name": "MAX_PUSH_BYTES",
@@ -15100,6 +15172,22 @@
       "description": "Gateway 客户端套接字操作允许采用的最小超时值。"
     },
     {
+      "name": "ACTIVE_TURN_RETRY_INITIAL_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "重试",
+      "description": "活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试"
+    },
+    {
+      "name": "ACTIVE_TURN_RETRY_MAX_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合"
+    },
+    {
       "name": "GATEWAY_SERVICE_COMMAND_TIMEOUT_SECONDS",
       "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
       "value": 30.0,
@@ -15154,22 +15242,6 @@
       "unit": "个",
       "category": "其它",
       "description": "折叠输出保留预览 12 行"
-    },
-    {
-      "name": "ACTIVE_TURN_RETRY_INITIAL_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/tui_actions.py",
-      "value": 0.25,
-      "unit": "秒",
-      "category": "重试",
-      "description": "活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试"
-    },
-    {
-      "name": "ACTIVE_TURN_RETRY_MAX_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/tui_actions.py",
-      "value": 3.0,
-      "unit": "秒",
-      "category": "重试",
-      "description": "活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合"
     },
     {
       "name": "INPUT_RECEIPT_EXPANDED_ITEM_COUNT",
@@ -15874,6 +15946,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。"
+    },
+    {
+      "name": "_EMPTY_DEADLINE_RETRY_CAP_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "未领取工作就耗尽时限时最多等四个普通节拍，避免将暂不可证的空页延后到完整空载上限。"
     },
     {
       "name": "_GATEWAY_VIEW_MARKS_MAX_COUNT",
