@@ -8,7 +8,7 @@ import errno
 import hashlib
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -1119,6 +1119,17 @@ class ToolExposure:
     model_visible: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class ToolDeclaration:
+    """只在本次组装中持有 handler 和它刚读出的声明，动态属性下轮重读。"""
+
+    handler: Any
+    model_spec: ToolModelSpec | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model_spec", getattr(self.handler, "model_spec", None))
+
+
 @dataclass(frozen=True)
 class ToolRuntime:
     """One immutable binding of model definition, policy and business handler."""
@@ -1128,13 +1139,15 @@ class ToolRuntime:
     handler: Any = field(compare=False, repr=False)
     availability: ToolAvailability = field(default_factory=ToolAvailability.ready)
     exposure: ToolExposure = field(default_factory=ToolExposure)
+    _declaration: InitVar[ToolDeclaration | None] = field(default=None, kw_only=True)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, _declaration: ToolDeclaration | None) -> None:
         self.model_spec.assert_schema_hash()
         _validate_runtime_policy(self.model_spec, self.runtime_policy)
-        handler_name = str(
-            getattr(getattr(self.handler, "model_spec", None), "name", "") or ""
-        ).strip()
+        # 直接构造或后续 replace 仍要核对实际 handler，不能沿用上一份绑定。
+        declared = (_declaration.model_spec if _declaration is not None and _declaration.handler is self.handler
+                    else getattr(self.handler, "model_spec", None))
+        handler_name = str(getattr(declared, "name", "") or "").strip()
         if handler_name and handler_name != self.model_spec.name:
             raise ValueError(
                 f"tool handler/model name mismatch: {handler_name} != {self.model_spec.name}"
