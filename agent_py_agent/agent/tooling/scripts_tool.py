@@ -1054,6 +1054,11 @@ def _runtime_error_message(
         return f'脚本输出超限："{script_id}" 标准输出/错误超过 1 MiB 被截断并判为失败。请只输出精简关键结果。'
     if code == "SCRIPT_CLEANUP_ERROR":
         return f'脚本进程清理未确认："{script_id}" 退出后子进程树未能完全核实退出，请先核实外部状态，禁止盲目重跑。'
+    if code == "SCRIPT_RESULT_UNAVAILABLE":
+        failure = escalation.get("execution_error") or {}
+        cause = str(failure.get("message") or failure.get("exception_type") or code)[:300]
+        stage = "投递受理" if escalation.get("effect_basis") == "delivery_unverified" else "宿主处理"
+        return f'脚本 "{script_id}" 已启动，{stage}时出错（{cause}）。请先核实业务结果和投递状态，勿直接重跑。'
     if code == "DATASOURCE_MISSING":
         return f'脚本关联的数据源缺失："{script_id}" 绑定的旧数据源不可用，脚本未启动。请核查数据源配置或改写脚本。'
     if code == "DATASOURCE_EMPTY":
@@ -1334,11 +1339,9 @@ def execute_fixed_script(
         err_tail = _rfield(raw_res, "stderr_tail", None)
         if err_tail is None:
             err_tail = str(_rfield(raw_res, "stderr_preview", "") or "")
-        started = bool(_rfield(raw_res, "started", False))
-        if not started and _rfield(raw_res, "phase", "") in ("started", "finalize", "terminal"):
-            started = exit_code is not None or ok
-        elif not started and (ok or exit_code is not None):
-            started = True
+        started = _rfield(raw_res, "started")
+        if started is None:
+            started = ok or exit_code is not None or _rfield(raw_res, "phase") in ("started", "finalize")
         cleanup_failed = bool(_rfield(raw_res, "cleanup_failed", False))
         escalation = _rfield(raw_res, "escalation_context", {})
         escalation = escalation if isinstance(escalation, dict) else {}
@@ -1367,14 +1370,15 @@ def execute_fixed_script(
                 [lease.credential_ref for _t, lease in lease_entries],
             )
 
-        if ok:
-            effect_outcome = "confirmed"
-        elif not started:
-            effect_outcome = "not_started"
-        elif cleanup_failed:
-            effect_outcome = "unknown"
-        else:
-            effect_outcome = "failed"
+        # 进程已回收不能证明外部效果。仅旧执行器缺少裁决时才从有限事实补全。
+        effect_outcome = _rfield(raw_res, "effect_outcome")
+        if not effect_outcome:
+            if ok:
+                effect_outcome = "confirmed"
+            elif not started:
+                effect_outcome = "not_started"
+            else:
+                effect_outcome = "unknown" if cleanup_failed else "failed"
 
         run_result = ScriptRunResult(
             ok=ok,
@@ -1447,14 +1451,17 @@ def execute_fixed_script(
                 **cancelled_details,
             }
         raise
-    except (CredentialInputError, SandboxUnavailable) as exc:
-        return _format_credential_prestart_error(
-            exc,
-            failed_target=targets[0] if targets else "",
-            cred_ref=str(explicit_credential_ref or (lease_entries[0][1].credential_ref if lease_entries else "")),
-        )
-    except Exception as exc:  # noqa: BLE001 - 启动前未预期异常统一转为明确未启动结果，避免降级为 OUTCOME_UNKNOWN
+    except Exception as exc:  # noqa: BLE001 - 先取原尝试的回执，不能按异常类型倒推未启动
         launch_id = str(getattr(exc, "launch_id", "") or "")
+        result = getattr(exc, "script_result", None)
+        if result is not None and _rfield(result, "launch_id") == launch_id:
+            return _project_raw_result(result)
+        if isinstance(exc, (CredentialInputError, SandboxUnavailable)):
+            return _format_credential_prestart_error(
+                exc,
+                failed_target=targets[0] if targets else "",
+                cred_ref=str(explicit_credential_ref or (lease_entries[0][1].credential_ref if lease_entries else "")),
+            )
         if getattr(exc, "error_code", "") or getattr(exc, "code", ""):
             return _format_credential_prestart_error(
                 exc,

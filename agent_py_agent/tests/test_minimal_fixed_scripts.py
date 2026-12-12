@@ -440,8 +440,23 @@ def test_precise_prestart_and_runtime_errors_never_mask_as_outcome_unknown(tmp_p
     # Distinct error codes across the 4 pre-start error categories
     assert len({missing_cred.error_code, unknown_script.error_code, bad_inputs.error_code, no_ctx.error_code}) == 4
 
-    # 5. Started script non-zero exit on host tool-call path must NOT mask as TOOL_OPERATION_OUTCOME_UNKNOWN
-    failed_run = _tool(space, "scripts", {"action": "run", "script_id": "step_fail_probe"})
+    # 已启动且可出站，未声明副作用时非零退出不能证明业务没有生效。
+    uncertain = _tool(space, "scripts", {"action": "run", "script_id": "step_fail_probe"})
+    details = uncertain.metadata["handler_details"]
+    assert not uncertain.ok and uncertain.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"
+    assert uncertain.reported_error_code == details["error_code"] == "SCRIPT_EXIT_NONZERO"
+    assert uncertain.effect_outcome == details["effect_outcome"] == "unknown" and not uncertain.retryable
+    assert details["started"] is True and details["exit_code"] == 2 and details["cleanup_failed"] is False
+    assert details["escalation_context"]["effect_basis"] == "undetermined"
+    assert "fetch_invoices" in details["stderr"] and "fetch_invoices" in details["error_message"]
+
+    # 独立的只读脚本运行同一段代码，仍须给出原始非零退出和确定失败。
+    store = ScriptStore(owner_home)
+    store.save_script(
+        AssetDescriptor("read_only_probe", "script", "步骤探针", metadata={"effects": "read_only"}),
+        store.get_script("step_fail_probe")["code"],
+    )
+    failed_run = _tool(space, "scripts", {"action": "run", "script_id": "read_only_probe"})
     assert not failed_run.ok
     assert failed_run.error_code == "SCRIPT_EXIT_NONZERO"
     assert failed_run.error_code != "TOOL_OPERATION_OUTCOME_UNKNOWN"

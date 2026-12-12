@@ -2089,7 +2089,7 @@ class ScriptRunner:
         delivery_receipts = []
         batch, envelope_parsed, output_dir, output_artifacts = None, False, '', ()
         delivery_unverified = False
-        cancelled: ToolCancelled | None = None
+        propagate: Exception | None = None
         teardown: list[dict] = []
         try:
             inputs = payload({} if inputs is None else inputs)
@@ -2137,12 +2137,7 @@ class ScriptRunner:
         except ToolCancelled as exc:
             # 取消必须继续上抛（调用方据此停止），但先按同一份回执装配记下阶段、清理与回收事实；
             #   _execute 的 finally 已回收进程组，_prepare 退出已关 FD 并清 scratch。
-            cancelled = exc
-            delivery_unverified = getattr(exc, 'delivery_admission_unverified', False) is True
-            cleanup = capture.get('cleanup_error', cleanup)
-            exit_code = capture.get('exit_code', exit_code)
-            error = 'CANCELLED'
-            execution_error = {'exception_type': type(exc).__name__, 'message': str(exc)}
+            propagate = exc
             teardown = list(capture.get('teardown_errors', ()))
         except (SandboxUnavailableError, SandboxUnavailable, CredentialInputError) as exc:
             if isinstance(exc, SandboxUnavailable) and not capture.get('started'):
@@ -2150,8 +2145,10 @@ class ScriptRunner:
                 exc.stage = getattr(exc, 'stage', 'sandbox_prepare')
                 exc.effect_outcome = getattr(exc, 'effect_outcome', 'not_started')
                 exc.next_action = getattr(exc, 'next_action', '请恢复宿主系统沙箱后重试；脚本未启动。')
-            _stamp_launch_id(exc, launch_id)
-            raise
+            if not capture.get('started'):
+                _stamp_launch_id(exc, launch_id)
+                raise
+            propagate = exc
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if has_cred and not capture.get('started') and not isinstance(
                 exc, (_EntrypointMissing, _HistorySnapshotMissing, AssetDisabledError, ScriptInputTransportError, RunOutError)
@@ -2162,6 +2159,8 @@ class ScriptRunner:
             cleanup = capture.get('cleanup_error', cleanup)
             exit_code = capture.get('exit_code', exit_code)
             error = capture.get('error_code') or ('SCRIPT_CLEANUP_ERROR' if cleanup else 'SCRIPT_CONFIGURATION_ERROR')
+            if delivery_unverified:
+                error = 'SCRIPT_RESULT_UNAVAILABLE'
             if isinstance(exc, _EntrypointMissing):
                 error = 'ENTRYPOINT_MISSING'
             if isinstance(exc, _HistorySnapshotMissing):
@@ -2177,21 +2176,28 @@ class ScriptRunner:
             if isinstance(exc, RunOutError):
                 execution_error.update(exc.diagnostics())
         except Exception as exc:
-            # 本层不转成回执的其它异常原样上抛，只补本次 launch_id。
-            _stamp_launch_id(exc, launch_id)
-            raise
+            if not capture.get('started'):
+                _stamp_launch_id(exc, launch_id)
+                raise
+            # 进程已启动，先沿正常回执路径保留退出、清理与投递事实，再上抛原异常。
+            propagate = exc
         finally:
             if batch is not None and not batch.published:
                 try:
                     batch.discard()
                 except RunOutError as exc:
-                    # 取消在途时归档清理失败只记拆除诊断，终态仍是 CANCELLED。
-                    if cancelled is not None:
+                    if propagate is not None:
                         teardown.append({'stage': 'run_out_discard', 'path_role': 'run_out_batch',
                             'exception_type': type(exc).__name__, 'errno': getattr(exc, 'errno', None), 'message': str(exc)})
                     else:
                         error = exc.error_code
                     stderr += '\n归档清理失败: ' + str(exc)
+        if propagate is not None:
+            delivery_unverified = getattr(propagate, 'delivery_admission_unverified', False) is True
+            cleanup = capture.get('cleanup_error', cleanup)
+            exit_code = capture.get('exit_code', exit_code)
+            error = 'CANCELLED' if isinstance(propagate, ToolCancelled) else 'SCRIPT_RESULT_UNAVAILABLE'
+            execution_error = {'exception_type': type(propagate).__name__, 'message': str(propagate)}
         if cleanup:
             stderr += '\n进程组清理失败: ' + cleanup['message']
         output, stdout, stderr, cleanup, execution_error, inputs, sources, teardown = redact_datasource_values(
@@ -2275,11 +2281,10 @@ class ScriptRunner:
             ]
             self._last_credential_telemetries = telemetries
             self._last_credential_telemetry = telemetries[0]
-        if cancelled is not None:
-            # 取消不是脚本失败，不计入资产摘要；同一异常对象带上本次完整回执原样上抛，取消信号不被吞成普通结果。
-            _stamp_launch_id(cancelled, launch_id)
-            _stamp_attribute(cancelled, 'script_result', result)
-            raise cancelled
+        if propagate is not None:
+            _stamp_launch_id(propagate, launch_id)
+            _stamp_attribute(propagate, 'script_result', result)
+            raise propagate
         if record_summary:
             _record_summary(self.owner_home, result)
         return result
