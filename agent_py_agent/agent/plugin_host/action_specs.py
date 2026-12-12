@@ -227,6 +227,8 @@ def action_specs():
 # 函数用途: 查找一个动作的规范合同。
 def action_spec(action: str) -> ActionSpec:
     if not isinstance(action, str) or action not in action_specs():
+        if isinstance(action, str) and action.startswith("business."):
+            raise HostAPIError("TOOL_RETIRED", 410, message="业务空间宿主动作已移除，未执行。请改用普通会话并核对当前可用动作。")
         raise HostAPIError("UNSUPPORTED_ACTION")
     return action_specs()[action]
 

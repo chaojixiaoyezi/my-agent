@@ -111,6 +111,22 @@ def test_request_with_retired_space_reports_not_started_unless_it_had_started(ow
         assert "没有执行" in response["user_error"] and "重新发送" in response["user_error"]
 
 
+def test_leaf_aliases_are_retired_not_grants():
+    retired = ["business_spaces_list", "business_tasks_submit", "business_artifacts_get"]
+    assert len(RETIRED_BUSINESS_TOOLS) == 88 and set(retired) <= RETIRED_BUSINESS_TOOLS
+    assert normalize_tool_grants([*retired, "business_tasks_submit:submit", "business_other"]) == ["business_other"]
+
+
+def test_plugin_retired_action_has_specific_guidance():
+    with pytest.raises(HostAPIError) as result:
+        action_spec("business.spaces.list")
+    assert result.value.code == "TOOL_RETIRED" and result.value.status == 410
+    assert "普通会话" in str(result.value)
+    with pytest.raises(HostAPIError) as result:
+        action_spec("other.unknown")
+    assert result.value.code == "UNSUPPORTED_ACTION"
+
+
 def test_orphan_switches_are_not_advertised(tmp_path):
     retired = {"side_questions_enabled", "custom_tools_enabled", "ops_remote_update_enabled",
                "acp_bridge_enabled", "acp_bridge_agents", "web_terminal_enabled", "notify_delivery_enabled"}

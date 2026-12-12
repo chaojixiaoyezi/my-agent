@@ -140,12 +140,6 @@ def _capture_snapshot(home, config, scope, capability, *, live_policy=None, thre
                 "route_origin": {"channel": scope.channel, "chat_id": scope.conversation_id,
                                  "thread_id": thread.thread_id if thread is not None else "",
                                  "message_id": str(scope.metadata.get("message_id") or ""), "owner_id": str(home.owner_id)}}
-    if getattr(scope, "metadata", None) and isinstance(scope.metadata, dict):
-        if scope.metadata.get("space_id"):
-            snapshot["space_id"] = str(scope.metadata["space_id"])
-        target_agent = scope.metadata.get("target_agent_id") or scope.metadata.get("background_agent_id")
-        if target_agent:
-            snapshot["target_agent_id"] = str(target_agent)
     return snapshot
 
 

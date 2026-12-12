@@ -34,7 +34,7 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
                 'reason': reason,
                 'effect_outcome': getattr(exc, 'effect_outcome', 'not_started'),
                 'error_message': str(exc) or reason,
-                'next_action': 'rebind_or_remove_stale_scheduled_business_context',
+                'next_action': '旧计划未继续，请确认是否在普通会话重新建立计划或保持停用。',
             },
             ensure_ascii=False,
         )

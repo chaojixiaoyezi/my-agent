@@ -113,8 +113,34 @@ def _create_v1(values):
     return {**({"batch_summary": summary} if summary else {}), "items": output}
 
 
+# 只匹配原登记的完整叶名，不按前缀封锁其它工具；旧名只解释退役，不能恢复授权。
 RETIRED_BUSINESS_TOOLS = frozenset({
     "business_spaces", "business_space", "business_execution", "business_activity",
     "business_assets_versions_accept", "read_business_asset",
+    *"""
+    business_agent_tree_get business_approvals_decide business_approvals_get business_approvals_list
+    business_artifacts_get business_artifacts_list business_assets_get business_assets_list
+    business_assets_register business_assets_unlink business_assets_versions_add business_assets_versions_list
+    business_background_agents_create business_background_agents_get business_background_agents_list
+    business_background_agents_messages_send business_background_agents_model_get
+    business_background_agents_model_set business_background_agents_restore business_background_agents_resume
+    business_background_agents_retire business_background_agents_suspend business_background_agents_update
+    business_changes_get business_controllers_ensure business_controllers_get business_events_list
+    business_executions_cancel business_executions_get business_executions_list business_interfaces_bind
+    business_interfaces_get business_interfaces_list business_interfaces_resolve business_interfaces_unbind
+    business_interfaces_update business_logs_read business_messages_list business_model_profiles_list
+    business_operations_get business_permissions_get business_policies_apply business_policies_get
+    business_policies_preview business_sessions_space_get business_sessions_space_set business_spaces_archive
+    business_spaces_capabilities_resolve business_spaces_create business_spaces_get business_spaces_list
+    business_spaces_packages_attach business_spaces_packages_catalog business_spaces_packages_detach
+    business_spaces_packages_list business_spaces_packages_preview business_spaces_packages_reorder
+    business_spaces_packages_set business_spaces_restore business_spaces_update business_spaces_usage_list
+    business_subagents_cancel business_subagents_get business_subagents_list business_subagents_messages_send
+    business_subscriptions_create business_subscriptions_get business_subscriptions_list
+    business_subscriptions_pause business_subscriptions_remove business_subscriptions_resume
+    business_subscriptions_update business_system_capabilities business_tasks_assign business_tasks_cancel
+    business_tasks_follow_up business_tasks_get business_tasks_list business_tasks_submit
+    business_tool_calls_get business_tool_calls_list business_usage_get
+    """.split(),
 })
 RETIRED_BUSINESS_TOOL_GUIDANCE = "业务空间和后台团队工具已移除，操作未执行。请在普通会话中继续，并用 tool_search 查询当前可用工具。"

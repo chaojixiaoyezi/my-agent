@@ -687,7 +687,7 @@
       "agent_py_agent.agent.gateway_parts.loop_health",
       "agent_py_agent.agent.gateway_parts.main_activity",
       "agent_py_agent.agent.gateway_parts.managed_owner_runtime",
-      "agent_py_agent.agent.gateway_parts.managed_workspace_submit",
+      "agent_py_agent.agent.gateway_parts.managed_portal",
       "agent_py_agent.agent.gateway_parts.memory_candidate_control",
       "agent_py_agent.agent.gateway_parts.memory_candidate_review",
       "agent_py_agent.agent.gateway_parts.model_control_cards",

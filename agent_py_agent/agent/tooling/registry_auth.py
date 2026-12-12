@@ -18,7 +18,7 @@ def _parse_action_ceiling_token(item: str) -> tuple[str, str] | None:
     return tool, action
 
 
-# LLM: 单一授权来源独立归一；保留显式空集合与目录只读语义，旧业务叶工具展开为裸域工具加单动作上界，孤立 tool:action 令牌不授予任何权限。
+# LLM: 单一授权来源独立归一；保留显式空集合与目录只读语义，已退役的旧工具和叶别名不授予权限，孤立 tool:action 令牌不授予任何权限。
 # 函数用途: 将原始授权项规范化为“裸工具名 + 精确动作上界令牌”的有序去重列表。
 def normalize_tool_grants(tools: list[str]) -> list[str]:
     if not tools:
