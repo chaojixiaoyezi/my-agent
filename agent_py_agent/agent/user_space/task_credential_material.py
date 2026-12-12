@@ -339,16 +339,85 @@ class HostCredentialUse:
         return self._redaction
 
     @contextmanager
-    def _bound_run_params(self) -> Iterator[Any]:
+    def _bound_run_params(self, params=None) -> Iterator[Any]:
         existing = getattr(self._agent, "_current_run_params", None)
-        if existing is not None or self._params is None:
-            yield existing if existing is not None else self._params
+        params = self._params if params is None else params
+        if existing is not None or params is None:
+            yield existing
             return
-        self._agent._current_run_params = self._params
+        self._agent._current_run_params = params
         try:
-            yield self._params
+            yield params
         finally:
             self._agent._current_run_params = None
+
+    def script_http_handler(self):
+        # RPC 线程不会自动继承当前 RunParams。只传递身份，授权仍逐次从宿主复核。
+        from ..runtime_context import bind_run_scope, snapshot_run_scope
+
+        state = snapshot_run_scope(self._agent)
+        params = getattr(self._agent, "_current_run_params", None)
+
+        def invoke(call, lease, material, *, network, effects, cancel):
+            with bind_run_scope(self._agent, state), self._bound_run_params(params):
+                try:
+                    lease.verify_before_attempt(material=material)
+                    return self._script_http(call, lease, material, network=network, effects=effects, cancel=cancel)
+                except CredentialInputError as exc:
+                    return {"error_code": exc.code, "message": f"{exc} 请用 request_credentials 查询当前卡片。"}
+
+        return invoke
+
+    def _script_http(self, call, lease, material, *, network, effects, cancel):
+        """固定脚本复用受管 HTTP 请求构造、逐跳检查、认证和响应脱敏。"""
+        from copy import copy
+        from urllib.parse import urljoin, urlsplit
+
+        from ..contracts.gates.network_safety import NetworkEgressPolicy
+        from ..tooling.models import ToolHandlerOutcome
+        from .task_credential_http import credential_authenticated_request
+
+        def _error(code, message):
+            return {"error_code": code, "message": message}
+
+        agent = self._agent
+        web = copy(agent.tools.tools["web_fetch"])
+        if network is not None:
+            web.network_egress_policy = NetworkEgressPolicy.from_record(network)
+            if web.network_egress_policy is None:
+                return _error("NETWORK_ACCESS_DISABLED", "出站权限不可读，未发送。请核对空间权限。")
+        base = urlsplit(material.target_url)._replace(path="/", query="", fragment="").geturl()
+        path = call["path_or_url"]
+        if not isinstance(path, str) or not path.strip():
+            return _error("TOOL_INVALID_ARGUMENTS", "缺少请求路径，未发送。请提供相对路径或同源 URL。")
+        url = urljoin(base, path)
+        if credential_origin(url) != material.origin:
+            return _error("CREDENTIAL_BINDING_INVALID", "不能跨站或降级，未发送。请用相对路径或卡片同源 URL。")
+        request = web._request_parts({"url": url, "credential_ref": material.credential_ref,
+            "method": call["method"], "headers": call.get("headers"), "body": call.get("body")}, "auto", web.max_chars)
+        # 后续只读策略在这里按 effects 和规范化后的 request.method 裁决。
+        if any(key.lower() in {"host", "content-length", "transfer-encoding", "connection",
+                               "proxy-authorization", "cookie", "authorization", "upgrade"} for key in request.headers):
+            return _error("TOOL_INVALID_ARGUMENTS", "未发送。请删除自填的认证、路由和传输头，由宿主设置。")
+
+        def authenticate(ref, raw, send):
+            def checked_send(outbound):
+                cancel.raise_if_cancelled()
+                lease.verify_before_attempt(material=material)
+                return send(outbound)
+
+            return credential_authenticated_request(agent, ref, raw, send=checked_send,
+                                                     credential_use=self, expected_material=material)
+
+        web.credential_authenticator = authenticate
+        response = web._fetch_raw_request(request, credential_use=self)
+        if isinstance(response, ToolHandlerOutcome):
+            if response.error_code == "ARTIFACT_TOO_LARGE":
+                return _error(response.error_code, f"{response.output}。请求已发送，请分页获取。")
+            return _error(response.error_code, f"{response.output} {response.next_action}"[:2048])
+        headers = {k: v for k, v in response.headers.items()
+                   if k.lower() not in {"set-cookie", "set-cookie2", "content-encoding", "transfer-encoding"}}
+        return {"status": response.status, "headers": headers, "body": response.body}
 
     def session_scope(self) -> dict[str, object]:
         inactive = {
@@ -646,7 +715,9 @@ def classify_credential_exception(
         code = str(exc.code or "CREDENTIAL_INPUT_UNAVAILABLE")
         eff = str(exc.effect_outcome or effect_outcome)
         raw_stage = str(exc.stage or default_stage)
-        if code == "TOOL_INVALID_ARGUMENTS":
+        if code == "NETWORK_DISABLED":
+            next_action = "请确认本次脚本允许联网并取得网络授权后重试。离线运行请移除凭据和网络请求。"
+        elif code == "TOOL_INVALID_ARGUMENTS":
             if tool_name == 'scripts':
                 next_action = ('请用 scripts(action="run", script_id=原脚本ID, credentials=["https://<目标系统地址>"])；'
                                'credentials 传非空系统 URL 或别名数组，勿传空串或明文。')

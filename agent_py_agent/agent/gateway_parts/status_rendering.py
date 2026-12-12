@@ -1172,7 +1172,8 @@ def render_drain_progress(phase: str | None = None) -> str:
              "exiting": "正在核对后台任务和写入结果"}.get(phase)
     if not stage:
         return ""
-    return f"网关{stage}。下次启动会自动续办未完成的记忆整理和可恢复任务，结果不明的操作不会自动重做。"
+    return (f"网关{stage}。若取消排空，原进程会继续处理记忆整理和可恢复任务。"
+            "若完成交接，启动后会自动续办。结果不明的操作不会自动重做。")
 
 
 def render_background_roots(rows: list[dict[str, object]], *, preserve_host_paths: bool = False) -> list[str]:

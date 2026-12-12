@@ -110,7 +110,7 @@ def _single_group_snapshot_agent(agent: object):
 
 # LLM: 解密前在原owner/origin选择实际凭据并只查一次成员；401写实际引用/代次，选择事实无秘密，GET/HEAD至多原会话刷新。
 # 函数用途: 执行当前允许的认证请求，群按本人优先选账号，保存真实失败及净化值，写请求不重放。
-def credential_authenticated_request(agent, reference, request, *, send, credential_use=None):
+def credential_authenticated_request(agent, reference, request, *, send, credential_use=None, expected_material=None):
     capability = capability_config_for_agent(agent)
     if capability is None or not capability.im_task_credentials_enabled:
         raise ValueError('私人凭据认证未启用')
@@ -194,6 +194,13 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
                 target_url=request.url,
                 expected_generation=expected_generation,
             ) as material:
+                if expected_material is not None and (
+                    material.credential_ref != expected_material.credential_ref
+                    or material.generation != expected_material.generation
+                    or material.origin != expected_material.origin
+                ):
+                    raise CredentialInputError("CREDENTIAL_BINDING_INVALID", "本轮卡片已更换，请重新绑定后再运行。",
+                                               stage="credential_use", effect_outcome="not_started")
                 values = dict(material.values)
                 effective_ref = str(material.credential_ref)
                 effective_scope = str(material.access_scope)

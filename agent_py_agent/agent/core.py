@@ -1676,6 +1676,7 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
 
     agent.tools.register(FeishuAuthTool(agent))
     if (web_tool := agent.tools.tools.get("web_fetch")) is not None:
+        web_tool.network_agent = agent
         web_tool.credential_resolver = lambda ref, url: credential_headers(agent, ref, url)
         from .user_space.task_credential_http import credential_authenticated_request
 

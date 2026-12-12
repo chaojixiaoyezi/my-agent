@@ -148,6 +148,7 @@ class WebFetchTool(BaseTool):
         self._allowed_private_hosts = tuple(deps.allowed_private_hosts)
         self._allowed_private_hosts_provider = deps.allowed_private_hosts_provider
         # Layer 3：registry 按本次 boundary 写入请求副本的 owner 出站策略；None 表示不施加 owner 出站层。
+        self.network_agent = None
         self.network_egress_policy: NetworkEgressPolicy | None = None
         self._extra_private_hosts: tuple[str, ...] = ()
         self.allow_private_resolution = deps.allow_private_resolution
@@ -245,6 +246,19 @@ class WebFetchTool(BaseTool):
 
         每个重定向跳也调本函数重新过网关,故内网/metadata 跳转会被拒。
         """
+        policy = self.network_egress_policy
+        owner = ""
+        if self.network_agent is not None:
+            from ..contracts.gates.network_safety import cap_network_egress
+            from ..user_space.owner_policy import owner_network_scope
+
+            enabled, live = owner_network_scope(self.network_agent)
+            if not enabled:
+                return PinResult(None, ToolHandlerOutcome("web_fetch", False,
+                    "当前空间网络已关闭或授权不可读，未发请求。请核对网络授权。", error_code="NETWORK_ACCESS_DISABLED"))
+            if live is not None:
+                owner = self.network_agent.home_paths.owner_id or "local/main"
+                policy = cap_network_egress(live, policy) if policy is not None and policy != live else live
         dns_error = ""
         try:
             host = (urlsplit(url).hostname or "").lower().strip("[]").rstrip(".")
@@ -257,7 +271,9 @@ class WebFetchTool(BaseTool):
             host, literal_ip, resolved = "", "", ()
         previous = resolved_by_host.get(host, ()) if resolved_by_host is not None and host else ()
         err = self.network_safety_error(
-            "web_fetch", url, lambda _h: resolved, self._network_safety_settings(previous_resolved_ips=previous)
+            "web_fetch", url, lambda _h: resolved,
+            replace(self._network_safety_settings(previous_resolved_ips=previous),
+                    egress_policy=policy, http_owner=owner)
         )
         if err is not None:
             if dns_error:

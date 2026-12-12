@@ -850,6 +850,41 @@ def _resolve_staging_network_scope(owner_home, network_enabled, network_egress):
     raise refusal
 
 
+@contextmanager
+def _credential_socket_directory():
+    if sys.platform != "linux":
+        with tempfile.TemporaryDirectory(prefix="cr-") as root:
+            yield Path(root)
+        return
+
+    # bwrap 会重挂 /tmp；与出站代理共用选址，避免在持久用户临时区留下挂载点。
+    from ..attempt.egress_broker import EgressUnavailable, _default_socket_root
+
+    try:
+        directory = _default_socket_root()
+    except EgressUnavailable as exc:
+        refusal = SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.reason}")
+        refusal.inner_code = exc.reason
+        refusal.next_action = "脚本未启动。请恢复宿主 /dev/shm 或 XDG_RUNTIME_DIR 的写入权限后重试。"
+        raise refusal from exc
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
+
+
+def require_script_credential_network(enabled, access):
+    if enabled and access:
+        return
+    from ..user_space.task_credential_storage import CredentialInputError
+
+    reason = ('当前空间或上级权限已关闭网络' if not enabled else '本次运行或脚本访问范围未开放网络')
+    raise CredentialInputError(
+        'NETWORK_DISABLED', f'{reason}，无法使用卡片，脚本未启动。',
+        stage='runtime_gate', effect_outcome='not_started',
+    )
+
+
 def _network_sandbox_refusal(reason):
     """只接受系统出站边界；外层 Seatbelt 的存在无法证明外层网络策略。"""
     refusal = SandboxUnavailableError(f'SANDBOX_UNAVAILABLE: {reason}')
@@ -877,7 +912,7 @@ def _environment(metadata, folder, input_json, *, host_credential_env_names=froz
     environment = scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names)
     # 不继承另一运行或操作者环境伪造的工作上下文；只有本启动器可注入当前冻结值。
     for key in tuple(environment):
-        if key.startswith('MY_AGENT_SCRIPT_INPUT_') or key in (
+        if key.startswith(('MY_AGENT_SCRIPT_INPUT_', 'MY_AGENT_CREDENTIAL_RPC_')) or key in (
                 'MY_AGENT_SCRIPT_WORK_CONTEXT_JSON', 'MY_AGENT_SCRIPT_WORK_CONTEXT_FILE', 'MY_AGENT_RUN_OUT',
                 'MY_AGENT_SCRIPT_WATERMARK_JSON', 'MY_AGENT_SCRIPT_DATA_DIR',
                 'MY_AGENT_DATA_SOURCES_JSON', 'MY_AGENT_DATASOURCE_RUNTIME_MANIFEST', 'MY_AGENT_DATASOURCE_RUNTIME_SECRET',
@@ -1209,7 +1244,10 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))['process_start_ms'] += (running - launching) * 1000
                     deadline, error = time.monotonic() + run_timeout, ''
                     birth, natural_exit = '', False
+                    cancel_rpc = None
                     try:
+                        if start_rpc := capture.pop('start_rpc', None):
+                            cancel_rpc = start_rpc(process.pid)
                         birth = capture_owned_process_birth(process.pid)
                         # Linux 只绑定本次启动的精确 procfs 身份，弱文本指纹不能补建准入范围。
                         if os.name == 'posix' and (sys.platform == 'darwin'
@@ -1229,6 +1267,8 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                                 break
                             time.sleep(0.01)
                     finally:
+                        if cancel_rpc is not None:
+                            cancel_rpc()
                         capture['error_code'] = error
                         if os.name == 'nt' and natural_exit:
                             # Windows 普通直执行的原名额只承载 Popen。本次没有发树终止命令或观察作业对象。
@@ -1847,6 +1887,7 @@ class ScriptRunner:
         folder = staging_root
         capture['scratch_folder'] = folder
         cred_stack = ExitStack()
+        rpc_socket = None
         cred_files: list = []
         cancelling: ToolCancelled | None = None
         # 出站规划持有路由租约：脚本进程组由 _execute 回收后，在本上下文退出时释放。
@@ -1860,7 +1901,10 @@ class ScriptRunner:
             entrypoint = safe_path(folder, metadata.get('entrypoint', 'main.py'))
             write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
                                       metadata['code'], file_mode=0o700)
-            requested_network = not offline_test and _network_access(metadata, network_access) and self.network_enabled
+            access = not offline_test and _network_access(metadata, network_access)
+            if has_cred:
+                require_script_credential_network(self.network_enabled, access)
+            requested_network = access and self.network_enabled
             egress = plan_sandbox_egress(network_egress, network_access=requested_network)
             net_allowed = egress.network_access
             if egress.fact:
@@ -1887,6 +1931,8 @@ class ScriptRunner:
             env = _environment(metadata, folder, input_json,
                 host_credential_env_names=self.host_credential_env_names, work_context=context,
                 drawer_dir=drawer_dir)
+            if not net_allowed:
+                env['MY_AGENT_CREDENTIAL_RPC_NETWORK_DISABLED'] = '1'
             if target is not None:
                 env['MY_AGENT_RUN_OUT'] = str(folder / 'run_out')
             sdk_root = Path(__file__).resolve().parents[2]
@@ -1909,6 +1955,7 @@ class ScriptRunner:
                 )
 
                 hidden_paths = tuple(dict.fromkeys((*hidden_paths, credential_staging_root())))
+                rpc_targets = {}
                 cred_files_map: dict[str, str] = {}
                 lease_materials: list[tuple[ScriptCredentialLease, object]] = []
                 for idx, (target_key, lease) in enumerate(cred_entries):
@@ -1935,7 +1982,19 @@ class ScriptRunner:
                     lease_materials.append((lease, material))
                     map_key = target_key or str(getattr(material, 'origin', '') or lease.credential_ref)
                     if map_key:
+                        rpc_targets[map_key] = (lease, material)
                         cred_files_map[map_key] = str(cf.env_path)
+                from .credential_rpc import credential_rpc
+
+                rpc_stack = cred_stack.enter_context(ExitStack())
+                capture['close_rpc'] = rpc_stack.close
+                socket_root = rpc_stack.enter_context(_credential_socket_directory())
+                rpc_socket, capture['start_rpc'] = rpc_stack.enter_context(credential_rpc(
+                    rpc_targets, folder, network_egress, script_effects(metadata), env, socket_root=socket_root))
+                if interpreter != 'python3':
+                    python, runtime_read_roots = _interpreter_runtime('python3')
+                    env.update(PYTHONPATH=str(sdk_root.parent), PYTHONSAFEPATH='1', PYTHONDONTWRITEBYTECODE='1',
+                               PATH=str(Path(python).parent) + os.pathsep + env.get('PATH', os.defpath))
                 env[CREDENTIAL_FILE_ENV] = str(cred_files[0].env_path)
                 env[CREDENTIAL_FILES_ENV] = json.dumps(cred_files_map, ensure_ascii=False)
                 capture['cred_material'] = lease_materials[0][1]
@@ -1948,8 +2007,9 @@ class ScriptRunner:
             applied_sandbox = False
             exact_read_scope = self.read_scope_mode == 'exact'
             system_read_roots = system_read_roots_for_platform() if exact_read_scope and sys.platform in ('darwin', 'linux') else ()
-            if exact_read_scope and interpreter == 'python3':
-                runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(executable))
+            if exact_read_scope and (interpreter == 'python3' or rpc_socket):
+                runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(
+                    executable if interpreter == 'python3' else python))
             drawer_check()
             if exact_read_scope:
                 _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, sdk_root),
@@ -1986,6 +2046,8 @@ class ScriptRunner:
                     network_access=net_allowed,
                     deny_gateway_ports=denied_ports if net_allowed else (),
                     credential_file=first_cred_file,
+                    credential_rpc=rpc_socket,
+                    restrict_process_info=True,
                     egress_route=egress.route,
                 ))
                 if _can_apply_sandbox(sandbox, strict=self.strict_sandbox or has_cred):
@@ -2042,8 +2104,9 @@ class ScriptRunner:
                 command = sandbox.build_argv(command)
                 if len(cred_files) > 1:
                     command = _apply_extra_credential_sandbox_rules(command, cred_files)
-                if sys.platform == 'linux' and interpreter == 'python3':
-                    command = _linux_python_loader_argv(command, env, executable, runtime_read_roots)
+                if sys.platform == 'linux' and (interpreter == 'python3' or rpc_socket):
+                    command = _linux_python_loader_argv(
+                        command, env, executable if interpreter == 'python3' else python, runtime_read_roots)
             timings['directory_discovery_ms'] += (time.monotonic() - clock) * 1000
             yield metadata, (command, str(child_cwd), env, input_json, timeout)
         except ToolCancelled as exc:
@@ -2131,8 +2194,12 @@ class ScriptRunner:
                 try:
                     exit_code, stdout, stderr, error, cleanup = _execute(*execution, capture)
                 finally:
-                    if drawer is not None:
-                        error, stdout, stderr = drawer.finish(capture, error, stdout, stderr)
+                    try:
+                        if close_rpc := capture.pop('close_rpc', None):
+                            close_rpc()
+                    finally:
+                        if drawer is not None:
+                            error, stdout, stderr = drawer.finish(capture, error, stdout, stderr)
                 scratch_folder = Path(capture.get('scratch_folder') or execution[1])
                 if capture.get('run_out_target') is not None and not error and exit_code == 0 and not cleanup:
                     capture['phase'] = 'finalize'

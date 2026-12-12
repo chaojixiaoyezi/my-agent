@@ -83,10 +83,12 @@ def test_memory_verbs_load_writable_tool_without_model_settings(call):
     ("get_goal", ("省略 target_run_id", "不用列子代理")),
     ("manage_models", ("profiles", "available=true", "按 model_name 去重")),
     ("remember", ("明确要记住", "用 add 提交", "预览确认")),
-    ("memory_search", ("项目名", "命中就回答")),
-    ("channel_messages", ("status 只查读取权限", "勿试发")),
+    ("memory_search", ("项目名", "命中就回答", "无需翻目录或重存记忆")),
+    ("channel_messages", ("status 只查读取权限", "当前会话已知的飞书发送能力",
+                          "无需查看其他会话或远端节点", "勿试发")),
     ("task_progress", ("当前会话的待办", "没有未完成项就回答", "不用查目标或监控")),
-    ("request_credentials", ("仅有别名无法核实", "未获授权也不能判定不存在", "不发卡")),
+    ("request_credentials", ("只有别名先用 list 看本空间账本", "匹配后用 status 核实可用性",
+                             "未获授权也不能判定不存在", "不发卡、不申请、不展示账号内容")),
 ])
 def test_tool_guidance_matches_read_and_write_boundaries(agent, name, guidance):
     spec = agent.tools.tools[name].model_spec

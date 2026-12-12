@@ -766,7 +766,7 @@ def _report_unsuccessful_drain(drain: dict, pid: int) -> None:
             if "background_commit_in_flight" in reasons:
                 hint += "正在保存后台任务的进度。"
             if "background_curator_future_unsettled" in reasons:
-                hint += "记忆整理仍在进行，下次启动会自动续办未完成的部分。"
+                hint += "原进程会继续处理未完成的记忆整理。"
         print(f'排空已取消{detail}，尚未开始服务收尾；原进程仍存活，未更新。{hint}', file=sys.stderr)
     else:
         print('排空未完整确认，未更新；原实例可能已进入不可逆收尾或退出。请用 my-agent gateway status 核验，'

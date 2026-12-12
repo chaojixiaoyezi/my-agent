@@ -62,6 +62,7 @@ class NetworkSafetySettings:
     previous_resolved_ips: Iterable[str] = ()
     # Layer 3：本次调用 owner 的出站策略（宿主下发）；None 表示无 owner 层，原闸逐字节不变。
     egress_policy: NetworkEgressPolicy | None = None
+    http_owner: str = ""
 
 
 # LLM: G6 仅用结构化端口状态和逐目标本机探针；N/A 不查，未知端口只拒已确认本机地址。
@@ -79,6 +80,7 @@ class NetworkSafetyFacts:
     gateway_port_source: str = "none"
     local_address_probe: LocalAddressProbe | None = None
     egress_policy: NetworkEgressPolicy | None = None
+    http_owner: str = ""
 
 
 # LLM: 无 owner 出站策略时直接走原闸（逐字节不变）；有策略时 owner allow 中与本端口相符的条目先并入私网授权，
@@ -96,6 +98,9 @@ def evaluate_network_safety_gate(facts: NetworkSafetyFacts) -> GateDecision:
     grants = _egress_private_grants(policy, port)
     if grants:
         facts = replace(facts, allowed_private_hosts=(*_string_items(facts.allowed_private_hosts), *grants))
+    # 受管 HTTP 的私网判定只由 egress_decision 执行，保留原闸的元数据、重绑定和 Gateway 检查。
+    if facts.http_owner:
+        facts = replace(facts, allow_private_resolution=True)
     decision = _evaluate_baseline_network_safety_gate(facts)
     if not decision.allowed:
         return decision
@@ -951,7 +956,9 @@ def _owner_egress_gate(facts: NetworkSafetyFacts, policy: NetworkEgressPolicy, d
     egress = egress_decision(
         host, port, policy, resolved_ips=resolved,
         allowed_private_hosts=_string_items(facts.allowed_private_hosts),
-        allow_private_resolution=bool(facts.allow_private_resolution),
+        allow_private_resolution=not facts.http_owner and bool(facts.allow_private_resolution),
+        block_loopback=bool(facts.http_owner and facts.http_owner != "local/main"),
+        loopback_grants=_string_items(facts.allowed_private_hosts),
         allow_benchmark_resolution=bool(facts.allow_benchmark_resolution),
         gateway_ports=facts.gateway_ports, gateway_port_state=facts.gateway_port_state,
         local_address_probe=facts.local_address_probe,
