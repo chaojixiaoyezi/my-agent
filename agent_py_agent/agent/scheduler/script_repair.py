@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 
+from .pre_script import DRAWER_FAILURES
+
 # 只在原调度模型片内绑定。不得用模型参数、同名脚本或最新一轮来推断领取身份。
 _REPAIR_CLAIM = ContextVar('scheduler_script_repair_claim', default=None)
 
@@ -49,6 +51,8 @@ def needs_decision(run):
 
 
 def _script_started(details):
+    if details.get('error_code') in DRAWER_FAILURES:
+        return True
     return details.get('started', details.get('exit_code') is not None) is True
 
 
@@ -63,7 +67,9 @@ def clear_repair(job):
 def repair_question(job, run):
     script_id, details = script_failure(run)
     reason = '运行出错'
-    if details.get('error_line'):
+    if details.get('error_code') in DRAWER_FAILURES:
+        reason = DRAWER_FAILURES[details['error_code']]
+    elif details.get('error_line'):
         reason = f"执行失败（{details['error_code']}：{details['error_line'][:160]}）"
     elif details.get('exit_code') is not None:
         reason += f"（退出码 {details['exit_code']}）"

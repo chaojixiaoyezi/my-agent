@@ -29,6 +29,16 @@ from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
 
 _BROKEN = 'raise SystemExit(3)\n'
 _FIXED = 'print("", end="")\n'
+_LEAK = '''
+import json, os, pathlib
+with open(os.environ["MY_AGENT_CREDENTIAL_FILE"]) as f:
+    pathlib.Path("cursor").write_text(json.load(f)["values"]["secret"])
+'''
+_LARGE = '''
+with open("cursor", "wb") as f:
+    f.seek(9 * 1024 * 1024)
+    f.write(b"1")
+'''
 
 
 class _Recorder(EchoBackend):
@@ -68,7 +78,7 @@ def _foreground(space):
 
 
 @pytest.mark.parametrize(('case', 'kind'), [
-    *((case, kind) for case in ('pre', 'fixed') for kind in ('user', 'main')),
+    *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete') for kind in ('user', 'main')),
     ('pause', 'user'),
 ])
 def test_script_repair_through_scheduler(tmp_path, kind, case):
@@ -76,8 +86,12 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
     agent = space.agent
     repo = agent.scheduler_repository
     home = agent.home_paths.owner_home_dir
+    targets = []
+    if case in ('quarantine', 'incomplete'):
+        spaces._submit(space, spaces.PORTAL, secret=spaces._secret(kind, 'repair'))
+        targets.append(spaces.PORTAL)
     thread = _foreground(space)
-    broken = _BROKEN
+    broken = {'quarantine': _LEAK, 'incomplete': _LARGE}.get(case, _BROKEN)
     if case == 'fixed':
         ScriptStore(home).save_script(AssetDescriptor('probe', 'script', '巡检', metadata={'effects': 'read_only'}), broken)
         target, _ = resolve_execution_target(agent, {'kind': 'script', 'asset_id': 'probe'})
@@ -88,12 +102,12 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
             asset_change=MonitorAssetChange(description='固定脚本巡检')))[0]['job_id']
     else:
         _save_script(space, 'probe', broken)
-        job_id = _create_monitor(space, 'probe')
+        job_id = _create_monitor(space, 'probe', targets)
     spaces._release(space)
     channels = agent.delivery_service = _RetryDelivery()
     channels.status = 'sent' if kind == 'user' else 'not_applicable'
     agent.scheduler_service.monitor_jitter_window_seconds = 0
-    fixed = 'print(\'{"ok":true}\')\n' if case == 'fixed' else _FIXED
+    fixed = {'fixed': 'print(\'{"ok":true}\')\n', 'incomplete': 'open("cursor", "w").write("1")\n'}.get(case, _FIXED)
     model = agent.backend = _Recorder(fixed)
     runtime = BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': runtime.store,
@@ -115,7 +129,8 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
     assert not errors and len(history) == 1, (errors, len(history), len(model.prompts))
     row = history[0]
     assert row['status'] == 'failed' and job['consecutive_failures'] == 1
-    assert row['error_code'] == 'SCRIPT_EXIT_NONZERO'
+    assert row['error_code'] == {'quarantine': 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED',
+                                 'incomplete': 'SCRIPT_DRAWER_SCAN_INCOMPLETE'}.get(case, 'SCRIPT_EXIT_NONZERO')
     assert any('ASSET_CHANGE_APPROVAL_REQUIRED' in p for p in model.prompts)
     draft = get_draft(home, 'script', 'probe')
     assert draft and blob_get(home, draft['code_sha256']) == fixed.encode()
@@ -125,6 +140,10 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
     assert ScriptStore(home).get_script('probe')['code'] == broken
     question, = messages()
     assert all(word in question for word in ('同意修改', '以后自动修', '先暂停'))
+    if targets:
+        assert '账号密码' in question and 'cursor' not in question
+        assert ('已隔离' if case == 'quarantine' else '无法确认') in question
+        assert not any(s in question or s in ''.join(model.prompts) for s in space.secrets)
     count = len(model.prompts)
     tick()
     assert len(model.prompts) == count and messages() == [question]

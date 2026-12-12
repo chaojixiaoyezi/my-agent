@@ -9,6 +9,11 @@ from dataclasses import replace
 _STDOUT_MAX_BYTES = 8192
 # 交给模型的报错尾部最多保留的字节数（按 UTF-8 计）。
 _STDERR_MAX_BYTES = 2048
+DRAWER_FAILURES = {
+    "SCRIPT_DRAWER_CREDENTIAL_QUARANTINED": "把账号密码写进了本地文件，文件已隔离",
+    "SCRIPT_DRAWER_QUARANTINE_FAILED": "把账号密码写进了本地文件，尚未确认隔离成功",
+    "SCRIPT_DRAWER_SCAN_INCOMPLETE": "保存的文件没能检查完，无法确认是否含有账号密码",
+}
 _STATUSES = frozenset({"started", "quiet", "output", "failed", "interrupted"})
 
 
@@ -76,6 +81,16 @@ def pre_script_block(script_id: str, observation: dict) -> str:
     lines = [f"\n\n[先跑脚本 {script_id} 的结果]"]
     if observation.get("exit_code") is not None:
         lines.append(f"退出码：{observation['exit_code']}")
+    if reason := DRAWER_FAILURES.get(observation.get("error_code")):
+        lines.append(f"错误：{observation['error_code']}，脚本{reason}。")
+        # 隔离时宿主已用脱敏诊断替换子进程输出。检查不完整时仍可能是原输出，不转述。
+        if observation["error_code"] != "SCRIPT_DRAWER_SCAN_INCOMPLETE" and observation.get("stderr_tail"):
+            lines.append("错误输出（末尾）：\n" + str(observation["stderr_tail"]))
+        lines.append(
+            "脚本出错了。只用 scripts view 检查代码，改为只保存必要的少量进度，不存账号密码。"
+            "不要打开这些文件或重跑业务。用 scripts save 提交修改，暂存后由系统询问用户。"
+        )
+        return "\n".join(lines)
     if observation.get("error_code"):
         lines.append(f"错误：{observation['error_code']} {observation.get('error_message') or ''}".rstrip())
     elif observation.get("error_message"):
