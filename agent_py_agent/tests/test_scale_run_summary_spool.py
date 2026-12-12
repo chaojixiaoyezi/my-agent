@@ -443,11 +443,11 @@ def test_captured_old_completion_stays_in_old_lifecycle(tmp_path, monkeypatch, k
 def test_summary_snapshot_portable_branch(tmp_path, monkeypatch, kind, summary_transaction_layer):
     from agent_py_agent.agent.assets import script_store
     from agent_py_agent.agent.common import nofollow_fs
-    from agent_py_agent.agent.workflows import run_list_index
+    from agent_py_agent.agent.workflows import run_summary_index
     store, get = asset(tmp_path, kind)
     module = script_store
     connections = []
-    connect = run_list_index.sqlite3.connect
+    connect = run_summary_index.sqlite3.connect
 
     def counted_connect(*args, **kwargs):
         connections.append(True)
@@ -456,9 +456,9 @@ def test_summary_snapshot_portable_branch(tmp_path, monkeypatch, kind, summary_t
     # 此合同验证portable只读快照，不把无dirfd能力借给后续strict私有SQLite写事务。
     with monkeypatch.context() as portable:
         portable.setattr(nofollow_fs, '_supports_dir_fd', lambda: False)
-        portable.setattr(run_list_index, '_supports_dir_fd', lambda: False)
+        portable.setattr(run_summary_index, '_supports_dir_fd', lambda: False)
         portable.setattr(module, '_supports_dir_fd', lambda: False, raising=False)
-        portable.setattr(run_list_index.sqlite3, 'connect', counted_connect)
+        portable.setattr(run_summary_index.sqlite3, 'connect', counted_connect)
         selected = store._summary_snapshot('sample')
         assert not connections
     assert (selected['id'] if kind == 'script' else selected.descriptor.id) == 'sample'
