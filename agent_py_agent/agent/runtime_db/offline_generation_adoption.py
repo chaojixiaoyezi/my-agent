@@ -1824,6 +1824,26 @@ def verify_and_settle_release_activation(
     return updated
 
 
+def reconcile_activation_state(
+    state_path: Path | None,
+    current_link_path: Path | None,
+) -> dict[str, Any] | None:
+    """若 current 已发布兼容候选但最终回执结清被中断，则核验实际 current 并幂等完成。"""
+    if state_path is None or current_link_path is None:
+        return None
+    ctx = _load_prior_context(state_path, current_link_path=current_link_path)
+    if ctx["payload"] is None:
+        return None
+    if ctx["reconciled_current"] is not None:
+        return verify_and_settle_release_activation(
+            state_path,
+            current_link_path=current_link_path,
+            candidate_release=ctx["reconciled_current"],
+            release_version=str(ctx["reconciled_current"].get("version") or ""),
+        )
+    return ctx["payload"]
+
+
 def record_activation_publication_failure(
     state_path: Path | None,
     *,
@@ -1924,6 +1944,7 @@ __all__ = [
     "discover_runtime_db_targets",
     "inspect_release_identity",
     "load_adoption_receipt",
+    "reconcile_activation_state",
     "record_activation_publication_failure",
     "record_adoption_discovery_error",
     "verify_and_settle_release_activation",
