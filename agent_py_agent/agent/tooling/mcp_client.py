@@ -96,9 +96,6 @@ _SAFE_ENV_KEYS = frozenset(
     {"PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "TMPDIR"}
 )
 
-# server env 里键名命中这些子串时，日志只打 ``<redacted>``，不打值。
-_SECRET_ENV_HINT = re.compile(r"(?:token|key|secret|password|passwd|pwd|auth|credential)", re.IGNORECASE)
-
 # 全局 mcp_servers 条目的调用者身份凭据模式：off（缺省，环境与原行为一致）或 owner_readonly（只读解析绑定 owner 本人）。
 HOST_IDENTITY_OWNER_READONLY = "owner_readonly"
 _HOST_IDENTITY_MODES = frozenset({"off", HOST_IDENTITY_OWNER_READONLY})
@@ -124,19 +121,6 @@ def sanitize_credentials(text: str) -> str:
         redacted_marker="[REDACTED]",
         redact_assignment_labels=True,
     )
-
-
-# LLM: 日志只显示公开环境值，插件设置整个对象均属私有，不能仅按内部字段名猜哪些是密钥。
-# 函数用途: 隐藏显式凭证和插件私有设置，保留无敏感内容的环境诊断。
-def redact_env_for_log(env: dict[str, str] | None) -> dict[str, str]:
-    """构造一个可安全落日志的 env 视图：疑似 secret 的键值打成 ``<redacted>``。"""
-    safe: dict[str, str] = {}
-    for key, value in (env or {}).items():
-        if _SECRET_ENV_HINT.search(str(key)) or str(key) == "MY_AGENT_PLUGIN_SETTINGS":
-            safe[str(key)] = "<redacted>"
-        else:
-            safe[str(key)] = str(value)
-    return safe
 
 
 # LLM: 默认继承先擦除宿主准确凭据来源；显式 env 属原受管 MCP/native 配置授权，仍按原合同单独叠加，不接受工具参数透传。

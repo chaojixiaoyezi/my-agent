@@ -132,7 +132,9 @@ def test_registry_numbers_instances_and_treats_reappearing_ids_as_new():
     assert registry.observe_listing([7, 8]) == [] and registry.ref_for(7) == "win:b00t:1" and registry.ref_for(8) == "win:b00t:2"
     assert registry.observe_listing([8]) == ["win:b00t:1"], "消失的窗口被遗忘并返回其引用"
     assert registry.observe_listing([8, 7]) == [] and registry.ref_for(7) == "win:b00t:3", "同一 XID 再出现算新实例"
-    assert registry.native_for("win:b00t:3") == 7 and registry.native_for("win:b00t:1") is None and registry.instance_of(9) is None
+    assert registry.native_for("win:b00t:3") == 7 and registry.native_for("win:b00t:1") is None
+    with pytest.raises(KeyError):
+        registry.ref_for(9)
 
 
 def test_store_keeps_a_bounded_ring_per_window_and_evicts_by_recency():

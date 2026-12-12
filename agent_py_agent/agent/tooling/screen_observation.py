@@ -48,9 +48,8 @@ from .screen_ui_candidates import (
     sanitize_label,
 )
 
-# 观察载荷里的固定取值：坐标空间、目标类型
+# 观察载荷里的固定取值：坐标空间
 OBSERVATION_SPACE = "screen_points"
-WINDOW_TARGET_KIND = "window"
 # type_into_candidate 一次最多输入的字符数（超了整次拒绝、不截断：截一半输进去的是错误内容）
 TYPE_INTO_TEXT_MAX_CHARS = 500
 # 点击后最多等多久让控件拿到焦点（拿不到就 focus_not_acquired，不输入）
@@ -557,7 +556,7 @@ def _clip_region(region: object, buffer: PixelBuffer) -> tuple[int, int, int, in
 __all__ = [
     "CLICK_ACTION", "OBSERVATION_SCREENSHOT_KEY", "OBSERVATION_SCREENSHOT_MAX_BYTES", "OBSERVATION_SCREENSHOT_MAX_WIDTH_PX",
     "OBSERVATION_SCREENSHOT_MIN_WIDTH_PX", "OBSERVATION_SPACE", "OCR_ROLE", "SCREEN_REGION_CAPTURE", "TYPE_ACTION", "TYPE_INTO_FOCUS_POLL_SECONDS",
-    "TYPE_INTO_FOCUS_WAIT_SECONDS", "TYPE_INTO_TEXT_MAX_CHARS", "UI_SCAN_FAILED_REASON", "WINDOW_IMAGE_CAPTURE", "WINDOW_TARGET_KIND",
+    "TYPE_INTO_FOCUS_WAIT_SECONDS", "TYPE_INTO_TEXT_MAX_CHARS", "UI_SCAN_FAILED_REASON", "WINDOW_IMAGE_CAPTURE",
     "ObservationError", "ScreenCapture", "ScreenObserver", "TextRegion", "WindowInfo", "captured_geometry", "check_typed_text", "click_point", "covering_scale",
     "encode_png_rgb", "observation_screenshot", "point_in_rect", "rect_contains", "rects_intersect", "sanitize_label", "scale_pixel_buffer", "window_rect",
 ]

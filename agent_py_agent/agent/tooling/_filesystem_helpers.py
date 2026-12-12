@@ -868,13 +868,3 @@ def _unique_strings(values: list[str]) -> list[str]:
 
 def _text(value: object) -> str:
     return str(value or "").strip()
-
-
-def _is_under_any_root(path: Path, roots: list[Path]) -> bool:
-    for root in roots:
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False

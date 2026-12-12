@@ -87,10 +87,6 @@ class WindowInstanceRegistry:
         self._instances = {native_id: self._instances.get(native_id) or self._allocate() for native_id in present}
         return gone
 
-    # 函数用途: 已登记窗口的实例号，没登记返回 None。
-    def instance_of(self, native_id: object) -> int | None:
-        return self._instances.get(native_id)
-
     # 函数用途: 已登记窗口的稳定引用 win:<boot>:<instance>；未登记抛 KeyError。
     def ref_for(self, native_id: object) -> str:
         return f"win:{self.boot}:{self._instances[native_id]}"

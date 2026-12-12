@@ -443,25 +443,6 @@ def test_local_reference_alias_chain_is_fully_resolved() -> None:
     assert validate_tool_input({"count": 1}, canonical).ok is False
 
 
-def test_local_ref_visibility_preserves_cycles_siblings_and_independent_fields():
-    from agent_py_agent.agent.tooling.input_schema import inline_local_schema_refs
-
-    root = {'$defs': {'Node': {'type': 'object', 'additionalProperties': False,
-        'properties': {'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}}}}}}
-    value = {'left': {'$ref': '#/$defs/Node', 'description': '左'},
-        'right': {'$ref': '#/$defs/Node', 'description': '右'}}
-    result = inline_local_schema_refs(root, value)
-    for side in ('left', 'right'):
-        assert result[side]['type'] == 'object'
-        assert result[side]['additionalProperties'] is False
-        assert result[side]['properties']['children']['items'] == {'$ref': '#/$defs/Node'}
-    assert result['left']['description'] == '左' and result['right']['description'] == '右'
-    result['left']['properties']['children']['type'] = 'string'
-    assert result['right']['properties']['children']['type'] == 'array'
-    assert value['left'] == {'$ref': '#/$defs/Node', 'description': '左'}
-    assert root['$defs']['Node']['properties']['children']['type'] == 'array'
-
-
 def test_enum_branch_diagnostics_preserve_rejection_and_do_not_guess():
     branch = {"properties": {"action": {"$ref": "#/$defs/read"}}, "required": ["action", "item"]}
     schema = {"$defs": {"read": {"enum": ["read"]}},

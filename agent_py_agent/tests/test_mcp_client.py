@@ -31,7 +31,6 @@ from agent_py_agent.agent.tooling.mcp_client import (
     MCPStdioClient,
     MCPToolInfo,
     build_safe_env,
-    redact_env_for_log,
     sanitize_credentials,
 )
 from agent_py_agent.agent.tooling.mcp_protocol import MCPInbox
@@ -461,12 +460,6 @@ def test_mcp_error_message_is_sanitized():
     err = MCPError("server failed with ghp_abcdefABCDEF1234567890 in output")
     assert "ghp_abcdefABCDEF1234567890" not in str(err)  # 错误信息里的凭证被抹,不经异常泄露
     assert "[REDACTED]" in str(err)
-
-
-def test_redact_env_for_log_hides_secret_keys():
-    out = redact_env_for_log({"PATH": "/usr/bin", "GITHUB_TOKEN": "ghp_x", "api_key": "sk-y", "USER": "bob"})
-    assert out["PATH"] == "/usr/bin" and out["USER"] == "bob"  # 非敏感键原样
-    assert out["GITHUB_TOKEN"] == "<redacted>" and out["api_key"] == "<redacted>"  # 键名命中 secret → 打码
 
 
 # ---------------------------------------------------------------------------

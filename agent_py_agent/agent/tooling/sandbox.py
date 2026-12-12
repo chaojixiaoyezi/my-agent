@@ -934,7 +934,7 @@ def _record_mount_overlap_index(
         latest_in_subtree[parent_str] = index
 
 
-# LLM: 按精确/子树最新下标直接定位与 _readonly_mount_unchanged 逆序扫描完全一致的首个交叠挂载。
+# LLM: 按精确路径和子树的最新下标定位最后一个交叠挂载。
 # 函数用途: 用路径深度级查表判断只读保护路径是否已被同次挂载覆盖且未发生子挂载变更。
 def _readonly_mount_unchanged_indexed(
     path_str: str,
@@ -961,22 +961,6 @@ def _readonly_mount_unchanged_indexed(
         and not mount.alias
         and mount.arguments == ("--ro-bind", target_str, target_str)
     )
-
-
-# LLM: 只去重精确原参或同源硬RO祖先；逆序遇首个交叠后停止，后发RW、异源RO、alias或空覆盖均不能证明子树未变。
-# 函数用途: 核对精确或祖先覆盖是否仍生效，避免冗余挂载又不漏掉需要重新加固的子树。
-def _readonly_mount_unchanged(path: Path, arguments: tuple[str, str, str], mounts: Sequence[_MountProjection]) -> bool:
-    for mount in reversed(mounts):
-        if _lexically_within(mount.target, path) or _lexically_within(path, mount.target):
-            if mount.target == path and mount.arguments == arguments:
-                return True
-            if (arguments == ("--ro-bind", str(path), str(path))
-                    and _lexically_within(path, mount.target)
-                    and not mount.writable and not mount.alias
-                    and mount.arguments == ("--ro-bind", str(mount.target), str(mount.target))):
-                return True
-            return False
-    return False
 
 
 # LLM: 对非软链接隐藏目录复用已解析父目录，避免对每个Owner的托管子目录重复逐级realpath；软链接仍完整resolve并核验目标为目录。
