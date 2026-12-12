@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 
 from agent_py_agent.agent.collaboration import AgentCapability, CollaborationStore
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def _store(tmp_path) -> CollaborationStore:
@@ -19,7 +20,8 @@ def _store(tmp_path) -> CollaborationStore:
 def _case_with_request(store: CollaborationStore):
     store.register_agent(AgentCapability(agent_id="src", capabilities=("query",)))
     case = store.open_case({"thread_id": "t", "task_id": "task", "title": "并发", "created_by": "src", "now": 1.0})
-    request = store.request_collaboration(
+    request = seed_request(
+        store,
         {"case_id": case.case_id, "requester_agent_id": "src", "target_agent_ids": ("helper",),
          "question": "q", "now": 2.0}
     )

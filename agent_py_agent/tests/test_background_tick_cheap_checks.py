@@ -62,6 +62,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionTransaction,
     process_session_store_root,
 )
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 _OWNER = {"provider": "local", "kind": "main", "id": "local/main"}
 
@@ -1327,7 +1328,8 @@ def _seed_collaboration_case(case_dir: Path, thread_id: str):
             "now": 3.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": case.case_id,
             "requester_agent_id": "source-a",

@@ -32,6 +32,7 @@ from agent_py_agent.agent.collaboration.handoff_board import HandoffBoardService
 from agent_py_agent.agent.collaboration.history_index import HandoffCoverageError
 from agent_py_agent.agent.common.opaque_id import OpaqueIdError
 from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def _make_conversation_thread(tmp_path: Path):
@@ -169,7 +170,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
             "now": 100.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": open_case.case_id,
             "requester_agent_id": "source-a",
@@ -212,7 +214,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
             "now": 130.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": open_two.case_id,
             "requester_agent_id": "source-a",
@@ -233,7 +236,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
             "now": 132.0,
         }
     )
-    store.request_collaboration(
+    seed_request(
+        store,
         {
             "case_id": dirty_case.case_id,
             "requester_agent_id": "source-a",

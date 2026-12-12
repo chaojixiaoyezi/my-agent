@@ -17,6 +17,7 @@ from agent_py_agent.agent.collaboration import (
 from agent_py_agent.agent.collaboration import coordinator as coordinator_module
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
+from agent_py_agent.tests.collaboration_fixtures import seed_request
 
 
 def _stores(tmp_path):
@@ -112,7 +113,7 @@ def test_unchanged_case_is_rechecked_at_earliest_request_timeout(tmp_path, monke
     now = time.time()
     store.register_agent(AgentCapability(agent_id="reviewer", capabilities=("review",)))
     case = _case(store, thread_id)
-    request = store.request_collaboration({
+    request = seed_request(store, {
         "case_id": case.case_id, "requester_agent_id": "author", "target_agent_ids": ("reviewer",),
         "required_capabilities": ("review",), "question": "请补充证据", "deadline_at": now + 10, "now": now,
     })

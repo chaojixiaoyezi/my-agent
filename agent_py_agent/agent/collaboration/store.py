@@ -32,7 +32,6 @@ from .coverage import case_response_coverage
 from .history_index import CollaborationHistoryIndex, file_signature
 from .identity import agent_identity_keys, request_update_targets
 from .models import (
-    AGENT_CAPABILITY_STATUS_AVAILABLE,
     AgentCapability,
     CaseDecision,
     CaseParticipant,
@@ -43,7 +42,6 @@ from .models import (
     new_case_id,
     new_decision_id,
     new_evidence_id,
-    new_request_id,
 )
 from .request_status import (
     CollaborationRequestStatus,
@@ -425,29 +423,6 @@ class CollaborationCapabilityStore(CollaborationEvidenceStore):
     def agent_identity_keys(self, values: object = ()) -> set[str]:
         return agent_identity_keys(values)
 
-    # LLM: 有限候选只读独立活跃投影，精确能力/排除/排序及 limit<=0 合同保持，错误不吞成健康无匹配。
-    # 函数用途: 不加载整份历史名册地挑选协作候选。
-    def match_agents_report(
-        self,
-        *,
-        required_capabilities: list[str] | tuple[str, ...] | None = None,
-        exclude_agent_id: str = "",
-        limit: int = 20,
-    ) -> tuple[list[AgentCapability], dict[str, Any] | None]:
-        required = {str(item) for item in (required_capabilities or []) if str(item or "").strip()}
-        try:
-            return self.history_index.matching_agents(required, exclude_agent_id, limit), None
-        except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
-            return [], _capability_roster_load_error(self.capabilities_path, exc)
-
-    def _matches(self, capability: AgentCapability, required: set[str], exclude_agent_id: str) -> bool:
-        if capability.agent_id == exclude_agent_id:
-            return False
-        if capability.status != AGENT_CAPABILITY_STATUS_AVAILABLE:
-            return False
-        return not required or required.issubset(set(capability.capabilities))
-
-
 # ---------------------------------------------------------------------------
 # collaboration cases
 # ---------------------------------------------------------------------------
@@ -626,58 +601,7 @@ class _CoveredStatusRequest:
     kwargs: dict[str, Any]
 
 
-@dataclass(frozen=True)
-class _RequestTargetResolution:
-    targets: tuple[str, ...]
-    load_error: dict[str, Any] | None = None
-
-
 class CollaborationRequestStore(CollaborationCaseStore):
-    # LLM: 原 case 锁同时串行请求/证据/状态发表；先耐久 dirty，原 JSONL 成功后才更新目标路由。
-    # 函数用途: 发起一条协作请求并登记进请求账。
-    def request_collaboration(self, request_data: dict) -> CollaborationRequest:
-        case_id = str(request_data.get("case_id") or "")
-        case = self.load_case(case_id)
-        required = strings(request_data.get("required_capabilities"))
-        request_params = {
-            "target_agent_ids": request_data.get("target_agent_ids") or [],
-            "requester_agent_id": request_data.get("requester_agent_id", ""),
-        }
-        target_resolution = self._request_targets_report(required, request_params)
-        current = current_time(request_data.get("now"))
-        metadata = dict(request_data.get("metadata") or {})
-        if target_resolution.load_error:
-            metadata["capability_roster_load_error"] = target_resolution.load_error
-        request = CollaborationRequest(
-            request_id=new_request_id(),
-            case_id=case.case_id,
-            requester_agent_id=str(request_data.get("requester_agent_id") or ""),
-            target_agent_ids=target_resolution.targets,
-            required_capabilities=required,
-            question=str(request_data.get("question") or ""),
-            entities=request_data.get("entities") or case.entities,
-            problem_statement=str(request_data.get("problem_statement") or ""),
-            observed_facts=dict_items(request_data.get("observed_facts")),
-            query_intent=request_data.get("query_intent") or {},
-            query_hints=dict_items(request_data.get("query_hints")),
-            routing_requirements=request_data.get("routing_requirements") or {},
-            response_contract=request_data.get("response_contract") or {},
-            context_refs=strings(request_data.get("context_refs")),
-            priority=str(request_data.get("priority") or case.priority),
-            deadline_at=float(request_data.get("deadline_at") or 0.0),
-            created_at=current,
-            updated_at=current,
-            metadata=metadata,
-        )
-        # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
-        with self._case_update_lock(case_id):
-            self._prepare_history_write(case_id)
-            self.history_index.mark_dirty(case_id, published=True)
-            append_private_jsonl_records(self._requests_path(case_id), [request.to_dict()], sort_keys=True)
-            self.history_index.commit_event(case_id, self._history_signature(case_id), request=request)
-            self._add_request_participants(case_id, request, current)
-        return request
-
     def case_requests(self, case_id: str) -> list[CollaborationRequest]:
         requests, _load_errors = self.case_requests_report(case_id)
         return requests
@@ -694,34 +618,6 @@ class CollaborationRequestStore(CollaborationCaseStore):
     def case_request_history_report(self, case_id: str) -> tuple[list[CollaborationRequest], list[dict[str, Any]]]:
         report = read_jsonl_report(self._requests_path(case_id), context="collaboration.requests.read")
         return [CollaborationRequest.from_dict(row) for row in report.rows], report.load_errors
-
-    def _request_targets_report(
-        self, required: tuple[str, ...], kwargs: dict[str, Any]
-    ) -> _RequestTargetResolution:
-        targets = strings(kwargs.get("target_agent_ids"))
-        if targets:
-            return _RequestTargetResolution(targets)
-        matches, load_error = self.match_agents_report(
-            required_capabilities=required,
-            exclude_agent_id=str(kwargs.get("requester_agent_id") or ""),
-            limit=20,
-        )
-        return _RequestTargetResolution(
-            tuple(item.agent_id for item in matches),
-            load_error,
-        )
-
-    def _add_request_participants(self, case_id: str, request: CollaborationRequest, current: float) -> None:
-        for agent_id in request.target_agent_ids:
-            self.add_participant({
-                "case_id": case_id,
-                "agent_id": agent_id,
-                "role": "responder",
-                "status": "requested",
-                "requested_capabilities": request.required_capabilities,
-                "now": current,
-            })
-
 
 class CollaborationRequestStatusStore(CollaborationRequestStore):
     # LLM: 请求状态更新 = 锁内读该请求最新一行→算新快照→追加一行；非法状态文本保留读到的当前状态。
@@ -749,14 +645,17 @@ class CollaborationRequestStatusStore(CollaborationRequestStore):
             "metadata": request_data.get("metadata") or {},
         }
         updated = self._updated_request_snapshot(request, status_text, kwargs)
+        self._append_request_locked(case_id, updated)
+        self._add_rerouted_participants(case_id, request, updated, kwargs)
+        self._append_request_status_decision(case_id, updated, kwargs)
+        return updated
+
+    def _append_request_locked(self, case_id: str, updated: CollaborationRequest) -> None:
         # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
         self._prepare_history_write(case_id)
         self.history_index.mark_dirty(case_id, published=True)
         append_private_jsonl_records(self._requests_path(case_id), [updated.to_dict()], sort_keys=True)
         self.history_index.commit_event(case_id, self._history_signature(case_id), request=updated)
-        self._add_rerouted_participants(case_id, request, updated, kwargs)
-        self._append_request_status_decision(case_id, updated, kwargs)
-        return updated
 
     def _request_by_id(self, case_id: str, request_id: str) -> CollaborationRequest:
         request_id_text = str(request_id or "").strip()
