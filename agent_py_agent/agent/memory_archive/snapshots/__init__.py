@@ -51,6 +51,20 @@ def clear_compression_hooks() -> None:
     _compression_hooks.clear()
 
 
+def _compression_input(
+    *, session_id: str | None, turn_id: str | None, role: str | None, content: str | None,
+    archive_level: int, request_id: str, run_id: str, task_id: str, source: str, backend: str,
+    tool_calls: Iterable[Mapping[str, Any]] | None, content_paths: Iterable[str] | None,
+    task_refs: Iterable[str] | None, next_actions: Iterable[str] | None, created_at: str | None,
+) -> CompressionSnapshotInput:
+    return CompressionSnapshotInput(
+        session_id=str(session_id), turn_id=str(turn_id), role=str(role), content=str(content),
+        archive_level=archive_level, request_id=request_id, run_id=run_id, task_id=task_id,
+        source=source, backend=backend, tool_calls=tool_calls, content_paths=content_paths,
+        task_refs=task_refs, next_actions=next_actions, created_at=created_at,
+    )
+
+
 def on_before_compression(
     root: str | Path,
     *,
@@ -72,22 +86,11 @@ def on_before_compression(
     created_at: str | None = None,
 ) -> CompressionHookResult:
     """Run registered hooks and write the mandatory pre-compression snapshot."""
-    params = params or CompressionSnapshotInput(
-        session_id=str(session_id),
-        turn_id=str(turn_id),
-        role=str(role),
-        content=str(content),
-        archive_level=archive_level,
-        request_id=request_id,
-        run_id=run_id,
-        task_id=task_id,
-        source=source,
-        backend=backend,
-        tool_calls=tool_calls,
-        content_paths=content_paths,
-        task_refs=task_refs,
-        next_actions=next_actions,
-        created_at=created_at,
+    params = params or _compression_input(
+        session_id=session_id, turn_id=turn_id, role=role, content=content, archive_level=archive_level,
+        request_id=request_id, run_id=run_id, task_id=task_id, source=source, backend=backend,
+        tool_calls=tool_calls, content_paths=content_paths, task_refs=task_refs,
+        next_actions=next_actions, created_at=created_at,
     )
     for hook in _compression_hooks:
         hook(session_id=params.session_id, turn_id=params.turn_id, archive_level=params.archive_level)
@@ -158,22 +161,11 @@ def write_compression_snapshot(
     created_at: str | None = None,
 ) -> CompressionHookResult:
     """Write authoritative and searchable pre-compression snapshots."""
-    params = params or CompressionSnapshotInput(
-        session_id=str(session_id),
-        turn_id=str(turn_id),
-        role=str(role),
-        content=str(content),
-        archive_level=archive_level,
-        request_id=request_id,
-        run_id=run_id,
-        task_id=task_id,
-        source=source,
-        backend=backend,
-        tool_calls=tool_calls,
-        content_paths=content_paths,
-        task_refs=task_refs,
-        next_actions=next_actions,
-        created_at=created_at,
+    params = params or _compression_input(
+        session_id=session_id, turn_id=turn_id, role=role, content=content, archive_level=archive_level,
+        request_id=request_id, run_id=run_id, task_id=task_id, source=source, backend=backend,
+        tool_calls=tool_calls, content_paths=content_paths, task_refs=task_refs,
+        next_actions=next_actions, created_at=created_at,
     )
     return _write_compression_snapshot_impl(root, params)
 

@@ -298,3 +298,49 @@ class TestSnapshotHelpers:
         assert result1 == result2
         assert '"a":1' in result1
         assert '"b":2' in result1
+
+
+def test_compression_inputs_and_hook_order(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_archive import snapshots
+
+    events = []
+
+    def write(root, params):
+        assert root == tmp_path
+        events.append(params)
+        return params
+
+    def hook(**fields):
+        events.append(fields)
+
+    monkeypatch.setattr(snapshots, "_compression_hooks", [hook])
+    monkeypatch.setattr(snapshots, "_write_compression_snapshot_impl", write)
+    options = dict(archive_level=2, request_id="req", run_id="run", task_id="task", source="source",
+                   backend="backend", tool_calls=iter([{"id": "call"}]), content_paths=["p"],
+                   task_refs=["ref"], next_actions=["next"], created_at="time")
+    expected = snapshots.CompressionSnapshotInput("None", "42", "user", "0", **options)
+    fields = {"session_id": "None", "turn_id": "42", "archive_level": 2}
+
+    class BadText:
+        def __str__(self):
+            raise ValueError("coercion")
+
+    for invoke, before in ((snapshots.write_compression_snapshot, []), (snapshots.on_before_compression, [fields])):
+        events.clear()
+        assert invoke(tmp_path, turn_id=42, role="user", content=0, **options) == expected
+        assert events == [*before, expected]
+        events.clear()
+        assert invoke(tmp_path, params=expected, content=BadText()) is expected
+        assert events == [*before, expected]
+        events.clear()
+        with pytest.raises(ValueError, match="coercion"):
+            invoke(tmp_path, content=BadText())
+        assert events == []
+
+    def reject(**fields):
+        raise RuntimeError("hook blocked")
+
+    monkeypatch.setattr(snapshots, "_compression_hooks", [reject])
+    with pytest.raises(RuntimeError, match="hook blocked"):
+        snapshots.on_before_compression(tmp_path, params=expected)
+    assert events == []
