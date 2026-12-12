@@ -213,6 +213,7 @@ def test_missing_skill_is_a_scoped_read_result(owner):
     name = "absent-audit-skill"
     result = _read(owner, "skill_search", action="get", skill_id=name)
     assert result["found"] is False and name not in result["message"] and "没有" in result["message"]
+    assert "只回有或没有" in owner.tools.tools["skill_search"].model_spec.description
     visible = {row.name for row in owner.current_skill_snapshot().enabled_entries()}
     assert set(result["available"]) <= visible and len(result["available"]) == min(3, len(visible))
     assert "body" not in result and "next_read" not in result
