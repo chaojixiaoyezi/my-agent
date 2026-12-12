@@ -59,6 +59,11 @@ def authorize_job(repository, job, actor=None, *, home_root=None, agent=None, op
                     and find_admin_channel_identity(home_root, actor.channel, actor.actor_id) is not None):
                 return
             raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
+    # 私人入口须由冻结的通道和本人编号还原出同一 owner。旧任务的本机标记不是另一位用户。
+    if (operation in {'pause', 'resume', 'settle'} and repository.owner['kind'] == 'user'
+            and actor is not None and actor.channel == repository.owner['provider']
+            and actor.owner_id == repository.owner['id'] == f'providers/{actor.channel}/users/{actor.actor_id}'):
+        return
     creator = job.get('creator')
     local = repository.owner['provider'] == 'local' and repository.owner['kind'] == 'main'
     if (creator == {'local': True} or local_owner_managed(repository, job)) and (local or repository.owner['kind'] == 'user' and actor is None):

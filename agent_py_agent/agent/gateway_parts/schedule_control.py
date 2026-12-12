@@ -518,13 +518,14 @@ def _control_agent(base, repository):
 
 def _foreground_admin_scope(agent, scope):
     """命令入口只接受认证后的本机通道或当前管理员私人绑定。"""
+    from ..conversation.channels import LOCAL_PRIVATE_CHANNELS
     from ..user_space.admin_channel_identity import find_admin_channel_identity
     home = getattr(agent, 'home_paths', None)
     owner = getattr(scope, 'resolved_owner', None)
     if (home is None or owner is None or (home.owner_provider, home.owner_kind, home.owner_id) != ('local', 'main', 'local/main')
             or (owner.provider, owner.owner_kind, owner.owner_id) != ('local', 'main', 'main')):
         return False
-    if scope.channel in {'tui', 'cli', 'local', 'terminal', 'gateway-cli'}:
+    if scope.channel in LOCAL_PRIVATE_CHANNELS:
         return True
     return (scope.metadata.get('channel_chat_type') in {'p2p', 'private'}
             and find_admin_channel_identity(home.root, scope.channel, scope.user_id) is not None)
