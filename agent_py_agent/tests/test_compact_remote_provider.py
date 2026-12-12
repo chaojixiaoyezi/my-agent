@@ -33,7 +33,6 @@ from agent_py_agent.agent.conversation.compact_projection import (
 )
 from agent_py_agent.agent.conversation.compact_provider_surface import (
     ConversationCompactProviderSurface,
-    conversation_compact_provider_messages,
     conversation_compact_provider_source,
 )
 from agent_py_agent.agent.conversation.compact_remote import (
@@ -189,7 +188,7 @@ def test_prefix_messages_replay_the_item_instead_of_the_marker():
     messages = list(conversation_compact_provider_source("[provider-compaction …] 占位", 2, (), previous_provider_compaction=CIPHER))
     assert messages[0]["content"] == [{"type": "responses_compaction", "item": ITEM}]
     assert message_items(messages[0], "m") == [ITEM]
-    assert conversation_compact_provider_messages("普通摘要", 2, ())[0]["content"][0]["type"] == "text"
+    assert list(conversation_compact_provider_source("普通摘要", 2, ()))[0]["content"][0]["type"] == "text"
     assert CompactionSummary("x", provider_compaction=CIPHER).provider_compaction == CIPHER
 
 

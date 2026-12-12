@@ -26,7 +26,6 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..io import sqlite_scope
 from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
-from ..io.sqlite_probe import _opened_sqlite_header
 from ..io.sqlite_scope import (
     connect_projection_sqlite,
     owns_connection_scope,
@@ -171,10 +170,6 @@ def _is_verified_display_dir_transition(root_key: str, meta_dir_stamp: str, curr
 
 class _ListProjectionNeedsMigration(Exception):
     """只读路径发现投影库仍处于旧日志模式或身份已切换，需退回写路径一次性迁移/重建。"""
-
-
-class _ListProjectionReadFallback(Exception):
-    """只读快路在校验阶段发现投影缺失、未追平或陈旧，需退出只读连接后走写路径。"""
 
 
 def _probe_key(path: Path) -> Path:
@@ -1588,12 +1583,6 @@ class SessionListIndex:
         epoch = self._meta(conn, "page_epoch")
         key = "generation" if self._tracks_task_changes else "revision"
         return f"{epoch}:{self._meta(conn, key, '0')}"
-
-    def _projection_header(self):
-        if os.name == "nt":
-            with self.path.open("rb") as stream:
-                return stream.read(20)
-        return _opened_sqlite_header(self.path)
 
     def _published_pages(self, keys, *, limit, cursor=None, deadline=None):
         """从已完成的发布读取定位快照；原文复核不持有 SQLite 事务。"""

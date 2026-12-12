@@ -163,7 +163,7 @@ def test_mark_walks_children_not_leaf_data_and_refuses_incomplete(tmp_path):
 
 def test_sweep_restores_reused_candidate_and_preserves_link_metadata(tmp_path, monkeypatch):
     from agent_py_agent.agent.common import nofollow_fs
-    from agent_py_agent.agent.conversation.hamt_reachability import sweep_unreachable_nodes
+    from agent_py_agent.agent.conversation.hamt_reachability import _sweep_window
 
     namespace = tmp_path / "index"
     namespace.mkdir()
@@ -207,8 +207,8 @@ def test_sweep_restores_reused_candidate_and_preserves_link_metadata(tmp_path, m
         os.utime(old, None)
         return operation()
 
-    result = sweep_unreachable_nodes(
-        namespace,
+    result = _sweep_window(
+        namespace, position={}, allowed=lambda: True,
         reachable=frozenset(),
         mark_started_at=time.time(),
         now=time.time(),
@@ -573,7 +573,7 @@ def test_touch_recreates_missing_leaf_and_rejects_symlink_parent(tmp_path, monke
 
 def test_portable_sweep_keeps_reachable_and_deletes_only_aged_regular_leaf(tmp_path, monkeypatch):
     from agent_py_agent.agent.common import nofollow_fs as fs
-    from agent_py_agent.agent.conversation.hamt_reachability import sweep_unreachable_nodes
+    from agent_py_agent.agent.conversation.hamt_reachability import _sweep_window
     from agent_py_agent.agent.user_space import directory_paging
 
     namespace = tmp_path / "index"
@@ -585,8 +585,8 @@ def test_portable_sweep_keeps_reachable_and_deletes_only_aged_regular_leaf(tmp_p
     aged(keep)
     monkeypatch.setattr(fs, "_supports_dir_fd", lambda: False)
     monkeypatch.setattr(directory_paging, "_native_directory_supported", lambda: False)
-    result = sweep_unreachable_nodes(
-        namespace,
+    result = _sweep_window(
+        namespace, position={}, allowed=lambda: True,
         reachable=frozenset({"keep.json"}),
         mark_started_at=time.time(),
         now=time.time(),

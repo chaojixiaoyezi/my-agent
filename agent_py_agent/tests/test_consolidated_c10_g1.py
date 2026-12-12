@@ -1245,7 +1245,7 @@ def test_transient_migration_recovers_automatically_with_explicit_rebuild_contro
     assert [wake.wake_signal_id for wake in task_wakes(store, task_id)] == automatic
     assert _fd_count() == before
     # 即使自动恢复是红灯，也先证明同一份 canonical 可由显式重建恢复并真正执行。
-    store.wakes.rebuild_task_responsibility_index()
+    _force_task_index_rebuild(store.storage)
     service._republish_pending_work(store.threads.require(thread_id), [task_before], actor=actor)
     live = task_wakes(store, task_id)
     assert len(live) == 1 and record.read_bytes() == proof
@@ -1486,7 +1486,7 @@ def test_corrupt_source_throttle_is_once_per_index_generation(tmp_path, monkeypa
         assert store.wakes.task_responsibility_report(live.thread_id, "stask-live")[1] is not None
         # 显式原子重建是新代，不允许旧代的坏账节流阻断下一代健康迁移。
         record.write_bytes(proof)
-        store.wakes.rebuild_task_responsibility_index()
+        _force_task_index_rebuild(store.storage)
         store.storage.wake_task_index_path.unlink()
         _w5_unknown_index(store.storage)
         ConversationStore(store.storage.root)
@@ -1560,7 +1560,7 @@ def test_failed_rebuild_between_recovery_and_task_guard_is_not_silent_success(bu
 
     def rebuild():
         try:
-            store.wakes.rebuild_task_responsibility_index()
+            _force_task_index_rebuild(store.storage)
         except DataCorruptionError as exc:
             rebuild_errors.append(exc)
         except BaseException as exc:  # noqa: BLE001
@@ -1667,10 +1667,9 @@ def _process_create(root, home, actor, key, start, output):
 # LLM: 读取公开只读summary，不从列表页长推算额度。
 # 函数用途: 取得当前Owner跨空间的身份额度。
 def _summary(host, actor):
-    from agent_py_agent.agent.conversation.background_agent_quota import (
-        background_agent_quota_summary,
-    )
-    return background_agent_quota_summary(host, actor=actor)
+    from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
+
+    return BackgroundAgentService(host).quota_summary(actor=actor)
 
 
 # LLM: pytest仅构造配置并检查参数注册表，验证后台额度默认值、零值及非法类型/负数边界；不写部署配置或运行模型。
@@ -2291,3 +2290,11 @@ def test_real_provider_payload_has_cap_and_unchanged_foreground_prefix(provider,
     assert after.get('instructions') == before.get('instructions')
     assert after[sequence_key][:len(before[sequence_key])] == before[sequence_key]
     assert after[sequence_key][-1]['role'] == 'user'
+
+
+def _force_task_index_rebuild(storage):
+    # 故障交错需要强制重建，即使旧库仍标记为 complete。
+    from agent_py_agent.agent.conversation import store_wake_publication as publication
+
+    with publication._publication_guard(storage.root, blocking=True), publication._task_index_guard(storage, exclusive=True):
+        publication._rebuild_task_index_locked(storage)

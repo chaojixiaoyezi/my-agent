@@ -11,7 +11,7 @@ import pytest
 
 from agent_py_agent.agent.backends.message_adapter import strip_orphaned_tool_blocks
 from agent_py_agent.agent.conversation.compact_provider_surface import (
-    conversation_compact_provider_messages,
+    conversation_compact_provider_source,
 )
 from agent_py_agent.agent.conversation.native_history import (
     CANONICAL_NATIVE_MESSAGES_METADATA_KEY,
@@ -55,7 +55,7 @@ def _peak(callback):
 def test_compact_projection_does_not_duplicate_detached_native_containers(anonymous):
     rows, native = _rows(anonymous=anonymous, blocks=4000)
     direct, baseline = _peak(lambda: canonical_native_messages_from_metadata(rows[0].metadata))
-    projected, peak = _peak(lambda: conversation_compact_provider_messages('', 0, rows))
+    projected, peak = _peak(lambda: list(conversation_compact_provider_source('', 0, rows)))
     assert projected == list(direct) == native
     print(f'native projection anonymous={anonymous} baseline={baseline} peak={peak}')
     assert peak < baseline * 1.25, '隔离后的完整嵌套历史被再次深拷贝'
@@ -64,7 +64,7 @@ def test_compact_projection_does_not_duplicate_detached_native_containers(anonym
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_projections_keep_canonical_and_other_call_detached(anonymous):
     rows, native = _rows(anonymous=anonymous)
-    first = conversation_compact_provider_messages('', 0, rows)
+    first = list(conversation_compact_provider_source('', 0, rows))
     other = provider_history_messages_from_rows(rows)
     first[1]['content'][0]['input']['paths'].append('changed')
     first[2]['content'][0]['content'][0]['detail']['items'].append('changed')
@@ -98,13 +98,13 @@ def test_identified_final_replaces_prose_once_and_orphan_repair_stays_exact():
     rows[1].metadata[CANONICAL_NATIVE_MESSAGES_METADATA_KEY] = canonical_native_messages_envelope(missing)
     raw = provider_history_messages_from_rows(rows)
     expected = strip_orphaned_tool_blocks(deepcopy(list(raw)))
-    assert conversation_compact_provider_messages('', 0, rows) == expected
+    assert list(conversation_compact_provider_source('', 0, rows)) == expected
     assert rows[1].metadata[CANONICAL_NATIVE_MESSAGES_METADATA_KEY]['messages'] == missing
 
 
 def test_compact_projection_keeps_single_pass_iterable_contract():
     rows, native = _rows()
-    assert conversation_compact_provider_messages('', 0, iter(rows)) == native
+    assert list(conversation_compact_provider_source('', 0, iter(rows))) == native
 
 
 def test_anonymous_no_id_rebuilt_sequence_keeps_native_envelopes():

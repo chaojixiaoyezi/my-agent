@@ -89,7 +89,6 @@ def test_fifty_steady_reads_and_source_probes_do_not_grow_wal(tmp_path, kind):
                 assert index.maintenance()['coverage'] == 'complete'
             else:
                 assert index.refresh('thread', 'target')
-                assert index.all_delivered() == {'known': 10}
         assert wal.stat().st_size == before
 
 
@@ -144,8 +143,6 @@ def test_sixteen_readers_finish_while_writer_holds_original_lock(tmp_path, monke
         assert start.wait(timeout=5)
         for _ in range(50):
             assert _lookup(index, kind, ['known', 'missing']) == {'known': 10}
-            if kind == 'guidance':
-                assert index.all_delivered() == {'known': 10}
 
     with ThreadPoolExecutor(max_workers=17) as pool:
         writing = pool.submit(writer)

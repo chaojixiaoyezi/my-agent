@@ -798,7 +798,7 @@ def test_compact_keeps_current_tier2_in_both_modes(tmp_path, monkeypatch, select
     assert len(recommendations) == 1 and recommendations[0].count('## 本轮推荐的固定方法') == 1
     assert 'query-ip' in recommendations[0]
     assert '## 本轮推荐的固定方法' not in prepared.stable_prompt_prefix
-    messages = module.conversation_compact_provider_messages('', 0, [], volatile_sections=prepared.volatile_sections)
+    messages = list(module.conversation_compact_provider_source('', 0, [], volatile_sections=prepared.volatile_sections))
     assert str(messages).count('## 本轮推荐的固定方法') == 1
 
 
@@ -822,8 +822,8 @@ def test_compact_keeps_only_latest_structured_section(tmp_path, monkeypatch, sel
     prepared = module.prepare_conversation_compact_provider_surface(agent, surface, run_id='compact-w3')
     assert prepared.volatile_sections == (('prompt.tool_recommendations', 'LATEST-RECOMMENDATION'),
                                          ('prompt.persona_updates', 'persona-update'))
-    assert 'OLD-RECOMMENDATION' not in str(module.conversation_compact_provider_messages('', 0, [],
-        volatile_sections=prepared.volatile_sections))
+    assert 'OLD-RECOMMENDATION' not in str(list(module.conversation_compact_provider_source('', 0, [],
+        volatile_sections=prepared.volatile_sections)))
     assert previous.volatile_sections[0] == ('prompt.tool_recommendations', 'OLD-RECOMMENDATION')
 
 
@@ -851,7 +851,7 @@ def test_compact_rejected_or_isolated_surface_strips_recommendations_but_keeps_p
     assert requests[0].tools.tool_recommendations_section == ''
     assert prepared.volatile_sections == (('prompt.persona_updates', 'PERSONA-UPDATE'),)
     assert prepared.stable_prompt_prefix == 'fixed-prefix'
-    messages = module.conversation_compact_provider_messages('', 0, [], volatile_sections=prepared.volatile_sections)
+    messages = list(module.conversation_compact_provider_source('', 0, [], volatile_sections=prepared.volatile_sections))
     assert 'REJECTED-RECOMMENDATION' not in str(messages)
     assert 'PERSONA-UPDATE' in str(messages)
 

@@ -27,7 +27,6 @@ from agent_py_agent.agent.conversation.background_scheduling_view import (
 )
 from agent_py_agent.agent.conversation.background_team_lifecycle import (
     background_identity,
-    background_identity_obligations,
     identity_outstanding,
     reconcile_background_identity,
 )
@@ -299,7 +298,7 @@ def test_biz_009_retirement_obligations_and_quota_release(tmp_path):
 
     # 2. 注入 host.background_identity_obligations 适配器测试自定义义务
     agent.background_identity_obligations = lambda host_obj, tid: [f"custom_sub:{tid}"]
-    obs = background_identity_obligations(agent, worker["agent_id"])
+    obs, _ = identity_outstanding(agent, agent.conversation_store.threads.require(worker["agent_id"]))
     assert any("custom_sub" in ref for ref in obs)
 
     # 移除自定义义务并将任务收口

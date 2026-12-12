@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
@@ -246,22 +246,6 @@ def conversation_compact_provider_prompt(
     )
 
 
-# LLM: Previous committed summary uses the exact ordinary-run envelope, followed by the selected
-# canonical transcript prefix and typed current display facts. The ordinary IR adapter owns their
-# provider shape; orphan repair is provider validation only and never changes canonical storage.
-# 唯一可重放核心拥有相同原生转换和清扫；此公开列表接口在需要完整内存结果时物化。
-# 函数用途: 返回与普通缓存面一致的完整provider数组，不改变原工具往返或动态段。
-def conversation_compact_provider_messages(
-    previous_summary: str,
-    compact_generation: int,
-    rows: Iterable[object],
-    *,
-    volatile_sections: tuple[tuple[str, str], ...] = (),
-) -> list[dict[str, Any]]:
-    return list(conversation_compact_provider_source(previous_summary, compact_generation, rows,
-                                                     volatile_sections=volatile_sections))
-
-
 # LLM: 各遍重放同一rows，最后信封位置在本次来源内只准备一次；原orphan规则不变，不缓存provider正文或授予覆盖。
 # project_message 是每遍重放都重新应用的纯投影（如把媒体块换成归档引用），只改交给摘要的临时消息，不改 rows。
 # 函数用途: 为摘要计量与分段提供同一可重放缓存面，完整旧摘要和展示段仍原样保留。
@@ -299,7 +283,6 @@ def conversation_compact_provider_source(previous_summary, compact_generation, r
 __all__ = [
     "ConversationCompactModelSurface",
     "ConversationCompactProviderSurface",
-    "conversation_compact_provider_messages",
     "conversation_compact_provider_prompt",
     "prepare_conversation_compact_provider_surface",
 ]

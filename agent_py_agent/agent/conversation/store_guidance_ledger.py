@@ -224,13 +224,6 @@ class GuidanceLedger:
         delivered_at = now if now is not None else time.time()
         self._pending.mark_delivered(ids, delivered_at)
 
-    # LLM: GuidanceLedger：送达索引是投影；保留旧无效数值的忽略语义，不在读取时推进消费状态。
-    # 函数用途: 读取已有送达索引，忽略不可解析的旧数值，不推进回执状态。
-    # LLM: 原默认blocking=True/deadline=None保持；短窗显式False贯通原JSON/JSONL锁，拿锁/读后/下一副作用前核同一预算，不将busy视为空。
-    # 函数用途: 维持该原账本步骤；到期保已提交事实并让原调用方门外处理，不回滚或重放模型。
-    def read_delivered(self, *, blocking: bool = True, deadline: float | None = None) -> dict[str, float]:
-        return self._pending.all_delivered(blocking=blocking, deadline=deadline)
-
     # LLM: GuidanceLedger：改绑只覆盖同键、同旧回合的输入反查；修改须联测恢复中断后的索引修复。
     # 函数用途: 同步更新普通消息回执的反向索引，保证恢复后查询指向新的子代理 attempt。
     def rebind_input_index(

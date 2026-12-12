@@ -98,7 +98,6 @@ class WakeAttemptVerdict:
     environment_pause_fingerprint: str = field(default="", kw_only=True)
 
 
-WAKE_ATTEMPT_NEUTRAL = WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL)
 WAKE_ATTEMPT_SUCCESS = WakeAttemptVerdict(WAKE_VERDICT_SUCCESS)
 WAKE_ATTEMPT_ABANDONED = WakeAttemptVerdict(WAKE_VERDICT_FAILURE, WAKE_REASON_ATTEMPT_ABANDONED)
 WAKE_ATTEMPT_GATEWAY_STOPPED = WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL, WAKE_REASON_GATEWAY_STOPPED)
@@ -625,7 +624,6 @@ def _uncounted_broken(state: WakePoisonState) -> bool:
 __all__ = [
     "WAKE_ATTEMPT_ABANDONED",
     "WAKE_ATTEMPT_GATEWAY_STOPPED",
-    "WAKE_ATTEMPT_NEUTRAL",
     "WAKE_ATTEMPT_PATHS",
     "WAKE_ATTEMPT_PATH_CLAIMED",
     "WAKE_ATTEMPT_PATH_QUOTA_FALLBACK",

@@ -61,15 +61,3 @@ def sync_task_rejected_actions(agent, params):
         raise
     except Exception as exc:
         _LOGGER.warning("failed to persist task rejected actions: %s", exc, exc_info=True)
-
-
-def append_task_rejected_action(agent: object, params: object, action: dict | None = None) -> None:
-    """Safely append and persist a task rejected action."""
-    if action and hasattr(params, "runtime_rejected_actions"):
-        params.runtime_rejected_actions.append(action)
-    try:
-        sync_task_rejected_actions(agent, params)
-    except (InterruptedError, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _LOGGER.warning("append_task_rejected_action failed: %s", exc, exc_info=True)

@@ -2809,7 +2809,7 @@ class _OperationEvidenceContribution:
     has_verification: bool
 
 
-# LLM: 筛选与原 _merge_compact_operation_evidence / merge_compact_tool_refs 逐条一致：非 assistant 或后台审计行
+# LLM: 筛选与原 _merge_compact_operation_evidence / row_compact_tool_refs 逐条一致：非 assistant 或后台审计行
 #   不计数（返回 None）；核验对象按原 schema 判定后规范成公开形态，路径提示沿用同一行提取。
 # 函数用途: 计算一行的操作证据贡献，供单遍合并或按行缓存。
 def _operation_evidence_contribution(row: MessageLogEntry) -> _OperationEvidenceContribution | None:

@@ -260,7 +260,6 @@ def test_guidance_pending_index_rows_and_queries_are_lockfree_and_no_commit(tmp_
         assert index.delivered_many([delivered_entry.guidance_id, entry.guidance_id]) == {
             delivered_entry.guidance_id: 12.0,
         }
-        assert index.all_delivered() == {delivered_entry.guidance_id: 12.0}
 
         assert [p for p in lock_calls if p == index.path] == []
         _assert_readonly_statements(statements)

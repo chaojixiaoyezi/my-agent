@@ -294,19 +294,10 @@ def recover_delegated_result(agent, thread_id, *, task_id=""):
         runtime_status="ok" if task.status == SESSION_TASK_DONE else "failed")
 
 
-# LLM: 回合终态的判定只看结构化字段，不解析正文；异常与中断都算失败，正常结束才算成功。
-# 函数用途: 把回合的结束原因映射成任务终态。
-def outcome_from_error(error: object, *, interrupted: bool = False) -> bool:
-    if interrupted:
-        return False
-    return not bool(error)
-
-
 __all__ = [
     "TaskTurnOutcome",
     "close_out_turn",
     "finish_task_for_turn",
-    "outcome_from_error",
     "public_result_refs",
     "report_task_result",
     "task_for_turn",

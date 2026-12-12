@@ -290,13 +290,6 @@ def decide(agent: object, params: object, stage: DecisionStage, *, point: str, s
     return outcome
 
 
-# LLM: observe 采样只作用于普通 observe 点位：开关关闭、点位不是 observe、或走实验路径时永远返回 False，默认行为与原来完全一致；
-#   计数只统计本自然小时的成功调用，失败与超时不计名额。
-# 函数用途: 判断某个 observe 点位本小时的成功样本是否已经够多，够多就跳过这次调用。
-def _observe_sampled_out(agent: object, point: str, row: dict, settings: dict) -> bool:
-    return _sampled_outcome(agent, point, row, settings) is not None
-
-
 # LLM: 跳过结果本身也走同一条判定，避免“判定”和“返回的结果”各自演化；判定不成立返回 None，调用方照原路继续。
 # 函数用途: 采样判定命中时给出结构化跳过结果，未命中返回 None。
 def _sampled_outcome(agent: object, point: str, row: dict, settings: dict) -> DecisionOutcome | None:

@@ -209,31 +209,6 @@ def _quarantine_one(directory, name, initial, cutoff):
         return 1, final.st_size, 0
 
 
-# LLM: 接口不变，只接受调用者完整标记后的命名空间，实际变更全部经 run_write。
-# 函数用途: 在条数上限内清理本层过了宽限期的不可达 JSON 文件。
-def sweep_unreachable_nodes(
-    namespace_dir: Path,
-    *,
-    reachable: frozenset[str],
-    mark_started_at: float,
-    now: float,
-    max_items: int,
-    run_write,
-) -> dict:
-    """只检查本层 JSON；调用者必须先证明标记完整，链接和目录永不进入删除。"""
-    result = _sweep_window(
-        namespace_dir,
-        reachable=reachable,
-        mark_started_at=mark_started_at,
-        now=now,
-        max_items=max_items,
-        run_write=run_write,
-        position={},
-        allowed=lambda: True,
-    )
-    return {name: result[name] for name in ("deleted", "freed_bytes", "restored", "items")}
-
-
 # LLM: 候选选择在写门外，窗口为 O(limit) 内存；返回单名字续点，不保存节点列表。
 # 函数用途: 按名字续扫一个有界窗口，避免新孤儿堵住后面的旧孤儿。
 def _sweep_window(

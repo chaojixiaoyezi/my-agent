@@ -23,7 +23,6 @@ from agent_py_agent.agent.conversation.store_wake_attempts import (
 )
 from agent_py_agent.agent.conversation.store_wake_publication import _stable_signal
 from agent_py_agent.agent.conversation.wake_poison import (
-    WAKE_ATTEMPT_NEUTRAL,
     WAKE_ATTEMPT_SUCCESS,
     WAKE_POISON_SAME_CAUSE_LIMIT_COUNT,
     WAKE_REASON_ATTEMPT_ABANDONED,
@@ -123,7 +122,7 @@ class TestLedger:
         store.wakes.attempts.begin(signal, WakeAttemptStart("c1"), now=1.0)
         store.wakes.attempts.record(signal, BUG, now=2.0)
         store.wakes.attempts.begin(signal, WakeAttemptStart("c2"), now=3.0)
-        store.wakes.attempts.record(signal, WAKE_ATTEMPT_NEUTRAL, now=4.0)
+        store.wakes.attempts.record(signal, WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=4.0)
         ledger = _json(store.storage.wake_attempt_path(signal.wake_signal_id))
         assert ledger["in_flight"] is None and ledger["state"]["same_cause_count"] == 1
         store.wakes.attempts.record(signal, WAKE_ATTEMPT_SUCCESS, now=5.0)

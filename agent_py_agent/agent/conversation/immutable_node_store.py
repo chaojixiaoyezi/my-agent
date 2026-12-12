@@ -258,19 +258,6 @@ class ImmutableNodeStore:
         # SQLite 空闲页供后续写入复用，不把逻辑正文删除谎报成宿主磁盘释放。
         return len(candidates) + len(object_candidates) + deleted, deleted, 0
 
-
-    def referenced_names(self, names):
-        if not names:
-            return set()
-        with self.connection() as conn:
-            placeholders = ','.join('?' for _ in names)
-            return {row[0] for row in conn.execute(f'SELECT name FROM nodes WHERE refs>0 AND name IN ({placeholders})', names)}
-
-    def reference_count(self, name):
-        with self.connection() as conn:
-            row = conn.execute('SELECT refs FROM nodes WHERE name=?', (name,)).fetchone()
-        return row[0] if row else 0
-
     def has_due(self, generation, cutoff):
         with self.connection() as conn:
             return any((
@@ -290,18 +277,6 @@ class ImmutableNodeStore:
         with self.connection() as conn:
             return conn.execute('SELECT namespace,name FROM files WHERE refs=0 AND touched<? LIMIT ?', (cutoff, limit)).fetchall()
 
-    def forget_file(self, namespace, name):
-        with self.connection(write=True) as conn:
-            conn.execute('DELETE FROM files WHERE namespace=? AND name=? AND refs=0', (namespace, name))
-
-    def retained_objects(self, namespace, names):
-        if not names:
-            return set()
-        with self.connection() as conn:
-            placeholders = ','.join('?' for _ in names)
-            rows = conn.execute(f'SELECT DISTINCT name FROM objects WHERE namespace=? AND name IN ({placeholders})',
-                                (namespace, *names)).fetchall()
-        return {row[0] for row in rows}
 
 def node_children(raw):
     return [value['ref']['ref'] for value in json.loads(raw).get('children', {}).values()]

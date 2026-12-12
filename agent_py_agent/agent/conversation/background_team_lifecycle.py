@@ -496,16 +496,3 @@ def _reconcile_background_identity_locked(host, thread_id):
         return _commit_background_identity_state(latest, current, target)
 
     return store.threads.update_atomic(thread_id, apply)
-
-
-# LLM: 检查指定线程在后台身份下的全部未结清义务；供宿主或测试直接查验。
-# 函数用途: 返回线程的未结清义务清单，不修改线程状态。
-def background_identity_obligations(host: object, thread_id: str) -> list[str]:
-    store = getattr(host, "conversation_store", None)
-    if store is None:
-        return []
-    thread = store.threads.load(thread_id)
-    if thread is None:
-        return []
-    refs, _ = identity_outstanding(host, thread)
-    return refs

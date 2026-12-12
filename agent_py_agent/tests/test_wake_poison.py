@@ -32,7 +32,6 @@ from agent_py_agent.agent.conversation.background_execution import BackgroundCom
 from agent_py_agent.agent.conversation.wake_poison import (
     WAKE_ATTEMPT_ABANDONED,
     WAKE_ATTEMPT_GATEWAY_STOPPED,
-    WAKE_ATTEMPT_NEUTRAL,
     WAKE_ATTEMPT_PATH_CLAIMED,
     WAKE_ATTEMPT_PATH_QUOTA_FALLBACK,
     WAKE_ATTEMPT_PATH_REDELIVERY,
@@ -286,7 +285,7 @@ class TestStreak:
         assert quarantine_decision(state) is None
 
     def test_neutral_results_neither_count_nor_break_the_streak(self):
-        pattern = [_failure("error:X"), WAKE_ATTEMPT_NEUTRAL] * (WAKE_POISON_SAME_CAUSE_LIMIT_COUNT - 1) + [_failure("error:X")]
+        pattern = [_failure("error:X"), WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL)] * (WAKE_POISON_SAME_CAUSE_LIMIT_COUNT - 1) + [_failure("error:X")]
         state = _feed(pattern)
         assert (state.same_cause_count, state.total_count) == (WAKE_POISON_SAME_CAUSE_LIMIT_COUNT, WAKE_POISON_SAME_CAUSE_LIMIT_COUNT)
         assert quarantine_decision(state) is not None
@@ -313,7 +312,7 @@ class TestStreak:
         assert (state.first_failed_at, state.last_failed_at) == (100.0, 100.0)
         state = next_poison_state(state, _failure("error:Y"), now=250.0)
         assert (state.first_failed_at, state.last_failed_at) == (100.0, 250.0)
-        state = next_poison_state(state, WAKE_ATTEMPT_NEUTRAL, now=400.0)
+        state = next_poison_state(state, WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=400.0)
         assert (state.first_failed_at, state.last_failed_at, state.next_attempt_at) == (100.0, 250.0, 430.0)
 
     def test_abandoned_attempts_count_as_their_own_cause(self):
@@ -326,7 +325,7 @@ class TestBatchIsolation:
         failure = _failure("error:X")
         assert verdict_for_batch(failure, 1) == failure
         assert verdict_for_batch(failure, 3) == WakeAttemptVerdict(WAKE_VERDICT_BATCH_FAILURE, "error:X")
-        for other in (WAKE_ATTEMPT_NEUTRAL, WAKE_ATTEMPT_SUCCESS):
+        for other in (WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), WAKE_ATTEMPT_SUCCESS):
             assert verdict_for_batch(other, 3) == other
 
     @pytest.mark.parametrize("size", [0, -1, True, 2.0])
@@ -593,7 +592,7 @@ class TestBackoff:
                          first_failed_at=2000.0, last_failed_at=2000.0), 2030.0),
     ])
     def test_uncounted_backoff_respects_recorded_clock_floor(self, state, expected):
-        result = next_poison_state(state, WAKE_ATTEMPT_NEUTRAL, now=940.0)
+        result = next_poison_state(state, WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=940.0)
         assert result.next_attempt_at == expected
 
     def test_counted_failures_back_off_30_60_120_240_then_cap(self):
@@ -684,7 +683,7 @@ class TestReasonRequired:
             next_poison_state(WakePoisonState(), WakeAttemptVerdict(kind, reason), now=1.0)
 
     def test_neutral_and_success_do_not_need_a_reason(self):
-        assert next_poison_state(WakePoisonState(), WAKE_ATTEMPT_NEUTRAL, now=1.0).uncounted_count == 1
+        assert next_poison_state(WakePoisonState(), WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=1.0).uncounted_count == 1
         assert next_poison_state(WakePoisonState(), WAKE_ATTEMPT_SUCCESS, now=1.0) == WakePoisonState()
 
 
@@ -752,7 +751,7 @@ class TestNeutralWindowSchema:
         {"neutral_count": 6}, {"neutral_since": 99.0}, {"batch_failures": 1}, {"neutral_future_key": 1},
     ])
     def test_invalid_neutral_windows_are_rejected(self, patch):
-        state = _feed([WAKE_ATTEMPT_NEUTRAL] * 5, start=100.0)
+        state = _feed([WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL)] * 5, start=100.0)
         with pytest.raises(ValueError):
             WakePoisonState.from_dict({**state.to_dict(), **patch})
 
@@ -769,11 +768,11 @@ class TestNeutralWindowSchema:
     def test_failure_resets_window_but_success_clears_everything(self):
         batch = WakeAttemptVerdict(WAKE_VERDICT_BATCH_FAILURE, "error:X")
         state = next_poison_state(WakePoisonState(), batch, now=0.0)
-        state = next_poison_state(state, WAKE_ATTEMPT_NEUTRAL, now=100.0)
+        state = next_poison_state(state, WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=100.0)
         assert (state.neutral_count, state.neutral_since) == (1, 100.0)
         state = next_poison_state(state, _failure("error:X"), now=700.0)
         assert (state.neutral_count, state.neutral_since, state.batch_failures) == (0, 0.0, 1)
-        state = next_poison_state(state, WAKE_ATTEMPT_NEUTRAL, now=900.0)
+        state = next_poison_state(state, WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=900.0)
         assert (state.neutral_count, state.neutral_since) == (1, 900.0)
         assert next_poison_state(state, WAKE_ATTEMPT_SUCCESS, now=1000.0) == WakePoisonState()
 

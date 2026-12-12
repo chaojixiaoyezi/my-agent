@@ -36,7 +36,6 @@ from agent_py_agent.agent.conversation.compact_landmarks import (
     LandmarkOptions,
     landmark_source,
     semantic_summary_text,
-    summary_with_conversation_landmarks,
 )
 from agent_py_agent.agent.conversation.compact_progress import COMPACT_CAPACITY_PROGRESS_FIELDS
 from agent_py_agent.agent.conversation.compact_projection import (
@@ -63,6 +62,10 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests._tool_runtime_harness import (
     canonical_history_call,
     canonical_history_result,
+)
+from agent_py_agent.tests.support.conversation_fixtures import (
+    set_thread_summary,
+    summary_with_conversation_landmarks,
 )
 
 _SUMMARY = (
@@ -791,7 +794,7 @@ def test_active_prefix_inherits_view_without_ir_carrier(encrypted):
 def _seed_landmarked_previous(case):
     rows = [MessageLogEntry(message_id="msg-req", thread_id="t", role="user", content="原始要求：金额保留两位小数。")]
     previous = summary_with_conversation_landmarks("上一代摘要。" * 300, "", rows, options=LandmarkOptions(2_000)).text
-    case.thread = case.store.threads.update_summary(case.thread.thread_id, previous)
+    case.thread = set_thread_summary(case.store.threads, case.thread.thread_id, previous)
     return previous
 
 
@@ -874,7 +877,7 @@ def _seed_four_landmarks(case, filler: int = 400) -> str:
                             content=f"原始要求 {index}：第 {index} 张表金额保留两位小数。")
             for index, message_id in enumerate(_FOUR_IDS)]
     previous = summary_with_conversation_landmarks("上一代摘要。" * filler, "", rows, options=LandmarkOptions(2_000)).text
-    case.thread = case.store.threads.update_summary(case.thread.thread_id, previous)
+    case.thread = set_thread_summary(case.store.threads, case.thread.thread_id, previous)
     return previous
 
 

@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from agent_py_agent.agent.conversation import guidance_pending_index
+from agent_py_agent.agent.conversation import observation_index
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -58,8 +58,8 @@ def test_first_install_prunes_legacy_null_sources(store, tmp_path):
     assert _rows(path, "SELECT COUNT(*) FROM sources WHERE stamp='null'")[0][0] == 1
 
     # 清空安装缓存模拟进程重启；不改变磁盘代次或真实队列。
-    with guidance_pending_index._INSTALLED_LOCK:
-        guidance_pending_index._INSTALLED.clear()
+    with observation_index._INSTALLED_LOCK:
+        observation_index._INSTALLED.clear()
     assert store.guidance.pending_report("thread", "live", limit=5) == ([entry], [])
 
     assert _rows(path, "SELECT COUNT(*) FROM sources WHERE stamp='null'")[0][0] == 0

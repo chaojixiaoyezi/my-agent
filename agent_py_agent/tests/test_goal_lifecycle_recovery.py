@@ -14,6 +14,7 @@ from agent_py_agent.agent.gateway_parts.goal_control_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.support.conversation_fixtures import summary_with_conversation_landmarks
 
 
 # LLM: 只生成临时 owner 下的旧格式冲突样本，不通过产品创建入口绕过当前合同。
@@ -114,7 +115,8 @@ def test_active_goal_with_completed_task_can_be_explicitly_resumed(tmp_path):
 
 
 def test_resume_after_goal_no_progress_fuse_starts_a_fresh_count(tmp_path):
-    from agent_py_agent.agent.conversation.goal_progress_fuse import queue_goal_no_progress_notice
+    from agent_py_agent.agent.conversation.goal_progress_fuse import _no_progress_notice
+    from agent_py_agent.agent.conversation.host_notices import queue_host_notice
 
     agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
     store = agent.conversation_store
@@ -140,7 +142,7 @@ def test_resume_after_goal_no_progress_fuse_starts_a_fresh_count(tmp_path):
     paused = store.goals.load(thread.thread_id, goal_id=goal.goal_id)
     assert paused.status == "paused"
     assert paused.metadata["goal_continuation_fuse"]["reason_code"] == "GOAL_CONTINUATION_NO_PROGRESS"
-    assert queue_goal_no_progress_notice(store, paused)
+    assert queue_host_notice(store, paused.thread_id, _no_progress_notice(paused), replace_same_code=True)
 
     resumed = _control(agent, thread, "resume")
 
@@ -299,7 +301,6 @@ def test_followup_runtime_attempt_reuses_goal_and_settles_by_attempt(tmp_path):
 def test_compact_keeps_correction_without_editing_goal(tmp_path):
     from agent_py_agent.agent.conversation.compact_landmarks import (
         LandmarkOptions,
-        summary_with_conversation_landmarks,
     )
     from agent_py_agent.tests.test_conversation_goal_tools import _goal_agent
 

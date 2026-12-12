@@ -128,13 +128,6 @@ class BackgroundProcessSummary:
         return {name: getattr(self, name) for name in self.__dataclass_fields__}
 
 
-# LLM: 日志只是观察数据，不解释为控制指令或业务状态。
-# 类用途: 在概要外附带有界输出尾部。
-@dataclass(frozen=True)
-class BackgroundProcessDetail(BackgroundProcessSummary):
-    log_tail: tuple[str, ...] = ()
-
-
 # LLM: 显式owner上下文每次在缓存前回验；缓存接受条件只依赖home的唯一规范身份，拒绝在静态/动态出口均保留双字段。
 # 函数用途: 返回本范围进程及结构化诊断，让真实owner错配能触发消费端清帧。
 def list_background_processes(owner_home: Path, *, thread_id: str | None = None, active_only: bool = False,

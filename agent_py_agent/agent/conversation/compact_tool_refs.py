@@ -16,14 +16,6 @@ _LIMIT_COUNT = 24
 _PATH_ARGUMENTS = ("path", "working_dir")
 
 
-# LLM: The compact checkpoint owns the returned bounded projection; source messages remain the
-# authority. Prior entries retain their exact bytes, and the latest observation of a path wins.
-# 函数用途: 把已压缩路径索引和新历史合并，整条保留路径与来源；不读文件、不猜任务目录、不扩权限。
-def merge_compact_tool_refs(previous: object, rows: Iterable[object]) -> list[dict[str, str]]:
-    return merge_compact_tool_ref_lists(previous, (row_compact_tool_refs(row) for row in rows))
-
-
-# LLM: 与 merge_compact_tool_refs 同一行筛选与提取；只读本行 metadata，结果可由调用方按行缓存后再合并。
 # 函数用途: 返回一行规范记录贡献的路径提示（非 assistant、后台审计或展示记录为空）。
 def row_compact_tool_refs(row: object) -> list[dict[str, str]]:
     if getattr(row, "role", "") != "assistant" or is_audit_background_transcript_entry(row) or is_display_checkpoint(row):

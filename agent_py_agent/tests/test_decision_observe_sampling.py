@@ -34,7 +34,7 @@ from agent_py_agent.agent.conversation.decision_service import (
     DecisionStage,
     _decide_outcome,
     _DecideCall,
-    _observe_sampled_out,
+    _sampled_outcome,
 )
 from agent_py_agent.agent.settings.decision_settings_schema import (
     GENERAL_FIELDS,
@@ -126,7 +126,7 @@ def test_sampling_off_never_skips_even_with_many_successes(tmp_path):
     for _ in range(limits.OBSERVE_SAMPLED_SUCCESS_LIMIT_COUNT * 5):
         note_observe_sample_success(agent, POINT)
     row = {"effective_mode": "observe"}
-    assert _observe_sampled_out(agent, POINT, row, _settings(enabled=False)) is False
+    assert _sampled_outcome(agent, POINT, row, _settings(enabled=False)) is None
 
 
 def test_seventh_successful_call_is_skipped_and_reported_with_a_reason(tmp_path, monkeypatch):
@@ -137,11 +137,11 @@ def test_seventh_successful_call_is_skipped_and_reported_with_a_reason(tmp_path,
     _patch_decide(monkeypatch, agent, settings, row)
 
     for _ in range(limits.OBSERVE_SAMPLED_SUCCESS_LIMIT_COUNT):
-        assert _observe_sampled_out(agent, POINT, row, settings) is False
+        assert _sampled_outcome(agent, POINT, row, settings) is None
         outcome = _decide_outcome(agent, params, _call(stage))
         assert (outcome.status, outcome.mode) == ("success", "observe"), outcome.reason
 
-    assert _observe_sampled_out(agent, POINT, row, settings) is True
+    assert _sampled_outcome(agent, POINT, row, settings) is not None
     calls: list[int] = []
     from agent_py_agent.agent.conversation import decision_service as svc
 
@@ -159,7 +159,7 @@ def test_failures_and_timeouts_do_not_consume_the_quota(tmp_path):
         note_decision_reach(agent, POINT, "provider_failed")
         note_decision_reach(agent, POINT, "deadline")
     assert observe_sample_success_count(agent.home_paths, POINT) == 0
-    assert _observe_sampled_out(agent, POINT, {"effective_mode": "observe"}, _settings(enabled=True)) is False
+    assert _sampled_outcome(agent, POINT, {"effective_mode": "observe"}, _settings(enabled=True)) is None
     # 失败/超时只能落在原因码键上，不能混进成功样本键（否则失败会吃掉观察名额）。
     summary = decision_reach_summary(agent.home_paths, since=time.time() - 3600)["points"][POINT]
     assert summary["called"] == 0
@@ -172,10 +172,10 @@ def test_sample_quota_boundary_is_exactly_the_named_constant(tmp_path):
     row = {"effective_mode": "observe"}
     settings = _settings(enabled=True)
     for index in range(limits.OBSERVE_SAMPLED_SUCCESS_LIMIT_COUNT):
-        assert _observe_sampled_out(agent, POINT, row, settings) is False, f"第 {index + 1} 次就跳了，阈值偏小"
+        assert _sampled_outcome(agent, POINT, row, settings) is None, f"第 {index + 1} 次就跳了，阈值偏小"
         note_observe_sample_success(agent, POINT)
     assert observe_sample_success_count(agent.home_paths, POINT) == limits.OBSERVE_SAMPLED_SUCCESS_LIMIT_COUNT
-    assert _observe_sampled_out(agent, POINT, row, settings) is True
+    assert _sampled_outcome(agent, POINT, row, settings) is not None
 
 
 def test_observe_sample_limit_is_the_frozen_six(tmp_path):
@@ -196,7 +196,7 @@ def test_apply_point_is_not_sampled(tmp_path):
     agent = _agent(tmp_path)
     for _ in range(limits.OBSERVE_SAMPLED_SUCCESS_LIMIT_COUNT + 3):
         note_observe_sample_success(agent, POINT)
-    assert _observe_sampled_out(agent, POINT, {"effective_mode": "apply"}, _settings(enabled=True, mode="apply")) is False
+    assert _sampled_outcome(agent, POINT, {"effective_mode": "apply"}, _settings(enabled=True, mode="apply")) is None
 
 
 def test_observe_path_reads_sample_count_while_apply_skips_sampling(tmp_path, monkeypatch):
@@ -207,9 +207,9 @@ def test_observe_path_reads_sample_count_while_apply_skips_sampling(tmp_path, mo
 
     reads: list[int] = []
     monkeypatch.setattr(svc, "observe_sample_success_count", lambda *a, **k: reads.append(1) or 999)
-    assert _observe_sampled_out(agent, POINT, row, _settings(enabled=True)) is True
+    assert _sampled_outcome(agent, POINT, row, _settings(enabled=True)) is not None
     assert reads == [1]  # 普通 observe 点位会读样本计数
-    assert _observe_sampled_out(agent, POINT, {"effective_mode": "apply"}, _settings(enabled=True, mode="apply")) is False
+    assert _sampled_outcome(agent, POINT, {"effective_mode": "apply"}, _settings(enabled=True, mode="apply")) is None
     assert reads == [1]  # apply 不读样本计数
 
 

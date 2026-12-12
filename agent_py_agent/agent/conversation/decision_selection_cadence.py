@@ -16,7 +16,6 @@ from ..common.json_io import (
     write_json_file_atomic_unlocked,
 )
 
-SELECTION_CADENCE_EVERY_TURN = "every_turn"
 SELECTION_CADENCE_STRUCTURE_CHANGE = "structure_change"
 # 到达诊断的原因码：开了“只在结构变化时问”，且结构没变，所以这一轮没问。
 STRUCTURE_UNCHANGED = "structure_unchanged"
@@ -124,7 +123,6 @@ def _structure_path(home_paths: object) -> Path | None:
 
 
 __all__ = [
-    "SELECTION_CADENCE_EVERY_TURN",
     "SELECTION_CADENCE_STRUCTURE_CHANGE",
     "SELECTION_STRUCTURE_THREADS_COUNT",
     "STRUCTURE_UNCHANGED",

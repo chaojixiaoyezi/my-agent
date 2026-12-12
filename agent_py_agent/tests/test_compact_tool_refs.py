@@ -1,10 +1,15 @@
 from types import SimpleNamespace
 
 from agent_py_agent.agent.conversation.compact_tool_refs import (
-    merge_compact_tool_refs,
+    merge_compact_tool_ref_lists,
     normalize_compact_tool_refs,
+    row_compact_tool_refs,
 )
 from agent_py_agent.agent.conversation.native_history import canonical_native_messages_envelope
+
+
+def merge_compact_tool_refs(previous, rows):
+    return merge_compact_tool_ref_lists(previous, map(row_compact_tool_refs, rows))
 
 
 # LLM: This helper creates canonical tool pairs without executing them, keeping model prose separate.

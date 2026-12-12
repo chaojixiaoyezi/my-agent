@@ -19,9 +19,6 @@ from ..contracts.local_channel import (
     LOCAL_CHAT_SOURCE as LOCAL_CHAT_SOURCE,
 )
 from ..contracts.local_channel import (
-    TRANSCRIPT_DELIVERY_CHANNELS as TRANSCRIPT_DELIVERY_CHANNELS,
-)
-from ..contracts.local_channel import (
     supports_transcript_delivery as supports_transcript_delivery,
 )
 from .user_visible_text import sanitize_user_visible_text
@@ -427,7 +424,6 @@ __all__ = [
     "FakeDeliveryAdapter",
     "FakeDeliveryService",
     "ReplyEnvelope",
-    "TRANSCRIPT_DELIVERY_CHANNELS",
     "LOCAL_PRIVATE_CHANNELS",
     "UserReplyProjection",
     "leads_with_internal_signal",

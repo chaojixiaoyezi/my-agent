@@ -314,24 +314,6 @@ def reset_goal_progress_fuse(store: object, thread_id: str, *, clear_reason: boo
         return False
 
 
-# LLM: 通知正文由宿主固定生成，结构原因码随 notice 保存；复用 TUI/IM 同一最终消息投递口并按来源/代码替换去重。
-# 函数用途: 把熔断结果排入会话的待送达宿主提示，不另建消息或推送通道。
-def queue_goal_no_progress_notice(store: object, goal: object) -> bool:
-    from .host_notices import queue_host_notice
-
-    thread_id = str(getattr(goal, "thread_id", "") or "")
-    goal_id = str(getattr(goal, "goal_id", "") or "")
-    goals = getattr(store, "goals", None)
-    if goals is None or not thread_id or not goal_id:
-        return False
-    with goals.transition_guard(thread_id):
-        current = goals.load(thread_id, goal_id=goal_id)
-        notice = _no_progress_notice(current)
-        if notice is None:
-            return False
-        return queue_host_notice(store, thread_id, notice, replace_same_code=True)
-
-
 # LLM: 只有处于熔断暂停状态的 Goal 才生成提示；notice_id 是去重与取走的唯一标识，
 #   source/code 供同来源替换。文案由宿主固定生成，不读模型正文。
 # 函数用途: 按当前 Goal 的 fuse 状态构造熔断提示，未暂停或原因码不符时返回 None。
@@ -534,7 +516,6 @@ __all__ = [
     "next_idle_slice_count",
     "push_goal_no_progress_notice",
     "push_goal_withheld_notice",
-    "queue_goal_no_progress_notice",
     "record_goal_continuation_fuse",
     "reset_goal_continuation_fuse",
     "reset_goal_progress_fuse",

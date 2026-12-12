@@ -33,6 +33,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import ModelProfileError
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 
 
 def _fix3_background_supervisor(store):
@@ -2822,7 +2823,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
             "now": 10.0,
         }
     )
-    store.threads.update_summary(thread.thread_id, "创建前安全摘要-银杏31", now=10.25)
+    set_thread_summary(store.threads, thread.thread_id, "创建前安全摘要-银杏31", now=10.25)
     store.messages.append(
         {
             "thread_id": thread.thread_id,
@@ -2872,7 +2873,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
             "now": 13.0,
         }
     )
-    store.threads.update_summary(thread.thread_id, "后来污染摘要-红杉99", now=14.0)
+    set_thread_summary(store.threads, thread.thread_id, "后来污染摘要-红杉99", now=14.0)
     store.messages.append(
         {
             "thread_id": thread.thread_id,

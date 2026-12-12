@@ -203,10 +203,6 @@ def _strip_node_marker_lines(text: str) -> tuple[str, bool]:
     return "".join(kept), True
 
 
-def contains_internal_protocol(content: object) -> bool:
-    return sanitize_user_visible_text(content).removed_protocol
-
-
 def _strip_direct_xml_tool_blocks(text: str) -> tuple[str, int]:
     """Strip standalone ``<tool_name>...</tool_name>`` model downgrades.
 
@@ -231,6 +227,5 @@ def _strip_direct_xml_tool_blocks(text: str) -> tuple[str, int]:
 
 __all__ = [
     "UserVisibleTextSanitization",
-    "contains_internal_protocol",
     "sanitize_user_visible_text",
 ]

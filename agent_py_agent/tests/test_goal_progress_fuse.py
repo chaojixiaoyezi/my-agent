@@ -10,13 +10,14 @@ from agent_py_agent.agent.conversation.goal_progress_fuse import (
     FUSE_METADATA_KEY,
     NO_PROGRESS_REASON_CODE,
     WAKE_SNAPSHOT_KEY,
+    _no_progress_notice,
     goal_progress_snapshot,
     next_idle_slice_count,
-    queue_goal_no_progress_notice,
     reset_goal_progress_fuse,
     slice_has_progress,
     slice_progress_evidence,
 )
+from agent_py_agent.agent.conversation.host_notices import queue_host_notice
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -386,8 +387,8 @@ def test_no_progress_notice_is_deduplicated_by_existing_host_notice_queue(tmp_pa
     )
     assert tripped and paused_goal.metadata[FUSE_METADATA_KEY]["reason_code"] == NO_PROGRESS_REASON_CODE
 
-    assert queue_goal_no_progress_notice(store, paused_goal)
-    assert queue_goal_no_progress_notice(store, paused_goal)
+    assert queue_host_notice(store, paused_goal.thread_id, _no_progress_notice(paused_goal), replace_same_code=True)
+    assert queue_host_notice(store, paused_goal.thread_id, _no_progress_notice(paused_goal), replace_same_code=True)
 
     current_thread = store.threads.load(thread.thread_id)
     assert len(current_thread.pending_host_notices) == 1

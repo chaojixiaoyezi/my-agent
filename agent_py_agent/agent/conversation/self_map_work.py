@@ -146,16 +146,6 @@ def _remote_peers(context):
     return [row for row in projection.items if row["enabled"]], list(projection.errors)
 
 
-# LLM: 当前线程范围不能扩成owner全部进程；没有绑定保持未观测，不读取系统PID或任务账本。
-# 函数用途: 构造与原进程工具同形的可信范围。
-def _run_scope(context):
-    params = getattr(context.agent, "_current_run_params", None)
-    attrs = getattr(params, "task_attributes", None) or {}
-    return {"owner_id": context.agent.home_paths.owner_id, "owner_home": str(context.agent.home_paths.owner_home_dir),
-            "session_id": context.thread_id, "root_task_id": attrs.get("conversation_task_id", ""),
-            "run_id": getattr(params, "run_id", "")}
-
-
 # LLM: 原list_report会刷新持久记录；目录不能调用它或直接越过scope读盘，也不将旧status当本次活性。
 # 函数用途: 明确后台进程未观测，并给原生命周期工具的读取入口。
 def _processes(context):

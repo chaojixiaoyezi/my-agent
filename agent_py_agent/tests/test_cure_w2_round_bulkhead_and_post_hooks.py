@@ -47,7 +47,6 @@ from agent_py_agent.agent.common.cancellation import ToolCancelled
 from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalDecision
 from agent_py_agent.agent.conversation.task_rejected_actions import (
-    append_task_rejected_action,
     sync_task_rejected_actions,
 )
 from agent_py_agent.agent.tooling.action_policy import ActionDecision
@@ -434,7 +433,7 @@ def test_stage_trace_resilience():
 
 
 def test_task_rejected_actions_resilience(tmp_path):
-    """Verify append_task_rejected_action survives corrupt/unreadable files without aborting."""
+    """Verify sync_task_rejected_actions survives corrupt/unreadable files without aborting."""
     session_dir = tmp_path / "sessions"
     session_dir.mkdir(parents=True, exist_ok=True)
     agent = SimpleNamespace(
@@ -451,7 +450,8 @@ def test_task_rejected_actions_resilience(tmp_path):
     )
 
     # Should not raise even with simulated empty/broken state
-    append_task_rejected_action(agent, params, {"tool_name": "danger", "decision": "deny"})
+    params.runtime_rejected_actions.append({"tool_name": "danger", "decision": "deny"})
+    sync_task_rejected_actions(agent, params)
     assert len(params.runtime_rejected_actions) == 1
 
 

@@ -24,12 +24,6 @@ from ..runtime_errors import DataCorruptionError
 from ..user_space.home_indexes import is_sqlite_busy
 from .models import GuidanceEntry
 from .observation_index import (
-    _INSTALLED as _INSTALLED,
-)
-from .observation_index import (
-    _INSTALLED_LOCK as _INSTALLED_LOCK,
-)
-from .observation_index import (
     ObservationIndex,
     _bounded_seconds,
     _directory_stamp,
@@ -706,27 +700,3 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 允许来源已离开粗粒度窗口的空插话结果超出单片信任期继续命中。
     def _quiet_settled(self, signature):
         return _quiet_sources_settled(signature)
-
-    # LLM: 兼容显式全列表读口，不得在pending/recent或回执热路径调用。
-    # 函数用途: 返回已经完整恢复的全部送达事实。
-    def all_delivered(self, *, blocking=True, deadline=None):
-        for _ in range(3):
-            check_io_deadline(deadline)
-            found = None
-            try:
-                with self._read_connection(blocking=blocking, deadline=deadline) as conn:
-                    if conn is not None and self._acks_current(conn):
-                        found = dict(conn.execute('SELECT id,at FROM acks'))
-            except _ObservationReadSnapshotChanged:
-                continue
-            if found is not None:
-                self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
-                return found
-            break
-        check_io_deadline(deadline)
-        with self._connection(blocking=blocking, deadline=deadline) as conn:
-            complete = self._prepare_acks(conn, blocking=blocking, deadline=deadline)
-            result = dict(conn.execute('SELECT id,at FROM acks')) if complete else None
-        if result is None:
-            raise GuidanceIndexIncomplete('guidance delivered recovery is partial')
-        return result

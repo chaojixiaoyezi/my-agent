@@ -904,21 +904,6 @@ class ThreadStore:
         except Exception as exc:
             return None, {"thread_id": thread_id, **runtime_error_report(exc, context="conversation.thread.read", path=path)}
 
-    # LLM: 摘要更新只拥有摘要及活动时间，不能用陈旧完整线程覆盖最新记录。
-    # 函数用途: 原子更新会话摘要，不覆盖同时发生的任务目录、压缩游标或通道变化。
-    def update_summary(
-        self, thread_id: str, summary: str, *, now: float | None = None
-    ) -> ConversationThread:
-        current = now if now is not None else time.time()
-        return self.update_atomic(
-            thread_id,
-            lambda latest: replace(
-                latest,
-                summary=summary,
-                updated_at=max(latest.updated_at, current),
-            ),
-        )
-
     # LLM: 用户活动独立于updated_at；同请求去重，原线程锁内只更新活动字段，不把后台元数据当新输入。
     # 函数用途: 登记真实用户发言时间和单调代次，供闲置压缩提交核验。
     def record_user_activity(self, thread_id: str, *, request_id: str = "", now: float | None = None,

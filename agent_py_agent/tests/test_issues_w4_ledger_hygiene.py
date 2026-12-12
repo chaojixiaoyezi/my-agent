@@ -224,16 +224,12 @@ def test_real_policy_archive_purge_and_moved_lock_cleanup(tmp_path):
 # LLM: 结案归档只在没有dedupe时清主档和ledger，重放次数权威始终原样。
 # 函数用途: 验证quarantine归档保护与删除边界。
 def test_quarantine_archive_keeps_dedupe_and_never_reads_replayed(tmp_path):
-    from agent_py_agent.agent.conversation.store_wake_quarantine_archive import (
-        archive_stale_wake_quarantine,
-    )
-
     home, store = _owner(tmp_path)
     loose = _signal(store, key="", handled=False)
     retained = _signal(store, key="quarantine-key", handled=False)
     for signal in (loose, retained):
         _quarantine(store, signal)
-    assert archive_stale_wake_quarantine(store.storage, current=time.time() + 15 * DAY) == 2
+    assert store.gc_stale_ledger_records(now=time.time() + 15 * DAY)["archived_wake_quarantine"] == 2
     archive = store.storage.wake_quarantine_archive_dir
     ledger = archive / "ledger" / (loose.wake_signal_id + ".json")
     ledger.parent.mkdir(exist_ok=True)

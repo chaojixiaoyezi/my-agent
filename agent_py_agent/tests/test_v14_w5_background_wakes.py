@@ -474,7 +474,7 @@ def test_store_responsibility_legacy_rebuild_and_readonly(tmp_path, monkeypatch)
         index.unlink()
     assert responsibility_report(store)[1] is not None
     assert not index.exists(), "query must not rebuild legacy coverage"
-    store.wakes.rebuild_task_responsibility_index()
+    store.wakes.recover_task_responsibility_index()
     before = {path.relative_to(store.storage.root): path.read_bytes()
         for path in store.storage.root.rglob("*") if path.is_file()}
     opened = ConversationStore(store.storage.root, initialize=False)

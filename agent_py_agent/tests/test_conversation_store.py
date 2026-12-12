@@ -20,6 +20,7 @@ from agent_py_agent.agent.conversation import ConversationStore, message_scan
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 
 
 # LLM: 只生成临时canonical夹具，保留UTF8与换行字节，不触及用户历史。
@@ -231,7 +232,7 @@ def test_thread_messages_and_channel_bindings_survive_restart(tmp_path) -> None:
     store.messages.append({'thread_id': thread.thread_id, 'role': "user", 'content': "帮我持续跟进这个任务。", 'channel': "feishu", 'channel_message_id': "msg-1", 'now': 1001.0})
     store.threads.bind_channel({'thread_id': thread.thread_id, 'canonical_user_id': "user-1", 'channel': "wechat", 'channel_conversation_id': "wechat-chat-1", 'channel_user_id': "wechat-user-1", 'now': 1002.0})
     store.tasks.bind({'thread_id': thread.thread_id, 'task_id': "task-1", 'goal': "长期跟进 GitHub 项目", 'now': 1003.0})
-    store.threads.update_summary(thread.thread_id, "用户要求跨渠道延续同一任务。", now=1004.0)
+    set_thread_summary(store.threads, thread.thread_id, "用户要求跨渠道延续同一任务。", now=1004.0)
 
     reopened = ConversationStore(tmp_path / "conversations")
     resolved = reopened.threads.resolve(
@@ -1180,7 +1181,7 @@ def test_stale_message_snapshot_cannot_revert_selected_workspace(tmp_path, monke
             "now": 8.0,
         }
     )
-    store.threads.update_summary(thread.thread_id, "最新摘要", now=9.0)
+    set_thread_summary(store.threads, thread.thread_id, "最新摘要", now=9.0)
     store.threads.update_verbose_level(thread.thread_id, "full", now=10.0)
 
     loaded = store.threads.load(thread.thread_id)
@@ -2250,7 +2251,7 @@ def test_thread_record_cache_writer_does_not_publish_another_writers_fingerprint
     if method == 'write':
         case.store.threads.write(replace(case.thread, title='own-write'))
     else:
-        assert case.store.threads.update_summary(case.thread.thread_id, 'own-summary').summary == 'own-summary'
+        assert set_thread_summary(case.store.threads, case.thread.thread_id, 'own-summary').summary == 'own-summary'
     assert case.store.threads.require(case.thread.thread_id).title == 'external'
 
 

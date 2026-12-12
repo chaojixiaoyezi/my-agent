@@ -191,12 +191,6 @@ def projection_is_learnable(projection: object) -> bool:
     return facts.can_learn
 
 
-# LLM: 候选要证明来源，必须它引用的消息全部可学；没有可验证引用时不猜 user（保守关闭）。
-# 函数用途: 判断一组消息来源事实是否全部具备学习资格。
-def all_sources_learnable(facts_list: Sequence[AgentsLearningSourceFacts]) -> bool:
-    return bool(facts_list) and all(facts.can_learn for facts in facts_list)
-
-
 # LLM: Bot线程禁学先于任何消息投影；自动化痕迹仍收紧显式可学来源，不能由page_context或消息false覆盖。
 # 函数用途: 从宿主线程与消息推导来源，只读Bot即使携带显式user来源也不可学。
 def facts_for_message(
@@ -428,7 +422,6 @@ __all__ = [
     "SOURCE_BACKGROUND",
     "SOURCE_UNKNOWN",
     "TRIGGER_USER_DIALOGUE",
-    "all_sources_learnable",
     "background_projection",
     "child_projection_from_parent",
     "derive_source_projection",

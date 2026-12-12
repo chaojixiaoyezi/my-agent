@@ -154,27 +154,3 @@ def execute_workspace_control(store, command, *, thread_id: str, owner_home: Pat
             raise
         return ConversationControlResult(command.kind, False, "目录已变化，请刷新后重试",
             error_code="WORKSPACE_REVISION_CONFLICT")
-
-
-# LLM: 返回原线程与资产Store的只读投影，错误显式保留；调用方先提供可信owner和管理员标记，绝不创建.agent或锁。
-# 函数用途: 查询某个项目的会话、四类合并资产及规则来源，为门户和会话快照提供统一上下文。
-def get_workspace_context(*, owner_home: Path, workspace_root: Path, is_admin: bool = False,
-                          store=None, builtin_roots=()) -> dict[str, object]:
-    from ..assets.workspace_assets import WorkspaceAssetOverlay
-    from .store_layout import ConversationStorage
-    from .store_threads import ThreadStore
-
-    path = validate_workspace_directory(workspace_root, owner_home=owner_home, is_admin=is_admin)
-    overlay = WorkspaceAssetOverlay(path, owner_home=owner_home, builtin_roots=builtin_roots)
-    rows = overlay.list_assets()
-    assets = {kind: [row for row in rows if row["kind"] == kind[:-1]]
-        for kind in ("skills", "scripts", "workflows", "monitors")}
-    threads = store.threads if store is not None else ThreadStore(
-        ConversationStorage(owner_home / "conversations", initialize=False))
-    records, errors = threads.list_report(workspace_dir=str(path), limit=0)
-    records.sort(key=lambda thread: thread.updated_at, reverse=True)
-    return {"workspace_root": str(path), "assets": assets,
-        "asset_counts": {kind: len(rows) for kind, rows in assets.items()},
-        "agents": overlay.list_agents(), "threads": [thread.to_dict() for thread in records],
-        "active_thread_count": None if errors else sum(thread.status == "active" for thread in records),
-        "load_errors": errors}
