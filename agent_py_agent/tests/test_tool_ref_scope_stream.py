@@ -255,3 +255,24 @@ def test_lookup_observes_directory_creation_and_removal(tmp_path: Path) -> None:
     assert tool_output_paths.tool_output_roots_for_lookup(tmp_path) == (canonical, added.resolve())
     added.rmdir()
     assert tool_output_paths.tool_output_roots_for_lookup(tmp_path) == (canonical,)
+
+
+def test_ref_field_order_and_distinct_storage_facts(tmp_path):
+    row = index_row(tmp_path, "tool_output", "r", "call")
+    row.update(output_externalized=True, size_bytes="7", read_window={"start": 2}, page_window=None,
+               tool_operation={"effect_outcome": "committed"}, source_input="in", ok=False, error_code="FAILED")
+    fields = {"tool": "read_file", "call_id": "call", "scoped_call_id": "", "source_input": "in", "source_path": "in",
+              "parameters": {"path": "host.txt", "run_id": "host"}, "model_parameters": {"path": "model.txt"},
+              "request_id": "r", "conversation_request_id": "r", "run_id": "r", "attempt_id": "", "turn_id": "",
+              "task_id": "r", "ok": False, "status": "", "error_code": "FAILED", "sha256": "", "size_bytes": 7}
+    tail = {"read_window": {"start": 2}, "page_window": {}, "effect_outcome": "committed"}
+    output = {"kind": "tool_output", "path": row["path"], "artifact_ref": row["path"], "exists": False, **fields, **tail}
+    call = {"kind": "tool_call", **fields, "output_externalized": True, **tail}
+    for project, expected in (refs._source_ref, output), (refs._tool_call_ref, call):
+        actual = project(row)
+        assert list(actual.items()) == list(expected.items())
+        assert actual["parameters"] is not row["parameters"] and actual["read_window"] is not row["read_window"]
+        with pytest.raises(ValueError, match="bad-size"):
+            project({**row, "size_bytes": "bad-size"})
+    Path(row["path"]).touch()
+    assert refs._source_ref(row)["exists"] is True
