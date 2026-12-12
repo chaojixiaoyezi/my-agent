@@ -13,7 +13,6 @@ from ..assets.script_store import ScriptStore
 from ..common.json_io import locked_json_path
 from ..tooling.sandbox import SandboxUnavailable
 from .asset_evolution_routes import (
-    observe_evolution_trial,
     read_evolution_json,
     route_existing_script,
     route_new_script,
@@ -181,13 +180,9 @@ class AssetEvolutionService:
             return result
 
     # LLM: 每个目标先核blob身份再分类；网络草稿不自动发布，未验证目标不进入任何路线。
-    # 函数用途: 路由本轮有界目标与试用执行观察。
+    # 函数用途: 仅处理本轮有界目标，旧试用观察不再触发回滚。
     def _route_request(self, request):
         routes, notices = [], []
-        for row in request.get('executions', [])[:2048]:
-            result = observe_evolution_trial(self.home, row['asset_id'], row['execution'], commit=self.commit)
-            if result:
-                routes.append(result)
         for target in request.get('targets', [])[:32]:
             if target.get('verified') is not True:
                 continue
@@ -208,7 +203,7 @@ class AssetEvolutionService:
             if identifier:
                 result = route_existing_script(self.home, identifier, code,
                     maintenance_mode=self.maintenance_mode, candidate={'io_contract': target.get('io_contract', {})},
-                    commit=self.commit, evidence_ref=request['run_id'])
+                    commit=self.commit)
             else:
                 try:
                     result = route_new_script(self.home, request, target, code, family, commit=self.commit)
@@ -226,7 +221,7 @@ class AssetEvolutionService:
             if lesson:
                 routes.append(lesson)
         for row in routes:
-            if row.get('status') in ('proposal', 'draft', 'rolled_back', 'promoted', 'history_pending'):
+            if row.get('status') in ('proposal', 'draft', 'promoted'):
                 notices.append({'thread_id': request.get('thread_id', ''), 'status': row['status'],
                                 'asset_id': row.get('asset_id', ''), 'run_id': request['run_id']})
         return {'status': 'processed', 'routes': routes, 'notices': notices}

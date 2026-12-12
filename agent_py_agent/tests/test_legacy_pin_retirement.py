@@ -71,3 +71,19 @@ def test_thread_discovery_does_not_mount_assets(home):
     agent = SimpleNamespace(conversation_store=store)
     assert not _initial_loop_loaded_tool_names(agent, params, seed, SimpleNamespace(loaded_tool_names=()))
     assert store.threads.require(thread.thread_id).metadata == thread.metadata
+
+
+def test_old_trial_cannot_roll_back_current_code(home):
+    from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
+
+    root = home / "data/asset_evolution"
+    trial = root / "trials/collect.json"
+    before = _save(trial, {"schema_version": "asset_evolution_trial.v1", "asset_id": "collect",
+                           "promoted_version": 2, "promoted_definition_ref": "a" * 64,
+                           "promoted_sha256": "b" * 64, "base_version": 1, "active": True})
+    _save(root / "requests/old.json", {"schema_version": "asset_evolution_request.v1", "run_id": "old",
+          "executions": [{"asset_id": "collect", "execution": {"sha256": "b" * 64, "call_id": "c"}}]})
+    service = AssetEvolutionService(home)
+    assert service.process("old")["routes"] == []
+    assert service.process("old")["duplicate"]
+    assert trial.read_bytes() == before

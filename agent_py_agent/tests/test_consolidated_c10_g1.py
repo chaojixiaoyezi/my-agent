@@ -466,10 +466,6 @@ def _enqueue(case, book):
     return read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', run_id + '.json'))
 
 
-def _trial(case):
-    return read_evolution_json(case.home, ('data', 'asset_evolution', 'trials', 'sample.json'))
-
-
 @pytest.mark.parametrize('change', ['code', 'contract', 'summary'])
 def test_edit_between_execution_and_observation_never_reattributes_bytes(tmp_path, change):
     case, book = _case(tmp_path), _mutation_book('capture')
@@ -497,29 +493,7 @@ def test_edit_between_execution_and_observation_never_reattributes_bytes(tmp_pat
         assert request['targets'][0]['verified'] is True
 
 
-@pytest.mark.parametrize('change', ['contract', 'summary'])
-def test_same_code_new_descriptor_supersedes_trial_before_failure_count(tmp_path, change):
-    case = _case(tmp_path)
-    _seed_script(case)
-    current = _promote(case)
-    books = [_mutation_book(f'newer-{index}') for index in range(2)]
-    for index, book in enumerate(books):
-        _run(case, inputs={'fail': True}, book=book, call_id=f'failure-{index}')
-    descriptor = evolution_descriptor(current)
-    if change == 'contract':
-        descriptor = replace(descriptor, io_contract=IOContract(outputs=('result',)))
-    else:
-        descriptor = replace(descriptor, summary='较新的描述符')
-    newer = case.store.save_script(descriptor, _CURRENT, expected_revision=current['revision'])
-    for book in books:
-        _enqueue(case, book)
-        assert case.service.run_pending().status == 'skipped'
-    assert case.store.get_script('sample')['revision'] == newer['revision']
-    assert latest_version(case.home, 'script', 'sample')['version'] == 3
-    assert _trial(case)['active'] is False and _trial(case)['failures'] == 0
-
-
-def test_workspace_source_keeps_precedence_and_cannot_fail_owner_trial(tmp_path):
+def test_workspace_source_keeps_precedence_over_owner(tmp_path):
     case, book = _case(tmp_path), _mutation_book('workspace')
     _seed_script(case)
     current = _promote(case)
@@ -536,10 +510,9 @@ def test_workspace_source_keeps_precedence_and_cannot_fail_owner_trial(tmp_path)
         assert row['execution']['source_scope'] == 'workspace'
     assert case.service.run_pending().status == 'skipped'
     assert case.store.get_script('sample')['revision'] == current['revision']
-    assert _trial(case)['failures'] == 0
 
 
-def test_query_blocked_current_failure_is_not_a_trial_failure(tmp_path):
+def test_query_blocked_current_failure_skips_evolution(tmp_path):
     case = _case(tmp_path)
     _seed_script(case)
     _promote(case)
@@ -551,7 +524,6 @@ def test_query_blocked_current_failure_is_not_a_trial_failure(tmp_path):
         request = freeze_asset_mutations(case.home, book.mutations[0], run_id=run_id)
         assert request['evidence_tags'] == ['query_failed'] and request['executions'] == []
         assert AssetEvolutionService(case.home).process(run_id)['status'] == 'query_failed'
-    assert _trial(case)['failures'] == 0
 
 
 @pytest.mark.parametrize('inputs', [
@@ -640,49 +612,6 @@ def test_deterministic_evolution_failure_has_bounded_retry_and_correlated_termin
     assert not case.runtime.store.pending_requests()
 
 
-def test_duplicate_original_call_in_two_requests_is_idempotent(tmp_path):
-    case = _case(tmp_path)
-    _seed_script(case)
-    _promote(case)
-    args, receipt, _ = _run(case, inputs={'fail': True})
-    for run_id in ('delivery-a', 'delivery-b'):
-        book = _mutation_book(run_id)
-        _observe(case, book, args, receipt, 'original-call')
-        request = _enqueue(case, book)
-        assert request['executions'][0]['execution']['call_id'] == 'original-call'
-        assert case.service.run_pending().status == 'skipped'
-        assert _trial(case)['failures'] == 1 and _trial(case)['seen_calls'] == ['original-call']
-        assert case.store.get_script('sample')['code'] == _CURRENT
-
-
-def test_restore_cas_does_not_overwrite_edit_after_trial_identity_check(tmp_path, monkeypatch):
-    case, book = _case(tmp_path), _mutation_book('cas')
-    _seed_script(case)
-    _promote(case)
-    for index in range(2):
-        _run(case, inputs={'fail': True}, book=book, call_id=f'cas-{index}')
-    request = _enqueue(case, book)
-    saved, original = [], ScriptStore.save_script
-
-    def edit_before_restore(self, descriptor, code, **options):
-        if self.owner_home == case.home and code == _SOURCE and not saved:
-            current = self.get_script('sample')
-            newer = replace(evolution_descriptor(current), summary='恢复提交前的新说明')
-            saved.append(original(self, newer, _CURRENT, expected_revision=current['revision']))
-        return original(self, descriptor, code, **options)
-
-    monkeypatch.setattr(ScriptStore, 'save_script', edit_before_restore)
-    assert case.service.run_pending().status == 'retry'
-    assert len(saved) == 1 and case.store.get_script('sample')['revision'] == saved[0]['revision']
-    assert case.store.get_script('sample')['code'] == _CURRENT
-    assert _trial(case)['failures'] == 1
-    assert case.service.run_pending().status == 'skipped'
-    assert _trial(case)['active'] is False and _trial(case)['failures'] == 1
-    after = read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', 'cas.json'))
-    assert after['executions'] == request['executions']
-    assert latest_version(case.home, 'script', 'sample')['version'] == 3
-
-
 def test_owner_fifo_has_one_active_processor_with_deterministic_interleaving(tmp_path, monkeypatch):
     case, _, head, next_path = _queued_structured_target(tmp_path)
     entered, release = threading.Event(), threading.Event()
@@ -760,53 +689,6 @@ def test_evolution_control_or_uncertain_outcome_keeps_original_request(tmp_path,
     assert case.runtime.backend.prompts == []
     with case.runtime.store.run_lock():
         assert case.runtime.store.read_request(head)['attempts'] == 0
-
-
-def test_real_restore_committed_readback_failure_keeps_request_and_attempts(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import AssetPostCommitReadbackError
-
-    case, book = _case(tmp_path), _mutation_book('readback')
-    _seed_script(case)
-    current = _promote(case)
-    for index in range(2):
-        _run(case, inputs={'fail': True}, book=book, call_id=f'readback-{index}')
-    frozen = _enqueue(case, book)
-    head = case.runtime.store.pending_requests()[0]
-    before = head.read_bytes()
-    ledger = case.runtime.store.ledger_path
-    events = ledger.read_bytes() if ledger.exists() else None
-    original, committed = ScriptStore._readback_after_commit, []
-
-    def fail_projection(record):
-        raise OSError('single post-commit projection read unavailable')
-
-    def post_commit_readback(self, asset_id):
-        if self.owner_home != case.home:
-            return original(self, asset_id)
-        committed.append(asset_id)
-        # 保留原Store提交、读回与异常包装，只在已提交后的展示读取注入一次真实I/O故障。
-        with monkeypatch.context() as patch:
-            patch.setattr(self, '_project_record', fail_projection)
-            return original(self, asset_id)
-
-    monkeypatch.setattr(ScriptStore, '_readback_after_commit', post_commit_readback)
-    fd_before = _descriptor_count()
-    with pytest.raises(AssetPostCommitReadbackError) as raised:
-        case.service.run_pending(expected_request_path=head)
-    assert isinstance(raised.value.__cause__, OSError)
-    assert committed == ['sample']
-    restored = case.store.get_script('sample')
-    assert restored['code'] == _SOURCE and restored['revision'] > current['revision']
-    assert head.read_bytes() == before and case.runtime.store.read_request(head)['attempts'] == 0
-    assert (ledger.read_bytes() if ledger.exists() else None) == events
-    assert read_evolution_json(case.home, ('data', 'asset_evolution', 'requests', 'readback.json')) == frozen
-    assert _trial(case)['active'] is True
-    with case.runtime.store.run_lock():
-        assert case.runtime.store.pending_requests() == [head]
-    fd_after = _descriptor_count()
-    print(json.dumps({'scenario': 'committed-readback-unknown', 'fd_before': fd_before,
-                      'fd_after': fd_after, 'fd_delta': fd_after - fd_before}))
-    assert fd_after == fd_before
 
 
 def _descriptor_count():
