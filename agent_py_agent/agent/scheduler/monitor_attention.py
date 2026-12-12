@@ -655,10 +655,19 @@ def pending_attention_notices(job, *, now=None):
                  and item.get('retry_at', 0) <= clock)
 
 
+def notice_needs_rearm(item, *, force):
+    # 未尝试过的预约提醒有独立的首次发送时间，提前唤起只适用于失败后的退避。
+    if item.get('reminder') and not item.get('last_status') and not item.get('attempts'):
+        return False
+    return item.get('status') == 'undelivered' or bool(force and item.get('retry_at'))
+
+
 def rearm_notices(job, *, force):
     """旧版耗尽次数的记录原地恢复。提前重试只清时间，不清尝试次数、已发回执和冻结键。"""
     attention = deepcopy(job['attention'])
     for item in attention['notices']:
+        if not notice_needs_rearm(item, force=force):
+            continue
         for row in (item, *item.get('route_receipts', {}).values()):
             if row.get('status', 'pending') in ('pending', 'undelivered'):
                 row['status'] = 'pending'

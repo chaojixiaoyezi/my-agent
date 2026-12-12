@@ -236,7 +236,7 @@ class SchedulerTickProgress:
                 repo._release_tick_store_source()
 
     def _publish_pending_attention(self, service, page, *, now=None):
-        from .monitor_attention import rearm_notices, retryable_notices
+        from .monitor_attention import notice_needs_rearm, rearm_notices, retryable_notices
 
         # 只在原有有界扫描中消费请求。跨页期间收到的新请求留到下一轮。
         if page.after is None:
@@ -267,7 +267,7 @@ class SchedulerTickProgress:
                 job, _error = repo._parse_job(raw)
                 if job is not None and job["job_id"] == job_id:
                     try:
-                        if any(n['status'] == 'undelivered' or force and n.get('retry_at') for n in notices):
+                        if any(notice_needs_rearm(n, force=force) for n in notices):
                             job = repo.update_job_attention(job_id, lambda current: rearm_notices(current, force=force),
                                                             expected_version=job['version'])
                         _AttentionWake(job_id).publish(service, job=job, now=now)

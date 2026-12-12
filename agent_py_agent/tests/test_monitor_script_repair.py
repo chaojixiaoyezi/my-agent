@@ -152,9 +152,13 @@ def test_script_repair_through_scheduler(tmp_path, kind, case):
     assert len(model.prompts) == count and messages() == [question]
     with pytest.raises(SchedulerConflictError):
         repo.reserve_manual_run(job_id)
-    if case == 'pre' and kind == 'user':
+    if case == 'pre':
+        from agent_py_agent.agent.scheduler.monitor_attention import rearm_notices
+
         reminder, = repo.get_job(job_id)['attention']['notices']
         assert reminder['reminder']
+        # 本人发言或渠道恢复应唤起失败重投，不能把次日的提醒提前到本次会话。
+        repo.update_job_attention(job_id, lambda current: rearm_notices(current, force=True))
         for delta in (-1, 0, 86401):
             assert flush_attention(agent, job_id, now=reminder['retry_at'] + delta)
             assert len(messages()) == (1 if delta < 0 else 2)
