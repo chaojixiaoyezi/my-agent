@@ -1,23 +1,10 @@
-# 模块用途: 执行监控工具并保存JSON对象结果，让断点触发依赖修复或按非空run提示词进入原模型续跑。
+"""执行监控工具，保存结构化结果，失败仍由原调度策略处理。"""
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 
-_WORKFLOW_STORE_READ_ERRORS = (
-    OSError,
-    sqlite3.Error,
-    ValueError,
-    LookupError,
-    TypeError,
-    OverflowError,
-    RuntimeError,
-)
 
-
-# LLM: 原租约/权限不变；断点先入账，run.prompt非空才借原notify修复；否则仅完成监控观察供依赖消费，不改变工具失败事实。
-# 函数用途: 运行NO工具并保存对象结果，结构化断点按任务冻结参数升级，普通失败保持零模型与原收口。
 def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None):
 
     from ..agent_core.runtime.loop_models import RunParams

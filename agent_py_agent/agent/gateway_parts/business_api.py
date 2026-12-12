@@ -863,11 +863,7 @@ def _error_code(error):
                               'BACKGROUND_AGENT_LIMIT_REACHED',
                               'SPACE_MISMATCH', 'AGENT_NOT_AVAILABLE', 'IDENTITY_TRANSITION_CONFLICT', 'CONTROLLER_IDENTITY_CONFLICT',
                               'MODEL_PROFILE_UNAVAILABLE', 'SUBAGENT_GUIDANCE_TARGET_NOT_RUNNING', 'SESSION_TASK_RATE_LIMIT',
-                              'WORKFLOW_ALREADY_EXISTS', 'WORKFLOW_READ_ONLY',
-                              'WORKFLOW_REFERENCE_MISMATCH', 'WORKFLOW_RECYCLED', 'WORKFLOW_NOT_ACTIVE',
-                              'WORKFLOW_REFERENCED_OR_COVERAGE_UNKNOWN', 'WORKFLOW_UNASSIGNED',
-                              'WORKFLOW_RECONCILIATION_REQUIRED', 'WORKFLOW_RESOLUTION_UNAVAILABLE',
-                              'WORKFLOW_SPACE_MISMATCH', 'SUBSCRIPTION_REMOVED'} else
+                              'SUBSCRIPTION_REMOVED'} else
               # S2-6c：归档提示同属未找到；只是"可能已归档"，不能断言永久消失，所以不用 410。
               404 if code.endswith('_NOT_FOUND') or code in {'SPACE_SCOPE_MISMATCH', 'RUNTIME_HISTORY_ARCHIVED'} else
               403 if code in {'ACTOR_REQUIRED', 'BUSINESS_ACCESS_DENIED', 'HUMAN_RESPONSE_REQUIRED',

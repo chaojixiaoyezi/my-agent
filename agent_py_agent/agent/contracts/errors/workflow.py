@@ -3,69 +3,7 @@
 from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, error_entries_with_hint, error_entry
 
-_REDO_DECISION_HINT = (
-    '向用户说明原运行 ID、步骤 ID 和可能已发生的效果，请本人选择「重做一次」「标记完成（已发生）」或「放弃（接受不确定）」。'
-    '仅在本人明确要求重做本次运行后，才调 workflows(action="settle_run", workflow_run_id=..., decision="redo", expected_revision=..., step_ids=[...])，'
-    '宿主会请本人确认。选择分支或说「继续」不构成重做授权。'
-)
-
-
-def closed_workflow_run_hint(awaiting_decision: bool | None = None) -> str:
-    inspect = '先调 workflows(action="inspect_run", workflow_run_id=...) 核对原运行。'
-    closed = '原运行已关闭，无需裁决；仅在本人要求时另开新运行。'
-    if awaiting_decision is False:
-        return inspect + closed
-    if awaiting_decision is True:
-        return inspect + _REDO_DECISION_HINT
-    return inspect + '仅在步骤仍待裁决时，' + _REDO_DECISION_HINT + '否则' + closed
-
-
 CONTRACTS: tuple[ErrorContract, ...] = (
-    error_entry(
-        "WORKFLOW_RUN_BUSY", "resource",
-        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
-        "原运行仍被执行者持有，本次控制未开始；先读原快照，需停止时只用原会话/stop或已绑定取消入口，等待终态证明，不重开同一运行。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_PATCH_FORBIDDEN", "contract",
-        RecoveryAction.REQUEST_APPROVAL,
-        "原待审步骤尚未执行，不能用修复输出冒充审核通过；按原候选版本完成独立审核后再恢复，不补造执行结果。",
-    ),
-    error_entry(
-        "WORKFLOW_NOTIFICATION_RECEIPT_STORE_UNAVAILABLE", "execution",
-        RecoveryAction.MANUAL_REVIEW,
-        "通知去重收据读写未获确认；核对原认领与实际投递回执，保留queued/dispatching/unknown事实，未核实前不能重新发送。",
-    ),
-    error_entry(
-        "WORKFLOW_SCOPE_REMOVE_REQUIRES_BOUND_SPACES", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "清空空间绑定要求工作流当前确有spaces绑定；核对原scope，显式孤立应提交unassigned及空space_ids，不把空数组解释为全局授权。",
-    ),
-    error_entry(
-        "WORKFLOW_RESOLUTION_UNAVAILABLE", "capability",
-        RecoveryAction.MANUAL_REVIEW,
-        "宿主没有可信核验入口；保留原operation及prior_effect_outcome并核对目标结果，不生成新键重做或由模型补签核验。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_UNAVAILABLE", "capability",
-        RecoveryAction.REPORT_BLOCKER,
-        "原执行宿主缺少审核资源只读器；在同一Owner和原任务恢复可信调度器后重新审核，不能用无内容钉子的旧票执行。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_PRECONDITION_MISSING", "contract",
-        RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
-        "旧待审记录缺少资源钉子；不补签旧票，由原任务显式返工修订实际候选、绑定新版本并重新独立审核。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_PRECONDITION_CHANGED", "contract",
-        RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
-        "资源内容或实参与受审钉子已不一致；保留原候选和票据，显式修订候选后重新审核，不覆盖旧摘要或原样恢复。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_HISTORY_INCOMPLETE", "resource",
-        RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
-        "同候选审核历史覆盖不完整，不能据截断窗口声称全部通过；由原任务绑定新候选版本重新独立审核，不追加替票或盲目恢复。",
-    ),
     error_entry(
         "CASE_OWNER_MISMATCH", "permission",
         RecoveryAction.CHANGE_STRATEGY,
@@ -76,97 +14,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         "显式thread_id/task_id与当前宿主canonical绑定不一致，本次未创建协作单。省略这两个可选字段并沿原运行绑定，不要填写其它线程或任务冒充来源；保留原协作需求。",
     ),
-    error_entry(
-        "WORKFLOW_ARTIFACT_RUN_LOCATOR_INCOMPLETE", "resource",
-        RecoveryAction.READ_ARTIFACT_REF,
-        "产物运行定位索引尚未覆盖完整；使用已有精确run_id读取原归档，不能据缺定位宣称无产物。无法确认时保留partial，勿重新执行工作流。",
-    ),
-    error_entry(
-        "WORKFLOW_RUN_INDEX_RECOVERY_PENDING", "resource",
-        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
-        "运行列表投影仍在恢复，可能已推进部分索引；稍后重新读取列表或按精确run_id读取规范记录，不重启或重做工作流。",
-        retryable=True,
-    ),
-    error_entry(
-        "WORKFLOW_COMPLETION_CLOCK_FAILED", "execution",
-        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
-        "工作流完成计时失败；先核原终态及terminal_committed，仅沿原运行和原幂等键修复完成计时，不重新执行节点或发送产物。",
-    ),
-    error_entry(
-        "WORKFLOW_ISOLATION_UNAVAILABLE", "capability",
-        RecoveryAction.CHANGE_STRATEGY,
-        "当前没有具备只读效果核验和真实期限的研判执行器；改用原无状态stateless_skill，取数放在有权限的前置tool_call，不把任意callable或模型声明当隔离证明。",
-    ),
-    error_entry(
-        "WORKFLOW_REPLAN_READY", "state",
-        RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
-        "已完成一轮重新规划，计划仅供修订；修改真实候选并重新独立审核，原待审步骤未执行，不能把规划完成当作批准或重播已成功步骤。",
-    ),
-    error_entry(
-        "WORKFLOW_REWORK_LIMIT_REACHED", "state",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "重新规划达到冻结策略上限；保留原运行、计数和审核门，修订候选或请用户调整后续计划，不清零计数、放宽策略或原样自动重试。",
-    ),
-    error_entry(
-        "WORKFLOW_REWORK_NO_PROGRESS", "state",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "重新规划连续没有进展，已到冻结策略边界；保留原计数与候选，请用户确认实质修订或后续计划，不换键重复相同规划。",
-    ),
-    error_entry(
-        "WORKFLOW_REPLAN_FAILED", "execution",
-        RecoveryAction.REPORT_BLOCKER,
-        "本轮重新规划失败；核对原rework_state的error_code、error_type和analysis_attempts，保留已消耗轮数及审核门，不重播原业务步骤或把失败规划当候选批准。",
-    ),
-    error_entry(
-        "WORKFLOW_OWNER_MISMATCH", "permission",
-        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
-        "工作流Owner与当前宿主不一致；回到原Owner及原运行核对身份，不能改actor、Owner参数或临时属性冒认。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_PERMISSION_DENIED", "permission",
-        RecoveryAction.REQUEST_PERMISSION,
-        "审核资源尚未读取；原副作用入口必须非拒绝，对应只读入口必须明确许可。核对原工具、业务及路径授权后重新审核，不绕过审核门。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_READ_FAILED", "execution",
-        RecoveryAction.REPAIR_EVIDENCE_REFS,
-        "审核资源读取未成功；按原source_error_code和exception_type核对权限及资源状态，取得受审版本证据后重新审核，不沿旧票盲重试。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_ARGUMENTS_INVALID", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "原工具调用参数未通过审核前校验；按原工具Schema修正候选参数并重新审核，不能跳过校验执行。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_CONFLICT", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "显式参数与当前资源摘要冲突；核对preview后修订候选并重新审核，不覆盖宿主约束钉子或复用旧票。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_INVALID", "contract",
-        RecoveryAction.REPORT_BLOCKER,
-        "宿主审核钩子返回了无效约束；保留原候选并由宿主修复该工具的约束适配，不能由模型补造钉子或继续执行。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_READ_ACTION_MISSING", "contract",
-        RecoveryAction.REPORT_BLOCKER,
-        "该工具缺少审核所需的只读动作投影；由宿主补齐原工具适配或选择已支持的合法工具，不改用副作用动作读取材料。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PRECONDITION_READ_ACTION_INVALID", "contract",
-        RecoveryAction.REPORT_BLOCKER,
-        "宿主只读动作投影不是有效参数对象；修复原工具适配后重新审核，不执行原副作用动作或猜造权限。",
-    ),
-    error_entry(
-        "WORKFLOW_FOREACH_INVALID", "contract",
-        RecoveryAction.CHANGE_STRATEGY,
-        "foreach声明不满足合同；核对原输入数组、批次边界及准确schema，修正原定义，不去掉断言或重跑已有副作用。",
-    ),
-    error_entry(
-        "WORKFLOW_BATCH_FAILED", "execution",
-        RecoveryAction.MANUAL_REVIEW,
-        "批次按fail_fast策略失败；查看原批次结果及已执行事实，修复准确断点，不从头重放成功批次或忽略失败。",
-    ),
     *(error_entry(
         code, "contract",
         RecoveryAction.CHANGE_STRATEGY,
@@ -174,8 +21,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     )
       for code in (
         "WORKFLOW_CONCURRENCY_UNSUPPORTED",
-        "WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED",
-        "WORKFLOW_INPUT_BUDGET_INVALID",
     )),
     *(error_entry(
         code, "state",
@@ -193,7 +38,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原资源或输入预算已达上限；核对当前用量与真实运行，按既有策略等待或缩小工作，不拆身份、修改策略或重放已开始业务。",
     )
       for code in (
-        "WORKFLOW_ANALYSIS_INPUT_OVER_BUDGET",
         "WORKFLOW_RUN_QUEUE_FULL",
     )),
     *(error_entry(
@@ -221,10 +65,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'SCHEDULER_EXECUTION_DEFINITION_STALE', 'state',
         RecoveryAction.CHANGE_STRATEGY,
         '计划固定的资产定义已变化；需显式更新计划的执行定义引用后再运行，不自动采用新定义。',
-    ),
-    error_entry(
-        'WORKFLOW_EXECUTION_FAILED', 'execution', RecoveryAction.MANUAL_REVIEW,
-        '先调 workflows(action="inspect_run", workflow_run_id=...) 查看断点、步骤效果和恢复选项。效果未知时勿续跑或重跑，待本人裁决；确定失败才按断点 resume，改定义须有修改授权。',
     ),
     error_entry(
         'SCHEDULER_DEFINITION_GENERATION_CONFLICT', 'state',
@@ -266,11 +106,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "SCRIPT_REVISION_DRIFT", "state",
         RecoveryAction.REQUEST_USER_INPUT,
         "依赖脚本已偏离原固定版本；核对变更与原断点，取得显式漂移确认后沿原工作流恢复，不自动接受新脚本或重新运行整条链。",
-    ),
-    error_entry(
-        "WORKFLOW_OUTPUT_CONTRACT_VIOLATION", "contract",
-        RecoveryAction.CHANGE_STRATEGY,
-        "原工作流输出未满足声明合同；核对缺失字段和类型并修复原断点，保留已执行步骤事实，不删除合同要求或从头重放副作用。",
     ),
     error_entry(
         "DECISION_SETTINGS_CONFLICT", "state",
@@ -331,42 +166,26 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "effects 只能是 read_only、idempotent 或 external；本次未写入，改成允许值后重试。",
         retryable=True,
     ),
-    # 结果未确认运行的显式收口（settle_run / schedule settle / /schedule settle）。
+    error_entry(
+        "SCHEDULER_WORKFLOW_RETIRED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "旧工作流引擎已退役，未执行。请用固定脚本和一段说明重建监控。",
+    ),
     error_entry(
         "WORKFLOW_SETTLE_DECISION_INVALID", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        'decision 只接受 confirm_done（已发生）、confirm_not_done（未发生或接受不确定）或 redo（另起新运行重做一次）。'
-        + _REDO_DECISION_HINT,
+        "未执行重做。请在原监控核对本轮，选择已发生或未发生。",
         retryable=True,
-    ),
-    error_entry(
-        "WORKFLOW_SETTLE_DECISION_NOT_PERMITTED", "permission",
-        RecoveryAction.REQUEST_APPROVAL,
-        _REDO_DECISION_HINT,
-    ),
-    error_entry(
-        "WORKFLOW_RUN_NOT_UNSETTLED", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        '该运行无需裁决。调 workflows(action="inspect_run", workflow_run_id=...) 查看原记录。',
-    ),
-    error_entry(
-        "WORKFLOW_SETTLE_RUN_EXECUTING", "resource",
-        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
-        "原运行仍在执行，不能收口；等它结束（或用原取消入口停止）后再收口。",
     ),
     error_entry(
         "WORKFLOW_BATCH_PARTIAL_FAILURE", "state",
         RecoveryAction.REPORT_BLOCKER,
-        "foreach 按 continue/collect_errors 跑完但有批失败：运行记为失败，不算成功；成功项结果在步骤输出里，失败项见 escalation_result.partial_failure。把失败项和原因告诉用户；修好原因后用 workflows inspect_run 核对，再 resume 只重跑失败批。",
-    ),
-    error_entry(
-        'WORKFLOW_RUN_CLOSED_BY_NEWER_RUN', 'state', RecoveryAction.CHANGE_STRATEGY,
-        closed_workflow_run_hint(),
+        "旧工作流有部分步骤失败。保留已有结果，先逐项核对副作用，再用固定脚本重建监控。",
     ),
     error_entry(
         "SCHEDULE_NO_UNSETTLED_OCCURRENCE", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "这个监控没有待裁决的未确认轮次；用 schedule get 查看 attention，或直接用 workflows settle_run 指定原运行。",
+        "这个监控没有待裁决的未确认轮次。请查看原监控历史。",
     ),
     error_entry(
         "ASSET_DESCRIPTION_STALE", "tool",
@@ -398,7 +217,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "ASSET_KIND_INVALID", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "资产类型只能是 monitor、workflow、script 或 skill（uses 只接受 workflow、script、skill）；修正 kind 后重试。",
+        "资产类型只能是 monitor、script 或 skill。旧工作流已退役，请改用固定脚本和监控。",
         retryable=True,
     ),
     error_entry(
@@ -429,7 +248,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED", "tool",
         RecoveryAction.CHANGE_STRATEGY,
-        "影子运行只支持已发布的工作流候选；先用 workflows 把逻辑做成工作流并 publish，再用返回的版本号 shadow_start。",
+        "旧工作流引擎已退役，未启动影子运行。请用固定脚本重建监控。",
     ),
     error_entry(
         "SCHEDULER_SHADOW_UNSUPPORTED", "tool",
@@ -520,16 +339,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "FLOW_TRUNCATED", "resource",
         RecoveryAction.CHANGE_STRATEGY,
         "流程图超过节点或连线上限，只返回了前面的部分；改从更小的起点（单个工作流或监控）查询。",
-    ),
-    error_entry(
-        "SUBWORKFLOW_CYCLE", "contract",
-        RecoveryAction.CHANGE_STRATEGY,
-        "子工作流互相引用形成环，流程图对同一工作流只展开一次；修正子工作流引用。",
-    ),
-    error_entry(
-        "SUBWORKFLOW_DEPTH_LIMIT", "resource",
-        RecoveryAction.CHANGE_STRATEGY,
-        "子工作流嵌套超过展开层数上限，更深的层级没有画出；从更深的子工作流单独查询。",
     ),
     error_entry(
         "CANDIDATE_NOT_FOUND", "state",
@@ -727,104 +536,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
          "读取原派工操作及返回的子运行 ID，核实父子归属与终态，再决定是否继续派工。"),
         ("REVIEW_DISPATCH_HISTORY_LIMIT", "state", False, RecoveryAction.MANUAL_REVIEW,
          "派工历史达到本次检查上限。核对原操作链，在原任务下安排独立评审。"),
-        ("WORKFLOW_QUEUE_AUTHORIZATION_CHANGED", "permission", False, RecoveryAction.REPORT_BLOCKER,
-         "排队运行在启动前复核时已跳过。核对原运行的资源授权和启用状态后再决定是否发起新运行。"),
-        ("WORKFLOW_QUEUE_TICKET_UNCONFIRMED", "state", False, RecoveryAction.MANUAL_REVIEW,
-         "本次恢复未启动执行。核对原运行 ID、队列票据与持有者，再根据原队列状态处理。"),
-        ("WORKFLOW_QUEUE_START_EFFECT_UNCONFIRMED", "state", False, RecoveryAction.MANUAL_REVIEW,
-         "已排队运行缺少未启动或已结算证明。先核实原执行体和回执，避免重放已有副作用。"),
-        ("WORKFLOW_QUEUED_INITIAL_START_CANNOT_BE_REPLACED", "validation", False, RecoveryAction.CHANGE_STRATEGY,
-         "本次恢复未启动。初次排队项只接受冻结的原参数，按原运行和票据检查版本后恢复。"),
-        ("WORKFLOW_QUEUE_RECOVERY_UNAVAILABLE", "storage", False, RecoveryAction.MANUAL_REVIEW,
-         "该队列项已延后。核对原运行、准入回执及诊断记录后恢复原票据。"),
         ("SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED", "runtime", False, RecoveryAction.MANUAL_REVIEW,
          "Windows 已观察到主进程退出。需要确认清理时，核对原租约及其子进程树后再释放资源。"),
     )),
     error_entry(
         "WORKFLOW_RECONCILIATION_REQUIRED", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        '不要原样重试。核对原操作和目标结果，核验须对应同一运行、步骤、版本和尝试。效果仍未确认时，' + _REDO_DECISION_HINT,
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_SERVICE_UNAVAILABLE", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "本次未执行：冻结工作流声明审核策略，但宿主审核服务不可用。请由原Owner和任务恢复原审核服务；不要删除策略、新建无关空间或原样重试副作用。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_REQUIRED", "permission",
-        RecoveryAction.REQUEST_APPROVAL,
-        "该步骤需要独立审核。请有权的另一位执行者核对本次候选并登记审核，通过后恢复同一工作流运行。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_STALE", "state",
-        RecoveryAction.REQUEST_APPROVAL,
-        "已有审核与当前候选不符。请核对步骤、版本和尝试，取得对应候选的独立审核后恢复原运行。",
-    ),
-    error_entry(
-        "WORKFLOW_REVIEW_CHANGES_REQUESTED", "state",
-        RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
-        "审核要求修改。请处理该候选的评审意见，再对修订版本提交独立审核。",
-    ),
-    error_entry(
-        "WORKFLOW_SUBWORKFLOW_CHILD_MISSING", "state",
-        RecoveryAction.MANUAL_REVIEW,
-        "原子工作流编号或运行记录缺失，执行结果未知。核对原步骤收据并恢复原子运行记录，禁止重新派发。",
-    ),
-    error_entry(
-        "WORKFLOW_CONDITION_SUBJECT_TRUNCATED", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "正则输入超出字符预算，条件未知且步骤尚未执行。请缩短输入或由部署方调整字符预算后重跑。",
-    ),
-    error_entry(
-        "WORKFLOW_CONDITION_INVALID", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "工作流步骤分支条件表达式结构不合法；请按受支持的结构化条件语法修正定义后再保存或预览。",
-    ),
-    error_entry(
-        "WORKFLOW_ISOLATION_TOOL_FORBIDDEN", "permission",
-        RecoveryAction.CHANGE_STRATEGY,
-        "只读分析隔离步骤禁止调用具有变更副作用的工具；请改用只读查询工具或移至受控执行步骤。",
-    ),
-    error_entry(
-        "WORKFLOW_NOTIFICATION_DELIVERY_FAILED", "network",
-        RecoveryAction.RETRY_AFTER_BACKOFF,
-        "工作流通知投递未成功；请先核对通道适配器回执与目标会话状态，避免重复发送通知。",
-        retryable=True,
-    ),
-    error_entry(
-        "WORKFLOW_NOTIFICATION_RESULT_UNRECOGNIZED", "state",
-        RecoveryAction.MANUAL_REVIEW,
-        "已调用通知发送端，但返回值无法确认投递。请按原去重键核对投递收据和目标渠道，核对前禁止重发。",
-    ),
-    error_entry(
-        "WORKFLOW_NOTIFICATION_SPEC_INVALID", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "工作流通知步骤定义缺少必填字段或参数格式无效；请修正通知步骤规格后再执行。",
-    ),
-    error_entry(
-        "WORKFLOW_NOTIFICATION_TARGET_FORBIDDEN", "permission",
-        RecoveryAction.REQUEST_PERMISSION,
-        "工作流通知目标不在当前所有者或已绑定通道允许范围内；请核对受管投递目标配置。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_EXECUTOR_UNAVAILABLE", "state",
-        RecoveryAction.REPORT_BLOCKER,
-        "当前工作流运行上下文未挂载受控工具执行器；请通过正式宿主工作流运行入口执行。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_PERMISSION_DENIED", "permission",
-        RecoveryAction.REQUEST_PERMISSION,
-        "工作流工具步骤请求的工具或范围未被当前运行策略允许；请收敛步骤工具白名单或由有权用户授权。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_SCHEMA_INVALID", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "工作流工具步骤传入的参数不符合目标工具的输入 Schema；请核对工具参数定义后修正。",
-    ),
-    error_entry(
-        "WORKFLOW_TOOL_SPEC_INVALID", "contract",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "工作流工具步骤定义不合法或引用了未知工具名；请核对步骤规格与可用工具目录。",
+        "请核对原运行的操作和效果，未确认前不要重做。可在原监控记录本轮是否发生。",
     ),
     error_entry(
         'SPACE_MISMATCH', 'state', RecoveryAction.CHANGE_STRATEGY,
@@ -873,15 +591,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'BUSINESS_UI_ASSET_UNREADABLE', 'runtime',
         RecoveryAction.REPORT_BLOCKER,
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    *error_entries_with_hint(
-        (
-            'BUSINESS_WORKFLOW_ACCESS_DENIED',
-            'BUSINESS_WORKFLOW_RUN_ACCESS_DENIED',
-        ),
-        'permission',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
     error_entry(
         'DECISION_CALL_FAILED', 'runtime',
@@ -1102,66 +811,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
     error_entry(
-        'WORKFLOW_AGENT_ACTOR_REQUIRED', 'validation',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_COMPLETION_HOST_ONLY', 'orchestration',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_COMPLETION_IDENTITY_MISMATCH', 'authorization',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_COMPLETION_INVALID', 'validation',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_COMPLETION_UNRESOLVED', 'orchestration',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_CONFIG_INVALID', 'configuration',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_CONTEXT_REQUIRED', 'validation',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_DISPATCH_CONTEXT_MISMATCH', 'state',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_DISPATCH_IDENTITY_MISMATCH', 'authorization',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_EXECUTOR_UNAVAILABLE', 'execution',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_FAILED', 'orchestration',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
-    ),
-    error_entry(
-        'WORKFLOW_AGENT_OUTPUT_INVALID', 'validation',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
         'WORKFLOW_AGENT_OWNER_MISMATCH', 'state',
         RecoveryAction.REQUEST_PERMISSION,
         '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
@@ -1336,7 +985,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         'WORKFLOW_BUSINESS_HOST_UNAVAILABLE', 'state',
         RecoveryAction.CHANGE_STRATEGY,
-        '当前会话未接入业务空间宿主；请改用不带点号的宿主本地 workflows 动作，或调用 self_map(section="business") 核实业务空间状态，勿重复尝试点号业务动作。',
+        "当前会话未接入业务空间宿主，未执行。请用固定脚本和监控重建旧工作流。",
     ),
     error_entry(
         'WORKFLOW_BUSINESS_EFFECT_INVALID', 'validation',
