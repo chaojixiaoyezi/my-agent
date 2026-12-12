@@ -1,5 +1,6 @@
 """真实凭据卡、固定脚本沙箱和监控池共用的抽屉隔离回归。"""
 import json
+import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,12 @@ if opts.get("large"):
 files = json.loads(os.environ["MY_AGENT_CREDENTIAL_FILES"])
 with open(list(files.values())[-1]) as f:
     value = json.load(f)["values"]["secret"]
+if opts.get("directory") or opts.get("populated") or opts.get("blocked_dir") or opts.get("recreated"):
+    folder = Path(quote(value, safe=""))
+    folder.mkdir()
+    if opts.get("populated"):
+        (folder / "state").write_text("watermark")
+    sys.exit(0)
 if opts.get("url") or opts.get("echo"):
     path = quote(value)
     lower = re.sub(r"%[0-9A-F]{2}", lambda m: m[0].lower(), path)
@@ -75,7 +82,7 @@ if opts.get("wait"):
 @pytest.mark.parametrize('kind', ('main', 'user'))
 @pytest.mark.parametrize('case', (
     'plain', 'encoded', 'timeout', 'deadline', 'cancel', 'monitor', 'large', 'blocked',
-    'url', 'echo',
+    'url', 'echo', 'directory', 'populated', 'blocked_dir', 'recreated',
 ))
 def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
     space = pool._space(tmp_path, kind)
@@ -108,9 +115,21 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             return code, out, err, 'SCRIPT_TIMEOUT', cleanup
 
         monkeypatch.setattr(script_runner, '_execute', timeout_before_reap)
-    if case == 'blocked':
+    if case in ('blocked', 'blocked_dir'):
         quarantine.parent.mkdir(parents=True, exist_ok=True)
         quarantine.touch()
+    if case == 'recreated':
+        from agent_py_agent.agent.workflows import drawer_secret_guard
+
+        # 只在隔离模块内插入另一个写者，目标 inode 正确时原名也可能再次出现。
+        ops = SimpleNamespace(**vars(os))
+
+        def recreate(src, dst, *, src_dir_fd, dst_dir_fd):
+            os.rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            os.mkdir(src, dir_fd=src_dir_fd)
+
+        ops.rename = recreate
+        monkeypatch.setattr(drawer_secret_guard, 'os', ops)
     if case == 'monitor':
         job = _create_monitor(space, 'sync', targets=params['credentials'])
         run = _round(space, job)
@@ -154,10 +173,13 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             assert not quarantine.exists()
             return
         assert not result.ok
-        if case == 'blocked':
+        if case in ('blocked', 'blocked_dir', 'recreated'):
             assert receipt['error_code'] == 'SCRIPT_DRAWER_QUARANTINE_FAILED'
-            assert 'cursor' in receipt['error_message'] and '隔离未确认' in receipt['error_message']
-            assert '已隔离' not in result.output and (drawer / 'cursor').is_file()
+            assert '隔离未确认' in receipt['error_message'] and '已隔离' not in result.output
+            if case != 'blocked':
+                assert '[已隐藏]' in receipt['error_message'] and any(path.is_dir() for path in drawer.iterdir())
+            else:
+                assert 'cursor' in receipt['error_message'] and (drawer / 'cursor').is_file()
             assert not any(value in result.output for value in credential_echo_variants(space.secrets))
             return
         assert receipt['error_code'] == ('CANCELLED' if case == 'cancel' else 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED')
@@ -168,7 +190,10 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             assert '[已隐藏]' in receipt['error_message']
             assert not list((drawer / 'cache').iterdir())
         else:
-            if case == 'url':
+            if case in ('directory', 'populated'):
+                assert '[已隐藏]' in receipt['error_message'] and '已隔离' in receipt['error_message']
+                assert not any(drawer.iterdir())
+            elif case == 'url':
                 assert all(name in receipt['error_message'] for name in ('cursor', 'lower'))
             else:
                 assert message in receipt['stderr_tail']
@@ -179,14 +204,24 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             if case == 'plain':
                 assert receipt['exit_code'] == 0 and message in receipt['error_message']
                 assert receipt['effect_outcome'] == 'failed'
-        assert receipt['credential_execution']['effect_outcome'] == ('failed' if case in ('plain', 'url') else 'unknown')
+        completed = case in ('plain', 'url', 'directory', 'populated')
+        assert receipt['credential_execution']['effect_outcome'] == ('failed' if completed else 'unknown')
         public = [result.output, getattr(result, 'metadata', {})]
     assert not (drawer / 'cursor').exists()
     assert stat.S_IMODE(quarantine.stat().st_mode) == 0o700
     moved = list(quarantine.glob('*/*'))
     assert len(moved) == {'encoded': 5, 'url': 2}.get(case, 1)
-    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in moved)
-    if case in ('plain', 'url'):
+    if case in ('directory', 'populated'):
+        folder, = moved
+        assert folder.is_dir() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+        assert len(folder.name) == 32 and all(c in '0123456789abcdef' for c in folder.name)
+        if case == 'populated':
+            assert (folder / 'state').read_text() == 'watermark'
+        else:
+            assert not any(folder.iterdir())
+    else:
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in moved)
+    if case in ('plain', 'url', 'directory', 'populated'):
         later = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'sync', 'inputs': {'inspect': str(quarantine)}})
         assert later.ok
     visible = json.dumps([*public, space.texts, caplog.text], ensure_ascii=False, default=str)
