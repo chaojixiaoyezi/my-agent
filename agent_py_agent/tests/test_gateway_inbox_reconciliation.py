@@ -233,3 +233,52 @@ def test_slice_boundary_preserves_proof_or_active_retry(dispatcher, monkeypatch,
         assert _stock(paths)
         inbox.reconcile_gateway_inbox(paths, limit=8, slice_ms=75)
     assert not _stock(paths)
+
+
+def test_oldest_passive_marker_evicted_and_success_clears_watch(dispatcher, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_event_hub
+
+    paths = gateway_paths_from_root(dispatcher.paths.root, inbox_policy=inbox.GatewayInboxPolicy(2, 2, 0, 0))
+    wakes = []
+    monkeypatch.setattr(request_event_hub, "publish_request_wake", lambda *_: wakes.append(True))
+    monkeypatch.setattr(inbox, "_ABORTED_TICKETS_LIMIT", 3)
+    payload = _request(OwnerIdentity.provider_user("feishu", "ou_example"))
+    for key in ("old", "ask"):
+        write_gateway_request(paths, dict(payload, id=key))
+        inbox._schedule_return(paths, key)
+        inbox.reconcile_gateway_inbox(paths, limit=8, slice_ms=75)
+
+    inbox._schedule_return(paths, "active")
+    inbox._schedule_return(paths, "new")
+    wakes.clear()
+    inbox.note_inbox_terminal(paths, "old")
+    old = len(wakes)
+    inbox.note_inbox_terminal(paths, "ask")
+    before = len(wakes)
+    assert queue_service.claim_request(paths, paths.inbox / "ask.json") is not None
+    wakes.clear()
+    inbox.note_inbox_terminal(paths, "ask")
+    assert (old, before, len(wakes)) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("new_wake", [False, True])
+def test_successful_release_only_clears_observed_hint(dispatcher, monkeypatch, new_wake):
+    from agent_py_agent.agent.gateway_parts import request_event_hub
+
+    paths = dispatcher.paths
+    pending = write_gateway_request(paths, _request(OwnerIdentity.provider_user("feishu", "ou_example")))
+    inbox._schedule_return(paths, "ask")
+    inbox.reconcile_gateway_inbox(paths, limit=8, slice_ms=75)
+    remove = inbox._remove
+
+    def finish(*args):
+        remove(*args)
+        if new_wake:
+            inbox._schedule_return(paths, "ask")
+
+    monkeypatch.setattr(inbox, "_remove", finish)
+    assert queue_service.claim_request(paths, pending) is not None and not _stock(paths)
+    wakes = []
+    monkeypatch.setattr(request_event_hub, "publish_request_wake", lambda *_: wakes.append(True))
+    inbox.note_inbox_terminal(paths, "ask")
+    assert bool(wakes) is new_wake
