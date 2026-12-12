@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 _USAGE_EVENT_SCHEMA = "thread_model_usage_event.v1"
-_COMPACT_CHECKPOINT_V3_SCHEMA = "conversation_compact_checkpoint.v3"
 _PURPOSE_BUCKETS = ("main", "auxiliary", "decision", "probe:tool_capability")
 _TERMINAL_PROCESS_STATUSES = frozenset({"exited", "killed", "not_started"})
 _DEFAULT_NO_PROGRESS_LOOP_LIMIT = 3
@@ -796,63 +795,6 @@ def aggregate_usage_records(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         "compact_purpose_calls": compact_purpose_calls,
         "purpose_breakdown": finalized_purposes,
     }
-
-
-def slice_usage_jsonl_turns(
-    path: str | Path,
-    turn_boundaries: Sequence[tuple[int, int] | Mapping[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Slice a single usage JSONL file by explicit line or byte ranges for offline analysis."""
-    file_path = Path(path)
-    if not file_path.is_file():
-        return []
-    lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    if turn_boundaries is None:
-        parsed_rows = _parse_json_lines(lines)
-        grouped: dict[Any, list[dict[str, Any]]] = {}
-        for row in parsed_rows:
-            if "turn" in row and row.get("turn") is not None:
-                turn_key = row["turn"]
-            elif row.get("turn_id") is not None:
-                turn_key = row["turn_id"]
-            elif row.get("request_id") is not None:
-                turn_key = row["request_id"]
-            else:
-                turn_key = "unattributed"
-            grouped.setdefault(turn_key, []).append(row)
-        return [
-            {"turn": key, **aggregate_usage_records(items)}
-            for key, items in grouped.items()
-        ]
-
-    sliced: list[dict[str, Any]] = []
-    for idx, boundary in enumerate(turn_boundaries):
-        if isinstance(boundary, tuple):
-            start, end = boundary
-            label = f"turn_{idx + 1}"
-            subset = lines[max(0, start):max(0, end)]
-        else:
-            start = int(boundary.get("start_line") or 0)
-            end = int(boundary.get("end_line") or len(lines))
-            label = str(boundary.get("label") or f"turn_{idx + 1}")
-            subset = lines[max(0, start):max(0, end)]
-        sliced.append({"turn": label, **aggregate_usage_records(_parse_json_lines(subset))})
-    return sliced
-
-
-def _parse_json_lines(lines: Sequence[str]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for raw in lines:
-        text = raw.strip()
-        if not text:
-            continue
-        try:
-            obj = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
-    return out
 
 
 def _opt_timestamp(value: Any) -> float | None:
@@ -2309,7 +2251,6 @@ __all__ = [
     "read_usage_delta_since",
     "real_user_home_dir",
     "resolve_live_lab_home_context",
-    "slice_usage_jsonl_turns",
     "snapshot_compaction_baseline",
     "snapshot_usage_cursors",
 ]

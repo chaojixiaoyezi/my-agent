@@ -27,25 +27,28 @@ import sqlite3
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 # 支持直接运行仓库脚本，也允许验收用例按脚本模块导入。
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_py_agent.cli.gateway_client_headers import gateway_script_headers
+from scripts.runtime_ledger_evidence import CLI_CHANNEL
+from scripts.runtime_ledger_evidence import RUNNING_STATUSES as _RUNNING_STATUSES
+from scripts.runtime_ledger_evidence import _http as _http
+from scripts.runtime_ledger_evidence import ask as _ask
+from scripts.runtime_ledger_evidence import attempts_settled as _attempts_settled
 from scripts.runtime_ledger_evidence import completed_run_events as _completed_run_events
+from scripts.runtime_ledger_evidence import ledger as _ledger
+from scripts.runtime_ledger_evidence import result as _result
 from scripts.runtime_ledger_evidence import runs_since as _runs_since
 from scripts.runtime_ledger_evidence import tool_operations as _tool_ops
+from scripts.runtime_ledger_evidence import wait_op_running as _wait_op_running
 
 _TERMINAL_STATUSES = {"SUCCEEDED", "FAILED", "UNKNOWN", "CANCELLED"}
-_RUNNING_STATUSES = {"EXECUTING", "STARTED", "PENDING"}
 _OK_RESULT_STATUSES = {"done", "finished", "ok", "error", "stopped", "interrupted"}
 
 CLI_USER = "admin"
-CLI_CHANNEL = "chat"
 GATEWAY_SERVICE = "my-agent-gateway.service"
 
 
@@ -59,92 +62,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--watch-settle-seconds", type=int, default=240,
                         help="恢复后观察窗口(kill→续跑完成实测约107s, 240s 留足模型续跑+收尾余量)")
     return parser.parse_args()
-
-
-# LLM: 原身份头与 G3 头在同一 Request 构造；已提供部署 token 时不再读文件，也不重复同名头。
-# 函数用途: 发送验收请求并返回原结构化状态，凭据失败不进入网络重试。
-def _http(method: str, url: str, payload: dict | None = None, headers: dict | None = None) -> dict:
-    data = None
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
-        req.add_header(key, value)
-    if not req.has_header("X-gateway-token"):
-        for key, value in gateway_script_headers().items():
-            req.add_header(key, value)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            if not body:
-                return {"http_status": resp.status, "raw": ""}
-            parsed = json.loads(body)
-            if isinstance(parsed, dict):
-                parsed["http_status"] = resp.status
-                return parsed
-            return {"http_status": resp.status, "raw": body}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(body)
-            if isinstance(parsed, dict):
-                parsed["http_status"] = exc.code
-                return parsed
-        except json.JSONDecodeError:
-            pass
-        return {"http_status": exc.code, "raw": body, "error": body[:200]}
-    except urllib.error.URLError as exc:
-        return {"http_status": 0, "error": f"unreachable: {exc.reason}"}
-    except OSError as exc:
-        # kill -9 后恢复窗口: 连接被 RST(ConnectionResetError 不被 URLError 包装,
-        # 在 getresponse 处直接冒泡)等瞬时错误, 一律视为"服务未起来"继续等待
-        return {"http_status": 0, "error": f"connection_error: {exc}"}
-
-
-def _ask(gateway: str, goal: str, *, user_id: str, channel: str, conversation_id: str = "") -> dict:
-    payload = {"kind": "ask", "goal": goal}
-    if conversation_id:
-        payload["conversation_id"] = conversation_id
-    headers = {}
-    if user_id:
-        headers["X-User-Id"] = user_id
-    if channel:
-        headers["X-Channel"] = channel
-    return _http("POST", f"{gateway}/ask", payload, headers)
-
-
-def _result(gateway: str, request_id: str, *, user_id: str = "", channel: str = "") -> dict:
-    headers = {}
-    if user_id:
-        headers["X-User-Id"] = user_id
-    if channel:
-        headers["X-Channel"] = channel
-    return _http("GET", f"{gateway}/result/{request_id}", headers=headers)
-
-
-def _owner_db_path(owners_root: str, *, user_id: str = "", channel: str = "") -> Path | None:
-    base = Path(owners_root)
-    if user_id and channel and channel != CLI_CHANNEL:
-        scoped = base / "providers" / channel / "users" / user_id / "runtime.db"
-        if scoped.is_file():
-            return scoped
-        wild = sorted((base / "providers" / channel / "users").glob("*/runtime.db"))
-        if wild:
-            return wild[0]
-        return None
-    candidates = sorted(base.glob("local/*/runtime.db")) or sorted(base.glob("*/runtime.db"))
-    return candidates[0] if candidates else None
-
-
-def _ledger(owners_root: str, *, user_id: str = "", channel: str = "") -> sqlite3.Connection:
-    path = _owner_db_path(owners_root, user_id=user_id, channel=channel)
-    if path is None:
-        raise FileNotFoundError(
-            f"no runtime.db for user_id={user_id!r} channel={channel!r} under {owners_root}"
-        )
-    return sqlite3.connect(str(path), timeout=15)
 
 
 def _tool_op_lease(conn: sqlite3.Connection, operation_id: str) -> dict | None:
@@ -169,39 +86,6 @@ def _tool_op_lease(conn: sqlite3.Connection, operation_id: str) -> dict | None:
         "lease_expires_at": lease,
         "outcome": outcome,
     }
-
-
-def _wait_op_running(
-    conn: sqlite3.Connection,
-    since: float,
-    *,
-    operation_type: str = "run_command",
-    timeout: float = 120.0,
-    interval: float = 1.0,
-) -> dict | None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        runs = _runs_since(conn, since)
-        for op in _tool_ops(conn, [r["agent_run_id"] for r in runs]):
-            if (op.get("operation_type") or "") != operation_type:
-                continue
-            if op["status"] in _RUNNING_STATUSES:
-                return op
-        time.sleep(interval)
-    return None
-
-
-def _attempts_settled(conn: sqlite3.Connection, runs: list[dict]) -> dict:
-    result = {}
-    for run in runs:
-        rows = conn.execute(
-            "SELECT attempt_id, status, ended_at FROM agent_attempts WHERE agent_run_id = ?",
-            (run["agent_run_id"],),
-        ).fetchall()
-        result[run["agent_run_id"]] = [
-            {"attempt_id": r[0], "status": r[1], "ended_at": r[2]} for r in rows
-        ]
-    return result
 
 
 def _gateway_main_pid() -> int:

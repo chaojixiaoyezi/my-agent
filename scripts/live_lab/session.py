@@ -138,12 +138,6 @@ class LabSessionManager:
         self.created = True
 
     @property
-    def model_request_timeout(self) -> int:
-        """Per-model-call timeout configured for this isolated run."""
-
-        return live_lab_model_request_timeout(self.args)
-
-    @property
     def gateway_wait_timeout(self) -> int:
         """Total wait budget for one gateway ask in this isolated run."""
 

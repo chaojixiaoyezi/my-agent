@@ -72,20 +72,6 @@ def _config_parser():
     return config_io.load_simple_yaml, hashlib.sha256(source.read_bytes()).hexdigest()
 
 
-# LLM: 产品解析器的read_text适配器只消费已nofollow校验的内存文本，不再次按活动路径打开文件。
-# 类用途: 为原YAML解析器提供冻结配置快照。
-class ConfigSnapshot:
-    # LLM: 只保存本次已读文本，清单不得包含此对象或配置正文。
-    # 函数用途: 固定一次配置读取结果。
-    def __init__(self, text):
-        self.text = text
-
-    # LLM: 输入已经UTF-8解码，按原utf-8-sig合同移除BOM，无文件写入。
-    # 函数用途: 将相同快照交给产品解析器。
-    def read_text(self, encoding="utf-8-sig"):
-        return self.text.removeprefix("\ufeff")
-
-
 # LLM: JSON重复键会隐藏活动路径；所有配置JSON对象均经此只读构造，重复键直接拒绝。
 # 函数用途: 保证配置映射不会静默用后值覆盖前值。
 def _unique_mapping(pairs):

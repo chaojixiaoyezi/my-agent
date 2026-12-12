@@ -35,7 +35,6 @@ _PROVIDER_FIELDS = ("call_count", "input_tokens", "cache_read_input_tokens", "ou
 _ESTIMATED_CALLS = "call_count"
 _ESTIMATED_UNFINISHED = "unfinished_call_count"
 # 压缩类来源按记录 source 分组时单独成行（如 conversation_compact），其它来源原样显示。
-COMPACT_SOURCE = "conversation_compact"
 
 
 # LLM: 一个维度（天×用途×[来源]×[模型]）的累加器；provider 与 estimated 分字段存放，永不混加。

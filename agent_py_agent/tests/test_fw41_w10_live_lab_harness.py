@@ -20,7 +20,6 @@ from scripts.live_lab.compact_observations import (
     parse_compaction_telemetry,
     prepare_isolated_subprocess_env,
     real_user_home_dir,
-    slice_usage_jsonl_turns,
     snapshot_compaction_baseline,
 )
 from scripts.live_lab.main_agent_compact_stress import (
@@ -33,7 +32,7 @@ from scripts.live_lab.main_agent_compact_stress import (
     evaluate_compact_stress_observations,
 )
 from scripts.live_lab.reporter import LabReporter
-from scripts.live_lab.runner import LabRunner, LiveLabError, _utf8_env
+from scripts.live_lab.runner import LabRunner, LiveLabError, _isolated_subprocess_env
 from scripts.live_lab.session import LabSessionManager
 
 
@@ -219,9 +218,6 @@ def test_session_turn_usage_attribution_slices_per_turn_deltas_accurately(tmp_pa
     assert r3["cached_tokens"] == 300
     assert r3["observed_cached_ratio"] == pytest.approx(0.75)
 
-    # Standalone slicer + zero-fill check for missing cached_tokens.
-    turns_offline = slice_usage_jsonl_turns(usage_file)
-    assert [row["input_tokens"] for row in turns_offline] == [9999, 1900]
     unreported = aggregate_usage_records([{"purpose": "main", "input_tokens": 600, "output_tokens": 60}])
     assert unreported["cached_tokens"] is None
     assert unreported["observed_cached_ratio"] is None
@@ -414,7 +410,7 @@ def test_runner_enforces_isolated_home_and_reports_bg_process_census(
         monkeypatch.setenv("MY_AGENT_HOME", str(real_pw_home / ".my-agent"))
         monkeypatch.setenv("TMPDIR", str(real_pw_home / ".my-agent" / "tmp"))
 
-    env = _utf8_env(session)
+    env, _ = _isolated_subprocess_env(session)
     assert Path(env["MY_AGENT_HOME"]).resolve() == session.isolated_home.resolve()
     assert Path(env["HOME"]).resolve() == (session.run_root / "process_home").resolve()
     assert Path(env["TMPDIR"]).resolve() == (session.run_root / "tmp").resolve()

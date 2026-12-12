@@ -1,16 +1,14 @@
-# LLM: S6-2/S6-3/S6-4 单元测试：只用 weakref 证明引用释放（严禁扫 gc.get_objects()），
-#   模拟 GIL=0 验证绝不触碰 tracemalloc，mimalloc 基准测试仅走 --dry-run，不启动重负载子进程。
+# LLM: S6-2/S6-4 单元测试：只用 weakref 证明引用释放（严禁扫 gc.get_objects()），
+#   模拟 GIL=0 验证绝不触碰 tracemalloc。
 # 模块用途: 回归 ContextEstimateMemo 终态版本栅栏释放、工具循环 finally 清理、跨平台长稳内存判据、
-#   诊断附带 platform_memory 以及 opt-in mimalloc A/B 脚本的参数校验与报告渲染。
+#   诊断附带 platform_memory。
 from __future__ import annotations
 
 import gc
-import json
 import sys
 import tracemalloc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -23,7 +21,6 @@ from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.common import memory_headroom
 from agent_py_agent.agent.gateway_parts import background_resource_report as brr
 from agent_py_agent.agent.observability import health_metrics, memory_longevity
-from scripts.bench import mimalloc_ab_harness as ab_harness
 
 MIB = 1024 * 1024
 
@@ -474,116 +471,3 @@ def test_collect_runtime_memory_diagnostics_includes_platform_memory(monkeypatch
     assert "rss_peak_bytes" in fallback_report
     assert fallback_report["platform_memory"]["criteria_mode"] == "error"
     assert fallback_report["platform_memory"]["error"] == "RuntimeError"
-
-
-# ---------------------------------------------------------------------------
-# S6-3: scripts/bench/mimalloc_ab_harness.py (--dry-run only!)
-# ---------------------------------------------------------------------------
-
-
-# 函数用途: 验证 mimalloc A/B 基准脚本拒绝 MIMALLOC_PURGE_DELAY=-1，隔离环境变量并在 dry-run 下生成完整报告。
-def test_mimalloc_ab_harness_dry_run_isolation_and_neg1_refusal(tmp_path: Path, capsys):
-    # 直接校验拒绝 -1（以及任意负值）。
-    with pytest.raises(ValueError, match="MIMALLOC_PURGE_DELAY=-1"):
-        ab_harness.validate_candidate_env({"MIMALLOC_PURGE_DELAY": "-1"})
-    with pytest.raises(ValueError, match="MIMALLOC_PURGE_DELAY=-1"):
-        ab_harness.parse_extra_profile("bad:MIMALLOC_PURGE_DELAY=-1")
-
-    # CLI --purge-delay -1 返回非零退出码并输出明确拒绝信息。
-    rc_neg = ab_harness.main(["--dry-run", "--purge-delay", "-1"])
-    captured = capsys.readouterr()
-    assert rc_neg == 2
-    assert "MIMALLOC_PURGE_DELAY=-1" in captured.err
-
-    # 子进程环境构造剥离宿主 MIMALLOC_* 并强制使用临时 HOME，不碰 ~/.my-agent。
-    isolated_home = tmp_path / "child-home"
-    fake_host_env = {
-        "PATH": "/usr/bin",
-        "HOME": "/Users/real-user",
-        "MY_AGENT_HOME": "/Users/real-user/.my-agent",
-        "MIMALLOC_PURGE_DELAY": "999",
-        "MIMALLOC_ABANDONED_PAGE_PURGE": "1",
-    }
-    baseline_env = ab_harness.build_isolated_child_env(isolated_home, {}, base_env=fake_host_env)
-    assert baseline_env["HOME"] == str(isolated_home)
-    assert baseline_env["MY_AGENT_HOME"] == str(isolated_home / ".my-agent")
-    assert all(not key.startswith("MIMALLOC_") for key in baseline_env)
-
-    delay0_env = ab_harness.build_isolated_child_env(
-        isolated_home,
-        {"MIMALLOC_PURGE_DELAY": "0"},
-        base_env=fake_host_env,
-    )
-    assert delay0_env["MIMALLOC_PURGE_DELAY"] == "0"
-    assert "MIMALLOC_ABANDONED_PAGE_PURGE" not in delay0_env
-
-    # --dry-run 生成 JSON 与 Markdown 报告，不启动真实子进程。
-    json_out = tmp_path / "mimalloc_ab.json"
-    md_out = tmp_path / "mimalloc_ab.md"
-    rc = ab_harness.main(
-        [
-            "--dry-run",
-            "--waves",
-            "2",
-            "--objects",
-            "100",
-            "--output",
-            str(json_out),
-            "--markdown-output",
-            str(md_out),
-        ]
-    )
-    assert rc == 0
-    report = json.loads(json_out.read_text(encoding="utf-8"))
-    assert report["dry_run"] is True
-    assert report["config"]["waves"] == 2
-    assert report["config"]["objects"] == 100
-    profile_names = [row["profile"] for row in report["results"]]
-    assert profile_names == [
-        "baseline",
-        "purge_delay_0",
-        "purge_delay_10",
-        "purge_delay_100",
-        "abandoned_purge",
-    ]
-    md_text = md_out.read_text(encoding="utf-8")
-    assert "mimalloc Opt-In A/B Benchmark Report" in md_text
-    assert "`baseline`" in md_text
-    assert "`purge_delay_0`" in md_text
-    assert "`abandoned_purge`" in md_text
-
-    # 校验执行态 Markdown 表格渲染。
-    exec_md = ab_harness.render_markdown_report(
-        {
-            "dry_run": False,
-            "platform": "linux",
-            "python_version": "3.14.0",
-            "gil_enabled": False,
-            "config": {"waves": 6, "objects": 2000, "object_bytes": 4096, "threads": 4},
-            "results": [
-                {
-                    "profile": "baseline",
-                    "env_overrides": {},
-                    "ok": True,
-                    "post_drain": {"pss_bytes": 64 * MIB},
-                    "rusage": {
-                        "user_time_seconds": 0.42,
-                        "sys_time_seconds": 0.08,
-                        "minor_page_faults": 1200,
-                        "major_page_faults": 0,
-                    },
-                    "evaluation": {
-                        "passed": True,
-                        "criteria_mode": "linux_rss_pss_authoritative",
-                        "leak_verdict_authoritative": True,
-                        "checks": {"metric": "pss_bytes", "peak_bytes": 96 * MIB},
-                        "reasons": [],
-                    },
-                }
-            ],
-        }
-    )
-    assert "`PASS`" in exec_md
-    assert "96.00 MiB" in exec_md
-    assert "64.00 MiB" in exec_md
-    assert "1200/0" in exec_md

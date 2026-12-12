@@ -39,10 +39,6 @@ BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
         "HTTPRequestHandler-style logging override accepts formatter arguments; "
         "not a product service parameter entry point."
     ),
-    "scripts/fake_provider_outage.py:log_message": (
-        "HTTPRequestHandler-style logging override accepts formatter arguments; "
-        "drill harness script, not a product service parameter entry point."
-    ),
     "scripts/run_r1_02_proxy.py:log_message": (
         "HTTPRequestHandler-style logging override accepts formatter arguments; "
         "R1-02 resilience-drill proxy script, not a product service parameter entry point."

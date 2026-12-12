@@ -386,22 +386,6 @@ def _missing_fact_values(lowered_content: str, fact: StressFact, *, include_chec
     ]
 
 
-def _compact_cycle_count(
-    compact_dir: Path,
-    *,
-    threads_dir: Path | None = None,
-    baseline: Mapping[str, Any] | None = None,
-) -> int:
-    from .compact_observations import load_canonical_compaction_checkpoints
-
-    result = load_canonical_compaction_checkpoints(
-        compact_dir=compact_dir,
-        threads_dir=threads_dir,
-        baseline=baseline,
-    )
-    return int(result["successful_cycle_count"])
-
-
 def _ensure_compact_stress_config(lab) -> dict[str, Any]:
     marker = "# compact-stress overrides"
     text = lab.config_path.read_text(encoding="utf-8")
