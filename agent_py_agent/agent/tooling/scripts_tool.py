@@ -867,6 +867,7 @@ def _build_scripts_spec():
     hints = ToolModelHints(
         category="capability",
         default_deferred=True,
+        keywords=("工作流", "workflow", "workflows"),
         deferred_summary="保存、查找、查看、运行和删除固定脚本；工作流已去掉，用 find 按原名或 ID 只读查步骤",
         use_cases=(
             "把长期要做、不用动脑子的活保存为固定脚本并重复运行",

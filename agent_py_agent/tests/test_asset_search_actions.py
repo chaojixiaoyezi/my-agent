@@ -107,6 +107,18 @@ def test_scripts_find_removed_workflow_by_name_or_id(tmp_path, monkeypatch, iden
     assert "工作流已去掉" in spec.hints.deferred_summary and "find" in spec.hints.deferred_summary
 
 
+@pytest.mark.parametrize("identity", IDENTITIES)
+def test_workflow_search_loads_scripts_for_next_call(tmp_path, monkeypatch, identity):
+    agent = _agent(tmp_path, monkeypatch, identity)
+    loaded = {}
+    for query in ("工作流", "workflow", "workflows"):
+        result, payload = _tool(agent, "tool_search", query=query)
+        assert result.ok, payload
+        loaded[query] = result.result_envelope["tool_search"]["loaded_tool_names"]
+        assert loaded[query] == payload["loaded_for_next_model_call"]
+    assert all("scripts" in names for names in loaded.values()), loaded
+
+
 @pytest.mark.parametrize("owner", SCHEDULE_OWNERS)
 def test_schedule_search_finds_the_monitor_by_plain_words(tmp_path, owner):
     host = _schedule_host(tmp_path, owner)
