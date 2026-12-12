@@ -686,7 +686,8 @@ class RecoveryPendingIndex:
                           f"WHERE kind=? AND request_id IN ({slots})", (kind, *keys))
         return {key: (version, pending, stamp) for key, version, pending, stamp in rows}
 
-    def _read_refresh_snapshot(self, kind: str, *, idle_directory: Path | None = None):
+    def _read_refresh_snapshot(self, kind: str, *, idle_directory: Path | None = None,
+                               return_idle_meta: bool = False):
         """优先走只读连接读取刷新游标与待审计页，缺库或待迁移时再回退单次写连接。"""
         progress_key = f"progress_{kind}"
 
@@ -698,6 +699,8 @@ class RecoveryPendingIndex:
                 if count is not None and db.execute(
                     "SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,),
                 ).fetchone() is None:
+                    if return_idle_meta:
+                        return ("idle_meta", position, database_identity, count)
                     return count
             sequence = self._get(db, "sequence", "0")
             progress = self._get(db, progress_key, "0")
@@ -746,7 +749,9 @@ class RecoveryPendingIndex:
             snapshot = self._read_refresh_snapshot(kind)
         return self._refresh_from_snapshot(kind, directory, snapshot, force=force)
 
-    def _refresh_from_snapshot(self, kind, directory, snapshot, *, force):
+    def _refresh_from_snapshot(self, kind, directory, snapshot, *, force,
+                               fetch_page: tuple[str, int] | None = None,
+                               page_out: list | None = None):
         database_identity, position, sequence, progress, after, rows = snapshot
         check_io_deadline(self.deadline)
         snapshot_sequence, snapshot_progress = sequence, progress
@@ -842,6 +847,11 @@ class RecoveryPendingIndex:
                         snapshot_sequence, snapshot_progress
                     ):
                         current_rows = self._page_entries(db, kind, row_known)
+                    if fetch_page is not None and page_out is not None:
+                        page_out.append(self._page(db, kind, fetch_page[0], fetch_page[1]))
+                        self._last_quarantined_count = max(
+                            0, int(self._get(db, f"quarantined_{kind}", "0") or "0"),
+                        )
             audited = []
             for key, original in row_known.items():
                 if current_rows is not None and current_rows.get(key) != original:
@@ -926,25 +936,113 @@ class RecoveryPendingIndex:
                                (kind, after, count-len(rows))).fetchall()
         return tuple((projection_key(key), version) for key, version in rows)
 
+    def _idle_count_for_position(self, kind, directory, position, database_identity, quarantined: int) -> int | None:
+        _, identity, cookie, stamp, _, scan_after = position
+        if cookie or not 0 < float(scan_after or 0) - time.time() <= _RECOVERY_FULL_AUDIT_SECONDS:
+            return None
+        if _has_active_inproc_scan_cursor(self.path, database_identity, kind, position[1:]):
+            return None
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return None
+        current = f"{info.st_dev}:{info.st_ino}"
+        if (not stat.S_ISDIR(info.st_mode) or identity != current
+                or stamp != f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}"):
+            return None
+        return quarantined
+
     def maintenance_page(self, kind: str, directory: Path, *, after: str, limit: int,
                          audit_due: bool = False) -> tuple[tuple[tuple[str, int], ...], int | None]:
         """同一快照领取已登记页。仅完整静置的空页附带隔离计数，写者仍走原登记和确认。"""
+        from ..io.verified_read_cache import read_verified_projection_keys
+
         if kind not in {"terminal", "receipt"} or limit <= 0:
             raise ValueError("invalid recovery maintenance page")
+        self._last_quarantined_count = None
         # 回执先发现再领取，非空时沿用同一次快照推进发现；终态先领取，不能让慢审计饿死已登记页。
         if kind == "receipt":
+            snapshot = None
             with segment_stage("refresh_snapshot"):
-                snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
+                if not audit_due:
+                    class _ReceiptSnapshotBypass(Exception):
+                        __slots__ = ("snapshot",)
+
+                        def __init__(self, snap):
+                            self.snapshot = snap
+
+                    def _probe_receipt_idle(_key):
+                        snap = self._read_refresh_snapshot(kind, idle_directory=directory, return_idle_meta=True)
+                        if isinstance(snap, tuple) and len(snap) == 4 and snap[0] == "idle_meta":
+                            return snap[1:]
+                        raise _ReceiptSnapshotBypass(snap)
+
+                    try:
+                        pos, db_id, q_count = read_verified_projection_keys(
+                            self.path, ("idle_receipt",), _probe_receipt_idle, scope=str(self.path.parent),
+                        )["idle_receipt"]
+                    except _ReceiptSnapshotBypass as bypassed:
+                        snapshot = bypassed.snapshot
+                    else:
+                        cached_idle = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
+                        if cached_idle is not None:
+                            return (), cached_idle
+                if snapshot is None:
+                    snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
             if isinstance(snapshot, int):
                 return (), snapshot
-            self._refresh_from_snapshot(kind, directory, snapshot, force=False)
-            return self.page(kind, after=after, limit=limit), None
+            fetched: list[tuple[tuple[str, int], ...]] = []
+            self._refresh_from_snapshot(
+                kind, directory, snapshot, force=False, fetch_page=(after, limit), page_out=fetched,
+            )
+            if fetched:
+                return fetched[0], None
+            with self._read_connection() as db:
+                page = self._page(db, kind, after, limit)
+                self._last_quarantined_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
+                return page, None
+        if not audit_due:
+            class _TerminalPageBypass(Exception):
+                __slots__ = ("result",)
+
+                def __init__(self, result):
+                    self.result = result
+
+            def _probe_terminal_idle(_key):
+                with self._read_connection() as db:
+                    page = self._page(db, kind, after, limit)
+                    if not page and projection_uses_wal(db):
+                        pos = self._refresh_position(db, kind)
+                        db_id = _regular_identity(self.path)
+                        q_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
+                        return (pos, db_id, q_count)
+                # 非空页不入缓存，但仍需正常退出读事务，完成截止时间与来源复核。
+                raise _TerminalPageBypass((page, None))
+
+            try:
+                pos, db_id, q_count = read_verified_projection_keys(
+                    self.path, ("idle_terminal",), _probe_terminal_idle, scope=str(self.path.parent),
+                )["idle_terminal"]
+            except _TerminalPageBypass as bypassed:
+                return bypassed.result
+            return (), self._idle_count_for_position(kind, directory, pos, db_id, q_count)
         with self._read_connection() as db:
             page = self._page(db, kind, after, limit)
             if page or audit_due or not projection_uses_wal(db):
                 return page, None
             return (), self._idle_count(db, kind, directory, self._refresh_position(db, kind),
                                         _regular_identity(self.path))
+
+    def page_with_terminal_work_state(
+        self, *, after: str = "", limit: int = 128,
+    ) -> tuple[tuple[tuple[str, int], ...], tuple[bool, int] | None]:
+        """同一只读快照领取终态页；页为空时顺带返回 work_state，免除同拍二次建连。"""
+        with self._read_connection() as db:
+            page = self._page(db, "terminal", after, limit)
+            if page:
+                return page, None
+            count = int(self._get(db, "quarantined_terminal", "0") or "0")
+            return page, (self._caught_up(db, "terminal"), count)
 
     def _idle_count(self, db, kind, directory, position, database_identity) -> int | None:
         _, identity, cookie, stamp, _, scan_after = position

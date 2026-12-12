@@ -451,28 +451,56 @@ class CollaborationHistoryIndex:
             raise
 
     def _read_tick_page(self, *, now, limits, limit, deadline):
-        with self._read_snapshot(deadline=deadline) as db:
-            if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'").fetchone():
-                return None, (), True, False
-            return self._tick_page_from_snapshot(db, now=now, limits=limits, limit=limit)
+        from ..io.verified_read_cache import read_verified_projection_keys
 
-    def _tick_page_from_snapshot(self, db, *, now, limits, limit):
+        cache_key = ("tick_page_raw", int(limit))
+
+        def _load_raw(_key):
+            with self._read_snapshot(deadline=deadline) as db:
+                if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'").fetchone():
+                    return (False, None, (), True, False)
+                return (True, *self._tick_page_raw_from_snapshot(db, limit=limit))
+
+        has_meta, cursor, raw_rows, partial, dirty = read_verified_projection_keys(
+            self.path, (cache_key,), _load_raw, scope=str(self.root),
+        )[cache_key]
+        if not has_meta:
+            return None, (), True, False
+        urgent_min, normal_min = limits
+        rows = [
+            (
+                created,
+                case_id,
+                signature,
+                case_dirty,
+                int(
+                    bool(t_missing)
+                    or t_urgent != urgent_min
+                    or t_normal != normal_min
+                    or (t_next_due is not None and t_next_due <= now)
+                ),
+            )
+            for created, case_id, signature, case_dirty, t_missing, t_urgent, t_normal, t_next_due in raw_rows
+        ]
+        return cursor, rows, partial, dirty
+
+    def _tick_page_raw_from_snapshot(self, db, *, limit):
         cursor = db.execute("SELECT value FROM meta WHERE key='case_tick_cursor'").fetchone()
         after = tuple(json.loads(cursor[0])) if cursor and cursor[0] != "null" else None
         boundary = "AND (c.created,c.case_id)>(?,?)" if after is not None else ""
-        rows = db.execute(
+        raw_rows = tuple(db.execute(
             "SELECT c.created,c.case_id,f.signature,d.case_id IS NOT NULL,"
-            "t.case_id IS NULL OR t.urgent_min!=? OR t.normal_min!=? OR (t.next_due IS NOT NULL AND t.next_due<=?) "
+            "t.case_id IS NULL,t.urgent_min,t.normal_min,t.next_due "
             "FROM cases c INDEXED BY cases_tick_order "
             "LEFT JOIN case_files f ON f.case_id=c.case_id "
             "LEFT JOIN dirty d ON d.case_id=c.case_id "
             "LEFT JOIN case_tick_checks t ON t.case_id=c.case_id "
             f"WHERE c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
-            (*limits, now, *(after or ()), limit),
-        ).fetchall()
+            (*(after or ()), limit),
+        ).fetchall())
         partial = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone() != ("1",)
         dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
-        return cursor, rows, partial, dirty
+        return cursor, raw_rows, partial, dirty
 
     def save_tick_progress(self, *, previous, cursor, checks, limits):
         """仅对未变化的规范版本登记判断结果，游标更新只接受原快照。"""

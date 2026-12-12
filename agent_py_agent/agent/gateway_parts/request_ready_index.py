@@ -924,16 +924,43 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         return True
 
 
-def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
-                     has_hints: bool, limit: int):
+class _ReadyPageBypass(Exception):
+    __slots__ = ("result",)
+
+    def __init__(self, result):
+        self.result = result
+
+
+def _query_ready_rows(db: sqlite3.Connection, names: tuple[str, ...]) -> dict:
+    return {row[0]: row[1:] for row in db.execute(
+        f"""SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests
+            WHERE name IN ({','.join('?' for _ in names)})""", names)}
+
+
+def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
+                          hint_names: tuple[str, ...], limit: int):
+    has_hints = bool(hint_names)
     page = None
+    prefetched_rows = None
     if db_path.exists():
         try:
             with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
                 if db.execute("PRAGMA user_version").fetchone() == (3,):
                     page = _ready_page_rows(db, current, now, has_hints, limit)
                     if _has_backoff_extension(db) and projection_uses_wal(db):
-                        return (*page, False)
+                        sweep, audit, dirty, audit_names, settled = page
+                        if not settled:
+                            scan, cookie, complete = sweep
+                            stamp = scan.partition("|")[0]
+                            rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
+                            if complete and stamp == current and not rescan:
+                                names = tuple(dict.fromkeys((*hint_names, *dirty, *audit_names)))
+                                if names:
+                                    with segment_stage("row_lookup"):
+                                        prefetched_rows = _query_ready_rows(db, names)
+                                else:
+                                    prefetched_rows = {}
+                        return (*page, False, prefetched_rows)
         except ProjectionReadUnavailableError as exc:
             if exc.reason != "sqlite_hot_journal":
                 raise
@@ -947,9 +974,33 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
             migrating = advance_backoff_migration(db)
     budget.check("snapshot")
     if page is not None:
-        return (*page, migrating)
+        return (*page, migrating, None)
     with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-        return (*_ready_page_rows(db, current, now, has_hints, limit), migrating)
+        return (*_ready_page_rows(db, current, now, has_hints, limit), migrating, None)
+
+
+def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
+                     has_hints: bool, limit: int, *, hint_names: tuple[str, ...] = ()):
+    if not has_hints and not hint_names:
+        from ..io.verified_read_cache import read_verified_projection_keys
+
+        def probe(_key):
+            result = _read_ready_page_open(db_path, budget, current, now, (), limit)
+            sweep, audit, _dirty, _audit_names, settled, migrating, _rows = result
+            if settled and not migrating:
+                return (sweep, audit)
+            raise _ReadyPageBypass(result)
+
+        try:
+            cached = read_verified_projection_keys(
+                db_path, ("ready_settled",), probe, scope=str(db_path.parent),
+            )["ready_settled"]
+        except _ReadyPageBypass as bypassed:
+            return bypassed.result
+        sweep, audit = cached
+        if sweep[2] and sweep[0] == current and audit[1] > now:
+            return sweep, audit, (), (), True, False, None
+    return _read_ready_page_open(db_path, budget, current, now, hint_names, limit)
 
 
 def _ready_page_rows(db: sqlite3.Connection, current: str, now: float, has_hints: bool, limit: int):
@@ -1144,8 +1195,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
     with segment_stage("snapshot"):
-        sweep, audit, dirty, audit_names, settled, migrating = _read_ready_page(
-            db_path, budget, current, now, bool(hints), limit,
+        sweep, audit, dirty, audit_names, settled, migrating, prefetched_rows = _read_ready_page(
+            db_path, budget, current, now, bool(hints), limit, hint_names=tuple(hints),
         )
     if settled:
         if not migrating and on_settled is not None:
@@ -1166,12 +1217,13 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     names = tuple(dict.fromkeys((*hints, *dirty, *audit_names, *directory_names)))
     rows = {}
     if names:
-        budget.check("snapshot")
-        with segment_stage("row_lookup"), private_projection_connection(
-                db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-            rows = {row[0]: row[1:] for row in db.execute(
-                f"""SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests
-                    WHERE name IN ({','.join('?' for _ in names)})""", names)}
+        if prefetched_rows is not None and not directory_names:
+            rows = prefetched_rows
+        else:
+            budget.check("snapshot")
+            with segment_stage("row_lookup"), private_projection_connection(
+                    db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+                rows = _query_ready_rows(db, names)
     acknowledged = set()
     unresolved = set()
     processed = set()
@@ -1613,22 +1665,34 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
 
 def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tuple[tuple[tuple[Path, dict], ...], str]:
     """只读已发表的等待区。缺库等待原写者建立投影，下轮仍重查。"""
+    from ..io.verified_read_cache import read_verified_projection_keys
+
     if type(limit) is not int or not 1 <= limit <= _PAGE:
         raise ValueError(f"等待历史的页大小必须在 1 到 {_PAGE} 之间")
-    try:
-        with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+    db_path = _database(inbox)
+
+    def _read_waiting_rows(_key):
+        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             version_row = db.execute("PRAGMA user_version").fetchone()
             if version_row is None or version_row[0] < 3:
-                return (), ""
-            rows = db.execute("""SELECT name, stamp FROM requests
+                return None
+            return tuple(db.execute("""SELECT name, stamp FROM requests
                 WHERE dirty=0 AND history_wait=1 AND name>? ORDER BY name LIMIT ?""",
-                              (after, limit + 1)).fetchall()
+                                    (after, limit + 1)).fetchall())
+
+    cache_key = ("waiting_history", after, limit)
+    try:
+        rows = read_verified_projection_keys(
+            db_path, (cache_key,), _read_waiting_rows, scope=str(db_path.parent),
+        )[cache_key]
     except (FileNotFoundError, ProjectionReadUnavailableError) as error:
         if (isinstance(error, FileNotFoundError)
                 or getattr(error, "reason", "") == "projection_file_missing"
                 or isinstance(error.__cause__, FileNotFoundError)):
             return (), ""
         raise
+    if not rows:
+        return (), ""
     candidates = []
     for name, stamp in rows[:limit]:
         path = inbox / projection_key(name)

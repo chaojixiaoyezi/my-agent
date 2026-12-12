@@ -1817,7 +1817,9 @@ def drain_stop_obligations(agent, paths) -> float | None:
 
     # 整拍共用收尾期限。已提交副作用仍有耐久回执，未处理的项保留原到期顺序。
     with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS, cleanup=True):
-        page, _wait = due_stop_obligations(paths)
+        page, wait = due_stop_obligations(paths)
+        if not page:
+            return wait
         for operation_id in page:
             if not gateway_request_remaining_seconds():
                 break

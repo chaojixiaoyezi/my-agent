@@ -85,6 +85,7 @@ _RECEIPT_DIR_CACHE_LOCK = threading.Lock()
 _RECEIPT_DIR_CACHE_MAX_COUNT = 32
 _receipt_page_versions: ContextVar[tuple[str, tuple[tuple[str, int], ...]] | None] = ContextVar("receipt_page_versions", default=None)
 _receipt_idle_count: ContextVar[int | None] = ContextVar("receipt_idle_count", default=None)
+_receipt_page_quarantined: ContextVar[int | None] = ContextVar("receipt_page_quarantined", default=None)
 _receipt_discovery_advanced: ContextVar[bool] = ContextVar("receipt_discovery_advanced", default=False)
 _receipt_consumer_ack: ContextVar[bool] = ContextVar("receipt_consumer_ack", default=False)
 _periodic_reconcile_busy_skip: ContextVar[bool] = ContextVar("periodic_reconcile_busy_skip", default=False)
@@ -1239,44 +1240,48 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
         summary["yielded"] = True
         return summary
     idle_token = _receipt_idle_count.set(None)
+    quarantined_token = _receipt_page_quarantined.set(None)
     advanced_token = _receipt_discovery_advanced.set(False)
     token = _receipt_consumer_ack.set(True)
     try:
-        # S1-6（V2-W11）：单进程主路径分阶段计时（candidates/settle/ack/quarantine/cursor），只在段守卫的收集作用域内
-        #   生效，慢段日志据此带出 stages=；不改对账语义、返回摘要与异常。
-        with segment_stage("candidates"):
-            page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
-            idle_count = _receipt_idle_count.get()
-            if not page and idle_count is not None:
-                summary.update(quarantined=idle_count, receipt_domain_settled=True)
-                return summary
-    except BlockingIOError:
-        if time_expired():
+        try:
+            # S1-6（V2-W11）：单进程主路径分阶段计时（candidates/settle/ack/quarantine/cursor），只在段守卫的收集作用域内
+            #   生效，慢段日志据此带出 stages=；不改对账语义、返回摘要与异常。
+            with segment_stage("candidates"):
+                page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
+                idle_count = _receipt_idle_count.get()
+                if not page and idle_count is not None:
+                    summary.update(quarantined=idle_count, receipt_domain_settled=True)
+                    return summary
+        except BlockingIOError:
+            if time_expired():
+                summary["yielded"] = True
+            else:
+                summary["deferred_busy"] += 1
+            return summary
+        except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
+            if (isinstance(exc, ProjectionReadUnavailableError)
+                    and exc.reason == "projection_read_deadline" and time_expired()):
+                summary["yielded"] = True
+            else:
+                _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
+            return summary
+        finally:
+            _receipt_consumer_ack.reset(token)
+            _receipt_idle_count.reset(idle_token)
+            if _receipt_discovery_advanced.get():
+                summary["discovery_advanced"] = True
+            _receipt_discovery_advanced.reset(advanced_token)
+        if not page and time_expired():
             summary["yielded"] = True
-        else:
-            summary["deferred_busy"] += 1
-        return summary
-    except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
-        if (isinstance(exc, ProjectionReadUnavailableError)
-                and exc.reason == "projection_read_deadline" and time_expired()):
-            summary["yielded"] = True
-        else:
-            _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
-        return summary
+            return summary
+        # 候选扫描与结算各用原配置的一片时间；已领取的有限页不会被扫描耗尽结算机会。
+        budget = (nullcontext() if not page or settle_seconds is None
+                  else gateway_request_deadline_scope(settle_seconds, cleanup=True))
+        with budget:
+            return _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield)
     finally:
-        _receipt_consumer_ack.reset(token)
-        _receipt_idle_count.reset(idle_token)
-        if _receipt_discovery_advanced.get():
-            summary["discovery_advanced"] = True
-        _receipt_discovery_advanced.reset(advanced_token)
-    if not page and time_expired():
-        summary["yielded"] = True
-        return summary
-    # 候选扫描与结算各用原配置的一片时间；已领取的有限页不会被扫描耗尽结算机会。
-    budget = (nullcontext() if not page or settle_seconds is None
-              else gateway_request_deadline_scope(settle_seconds, cleanup=True))
-    with budget:
-        return _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield)
+        _receipt_page_quarantined.reset(quarantined_token)
 
 
 def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield):
@@ -1376,18 +1381,22 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
                 break
         # 只有完成回执投影读页后才统计该页所在的域。终态车道可能刚创建共享库，文件存在不代表 schema 已提交。
         if not time_expired() and _receipt_page_versions.get() is not None:
-            try:
-                with segment_stage("quarantine"):
-                    summary["quarantined"] += RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).quarantined_count("receipt")
-            except BlockingIOError:
-                if not time_expired():
-                    raise
-                summary["yielded"] = True
-            except ProjectionReadUnavailableError as exc:
-                if exc.reason == "projection_read_deadline" and time_expired():
+            prefetched_quarantined = _receipt_page_quarantined.get() if not page else None
+            if prefetched_quarantined is not None:
+                summary["quarantined"] += prefetched_quarantined
+            else:
+                try:
+                    with segment_stage("quarantine"):
+                        summary["quarantined"] += RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).quarantined_count("receipt")
+                except BlockingIOError:
+                    if not time_expired():
+                        raise
                     summary["yielded"] = True
-                else:
-                    _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
+                except ProjectionReadUnavailableError as exc:
+                    if exc.reason == "projection_read_deadline" and time_expired():
+                        summary["yielded"] = True
+                    else:
+                        _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
     except BaseException as exc:
         pending_error = exc
         raise
@@ -2315,6 +2324,7 @@ def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int =
         finally:
             _receipt_discovery_advanced.set(index.discovery_advanced)
         _receipt_idle_count.set(idle_count)
+        _receipt_page_quarantined.set(getattr(index, "_last_quarantined_count", None))
     else:
         index.refresh("receipt", directory)
         page = index.page("receipt", after=after, limit=limit)

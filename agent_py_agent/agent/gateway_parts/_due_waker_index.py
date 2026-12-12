@@ -104,6 +104,20 @@ class DueIndex:
         if current is None:
             current = clock()
         with lock:
-            records = self.records.copy()
-        due = sorted((float(row[field]), key) for key, row in records.items() if float(row[field]) <= current)
-        return [(key, records[key]) for _, key in due[:limit]], next_wait(records.values(), current, field)
+            if not self.records:
+                return [], None
+            nearest = None
+            due = []
+            for key, row in self.records.items():
+                ts = float(row[field])
+                if nearest is None or ts < nearest:
+                    nearest = ts
+                if ts <= current:
+                    due.append((ts, key, row))
+        # 首次发现按扫描开始时刻到期；空页等待从扫描完成算，不能再等一次扫描耗时。
+        wait_from = clock() if due_on_discovery and now is None and not due else current
+        wait = None if nearest is None else max(0.0, nearest - wait_from)
+        if not due:
+            return [], wait
+        due.sort(key=lambda item: (item[0], item[1]))
+        return [(key, row) for _, key, row in due[:limit]], wait
