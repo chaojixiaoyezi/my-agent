@@ -18,6 +18,8 @@ from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
 from .owner_resolver import OwnerIdentity, resolve_owner_home
 
+_DISABLED_MESSAGE = "账号已停用，本次操作未执行。请联系管理员确认是否重新启用，或切换到其他可用账号。"
+
 
 # LLM: 密码慢散列只进入私有序列化且不进入repr/public_view；配额仍以owner quota.json为准。
 # 类用途: 保存普通账号、纯Web约束与审计组状态，区分私有和公开字段。
@@ -266,16 +268,17 @@ class LocalUserStore:
             raise HostAPIError("USER_NOT_FOUND", 404)
         user = parse_local_user(record["user"], user_id)
         if user.status != "enabled":
-            raise HostAPIError("USER_DISABLED", 403)
+            raise HostAPIError("USER_DISABLED", 403, message=_DISABLED_MESSAGE)
         if revision is not None and revision != user.revision:
-            raise HostAPIError("USER_REVISION_CHANGED", 409)
+            raise HostAPIError("USER_REVISION_CHANGED", 409,
+                               message="账号状态已变化，本次操作未执行。请刷新本人会话，确认最新状态后再决定是否重试。")
         try:
             identity = self.directory_identity(("owners", "local", user_id))
             if identity != record["provision"]["home_identity"]:
                 raise ValueError("directory changed")
             status = self.read_json(("owners", "local", user_id, "owner_status.json"))
             if status is not None and status.get("status") != "active":
-                raise HostAPIError("USER_DISABLED", 403)
+                raise HostAPIError("USER_DISABLED", 403, message=_DISABLED_MESSAGE)
         except HostAPIError:
             raise
         except (OSError, ValueError, KeyError) as exc:
