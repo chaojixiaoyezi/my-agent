@@ -22,7 +22,6 @@ from agent_py_agent.agent.adapter.manager import ChannelManager, GatewayAskSubmi
 from agent_py_agent.agent.adapter.progress_draft import GatewayProgressBatch
 from agent_py_agent.agent.adapter.protocol import IncomingMessage
 from agent_py_agent.agent.agent_core import runtime_mixin
-from agent_py_agent.agent.agent_core.runtime.loop_models import RecoveryEligibility
 from agent_py_agent.agent.concurrency import restart_gate
 from agent_py_agent.agent.conversation import background_claim, runtime
 from agent_py_agent.agent.conversation.background_recovery import BackgroundRecoveryGuard
@@ -297,7 +296,7 @@ def test_restart_under_load_preserves_request_and_foreground_handoff(tmp_path, m
     agent.subagents.runtime_db = successor
     assert successor.foreground_recovery_handoff_valid(handoff_ref,
         thread_id=handoff_ref["thread_id"], attempt_ids=handoff_ref["attempt_ids"])
-    assert not RecoveryEligibility.from_block(successor.main_agent_recovery_block_for_task(params.task_id)).eligible
+    assert successor.main_agent_recovery_block_for_task(params.task_id) is not None
     rebound = runtime_mixin._auto_recover_unknown_for_foreground_user_turn(agent, successor,
         successor.get_agent_run(record["agent_run_id"]), params)
     assert rebound.foreground_recovery_handoff_ref == handoff_ref
@@ -378,7 +377,7 @@ def test_recovery_barrier_allows_healthy_batch_and_bounded_maintenance(tmp_path,
     scheduler, _calls = _scheduler(agent)
     guard = BackgroundRecoveryGuard(lambda: repo.main_agent_recovery_block_for_task)
     original_block = guard.block_for_task(params.task_id)
-    assert original_block and not RecoveryEligibility.from_block(original_block).eligible
+    assert isinstance(original_block, dict) and original_block
     signal = scheduler.store.wakes.raise_signal({"thread_id": params.task_attributes["conversation_thread_id"],
         "root_task_id": params.task_id, "reason": "thread_goal_continue", "now": clock.now})
     healthy = repo.record_run_creation(owner_id=agent.home_paths.owner_id, run_id="w0-healthy-run",

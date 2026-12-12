@@ -9,6 +9,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core.tool_loop import round_execution as rounds
 from agent_py_agent.agent.common.cancellation import CancellationToken
+from agent_py_agent.tests._tool_runtime_harness import run_tool_steps
 from agent_py_agent.tests.test_tool_round_execution import _round_request, _success
 
 
@@ -36,10 +37,10 @@ def test_rounds_share_owner_limit_and_cancel_queued(tmp_path):
                             tool_rounds=1, response=None, calls=[{"tool": "other"}],
                             execute_one=execute, record_one=lambda _: None)
     with ThreadPoolExecutor(2) as pool:
-        a = pool.submit(rounds._execute_parallel_segment, first, first.calls, start_idx=1)
+        a = pool.submit(run_tool_steps, rounds._execute_parallel_segment_steps, first, first.calls, start_idx=1, bulkhead=False)
         assert entered.wait(5)
         token.cancel()
-        b = pool.submit(rounds._execute_parallel_segment, second, second.calls, start_idx=1)
+        b = pool.submit(run_tool_steps, rounds._execute_parallel_segment_steps, second, second.calls, start_idx=1, bulkhead=False)
         release.set()
         one, two = a.result(5), b.result(5)
     assert one[0][3].result.ok
@@ -162,7 +163,7 @@ def test_round_exception_waits_for_other_inflight(tmp_path, monkeypatch):
     agent.config.tool_wait_input_reply_enabled = False  # 同步调度分支直接等待 Future.result。
     monkeypatch.setattr(module, "Future", ObservedFuture)
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(rounds._execute_parallel_segment, request, request.calls, start_idx=1)
+        future = pool.submit(run_tool_steps, rounds._execute_parallel_segment_steps, request, request.calls, start_idx=1, bulkhead=False)
         future.add_done_callback(lambda _: decided.set())
         try:
             assert decided.wait(5)
@@ -268,7 +269,7 @@ def test_two_agents_rounds_share_peak_and_context(tmp_path, cap):
         marker.set(str(number))
         request = _round_request(agent=agents[number], params=SimpleNamespace(tool_context=[]), tool_rounds=1,
             response=None, calls=[{"tool": "read"} for _ in range(6)], execute_one=execute, record_one=lambda _: None)
-        rows = rounds._execute_parallel_segment(request, request.calls, start_idx=1)
+        rows = run_tool_steps(rounds._execute_parallel_segment_steps, request, request.calls, start_idx=1, bulkhead=False)
         assert [row[1] for row in rows] == request.calls
         assert [row[0] for row in rows] == list(range(1, 7))
 
@@ -724,7 +725,7 @@ def test_round_submission_wires_token_global_limit_and_priority(tmp_path, monkey
     request = _round_request(agent=agent, params=SimpleNamespace(tool_context=[], cancellation_token=token), tool_rounds=1,
         response=None, calls=[{'tool': 'list_tools'}, {'tool': 'read'}],
         execute_one=lambda work: _success(work, 'ok'), record_one=lambda _: None)
-    rows = rounds._execute_parallel_segment(request, request.calls, start_idx=1)
+    rows = run_tool_steps(rounds._execute_parallel_segment_steps, request, request.calls, start_idx=1, bulkhead=False)
     assert all(row[3].result.ok for row in rows)
     assert [kwargs.get('cancellation_token') for kwargs in seen] == [token, token]
     assert [kwargs.get('max_parallel_global') for kwargs in seen] == [2, 2]
@@ -835,7 +836,7 @@ def test_parallel_batch_submits_control_before_normal_backpressure(tmp_path, wai
         response=None, calls=[{'tool': 'read'} for _ in range(3)] + [{'tool': 'list_tools'}],
         execute_one=execute, record_one=lambda _: None)
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(rounds._execute_parallel_segment, request, request.calls, start_idx=1)
+        future = pool.submit(run_tool_steps, rounds._execute_parallel_segment_steps, request, request.calls, start_idx=1, bulkhead=False)
         try:
             assert control_ran.wait(0.1), '同批正常项背压阻止控制项进入调度器'
         finally:

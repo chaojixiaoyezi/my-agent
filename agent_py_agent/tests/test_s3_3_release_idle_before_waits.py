@@ -29,6 +29,7 @@ from agent_py_agent.agent.io.sqlite_scope import (
     sqlite_connection_scope,
 )
 from agent_py_agent.agent.tooling.owner_tool_scheduler import execute_work_items
+from agent_py_agent.tests._tool_runtime_harness import run_tool_steps
 
 
 # LLM: Q-26：进程级 SQLite 缓存额度与跨线程停放栈在同一进程的测试之间共用；先跑的测试留下的闲置连接会占满缓存名额
@@ -182,7 +183,7 @@ def test_owned_serial_tool_releases_idle_connections_before_waiting(tmp_path, mo
     work = SimpleNamespace(idx=0, call=SimpleNamespace(call_id="call-1"))
     with sqlite_connection_scope(True):
         _cache_one(tmp_path / "serial.db")
-        assert round_execution._execute_owned_serial(_wait_request(), work) == "executed"
+        assert run_tool_steps(round_execution._execute_owned_serial_steps, _wait_request(), work) == "executed"
     assert observed == [0]
 
 
@@ -208,4 +209,4 @@ def test_parallel_segment_without_scheduler_releases_idle_connections_while_wait
     with sqlite_connection_scope(True):
         _cache_one(tmp_path / "parallel.db")
         scopes.append(sqlite_scope._SQLITE_ACTIVE_SCOPE.get())
-        assert round_execution._execute_parallel_segment(_wait_request(), ["a", "b"], start_idx=0) == [0, 0]
+        assert run_tool_steps(round_execution._execute_parallel_segment_steps, _wait_request(), ["a", "b"], start_idx=0, bulkhead=False) == [0, 0]

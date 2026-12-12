@@ -27,7 +27,6 @@ MAX_VERIFICATION_TEXT_BYTES = 256
 MAX_VERIFIER_INPUTS_COUNT = 4
 
 TARGET_PLACEHOLDER = "{target}"
-INPUT_POLICY_PRESERVE_ORIGINALS = "preserve_originals"
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 _TOKEN = re.compile(r"[a-z][a-z0-9_.-]{0,31}\Z")
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")

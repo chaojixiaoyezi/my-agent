@@ -13,6 +13,7 @@ from agent_py_agent.agent.io.sqlite_scope import (
     sqlite_connection_factory,
     sqlite_connection_scope,
 )
+from agent_py_agent.tests._tool_runtime_harness import run_tool_steps
 from agent_py_agent.tests.support.sqlite_lease_assertions import (
     sqlite_cache_room as sqlite_cache_room,
 )
@@ -59,7 +60,7 @@ def test_serial_work_item_has_own_sqlite_scope(tmp_path, entry, cap):
             request, request.calls, 0, 0, rounds._ToolRoundProgress(), park=False,
         ))
     else:
-        rounds._execute_parallel_segment(request, request.calls, start_idx=1)
+        run_tool_steps(rounds._execute_parallel_segment_steps, request, request.calls, start_idx=1, bulkhead=False)
     assert len(physical) == 1
     try:
         physical[0].execute("select 1")

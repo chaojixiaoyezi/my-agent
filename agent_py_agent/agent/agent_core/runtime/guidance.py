@@ -1228,28 +1228,6 @@ def _dedupe_guidance(entries: list[Any]) -> list[Any]:
     return result
 
 
-def _render_guidance_entries(entries: list[Any], *, title: str) -> str:
-    if not entries:
-        return ""
-    lines = [
-        f"[{title}]",
-        "以下是运行中补充提示，只作为普通补充消息进入上下文。"
-        "运行时不会把这些文字解释成新的硬门，也不会自动替换当前用户消息。",
-    ]
-    for index, entry in enumerate(entries, start=1):
-        guidance_id = str(getattr(entry, "guidance_id", "") or "")
-        target_type = str(getattr(entry, "target_type", "") or "")
-        target_id = str(getattr(entry, "target_id", "") or "")
-        priority = str(getattr(entry, "priority", "") or "normal")
-        sender = str(getattr(entry, "sender", "") or "")
-        message = str(getattr(entry, "message", "") or "")
-        prefix = f"{index}. guidance_id={guidance_id}; target={target_type}:{target_id}; priority={priority}"
-        if sender:
-            prefix += f"; sender={sender}"
-        lines.append(f"{prefix}: {message}")
-    return "\n".join(lines)
-
-
 # LLM: 会话消息不能冒充用户原话：来源必须结构化判定，三分支——
 #   ① origin_kind 缺失（旧数据/内部 guidance）→ 按既有用户插话原样渲染，行为不变；
 #   ② origin_kind == session_message → 渲染成宿主事件并写明来源会话；
@@ -1305,13 +1283,6 @@ def session_task_id_for_params(params: object) -> str:
     if not isinstance(attrs, dict):
         return ""
     return str(attrs.get(CONVERSATION_SESSION_TASK_ID_ATTR) or "").strip()
-
-
-# LLM: 只按结构化 metadata.origin_kind 判定"是否已知的会话消息"；缺失与未知都不算会话消息类型，
-#   但未知来源在渲染层另有宿主事件分支（见 _render_guidance_user_input），不会冒充用户。
-# 函数用途: 判断一条 guidance 是否来自另一个会话（已知来源类型）。
-def _is_session_message_entry(entry: Any) -> bool:
-    return _guidance_origin_kind(entry) == SESSION_MESSAGE_ORIGIN_KIND
 
 
 def _render_guidance_lookup_error(error: dict[str, object] | None) -> str:

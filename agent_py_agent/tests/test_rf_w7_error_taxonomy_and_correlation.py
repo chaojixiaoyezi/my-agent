@@ -25,6 +25,7 @@ from agent_py_agent.agent.conversation.background_history_seed import (
 )
 from agent_py_agent.agent.runtime_errors import runtime_error_report
 from agent_py_agent.cli.gateway_loops import _print_gateway_loop_error
+from agent_py_agent.tests._tool_runtime_harness import run_tool_steps
 from agent_py_agent.tests.test_wake_attempt_wiring import (
     _attempts,
     _b_wakes,
@@ -168,7 +169,7 @@ def test_t7_reply_failure_log_carries_request_correlation(caplog, call_count):
     with caplog.at_level(logging.WARNING, logger=wait_input.__name__):
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(lambda: (release.wait(5), expected)[1])
-            assert wait_input.await_tool_futures(_round_request(calls), [future], input_reply=reply) == [expected]
+            assert run_tool_steps(wait_input.await_tool_futures_steps, _round_request(calls), [future], input_reply=reply) == [expected]
     (message,) = [record.getMessage() for record in caplog.records
                   if record.getMessage().startswith("TOOL_WAIT_INPUT_REPLY_FAILED ")]
     assert "request_id=gwreq-msg-1 run_id=run-7 thread_id=thread-7 " in message
@@ -191,6 +192,6 @@ def test_t7_reply_failure_log_without_correlation_fields_stays_safe(caplog):
     with caplog.at_level(logging.WARNING, logger=wait_input.__name__):
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(lambda: (release.wait(5), "done")[1])
-            assert wait_input.await_tool_futures(request, [future], input_reply=reply) == ["done"]
+            assert run_tool_steps(wait_input.await_tool_futures_steps, request, [future], input_reply=reply) == ["done"]
     assert any("request_id=none run_id=none thread_id=none tool_call_id=none " in record.getMessage()
                for record in caplog.records)

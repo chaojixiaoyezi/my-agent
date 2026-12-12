@@ -59,7 +59,7 @@ class RuntimeCompactPolicy:
 
     # LLM: 只由结构化字段推出：上限严格小于「窗口 × 百分比」才算封顶；上限正好等于它时触发线与不封顶相同，
     #   finalization 仍按百分比判定。finalization 的 token 触发线、/context 展示和 recovery 的等比推导都据此切换；
-    #   不开上限时恒为 False，原有行为不变。与 runtime_compact_policy 共用 _trigger_is_capped。
+    #   不开上限时恒为 False，原有行为不变。
     # 函数用途: 判断这次的触发线是不是被绝对上限压下来的。
     @property
     def trigger_capped(self) -> bool:
@@ -177,13 +177,6 @@ def _capped_trigger_tokens(window: int, percent: int, trigger_max_tokens: int) -
     if trigger_max_tokens > 0 and trigger_tokens > 0:
         return min(trigger_tokens, trigger_max_tokens)
     return trigger_tokens
-
-
-# LLM: 上限大于 0 且严格小于「窗口 × 百分比」才算封顶；上限等于或高于它时触发线与不封顶相同，各处按原百分比口径处理。
-#   窗口未知（窗口 × 百分比为 0）时恒为 False。RuntimeCompactPolicy.trigger_capped 与 runtime_compact_policy 共用这一处。
-# 函数用途: 判断绝对上限是否真的把触发线压低了。
-def _trigger_is_capped(window: int, percent: int, trigger_max_tokens: int) -> bool:
-    return 0 < trigger_max_tokens < compact_trigger_tokens(window, percent)
 
 
 # LLM: 封顶时 recovery 的百分比部分按封顶后的触发线等比推导：触发线 × recovery% ÷ 触发%（上限 30 万、60%、90% 时是 20 万），

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input as wait_input
+from agent_py_agent.tests._tool_runtime_harness import run_tool_steps
 
 
 def request(enabled=True, token=None):
@@ -32,7 +33,7 @@ def test_input_checkpoint_runs_while_worker_alive_and_returns_original_result_on
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(worker)
         assert running.wait(2)
-        assert wait_input.await_tool_futures(request(), [future], input_reply=reply) == [expected]
+        assert run_tool_steps(wait_input.await_tool_futures_steps, request(), [future], input_reply=reply) == [expected]
     assert replied.is_set() and len(calls) == 1
 
 
@@ -48,7 +49,7 @@ def test_reply_failure_keeps_original_worker_result_and_does_not_retry_blindly()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(lambda: (release.wait(5), expected)[1])
-        assert wait_input.await_tool_futures(request(), [future], input_reply=reply) == [expected]
+        assert run_tool_steps(wait_input.await_tool_futures_steps, request(), [future], input_reply=reply) == [expected]
     assert len(calls) == 1
 
 
@@ -59,7 +60,7 @@ def test_cancelled_wait_does_not_generate_reply_or_replace_real_tool_exception()
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(lambda: (release.wait(0.2), (_ for _ in ()).throw(error))[1])
         with pytest.raises(RuntimeError) as raised:
-            wait_input.await_tool_futures(request(token=token), [future],
+            run_tool_steps(wait_input.await_tool_futures_steps, request(token=token), [future],
                 input_reply=lambda _: pytest.fail('cancelled input must not generate'))
     assert raised.value is error
 
@@ -67,7 +68,7 @@ def test_cancelled_wait_does_not_generate_reply_or_replace_real_tool_exception()
 def test_disabled_setting_preserves_original_blocking_result_without_model_call():
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(lambda: 7)
-        assert wait_input.await_tool_futures(request(False), [future],
+        assert run_tool_steps(wait_input.await_tool_futures_steps, request(False), [future],
             input_reply=lambda _: pytest.fail('disabled')) == [7]
 
 
@@ -99,7 +100,7 @@ def test_zero_scheduler_serial_uses_original_worker_once(monkeypatch):
     monkeypatch.setattr(wait_input, 'reply_to_pending_input', reply)
     call = SimpleNamespace(call_id='call-real', tool_name='run_command', arguments={})
     work = SimpleNamespace(call=call)
-    assert rounds._execute_owned_serial(req, work) is expected
+    assert run_tool_steps(rounds._execute_owned_serial_steps, req, work) is expected
     assert seen == [True]
 
 
@@ -135,7 +136,7 @@ def test_zero_scheduler_serial_interrupt_reaches_only_owned_worker(monkeypatch):
         req.params.tool_protocol_snapshot = None
         work = SimpleNamespace(call=SimpleNamespace(call_id=name, tool_name='run_command', arguments={}))
         with register_interruptible('serial-wait-' + name):
-            results[name] = rounds._execute_owned_serial(req, work)
+            results[name] = run_tool_steps(rounds._execute_owned_serial_steps, req, work)
         if name == 'a':
             finished.set()
 

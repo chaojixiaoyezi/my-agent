@@ -15,7 +15,6 @@ from dataclasses import dataclass, is_dataclass
 from stat import S_IFMT
 from threading import Event, Lock
 
-from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_replace
 from ...concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall, SharedDeferredCalls
 from ...concurrency.interrupt import is_interrupted, register_interrupt_wakeup
@@ -309,12 +308,6 @@ def _wait_item_worker(future):
 def enabled(request):
     return (getattr(getattr(request.agent, 'config', None), 'tool_wait_input_reply_enabled', True) is True
             and getattr(request.params, 'consume_pending_turn_input', True) is not False)
-
-
-def await_tool_futures(request, futures, *, input_reply=None, before_input_error=None):
-    return finish_immediate_steps(await_tool_futures_steps(
-        request, futures, input_reply=input_reply, before_input_error=before_input_error, park=False,
-    ))
 
 
 def await_tool_futures_steps(request, futures, *, input_reply=None, before_input_error=None, park=True):

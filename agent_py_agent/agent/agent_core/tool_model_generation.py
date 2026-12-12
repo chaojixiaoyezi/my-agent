@@ -712,12 +712,6 @@ def record_assistant_delivery_segments(
     }
 
 
-def _generate_or_recover_context_pressure(
-    request: ModelGenerateParams, state: _ModelGenerationState
-) -> tuple[object, _ModelGenerationState]:
-    return drive_model_steps(_generate_or_recover_context_pressure_steps(request, state, park=False))
-
-
 def _generate_or_recover_context_pressure_steps(
     request: ModelGenerateParams, state: _ModelGenerationState, *, park: bool,
 ):

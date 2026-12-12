@@ -129,16 +129,6 @@ class ToolBoundaryChunkFilter:
             return
         self._forward_visible()
 
-    def complete_tool_text(self) -> str:
-        if self.cut_index is None:
-            return ""
-        start = self._first_open_index
-        if start is None:
-            start = self._text.find(_TEXT_OPEN)
-            if start < 0:
-                return ""
-        return self._text[start : self.cut_index].strip()
-
     def _next_close(self, cursor: int) -> tuple[int, str] | None:
         """scan 视图：第一个 close_index >= cursor 的 (位置, marker)；无 → None。"""
         pos = self._parser.next_close_at_or_after(cursor)
