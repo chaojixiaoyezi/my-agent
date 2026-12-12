@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2097,
+  "count": 2095,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15546,22 +15546,6 @@
       "unit": "个",
       "category": "比例阈值",
       "description": "保留最近已完成的工作流维护幂等回执数量上限。"
-    },
-    {
-      "name": "_MAX_OPEN_CURSORS",
-      "file": "agent_py_agent/agent/workflows/reference_index.py",
-      "value": 32,
-      "unit": "个游标",
-      "category": "上限预算",
-      "description": "同时保留的工作流引用目录扫描游标上限。"
-    },
-    {
-      "name": "_SCAN_IDLE_SECONDS",
-      "file": "agent_py_agent/agent/workflows/reference_index.py",
-      "value": 60,
-      "unit": "秒",
-      "category": "其它",
-      "description": "超过此空闲秒数的未借出游标可回收。"
     },
     {
       "name": "_MAX_WORK_CONTEXT_BYTES",

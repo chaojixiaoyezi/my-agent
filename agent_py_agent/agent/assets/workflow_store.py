@@ -435,33 +435,14 @@ class WorkflowStore(_AssetStore):
             owner_id=definition.descriptor.owner_id)
         definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
         definition = with_workflow_step_refs(definition)
-        business = definition.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA)
-        if business is not None:
-            from ..workflows.orphan_maintenance import update_due_index
-            if previous is not None:
-                old_state = previous.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA, {})
-                if (business.get('last_content_edit_at') == old_state.get('last_content_edit_at')
-                        and workflow_content_changed(definition, previous)):
-                    business = json.loads(json.dumps(business))
-                    business['last_content_edit_at'] = time.time()
-                    if business['scope']['scope_mode'] == 'unassigned':
-                        business['orphan_since'] = business['last_content_edit_at']
-                    definition = replace(definition, descriptor=replace(definition.descriptor,
-                        metadata={**definition.descriptor.metadata, BUSINESS_WORKFLOW_METADATA: business}))
-            update_due_index(self, definition)
         payload = definition.descriptor.to_dict() | {"steps": [step.to_dict() for step in definition.steps],
                                                     "body_markdown": definition.body_markdown}
         payload.update({key: value for key, value in definition.to_dict().items()
                         if key in ('edges', 'schedule_ids', 'datasource_ids')})
-        from ..workflows.reference_index import mark_pending, publish_committed
         if write_description is not None:
             write_description()
-        mark_pending(self, definition.descriptor.id)
         self._write(payload, {"WORKFLOW.md": definition.body_markdown or None})
         saved = self._readback_after_commit(definition.descriptor.id)
-        publish_committed(self, definition.descriptor.id, saved)
-        if business is not None:
-            update_due_index(self, saved, committed=True)
         return saved
 
     # LLM: 输入共用严格from_any，显式scope选写根；锁内CAS及宿主归属保护，普通metadata不能认领或撤销隐藏组合。
@@ -581,11 +562,7 @@ class WorkflowStore(_AssetStore):
         return self._merge_globals(records, errors=errors, failed_ids=failed_ids)
 
     def _delete(self, workflow_id):
-        from ..workflows.reference_index import mark_pending, publish_committed
-
-        mark_pending(self, workflow_id)
         deleted = super()._delete(workflow_id)
-        publish_committed(self, workflow_id, None)
         if deleted:
             from .description_scope import remove_description_block
             # 同锁内尽力清掉描述旁路文件；定义已删，清理失败不改删除结果，同 ID 重建时 merge_description 会把残留当过期处理。
