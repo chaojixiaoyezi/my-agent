@@ -381,6 +381,10 @@ def test_goal_tool_errors_keep_registered_control_codes(tmp_path) -> None:
     agent._current_run_params = RunParams(task_attributes={})
     missing_context = agent.tools.tools["get_goal"].execute({})
     assert missing_context.error_code == "GOAL_CONTEXT_REQUIRED"
+    assert "原会话" in missing_context.output and missing_context.effect_outcome == "not_started"
+    invalid = agent.tools.tools["update_goal"].execute({})
+    assert invalid.error_code == "TOOL_INVALID_ARGUMENTS" and invalid.effect_outcome == "not_started"
+    assert all(field in invalid.output for field in ("objective", "status", "complete", "blocked"))
 
     agent._current_run_params = RunParams(
         task_id=goal.task_id,
@@ -394,6 +398,7 @@ def test_goal_tool_errors_keep_registered_control_codes(tmp_path) -> None:
     assert missing_goal.reported_error_code == "GOAL_NOT_FOUND"
     assert missing_goal.error_code == "GOAL_NOT_FOUND"
     assert missing_goal.recommended_action == "change_strategy"
+    assert "create_goal" in missing_goal.output and "明确" in missing_goal.output
 
     recreated = agent.conversation_store.goals.create(
         {"thread_id": thread.thread_id, "objective": "仍在进行的目标"}
@@ -402,6 +407,7 @@ def test_goal_tool_errors_keep_registered_control_codes(tmp_path) -> None:
     assert recreated.status == "active"
     assert invalid_create.reported_error_code == "GOAL_STATE_CONFLICT"
     assert invalid_create.error_code == "GOAL_STATE_CONFLICT"
+    assert "get_goal" in invalid_create.output and "update_goal" in invalid_create.output
 
 
 def test_get_goal_without_existing_goal_matches_sample_a_response(tmp_path) -> None:

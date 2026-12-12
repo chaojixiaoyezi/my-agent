@@ -150,7 +150,7 @@ class GetGoalTool(BaseTool):
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
         metadata_only = params.get("metadata_only", False)
         if not isinstance(metadata_only, bool):
-            return _error("get_goal", "metadata_only 必须是布尔值", "TOOL_INVALID_ARGUMENTS")
+            return _error("get_goal", "metadata_only 只接受 true 或 false，读取正文时请省略。", "TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
         try:
             thread_id, task_id, goal_id, _ = goal_tool_target(self.agent, str(params.get("target_run_id") or ""))
         except (PermissionError, FileNotFoundError) as exc:
@@ -160,7 +160,7 @@ class GetGoalTool(BaseTool):
                 raise
             return _error("get_goal", "目标绑定读取失败", "TOOL_EXECUTION_FAILED", effect_outcome="not_started")
         if not thread_id:
-            return _error("get_goal", "current thread context is unavailable", "GOAL_CONTEXT_REQUIRED")
+            return _error("get_goal", "缺少当前会话或任务身份，请在原会话中操作。", "GOAL_CONTEXT_REQUIRED", effect_outcome="not_started")
         try:
             return self._read(thread_id, task_id, goal_id, metadata_only=metadata_only)
         except Exception:  # noqa: BLE001 - 元数据诊断不可经通用工具异常出口泄漏存储正文
@@ -271,7 +271,7 @@ class CreateGoalTool(BaseTool):
             return _error("create_goal", str(exc), "GOAL_STATE_CONFLICT", effect_outcome="not_started")
         if not thread_id or not task_id or attrs is None:
             return _error(
-                "create_goal", "current thread context is unavailable", "GOAL_CONTEXT_REQUIRED"
+                "create_goal", "缺少当前会话或任务身份，请在原会话中操作。", "GOAL_CONTEXT_REQUIRED", effect_outcome="not_started"
             )
         request: dict[str, object] = {
             "thread_id": thread_id,
@@ -294,7 +294,7 @@ class CreateGoalTool(BaseTool):
                 existing_goals = store.goals.list(thread_id)
                 if any(item.status != "complete" for item in existing_goals):
                     return _error(
-                        "create_goal", "this agent already has an unfinished goal; update it explicitly",
+                        "create_goal", "已有未完成目标。先用 get_goal 核对，需要修订时用 update_goal。",
                         "GOAL_STATE_CONFLICT", effect_outcome="not_started",
                     )
                 goal = store.goals.create(request)
@@ -395,7 +395,7 @@ class UpdateGoalTool(BaseTool):
         if (status and status not in {"complete", "blocked"}) or not (status or objective):
             return _error(
                 "update_goal",
-                "update_goal can only mark the existing goal complete or blocked",
+                "修订请填非空 objective，结算请传 status=complete 或 status=blocked。",
                 "TOOL_INVALID_ARGUMENTS",
                 effect_outcome="not_started",
             )
@@ -405,7 +405,7 @@ class UpdateGoalTool(BaseTool):
             return _error("update_goal", str(exc), "GOAL_STATE_CONFLICT", effect_outcome="not_started")
         if not thread_id:
             return _error(
-                "update_goal", "current thread context is unavailable", "GOAL_CONTEXT_REQUIRED",
+                "update_goal", "缺少当前会话或任务身份，请在原会话中操作。", "GOAL_CONTEXT_REQUIRED",
                 effect_outcome="not_started",
             )
         store = self.agent.conversation_store
@@ -413,7 +413,7 @@ class UpdateGoalTool(BaseTool):
             goals = store.goals.list(thread_id)
             if sum(item.task_id == task_id and item.status != "complete" for item in goals) > 1:
                 return _error(
-                    "update_goal", "shared task has conflicting goals; resume the exact goal before changing status",
+                    "update_goal", "同一任务有多个未完成目标。先用 get_goal 核对，请用户选择要恢复的目标。",
                     "GOAL_STATE_CONFLICT", effect_outcome="not_started",
                 )
             goal = store.goals.load(thread_id, goal_id=goal_id, task_id=task_id)
@@ -422,21 +422,21 @@ class UpdateGoalTool(BaseTool):
                 return _error(
                     "update_goal",
                     (
-                        "the active run is bound to another task"
+                        "当前运行绑定了其他任务。请用 get_goal 核对目标所属任务。"
                         if goals
-                        else "this thread has no goal"
+                        else "当前会话没有目标。仅在明确要求持续目标时用 create_goal 创建。"
                     ),
                     "GOAL_STATE_CONFLICT" if goals else "GOAL_NOT_FOUND",
                     effect_outcome="not_started",
                 )
             if task_id and goal.task_id != task_id:
                 return _error(
-                    "update_goal", "the active run is bound to another task", "GOAL_STATE_CONFLICT",
+                    "update_goal", "当前运行绑定了其他任务。请用 get_goal 核对目标所属任务。", "GOAL_STATE_CONFLICT",
                     effect_outcome="not_started",
                 )
             expected_revision = params.get("expected_revision", (attrs or {}).get("thread_goal_revision", goal.revision))
             if params.get("target_run_id") and params.get("expected_revision") is None:
-                return _error("update_goal", "read the child get_goal and provide its expected_revision", "TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
+                return _error("update_goal", "缺少 expected_revision。用同一 target_run_id 调用 get_goal，填回目标版本。", "TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
             updated = store.goals.update(
                 {
                     "thread_id": thread_id,
@@ -451,7 +451,7 @@ class UpdateGoalTool(BaseTool):
             )
             if updated is None:
                 return _error(
-                    "update_goal", "the goal changed concurrently", "GOAL_STATE_CONFLICT",
+                    "update_goal", "目标版本已变化。请用 get_goal 重新核对后再提交。", "GOAL_STATE_CONFLICT",
                     effect_outcome="not_started",
                 )
             if objective:
