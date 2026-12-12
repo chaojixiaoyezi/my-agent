@@ -372,6 +372,8 @@ def _format_single_step(index: int, step: dict, next_seq_id: str | None,
     else:
         summary = _step_fallback(clean_view_text(mode) or '步骤', step_id, step_name, step_desc)
 
+    if step_name and step_name != step_id and step_name not in summary:
+        summary = f'{step_name} · {summary}'
     return f'{index}. {step_id}：{summary}{_step_branch_clause(step, next_seq_id, outgoing_edges)}'
 
 
@@ -747,21 +749,15 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
     from ..assets.script_store import ScriptStore
     from ..assets.skill_adapter import list_owner_skill_descriptors
     from ..assets.topology import _connect, _index_nodes
-    from ..assets.workflow_store import WorkflowStore
 
     home = Path(owner_agent.home_paths.owner_home_dir).absolute()
     workspace = getattr(owner_agent, 'effective_workspace_root', None)
-    needed = {'script', 'workflow', 'skill', 'monitor'} if used_by else {kind} | (
-        {'monitor'} if kind == 'workflow' else set())
+    needed = {'script', 'skill', 'monitor'} if used_by else {kind}
     errors, notice_errors = [], []
     loaded = {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
     item_errors = {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
     loaders = {
         'script': lambda: ScriptStore(home, workspace_root=workspace).list_scripts(errors=item_errors['script']),
-        'workflow': lambda: [item.descriptor.to_dict() | {'steps': [step.to_dict() for step in item.steps],
-                                                          'edges': list(item.edges)}
-                             for item in WorkflowStore(home, workspace_root=workspace).list_workflows(
-                                 errors=item_errors['workflow'])],
         'skill': lambda: _skills(owner_agent, home, workspace, list_owner_skill_descriptors,
                                  errors=item_errors['skill']),
         'monitor': lambda: list_monitor_refs(home, errors=item_errors['monitor']),
@@ -789,7 +785,7 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
             raw for raw in candidates
             if target_id in (raw['id'], (raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}).get('stable_id'))
         ]
-    if kind in ('script', 'workflow'):
+    if kind == 'script':
         summary_errors = []
         _project_summaries(home, candidates, summary_errors)
         errors.extend(summary_errors)

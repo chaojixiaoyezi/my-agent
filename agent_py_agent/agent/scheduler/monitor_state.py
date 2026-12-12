@@ -571,7 +571,7 @@ def retired_workflow(job):
 
     def targets(row):
         target = row.get('execution_target')
-        if isinstance(target, Mapping) and target.get('kind') == 'workflow':
+        if row.get('workflow_id') or isinstance(target, Mapping) and target.get('kind') == 'workflow':
             return True
         for key in ('tool', 'precheck', 'postcheck'):
             tool = row.get(key)

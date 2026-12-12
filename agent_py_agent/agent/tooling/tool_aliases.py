@@ -99,6 +99,9 @@ def retired_workflow_input(name: str, arguments: object) -> bool:
     """只认已退役的结构化动作和参数，脚本输入及用户正文保持原样。"""
     if not isinstance(arguments, dict):
         return False
+    if name == 'schedule':
+        target = arguments.get('execution_target')
+        return ('workflow_id' in arguments or isinstance(target, dict) and target.get('kind') == 'workflow')
     if name in ('asset_delivery', 'admin_controls'):
         return arguments.get('asset_kind') == 'workflow'
     if name == 'audit_group_invoke_asset':
