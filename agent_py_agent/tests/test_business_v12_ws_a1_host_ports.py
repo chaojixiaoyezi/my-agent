@@ -94,7 +94,6 @@ def test_plugin_business_ports_follow_mount_without_borrowing_other_owner(produc
     assert other._business_host_ports_wired is True
     assert other.business_capabilities.host is other
     assert other.business_space_reference_resolver is not base.business_space_reference_resolver
-    assert other.workflow_agent_steps.background_service.host is other
     status, payload = http_request(server, token, {**request, 'as_user': {'user_id': 'alice'}})
     assert status == 404 and payload['error']['code'] == 'SPACE_NOT_FOUND'
 

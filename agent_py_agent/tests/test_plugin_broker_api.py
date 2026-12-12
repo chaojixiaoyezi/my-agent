@@ -63,8 +63,6 @@ def test_invalid_topics(homes, topics):
 @pytest.mark.parametrize('action,payload', [
     ('execute.tool', {'tool_name': 'example', 'arguments': {}}),
     ('execute.script', {'script_id': 's'}),
-    ('execute.workflow', {'workflow_id': 'w'}),
-    ('execute.workflow_resume', {'workflow_run_id': 'r'}),
 ])
 def test_execution_requires_invoker(homes, action, payload):
     result = request(homes[0], action, payload)
@@ -206,10 +204,6 @@ def test_execution_error_ledger(homes, error, status):
 @pytest.mark.parametrize('action,payload,name,arguments', [
     ('execute.script', {'script_id': 's', 'inputs': {'x': 1}, 'override_data_sources': []},
      'scripts', {'action': 'run', 'script_id': 's', 'inputs': {'x': 1}, 'override_data_sources': []}),
-    ('execute.workflow', {'workflow_id': 'w', 'inputs': {}},
-     'workflows', {'action': 'run', 'workflow_id': 'w', 'inputs': {}}),
-    ('execute.workflow_resume', {'workflow_run_id': 'r', 'from_step_id': 'step'},
-     'workflows', {'action': 'resume', 'workflow_run_id': 'r', 'from_step_id': 'step'}),
 ])
 def test_execution_mapping(homes, action, payload, name, arguments):
     observed = []
@@ -540,8 +534,7 @@ def test_query_assets_grant_projection(homes):
 # LLM: 空可信上下文也不能从请求补身份；全部execute动作使用宿主绑定值并记入真实账本。
 # 函数用途: 验证冲突裁决、返回告警、输入不变与实际调用不串身份。
 @pytest.mark.parametrize('action,params', [('execute.tool', {'tool_name': 'sample', 'arguments': {}}),
-    ('execute.script', {'script_id': 's'}), ('execute.workflow', {'workflow_id': 'w'}),
-    ('execute.workflow_resume', {'workflow_run_id': 'wr'})])
+    ('execute.script', {'script_id': 's'})])
 @pytest.mark.parametrize('context', [{}, {'run_id': 'trusted-run', 'task_id': 'trusted-task'}])
 def test_execution_trusted_scope(homes, action, params, context):
     from copy import deepcopy

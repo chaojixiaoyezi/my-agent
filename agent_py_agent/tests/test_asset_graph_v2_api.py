@@ -82,7 +82,7 @@ def _script(home, script_id, name=None):
 
 
 def test_list_get_topology_usage_envelope_paging_and_errors(host, monkeypatch):
-    _seed(host.main, workflows=1, scripts=6, skills=1)
+    _seed(host.main, scripts=7, skills=1)
     job_id = _monitor(host.main, ("local", "main", "local/main"), keep=True)
     set_asset_description(host.main, "script", "script_1", "按订单号汇总 bundle。" * 30, by_kind="user")
     result = ok(host, "assets.list", {"kind": "all", "include": ["description", "usage"], "limit": 3})
@@ -119,8 +119,8 @@ def test_list_get_topology_usage_envelope_paging_and_errors(host, monkeypatch):
     assert script["code"] == "print(0)\n" and script["used_by_count"] == 1 and script["usage"]["runs"] == 0
     skill = ok(host, "assets.get", {"kind": "skill", "id": "skill_0"})["data"]["asset"]
     assert skill["description_source"] == "none" and skill["lifecycle"] is None
-    topology = ok(host, "assets.topology", {"root": "workflow:flow_0"})["data"]
-    assert {node["key"] for node in topology["nodes"]} == {"workflow:flow_0", "script:script_0"}
+    topology = ok(host, "assets.topology", {"root": "script:script_0"})["data"]
+    assert {node["key"] for node in topology["nodes"]} == {"script:script_0"}
     usage = ok(host, "assets.usage", {"kind": "monitor", "id": job_id, "window_days": 30})
     assert usage["meta"]["provenance"] == "projection" and usage["data"]["window_days"] == 30
     assert error(host, "assets.get", {"kind": "script", "id": "nope"}) == (404, "ASSET_NOT_FOUND")
@@ -133,32 +133,12 @@ def test_list_get_topology_usage_envelope_paging_and_errors(host, monkeypatch):
     assert error(host, "assets.list", {}, key="readkey_1234567890")[1] == "INVALID_SCHEMA"
 
 
-def test_save_paths_r2_draft_cas_and_idempotent_replay(host):
-    _seed(host.main, workflows=0, scripts=1, skills=1)
-    definition = {"descriptor": {"name": "巡检流程", "summary": "跑一轮"},
-                  "steps": [{"step_id": "run", "name": "跑一轮", "mode": "deterministic_script", "script_id": "script_0"}]}
-    payload = {"kind": "workflow", "id": "round_flow", "definition": definition}
-    assert error(host, "assets.save", payload, key="save_flow_000000001") == (400, "ASSET_DESCRIPTION_STALE")
-    saved = ok(host, "assets.save", {**payload, "description": "每轮先跑 script_0。"}, key="save_flow_000000002")["data"]
-    assert saved["asset"] == {"kind": "workflow", "id": "round_flow"} and saved["revision"] == 1
-    assert saved["description_revision"] == 1 and saved["draft"] is False
-    replay = ok(host, "assets.save", {**payload, "description": "每轮先跑 script_0。"}, key="save_flow_000000002")["data"]
-    assert replay == saved
-    assert error(host, "assets.save", {**payload, "description": "别的"}, key="save_flow_000000002") == (
-        409, "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD")
-    changed = {**definition, "steps": [*definition["steps"], {"step_id": "log", "name": "记日志", "mode": "notification"}]}
-    assert error(host, "assets.save", {**payload, "definition": changed, "expected_revision": 1},
-                 key="save_flow_000000003") == (400, "ASSET_DESCRIPTION_STALE")
-    assert error(host, "assets.save", {**payload, "definition": changed, "description": "加了记日志。",
-                                       "expected_revision": 7}, key="save_flow_000000004") == (409, "ASSET_REVISION_CONFLICT")
-    draft = ok(host, "assets.save", {**payload, "definition": changed, "draft": True}, key="save_flow_000000005")["data"]
-    assert draft["draft"] is True and draft["revision"] is None
-    workflow = ok(host, "assets.get", {"kind": "workflow", "id": "round_flow"})["data"]["asset"]
-    assert workflow["draft"] is True and [step["step_id"] for step in workflow["steps"]] == ["run"]
-    only = ok(host, "assets.save", {"kind": "workflow", "id": "round_flow", "description": "用户改的描述",
+def test_script_and_skill_save_paths(host):
+    _seed(host.main, scripts=1, skills=1)
+    only = ok(host, "assets.save", {"kind": "script", "id": "script_0", "description": "用户改的描述",
                                     "expected_revision": 1}, key="save_flow_000000006")["data"]
-    assert only["revision"] == 1 and only["description_revision"] == 2
-    got = ok(host, "assets.get", {"kind": "workflow", "id": "round_flow"})["data"]["asset"]
+    assert only["revision"] == 1 and only["description_revision"] == 1
+    got = ok(host, "assets.get", {"kind": "script", "id": "script_0"})["data"]["asset"]
     assert got["description_source"] == "user" and got["description_updated_by"]["display"] == "插件页面"
     script = ok(host, "assets.save", {"kind": "script", "id": "new_script", "description": "打印 ok。",
                                       "definition": {"descriptor": {"name": "新脚本"}, "code": "print('ok')\n"}},
@@ -180,8 +160,6 @@ def test_save_paths_r2_draft_cas_and_idempotent_replay(host):
                  key="save_skill_000000002") == (400, "ASSET_DESCRIPTION_INVALID")
     assert error(host, "assets.save", {"kind": "script", "id": "s2", "definition": {"code": "x"}, "description": "d"},
                  key="save_script_00000002") == (400, "ASSET_DEFINITION_INVALID")
-    assert error(host, "assets.save", {"kind": "workflow", "id": "x", "description": "d", "definition": {
-        "descriptor": {"name": "x", "credential_ref": "cred"}, "steps": []}}, key="save_flow_000000007")[1] == "INVALID_SCHEMA"
     assert error(host, "assets.save", {"kind": "script", "id": "script_0", "description": "d"}) == (400, "INVALID_SCHEMA")
 
 
@@ -211,10 +189,10 @@ def test_feishu_scoped_owner_as_user_and_main_are_isolated(host):
     assert error(host, "assets.get", {"kind": "script", "id": "x"}, as_user="bob")[1] == "TARGET_DENIED"
 
 
-def test_flow_over_http_uses_observed_refs_and_workflow_root(host, monkeypatch):
+def test_flow_over_http_uses_observed_refs(host, monkeypatch):
     from agent_py_agent.agent.assets import asset_usage
 
-    _seed(host.main, workflows=1, scripts=2, skills=0)
+    _seed(host.main, scripts=2, skills=0)
     job_id = _monitor(host.main, ("local", "main", "local/main"))
     monkeypatch.setattr(asset_usage, "observed_refs", lambda home, job, window_days=3, now=None, limit=500: [
         {"kind": "script", "id": "script_1", "fingerprint": "sha256:1", "label": "", "rule_id": "", "count": 5, "rounds": 3}])
@@ -222,9 +200,7 @@ def test_flow_over_http_uses_observed_refs_and_workflow_root(host, monkeypatch):
     edge = next(row for row in flow["edges"] if row.get("source") == "observed")
     assert edge["count"] == 5 and edge["to"].startswith("script:script_1@")
     assert {row["code"] for row in flow["warnings"]} == {"OBSERVED_NOT_DECLARED"}
-    root = ok(host, "assets.flow", {"root": {"kind": "workflow", "id": "flow_0"}})["data"]
-    assert root["root_group"].startswith("workflow:flow_0@") and root["edges"][0]["source"] == "declared"
-    assert error(host, "assets.flow", {"root": {"kind": "workflow", "id": "nope"}}) == (404, "ASSET_NOT_FOUND")
+    assert error(host, "assets.flow", {"root": {"kind": "monitor", "id": "nope"}}) == (404, "ASSET_NOT_FOUND")
 
 
 def test_candidate_actions_route_to_s5_services(host, monkeypatch):

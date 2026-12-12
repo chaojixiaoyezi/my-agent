@@ -502,7 +502,7 @@ def test_asset_step_fence_rechecks_current_source_and_content(tmp_path, change):
 
 # LLM: 这里只替代原资产目录和B队列端口，不启动未装配的脚本沙箱或工作流引擎。
 # 函数用途: 验证三种资产动作按准确引用入队，下一步骤会拒绝同名新内容。
-@pytest.mark.parametrize("action", ["execute.script", "execute.workflow", "execute.workflow_resume"])
+@pytest.mark.parametrize("action", ["execute.script"])
 def test_execution_asset_plan_and_step_gate(tmp_path, action):
     from dataclasses import replace
 
@@ -514,13 +514,11 @@ def test_execution_asset_plan_and_step_gate(tmp_path, action):
     from agent_py_agent.agent.plugin_host.execution_policy import AssetGrant, ExecutionAllowlist
     host = HostFixture(tmp_path)
     host.create_user()
-    kind = "script" if action == "execute.script" else "workflow"
+    kind = "script"
     asset = AssetGrant(kind, kind + "-one", 3, "c" * 64)
     host.grant = replace(host.grant, execution_policy=ExecutionAllowlist(allowed_assets=(asset,)))
     payload = {"thread_id": "thread-one", "expected_revision": 3}
-    payload["workflow_run_id" if action.endswith("resume") else kind + "_id"] = "run-one" if action.endswith("resume") else asset.asset_id
-    if action.endswith("resume"):
-        payload["from_step_id"] = "step-one"
+    payload["script_id"] = asset.asset_id
     observed, submitted = [asset], []
     # LLM: 回执来自被替代的B端口，仅证明C的提交映射；不代表真实HTTP或资产执行已验证。
     # 函数用途: 保留冻结资产计划及每步栅栏供测试检查。
@@ -539,7 +537,7 @@ def test_execution_asset_plan_and_step_gate(tmp_path, action):
 
 # LLM: 未获准版本、缺原资产/断点或开放覆盖参数均不能受理；检查必须发生在队列前。
 # 函数用途: 覆盖资产授权及封闭schema拒绝路径。
-@pytest.mark.parametrize("case", ["revision", "hash", "identity", "extra", "inputs", "missing_backend", "checkpoint"])
+@pytest.mark.parametrize("case", ["revision", "hash", "identity", "extra", "inputs", "missing_backend"])
 def test_execution_assets_reject_before_enqueue(tmp_path, case):
     from dataclasses import replace
 
@@ -547,31 +545,28 @@ def test_execution_assets_reject_before_enqueue(tmp_path, case):
     from agent_py_agent.agent.plugin_host.execution_policy import AssetGrant, ExecutionAllowlist
     host = HostFixture(tmp_path)
     host.create_user()
-    asset = AssetGrant("workflow", "workflow-one", 3, "c" * 64)
+    asset = AssetGrant("script", "script-one", 3, "c" * 64)
     host.grant = replace(host.grant, execution_policy=ExecutionAllowlist(allowed_assets=(asset,)))
-    payload = {"thread_id": "thread-one", "workflow_id": "workflow-one", "expected_revision": 3}
+    payload = {"thread_id": "thread-one", "script_id": "script-one", "expected_revision": 3}
     current = asset
     if case == "revision":
         payload["expected_revision"] = 4
     elif case == "hash":
         current = replace(asset, sha256="d" * 64)
     elif case == "identity":
-        payload["workflow_id"] = "workflow-other"
+        payload["script_id"] = "script-other"
     elif case == "extra":
         payload["override_data_sources"] = {}
     elif case == "inputs":
         payload["inputs"] = []
     seen = []
-    # LLM: 原运行/断点拒绝来自宿主资产读口，不能被C转为新建工作流。
-    # 函数用途: 提供当前资产或原断点拒绝。
+
     def read_asset(context, selection):
-        if case == "checkpoint":
-            raise HostAPIError("CHECKPOINT_NOT_FOUND", 404)
         return current
     ports = ExecutionQueuePorts(lambda context, plan, fence: seen.append(plan), lambda context, thread: None,
                                 None if case == "missing_backend" else read_asset)
     with pytest.raises(HostAPIError):
-        ExecutionDomain(host.factory, ports).submit(host.issue("execute.workflow", payload, key="execute_asset_key01"))
+        ExecutionDomain(host.factory, ports).submit(host.issue("execute.script", payload, key="execute_asset_key01"))
     assert seen == []
 
 

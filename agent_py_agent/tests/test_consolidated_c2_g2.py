@@ -882,9 +882,7 @@ print(json.dumps({"body": "edited"}))
 
 def _payload(case, action):
     payload = {'thread_id': case.thread, 'expected_revision': 1}
-    if action == 'execute.script':
-        return {**payload, 'script_id': 'source-probe', 'inputs': case.inputs}
-    return {**payload, 'workflow_id': 'source-flow'}
+    return {**payload, 'script_id': 'source-probe', 'inputs': case.inputs}
 
 
 def _edit_live_script_before_runner_load(case, monkeypatch):
@@ -909,7 +907,7 @@ def _terminal_rows(case):
     return [json.loads(path.read_text()) for path in sorted(paths.terminal.glob('plugin-exec-*.json'))]
 
 
-@pytest.mark.parametrize('action', ['execute.script', 'execute.workflow'])
+@pytest.mark.parametrize('action', ['execute.script'])
 def test_live_script_edit_after_admission_cannot_replace_invoked_body(asset_case, monkeypatch, action):
     case = asset_case
     _configure(case, 'agent')
@@ -928,7 +926,7 @@ def test_live_script_edit_after_admission_cannot_replace_invoked_body(asset_case
 
 
 # 不替换原生沙箱、不伪造就绪；平台/就绪缺失明确 skip。
-@pytest.mark.parametrize('action', ['execute.script', 'execute.workflow'])
+@pytest.mark.parametrize('action', ['execute.script'])
 def test_native_execution_runs_only_the_admitted_body(asset_case, monkeypatch, action):
     if script_runner._outer_seatbelt_active():
         pytest.skip('外层 Seatbelt 禁止嵌套 sandbox_apply；未验证内层原生执行')

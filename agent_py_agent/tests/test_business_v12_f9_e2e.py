@@ -119,11 +119,11 @@ def test_native_read_does_not_claim_missing_services_are_supported(native_http):
     assert call(native_http, 'system.capabilities')[1]['data'] == first['data']
 
 
-def test_all_102_actions_reject_forged_scope_before_domain_execution(native_http, record_property):
+def test_all_retained_actions_reject_forged_scope_before_domain_execution(native_http, record_property):
     from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
 
     actions = sorted(business_action_specs())
-    assert len(actions) == 102
+    assert len(actions) == 81
     for action in actions:
         status, result = call(native_http, action, {'forged_owner': 'business-bob'})
         assert status == 400, (action, result)

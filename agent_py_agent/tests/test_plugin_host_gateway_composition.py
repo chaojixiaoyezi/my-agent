@@ -18,7 +18,7 @@ from agent_py_agent.tests.test_plugin_host_v2_grants import grant_payload
 
 UNREADY_BUSINESS_ACTIONS = frozenset({
     'business.background_agents.messages.send', 'business.tasks.submit', 'business.tasks.assign',
-    'business.tasks.follow_up', 'business.workflows.run', 'business.workflow_runs.resume',
+    'business.tasks.follow_up',
     'business.subagents.messages.send', 'business.background_agents.resume', 'business.background_agents.restore',
 })
 
