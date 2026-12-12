@@ -302,9 +302,10 @@ def _bind_cursor_window(result: dict, topic: str, hours: float | None) -> None:
 
 # LLM: 拒绝都在读记录之前（not_started），带稳定原因码；权限类用 AUDIT_ACCESS_DENIED。
 # 函数用途: 生成统一的拒绝回执。
-def _refuse(reason: str, message: str, code: str) -> ToolHandlerOutcome:
+def _refuse(reason: str, message: str, code: str, *, next_action: str = "") -> ToolHandlerOutcome:
     return ToolHandlerOutcome(TOOL_NAME, False, json.dumps({"reason": reason, "message": message}, ensure_ascii=False),
-                              error_code=code, effect_outcome="not_started", result_envelope={TOOL_NAME: {"reason": reason}})
+                              error_code=code, effect_outcome="not_started", next_action=next_action,
+                              result_envelope={TOOL_NAME: {"reason": reason}})
 
 
 # LLM: 与 core 注册条件配套（main_agent/user owner 注册，子代理隐藏）；只读，不需审批，可并行。
@@ -371,7 +372,7 @@ class AuditRecordsTool(BaseTool):
     # 函数用途: 子代理运行中报告本工具不可用。
     def availability(self) -> ToolAvailability:
         if current_subagent_run_id(self._agent):
-            return ToolAvailability.unavailable("audit records are read only by the main conversation agent")
+            return ToolAvailability.unavailable("仅主会话可读取审计，请交由主会话查询。")
         return ToolAvailability.ready()
 
     # LLM: 先校验参数，再按 owner 控制与管理员许可裁决范围，最后才读记录；只读，没有副作用。
@@ -391,8 +392,11 @@ class AuditRecordsTool(BaseTool):
         home = getattr(self._agent, "home_paths", None)
         controls = read_owner_admin_controls(home)
         if not controls["audit_allowed"]:
-            reason = "policy_unreadable" if controls["source"] == "unreadable" else "audit_disabled_by_admin"
-            return _refuse(reason, "当前用户不能使用审计工具。", "AUDIT_ACCESS_DENIED")
+            if controls["source"] == "unreadable":
+                return _refuse("policy_unreadable", "审计策略无法读取，未查询记录。", "AUDIT_ACCESS_DENIED",
+                               next_action="请管理员核对本用户的审计策略，恢复可读后再查。")
+            return _refuse("audit_disabled_by_admin", "管理员已关闭本用户审计，未查询记录。", "AUDIT_ACCESS_DENIED",
+                           next_action="请管理员确认是否为本用户开启 audit_allowed。")
         if scope == "all_owners" and not cross_owner_audit_allowed(home):
             return _refuse("cross_owner_not_allowed", "跨用户审计需要管理员在 admin_controls 里明确开启。", "AUDIT_ACCESS_DENIED")
         thread_id = _trusted_thread(self._agent) if scope == "current_thread" else ""
