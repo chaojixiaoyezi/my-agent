@@ -44,32 +44,6 @@ class TuiHandleCommandParams:
     tui_runtime: object | None = None
 
 
-# LLM: 保持与界面同一份 queue/refs，local_run_ref 随 job 更新，不能在工厂中复制。
-# 类用途: 传递 worker 执行消息与发布控制句柄所需的依赖。
-@dataclasses.dataclass(frozen=True)
-class WorkerConfigParams:
-    jobs: object
-    state_lock: threading.Lock
-    is_running_ref: list
-    pending_jobs_ref: list
-    running_prompt_ref: list
-    running_request_id_ref: list
-    running_started_at_ref: list
-    agent: object
-    args: object
-    paths: object
-    use_gateway: bool
-    conversation_history: list
-    history_lock: threading.Lock
-    build_history_context: object
-    assistant_outputs: list[str]
-    last_token_estimate_ref: list
-    stop_event: threading.Event
-    current_session_id: str = ""
-    tui_runtime: object | None = None
-    local_run_ref: list = dataclasses.field(default_factory=lambda: [None])
-
-
 # LLM: 后台线程沿用顶层共享引用；本地句柄不得进入刷新线程或被重建。
 # 类用途: 组装启动聊天 worker 和界面刷新所需的参数。
 @dataclasses.dataclass(frozen=True)

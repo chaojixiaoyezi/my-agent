@@ -23,7 +23,6 @@ from ...agent.gateway_parts.request_client import GatewayAskParams, submit_gatew
 from ...agent.gateway_parts.response_renderer import (
     GatewayResponsePollState,
     StreamEventDisposition,
-    current_context_token_estimate,
     project_gateway_stream_chunk,
     read_gateway_terminal_response_file_when_ready,
 )
@@ -107,14 +106,6 @@ class GatewayChunkPollRequest:
 # 类用途: 约定 plain/TUI 共用的聊天观察器调用合同。
 class GatewayChatObserver(Protocol):
     def __call__(self, request: GatewayChunkPollRequest) -> dict[str, object]: ...
-
-
-@dataclass(frozen=True)
-class GatewayTimingContext:
-    request_id: str
-    elapsed: float
-    response: dict
-    use_gateway: bool
 
 
 @dataclass(frozen=True)
@@ -423,31 +414,11 @@ def check_gateway_alive(paths) -> bool:
     return alive
 
 
-def format_gateway_timing(ctx: GatewayTimingContext) -> str:
-    ctx_tokens = current_context_token_estimate(ctx.response)
-    if ctx.use_gateway:
-        return (
-            f"[耗时 {ctx.elapsed:.2f}s; "
-            f"工具轮数 {ctx.response.get('tool_rounds', 0)}; "
-            f"ctx_tokens~{ctx_tokens}; "
-            f"prompt_tokens~{ctx.response.get('prompt_token_estimate', 0)}; "
-            f"resume_context={1 if ctx.response.get('memory_resume_context_injected') else 0}]"
-        )
-    return (
-        f"[耗时 {ctx.elapsed:.2f}s; 工具轮数 {ctx.response.get('tool_rounds', 0)}; "
-        f"ctx_tokens~{ctx_tokens}; "
-        f"prompt_tokens~{ctx.response.get('prompt_token_estimate', 0)}; "
-        f"resume_context={1 if ctx.response.get('memory_resume_context_injected') else 0}]"
-    )
-
-
 __all__ = [
     "ChatRequestContent",
     "GatewayChatObserver",
     "GatewayChunkPollRequest",
-    "GatewayTimingContext",
     "check_gateway_alive",
-    "format_gateway_timing",
     "poll_gateway_chunks",
     "submit_chat_request",
 ]

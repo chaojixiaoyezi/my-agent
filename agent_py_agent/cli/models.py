@@ -3,11 +3,11 @@
 # 模块用途: 保存命令行请求的具名字段，方便发现遗漏或错误运输。
 from __future__ import annotations
 
-"""defines small CLI DTOs for chat jobs, daemon options, and CLI request bundles.
+"""defines small CLI DTOs for daemon options, and CLI request bundles.
 
 给人看的解释：
 这个文件只放命令行运行时用的小数据结构。
-聊天后台队列用 ChatJob，daemon/gateway 的调度参数用 DaemonOptions。
+daemon/gateway 的调度参数用 DaemonOptions。
 子代理命令先把 argparse namespace 收成这里的 options，再调用业务层。
 """
 
@@ -37,14 +37,6 @@ class GatewayReadiness(_GatewayReadiness):
     unresolved_operation_refs: tuple[str, ...] = field(default=(), kw_only=True)
     notification_results: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
 
-
-@dataclass
-class ChatJob:
-
-    user: str
-    show_prompt: bool
-    inject: list[str]
-    prompt_files: list[str]
 
 
 @dataclass

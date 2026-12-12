@@ -27,9 +27,6 @@ class TuiBackgroundAgents:
         self.coverage = 'unknown'
         self._pages: dict[str, dict] = {}
         self._scheduling_cache: dict[str, dict] = {}
-        self._expanded: set[str] = set()
-        self._subagent_cache: dict[str, dict] = {}
-        self._usage_cache: dict[str, dict] = {}
         self._package_cache: dict[str, dict] = {}
         self._lock = threading.RLock()
         self._refresh_gate = threading.Lock()
@@ -280,21 +277,6 @@ class TuiBackgroundAgents:
                 line += f' · {label}：{sched_state}{blocker_str}'
             line += ' · ' + str(row.get('purpose') or '工作摘要未知')
             result.append(line)
-            if row['agent_id'] in self._expanded:
-                subagents = self._subagent_cache.get(row['agent_id'], {}).get('items', [])
-                if subagents:
-                    for sub in subagents[:10]:
-                        sub_id = sub.get('run_id') or sub.get('agent_id') or 'sub'
-                        sub_state = sub.get('status') or sub.get('state') or 'unknown'
-                        result.append(f'    └─ 子代理 [{sub_id}] 状态：{sub_state}')
-                usage = self._usage_cache.get(row['agent_id'])
-                if usage and isinstance(usage, dict):
-                    actual = usage.get('actual') if isinstance(usage.get('actual'), dict) else {}
-                    total = usage.get('total_tokens')
-                    if total is None and actual:
-                        total = (actual.get('input_tokens') or 0) + (actual.get('output_tokens') or 0)
-                    if total is not None:
-                        result.append(f'    └─ 用量：{total} tokens')
         if not rows:
             result.append('没有可显示的条目' if coverage == 'complete' else '未连接或资料不完整，数量未知')
         return tuple(result)
@@ -365,22 +347,6 @@ class TuiBackgroundAgents:
                         self._scheduling_cache.pop(next(iter(self._scheduling_cache)))
                     self._scheduling_cache[agent_id] = data['scheduling']
         return result
-
-    # LLM: 遵循 AGENTS.md Rule 13 有界窗口与分页游标，按需分页读取子代理列表，防止大列表无限占内存（V13-02）。
-    # 函数用途: 为指定后台助手读取一页子代理执行记录。
-    def load_subagents(self, agent_id: str, *, limit: int = 10, cursor: str | None = None) -> dict:
-        row = next((row for row in self.rows if row['agent_id'] == agent_id), {})
-        activity = self.execution_activity(agent_id, thread_id=row.get('thread_id', agent_id),
-                                           space_id=row.get('space_id'), include_tools=False)
-        data = {'items': activity['children'][:max(1, min(int(limit or 10), 50))],
-                'coverage': activity['coverage'], 'next_cursor': None}
-        if cursor or len(activity['children']) > len(data['items']):
-            data['coverage'] = 'partial'
-        with self._lock:
-            if len(self._subagent_cache) >= 100:
-                self._subagent_cache.pop(next(iter(self._subagent_cache)))
-            self._subagent_cache[agent_id] = data
-        return {'ok': True, 'data': data}
 
     def execution_activity(self, agent_id: str, *, thread_id: str, space_id: str | None,
                            include_tools: bool = True) -> dict:
@@ -482,37 +448,12 @@ class TuiBackgroundAgents:
             return {'ok': False, 'error': {'code': type(exc).__name__, 'message': str(exc)}}
 
     # LLM: 按需读取指定后台助手的用量统计事实，防止不必要的后台轮询（V13-02）。
-    # 函数用途: 读取并缓存助手的资源或 token 用量数据。
+    # 函数用途: 读取助手的资源或 token 用量数据。
     def load_usage(self, agent_id: str, *, space_id: str | None = None) -> dict:
         flt: dict[str, object] = {'agent_id': agent_id}
         if space_id is not None:
             flt['space_id'] = space_id
-        result = self._activity_read('usage.get', {'filter': flt})
-        if result.get('ok') is True:
-            data = result.get('data', {})
-            with self._lock:
-                if len(self._usage_cache) >= 100:
-                    self._usage_cache.pop(next(iter(self._usage_cache)))
-                self._usage_cache[agent_id] = data
-        return result
-
-    # LLM: 切换指定助手的展开状态；受有界滑窗大小上限约束，杜绝状态集合无限膨胀。
-    # 函数用途: 在展开与折叠之间切换并返回新状态。
-    def toggle_expanded(self, item_id: str) -> bool:
-        with self._lock:
-            if item_id in self._expanded:
-                self._expanded.remove(item_id)
-                return False
-            if len(self._expanded) >= 100:
-                self._expanded.pop()
-            self._expanded.add(item_id)
-            return True
-
-    # LLM: 检查指定条目是否处于展开查看模式。
-    # 函数用途: 返回当前条目是否展开。
-    def is_expanded(self, item_id: str) -> bool:
-        with self._lock:
-            return item_id in self._expanded
+        return self._activity_read('usage.get', {'filter': flt})
 
     # LLM: 为给定的后台助手生成不可变的会话输入调用包。
     # 函数用途: 构建发往后台助手的业务输入 PreparedBusinessCall。

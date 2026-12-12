@@ -7,15 +7,13 @@ from queue import Full
 
 from ...agent.conversation.models import new_id
 from .control_runtime import ChatControlExecution, ChatControlState, execute_chat_control
+from .history import MAX_HISTORY_TURNS, append_conversation_turn
 from .plain_state import (
-    MAX_HISTORY_TURNS,
     PLAIN_CHAT_PROMPT,
     ChatJob,
-    PlainEnqueueParams,
     PlainHandleCommandConfig,
     PlainInputRefs,
     RunPlainConfig,
-    append_conversation_turn,
 )
 from .plain_ui import _handle_expand_command, _read_user_input
 from .plain_worker import _start_plain_worker
@@ -73,13 +71,13 @@ def _handle_shared_slash_command(cfg: PlainHandleCommandConfig) -> bool:
 
 # LLM: slash解析前保留original_prompt；只运输原输入，任务权威仍由Gateway原解析，不以display_text重建。
 # 函数用途: 冻结一条plain队列任务及原始命令，供本地或Gateway worker消费，不执行模型或控制。
-def _plain_enqueue_job(params: PlainEnqueueParams) -> ChatJob:
+def _plain_enqueue_job(params: PlainHandleCommandConfig) -> ChatJob:
     show_prompt, text = is_show_prompt_command(params.user)
     original_prompt = text
     job = ChatJob(
         user=text,
         show_prompt=show_prompt,
-        inject=list(params.runtime_inject_list),
+        inject=list(params.runtime_inject),
         prompt_files=list(params.prompt_files),
         request_id=new_id("chat"),
         original_prompt=original_prompt,
@@ -111,17 +109,6 @@ def _print_plain_banner(cfg: RunPlainConfig) -> None:
     print("输入 /help 查看命令，输入 /exit 退出。")
     if cfg.use_gateway:
         print("当前模式: gateway 客户端。普通消息会投递给后台 gateway 处理。")
-
-
-def _plain_handle_user_input(
-    cfg: RunPlainConfig,
-    user: str,
-    refs: PlainInputRefs,
-) -> bool | None:
-    exit_result = _plain_handle_command(_plain_command_config(cfg, user, refs))
-    if exit_result is not None:
-        return exit_result
-    return None
 
 
 # LLM: 透传与 worker 相同的运行引用，特别是 local_run_ref；不能另造控制状态。
@@ -175,28 +162,16 @@ def _handle_plain_message(
     user: str,
     refs: PlainInputRefs,
 ) -> bool:
-    exit_result = _plain_handle_user_input(cfg, user, refs)
+    command = _plain_command_config(cfg, user, refs)
+    exit_result = _plain_handle_command(command)
     if exit_result is not None:
         return exit_result
     try:
-        _plain_enqueue_job(_enqueue_params(cfg, user, refs))
+        _plain_enqueue_job(command)
     except Full as error:
         print(str(error) or "CHAT_QUEUE_FULL：本条消息未入队，请等一条任务开始后重新发送。")
     _render_user_entry(user)
     return False
-
-
-def _enqueue_params(
-    cfg: RunPlainConfig, user: str, refs: PlainInputRefs
-) -> PlainEnqueueParams:
-    return PlainEnqueueParams(
-        user=user,
-        jobs=cfg.jobs,
-        state_lock=cfg.state_lock,
-        pending_jobs_ref=refs.pending_jobs_ref,
-        runtime_inject_list=cfg.runtime_inject,
-        prompt_files=cfg.prompt_files,
-    )
 
 
 def _render_user_entry(user: str) -> None:

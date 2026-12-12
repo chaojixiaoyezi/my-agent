@@ -199,28 +199,18 @@ def test_plain_turn_inject_skips_client_history_for_gateway() -> None:
     assert direct_inject[-1] == "旧历史"
 
 
-def test_gateway_timing_reports_current_context_tokens_before_cumulative_ledger() -> None:
-    from agent_py_agent.cli.chat_parts.gateway_client import (
-        GatewayTimingContext,
-        format_gateway_timing,
-    )
+def test_gateway_timing_reports_current_context_tokens_before_cumulative_ledger(capsys) -> None:
+    from agent_py_agent.cli.chat_parts.plain_handlers import _print_gateway_timing
 
-    timing = format_gateway_timing(
-        GatewayTimingContext(
-            request_id="req-1",
-            elapsed=1.25,
-            response={
-                "tool_rounds": 2,
-                "current_context_token_estimate": 1200,
-                "prompt_token_estimate": 1100,
-                "cumulative_token_estimate": 9_400_000,
-            },
-            use_gateway=True,
-        )
-    )
-
+    _print_gateway_timing({
+        "tool_rounds": 2,
+        "current_context_token_estimate": 1200,
+        "prompt_token_estimate": 1100,
+        "cumulative_token_estimate": 9_400_000,
+    })
+    timing = capsys.readouterr().out
     assert "ctx_tokens~1200" in timing
-    assert "prompt_tokens~1100" in timing
+    assert "9400000" not in timing
 
 
 def test_collapse_response_text_returns_preview_for_long_text() -> None:

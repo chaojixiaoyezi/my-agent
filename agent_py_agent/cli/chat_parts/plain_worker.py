@@ -6,18 +6,16 @@ from __future__ import annotations
 import threading
 import time
 
-from .history import chat_history_max_turns
+from .history import ConversationTurn, append_conversation_turn, chat_history_max_turns
 from .plain_handlers import (
     PlainJobContext,
     _plain_gateway_handle,
     _plain_local_handle,
 )
 from .plain_state import (
-    ConversationTurn,
     PlainInputRefs,
     PlainWorkerConfig,
     RunPlainConfig,
-    append_conversation_turn,
 )
 
 

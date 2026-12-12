@@ -260,25 +260,12 @@ def test_g3_v1301_v1302_tui_footer_and_blockers():
     assert "调度：paused（阻断：ADMISSION_LIMIT_REACHED）" in combined
     assert "审计官" in combined
 
-    # 4. 验证展开与有界窗口（AGENTS.md Rule 13）
-    assert not projection.is_expanded("ag_audit")
-    assert projection.toggle_expanded("ag_audit") is True
-    assert projection.is_expanded("ag_audit") is True
-
-    # 载入子代理与用量检查
-    children_result = projection.load_subagents("ag_audit", limit=5)
-    projection.load_usage("ag_audit")
-    expanded_lines = projection.lines()
-    exp_text = "\n".join(expanded_lines)
-    # 缺少准确execution树不能将后台agent_id冒充parent_run_id取子代理。
-    assert children_result["data"]["coverage"] == "partial"
-    assert "子代理 [sub-1]" not in exp_text
-    assert "用量：12800 tokens" in exp_text
-
-    # 验证滑动窗口有界性（不超过 100 项）
-    for i in range(150):
-        projection.toggle_expanded(f"item-{i}")
-    assert len(projection._expanded) <= 100
+    # /details 只按真实执行身份取子代理，后台助手编号不能代替 parent_run_id。
+    activity = projection.execution_activity("ag_audit", thread_id="ag_audit", space_id=None, include_tools=False)
+    assert activity["coverage"] == "partial" and not activity["children"]
+    assert not any(call["action"] == "subagents.list" for call in transport.calls)
+    actual = projection.load_usage("ag_audit")["data"]["actual"]
+    assert actual["input_tokens"] + actual["output_tokens"] == 12800
 
 
 # LLM: 验证真实线网环境下，自然语言与位置参数 Slash 命令通过 Gateway 进行 CAS 乐观锁自动推导与闭环。

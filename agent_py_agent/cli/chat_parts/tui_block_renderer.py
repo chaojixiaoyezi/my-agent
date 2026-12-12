@@ -100,11 +100,6 @@ SPINNER_WORDS = (
     "Brewing",
     "Thinking",
 )
-SPINNER_TIPS = (
-    "Start with a small task, ask my-agent for a plan, then verify its edits",
-    "Use /status to inspect the current session before a long-running task",
-    "Press Esc to interrupt the active turn without closing this session",
-)
 HELP_SHORTCUT_GROUPS = (
     (
         "/ for commands",

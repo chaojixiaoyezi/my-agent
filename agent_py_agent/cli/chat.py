@@ -19,9 +19,6 @@ from .chat_parts.renderer import (
     collapse_response_text as collapse_response_text,
 )
 from .chat_parts.renderer import (
-    progress_bar as progress_bar,
-)
-from .chat_parts.renderer import (
     startup_banner as startup_banner,
 )
 from .chat_parts.renderer import (
@@ -32,19 +29,6 @@ from .chat_parts.renderer import (
 # while importing its implementation only when that path is actually used.
 # 模块用途: 编排聊天会话；Gateway TUI 使用轻量客户端快速首屏，普通终端和 direct 模式仍按需
 # 加载完整智能体。
-
-PLAIN_CHAT_PROMPT = "user> "
-
-# Chat response style injected into CLI sessions.
-_CHAT_RESPONSE_STYLE_INJECT = (
-    "这是 CLI 聊天界面。回答风格要求："
-    "1. 不要用模板化欢迎词；"
-    "2. 不要在结尾主动列出'你可以问我这三个问题'这类建议问题；"
-    "3. 直接围绕用户当前输入回答，除非用户要求，否则不要做教学式铺垫；"
-    "4. 除非用户明确要求，不要先介绍你会什么、不要先列能力清单；"
-    "5. 默认优先用简短自然语言回答，不要动不动列 1、2、3。"
-)
-
 
 # LLM: Tests and non-interactive commands may patch this public function. The structured marker is
 # set only after TTY/gateway routing is decided and never from natural-language input.
@@ -66,14 +50,6 @@ def gateway_paths(agent):
     from ..agent.gateway_parts.paths import gateway_paths as _gateway_paths
 
     return _gateway_paths(agent)
-
-
-# LLM: Status rendering remains owned by gateway_parts; this wrapper is compatibility-only.
-# 函数用途: 按需加载并展示 Gateway 状态。
-def render_gateway_status(agent, paths):
-    from ..agent.gateway_parts.status_rendering import render_gateway_status as _render
-
-    return _render(agent, paths)
 
 
 # LLM: Readiness remains the canonical monotonic Gateway wait; wrapper keeps startup imports small.
