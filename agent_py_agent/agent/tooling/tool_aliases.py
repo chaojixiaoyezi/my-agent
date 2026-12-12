@@ -36,6 +36,8 @@ class ToolRedirect:
         remaining = [key for key in self.parameters[:32] if key not in self.required]
         if remaining:
             instruction += f"。按新定义填写 {'、'.join(remaining)}"
+        elif self.action is not None:
+            instruction += "。请按该动作的定义填写参数"
         return instruction + (" 等。" if len(self.parameters) > 32 else "。")
 
 
@@ -72,7 +74,9 @@ def resolve_tool_redirect(snapshot: ToolRuntimeSnapshot, name: str) -> ToolRedir
         actions = branch_action_set(schema)
         if actions is not None and action not in actions:
             return None
-        # 合并工具可把动作和参数放在各自的封闭分支，不能把另一动作的参数带入指引。
+        # 平面定义的顶层通常是多个动作的并集，只保留必填项和该动作明确声明的提示。
+        hints = dict(runtime.model_spec.hints.action_parameters).get(action, ())
+        fields = dict.fromkeys(k for k in fields if k in required or k in hints or k == "action")
         for key in ("oneOf", "anyOf"):
             branches = [(branch, choices) for branch in schema.get(key, ())
                         if (choices := branch_action_set(branch)) is not None]
@@ -81,15 +85,15 @@ def resolve_tool_redirect(snapshot: ToolRuntimeSnapshot, name: str) -> ToolRedir
             matches = [branch for branch, choices in branches if action in choices]
             if not matches:
                 return None
-            # 顶层可能汇总所有动作的属性，封闭分支只接受自身声明的字段。
-            if all(branch.get("additionalProperties") is False for branch in matches):
-                fields.clear()
-            for branch in matches:
-                fields.update(dict.fromkeys(branch["properties"]))
-            if len(matches) == 1:
-                required.update(dict.fromkeys(matches[0].get("required", ())))
+            # 同一动作有多个合法形状时只提示共同字段。
+            common = set.intersection(*(set(branch["properties"]) for branch in matches))
+            if any(branch.get("additionalProperties") is False for branch in matches):
+                fields = dict.fromkeys(k for k in fields if k in common)
+            fields.update(dict.fromkeys(k for k in matches[0]["properties"] if k in common))
+            required.update(dict.fromkeys(k for k in matches[0].get("required", ())
+                                          if all(k in b.get("required", ()) for b in matches)))
         if "action" not in fields:
             return None
         del fields["action"]
-        required.pop("action", None)
+        required = {k: None for k in required if k in fields}
     return ToolRedirect(name, runtime.model_spec, action, tuple(fields), tuple(required))

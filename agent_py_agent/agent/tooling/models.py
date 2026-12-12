@@ -100,6 +100,8 @@ class ToolModelHints:
     provider_id: str = ""
     default_deferred: bool = False
     deferred_summary: str = ""
+    # 平面定义的可选参数须由动作校验器明确提供，重定向提示不能从相邻动作猜测。
+    action_parameters: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     # LLM: 声明默认收起却没有用途句时拒绝构造，避免模型在目录里只看到一个名字、不知道何时该加载；只做本对象校验，无副作用。
     # 函数用途: 规范用途句的首尾空白，并检查“默认收起”声明是否带了用途句。

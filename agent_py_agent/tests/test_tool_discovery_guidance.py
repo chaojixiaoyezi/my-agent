@@ -8,6 +8,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.business_api import register_business_tools
 from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.tooling.tool_aliases import RENAMED_TOOLS
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 
 
@@ -59,3 +60,21 @@ def test_memory_verbs_load_writable_tool_without_model_settings(call):
         names = _search(call, query=query)["loaded_for_next_model_call"]
         assert "remember" in names and "manage_models" not in names, (query, names)
     assert "manage_models" in _search(call, query="语义记忆")["loaded_for_next_model_call"]
+
+
+def test_redirect_avoids_sibling_parameters(call, monkeypatch):
+    for name, action, extra in (
+        ("skill_transfer", "status", {"target": {"provider": "local", "owner_kind": "user", "owner_id": "demo"}}),
+        ("channel_messages", "search", {"selector": "user", "query": "示例", "chat_types": ["group"]}),
+        ("user_config", "decision_read", {"changes": {"enabled": True}}),
+    ):
+        old = "legacy_" + name
+        monkeypatch.setitem(RENAMED_TOOLS, old, (name, action))
+        rejected = call(name, action=action, **extra)
+        assert not rejected.ok and rejected.effect_outcome == "not_started", name
+        redirect = call(old)
+        assert not redirect.ok and not redirect.handler_executed
+        guidance = redirect.metadata["next_action"]
+        forbidden = next(reversed(extra))
+        assert f"action={action}" in guidance and forbidden not in guidance
+        assert forbidden not in redirect.metadata["error_details"]["allowed_parameters"]

@@ -28,6 +28,8 @@ from .models import (
     TrustedParameterBinding,
 )
 
+_SEARCH_FIELDS = ('query', 'chat_type', 'chat_ids', 'sender_type', 'start_time', 'end_time', 'cursor', 'limit')
+
 
 # LLM: Schema 不暴露凭据、URL 或写动作；参数与直接执行共用纯校验。
 # 函数用途: 声明当前群有界历史、本人会话与消息搜索及覆盖事实，保留默认折叠提示。
@@ -81,13 +83,11 @@ def _model_spec():
                 '{"action":"list_chats","selector":"user","limit":20}',
                 '{"action":"search","selector":"user","query":"负责人","sender_type":"user","limit":20}',
             ),
+            action_parameters=(("search", ("selector", *_SEARCH_FIELDS)),),
             default_deferred=True,
             deferred_summary="查当前群或本人 OAuth 飞书历史、搜消息找人、列会话和查权限",
             keywords=("飞书", "群聊", "单聊", "历史", "消息", "搜索", "找人", "搜消息", "列会话", "查权限"),
         ))
-
-
-_SEARCH_FIELDS = ('query', 'chat_type', 'chat_ids', 'sender_type', 'start_time', 'end_time', 'cursor', 'limit')
 
 
 # LLM: 无网络/状态副作用；即使绕过注册表直接 execute，也拒绝注入群号、URL 或认证参数。
