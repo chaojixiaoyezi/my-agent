@@ -1528,8 +1528,6 @@ class RuntimeRepository(
         函数用途: 把崩溃且进程死亡被证实的悬挂 run/attempt 收敛为 unknown 终态，
         返回被调和（归 unknown）的 agent_run_id 列表。
         """
-        from .operations import AGENT_RUN_TERMINAL_STATUSES as _TERMINAL  # noqa: F401
-
         current = time.time() if now is None else now
         recovered: list[str] = []
         with self._runtime_connection() as conn:
