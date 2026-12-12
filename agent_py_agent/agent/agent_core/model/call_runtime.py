@@ -46,6 +46,7 @@ from ...contracts.model_call_ledger import (
     close_model_call_admission,
     model_call_admission_closure,
     model_call_purpose,
+    seal_model_call_admission,
     summarize_model_call_records,
 )
 from ...conversation.context_usage import (
@@ -492,6 +493,14 @@ def model_call_ledger(agent: object) -> ModelCallLedger:
         except Exception:
             return ledger
         return ledger
+
+
+def begin_model_call_shutdown() -> None:
+    """在等待宿主各循环退出前，阻止独立 runner 和排队中的派工开启下一轮。"""
+    from ...common.subprocess_admission import wake_runner_admission_waiters
+
+    seal_model_call_admission(_HOST_SHUTDOWN_CLOSURE)
+    wake_runner_admission_waiters()
 
 
 # LLM: 停机准入栅栏（J17 必须修）：关闭本进程模型调用准入并结清在途调用，委托 contracts.close_model_call_admission。
