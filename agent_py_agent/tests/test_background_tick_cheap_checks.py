@@ -54,7 +54,6 @@ from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.tooling.process_registry import BackgroundProcess, process_registry
 from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope, ProcessExecutionScope
 from agent_py_agent.agent.tooling.process_session_records import (
-    LEGACY_PROCESS_SESSION_SCHEMA,
     PROCESS_SESSION_SCHEMA,
 )
 from agent_py_agent.agent.tooling.process_session_store import (
@@ -1292,22 +1291,16 @@ def _seed_process_completion(agent: SimpleAgent, thread) -> None:
     root = process_session_store_root(
         agent.effective_workspace_root, agent.home_paths.owner_home_dir
     )
-    record = BackgroundProcess(
-        "bg-test-notice",
-        "test",
-        99999999,
-        1.0,
-        access_scope=ProcessAccessScope(
-            "a", thread.thread_id, str(agent.home_paths.owner_home_dir)
-        ),
-        pid_birth_token="test",
-        status="exited",
-        exit_code=0,
-        completion_target=target,
-        store_root=str(root),
+    from agent_py_agent.tests.test_process_session_store import _running
+
+    owner = str(agent.home_paths.owner_home_dir)
+    payload = _running(
+        "bg-test-notice", status="exited", finished_at=2.0, exit_code=0, completion_target=target,
+        access_scope={"owner_id": "a", "owner_home": owner, "conversation_id": thread.thread_id},
+        execution_scope={"owner_home": owner, "thread_id": thread.thread_id, "root_task_id": "task-a",
+                         "run_id": "run-a", "attempt_id": "attempt-a"},
     )
-    record.persisted_snapshot = {"schema": LEGACY_PROCESS_SESSION_SCHEMA}
-    ProcessSessionStore(root).write(record.to_record())
+    ProcessSessionStore(root).write(payload)
     process_registry.clear()
 
 
