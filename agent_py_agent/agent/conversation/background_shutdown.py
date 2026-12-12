@@ -576,6 +576,40 @@ class BackgroundShutdown:
             deadline = self._restart_deadline
         return maximum if deadline is None else min(maximum, max(0.0, deadline - time.monotonic()))
 
+    def natural_stop_resume_refs(self, blockers, process_identity):
+        """普通停止只能留下本代可重取的提取租约，以及明确属于这些租约的模型调用。"""
+        from ..backends.bounded_call import bounded_call_drain_snapshot
+
+        lanes, calls = set(), set()
+        for row in blockers:
+            if row["reason"] == "background_curator_future_unsettled":
+                lanes.add(row["ref"])
+            elif row["reason"] == "bounded_call_retained" and row.get("purpose") == "model":
+                calls.add(row["ref"])
+            else:
+                return []
+        with self.lock:
+            if not lanes or not self.stopping or self._committing or self._restart_handoff_approved:
+                return []
+            revision = self._commit_revision
+            stores = {lane: self._curator_stores.get(lane) for lane in lanes}
+        proofs = []
+        for lane, store in stores.items():
+            proof = _curator_restart_lease(store, process_identity)
+            if not proof:
+                return []
+            proofs.append({"lane": lane, "curator": True, "resume": True, **proof})
+        leases = {proof["curator_lease_id"] for proof in proofs}
+        for call in bounded_call_drain_snapshot():
+            if call.resumable_model_lease() not in leases:
+                return []
+            calls.discard(call.call_id)
+        with self.lock:
+            if (calls or self._committing or self._commit_revision != revision
+                    or any(self._curator_stores.get(key) is not store for key, store in stores.items())):
+                return []
+        return proofs
+
     def prepare_restart_resume(self, blockers, *, process_identity=None, deadline=None):
         """逐项核可续原片、已登记的记忆事务与尚未开始的原队列。"""
         reasons = {"background_slice_running", "background_future_unsettled", "background_curator_future_unsettled"}

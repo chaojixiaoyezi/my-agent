@@ -296,3 +296,48 @@ def test_reversible_drain_explains_continuation_in_place(capsys):
     for text in (capsys.readouterr().err, render_drain_progress("turn_wait"), render_drain_progress("tool_drain")):
         assert "原进程" in text and "继续" in text and "记忆整理" in text
         assert "下次启动" not in text and "private-owner" not in text
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
+def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation.background_shutdown import model_shutdown_blockers
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+
+    service, backend, *_ = _daily_case(tmp_path / owner, 1)
+    service.request("session_close")
+    ready, release = Event(), Event()
+    control = BackgroundShutdown()
+    generate = backend.generate_structured
+
+    def slow(*args, **kwargs):
+        ready.set()
+        assert release.wait(5)
+        return generate(*args, **kwargs)
+
+    def run():
+        with control.observe_curator(owner, service.state_store):
+            return service.run(reason="session_close")
+
+    monkeypatch.setattr(backend, "generate_structured", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run)
+        control.bind(SimpleNamespace(_curator_inflight={owner: future}))
+        try:
+            assert ready.wait(5)
+            control.stop()
+            state = service.state_store.restart_lease_snapshot()
+            blockers = control.blockers() + model_shutdown_blockers()
+            assert {row["reason"] for row in blockers} == {
+                "background_curator_future_unsettled", "bounded_call_retained"}
+            identity = build_process_identity()
+            assert not control.natural_stop_resume_refs(blockers, {**identity, "pid": -1})
+            for extra in ({"reason": "bounded_call_retained", "ref": "unrelated", "purpose": "model"},
+                          {"reason": "background_commit_in_flight"}, {"reason": "model_call_retained"}):
+                assert not control.natural_stop_resume_refs([*blockers, extra], identity)
+            proof, = control.natural_stop_resume_refs(blockers, identity)
+            assert proof["curator_lease_id"] == state.active_lease["lease_id"]
+            assert proof["pending_generation"] == state.pending_reason_generations["session_close"]
+        finally:
+            release.set()
+        assert future.result(3).status == "not_due"
+        assert state == service.state_store.restart_lease_snapshot()

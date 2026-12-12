@@ -1148,6 +1148,9 @@ def _finish_gateway_run_cleanup(
         interrupted_model_calls = _settle_interrupted_model_calls()
     background_blockers.extend(model_shutdown_blockers())
     drain_complete = drain_complete and not background_blockers
+    resume_refs = []
+    if natural_drain and background_blockers and not alive_threads and not unresolved_refs and background is not None:
+        resume_refs = background.natural_stop_resume_refs(background_blockers, request.context.process_identity)
     host_shutdown_executors = _mark_host_shutdown_executors()
     surviving_background_sessions = _record_surviving_background_sessions(request)
     _flush_decision_reach_counts()
@@ -1177,6 +1180,7 @@ def _finish_gateway_run_cleanup(
         "drain_complete": drain_complete,
         "alive_threads": alive_threads,
         "background_blockers": background_blockers,
+        **({"background_resume_refs": resume_refs} if resume_refs else {}),
         "unresolved_operation_refs": unresolved_refs,
         "interrupted_model_calls": interrupted_model_calls,
         "host_shutdown_executors": host_shutdown_executors,
@@ -2042,7 +2046,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             if handover_result is not None:
                 cleanup_report = {**cleanup_report, "cleanup_result": handover_result}
             if (not cleanup_report.get("drain_complete") or handover_result is not None) and not (
-                handover_result and handover_result.get("handover_allowed")
+                (handover_result and handover_result.get("handover_allowed"))
+                or (not planned_marker and cleanup_report.get("background_resume_refs"))
             ):
                 if not (handover_result and handover_result.get("reason") == "restart_marker_publish_deadline"):
                     _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)

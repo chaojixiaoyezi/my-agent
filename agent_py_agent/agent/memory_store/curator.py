@@ -24,7 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..backends.bounded_call import BoundedCallExitUnconfirmedError, model_lease_scope
 from ..backends.errors import ModelNotConfiguredError
 from ..backends.provider_headers import provider_session_scope
 from ..common.json_io import read_json_object_report
@@ -1345,7 +1345,8 @@ class _CuratorExecutionMixin:
             batch, decision_warnings = annotate(batch, context.run_id, _annotation_deadline(context, live_cfg))
             preflight_warnings = (*preflight_warnings, *decision_warnings)
         try:
-            attempt, validated = self._extract_for_route(context, batch)
+            with model_lease_scope(context.lease_id):
+                attempt, validated = self._extract_for_route(context, batch)
         except BoundedCallExitUnconfirmedError:
             raise
         except Exception as exc:
