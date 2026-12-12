@@ -478,7 +478,7 @@ def test_heavy_user_cache_recommendation_and_compaction_gate(tmp_path, profile, 
     assert "owner:skill-name-000" in json.dumps(stored.conversation_methods, ensure_ascii=False)
     assert list(stored.loaded_tool_names) == []
     assert stored.metadata.get("pinned_tool_names", []) == []
-    assert stored.metadata.get("asset_mount_evaluated") is True
+    assert "asset_mount_evaluated" not in stored.metadata
     latest = _tier2_sections(second[-1])
     assert latest and "fixed-script-000" in latest[-1]
 
@@ -546,7 +546,7 @@ def test_heavy_user_cache_recommendation_and_compaction_gate(tmp_path, profile, 
     persisted = agent.conversation_store.threads.require(thread.thread_id)
     assert list(persisted.loaded_tool_names) == []
     assert persisted.metadata.get("pinned_tool_names", []) == []
-    assert persisted.metadata.get("asset_mount_evaluated") is True
+    assert "asset_mount_evaluated" not in persisted.metadata
 
     third = _run_turn(agent, provider, thread, "job48", monitor)
     assert len(third) == 1
