@@ -1318,8 +1318,11 @@ class _SchedulerReservationOperations:
                 self._record_terminal_unlocked(store, closed, terminal, now=current)
                 history.append(terminal)
             if self._job_has_active_run(store, job_id, lane):
-                raise SchedulerConflictError("scheduler job already has an active run；请先停止当前轮，确认停止后再重跑。",
-                    details={'active_rule_id': lane, 'effect_outcome': 'not_started'})
+                raise SchedulerConflictError(
+                    "此监控已有未结束的轮次，未预约新一轮。",
+                    details={"active_rule_id": lane, "effect_outcome": "not_started",
+                             "next_action": "用 execution 查看当前轮。可以等它结束；确需中止时，用 cancel，并确认停止后再预约。"},
+                )
             run = _reserved_run(
                 job,
                 trigger="manual",

@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
@@ -19,47 +21,55 @@ from agent_py_agent.agent.conversation.host_actor import HostChannelActor
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 from agent_py_agent.agent.scheduler import tool as sched_tool_mod
-from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
+from agent_py_agent.agent.scheduler.repository import (
+    SchedulerJobCreateRequest,
+    SchedulerRepository,
+    SchedulerRunFinish,
+)
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.scheduler.tool import ScheduleTool, build_schedule_tool_model_spec
 from agent_py_agent.agent.tooling.input_schema import validate_tool_input
 
 
 def _feishu_agent(tmp_path: Path):
-    owner_home = tmp_path / "feishu_user_owner"
+    return _agent_for_owner(tmp_path, "feishu", "user", "ou_synth_1")
+
+
+def _agent_for_owner(tmp_path: Path, provider: str, kind: str, owner_id: str):
+    owner_home = tmp_path / "owner"
     owner_home.mkdir(parents=True, exist_ok=True)
     store = ConversationStore(owner_home / "data" / "conversation")
     thread = store.threads.get_or_create(
         {
-            "owner_id": "ou_synth_1",
-            "canonical_user_id": "ou_synth_1",
-            "channel": "feishu",
+            "owner_id": owner_id,
+            "canonical_user_id": owner_id,
+            "channel": provider,
             "channel_conversation_id": "oc_synth_1",
-            "channel_user_id": "ou_synth_1",
+            "channel_user_id": owner_id,
         }
     )
     repository = SchedulerRepository(
         owner_home / "data" / "scheduler",
-        owner_provider="feishu",
-        owner_kind="user",
-        owner_id="ou_synth_1",
+        owner_provider=provider,
+        owner_kind=kind,
+        owner_id=owner_id,
         default_timezone="Asia/Shanghai",
     )
     home_paths = SimpleNamespace(
         root=tmp_path,
         owner_home_dir=owner_home,
-        owner_provider="feishu",
-        owner_kind="user",
-        owner_id="ou_synth_1",
+        owner_provider=provider,
+        owner_kind=kind,
+        owner_id=owner_id,
     )
     actor = HostChannelActor(
-        owner_id="ou_synth_1",
+        owner_id=owner_id,
         source_thread_id=thread.thread_id,
         entry_request_id="req-feishu-1",
-        channel="feishu",
+        channel=provider,
         conversation_id="oc_synth_1",
-        actor_id="ou_synth_1",
-    )
+        actor_id=owner_id,
+    ) if provider == "feishu" else None
     agent = SimpleNamespace(
         home_paths=home_paths,
         scheduler_repository=repository,
@@ -93,6 +103,74 @@ def _save_owner_script(owner_home: Path, script_id: str) -> None:
 
 def _payload(outcome) -> dict[str, object]:
     return json.loads(outcome.output)
+
+
+@pytest.mark.parametrize(("provider", "kind", "owner_id"), [
+    ("local", "main", "main"),
+    ("feishu", "user", "ou_synth_1"),
+])
+def test_pre_script_history_preserves_prestart_refusal(tmp_path, provider, kind, owner_id):
+    agent, owner_home, repo, _store, _thread_id = _agent_for_owner(tmp_path, provider, kind, owner_id)
+    _save_owner_script(owner_home, "check_inbox")
+    tool = ScheduleTool(agent)
+    created = tool.execute({
+        "action": "create", "name": "收件箱监控", "description": "拉取收件箱变化",
+        "prompt": "整理新的待办", "schedule_kind": "every", "every_seconds": 300,
+        "pre_script": "check_inbox",
+    })
+    assert created.ok, created.output
+    job_id = _payload(created)["job"]["job_id"]
+    run = repo.reserve_manual_run(job_id)
+    run_id = run["run_id"]
+    claim = repo.claim_run(run_id, lease_seconds=300, now=run["dispatch_after"] + 1)
+    assert claim is not None
+    claim_id = claim["claim_id"]
+    reason = "缺少系统的可用凭据，脚本未启动。请让用户通过安全卡提供凭据。"
+    observation = {"status": "failed", "started": False, "exit_code": None,
+                   "error_code": "CREDENTIAL_NOT_FOUND", "error_message": reason,
+                   "stdout": "private-stdout", "stderr_tail": "private-stderr"}
+    repo.record_pre_script(run_id, claim_id, observation)
+    repo.finish_run(run_id, claim_id, SchedulerRunFinish(
+        status="cancelled", error_code="SCHEDULED_TASK_CANCELLED",
+    ))
+
+    result = tool.execute({"action": "history", "job_id": job_id})
+    projected, = _payload(result)["runs"]
+    assert projected["error_code"] == "SCHEDULED_TASK_CANCELLED"
+    expected = {key: observation[key] for key in ("status", "started", "exit_code", "error_code")}
+    assert projected["pre_script_observation"] == {**expected, "error_message": reason}
+    assert "private-" not in result.output
+
+    metadata = tool.execute({"action": "history", "job_id": job_id, "metadata_only": True})
+    projected, = _payload(metadata)["runs"]
+    assert projected["pre_script_observation"] == expected
+    assert reason not in metadata.output and "private-" not in metadata.output
+
+
+@pytest.mark.parametrize(("provider", "kind", "owner_id"), [
+    ("local", "main", "main"),
+    ("feishu", "user", "ou_synth_1"),
+])
+def test_monitor_update_warning_points_to_supported_script_binding(tmp_path, provider, kind, owner_id):
+    agent, owner_home, _repo, _store, _thread_id = _agent_for_owner(tmp_path, provider, kind, owner_id)
+    _save_owner_script(owner_home, "check_inbox")
+    _save_owner_script(owner_home, "check_orders")
+    tool = ScheduleTool(agent)
+    created = tool.execute({
+        "action": "create", "name": "收件箱监控", "description": "用 check_inbox 检查收件箱",
+        "prompt": "整理新的待办", "schedule_kind": "every", "every_seconds": 300,
+        "pre_script": "check_inbox",
+    })
+    assert created.ok, created.output
+    assert not _payload(created).get("warnings")
+    updated = tool.execute({
+        "action": "update", "job_id": _payload(created)["job"]["job_id"],
+        "description": "用 check_inbox 检查待办", "pre_script": "check_orders",
+    })
+    assert updated.ok, updated.output
+    warning, = _payload(updated)["warnings"]
+    assert warning["code"] == "DESCRIPTION_REF_MISSING" and warning["id"] == "check_inbox"
+    assert "pre_script" in warning["detail"] and "uses" not in warning["detail"]
 
 
 def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path) -> None:

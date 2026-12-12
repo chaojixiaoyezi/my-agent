@@ -1159,7 +1159,8 @@ def monitor_reference_warnings(agent, job: dict, description_text: str) -> list[
     referenced = [(kind[:-1], identifier) for kind in ('workflows', 'scripts', 'skills') for identifier in refs.get(kind, [])]
     for item in mentioned_but_unreferenced(description_text, index, referenced):
         warnings.append({'code': 'DESCRIPTION_REF_MISSING', 'kind': item['kind'], 'id': item['id'],
-                         'detail': f"描述提到 {item['kind']}:{item['id']}，但 uses 和执行目标里都没有引用它；需要连线请加进 uses。"})
+                         'detail': f"描述提到 {item['kind']}:{item['id']}，但监控没有配置它。"
+                                   "只需说明时请修正描述。需要执行时请把步骤写进监控指令，固定的前置脚本用 pre_script。"})
     return warnings
 
 

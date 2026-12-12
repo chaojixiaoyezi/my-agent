@@ -316,7 +316,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "DESCRIPTION_REF_MISSING", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "描述提到了某个资产，但结构化引用里没有它；需要连线时把它加进 uses，否则改写描述。",
+        "描述提到了未配置的资产。请用当前工具支持的参数配置资产，或修正描述。",
     ),
     error_entry(
         "DECLARED_NOT_OBSERVED", "state",
@@ -433,7 +433,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "SCHEDULER_CONFLICT", "state",
         RecoveryAction.RETRY,
-        "计划版本或运行 claim 已变化；重新 get/list 取得当前 version 后再操作。",
+        "监控状态已变化或已有未结束的轮次。先按本次报错说明处理；用 get 查看设置，用 execution 查看当前轮。",
         retryable=True,
     ),
     error_entry(
