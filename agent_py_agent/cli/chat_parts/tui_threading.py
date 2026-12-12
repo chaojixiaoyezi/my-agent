@@ -1649,7 +1649,7 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
         if (not _background_poll_current(agent, root, _BackgroundPollReport(context))
                 or getattr(navigation, "_background_watch_scope", None) != scope):
             return False
-        updated = bool(update(rows, active_count=result["active_count"]))
+        updated = bool(update(rows, active_count=result["active_count"], active_only=not watch_active))
         navigation._background_watch_valid_scope = scope
         navigation._bg_watch_consecutive_transient_failures = 0
         navigation._background_watch_stale = False
