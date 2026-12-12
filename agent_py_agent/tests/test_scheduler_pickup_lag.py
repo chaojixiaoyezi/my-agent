@@ -44,3 +44,34 @@ def test_exhausted_cancel_slice_cannot_starve_due_and_dispatch(tmp_path, owner, 
     assert len(attempts) >= 2
     (run,) = _job_runs(repo, job["job_id"])
     assert run["wake_signal_id"] and run["scheduled_for"] == job["next_run_at"]
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_pinned_user_turn_preserves_due_wake_without_claim_churn(tmp_path, owner):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler
+    from agent_py_agent.agent.conversation.run_claim import ConversationRunLaneRequest, conversation_run_lane
+
+    agent, repo, job = _case(tmp_path, owner)
+    store = agent.conversation_store
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=agent.delivery_service)
+    scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": store})
+    now = job["next_run_at"]
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    (run,) = _job_runs(repo, job["job_id"])
+    now = max(now, run["dispatch_after"])
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    thread = run["thread_id"]
+    with conversation_run_lane(ConversationRunLaneRequest(
+        store=store, thread_id=thread, claim_task_id="foreground", reason="user_input",
+        carries_user_input=True, recover_same_task_only=True, lease_seconds=3600,
+        heartbeat_interval_seconds=300, interrupt_check=lambda: False,
+    )):
+        for step in range(3):
+            assert scheduler.tick_thread(thread, now=now + step) == []
+        pending = repo.get_active_run(run["run_id"])
+        assert pending["claim_epoch"] == 0 and not pending["started_at"]
+        assert thread not in scheduler.ready_thread_ids(now=now + 3)
+    wake = store.wakes.pending_one(pending["wake_signal_id"])
+    assert thread in scheduler.ready_thread_ids(now=now + 4)
+    assert agent.scheduler_service.claim_wake(wake, now=now + 4).status == "claimed"
+    assert agent.scheduler_service.claim_wake(wake, now=now + 4).status == "busy"
