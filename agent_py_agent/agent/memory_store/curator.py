@@ -33,7 +33,6 @@ from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.background_shutdown import (
     BackgroundCommitRefused,
     commit_transition_gate,
-    wait_for_curator_restart_decision,
 )
 from ..conversation.learning_source import projection_is_learnable
 from .candidate_models import (
@@ -2361,12 +2360,11 @@ class _CuratorRunMixin:
             return result, int(context.route.get("remaining", 0) or 0)
 
         def settle(operation, *, deferred_result=None):
-            while True:
-                try:
-                    return commit_transition_gate(operation, owner="memory_curator", watermark=context.lease_id)
-                except BackgroundCommitRefused:
-                    if not wait_for_curator_restart_decision():
-                        return deferred_result or (self._result(status="not_due", reason=context.reason), 0)
+            try:
+                return commit_transition_gate(operation, owner="memory_curator", watermark=context.lease_id,
+                                              curator_closeout=True)
+            except BackgroundCommitRefused:
+                return deferred_result or (self._result(status="not_due", reason=context.reason), 0)
 
         def recovery_failure(exc):
             # 回滚未知时保留事务标识；常规失败写入会清租约且改写前镜像。
