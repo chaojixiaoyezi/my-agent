@@ -14,7 +14,6 @@ from agent_py_agent.agent.subagents.services.recovery.modes import (
     RecoveryMode,
     action_for_recovery_mode,
     is_rerun_mode,
-    is_takeover_mode,
     recovery_mode_from_protocol_value,
 )
 from agent_py_agent.agent.subagents.services.recovery.strategy import (
@@ -161,7 +160,7 @@ def test_recovery_strategy_suggests_leadership_recovery_for_failed_coordinator(t
 
 def test_recovery_mode_helpers_accept_only_current_structured_modes() -> None:
     assert is_rerun_mode(RecoveryMode.RERUN_FROM_CHECKPOINT) is True
-    assert is_takeover_mode(RecoveryMode.TAKEOVER_FROM_CHECKPOINT) is True
+    assert RecoveryMode.TAKEOVER_FROM_CHECKPOINT.is_takeover() is True
     assert action_for_recovery_mode(RecoveryMode.RERUN_FROM_CHECKPOINT) == "recover_from_checkpoint"
     assert (
         recovery_mode_from_protocol_value("rerun_from_checkpoint")
