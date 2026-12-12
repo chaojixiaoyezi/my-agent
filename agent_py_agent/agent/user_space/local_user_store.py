@@ -184,11 +184,13 @@ class LocalUserStore:
             if type(record["provision"]) is not dict or type(record["operations"]) is not dict:
                 raise ValueError("invalid receipt")
             # 旧版忽略记录扩展，只看到停用或未发布。新版在同一原子记录中识别删除进度；
-            # 同时接续曾直接落盘 deleting 的中间版本，不能把它当作可启用账号。
+            # 回滚期间旧版可能把停用快照改成 enabled，但它不理解删除进度。
+            # 有效的删除回执优先；只投影为删除中，不改文件、恢复权限或自动继续清理。
             if "deletion" in record or user.status == "deleting":
                 deletion = record["deletion"]
                 if (type(deletion) is not dict or not isinstance(deletion.get("key"), str)
-                        or "source" not in deletion or user.status not in {"disabled", "provision_failed", "deleting"}):
+                        or "source" not in deletion
+                        or user.status not in {"disabled", "provision_failed", "deleting", "enabled"}):
                     raise ValueError("invalid deletion receipt")
                 source = deletion["source"]
                 if (type(deletion.get("had_feishu_login", False)) is not bool or source is not None and (

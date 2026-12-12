@@ -438,3 +438,34 @@ def test_disable_drain_then_delete_via_admin_and_ordinary_queue(admin, monkeypat
         assert _delete(tool).ok and store.get("alpha") is None
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("home_present", [True, False], ids=["original-home", "no-home"])
+def test_previous_enabled_snapshot_keeps_pending_deletion_on_read(tmp_path, home_present):
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+    from agent_py_agent.agent.user_space.local_user_store import LocalUser
+
+    store = LocalUserStore(tmp_path)
+    uid = "fixture"
+    home = store.owner_home(uid).home_dir
+    if home_present:
+        home.mkdir(parents=True)
+    source = store.directory_identity(("owners", "local", uid)) if home_present else [12, 34]
+    initial = LocalUser(uid, "enabled", 1, "示例", "t0", "t0", 1).to_dict()
+    pending = {"key": "a" * 32, "source": source}
+    record = {"schema": "local-user.v1", "user": {**initial, "revision": 3},
+              "provision": {"phase": "committed", "operation_id": "fixture-op", "home_identity": source},
+              "operations": {"fixture-op": initial}, "deletion": pending}
+    path = tmp_path / "local_users" / f"{uid}.json"
+    path.parent.mkdir()
+    original = json.dumps(record).encode()
+    path.write_bytes(original)
+
+    user, = store.list_users()
+    assert (user.user_id, user.status, user.revision) == (uid, "deleting", 3)
+    assert store.read_record(uid)["deletion"] == pending
+    with pytest.raises(HostAPIError) as refused:
+        store.require_enabled(uid)
+    assert (refused.value.code, refused.value.status) == ("USER_DISABLED", 403)
+    assert path.read_bytes() == original and home.exists() is home_present
+    assert not (path.parent / "archive").exists()
