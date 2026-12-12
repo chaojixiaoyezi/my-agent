@@ -21,7 +21,7 @@ import time
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -579,19 +579,24 @@ def is_interrupted() -> bool:
 # blocking transports: /stop wakes the wait immediately instead of waiting for
 # the complete backoff interval.
 # 函数用途: 可中断地等待一段时间；当前任务收到停止信号就立刻抛出中断。
-def wait_interruptibly(timeout_seconds: float) -> None:
+def wait_interruptibly(timeout_seconds: float, *, wake_on_cancel: bool = False) -> None:
+    from ..common.cancellation import raise_if_cancelled, register_cancellation_callback
+
     timeout = max(0.0, float(timeout_seconds or 0.0))
     if is_interrupted():
         raise InterruptedError("当前任务已被用户停止")
     if timeout <= 0:
         return
     wake = threading.Event()
-    with register_interrupt_callback(wake.set):
+    cancel = register_cancellation_callback(wake.set) if wake_on_cancel else nullcontext()
+    with register_interrupt_callback(wake.set), cancel:
         if is_interrupted():
             raise InterruptedError("当前任务已被用户停止")
         wake.wait(timeout)
         if is_interrupted():
             raise InterruptedError("当前任务已被用户停止")
+        if wake_on_cancel:
+            raise_if_cancelled()
 
 
 def _recipient_matches_locked(

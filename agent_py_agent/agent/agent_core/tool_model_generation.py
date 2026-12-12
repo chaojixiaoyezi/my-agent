@@ -1999,7 +1999,7 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
         runner = state.liveness._runner_admission is not None
         with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
-                                    runner_admission=runner) as verify,
+                                    runner_admission=runner, remaining=profile_wait) as verify,
               hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
               owner_model_activity_scope(state.agent)):
             llm_inflight(1)

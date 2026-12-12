@@ -418,7 +418,8 @@ def _invoke_auxiliary_generate(
         _observe_provider_attempt, cache_diagnostics=_is_compact_purpose(request.purpose),
     ):
         with (sqlite_connection_scope(enabled=False),
-              model_transport_scope(request.agent, getattr(request, "attempt_id", "")) as verify,
+              model_transport_scope(request.agent, getattr(request, "attempt_id", ""),
+                                    remaining=call.timeouts.total_deadline_seconds) as verify,
               global_llm_admission_slot(**({"after_wait": verify} if verify else {})),
               owner_model_activity_scope(request.agent)):
             if is_interrupted():

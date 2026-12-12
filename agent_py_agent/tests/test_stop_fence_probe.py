@@ -9,6 +9,7 @@ import pytest
 from agent_py_agent.agent.agent_core import tool_model_generation as main
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.concurrency import interrupt
+from agent_py_agent.agent.concurrency.retry import bind_retry_remaining
 from agent_py_agent.agent.conversation import auxiliary_model_call as aux
 from agent_py_agent.agent.io.sqlite_scope import current_connection_scope, sqlite_connection_scope
 from agent_py_agent.agent.llm_scale import hot_path
@@ -226,7 +227,7 @@ def test_unavailable_point_query_does_not_admit(turn, monkeypatch, code):
 
     monkeypatch.setattr(RuntimeWriteFence, "execute", unavailable)
     call = _physical_call(turn, monkeypatch, False, lambda: pytest.fail("unverified attempt admitted"))
-    with pytest.raises(sqlite3.OperationalError) as exc:
+    with bind_retry_remaining(lambda: 0.01), pytest.raises(sqlite3.OperationalError) as exc:
         call()
     assert len(failures) in (1, 2) and exc.value is failures[-1]
     assert not interrupt.is_interruptible_registered(turn.name) and turn.limiter.in_flight() == 0

@@ -222,8 +222,65 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
     return validate_opaque_id(opaque_id, kind=kind)
 
 
-# 模型请求前停止围栏点查的单次 SQLite 忙等上限，同时限制瞬态退避窗口。
-_MODEL_FENCE_BUSY_TIMEOUT_MS = 250
+def model_read_deadline(remaining=None):
+    from ..backends.provider_backoff import provider_preflight_deadline
+    from ..backends.request_scope import provider_request_deadline
+    from ..concurrency.retry import retry_remaining_seconds
+    from ..settings.runtime_guard_config import RuntimeGuardPolicy
+
+    now = time.monotonic()
+    deadlines = [provider_preflight_deadline(), provider_request_deadline()]
+    deadlines.extend(now + value for value in (remaining, retry_remaining_seconds()) if value is not None)
+    active = [value for value in deadlines if value is not None]
+    return min(active) if active else now + RuntimeGuardPolicy().provider_transient_auto_resume_total_budget_seconds
+
+
+def verify_model_read(operation, deadline):
+    """只重试尚未发出请求的准入读取。所有连接已归还后才退避，不重启原期限。"""
+    from ..common.cancellation import current_cancellation_token, raise_if_cancelled
+    from ..concurrency.interrupt import wait_interruptibly
+    from ..concurrency.retry import jittered_backoff
+    from .recovery_guard import RuntimeDatabaseDeferred, is_transient_sqlite_busy_error, model_read_budget
+
+    def check_stop():
+        if is_interrupted():
+            raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+        raise_if_cancelled()
+
+    def check_budget():
+        if time.monotonic() >= deadline:
+            error = RuntimeDatabaseDeferred("model_preflight_deadline", effect_outcome="not_started", retryable=False)
+            error.error_code = "MODEL_PREFLIGHT_TIMEOUT"
+            raise error
+
+    attempt = 0
+    while True:
+        check_stop()
+        check_budget()
+        try:
+            with model_read_budget(deadline):
+                result = operation()
+        except sqlite3.OperationalError as exc:
+            check_stop()
+            if not is_transient_sqlite_busy_error(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                attempt = min(10, attempt + 1)
+                delay = jittered_backoff(attempt, base_delay=0.025, max_delay=1.0)
+                delay = min(remaining, delay, 1.0)
+                if current_cancellation_token() is None:
+                    wait_interruptibly(delay)
+                else:
+                    wait_interruptibly(delay, wake_on_cancel=True)
+                check_stop()
+                if time.monotonic() < deadline:
+                    continue
+            exc._busy_retry_exhausted = True
+            raise
+        check_stop()
+        check_budget()
+        return result
 
 
 def _model_attempt_name(repo, attempt_id):
@@ -235,7 +292,7 @@ def _model_attempt_name(repo, attempt_id):
 
 
 @contextmanager
-def model_transport_scope(agent, attempt_id, *, runner_admission=False):
+def model_transport_scope(agent, attempt_id, *, runner_admission=False, remaining=None):
     """物理调用先登记、后查围栏，直至最后一次传输/退避结束。无执行轮的独立调用保持原中断链。"""
     repo = getattr(getattr(agent, "subagents", None), "runtime_db", None) if attempt_id else None
     if not isinstance(repo, RuntimeOperationsMixin):
@@ -248,27 +305,19 @@ def model_transport_scope(agent, attempt_id, *, runner_admission=False):
             yield
             return
 
-        from .recovery_guard import (
-            RuntimeDatabaseDeferred,
-            retry_transient_sqlite_busy,
-            sqlite_attempt_busy_timeout,
-        )
+        from .recovery_guard import RuntimeDatabaseDeferred
+
+        deadline = model_read_deadline(remaining)
 
         def read_stop():
             # 与上层请求缓存隔离；短租、超时复原和归还都在排队/发送之前完成。
-            with (repo._short_parked_runtime_connection("runtime_db.stop_fence_probe") as conn,
-                  sqlite_attempt_busy_timeout(conn, _MODEL_FENCE_BUSY_TIMEOUT_MS)):
+            with repo._short_parked_runtime_connection("runtime_db.stop_fence_probe") as conn:
                 if _model_attempt_name(repo, attempt_id) != name:
                     raise RuntimeDatabaseDeferred("connection_generation_conflict")
                 return conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone()
 
         def verify():
-            if is_interrupted():
-                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
-            # 只重试能证明尚未开始的瞬态压力；其余异常或耗尽预算均保留原类型，不进入发送。
-            if retry_transient_sqlite_busy(
-                read_stop, budget_seconds=_MODEL_FENCE_BUSY_TIMEOUT_MS / 1000, base_delay=0.025, max_attempts=1,
-            ):
+            if verify_model_read(read_stop, deadline):
                 remember_stopped_name(name)
                 raise InterruptedError("原执行轮已被停止，模型请求未发送。")
 
