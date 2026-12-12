@@ -98,7 +98,8 @@ def _inherited_connections_short(store, count=2):
 def _read_pragmas(store):
     with lease(store) as conn:
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30_000
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
 @pytest.fixture
@@ -261,11 +262,18 @@ def test_pragmas_set_only_on_new_connection(store, monkeypatch):
 
     monkeypatch.setattr(sqlite3, "connect", traced)
     with sqlite_connection_scope(True):
-        for _ in range(4):
+        _read_pragmas(store)
+        first_lease_end = len(statements)
+        for _ in range(3):
             _read_pragmas(store)
-    assert sum(sql == "PRAGMA busy_timeout=30000" for sql in statements) == 1
-    assert sum(sql == "PRAGMA journal_mode=WAL" for sql in statements) == 1
-    assert sum(sql == "PRAGMA foreign_keys=ON" for sql in statements) == 1
+    assert not any(sql.startswith("PRAGMA busy_timeout=") for sql in statements[first_lease_end:])
+    if isinstance(store, LocalStore):
+        # LocalStore 在 connect 时设置超时，已是 WAL 的库不应再次尝试切换。
+        assert "PRAGMA journal_mode=WAL" not in statements
+    else:
+        assert statements.count("PRAGMA busy_timeout=30000") == 1
+        assert statements.count("PRAGMA journal_mode=WAL") == 1
+    assert statements.count("PRAGMA foreign_keys=ON") == 1
 
 
 def test_runtime_transaction_stays_independent_inside_scope(tmp_path, connect_events):
