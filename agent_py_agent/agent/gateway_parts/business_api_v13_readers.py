@@ -369,6 +369,35 @@ def _archived_receipt(conn, operation_id):
         '需要时核对目标对象的当前状态。')
 
 
+def _workflow_receipt(run_data, owner: str, operation_id: str) -> dict[str, Any] | None:
+    if run_data.get('owner_id') != owner:
+        return None
+    status = run_data.get('status', 'unknown')
+    error = None
+    if status in ('succeeded', 'skipped'):
+        state = 'completed'
+    elif status in ('failed', 'cancelled'):
+        state = 'failed'
+        error = _observed_tool_error(
+            'WORKFLOW_FAILED', workflow=run_data,
+            fallback_message=str(run_data.get('failed_step_id') or 'WORKFLOW_FAILED'),
+        )
+    elif status in ('queued', 'running', 'waiting_for_agent'):
+        state = 'pending'
+    else:
+        state = 'unknown'
+    target_refs = [operation_id]
+    bctx = run_data.get('business_context') or {}
+    if isinstance(bctx, dict) and bctx.get('space_id'):
+        target_refs = [str(bctx['space_id'])]
+    return {
+        'operation_id': operation_id,
+        'state': state,
+        'target_refs': target_refs,
+        'error': error,
+    }
+
+
 # LLM: 跨业务空间、工作流、后台助手及受管操作账本核验操作回执；仅本owner可见。
 # 函数用途: 跨多个持久事实源统一检索操作回执。
 def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, operation_id: str) -> dict[str, Any] | None:
@@ -491,25 +520,9 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
 
         run_data = WorkflowRunStore(home)._read(operation_id, 'run.json', concurrent_publication=True)
         if run_data is not None:
-            if run_data.get('owner_id') == owner:
-                st = run_data.get('status', 'unknown')
-                state = 'completed' if st in ('succeeded', 'skipped') else (
-                    'failed' if st in ('failed', 'cancelled') else (
-                        'pending' if st in ('queued', 'running', 'waiting_for_agent') else 'unknown'
-                    )
-                )
-                err = (_observed_tool_error('WORKFLOW_FAILED', workflow=run_data,
-                       fallback_message=str(run_data.get('failed_step_id') or 'WORKFLOW_FAILED')) if state == 'failed' else None)
-                target_refs = [operation_id]
-                bctx = run_data.get('business_context') or {}
-                if isinstance(bctx, dict) and bctx.get('space_id'):
-                    target_refs = [str(bctx['space_id'])]
-                return {
-                    'operation_id': operation_id,
-                    'state': state,
-                    'target_refs': target_refs,
-                    'error': err,
-                }
+            receipt = _workflow_receipt(run_data, owner, operation_id)
+            if receipt is not None:
+                return receipt
     except Exception:
         pass
 
@@ -517,25 +530,9 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
         raw_fallback = read_text_beneath(home, ('data', 'workflows', 'runs', f"{operation_id}.json"))
         if raw_fallback is not None:
             run_data = json.loads(raw_fallback)
-            if run_data.get('owner_id') == owner:
-                st = run_data.get('status', 'unknown')
-                state = 'completed' if st in ('succeeded', 'skipped') else (
-                    'failed' if st in ('failed', 'cancelled') else (
-                        'pending' if st in ('queued', 'running', 'waiting_for_agent') else 'unknown'
-                    )
-                )
-                err = (_observed_tool_error('WORKFLOW_FAILED', workflow=run_data,
-                       fallback_message=str(run_data.get('failed_step_id') or 'WORKFLOW_FAILED')) if state == 'failed' else None)
-                target_refs = [operation_id]
-                bctx = run_data.get('business_context') or {}
-                if isinstance(bctx, dict) and bctx.get('space_id'):
-                    target_refs = [str(bctx['space_id'])]
-                return {
-                    'operation_id': operation_id,
-                    'state': state,
-                    'target_refs': target_refs,
-                    'error': err,
-                }
+            receipt = _workflow_receipt(run_data, owner, operation_id)
+            if receipt is not None:
+                return receipt
     except Exception:
         pass
 
