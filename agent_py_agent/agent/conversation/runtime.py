@@ -5258,6 +5258,9 @@ class _BackgroundSchedulerWakeMixin:
                         lifecycle_reason=lifecycle_reason, now=now),
                 owner=signal.thread_id, watermark=signal.wake_signal_id,
             )
+            if report is None:
+                # 定时配置错误已在原领取下结案，不再释放，也不让整条会话车道等待切模。
+                return None
         finally:
             if claim_state.heartbeat is not None:
                 claim_state.heartbeat.stop()
@@ -5282,7 +5285,8 @@ class _BackgroundSchedulerWakeMixin:
         if is_provider_quota_failure(error):
             return _quota_wake_report_after_error(
                 self, signal, lifecycle_reason=lifecycle_reason, scheduled=claim is not None)
-        _handle_nonquota_wake_error(self, signal, lifecycle_reason=lifecycle_reason, claim=claim, error=error)
+        if _handle_nonquota_wake_error(self, signal, lifecycle_reason=lifecycle_reason, claim=claim, error=error):
+            return None
         raise error
 
     def _settle_wake_report(self, signal, report, claim, *, lifecycle_reason, now):
@@ -5695,7 +5699,7 @@ def _saved_scheduler_target(scheduler: BackgroundMainAgentScheduler, signal: Wak
     )
 
 
-# 已冻结的外发回执保留在原 wake；模型配置等待与调度失败分别由原记录结算。
+# 仅已结案的定时配置错误在本层消费。其余异常继续由外层车道按原策略处理。
 def _handle_nonquota_wake_error(
     scheduler: BackgroundMainAgentScheduler,
     signal: WakeSignal,
@@ -5703,19 +5707,21 @@ def _handle_nonquota_wake_error(
     lifecycle_reason: str,
     claim: object | None,
     error: BaseException,
-) -> None:
+) -> bool:
     observed_at = time.time()
-    if is_model_configuration_unavailable(error) or isinstance(error, BackgroundCompactPreflightDeferred):
+    missing_model = is_model_configuration_unavailable(error)
+    if (isinstance(error, BackgroundCompactPreflightDeferred)
+            or missing_model and (claim is None or not _is_scheduler_wake_signal(signal))):
         if claim is not None:
             scheduler.scheduler_service.release(claim, now=observed_at)
-        return
+        return False
     pending = scheduler.store.wakes.pending_one(signal.wake_signal_id)
     cached = cached_owner_delivery(pending) if pending is not None else None
     if cached is not None or (claim is not None and _saved_scheduler_target(scheduler, signal) is not None):
         # 已保存目标结果或冻结通知只释放原 claim；异常仍由原 attempt 记录并退避，禁止重执行。
         if claim is not None:
             scheduler.scheduler_service.release(claim, now=observed_at)
-        return
+        return False
     if claim is not None:
         if is_provider_transient_error(error):
             scheduler.scheduler_service.release(claim, now=observed_at)
@@ -5723,8 +5729,8 @@ def _handle_nonquota_wake_error(
             terminal = scheduler.scheduler_service.finish(
                 claim,
                 status="failed",
-                error_code=fallback_error_code(error),
-                error_message=compact_error_message(error),
+                error_code="MODEL_NOT_CONFIGURED" if missing_model else fallback_error_code(error),
+                error_message="本轮没有可用的模型配置，未能完成。" if missing_model else compact_error_message(error),
                 now=observed_at,
             )
             if terminal is not None:
@@ -5745,15 +5751,18 @@ def _handle_nonquota_wake_error(
                         ignore_wake_ids=(signal.wake_signal_id,), now=observed_at,
                     )
                     flush_attention(scheduler.runtime.agent, str(run.get("job_id") or ""))
+                if missing_model:
+                    return True
     if lifecycle_reason != "thread_goal_continue":
-        return
+        return False
     if is_provider_transient_error(error) and not is_provider_usage_limit_error(error):
-        return
+        return False
     status = "usage_limited" if is_provider_usage_limit_error(error) else "blocked"
     stop_goal_after_error(
         _background_goal_dependencies(scheduler), signal, status=status,
     )
     scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=observed_at)
+    return False
 
 
 def _report_transcript_delivered(report: BackgroundMainAgentReport) -> bool:

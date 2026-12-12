@@ -1306,17 +1306,45 @@ def execution_run(agent, request) -> dict | None:
     return run
 
 
+def _scheduled_dependencies(agent, profile_id):
+    """只在绑定前处理本地缺配置，绝不在模型或工具已经执行后重放整轮。"""
+    from ..backends.base import UnconfiguredBackend
+    from ..backends.errors import ModelNotConfiguredError
+    from ..backends.factory import model_configuration_missing
+    from ..settings.model_profiles import ModelProfileError, selected_model_config
+    from ..settings.model_scope import prepare_model_dependencies
+
+    def prepare(config):
+        dependencies = prepare_model_dependencies(agent, config)
+        if dependencies is not None and isinstance(dict(dependencies.values)['backend'], UnconfiguredBackend):
+            raise ModelNotConfiguredError(profile_id=profile_id, message="监控模型尚未配置好。")
+        return dependencies
+
+    try:
+        config = selected_model_config(agent, profile_id=profile_id)
+        return config, prepare(config), False
+    except (ModelProfileError, ModelNotConfiguredError) as error:
+        # 不读部署后端，也不挑目录中的其他档案。默认档案仍走本人目录和共享授权。
+        config = selected_model_config(agent)
+        if model_configuration_missing(config.model_backend, config):
+            raise ModelNotConfiguredError(profile_id=profile_id,
+                profile_reason=getattr(error, 'reason', '') or getattr(error, 'profile_reason', ''),
+                message="原模型不可用，也没有可用的默认模型。") from None
+        dependencies = prepare(config)
+        if dependencies is None:
+            raise ModelNotConfiguredError(profile_id=profile_id, message="当前执行器无法绑定默认模型。") from None
+        return config, dependencies, True
+
+
 # LLM: 固定档案在每片开始解析，片内不消费原会话选模；继承策略的每请求安全点仍由 selection_refresh 唯一采用。
 # 函数用途: 为后台执行绑定原模型依赖，并将模型选择来源与实际执行线程分开记录。
 @contextmanager
-def scheduled_model_scope(agent, thread, request):
+def scheduled_model_scope(agent, thread, request, *, pre_script=False):
     from ..conversation.model_execution_scope import selected_model_scope
-    from ..settings.model_profiles import selected_model_config
     from ..settings.model_scope import (
         ModelSelectionSnapshot,
         model_dependencies_scope,
         model_selection_snapshot,
-        prepare_model_dependencies,
     )
     from ..settings.thread_model_selection import _require_owner
 
@@ -1332,29 +1360,32 @@ def scheduled_model_scope(agent, thread, request):
         raise ValueError("定时模型来源会话不存在")
     _require_owner(agent, origin)
     profile_id = policy["profile_id"] if policy["model_policy"] == "fixed" else origin.model_profile_id
-    config = selected_model_config(agent, profile_id=profile_id)
-    dependencies = prepare_model_dependencies(agent, config)
+    config, dependencies, fallback = _scheduled_dependencies(agent, profile_id)
     if dependencies is None:
         if policy["model_policy"] == "fixed" or policy["mode"] == "isolated":
             raise ValueError("当前执行器不支持调度模型作用域")
         with selected_model_scope(agent, thread_id=thread.thread_id):
             yield
         return
+    if fallback:
+        profile_id = model_selection_snapshot(origin, config).resolved_profile_id
+        if (not pre_script and run.get('status') == 'running' and run.get('claim_id')
+                and run.get('model_fallback_profile_id') != profile_id):
+            agent.scheduler_repository.record_model_fallback(run['run_id'], run['claim_id'], profile_id)
     if policy["model_policy"] == "fixed":
         selection = ModelSelectionSnapshot(
             thread.thread_id, profile_id, profile_id, int(run["job_version"]), 0, None, time.time(),
             selection_source="scheduler_fixed", scheduler_run_id=str(run["run_id"]),
         )
     else:
-        selection = replace(model_selection_snapshot(origin, config), thread_id=thread.thread_id,
+        selection = replace(model_selection_snapshot(origin, config), thread_id=thread.thread_id, profile_id=profile_id,
                             selection_thread_id=origin_id, selection_source="scheduler_inherit",
                             scheduler_run_id=str(run["run_id"]))
     with model_dependencies_scope(agent, replace(dependencies, selection=selection), thread_id=thread.thread_id, active=True):
         yield
 
 
-# LLM: 直接执行（use_llm=false）里的工作流模型步骤与 LLM 轮次用同一调度模型来源；来源解析失败时只让模型调用
-#   带原因失败（MODEL_NOT_CONFIGURED），不改用部署默认模型，也不拦截不调用模型的脚本步骤。
+# 直接执行与模型轮共用选模。没有可用模型时，纯脚本仍能运行，真正调用模型才报告失败。
 # 函数用途: 为定时直接执行绑定 owner 的调度模型依赖，作用域随 monitor worker 的上下文副本一起生效。
 @contextmanager
 def scheduled_direct_model_scope(agent, service, claim, request):
@@ -1365,15 +1396,14 @@ def scheduled_direct_model_scope(agent, service, claim, request):
     with ExitStack() as stack:
         try:
             thread = service.conversation_store.threads.require(claim.run['thread_id'])
-            stack.enter_context(scheduled_model_scope(agent, thread, request))
+            # 前置脚本有输出后才会进入模型轮，届时按实际采用的档案记账。
+            stack.enter_context(scheduled_model_scope(agent, thread, request, pre_script=bool(claim.run.get('pre_script'))))
         except (ValueError, KeyError, ProviderConfigurationError) as exc:
             policy = claim.run.get('execution') if isinstance(claim.run.get('execution'), dict) else {}
             profile_id = str(policy.get('profile_id') or '')
             reason = str(getattr(exc, 'reason', '') or getattr(exc, 'profile_reason', '') or type(exc).__name__)
             error = ModelNotConfiguredError(profile_id=profile_id, profile_reason=reason, message=(
-                f'定时任务 {claim.run.get("job_id", "")} 的模型来源不可用（{reason}：{str(exc)[:160]}），'
-                '本轮模型步骤未调用任何模型。请用 /model 确认模型可用，或用 schedule update 修改该任务的 '
-                'execution.profile_id / 来源会话后再运行；不调用模型的步骤不受影响。'))
+                '监控的模型来源不可用，本轮模型步骤未执行。请回复想用哪个模型继续。'))
             stack.enter_context(model_dependencies_scope(
                 agent, ModelScopeDependencies(agent, (('backend', UnconfiguredBackend(error)),))))
         yield

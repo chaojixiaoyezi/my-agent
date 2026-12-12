@@ -92,7 +92,14 @@ from .history_index import (
     history_source_anchor,
     history_source_extends,
 )
-from .monitor_attention import normalize_notice_policy, record_pickup, update_attention_due
+from .monitor_attention import (
+    missing_monitor_model,
+    normalize_notice_policy,
+    pause_for_missing_model,
+    record_model_choice,
+    record_pickup,
+    update_attention_due,
+)
 from .monitor_state import (
     adapt_definition_generations,
     close_batch,
@@ -1806,6 +1813,15 @@ class _SchedulerRunOperations:
             store['runs'][run_id] = {**run, 'model_call_count': model_call_count}
             self._write_store_unlocked(store, admission)
 
+    def record_model_fallback(self, run_id, claim_id, profile_id):
+        """仅记录本轮采用的默认档案，不覆盖用户设置或已冻结的执行策略。"""
+        with self._mutation_scope() as (store, admission):
+            run = self._require_claim(store, run_id, claim_id)
+            if run.get('cancel_requested_at') or run['status'] != 'running':
+                raise SchedulerConflictError('本轮已停止，未切换监控模型')
+            store['runs'][run_id] = {**run, 'model_fallback_profile_id': profile_id}
+            self._write_store_unlocked(store, admission)
+
     # LLM: 正常 claim、waiting 与死亡恢复共用同一终态状态变更；调用方必须先持原锁并证明自己的状态或死亡事实。
     # 函数用途: 移出活动 run 并更新原 job；历史提交仍由同一 _write_store_unlocked 事务入口执行。
     def _record_terminal_unlocked(self, store, run, terminal, *, now: float) -> None:
@@ -1821,6 +1837,16 @@ class _SchedulerRunOperations:
             elif (terminal.get("cancel_cleanup_confirmed") is False
                   and terminal.get("cancel_cleanup_settlement") and run_id not in pending):
                 job = {**job, "cancel_pending_run_ids": [*pending, run_id]}
+            if missing_monitor_model(terminal):
+                # 在原终态事务里暂停，不给同一坏配置再预约调查或重试。旧代只能写历史。
+                if job['status'] == 'active' and _current_monitor_definition(job, terminal):
+                    job = pause_for_missing_model(job, terminal, now)
+                    update_attention_due(store, job, now)
+                store['jobs'][job_id] = job
+                return
+            fallback = terminal.get('model_fallback_profile_id') or (job.get('attention') or {}).get('model_fallbacks')
+            if fallback and _current_monitor_definition(job, terminal):
+                job = record_model_choice(job, terminal, now)
             provider = self.interval_overlap_policy_provider
             overlap_policy = provider() if provider is not None else "backlog"
             if job.get("rules") is not None:
@@ -5254,6 +5280,15 @@ def _advance_after_misfire(job: dict[str, object], now: float) -> dict[str, obje
         "last_run_status": "skipped",
         "last_error_code": "SCHEDULER_MISFIRE_GRACE_EXPIRED",
     }
+
+
+def _current_monitor_definition(job, run):
+    from .monitor_state import _view
+
+    if job.get('rules') is None:
+        return run_matches_definition(job, run)
+    rule = next((row for row in job['rules'] if row['id'] == run.get('rule_id')), None)
+    return rule is not None and run_matches_definition(_view(job, rule), run)
 
 
 # LLM: 原终态事务同时提交失败策略与 checkpoint；只有 done 且预检定义未变可确认摘要，不以模型正文判断成功。
