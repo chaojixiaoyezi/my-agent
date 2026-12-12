@@ -119,3 +119,31 @@ def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_ow
     else:
         assert _resolved(request) is current
     assert not pool._pins and not pool._building
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_first_use_shares_real_owner_services(tmp_path, local):
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"))
+    if local:
+        agent = core.SimpleAgent(config, tmp_path)
+    else:
+        pool = owner_scoped_pool.OwnerScopedAgentPool(config, tmp_path)
+        agent = pool.get(OwnerIdentity.provider_user("feishu", "cold"))
+    paths = agent.runtime_path_resolution.paths
+    collaboration = paths["collaboration_workspace"] / ".history-index.sqlite3"
+    runs = paths["subagent_workspace"] / ".run-index.sqlite3"
+    assert agent.subagents.runtime_db.db_path.is_file()
+    assert agent.local_store.db_path.is_file()
+    assert (collaboration.exists(), runs.exists()) == (local, local)
+
+    def services(index):
+        source = agent if index % 2 else agent.subagents
+        return source.collaboration_store, agent.subagents.persistence
+
+    with ThreadPoolExecutor(4) as executor:
+        loaded = list(executor.map(services, range(8)))
+    assert all(store is agent.collaboration_store and persistence is agent.subagents.persistence
+               for store, persistence in loaded)
+    assert agent.collaboration_store.list_cases() == []
+    assert agent.subagents.list_runs() == []
+    assert collaboration.is_file() and runs.is_file()
