@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import select
 import socket
 import stat
 import tempfile
@@ -205,18 +206,58 @@ def test_regression_guard_lock_open_syscalls(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(os, "lstat", spy_lstat)
     monkeypatch.setattr(os, "stat", spy_stat)
 
-    # 1) _open_existing_lock_handle: cut3 uses 2 os.open (dir + leaf) and 0 stat/lstat instead of O(depth) walk.
+    # 1) _open_existing_lock_handle: cut3 uses 2 os.open (dir + leaf), 0 lstat, and 1 fstatat before leaf open.
     counts["open"] = counts["lstat"] = counts["stat"] = 0
     with gateway_io._open_existing_lock_handle(lock_path):
         pass
-    assert counts["open"] == 2 and counts["lstat"] == 0 and counts["stat"] == 0, (
-        f"expected 2 open and 0 stat/lstat for _open_existing_lock_handle, got {counts}"
+    assert counts["open"] == 2 and counts["lstat"] == 0 and counts["stat"] <= 1, (
+        f"expected 2 open, 0 lstat, <=1 fstatat for _open_existing_lock_handle, got {counts}"
     )
 
-    # 2) json_io._open_private_lock_descriptor: cut3 uses 2 os.open (dir + leaf) and 0 stat/lstat.
+    # 2) json_io._open_private_lock_descriptor: 2 os.open (dir + leaf), 0 lstat, and 1 fstatat before leaf open.
     counts["open"] = counts["lstat"] = counts["stat"] = 0
     fd2 = json_io._open_private_lock_descriptor(lock_path)
     os.close(fd2)
-    assert counts["open"] == 2 and counts["lstat"] == 0 and counts["stat"] == 0, (
-        f"expected 2 open and 0 stat/lstat for _open_private_lock_descriptor, got {counts}"
+    assert counts["open"] == 2 and counts["lstat"] == 0 and counts["stat"] == 1, (
+        f"expected 2 open, 0 lstat, 1 fstatat for _open_private_lock_descriptor, got {counts}"
     )
+
+
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_p2_1_fifo_lock_leaf_refused_without_opening(tmp_path: Path, monkeypatch, owner_kind: str) -> None:
+    locks_dir = _owner_dir(tmp_path, owner_kind)
+    locks_dir.mkdir(parents=True, mode=0o700)
+    fifo_lock = locks_dir / "fifo_guard.lock"
+    os.mkfifo(fifo_lock)
+
+    reader_fd = os.open(fifo_lock, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert select.select([reader_fd], [], [], 0) == ([], [], [])
+
+        orig_open = os.open
+        leaf_opens = [0]
+
+        def spy_open(path, flags, mode=0o777, *, dir_fd=None):
+            name = os.fsdecode(path) if not isinstance(path, int) else ""
+            if Path(name).name == fifo_lock.name:
+                leaf_opens[0] += 1
+            return orig_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", spy_open)
+
+        with pytest.raises(NoFollowPathError):
+            json_io._open_private_lock_descriptor(fifo_lock)
+        assert leaf_opens[0] == 0, f"FIFO leaf must never be opened by json_io lock open, got {leaf_opens[0]}"
+        assert select.select([reader_fd], [], [], 0) == ([], [], []), "FIFO reader was woken/EOF by json_io lock open"
+
+        with pytest.raises(NoFollowPathError):
+            gateway_io._open_private_lock_descriptor(fifo_lock)
+        assert leaf_opens[0] == 0, f"FIFO leaf must never be opened by gateway lock open, got {leaf_opens[0]}"
+        assert select.select([reader_fd], [], [], 0) == ([], [], []), "FIFO reader was woken/EOF by gateway lock open"
+
+        with pytest.raises(OSError):
+            gateway_io._open_existing_lock_handle(fifo_lock)
+        assert leaf_opens[0] == 0, f"FIFO leaf must never be opened by existing lock handle, got {leaf_opens[0]}"
+        assert select.select([reader_fd], [], [], 0) == ([], [], []), "FIFO reader was woken/EOF by existing lock handle"
+    finally:
+        os.close(reader_fd)

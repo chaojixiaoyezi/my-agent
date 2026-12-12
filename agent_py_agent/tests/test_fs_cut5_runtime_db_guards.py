@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import select
 import socket
 import sqlite3
 import tempfile
@@ -439,3 +440,34 @@ def test_p1_3_refuses_active_exclusive_gen_lock_and_untrusted_ancestor(tmp_path:
         finally:
             ancestor.chmod(0o700)
         assert readers.opens_table("artifact_records") is True
+
+
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_p2_1_generation_lock_fifo_refused_without_opening(tmp_path: Path, monkeypatch, owner_kind: str) -> None:
+    _agent_home, _owner_id, owner_dir = _owner_info(tmp_path, owner_kind)
+    db_path = owner_dir / "fifo_gen.db"
+    fifo_lock = owner_dir / "fifo_gen.db.generation.lock"
+    os.mkfifo(fifo_lock)
+
+    reader_fd = os.open(fifo_lock, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert select.select([reader_fd], [], [], 0) == ([], [], [])
+
+        orig_open = os.open
+        leaf_opens = [0]
+
+        def spy_open(path, flags, mode=0o777, *, dir_fd=None):
+            name = os.fsdecode(path) if not isinstance(path, int) else ""
+            if Path(name).name == fifo_lock.name:
+                leaf_opens[0] += 1
+            return orig_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", spy_open)
+
+        with pytest.raises(NoFollowPathError):
+            with runtime_db_generation_guard(db_path):
+                pass
+        assert leaf_opens[0] == 0, f"FIFO generation lock must never be opened, got {leaf_opens[0]}"
+        assert select.select([reader_fd], [], [], 0) == ([], [], []), "FIFO reader was woken/EOF by generation guard"
+    finally:
+        os.close(reader_fd)

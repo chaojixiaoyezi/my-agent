@@ -1423,6 +1423,9 @@ def _open_existing_lock_handle(lock_path: Path):
     if nofollow_fs._supports_dir_fd():
         directory = open_verified_nofollow_directory(path.parent)
         try:
+            before = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise OSError(errno.EINVAL, "gateway lock is not a single-linked regular file")
             descriptor = os.open(parts[-1], flags, dir_fd=directory)
         finally:
             os.close(directory)

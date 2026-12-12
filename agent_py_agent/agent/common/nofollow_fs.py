@@ -900,14 +900,6 @@ def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[
     return descriptor
 
 
-_NONREGULAR_OPEN_ERRNOS = frozenset({
-    errno.ELOOP,
-    errno.EISDIR,
-    errno.ENOTDIR,
-    *( (errno.EMLINK,) if hasattr(errno, "EMLINK") else () ),
-})
-
-
 def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
     parent = target.parent
@@ -921,29 +913,9 @@ def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
             parent_fd = -1
         if parent_fd >= 0:
             try:
-                file_flags = os.O_RDWR | o_nofollow | getattr(os, "O_NONBLOCK", 0)
+                descriptor = _open_lock_leaf(parent_fd, target.name, exclusive=False)
                 try:
-                    descriptor = os.open(target.name, file_flags, 0o600, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    descriptor = _open_lock_leaf(parent_fd, target.name, exclusive=False)
-                    after = os.fstat(descriptor)
-                except OSError as exc:
-                    if exc.errno in _NONREGULAR_OPEN_ERRNOS:
-                        raise NoFollowPathError("managed file is not a regular file") from exc
-                    try:
-                        observed = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
-                    except OSError:
-                        observed = None
-                    if observed is not None and (not stat.S_ISREG(observed.st_mode) or int(observed.st_nlink) != 1):
-                        raise NoFollowPathError("managed file is not a regular file") from exc
-                    raise
-                else:
-                    after = os.fstat(descriptor)
-                    if not stat.S_ISREG(after.st_mode) or int(after.st_nlink) != 1:
-                        os.close(descriptor)
-                        raise NoFollowPathError("managed file is not a single-link regular file")
-                try:
-                    if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(after.st_mode) & 0o077:
+                    if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
                         os.fchmod(descriptor, 0o600)
                 except OSError:
                     pass

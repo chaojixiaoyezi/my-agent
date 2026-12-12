@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import itertools
 import json
 import os
@@ -22,56 +21,7 @@ from ..common import json_io
 from ..common.nofollow_fs import NoFollowPathError
 from ..observability import health_metrics
 
-_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
-_NONREGULAR_LOCK_ERRNOS = frozenset({
-    errno.ELOOP,
-    errno.EISDIR,
-    errno.ENOTDIR,
-    *((errno.EMLINK,) if hasattr(errno, "EMLINK") else ()),
-})
-
-
-def _open_generation_lock_fast(lock: Path) -> int:
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if _OPEN_BY_DIR_FD and o_dir and o_nofollow:
-        dir_flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
-        try:
-            parent_fd = os.open(lock.parent, dir_flags)
-        except OSError:
-            parent_fd = -1
-        if parent_fd >= 0:
-            try:
-                file_flags = os.O_RDWR | o_nofollow | getattr(os, "O_NONBLOCK", 0)
-                try:
-                    descriptor = os.open(lock.name, file_flags, 0o600, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    descriptor = -1
-                except OSError as exc:
-                    if exc.errno in _NONREGULAR_LOCK_ERRNOS:
-                        raise NoFollowPathError("managed file is not a regular file") from exc
-                    try:
-                        observed = os.stat(lock.name, dir_fd=parent_fd, follow_symlinks=False)
-                    except OSError:
-                        observed = None
-                    if observed is not None and (not stat.S_ISREG(observed.st_mode) or int(observed.st_nlink) != 1):
-                        raise NoFollowPathError("managed file is not a regular file") from exc
-                    raise
-                if descriptor >= 0:
-                    after = os.fstat(descriptor)
-                    if not stat.S_ISREG(after.st_mode) or int(after.st_nlink) != 1:
-                        os.close(descriptor)
-                        raise NoFollowPathError("managed file is not a single-link regular file")
-                    try:
-                        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(after.st_mode) & 0o077:
-                            os.fchmod(descriptor, 0o600)
-                    except OSError:
-                        pass
-                    return descriptor
-            finally:
-                os.close(parent_fd)
-    return json_io._open_private_lock_descriptor(lock)
 
 T = TypeVar("T")
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
@@ -467,14 +417,24 @@ def runtime_db_generation_guard(
                 options = {} if readonly_parent_fd is None else {"dir_fd": readonly_parent_fd}
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                 try:
+                    before = os.stat(target, follow_symlinks=False, **options)
+                except FileNotFoundError as error:
+                    raise RuntimeDatabaseDeferred("generation_lock_changed") from error
+                if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode) or int(before.st_nlink) != 1:
+                    raise NoFollowPathError("managed file is not a regular file")
+                try:
                     descriptor = os.open(target, flags, **options)
                 except FileNotFoundError as error:
                     raise RuntimeDatabaseDeferred("generation_lock_changed") from error
                 info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode) or int(info.st_nlink) != 1 or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+                    os.close(descriptor)
+                    descriptor = None
+                    raise RuntimeDatabaseDeferred("generation_lock_changed")
                 if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
                     raise PermissionError("projection generation lock is not private")
             else:
-                descriptor = _open_generation_lock_fast(lock)
+                descriptor = json_io._open_private_lock_descriptor(lock)
             try:
                 if json_io.fcntl is not None:
                     mode = json_io.fcntl.LOCK_EX if exclusive else json_io.fcntl.LOCK_SH
