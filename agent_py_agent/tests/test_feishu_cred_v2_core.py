@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +20,7 @@ from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
+from agent_py_agent.agent.tooling.task_credential_tool import RequestCredentialsTool
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.task_credential_forms import (
     CREDENTIAL_FORM_ERROR_FIELDS,
@@ -38,10 +41,30 @@ from agent_py_agent.agent.user_space.task_credentials import (
 from agent_py_agent.tests._credential_test_helpers import _active, _agent
 
 
-def _user_case(tmp_path, *, kind="user", url="https://example.com/api", authentication="basic", options=None):
+def _chat_thread(agent):
+    return agent.conversation_store.threads.get_or_create({
+        "channel": "chat",
+        "channel_conversation_id": "conv-cli",
+        "channel_user_id": "user-cli",
+        "canonical_user_id": "user-cli",
+        "owner_id": agent.home_paths.owner_id,
+        "owner_home": str(agent.home_paths.owner_home_dir),
+    })
+
+
+def _card_agent(tmp_path, kind, *, local_chat=False):
     agent = _agent(tmp_path, kind=kind)
     agent.config.feishu_session_lock_enabled = False
-    thread, actor, claim = _active(agent, actor_id="ou_synthetic")
+    if local_chat:
+        store = agent.conversation_store
+        thread, actor = _chat_thread(agent), None
+        root = "task-chat"
+        store.tasks.bind({"thread_id": thread.thread_id, "task_id": root, "goal": "本机发卡", "status": "active"})
+        claim = store.claims.acquire({"thread_id": thread.thread_id, "task_id": root, "reason": "thread_goal_continue"})
+        agent._current_run_params = RunParams(request_id=root, task_id=root, run_id=root,
+            task_attributes={"conversation_thread_id": thread.thread_id})
+    else:
+        thread, actor, claim = _active(agent, actor_id="ou_synthetic")
     bind_admin_channel_identity(agent.home_paths.root, "feishu", "ou_synthetic")
     sent = []
 
@@ -54,6 +77,11 @@ def _user_case(tmp_path, *, kind="user", url="https://example.com/api", authenti
         SimpleNamespace(send_control_card=send),
         capabilities=ChannelCapabilities(control_cards=True, proactive=True),
     )
+    return agent, thread, actor, claim, sent
+
+
+def _user_case(tmp_path, *, kind="user", url="https://example.com/api", authentication="basic", options=None):
+    agent, thread, actor, claim, sent = _card_agent(tmp_path, kind)
     reference, _ = request_credential_card(
         agent, url=url, authentication=authentication, options=options
     )
@@ -408,14 +436,7 @@ def test_local_main_chat_channel_defaults_to_owner_scope_with_url(tmp_path):
     agent = _agent(tmp_path, kind="main")
     agent.config.feishu_session_lock_enabled = False
     store = agent.conversation_store
-    thread = store.threads.get_or_create({
-        "channel": "chat",
-        "channel_conversation_id": "conv-cli",
-        "channel_user_id": "user-cli",
-        "canonical_user_id": "user-cli",
-        "owner_id": agent.home_paths.owner_id,
-        "owner_home": str(agent.home_paths.owner_home_dir),
-    })
+    thread = _chat_thread(agent)
     scope = SimpleNamespace(
         active=True,
         thread_id=thread.thread_id,
@@ -509,3 +530,100 @@ def test_v2_signature_and_schema_version_invariants_and_drift_rejection(tmp_path
     discovered_refs = [c["credential_ref"] for c in discovery["credentials"]]
     assert case.reference in discovered_refs
     assert tampered_ref not in discovered_refs
+
+
+@pytest.fixture(params=["main", "user"], ids=["local-main-chat", "feishu-user"])
+def card_tool(tmp_path, request):
+    agent, _, _, _, sent = _card_agent(tmp_path, request.param, local_chat=request.param == "main")
+    return RequestCredentialsTool(agent), sent
+
+
+def test_card_refusals_name_the_field_without_echoing_values(card_tool, caplog):
+    from agent_py_agent.tests.test_im_credential_card_preflight import _invoke
+
+    tool, sent = card_tool
+    base = {"operation": "request", "access_scope": "owner", "url": "http://127.0.0.1:18421"}
+    marker = "synthetic-invalid-value"
+    login = {"url": base["url"], "body_fields": {"password": "secret"}, "cookies": True}
+    # 类型和范围也在外层 schema 受限，这里直接验证宿主的拒绝合同。
+    for changes, expected in [
+        ({"ttl_seconds": 31536001}, ("ttl_seconds", "31536000", "长期", "url")),
+        ({"expiry_warning_seconds": -1}, ("expiry_warning_seconds", "0", "31536000")),
+        ({"url": "http://example.invalid:" + marker}, ("url", "端口")),
+        ({"url": "http://[::1"}, ("url", "地址")),
+        ({"url": "http://example.invalid/#" + marker}, ("url", "片段")),
+        ({"url": "example.invalid"}, ("url", "http")),
+        ({"access_scope": "group"}, ("access_scope", "owner")),
+        ({"alias": marker + "!"}, ("alias", "64")),
+        ({"header_name": "Host"}, ("header_name", "Authorization")),
+        ({"fields": []}, ("fields", "8")),
+        ({"collection_mode": marker}, ("collection_mode", "username_password")),
+        ({"authentication": "login", "auth_config": {**login, "url": "https://other.invalid"}}, ("auth_config.url", "同源")),
+        ({"authentication": "login", "auth_config": {**login, "session_seconds": 86401}}, ("auth_config.session_seconds", "86400")),
+        ({"authentication": "signature", "auth_config": {"algorithm": marker}}, ("auth_config.algorithm", "sha256")),
+        ({"operation": "status", "credential_ref": marker}, ("credential_ref",)),
+        ({"operation": "find", "access_scope": "task"}, ("access_scope", "owner")),
+        ({"operation": marker}, ("operation", "request")),
+    ]:
+        result = tool.execute({**base, **changes})
+        assert not result.ok and result.error_code == "CREDENTIAL_BINDING_INVALID"
+        assert result.result_envelope["credential_error"]["stage"] == "execution"
+        assert result.effect_outcome == "not_started"
+        assert all(fragment in result.output for fragment in expected), (expected, result.output)
+        assert marker not in str(result)
+    for changes, field, code in [
+        ({"url": ""}, "url", "CREDENTIAL_BINDING_INVALID"),
+        ({"job_id": marker}, "job_id", "CREDENTIAL_STORAGE_UNAVAILABLE"),
+    ]:
+        result = tool.execute({**base, **changes})
+        assert not result.ok and result.error_code == code and result.effect_outcome == "not_started"
+        assert result.result_envelope["credential_error"]["stage"] == "preflight"
+        assert field in result.output and marker not in str(result)
+    # 经完整工具执行器核对模型实际收到的提示。
+    result, _ = _invoke(tool.agent, {**base, "authentication": "login"})
+    assert result.handler_executed and result.reported_error_code == "CREDENTIAL_BINDING_INVALID"
+    assert result.effect_outcome == "not_started" and "auth_config.url" in result.output
+    assert marker not in caplog.text and not sent
+
+
+def test_task_card_explains_non_reusable_scope(card_tool):
+    tool, sent = card_tool
+    result = tool.execute({"operation": "request"})
+    assert result.ok and len(sent) == 1
+    card = json.loads(result.output)
+    assert card == result.result_envelope["credential"] and card["access_scope"] == "task"
+    assert all(word in card["scope_notice"] for word in ("本次会话", "监控", "后续任务", "长期", "url"))
+    assert card["scope_notice"] in result.output
+
+
+def test_two_admitted_card_calls_have_separate_confirmed_receipts(card_tool):
+    tool, sent = card_tool
+    agent = tool.agent
+    current = agent._current_run_params
+
+    def issue(alias):
+        agent._current_run_params = current
+        try:
+            return tool.execute({"operation": "request", "alias": alias, "__tool_call_id": "call-" + alias,
+                                 "url": "http://127.0.0.1:18421", "access_scope": "owner",
+                                 "collection_mode": "username_password"})
+        finally:
+            del agent._current_run_params
+
+    aliases = ("example-a", "example-b")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(issue, aliases))
+    assert len(sent) == 2
+    ids = set()
+    for alias, result in zip(aliases, results, strict=True):
+        assert result.ok
+        card = json.loads(result.output)
+        dependency = result.result_envelope["input_dependency"]
+        row = read_json_object_report(credential_path(agent.home_paths.owner_home_dir, card["credential_ref"]),
+                                      context="test").payload
+        assert row["alias"] == card["alias"] == alias and row["ttl_seconds"] == 0
+        assert card["access_scope"] == "owner" and "scope_notice" not in card
+        assert card["request_delivery"] == dependency["request_delivery"] == {"status": "confirmed"}
+        assert row["delivery_state"] == "confirmed" and row["input_id"] == dependency["input_id"]
+        ids.add(row["input_id"])
+    assert len(ids) == 2 and ids == set(agent.conversation_store.tasks.load(current.task_id).input_dependency_refs)

@@ -33,6 +33,7 @@ from .task_credential_groups import (
     new_credential_access_scope,
 )
 from .task_credential_schema import (
+    CredentialValidationError,
     collection_fields,
     credential_auth_config,
     credential_fields,
@@ -54,20 +55,33 @@ def _cipher(home, *, existing_only=False):
 
 # LLM: origin 来自结构 URL，禁止内嵌密码和片段；实际出站许可继续由原 web_fetch 网络门逐跳裁决。
 # 函数用途: 将接口 URL 规范为凭据允许发送的准确 origin。
-def credential_origin(url):
-    parts = urlsplit(url)
-    if parts.scheme not in {'http','https'} or not parts.hostname or parts.username or parts.password or parts.fragment:
-        raise ValueError('接口 URL 无效')
-    return f'{parts.scheme}://{parts.hostname.lower()}:{parts.port or (443 if parts.scheme=="https" else 80)}'
+def credential_origin(url, *, parameter='url'):
+    # urlsplit 和 port 的异常可能带原地址或用户输入，不能直接转交工具。
+    if not isinstance(url, str):
+        raise CredentialValidationError(f'{parameter} 须为完整的 http 或 https 地址。')
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise CredentialValidationError(f'{parameter} 地址格式无效，请检查主机名和 IPv6 方括号。') from None
+    if parts.scheme not in {'http','https'} or not parts.hostname:
+        raise CredentialValidationError(f'{parameter} 须为包含主机名的完整 http 或 https 地址。')
+    if parts.username or parts.password:
+        raise CredentialValidationError(f'{parameter} 不能包含账号或密码，请只在安全卡中填写凭据。')
+    if parts.fragment:
+        raise CredentialValidationError(f'{parameter} 不能包含片段，请移除 # 及其后内容。')
+    try:
+        port = parts.port
+    except ValueError:
+        raise CredentialValidationError(f'{parameter} 端口无效，请填写 1 到 65535 的整数或省略端口。') from None
+    return f'{parts.scheme}://{parts.hostname.lower()}:{port or (443 if parts.scheme=="https" else 80)}'
 
 
 # LLM: 引用只能是不可穿越目录的宿主编号；这不是新工作区，所有读写仍在 H2 私密目录。
 # 函数用途: 定位一条待输入或已加密凭据记录。
 def credential_path(home, reference):
-    if not isinstance(reference,str) or not reference.startswith('cred_') or len(reference)!=37:
-        raise ValueError('凭据引用无效')
-    if any(c not in '0123456789abcdef' for c in reference[5:]):
-        raise ValueError('凭据引用无效')
+    if (not isinstance(reference,str) or not reference.startswith('cred_') or len(reference)!=37
+            or any(c not in '0123456789abcdef' for c in reference[5:])):
+        raise CredentialValidationError('credential_ref 格式无效，请使用发卡或查询时返回的完整引用。')
     return Path(home).joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS, reference+'.json')
 
 
@@ -234,8 +248,8 @@ def request_credential_card(agent, *, url='', authentication='collected', header
     capability = capability_config_for_agent(agent)
     if capability is None:
         raise CredentialInputError('TOOL_UNAVAILABLE', '凭据有效期配置不可用，未发送卡片。', stage='configuration', effect_outcome='not_started')
-    if options.access_scope not in {'', 'owner', 'task', 'group'}:
-        raise ValueError('凭据使用范围无效')
+    if options.access_scope not in ('', 'owner', 'task', 'group'):
+        raise CredentialValidationError('access_scope 须选 owner、group 或 task。')
     origin = credential_origin(url) if url else ''
     from .task_credential_groups import normalize_credential_alias
 
@@ -243,34 +257,43 @@ def request_credential_card(agent, *, url='', authentication='collected', header
     warning_seconds = options.expiry_warning_seconds
     if warning_seconds is not None and (isinstance(warning_seconds, bool) or not isinstance(warning_seconds, int)
                                         or not 0 <= warning_seconds <= 31536000):
-        raise ValueError('到期提醒秒数无效')
+        raise CredentialValidationError('expiry_warning_seconds 须为 0 到 31536000 的整数秒，或省略使用默认值。')
     if options.access_scope == 'owner':
         if owner_identity_from_config(agent.config).owner_kind == 'group':
-            raise ValueError('群来源不能登记个人站点凭据')
+            raise CredentialValidationError('群来源不能登记个人站点凭据。access_scope=owner 请在个人会话申请，本群共享用 group。')
         if not origin:
-            raise CredentialInputError('CREDENTIAL_BINDING_INVALID', '个人站点凭据必须绑定目标 URL。')
+            raise CredentialInputError('CREDENTIAL_BINDING_INVALID', 'access_scope=owner 必须绑定系统地址，请补充完整的 http 或 https url。')
         access_scope = 'owner'
     elif options.access_scope == 'task':
         access_scope = 'task'
     else:
         access_scope = new_credential_access_scope(agent, scope, url=url)
         if options.access_scope == 'group' and access_scope != 'group':
-            raise ValueError('当前来源不能登记群共享凭据')
+            if owner_identity_from_config(agent.config).owner_kind == 'group':
+                raise CredentialValidationError('本群未启用共享凭据，不能申请 access_scope=group。请先确认是否启用群共享。')
+            raise CredentialValidationError('个人会话不能申请 access_scope=group。长期使用请设为 owner 并保留系统 url。')
     if access_scope == 'owner':
         ttl_seconds = credential_seconds(options.ttl_seconds, default=0, allow_unlimited=True)
     else:
         ttl_seconds = credential_seconds(options.ttl_seconds, default=capability.im_task_credentials_ttl_seconds, allow_unlimited=True)
     if job_id:
-        job = agent.scheduler_repository.get_job(job_id)
+        from ..scheduler.repository import SchedulerNotFoundError
+
+        try:
+            job = agent.scheduler_repository.get_job(job_id)
+        except SchedulerNotFoundError as exc:
+            raise CredentialInputError('CREDENTIAL_STORAGE_UNAVAILABLE',
+                'job_id 对应的监控不存在或已删除，请核对已有监控编号，不绑定监控时省略 job_id。',
+                diagnostic={'exception_type': type(exc).__name__}) from None
         creator = job.get('creator') or {}
         if owner_identity_from_config(agent.config).owner_kind == 'group' and creator != {'channel':channel,'actor_id':actor}:
-            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '这项监控不属于当前发起人，未发送凭据卡。')
+            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', 'job_id 对应的监控不属于当前发起人，请使用本人已有的监控编号。')
     home = agent.home_paths.owner_home_dir
     with credential_stage("key_initialization", key_validation=True):
         _cipher(home)
     from ..conversation.im_tool_approval import _scope_identity
-    if authentication == 'login' and origin and credential_origin(auth_config['url']) != origin:
-        raise ValueError('登录地址必须属于同一接口 origin')
+    if authentication == 'login' and origin and credential_origin(auth_config['url'], parameter='auth_config.url') != origin:
+        raise CredentialValidationError('auth_config.url 必须与系统 url 同源，请核对协议、主机和端口。')
     browser_consumer = _approved_browser_consumer(agent)
     public_target_url = _public_credential_target_url(url, origin) if origin else ''
     with credential_stage("key_reference", key_validation=True):
@@ -330,7 +353,7 @@ def _persist_credential_request(agent, row, scope, refresh_ref):
             if observed is not None:
                 _assert_credential_unchanged(agent, observed, previous, scope)
             if refresh_ref and not previous:
-                raise ValueError('待更新的凭据不存在')
+                raise CredentialValidationError('待更新的凭据不存在，请用 operation=list 核对 credential_ref。')
             if _reuse_credential_request(agent, previous, row, scope, row['origin'], refresh_ref):
                 row.update(previous)
                 return path, previous, True
@@ -422,8 +445,12 @@ def _reuse_credential_request(agent, previous, row, scope, url, refresh_ref):
     if not previous:
         return False
     keys = ('channel','access_scope') if refresh_ref and previous.get('access_scope') == 'group' else ('channel','job_id') if refresh_ref else ('actor_id','channel','origin','authentication','header_name','job_id','fields','auth_config','access_scope','alias')
-    if any(previous.get(key)!=row.get(key) for key in keys) or (not refresh_ref and previous.get('scope') != row['scope']):
-        raise ValueError('同一调用凭据参数冲突')
+    conflict = next((key for key in keys if previous.get(key) != row.get(key)), None)
+    if conflict or (not refresh_ref and previous.get('scope') != row['scope']):
+        if conflict in {'origin', 'authentication', 'header_name', 'job_id', 'fields', 'auth_config', 'access_scope', 'alias'}:
+            parameter = 'url' if conflict == 'origin' else conflict
+            raise CredentialValidationError(f'同一调用参数冲突，{parameter} 与原卡申请不一致。请核对原参数，变更时另发新申请。')
+        raise CredentialValidationError('本次调用与原卡的发起人或会话不一致，请从原会话核对 credential_ref。')
     if previous.get('delivery_state') == 'started' and not previous.get('message_id'):
         raise CredentialInputError('CREDENTIAL_DELIVERY_RECONCILIATION_REQUIRED',
             '原卡发送已启动但回执未提交，请核对原操作。', stage='delivery_recovery', effect_outcome='unknown')
@@ -781,7 +808,7 @@ def _same_actor_feishu_thread_continuation(agent, row, scope, *, channel: str, a
     return True
 
 
-class _CredentialUnavailableError(ValueError):
+class _CredentialUnavailableError(CredentialValidationError):
     """凭据未就绪、已过期、已被拒绝或无可用候选的结构化异常（保持 ValueError 调用兼容）。"""
 
     error_code = 'CREDENTIAL_INPUT_UNAVAILABLE'
@@ -1141,11 +1168,11 @@ def _assert_credential_scope(agent, row, scope, url, *, require_ready=True, oper
     admin = manage and _manages_as_foreground_admin(agent)
     if (not row or row.get('owner') != asdict(owner_identity_from_config(agent.config))
             or (row['channel'] != channel and not admin) or row['origin'] != (credential_origin(url) if url else '')):
-        raise ValueError('凭据不属于此调用或接口')
+        raise CredentialValidationError('凭据不属于此调用或接口，请核对当前空间的 credential_ref。')
     if row.get('schema_version', 'task_credential.v1') not in {'task_credential.v1', 'task_credential.v2'}:
-        raise ValueError('凭据不属于此调用或接口')
+        raise CredentialValidationError('凭据不属于此调用或接口，credential_ref 对应的记录版本无效，请重新申请。')
     if require_ready and (row.get('verification_status') == 'rejected' or row.get('status')!='ready' or credential_ready_expired(row, now=time.time())):
-        raise _CredentialUnavailableError('凭据未就绪、已过期或已撤销，请重新申请私人输入')
+        raise _CredentialUnavailableError('凭据未就绪、已过期或已撤销，请用 operation=status 核对 credential_ref。')
     from .task_credential_groups import group_credential_access
     if group_credential_access(agent, row, scope, operation=operation):
         return
@@ -1159,21 +1186,21 @@ def _assert_credential_scope(agent, row, scope, url, *, require_ready=True, oper
             or owner_identity_from_config(agent.config).owner_kind not in ('user', 'main')
             or (manage and actor not in (row.get('actor_id'), row.get('submitter_actor_id')))
         ):
-            raise ValueError('凭据不属于此调用或接口')
+            raise CredentialValidationError('凭据不属于此调用或接口，请使用本人有权管理的个人 credential_ref。')
         return
     if row.get('access_scope', 'task') != 'task':
-        raise ValueError('凭据不属于此调用或接口')
+        raise CredentialValidationError('凭据不属于此调用或接口，credential_ref 的使用范围无效，请重新申请。')
     if manage and (admin or actor in (row.get('actor_id'), row.get('submitter_actor_id'))):
         return
     if row['actor_id'] != actor:
-        raise ValueError('凭据不属于此调用或接口')
+        raise CredentialValidationError('凭据不属于此调用或接口，请由原发起人操作该 credential_ref。')
     if row['job_id']:
         run = agent.scheduler_repository.get_active_run(scope.root_task_id)
         if (run or {}).get('job_id')!=row['job_id'] and scope.root_task_id!=row['scope']['root_task_id']:
-            raise ValueError('凭据不属于此监控')
+            raise CredentialValidationError('凭据不属于此监控，请核对 credential_ref 绑定的 job_id。')
     elif scope.root_task_id!=row['scope']['root_task_id']:
         if not _same_actor_feishu_thread_continuation(agent, row, scope, channel=channel, actor=actor):
-            raise ValueError('凭据不属于此任务')
+            raise CredentialValidationError('凭据不属于此任务，请回到原会话使用该 credential_ref。')
 
 
 # LLM: 只认宿主前台事实与当前绑定的本机管理员身份（每次调用重新核验）；任何读取异常都按非管理员处理。
@@ -1208,10 +1235,12 @@ def credential_rejection_current(agent, reference, generation):
 # LLM: 群成员/管理资格在原凭据锁外核验，锁内比较原授权事实和current scope；撤销只清准确引用，不替他人取消；回执投影当前认证方式与是否已配置，不暴露秘密。
 # 函数用途: 查询或撤销凭据，群提供者可跨自己的新任务管理，返回值不含秘密但可判断是否还需configure。
 def manage_credential(agent, reference, *, operation):
-    current = agent._current_run_params
+    current = getattr(agent, '_current_run_params', None)
+    if current is None:
+        raise CredentialValidationError('当前没有活动任务，请从原会话管理该 credential_ref。')
     scope = tool_approval_scope(agent,str(current.run_id or current.task_id))
     if not scope.active or not tool_approval_scope_is_current(agent, scope):
-        raise ValueError('当前任务无效')
+        raise CredentialValidationError('当前任务无效，请从原会话管理该 credential_ref。')
     path = credential_path(agent.home_paths.owner_home_dir, reference)
     observed = read_credential_row(path, stage='management_preflight')
     _assert_credential_scope(agent, observed, scope, observed.get('origin', ''), require_ready=False, operation=operation)
@@ -1362,7 +1391,7 @@ def _assert_credential_unchanged(agent, observed, current, scope):
             'browser_consumer')
     if (not tool_approval_scope_is_current(agent, scope)
             or any(observed.get(key) != current.get(key) for key in keys)):
-        raise ValueError('凭据或执行已变化，请重新查询后操作')
+        raise CredentialValidationError('凭据或执行已变化，请用 operation=status 重新查询 credential_ref 后操作。')
 
 
 # LLM: 显式资源叶子保原卡RMW/加密/代次/TTL/重放；inputs.perform只运输原C末门，不接受JSON角色或假Agent。

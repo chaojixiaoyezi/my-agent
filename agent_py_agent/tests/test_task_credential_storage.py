@@ -180,3 +180,23 @@ def test_result_read_after_send_preserves_unknown_typed_outcome(tmp_path, monkey
     assert len(sent) == 1 and not result.ok
     assert result.reported_error_code == 'CREDENTIAL_STORAGE_UNAVAILABLE'
     assert result.effect_outcome == 'unknown'
+
+
+def test_pending_record_missing_input_id_cannot_claim_card_was_not_sent(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling import task_credential_tool
+    from agent_py_agent.tests.test_feishu_cred_v2_core import _card_agent
+
+    agent, _, _, _, sent = _card_agent(tmp_path, "user")
+    read = task_credential_tool.read_credential_row
+
+    def incomplete(*args, **kwargs):
+        row = read(*args, **kwargs)
+        del row["input_id"]
+        return row
+
+    monkeypatch.setattr(task_credential_tool, "read_credential_row", incomplete)
+    outcome = task_credential_tool.RequestCredentialsTool(agent).execute({"operation": "request"})
+    assert len(sent) == 1 and not outcome.ok
+    assert outcome.error_code == "CREDENTIAL_RECORD_INVALID" and outcome.effect_outcome == "unknown"
+    assert outcome.result_envelope["credential_error"]["stage"] == "result_read"
+    assert "input_id" in outcome.output

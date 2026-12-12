@@ -117,3 +117,7 @@ def test_tool_schema_matches_supported_retention_values(value, valid):
     schema = RequestCredentialsTool(SimpleNamespace()).model_spec.input_schema
     result = validate_tool_input({'operation': 'request', 'ttl_seconds': value}, schema)
     assert result.ok is valid
+    if value == 31536001 or value == -1:
+        issue, = result.issues
+        expected = ("maximum", 31536000) if value > 0 else ("minimum", 0)
+        assert issue.path == "$.ttl_seconds" and (issue.keyword, issue.expected) == expected

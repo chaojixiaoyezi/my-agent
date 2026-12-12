@@ -10,34 +10,47 @@ _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
 _FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "proxy-authorization"})
 
 
+class CredentialValidationError(ValueError):
+    """仅供宿主公开固定的校验提示，禁止拼接参数值、路径或底层异常正文。"""
+
+
 # LLM: 字段标识是准确映射，不用 label/自然语言推断用途；一到八字段均按秘密处理。
 # 函数用途: 标准认证生成默认表单，其它方式必须提供明确字段；所有值只由私人卡回调取得。
 def credential_fields(authentication: str, fields: object = None) -> list[dict[str, str]]:
+    if not isinstance(authentication, str):
+        raise CredentialValidationError("authentication 须填写认证方式名称，仅收集时用 collected。")
     if fields is None:
         fields = ([{"name": "username", "label": "账号"}, {"name": "secret", "label": "密码"}]
                   if authentication in {"basic", "collected"} else [{"name": "secret", "label": "API Key / Token"}])
     if not isinstance(fields, list) or not 1 <= len(fields) <= 8:
-        raise ValueError("凭据表单需要一到八个字段")
+        raise CredentialValidationError("fields 须包含 1 到 8 个字段，常规账号密码可省略。")
     result = []
-    for field in fields:
+    for index, field in enumerate(fields):
         if not isinstance(field, dict) or set(field) != {"name", "label"}:
-            raise ValueError("凭据字段只能声明 name 和 label")
+            raise CredentialValidationError(f"fields[{index}] 须且只能声明 name 和 label。")
         name, label = field["name"], field["label"]
-        if not isinstance(name, str) or not _NAME.fullmatch(name) or name in {"target_url", "credential_name", "credential_note"} or not isinstance(label, str) or not 1 <= len(label) <= 64:
-            raise ValueError("凭据字段名称无效")
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            raise CredentialValidationError(f"fields[{index}].name 须以英文字母开头，只用字母、数字和下划线，最多 64 位。")
+        if name in {"target_url", "credential_name", "credential_note"}:
+            raise CredentialValidationError(f"fields[{index}].name 是卡片自带字段，请删除该项。")
+        if not isinstance(label, str) or not 1 <= len(label) <= 64:
+            raise CredentialValidationError(f"fields[{index}].label 须为 1 到 64 个字符的标题。")
         result.append({"name": name, "label": label})
     names = {field["name"] for field in result}
-    required = {"username", "secret"} if authentication in {"basic", "collected"} else {"secret"}
-    if len(names) != len(result) or (authentication in {"basic", "bearer", "header"} and names != required):
-        raise ValueError("凭据字段重复或与认证方式不符")
+    if len(names) != len(result):
+        raise CredentialValidationError("fields 中的 name 重复，请为每项指定不同名称。")
+    if authentication == "basic" and names != {"username", "secret"}:
+        raise CredentialValidationError("authentication=basic 时 fields 只能包含 username 和 secret，须同时提供。")
+    if authentication in {"bearer", "header"} and names != {"secret"}:
+        raise CredentialValidationError("authentication 为 bearer 或 header 时 fields 只能包含 secret。")
     return result
 
 
 # LLM: 认证头不得重写 HTTP 目标或 framing；真实目标仍由同 origin 和原网络出口双重核验。
 # 函数用途: 检查宿主认证可注入的头名。
-def credential_header_name(value: object) -> str:
+def credential_header_name(value: object, *, parameter: str = "header_name") -> str:
     if not isinstance(value, str) or not _HEADER.fullmatch(value) or value.lower() in _FORBIDDEN_HEADERS:
-        raise ValueError("认证请求头无效")
+        raise CredentialValidationError(f"{parameter} 不是允许的认证请求头名，请省略以用默认值，或填写 Authorization 等合法头名。")
     return value
 
 
@@ -49,7 +62,11 @@ def credential_seconds(value: object, *, default: int, maximum: int = 31536000, 
     if allow_unlimited and type(value) is int and value == 0:
         return 0
     if isinstance(value, bool) or not isinstance(value, int) or not 60 <= value <= maximum:
-        raise ValueError("有效期必须是 60 秒到一年之间的整数")
+        if allow_unlimited:
+            raise CredentialValidationError(
+                f"ttl_seconds 须为 0 或 60 到 {maximum} 的整数。个人长期使用请保留系统 url，设 access_scope=owner 并省略 ttl_seconds。"
+            )
+        raise CredentialValidationError(f"auth_config.session_seconds 须为 60 到 {maximum} 的整数，省略时为 300 秒。")
     return value
 
 
@@ -74,17 +91,17 @@ def credential_ready_expired(row: dict, *, now: float) -> bool:
 def credential_auth_config(authentication: str, value: object, fields: list[dict[str, str]]) -> dict:
     config = {} if value is None else value
     if not isinstance(config, dict):
-        raise ValueError("认证方案必须是对象")
+        raise CredentialValidationError("auth_config 须为对象，未配置认证时请省略。")
     names = {field["name"] for field in fields}
-    if authentication in {"basic", "bearer", "header", "collected"}:
+    if authentication in ("basic", "bearer", "header", "collected"):
         if config:
-            raise ValueError("此认证方式不需要额外方案")
+            raise CredentialValidationError("当前 authentication 不需要额外配置，请去掉 auth_config。")
         return {}
     if authentication == "login":
         return _login_config(config, names)
     if authentication == "signature":
         return _signature_config(config, names)
-    raise ValueError("认证方式无效")
+    raise CredentialValidationError("authentication 须选 collected、basic、bearer、header、login 或 signature。")
 
 
 # LLM: login URL 的 origin 由记录入口再次验证；令牌路径只读取 JSON 字段，不运行表达式；缺省 JSON 与旧记录字节等价。
@@ -102,35 +119,42 @@ def _login_config(config: dict, names: set[str]) -> dict:
         "csrf_header",
         "session_seconds",
     }
-    if set(config) - allowed or not isinstance(config.get("url"), str):
-        raise ValueError("登录方案字段无效")
+    if not isinstance(config.get("url"), str):
+        raise CredentialValidationError("authentication=login 需要 auth_config.url，请填写与系统 url 同源的登录地址。")
+    if set(config) - allowed:
+        raise CredentialValidationError("登录 auth_config 含未支持的字段，请只保留 url、body_fields 和所需的登录选项。")
     encoding = config.get("body_encoding", "json")
     if not isinstance(encoding, str) or encoding not in {"json", "form"}:
-        raise ValueError("登录请求体编码方式无效，仅支持 json 或 form")
+        raise CredentialValidationError("auth_config.body_encoding 登录请求体编码方式无效，仅支持 json 或 form。")
     mapping = config.get("body_fields")
-    if not isinstance(mapping, dict) or not mapping or any(not isinstance(k, str) or not _NAME.fullmatch(k) or v not in names for k, v in mapping.items()):
-        raise ValueError("登录字段必须引用表单字段")
+    if not isinstance(mapping, dict) or not mapping or any(
+        not isinstance(k, str) or not _NAME.fullmatch(k) or not isinstance(v, str) or v not in names
+        for k, v in mapping.items()
+    ):
+        raise CredentialValidationError("auth_config.body_fields 须把登录参数名映射到 fields 中的 name，不能为空。")
     path = config.get("token_path", [])
     if not isinstance(path, list) or len(path) > 8 or any(not isinstance(v, str) or not _NAME.fullmatch(v) for v in path):
-        raise ValueError("令牌路径无效")
+        raise CredentialValidationError("auth_config.token_path 须为字段名数组，最多 8 层。")
     cookies = config.get("cookies", False)
-    if not isinstance(cookies, bool) or not (path or cookies):
-        raise ValueError("登录必须声明令牌或 Cookie")
+    if not isinstance(cookies, bool):
+        raise CredentialValidationError("auth_config.cookies 须为 true 或 false。")
+    if not (path or cookies):
+        raise CredentialValidationError("登录须指定 auth_config.token_path 或设置 auth_config.cookies=true。")
     prefix = config.get("token_prefix", "Bearer ")
     if not isinstance(prefix, str) or len(prefix) > 32 or "\r" in prefix or "\n" in prefix:
-        raise ValueError("令牌前缀无效")
+        raise CredentialValidationError("auth_config.token_prefix 须为单行文本，最多 32 个字符。")
     csrf = config.get("csrf_cookie", "")
     if csrf and (not cookies or not isinstance(csrf, str) or not _NAME.fullmatch(csrf)):
-        raise ValueError("CSRF Cookie 无效")
+        raise CredentialValidationError("auth_config.csrf_cookie 须为合法字段名且需要 auth_config.cookies=true。")
     result = {
         "url": config["url"],
         "body_fields": dict(mapping),
         "token_path": list(path),
-        "token_header": credential_header_name(config.get("token_header", "Authorization")),
+        "token_header": credential_header_name(config.get("token_header", "Authorization"), parameter="auth_config.token_header"),
         "token_prefix": prefix,
         "cookies": cookies,
         "csrf_cookie": csrf,
-        "csrf_header": credential_header_name(config.get("csrf_header", "X-CSRF-Token")),
+        "csrf_header": credential_header_name(config.get("csrf_header", "X-CSRF-Token"), parameter="auth_config.csrf_header"),
         "session_seconds": credential_seconds(config.get("session_seconds"), default=300, maximum=86400),
     }
     if encoding == "form":
@@ -141,29 +165,33 @@ def _login_config(config: dict, names: set[str]) -> dict:
 # LLM: 签名只读取准确声明的原始字段和本次 HTTP 请求事实，输出固定头；不会提供签名 oracle 给任意目标。
 # 函数用途: 校验 SHA256/HMAC-SHA256 签名组成与秘密字段引用。
 def _signature_config(config: dict, names: set[str]) -> dict:
-    if set(config) - {"algorithm", "secret_field", "header", "parts"} or config.get("algorithm") not in {"hmac-sha256", "sha256"}:
-        raise ValueError("签名算法无效")
+    if set(config) - {"algorithm", "secret_field", "header", "parts"}:
+        raise CredentialValidationError("签名 auth_config 只支持 algorithm、secret_field、header 和 parts。")
+    if config.get("algorithm") not in ("hmac-sha256", "sha256"):
+        raise CredentialValidationError("auth_config.algorithm 须选 hmac-sha256 或 sha256。")
     secret = config.get("secret_field", "secret")
     parts = config.get("parts")
-    if secret not in names or not isinstance(parts, list) or not 1 <= len(parts) <= 16:
-        raise ValueError("签名字段无效")
-    for part in parts:
+    if not isinstance(secret, str) or secret not in names:
+        raise CredentialValidationError("auth_config.secret_field 须引用 fields 中的 name。")
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 16:
+        raise CredentialValidationError("auth_config.parts 须为包含 1 到 16 项的数组。")
+    for index, part in enumerate(parts):
         if not isinstance(part, dict) or len(part) != 1:
-            raise ValueError("签名组成无效")
+            raise CredentialValidationError(f"auth_config.parts[{index}] 须为只含 field、literal 或 request 之一的对象。")
         kind, value = next(iter(part.items()))
-        valid = ((kind == "field" and value in names) or (kind == "literal" and isinstance(value, str) and len(value) <= 128)
+        valid = isinstance(value, str) and ((kind == "field" and value in names) or (kind == "literal" and len(value) <= 128)
                  or (kind == "request" and value in {"method", "path", "body_sha256", "timestamp"}))
         if not valid:
-            raise ValueError("签名组成无效")
+            raise CredentialValidationError(f"auth_config.parts[{index}] 须引用表单字段、最多 128 字符的常量或受支持的请求属性。")
     return {"algorithm": config["algorithm"], "secret_field": secret,
-            "header": credential_header_name(config.get("header", "X-Signature")), "parts": list(parts)}
+            "header": credential_header_name(config.get("header", "X-Signature"), parameter="auth_config.header"), "parts": list(parts)}
 
 
 # LLM: 收集模式只决定准确字段，不根据名称或备注猜认证协议；保留显式协议的原字段校验。
 # 函数用途: 为普通账号密码或仅密码卡生成最小字段集合。
 def collection_fields(authentication, fields, collection_mode):
-    if collection_mode not in {"username_password", "password"}:
-        raise ValueError("凭据收集字段模式无效")
+    if collection_mode not in ("username_password", "password"):
+        raise CredentialValidationError("collection_mode 须选 username_password（账号密码）或 password（仅密码）。")
     if authentication == "collected" and fields is None:
         fields = ([{"name": "username", "label": "账号"}] if collection_mode == "username_password" else []) + [{"name": "secret", "label": "密码"}]
     return credential_fields(authentication, fields)

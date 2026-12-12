@@ -195,7 +195,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "6cf1e5d229dd7cb94a80b2397392343bfa12da6dcabfe75be84eddebbe80fb45",
+    "body_hash": "abab5e2c9d42d4230549c30e8785ee3436f0d8048f765d7a7cd1e3b4b8dbb961",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1742,7 +1742,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写；发卡不访问目标。request常规账号密码用collection_mode=username_password；authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。已有credential_ref用status查安全状态；find只接受真实同origin URL，空匹配不证明旧引用未填写。每个群、个人私聊、本机主会话各是一个凭据池：同空间成员提交的凭据都可用，提交人只是账本元数据，跨空间严格隔离。web_fetch省略credential_ref时自动按URL同origin匹配本空间凭据；run_command/scripts run可传credential_target（URL或alias），监控可声明credential_targets，每次运行按当前池解析，轮换无须改任务。需要显式引用时用operation=find加目标URL；selected_credential_ref非空直接复用。同系统多账号按显式有效引用→最近验证成功→最近提交选择；401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号重试。旧task群卡仅在用户明确要求时share本人可分享引用。仅当find为空或遇到明确HTTP 401（verification_status=rejected）时才request；个人来源绑定URL时默认owner跨任务同站点复用，无URL为task，群新卡默认group本群共享。request已指定basic/bearer等方案时保存后可直接交web_fetch；collected可直接把credential_ref交给前台同步run_command（读取MY_AGENT_CREDENTIAL_FILE）或受控浏览器fill(credential_ref,field)，也可先configure（login支持auth_config.body_encoding=json|form）后交web_fetch。job_id仅绑定已有本人监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -1903,14 +1903,15 @@
                 "ttl_seconds": {
                   "anyOf": [
                     {
-                      "const": 0
+                      "maximum": 0
                     },
                     {
-                      "maximum": 31536000,
                       "minimum": 60
                     }
                   ],
-                  "description": "保存后有效秒数；0持续复用直到认证拒绝或撤销，缺省使用能力配置（默认0）。不改变卡片填写期限。",
+                  "description": "保存后有效秒数为 0 或 60 到 31536000 的整数。0 持续复用到认证拒绝或撤销。个人长期使用请保留 url 和 access_scope=owner，省略 ttl_seconds。不改变填写期限。",
+                  "maximum": 31536000,
+                  "minimum": 0,
                   "type": "integer"
                 },
                 "operation": {
@@ -2567,7 +2568,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "678bff992bb8d2b7fd2c12a8325330206679a1acd7edb27ca2401c885cccfdc8",
+    "body_hash": "55494e3e64278af753d622a83504f5dd93f3c69c4a7621b333be4187757b0e56",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -4146,7 +4147,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写；发卡不访问目标。request常规账号密码用collection_mode=username_password；authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。已有credential_ref用status查安全状态；find只接受真实同origin URL，空匹配不证明旧引用未填写。每个群、个人私聊、本机主会话各是一个凭据池：同空间成员提交的凭据都可用，提交人只是账本元数据，跨空间严格隔离。web_fetch省略credential_ref时自动按URL同origin匹配本空间凭据；run_command/scripts run可传credential_target（URL或alias），监控可声明credential_targets，每次运行按当前池解析，轮换无须改任务。需要显式引用时用operation=find加目标URL；selected_credential_ref非空直接复用。同系统多账号按显式有效引用→最近验证成功→最近提交选择；401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号重试。旧task群卡仅在用户明确要求时share本人可分享引用。仅当find为空或遇到明确HTTP 401（verification_status=rejected）时才request；个人来源绑定URL时默认owner跨任务同站点复用，无URL为task，群新卡默认group本群共享。request已指定basic/bearer等方案时保存后可直接交web_fetch；collected可直接把credential_ref交给前台同步run_command（读取MY_AGENT_CREDENTIAL_FILE）或受控浏览器fill(credential_ref,field)，也可先configure（login支持auth_config.body_encoding=json|form）后交web_fetch。job_id仅绑定已有本人监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -4307,14 +4308,15 @@
                 "ttl_seconds": {
                   "anyOf": [
                     {
-                      "const": 0
+                      "maximum": 0
                     },
                     {
-                      "maximum": 31536000,
                       "minimum": 60
                     }
                   ],
-                  "description": "保存后有效秒数；0持续复用直到认证拒绝或撤销，缺省使用能力配置（默认0）。不改变卡片填写期限。",
+                  "description": "保存后有效秒数为 0 或 60 到 31536000 的整数。0 持续复用到认证拒绝或撤销。个人长期使用请保留 url 和 access_scope=owner，省略 ttl_seconds。不改变填写期限。",
+                  "maximum": 31536000,
+                  "minimum": 0,
                   "type": "integer"
                 },
                 "operation": {
@@ -4979,7 +4981,7 @@
     "timestamp": 5,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "f50fa04ecff35b83504e049a8e207fd75efac82b53ee68fef784a6c63e4eff13",
+    "body_hash": "4318a1545726044b481ba3e94f1fb15db015385dd91dd3ac6c98639c7b8b874f",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -6590,7 +6592,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写；发卡不访问目标。request常规账号密码用collection_mode=username_password；authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。已有credential_ref用status查安全状态；find只接受真实同origin URL，空匹配不证明旧引用未填写。每个群、个人私聊、本机主会话各是一个凭据池：同空间成员提交的凭据都可用，提交人只是账本元数据，跨空间严格隔离。web_fetch省略credential_ref时自动按URL同origin匹配本空间凭据；run_command/scripts run可传credential_target（URL或alias），监控可声明credential_targets，每次运行按当前池解析，轮换无须改任务。需要显式引用时用operation=find加目标URL；selected_credential_ref非空直接复用。同系统多账号按显式有效引用→最近验证成功→最近提交选择；401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号重试。旧task群卡仅在用户明确要求时share本人可分享引用。仅当find为空或遇到明确HTTP 401（verification_status=rejected）时才request；个人来源绑定URL时默认owner跨任务同站点复用，无URL为task，群新卡默认group本群共享。request已指定basic/bearer等方案时保存后可直接交web_fetch；collected可直接把credential_ref交给前台同步run_command（读取MY_AGENT_CREDENTIAL_FILE）或受控浏览器fill(credential_ref,field)，也可先configure（login支持auth_config.body_encoding=json|form）后交web_fetch。job_id仅绑定已有本人监控。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -6751,14 +6753,15 @@
                 "ttl_seconds": {
                   "anyOf": [
                     {
-                      "const": 0
+                      "maximum": 0
                     },
                     {
-                      "maximum": 31536000,
                       "minimum": 60
                     }
                   ],
-                  "description": "保存后有效秒数；0持续复用直到认证拒绝或撤销，缺省使用能力配置（默认0）。不改变卡片填写期限。",
+                  "description": "保存后有效秒数为 0 或 60 到 31536000 的整数。0 持续复用到认证拒绝或撤销。个人长期使用请保留 url 和 access_scope=owner，省略 ttl_seconds。不改变填写期限。",
+                  "maximum": 31536000,
+                  "minimum": 0,
                   "type": "integer"
                 },
                 "operation": {
