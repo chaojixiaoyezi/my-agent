@@ -2708,7 +2708,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'access_targets': '工作流声明要访问的外部或受控目标列表。',
     'action': '要执行的业务动作名，须与对应 params 分支合同严格一致。',
     'after_task': '后台代理完成单次任务后的处置策略（如保持待命或自动挂起）。',
-    'agent_id': '常驻后台代理ID，从 business_execution(action="background_agents.list"|"background_agents.create") 获取。',
+    'agent_id': '后台代理ID，取自 background_agents.list 或 background_agents.create。',
     'alias': '凭据在当前工作流内引用的别名标识。',
     'approval_id': '待决业务审批单ID，从 business_space(action="approvals.list"|"approvals.get") 获取。',
     'arguments': '工作流工具步骤的静态入参键值对象。',
@@ -2718,13 +2718,13 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'as': 'foreach 迭代步骤在单轮子上下文中绑定的当前元素变量名。',
     'asset_id': '已登记业务资产ID，从 business_space(action="assets.list"|"assets.register") 获取。',
     'asset_refs': '随任务提交一并冻结的业务资产精确版本引用列表（取自 assets.get / assets.versions.list）。',
-    'attempt_id': '单次执行尝试ID，从 executions.get 或 executions.list 返回记录获取。',
+    'attempt_id': '尝试ID，取自 executions.get 或 executions.list。',
     'authentication': '凭据绑定的认证机制类型标识。',
     'authorization_ref': '策略变更关联的宿主审批或授权单引用ID（取自 approvals.get）。',
     'automatic_release_scope_ref': '阶段策略自动放行适用的作用域引用标识。',
     'backoff_factor': '步骤重试间隔的指数退避倍率。',
     'batch_size': 'foreach 批处理每批包含的元素数量上限。',
-    'binding_id': '界面绑定记录ID，从 business_space(action="interfaces.list"|"interfaces.bind") 获取。',
+    'binding_id': '绑定ID，取自 interfaces.list 或 interfaces.bind。',
     'body_markdown': '工作流定义的正文说明与运行指引（Markdown 文本）。',
     'budget_ref': '阶段策略绑定的配额或预算规则引用ID。',
     'candidate_id': '数据源评估候选条目ID。',
@@ -2737,7 +2737,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'controller_agent_id': '接收任务的总控后台代理ID，从 controllers.get/ensure 或 background_agents.list 获取；省略时用空间默认总控。',
     'credential_ref': '宿主凭据库中已登记的不透明凭据引用ID（禁止填入明文密钥）。',
     'credential_refs': '工作流声明绑定的凭据引用列表。',
-    'cursor': '分页续读游标，仅原样传入同动作同筛选条件上一页返回的 next_cursor；首页省略，游标过期时从首页重取。',
+    'cursor': '同动作同筛选沿用 next_cursor，首页或过期时省略。',
     'data_sources': '工作流声明依赖的数据源规格列表。',
     'datasource_ids': '工作流启用的已登记数据源ID列表。',
     'decision': '审批或候选评估的裁决结果枚举值。',
@@ -2757,7 +2757,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'evidence_ref': '支持正式采用该资产版本的审阅或验收证据引用ID。',
     'expected_revision': '乐观并发控制期望修订号（非负整数），须先从对应资源的 get 接口读取当前 revision 后原样传入。',
     'extra': '访问目标的附加受控元数据键值表。',
-    'filter': '列表查询的结构化过滤条件对象（按空间、项目、任务、运行或时间窗收窄）。',
+    'filter': '按空间、项目、任务、运行或时间筛选。',
     'foreach': '工作流步骤的集合并行/分批迭代配置。',
     'from': 'foreach 迭代读取的数据源集合路径或上游输出引用。',
     'from_step_id': '工作流有向边的起点步骤 step_id。',
@@ -2765,7 +2765,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'id': '目标节点的唯一标识ID。',
     'idempotency_key': '写操作幂等键（16..128位字母数字/_/-），重试同一逻辑写请求时保持不变以命中原回执，新操作须换新键。',
     'idempotent': '声明该工具步骤是否具备幂等重放安全性。',
-    'include_completed': '是否在返回结果中包含已结束（已完成/失败/取消）的记录。',
+    'include_completed': '包含已完成、失败或取消的记录。',
     'include_descendants': '取消任务或执行时是否级联取消其派生的下级子任务与子代理。',
     'include_display': '消息列表是否附带面向界面展示的摘要字段。',
     'input_kind': '向后台代理投递消息的类型：message 为普通消息，guidance 为运行中引导提示（均不新建 SessionTask）。',
@@ -2776,7 +2776,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'kind': '资源、资产或目标节点的分类枚举类型。',
     'label': '工作流连接边上的条件或展示标签。',
     'lifecycle': '按生命周期状态筛选后台代理（如 active / suspended / retired / recycled）。',
-    'limit': '单页最多返回的记录条数。',
+    'limit': '每页条数上限。',
     'max_attempts': '步骤包含首次执行在内的最大尝试次数。',
     'max_batch_tokens': 'foreach 单批允许累计的最大估算 Token 预算。',
     'max_bytes': '单次读取日志返回的最大 UTF-8 字节数。',
@@ -2787,8 +2787,8 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'mode': '界面控制器路由模式或工作流清理策略模式。',
     'model_profile_id': '常驻后台代理绑定的模型档位ID，从 business_space(action="model_profiles.list") 获取。',
     'monitors': '资产引用包中关联的监控器标识列表。',
-    'mounts': '业务空间挂载的能力包配置列表（按挂载优先级排列）。',
-    'name': '资源、空间、资产或后台代理的显示名称。',
+    'mounts': '按优先级排列的能力包挂载列表。',
+    'name': '显示名称。',
     'next_step_ids': '当前步骤完成后直接流转的下游步骤 step_id 列表。',
     'notification_spec': '工作流通知步骤的通道、目标与模板配置。',
     'nullable_outputs': '允许输出值为 null 的工作流输出字段名列表。',
@@ -2800,15 +2800,15 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'output_types': '工作流各输出字段名到类型标识的映射表。',
     'outputs': '工作流声明产出的输出字段定义表。',
     'package_ref': '单个能力包引用ID，从 spaces.packages.catalog 或 spaces.packages.list 获取。',
-    'package_refs': '能力包引用ID有序列表，各项从 spaces.packages.catalog 或 spaces.packages.list 获取（不可重复）。',
+    'package_refs': '按序填能力包ID，取自 spaces.packages.catalog 或 spaces.packages.list，不可重复。',
     'params': '与所选 action 分支严格对应的闭合业务参数对象；禁止传入未声明字段。',
     'parent_run_id': '父级执行运行ID，从 executions.list 或 subagents.get 获取。',
     'policy': '要预览或应用的治理策略 / 清理策略结构化配置对象。',
     'policy_ref': '事件订阅关联的投递或限流策略引用ID。',
-    'project_ref': '归属项目引用ID（无项目归属时为 null），须与所属空间或原冻结任务一致。',
+    'project_ref': '项目ID，须匹配空间或冻结任务，无项目填 null。',
     'protected': '是否开启工作流防回收保护开关（true 禁止自动回收清理）。',
     'purpose': '业务空间或常驻后台代理的职责与用途说明。',
-    'query': '按关键词或名称筛选目录、空间或能力的检索词。',
+    'query': '按名称或关键词搜索。',
     'query_scope': '数据源允许查询的范围约束说明。',
     'reason': '执行审批裁决、取消运行或选用候选源的简要原因说明。',
     'refs': '工作流描述符关联的脚本、技能、子工作流与监控资产引用集合。',
@@ -2820,7 +2820,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'retryable_codes': '允许按重试策略自动重试的错误码列表。',
     'root_agent_id': '要查询代理层级树的根代理ID，从 background_agents.list 或 subagents.list 获取。',
     'routing_instruction': '事件触发订阅投递时附带给目标处理方的路由说明。',
-    'run_id': '执行或子代理运行ID，从 executions.list、subagents.list 或任务受理回执获取。',
+    'run_id': '运行ID，取自 executions.list、subagents.list 或任务回执。',
     'sample_count': '候选数据源评估时抽样核验的样本条数。',
     'schedule_ids': '绑定触发该工作流的定时任务ID列表。',
     'schema_version': '工作流描述符遵循的契约模式版本号。',
@@ -2842,7 +2842,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'status': '凭据绑定当前的可用状态枚举。',
     'step_id': '工作流步骤在同一工作流定义内的唯一标识ID。',
     'steps': '工作流按拓扑组织的所有执行步骤定义列表。',
-    'subscription_id': '业务事件订阅ID，从 business_activity(action="subscriptions.list"|"subscriptions.create") 获取。',
+    'subscription_id': '订阅ID，取自 subscriptions.list 或 subscriptions.create。',
     'subworkflow_ref': '子工作流步骤调用的目标工作流引用ID（取自 workflows.list）。',
     'summary': '工作流功能的简明摘要描述。',
     'surface_ref': '外部或本地交互界面入口引用标识（如频道会话或面板入口）。',
@@ -2850,7 +2850,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'tags': '用于分类检索工作流的字符串标签列表。',
     'target': '消息查询、权限核查或通知投递的目标节点引用对象。',
     'target_id': '受控访问目标在其分类下的唯一标识。',
-    'task_id': '业务任务ID，从 tasks.assign/tasks.submit 受理回执或 tasks.list 获取。',
+    'task_id': '任务ID，取自 tasks.assign、tasks.submit 回执或 tasks.list。',
     'template': '通知步骤渲染消息所用的模板标识或正文模板。',
     'text': '投递给常驻后台代理或子代理的消息/补充说明正文。',
     'timeout_seconds': '单步执行允许的最大超时秒数。',
@@ -2880,8 +2880,8 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
     'business_space': {
         'category': 'spaces',
         'description': (
-            '管理业务空间、包挂载、界面绑定、资产引用、策略和审批；先按action读取对应params合同。'
-            '正式采用资产版本须调用独立工具business_assets_versions_accept。读取资产正文用read_business_asset。'
+            '管理空间、挂载、绑定、资产、策略与审批。sessions.space.set 切换空间。'
+            '读正文用 read_business_asset，采用版本用 business_assets_versions_accept。'
         ),
         'deferred_summary': '管理业务空间、包挂载、界面绑定、资产引用、策略与审批',
         'keywords': (
@@ -2912,10 +2912,8 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
     'business_execution': {
         'category': 'background_agents',
         'description': (
-            '管理常驻后台代理、正式派活、追问、子代理与执行记录。'
-            'tasks.assign创建任务（宿主新建SessionTask并冻结其业务上下文，返回task_id只证明已受理，省略space_id取当前选中空间）；'
-            'background_agents.messages.send只投递消息（不新建SessionTask、不为新工作冻结上下文，不代表派活完成）。'
-            '一次性并行子任务用create_subagents。'
+            '管理后台代理、任务和执行。tasks.assign 派活并冻结上下文，省略 space_id 用当前空间，task_id 只证明已受理。'
+            'background_agents.messages.send 只发消息，不新建SessionTask。一次性并行用 create_subagents。'
         ),
         'deferred_summary': '管理常驻后台代理、正式派活、追问、子代理与执行记录',
         'keywords': (
@@ -2962,10 +2960,7 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
     },
     'business_activity': {
         'category': 'business',
-        'description': (
-            '查询业务事件、日志、操作回执、工具记录、用量和产物，并管理事件订阅。'
-            '保持 request_id、幂等键和原 params 结构。'
-        ),
+        'description': '查事件、日志、工具调用、用量和产物，管理订阅。查回执用 operations.get。',
         'deferred_summary': '查询业务事件、日志、操作回执、工具记录、用量与产物，管理事件订阅',
         'keywords': (
             '业务事件', '日志', '操作回执', '工具记录', '用量', '产物', '订阅',
@@ -3098,34 +3093,27 @@ def _build_business_domain_model_spec(tool_name: str, specs: tuple):
         if spec.action == 'tasks.assign':
             params_schema = branch['properties']['params']
             params_schema['required'] = [key for key in params_schema['required'] if key != 'space_id']
-        props = branch.get('properties', {})
+        props = branch['properties']
         if isinstance(props.get('request_id'), dict):
             req_id_shapes.append(props['request_id'])
         if isinstance(props.get('idempotency_key'), dict):
             idem_shapes.append(props['idempotency_key'])
         if isinstance(props.get('expected_revision'), dict):
             rev_shapes.append(props['expected_revision'])
-        annotated = _annotate_business_schema(branch, action_name=spec.action)
-        annotated['properties']['action'] = {
-            **annotated['properties']['action'],
-            'description': f'固定选择业务动作 {spec.action}。',
-        }
-        annotated['properties']['params'] = {
-            **annotated['properties']['params'],
-            'description': f'动作 {spec.action} 的闭合业务参数对象。',
-        }
-        branches.append(annotated)
+        # 公共字段在根层说明一次。分支保留原约束和动作专属字段说明，供 schema_request 按序号读取。
+        props['params'] = _annotate_business_schema(props['params'], action_name=spec.action)
+        branches.append(branch)
 
     action_names = [spec.action for spec in specs]
     root_props: dict[str, dict] = {
         'action': {
             'type': 'string',
             'enum': action_names,
-            'description': _BUSINESS_FIELD_DESCRIPTIONS['action'],
+            'description': '选择业务动作。',
         },
         'params': {
             'type': 'object',
-            'description': _BUSINESS_FIELD_DESCRIPTIONS['params'],
+            'description': '只填所选动作的字段。详情用 tool_search 的 schema_request 指定工具名和分支路径。',
         },
         'request_id': _merge_common_field_shapes(
             req_id_shapes or [{'type': 'string', 'minLength': 1, 'maxLength': 128}],
@@ -3186,7 +3174,7 @@ def _build_business_domain_model_spec(tool_name: str, specs: tuple):
 
     return ToolModelSpec(
         name=tool_name,
-        description=str(meta['description']),
+        description=str(meta['description']) + ' 参数见 /oneOf/序号，按 action 顺序从 0 起。',
         input_schema=schema,
         hints=ToolModelHints(
             category=str(meta['category']),
