@@ -122,7 +122,7 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
-        workflow_service=getattr(agent, 'business_workflow_scope_service', None), config=getattr(agent, "config", None))
+        config=getattr(agent, "config", None))
 
 
 # LLM: 使用账高频刷新（Gateway owner 维护拍的调度历史片与独立 CLI 维护入口共用）：间隔取 capability 配置
@@ -617,7 +617,7 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
         }}
     facts = {'scan_cursor': scan_cursor, 'actions': len(getattr(retention, 'actions', ())),
              **{key: payload.get(key) for key in ('storage_maintenance', 'derived_records_pruned',
-                                                  'local_store_events_maintenance', 'workflow_maintenance')}}
+                                                  'local_store_events_maintenance')}}
     storage = facts.get('storage_maintenance')
     index = storage.get('candidate_read_index') if isinstance(storage, dict) else None
     if isinstance(index, dict):
@@ -697,7 +697,6 @@ def run_owner_retention_if_due(
     include_global_indexes: bool = True,
     quota_max_ms: float | None = None,
     quota_max_entries: int | None = None,
-    workflow_service=None,
     config: object = None,
 ) -> OwnerMaintenanceResult:
     from .managed_owner_generation import require_managed_owner_generation
@@ -775,9 +774,6 @@ def run_owner_retention_if_due(
             local_events_store_absent=_local_events_store_absent(effects.get('local_store_events_maintenance')))
         if projection is not None:
             effects['local_store_fts_upgrade'] = projection
-        effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
-            safe_to_delete=_retention_deletion_safe(retention),
-            service=workflow_service, config=config)
         from ..assets.usage_store import run_owner_usage_maintenance_isolated
         effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
         return _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
@@ -794,83 +790,6 @@ def _partial_store_cursor(previous: dict[str, Any], key: str) -> dict | None:
 
 def _local_events_store_absent(report: dict[str, Any] | None) -> bool:
     return isinstance(report, dict) and report.get('executed') is False and report.get('reason') == 'no_local_store'
-
-
-# LLM: 可信owner维护沿原节拍续跑持久化清理身份；保留安全门、owner核验及未知执行错误原抛，不开放公开恢复参数。
-# 函数用途: 在原保留门后恢复同一有界工作流清理片，普通错误隔离为覆盖未知。
-def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, service=None, config=None):
-    """沿原维护节拍调用W3同一有界批；引用覆盖未知由W3保留候选，不另开轮询器。"""
-    if not safe_to_delete:
-        return {'executed': False, 'reason': 'retention_not_safe'}
-    index = home.owner_home_dir / 'data' / 'workflow_maintenance.json'
-    if index.is_symlink() or (index.parent.exists() and index.parent.is_symlink()):
-        return {'executed': False, 'reason': 'workflow_index_unavailable'}
-
-    def cold_recovery(record, definition):
-        from ..gateway_parts.business_api import recover_native_workflow_engine
-
-        return recover_native_workflow_engine(home, record, definition, config=config)
-
-    if not index.is_file():
-        run_index = index.with_name('workflow_run_index.sqlite3')
-        if not run_index.is_file() or run_index.is_symlink():
-            return {'executed': False, 'reason': 'no_workflow_index'}
-        from ..workflows.orphan_maintenance import recover_local_queue_page
-
-        last_page = previous.get('workflow_maintenance', {}).get('queued_workflow', {})
-        queued = recover_local_queue_page(home.owner_home_dir, owner_id=home.owner_id, after=last_page.get('next_cursor'),
-                                         cold_recovery=cold_recovery)
-        return {'executed': True, 'queued_workflow': queued,
-                'partial': (queued['next_cursor'] is not None or queued['coverage'] != 'complete'
-                            or bool(queued.get('retry_pending')))}
-    import hashlib
-    import json
-
-    from ..conversation.business_access import BusinessActor
-    from ..workflows.orphan_maintenance import maintain_owner_workflows
-    from ..workflows.reference_sources import WorkflowManagementService
-    actor = BusinessActor(home.owner_id, 'owner-maintenance', service or object(),
-        lambda action, facts: action in {'workflows.cleanup.run', 'workflows.recycle'})
-    tick = now.timestamp() if isinstance(now, datetime) else float(now)
-    # 默认维护与业务入口共用真实有界引用读口；基础ScopeService没有reader，会把每个候选永远判为unknown。
-    service = service or WorkflowManagementService(home.owner_home_dir, owner_id=home.owner_id,
-        authorize=lambda current, action, ref: current is actor and actor.authorize(action, {'workflow_ref': ref}),
-        clock=lambda: tick)
-    if service.owner_id != home.owner_id:
-        return {'executed': False, 'reason': 'workflow_owner_mismatch'}
-    key = 'owner-maintenance-' + hashlib.sha256(json.dumps([home.owner_id,
-        previous.get('last_attempt_at', 0)], sort_keys=True).encode()).hexdigest()[:40]
-    try:
-        result = maintain_owner_workflows(service, actor=actor, idempotency_key=key, resume_inflight=True,
-                                          cold_recovery=cold_recovery)
-        from ..workflows.reference_index import discovery_status
-
-        discovery = discovery_status(service.store)
-        queued = result.get('queued_workflow', {})
-        queue_partial = (queued.get('next_cursor') is not None or queued.get('coverage', 'complete') != 'complete'
-                         or bool(queued.get('retry_pending')))
-        if discovery['complete']:
-            return {'executed': True, **result, **({'partial': True} if queue_partial else {})}
-        return {'executed': True, **result, 'reference_discovery': discovery,
-                'partial': discovery['partial'] or queue_partial}
-    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
-        raise
-    except (OSError, ValueError, RuntimeError) as exc:
-        # 异常可能发生在正文提交之后；不回显异常正文/filename，也不把缺收据当作未执行。
-        import os
-
-        error = {'error_type': type(exc).__name__,
-                 'summary': '工作流维护状态校验或持久化未完成；执行结果需要对账。'}
-        if isinstance(exc, OSError) and type(exc.errno) is int:
-            error.update(errno=exc.errno, summary=os.strerror(exc.errno))
-        return {'executed': False, 'reason': 'workflow_maintenance_unavailable',
-                'error_code': 'WORKFLOW_MAINTENANCE_UNAVAILABLE', 'error': error,
-                'coverage': 'unknown', 'effect_outcome': 'unknown', 'partial': True,
-                'maintenance_request_key': key,
-                'reconciliation_source': 'data/workflow_maintenance.json',
-                'next_action': '先核对原维护账本的 inflight、cursor、operations 与对应工作流修订；'
-                    '保留原状态，由下一次可信宿主维护沿原 inflight 身份恢复。'
-                    '不要清空账本、改用新操作身份或原样手动重派回收。'}
 
 
 def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
@@ -968,7 +887,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
         payload['maintenance_partial'] = storage.get('continuation_pending', storage['partial'])
         payload['storage_maintenance'] = {**storage, 'maintenance_epoch': expected[1] + 1}
     if any(effects.get(key, {}).get('partial') is True for key in
-           ('derived_records_pruned', 'local_store_events_maintenance', 'workflow_maintenance')):
+           ('derived_records_pruned', 'local_store_events_maintenance')):
         payload['maintenance_partial'] = True
     if getattr(retention, 'scan_partial', False) is True:
         payload['maintenance_partial'] = True
@@ -1726,8 +1645,6 @@ def _quota_only_continuation_due(owner_home: Path, previous: dict[str, Any], cur
                 and isinstance(previous.get("storage_maintenance"), dict))
     # 源扫描未完必须重新进入保留服务，不能只续配额后清掉它的partial责任。
     if previous.get('retention_scan_partial') is True:
-        return False
-    if previous.get('workflow_maintenance', {}).get('partial') is True:
         return False
     # 跨拍领域欠账只能复用同一策略的安全结论；缺少来源指纹或策略变化须重新运行保留服务。
     storage = previous.get('storage_maintenance', {})

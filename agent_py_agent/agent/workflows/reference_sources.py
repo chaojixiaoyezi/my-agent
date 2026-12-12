@@ -29,10 +29,6 @@ from ..assets.workflow_store import (
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import read_bytes_beneath
 from ..conversation.business_spaces import BusinessSpaceService
-from .business_scope import (
-    WorkflowPolicyRefusal,
-    WorkflowScopeService,
-)
 from .run_list_index import RunListIndex
 from .run_store import WorkflowRunStore, _decode_run
 from .run_store import has_open_obligation as workflow_has_open_obligation
@@ -925,81 +921,8 @@ def build_workflow_reference_reader(
     )
 
 
-class WorkflowManagementService(WorkflowScopeService):
-    """WorkflowManagementService (BIZ-012, V08-01..07)
-
-    Full lifecycle management for workflows (recycle, recycled.list, restore, cleanup).
-    """
-
-    def __init__(
-        self,
-        owner_home: Any,
-        *,
-        owner_id: str = "local/main",
-        authorize: Any = None,
-        reference_reader: Any = None,
-        clock: Any = None,
-        context_provider: Any = None,
-        agent_steps: Any = None,
-        governance: Any = None,
-        engine_factory: Any = None,
-    ) -> None:
-        if reference_reader is None:
-            reference_reader = build_workflow_reference_reader(owner_home, owner_id=owner_id)
-        if authorize is None:
-            def _default_authorize(actor: Any, action: str, ref: str) -> bool:
-                return True
-
-            authorize = _default_authorize
-        super().__init__(
-            owner_home,
-            owner_id=owner_id,
-            authorize=authorize,
-            reference_reader=reference_reader,
-            clock=clock,
-            context_provider=context_provider,
-            agent_steps=agent_steps,
-            governance=governance,
-            engine_factory=engine_factory,
-        )
-
-    def execute(self, action: str, request: dict, *, actor: Any, expected_revision: int | None = None, idempotency_key: str = "") -> dict:
-        if action == "workflows.recycled.list":
-            req = dict(request)
-            req["lifecycle"] = "recycled"
-            return self._list(req, actor)
-        if action == "workflows.recycle":
-            ref = request.get("workflow_ref", "")
-            self._authorize(actor, action, ref)
-            definition = self._get(ref)
-            from .orphan_maintenance import cleanup_status
-
-            status = cleanup_status(self, definition)
-            if status["blockers"]:
-                first_code = status["blockers"][0]["reason_code"]
-                if any(b.get("reason_code") == "REFERENCE_COVERAGE_UNKNOWN" for b in status["blockers"]):
-                    raise WorkflowPolicyRefusal(
-                        "REFERENCE_COVERAGE_UNKNOWN",
-                        details={
-                            "blocker_reason_code": "REFERENCE_COVERAGE_UNKNOWN",
-                            "blocker_count": len(status["blockers"]),
-                            "blockers": status["blockers"],
-                        },
-                    )
-                raise WorkflowPolicyRefusal(
-                    "WORKFLOW_CLEANUP_BLOCKED",
-                    details={
-                        "blocker_reason_code": first_code,
-                        "blocker_count": len(status["blockers"]),
-                        "blockers": status["blockers"],
-                    },
-                )
-        return super().execute(action, request, actor=actor, expected_revision=expected_revision, idempotency_key=idempotency_key)
-
-
 __all__ = [
     "WorkflowReferenceReader",
     "build_workflow_reference_reader",
-    "WorkflowManagementService",
     "normalize_workflow_asset_id",
 ]
