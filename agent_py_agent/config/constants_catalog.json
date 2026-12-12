@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2028,
+  "count": 2034,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4012,6 +4012,14 @@
       "description": "同时在跑的停止回调批上限（个）：慢的 socket 关闭各占一个工位，池按需长到此数，满了才排队；调用方仍只等上面的时限。"
     },
     {
+      "name": "_MAX_STOPPED_NAME_ENTRIES",
+      "file": "agent_py_agent/agent/concurrency/interrupt.py",
+      "value": 16384,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "只记已提交的停止；淘汰后由持久围栏重新裁决，绝不缓存“可发送”。"
+    },
+    {
       "name": "LEASE_RENEW_IDLE_SECONDS",
       "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
       "value": 15.0,
@@ -4540,6 +4548,22 @@
       "description": "交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。"
     },
     {
+      "name": "_SUPPLY_CHAT_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单条线路保留的最近受影响聊天数。"
+    },
+    {
+      "name": "_SUPPLY_CHAT_MAX_MEMBERS",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 64,
+      "unit": "个成员",
+      "category": "上限预算",
+      "description": "单个聊天在提醒快照中保留的任务数。"
+    },
+    {
       "name": "_SUPPLY_NOTICE_AFTER_SECONDS",
       "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
       "value": 1800,
@@ -4554,6 +4578,14 @@
       "unit": "个",
       "category": "其它",
       "description": "提醒前同一线路至少连续遇到多少次临时供应故障。"
+    },
+    {
+      "name": "_SUPPLY_ROUTE_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每位用户按最近失败顺序保留的模型线路数。"
     },
     {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",
@@ -11300,6 +11332,14 @@
       "description": "每个库最多停放的空闲受守护连接条数（各开启方合计）。"
     },
     {
+      "name": "_MODEL_FENCE_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 250,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": "模型准入单次 SQLite 读取等待上限，重试总时长另受本轮剩余预算限制。"
+    },
+    {
       "name": "_UNCLOSED_RETIREMENT_CURSOR",
       "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
       "value": 0,
@@ -13674,6 +13714,14 @@
       "unit": "毫秒",
       "category": "其它",
       "description": "默认全量枚举每见一个目录项追加的毫秒额度，显式预算不受影响。"
+    },
+    {
+      "name": "_PROCESS_SESSION_SCAN_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/tooling/process_session_store.py",
+      "value": 100000,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "完整目录和待通知候选共用扫描条数上限。"
     },
     {
       "name": "_DEFAULT_WAIT_SECONDS",
