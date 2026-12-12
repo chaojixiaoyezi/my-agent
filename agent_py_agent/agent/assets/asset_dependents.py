@@ -12,7 +12,7 @@ from .asset_metadata import (
 from .descriptor import AssetDescriptor
 from .monitor_adapter import list_monitor_descriptors, list_monitor_refs
 from .pitfalls import read_known_pitfalls
-from .revision_history import get_draft, latest_version, list_versions
+from .revision_history import latest_version, list_versions
 from .script_store import ScriptStore
 from .skill_adapter import list_owner_skill_descriptors
 from .topology import build_asset_topology
@@ -118,24 +118,6 @@ def bound_monitors(owner_home, workflow_id):
         if isinstance(alias, str):
             item['alias'] = alias
         result.append(item)
-    return result
-
-
-# LLM: 只读W1草稿元信息和当前方法清单，历史正文不注入稳定提示。
-# 函数用途: 给workflow get补充绑定方法、草稿和监控投影。
-def workflow_projection(owner_home, definition, *, workspace_root=None, skill_snapshot=None):
-    asset_id = definition.descriptor.id
-    result = asset_projection(owner_home, 'workflow', asset_id, definition.descriptor.metadata,
-                              workspace_root=workspace_root, skill_snapshot=skill_snapshot)
-    rows = inventory(owner_home, workspace_root=workspace_root, skill_snapshot=skill_snapshot)
-    refs = definition.descriptor.refs.to_dict()
-    result['bound_methods'] = [{key: row[key] for key in ('kind', 'id', 'name', 'summary')}
-        for row in rows if row['kind'] in ('script', 'skill', 'workflow') and row['id'] in refs.get(row['kind'] + 's', [])]
-    draft = get_draft(owner_home, 'workflow', asset_id)
-    result['draft'] = {'exists': draft is not None}
-    if draft is not None:
-        result['draft'].update({key: draft.get(key) for key in ('updated_at', 'base_version')})
-    result['monitors'] = bound_monitors(owner_home, asset_id)
     return result
 
 

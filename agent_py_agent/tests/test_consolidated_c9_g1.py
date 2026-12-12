@@ -1798,15 +1798,6 @@ def test_review_close_marks_writer_closed_before_candidate_reset(tmp_path, monke
     assert _events(writer)[-1]["kind"] == "assistant_text_reset"
 
 
-@pytest.mark.parametrize("patch", [{"status": []}, {"duration_ms": True}, {"seq": -1}, {"next_step_ids": [1]}])
-def test_workflow_invalid_schema_is_ignored(tmp_path, patch):
-    writer = _stream(tmp_path)
-    writer.write_workflow_step_progress({"workflow_run_id": "run", "workflow_id": "workflow", "step_id": "step",
-        "name": "步骤", "status": "running", "duration_ms": 0, "description": "", "next_step_ids": [], "seq": 0,
-        **patch})
-    assert not writer.chunk_path.exists()
-
-
 def _commit(writer, text, call_id="call-current", boundary="terminal"):
     writer.commit_model_response(_payload([{"text": text}], call_id=call_id, boundary=boundary, final=text))
 
@@ -2083,25 +2074,6 @@ def test_text_delta_memory_budget_never_leaks_discarded_secret_suffix():
     assert all("text" not in row for row in buffer.finish("bounded-call"))
 
 
-def test_workflow_step_is_typed_redacted_monotonic_and_opt_in(tmp_path):
-    writer = _stream(tmp_path)
-    event = {"workflow_run_id": "workflow-run", "workflow_id": "workflow", "step_id": "step",
-             "name": "读取", "status": "running", "duration_ms": 0,
-             "description": "token=synthetic-private-workflow", "next_step_ids": ["next"], "seq": 1,
-             "private_unknown": "not-public"}
-    writer.write_workflow_step_progress(event)
-    writer.write_workflow_step_progress(event)
-    assert _read_public_progress_events(writer.chunk_path, 0)[0] == [{"kind": "process_settings", "verbose_level": "stream"}]
-    rows, cursor = _read_public_progress_events(writer.chunk_path, 0, include=frozenset({"workflow_step_progress"}))
-    assert cursor == 2 and len(rows) == 2 and rows[0] == {"kind": "process_settings", "verbose_level": "stream"}
-    assert rows[1]["kind"] == "workflow_step_progress" and rows[1]["step_id"] == "step" and "workflow_step" not in rows[1]
-    assert "synthetic-private" not in json.dumps(rows) and "private_unknown" not in rows[1]
-    writer.write_workflow_step_progress({**event, "seq": 2, "status": "succeeded"})
-    assert _read_public_progress_events(writer.chunk_path, cursor, include=frozenset({"workflow_step_progress"}))[0][0]["seq"] == 2
-
-
-
-
 def _w2_http(server, path, body=None, *, token=True):
     conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
     headers = {"Content-Type": "application/json"}
@@ -2187,34 +2159,6 @@ def test_progress_include_validation_and_kind_cannot_be_overridden(tmp_path):
         assert code == 200 and [event["kind"] for event in opted["events"]] == ["assistant_text_delta", "assistant_text_done", "tool_progress"]
         code, replay = _w2_http(server, f"/progress/{rid}?since={opted['next']}&include=assistant_text_delta")
         assert code == 200 and replay["events"] == [] and replay["next"] == opted["next"]
-    finally:
-        server.stop()
-
-
-def test_workflow_writer_to_http_opt_in_roundtrip(tmp_path):
-    server = _server(tmp_path)
-    server.start()
-    try:
-        code, receipt = _w2_http(server, "/ask", {"goal": "订阅步骤", "verbose_level": "stream"})
-        assert code == 202
-        request_id = receipt["request_id"]
-        writer = BufferedChunkStreamWriter(gateway_chunk_path(server.paths, request_id))
-        writer.set_verbose_level("stream")
-        event = {"workflow_run_id": "run-wire", "workflow_id": "workflow", "step_id": "read",
-                 "name": "读取", "status": "running", "duration_ms": 0, "description": "步骤说明",
-                 "next_step_ids": ["analyze"], "seq": 1, "private_unknown": "not-public"}
-        writer.write_workflow_step_progress(event)
-        writer.write_workflow_step_progress(event)
-        code, default = _w2_http(server, f"/progress/{request_id}")
-        assert code == 200 and default["events"] == [{"kind": "process_settings", "verbose_level": "stream"}] and default["next"] == 2
-        code, opted = _w2_http(server, f"/progress/{request_id}?include=workflow_step_progress")
-        assert code == 200
-        assert opted["events"] == [{"kind": "process_settings", "verbose_level": "stream"},
-                                   {**{key: value for key, value in event.items() if key != "private_unknown"},
-                                    "kind": "workflow_step_progress"}]
-        code, replay = _w2_http(server, f"/progress/{request_id}?include=workflow_step_progress&since={opted['next']}")
-        assert code == 200 and replay["events"] == [] and replay["next"] == opted["next"]
-        writer.close()
     finally:
         server.stop()
 
@@ -2453,25 +2397,3 @@ def test_backend_does_not_generically_retry_classified_rejection(monkeypatch):
     assert not gateway._should_retry_http_error(
         http_error({"message": MESSAGE}), 0, 3,
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

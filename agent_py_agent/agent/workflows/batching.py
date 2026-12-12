@@ -2,7 +2,6 @@
 
 import json
 import keyword
-import math
 import re
 from collections import OrderedDict
 from concurrent.futures import Future, wait
@@ -64,26 +63,6 @@ _FOREACH_ALLOWED_KEYS = frozenset({
 FOREACH_ERROR_POLICIES = ('fail_fast', 'continue', 'collect_errors')
 FOREACH_MODES = ('map', 'aggregate')
 _FOREACH_EXAMPLE = '{"from": "inputs.hosts", "batch_size": 10, "on_batch_error": "continue"}'
-
-
-# LLM: 与 validate_foreach 同源；只描述形状，不放宽引擎校验（范围上限等仍以引擎为准）。
-# 函数用途: 生成 workflows 工具 schema 里 foreach 对象的 JSON Schema，避免工具拒收引擎接受的字段。
-def foreach_input_schema():
-    return {'type': 'object',
-            'description': ('对集合分批执行本步骤：from 指向输入集合（如 inputs.hosts），batch_size 每批条数；单批失败的处理见 '
-                            'on_batch_error（默认 fail_fast），部分失败时运行记为失败并列出失败项。例: ' + _FOREACH_EXAMPLE),
-            'properties': {
-        'from': {'type': 'string', 'minLength': 3, 'maxLength': 512},
-        'batch_size': {'type': 'integer', 'minimum': 1, 'maximum': 500},
-        'max_parallel': {'type': 'integer', 'minimum': 1},
-        'concurrency': {'type': 'integer', 'minimum': 1},
-        'as': {'type': 'string', 'minLength': 1, 'maxLength': 64},
-        'max_batch_tokens': {'type': ['integer', 'null'], 'minimum': 1},
-        'on_batch_error': {'type': 'string', 'enum': list(FOREACH_ERROR_POLICIES)},
-        'on_item_error': {'type': 'string', 'enum': list(FOREACH_ERROR_POLICIES)},
-        'mode': {'type': 'string', 'enum': list(FOREACH_MODES)},
-        'item_id_key': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 128},
-    }, 'required': ['from'], 'additionalProperties': False}
 
 
 def _choice_error(field, value, choices):
@@ -493,20 +472,6 @@ def workflow_cancellation(parent=None):
         else:
             with source.register_callback(lambda: token.cancel(source.reason)):
                 yield token
-
-
-@contextmanager
-def bind_workflow_deadline(deadline):
-    """宿主传入绝对单调截止时间；子运行只能继承或缩短该预算。"""
-    if type(deadline) not in (int, float) or not math.isfinite(deadline):
-        raise ValueError('workflow deadline 必须是有限的 monotonic 时间')
-    inherited = current_workflow_deadline()
-    token = _WORKFLOW_DEADLINE.set(deadline if inherited is None else min(inherited, deadline))
-    try:
-        with workflow_cancellation():
-            yield
-    finally:
-        _WORKFLOW_DEADLINE.reset(token)
 
 
 def check_workflow_deadline():

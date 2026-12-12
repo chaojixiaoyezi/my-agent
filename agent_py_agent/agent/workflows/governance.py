@@ -172,62 +172,6 @@ class WorkflowGovernance:
         return self._reconcile(record, step, reference)
 
 
-def bind_workflow_tool_operation(store, run, step, call, operation, *, task_id, business_effect=None, source_operation=None):
-    """只在原 dispatcher 中把真实操作归属固定到当前步骤，不接纳工具正文中的身份。"""
-    if operation is None:
-        return
-    from ..local_storage.tool_operations import ToolOperationStateError
-    source_run, source_attempt, expected_key = call.run_id, call.attempt_id, call.idempotency_key
-    storage_tool_name = call.tool_name
-    reference = None
-    if isinstance(source_operation, dict) and 'operation_reference' in source_operation:
-        reference = ToolOperationReference.from_dict(source_operation['operation_reference'])
-        action = call.arguments.get('action')
-        if (reference is None or reference.display_name != call.tool_name or reference.domain != call.tool_name
-                or reference.action != (action if isinstance(action, str) else '')
-                or reference.operation_id != operation.operation_id or reference.args_hash != operation.args_hash):
-            raise WorkflowReconciliationRequired('operation_reference_mismatch')
-        storage_tool_name = reference.storage_tool_name
-    if business_effect is not None:
-        from ..contracts.idempotency import BusinessEffectIdentity
-        if (not isinstance(business_effect, BusinessEffectIdentity)
-                or business_effect.owner_id != run.owner_id or business_effect.task_id != task_id
-                or operation.operation_id != business_effect.operation_id
-                or not isinstance(source_operation, dict) or source_operation.get('idempotency_scope') != 'business'
-                or source_operation.get('operation_id') != operation.operation_id
-                or source_operation.get('task_id') != task_id):
-            raise WorkflowReconciliationRequired('business_operation_binding_mismatch')
-        source_run, source_attempt = source_operation.get('run_id'), source_operation.get('attempt_id')
-        expected_key = business_effect.key
-        if not source_run or not source_attempt:
-            raise WorkflowReconciliationRequired('business_operation_source_missing')
-    try:
-        original = store.get_tool_operation(owner_id=run.owner_id, run_id=source_run,
-            task_id=task_id, attempt_id=source_attempt, operation_id=operation.operation_id,
-            tool_name=storage_tool_name, args_hash=operation.args_hash)
-    except (ToolOperationStateError, OSError) as error:
-        # 业务体可能已经完成；绑定读取失败不能改签成可重试业务失败。旧结果保留且不授恢复权。
-        step.escalation_result['tool_operation_binding_error'] = type(error).__name__
-        return
-    if original is None:
-        return
-    if (original.idempotency_key != expected_key
-            or original.operation_id != operation.operation_id
-            or reference is not None and original.idempotency_namespace != reference.storage_namespace):
-        raise WorkflowReconciliationRequired('operation_binding_mismatch')
-    step.escalation_result['tool_operation_binding'] = {
-        'schema': 'workflow.tool-operation-binding.v1',
-        'workflow_run_id': run.workflow_run_id, 'step_id': step.step_id,
-        'effect_attempt_id': step.escalation_result.get('attempt_id', ''),
-        'execution_definition_ref': run.execution_definition_ref,
-        'owner_id': original.owner_id, 'run_id': original.run_id,
-        'task_id': original.task_id, 'attempt_id': original.attempt_id,
-        'operation_id': original.operation_id, 'tool_name': original.tool, 'call_id': call.call_id,
-        'args_hash': original.args_hash, 'idempotency_key': original.idempotency_key,
-        **({'operation_reference': reference.to_dict()} if reference is not None else {}),
-    }
-
-
 def tool_operation_receipt_matches(binding, receipt):
     """核对展示回执和存储绑定，旧记录沿用原来同名身份校验。"""
     if not isinstance(receipt, dict) or receipt.get('operation_id') != binding.get('operation_id'):

@@ -1061,34 +1061,6 @@ class WorkflowRunStore:
                     self._put_published_header(conn, data)
             return data['progress_seq'], data['revision']
 
-    def compare_review_dispatch_cursor(self, run, *, next_cursor):
-        """核对原候选所在的运行修订和旧游标，提交终态前缀或本批准入。"""
-        run_id = run.workflow_run_id
-        expected_cursor = run._review_dispatch_cursor
-        with self._lock(run_id, blocking=False):
-            with self._publication_reader(run_id) as conn:
-                data = self._published_header(conn, run_id, include_extras=False)
-                legacy = data is None
-                if legacy:
-                    data = self._read_legacy(run_id, 'run.json')
-                    cursor = data.get('review_dispatch_cursor')
-                else:
-                    row = conn.execute("SELECT body FROM publication_extras WHERE name='review_dispatch_cursor'").fetchone()
-                    cursor = json.loads(row[0]) if row else None
-            if (data.get('revision', 0) != run.revision or data.get('owner_id') != run.owner_id
-                    or data.get('workflow_run_id') != run_id or data.get('status') != 'failed'
-                    or data.get('failed_step_id') != run.failed_step_id or cursor != expected_cursor):
-                return False
-            if next_cursor != cursor:
-                if legacy:
-                    self._commit_run_data(run_id, {**data, 'review_dispatch_cursor': next_cursor})
-                else:
-                    with self._publication_writer(run_id) as conn:
-                        conn.execute("INSERT INTO publication_extras VALUES ('review_dispatch_cursor', ?) "
-                                     'ON CONFLICT(name) DO UPDATE SET body=excluded.body',
-                                     (self._encode_publication(next_cursor),))
-            return True
-
     # LLM: 准入回执附着原run，不更改run CAS或授予执行权；独立叶文件避免与已启动worker的步骤写回竞争。
     # 函数用途: 原run锁内保存一次可供同键重试读取的并发决策。
     def save_admission_receipt(self, workflow_run_id, receipt):
@@ -1098,16 +1070,6 @@ class WorkflowRunStore:
         with self._lock(workflow_run_id):
             self._read(workflow_run_id, 'run.json')
             _write_json(self.owner_home, ('data', 'workflow_runs', workflow_run_id, 'admission.json'), value)
-
-    # LLM: 仅读原run的说明性回执，缺失不推断准入或重建callback；终态仍只以原run.json为准。
-    # 函数用途: 为业务幂等命中恢复原并发回执。
-    def load_admission_receipt(self, workflow_run_id):
-        with self._lock(workflow_run_id):
-            self._read(workflow_run_id, 'run.json')
-            try:
-                return self._read(workflow_run_id, 'admission.json')
-            except FileNotFoundError:
-                return None
 
     def _concurrency_claim(self, lease):
         """精确比对原 run 的占位证明；私有元数据不推进业务 CAS。"""

@@ -30,7 +30,6 @@ from .descriptor import (
 )
 from .descriptor import execution_definition_ref as _asset_execution_definition_ref
 from .workflow_package_template import (
-    PackageWorkflowSource,
     WorkflowTemplateError,
 )
 
@@ -467,25 +466,15 @@ class WorkflowStore(_AssetStore):
 
     # LLM: 输入共用严格from_any，显式scope选写根；锁内CAS及宿主归属保护，普通metadata不能认领或撤销隐藏组合。
     # 函数用途: 创建或替换Owner/项目工作流，汇总引用并返回递增revision。
-    def save_workflow(self, definition, *, target_scope='owner', expected_revision=None, package_template_source=None):
+    def save_workflow(self, definition, *, target_scope='owner', expected_revision=None):
         definition = WorkflowDefinition.from_any(definition)
         target = self._target_store(target_scope)
-        if package_template_source is not None:
-            if target_scope != 'owner' or type(package_template_source) is not PackageWorkflowSource:
-                raise WorkflowTemplateError('WORKFLOW_TEMPLATE_SOURCE_HOST_ONLY')
-            package_template_source.require(self.owner_home, definition)
         with target._locked():
             old = target._get(definition.descriptor.id)
-            if package_template_source is not None and old is not None:
-                raise WorkflowTemplateError('WORKFLOW_TEMPLATE_TARGET_EXISTS',
-                    next_action='目标Owner工作流已存在，未覆盖；选择独立的新workflow_id后重新派生。')
             derived = definition.descriptor.metadata.get('derived_from')
-            if isinstance(derived, dict) and package_template_source is None and (
+            if isinstance(derived, dict) and (
                     old is None or old.descriptor.metadata.get('derived_from') != derived):
                 raise WorkflowTemplateError('WORKFLOW_TEMPLATE_SOURCE_HOST_ONLY')
-            if package_template_source is not None:
-                definition = replace(definition, descriptor=replace(definition.descriptor, metadata={
-                    **definition.descriptor.metadata, 'derived_from': package_template_source.provenance()}))
             next_asset_revision(old.descriptor.to_dict() if old else None, expected_revision)
             validate_definition_eligibility(definition)
             definition = register_workflow_output_contract(definition, old)
@@ -591,18 +580,6 @@ class WorkflowStore(_AssetStore):
             records = self._local_records(errors=errors, failed_ids=failed_ids)
         return self._merge_globals(records, errors=errors, failed_ids=failed_ids)
 
-    # LLM: 先验证权威定义再受控删除；不跟随目录或文件链接。
-    # 函数用途: 删除单个工作流目录，缺失返回False。
-    def delete_workflow(self, workflow_id):
-        safe_asset_id(workflow_id)
-        with self._locked():
-            definition = self._get(workflow_id)
-            if definition is None:
-                return False
-            if BUSINESS_WORKFLOW_METADATA in definition.descriptor.metadata:
-                raise PermissionError('WORKFLOW_BUSINESS_RECYCLE_REQUIRED')
-            return self._delete(workflow_id)
-
     def _delete(self, workflow_id):
         from ..workflows.reference_index import mark_pending, publish_committed
 
@@ -632,11 +609,6 @@ class WorkflowStore(_AssetStore):
     # 函数用途: 动态给现有工作流步骤挂载一个Skill。
     def attach_skill_to_step(self, workflow_id, step_id, skill_id):
         return self._change_skill_binding(workflow_id, step_id, skill_id, remove=False)
-
-    # LLM: 与attach共享原子读改写，不在工具层重建定义或覆盖其它步骤。
-    # 函数用途: 从指定分析或混合步骤解绑一个精确Skill引用。
-    def detach_skill_from_step(self, workflow_id, step_id, skill_id):
-        return self._change_skill_binding(workflow_id, step_id, skill_id, remove=True)
 
     # LLM: 在原根/集合锁内查模式、只替目标步重算refs；完全相同的绑定不写盘或推进revision，不接受裸路径。
     # 函数用途: 幂等执行Skill挂载或解绑，避免两个存储权威和丢更新。

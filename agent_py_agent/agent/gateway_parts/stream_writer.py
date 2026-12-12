@@ -227,7 +227,6 @@ class BufferedChunkStreamWriter(StreamLiveness):
     _thinking_emitted: bool = field(default=False, init=False)
     text_delta_holdback_chars: int = 256
     _text_delta: TextDeltaBuffer = field(init=False, repr=False)
-    _workflow_sequences: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     conversation_thread_id: str = field(default="", init=False)
     _conversation_identity: dict[str, object] = field(default_factory=dict, init=False, repr=False)
     _turn_credential_redaction: object | None = field(default=None, init=False, repr=False)
@@ -539,26 +538,6 @@ class BufferedChunkStreamWriter(StreamLiveness):
         if not self.rich_transcript and self._verbose_level != "full":
             progress.pop("output", None)
         self._write_event({"kind": "tool_progress", "text": legacy_text, "verbose_level": self._verbose_level, "progress": progress})
-
-    # LLM: 只接收 XC-1 的类型化字段；序号只供同工作流去重，不触发工作流执行或持久状态写入。
-    # 函数用途: 将真实工作流步骤写入现有流，公开 HTTP 默认仍不可见。
-    def write_workflow_step_progress(self, event: dict[str, object]) -> None:
-        from .stream_events import workflow_step_event
-
-        public = workflow_step_event(event)
-        if not public:
-            return
-        with self._commit_lock:
-            if getattr(self, "_liveness_closed", False):
-                return
-            run_id, seq = public["workflow_run_id"], public["seq"]
-            if seq <= self._workflow_sequences.get(run_id, -1):
-                return
-            if len(self._workflow_sequences) >= 64 and run_id not in self._workflow_sequences:
-                return
-            self._workflow_sequences[run_id] = seq
-            self._write_event({"kind": "workflow_step_progress", "verbose_level": self._verbose_level,
-                               "workflow_step": public})
 
     # LLM: 完整思考先排空增量并重置分段首块；全量净化及owner/thread归档沿原thinking_event，不改变模型状态。
     # 函数用途: 排空流式思考后发布完整公开思考和引用，不丢尾部或改变原预览限制。

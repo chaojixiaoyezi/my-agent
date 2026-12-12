@@ -6,7 +6,6 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 
@@ -17,51 +16,6 @@ from .governance import WorkflowEffectPhase, WorkflowOperationRecovery, workflow
 from .release_gate import WorkflowReleaseGate
 
 _WORKFLOW_AUTHOR = ContextVar('native_workflow_review_author', default=None)
-
-
-@contextmanager
-def workflow_review_author_scope(host, turn, *, authorize=None, workflow_run_id=""):
-    """原宿主轮只在本调用栈传递作者身份，退出即撤销，不扩大caller授权。"""
-    turn.require(host, turn.params)
-    if authorize is not None and (not callable(authorize) or not workflow_run_id
-            or workflow_run_id != turn.params.run_id):
-        raise ValueError('WORKFLOW_REVIEW_AUTHORIZER_SCOPE_INVALID')
-    entry = [host, turn.params, os.getpid(), threading.get_ident(), True]
-    token = _WORKFLOW_AUTHOR.set(entry) if authorize is None else None
-    def invoke(record, phase):
-        # 仅原栈签出的闭包运输同一轮事实；worker不复用线程绑定HostTurn句柄，
-        # 不复制Context，且每次仍由原操作库核真实run/attempt是否存活。
-        if (not entry[4] or entry[2] != os.getpid() or not turn.active
-                or turn.params is not entry[1]):
-            raise ValueError('原宿主执行轮已退出或被替换')
-        if (getattr(record, 'workflow_run_id', None) != workflow_run_id
-                or getattr(record, 'owner_id', None) != host.home_paths.owner_id):
-            # 子流程原生预检发生在自身host scope建立前；只复用父业务权限，
-            # 不运送审核作者。副作用阶段及任意其它run仍不能借用父闭包。
-            from .subworkflow_steps import _ACTIVE_SUBWORKFLOW_RUN_CHAIN
-            if (getattr(record, 'owner_id', None) == host.home_paths.owner_id
-                    and type(phase) is str and phase == 'preflight'
-                    and getattr(record, 'trigger_kind', None) == 'subworkflow'
-                    and getattr(record, 'parent_workflow_run_id', None) == workflow_run_id
-                    and _ACTIVE_SUBWORKFLOW_RUN_CHAIN.get()[-1:] == (workflow_run_id,)):
-                return authorize(record, phase)
-            raise PermissionError('WORKFLOW_REVIEW_AUTHORIZER_RUN_MISMATCH')
-        local = [host, entry[1], os.getpid(), threading.get_ident(), True, entry]
-        local_token = _WORKFLOW_AUTHOR.set(local)
-        try:
-            if not current_workflow_author(host):
-                raise PermissionError('WORKFLOW_REVIEW_AUTHOR_UNAVAILABLE')
-            return authorize(record, phase)
-        finally:
-            local[4] = False
-            _WORKFLOW_AUTHOR.reset(local_token)
-
-    try:
-        yield invoke if authorize is not None else None
-    finally:
-        entry[4] = False
-        if token is not None:
-            _WORKFLOW_AUTHOR.reset(token)
 
 
 class WorkflowReviewPending(WorkflowPolicyRefusal):
