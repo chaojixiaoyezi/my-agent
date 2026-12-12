@@ -9,7 +9,7 @@ import unicodedata
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import (
@@ -291,19 +291,6 @@ def get_draft(owner_home, kind, asset_id) -> dict | None:
     return draft
 
 
-# LLM: 无法确认时间或结构的对象保留，不把未知当过期。
-# 函数用途: 判定一个辅助对象是否超过TTL。
-def _expired(value, now, days):
-    if not isinstance(value, Mapping):
-        return False
-    timestamp = value.get('updated_at') or value.get('created_at') or value.get('recorded_at')
-    try:
-        instant = datetime.fromisoformat(_iso_time(timestamp)) if isinstance(timestamp, str) else None
-    except (ValueError, TypeError):
-        return False
-    return instant is not None and instant + timedelta(days=days) <= now
-
-
 
 # 资产辅助状态完整扫描后再次扫描的最小间隔秒数。
 _ASSET_AUXILIARY_PASS_INTERVAL_SECONDS = 3600.0
@@ -314,26 +301,9 @@ _AUXILIARY_READ_METER = ContextVar('asset_auxiliary_read_meter', default=None)
 
 # LLM: 辅助记录的路径及时间均是数据；缺失/未知schema/未知时间不产生删除授权。
 # 函数用途: 为一份辅助记录返回保留理由，None表示有明确到期事实。
-def _auxiliary_keep_reason(home, phase, kind, stem, value, now):
+def _auxiliary_keep_reason(stem, value, now):
     if not isinstance(value, dict):
         return 'unknown_schema'
-    if phase == 'requests':
-        if value.get('schema_version') != 'asset_evolution_request.v1' or value.get('run_id') != stem:
-            return 'unknown_schema'
-        if not value.get('result'):
-            return 'request_unprocessed'
-        return None if _expired(value, now, 14) else 'not_due'
-    if phase == 'drafts':
-        if (value.get('schema_version') != 'asset_draft.v1' or value.get('kind') != kind
-                or value.get('asset_id') != stem):
-            return 'unknown_schema'
-        if not _expired(value, now, 14):
-            return 'not_due'
-        return 'publication_pending' if _auxiliary_pending_exists(home, kind, stem) else None
-    if phase == 'candidates':
-        if value.get('schema_version') != 'asset_evolution_candidate.v1' or value.get('candidate_id') != stem:
-            return 'unknown_schema'
-        return None if _expired(value, now, 30) else 'not_due'
     if (value.get('status') != 'DRAFT' or value.get('proposal_id') != stem
             or type(value.get('revision')) is not int or value['revision'] < 1
             or not isinstance(value.get('family_fingerprint'), str)
@@ -347,21 +317,6 @@ def _auxiliary_keep_reason(home, phase, kind, stem, value, now):
         return 'unknown_schema'
 
 
-# LLM: 任意现存pending都只增加保护；无需解析JSON取得删除权，损坏/未知内容同样保留。
-# 函数用途: 用rooted只读FD检查pending存在性，避免旧读取器越过本片字节预算。
-def _auxiliary_pending_exists(home, kind, stem):
-    import os
-
-    from ..common.nofollow_fs import open_readonly_file_beneath
-
-    try:
-        descriptor = open_readonly_file_beneath(home, (*_HISTORY_PARTS, 'pending', kind, f'{stem}.json'))
-    except FileNotFoundError:
-        return False
-    os.close(descriptor)
-    return True
-
-
 # LLM: 仅追加有界相对路径错误；不暴露资产代码或异常正文。
 # 函数用途: 为资产维护回执追加一个错误。
 def _auxiliary_error(errors, code, parts=()):
@@ -373,62 +328,6 @@ def _auxiliary_error(errors, code, parts=()):
 # 函数用途: 累加保留或竞争原因。
 def _auxiliary_skip(receipt, reason):
     receipt['skipped'][reason] = receipt['skipped'].get(reason, 0) + 1
-
-
-def _auxiliary_window(home, cursor, budget, receipt):
-    from ..user_space.directory_paging import _native_directory_supported
-    from ..user_space.storage_lanes import lane_directory_entry
-
-    phase = cursor.get("phase", "requests")
-    kind = cursor.get("kind", "script")
-    if phase not in ("requests", "drafts", "candidates", "extractions") or kind not in _HISTORY_KINDS:
-        raise ValueError("invalid asset auxiliary cursor")
-    parts = (("data", "asset_extractions") if phase == "extractions" else
-             (*_HISTORY_PARTS, phase) if phase == "requests" else (*_HISTORY_PARTS, phase, kind))
-    if phase != "candidates":
-        return parts, False
-
-    asset_id = cursor.get("asset_id")
-    if asset_id is None:
-        if budget.exhausted(receipt["items"], receipt["bytes"]):
-            return None, False
-        # 有原生目录流时保持严格枚举；没有（如Windows）时走共享的有界便携重放，不让lane卡在首个阶段。
-        asset_id, resume, visited, complete = lane_directory_entry(
-            home, parts, cursor.get("parent_directory", {}), require_dir_fd=_native_directory_supported(),
-        )
-        receipt["items"] += visited
-        if complete:
-            return None, True
-        cursor["parent_directory"] = resume
-        if asset_id is None:
-            return None, False
-        try:
-            safe_asset_id(asset_id)
-            parent = _verify_directory_beneath(home, parts)
-            if not stat.S_ISDIR((parent / asset_id).lstat().st_mode):
-                raise ValueError("candidate member is not a directory")
-        except (ValueError, FileNotFoundError):
-            _auxiliary_skip(receipt, "unknown_schema")
-            return None, False
-        cursor.update(asset_id=asset_id, after=asset_id + "/")
-
-    safe_asset_id(asset_id)
-    return (*parts, asset_id), False
-
-
-# LLM: 只在集合已穷尽时前进阶段/种类；不更动既有history发布及blob算法。
-# 函数用途: 计算辅助通道的下一集合续点。
-def _auxiliary_next_cursor(cursor, now):
-    phase = cursor.get('phase', 'requests')
-    kind = cursor.get('kind', 'script')
-    if phase == 'requests':
-        return {'phase': 'drafts', 'kind': 'script', 'after': ''}, False
-    if phase in ('drafts', 'candidates'):
-        index = _HISTORY_KINDS.index(kind)
-        if index + 1 < len(_HISTORY_KINDS):
-            return {'phase': phase, 'kind': _HISTORY_KINDS[index + 1], 'after': ''}, False
-        return {'phase': 'candidates' if phase == 'drafts' else 'extractions', 'kind': 'script', 'after': ''}, False
-    return {'next_pass_at': now + _ASSET_AUXILIARY_PASS_INTERVAL_SECONDS}, True
 
 
 # LLM: 扫描和删除都校验真实普通单链接叶；仅批次首项可跨时间门，字节额度及身份门不放宽。
@@ -505,7 +404,9 @@ def _unlink_auxiliary_file(home, parts, identity, result, name):
 
 # LLM: 单次调用只持一把领域锁，复核/删除在run_write内；min_items仅放行首项时间门，锁及字节门不变。
 # 函数用途: 执行本片辅助JSON删除批次，不触及blob、版本或锁文件。
-def _retire_auxiliary_batch(home, phase, kind, due, now, budget, *, min_items: int = 0):
+def _retire_auxiliary_batch(home, due, now, budget, *, min_items: int = 0):
+    from .turn_extractor import retire_expired_extraction_draft
+
     result = {'decided': set(), 'deleted_items': 0, 'freed_bytes': 0, 'skipped': {}, 'errors': []}
     for index, item in enumerate(due):
         if index >= min_items and budget.remaining_ms() <= 0:
@@ -518,24 +419,7 @@ def _retire_auxiliary_batch(home, phase, kind, due, now, budget, *, min_items: i
             meter['allow_expired'] = index < min_items
         parts, stem = item['parts'], item['name'][:-5]
         try:
-            if phase == 'extractions':
-                from .turn_extractor import retire_expired_extraction_draft
-
-                freed = retire_expired_extraction_draft(home, stem, now=now, expected_revision=item['value']['revision'])
-            else:
-                lock = (_asset_lock(home, kind, stem, blocking=False) if phase == 'drafts'
-                        else locked_json_path(home.joinpath(*parts), blocking=False))
-                with lock:
-                    value, identity = _auxiliary_snapshot(home, parts, max_bytes=item['identity'][2])
-                    if value != item['value'] or identity != item['identity']:
-                        reason = 'identity_changed'
-                    else:
-                        reason = _auxiliary_keep_reason(home, phase, kind, stem, value, now)
-                    freed = 0
-                    if reason is None:
-                        _unlink_auxiliary_file(home, parts, identity, result, item['name'])
-                    else:
-                        result['skipped'][reason] = result['skipped'].get(reason, 0) + 1
+            freed = retire_expired_extraction_draft(home, stem, now=now, expected_revision=item['value']['revision'])
             if freed:
                 result['freed_bytes'] += freed
                 result['deleted_items'] += 1
@@ -560,7 +444,7 @@ def _retire_auxiliary_batch(home, phase, kind, due, now, budget, *, min_items: i
 
 
 # LLM: 入口接受冻结DTO；每片至多一次写提交，固定阶段游标不跳锁忙叶，pin每片只取一次并推进首项。
-# 函数用途: 分片清理已处理演进请求、过期草稿/候选和到期自动提炼草稿。
+# 只维护提炼草稿。旧阶段的目录游标不得用于其他目录。
 def _maintain_asset_auxiliary_slice(request) -> dict:
     from ..memory_store.retention_scan import current_retention_pins
     from ..user_space.directory_paging import _native_directory_supported
@@ -583,7 +467,10 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
         return receipt
     if cursor.get('next_pass_at', 0) > request.now:
         return receipt
-    if not any(key in cursor for key in ('directory', 'parent_directory', 'asset_id')):
+    if cursor.get('phase') != 'extractions':
+        cursor.clear()
+        cursor.update(phase='extractions', kind='script')
+    if 'directory' not in cursor:
         cursor.pop('after', None)
     cursor.setdefault('after', '')
     cursor['cycle_generation'] = generation
@@ -595,24 +482,24 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
     if budget.exhausted():
         return {**receipt, 'complete': False}
     try:
-        if not any(_real_directory(home, ('data', name)) for name in ('asset_evolution', 'asset_extractions')):
-            next_cursor, complete = _auxiliary_next_cursor({'phase': 'extractions'}, request.now)
+        parts = ('data', 'asset_extractions')
+        if not _real_directory(home, parts):
             generation = lane_cycle_generation(cursor, wrapped=True)
-            return {**receipt, 'cursor': {**next_cursor, 'cycle_generation': generation},
-                    'complete': complete, 'cycle_generation': generation}
-        parts, exhausted = _auxiliary_window(home, cursor, budget, receipt)
+            return {**receipt, 'cursor': {'next_pass_at': request.now + _ASSET_AUXILIARY_PASS_INTERVAL_SECONDS,
+                                         'cycle_generation': generation},
+                    'complete': True, 'cycle_generation': generation}
+        exhausted = False
     except (OSError, ValueError):
         _auxiliary_error(receipt['errors'], 'asset_auxiliary_unreadable')
         receipt.update(complete=False, deferred_reason='asset_auxiliary_unreadable')
         return validate_lane_receipt(receipt)
-    phase, kind = cursor.get('phase', 'requests'), cursor.get('kind', 'script')
     now = datetime.fromtimestamp(request.now, timezone.utc)
     due, decided, page = [], set(), []
     position = cursor.get('directory', {})
     # Older retry-only cursors restart from the first entry with a one-candidate budget.
     retry_candidate = isinstance(cursor.get('retry_name'), str) and bool(cursor['retry_name'])
     checked_candidate = False
-    while parts is not None and not budget.exhausted(receipt['items'], receipt['bytes']):
+    while not budget.exhausted(receipt['items'], receipt['bytes']):
         if due and budget.remaining_ms() <= STORAGE_LANE_SLICE_MS / 2:
             break
         if retry_candidate and checked_candidate:
@@ -628,11 +515,10 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
         receipt['items'] += visited
         identity = position.get('directory_identity')
         if identity and cursor.get('directory', {}).get('directory_identity') != identity:
-            # Bind the start checkpoint to this phase's actual directory before any decision.
-            cursor.update(phase=phase, kind=kind, directory={'directory_identity': identity})
+            cursor.update(directory={'directory_identity': identity})
         if exhausted:
             break
-        if name is None or not name.endswith('.json') or (phase == 'extractions' and not name.startswith('exp_')):
+        if name is None or not name.endswith('.json') or not name.startswith('exp_'):
             page.append((None, position))
             continue
         page.append((name, position))
@@ -645,11 +531,9 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
             value, identity = _auxiliary_snapshot(home, leaf_parts,
                                                   max_bytes=min(budget.max_bytes // 2, budget.max_bytes - receipt['bytes']))
             receipt['bytes'] += identity[2]
-            reason = _auxiliary_keep_reason(home, phase, kind, stem, value, now)
+            reason = _auxiliary_keep_reason(stem, value, now)
             if reason:
                 _auxiliary_skip(receipt, reason)
-                if reason == 'publication_pending':
-                    receipt['protected'] += 1
                 decided.add(name)
             else:
                 due.append({'parts': leaf_parts, 'name': name, 'value': value, 'identity': identity})
@@ -693,7 +577,7 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
         def retire():
             token = _AUXILIARY_READ_METER.set(meter)
             try:
-                return _retire_auxiliary_batch(home, phase, kind, eligible, now, budget, min_items=1)
+                return _retire_auxiliary_batch(home, eligible, now, budget, min_items=1)
             finally:
                 if meter is not None:
                     meter.pop('allow_expired', None)
@@ -713,20 +597,14 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
             break
         cursor['directory'] = resume
         if name is not None:
-            cursor['after'] = (cursor['asset_id'] + '/' if phase == 'candidates' else '') + name
+            cursor['after'] = name
     exhausted = exhausted and all(name is None or name in decided for name, _ in page)
     receipt['complete'] = False
     cursor.pop('retry_name', None)
     if exhausted:
-        if phase == 'candidates' and 'asset_id' in cursor:
-            cursor['after'] = cursor.pop('asset_id')
-            cursor.pop('directory', None)
-        else:
-            next_cursor, complete = _auxiliary_next_cursor(cursor, request.now)
-            if complete:
-                generation = lane_cycle_generation(cursor, wrapped=True)
-            receipt.update(cursor={**next_cursor, 'cycle_generation': generation}, complete=complete,
-                           cycle_generation=generation)
+        generation = lane_cycle_generation(cursor, wrapped=True)
+        receipt.update(cursor={'next_pass_at': request.now + _ASSET_AUXILIARY_PASS_INTERVAL_SECONDS,
+                               'cycle_generation': generation}, complete=True, cycle_generation=generation)
     receipt['backlog'] = sum(item['name'] not in decided for item in due)
     pending = [item['name'] for item in due if item['name'] not in decided]
     if pending and (budget.remaining_ms() <= 0 or receipt.get('deferred_reason') == 'budget_exhausted'):

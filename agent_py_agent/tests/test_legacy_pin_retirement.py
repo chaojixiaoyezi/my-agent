@@ -155,3 +155,49 @@ def test_disabled_evolution_request_stays_out_of_skill_fifo(home):
     assert store.pending_requests(refill=True, include_overflow=True) == [live]
     assert store.read_request(live)["request_key"] == "2" * 16
     assert old.read_bytes() == original
+
+
+def test_retired_gc_cursors_cannot_delete_evolution_files(home):
+    from datetime import datetime, timezone
+
+    from agent_py_agent.agent.assets.revision_history import maintain_asset_auxiliary_lane
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
+    from agent_py_agent.agent.user_space.storage_lanes import (
+        StorageLaneBudget,
+        StorageLaneRequest,
+        validate_lane_receipt,
+    )
+
+    paths = ensure_my_agent_home(home / "test")
+    if home.name != "main":
+        identity = OwnerIdentity.provider_user("feishu", home.name)
+        paths = home_paths_with_owner(paths, ensure_owner_home(paths.root, identity))
+    root = paths.owner_home_dir / "data/asset_evolution"
+    files = {
+        "requests/old.json": {"schema_version": "asset_evolution_request.v1", "run_id": "old", "result": {"status": "done"}},
+        "drafts/script/old.json": {"schema_version": "asset_draft.v1", "asset_id": "old", "kind": "script"},
+        "candidates/script/old/old.json": {"schema_version": "asset_evolution_candidate.v1", "candidate_id": "old"},
+    }
+    original = {root / name: _save(root / name, {**data, "created_at": "2020-01-01T00:00:00Z"})
+                for name, data in files.items()}
+    for phase in ("requests", "drafts", "candidates"):
+        cursor = {"phase": phase, "kind": "script", "after": ""}
+        # 首片可能仅够加载维护依赖，按实际回执续扫，不能因旧游标重入历史目录。
+        for _ in range(3):
+            request = StorageLaneRequest("asset_auxiliary", paths, datetime.now(timezone.utc).timestamp(), cursor,
+                                         StorageLaneBudget(128, None, None), False, False, None, None)
+            result = validate_lane_receipt(maintain_asset_auxiliary_lane(request))
+            assert result["items"] == result["bytes"] == result["deleted_items"] == 0
+            assert not result["errors"]
+            if result["complete"]:
+                break
+            cursor = result["cursor"]
+            assert cursor["phase"] == "extractions"
+        else:
+            pytest.fail("旧维护游标没有退出")
+    assert all(path.read_bytes() == body for path, body in original.items())
