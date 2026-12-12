@@ -45,7 +45,11 @@ from ..common.credential_artifact_paths import (
     is_blocked_credential_debug_path,
     path_contains_credential_echo,
 )
-from ..common.log_redaction import redact_sensitive_output_text, redact_sensitive_value
+from ..common.log_redaction import (
+    read_redacted_output_window,
+    redact_sensitive_output_text,
+    redact_sensitive_value,
+)
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
@@ -1242,30 +1246,35 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
             # 排队等名额就耗尽了期限：进程没有启动，按未启动的超时交回（started 保持未置位）。
             capture['error_code'] = 'SCRIPT_TIMEOUT'
             return None, '', f'timeout waiting for subprocess admission ({exc})', 'SCRIPT_TIMEOUT', {}
+        stdout_size = os.fstat(stdout.fileno()).st_size
         stderr_size = os.fstat(stderr.fileno()).st_size
-        if os.fstat(stdout.fileno()).st_size + stderr_size > MAX_OUTPUT_BYTES:
+        if stdout_size + stderr_size > MAX_OUTPUT_BYTES:
             error = error or 'SCRIPT_OUTPUT_LIMIT'
         capture['error_code'] = error
-        stdout.seek(0)
-        raw_out = stdout.read(MAX_OUTPUT_BYTES)
-        # 预算内保留完整上下文，脱敏后再分别截取首尾，避免把跨截断点的凭据拆开。
-        # 超限进程也只从文件末尾回读至多一个输出预算。
-        stderr.seek(max(0, stderr_size - MAX_OUTPUT_BYTES))
-        raw_err = stderr.read(MAX_OUTPUT_BYTES)
-        if cred_redaction is not None:
-            from ..tooling.host_output_redaction import HostOutputStreamRedactor
+        secrets = cred_redaction.snapshot.secret_values if cred_redaction is not None else ()
+        if max(stdout_size, stderr_size) > MAX_OUTPUT_BYTES:
+            from ..tooling.host_output_redaction import credential_echo_variants
 
-            out_redactor = HostOutputStreamRedactor(secret_values=cred_redaction.snapshot.secret_values)
-            err_redactor = HostOutputStreamRedactor(secret_values=cred_redaction.snapshot.secret_values)
-            raw_out = out_redactor.feed(raw_out) + out_redactor.finish()
-            raw_err = err_redactor.feed(raw_err) + err_redactor.finish()
-        return (
-            process.returncode,
-            raw_out.decode('utf-8', 'replace'),
-            raw_err.decode('utf-8', 'replace'),
-            error,
-            cleanup,
-        )
+            # 携卡快照已有编码变体，宿主配置和旧脚本的数据源另存原值。
+            raw_values = set(secrets).difference(getattr(secrets, 'credential_values', ()))
+            raw_values.update(capture.get('datasource_secrets', ()))
+            secrets = (*secrets, *raw_values, *credential_echo_variants(raw_values))
+
+        def read_output(stream, size, *, limit=MAX_OUTPUT_BYTES, tail=False):
+            raw = read_redacted_output_window(stream, size=size, limit=limit, tail=tail, secret_values=secrets)
+            if cred_redaction is not None:
+                from ..tooling.host_output_redaction import HostOutputStreamRedactor
+
+                redactor = HostOutputStreamRedactor(secret_values=cred_redaction.snapshot.secret_values)
+                raw = redactor.feed(raw) + redactor.finish()
+            return raw.decode('utf-8', 'replace')
+
+        out = read_output(stdout, stdout_size)
+        if stderr_size > MAX_OUTPUT_BYTES:
+            # 首尾分别脱敏，避免中段被省略后拼出伪造的上下文。UTF-8 每个字符至多四字节。
+            capture['stderr_head'] = read_output(stderr, stderr_size, limit=PREVIEW_CHARS * 4)
+        err = read_output(stderr, stderr_size, tail=True)
+        return process.returncode, out, err, error, cleanup
 
 
 # LLM: 解析前限制 JSON 结构深度，忽略字符串中的括号；不依赖解释器不稳定的 C 栈上限。
@@ -1540,7 +1549,7 @@ print(body)
     result = subprocess.run([executable, '-I', '-B', '-S', '-c', probe, str(Path(__file__).resolve().parents[3])],
         env={'PATH': os.defpath}, capture_output=True, timeout=10, check=False)
     if result.returncode or len(result.stdout) > 65536:
-        summary = redact_sensitive_value(result.stderr.decode('utf-8', errors='replace')[-512:])
+        summary = redact_sensitive_output_text(result.stderr.decode('utf-8', errors='replace'))[-512:]
         raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SDK_NATIVE_DEPENDENCIES_UNAVAILABLE '
             f'returncode={result.returncode} stdout_bytes={len(result.stdout)} stderr={summary}; '
             '脚本未启动，请核实隔离Python解释器可导入当前SDK，禁止扩大读取根后盲目重试')
@@ -2201,8 +2210,11 @@ class ScriptRunner:
                     stderr += '\n归档清理失败: ' + str(exc)
         if cleanup:
             stderr += '\n进程组清理失败: ' + cleanup['message']
-        output, stdout, stderr, cleanup, execution_error, inputs, sources, teardown = redact_datasource_values(
-            [output, stdout, stderr, cleanup, execution_error, inputs, sources, teardown], capture.get('datasource_secrets', ()))
+        # 后置检查可能已撤回进程输出并换成宿主诊断，不能再从旁路带回原首段。
+        stderr_head = capture.get('stderr_head') if not execution_error and error == capture.get('error_code') else None
+        output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown = redact_datasource_values(
+            [output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown],
+            capture.get('datasource_secrets', ()))
         if has_cred:
             for lease in cred_leases:
                 turn_red = getattr(lease.credential_use, 'turn_redaction', None)
@@ -2210,6 +2222,8 @@ class ScriptRunner:
                     output = turn_red.redact_value(output)
                     stdout = turn_red.public_text(stdout)
                     stderr = turn_red.public_text(stderr)
+                    if stderr_head is not None:
+                        stderr_head = turn_red.public_text(stderr_head)
                     cleanup = turn_red.redact_value(cleanup)
                     execution_error = turn_red.redact_value(execution_error)
                     teardown = turn_red.redact_value(teardown)
@@ -2218,6 +2232,9 @@ class ScriptRunner:
                     delivery_receipts = list(turn_red.redact_value(delivery_receipts))
         if stderr and not has_cred:
             stderr = redact_sensitive_output_text(stderr)
+        if stderr_head is not None and not has_cred:
+            stderr_head = redact_sensitive_output_text(stderr_head)
+        stderr_preview = (stderr if stderr_head is None else stderr_head)[:PREVIEW_CHARS]
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
         # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
         #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。
@@ -2228,7 +2245,7 @@ class ScriptRunner:
             delivery_unverified=bool(delivery_receipts) or delivery_unverified,
         ) if capture.get('started') and error else ('', '')
         context = {'script_id': script_id, 'error_code': error, 'exit_code': exit_code,
-                   'stderr_preview': stderr[:PREVIEW_CHARS], 'stdout_tail': stdout[-PREVIEW_CHARS:],
+                   'stderr_preview': stderr_preview, 'stdout_tail': stdout[-PREVIEW_CHARS:],
                    'stderr_tail': stderr[-PREVIEW_CHARS:], 'input_payload': inputs, 'data_sources': sources, 'inputs': inputs,
                    'io_contract': metadata.get('io_contract', {})}
         if cleanup:
@@ -2244,7 +2261,7 @@ class ScriptRunner:
         if effect_basis:
             context.update(effect_basis=effect_basis, script_effects=effects)
         result = ScriptExecutionResult(script_id, not error, exit_code, elapsed, started_at, ended_at,
-                                       output, stdout[:PREVIEW_CHARS], stderr[:PREVIEW_CHARS], error,
+                                       output, stdout[:PREVIEW_CHARS], stderr_preview, error,
                                        bool(error), redact_sensitive_value(context) if error else {})
         result.phase = capture['phase'] if error else 'terminal'
         result.effect_outcome = failure_outcome if capture.get('started') and error else (
