@@ -81,7 +81,6 @@ def v2_action_specs():
         _spec("recorder.sessions.compile", "write", "recorder.control assets.write", closed(recording, {
               **workspace, "scope": target["scope"], "script_id": id_schema(), "title": text(120),
               "parameter_overrides": {"type": "object"}, "save_to_store": {"type": "boolean", "default": False},
-              "generate_workflow": {"type": "boolean", "default": False},
               "generate_skill": {"type": "boolean", "default": False}}), "recording workspace asset"),
         _spec("processes.background.list", "read", "tasks.read",
               closed({}, {**thread, "active_only": {"type": "boolean", "default": False}}), "thread_if_present process"),

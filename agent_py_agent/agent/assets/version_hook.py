@@ -6,11 +6,9 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from hashlib import sha256
-from pathlib import Path
 
 from . import revision_history as history
-from .version_diff import script_diff, single_line, workflow_diff
+from .version_diff import script_diff, single_line
 
 _VERSION_OPERATION = ContextVar('asset_version_operation', default=None)
 
@@ -27,43 +25,6 @@ def version_operation(*, summary_line='', restored_from=None):
         _VERSION_OPERATION.reset(token)
 
 
-# LLM: 入口只接load_snapshot选定记录，复核原记录和全部依赖blob；覆盖仅在同Owner同资产保存栈内有效。
-# 函数用途: 将选中发布记录的完整依赖带到原Store提交钩子。
-@contextmanager
-def restoring_snapshot(owner_home, record):
-    selected = history.get_version(owner_home, 'workflow', record['asset_id'], record['version'])
-    if selected != record or record.get('kind') != 'workflow':
-        raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-    payload = _version_payload(owner_home, record)
-    pins = deepcopy(record.get('pins'))
-    if not isinstance(pins, dict) or any(not isinstance(pins.get(key), dict) for key in ('scripts', 'skills', 'workflows')):
-        raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-    for group, kind in (('scripts', 'script'), ('skills', 'skill'), ('workflows', 'workflow')):
-        for asset_id, pin in pins[group].items():
-            if not isinstance(pin, dict) or type(pin.get('version')) is not int:
-                raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-            dependency = history.get_version(owner_home, kind, asset_id, pin['version'])
-            _version_payload(owner_home, dependency)
-            if kind == 'script' and any(pin.get(key) != dependency.get(key)
-                    for key in ('code_sha256', 'execution_definition_ref')):
-                raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-    if any(step.get('script_id') and step['script_id'] not in pins['scripts'] for step in payload.get('steps', [])):
-        raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-    state = _VERSION_OPERATION.get()
-    if state is None:
-        raise RuntimeError('restoration requires a version operation')
-    previous = state.get('restoration')
-    state['restoration'] = {'owner_home': str(Path(owner_home).absolute()), 'asset_id': record['asset_id'],
-                            'pins': pins, 'version': record['version']}
-    try:
-        yield
-    finally:
-        if previous is None:
-            state.pop('restoration', None)
-        else:
-            state['restoration'] = previous
-
-
 # LLM: 过滤只发生于历史快照；不修改传入payload或资产目录内容。
 # 函数用途: 去掉宿主私有运行摘要凭据。
 def _payload(payload):
@@ -74,23 +35,21 @@ def _payload(payload):
     return result
 
 
-# LLM: 只处理可写Owner脚本/工作流；global/admin及workspace都不产生Owner历史。
+# LLM: 只处理可写Owner脚本；global/admin及workspace都不产生Owner历史。
 # 函数用途: 判定当前Store是否接版本钩子。
 def _eligible(store):
-    return (store.collection in ('scripts', 'workflows') and not store._read_only
+    return (store.collection == 'scripts' and not store._read_only
             and not store.is_admin and not getattr(store, '_scope_workspace', ''))
 
 
 # LLM: pre-image优先取同一事务已经冻结的旧文本；未修改叶才从当前Store读取。
-# 函数用途: 构造脚本代码或工作流侧文件快照。
+# 函数用途: 构造脚本代码快照。
 def _files(store, payload, texts):
-    name = payload['entrypoint'] if store.collection == 'scripts' else 'WORKFLOW.md'
+    name = payload['entrypoint']
     text = texts[name] if name in texts else store._text(payload['id'], name)
-    if store.collection == 'scripts':
-        if text is None:
-            raise FileNotFoundError('history script entrypoint missing')
-        return text.encode('utf-8'), {}
-    return None, {name: text} if text is not None else {}
+    if text is None:
+        raise FileNotFoundError('history script entrypoint missing')
+    return text.encode('utf-8'), {}
 
 
 # LLM: 只校验选中的不可变记录及其必要blob；不扫描历史目录，不读取当前资产代替历史。
@@ -110,94 +69,10 @@ def _version_payload(owner_home, record):
     return payload
 
 
-# LLM: 继承准确基础版本的全部pin；基础脚本必须仍有完整历史，不能改用当前代码或吞掉冲突。
-# 函数用途: 为组合发布恢复基础依赖与基础步骤身份。
-def _base_pins(store, payload):
-    pins = {'scripts': {}, 'skills': {}, 'workflows': {}}
-    base = payload.get('metadata', {}).get('base_workflow_pin')
-    if base is None:
-        return pins, {}
-    if not isinstance(base, dict) or base.get('id') == payload['id']:
-        raise ValueError('invalid base workflow pin')
-    record = history.get_version(store.owner_home, 'workflow', base.get('id'), base.get('version'))
-    definition = _version_payload(store.owner_home, record)
-    for kind in pins:
-        values = record.get('pins', {}).get(kind, {})
-        if not isinstance(values, dict):
-            raise ValueError('invalid published pins')
-        pins[kind] = deepcopy(values)
-    for script_id, pin in pins['scripts'].items():
-        script = history.get_version(store.owner_home, 'script', script_id, pin.get('version'))
-        _version_payload(store.owner_home, script)
-        if (script['code_sha256'] != pin.get('code_sha256') or pin.get('execution_definition_ref')
-                and pin['execution_definition_ref'] != script.get('execution_definition_ref')):
-            raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-    for workflow_id, pin in pins['workflows'].items():
-        _version_payload(store.owner_home, history.get_version(store.owner_home, 'workflow', workflow_id, pin.get('version')))
-    base_pin = {'version': base['version']}
-    if base['id'] in pins['workflows'] and pins['workflows'][base['id']] != base_pin:
-        raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-    pins['workflows'][base['id']] = base_pin
-    return pins, {step['step_id']: step['script_id'] for step in definition.get('steps', []) if step.get('script_id')}
-
-
-# LLM: 调用者已持原资产根锁，直接_get不重入；编号、SHA、执行引用始终来自同一已提交记录。
-# 函数用途: 冻结一个当前追加依赖，兼容无历史的旧脚本。
-def _current_script_pin(store, scripts, script_id):
-    current = scripts._get(script_id)
-    if current is None:
-        raise FileNotFoundError('referenced script missing')
-    code = current['code'].encode('utf-8')
-    definition = {key: value for key, value in current.items()
-                  if key not in ('code', 'entrypoint_path', 'execution_definition_ref')}
-    clean = _payload(definition)
-    record = history.find_version(store.owner_home, 'script', script_id, code_sha256=sha256(code).hexdigest(),
-                                  fingerprint=history.asset_fingerprint(payload=clean, code=code))
-    if record is None:
-        record = history.record_version(store.owner_home, 'script', script_id, payload=clean,
-            code=code, storage_revision=current['revision'], legacy=True,
-            execution_definition_ref=current['execution_definition_ref'], summary_line='旧资产快照')['record']
-    _version_payload(store.owner_home, record)
-    return {key: record[key] for key in ('version', 'code_sha256', 'execution_definition_ref')}
-
-
-# LLM: 基础步骤沿历史pin，追加步骤才读当前脚本；同ID不同不可变身份在发布前拒绝，每个当前依赖仅读一次。
-# 函数用途: 合并完整历史基础依赖和本次追加依赖，避免空pin或隐式换版。
-def _pins(store, payload, *, use_restoration=True):
-    from .script_store import ScriptStore
-
-    if store.collection != 'workflows':
-        return {'scripts': {}, 'skills': {}, 'workflows': {}}
-    restoration = (_VERSION_OPERATION.get() or {}).get('restoration') if use_restoration else None
-    if (restoration is not None and restoration['owner_home'] == str(store.owner_home.absolute())
-            and restoration['asset_id'] == payload['id']):
-        return deepcopy(restoration['pins'])
-    pins, base_steps = _base_pins(store, payload)
-    scripts, current = ScriptStore(store.owner_home), {}
-    for step in payload.get('steps', []):
-        script_id = step.get('script_id')
-        if not script_id:
-            continue
-        if base_steps.get(step['step_id']) == script_id:
-            if script_id not in pins['scripts']:
-                raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-            continue
-        if script_id not in current:
-            current[script_id] = _current_script_pin(store, scripts, script_id)
-        pin = current[script_id]
-        previous = pins['scripts'].get(script_id)
-        if previous is not None and any(previous.get(key) != pin[key] for key in ('version', 'code_sha256')):
-            raise history.AssetHistoryError('ASSET_VERSION_CONFLICT')
-        pins['scripts'].setdefault(script_id, pin)
-    return pins
-
-
 # LLM: 身份从快照本身计算，不把新定义的执行引用套到旧pre-image。
 # 函数用途: 取得该脚本或工作流快照的既有执行身份。
 def _reference(store, payload, code):
     from .descriptor import execution_definition_ref
-    if store.collection == 'workflows':
-        from .workflow_store import execution_definition_ref
     return execution_definition_ref(payload | ({'code': code.decode('utf-8')} if code is not None else {}))
 
 
@@ -217,10 +92,9 @@ def _snapshot(store, payload, texts, *, legacy=False, summary=''):
         # 组合Store的publication_pins来自原宿主校验，不是描述符metadata。
         supplied = getattr(store, 'publication_pins', None) if not legacy else None
         snapshot['pins'] = (deepcopy(supplied) if supplied is not None else
-            _pins(store, payload) if not legacy and state.get('restoration') else
             deepcopy(latest['pins']) if latest is not None and not latest.get('legacy')
             and latest['fingerprint'] == history.asset_fingerprint(payload=clean, code=code, side_files=sides)
-            else _pins(store, payload, use_restoration=not legacy))
+            else {'scripts': {}, 'skills': {}, 'workflows': {}})
     except Exception as exc:
         # 不完整依赖不授权改用将来的版本；保留准确正文和失败事实，不清除证据。
         snapshot['error_code'] = getattr(exc, 'code', 'TOOL_EXECUTION_FAILED')
@@ -309,8 +183,7 @@ def prepare_commit(store, payload, previous, updates):
     before = json.loads(previous[store.filename]) if previous.get(store.filename) is not None else None
     code, _ = _files(store, payload, updates)
     old_code, _ = _files(store, before, previous) if before is not None else (b'', {})
-    summary = (script_diff(before or {}, payload, previous_code=old_code or b'', current_code=code or b'')
-               if store.collection == 'scripts' else workflow_diff(before or {}, payload))['summary_line']
+    summary = script_diff(before or {}, payload, previous_code=old_code or b'', current_code=code or b'')['summary_line']
     snapshot = _snapshot(store, payload, updates, summary=summary)
     history.retain_publication(store.owner_home, store.collection[:-1], payload['id'], snapshot)
 

@@ -3,7 +3,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Any
 
@@ -61,6 +61,28 @@ class ScriptWorkContext:
                 'run_id': self.run_id, 'task_id': self.task_id,
                 'effective_path_scope': {key: [str(path) for path in roots]
                                          for key, roots in self.effective_path_scope.items()}}
+
+
+@dataclass(frozen=True)
+class DeliveryIntent:
+    """仅本地声明 requested；宿主退出校验和原投递账提交后才可能 accepted。"""
+
+    request_key: str
+    message: str = ''
+    output_refs: tuple[str, ...] = ()
+    status: str = field(default='requested', kw_only=True)
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.request_key, str) or not self.request_key.strip()
+                or self.request_key != self.request_key.strip() or len(self.request_key) > 256
+                or any(ord(c) < 32 for c in self.request_key) or not isinstance(self.message, str)
+                or not isinstance(self.output_refs, tuple) or self.status != 'requested'):
+            raise ScriptWorkContextError('SCRIPT_DELIVERY_REQUEST_INVALID')
+        for ref in self.output_refs:
+            if (not isinstance(ref, str) or not ref or ref != ref.strip() or any(ord(c) < 32 for c in ref)
+                    or Path(ref).is_absolute() or PureWindowsPath(ref).drive or ref.startswith(('~', '\\'))
+                    or '..' in ref.replace('\\', '/').split('/') or '://' in ref):
+                raise ScriptWorkContextError('SCRIPT_DELIVERY_REQUEST_INVALID')
 
 
 # LLM: 数据容器无执行副作用；归档引用为可选keyword-only字段，空值不进入旧JSON合同。

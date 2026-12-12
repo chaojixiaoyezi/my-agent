@@ -83,15 +83,17 @@ def capability_candidates(snapshot, skills, *, categories: list[str], skills_dis
 # LLM: 唯一来源是已授权 Store 列表的只读覆盖；不构造可写 Store、不调用 get、不读取代码或 WORKFLOW.md。
 #   RF-W5：走展示视图（committed_catalog_view），5 秒复核超龄或批量待提交时沿用最后提交行，方法目录不再随复核窗口
 #   时有时无（20-TUI 实测 system[1] 约六成轮次翻转）；某来源层完全冷态时补一条固定占位，has_methods 不因冷热翻转。
-#   执行权威不变：scripts/workflows 工具仍按严格 AssetCatalogStale 语义。
-# 函数用途: 按 workspace 优先列出脚本和工作流描述符，保留隐藏 composition 给纯树处理。
-def _stored_method_descriptors(owner_home, workspace_root=None, *, tools=('scripts', 'workflows')) -> list[dict]:
+#   执行权威不变：scripts 工具仍按严格 AssetCatalogStale 语义。
+# 函数用途: 按 workspace 优先列出脚本描述符。
+def _stored_method_descriptors(owner_home, workspace_root=None, *, tools=('scripts',)) -> list[dict]:
     from ..assets.workspace_assets import WorkspaceAssetOverlay
 
     overlay = WorkspaceAssetOverlay(workspace_root or None, owner_home=owner_home)
     rows = []
     for name in tools:
-        kind = 'script' if name == 'scripts' else 'workflow'
+        if name != 'scripts':
+            continue
+        kind = 'script'
         view, complete = overlay.committed_catalog_view(kind)
         rows.extend(view)
         if not complete:
@@ -261,9 +263,9 @@ def asset_cards_for_agent(agent, *, skill_snapshot=None, descriptors=None):
                if descriptors is None else descriptors)
     return [CapabilityCard(row['ref'], row['kind'], row['name'], row['description'], source=row['scope'],
                            metadata={**row, 'stable_id':row['ref'], 'next_read':{
-                               'tool':'scripts' if row['kind']=='script' else 'workflows',
+                               'tool':'scripts',
                                'arguments':{'action':'view', row['kind']+'_id':row['asset_id']}}})
-            for record in records if record.get('kind') in {'script', 'workflow'} and _visible_method(record)
+            for record in records if record.get('kind') == 'script' and _visible_method(record)
             for row in [_asset_candidate_row(record)]]
 
 
