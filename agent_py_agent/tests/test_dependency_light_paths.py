@@ -1,0 +1,18 @@
+"""用新解释器核验轻量调用不需要加载执行端，避免测试收集顺序掩盖回边。"""
+import subprocess
+import sys
+from textwrap import dedent
+
+import pytest
+
+
+@pytest.mark.parametrize(("module", "operation"), [
+    ("capability.session_search_tool", """
+        from agent_py_agent.agent.tooling.versioned_input_decoder import decode_tool_input
+        result = decode_tool_input("session_search", {"query": "q", "current_thread": True, "cursor": 2}, version=1)
+        assert result == ("session_search", {"query": "q", "mode": "thread_search"})
+    """),
+])
+def test_light_path_without_execution_module(module, operation):
+    script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
