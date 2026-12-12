@@ -1932,6 +1932,9 @@ class _SchedulerRunOperations:
             changed = update(job)
             store["jobs"][job_id] = {**job, 'attention': changed.get('attention'), 'version': int(job['version']) + 1}
             update_attention_due(store, store['jobs'][job_id], _now(now))
+            if store.get('health_dispatch') and len((changed.get('attention') or {}).get('notices', ())) < len(
+                    (job.get('attention') or {}).get('notices', ())):
+                _prune_notice_batches(store, _notice_batches(store), {})
             self._write_store_unlocked(store, admission)
             return store["jobs"][job_id]
 
@@ -2032,7 +2035,7 @@ class _SchedulerRunOperations:
             return frozen
 
     def record_owner_notice_results(self, frozen, status, now, *, expected_versions=None, member_routes=None):
-        from .monitor_attention import record_notice_results, route_notice_pending
+        from .monitor_attention import record_notice_results
 
         with self._mutation_scope() as (store, admission):
             batches = _notice_batches(store)
@@ -2057,16 +2060,7 @@ class _SchedulerRunOperations:
                 updated = record_notice_results(job, dict.fromkeys(ids, result), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)
-            # 已迁移的目的地不再拥有此成员。未核对或并发换版的其它成员仍保留原批次。
-            for route, batch in list(batches.items()):
-                if not any(r['status'] == 'pending' and r['notice_id'] in ids and route_notice_pending(r, route)
-                           for key, ids in batch['members'].items() if key not in checked_routes or route in checked_routes[key]
-                           for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
-                    del batches[route]
-            if batches:
-                store['health_dispatch'] = {'routes': batches}
-            else:
-                store.pop('health_dispatch', None)
+            _prune_notice_batches(store, batches, checked_routes)
             self._write_store_unlocked(store, admission)
 
     @property
@@ -4363,6 +4357,21 @@ class SchedulerCancelCleanupProof:
 def _notice_batches(store):
     dispatch = store.get('health_dispatch') or {}
     return {'': dispatch} if 'members' in dispatch else dict(dispatch.get('routes') or {})
+
+
+def _prune_notice_batches(store, batches, checked_routes):
+    from .monitor_attention import route_notice_pending
+
+    # 已迁移的目的地不再拥有此成员。未核对或并发换版的其它成员仍保留原批次。
+    for route, batch in list(batches.items()):
+        if not any(r['status'] == 'pending' and r['notice_id'] in ids and route_notice_pending(r, route)
+                   for key, ids in batch['members'].items() if key not in checked_routes or route in checked_routes[key]
+                   for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
+            del batches[route]
+    if batches:
+        store['health_dispatch'] = {'routes': batches}
+    else:
+        store.pop('health_dispatch', None)
 
 
 def owner_stopped_round(run):

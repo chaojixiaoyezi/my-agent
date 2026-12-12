@@ -144,3 +144,38 @@ def test_rotating_decision_routes_retires_stale_frozen_batches(tmp_path, owner):
     current, = snapshot['jobs'][key]['attention']['notices']
     assert set(current['route_receipts']) == {route}
     assert current['status'] == 'pending'
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_decision_retires_lost_target_when_primary_already_received(tmp_path, owner):
+    from agent_py_agent.agent.scheduler.delivery_policy import available_delivery_targets
+
+    agent, repo, job = _case(tmp_path, owner)
+    primary, target, spec = _destinations(agent, job)
+    store, home = agent.conversation_store, agent.home_paths
+    if owner == 'tui-local-main':
+        primary = store.threads.get_or_create({'channel': 'chat', 'channel_conversation_id': 'default',
+            'channel_user_id': 'local-agent', 'canonical_user_id': 'local-agent', 'owner_id': home.owner_id,
+            'owner_home': str(home.owner_home_dir)})
+    key = job['job_id']
+    main_id = next(r['binding_id'] for r in available_delivery_targets(agent) if r['thread_id'] == primary.thread_id)
+    targets = [spec, {'target_kind': 'channel_binding', 'binding_id': main_id}]
+    job = repo.update_job(key, patch={'delivery': {'mode': 'multi', 'targets': targets}}, expected_version=job['version'])
+    _enqueue(repo, job, 'decision', 100)
+    sent = []
+
+    def deliver(context, envelope):
+        sent.append(context.thread_id)
+        return SimpleNamespace(delivery_status='sent' if context.thread_id == primary.thread_id else 'failed')
+
+    agent.delivery_service.deliver = deliver
+    _flush(agent, job, 'decision', 100)
+    assert sorted(sent) == sorted([primary.thread_id, target.thread_id])
+    assert repo.get_job(key)['attention']['notices']
+    store.storage.thread_path(target.thread_id).unlink()
+    _flush(agent, job, 'decision', 161)
+    assert len(sent) == 2
+    snapshot = repo._store_snapshot()
+    assert not snapshot['jobs'][key]['attention']['notices']
+    assert key not in snapshot.get('health_due', {})
+    assert not snapshot.get('health_dispatch')
