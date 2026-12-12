@@ -141,19 +141,18 @@ class PluginPanelBoard:
         self._thread = threading.Thread(target=self._loop, name="tui-plugin-panels", daemon=True)
         self._thread.start()
 
-    # 最后一个面板关闭时在原条件锁内交还线程槽；并发重新打开会继续本轮或启动新线程。
+    # 最后一个面板关闭时停在原条件变量；再次打开和 TUI 退出都由同一条件通知。
     def _loop(self) -> None:
         while True:
             with self._condition:
-                if self._stopped() or not self._visible:
-                    self._thread = None
+                while not self._visible and not self._stopped():
+                    self._condition.wait()
+                if self._stopped():
                     return
             self.poll_once()
             with self._condition:
-                if self._stopped() or not self._visible:
-                    self._thread = None
-                    return
-                self._condition.wait(timeout=self._backoff)
+                if self._visible and not self._stopped():
+                    self._condition.wait(timeout=self._backoff)
 
     # 函数用途: 判断面板刷新是否应停止（显式关闭或 TUI 已退出）。
     def _stopped(self) -> bool:

@@ -773,6 +773,7 @@ def _assemble_tui_application(
         ),
     )
     app._my_agent_control_params = keybinding_params
+    app._my_agent_plugin_panels = parts.plugin_panels
     app._my_agent_model_float_container = model_host
     app._my_agent_model_menu_active = False
     _configure_escape_timeouts(app)

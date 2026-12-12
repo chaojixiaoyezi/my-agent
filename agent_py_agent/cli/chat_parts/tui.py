@@ -527,6 +527,9 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
 
     def stop_workers() -> None:
         params.jobs.shutdown()
+        panels = getattr(app, "_my_agent_plugin_panels", None)
+        if panels is not None:
+            panels.close()
 
     # LLM: worker 只能在 direct 模式立即启动，或在真实 Gateway readiness 成功后启动一次；排队输入可以等待但不能抢跑失败连接。
     # 函数用途: 幂等启动当前 TUI 的 worker 与刷新线程。
