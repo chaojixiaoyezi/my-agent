@@ -773,13 +773,13 @@ def _remove_due(home, db, row, unlink_guard, *, deadline):
         return True
 
 
-def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, skip=""):
-    # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进；skip 分片正在枚举时不删。
+def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, active_shard):
     _refresh_index_busy_timeout(db, deadline)
     row = db.execute("SELECT * FROM blobs WHERE legacy_at<=? AND packed_at<=? AND (legacy_at,sha256)>(?,?) "
-                     "AND substr(sha256,1,2)<>? ORDER BY legacy_at,sha256 LIMIT 1",
-                     (cutoff, cutoff, cursor.get("at", -1e100), cursor.get("digest", ""), skip)).fetchone()
-    if row is None:
+                     "ORDER BY legacy_at,sha256 LIMIT 1",
+                     (cutoff, cutoff, cursor.get("at", -1e100), cursor.get("digest", ""))).fetchone()
+    # 删除会移动目录枚举偏移。遇到正在枚举的分片就暂停本页，不能把游标推进到它之后。
+    if row is None or row["sha256"][:2] == active_shard:
         return None
     facts["scanned"] += 1
     successor = {"at": row["legacy_at"], "digest": row["sha256"]}
@@ -846,28 +846,28 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
             shard, cursor = start[0], json.loads(start[1])
             scan.valid &= start == (0, "{}")
             with _index(home, write=True, deadline=deadline) as db:
-                # 到期旧件不等整轮发现扫完：每片先用至多一半条数与时长删一页，发现总留另一半，不会饿死；
-                # 发现游标停在分片中途时不删该分片，免得移动其目录枚举偏移。
-                due = {} if allow_unlink and shard < 256 and max_entries > 1 else None
+                # 沿用旧版两种游标的字段。目录分页只读自己的续点，到期页与末尾清理共用同一索引位置。
+                due = {key: cursor.pop(key) for key in ("at", "digest") if key in cursor}
+                due_limit = max_entries // 2 if allow_unlink else 0
                 due_until = (time.monotonic() + deadline) / 2
-                skip = f"{shard:02x}" if cursor else ""
                 while facts["scanned"] < max_entries and time.monotonic() < deadline:
                     try:
-                        if due is not None and facts["scanned"] < max_entries // 2 and time.monotonic() < due_until:
-                            due = _expire(home, db, due, now - unlink_grace_seconds, facts, unlink_guard,
-                                          deadline=deadline, skip=skip)
-                        elif shard < 256:
-                            due = None
+                        # 发现期间每片最多用前半预算回收，剩余预算始终留给目录推进。
+                        if shard < 256 and (facts["scanned"] >= due_limit or time.monotonic() >= due_until):
                             shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts,
                                                       deadline=deadline, scan=scan)
+                            continue
+                        successor = (_expire(home, db, due, now - unlink_grace_seconds, facts, unlink_guard,
+                                             deadline=deadline, active_shard=f"{shard:02x}" if cursor else "")
+                                     if allow_unlink else None)
+                        if successor is not None:
+                            due = successor
+                        elif shard < 256:
+                            due_limit = 0
                         else:
-                            cursor = (_expire(home, db, cursor, now - unlink_grace_seconds, facts, unlink_guard,
-                                              deadline=deadline)
-                                      if allow_unlink else None)
-                            if cursor is None:
-                                shard, cursor = 0, {}
-                                facts["complete"] = True
-                                break
+                            shard, cursor, due = 0, {}, {}
+                            facts["complete"] = True
+                            break
                     except _WriterBusy:
                         facts["deferred_reason"] = "busy"
                         break
@@ -877,7 +877,7 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                         facts["deferred_reason"] = "busy"
                         break
                 # 切片到期也尝试发表已完成的游标，超预算时无等待。
-                saved = shard, json.dumps(cursor)
+                saved = shard, json.dumps(cursor | due)
                 if saved != start:
                     _refresh_index_busy_timeout(db, deadline)
                     with db:

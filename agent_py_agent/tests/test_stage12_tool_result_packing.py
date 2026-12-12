@@ -38,7 +38,7 @@ def legacy_path(home, blob):
     return home.joinpath(*blobs.legacy_parts(blob.digest))
 
 
-def legacy_batch():
+def legacy_batch(shard=0xab):
     # 刻意让一个分片跨过 4 KiB dirent 页，以捕获边遍历边删除导致的漏项。
     items = [body(i) for i in range(COUNT - 100)]
     prefix = b'{"output":"' + b'x' * 6000 + b'","result_envelope":{"i":'
@@ -48,7 +48,7 @@ def legacy_batch():
         digest = common.copy()
         suffix = str(index).encode() + b"}}"
         digest.update(suffix)
-        if digest.digest()[0] == 0xab:
+        if digest.digest()[0] == shard:
             result = json.loads(prefix + suffix)
             receipt, blob = blobs.externalize_tool_result(result)
             assert blob.digest == digest.hexdigest()
@@ -184,6 +184,56 @@ def test_legacy_pack_can_copy_while_hold_preserves_the_original(home, held_when_
     held = False
     assert cycle(home, packed_at + 8 * DAY, 7 * DAY, unlink_guard=guard)["unlinked"] == 1
     assert not path.exists()
+
+
+def test_legacy_due_cursor_advances_past_hold_during_discovery(home):
+    def write(blob):
+        path = legacy_path(home, blob)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob.data)
+        return path
+
+    now = time.time()
+    oldest = now - 9 * DAY
+    batch = legacy_batch(shard=0)
+    held = write(batch[0][2])
+    assert cycle(home, oldest, 7 * DAY)["packed"] == 1
+    # 让目录续点落在到期页的中间，后面还有其他分片的到期项。
+    later = [write(blob) for _, _, blob in batch[-100:] + batch[1:9]]
+    assert cycle(home, oldest + DAY, 7 * DAY)["packed"] == len(later)
+    fresh = [write(blob) for _, _, blob in batch[9:-100]]
+    fresh.extend(write(body(i)[2]) for i in range(COUNT, 2 * COUNT))
+    requests = []
+
+    @contextmanager
+    def guard(sealed_at):
+        requests.append(sealed_at)
+        yield sealed_at != oldest
+
+    index = home.joinpath(*blobs.SEGMENTS, "index.sqlite3")
+    # 每片最多处理 8 个到期项，必须跨页越过保全项，且不能等到分片 256 才删除。
+    for page in range(32):
+        facts = blobs.compact_legacy_tool_result_blobs_slice(
+            home, now=now, max_entries=16, max_ms=5000, unlink_guard=guard)
+        assert not facts["complete"] and facts["scanned"] <= 16
+        if page == 0:
+            with closing(sqlite3.connect(index)) as db:
+                shard, saved = db.execute("SELECT shard,cursor FROM migration").fetchone()
+            # 旧版直接把整个 JSON 交给目录分页，混合续点仍应从原偏移读完分片。
+            names, _, done = blobs.directory_page(
+                home, (*blobs.ROOT, "00"), json.loads(saved), COUNT, require_dir_fd=False)
+            assert shard == 0 and done
+            assert len(names) == len(list((index.parent.parent / "00").glob("*.json"))) - 8
+        if all(not path.exists() for path in later):
+            break
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute("SELECT shard FROM migration").fetchone()[0] < 256
+    assert requests == [oldest] + [oldest + DAY] * len(later)
+    assert all(not path.exists() for path in later)
+    assert cycle(home, now, 7 * DAY, unlink_guard=guard)["unlinked"] == 0
+    assert requests.count(oldest) == 1 and held.exists()
+    assert cycle(home, now, 7 * DAY)["unlinked"] == 1
+    assert not held.exists() and all(path.exists() for path in fresh)
 
 
 def test_legacy_pack_uses_later_discovery_time_for_inflight_grace_change(home, monkeypatch):
