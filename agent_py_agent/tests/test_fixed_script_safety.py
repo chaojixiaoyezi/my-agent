@@ -1,23 +1,16 @@
 """同一条固定脚本链覆盖普通 TUI 和飞书私聊的抽屉、诊断与旧输出合同。"""
 from __future__ import annotations
 
-import base64
 import json
 import secrets
 import shutil
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import quote, quote_plus
 
 import pytest
 
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-from agent_py_agent.agent.assets.delivery_sanitizer import (
-    datasource_secret_values,
-    sanitize_bundle_files,
-)
-from agent_py_agent.agent.assets.descriptor import AccessTarget, AssetDescriptor, DataSourceSpec
+from agent_py_agent.agent.assets.descriptor import AccessTarget, AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore, remove_script_drawer
 from agent_py_agent.agent.common.log_redaction import configured_secret_redaction
 from agent_py_agent.agent.scheduler.pre_script import observation_from_result, pre_script_block
@@ -163,105 +156,6 @@ def test_stderr_cut_keeps_head_and_tail_without_credential_suffix(space):
         "suffix_in_output": secret[16:] in result.output,
     }
     assert checks == {"head": True, "tail": True, "suffix_in_preview": False, "suffix_in_output": False}
-
-
-def _save_datasource_script(space, script_id, secret, code):
-    owner = Path(space.agent.home_paths.owner_home_dir)
-    DatasourceStore(owner).save_datasource(
-        {"datasource_id": "metrics", "kind": "sqlite", "title": "指标", "database_path": ":memory:"},
-        secret_payload={"password": secret},
-    )
-    source = DataSourceSpec(source_id="metrics", system="sqlite", query_scope={"access": "read"})
-    ScriptStore(owner).save_script(
-        AssetDescriptor(id=script_id, kind="script", name="诊断", data_sources=(source,),
-                        metadata={"effects": "read_only"}),
-        "import base64, json, os\n"
-        "from urllib.parse import quote, quote_plus\n"
-        "with open(os.environ['MY_AGENT_DATASOURCE_RUNTIME_MANIFEST']) as fh:\n"
-        "    value = json.load(fh)['bindings']['metrics']['secret']['password']\n"
-        + code,
-    )
-
-
-def test_datasource_echoes_in_tool_windows(space):
-    secret = secrets.token_hex(12) + ' /+"中\\' + secrets.token_hex(8)
-    encoded = base64.b64encode(secret.encode()).decode()
-    forms = {
-        "base64": encoded, "url": quote(secret, safe=""), "form": quote_plus(secret, safe=""),
-        "ascii_json": json.dumps(secret)[1:-1], "utf8_json": json.dumps(secret, ensure_ascii=False)[1:-1],
-    }
-    _save_datasource_script(space, "echo_windows", secret, f"""
-encoded = base64.b64encode(value.encode()).decode()
-line = '|'.join((encoded, quote(value, safe=''), quote_plus(value, safe=''),
-                 json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]))
-print('out', line)
-head = ('begin ' + line + '\\n').ljust({script_runner.PREVIEW_CHARS} - len(encoded)//2, '.') + encoded
-padding = ('d' * 4095 + '\\n') * ({script_runner.MAX_OUTPUT_BYTES} // 4096 + 1)
-os.write(2, (head + '\\n' + padding + 'final ' + line + '\\n').encode())
-""")
-    result = _tool(space, "scripts", {"action": "run", "script_id": "echo_windows"})
-    receipt = json.loads(result.output)
-    assert not result.ok and result.error_code == "SCRIPT_OUTPUT_LIMIT" and receipt["started"]
-    preview = receipt["escalation_context"]["stderr_preview"]
-    tail = receipt["stderr_tail"]
-    windows = {"preview": preview, "tail": tail, "stdout": receipt["stdout"], "tool": result.output}
-    leaks = {where: {name: value in text or json.dumps(value, ensure_ascii=False)[1:-1] in text
-                     for name, value in forms.items()} for where, text in windows.items()}
-    assert leaks == {where: dict.fromkeys(forms, False) for where in windows}
-    masked = "|".join(["<redacted>"] * len(forms))
-    intact = (preview.startswith("begin " + masked + "\n") and tail.endswith("final " + masked + "\n")
-              and receipt["stdout"].strip() == "out " + masked)
-    assert intact
-    split_leak = encoded[:len(encoded)//2] in preview or encoded[:len(encoded)//2] in result.output
-    assert not split_leak
-
-
-def test_datasource_only_drawer_quarantine(space):
-    secret = secrets.token_hex(20)
-    _save_datasource_script(space, "cache_state", secret, """
-from pathlib import Path
-Path('cache').write_bytes(base64.b64encode(value.encode()))
-Path('cursor').write_text('safe')
-print('withdrawn')
-""")
-    result = _tool(space, "scripts", {"action": "run", "script_id": "cache_state"})
-    receipt = json.loads(result.output)
-    drawer = Path(space.agent.home_paths.owner_home_dir) / "script_data" / "cache_state"
-    assert receipt["started"] and receipt["exit_code"] == 0
-    assert not result.ok and receipt["error_code"] == "SCRIPT_DRAWER_CREDENTIAL_QUARANTINED"
-    assert not (drawer / "cache").exists() and (drawer / "cursor").read_text() == "safe"
-    withdrawn = "withdrawn" not in result.output
-    assert withdrawn
-
-
-def test_encoded_datasource_in_spec_and_export(tmp_path):
-    secret = secrets.token_hex(16)
-    encoded = base64.b64encode(secret.encode()).decode()
-    summary = DatasourceStore(tmp_path).save_datasource(
-        {"datasource_id": "metrics", "kind": "sqlite", "title": "指标", "database_path": ":memory:",
-         "options": {encoded: [encoded]}}, secret_payload={"password": secret},
-    )
-    exported = sanitize_bundle_files({"note.txt": encoded.encode()}, owner_home=tmp_path,
-                                     extra_secrets=datasource_secret_values(tmp_path),
-                                     allow_secret_placeholder_replace=True)
-    checks = {"spec": summary["options"] == {"<redacted>": ["<redacted>"]},
-              "export": encoded.encode() not in exported["note.txt"]}
-    assert checks == {"spec": True, "export": True}
-
-
-def test_stdout_cut_hides_encoded_datasource_prefix(space):
-    owner = Path(space.agent.home_paths.owner_home_dir)
-    secret = secrets.token_hex(8) + "中" * 12
-    _save_datasource_script(
-        space, "burst_out", secret,
-        f"pad = {script_runner.MAX_OUTPUT_BYTES} - 16\n"
-        "os.write(1, b'begin\\n'.ljust(pad, b'.') + quote(value, safe='').encode())\n",
-    )
-    result = script_runner.ScriptRunner(owner).run_script("burst_out")
-    assert result.error_code == "SCRIPT_OUTPUT_LIMIT"
-    assert result.full_stdout.startswith("begin\n")
-    leaked = secret[:16] in result.full_stdout or secret[:16] in result.escalation_context["stdout_tail"]
-    assert not leaked
 
 
 def test_sdk_probe_redacts_before_stderr_cut(monkeypatch):

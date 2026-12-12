@@ -18,7 +18,7 @@ from ..capability.skills import split_skill_frontmatter
 from ..common.nofollow_fs import list_names_beneath, open_directory_beneath, read_bytes_beneath
 from . import canonical_skill_name, safe_asset_id, skill_asset_id
 from .delivery_contracts import MAX_BUNDLE_BYTES, AssetDeliveryError
-from .delivery_sanitizer import datasource_secret_values, sanitize_bundle_files
+from .delivery_sanitizer import sanitize_bundle_files
 from .descriptor import AssetDescriptor, AssetRefs, RuntimeSummary
 from .topology import AssetClosureError, extract_asset_closure
 from .workflow_store import WorkflowDefinition, with_workflow_step_refs
@@ -245,7 +245,7 @@ def snapshot_delivery_bundle(home, root_kind, root_id, *, include_dependencies=T
             for name, content in _raw_files(home, record).items()}
         if sum(map(len, raw.values())) > MAX_BUNDLE_BYTES:
             raise AssetDeliveryError('ASSET_DELIVERY_QUOTA_EXCEEDED', '投递包超过字节上限')
-        safe = sanitize_bundle_files(raw, owner_home=home, extra_secrets=datasource_secret_values(home),
+        safe = sanitize_bundle_files(raw, owner_home=home,
             allow_secret_placeholder_replace=allow_secret_placeholder_replace)
         exports = {}
         for record in selected:
@@ -270,15 +270,14 @@ def delivery_item_manifest(item, root_key):
         'descriptor': descriptor.to_dict(), 'files': files, 'content_sha256': content_hash}
 
 
-# LLM: 需求摘要仅展示ID/类型，不复制datasource/grant实体、不签发授权，风险按可执行资产保守分级。
+# LLM: 需求摘要仅展示ID/类型，不复制grant实体、不签发授权，风险按可执行资产保守分级。
 # 函数用途: 汇总接收方需要自己重绑定的资源和工具。
 def required_delivery_capabilities(items):
     descriptors = [item['descriptor'] for item in items]
-    sources = {(source.source_id, source.system) for descriptor in descriptors for source in descriptor.data_sources}
     tools = {tool for descriptor in descriptors for tool in descriptor.metadata.get('tools_required', ())}
     domains = {urlsplit(target.endpoint).hostname for descriptor in descriptors for target in descriptor.access_targets if '://' in target.endpoint}
     grants = {grant for item in items for grant in item.get('required_grants', ())}
-    return {'required_grants': sorted(grants), 'required_datasources': [{'source_id': key, 'system': system} for key, system in sorted(sources)],
+    return {'required_grants': sorted(grants),
         'required_tools': sorted(tools), 'external_domains': sorted(domain for domain in domains if domain),
         'estimated_risk_level': 'high' if any(row.kind == 'script' for row in descriptors) else 'medium' if any(row.kind in {'monitor', 'workflow'} for row in descriptors) else 'low'}
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2099,
+  "count": 2097,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1602,22 +1602,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "调度账本 store.json 读取的字节上限（x10 放大夹具约 350 KB）。"
-    },
-    {
-      "name": "_GATE_WAIT_SECONDS",
-      "file": "agent_py_agent/agent/assets/datasource_store.py",
-      "value": 30.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "物理库闸门等待上限 30 秒：切换等在途 SDK 写者收尾、写者等切换提交；超时明确失败，不无限占住宿主或脚本。"
-    },
-    {
-      "name": "_MAX_SPEC_LEAF_BYTES",
-      "file": "agent_py_agent/agent/assets/datasource_store.py",
-      "value": 1048576,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "写者复核读取的规格叶上限 1 MB：规格只含连接元数据，超限即视为绑定已变。"
     },
     {
       "name": "MAX_BUNDLE_BYTES",
