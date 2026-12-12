@@ -1195,3 +1195,34 @@ def test_stop_worker_bypasses_an_inflight_new_including_retry(tmp_path):
         for worker in (reconciler._worker, reconciler._settings_worker, getattr(reconciler, "_stop_worker", None)):
             if worker is not None:
                 worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("kind,command", [("model", "/model B"), ("effort", "/effort high")])
+def test_retried_text_setting_and_new_keep_session_order(tmp_path, kind, command):
+    session, saves = ["original"], []
+
+    def submit(entry):
+        if entry.command_kind == "new":
+            session.append("successor")
+        elif not entry.attempts:
+            return ConversationControlResult(kind, False, "忙", delivery_status="rejected",
+                                             error_code="GATEWAY_LOCK_BUSY", control_state="transport_unknown",
+                                             details={"effect_outcome": "not_started", "retryable": True})
+        else:
+            saves.append(session[-1])
+        return ConversationControlResult(entry.command_kind, True, "完成", control_state="completed")
+
+    worker = _reconciler(tmp_path, submit=submit, status=pytest.fail)
+    worker.enqueue(TuiControlOperationEntry("before", command, kind))
+    worker._reconcile_one(worker._read_entries()["before"])
+    worker.enqueue(TuiControlOperationEntry("switch", "/new", "new"))
+    worker.enqueue(TuiControlOperationEntry("after", command, kind))
+    worker.enqueue(TuiControlOperationEntry("stop", "/stop", "stop", expected_turn_id="original"))
+    assert [row.message_id for row in _lane_entries(worker._read_entries(), False)] == ["stop"]
+    worker._finish(worker._read_entries()["stop"], lambda: None)
+    worker._reconcile_one(_lane_entries(worker._read_entries(), True)[0])
+    assert not _lane_entries(worker._read_entries(), True)
+    worker._reconcile_one(_lane_entries(worker._read_entries(), False)[0])
+    for _ in range(2):
+        worker._reconcile_one(_lane_entries(worker._read_entries(), True)[0])
+    assert saves == ["original", "successor"] and not worker._read_entries()

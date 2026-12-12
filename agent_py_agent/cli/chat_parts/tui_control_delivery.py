@@ -701,26 +701,31 @@ def _unbound_stop(row: TuiControlOperationEntry) -> bool:
 # LLM: sequence 在原 outbox 锁中分配，旧记录缺字段按原顺序恢复；普通命令保序，停止可越过等待重试的普通命令。
 # 函数用途: 选择当前通道可处理的原行，不写另一本队列账。
 def _lane_entries(entries, settings):
-    rows = sorted(
-        (row for row in entries.values()
-         if row.command_kind != "status" and is_session_setting(row) == settings),
-        key=lambda row: row.sequence,
-    )
-    if settings:
-        return rows[:1]
+    # 仅 /new 是设置的会话边界。两者按原入队顺序互等，不能让重试跨到新会话；
+    # 慢 Compact 等其它控制仍可旁路，已有操作号的只读查询始终可推进。
+    rows = sorted(entries.values(), key=lambda row: row.sequence)
     stops, selected = [], []
-    post_selected = False
+    post_selected = setting_pending = False
     for row in rows:
-        if not row.operation_id:
-            if row.command_kind == "stop":
-                stops.append(row)
-            elif post_selected:
-                continue
-            else:
-                selected.append(row)
-            post_selected = True
-        else:
+        if row.command_kind == "status":
+            continue
+        if is_session_setting(row):
+            if settings:
+                return [row]
+            setting_pending = True
+            continue
+        if settings:
+            if row.command_kind == "new":
+                return []
+            continue
+        if row.operation_id:
             selected.append(row)
+            continue
+        if _unbound_stop(row):
+            stops.append(row)
+        elif not post_selected and not (row.command_kind == "new" and setting_pending):
+            selected.append(row)
+        post_selected = True
     return stops + selected
 
 
