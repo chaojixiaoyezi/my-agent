@@ -64,8 +64,8 @@ from .datasource_runtime import (
     bind_script_workspace,
     emit_asset_im_notification,
     run_script_with_datasources,
+    script_execution_identity,
 )
-from .datasource_runtime import script_execution_pin as _script_pin
 from .models import (
     AnalysisContext,
     StepDebugResult,
@@ -1451,7 +1451,7 @@ class _WorkflowRunLifecycle:
                 continue
             try:
                 row = self._script_metadata(spec['script_id'])
-                pins[spec['step_id']] = _script_pin(spec['script_id'], row)
+                pins[spec['step_id']] = script_execution_identity(spec['script_id'], row)
             except (OSError, ValueError, KeyError):
                 pins[spec['step_id']] = {'script_id': spec['script_id'], 'revision': None, 'code_sha256': '', 'source_scope': 'missing'}
         return pins
@@ -2557,7 +2557,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if frozen is None:
                 raise
             metadata = None
-        current = _script_pin(record.script_id, metadata) if metadata is not None else None
+        current = script_execution_identity(record.script_id, metadata) if metadata is not None else None
         drift = frozen is not None and (current is None or not _same_pin(frozen, current))
         if drift:
             result = _preflight_failure(record.script_id, metadata or {}, 'SCRIPT_REVISION_DRIFT', {})

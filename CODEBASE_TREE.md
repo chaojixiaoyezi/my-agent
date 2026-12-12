@@ -2318,7 +2318,6 @@ agent_py_agent/
 |       |-- analysis_isolation.py # 选择单步研判隔离模式，本模块不建立会话、回忆记忆或挂载工具
 |       |-- batching.py # 确定性 foreach 切批、有界调度和聚合，账本仅由协调线程写入
 |       |-- conditions.py # 步骤条件唯一求值/校验：旧 equals 形状原样兼容，类型化 op 表达式与有界正则安全子集
-|       |-- pinned_definitions.py # 从发布历史恢复工作流定义与冻结脚本引用，不回退当前可编辑资产
 |       `-- query_health.py # 源报告归一、查询健康回执与安全重试判断，无 I/O 或权限副作用
 `-- skills/
     `-- builtin/

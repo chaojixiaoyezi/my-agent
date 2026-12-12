@@ -51,7 +51,7 @@ _SOURCE_CHECK_TIMESTAMPS = OrderedDict()
 _SOURCE_CHECK_TIMESTAMP_LOCK = RLock()
 
 
-def script_execution_pin(script_id, row):
+def script_execution_identity(script_id, row):
     """为已读取的脚本内容生成单次运行的身份，供原执行器核验。"""
     return {'script_id': script_id, 'revision': row.get('revision', 0),
         'code_sha256': hashlib.sha256(row['code'].encode('utf-8')).hexdigest(),
@@ -62,9 +62,9 @@ def script_execution_pin(script_id, row):
 # LLM: 仅可信执行包装器绑定已验版本；副本按Owner/脚本/workspace隔离，用户子进程不继承宿主ContextVar。
 # 函数用途: 让原runner的Store加载取得本次已核对的同份代码与合同。
 @contextmanager
-def bind_script_execution_record(owner_home, script_id, workspace_root, record, *, history_record=None):
+def bind_script_execution_record(owner_home, script_id, workspace_root, record):
     key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
-    token = _SCRIPT_EXECUTION_RECORD.set((key, deepcopy(record), deepcopy(history_record)))
+    token = _SCRIPT_EXECUTION_RECORD.set((key, deepcopy(record)))
     try:
         yield
     finally:
@@ -77,14 +77,6 @@ def script_execution_record(owner_home, script_id, workspace_root):
     current = _SCRIPT_EXECUTION_RECORD.get()
     key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
     return deepcopy(current[1]) if current and current[0] == key else None
-
-
-# LLM: 历史身份只从同调用栈的可信绑定取得，不从脚本metadata或磁盘marker取得。
-# 函数用途: 给原runner取得本次已解析的历史快照。
-def script_history_record(owner_home, script_id, workspace_root):
-    current = _SCRIPT_EXECUTION_RECORD.get()
-    key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
-    return deepcopy(current[2]) if current and current[0] == key and len(current) > 2 else None
 
 
 # LLM: 只有可信调用方可绑定workspace，线程/异步上下文退出即恢复；不从脚本输入或持久投影取得路径权限。
@@ -292,21 +284,6 @@ def _execution_source_check(owner_home, record, overrides, workspace_root):
     return evaluate_script_source_check(owner_home, descriptor, workspace_root=workspace_root)[1]
 
 
-# LLM: revision仅属于可变存储摘要；SHA与显式执行身份共同约束当前合同，不允许同代码的新合同冒充旧定义。
-# 函数用途: 判断当前冻结记录是否满足执行身份，而不是比较摘要写回次数。
-def _execution_pin_matches(script_id, record, expected):
-    if expected is None:
-        return True
-    if not isinstance(expected, dict):
-        return False
-    actual = {'script_id': script_id,
-              'code_sha256': hashlib.sha256(record['code'].encode('utf-8')).hexdigest(),
-              'source_scope': record.get('source_scope', 'owner')}
-    return (all(expected.get(key) == value for key, value in actual.items())
-            and (not expected.get('execution_definition_ref')
-                 or expected['execution_definition_ref'] == execution_definition_ref(record, kind='script')))
-
-
 # LLM: 硬门失败零执行且保留明确机器码、合同与源状态，不伪造退出成功或调用模型恢复。
 # 函数用途: 构造源或版本预检失败的标准脚本结果。
 def _preflight_failure(script_id, record, code, check):
@@ -315,111 +292,6 @@ def _preflight_failure(script_id, record, code, check):
     return ScriptExecutionResult(script_id, False, None, 0, stamp, stamp, {}, '', code, code, True,
         {'script_id': script_id, 'error_code': code, 'io_contract': record.get('io_contract', {}),
          'source_check': check}, source_check=check, phase='preflight', effect_outcome='not_started')
-
-
-# LLM: 求交前复用原SDK严格校验；冲突身份、重复行或非法等级不能在重建时被洗成授权。
-# 函数用途: 取得已验证的当前或历史源权限索引。
-def _permission_sources(record):
-    contract = record.get('access_contract')
-    if contract is not None and not isinstance(contract, dict):
-        raise ValueError('DATASOURCE_INVALID_CONTRACT')
-    values = contract.get('data_sources', []) if contract is not None else record.get('data_sources', [])
-    try:
-        permissions = declared_datasources(values)
-    except (AttributeError, TypeError) as exc:
-        raise ValueError('DATASOURCE_INVALID_CONTRACT') from exc
-    return {identity: {'access': access} for identity, access in permissions.items()}
-
-
-# LLM: 两侧必须已经由原SDK校验并归一；read_write必须由两个快照同时声明。
-# 函数用途: 计算单源的最小共同访问等级。
-def _common_access(current, historical):
-    return 'read_write' if current['access'] == historical['access'] == 'read_write' else 'read'
-
-
-# LLM: 查询语义来自历史；当前停用、沙箱、凭据及源访问等级仍是上限，不加载旧秘密。
-# 函数用途: 将已验证的历史代码和执行定义合入当前最小权限快照。
-def _historical_execution_record(current, historical, code):
-    from ..assets.descriptor import access_target_requires_network
-
-    prior = {**historical.get('descriptor', {}), **historical}
-    effective = deepcopy(current)
-    for key in ('interpreter', 'io_contract'):
-        if key in prior:
-            effective[key] = deepcopy(prior[key])
-    effective.update(code=code.decode('utf-8'), entrypoint=prior.get('entrypoint', 'main.py'),
-        enabled=current.get('enabled', True) is not False and prior.get('enabled', True) is not False)
-    effective['timeout_seconds'] = min(current.get('timeout_seconds', 120), prior.get('timeout_seconds', 120))
-    current_targets = current.get('access_targets', [])
-    old_targets = prior.get('access_targets', current_targets)
-    targets = ([row for row in current_targets if row in old_targets] if current_targets and old_targets
-               else current_targets or old_targets)
-    effective['access_targets'] = deepcopy(targets)
-    network = ((not current_targets or any(access_target_requires_network(row) for row in current_targets))
-        and (not old_targets or any(access_target_requires_network(row) for row in old_targets))
-        and (not (current_targets and old_targets) or any(access_target_requires_network(row) for row in targets)))
-    if 'credential_refs' in prior:
-        refs = {row['credential_ref'] for row in prior['credential_refs']}
-        effective['credential_refs'] = [row for row in current.get('credential_refs', []) if row['credential_ref'] in refs]
-    current_sources, prior_sources = _permission_sources(current), _permission_sources(prior)
-    allowed = current_sources.keys() & prior_sources.keys()
-    effective['data_sources'] = [{**row, 'query_scope': {**row.get('query_scope', {}),
-        'access': _common_access(current_sources[row['source_id']], prior_sources[row['source_id']])}}
-        for row in prior.get('data_sources', []) if row['source_id'] in allowed]
-    if 'access_contract' in current or 'access_contract' in prior:
-        effective['access_contract'] = {**(current.get('access_contract') or {}), 'data_sources': [
-            {'id': identity, 'access': _common_access(current_sources[identity], prior_sources[identity])}
-            for identity in sorted(allowed)]}
-    current_metadata, prior_metadata = current.get('metadata'), prior.get('metadata')
-    current_metadata = current_metadata if isinstance(current_metadata, dict) else {}
-    prior_metadata = prior_metadata if isinstance(prior_metadata, dict) else {}
-    current_policy = current_metadata.get('retry_policy', {})
-    prior_policy = prior_metadata.get('retry_policy', {})
-    current_policy = current_policy if isinstance(current_policy, dict) else {}
-    prior_policy = prior_policy if isinstance(prior_policy, dict) else {}
-    effective['metadata'] = {**current_metadata, 'retry_policy': {**current_policy,
-        'idempotent': current_policy.get('idempotent') is True and prior_policy.get('idempotent') is True}}
-    return effective, network
-
-
-# LLM: 无版本旧pin的ref不含重试metadata；修订不一致仅撤回无法证明的重试许可，不决定代码身份或阻止首次执行。
-# 函数用途: 对缺少准确版本的旧调用失败收窄幂等许可，不改变canonical记录或增加历史扫描。
-def _restrict_legacy_retry(record, expected, storage_revision):
-    revision = expected.get('revision')
-    if 'version' in expected or type(revision) is int and revision == storage_revision:
-        return record
-    metadata = record.get('metadata')
-    policy = metadata.get('retry_policy') if isinstance(metadata, dict) else None
-    if not isinstance(policy, dict) or policy.get('idempotent') is not True:
-        return record
-    effective = deepcopy(record)
-    effective['metadata']['retry_policy']['idempotent'] = False
-    return effective
-
-
-# LLM: 明确编号总沿完整历史合同；无编号当前pin忽略摘要revision但不能借用未证明的重试许可，历史权限与当前求交。
-# 函数用途: 解析冻结pin为当前快照或受限的历史执行快照。
-def _resolve_execution_pin(owner_home, script_id, record, expected):
-    from .pinned_definitions import script_snapshot
-
-    missing = {'mode': 'missing', 'reason': 'history_blob_missing'}
-    if expected is None:
-        return record, None, {'mode': 'current'}, None
-    if (not isinstance(expected, dict) or not isinstance(expected.get('code_sha256'), str)
-            or expected.get('script_id', script_id) != script_id
-            or expected.get('source_scope', record.get('source_scope', 'owner')) != record.get('source_scope', 'owner')):
-        return None, None, missing, None
-    matches = _execution_pin_matches(script_id, record, expected)
-    if matches and 'version' not in expected:
-        return _restrict_legacy_retry(record, expected, record.get('revision')), None, {'mode': 'current'}, None
-    try:
-        history, payload, code = script_snapshot(owner_home, {**expected, 'script_id': script_id})
-        effective, network = _historical_execution_record(record, payload, code)
-        effective = _restrict_legacy_retry(effective, expected, history.get('storage_revision'))
-        return effective, history, {'mode': 'history', 'version': history['version'],
-            'code_sha256': history['code_sha256']}, network
-    except (OSError, ValueError, TypeError, KeyError):
-        return None, None, missing, None
 
 
 # LLM: 仅多源且有实际可用源的manifest脚本可以降级；原SDK权限和单源硬门不变。
@@ -465,8 +337,8 @@ def _preflight_source_report(source_report, check, *, max_sources=64):
 
 
 # LLM: query_health唯一来自纯规则，嵌入scripts_tool实际渲染的source_check，不解析模型回复。
-# 函数用途: 合并健康回执、pin解析及可见指引。
-def _query_result(owner_home, result, record, check, manifest, retries, resolution, *, notify, now):
+# 函数用途: 合并健康回执及可见指引。
+def _query_result(owner_home, result, record, check, manifest, retries, *, notify, now):
     from .query_health import build_query_health
 
     output = _result_field(result, 'output_data', {})
@@ -474,11 +346,9 @@ def _query_result(owner_home, result, record, check, manifest, retries, resoluti
     report = output.get('source_report') if isinstance(output, dict) else None
     health = build_query_health(_preflight_source_report(report, check),
         manifest, retries, error, declared_sources=record.get('data_sources', []))
-    if resolution.get('mode') == 'history' and error == 'SCRIPT_REVISION_DRIFT':
-        resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
     previous = _result_field(result, 'source_check', {})
     merged = {**(previous if isinstance(previous, dict) else {}), **check,
-              'query_health': health, 'pin_resolution': resolution}
+              'query_health': health}
     if notify and manifest is not None:
         _emit_query_alerts(owner_home, manifest['source_system'], health, now=now)
     if isinstance(result, dict):
@@ -507,7 +377,7 @@ def _query_deadline(record, options, started):
 
 # LLM: 只重试结构化瞬态失败；清理未知或已交接外部投递不重放，最多两次且不重置步骤预算。
 # 函数用途: 在原runner上执行有界的幂等重试并记录实际重试。
-def _run_query_attempts(owner_home, script_id, inputs, runner, record, history, workspace_root, options,
+def _run_query_attempts(owner_home, script_id, inputs, runner, record, workspace_root, options,
                         *, deadline, max_retries=2, base_delay_seconds=0.1, max_delay_seconds=1.0):
     from .query_health import retry_is_safe, transient_failure_code
 
@@ -520,7 +390,7 @@ def _run_query_attempts(owner_home, script_id, inputs, runner, record, history, 
                 result = result or _preflight_failure(script_id, record, 'SCRIPT_TIMEOUT', {})
                 break
             attempt_options['timeout_seconds'] = remaining
-        with bind_script_execution_record(owner_home, script_id, workspace_root, record, history_record=history):
+        with bind_script_execution_record(owner_home, script_id, workspace_root, record):
             result = runner.run_script(script_id, inputs, **attempt_options)
         output = _result_field(result, 'output_data', {})
         code = transient_failure_code(output.get('source_report') if isinstance(output, dict) else None,
@@ -542,23 +412,14 @@ def _run_query_attempts(owner_home, script_id, inputs, runner, record, history, 
     return result, retries
 
 
-# LLM: 历史代码保持当前授权上限；仅预期pin的版本/修订要求合法存储身份，旧记录默认revision=0不作拒绝依据。
-# 函数用途: 兼容旧无版本脚本并保留正式pin拒绝门，继续解析合同、隔离源失败及有界重试，debug不写账。
 def run_script_with_datasources(
-    owner_home, script_id, inputs=None, *, runner=None, workspace_root=None, expected_script_pin=None,
+    owner_home, script_id, inputs=None, *, runner=None, workspace_root=None,
     timeout_seconds=None, override_data_sources=None, network_access=None, options=None, now=None,
 ):
     from .script_runner import ScriptRunner, _EntrypointMissing, load_script
 
     started = time.monotonic()
     instant = time.time() if now is None else now
-    bound = script_execution_record(owner_home, script_id, workspace_root)
-    if (expected_script_pin is not None and bound is not None
-            and (expected_script_pin.get('revision') or 'version' in expected_script_pin)
-            and (type(bound.get('revision')) is not int or bound['revision'] < 1)):
-        resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-        return _query_result(owner_home, _preflight_failure(script_id, {}, 'SCRIPT_REVISION_DRIFT', {}),
-            {}, {}, None, [], resolution, notify=False, now=instant)
     run_opts = dict(options or {})
     for key, val in (('timeout_seconds', timeout_seconds), ('override_data_sources', override_data_sources),
                      ('network_access', network_access)):
@@ -568,19 +429,9 @@ def run_script_with_datasources(
         try:
             record = load_script(owner_home, script_id)[1]
         except _EntrypointMissing:
-            code = 'SCRIPT_REVISION_DRIFT' if expected_script_pin and expected_script_pin.get('code_sha256') else 'ENTRYPOINT_MISSING'
-            resolution = {'mode': 'missing', 'reason': 'history_blob_missing'}
-            return _query_result(owner_home, _preflight_failure(script_id, {}, code, {}), {}, {},
-                None, [], resolution, notify=False, now=instant)
-        current = record
-        record, history, resolution, historical_network = _resolve_execution_pin(owner_home, script_id, record, expected_script_pin)
-        manifest = _bound_source_manifest(owner_home, current)
-        if record is None:
-            check = current.get('source_check', {})
-            return _query_result(owner_home, _preflight_failure(script_id, current, 'SCRIPT_REVISION_DRIFT', check),
-                current, check, manifest, [], resolution, notify=False, now=instant)
-        if historical_network is False:
-            run_opts['network_access'] = False
+            return _query_result(owner_home, _preflight_failure(script_id, {}, 'ENTRYPOINT_MISSING', {}),
+                {}, {}, None, [], notify=False, now=instant)
+        manifest = _bound_source_manifest(owner_home, record)
         check = _execution_source_check(owner_home, record, run_opts.get('override_data_sources'), workspace_root)
         status = check['status']
         notify = run_opts.get('record_summary', True)
@@ -590,11 +441,11 @@ def run_script_with_datasources(
         if status == 'source_empty' or status == 'source_missing' and not _partial_source_mode(record, check, manifest):
             code = 'DATASOURCE_MISSING' if status == 'source_missing' else 'DATASOURCE_EMPTY'
             return _query_result(owner_home, _preflight_failure(script_id, record, code, check), record, check,
-                manifest, [], resolution, notify=notify, now=instant)
+                manifest, [], notify=notify, now=instant)
         result, retries = _run_query_attempts(owner_home, script_id, inputs,
-            runner or ScriptRunner(owner_home, workspace_root=workspace_root), record, history, workspace_root, run_opts,
+            runner or ScriptRunner(owner_home, workspace_root=workspace_root), record, workspace_root, run_opts,
             deadline=_query_deadline(record, run_opts, started))
-        return _query_result(owner_home, result, record, check, manifest, retries, resolution, notify=notify, now=instant)
+        return _query_result(owner_home, result, record, check, manifest, retries, notify=notify, now=instant)
 
 
 # LLM: 签名与完整快照摘要使用相同严格规范JSON；不把dict插入顺序、空白或非有限浮点当授权依据。

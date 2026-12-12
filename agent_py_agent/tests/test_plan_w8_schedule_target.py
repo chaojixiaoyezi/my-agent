@@ -119,7 +119,6 @@ def test_changed_asset_executes_current_content_even_with_published_history(tmp_
         assert row["execution_definition_ref"] == case.job["execution_target"]["execution_definition_ref"]
         result = row["structured_result"]
         assert result["output_data"] == {"ok": True, "value": 9}
-        assert result["source_check"]["pin_resolution"] == {"mode": "current"}
         assert row["target_start"]["definition"] == execution_definition_ref("script", "scheduled_script", current)
         assert row["model_call_count"] == 0 and not case.agent.backend.prompts
         assert case.scripts.get_script("scheduled_script")["code"] == current["code"]

@@ -407,7 +407,7 @@ def test_query_health_gate_never_dispatches_blocked_analysis(tmp_path, monkeypat
 
     # LLM: W6 seam替身保留显式参数合同，不屏蔽签名错误。
     # 函数用途: 返回本例健康信封。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
+    def execute(home, script_id, inputs, *, runner=None, workspace_root=None,
                 timeout_seconds=None, override_data_sources=None, options=None):
         return result(health)
 
@@ -459,7 +459,7 @@ def test_hybrid_foreach_gates_only_blocked_batch(tmp_path, monkeypatch):
 
     # LLM: W6 seam根据本批输入给出机器事实，不以模型输出作判断。
     # 函数用途: 让第二批的取数明确失败。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
+    def execute(home, script_id, inputs, *, runner=None, workspace_root=None,
                 timeout_seconds=None, override_data_sources=None, options=None):
         blocked = inputs['batch'][0] == 2
         return replace(result({'analysis_blocked': blocked, 'block_reason': 'QUERY_FAILED_NO_DATA' if blocked else None}),
@@ -490,7 +490,7 @@ def test_unmapped_analysis_really_receives_prior_outputs(tmp_path, monkeypatch):
 
     # LLM: 仅替代seam，保留真实查询健康投影及旧分析上下文。
     # 函数用途: 提供一份健康的前步输出。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
+    def execute(home, script_id, inputs, *, runner=None, workspace_root=None,
                 timeout_seconds=None, override_data_sources=None, options=None):
         return result({'analysis_blocked': False, 'block_reason': None})
 
@@ -524,7 +524,7 @@ def test_parent_foreach_health_retains_any_blocked_batch(tmp_path, monkeypatch):
 
     # LLM: 第二批明确取数失败，第三批健康不应抹掉它。
     # 函数用途: 构造先后不同健康的真实批链。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
+    def execute(home, script_id, inputs, *, runner=None, workspace_root=None,
                 timeout_seconds=None, override_data_sources=None, options=None):
         blocked = inputs['batch'][0] == 2
         return result({'analysis_blocked': blocked, 'block_reason': 'QUERY_FAILED_NO_DATA' if blocked else None})

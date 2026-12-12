@@ -29,7 +29,6 @@ from ..assets.descriptor import (
     execution_definition_ref,
     output_contract_fields,
 )
-from ..assets.revision_history import AssetHistoryError, materialize_script
 from ..assets.script_effects import classify_started_failure, script_effects
 from ..assets.script_store import ScriptDrawerError, ScriptStore, prepare_script_drawer
 from ..attempt.egress_broker import SandboxEgressPlan, plan_sandbox_egress
@@ -81,7 +80,6 @@ from ..user_space.managed_owner_generation import (
 )
 from .datasource_runtime import (
     ScriptDatasourceRuntime,
-    script_history_record,
     sdk_preload_bootstrap,
 )
 from .drawer_secret_guard import DrawerSecretGuard, quarantine_dir
@@ -1855,17 +1853,10 @@ class ScriptRunner:
             drawer_dir, drawer_check = prepare_script_drawer(self.owner_home, script_id, cred_stack)
             capture['drawer_dir'] = drawer_dir
             capture['drawer_check'] = drawer_check
-            history = script_history_record(self.owner_home, script_id, self.workspace_root)
-            if history is not None:
-                try:
-                    folder = materialize_script(self.owner_home, history, staging_root)
-                except AssetHistoryError as exc:
-                    raise _HistorySnapshotMissing('history_blob_missing') from exc
             capture['scratch_folder'] = folder
             entrypoint = safe_path(folder, metadata.get('entrypoint', 'main.py'))
-            if history is None:
-                write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
-                                          metadata['code'], file_mode=0o700)
+            write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
+                                      metadata['code'], file_mode=0o700)
             requested_network = _network_access(metadata, network_access) and self.network_enabled
             egress = plan_sandbox_egress(network_egress, network_access=requested_network)
             net_allowed = egress.network_access
@@ -1961,7 +1952,7 @@ class ScriptRunner:
             if exact_read_scope:
                 _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, *ds_runtime.read_roots),
                                            self.owner_scope_root, self.agent_home_root)
-            child_cwd = folder if history is not None else drawer_dir
+            child_cwd = drawer_dir
             if self.use_sandbox:
                 shared_root = child_cwd if (self.restrict_to_roots or has_cred) else self.owner_home
                 shared_skill_roots = ()

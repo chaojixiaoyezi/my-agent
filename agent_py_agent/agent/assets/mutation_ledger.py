@@ -15,7 +15,7 @@ from ..common.log_redaction import redact_sensitive_text
 from ..common.nofollow_fs import read_bytes_beneath, write_text_atomic_beneath
 from . import safe_asset_id
 from .descriptor import execution_definition_ref
-from .revision_history import blob_put, get_version
+from .revision_history import blob_put
 from .script_store import ScriptStore
 
 
@@ -191,11 +191,8 @@ class AssetMutationLedger:
                     self._execution(book, key, raw, value, call_id, timestamp, archive_ref, {})
                 break
 
-    # LLM: 只按本次显式版本读取一份不可变记录和两个有界blob；工作区覆盖优先，身份不符不借当前字节补齐。
     # 函数用途: 把实际执行回执绑定到同来源、同定义的代码快照。
     def _script_execution(self, owner_home, workspace_root, asset_id, args, receipt):
-        from ..workflows.datasource_runtime import _historical_execution_record
-
         record = ScriptStore(owner_home, workspace_root=workspace_root).get_script(asset_id)
         source = {'source_scope': record.get('source_scope', 'owner') if record else '',
                   'requested_version': args.get('version')}
@@ -206,35 +203,9 @@ class AssetMutationLedger:
         if not actual:
             return None, source
         snapshot = record
-        version = args.get('version')
-        if version is not None:
-            if source['source_scope'] != 'owner':
-                return None, source
-            history = get_version(owner_home, 'script', asset_id, version)
-            if history is None:
-                return None, source
-            source.update(execution_version=history['version'],
-                          published_definition_ref=history['execution_definition_ref'])
-            resolution = data.get('source_check', {}).get('pin_resolution', {})
-            if resolution.get('mode') == 'history':
-                if resolution.get('version') != version or resolution.get('code_sha256') != history['code_sha256']:
-                    return None, source
-                blobs = []
-                for digest, limit in ((history['code_sha256'], self.max_capture_bytes),
-                                      (history['payload_blob'], 4194304)):
-                    if not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
-                        return None, source
-                    raw = read_bytes_beneath(Path(owner_home),
-                        ('data', 'asset_evolution', 'blobs', digest[:2], digest), max_bytes=limit)
-                    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
-                        return None, source
-                    blobs.append(raw)
-                snapshot, _ = _historical_execution_record(record, json.loads(blobs[1]), blobs[0])
-            elif (hashlib.sha256(record['code'].encode()).hexdigest() != history['code_sha256']
-                  or actual != history['execution_definition_ref']):
-                return None, source
-        else:
-            source['published_definition_ref'] = record['execution_definition_ref']
+        if args.get('version') is not None:
+            return None, source
+        source['published_definition_ref'] = record['execution_definition_ref']
         raw = snapshot['code'].encode()
         if len(raw) > self.max_capture_bytes or actual != execution_definition_ref(snapshot, kind='script'):
             return None, source
