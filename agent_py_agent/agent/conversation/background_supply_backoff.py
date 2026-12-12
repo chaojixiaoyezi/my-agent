@@ -143,6 +143,10 @@ class SupplyNotice:
         return bool(self.recovered_label)
 
 
+class SupplyNoticeUnroutable(Exception):
+    """原聊天已没有可用快照成员；下次失败时重新收集，不改变收件人。"""
+
+
 # 仅送达后返回公开任务名；恢复时原运行可能已经结案，不能重新猜名字。
 _Notify = Callable[[SupplyNotice], str]
 
@@ -298,9 +302,15 @@ class ProviderSupplyBackoff:
                     continue
             label = _send_notice(notify, group.notice)
             with self._guard:
-                group.label = label
                 self._sending.pop(claim, None)
                 recovered = self._episodes.get(route) is not episode
+                if label is None:
+                    # 只有原聊天已无有效成员才丢弃快照；普通投递失败仍重试原通知。
+                    if not recovered:
+                        episode.chats.pop(claim[1], None)
+                        self._save()
+                    continue
+                group.label = label
                 if label and not recovered:
                     self._save()
             if recovered and label:  # 模型成功与在途提醒交错时，恢复行紧跟原提醒。
@@ -329,11 +339,13 @@ class ProviderSupplyBackoff:
         return self.clear_cooldown(thread_id)
 
 
-def _send_notice(notify: _Notify, notice: SupplyNotice) -> str:
+def _send_notice(notify: _Notify, notice: SupplyNotice) -> str | None:
     try:
         if label := notify(notice):
             return label
         error = "not_delivered"
+    except SupplyNoticeUnroutable:
+        return None
     except Exception as exc:  # noqa: BLE001 - 提醒不可打断原退避、唤醒结算或其它会话。
         error = type(exc).__name__
     _print_supply_event("provider_supply_notice_failed", {

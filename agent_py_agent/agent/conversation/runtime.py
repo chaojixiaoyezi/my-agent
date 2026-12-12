@@ -106,6 +106,7 @@ from .background_supply_backoff import (
 from .background_supply_backoff import (
     ProviderSupplyBackoff,
     SupplyNotice,
+    SupplyNoticeUnroutable,
     alternate_supply_routes,
     consume_with_supply_guard,
 )
@@ -3494,12 +3495,15 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
 
     agent = scheduler.runtime.agent
     # 这是给 owner 的决定，不是任务结果。只交付到该线程，不带监控的订阅目标或接管绑定。
-    route = attention_route(agent, {"thread_id": notice.thread_id}, decision=True)
-    if not route:
-        return ""
-    thread, channel, target, destination = route
-    if notice.chat and sha256(destination.encode()).hexdigest() != notice.chat:
-        return ""
+    members = notice.members if notice.chat and notice.members else ((notice.thread_id, notice.task_id),)
+    for thread_id, task_id in members:
+        route = attention_route(agent, {"thread_id": thread_id}, decision=True)
+        if route and (not notice.chat or sha256(route[3].encode()).hexdigest() == notice.chat):
+            thread, channel, target, _ = route
+            notice = replace(notice, thread_id=thread_id, task_id=task_id)
+            break
+    else:
+        raise SupplyNoticeUnroutable
     service = resolve_delivery_channels(agent, _configured_runtime_channels(scheduler.runtime))
     if service is None:
         # 纯本地 CLI 可以只有默认的 transcript 服务；外发不能拿默认测试回执冒充已送达。
@@ -3513,7 +3517,6 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
         run = execution_run(agent, notice)
         labels = []
         affected = 0
-        members = notice.members or ((notice.thread_id, notice.task_id),)
         for thread_id, task_id in members:
             # 仅在同一收件聊天里合并任务。成员改绑后不得把名字带到旧聊天。
             if notice.chat and _supply_chat(agent, thread_id) != notice.chat:
