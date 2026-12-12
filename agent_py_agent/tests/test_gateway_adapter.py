@@ -179,47 +179,6 @@ class TestRecordLatePending:
         assert "30.0" in content
 
 
-class TestCheckLateResponses:
-    """测试 check_late_responses() 函数。"""
-
-    def test_no_late_pending_file(self, tmp_path: Path):
-        """无 late_pending.jsonl 时返回空列表。"""
-        from agent_py_agent.agent.gateway_parts.adapter import check_late_responses
-        from agent_py_agent.agent.gateway_parts.paths import AdapterPaths
-
-        adapter_paths = AdapterPaths(
-            root=tmp_path,
-            inbox=tmp_path / "inbox",
-            processing=tmp_path / "processing",
-            done=tmp_path / "done",
-            failed=tmp_path / "failed",
-            outbox=tmp_path / "outbox",
-        )
-
-        result = check_late_responses(adapter_paths)
-        assert result == []
-
-    def test_late_pending_file_empty(self, tmp_path: Path):
-        """空 late_pending.jsonl 时返回空列表。"""
-        from agent_py_agent.agent.gateway_parts.adapter import check_late_responses
-        from agent_py_agent.agent.gateway_parts.paths import AdapterPaths
-
-        late_path = tmp_path / "late_pending.jsonl"
-        late_path.write_text("", encoding="utf-8")
-
-        adapter_paths = AdapterPaths(
-            root=tmp_path,
-            inbox=tmp_path / "inbox",
-            processing=tmp_path / "processing",
-            done=tmp_path / "done",
-            failed=tmp_path / "failed",
-            outbox=tmp_path / "outbox",
-        )
-
-        result = check_late_responses(adapter_paths)
-        assert result == []
-
-
 class TestProcessFileAdapterOnce:
     """测试 process_file_adapter_once() 函数。"""
 

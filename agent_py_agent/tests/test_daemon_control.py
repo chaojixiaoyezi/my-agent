@@ -7,13 +7,7 @@ from __future__ import annotations
 
 import json
 import os
-import signal
-import sys
-import tempfile
-import threading
-import time
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -53,47 +47,6 @@ def test_read_pid_file_empty(tmp_pid_path):
     """测试读取空文件返回 None。"""
     tmp_pid_path.write_text("", encoding="utf-8")
     assert dc.read_pid_file(tmp_pid_path) is None
-
-
-def test_remove_pid_file(tmp_pid_path):
-    """测试删除 PID 文件。"""
-    tmp_pid_path.write_text("12345", encoding="utf-8")
-    assert tmp_pid_path.exists()
-    dc.remove_pid_file(tmp_pid_path)
-    assert not tmp_pid_path.exists()
-
-
-def test_remove_pid_file_nonexistent(tmp_pid_path):
-    """测试删除不存在的 PID 文件不抛异常。"""
-    dc.remove_pid_file(tmp_pid_path)  # 不应抛异常
-
-
-# ── 检查重复启动测试 ──────────────────────────────────────────────────────
-
-
-def test_check_already_running_no_file(tmp_pid_path):
-    """测试无 PID 文件时返回未运行。"""
-    is_running, existing_pid = dc.check_already_running(tmp_pid_path)
-    assert is_running is False
-    assert existing_pid is None
-
-
-@patch.object(dc, "_is_pid_alive", return_value=False)
-def test_check_already_running_stale_pid(mock_alive, tmp_pid_path):
-    """测试陈旧 PID 文件（进程已死）返回未运行。"""
-    tmp_pid_path.write_text("99999", encoding="utf-8")
-    is_running, existing_pid = dc.check_already_running(tmp_pid_path)
-    assert is_running is False
-    mock_alive.assert_called_once_with(99999)
-
-
-@patch.object(dc, "_is_pid_alive", return_value=True)
-def test_check_already_running_alive(mock_alive, tmp_pid_path):
-    """测试进程存活时返回已运行。"""
-    tmp_pid_path.write_text("12345", encoding="utf-8")
-    is_running, existing_pid = dc.check_already_running(tmp_pid_path)
-    assert is_running is True
-    assert existing_pid == 12345
 
 
 # ── PID 记录读写测试 ──────────────────────────────────────────────────────
@@ -153,27 +106,6 @@ def test_get_running_pid_invalid_pid_cleanup(mock_alive, tmp_pid_path):
 
 
 # ── 优雅关闭测试 ──────────────────────────────────────────────────────────
-
-
-@patch.object(dc, "_is_pid_alive", return_value=False)
-def test_request_graceful_shutdown_not_running(mock_alive, tmp_pid_path, tmp_path):
-    """测试网关未运行时请求关闭返回 False。"""
-    stop_path = tmp_path / "stop.json"
-    result = dc.request_graceful_shutdown(tmp_pid_path, stop_path)
-    assert result is False
-
-
-@patch.object(dc, "_is_pid_alive", return_value=True)
-@patch.object(dc, "read_pid_file", return_value=12345)
-def test_request_graceful_shutdown_success(mock_read, mock_alive, tmp_pid_path, tmp_path):
-    """测试成功请求优雅关闭。"""
-    stop_path = tmp_path / "stop.json"
-    result = dc.request_graceful_shutdown(tmp_pid_path, stop_path)
-    assert result is True
-    assert stop_path.exists()
-    payload = json.loads(stop_path.read_text(encoding="utf-8"))
-    assert payload["target_process"]["pid"] == 12345
-    assert payload["source"] == "daemon_control"
 
 
 def test_stop_request_rejects_old_process_generation():
@@ -251,16 +183,6 @@ def test_remove_pid_file_if_owned_owned(tmp_path):
     )
     dc.remove_pid_file_if_owned(pid_path)
     assert not pid_path.exists()
-
-
-# ── 异常场景测试 ──────────────────────────────────────────────────────────
-
-
-def test_write_pid_file(tmp_path):
-    """测试写入纯文本 PID 文件。"""
-    pid_path = tmp_path / "plain.pid"
-    dc.write_pid_file(pid_path, 54321)
-    assert pid_path.read_text(encoding="utf-8") == "54321"
 
 
 def test_write_pid_record_creates_directory(tmp_path):

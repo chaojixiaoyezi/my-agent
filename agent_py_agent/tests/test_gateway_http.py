@@ -441,41 +441,6 @@ class TestDaemonControl:
         result = read_pid_file(tmp_path / "nonexistent.pid")
         assert result is None
 
-    def test_write_and_read_pid_file(self, tmp_path: Path):
-        """write_pid_file and read_pid_file work correctly."""
-        from agent_py_agent.agent.gateway_parts.daemon_control import read_pid_file, write_pid_file
-
-        pid_path = tmp_path / "test.pid"
-        write_pid_file(pid_path, 12345)
-        result = read_pid_file(pid_path)
-        assert result == 12345
-
-    def test_remove_pid_file(self, tmp_path: Path):
-        """remove_pid_file removes existing file."""
-        from agent_py_agent.agent.gateway_parts.daemon_control import (
-            remove_pid_file,
-            write_pid_file,
-        )
-
-        pid_path = tmp_path / "test.pid"
-        write_pid_file(pid_path, 12345)
-        remove_pid_file(pid_path)
-        assert not pid_path.exists()
-
-    def test_check_already_running_no_process(self, tmp_path: Path):
-        """check_already_running returns False for dead PID."""
-        from agent_py_agent.agent.gateway_parts.daemon_control import (
-            check_already_running,
-            write_pid_file,
-        )
-
-        pid_path = tmp_path / "test.pid"
-        write_pid_file(pid_path, 99999)  # Non-existent PID
-        is_running, existing_pid = check_already_running(pid_path)
-        assert is_running is False
-        assert existing_pid is None
-
-
 class TestConcurrency:
     """Test concurrent request handling."""
 

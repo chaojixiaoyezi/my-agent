@@ -142,6 +142,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     home_paths_with_owner,
 )
 from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
+from agent_py_agent.tests.test_gateway_owner_retention import retire_unpinned_managed
 from agent_py_agent.tests.test_skill_learning import BODY, _FakeBackend, _output
 from agent_py_agent.tests.test_sm_w3_intake_runtime import _finalize_ctx
 from agent_py_agent.tests.test_sm_w8_promotion_curator import _observe_tool_lesson, _setup_owner
@@ -427,7 +428,7 @@ def test_admitted_result_and_selected_model_survive_later_change(host):
     pool = ManagedOwnerPool(host.root, host_options={}, max_agents=2)
     with pool.acquire_pinned(ALICE) as fresh:
         assert fresh._managed_owner_generation is not host.generation
-    assert pool.release_idle(0) == [fresh] and pool.gauges() == {"cached": 0, "building": 0, "pinned": 0}
+    assert retire_unpinned_managed(pool) == [fresh] and pool.gauges() == {"cached": 0, "building": 0, "pinned": 0}
 
 
 # =============================================================================

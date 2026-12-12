@@ -1,13 +1,12 @@
 # LLM: PID发现只沿原记录来源观测；身份不可核验不清理、不冒充未运行，启动调用仍由原固定码阻断；同步readiness/启动与daemon回归。
-# 模块用途: 管理原PID记录、后台化、锁与停止请求；本模块不从展示或未知身份签发同代控制权。
+# 模块用途: 管理原PID记录与停止请求；本模块不从展示或未知身份签发同代控制权。
 from __future__ import annotations
 
-"""Daemon control: background fork, PID files, graceful shutdown, and process identity."""
+"""Gateway PID files, stop requests and process identity."""
 
 import errno
 import json
 import os
-import signal
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -33,7 +32,6 @@ from .daemon_metadata import (
     _get_process_start_time as _get_process_start_time,
 )
 from .process_control import is_pid_alive as _is_pid_alive
-from .process_control import wait_for_pid_exit as _wait_for_pid_exit
 
 _PID_IDENTITY_UNVERIFIABLE = "GATEWAY_PID_IDENTITY_UNVERIFIABLE"
 
@@ -85,23 +83,6 @@ def _pid_from_record(record: dict | None) -> int | None:
         return int(record["pid"])
     except (TypeError, ValueError):
         return None
-
-
-def remove_pid_file(pid_path: Path) -> None:
-    try:
-        pid_path.unlink()
-    except OSError:
-        pass
-
-
-def check_already_running(pid_path: Path) -> tuple[bool, int | None]:
-    existing_pid = read_pid_file(pid_path)
-    if existing_pid is None:
-        return False, None
-    if _is_pid_alive(existing_pid):
-        return True, existing_pid
-    # Stale PID file - process is dead
-    return False, None
 
 
 # 鈹€鈹€ PID record with start time (长期助手 pattern) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -388,73 +369,3 @@ def remove_gateway_stop_request_if_owned(
         except FileNotFoundError:
             return False
         return True
-
-
-# Public daemon control helpers.
-
-
-def write_pid_file(pid_path: Path, pid: int) -> None:
-    pid_path.parent.mkdir(parents=True, exist_ok=True)
-    pid_path.write_text(str(pid), encoding="utf-8")
-
-
-def daemonize(pid_path: Path) -> bool:
-    if os.name == "nt":
-        return False
-
-    pid = os.fork()
-    if pid > 0:
-        # Parent - wait for child to confirm startup, then exit
-        time.sleep(0.5)
-        # Check if child wrote its PID
-        child_pid = read_pid_file(pid_path)
-        if child_pid and _is_pid_alive(child_pid):
-            return True  # Parent should exit
-        return True
-
-    # First child
-    os.setsid()
-    pid = os.fork()
-    if pid > 0:
-        os._exit(0)
-
-    # Second child - daemon
-    # Redirect stdin/stdout/stderr to /dev/null
-    devnull = os.open("/dev/null", os.O_RDWR)
-    os.dup2(devnull, 0)
-    os.dup2(devnull, 1)
-    os.dup2(devnull, 2)
-    os.close(devnull)
-
-    return False  # Continue as daemon
-
-
-# LLM: Legacy daemon callers still receive a boolean, while the written stop record is now bound
-# to the exact PID generation through the same canonical Gateway stop contract.
-# 函数用途: 向当前存活的 Gateway 写入可核验的优雅停止请求。
-def request_graceful_shutdown(
-    pid_path: Path, stop_request_path: Path, reason: str = "user request"
-) -> bool:
-    existing_pid = read_pid_file(pid_path)
-    if not existing_pid or not _is_pid_alive(existing_pid):
-        return False
-    return write_targeted_gateway_stop_request(
-        pid_path,
-        stop_request_path,
-        reason=reason,
-        target_pid=existing_pid,
-        source="daemon_control",
-    ) is not None
-
-
-def wait_for_shutdown(pid: int, timeout: float) -> bool:
-    return _wait_for_pid_exit(pid, timeout)
-
-
-def install_signal_handler(handler) -> None:
-    if os.name == "nt":
-        signal.signal(signal.SIGTERM, handler)
-        signal.signal(signal.SIGINT, handler)
-    else:
-        signal.signal(signal.SIGTERM, handler)
-        signal.signal(signal.SIGINT, handler)

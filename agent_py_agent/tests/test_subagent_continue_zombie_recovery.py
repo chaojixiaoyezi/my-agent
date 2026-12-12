@@ -696,59 +696,6 @@ def test_cold_feishu_owner_is_discovered_and_healed_by_gateway_reconciler_withou
     assert oc.release_owner_reservation(admitted, manager=manager)
 
 
-# LLM: 只剩孤儿残留的飞书 owner 没有唤醒硬事实；它的调度器孤儿回收还在多片续扫时，保留拍不得把实例逐出（否则续扫丢失、
-#   残留继续占名额）。在途分片、已完成未收割的分片与已收割未走完的续扫都要保留；走完后同一保留拍照常逐出。
-#   池、调度器、孤儿回收分片都是原实现；持久硬事实判定先用原实现核对为 False，再按 test_gateway_owner_retention 同口径替身成 False，
-#   只让调度器孤儿回收状态决定去留。
-@pytest.mark.parametrize("owner", ["feishu_user", "feishu_group"])
-def test_retention_keeps_feishu_owner_while_orphan_reclaim_is_in_flight(tmp_path, monkeypatch, owner):
-    from agent_py_agent.agent import owner_wake_discovery as discovery
-    from agent_py_agent.agent.gateway_parts.owner_retention import release_idle_owner_agents
-    from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
-    from agent_py_agent.agent.owner_scoped_pool import shared_active_owner_registry
-
-    identity = _scoped_identity(owner)
-    base = _gateway_base(tmp_path)
-    pool = _owner_pool(base)
-    scoped = pool.get(identity)
-    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
-    zombies = [_production_zombie(scoped, root, index) for index in range(_OWNER_CAP)]
-    assert discovery._owner_has_hard_facts(Path(scoped.home_paths.owner_home_dir)) is False, "只剩孤儿残留"
-    monkeypatch.setattr(discovery, "_owner_has_hard_facts", lambda _home: False)
-    registry = shared_active_owner_registry(base)
-    registry.record(identity)
-    scheduler = _gateway(scoped)
-    supervisor = SimpleNamespace(
-        _base_agent=SimpleNamespace(config=AgentConfig(owner_agent_idle_seconds=_IDLE_SECONDS)), _owner_pool=pool,
-        _registry=registry, _active_threads_for_owner=lambda _identity: 0, _curator_inflight={},
-        _owner_schedulers={id(scoped): scheduler},
-    )
-    key = _owner_key(identity)
-    slot = conversation_runtime._ORPHAN_RECLAIM_SLOT
-
-    scheduler._reclaim_orphaned_attempts(now=time.time(), deadline=time.monotonic() + 0.25)
-    future = scheduler._orphan_reclaim_future
-    assert future is not None
-    time.sleep(_IDLE_SECONDS * 2)
-    assert [candidate[0] for candidate in pool.idle_candidates(_IDLE_SECONDS)] == [key]
-    assert release_idle_owner_agents(supervisor) == 0 and pool.peek(identity) is scoped, "分片在途不逐出"
-    future.result(timeout=120)
-    assert slot.acquire(timeout=30)
-    slot.release()
-    assert release_idle_owner_agents(supervisor) == 0 and pool.peek(identity) is scoped, "分片已完成未收割不逐出"
-    scheduler._reclaim_orphaned_attempts(now=time.time(), deadline=time.monotonic() + 0.25)
-    assert scheduler._orphan_reclaim_future is None and scheduler._orphan_reclaim_sweep is not None
-    assert 0 < oc.owner_active_count(scoped.subagents) < _OWNER_CAP
-    assert release_idle_owner_agents(supervisor) == 0 and pool.peek(identity) is scoped, "续扫未走完不逐出"
-    assert registry.snapshot() == [identity] and id(scoped) in supervisor._owner_schedulers
-
-    _gateway_reclaim(scheduler)
-    assert all(scoped.subagents.load(run_id).error_code == _SETTLED for run_id in zombies)
-    assert scheduler._orphan_reclaim_future is None and scheduler._orphan_reclaim_sweep is None
-    assert release_idle_owner_agents(supervisor) == 1, "续扫走完后照常逐出"
-    assert pool.peek(identity) is None and not supervisor._owner_schedulers and registry.snapshot() == []
-
-
 # LLM: 生产 Gateway 走 tick_owner_retirement（主拍扫描 → 退役执行器取证 → 主拍摘除 → 执行器关闭）。50 条残留超出小目录窗口，
 #   取证走待唤醒索引，原实现判可退（SETTLED），只有调度器孤儿回收状态能挡住退役：取证后才开始的分片在摘除前复核时挡住；
 #   扫描时分片在途、已完成未收割、续扫未完都跳过；走完后照常退役。首片在结清处挂起，在途状态确定可断言。

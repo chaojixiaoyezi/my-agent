@@ -182,15 +182,12 @@ def test_native_projections_match_historical_lstart_without_spawning(monkeypatch
     pid, previous_locale = os.getpid(), locale.setlocale(locale.LC_TIME)
     expected = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True).strip()
     monkeypatch.setattr(subprocess, "run", _reject_ps)
-    daemon_metadata.clear_process_start_time_cache()
-    try:
-        current = registry.capture_process_birth_token(pid)
-        assert current.endswith(f"#kb={native.process_birth(pid)}")
-        assert registry._birth_token_matches(pid, "host:" + expected, current)
-        assert daemon_metadata._get_process_start_time(pid) == expected
-        assert locale.setlocale(locale.LC_TIME) == previous_locale
-    finally:
-        daemon_metadata.clear_process_start_time_cache()
+    monkeypatch.setattr(daemon_metadata, "_SELF_PROCESS_START_TIME", {})
+    current = registry.capture_process_birth_token(pid)
+    assert current.endswith(f"#kb={native.process_birth(pid)}")
+    assert registry._birth_token_matches(pid, "host:" + expected, current)
+    assert daemon_metadata._get_process_start_time(pid) == expected
+    assert locale.setlocale(locale.LC_TIME) == previous_locale
 
 
 def test_darwin_live_identity_survives_libproc_denial_via_sysctl(monkeypatch):

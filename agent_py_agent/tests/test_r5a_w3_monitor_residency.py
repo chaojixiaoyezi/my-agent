@@ -23,6 +23,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.test_gateway_owner_retention import retire_unpinned_managed
 
 
 @pytest.fixture(autouse=True)
@@ -176,7 +177,7 @@ def test_managed_owner_preserves_deployment_monitor_capacity(tmp_path, isolated_
             assert managed.gauges()["pinned"] == 0
             assert managed.gauges()["cached"] == 1
         finally:
-            managed.release_idle(0)
+            retire_unpinned_managed(managed)
             assert managed.gauges() == {"building": 0, "pinned": 0, "cached": 0}
             assert managed._shared.gauges()["pinned_count"] == 0
             assert managed._shared.gauges()["total_live_instances"] == 0

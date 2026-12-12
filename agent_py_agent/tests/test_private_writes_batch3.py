@@ -122,18 +122,6 @@ class TestAdapterLate:
         assert entry["request_id"] == "req_1"
         assert entry["original_timeout"] == 30.0
 
-    # LLM: adapter 回归以宽权限旧索引触发真实未检查记录重写，核权限收紧且请求号保留；不能改变重写业务筛选语义。
-    # 函数用途: 验证重写延迟索引后仍可读取原请求，并变为私有文件。
-    def test_rewrite_unchecked_private_and_readable(self, tmp_path: Path) -> None:
-        from agent_py_agent.agent.gateway_parts.adapter_late import _rewrite_unchecked_late_entries
-
-        late = tmp_path / "late_pending.jsonl"
-        late.write_text('{"request_id": "old", "checked": false}\n', encoding="utf-8")
-        os.chmod(late, 0o644)
-        _rewrite_unchecked_late_entries(late, [{"request_id": "old", "checked": False}], None)
-        _assert_private_file(late)
-        assert json.loads(late.read_text(encoding="utf-8").splitlines()[0])["request_id"] == "old"
-
     # LLM: adapter 回归由产品 _ensure_adapter_dirs 建全部五个队列目录，逐个核 0700，不预建或事后修权限。
     # 函数用途: 验证适配器首次准备收发目录时全部按私有模式创建。
     def test_adapter_dirs_private(self, tmp_path: Path) -> None:

@@ -59,14 +59,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_process_start_lock_after_fork)
 
 
-# LLM: 显式测试/查询边界可清理纯观察缓存；不检测 monkeypatch，不写 PID 或租约。
-# 函数用途: 清空进程出生查询缓存，测试换观察源时调用。
-def clear_process_start_time_cache() -> None:
-    _SELF_PROCESS_START_TIME.clear()
-    _PROCESS_START_TIME_CACHE.clear()
-    _PROCESS_START_TIME_TTL.clear()
-
-
 # LLM: libproc 固定136字节结构；只用出生秒/微秒给旧 ps 字符串缓存分代，不替换其磁盘格式。
 # 类用途: 接收 Darwin 内核进程资料的固定布局。
 class _DarwinProcBSDInfo(ctypes.Structure):
