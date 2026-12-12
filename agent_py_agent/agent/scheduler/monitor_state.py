@@ -30,6 +30,7 @@ from .schedule import (
     compute_next_run,
     default_misfire_grace_seconds,
     iso_from_timestamp,
+    monitor_pickup_at,
 )
 
 _RUNTIME_FIELDS = frozenset({'next_run_at', 'last_run_at', 'last_run_status', 'last_error_code',
@@ -529,7 +530,10 @@ def record_run_start(repository,store,run,now):
         if run.get('trigger') == 'due' and not run.get('rule_id') and run_matches_definition(job, run):
             from .monitor_attention import record_pickup, update_attention_due
 
-            job = record_pickup(job, run['scheduled_for'], now)
+            window = repository.monitor_jitter_window_provider
+            eligible = monitor_pickup_at(run, owner_id=repository.owner['id'],
+                                         **({'window_seconds': window()} if window else {}))
+            job = record_pickup(job, run['scheduled_for'], now, eligible_at=eligible)
             # 同一轮排队后实际开工即覆盖当前时点，宽限内也不能再预留一次。
             if 0 < job.get('next_run_at', 0) <= now and covers_queued_intervals(job, run, now):
                 job['next_run_at'] = compute_next_run(job['schedule'], after=now)

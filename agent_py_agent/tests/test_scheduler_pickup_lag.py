@@ -340,3 +340,35 @@ def test_foreground_outside_local_registry_keeps_original_wake(tmp_path, owner, 
     rows, errors = repo.history(job_id=job["job_id"])
     assert not errors and [(r["run_id"], r["status"]) for r in rows] == [(run["run_id"], "done")]
     assert len(agent.backend.prompts) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("jitter", [0, 29])
+def test_healthy_dispatch_clears_delay_even_with_strict_grace_or_jitter(tmp_path, owner, jitter, monkeypatch):
+    from agent_py_agent.agent.scheduler import schedule
+
+    agent, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, 60, 60 if jitter else 0)
+    if jitter:
+        monkeypatch.setattr(schedule, "monitor_jitter_seconds", lambda *args, **kwargs: jitter)
+        job = repo.update_job(job["job_id"], expected_version=job["version"], now=900, patch={
+            "execution_target": {"kind": "script", "asset_id": "monitor", "pinned_version": 1}})
+    service, scheduler = agent.scheduler_service, _background_scheduler(agent)
+    streaks = []
+    for step in range(7):
+        slot = 1000 + 60 * step
+        service.enqueue_ready_runs(now=slot)
+        if jitter:
+            assert not _job_runs(repo, job["job_id"])[0]["wake_signal_id"]
+            service.enqueue_ready_runs(now=slot + jitter)
+        (run,) = _job_runs(repo, job["job_id"])
+        start = slot + (59.5 if step < 3 else jitter + (1.1 if jitter else .02))
+        assert run["thread_id"] in scheduler.ready_thread_ids(now=start)
+        claim = _start_due(agent, run, start)
+        service.finish(claim, status="done", now=start + .1)
+        attention = repo.get_job(job["job_id"]).get("attention") or {}
+        streaks.append((attention.get("pickup_delay") or {}).get("count", 0))
+        if step == 2:
+            assert [n["event"] for n in attention.get("notices", ())].count("pickup_delay") == 1
+    assert streaks == [1, 2, 3, 0, 0, 0, 0]
+    assert not any(n["event"] == "pickup_delay" for n in attention.get("notices", ()))

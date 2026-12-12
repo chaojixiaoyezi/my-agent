@@ -210,11 +210,16 @@ def monitor_jitter_seconds(owner_id, monitor_id, *, window_seconds=30):
 # LLM: 原scheduled_for仍是周期身份；偏移只改变可派发时刻，不重复推进或延后重投。
 # 函数用途: 返回一个结构化资产监控的有效派发时间。
 def monitor_dispatch_after(run, *, owner_id, window_seconds=30):
-    base = max(float(run.get('dispatch_after') or 0), float(run.get('scheduled_for') or 0))
+    return max(float(run.get('dispatch_after') or 0),
+               monitor_pickup_at(run, owner_id=owner_id, window_seconds=window_seconds))
+
+
+def monitor_pickup_at(run, *, owner_id, window_seconds=30):
+    """只扣除计划内错峰。dispatch_after 可能已经包含真实的预留延迟。"""
+    scheduled = float(run.get('scheduled_for') or 0)
     if not isinstance(run.get('execution_target'), dict) or run.get('trigger') != 'due':
-        return base
-    return max(float(run.get('dispatch_after') or 0), float(run.get('scheduled_for') or 0)
-               + monitor_jitter_seconds(owner_id, run.get('job_id', ''), window_seconds=window_seconds))
+        return scheduled
+    return scheduled + monitor_jitter_seconds(owner_id, run.get('job_id', ''), window_seconds=window_seconds)
 
 
 def scheduler_slow_seconds(config=None) -> float:

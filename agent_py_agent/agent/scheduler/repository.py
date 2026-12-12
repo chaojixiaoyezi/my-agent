@@ -3815,6 +3815,7 @@ class SchedulerRepository(
         self.due_index = due_index
         self.conversation_store = conversation_store
         self.interval_overlap_policy_provider: Callable[[], str] | None = None
+        self.monitor_jitter_window_provider: Callable[[], int] | None = None
         self._store_payload_cache_lock = threading.Lock()
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
