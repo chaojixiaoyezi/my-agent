@@ -200,3 +200,16 @@ def test_submit_uses_panel_interception_before_background_command(monkeypatch):
     binding = PluginInputBinding(SimpleNamespace(snapshot=lambda: None))
     assert tui_plugin_commands.submit_plugin_command(object(), object(), "/plugins@x show", binding, "") is True
     assert len(calls) == 1
+
+
+def test_last_panel_retires_idle_worker_and_reopen_restarts_it():
+    board = PluginPanelBoard(_Fetch(), lambda: None)
+    try:
+        for _ in range(2):
+            assert board.toggle("p", "one") == "opened"
+            worker = board._thread
+            assert board.toggle("p", "one") == "closed"
+            worker.join(1.5)
+            assert not worker.is_alive()
+    finally:
+        board.close()

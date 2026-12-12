@@ -206,6 +206,8 @@ class _ChatJobQueue(queue.Queue):
         if size > self.max_bytes:
             raise ChatQueueFull(oversized=True)
         with self.not_full:
+            if self.is_shutdown:
+                raise queue.ShutDown
             # 原取回入口可在同一 mutex 内删任意作业；从仍在队中的至多 maxsize 条重算。
             self._sizes = {id(item): self._sizes[id(item)] for item in self.queue}
             if len(self.queue) >= self.maxsize or sum(self._sizes[id(item)] for item in self.queue) + size > self.max_bytes:

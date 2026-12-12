@@ -176,7 +176,8 @@ class _TuiPermissionController:
     ) -> dict[str, object]:
         request = ToolApprovalRequest.from_mapping(request_value)
         pending = self.open(request)
-        while not pending.ready.wait(0.05):
+        # 外部取消源可能只暴露状态检查；没有取消源时只等原审批决定。
+        while not pending.ready.wait(None if cancellation_token is None else 0.05):
             if _cancellation_requested(cancellation_token):
                 self.resolve(request.permission_id, "cancelled")
         decision = pending.decision or ToolApprovalDecision(

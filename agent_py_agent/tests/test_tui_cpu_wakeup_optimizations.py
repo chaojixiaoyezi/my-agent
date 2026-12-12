@@ -206,3 +206,99 @@ def test_long_wait_interruptible_by_stop_or_event(stop_only):
     finally:
         stop.set()
         thread.join(1)
+
+
+def test_idle_worker_parks_until_queue_shutdown():
+    import queue
+
+    from agent_py_agent.cli.chat_parts import tui_worker
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    jobs = SimpleNamespace(get=Mock(side_effect=queue.ShutDown))
+    cfg = SimpleNamespace(tui_runtime=TuiRuntime("idle"), jobs=jobs, stop_event=SimpleNamespace(is_set=lambda: False))
+    tui_worker._tui_worker_body(cfg)
+    jobs.get.assert_called_once_with()
+
+
+def test_idle_setting_saver_waits_for_submit_or_close(monkeypatch):
+    from agent_py_agent.cli.chat_parts.tui_setting_enqueue import SettingEnqueuer
+
+    saver = SettingEnqueuer(SimpleNamespace(stop_event=SimpleNamespace(is_set=lambda: False)))
+    waits = []
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        saver.closed = True
+
+    monkeypatch.setattr(saver.condition, "wait", wait)
+    saver._run()
+    assert waits == [None]
+
+
+def test_static_frame_parks_until_store_invalidates_then_keeps_terminal_frame(monkeypatch):
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    runtime = TuiRuntime("idle")
+    waits, frames = [], []
+    app = SimpleNamespace(invalidate=lambda: frames.append(len(waits)))
+
+    def wait(signals, delay):
+        waits.append(delay)
+        if len(waits) == 2:
+            runtime.publish_background_response("done", thread_id="t", message_id="m")
+            assert signals.event.is_set()
+            signals.event.clear()
+            signals.was_woken = True
+        else:
+            signals.was_woken = False
+        return len(waits) >= 5
+
+    monkeypatch.setattr(tui_threading._WakeableStop, "wait", wait)
+    tui_threading._refresh_loop(None, [app], runtime)
+    # 终帧后再按原节奏检查一次，无后续动画就重新停钟。
+    assert waits == [.25, None, .25, .25, None]
+    assert frames == [3]
+    assert not runtime.needs_periodic_refresh()
+
+
+def test_approval_wakes_on_navigation_and_reset_but_not_idle(monkeypatch):
+    from agent_py_agent.cli.chat_parts import tui_background_approvals as observation
+    from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    root = TuiRuntime("approval")
+    navigation = TuiAgentNavigationState(root)
+    old_callback = Mock()
+    navigation.set_view_change_callback(old_callback)
+    view = SimpleNamespace(active_agent_id="", active_thread_id="")
+    monkeypatch.setattr(navigation, "snapshot", lambda: view)
+    calls, delays, signals = [], [], []
+
+    def post(_agent, _path, body):
+        calls.append(body["operation"])
+        return 200, {"ok": True, "root_task_id": "", "agent_permission_requests": [], "coverage": "complete"}
+
+    def wait(delay=None):
+        delays.append(delay)
+        assert not signals
+        if len(delays) == 1:
+            root.set_notice("notice", duration_seconds=1)
+            assert not signals
+            view.active_agent_id, view.active_thread_id = "a", "t"
+            navigation._view_change(root)
+            assert signals
+        elif len(delays) == 2:
+            root.publish_conversation_reset("new")
+            assert signals
+
+    wake = SimpleNamespace(wait=wait, set=lambda: signals.append(True), clear=signals.clear)
+    stop = SimpleNamespace(is_set=lambda: len(delays) == 3)
+    monkeypatch.setattr(observation, "threading", SimpleNamespace(
+        Thread=lambda *, target, **_kwargs: SimpleNamespace(start=target)))
+    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    monkeypatch.setattr(observation, "_post_approval", post)
+    observation.start_background_approval_observation(object(), navigation, stop, wake)
+    assert delays == [None, 5, None]
+    assert calls == ["observe", "close"]
+    old_callback.assert_called_once_with(root)
+    assert navigation._view_change is old_callback

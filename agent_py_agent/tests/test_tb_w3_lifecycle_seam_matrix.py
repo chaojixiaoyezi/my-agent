@@ -619,6 +619,8 @@ class _Cell:
     def close(self):
         self.release.set()
         self.stop_event.set()
+        self.jobs.shutdown()
+        self.control.close_and_drain()
         for reconciler in (self.active, self.control):
             reconciler._wake.set()
             for name in ("_settings_wake",):

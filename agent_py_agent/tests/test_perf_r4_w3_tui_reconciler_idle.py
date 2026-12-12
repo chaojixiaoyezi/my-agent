@@ -82,3 +82,14 @@ def test_default_idle_delay_keeps_original_maximum(tmp_path):
 def test_construction_reads_tui_idle_poll_config():
     assert tui_actions._tui_idle_poll_seconds(SimpleNamespace(config=SimpleNamespace(tui_idle_poll_max_seconds=30.0))) == 30.0
     assert tui_actions._tui_idle_poll_seconds(object()) == 0.0
+
+
+def test_tui_exit_wakes_every_idle_outbox_lane(tmp_path):
+    from agent_py_agent.cli.chat_parts.tui import _drain_tui_control_saves
+
+    stop = SimpleNamespace(is_set=lambda: True)
+    active = _input(tmp_path, stop, idle_delay=30)
+    control = _control(tmp_path, stop, idle_delay=30)
+    params = SimpleNamespace(active_input_reconciler=active, control_operation_reconciler=control)
+    _drain_tui_control_saves(SimpleNamespace(_my_agent_control_params=params))
+    assert all(event.is_set() for event in (active._wake, control._wake, control._settings_wake, control._status_wake))

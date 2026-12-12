@@ -1666,6 +1666,7 @@ def test_reset_inflight_worker_survives_and_next_reply_visible(resets, stop_firs
     finally:
         agent.release.set()
         cfg.stop_event.set()
+        cfg.jobs.shutdown()
         thread.join(5)
         assert not thread.is_alive()
 
@@ -1767,6 +1768,7 @@ def test_review_local_show_prompt_is_discarded_after_reset():
     finally:
         agent.release.set()
         cfg.stop_event.set()
+        cfg.jobs.shutdown()
         thread.join(5)
         assert not thread.is_alive()
 
@@ -1801,4 +1803,5 @@ def test_completion_error_still_cleans_worker_refs(monkeypatch):
     finally:
         agent.release.set()
         cfg.stop_event.set()
+        cfg.jobs.shutdown()
         thread.join(5)

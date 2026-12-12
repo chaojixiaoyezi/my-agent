@@ -1491,6 +1491,10 @@ def _refresh_loop(
                 active_runtime = runtime_reader()
             if app_ref[0] is not None and active_runtime.needs_periodic_refresh():
                 app_ref[0].invalidate()
+            elif cadence.store in cadence.subscribed and active_runtime is cadence.runtime:
+                # 先完成原有动画/终帧检查，再停钟。订阅在检查前已生效，期间的更新仍留在 event。
+                if cadence.signals.wait(None):
+                    break
     finally:
         cadence.signals.close()
 

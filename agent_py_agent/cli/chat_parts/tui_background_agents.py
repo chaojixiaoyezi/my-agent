@@ -488,8 +488,6 @@ def start_business_observation(agent: object, navigation: object, stop_event: th
     """只启动 UI 只读观察；退出页面仅停止此观察，不停后台工作。"""
     projection = TuiBackgroundAgents(
         business_client_for_agent(agent, conversation_id=navigation.root_runtime.session_id), stop_event)
-    from .tui_background_approvals import start_background_approval_observation
-    start_background_approval_observation(agent, navigation, stop_event)
 
     def observe():
         delay, last, idle_cap, busy_delay = 5, None, _idle_poll_cap(agent), 0.0

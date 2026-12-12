@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -67,6 +68,7 @@ class TuiLoopContext:
     current_session_id: str
     pre_run: object | None = None
     exit_signal: TuiExitSignal | None = None
+    on_stop: Callable[[], None] | None = None
 
 
 # LLM: rich TUI 展开只读已保存的完整回复；直接使用slash_commands的共享解析规则，展示文案
@@ -262,7 +264,11 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
             if title_controller is not None:
                 title_controller.clear(ctx.app.output)
         finally:
-            _drain_tui_control_saves(ctx.app)
+            try:
+                if on_stop := getattr(ctx, "on_stop", None):
+                    on_stop()
+            finally:
+                _drain_tui_control_saves(ctx.app)
         if failure is not None:
             _print_tui_failure(ctx.app, exit_code=1, error=failure)
     if notification is not None and notification.signum:
@@ -282,6 +288,9 @@ def _drain_tui_control_saves(app: object) -> None:
     import json
 
     params = getattr(app, "_my_agent_control_params", None)
+    active = getattr(params, "active_input_reconciler", None)
+    if active is not None:
+        active.wake_for_shutdown()
     reconciler = getattr(params, "control_operation_reconciler", None)
     if reconciler is None:
         return
@@ -518,21 +527,30 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
         tui_runtime=tui_runtime,
         agent_navigation=agent_navigation,
     )
-    worker_started = threading.Event()
+    # direct 与 preflight 只有一个启动入口；原先仅用作布尔值的 Event 改给后台审批观察。
+    worker_started = False
+    approval_wake = threading.Event()
+
+    def stop_workers() -> None:
+        approval_wake.set()
+        params.jobs.shutdown()
 
     # LLM: worker 只能在 direct 模式立即启动，或在真实 Gateway readiness 成功后启动一次；排队输入可以等待但不能抢跑失败连接。
     # 函数用途: 幂等启动当前 TUI 的 worker 与刷新线程。
     def start_workers() -> None:
-        if worker_started.is_set() or stop_event.is_set():
+        nonlocal worker_started
+        if worker_started or stop_event.is_set():
             return
-        worker_started.set()
+        worker_started = True
         _start_worker_threads(params=_make_start_worker_params(params, refs))
         from .tui_background_agents import start_route_observation
 
         start_route_observation(params.agent, agent_navigation, refresh_stop)
         if params.use_gateway:
             from .tui_background_agents import start_business_observation
+            from .tui_background_approvals import start_background_approval_observation
 
+            start_background_approval_observation(params.agent, agent_navigation, refresh_stop, approval_wake)
             start_business_observation(params.agent, agent_navigation, refresh_stop)
             _start_upgrade_follow(params, refs, app)
 
@@ -567,6 +585,7 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
             current_session_id=params.current_session_id,
             pre_run=pre_run,
             exit_signal=notification,
+            on_stop=stop_workers,
         )
     )
 
