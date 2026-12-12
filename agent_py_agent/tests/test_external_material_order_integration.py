@@ -2,7 +2,6 @@
 # 模块用途: 离线验证外部材料提示的真实接线、独立默认、用户/agent 设置和超时取消边界。
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import io
 import json
@@ -33,7 +32,6 @@ from agent_py_agent.agent.settings.decision_settings_schema import decision_fiel
 from agent_py_agent.agent.tooling import web_fetch_runtime
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
 from agent_py_agent.agent.tooling.web import WebFetchTool
-from agent_py_agent.cli.chat_parts import tui_decision_menu
 from agent_py_agent.tests._tool_runtime_harness import (
     execute_canonical_test_call,
     runtime_snapshot_for_tools,
@@ -42,15 +40,7 @@ from agent_py_agent.tests.test_decision_external_material_order import install
 from agent_py_agent.tests.test_decision_external_material_order import prepared as prepared
 from agent_py_agent.tests.test_decision_model_profiles import decision
 from agent_py_agent.tests.test_decision_settings import host_at, patch
-from agent_py_agent.tests.test_tui_decision_menu import (
-    Gateway,
-    choose,
-    open_scope,
-    press,
-    running,
-    scope_index,
-    visible,
-)
+from agent_py_agent.tests.test_tui_decision_menu import assert_thread_mode_edit
 
 
 # LLM: 本 helper 只造 HTTP 响应字节，保留真实抓取的解析、网络范围校验、归档和 canonical 转换。
@@ -218,21 +208,4 @@ def test_config_defaults_and_original_agent_setting_tool_share_thread_override(t
 
 
 def test_original_tui_can_edit_external_material_thread_mode(tmp_path):
-    async def scenario():
-        gateway = Gateway(tmp_path)
-        async with running(tmp_path, gateway) as ui:
-            await open_scope(ui, thread=True)
-            # 接入点菜单跟在本会话可写的全部通用字段之后，位置按菜单口径现算。
-            await choose(ui, scope_index(gateway, "points", thread=True))
-            view = settings(gateway.host, "read", {"scope": "thread"}, thread_id=gateway.thread.thread_id)
-            points = [key for key in tui_decision_menu._POINTS if f"points.{key}.mode" in tui_decision_menu._fields(view)]
-            assert "外部材料阅读优先级" in visible(ui.app)
-            await choose(ui, points.index(module._POINT))
-            await choose(ui, 0)
-            # 模式改为"开启 + 观察模式"两个勾选：勾上开启、去掉观察即正式使用（apply），再 Tab 到保存
-            await press(ui, b" \x1b[B ")
-            await press(ui, b"\t\r")
-            result = settings(gateway.host, "read", {"scope": "thread"}, thread_id=gateway.thread.thread_id)
-            assert result["overrides"]["thread"][f"points.{module._POINT}.mode"] == "apply"
-            assert not any(name in {"decision_probe", "select", "set_default"} for name, _payload in gateway.calls)
-    asyncio.run(scenario())
+    assert_thread_mode_edit(tmp_path, module._POINT, "外部材料阅读优先级")
