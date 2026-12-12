@@ -9,11 +9,15 @@ from agent_py_agent.agent.gateway_parts.input_delivery_service import (
     reconcile_gateway_input_receipts,
 )
 from agent_py_agent.tests.test_gateway_managed_workspace_submit import (  # noqa: F401
+    P1_2_PENDING,
     _call,
     _workspace,
     portal,
 )
 from agent_py_agent.tests.test_mega_business_api_actions import background_http  # noqa: F401
+
+# 全部用例都经已移除的 sessions.submit 入口，随 P1-2 的 owner 决定一并移植或删除。
+pytestmark = P1_2_PENDING
 
 
 # 函数用途: 走真实受理→认领→处理→对账链，把一条本人门户输入推进到终态未知并返回其原请求编号与参数。

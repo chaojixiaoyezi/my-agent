@@ -18,6 +18,11 @@ from agent_py_agent.tests.test_mega_business_api_actions import (  # noqa: F401
     native_request,
 )
 
+# P1-2 待 owner 决定：受管本地用户唯一的提交入口（/client/business sessions.submit）已随业务空间移除，
+# submit_managed_workspace 暂无调用方。下列经该入口的用例原样保留、标记跳过，不在此替 owner 选定方案；
+# 决定后按所选入口移植或删除（P1-2：精简提交入口 / 通用路径服务受管用户 / 显式退役受管用户）。
+P1_2_PENDING = pytest.mark.skip(reason="P1-2 待 owner 决定：受管工作区提交入口 /client/business sessions.submit 已随业务空间移除")
+
 
 @pytest.fixture
 def portal(background_http):  # noqa: F811
@@ -99,6 +104,7 @@ def test_idle_managed_status_without_receipt_does_not_use_the_bootstrap_owner(po
     assert (getattr(base, "_owner_pool", None), getattr(base, "_managed_owner_pool", None)) == pools
 
 
+@P1_2_PENDING
 @pytest.mark.parametrize(("source", "explicit"), [("models", False), ("models", True), ("space", False), ("space", True)])
 def test_metadata_only_thread_accepts_its_first_managed_workspace(portal, source, explicit):
     server, _, accounts, _ = portal
@@ -120,6 +126,7 @@ def test_metadata_only_thread_accepts_its_first_managed_workspace(portal, source
     assert threads.require(before.thread_id).revision == bound.revision
 
 
+@P1_2_PENDING
 def test_competing_managed_first_workspaces_queue_one_scope(portal):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -146,6 +153,7 @@ def test_competing_managed_first_workspaces_queue_one_scope(portal):
     assert threads.require(before.thread_id).cwd == winner["workspace_path"]
 
 
+@P1_2_PENDING
 @pytest.mark.parametrize("used", [False, True])
 def test_managed_submit_cannot_first_bind_old_or_used_blank_thread(portal, used):
     from dataclasses import replace
@@ -164,6 +172,7 @@ def test_managed_submit_cannot_first_bind_old_or_used_blank_thread(portal, used)
     assert threads.require(thread.thread_id) == before
 
 
+@P1_2_PENDING
 def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, monkeypatch):
     from agent_py_agent.agent.gateway_parts import managed_workspace_submit
 
@@ -187,6 +196,7 @@ def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, 
 
 
 
+@P1_2_PENDING
 @pytest.mark.parametrize("account", ["enabled", "disabled", "deleted"])
 def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch, account):
     from uuid import uuid4
@@ -281,6 +291,7 @@ def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch
     ("other_thread", "GATEWAY_WORKSPACE_INVALID"),
     ("delegated_control", "DELEGATED_SCOPE_DENIED"),
 ])
+@P1_2_PENDING
 def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
     server, _, accounts, lifecycle = portal
     cwd = _workspace(accounts, "alice")
@@ -347,6 +358,7 @@ def test_generic_ask_cannot_submit_managed_owner(portal, disabled):
     assert not list(server.paths.inbox.glob("*.json"))
 
 
+@P1_2_PENDING
 def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatch):
     from agent_py_agent.agent.gateway_parts import managed_workspace_submit
 
@@ -372,6 +384,7 @@ def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatc
     assert not list((server.paths.root / "input_receipts").glob("*.json"))
 
 
+@P1_2_PENDING
 def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
