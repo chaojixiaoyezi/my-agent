@@ -235,10 +235,18 @@ def _start_due(agent, run, now):
 
 
 @pytest.mark.parametrize("owner", OWNERS)
-@pytest.mark.parametrize("start,end,following", [(1110, 1115, 1120), (1118, 1123, 1180)])
-def test_released_due_covers_wait_and_execution_once(tmp_path, owner, start, end, following):
+@pytest.mark.parametrize("misfire,start,end,advanced,following", [
+    ("skip", 1110, 1115, 1120, 1120),
+    ("skip", 1118, 1123, 1120, 1180),
+    # 显式合并原本已覆盖宽限外的积压，不能在处理普通排队时退化。
+    ("coalesce", 1121, 1125, 1180, 1180),
+])
+def test_released_due_covers_wait_and_execution_once(tmp_path, owner, misfire, start, end, advanced, following):
     agent, repo, job = _case(tmp_path, owner)
     job = _interval(repo, job, 60, 60)
+    if misfire != job["policy"]["misfire"]:
+        job = repo.update_job(job["job_id"], expected_version=job["version"], now=901,
+                              patch={"policy": {"misfire": misfire}})
     service, scheduler = agent.scheduler_service, _background_scheduler(agent)
     thread = job["thread_id"]
     with _foreground(agent.conversation_store, thread) as holder:
@@ -253,7 +261,7 @@ def test_released_due_covers_wait_and_execution_once(tmp_path, owner, start, end
     service.finish(claim, status="done", now=end)
     after = repo.get_job(job["job_id"])
     immediate = [r["scheduled_for"] for r in repo.reserve_due_runs(now=end + .1)]
-    assert (at_start, after["next_run_at"], immediate) == (1120, following, [])
+    assert (at_start, after["next_run_at"], immediate) == (advanced, following, [])
     assert after["schedule"] == job["schedule"] and after["run_count"] == 1
     (fresh,) = repo.reserve_due_runs(now=following)
     assert fresh["scheduled_for"] == following and fresh["run_id"] != run["run_id"]
