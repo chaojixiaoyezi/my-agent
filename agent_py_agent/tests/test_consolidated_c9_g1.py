@@ -428,20 +428,24 @@ def test_set_status_post_native_receipt_failure_is_committed(tmp_path, monkeypat
 
 
 # LLM: 身份账追加移动/撤销必须覆盖旧关联，local行不能错误投影成feishu。
-# 函数用途: 使用原生canonical关联写口验证来源和最新记录解析。
 def test_provider_links_keep_provider_and_latest_binding(tmp_path):
-    from agent_py_agent.agent.user_space.identity_store import (
-        CanonicalIdentityLinkRequest,
-        link_canonical_identity,
-    )
+    from agent_py_agent.agent.common.json_io import append_private_jsonl_records
+
     seed_user(tmp_path)
     ordinary = client(tmp_path, user='alice')
     home = ordinary.host.home_paths
-    link_canonical_identity(home, CanonicalIdentityLinkRequest('canonical-alice', 'local', 'alice', 'local/alice'))
-    link_canonical_identity(home, CanonicalIdentityLinkRequest('canonical-alice', 'feishu', 'moved-subject', 'local/alice'))
-    link_canonical_identity(home, CanonicalIdentityLinkRequest('canonical-bob', 'feishu', 'moved-subject', 'local/bob'))
-    link_canonical_identity(home, CanonicalIdentityLinkRequest('canonical-alice', 'feishu', 'revoked-subject', 'local/alice'))
-    link_canonical_identity(home, CanonicalIdentityLinkRequest('canonical-alice', 'feishu', 'revoked-subject', 'local/alice', 'revoked'))
+    links = [
+        ('alice', 'local', 'alice', 'active'),
+        ('alice', 'feishu', 'moved-subject', 'active'),
+        ('bob', 'feishu', 'moved-subject', 'active'),
+        ('alice', 'feishu', 'revoked-subject', 'active'),
+        ('alice', 'feishu', 'revoked-subject', 'revoked'),
+    ]
+    append_private_jsonl_records(home.linked_identities_jsonl, [
+        dict(schema_version='canonical-identity-link.v1', canonical_user_id=f'canonical-{owner}',
+             provider=provider, provider_subject_id=subject, owner_id=f'local/{owner}', status=status)
+        for owner, provider, subject, status in links
+    ], sort_keys=True)
     data = success(ordinary('identity.effective_permissions'))
     assert data['providers'] == [{'provider': 'local', 'linked': True, 'subject': 'alice'}]
 
@@ -2453,25 +2457,3 @@ def test_backend_does_not_generically_retry_classified_rejection(monkeypatch):
     assert not gateway._should_retry_http_error(
         http_error({"message": MESSAGE}), 0, 3,
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

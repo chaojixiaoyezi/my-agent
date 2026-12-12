@@ -72,8 +72,8 @@ def _notice_job(agent, repo, existing_job, *, route):
     from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
     from agent_py_agent.agent.user_space.identity_store import (
         ProviderIdentityRecord,
-        link_provider_identity,
     )
+    from agent_py_agent.tests.support.home_records import seed_provider_identity
 
     store, home = agent.conversation_store, agent.home_paths
     source = store.threads.require(existing_job.get('source_thread_id') or existing_job['thread_id'])
@@ -83,7 +83,7 @@ def _notice_job(agent, repo, existing_job, *, route):
     if route.startswith('fallback'):
         actor_id = 'ou_st_user' if feishu_owner else 'ou_admin'
         if feishu_owner:
-            link_provider_identity(home, ProviderIdentityRecord(provider='feishu', provider_subject_id=actor_id,
+            seed_provider_identity(home, ProviderIdentityRecord(provider='feishu', provider_subject_id=actor_id,
                                                                owner_kind='user', owner_id=actor_id))
         destination = store.threads.get_or_create({'channel': 'feishu', 'channel_conversation_id': 'oc_notice',
             'channel_user_id': actor_id, 'canonical_user_id': actor_id, 'owner_id': home.owner_id,

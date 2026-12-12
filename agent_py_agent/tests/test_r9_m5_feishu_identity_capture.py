@@ -14,7 +14,6 @@ from agent_py_agent.agent.owner_scoped_pool import _maybe_seed_feishu_call_name
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.identity_store import (
     ProviderIdentityRecord,
-    link_provider_identity,
     lookup_provider_identity,
     remember_feishu_display_name,
 )
@@ -23,6 +22,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     home_paths_with_owner,
     resolve_owner_home,
 )
+from agent_py_agent.tests.support.home_records import seed_provider_identity
 
 _UID = "ou_example"
 
@@ -77,7 +77,7 @@ def test_display_name_update_preserves_existing_identity_and_ignores_corrupt_ind
         provider="feishu", provider_subject_id=_UID, owner_kind="user", owner_id=_UID,
         canonical_user_id="canonical_example", display_name="旧名字",
     )
-    index = link_provider_identity(home, original)
+    index = seed_provider_identity(home, original)
     assert remember_feishu_display_name(home, open_id=_UID, display_name="  新名字  ")
     actual = lookup_provider_identity(home, provider="feishu", provider_subject_id=_UID)
     assert actual.owner_id == original.owner_id

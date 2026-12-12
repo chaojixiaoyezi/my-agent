@@ -15,9 +15,9 @@ from agent_py_agent.agent.gateway_parts.schedule_control import (
 from agent_py_agent.agent.scheduler import creator_access
 from agent_py_agent.agent.user_space.identity_store import (
     ProviderIdentityRecord,
-    link_provider_identity,
 )
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.support.home_records import seed_provider_identity
 from agent_py_agent.tests.test_scheduler_host_actor import create, group_case
 
 
@@ -67,8 +67,8 @@ def test_slash_same_cleanup_policy(tmp_path,monkeypatch,operation):
 def test_creator_names_from_identity_index_never_authorize_names(tmp_path,monkeypatch):
     agent,_,actor,tool=group_case(tmp_path)
     job=create(tool)
-    link_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu','ou_a','user','ou_a',display_name='同名甲'))
-    link_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu','ou_b','user','ou_b',display_name='同名甲'))
+    seed_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu','ou_a','user','ou_a',display_name='同名甲'))
+    seed_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu','ou_b','user','ou_b',display_name='同名甲'))
     agent._current_run_params.host_channel_actor=replace(actor,actor_id='ou_b')
     data=json.loads(tool.execute({'action':'list'}).output)
     assert data['total']==1 and data['jobs'][0]['creator_display']=='同名甲（feishu:ou_a）'

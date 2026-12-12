@@ -20,7 +20,6 @@ from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_ch
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.identity_store import (
     ProviderIdentityRecord,
-    link_provider_identity,
 )
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -28,6 +27,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     resolve_owner_home,
 )
 from agent_py_agent.cli.parser import build_parser
+from agent_py_agent.tests.support.home_records import seed_provider_identity
 
 _UID = "ou_example_001"
 _FEISHU = OwnerIdentity.provider_user("feishu", _UID)
@@ -144,7 +144,7 @@ def test_credential_database_symlink_and_admin_identity_are_rejected(homes):
 def test_exact_open_id_cannot_change_another_bound_owner(homes):
     admin, _ = homes
     store = _store(admin)
-    link_provider_identity(admin, ProviderIdentityRecord("feishu", _UID, "user", "ou_other"))
+    seed_provider_identity(admin, ProviderIdentityRecord("feishu", _UID, "user", "ou_other"))
     command = parse_conversation_control(f"/users feishu-bind {_UID} alice")
     result = execute_users_direct(SimpleNamespace(home_paths=admin), command)
     assert result.error_code == "IDENTITY_OWNER_MISMATCH"
@@ -192,7 +192,7 @@ def test_managed_target_aliases_and_public_views(homes, monkeypatch, capsys):
     admin, user = homes
     store = _store(admin)
     store.write_credentials(_UID, login_username="Alice.Example", require_existing=True)
-    link_provider_identity(admin, ProviderIdentityRecord("feishu", _UID, "user", _UID, display_name="Alice Example"))
+    seed_provider_identity(admin, ProviderIdentityRecord("feishu", _UID, "user", _UID, display_name="Alice Example"))
     agent = SimpleNamespace(home_paths=admin)
     tool = AdminControlsTool(agent)
     expected = {
@@ -234,7 +234,7 @@ def test_ambiguous_display_name_prevents_mutating_any_owner(homes, monkeypatch, 
     store = _store(admin)
     store.set_password_hash(other_id, "other-private-hash")
     for uid, alias in ((_UID, "first"), (other_id, "second")):
-        link_provider_identity(admin, ProviderIdentityRecord("feishu", uid, "user", uid, display_name="同名"))
+        seed_provider_identity(admin, ProviderIdentityRecord("feishu", uid, "user", uid, display_name="同名"))
         store.write_credentials(uid, login_username=alias, require_existing=True)
     agent = SimpleNamespace(home_paths=admin)
     tool = AdminControlsTool(agent)
@@ -258,7 +258,7 @@ def test_ambiguous_display_name_prevents_mutating_any_owner(homes, monkeypatch, 
 
 def test_read_only_admin_views_keep_old_sqlite_schema(homes):
     admin, user = homes
-    link_provider_identity(admin, ProviderIdentityRecord("feishu", _UID, "user", _UID, display_name="老用户"))
+    seed_provider_identity(admin, ProviderIdentityRecord("feishu", _UID, "user", _UID, display_name="老用户"))
     db = admin.root / "session_lock/private_chat_locks.db"
     db.parent.mkdir()
     connection = sqlite3.connect(db)
@@ -295,7 +295,7 @@ def test_authenticated_network_tool_uses_same_permissions_for_four_selectors(tmp
         store.set_password_hash(other_id, "second-private-hash")
         for uid, alias, display in ((_UID, "alice.example", "Alice Example"), (other_id, "other", "Other")):
             store.write_credentials(uid, login_username=alias, require_existing=True)
-            link_provider_identity(home, ProviderIdentityRecord("feishu", uid, "user", uid, display_name=display))
+            seed_provider_identity(home, ProviderIdentityRecord("feishu", uid, "user", uid, display_name=display))
 
         def check(execute, _actor):
             alias = "ALICE.EXAMPLE"
@@ -314,7 +314,7 @@ def test_authenticated_network_tool_uses_same_permissions_for_four_selectors(tmp
                 assert updated.ok, updated.output
                 assert json.loads(updated.output)["policy"]["owner_id"] == owner.owner_id
 
-            link_provider_identity(home, ProviderIdentityRecord("feishu", other_id, "user", other_id,
+            seed_provider_identity(home, ProviderIdentityRecord("feishu", other_id, "user", other_id,
                                                                 display_name="Alice Example"))
             before = owner.permissions_json.read_bytes(), other.permissions_json.read_bytes()
             ambiguous = execute({

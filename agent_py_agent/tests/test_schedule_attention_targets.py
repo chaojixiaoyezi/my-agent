@@ -13,8 +13,8 @@ from agent_py_agent.agent.scheduler.monitor_attention import (
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.user_space.identity_store import (
     ProviderIdentityRecord,
-    link_provider_identity,
 )
+from agent_py_agent.tests.support.home_records import seed_provider_identity
 from agent_py_agent.tests.test_scheduler_attention_routes import _pending, _second
 from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case
 
@@ -24,7 +24,7 @@ def _destinations(agent, job):
     source = agent.conversation_store.threads.require(job['source_thread_id'])
     if home.owner_kind == 'user':
         actor = source.channel_bindings[0].channel_user_id
-        link_provider_identity(home, ProviderIdentityRecord(provider='feishu', provider_subject_id=actor,
+        seed_provider_identity(home, ProviderIdentityRecord(provider='feishu', provider_subject_id=actor,
                                                            owner_kind='user', owner_id=actor))
         target = agent.conversation_store.threads.get_or_create({'channel': 'tui', 'channel_conversation_id': 'desk',
             'channel_user_id': 'desk', 'canonical_user_id': 'desk', 'owner_id': home.owner_id,
