@@ -469,3 +469,24 @@ def test_previous_enabled_snapshot_keeps_pending_deletion_on_read(tmp_path, home
     assert (refused.value.code, refused.value.status) == ("USER_DISABLED", 403)
     assert path.read_bytes() == original and home.exists() is home_present
     assert not (path.parent / "archive").exists()
+
+
+def test_deletion_retry_hides_exception_type_from_public_text(monkeypatch):
+    from agent_py_agent.agent.gateway_parts import users_control_service
+    from agent_py_agent.agent.tooling.admin_controls_tool import _user_control
+    from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserDeletionIncomplete
+
+    error = LocalUserDeletionIncomplete(7, "OSError")
+
+    def incomplete(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(users_control_service, "delete_local_user", incomplete)
+    result = _user_control(SimpleNamespace(home_paths=None), {"action": "delete_user", "user_id": "fixture"})
+    assert not result.ok and result.error_code == "STORE_UNAVAILABLE" and result.effect_outcome == "unknown"
+    assert "OSError" not in result.output + result.next_action + str(error)
+    reply = json.loads(result.output)
+    assert reply["error"]["retryable"] and reply["error"]["expected_revision"] == 7
+    assert reply["error"]["message"] == reply["next_action"] == result.next_action
+    assert "清理" in result.next_action and "继续删除" in result.next_action and "7" in result.next_action
+    assert error.exception_type == "OSError"

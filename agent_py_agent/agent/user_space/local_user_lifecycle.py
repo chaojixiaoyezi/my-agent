@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -52,8 +53,9 @@ class LocalUserDeletionIncomplete(HostAPIError):
 
     def __init__(self, revision, cause):
         HostAPIError.__init__(self, "STORE_UNAVAILABLE", 503, "unknown",
-                              f"账号已暂停使用，删除未确认完成（{cause}）。请按修订号 {revision} 继续删除同一账号以完成清理。")
+                              f"账号已暂停使用，存储记录或目录尚未确认清理完毕。请核对账号和修订号 {revision}，再决定是否继续删除。")
         self.revision = revision
+        self.exception_type = cause
 
     def to_payload(self):
         return {**HostAPIError.to_payload(self), "retryable": True, "expected_revision": self.revision}
@@ -484,7 +486,10 @@ class LocalUserLifecycle:
                 self.store.write_json(("local_users", "deleted", f"{uid}.json"), receipt)
                 unlink_file_beneath(self.store.root, ("local_users", f"{uid}.json"))
             except (OSError, ValueError, sqlite3.Error, CredentialUpdateError) as error:
-                raise LocalUserDeletionIncomplete(revision, type(error).__name__) from None
+                failure = LocalUserDeletionIncomplete(revision, type(error).__name__)
+                logging.getLogger(__name__).warning("账号删除未确认完成",
+                    extra={"exception_type": failure.exception_type, "expected_revision": revision})
+                raise failure from None
             message = "账号已删除。" + ("用户目录已归档。" if archive else "")
             if receipt["feishu_login_mapping_cleared"]:
                 message += "已解除飞书用户的同名登录映射，保留其独立账号。"
