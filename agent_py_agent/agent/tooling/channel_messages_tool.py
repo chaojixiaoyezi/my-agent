@@ -35,12 +35,13 @@ _SEARCH_FIELDS = ('query', 'chat_type', 'chat_ids', 'sender_type', 'start_time',
 # 函数用途: 声明当前群有界历史、本人会话与消息搜索及覆盖事实，保留默认折叠提示。
 def _model_spec():
     return ToolModelSpec(name="channel_messages", description=(
-        "只读飞书历史，先 status 查权限。list 读当前群。私聊用 selector=user，先 list_chats 取 chat_id 再 list，或 search 搜消息找人。"
+        "只读飞书历史，status 只查读取权限。只问能否发消息时，按当前会话已知能力回答，不明就说明无法确认，勿试发。"
+        "list 读当前群。私聊用 selector=user，先 list_chats 取 chat_id 再 list，或 search 搜消息找人。"
         "本人授权用 feishu_auth。时间戳 create_time 为毫秒。按 coverage 和 has_more 判断范围，话题回复可能不全。"),
         input_schema={"type": "object", "additionalProperties": False,
             "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": ["list", "list_chats", "search", "status"],
-                    "description": "status 查权限，list 读时段，list_chats 和 search 仅本人。"},
+                    "description": "status 查历史读取权限，list 读时段，list_chats 和 search 仅本人。"},
                 "selector": {"type": "string", "enum": ["current_group", "user"],
                     "description": "默认当前群，user 限本人 OAuth。"},
                 "chat_id": {"type": "string", "description": "本人 list 必填 list_chats 的会话编号。"},

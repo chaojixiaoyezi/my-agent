@@ -165,6 +165,17 @@ def test_open_progress_ledger_does_not_reconcile_or_resume_ordinary_final(tmp_pa
     assert not hasattr(result, "task_progress_auto_continued")
 
 
+@pytest.mark.parametrize(("params", "field", "guidance"), [
+    ({"action": "create"}, "error", "新建或更新用 update"),
+    ({"action": "read", "items": []}, "how_to_fix", "read 只接受可选的 run_id"),
+])
+def test_invalid_progress_requests_explain_how_to_recover(params, field, guidance) -> None:
+    outcome = TaskProgressTool(SimpleNamespace()).execute(params)
+    assert not outcome.ok and outcome.error_code == "TOOL_INVALID_ARGUMENTS"
+    assert outcome.effect_outcome == "not_started"
+    assert guidance in json.loads(outcome.output)[field]
+
+
 def test_task_progress_schema_requires_id_but_allows_partial_updates() -> None:
     schema = build_task_progress_model_spec().input_schema
     item_schema = schema["properties"]["items"]["items"]
