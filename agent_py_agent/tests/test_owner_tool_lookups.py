@@ -92,11 +92,51 @@ def test_lists_are_bounded_and_pageable(owner, monitor, monkeypatch):
     ):
         first = _read(owner, tool, **args, limit=size)
         assert first["total"] == size and first["has_more"]
-        assert 0 < len(first[key]) == first["next_offset"] <= 8 and "offset" in first["page_hint"]
+        cap = 50 if args["action"] == "list" else 8
+        assert len(first[key]) == first["next_offset"] == cap and "offset" in first["page_hint"]
         second = _read(owner, tool, **args, offset=first["next_offset"])
         assert second[key] and not {row[field] for row in first[key]} & {row[field] for row in second[key]}
         last = _read(owner, tool, **args, offset=size - 1)
         assert len(last[key]) == 1 and not last["has_more"] and last["next_offset"] is None
+
+
+@pytest.mark.parametrize("owner", [IDENTITIES[1]], indirect=True, ids=["feishu"])
+def test_monitor_list_mixes_triggers_and_pages_every_id_once(owner, monitor, monkeypatch):
+    jobs = [dict(monitor, job_id=f"job_{i:032x}", name=f"item-{i}", alias=f"job{i:04d}") for i in range(1024)]
+    jobs[-1].update(status="paused", next_run_at=0)
+    jobs[-2].update(schedule={"kind": "event_source"}, next_run_at=0)
+    jobs[-3].update(status="paused", schedule={"kind": "event_source"}, next_run_at=0)
+    monkeypatch.setattr(owner.scheduler_repository, "list_jobs", lambda: (jobs, []))
+
+    def page(**params):
+        return _read(owner, "schedule", action="list", **params)
+
+    first = page()
+    paused = page(status="paused")
+    assert (len(first["jobs"]), paused["total"]) == (8, 2)
+    assert {job["job_id"] for job in jobs[-3:]} <= {row["job_id"] for row in first["jobs"]}
+    assert all(row["status"] == "paused" for row in paused["jobs"])
+    assert page(status=["active"])["total"] == len(jobs) - 2
+    assert not owner.tools.tools["schedule"].execute({"action": "list", "status": "failed"}).ok
+    assert len(json.dumps(first, ensure_ascii=False)) < 3500
+    seen = []
+    while True:
+        assert first["offset"] == len(seen) and first["total"] == len(jobs)
+        seen.extend(row["job_id"] for row in first["jobs"])
+        if not first["has_more"]:
+            break
+        assert first["next_offset"] == len(seen)
+        first = page(offset=first["next_offset"], limit=50)
+    assert first["next_offset"] is None and len(seen) == len(set(seen)) == len(jobs)
+    assert set(seen) == {job["job_id"] for job in jobs}
+    for job in jobs:
+        job.update(name="长" * 160, prompt="段落" * 1000)
+    packed = page(limit=50)
+    assert 8 < len(packed["jobs"]) == packed["next_offset"] < 50
+    assert len(json.dumps(packed, ensure_ascii=False).encode()) < 25_000
+    following = page(limit=50, offset=packed["next_offset"])
+    resumed = [row["job_id"] for row in packed["jobs"] + following["jobs"]]
+    assert resumed == seen[:len(resumed)]
 
 
 def test_persona_read_and_wrong_tool_recovery(owner, tmp_path):

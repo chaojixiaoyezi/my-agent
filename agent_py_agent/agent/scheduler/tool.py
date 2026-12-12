@@ -8,10 +8,11 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from ..assets.asset_description import AssetDescriptionError, apply_description, description_view
-from ..assets.lookup import asset_page
+from ..assets.lookup import asset_page, asset_page_info
 from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
 from ..conversation.host_actor import HostActorError, resolve_host_actor
 from ..tooling.models import (
@@ -79,7 +80,7 @@ if TYPE_CHECKING:
 
 _ACTIONS = {
     "create": "登记新监控，不立即跑",
-    "list": "按下次运行时间分页查看",
+    "list": "按状态和触发类型交错分页",
     "search": "name 精确查 ID，query 按关键词搜索",
     "get": "按 name 或 job_id 查详情",
     "update": "改监控定义",
@@ -194,9 +195,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "execution": {"type": "object", "description": "执行策略（mode: followup|isolated, model_policy: inherit|fixed, profile_id）"},
                 "delivery": subschemas["delivery"],
                 "allow_self_repair": {"type": "boolean", "description": "允许自修（仅用户决定）"},
-                "limit": {"type": "integer", "description": "返回条数，list/search 最多 8 条"},
+                "limit": {"type": "integer", "description": "list 默认 8，最多 50；search 最多 8"},
                 "offset": {"type": "integer", "minimum": 0, "description": "list/search 续页传 next_offset"},
-                "status": {"type": ["string", "array"], "items": {"type": "string"}, "description": "history 状态过滤"},
+                "status": {"type": ["string", "array"], "items": {"type": "string"}, "description": "list 筛 active/paused，history 筛运行状态"},
                 "since": {"type": "string", "description": "history 起始时间"},
                 "until": {"type": "string", "description": "history 结束时间"},
                 "trigger": {"type": "string", "description": "history 触发类型"},
@@ -430,27 +431,7 @@ class ScheduleTool(BaseTool):
         if action in {"search", "get"}:
             return _lookup_monitor(self.agent, repository, action, params, metadata_only)
         if action == "list":
-            jobs, errors = repository.list_jobs()
-            jobs, page = asset_page(_visible_jobs(self.agent, jobs), params, default=3)
-            active_runs, run_errors = repository.active_runs_by_job()
-            blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs],
-                                             owner=repository.owner)
-            return _success(
-                action,
-                {
-                    **page,
-                    "jobs": [
-                        _with_monitor_list_fields(_job_projection(
-                            job,
-                            include_prompt=False,
-                            metadata_only=metadata_only,
-                            active_run=active_runs.get(str(job["job_id"])),
-                        ), job, blocks.get(str(job["job_id"])), metadata_only=metadata_only)
-                        for job in jobs
-                    ],
-                    "load_error_codes": [*errors, *run_errors],
-                },
-            )
+            return _list_monitors(self.agent, repository, params, metadata_only)
         job_id = str(params.get("job_id") or "").strip()
         if action not in {"create"} and not job_id:
             return _error("job_id 必填", "TOOL_INVALID_ARGUMENTS")
@@ -487,7 +468,7 @@ class ScheduleTool(BaseTool):
             return _success(action, inspect_monitor_execution(self.agent, repository, job_id,
                 actor=resolve_host_actor(self.agent, thread_id)))
         if action == "history":
-            statuses = _parse_history_statuses(params.get("status"))
+            statuses = _parse_statuses(params.get("status"), action="history")
             since = _parse_history_time_bound(params.get("since"), field_name="since")
             until = _parse_history_time_bound(params.get("until"), field_name="until")
             if since is not None and until is not None and since > until:
@@ -528,7 +509,7 @@ class ScheduleTool(BaseTool):
             params = {key: value for key, value in params.items() if key != "credential_targets"}
             if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS) and not asset_input["present"]:
                 job = repository.get_job(job_id)
-                outcome = _success(action, {"job": _job_projection(job, include_prompt=True),
+                outcome = _success(action, {"job": _job_projection(job),
                                             "settings_summary": _settings_summary(self.agent, job)})
                 return _with_credential_targets(self.agent, outcome, job_id, targets)
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
@@ -586,7 +567,7 @@ class ScheduleTool(BaseTool):
             if change is not None:
                 return _monitor_write_success(self.agent, repository, action, job, change.description,
                                               warn=asset_input["present"])
-        return _success(action, {"job": _job_projection(job, include_prompt=True)})
+        return _success(action, {"job": _job_projection(job)})
 
     # LLM: 原 tool actor 与命令共用控制服务；不可从参数替换收件人、身份或取消范围，仍由原 job CAS 验证。
     # 函数用途: 执行删除、当前取消、恢复核对和未来通知接管，返回原账本准确事实。
@@ -601,9 +582,9 @@ class ScheduleTool(BaseTool):
             handler = delete_monitor if action == 'delete' else cancel_monitor
             facts = handler(self.agent, repository, job_id, expected_version, actor=actor,
                 host_foreground_interactive=self._foreground_admin())
-            return _success(action, {**facts, 'job': _job_projection(facts['job'], include_prompt=True)})
+            return _success(action, {**facts, 'job': _job_projection(facts['job'])})
         job = takeover_notifications(self.agent, repository, job_id, expected_version, actor)
-        return _success(action, {'job': _job_projection(job, include_prompt=True)})
+        return _success(action, {'job': _job_projection(job)})
 
     # LLM: 锁外事件证明与锁内群授权仍守原门；job source沿原ExecutionOrigin/typed actor规范，工作任务编号仅作原执行审计。
     # 函数用途: 保存原聊天来源与后台位置，认证目标在创建线程前验证；非法策略不留下空后台线程。
@@ -1008,7 +989,7 @@ def _lookup_monitor(agent, repository, action, params, metadata_only):
 
     active_runs, run_errors = repository.active_runs_by_job()
     detail = _with_monitor_detail(repository, job, _job_projection(
-        job, include_prompt=True, metadata_only=metadata_only, active_run=active_runs.get(str(job["job_id"])),
+        job, metadata_only=metadata_only, active_run=active_runs.get(str(job["job_id"])),
     ), include_history=True, metadata_only=metadata_only)
     if not metadata_only:
         _label_job_targets(detail)
@@ -1120,15 +1101,66 @@ def _description_next_action() -> str:
             "描述由 agent 维护，不需要用户确认；只改名称或通知不需要 description。")
 
 
-# LLM: 描述版本是数字，纯元数据模式也给；预览正文只在普通模式给。
-# 函数用途: 给 list 的单行投影补描述预览、描述版本和逻辑版本。
-def _with_monitor_list_fields(projection: dict[str, object], job: dict[str, object], block, *,
-                              metadata_only: bool) -> dict[str, object]:
+def _list_monitors(agent, repository, params, metadata_only):
+    statuses = _parse_statuses(params.get("status"), action="list")
+    jobs, errors = repository.list_jobs()
+    # 只改变工具展示。轮次推进会改变下次运行时间，用稳定标识排序避免翻页重复、漏读。
+    groups = {}
+    for job in _visible_jobs(agent, jobs):
+        if statuses and job["status"] not in statuses:
+            continue
+        event = any(row["schedule"]["kind"] == "event_source" for row in job.get("rules") or (job,))
+        groups.setdefault((job["status"], event), []).append(job)
+    for group in groups.values():
+        group.sort(key=lambda job: job["job_id"])
+    batches = zip_longest(*(groups[key] for key in sorted(groups)))
+    ordered = [job for batch in batches for job in batch if job is not None]
+    selected, page = asset_page(ordered, params, max_limit=50)
+    active_runs, run_errors = repository.active_runs_by_job()
+    blocks = read_description_blocks(repository.root, [job["job_id"] for job in selected], owner=repository.owner)
+    rows = []
+    # 大量长名称、中文说明和旧规则也要留在单次工具输出预算内，详情按 job_id 读取。
+    remaining = 24_000
+    for job in selected:
+        key = job["job_id"]
+        row = _monitor_list_row(job, blocks.get(key), active_runs.get(key), metadata_only)
+        remaining -= len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
+        if rows and remaining < 0:
+            page = asset_page_info(len(ordered), page["offset"], len(rows))
+            break
+        rows.append(row)
+    return _success("list", {**page, "jobs": rows, "load_error_codes": list(dict.fromkeys([*errors, *run_errors]))})
+
+
+def _monitor_list_row(job, block, active_run, metadata_only):
+    rules = job.get("rules") or []
+    state = rules[0] if len(rules) == 1 else job
     fields = monitor_list_fields(job, block)
-    if metadata_only:
-        fields.pop("description")
-    projection.update(fields)
-    return projection
+    row = {
+        "job_id": job["job_id"], "alias": job.get("alias", job["job_id"]), "status": job["status"],
+        "definition_generation": job.get("definition_generation") or fields["logic_version"],
+        "schedule": {k: v for k, v in (job.get("schedule") or {}).items()
+                     if k in {"kind", "every_seconds", "at", "expression", "timezone"}},
+        "next_run_at": iso_from_timestamp(job.get("next_run_at")),
+        "last_run_status": state.get("last_run_status") or "",
+        "pre_script_enabled": bool(job.get("pre_script")),
+    }
+    if not metadata_only:
+        row.update(name=job["name"], prompt_preview=str(job.get("prompt") or "")[:60])
+        fields["description"] = fields["description"][:80]
+    else:
+        del fields["description"]
+    row.update(fields)
+    if active_run:
+        row["current_run"] = {key: active_run.get(key) for key in ("run_id", "status", "error_code", "delivery_status")}
+        row["current_run"]["started_at"] = iso_from_timestamp(active_run.get("started_at"))
+    if rules:
+        row.update(rules_read_only=True, rules_note=RULES_DEPRECATED_MESSAGE, rule_count=len(rules),
+                   rules=[{"id": rule["id"], "enabled": rule.get("enabled", True), "kind": rule["schedule"]["kind"]}
+                          for rule in rules[:3]])
+        if len(rules) > 3:
+            row["rules_hint"] = "仅预览前三条，全部规则用 get(job_id) 查看。"
+    return row
 
 
 # LLM: 只读一个描述旁路文件；纯元数据模式只补逻辑版本和描述版本两个数字。
@@ -1146,7 +1178,7 @@ def _with_monitor_detail(repository, job: dict[str, object], projection: dict[st
 # LLM: 提示只在本次确实写了描述时计算，资产目录每次调用只读一次；提示不阻断、不回滚已提交的写入。
 # 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
 def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool) -> ToolHandlerOutcome:
-    projection = _with_monitor_detail(repository, job, _job_projection(job, include_prompt=True), include_history=False)
+    projection = _with_monitor_detail(repository, job, _job_projection(job), include_history=False)
     payload: dict[str, object] = {"job": projection, "settings_summary": _settings_summary(agent, job)}
     if warn:
         warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
@@ -1241,7 +1273,6 @@ def _notice_destination_text(agent, delivery):
 def _job_projection(
     job: dict[str, object],
     *,
-    include_prompt: bool,
     active_run: dict[str, object] | None = None,
     metadata_only: bool = False,
 ) -> dict[str, object]:
@@ -1294,10 +1325,7 @@ def _job_projection(
     if job.get("execution_target") is not None:
         payload["execution_target"] = job.get("execution_target")
     payload["skill_refs"] = job.get("skill_refs") or []
-    prompt = str(job.get("prompt") or "")
-    payload["prompt" if include_prompt else "prompt_preview"] = (
-        prompt if include_prompt else prompt[:240]
-    )
+    payload["prompt"] = str(job.get("prompt") or "")
     return payload
 
 
@@ -1318,23 +1346,22 @@ def _failure_streak_projection(streak: object) -> dict[str, object] | None:
     }
 
 
-def _parse_history_statuses(value: object) -> tuple[str, ...]:
-    """校验并规范化 schedule(action='history') 的 status 过滤参数。"""
-    allowed = frozenset(
+def _parse_statuses(value: object, *, action: str) -> tuple[str, ...]:
+    allowed = {"active", "paused"} if action == "list" else frozenset(
         {"queued", "claimed", "running", "waiting", "done", "failed", "unknown", "cancelled", "skipped", "superseded"}
     )
     if value is None or value == "":
         return ()
     raw_items = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
     if raw_items is None:
-        raise ScheduleValidationError(f"history.status 必须是字符串或状态列表，仅支持 {sorted(allowed)}")
+        raise ScheduleValidationError(f"{action}.status 必须是字符串或状态列表，仅支持 {sorted(allowed)}")
     cleaned: list[str] = []
     for item in raw_items:
         if not isinstance(item, str) or not item.strip():
-            raise ScheduleValidationError(f"history.status 元素必须是非空字符串，仅支持 {sorted(allowed)}")
+            raise ScheduleValidationError(f"{action}.status 元素必须是非空字符串，仅支持 {sorted(allowed)}")
         normalized = item.strip()
         if normalized not in allowed:
-            raise ScheduleValidationError(f"history.status 含不支持的状态 '{normalized}'，仅支持 {sorted(allowed)}")
+            raise ScheduleValidationError(f"{action}.status 含不支持的状态 '{normalized}'，仅支持 {sorted(allowed)}")
         if normalized not in cleaned:
             cleaned.append(normalized)
     return tuple(cleaned)
@@ -1501,7 +1528,8 @@ def _success(action: str, payload: dict[str, object]) -> ToolHandlerOutcome:
     return ToolHandlerOutcome(
         "schedule",
         True,
-        json.dumps({"ok": True, "action": action, **payload}, ensure_ascii=False),
+        json.dumps({"ok": True, "action": action, **payload}, ensure_ascii=False,
+                   separators=(",", ":") if action == "list" else None),
         result_envelope={"settings_summary": payload["settings_summary"]} if "settings_summary" in payload else {},
     )
 
