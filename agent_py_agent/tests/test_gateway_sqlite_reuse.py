@@ -8,6 +8,7 @@ from contextlib import closing
 
 import pytest
 
+from agent_py_agent.agent.contracts.optimization_contracts import StoreSchemaNewerError
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
@@ -198,6 +199,65 @@ def test_turn_reuses_sibling_projections_under_idle_pressure(tmp_path, monkeypat
                 assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert (len(runtime_opens), len(local_opens)) == (1, 1)
     assert all(sqlite_pool.physical_sqlite_close_confirmed(db) for db in runtime_opens + local_opens)
+
+
+def _set_future_generation(path):
+    with closing(sqlite3.connect(path)) as other:
+        other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation', '3')")
+        other.commit()
+
+
+def test_verified_runtime_generation_expires_on_commit_and_replacement(tmp_path, monkeypatch, isolated_sqlite_cache):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    replacement = RuntimeRepository(tmp_path / "replacement.db")
+    _set_future_generation(replacement.db_path)
+    trace = []
+    connect = repo._runtime_connect
+
+    def traced():
+        db = connect()
+        db.set_trace_callback(trace.append)
+        return db
+
+    monkeypatch.setattr(repo, "_runtime_connect", traced)
+    with sqlite_connection_scope(True):
+        for _ in range(4):
+            with repo._runtime_connection() as db:
+                assert db.execute("SELECT 1").fetchone()[0] == 1
+        repeated = sum("FROM metadata WHERE key='schema_generation'" in sql for sql in trace)
+        _set_future_generation(repo.db_path)
+        with pytest.raises(StoreSchemaNewerError), repo._runtime_connection():
+            pytest.fail("借用旧连接时必须复核外部提交")
+        with closing(sqlite3.connect(repo.db_path)) as other:
+            other.execute("UPDATE metadata SET value='2' WHERE key='schema_generation'")
+            other.commit()
+        with repo._runtime_connection() as db:
+            assert db.execute("SELECT 1").fetchone()[0] == 1
+        # 先退役原连接并结清侧车，避免把旧 WAL 带到同路径的新库。
+        assert release_idle_scope_connections() == 1
+        for path in (repo.db_path, replacement.db_path):
+            with closing(sqlite3.connect(path)) as other:
+                assert other.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        old = repo.db_path.stat()
+        replacement.db_path.replace(repo.db_path)
+        assert old.st_ino != repo.db_path.stat().st_ino
+        with pytest.raises(StoreSchemaNewerError), repo._runtime_connection():
+            pytest.fail("同路径换库后必须拒绝较新代际")
+    assert repeated <= 1
+
+
+def test_write_generation_read_once_per_transaction(tmp_path, isolated_sqlite_cache):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    trace = []
+    with sqlite_connection_scope(True), repo._runtime_connection() as db:
+        db.set_trace_callback(trace.append)
+        db.execute("BEGIN IMMEDIATE")
+        db.rollback()
+        _set_future_generation(repo.db_path)
+        with pytest.raises(StoreSchemaNewerError):
+            db.execute("BEGIN IMMEDIATE")
+        assert not db.in_transaction
+    assert sum("FROM metadata WHERE key='schema_generation'" in sql for sql in trace) == 2
 
 
 def test_local_sibling_preserves_maintenance_deadline(tmp_path, isolated_sqlite_cache):
