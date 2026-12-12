@@ -32,7 +32,7 @@ from agent_py_agent.agent.tooling.registry import _declared_deferred_names
 # 既有合同“递归代理和持续目标控制属于主链、orchestration/goal 默认直出”不动（create_goal、update_goal、
 # cancel_subagents 保持直出），生产在用的 terminal_session、read_artifact、session_search、process_session 等同样保持直出。
 DECLARED = {
-    "asset_delivery", "datasources", "audit_group_invoke_asset", "audit_group_query",
+    "asset_delivery", "audit_group_invoke_asset", "audit_group_query",
     "admin_controls", "cancel_session_task", "compact_policy", "gateway_status",
     "manage_models", "memory_search", "remember", "package_build", "package_install",
     "remote_agent_push", "restart_gateway", "runtime_governance", "schedule",

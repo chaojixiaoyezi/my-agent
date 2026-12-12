@@ -70,7 +70,6 @@ from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
 from agent_py_agent.agent.tooling._filesystem_search import SearchTextTool
 from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool
 from agent_py_agent.agent.tooling.controlled_exec import ControlledExecTool
-from agent_py_agent.agent.tooling.datasources_tool import DatasourcesTool
 from agent_py_agent.agent.tooling.gateway_status import GatewayStatusTool
 from agent_py_agent.agent.tooling.mcp_client import MCPError, MCPToolInfo
 from agent_py_agent.agent.tooling.mcp_registration import build_proxy_tool
@@ -195,8 +194,6 @@ def test_cp1_structured_tool_error_and_render_for_prompt_error_details() -> None
 
 def test_cp2_new_error_codes_registered_and_unregistered_preserved() -> None:
     expected_codes = (
-        "DATASOURCE_WORKSPACE_NOT_AUTHORIZED",
-        "DATASOURCE_OPERATION_FAILED",
         "PTY_OWNER_SESSION_LIMIT_REACHED",
         "PTY_GLOBAL_SESSION_LIMIT_REACHED",
         "PRECHECK_TOOL_FAILED",

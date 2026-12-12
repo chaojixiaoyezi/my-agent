@@ -233,6 +233,18 @@ class ToolExecutor:
                     "item_allowed_tools_explicit": ["allowed_tools" in item for item in source_items],
                 }
 
+        guidance = tool_aliases.retired_datasource_guidance(name, arguments)
+        if guidance and (name != "datasources" or name not in snapshot.available_tool_names):
+            missing = name == "datasources"
+            decision = ActionDecision("deny", ("TOOL_NOT_IN_RUNTIME_SNAPSHOT" if missing else "TOOL_INVALID_ARGUMENTS",), {
+                "failure_stage": "authorization" if missing else "validation",
+                "reported_error_code": "TOOL_RETIRED_REDIRECT",
+                "unavailable_reason": guidance,
+                "next_action": guidance,
+            })
+            return ToolExecution(original, decision, _decision_result(original, decision, time.monotonic()),
+                                 ("received", "persisted", "projected"))
+
         if name == "business_spaces" and "business_spaces" not in snapshot.available_tool_names:
             redirect = dead_business_spaces_redirect(arguments if isinstance(arguments, dict) else {})
             err_details = {k: v for k, v in redirect.items() if k != "next_action"}

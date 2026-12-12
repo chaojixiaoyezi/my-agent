@@ -616,16 +616,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "用户配置写入失败或结果未核实；检查现行配置与原变更日志，确认后再修改。",
     ),
     error_entry(
-        "DATASOURCE_WORKSPACE_NOT_AUTHORIZED", "permission",
-        RecoveryAction.CHANGE_STRATEGY,
-        "工作区未获宿主授权，本次数据源操作未执行；省略 workspace_root 以使用宿主绑定目录，或改用已授权工作区根路径。",
-    ),
-    error_entry(
-        "DATASOURCE_OPERATION_FAILED", "tool",
-        RecoveryAction.MANUAL_REVIEW,
-        "数据源操作发生异常；写类动作请先用 list/get 核对规格与 revision，读类动作请核对数据源代号、配置及权限后再调整参数。",
-    ),
-    error_entry(
         "PTY_OWNER_SESSION_LIMIT_REACHED", "resource",
         RecoveryAction.CHANGE_STRATEGY,
         "当前 owner 的活跃终端会话数已达上限，本次未启动；请先用 terminal_session(action='list') 查看并关闭不再使用的会话，或改用 run_command。",

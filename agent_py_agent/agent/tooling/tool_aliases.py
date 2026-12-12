@@ -93,3 +93,17 @@ def resolve_tool_redirect(snapshot: ToolRuntimeSnapshot, name: str) -> ToolRedir
         del fields["action"]
         required.pop("action", None)
     return ToolRedirect(name, runtime.model_spec, action, tuple(fields), tuple(required))
+
+
+def retired_datasource_guidance(name: str, arguments: object) -> str:
+    """旧入口不能代为执行脚本，也不能把旧参数或凭据带到新调用。"""
+    if name == "datasources":
+        return "数据源工具已停用，本次未执行。请用固定脚本（scripts）读写专属目录，定时检查用监控（schedule）的 pre_script。"
+    if not isinstance(arguments, dict):
+        return ""
+    if name == "scripts" and (arguments.get("action") in ("update_sources", "record_candidate")
+                              or "data_sources" in arguments or "override_data_sources" in arguments):
+        return "固定脚本（scripts）已停用数据源设置，本次未执行。请用 save 保存代码，run 时用 inputs 传参数、credentials 指定卡片凭据。"
+    if name == "admin_controls" and arguments.get("asset_kind") == "datasource":
+        return "数据源资产已停用，本次未执行。请用固定脚本（scripts）保存处理逻辑，分发时选 asset_kind=script。"
+    return ""

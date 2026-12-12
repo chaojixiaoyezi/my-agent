@@ -744,8 +744,7 @@ def _deferred_tool_projection(registry, snapshot, allowed_tools=None):
 
 
 def _tool_search_index_spec(spec: ToolModelSpec) -> ToolModelSpec:
-    aliases = {"scripts": ("script", "脚本", "skill"),
-               "datasources": ("datasource", "数据源", "sqlite", "database", "数据库", "credential")}
+    aliases = {"scripts": ("script", "脚本", "skill")}
     words = aliases.get(spec.name, ())
     return fast_replace(spec, hints=fast_replace(spec.hints, keywords=(*spec.keywords, *words))) if words else spec
 
