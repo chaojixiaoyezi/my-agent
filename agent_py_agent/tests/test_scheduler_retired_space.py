@@ -94,3 +94,62 @@ def test_first_refusal_pauses_monitor_and_notifies_once_on_its_channel(legacy_mo
     notice, = c.notices()
     assert "空间巡检" in notice and "已暂停" in notice and "业务空间已移除" in notice
     assert "/" not in notice and "my-agent" not in notice
+
+
+def test_no_model_context_inheritance_and_no_new_binding_from_legacy_turn(legacy_monitor):
+    from agent_py_agent.agent.scheduler.execution_policy import (
+        ScheduledBusinessContextError,
+        capture_business_context,
+    )
+
+    c = legacy_monitor
+    row = c.repo.get_job(c.job_id)["business_context"]
+    params = RunParams(task_attributes={"business_context": row})
+    agent = SimpleNamespace(home_paths=c.agent.home_paths, _current_run_params=params)
+    assert capture_business_context(agent) is None
+    context = BusinessExecutionContext.from_dict(row)
+    params.business_context = context
+    agent.subagents = SimpleNamespace(runtime_db=SimpleNamespace(business_context_for_execution=lambda **kw: context))
+    with pytest.raises(ScheduledBusinessContextError, match="SCHEDULER_SPACE_RETIRED"):
+        capture_business_context(agent)
+
+
+def test_legacy_run_is_frozen_but_not_executable_and_unbound_job_stays_unbound(legacy_monitor):
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.business_contracts import BusinessPackageVersion
+    from agent_py_agent.agent.scheduler.execution_policy import (
+        ScheduledBusinessContextError,
+        scheduled_business_context,
+        verified_scheduled_business_metadata,
+    )
+    from agent_py_agent.agent.scheduler.repository import _reserved_run
+
+    c = legacy_monitor
+    job = c.repo.get_job(c.job_id)
+    context = replace(BusinessExecutionContext.from_dict(job["business_context"]),
+        asset_version_refs=("synthetic-v1",), selected_method_refs=("capability:synthetic-pack",),
+        package_versions=(BusinessPackageVersion("capability:synthetic-pack", "digest-v1", "activation-v1"),),
+        package_versions_state="frozen")
+    job["business_context"] = context.to_dict()
+    run = _reserved_run(job, trigger="schedule", scheduled_for=1000, dispatch_after=1000, now=1000)
+    repo = SimpleNamespace(owner=c.repo.owner, get_job=lambda *args, **kwargs: job, get_active_run=lambda _: run)
+    agent = SimpleNamespace(scheduler_repository=repo, home_paths=c.agent.home_paths, conversation_store=c.store)
+    params = RunParams(task_id=run["run_id"], source="scheduler_tool", business_context=context,
+                       task_attributes={"conversation_thread_id": run["thread_id"]})
+    with pytest.raises(ScheduledBusinessContextError, match="RUN_UNCLAIMED"):
+        verified_scheduled_business_metadata(agent, params, c.agent.home_paths.owner_id)
+    run.update(status="claimed", claim_id="synthetic-claim")
+    with pytest.raises(ScheduledBusinessContextError, match="SCHEDULER_SPACE_RETIRED"):
+        verified_scheduled_business_metadata(agent, params, c.agent.home_paths.owner_id)
+    job["business_context"]["package_versions"][0]["version_ref"] = "digest-v2"
+    assert run["business_context"] == context.to_dict()
+    with pytest.raises(ScheduledBusinessContextError, match="SOURCE_CONFLICT"):
+        scheduled_business_context(agent, run)
+    with pytest.raises(ScheduledBusinessContextError, match="OWNER_MISMATCH"):
+        scheduled_business_context(agent, {**run, "owner": {"id": "other"}})
+    legacy = deepcopy(run)
+    legacy.pop("business_context")
+    job.pop("business_context")
+    assert scheduled_business_context(agent, legacy) is None
