@@ -437,6 +437,27 @@ class HostCredentialUse:
                         stage="credential_state",
                         effect_outcome="not_started",
                     )
+                if row.get("access_scope") in ("owner", "group"):
+                    from .task_credential_groups import (
+                        select_space_credential,
+                        space_credential_error,
+                    )
+
+                    # 租约已写入子进程文件。排队期间即使同名轮换也只能拒绝，不能拿新卡的状态放行旧文件。
+                    origin, alias = row["origin"], row.get("alias")
+                    selection = select_space_credential(
+                        self._agent, ("alias", alias) if alias else ("origin", origin),
+                        explicit_ref=credential_ref, require_origin=origin, scope=scope, notify_expiry=False,
+                    )
+                    if selection.status != "selected":
+                        raise space_credential_error(selection, stage="credential_state")
+                    if selection.credential_ref != credential_ref:
+                        raise CredentialInputError(
+                            "CREDENTIAL_INPUT_UNAVAILABLE",
+                            "凭据已被替换，未启动子进程。请用当前凭据重新执行。",
+                            stage="credential_state",
+                            effect_outcome="not_started",
+                        )
 
     # LLM: web_fetch 未给 credential_ref 时只读本空间池预选同origin的已配置HTTP凭据；不授权、不解密（随后仍走原认证器全部门），
     #   任何解析异常都返回 None，保证公开URL照常匿名请求。
