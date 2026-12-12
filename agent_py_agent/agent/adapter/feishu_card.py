@@ -22,57 +22,6 @@ _FEISHU_CARD_TIMEOUT_SECONDS = 10.0
 _TARGET_LABEL = {"soul": "长期人设(SOUL)"}
 
 
-# LLM: 按钮只携原pending token/明确choice，独立cancel不替确认、不扩大写权限。
-# 函数用途: 构造人设确认、不写与取消三项卡，真正状态由原pending CAS决定。
-def build_persona_confirm_card(
-    token: str,
-    target: str,
-    content: str,
-    *,
-    action: str = "add",
-) -> dict[str, Any]:
-    """构造『确认写入长期设定』交互卡片:一句话说明 + 【✅ 确认写入】【❌ 不写】两个按钮。
-    按钮 value 带 {token, choice}(confirm/decline),回调据此定位待确认记录并落写/取消。"""
-    label = _TARGET_LABEL.get(target, "长期设定")
-    verb = {"add": "写入", "replace": "替换", "remove": "删除"}.get(action, "修改")
-    subject = content or "所选条目"
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "template": "blue",
-            "title": {"tag": "plain_text", "content": f"确认{verb}长期设定"},
-        },
-        "elements": [
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": f"要在你的{label}中{verb} **{subject}** 吗?\n(长期设定每轮都生效,点了确认我才改。)",
-                },
-            },
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": f"✅ 确认{verb}"},
-                        "type": "primary",
-                        "value": {"token": token, "choice": "confirm"},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "❌ 不写"},
-                        "type": "default",
-                        "value": {"token": token, "choice": "decline"},
-                    },
-                    {"tag":"button","type":"default","text":{"tag":"plain_text","content":"取消"},
-                     "value":{"token":token,"choice":"cancel"}},
-                ],
-            },
-        ],
-    }
-
-
 # LLM: 原卡片数据与宿主认证只发固定接口，失败仅类型日志，不影响未确认人格的权限门。
 # 函数用途: 沿原认证运输发送确认卡，失败依旧不写长期人格。
 def send_interactive_card(app_id: str, app_secret: str, open_id: str, card: dict[str, Any]) -> bool:
@@ -344,7 +293,6 @@ def _post_json(
 
 __all__ = [
     "apply_card_action",
-    "build_persona_confirm_card",
     "extract_card_action",
     "extract_webhook_card_action",
     "send_interactive_card",

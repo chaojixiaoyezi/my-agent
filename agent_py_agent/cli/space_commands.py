@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from uuid import uuid4
 
@@ -27,14 +27,6 @@ def _action_spec(action: str):
         from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_action_spec
 
         return v13_action_spec(action)
-
-
-def _is_business_action(action: str) -> bool:
-    try:
-        _action_spec(action)
-    except HostAPIError:
-        return False
-    return True
 
 
 @lru_cache(maxsize=1)
@@ -188,7 +180,6 @@ def business_client_for_agent(agent: object, *, conversation_id: str = "") -> Bu
 @dataclass
 class BusinessCommandSession:
     client: BusinessClient
-    workflow_table: object = field(default=None)
 
 
 _VERB_MAP = {
@@ -344,3 +335,7 @@ def run_business_cli(args, *, command: str) -> int:
 # 函数用途: 处理 my-agent space 命令。
 def cmd_space(args) -> int:
     return run_business_cli(args, command='space')
+
+
+def cmd_team(args) -> int:
+    return run_business_cli(args, command='team')

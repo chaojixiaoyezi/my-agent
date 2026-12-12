@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -154,46 +153,3 @@ class TestStartStopAll:
         manager.start_all()  # 不应该抛出
 
         adapter.start.assert_called_once()
-
-
-class TestActiveChannel:
-    """测试活跃通道查询。"""
-
-    def test_no_session_file(self):
-        """无会话文件时返回 None。"""
-        from agent_py_agent.agent.adapter.manager import ChannelManager
-
-        manager = ChannelManager()
-        result = manager.get_active_channel("user_123")
-
-        assert result is None
-
-    def test_get_active_channel(self, tmp_path: Path):
-        """验证获取活跃通道。"""
-        import json
-
-        from agent_py_agent.agent.adapter.manager import ChannelManager
-
-        session_file = tmp_path / "active_channels.json"
-        session_file.write_text(json.dumps({"user_123": "feishu"}), encoding="utf-8")
-
-        manager = ChannelManager()
-        manager._session_channel_file = session_file
-
-        result = manager.get_active_channel("user_123")
-        assert result == "feishu"
-
-    def test_get_active_channel_missing_user(self, tmp_path: Path):
-        """用户不存在时返回 None。"""
-        import json
-
-        from agent_py_agent.agent.adapter.manager import ChannelManager
-
-        session_file = tmp_path / "active_channels.json"
-        session_file.write_text(json.dumps({"other_user": "feishu"}), encoding="utf-8")
-
-        manager = ChannelManager()
-        manager._session_channel_file = session_file
-
-        result = manager.get_active_channel("user_123")
-        assert result is None

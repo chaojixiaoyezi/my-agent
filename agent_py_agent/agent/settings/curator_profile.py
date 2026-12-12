@@ -7,7 +7,6 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
 
 from ..backends.errors import ModelNotConfiguredError
 from .config_io import load_simple_yaml
@@ -151,17 +150,6 @@ def curator_profile_description(agent: object, profile_id: str) -> str:
     except ModelNotConfiguredError as exc:
         return f"{label}；不可用：{exc.profile_reason}"
     return f"{label}；模型：{config.model_name or '未配置'}"
-
-
-# LLM: 不可变；thread_profiles 只含“用自己模型”的会话（编号 → 生效档案），没列出的会话用 owner 默认；
-#   fallback_reasons 只记选了模型却不可用、退回默认的会话（没选过不算退回）；configs 是各生效档案的完整连接配置。
-# 类用途: 一批会话在记忆整理时各用哪个模型的只读解析结果。
-@dataclass(frozen=True)
-class CuratorThreadProfiles:
-    default_profile_id: str
-    thread_profiles: dict[str, str]
-    fallback_reasons: dict[str, str]
-    configs: dict[str, object]
 
 
 # 函数用途: 读 owner 当前选中的模型编号；目录读不了时返回空串（默认组照常用原解析器报错）。

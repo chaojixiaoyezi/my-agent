@@ -23,11 +23,6 @@ COLLAPSE_PREVIEW_CHARS = 900
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def progress_bar(ratio: float, width: int = 10) -> str:
-    filled = int(ratio * width)
-    return "█" * filled + "░" * (width - filled)
-
-
 def collapse_response_text(
     text: str,
     *,
@@ -72,10 +67,6 @@ def style_text(text: str, *codes: str) -> str:
     if not codes or not supports_ansi():
         return text
     return "".join(codes) + text + RESET
-
-
-def color_text(text: str, color: str) -> str:
-    return style_text(text, color)
 
 
 def supports_ansi() -> bool:
@@ -127,8 +118,6 @@ __all__ = [
     "COLLAPSE_PREVIEW_CHARS",
     "COLLAPSE_PREVIEW_LINE_COUNT",
     "collapse_response_text",
-    "color_text",
-    "progress_bar",
     "startup_banner",
     "strip_ansi",
     "style_text",

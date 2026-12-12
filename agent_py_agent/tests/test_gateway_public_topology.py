@@ -76,8 +76,8 @@ def test_service_formats_keep_selected_config_without_worker_flag(tmp_path, monk
     monkeypatch.setattr(gateway_service, "_service_working_directory", lambda *args, **kwargs: tmp_path)
     monkeypatch.setattr(gateway_service, "_detect_venv_dir", lambda: None)
     monkeypatch.setattr(gateway_service, "_resolve_node_path", lambda: None)
-    unit = gateway_service.generate_systemd_unit_text(config_path=path)
-    plist = gateway_service.generate_launchd_plist_text(config_path=path)
+    unit = gateway_service._render_systemd_unit(False, *gateway_service._service_runtime_paths(path))
+    plist = gateway_service._render_launchd_plist(*gateway_service._service_runtime_paths(path))
     ET.fromstring(plist)
     assert str(path) in unit and str(path) in plist
     assert "--worker" not in unit and "--worker" not in plist
@@ -101,9 +101,9 @@ def test_selected_config_argv_survives_spaces_and_xml_characters(tmp_path, monke
     path = tmp_path / "chosen & special % cfg.yaml"
     path.write_text("gateway_worker_process_count: 2\n")
     monkeypatch.setattr(gateway_service, "_service_working_directory", lambda *args, **kwargs: tmp_path)
-    unit = gateway_service.generate_systemd_unit_text(config_path=path)
+    unit = gateway_service._render_systemd_unit(False, *gateway_service._service_runtime_paths(path))
     assert json.dumps(str(path), ensure_ascii=False).replace("%", "%%") in unit
-    document = ET.fromstring(gateway_service.generate_launchd_plist_text(config_path=path))
+    document = ET.fromstring(gateway_service._render_launchd_plist(*gateway_service._service_runtime_paths(path)))
     assert str(path) in [node.text for node in document.findall(".//array/string")]
 
 

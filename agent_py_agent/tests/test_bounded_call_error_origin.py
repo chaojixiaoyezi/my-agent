@@ -1,8 +1,5 @@
-"""原有界线程错误出处只读证明；不调用旧Context，不创建第二调用账或权限。"""
 from __future__ import annotations
 
-import contextvars
-import copy
 import threading
 import time
 from contextlib import contextmanager
@@ -45,53 +42,3 @@ def held_call(monkeypatch, *, operation=lambda: "actual-result", key="origin-cal
                 assert not worker.is_alive()
             with bounded._CALL_LOCK:
                 bounded._reap_calls_locked()
-
-
-def test_only_original_self_issued_error_can_read_same_captured_context(monkeypatch):
-    marker = contextvars.ContextVar("bounded-origin-marker")
-    value = object()
-    marker.set(value)
-    with held_call(monkeypatch) as (error, call):
-        origin = bounded.bounded_call_error_origin(error)
-        assert type(origin) is contextvars.Context and origin.get(marker) is value
-        assert call.retained() and bounded.bounded_call_drain_snapshot() == (call,)
-        marker.set(object())
-        assert bounded.bounded_call_error_origin(error) is origin and origin.get(marker) is value
-    assert bounded.bounded_call_error_origin(error) is None
-
-
-@pytest.mark.parametrize("fault", ["error_copy", "same_id", "call_copy", "context_copy", "reason", "id"])
-def test_copied_or_forged_origin_cannot_claim_actual_call(monkeypatch, fault):
-    with held_call(monkeypatch) as (error, call):
-        tested = error
-        if fault == "error_copy":
-            tested = type(error).__new__(type(error))
-            tested.__dict__.update(error.__dict__)
-        elif fault == "same_id":
-            tested = bounded.BoundedCallExitUnconfirmedError(error.call_id, error.reason)
-        elif fault == "call_copy":
-            tested._call_origin = copy.copy(call)
-        elif fault == "context_copy":
-            call.context = call.context.copy()
-        elif fault == "reason":
-            tested.reason = "worker_identity_changed"
-        else:
-            tested.call_id = "bounded-call:foreign"
-        assert bounded.bounded_call_error_origin(tested) is None
-
-
-def test_callback_old_error_is_never_rebound_to_new_call(monkeypatch):
-    with held_call(monkeypatch, key="old-origin") as (old, old_call):
-        old_origin = bounded.bounded_call_error_origin(old)
-
-        def fail():
-            raise old
-
-        # 新调用实际线程正常退出；finally不能把业务抛来的旧错误盖成新调用出处。
-        with pytest.raises(bounded.BoundedCallExitUnconfirmedError) as caught:
-            bounded.call_with_deadline(fail, deadline=time.monotonic() + 1,
-                                       resource_key="new-origin", wait_for_exit=True)
-        assert caught.value is old
-        assert bounded.bounded_call_error_origin(old) is old_origin
-        assert old._call_origin is old_call
-    assert bounded.bounded_call_error_origin(old) is None

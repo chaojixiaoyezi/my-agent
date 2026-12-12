@@ -117,9 +117,9 @@ def test_regression_config_coerce_int_out_of_range():
 
 def test_regression_config_coerce_float_valid_range():
     """验证浮点数在有效范围内"""
-    from agent_py_agent.agent.settings.config import _coerce_float_config
+    from agent_py_agent.agent.settings.services._coercion import CoercionService
 
-    result, warn = _coerce_float_config("temperature", "0.7", 0.5, min_val=0.0, max_val=2.0)
+    result, warn = CoercionService.coerce_float("temperature", "0.7", 0.5, min_val=0.0, max_val=2.0)
     assert result == 0.7
 
 

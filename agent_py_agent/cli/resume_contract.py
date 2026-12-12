@@ -61,22 +61,6 @@ class CliContinuationContext:
         )
 
 
-def continuation_from_params(params: RunParams) -> CliContinuationContext | None:
-    """从 RunParams 还原契约（首轮 run 收口后读取，供 loop 续跑）。"""
-    if not str(getattr(params, "continuation_root_task_id", "") or "").strip():
-        return None
-    return CliContinuationContext(
-        root_task_id=str(params.continuation_root_task_id),
-        root_run_id=str(params.continuation_root_run_id or params.run_id or ""),
-        root_thread_id=str(params.continuation_root_thread_id or ""),
-        root_request_id=str(
-            getattr(params, "continuation_root_request_id", "") or params.request_id or ""
-        ),
-        continuation_seq=int(getattr(params, "continuation_seq", 0) or 0),
-        parent_attempt_id=str(params.continuation_parent_attempt_id or ""),
-    )
-
-
 def record_budget_exhausted(
     *,
     agent: object,

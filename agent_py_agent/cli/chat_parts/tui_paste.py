@@ -75,29 +75,10 @@ def expand_tui_paste_refs(
     return expanded
 
 
-# LLM: merge_tui_paste_refs 保持 first-seen 次序并拒绝同 id 不同内容；跨草稿合并若需重编号必须由更高层显式完成。
-# 函数用途: 合并若干草稿的粘贴引用且验证身份不冲突。
-def merge_tui_paste_refs(
-    groups: tuple[tuple[TuiPastedTextRef, ...], ...],
-) -> tuple[TuiPastedTextRef, ...]:
-    merged: list[TuiPastedTextRef] = []
-    seen: dict[int, TuiPastedTextRef] = {}
-    for group in groups:
-        for reference in group:
-            current = seen.get(reference.paste_id)
-            if current is not None and current != reference:
-                raise ValueError(f"conflicting TUI paste id: {reference.paste_id}")
-            if current is None:
-                seen[reference.paste_id] = reference
-                merged.append(reference)
-    return tuple(merged)
-
-
 __all__ = [
     "PASTE_THRESHOLD_CHARS",
     "PASTE_VISIBLE_LINE_BREAK_COUNT",
     "TuiPastedTextRef",
     "collapse_tui_paste",
     "expand_tui_paste_refs",
-    "merge_tui_paste_refs",
 ]

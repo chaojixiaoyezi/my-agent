@@ -16,7 +16,8 @@ from ..agent.agent_core.cli_run_conversation import (
     CliRunConversationPersistenceError,
 )
 from ..agent.backends import ProviderConfigurationError, ProviderRecoverableError
-from .common import format_local_time, int_arg_or_default, make_agent, resume_context_override
+from .bootstrap import resume_context_override
+from .common import format_local_time, int_arg_or_default, make_agent
 from .delivery_contracts import delivery_contract_from_file
 from .local_repair_commands import (
     cmd_local_doctor as cmd_local_doctor,

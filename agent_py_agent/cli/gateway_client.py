@@ -37,8 +37,9 @@ from ..agent.gateway_parts.response_renderer import (
     read_gateway_terminal_response_file,
     read_gateway_terminal_response_file_when_ready,
 )
+from .bootstrap import resume_context_override
 from .chat import cmd_chat
-from .common import make_agent, make_lightweight_cli_agent_context, resume_context_override
+from .common import make_agent, make_lightweight_cli_agent_context
 from .gateway_process import cmd_gateway_start
 from .thinking_spinner import ThinkingSpinner
 

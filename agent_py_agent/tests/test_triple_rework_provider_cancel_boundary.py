@@ -224,7 +224,7 @@ def test_abandoned_confirmed_probe_streak_is_cleared_by_next_success():
         assert permit is not None and not permit.probe and wait == 0.0
         backoff.finish(permit, outcome="failed")
     other, other_wait = backoff.acquire(key)
-    assert other is not None and backoff.confirm_probe(other) is other and other_wait == 0.0
+    assert other is not None and not other.probe and other_wait == 0.0
     backoff.finish(other, outcome="success")
     # 独立退避下：同一请求成功清零自身失败连击，再次失败从首级延迟重新计算，且不阻塞同路由同伴。
     scope = ProviderRetryScope()

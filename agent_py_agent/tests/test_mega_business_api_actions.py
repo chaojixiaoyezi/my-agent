@@ -200,28 +200,6 @@ def test_post_commit_revocation_keeps_committed_outcome_and_never_repeats(host, 
     assert invoke(host, 'spaces.list')[1]['data']['items'][0]['name'] == '已提交空间'
 
 
-def test_cold_cli_space_create_and_get_use_original_store(tmp_path, monkeypatch, capsys):
-    import json
-
-    from agent_py_agent.agent import settings
-    from agent_py_agent.agent.conversation.business_access import BusinessError
-    from agent_py_agent.agent.user_space import home_layout
-    from agent_py_agent.cli.parser import _cmd_business
-    paths = home_layout.home_paths(tmp_path / 'cli-home')
-    monkeypatch.setattr(home_layout, 'home_paths', lambda: paths)
-    monkeypatch.setattr(settings, 'load_config', lambda path: settings.AgentConfig(business_spaces_enabled=True))
-    args = SimpleNamespace(config='unused', business_namespace='space', business_args=['create', '命令行空间'])
-    try:
-        code = _cmd_business(args)
-    except BusinessError as error:
-        code = error.code
-    assert code == 0
-    created = json.loads(capsys.readouterr().out)['data']
-    args.business_args = ['get', created['space_id']]
-    assert _cmd_business(args) == 0
-    assert json.loads(capsys.readouterr().out)['data']['space']['name'] == '命令行空间'
-
-
 def test_native_cache_follows_live_feature_enable(native_http):
     _, base = native_http
     base.config.business_spaces_enabled = False

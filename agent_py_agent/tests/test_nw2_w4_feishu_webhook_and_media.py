@@ -38,7 +38,7 @@ from agent_py_agent.agent.settings.parameter_registry import (
     DEPLOYMENT_ONLY_KEYS,
     parameter_registry,
 )
-from agent_py_agent.agent.settings.user_config_capability import TUNABLE_KEYS, set_tunable_value
+from agent_py_agent.agent.settings.user_config_capability import TUNABLE_KEYS
 from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
 from agent_py_agent.tests.test_feishu_native_images import current_event, image_bytes, native_case
 
@@ -380,7 +380,7 @@ def test_feishu_webhook_max_body_bytes_config_registry_and_bounds(tmp_path: Path
     # Host deployment boundary blocks model/chat parameter writes
     user_yaml = tmp_path / "user.yaml"
     user_yaml.write_text("feishu_webhook_max_body_bytes: 2048\n", encoding="utf-8")
-    report = set_tunable_value("feishu_webhook_max_body_bytes", "8192", user_path=user_yaml)
+    report = set_parameter("feishu_webhook_max_body_bytes", "8192", paths=WritePaths(user_path=user_yaml), origin=ChangeOrigin("model"))
     assert report["ok"] is False
     assert "部署配置" in str(report["error"])
 

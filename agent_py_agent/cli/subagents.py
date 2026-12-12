@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import argparse
 
-from agent_py_agent.cli.common import DEFAULT_CAPABILITY_CONFIG, make_agent
+from agent_py_agent.cli.common import make_agent
 
-from .bootstrap import deferred_cli_handler
+from .bootstrap import add_capability_config_arg, deferred_cli_handler
 
 cmd_subagents_apply_actions = deferred_cli_handler("._actions", "cmd_subagents_apply_actions")
 cmd_subagents_plan_actions = deferred_cli_handler("._actions", "cmd_subagents_plan_actions")
@@ -38,14 +38,6 @@ def cmd_subagents_tests(args) -> int:
     from ._review_tests import cmd_subagents_tests as _cmd_subagents_tests
 
     return _cmd_subagents_tests(args, make_agent_fn=make_agent)
-
-
-def _add_capability_config_arg(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--capability-config",
-        default=str(DEFAULT_CAPABILITY_CONFIG),
-        help="能力路由配置文件路径，默认使用 config/capability_config.yaml",
-    )
 
 
 def _add_agents_basic_subcommands(sub):
@@ -74,7 +66,7 @@ def add_agents_leadership_subcommands(sub):
         "subagents-leadership-recovery-plan",
         help="Preview batch stale-coordinator leader handoffs",
     )
-    _add_capability_config_arg(recovery_plan)
+    add_capability_config_arg(recovery_plan)
     recovery_plan.add_argument("--root-id", required=True, help="只规划指定 root subagent 任务树")
     recovery_plan.add_argument("--leader", action="append", required=True, help="候选新 leader run_id，可重复")
     recovery_plan.add_argument(
@@ -115,7 +107,7 @@ def add_agents_hierarchy_subcommands(sub):
     hierarchy.set_defaults(func=cmd_subagents_hierarchy)
 
     recovery = sub.add_parser("subagents-recovery-tree", help="查询 root subagent 的多层恢复交接包")
-    _add_capability_config_arg(recovery)
+    add_capability_config_arg(recovery)
     recovery.add_argument("run_id", help="根 subagent 运行 ID")
     recovery.add_argument("--hide-healthy", action="store_true", help="只展示 root 和需要恢复的节点")
     recovery.add_argument("--requested-by", default="parent", help="查询请求来源，用于审计摘要")
@@ -126,7 +118,7 @@ def add_agents_hierarchy_subcommands(sub):
 
 def _add_agents_monitoring_subcommands(sub):
     due_check = sub.add_parser("subagents-due-check", help="巡检 subagent 并输出父代理待处理项")
-    _add_capability_config_arg(due_check)
+    add_capability_config_arg(due_check)
     due_check.add_argument("--root-id", help="只巡检指定 root subagent 任务树")
     due_check.add_argument("--all", action="store_true", help="显示全部问题，而不是按 limit 截断")
     due_check.add_argument("--limit", type=int, default=None, help="最多显示多少条问题；默认读配置")
@@ -152,7 +144,7 @@ def _add_agents_monitoring_subcommands(sub):
     probe.set_defaults(func=cmd_subagents_probe)
 
     action_plan = sub.add_parser("subagents-plan-actions", help="根据 due-check 生成 dry-run 动作计划")
-    _add_capability_config_arg(action_plan)
+    add_capability_config_arg(action_plan)
     action_plan.add_argument("--all", action="store_true", help="显示全部动作，而不是按 limit 截断")
     action_plan.add_argument("--limit", type=int, default=None, help="最多显示多少条动作；默认读配置")
     action_plan.add_argument("--root-id", help="只为指定 root subagent 任务树生成动作计划")
@@ -161,7 +153,7 @@ def _add_agents_monitoring_subcommands(sub):
 
 def _add_agents_action_subcommands(sub):
     apply_actions = sub.add_parser("subagents-apply-actions", help="执行或 dry-run 执行 action plan")
-    _add_capability_config_arg(apply_actions)
+    add_capability_config_arg(apply_actions)
     apply_actions.add_argument("--dry-run", action="store_false", dest="apply", help="只预览动作，不修改记录")
     apply_actions.add_argument("--apply", action="store_true", help="真正执行低风险动作")
     apply_actions.add_argument("--action", help="只处理指定动作，如 reopen_for_evidence")
@@ -172,7 +164,7 @@ def _add_agents_action_subcommands(sub):
     apply_actions.set_defaults(func=cmd_subagents_apply_actions, apply=False)
 
     route = sub.add_parser("subagents-route-capabilities", help="路由 OPEN capability request")
-    _add_capability_config_arg(route)
+    add_capability_config_arg(route)
     route.add_argument("--dry-run", action="store_false", dest="apply", help="只预览路由，不生成 grant/gap")
     route.add_argument("--apply", action="store_true", help="真正生成 capability grant 或 gap")
     route.add_argument("--run-id", nargs="*", help="只处理指定子代理运行 ID")
@@ -195,7 +187,7 @@ def _add_agents_tests_subcommand(sub):
 # 函数用途: 注册底层 runner 调度进程入口；普通用户不需要靠它推动任务，锁文件文字也不能代替进程排他事实。
 def _add_agents_dispatch_subcommands(sub):
     dispatch = sub.add_parser("subagents-dispatch", help="内部运行时调度入口；普通用户无需手动调用")
-    _add_capability_config_arg(dispatch)
+    add_capability_config_arg(dispatch)
     dispatch.add_argument("--dry-run", action="store_false", dest="apply", help="只生成调度报告，不修改记录")
     dispatch.add_argument("--apply", action="store_true", help="执行低风险调度动作并写审计日志")
     dispatch.add_argument("--start-runners", action="store_true", help="配合 --apply 调用真实模型执行 runner")

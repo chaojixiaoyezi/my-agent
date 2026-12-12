@@ -250,21 +250,6 @@ class TestOpenAICompatibleBackend:
             },
         }
 
-    def test_generate_json_sends_json_object_and_bounds_output_tokens(self):
-        backend = OpenAICompatibleBackend(
-            _options(api_key="test-key", model_name="gpt-4", max_tokens=4096, stream_enabled=False)
-        )
-        with patch.object(backend, "request_json") as mock_request_json:
-            mock_request_json.return_value = {
-                "choices": [{"message": {"content": '{"answer":"ok"}'}, "finish_reason": "stop"}]
-            }
-            response = backend.generate_json("give json", max_tokens=1200)
-
-        payload = mock_request_json.call_args.args[1]
-        assert response.text == '{"answer":"ok"}'
-        assert payload["max_tokens"] == 1200
-        assert payload["response_format"] == {"type": "json_object"}
-
     @patch("agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen")
     def test_generate_response_missing_content(self, mock_urlopen):
         mock_response = MagicMock()
@@ -458,31 +443,6 @@ class TestAnthropicCompatibleBackend:
         resp = backend.generate("test prompt", on_chunk=None)
         assert resp.text == "hello"
         assert resp.usage == {"input_tokens": 8, "output_tokens": 2}
-
-    def test_generate_json_bounds_only_this_request_output_tokens(self):
-        backend = AnthropicCompatibleBackend(
-            _options(
-                api_key="test-key",
-                model_name="MiniMax-M2.7",
-                max_tokens=16_314,
-                stream_enabled=False,
-            )
-        )
-        with patch.object(backend, "request_json") as request_json:
-            request_json.return_value = {
-                "content": [{"type": "text", "text": '{"verdicts":[]}'}],
-                "usage": {"input_tokens": 10, "output_tokens": 4},
-            }
-            response = backend.generate_json(
-                "judge",
-                max_tokens=4096,
-                messages=[{"role": "user", "content": "candidates: []"}],
-            )
-
-        payload = request_json.call_args.args[1]
-        assert response.text == '{"verdicts":[]}'
-        assert payload["max_tokens"] == 4096
-        assert backend.max_tokens == 16_314
 
     @patch("agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen")
     def test_generate_with_completion_text_field(self, mock_urlopen):

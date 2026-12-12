@@ -1,6 +1,6 @@
 # LLM: job原始输入只作运输事实，typed任务与原输入必须一致；无新任务模式/owner权威。
-# LLM: 本模块集中定义 plain chat 的共享 DTO、任务对象和有界历史 helper；TUI 复用 ChatJob 时不得另造不兼容任务协议。
-# 模块用途: 保存普通终端聊天所需的参数束、队列任务、历史常量和小型状态辅助函数。
+# LLM: 本模块集中定义 plain chat 的共享 DTO 和任务对象；TUI 复用 ChatJob 时不得另造不兼容任务协议。
+# 模块用途: 保存普通终端聊天所需的参数束和队列任务。
 
 from __future__ import annotations
 
@@ -14,9 +14,6 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
-
-# 历史轮数只在 history.py 定义一次（与配置 chat_history_max_turns 的默认值一致，由测试核对）。
-from .history import MAX_HISTORY_TURNS
 
 
 # LLM: worker 和输入端必须共享同一个 local_run_ref；句柄随 job 换代，不能从 agent 的线程局部参数猜身份。
@@ -55,17 +52,6 @@ class PlainInputRefs:
     running_started_at_ref: list
     assistant_outputs: list[str]
     local_run_ref: list = field(default_factory=lambda: [None])
-
-
-@dataclass
-class PlainEnqueueParams:
-
-    user: str
-    jobs: Any
-    state_lock: threading.Lock
-    pending_jobs_ref: list
-    runtime_inject_list: list[str]
-    prompt_files: list[str]
 
 
 # LLM: 命令使用与 worker 同一份运行引用；本地执行身份只从 local_run_ref 的正式发布读取。
@@ -110,12 +96,6 @@ class RunPlainConfig:
     current_session_id: str
 
 
-@dataclass(frozen=True)
-class ConversationTurn:
-    user_message: str
-    assistant_message: str
-
-
 _CHAT_RESPONSE_STYLE_INJECT = (
     "这是 CLI 聊天界面。回答风格要求："
     "1. 不要用模板化欢迎词；"
@@ -126,31 +106,6 @@ _CHAT_RESPONSE_STYLE_INJECT = (
 )
 
 PLAIN_CHAT_PROMPT = "❯ "
-
-
-def append_conversation_turn(
-    conversation_history: list[tuple[str, str]],
-    history_lock: threading.Lock,
-    turn: ConversationTurn,
-    *,
-    max_turns: int = MAX_HISTORY_TURNS,
-) -> None:
-    with history_lock:
-        conversation_history.append((turn.user_message, turn.assistant_message))
-        if len(conversation_history) > max_turns:
-            conversation_history[:] = conversation_history[-max_turns:]
-
-
-def render_gateway_status(agent, paths):
-    from ...agent.gateway_parts import render_gateway_status as _rgs
-
-    return _rgs(agent, paths)
-
-
-def resume_context_override(args) -> str | None:
-    if hasattr(args, "resume_context"):
-        return args.resume_context
-    return None
 
 
 # LLM: ChatJob 是 plain/TUI worker 队列中的唯一任务对象；user 是模型正文，display_text 只保存用户原始输入用于队列编辑投影。

@@ -152,12 +152,6 @@ def group_monitor_command_target(text: str, message: dict[str, object], bot_open
     return "/group 监控 member:" + candidates.pop()
 
 
-# LLM: 原 bool API 只投影唯一结构化裁决；调用方要决定重投时必须读取 bot_mention_decision.verified。
-# 函数用途: 检查群聊消息是否明确单独 @了此应用机器人。
-def directly_mentions_bot(message: dict[str, object], bot_open_id: str) -> bool:
-    return bot_mention_decision(message, bot_open_id).allowed
-
-
 # LLM: 顶层 ID 与 post at 同属可信事件结构；按 key 关联，任一精确匹配可触发，未解析字段不能伪装稳定未提及。
 # 函数用途: 区分直接 @机器人、稳定无 @和暂时无法核验，换行与补文字不参与授权。
 def bot_mention_decision(message: dict[str, object], bot_open_id: str) -> FeishuMentionDecision:

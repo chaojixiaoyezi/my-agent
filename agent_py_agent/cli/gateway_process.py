@@ -2393,25 +2393,6 @@ def run_cold_start_settled_sweep_step(
     return True
 
 
-# LLM: 仅在非重启接班的 Gateway 冷启动执行一次，且只回收已证实终态并超过 TTL 秒数的遗留后台进程；
-#   活跃与状态未知的进程一律保留，单 owner 异常不阻塞 Gateway 启动。
-# 函数用途: Gateway 冷启动时按 background_process_settled_ttl_seconds 可选回收超期已终态后台进程。
-def _sweep_cold_start_settled_background_processes(agent) -> dict[str, object] | None:
-    ttl_seconds = _resolve_cold_start_settled_sweep_ttl(agent)
-    if ttl_seconds <= 0:
-        return None
-    state: dict[str, object] = {}
-    run_cold_start_settled_sweep_step(
-        agent,
-        state,
-        ttl_seconds=ttl_seconds,
-        max_owners_per_tick=0,
-        slice_ms=0,
-    )
-    sweep_summary = state.get("sweep_summary")
-    return sweep_summary if isinstance(sweep_summary, dict) else None
-
-
 # LLM: 托管后台进程登记表的地址只由产品那一个函数决定（同一 owner 的家目录+工作区），
 #   这里不另写第二套推导，避免列出/停止落在与写入不同的目录。
 # 函数用途: 返回本 gateway owner 的托管后台进程登记表根目录。

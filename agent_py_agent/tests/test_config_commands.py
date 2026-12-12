@@ -319,7 +319,7 @@ class TestConfigOverride:
 
     def test_cli_override_resume_context(self):
         """测试 CLI resume_context 覆盖。"""
-        from agent_py_agent.cli.common import resume_context_override
+        from agent_py_agent.cli.bootstrap import resume_context_override
 
         args_true = MagicMock()
         args_true.resume_context = True

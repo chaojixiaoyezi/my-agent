@@ -32,7 +32,6 @@ from agent_py_agent.agent.backends.tool_protocol_adapter import (
 )
 from agent_py_agent.agent.backends.usage_metadata import (
     collect_anthropic_stream_with_completion,
-    collect_anthropic_stream_with_tools,
 )
 from agent_py_agent.agent.tooling.content_recovery_mode import (
     LongContentRecoveryRequest,
@@ -334,12 +333,6 @@ def test_complete_text_only_stream_not_truncated():
     ]
     _t, _u, _b, completion = collect_anthropic_stream_with_completion(lines)
     assert completion.truncated is False
-
-
-def test_three_tuple_collector_contract_unchanged():
-    # 旧 3 元组 API 必须保持(大量调用方依赖)。
-    result = collect_anthropic_stream_with_tools(_complete_write_sse_lines())
-    assert isinstance(result, tuple) and len(result) == 3
 
 
 def test_stream_completion_truncated_property():

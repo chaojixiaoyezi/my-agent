@@ -87,21 +87,6 @@ def _message(token, chat_id, message_id):
     return row
 
 
-# LLM: Get 的 app/app_id 与事件的 bot/open_id 不是等值关系；只用同一 message_id 的平台证明得到 canonical app_id。
-# 函数用途: 按用户引用的准确原消息定位其他机器人，保留来源证明供原订阅登记。
-def resolve_bot_source(agent, chat_id, source_message_id):
-    if not all(isinstance(value, str) and value for value in (chat_id, source_message_id)):
-        raise FeishuProviderFactError('FEISHU_SOURCE_MESSAGE_REQUIRED')
-    adapter, token = _provider(agent)
-    row = _message(token, chat_id, source_message_id)
-    sender = row.get('sender') or {}
-    if (sender.get('sender_type') != 'app' or sender.get('id_type') != 'app_id'
-            or not isinstance(sender.get('id'), str) or not sender['id'] or sender['id'] == adapter.app_id):
-        raise FeishuProviderFactError('FEISHU_OTHER_BOT_SOURCE_REQUIRED')
-    return {'sender_id': sender['id'], 'sender_id_type': 'app_id', 'source_message_id': source_message_id,
-        'sender_tenant_key': str(sender.get('tenant_key') or ''), 'chat_id': chat_id, 'app_id': adapter.app_id}
-
-
 # 精确消息决定来源类型；用户必须仍在当前完整成员快照内，显示名不参与身份。
 def resolve_group_message_source(agent, chat_id, source_message_id, *, snapshot):
     adapter, token = _provider(agent)

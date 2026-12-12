@@ -216,26 +216,6 @@ class OpenAICompatibleBackend(HttpBackend):
             )
         )
 
-    # LLM: Chat JSON 模式的输出限制属于本次请求；需同步摘要调用方，不能修改共享后端预算。
-    # 函数用途: 发起 JSON 对象格式请求，并传递可选的本轮输出上限。
-    def generate_json(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int | None = None,
-        messages: list[dict[str, Any]] | None = None,
-    ) -> ModelResponse:
-        """Use the provider-native JSON-object response format."""
-
-        return self._generate(
-            _OpenAIGenerateRequest(
-                prompt=prompt,
-                messages=messages,
-                json_object=True,
-                max_output_tokens=max_tokens,
-            )
-        )
-
     # LLM: 普通 generate 投影复用 Chat 唯一组包；Responses 或自定义重写不能借继承冒充该发送语义。
     # 函数用途: 只读返回实际出站 JSON，不探针、不写诊断、不发网络，未知适配器返回 None。
     def project_generate_payload(

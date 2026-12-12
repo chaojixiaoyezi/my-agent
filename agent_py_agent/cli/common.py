@@ -184,11 +184,6 @@ def format_local_time(timestamp: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
 
 
-def resume_context_override(args) -> bool | None:
-
-    return getattr(args, "resume_context", None)
-
-
 def _memory_record_count(agent: SimpleAgent) -> int:
     try:
         return len(agent.memory.all())

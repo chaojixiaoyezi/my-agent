@@ -19,11 +19,12 @@ from agent_py_agent.agent.settings.model_profiles import (
     model_profiles_path,
     read_model_profiles,
 )
+from agent_py_agent.agent.settings.parameter_changes import ChangeOrigin, WritePaths, set_parameter
 from agent_py_agent.agent.settings.user_config_capability import (
     BOUNDARY_KEYS,
     TUNABLE_KEYS,
     read_config_fact,
-    set_tunable_value,
+    user_config_path,
 )
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
 from agent_py_agent.tests.test_decision_model_profiles import decision
@@ -50,7 +51,7 @@ def test_boundary_keys_are_never_writable(tmp_path):
     reasons = {"access_mode": "安全边界", "api_key": "没有名为 'api_key' 的参数", "my_agent_home": "宿主部署配置"}
     for key, reason in reasons.items():
         assert key in BOUNDARY_KEYS
-        report = set_tunable_value(key, "full-access", user_path=user)
+        report = set_parameter(key, "full-access", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))
         assert report["ok"] is False
         assert reason in report["error"], key
     assert user.read_text(encoding="utf-8") == before
@@ -60,9 +61,9 @@ def test_boundary_keys_are_never_writable(tmp_path):
 # 函数用途: 验证取值校验。
 def test_tunable_value_is_validated(tmp_path):
     user, _packaged = _files(tmp_path)
-    assert set_tunable_value("memory_compact_trigger_percent", "150", user_path=user)["ok"] is False
-    assert set_tunable_value("memory_compact_trigger_percent", "abc", user_path=user)["ok"] is False
-    report = set_tunable_value("memory_compact_trigger_percent", "80", user_path=user)
+    assert set_parameter("memory_compact_trigger_percent", "150", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))["ok"] is False
+    assert set_parameter("memory_compact_trigger_percent", "abc", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))["ok"] is False
+    report = set_parameter("memory_compact_trigger_percent", "80", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))
     assert report["ok"] is True
     assert report["saved"] == "80"
     assert report["written_value_matches"] is True
@@ -81,7 +82,7 @@ def test_source_distinguishes_user_and_packaged(tmp_path):
     assert fact["source"] == "packaged_default"
     assert fact["user_value"] is None
 
-    set_tunable_value("memory_compact_trigger_percent", "70", user_path=user)
+    set_parameter("memory_compact_trigger_percent", "70", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))
     fact = read_config_fact(
         "memory_compact_trigger_percent", user_path=user, default_path=packaged
     )
@@ -93,7 +94,7 @@ def test_source_distinguishes_user_and_packaged(tmp_path):
 # 函数用途: 验证缺用户配置路径时拒绝写入。
 def test_missing_user_path_refuses_write(tmp_path, monkeypatch):
     monkeypatch.delenv("MY_AGENT_CONFIG", raising=False)
-    report = set_tunable_value("memory_compact_trigger_percent", "80", user_path=None)
+    report = set_parameter("memory_compact_trigger_percent", "80", paths=WritePaths(user_path=user_config_path()), origin=ChangeOrigin("model"))
     assert report["ok"] is False
     assert "MY_AGENT_CONFIG" in report["error"]
     assert "memory_compact_trigger_percent" in TUNABLE_KEYS

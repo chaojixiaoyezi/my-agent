@@ -597,15 +597,6 @@ _MAIN_ACTIVITY_FIELDS = frozenset(
 _CONTEXT_USAGE_SCHEMA = "model_visible_context_usage.v1"
 # 状态行显示用的两个短标签（模型名、思考档位），和 Gateway 清洗、reducer 同一份字段名。
 _CONTEXT_USAGE_LABEL_FIELDS = ("model_name", "reasoning_level")
-_CONTEXT_USAGE_TOKEN_FIELDS = (
-    "context_window_tokens",
-    "compact_trigger_tokens",
-    "current_tokens",
-    "prompt_tokens",
-    "messages_tokens",
-    "runtime_guidance_tokens",
-    "tool_schema_tokens",
-)
 _SUBAGENT_ACTIVITY_FIELDS = frozenset(
     {
         "run_id",

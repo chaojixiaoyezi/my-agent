@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .chat_style import CHAT_RESPONSE_STYLE_INJECT
-from .history import chat_history_max_turns
+from .history import ConversationTurn, append_conversation_turn, chat_history_max_turns
 from .tui_runtime import TuiRuntime, TuiTurnEventAdapter, TuiTurnSummary
 
 
@@ -55,17 +55,6 @@ class WorkerPathContext:
     turn_adapter: TuiTurnEventAdapter
 
 
-# LLM: ConversationTurnAppendRequest 只描述成功获得的最终对话正文；TUI display blocks 不作为历史事实源。
-# 类用途: 汇总追加一次用户/助手会话历史所需参数。
-@dataclass(frozen=True)
-class ConversationTurnAppendRequest:
-    conversation_history: list[tuple[str, str]]
-    history_lock: Any
-    user_message: str
-    assistant_message: str
-    max_turns: int
-
-
 # LLM: Gateway 只发布 durable turn id；direct 在同一锁内发布消息和独立句柄，真实身份等待 core 回调。
 # 函数用途: 标记聊天任务开始运行，并在 Gateway 提交完成前把精确回合 ID 保持为空。
 def _tui_update_running_state(cfg: TuiWorkerConfig, job: Any) -> None:
@@ -107,14 +96,11 @@ def _tui_cleanup_after_job(
                             runtime._assistant_reply_first_number += overflow
                 else:
                     cfg.assistant_outputs.append(agent_response_text)
-            _append_conversation_turn(
-                ConversationTurnAppendRequest(
-                    conversation_history=cfg.conversation_history,
-                    history_lock=cfg.history_lock,
-                    user_message=job.user,
-                    assistant_message=agent_response_text,
-                    max_turns=chat_history_max_turns(cfg.agent.config),
-                )
+            append_conversation_turn(
+                cfg.conversation_history,
+                cfg.history_lock,
+                ConversationTurn(job.user, agent_response_text),
+                max_turns=chat_history_max_turns(cfg.agent.config),
             )
     finally:
         try:
@@ -276,15 +262,6 @@ def _required_runtime(cfg: TuiWorkerConfig) -> TuiRuntime:
     if not isinstance(cfg.tui_runtime, TuiRuntime):
         raise TypeError("TuiWorkerConfig.tui_runtime must be TuiRuntime")
     return cfg.tui_runtime
-
-
-# LLM: history append 在独立锁内裁剪到配置上限；UI block cache 不参与会话历史保留。
-# 函数用途: 追加并有界裁剪一轮本地会话上下文。
-def _append_conversation_turn(request: ConversationTurnAppendRequest) -> None:
-    with request.history_lock:
-        request.conversation_history.append((request.user_message, request.assistant_message))
-        if len(request.conversation_history) > request.max_turns:
-            request.conversation_history[:] = request.conversation_history[-request.max_turns:]
 
 
 __all__ = [

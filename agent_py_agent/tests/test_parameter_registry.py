@@ -678,7 +678,7 @@ def test_gateway_worker_idle_retire_normalizes_yaml(tmp_path, raw, expected, war
     assert running_value(parameter_registry()[key], config) == expected
     assert type(config.gateway_worker_idle_retire_seconds) is float
     assert any(key in warning for warning in config.config_warnings) is warns
-    assert config.config_source_snapshot()["sources"][key]["source"] == str(path)
+    assert config.config_source_for(key)["source"] == str(path)
 
 
 @pytest.mark.parametrize("invalid", [True, -1, 86401, float("nan"), float("inf")])

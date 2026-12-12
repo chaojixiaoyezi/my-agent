@@ -122,24 +122,6 @@ def _anthropic_stream_text_once(
             on_tool_input_progress=callbacks.on_tool_input_progress)
 
 
-# LLM: Auxiliary JSON 调用与普通 Messages 共用同一条发送链，但输出上限只作用于本次请求的组包，
-#   不触碰后端全局 max_tokens；模块级实现让 AnthropicCompatibleBackend 保持短小。
-# 函数用途: 给聚焦判读等短 JSON 请求设置有界输出并发送，返回统一 ModelResponse。
-def anthropic_generate_json(
-    backend: AnthropicCompatibleBackend,
-    prompt: str,
-    max_tokens: int | None,
-    messages: list[dict[str, Any]] | None,
-) -> ModelResponse:
-    return backend._generate_request(
-        _AnthropicGenerateRequest(
-            prompt,
-            messages=messages,
-            max_output_tokens=max_tokens,
-        )
-    )
-
-
 # LLM: Messages 的缓存、原生块与流事件由此适配；能力端点使用 HTTP 同源规则，联合思考、工具和 OAuth 测试。
 # 类用途: 发送 Messages 协议请求，并统一返回正文、思考、工具调用及用量。
 class AnthropicCompatibleBackend(HttpBackend):
@@ -285,17 +267,6 @@ class AnthropicCompatibleBackend(HttpBackend):
             "Anthropic-compatible structured response did not return one valid schema block",
             error_code="MODEL_SCHEMA_INVALID",
         )
-
-    # LLM: Auxiliary JSON calls share the normal Anthropic transport but may lower only this request's output cap.
-    # 函数用途: 给聚焦判读等短 JSON 请求设置有界输出，不修改主会话的全局 max_tokens。
-    def generate_json(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int | None = None,
-        messages: list[dict[str, Any]] | None = None,
-    ) -> ModelResponse:
-        return anthropic_generate_json(self, prompt, max_tokens, messages)
 
     # LLM: 普通 generate 的只读出站投影复用原组包；不读认证、不探针、不记录诊断，也不证明窗口或工具能力。
     # 函数用途: 返回本后端实际发送的 JSON 内容供宿主验证，未知重写实现返回 None，输入与结果不共享可变容器。

@@ -14,7 +14,6 @@ it is never persisted and is submitted once directly.
 """
 # G3：提交和四条对账入口都在原身份头处加同一个宿主凭据；凭据不进入持久入站/回复记录。
 
-import inspect
 import json
 import logging
 import os
@@ -83,7 +82,12 @@ from .ingress_index import (
     IngressAuthCoverageError,
     ingress_lane,
 )
-from .protocol import FeishuEventDisposition, IncomingMessage, provider_message_reference
+from .protocol import (
+    FeishuEventDisposition,
+    IncomingMessage,
+    accepts_kwarg,
+    provider_message_reference,
+)
 
 logger = logging.getLogger(__name__)
 _SENSITIVE_COMMAND_UNAVAILABLE = "服务暂时不可用，命令没有执行，请稍后重试。"
@@ -899,18 +903,6 @@ def _inbound_media_destination(agent: object, msg: IncomingMessage) -> Path:
     return destination
 
 
-def _accepts_kwarg(target: Any, name: str) -> bool:
-    try:
-        parameters = inspect.signature(target).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(
-        param.kind is inspect.Parameter.VAR_KEYWORD
-        or (param.name == name and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
-        for param in parameters
-    )
-
-
 # LLM: dest沿原owner，source_message_id仅来自准确引用核验；图片实际读取预算在下载前传入，路径失败仍抛异常。
 # 函数用途: 下载完整附件集合，图片按真实字节导入原内容寻址目录，普通文件保留原路径；不改变owner。
 def _download_inbound_media_refs(adapter, msg, media, dest, *, source_message_id=None, images=None, downloaded_files=None):
@@ -926,7 +918,7 @@ def _download_inbound_media_refs(adapter, msg, media, dest, *, source_message_id
         limit = images.download_limit() if image else None
         supports_bounded = getattr(adapter, 'supports_bounded_inbound_media', False) is True
         options: dict[str, Any] = {'max_bytes': limit} if image and supports_bounded else {}
-        if supports_bounded and _accepts_kwarg(adapter.fetch_media_to, 'strict_resource'):
+        if supports_bounded and accepts_kwarg(adapter.fetch_media_to, 'strict_resource'):
             options['strict_resource'] = source_message_id is None
         name = adapter.fetch_media_to(source_message_id or msg.message_id, reference, dest, **options)
         if not name or Path(name).name != name or name in {".", ".."}:
@@ -1466,7 +1458,6 @@ class ChannelManager:
         self._delivery_registry = ChannelAdapterRegistry()
         self._delivery_service = DeliveryService(self._delivery_registry)
         self.gateway_port = gateway_port
-        self._session_channel_file: Path | None = None  # 用于持久化活跃通道
         self._lifecycle_started = False
         if reply_policy not in {None, '', 'reference', 'thread'} or progress_render_kind not in {None, 'text', 'card'}:
             raise ValueError('CHANNEL_DELIVERY_MODE_INVALID')
@@ -1506,16 +1497,6 @@ class ChannelManager:
             poll_interval=delivery_poll_interval,
             recover_auth=self._recover_feishu_pending_auth,
         )
-
-    @property
-    def session_channel_file(self) -> Path | None:
-        """返回活跃通道存储文件路径。"""
-        return self._session_channel_file
-
-    @session_channel_file.setter
-    def session_channel_file(self, path: Path | None) -> None:
-        """设置活跃通道存储文件路径（供测试和外部注入）。"""
-        self._session_channel_file = path
 
     # -------------------------------------------------------------------------
     # 适配器注册
@@ -1935,7 +1916,7 @@ class ChannelManager:
         *,
         idempotency_key: str = "",
     ) -> bool:
-        sent = _deliver_gateway_message(
+        return _deliver_gateway_message(
             self._delivery_service,
             adapter_available=self._adapters.get(msg.channel) is not None,
             msg=msg,
@@ -1944,9 +1925,6 @@ class ChannelManager:
             handle=handle,
             idempotency_key=idempotency_key,
         )
-        if sent:
-            self._update_active_channel(msg.user_id, msg.channel)
-        return sent
 
     # LLM: 进度卡片在最终完成时就地折叠收拢（fail-open 不阻断业务最终回复），业务最终结论始终作为独立消息投递。
     # 函数用途: 完成时就地收拢原进度卡片，并始终通过独立回复投递完整业务答复。
@@ -2014,40 +1992,3 @@ class ChannelManager:
                 except Exception as exc:
                     logger.warning("通道撤销进度卡片失败 error_type=%s", type(exc).__name__)
         return reaction_done, card_done
-
-    # -------------------------------------------------------------------------
-    # 活跃通道查询
-    # -------------------------------------------------------------------------
-
-    def get_active_channel(self, user_id: str) -> str | None:
-        """查询用户当前活跃的通道。"""
-        if self._session_channel_file is None:
-            return None
-        try:
-            if not self._session_channel_file.exists():
-                return None
-            data = json.loads(self._session_channel_file.read_text(encoding="utf-8"))
-            return data.get(user_id)
-        except (json.JSONDecodeError, OSError):
-            return None
-
-    # LLM: 沿原当前会话通道投影写入，失败仅记录类型；不能从错误正文派生渠道或权限。
-    # 函数用途: 保存原活跃通道投影，不维护第二身份账。
-    def _update_active_channel(self, user_id: str, channel: str) -> None:
-        """更新用户当前活跃通道到本地文件。"""
-
-        if self._session_channel_file is None:
-            return
-        try:
-            data = {}
-            if self._session_channel_file.exists():
-                data = json.loads(self._session_channel_file.read_text(encoding="utf-8"))
-            data[user_id] = channel
-            self._session_channel_file.parent.mkdir(parents=True, exist_ok=True)
-            self._session_channel_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        except (json.JSONDecodeError, OSError) as exc:
-            logger.warning('更新活跃通道失败 error_type=%s', type(exc).__name__)
-
-    def update_active_channel(self, user_id: str, channel: str) -> None:
-        """公开的更新活跃通道方法。"""
-        self._update_active_channel(user_id, channel)

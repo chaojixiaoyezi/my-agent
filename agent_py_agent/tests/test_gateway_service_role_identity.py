@@ -36,7 +36,7 @@ def test_service_manager_freezes_selected_config_and_original_home(service_paths
     monkeypatch.setenv('MY_AGENT_HOME', str(home if home_source == 'environment' else root / 'wrong-env'))
     monkeypatch.setenv('MY_AGENT_CONFIG', str(root / 'wrong-config.yaml'))
     if manager == 'systemd':
-        text = gateway_service.generate_systemd_unit_text(config_path=config)
+        text = gateway_service._render_systemd_unit(False, *gateway_service._service_runtime_paths(config))
         environment = {}
         for line in text.splitlines():
             if line.startswith('Environment='):
@@ -47,7 +47,7 @@ def test_service_manager_freezes_selected_config_and_original_home(service_paths
         arguments = [part.replace('%%', '%').replace('$$', '$') for part in shlex.split(command)]
         cwd = next(line.removeprefix('WorkingDirectory=') for line in text.splitlines() if line.startswith('WorkingDirectory=')).replace('%%', '%')
     else:
-        document = ET.fromstring(gateway_service.generate_launchd_plist_text(config_path=config))
+        document = ET.fromstring(gateway_service._render_launchd_plist(*gateway_service._service_runtime_paths(config)))
         items = list(document.find('dict'))
         values = {items[i].text: items[i+1] for i in range(0, len(items), 2)}
         arguments = [node.text for node in values['ProgramArguments']]
@@ -62,14 +62,12 @@ def test_service_manager_freezes_selected_config_and_original_home(service_paths
     assert not home.exists(), 'rendering cannot create the service home'
 
 
-@pytest.mark.parametrize('manager', ['systemd', 'launchd'])
-def test_invalid_selected_service_config_never_uses_unrelated_default(service_paths, monkeypatch, manager):
+def test_invalid_selected_service_config_never_uses_unrelated_default(service_paths, monkeypatch):
     other = service_paths / 'other.yaml'
     other.write_text('model_backend: echo\n')
     monkeypatch.setattr(gateway_service, '_get_config_path', lambda: str(other))
-    render = gateway_service.generate_systemd_unit_text if manager == 'systemd' else gateway_service.generate_launchd_plist_text
     with pytest.raises(FileNotFoundError):
-        render(config_path=service_paths / 'missing.yaml')
+        gateway_service._service_runtime_paths(service_paths / 'missing.yaml')
 
 
 # LLM: 身份核验的OS边界用假读者，文件/role/生年代及ready仍走真实产品读取；不向任何PID发信号。

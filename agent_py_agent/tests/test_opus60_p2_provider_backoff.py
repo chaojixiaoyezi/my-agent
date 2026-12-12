@@ -44,8 +44,6 @@ def test_circuit_opens_once_per_wave_and_admits_a_single_half_open_probe():
     # 兼容接口恒不阻断同端点后续或并发请求；每个请求由 independent_delay 独立计算自己的指数退避+抖动。
     third, third_wait = gate.acquire(ENDPOINT)
     assert third is not None and not third.probe and third_wait == 0.0
-    assert gate.open_seconds(ENDPOINT) == 0.0
-    assert gate.open_route_count() == 0
     assert gate.independent_delay(1, base_delay=2.0, jitter_ratio=0.5) == pytest.approx(2.5)
     assert gate.independent_delay(2, base_delay=2.0, jitter_ratio=0.5) == pytest.approx(5.0)
     assert gate.independent_delay(1, base_delay=2.0, jitter_ratio=0.5, minimum_delay=30.0, retry_after_max=15.0) == pytest.approx(15.0)
@@ -288,10 +286,6 @@ def test_circuit_capacity_never_evicts_live_probe(monkeypatch):
     gate.finish(other, outcome="success")
     gate.finish(held_peer, outcome="success")
     assert pb.provider_shared_backoff_open_seconds("held") == 0.0
-    assert pb.provider_shared_backoff_open_routes() == 0
-    assert pb.provider_backoff_route_state("held") == (0.0, False, False, 0, False)
-    assert pb.provider_backoff_active_routes() == {}
-    assert pb.try_claim_provider_backoff_probe("held", "req-1") is True
     assert pb.release_provider_backoff_probe("req-1", key="held") is False
 
 

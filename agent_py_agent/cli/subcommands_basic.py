@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 
 from .bootstrap import (
-    DEFAULT_CAPABILITY_CONFIG,
     add_resume_context_switches,
     bind_json_cli_handler,
     deferred_cli_handler,
@@ -23,14 +22,6 @@ from .commands import add_home_runtime_subcommands
 from .memory_admin_parser import add_memory_admin_subcommands
 
 cmd_context_bundle = deferred_cli_handler(".context_bundle_commands", "cmd_context_bundle")
-
-
-def _add_capability_config_arg(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--capability-config",
-        default=str(DEFAULT_CAPABILITY_CONFIG),
-        help="能力路由配置文件路径，默认使用 config/capability_config.yaml",
-    )
 
 
 def add_basic_subcommands(sub: argparse._SubParsersAction) -> None:

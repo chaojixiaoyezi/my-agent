@@ -192,16 +192,6 @@ TimeoutStopSec=60
 """
 
 
-# LLM: Generated services must import the interpreter's installed package. Using PROJECT_ROOT as
-# WorkingDirectory can put a stale checkout at sys.path[0] and silently defeat a successful wheel
-# upgrade; keep the executable path and neutral cwd independent.
-# LLM: 显式config_path只运输公开install已选文件，不把worker count复制成第二配置；仅渲染字符串。
-# 函数用途: 生成绑定同一宿主配置的systemd单元，保留中性工作目录。
-def generate_systemd_unit_text(system: bool = False, *, config_path: str | Path | None = None) -> str:
-    selected, home = _service_runtime_paths(config_path)
-    return _render_systemd_unit(system, selected, home)
-
-
 # LLM: selected/home是原解析当次结果，renderer不重读环境或YAML；安装与纯生成共用，不能复制第二配置。
 # 函数用途: 以同一配置和数据根生成完整systemd文本，不启动服务。
 def _render_systemd_unit(system, config_path, home):
@@ -223,15 +213,6 @@ StartLimitIntervalSec=600
 StartLimitBurst=5
 {service_section}
 """
-
-
-# LLM: launchd follows the same neutral-cwd import contract as systemd; do not point it at a
-# development checkout merely because the install command happened to run there.
-# LLM: 显式config_path与公开start选择一致，仅渲染argv，不启动服务或持久保存拓扑数量。
-# 函数用途: 生成绑定同一宿主配置的launchd文本，保持已安装包导入。
-def generate_launchd_plist_text(*, config_path: str | Path | None = None) -> str:
-    selected, home = _service_runtime_paths(config_path)
-    return _render_launchd_plist(selected, home)
 
 
 # LLM: plist只运输同一次原配置/home与原解释器，XML escape保每个值；不复制宿主其它环境或凭据。
@@ -461,8 +442,6 @@ def uninstall_service() -> bool:
 
 __all__ = [
     "PROJECT_ROOT",
-    "generate_launchd_plist_text",
-    "generate_systemd_unit_text",
     "get_launchd_plist_path",
     "get_service_name",
     "get_systemd_unit_path",

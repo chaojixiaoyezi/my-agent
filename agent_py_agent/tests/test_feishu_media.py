@@ -69,11 +69,11 @@ class TestExtractContent:
         assert [row.get('image_key') or row.get('file_key') for row in media['items']] == ['image-one', 'image-two', 'file-one']
 
     def test_wrapped_post_mentions_and_command_use_same_block_as_content(self):
-        from agent_py_agent.agent.adapter.feishu_mentions import directly_mentions_bot
+        from agent_py_agent.agent.adapter.feishu_mentions import bot_mention_decision
         from agent_py_agent.agent.adapter.protocol import feishu_to_incoming
         message = {'message_type':'post','content':{'post':{'ja_jp':{'content':[[
             {'tag':'at','user_id':'ou_bot'}, {'tag':'text','text':' /verbose stream'}]]}}}}
-        assert directly_mentions_bot(message, 'ou_bot')
+        assert bot_mention_decision(message, 'ou_bot').allowed
         incoming = feishu_to_incoming({'event':{'message':message,'sender':{'sender_id':{'open_id':'ou_one'}}}},bot_open_id='ou_bot')
         assert incoming.content == '/verbose stream'
 

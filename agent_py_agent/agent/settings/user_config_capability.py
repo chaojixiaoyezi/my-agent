@@ -480,23 +480,6 @@ def packaged_config_path() -> Path:
     return Path(__file__).resolve().parents[2] / "config" / "agent_config.yaml"
 
 
-# LLM: 兼容入口：写入统一走参数中心 parameter_changes.set_parameter（登记表判定可写、按类型渲染、正式 load_config 回读、
-#   写账本），这里不再维护第二套白名单写法。actor 固定为 model（只有模型工具调用它）。capability 等非主配置来源
-#   需要调用方给 capability 运行时路径（capability_path），本入口没有 agent 就拿不到，只用于主配置键。
-#   副作用：写用户配置与账本。
-# 函数用途: 校验并写入一个模型可修改的配置项，返回结构化回执。
-def set_tunable_value(
-    key: object,
-    value: object,
-    *,
-    user_path: Path | None = None,
-) -> dict[str, object]:
-    from .parameter_changes import ChangeOrigin, WritePaths, set_parameter
-
-    path = user_path if user_path is not None else user_config_path()
-    return set_parameter(key, value, paths=WritePaths(user_path=path), origin=ChangeOrigin("model"))
-
-
 # LLM: 可写范围以参数中心登记表为准（两百多项，不整表塞进模型上下文）：给数量、查找方法、生效时机和永不可写的显式清单。
 #   数量与 /settings 同口径，只算 listed_parameters（不含加载器元数据）。
 # 函数用途: 生成给模型看的可改范围与安全边界摘要，让“能不能改”变成结构化事实而不是模型凭感觉断言。
@@ -529,5 +512,4 @@ __all__ = [
     "user_config_path",
     "mask_value",
     "read_config_fact",
-    "set_tunable_value",
 ]

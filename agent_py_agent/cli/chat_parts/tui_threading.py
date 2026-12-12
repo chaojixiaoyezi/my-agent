@@ -19,7 +19,7 @@ from weakref import WeakKeyDictionary, WeakSet
 
 from .gateway_client import GATEWAY_BUSY_RETRY_DELAYS
 from .tui_identity_window import TuiIdentityWindow
-from .tui_params import StartWorkerParams, WorkerConfigParams
+from .tui_params import StartWorkerParams
 from .tui_view_model import TuiSyncObservation
 
 # TUI 界面刷新最小间隔 0.25 秒，限频重绘
@@ -325,12 +325,13 @@ def _reset_background_watch_cache(navigation: object) -> None:
     navigation._background_watch_warning_key = None
 
 
-# LLM: config factory 透传同一 queue/refs/runtime/local_run_ref；不得复制状态或创建第二个控制句柄。
-# 函数用途: 将线程启动参数收窄成 worker 配置。
-def _make_worker_config(*, params: WorkerConfigParams):
-    from .tui_worker import TuiWorkerConfig
+# LLM: worker继承原refs；通知只借同一前台请求refs核精确保留条件，不创建执行身份，退出仍沿原stop。
+# 函数用途: 启动 TUI 后台 worker 和动画刷新线程。
+def _start_worker_threads(*, params: StartWorkerParams) -> None:
+    from .tui_worker import TuiWorkerConfig, _tui_worker_body
 
-    return TuiWorkerConfig(
+    params.tui_runtime._foreground_request_refs = (params.state_lock, params.is_running_ref, params.running_request_id_ref)
+    worker_cfg = TuiWorkerConfig(
         jobs=params.jobs,
         state_lock=params.state_lock,
         is_running_ref=params.is_running_ref,
@@ -351,38 +352,6 @@ def _make_worker_config(*, params: WorkerConfigParams):
         stop_event=params.stop_event,
         current_session_id=params.current_session_id,
         tui_runtime=params.tui_runtime,
-    )
-
-
-# LLM: worker继承原refs；通知只借同一前台请求refs核精确保留条件，不创建执行身份，退出仍沿原stop。
-# 函数用途: 启动 TUI 后台 worker 和动画刷新线程。
-def _start_worker_threads(*, params: StartWorkerParams) -> None:
-    from .tui_worker import _tui_worker_body
-
-    params.tui_runtime._foreground_request_refs = (params.state_lock, params.is_running_ref, params.running_request_id_ref)
-    worker_cfg = _make_worker_config(
-        params=WorkerConfigParams(
-            jobs=params.jobs,
-            state_lock=params.state_lock,
-            is_running_ref=params.is_running_ref,
-            pending_jobs_ref=params.pending_jobs_ref,
-            running_prompt_ref=params.running_prompt_ref,
-            running_request_id_ref=params.running_request_id_ref,
-            local_run_ref=params.local_run_ref,
-            running_started_at_ref=params.running_started_at_ref,
-            agent=params.agent,
-            args=params.args,
-            paths=params.paths,
-            use_gateway=params.use_gateway,
-            conversation_history=params.conversation_history,
-            history_lock=params.history_lock,
-            build_history_context=params.build_history_context,
-            assistant_outputs=params.assistant_outputs,
-            last_token_estimate_ref=params.last_token_estimate_ref,
-            stop_event=params.stop_event,
-            current_session_id=params.current_session_id,
-            tui_runtime=params.tui_runtime,
-        )
     )
     threading.Thread(target=_tui_worker_body, daemon=True, args=(worker_cfg,)).start()
     threading.Thread(

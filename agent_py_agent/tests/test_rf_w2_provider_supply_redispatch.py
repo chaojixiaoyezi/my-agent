@@ -258,17 +258,13 @@ def test_t2_4_supervisor_and_explicit_dispatch_race_reserves_exactly_one_attempt
 
 
 @pytest.mark.parametrize("opened", [False, True])
-def test_provider_backoff_peek_is_read_only(opened):
+def test_provider_failure_does_not_block_next_reservation(opened):
     clock = [50.0]
     backoff = provider_backoff.ProviderBackoff(clock=lambda: clock[0], jitter=lambda: 0.5)
     if opened:
         permit, _wait, _change = backoff.reserve("https://provider.example")
         backoff.finish(permit, outcome="failed")
-    assert backoff.open_seconds() == 0.0
-    assert backoff.open_seconds("https://provider.example") == 0.0
-    assert backoff.open_route_count() == 0
     healthy, _wait, _change = backoff.reserve("https://other.example")
     backoff.finish(healthy, outcome="success")
-    assert backoff.open_route_count() == 0
     permit, wait, _change = backoff.reserve("https://provider.example")
     assert permit is not None and wait == 0.0

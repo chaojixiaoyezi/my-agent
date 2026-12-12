@@ -17,7 +17,6 @@ from agent_py_agent.agent.adapter.delivery import (
 from agent_py_agent.agent.adapter.manager import ChannelManager
 from agent_py_agent.agent.adapter.progress_draft import (
     GatewayProgressBatch,
-    project_execution_steps,
     send_gateway_draft,
 )
 from agent_py_agent.agent.delivery import (
@@ -73,11 +72,10 @@ def test_default_reference_reply_does_not_create_thread(monkeypatch):
 
 
 def _steps(revision):
-    events = [{'call_id': f'call-{index}', 'tool': f'tool_{index}',
-        'phase': 'finished' if revision >= 10 else 'running', 'ok': True if revision >= 10 else None,
-        'handler_executed': True, 'duration_ms': revision * 10} for index in range(5)]
-    events.append({'kind': 'assistant_commentary', 'text': '我完成了二十个工具', 'tool': 'invented', 'phase': 'finished', 'call_id': 'invented'})
-    return project_execution_steps(events, request_id='card-request')
+    return tuple({'step_id': f'call-{index}', 'tool_name': f'tool_{index}', 'label': f'tool_{index}',
+                  'phase': 'finished' if revision >= 10 else 'running', 'handler_executed': True,
+                  'duration_ms': revision * 10, **({'ok': True} if revision >= 10 else {})}
+                 for index in range(5))
 
 
 def _card_worker(tmp_path, monkeypatch, *, unknown=False, fail_edits=False):
@@ -219,8 +217,7 @@ def test_old_text_identity_is_not_migrated_in_place_to_card(tmp_path, monkeypatc
     assert case.store.pending()[0].progress_draft.get('render_kind', 'text') == 'text'
 
 
-def test_real_tool_projection_and_renderer_are_pure_bounded_and_unknown_safe():
-    assert project_execution_steps([{'kind': 'assistant_commentary', 'text': '已完成全部工具'}], request_id='r') == ()
+def test_renderer_is_pure_bounded_and_unknown_safe():
     snapshot = {'steps': [{'step_id': str(index), 'tool_name': 'tool', 'phase': 'finished'} for index in range(70)],
         'truncated': True}
     before = json.dumps(snapshot, sort_keys=True)

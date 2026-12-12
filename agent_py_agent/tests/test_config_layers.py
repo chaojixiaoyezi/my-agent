@@ -2,7 +2,6 @@
 # 模块用途: 验证配置分层来源与模型投影边界。
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
@@ -96,17 +95,6 @@ def test_merge_config_layers_filters_allowed_keys_and_ignores_none() -> None:
 
     assert effective.values == {"a": 1, "b": 3}
     assert "c" not in effective.sources
-
-
-def test_config_layer_can_be_built_from_dataclass_object() -> None:
-    @dataclass
-    class DemoConfig:
-        alpha: int = 1
-        beta: str = "two"
-
-    layer = ConfigLayer.from_object(source="demo", priority=5, obj=DemoConfig())
-
-    assert layer.values == {"alpha": 1, "beta": "two"}
 
 
 def test_load_config_records_schema_and_file_sources(tmp_path) -> None:

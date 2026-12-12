@@ -312,10 +312,17 @@ def test_prepared_plain_job_preserves_entered_prompt(
     import threading
 
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
-    from agent_py_agent.cli.chat_parts.plain import _plain_enqueue_job
-    from agent_py_agent.cli.chat_parts.plain_state import PlainEnqueueParams
+    from agent_py_agent.cli.chat_parts.plain import (
+        _make_plain_input_refs,
+        _plain_command_config,
+        _plain_enqueue_job,
+    )
 
-    job = _plain_enqueue_job(PlainEnqueueParams(raw, queue.Queue(), threading.Lock(), [0], [], []))
+    cfg = SimpleNamespace(agent=None, args=None, runtime_inject=[], prompt_files=[], use_gateway=True,
+                          state_lock=threading.Lock(), paths=None, jobs=queue.Queue(), current_session_id="")
+    refs = _make_plain_input_refs()
+    job = _plain_enqueue_job(_plain_command_config(cfg, raw, refs))
+    assert cfg.jobs.get_nowait() is job and refs.pending_jobs_ref == [1]
     assert job.user == raw and job.original_prompt == raw
     with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         result = submit_chat_request(

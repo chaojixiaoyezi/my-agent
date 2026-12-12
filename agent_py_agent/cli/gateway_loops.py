@@ -5159,16 +5159,6 @@ def _release_curator_pin(supervisor: object, key: object) -> None:
     _close_curator_pin_stack(key, stack)
 
 
-def _release_all_curator_pins(supervisor: object) -> None:
-    with _curator_state_lock(supervisor):
-        pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
-        if not isinstance(pin_stacks, dict):
-            return
-        keys = list(pin_stacks)
-    for key in keys:
-        _release_curator_pin(supervisor, key)
-
-
 def _pin_loaded_curator_agent(
     supervisor: object,
     agent: object,

@@ -2,7 +2,7 @@
 
 规则：
 - 任意调用收到首个流事件或失败后，都不会阻塞同端点其余并发会话；
-- `confirm_probe` 与 `provider_first_event_callback` 保持幂等安全兼容接口；
+- `provider_first_event_callback` 保持幂等安全兼容接口；
 - 单请求独立退避（`independent_delay`）按该请求自身失败连击递增，不受其它会话成功/失败干扰。
 """
 
@@ -40,11 +40,9 @@ def test_confirmed_probe_releases_peers_and_still_counts_a_later_failure():
     assert first is not None and not first.probe and wait == 0 and change is None
     peer, peer_wait, peer_change = gate.reserve("route")
     assert peer is not None and not peer.probe and peer_wait == 0 and peer_change is None
-    confirmed = gate.confirm_probe(first)
-    assert confirmed is first
     gate.finish(peer, outcome="success")
-    assert gate.finish(confirmed, outcome="failed") == 0.0
-    assert gate.finish(confirmed, outcome="failed", minimum_delay=7.0) == 7.0
+    assert gate.finish(first, outcome="failed") == 0.0
+    assert gate.finish(first, outcome="failed", minimum_delay=7.0) == 7.0
     after, after_wait, _ = gate.reserve("route")
     assert after is not None and after_wait == 0
 
@@ -71,11 +69,8 @@ def test_non_probe_and_settled_probe_are_left_unchanged():
     gate, _ = _opened_then_expired("route")
     probe, _, _ = gate.reserve("route")
     gate.finish(probe, outcome="success")
-    assert gate.confirm_probe(probe) is probe
     normal, _, _ = gate.reserve("route")
     assert normal is not None and not normal.probe
-    assert gate.confirm_probe(normal) is normal
-    assert gate.confirm_probe(None) is None
     gate.finish(normal, outcome="success")
 
 

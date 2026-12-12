@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from agent_py_agent.agent.adapter.feishu_mentions import directly_mentions_bot
+from agent_py_agent.agent.adapter.feishu_mentions import bot_mention_decision
 from agent_py_agent.agent.adapter.protocol import feishu_to_incoming
 from agent_py_agent.agent.command_catalog import (
     COMMAND_INDEX,
@@ -33,7 +33,7 @@ def test_bot_prefix_reaches_original_command_and_secret_guard(kind, command):
     body = {"text": "@_user_1 " + command} if kind == "text" else {
         "zh_cn": {"content": [[{"tag": "at", "user_id": "ou_bot"}, {"tag": "text", "text": " " + command}]]}}
     payload = _payload(kind, body, mentions)
-    assert directly_mentions_bot(payload["event"]["message"], "ou_bot")
+    assert bot_mention_decision(payload["event"]["message"], "ou_bot").allowed
     incoming = feishu_to_incoming(payload, bot_open_id="ou_bot")
     assert incoming.content == command
     assert parse_conversation_control(incoming.content) is not None
@@ -45,7 +45,7 @@ def test_mentions_never_use_names_or_remove_other_parameters():
         {"key": "@_user_1", "open_id": "ou_bot"}, {"key": "@_user_2", "open_id": "ou_other"}])
     assert feishu_to_incoming(payload, bot_open_id="ou_bot").content == "/help @_user_2"
     payload["event"]["message"]["mentions"] = [{"key": "@_all", "id": {"open_id": "ou_bot"}}]
-    assert not directly_mentions_bot(payload["event"]["message"], "ou_bot")
+    assert not bot_mention_decision(payload["event"]["message"], "ou_bot").allowed
 
 
 # LLM: 普通用户帮助与执行权限共用当前命令目录，route替代delegate；不恢复退役命令的公开入口。

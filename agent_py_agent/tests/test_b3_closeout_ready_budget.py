@@ -579,7 +579,7 @@ for _ in range(12):
         SELECT name,stamp,due,rank,queued,dirty,backoff_key,retry_deadline,backoff_revision,revision FROM requests
         EXCEPT SELECT name,stamp,due,rank,queued,dirty,backoff_key,retry_deadline,backoff_revision,revision
         FROM ready_backoff_rows)""") == [(0,)]
-    assert provider_backoff.provider_backoff_active_routes() == {}
+    assert provider_backoff.provider_shared_backoff_open_seconds(route) == 0.0
     future_page = ready.select_ready_requests(paths.inbox, now=now)
     assert [path for path, _ in future_page.candidates] == [second]
     assert future_page.next_due == now + 60

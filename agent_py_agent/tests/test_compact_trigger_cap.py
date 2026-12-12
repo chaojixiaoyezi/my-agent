@@ -49,7 +49,8 @@ from agent_py_agent.agent.memory_archive.compact_suggest import (
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.memory import normalize_memory_settings
-from agent_py_agent.agent.settings.user_config_capability import TUNABLE_KEYS, set_tunable_value
+from agent_py_agent.agent.settings.parameter_changes import ChangeOrigin, WritePaths, set_parameter
+from agent_py_agent.agent.settings.user_config_capability import TUNABLE_KEYS
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
 from agent_py_agent.tests.memory_compact_support import write_compact_fixture
 from agent_py_agent.tests.test_background_compact_recovery import _background
@@ -558,9 +559,9 @@ def test_self_service_cap_receipt_says_restart_like_the_percent(tmp_path):
     user = tmp_path / "desktop.yaml"
     user.write_text("my_agent_home: /tmp/home\n", encoding="utf-8")
 
-    cap = set_tunable_value("memory_compact_auto_trigger_max_tokens", "300000", user_path=user)
-    percent = set_tunable_value("memory_compact_trigger_percent", "80", user_path=user)
+    cap = set_parameter("memory_compact_auto_trigger_max_tokens", "300000", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))
+    percent = set_parameter("memory_compact_trigger_percent", "80", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))
 
     assert cap["ok"] is True and cap["saved"] == "300000" and cap["written_value_matches"] is True
     assert cap["effect_text"] == percent["effect_text"] and "重启 Gateway 才生效" in cap["effect_text"]
-    assert set_tunable_value("memory_compact_auto_trigger_max_tokens", "-1", user_path=user)["ok"] is False
+    assert set_parameter("memory_compact_auto_trigger_max_tokens", "-1", paths=WritePaths(user_path=user), origin=ChangeOrigin("model"))["ok"] is False

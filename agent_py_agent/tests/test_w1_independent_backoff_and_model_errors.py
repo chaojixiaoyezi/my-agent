@@ -79,10 +79,6 @@ def test_independent_backoff_zero_cross_session_block_and_compat_stubs():
     assert gate.finish(a, outcome="failed", minimum_delay=45.0) == 45.0
     # 会话 A 失败不会阻断同路由会话 B 或任何兼容状态查询。
     assert pb.provider_shared_backoff_open_seconds("route-shared") == 0.0
-    assert pb.provider_shared_backoff_open_routes() == 0
-    assert pb.provider_backoff_route_state("route-shared") == (0.0, False, False, 0, False)
-    assert pb.provider_backoff_active_routes() == {}
-    assert pb.try_claim_provider_backoff_probe("route-shared", "req-b") is True
     assert pb.release_provider_backoff_probe("req-b", key="route-shared") is False
     c, wait_c, change_c = gate.reserve("route-shared")
     assert c is not None and not c.probe and wait_c == 0.0 and change_c is None

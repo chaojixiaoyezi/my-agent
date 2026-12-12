@@ -84,60 +84,6 @@ class TestCollapseResponseText:
             assert not result.endswith(" ") or result.endswith("...")
 
 
-class TestProgressBar:
-    """测试 progress_bar 函数。"""
-
-    def testprogress_bar_zero(self):
-        """测试零进度进度条。
-
-        验证 0% 时全是空心方块。
-        """
-        from agent_py_agent.cli.chat import progress_bar
-
-        result = progress_bar(0.0)
-        assert result == "░" * 10
-
-    def testprogress_bar_full(self):
-        """测试满进度进度条。
-
-        验证 100% 时全是实心方块。
-        """
-        from agent_py_agent.cli.chat import progress_bar
-
-        result = progress_bar(1.0)
-        assert result == "█" * 10
-
-    def testprogress_bar_half(self):
-        """测试半进度进度条。
-
-        验证 50% 时一半实心一半空心。
-        """
-        from agent_py_agent.cli.chat import progress_bar
-
-        result = progress_bar(0.5)
-        assert result == "█" * 5 + "░" * 5
-
-    def testprogress_bar_custom_width(self):
-        """测试自定义宽度进度条。
-
-        验证可设置不同宽度。
-        """
-        from agent_py_agent.cli.chat import progress_bar
-
-        result = progress_bar(0.4, width=5)
-        assert result == "█" * 2 + "░" * 3
-
-    def testprogress_bar_rounds_down(self):
-        """测试进度条向下取整。
-
-        验证进度条使用整数填充。
-        """
-        from agent_py_agent.cli.chat import progress_bar
-
-        result = progress_bar(0.33)
-        assert result.count("█") == 3
-
-
 class TestStartupBanner:
     """测试 startup_banner 函数。"""
 

@@ -1,4 +1,4 @@
-"""飞书 SOUL 确认卡片单测:卡片 JSON 构造、lark 回调对象归一化、以及核心回调逻辑 apply_card_action
+"""飞书 SOUL 确认卡片单测:lark 回调对象归一化、以及核心回调逻辑 apply_card_action
 (confirm→写进 owner 的 SOUL.md;decline/找不到→不写;重复 confirm→只写一次)。
 真机没法测真人点按钮(护栏禁止给真实用户发消息),所以回调逻辑靠模拟 card.action payload 的单测覆盖。"""
 
@@ -11,31 +11,11 @@ import pytest
 
 from agent_py_agent.agent.adapter.feishu_card import (
     apply_card_action,
-    build_persona_confirm_card,
     extract_card_action,
     extract_webhook_card_action,
 )
 from agent_py_agent.agent.capability import persona_pending
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-
-# --------------------------------------------------------------------------- 卡片 JSON 构造
-
-
-def test_build_card_has_two_buttons_carrying_token_and_choice():
-    card = build_persona_confirm_card("tok123", "soul", "语气偏活泼")
-    assert card["header"]["title"]["content"] == "确认写入长期设定"
-    # 一句话说明里带内容与目标标签
-    div_text = card["elements"][0]["text"]["content"]
-    assert "语气偏活泼" in div_text and "SOUL" in div_text
-    actions = card["elements"][1]["actions"]
-    assert len(actions) == 3
-    values = {a["value"]["choice"]: a["value"]["token"] for a in actions}
-    assert values == {
-        "confirm": "tok123",
-        "decline": "tok123",
-        "cancel": "tok123",
-    }  # 两按钮 action.value 都带同一 token
-
 
 # --------------------------------------------------------------------------- lark 回调归一化
 
