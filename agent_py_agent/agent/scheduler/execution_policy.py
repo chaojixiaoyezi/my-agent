@@ -3,7 +3,6 @@
 # 模块用途: 统一IM计划的原聊天、后台位置、隔离、模型和预检合同，不保存凭据或另建来源账。
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
 from copy import deepcopy
@@ -187,11 +186,8 @@ def normalize_execution_target(value, *, require_reference=True):
         json.dumps(inputs, allow_nan=False)
     except (ValueError, TypeError) as exc:
         raise ScheduleValidationError('input_ref 必须为有限 JSON') from exc
-    pin = value.get('pinned_version')
-    if 'pinned_version' in value and (type(pin) is not int or pin < 1):
-        raise ScheduleValidationError('pinned_version 必须是正式发布编号')
-    return {'kind': kind, 'asset_id': identifier, 'execution_definition_ref': deepcopy(reference), 'input_ref': deepcopy(inputs),
-            **({'pinned_version': pin} if pin is not None else {})}
+    # 旧记录可能仅有发布编号。允许读取，执行时只认当前定义。
+    return {'kind': kind, 'asset_id': identifier, 'execution_definition_ref': deepcopy(reference), 'input_ref': deepcopy(inputs)}
 
 
 # LLM: 摘要只排除原资产的运行/展示投影和 CAS；代码、步骤、来源、连接声明及执行开关仍属于固定定义。
@@ -206,10 +202,7 @@ def execution_definition_ref(kind, asset_id, definition):
 
 
 # LLM: 只从当前原工具快照的同 owner 领域 Store 读取，不按参数或资产投影重建路径；可用不等于执行授权。
-# 函数用途: 读取当前定义及摘要；影子候选的显式历史验证仍走原发布记录。
-def resolve_execution_target(agent, value, *, runtime=None, historical=False):
-    if not historical and isinstance(value, dict):
-        value = {key: item for key, item in value.items() if key != 'pinned_version'}
+def resolve_execution_target(agent, value, *, runtime=None):
     target = normalize_execution_target(value, require_reference=False)
     if target is None:
         return None, None
@@ -224,28 +217,12 @@ def resolve_execution_target(agent, value, *, runtime=None, historical=False):
     definition = (store.get_workflow(target['asset_id']) if target['kind'] == 'workflow'
                   else store.get_script(target['asset_id']))
     kind, identifier = target['kind'], target['asset_id']
-    reference = execution_definition_ref(kind, identifier, definition) if definition is not None else None
-    if historical:
-        from .pinned_targets import resolve_pinned_target
-        return resolve_pinned_target(agent.home_paths.owner_home_dir, target, definition, reference)
     if definition is None:
         raise ExecutionTargetError(
             f'目标已删除或不存在，本轮未执行。你可以让监控改用另一个资产，或暂停监控。原目标为 {kind}:{identifier}。',
             error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE', reason='target_missing',
         )
-    return {**target, 'execution_definition_ref': reference}, definition
-
-
-# LLM: 旧引用只按旧算法对真实内容重新计算，不能因查不到新索引便接受当前替代定义。
-# 函数用途: 为升级前已冻结的调度引用提供字节可核验的兼容比较。
-def _legacy_execution_definition_ref(definition):
-    value = deepcopy(definition.to_dict() if hasattr(definition, 'to_dict') else definition)
-    descriptor = value.get('descriptor', value)
-    for key in ('revision', 'runtime_summary', 'used_by', 'entrypoint_path', 'source_check',
-                'source_system', 'source_binding', 'last_check_result'):
-        descriptor.pop(key, None)
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, allow_nan=False,
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {**target, 'execution_definition_ref': execution_definition_ref(kind, identifier, definition)}, definition
 
 
 # LLM: 机器分类只读取类型及错误码，文案仅供解释；继承原校验异常保持工具旧错误出口。

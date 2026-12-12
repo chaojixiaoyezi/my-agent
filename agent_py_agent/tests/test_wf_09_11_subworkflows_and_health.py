@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor, execution_definition_ref
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
@@ -17,11 +17,6 @@ from agent_py_agent.agent.conversation.business_contracts import WorkflowScope
 from agent_py_agent.agent.workflows.business_scope import with_state, workflow_state
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
-from agent_py_agent.agent.workflows.pinned_definitions import (
-    PinnedDefinitionError,
-    freeze_execution_definition,
-    resolve_pinned_definition,
-)
 from agent_py_agent.agent.workflows.query_health import (
     build_workflow_health_view,
     summarize_run_step_health,
@@ -294,8 +289,7 @@ def test_new_parent_ignores_legacy_child_digest_selectors(tmp_path):
     child_wf = WorkflowDefinition(_descriptor('wf_pin_child'), (child_step,))
     store.save_workflow(child_wf)
 
-    frozen = freeze_execution_definition(owner_home, child_wf)
-    correct_ref = frozen['execution_definition_ref']
+    correct_ref = execution_definition_ref(child_wf.to_dict(), kind='workflow')
 
     # 1. Matching pinned_definition_ref -> succeeds
     match_step = WorkflowStepSpec('ms', 'Match', 'subworkflow', subworkflow_ref='workflow:wf_pin_child',
@@ -422,29 +416,6 @@ def test_subworkflow_child_failure_propagation(tmp_path):
 # =========================================================================
 # WF-11: Bounded Health View & Step Summaries Tests
 # =========================================================================
-
-def test_pinned_definitions_freeze_and_resolve(tmp_path):
-    owner_home = tmp_path
-    store = WorkflowStore(owner_home)
-
-    _setup_script(owner_home, 'freeze_script')
-    wf = WorkflowDefinition(_descriptor('wf_to_freeze'), (
-        WorkflowStepSpec('s1', 'Step 1', 'deterministic_script', script_id='freeze_script'),
-    ))
-    store.save_workflow(wf)
-
-    frozen = freeze_execution_definition(owner_home, wf)
-    assert frozen['workflow_id'] == 'wf_to_freeze'
-    assert frozen['execution_definition_ref'] != ''
-
-    # Resolve with matching ref
-    resolved_def, pins = resolve_pinned_definition(owner_home, 'wf_to_freeze', frozen['execution_definition_ref'])
-    assert resolved_def['descriptor']['id'] == 'wf_to_freeze'
-
-    # Resolve with mismatching ref raises PinnedDefinitionError
-    with pytest.raises(PinnedDefinitionError):
-        resolve_pinned_definition(owner_home, 'wf_to_freeze', 'sha256:deadbeefdeadbeef')
-
 
 def test_summarize_run_step_health_canonical_refs_and_redaction():
     step1 = StepExecutionRecord(

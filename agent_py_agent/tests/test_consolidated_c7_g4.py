@@ -170,62 +170,6 @@ def _workflow(home, *, step_id='one'):
     return store, definition, {'kind': 'workflow', 'asset_id': 'flow', 'execution_definition_ref': reference}
 
 
-# LLM: 当前定义变化不改变旧冻结身份，执行者取得的是旧发布快照。
-# 函数用途: 验证工作流定义变化后仍返回固定v1。
-def test_frozen_workflow_resolves_old_version(tmp_path):
-    store, definition, target = _workflow(tmp_path)
-    store.save_workflow(replace(definition, steps=(WorkflowStepSpec('two', 'two', 'llm_skill_analysis'),)))
-    agent, runtime = _agent(tmp_path, store)
-    resolved, frozen = resolve_execution_target(agent, target, runtime=runtime, historical=True)
-    assert resolved['definition_version'] == 1
-    assert resolved['execution_definition_ref'] == target['execution_definition_ref']
-    assert [step.step_id for step in frozen.steps] == ['one']
-
-
-# LLM: 删除仅影响当前定义，不能撤销保留的已发布版本。
-# 函数用途: 核验删除资产后仍可执行明确固定的历史。
-def test_deleted_workflow_keeps_history(tmp_path):
-    store, _definition, target = _workflow(tmp_path)
-    store.delete_workflow('flow')
-    agent, runtime = _agent(tmp_path, store)
-    resolved, frozen = resolve_execution_target(agent, target, runtime=runtime, historical=True)
-    assert resolved['definition_version'] == 1 and frozen.descriptor.id == 'flow'
-
-
-# LLM: 缺少blob不能偷偷执行新版本；明确版本不存在同样失败关闭。
-# 函数用途: 验证STALE保留机器可读原因。
-def test_missing_blob_is_structured_stale(tmp_path):
-    store, definition, target = _workflow(tmp_path)
-    version = record_version(tmp_path, 'workflow', 'flow', payload=definition.to_dict(),
-                             execution_definition_ref=target['execution_definition_ref']['definition_sha256'])['record']
-    blob = version['payload_blob']
-    (tmp_path / 'data/asset_evolution/blobs' / blob[:2] / blob).unlink()
-    store.save_workflow(replace(definition, steps=()))
-    agent, runtime = _agent(tmp_path, store)
-    with pytest.raises(ExecutionTargetError) as caught:
-        resolve_execution_target(agent, target, runtime=runtime, historical=True)
-    assert caught.value.error_code == 'SCHEDULER_EXECUTION_DEFINITION_STALE'
-    assert caught.value.reason == 'blob_missing'
-
-
-# LLM: 使用原 Store 发布钩子的 storage_revision；历史 payload 不补当前授权字段，真正内容固定为原字节 SHA。
-# 函数用途: 验证历史脚本 pin、存储修订和返回快照的代码一致。
-def test_script_history_builds_exact_expected_pin(tmp_path):
-    store = ScriptStore(tmp_path)
-    descriptor = AssetDescriptor(id='collect', kind='script', name='采集')
-    old = store.save_script(descriptor, 'print(1)')
-    reference = execution_definition_ref('script', 'collect', old)
-    assert latest_version(tmp_path, 'script', 'collect')['storage_revision'] == old['revision']
-    store.save_script(descriptor, 'print(2)')
-    agent, runtime = _agent(tmp_path, store)
-    target, frozen = resolve_execution_target(agent, {'kind': 'script', 'asset_id': 'collect',
-        'execution_definition_ref': reference}, runtime=runtime, historical=True)
-    assert target['expected_script_pin']['code_sha256'] == hashlib.sha256(b'print(1)').hexdigest()
-    assert target['expected_script_pin']['revision'] == old['revision'] == 1
-    assert 'revision' not in frozen
-    assert frozen['code'] == 'print(1)'
-
-
 @pytest.mark.parametrize('policy', ['pinned', 'follow_compatible'])
 def test_monitor_binding_resolution_does_not_advance_history(tmp_path, policy, caplog):
     from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
@@ -276,19 +220,6 @@ def test_script_tool_passes_expected_pin_to_original_seam(tmp_path, monkeypatch)
     assert original._dispatch.__func__ is ScriptsTool._dispatch
 
 
-# LLM: 独立审查指出pin与内容引用可能互相矛盾，不能输出自相矛盾的冻结身份。
-# 函数用途: 用既有STALE错误拒绝版本和引用不匹配。
-def test_explicit_pin_and_ref_must_identify_same_version(tmp_path):
-    store, definition, target = _workflow(tmp_path)
-    newer = store.save_workflow(replace(definition, steps=()))
-    record_version(tmp_path, 'workflow', 'flow', payload=newer.to_dict(),
-                   execution_definition_ref=execution_definition_ref('workflow', 'flow', newer)['definition_sha256'])
-    agent, runtime = _agent(tmp_path, store)
-    with pytest.raises(ExecutionTargetError) as caught:
-        resolve_execution_target(agent, {**target, 'pinned_version': 2}, runtime=runtime, historical=True)
-    assert caught.value.error_code == 'SCHEDULER_EXECUTION_DEFINITION_STALE'
-
-
 def test_current_monitor_target_ignores_conflicting_legacy_pins(tmp_path):
     from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
 
@@ -300,24 +231,6 @@ def test_current_monitor_target_ignores_conflicting_legacy_pins(tmp_path):
     resolved, current = resolve_execution_target(agent, effective, runtime=runtime)
     assert resolved['execution_definition_ref'] == execution_definition_ref('workflow', 'flow', newer)
     assert current.steps == ()
-
-
-# LLM: 使用base提交的真实旧算法，不拿新函数生成所谓兼容样本。
-# 函数用途: 验证升级前冻结的旧SHA仍恢复同一历史定义，不替换成当前内容。
-def test_legacy_frozen_reference_resolves_verified_history(tmp_path):
-    store, definition, target = _workflow(tmp_path)
-    payload = deepcopy(definition.to_dict())
-    for key in ('revision', 'runtime_summary', 'used_by', 'entrypoint_path', 'source_check',
-                'source_system', 'source_binding', 'last_check_result'):
-        payload['descriptor'].pop(key, None)
-    legacy = hashlib.sha256(json.dumps(payload, ensure_ascii=False, allow_nan=False,
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    old_target = {**target, 'execution_definition_ref': {**target['execution_definition_ref'], 'definition_sha256': legacy}}
-    store.save_workflow(replace(definition, steps=()))
-    agent, runtime = _agent(tmp_path, store)
-    resolved, frozen = resolve_execution_target(agent, old_target, runtime=runtime, historical=True)
-    assert resolved['definition_version'] == 1
-    assert [step.step_id for step in frozen.steps] == ['one']
 
 
 # =============================================================================
