@@ -124,3 +124,23 @@ def test_outage_backlog_bounded(tmp_path, owner):
     assert len(notices) <= 32 and '合并' in summary['text']
     assert summary['merged_count'] + len(notices) - 1 == 200
     assert any('srun_100' in row['text'] for row in notices)
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_rotating_decision_routes_retires_stale_frozen_batches(tmp_path, owner):
+    _, repo, job = _case(tmp_path, owner)
+    _enqueue(repo, job, 'decision', 100)
+    key = job['job_id']
+    notice, = repo.get_job(key)['attention']['notices']
+    members = {key: [notice['notice_id']]}
+    for index in range(4):
+        route = f'route-{index}'
+        now = 100 + index * 120
+        frozen = repo.freeze_owner_notice(route, members, now)
+        assert frozen and frozen['members'] == members
+        repo.record_owner_notice_results(frozen, 'failed', now, member_routes={key: (route,)})
+    snapshot = repo._store_snapshot()
+    assert set(snapshot['health_dispatch']['routes']) == {route}
+    current, = snapshot['jobs'][key]['attention']['notices']
+    assert set(current['route_receipts']) == {route}
+    assert current['status'] == 'pending'

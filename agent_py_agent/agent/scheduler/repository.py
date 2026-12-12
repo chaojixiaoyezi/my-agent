@@ -2005,12 +2005,18 @@ class _SchedulerRunOperations:
             batches = _notice_batches(store)
             if batches.get(frozen['route']) != frozen:
                 return
+            checked_routes = {}
             for key, ids in frozen['members'].items():
                 job, _ = self._parse_job(store['jobs'].get(key))
                 if job is None:
                     continue
                 if status == 'no_route' and expected_versions is not None and job['version'] != expected_versions.get(key):
                     continue
+                if expected_versions is None or job['version'] == expected_versions.get(key):
+                    if member_routes is not None and key in member_routes:
+                        checked_routes[key] = member_routes[key]
+                    elif status != 'deferred' and not (job.get('delivery') or {}).get('targets'):
+                        checked_routes[key] = (frozen['route'],)
                 result = status
                 if member_routes is not None and key in member_routes:
                     result = dict.fromkeys(member_routes[key])
@@ -2018,10 +2024,10 @@ class _SchedulerRunOperations:
                 updated = record_notice_results(job, dict.fromkeys(ids, result), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)
-            # 成员已投递、删除或耗尽次数时移除旧批次，绑定迁移也不能留下永久冻结记录。
+            # 已迁移的目的地不再拥有此成员。未核对或并发换版的其它成员仍保留原批次。
             for route, batch in list(batches.items()):
                 if not any(r['status'] == 'pending' and r['notice_id'] in ids and route_notice_pending(r, route)
-                           for key, ids in batch['members'].items()
+                           for key, ids in batch['members'].items() if key not in checked_routes or route in checked_routes[key]
                            for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
                     del batches[route]
             if batches:
