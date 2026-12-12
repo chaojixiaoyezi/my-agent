@@ -120,7 +120,7 @@ class SettingEnqueuer:
                     elif self._closing():
                         return
                     else:
-                        self.condition.wait(0.1)
+                        self.condition.wait()
                         continue
                 entry, callback = self.pending
                 self.saving = True
@@ -147,8 +147,7 @@ class SettingEnqueuer:
                 if pause:
                     self.owner.on_error(SettingPersistencePaused(f"{failure.describe()}。Esc 返回聊天后按 F8 重试原消息。"))
                     with self.condition:
-                        while self.paused and not self._closing():
-                            self.condition.wait(0.1)
+                        self.condition.wait_for(lambda: not self.paused or self._closing())
                         self.paused = False
                         failures = 0
                         continue

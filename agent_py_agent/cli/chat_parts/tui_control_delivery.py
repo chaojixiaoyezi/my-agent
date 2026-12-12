@@ -289,6 +289,10 @@ class TuiControlOperationReconciler:
         self._setting_enqueuer.submit(entry, callback)
 
     def close_and_drain(self):
+        if self.stop_event.is_set():
+            self._wake.set()
+            self._settings_wake.set()
+            self._status_wake.set()
         return self._setting_enqueuer.close_and_drain()
 
     # 每个通道只有一个线程，状态查询与写操作互不占用运输线程。

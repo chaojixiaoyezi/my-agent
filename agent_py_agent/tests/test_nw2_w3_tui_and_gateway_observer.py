@@ -388,8 +388,10 @@ def test_nw2_pd1_steer_stop_new_then_next_turn_sequence(monkeypatch, capsys) -> 
         assert "next-turn-reply" in expanded
     finally:
         stop_event.set()
+        jobs.shutdown()
         turn1_release.set()
         worker_thread.join(timeout=2.0)
+        assert not worker_thread.is_alive()
 
 
 def test_nw08_control_outbox_enospc_backoff_and_recovery_with_real_http(tmp_path, monkeypatch) -> None:

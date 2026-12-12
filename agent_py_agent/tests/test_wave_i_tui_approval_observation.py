@@ -27,9 +27,12 @@ def _page(rows, *, cursor=None):
 
 def _run_observer(monkeypatch, owner, responses, after_poll):
     runtime = TuiRuntime('owner-session')
-    navigation = SimpleNamespace(root_runtime=runtime, snapshot=lambda: SimpleNamespace(
+    from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
+
+    navigation = TuiAgentNavigationState(runtime)
+    navigation.snapshot = lambda: SimpleNamespace(
         active_agent_id='background-agent', active_thread_id='background-thread',
-    ))
+    )
     agent = SimpleNamespace(owner_identity=owner.identity)
     requests, decisions = [], []
     clock = SimpleNamespace(now=0.0)
@@ -60,11 +63,12 @@ def _run_observer(monkeypatch, owner, responses, after_poll):
         def start(self):
             self.target()
 
-    stop = SimpleNamespace(is_set=lambda: len(requests) == len(responses), wait=wait)
+    stop = SimpleNamespace(is_set=lambda: len(requests) == len(responses))
+    wake = SimpleNamespace(wait=wait, clear=lambda: None, set=lambda: None)
     monkeypatch.setattr(observation, 'threading', SimpleNamespace(Thread=InlineThread))
     monkeypatch.setattr(observation, 'time', SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(observation, 'post_gateway_json', post)
-    observation.start_background_approval_observation(agent, navigation, stop)
+    observation.start_background_approval_observation(agent, navigation, stop, wake)
     return requests, decisions
 
 

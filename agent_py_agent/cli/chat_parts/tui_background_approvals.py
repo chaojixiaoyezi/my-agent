@@ -35,7 +35,7 @@ def _approval_page(status, result):
     return root, rows, cursor, coverage == 'complete'
 
 
-def start_background_approval_observation(agent, navigation, stop_event):
+def start_background_approval_observation(agent, navigation, stop_event, wake):
     def selected():
         snapshot = navigation.snapshot()
         return (snapshot.active_agent_id, snapshot.active_thread_id)
@@ -60,6 +60,22 @@ def start_background_approval_observation(agent, navigation, stop_event):
                     'conversation_id': navigation.root_runtime.session_id,
                     'operation': 'close', 'view': old})
 
+        def view_changed(selected_runtime):
+            try:
+                if previous is not None:
+                    previous(selected_runtime)
+            finally:
+                wake.set()
+
+        def reset_changed():
+            if root_generation != _reset_generation(navigation.root_runtime):
+                wake.set()
+
+        # 先订阅，再读页面；读取/发送期间的切换也必须打断下一次等待。
+        with navigation._lock:
+            previous = navigation._view_change
+            navigation._view_change = view_changed
+        navigation.root_runtime.store.subscribe(reset_changed)
         try:
             while not stop_event.is_set():
                 target = selected()
@@ -124,10 +140,15 @@ def start_background_approval_observation(agent, navigation, stop_event):
                         if continuation is None:
                             membership = ExternalPermissionObservation()
                         elif continuation != cursor:
-                            next_read = time.monotonic()
+                            # 保留原连续翻页节奏，不能因取消空闲轮询而连续挤占网关。
+                            next_read = time.monotonic() + .2
                         cursor = continuation
-                stop_event.wait(.2)
+                wake.wait(None if view is None else max(0.0, next_read - time.monotonic()))
+                wake.clear()
         finally:
+            with navigation._lock:
+                if navigation._view_change is view_changed:
+                    navigation._view_change = previous
             close()
 
     thread = threading.Thread(target=observe, name='tui-background-approval-view', daemon=True)

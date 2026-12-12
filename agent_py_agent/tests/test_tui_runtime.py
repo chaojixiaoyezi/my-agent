@@ -1582,3 +1582,20 @@ def test_gateway_turn_resumed_notice_reads_only_structured_cause(cause: str, not
     finished = runtime.store.snapshot()
     assert turn.on_gateway_event({"kind": "turn_resumed", "cause": cause}) is False
     assert runtime.store.snapshot() == finished
+
+
+def test_permission_without_cancellation_source_parks_on_decision(monkeypatch):
+    runtime = TuiRuntime("approval-idle")
+    runtime.enqueue_prompt("turn", "test", queued=False)
+    turn = runtime.begin_turn("turn")
+    request = _approval_request("turn")
+    pending = turn._permissions.open(request)
+    waits = []
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        return runtime.resolve_permission(request.permission_id, "approved")
+
+    monkeypatch.setattr(pending.ready, "wait", wait)
+    assert turn.request_permission(request.to_dict())["decision"] == "approved"
+    assert waits == [None]

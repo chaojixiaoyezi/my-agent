@@ -199,9 +199,9 @@ def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
     runtime = _required_runtime(cfg)
     while not cfg.stop_event.is_set():
         try:
-            job = cfg.jobs.get(timeout=0.5)
-        except queue.Empty:
-            continue
+            job = cfg.jobs.get()
+        except queue.ShutDown:
+            return
         prepare_error: Exception | None = None
         try:
             _tui_prepare_gateway_job(cfg, job)

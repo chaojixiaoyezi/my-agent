@@ -141,18 +141,17 @@ class PluginPanelBoard:
         self._thread = threading.Thread(target=self._loop, name="tui-plugin-panels", daemon=True)
         self._thread.start()
 
-    # LLM: TUI 的 stop_event 与 close 都能让循环退出；没有面板时每秒醒来只检查退出，不发请求。
-    # 函数用途: 后台循环：有面板就按间隔刷新，没有就等待，关闭或 TUI 退出即结束。
+    # 最后一个面板关闭时在原条件锁内交还线程槽；并发重新打开会继续本轮或启动新线程。
     def _loop(self) -> None:
         while True:
             with self._condition:
-                while not self._stopped() and not self._visible:
-                    self._condition.wait(timeout=1.0)
-                if self._stopped():
+                if self._stopped() or not self._visible:
+                    self._thread = None
                     return
             self.poll_once()
             with self._condition:
-                if self._stopped():
+                if self._stopped() or not self._visible:
+                    self._thread = None
                     return
                 self._condition.wait(timeout=self._backoff)
 

@@ -163,6 +163,9 @@ class TuiActiveInputReconciler:
         if restored or self.path.exists():
             self._ensure_worker_started()
 
+    def wake_for_shutdown(self) -> None:
+        self._wake.set()
+
     # LLM: Persist-before-send covers an HTTP response-loss crash. Reusing a message id with another
     # payload fails before the worker invokes Gateway.
     #   sequence 在同一 outbox 锁内分配；不按随机 message ID 排序，跨重启和多 TUI 仍保持入账顺序。
