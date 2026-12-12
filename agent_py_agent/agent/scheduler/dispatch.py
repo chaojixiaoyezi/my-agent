@@ -158,7 +158,11 @@ class SchedulerTickProgress:
         except (OSError, SchedulerStateError):
             # 历史被清理或暂不可读，只撤销快路；由原历史阶段保留续点，不阻断其它阶段。
             return None
-        return None if stamp is None else ("stamp", stamp)
+        # 只复用历史阶段已经确认回填、退代清理均完成的同一代，不延长它的复核期限。
+        completed = getattr(repo, "_history_maintenance_complete", None)
+        if stamp is None or completed is None or completed[0] != stamp or time.monotonic() >= completed[1]:
+            return None
+        return ("stamp", stamp)
 
     @staticmethod
     def _idle_store_generation(repo):

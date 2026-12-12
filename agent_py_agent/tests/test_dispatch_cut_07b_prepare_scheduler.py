@@ -212,3 +212,21 @@ def test_idle_missing_known_history_still_runs_notify(tmp_path, monkeypatch):
     assert calls == [1]
     assert svc._tick_progress.history_pending
     assert svc._tick_progress._idle_proof is None
+
+
+def test_idle_history_cleanup_continues_after_complete_backfill(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda _ns: True)
+    repo, svc = _make_owner_scheduler(tmp_path, provider="local", kind="main", owner_id="main", jobs={})
+    repo.history_path.touch(mode=0o600)
+    calls = []
+
+    def maintain(**kwargs):
+        calls.append(1)
+        return {"complete": True, "cleanup_pending": len(calls) == 1}
+
+    monkeypatch.setattr(repo._history_index, "maintain", maintain)
+    now = time.time()
+    for offset in (0, 1):
+        svc.prepare_tick_slice(now=now + offset, deadline=time.monotonic() + 5, limit=16, notify=lambda: None)
+    assert len(calls) == 2
+    assert svc._tick_progress._idle_proof is not None
