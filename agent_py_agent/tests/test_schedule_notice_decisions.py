@@ -76,3 +76,82 @@ def test_owner_controls_across_chat_and_private_entry(personal):
     current = repo.get_job(key)
     assert current['creator'] == job['creator'] and current['status'] == 'active'
     assert current['attention']['uncertain'][0]['decision'] == 'confirm_done'
+
+
+def test_cross_actor_pause_notifies_creator_once(personal):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    from agent_py_agent.agent.scheduler.dispatch import _AttentionWake
+    from agent_py_agent.agent.scheduler.monitor_attention import pending_attention_notices
+    from agent_py_agent.agent.scheduler.watchdog import due_entries
+
+    agent, identity, channel = personal
+    tool, repo = ScheduleTool(agent), agent.scheduler_repository
+    _entry(agent, identity, 'feishu' if channel == 'tui' else 'chat')
+    key = create(tool)['job_id']
+    source = repo.get_job(key)['source_thread_id']
+    scope = _entry(agent, identity, channel)
+    if channel == 'tui':
+        result = execute_schedule_control(agent, parse_conversation_control('/schedule pause ' + key), scope)
+    else:
+        result = tool.execute({'action': 'pause', 'job_id': key})
+    assert result.ok, result.error_code
+    assert tool.execute({'action': 'pause', 'job_id': key}).ok
+    job = repo.get_job(key)
+    assert job.get('paused_by') == ({'local': True} if channel == 'tui'
+                                    else {'channel': 'feishu', 'actor_id': 'ou_owner'})
+    notice, = pending_attention_notices(job)
+    assert '恢复监控' in notice['text'] and '保持暂停' in notice['text'] and '/schedule' not in notice['text']
+    assert (job['paused_at'], 'change_notice', key) in due_entries(repo._store_snapshot(), None)
+    sent = []
+
+    def deliver(context, envelope):
+        sent.append((context.channel, context.target, envelope.content))
+        return SimpleNamespace(delivery_status='sent' if context.channel == 'feishu' else 'not_applicable')
+
+    agent.delivery_service = SimpleNamespace(deliver=deliver)
+    _AttentionWake(key).publish(agent.scheduler_service)
+    wake, = [w for w in agent.conversation_store.wakes.pending() if w.root_task_id == key]
+    assert wake.thread_id == source
+    assert flush_attention(agent, key, expected_thread_id="other") and not sent
+    assert flush_attention(agent, key, expected_thread_id=wake.thread_id) and flush_attention(agent, key)
+    assert not pending_attention_notices(repo.get_job(key))
+    if channel == 'tui':
+        assert sent == [('feishu', 'ou_owner', notice['text'])]
+    else:
+        messages = agent.conversation_store.messages.recent(source, limit=10)
+        assert [m.content for m in messages] == [notice['text']]
+        assert len(sent) == 1 and sent[0][0] != 'feishu'
+    assert tool.execute({'action': 'resume', 'job_id': key}).ok
+    assert not repo.get_job(key).get('paused_by')
+
+
+def test_departed_creator_gets_one_private_pause_notice(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    from agent_py_agent.agent.scheduler import creator_access
+    from agent_py_agent.tests.test_schedule_control import _agent, _job
+
+    monkeypatch.setattr('agent_py_agent.agent.agent_core.audit_dispatch._logger_for', lambda _: None)
+    agent = _agent(tmp_path, group='oc_group')
+    key = _job(agent, 'ou_a', '群内巡检')['job_id']
+    tool = ScheduleTool(agent)
+    agent._current_run_params.host_channel_actor = replace(agent._current_run_params.host_channel_actor, actor_id='ou_b')
+    monkeypatch.setattr(creator_access, 'current_group_members', lambda *_: {'ou_a', 'ou_b'})
+    args = {'action': 'pause', 'job_id': key}
+    assert tool.execute(args).error_code == 'SCHEDULER_CREATOR_STILL_MEMBER'
+    monkeypatch.setattr(creator_access, 'current_group_members', lambda *_: {'ou_b'})
+    assert tool.execute(args).ok
+    job = agent.scheduler_repository.get_job(key)
+    assert job['creator']['actor_id'] == 'ou_a'
+    sent = []
+
+    def deliver(context, envelope):
+        sent.append((context.target, envelope.content))
+        return SimpleNamespace(delivery_status='sent')
+
+    agent.delivery_service = SimpleNamespace(deliver=deliver)
+    assert flush_attention(agent, key) and flush_attention(agent, key)
+    assert len(sent) == 1 and sent[0][0] == 'ou_a'
+    assert '原群' in sent[0][1] and job['name'] not in sent[0][1] and 'ou_b' not in sent[0][1]
+    assert job['paused_by']['actor_id'] == 'ou_b'

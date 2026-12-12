@@ -187,6 +187,26 @@ def _notice(event, cause_key, text, now) -> dict:
             'created_at': now, 'attempts': 0, 'status': 'pending'}
 
 
+def record_manual_pause(job, paused_by, now):
+    """同一次状态转换记录操作者并排队，重复暂停不会覆盖首个操作者。"""
+    job = {**job, 'paused_by': dict(paused_by)}
+    creator = job.get('creator')
+    if not creator or creator == paused_by:
+        return job
+    if job['owner']['kind'] == 'group':
+        # 创建人已离群，私信不带群名、任务内容或成员身份。
+        text = (f"你创建的群监控（{monitor_ref(job)}）已被群成员暂停。可以保持暂停，"
+                "也可以回到原群后说「恢复监控」。")
+    else:
+        who = '本机管理员' if paused_by.get('local') else '另一位操作者'
+        text = (f"你创建的监控「{monitor_name(job)}」（{monitor_ref(job)}）已被{who}暂停。"
+                "可以保持暂停，也可以回复「恢复监控」。")
+    notice = _notice('creator_pause', 'manual_pause', text, now)
+    attention = dict(job.get('attention') or {})
+    attention['notices'] = [*attention.get('notices', ()), notice]
+    return {**job, 'attention': attention}
+
+
 def queue_monitor_change(job, revision, summary, preview, now):
     attention = dict(job.get('attention') or {})
     if revision <= attention.get('change_revision', 0):

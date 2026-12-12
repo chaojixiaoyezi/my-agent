@@ -118,10 +118,12 @@ def execute_schedule_control(agent, command, scope):
             if overflow_note:
                 text = f"{text}\n{overflow_note}" if text else overflow_note
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
+        actor = None
         if operation not in {'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from ..scheduler.control import authorize_job
             owner_agent = _control_agent(agent, repo)
-            authorize_job(repo, job, _control_actor(owner_agent, scope), home_root=owner_agent.home_paths.root,
+            actor = _control_actor(owner_agent, scope)
+            authorize_job(repo, job, actor, home_root=owner_agent.home_paths.root,
                           agent=owner_agent, operation=operation,
                           host_foreground_interactive=_foreground_admin_scope(owner_agent, scope))
         if operation not in {'get', 'history'}:
@@ -173,7 +175,7 @@ def execute_schedule_control(agent, command, scope):
             return _result(True,f"已排队：{job['name']} {run.get('rule_id') or 'rule1'}。", {'run_id':run['run_id']})
         creator_display = job['creator_display']
         with _new_monitor_work_guard(agent, repo, scope, operation):
-            job = {**_apply_monitor_control(repo, job, operation, parts), 'creator_display': creator_display}
+            job = {**_apply_monitor_control(repo, job, operation, parts, actor), 'creator_display': creator_display}
         from .asset_view_control import clean_view_text, fit_im_message
 
         safe_job_name = clean_view_text(str(job['name'])) or str(job['name'])
@@ -486,13 +488,14 @@ def _result(ok,text,details=None,*,code=''):
 
 # LLM: 所有变更走原 version CAS，来源和已预留 run 不改；通知字段不从 prompt 推断。
 # 函数用途: 对原监控应用明确暂停、恢复或通知设置，其它操作只读。
-def _apply_monitor_control(repository,job,operation,parts):
+def _apply_monitor_control(repository, job, operation, parts, actor):
     if operation in {'pause','resume'} and len(parts)==3:
         from ..scheduler.monitor_state import rule_enable_patch
         updated=repository.update_job(job['job_id'],patch=rule_enable_patch(job,parts[2],operation=='resume'),expected_version=job['version'])
         return repository.resume_job(job['job_id'],expected_version=updated['version']) if operation=='resume' else updated
     if operation=='pause':
-        return repository.pause_job(job['job_id'],expected_version=job['version'])
+        from ..scheduler.control import pause_monitor
+        return pause_monitor(repository, job['job_id'], job['version'], actor)
     if operation=='resume':
         return repository.resume_job(job['job_id'],expected_version=job['version'])
     if operation=='notify':

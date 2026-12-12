@@ -80,6 +80,12 @@ def authorize_job(repository, job, actor=None, *, home_root=None, agent=None, op
         raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
 
 
+def pause_monitor(repository, job_id, expected_version, actor):
+    """仅传递通过本次授权的发起人，不接收工具参数中的身份。"""
+    identity = {'channel': actor.channel, 'actor_id': actor.actor_id} if actor else {'local': True}
+    return repository.pause_job(job_id, expected_version=expected_version, paused_by=identity)
+
+
 def reserve_requested_run(agent, repository, job_id, *, rule_id=''):
     """用户明确要求新开一轮。只有已撤权、无活执行者的准确旧轮能交接车道。"""
     import time

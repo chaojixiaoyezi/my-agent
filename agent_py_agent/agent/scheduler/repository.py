@@ -673,6 +673,7 @@ class _SchedulerJobOperations:
         *,
         expected_version: int | None,
         reason: str = "",
+        paused_by: dict | None = None,
         now: float | None = None,
     ) -> dict[str, object]:
         current = _now(now)
@@ -690,6 +691,10 @@ class _SchedulerJobOperations:
                 job = sync_definition_generations(job, store['jobs'][job_id], retire=True)
                 from .event_source_lifecycle import cancel_retired_event_runs
                 job = cancel_retired_event_runs(store, job, now=current)
+                if paused_by is not None:
+                    from .monitor_attention import record_manual_pause
+                    job = record_manual_pause(job, paused_by, current)
+                    update_attention_due(store, job, current)
                 store["jobs"][job_id] = job
             cancelled = self._cancel_waiting_runs_unlocked(store, job_id, current, "job_paused")
             self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
@@ -718,6 +723,7 @@ class _SchedulerJobOperations:
                 "updated_at": current,
                 "version": int(job["version"]) + 1,
             }, job, retire=True)
+            updated.pop("paused_by", None)
             store["jobs"][job_id] = updated
             self._write_store_unlocked(store, admission, source_changed_job_ids=(job_id,))
         return deepcopy(updated)

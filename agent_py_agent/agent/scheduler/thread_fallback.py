@@ -82,6 +82,33 @@ def load_attention_thread(store, thread_id):
     return thread
 
 
+def creator_pause_route(repository, store, job):
+    """暂停决定只送给原创建者，不跟随结果订阅、通知接管或群里的最新发言者。"""
+    from ..conversation.channels import LOCAL_PRIVATE_CHANNELS, PROACTIVE_PUSH_CHANNELS
+    from ..runtime_errors import DataCorruptionError
+
+    try:
+        thread = load_attention_thread(store, job.get('source_thread_id') or job['thread_id'])
+    except DataCorruptionError:
+        return None
+    if (thread is None or job['owner'] != repository.owner or thread.owner_id != repository.owner['id']
+            or thread.owner_home != str(repository.quota_enforcer.owner_root)):
+        return None
+    creator = job.get('creator') or {}
+    channel, actor_id = creator.get('channel'), creator.get('actor_id')
+    if creator == {'local': True} or channel in LOCAL_PRIVATE_CHANNELS:
+        if any(row.channel in LOCAL_PRIVATE_CHANNELS for row in thread.channel_bindings):
+            return thread, 'internal', thread.thread_id
+    elif channel in PROACTIVE_PUSH_CHANNELS and actor_id:
+        group = repository.owner['kind'] == 'group'
+        # 群来源的绑定可能已换发言人，只向冻结的创建人发不含群内容的提醒。
+        if any(row.channel == channel and (
+                row.channel_conversation_id == repository.owner['id'].split('/')[-1] if group
+                else row.channel_user_id == actor_id) for row in thread.channel_bindings):
+            return thread, channel, actor_id
+    return None
+
+
 def attention_delivery_thread(repository, store, job, *, prefer_notification=False):
     """提醒走原作业会话；缺失时沿原定时认证目标确定投递会话。"""
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread

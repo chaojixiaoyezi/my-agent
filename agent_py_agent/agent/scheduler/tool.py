@@ -440,14 +440,16 @@ class ScheduleTool(BaseTool):
             return _error("job_id 必填", "TOOL_INVALID_ARGUMENTS")
         if action != "create" and not _visible_jobs(self.agent, [repository.get_job(job_id, include_deleted=action == 'delete')]):
             return _error("目标监控不属于当前发起人，已拒绝操作", "SCHEDULER_NOT_AUTHORIZED")
+        actor = None
         if action not in {'create', 'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from .control import authorize_job
             if self._host_authorizer is not None:
                 self._host_authorizer(repository.get_job(job_id), action)
             else:
                 thread_id, _task = _conversation_scope(self.agent)
-                authorize_job(repository, repository.get_job(job_id, include_deleted=action == 'delete'),
-                    resolve_host_actor(self.agent, thread_id), home_root=getattr(getattr(self.agent, 'home_paths', None), 'root', None),
+                actor = resolve_host_actor(self.agent, thread_id)
+                authorize_job(repository, repository.get_job(job_id), actor,
+                    home_root=getattr(getattr(self.agent, 'home_paths', None), 'root', None),
                     agent=self.agent, operation=action, host_foreground_interactive=self._foreground_admin())
         if action == 'revert':
             if set(params) - {'action', 'job_id', 'expected_version', 'metadata_only', '__tool_call_id', '__run_scope'}:
@@ -536,14 +538,14 @@ class ScheduleTool(BaseTool):
             if action == "create":
                 outcome = self._create(repository, params, prepared, asset_input)
             else:
-                outcome = self._mutate_existing(repository, action, params, prepared, asset_input)
+                outcome = self._mutate_existing(repository, action, params, prepared, asset_input, actor=actor)
         if targets is not None and outcome.ok:
             outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
         return _with_creator_display(self.agent, outcome)
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
     # 函数用途: 执行已授权监控变更；显式整体通知更新清除旧规则覆盖，只改未来策略，不重置执行统计。
-    def _mutate_existing(self, repository, action, params, prepared, asset_input=None):
+    def _mutate_existing(self, repository, action, params, prepared, asset_input=None, *, actor):
         job_id = str(params.get('job_id') or '').strip()
         if action == "run_now":
             from .control import reserve_requested_run
@@ -553,7 +555,8 @@ class ScheduleTool(BaseTool):
         if isinstance(expected_version, ToolHandlerOutcome):
             return expected_version
         if action == "pause":
-            job = repository.pause_job(job_id, expected_version=expected_version)
+            from .control import pause_monitor
+            job = pause_monitor(repository, job_id, expected_version, actor)
         elif action == "resume":
             job = repository.resume_job(job_id, expected_version=expected_version)
         elif action in {'delete', 'takeover', 'cancel', 'recover'}:
@@ -1227,6 +1230,8 @@ def _job_projection(
         payload["delivery"] = {key: value for key, value in payload["delivery"].items() if key in {"mode", "reply_policy", "include_origin"}}
         return payload
     payload["creator"] = job.get("creator")
+    if job.get("paused_by"):
+        payload["paused_by"] = job["paused_by"]
     payload["name"] = job["name"]
     payload["creator_display"] = job.get("creator_display") or "创建者身份待核验"
     pre_script = str(job.get("pre_script") or "").strip() or None

@@ -337,7 +337,13 @@ class _AttentionWake:
             pending = pending_attention_notices(job)
             if not pending:
                 return
-            if (job.get('delivery') or {}).get('targets'):
+            creator_notices = [item for item in pending if item.get('event') == 'creator_pause']
+            if creator_notices:
+                pending = creator_notices
+                from .thread_fallback import creator_pause_route
+                destination = creator_pause_route(repo, store, job)
+                thread = destination[0] if destination else None
+            elif (job.get('delivery') or {}).get('targets'):
                 from ..conversation.background_delivery import attention_routes
                 from .delivery_policy import _repository_delivery_agent
                 routes = attention_routes(_repository_delivery_agent(repo), job, decision=False)
