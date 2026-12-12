@@ -721,6 +721,11 @@ class GatewayRequestContinuations:
             observer.start()
             self._observer = observer
 
+    def running_bodies(self) -> int:
+        """只取当前占用业务执行位的片数，不把停泊、探针和发布计入派发压力。"""
+        with self._gate:
+            return self._body_running
+
     def _has_body_slot(self) -> bool:
         return self._max_running is None or self._body_running < self._max_running
 

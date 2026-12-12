@@ -89,6 +89,7 @@ from ..agent.gateway_parts.recovery import (
 )
 from ..agent.gateway_parts.request_worker import (
     AdmissionLimits,
+    GatewayClaimContinuations,
     admission,
     dispatch_pending_requests,
     terminalize_unhandled_claimed_gateway_request,
@@ -326,6 +327,10 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
             else:
                 wake = signal.wake
 
+            claims = getattr(scan_gate, "claims", None)
+            if claims is not None:
+                claims.wake = wake
+
             def published() -> None:
                 scan_gate.mark_ready_index_changed()
                 wake()
@@ -346,6 +351,8 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
                 continue
             if signal is not None:
                 interval = hub.fallback_poll_seconds or wait_seconds
+                if getattr(scan_gate, "claims", None) is not None and scan_gate._scan_required:
+                    interval = min(interval, wait_seconds)
                 if dispatcher.backoff.consecutive_failures:
                     # T5A-30：出错时仍按退避等待，兜底间隔只作下限；否则持续故障（如磁盘满）每个兜底间隔就重试一次。
                     stop_event.wait(max(interval, wait_seconds))
@@ -1474,6 +1481,10 @@ class _RequestDispatcher:
                 config, "gateway_pending_claim_aged_lock_timeout_ms", AgentConfig.gateway_pending_claim_aged_lock_timeout_ms,
             ),
         )
+        self._scan_gate.claims = GatewayClaimContinuations(
+            self._executor, running, self._future_gate, self._continuations.running_bodies,
+            self._scan_gate._fairness, ready_executor=self._ready_executor, exec_stall_watch=watch,
+        )
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
         self._startup_processing_recovery = getattr(context, "startup_recovery", None)
         startup = self._startup_processing_recovery
@@ -2264,7 +2275,13 @@ class _RequestDispatcher:
         """返回原在途领取的结构化证据，不在持锁时等待或读取工作结果。"""
         with self._future_gate:
             requests = tuple(self._request_futures.items())
+            claims = self._scan_gate.claims
+            pending = claims.blockers_locked() if claims is not None else ()
+        handed_off = {claim.request_id for _, (claim, _, _) in requests}
         return [
+            {"reason": "foreground_turn_unsettled", "ref": key, "side_effect_state": "unknown"}
+            for key in pending if key not in handed_off
+        ] + [
             {"reason": "foreground_turn_unsettled", "ref": claim.request_id,
              "execution_attempt_id": claim.execution_attempt_id, "lease_epoch": claim.lease_epoch,
              "side_effect_state": "unknown"}
@@ -2277,6 +2294,8 @@ class _RequestDispatcher:
 
     def shutdown(self, *, cancel_active: bool = False) -> None:
         self._processing_recovery_scan.close()
+        if self._scan_gate.claims is not None:
+            self._scan_gate.claims.drain()
         # 保留执行池处理原请求的关停续片，直到在途物理执行返回。
         self._continuations.drain(cancel_active=cancel_active).result()
         self._ready_executor.shutdown(wait=False)
