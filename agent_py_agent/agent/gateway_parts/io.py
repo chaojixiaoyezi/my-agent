@@ -606,6 +606,7 @@ class _GatewayRequestDeadline:
     post_action_commit_deadline: float | None = None
     post_action_commit_seconds: float | None = None
     slow_action_commit_seconds: float | None = None
+    wait_for_stop_locks: bool = False
 
 
 _REQUEST_DEADLINE: ContextVar[_GatewayRequestDeadline | None] = ContextVar("gateway_request_deadline", default=None)
@@ -637,9 +638,24 @@ def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueu
         _REQUEST_DEADLINE.reset(token)
 
 
+@contextmanager
+def gateway_stop_lock_scope():
+    """已解析的 HTTP 停止等待原锁；不丢弃副作用身份，也不改变显式收敛和后台清理期限。"""
+    record = _gateway_request_deadline()
+    if record is None or not record.http or record.cleanup:
+        yield
+        return
+    previous = record.wait_for_stop_locks
+    record.wait_for_stop_locks = True
+    try:
+        yield
+    finally:
+        record.wait_for_stop_locks = previous
+
+
 def gateway_request_remaining_seconds() -> float | None:
     record = _gateway_request_deadline()
-    if record is None or (not (record.http or record.cleanup) and record.started):
+    if record is None or record.wait_for_stop_locks or (not (record.http or record.cleanup) and record.started):
         return None
     if record.post_action_commit_deadline is not None:
         return max(0.0, record.post_action_commit_deadline - time.monotonic())
@@ -765,7 +781,7 @@ def gateway_cleanup_deadline() -> float | None:
 
 def _armed_request_deadline() -> _GatewayRequestDeadline | None:
     record = _gateway_request_deadline()
-    if record is None or (not (record.http or record.cleanup) and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
+    if record is None or record.wait_for_stop_locks or (not (record.http or record.cleanup) and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
         return None
     return record
 

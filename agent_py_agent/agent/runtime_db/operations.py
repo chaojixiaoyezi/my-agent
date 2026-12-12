@@ -25,12 +25,14 @@ import os
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
 from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
+from ..concurrency.interrupt import interrupt_by_name, register_interruptible
 from .operation_index_contract import (
     TOOL_OPERATION_CREATED_INDEX,
     tool_operation_created_index_present,
@@ -219,6 +221,27 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
     return validate_opaque_id(opaque_id, kind=kind)
 
 
+def _model_attempt_name(repo, attempt_id):
+    # attempt_id 是本库主键，不是全局身份；不同 owner 即使碰巧同号，也不共享中断名。
+    return f"model-transport:{os.path.normcase(os.path.abspath(repo.db_path))}\0{attempt_id}"
+
+
+@contextmanager
+def model_transport_scope(agent, attempt_id, *, runner_admission=False):
+    """物理调用先登记、后查围栏，直至最后一次传输/退避结束。无执行轮的独立调用保持原中断链。"""
+    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None) if attempt_id else None
+    if not isinstance(repo, RuntimeOperationsMixin):
+        yield
+        return
+    with register_interruptible(_model_attempt_name(repo, attempt_id)):
+        # runner 取槽之后的原准入检查已读同一围栏，不重复读取；主调用和辅助调用只做一次主键点查。
+        if not runner_admission:
+            with repo._runtime_connection() as conn:
+                if conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone():
+                    raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+        yield
+
+
 class RuntimeOperationsMixin:
     # ------------------------------------------------------------- 三层 fence
     def publish_thread_stop(self, roots: list, stop_id: str, *, deadline: float | None = None) -> bool:
@@ -238,6 +261,7 @@ class RuntimeOperationsMixin:
                 finally:
                     conn.execute(f"PRAGMA busy_timeout={timeout}")
             complete = True
+            fenced = set()
             for thread_id, run_id, attempt_id in roots:
                 root = conn.execute(
                     "SELECT r.task_run_id,t.thread_id FROM agent_runs r JOIN task_runs tr ON tr.task_run_id=r.task_run_id "
@@ -253,14 +277,19 @@ class RuntimeOperationsMixin:
                 thread_id = root["thread_id"]
                 conn.execute("INSERT OR IGNORE INTO thread_stop_fences VALUES (?, ?, ?)",
                              (attempt_id, thread_id, stop_id))
-                conn.execute(
+                fenced.add(attempt_id)
+                inserted = conn.execute(
                     "INSERT OR IGNORE INTO thread_stop_fences(attempt_id,thread_id,stop_id) "
                     "SELECT a.attempt_id, ?, ? FROM agent_runs r JOIN agent_attempts a "
                     "ON a.attempt_id=r.current_attempt_id WHERE r.task_run_id=? "
-                    "AND r.status IN ('', 'created') AND a.status IN ('pending', 'running')",
+                    "AND r.status IN ('', 'created') AND a.status IN ('pending', 'running') RETURNING attempt_id",
                     (thread_id, stop_id, root["task_run_id"]),
                 )
+                fenced.update(row[0] for row in inserted.fetchall())
             conn.commit()
+        # 先提交再通知原代的物理 worker，既不持有写事务，也无需等 runner 盘点、退出证明或下一块数据。
+        for attempt in fenced:
+            interrupt_by_name(_model_attempt_name(self, attempt))
         return complete
 
     def register_id_path(self, opaque_id: str, *, kind: str) -> str:

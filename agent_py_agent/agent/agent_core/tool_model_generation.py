@@ -60,6 +60,7 @@ from ..runtime_context import (
     current_subagent_attempt_id,
     current_subagent_run_id,
 )
+from ..runtime_db.operations import model_transport_scope
 from ..scheduler.effect_scope import SchedulerEffectRejected, scheduler_effect_scope
 from ..settings.defaults import config_value_or_default
 from ..settings.reasoning_effort import (
@@ -1996,7 +1997,9 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
-        with hot_path.global_llm_admission_slot(**admission_options), owner_model_activity_scope(state.agent):
+        with (hot_path.global_llm_admission_slot(**admission_options), owner_model_activity_scope(state.agent),
+              model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
+                                    runner_admission=state.liveness._runner_admission is not None)):
             llm_inflight(1)
             try:
                 _workflow_request_limits(backend, state.params)

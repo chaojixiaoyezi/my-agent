@@ -59,6 +59,7 @@ from .io import (
     GatewayHTTPEffectReference,
     GatewayLockDeadlineExpired,
     bind_gateway_http_effect_reference,
+    gateway_stop_lock_scope,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,
     read_json_file_report,
@@ -692,6 +693,13 @@ def execute_gateway_control_operation(
     *,
     command_text: str,
 ) -> GatewayControlOperationReceipt:
+    # /ask、/control、/client/turn-stop 共用此经鉴权的命令边界。只取消普通 HTTP 锁预算，
+    # 原操作锁、目标冻结、同 ID 重放和异步补证均不变。
+    with gateway_stop_lock_scope() if command.kind == "stop" else nullcontext():
+        return _submit_control_operation(agent, paths, command, scope, command_text)
+
+
+def _submit_control_operation(agent, paths, command, scope, command_text):
     scope = bind_gateway_control_scope_owner(agent, scope)
     raw_command_text = command_text
     command_text = persisted_control_command_text(command, raw_command_text)
@@ -749,16 +757,28 @@ def _execute_gateway_control_operation_locked(
         command=command,
         scope=scope,
     )
-    if receipt.command_kind == "stop" and (receipt.state in _STOP_CONTINUABLE_STATES
-            or receipt.state == "prepared" and existing):
-        # S1-4：同 ID 的 stop 重试只推进首次受理时冻结的目标，不再把 executing 永久写成 terminal_unknown。
-        if (receipt.state != "physical_exit_unconfirmed" and receipt.stop_manifest is not None
-                and "stop_requests" in receipt.stop_manifest and receipt.stop_manifest["acted"] is not None):
-            from .stop_convergence import stop_handoff_available
+    if receipt.command_kind == "stop" and (receipt.state in _STOP_CONTINUABLE_STATES or receipt.state == "prepared"):
+        from .stop_convergence import restore_stop_obligation, stop_handoff_available
 
-            if stop_handoff_available(paths, receipt):
+        try:
+            if not existing:
+                return _execute_first_stop_locked(agent, paths, receipt, command, scope)
+            # 同 ID 重试只推进首次受理时冻结的目标。
+            if (receipt.state != "physical_exit_unconfirmed" and receipt.stop_manifest is not None
+                    and "stop_requests" in receipt.stop_manifest and receipt.stop_manifest["acted"] is not None
+                    and stop_handoff_available(paths, receipt)):
                 return receipt
-        return _continue_stop_operation_locked(agent, paths, receipt)
+            return _continue_stop_operation_locked(agent, paths, receipt)
+        except GatewayLockDeadlineExpired:
+            # 子步骤仍可能有自己的期限。只有同一操作锁下已持久化的原清单才能交给 watcher，
+            # 不能把尚未发表的草稿当作已受理，也不在这里按当前会话重选目标。
+            saved = read_gateway_control_operation(paths, operation_id, read_only=True)
+            if saved is None or saved.input_digest != receipt.input_digest or saved.stop_manifest is None:
+                raise
+            if _stop_needs_drive(saved):
+                restore_stop_obligation(paths, operation_id,
+                                        noted_at=_stop_deadline_origin(saved.stop_manifest) or saved.updated_at)
+            return saved
     if _new_session_needs_readback(receipt):
         return _reconcile_new_session_locked(agent, paths, receipt)
     if receipt.state in {"completed", "terminal_unknown"}:
@@ -767,8 +787,6 @@ def _execute_gateway_control_operation_locked(
 
             acknowledge_stop_pty_proofs(receipt)
         return _reconcile_control_operation_locked(agent, paths, receipt)
-    if command.kind == "stop":
-        return _execute_first_stop_locked(agent, paths, receipt, command, scope)
     if receipt.state == "executing":
         uncertain = _write_interrupted_control_receipt(paths, operation_id, receipt)
         return _reconcile_control_operation_locked(agent, paths, uncertain)
@@ -1066,7 +1084,7 @@ def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadlin
 
 
 # 首次受理先保存可恢复的原代清单，再发布栅栏和 executing，最后才投递取消。
-#   锁期限到原样上抛（回执保持 executing，由车道或同 ID 重试按冻结清单重跑）；其他异常同样保留 executing 交给车道，
+#   子步骤锁期限到交原操作锁持有者核对已落盘清单，其他异常同样保留 executing 交给车道，
 #   不再永久写成 terminal_unknown；排队取消已提交但车道清理待确认，沿原 unknown 合同。
 # 函数用途: 执行一次 stop 的首次受理，并在 HTTP 期限内等待收敛。
 def _execute_first_stop_locked(agent, paths, receipt, command, scope):
@@ -1972,7 +1990,8 @@ def gateway_control_operation_status_payload(
         payload.update(
             {
                 "ok": True,
-                "message": "控制操作正在处理；客户端可使用同一 operation_id 查询进度。",
+                "message": ("正在停止，系统会自动核实原目标的退出情况。" if receipt.command_kind == "stop"
+                            else "控制操作正在处理；客户端可使用同一 operation_id 查询进度。"),
                 "request_id": receipt.expected_turn_id,
                 "delivery_status": "unknown",
             }

@@ -54,6 +54,7 @@ from ..contracts.model_call_ledger import (
 )
 from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..memory_archive import estimate_tokens
+from ..runtime_db.operations import model_transport_scope
 from ..tooling.runtime_contracts import ToolChoice
 from .compact_calibration import CompactRequestCalibration, calibrated_compact_request_tokens
 
@@ -410,7 +411,8 @@ def _invoke_auxiliary_generate(
     with provider_runtime_scope(request.agent, request), provider_transport_scope(transport_purpose), provider_attempt_observer(
         _observe_provider_attempt, cache_diagnostics=_is_compact_purpose(request.purpose),
     ):
-        with global_llm_admission_slot(), owner_model_activity_scope(request.agent):
+        with (global_llm_admission_slot(), owner_model_activity_scope(request.agent),
+              model_transport_scope(request.agent, request.attempt_id)):
             from ..user_space.managed_owner_generation import require_managed_owner_generation
 
             # 准入槽等待之后、后端调用之前复核受管原代次。
