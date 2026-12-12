@@ -78,7 +78,8 @@ def test_budgeted_tracked_connection_still_closes_cooperatively(tmp_path, monkey
     ("executemany", ("INSERT INTO sample VALUES (?)", [(1,), (2,)])),
     ("executescript", ("INSERT INTO sample VALUES (3);",)),
 ])
-def test_native_shortcut_tracks_cursor_and_first_error(method, args):
+@pytest.mark.parametrize("reuse", [False, True], ids=["connection", "reused-cursor"])
+def test_shortcut_tracks_cursor_and_first_error(method, args, reuse):
     from contextlib import closing
 
     with closing(sqlite3.connect(":memory:", factory=TrackedSQLiteConnection)) as conn:
@@ -86,10 +87,10 @@ def test_native_shortcut_tracks_cursor_and_first_error(method, args):
         direct = conn.cursor()
         assert type(direct) is _TrackedSQLiteCursor
         shortcut = getattr(conn, method)(*args)
-        assert type(shortcut) is sqlite3.Cursor
+        assert isinstance(shortcut, sqlite3.Cursor)
         assert shortcut in conn._lease_cursors and direct in conn._lease_cursors
         with pytest.raises(sqlite3.OperationalError) as exc:
-            getattr(conn, method)("INVALID SQL", *args[1:])
+            getattr(shortcut if reuse else conn, method)("INVALID SQL", *args[1:])
         assert conn._lease_error is exc.value
         with pytest.raises(sqlite3.OperationalError):
             direct.execute("INVALID DIRECT")

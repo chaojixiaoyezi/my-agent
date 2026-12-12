@@ -116,23 +116,20 @@ class TrackedSQLiteConnection(sqlite3.Connection):
         self._lease_cursors.add(cursor)
         return cursor
 
-    def _execute_native(self, method, *args):
-        # 快捷入口仍先登记游标；直接使用 SQLite 原生类型，避免 3.14t 的游标子类类型锁。
-        cursor = self.cursor(sqlite3.Cursor)
-        try:
-            return method(cursor, *args)
-        except BaseException as exc:
-            self.record_lease_error(exc)
-            raise
-
+    # LLM: 标准库快捷执行会绕过 Python cursor 覆盖，必须显式走登记入口；事务行为不变。
+    # 函数用途: 执行单条 SQL 并返回已跟踪游标。
     def execute(self, sql, parameters=()):
-        return self._execute_native(sqlite3.Cursor.execute, sql, parameters)
+        return self.cursor().execute(sql, parameters)
 
+    # LLM: 批量执行仍由标准库处理参数与事务，只增加语句归还清理。
+    # 函数用途: 执行批量 SQL 并返回已跟踪游标。
     def executemany(self, sql, parameters):
-        return self._execute_native(sqlite3.Cursor.executemany, sql, parameters)
+        return self.cursor().executemany(sql, parameters)
 
+    # LLM: 脚本的隐式提交契约仍属标准库，不能由复用模块改写。
+    # 函数用途: 执行 SQL 脚本并登记其游标。
     def executescript(self, sql):
-        return self._execute_native(sqlite3.Cursor.executescript, sql)
+        return self.cursor().executescript(sql)
 
     # LLM: 归还期间关闭所有仍存活游标，包含只读 SELECT；不提交，不做 checkpoint，异常须交给调用方退役连接。
     # 函数用途: 结束本次借用的语句并释放 WAL 读锁。
