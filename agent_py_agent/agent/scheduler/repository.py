@@ -657,6 +657,11 @@ class _SchedulerJobOperations:
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
+            # 撤销的前像须在写兼容账以前核对，冲突时连临时授权也不能投影。
+            revision = getattr(asset_change, 'reverted_revision', None)
+            if revision is not None and revision != (job.get('attention') or {}).get('change_revision'):
+                from .monitor_state import MonitorAssetInputError
+                raise MonitorAssetInputError('ASSET_REVISION_CONFLICT', '监控已经再次修改，请核对最新变更后再决定是否改回去。')
             if 'notice_policy' in patch:
                 patch = dict(patch)
                 change = patch.pop('notice_policy')
@@ -672,6 +677,9 @@ class _SchedulerJobOperations:
                 patch = dict(patch)
                 base = {**base, "credential_targets": normalize_credential_targets(patch.pop("credential_targets"))}
             updated = sync_definition_generations(_updated_job(base, patch, now=current), job)
+            if asset_change is None and job.get('credential_targets', []) != updated.get('credential_targets', []):
+                from .monitor_state import MonitorAssetChange
+                asset_change = MonitorAssetChange()
             from .delivery_policy import validate_repository_delivery
             validate_repository_delivery(self, updated.get("delivery"))
             for rule in updated.get("rules", []):

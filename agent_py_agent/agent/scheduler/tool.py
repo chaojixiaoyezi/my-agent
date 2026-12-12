@@ -913,9 +913,8 @@ def prepare_monitor_revert(agent, repository, job):
     saved = snapshot['logic']
     restore_single = saved['rules'] is None and bool(job.get('rules'))
     patch = {}
-    if 'credential_targets' in snapshot or 'credential_targets' in job:
-        # 旧前像没有可证明的授权，不能把当前目标带给恢复出的脚本。
-        patch['credential_targets'] = snapshot.get('credential_targets', [])
+    # 上一版把目标写在前像顶层。更早的前像没有可证明的授权，不能沿用当前绑定。
+    patch['credential_targets'] = saved.get('credential_targets', snapshot.get('credential_targets', []))
     if saved['rules'] is None:
         definition = {key: saved.get(key) for key in ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck')}
         if 'pre_script' in saved or job.get('pre_script'):
@@ -1236,6 +1235,8 @@ def _job_projection(
     pre_script = str(job.get("pre_script") or "").strip() or None
     payload["pre_script"] = pre_script
     payload["pre_script_inputs"] = deepcopy(job.get("pre_script_inputs") or {}) if pre_script else None
+    if "credential_targets" in job:
+        payload["credential_targets"] = list(job["credential_targets"])
     if job.get("execution_target") is not None:
         payload["execution_target"] = job.get("execution_target")
     payload["skill_refs"] = job.get("skill_refs") or []

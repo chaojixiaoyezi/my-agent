@@ -293,3 +293,48 @@ def test_monitor_edit_publishes_script_and_targets_together(tmp_path, monkeypatc
     done = _round(space, job_id, reserved=run)
     observation = repo.get_active_run(done.run_id)['pre_script_observation']
     assert observation['status'] == 'output' and observation['stdout'].strip() == 'matched'
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('edit_kind', ('replace', 'revoke'))
+def test_monitor_revert_pairs_script_with_targets_and_rejects_stale_undo(tmp_path, kind, edit_kind):
+    space = P._space(tmp_path, kind)
+    tool = ScheduleTool(space.agent)
+    repo = space.agent.scheduler_repository
+    for name in ('sync_a', 'sync_b'):
+        _save_script(space, name, _PROBE)
+    job_id = _create_monitor(space, 'sync_a', ['site-a'])
+
+    def execute(action, **fields):
+        result = tool.execute(dict(action=action, job_id=job_id, **fields))
+        assert result.ok, result.error_code
+        return json.loads(result.output)['job']
+
+    def check_pair(script, targets):
+        restored = execute('revert')
+        for job in (restored, execute('get'), repo.get_job(job_id)):
+            assert (job['pre_script'], job['credential_targets']) == (script, targets)
+        assert P._ledger(space)['job_targets'].get(job_id, []) == targets
+        return restored
+
+    if edit_kind == 'replace':
+        execute('update', credential_targets=['site-b'])
+        check_pair('sync_a', ['site-a'])
+        execute('update', pre_script='sync_b', credential_targets=['site-b'], description='改用乙系统巡检。')
+        check_pair('sync_a', ['site-a'])
+        return
+    prompt = '有新消息时汇总。'
+    edit = execute('update', prompt=prompt, description='汇总新消息。')
+    undo = repo.root / 'descriptions' / (job_id + '.json.undo')
+    stale = undo.read_bytes()
+    revoked = execute('update', credential_targets=[])
+    current = undo.read_bytes()
+    # 模拟只恢复了上次的旁路快照，不能拿旧版提示词的前像覆盖已撤销的目标。
+    undo.write_bytes(stale)
+    refused = tool.execute({'action': 'revert', 'job_id': job_id})
+    assert not refused.ok and refused.error_code == 'ASSET_REVISION_CONFLICT'
+    assert repo.get_job(job_id)['credential_targets'] == [] and job_id not in P._ledger(space)['job_targets']
+    assert revoked['description'] == edit['description']
+    assert revoked['description_revision'] == edit['description_revision'] + 1
+    undo.write_bytes(current)
+    assert check_pair('sync_a', ['site-a'])['prompt'] == prompt
