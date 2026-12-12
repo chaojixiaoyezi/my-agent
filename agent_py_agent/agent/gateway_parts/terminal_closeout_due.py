@@ -19,6 +19,8 @@ from pathlib import Path
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..observability import health_metrics
+from . import _due_waker_index as due_index
+from ._due_waker_index import root_key as _root_key
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +45,7 @@ _DUE_CAP_LOG_INTERVAL_SECONDS = 60.0
 
 _LOCK = threading.Lock()
 _WAKERS: dict[str, set[Callable[[], object]]] = {}
-_INDEXES: dict[str, _DueIndex] = {}
+_INDEXES: dict[str, due_index.DueIndex] = {}
 _CAP_LOGGED: dict[tuple[str, str], float] = {}
 
 
@@ -54,18 +56,6 @@ class DueCloseout:
     request_id: str
     attempt_id: str
     failures: int
-
-
-# 类用途: 本进程对某个 spool 根的 due 账索引：只缓存已解析的记录，记录内容只由本进程的车道改写。
-class _DueIndex:
-    def __init__(self) -> None:
-        self.records: dict[str, dict] = {}
-        self.stamp: int | None = None
-        self.dirty = True
-
-
-def _root_key(paths) -> str:
-    return str(Path(paths.root).resolve())
 
 
 def _directory(paths) -> Path:
@@ -148,30 +138,12 @@ def _capped(paths, domain: str, outcome: str) -> str:
 
 
 def _wake(paths) -> None:
-    with _LOCK:
-        callbacks = tuple(_WAKERS.get(_root_key(paths), ()))
-    for callback in callbacks:
-        try:
-            callback()
-        except Exception:
-            logger.warning("GATEWAY_TERMINAL_CLOSEOUT_DUE_WAKE_FAILED", exc_info=True)
+    due_index.wake(_LOCK, _WAKERS, paths, logger, "GATEWAY_TERMINAL_CLOSEOUT_DUE_WAKE_FAILED")
 
 
 # 函数用途: 由恢复车道启动时登记唤醒回调，返回注销函数。
 def register_deferred_closeout_waker(paths, callback: Callable[[], object]) -> Callable[[], None]:
-    key = _root_key(paths)
-    with _LOCK:
-        _WAKERS.setdefault(key, set()).add(callback)
-
-    def unregister() -> None:
-        with _LOCK:
-            callbacks = _WAKERS.get(key)
-            if callbacks is not None:
-                callbacks.discard(callback)
-                if not callbacks:
-                    _WAKERS.pop(key, None)
-
-    return unregister
+    return due_index.register_waker(_LOCK, _WAKERS, _root_key(paths), callback)
 
 
 # LLM: 目录 mtime 未变且本进程没有新登记时只做一次 stat；有变化才补读新出现的记录，已缓存的不重读。坏记录只是提示，
@@ -181,54 +153,17 @@ def due_terminal_closeouts(paths, *, now: float | None = None) -> tuple[list[Due
     directory = _directory(paths)
     key = _root_key(paths)
     with _LOCK:
-        index = _INDEXES.setdefault(key, _DueIndex())
-    try:
-        stamp = directory.stat().st_mtime_ns
-    except FileNotFoundError:
-        stamp = None
-    with _LOCK:
-        rescan = index.dirty or stamp != index.stamp
-        if rescan:
-            # 先清标记再列目录：列目录之后才到的登记会重新置位，下一步补读。
-            index.dirty = False
-            index.stamp = stamp
-            known = set(index.records)
-    if rescan:
-        names = set(_names(directory)) if stamp is not None else set()
-        fresh = {}
-        for name in sorted(names - known):
-            record = _read_record(directory / name)
-            if record is None:
-                (directory / name).unlink(missing_ok=True)
-                continue
-            fresh[name] = record
-        with _LOCK:
-            for name in known - names:
-                index.records.pop(name, None)
-            index.records.update(fresh)
-    current = time.time() if now is None else now
-    with _LOCK:
-        items = list(index.records.items())
-    due = sorted((float(record["next_retry_at"]), name) for name, record in items
-                 if float(record["next_retry_at"]) <= current)
-    records = dict(items)
-    page = [_entry(name, records[name]) for _at, name in due[:_DUE_PAGE_RECORDS]]
-    return page, _next_wait(records.values(), current)
-
-
-def _next_wait(records, now: float) -> float | None:
-    times = [float(record["next_retry_at"]) for record in records]
-    return max(0.0, min(times) - now) if times else None
+        index = _INDEXES.setdefault(key, due_index.DueIndex())
+    page, wait = index.page(
+        _LOCK, directory, names=_names, read=lambda path, _key, _now: _read_record(path),
+        field="next_retry_at", limit=_DUE_PAGE_RECORDS, clock=time.time, now=now,
+    )
+    return [_entry(name, record) for name, record in page], wait
 
 
 # 函数用途: 返回本进程索引里距下一条到期记录的秒数（不做 IO；账空时 None）。
 def next_due_closeout_seconds(paths, *, now: float | None = None) -> float | None:
-    with _LOCK:
-        index = _INDEXES.get(_root_key(paths))
-        records = None if index is None else list(index.records.values())
-    if records is None:
-        return None
-    return _next_wait(records, time.time() if now is None else now)
+    return due_index.cached_wait(_LOCK, _INDEXES, paths, now, time.time, "next_retry_at")
 
 
 # LLM: /status 的收尾水位（S0-5 表中的“收尾与停止”一行）：只读本进程索引与计数，不做 IO、不持业务锁。索引还没建
@@ -248,7 +183,7 @@ def closeout_watermark() -> dict:
             poison_records=sum(1 for record in records if record.get("poison")),
             oldest_deferred_seconds=round(max((now - float(record.get("deferred_at") or now)
                                                for record in records), default=0.0), 3),
-            next_due_seconds=_next_wait(records, now),
+            next_due_seconds=due_index.next_wait(records, now, "next_retry_at"),
         )
     return watermark
 

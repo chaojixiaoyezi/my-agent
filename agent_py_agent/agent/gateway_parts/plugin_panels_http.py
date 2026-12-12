@@ -98,18 +98,21 @@ def handle_client_plugin_panels(handler, server) -> None:
 def plugin_display_service(server):
     from ..plugin_display.service import DisplayWiring, PluginDisplayService
 
+    return _server_plugin_singleton(server, "plugin_display", PluginDisplayService, DisplayWiring)
+
+
+def _server_plugin_singleton(server, attr, factory, wiring):
     with _SERVICE_LOCK:
         if _channel_closed(server):
             raise PluginChannelRevoked("插件通道已随 Gateway 停机关闭")
-        service = getattr(server, "plugin_display", None)
+        service = getattr(server, attr, None)
         if service is None:
-            # 面板连接与业务连接同一沙箱开关（配置 plugin_process_sandbox）
             sandbox = bool(getattr(_server_plugin_config(server), "plugin_process_sandbox", False))
-            # 直接复用取/建逻辑，不能再取 _SERVICE_LOCK（本函数已持有，非可重入锁会死锁）
+            # 已持有不可重入的服务锁，直接复用池的锁内入口。
             pool = _locked_shared_pool(server, sandbox)
             server.plugin_channel_pool = pool
-            service = PluginDisplayService(wiring=DisplayWiring(pool=pool))
-            server.plugin_display = service
+            service = factory(wiring=wiring(pool=pool))
+            setattr(server, attr, service)
         return service
 
 
@@ -128,18 +131,7 @@ def plugin_channel_pool(server, process_sandbox: bool | None = None):
 def plugin_event_hub(server):
     from ..plugin_events.hub import EventHubWiring, PluginEventHub
 
-    with _SERVICE_LOCK:
-        if _channel_closed(server):
-            raise PluginChannelRevoked("插件通道已随 Gateway 停机关闭")
-        hub = getattr(server, "plugin_event_hub", None)
-        if hub is None:
-            sandbox = bool(getattr(_server_plugin_config(server), "plugin_process_sandbox", False))
-            # 直接复用取/建逻辑，不能再取 _SERVICE_LOCK（本函数已持有，非可重入锁会死锁）
-            pool = _locked_shared_pool(server, sandbox)
-            server.plugin_channel_pool = pool
-            hub = PluginEventHub(wiring=EventHubWiring(pool=pool))
-            server.plugin_event_hub = hub
-        return hub
+    return _server_plugin_singleton(server, "plugin_event_hub", PluginEventHub, EventHubWiring)
 
 
 # LLM: 事件点的统一入口：拿不到 hub（停机、未初始化）就丢弃这条事件，绝不把异常抛回主流程；

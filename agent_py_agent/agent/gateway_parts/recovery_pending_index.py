@@ -34,6 +34,7 @@ from ..runtime_db.recovery_guard import (
     request_runtime_db_recovery,
     runtime_db_recovery_pending,
 )
+from ._due_waker_index import register_ordered_waker
 from .loop_health import segment_stage
 from .request_ready_schema import READY_INDEX_FILENAME
 
@@ -171,19 +172,7 @@ def _set_inproc_audit_cursor(path: Path, db_identity: tuple[int, int] | None, ki
 def register_recovery_change_waker(root: Path, kind: str, waker: Callable[[], None]) -> Callable[[], None]:
     if kind not in {"terminal", "receipt"}:
         raise ValueError("invalid recovery projection kind")
-    key = (str(Path(root)), kind)
-    with _CHANGE_WAKERS_LOCK:
-        _CHANGE_WAKERS[key] = (*_CHANGE_WAKERS.get(key, ()), waker)
-
-    def unregister() -> None:
-        with _CHANGE_WAKERS_LOCK:
-            remaining = tuple(item for item in _CHANGE_WAKERS.get(key, ()) if item is not waker)
-            if remaining:
-                _CHANGE_WAKERS[key] = remaining
-            else:
-                _CHANGE_WAKERS.pop(key, None)
-
-    return unregister
+    return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), kind), waker)
 
 
 # LLM: B5B：写等待“含失败”。with 体在拿到写权之前抛出（锁等待截止、忙、连接前核验失败）时，按请求到失败的时长

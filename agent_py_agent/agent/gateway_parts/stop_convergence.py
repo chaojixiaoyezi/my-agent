@@ -44,6 +44,8 @@ from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_pool import nonblocking_sqlite_checkout
 from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
+from . import _due_waker_index as due_index
+from ._due_waker_index import root_key as _root_key
 
 logger = logging.getLogger(__name__)
 
@@ -2430,16 +2432,15 @@ def cleanup_confirmed(target_id: str) -> bool:
 
 # 类用途: 本进程对某个 spool 根的停止义务索引：缓存义务的登记时间、下次复查时间与连续未收敛次数，以及本进程放弃过、
 #   不再补登记的义务（有界，见 abandon_stop_obligation）。
-class _ObligationIndex:
+class _ObligationIndex(due_index.DueIndex):
     def __init__(self) -> None:
-        self.records: dict[str, dict] = {}
+        super().__init__()
         self.abandoned: OrderedDict[str, None] = OrderedDict()
-        self.stamp: int | None = None
-        self.dirty = True
 
-
-def _root_key(paths) -> str:
-    return str(Path(paths.root).resolve())
+    def merge(self, fresh):
+        # 扫描期间可能已经登记，不能重置已发生的检查次数和下一次检查时间。
+        for operation_id, record in fresh.items():
+            self.records.setdefault(operation_id, record)
 
 
 def _obligation_directory(paths) -> Path:
@@ -2546,30 +2547,12 @@ def stop_handoff_available(paths, receipt, *, backlogged: bool = False) -> bool:
 
 
 def _wake(paths) -> None:
-    with _LOCK:
-        callbacks = tuple(_WAKERS.get(_root_key(paths), ()))
-    for callback in callbacks:
-        try:
-            callback()
-        except Exception:  # noqa: BLE001 - 唤醒失败由车道节拍兜底
-            logger.warning("GATEWAY_STOP_OBLIGATION_WAKE_FAILED", exc_info=True)
+    due_index.wake(_LOCK, _WAKERS, paths, logger, "GATEWAY_STOP_OBLIGATION_WAKE_FAILED")
 
 
 # 函数用途: 由收敛车道启动时登记唤醒回调，返回注销函数。
 def register_stop_obligation_waker(paths, callback: Callable[[], object]) -> Callable[[], None]:
-    key = _root_key(paths)
-    with _LOCK:
-        _WAKERS.setdefault(key, set()).add(callback)
-
-    def unregister() -> None:
-        with _LOCK:
-            callbacks = _WAKERS.get(key)
-            if callbacks is not None:
-                callbacks.discard(callback)
-                if not callbacks:
-                    _WAKERS.pop(key, None)
-
-    return unregister
+    return due_index.register_waker(_LOCK, _WAKERS, _root_key(paths), callback)
 
 
 # LLM: 目录 mtime 未变且本进程没有新登记时只做一次 stat；有变化才补读新出现的义务（重启后的旧义务一律立即到期）。
@@ -2580,38 +2563,19 @@ def due_stop_obligations(paths, *, now: float | None = None) -> tuple[list[str],
     key = _root_key(paths)
     with _LOCK:
         index = _INDEXES.setdefault(key, _ObligationIndex())
-    try:
-        stamp = directory.stat().st_mtime_ns
-    except FileNotFoundError:
-        stamp = None
-    current = time.time() if now is None else now
-    with _LOCK:
-        rescan = index.dirty or stamp != index.stamp
-        if rescan:
-            # 先清标记再列目录：列目录之后才到的登记会重新置位，下一步补读。
-            index.dirty = False
-            index.stamp = stamp
-            known = set(index.records)
-    if rescan:
-        names = {name[:-5] for name in _obligation_names(directory)} if stamp is not None else set()
-        fresh = {}
-        for operation_id in sorted(names - known):
-            noted_at = _read_obligation(directory / f"{operation_id}.json", operation_id)
-            if noted_at is None:
-                (directory / f"{operation_id}.json").unlink(missing_ok=True)
-                continue
-            fresh[operation_id] = {"noted_at": noted_at, "next_check_at": current, "checks": 0}
-        with _LOCK:
-            for operation_id in known - names:
-                index.records.pop(operation_id, None)
-            for operation_id, record in fresh.items():
-                index.records.setdefault(operation_id, record)
-    with _LOCK:
-        items = list(index.records.items())
-    due = sorted((float(record["next_check_at"]), operation_id) for operation_id, record in items
-                 if float(record["next_check_at"]) <= current)
-    return [operation_id for _at, operation_id in due[:_STOP_OBLIGATION_PAGE_RECORDS]], _next_wait(
-        [record for _operation_id, record in items], current)
+    page, wait = index.page(
+        _LOCK, directory, names=_obligation_names, read=_new_obligation_record,
+        field="next_check_at", limit=_STOP_OBLIGATION_PAGE_RECORDS, clock=time.time, now=now,
+        suffix=".json", due_on_discovery=True,
+    )
+    return [operation_id for operation_id, _ in page], wait
+
+
+def _new_obligation_record(path, operation_id, current):
+    noted_at = _read_obligation(path, operation_id)
+    if noted_at is None:
+        return None
+    return {"noted_at": noted_at, "next_check_at": current, "checks": 0}
 
 
 def _read_obligation(path: Path, operation_id: str) -> float | None:
@@ -2628,19 +2592,9 @@ def _read_obligation(path: Path, operation_id: str) -> float | None:
     return float(noted_at)
 
 
-def _next_wait(records, now: float) -> float | None:
-    times = [float(record["next_check_at"]) for record in records]
-    return max(0.0, min(times) - now) if times else None
-
-
 # 函数用途: 返回本进程索引里距下一条到期义务的秒数（不做 IO；账空时 None）。
 def next_stop_obligation_seconds(paths, *, now: float | None = None) -> float | None:
-    with _LOCK:
-        index = _INDEXES.get(_root_key(paths))
-        records = None if index is None else list(index.records.values())
-    if records is None:
-        return None
-    return _next_wait(records, time.time() if now is None else now)
+    return due_index.cached_wait(_LOCK, _INDEXES, paths, now, time.time, "next_check_at")
 
 
 # 函数用途: 停止回执已收成非进行中状态（或已不归本账负责）时删除该义务。
@@ -2723,6 +2677,6 @@ def stop_watermark() -> dict:
         watermark.update(
             open_obligations=len(records),
             oldest_open_seconds=round(max((now - float(record["noted_at"]) for record in records), default=0.0), 3),
-            next_check_seconds=_next_wait(records, now),
+            next_check_seconds=due_index.next_wait(records, now, "next_check_at"),
         )
     return watermark

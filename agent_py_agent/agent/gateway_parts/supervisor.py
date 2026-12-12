@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
@@ -30,7 +30,12 @@ from .daemon_control import (
     remove_pid_file_if_owned,
     write_targeted_gateway_stop_request,
 )
-from .daemon_metadata import _flocked_sidecar, build_process_identity, process_identity_is_live
+from .daemon_metadata import (
+    _flocked_sidecar,
+    _utc_now_iso,
+    build_process_identity,
+    process_identity_is_live,
+)
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 from .io import read_json_file_report, write_json_file_atomic
 from .paths import GatewayPaths, gateway_paths
@@ -986,12 +991,6 @@ def _finish_supervisor_run(supervisor, supervisor_pid_path: Path) -> None:
     remove_pid_file_if_owned(supervisor_pid_path)
     _write_supervisor_state(supervisor, build_process_identity(), "stopped" if stopped else "stop_unconfirmed")
     supervisor._log_info("Supervisor stopped")
-
-
-# LLM: 仅生成状态投影时间，不作为进程身份或租约。
-# 函数用途: 返回UTC时区的ISO时间文本。
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 _read_adapter_state_report = read_adapter_state_report
