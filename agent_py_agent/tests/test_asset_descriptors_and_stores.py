@@ -1,5 +1,5 @@
 # LLM: 全部持久化仅使用tmp_path；只跑本片真实描述符/存储/图入口，不接模型或真实Owner。
-# 模块用途: 锁住统一资产协议、原子保存、安全路径、数据源更新、运行计数和拓扑反向引用。
+# 模块用途: 锁住统一资产协议、原子保存、安全路径、数据启停、运行计数和拓扑反向引用。
 import importlib
 import importlib.util
 import inspect
@@ -101,24 +101,6 @@ def test_script_crud_and_owner_isolation(api, tmp_path):
     assert store.delete_script("collect") is True
     assert store.get_script("collect") is None and store.list_scripts() == []
     assert store.delete_script("collect") is False
-
-
-# LLM: 查询范围按键更新，同一候选的不同评估保留为历史；旧范围和代码不能丢失。
-# 函数用途: 验证active_appnames增删、新源评估备忘与嵌套过滤。
-def test_script_data_source_patch_and_candidate_upsert(api, tmp_path):
-    store = api.ScriptStore(tmp_path)
-    store.save_script(asset(api), "pass\n")
-    candidate = api.EvaluatedCandidate("D", "ignored", "2026-10-21", "no data", 0)
-    store.update_data_sources("collect", "apps", query_scope={"active_appnames": ["A", "C"], "region": "west"}, candidate=candidate)
-    result = store.update_data_sources("collect", "apps", query_scope={"active_appnames": ["A", "C", "E"], "region": None},
-                                       candidate=api.EvaluatedCandidate("D", "active", "2026-10-22", "now has data", 1))
-    source = result["data_sources"][0]
-    assert source["query_scope"] == {"active_appnames": ["A", "C", "E"]}
-    assert len(source["evaluated_candidates"]) == 2
-    assert [item['decision'] for item in source['evaluated_candidates']] == ['ignored', 'active']
-    assert store.get_script("collect")["code"] == "pass\n"
-    with pytest.raises(KeyError):
-        store.update_data_sources("collect", "absent", query_scope={})
 
 
 # LLM: 摘要按run_at/run_id排序；失败与成功阶段用递增时间，不凭随机ID或线程完成顺序判定最近运行。
@@ -424,29 +406,6 @@ def test_topology_acyclic_deep_chain(api):
     assert api.build_asset_topology([]) == {'nodes': [], 'edges': [], 'cycles': [], 'has_cycles': False}
 
 
-# LLM: 候选记录以全部五字段去重而不是candidate_id覆盖，重复提交同一观察才幂等。
-# 函数用途: 复现候选再次评估和普通保存时历史被清空的问题。
-def test_script_preserves_full_candidate_history_across_update_and_save(api, tmp_path):
-    from dataclasses import replace
-    store = api.ScriptStore(tmp_path)
-    store.save_script(asset(api), 'old')
-    first = api.EvaluatedCandidate('D', 'ignored', '2026-10-21T01:00:00Z', 'static', 3)
-    second = api.EvaluatedCandidate('D', 'active', '2026-10-21T02:00:00Z', 'useful', 4)
-    store.update_data_sources('collect', 'apps', candidate=first)
-    store.update_data_sources('collect', 'apps', candidate=second)
-    store.update_data_sources('collect', 'apps', candidate=second)
-    expected = [first.to_dict(), second.to_dict()]
-    assert store.get_script('collect')['data_sources'][0]['evaluated_candidates'] == expected
-    fresh = asset(api, version='2')
-    store.save_script(fresh, 'new')
-    assert store.get_script('collect')['data_sources'][0]['evaluated_candidates'] == expected
-    third = api.EvaluatedCandidate('D', 'active', '2026-10-21T02:00:00Z', 'more samples', 5)
-    source = replace(fresh.data_sources[0], evaluated_candidates=(second, third))
-    saved = store.save_script(replace(fresh, data_sources=(source,)), 'third')
-    assert saved['data_sources'][0]['evaluated_candidates'] == [*expected, third.to_dict()]
-    assert api.ScriptStore(tmp_path).get_script('collect') == saved
-
-
 # LLM: 空摘要代表调用方没有新运行观察，不应把现有计数归零；显式非空摘要仍以新值为准。
 # 函数用途: 复现普通脚本更新抹掉运行统计的问题。
 def test_script_save_inherits_only_empty_runtime_summary(api, tmp_path):
@@ -500,23 +459,6 @@ def test_access_target_rejects_raw_endpoint_credentials(api, endpoint):
         api.AccessTarget(**values)
     with pytest.raises(ValueError, match='AccessTarget endpoint must not contain raw credentials'):
         api.AccessTarget.from_dict(values)
-
-
-# LLM: 批量和单条更新使用同一五字段去重规则；删除源是显式变更，不能因保历史把源复活。
-# 函数用途: 验证批量候选幂等、字段差异保留及源删除边界。
-def test_candidate_batch_history_dedup_and_removed_source(api, tmp_path):
-    from dataclasses import replace
-    store = api.ScriptStore(tmp_path)
-    store.save_script(asset(api), 'old')
-    first = api.EvaluatedCandidate('D', 'ignored', '2026-10-21', 'empty', 1)
-    observations = [first, replace(first, decision='pending'), replace(first, evaluated_at='2026-10-22'),
-                    replace(first, reason='different'), replace(first, sample_count=2)]
-    saved = store.update_data_sources('collect', 'apps', evaluated_candidates=[*observations, first])
-    assert saved['data_sources'][0]['evaluated_candidates'] == [item.to_dict() for item in observations]
-    store.save_script(replace(asset(api), data_sources=()), 'removed')
-    assert store.get_script('collect')['data_sources'] == []
-    fresh = store.save_script(asset(api), 'recreated')
-    assert fresh['data_sources'][0]['evaluated_candidates'] == []
 
 
 # LLM: 统一密钥形状识别不能被短前缀替换；locale和不透明引用名不是实际密钥。
@@ -692,7 +634,7 @@ def test_global_auto_fallback_owner_override_and_delete(api, tmp_path, kind, rel
 
 
 # LLM: 普通更新必须使用本Owner必需记录；运行摘要遇共享资产只能返回只读投影，不触碰全局锁权限或字节。
-# 函数用途: 验证全局资产的普通删除、源更新、技能挂载和摘要都不跨界写入。
+# 函数用途: 验证全局资产的普通删除、启停、技能挂载和摘要都不跨界写入。
 @pytest.mark.parametrize('kind', ['script', 'workflow'])
 def test_global_readonly_update_and_summary_do_not_write(api, tmp_path, kind):
     publisher = scoped_store(api, tmp_path, kind)
@@ -706,7 +648,7 @@ def test_global_readonly_update_and_summary_do_not_write(api, tmp_path, kind):
     assert getattr(user, f'delete_{kind}')('shared') is False
     with pytest.raises(KeyError):
         if kind == 'script':
-            user.update_data_sources('shared', 'apps', query_scope={'new': True})
+            user.set_enabled('shared', False)
         else:
             user.attach_skill_to_step('shared', 's', 'skill-new')
     returned = user.record_run_summary('shared', 'failed', 12, last_error='synthetic failure')
@@ -734,7 +676,7 @@ def test_global_readonly_update_and_summary_do_not_write(api, tmp_path, kind):
         user.record_run_summary('absent', 'failed', 1)
 
 
-# LLM: 全局写入口依赖可信宿主身份布尔值，不自行认证；管理员的原事务、源更新和挂载能力仍可用。
+# LLM: 全局写入口依赖可信宿主身份布尔值，不自行认证；管理员的原事务、启停和挂载能力仍可用。
 # 函数用途: 验证显式管理员可以完整创建、更新、记摘要和删除全局资产。
 @pytest.mark.parametrize('kind', ['script', 'workflow'])
 def test_global_admin_can_publish_update_and_delete(api, tmp_path, kind):
@@ -742,7 +684,7 @@ def test_global_admin_can_publish_update_and_delete(api, tmp_path, kind):
     save_scoped_asset(api, admin, kind, 'shared', '1')
     save_scoped_asset(api, admin, kind, 'shared', '2')
     if kind == 'script':
-        admin.update_data_sources('shared', 'apps', query_scope={'region': 'west'})
+        admin.set_enabled('shared', False)
     else:
         admin.attach_skill_to_step('shared', 's', 'skill-new')
     admin.record_run_summary('shared', 'failed', 12, last_error='synthetic failure')
@@ -751,7 +693,7 @@ def test_global_admin_can_publish_update_and_delete(api, tmp_path, kind):
     assert descriptor['version'] == '2' and descriptor['runtime_summary']['run_count'] == 1
     assert descriptor['metadata']['asset_scope'] == 'global'
     if kind == 'script':
-        assert descriptor['data_sources'][0]['query_scope']['region'] == 'west'
+        assert descriptor['enabled'] is False
     else:
         assert descriptor['refs']['skills'] == ['skill-new']
     assert getattr(admin, f'delete_{kind}')('shared') is True

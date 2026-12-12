@@ -71,10 +71,10 @@ class AuditGroupObservationService:
             raise AuditGroupError("INVALID_OWNER_SELECTION", status_code=400)
         rows, errors = registered_owners(self.root_dir, include_local=include_local, include_feishu=include_feishu)
         for row in rows:
-            assets, failures = collect_assets(self.root_dir, [row["owner_id"]], KINDS[:4])
+            assets, failures = collect_assets(self.root_dir, [row["owner_id"]], KINDS)
             alerts, alert_errors = collect_alerts(self.root_dir, [row["owner_id"]])
             errors.extend([*failures, *alert_errors])
-            row["asset_counts"] = {kind: sum(item["kind"] == kind for item in assets) for kind in KINDS[:4]}
+            row["asset_counts"] = {kind: sum(item["kind"] == kind for item in assets) for kind in KINDS}
             row["active_alert_count"] = len(alerts)
         require_audit_group_member(self.root_dir, caller_owner)
         return page(rows, cursor, limit, errors, query=[include_feishu, include_local])
@@ -84,7 +84,7 @@ class AuditGroupObservationService:
     def summarize_assets(self, caller_owner, *, owner_ids=None, target_owner="", kinds=None, cursor="", limit=50):
         require_audit_group_member(self.root_dir, caller_owner)
         owners, errors = selected_owners(self.root_dir, owner_ids, target_owner)
-        kinds = KINDS[:4] if kinds is None else kinds
+        kinds = KINDS if kinds is None else kinds
         if not isinstance(kinds, (tuple, list)) or any(kind not in KINDS for kind in kinds):
             raise AuditGroupError("INVALID_ASSET_KIND", status_code=400)
         rows, failures = collect_assets(self.root_dir, owners, tuple(dict.fromkeys(kinds)))
@@ -112,7 +112,7 @@ class AuditGroupObservationService:
             owners = [row for row in owners if row["owner_id"] in selected]
             errors.extend(error for error in selection_errors if error not in errors)
         ids = [row["owner_id"] for row in owners]
-        assets, asset_errors = collect_assets(self.root_dir, ids, KINDS[:4])
+        assets, asset_errors = collect_assets(self.root_dir, ids, KINDS)
         alerts, alert_errors = collect_alerts(self.root_dir, ids)
         result = page([], "", 50, [*errors, *asset_errors, *alert_errors], query=[])
         result.pop("items")
@@ -120,6 +120,6 @@ class AuditGroupObservationService:
         require_audit_group_member(self.root_dir, caller_owner)
         return {**result, "owners_total": len(owners), "enabled_owners": sum(row["status"] == "enabled" for row in owners),
                 "audit_group_members": sum(row["in_audit_group"] for row in owners),
-                "assets_by_kind": {kind: sum(row["kind"] == kind for row in assets) for kind in KINDS[:4]},
+                "assets_by_kind": {kind: sum(row["kind"] == kind for row in assets) for kind in KINDS},
                 "active_monitors": sum(row["enabled"] and row["kind"] == "monitor" for row in assets),
                 "alerts_summary": {"total": len(alerts), "error": len(alerts)}}

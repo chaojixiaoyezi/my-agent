@@ -134,7 +134,7 @@ def _dependencies(kind, raw, *, rule_id=None):
             child_kind, child_id, _inputs = monitor_action(rule)
             result.append((child_kind, child_id))
     for collection, ids in raw.get("refs", {}).items():
-        child_kind = {"scripts": "script", "workflows": "workflow", "skills": "skill", "datasources": "datasource"}.get(collection)
+        child_kind = {"scripts": "script", "workflows": "workflow", "skills": "skill"}.get(collection)
         if child_kind is not None:
             result.extend((child_kind, asset_identifier(value)) for value in ids)
     return list(dict.fromkeys(result))

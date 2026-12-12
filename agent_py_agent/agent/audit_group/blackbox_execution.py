@@ -57,8 +57,8 @@ class SnapshotExecutor:
         if kind == "script":
             if raw.get("interpreter", "python3") != "python3":
                 raise AuditGroupError("AUDIT_GROUP_INTERPRETER_UNSUPPORTED", status_code=409)
-            if raw.get("data_sources") or raw.get("credential_refs"):
-                raise AuditGroupError("AUDIT_GROUP_DATASOURCE_BLACKBOX_UNSUPPORTED", status_code=409)
+            if raw.get("credential_refs"):
+                raise AuditGroupError("AUDIT_GROUP_ASSET_NOT_INVOCABLE", status_code=409)
             result = self.unit.execute(raw["code"], inputs, workspace=self.workspace, staging=self.staging,
                                        timeout_s=min(self.deadline - time.monotonic(), float(raw.get("timeout_seconds", 30))))
             return contract_output(raw, result)

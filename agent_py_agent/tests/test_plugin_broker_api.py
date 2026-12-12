@@ -126,16 +126,9 @@ def test_assets_end_to_end(homes):
     result = request(home, 'assets.bind', {'kind': 'monitor', 'id': 'm',
                                          'name': '监控', 'workflow_ids': ['w']})
     assert result['ok'], result
-    updated = request(home, 'assets.update_sources', {'kind': 'script', 'id': 's',
-        'source_id': 'logs', 'query_scope': {'active_appnames': ['A', 'B']},
-        'candidate': {'candidate_id': 'C', 'decision': 'ignored', 'evaluated_at': '2026-10-21T00:00:00Z',
-                      'reason': '没有新数据'}})
-    assert updated['ok'], updated
     detail = request(home, 'assets.get', {'kind': 'script', 'id': 's'})['data']
     assert detail['code'] == 'print("{}")'
     assert detail['used_by']['workflows'] == ['w']
-    assert detail['data_sources'][0]['query_scope']['active_appnames'] == ['A', 'B']
-    assert detail['data_sources'][0]['evaluated_candidates'][0]['decision'] == 'ignored'
     for key in ('access_targets', 'credential_refs', 'io_contract'):
         assert key in detail
     topology = request(home, 'assets.topology', {'root': 'monitor:m'})['data']
@@ -202,10 +195,10 @@ def test_execution_error_ledger(homes, error, status):
 
 
 # LLM: 脚本和工作流的执行始终穿过原授权 invoker，不另建执行旁路。
-# 函数用途: 验证执行参数映射，保留一次性数据源覆盖和恢复断点。
+# 函数用途: 验证执行参数映射，保留输入和恢复断点。
 @pytest.mark.parametrize('action,payload,name,arguments', [
-    ('execute.script', {'script_id': 's', 'inputs': {'x': 1}, 'override_data_sources': []},
-     'scripts', {'action': 'run', 'script_id': 's', 'inputs': {'x': 1}, 'override_data_sources': []}),
+    ('execute.script', {'script_id': 's', 'inputs': {'x': 1}},
+     'scripts', {'action': 'run', 'script_id': 's', 'inputs': {'x': 1}}),
     ('execute.workflow', {'workflow_id': 'w', 'inputs': {}},
      'workflows', {'action': 'run', 'workflow_id': 'w', 'inputs': {}}),
     ('execute.workflow_resume', {'workflow_run_id': 'r', 'from_step_id': 'step'},

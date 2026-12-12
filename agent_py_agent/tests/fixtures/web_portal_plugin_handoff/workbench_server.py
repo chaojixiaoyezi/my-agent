@@ -279,11 +279,6 @@ def _sample_payload_for_action(name: str) -> dict[str, Any]:
         "assets.workspace.list": {"kind": "all"},
         "assets.workspace.promote": {"workspace_dir": "<existing_workspace_dir>", "asset_kind": "script", "asset_id": "daily"},
         "conversations.threads.fork": {"source_thread_id": "thread_demo_01", "title": "独立分支"},
-        "datasources.list": {},
-        "datasources.save": {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单演示库"}, "scope": "owner", "expected_revision": 0},
-        "datasources.test": {"datasource_id": "orders"},
-        "datasources.schema.inspect": {"datasource_id": "orders"},
-        "datasources.migrate": {"source_id": "orders", "target_spec": {"datasource_id": "orders_next", "kind": "sqlite", "title": "迁移目标"}, "mode": "prepare_and_validate"},
         "conversations.turns.search": {"query": "", "limit": 20, "cursor": 0},
         "assets.extract.from_turns.propose": {"turn_refs": [{"thread_id": "thread_demo_01", "message_id": "message_demo_01"}], "target_types": ["skill"], "scope": "owner"},
         "assets.extract.from_turns.get": {"proposal_id": "proposal_demo_01"},
@@ -340,7 +335,7 @@ def install_and_activate_v9_plugin(
         (item for item in store.snapshot() if item.manifest.plugin_id == snapshot.manifest.plugin_id),
         None,
     )
-    needed = {"assets.write", "datasources.read", "datasources.write", "recorder.control"}
+    needed = {"assets.write", "recorder.control"}
     if (identity == OwnerIdentity.local_main() and scope == "public" and not use_private_package
             and existing is not None and not needed <= set(existing.manifest.host_api)
             and needed <= set(chosen_caps)):

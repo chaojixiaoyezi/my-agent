@@ -434,9 +434,10 @@ def test_t3_whitelist_schema_monitor_and_source_read_only(tmp_path):
     before = inventory(home)
     service = AuditGroupObservationService(tmp_path)
     result = service.summarize_assets("local/alice", owner_ids=["local/main"],
-                                      kinds=["script", "skill", "workflow", "monitor", "datasource"])
+                                      kinds=["script", "skill", "workflow", "monitor"])
     assert result is not None
-    assert result["coverage"] == "complete" and len(result["items"]) == 5
+    assert result["coverage"] == "complete" and len(result["items"]) == 4
+    assert all(item["kind"] != "datasource" for item in result["items"])
     permitted = {"owner_id", "kind", "id", "name", "summary", "parameters_schema", "enabled", "revision",
                  "updated_at", "run_count", "last_run_at", "last_status", "invocable"}
     assert all(set(item) == permitted for item in result["items"])

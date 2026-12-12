@@ -33,7 +33,6 @@ from . import (
 )
 from .descriptor import (
     AssetDescriptor,
-    EvaluatedCandidate,
     RuntimeSummary,
     clean_json,
     execution_definition_ref,
@@ -60,16 +59,6 @@ def _decode_script(payload):
     return descriptor, options
 
 
-# LLM: 历史按候选五个值字段去重保序；同ID的不同时间、决定、原因或样本数均为不同观察。
-# 函数用途: 校验并追加候选评估，不覆盖已保存的评估历史。
-def _candidate_history(previous, incoming):
-    if not isinstance(incoming, (list, tuple)):
-        raise ValueError('evaluated_candidates必须是序列')
-    observations = tuple(EvaluatedCandidate.from_dict(item.to_dict() if isinstance(item, EvaluatedCandidate) else item)
-                         for item in incoming)
-    return tuple(dict.fromkeys((*previous, *observations)))
-
-
 # LLM: 只恢复标准字段，代码/执行声明和实时源投影不能混入严格描述符；不执行额外IO。
 # 函数用途: 给锁内历史合并与源更新共用严格描述符解码。
 def _record_descriptor(record):
@@ -77,13 +66,9 @@ def _record_descriptor(record):
     return AssetDescriptor.from_dict({key: value for key, value in record.items() if key in names})
 
 
-# LLM: 仅继承仍存在的source_id历史；幂等凭据属于存储运行事实，普通定义保存不能抹除。
-# 函数用途: 普通脚本保存时保护候选历史和未提供的运行摘要。
+# LLM: 幂等凭据属于存储运行事实，普通定义保存不能抹除。
+# 函数用途: 普通脚本保存时保护未提供的运行摘要。
 def _preserve_history(descriptor, old):
-    previous = {source.source_id: source for source in old.data_sources}
-    sources = tuple(replace(source, evaluated_candidates=_candidate_history(
-        previous[source.source_id].evaluated_candidates, source.evaluated_candidates))
-        if source.source_id in previous else source for source in descriptor.data_sources)
     summary = old.runtime_summary if descriptor.runtime_summary == RuntimeSummary() else descriptor.runtime_summary
     metadata = dict(descriptor.metadata)
     if '_run_summary_spool' in old.metadata:
@@ -92,7 +77,7 @@ def _preserve_history(descriptor, old):
         metadata['_run_summary_generation'] = old.metadata['_run_summary_generation']
     else:
         metadata.pop('_run_summary_generation', None)
-    return replace(descriptor, data_sources=sources, runtime_summary=summary, metadata=metadata)
+    return replace(descriptor, runtime_summary=summary, metadata=metadata)
 
 
 # LLM: 平铺脚本记录须含 code；启停开关和 owner 归属不算逻辑，供描述 R2 判定。
@@ -413,32 +398,6 @@ class ScriptStore(_AssetStore):
             self._write(descriptor.to_dict() | {key: record[key]
                 for key in ('entrypoint', 'interpreter', 'timeout_seconds')})
             return _record_descriptor(self._readback_after_commit(script_id))
-
-    # LLM: 查询范围按键合并且None删键；候选去重不授查询权，提交后读回错误不能降成参数错。
-    # 函数用途: 锁内修改活跃数据源范围及已评估新源备忘。
-    def update_data_sources(self, script_id, source_id, *, query_scope=None, candidate=None, evaluated_candidates=()):
-        safe_asset_id(source_id)
-        with self._locked():
-            record = self._required(script_id)
-            descriptor = _record_descriptor(record)
-            sources = list(descriptor.data_sources)
-            index = next((i for i, source in enumerate(sources) if source.source_id == source_id), None)
-            if index is None:
-                raise KeyError(source_id)
-            source = sources[index]
-            if query_scope is not None:
-                if not isinstance(query_scope, dict):
-                    raise ValueError("query_scope补丁必须是对象")
-                scope = source.query_scope | clean_json(query_scope)
-                source = replace(source, query_scope={key: value for key, value in scope.items() if value is not None})
-            history = _candidate_history(source.evaluated_candidates, evaluated_candidates)
-            if candidate is not None:
-                history = _candidate_history(history, (candidate,))
-            source = replace(source, evaluated_candidates=history)
-            sources[index] = source
-            options = {key: record[key] for key in ("entrypoint", "interpreter", "timeout_seconds")}
-            self._write(replace(descriptor, data_sources=tuple(sources)).to_dict() | options)
-            return self._readback_after_commit(script_id)
 
     # LLM: 展示投影直读聚合；存储私有迁移元数据不进入公开定义，保留旧调度固定引用。
     # 函数用途: 为公开脚本读口返回最新事务摘要。

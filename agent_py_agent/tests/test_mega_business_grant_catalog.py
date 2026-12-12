@@ -57,7 +57,7 @@ def test_exact_vocabulary_and_no_grant_upgrade():
     old = {"read", "write", "chat.history", "chat", "threads.manage", "requests.cancel", "execute",
            "users.read", "users.manage", "act_as_user", "interactions.read", "interactions.respond",
            "tasks.read", "tasks.control", "goals.read", "goals.control", "memory.read", "artifacts.read",
-           "assets.read", "assets.write", "datasources.read", "datasources.write", "recorder.control",
+           "assets.read", "assets.write", "recorder.control",
            "audit_group.read", "audit_group.invoke", "plugins.manage", "workflows.debug"}
     assert host_capabilities() == old | business
     for cap in business:

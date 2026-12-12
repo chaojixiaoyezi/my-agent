@@ -580,36 +580,6 @@ print(json.dumps({'value': 'x' * 6000, 'text': '[' * 200 + '"'}))
     assert len(result.stdout_preview) == 4096
 
 
-# LLM: 直接使用同批资产模块写出的权威格式，只在 pytest 临时 Owner 内执行无害脚本。
-# 函数用途: 验证真实资产存储到工作流执行的接口，以及源配置热更新无需改代码。
-def test_real_asset_store_to_engine_and_hot_sources(tmp_path):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec, IOContract
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
-
-    scripts = ScriptStore(tmp_path)
-    sources = (DataSourceSpec('logs', 'logging', {'active_appnames': ['A', 'B']}),)
-    descriptor = AssetDescriptor('collect', 'script', '采集', owner_id='alice',
-                                 data_sources=sources, io_contract=IOContract(outputs=('value',)))
-    code = '''import json,os
-sources=json.loads(os.environ['MY_AGENT_DATA_SOURCES_JSON'])
-print(json.dumps({'value':len(sources[0]['query_scope']['active_appnames'])}))
-'''
-    scripts.save_script(descriptor, code)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报', owner_id='alice'),
-                                    (WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect'),))
-    WorkflowStore(tmp_path).save_workflow(definition)
-    engine = WorkflowEngine(tmp_path)
-    assert engine.run_workflow('daily', owner_id='alice').final_output == {'value': 2}
-    scripts.update_data_sources('collect', 'logs', query_scope={'active_appnames': ['A', 'B', 'C']})
-    assert engine.run_workflow(definition, owner_id='alice').final_output == {'value': 3}
-    assert scripts.get_script('collect')['code'] == code
-
-
 # LLM: 模拟真实脚本退出后的清理拒绝，不能让次级异常覆盖原失败或被吞成成功。
 # 函数用途: 验证输出超限和无业务错误两种场景都完整保留清理失败上下文。
 @pytest.mark.parametrize(('code', 'expected_error', 'expected_exit'), [
