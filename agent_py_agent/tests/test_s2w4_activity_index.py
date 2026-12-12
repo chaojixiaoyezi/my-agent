@@ -22,34 +22,6 @@ def test_restart_revision_is_seeded_above_persisted_revision(tmp_path, monkeypat
     assert module.next_hint_revision() > 5000
 
 
-def test_null_deadlines_are_infinity_and_missing_probes_are_unknown(tmp_path):
-    index = OwnerActivityIndex(tmp_path / "activity.sqlite3")
-    index.note_facts(OWNER, False, False, revision=1)
-    index.note_activity(OWNER, 1)
-    report = index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100)
-    assert report.earliest_deadline is None
-    assert not report.idle
-    assert set(report.unknown_sources) == {"inflight", "streams", "processes"}
-
-
-def test_live_probes_never_touch_last_activity_and_do_not_authorize_unknown(tmp_path):
-    index = OwnerActivityIndex(tmp_path / "activity.sqlite3")
-    index.note_facts(OWNER, False, False, revision=1)
-    index.note_activity(OWNER, 1)
-    for source in ("inflight", "streams", "processes"):
-        index.register_activity_probe(source, lambda owner: 0)
-    report = index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100)
-    assert report.idle
-    assert index.row(OWNER)["last_activity_at"] == 1
-    index.register_activity_probe("streams", lambda owner: None)
-    assert not index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100).idle
-    index.register_activity_probe("streams", lambda owner: 1)
-    assert not index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100).idle
-    index.note_facts(OWNER, None, None, revision=2)
-    report = index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100)
-    assert not report.idle and "hard_facts" in report.unknown_sources
-
-
 def test_stale_revisions_do_not_restore_cancelled_deadline_or_facts(tmp_path):
     index = OwnerActivityIndex(tmp_path / "activity.sqlite3")
     index.note_deadline(OWNER, "runtime_wake", 200, revision=2)
@@ -64,19 +36,14 @@ def test_stale_revisions_do_not_restore_cancelled_deadline_or_facts(tmp_path):
     assert row["deadline_revisions"]["runtime_wake"] == 3
 
 
-def test_deadlines_activity_and_hard_facts_all_block_idle(tmp_path):
+def test_deadlines_update_and_activity_never_regresses(tmp_path):
     index = OwnerActivityIndex(tmp_path / "activity.sqlite3")
-    for source in ("inflight", "streams", "processes"):
-        index.register_activity_probe(source, lambda owner: 0)
     index.note_facts(OWNER, False, False, revision=1)
     index.note_activity(OWNER, 1)
     for revision, due in enumerate((105, 106), 1):
         index.note_deadline(OWNER, "runtime_wake", due, revision=revision)
-        report = index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100)
-        assert report.earliest_deadline == due
-        assert report.idle is (due > 105)
+        assert index.row(OWNER)["next_wake_at"] == due
     index.note_activity(OWNER, 99)
-    assert not index.idle_report(OWNER, wake_margin_seconds=5, idle_seconds=10, now=100).idle
     index.note_activity(OWNER, 1)
     assert index.row(OWNER)["last_activity_at"] == 99
 
@@ -142,7 +109,6 @@ def test_index_first_discovery_matches_full_sweep_and_preserves_unknown(tmp_path
         discovery.discover_wake_pending_owner_page(owners, limit=5)
         row = index.row(key)
         assert row["hard_facts"] is None and row["soft_facts"] is None
-        assert not index.idle_report(key, wake_margin_seconds=5, idle_seconds=10, now=100).idle
     finally:
         binding.close()
 

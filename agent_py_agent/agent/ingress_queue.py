@@ -164,11 +164,6 @@ class IngressQueue:
         self._ensure_indexes()
         apply_runtime_migrations(self._backend)
 
-    def require_schema_current(self) -> None:
-        from agent_py_agent.agent.runtime_schema import require_runtime_schema_current
-
-        require_runtime_schema_current(self._backend)
-
     def _ensure_indexes(self) -> None:
         """幂等建 claim 复合索引(status, next_visible_at, created_at)。
 
@@ -458,40 +453,6 @@ class IngressQueue:
                 delivery_attempts=c.delivery_attempts - 1, last_error=f"QUEUE_CAPACITY_DEFERRED: {reason_code}",
             ))
         return result.rowcount > 0
-
-    def requeue_dead(self, *, limit: int = 100) -> int:
-        """只重放原来的死信代次，仍遵守全局与 lane 配额。"""
-        if limit <= 0:
-            return 0
-        c = self._t.c
-        with self._backend.begin() as conn:
-            terminal = c.status == _FAILED
-            rows = conn.execute(
-                select(c.id, c.version, c.lane).where(terminal).order_by(c.id).limit(min(limit, 1000))
-            ).all()
-            if not rows:
-                return 0
-            if self._backend.is_postgres:
-                fence = tuple_(c.id, c.version).in_([(row.id, row.version) for row in rows])
-                rows = conn.execute(select(c.id, c.version, c.lane).where(
-                    terminal, fence,
-                ).order_by(c.id).with_for_update(skip_locked=True)).all()
-            replayed = 0
-            for row in rows:
-                try:
-                    with conn.begin_nested():
-                        result = conn.execute(update(self._t).where(
-                            terminal, c.id == row.id, c.version == row.version,
-                        ).values(
-                            status="pending", attempts=0, delivery_attempts=0, claim_token=None, lease_until=None,
-                            next_visible_at=0, last_error=None, finalized_at=None, version=c.version + 1,
-                        ))
-                        if result.rowcount:
-                            self._check_backpressure(conn, row.lane)
-                            replayed += 1
-                except QueueBackpressure:
-                    continue
-        return replayed
 
     def heartbeat(self, claim_token: str, lease_seconds: int = 120, *, now_ms: int = 0) -> bool:
         """续租(多步 LLM turn 超 lease 前调用,防被 recover_stale 误回收重复处理)。"""

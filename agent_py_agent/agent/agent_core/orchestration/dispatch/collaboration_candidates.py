@@ -13,10 +13,6 @@ class CollaborationCandidateReport:
     load_errors: list[dict[str, object]]
 
 
-def collaboration_request_runner_candidates(agent, tasks: list) -> list:
-    return collaboration_request_runner_candidates_report(agent, tasks).candidates
-
-
 def collaboration_request_runner_candidates_report(agent, tasks: list) -> CollaborationCandidateReport:
     store = getattr(agent, "collaboration_store", None)
     if store is None:

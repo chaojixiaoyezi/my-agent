@@ -469,43 +469,11 @@ def _owner_home_quick_signature(providers_root: Path) -> tuple[Any, ...]:
                   for _provider, _kind, bucket in _provider_buckets(providers_root)))
 
 
-# LLM: local目录签名也参与原快照失效，新增普通用户不得等TTL；只读元数据不作为执行授权。
-# 函数用途: 对provider和本地普通用户目录计算共同的发现签名。
-def _owner_home_signature(providers_root: Path) -> tuple[Any, ...]:
-    """枚举所读目录的结构签名:provider 集合 + 每个 owner bucket 目录的元数据指纹。
-
-    LLM: 与 _candidate_owner_homes 复用同一个 _provider_buckets 迭代器,保证签名覆盖枚举
-    读到的每一个目录(口径漂移会漏失效,改 _candidate_owner_homes 必须同步这里)。只读目录
-    元数据，不枚举owner名字，成本不随owner历史量增加。
-    旧位置(providers/local/users)虽然不进候选,但它决定迁移诊断,必须一并计入签名:
-    新增/删除旧目录时快照要失效,诊断才能跟上真实目录状态。
-    函数用途: 判断上一轮枚举结果能否继续复用;新增/删除/替换 owner 目录都会改变签名。
-    """
-    entries: list[tuple[str, str, tuple[int, ...]]] = []
-    for provider_dir, owner_kind, bucket_dir in _provider_buckets(providers_root):
-        entries.append((provider_dir.name, owner_kind, _bucket_signature(bucket_dir)))
-    entries.append(("local", "user", _bucket_signature(providers_root.parent / "local")))
-    entries.append((
-        _LEGACY_LOCAL_PROVIDER,
-        "legacy-users",
-        _bucket_signature(providers_root / _LEGACY_LOCAL_PROVIDER / _LEGACY_LOCAL_USER_BUCKET),
-    ))
-    return tuple(entries)
-
-
 def _directory_metadata(status) -> tuple[int, ...]:
     # ext4同一时钟tick内mtime/ctime可以完全相同；目录链接数覆盖子目录增删，尺寸覆盖可见结构变化。
     # 这仍是一次stat的失效提示，不能替代原有界重扫或授权事实。
     return (status.st_dev, status.st_ino, status.st_mtime_ns, status.st_ctime_ns,
             status.st_size, status.st_nlink)
-
-
-def _bucket_signature(bucket_dir: Path) -> tuple[int, ...]:
-    """单次stat取得目录结构指纹；不读取或排序整个owner名字集合。"""
-    try:
-        return _directory_metadata(bucket_dir.stat())
-    except OSError:
-        return (-1,)
 
 
 # LLM: The cursor is a sort key, never an index: resuming is "first key strictly greater than
@@ -2601,8 +2569,6 @@ _TASK_STATUS_CACHE_MIN_BYTES = 16 * 1024 * 1024
 _TASK_STATUS_CACHE_MAX_BYTES = 256 * 1024 * 1024
 # 任务状态指纹单条缓存项的固定开销估算（字节）。
 _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES = 128
-# 兼容保留的任务状态缓存可重入锁（供外部调试或既有锁序调用方使用）。
-_TASK_STATUS_CACHE_LOCK = threading.RLock()
 _TASK_STATUS_CACHE = ShardedByteBudgetCache(
     "task_status",
     shard_count=_TASK_STATUS_CACHE_SHARDS_COUNT,

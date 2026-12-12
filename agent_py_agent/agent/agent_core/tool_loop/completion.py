@@ -423,24 +423,6 @@ def _delegated_work_task_id(params: ToolLoopExecuteParams) -> str:
     return ""
 
 
-def _delegated_work_has_open_runs(value: object) -> bool:
-    if not isinstance(value, dict):
-        return False
-    counts = value.get("status_counts")
-    if not isinstance(counts, dict):
-        return False
-    from ...subagents.models import SUBAGENT_ENDED_STATUSES
-
-    for status, raw_count in counts.items():
-        try:
-            count = int(raw_count or 0)
-        except (TypeError, ValueError):
-            return True
-        if count > 0 and str(status or "") not in SUBAGENT_ENDED_STATUSES:
-            return True
-    return False
-
-
 def _bounded_reply_fact_text(value: object, limit: int) -> str:
     text = str(value or "").strip()
     if len(text) <= limit:

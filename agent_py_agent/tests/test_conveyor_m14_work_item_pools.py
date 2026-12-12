@@ -27,6 +27,7 @@ from agent_py_agent.agent.conversation import background_shutdown as shutdown
 from agent_py_agent.agent.gateway_parts import request_execution
 from agent_py_agent.agent.model_request_selection import model_request_selection_scope
 from agent_py_agent.agent.runtime_context import ThreadLocalAgentAttribute
+from agent_py_agent.tests._tool_runtime_harness import run_tool_steps
 from agent_py_agent.tests.test_gateway_model_adoption import actual_request, fake_http
 
 
@@ -365,7 +366,7 @@ def test_tool_wait_join_tracks_work_item_and_preserves_each_context(monkeypatch,
         try:
             release_tool.set()
             assert callback_entered.wait(4) and future.done() and not handle.done()
-            caller = callers.submit(tool_wait_input.await_tool_futures, request, [future])
+            caller = callers.submit(run_tool_steps, tool_wait_input.await_tool_futures_steps, request, [future])
             assert joining.wait(4) and not caller.done()
         finally:
             release_tool.set()
@@ -374,7 +375,7 @@ def test_tool_wait_join_tracks_work_item_and_preserves_each_context(monkeypatch,
     _wait_idle(pool)
     assert value == "first"
     next_future = tool_wait_input.submit_wait_item(item("second"))
-    assert tool_wait_input.await_tool_futures(request, [next_future]) == [(worker, "second")]
+    assert run_tool_steps(tool_wait_input.await_tool_futures_steps, request, [next_future]) == [(worker, "second")]
     assert handle.done() and next_future._tool_wait_worker.done() and context_value.get() is None
 
 

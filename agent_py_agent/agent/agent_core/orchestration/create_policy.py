@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ...capability.pack_tool_grant import pack_linked_tool_names
 from ...capability.skill_snapshot import SkillSnapshotError
-from ...common.value_parsing import TOOL_TEXT_LIST_OPTIONS, string_list
+from ...common.value_parsing import TOOL_TEXT_LIST_OPTIONS, bool_value, positive_int, string_list
 from ...conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_REQUEST_ID_ATTR,
@@ -48,7 +48,7 @@ from ...tooling.registry_auth import (
     snapshot_tool_grants,
 )
 from ...tooling.registry_workspace import WorkspaceRef
-from ..parameters import _bool_param, _json_items_param, _positive_int
+from ..parameters import _json_items_param
 from ..runner.prompts import SUBAGENT_DEFAULT_PLAN, SUBAGENT_DEFAULT_THOUGHT
 from ..runner.ref_fields import params_input_refs, params_output_refs
 from ..spawn_role_seed import is_explicit_root_role
@@ -502,14 +502,14 @@ def create_task_attributes(raw_params: dict[str, object], agent=None) -> dict[st
             attrs[key] = dict(value)
     for key in _BOOL_ATTRIBUTE_FIELDS:
         if key in raw_params and key not in attrs:
-            attrs[key] = _bool_param(raw_params.get(key), default=False)
+            attrs[key] = bool_value(raw_params.get(key), default=False)
     for key in _POSITIVE_INT_ATTRIBUTE_FIELDS:
         if (
             key in raw_params
             and key not in attrs
-            and _positive_int(raw_params.get(key), default=0) > 0
+            and positive_int(raw_params.get(key), default=0) > 0
         ):
-            attrs[key] = _positive_int(raw_params.get(key), default=0)
+            attrs[key] = positive_int(raw_params.get(key), default=0)
     _add_derived_output_refs(attrs, raw_params)
     add_current_conversation_attrs(attrs, agent)
     # spawn 边界冻结当次回合来源：自动化痕迹（定时/派活/后台）优先，其次显式投影；

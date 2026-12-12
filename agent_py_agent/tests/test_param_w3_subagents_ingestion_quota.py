@@ -9,7 +9,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core.failure_analysis_service import SubAgentFailureAnalyzer
 from agent_py_agent.agent.agent_core.orchestration.dispatch.runner_batches import (
-    _limited_runner_jobs,
+    _runner_job_limits,
     _runner_role_limits,
 )
 from agent_py_agent.agent.subagents.models import SubAgentRunnerResult, SubAgentTask
@@ -91,8 +91,8 @@ def test_role_limits_zero_blocks_role_per_batch_but_not_other_roles():
     jobs = [(name, SimpleNamespace(role=role), "") for name, role in (
         ("a", "worker"), ("b", "reviewer"), ("c", "reviewer"), ("d", "other"))]
     agent = SimpleNamespace(config=config)
-    assert [job[0] for job in _limited_runner_jobs(agent, jobs)] == ["b", "d"]
-    assert [job[0] for job in _limited_runner_jobs(agent, jobs)] == ["b", "d"]
+    assert [job[0] for job in _runner_job_limits(agent, jobs).allowed_jobs] == ["b", "d"]
+    assert [job[0] for job in _runner_job_limits(agent, jobs).allowed_jobs] == ["b", "d"]
     assert [job[0] for job in jobs] == ["a", "b", "c", "d"]
 
 

@@ -7,17 +7,10 @@ from dataclasses import asdict
 
 from .plugin_deactivation import deactivate_plugin
 from .plugin_install_store import PluginInstallStore
+from .plugin_install_tool import plugin_mutation_spec
 from .plugin_installation import PluginInstallationError
 from .plugin_removal import PLUGIN_REMOVE_TOOL, PluginRemovalResult, prepare_removal
-from .tooling.models import (
-    ApprovalPolicy,
-    BaseTool,
-    EffectResolverPolicy,
-    IdempotencyPolicy,
-    ToolHandlerOutcome,
-    ToolModelSpec,
-    ToolRuntimePolicy,
-)
+from .tooling.models import BaseTool, ToolHandlerOutcome
 
 
 # LLM: 原安装与目录来自同次读取，缺失也必须在原锁内确认；构造不加载插件、不删除文件或扩大管理权限。
@@ -28,14 +21,9 @@ class PluginRemoveTool(BaseTool):
     def __init__(self, owner, repository, operation_id, installation, catalog_revision):
         self.owner, self.repository, self.operation_id = owner, repository, operation_id
         self.installation, self.catalog_revision = installation, catalog_revision
-        keys = ("plugin", "catalog_revision", "workspace", "permission_digest")
-        self.model_spec = ToolModelSpec(PLUGIN_REMOVE_TOOL, "停用并卸载指定插件，保留用户产物。", {
-            "type": "object", "properties": {key: {"type": "string"} for key in keys},
-            "required": list(keys), "additionalProperties": False,
-        })
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy("mutating"), approval_policy=ApprovalPolicy("never"),
-            idempotency_policy=IdempotencyPolicy("operation"), mutates_workspace=False,
+        self.model_spec, self.runtime_policy = plugin_mutation_spec(
+            PLUGIN_REMOVE_TOOL, "停用并卸载指定插件，保留用户产物。",
+            ("plugin", "catalog_revision", "workspace", "permission_digest"),
         )
 
     # LLM: 不重读插件名换绑；提交异常只按原锁严格读回和完整回执裁决，确定已删可成功收尾，UNKNOWN 保留。

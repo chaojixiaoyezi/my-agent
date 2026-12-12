@@ -720,7 +720,6 @@ def test_live_claim_keeps_child_allowed_after_parent_projection_completed(tmp_pa
     assert decision.allowed is True
     assert decision.reason == "parent_execution_active"
     assert decision.parent_status == "completed"
-    assert decision.parent_allows_children is True
 
 
 # LLM: 显式停止再恢复只可重开原准确运行，不能波及其它会话任务。

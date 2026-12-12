@@ -169,23 +169,10 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
     except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception as exc:
-        from ...conversation.agent_tool_approval import find_approval_retirement_error
-        from ...gateway_parts.request_errors import request_resource_exit_unconfirmed
-
-        if request_resource_exit_unconfirmed(exc):
+        propagate, result = _handle_subagent_turn_exception(lifecycle, bundle, options, exc)
+        if propagate:
             raise
-        if find_approval_retirement_error(exc) is not None:
-            _settle_subagent_approval_retirement(lifecycle, bundle, exc)
-            raise
-        return lifecycle.handle_run_failure(
-            SubagentRunFailureParams(
-                options.run_id,
-                bundle.active_attempt_id,
-                exc,
-                bundle.context,
-                bundle.prompt,
-            )
-        )
+        return result
     task_attributes.update(
         {
             # 会话运行时 会给每个 child 新建 thread，同时单独保留 parent_thread_id 谱系。
@@ -221,29 +208,37 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
         except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             raise
         except Exception as exc:
-            from ...conversation.agent_tool_approval import find_approval_retirement_error
-            from ...gateway_parts.request_errors import request_resource_exit_unconfirmed
-
-            if request_resource_exit_unconfirmed(exc):
+            propagate, result = _handle_subagent_turn_exception(lifecycle, bundle, options, exc)
+            if propagate:
                 raise
-            if find_approval_retirement_error(exc) is not None:
-                _settle_subagent_approval_retirement(lifecycle, bundle, exc)
-                raise
-            return lifecycle.handle_run_failure(
-                SubagentRunFailureParams(
-                    options.run_id,
-                    bundle.active_attempt_id,
-                    exc,
-                    bundle.context,
-                    bundle.prompt,
-                )
-            )
+            return result
 
     return lifecycle.finalize_run(
         SubagentFinalizeParams(
             options.run_id,
             bundle.active_attempt_id,
             result,
+            bundle.context,
+            bundle.prompt,
+        )
+    )
+
+
+def _handle_subagent_turn_exception(lifecycle, bundle, options, exc):
+    # 保留两处原始异常帧，未确认退出和审批回收异常均由调用方原地重抛。
+    from ...conversation.agent_tool_approval import find_approval_retirement_error
+    from ...gateway_parts.request_errors import request_resource_exit_unconfirmed
+
+    if request_resource_exit_unconfirmed(exc):
+        return True, None
+    if find_approval_retirement_error(exc) is not None:
+        _settle_subagent_approval_retirement(lifecycle, bundle, exc)
+        return True, None
+    return False, lifecycle.handle_run_failure(
+        SubagentRunFailureParams(
+            options.run_id,
+            bundle.active_attempt_id,
+            exc,
             bundle.context,
             bundle.prompt,
         )

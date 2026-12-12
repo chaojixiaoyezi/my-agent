@@ -7,33 +7,12 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 
-from .capability.external_plugin_import import (
-    ExternalImportError,
-    ExternalImportRequest,
-    import_claude_plugin,
-)
 from .path_access_policy import PathAccessPolicy
 from .plugin_install_store import PluginInstallStore
+from .plugin_install_tool import load_plugin_package, plugin_mutation_spec
 from .plugin_installation import PluginInstallationError
-from .plugin_manifest import PluginPackageError
-from .plugin_package import PackageReadLimits, inspect_plugin_package
-from .plugin_sources import (
-    PluginSourceError,
-    open_plugin_source_directory,
-    plugin_source_error_envelope,
-    plugin_source_is_directory,
-    read_plugin_source,
-)
 from .plugin_update import PLUGIN_UPDATE_TOOL, PluginUpdateRequest
-from .tooling.models import (
-    ApprovalPolicy,
-    BaseTool,
-    EffectResolverPolicy,
-    IdempotencyPolicy,
-    ToolHandlerOutcome,
-    ToolModelSpec,
-    ToolRuntimePolicy,
-)
+from .tooling.models import BaseTool, ToolHandlerOutcome
 
 
 # LLM: 依赖是宿主固定的 owner Store、路径策略、工作根和操作 ID，不接受模型或包自报 owner；目标插件来自显式参数。
@@ -42,15 +21,9 @@ class PluginUpdateTool(BaseTool):
     # 函数用途: 准备本次更新工具声明，构造不读写文件。
     def __init__(self, store: PluginInstallStore, policy: PathAccessPolicy, workspace: Path, operation_id: str) -> None:
         self.store, self.policy, self.workspace, self.operation_id = store, policy, workspace, operation_id
-        keys = ("plugin", "source", "catalog_revision", "workspace", "permission_digest")
-        self.model_spec = ToolModelSpec(
+        self.model_spec, self.runtime_policy = plugin_mutation_spec(
             PLUGIN_UPDATE_TOOL, "用同一插件的新版本本地包替换已停用插件，配置结构不变时保留私有配置。",
-            {"type": "object", "properties": {key: {"type": "string"} for key in keys},
-             "required": list(keys), "additionalProperties": False},
-        )
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy("mutating"), approval_policy=ApprovalPolicy("never"),
-            idempotency_policy=IdempotencyPolicy("operation"), mutates_workspace=False,
+            ("plugin", "source", "catalog_revision", "workspace", "permission_digest"),
         )
 
     # LLM: 源权限与严格打开先于写入，bytes 固定后不再打开来源；领域失败按 reason/commit_state 结构化返回，
@@ -58,42 +31,13 @@ class PluginUpdateTool(BaseTool):
     # 函数用途: 读取新包、按当前安装版本提交替换，返回可对账的领域回执。
     def execute(self, params: dict) -> ToolHandlerOutcome:
         plugin_id = str(params["plugin"])
-        imported = None
-        try:
-            limits = PackageReadLimits()
-            if plugin_source_is_directory(params["source"], self.workspace):
-                source = open_plugin_source_directory(params["source"], self.workspace, self.policy)
-                imported = import_claude_plugin(ExternalImportRequest(source, path_check=self.policy.check))
-                package = inspect_plugin_package(imported.built.payload, limits=limits)
-                if package.manifest.plugin_id != plugin_id:
-                    raise ExternalImportError("PLUGIN_IMPORT_ID_CONFLICT", "update_id_mismatch")
-            else:
-                package = inspect_plugin_package(read_plugin_source(
-                    params["source"], self.workspace, self.policy, max_bytes=limits.archive_bytes,
-                ), limits=limits)
-        except ExternalImportError as exc:
-            return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, f"外部插件目录未导入：{exc.code}（{exc.detail}）。",
-                                      error_code=exc.code, effect_outcome="not_started",
-                                      result_envelope={PLUGIN_UPDATE_TOOL: {"reason": "import_" + exc.code.lower()}})
-        except PluginSourceError as exc:
-            # 来源问题按结构化原因分开告知：不存在（含解析基准）、越权、链接；不把三者混成一句。
-            return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, str(exc), error_code="TOOL_INVALID_ARGUMENTS",
-                                      effect_outcome="not_started",
-                                      result_envelope={PLUGIN_UPDATE_TOOL: plugin_source_error_envelope(exc, self.policy)})
-        except PluginPackageError as exc:
-            return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, f"插件包格式无效：{exc}", error_code="TOOL_INVALID_ARGUMENTS",
-                                      effect_outcome="not_started",
-                                      result_envelope={PLUGIN_UPDATE_TOOL: {"reason": f"package_{exc.reason}"}})
-        except (OSError, ValueError, RuntimeError) as exc:
-            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "read_package"}
-            if isinstance(exc, OSError) and exc.errno is not None:
-                details["errno"] = exc.errno
-            return ToolHandlerOutcome(
-                PLUGIN_UPDATE_TOOL, False, f"插件包来源不可读或格式无效（{type(exc).__name__}）。",
-                error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started",
-                next_action="请检查新版本包路径、读取权限与格式后再提交更新。",
-                result_envelope={"error_details": details},
-            )
+        loaded = load_plugin_package(
+            PLUGIN_UPDATE_TOOL, params, self.workspace, self.policy,
+            next_action="请检查新版本包路径、读取权限与格式后再提交更新。", expected_id=plugin_id,
+        )
+        if isinstance(loaded, ToolHandlerOutcome):
+            return loaded
+        package, imported = loaded
         previous = next((entry for entry in self.store.snapshot() if entry.manifest.plugin_id == plugin_id), None)
         if imported is not None and previous is not None and not previous.manifest.is_capability_pack:
             return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, "同名的是插件，能力包不会覆盖它。",

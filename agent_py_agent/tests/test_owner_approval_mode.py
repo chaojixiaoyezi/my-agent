@@ -28,6 +28,7 @@ from agent_py_agent.tests._tool_runtime_harness import (
     canonical_test_call,
     make_test_model_spec,
     make_test_runtime_policy,
+    run_tool_steps,
     runtime_snapshot_for_tools,
 )
 from agent_py_agent.tests.test_model_profiles import Host
@@ -208,7 +209,9 @@ def test_permission_registry_view_keeps_original_and_owner_boundary(tmp_path):
 
 
 def test_parallel_tools_keep_selected_model_and_permission_snapshot(tmp_path):
-    from agent_py_agent.agent.agent_core.tool_loop.round_execution import _execute_parallel_segment
+    from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
+        _execute_parallel_segment_steps,
+    )
     from agent_py_agent.agent.backends import ModelResponse
     from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
     from agent_py_agent.tests.test_model_profiles import add
@@ -230,6 +233,6 @@ def test_parallel_tools_keep_selected_model_and_permission_snapshot(tmp_path):
                             calls=[{"tool": "read_file", "path": "a"}, {"tool": "read_file", "path": "b"}],
                             execute_one=execute, record_one=lambda record: None)
     with selected_model_scope(host):
-        _execute_parallel_segment(request, list(request.calls), start_idx=0)
+        run_tool_steps(_execute_parallel_segment_steps, request, list(request.calls), start_idx=0, bulkhead=False)
     assert observations == [("deepseek-v4-flash", "full-access")] * 2
     assert host.config.model_name == "deployment-model"

@@ -35,6 +35,7 @@ from ..management_continuity import (
     authorize_managed_child,
     authorize_with_principals,
     scoped_requester_proven,
+    unproven_requester_outcome,
 )
 from ..tool_specs import build_cancel_subagents_model_spec
 
@@ -118,7 +119,9 @@ class CancelSubagentsTool(BaseTool):
         context: ToolInvocationContext,
     ) -> ToolHandlerOutcome:
         if not scoped_requester_proven(self.agent, context):
-            return _unproven_requester_cancel_failure()
+            return unproven_requester_outcome(
+                "cancel_subagents", "当前工具调用缺少已证明的请求方执行身份，未取消任何子代理。",
+            )
         return self.execute(params)
 
     # LLM: 拒绝宿主私有的扫描/进程参数，并在执行任何取消副作用前一次性
@@ -406,31 +409,6 @@ def _explicit_run_ids(params: dict[str, object]) -> list[str]:
     elif isinstance(raw_many, list):
         ids.extend(str(part).strip() for part in raw_many)
     return [item for item in ids if item]
-
-
-# LLM: 未证明身份在任何目标读取或取消落账前同步返回 TOOL_PERMISSION_DENIED + not_started，并保留 REQUESTER_IDENTITY_UNPROVEN 结构化原因。
-# 函数用途: 生成 cancel_subagents 在 execute_scoped 边界缺少已证明请求方身份时的拒绝结果。
-def _unproven_requester_cancel_failure() -> ToolHandlerOutcome:
-    reason = "REQUESTER_IDENTITY_UNPROVEN"
-    message = "当前工具调用缺少已证明的请求方执行身份，未取消任何子代理。"
-    details: dict[str, object] = {
-        "reason": reason,
-        "error": {"reason": reason, "message": message},
-    }
-    payload: dict[str, object] = {
-        "ok": False,
-        "reason": reason,
-        "message": message,
-        "details": details,
-    }
-    return ToolHandlerOutcome(
-        "cancel_subagents",
-        False,
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        result_envelope={"details": details},
-        error_code="TOOL_PERMISSION_DENIED",
-        effect_outcome="not_started",
-    )
 
 
 def _cancel_failure(output: str, error_code: str) -> ToolHandlerOutcome:

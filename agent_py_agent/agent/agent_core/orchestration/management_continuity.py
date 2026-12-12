@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from ...subagents.authorization_gate import (
     authorize_direct_child_operation,
     authorize_operation,
 )
-from ...tooling.models import ToolInvocationContext
+from ...tooling.models import ToolHandlerOutcome, ToolInvocationContext
 from .create_policy import current_orchestration_requester_run_id
 
 AUTHORITY_SELF = "self"
@@ -124,6 +125,18 @@ def authoritative_self_principal(agent: object) -> tuple[ManagementPrincipal, st
     except Exception:  # noqa: BLE001 - 读不出执行事实时不能信任提名
         return ManagementPrincipal(run_id=fallback), "SELF_TASK_UNPROVEN"
     return ManagementPrincipal(run_id=nominated), ""
+
+
+def unproven_requester_outcome(tool_name: str, message: str) -> ToolHandlerOutcome:
+    reason = "REQUESTER_IDENTITY_UNPROVEN"
+    details = {"reason": reason, "error": {"reason": reason, "message": message}}
+    payload = {"ok": False, "reason": reason, "message": message, "details": details}
+    return ToolHandlerOutcome(
+        tool_name, False, json.dumps(payload, ensure_ascii=False, indent=2),
+        result_envelope={"details": details},
+        error_code="TOOL_PERMISSION_DENIED",
+        effect_outcome="not_started",
+    )
 
 
 def scoped_requester_proven(agent: object, context: object) -> bool:

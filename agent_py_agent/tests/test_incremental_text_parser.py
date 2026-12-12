@@ -131,7 +131,7 @@ def _run_filter(chunks: list[str]):
         boundary.finish()
     except (MalformedToolProtocolStreamAbort, LongToolContentStreamAbort):
         aborted = True
-    return aborted, "".join(forwarded), boundary.complete_tool_text()
+    return aborted, "".join(forwarded), boundary.cut_index
 
 
 def test_scan_text_blocks_good_and_bad_blocks_coexist() -> None:
@@ -220,8 +220,8 @@ def test_filter_cut_matches_scan_first_complete_block() -> None:
 
     scan = scan_text_blocks(text)
     first = scan.blocks[0]
-    expected = text[first.open_index : first.close_index + len("[/TOOL_CALL]")].strip()
-    assert boundary.complete_tool_text() == expected
+    assert boundary.cut_index == first.close_index + len("[/TOOL_CALL]")
+    assert boundary._text[first.open_index : boundary.cut_index] == _block(READ_A).strip()
 
 
 def test_bypass_forwards_all_and_never_aborts() -> None:
@@ -239,4 +239,4 @@ def test_bypass_forwards_all_and_never_aborts() -> None:
     # 校验收到的实际原文与分块；native 不需要另存整段响应作为对照。
     assert forwarded == chunks
     assert not boundary.cut_detected
-    assert boundary.complete_tool_text() == ""
+    assert boundary.cut_index is None

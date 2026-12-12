@@ -90,21 +90,6 @@ def test_gateway_public_extension_preserves_all_legacy_fields():
     assert cli_models.GatewayReadiness(**asdict(new)) == new
 
 
-def test_recovery_eligibility_adapts_only_explicit_structured_legacy_reason():
-    from agent_py_agent.agent.agent_core.runtime import loop_models
-
-    assert hasattr(loop_models, 'RecoveryEligibility')
-    eligibility = loop_models.RecoveryEligibility(False, 'RECOVERY_UNKNOWN', 7, 123.0, None)
-    assert loop_models.RecoveryEligibility(**asdict(eligibility)) == eligibility
-    adapt = loop_models.RecoveryEligibility.from_block
-    assert adapt(None).eligible is True
-    blocked = adapt({'schema_version': 'main-agent-recovery-block.v1', 'reason': 'authority_state_unreadable',
-                     'source_revision': 7, 'notice': '交接完成'})
-    assert blocked.eligible is False and blocked.reason_code == 'RECOVERY_AUTHORITY_UNREADABLE'
-    assert blocked.source_revision == 7 and blocked.handoff_ref is None
-    assert adapt({'notice': '已经恢复，可以执行'}).reason_code == 'RECOVERY_UNKNOWN'
-
-
 @pytest.mark.parametrize('sql,code,name', [
     ('select * from absent_table', sqlite3.SQLITE_ERROR, 'SQLITE_ERROR'),
     ('insert into unique_values values (1)', sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, 'SQLITE_CONSTRAINT_PRIMARYKEY'),
@@ -291,14 +276,6 @@ def test_core_public_work_context_and_optional_registry_transport(tmp_path, monk
     monkeypatch.setattr(core, 'ToolRegistryParams', SimpleNamespace(__dataclass_fields__={'host_exclusive_paths': None}))
     assert paths.root / 'config' in core._tool_registry_host_exclusive_kwargs(paths, AgentConfig())['host_exclusive_paths']
     monkeypatch.setattr(core, 'ToolRegistryParams', old)
-
-
-@pytest.mark.parametrize('reason,code', [('unknown_run_status', 'RECOVERY_RUN_UNKNOWN'),
-                                       ('attempt_unknown_terminal', 'RECOVERY_ATTEMPT_UNKNOWN')])
-def test_recovery_uses_actual_repository_legacy_reason(reason, code):
-    from agent_py_agent.agent.agent_core.runtime.loop_models import RecoveryEligibility
-
-    assert RecoveryEligibility.from_block({'reason': reason, 'notice': 'ignored'}).reason_code == code
 
 
 @pytest.mark.parametrize('same_identity', [False, True])

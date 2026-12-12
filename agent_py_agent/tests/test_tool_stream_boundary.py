@@ -107,7 +107,8 @@ def test_tool_boundary_accepts_inline_closing_marker_after_complete_json() -> No
     boundary(text)
     boundary("\n普通解释不应继续进入机器块")
 
-    assert boundary.complete_tool_text() == text
+    assert boundary.cut_index == len(text)
+    assert boundary._text[:boundary.cut_index] == text
     # J-4：块体不进 UI（open 前无 prose）
     assert "".join(forwarded) == ""
 
@@ -121,7 +122,7 @@ def test_tool_boundary_forwards_only_prose_before_first_complete_block() -> None
     boundary("\n块后的解释不进 UI")
 
     assert "".join(forwarded) == "先看一下项目结构。\n"
-    assert boundary.complete_tool_text() == (
+    assert boundary._text[boundary._text.index("[TOOL_CALL]") : boundary.cut_index] == (
         '[TOOL_CALL]\n{"tool":"read_file","path":"README.md"}\n[/TOOL_CALL]'
     )
 
@@ -166,7 +167,7 @@ def test_tool_boundary_bypass_forwards_all_text_for_native() -> None:
     boundary.finish()
 
     assert "".join(forwarded) == "正文提到 [TOOL_CALL] 不应误杀\n继续输出。"
-    assert boundary.complete_tool_text() == ""
+    assert boundary.cut_index is None
 
 
 def test_tool_boundary_ignores_inline_closing_marker_inside_json_string() -> None:
@@ -180,7 +181,8 @@ def test_tool_boundary_ignores_inline_closing_marker_inside_json_string() -> Non
     boundary = ToolBoundaryChunkFilter(None)
     boundary(text)
 
-    assert boundary.complete_tool_text() == text
+    assert boundary.cut_index == len(text)
+    assert boundary._text[:boundary.cut_index] == text
 
 
 def test_tool_boundary_ignores_near_tool_protocol_lines_without_exact_marker() -> None:
@@ -188,7 +190,7 @@ def test_tool_boundary_ignores_near_tool_protocol_lines_without_exact_marker() -
 
     boundary("\nTOOL_PROTOCOL_LINE\n" * 20)
 
-    assert boundary.complete_tool_text() == ""
+    assert boundary.cut_index is None
 
 
 def test_tool_boundary_detects_first_complete_block_without_rewriting_response() -> None:
@@ -201,7 +203,7 @@ def test_tool_boundary_detects_first_complete_block_without_rewriting_response()
     boundary(text)
 
     assert boundary._text == text
-    assert boundary.complete_tool_text() == (
+    assert boundary._text[boundary._text.index("[TOOL_CALL]") : boundary.cut_index] == (
         '[TOOL_CALL]\n{"tool":"read_file","path":"a.md"}\n[/TOOL_CALL]'
     )
 
@@ -264,4 +266,4 @@ def test_native_delta_never_enters_text_protocol_and_preserves_each_chunk(monkey
         handle(value)
     handle.finish()
     assert seen == ([part for part in chunks if part] if observe else [])
-    assert handle.complete_tool_text() == "" and not handle.cut_detected
+    assert handle.cut_index is None and not handle.cut_detected

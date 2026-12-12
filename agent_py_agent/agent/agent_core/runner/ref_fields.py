@@ -34,13 +34,6 @@ _OUTPUT_KEY_PARTS = frozenset({
 })
 
 
-def _input_refs(task: object) -> list[str]:
-    refs: list[str] = []
-    refs.extend(_manifest_required_paths(getattr(task, "context_manifest", None)))
-    refs.extend(_attributes_refs(task, _INPUT_REF_FIELDS))
-    return _unique_refs(refs)
-
-
 def params_input_refs(params: dict[str, object]) -> list[str]:
     manifest = params.get("context_manifest")
     refs = list(_manifest_input_refs(manifest))
@@ -91,19 +84,6 @@ def params_output_refs(params: dict[str, object]) -> list[str]:
     for field in _OUTPUT_REF_FIELDS:
         refs.extend(_explicit_field_refs(params.get(field)))
     return _unique_refs(refs)
-
-
-def _manifest_required_paths(manifest: object) -> list[str]:
-    if isinstance(manifest, dict):
-        raw = manifest.get("required_read_paths")
-    else:
-        raw = getattr(manifest, "required_read_paths", None)
-    if isinstance(raw, list):
-        return [str(item) for item in raw if str(item or "").strip()]
-    refs = _manifest_input_refs(manifest)
-    if refs:
-        return refs
-    return []
 
 
 def _file_refs_from_value(value: object) -> list[str]:
@@ -186,13 +166,6 @@ def _manifest_key_is_output(key: object) -> bool:
 
 def _key_parts(value: str) -> list[str]:
     return [part for part in re.split(r"[^a-z0-9]+", value) if part]
-
-
-def _attributes_refs(task: object, fields: frozenset[str]) -> list[str]:
-    attrs = getattr(task, "attributes", {}) or {}
-    if not isinstance(attrs, dict):
-        return []
-    return _unique_refs([item for field in fields for item in _explicit_field_refs(attrs.get(field))])
 
 
 def _explicit_field_refs(value: object) -> list[str]:

@@ -11,7 +11,7 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch.limiter import (
     limit_runner_jobs,
 )
 from agent_py_agent.agent.agent_core.orchestration.dispatch.runner_batches import (
-    _limited_runner_jobs,
+    _runner_job_limits,
 )
 
 
@@ -48,7 +48,7 @@ def test_limit_runner_jobs_applies_role_budgets():
     assert result.reason == "limited_by_role_budget"
 
 
-def test_limited_runner_jobs_reads_optional_role_limits():
+def test_runner_job_limits_reads_optional_role_limits():
     agent = SimpleNamespace(
         config=SimpleNamespace(
             runner_timeout_seconds="0",
@@ -58,9 +58,9 @@ def test_limited_runner_jobs_reads_optional_role_limits():
         )
     )
 
-    limited = _limited_runner_jobs(
+    limited = _runner_job_limits(
         agent,
         [_job("r1", "reporter"), _job("r2", "reporter"), _job("c1", "checker")],
     )
 
-    assert [job[0] for job in limited] == ["r1", "c1"]
+    assert [job[0] for job in limited.allowed_jobs] == ["r1", "c1"]

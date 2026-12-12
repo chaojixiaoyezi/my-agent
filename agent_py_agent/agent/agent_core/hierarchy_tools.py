@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 
 from ..action_protocol import subagent_schedule_envelope_from_payload
 from ..common.cancellation import raise_if_cancelled
-from ..common.value_parsing import TOOL_TEXT_LIST_OPTIONS, string_list
+from ..common.value_parsing import TOOL_TEXT_LIST_OPTIONS, bool_value, non_negative_int, string_list
 from ..runtime_context import current_subagent_run_id
 from ..runtime_errors import runtime_error_report
 from ..settings.model_profiles import ModelProfileError
@@ -53,7 +53,7 @@ from .orchestration.lifecycle import (
     publish_created_subagents,
 )
 from .orchestration.write_guard import ExternalWriteTargetRequest, external_write_target_error
-from .parameters import _bool_param, _json_items_param, _non_negative_int
+from .parameters import _json_items_param
 
 
 @dataclass(frozen=True)
@@ -413,7 +413,7 @@ def _schedule_request(request: ScheduleRequestBuildParams) -> HierarchyScheduleR
         child_specs=request.child_specs,
         apply=_schedule_apply_default(request.raw_params),
         requested_by=request.parent_run_id,
-        max_children=_non_negative_int(request.raw_params.get("max_children"), default=0),
+        max_children=non_negative_int(request.raw_params.get("max_children"), default=0),
         max_depth=_schedule_max_depth(request.raw_params),
         interrupt_check=raise_if_cancelled,
     )
@@ -423,7 +423,7 @@ def _schedule_apply_default(params: dict[str, object]) -> bool:
     if "apply" in params:
         raise ValueError("create_subagents 不接受 apply；创建后会由系统自动启动。")
     if "dry_run" in params:
-        return not _bool_param(params.get("dry_run"), default=True)
+        return not bool_value(params.get("dry_run"), default=True)
     return True
 
 
@@ -712,4 +712,4 @@ def _hierarchy_target_error(agent, specs: list[HierarchyChildSpec]) -> str:
 
 
 def _schedule_max_depth(params: dict[str, object]) -> int:
-    return _non_negative_int(params.get("max_depth"), default=0)
+    return non_negative_int(params.get("max_depth"), default=0)

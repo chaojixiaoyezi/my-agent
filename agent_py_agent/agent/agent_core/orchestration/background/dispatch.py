@@ -21,13 +21,13 @@ from ....common.cancellation import cancellation_requested
 from ....common.fast_dataclass import fast_frozen, fast_replace
 from ....common.fast_time import utc_iso_from_ns, utc_now_iso
 from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
+from ....common.value_parsing import bool_value
 from ....concurrency.interrupt import is_interrupted, register_interruptible
 from ....contracts.diagnostics import redact_diagnostic_text
 from ....runtime_context import current_subagent_run_id
 from ....runtime_errors import compact_error_message, runtime_error_report
 from ....subagents.models import SUBAGENT_HANDLED_TERMINAL_STATUSES, FailureType, task_status_in
 from ....subagents.reports import DispatchReport
-from ...parameters import _bool_param
 from ..create_constraints import dispatchable_tasks
 from ..dispatch.conversation_lifecycle_gate import conversation_lifecycle_decisions
 from ..dispatch.params import DispatchExecutionPlan, DispatchParams
@@ -88,7 +88,7 @@ def auto_start_tasks(
         kept = {id(task) for task in dispatchable}
         dispatchable = [task for task in tasks if id(task) in kept or task_status_in(
             getattr(task, "status", ""), SUBAGENT_RETRYABLE_FAILURE_STATUSES)]
-    if _bool_param(request_params.get("defer_start"), default=False):
+    if bool_value(request_params.get("defer_start"), default=False):
         run_ids = [_safe_task_id(task) for task in dispatchable if _safe_task_id(task)]
         return {"status": "deferred", "run_ids": run_ids, "reason": "defer_start=true"}
     startable = [task for task in dispatchable if not _task_defer_start(task)]
@@ -1107,7 +1107,7 @@ def _task_defer_start(task: object) -> bool:
     attrs = getattr(task, "attributes", {}) or {}
     if not isinstance(attrs, dict):
         return False
-    return _bool_param(attrs.get("defer_start"), default=False)
+    return bool_value(attrs.get("defer_start"), default=False)
 
 
 __all__ = ["auto_start_tasks"]

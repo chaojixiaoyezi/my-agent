@@ -6,13 +6,6 @@ from operator import attrgetter
 
 from ...settings.runtime_guard_config import RuntimeGuardPolicy, _effective_policy
 
-# 旧公开符号只作代码默认的投影，不能再维护另一份数字。
-DEFAULT_REPEAT_FAIL_THRESHOLD_COUNT = RuntimeGuardPolicy().repeat_fail_threshold
-DEFAULT_READONLY_NO_PROGRESS_THRESHOLD_COUNT = RuntimeGuardPolicy().readonly_no_progress_threshold
-DEFAULT_REPEATED_SUCCESS_HINT_THRESHOLD_COUNT = RuntimeGuardPolicy().repeated_success_hint_threshold
-DEFAULT_REPEATED_FAILURE_HALT_THRESHOLD_COUNT = RuntimeGuardPolicy().repeated_failure_halt_threshold
-DEFAULT_HARD_FAILURE_HALT_THRESHOLD_COUNT = RuntimeGuardPolicy().hard_failure_halt_threshold
-
 _POLICY_GETTERS = {
     key: attrgetter(key)
     for key in (

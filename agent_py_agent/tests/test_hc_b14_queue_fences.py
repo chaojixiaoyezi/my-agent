@@ -127,7 +127,12 @@ def test_old_cleanup_cannot_delete_replayed_live_claim_on_two_connections(queues
     live = []
 
     def replay():
-        assert second.requeue_dead() == 1
+        # 模拟另一连接在清理选取后提交新代次，仍以真实领取和对账验证清理围栏。
+        with second._backend.begin() as conn:
+            assert conn.execute(text(
+                "UPDATE ingress_messages SET status='pending', attempts=0, delivery_attempts=0, "
+                "finalized_at=NULL, version=version+1 WHERE id=:id AND status='failed'"
+            ), {"id": old.id}).rowcount == 1
         live.append(second.claim(now_ms=3500))
 
     listener = _interleave_once(first, lambda sql: sql.startswith(

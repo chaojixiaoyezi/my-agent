@@ -19,10 +19,9 @@ import os
 import time
 from contextlib import contextmanager
 
-from agent_py_agent.agent.asgi_entry import backend_from_env, env_int
+from agent_py_agent.agent.asgi_entry import backend_from_env, env_int, init_ingress_queue
 from agent_py_agent.agent.graceful import DrainState, install_sigterm_drain
 from agent_py_agent.agent.ingress_queue import IngressQueue
-from agent_py_agent.agent.pg_rls import require_restricted_app_role
 from agent_py_agent.agent.queue_worker import DrainReport, Handler, StaleReaper, WorkerPool
 from agent_py_agent.agent.scale_runtime import ScaleRole, ScaleRuntimeConfig
 from agent_py_agent.agent.storage_backend import StorageBackend
@@ -54,18 +53,7 @@ def build_pool(handler: Handler, backend: StorageBackend | None = None) -> tuple
     backend = backend or (
         StorageBackend(runtime.database_url) if runtime.is_scale else backend_from_env()
     )
-    queue = IngressQueue(backend, release_channel=runtime.release_channel)
-    if runtime.is_scale:
-        from agent_py_agent.agent.runtime_schema import require_runtime_schema_current
-
-        require_restricted_app_role(backend, runtime.database_app_role)
-        require_runtime_schema_current(
-            backend,
-            include_scale_data=True,
-            app_role=runtime.database_app_role,
-        )
-    else:
-        queue.ensure_schema()
+    queue = init_ingress_queue(runtime, backend)
     workers = env_int("WORKER_CONCURRENCY", 4)
     return WorkerPool(queue, handler, workers=workers), queue
 

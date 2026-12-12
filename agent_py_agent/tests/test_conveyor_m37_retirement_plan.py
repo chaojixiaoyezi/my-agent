@@ -12,9 +12,8 @@ from agent_py_agent.agent.agent_core.tool_ir_compact import (
     tool_use_ids_for_tool_records,
 )
 from agent_py_agent.agent.agent_core.tool_ir_history import (
-    RetirementEntry,
+    _drop_planned_tool_pairs,
     drop_tool_call_pairs,
-    drop_tool_call_pairs_at,
     native_tool_result_sources,
     project_native_prompt_history,
     record_tool_call_ir,
@@ -106,8 +105,7 @@ def test_legacy_and_position_entry_points(ids, legacy_count):
         assert ("", "", "", "call_0") in plan.non_retirable
 
     params.tool_ir_history[:] = history
-    assert drop_tool_call_pairs_at(params, (*plan.entries[:2], plan.entries[0])) == 2
-    assert drop_tool_call_pairs_at(params, plan.entries) == 0
+    assert _drop_planned_tool_pairs(params.tool_ir_history, plan.entries[:2]) == 2
     _assert_paired_replay(params.tool_ir_history, [ids[-1]])
 
 
@@ -122,8 +120,6 @@ def test_incomplete_and_duplicate_groups_retain_original_history():
     assert {source[-1] for source in plan.non_retirable} == {"one", "two", "three"}
     before = list(history)
     assert drop_tool_call_pairs(params, {"one", "two", "three"}) == 0
-    assert drop_tool_call_pairs_at(params, [RetirementEntry(0, 1,
-        ("history-run", "history-attempt", "turn-1", "one"))]) == 0
     assert history == before
     with pytest.raises(ConversationCompactError) as exc:
         native_tool_result_sources(history)
@@ -147,7 +143,7 @@ def test_grouped_results_and_runtime_facts_retire_only_when_covered(group_type):
     params = SimpleNamespace(tool_ir_history=[old, AssistantTurn(tool_calls=[first, second]), results, latest])
     plan = tool_pair_retirement_plan(params.tool_ir_history)
     assert [entry.result_position for entry in plan.entries] == [2, 2]
-    assert drop_tool_call_pairs_at(params, plan.entries[:1], drop_completed_tool_turns=True) == 1
+    assert _drop_planned_tool_pairs(params.tool_ir_history, plan.entries[:1], drop_completed_tool_turns=True) == 1
     assert old in params.tool_ir_history
     assert type(params.tool_ir_history[2]) is group_type
     _assert_paired_replay(params.tool_ir_history, ["second"])

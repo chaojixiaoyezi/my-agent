@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agent_py_agent.agent.common.cancellation import CancellationToken
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.tooling.executor import (
     ToolExecution,
     ToolExecutor,
@@ -42,6 +43,11 @@ from agent_py_agent.agent.tooling.runtime_contracts import (
     ToolResult,
     ToolSuccessFacts,
 )
+
+
+def run_tool_steps(step_fn, *args, **kwargs):
+    """在调用线程内跑完不挂起的工具路径，保留线程上下文与原始异常。"""
+    return finish_immediate_steps(step_fn(*args, park=False, **kwargs))
 
 
 def make_test_model_spec(

@@ -1,6 +1,6 @@
 """审计 #17 修复真测:队列 handler 级退避重试 + 死信队列 + 退避延迟可见 + 旧表幂等补列。
 
-真 SQLite:可重试失败退避重投(回 pending,退避期内不可领),达上限进死信(failed),requeue_dead 重放;
+真 SQLite:可重试失败退避重投(回 pending,退避期内不可领),达上限进死信(failed);
 旧表(无 next_visible_at/last_error)ensure_schema 幂等补列不丢数据。注入 now_ms 确定性。
 学 Celery acks_late+retry_backoff / Sidekiq dead set。
 """
@@ -53,16 +53,6 @@ def test_non_retryable_goes_straight_to_dead_letter(tmp_path) -> None:
     q.fail(m.claim_token, retryable=False, error="permanent", now_ms=1000)  # 不可重试 → 直接死信
     assert q.stats().get("failed") == 1
     assert q.stats().get("pending", 0) == 0
-
-
-def test_requeue_dead_replays_to_pending(tmp_path) -> None:
-    q = _q(tmp_path, max_attempts=1)
-    q.enqueue("e1", "L", {})
-    m = q.claim(now_ms=1000)
-    q.fail(m.claim_token, error="boom", now_ms=1000)  # max_attempts=1 → 一次即死信
-    assert q.stats().get("failed") == 1
-    assert q.requeue_dead() == 1  # 重放
-    assert q.stats().get("pending") == 1 and q.stats().get("failed", 0) == 0
 
 
 def test_ensure_schema_adds_columns_to_legacy_table(tmp_path) -> None:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from agent_py_agent.agent.agent_core.runtime.guidance import (
-    _is_session_message_entry,
+    _guidance_origin_kind,
     _render_guidance_user_input,
 )
 from agent_py_agent.agent.conversation.session_messaging import (
@@ -36,7 +36,7 @@ def test_session_message_rendered_as_host_event_not_user_text() -> None:
         "构建完成后把产物路径发我。",
         metadata={"origin_kind": SESSION_MESSAGE_ORIGIN_KIND, "origin_thread_id": "thread-a"},
     )
-    assert _is_session_message_entry(entry) is True
+    assert _guidance_origin_kind(entry) == SESSION_MESSAGE_ORIGIN_KIND
     rendered = _render_guidance_user_input([entry])
     # 带宿主事件标记，明确不是用户原话。
     assert SESSION_MESSAGE_HOST_EVENT_MARKER in rendered
@@ -49,7 +49,7 @@ def test_session_message_rendered_as_host_event_not_user_text() -> None:
 
 def test_user_steering_renders_as_plain_user_text() -> None:
     entry = _entry("请把输出写到我的目录。", metadata={})
-    assert _is_session_message_entry(entry) is False
+    assert _guidance_origin_kind(entry) == ""
     rendered = _render_guidance_user_input([entry])
     # 用户插话保持原样，不带会话消息标记。
     assert rendered == "请把输出写到我的目录。"
@@ -59,7 +59,7 @@ def test_user_steering_renders_as_plain_user_text() -> None:
 def test_unknown_origin_kind_rendered_as_host_event_not_user_text() -> None:
     # dev 审阅点 4：origin_kind 非空但不认识时，按宿主事件呈现（来源未知），**不**渲染成用户原话。
     entry = _entry("来源不认识的内容", metadata={"origin_kind": "something_else"})
-    assert _is_session_message_entry(entry) is False
+    assert _guidance_origin_kind(entry) == "something_else"
     rendered = _render_guidance_user_input([entry])
     assert SESSION_MESSAGE_HOST_EVENT_MARKER in rendered
     assert "unknown" in rendered.lower() or "未知" in rendered

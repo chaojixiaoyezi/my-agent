@@ -482,28 +482,33 @@ def _frozen_tool_snapshot(agent: object, request: RuntimeContextRequest) -> obje
     )
 
 
+def _empty_tool_runtime_snapshot(agent: object, request: RuntimeContextRequest):
+    from ...tooling.models import ToolRuntimeSnapshot
+
+    return ToolRuntimeSnapshot(
+        run_id=request.run_id,
+        runtimes=(),
+        available_tool_names=frozenset(),
+        unavailable_tools=(),
+        allowed_tools=(
+            frozenset(request.allowed_tools) if request.allowed_tools is not None else None
+        ),
+        owner_type=str(getattr(agent.tools, "owner_type", "main_agent") or "main_agent"),
+    )
+
+
 def _tool_snapshots_for_run(
     agent: object,
     request: RuntimeContextRequest,
 ) -> tuple[object, object]:
     """Freeze protocol and tools once, before any catalog/context projection."""
 
-    from ...tooling.models import ToolRuntimeSnapshot
     from ..native_tool_protocol import select_tool_protocol
 
     if agent.config.enable_tools:
         runtime_snapshot = _frozen_tool_snapshot(agent, request)
     else:
-        runtime_snapshot = ToolRuntimeSnapshot(
-            run_id=request.run_id,
-            runtimes=(),
-            available_tool_names=frozenset(),
-            unavailable_tools=(),
-            allowed_tools=(
-                frozenset(request.allowed_tools) if request.allowed_tools is not None else None
-            ),
-            owner_type=str(getattr(agent.tools, "owner_type", "main_agent") or "main_agent"),
-        )
+        runtime_snapshot = _empty_tool_runtime_snapshot(agent, request)
     protocol_snapshot = select_tool_protocol(agent, run_id=request.run_id, request_id=request.request_id,
                                              runtime_snapshot=runtime_snapshot)
     return runtime_snapshot, protocol_snapshot
@@ -617,16 +622,7 @@ def _tool_runtime_for_context_bundle(
     try:
         return _frozen_tool_snapshot(agent, request), []
     except Exception as exc:
-        empty = ToolRuntimeSnapshot(
-            run_id=request.run_id,
-            runtimes=(),
-            available_tool_names=frozenset(),
-            unavailable_tools=(),
-            allowed_tools=(
-                frozenset(request.allowed_tools) if request.allowed_tools is not None else None
-            ),
-            owner_type=str(getattr(agent.tools, "owner_type", "main_agent") or "main_agent"),
-        )
+        empty = _empty_tool_runtime_snapshot(agent, request)
         return empty, [
             runtime_error_report(exc, context="main_context_bundle.tool_runtime_snapshot")
         ]

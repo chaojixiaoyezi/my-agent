@@ -28,7 +28,6 @@ from .params import (
     merge_watch_params,
 )
 from .runner_batches import run_dispatch_runner_stage
-from .runner_selection import scoped_runner_tasks
 from .service import (
     update_pending_work_state,
 )
@@ -256,16 +255,10 @@ def _failure_auto_split_settings(agent) -> tuple[bool, int]:
     return enabled, max_depth
 
 
-class _DispatchCollectionBase:
+class SimpleAgentDispatchMixin(_DispatchWatchMixin, _DispatchFailureMixin):
 
     def _collect_dispatch_records(self, ctx: DispatchContext):
         return collect_dispatch_records(self, ctx)
-
-    def _finalize_dispatch(self, params: DispatchParams, records: list):
-        return list(records)
-
-
-class _DispatchReportMixin:
 
     def _build_and_write_report(self, records, execution_plan: DispatchExecutionPlan, *, ctx=None):
         mutate_state = bool(execution_plan.mutate_state)
@@ -273,14 +266,6 @@ class _DispatchReportMixin:
         report = self.subagents.dispatch.write_dispatch_report(report, append_log=mutate_state)
         self._has_pending_work = update_pending_work_state(self, ctx=ctx)
         return report
-
-
-class SimpleAgentDispatchMixin(
-    _DispatchWatchMixin,
-    _DispatchCollectionBase,
-    _DispatchReportMixin,
-    _DispatchFailureMixin,
-):
 
     def dispatch_subagents(
         self,
@@ -338,8 +323,7 @@ def _run_dispatch_from_params(
     records = run_dispatch_runner_stage(agent, ctx=ctx, params=params, records=records)
     records = run_post_runner_capability_followup(agent, (ctx, params, records))
     ctx.records = records
-    records = agent._finalize_dispatch(params, records)
-    return agent._build_and_write_report(records, params.execution_plan, ctx=ctx)
+    return agent._build_and_write_report(list(records), params.execution_plan, ctx=ctx)
 
 
 def _dispatch_params_from_call(
@@ -437,34 +421,6 @@ def _dispatch_context_from_params(
         router=router,
         execution_plan=plan,
     )
-
-
-def _finalize_scoped_tasks(agent, params: DispatchParams) -> list:
-    router = getattr(agent, "capability_router", None)
-    if not isinstance(router, CapabilityRouter):
-        raise RuntimeError("agent capability router is unavailable")
-    ctx = DispatchContext(
-        cfg=CapabilityConfig(),
-        planner=False,
-        runner_instruction="",
-        recovery_mode=params.recovery_mode,
-        max_runners=params.execution_plan.max_runners,
-        limit=params.limit,
-        reviewer=params.reviewer,
-        note=params.note,
-        take_over_by="",
-        locked_files=None,
-        parent_run_id=params.parent_run_id,
-        root_id=params.root_id,
-        include_run_ids=params.include_run_ids,
-        exclude_run_ids=params.exclude_run_ids,
-        background_launch_id="",
-        router=router,
-        execution_plan=params.execution_plan,
-    )
-    from .refs import dispatch_scope_tasks
-
-    return scoped_runner_tasks(dispatch_scope_tasks(agent, ctx), ctx)
 
 
 def _planner_dispatch_overrides(params: DispatchParams, records):

@@ -4,16 +4,9 @@
 from __future__ import annotations
 
 from .plugin_deactivation import deactivate_plugin
+from .plugin_install_tool import plugin_mutation_spec
 from .plugin_installation import PluginInstallationError
-from .tooling.models import (
-    ApprovalPolicy,
-    BaseTool,
-    EffectResolverPolicy,
-    IdempotencyPolicy,
-    ToolHandlerOutcome,
-    ToolModelSpec,
-    ToolRuntimePolicy,
-)
+from .tooling.models import BaseTool, ToolHandlerOutcome
 
 PLUGIN_DISABLE_TOOL = "plugin_disable"
 
@@ -26,14 +19,9 @@ class PluginDisableTool(BaseTool):
     def __init__(self, owner, repository, operation_id, installation, catalog_revision):
         self.owner, self.repository, self.operation_id = owner, repository, operation_id
         self.installation, self.catalog_revision = installation, catalog_revision
-        keys = ("plugin", "catalog_revision", "workspace", "permission_digest")
-        self.model_spec = ToolModelSpec(PLUGIN_DISABLE_TOOL, "停用指定插件并核对其精确资源退出。", {
-            "type": "object", "properties": {key: {"type": "string"} for key in keys},
-            "required": list(keys), "additionalProperties": False,
-        })
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy("mutating"), approval_policy=ApprovalPolicy("never"),
-            idempotency_policy=IdempotencyPolicy("operation"), mutates_workspace=False,
+        self.model_spec, self.runtime_policy = plugin_mutation_spec(
+            PLUGIN_DISABLE_TOOL, "停用指定插件并核对其精确资源退出。",
+            ("plugin", "catalog_revision", "workspace", "permission_digest"),
         )
 
     # LLM: 新停用只控制冻结代次，只投影结构化报告；退出证明随原结果保存后由管理写入口消费，不能跟随新代。

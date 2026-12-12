@@ -671,21 +671,6 @@ def drop_tool_call_pairs(
     ], drop_completed_tool_turns=drop_completed_tool_turns)
 
 
-def drop_tool_call_pairs_at(
-    params: object,
-    positions: Sequence[RetirementEntry],
-    *,
-    drop_completed_tool_turns: bool = False,
-) -> int:
-    """核对位置和四元身份后摘除工具对，忽略已失效的计划记录。"""
-    if not positions:
-        return 0
-    history = native_tool_ir_history(params)
-    requested = set(positions)
-    selected = [entry for entry in tool_pair_retirement_plan(history).entries if entry in requested]
-    return _drop_planned_tool_pairs(history, selected, drop_completed_tool_turns=drop_completed_tool_turns)
-
-
 def _drop_planned_tool_pairs(
     history: list[Any],
     positions: Sequence[RetirementEntry],

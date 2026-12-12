@@ -163,13 +163,6 @@ def _best_effort_control_plane_write(write_fn) -> None:
         return
 
 
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 # LLM: 合并顺序必须保留调用方已有 boundary，再追加宿主账本和当前 run 的精确审批；任何临时批准都不能覆盖原安全范围。
 #   正在运行的安装目录保护最后写入独立键 runtime_install_roots（见 runtime_write_guards），不改原有写入范围。
 # 函数用途: 生成一次工具执行使用的完整结构化边界。

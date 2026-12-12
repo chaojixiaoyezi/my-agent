@@ -15,13 +15,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.create_constraints import (
-    _UNINHERITABLE_ROOT_DIRS,
     _second_layer_work_roots,
 )
 from agent_py_agent.agent.conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_RUNTIME_WORKSPACE_ROOTS_ATTR,
 )
+from agent_py_agent.agent.path_access_policy import UNINHERITABLE_ROOT_DIRS
 
 
 def _agent(*, owner_scope: str = "", owner_home: str = "", cwd: str = "", roots: tuple[str, ...] = ()):
@@ -60,7 +60,7 @@ def test_owner_home_alone_does_not_block_second_layer(tmp_path):
     assert _second_layer_work_roots(agent) == [str(work)]
 
 
-@pytest.mark.parametrize("root", _UNINHERITABLE_ROOT_DIRS)
+@pytest.mark.parametrize("root", UNINHERITABLE_ROOT_DIRS)
 def test_filesystem_root_directories_are_never_inherited(root):
     """根级目录不是工作目录，即使管理员 full-access 也不自动继承。"""
     agent = _agent(owner_scope="", owner_home="", cwd=root)

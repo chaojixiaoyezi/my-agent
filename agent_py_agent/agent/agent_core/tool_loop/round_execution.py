@@ -1136,18 +1136,6 @@ def _effective_parallel_batch_limit(request: ToolRoundExecutionRequest) -> int:
 
 # LLM: 段规划不变，正owner/global额度共享队列；双0仍原段线程池，每项独立Context/SQLite，结果按provider配对。
 # 函数用途: 并发执行一段工具，保留中断回调与原线程身份桥。
-def _execute_parallel_segment(
-    request: ToolRoundExecutionRequest,
-    calls: list[ToolCall],
-    *,
-    start_idx: int,
-    bulkhead: bool = False,
-) -> list[tuple[int, ToolCall, float, ToolExecution]]:
-    return finish_immediate_steps(_execute_parallel_segment_steps(
-        request, calls, start_idx=start_idx, bulkhead=bulkhead, park=False,
-    ))
-
-
 def _execute_parallel_segment_steps(request, calls, *, start_idx, bulkhead, park):
     context = _capture_parallel_thread_context(request.agent)
     scheduler = scheduler_for_agent(request.agent)
@@ -1295,12 +1283,6 @@ def _execute_parallel_call(
 
 # LLM: 串行与批准重试共用单项边界及控制通道；启用等待答复时使用工作线程，并同步工作区晋升。
 # 函数用途: 为一条原执行请求安装可选owner额度和始终复用的独立SQLite作用域。
-def _execute_owned_serial(request, work, *, emit_started=False):
-    return finish_immediate_steps(_execute_owned_serial_steps(
-        request, work, emit_started=emit_started, park=False,
-    ))
-
-
 def _execute_owned_serial_steps(request, work, *, emit_started=False, park, handler_state: list[bool] | None = None):
     started_at = time.monotonic()
 

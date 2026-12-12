@@ -336,10 +336,6 @@ def _runner_selection_record(agent, task, action: str, *, message: str = ""):
     ))
 
 
-def _limited_runner_jobs(agent, pending_runner_jobs: list) -> list:
-    return _runner_job_limits(agent, pending_runner_jobs).allowed_jobs
-
-
 def _runner_job_limits(agent, pending_runner_jobs: list) -> RunnerJobLimitResult:
     _, _, runner_start_rate = resolve_runner_config(agent.config, len(pending_runner_jobs))
     return limit_runner_jobs(

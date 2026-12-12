@@ -1367,16 +1367,6 @@ def _encryption_args(sse: str, kms_key: str) -> dict[str, str]:
     return extra
 
 
-def _file_digest(path: Path) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    size = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-            size += len(chunk)
-    return digest.hexdigest(), size
-
-
 def _owner_file_signature(info):
     return tuple(getattr(info, name) for name in
         ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_mode', 'st_nlink'))

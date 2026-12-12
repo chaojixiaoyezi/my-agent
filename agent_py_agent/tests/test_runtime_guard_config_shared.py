@@ -33,7 +33,6 @@ def test_repeated_success_observation_defaults_and_frozen_overrides():
 
     from agent_py_agent.agent.agent_core.tool_guard.call_guardrail import tool_guardrail_policy
     from agent_py_agent.agent.agent_core.tool_guard.call_guardrail_config import (
-        DEFAULT_REPEATED_SUCCESS_HINT_THRESHOLD_COUNT,
         repeated_success_hint_threshold,
     )
     from agent_py_agent.agent.contracts.gates.tool_guardrail import ToolGuardrailConfig
@@ -44,7 +43,7 @@ def test_repeated_success_observation_defaults_and_frozen_overrides():
 
     default_policy = runtime_guard_policy()
     assert default_policy.values["repeated_success_hint_threshold"] == 5
-    assert DEFAULT_REPEATED_SUCCESS_HINT_THRESHOLD_COUNT == 5
+    assert RuntimeGuardPolicy().repeated_success_hint_threshold == 5
     assert ToolGuardrailConfig().repeated_success_hint_threshold == 5
     params = SimpleNamespace(
         runtime_guard_policy=RuntimeGuardPolicy(repeated_success_hint_threshold=7),
