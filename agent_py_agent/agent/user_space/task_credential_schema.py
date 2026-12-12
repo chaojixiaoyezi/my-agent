@@ -10,6 +10,11 @@ _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
 _FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "proxy-authorization"})
 
 
+ALIAS_HINT = "alias 须以小写字母或数字开头，只用小写字母、数字、点、下划线和连字符，最长 64 个字符"
+EXPIRY_WARNING_HINT = "expiry_warning_seconds 须为 0 到 31536000 的整数秒，或省略使用默认值。"
+TTL_HINT = "ttl_seconds 须为 0 或 60 到 {maximum} 的整数。个人长期使用请保留系统 url，设 access_scope=owner 并省略 ttl_seconds。"
+
+
 class CredentialValidationError(ValueError):
     """仅供宿主公开固定的校验提示，禁止拼接参数值、路径或底层异常正文。"""
 
@@ -63,9 +68,7 @@ def credential_seconds(value: object, *, default: int, maximum: int = 31536000, 
         return 0
     if isinstance(value, bool) or not isinstance(value, int) or not 60 <= value <= maximum:
         if allow_unlimited:
-            raise CredentialValidationError(
-                f"ttl_seconds 须为 0 或 60 到 {maximum} 的整数。个人长期使用请保留系统 url，设 access_scope=owner 并省略 ttl_seconds。"
-            )
+            raise CredentialValidationError(TTL_HINT.format(maximum=maximum))
         raise CredentialValidationError(f"auth_config.session_seconds 须为 60 到 {maximum} 的整数，省略时为 300 秒。")
     return value
 

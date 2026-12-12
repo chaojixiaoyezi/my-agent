@@ -36,7 +36,7 @@ from agent_py_agent.tests.ctxopt_c7_contract_snapshot import (
 # UWave 明确扩展 audit_records 的请求/消息链/工具遥测与分页字段；冻结扩展后的完整合同。
 # M01 review: remember adds only the optional top-level list cursor string (Wave-1 S4 OL-10, f3651653e).
 # M01 review: request_credentials adds optional auth_config.body_encoding json|form plus description text (FC1, fa2e6ebf8).
-# 发卡有效期仍只接受 0 或 60 到 31536000，数值边界单列以保留超界提示。
+# 发卡拒绝新增宿主专用提示，提供方投影不变。有效期仍只接受 0 或 60 到 31536000，数值边界单列以保留超界提示。
 # R3-1 空间凭据池：request_credentials 只新增可选 alias(系统别名)/expiry_warning_seconds，credential_name 说明去掉“本人优先”；其余结构零改。
 _SCHEMA_HASHES = {
     **_SCHEMA_HASHES,
@@ -47,7 +47,7 @@ _SCHEMA_HASHES = {
     'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
     # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
     'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
-    'request_credentials': '9efdd567efc357ab2a7a23340b3a5606ec449dba2376abf2a077c9e7934dc388',
+    'request_credentials': '80e1e94c05116365637f49346e5ef8e1f3612a4047f4c66ae1c2808afcfb1324',
     'update_goal': '390f15d94028bcccbf55e1a7532acc3ad803090bcdd2081f3ba5f259150ed680',
     'package_build': '0272c8997985e250c437530980369f6621b3c412b25e99ed688d46e40c7a209a',
 }

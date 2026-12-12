@@ -33,6 +33,7 @@ from .task_credential_groups import (
     new_credential_access_scope,
 )
 from .task_credential_schema import (
+    EXPIRY_WARNING_HINT,
     CredentialValidationError,
     collection_fields,
     credential_auth_config,
@@ -257,7 +258,7 @@ def request_credential_card(agent, *, url='', authentication='collected', header
     warning_seconds = options.expiry_warning_seconds
     if warning_seconds is not None and (isinstance(warning_seconds, bool) or not isinstance(warning_seconds, int)
                                         or not 0 <= warning_seconds <= 31536000):
-        raise CredentialValidationError('expiry_warning_seconds 须为 0 到 31536000 的整数秒，或省略使用默认值。')
+        raise CredentialValidationError(EXPIRY_WARNING_HINT)
     if options.access_scope == 'owner':
         if owner_identity_from_config(agent.config).owner_kind == 'group':
             raise CredentialValidationError('群来源不能登记个人站点凭据。access_scope=owner 请在个人会话申请，本群共享用 group。')

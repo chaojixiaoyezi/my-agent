@@ -6,10 +6,15 @@ import json
 import logging
 
 from ..capability.runtime_config_reload import capability_config_for_agent
-from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
+from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY, VALIDATION_HINT_KEY
 from ..conversation.host_actor import HostActorError
 from ..conversation.tool_approval_scope import ToolApprovalScopeUnavailable
-from ..user_space.task_credential_schema import CredentialValidationError
+from ..user_space.task_credential_schema import (
+    ALIAS_HINT,
+    EXPIRY_WARNING_HINT,
+    TTL_HINT,
+    CredentialValidationError,
+)
 from ..user_space.task_credential_storage import credential_stage, read_credential_row
 from ..user_space.task_credentials import (
     CredentialCardOptions,
@@ -28,6 +33,8 @@ from .models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
+
+_FIND_CONFLICT_HINT = 'find 按真实 url 查找，请移除 credential_ref。查询原引用保存状态请用 operation=status。'
 
 
 # LLM: 工具始终绑定当前 owner Agent；开关在 capability 配置，运输确认只读宿主记录，失败/取消不能变成完成或聊天凭据收集。
@@ -49,17 +56,17 @@ class RequestCredentialsTool(BaseTool):
             'collection_mode':{'type':'string','enum':['username_password','password'], 'description':'常规账号密码或仅密码使用本项；宿主自动生成相应秘密字段，以及缺失的目标链接、可选名称和备注。'},'header_name':{'type':'string','description':'HTTP认证请求头名称（默认Authorization；如authentication=header时可填X-API-Key等单行头名）。'},'job_id':{'type':'string','description':'可选。绑定当前请求者名下已存在定时监控任务的精确job_id。'},
             'fields':{'type':'array','description':'需要自定义秘密字段时才传；常规账号密码优先使用collection_mode。目标链接、可选名称和备注由宿主表单提供，不要在此重复声明。', 'items':{'type':'object','properties':{'name':{'type':'string','description':'自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。'},'label':{'type':'string','description':'安全输入卡向用户展示的可读字段标题（如API密钥）。'}},'required':['name','label'],'additionalProperties':False}},
             'auth_config':{'type':'object','properties':{'body_encoding':{'type':'string','enum':['json','form'],'default':'json','description':'仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。'}},'description':'可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。'},'ttl_seconds':{
-                # 上下限单列，超界时由通用校验器指出具体边界。区间内仍只允许 0 或至少 60 秒。
+                VALIDATION_HINT_KEY:TTL_HINT.format(maximum=31536000),
                 'type':'integer','minimum':0,'maximum':31536000,'anyOf':[{'maximum':0},{'minimum':60}],
                 'description':'保存后有效秒数为 0 或 60 到 31536000 的整数。0 持续复用到认证拒绝或撤销。个人长期使用请保留 url 和 access_scope=owner，省略 ttl_seconds。不改变填写期限。'},
             'operation':{'type':'string','enum':['request','status','update','configure','revoke','list','find','share'],'description':'凭据操作枚举：request发安全输入卡（缺省默认）、find按真实URL同origin查找可用引用、list列已授权引用、status查credential_ref状态、configure为已存引用绑定认证方案、update更新原引用、share共享本人旧群卡、revoke撤销引用。'},'credential_ref':{'type':'string','description':'宿主返回的不透明引用，不是账号、密码或其它内容；查询原卡保存状态用status。find不能携带本字段。'},
             'credential_name':{'type':'string','description':'find可选名称筛选；名称只是查找元数据，不能扩大权限。'},
-            'alias':{'type':'string','pattern':'^[a-z0-9][a-z0-9._-]{0,63}$','description':'request/update可选系统别名（如ops-log-portal），任务可用credential_target按别名复用本空间凭据。'},
-            'expiry_warning_seconds':{'type':'integer','minimum':0,'maximum':31536000,'description':'可选：到期前多少秒提醒本空间管理员。'},
+            'alias':{VALIDATION_HINT_KEY:ALIAS_HINT,'type':'string','pattern':'^[a-z0-9][a-z0-9._-]{0,63}$','description':'request/update可选系统别名（如ops-log-portal），任务可用credential_target按别名复用本空间凭据。'},
+            'expiry_warning_seconds':{VALIDATION_HINT_KEY:EXPIRY_WARNING_HINT,'type':'integer','minimum':0,'maximum':31536000,'description':'可选：到期前多少秒提醒本空间管理员。'},
             'access_scope':{'type':'string','enum':['owner','group','task'],'description':'新卡使用范围；省略由原宿主决定：个人来源绑定URL时默认owner（本人跨任务同站点复用，无URL时为task），群新卡默认group本群共享。个人来源不能选group。'}},
             'anyOf':[
                 {'properties':{'operation':{'enum':['list']}},'required':['operation']},
-                {'properties':{'operation':{'enum':['find']},'url':{'minLength':1},'credential_ref':{'type':'string'}},'required':['operation','url'],EXCLUSIVE_ARGUMENT_GROUPS_KEY:[['url','credential_ref']]},
+                {'properties':{'operation':{'enum':['find']},'url':{'minLength':1},'credential_ref':{'type':'string'}},'required':['operation','url'],EXCLUSIVE_ARGUMENT_GROUPS_KEY:[['url','credential_ref']],VALIDATION_HINT_KEY:_FIND_CONFLICT_HINT},
                 {'properties':{'operation':{'enum':['request']}},'required':[]},
                 {'properties':{'operation':{'enum':['update']}},'required':['operation','credential_ref']},
                 {'properties':{'operation':{'enum':['configure']}},'required':['operation','credential_ref','authentication']},
@@ -161,7 +168,7 @@ def _invalid_operation_arguments(operation, params):
             diagnostic={'exception_type': 'ValueError'})
     if operation == 'find' and 'credential_ref' in params:
         return _credential_error('TOOL_INVALID_ARGUMENTS',
-            'find 按真实 URL 发现，不能同时携带 credential_ref；查询原引用保存状态请用 operation=status。')
+            _FIND_CONFLICT_HINT)
     required = ('credential_ref',) if operation in {'status', 'revoke', 'configure', 'share'} else ()
     if operation == 'configure':
         required += ('authentication',)
