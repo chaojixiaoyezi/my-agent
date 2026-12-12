@@ -90,6 +90,8 @@ class AutomaticStorageUpgrade:
                 if self._advance_owner(self._current_owner, is_idle):
                     self._current_owner = None
                     self._store_progress.clear()
+                    if not self._pass_finished and stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
+                        return
             except Exception as error:
                 _LOGGER.warning("STORAGE_AUTO_UPGRADE_DEFERRED error_type=%s", type(error).__name__)
                 if "selected" in self._store_progress:
@@ -100,6 +102,7 @@ class AutomaticStorageUpgrade:
                 stop_event.wait(self.idle_seconds)
 
     def _advance_owner(self, owner, is_idle) -> bool:
+        from ..local_storage.cold_segment_engine import IdleStorageScan
         from ..local_storage.maintenance import LOCAL_STORE_VACUUM_FREE_PERCENT
         from ..local_storage.shadow_rebuild import (
             SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS,
@@ -108,15 +111,21 @@ class AutomaticStorageUpgrade:
             recover_interrupted_shadow_rebuild,
         )
         from ..runtime_db.operation_index_maintenance import advance_owner_operation_created_index
+        from ..runtime_db.schema import runtime_db_path
 
         config = self.agent.config
         progress = self._store_progress
         if not is_idle():
             return False
         if not progress.get("runtime_index_checked"):
-            if getattr(config, "runtime_db_operation_index_budget_ms", 0) > 0:
-                result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
-                self._report(owner, "runtime_index", result)
+            budget = getattr(config, "runtime_db_operation_index_budget_ms", 0)
+            if budget > 0:
+                scan = IdleStorageScan(runtime_db_path(owner), "runtime_index", budget)
+                if not scan.unchanged(time.time()):
+                    result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
+                    self._report(owner, "runtime_index", result)
+                    if result.get("status") == "already_present":
+                        scan.remember()
             progress["runtime_index_checked"] = True
         if not is_idle():
             return False
@@ -140,7 +149,9 @@ class AutomaticStorageUpgrade:
                 if recovery.get("outcome") == "recovery_pending":
                     return self._finish_store()
             budget = getattr(config, "local_store_shadow_rebuild_budget_seconds", 0)
-            if budget > 0:
+            # 只跳过未变化的库判定；切换恢复与有时间条件的备份到期照常检查。
+            scan = IdleStorageScan(db, "local_shadow", files, budget)
+            if budget > 0 and not scan.unchanged(time.time()):
                 if not is_idle():
                     return False
                 result = automatic_shadow_rebuild_step(
@@ -157,6 +168,11 @@ class AutomaticStorageUpgrade:
                     ),
                 )
                 self._report(owner, "local_shadow", result)
+                if result.get("reason") in {
+                    "shadow_background_below_size", "shadow_background_not_legacy",
+                    "shadow_background_below_free_page_ratio",
+                }:
+                    scan.remember()
             progress["backup_cursor"] = {}
 
         if not is_idle():

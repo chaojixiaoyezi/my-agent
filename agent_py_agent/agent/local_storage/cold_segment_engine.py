@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import stat
+import threading
+import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -35,6 +38,88 @@ def write_frame_chunks(stream: BinaryIO, chunks: Iterable[bytes]) -> None:
 
 def file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
+
+
+_idle_scans = threading.local()
+
+
+class IdleStorageScan:
+    """只复用本线程单片核完的来源。过大、跨片、争用或出错均继续走原扫描。
+
+    stat 身份（设备、inode、大小、mtime/ctime 纳秒、链接数）只证明“看起来没变”：6.13 前的 ext4 按 jiffy
+    粗粒度记时，同一时钟格内的同尺寸改写（如 WAL 重置后覆盖帧）或目录新增可能不改身份，删后复用的 inode
+    落在同一格时也一样；APFS 为纳秒粒度。故命中从不延长 1 小时单调复查，到期删除时刻另行失效，误判最多
+    把一次需要的扫描推迟到该复查。键与路径都存字符串，按本线程总路径数封顶，最坏只占数 MB。
+    """
+
+    max_paths, max_proofs, max_proof_paths, audit_seconds = 4096, 1024, 64, 3600.0
+
+    def __init__(self, index: Path, *policy):
+        policy = tuple(os.fspath(part) if isinstance(part, os.PathLike) else part for part in policy)
+        self.key = (os.fspath(Path(index).absolute()), policy)
+        self.stamps: dict[str, tuple | None] = {}
+        self.valid = True
+        self.state = vars(_idle_scans)
+        self.cache = self.state.setdefault("entries", {})
+        self.state.setdefault("paths", 0)
+
+    def unchanged(self, now: float) -> bool:
+        previous = self.cache.pop(self.key, None)
+        if previous is not None:
+            self.state["paths"] -= len(previous[2])
+            audit, due, stamps = previous
+            try:
+                if (time.monotonic() < audit and now < due
+                        and all(self._stamp(path) == stamp for path, stamp in stamps)):
+                    self._store(previous)
+                    return True
+            except OSError:
+                pass
+        for suffix in ("", "-wal", "-journal"):
+            self.watch(self.key[0] + suffix)
+        return False
+
+    @staticmethod
+    def _stamp(path: str):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise OSError("存储源类型不可复用")
+        return file_stamp(info)
+
+    def watch(self, path: Path | str, *, parent_tracked=False):
+        path = os.fspath(path)
+        if not self.valid or path in self.stamps:
+            return
+        try:
+            stamp = self._stamp(path)
+        except OSError:
+            self.valid = False
+            return
+        # 不存在的分片由父目录代次覆盖，避免每拍为每个 owner 重查 256 个空目录。
+        if stamp is None and parent_tracked:
+            return
+        if len(self.stamps) >= self.max_proof_paths:
+            self.valid = False
+            return
+        self.stamps[path] = stamp
+
+    def remember(self, due: float = float("inf")):
+        if self.valid:
+            self._store((time.monotonic() + self.audit_seconds, due, tuple(self.stamps.items())))
+
+    def _store(self, proof) -> None:
+        cache, size = self.cache, len(proof[2])
+        while cache and (len(cache) >= self.max_proofs or self.state["paths"] + size > self.max_paths):
+            oldest = next(iter(cache))
+            if cache[oldest][0] > time.monotonic():
+                # 满载时不挤掉仍在复查期内的证明：轮转访问超出容量也保住已有命中，过期证明再让位。
+                return
+            self.state["paths"] -= len(cache.pop(oldest)[2])
+        cache[self.key] = proof
+        self.state["paths"] += size
 
 
 def unlink_verified_leaf(

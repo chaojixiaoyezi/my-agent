@@ -3176,7 +3176,6 @@ class _GatewayStorageMigrationController:
         self._owner_slot = 0
         self._owner_yielded = False
         self._pass_progress = False
-        self._pass_scan_progress = False
         self._pack_pause = 0.0
         self._quiet_slot = False
         self._host_next_at = 0.0
@@ -3437,7 +3436,6 @@ class _GatewayStorageMigrationController:
             self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
         self._quiet_slot = receipt.get("complete") is True and not (packed_or_unlinked or errors or failure)
         self._pass_progress |= packed_or_unlinked
-        self._pass_scan_progress |= partial_scan
         return receipt.get("complete") is False and (packed_or_unlinked or partial_scan)
 
     def _cpu_pause(self, wall: float, cpu: float) -> float:
@@ -3449,11 +3447,9 @@ class _GatewayStorageMigrationController:
         self._owner_pass_end = False
         self._host_started_in_pass = False
         self._quiet_slot = False
-        progressed = self._pass_progress or self._pass_scan_progress
-        if self._pass_scan_progress and not self._pass_progress:
-            # 仅检查项有继续点，按一个片间隔接续，避免反复遇到保护记录时空转。
-            self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
-        self._pass_progress = self._pass_scan_progress = False
+        # 续点已落盘，跨 owner 一轮只有实际归档、合包或回收才需要快续。
+        progressed = self._pass_progress
+        self._pass_progress = False
         return progressed
 
 
@@ -3629,13 +3625,17 @@ class _BackgroundOwnerPlannerMixin:
             signatures.append((str(path), stamp))
         if not signatures:
             return None
+        return tuple(signatures), self._owner_activity(scheduler)
+
+    def _owner_activity(self, scheduler):
         registry, activity = getattr(self, "_registry", None), 0.0
         if registry is not None and hasattr(registry, "_recorded_at"):
+            agent = scheduler.runtime.agent
             owner = owner_identity_from_config(agent.config)
             with registry._lock:
                 stamps = getattr(registry, "_activity_at", registry._recorded_at)
                 activity = stamps.get((owner.provider, owner.owner_kind, owner.owner_id), 0.0)
-        return tuple(signatures), activity
+        return activity
 
     # LLM: 0/非法配置或未知来源维持每拍规划；活动、新代次、已到点或条件型重试才清零，普通冷却及表内旧身份不算新活动。
     # 函数用途: 决定这个owner能否等待下一次空闲规划截止点。
@@ -3648,10 +3648,21 @@ class _BackgroundOwnerPlannerMixin:
         except (TypeError, ValueError):
             cap = 0.0
         cap = cap if math.isfinite(cap) and cap > 0 else 0.0
+        now = time.monotonic()
+        probes = self.__dict__.setdefault("_owner_signature_probes", {})
+        previous = signatures.get(key)
+        wake = getattr(self, "_wake_event", None)
+        retry_due = self._lane_retry.count(str(key)) > len(self._lane_retry.cooling(str(key)))
+        # 只合并退避期间的磁盘探测。登记本活动、进程内唤醒和普通重试到点仍逐拍检查。
+        if (cap and not active and not retry_due and previous is not None
+                and now < checks.get(key, 0.0) and now < probes.get(key, 0.0)
+                and not (wake is not None and wake.is_set())
+                and self._owner_activity(scheduler) == previous[1]):
+            return True, cap, previous, False
         signature = self._owner_planner_signature(scheduler) if cap else None
-        changed = key in signatures and signatures[key] != signature
-        reset = (active or changed or not cap or signature is None
-                 or self._lane_retry.count(str(key)) > len(self._lane_retry.cooling(str(key))))
+        probes[key] = now + 2.0
+        changed = key in signatures and previous != signature
+        reset = active or changed or not cap or signature is None or retry_due
         if reset:
             streaks[key], checks[key] = 0, 0.0
         wait = not reset and time.monotonic() < checks.get(key, 0.0)
@@ -3667,7 +3678,7 @@ class _BackgroundOwnerPlannerMixin:
         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
         home = getattr(agent, "home_paths", None)
         root = getattr(getattr(store, "storage", None), "root", None)
-        if root is not None and getattr(home, "owner_home_dir", None) and getattr(home, "owner_id", None) and not cooling:
+        if root is not None and getattr(home, "owner_home_dir", None) and getattr(home, "owner_id", None) and (paged or not cooling):
             complete, has_signals, due = _commit_gateway_background(
                 getattr(self, "_shutdown_control", None),
                 lambda: owner_wake_schedule(home.owner_home_dir, home.owner_id, root),
@@ -3681,7 +3692,7 @@ class _BackgroundOwnerPlannerMixin:
                 #   判过，此刻都不可运行，保持封顶指数退避；退避到期（不超过 cap）后的下一次规划重新判定。
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
         if paged:
-            # 不为计算空闲节拍再次全读旧 Wake/Pending；日程覆盖未知或有冷却车道（未查日程）时按原快节拍重试。
+            # 不为计算空闲节拍再次全读旧 Wake/Pending；日程覆盖未知时按原快节拍重试。
             return 0.0
         wakes = getattr(store, "wakes", None)
         pending = getattr(wakes, "pending", None)
@@ -3782,6 +3793,7 @@ class _BackgroundOwnerPlannerMixin:
             getattr(self, "_owner_idle_streaks", {}),
             getattr(self, "_owner_next_check_at", {}),
             getattr(self, "_owner_plan_signatures", {}),
+            getattr(self, "_owner_signature_probes", {}),
         ):
             for key in tuple(state):
                 if key not in owner_keys:
@@ -4006,6 +4018,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 cooling = self._lane_retry.cooling(str(owner_key))
                 idle = not set(ready) - cooling
                 delay = min(cap, 0.5 * (2 ** min(streak, 5))) if not reset and idle else 0.0
+                if delay and cooling:
+                    retry_at = self._lane_retry.cooling_deadline(str(owner_key), cooling)
+                    delay = min(delay, max(0.0, retry_at - planned_mono))
                 incomplete = getattr(scheduler, "gateway_ready_planning_incomplete", None)
                 if delay and time.monotonic() < deadline:
                     if callable(incomplete) and incomplete():
@@ -4545,6 +4560,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             return
         if hints is not None:
             self._wake_event.clear()
+            # 发现先消费事件，尚未轮到的 owner 也必须在下次访问时重新探测。
+            getattr(self, "_owner_signature_probes", {}).clear()
         owners_dir = getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None)
         if not owners_dir:
             self._next_wake_rescan_at = now + self._wake_rescan_interval

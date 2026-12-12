@@ -37,6 +37,7 @@ from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import ensure_private_sqlite_birth
 from ..local_storage.cold_segment_engine import (
+    IdleStorageScan,
     encode_json_frame,
     file_stamp,
     restore_missing_copy,
@@ -626,7 +627,7 @@ def _append(home, db, digest, data, now, bucket, max_bytes, legacy, *, deadline=
         _refresh_index_busy_timeout(db, deadline)
 
 
-def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy, deadline=None):
+def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy, deadline=None, scan=None):
     if sha256_hex(data) != digest:
         raise ValueError("工具结果源文件摘要不一致")
     _refresh_index_busy_timeout(db, deadline)
@@ -634,6 +635,8 @@ def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy, deadline=N
                      (digest,)).fetchone()
     if row is not None:
         try:
+            if scan is not None:
+                scan.watch(home.joinpath(*_segment_parts(row["segment"])))
             _read_row(home, row)
         except (FileNotFoundError, DamagedFrame):
             pass
@@ -706,8 +709,9 @@ def _locked_source(home, digest):
         yield source
 
 
-def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts, *, deadline):
+def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts, *, deadline, scan):
     label = f"{shard:02x}"
+    scan.watch(home.joinpath(*ROOT, label), parent_tracked=True)
     try:
         names, cursor, done = directory_page(home, (*ROOT, label), cursor, 1, require_dir_fd=False)
     except OSError:
@@ -720,9 +724,10 @@ def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts, *, deadlin
             continue
         try:
             with _locked_source(home, digest) as source:
+                scan.watch(home.joinpath(*legacy_parts(digest)))
                 data = source.read()
                 with _try_file_lock(home, (*SEGMENTS, "writer.lock"), _WriterBusy):
-                    fresh = _store(home, db, digest, data, now, bucket, max_bytes, legacy=True, deadline=deadline)
+                    fresh = _store(home, db, digest, data, now, bucket, max_bytes, legacy=True, deadline=deadline, scan=scan)
             facts["packed"] += fresh
         except _WriterBusy:
             raise
@@ -768,12 +773,12 @@ def _remove_due(home, db, row, unlink_guard, *, deadline):
         return True
 
 
-def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline):
-    # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进。
+def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, skip=""):
+    # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进；skip 分片正在枚举时不删。
     _refresh_index_busy_timeout(db, deadline)
     row = db.execute("SELECT * FROM blobs WHERE legacy_at<=? AND packed_at<=? AND (legacy_at,sha256)>(?,?) "
-                     "ORDER BY legacy_at,sha256 LIMIT 1", (cutoff, cutoff, cursor.get("at", -1e100),
-                                                          cursor.get("digest", ""))).fetchone()
+                     "AND substr(sha256,1,2)<>? ORDER BY legacy_at,sha256 LIMIT 1",
+                     (cutoff, cutoff, cursor.get("at", -1e100), cursor.get("digest", ""), skip)).fetchone()
     if row is None:
         return None
     facts["scanned"] += 1
@@ -822,23 +827,39 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
         return {**facts, "complete": True}
     if max_entries <= 0 or max_ms <= 0:
         return facts
+    scan = IdleStorageScan(home.joinpath(*SEGMENTS, "index.sqlite3"), unlink_grace_seconds, allow_unlink)
+    if scan.unchanged(now):
+        return {**facts, "complete": True}
+    scan.watch(home.joinpath(*ROOT))
     try:
         with locked_private_directory(home, relative_parts=SEGMENTS, lock_name="migration.lock", wait_check=check):
             with segment_lock(home, check), _index(home, write=True, deadline=deadline) as db:
                 _refresh_index_busy_timeout(db, deadline)
-                with db:
-                    db.execute("INSERT INTO migration VALUES(1,0,'{}',?) ON CONFLICT(id) DO UPDATE "
-                               "SET grace=excluded.grace WHERE grace!=excluded.grace", (unlink_grace_seconds,))
+                row = db.execute("SELECT shard,cursor,grace FROM migration WHERE id=1").fetchone()
+                if row is None or row["grace"] != unlink_grace_seconds:
                     _refresh_index_busy_timeout(db, deadline)
-                _refresh_index_busy_timeout(db, deadline)
-                row = db.execute("SELECT shard,cursor FROM migration WHERE id=1").fetchone()
-            shard, cursor = (row[0], json.loads(row[1])) if row else (0, {})
+                    with db:
+                        db.execute("INSERT INTO migration VALUES(1,0,'{}',?) ON CONFLICT(id) DO UPDATE "
+                                   "SET grace=excluded.grace", (unlink_grace_seconds,))
+                        _refresh_index_busy_timeout(db, deadline)
+            start = (row[0], row[1]) if row else (0, "{}")
+            shard, cursor = start[0], json.loads(start[1])
+            scan.valid &= start == (0, "{}")
             with _index(home, write=True, deadline=deadline) as db:
+                # 到期旧件不等整轮发现扫完：每片先用至多一半条数与时长删一页，发现总留另一半，不会饿死；
+                # 发现游标停在分片中途时不删该分片，免得移动其目录枚举偏移。
+                due = {} if allow_unlink and shard < 256 and max_entries > 1 else None
+                due_until = (time.monotonic() + deadline) / 2
+                skip = f"{shard:02x}" if cursor else ""
                 while facts["scanned"] < max_entries and time.monotonic() < deadline:
                     try:
-                        if shard < 256:
+                        if due is not None and facts["scanned"] < max_entries // 2 and time.monotonic() < due_until:
+                            due = _expire(home, db, due, now - unlink_grace_seconds, facts, unlink_guard,
+                                          deadline=deadline, skip=skip)
+                        elif shard < 256:
+                            due = None
                             shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts,
-                                                      deadline=deadline)
+                                                      deadline=deadline, scan=scan)
                         else:
                             cursor = (_expire(home, db, cursor, now - unlink_grace_seconds, facts, unlink_guard,
                                               deadline=deadline)
@@ -856,10 +877,18 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                         facts["deferred_reason"] = "busy"
                         break
                 # 切片到期也尝试发表已完成的游标，超预算时无等待。
-                _refresh_index_busy_timeout(db, deadline)
-                with db:
-                    db.execute("UPDATE migration SET shard=?,cursor=? WHERE id=1", (shard, json.dumps(cursor)))
+                saved = shard, json.dumps(cursor)
+                if saved != start:
                     _refresh_index_busy_timeout(db, deadline)
+                    with db:
+                        db.execute("UPDATE migration SET shard=?,cursor=? WHERE id=1", saved)
+                        _refresh_index_busy_timeout(db, deadline)
+                elif scan.valid and facts["complete"] and not (facts["packed"] or facts["skipped"] or facts["unlinked"]):
+                    # legacy_at 不晚于有效删除基准，提前复查也不能越过删除门。
+                    _refresh_index_busy_timeout(db, deadline)
+                    first = db.execute("SELECT legacy_at FROM blobs WHERE legacy_at IS NOT NULL "
+                                       "ORDER BY legacy_at,sha256 LIMIT 1").fetchone()
+                    scan.remember(first[0] + unlink_grace_seconds if first else math.inf)
     except TimeoutError:
         facts.update(complete=False, deferred_reason="budget_exhausted")
     except _ERRORS as exc:

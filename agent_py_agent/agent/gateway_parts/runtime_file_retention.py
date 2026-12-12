@@ -1683,10 +1683,11 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         with _segment_index(paths, write=True, deadline=deadline) as db, locked_json_path(
             paths.root / "archive" / "terminal-segment-scan", blocking=False,
         ):
-            with db:
-                db.execute("INSERT INTO policy VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET "
-                           "period=excluded.period,max_bytes=excluded.max_bytes WHERE "
-                           "period<>excluded.period OR max_bytes<>excluded.max_bytes", (period, max_bytes))
+            policy = db.execute("SELECT period,max_bytes FROM policy WHERE id=1").fetchone()
+            if policy != (period, max_bytes):
+                with db:
+                    db.execute("INSERT INTO policy VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET "
+                               "period=excluded.period,max_bytes=excluded.max_bytes", (period, max_bytes))
             existing = db.execute("SELECT state FROM scan WHERE id=1").fetchone()
             state = json.loads(existing[0]) if existing else {}
             idx = state.get("directory", 0)
@@ -1837,9 +1838,14 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                         result["errors"].append({"path": f"{directory}/{name}", "reason": type(exc).__name__})
             state = dict(directory=idx, cursor=cursor, pending=pending, finished=finished,
                          cohort_after=cohort_after, seed_after=seed_after, replay_pending=replay["pending"],
-                         replay_time=replay_time, replay_ready=replay_ready)
-            with db:
-                db.execute("INSERT OR REPLACE INTO scan VALUES(1,?)", (json.dumps(state),))
+                         replay_ready=replay_ready)
+            # 时间只属于未发表的回放批次。空队列不能让每次安静扫描都重写游标。
+            if replay["pending"]:
+                state["replay_time"] = replay_time
+            saved = json.dumps(state)
+            if not existing or existing[0] != saved:
+                with db:
+                    db.execute("INSERT OR REPLACE INTO scan VALUES(1,?)", (saved,))
     except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
         result["errors"].append({"path": _INDEX, "reason": type(exc).__name__})
     return result

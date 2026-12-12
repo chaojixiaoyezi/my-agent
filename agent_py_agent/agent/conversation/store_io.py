@@ -32,6 +32,7 @@ from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS, open_budgeted_sqlite
 from ..local_storage.cold_segment_engine import (
+    IdleStorageScan,
     scan_segments,
     scan_tree_step,
     segment_name,
@@ -1821,10 +1822,15 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
         result['errors'][reason] = result['errors'].get(reason, 0) + 1
         result['skipped'] += 1
 
+    scan = IdleStorageScan(root / 'segments' / _INDEX, unlink_grace_seconds, allow_unlink)
+    if scan.unchanged(now):
+        return {**result, 'complete': True}
     deadline = _SLICE_END.set(end)
     try:
+        initialized = False
         try:
             with _database(root) as db:
+                initialized = bool(db.execute('PRAGMA user_version').fetchone()[0])
                 vacuum = db.execute('SELECT 1 FROM vacuum_due WHERE retry<=? LIMIT 1', (time.time(),)).fetchone()
                 has_spill = db.execute('SELECT 1 FROM spill_cleanup WHERE retry<=? LIMIT 1', (time.time(),)).fetchone()
             if vacuum:
@@ -1839,8 +1845,9 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
         except FileNotFoundError:
             result['complete'] = True
             return result
-        with _database(root, write=True, timeout=0) as db:
+        with _database(root, write=not initialized, timeout=0) as db:
             start = db.execute("SELECT value FROM cursors WHERE key='scan'").fetchone()
+            scan.valid &= initialized and not (start and start[0])
             due = _due_sources(db, now - unlink_grace_seconds, now, max(1, max_entries // 2)) if allow_unlink else ()
         if due:
             _unlink_page(root, due, now, end, result, skipped, unlink_guard)
@@ -1856,10 +1863,12 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
                 if queued:
                     parts, cost = tuple(queued.pop()), 1
                 else:
+                    scan.watch(root.joinpath(*frames[-1][0]))
                     parts, cost = _scan_entry(root, frames, max_entries - result['visited'])
                 result['visited'] += cost
                 if parts:
                     try:
+                        scan.watch(root.joinpath(*parts))
                         record = _snapshot_source(root, parts, lookup, now)
                         if record is not None:
                             page.append(record)
@@ -1874,14 +1883,21 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
             result['packed'] += _publish_page(root, page, period, max_bytes or DEFAULT_MAX_BYTES,
                                                skipped=skipped, deferred=deferred)
             queued.extend(reversed(deferred))
-        with _database(root, write=True, timeout=0) as db:
+        saved = json.dumps(state, separators=(',', ':')) if frames or queued else ''
+        changed = saved != (start[0] if start else '')
+        with _database(root, write=changed, timeout=0) as db:
             current = db.execute("SELECT value FROM cursors WHERE key='scan'").fetchone()
             if current == start:
-                saved = json.dumps(state, separators=(',', ':')) if frames or queued else ''
-                if start != (saved,):
+                if changed:
                     db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?)', ('scan', saved))
                 result['complete'] = not frames and not queued and (
                     not allow_unlink or not _due_sources(db, now - unlink_grace_seconds, now, 1))
+                if (scan.valid and result['complete'] and not (due or page or result['skipped'])
+                        and not db.execute('SELECT 1 FROM vacuum_due LIMIT 1').fetchone()
+                        and not db.execute('SELECT 1 FROM spill_cleanup LIMIT 1').fetchone()
+                        and not db.execute('SELECT 1 FROM pending WHERE retry>0 LIMIT 1').fetchone()):
+                    first = db.execute('SELECT packed FROM pending WHERE retry=0 ORDER BY packed,path LIMIT 1').fetchone()
+                    scan.remember(first[0] + unlink_grace_seconds if first else math.inf)
     except _ERRORS as exc:
         skipped(exc)
     finally:

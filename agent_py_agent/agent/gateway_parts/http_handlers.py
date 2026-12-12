@@ -430,9 +430,10 @@ def _status_counts_view(server) -> ReadView:
     with _STATUS_COUNT_VIEWS_LOCK:
         view = getattr(server, "status_request_counts_view", None)
         if view is None:
+            # 计数只取 inbox/processing 的目录项，两目录的 stamp 覆盖全部构建输入。
             view = server.status_request_counts_view = register_gateway_read_view(server.paths, ReadView(
                 "status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
-                export_dir=server.paths.root / "read_views"))
+                export_dir=server.paths.root / "read_views", stamp_covers_build=True))
         return view
 
 
