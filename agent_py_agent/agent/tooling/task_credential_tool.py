@@ -101,8 +101,12 @@ class RequestCredentialsTool(BaseTool):
                     **({'access_scope': params['access_scope']} if 'access_scope' in params else {})))
             row = read_credential_row(credential_path(self.agent.home_paths.owner_home_dir, reference),
                 stage='result_read', effect_outcome='unknown')
-            if not all(key in row for key in ('origin', 'status', 'expires_at')) or (row.get('status') == 'pending' and not row.get('input_id')):
-                raise CredentialInputError('CREDENTIAL_RECORD_INVALID', '已发送卡片的原记录不可读取，请先核对原操作。',
+            missing = [key for key in ('origin', 'status', 'expires_at') if key not in row]
+            if row.get('status') == 'pending' and not row.get('input_id'):
+                missing.append('input_id')
+            if missing:
+                raise CredentialInputError('CREDENTIAL_RECORD_INVALID',
+                    f'发卡后读取的记录缺少 {"、".join(missing)}，请先核对原操作，勿重复发卡。',
                     stage='result_read', effect_outcome='unknown')
             result = {'credential_ref': reference, 'origin': row['origin'], 'status': row['status'], 'expires_at': row.get('ready_expires_at', row['expires_at']),
                 'authentication': row.get('authentication', 'collected'),
