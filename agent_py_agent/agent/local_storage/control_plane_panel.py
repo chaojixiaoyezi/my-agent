@@ -18,9 +18,9 @@ class LocalStoreSharedProgressPanelMixin:
             rollup=runtime.report.rollup,
             runs=runs,
             blocked_runs=_blocked_runs(runs),
-            inheritance_manifest_refs=_inheritance_manifest_refs(runs),
-            failure_handoff_refs=_failure_handoff_refs(runs),
-            takeover_readiness_refs=_takeover_readiness_refs(runs),
+            inheritance_manifest_refs=_unique_metadata_refs(runs, "inheritance_manifest_ref"),
+            failure_handoff_refs=_unique_metadata_refs(runs, "failure_handoff_ref"),
+            takeover_readiness_refs=_unique_metadata_refs(runs, "takeover_readiness_ref"),
             warnings=list(runtime.warnings),
         )
 
@@ -29,28 +29,10 @@ def _blocked_runs(runs: list[AgentRunRecord]) -> list[AgentRunRecord]:
     return [run for run in runs if run.status in _BLOCKED_STATUSES]
 
 
-def _inheritance_manifest_refs(runs: list[AgentRunRecord]) -> list[str]:
+def _unique_metadata_refs(runs: list[AgentRunRecord], key: str) -> list[str]:
     refs: list[str] = []
     for run in runs:
-        ref = str(run.metadata.get("inheritance_manifest_ref") or "")
-        if ref and ref not in refs:
-            refs.append(ref)
-    return refs
-
-
-def _failure_handoff_refs(runs: list[AgentRunRecord]) -> list[str]:
-    refs: list[str] = []
-    for run in runs:
-        ref = str(run.metadata.get("failure_handoff_ref") or "")
-        if ref and ref not in refs:
-            refs.append(ref)
-    return refs
-
-
-def _takeover_readiness_refs(runs: list[AgentRunRecord]) -> list[str]:
-    refs: list[str] = []
-    for run in runs:
-        ref = str(run.metadata.get("takeover_readiness_ref") or "")
+        ref = str(run.metadata.get(key) or "")
         if ref and ref not in refs:
             refs.append(ref)
     return refs

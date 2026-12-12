@@ -9,6 +9,10 @@ from ...common.json_io import (
     locked_json_path,
     write_private_text_file_atomic,
 )
+from ..compact_state_run_intent import (
+    compaction_state_payload,
+    positive_int,
+)
 
 """non-destructive memory compact apply records.
 
@@ -409,7 +413,7 @@ def apply_bundle_payload(
         "refs": dict(payload.get("refs", compact_apply_refs(paths))),
         "lineage": dict(payload.get("lineage", {})),
         "main_context_bundle_match": dict(payload.get("main_context_bundle_match", {})),
-        "compaction_state": _compaction_state_summary(payload.get("compaction_state", {})),
+        "compaction_state": compaction_state_payload(payload.get("compaction_state", {})),
         "restore_refs_summary": restore_refs_summary(restore_refs),
         "work_state_summary": work_state_summary(work_state),
         "resume_focus": _resume_focus_summary(work_state),
@@ -432,7 +436,7 @@ def ledger_record(payload: dict[str, Any]) -> dict[str, Any]:
         "scope": payload["scope"],
         "refs": payload["refs"],
         "lineage": dict(payload.get("lineage", {})),
-        "compaction_state": _compaction_state_summary(payload.get("compaction_state", {})),
+        "compaction_state": compaction_state_payload(payload.get("compaction_state", {})),
         "main_context_bundle_match": dict(payload.get("main_context_bundle_match", {})),
         "created_at": payload["created_at"],
         "content_preserved": payload["content_preserved"],
@@ -467,7 +471,7 @@ def build_compact_apply_lineage(request: CompactApplyLineageRequest) -> dict[str
     with closing(_committed_scope_records(request.ledger_path, request.run_scope_id)) as records:
         previous = next(records, {})
     previous_lineage = previous.get("lineage", {}) if isinstance(previous.get("lineage"), dict) else {}
-    previous_cycle = _positive_int(previous_lineage.get("cycle_index"))
+    previous_cycle = positive_int(previous_lineage.get("cycle_index"))
     if previous and previous_cycle == 0:
         previous_cycle = sum(1 for _ in _committed_scope_records(request.ledger_path, request.run_scope_id))
     refs = previous.get("refs", {}) if isinstance(previous.get("refs"), dict) else {}
@@ -638,20 +642,6 @@ def _file_refs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return refs
 
 
-def _compaction_state_summary(value: Any) -> dict[str, Any]:
-    state = value if isinstance(value, dict) else {}
-    work = state.get("work", {}) if isinstance(state.get("work"), dict) else {}
-    return {
-        "compact_id": str(state.get("compact_id") or ""),
-        "compact_index": int(state.get("compact_index", 0) or 0),
-        "previous_compact_id": str(state.get("previous_compact_id") or ""),
-        "handoff_summary_ref": str(state.get("handoff_summary_ref") or ""),
-        "previous_handoff_summary_ref": str(state.get("previous_handoff_summary_ref") or ""),
-        "goal": str(work.get("goal") or ""),
-        "next_step": str(work.get("next_step") or ""),
-    }
-
-
 def _restore_steps() -> list[str]:
     return [
         "continue from resume_focus.next_action or work_state_summary first",
@@ -804,14 +794,6 @@ def _open_compact_file(root: Path, parts: tuple[str, ...]) -> Iterator[BinaryIO]
         if not os.path.samestat(before, os.fstat(handle.fileno())):
             raise NoFollowPathError("compact file changed during open")
         yield handle
-
-
-def _positive_int(value: Any) -> int:
-    try:
-        result = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return result if result > 0 else 0
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

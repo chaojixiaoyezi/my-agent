@@ -59,7 +59,7 @@ from .candidate_ledger import (
     prepare_candidate_node_shards,
     read_manifest,
 )
-from .candidate_models import MemoryCandidate
+from .candidate_models import MemoryCandidate, normalize_utc_now
 from .candidates import (
     _COLD_REF,
     CandidateService,
@@ -768,7 +768,7 @@ def build_retention_plan(
                 scan_cursor = deepcopy(execution[1].scan_cursor if execution is not None else
                                        resident.context.scan_cursor if resident is not None else {})
     remaining = max(0.0, scan_budget.deadline - retention_scan_budget.time.monotonic()) if scan_budget is not None else None
-    current = _normalize_now(now)
+    current = normalize_utc_now(now)
     policy_path = Path(home.owner_retention_json)
     policy, policy_error = _load_policy(policy_path)
     fingerprint = file_fingerprint(policy_path)
@@ -6154,16 +6154,6 @@ def _timestamp(value: object) -> float | None:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except (OverflowError, ValueError):
         return None
-
-
-# LLM: naive 测试时间按 UTC 解释，生产默认始终 aware UTC。
-# 函数用途: 规范当前 retention 运行时间。
-def _normalize_now(value: datetime | None) -> datetime:
-    if value is None:
-        return datetime.now(timezone.utc)
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 # LLM: 路径包含检查使用 resolve，不接受简单字符串前缀。

@@ -19,6 +19,7 @@ from .compact_runtime_handoff import render_runtime_handoff_lines, runtime_hando
 from .compact_state_run_intent import (
     desired_outputs_line,
     desired_outputs_payload,
+    positive_int,
     run_intent_line,
     run_intent_payload,
 )
@@ -55,7 +56,7 @@ def build_compaction_state(request: CompactionStateRequest) -> dict[str, Any]:
         "event_type": "compact_state",
         "compact_id": str(metadata.get("apply_id", "") or ""),
         "plan_id": str(metadata.get("plan_id", "") or ""),
-        "compact_index": _positive_int(lineage.get("cycle_index")),
+        "compact_index": positive_int(lineage.get("cycle_index")),
         "previous_compact_id": str(lineage.get("previous_apply_id", "") or ""),
         "previous_metadata_ref": str(lineage.get("previous_metadata_ref", "") or ""),
         "previous_handoff_summary_ref": str(previous.get("handoff_summary_ref", "") or ""),
@@ -305,7 +306,7 @@ def _target_coverage_payload(value: Any) -> dict[str, Any]:
             "source_paths": sequence_strings(envelope.get("source_paths")),
             "coverage_requirement": str(envelope.get("coverage_requirement") or ""),
             "enforcement": str(envelope.get("enforcement") or ""),
-            "target_count": _positive_int(envelope.get("target_count")),
+            "target_count": positive_int(envelope.get("target_count")),
             "target_items_preview": [
                 dict(item) for item in envelope.get("target_items_preview", []) if isinstance(item, dict)
             ]
@@ -313,7 +314,7 @@ def _target_coverage_payload(value: Any) -> dict[str, Any]:
             else [],
         }
         if "targets_omitted" in envelope:
-            result["targets_omitted"] = _positive_int(envelope.get("targets_omitted"))
+            result["targets_omitted"] = positive_int(envelope.get("targets_omitted"))
         return result
     payload = envelope.get("payload") if isinstance(envelope.get("payload"), dict) else envelope
     targets = _coverage_targets(payload)
@@ -375,14 +376,6 @@ def _bullet_items(value: Any) -> list[str]:
 
 def _action_first_actions(work_state: dict[str, Any]) -> list[str]:
     return sequence_strings(work_state.get("next_actions"))
-
-
-def _positive_int(value: Any) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return parsed if parsed > 0 else 0
 
 
 __all__ = [

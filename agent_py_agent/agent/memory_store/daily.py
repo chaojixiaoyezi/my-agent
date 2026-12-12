@@ -21,7 +21,12 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..contracts.memory_vocabulary import DAILY_ACTORS as DAILY_ACTORS
 from ..contracts.memory_vocabulary import DAILY_EVENT_TYPES as DAILY_EVENT_TYPES
 from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaEnforcer
-from .candidate_models import normalize_iso_time, normalize_reference_list, normalize_string_list
+from .candidate_models import (
+    _quota_admission,
+    normalize_iso_time,
+    normalize_reference_list,
+    normalize_string_list,
+)
 
 DAILY_MEMORY_SCHEMA_VERSION = "my-agent.daily-memory.v2"
 DAILY_ORIGINS = frozenset(
@@ -411,42 +416,6 @@ def _write_daily_unlocked(path: Path, events: list[DailyMemoryEvent], *, admissi
     )
     admission.check([OwnerQuotaChange(path, len(text.encode("utf-8")))])
     write_private_text_file_atomic_unlocked(path, text)
-
-
-# LLM: quota 锁优先于 daily 文件锁，保持 owner 存储统一锁序。
-# 类用途: 无 quota 测试环境的空 admission。
-class _NullAdmission:
-    # LLM: 无 quota 模式保留统一容量检查协议，不引入隐藏的放宽或第二策略。
-    # 函数用途: 接受 Daily 整文件容量检查并保持空操作。
-    def check(self, _changes: list[OwnerQuotaChange]) -> None:
-        return None
-
-
-# LLM: 本地上下文只适配 admission 协议，不改变异常传播或写入顺序。
-# 类用途: 为未配置 owner quota 的 Daily 写入提供统一 with 接口。
-class _QuotaAdmissionContext:
-    # LLM: 进入时返回无状态 admission，不创建额外账本。
-    # 函数用途: 开始无 quota Daily 写入临界区。
-    def __enter__(self) -> _NullAdmission:
-        return _NullAdmission()
-
-    # LLM: 退出时不吞异常，使原子写失败可由 Curator 正确回滚。
-    # 函数用途: 结束无 quota Daily 写入临界区。
-    def __exit__(
-        self,
-        exc_type: object,
-        exc: object,
-        traceback: object,
-    ) -> None:
-        return None
-
-
-# LLM: 不吞配额异常；这里只统一有无 quota 时的上下文协议。
-# 函数用途: 返回 daily 写入 admission。
-def _quota_admission(enforcer: OwnerQuotaEnforcer | None):
-    if enforcer is not None:
-        return enforcer.admission()
-    return _QuotaAdmissionContext()
 
 
 # LLM: 所有缺省时间统一为带 UTC 偏移的 ISO 字符串。

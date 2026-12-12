@@ -29,6 +29,8 @@ from ...subagents.services.agent_run_state import (
 from ...task_progress import progress_path, read_task_progress_report, task_progress_summary
 from ..compact import ScopedActivityReader
 from ..compact_runtime_handoff import (
+    _dedupe_paths,
+    _inside_workspace,
     build_runtime_handoff,
     build_scoped_runtime_handoff,
     read_scoped_fact_text,
@@ -381,15 +383,6 @@ def _existing_dirs(paths: list[Path], workspace: Path) -> list[Path]:
     return [path for path in paths if path.exists() and path.is_dir() and _inside_workspace(path, workspace)]
 
 
-def _inside_workspace(path: Path, workspace: Path) -> bool:
-    try:
-        resolved = path.resolve()
-        root = workspace.resolve()
-    except OSError:
-        return False
-    return root in (resolved, *resolved.parents)
-
-
 def _read_json_dict(path: Path, *, reader: Callable | None = None) -> dict[str, Any]:
     try:
         if reader is not None:
@@ -419,17 +412,6 @@ def read_scoped_task_state(path: Path, workspace: Path) -> dict[str, Any]:
     if identity != str(payload.get("run_id") or "") or identity != path.parent.name:
         raise ValueError("canonical runtime state has a different run identity")
     return state
-
-
-def _dedupe_paths(values: list[Path]) -> list[Path]:
-    result: list[Path] = []
-    seen: set[str] = set()
-    for value in values:
-        key = str(value)
-        if key not in seen:
-            result.append(value)
-            seen.add(key)
-    return result
 
 
 __all__ = ["WorkStateFieldSourceRequest", "WorkStateFieldSources", "build_work_state_field_sources"]

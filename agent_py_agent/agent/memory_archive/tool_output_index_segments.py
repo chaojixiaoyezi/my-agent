@@ -27,7 +27,7 @@ from ..common.tool_output_paths import (
     tool_output_root,
 )
 from .artifact.offset_index import ARTIFACT_OFFSET_MIN_BYTES, ARTIFACT_OFFSET_SCAN_CHUNK_BYTES
-from .artifact.offset_pages import discard_retired_offset_pages
+from .artifact.offset_pages import _write_all, discard_retired_offset_pages
 from .tool_output_retention import (
     _ENDED_ATTEMPT_STATUSES,
     _attempt_states,
@@ -80,17 +80,6 @@ def _append_report_error(report: dict, code: str, name: str | None = None) -> No
         entry['path'] = '/'.join((*_PARTS, name))
     if entry not in errors:
         errors.append(entry)
-
-
-# LLM: os.write 可以短写；循环直到全部字节被内核接受，零字节进展视为错误抛出，调用方不得在此之前推进任何检查点。
-# 函数用途: 把一段字节完整写入 FD，写不完整即抛 OSError。
-def _write_all(descriptor: int, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        written = os.write(descriptor, view)
-        if written <= 0:
-            raise OSError('short write without progress')
-        view = view[written:]
 
 
 # LLM: 清单是压缩进度与段登记的唯一耐久事实；同目录临时叶完整写入并 fsync 后原子替换，再 fsync 目录。

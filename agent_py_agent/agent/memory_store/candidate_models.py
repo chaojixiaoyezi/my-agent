@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -520,6 +521,28 @@ def normalized_validity_window(valid_from: object, valid_until: object) -> tuple
 
 
 MEMORY_VALIDITY_CONFLICT = "MEMORY_VALIDITY_CONFLICT_REQUIRES_REPLACE"
+
+
+class _NullAdmission:
+    def check(self, _changes: list) -> None:
+        return None
+
+
+def _quota_admission(enforcer, *, blocking=True, birth_commit=None):
+    if enforcer is None:
+        return nullcontext(_NullAdmission())
+    options = {} if blocking else {"blocking": False}
+    if birth_commit is not None:
+        options["birth_commit"] = birth_commit
+    return enforcer.admission(**options)
+
+
+def normalize_utc_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
 
 
 # LLM: Host 时间只用于账本顺序，绝不能自动让新候选覆盖旧事实。

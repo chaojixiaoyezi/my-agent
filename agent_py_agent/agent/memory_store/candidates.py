@@ -75,6 +75,7 @@ from .candidate_models import (
     CandidateObservation,
     MemoryCandidate,
     MemoryScope,
+    _quota_admission,
     candidate_transition_allowed,
     host_promotion_mode,
     normalize_iso_time,
@@ -87,6 +88,7 @@ from .candidate_models import (
     utc_now_iso,
     versioned_candidate_id,
 )
+from .candidate_models import _NullAdmission as _NullAdmission
 from .candidate_page_index import (
     CandidateIndexUnavailableError,
     CandidatePage,
@@ -1498,45 +1500,6 @@ def _redacted_candidate(
         target_evidence_bindings=binding_history(item), evidence_refs=[], source_message_refs=[],
         source_tool_refs=[], source_artifact_refs=[], source_task_ids=[], source_run_ids=[],
         learning_source={}, learning_source_coverage={})
-
-
-# LLM: quota 锁必须先于候选文件锁，和其他 owner 仓库保持统一锁序。
-# 类用途: 为无 quota 的测试和有 quota 的正式运行提供同一上下文接口。
-class _NullAdmission:
-    # LLM: 无 quota 模式仍保留 check 调用点，不能在这里实现另一套容量策略。
-    # 函数用途: 接受一次候选整文件容量检查并保持空操作。
-    def check(self, _changes: list[OwnerQuotaChange]) -> None:
-        return None
-
-
-# LLM: 本地上下文只模拟 admission 生命周期，不吞异常或更改候选结果。
-# 类用途: 在未配置 owner quota 时提供统一 with 接口。
-class _QuotaAdmissionContext:
-    # LLM: 进入时返回无状态 admission；不得写任何配额事实。
-    # 函数用途: 开始无 quota 候选写入临界区。
-    def __enter__(self) -> _NullAdmission:
-        return _NullAdmission()
-
-    # LLM: 退出时不拦截调用方异常，保证存储失败原样上抛。
-    # 函数用途: 结束无 quota 候选写入临界区。
-    def __exit__(
-        self,
-        exc_type: object,
-        exc: object,
-        traceback: object,
-    ) -> None:
-        return None
-
-
-# LLM: 上下文管理只包 owner quota admission，不吞掉任何配额异常。
-# 函数用途: 获取候选整文件 mutation 的 quota admission。
-def _quota_admission(enforcer: OwnerQuotaEnforcer | None, *, blocking=True, birth_commit=None):
-    if enforcer is not None:
-        options = {} if blocking else {"blocking": False}
-        if birth_commit is not None:
-            options["birth_commit"] = birth_commit
-        return enforcer.admission(**options)
-    return _QuotaAdmissionContext()
 
 
 # LLM: 写入用完整当前态原子 replace；不能 append 第二条相同 candidate_id。候选装记忆正文，走私有原子写（0600，目录 0700），

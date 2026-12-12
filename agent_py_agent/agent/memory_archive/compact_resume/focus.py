@@ -4,6 +4,10 @@ from __future__ import annotations
 from typing import Any
 
 from ...common.value_parsing import sequence_strings
+from ..compact_state_run_intent import (
+    optional_int,
+    successful_read_ref,
+)
 
 # 压缩焦点里最多保留的工件引用条数；防止焦点上下文无限膨胀。
 CAPTURED_ARTIFACT_REF_COUNT = 8
@@ -77,10 +81,10 @@ def artifact_ref_payload(item: dict[str, Any]) -> dict[str, Any]:
         "ok": item.get("ok"),
         "status": str(item.get("status") or ""),
         "error_code": str(item.get("error_code") or ""),
-        "offset": _optional_int(params.get("offset")),
-        "max_chars": _optional_int(params.get("max_chars")),
-        "start_line": _optional_int(params.get("start_line")),
-        "end_line": _optional_int(params.get("end_line")),
+        "offset": optional_int(params.get("offset")),
+        "max_chars": optional_int(params.get("max_chars")),
+        "start_line": optional_int(params.get("start_line")),
+        "end_line": optional_int(params.get("end_line")),
     }
 
 
@@ -157,7 +161,7 @@ def _best_char_cursor(value: object) -> dict[str, int | str]:
     for ref in refs:
         if not isinstance(ref, dict) or str(ref.get("tool") or "") != "read_file":
             continue
-        if not _successful_read_ref(ref):
+        if not successful_read_ref(ref):
             continue
         source = _source_path(ref)
         window = _char_window_from_ref(ref)
@@ -179,7 +183,7 @@ def _best_line_cursor(value: object) -> dict[str, int | str]:
     for ref in refs:
         if not isinstance(ref, dict) or str(ref.get("tool") or "") != "read_file":
             continue
-        if not _successful_read_ref(ref):
+        if not successful_read_ref(ref):
             continue
         source = _source_path(ref)
         window = _line_window_from_ref(ref)
@@ -215,19 +219,19 @@ def _best_read_cursor_from_tool_progress(value: object) -> dict[str, int | str]:
     for item in items:
         if not isinstance(item, dict) or str(item.get("tool") or "") not in {"read_file", "read_artifact"}:
             continue
-        if not _successful_read_ref(item):
+        if not successful_read_ref(item):
             continue
         source = str(item.get("source_path") or "").strip()
         if not source:
             continue
-        offset = _optional_int(item.get("offset"))
-        next_offset = _optional_int(item.get("next_offset"))
+        offset = optional_int(item.get("offset"))
+        next_offset = optional_int(item.get("next_offset"))
         if offset is not None and next_offset is not None:
-            char_ranges.setdefault(source, []).append((offset, next_offset, _optional_int(item.get("total_chars")) or 0))
-        start_line = _optional_int(item.get("start_line"))
-        end_line = _optional_int(item.get("end_line"))
+            char_ranges.setdefault(source, []).append((offset, next_offset, optional_int(item.get("total_chars")) or 0))
+        start_line = optional_int(item.get("start_line"))
+        end_line = optional_int(item.get("end_line"))
         if start_line is not None and end_line is not None:
-            line_ranges.setdefault(source, []).append((start_line, end_line, _optional_int(item.get("total_lines")) or 0))
+            line_ranges.setdefault(source, []).append((start_line, end_line, optional_int(item.get("total_lines")) or 0))
     best: dict[str, int | str] = {}
     for source, ranges in char_ranges.items():
         covered = _covered_prefix_end([(start, end) for start, end, _total in ranges])
@@ -254,8 +258,8 @@ def _best_read_cursor_from_read_coverage(value: object) -> dict[str, int | str]:
     if not primary:
         return {}
     source = str(primary.get("source_path") or "").strip()
-    covered = _optional_int(primary.get("covered_until") or primary.get("covered_until_offset") or primary.get("covered_until_line"))
-    total = _optional_int(primary.get("total") or primary.get("total_chars") or primary.get("total_lines")) or 0
+    covered = optional_int(primary.get("covered_until") or primary.get("covered_until_offset") or primary.get("covered_until_line"))
+    total = optional_int(primary.get("total") or primary.get("total_chars") or primary.get("total_lines")) or 0
     if not source or covered is None:
         return {}
     kind = str(primary.get("kind") or "char_window")
@@ -273,8 +277,8 @@ def _read_coverage_payload(value: object) -> dict[str, Any]:
     if not primary:
         return {}
     source = str(primary.get("source_path") or "").strip()
-    covered = _optional_int(primary.get("covered_until") or primary.get("covered_until_offset") or primary.get("covered_until_line"))
-    total = _optional_int(primary.get("total") or primary.get("total_chars") or primary.get("total_lines")) or 0
+    covered = optional_int(primary.get("covered_until") or primary.get("covered_until_offset") or primary.get("covered_until_line"))
+    total = optional_int(primary.get("total") or primary.get("total_chars") or primary.get("total_lines")) or 0
     if not source or covered is None:
         return {}
     payload = {
@@ -354,22 +358,6 @@ def _source_path(ref: dict[str, Any]) -> str:
     return str(ref.get("source_path") or params.get("path") or "").strip()
 
 
-def _successful_read_ref(ref: dict[str, Any]) -> bool:
-    if ref.get("ok") is not True:
-        return False
-    if str(ref.get("error_code") or "").strip():
-        return False
-    status = str(ref.get("status") or "").strip()
-    return status in {"", "ok"}
-
-
-def _optional_int(value: object) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _char_window_from_ref(ref: dict[str, Any]) -> tuple[int, int, int] | None:
     structured = _read_window_from_ref(ref)
     if structured.get("kind") == "char_window":
@@ -378,11 +366,11 @@ def _char_window_from_ref(ref: dict[str, Any]) -> tuple[int, int, int] | None:
         total_chars = int(structured["total_chars"])
         return (offset, next_offset, total_chars)
     params = ref.get("parameters") if isinstance(ref.get("parameters"), dict) else {}
-    max_chars = _optional_int(params.get("max_chars"))
+    max_chars = optional_int(params.get("max_chars"))
     if max_chars is None:
         return None
-    offset = _optional_int(params.get("offset"))
-    if offset is None and _optional_int(params.get("start_line")) is None and _optional_int(params.get("end_line")) is None:
+    offset = optional_int(params.get("offset"))
+    if offset is None and optional_int(params.get("start_line")) is None and optional_int(params.get("end_line")) is None:
         offset = 0
     if offset is None:
         return None
@@ -409,9 +397,9 @@ def _read_window_from_ref(ref: dict[str, Any]) -> dict[str, Any]:
         return {}
     kind = str(window.get("kind") or "").strip()
     if kind == "char_window":
-        offset = _optional_int(window.get("offset"))
-        next_offset = _optional_int(window.get("next_offset"))
-        total_chars = _optional_int(window.get("total_chars"))
+        offset = optional_int(window.get("offset"))
+        next_offset = optional_int(window.get("next_offset"))
+        total_chars = optional_int(window.get("total_chars"))
         if offset is None or next_offset is None or total_chars is None:
             return {}
         return {
@@ -421,9 +409,9 @@ def _read_window_from_ref(ref: dict[str, Any]) -> dict[str, Any]:
             "total_chars": total_chars,
         }
     if kind == "line_window":
-        start_line = _optional_int(window.get("start_line"))
-        end_line = _optional_int(window.get("end_line"))
-        total_lines = _optional_int(window.get("total_lines"))
+        start_line = optional_int(window.get("start_line"))
+        end_line = optional_int(window.get("end_line"))
+        total_lines = optional_int(window.get("total_lines"))
         if start_line is None or end_line is None or total_lines is None:
             return {}
         return {

@@ -72,6 +72,7 @@ from .retention_scan import (
     _runtime_unlocked,
     _subagent_run_settled,
     _subagent_state_path,
+    _timestamp,
     _trash_curator_dependency,
     _trash_transaction_pending,
     _WakeFamilyIndex,
@@ -1512,20 +1513,6 @@ def _error_code_counts(errors: tuple[MemoryRetentionError, ...]) -> dict[str, in
     for error in errors:
         counts[error.error_code] = counts.get(error.error_code, 0) + 1
     return dict(sorted(counts.items()))
-
-
-# LLM: 时间解析只用于 apply cutoff 重验证，不从 reason 或状态文案提取时间。
-# 函数用途: 把 epoch/ISO 转成秒时间戳。
-def _timestamp(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value) if float(value) > 0 else None
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except (OverflowError, ValueError):
-        return None
 
 
 __all__ = ["execute_retention_plan", "record_retention_report"]

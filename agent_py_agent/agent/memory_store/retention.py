@@ -10,11 +10,12 @@ import inspect
 import json
 from contextlib import ExitStack
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path, PurePath
 
 from ..common.json_io import locked_json_path
 from .candidate_ledger import candidate_records_directory
+from .candidate_models import normalize_utc_now
 from .candidates import CandidateService
 from .jsonl import JsonlMemory
 from .retention_apply import execute_retention_plan, record_retention_report
@@ -128,7 +129,7 @@ class MemoryRetentionService:
             home=self.home,
             candidates=self.candidates,
             conversation_roots=self.conversation_roots,
-            now=_normalize_now(now),
+            now=normalize_utc_now(now),
             scan_budget=scan_budget,
             scan_cursor=scan_cursor,
             config=self.config,
@@ -142,7 +143,7 @@ class MemoryRetentionService:
     # 函数用途: 应用当前时刻重新验证出的 retention 计划，坏的那一棵单独保护。
     def apply(self, *, now: datetime | None = None, commit_transition=None, expected_policy_fingerprint=None,
               scan_budget: bool = True) -> MemoryRetentionReport:
-        current = _normalize_now(now)
+        current = normalize_utc_now(now)
         from . import retention_scan_budget as budgets
 
         lock_anchor = _retention_lock_anchor(self.home)
@@ -280,16 +281,6 @@ def continue_candidate_node_retention(home, *, now, config, policy_fingerprint) 
             "progress": hashlib.sha256(checkpoint.encode("utf-8")).hexdigest(),
             "errors": [error.error_code for error in errors],
         }
-
-
-# LLM: naive datetime 仅供测试并按 UTC 解释，避免本地时区让保留 cutoff 漂移。
-# 函数用途: 规范 plan/apply 共用当前时间。
-def _normalize_now(value: datetime | None) -> datetime:
-    if value is None:
-        return datetime.now(timezone.utc)
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 # LLM: 只有"读不懂策略本身"才是整份拒绝的理由；单棵任务的坏状态属于可隔离错误。
