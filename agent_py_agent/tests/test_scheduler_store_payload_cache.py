@@ -428,3 +428,19 @@ def test_first_read_of_discovered_legacy_store_preserves_source(tmp_path, monkey
     assert set(reads) == {source.path}
     assert source.path.read_bytes() == original_bytes
     assert list(owners.rglob('store.json')) == [source.path]
+
+
+def test_duplicate_empty_lists_share_storage_but_thaw_independently():
+    sample = [{"links": [], "params": {}, "marker": ()} for _ in range(512)]
+    frozen = module._freeze_store_payload(sample)
+    assert len({id(row["links"]) for row in frozen}) == 1
+    with pytest.raises(AttributeError):
+        frozen[0]["links"].attribute = "not writable"
+    with pytest.raises(TypeError):
+        frozen[0]["params"]["key"] = "not writable"
+    restored = module._thaw_store_payload(frozen)
+    assert restored == sample
+    restored[0]["links"].append(1)
+    restored[0]["params"]["key"] = 1
+    assert restored[1] == sample[1]
+    assert module._thaw_store_payload(frozen) == sample

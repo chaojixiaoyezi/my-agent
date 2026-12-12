@@ -18,7 +18,6 @@ import logging
 import os
 import stat
 from collections import OrderedDict
-from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -50,13 +49,13 @@ from ..runtime.task_identity import (
 # 派活进度种子最多同时打开的目标数，防并发目标过多。
 _MAX_BINDING_OPEN_TARGET_COUNT = 24
 
-# 进度读取只保留有限个已解析的规范子状态，跨 owner 和文件路径独立计键。
+# 子代理进度缓存最多保留的规范状态数，按 owner 和路径独立计键，只存 UTF-8 字节。
 _CANONICAL_PROGRESS_CACHE_MAX_COUNT = 1024
 # 大状态仍可参与进度对账，限制单条常驻的源文件字节数。
 _CANONICAL_PROGRESS_CACHE_MAX_ITEM_BYTES = 64 * 1024
 _canonical_progress_cache: OrderedDict[
     tuple[Path, Path],
-    tuple[tuple[int, int, int, int, int], dict[str, object]],
+    tuple[tuple[int, int, int, int, int], bytes],
 ] = OrderedDict()
 _canonical_progress_cache_lock = Lock()
 
@@ -623,21 +622,26 @@ def _read_canonical_progress_row(owner_root: Path, path: Path) -> dict[str, obje
             _canonical_progress_cache.pop(key, None)
             entry = None
     if entry is not None:
-        return deepcopy(entry[1])
+        return json.loads(entry[1].decode("utf-8"))
 
     # 路径在 stat、打开或读取之间可能被替换。只接纳同一稳定版本，缺证留待下一次对账。
-    with path.open(encoding="utf-8") as handle:
+    raw = None
+    with (path.open("rb") if cacheable else path.open(encoding="utf-8")) as handle:
         if cache_stat_signature(os.fstat(handle.fileno())) != signature:
             return None
-        payload = json.load(handle)
+        if cacheable:
+            raw = handle.read()
+            # 不能直接交给 JSON 字节解码，它还会接受 BOM 及 UTF-16/32。
+            payload = json.loads(raw.decode("utf-8"))
+        else:
+            payload = json.load(handle)
         if cache_stat_signature(os.fstat(handle.fileno())) != signature:
             return None
     if cache_stat_signature(path.stat()) != signature or not isinstance(payload, dict):
         return None
-    if cacheable:
-        cached = deepcopy(payload)
+    if raw is not None:
         with _canonical_progress_cache_lock:
-            _canonical_progress_cache[key] = (signature, cached)
+            _canonical_progress_cache[key] = (signature, raw)
             _canonical_progress_cache.move_to_end(key)
             if len(_canonical_progress_cache) > _CANONICAL_PROGRESS_CACHE_MAX_COUNT:
                 _canonical_progress_cache.popitem(last=False)

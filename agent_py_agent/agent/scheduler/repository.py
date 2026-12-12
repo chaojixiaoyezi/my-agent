@@ -2600,7 +2600,11 @@ class _SchedulerWaitingRunOperations:
 # LLM: 私有冻结节点保留JSON数组类型，不改变对外dict/list合同，也不成为新的持久事实。
 # 类用途: 标记冻结前是list的调度快照节点。
 class _FrozenStoreList(tuple):
-    pass
+    __slots__ = ()
+
+
+# 只有空节点不携带账本内容；私有冻结图可共享，解冻时仍为每个位置新建容器。
+_EMPTY_STORE_LIST = _FrozenStoreList()
 
 
 # LLM: 只用于已经解析的私有快照，构造期间不持实例缓存锁；已有冻结内核按引用复用。
@@ -2613,6 +2617,8 @@ def _freeze_store_payload(value):
     if isinstance(value, _FrozenStoreList):
         return value
     if isinstance(value, list):
+        if type(value) is list and not value:
+            return _EMPTY_STORE_LIST
         return _FrozenStoreList(_freeze_store_payload(item) for item in value)
     if isinstance(value, tuple):
         return tuple(_freeze_store_payload(item) for item in value)
@@ -4094,6 +4100,13 @@ class SchedulerRepository(
         # 只读状态入口不创建目录或历史投影；执行入口的回填仍由后台调度拍推进。
         self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
                                if initialize_storage else None)
+
+    def dispose_ephemeral_runtime_references(self) -> None:
+        """仅供独占 worker 确认退场后调用；不动持久历史或共享索引。"""
+        self.interval_overlap_policy_provider = None
+        # 仓库经抖动配置闭包回指服务；历史读取器持有本仓库的绑定解析方法。
+        self.monitor_jitter_window_provider = None
+        self._history_index = None
 
     # LLM: R2 根因：owner agent 构造（用户请求 claimed→admitted 路径）调用本方法，原实现无界等待调度写锁
     #   （quota→资产根→store.json），调度写方持锁做重 I/O 时用户请求被拖住几十秒、同会话后续消息再排队。

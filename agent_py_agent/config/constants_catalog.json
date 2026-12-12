@@ -657,7 +657,7 @@
       "value": 1024,
       "unit": "个",
       "category": "上限预算",
-      "description": "进度读取只保留有限个已解析的规范子状态，跨 owner 和文件路径独立计键。"
+      "description": "子代理进度缓存最多保留的规范状态数，按 owner 和路径独立计键，只存 UTF-8 字节。"
     },
     {
       "name": "_CANONICAL_PROGRESS_CACHE_MAX_ITEM_BYTES",

@@ -1579,9 +1579,14 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
         witnesses = []
         if local_read and local_read[:2] == (key, literal_ref):
             witnesses.append((local_read[2], ((), {})))
-        cached = _ARTIFACT_INDEX_CACHE.get(key)
+        # 每个来源和查询分区只占一个槽；代次作为命中凭据而非槽位的一部分。
+        # 迟到的旧读取只能导致失配；命中仍须核对同一 FD 的完整摘要。
+        slot = (*key[:2], literal_ref) if literal_only else key[:2]
+        cached = _ARTIFACT_INDEX_CACHE.get(slot)
         if cached is not None:
-            witnesses.append(cached)
+            (cached_generation, expected_digest), projection = cached
+            if cached_generation == before:
+                witnesses.append((expected_digest, projection))
         if witnesses:
             digest = hashlib.sha256()
             while block := handle.read(64 * 1024):
@@ -1623,7 +1628,7 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
         if stable and (literal_ref is None or literal_ref in by_literal):
             if not oversized or literal_only:
                 # 所有驻留结果共享原16MiB/32键；拒绝缓存只影响重解码，不截断完整候选。
-                retained = _ARTIFACT_INDEX_CACHE.put(key, (hashed_read.digest.digest(), result))
+                retained = _ARTIFACT_INDEX_CACHE.put(slot, ((before, hashed_read.digest.digest()), result))
         if (anchored and stable and not retained and literal_ref is not None
                 and before[2] > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES):
             # 负命中不入缓存、命中又超出缓存预算：下次改用持久偏移页，不再整读整解码。
