@@ -9,7 +9,16 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..conversation.control_commands import ConversationControlResult
-from ..scheduler.repository import SchedulerRepositoryError, SchedulerStateError
+from ..scheduler.monitor_state import (
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
+    retired_workflow,
+)
+from ..scheduler.repository import (
+    SchedulerRepositoryError,
+    SchedulerStateError,
+    require_current_monitor,
+)
 from ..scheduler.schedule import ScheduleValidationError, _canonical_zone_name
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import OwnerIdentity
@@ -275,6 +284,7 @@ def _collect_monitor_used_refs(owner_home, job) -> tuple[dict[str, list[str]], l
                     refs[key] = list(dict.fromkeys([*refs.get(key, []), asset_id]))
                     if kind == 'workflow' and not target_workflows:
                         target_workflows.append(asset_id)
+    target_workflows.extend(refs.get('workflows', ()))
     return refs, list(dict.fromkeys(target_workflows))
 
 
@@ -320,7 +330,7 @@ def _monitor_detail(
         skill_refs=refs.get('skills', ()),
     )
 
-    lines = []
+    lines = [RETIRED_WORKFLOW_MESSAGE] if retired_workflow(job) else []
     desc_text = trim_description_for_surface(view['text'], surface=surface, max_im_chars=max_im_chars)
     lines.append(f'描述：{desc_text}' if desc_text else '描述：暂无描述')
 
@@ -487,6 +497,8 @@ def _result(ok,text,details=None,*,code=''):
 # LLM: 所有变更走原 version CAS，来源和已预留 run 不改；通知字段不从 prompt 推断。
 # 函数用途: 对原监控应用明确暂停、恢复或通知设置，其它操作只读。
 def _apply_monitor_control(repository,job,operation,parts):
+    if operation == 'resume':
+        require_current_monitor(job)
     if operation in {'pause','resume'} and len(parts)==3:
         from ..scheduler.monitor_state import rule_enable_patch
         updated=repository.update_job(job['job_id'],patch=rule_enable_patch(job,parts[2],operation=='resume'),expected_version=job['version'])
@@ -564,31 +576,13 @@ def _space_label(scope):
     return '监控空间：本人私人助手'
 
 
-# 用户可读的裁决词与 workflows settle_run 的 decision 一一对应。
 SETTLE_WORDS = {'done': 'confirm_done', 'not_done': 'confirm_not_done', 'redo': 'redo'}
 
 
-# 函数用途: 只读核对工作流运行是否存在（不建目录、不取锁）；崩溃轮次的派生编号可能从未创建。
-def _occurrence_workflow_run(owner_home, workflow_run_id):
-    from pathlib import Path
-
-    from ..workflows.run_store import WorkflowRunStore
-    try:
-        return WorkflowRunStore(Path(owner_home)).load_run(workflow_run_id)
-    except FileNotFoundError:
-        return None
-
-
-# 斜杠命令来自用户本人（TUI/飞书），redo 视为用户前台发起；多个待裁决轮次必须带序号，不替用户挑选。
-# 函数用途: 处理 /schedule settle：对监控的一个未确认轮次记录裁决，工作流运行经 workflows settle_run 收口。
 def settle_monitor_occurrence(agent, repository, job, word: str, number: int | None, *, channel: str = '') -> dict:
     from copy import deepcopy
-    from pathlib import Path
 
     from ..scheduler.monitor_attention import clock_text, monitor_name
-    from ..workflows.business_scope import WorkflowPolicyRefusal
-    from ..workflows.engine import WorkflowEngine
-    from ..workflows.run_store import SETTLE_DECISIONS, WorkflowRedoDecision
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
     open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
@@ -602,71 +596,21 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
                 'text': f"有 {len(open_items)} 个待裁决轮次：{listing}。请回复要处理的轮次序号和决定。"}
     item = open_items[(number or 1) - 1]
     decision = SETTLE_WORDS[word]
-    redo, already = None, False
-    home = agent.home_paths
-    record = _occurrence_workflow_run(home.owner_home_dir, item['workflow_run_id']) if item.get('workflow_run_id') else None
-    if item.get('workflow_run_id') and record is None:
-        # 进程在本轮创建工作流运行之前就退出：没有可裁决的工作流运行，只在监控上记裁决；不能按原输入重做。
-        if decision == 'redo':
-            return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
-                    'text': "这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
-        item = {**item, 'workflow_run_id': ''}
-    if item.get('workflow_run_id'):
-        engine = WorkflowEngine(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
-        actor = {
-            'actor_kind': 'user',
-            'channel': channel or 'slash_command',
-            'resolution_origin': 'user',
-            'foreground_user': True,
-        }
-        try:
-            if decision not in SETTLE_DECISIONS:
-                raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
-            receipt = engine.settle_workflow_run(
-                item['workflow_run_id'],
-                decision,
-                actor=actor,
-                redo_decision=WorkflowRedoDecision.for_record(record) if decision == 'redo' else None,
-            )
-            if decision == 'redo':
-                prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
-                if receipt.get('replayed'):
-                    redo = {'workflow_run_id': prior or '', 'replayed': True}
-                    if not prior:
-                        redo.update(status='unknown', message='已记录重做决定，新运行的启动回执尚未确认。')
-                else:
-                    started = engine.run_workflow(
-                        receipt['workflow_id'],
-                        inputs=receipt.get('inputs') or {},
-                        concurrency_policy='skip_if_running',
-                    )
-                    redo_id = str(getattr(started, 'workflow_run_id', '') or '')
-                    if redo_id:
-                        engine.record_redo_run(item['workflow_run_id'], redo_id)
-                    redo = {'workflow_run_id': redo_id, 'status': str(getattr(started, 'status', '') or '')}
-        except (WorkflowPolicyRefusal, ValueError, PermissionError, RuntimeError) as exc:
-            code = exc.code if isinstance(exc, WorkflowPolicyRefusal) else str(exc)
-            if code != 'WORKFLOW_RUN_NOT_UNSETTLED':
-                next_action = (exc.details or {}).get('next_action') if isinstance(exc, WorkflowPolicyRefusal) else ''
-                return {'ok': False, 'error_code': code, 'text': str(next_action or code)}
-            already = True
-    elif decision == 'redo':
+    if decision == 'redo':
+        if item.get('workflow_run_id') or retired_workflow(job):
+            return {'ok': False, 'error_code': RETIRED_WORKFLOW_CODE, 'text': RETIRED_WORKFLOW_MESSAGE}
         return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
                 'text': "这一轮不是工作流运行，不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
     run_id = item.get('scheduler_run_id')
 
     def mark(current):
         changed = deepcopy(current.get('attention') or {})
-        changed['uncertain'] = [{**entry, 'decision': 'settled_elsewhere' if already else decision, 'decided_at': time.time(), 'decided_via': channel or 'slash_command'}
+        changed['uncertain'] = [{**entry, 'decision': decision, 'decided_at': time.time(), 'decided_via': channel or 'slash_command'}
                                 if isinstance(entry, dict) and entry.get('scheduler_run_id') == run_id and entry.get('decision') is None
                                 else entry for entry in changed.get('uncertain', [])]
         return {**current, 'attention': changed}
 
     repository.update_job_attention(job['job_id'], mark)
-    words = {'confirm_done': '已记录为"已发生"', 'confirm_not_done': '已记录为"未发生/接受不确定"', 'redo': '已按原输入另起一次新运行'}
+    words = {'confirm_done': '已记录为"已发生"', 'confirm_not_done': '已记录为"未发生/接受不确定"'}
     text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮：{words[decision]}。"
-    if already:
-        text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮已经裁决过，本次未改动、未重做；已从待处理列表移除。"
-    if redo:
-        text += f"新运行 {redo.get('workflow_run_id') or '未启动'}（{redo.get('status') or '已受理'}）。"
-    return {'ok': True, 'decision': decision, 'workflow_run_id': item.get('workflow_run_id', ''), 'redo': redo, 'text': text}
+    return {'ok': True, 'decision': decision, 'workflow_run_id': item.get('workflow_run_id', ''), 'redo': None, 'text': text}

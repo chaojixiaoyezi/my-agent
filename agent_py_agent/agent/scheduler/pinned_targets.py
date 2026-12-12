@@ -12,7 +12,6 @@ from ..assets.revision_history import (
     get_version,
     list_versions,
 )
-from ..assets.workflow_store import WorkflowDefinition, WorkflowStore
 
 
 # LLM: 所有失败沿既有STALE错误码，reason只取结构化枚举，不从文案决定重试。
@@ -55,16 +54,12 @@ def resolve_pinned_target(owner_home, target, definition, reference):
     if frozen is None:
         resolved['execution_definition_ref'] = {'schema_version': 'scheduler_execution_definition.v1',
             'kind': kind, 'asset_id': identifier, 'definition_sha256': record['execution_definition_ref']}
-    if kind == 'workflow':
-        historical = (WorkflowDefinition.from_any(payload) if 'descriptor' in payload
-                      else WorkflowStore._decode_definition(payload))
-    else:
-        # 不给去除易变字段的历史 payload 补 revision；storage_revision 只属于待核验 pin，不能恢复当前权限。
-        historical = {**payload, 'code': code}
-        resolved['expected_script_pin'] = {'script_id': identifier, 'version': record['version'],
-            'revision': record.get('storage_revision') or 0,
-            'code_sha256': record['code_sha256'], 'source_scope': payload.get('source_scope', 'owner'),
-            'execution_definition_ref': record.get('execution_definition_ref')}
+    # 不给去除易变字段的历史 payload 补 revision；storage_revision 只属于待核验 pin，不能恢复当前权限。
+    historical = {**payload, 'code': code}
+    resolved['expected_script_pin'] = {'script_id': identifier, 'version': record['version'],
+        'revision': record.get('storage_revision') or 0,
+        'code_sha256': record['code_sha256'], 'source_scope': payload.get('source_scope', 'owner'),
+        'execution_definition_ref': record.get('execution_definition_ref')}
     if frozen is not None and frozen['definition_sha256'] not in (
             record['execution_definition_ref'], _legacy_execution_definition_ref(historical)):
         _stale('history_missing')
@@ -80,9 +75,7 @@ def _find_legacy_version(owner_home, kind, identifier, digest, *, history_limit=
         if record is None or not blob_exists(owner_home, record['payload_blob']):
             continue
         payload = json.loads(blob_get(owner_home, record['payload_blob']))
-        if kind == 'workflow':
-            definition = (WorkflowDefinition.from_any(payload) if 'descriptor' in payload else WorkflowStore._decode_definition(payload))
-        elif record.get('code_sha256') and blob_exists(owner_home, record['code_sha256']):
+        if record.get('code_sha256') and blob_exists(owner_home, record['code_sha256']):
             definition = {**payload, 'code': blob_get(owner_home, record['code_sha256']).decode('utf-8')}
         else:
             continue
@@ -109,18 +102,3 @@ def resolve_monitor_target(owner_home, monitor_id, target):
     if execution['asset_id'] == identity[1]:
         return deepcopy(target)
     return {**deepcopy(target), 'asset_id': execution['asset_id'], 'execution_definition_ref': None}
-
-
-# 函数用途: 只读解析本轮实际执行的工作流资产编号（含追加步骤的 monitor-<job_id> 组合流程），不推进绑定版本、不取写锁。
-def resolved_monitor_workflow_id(owner_home, monitor_id, target) -> str:
-    if not isinstance(target, dict) or target.get('kind') != 'workflow':
-        return ''
-    asset_id = str(target.get('asset_id') or '')
-    if not monitor_id or not owner_home:
-        return asset_id
-    try:
-        resolved = resolve_monitor_target(owner_home, monitor_id, target)
-    except (OSError, ValueError, TypeError):
-        return asset_id
-    return str(resolved.get('asset_id') or asset_id)
-
