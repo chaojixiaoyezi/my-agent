@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.fast_dataclass import check_slots_compat
 from agent_py_agent.agent.concurrency.interrupt import register_interruptible, wait_interruptibly
 from agent_py_agent.agent.conversation.claim_execution_binding import (
     ClaimExecutionBinding,
@@ -42,6 +41,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
     process_session_store_root,
 )
 from agent_py_agent.tests._managed_process_harness import managed_request
+from agent_py_agent.tests.support.slots_compat import check_slots_compat
 
 
 @pytest.fixture

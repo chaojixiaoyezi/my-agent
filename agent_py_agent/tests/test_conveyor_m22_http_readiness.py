@@ -17,7 +17,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common.direct_socket_io import DirectSocketIO
-from agent_py_agent.agent.common.fast_dataclass import check_slots_compat
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import http_lanes, request_execution
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
@@ -38,6 +37,7 @@ from agent_py_agent.agent.settings.defaults import default_agent_config
 from agent_py_agent.cli.gateway_process import _build_run_state
 from agent_py_agent.cli.local_status_payload import _gateway_payload
 from agent_py_agent.cli.local_status_snapshot import read_gateway_status_snapshot
+from agent_py_agent.tests.support.slots_compat import check_slots_compat
 from agent_py_agent.tests.test_gateway_c_http_wait import request as http_request
 from agent_py_agent.tests.test_s1w1_http_lanes import (
     Handler,
