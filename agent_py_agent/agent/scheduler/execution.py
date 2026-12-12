@@ -594,6 +594,15 @@ def admit_pre_script_work(agent, service, claim, signal, *, run_kwargs: dict) ->
         _close_skipped_target_claim(service, claim, signal, response=json.dumps(observation, ensure_ascii=False),
                                     error_code=str(observation.get("error_code") or "SCHEDULER_MONITOR_POOL_FULL"))
         return False, run_kwargs
+    if (observation.get("status") == "failed" and observation.get("started") is False
+            and observation.get("error_code") == "SCHEDULER_CONFLICT"):
+        # 选卡期间用户修改监控；保留未启动回执，原认领仍有效才关闭任务和唤醒。
+        active = service.repository.get_active_run(claim.run_id)
+        if active and active.get("cancel_requested_at"):
+            raise InterruptedError("先跑脚本这一轮已被停止")
+        _close_skipped_target_claim(service, claim, signal, response="", error_code="SCHEDULER_CONFLICT",
+                                    superseded=True)
+        return False, run_kwargs
     if observation.get("status") == "quiet":
         _finish_quiet_pre_script(agent, service, claim, signal)
         return False, run_kwargs
@@ -639,9 +648,11 @@ def _run_with_claim_interrupts(names, early, callback):
         return callback()
 
 
-def _close_skipped_target_claim(service, claim, signal, *, response, error_code):
+def _close_skipped_target_claim(service, claim, signal, *, response, error_code, superseded=False):
     now = time.time()
-    service.finish(claim, status='skipped', response=response, error_code=error_code, now=now)
+    delivery = {'delivery_status': 'suppressed', 'delivery_reason': 'superseded', 'model_call_count': 0} if superseded else {}
+    if service.finish(claim, status='skipped', response=response, error_code=error_code, now=now, **delivery) is None:
+        return
     service.conversation_store.tasks.update_status({
         'task_id': claim.run_id,
         'status': 'cancelled',

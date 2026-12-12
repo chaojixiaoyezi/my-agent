@@ -256,17 +256,32 @@ def test_legacy_card_refused_before_launch(tmp_path, monkeypatch, case, reason):
 
         monkeypatch.setattr(groups, 'select_space_credential', edit_after_selection)
     done = _round(space, job_id)
-    run = repo.get_active_run(done.run_id)
+    if case == 'edit':
+        assert done.model == [] and repo.get_active_run(done.run_id) is None
+        history, errors = repo.history(job_id=job_id)
+        assert not errors
+        run, = history
+        assert run['status'] == 'skipped' and run['delivery_reason'] == 'superseded'
+        assert run['error_code'] == 'SCHEDULER_CONFLICT' and run['model_call_count'] == 0
+        assert run['delivery_status'] == 'suppressed'
+        assert agent.conversation_store.tasks.load(done.run_id).status == 'cancelled'
+        # 终态会推进运行账，只允许这些结算字段变化，完整保留用户的并发修改。
+        settled = repo.get_job(job_id)
+        fields = ('version', 'updated_at', 'last_run_at', 'last_run_status', 'last_error_code')
+        assert settled == {**edits[0], **{key: settled[key] for key in fields}}
+    else:
+        run = repo.get_active_run(done.run_id)
     observation = run['pre_script_observation']
     assert observation['started'] is False and observation['exit_code'] is None
     assert reason in observation['error_message']
     assert 'credential_bindings' not in run and 'credential_bindings' not in repo.get_job(job_id)
-    prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
-    assert reason in prompt and 'scripts save' not in prompt
     if case == 'edit':
-        assert repo.get_job(job_id) == edits[0]
+        prompt = observation['error_message']
         assert '重新绑定' not in prompt and '无需' in prompt
-    elif case != 'owner':
+    else:
+        prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert reason in prompt and 'scripts save' not in prompt
+    if case not in ('edit', 'owner'):
         assert ('second-site' if case == 'partial' else pool.LOG_ALIAS) in observation['error_message']
         assert '安全卡' in observation['error_message']
     pool._no_secret(space, observation, prompt)
