@@ -62,7 +62,7 @@ def test_task_stop_and_activation_stop_select_disjoint_scopes_and_generations(tm
     store.write(previous_record())
     receipt = store.request_stop(SCOPE)
     assert {r["session_id"] for r in receipt.records} == {"bg-a", "bg-previous"}
-    selected = store.request_stop_activation(ACTIVATION)
+    selected = store.request_stop_with_coverage(ACTIVATION).receipt
     assert [r["session_id"] for r in selected.records] == ["bg-plugin-0"]
     for index in range(1, 4):
         assert not store.load(f"bg-plugin-{index}").record["stop_requested"]
@@ -128,7 +128,7 @@ def test_prune_retains_activation_terminal_evidence_and_stop_can_revisit_it(tmp_
     assert not store.load("bg-a").record
     retained = store.load("bg-plugin").record
     assert retained["status"] == "exited"
-    frozen = store.request_stop_activation(ACTIVATION).records
+    frozen = store.request_stop_with_coverage(ACTIVATION).receipt.records
     assert len(frozen) == 1 and frozen[0]["stop_requested"] and frozen[0]["status"] == "exited"
 
 
@@ -193,16 +193,18 @@ def test_model_process_tool_cannot_access_shared_connection_even_with_exact_hand
     assert registry.list(ProcessAccessScope(scope.owner_id, "", scope.owner_home), store.root) == []
 
 
-def test_bad_record_prevents_partial_activation_stop(tmp_path):
+def test_bad_record_reports_partial_activation_stop(tmp_path):
     store = ProcessSessionStore(tmp_path)
     record = store.write(shared_record())
     store.record_path("bg-damaged").write_text(json.dumps({"schema": "unknown"}))
-    with pytest.raises(ValueError, match="complete stop selection"):
-        store.request_stop_activation(ACTIVATION)
-    assert store.load(record["session_id"]).record == record
+    selection = store.request_stop_with_coverage(ACTIVATION)
+    assert selection.unverified_record_count == 1
+    assert selection.coverage_error()["error_code"] == "PROCESS_SESSION_LIST_INCOMPLETE"
+    assert [row["session_id"] for row in selection.receipt.records] == [record["session_id"]]
+    assert store.load(record["session_id"]).record["stop_requested"]
 
 
 def test_missing_scope_query_does_not_create_directory(tmp_path):
     store = ProcessSessionStore(tmp_path / "absent")
-    assert not store.request_stop_activation(ACTIVATION).records
+    assert not store.request_stop_with_coverage(ACTIVATION).receipt.records
     assert not store.root.exists()

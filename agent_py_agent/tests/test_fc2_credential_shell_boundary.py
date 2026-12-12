@@ -44,13 +44,13 @@ from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
+from agent_py_agent.agent.io.process_pipe_pump import watch_native_reads
 from agent_py_agent.agent.tooling.host_output_redaction import (
     HostOutputRedaction,
     HostOutputStreamRedactor,
     credential_echo_variants,
     turn_credential_redaction,
 )
-from agent_py_agent.agent.tooling.process_pipe_pump import watch_native_reads
 from agent_py_agent.agent.tooling.sandbox import (
     SandboxSpec,
     SandboxUnavailable,
