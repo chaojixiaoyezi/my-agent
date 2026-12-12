@@ -51,3 +51,35 @@ def test_scm_results():
         valid,
         {**valid, "repo_seq": -1},
     )
+
+
+def test_retro_results():
+    from agent_py_agent.agent.gateway_parts.business_api_v13_w9 import V13_ACTIONS
+
+    actions = {a.name: a for a in V13_ACTIONS}
+    get, update = (actions[f"retro_hunts.settings.{op}"] for op in ("get", "set"))
+    settings = closed(
+        {
+            **update.params_schema["properties"],
+            "revision": {"type": "integer", "minimum": 0},
+            "updated_at": {"$ref": "#/$defs/Timestamp"},
+        }
+    )
+    expected = closed({"settings": settings, "configured": {"type": "boolean"}})
+    valid = {
+        "settings": {
+            "enabled": True,
+            "lookback_days": 365,
+            "indicator_types": ["ip"],
+            "max_matches_per_sync": 500,
+            "revision": 0,
+            "updated_at": "2026-01-01T00:00:00Z",
+        },
+        "configured": True,
+    }
+    _check_results(
+        [get, update],
+        expected,
+        valid,
+        {**valid, "settings": {**valid["settings"], "lookback_days": 366}},
+    )

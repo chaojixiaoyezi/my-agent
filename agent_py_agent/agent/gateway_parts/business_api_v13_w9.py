@@ -317,6 +317,29 @@ V13_JOB_KINDS = {
     ), "finalize": hunting.finalize_hunt},
 }
 
+
+def _retro_settings_result_schema() -> dict:
+    return closed(
+        {
+            "settings": closed(
+                {
+                    "enabled": {"type": "boolean"},
+                    "lookback_days": {"type": "integer", "minimum": 1, "maximum": 365},
+                    "indicator_types": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["ip", "domain", "sha256", "md5", "url"]},
+                        "maxItems": 5,
+                    },
+                    "max_matches_per_sync": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "revision": {"type": "integer", "minimum": 0},
+                    "updated_at": {"$ref": "#/$defs/Timestamp"},
+                }
+            ),
+            "configured": {"type": "boolean"},
+        }
+    )
+
+
 V13_ACTIONS = (
     V13Action(
         name='datasources.list',
@@ -797,25 +820,7 @@ V13_ACTIONS = (
         name='retro_hunts.settings.get',
         effect='read',
         params_schema=closed({}),
-        result_schema=closed(
-            {
-                "settings": closed(
-                    {
-                        "enabled": {"type": "boolean"},
-                        "lookback_days": {"type": "integer", "minimum": 1, "maximum": 365},
-                        "indicator_types": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": ["ip", "domain", "sha256", "md5", "url"]},
-                            "maxItems": 5,
-                        },
-                        "max_matches_per_sync": {"type": "integer", "minimum": 1, "maximum": 500},
-                        "revision": {"type": "integer", "minimum": 0},
-                        "updated_at": {"$ref": "#/$defs/Timestamp"},
-                    }
-                ),
-                "configured": {"type": "boolean"},
-            }
-        ),
+        result_schema=_retro_settings_result_schema(),
         handler=hunting.get_retro_settings, ready=business_store_ready,
     ),
     V13Action(
@@ -833,25 +838,7 @@ V13_ACTIONS = (
                 "max_matches_per_sync": {"type": "integer", "minimum": 1, "maximum": 500},
             }
         ),
-        result_schema=closed(
-            {
-                "settings": closed(
-                    {
-                        "enabled": {"type": "boolean"},
-                        "lookback_days": {"type": "integer", "minimum": 1, "maximum": 365},
-                        "indicator_types": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": ["ip", "domain", "sha256", "md5", "url"]},
-                            "maxItems": 5,
-                        },
-                        "max_matches_per_sync": {"type": "integer", "minimum": 1, "maximum": 500},
-                        "revision": {"type": "integer", "minimum": 0},
-                        "updated_at": {"$ref": "#/$defs/Timestamp"},
-                    }
-                ),
-                "configured": {"type": "boolean"},
-            }
-        ),
+        result_schema=_retro_settings_result_schema(),
         handler=hunting.set_retro_settings, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
