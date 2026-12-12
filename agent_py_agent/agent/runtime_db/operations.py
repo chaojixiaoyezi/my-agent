@@ -1,9 +1,6 @@
 """R2 执行权威操作（3.txt F/G/H 节落地）。
 
 本 mixin 在 RuntimeRepository 上补充：
-- 三层 fence 校验（F.6/F.7）：claim/renew/handler 前/settle
-  同时验证 current_attempt_id + current_attempt_generation +
-  workspace_epoch + tool_operation_generation；旧 attempt 靠旧行不得获权。
 - ToolOperation 状态机（G.1-G.5）：CLAIMED→EXECUTING（CAS 写
   handler_started_at）→SUCCEEDED/FAILED/CANCELLED/UNKNOWN。
 - 资源锁（G.6-G.9）：holder instance + PID/start token + attempt generation +
@@ -21,7 +18,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import math
@@ -29,7 +25,6 @@ import os
 import sqlite3
 import time
 import uuid
-from pathlib import Path
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
@@ -172,9 +167,6 @@ MUT_DIRTY = "DIRTY"
 # 存量发布记录的终态供独立运行库盘点使用。
 PUB_COMMITTED = "COMMITTED"
 
-#: 测试 10：同资源同 preimage 恰一发布，另一争用发布方收到此冲突码。
-RESOURCE_VERSION_CONFLICT = "RESOURCE_VERSION_CONFLICT"
-
 # R4（K 节）outbox 状态机（K.3/K.4/K.6）：
 # PENDING → IN_FLIGHT（claim 租约）→ ACKED（provider 确认）| FAILED（退避重试）
 # FAILED 重试超限 → DEAD_LETTER（可查询、可人工重放，K.6）。
@@ -231,200 +223,6 @@ class RuntimeRecoveryRequiredError(RuntimeConflictError):
 
 class BackgroundFailedRootAuthorityRequired(RuntimeRecoveryRequiredError):
     """后台挂载失败根时尚无本代有效授权；模型和工具均未启动。"""
-
-
-def sha256_of(path: Path) -> str:
-    """文件内容 digest（preimage/postimage/ArtifactRecord 共用）。"""
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 16), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _validate_manifest_rel_path(rel: str) -> None:
-    """H.3：publish manifest 路径必须是共享根下的安全相对路径。
-
-    拒绝：绝对路径、点段（. / ..）、反斜杠、控制字符与空白（lstrip("/")
-    只剥前导斜杠，不足以挡 ../ 逃逸）。合法形态是斜杠分隔的相对段，
-    每段为非空且不含点段。
-    """
-    if rel.startswith("/") or "\\" in rel:
-        raise RuntimeConflictError(f"manifest 路径非法: {rel!r}")
-    segments = rel.split("/")
-    if any(seg in ("", ".", "..") for seg in segments):
-        raise RuntimeConflictError(f"manifest 路径非法(空段/点段): {rel!r}")
-    if any(ord(ch) < 32 for ch in rel):
-        raise RuntimeConflictError(f"manifest 路径非法(含控制字符): {rel!r}")
-
-
-def _assert_publish_path_contained(root: Path, rel: str, label: str) -> None:
-    """G3：发布路径执行级文件系统校验（探针 symlink_publish_wrote_outside）。
-
-    stage 的字符串检查（H.3/_validate_manifest_rel_path）挡不住 DB 直改
-    与未来新增的写入路径；apply 前对 staging/shared 两侧逐项做第二道
-    拒绝式防线：
-    - symlink 组件拒绝：路径链上任何组件（含最后组件）是 symlink 即拒。
-      内核路径解析沿中间组件的 symlink 出根（os.replace 会把文件写到
-      链接指向的外部位置）；且 symlink 是 TOCTOU 面——resolve 校验后
-      链接被替换就绕过。最后组件是 symlink 同样拒绝：preimage 校验的
-      sha256_of 跟随链接读外部，os.replace 替换的只是链接本身（内容
-      寻址断裂）。
-    - 根包含：resolve 后必须仍在根内（B.2 拒绝式，防 .. 逃逸与 DB
-      直改注入的越界路径）。
-    fail-closed：任一检查不过 → 抛 RuntimeConflictError，publish 保持
-    STAGING，零副作用。
-    """
-    candidate = root / rel
-    cur: Path | None = candidate
-    while cur is not None and cur != root:
-        if cur.is_symlink():
-            raise RuntimeConflictError(
-                f"发布路径 {rel!r} 含 symlink 组件（{label} 侧）: {cur}"
-            )
-        cur = cur.parent
-    resolved = candidate.resolve()
-    if resolved != root and root not in resolved.parents:
-        raise RuntimeConflictError(
-            f"发布路径 {rel!r} 逃逸出 {label}（resolve 后 {resolved}）"
-        )
-
-
-def _sha256_fd(fd: int) -> str:
-    """从已打开的 fd 计算内容 digest（G3 补：digest 与后续复制强绑定
-    同一 fd，算 digest 与读内容之间无路径重解析窗口）。"""
-    digest = hashlib.sha256()
-    while True:
-        chunk = os.read(fd, 1 << 20)
-        if not chunk:
-            break
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
-# LLM: 每次open保留原nofollow/directory与mkdir/ELOOP口径，输入父FD由调用方拥有；本函数只返回新子FD。
-# 函数用途: 按原规则打开或创建单个父目录组件。
-def _open_parent_component(fd: int, seg: str, rel: str, *, create_dirs: bool) -> int:
-    try:
-        return os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-    except OSError as exc:
-        if create_dirs and exc.errno == errno.ENOENT:
-            os.mkdir(seg, dir_fd=fd)
-            return os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        if exc.errno == errno.ELOOP:
-            raise RuntimeConflictError(f"发布路径 {rel!r} 含 symlink 组件: {seg}") from exc
-        raise
-
-
-# LLM: 借入root永不关闭；逐段打开后立即回收上一自有FD，成功只转交末级，异常/中断回收当前自有FD；路径拒绝和nofollow不变。
-# 函数用途: 安全解析发布父目录并消除多级路径的中间FD泄漏。
-def _resolve_parent_fd(root_fd: int, rel: str, *, create_dirs: bool) -> tuple[int, str]:
-    """G3 补：从根 fd 逐段 openat（O_NOFOLLOW|O_DIRECTORY）到 rel 的父目录。
-
-    返回 (父目录 fd, 末段名)。父 fd 持有后，后续 read/rename/unlink 都
-    用 dir_fd 引用同一目录 inode——路径字符串不再被重新解析，CAS 与
-    apply 之间即使有人把目录换成 symlink 也不影响（3.txt G3 首选方案）。
-
-    fail-closed：
-    - 任一段是 symlink → openat(O_NOFOLLOW) ELOOP → RuntimeConflictError；
-    - 空段/点段/".." → 拒绝（防 DB 直改注入逃逸，openat 不跟 ".."）；
-    - 父目录不存在且 create_dirs → mkdirat 逐段创建（新建目录不可能是
-      symlink，创建后再 open O_NOFOLLOW 仍防并发替换）；
-    - 其余 OSError 上抛。
-    """
-    parts = rel.split("/")
-    if not parts or parts[0] == "" or any(seg in ("", ".", "..") for seg in parts):
-        raise RuntimeConflictError(f"发布路径非法段: {rel!r}")
-    fd = root_fd
-    try:
-        for seg in parts[:-1]:
-            next_fd = _open_parent_component(fd, seg, rel, create_dirs=create_dirs)
-            previous_fd, fd = fd, next_fd
-            if previous_fd != root_fd:
-                os.close(previous_fd)
-    except BaseException:
-        if fd != root_fd:
-            os.close(fd)
-        raise
-    name = parts[-1]
-    if name in ("", ".", ".."):
-        raise RuntimeConflictError(f"发布路径非法末段: {rel!r}")
-    return fd, name
-
-
-def _exists_at(parent_fd: int, name: str, rel: str) -> bool:
-    """G3 补：父 fd 内 openat(O_NOFOLLOW) 探测末段是否存在。
-
-    不存在 → False；末段是 symlink → ELOOP → RuntimeConflictError
-    （G3：拒绝而非跟随，防 preimage 校验读外部）。
-    """
-    try:
-        probe = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return False
-        if exc.errno == errno.ELOOP:
-            raise RuntimeConflictError(f"发布路径 {rel!r} 含 symlink 组件: {name}") from exc
-        raise
-    os.close(probe)
-    return True
-
-
-def _digest_at(parent_fd: int, name: str, rel: str) -> str:
-    """G3 补：父 fd 内 openat(O_NOFOLLOW) 打开末段并读 digest。
-
-    ENOENT → RuntimeConflictError（preimage 不存在）；末段 symlink →
-    ELOOP → RuntimeConflictError（不跟随）。
-    """
-    try:
-        probe = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            raise RuntimeConflictError(f"{RESOURCE_VERSION_CONFLICT}: {rel} 不存在/非文件") from exc
-        if exc.errno == errno.ELOOP:
-            raise RuntimeConflictError(f"发布路径 {rel!r} 含 symlink 组件: {name}") from exc
-        raise
-    try:
-        return _sha256_fd(probe)
-    finally:
-        os.close(probe)
-
-
-def _open_staged_file(parent_fd: int, name: str, rel: str) -> int:
-    """G3 补：打开 staging 文件（ENOENT → RuntimeConflictError 保持
-    「staging 缺失」语义；symlink → ELOOP → 拒绝）。"""
-    try:
-        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            raise RuntimeConflictError(f"staging 缺失发布文件: {rel}") from exc
-        if exc.errno == errno.ELOOP:
-            raise RuntimeConflictError(f"发布路径 {rel!r} 含 symlink 组件: {name}") from exc
-        raise
-
-
-def _write_store_from_fd(store_file: Path, src_fd: int) -> None:
-    """G2 补+G3 补：内容寻址落盘（同文件系统原子，H.5 同款写法）。
-
-    写 .tmp-{pid}-{uuid} 再 os.replace 到最终名：任何时刻 store 里要么
-    无该 digest 文件、要么是完整内容，绝无半写。数据源是已打开的 fd
-    （CAS 算 digest 的同一 fd）——复制内容与 digest 强绑定，staging
-    路径被并发替换也不影响。失败清理临时文件后上抛 → publish 停在
-    STAGING。
-    """
-    tmp = store_file.parent / f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    try:
-        with open(tmp, "wb") as out:
-            os.lseek(src_fd, 0, os.SEEK_SET)
-            while True:
-                chunk = os.read(src_fd, 1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-        os.replace(tmp, store_file)
-    except OSError:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
@@ -518,108 +316,6 @@ class RuntimeOperationsMixin:
         if row is not None:
             return str(row["directory_id"])
         return self.register_id_path(opaque_id, kind=kind)
-
-    def current_fence(self, agent_run_id: str) -> dict[str, Any]:
-        """当前权威 fence 快照（F.6 校验基准，调用方不得自行拼装）。"""
-        with self._runtime_connection() as conn:
-            run = conn.execute(
-                "SELECT current_attempt_id, current_attempt_generation, workspace_epoch "
-                "FROM agent_runs WHERE agent_run_id = ?",
-                (agent_run_id,),
-            ).fetchone()
-        if run is None:
-            raise KeyError(f"agent_run 不存在: {agent_run_id}")
-        return {
-            "agent_run_id": agent_run_id,
-            "current_attempt_id": str(run["current_attempt_id"] or ""),
-            "current_attempt_generation": int(run["current_attempt_generation"]),
-            "workspace_epoch": int(run["workspace_epoch"]),
-        }
-
-    def verify_fence(
-        self,
-        *,
-        agent_run_id: str,
-        attempt_id: str | None = None,
-        workspace_epoch: int | None = None,
-        tool_operation_id: str | None = None,
-        tool_operation_generation: int | None = None,
-    ) -> sqlite3.Row:
-        """F.6：claim/renew/handler 前/settle 五处统一校验。
-
-        校验项：
-        - attempt_id 必须是当前 current pointer（F.7：旧 attempt 靠旧行不获权）；
-        - attempt 行的 attempt_generation 必须等于 current_attempt_generation；
-        - workspace_epoch 必须等于 agent_runs.workspace_epoch（F.1）；
-        - tool_operation_id（给定时）对应行必须存在、属于当前 run/attempt、
-          代数 ≥ 1；tool_operation_generation（给定时）必须等于该操作行
-          自己的 generation —— 调用方拿错代数（旧操作行/凭空代数）即拒绝。
-
-        任一失配 → RuntimeConflictError（fail-closed）。返回 attempt 行供
-        调用方继续使用。
-        """
-        run = self.current_fence(agent_run_id)
-        if attempt_id is not None:
-            current_id = run["current_attempt_id"]
-            if current_id != str(attempt_id):
-                raise RuntimeConflictError(
-                    f"fence 失败: attempt {attempt_id!r} 已不是 current pointer "
-                    f"(当前 {current_id!r})"
-                )
-            attempt = self.get_attempt(str(attempt_id))
-            if attempt is None:
-                raise RuntimeConflictError(f"fence 失败: attempt 不存在: {attempt_id}")
-            if int(attempt["attempt_generation"]) != run["current_attempt_generation"]:
-                raise RuntimeConflictError(
-                    f"fence 失败: attempt generation {attempt['attempt_generation']} "
-                    f"≠ current {run['current_attempt_generation']}"
-                )
-        if workspace_epoch is not None and int(workspace_epoch) != run["workspace_epoch"]:
-            raise RuntimeConflictError(
-                f"fence 失败: workspace_epoch {workspace_epoch} ≠ "
-                f"current {run['workspace_epoch']}"
-            )
-        if tool_operation_id is not None:
-            op = self.get_operation(tool_operation_id)
-            if op is None:
-                raise RuntimeConflictError(
-                    f"fence 失败: tool_operation 不存在: {tool_operation_id}"
-                )
-            if str(op["agent_run_id"]) != str(agent_run_id):
-                raise RuntimeConflictError(
-                    f"fence 失败: tool_operation 属于其它 run: {op['agent_run_id']}"
-                )
-            if attempt_id is not None:
-                if str(op["attempt_id"]) != str(attempt_id):
-                    raise RuntimeConflictError(
-                        f"fence 失败: tool_operation 属于其它 attempt: {op['attempt_id']}"
-                    )
-                if int(op["attempt_generation"]) != run["current_attempt_generation"]:
-                    raise RuntimeConflictError(
-                        f"fence 失败: tool_operation attempt_generation "
-                        f"{op['attempt_generation']} ≠ current "
-                        f"{run['current_attempt_generation']}"
-                    )
-            op_generation = int(op["tool_operation_generation"])
-            if op_generation < 1:
-                raise RuntimeConflictError(
-                    f"fence 失败: 非法 tool_operation_generation {op_generation}"
-                )
-            if tool_operation_generation is not None and int(
-                tool_operation_generation
-            ) != op_generation:
-                raise RuntimeConflictError(
-                    f"fence 失败: tool_operation_generation "
-                    f"{tool_operation_generation} ≠ 行自身 {op_generation}"
-                )
-        elif tool_operation_generation is not None:
-            # 只有代数没有操作行 → 无从对照自身代数，拒绝（防凭空代数）。
-            raise RuntimeConflictError(
-                "fence 失败: tool_operation_generation 必须配 tool_operation_id"
-            )
-        if attempt_id is None:
-            return None
-        return self.get_attempt(str(attempt_id))
 
     # --------------------------------------------------------- ToolOperation
     def create_tool_operation(

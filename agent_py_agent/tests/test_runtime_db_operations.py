@@ -1,6 +1,6 @@
 """R2 权威操作测试（3.txt §5 测试 4-13 + F/G/H 不变量）。
 
-覆盖：三层 fence（F.6/F.7，测试 9）、ToolOperation 状态机（G.1-G.5）、
+覆盖：ToolOperation 状态机（G.1-G.5）、
 资源锁（G.6-G.9，测试 11/12）、mutation 账（G.12-G.14）、root claim 规范化（测试 5/6）、binding 复用
 （D.6，测试 4）、epoch 联动（F.1）。
 """
@@ -34,146 +34,6 @@ def repo(tmp_path):
 def ctx(repo):
     chain = repo.record_run_creation(owner_id=OWNER, run_id="run-main", goal="g")
     return chain, repo
-
-
-# ------------------------------------------------------------------ 三层 fence
-def test_fence_clean_pass(ctx):
-    chain, repo = ctx
-    attempt = repo.verify_fence(
-        agent_run_id=chain["agent_run_id"], attempt_id=chain["attempt_id"]
-    )
-    assert attempt["attempt_id"] == chain["attempt_id"]
-
-
-def test_fence_stale_attempt_rejected(ctx):
-    chain, repo = ctx
-    new = repo.create_attempt(chain["agent_run_id"])  # 接管：新 current
-    with pytest.raises(RuntimeConflictError, match="已不是 current pointer"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"], attempt_id=chain["attempt_id"]
-        )
-    # 新 attempt 放行。
-    repo.verify_fence(agent_run_id=chain["agent_run_id"], attempt_id=new["attempt_id"])
-
-
-def test_fence_epoch_mismatch_rejected(ctx, tmp_path):
-    chain, repo = ctx
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(tmp_path / "work"),
-    )
-    repo.supersede_binding(binding_id=binding["binding_id"], expected_epoch=1)
-    with pytest.raises(RuntimeConflictError, match="workspace_epoch"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            workspace_epoch=1,
-        )
-
-
-def test_fence_operation_generation_invalid(ctx):
-    chain, repo = ctx
-    with pytest.raises(RuntimeConflictError, match="tool_operation_generation"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_generation=0,
-        )
-
-
-def test_fence_operation_generation_must_match_own_row(ctx):
-    """F.6：tool_operation_generation 必须等于操作行自己的 generation。"""
-    chain, repo = ctx
-    op = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="write",
-    )
-    row = repo.get_operation(op["operation_id"])
-    own = int(row["tool_operation_generation"])
-    assert own == 1
-    # 代数 = 行自身值 → 放行。
-    repo.verify_fence(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        tool_operation_id=op["operation_id"],
-        tool_operation_generation=own,
-    )
-    # 代数 ≠ 行自身值 → 拒绝（拿错代数防不了旧操作重放）。
-    with pytest.raises(RuntimeConflictError, match="≠ 行自身"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=own + 1,
-        )
-
-
-def test_fence_operation_generation_requires_operation_id(ctx):
-    """F.6：只有代数没有操作行 → 无从对照自身代数，拒绝凭空代数。"""
-    chain, repo = ctx
-    with pytest.raises(RuntimeConflictError, match="必须配 tool_operation_id"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_generation=3,
-        )
-
-
-def test_fence_unknown_operation_id_rejected(ctx):
-    chain, repo = ctx
-    with pytest.raises(RuntimeConflictError, match="tool_operation 不存在"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id="tool_call:nope",
-        )
-
-
-def test_fence_operation_from_other_run_rejected(ctx):
-    """F.6：操作行属于其它 run → 拒绝（跨 run 重放）。"""
-    chain, repo = ctx
-    other = repo.record_run_creation(owner_id=OWNER, run_id="run-other", goal="g2")
-    op = repo.create_tool_operation(
-        agent_run_id=other["agent_run_id"],
-        attempt_id=other["attempt_id"],
-        operation_type="write",
-    )
-    with pytest.raises(RuntimeConflictError, match="属于其它 run"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=1,
-        )
-
-
-def test_fence_operation_stale_attempt_rejected(ctx):
-    """F.6：操作行挂在旧 attempt（已接管）→ 拒绝（旧行不获权）。"""
-    chain, repo = ctx
-    op = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="write",
-    )
-    new = repo.create_attempt(chain["agent_run_id"])  # 接管：旧 attempt 下线
-    with pytest.raises(RuntimeConflictError, match="已不是 current pointer"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=1,
-        )
-    # 新 attempt 下同一操作行也不获权（行挂旧 attempt）。
-    with pytest.raises(RuntimeConflictError, match="属于其它 attempt"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=new["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=1,
-        )
 
 
 # ----------------------------------------------------------------- ToolOperation
@@ -710,6 +570,8 @@ def test_unscoped_mutation_is_dirty(ctx):
         canonical_scope="", reason="unscoped shell write", attempt_id=chain["attempt_id"]
     )
     assert [r["canonical_scope"] for r in repo.workspace_dirty()] == [""]
+
+
 # ------------------------------------------------------------ claim/binding
 def test_binding_reuse_same_digest(ctx, tmp_path):
     """测试 4：相同规范化 root set（digest）并发创建只得到一个 ACTIVE binding。"""

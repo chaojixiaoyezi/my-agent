@@ -53,9 +53,9 @@ def test_next_generation_preserves_confirmed_resources(tmp_path, settle_previous
     assert repo.get_attempt(chain["attempt_id"])["status"] == (
         "done" if settle_previous else "cancelled"
     )
-    repo.verify_fence(agent_run_id=chain["agent_run_id"], attempt_id=new["attempt_id"])
-    with pytest.raises(RuntimeConflictError, match="已不是 current pointer"):
-        repo.verify_fence(agent_run_id=chain["agent_run_id"], attempt_id=chain["attempt_id"])
+    current = repo.get_agent_run(chain["agent_run_id"])
+    assert current["current_attempt_id"] == new["attempt_id"]
+    assert current["current_attempt_id"] != chain["attempt_id"]
     _assert_resource_outcomes(repo, new["attempt_id"], stable, dirty, "takeover_recovery")
 
 
