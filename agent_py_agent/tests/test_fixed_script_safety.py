@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import shutil
+from functools import wraps
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.assets.script_store import ScriptStore, remove_script_drawer
 from agent_py_agent.agent.scheduler.pre_script import observation_from_result, pre_script_block
+from agent_py_agent.tests.test_quad_qb_script_prelaunch_recheck import _gate_with_hook
 from agent_py_agent.tests.test_space_shared_credential_pool import (
     PORTAL,
     _no_secret,
@@ -69,3 +72,49 @@ def test_real_stderr_tail_reaches_summary_and_monitor(space):
     block = pre_script_block("diagnose", observation)
     assert "同步失败，游标无效" in block
     _no_secret(space, result.output, block)
+
+
+def test_drawer_removal_stays_with_checked_parent(tmp_path, space, monkeypatch):
+    owner = Path(space.agent.home_paths.owner_home_dir)
+    base = owner / "script_data"
+    saved = owner / "original"
+    external = tmp_path / "separate"
+    for parent in (base, external):
+        nested = parent / "cursor" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "state").write_text("keep", encoding="utf-8")
+    (base / "cursor" / "link").symlink_to(external, target_is_directory=True)
+    remove_tree = shutil.rmtree
+
+    @wraps(remove_tree)
+    def swap_parent(path, *args, **kwargs):
+        if Path(path).name == "cursor":
+            base.rename(saved)
+            base.symlink_to(external, target_is_directory=True)
+        return remove_tree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", swap_parent)
+    assert remove_script_drawer(owner, "cursor")
+    assert base.is_symlink()
+    assert (external / "cursor" / "nested" / "state").is_file()
+    assert not (saved / "cursor").exists()
+
+
+def test_replaced_drawer_refused_after_admission(space, monkeypatch):
+    owner = Path(space.agent.home_paths.owner_home_dir)
+    drawer = owner / "script_data" / "cursor"
+    ScriptStore(owner).save_script(AssetDescriptor(id="cursor", kind="script", name="游标"), "print('ran')")
+
+    def replace_drawer():
+        drawer.rename(drawer.with_name("original"))
+        drawer.mkdir()
+
+    gate = _gate_with_hook(monkeypatch, replace_drawer)
+    result = _tool(space, "scripts", {"action": "run", "script_id": "cursor"})
+    receipt = json.loads(result.output)
+    assert drawer.with_name("original").is_dir() and gate.snapshot()["active"] == 0
+    assert not result.ok and receipt["error_code"] == "SCRIPT_DRAWER_CHANGED"
+    assert receipt["started"] is False and receipt["exit_code"] is None
+    assert receipt["effect_outcome"] == "not_started" and receipt["stdout"] == ""
+    assert "数据目录" in receipt["error_message"] and "未启动" in receipt["error_message"]
+    assert "退出码" not in receipt["error_message"]

@@ -31,7 +31,7 @@ from ..assets.descriptor import (
 )
 from ..assets.revision_history import AssetHistoryError, materialize_script
 from ..assets.script_effects import classify_started_failure, script_effects
-from ..assets.script_store import ScriptStore
+from ..assets.script_store import ScriptDrawerError, ScriptStore, prepare_script_drawer
 from ..attempt.egress_broker import SandboxEgressPlan, plan_sandbox_egress
 from ..attempt.sandbox import (
     AttemptExecutionSandbox,
@@ -1123,6 +1123,8 @@ def _recheck_before_launch(cred_leases: tuple[ScriptCredentialLease, ...], captu
     staging_network_check = capture.get('staging_network_check')
     if staging_network_check is not None:
         staging_network_check()
+    if drawer_check := capture.get('drawer_check'):
+        drawer_check()
 
 
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
@@ -1816,14 +1818,9 @@ class ScriptRunner:
         clock = time.monotonic()
         root = self.owner_home / 'tmp' / 'script_exec'
         ensure_private_dir(root, canonical_root=self.owner_home)
-        drawer_base = self.owner_home / 'script_data'
-        ensure_private_dir(drawer_base, canonical_root=self.owner_home)
-        drawer_dir = drawer_base / script_id
-        ensure_private_dir(drawer_dir, canonical_root=self.owner_home)
         staging_root = Path(tempfile.mkdtemp(prefix=f'{script_id}_', dir=root))
         folder = staging_root
         capture['scratch_folder'] = folder
-        capture['drawer_dir'] = drawer_dir
         ds_runtime = None
         cred_stack = ExitStack()
         cred_files: list = []
@@ -1831,6 +1828,9 @@ class ScriptRunner:
         # 出站规划持有路由租约：脚本进程组由 _execute 回收后，在本上下文退出时释放。
         egress: SandboxEgressPlan | None = None
         try:
+            drawer_dir, drawer_check = prepare_script_drawer(self.owner_home, script_id, cred_stack)
+            capture['drawer_dir'] = drawer_dir
+            capture['drawer_check'] = drawer_check
             history = script_history_record(self.owner_home, script_id, self.workspace_root)
             if history is not None:
                 try:
@@ -1927,6 +1927,7 @@ class ScriptRunner:
             system_read_roots = system_read_roots_for_platform() if exact_read_scope and sys.platform in ('darwin', 'linux') else ()
             if exact_read_scope and interpreter == 'python3':
                 runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(executable))
+            drawer_check()
             if exact_read_scope:
                 _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, *ds_runtime.read_roots),
                                            self.owner_scope_root, self.agent_home_root)
@@ -2171,7 +2172,7 @@ class ScriptRunner:
                 error = 'SCRIPT_REVISION_DRIFT'
             if isinstance(exc, AssetDisabledError):
                 error = exc.error_code
-            if isinstance(exc, (ScriptInputTransportError, ManagedOwnerGenerationError, RunOutError)):
+            if isinstance(exc, (ScriptInputTransportError, ScriptDrawerError, ManagedOwnerGenerationError, RunOutError)):
                 error = exc.error_code
             stderr = str(exc)
             execution_error = {'exception_type': type(exc).__name__, 'errno': getattr(exc, 'errno', None), 'message': str(exc)}
@@ -2229,7 +2230,9 @@ class ScriptRunner:
                    'io_contract': metadata.get('io_contract', {})}
         if cleanup:
             context['cleanup_error'] = cleanup
-        if contract_message := output_contract_error_message(error, output, metadata.get('io_contract', {}), stdout=stdout):
+        if error in ('SCRIPT_DRAWER_UNAVAILABLE', 'SCRIPT_DRAWER_CHANGED'):
+            context['error_message'] = stderr
+        elif contract_message := output_contract_error_message(error, output, metadata.get('io_contract', {}), stdout=stdout):
             context['error_message'] = contract_message
         if execution_error:
             context['execution_error'] = execution_error
