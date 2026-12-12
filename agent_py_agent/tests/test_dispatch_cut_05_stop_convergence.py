@@ -135,3 +135,25 @@ def test_stop_convergence_regression_guard_single_pass_due_index_and_idle_early_
     assert wait is not None and 100.0 < wait <= 121.0
     assert next_sec_calls[0] == 0, f"expected 0 next_stop_obligation_seconds calls when page empty, got {next_sec_calls[0]}"
     assert next_wait_calls[0] == 0, f"expected 0 DueIndex next_wait second-pass calls, got {next_wait_calls[0]}"
+
+
+def test_stop_wait_accounts_for_elapsed_discovery(tmp_path, monkeypatch):
+    paths, agent = _make_stop_env(tmp_path)
+    now = time.time()
+    _write_stop_obligation(paths, "deferred", owner_id="local/main", channel="tui", noted_at=now)
+    stop_convergence.due_stop_obligations(paths, now=now)
+    with stop_convergence._LOCK:
+        index = stop_convergence._INDEXES[stop_convergence._root_key(paths)]
+        index.records["deferred"]["next_check_at"] = now + 0.05
+        index.dirty = True
+    clock = [now]
+    names = stop_convergence._obligation_names
+
+    def discover(directory):
+        result = names(directory)
+        clock[0] += 0.1
+        return result
+
+    monkeypatch.setattr(stop_convergence, "_obligation_names", discover)
+    monkeypatch.setattr(stop_convergence, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+    assert control_operation_service.drain_stop_obligations(agent, paths) == 0.0
