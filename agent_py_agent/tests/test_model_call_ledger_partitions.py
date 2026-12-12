@@ -503,7 +503,10 @@ def test_single_purpose_retained_graph_and_split_on_late_second_purpose():
 
 
 def test_reopened_retry_and_late_identity_without_a_retained_start():
-    from agent_py_agent.agent.contracts.model_call_ledger import ModelCallRecord, _ModelCallAggregate
+    from agent_py_agent.agent.contracts.model_call_ledger import (
+        ModelCallRecord,
+        _ModelCallAggregate,
+    )
 
     ledger = ModelCallLedger()
     identity = dict(request_id="request", run_id="run", purpose="main")
