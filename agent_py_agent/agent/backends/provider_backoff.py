@@ -360,19 +360,32 @@ class ProviderRetryScope:
             raise InterruptedError("供应商回复已记录，恢复期确认未获当前执行资格。")
         with self._lock:
             if (logical_call_id, generation) == (self.logical_call_id, self.episode_generation):
-                self.logical_call_id = ""
-                self.first_failed_wall = self.deadline_wall = 0.0
-                self._deadline_monotonic = None
-                self.resumed = False
-                self.failure_count = 0
-                self.last_http_status = None
-                self.last_error_type = ""
-                self.last_error_stage = ""
-                self.last_host = ""
-                self.last_errno_name = ""
-                self.last_retry_after_seconds = 0.0
+                self._clear_call()
                 if self.slot_release_after_success is not None:
                     self.slot_release = self.slot_release_after_success
+
+    def _clear_call(self):
+        self.logical_call_id = ""
+        self.first_failed_wall = self.deadline_wall = 0.0
+        self._deadline_monotonic = None
+        self.resumed = False
+        self.failure_count = 0
+        self.last_http_status = None
+        self.last_error_type = ""
+        self.last_error_stage = ""
+        self.last_host = ""
+        self.last_errno_name = ""
+        self.last_retry_after_seconds = 0.0
+
+    def retire_unanswered_call(self, plan: ProviderRetryPlan) -> bool:
+        # 新线路是独立逻辑调用，不能沿用已耗尽的期限，亦不能当作原调用成功来确认持久恢复。
+        with self._lock:
+            if (self.resumed or not self.replay_allowed or not plan.eligible
+                    or (plan.logical_call_id, plan.episode_generation) != (self.logical_call_id, self.episode_generation)):
+                return False
+            self._clear_call()
+            self._endpoint_key = ""
+            return True
 
     def note_failure(
         self,

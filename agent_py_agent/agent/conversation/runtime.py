@@ -106,6 +106,7 @@ from .background_supply_backoff import (
 from .background_supply_backoff import (
     ProviderSupplyBackoff,
     SupplyNotice,
+    alternate_supply_routes,
     consume_with_supply_guard,
 )
 from .background_tool_policy import (
@@ -3460,10 +3461,7 @@ def _has_other_supply_route(agent, thread_id, run) -> bool:
         return False  # 模型目录暂不可读时，不承诺有其他路线，也不丢弃断供提醒。
     policy = (run or {}).get("execution") or {}
     current = policy.get("profile_id") if policy.get("model_policy") == "fixed" else view.get("selected")
-    # 管理员初始模型同时以 default 和共享编号展示，两行不等于两条路线。
-    initial = view.get("initial_profile") if not view.get("can_share") else None
-    same_route = {"default", initial} if initial and current in {"default", initial} else {current}
-    return any(row.get("available") and row["id"] not in same_route for row in view["profiles"])
+    return bool(alternate_supply_routes(view, current))
 
 
 def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
@@ -6800,6 +6798,8 @@ class BackgroundMainAgentScheduler(
         self.last_progress_policy_suppressed: list[dict[str, object]] = []
         self._last_supervision_at = 0.0
         self._supply_backoff = _supply_backoff_from_agent(self.runtime.agent)
+        if hasattr(self.runtime.agent, "__dict__"):
+            self.runtime.agent._background_supply_backoff = self._supply_backoff
         if supervision := getattr(self.scheduler_service, 'round_supervision', None):
             supervision.provider_ready_at = self._supply_backoff.next_attempt_at
         self._wake_retry_after: dict[str, float] = {}

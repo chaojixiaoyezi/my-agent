@@ -509,8 +509,26 @@ def _tool_snapshots_for_run(
         runtime_snapshot = _frozen_tool_snapshot(agent, request)
     else:
         runtime_snapshot = _empty_tool_runtime_snapshot(agent, request)
-    protocol_snapshot = select_tool_protocol(agent, run_id=request.run_id, request_id=request.request_id,
-                                             runtime_snapshot=runtime_snapshot)
+    from ... import model_request_selection
+    from ...backends.errors import ProviderTransientError
+
+    supply = model_request_selection.supply_turn(agent, request)
+    if supply is not None:
+        supply.before_probe(agent)
+    try:
+        protocol_snapshot = select_tool_protocol(agent, run_id=request.run_id, request_id=request.request_id,
+                                                 runtime_snapshot=runtime_snapshot)
+    except ProviderTransientError as exc:
+        model_request_selection.record_background_outage(agent, request, exc)
+        if supply is None:
+            raise
+        supply.on_failure(agent, exc)
+        try:
+            protocol_snapshot = select_tool_protocol(agent, run_id=request.run_id, request_id=request.request_id,
+                                                     runtime_snapshot=runtime_snapshot)
+        except ProviderTransientError as alternate:
+            supply.on_failure(agent, alternate)
+            raise
     return runtime_snapshot, protocol_snapshot
 
 

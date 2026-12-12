@@ -10,7 +10,11 @@ from dataclasses import dataclass, replace
 from typing import TypeVar
 from uuid import uuid4
 
-from ..backends.errors import is_provider_transient_error
+from ..backends.errors import (
+    ProviderQueueTimeoutError,
+    is_provider_transient_error,
+    is_provider_usage_limit_error,
+)
 from ..runtime_errors import compact_error_message
 
 _Report = TypeVar("_Report")
@@ -19,6 +23,34 @@ QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
 _SUPPLY_NOTICE_FAILURE_COUNT = 6
 # 从本轮首次失败起，达到连续失败次数且满半小时才提醒。
 _SUPPLY_NOTICE_AFTER_SECONDS = 30 * 60
+
+
+def is_supply_outage(exc):
+    # 本地排队、撤销重试资格和账号用量限制不证明模型线路断供。
+    return (is_provider_transient_error(exc) and not is_provider_usage_limit_error(exc)
+            and not isinstance(exc, ProviderQueueTimeoutError)
+            and getattr(exc, "provider_retry_eligible", True) is not False)
+
+
+def supply_route_key(agent):
+    from ..settings.connection_revision import connection_revision
+    from ..settings.model_scope import current_model_selection
+    from ..settings.thread_model_selection import _FINGERPRINT_CONNECTION_FIELDS
+
+    selection = current_model_selection(agent)
+    if not selection or selection.selection_source != "thread":
+        return ""
+    config = agent.config
+    return connection_revision({"profile": selection.resolved_profile_id, "revision": selection.revision,
+                                "connection": {key: getattr(config, key, None) for key in _FINGERPRINT_CONNECTION_FIELDS}})
+
+
+def alternate_supply_routes(view, current):
+    # 管理员初始模型同时以 default 和共享编号展示，两行不等于两条路线。
+    initial = view.get("initial_profile") if not view.get("can_share") else None
+    same_route = {"default", initial} if initial and current in {"default", initial} else {current}
+    rows = (row for row in view["profiles"] if row.get("available") and row["id"] not in same_route)
+    return sorted(rows, key=lambda row: row["id"] != view.get("default_selected"))
 
 
 @dataclass(frozen=True)
@@ -45,6 +77,7 @@ _Notify = Callable[[SupplyNotice], str]
 @dataclass
 class _Streak:
     first_failure_at: float
+    outage: tuple[str, float] = ("", 0.0)
     failures: int = 0
     delay: float = 0.0
     retry_at: float = 0.0
@@ -67,6 +100,13 @@ class ProviderSupplyBackoff:
     def should_attempt(self, thread_id: str, now: float) -> bool:
         return now >= self.next_attempt_at(thread_id)
 
+    def active_outage_since(self, thread_id, agent, now):
+        streak = self._streaks.get(thread_id)
+        if streak is None or now >= streak.retry_at:
+            return 0.0
+        key, since = streak.outage
+        return since if key and key == supply_route_key(agent) else 0.0
+
     def next_attempt_at(self, thread_id: str) -> float:
         streak = self._streaks.get(str(thread_id))
         return streak.retry_at if streak else 0.0
@@ -74,10 +114,12 @@ class ProviderSupplyBackoff:
     # LLM: now 是失败时刻；保持原指数、封顶和日志字段，不能改成持久 policy 的失败计数。
     # 函数用途: 增加该会话的内存失败次数并推迟下次尝试，返回供日志使用的事实。
     def record_failure(
-        self, thread_id: str, now: float, *, task_id: str = "", error_type: str = "", notify: _Notify | None = None,
+        self, thread_id: str, now: float, *, task_id: str = "", error_type: str = "", route_key: str = "", notify: _Notify | None = None,
     ) -> dict[str, object]:
         key = str(thread_id)
         streak = self._streaks.setdefault(key, _Streak(now))
+        if streak.outage[0] != route_key:
+            streak.outage = (route_key, now)
         streak.failures += 1
         # 只翻倍上次等待，封顶后不再计算不断增长的 2**n（长期断供也不能溢出）。
         streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
@@ -154,7 +196,8 @@ def _absorb_provider_supply_failure(
 ) -> bool:
     if not is_provider_transient_error(exc):
         return False
-    payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=type(exc).__name__, notify=notify)
+    payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=type(exc).__name__, notify=notify,
+                                     route_key=getattr(exc, "supply_route_key", ""))
     payload["error_type"] = exc.__class__.__name__
     payload["error"] = compact_error_message(exc)
     _print_supply_event("provider_supply_backoff", payload)
