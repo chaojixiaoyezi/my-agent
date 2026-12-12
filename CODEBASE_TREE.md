@@ -6,6 +6,7 @@
 - `agent_py_agent/tests/test_scheduler_stall_watchdog.py` 覆盖 TUI 与飞书的检测、续跑竞争、用户决定与调度分页。
 - `agent_py_agent/tests/test_scheduler_merge_recovery.py` 联测两类 owner 的提醒归属、取消墓碑、投递路由与工作流重领。
 - `agent_py_agent/tests/test_scheduler_quarantined_wake_heal.py` 覆盖 TUI 与飞书的定时唤醒隔离、原轮结算和后续周期。
+- `agent_py_agent/tests/test_scheduler_wake_progress.py` 验证手动轮次等候前台释放，以及准备阶段耗尽预算后下一轮唤醒仍能执行。
 
 ## 8420 工具归档索引回归
 

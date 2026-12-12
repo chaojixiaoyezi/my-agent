@@ -3968,7 +3968,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 return []
             with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
                 try:
-                    scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False, deadline=deadline)
+                    # 给持久唤醒留一个存储分片。窗口较短时平分余量，保持同一轮的全局截止时间。
+                    # 单次 I/O 越过准备期限时，prepare_tick 保留步骤游标，完成一轮后让就绪读取先走。
+                    remaining = max(0.0, deadline - time.monotonic())
+                    prepare_until = deadline - min(remaining / 2, STORAGE_LANE_SLICE_MS / 1000)
+                    scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False, deadline=prepare_until)
                 except ObservationIndexIncomplete:
                     pass
                 finally:
