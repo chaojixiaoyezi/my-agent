@@ -110,7 +110,7 @@ def test_completion_ttl_runs_without_candidates_and_is_throttled_per_root(tmp_pa
 
 # LLM: 测试使用真实持久存储与伪终态进程记录，不启动或杀宿主进程。
 # 函数用途: 组装隔离 owner/thread 的旧 v1 或 v4 普通任务记录，验证通知重入与权限边界。
-def _fixture(tmp_path, status="exited", *, stopped=False):
+def _fixture(tmp_path, status="exited", *, stopped=False, finished_at=2.0):
     owner = tmp_path / "owner"
     store = ConversationStore(owner / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "a", "channel": "tui", "channel_conversation_id": "a"})
@@ -136,7 +136,7 @@ def _fixture(tmp_path, status="exited", *, stopped=False):
                    child_pid=99999998 if child_known else 0, child_pid_birth_token="test-child" if child_known else "",
                    reserved_at=1.0, started_at=1.0 if child_known else 0, child_launch_started=child_known,
                    handoff_confirmed=child_known, stop_requested=stopped,
-                   finished_at=2.0 if status in {"exited", "killed", "not_started"} else None,
+                   finished_at=finished_at if status in {"exited", "killed", "not_started"} else None,
                    exit_code=0 if status in {"exited", "killed"} else None)
     authority.write(payload)
     process_registry.clear()
@@ -1360,7 +1360,7 @@ def test_h09_process_ttl_queries_real_pending_wake(tmp_path, monkeypatch, wake_s
 
     from agent_py_agent.agent.conversation import process_events as module
 
-    agent, params, authority = _fixture(tmp_path)
+    agent, params, authority = _fixture(tmp_path, finished_at=1_000_000_000.0)
     store = agent.conversation_store
     if wake_state == "missing":
         notice_id = "wake-missing"
@@ -1371,7 +1371,7 @@ def test_h09_process_ttl_queries_real_pending_wake(tmp_path, monkeypatch, wake_s
         if wake_state == "handled":
             store.wakes.mark_handled(notice_id)
     payload = authority.load("bg-test-notice").record
-    authority.write({**payload, "finished_at": 1_000_000_000.0, "completion_notice_id": notice_id})
+    authority.write({**payload, "completion_notice_id": notice_id})
     monkeypatch.setattr(module, "_PROCESS_COMPLETION_PRUNE_TIMES", OrderedDict())
     module._prune_consumed_process_records(store, authority)
     assert bool(authority.load("bg-test-notice").record) is (wake_state == "pending")
@@ -1407,7 +1407,7 @@ def test_h09_process_ttl_does_not_delete_other_store_pending_wake(tmp_path, monk
 def test_process_prune_preserves_record_after_wake_lookup_error(tmp_path, monkeypatch, caplog, error_type):
     from agent_py_agent.agent.conversation import process_events as module
 
-    agent, params, authority = _fixture(tmp_path)
+    agent, params, authority = _fixture(tmp_path, finished_at=1_000_000_000.0)
     store = agent.conversation_store
     signal = store.wakes.raise_signal({
         "thread_id": params.task_attributes["conversation_thread_id"],
@@ -1416,7 +1416,7 @@ def test_process_prune_preserves_record_after_wake_lookup_error(tmp_path, monkey
     notice_id = signal.wake_signal_id
     store.wakes.mark_handled(notice_id)
     payload = authority.load("bg-test-notice").record
-    authority.write({**payload, "finished_at": 1_000_000_000.0, "completion_notice_id": notice_id})
+    authority.write({**payload, "completion_notice_id": notice_id})
 
     def fail_pending_read(_notice_id, *, deadline=None):
         raise error_type("process prune wake lookup failed")
