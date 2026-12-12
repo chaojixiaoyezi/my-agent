@@ -4300,6 +4300,7 @@ agent_py_agent/
 |   |-- test_decision_skill_projection.py # Skill名卡动态投影、原搜索可达及None旧字节等价
 |   |-- test_tool_presentation_projection.py # 工具schema收起、原搜索恢复及真实插件撤销
 |   |-- test_tool_default_deferral.py # 工具自己声明的默认收起：开关、索引、搜索找回、保护条件与决策投影并集
+|   |-- test_tool_discovery_guidance.py # 双身份工具发现、动作重定向和授权提示回归
 |   |-- test_ctxopt_prompt_persona.py # 核心系统提示词去重、版本化AGENTS种子迁移与人格全段保护回归
 |   |-- test_ctxopt_self_map.py # 动态能力族计数、多租户隔离与未知技能目录状态回归
 |   |-- test_ctxopt_background_context.py # 后台上下文总预算与各节配额上限回归

@@ -531,14 +531,13 @@ def _search_deferred_tool_result(
     )
     candidates = []
     if query and query not in requested:
-        term = query.casefold()
-        for spec, score in _deferred_tool_search_hits(registry, query, snapshot, limit, category):
-            # 明确按目录中的短用途词查找时允许直接加载，仍由原检索器过滤停用词、限制范围和数量。
-            purpose_match = score > 0 and len(term) >= 2 and term in spec.hints.deferred_summary.casefold()
-            if score >= MIN_RECOMMENDED_TOOL_SCORE or purpose_match or any(term == word.casefold() for word in spec.keywords):
-                if spec.name not in {item.name for item in specs}:
-                    specs.append(spec)
-            elif score > 0 and spec.name not in {item.name for item in specs}:
+        seen = {spec.name for spec in specs}
+        for spec, score, load in _deferred_tool_search_hits(registry, query, snapshot, limit, category):
+            if spec.name in seen:
+                continue
+            if load:
+                specs.append(spec)
+            elif score > 0:
                 candidates.append({**_tool_search_card(spec), "score": score, "status": "candidate"})
     loaded_names = [spec.name for spec in specs]
     payload = {
@@ -701,8 +700,15 @@ def _resolve_tool_search_names(registry: Any, snapshot: ToolRuntimeSnapshot, nam
 # 函数用途: 提取同一 retriever 的带分候选，供搜索回执决定是否自动加载。
 def _deferred_tool_search_hits(registry: Any, query: str, snapshot: ToolRuntimeSnapshot, limit: int, category: str):
     specs, by_name, indexed = _deferred_tool_projection(registry, snapshot).get(category, ((), {}, ()))
-    return [(by_name[hit.name], hit.score) for hit in registry.retriever.search(query, indexed, limit)
-            if hit.name in by_name] if specs else []
+    if not specs:
+        return []
+    # 先在当前类别和授权范围匹配完整用途，避免无关工具的子串得分挤占 limit。
+    term = query.casefold()
+    exact = [spec for spec in indexed if any(term == word.casefold() for word in spec.hints.keywords)]
+    # 二字子串也能在长关键词中得到高分。只有完整声明的短词才足以加载，摘要只参与检索。
+    hits = registry.retriever.search(query, exact or indexed, limit)
+    return [(by_name[hit.name], hit.score, bool(exact) or (len(term) > 2 and hit.score >= MIN_RECOMMENDED_TOOL_SCORE))
+            for hit in hits if hit.name in by_name]
 
 
 # LLM: 仅生成检索投影，不热改工具实例或原生定义；能力别名不是查询路由，仍由同一retriever评分和快照过滤。
