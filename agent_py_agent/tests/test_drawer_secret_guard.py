@@ -241,7 +241,9 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             assert not quarantine.exists()
             return
         if case == 'large':
-            assert result.ok and 'SCRIPT_DRAWER_SCAN_INCOMPLETE' in receipt['stderr_tail']
+            assert not result.ok and receipt['exit_code'] == 0
+            assert receipt['error_code'] == 'SCRIPT_DRAWER_SCAN_INCOMPLETE'
+            assert receipt['error_code'] in receipt['stderr_tail']
             assert '8388608' in receipt['stderr_tail'] and 'history' in receipt['stderr_tail']
             assert not quarantine.exists()
             return

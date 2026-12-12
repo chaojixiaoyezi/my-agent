@@ -17,6 +17,8 @@ from ..common.nofollow_fs import (
 from ..path_access_policy import HOST_SECRET_DIR_NAME, agent_home_root_for_owner
 from ..tooling.host_output_redaction import _material_raw_values, credential_echo_variants
 
+_SCAN_INCOMPLETE = 'SCRIPT_DRAWER_SCAN_INCOMPLETE'
+
 
 def quarantine_dir(owner: Path) -> Path:
     # 正式 owner 共用已被宿主隐藏的 secrets，独立 runner 也只使用宿主传入的根。
@@ -64,6 +66,9 @@ class DrawerSecretGuard:
         if not (self.isolated or self.failed):
             if self.warning:
                 stderr = '\n'.join(filter(None, (stderr, self.warning)))
+                # 静默监控只看结构化结果。保留超时、非零退出和清理失败各自的首因。
+                if not error and capture.get('exit_code') == 0 and not capture.get('cleanup_error'):
+                    error = _SCAN_INCOMPLETE
             return error, stdout, stderr
         # 不再投影命中时的子进程输出，也不让它进入产物发布与投递。取消仍由调用方原样上抛。
         lines = [error or capture.get('error_code'), self.warning]
@@ -76,8 +81,8 @@ class DrawerSecretGuard:
 
     def _warn(self, label, reason):
         if not self.warning:
-            self.warning = (f'SCRIPT_DRAWER_SCAN_INCOMPLETE：抽屉文件 {label} 未查完（{reason}），'
-                            '不能确认没有账号密码；请检查未扫描内容，抽屉只存水位线等状态')
+            self.warning = (f'{_SCAN_INCOMPLETE}：脚本已运行，抽屉文件 {label} 未查完（{reason}），'
+                            '不能确认没有账号密码。请先检查未扫描内容，抽屉只存水位线等状态。')
 
     def _scan(self, parent, parts, patterns):
         with os.scandir(parent) as children:
