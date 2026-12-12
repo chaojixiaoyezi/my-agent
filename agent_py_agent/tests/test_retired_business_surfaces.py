@@ -206,3 +206,16 @@ def test_retired_config_non_default_values_warn_without_exposing_contents(tmp_pa
     warnings = load_config(path).config_warnings
     assert all(any(notice.startswith(key + ":") and "已退役" in notice for notice in warnings) for key in defaults)
     assert "synthetic-hidden" not in str(warnings) and path.read_text() == original
+
+
+@pytest.mark.parametrize("action", ("list_policy_rules", "remove_policy_rule"))
+def test_policy_authority_change_is_not_a_schema_error(action):
+    from agent_py_agent.agent.conversation.business_access import BusinessError
+    from agent_py_agent.agent.tooling.action_policy import manage_existing_policy
+
+    params = {"action": action, "owner_id": "local/main", "policy_group": "intercept.rules"}
+    if action == "remove_policy_rule":
+        params.update(rule_id="fixture", expected_revision=1, idempotency_key="fixture-remove")
+    with pytest.raises(BusinessError) as refused:
+        manage_existing_policy(SimpleNamespace(owner_id="local/main"), params, authorize=lambda: False)
+    assert refused.value.code == "CAPABILITY_DENIED" and refused.value.effect_outcome == "not_started"

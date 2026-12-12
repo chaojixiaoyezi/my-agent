@@ -1427,8 +1427,10 @@ def manage_existing_policy(home, params, *, authorize):
     import hashlib
 
     group = params.get("policy_group")
-    if type(group) is not str or group not in _policy_collections or not authorize():
+    if type(group) is not str or group not in _policy_collections:
         raise BusinessError("INVALID_SCHEMA")
+    if not authorize():
+        raise BusinessError("CAPABILITY_DENIED")
     collection, shape, field, _ = _policy_collections[group]
     owner = home.owner_id
     action = params["action"]

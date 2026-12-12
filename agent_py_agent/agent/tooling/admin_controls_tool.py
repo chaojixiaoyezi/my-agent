@@ -330,6 +330,10 @@ class AdminControlsTool(BaseTool):
                 result = manage_existing_policy(target, params, authorize=authorized)
         except (ValueError, RuntimeError, OSError) as error:
             code = getattr(error, "code", "TOOL_PERSISTENCE_FAILED")
+            if code == "CAPABILITY_DENIED" and getattr(error, "effect_outcome", "") == "not_started":
+                return ToolHandlerOutcome(TOOL_NAME, False,
+                    "管理员授权或目标归属已变化，策略操作未执行。请由管理员重新核对目标和当前权限。", error_code=code,
+                    effect_outcome="not_started")
             message = (f"未能确认策略操作（{code}）。请用规范 owner_id 和 policy_group 重查原组；"
                        "移除时复制同一项 rule_id、expected_revision 并填写 idempotency_key，不要盲目重试。")
             return ToolHandlerOutcome(TOOL_NAME, False, message, error_code=code,
