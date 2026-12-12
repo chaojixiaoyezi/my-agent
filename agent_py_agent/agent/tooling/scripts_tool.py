@@ -1002,7 +1002,7 @@ def _format_credential_prestart_error(
         effect_outcome="not_started",
     )
     reason = str(space.get("reason") or "")
-    target_label = str(space.get("target") or failed_target or "").strip()
+    target_label = str(failed_target or space.get("target") or "").strip()
     card_hint = str(
         space.get("card_guidance")
         or (
@@ -1011,7 +1011,7 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if reason == "missing" or "无该系统凭据" in str(exc):
+    if reason == "missing":
         code = "CREDENTIAL_NOT_FOUND"
         label = target_label or "<未指定目标>"
         msg = (
@@ -1027,12 +1027,14 @@ def _format_credential_prestart_error(
         msg = f"沙箱不可用：{classified['message']} {classified['next_action']}".strip()
     else:
         code = str(classified["error_code"] or "CREDENTIAL_NOT_AUTHORIZED")
-        msg = f"{classified['message']} {classified['next_action']}".strip()
+        label = f"凭据目标 {target_label}：" if target_label else ""
+        msg = f"{label}{classified['message']} {classified['next_action']}".strip()
 
     extra: dict[str, object] = {
         "stage": classified["detail_stage"],
         "failure_stage": classified["failure_stage"],
         "next_action": classified["next_action"],
+        **({"credential_target": target_label} if target_label else {}),
         **({"inner_code": classified["inner_code"]} if "inner_code" in classified else {}),
         "credential_execution": build_credential_telemetry(
             credential_ref=cred_ref,
@@ -1315,12 +1317,8 @@ def execute_fixed_script(
                             ),
                         )
                     )
-    except (CredentialInputError, SandboxUnavailable) as exc:
-        return _format_credential_prestart_error(
-            exc,
-            failed_target=current_target,
-            cred_ref=str(explicit_credential_ref or ""),
-        )
+    except ToolCancelled:
+        raise
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         return _format_credential_prestart_error(
             exc,
@@ -1465,17 +1463,20 @@ def execute_fixed_script(
         result = getattr(exc, "script_result", None)
         if result is not None and _rfield(result, "launch_id") == launch_id:
             return _project_raw_result(result)
-        if isinstance(exc, (CredentialInputError, SandboxUnavailable)):
+        index = getattr(exc, "script_credential_index", None)
+        if index is not None or isinstance(exc, (CredentialInputError, SandboxUnavailable)) or (
+            getattr(exc, "error_code", "") or getattr(exc, "code", "")
+        ):
+            if index is None and len(lease_entries) == 1:
+                index = 0
+            failed_target, ref = "", explicit_credential_ref
+            if type(index) is int and 0 <= index < len(lease_entries):
+                failed_target, lease = lease_entries[index]
+                ref = lease.credential_ref
             return _format_credential_prestart_error(
                 exc,
-                failed_target=targets[0] if targets else "",
-                cred_ref=str(explicit_credential_ref or (lease_entries[0][1].credential_ref if lease_entries else "")),
-            )
-        if getattr(exc, "error_code", "") or getattr(exc, "code", ""):
-            return _format_credential_prestart_error(
-                exc,
-                failed_target=targets[0] if targets else "",
-                cred_ref=str(explicit_credential_ref or ""),
+                failed_target=failed_target,
+                cred_ref=str(ref or ""),
             )
         return _prestart_error(
             "SCRIPT_CONFIGURATION_ERROR",

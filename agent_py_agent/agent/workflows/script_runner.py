@@ -1106,6 +1106,16 @@ def _script_admission_owner_key(capture, folder) -> str:
     return str(owner or folder)
 
 
+@contextmanager
+def _checking_script_credential(index: int):
+    """仅携带本次租约的序号，换卡后仍能定位请求中的目标，不把材料带出执行期。"""
+    try:
+        yield
+    except Exception as exc:
+        _stamp_attribute(exc, 'script_credential_index', index)
+        raise
+
+
 # LLM: Q-04：与 f22876f77 的携卡 shell 同一合同。排队等名额期间受管 owner 代次、执行授权、卡片状态与代次都可能变化；
 #   名额内、启动之前按已解出材料再核一次。不通过就不启动：名额由 _execute 归还，凭据 FD 与 scratch 由 _prepare 关闭清理，
 #   错误按原类型上抛，回执记未启动。
@@ -1114,12 +1124,14 @@ def _recheck_before_launch(cred_leases: tuple[ScriptCredentialLease, ...], captu
     require_managed_owner_generation("native_script_launch")
     lease_materials = capture.get('cred_lease_materials')
     if lease_materials:
-        for lease, mat in lease_materials:
-            lease.verify_before_attempt(capture.get('definition_ref', ''), mat)
+        for idx, (lease, mat) in enumerate(lease_materials):
+            with _checking_script_credential(idx):
+                lease.verify_before_attempt(capture.get('definition_ref', ''), mat)
     elif cred_leases:
         single_mat = capture.get('cred_material')
         for idx, lease in enumerate(cred_leases):
-            lease.verify_before_attempt(capture.get('definition_ref', ''), single_mat if idx == 0 else None)
+            with _checking_script_credential(idx):
+                lease.verify_before_attempt(capture.get('definition_ref', ''), single_mat if idx == 0 else None)
     staging_network_check = capture.get('staging_network_check')
     if staging_network_check is not None:
         staging_network_check()
@@ -1782,8 +1794,9 @@ class ScriptRunner:
         _, metadata = load_script(self.owner_home, script_id, workspace_root=self.workspace_root)
         capture['definition_ref'] = execution_definition_ref(metadata, kind='script')
         if has_cred:
-            for lease in cred_leases:
-                lease.verify_before_attempt(capture['definition_ref'])
+            for idx, lease in enumerate(cred_leases):
+                with _checking_script_credential(idx):
+                    lease.verify_before_attempt(capture['definition_ref'])
             if not self.use_sandbox or os.name != 'posix' or sys.platform not in ('darwin', 'linux'):
                 raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SCRIPT_CREDENTIAL_SANDBOX_REQUIRED')
             if sys.platform == 'linux':
@@ -1887,24 +1900,25 @@ class ScriptRunner:
                 cred_files_map: dict[str, str] = {}
                 lease_materials: list[tuple[ScriptCredentialLease, object]] = []
                 for idx, (target_key, lease) in enumerate(cred_entries):
-                    material = cred_stack.enter_context(
-                        lease.credential_use(lease.credential_ref, consumer='shell')
-                    )
-                    if lease.declared_origins and str(getattr(material, 'origin', '') or '') not in lease.declared_origins:
-                        from ..user_space.task_credential_storage import CredentialInputError
-
-                        raise CredentialInputError(
-                            'CREDENTIAL_BINDING_INVALID',
-                            f'凭据{(" " + target_key) if target_key else ""}的站点'
-                            f' {getattr(material, "origin", "") or "未知"} 不在这个固化脚本声明的访问站点'
-                            f'（{"、".join(lease.declared_origins)}）内，凭据未下发、脚本未启动。'
-                            '要用到其它系统，请用 scripts(action="save") 另存为新的 script_id 再运行。',
-                            stage='authorization',
-                            effect_outcome='not_started',
+                    with _checking_script_credential(idx):
+                        material = cred_stack.enter_context(
+                            lease.credential_use(lease.credential_ref, consumer='shell')
                         )
-                    cf = cred_stack.enter_context(
-                        credential_file_for_child(material, sandbox_backend=_platform.system(), slot_index=idx)
-                    )
+                        if lease.declared_origins and str(getattr(material, 'origin', '') or '') not in lease.declared_origins:
+                            from ..user_space.task_credential_storage import CredentialInputError
+
+                            raise CredentialInputError(
+                                'CREDENTIAL_BINDING_INVALID',
+                                f'凭据{(" " + target_key) if target_key else ""}的站点'
+                                f' {getattr(material, "origin", "") or "未知"} 不在这个固化脚本声明的访问站点'
+                                f'（{"、".join(lease.declared_origins)}）内，凭据未下发、脚本未启动。'
+                                '要用到其它系统，请用 scripts(action="save") 另存为新的 script_id 再运行。',
+                                stage='authorization',
+                                effect_outcome='not_started',
+                            )
+                        cf = cred_stack.enter_context(
+                            credential_file_for_child(material, sandbox_backend=_platform.system(), slot_index=idx)
+                        )
                     cred_files.append(cf)
                     lease_materials.append((lease, material))
                     map_key = target_key or str(getattr(material, 'origin', '') or lease.credential_ref)
@@ -2152,7 +2166,7 @@ class ScriptRunner:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if has_cred and not capture.get('started') and not isinstance(
                 exc, (_EntrypointMissing, _HistorySnapshotMissing, AssetDisabledError, ScriptInputTransportError, RunOutError)
-            ) and any(tok in str(exc) for tok in ('凭据', '不属于', '身份无法核验', '无权', '已过期', '已撤销', '未就绪')):
+            ) and getattr(exc, 'script_credential_index', None) is not None:
                 _stamp_launch_id(exc, launch_id)
                 raise
             delivery_unverified = getattr(exc, 'delivery_admission_unverified', False) is True

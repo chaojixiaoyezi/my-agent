@@ -5,6 +5,8 @@ import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.user_space import task_credential_material
+from agent_py_agent.agent.user_space.task_credentials import credential_path
 from agent_py_agent.tests import test_space_shared_credential_pool as pool
 
 
@@ -57,3 +59,34 @@ def test_definition_read_error_is_a_complete_prestart_receipt(space, monkeypatch
     assert body['stdout'] == body['stderr'] == body['stderr_tail'] == ''
     assert 'unreadable' in body['error_message'] and 'PermissionError' in body['error_message']
     assert body['next_action']
+
+
+def test_recheck_refusal_names_the_lease_that_changed(space, monkeypatch):
+    pool._submit(space, pool.PORTAL, secret=pool._secret(space.kind, 'portal'))
+    second = pool._submit(space, pool.LOG_PORTAL, secret=pool._secret(space.kind, 'log'), alias=pool.LOG_ALIAS)
+    home = space.agent.home_paths.owner_home_dir
+    ScriptStore(home).save_script(AssetDescriptor('check', 'script', '巡检'), 'print("unexpected")\n')
+    read_row = task_credential_material.read_credential_row
+    second_path = credential_path(home, second)
+    checked = []
+
+    def rotated(path, **kwargs):
+        row = read_row(path, **kwargs)
+        if path == second_path and kwargs['stage'] == 'credential_recheck':
+            checked.append(True)
+            return {**row, 'generation': int(row.get('generation', 1)) + 1}
+        return row
+
+    monkeypatch.setattr(task_credential_material, 'read_credential_row', rotated)
+    outcome = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'check',
+                                            'credentials': [pool.PORTAL, pool.LOG_ALIAS]})
+    assert checked == [True]
+    body = json.loads(outcome.output)
+    assert not outcome.ok and body['started'] is False and body['exit_code'] is None
+    assert body['effect_outcome'] == outcome.effect_outcome == 'not_started'
+    assert body['error_code'] == 'CREDENTIAL_INPUT_UNAVAILABLE'
+    assert body['credential_target'] == pool.LOG_ALIAS
+    assert pool.LOG_ALIAS in body['error_message'] and pool.PORTAL not in body['error_message']
+    assert body['credential_execution']['credential_ref'] == second
+    assert body['credential_execution']['launch_id'] == body['launch_id'] != ''
+    pool._no_secret(space, outcome.output, outcome.metadata)
