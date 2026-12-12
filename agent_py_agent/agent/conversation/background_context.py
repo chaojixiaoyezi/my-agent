@@ -16,7 +16,7 @@ from ..contracts.subagent_completion import (
 )
 from ..memory_archive.tokens import estimate_tokens
 from ..runtime_errors import runtime_error_report
-from ..subagents.role_templates import active_model_subagent_tools
+from ..subagents.role_templates import active_model_tools
 from ..user_space.owner_policy import owner_policy_for_new_work
 from .background_tool_policy import (
     BackgroundToolPolicyRequest,
@@ -91,7 +91,7 @@ def model_visible_wake_signal(signal: object) -> dict[str, Any] | None:
     visible_snapshot = dict(snapshot)
     for key in ("allowed_tools", "disabled_tools"):
         if key in visible_snapshot:
-            visible_snapshot[key] = active_model_subagent_tools(
+            visible_snapshot[key] = active_model_tools(
                 tool_names(visible_snapshot.get(key))
             )
     payload["policy_snapshot"] = visible_snapshot

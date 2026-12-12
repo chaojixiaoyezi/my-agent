@@ -678,7 +678,7 @@ def test_stage_b_v2_4_exclusive_carrier_publishes_without_confirmation_popup(tmp
         ),
     )
     assert lesson_carrier(procedural) == "skill"
-    queued = agent.subagents.enqueue_lesson_candidates([procedural])
+    queued = agent.skill_learning.enqueue_lesson_candidates([procedural])
     assert [row["status"] for row in queued["queued"]] == ["queued"]
     assert queued["refused"] == [] and queued["deferred"] == []
     assert len(store.pending_requests()) == 1

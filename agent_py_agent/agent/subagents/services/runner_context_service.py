@@ -234,6 +234,9 @@ class SubAgentRunnerContextService:
             "output_json": task.output_json,
             "dependencies_json": task.dependencies_json,
         }
+        from ...common.owner_memory import protect_child_memory
+
+        protect_child_memory(boundary, owner or getattr(self.manager, "owner_home_dir", ""))
         if prohibited_actions:
             boundary["prohibited_actions"] = prohibited_actions
         if task.delegable_scope_record is not None:

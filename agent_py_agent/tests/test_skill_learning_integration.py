@@ -20,7 +20,6 @@ from agent_py_agent.agent.capability.skill_learning import (
 )
 from agent_py_agent.agent.capability.skill_learning_prompt import OUTPUT_SCHEMA_VERSION
 from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
-from agent_py_agent.agent.capability.skill_proposals import SkillProposalService
 from agent_py_agent.agent.capability.task_learning_bridge import (
     TaskLearningEvidence,
     enqueue_completed_task_learning,
@@ -31,10 +30,8 @@ from agent_py_agent.agent.conversation.business_contracts import (
 )
 from agent_py_agent.agent.conversation.learning_source import user_dialogue_projection
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.settings.config import AgentConfig, normalize_agent_config
-from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
 from agent_py_agent.agent.subagents.models import SubAgentParsedOutput, SubAgentTask
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -244,15 +241,13 @@ def _subagent_task(run_id: str) -> SubAgentTask:
                         attributes={"learning_source": user_dialogue_projection()})
 
 
-def test_subagent_lesson_proposals_wait_for_user_confirmation(tmp_path: Path) -> None:
+def test_subagent_result_does_not_enqueue_learning(tmp_path: Path) -> None:
     home = ensure_my_agent_home(tmp_path / "home")
     agent = SimpleAgent(
         AgentConfig(my_agent_home=str(tmp_path / "home"), prompt_files=[], enable_self_learning=True),
         tmp_path / "ws",
     )
-    manager = SubAgentManager(tmp_path / "subagents", candidate_service=CandidateService(home.owner_memory_candidates_jsonl))
-    manager.skill_proposals = SkillProposalService(home)
-    manager.enqueue_lesson_candidates = agent.skill_learning.enqueue_lesson_candidates
+    manager = agent.subagents
     task = _subagent_task("run-1")
     manager.save(task)
     structured = SubAgentParsedOutput(
@@ -270,11 +265,11 @@ def test_subagent_lesson_proposals_wait_for_user_confirmation(tmp_path: Path) ->
         run_id=task.id, dry_run=False, ok=True, message="已完成", status="DONE",
         turn_end_reason="completed", structured_output=structured,
     ))
-    assert manager.skill_proposals.list() == []
+    assert agent.memory_candidates.list() == []
     pending = agent.skill_learning.store.pending_requests()
 
     assert result.ok is True
-    assert len(pending) == 1
+    assert not pending
     assert not (home.owner_home_dir / "skills" / "learned").exists()
 
 

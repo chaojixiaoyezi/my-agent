@@ -6,6 +6,7 @@ from __future__ import annotations
 """Tool wrapper for grant-backed subagent exec requests."""
 
 import json
+import platform
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,7 @@ class ControlledExecToolRequest:
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
-# LLM: apply=true 会直接进入 subprocess.Popen，当前没有 bwrap/OS sandbox；即使已有父级 grant 也必须单独审批。
+# 子运行的命令复用平台写保护，仍须单独审批。
 # 类用途: 让子代理在父级限定的命令和目录内先预览计划，获得用户批准后再真正执行。
 class ControlledExecTool(BaseTool):
     # LLM: 仅 registry 构造注入宿主来源，grant 和用户 apply 参数都不能把自管凭据加入环境。
@@ -153,6 +154,25 @@ class ControlledExecTool(BaseTool):
         )
 
 
+def _child_sandbox(boundary, owner, decision):
+    from ..attempt.sandbox import AttemptExecutionSandbox, AttemptSandboxSpec
+    from ..common.owner_memory import owner_memory_roots
+    from ..path_access_policy import agent_home_root_for_owner
+
+    root = agent_home_root_for_owner(owner)
+    cwd = Path(decision.cwd)
+    return AttemptExecutionSandbox(AttemptSandboxSpec(
+        attempt_view=cwd, staging_root=cwd, shared_workspace=owner, owner_home=owner,
+        # grant 仍校验命令与 cwd。构建缓存、临时文件等隐式写入沿用命令原权限。
+        protected_persona_root=owner, full_access=True,
+        # 整个用户容器先只读，只恢复当前用户目录。cwd 不是额外写授权，记忆根最后绝对只读。
+        write_scope_denied_roots=(root / "owners",) if root else (),
+        extra_write_roots=(owner,), implicit_attempt_write_roots=False,
+        protected_write_paths=tuple(owner_memory_roots(owner)),
+        network_access=boundary.get("network_access_mode") != "disabled",
+    ))
+
+
 # LLM: 原 grant、审批和清理合同不变；实际 shell 启动沿宿主来源擦洗，不把来源名写入计划或工具结果。
 # 函数用途: 预览受控命令或执行已经获批的命令和任务清理，并保留原结构化结果。
 def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHandlerOutcome:
@@ -192,6 +212,24 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
         apply=_bool_value(request.params.get("apply")),
     )
     plan = plan_controlled_exec(exec_request)
+    owner = _boundary_value(request.write_boundary, "child_memory_owner")
+    if owner:
+        from ..common.owner_memory import (
+            CHILD_MEMORY_REFUSAL,
+            CHILD_MEMORY_WRITE_DENIED,
+            owner_memory_target,
+        )
+        from ..path_access_policy import agent_home_root_for_owner, owner_home_containing
+
+        # 回收和命令回执由宿主落盘，不经过子进程沙箱。
+        root = agent_home_root_for_owner(owner)
+        targets = [plan.trash_hint.get("source_path"), exec_request.task_dir if plan.trash_hint else None,
+                   exec_request.artifact_dir or "shell_gateway_outputs", *grant.path_scope]
+        resolved = ((request.workspace_root / Path(raw).expanduser()).resolve() for raw in targets if raw)
+        if any(owner_memory_target(Path(owner), path) or (root and (home := owner_home_containing(path, root))
+               and owner_memory_target(home, path)) for path in resolved):
+            return ToolHandlerOutcome("controlled_exec", False, CHILD_MEMORY_REFUSAL,
+                                      error_code=CHILD_MEMORY_WRITE_DENIED, effect_outcome="not_started")
     if exec_request.apply and plan.action == "use_task_trash":
         trash_result = move_to_task_trash(
             TaskTrashMoveRequest(
@@ -208,17 +246,37 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
             _trash_payload(trash_result, grant.id, plan.reason),
         )
     if exec_request.apply and plan.allowed and plan.action == "execute_shell":
-        execution = execute_shell_command(shell_request_from_controlled_exec(exec_request),
-                                          host_credential_env_names=request.host_credential_env_names)
+        from .sandbox import MissingMemoryMount, SandboxUnavailable
+
+        try:
+            sandbox = _child_sandbox(request.write_boundary, Path(owner), plan.shell_decision) if owner else None
+            execution = execute_shell_command(shell_request_from_controlled_exec(exec_request),
+                                              host_credential_env_names=request.host_credential_env_names, sandbox=sandbox)
+        except SandboxUnavailable as exc:
+            system = platform.system()
+            backend = {"Linux": "bwrap", "Darwin": "Seatbelt"}.get(system, "命令沙箱")
+            reason = ("缺少必要的只读挂载源" if isinstance(exc, MissingMemoryMount)
+                      else f"{backend} 不可用或未通过隔离检查")
+            system = "macOS" if system == "Darwin" else system
+            action = "请优先改用已授权的文件工具；必须运行命令时，请父级选择具备可用沙箱的环境。"
+            return ToolHandlerOutcome("controlled_exec", False,
+                f"{system} {reason}，无法安全保护用户记忆和人格文件，命令未启动。{action}",
+                error_code="SANDBOX_UNAVAILABLE", effect_outcome="not_started", next_action=action)
+        note = ("子代理的用户记忆和人格文件只读；如需交回经验，请用 record_lesson。"
+                if sandbox is not None else "")
+        ok = bool(execution.executed and execution.exit_code == 0 and not execution.timed_out
+                  and not execution.cleanup_required and not execution.error_type and not execution.cancelled)
+        # 工具提示由宿主字段生成，不从 stderr 推断失败原因；普通退出故障与未知副作用分开。
+        output = _execution_payload(execution, grant.id, note=note if not ok else "")
         if execution.cleanup_required:
             return ToolHandlerOutcome(
                 "controlled_exec",
                 False,
-                _execution_payload(execution, grant.id),
+                output,
                 error_code="TOOL_OPERATION_OUTCOME_UNKNOWN",
                 effect_outcome="unknown",
                 effect_source_ref=execution.audit_ref,
-                next_action="先按本次审计回执核对进程出生身份、后代退出和命令副作用。确认前禁止原样重试。",
+                next_action="先按本次审计回执核对进程出生身份、后代退出和命令副作用。确认前禁止原样重试。" + note,
             )
         if execution.error_type:
             err_type = str(execution.error_type or "")
@@ -232,21 +290,34 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
                 err_code = "COMMAND_FAILED" if execution.executed else "TOOL_RUNTIME_ERROR"
                 rep_code = ""
             return ToolHandlerOutcome(
-                "controlled_exec", False, _execution_payload(execution, grant.id),
+                "controlled_exec", False, output,
                 error_code=err_code,
                 reported_error_code=rep_code,
                 effect_outcome="unknown" if execution.executed else "not_started",
-                next_action="检查审计中的异常类型、工作目录和可执行文件，再核对本次命令副作用。",
+                next_action="检查审计中的异常类型、工作目录和可执行文件，再核对本次命令副作用。" + note,
             )
         if execution.cancelled:
             return ToolHandlerOutcome(
                 "controlled_exec",
                 False,
-                _execution_payload(execution, grant.id),
+                output,
                 error_code="CANCELLED",
+                next_action="命令已取消，请核对已发生的副作用。" + note,
             )
-        ok = bool(execution.executed and execution.exit_code == 0 and not execution.timed_out)
-        return ToolHandlerOutcome("controlled_exec", ok, _execution_payload(execution, grant.id))
+        if not ok and sandbox is not None:
+            if not execution.executed:
+                reason, effect = "命令未启动", "not_started"
+            elif execution.timed_out or execution.exit_code is None:
+                reason, effect = ("命令超时" if execution.timed_out else "未收到命令退出码"), "unknown"
+            else:
+                reason, effect = f"命令退出码为 {execution.exit_code}", "failed"
+            return ToolHandlerOutcome(
+                "controlled_exec", False, output,
+                error_code="COMMAND_FAILED" if execution.executed else "TOOL_RUNTIME_ERROR",
+                effect_outcome=effect,
+                next_action=f"{reason}，请先核对命令输出和实际副作用。" + note,
+            )
+        return ToolHandlerOutcome("controlled_exec", ok, output)
     plan_ok = _plan_result_ok(plan)
     plan_output = _plan_payload(plan, grant.id)
     if not plan_ok:
@@ -349,7 +420,7 @@ def _plan_result_ok(plan) -> bool:
     return bool(plan.allowed or plan.action == "use_task_trash")
 
 
-def _execution_payload(execution, grant_id: str) -> str:
+def _execution_payload(execution, grant_id: str, *, note: str = "") -> str:
     payload = asdict(execution)
     decision = payload.get("decision")
     if isinstance(decision, dict):
@@ -364,6 +435,7 @@ def _execution_payload(execution, grant_id: str) -> str:
             "grant_id": grant_id,
             "allowed": bool(execution.decision.allowed),
             "action": "execute_shell",
+            **({"sandbox_note": note} if note else {}),
             "execution": payload,
         },
         ensure_ascii=False,

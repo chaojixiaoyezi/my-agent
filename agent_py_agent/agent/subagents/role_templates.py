@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.nofollow_fs import read_bytes_beneath
+from ..common.owner_memory import MEMORY_WRITE_TOOLS
 from ..common.value_parsing import StringListOptions, string_list
 from ..tooling.write_boundary import WRITE_TOOL_ORDER
 
@@ -103,7 +104,7 @@ COORDINATOR_TOOLS = [
 # must pass this single retirement/dependency closure before prompt or execution exposure.
 # run_command includes run_in_background, so its same-session continuation tool is inseparable.
 # 函数用途: 清理已退休工具，并保证能启动后台命令的子代理同时能查询、等待和停止该命令。
-def active_model_subagent_tools(value: object) -> list[str]:
+def active_model_tools(value: object) -> list[str]:
     if not isinstance(value, list | tuple | set):
         return []
     tools = [
@@ -118,6 +119,10 @@ def active_model_subagent_tools(value: object) -> list[str]:
     if SHELL_TOOL in tools and PROCESS_SESSION_TOOL not in tools:
         tools.insert(tools.index(SHELL_TOOL) + 1, PROCESS_SESSION_TOOL)
     return tools
+
+
+def active_model_subagent_tools(value: object) -> list[str]:
+    return [name for name in active_model_tools(value) if name.partition(":")[0] not in MEMORY_WRITE_TOOLS]
 
 
 @dataclass(frozen=True)

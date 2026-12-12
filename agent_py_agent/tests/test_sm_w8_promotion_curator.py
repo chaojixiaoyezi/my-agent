@@ -680,12 +680,16 @@ def test_standalone_and_runner_carrier_share_request_key_and_schema(tmp_path: Pa
         SkillLearningSettings(autonomous_verified=True),
         SkillLearningRuntime(backend=None, snapshot_provider=lambda: SimpleNamespace(entries=())),
     )
+    denied = service.promote(candidate.candidate_id, automatic=True)
+    assert denied.reason_code == "PROMOTION_MANUAL_REQUIRED" and not store.pending_requests()
+    service.review(candidate.candidate_id, approved=True, reviewer="admin")
+    candidate = candidates.get(candidate.candidate_id)
     intake = learning.enqueue_lesson_candidates([candidate])
     assert not intake["refused"] and not intake["deferred"]
     assert intake["queued"][0]["status"] == "queued"
     before = store.read_request(store.pending_requests()[0])
 
-    delegated = service.promote(candidate.candidate_id, automatic=True)
+    delegated = service.promote(candidate.candidate_id, reviewer="admin")
 
     assert (delegated.status, delegated.reason_code) == ("withdrawn", "DELEGATED_TO_SKILL_CARRIER")
     pending = store.pending_requests()

@@ -84,6 +84,9 @@ def agent_tree_model_preview(payload: dict[str, object]) -> str:
     nodes = _rows(payload.get("nodes"))
     preview = {**payload, "nodes": [], "details_omitted": True, "total_nodes": len(nodes)}
     preview["details_read_policy"] = "完整节点及产物引用请使用本次工具的 read_artifact_hint；不要拼接归档路径。"
+    if "lesson_report" in preview and len(_json(preview)) > _LIVE_CHARS:
+        preview.pop("lesson_report")
+        preview["lesson_report_omitted"] = True
     selected: list[dict[str, object]] = []
     for node in nodes:
         row = _pick(node, ("run_id", "parent_run_id", "role", "status", "replaced_by", "failure_type", "current_tool",

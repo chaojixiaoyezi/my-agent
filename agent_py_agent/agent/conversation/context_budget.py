@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..contracts.subagent_completion import completion_service_window_facts
+from ..contracts.subagent_completion import completion_lesson_facts, completion_service_window_facts
 from ..memory_archive.tokens import estimate_tokens
 from .projection_numbers import nonnegative_int as _safe_nonnegative_int
 
@@ -256,13 +256,22 @@ def _bounded_active_wake_signal(
 # 函数用途: 遍历当前wake各层，保住所有子任务身份，同时减少重复的完成消息正文。
 def _bounded_wake_value(value: object, budget: BackgroundContextBudget) -> Any:
     if isinstance(value, dict):
-        return {key: _bounded_value(item, budget) if key in {
-            "summary", "content", "completion_message", "message", "text",
-        } and isinstance(item, str) else _bounded_wake_value(item, budget)
-                for key, item in value.items()}
+        row = _bounded_lessons(value, budget)
+        for key, item in value.items():
+            if key in row:
+                continue
+            if key in {"summary", "content", "completion_message", "message", "text"} and isinstance(item, str):
+                row[key] = _bounded_value(item, budget)
+            else:
+                row[key] = _bounded_wake_value(item, budget)
+        return row
     if isinstance(value, list):
         return [_bounded_wake_value(item, budget) for item in value]
     return deepcopy(value)
+
+
+def _bounded_lessons(value: dict, budget: BackgroundContextBudget) -> dict[str, object]:
+    return completion_lesson_facts(value, max_string_chars=budget.max_string_chars, max_list_items=budget.max_list_items)
 
 
 # LLM: Child result refs are durable continuation inputs, like 会话运行时 inter-agent completion
@@ -327,6 +336,7 @@ def _bounded_subagent_completion_item(
             limit=ref_limit,
         ),
         "observed_at": value.get("observed_at", 0.0),
+        **_bounded_lessons(value, budget),
         **completion_service_window_facts(value),
     }
     if preview != message:

@@ -498,6 +498,32 @@ def resolve_capability_scope_path(
         return None
 
 
+def child_memory_request_denied(manager, task, request) -> bool:
+    # 授权时目录有优先级，但两组显式声明均不能包含用户记忆写入目标。
+    return child_memory_denied(manager, task, requested_capability_tool_names(request),
+        [*(request.path_scope or ()), *(request.cwd_scope or ())], commands=request.requested_commands)
+
+
+def child_memory_denied(manager, task, tools, paths, *, commands=()) -> bool:
+    """写权限和命令工作区不含用户记忆，仅读取的工具保留原范围。"""
+    from ..common.owner_memory import MEMORY_WRITE_TOOLS, owner_memory_target
+    from ..contracts.file_write_policy import WRITE_TOOL_NAMES
+
+    names = {str(tool).strip().partition(":")[0] for tool in tools}
+    if names & MEMORY_WRITE_TOOLS:
+        return True
+    if names and not commands and not names.intersection(WRITE_TOOL_NAMES) and not names.intersection(
+        {"run_command", "terminal_session", "process_session", "controlled_exec"}
+    ):
+        return False
+    owner = (getattr(getattr(manager, "home_paths", None), "owner_home_dir", None)
+             or getattr(manager, "owner_home_dir", "") or getattr(manager, "owner_scope_root", ""))
+    if not owner:
+        return False
+    return any((target := resolve_capability_scope_path(manager, task, raw)) is not None
+               and owner_memory_target(Path(owner), target) for raw in paths or ())
+
+
 # LLM: 路径解析在 canonical request/grant 的写入锁内调用，只有绝对路径进入新记录；失败不得静默漏掉请求范围。
 # 函数用途: 冻结一组能力范围，使授权续跑不受 Gateway 进程 cwd 或后续界面工作目录影响。
 def normalized_capability_paths(manager, task, paths):

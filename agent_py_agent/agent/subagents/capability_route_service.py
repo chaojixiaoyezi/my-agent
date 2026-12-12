@@ -17,6 +17,11 @@ from ..common.json_io import (
     append_private_text,
     write_private_text_file_atomic,
 )
+from ..common.owner_memory import (
+    CHILD_MEMORY_PARENT_NOTICE,
+    CHILD_MEMORY_REFUSAL,
+    CHILD_MEMORY_WRITE_DENIED,
+)
 from ..contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 from ..runtime_errors import runtime_error_report
 from .capability_scope import (
@@ -35,7 +40,7 @@ from .rendering import render_capability_route_markdown
 from .reports import CapabilityRouteRecord, CapabilityRouteReport
 from .runner_session_liveness import has_fresh_runner_session
 from .services.indexing.records import IndexReportParams
-from .services.lifecycle import RecordCapabilityGapParams
+from .services.lifecycle import RecordCapabilityGapParams, RecordCapabilityRedirectParams
 from .task_control import task_control_blocks_execution
 from .utils import _merge_list, _new_id
 
@@ -551,6 +556,8 @@ def _resolution_summary(run_id: str, outcome: str, ids: list[str], staging: dict
     listed = ",".join(ids[:8]) or "无"
     if outcome == "granted":
         return f"子代理 {run_id} 的能力申请 {listed} 已授权落账，继续同一任务后续执行。"
+    if outcome == "denied" and reason == CHILD_MEMORY_WRITE_DENIED:
+        return f"子代理 {run_id} 的申请 {listed} 收到裁决。{CHILD_MEMORY_PARENT_NOTICE}"
     if outcome == "denied":
         return f"子代理 {run_id} 的能力申请 {listed} 已被显式拒绝（{reason}）；按现有权限调整方案或交付能完成的部分。"
     code = staging.get("code") or reason or "未授权"
@@ -632,6 +639,8 @@ def capability_resolution_signal(
 def _child_guidance_message(ids: list[str], staging: dict[str, str], reason: str, needed: str) -> str:
     listed = ",".join(ids[:8]) or "无"
     code = staging.get("code") or reason or "未授权"
+    if code == CHILD_MEMORY_WRITE_DENIED:
+        return f"[能力申请结清] {listed} 未获授权（{code}）。{CHILD_MEMORY_REFUSAL}"
     head = f"[能力申请结清] 申请 {listed} 未获授权（{code}）；父级没有、也不会为它增加任何目录或工具权限。"
     if staging.get("staging_location"):
         return head + (
@@ -781,6 +790,20 @@ def _record_route_resolution_wake(manager, run_id: str, fact: dict[str, object])
     except Exception:
         _LOGGER.error("capability_resolution_wake ledger save failed (run_id=%s outcome=%s)",
                       run_id, fact.get("outcome"), exc_info=True)
+
+
+def record_child_memory_denial(manager, task, request):
+    """原申请以 CLOSED 结清，父级裁决与后台路由分别沿用各自的通知和续跑入口。"""
+    manager.lifecycle.record_capability_redirect(task.id, RecordCapabilityRedirectParams(
+        request_id=request.id, resolution_kind="denied", code=CHILD_MEMORY_WRITE_DENIED,
+        reason=CHILD_MEMORY_REFUSAL,
+    ))
+
+
+def settle_child_memory_denial(manager, task, request):
+    record_child_memory_denial(manager, task, request)
+    return notify_terminal_capability_outcome(manager, task, outcome="denied",
+        request_ids=[request.id], reason=CHILD_MEMORY_WRITE_DENIED)
 
 
 # LLM: GAP 路由与父级 resolve 共用同一终态合同：先把未授权结论写入子代理消息箱，没有须父级裁决的申请

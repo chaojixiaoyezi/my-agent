@@ -5,12 +5,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from ..common.home_paths import owner_root_path_fields, v2_home_path_fields
+from ..common.home_paths import home_paths, owner_root_path_fields, v2_home_path_fields
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
     default_permissions_payload,
@@ -121,6 +125,51 @@ def owner_navigation_seeds(paths: Any) -> tuple[str, str]:
         _seed_from_template(paths.memory_md, default_memory_md()),
         _seed_from_template(paths.memory_hot_md, default_memory_hot_md()),
     )
+
+
+def owner_memory_navigation(md: Path, hot: Path) -> tuple[tuple[Path, str], ...]:
+    return ((md, "# Memory\n\n"), (hot, "# Memory HOT\n\n"))
+
+
+def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> bool:
+    """仅恢复缺失的规范导航或策略种子，不接受子进程正文，已有内容永不覆盖。"""
+    if owner.resolve(strict=True) != owner or not owner.is_relative_to(root / "owners"):
+        raise ValueError("用户目录与规范路径不符")
+    paths = owner_root_path_fields(owner)
+    if path == paths["owner_memory_policy_json"]:
+        seed = json.dumps(default_memory_policy_payload(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    else:
+        md, hot = paths["owner_memory_md"], paths["owner_memory_hot_md"]
+        if path not in (md, hot):
+            raise ValueError("仅恢复记忆导航和策略文件")
+        layout = home_paths(root)
+        if owner == layout.owner_home_dir:
+            navigation, hot_navigation = owner_navigation_seeds(layout)
+            seed = hot_navigation if path == hot else navigation
+        else:
+            seed = dict(owner_memory_navigation(md, hot))[path]
+    return publish_owner_seed(path, seed.encode("utf-8"))
+
+
+def publish_owner_seed(path: Path, content: bytes) -> bool:
+    """同目录完整写入、刷盘后原子发布；并发创建者先发布则放弃，绝不截短已有文件。"""
+    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".seed", dir=path.parent)
+    try:
+        try:
+            view = memoryview(content)
+            while view:
+                view = view[os.write(descriptor, view):]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
 
 
 def _owner_persona_seed(template_path: Path, default: str, owner_kind: object, index: int) -> str:

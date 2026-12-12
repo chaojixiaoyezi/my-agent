@@ -1,3 +1,9 @@
+## 子代理记忆写入边界
+
+- `agent_py_agent/agent/common/owner_memory.py` 定义用户记忆路径、专属工具和子运行的拒绝回执。
+- `agent_py_agent/agent/subagents/services/runner_result_service.py` 将子运行经验交回父级。旧的自动入库适配器已移除。
+- `agent_py_agent/tests/test_child_memory.py` 验证双渠道授权、执行边界、父级交接和主会话写入。
+
 ## OpenAI 兼容接口流式解析
 
 - `agent_py_agent/agent/backends/think_prefix.py` 将供应商回复开头的思考标签与正文分流，供 SSE 和非流式响应共用。

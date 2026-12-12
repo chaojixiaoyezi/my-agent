@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ...contracts.subagent_completion import (
+    completion_lesson_facts,
     completion_takeover_hint_facts,
     completion_tool_failure_halt_facts,
 )
@@ -128,6 +129,7 @@ def _direct_child_prompt_row(item: dict[str, object]) -> dict[str, object]:
         ],
     )
     # 授权阶段同码连续失败收口事实沿完成合同的同一投影交给递归父级，不另拼字段。
+    row.update(completion_lesson_facts(item))
     row.update(completion_tool_failure_halt_facts(item))
     row.update(completion_takeover_hint_facts(item))
     requests = item.get("open_capability_requests")

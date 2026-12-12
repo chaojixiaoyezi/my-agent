@@ -1765,7 +1765,8 @@ class ShellTool(BaseTool):
         except (OSError, TypeError, ValueError, SandboxUnavailable) as exc:
             if egress is not None:
                 egress.release()
-            return ToolHandlerOutcome(self.model_spec.name, False, f"后台命令未启动：{type(exc).__name__}",
+            detail = (str(exc) if isinstance(exc, SandboxUnavailable) else "") or type(exc).__name__
+            return ToolHandlerOutcome(self.model_spec.name, False, f"后台命令未启动：{detail}",
                                       error_code="SANDBOX_UNAVAILABLE" if isinstance(exc, SandboxUnavailable) else "COMMAND_FAILED",
                                       effect_outcome="not_started")
         except BaseException:

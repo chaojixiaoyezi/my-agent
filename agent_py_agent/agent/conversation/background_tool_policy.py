@@ -10,7 +10,7 @@ from ..subagents.role_templates import (
     OWNER_TASK_TOOLS,
     SELF_DISCOVERY_TOOLS,
     SHELL_SESSION_TOOLS,
-    active_model_subagent_tools,
+    active_model_tools,
 )
 from ..tooling.registry_auth import (
     CATALOG_ONLY_TOOL_GRANT,
@@ -302,7 +302,7 @@ def background_tool_policy_decision(
         default_tools, regime_sources = _with_thread_regime_tools(default_tools, request)
         tools = list(dict.fromkeys((*default_tools, *_BACKGROUND_MANAGEMENT_TOOLS)))
         sources = [f"default_profile:{profile}", *regime_sources]
-    tools = active_model_subagent_tools(tools)
+    tools = active_model_tools(tools)
     tools, removed = _apply_policy_limits(tools, request)
     if removed:
         sources.append("owner_or_task_policy")

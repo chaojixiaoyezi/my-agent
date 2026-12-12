@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 from ..contracts.subagent_completion import completion_takeover_hint_facts
 from ..runtime_errors import runtime_error_report
 from .capability_scope import request_scope_snapshot
+from .direct_parent_lifecycle import terminal_lessons
 from .models import (
     SUBAGENT_WAKE_STATUSES,
     TaskStatus,
@@ -119,10 +120,28 @@ class RunnerCompletionNotifier:
         self._notify_parent_terminal(
             task,
             None,
-            {},
+            self._terminal_lesson_handoff(task),
             status=status,
             parent_thread=parent_thread,
         )
+
+    def _terminal_lesson_handoff(self, task: Any) -> dict:
+        """停止没有 output.json；补投也可能缺少输出。优先复用同次冻结快照，旧记录才补读直属节点。"""
+        snapshot = (getattr(task, "attributes", {}) or {}).get("completion_lessons")
+        if isinstance(snapshot, dict) and snapshot:
+            return snapshot
+        if not getattr(task, "child_ids", None):
+            return {}
+        children = {}
+        if self.load_task is not None:
+            for child_id in dict.fromkeys(task.child_ids):
+                try:
+                    child = self.load_task(child_id)
+                except Exception:
+                    continue  # 缺失来源由 terminal_lessons 明确标记
+                if getattr(child, "id", None) == child_id:
+                    children[child_id] = child
+        return terminal_lessons(task, [], children)
 
     # LLM: 自然结果与外部取消经过各自准入后共用此处；先更新原任务关联，再发布原 wake／观察配对。
     #   BLOCKED 关联更新后复读当前 canonical，再以 CAS 保留已授权接续或控制终态；旧 result/wake 历史不改。
@@ -166,6 +185,8 @@ class RunnerCompletionNotifier:
                 else f"subagent-finished:{task_id}:{status}"
             )
             root_task_id = str(getattr(task, "root_id", "") or task_id)
+            if "lessons" not in output_payload and result is not None:
+                output_payload = {**output_payload, **self._terminal_lesson_handoff(task)}
             metadata = _metadata(task, result, output_payload)
             evidence_refs = completion_evidence_refs(task, output_payload, metadata)
             # Publish through the store's wake-first pair operation. Two separate writes let the

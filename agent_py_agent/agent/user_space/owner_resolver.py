@@ -6,7 +6,6 @@ import contextlib
 import json
 import os
 import stat
-import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ from ..common.path_segments import safe_path_segment
 from ..io.verified_read_cache import resolve_directory_cached
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from .home_layout import MyAgentHomePaths, _write_seed_file
+from .home_layout_v2 import owner_memory_navigation, publish_owner_seed
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
     default_permissions_payload,
@@ -361,8 +361,7 @@ def _owner_seed_files(result: OwnerHomeResult) -> tuple[tuple[Path, str], ...]:
         (result.soul_md, soul),
         (result.user_md, user),
         (result.agents_md, agents),
-        (result.memory_md, "# Memory\n\n"),
-        (result.memory_hot_md, "# Memory HOT\n\n"),
+        *owner_memory_navigation(result.memory_md, result.memory_hot_md),
         (result.routing_index_md, "# Owner Memory Routing Index\n\n"),
         (result.memory_candidates_jsonl, ""),
         (result.memory_ops_jsonl, ""),
@@ -447,22 +446,7 @@ def _write_seed_json(path: Path, payload: dict[str, object]) -> None:
         _release_interrupted_seed_link(path)
         return
     content = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".seed", dir=path.parent)
-    try:
-        try:
-            view = memoryview(content)
-            while view:
-                view = view[os.write(descriptor, view):]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            return
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(temporary)
+    publish_owner_seed(path, content)
 
 
 # LLM: 发布在 os.link 之后、删临时名之前被强杀时，最终文件多出一个同目录临时名（st_nlink==2），no-follow 读取方按

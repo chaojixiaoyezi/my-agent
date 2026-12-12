@@ -16,6 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common.owner_memory import (
+    CHILD_MEMORY_REFUSAL,
+    CHILD_MEMORY_WRITE_DENIED,
+    owner_memory_target,
+)
 from ..contracts import file_write_policy
 from ..contracts.file_write_policy import FileWritePolicy
 from ..contracts.gates.models import GateDecision
@@ -274,6 +279,9 @@ def validate_write_boundary(
             target = _resolve_boundary_path(raw_path, workspace_root, roots)
         except ValueError as exc:
             return f"写入被阻止: {exc}"
+        memory_owner = write_boundary.get("child_memory_owner")
+        if memory_owner and owner_memory_target(Path(str(memory_owner)), target):
+            return WriteBoundaryDenial(CHILD_MEMORY_REFUSAL, CHILD_MEMORY_WRITE_DENIED)
         access_decision = path_policy.check_with_external_roots(target, external_roots)
         if access_decision.allowed:
             access_decision = path_policy.host_write_decision(target)

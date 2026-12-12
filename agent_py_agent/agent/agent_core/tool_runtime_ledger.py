@@ -249,6 +249,13 @@ def write_boundary_with_runtime_ledger(
     _attach_owner_task_write_scope(merged, agent, params)
     _attach_granted_execution_workspace_roots(merged, agent, params)
     _attach_managed_business_write_scope(merged, agent, params)
+    # CLI 派工的根执行也走 task_local，父边和委派约束均不能证明主会话身份。
+    from ..runtime_context import is_main_agent_run
+
+    if not is_main_agent_run(agent, params):
+        from ..common.owner_memory import protect_child_memory
+
+        protect_child_memory(merged, merged.get("canonical_owner_home_root") or merged.get("effective_owner_scope_root"))
     _attach_default_task_execution_cwd(merged, agent, params)
     from ..path_access_policy import DelegableScope
 

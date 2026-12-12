@@ -32,9 +32,6 @@ from agent_py_agent.agent.memory_store.migration import MemoryMigrationService
 from agent_py_agent.agent.memory_store.operations import memory_content_hash
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.settings.config import AgentConfig, normalize_agent_config
-from agent_py_agent.agent.subagents.manager import SubAgentManager
-from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
-from agent_py_agent.agent.subagents.models import SubAgentParsedOutput, SubAgentTask
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
 from agent_py_agent.cli.parser import main as cli_main
@@ -43,27 +40,21 @@ LESSON = "修改共享状态前先读取当前版本，再用精确版本做比�
 GOAL = "修复并发写入导致的状态覆盖"
 
 
-def _task(run_id: str = "run-1") -> SubAgentTask:
-    return SubAgentTask(
-        id=run_id,
-        root_id="project-root",
-        goal=GOAL,
-        thought="",
-        plan=[],
-        output_json=f"/artifacts/{run_id}/output.json",
-        updated_at=100.0,
-    )
-
-
 def _runtime(tmp_path: Path) -> SimpleNamespace:
     home = ensure_my_agent_home(tmp_path / "home")
     candidates = CandidateService(home.owner_memory_candidates_jsonl)
-    manager = SubAgentManager(tmp_path / "subagents", candidate_service=candidates)
-    return SimpleNamespace(home=home, candidates=candidates, manager=manager, service=SkillProposalService(home))
+    return SimpleNamespace(home=home, candidates=candidates, service=SkillProposalService(home))
 
 
 def _record_lesson(ctx: SimpleNamespace, lesson: str = LESSON, run_id: str = "run-1") -> list:
-    return ctx.manager.memory_candidates.record_result_candidates(_task(run_id), lessons=[lesson], findings=[])
+    """旧版已落账候选仍可审核，夹具直接走候选仓库。"""
+    digest = hashlib.sha256(lesson.encode()).hexdigest()
+    return [ctx.candidates.observe(CandidateObservation(
+        candidate_type="lesson", content=lesson, subject_key=f"subagent.lesson.{digest}",
+        scope=MemoryScope("project", "project:project-root", applies_when=GOAL),
+        origin="subagent_lesson", source_task_ids=("project-root",), source_run_ids=(run_id,),
+        promotion_target="lesson", observation_id=f"subagent:{run_id}:lesson:{digest}",
+    ))]
 
 
 def seed_proposals_from_candidates(service: SkillProposalService, candidates: list[object]) -> list:
@@ -71,11 +62,8 @@ def seed_proposals_from_candidates(service: SkillProposalService, candidates: li
     from agent_py_agent.agent.capability.asset_promotion import register_asset
     from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
 
-    eligible = [item for item in candidates if skill_proposals.lesson_candidate_eligible(item)]
-    if not eligible:
-        return []
     now = skill_proposals._utc_now()
-    drafts = [skill_proposals.build_lesson_proposal(item, now=now) for item in eligible]
+    drafts = [skill_proposals.build_lesson_proposal(item, now=now) for item in candidates]
     with service._locked():
         created = [service._create_if_absent(item) for item in drafts]
     result = [item for item in created if item is not None]
@@ -133,12 +121,11 @@ def test_explicit_off_agent_has_no_service_and_creates_no_directory(tmp_path: Pa
         tmp_path / "workspace",
     )
 
-    assert agent.subagents.skill_proposals is None
     assert agent.home_paths.owner_skill_proposals_dir == agent.home_paths.owner_data_dir / "skill_proposals"
     assert not agent.home_paths.owner_skill_proposals_dir.exists()
 
 
-def test_enabled_agent_wires_service_to_scoped_owner_paths(tmp_path: Path) -> None:
+def test_service_uses_scoped_owner_paths(tmp_path: Path) -> None:
     config = AgentConfig(
         my_agent_home=str(tmp_path / "home"),
         prompt_files=[],
@@ -148,7 +135,7 @@ def test_enabled_agent_wires_service_to_scoped_owner_paths(tmp_path: Path) -> No
         my_agent_owner_id="ou_1",
     )
     agent = SimpleAgent(config, tmp_path / "workspace")
-    service = agent.subagents.skill_proposals
+    service = SkillProposalService(agent.home_paths, config=agent.config)
     owner_home = agent.home_paths.owner_home_dir
 
     assert isinstance(service, SkillProposalService)
@@ -204,44 +191,6 @@ def test_scenario_wording_labels_applies_when_not_goal(tmp_path: Path) -> None:
     ), "lesson-ffffffffffff").when_to_use
     assert bare == "处理与来源子代理任务相似的工作时参考。"
     assert "任务目标" not in bare
-
-
-def test_non_lesson_model_inferred_and_provenance_less_candidates_are_ignored(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path)
-    findings = ctx.manager.memory_candidates.record_result_candidates(
-        _task(), lessons=[], findings=[{"id": "finding-1", "claim": "长期事实候选不是 Skill。", "confidence": 0.9}]
-    )
-    inferred = ctx.manager.memory_candidates.record_introspection_lesson(
-        _task(), suggested_params={"timeout": 60}, failure_type="timeout", attempts=1, confidence=0.9
-    )
-    orphan = ctx.candidates.observe(
-        CandidateObservation(
-            candidate_type="lesson",
-            content="没有任务来源的经验不能生成提案。",
-            subject_key="subagent.lesson.orphan",
-            scope=MemoryScope("project", "project:orphan"),
-            origin="subagent_lesson",
-            evidence_refs=({"source_ref": "manual-note"},),
-            promotion_target="lesson",
-        )
-    )
-    mislabeled = ctx.candidates.observe(
-        CandidateObservation(
-            candidate_type="long_term_fact",
-            content="类型不是 lesson 的候选即使标成子代理经验也不能生成提案。",
-            subject_key="subagent.lesson.mislabeled",
-            scope=MemoryScope("project", "project:project-root"),
-            origin="subagent_lesson",
-            source_task_ids=("project-root",),
-            source_run_ids=("run-1",),
-        )
-    )
-    ignored = [*findings, inferred, orphan, mislabeled, SimpleNamespace(candidate_type="lesson")]
-
-    assert (inferred.candidate_type, inferred.origin, orphan.status) == ("lesson", "model_inferred", "pending_review")
-    assert (mislabeled.origin, mislabeled.status) == ("subagent_lesson", "pending_review")
-    assert seed_proposals_from_candidates(ctx.service, ignored) == []
-    assert not ctx.home.owner_skill_proposals_dir.exists()
 
 
 def test_curator_migration_keeps_skill_proposal_directory(tmp_path: Path) -> None:
@@ -442,81 +391,8 @@ def test_invalid_missing_and_corrupt_proposals_return_structured_codes(tmp_path:
     assert not _target(ctx).exists()
 
 
-PROCEDURAL_LESSON = "1. 修改共享状态前先读取当前版本。\n2. 再用精确版本做比较交换写入。"
-
-
-def _run_with(
-    ctx: SimpleNamespace,
-    proposals: object,
-    *,
-    lesson: str = LESSON,
-    enqueue_callback: object | None = None,
-) -> tuple:
-    ctx.manager.skill_proposals = proposals
-    if enqueue_callback is not None:
-        ctx.manager.enqueue_lesson_candidates = enqueue_callback
-    task = ctx.manager.create_run(goal=GOAL, thought="记录经验", plan=["整理"])
-    structured = SubAgentParsedOutput(found=True, ok=True, status="DONE", summary="已完成", lessons=[lesson])
-    result = ctx.manager.runner_result.record_runner_result(
-        RecordRunnerResultParams(
-            run_id=task.id,
-            dry_run=False,
-            ok=True,
-            message="已完成",
-            status="DONE",
-            turn_end_reason="completed",
-            structured_output=structured,
-        )
-    )
-    saved = ctx.manager.load(task.id)
-    return result, saved, Path(saved.work_log_file).read_text(encoding="utf-8")
-
-
-def test_proposal_failure_never_affects_runner_result(tmp_path: Path) -> None:
+def test_historical_proposal_waits_for_user_confirmation(tmp_path: Path) -> None:
     ctx = _runtime(tmp_path)
-
-    def _exploding_enqueue(_candidates):
-        raise RuntimeError("carrier queue unavailable")
-
-    result, saved, work_log = _run_with(
-        ctx,
-        ctx.service,
-        lesson=PROCEDURAL_LESSON,
-        enqueue_callback=_exploding_enqueue,
-    )
-
-    assert result.ok is True and saved.status == "DONE"
-    assert [item.candidate_type for item in ctx.candidates.list()] == ["lesson"]
-    assert "skill_carrier_error=RuntimeError" in work_log
-    assert not ctx.home.owner_skill_proposals_dir.exists()
-
-
-def test_runner_result_keeps_proposal_pending_until_user_confirmation(tmp_path: Path) -> None:
-    # 最新 R-7 / V2-4 边界：自主 runner 流程绝不生成 S1 待确认提案；程序型候选只走宿主自动入队回调，
-    # 而显式调用 S1 SkillProposalService 时仍须经用户按精确 revision 确认后才会安装。
-    ctx = _runtime(tmp_path)
-    enqueued_ids: list[str] = []
-
-    def _enqueue(candidates):
-        queued = []
-        for item in candidates:
-            enqueued_ids.append(item.candidate_id)
-            queued.append({"candidate_id": item.candidate_id, "request_key": "deadbeef01234567", "status": "queued"})
-        return {"queued": queued, "refused": [], "deferred": []}
-
-    result, saved, work_log = _run_with(
-        ctx,
-        ctx.service,
-        lesson=PROCEDURAL_LESSON,
-        enqueue_callback=_enqueue,
-    )
-
-    assert result.ok is True and saved.status == "DONE"
-    assert len(enqueued_ids) == 1
-    assert "skill_carrier_queued=1" in work_log
-    assert "skill_proposals" not in work_log
-    assert not ctx.home.owner_skill_proposals_dir.exists()
-
     # 直接显式 S1 提案接口仍保持 pending_confirmation，直到用户按准确 revision 确认。
     [proposal] = seed_proposals_from_candidates(ctx.service, _record_lesson(ctx))
     assert proposal.status == "pending_confirmation"
@@ -525,18 +401,6 @@ def test_runner_result_keeps_proposal_pending_until_user_confirmation(tmp_path: 
     proposal = ctx.service.show(proposal.proposal_id)
     assert proposal.receipt["confirmed_by"] == "user" and proposal.receipt["guard_verdict"] == "safe"
     assert (ctx.home.owner_home_dir / "skills" / proposal.target.skill_name / "SKILL.md").is_file()
-
-
-def test_runner_result_without_service_records_candidate_only(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path)
-
-    result, _saved, work_log = _run_with(ctx, None)
-
-    assert result.ok is True
-    assert [item.candidate_type for item in ctx.candidates.list()] == ["lesson"]
-    assert "skill_proposals" not in work_log
-    assert "skill_carrier" not in work_log
-    assert not ctx.home.owner_skill_proposals_dir.exists()
 
 
 def _config(tmp_path: Path) -> Path:

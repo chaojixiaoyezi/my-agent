@@ -21,9 +21,12 @@ from ..capability_route_service import (
     route_capability_owner_scope_gap,
     route_existing_capability_grant,
     route_would_capability_grant,
+    settle_child_memory_denial,
     write_capability_route_report_files,
 )
 from ..capability_scope import (
+    child_memory_denied,
+    child_memory_request_denied,
     direct_parent_tool_authority,
     effective_request_path_scope,
     existing_delete_trash_grant,
@@ -124,6 +127,8 @@ class SubAgentCapabilityService:
         selected_hits: list[CapabilitySearchHit],
         apply: bool,
     ) -> CapabilityRouteRecord:
+        if child_memory_request_denied(self.manager, task, request):
+            return self._memory_denial(task, request, query, hits, apply)
         scope_decision = partition_capability_paths_by_owner(
             self.manager,
             task,
@@ -155,9 +160,12 @@ class SubAgentCapabilityService:
                 # 目录命中只是候选。委派边缺权时也不能让匹配卡片代替父级授权。
                 return _parent_resolution_record(task, request, query, hits, parent_authority)
         selected_hits = _hits_matching_requested_scope(request, selected_hits)
+        selected_cards, granted_skills, granted_tools, reasons = extract_selected_hits_data(selected_hits)
+        if child_memory_denied(self.manager, task, [*granted_tools, *requested_tool_names],
+                               [*request.path_scope, *request.cwd_scope], commands=request.requested_commands):
+            return self._memory_denial(task, request, query, hits, apply)
         if task.parent_id and any(hit.card.kind in {"tool", "mcp"} for hit in selected_hits):
             return _parent_resolution_record(task, request, query, hits)
-        selected_cards, granted_skills, granted_tools, reasons = extract_selected_hits_data(selected_hits)
         if existing_grant := existing_delete_trash_grant(task, request):
             return route_existing_capability_grant(
                 self.manager,
@@ -187,6 +195,20 @@ class SubAgentCapabilityService:
                 selected_cards=selected_cards,
                 reasons=reasons,
             )
+        )
+
+    def _memory_denial(self, task, request, query, hits, apply):
+        from ...common.owner_memory import CHILD_MEMORY_PARENT_NOTICE, CHILD_MEMORY_WRITE_DENIED
+
+        if apply:
+            settle_child_memory_denial(self.manager, task, request)
+        return CapabilityRouteRecord(
+            id=f"denied:{request.id}", run_id=task.id, request_id=request.id,
+            status="DENIED" if apply else "WOULD_DENY", dry_run=not apply,
+            query=query, candidate_count=len(hits), reasons=[CHILD_MEMORY_WRITE_DENIED],
+            request_scope={"capability_request": request_scope_snapshot(request)},
+            message=CHILD_MEMORY_PARENT_NOTICE if apply else
+                "用户记忆写权限不能委派，应用路由时将拒绝该申请。请让子代理用 record_lesson 交回经验。",
         )
 
 

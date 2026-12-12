@@ -54,6 +54,15 @@ _CODING_TOOL_PRESETS = frozenset({"coding"})
 # 函数用途: 按真实显式意图和预设生成子代理授权，保持退休过滤及只读目录限制。
 def subagent_allowed_tools(params: dict[str, object]) -> list[str] | None:
     explicit_list = string_list(params.get("allowed_tools"), TOOL_TEXT_LIST_OPTIONS)
+    from ...common.owner_memory import CHILD_MEMORY_WRITE_DENIED, MEMORY_WRITE_TOOLS
+    from .delegation_constraints import DelegationConstraintError
+
+    denied = sorted(MEMORY_WRITE_TOOLS.intersection(name.partition(":")[0] for name in explicit_list))
+    if denied:
+        raise DelegationConstraintError(
+            f"用户记忆写权限不能委派，本批未创建。请从 allowed_tools 移除 {'、'.join(denied)}，"
+            "让子代理用 record_lesson 交回经验，由主代理决定是否记录。", CHILD_MEMORY_WRITE_DENIED,
+        )
     allowed_tools = normalize_tool_grants(active_model_subagent_tools(explicit_list))
     # 窄角色不经 coding 预设补入 shell/写入；显式空清单必须原样保持。
     template = template_for_role(str(params.get("role") or ""))

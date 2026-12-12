@@ -1,4 +1,4 @@
-"""B 路学习来源：子代理接线（spawn 冻结 → 线程/运行期/候选 合成；自动化触发不可学）。"""
+"""B 路学习来源：子代理接线（spawn 冻结 → 线程/运行期 合成；自动化触发不可学）。"""
 
 from __future__ import annotations
 
@@ -9,10 +9,7 @@ from agent_py_agent.agent.agent_core.orchestration.create_policy import create_t
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import learning_source as ls
 from agent_py_agent.agent.conversation.agent_thread import ensure_subagent_thread
-from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.subagents.context_bundle_refs import runtime_task_attributes
-from agent_py_agent.agent.subagents.manager import SubAgentManager
-from agent_py_agent.agent.subagents.models import SubAgentTask
 
 
 def _run_agent(run_attributes: dict, *, owner_home: str = ""):
@@ -292,86 +289,3 @@ def test_runtime_attributes_accumulate_chain_and_keep_forbidden_source():
 def test_runtime_attributes_without_facts_do_not_invent_source():
     out = runtime_task_attributes(_runtime_task())
     assert "learning_source" not in out
-
-
-# ---------- 候选：标签与 run/task 关联持久化 ----------
-
-
-def _candidate_service(tmp_path):
-    candidates = CandidateService(tmp_path / "owner" / "memory" / "candidates.jsonl")
-    manager = SubAgentManager(tmp_path / "subagents", candidate_service=candidates)
-    return manager, candidates
-
-
-def test_subagent_candidate_carries_tag_and_lineage(tmp_path):
-    manager, candidates = _candidate_service(tmp_path)
-    task = SubAgentTask(
-        id="run-1",
-        root_id="project-root",
-        goal="g",
-        thought="",
-        plan=[],
-        attributes={"learning_source": ls.user_dialogue_projection()},
-        updated_at=100.0,
-    )
-    manager.memory_candidates.record_result_candidates(task, lessons=["lesson a"], findings=[])
-    item = candidates.list()[0]
-    assert item.learning_source["source_kind"] == "subagent"
-    assert item.learning_source["subagent_tag"] == "subagent"
-    assert item.learning_source["can_learn"] is True
-    assert item.learning_source["source_run_ids"] == ["run-1"]
-    assert item.learning_source["source_task_ids"] == ["project-root"]
-    from agent_py_agent.agent.memory_store.candidates import CandidateService
-    raw = CandidateService(tmp_path / "owner" / "memory" / "candidates.jsonl").get(item.candidate_id).to_record()
-    assert raw["learning_source"]["can_learn"] is True
-
-
-def test_subagent_candidate_from_automated_parent_is_unlearnable(tmp_path):
-    manager, candidates = _candidate_service(tmp_path)
-    task = SubAgentTask(
-        id="run-2",
-        root_id="project-root",
-        goal="g",
-        thought="",
-        plan=[],
-        attributes={"learning_source": ls.background_projection()},
-        updated_at=100.0,
-    )
-    manager.memory_candidates.record_result_candidates(task, lessons=["lesson b"], findings=[])
-    item = candidates.list()[0]
-    assert item.learning_source["can_learn"] is False
-    assert item.learning_source["trigger_kind"] == "background"
-
-
-def test_subagent_candidate_without_facts_is_unknown(tmp_path):
-    manager, candidates = _candidate_service(tmp_path)
-    task = SubAgentTask(
-        id="run-3", root_id="project-root", goal="g", thought="", plan=[], updated_at=100.0
-    )
-    manager.memory_candidates.record_result_candidates(task, lessons=["lesson c"], findings=[])
-    item = candidates.list()[0]
-    assert item.learning_source["can_learn"] is False
-    assert item.learning_source["source_kind"] == "unknown"
-
-
-def test_subagent_introspection_lesson_keeps_source(tmp_path):
-    manager, candidates = _candidate_service(tmp_path)
-    task = SubAgentTask(
-        id="run-4",
-        root_id="project-root",
-        goal="g",
-        thought="",
-        plan=[],
-        attributes={"learning_source": ls.dispatch_projection()},
-        updated_at=100.0,
-    )
-    manager.memory_candidates.record_introspection_lesson(
-        task,
-        suggested_params={"temperature": 0.2},
-        failure_type="timeout",
-        attempts=2,
-        confidence=0.4,
-    )
-    item = candidates.list()[0]
-    assert item.learning_source["can_learn"] is False
-    assert item.learning_source["trigger_kind"] == "dispatch"

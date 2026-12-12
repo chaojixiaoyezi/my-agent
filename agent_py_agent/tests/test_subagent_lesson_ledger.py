@@ -1,4 +1,4 @@
-"""record_lesson 结构化经验通道：工具、账本、结果合并、候选与 S1 提案的离线合同（只用假件，不调真实 provider）。"""
+"""record_lesson 结构化经验通道：工具、账本、结果合并与交接的离线合同（只用假件，不调真实 provider）。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ from agent_py_agent.agent.agent_core.runtime.record_lesson_tool import (
     RecordLessonTool,
     build_record_lesson_model_spec,
 )
-from agent_py_agent.agent.capability.skill_proposals import SkillProposalService
 from agent_py_agent.agent.conversation.background_tool_policy import background_allowed_tools
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store.candidates import CandidateService
@@ -88,17 +87,15 @@ def _lesson(index: int) -> dict[str, str]:
     }
 
 
-def _runtime(tmp_path: Path, *, proposals: bool = False) -> SimpleNamespace:
+def _runtime(tmp_path: Path) -> SimpleNamespace:
     home = ensure_my_agent_home(tmp_path / "home")
     candidates = CandidateService(home.owner_memory_candidates_jsonl)
-    manager = SubAgentManager(tmp_path / "subagents", candidate_service=candidates)
-    service = SkillProposalService(home)
-    manager.skill_proposals = service if proposals else None
+    manager = SubAgentManager(tmp_path / "subagents")
     created = manager.create_run(goal=GOAL, thought="记录经验", plan=["整理"])
     task = manager.load(created.id)
     agent = SimpleNamespace(subagents=manager)
     return SimpleNamespace(
-        home=home, candidates=candidates, manager=manager, service=service,
+        home=home, candidates=candidates, manager=manager,
         task=task, agent=agent, tool=RecordLessonTool(agent),
     )
 
@@ -510,12 +507,8 @@ def test_structured_lessons_merge_first_in_order_without_duplicates(tmp_path: Pa
     )
 
     _natural_result(ctx, structured)
-    lessons = [item for item in ctx.candidates.list() if item.candidate_type == "lesson"]
-
     assert _output(ctx)["lessons"] == ["结构化输出里的经验", text_b, text_a]
-    assert sorted(item.content for item in lessons) == sorted(["结构化输出里的经验", text_a, text_b])
-    plain = next(item for item in lessons if item.content == "结构化输出里的经验")
-    assert plain.scope["applies_when"] == GOAL and not plain.evidence_refs
+    assert ctx.candidates.list() == []
 
 
 def test_unreadable_ledger_is_reported_without_blocking_result_delivery(tmp_path: Path, monkeypatch) -> None:
@@ -543,113 +536,6 @@ def test_run_without_ledger_keeps_the_previous_output_shape(tmp_path: Path) -> N
     assert _output(ctx)["lessons"] == []
     assert ctx.candidates.list() == []
     assert "lesson_ledger" not in _work_log(ctx)
-
-
-# ---- 候选与 S1 提案 ----
-
-
-def test_ledger_lessons_become_subagent_lesson_candidates_with_ledger_refs(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path)
-    lesson_id = _payload(_record(ctx, LESSON_A, attempt_id="attempt-3"))["lesson_id"]
-
-    _natural_result(ctx)
-    [candidate] = ctx.candidates.list()
-    task_id = ctx.task.root_id or ctx.task.id
-    ledger = ctx.task.agent_run_lessons_jsonl
-
-    assert (candidate.candidate_type, candidate.origin, candidate.status) == (
-        "lesson",
-        "subagent_lesson",
-        "pending_review",
-    )
-    assert candidate.content == render_lesson_text(_fields(LESSON_A))
-    assert (candidate.source_task_ids, candidate.source_run_ids) == ([task_id], [ctx.task.id])
-    assert candidate.scope["applies_when"] == LESSON_A["when_to_use"]
-    assert candidate.evidence_refs == [
-        {
-            "source_ref": f"{ledger}#{lesson_id}",
-            "evidence_type": "subagent_lesson_ledger",
-            "ledger_ref": ledger,
-            "lesson_id": lesson_id,
-            "task_id": task_id,
-            "run_id": ctx.task.id,
-            "attempt_id": "attempt-3",
-        }
-    ]
-    assert candidate.source_artifact_refs[0]["artifact_ref"] == ctx.manager.load(ctx.task.id).output_json
-
-
-def test_self_learning_on_proposes_once_per_lesson_and_replay_adds_nothing(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path, proposals=True)
-    _record(ctx, LESSON_A)
-    _record(ctx, LESSON_B)
-    structured = SubAgentParsedOutput(
-        found=True,
-        ok=True,
-        status="DONE",
-        summary="完成排查并沉淀可复用步骤",
-        lessons=["1. 读取当前版本。\n2. 用精确版本做比较交换。"],
-    )
-    seen_keys: set[str] = set()
-    delegated_batches: list[list[str]] = []
-
-    def _enqueue(candidates):
-        queued = []
-        batch_ids = []
-        for item in candidates:
-            batch_ids.append(item.candidate_id)
-            status = "duplicate" if item.candidate_id in seen_keys else "queued"
-            seen_keys.add(item.candidate_id)
-            queued.append({"candidate_id": item.candidate_id, "request_key": "0123456789abcdef", "status": status})
-        delegated_batches.append(batch_ids)
-        return {"queued": queued, "refused": [], "deferred": []}
-
-    ctx.manager.enqueue_lesson_candidates = _enqueue
-
-    first = _natural_result(ctx, structured)
-    replay = _natural_result(ctx, structured)
-    candidates = ctx.candidates.list()
-
-    assert first.ok and replay.ok
-    assert ctx.service.list() == []
-    assert not ctx.home.owner_skill_proposals_dir.exists()
-    assert not list((ctx.home.owner_home_dir / "skills").glob("*/SKILL.md"))
-    assert len(candidates) == 3 and {item.occurrence_count for item in candidates} == {1}
-    assert len(delegated_batches) == 2 and all(len(batch) == 1 for batch in delegated_batches)
-    log = _work_log(ctx)
-    assert "skill_proposals" not in log
-    assert "skill_carrier_queued=1 skill_carrier_duplicate=0" in log
-    assert "skill_carrier_queued=0 skill_carrier_duplicate=1" in log
-
-
-def test_self_learning_off_records_candidates_without_proposals(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path, proposals=False)
-    _record(ctx, LESSON_A)
-
-    _natural_result(ctx)
-
-    assert [item.origin for item in ctx.candidates.list()] == ["subagent_lesson"]
-    assert not ctx.home.owner_skill_proposals_dir.exists()
-    log = _work_log(ctx)
-    assert "skill_proposals" not in log
-    assert "skill_carrier" not in log
-
-
-def test_candidate_failure_never_blocks_result_delivery(tmp_path: Path) -> None:
-    ctx = _runtime(tmp_path)
-    _record(ctx, LESSON_A)
-
-    # 替身签名与 record_result_candidates 的显式关键字参数一致。
-    def explode(task, *, lessons, findings, lesson_entries=()):
-        raise RuntimeError("candidate store unavailable")
-
-    ctx.manager.memory_candidates.record_result_candidates = explode
-    result = _natural_result(ctx)
-
-    assert result.ok and ctx.manager.load(ctx.task.id).status == "DONE"
-    assert _output(ctx)["lessons"] == [render_lesson_text(_fields(LESSON_A))]
-    assert "memory_candidates=0" in _work_log(ctx)
-    assert "memory_candidates_error=RuntimeError" in _work_log(ctx)
 
 
 def test_dry_run_records_no_candidates(tmp_path: Path) -> None:

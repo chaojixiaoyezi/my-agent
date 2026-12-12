@@ -460,7 +460,7 @@ def test_channel_b_ineffective_requires_receipt_dedups_and_retires_at_three_stri
     assert codes[3] in {CODE_INEFFECTIVE_ROLLED_BACK, CODE_INEFFECTIVE_RETIRED}
 
 
-def test_enqueue_lesson_candidates_filters_dedups_and_defers_without_s1_popups(tmp_path: Path) -> None:
+def test_enqueue_lesson_candidates_filters_dedups_and_refuses_disabled_without_s1_popups(tmp_path: Path) -> None:
     cfg = AgentConfig(my_agent_home=str(tmp_path / "home"), prompt_files=[], enable_self_learning=True)
     agent = SimpleAgent(cfg, tmp_path / "ws")
 
@@ -485,20 +485,21 @@ def test_enqueue_lesson_candidates_filters_dedups_and_defers_without_s1_popups(t
         )
     )
 
-    first = agent.subagents.enqueue_lesson_candidates([proc, decl])
+    service = agent.skill_learning
+    first = service.enqueue_lesson_candidates([proc, decl])
     assert [row["status"] for row in first["queued"]] == ["queued"]
     assert len(first["refused"]) == 1
     assert first["deferred"] == []
     assert not (agent.home_paths.owner_home_dir / "data" / "skill_proposals").exists()
     assert len(agent.skill_learning.store.pending_requests()) == 1
 
-    replay = agent.subagents.enqueue_lesson_candidates([proc])
+    replay = service.enqueue_lesson_candidates([proc])
     assert [row["status"] for row in replay["queued"]] == ["duplicate"]
 
     agent.config.enable_self_learning = False
-    disabled = agent.subagents.enqueue_lesson_candidates([proc])
-    assert len(disabled["deferred"]) == 1
-    assert disabled["deferred"][0]["code"] == "SKILL_LEARNING_DISABLED"
+    disabled = service.enqueue_lesson_candidates([proc])
+    assert len(disabled["refused"]) == 1
+    assert disabled["refused"][0]["code"] == "SKILL_LEARNING_DISABLED"
 
 
 def test_isolated_proposal_adoption_and_pruning_skip_corrupt_sibling(tmp_path: Path) -> None:

@@ -3,7 +3,7 @@
 #   账本路径、字段边界、幂等与每 run 上限全部由 subagents/lesson_ledger.py 裁决。主线程没有 child run 时返回
 #   TOOL_UNAVAILABLE，不伪造身份；注册表默认隐藏本工具，只随子代理 allowed_tools 显式下发。所有拒绝都声明
 #   effect_outcome=not_started（确定没写），只有追加中途的 OSError 保持未知。改动须同步 test_subagent_lesson_ledger.py。
-# 模块用途: 提供 record_lesson 工具，让子代理把一条可复用做法写进本 run 的 lessons.jsonl，供结果收口转成经验候选。
+# 模块用途: 提供 record_lesson 工具，让子代理把一条可复用做法写进本 run 的 lessons.jsonl，收尾时随结果交回父级。
 from __future__ import annotations
 
 import json
@@ -191,7 +191,7 @@ def build_record_lesson_model_spec() -> ToolModelSpec:
         description=(
             "把本次工作中形成的一条【以后同类任务可复用的具体做法】记进本 run 的经验账本（lessons.jsonl）。"
             "可选，不影响任务是否完成；只记可复用做法，不记本任务的事实结论。"
-            f"同样内容重复调用只记一次，每个 run 最多 {MAX_LESSONS_PER_RUN_COUNT} 条；宿主随结果交回父级并登记为待审核的经验候选。"
+            f"同样内容重复调用只记一次，每个 run 最多 {MAX_LESSONS_PER_RUN_COUNT} 条；经验预览随结果逐级交回，主代理可查原文并决定是否写入用户记忆。"
         ),
         input_schema={
             "type": "object",

@@ -430,9 +430,9 @@ subagent_takeover_chain_max_depth: 0
 # - 3-5: 逐步增加 prompt/tool/response 预览或完整细节，建议只在真实 E2E 排障时开启
 subagent_debug_trace_level: 0
 
-# 自学习（默认开启）：开启后后台总结主任务、子代理lesson，并按策略执行生命周期维护与候选审核。
+# 自学习（默认开启）：开启后后台总结主任务，子代理经验仅随结果交给主代理，并按策略执行生命周期维护与候选审核。
 # 开关、模型理由及自动维护都不能代替用户审批边界；已固定或明确在用技能不占活跃上限且受保护。
-# 用户可通过 /skills learned proposals 查看，按候选编号和修订确认/拒绝；子代理候选沿 /skills proposals。
+# 用户可通过 /skills learned proposals 查看，按候选编号和修订确认/拒绝；历史子代理候选沿 /skills proposals。
 # 会额外消耗受每日预算限制的模型调用，候选保存前脱敏并经过原解析和guard；保存后立即生效。
 enable_self_learning: true
 # 按当前owner/run只读聚合已有能力与边界目录；不读取正文、不授权限、不发网络，关闭后不注册工具及指引。

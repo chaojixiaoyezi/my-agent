@@ -1,20 +1,19 @@
 # 模块用途: 维护原子代理写入与收口，原执行撤权后拒绝迟到副作用。
 
 # LLM: 此服务是初次结果提交的依赖装配边界；runner 结果服务先核对 exact attempt，再组装并保存结果；运行账结算和父级通知交给唯一提交模块按原顺序推进。
-#   lesson 账本（record_lesson 工具写的 lessons.jsonl）在提取阶段读回并合并进 lessons；账本经验不依赖结构化输出也会记成候选。
+#   lesson 账本（record_lesson 工具写的 lessons.jsonl）在提取阶段读回并合并进 lessons；自然回复同样交回经验。
 # 模块用途: 保存通过准入的子代理本轮结果与文件交接，调用既有可恢复收口链。
 from __future__ import annotations
 
 """Runner result recording and debrief persistence service."""
 
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from ...capability.skill_proposals import lesson_candidate_eligible, lesson_carrier
 from .. import debug_trace, runner_completion_wake
+from ..direct_parent_lifecycle import terminal_lessons, terminal_snapshot
 from ..lesson_ledger import (
     LEDGER_ABSENT,
     LessonLedgerReport,
@@ -28,7 +27,12 @@ from ..manager_runner_result_payload import (
     _ExtractedOutput,
     apply_status_and_build_payload,
 )
-from ..models import SubAgentParsedOutput, SubAgentRunnerResult, SubAgentTask, TaskStatus
+from ..models import (
+    SubAgentParsedOutput,
+    SubAgentRunnerResult,
+    SubAgentTask,
+    TaskStatus,
+)
 from ..result_processors import (
     RunnerResultContext,
     _append_runner_debrief_content,
@@ -50,66 +54,6 @@ from .runtime_closeout import deliver_parent_wake
 def _runner_append_debrief(task, parsed):
     """Append runner debrief content."""
     _append_runner_debrief_content(task, parsed)
-
-
-# LLM: 自学习提案是结果交付后的可选旁支：manager.skill_proposals 仅在 enable_self_learning 开启时由组合根注入；
-#   这里只把本批已落盘Candidate交给它生成待确认提案；正式安装必须沿用户确认入口，不能由runner自动确认，
-#   确认被闸门拒绝的提案保持待确认；任何异常只变成工作日志片段，绝不影响结果保存、提交或父级通知。
-# 函数用途: 为本次lesson候选生成待用户确认的Skill提案，返回工作日志事实，不安装正式内容。
-# 函数用途: 继续原子代理监督或收口，来源未核实时保留责任而不自动重跑。
-def _skill_proposal_note(manager, memory_candidates: list, *, completed: bool = True) -> str:
-    # V2-4：自主 runner 流程严禁生成 S1 待确认 Skill 提案；程序型 lesson 只经宿主回调路由到学习 FIFO。
-    if not completed or not memory_candidates:
-        return ""
-    procedural = [
-        item
-        for item in memory_candidates
-        if lesson_candidate_eligible(item) and lesson_carrier(item) == "skill"
-    ]
-    if not procedural:
-        return ""
-    callback = getattr(manager, "enqueue_lesson_candidates", None)
-    if not callable(callback):
-        # 回调未挂载时保留候选等待重放，严禁回退生成 S1 待确认弹窗提案。
-        return (
-            f" skill_carrier_queued=0 skill_carrier_duplicate=0"
-            f" skill_carrier_deferred={len(procedural)} skill_carrier_refused=0"
-            f" skill_carrier_code=SKILL_CARRIER_UNAVAILABLE"
-        )
-    try:
-        outcome = callback(procedural)
-    except Exception as exc:  # noqa: BLE001 - 可选载体入队失败不得影响子代理结果交付。
-        return f" skill_carrier_error={type(exc).__name__} skill_carrier_deferred={len(procedural)}"
-    if not isinstance(outcome, Mapping):
-        return f" skill_carrier_error=InvalidCarrierResult skill_carrier_deferred={len(procedural)}"
-    queued_raw = outcome.get("queued")
-    refused_raw = outcome.get("refused")
-    deferred_raw = outcome.get("deferred")
-    if (
-        not isinstance(queued_raw, (list, tuple))
-        or not isinstance(refused_raw, (list, tuple))
-        or not isinstance(deferred_raw, (list, tuple))
-    ):
-        return f" skill_carrier_error=InvalidCarrierResult skill_carrier_deferred={len(procedural)}"
-    queued_new = 0
-    queued_dup = 0
-    consumed = 0
-    for entry in queued_raw:
-        if not isinstance(entry, Mapping):
-            continue
-        if entry.get("status") == "duplicate":
-            queued_dup += 1
-        elif entry.get("status") == "consumed":
-            consumed += 1
-        else:
-            queued_new += 1
-    return (
-        f" skill_carrier_queued={queued_new}"
-        f" skill_carrier_duplicate={queued_dup}"
-        f" skill_carrier_deferred={len(deferred_raw)}"
-        f" skill_carrier_refused={len(refused_raw)}"
-        f" skill_carrier_consumed={consumed}"
-    )
 
 
 # LLM: 只处理“该 run 已无在途 attempt、结果却带着一个未登记为放弃的 attempt”这一种重复结果：
@@ -139,19 +83,18 @@ def _inactive_duplicate(task, attempt_id: str) -> bool:
                 or attempt_id in (getattr(task, "runner_abandoned_attempt_ids", None) or []))
 
 
-# LLM: lessons 为合并后的最终列表；lesson_ledger 默认 absent，保持旧调用方按位置构造不变。
+# LLM: lesson_ledger 默认 absent，保持旧调用方按位置构造不变。
 # 类用途: 打包结果落盘后副作用需要的载荷、解析结果与经验来源。
 @dataclass
 class _PostResultSideEffectParams:
     output_payload: dict
     dry_run: bool
     parsed: SubAgentParsedOutput
-    lessons: list
     lesson_ledger: LessonLedgerReport = field(default_factory=LessonLedgerReport)
 
 
 # LLM: 账本是 record_lesson 写下的宿主事实源，与结构化输出里的 lessons 并列；只按账本合同读回、合并去重，
-#   不解析模型正文。读回报告挂到 extracted 上供候选使用；路径为空或文件不存在时 lessons 原样不变。
+#   不解析模型正文。读回报告挂到 extracted 上供日志使用；路径为空或文件不存在时 lessons 原样不变。
 # 函数用途: 把本 run 账本里的经验合并进结果 lessons（结构化在前、账本在后、保持顺序去重）。
 def _merge_lesson_ledger(task: SubAgentTask, extracted: _ExtractedOutput) -> None:
     ledger = read_lesson_ledger(str(getattr(task, "agent_run_lessons_jsonl", "") or ""), run_id=str(task.id or ""))
@@ -159,26 +102,17 @@ def _merge_lesson_ledger(task: SubAgentTask, extracted: _ExtractedOutput) -> Non
     extracted.lessons = merge_lesson_texts(extracted.lessons, ledger.entries)
 
 
-# LLM: 结构化输出的 lesson/finding 仍只在解析成功时记录；账本经验来自 record_lesson 工具，自然回复（没有结构化输出）
-#   也记录。候选是结果交付后的旁支，任何异常只变成工作日志片段，不能阻断结果保存、提交与父级通知。
-# 函数用途: 按结构化输出与 lesson 账本记录本次 owner 记忆候选，返回候选列表和工作日志附注。
-# 函数用途: 继续原子代理监督或收口，来源未核实时保留责任而不自动重跑。
-def _record_memory_candidates(manager, task: SubAgentTask, params: _PostResultSideEffectParams) -> tuple[list, str]:
-    structured = params.parsed.found and params.parsed.ok
-    entries = params.lesson_ledger.entries
-    note = _lesson_ledger_note(params.lesson_ledger)
-    if params.dry_run or not (structured or entries):
-        return [], note
-    try:
-        candidates = manager.memory_candidates.record_result_candidates(
-            task,
-            lessons=params.lessons,
-            findings=list(getattr(task, "findings", []) or []) if structured else [],
-            lesson_entries=entries,
-        )
-    except Exception as exc:  # noqa: BLE001 - 可选候选失败不得影响子代理结果交付。
-        return [], f"{note} memory_candidates_error={type(exc).__name__}"
-    return list(candidates), note
+def _merge_terminal_lessons(manager, task: SubAgentTask, ctx: BuildAndPersistContext) -> None:
+    children = {}
+    if task.child_ids:
+        report = manager.list_runs_by_ids_report(task.child_ids)
+        children = {child.id: child for child in report.runs}
+        if report.load_errors:
+            ctx.output_payload["lesson_snapshot_errors"] = len(report.load_errors)
+    if handoff := terminal_lessons(task, ctx.lessons, children):
+        ctx.output_payload.update(handoff)
+        ctx.lessons = handoff["lessons"]
+        ctx.output_payload["structured_output"]["lesson_count"] = len(ctx.lessons)
 
 
 # LLM: 只在账本存在时写附注，状态/采用/拒绝数都是结构化计数，账本不存在时保持旧日志格式。
@@ -296,6 +230,11 @@ class SubAgentRunnerResultService:
     # LLM: 纯内存组装最终 canonical 字段（摘要、当前步骤、阻塞），不做任何 IO；首个终态保存由提交准备统一完成。
     # 函数用途: 在收口事实落盘前把本次结果的最终任务字段写到 task 上。
     def _assemble_final_task_fields(self, task: SubAgentTask, params: _PostResultSideEffectParams) -> None:
+        if not params.dry_run:
+            if preview := terminal_snapshot(params.output_payload):
+                task.attributes["completion_lessons"] = preview
+            else:
+                task.attributes.pop("completion_lessons", None)
         parsed = params.parsed
         if parsed.found and parsed.ok:
             task.latest_summary = parsed.summary or task.latest_summary
@@ -319,39 +258,26 @@ class SubAgentRunnerResultService:
             self.manager.save(task)
         return prepared
 
-    # LLM: 收口事实已落盘后的附带副作用顺序固定：debrief→统一 Memory 候选→可选 Skill 提案→工作日志→索引；
-    #   候选含结构化输出与 lesson 账本两个来源；候选与 Skill 提案失败都只写工作日志，返回值仍是候选数量。
-    #   这里任何一步失败都不影响已落盘的收口事实，恢复链按原顺序补结算与父级通知。
-    # 函数用途: 处理子代理结果落盘后的交接、候选、提案与索引副作用。
+    # 经验和发现只在任务结果中交接，写入用户记忆由主代理决定。
     def _post_result_side_effects(
         self,
         task: SubAgentTask,
         result: SubAgentRunnerResult,
         params: _PostResultSideEffectParams,
-    ) -> int:
-        """Handle debrief, unified Memory candidate and indexing side effects."""
+    ) -> None:
         output_payload = params.output_payload
         parsed = params.parsed
         if parsed.found and parsed.ok:
             _runner_append_debrief(task, parsed)
-        memory_candidates, candidate_note = _record_memory_candidates(self.manager, task, params)
-        completed = (
-            not params.dry_run
-            and bool(result.ok)
-            and str(getattr(task, "status", "") or "").strip().upper() == TaskStatus.DONE.value
-        )
-        proposal_note = _skill_proposal_note(self.manager, memory_candidates, completed=completed)
         self.manager.actions._append_task_work_log(
             task,
             f"subagent_runner: dry_run={params.dry_run} ok={result.ok} status={task.status} "
-            f"message={result.message} memory_candidates={len(memory_candidates)}{candidate_note}{proposal_note}",
+            f"message={result.message}{_lesson_ledger_note(params.lesson_ledger)}",
         )
         self.manager.indexing.index_runner_result(result, output_payload)
-        return len(memory_candidates)
 
     # LLM: 此处装配原 RuntimeDB、save 及只持四项必要依赖的通知器；提交和终态通知均不接收 manager；
     # 仅向准入传入原 RuntimeDB 与 canonical task；核对 exact attempt 后再落盘，提交模块按原顺序收口与通知。
-    # lesson 账本读回报告随副作用参数交给候选记录；重放同一结果不会重复候选（observation_id 幂等）。
     # 函数用途: 写回通过准入的子代理结果并启动原可靠交接；旧轮被拒，UNKNOWN 不自动重跑。
     def record_runner_result(
         self,
@@ -378,9 +304,11 @@ class SubAgentRunnerResultService:
             _RunnerResultBuildParams(params, extracted, now),
             task,
         )
+        if not params.dry_run:
+            _merge_terminal_lessons(self.manager, task, build_ctx)
         result = self._build_and_persist_result(build_ctx)
         side_effects = _PostResultSideEffectParams(
-            output_payload, params.dry_run, extracted.parsed, extracted.lessons, extracted.lesson_ledger
+            output_payload, params.dry_run, extracted.parsed, extracted.lesson_ledger
         )
         self._assemble_final_task_fields(task, side_effects)
         prepared = self._prepare_result_commit(task, params, result)

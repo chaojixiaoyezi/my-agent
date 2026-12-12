@@ -562,17 +562,11 @@ class SkillLearningService:
                 self._user.release(str(thread_id or ""))
         return outcome, request
 
-    # LLM: V2-4 直通S3 FIFO收口：只收经lesson_candidate_eligible与lesson_carrier=='skill'判定的过程性候选；
-    #   绝不写入S1弹窗目录，开关关闭或队列/配额满返回结构化deferred等待重放。
-    # 函数用途: 接收子代理产出的过程性经验候选并直投S3学习队列，返回标准CarrierEnqueueResult字典。
     def enqueue_lesson_candidates(
-        self, candidates: Sequence[object], *, curator_admitted: bool = False,
+        self, candidates: Sequence[object],
     ) -> dict[str, list[dict[str, str]]]:
-        from .skill_proposals import (
-            CODE_SOURCE_UNREADABLE,
-            lesson_candidate_eligible,
-            lesson_carrier,
-        )
+        """只接收晋升流程转交的候选，入队时仍复核原始候选的有效性。"""
+        from .skill_proposals import CODE_SOURCE_UNREADABLE, lesson_carrier
 
         queued: list[dict[str, str]] = []
         refused: list[dict[str, str]] = []
@@ -582,13 +576,6 @@ class SkillLearningService:
             return {"queued": queued, "refused": refused, "deferred": deferred}
         for candidate in items:
             cid = str(getattr(candidate, "candidate_id", "") or "").strip()
-            if not curator_admitted and not lesson_candidate_eligible(candidate):
-                refused.append({
-                    "candidate_id": cid,
-                    "code": "SKILL_CARRIER_INELIGIBLE",
-                    "reason": "候选缺少有效来源任务、内容摘要或处于非活跃状态，无法作为可复用技能入队。",
-                })
-                continue
             if lesson_carrier(candidate) != "skill":
                 refused.append({
                     "candidate_id": cid,
@@ -598,7 +585,7 @@ class SkillLearningService:
                 continue
             enabled, _live = self._live_state()
             if not enabled:
-                (refused if curator_admitted else deferred).append({
+                refused.append({
                     "candidate_id": cid,
                     "code": "SKILL_LEARNING_DISABLED",
                     "reason": "自学习已关闭，过程性技能候选已暂缓保留；重新启用后可安全重放。",

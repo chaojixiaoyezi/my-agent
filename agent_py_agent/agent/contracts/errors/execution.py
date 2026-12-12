@@ -426,6 +426,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
                 ),
             ),
             (
+                "CHILD_MEMORY_WRITE_DENIED",
+                "子代理不能写入用户记忆。请把经验写进任务结果，由主代理决定是否记录。",
+            ),
+            (
                 "PATH_HOST_STATE_WRITE_BLOCKED",
                 (
                     "目标是宿主运行状态（runtime.db、Owner级 skills/ 与家目录根 .agents/skills/、能力包核验记录等），只由宿主写；"

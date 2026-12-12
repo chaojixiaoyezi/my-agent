@@ -37,6 +37,7 @@ from .cancellation_hosts import (
     freeze_runner_stop,
     signal_runner_attempt,
 )
+from .direct_parent_lifecycle import terminal_lessons, terminal_snapshot
 from .lesson_ledger import LessonIdentity, append_run_status
 from .model_capabilities import capability_request_requires_parent_resolution
 from .models import (
@@ -219,7 +220,7 @@ def _prepare_subagent_stops(agent, requests, include_descendants, deferred):
                                                      signals[run_id])
         closed_ids = {run_id for run_id, authority in closed.items() if authority.get("status") != "authority_absent"}
         stops = [_freeze_closed_run(agent, selected[run_id], authority, tasks, closed_ids, signals[run_id],
-                                    failed, deferred)
+                                    failed, deferred, by_id)
                  for run_id, authority in closed.items()]
         return _stop_batch(agent, stops, failed, deferred, tasks, closed_ids, signals)
 
@@ -241,7 +242,7 @@ def _signal_queued_attempt(run_id: str, active_attempt_id: str | None, authority
 
 # LLM: 与原逐项顺序一致：先按已关闭集合冻结 runner，再写投影，最后冻结进程资源；投影失败不丢 runner 与资源。
 # 函数用途: 为一个已关闭执行权的 run 构造冻结停止项，失败按可否重做分别记账。
-def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, failed, deferred):
+def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, failed, deferred, by_id):
     manager = agent.subagents
     run_id = request.task.id
     authority_absent = authority.get("status") == "authority_absent"
@@ -269,7 +270,7 @@ def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, fai
                   "launch_id": str(((request.task.attributes or {}).get("background_start") or {}).get("launch_id") or ""),
                   "runner_status": str(runner.report.get("status") or "")}}
     try:
-        report.update(_close_projection(agent, request, authority, stop_receipt=report["stop_receipt"]))
+        report.update(_close_projection(agent, request, authority, by_id=by_id, stop_receipt=report["stop_receipt"]))
     except Exception as exc:
         _note_stop_failure(failed, deferred, exc, _DeferredStopStep(
             "projection", request, _failure(run_id, exc, "subagent_stop.projection"), authority, report))
@@ -478,8 +479,9 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
         closed_ids = set(closed_ids) | {
             run_id for run_id, authority in closed.items() if authority.get("status") != "authority_absent"
         }
+        by_id = {task.id: task for task in tasks}
         stops = [_freeze_closed_run(agent, step.request, closed[step.request.task.id], list(tasks), closed_ids,
-                                    signals.get(step.request.task.id, "not_found"), failed, deferred)
+                                    signals.get(step.request.task.id, "not_found"), failed, deferred, by_id)
                  for step in steps if step.stage == "authority" and step.request.task.id in closed]
         for step in steps:
             if step.stage != "projection":
@@ -487,7 +489,7 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
             run_id = step.request.task.id
             try:
                 step.report.update(_close_projection(agent, step.request, step.authority,
-                                                     stop_receipt=step.report["stop_receipt"]))
+                                                     by_id=by_id, stop_receipt=step.report["stop_receipt"]))
             except Exception as exc:
                 _note_stop_failure(failed, deferred, exc,
                                    replace(step, failure=_failure(run_id, exc, "subagent_stop.projection")))
@@ -879,7 +881,7 @@ def _stop_receipt_with_sessions(receipt, task, attempt_id):
 #   显式 PAUSED/ABANDONED 投影只核同一代 requested 回执后改写这一 run，不写 cancel_subagents、取消失败类型或取消经验；
 #   暂停保留未决授权申请、必要输入和原 runner 会话句柄，句柄由原宿主收尾随正向清理证明结束。
 # 函数用途: 暂停精确子目标、取消其必要输入并记录投影；兄弟输入和既有业务终态保持。
-def _close_projection(agent: object, request: CancelSubagentTaskRequest, authority: dict, *, stop_receipt=None) -> dict[str, object]:
+def _close_projection(agent: object, request: CancelSubagentTaskRequest, authority: dict, *, by_id, stop_receipt=None) -> dict[str, object]:
     task = request.task
     projection = request.projection
     now, closed_requests = time.time(), []
@@ -930,6 +932,11 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
         if attempt_id and attempt_id not in current.runner_abandoned_attempt_ids:
             current.runner_abandoned_attempt_ids.append(attempt_id)
         if projection == TaskStatus.CANCELLED.value:
+            # 冻结批次已包含原直属快照；不在取消锁中读盘，也不沿用上轮结果。
+            if preview := terminal_snapshot(terminal_lessons(current, [], by_id)):
+                attrs["completion_lessons"] = preview
+            else:
+                attrs.pop("completion_lessons", None)
             closed_requests.extend(_close_pending_capability_requests(current, request.reason))
             attrs["cancel_subagents"] = {
                 "cancel_status": "CANCELLED", "source": request.source, "reason": request.reason,

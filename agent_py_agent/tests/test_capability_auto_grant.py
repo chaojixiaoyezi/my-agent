@@ -270,15 +270,16 @@ def test_wake_sweep_auto_grants_and_redispatches(monkeypatch):
         assert reloaded.capability_requests[0].status == "GRANTED"
 
 
-def test_wake_sweep_does_not_treat_owner_home_as_task_sandbox():
-    """唤醒兜底只能自动授权 task root，不能把 owner home 当成子代理沙箱。"""
+@pytest.mark.parametrize(("directory", "expected"), [("memory", "CLOSED"), ("shared", "OPEN")])
+def test_wake_sweep_does_not_treat_owner_home_as_task_sandbox(directory, expected):
+    """普通越界路径等父级核对，用户记忆路径直接拒绝。"""
     with tempfile.TemporaryDirectory() as td:
         agent, task = _agent_and_task(td)
-        owner_memory = Path(agent.subagents.workspace_root) / "memory"
+        target = Path(agent.subagents.workspace_root) / directory
         request = _record_request(
             agent,
             task,
-            path_scope=[str(owner_memory)],
+            path_scope=[str(target)],
             requested_tools=["write_file"],
             requested_commands=[],
             capability_type="tool",
@@ -303,7 +304,9 @@ def test_wake_sweep_does_not_treat_owner_home_as_task_sandbox():
         assert summary["auto_granted"] == 0
         reloaded = agent.subagents.load(task.id)
         statuses = {item.id: item.status for item in reloaded.capability_requests}
-        assert statuses[request.id] == "OPEN"
+        assert statuses[request.id] == expected
+        if expected == "CLOSED":
+            assert reloaded.capability_requests[0].constraints["resolution_code"] == "CHILD_MEMORY_WRITE_DENIED"
         assert reloaded.capability_grants == []
 
 

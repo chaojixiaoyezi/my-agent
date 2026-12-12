@@ -6,6 +6,7 @@ from typing import Any
 
 from ..contracts.subagent_completion import (
     SUBAGENT_COMPLETION_SCHEMA_VERSION,
+    completion_lesson_facts,
     completion_takeover_hint_facts,
 )
 from ..memory_archive.tokens import estimate_tokens
@@ -56,6 +57,9 @@ def completion_handoff_payload(
         "declared_output_refs": declared_output_refs(task)[:_COMPLETION_EVIDENCE_REF_COUNT],
         "artifact_refs": artifact_refs[:_COMPLETION_EVIDENCE_REF_COUNT],
     }
+    # 递归父级没有根会话邮箱，只能从同次收口写回的任务快照读取。
+    source = selected_output if output_payload is not None else (getattr(task, "attributes", {}) or {}).get("completion_lessons")
+    payload.update(completion_lesson_facts(source))
     if completion_truncated:
         payload["completion_message_truncated"] = True
         payload["completion_message_original_tokens"] = completion_tokens
