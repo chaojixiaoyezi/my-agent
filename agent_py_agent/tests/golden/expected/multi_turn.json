@@ -195,7 +195,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "b81ec9cd5d59cf81e3323a52d56b74ec87ce2f496dc86b2d12c46ed895be36f8",
+    "body_hash": "d18412e64f53c060e955ab71ab48fb08d465c9701a5fadfc1d3deb6c4dcf4764",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1325,7 +1325,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -2292,7 +2292,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "eb4f054d602d8bc3da6006ae9e5fb94800faef3e4699e0a33c8c82a99345a8fa",
+    "body_hash": "466a6f023b91fa71962fa150a0bd9492c9ccc93e0c526374eebe8653d26d861d",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -3454,7 +3454,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -4429,7 +4429,7 @@
     "timestamp": 5,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "512ae9f7da7bb6e66913196f318a8776c61676604834d452ddc0e2ba5a4a5c76",
+    "body_hash": "bf4c893ffd0e52deaaa38b2c89f1afea6c450e842dc9464849528358d9b34a06",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -5623,7 +5623,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
