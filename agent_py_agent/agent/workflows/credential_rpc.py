@@ -18,15 +18,25 @@ from ..common.cancellation import (
     register_cancellation_callback,
 )
 from ..common.nofollow_fs import write_bytes_atomic_beneath
+from ..user_space.task_credential_schema import credential_origin
 
 
 def _error(code, message):
     return {"error_code": code, "message": message}
 
 
+def _target_key(target):
+    # 调度存储已补齐默认端口。URL 只按同源匹配，别名仍只匹配绑定的别名。
+    text = target.strip().lower()
+    return credential_origin(target) if text.startswith(("http://", "https://")) else text
+
+
 class _Run:
     def __init__(self, targets, scratch, network, effects):
-        self.targets = targets
+        self.targets = {
+            _target_key(key): (lease, material, lease.credential_use.script_http_handler())
+            for key, (lease, material) in targets.items()
+        }
         self.scratch = scratch
         self.network = network
         self.effects = effects
@@ -40,12 +50,11 @@ class _Run:
             return _error("CREDENTIAL_NOT_AUTHORIZED", "本轮凭证无效，未发送。请使用本轮 SDK。")
         if call.get("op") != "http":
             return _error("TOOL_INVALID_ARGUMENTS", '未发送。请使用 op="http"。')
-        target = self.targets.get(call.get("target"))
+        target = self.targets.get(_target_key(call.get("target")))
         if target is None:
             return _error("CREDENTIAL_BINDING_INVALID", "目标未绑定，未发送。请用 credentials 中的 URL 或别名。")
-        lease, material = target
-        reply = lease.credential_use.script_http(call, lease, material, network=self.network,
-                                                 effects=self.effects, cancel=self.cancel)
+        lease, material, invoke = target
+        reply = invoke(call, lease, material, network=self.network, effects=self.effects, cancel=self.cancel)
         if "error_code" in reply:
             return reply
         body = reply.pop("body")

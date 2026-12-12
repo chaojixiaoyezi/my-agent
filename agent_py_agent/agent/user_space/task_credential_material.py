@@ -339,24 +339,34 @@ class HostCredentialUse:
         return self._redaction
 
     @contextmanager
-    def _bound_run_params(self) -> Iterator[Any]:
+    def _bound_run_params(self, params=None) -> Iterator[Any]:
         existing = getattr(self._agent, "_current_run_params", None)
-        if existing is not None or self._params is None:
-            yield existing if existing is not None else self._params
+        params = self._params if params is None else params
+        if existing is not None or params is None:
+            yield existing
             return
-        self._agent._current_run_params = self._params
+        self._agent._current_run_params = params
         try:
-            yield self._params
+            yield params
         finally:
             self._agent._current_run_params = None
 
-    def script_http(self, call, lease, material, *, network, effects, cancel):
-        with self._bound_run_params():
-            try:
-                lease.verify_before_attempt(material=material)
-                return self._script_http(call, lease, material, network=network, effects=effects, cancel=cancel)
-            except CredentialInputError as exc:
-                return {"error_code": exc.code, "message": f"{exc} 请用 request_credentials 查询当前卡片。"}
+    def script_http_handler(self):
+        # RPC 线程不会自动继承当前 RunParams。只传递身份，授权仍逐次从宿主复核。
+        from ..runtime_context import bind_run_scope, snapshot_run_scope
+
+        state = snapshot_run_scope(self._agent)
+        params = getattr(self._agent, "_current_run_params", None)
+
+        def invoke(call, lease, material, *, network, effects, cancel):
+            with bind_run_scope(self._agent, state), self._bound_run_params(params):
+                try:
+                    lease.verify_before_attempt(material=material)
+                    return self._script_http(call, lease, material, network=network, effects=effects, cancel=cancel)
+                except CredentialInputError as exc:
+                    return {"error_code": exc.code, "message": f"{exc} 请用 request_credentials 查询当前卡片。"}
+
+        return invoke
 
     def _script_http(self, call, lease, material, *, network, effects, cancel):
         """固定脚本复用受管 HTTP 请求构造、逐跳检查、认证和响应脱敏。"""
