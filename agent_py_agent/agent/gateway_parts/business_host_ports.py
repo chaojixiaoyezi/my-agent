@@ -326,7 +326,6 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
         if kind == 'artifact':
             from ..conversation.business_access import BusinessActor, BusinessError, require_actor
             from ..conversation.registered_artifact_observation import registered_artifact
-            from ..conversation.workflow_artifact_observation import workflow_artifact
             from .business_api_v13_readers import _OwnerReaders
 
             require_actor(actor)
@@ -344,8 +343,7 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
             observer = BusinessActor(owner_id, actor.subject_id, observation, actor.authorize)
             source = _OwnerReaders(owner_home_path, owner_id, store, runtime,
                 workspace_task_path_template=getattr(host.config, 'workspace_task_path_template', None))
-            reader = workflow_artifact if ref_id.startswith('wfart-') else registered_artifact
-            found = reader(source, ref_id, with_content=False, authority=(observation, observer, 'artifacts.get'))
+            found = registered_artifact(source, ref_id, with_content=False, authority=(observation, observer, 'artifacts.get'))
             if found is None:
                 return None
             facts, record, _ = found

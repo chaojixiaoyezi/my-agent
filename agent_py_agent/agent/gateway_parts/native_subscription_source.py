@@ -47,40 +47,19 @@ def _active(row):
     return row.get('enabled') is True and (row.get('expires_at') is None or row['expires_at'] > time.time())
 
 
-def _policy_reader(catalog, workflows):
-    """只核正式工作流的管理引用；不执行策略、不批准步骤、不扩大发送或模型工具权限。"""
-    from ..assets.workflow_store import normalize_workflow_asset_id
-    from ..workflows.business_scope import workflow_state
-
-    def check(row, intent, actor):
-        ref = row.get('policy_ref')
-        if not isinstance(ref, str) or not ref.startswith('workflow:') or workflows is None:
-            raise _refusal('POLICY_AUTHORIZATION_REQUIRED', '需要当前Owner可读的正式workflow:引用，不猜策略类型或批准状态')
-        identifier = normalize_workflow_asset_id(ref)
-        try:
-            workflows._authorize(actor, 'workflows.get', identifier)
-            definition = workflows._get(identifier)
-            if definition.descriptor.owner_id != catalog.owner_id:
-                raise PermissionError('WORKFLOW_OWNER_MISMATCH')
-            state = workflow_state(definition)
-            if state['lifecycle'] != 'active':
-                raise PermissionError('WORKFLOW_NOT_ACTIVE')
-            workflows._check_scope(state['scope'], row['space_id'])
-        except (KeyError, PermissionError) as error:
-            raise _refusal('POLICY_AUTHORIZATION_REQUIRED',
-                '原工作流不存在、非本Owner、非active、超出订阅空间或当前主体无读取授权') from error
-        return True
-    return check
+def _retired_policy(row, intent, actor):
+    # 已绑定策略不能在引擎退役后静默变成无策略执行。
+    raise _refusal('POLICY_AUTHORIZATION_REQUIRED', '旧工作流引擎已退役，未执行订阅策略。请改用固定脚本和监控。')
 
 
-def native_subscription_service(host, catalog, *, workflows=None):
+def native_subscription_service(host, catalog):
     """默认原生CRUD只识别原界面来源；未签发令牌时诚实显示未连接。"""
     def source(ref, actor):
         route = _route(catalog, ref, actor)
         # 静态配置不能证明远端在线；只有本次成功签名入站会把读取视图提升为connected。
         return {'owner_id': catalog.owner_id, 'source_ref': ref,
                 'connection_state': 'unknown', 'surface_ref': route['surface_ref']}
-    return ManagedSubscriptionService(catalog, source_resolver=source, policy_check=_policy_reader(catalog, workflows))
+    return ManagedSubscriptionService(catalog, source_resolver=source, policy_check=_retired_policy)
 
 
 def subscription_token_grant(call, *, subscription_id=None, space_id=None):
@@ -227,11 +206,6 @@ def prepare_native_subscription(server, authenticated_token, body, stack):
     def authorize(action, facts):
         current()
         allowed = {'spaces.list', 'spaces.get', 'interfaces.resolve', 'subscriptions.get', 'subscriptions.update', 'tasks.submit', 'tasks.assign'}
-        if action == 'workflows.get':
-            from ..assets.workflow_store import normalize_workflow_asset_id
-
-            return (current() and isinstance(grant.get('policy_ref'), str)
-                and facts.get('workflow_ref') == normalize_workflow_asset_id(grant['policy_ref']))
         target_matches = ('agent_id' not in facts or
             route['controller'].get('agent_id') == facts['agent_id'])
         return (action in allowed and target_matches and facts.get('owner_id', grant['owner_id']) == grant['owner_id']
@@ -239,7 +213,7 @@ def prepare_native_subscription(server, authenticated_token, body, stack):
                     for key in ('space_id', 'binding_id', 'source_ref', 'subscription_id')))
 
     actor = BusinessActor(grant['owner_id'], 'source:' + token_id, catalog, authorize)
-    source_service = native_subscription_service(host, catalog, workflows=services.workflows)
+    source_service = native_subscription_service(host, catalog)
     route = _route(catalog, grant['source_ref'], actor)
     if route['default_space_id'] != grant['space_id'] or route['surface_ref'] != grant['surface_ref']:
         raise _refusal('SOURCE_SCOPE_MISMATCH', '原界面路由已改变，需由Owner重新授权')
@@ -278,5 +252,5 @@ def prepare_native_subscription(server, authenticated_token, body, stack):
     )
     service = _PrepareNativeSubscriptionNativeSubscription(catalog, grant=grant, route=route, background_service=background,
         source_resolver=connected_source, source_authorizer=source_authorizer,
-        submit_actor_provider=submit_actor, policy_check=_policy_reader(catalog, services.workflows))
+        submit_actor_provider=submit_actor, policy_check=_retired_policy)
     return service, actor

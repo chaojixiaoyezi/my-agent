@@ -32,7 +32,6 @@ from ..plugin_host.errors import HostAPIError
 from ..plugin_host.schemas import canonical_json, validate_object
 from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
 from .business_api import BusinessCallContext, _native_source, native_business_context
-from .business_artifact_stream import VerifiedArtifactStream, verified_workflow_stream
 from .business_upload_registry import (
     UploadRegistryPublication,
     lookup_business_upload,
@@ -332,19 +331,11 @@ def _native_registry_content(artifact_id, version_ref, context, services, *, ran
     source = _OwnerReaders(services.owner_home, services.owner_id, store, observation.runtime,
         workspace_task_path_template=getattr(services.host.config, 'workspace_task_path_template', None))
     authority = (observation, services.observation_actor(context), 'artifacts.get')
-    workflow_source = artifact_id.startswith('wfart-')
-    if workflow_source:
-        from ..conversation.workflow_artifact_observation import workflow_artifact
-
-        found = workflow_artifact(source, artifact_id, version_ref, with_content=False, authority=authority)
-    else:
-        found = registered_artifact(source, artifact_id, version_ref, with_content=False, authority=authority)
+    found = registered_artifact(source, artifact_id, version_ref, with_content=False, authority=authority)
     record = content = None
     if found is not None:
         facts, record, content = found
         space_id, task_id = facts.space_id, facts.task_id
-        if workflow_source and not facts.value['available']:
-            raise HostAPIError('ARTIFACT_CONTENT_MISSING', 404)
     elif registry_locator.lookup(services.owner_home, artifact_id) is not None:
         raise HostAPIError('RESOURCE_NOT_FOUND', 404)
     else:
@@ -381,11 +372,6 @@ def _native_registry_content(artifact_id, version_ref, context, services, *, ran
                     or context.host.home_paths.owner_home_dir != services.host.home_paths.owner_home_dir):
                 raise HostAPIError('RESOURCE_NOT_FOUND', 404)
             context.check('spaces.get', {'owner_id': services.owner_id, 'space_id': None})
-        if workflow_source:
-            latest, pinned, _ = workflow_artifact(source, artifact_id, version_ref, with_content=False, authority=authority)
-            if (latest.owner_id, latest.task_id, latest.thread_id, pinned.path, pinned.sha256, pinned.size_bytes) != (
-                    facts.owner_id, facts.task_id, facts.thread_id, record.path, record.sha256, record.size_bytes):
-                raise HostAPIError('ARTIFACT_CHANGED', 409)
     check_visible()
     if expected_space_id is not None and space_id != expected_space_id:
         raise HostAPIError('RESOURCE_NOT_FOUND', 404)
@@ -394,20 +380,10 @@ def _native_registry_content(artifact_id, version_ref, context, services, *, ran
     etag = '"' + record.sha256 + '"'
     status, start, end = select_range(range_header, if_range, etag, record.size_bytes)
     parts = Path(record.path).relative_to(services.owner_home).parts
-    if workflow_source and page_proof is not None:
-        from .business_artifact_pages import read_verified_content_page
-        content = read_verified_content_page(services.owner_home, parts, record, page_proof, start=start, end=end)
-        check_visible()
-        content_length = len(content)
-    elif workflow_source:
-        content = verified_workflow_stream(services.owner_home, parts, record,
-            start=start, end=end, check_visible=check_visible)
-        content_length = content.length
-    else:
-        guard_artifact_content_budget(services.owner_home, Path(record.path), record.size_bytes, UPLOAD_MAX_BYTES)
-        content = _verified_blob(services.owner_home, parts, record, start=start, end=end, max_bytes=UPLOAD_MAX_BYTES, page_proof=page_proof)
-        check_visible()
-        content_length = len(content)
+    guard_artifact_content_budget(services.owner_home, Path(record.path), record.size_bytes, UPLOAD_MAX_BYTES)
+    content = _verified_blob(services.owner_home, parts, record, start=start, end=end, max_bytes=UPLOAD_MAX_BYTES, page_proof=page_proof)
+    check_visible()
+    content_length = len(content)
     headers = {'Content-Type': record.mime_type or 'application/octet-stream', 'Content-Length': str(content_length),
         'ETag': etag, 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'attachment'}
     if status == 206:
@@ -573,21 +549,14 @@ def handle_business_artifact_content(handler, server):
                 raise HostAPIError('RANGE_NOT_SATISFIABLE', 416)
         status, headers, content = artifact_content(match[1], query['version_ref'][0], context, services,
             range_header=handler.headers.get('Range'), if_range=handler.headers.get('If-Range', ''))
-        if isinstance(content, VerifiedArtifactStream):
-            # 返回解析器之后、发表HTTP头之前仍按原task/space/run逐项授权。
-            content.check_visible()
         handler.send_response(status)
         for key, value in headers.items():
             handler.send_header(key, value)
         handler.send_header('Cache-Control', 'private, no-store')
         handler.end_headers()
         response_started = True
-        if isinstance(content, VerifiedArtifactStream):
-            for chunk in content.chunks():
-                handler.wfile.write(chunk)
-        else:
-            for offset in range(0, len(content), 65536):
-                handler.wfile.write(content[offset:offset + 65536])
+        for offset in range(0, len(content), 65536):
+            handler.wfile.write(content[offset:offset + 65536])
     except HostAPIError as error:
         if response_started:
             handler.close_connection = True
@@ -608,6 +577,3 @@ def handle_business_artifact_content(handler, server):
                 'ARTIFACT_CONTENT_UNREADABLE；' + diagnostic +
                 '；未发送内容；检查原文件读权限或临时空间后重试同一版本。'))
             handler._send_json(failure.status, {'error': failure.to_payload()})
-    finally:
-        if isinstance(content, VerifiedArtifactStream):
-            content.close()

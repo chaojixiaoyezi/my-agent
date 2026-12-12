@@ -609,7 +609,7 @@ class BusinessServices:
                 if self._default_subscriptions is None or self._default_subscriptions.catalog is not catalog:
                     from .native_subscription_source import native_subscription_service
 
-                    self._default_subscriptions = (native_subscription_service(self.host, catalog, workflows=self.workflows)
+                    self._default_subscriptions = (native_subscription_service(self.host, catalog)
                         if callable(catalog.reference_resolver) else ManagedSubscriptionService(catalog))
                 service = self._default_subscriptions
             elif callable(factory):

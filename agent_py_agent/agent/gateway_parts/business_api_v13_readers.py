@@ -322,12 +322,11 @@ class _StreamDecisionWindow:
                 close()
 
 
-def _observed_tool_error(control_code, *, result=None, workflow=None, fallback_message=''):
-    """公开已结算结构化原因和宿主恢复说明，旧的工作流回执沿同一失败步骤核验。"""
-    from ..workflows.review_receipts import pending_review_error
+def _observed_tool_error(control_code, *, result=None, fallback_message=''):
+    """公开已结算结构化原因和宿主恢复说明。"""
 
     receipt = result if isinstance(result, dict) else {}
-    reason = pending_review_error(workflow)
+    reason = None
     if not reason and control_code == 'TOOL_EXECUTION_FAILED':
         reported = receipt.get('reported_error_code')
         if isinstance(reported, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', reported):
@@ -339,11 +338,6 @@ def _observed_tool_error(control_code, *, result=None, workflow=None, fallback_m
     retryable = receipt.get('retryable') is True and receipt.get('effect_outcome') in {'none', 'not_started'}
     if contract.code == code and code != 'UNKNOWN_ERROR':
         details = [{'key': 'recommended_action', 'value': contract.recommended_action}]
-        if isinstance(workflow, dict) and workflow.get('error_code') == code:
-            facts = workflow.get('details')
-            cause = facts.get('reason') if isinstance(facts, dict) else None
-            if isinstance(cause, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,95}', cause):
-                details.append({'key': 'reason', 'value': cause})
         message = fallback_message if fallback_message and not reason else contract.recovery_hint
         return {'code': code, 'message': message, 'retryable': retryable and contract.retryable,
                 'details': details}
@@ -367,35 +361,6 @@ def _archived_receipt(conn, operation_id):
     return runtime_history_archived('OBSERVATION_NOT_FOUND', tombstone[0], task_trees_archived_before(conn),
         '该操作回执的运行记录早于归档水位archived_before，可能已按保留策略归档；不要重发原写请求，'
         '需要时核对目标对象的当前状态。')
-
-
-def _workflow_receipt(run_data, owner: str, operation_id: str) -> dict[str, Any] | None:
-    if run_data.get('owner_id') != owner:
-        return None
-    status = run_data.get('status', 'unknown')
-    error = None
-    if status in ('succeeded', 'skipped'):
-        state = 'completed'
-    elif status in ('failed', 'cancelled'):
-        state = 'failed'
-        error = _observed_tool_error(
-            'WORKFLOW_FAILED', workflow=run_data,
-            fallback_message=str(run_data.get('failed_step_id') or 'WORKFLOW_FAILED'),
-        )
-    elif status in ('queued', 'running', 'waiting_for_agent'):
-        state = 'pending'
-    else:
-        state = 'unknown'
-    target_refs = [operation_id]
-    bctx = run_data.get('business_context') or {}
-    if isinstance(bctx, dict) and bctx.get('space_id'):
-        target_refs = [str(bctx['space_id'])]
-    return {
-        'operation_id': operation_id,
-        'state': state,
-        'target_refs': target_refs,
-        'error': error,
-    }
 
 
 # LLM: 跨业务空间、工作流、后台助手及受管操作账本核验操作回执；仅本owner可见。
@@ -438,10 +403,8 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
                     target_refs = [operation_id]
                     # S2-5：外置的大字段按回执还原；读不到时是结构化占位，成败字段不变。
                     result_obj = rehydrate_repository_result(repo, outcome.get('result'))
-                    workflow = (result_obj.get('result_envelope') if isinstance(result_obj, dict)
-                                and row['operation_type'] == 'workflows' else None)
                     error = (_observed_tool_error(outcome.get('error_code') or status,
-                                                  result=result_obj, workflow=workflow) if state == 'failed' else None)
+                                                  result=result_obj) if state == 'failed' else None)
                     if isinstance(result_obj, dict) and isinstance(result_obj.get('result_ref'), str) and result_obj['result_ref']:
                         target_refs = [result_obj['result_ref']]
                     return {
@@ -515,26 +478,6 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
         except Exception:
             pass
 
-    try:
-        from ..workflows.run_store import WorkflowRunStore
-
-        run_data = WorkflowRunStore(home)._read(operation_id, 'run.json', concurrent_publication=True)
-        if run_data is not None:
-            receipt = _workflow_receipt(run_data, owner, operation_id)
-            if receipt is not None:
-                return receipt
-    except Exception:
-        pass
-
-    try:
-        raw_fallback = read_text_beneath(home, ('data', 'workflows', 'runs', f"{operation_id}.json"))
-        if raw_fallback is not None:
-            run_data = json.loads(raw_fallback)
-            receipt = _workflow_receipt(run_data, owner, operation_id)
-            if receipt is not None:
-                return receipt
-    except Exception:
-        pass
 
     # S2-6c（D6）：其它来源也都没有时才给归档提示；任一来源命中照旧返回它的回执。
     if archived is not None:
@@ -876,8 +819,6 @@ class _OwnerReaders:
             error_code = outcome.get('error_code')
             # S2-5：上面的严格校验只用内联字段；载荷与输入要按回执还原后再读。
             result = rehydrate_repository_result(self.repo, result)
-            workflow = (result.get('result_envelope') if isinstance(result, dict)
-                        and row['operation_type'] == 'workflows' else None)
             stored_input = result.get('redacted_input') if isinstance(result, dict) else None
             if stored_input is None and isinstance(result, dict) and isinstance(result.get('result_envelope'), dict):
                 stored_input = result['result_envelope'].get('redacted_input')
@@ -885,7 +826,7 @@ class _OwnerReaders:
             value = {'operation_id': row['operation_id'], 'run_id': row['run_id'], 'attempt_id': row['attempt_id'],
                 'task_id': None, 'tool_name': row['operation_type'], 'status': row['status'],
                 'executed': executed, 'effect_outcome': effect, 'duration_ms': duration,
-                'error': _observed_tool_error(error_code, result=result, workflow=workflow) if error_code else None,
+                'error': _observed_tool_error(error_code, result=result) if error_code else None,
                 'result_ref': ref, '_input': redacted_input}
             record = self.record(value, row)
             value['task_id'] = record.task_id
@@ -1474,13 +1415,6 @@ class _OwnerReaders:
         )
         from ..conversation.task_artifact_observation import _error, task_artifact
 
-        if params['artifact_id'].startswith('wfart-'):
-            from ..conversation.workflow_artifact_observation import workflow_artifact
-
-            facts, _, _ = workflow_artifact(self, params['artifact_id'], params.get('version_ref'))
-            artifact = facts.value
-            return ObservationPage((self.wrap({'artifact': artifact, 'version_ref': artifact['version_ref'],
-                'read_ref': artifact['artifact_id'], 'available': artifact['available']}, facts),))
         registered = registered_artifact(self, params['artifact_id'], params.get('version_ref'), discover=False)
         if registered is not None:
             facts, _, _ = registered
@@ -1718,7 +1652,7 @@ class _OwnerReaders:
     # 函数用途: 返回与请求结构化过滤相符的规范线程。
     def selected_threads(self, params, *, since=0, until=float('inf')):
         filters = params.get('filter', {})
-        if any(filters.get(key) is not None for key in ('attempt_id', 'workflow_run_id')):
+        if any(filters.get(key) is not None for key in ('attempt_id',)):
             raise ValueError('usage scope unavailable')
         identifier = filters.get('agent_id')
         if identifier is None and filters.get('task_id'):
@@ -1923,7 +1857,7 @@ class _OwnerReaders:
     # LLM: 空组只能由同owner的规范任务、Agent或catalog证明范围；不以filter自证、不缓存授权。
     # 函数用途: 为合法无事件范围取准确身份，缺源、跨owner及未知范围仍失败关闭。
     def empty_usage_scope(self, filters):
-        if filters.get('attempt_id') or filters.get('workflow_run_id'):
+        if filters.get('attempt_id'):
             raise ValueError('empty usage scope not witnessed')
         if filters.get('run_id'):
             with self.repo._runtime_connection() as conn:
