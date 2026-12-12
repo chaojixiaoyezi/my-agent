@@ -89,6 +89,7 @@ def _foreground(space):
 @pytest.mark.parametrize(('case', 'kind'), [
     *((case, kind) for case in ('pre', 'fixed', 'quarantine', 'incomplete', 'threshold', 'conflict', 'transient')
       for kind in ('user', 'main')),
+    *((case, kind) for case in ('receipt', 'edited') for kind in ('user', 'main')),
     ('pause', 'user'),
 ])
 def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
@@ -235,6 +236,34 @@ def test_script_repair_through_scheduler(tmp_path, kind, case, monkeypatch):
         assert ScriptStore(home).get_script('probe')['code'] == 'print(7)\n'
         assert not get_draft(home, 'script', 'probe')
         return
+    if case in ('receipt', 'edited'):
+        from agent_py_agent.agent.scheduler.monitor_attention import record_notice_results
+        from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+
+        publish = ScriptsTool._save
+
+        def interleave(tool, params, old):
+            saved = publish(tool, params, old)
+            current = repo.get_job(job_id)
+            if case == 'receipt':
+                reminder, = current['attention']['notices']
+                repo.update_job_attention(job_id, lambda live: record_notice_results(
+                    live, {reminder['notice_id']: 'sent'}, now=reminder['retry_at']))
+            else:
+                repo.update_job(job_id, patch={'prompt': '调整后的巡检'}, expected_version=current['version'])
+            return saved
+
+        monkeypatch.setattr(ScriptsTool, '_save', interleave)
+        if case == 'edited':
+            result = spaces._tool(space, 'scripts', {'action': 'save', 'script_id': 'probe',
+                                                    'repair': {**choice, 'decision': 'auto'}})
+            assert not result.ok and result.error_code == 'TOOL_OPERATION_OUTCOME_UNKNOWN'
+            assert json.loads(result.output)['reported_error_code'] == 'SCHEDULER_REPAIR_RESUME_FAILED'
+            assert ScriptStore(home).get_script('probe')['code'] == fixed
+            changed = repo.get_job(job_id)
+            assert changed['status'] == 'paused' and changed['prompt'] == '调整后的巡检'
+            assert not changed.get('allow_self_repair') and not changed.get('script_repair')
+            return
     decision = 'auto' if case == 'fixed' else 'approve'
     scripts(action='save', repair={**choice, 'decision': decision})
     assert not get_draft(home, 'script', 'probe')
