@@ -19,7 +19,7 @@ from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from
 from ..workflows.script_runner import parse_script_output
 from .access_policy import AuditGroupError
 from .safe_projection import scrub_private_text
-from .source_snapshot import local_skill_id, monitor_action, monitor_rules, skill_script
+from .source_snapshot import monitor_action, monitor_rules, skill_script
 
 
 # LLM: outputs为明确字段白名单，未声明字段即使执行成功也不得返回；不传stdout/stderr/上下文。
@@ -64,37 +64,9 @@ class SnapshotExecutor:
             return contract_output(raw, result)
         if kind == "skill":
             return contract_output(raw, self.run("script", skill_script(raw), inputs))
-        if kind == "workflow":
-            return self.workflow(raw, inputs)
         if kind == "monitor":
             return self.monitor(raw, inputs, rule_id)
         raise AuditGroupError("AUDIT_GROUP_ASSET_NOT_INVOCABLE", status_code=400)
-
-    # LLM: 只跑明确脚本和结构化技能步骤，input_map引用只读本次结果；未知模式/条件失败关闭，不调模型。
-    # 函数用途: 顺序执行冻结工作流，不保存源码或内部步骤快照。
-    def workflow(self, raw, inputs):
-        results, last = {}, {}
-        steps = raw.get("steps", [])
-        if not steps or len(steps) > 128:
-            raise AuditGroupError("AUDIT_GROUP_WORKFLOW_UNSUPPORTED", status_code=409)
-        for step in steps:
-            identifier = step["step_id"]
-            if identifier in results:
-                raise AuditGroupError("AUDIT_GROUP_WORKFLOW_UNSUPPORTED", status_code=409)
-            if not step_condition(step.get("condition"), inputs, results):
-                results[identifier] = {}
-                continue
-            values = step_inputs(step.get("inputs_map", {}), inputs, results)
-            mode = step.get("mode")
-            if mode not in {"deterministic_script", "llm_skill_analysis", "hybrid"}:
-                raise AuditGroupError("AUDIT_GROUP_WORKFLOW_UNSUPPORTED", status_code=409)
-            last = self.run("script", step["script_id"], values) if step.get("script_id") else values
-            for skill in step.get("skill_ids", []):
-                last = self.run("skill", local_skill_id(skill), last)
-            if not step.get("script_id") and not step.get("skill_ids"):
-                raise AuditGroupError("AUDIT_GROUP_WORKFLOW_UNSUPPORTED", status_code=409)
-            results[identifier] = last
-        return contract_output(raw, last)
 
     # LLM: 不创建job/run/通知或checkpoint；明确目标与冻结共用选择，复合监控仍须rule_id，条件沿完整job判断。
     # 函数用途: 脱离调度账本单次验证一条启用规则。
@@ -111,30 +83,6 @@ class SnapshotExecutor:
             raise AuditGroupError("AUDIT_GROUP_RULE_CONDITION_UNMET", status_code=409)
         kind, identifier, fixed_inputs = monitor_action(rule)
         return self.run(kind, identifier, {**fixed_inputs, **inputs})
-
-
-# LLM: 字符串表达式不可求值；仅支持原结构化step_id/key/equals条件。
-# 函数用途: 确定性检查工作流步骤条件。
-def step_condition(condition, inputs, results):
-    if condition in (None, "", {}):
-        return True
-    if type(condition) is not dict or set(condition) != {"step_id", "key", "equals"}:
-        raise AuditGroupError("AUDIT_GROUP_WORKFLOW_UNSUPPORTED", status_code=409)
-    source = inputs if condition["step_id"] == "$inputs" else results[condition["step_id"]]
-    return source.get(condition["key"]) == condition["equals"]
-
-
-# LLM: 只从本次输入和已完成步骤取字段，不能读来源路径或caller同名资产。
-# 函数用途: 解析原工作流结构化input_map。
-def step_inputs(mapping, inputs, results):
-    values = {}
-    for key, reference in mapping.items():
-        if isinstance(reference, dict) and set(reference) == {"step_id", "key"}:
-            source = inputs if reference["step_id"] == "$inputs" else results[reference["step_id"]]
-            values[key] = source[reference["key"]]
-        else:
-            values[key] = reference
-    return values or dict(inputs)
 
 
 # LLM: 仅扫描本次独占workspace元数据，最多4096项，跳过链接/特殊文件；不扫描普通项目或授沙箱写权。
