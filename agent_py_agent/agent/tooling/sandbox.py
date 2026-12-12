@@ -339,6 +339,7 @@ class SandboxSpec:
     credential_file: object | None = field(default=None, kw_only=True, repr=False)
     # Layer 3：本路由出站代理 socket 所在的私有目录，按原路径只读挂入（connect 不受只读挂载影响）；
     #   排在全部挂载之后、--chdir 之前。默认 None 时 argv 逐字节不变。
+    credential_rpc: Path | None = field(default=None, kw_only=True, repr=False)
     egress_socket_dir: Path | None = field(default=None, kw_only=True)
     # 父进程冻结配置；启动器只给本次命令施加限制，不改变宿主或其它owner。
     resource_limits: ResourceLimits | None = None
@@ -516,6 +517,8 @@ def _allowlist_root_argv(bwrap: str, spec: SandboxSpec) -> list[str]:
         raise SandboxUnavailable("SANDBOX_UNAVAILABLE: ALLOWLIST_ROOTS_UNAVAILABLE")
     mount_roots = (*spec.system_read_roots, *spec.public_ro_roots,
                    *spec.write_roots, *spec.hidden_paths, *spec.read_only_paths)
+    if spec.credential_rpc is not None:
+        mount_roots = (*mount_roots, spec.credential_rpc.parent)
     if spec.egress_socket_dir is not None:
         mount_roots = (*mount_roots, spec.egress_socket_dir)
     argv = [
@@ -1741,6 +1744,9 @@ def build_bwrap_argv(spec: SandboxSpec) -> list[str]:
     cred_mounts = _credential_file_bwrap_mounts(spec.bwrap_path, spec.credential_file)
     egress = spec.egress_socket_dir
     egress_mounts = ["--ro-bind", str(egress), str(egress)] if egress is not None else []
+    if spec.credential_rpc is not None:
+        root = str(spec.credential_rpc.parent)
+        egress_mounts.extend(["--ro-bind", root, root])
     # 凭据先重挂私有 /dev/shm，再只读挂回本次原出站代理的 socket 目录。
     return wrap_resource_command([*mounted, *masks, *cred_mounts, *egress_mounts, *chdir], spec.resource_limits)
 

@@ -73,6 +73,7 @@ _SCRIPTS_DESCRIPTION = (
     "- 只查这个名字或 ID 用 find(query=全名或ID, exact=true)，已知 ID 看代码直接 view。确认没有就只答不存在，不列近似项。\n"
     '- 写新脚本前用 find(query=用途) 搜索。save 保存代码必填 effects。只读脚本直接 run 试跑，写入或发送的脚本用 test_mode="offline" 试跑。\n'
     "- 监控脚本修复只在用户回复后决定。先 view 查 pending_repairs，核对监控和轮次，再用 save 的 repair 处理，不要重写代码。\n"
+    "- 用卡时从 agent_py_agent.runtime_sdk 导入 credential_request(target, method, path_or_url)，Shell 用 python3 -m agent_py_agent.cred_http 传相同三项。\n"
     "- 脚本出错时必须在 stderr 写清失败项、失败在哪一步及原因，并以非零状态退出；\n"
     "- 结果不完整或被截断一律算出错；\n"
     "- 没有需要汇报的内容时什么都不要打印（供监控静默跳过）。"
@@ -682,7 +683,7 @@ def _build_scripts_spec():
                 "type": "array",
                 "maxItems": 16,
                 "items": {"type": "string", "minLength": 1},
-                "description": "run 可选：卡片凭据池中的系统 URL 或别名列表；子进程从 MY_AGENT_CREDENTIAL_FILES（JSON 映射）和 MY_AGENT_CREDENTIAL_FILE 读取。",
+                "description": "run 可选：卡片凭据池中的系统 URL 或别名列表，脚本用其中一项作 target。",
             },
             "timeout_seconds": {
                 "type": "number",

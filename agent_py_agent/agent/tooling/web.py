@@ -84,6 +84,7 @@ def _network_safety_error(
             gateway_port_source=port_source,
             local_address_probe=_probe_local_address,
             egress_policy=settings.egress_policy,
+            http_owner=settings.http_owner,
         )
     )
     if decision.allowed:

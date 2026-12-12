@@ -256,7 +256,9 @@ class AttemptSandboxSpec:
     deny_gateway_ports: tuple[int, ...] = ()
     # 仅宿主源配置投影，同步 run 默认环境必须剥离这些准确来源，不影响文件/网络授权。
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
+    restrict_process_info: bool = field(default=False, kw_only=True)
     # C4：仅当前受控子进程可见的只读无名凭据 FD 绑定（默认 None 保持既有规则逐字节不变）。
+    credential_rpc: Path | None = field(default=None, kw_only=True, repr=False)
     credential_file: ChildCredentialFile | None = field(default=None, kw_only=True, repr=False)
     # Layer 3：owner 出站路由。非 None 且 network_access=True 时强制经宿主出站代理：Linux 改 --unshare-net + 命名空间内
     #   转发器 + bind 代理 Unix socket；macOS 只放行代理端口并注入代理环境。None 时 argv/规则逐字节不变。
@@ -478,6 +480,7 @@ class AttemptExecutionSandbox:
                           if self.spec.read_only_root and self.spec.read_mode != "allowlist"
                           else self.spec.hidden_paths),
             credential_file=self.spec.credential_file,
+            credential_rpc=self.spec.credential_rpc,
         )
         route = self.spec.egress_route if self.spec.network_access else None
         if route is not None:
@@ -1096,13 +1099,17 @@ def _run_credentialed_sandbox_process(
 def _spec_rules(spec: AttemptSandboxSpec, *, persona_paths: tuple[Path, ...] | None = None,
                 write_denies: tuple[str, ...] = ()) -> list[str]:
     read_rules = _allowlist_read_rules(spec) if spec.read_mode == "allowlist" else _private_read_rules(spec)
-    return [*_macos_cross_owner_rules(spec), *read_rules, *write_denies, *_macos_git_write_denies(spec),
+    rpc = ([f"(allow network-outbound (remote unix-socket (literal {_seatbelt_string_literal(str(spec.credential_rpc))})))"]
+           if spec.credential_rpc else [])
+    process_rules = (["(deny process-info* (require-all (require-not (target self)) (require-not (target children))))"]
+                     if spec.restrict_process_info else [])
+    return [*process_rules, *_macos_cross_owner_rules(spec), *read_rules, *write_denies, *_macos_git_write_denies(spec),
             *_ancestor_write_denies(spec, persona_paths=persona_paths), *_pattern_write_denies(spec.protected_write_patterns),
             *_pattern_write_denies(spec.protected_directory_write_patterns, directories=True),
             *_pattern_write_denies(spec.protected_directory_unlink_patterns, directories=True, unlink_only=True),
             *_macos_host_hidden_rules(spec), *_hidden_path_rules(spec.hidden_paths),
             *_macos_credential_fd_rules(spec), *_network_rules(spec.network_access),
-            *_gateway_port_denies(spec.deny_gateway_ports), *_macos_egress_rules(spec)]
+            *_gateway_port_denies(spec.deny_gateway_ports), *_macos_egress_rules(spec), *rpc]
 
 
 # LLM: 正则拒写（H3）：模式是 POSIX ERE，按 JSON 字符串写进规则（本机实测 SBPL 的 regex 认普通字符串）。只拒写，排在写根放行
