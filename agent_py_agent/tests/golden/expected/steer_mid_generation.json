@@ -233,7 +233,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "52b8119e6da17aed2b237e18d5268fff485aaad37f4502e3e9fbb0fc95fc0c1b",
+    "body_hash": "18c32dac3b54277f4f0aa14658cb74563adf60320776c0ceff4142aeb2d52c16",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1363,7 +1363,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -2190,7 +2190,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "e2b306dee3bc4eabdbc32181b788de3e5c84a823998274d2bedb96ec39c30963",
+    "body_hash": "73fb950ff781381b9628d6f599194aaf014cc28f569d745dd4be38d97a3e9bc2",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -3324,7 +3324,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {

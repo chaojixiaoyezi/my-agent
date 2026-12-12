@@ -7,6 +7,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -468,7 +469,7 @@ class PersonaRepository:
         if snapshot.diagnostic.state in {"security", "io"}:
             raise PersonaRepositoryError(snapshot.diagnostic.detail or snapshot.diagnostic.state)
         raw = path.read_text(encoding="utf-8") if path.exists() else ""
-        return {
+        result = {
             "target": target,
             # Listing is model-visible. Unsafe source lines retain a stable id
             # so they can be removed, but their untrusted text is never echoed.
@@ -477,6 +478,21 @@ class PersonaRepository:
             "version": self._current_version(target, _sha256_text(raw)),
             "diagnostic": snapshot.diagnostic.to_dict(),
         }
+        if target == "soul":
+            # 已持有正文锁，不再调用 load。管理员底稿只进入展示正文，不参与条目编辑或文件 CAS。
+            from ..plugin_host.errors import HostAPIError
+
+            _, prepend_managed_persona_base = _get_managed_governance()
+            try:
+                effective = prepend_managed_persona_base(self, target, snapshot)
+            except (HostAPIError, UnicodeDecodeError) as exc:
+                raise PersonaRepositoryError(f"无法核实管理员人设底稿（{getattr(exc, 'code', 'UTF-8')}）") from exc
+            visible, blocked = _sanitize_persona_text(_without_persona_comments(effective.content))
+            result["content"], truncated = _bounded_prompt_content(visible, self.prompt_max_chars)
+            result["content_incomplete"] = bool(
+                truncated or blocked or snapshot.diagnostic.truncated or snapshot.diagnostic.blocked_lines
+            )
+        return result
 
     def history(self, target: str) -> list[dict[str, object]]:
         self.path_for(target)
@@ -1338,17 +1354,24 @@ def persona_entry_id(target: str, content: str) -> str:
     return f"persona-{digest}"
 
 
-def _persona_entries_from_text(text: str, target: str) -> list[dict[str, str]]:
+def _without_persona_comments(text: str) -> str:
+    # 保留行号，条目 ID 仍由可编辑的原行计算。截断在注释中时不展示剩余注释。
+    return re.sub(r"<!--.*?(?:-->|\Z)", lambda match: "\n" * match[0].count("\n"), text, flags=re.DOTALL)
+
+
+def _persona_entries_from_text(text: str, target: str, *, hide_comments: bool = False) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
-    for line in text.splitlines():
+    lines = text.splitlines()
+    visible = _without_persona_comments(text).splitlines() if hide_comments and "<!--" in text else lines
+    for original, line in zip(lines, visible, strict=False):
         stripped = line.strip()
-        if not stripped.startswith("- "):
+        if not stripped.startswith("- ") or not original.strip().startswith("- "):
             continue
         content = stripped[2:].strip()
         if _is_empty_persona_template_content(content):
             continue
         if content:
-            entries.append({"entry_id": persona_entry_id(target, content), "content": content})
+            entries.append({"entry_id": persona_entry_id(target, original.strip()[2:].strip()), "content": content})
     return entries
 
 
@@ -1360,7 +1383,7 @@ def _persona_entries_for_output(
 
     scan_memory_content = _get_scan_memory_content()
     entries: list[dict[str, str | bool]] = []
-    for entry in _persona_entries_from_text(text, target):
+    for entry in _persona_entries_from_text(text, target, hide_comments=target == "soul"):
         content = entry["content"]
         if scan_memory_content(content).safe:
             entries.append(entry)

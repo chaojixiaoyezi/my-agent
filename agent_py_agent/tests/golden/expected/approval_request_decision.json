@@ -227,7 +227,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "52b8119e6da17aed2b237e18d5268fff485aaad37f4502e3e9fbb0fc95fc0c1b",
+    "body_hash": "18c32dac3b54277f4f0aa14658cb74563adf60320776c0ceff4142aeb2d52c16",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1357,7 +1357,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -2184,7 +2184,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "fb8bb091c7ce5ba4a0d625997d8a434e9694030f7d33eb32cff07d8ca511c2a3",
+    "body_hash": "2099fc404393849669e9f6db1d099647e63e880ac10cf78f5a19946fb71e39d3",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -3337,7 +3337,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -4129,7 +4129,7 @@
           "type": "function",
           "function": {
             "name": "update_persona",
-            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看返回的设定条目，未写名称就如实说明。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
+            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看 content 中的生效人设（含管理员底稿）。只问显示名就只回名字，不改设置。正文不全或名称冲突时说明无法核实。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -4263,7 +4263,7 @@
     "timestamp": 5,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "d23b38eb53ca21d9c870394b23f6bb3589d97941ef85709add30c17944d9b682",
+    "body_hash": "e9aab305e679811b7d9912e2130c26f8c520cc0ad1ebdf0087567e7f9c837fbd",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -5439,7 +5439,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
+            "description": "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。复制资源把完整 source_ref 交给 write_file，不猜路径。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -6231,7 +6231,7 @@
           "type": "function",
           "function": {
             "name": "update_persona",
-            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看返回的设定条目，未写名称就如实说明。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
+            "description": "若只读当前助手的显示名称和人设，请用 update_persona(action=\"list\", target=\"soul\")。看 content 中的生效人设（含管理员底稿）。只问显示名就只回名字，不改设置。正文不全或名称冲突时说明无法核实。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。",
             "parameters": {
               "additionalProperties": false,
               "properties": {

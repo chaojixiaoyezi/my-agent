@@ -61,7 +61,8 @@ _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
     'update_goal': '16054062ae7aef2b7dac49f478d334484b81256395af833269c0db9a50483da0',
     'task_progress': '631629320ffcc5dcaaa3d0f3b697d9066a69ae09fd530d695cbd6c4280f9b188',
-    'skill_search': 'c21f8bdb82d80dc40403332fc405ffb28b4d8fb762efd1afe7f54a503af22e28',
+    # p1-fix-c：按全名查询只回有或没有，不列其他项。
+    'skill_search': '72f0664286f9fc4e6e8675c6c38b2bdcc77f63fa4bcadbac41128c747ff8c182',
     'remember': 'ffca44e00346e6369415f45d0673fa9585f247ef8c6c702c9fd1754de7d7c206',
     'create_subagents': 'ad176f66559221beea4c8c0dde2348086bdecda95d3d7ff74b942b4d9dd89521',
     'request_credentials': '59f5069852b823aac89e6527934a5941aa5679bab8dbc88706ff7c4b995d53b4',

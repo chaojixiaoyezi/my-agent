@@ -58,7 +58,8 @@ _SCRIPTS_DESCRIPTION = (
     "保存、查找、查看、运行和删除固定脚本。"
     "长期要做、不用动脑子的活（如定时拉取数据、巡检状态、核对账目）保存为固定脚本重复使用；修改脚本直接再次 save 覆盖。\n"
     "- 工作流已去掉，不能直接运行。用户点名旧工作流时，先用 find 按原名或 ID 只读查步骤，不用翻文件；\n"
-    "- 只查名字用 find(query=全名, exact=true)，知道 ID 要看代码用 view。写新脚本前先按用途 find。\n"
+    "- 只查这个名字或 ID 用 find(query=全名或ID, exact=true)，已知 ID 看代码直接 view。确认没有就只答不存在，不列近似项。\n"
+    "- 写新脚本前用 find(query=用途) 搜索。保存后要试跑，用 save 返回的 script_id 直接 run 一次。\n"
     "- 脚本出错时必须在 stderr 写清失败项、失败在哪一步及原因，并以非零状态退出；\n"
     "- 结果不完整或被截断一律算出错；\n"
     "- 没有需要汇报的内容时什么都不要打印（供监控静默跳过）。"
@@ -466,22 +467,11 @@ def _script_absent(key):
 
 
 def _find_scripts(owner_home, workspace_root, rows, params, errors):
-    from difflib import get_close_matches
-
     from ..capability.router import rank_cards
 
     query = params["query"].strip()
-    exact = params.get("exact")
-    listing = query == "*" and exact is not True
-    matches = [row for row in rows if row["id"] == query] or [row for row in rows if row.get("name") == query]
-    if not listing and exact is None:
-        # 旧调用只有 query。沿资产库的 ID 合同精确查询，按用途搜索仍可显式选 false。
-        try:
-            safe_asset_id(query)
-            exact = True
-        except ValueError:
-            exact = bool(matches)
-
+    exact = params.get("exact") is True
+    listing = query == "*" and not exact
     result = {}
     if not listing and "exact" not in params:
         result["legacy_workflow"] = _find_legacy_workflow(owner_home, workspace_root, query)
@@ -490,24 +480,22 @@ def _find_scripts(owner_home, workspace_root, rows, params, errors):
         if not exact:
             result["unreadable"] = [{"script_id": entry["id"], "reason": entry["reason"]} for entry in errors[:3]]
     if listing or exact:
-        selected, page = asset_page(rows if listing else matches, params)
+        if exact:
+            rows = [row for row in rows if row["id"] == query] or [row for row in rows if row.get("name") == query]
+        selected, page = asset_page(rows, params)
         cards = _script_cards(owner_home, selected)
     else:
         hits, page = asset_page(rank_cards(query, _script_cards(owner_home, rows)), params)
         cards = [hit.card for hit in hits]
     if not listing:
-        if matches:
-            result.update(found=True, match_kind="exact")
+        if page["total"]:
+            result.update(found=True, match_kind="exact" if exact else "keyword")
         elif errors:
             result.update(found=None, message="部分脚本无法读取，未查全。请告知用户，稍后再查。")
-        else:
+        elif exact:
             result.update(found=False, message=_script_absent(query))
-            if page["total"]:
-                result.update(match_kind="keyword", message=f"没有名为「{query}」的脚本，以下仅按用途匹配。")
-            if exact:
-                similar = get_close_matches(query, [row["id"] for row in rows], n=3, cutoff=0.7)
-                if similar:
-                    result.update(similar_names=similar, hint="仅为近似名称，不是同名脚本。")
+        else:
+            result.update(found=False, message="没有匹配该用途的脚本。只查全名或 ID 时传 exact=true。")
     return {**page, **result, "scripts": [{"script_id": card.id, "description": card.description[:200]} for card in cards]}
 
 
@@ -617,7 +605,7 @@ def _build_scripts_spec():
                 "maxLength": 200,
                 "description": "find 必填，* 分页列出脚本，也可按用途搜索或填旧工作流完整名称或 ID。",
             },
-            "exact": {"type": "boolean", "description": "find 只查脚本全名或 ID 用 true，按用途用 false。默认 ID 格式精确查。"},
+            "exact": {"type": "boolean", "description": "find 默认按用途搜索，true 只查脚本全名或 ID。"},
             "limit": {"type": "integer", "minimum": 1, "description": "find 每页条数，最多 8 条"},
             "offset": {"type": "integer", "minimum": 0, "description": "find 续页传 next_offset"},
             "script_id": {
@@ -677,6 +665,7 @@ def _build_scripts_spec():
         avoid_when=("需要定时触发用 schedule 绑定 pre_script；单次同轮工具组合用 tool_program",),
         examples=(
             '{"action":"find","query":"检查订单异常"}',
+            '{"action":"find","query":"check_orders","exact":true}',
             '{"action":"save","script_id":"check_orders","description":"拉取待处理异常订单，无异常不输出","code":"print(\\"{}\\")\\n"}',
             '{"action":"run","script_id":"check_orders","inputs":{},"credentials":["https://ops.example.com"]}',
         ),

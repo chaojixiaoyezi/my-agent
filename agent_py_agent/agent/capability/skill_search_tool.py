@@ -63,7 +63,8 @@ def build_skill_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="skill_search",
         description=(
-            "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。"
+            "按全名查当前可用技能用 get(skill_id=全名)。只问有无时只回有或没有，不列其他项。"
+            "按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。"
             "按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。"
             "复制资源把完整 source_ref 交给 write_file，不猜路径。"
         ),
@@ -296,7 +297,7 @@ class SkillSearchTool(BaseTool):
             available = [row.name for row in snapshot.enabled_entries()[:3]]
             payload = {
                 "found": False,
-                "message": "当前可用技能中没有这个名称。可停止查询，直接告诉用户。",
+                "message": "当前可用技能中没有这个名称。请停止查询，只问有无时只回没有。",
                 "available": available,
                 "hint": "仅供参考的可用技能，用户只问有无时不列举。" if available else "当前没有可用技能。",
             }
