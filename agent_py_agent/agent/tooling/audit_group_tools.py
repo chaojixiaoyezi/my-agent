@@ -23,29 +23,29 @@ from .scripts_tool import _outcome
 
 _QUERY_SCHEMA = {"type": "object", "required": ["action"], "additionalProperties": False, "properties": {
     "action": {"type": "string", "enum": ["owners", "assets", "alerts", "posture"],
-        "description": "审计组只读查询动作：owners 列已登记用户，assets 汇总脱敏资产概况，alerts 查监控异常告警，posture 查看整体运行态势。"},
+        "description": "owners 查用户，assets 查资产，alerts 查异常，posture 查态势"},
     "owner_ids": {"type": "array", "maxItems": 2000, "items": {"type": "string"},
-        "description": "可选按准确 owner_id 列表过滤查询范围（如 [\"local/main\"]）。"},
-    "target_owner": {"type": "string", "description": "可选指定单一目标 owner_id 做精确概况查询。"},
+        "description": "限定用户 ID 列表"},
+    "target_owner": {"type": "string", "description": "限定单个用户 ID"},
     "kinds": {"type": "array", "items": {"type": "string"},
-        "description": "action=assets 时可选过滤资产类别列表（如 script、skill、monitor）。"},
-    "cursor": {"type": "string", "maxLength": 256, "description": "分页游标，原样传入上一页返回的 next_cursor。"},
-    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "单页返回最大条数（1..200）。"},
-    "include_feishu": {"type": "boolean", "description": "action=owners 时是否包含飞书通道 owner。"},
-    "include_local": {"type": "boolean", "description": "action=owners 时是否包含本地账号 owner。"},
-    "severity": {"type": "string", "description": "action=alerts 时按告警级别过滤（如 error、warning）。"},
-    "status": {"type": "string", "description": "action=alerts 时按告警状态过滤（如 open、resolved）。"},
-    "since": {"type": "string", "description": "action=alerts 时按起始 ISO-8601 时间戳过滤该时刻之后的异常。"}}}
+        "description": "assets 按类型过滤"},
+    "cursor": {"type": "string", "maxLength": 256, "description": "沿用 next_cursor"},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "每页条数"},
+    "include_feishu": {"type": "boolean", "description": "owners 含飞书用户"},
+    "include_local": {"type": "boolean", "description": "owners 含本地用户"},
+    "severity": {"type": "string", "description": "alerts 级别"},
+    "status": {"type": "string", "description": "alerts 状态"},
+    "since": {"type": "string", "description": "alerts 起始时间，ISO-8601"}}}
 _INVOKE_SCHEMA = {"type": "object", "required": ["source_owner", "asset_type", "asset_id"],
     "additionalProperties": False, "properties": {
-    "source_owner": {"type": "string", "maxLength": 530, "description": "被调用启用资产所属的来源 owner_id（如 local/main；不能填调用者自身）。"},
+    "source_owner": {"type": "string", "maxLength": 530, "description": "来源用户 ID，不能是本人"},
     "asset_type": {"type": "string", "enum": ["script", "skill", "workflow", "monitor", "monitor_rule"],
-        "description": "黑盒调用的目标资产类型；复合规则监控可传 monitor 配合 rule_id，或传 monitor_rule。"},
-    "asset_id": {"type": "string", "maxLength": 128, "description": "目标启用资产的准确安全 ID（monitor_rule 也支持 monitor_id:rule_id 简写）。"},
-    "expected_revision": {"type": ["string", "integer", "null"], "description": "可选期望的来源资产版本号（CAS 校验，不匹配则拒绝执行）。"},
-    "inputs": {"type": "object", "description": "传给目标黑盒资产的脱敏 JSON 输入参数对象。"},
-    "rule_id": {"type": "string", "description": "调用多规则 monitor 时必选的目标规则编号。"},
-    "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600, "description": "本次隔离黑盒执行的超时秒数上限（0..3600）。"}}}
+        "description": "多规则监控用 monitor 加 rule_id 或 monitor_rule"},
+    "asset_id": {"type": "string", "maxLength": 128, "description": "准确资产 ID，规则可填 monitor_id:rule_id"},
+    "expected_revision": {"type": ["string", "integer", "null"], "description": "来源版本，不符拒绝执行"},
+    "inputs": {"type": "object", "description": "脱敏输入"},
+    "rule_id": {"type": "string", "description": "多规则监控的规则编号"},
+    "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600, "description": "超时秒数"}}}
 
 
 # LLM: 原生owner/home必须来自宿主且规范后缀一致；不借plugin_owner安装者或cwd猜身份。
@@ -192,7 +192,7 @@ class _AuditGroupTool(BaseTool):
 # LLM: 冷绑定真实身份，每次execute必须实时复核。
 # 类用途: 审计组跨owner查询工具。
 class AuditGroupQueryTool(_AuditGroupTool):
-    model_spec = ToolModelSpec("audit_group_query", "审计组只读查询已登记用户、资产白名单概况、监控异常和态势；不返回源码、密钥、Prompt或路径。",
+    model_spec = ToolModelSpec("audit_group_query", "审计组跨用户只读查询，调用前用 assets 核对资产 ID 和输入。",
         _QUERY_SCHEMA, hints=ToolModelHints(
             category="capability",
             use_cases=(
@@ -225,7 +225,7 @@ class AuditGroupQueryTool(_AuditGroupTool):
 # LLM: 执行身份固定为caller，不切换至source。
 # 类用途: 审计组受控资产调用工具。
 class AuditGroupInvokeAssetTool(_AuditGroupTool):
-    model_spec = ToolModelSpec("audit_group_invoke_asset", "以当前审计组调用者身份黑盒调用他人启用资产；结果归己，不复制源码，监控仅单次复核。",
+    model_spec = ToolModelSpec("audit_group_invoke_asset", "审计组以本人身份隔离调用他人已启用资产，结果归己。监控仅复核一次。",
         _INVOKE_SCHEMA, hints=ToolModelHints(
             category="capability",
             use_cases=(
@@ -240,7 +240,7 @@ class AuditGroupInvokeAssetTool(_AuditGroupTool):
                 '{"source_owner":"local/main","asset_type":"script","asset_id":"daily_summary","inputs":{"limit":10}}',
             ),
             default_deferred=True,
-            deferred_summary="四类资产只给用黑盒调用"))
+            deferred_summary="隔离调用他人启用的资产"))
     runtime_policy = ToolRuntimePolicy(effect_resolver=EffectResolverPolicy("dangerous"),
         approval_policy=ApprovalPolicy("dangerous"), idempotency_policy=IdempotencyPolicy("operation"),
         resource_scopes=ResourceScopePolicy(mode="declared", static_scopes=("audit_group:current_caller_execution",)))

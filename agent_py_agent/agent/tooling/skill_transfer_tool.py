@@ -31,27 +31,27 @@ from .models import (
 def build_skill_transfer_spec():
     owner = {
         'type': 'object',
-        'description': 'prepare 必填的目标接收方身份三元组（provider、owner_kind、owner_id）。',
+        'description': 'prepare 必填接收方',
         'properties': {
-            'provider': {'type': 'string', 'description': '目标助手身份通道提供方（如 local 或 feishu）。'},
-            'owner_kind': {'type': 'string', 'description': '目标身份类别（如 user 或 main）。'},
-            'owner_id': {'type': 'string', 'description': '目标用户在对应 provider 下的准确 owner_id。'},
+            'provider': {'type': 'string', 'description': '如 local 或 feishu'},
+            'owner_kind': {'type': 'string', 'description': '如 user 或 group'},
+            'owner_id': {'type': 'string', 'description': '准确用户或群 ID'},
         },
         'required': ['provider', 'owner_kind', 'owner_id'],
         'additionalProperties': False,
     }
-    return ToolModelSpec(name='skill_transfer', description='准备Skill定向投递/一次复刻清单；双端本人必须分别用/skills transfer命令确认。', input_schema={'type': 'object', 'properties': {
-        'action': {'type': 'string', 'enum': ['prepare', 'status'], 'description': '迁移操作：prepare 生成待双端确认的投递/复刻清单，status 查询本身份相关迁移回执。'},
+    return ToolModelSpec(name='skill_transfer', description='定向分享技能或复刻助手，双方须在聊天中分别确认。prepare 至少选技能或复刻记忆。', input_schema={'type': 'object', 'properties': {
+        'action': {'type': 'string', 'enum': ['prepare', 'status'], 'description': 'prepare 备清单，status 查回执'},
         'target': owner,
-        'skills': {'type': 'array', 'description': 'action=prepare 时要投递或复刻的精确 Skill 条目列表。', 'items': {'type': 'object', 'properties': {
-            'stable_id': {'type': 'string', 'description': '来源 Skill 的稳定标识（如 owner:skill_name）。'},
-            'content_sha256': {'type': 'string', 'description': '来源 Skill 当前内容 64 位十六进制 SHA-256 摘要，用于防篡改一致性核验。'},
-            'resources': {'type': 'array', 'items': {'type': 'string'}, 'description': '可选随附的 Skill 目录内相对资源路径列表。'},
-            'target_name': {'type': 'string', 'description': '可选目标端保存的 Skill 名称；省略时沿用原名称。'}},
+        'skills': {'type': 'array', 'description': '待投递的私有技能', 'items': {'type': 'object', 'properties': {
+            'stable_id': {'type': 'string', 'description': '如 owner:demo'},
+            'content_sha256': {'type': 'string', 'description': '当前内容 SHA-256'},
+            'resources': {'type': 'array', 'items': {'type': 'string'}, 'description': '随附资源相对路径'},
+            'target_name': {'type': 'string', 'description': '接收名，默认原名'}},
             'required': ['stable_id', 'content_sha256'], 'additionalProperties': False}},
-        'clone': {'type': 'boolean', 'description': '是否为一次性助手复刻模式（连带可选已审核记忆候选，仍须双端本人确认）。'},
-        'memory_candidates': {'type': 'array', 'items': {'type': 'string'}, 'description': 'clone=true 时可选附带的已审核记忆条目/候选 ID 列表。'},
-        'reference': {'type': 'string', 'description': 'status可省略或留空以列出本身份发出/收到的投递回执；非空时查原引用。'}}, 'required': ['action'], 'additionalProperties': False},
+        'clone': {'type': 'boolean', 'description': '一次性复刻'},
+        'memory_candidates': {'type': 'array', 'items': {'type': 'string'}, 'description': '仅复刻可附已审核记忆 ID'},
+        'reference': {'type': 'string', 'description': 'status 留空列本人回执，填原引用查单条'}}, 'required': ['action'], 'additionalProperties': False},
         hints=ToolModelHints(category='capability',
             use_cases=(
                 '准备将当前用户的私有 Skill 定向分享或一次性复刻给指定目标助手（生成待 /skills transfer 双端确认的清单）',
@@ -66,7 +66,7 @@ def build_skill_transfer_spec():
                 '{"action":"prepare","target":{"provider":"local","owner_kind":"user","owner_id":"alice"},"skills":[{"stable_id":"owner:daily_summary","content_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}',
             ),
             default_deferred=True,
-            deferred_summary='准备Skill定向投递或一次复刻的准确清单、查询状态；双端本人用/skills transfer确认。',
+            deferred_summary='技能投递与助手复刻，须双方确认',
             keywords=('skill','transfer','clone','投递','复刻','迁移')))
 
 
@@ -108,7 +108,7 @@ class SkillTransferTool(BaseTool):
     model_spec = build_skill_transfer_spec()
     runtime_policy = ToolRuntimePolicy(effect_resolver=EffectResolverPolicy('mutating',
         by_parameter=(('action', (('status', 'read_only'), ('prepare', 'mutating'))),)), idempotency_policy=IdempotencyPolicy('operation'))
-    description = '准备向指定助手分享私有Skill或一次复刻精确Skill/已审核记忆候选；双端本人须用/skills transfer命令确认。'
+    description = model_spec.description
 
     # LLM: 构造无文件/网络副作用，owner只读传入宿主。
     # 函数用途: 绑定当前执行助手。

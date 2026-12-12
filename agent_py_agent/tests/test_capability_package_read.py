@@ -76,7 +76,7 @@ def test_original_tool_receipt_schema_and_archive_envelope_bytes_unchanged(
     assert hashlib.sha256(result.output.encode()).hexdigest() == output_sha
     envelope = json.dumps(result.result_envelope, ensure_ascii=False, sort_keys=True).encode()
     assert hashlib.sha256(envelope).hexdigest() == envelope_sha
-    assert SkillSearchTool.model_spec.schema_hash == "sha256:0a7473248b33a02630164137b698e091d10232d89020e28f5a5171d2a5febd99"
+    assert SkillSearchTool.model_spec.schema_hash == "sha256:0d700a6cb832477927f005285ee38f3a4e9f5373dc738cb4df5dd069e23bb56a"
 
 
 def test_shared_entry_is_paginated_exact_text_without_following_links_or_rewriting_bytes(monkeypatch):

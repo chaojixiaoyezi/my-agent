@@ -314,35 +314,30 @@ class AuditRecordsTool(BaseTool):
     model_spec = ToolModelSpec(
         name=TOOL_NAME,
         description=(
-            "只读本人结构化运行审计，不读对话/日志正文。topic=decision查决策点有效设置、调用与未触发原因、用量和结果；"
-            "解释指标须使用回执中的字段定义、label、coverage和status_note，不把未发送/未覆盖统计当失败或零次。"
-            "topic=requests查Gateway/IM/TUI请求状态、错误、建议、渠道、耗时与归属；message_lifecycle用一个精确request_id/message_ref/request_ref查消息链；tool_calls查工具耗时和精确error_code。"
-            "decision/requests/message_lifecycle 的 scope 默认owner，current_thread限本会话，all_owners仅显式获跨用户审计权限的管理员。"
-            "tool_calls 仅支持scope=owner（本人全部会话）；current_thread/all_owners返回未开始读取的partial和改用owner的调用示例，不自动扩大范围，不能把owner结果当作当前线程或全部用户。"
-            "覆盖不足按next_cursor续查，不能把missing当未发送。实际模型与用量以usage为准，不能据文件名或grep日志声称调用事实。"
+            "主会话只读审计。报错或没回复用 requests 查请求，message_lifecycle 查消息链，decision 查决策。"
+            "查工具耗时和错误的 tool_calls 仅支持scope=owner。用量看 usage，未覆盖不能判零次或失败。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "topic": {"type": "string", "enum": list(_TOPICS),
-                          "description": "decision查决策，requests查请求，message_lifecycle精确查消息链，tool_calls查工具遥测（仅支持scope=owner）。"},
-                "scope": {"type": "string", "enum": list(_SCOPES), "description": "默认owner（本人全部会话）。decision/requests/message_lifecycle可用current_thread；all_owners须原管理员跨用户许可。tool_calls仅支持owner，其它scope返回partial与明确纠正示例，不自动改范围。"},
+                          "description": "message_lifecycle 须从 request_id、message_ref、request_ref 中选一项"},
+                "scope": {"type": "string", "enum": list(_SCOPES),
+                          "description": "默认本人，current_thread 限本会话，tool_calls仅支持owner，all_owners 须跨用户审计许可"},
                 "since_hours": {"type": "number", "exclusiveMinimum": 0, "maximum": _MAX_HOURS,
-                                "description": f"首查最近多少小时，默认 {_DEFAULT_HOURS}；续页省略或重复游标内已记录的原小时数。改值须先清空cursor；旧游标缺少原时长时须省略此字段续页。"},
-                **{key: {"type": "string", "description": description} for key, description in {
-                    "request_id": "仅requests/message_lifecycle：精确请求编号。",
-                    "error_code": "仅requests/tool_calls：精确错误码，如TOOL_TIMEOUT；独立于status。",
-                    "channel": "仅requests：精确渠道标识。",
-                    "cursor": "仅requests/tool_calls 使用。保留上一页 next_cursor、scope 和筛选。requests 游标固定首查历史窗口，来源换代时清空游标重新查询。",
-                    "message_ref": "仅message_lifecycle：消息短引用；与request_id/request_ref只能提供一个。",
-                    "request_ref": "仅message_lifecycle：请求短引用；与request_id/message_ref只能提供一个。",
-                    "tool_name": "仅tool_calls且scope=owner：精确工具名。",
-                    "status": "仅requests/tool_calls：精确协议状态，不把错误码当作status。",
-                }.items()},
-                "until": {"type": "number", "minimum": 0, "description": "仅requests/tool_calls：时间窗结束Unix秒，须不早于起点。"},
-                "min_duration_ms": {"type": "number", "minimum": 0, "description": "tool_calls 最短耗时毫秒，无默认慢调用阈值。"},
+                                "description": f"默认近 {_DEFAULT_HOURS} 小时，按请求或引用精查不限，续页可省略"},
+                "request_id": {"type": "string", "description": "请求或消息链的准确请求号"},
+                "error_code": {"type": "string", "description": "请求或工具的错误码"},
+                "channel": {"type": "string", "description": "仅 requests 渠道"},
+                "cursor": {"type": "string", "description": "仅requests/tool_calls 沿用 next_cursor 和筛选，换窗口或来源换代须清空"},
+                "message_ref": {"type": "string", "description": "消息短引用"},
+                "request_ref": {"type": "string", "description": "请求短引用"},
+                "tool_name": {"type": "string", "description": "仅tool_calls且scope=owner，填准确工具名"},
+                "status": {"type": "string", "description": "请求或工具的协议状态，区别于错误码"},
+                "until": {"type": "number", "minimum": 0, "description": "请求或工具的结束时间，Unix 秒"},
+                "min_duration_ms": {"type": "number", "minimum": 0, "description": "工具最短耗时，毫秒"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_LIMIT,
-                          "description": f"最多返回多少条观察记录，默认 {_DEFAULT_LIMIT}。"},
+                          "description": f"默认 {_DEFAULT_LIMIT} 条"},
             },
             "required": ["topic"],
             "additionalProperties": False,

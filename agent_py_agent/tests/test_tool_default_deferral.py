@@ -32,7 +32,7 @@ DECLARED = {
     "admin_controls", "cancel_session_task", "compact_policy", "gateway_status",
     "manage_models", "memory_search", "package_build", "package_install",
     "remote_agent_push", "restart_gateway", "runtime_governance", "schedule",
-    "scripts", "send_message", "send_session_message", "skill_summarize", "stop_named_work", "update_persona",
+    "scripts", "send_message", "send_session_message", "skill_feedback", "skill_summarize", "stop_named_work", "update_persona",
     "create_session_task", "get_session_task", "list_owner_sessions",
     "user_config", "workflows", "feishu_cloud", "feishu_auth", "channel_messages", "skill_transfer", "tool_program",
     "manage_handoff_board", "manage_requirement_provenance",
@@ -113,6 +113,32 @@ def test_natural_requests_find_each_declared_tool(tmp_path, query, tool):
     agent = _agent(tmp_path)
     hits = [spec.name for spec in agent.tools.search_deferred_specs(query, limit=5)]
     assert tool in hits
+
+
+@pytest.mark.parametrize("provider,kind,owner", [("local", "main", "main"), ("feishu", "user", "ou_fixture")])
+def test_skill_feedback_discovery_preserves_owner_grants(tmp_path, provider, kind, owner):
+    from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
+
+    agent = _agent(tmp_path, my_agent_home=str(tmp_path / "home"), my_agent_owner_provider=provider,
+                   my_agent_owner_kind=kind, my_agent_owner_id=owner, execution_mode="local_unmanaged")
+    registry = agent.tools
+    snapshot = registry.runtime_snapshot(run_id="skill-discovery")
+    visible = _visible(agent, runtime_snapshot=snapshot)
+    assert {"audit_records", "skill_search"} <= visible
+    assert "skill_feedback" not in visible
+    assert "skill_feedback" in {s.name for s in registry.search_deferred_specs("自学技能反馈", runtime_snapshot=snapshot)}
+    call = canonical_test_call(snapshot, "tool_search", {"names": ["skill_feedback"]})
+    result = registry.execute_tool(call, runtime_snapshot=snapshot, write_boundary=None).result
+    assert result.status == "succeeded", (result.error_code, result.output)
+    feedback = json.loads(result.output)["tools"][0]
+    assert feedback["name"] == "skill_feedback"
+    assert feedback["input_schema"] == snapshot.runtime("skill_feedback").model_spec.input_schema
+    loaded = json.loads(result.output)["loaded_for_next_model_call"]
+    assert loaded == ["skill_feedback"]
+    assert "skill_feedback" in _visible(agent, runtime_snapshot=snapshot, loaded_tool_names=set(loaded))
+    assert _visible(agent, allowed_tools=["skill_feedback"]) == {"skill_feedback"}
+    assert _visible(agent, allowed_tools=["tool_search:catalog", "skill_feedback"]) == {"tool_search", "skill_feedback"}
+    assert _visible(agent, allowed_tools=["skill_search"], loaded_tool_names={"skill_feedback"}) == {"skill_search"}
 
 
 def test_explicit_allowed_tools_stay_fully_visible(tmp_path):

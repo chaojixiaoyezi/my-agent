@@ -62,29 +62,24 @@ def build_skill_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="skill_search",
         description=(
-            "搜索本轮授权的方法和能力包，任务匹配专业方法时先读。结果含 skill、script 和 capability_package。"
-            "用户要原生技能时，核对 kind=skill，按该项 next_read 读回；交付本人可复用的技能时，再核对本人范围的技能 ID。"
-            "固定脚本按 next_read 指定的工具读取；无匹配时换关键词或看 categories，仍无匹配就继续任务。"
-            "search用query，不能传resource_path；"
-            "get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。"
-            "原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；"
-            "不要用文件工具猜安装路径，正文里的业务路径不等于包成员。has_more时继续分页；读取不执行或授权。"
-            "复制现有资源时将完整source_ref交write_file.source_ref，不手抄预览；复制不执行。"
+            "匹配专业方法时先用 search 搜授权技能、script 和 capability_package，未命中看 categories。"
+            "按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。"
+            "复制资源把完整 source_ref 交给 write_file，不猜路径。"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "get"], "description": "search 或 get；省略时，有 skill_id 则默认 get，否则 search。读取能力包必须显式指定 get。"},
-                "query": {"type": "string", "description": "search 时用一句话描述需要的方法。"},
-                "skill_id": {"type": "string", "description": "仅普通 Skill 的 get 使用，逐字复制 search 返回的 skill_id；与 package_id 互斥，不能填包的 stable_id。"},
-                "category": {"type": "string", "description": "可选，限定 Skill Categories 类目。"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最多返回几条，默认 5。"},
-                "package_id": {"type": "string", "description": "逐字复制能力包摘要的 package_id；与 skill_id 互斥。action=get 读取包入口或资源，action=search 检索包内资源；省略本字段时只检索公开摘要。"},
-                "resource_path": {"type": "string", "description": "仅包内 action=get 可传；action=search 即使空串也不能传。使用已声明的包根相对成员路径，不是宿主地址；省略时读取入口。"},
-                "offset": {"type": "integer", "minimum": 0, "description": "包内检索的结果偏移，或正文读取的字符偏移。"},
-                "max_chars": {"type": "integer", "minimum": 1, "description": "包正文单页字符数，不超过原 tool_read_max_chars 配置。"},
-                "expected_package_sha256": {"type": "string", "description": "原样携带 next_read、next_search 或分页 continuation 中的包摘要，防止读到同名新版本。"},
-                "expected_activation_id": {"type": "string", "description": "原样携带 next_read、next_search 或分页 continuation 中的激活代次，停用重启后的旧建议不能继续使用。"},
+                "action": {"type": "string", "enum": ["search", "get"], "description": "默认 search，有 skill_id 默认 get。"},
+                "query": {"type": "string", "description": "全局搜索必填需求，包内可省略"},
+                "skill_id": {"type": "string", "description": "get 技能原 ID，与 package_id 互斥"},
+                "category": {"type": "string", "description": "技能类目"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "默认 5 条"},
+                "package_id": {"type": "string", "description": "包内搜索或显式 get 用包 ID"},
+                "resource_path": {"type": "string", "description": "仅包内 get 用声明的相对路径，省略读入口"},
+                "offset": {"type": "integer", "minimum": 0, "description": "包内结果或正文字符偏移"},
+                "max_chars": {"type": "integer", "minimum": 1, "description": "包正文每页字符数"},
+                "expected_package_sha256": {"type": "string", "description": "沿用包摘要"},
+                "expected_activation_id": {"type": "string", "description": "沿用激活代次"},
             },
             "additionalProperties": False,
         },

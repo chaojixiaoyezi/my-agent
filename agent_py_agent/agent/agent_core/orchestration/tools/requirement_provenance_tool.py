@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 def build_manage_requirement_provenance_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="manage_requirement_provenance",
-        description="管理与查询需求项、输入版本、单测范围、独立评审及最终验收溯源（ORCH-05）。",
+        description="追溯需求、版本和验收。审核先用 query_provenance 查原绑定。",
         input_schema={
             "type": "object",
             "properties": {
@@ -66,89 +66,89 @@ def build_manage_requirement_provenance_model_spec() -> ToolModelSpec:
                         "record_acceptance",
                         "query_provenance",
                     ],
-                    "description": "要执行的溯源操作动作。",
+                    "description": "bind_requirement 绑定版本，link_verification 关联验证，record_independent_review 登记独立评审，record_acceptance 验收",
                 },
                 "requirement_id": {
                     "type": "string",
-                    "description": "候选的精确 requirement_id；审核派工必须使用原绑定值。先 query_provenance 读取该候选，不可省略、使用工作流名称或另造标识。",
+                    "description": "沿用原需求编号，勿自造",
                 },
                 "input_version": {
                     "type": "string",
-                    "description": "绑定的提交哈希或版本快照标识。",
+                    "description": "绑定的提交或快照",
                 },
                 "material_cursor": {
                     "type": "string",
-                    "description": "仅query_provenance读取原审核冻结材料时使用：首次查询的read_example给出游标，后续原requirement_id不变并原样传next_cursor；全部页须同sha256，变化则丢弃旧页重新查询。无需read_artifact或文件权限。",
+                    "description": "查询冻结材料按 read_example、next_cursor 续读，摘要变化须重查",
                 },
                 "watched_paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "该需求涉及并监控的文件或目录路径列表。",
+                    "description": "跟踪路径",
                 },
                 "verification_event_ids": {
                     "type": "array",
                     "items": {"type": "integer"},
-                    "description": "关联的真实验证命令事件 ID 列表。",
+                    "description": "真实验证事件 ID",
                 },
                 "observation_scope": {
                     "type": "string",
                     "enum": ["module_only", "focused_integration", "full_candidate", "unverified"],
-                    "description": "观测覆盖范围（升至 full_candidate 需集成单测与通过的独立评审）。",
+                    "description": "全量须集成测试和独立评审通过",
                 },
                 "reviewer_principal_id": {
                     "type": "string",
-                    "description": "独立评审人主体标识（禁止与作者相同）。",
+                    "description": "独立评审人，不能是作者",
                 },
                 "author_principal_id": {
                     "type": "string",
-                    "description": "需求实现作者主体标识。",
+                    "description": "作者 ID",
                 },
                 "reviewed_input_version": {
                     "type": "string",
-                    "description": "独立评审审查的具体输入版本。",
+                    "description": "评审必填原版本",
                 },
                 "review_verdict": {
                     "type": "string",
                     "enum": ["pass", "changes_requested"],
-                    "description": "独立评审结论：pass 或 changes_requested。",
+                    "description": "评审结论",
                 },
-                "review_id": {"type": "string", "description": "本需求同输入版本的独立评审引用；省略时冻结最近匹配的通过记录。"},
+                "review_id": {"type": "string", "description": "同版本评审引用，默认最近通过项"},
                 "review_scope": {
                     "type": "string",
-                    "description": "评审范围标识；工作流待审候选必须为 workflow_effect.v1，不是中文说明句。普通候选沿其原审核范围；评审说明放 evidence_refs 对应证据。",
+                    "description": "沿用原评审范围标识",
                 },
                 "accepted_by_principal_id": {
                     "type": "string",
-                    "description": "签署验收的主体标识（如协调者）。",
+                    "description": "验收人 ID",
                 },
                 "accepted_input_version": {
                     "type": "string",
-                    "description": "验收确认的具体输入版本。",
+                    "description": "验收必填原版本",
                 },
                 "acceptance_verdict": {
                     "type": "string",
-                    "description": "验收结论（默认 accepted）。",
+                    "description": "默认 accepted",
                 },
                 "verdict": {
                     "type": "string",
-                    "description": "评审或验收结论（review_verdict 或 acceptance_verdict 的别名）。",
+                    "description": "评审或验收结论别名",
                 },
                 "scope": {
                     "type": "string",
-                    "description": "review_scope 的别名；工作流待审候选固定为 workflow_effect.v1。",
+                    "description": "review_scope 别名",
                 },
                 "evidence_refs": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "引用的证据标识或快照引用列表。",
+                    "description": "证据引用",
                 },
                 "root": {
                     "type": "string",
-                    "description": "绑定新需求时可指定项目根。独立审核已有候选时省略 root，由宿主按 requirement_id 取得原绑定。列举需求时可用 root 筛选。",
+                    "description": "绑定或筛选项目根，审核已有项时省略",
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "所属任务标识（可选）。",
+                    "description": "所属任务 ID",
                 },
             },
             "required": ["action"],
@@ -173,7 +173,7 @@ def build_manage_requirement_provenance_model_spec() -> ToolModelSpec:
                 '{"action":"query_provenance","requirement_id":"req-01"}',
             ),
             default_deferred=True,
-            deferred_summary="管理需求到版本、单测、独立评审与验收的闭环溯源",
+            deferred_summary="需求、验证、独立评审和验收溯源",
         ),
     )
 

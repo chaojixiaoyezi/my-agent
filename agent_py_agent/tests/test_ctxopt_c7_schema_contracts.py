@@ -44,8 +44,9 @@ _SCHEMA_HASHES = {
     'create_subagents_media': '31f8bac680cc382eee0d0790501ba8757300858305b4be6aa968e6aa2911942b',
     'task_progress': 'c86032c3c99ec9d562d658b4b0e9503ee96974f4b6d98eaf309a2218c719b0d1',
     'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
-    # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
-    'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
+    # 技能检索和审计只精简中文说明，结构约束与游标语义保持不变。
+    'skill_search': '0d700a6cb832477927f005285ee38f3a4e9f5373dc738cb4df5dd069e23bb56a',
+    'audit_records': '671f12ba14664cf9368fcb4f28a5366f6428cfc8675357b1c0382bdd1a8b9cda',
     'request_credentials': '7f22e1744ba665ecb3cd656e0e1298b889b88f8c18d8fcdb8761a8eb6d5018cb',
     'update_goal': '390f15d94028bcccbf55e1a7532acc3ad803090bcdd2081f3ba5f259150ed680',
     'package_build': '0272c8997985e250c437530980369f6621b3c412b25e99ed688d46e40c7a209a',
@@ -55,11 +56,11 @@ _SCHEMA_HASHES = {
 # 12-11 最小化公民：skill_search 描述移除 workflow，改为 skill、script 和 capability_package。
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
-    'skill_search': '0231a850bb9f382aeb8a288f22db59da46c236a7fa0b91cc87148596cf538547',
+    'skill_search': '74aaf2a9765ded25a75d1d4f93770bfa891fb86b0bf9593a771a5f0f3a741688',
     'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
     'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
     'request_credentials': 'a65d274d029210c7efd16719deaeffaa302682027858472be5673f7716a28e0f',
-    'audit_records': '7840cb38479495190236671b35db4a09bf8e45b1cf7f50521baef2136b58a0c9',
+    'audit_records': '1ceff33be0da344da95719da2845095ee1919ed2eec7d6b1ce8fd9336a83ee81',
 }
 
 
