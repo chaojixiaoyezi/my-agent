@@ -120,19 +120,31 @@ def test_script_name_miss_does_not_return_sibling_details(owner):
     store.save_script(AssetDescriptor("stock-sync", "script", "库存同步", summary="只供内部核对"),
                       "print('internal')\n")
     missing = "stock-sync-old"
-    for query in ({"query": missing}, {"query": "库存同步旧版", "exact": True}):
+    for query in ({"query": missing, "exact": True}, {"query": "库存同步旧版", "exact": True}):
         result = _read(owner, "scripts", action="find", **query)
         assert result["scripts"] == [] and result["found"] is False
         assert query["query"] in result["message"] and "不存在" in result["message"]
         assert "只供内部核对" not in str(result) and "internal" not in str(result)
-        assert len(result.get("similar_names", [])) <= 3
-        if query["query"] == missing:
-            assert result["similar_names"] == ["stock-sync"] and "近似" in result["hint"]
+        assert "similar_names" not in result and "legacy_workflow" not in result
+        assert "stock-sync" not in str(result).replace(query["query"], "")
     view = owner.tools.tools["scripts"].execute({"action": "view", "script_id": missing})
     assert not view.ok and view.error_code == "RESOURCE_NOT_FOUND" and view.effect_outcome == "not_started"
     assert missing in view.output and "不存在" in view.output and "停止" in view.next_action
     assert "save" not in view.output and "只供内部核对" not in view.output
     ranked = _read(owner, "scripts", action="find", query="stock", exact=False)
     assert ranked["match_kind"] == "keyword" and ranked["scripts"][0]["script_id"] == "stock-sync"
-    found = _read(owner, "scripts", action="find", query="库存同步")
+    found = _read(owner, "scripts", action="find", query="库存同步", exact=True)
     assert [row["script_id"] for row in found["scripts"]] == ["stock-sync"]
+
+
+@pytest.mark.parametrize("owner", [IDENTITIES[1]], indirect=True, ids=["feishu"])
+def test_script_topic_is_not_an_implicit_id(owner):
+    store = ScriptStore(owner.home_paths.owner_home_dir)
+    store.save_script(AssetDescriptor("daily-backup-db", "script", "每日存档", summary="备份订单数据库"), "pass\n")
+    topic = _read(owner, "scripts", action="find", query="backup")
+    assert [row["script_id"] for row in topic["scripts"]] == ["daily-backup-db"]
+    assert topic["found"] and topic["match_kind"] == "keyword" and "停止" not in topic.get("message", "")
+    exact = _read(owner, "scripts", action="find", query="backup", exact=True)
+    assert exact["found"] is False and exact["scripts"] == []
+    assert "daily-backup-db" not in str(exact)
+    assert _read(owner, "scripts", action="find", query="daily-backup-db", exact=True)["found"]
