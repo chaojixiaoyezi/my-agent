@@ -5,9 +5,7 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import http.client
-import inspect
 import json
 import logging
 import socket
@@ -60,6 +58,7 @@ from .protocol import (
     FeishuEventDisposition,
     IncomingMessage,
     OutgoingMessage,
+    accepts_kwarg,
     feishu_to_incoming,
     parse_feishu_conversation_address,
     provider_message_reference,
@@ -326,12 +325,6 @@ def _reply_feishu_rendered(
         component_id=component_id, message_key=uuid_value, provider=provider, require_message_id=require_message_id)
 
 
-def _edit_feishu_rendered(message_id: str, text: str, token: str) -> bool:
-    """编辑已发消息(PUT,流式落版/订正;post 格式错回落,编辑同一条)。"""
-    return _send_with_fallback(text, lambda mt, cj: _feishu_msg_api(
-        "PUT", f"/im/v1/messages/{message_id}", {"msg_type": mt, "content": cj}, token))
-
-
 # LLM: 旧直接Path调用也要一次no-follow读成bytes，不在上传时重读；正式Delivery的同hash冻结内容走_upload_feishu_bytes。
 # 函数用途: 保留直接附件调用的本地接口，安全读取后交同一bytes上传器；不会跟随符号链接。
 def _upload_feishu(path: Path, kind: str, fields: dict[str, str], token: str) -> str | None:
@@ -444,18 +437,6 @@ def _send_feishu_file(
         {"file_key": key},
         token,
         _feishu_request_uuid(idempotency_key, component="file", index=0),
-    )
-
-
-def _kwarg_accepted(target: Any, name: str) -> bool:
-    try:
-        parameters = inspect.signature(target).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(
-        param.kind is inspect.Parameter.VAR_KEYWORD
-        or (param.name == name and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
-        for param in parameters
     )
 
 
@@ -659,7 +640,7 @@ def _fetch_media_to_dir(
     else:
         return None
     options: dict[str, Any] = {'max_bytes': max_bytes} if max_bytes is not None else {}
-    if strict_resource and _kwarg_accepted(_fetch_feishu_resource, 'strict_resource'):
+    if strict_resource and accepts_kwarg(_fetch_feishu_resource, 'strict_resource'):
         options['strict_resource'] = True
     blob = _fetch_feishu_resource(message_id, key, kind, token, **options)
     if blob == b'' and kind == 'image':
@@ -1564,11 +1545,6 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         return ChannelStopResult('exited' if exited else 'stop_requested' if timeout <= 0 else 'exit_unconfirmed',
             generation, '' if exited else 'CHANNEL_ADAPTER_STOP_FAILED')
 
-    def _stop_ws_client(self) -> None:
-        client, self._ws_client = self._ws_client, None
-        if client is not None:
-            client.close()  # 尽力关闭底层 ws(关不掉就靠 daemon 线程随进程退出)
-
     # LLM: callback 结果必须显式返给 WS/webhook；异常仅记类型，暂时失败不伪装接受或永久忽略。
     # 函数用途: 经原群门与认证入口接收消息，返回运输回执并记录有界脱敏状态。
     def _handle_feishu_event(self, payload: dict[str, Any]) -> FeishuEventDisposition:
@@ -1605,16 +1581,6 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
             except (OSError, ValueError, TypeError):
                 logger.warning("飞书机器人身份暂不可用；群聊未派发，30 秒后可重试")
             return self._bot_open_id
-
-    # LLM: 保留既有 bool 认证接口；实际运输使用同一 typed lock disposition 区分暂时失败，不绕过权限。
-    # 函数用途: 供原解锁调用方判断是否阻止直接分发，群聊和显式关闭仍放行。
-    def _session_locked_gate(self, msg: IncomingMessage) -> bool:
-        """个人私聊会话锁门。
-
-        未设置密码与闲置锁定都暂存原消息，设置/解锁成功后续送。
-        群聊、显式关闭不拦截；启用但服务异常时拒绝私聊分发。
-        """
-        return _session_message_lock_disposition(self, msg, require_durable=False) is not None
 
     def bind_pending_auth(self, pending_auth: FeishuPendingAuth) -> None:
         self._pending_auth = pending_auth
@@ -1776,7 +1742,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         )
 
     # LLM: 进度始终使用首次创建的 text 类型，不能根据候选出现 Markdown/表格而改变消息类型；只编辑原 ID。
-    # 函数用途: 更新原文本进度窗口，普通富文本订正仍由 edit_message 保持已有语义。
+    # 函数用途: 更新原文本进度窗口。
     def edit_progress_message(self, message_id: str, text: str, *, render_kind: str = 'text', card: dict | None = None) -> bool:
         token = self._get_tenant_access_token()
         if not token:
@@ -1809,11 +1775,6 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
             finally:
                 exc.close()
         return isinstance(result, dict) and result.get("code") in {0, 230110}
-
-    def edit_message(self, message_id: str, text: str) -> bool:
-        """编辑已发消息(流式落版/订正;markdown 渲染 + post 回落)。"""
-        token = self._get_tenant_access_token()
-        return bool(token) and _edit_feishu_rendered(message_id, text, token)
 
     def send_image(
         self,
@@ -1967,19 +1928,6 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
         with open_authenticated_request(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
-
-
-    def verify_feishu_signature(self, token: str, timestamp: str, signature: str) -> bool:
-        import secrets
-
-        # fail-closed:未配置任何验证手段时拒绝(不处理无验证事件,防伪造 webhook 驱动 agent)
-        if not self.encrypt_key and not self.verification_token:
-            return False
-        if not self.encrypt_key:
-            return secrets.compare_digest(token, self.verification_token)  # 常数时间比,防时序侧信道
-        source = f"{self.encrypt_key}{timestamp}{token}"
-        expected = hmac.new(source.encode(), b"", hashlib.sha256).hexdigest()
-        return secrets.compare_digest(signature, expected)
 
 
 def _feishu_webhook_max_body_bytes(adapter: FeishuAdapter) -> int:

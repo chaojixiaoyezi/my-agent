@@ -29,10 +29,10 @@ def test_legacy_reply_and_terminal_receipt(tmp_path):
     assert PendingGatewayReply.from_dict(record.to_dict()).target_turn_id == 'turn'
     assert PendingGatewayReply.from_dict({'request_id':'req','channel':'feishu','user_id':'user'}).target_turn_id == ''
     store = GatewayReplyDeliveryStore(tmp_path)
-    assert store.terminal_receipt_report('req')['delivery_outcome'] == 'unknown'
+    assert store.terminal_receipt('req') is None
     store.mark_sent(record)
     assert store.terminal_receipt('req')['target_turn_id'] == 'turn'
-    assert store.terminal_receipt_report('req')['state'] == 'sent'
+    assert store.terminal_receipt('req')['disposition'] == 'sent'
     assert not store._pending_path('req').with_suffix('.json.lock').exists()
 
 

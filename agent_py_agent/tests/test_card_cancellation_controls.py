@@ -3,8 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agent_py_agent.agent.adapter.feishu import FeishuAdapter
-from agent_py_agent.agent.adapter.feishu_card import apply_card_action, build_persona_confirm_card
+from agent_py_agent.agent.adapter.feishu import FeishuAdapter, _session_message_lock_disposition
+from agent_py_agent.agent.adapter.feishu_card import apply_card_action
 from agent_py_agent.agent.adapter.feishu_password_card_control import (
     bind_password_card,
     prepare_password_card,
@@ -48,7 +48,7 @@ def test_password_cancel_empty_form_preserves_lock_hash_activity_and_queue(tmp_p
     received=[]
     adapter.on_message(received.append)
     adapter._send_password_card=lambda *_:True
-    assert adapter._session_locked_gate(IncomingMessage(channel='feishu',user_id='ou_owner',content='合成待处理消息',message_id='pending-input',metadata={'feishu_chat_type':'p2p'}))
+    assert _session_message_lock_disposition(adapter, IncomingMessage(channel='feishu',user_id='ou_owner',content='合成待处理消息',message_id='pending-input',metadata={'feishu_chat_type':'p2p'}), require_durable=False) is not None
     assert adapter._pending_unlock_messages.depth('ou_owner')==1
     card=build_password_card(mode=mode,user_id='ou_owner',reference=norm['value']['reference'])
     form=next(item for item in card['elements'] if item.get('tag')=='form')
@@ -127,8 +127,6 @@ def test_oauth_cancel_retires_original_input_and_does_not_revoke_ready(ctx):
 
 def test_persona_expired_cancel_idempotent_and_confirm_race(tmp_path):
     token=persona_pending.add(tmp_path,('feishu','user','ou_owner'),'soul','合成长期设定')
-    card=build_persona_confirm_card(token,'soul','合成长期设定')
-    assert any(button['value']['choice']=='cancel' for button in card['elements'][-1]['actions'])
     wrong=apply_card_action({'token':token,'choice':'cancel'},tmp_path,'ou_other')
     assert not wrong['wrote'] and persona_pending.load(tmp_path,token)
     with ThreadPoolExecutor(max_workers=2) as pool:

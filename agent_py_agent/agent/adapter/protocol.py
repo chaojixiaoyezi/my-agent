@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import re
 import time
 from dataclasses import dataclass, field
@@ -54,6 +55,18 @@ class FeishuRetryableEventError(RuntimeError):
         super().__init__(self.reason_code)
 
 
+def accepts_kwarg(target: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (param.name == name and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for param in parameters
+    )
+
+
 # LLM: 只校验结构化协议标识的字符和上界，不从普通文本推断状态或分类故障。
 # 函数用途: 避免异常正文和凭据被误塞到供应商会输出的 reason_code 中。
 def _feishu_reason_identifier(value: object) -> bool:
@@ -97,9 +110,6 @@ class OutgoingMessage:
 # ---------------------------------------------------------------------------
 # 飞书消息转换
 # ---------------------------------------------------------------------------
-
-FEISHU_MESSAGE_TYPES = frozenset({"text", "post", "image", "audio", "video", "file", "sticker", "share_chat", "system"})
-
 
 # LLM: webhook/WS共用内容解析；先规范bot寻址及明确群监控授权的准确平台目标提及，再判敏感命令/落盘；目标ID不授予操作者角色或改变群触发。
 # 函数用途: 转换飞书文本、真实授权目标提及和媒体，保留原chat/topic及主体供下游权限核验。
@@ -165,11 +175,6 @@ def parse_feishu_conversation_address(value: object) -> tuple[str, str]:
     return match.group(1), match.group(2) or ''
 
 
-# 兼容此前模块内使用者；新入口应导入不带下划线的公共 helper，避免规模化链路
-# 复制一份 chat/thread 拼接规则后发生漂移。
-_feishu_conversation_id = feishu_conversation_id
-
-
 def _feishu_timestamp(value: object) -> float:
     try:
         parsed = float(value)
@@ -177,11 +182,3 @@ def _feishu_timestamp(value: object) -> float:
         return time.time()
     # 飞书 create_time 常用毫秒字符串；内部统一保存 Unix 秒。
     return parsed / 1000.0 if parsed > 10_000_000_000 else parsed
-
-
-def outgoing_to_feishu(msg: OutgoingMessage) -> dict[str, Any]:
-    """把 OutgoingMessage 转换成飞书 webhook 发送格式。"""
-    return {
-        "msg_type": "text",
-        "content": {"text": msg.content},
-    }

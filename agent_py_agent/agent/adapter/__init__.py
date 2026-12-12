@@ -7,7 +7,6 @@ from .protocol import (
     IncomingMessage,
     OutgoingMessage,
     feishu_to_incoming,
-    outgoing_to_feishu,
 )
 
 __all__ = [
@@ -17,5 +16,4 @@ __all__ = [
     "OutgoingMessage",
     "FeishuAdapter",
     "feishu_to_incoming",
-    "outgoing_to_feishu",
 ]

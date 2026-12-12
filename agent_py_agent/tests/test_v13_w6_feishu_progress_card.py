@@ -17,7 +17,6 @@ from agent_py_agent.agent.adapter.feishu_progress_card import (
 from agent_py_agent.agent.adapter.manager import ChannelManager
 from agent_py_agent.agent.adapter.progress_draft import (
     GatewayProgressBatch,
-    project_execution_steps,
     send_gateway_draft,
 )
 from agent_py_agent.agent.delivery import (
@@ -102,8 +101,7 @@ def _fixture(tmp_path, monkeypatch):
     service = DeliveryService(registry)
     normal = []
     manager = SimpleNamespace(_delivery_service=service, _adapters={'feishu': adapter},
-        _send_gateway_reply=lambda *args: normal.append(args) or True,
-        _update_active_channel=lambda *args: None)
+        _send_gateway_reply=lambda *args: normal.append(args) or True)
     store = GatewayReplyDeliveryStore(tmp_path)
     batch = [GatewayProgressBatch(('执行记录',), 60, 'stream', True, steps=_steps(60), render_kind='card', source_revision=60)]
     final = [None]
@@ -170,12 +168,6 @@ def test_final_card_edit_failure_is_fail_open_and_still_delivers_standalone_repl
     final[0] = 'SYNTHETIC_ONLY结论'
     worker.run_once()
     assert len(normal) == 1 and normal[0][2] == final[0] and not store.pending()
-
-
-def test_call_id_identity_and_legacy_fallback_unchanged():
-    rows = project_execution_steps([{'tool': 'read_file', 'phase': 'started', 'call_id': 'SYNTHETIC_ONLY_C',
-        'round': 2, 'call_index': 3}, {'tool': 'read_file', 'phase': 'started', 'round': 2, 'call_index': 4}], request_id='SYNTHETIC_ONLY_R')
-    assert [row['step_id'] for row in rows] == ['SYNTHETIC_ONLY_C', 'SYNTHETIC_ONLY_R:2:4']
 
 
 def test_tool_steps_are_readable_individually_foldable_and_keep_execution_uncertainty():

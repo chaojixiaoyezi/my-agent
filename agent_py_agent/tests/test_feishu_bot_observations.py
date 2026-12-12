@@ -149,7 +149,7 @@ def test_observation_uses_original_ingress_without_human_watcher(tmp_path, monke
 
 def test_source_get_keeps_app_id_distinct_from_event_open_id(monkeypatch):
     monkeypatch.setattr(facts, '_read', provider_read)
-    proof = facts.resolve_bot_source(host(), 'group', 'source-message')
+    proof = facts.resolve_group_message_source(host(), 'group', 'source-message', snapshot={})
     assert proof['sender_id'] == 'source-app' and proof['app_id'] == 'receiver'
     assert proof['sender_id_type'] == 'app_id' and proof['source_message_id'] == 'source-message'
     event = {'app_id': 'receiver', 'tenant_key': 'receiver-tenant', 'chat_id': 'group',
@@ -162,11 +162,11 @@ def test_source_get_keeps_app_id_distinct_from_event_open_id(monkeypatch):
 def test_exact_get_rejects_cross_chat_and_human_sender(monkeypatch):
     monkeypatch.setattr(facts, '_read', provider_read)
     with pytest.raises(facts.FeishuProviderFactError):
-        facts.resolve_bot_source(host(), 'other-group', 'source-message')
+        facts.resolve_group_message_source(host(), 'other-group', 'source-message', snapshot={})
     monkeypatch.setattr(facts, '_read', lambda *_a, **_kw: {'items': [{'message_id': 'source-message',
         'chat_id': 'group', 'sender': {'sender_type': 'user', 'id_type': 'open_id', 'id': 'human'}}]})
     with pytest.raises(facts.FeishuProviderFactError):
-        facts.resolve_bot_source(host(), 'group', 'source-message')
+        facts.resolve_group_message_source(host(), 'group', 'source-message', snapshot={})
 
 
 def test_snapshot_proves_complete_human_members_separately_from_bot_membership(monkeypatch):

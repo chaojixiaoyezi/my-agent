@@ -8,7 +8,6 @@ gateway HTTP 调用使用 mock，不实际发起网络请求。
 from __future__ import annotations
 
 import logging
-import tempfile
 import threading
 import time
 import urllib.error
@@ -198,27 +197,6 @@ class TestChannelManagerLifecycle:
             adapter = manager.get_adapter(name)
             assert adapter is not None
             assert adapter.running is False
-
-
-class TestChannelManagerActiveChannel:
-    """测试活跃通道查询。"""
-
-    def test_no_session_file_returns_none(self) -> None:
-        manager = ChannelManager()
-        manager.session_channel_file = Path("/nonexistent/file.json")
-        assert manager.get_active_channel("user_1") is None
-
-    def test_update_and_query_active_channel(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            manager = ChannelManager()
-            session_file = Path(td) / "sessions.json"
-            manager.session_channel_file = session_file
-
-            manager.update_active_channel("user_1", "feishu")
-            assert manager.get_active_channel("user_1") == "feishu"
-
-            manager.update_active_channel("user_1", "web")
-            assert manager.get_active_channel("user_1") == "web"
 
 
 class TestChannelManagerRouteMessage:

@@ -166,29 +166,3 @@ def send_gateway_progress(manager: object, pending: object, text: str):
     return manager._send_gateway_reply(_pending_gateway_message(pending), pending.request_id, text,
         idempotency_key=_gateway_delivery_key(message_id=pending.message_id, request_id=pending.request_id,
             phase="progress", progress_cursor=pending.progress_cursor))
-
-
-def project_execution_steps(events, *, request_id: str) -> tuple[dict, ...]:
-    """保留真实结构工具事件；模型说明、自然语言状态和正文不产生执行步骤。"""
-    from ..conversation.channels import project_host_paths_for_channel, project_user_reply
-
-    steps = []
-    for event in events:
-        if not isinstance(event, dict) or event.get('kind') in {'assistant_commentary', 'model_liveness', 'model_delta', 'model_draft'}:
-            continue
-        tool = event.get('tool') or event.get('tool_name')
-        phase = event.get('phase')
-        identity = event.get('call_id')
-        if not identity and type(event.get('round')) is int and type(event.get('call_index')) is int:
-            identity = f"{request_id}:{event['round']}:{event['call_index']}"
-        if not isinstance(tool, str) or not isinstance(phase, str) or not identity:
-            continue
-        row = {'step_id': str(identity)[:256], 'tool_name': tool[:96], 'phase': phase[:64],
-            'label': project_host_paths_for_channel(project_user_reply(tool).content, 'feishu')[:160]}
-        for key in ('ok', 'handler_executed'):
-            if type(event.get(key)) is bool:
-                row[key] = event[key]
-        if type(event.get('duration_ms')) is int and event['duration_ms'] >= 0:
-            row['duration_ms'] = event['duration_ms']
-        steps.append(row)
-    return tuple(steps)

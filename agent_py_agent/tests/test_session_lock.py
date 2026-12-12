@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from threading import Event
 
+from agent.adapter.feishu import _session_message_lock_disposition
 from agent.session_lock import (
     DEFAULT_IDLE_SECONDS,
     PasswordPolicyError,
@@ -223,7 +224,7 @@ def test_adapter_first_contact_requires_setup_then_resumes_message(tmp_path):
     adapter.on_message(lambda message: (received.append(message), ready.set()))
     original = IncomingMessage(channel="feishu", user_id="ou_x", content="hi", message_id="first",
                                metadata={"feishu_chat_type": "p2p"})
-    assert adapter._session_locked_gate(original) is True
+    assert _session_message_lock_disposition(adapter, original, require_durable=False) is not None
     assert sent == [("ou_x", "set")]
     assert received == []
     response = _signed_password_action(adapter,{"value": {"session_lock_action": "pwd_set", "user_id": "ou_x"},
@@ -238,10 +239,10 @@ def test_adapter_first_contact_requires_setup_then_resumes_message(tmp_path):
         time.sleep(.01)
     following = IncomingMessage(channel="feishu", user_id="ou_x", content="next", message_id="second",
                                 metadata={"feishu_chat_type": "p2p"})
-    assert adapter._session_locked_gate(following) is False
+    assert _session_message_lock_disposition(adapter, following, require_durable=False) is None
     group = IncomingMessage(channel="feishu", user_id="ou_x", content="group", message_id="group",
                             metadata={"feishu_chat_type": "group"})
-    assert adapter._session_locked_gate(group) is False
+    assert _session_message_lock_disposition(adapter, group, require_durable=False) is None
 
 
 def test_card_action_returns_inplace_replacement_not_new_message(tmp_path):
@@ -285,7 +286,7 @@ def test_adapter_gate_explicitly_disabled_passes_through():
     a = FeishuAdapter(config={"my_agent_home": "/tmp/x", "feishu_session_lock_enabled": False})
     assert a._unlock is None
     msg = IncomingMessage(channel="feishu", user_id="ou_x", content="hi", message_id="m", metadata={})
-    assert a._session_locked_gate(msg) is False  # 放行,零影响
+    assert _session_message_lock_disposition(a, msg, require_durable=False) is None  # 放行,零影响
 
 
 def test_adapter_gate_is_enabled_by_default_when_home_is_available(tmp_path):
@@ -356,7 +357,7 @@ def test_successful_card_unlock_resumes_the_original_message_once(tmp_path):
     adapter._send_password_card = lambda _uid, _mode: True
     original = _locked_message("m-original", "请继续刚才的任务")
 
-    assert adapter._session_locked_gate(original) is True
+    assert _session_message_lock_disposition(adapter, original, require_durable=False) is not None
     response = _unlock_card_action(adapter)
     assert response["toast"]["type"] == "success"
     assert resumed.wait(2)
@@ -364,7 +365,7 @@ def test_successful_card_unlock_resumes_the_original_message_once(tmp_path):
 
     # 同一卡片重复回调、平台迟到重投都不能让原消息再执行。
     _unlock_card_action(adapter)
-    assert adapter._session_locked_gate(original) is True
+    assert _session_message_lock_disposition(adapter, original, require_durable=False) is not None
     assert received == [original]
 
 
@@ -375,7 +376,7 @@ def test_wrong_password_does_not_resume_original_message(tmp_path):
     adapter._send_password_card = lambda _uid, _mode: True
     original = _locked_message("m-locked", "不要丢掉这句话")
 
-    assert adapter._session_locked_gate(original) is True
+    assert _session_message_lock_disposition(adapter, original, require_durable=False) is not None
     response = _signed_password_action(adapter,
         {
             "value": {
@@ -403,8 +404,8 @@ def test_unlock_resumes_multiple_locked_messages_in_arrival_order(tmp_path):
 
     adapter.on_message(receive)
     adapter._send_password_card = lambda _uid, _mode: True
-    assert adapter._session_locked_gate(_locked_message("m1", "第一句")) is True
-    assert adapter._session_locked_gate(_locked_message("m2", "第二句")) is True
+    assert _session_message_lock_disposition(adapter, _locked_message("m1", "第一句"), require_durable=False) is not None
+    assert _session_message_lock_disposition(adapter, _locked_message("m2", "第二句"), require_durable=False) is not None
 
     _unlock_card_action(adapter)
     assert resumed.wait(2)
@@ -429,12 +430,12 @@ def test_message_arriving_during_unlock_drain_waits_behind_original(tmp_path):
     adapter.on_message(receive)
     sent_cards = []
     adapter._send_password_card = lambda uid, mode: sent_cards.append((uid, mode))
-    assert adapter._session_locked_gate(_locked_message("m1", "第一句")) is True
+    assert _session_message_lock_disposition(adapter, _locked_message("m1", "第一句"), require_durable=False) is not None
     _unlock_card_action(adapter)
     assert first_started.wait(2)
 
     # 解锁 drain 尚未完成时到达的新消息仍进入同一 FIFO，不会抢在原消息前面。
-    assert adapter._session_locked_gate(_locked_message("m2", "第二句")) is True
+    assert _session_message_lock_disposition(adapter, _locked_message("m2", "第二句"), require_durable=False) is not None
     release_first.set()
     assert all_resumed.wait(2)
     assert received == ["m1", "m2"]

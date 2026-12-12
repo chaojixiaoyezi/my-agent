@@ -64,7 +64,6 @@ _CONTROL_RECEIPT_STATES = frozenset(
 # LLM: 隔离类别是结构化字段：manager 在生成隔离时按 HTTP 状态码 + 服务端 error_code 判定，delivery 只读它，
 #   不再拿原因字符串做正则匹配（AGENTS.md：机器判断只用结构化事实）。`auth` 才给用户可见回复。
 QUARANTINE_CATEGORY_AUTH = "auth"
-QUARANTINE_CATEGORY_CONFIG = "config"
 
 
 # LLM: 新字段损坏时不能退回“未外发”；旧 schema 的空标记仍按原路径读取。
@@ -745,10 +744,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         with locked_json_path(path):
             return self._read_pending(path) == expected
 
-    def for_request(self, request_id: str) -> list[PendingGatewayReply]:
-        return self._pending_page(limit=128, request_id=request_id)[0]
-
-    def _pending_page(self, *, limit, after=None, now=None, request_id=None, cleanup=False):
+    def _pending_page(self, *, limit, after=None, now=None, cleanup=False):
         if not 1 <= limit <= 128:
             raise ValueError("reply pending limit must be between 1 and 128")
         sort_key = _reply_pending_key if now is None else _reply_due_key
@@ -759,8 +755,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 records = (record for record in self._volatile_pending.values()
                     if sort_key(record) > cursor
                     and (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup
-                    and (now is None or (record.watch_kind != 'host_delivery' and _reply_due_at(record) <= now))
-                    and (request_id is None or record.request_id == request_id))
+                    and (now is None or (record.watch_kind != 'host_delivery' and _reply_due_at(record) <= now)))
                 page = sorted(records, key=sort_key)[:limit]
                 return page, sort_key(page[-1]) if len(page) == limit else None
         index = self.root / 'pending.sqlite3'
@@ -773,9 +768,6 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         if now is not None:
             terms += ["watch_kind != 'host_delivery'", "due_at <= ?"]
             args.append(now)
-        if request_id is not None:
-            terms.append("request_id = ?")
-            args.append(request_id)
         with private_projection_connection(index, read_only=True) as db:
             rows = db.execute(
                 f"SELECT key, {ordering} FROM pending WHERE " + " AND ".join(terms)
@@ -784,8 +776,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                    for row in rows if re.fullmatch(r'[a-f0-9]{64}', row[0]))
         page = [record for record in records if record is not None
                 and (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup
-                and (now is None or _reply_due_at(record) <= now)
-                and (request_id is None or record.request_id == request_id)]
+                and (now is None or _reply_due_at(record) <= now)]
         return page, tuple(rows[-1][1:]) if len(rows) == limit else None
 
     def _read_pending(self, path: Path, *, include_sent: bool = False) -> PendingGatewayReply | None:
@@ -892,9 +883,6 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     # 函数用途: 记录已发送回执，只有成功落盘的内存标记允许日后退役。
     def mark_sent(self, record: PendingGatewayReply) -> None:
         self._mark_unfenced_terminal(record, "sent")
-
-    def mark_discarded(self, record: PendingGatewayReply, *, reason: str) -> None:
-        self._mark_unfenced_terminal(record, "discarded", reason or "interrupted")
 
     def _mark_unfenced_terminal(self, record: PendingGatewayReply, disposition: str, reason: str = "") -> None:
         stable_id = record.stable_id
@@ -1167,59 +1155,6 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return None
         return payload if isinstance(payload, dict) else None
-
-    def terminal_receipt_report(self, stable_id: str) -> dict[str, object]:
-        """缺失只代表诊断证据不足，绝不授权再次发送。"""
-        if self.root is None:
-            value = self.terminal_receipt(stable_id)
-        else:
-            from ..common.nofollow_fs import read_bytes_beneath
-            try:
-                raw = read_bytes_beneath(self.root, ('sent', _record_key(stable_id) + '.json'),
-                                         max_bytes=self._receipt_read_limit_bytes)
-                if raw is None:
-                    return {'state': 'missing', 'delivery_outcome': 'unknown', 'next_step': '核对原 provider 回执；禁止仅凭缺失重发'}
-                value = json.loads(raw)
-            except (ValueError, UnicodeError):
-                return {'state': 'malformed', 'delivery_outcome': 'unknown', 'next_step': '核对规范回执格式；禁止盲目重发'}
-            except OSError as exc:
-                return {'state': 'unreadable', 'error_type': type(exc).__name__, 'delivery_outcome': 'unknown',
-                        'next_step': '恢复 spool 可读性后重新核对；禁止盲目重发'}
-        if not isinstance(value, dict):
-            return {'state': 'malformed' if value is not None else 'missing', 'delivery_outcome': 'unknown'}
-        disposition = str(value.get('disposition') or 'sent')
-        stamp = value.get('sent_at')
-        expired = type(stamp) in (int, float) and stamp < time.time() - _SENT_RECEIPT_RETENTION_SECONDS
-        return {'state': 'expired' if expired else disposition if disposition in {'sent', 'discarded'} else 'unknown',
-                'delivery_outcome': disposition if disposition in {'sent', 'discarded'} else 'unknown'}
-
-    # LLM: Retry backoff is a CAS transition so a stale failed sender cannot roll back a watcher
-    # switch, progress cursor, or newer retry deadline written by another worker.
-    # 函数用途: 最终消息发送失败后递增退避状态；记录已变化时不覆盖。
-    def defer_after_failure(self, record: PendingGatewayReply) -> bool:
-        attempts = record.delivery_attempts + 1
-        delay = min(300.0, max(1.0, 2.0 ** min(attempts - 1, 8)))
-        return self.compare_and_swap(
-            record,
-            replace(
-                record,
-                delivery_attempts=attempts,
-                next_delivery_at=time.time() + delay,
-            ),
-        )
-
-    # LLM: Startup uses the same bounded slicer, never creates missing sent directories.
-    # 函数用途: 启动时有限续扫已有回执，保持原来的同步清理入口。
-    def prune_sent_receipts(self, *, now: float | None = None) -> None:
-        if self.root is None:
-            return
-        try:
-            limit = len(os.listdir(self.root / "sent")) // _SENT_RECEIPT_MAINTENANCE_SLICE_FILES + 2
-        except FileNotFoundError:
-            limit = 1
-        for _ in range(limit):
-            if self.maintain_sent_receipts(now=now, force=True).get("complete"):
-                break
 
     # LLM: All workers share this store's cursor/deadline; disk-failed markers never enter retirement.
     # 函数用途: 每拍有限清理七天前的持久回执及其内存去重标记。

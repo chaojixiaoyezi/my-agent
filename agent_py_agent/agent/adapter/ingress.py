@@ -581,21 +581,6 @@ class GatewayIngressStore:
             release=True,
         )
 
-    # LLM: Retry timing is mutable worker state and advances through the same CAS as every other
-    # ingress transition; it cannot change route, body digest, or completed state.
-    # 函数用途: 外部 IO 瞬时失败后写入有界指数退避，等待同一 worker 稍后恢复。
-    def defer_after_failure(self, record: GatewayIngressRecord) -> bool:
-        attempts = record.processing_attempts + 1
-        delay = min(60.0, max(1.0, 2.0 ** min(attempts - 1, 6)))
-        return self.compare_and_swap(
-            record,
-            replace(
-                record,
-                processing_attempts=attempts,
-                next_attempt_at=time.time() + delay,
-                updated_at=time.time(),
-            ),
-        )
 
     # LLM: 非完成态合同不含退避判断；只核一批索引候选，绝不调用全量诊断 records。
     # 函数用途: 返回按创建时间排序的有界未完成规范记录。

@@ -2,7 +2,7 @@
 
 给人看的解释：
 测试 IncomingMessage / OutgoingMessage 的序列化、
-feishu_to_incoming 转换函数、outgoing_to_feishu 转换函数。
+feishu_to_incoming 转换函数。
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from agent_py_agent.agent.adapter.protocol import (
     IncomingMessage,
     OutgoingMessage,
     feishu_to_incoming,
-    outgoing_to_feishu,
 )
 
 
@@ -152,12 +151,6 @@ class TestFeishuConversion:
         msg = feishu_to_incoming(payload)
         assert msg is not None
         assert msg.content == "not-json"
-
-    def test_outgoing_to_feishu(self) -> None:
-        msg = OutgoingMessage(channel="feishu", user_id="ou_1", content="回复内容")
-        result = outgoing_to_feishu(msg)
-        assert result["msg_type"] == "text"
-        assert result["content"] == {"text": "回复内容"}
 
 
 class TestBaseChannelAdapter:

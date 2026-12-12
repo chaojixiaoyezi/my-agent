@@ -437,7 +437,6 @@ def test_standalone_final_reply_retry_idempotency(tmp_path, monkeypatch) -> None
         _delivery_service=service,
         _adapters={"feishu": adapter},
         _send_gateway_reply=flaky_send_gateway_reply,
-        _update_active_channel=lambda *args: None,
     )
 
     batch = [GatewayProgressBatch(("执行开始",), 1, "stream", True, steps=(), render_kind="card", source_revision=1)]
@@ -502,7 +501,6 @@ def test_fail_open_terminal_patch_failure_does_not_block_final_reply(tmp_path) -
         _delivery_service=service,
         _adapters={"feishu": adapter},
         _send_gateway_reply=lambda *args: normal_deliveries.append(args) or True,
-        _update_active_channel=lambda *args: None,
     )
 
     pending = PendingGatewayReply(

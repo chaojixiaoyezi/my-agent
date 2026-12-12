@@ -53,7 +53,11 @@ def _delivered(root, count, clock, monkeypatch):
         assert 0 < delivered <= min(remaining, 128)
         remaining -= delivered
     assert len(deliveries) == count
-    store.prune_sent_receipts(now=clock.now)
+    for _ in range(count // 128 + 2):
+        if store.maintain_sent_receipts(now=clock.now, force=True)["complete"]:
+            break
+    else:
+        pytest.fail("回执维护未在预期页数内完成")
     for path in (root / "sent").glob("*.json"):
         os.utime(path, (clock.now, clock.now))
     return store, worker, deliveries
@@ -118,7 +122,7 @@ def test_failed_durable_write_never_ages_out_volatile_proof(tmp_path, clock, mon
         if writer == "mark_sent":
             store.mark_sent(record)
         else:
-            store.mark_discarded(record, reason="interrupted")
+            store._mark_unfenced_terminal(record, "discarded", reason="interrupted")
         return True
 
     monkeypatch.setattr(store, "mark_terminal_claimed", legacy_terminal)
@@ -195,11 +199,10 @@ def test_missing_empty_and_volatile_stores_create_no_directories(tmp_path, clock
     missing = tmp_path / "missing"
     store = GatewayReplyDeliveryStore(missing)
     assert store.maintain_sent_receipts(now=clock.now)["complete"]
-    store.prune_sent_receipts(now=clock.now)
     assert not missing.exists()
     empty = tmp_path / "empty"
     (empty / "sent").mkdir(parents=True)
-    GatewayReplyDeliveryStore(empty).prune_sent_receipts(now=clock.now)
+    assert GatewayReplyDeliveryStore(empty).maintain_sent_receipts(now=clock.now)["complete"]
     assert not (empty / "pending").exists()
     assert GatewayReplyDeliveryStore(None).maintain_sent_receipts() == {"ran": False, "reason": "not_durable"}
 
@@ -243,7 +246,7 @@ def test_failed_rewrite_removes_prior_retirement_timestamp(tmp_path, clock, monk
         if writer == "mark_sent":
             store.mark_sent(record)
         else:
-            store.mark_discarded(record, reason="interrupted")
+            store._mark_unfenced_terminal(record, "discarded", reason="interrupted")
     assert "request-0" not in store._volatile_durable_at
     assert store.maintain_sent_receipts(now=clock.now)["deleted"] == 1
     assert store.was_sent("request-0")

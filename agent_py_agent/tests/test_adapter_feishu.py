@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import tempfile
 import threading
@@ -31,56 +29,6 @@ from agent_py_agent.agent.adapter.feishu_password_card_control import (
     prepare_password_card,
 )
 from agent_py_agent.agent.adapter.protocol import IncomingMessage, OutgoingMessage
-
-
-class TestFeishuSignatureVerification:
-    """测试飞书签名验证逻辑。"""
-
-    def test_verify_token_success(self) -> None:
-        adapter = FeishuAdapter(
-            config={
-                "feishu_app_id": "app_id",
-                "feishu_app_secret": "secret",
-                "feishu_verification_token": "my_token",
-            },
-            callback_port=8421,
-        )
-        assert adapter.verify_feishu_signature("my_token", "123", "any_sig") is True
-
-    def test_verify_token_failure(self) -> None:
-        adapter = FeishuAdapter(
-            config={
-                "feishu_app_id": "app_id",
-                "feishu_app_secret": "secret",
-                "feishu_verification_token": "my_token",
-            },
-            callback_port=8421,
-        )
-        assert adapter.verify_feishu_signature("wrong_token", "123", "any_sig") is False
-
-    def test_verify_fail_closed_when_unconfigured(self) -> None:
-        # #4 fail-closed:既无 verification_token 也无 encrypt_key → 拒绝一切(不处理无验证事件)
-        adapter = FeishuAdapter(
-            config={"feishu_app_id": "app_id", "feishu_app_secret": "secret"},
-            callback_port=8421,
-        )
-        assert adapter.verify_feishu_signature("anything", "123", "sig") is False
-        assert adapter.verify_feishu_signature("", "", "") is False  # 缺 token 头也不放行
-
-    def test_verify_with_encrypt_key(self) -> None:
-        adapter = FeishuAdapter(
-            config={
-                "feishu_app_id": "app_id",
-                "feishu_app_secret": "secret",
-                "feishu_verification_token": "tok",
-                "feishu_encrypt_key": "encrypt_key_123",
-            },
-            callback_port=8421,
-        )
-        # SHA256 方式验证
-        source = "encrypt_key_123" + "456" + "tok"
-        expected = hmac.new(source.encode(), b"", hashlib.sha256).hexdigest()
-        assert adapter.verify_feishu_signature("tok", "456", expected) is True
 
 
 class TestFeishuTokenCaching:
@@ -479,13 +427,6 @@ class TestFeishuReplyEdit:
         uuid_value = reply.call_args.args[3]
         assert uuid_value
         assert len(uuid_value) <= 50
-
-    def test_edit_message(self) -> None:
-        adapter = self._adapter()
-        with patch.object(adapter, "_get_tenant_access_token", return_value="tok"), \
-             patch("agent_py_agent.agent.adapter.feishu._edit_feishu_rendered", return_value=True) as ed:
-            assert adapter.edit_message("om_x", "新内容") is True
-            ed.assert_called_once_with("om_x", "新内容", "tok")
 
     def test_finalize_with_reply_to_uses_reply(self) -> None:
         # gateway 回复带 reply_to metadata → 引用用户原消息回复(而非普通发)

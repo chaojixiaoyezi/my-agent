@@ -14,7 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.widgets import TextArea
 
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
-from agent_py_agent.agent.adapter.feishu_mentions import directly_mentions_bot
+from agent_py_agent.agent.adapter.feishu_mentions import bot_mention_decision
 from agent_py_agent.agent.adapter.feishu_ws import lark_event_to_webhook_payload
 from agent_py_agent.agent.capability.channel_message_target import resolve_message_target
 from agent_py_agent.agent.conversation.control_commands import (
@@ -82,7 +82,7 @@ def test_admin_target_uses_current_binding_and_never_accepts_arbitrary_recipient
 def test_group_requires_direct_bot_mention(mentions, allowed):
     message = {'chat_type':'group','message_type':'text','content':json.dumps({'text':'hello'}),
                'message_id':'om_test','chat_id':'oc_test','mentions':mentions}
-    assert directly_mentions_bot(message,'ou_bot') is allowed
+    assert bot_mention_decision(message,'ou_bot').allowed is allowed
     adapter = FeishuAdapter({'feishu_session_lock_enabled':False})
     adapter._resolve_bot_open_id = lambda: 'ou_bot'
     seen=[]
