@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
-from agent_py_agent.agent.gateway_parts.business_api_v13_readers import _OwnerReaders
 from agent_py_agent.agent.io import sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
 from agent_py_agent.agent.runtime_db import recovery_guard
@@ -24,6 +23,37 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
     runtime_db_generation_guard,
 )
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+
+class _OwnerReaders:
+    """Thin readonly runtime.db join probe matching retired business_api_v13_readers.opens_table."""
+
+    def __init__(
+        self,
+        home: Path,
+        owner: str,
+        store: object,
+        repo: RuntimeRepository | None,
+        *,
+        probe_runtime_artifacts: bool = True,
+    ) -> None:
+        self.home, self.owner, self.store, self.repo = home, owner, store, repo
+        self.runtime_artifacts = probe_runtime_artifacts and self.opens_table("artifact_records")
+
+    def opens_table(self, table: str) -> bool:
+        if self.repo is None or table not in {"tool_operations", "artifact_records"}:
+            return False
+        try:
+            with self.repo._runtime_connection() as conn:
+                conn.execute(
+                    f"SELECT 1 FROM {table} x "
+                    "JOIN agent_runs ar ON ar.agent_run_id=x.agent_run_id "
+                    "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                    "JOIN tasks t ON t.task_id=tr.task_id LIMIT 0"
+                )
+            return True
+        except (OSError, sqlite3.Error, ValueError):
+            return False
 
 
 def _owner_info(tmp_path: Path, kind: str) -> tuple[Path, str, Path]:
