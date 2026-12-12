@@ -342,11 +342,12 @@ def test_a_fork_child_neither_reuses_nor_closes_inherited_parked_connections(tmp
     [record] = _parked(path)
     parent = recovery_guard._PARKED
     unclosed = recovery_guard._UNCLOSED_PARKED
-    for name in ("_PARKED", "_PARKED_LOCK", "_HELD_LOCK", "_UNCLOSED_PARKED"):
+    for name in ("_PARKED", "_PARKED_LRU", "_PARKED_LOCK", "_HELD_LOCK", "_UNCLOSED_PARKED"):
         monkeypatch.setattr(recovery_guard, name, getattr(recovery_guard, name))
     monkeypatch.setattr(recovery_guard, "_INHERITED_PARKED", [])
     recovery_guard._after_fork()
     assert recovery_guard._PARKED == {} and recovery_guard._UNCLOSED_PARKED == []
+    assert not recovery_guard._PARKED_LRU
     assert recovery_guard._INHERITED_PARKED[0] is parent and recovery_guard._INHERITED_PARKED[1] is unclosed
     assert not sqlite_pool.physical_sqlite_close_confirmed(record["conn"])
     monkeypatch.setattr(recovery_guard, "_PARKED", {record["shared"]: [dict(record, pid=-1)]})
