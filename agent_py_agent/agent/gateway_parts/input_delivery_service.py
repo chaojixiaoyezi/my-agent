@@ -133,7 +133,7 @@ class GatewayInputReceipt:
             payload["migration"] = dict(self.migration)
         return payload
 
-    # 函数用途: 校验并恢复普通消息回执，。
+    # 函数用途: 校验并恢复普通消息回执。
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GatewayInputReceipt:
         schema = str(data.get("schema_version") or "").strip()
@@ -430,6 +430,7 @@ def read_gateway_input_receipt(
     blocking: bool = True,
     snapshot_only: bool = False,
     deadline: float | None = None,
+    require_current: bool = False,
 ) -> GatewayInputReceipt | None:
     path = gateway_input_receipt_path(paths, request_id)
     read_options = {} if blocking else {'blocking': False}
@@ -448,6 +449,11 @@ def read_gateway_input_receipt(
             )
         return None
     if _is_retired_input_receipt(report.payload):
+        if require_current:
+            raise _receipt_corruption(
+                "原输入回执属于已停用的版本，请用新的消息重新提交。",
+                "INPUT_RECEIPT_LEGACY_SCHEMA", "schema_version",
+            )
         return None
     receipt = GatewayInputReceipt.from_dict(report.payload)
     _validate_prepared_request(receipt)
@@ -463,7 +469,7 @@ def require_gateway_prepared_identity(
     paths: GatewayPaths, payload: dict[str, Any], *, blocking: bool = True,
 ) -> bool:
     read_options = {} if blocking else {"blocking": False}
-    receipt = read_gateway_input_receipt(paths, str(payload.get("id") or ""), **read_options)
+    receipt = read_gateway_input_receipt(paths, str(payload.get("id") or ""), require_current=True, **read_options)
     if receipt is None:
         return False
     if not _prepared_input_matches(receipt, payload):

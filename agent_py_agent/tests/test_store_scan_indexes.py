@@ -490,7 +490,7 @@ def test_observation_hot_path_reads_handled_map_once(tmp_path, monkeypatch) -> N
 
     monkeypatch.setattr(Path, "open", count_file_open)
     report_reads: list[str] = []
-    for name in ("read_jsonl_report", "read_json_file_report"):
+    for name in ("read_jsonl_report",):
         reader = getattr(store_observations, name)
 
         def count_report_read(path: Path, *args, read=reader, **kwargs):
@@ -1385,7 +1385,7 @@ def test_planner_memo_observations_and_handled_updates(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path / 'conversations')
     rows = [_observation_row('live'), _observation_row('zero'), _observation_row('self-handled', handled_at=5)]
     _seed_observations(store.storage.root, 'thread-1', rows)
-    store.storage.observation_handled_path.write_text('{"zero": 0}', encoding='utf-8')
+    store.observations.mark_handled(["unrelated"], now=1)
     calls = _planner_model_spy(monkeypatch, ObservationEvent, 'from_dict')
     first = store.observations.unhandled_requiring_main(limit=0)
     assert [item.observation_id for item in first] == ['live', 'zero']
@@ -1419,17 +1419,6 @@ def test_planner_memo_handled_missing_corrupt_and_restored(tmp_path):
     store.storage.observation_handled_path.unlink()
     assert store.observations.unhandled_requiring_main() == []
     assert ConversationStore(store.storage.root).observations.unhandled_requiring_main() == []
-
-    legacy = ConversationStore(tmp_path / 'legacy')
-    _seed_observations(legacy.storage.root, 'thread-1', [_observation_row('event')])
-    assert [item.observation_id for item in legacy.observations.unhandled_requiring_main()] == ['event']
-    legacy.storage.observation_handled_path.write_text('{broken', encoding='utf-8')
-    with pytest.raises(ObservationIndexError):
-        legacy.observations.unhandled_requiring_main()
-    legacy.storage.observation_handled_path.write_text('{"event": 10}', encoding='utf-8')
-    assert legacy.observations.unhandled_requiring_main() == []
-    assert ConversationStore(legacy.storage.root).observations.unhandled_requiring_main() == []
-
 
 # LLM: 现有wake全局模型缓存不能代替本次对象转换器memo；两类ScanIndex每拍read仍须原样计数。
 # 函数用途: 验证策略/wake转换器热拍不再调用，外部更新、错误与返回字典隔离不变。
@@ -1635,26 +1624,23 @@ def test_planner_memo_handled_changed_during_read_is_not_cached(tmp_path, monkey
 
     store = ConversationStore(tmp_path / 'conversations')
     _seed_observations(store.storage.root, 'thread-1', [_observation_row('event')])
-    path = store.storage.observation_handled_path
-    path.write_text('{}', encoding='utf-8')
-    original = module.read_json_file_report
+    index = store.observations._index
+    index.ack(["unrelated"], 1)
+    original = index.handled
     reads = []
 
-    # LLM: 在真实读取结束后、产品取第二次指纹前改写文件，保留原返回而制造真实版本窗口。
-    # 函数用途: 确定性模拟同时到来的处理确认。
-    def changing(target):
-        report = original(target)
-        reads.append(target)
+    def changing(ids):
+        handled = original(ids)
+        reads.append(ids)
         if len(reads) == 1:
-            target.write_text('{"event":10}', encoding='utf-8')
-        return report
+            index.ack(["event"], 10)
+        return handled
 
-    monkeypatch.setattr(module, 'read_json_file_report', changing)
+    monkeypatch.setattr(index, "handled", changing)
     assert len(store.observations.unhandled_requiring_main()) == 1
     assert store.observations._handled_cache_fp is None
     assert store.observations.unhandled_requiring_main() == []
     assert store.observations.unhandled_requiring_main() == []
-    assert len(reads) == 2
 
 
 # LLM: 每种对象memo单独缩小预算验证边界，不改变生产索引预算；保留真实文件轮换和真实查询入口。
@@ -1664,7 +1650,7 @@ def test_planner_memo_model_caches_are_bounded(tmp_path, monkeypatch, kind):
     from agent_py_agent.agent.conversation import store_observations, store_progress, store_wakes
 
     store = ConversationStore(tmp_path / 'conversations')
-    store.storage.observation_handled_path.write_text('{}', encoding='utf-8')
+    store.observations.mark_handled(["unrelated"], now=1)
     specs = {
         'observation': (store_observations, '_SHARD_MAIN_EVENTS_CACHE_MAX_ENTRIES_COUNT', store.observations, '_shard_main_events_cache'),
         'policy': (store_progress, '_POLICY_OBJ_CACHE_MAX_ENTRIES_COUNT', store.progress, '_policy_obj_cache'),

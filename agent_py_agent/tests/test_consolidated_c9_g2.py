@@ -765,37 +765,7 @@ def test_reader_sees_only_unhandled_observations_and_new_ack(tmp_path, store_ref
     assert home.is_dir()
 
 
-def test_legacy_ack_migration_preserves_first_journal_ack(tmp_path):
-    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
-
-    _, store, thread = _case(tmp_path)
-    for key in ("legacy", "both", "pending"):
-        _r4_append(store, thread, key)
-    store.observations.mark_handled(["both", "journal"], now=10)
-    legacy = {**{f"old-{i}": 1 for i in range(300)}, "legacy": 20, "both": 30, "journal": 1}
-    raw = json.dumps(legacy).encode()
-    store.storage.observation_handled_path.write_bytes(raw)
-    journal = store.observations._index.journal_path.read_bytes()
-    index = store.observations._index
-    # 在两端关闭同一索引的空闲连接，测量范围覆盖整个迁移及真实查询。
-    assert retire_idle_runtime_connections(index.path), "迁移前观察索引已有连接在用"
-    before = _fds()
-    try:
-        assert any(index.migrate_legacy() for _ in legacy), "迁移未能在每项一轮内结束"
-        handled = index.handled(("legacy", "both", "journal", "pending"))
-        assert handled == {"legacy": 20, "both": 10, "journal": 10}
-        assert "pending" not in handled
-        assert [row.observation_id for row in store.observations.unhandled_requiring_main(thread_id=thread)] == ["pending"]
-        assert store.storage.observation_handled_path.read_bytes() == raw
-        assert index.journal_path.read_bytes().startswith(journal)
-    finally:
-        retired = retire_idle_runtime_connections(index.path)
-    assert retired, "迁移后观察索引仍有连接在用"
-    assert _fds() - before == 0
-
-
-@pytest.mark.parametrize("backing", ["legacy", "journal"])
-def test_observation_ack_refuses_linked_source(tmp_path, backing):
+def test_observation_ack_refuses_linked_source(tmp_path):
     _, store, thread = _case(tmp_path)
     _r4_append(store, thread, "pending")
     store.observations.mark_handled(["other"], now=10)
@@ -819,9 +789,9 @@ def test_observation_ack_refuses_linked_source(tmp_path, backing):
             opened[descriptor] = (info.st_dev, info.st_ino)
         return opened
 
-    path = store.storage.observation_handled_path if backing == "legacy" else index.journal_path
+    path = index.journal_path
     outside = tmp_path / "outside-ack"
-    outside.write_bytes(b'{"pending": 20}' if backing == "legacy" else b'{"id":"pending","at":20}\n')
+    outside.write_bytes(b'{"id":"pending","at":20}\n')
     old = outside.read_bytes()
     path.unlink(missing_ok=True)
     path.symlink_to(outside)

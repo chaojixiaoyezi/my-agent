@@ -34,7 +34,7 @@ def _ledger_case(tmp_path, kind, metadata=None):
         return store, store.wakes.pending_report, store.storage.wake_signal_path(item), "wake:urgent"
     if kind == "observation":
         store.observations.append({**request, "requires_main_agent": True})
-        store.storage.observation_handled_path.write_text("{}", encoding="utf-8")
+        store.observations.mark_handled(["unrelated"], now=1)
         return store, store.observations.unhandled_requiring_main, store.storage.observation_path(thread.thread_id), "observations"
     item = store.progress.create({**request, "interval_seconds": 10})
     return store, store.progress.list_report, store.storage.policy_path(item.policy_id), "progress_policies"
