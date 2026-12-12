@@ -571,7 +571,6 @@ def test_completed_task_retains_child_roster_but_clears_stale_todo(
 
     from agent_py_agent.agent.conversation.agent_activity import (
         conversation_agent_activity,
-        task_progress_projection_for_task,
     )
     from agent_py_agent.agent.task_progress import (
         with_task_progress_display_plan,
@@ -627,11 +626,6 @@ def test_completed_task_retains_child_roster_but_clears_stale_todo(
     assert activity.task_progress_items == ()
     assert activity.task_progress_generation_id == "turn-finished"
     assert activity.task_progress_plan_revision == 1
-    assert task_progress_projection_for_task(agent, store, "task-finished") == (
-        (),
-        "turn-finished",
-        1,
-    )
 
 
 def test_conversation_agent_view_reads_exact_child_state_and_final_reply(
@@ -923,7 +917,6 @@ def test_conversation_agent_activity_projects_canonical_task_progress(tmp_path: 
 
     from agent_py_agent.agent.conversation.agent_activity import (
         conversation_agent_activity,
-        task_progress_items_for_task,
     )
     from agent_py_agent.agent.task_progress import write_task_progress
 
@@ -961,10 +954,6 @@ def test_conversation_agent_activity_projects_canonical_task_progress(tmp_path: 
         {"id": "core", "title": "游戏核心", "status": "done"},
         {"id": "qa", "title": "整合测试", "status": "in_progress"},
     ]
-    assert task_progress_items_for_task(agent, store, "task-live") == (
-        {"id": "core", "title": "游戏核心", "status": "done"},
-        {"id": "qa", "title": "整合测试", "status": "in_progress"},
-    )
 
 
 def test_conversation_activity_projects_only_current_display_generation(
@@ -974,7 +963,6 @@ def test_conversation_activity_projects_only_current_display_generation(
 
     from agent_py_agent.agent.conversation.agent_activity import (
         conversation_agent_activity,
-        task_progress_projection_for_task,
     )
     from agent_py_agent.agent.task_progress import (
         with_task_progress_display_plan,
@@ -1031,11 +1019,6 @@ def test_conversation_activity_projects_only_current_display_generation(
     ]
     assert activity.task_progress_generation_id == "turn-new"
     assert activity.task_progress_plan_revision == 2
-    assert task_progress_projection_for_task(agent, store, "task-live") == (
-        ({"id": "new", "title": "当前阶段", "status": "in_progress"},),
-        "turn-new",
-        2,
-    )
 
 
 def test_task_progress_projection_keeps_workspace_root_when_children_are_newer(
@@ -1104,7 +1087,6 @@ def test_task_progress_projection_hides_exact_direct_child_seed_after_finish(
 
     from agent_py_agent.agent.conversation.agent_activity import (
         conversation_agent_activity,
-        task_progress_items_for_task,
     )
     from agent_py_agent.agent.task_progress import read_task_progress, write_task_progress
 
@@ -1151,9 +1133,6 @@ def test_task_progress_projection_hides_exact_direct_child_seed_after_finish(
     assert list(activity.task_progress_items) == [
         {"id": "qa", "title": "整合测试", "status": "done"}
     ]
-    assert task_progress_items_for_task(agent, store, "task-live") == (
-        {"id": "qa", "title": "整合测试", "status": "done"},
-    )
     assert [item["id"] for item in read_task_progress(owner_root, ledger_id)["items"]] == [
         child_id,
         "qa",

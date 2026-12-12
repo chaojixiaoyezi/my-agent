@@ -1,5 +1,4 @@
-# LLM: 进度策略持久化保持现有 due/失败/退休合同；调度决策由调用方传入，修改须联测后台续作和旧账归档。
-# 模块用途: 管理进度策略的读取、到期投影、原子更新和过期归档，不维护额外调度循环。
+# 进度策略的到期选择由调度器负责，归档由账本维护负责。
 from __future__ import annotations
 
 import copy
@@ -13,10 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from ..gateway_parts.io import (
-    update_json_file_atomic,
-    write_json_file_atomic,
-)
+from ..gateway_parts.io import write_json_file_atomic
 from ..runtime_errors import runtime_error_report
 from .background_team_lifecycle import BACKGROUND_IDENTITY_KEY
 from .models import (
@@ -24,11 +20,7 @@ from .models import (
     ProgressPolicy,
     new_id,
 )
-from .store_io import (
-    LEDGER_ARCHIVE_DIR,
-    archive_ledger_file,
-    now,
-)
+from .store_io import now
 from .store_layout import ConversationStorage
 
 # 无进展退避封顶倍数:间隔最多拉长到 8×(streak≥3 封顶),够让卡死任务把资源让给活任务,
@@ -234,21 +226,6 @@ class ProgressStore:
         policies.sort(key=lambda item: item.next_due_at)
         return policies, load_errors
 
-    # LLM: 只选择已启用且到期的原策略，读取不代表领取执行权。
-    # 函数用途: 返回当前时间已经到期的进度策略。
-    def due(self, *, now: float | None = None) -> list[ProgressPolicy]:
-        policies, _ = self.due_report(now=now)
-        return policies
-
-    # LLM: 到期判断与错误集合保持原口径，不把损坏策略静默视作未到期。
-    # 函数用途: 返回启用的到期策略和读取错误，不进行调度。
-    def due_report(
-        self, *, now: float | None = None
-    ) -> tuple[list[ProgressPolicy], list[dict[str, Any]]]:
-        current = now if now is not None else time.time()
-        policies, load_errors = self.list_report(enabled_only=True)
-        return [policy for policy in policies if policy.next_due_at <= current], load_errors
-
     # LLM: 仅使用结构化无进展次数与元数据顺延，保留原间隔和退避上限。
     # 函数用途: 保存一次已汇报进度的时间及后续到期位置。
     def mark_reported(
@@ -277,32 +254,6 @@ class ProgressStore:
             interval = interval * min(2**streak, _NO_PROGRESS_MAX_BACKOFF_MULTIPLIER)
         updated = replace(
             policy, last_report_at=current, next_due_at=current + interval, metadata=metadata
-        )
-        self._write_policy(updated)
-        return updated
-
-    # LLM: 检查时间不同于模型报告时间，不能把无变化探测计为一次模型汇报。
-    # 函数用途: 记录轻量检查并顺延到期时间，保留上次正式汇报。
-    def mark_checked(
-        self,
-        policy_id: str,
-        *,
-        now: float | None = None,
-        metadata_updates: dict[str, Any] | None = None,
-    ) -> ProgressPolicy:
-        """Snooze an unchanged automatic check without recording a model report."""
-        policy = self.load(policy_id)
-        if policy is None:
-            raise KeyError(f"unknown progress policy: {policy_id}")
-        current = now if now is not None else time.time()
-        metadata = dict(policy.metadata or {})
-        if metadata_updates:
-            metadata.update(metadata_updates)
-        metadata["last_material_check_at"] = current
-        updated = replace(
-            policy,
-            next_due_at=current + max(0, policy.interval_seconds),
-            metadata=metadata,
         )
         self._write_policy(updated)
         return updated
@@ -346,49 +297,6 @@ class ProgressStore:
         self._write_policy(updated)
         return updated
 
-    # LLM: 沿原文件锁调用结构化 updater，None 表示明确放弃而不是保存空数据。
-    # 函数用途: 执行进度策略 CAS 更新并返回对象、变更和放弃标记。
-    def update_atomic(
-        self,
-        policy_id: str,
-        updater: Callable[[ProgressPolicy], ProgressPolicy | None],
-    ) -> tuple[ProgressPolicy | None, bool, bool]:
-        """锁内 CAS 更新一个进度策略（flock 跨进程互斥，读-改-写原子）。
-
-        使用 gateway_parts.io 的 update_json_file_atomic（fcntl.flock 锁内
-        读-改-写）保证同文件系统内任意策略维护者的原子互斥；调用方只提供
-        纯结构化 updater，不能从文案猜状态。
-        返回值 (policy, changed, aborted)：
-        - aborted=True = updater 返回 None（条件不满足，明确放弃，不落盘）
-        - changed=True = 锁内比对后内容真正写盘
-        - policy=None = 查无此 policy（require_existing 失败）
-        """
-        changed = False
-        aborted = False
-
-        # LLM: 在同一原子更新中建模、比较和序列化，放弃保持原负载。
-        # 函数用途: 适配调用方策略更新函数并记录是否真正修改。
-        def _wrap(current: dict[str, Any]) -> dict[str, Any]:
-            nonlocal changed, aborted
-            policy = ProgressPolicy.from_dict(current)
-            updated = updater(policy)
-            if updated is None:
-                aborted = True
-                return current  # 条件不满足: 原样返回, 内容无变更
-            result = updated.to_dict()
-            changed = result != current
-            return result
-
-        try:
-            update_json_file_atomic(
-                self.storage.policy_path(policy_id),
-                _wrap,
-                require_existing=True,
-            )
-        except (FileNotFoundError, KeyError):
-            return None, False, False
-        return self.load(policy_id), changed, aborted
-
     # LLM: 仅停用尚启用的精确策略，并沿原 last_report_at 记录退休时间。
     # 函数用途: 让不再需要的进度策略退出到期扫描，保留历史文件。
     def disable(self, policy_id: str, *, now: float | None = None) -> ProgressPolicy | None:
@@ -425,47 +333,3 @@ class ProgressStore:
             if self.disable(policy.policy_id, now=now) is not None:
                 retired.append(policy.policy_id)
         return tuple(retired)
-
-    # LLM: 只允许把 enabled 策略的 due 单调提前，不重写模型选择的间隔。
-    # 函数用途: 按结构化信号提前下一次检查并保存原因与次数。
-    def expedite(
-        self, policy_id: str, *, due_at: float, reason: str = "", now: float | None = None
-    ) -> ProgressPolicy | None:
-        # 单调提前一个 enabled 策略的下次触发时间(只往早、绝不往晚推)。调度器按结构信号
-        # (如盯守 backlog 有活堆着)给排期封响应上限用:不改 interval_seconds——模型自选的
-        # 节奏意图保留,信号消失后自动回到原节奏。目标时间不早于现值时原样返回(幂等不写盘)。
-        policy = self.load(policy_id)
-        if policy is None or not policy.enabled:
-            return None
-        if due_at >= policy.next_due_at:
-            return policy
-        current = now if now is not None else time.time()
-        metadata = dict(policy.metadata or {})
-        try:
-            expedite_count = int(metadata.get("expedite_count") or 0)
-        except (TypeError, ValueError):
-            expedite_count = 0
-        metadata["expedite_count"] = expedite_count + 1
-        metadata["expedited_at"] = current
-        metadata["expedite_reason"] = str(reason or "")
-        updated = replace(policy, next_due_at=float(due_at), metadata=metadata)
-        self._write_policy(updated)
-        return updated
-
-    # LLM: 仅归档已禁用且超过原保留期的策略，继续移动原文件及锁；不得改动仍启用的策略。
-    # 函数用途: 将陈旧策略移出扫描目录，并返回本次归档数量。
-    def archive_stale(self, *, current: float, retention_seconds: float) -> int:
-        archived_policies = 0
-        policies, _ = self.list_report()
-        for policy in policies:
-            if policy.enabled:
-                continue
-            age = current - max(policy.last_report_at, policy.next_due_at)
-            if age <= retention_seconds:
-                continue
-            if archive_ledger_file(
-                self.storage.policy_path(policy.policy_id),
-                self.storage.policies_dir.parent / LEDGER_ARCHIVE_DIR / "policies",
-            ):
-                archived_policies += 1
-        return archived_policies

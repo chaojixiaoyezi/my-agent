@@ -17,7 +17,6 @@ from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..subagents.authorization_gate import OperationRequest, authorize_operation
 from ..subagents.cancellation import (
     CancelSubagentTaskRequest,
-    cancel_subagent_tree,
     cleanup_subagent_tree,
     prepare_subagent_stops,
 )
@@ -250,6 +249,29 @@ def _resolve_authorized_sender_threads(
     return primary_thread, authorized_sender_ids, candidates
 
 
+def _load_verified_delegated_session_task(
+    store: ConversationStore, clean_st_id: str, *, owner_id: str,
+    authorized_sender_ids: set[str], clean_root_id: str,
+):
+    session_tasks = getattr(store, "session_tasks", None)
+    if session_tasks is None or not hasattr(session_tasks, "load"):
+        raise AgentControlError(503, "AGENT_TASK_UNAVAILABLE", "会话任务存储不可用。")
+    try:
+        st = session_tasks.load(clean_st_id)
+    except (OSError, ValueError) as exc:
+        raise AgentControlError(404, "AGENT_TASK_NOT_FOUND", "目标后台任务不存在或不可读。") from exc
+    if st is None:
+        raise AgentControlError(404, "AGENT_TASK_NOT_FOUND", "目标后台任务不存在。")
+    target_thread, verified_root_id = _verify_delegated_session_task(
+        store,
+        st,
+        owner_id=owner_id,
+        authorized_sender_ids=authorized_sender_ids,
+        clean_root_id=clean_root_id,
+    )
+    return st, target_thread, verified_root_id
+
+
 def _verify_delegated_session_task(
     store: ConversationStore,
     st: object,
@@ -350,20 +372,8 @@ def list_authorized_task_panel(
     verified_root_id = ""
 
     if clean_st_id:
-        session_tasks = getattr(store, "session_tasks", None)
-        if session_tasks is None or not hasattr(session_tasks, "load"):
-            raise AgentControlError(503, "AGENT_TASK_UNAVAILABLE", "会话任务存储不可用。")
-        try:
-            st = session_tasks.load(clean_st_id)
-        except (OSError, ValueError) as exc:
-            raise AgentControlError(404, "AGENT_TASK_NOT_FOUND", "目标后台任务不存在或不可读。") from exc
-        if st is None:
-            raise AgentControlError(404, "AGENT_TASK_NOT_FOUND", "目标后台任务不存在。")
-        target_thread, verified_root_id = _verify_delegated_session_task(
-            store,
-            st,
-            owner_id=owner_id,
-            authorized_sender_ids=authorized_sender_ids,
+        st, target_thread, verified_root_id = _load_verified_delegated_session_task(
+            store, clean_st_id, owner_id=owner_id, authorized_sender_ids=authorized_sender_ids,
             clean_root_id=clean_root_id,
         )
 
@@ -1153,44 +1163,6 @@ def _persist_stop_receipt(
             pass
 
 
-# LLM: 先核精确子树授权，已终态也可能有遗留资源；业务状态由取消域保留，不能直接早退略过资源。
-# 函数用途: 按用户明确控制停止当前子代理分支，并返回真实清理结果。
-def stop_agent(
-    agent: object,
-    *,
-    scope: object,
-    run_id: str,
-    operation_id: str,
-    session_task_id: str = "",
-    bound_root_id: str = "",
-) -> dict[str, object]:
-    _store, _thread, task = _authorized_agent_target(
-        agent,
-        scope=scope,
-        run_id=run_id,
-        operation="cancel",
-        session_task_id=session_task_id,
-        bound_root_id=bound_root_id,
-    )
-    stable_id = str(operation_id or "").strip()
-    if not stable_id:
-        raise AgentControlError(400, "AGENT_STOP_ID_REQUIRED", "停止操作缺少 operation_id。")
-    try:
-        result = _cancel_user_controlled_agent_tree(agent, task, parent_thread=_thread)
-    except OSError as exc:
-        raise AgentControlError(
-            503,
-            "AGENT_STOP_UNAVAILABLE",
-            "停止请求暂时无法确认；系统没有自动重复执行。",
-        ) from exc
-    return {
-        "ok": result.get("ok", False),
-        "operation_id": stable_id,
-        "run_id": str(getattr(task, "id", "") or ""),
-        "status": "cancelled" if result.get("cancel_status") == "CANCELLED" else "preserved",
-        "result": result,
-    }
-
 
 # LLM: 接纳前在 C 内固定原树与资源；异步只做清理和父级通知，同 run 去重不授予读取新代次的权限。
 # 函数用途: 让 TUI/Web 在原停止准备完成后立即返回，不等待慢进程退出。
@@ -1293,35 +1265,6 @@ def enqueue_agent_stop(
         "already_active": already_active,
     }
 
-
-# LLM: TUI/Web stop closes the entire authorized branch before publishing one terminal handoff.
-# This is the control-plane equivalent of the runner's normal completion callback; model-owned
-# cancel_subagents and root /stop keep their existing in-turn semantics and do not gain a duplicate
-# wake. Parent delivery failure never rolls back an already durable cancellation.
-# 函数用途: 完整停止用户点名的子代理分支，再用同一终态链通知或恢复它的直属父代理。
-def _cancel_user_controlled_agent_tree(
-    agent: object,
-    task: object,
-    *,
-    parent_thread: object,
-) -> dict[str, object]:
-    result = cancel_subagent_tree(
-        agent,
-        CancelSubagentTaskRequest(
-            task=task,
-            reason="用户从代理详情页按 Esc 停止",
-            kill_process=True,
-            source="user_agent_control",
-        ),
-    )
-    run_id = str(getattr(task, "id", "") or "").strip()
-    return {
-        **result,
-        "parent_delivery": (
-            _deliver_stopped_agent_to_parent(agent, run_id, parent_thread=parent_thread)
-            if result.get("cancel_status") == "CANCELLED" else {"status": "preserved"}
-        ),
-    }
 
 
 # LLM: 终态通知器只绑定原 Store、load 和 save；A root child uses the canonical conversation completion wake, while a nested child releases
@@ -1479,20 +1422,8 @@ def _authorized_agent_target(
         verified_root_id = root_id
 
     elif clean_st_id:
-        session_tasks = getattr(store, "session_tasks", None)
-        if session_tasks is None or not hasattr(session_tasks, "load"):
-            raise AgentControlError(503, "AGENT_TASK_UNAVAILABLE", "会话任务存储不可用。")
-        try:
-            st = session_tasks.load(clean_st_id)
-        except (OSError, ValueError) as exc:
-            raise AgentControlError(404, "AGENT_TASK_NOT_FOUND", "目标后台任务不存在或不可读。") from exc
-        if st is None:
-            raise AgentControlError(404, "AGENT_TASK_NOT_FOUND", "目标后台任务不存在。")
-        target_thread, verified_root_id = _verify_delegated_session_task(
-            store,
-            st,
-            owner_id=owner_id,
-            authorized_sender_ids=authorized_sender_ids,
+        _, target_thread, verified_root_id = _load_verified_delegated_session_task(
+            store, clean_st_id, owner_id=owner_id, authorized_sender_ids=authorized_sender_ids,
             clean_root_id=clean_root_id,
         )
 
@@ -1596,5 +1527,4 @@ __all__ = [
     "read_agent_view",
     "resolve_agent_permission",
     "send_agent_guidance",
-    "stop_agent",
 ]

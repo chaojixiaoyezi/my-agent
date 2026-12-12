@@ -47,9 +47,9 @@ def test_admission_currency_matches_exact_target_after_controls():
     assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.CURRENT
     seq.decide(msg("Steer"))
     assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.ACTIVE_VERSION_ADVANCED
-    seq.enqueue(msg("Stop", "unrelated"))
+    seq.put(msg("Stop", "unrelated"))
     assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.ACTIVE_VERSION_ADVANCED
-    seq.enqueue(msg("Stop"))
+    seq.put(msg("Stop"))
     assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.STOP_PENDING_OR_ACCEPTED
     other_attempt = ("r1", "a2", 2)
     assert seq.check_currency("conversation", admit.expected_seq, target=other_attempt) is actor.ActorCurrency.SUPERSEDED
@@ -69,18 +69,20 @@ def test_stop_new_late_finish_keeps_new_turn():
 
 def test_queued_controls_coalesce_and_precede_admit():
     seq = actor.ConversationSequencer()
-    seq.enqueue(msg("Admit"))
-    first = seq.enqueue(msg("Stop"))
-    latest = seq.enqueue(msg("Stop"))
-    assert latest.seq > first.seq
+    seq.put(msg("Admit"))
+    first, _ = seq.put(msg("Stop"))
+    latest, previous = seq.put(msg("Stop"))
+    assert previous is first
+    assert latest.command.seq > first.command.seq
     assert seq.snapshot("conversation")["controls"] == 1
-    assert isinstance(seq.pop("conversation"), actor.Stop)
-    assert isinstance(seq.pop("conversation"), actor.Admit)
+    assert isinstance(seq.take_decision("conversation")[0].command, actor.Stop)
+    assert isinstance(seq.take_decision("conversation")[0].command, actor.Admit)
 
 
 def test_mailbox_loss_rebuilds_from_durable_live_records():
     seq = actor.ConversationSequencer()
-    seq.rebuild([msg("Recover", exit_proof=True), msg("Stop", "stopped")])
+    seq.decide(msg("Recover", exit_proof=True))
+    seq.decide(msg("Stop", "stopped"))
     assert seq.snapshot("conversation")["active"] == ("r1", "a1", 1)
     assert seq.decide(msg("Admit", "stopped")).action == "rejected"
 
@@ -174,23 +176,21 @@ def test_recover_proof_cannot_replace_unrelated_active_attempt():
     assert seq.snapshot("conversation")["active"] == ("new", "new-attempt", 1)
 
 
-def test_popped_control_remains_a_barrier_before_application():
+def test_queued_control_remains_a_barrier_before_application():
     seq = actor.ConversationSequencer()
     seq.decide(msg("Admit", attempt="", epoch=0))
-    seq.enqueue(msg("Stop", request=""))
-    stopped = seq.pop("conversation")
+    seq.put(msg("Stop", request=""))
     assert seq.decide(msg("Admit")).action != "admit"
-    seq.decide(stopped)
+    seq.take_decision("conversation")
     assert seq.decide(msg("Admit")).action == "rejected"
 
 
 def test_old_control_does_not_borrow_new_control_version():
     seq = actor.ConversationSequencer()
     seq.decide(msg("Admit"))
-    old = seq.enqueue(msg("Steer"))
-    seq.pop("conversation")
+    seq.put(msg("Steer"))
     current = seq.decide(msg("Steer"))
-    result = seq.decide(old)
+    _, result = seq.take_decision("conversation")
     assert result.action == "stale"
     assert not seq.check_still_current("conversation", result.expected_seq)
     assert seq.check_still_current("conversation", current.expected_seq)
@@ -321,9 +321,9 @@ def test_replayed_control_cannot_roll_back_finished_version():
 def test_queued_finish_after_control_publishes_fresh_version():
     seq = actor.ConversationSequencer()
     seq.decide(msg("Admit"))
-    seq.enqueue(msg("TurnFinished"))
+    seq.put(msg("TurnFinished"))
     stopped = seq.decide(msg("Stop"))
-    finished = seq.decide(seq.pop("conversation"))
+    _, finished = seq.take_decision("conversation")
     assert finished.action == "finished"
     assert finished.expected_seq > stopped.expected_seq
     assert not seq.check_still_current("conversation", stopped.expected_seq)

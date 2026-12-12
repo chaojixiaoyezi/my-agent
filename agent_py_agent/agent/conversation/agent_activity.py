@@ -1091,54 +1091,6 @@ def _retained_workspace_task_link(
     return link, warnings
 
 
-# LLM: Final notice and live activity must read the same canonical progress
-# ledger. This public helper accepts only an exact task link identity and never
-# mutates progress or decides task completion.
-# 函数用途: 读取某个会话任务当前的 Todo 快照，供后台最终消息补齐最后一次界面刷新。
-def task_progress_items_for_task(
-    agent: object,
-    store: object,
-    task_id: str,
-) -> tuple[dict[str, object], ...]:
-    items, _generation_id, _plan_revision = task_progress_projection_for_task(
-        agent,
-        store,
-        task_id,
-    )
-    return items
-
-
-# LLM: Final notices need the same rows and opaque display identity as live
-# activity polling. This adapter exposes no lifecycle authority and delegates to
-# the exact task-link/task-path projection used by conversation_agent_activity.
-# 函数用途: 读取后台最终回复对应的 Todo 快照、回合标识和修订号。
-def task_progress_projection_for_task(
-    agent: object,
-    store: object,
-    task_id: str,
-) -> tuple[tuple[dict[str, object], ...], str, int]:
-    loader = getattr(getattr(store, 'tasks', None), 'load', None)
-    if not callable(loader) or not str(task_id or "").strip():
-        return (), "", 0
-    try:
-        link = loader(str(task_id).strip())
-    except Exception:
-        return (), "", 0
-    rows, _run_warnings = _direct_subagent_rows(
-        agent,
-        {str(task_id).strip()},
-        conversation_store=store,
-    )
-    items, generation_id, plan_revision, _warnings = _task_progress_items_from_links(
-        agent,
-        [link] if link else [],
-        hidden_item_ids=_row_run_ids(rows),
-    )
-    if _task_link_is_inactive(link):
-        return (), generation_id, plan_revision
-    return items, generation_id, plan_revision
-
-
 # LLM: Todo visibility follows only the typed ConversationTaskLink lifecycle. This presentation
 # helper never closes ledger rows, accepts task quality, or infers completion from assistant prose.
 # 函数用途: 判断任务链接是否已结束，以便终态仍保留子代理名册但收起误导性的活动清单。
@@ -1832,16 +1784,6 @@ def _iter_blocked_open_capability_pages(subagents, page_budget: int):
         yield runs[offset : offset + page_budget], errors if offset == 0 else []
 
 
-# LLM: 仅按当前BLOCKED与OPEN能力申请索引分页检查，同时核对根级终态证明与直属父子代理已终态后才收口，未证清原样保留并显式记录。
-# 函数用途: 为显式运维清理错失收口窗口的孤立能力申请，保持CLI层与subagents内部隔离。
-def settle_orphaned_capability_requests_page(agent, *, apply=False, cursor='', limit=100,
-                                             run_ids=(), commit_transition=None):
-    """工具单页与显式 CLI 全页分开；原全页签名和回执保持兼容。"""
-    from .runtime_reconciliation import reconcile_capability_page
-    return reconcile_capability_page(agent, apply=apply, after=cursor, limit=limit,
-        run_ids=run_ids, commit_transition=commit_transition)
-
-
 def settle_orphaned_capability_requests(
     agent: object,
     *,
@@ -2268,6 +2210,4 @@ __all__ = [
     "background_main_activity",
     "conversation_agent_activity",
     "conversation_agent_view",
-    "task_progress_items_for_task",
-    "task_progress_projection_for_task",
 ]

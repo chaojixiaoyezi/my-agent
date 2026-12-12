@@ -6735,7 +6735,7 @@ def test_failed_policy_run_records_backoff_and_retires_after_three(tmp_path) -> 
     assert retired.enabled is False
     assert retired.metadata["failure_count"] == 3
     assert retired.metadata["retired_at"] == 50.0
-    assert retired.policy_id not in {p.policy_id for p in store.progress.due(now=60.0)}
+    assert retired.policy_id not in {p.policy_id for p in store.progress.list(enabled_only=True) if p.next_due_at <= 60.0}
 
 
 # LLM: 测试替身，只在 generate 抛出给定的 typed 供应异常；不联网、不读配置。
@@ -6806,7 +6806,7 @@ def test_environment_fault_policy_runs_never_count_toward_retirement(tmp_path, e
         after = store.progress.load(policy.policy_id)
         assert after is not None and after.enabled is True
         assert "failure_count" not in after.metadata and "retired_at" not in after.metadata
-    assert policy.policy_id in {p.policy_id for p in store.progress.due(now=60.0)}
+    assert policy.policy_id in {p.policy_id for p in store.progress.list(enabled_only=True) if p.next_due_at <= 60.0}
 
 
 def test_successful_policy_run_resets_failure_accounting(tmp_path) -> None:

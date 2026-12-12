@@ -936,8 +936,8 @@ def test_progress_policy_due_and_mark_reported(tmp_path) -> None:
     store.tasks.bind({'thread_id': thread.thread_id, 'task_id': "task-1", 'goal': "每小时汇报一次", 'now': 11.0})
     policy = store.progress.create({'thread_id': thread.thread_id, 'task_id': "task-1", 'interval_seconds': 60, 'route_channel': "internal", 'route_target': "local-thread", 'now': 12.0})
 
-    assert store.progress.due(now=71.0) == []
-    assert store.progress.due(now=72.0)[0].policy_id == policy.policy_id
+    assert store.progress.load(policy.policy_id).next_due_at > 71.0
+    assert store.progress.list(enabled_only=True)[0].next_due_at == 72.0
 
     store.progress.mark_reported(policy.policy_id, now=72.0)
     updated = store.progress.load(policy.policy_id)
@@ -954,9 +954,9 @@ def test_progress_policy_bad_file_is_reported_without_hiding_good_due_policy(tmp
     bad_path = store.storage.policies_dir / "bad-policy.json"
     bad_path.write_text("{not-json", encoding="utf-8")
 
-    due, errors = store.progress.due_report(now=72.0)
+    policies, errors = store.progress.list_report(enabled_only=True)
 
-    assert [item.policy_id for item in due] == [policy.policy_id]
+    assert [item.policy_id for item in policies if item.next_due_at <= 72.0] == [policy.policy_id]
     assert errors
     assert errors[0]["context"] == "conversation.progress_policy.read"
     assert errors[0]["policy_id"] == "bad-policy"
@@ -1026,7 +1026,7 @@ def test_update_task_status_immediately_retires_exact_task_policies(
 
     assert store.progress.load(first.policy_id).enabled is False
     assert store.progress.load(second.policy_id).enabled is True
-    assert store.progress.due(now=100.0) == [
+    assert [p for p in store.progress.list(enabled_only=True) if p.next_due_at <= 100.0] == [
         store.progress.load(second.policy_id)
     ]
 
@@ -1824,7 +1824,7 @@ def test_mark_progress_failed_records_backoff_and_retires(tmp_path) -> None:
     assert retired.enabled is False
     assert retired.metadata["failure_count"] == 3
     assert retired.metadata["retired_at"] == 50.0
-    assert policy.policy_id not in {p.policy_id for p in store.progress.due(now=100.0)}
+    assert policy.policy_id not in {p.policy_id for p in store.progress.list(enabled_only=True) if p.next_due_at <= 100.0}
 
 
 # 读取侧增量索引只允许改变耗时。这里把唤醒查询的四个语义(urgent 优先、created_at 升序、

@@ -54,7 +54,7 @@ def _policy_snapshot(
 # LLM: 到期查询沿原now参数及过滤逻辑，不用展示状态替代策略事实。
 # 函数用途: 取一次到期策略查询的可比对快照。
 def _due_snapshot(store: ConversationStore, *, now: float = 10_000.0) -> list[dict]:
-    return [item.to_dict() for item in store.progress.due_report(now=now)[0]]
+    return [item.to_dict() for item in store.progress.list(enabled_only=True) if item.next_due_at <= now]
 
 
 # LLM: 经原线程入口构造临时账本身份，不绕过require_thread合同。

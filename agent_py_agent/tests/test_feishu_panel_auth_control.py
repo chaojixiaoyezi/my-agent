@@ -18,7 +18,6 @@ from agent_py_agent.agent.conversation.agent_control import (
     list_authorized_task_panel,
     read_agent_view,
     send_agent_guidance,
-    stop_agent,
 )
 from agent_py_agent.agent.conversation.execution_threads import (
     EXECUTION_ORIGIN_KEY,
@@ -178,8 +177,9 @@ def test_delegated_session_task_authorization_success(tmp_path) -> None:
     assert guidance["ok"] is True
     assert guidance["run_id"] == subagent.id
 
-    # 3. stop_agent
-    stopped = stop_agent(
+    from agent_py_agent.tests.test_gateway_agent_control_service import _stop_and_wait
+
+    _stop_and_wait(
         agent,
         scope=scope,
         run_id=subagent.id,
@@ -187,8 +187,7 @@ def test_delegated_session_task_authorization_success(tmp_path) -> None:
         session_task_id=st.task_id,
         bound_root_id=root_task_id,
     )
-    assert stopped["ok"] is True
-    assert stopped["status"] in {"cancelled", "preserved"}
+    assert agent.subagents.load(subagent.id).status == "CANCELLED"
 
 
 def test_cross_conversation_forged_session_task_rejected(tmp_path) -> None:

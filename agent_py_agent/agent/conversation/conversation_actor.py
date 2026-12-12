@@ -4,7 +4,6 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
@@ -101,8 +100,6 @@ class ConversationSequencer:
     def _apply(self, box, msg):
         target = (msg.request_id, msg.attempt_id, msg.epoch)
         if isinstance(msg, (Stop, Steer)):
-            if box.inflight.get(message_key(msg)) == msg.seq:
-                box.inflight.pop(message_key(msg))
             if msg.seq < max(box.control_seq, box.version):
                 return "stale"
             box.control_seq = msg.seq
@@ -124,7 +121,7 @@ class ConversationSequencer:
                 return "finished"
             return "ignored"
         if isinstance(msg, Recover):
-            if (not msg.exit_proof or box.controls or box.inflight
+            if (not msg.exit_proof or box.controls
                     or box.active is not None and box.active != msg.previous_attempt):
                 return "require_exit_proof"
             if msg.request_id in box.stopped:
@@ -136,7 +133,7 @@ class ConversationSequencer:
             if msg.request_id in box.stopped:
                 return "rejected"
             provisional = box.active is not None and box.active[0] == msg.request_id and not box.active[1]
-            if box.controls or box.inflight or (box.active is not None and box.active != target and not provisional):
+            if box.controls or (box.active is not None and box.active != target and not provisional):
                 return "defer"
             if box.state == "stopping":
                 return "rejected"
@@ -171,12 +168,6 @@ class ConversationSequencer:
     def check_still_current(self, conversation_key: str, expected_seq: int) -> bool:
         return self.check_currency(conversation_key, expected_seq) is ActorCurrency.CURRENT
 
-    def enqueue(self, msg):
-        envelope, previous = self.put(msg)
-        if previous is not None and not previous.result.done():
-            previous.result.set_result(ActorDecision(previous.command.seq, "superseded", -1))
-        return envelope.command
-
     def put(self, msg, handler=None):
         """消息、回调、回执同槽绑定；Future回调只能在短门外触发。"""
         with self._lock:
@@ -199,17 +190,6 @@ class ConversationSequencer:
                 if isinstance(msg, Stop) and msg.request_id:
                     box.stopped.add(msg.request_id)
             return envelope, previous
-
-    def pop(self, conversation_key):
-        with self._lock:
-            box = self._box(conversation_key)
-            queue = box.controls if box.controls else box.work
-            if not queue:
-                return None
-            msg = queue.popitem(last=False)[1].command
-            if isinstance(msg, (Stop, Steer)):
-                box.inflight[message_key(msg)] = msg.seq
-            return msg
 
     def take_decision(self, conversation_key, *, control_only=False):
         """出队及状态应用在同一个短门内，控制不留越过窗口。"""
@@ -237,7 +217,7 @@ class ConversationSequencer:
         target = (msg.request_id, msg.attempt_id, msg.epoch)
         with self._lock:
             box = self._conversations.get(msg.conversation_key)
-            if box is None or box.controls or box.inflight:
+            if box is None or box.controls:
                 return None
             if box.active != target and msg.request_id not in box.stopped:
                 return None
@@ -246,22 +226,13 @@ class ConversationSequencer:
             return ActorDecision(command.seq, action, box.version)
 
     def _drop_empty_projection(self, key, box):
-        if not (box.version or box.active or box.controls or box.work or box.inflight or box.stopped):
+        if not (box.version or box.active or box.controls or box.work or box.stopped):
             self._conversations.pop(key, None)
 
     def has_pending(self, key, *, control_only=False):
         with self._lock:
             box = self._conversations.get(key)
             return box is not None and bool(box.controls or (not control_only and box.work))
-
-    def discard(self, envelope):
-        with self._lock:
-            msg = envelope.command
-            box = self._box(msg.conversation_key)
-            queue = box.controls if isinstance(msg, (Stop, Steer)) else box.work
-            if queue.get(message_key(msg)) is envelope:
-                queue.pop(message_key(msg))
-            self._drop_empty_projection(msg.conversation_key, box)
 
     def retire_terminal(self, conversation_key, request_id):
         """只消费调用方已确认的canonical终态；不以计时淘汰未结tombstone。"""
@@ -270,7 +241,7 @@ class ConversationSequencer:
             if box is None:
                 return
             box.stopped.discard(request_id)
-            if box.active is None and not (box.controls or box.work or box.inflight or box.stopped):
+            if box.active is None and not (box.controls or box.work or box.stopped):
                 self._conversations.pop(conversation_key)
 
     def snapshot(self, conversation_key):
@@ -279,10 +250,6 @@ class ConversationSequencer:
             return {"state": box.state, "active": box.active, "seq": box.seq,
                     "controls": len(box.controls), "queued": len(box.work)}
 
-    def rebuild(self, durable_commands):
-        """调用方只传已核durable活跃集；恢复仍须原退出证明。"""
-        for command in durable_commands:
-            self.decide(command)
 
 
 @dataclass
@@ -295,7 +262,6 @@ class _Mailbox:
     stopped: set[str] = field(default_factory=set)
     controls: OrderedDict = field(default_factory=OrderedDict)
     work: OrderedDict = field(default_factory=OrderedDict)
-    inflight: dict = field(default_factory=dict)
 
 
 def message_key(msg):
@@ -356,7 +322,6 @@ class ActorScheduler:
         self._pending_results: set[Future] = set()
         self._usage: dict[tuple, tuple[int, int]] = {}
         self._charges: dict[Future, tuple] = {}
-        self._cancellations: dict[Future, threading.Event] = {}
         self.slow_handlers = 0
 
     def _schedule_locked(self, key, control_only):
@@ -416,21 +381,11 @@ class ActorScheduler:
             result.set_result(decision)
         return result
 
-    def post(self, msg, *, handler=None, cancellable_handler: Callable | None = None):
-        """可取消的 I/O 回调接收 Event，取消后仍由回调清理它自己的资源。"""
-        if handler is not None and cancellable_handler is not None:
-            raise TypeError("Specify handler or cancellable_handler, not both")
-        if isinstance(msg, TurnFinished) and cancellable_handler is None:
+    def post(self, msg, *, handler=None):
+        if isinstance(msg, TurnFinished):
             settlement = self._settle_if_known(msg, handler)
             if settlement is not None:
                 return settlement
-        if cancellable_handler is not None:
-            cancelled = threading.Event()
-
-            def handler(command, decision):
-                if not cancelled.is_set():
-                    cancellable_handler(command, decision, cancelled)
-
         previous = None
         charge = _mailbox_charge(msg)
         try:
@@ -454,24 +409,13 @@ class ActorScheduler:
                     return envelope.result
                 self._charges[envelope.result] = charge
                 self._pending_results.add(envelope.result)
-                if cancellable_handler is not None:
-                    self._cancellations[envelope.result] = cancelled
         finally:
             if previous is not None:
                 with self._lock:
                     self._release_result_locked(previous.result)
-                    self._cancellations.pop(previous.result, None)
                 if previous.result.running() or previous.result.set_running_or_notify_cancel():
                     previous.result.set_result(ActorDecision(previous.command.seq, "superseded", -1))
         return envelope.result
-
-    def request_cancel(self, result: Future) -> bool:
-        with self._lock:
-            event = self._cancellations.get(result)
-            if event is None:
-                return False
-            event.set()
-            return True
 
     def _drain(self, slot, token):
         key, control_only = slot
@@ -499,13 +443,11 @@ class ActorScheduler:
                             note_handler_overrun()
                     with self._lock:
                         self._release_result_locked(envelope.result)
-                        self._cancellations.pop(envelope.result, None)
                     envelope.result.set_result(decision)
             except BaseException as error:
                 if envelope is not None and not envelope.result.done():
                     with self._lock:
                         self._release_result_locked(envelope.result)
-                        self._cancellations.pop(envelope.result, None)
                     envelope.result.set_exception(error)
                 else:
                     raise
@@ -513,7 +455,6 @@ class ActorScheduler:
                 with self._lock:
                     if envelope is not None:
                         self._release_result_locked(envelope.result)
-                        self._cancellations.pop(envelope.result, None)
                     if self._runners.get(slot) is token:
                         self._runners.pop(slot)
                         self._scheduled.discard(slot)
@@ -532,9 +473,6 @@ class ActorScheduler:
         with self._lock:
             self._closed = True
             pending = tuple(self._pending_results)
-            if not wait:
-                for event in self._cancellations.values():
-                    event.set()
         if wait:
             for result in pending:
                 try:
