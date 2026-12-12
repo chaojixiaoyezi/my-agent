@@ -234,8 +234,12 @@ def test_explicit_authority_factory_uses_real_same_quota_and_canonical_refs(tmp_
     from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
     agent = agent_at(tmp_path, 'authority-factory')
     paths = resolve_runtime_paths_for_agent(agent.config, agent.home_paths.owner_home_dir, agent.home_paths).paths
-    bundle = resources.build_owner_memory_authorities(agent.config, agent.home_paths, paths, agent.owner_quota,
-        embedder=None, semantic_status={'state': 'disabled'}, vector_identity=None)
+    local = resources.build_owner_local_store(agent.config, paths)
+    candidates = resources.build_owner_candidates(agent.home_paths, agent.owner_quota)
+    memory = resources.build_owner_long_term(agent.home_paths, paths, agent.owner_quota,
+        local_store=local, candidates=candidates, embedder=None, semantic_status={'state': 'disabled'}, vector_identity=None)
+    persona = resources.build_owner_persona(agent.home_paths, agent.owner_quota)
+    bundle = resources.OwnerMemoryResources(local, candidates, memory, persona)
     assert bundle.long_term.path == agent.memory.path
     assert bundle.candidates.path == agent.memory_candidates.path
     assert bundle.long_term.candidate_service is bundle.candidates

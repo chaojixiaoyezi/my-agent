@@ -611,16 +611,6 @@ def watch_pin_source(path):
         sources[path] = stamp
 
 
-# LLM: 仅重置本次扫描的观察集合，不重置current摘要预算；重试和目标重建共用该入口。
-# 函数用途: 丢弃失败尝试的旧来源并重新绑定owner与策略。
-def reset_watched_pin_sources(home):
-    sources = _SOURCES.get()
-    if isinstance(sources, dict):
-        sources.clear()
-        watch_pin_source(home.owner_home_dir)
-        watch_pin_source(home.owner_retention_json)
-
-
 # LLM: 仅在调用方已验证同inode非缩短的目标FD起点时使用，不解除读中变化或JSON损坏检查。
 # 函数用途: 将允许的打开前追加重新登记为本次来源起点。
 def rebaseline_watched_pin_source(path):

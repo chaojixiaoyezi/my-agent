@@ -1154,22 +1154,6 @@ def _audit_thread_absence_settled(
     return count or None
 
 
-# LLM: audit与消息共用名单及线程metadata门；逐记录读错只排除该线程，名单或无身份错误仍阻断游标。
-# 函数用途: 显式全量历史请求的排除集合；普通有界审计窗口使用上方规范点查。
-def _excluded_audit_thread_ids(source: CuratorMessageSource) -> frozenset[str] | None:
-    if source.excluded_conversation_ids is None:
-        return None
-    threads, errors = source.conversation_store.threads.list_report(limit=0)
-    excluded = set()
-    for error in errors:
-        if not error.get("thread_id"):
-            return None
-        excluded.add(str(error["thread_id"]))
-    excluded.update(str(thread.thread_id) for thread in threads if _thread_learning_excluded(thread)
-                    or thread_is_excluded(thread, source.excluded_conversation_ids))
-    return frozenset(excluded)
-
-
 # LLM: 排除会话的 audit 事件不进入模型输入；窗口整段被排除时给出可安全跳过的游标，
 #   否则同一窗口每轮都被重新扫描（游标不推进就永远停在原地）。
 # 函数用途: 按排除 thread 集合过滤 audit 事件并返回可跳过的游标。

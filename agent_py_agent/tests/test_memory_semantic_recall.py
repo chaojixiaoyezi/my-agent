@@ -35,7 +35,7 @@ def test_semantic_channel_returns_records(tmp_path) -> None:
     mem = JsonlMemory(tmp_path / "mem.jsonl", embedder=LocalHashingEmbedder(dim=128))
     mem.add("user", "项目总花费是五十万元")
     mem.add("user", "今天天气不错")
-    hits = mem._semantic_records("项目总花费是五十万元", top_k=5)
+    hits = mem._semantic_records_report("项目总花费是五十万元", top_k=5)[0]
     assert hits and any("五十万" in r.content for r in hits)  # 语义一路真能召回
 
 

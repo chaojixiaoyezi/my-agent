@@ -27,7 +27,7 @@
 
 ## 2026-10-27 CI 全绿收敛：候选兼容读取、晋升补全与大索引流式过滤结构
 
-- `memory_store/_candidate_read_compat.py` 与 `candidates.py`：封装未覆盖 `_load_unlocked` 时的五元组 stat 缓存、坏行/坏 UTF-8 必报与深拷贝隔离。
+- `memory_store/candidates.py`：封装未覆盖 `_load_unlocked` 时的五元组 stat 缓存、坏行/坏 UTF-8 必报与深拷贝隔离。
 - `memory_store/promotion.py`：`_apply_automatic_policy` 在 `fill_long_term_target` 被显式覆盖时先调用 `_fill_default_target`，`_condense_scope` 锚定已注入正式库的实际 `memory` 根；`jsonl.py` 在同线程重入写锁下保持原错误类型上抛。
 - `memory_archive/artifact/reader.py`：对超过 `_INDEX_PARSE_CACHE_MAX_BYTES` 的超大 `index.jsonl` 采用单遍有界流式过滤，避免全量解析行驻留内存。
 

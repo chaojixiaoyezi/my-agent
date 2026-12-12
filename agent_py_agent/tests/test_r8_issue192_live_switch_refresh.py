@@ -9,7 +9,7 @@ from pathlib import Path
 
 from agent_py_agent.agent.memory_store.retention_scan import (
     conversation_extraction_proof_current,
-    curator_extraction_enabled,
+    read_live_extraction_switch,
 )
 from agent_py_agent.agent.settings import live_switches as live
 from agent_py_agent.agent.settings.config import load_config
@@ -70,12 +70,14 @@ def test_curator_extraction_enabled_picks_up_cross_process_update_on_single_bind
     live.register_live_config(sibling)
     home, _service = _retention_owner(tmp_path, profile="")
 
-    assert curator_extraction_enabled(home, config) is False
+    live.refresh_live_config(config)
+    assert read_live_extraction_switch(home, config).state == "disabled"
     assert config.memory_curator_enabled is False
 
     _cross_process_set_curator(path, True)
 
-    assert curator_extraction_enabled(home, config) is True
+    live.refresh_live_config(config)
+    assert read_live_extraction_switch(home, config).state == "enabled"
     assert config.memory_curator_enabled is True
     assert sibling.memory_curator_enabled is False
 

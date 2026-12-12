@@ -531,14 +531,9 @@ def test_hard_delete_scrubs_authority_indexes_candidate_and_not_conversation(tmp
     assert record.entry_id in VectorStore(
         home.owner_memory_long_term_dir / "memory_vectors.json"
     ).ids()
-    service = MemoryRetentionService(
-        home_paths=home,
-        candidates=candidates,
-        long_term=memory,
-    )
-
-    tombstone = service.hard_delete_long_term(
+    tombstone = memory.remove(
         record.entry_id,
+        source="memory-retention-admin",
         expected_version=record.version,
     )
 

@@ -440,13 +440,13 @@ def test_cache_put_does_not_persist_stale_vector_for_replaced_fact(tmp_path) -> 
 
 
 def test_p4_text_cache_does_not_crowd_unscoped_semantic(tmp_path) -> None:
-    """缓存项不进权威向量库，全库 search/_semantic_records 的候选数不受建缓存影响。"""
+    """缓存项不进权威向量库，全库 search/_semantic_records_report 的候选数不受建缓存影响。"""
     mem = JsonlMemory(tmp_path / "mem.jsonl", embedder=LocalHashingEmbedder(dim=128))
     for i in range(30):
         mem.add("user", f"第{i}号项目的发布窗口安排在周{i % 7}晚上，负责人编号{i}")
-    base = mem._semantic_records("项目发布窗口安排", 20)
+    base = mem._semantic_records_report("项目发布窗口安排", 20)[0]
     mem.search_scoped("项目发布窗口安排", top_k=5, predicate=_all)
-    after = mem._semantic_records("项目发布窗口安排", 20)
+    after = mem._semantic_records_report("项目发布窗口安排", 20)[0]
     assert len(after) == len(base)  # 修复点：缓存不再挤掉真实条目
     assert _cache(mem).keys()
 

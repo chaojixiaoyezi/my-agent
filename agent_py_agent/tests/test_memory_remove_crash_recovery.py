@@ -94,10 +94,10 @@ def test_real_remove_crash_recovers_without_private_candidate(tmp_path, point, e
     [removed] = [c for c in agent.memory_candidates.list() if c.proposed_action == 'remove']
     assert removed.promotion_target == ('none' if point == 'legacy-default-target' else 'long_term')
     source = f'candidate:{removed.candidate_id}'
-    assert agent.memory.has_committed_removal(removed.target_entry_id, removed.target_entry_version, source)
-    assert not agent.memory.has_committed_removal(removed.target_entry_id, removed.target_entry_version, source + '-other')
-    assert not agent.memory.has_committed_removal(removed.target_entry_id, removed.target_entry_version + 1, source)
-    assert not agent.memory.has_committed_removal(removed.target_entry_id + '-other', removed.target_entry_version, source)
+    assert agent.memory.committed_removal_hashes(removed.target_entry_id, removed.target_entry_version, source) is not None
+    assert agent.memory.committed_removal_hashes(removed.target_entry_id, removed.target_entry_version, source + '-other') is None
+    assert agent.memory.committed_removal_hashes(removed.target_entry_id, removed.target_entry_version + 1, source) is None
+    assert agent.memory.committed_removal_hashes(removed.target_entry_id + '-other', removed.target_entry_version, source) is None
     before_formal = agent.memory.path.read_bytes()
     if point == 'after-mark':
         assert removed.content == '' and not removed.source_message_refs

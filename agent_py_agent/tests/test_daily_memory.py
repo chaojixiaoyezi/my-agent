@@ -5,10 +5,13 @@ from pathlib import Path
 
 
 def test_append_daily_memory_event_writes_curated_work_journal(tmp_path: Path):
-    from agent_py_agent.agent.memory_store.daily import DailyMemoryEvent, append_daily_memory_event
+    from agent_py_agent.agent.memory_store.daily import (
+        DailyMemoryEvent,
+        DailyMemoryStore,
+        daily_memory_path,
+    )
 
-    path = append_daily_memory_event(
-        tmp_path,
+    committed = DailyMemoryStore(tmp_path).append(
         DailyMemoryEvent(
             event_type="task_progress",
             summary="完成 home V2 目录初始化",
@@ -27,6 +30,7 @@ def test_append_daily_memory_event_writes_curated_work_journal(tmp_path: Path):
         ),
     )
 
+    path = daily_memory_path(tmp_path, day=committed.created_at[:10])
     assert path == tmp_path / "2026-05-31.jsonl"
     record = json.loads(path.read_text(encoding="utf-8").strip())
     assert record["summary"] == "完成 home V2 目录初始化"

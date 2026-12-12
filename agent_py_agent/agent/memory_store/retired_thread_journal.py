@@ -159,9 +159,3 @@ def retired_thread_state(home, row: dict) -> str:
     except (OSError, ValueError, TypeError):
         return "unknown"
     return "purged"
-
-
-# LLM: 消费者只接受四态判定的正面清除证明，不自行把不存在或错误升级为删除权。
-# 函数用途: 判断退休证明对应的回收站是否已经清除且线程未恢复。
-def retired_thread_purged(home, row: dict) -> bool:
-    return retired_thread_state(home, row) == "purged"

@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 from ..common.json_io import locked_json_path
 from .candidate_ledger import candidate_records_directory
 from .candidates import CandidateService
-from .jsonl import JsonlMemory, MemoryRecord
+from .jsonl import JsonlMemory
 from .retention_apply import execute_retention_plan, record_retention_report
 from .retention_models import (
     MEMORY_RETENTION_POLICY_MISSING,
@@ -209,27 +209,6 @@ class MemoryRetentionService:
         )
         return replace(report, scan_cursor=cursor, scan_partial=report.scan_partial or partial,
                        errors=(*report.errors, *errors))
-
-    # LLM: 正式长期记忆删除只按稳定 entry_id/version 调 JsonlMemory 权威链；不得重写 ConversationStore。
-    # 函数用途: 硬删除一条正式长期记忆并触发正文、索引、候选 redaction、tombstone 和 ops 清理。
-    def hard_delete_long_term(
-        self,
-        entry_id: str,
-        *,
-        expected_version: int,
-        source: str = "memory-retention-admin",
-    ) -> MemoryRecord:
-        if self.long_term is None:
-            raise RuntimeError("long-term repository is required for hard delete")
-        target = str(entry_id or "").strip()
-        if not target:
-            raise ValueError("entry_id is required")
-        return self.long_term.remove(
-            target,
-            source=str(source or "memory-retention-admin"),
-            expected_version=int(expected_version),
-        )
-
 
 # LLM: 旧函数名只委托唯一 v2 Service，不保留旧 policy key、scanner 或 executor；有 config 时透传，
 #   同一 owner 配置下 dry-run 与 apply 对后台提取开关的判断一致。

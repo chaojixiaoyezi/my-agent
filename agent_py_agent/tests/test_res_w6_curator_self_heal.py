@@ -17,7 +17,7 @@ from agent_py_agent.agent.memory_store.curator_commit import (
 )
 from agent_py_agent.agent.memory_store.curator_inputs import (
     CuratorMessageSource,
-    _excluded_audit_thread_ids,
+    _audit_window_excluded_thread_ids,
 )
 from agent_py_agent.agent.memory_store.curator_run_log import CuratorRunLog, CuratorRunRecord
 from agent_py_agent.agent.memory_store.curator_state import (
@@ -142,7 +142,9 @@ def test_bad_thread_is_excluded_and_healthy_audit_cursor_advances(tmp_path):
     bad = store.threads.get_or_create(dict(canonical_user_id="user-1", channel="internal",
         channel_conversation_id="bad-chat", channel_user_id="user-1", now=20.0))
     store.storage.thread_path(bad.thread_id).write_bytes(b"{")
-    assert _excluded_audit_thread_ids(CuratorMessageSource(store)) == frozenset({bad.thread_id})
+    events = [SimpleNamespace(thread_id=item.thread_id) for item in (thread, bad)]
+    excluded, errors, _ = _audit_window_excluded_thread_ids(CuratorMessageSource(store), events)
+    assert not errors and excluded == frozenset({bad.thread_id})
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir()
     rows = [dict(event_id="healthy-audit", thread_id=thread.thread_id),
@@ -161,8 +163,10 @@ def test_bad_thread_is_excluded_and_healthy_audit_cursor_advances(tmp_path):
 @pytest.mark.parametrize("error", [{}, {"thread_id": ""}, {"thread_id": None}])
 def test_unidentified_thread_errors_still_block_audit(error):
     source = CuratorMessageSource(SimpleNamespace(threads=SimpleNamespace(
-        list_report=lambda **_kw: ([], [{"thread_id": "bad-thread"}, error]))))
-    assert _excluded_audit_thread_ids(source) is None
+        load_report=lambda _thread_id: (None, error))))
+    excluded, errors, _ = _audit_window_excluded_thread_ids(source, [SimpleNamespace(thread_id="bad-thread")])
+    assert excluded is None
+    assert errors[0]["error_code"] == "AUDIT_THREAD_UNAVAILABLE"
 
 
 @pytest.mark.parametrize("error", [{}, {"thread_id": ""}, {"thread_id": None}])

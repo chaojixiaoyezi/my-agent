@@ -275,13 +275,13 @@ def test_journal_tracks_retirement_and_restoration(tmp_path, monkeypatch):
     assert row['conversation_root'] == str(store.storage.root.relative_to(home.owner_home_dir))
     assert not Path(row['trash_container']).is_absolute()
     assert journal.retired_thread_state(home, row) == 'waiting'
-    assert journal.retired_thread_purged(home, row) is False
+    assert journal.retired_thread_state(home, row) != "purged"
     shutil.rmtree(action.destination)
     assert journal.retired_thread_state(home, row) == 'purged'
-    assert journal.retired_thread_purged(home, row) is True
+    assert journal.retired_thread_state(home, row) == "purged"
     write_private_json_file_atomic(store.storage.thread_path(thread.thread_id), thread.to_dict())
     assert journal.retired_thread_state(home, row) == 'restored'
-    assert journal.retired_thread_purged(home, row) is False
+    assert journal.retired_thread_state(home, row) != "purged"
     for update in ({'trash_container': '/outside/container'}, {'conversation_root': '../other'},
                    {'thread_id': '../thread'}, {'schema': 'unknown'}):
         assert journal.retired_thread_state(home, {**row, **update}) == 'unknown'
@@ -296,7 +296,7 @@ def test_journal_tracks_retirement_and_restoration(tmp_path, monkeypatch):
 
     monkeypatch.setattr(journal, 'os', SimpleNamespace(lstat=unavailable, close=os.close))
     assert journal.retired_thread_state(home, row) == 'unknown'
-    assert journal.retired_thread_purged(home, row) is False
+    assert journal.retired_thread_state(home, row) != "purged"
 
 
 # LLM: Byte offsets must survive UTF-8 and partial appends; invalid complete lines consume the page and advance, unfinished lines do neither.
@@ -407,7 +407,7 @@ def _row(tmp_path):
 def test_invalid_row_is_never_positive_purge_proof(tmp_path, update):
     home, row = _row(tmp_path)
     assert journal.retired_thread_state(home, {**row, **update}) == "unknown"
-    assert not journal.retired_thread_purged(home, {**row, **update})
+    assert journal.retired_thread_state(home, {**row, **update}) != "purged"
 
 
 # LLM: 父目录链接不能被解释为目标缺失；消费者必须保护未知路径，不跟随到其他所有者。
@@ -423,7 +423,7 @@ def test_linked_state_parent_is_unknown(tmp_path, level):
         target.rmdir()
     target.symlink_to(external, target_is_directory=True)
     assert journal.retired_thread_state(home, row) == "unknown"
-    assert not journal.retired_thread_purged(home, row)
+    assert journal.retired_thread_state(home, row) != "purged"
     assert list(external.iterdir()) == []
 
 

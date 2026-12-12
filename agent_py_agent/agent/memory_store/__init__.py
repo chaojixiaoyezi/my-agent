@@ -10,7 +10,7 @@ remote sync、compact、embedding index，但不要和普通配置或 prompt 混
 # LLM: This package facade exposes canonical Memory repositories only; it must not recreate legacy learning or gate aliases.
 # 模块用途: 汇总长期事实、Daily、Recall、Migration 与 Retention 的稳定公开导入入口。
 
-from .daily import DailyMemoryEvent, append_daily_memory_event, daily_memory_path
+from .daily import DailyMemoryEvent, daily_memory_path
 from .jsonl import JsonlMemory, MemoryRecord, MemorySubjectConflict
 from .migration import (
     MEMORY_MIGRATION_SCHEMA_VERSION,
@@ -51,7 +51,6 @@ __all__ = [
     "MemoryRetentionService",
     "MemorySubjectConflict",
     "RETENTION_SCHEMA_VERSION",
-    "append_daily_memory_event",
     "daily_memory_path",
     "formal_recall_suppressed",
     "hot_memory_records",

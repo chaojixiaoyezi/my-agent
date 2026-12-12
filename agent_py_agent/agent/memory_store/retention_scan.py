@@ -4634,14 +4634,6 @@ def _extraction_generation(material: tuple) -> str:
     return hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
 
 
-def curator_extraction_enabled(home: object, config: object) -> bool | None:
-    from ..settings.live_switches import refresh_live_config
-
-    refresh_live_config(config)
-    state = read_live_extraction_switch(home, config).state
-    return None if state == "unknown" else state == "enabled"
-
-
 # LLM: 排除名单读不出时不当作排除，交探查结果决定。
 # 函数用途: 读出本轮判断过期会话是否已被后台整理读完所需的材料，同一轮只读一次。
 def _curator_retention_facts(context: _RetentionScanContext) -> tuple:
@@ -5071,11 +5063,6 @@ class _WakeFamilyIndex:
             errors.extend(unreadable)
             paths.extend(owners.get(thread_id, ()))
         return paths
-
-
-# 函数用途: 收集一个会话在唤醒队列下的全部文件，供会话删除一起清理；只读文件，不删除。
-def _thread_wake_files(wake_root: Path, thread_id: str, errors: list[MemoryRetentionError]) -> list[Path]:
-    return _WakeFamilyIndex(wake_root).wake_files(thread_id, errors)
 
 
 # 函数用途: 读取目录的代次指纹；目录缺失或不可读时返回 None，调用方每次按原 glob 重新列举。

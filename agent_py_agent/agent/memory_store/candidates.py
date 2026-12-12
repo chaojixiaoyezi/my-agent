@@ -28,7 +28,6 @@ from typing import Any
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
-    read_jsonl_objects_report,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
@@ -234,8 +233,6 @@ _CANDIDATE_LOAD_CACHE: OrderedDict[
     str, tuple[tuple[int, int, int, int], str, tuple[MemoryCandidate, ...], dict[str, MemoryCandidate], int]
 ] = OrderedDict()
 _CANDIDATE_LOAD_CACHE_LOCK = threading.Lock()
-# 旧注入点仅在显式替换时接管冷读；正常路径保持M1同FD流式解析。
-_DEFAULT_JSONL_READER = read_jsonl_objects_report
 
 
 # LLM: 四元内容身份之外以ctime检测探测/解析窗口内改写；错误不在这里吞成健康空候选。
@@ -957,16 +954,6 @@ class CandidateService:
                                            "now": utc_now_iso()}} if hashes else {}
                 _write_candidates_unlocked(self.path, rows, admission=admission, **cold)
             return tuple(results)
-
-    # LLM: 仅合并候选批准与默认落点，不授予正式发布权限；snapshot CAS及原状态机/配额/锁仍由transition执行。
-    # 函数用途: 给自动晋升调用者提供一次写盘的准备入口，代替补落点后再次批准。
-    def prepare_automatic_promotion(self, candidate_id: str | MemoryCandidate, *, reviewer: str,
-                                    reason: str = "") -> MemoryCandidate:
-        from .candidate_models import effective_promotion_target
-
-        expected = candidate_id if isinstance(candidate_id, MemoryCandidate) else self.get(candidate_id)
-        target = effective_promotion_target(expected.promotion_target, expected.origin, expected.candidate_type)
-        return self.transition(expected, "approved", reviewer=reviewer, review_note=reason, promotion_target=target)
 
     # LLM: 在所有正式锁释放后按完整快照CAS记履约退避；不覆盖并发批准、拒绝或成功终态。
     # 函数用途: 把暂时提交失败留在唯一候选账本，保留证据供后续安全重试。
@@ -2336,15 +2323,6 @@ def _parse_candidate_ledger(path: Path, *, project=None):
     try:
         descriptor = open_readonly_file_beneath(path.parent, (path.name,))
         with os.fdopen(descriptor, "r", encoding="utf-8", newline="") as stream:
-            if read_jsonl_objects_report is not _DEFAULT_JSONL_READER:
-                from ._candidate_read_compat import read_candidate_override
-
-                records, checksum = read_candidate_override(path, stream, read_jsonl_objects_report, _parse_candidate_line)
-                if len({row.candidate_id for row in records}) != len(records):
-                    raise CandidateStoreCorruptError("candidate ledger contains duplicate candidate_id")
-                probe = ((stamp, checksum) if checksum is not None and stamp is not None
-                         and stamp[1] <= _CANDIDATE_LOAD_CACHE_MAX_BYTES and _candidate_load_stamp(path) == stamp else None)
-                return probe, records if project is None else list(map(project, records))
             for line_no, raw in enumerate(stream, start=1):
                 digest.update(raw.encode("utf-8"))
                 if not raw.strip():

@@ -136,13 +136,6 @@ def daily_memory_path(daily_dir: str | Path, *, day: date | str | None = None) -
     return Path(daily_dir) / f"{day_key}.jsonl"
 
 
-# LLM: 兼容的函数入口仍委托唯一 Store；不得恢复裸 append 或旧 refs schema。
-# 函数用途: 提交 daily 事件并返回实际分片路径。
-def append_daily_memory_event(daily_dir: str | Path, event: DailyMemoryEvent) -> Path:
-    committed = DailyMemoryStore(daily_dir).append(event)
-    return daily_memory_path(daily_dir, day=committed.created_at[:10])
-
-
 # LLM: 稳定 ID 只取来源身份和事件内容；curator run、提取时间与 previous/sequence
 # 都不参与，因此失败重放或进程重启仍命中同一事件。
 # 函数用途: 为未显式分配 ID 的宿主事件生成重放稳定编号。
@@ -470,7 +463,6 @@ __all__ = [
     "DailyMemoryEvent",
     "DailyMemoryStore",
     "DailyMemoryStoreCorruptError",
-    "append_daily_memory_event",
     "daily_memory_path",
     "merge_daily_events",
     "stable_daily_event_id",

@@ -8,7 +8,7 @@ import math
 import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -972,8 +972,3 @@ def run_user_profile_dream_if_due(
         **consolidation_facts,
         "expired_thread_prefixes": expired_thread_prefixes,
     }
-
-
-def plan_report_dict(plan: UserProfileConsolidationPlan) -> dict[str, object]:
-    """Serialize consolidation plan summary for audit/testing inspection."""
-    return asdict(plan)

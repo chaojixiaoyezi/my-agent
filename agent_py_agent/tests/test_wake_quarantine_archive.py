@@ -33,7 +33,7 @@ from agent_py_agent.agent.conversation.wake_poison import (
     WakeAttemptVerdict,
     ledger_corrupt_decision,
 )
-from agent_py_agent.agent.memory_store.retention_scan import _thread_wake_files
+from agent_py_agent.agent.memory_store.retention_scan import _WakeFamilyIndex
 
 BUG = WakeAttemptVerdict(WAKE_VERDICT_FAILURE, "error:SKILL_TASK_BINDING_INVALID")
 DAY = 86400.0
@@ -199,6 +199,6 @@ def test_ledger_gc_reports_the_archive_and_retention_lists_archived_records(tmp_
     summary = store.gc_stale_ledger_records(now=QUARANTINED_AT + 15 * DAY)
 
     assert summary["archived_wake_quarantine"] == 2
-    files = _thread_wake_files(store.storage.wake_queue_dir, "thread-a", [])
+    files = _WakeFamilyIndex(store.storage.wake_queue_dir).wake_files("thread-a", [])
     assert store.storage.wake_quarantine_archive_path(mine.wake_signal_id) in files
     assert store.storage.wake_quarantine_archive_path(other.wake_signal_id) not in files
