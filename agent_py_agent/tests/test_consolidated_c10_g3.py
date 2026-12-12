@@ -105,7 +105,7 @@ from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import (
     StopInventoryBlocked,
     responsibility_digest,
 )
-from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
+from agent_py_agent.agent.gateway_parts.standalone_stop_writer import record_standalone_stop
 from agent_py_agent.agent.gateway_parts.stream_approval import (
     StreamApproval,
     StreamApprovalRequestOptions,

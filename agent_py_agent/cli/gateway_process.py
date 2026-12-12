@@ -102,7 +102,7 @@ from ..agent.gateway_parts.restart_service import (
     restart_startup_timing,
 )
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
-from ..agent.gateway_parts.standalone_stop import record_standalone_stop
+from ..agent.gateway_parts.standalone_stop_writer import record_standalone_stop
 
 # LLM: 就绪判据只有一份实现，位于 agent.gateway_parts.status_rendering：state/heartbeat 任一匹配 PID、
 #   且记录属于本次 spawn 的那一代（not_before − 容差）、且 status=running 才算就绪。这里只导入转发，

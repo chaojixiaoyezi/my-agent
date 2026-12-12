@@ -2442,8 +2442,8 @@ agent_py_agent/
 本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/standalone_stop_facts.py # 停机读写共用的版本与正常终止类型
-|-- agent_py_agent/agent/gateway_parts/standalone_stop.py # 原Count0正常停止writer的版本化真实来源
+|-- agent_py_agent/agent/gateway_parts/standalone_stop.py # 停机读写共用的版本与正常终止类型
+|-- agent_py_agent/agent/gateway_parts/standalone_stop_writer.py # 原Count0正常停止writer的版本化真实来源
 |-- agent_py_agent/agent/gateway_parts/standalone_inventory.py # 规范owner/会话/native的无恢复读取组合
 |-- agent_py_agent/agent/gateway_parts/standalone_runtime_inventory.py # 原ro事务的完整规范责任行/ref摘要
 `-- agent_py_agent/tests/test_gateway_standalone_migration.py # 历史/native/future贯通与必要硬拒绝

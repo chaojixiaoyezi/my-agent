@@ -16,10 +16,13 @@ import pytest
         from agent_py_agent.agent.plugin_host.action_specs_v2_portal import portal_v2_action_specs
         assert any(s.name == "monitors.delivery.update" for s in portal_v2_action_specs())
     """),
-    ("gateway_parts.standalone_stop", """
+    ("gateway_parts.standalone_inventory", """
         from pathlib import Path
         from types import SimpleNamespace
         from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+        from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
+        assert STANDALONE_STOP_SCHEMA == "gateway_standalone_stop.v1"
+        assert "agent_py_agent.agent.gateway_parts.standalone_stop_writer" not in sys.modules
         try:
             with gateway_lock_retirement_scope(SimpleNamespace(root=Path.cwd()), None):
                 raise AssertionError

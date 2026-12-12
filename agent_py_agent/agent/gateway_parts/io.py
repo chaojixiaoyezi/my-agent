@@ -51,7 +51,7 @@ from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .paths import GatewayPaths, gateway_paths_from_root
-from .standalone_stop_facts import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
+from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
 try:
     import fcntl

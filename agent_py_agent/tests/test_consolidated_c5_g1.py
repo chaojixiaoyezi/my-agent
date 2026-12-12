@@ -63,7 +63,7 @@ from agent_py_agent.agent.gateway_parts import (
     standalone_inventory as inventory,
 )
 from agent_py_agent.agent.gateway_parts import (
-    standalone_stop as stop,
+    standalone_stop_writer as stop,
 )
 from agent_py_agent.agent.gateway_parts.business_api_v13 import V13Call
 from agent_py_agent.agent.gateway_parts.command_stream_protocol import command_approval_path
@@ -75,7 +75,7 @@ from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_l
 from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import (
     StopInventoryBlocked,
 )
-from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
+from agent_py_agent.agent.gateway_parts.standalone_stop_writer import record_standalone_stop
 from agent_py_agent.agent.local_storage.tool_operations import (
     ToolOperationClaimRequest,
     ToolOperationCompletionRequest,

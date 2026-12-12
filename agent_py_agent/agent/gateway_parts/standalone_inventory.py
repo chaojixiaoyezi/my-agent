@@ -53,7 +53,7 @@ from .standalone_runtime_inventory import (
     responsibility_digest,
     runtime_responsibility_snapshot,
 )
-from .standalone_stop_facts import NORMAL_STOP_KINDS
+from .standalone_stop import NORMAL_STOP_KINDS
 
 
 # LLM: 目录遍历只持原root的FD链；失败关闭，调用方负责关闭成功返回的描述符。
