@@ -23,11 +23,6 @@ from agent_py_agent.agent.assets.monitor_adapter import (
     get_monitor_descriptor,
     list_monitor_descriptors,
 )
-from agent_py_agent.agent.assets.revision_history import (
-    latest_version,
-    record_compat_edge,
-    record_version,
-)
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,

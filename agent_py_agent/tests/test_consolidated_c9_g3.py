@@ -350,8 +350,6 @@ def descriptor(asset_id='demo', *, metadata=None):
     return AssetDescriptor(asset_id, 'script', asset_id, metadata=metadata or {})
 
 
-# LLM: 版本断言来自W1公开读取口，不将返回revision误当发布版本。
-# 函数用途: 验证首存、空白保存及实质变更的两个计数。
 def test_global_admin_save_is_not_owner_history(tmp_path):
     store = ScriptStore.for_global_admin(tmp_path)
     store.save_script(descriptor(), 'pass\n')

@@ -9,11 +9,9 @@ from agent_py_agent.agent.assets.descriptor import (
 from agent_py_agent.agent.assets.descriptor import (
     execution_definition_ref,
 )
-from agent_py_agent.agent.assets.revision_history import get_version
 from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 from agent_py_agent.agent.workflows.business_scope import WorkflowScopeService
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.pinned_definitions import resolve_definition
 from agent_py_agent.tests.test_business_v12_background_scheduling import (  # noqa: F401
     call,
     native,
@@ -110,15 +108,12 @@ def test_existing_frozen_version_and_history_pin_are_not_upgraded(tmp_path):
     old = WorkflowDefinition.from_any(definition())
     with store._locked():
         legacy = store._save(old)  # fixture：已有v1资产，绕过新的正式登记边界。
-    old_version = get_version(tmp_path, 'workflow', 'output-version', 1)
     old_ref = execution_definition_ref(legacy.to_dict(), kind='workflow')
-    frozen, _ = resolve_definition(tmp_path, 'output-version', 1)
+    frozen = legacy.to_dict()
     current = store.save_workflow(definition(), expected_revision=legacy.descriptor.revision)
     assert current.descriptor.metadata[KEY] == 2
     assert execution_definition_ref(current.to_dict(), kind='workflow') != old_ref
-    again, _ = resolve_definition(tmp_path, 'output-version', 1)
-    assert frozen == again and execution_definition_ref(again, kind='workflow') == old_ref
-    assert get_version(tmp_path, 'workflow', 'output-version', 1) == old_version
+    assert execution_definition_ref(frozen, kind='workflow') == old_ref
     assert run(tmp_path, frozen, {'unrelated': 1})[0].status == 'succeeded'
     assert run(tmp_path, current.to_dict(), {'unrelated': 1})[0].status == 'failed'
 

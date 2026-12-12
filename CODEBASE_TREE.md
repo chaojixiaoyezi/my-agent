@@ -2294,9 +2294,7 @@ agent_py_agent/
 |   |   |-- mutation_ledger.py # 回合内代码变更与成功执行身份账，收口时冻结已执行字节
 |   |   |-- pitfalls.py # 按资产 ID 维护已知陷阱侧账本，不修改描述符或发布版本
 |   |   |-- revision_history.py # Owner 资产内容寻址快照、不可变发布历史及可修复索引
-|   |   |-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据
-|   |   |-- version_diff.py # 从不可变历史快照生成有界差异和确定性摘要，不执行资产
-|   |   `-- version_hook.py # 资产提交和删除后的历史旁账回调，不改变原 canonical 事务语义
+|   |   `-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据
 |   |-- capability/
 |   |   |-- asset_evolution.py # 后台资产演进服务与确定性分类路由，发布依据结构化证据
 |   |   |-- asset_evolution_replay.py # 候选依赖回放闸，原始输入只用于临时 stage，回执不携快照正文

@@ -438,7 +438,6 @@ def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monk
     def forbidden(*args):
         pytest.fail("a prompt badge must not read or repair asset history or open the asset itself")
 
-    monkeypatch.setattr(monitor_adapter, "latest_version", forbidden)
     monkeypatch.setattr(ScriptStore, "get_script", forbidden)
     calls = []
     original = wa._read_lock

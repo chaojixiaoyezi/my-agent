@@ -1,21 +1,13 @@
 # LLM: WF-05 (持久化通知与无人值守告警) 及 WF-06 (定义锁细化与脚本缺失恢复) 综合回归测试。
-# 模块用途: 验证 notification 节点、无人值守失败告警、动态资源锁细化、并发无阻塞以及 version_hook 缺失脚本依赖的优雅处理。
+# 模块用途: 验证 notification 节点、无人值守失败告警、动态资源锁细化及并发无阻塞。
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
-
-import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import (
-    latest_version,
-    pending_publication,
-)
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
     WorkflowStepSpec,
@@ -371,68 +363,6 @@ def test_scripts_tool_effective_resource_scopes_narrowing():
     assert tool.effective_resource_scopes({"action": "save"}, None, Path("/tmp")) == ("script:create",)
 
 
-
-
-# ==============================================================================
-# version_hook.py Fix Tests: Missing Referenced script_id
-# ==============================================================================
-
-def test_version_hook_missing_referenced_script_id_does_not_fail(tmp_path: Path):
-    """When a workflow step references a script_id missing from ScriptStore,
-
-    version_hook cleanly retains publication debt without deadlocking per-workflow locks.
-    """
-    owner_home = tmp_path / "owner"
-    owner_home.mkdir()
-
-    store = WorkflowStore(owner_home)
-    definition = WorkflowDefinition(
-        AssetDescriptor("test-flow", "workflow", "测试缺失脚本引用的工作流"),
-        (
-            WorkflowStepSpec("step1", "第一步", "deterministic_script", script_id="synthetic-never-run-script"),
-        ),
-    )
-
-    # Save the workflow definition succeeds without deadlocking
-    saved = store.save_workflow(definition)
-    assert saved.descriptor.id == "test-flow"
-
-    # Forward reference script is not yet published, so version publication stays pending
-    latest = latest_version(owner_home, "workflow", "test-flow")
-    assert latest is None
-
-    # Verify that pending publication debt was retained with error_code
-    pending = pending_publication(owner_home, "workflow", "test-flow")
-    assert pending is not None
-    assert pending["snapshot"]["error_code"] == "TOOL_EXECUTION_FAILED"
-
-
-def test_version_hook_genuine_script_pins_correctly_when_present(tmp_path: Path):
-    """When referenced script exists in ScriptStore, version_hook pins its exact version."""
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-
-    owner_home = tmp_path / "owner"
-    owner_home.mkdir()
-
-    script_store = ScriptStore(owner_home)
-    script_desc = AssetDescriptor("real-script", "script", "真实脚本")
-    script_store.save_script(script_desc, "print('hello')", entrypoint="main.py", interpreter="python3")
-
-    wf_store = WorkflowStore(owner_home)
-    wf_def = WorkflowDefinition(
-        AssetDescriptor("test-wf-real", "workflow", "测试真实脚本"),
-        (
-            WorkflowStepSpec("step1", "执行", "deterministic_script", script_id="real-script"),
-        ),
-    )
-    wf_store.save_workflow(wf_def)
-
-    latest = latest_version(owner_home, "workflow", "test-wf-real")
-    assert latest is not None
-    pins = latest.get("pins", {}).get("scripts", {})
-    assert "real-script" in pins
-    assert "version" in pins["real-script"]
-    assert "code_sha256" in pins["real-script"]
 
 
 def test_workflow_engine_executes_notification_step_formal_run(tmp_path: Path):

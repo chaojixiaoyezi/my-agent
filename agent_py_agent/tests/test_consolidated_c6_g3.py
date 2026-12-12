@@ -27,14 +27,7 @@ from agent_py_agent.agent.assets.monitor_adapter import (
 )
 from agent_py_agent.agent.assets.mutation_ledger import AssetMutationLedger, freeze_asset_mutations
 from agent_py_agent.agent.assets.pitfalls import read_known_pitfalls
-from agent_py_agent.agent.assets.revision_history import (
-    blob_get,
-    get_version,
-    latest_version,
-    list_versions,
-    record_version,
-    save_draft,
-)
+from agent_py_agent.agent.assets.revision_history import blob_get
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
