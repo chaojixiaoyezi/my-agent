@@ -663,7 +663,9 @@ class RoundSupervision:
                     _AttentionWake(key).publish(self.agent.scheduler_service)
                 else:
                     run = repo.get_active_run(key, include_clock=False)
-                    if run and run.get('status') in ('running', 'waiting'):
+                    if run and run.get('status') == 'queued':
+                        repo.observe_queued_pickup(key, now)
+                    elif run and run.get('status') in ('running', 'waiting'):
                         if not run.get('cancel_requested_at'):
                             try:
                                 if wake_index_ready is None:
@@ -682,7 +684,8 @@ class RoundSupervision:
             except (SchedulerNotFoundError, SchedulerConflictError):
                 continue
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
-                if kind == 'run' and (current := repo.get_active_run(key, include_clock=False)):
+                if (kind == 'run' and (current := repo.get_active_run(key, include_clock=False))
+                        and current.get('status') in ('running', 'waiting')):
                     watch = current.get('watchdog') or {}
                     repo.update_round_check(current, watchdog.defer_read(watch, now, exc))
                 _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED kind=%s reason=%s', kind, type(exc).__name__)

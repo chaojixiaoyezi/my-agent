@@ -3437,6 +3437,30 @@ def _is_scheduler_attention_wake(signal: WakeSignal) -> bool:
             and metadata.get(ATTENTION_DELIVERY_WAKE_FIELD) is True)
 
 
+def _due_wake_waits_for_user_turn(scheduler, signal, current):
+    # 前台回合占用会话时，先领调度租约只会反复写入、释放同一轮。
+    # 这里只做让行提示，真正执行仍须经过两层持久领取。
+    if (not _is_scheduler_wake_signal(signal) or _is_scheduler_attention_wake(signal)
+            or not user_input_turn_on_lane(scheduler.store, signal.thread_id)
+            or cached_owner_delivery(signal) is not None):
+        return False
+    metadata = signal.metadata or {}
+    if not signal.root_task_id or metadata.get("scheduler_run_id") != signal.root_task_id:
+        return False
+    repo = getattr(scheduler.scheduler_service, "repository", None)
+    if repo is None:
+        return False
+    from ..scheduler.policy import queue_expired
+
+    run = repo.get_active_run(signal.root_task_id, include_clock=False)
+    return bool(run and run["status"] == "queued" and run["trigger"] == "due"
+                and run["job_id"] == metadata.get("scheduler_job_id")
+                and run["thread_id"] == signal.thread_id and run["wake_signal_id"] == signal.wake_signal_id
+                and not run.get("started_at") and not run.get("cancel_requested_at")
+                and not queue_expired(run, current)
+                and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id))
+
+
 # LLM: pending wake 的 runnable limit 必须在 recovery-block 过滤后计算，且被
 # unknown 挡住的信号不可标 handled 或 attempted。
 # 函数用途: 消费本轮可运行的 durable wake，并保留等待恢复的旧信号。
@@ -3562,6 +3586,8 @@ def _skip_pending_wake_signal(
     if current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0):
         return True
     if signal.wake_signal_id in handled or signal.wake_signal_id in attempted:
+        return True
+    if _due_wake_waits_for_user_turn(scheduler, signal, current):
         return True
     # 持久的毒丸退避（与进程内 _wake_retry_after 取较晚者）；顺带补记上次在途进程已死的尝试、到上限的结案。
     if wake_attempt_deferred(scheduler, signal, current):
@@ -4371,6 +4397,7 @@ def _wake_waits_this_tick(scheduler: BackgroundMainAgentScheduler, signal: WakeS
         (signal.reason not in {'task_input_resolved', 'incoming_channel_message', 'session_message'} and task_has_waiting_input(scheduler.runtime.agent, signal.root_task_id))
         or current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0)
         or wake_attempt_waiting(scheduler, signal, current)
+        or _due_wake_waits_for_user_turn(scheduler, signal, current)
         or _successful_completion_waiting_for_batch(scheduler, signal, current)
     )
 
