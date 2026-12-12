@@ -54,7 +54,6 @@ def _memory_record_from_obj(obj: dict) -> MemoryRecord | None:
         return None
 
 from ._jsonl_indexing import JsonlMemoryIndexMixin
-from .generation_manifest import MemoryPolicyV2
 from .operations import (
     append_memory_operation_events,
     append_memory_purge_event,
@@ -180,10 +179,6 @@ def _projection_quota(admission):
                         staging_bytes=0 if append else size, reclaimable=True)
 
     return {"admit": admit}
-
-
-# LLM: 仅保留旧调用方导入名；20k现在是默认热工作集预算，不再作为正式写入拒绝条件。
-MEMORY_LIBRARY_WRITE_CAP_CHARS = MemoryPolicyV2().active_library_max_chars
 
 
 # LLM: 历史调用方仍导入此异常；新正式写链永不抛出，避免跨席位导入断裂。
@@ -534,11 +529,6 @@ class _JsonlMemoryIdentityMixin:
 # LLM: C原quota与formal锁跨业务仍在Root外，成功比较清旧pending，正式/索引/候选责任顺序保持。
 # 类用途: 提交原批量记忆事实并保原删除清理partial。
 class _JsonlMemoryMutationMixin:
-    # LLM: 删除证据仍来自同一精确墓碑；布尔入口保留兼容，不能用其它来源或版本补证。
-    # 函数用途: 判断指定正式删除是否已提交。
-    def has_committed_removal(self, entry_id: str, prior_version: int | None, source: str) -> bool:
-        return self.committed_removal_hashes(entry_id, prior_version, source) is not None
-
     # LLM: JSONL是唯一权威；None表示不匹配，空tuple表示旧墓碑无历史计划，不重放正式写入。
     # 函数用途: 为删除中断恢复读取精确墓碑上的持久历史hash集合。
     def committed_removal_hashes(self, entry_id: str, prior_version: int | None, source: str) -> tuple[str, ...] | None:
@@ -908,11 +898,6 @@ class _JsonlMemorySearchMixin:
             if current is not None and current.content == record.content:
                 records.append(current)
         return records, ""
-
-    # LLM: 只要记录、不关心降级原因的调用方用它（契约同 _semantic_records_report 的第一个返回值）。
-    # 函数用途: 返回经过正式 JSONL 二次核验的语义检索结果。
-    def _semantic_records(self, query: str, top_k: int) -> list[MemoryRecord]:
-        return self._semantic_records_report(query, top_k)[0]
 
     # LLM: 短formal锁绑定初始快照与四个控制文件指纹，锁外嵌入/向量检索；返回前同锁核漂移及记访问。
     #   无漂移直接复用；漂移最多加一次原预算的有界重读，刷新融合候选的正文/版本，未覆盖项宁可丢弃，不all。

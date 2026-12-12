@@ -51,11 +51,6 @@ def _archive_work_state(restore_refs: dict[str, Any], scope: dict[str, Any]) -> 
     }
 
 
-def _archive_records(restore_refs: dict[str, Any], scope: dict[str, Any]) -> list[dict[str, Any]]:
-    records, _load_errors = _archive_records_report(restore_refs, scope)
-    return records
-
-
 def _archive_records_report(restore_refs: dict[str, Any], scope: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
     refs = restore_refs.get("source_refs", {}) if isinstance(restore_refs.get("source_refs"), dict) else {}
     archive_refs = refs.get("archive_files", []) if isinstance(refs.get("archive_files"), list) else []
@@ -140,11 +135,6 @@ def _archive_task_refs(records: list[dict[str, Any]]) -> list[str]:
     return dedupe_strings(values)
 
 
-def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
-    records, _load_errors = _read_jsonl_dicts_report(path, context="compact_work_state.archive")
-    return records
-
-
 def _read_jsonl_dicts_report(path: Path, *, context: str) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
     if not path.exists():
         return [], [_load_error(path, FileNotFoundError(str(path)), context=context)]
@@ -164,11 +154,6 @@ def _read_jsonl_dicts_report(path: Path, *, context: str) -> tuple[list[dict[str
         if isinstance(payload, dict):
             records.append(payload)
     return records, load_errors
-
-
-def _read_json_dict(path: Path) -> dict[str, Any]:
-    payload, _load_error = _read_json_dict_report(path, context="compact_work_state.snapshot")
-    return payload
 
 
 def _read_json_dict_report(path: Path, *, context: str) -> tuple[dict[str, Any], dict[str, object] | None]:

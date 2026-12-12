@@ -57,26 +57,6 @@ def test_pad_and_fit_column_by_display_width() -> None:
 
 # ---------- 表格对齐 / 看板预览 集成 ----------
 
-def test_archive_table_columns_align_with_cjk() -> None:
-    from agent_py_agent.agent.memory_archive.query.rendering_adapter import (
-        format_archive_records_table,
-    )
-
-    records = [
-        {"created_at": "2026-06-21T10:00:00", "kind": "对话", "speaker": "用户",
-         "action": "写入", "status": "完成", "content_preview": "中文预览内容"},
-        {"created_at": "2026-06-21T10:00:01", "kind": "note", "speaker": "bot",
-         "action": "read", "status": "ok", "content_preview": "ascii preview"},
-    ]
-    out = format_archive_records_table(records)
-    data_lines = [line for line in out.splitlines() if line.startswith("2026")]
-    assert len(data_lines) == 2
-    for line, preview in zip(data_lines, ["中文预览内容", "ascii preview"]):
-        idx = line.rfind(preview)
-        # preview 列前的固定区段:20+1+14+1+12+1+10+1+8+1 = 69 显示列,两行(CJK/ASCII)都对齐到此
-        assert display_width(line[:idx]) == 69
-
-
 def test_board_goal_preview_display_budget_and_grapheme_safe() -> None:
     from agent_py_agent.cli._board import _BOARD_GOAL_PREVIEW_CHARS, _goal_preview
 

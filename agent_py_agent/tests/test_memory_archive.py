@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import tempfile
-from datetime import date
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,6 @@ from agent_py_agent.agent.memory_archive import (
     RawMemoryEvent,
     append_raw_event,
     append_snapshot,
-    enforce_retention,
     estimate_tokens,
 )
 
@@ -123,57 +121,6 @@ def test_append_raw_event_readback_failure_is_reported(monkeypatch, tmp_path):
 
     with pytest.raises(archive_storage.MemoryArchiveError, match="readback payload mismatch"):
         archive_storage.append_raw_event(tmp_path, _demo_raw_event())
-
-
-def test_retention_seven_days_deletes_old_hook_files_only():
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        hook_dir = root / "memory" / "hooks"
-        raw_dir = root / "audit"
-        hook_dir.mkdir(parents=True)
-        raw_dir.mkdir(parents=True)
-        old_hook = hook_dir / "2026-04-20.jsonl"
-        kept_boundary_hook = hook_dir / "2026-04-24.jsonl"
-        kept_today_hook = hook_dir / "2026-04-30.jsonl"
-        raw_file = raw_dir / "2026-04-20.jsonl"
-        for path in [old_hook, kept_boundary_hook, kept_today_hook, raw_file]:
-            path.write_text("{}\n", encoding="utf-8")
-
-        deleted = enforce_retention(root, 7, today=date(2026, 4, 30))
-
-        assert deleted == [old_hook]
-        assert not old_hook.exists()
-        assert kept_boundary_hook.exists()
-        assert kept_today_hook.exists()
-        assert raw_file.exists()
-
-
-def test_retention_zero_keeps_all_hook_files():
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        hook_dir = root / "memory" / "hooks"
-        hook_dir.mkdir(parents=True)
-        old_hook = hook_dir / "2026-04-01.jsonl"
-        old_hook.write_text("{}\n", encoding="utf-8")
-
-        deleted = enforce_retention(root, 0, today="2026-04-30")
-
-        assert deleted == []
-        assert old_hook.exists()
-
-
-def test_invalid_retention_is_safe_and_does_not_delete():
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        hook_dir = root / "memory" / "hooks"
-        hook_dir.mkdir(parents=True)
-        old_hook = hook_dir / "2026-04-01.jsonl"
-        old_hook.write_text("{}\n", encoding="utf-8")
-
-        assert enforce_retention(root, "abcd", today="2026-04-30") == []
-        assert enforce_retention(root, -7, today="2026-04-30") == []
-        assert enforce_retention(root, None, today="2026-04-30") == []
-        assert old_hook.exists()
 
 
 def test_token_estimate_handles_mixed_language_and_tool_payload():

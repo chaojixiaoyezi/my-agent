@@ -10,13 +10,14 @@ import inspect
 import json
 from contextlib import ExitStack
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path, PurePath
 
 from ..common.json_io import locked_json_path
 from .candidate_ledger import candidate_records_directory
+from .candidate_models import normalize_utc_now
 from .candidates import CandidateService
-from .jsonl import JsonlMemory, MemoryRecord
+from .jsonl import JsonlMemory
 from .retention_apply import execute_retention_plan, record_retention_report
 from .retention_models import (
     MEMORY_RETENTION_POLICY_MISSING,
@@ -128,7 +129,7 @@ class MemoryRetentionService:
             home=self.home,
             candidates=self.candidates,
             conversation_roots=self.conversation_roots,
-            now=_normalize_now(now),
+            now=normalize_utc_now(now),
             scan_budget=scan_budget,
             scan_cursor=scan_cursor,
             config=self.config,
@@ -142,7 +143,7 @@ class MemoryRetentionService:
     # 函数用途: 应用当前时刻重新验证出的 retention 计划，坏的那一棵单独保护。
     def apply(self, *, now: datetime | None = None, commit_transition=None, expected_policy_fingerprint=None,
               scan_budget: bool = True) -> MemoryRetentionReport:
-        current = _normalize_now(now)
+        current = normalize_utc_now(now)
         from . import retention_scan_budget as budgets
 
         lock_anchor = _retention_lock_anchor(self.home)
@@ -209,27 +210,6 @@ class MemoryRetentionService:
         )
         return replace(report, scan_cursor=cursor, scan_partial=report.scan_partial or partial,
                        errors=(*report.errors, *errors))
-
-    # LLM: 正式长期记忆删除只按稳定 entry_id/version 调 JsonlMemory 权威链；不得重写 ConversationStore。
-    # 函数用途: 硬删除一条正式长期记忆并触发正文、索引、候选 redaction、tombstone 和 ops 清理。
-    def hard_delete_long_term(
-        self,
-        entry_id: str,
-        *,
-        expected_version: int,
-        source: str = "memory-retention-admin",
-    ) -> MemoryRecord:
-        if self.long_term is None:
-            raise RuntimeError("long-term repository is required for hard delete")
-        target = str(entry_id or "").strip()
-        if not target:
-            raise ValueError("entry_id is required")
-        return self.long_term.remove(
-            target,
-            source=str(source or "memory-retention-admin"),
-            expected_version=int(expected_version),
-        )
-
 
 # LLM: 旧函数名只委托唯一 v2 Service，不保留旧 policy key、scanner 或 executor；有 config 时透传，
 #   同一 owner 配置下 dry-run 与 apply 对后台提取开关的判断一致。
@@ -301,16 +281,6 @@ def continue_candidate_node_retention(home, *, now, config, policy_fingerprint) 
             "progress": hashlib.sha256(checkpoint.encode("utf-8")).hexdigest(),
             "errors": [error.error_code for error in errors],
         }
-
-
-# LLM: naive datetime 仅供测试并按 UTC 解释，避免本地时区让保留 cutoff 漂移。
-# 函数用途: 规范 plan/apply 共用当前时间。
-def _normalize_now(value: datetime | None) -> datetime:
-    if value is None:
-        return datetime.now(timezone.utc)
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 # LLM: 只有"读不懂策略本身"才是整份拒绝的理由；单棵任务的坏状态属于可隔离错误。

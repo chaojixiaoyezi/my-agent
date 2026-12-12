@@ -40,7 +40,6 @@ from agent_py_agent.agent.tooling.runtime_contracts import (
     ProviderToolCapability,
     ToolCall,
     ToolProtocolSnapshot,
-    ToolResult,
 )
 from agent_py_agent.tests._tool_runtime_harness import (
     execute_canonical_test_call,
@@ -884,7 +883,10 @@ def test_f2_takeover_mid_execution_blocks_stale_success(tmp_path):
     assert ops[0]["status"] == "UNKNOWN"
     mutations = _mutation_rows(repo)
     assert mutations == []
-    assert repo.publishes_for_attempt(attempt_id) == []  # 旧 attempt 不得 publish
+    with repo._runtime_connection() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM publish_operations WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone() is None  # 旧 attempt 不得 publish
 
     # sibling AgentRun 不受影响：run-f2b 正常完成。
     snap_b = runtime_snapshot_for_tools({"takeover_write": tool}, run_id="run-f2b")
@@ -1397,7 +1399,6 @@ def test_same_attempt_parent_child_scopes_coexist(tmp_path):
     from agent_py_agent.agent.runtime_db.managed_operation_store import (
         RuntimeConflictError,
         _check_workspace_overlap_in_tx,
-        _insert_lock_in_tx,
     )
     from agent_py_agent.agent.tooling.tool_operation_coordinator import new_tool_operation_holder
 

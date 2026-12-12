@@ -27,15 +27,11 @@ import math
 import os
 import stat
 import time
-from datetime import date, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from ._storage_dates import (
-    _coerce_retention_days,
-    _coerce_today,
-    _date_from_filename,
     _date_key,
 )
 from .models import CompressionSnapshot, RawMemoryEvent
@@ -64,33 +60,6 @@ def compression_snapshot_file_for(root: str | Path, snapshot: CompressionSnapsho
 def raw_event_path_for(root: str | Path, created_at: str | int | float | None = None) -> Path:
 
     return Path(root) / "audit" / f"{_date_key(created_at)}.jsonl"
-
-
-def filter_snapshot_for_level(payload: dict[str, Any], level: int) -> dict[str, Any]:
-
-    level = max(0, min(3, level))
-    if level == 0:
-        return dict(payload)
-    result = dict(payload)
-    if level >= 1:
-        _clear_tool_parameter_previews(result)
-    if level >= 2:
-        result["user_intents"] = result.get("user_intents", [])[:1]
-        result["assistant_actions"] = result.get("assistant_actions", [])[:1]
-        result["decisions"] = []
-        result["open_questions"] = []
-    if level >= 3:
-        result["user_intents"] = []
-        result["assistant_actions"] = []
-        result["tool_calls"] = []
-        result["content"] = ""
-    return result
-
-
-def _clear_tool_parameter_previews(payload: dict[str, Any]) -> None:
-    for tc in payload.get("tool_calls", []):
-        if isinstance(tc, dict) and "parameters_preview" in tc:
-            tc["parameters_preview"] = ""
 
 
 def filter_raw_event_for_level(payload: dict[str, Any], level: int) -> dict[str, Any]:
@@ -246,30 +215,6 @@ def _verify_json_file_payload(path: Path, *, expected: dict[str, Any]) -> None:
 def _normalized_json(payload: dict[str, Any]) -> str:
     """Serialize JSON payloads into a canonical string for equality checks."""
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def enforce_retention(root: str | Path, retention_days: Any, today: date | str | None = None) -> list[Path]:
-
-    days = _coerce_retention_days(retention_days)
-    if days is None or days == 0:
-        return []
-
-    hook_dir = Path(root) / "memory" / "hooks"
-    if not hook_dir.exists():
-        return []
-
-    today_date = _coerce_today(today) or date.today()
-    cutoff = today_date - timedelta(days=days - 1)
-    deleted: list[Path] = []
-
-    for path in sorted(hook_dir.glob("*.jsonl")):
-        file_date = _date_from_filename(path)
-        if file_date is None or file_date >= cutoff:
-            continue
-        path.unlink()
-        deleted.append(path)
-
-    return deleted
 
 
 # LLM: None保原统计/递归，原callback逐chmod取得短门，遍历门外；不跟随链接、不把撤权计作权限失败。

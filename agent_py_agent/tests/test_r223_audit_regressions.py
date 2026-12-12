@@ -319,10 +319,10 @@ def test_semantic_runtime_failure_is_visible_and_recovery_clears_own_error(tmp_p
             raise OSError("offline")
         return [[1.0, 0.0] for _ in texts]
     memory = JsonlMemory(tmp_path / "memory.jsonl", embedder=SimpleNamespace(embed=embed))
-    memory._semantic_records("hello", 1)
+    memory._semantic_records_report("hello", 1)[0]
     assert memory.runtime_snapshot()["semantic_recall"]["errors"] == {"search": "OSError"}
     state["broken"] = False
-    memory._semantic_records("hello", 1)
+    memory._semantic_records_report("hello", 1)[0]
     assert memory.runtime_snapshot()["semantic_recall"]["state"] == "configured"
 
 

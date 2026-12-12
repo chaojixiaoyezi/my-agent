@@ -27,8 +27,8 @@ from agent_py_agent.agent.memory_store.candidate_models import (
     MemoryScope,
 )
 from agent_py_agent.agent.memory_store.candidates import CandidateService
+from agent_py_agent.agent.memory_store.generation_manifest import MemoryPolicyV2
 from agent_py_agent.agent.memory_store.jsonl import (
-    MEMORY_LIBRARY_WRITE_CAP_CHARS,
     JsonlMemory,
     MemoryRecord,
 )
@@ -87,7 +87,7 @@ def test_long_term_write_cap_accepts_growth_and_keeps_active_budget(tmp_path):
     memory.add_record(MemoryRecord(role="user", content="乙" * 2000, kind="fact"))
 
     assert sorted(record.content for record in memory.all()) == ["乙" * 2000, "甲" * 19000]
-    assert sum(len(record.content) for record in memory.active_records()) <= MEMORY_LIBRARY_WRITE_CAP_CHARS
+    assert sum(len(record.content) for record in memory.active_records()) <= MemoryPolicyV2().active_library_max_chars
 
 
 # LLM: 存量旧文件可能已超20k；新合同下增长与净缩减都经正式写链，不能再以帽拒绝清理前的写入。

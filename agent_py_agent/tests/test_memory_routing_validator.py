@@ -1,15 +1,10 @@
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from unittest.mock import patch
-
-import pytest
 
 from agent_py_agent.agent.common.value_parsing import dedupe_strings
 from agent_py_agent.agent.memory_routing.models import (
     MemoryPathResolution,
-    MemoryReadReceipt,
     MemoryRoute,
     MemoryRouteMatch,
 )
@@ -73,67 +68,6 @@ class TestMemoryRouteModel:
         route = MemoryRoute(route_id="r1", topic="t")
         assert route.authority_file() == ""
 
-    def test_memory_route_trigger_terms_keywords_only(self):
-        route = MemoryRoute(
-            route_id="r1",
-            topic="t",
-            trigger_keywords=["apple", "banana"],
-        )
-        assert route.trigger_terms() == ["apple", "banana"]
-
-    def test_memory_route_trigger_terms_related_terms_only(self):
-        route = MemoryRoute(
-            route_id="r1",
-            topic="t",
-            related_terms=["x", "y"],
-        )
-        assert route.trigger_terms() == ["x", "y"]
-
-    def test_memory_route_trigger_terms_combined(self):
-        route = MemoryRoute(
-            route_id="r1",
-            topic="t",
-            trigger_keywords=["kw1"],
-            related_terms=["related_term1"],
-        )
-        result = route.trigger_terms()
-        assert result == ["kw1", "related_term1"]
-
-    def test_memory_route_trigger_terms_deduplicates(self):
-        route = MemoryRoute(
-            route_id="r1",
-            topic="t",
-            trigger_keywords=["word"],
-            related_terms=["word"],
-        )
-        result = route.trigger_terms()
-        assert result == ["word"]
-
-    def test_memory_route_trigger_terms_strips_whitespace(self):
-        route = MemoryRoute(
-            route_id="r1",
-            topic="t",
-            trigger_keywords=["  spaced  "],
-            related_terms=["  trimmed  "],
-        )
-        result = route.trigger_terms()
-        assert "spaced" in result
-        assert "trimmed" in result
-
-    def test_memory_route_trigger_terms_empty(self):
-        route = MemoryRoute(route_id="r1", topic="t")
-        assert route.trigger_terms() == []
-
-    def test_memory_route_trigger_terms_preserves_order(self):
-        route = MemoryRoute(
-            route_id="r1",
-            topic="t",
-            trigger_keywords=["first", "second"],
-            related_terms=["third", "fourth"],
-        )
-        result = route.trigger_terms()
-        assert result == ["first", "second", "third", "fourth"]
-
 
 class TestMemoryRouteMatch:
     def test_memory_route_match_basic(self):
@@ -172,42 +106,6 @@ class TestMemoryPathResolution:
         assert resolution.mode == "strict"
         assert resolution.required_read_paths == ["path1.md"]
         assert resolution.candidate_paths == ["path2.md"]
-
-
-class TestMemoryReadReceipt:
-    def test_memory_read_receipt_basic(self):
-        receipt = MemoryReadReceipt(
-            route_id="r1",
-            authority_path="path.md",
-            status="read",
-        )
-        assert receipt.route_id == "r1"
-        assert receipt.authority_path == "path.md"
-        assert receipt.status == "read"
-        assert receipt.read_at == 0.0
-        assert receipt.error == ""
-
-    def test_memory_read_receipt_mark_now_sets_timestamp(self):
-        receipt = MemoryReadReceipt(
-            route_id="r1",
-            authority_path="path.md",
-            status="read",
-        )
-        assert receipt.read_at == 0.0
-        result = receipt.mark_now()
-        assert result is receipt
-        assert receipt.read_at > 0
-
-    def test_memory_read_receipt_mark_now_preserves_existing(self):
-        receipt = MemoryReadReceipt(
-            route_id="r1",
-            authority_path="path.md",
-            status="read",
-            read_at=12345.0,
-        )
-        result = receipt.mark_now()
-        assert result is receipt
-        assert receipt.read_at == 12345.0
 
 
 class TestDedupe:

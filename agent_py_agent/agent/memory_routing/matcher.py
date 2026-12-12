@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from ..common.text_norm import fold_key
 from ..common.value_parsing import dedupe_strings
-from .models import MemoryPathResolution, MemoryReadReceipt, MemoryRoute, MemoryRouteMatch
+from .models import MemoryPathResolution, MemoryRoute, MemoryRouteMatch
 
 if TYPE_CHECKING:
     from ..memory_store.recall import MemoryRecallScope
@@ -101,35 +101,6 @@ def resolve_required_paths(
         candidate_paths=selected_paths,
         matches=matches,
     )
-
-
-def build_read_receipt(
-    match: MemoryRouteMatch,
-    *,
-    params: ReadReceiptParams | None = None,
-    status: str = "planned",
-    content_hash: str = "",
-    elapsed_ms: float = 0.0,
-    error: str = "",
-) -> MemoryReadReceipt:
-    values = params or ReadReceiptParams(status, content_hash, elapsed_ms, error)
-    return MemoryReadReceipt(
-        route_id=match.route.route_id,
-        authority_path=match.route.authority_file(),
-        status=str(values.status),
-        reasons=match.reasons,
-        content_hash=str(values.content_hash),
-        elapsed_ms=float(values.elapsed_ms),
-        error=str(values.error),
-    ).mark_now()
-
-
-@dataclass(frozen=True)
-class ReadReceiptParams:
-    status: str = "planned"
-    content_hash: str = ""
-    elapsed_ms: float = 0.0
-    error: str = ""
 
 
 @dataclass(frozen=True)

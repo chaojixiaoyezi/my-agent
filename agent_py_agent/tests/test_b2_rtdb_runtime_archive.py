@@ -454,7 +454,8 @@ def test_runtime_migration_configured_calendar_and_size_rotation(owner, monkeypa
     for segment in view.segments:
         assert f"/archive/{period}/{bucket}/" in segment["relative_path"]
         assert segment["period"] == bucket and segment["bytes"] <= 1200
-        proof, error, _ = archive.verify_runtime_segment(home.owner_home_dir, segment)
+        proof, error, _, deferred = archive.verify_runtime_segment_slice(home.owner_home_dir, segment)
+        assert not deferred
         assert proof is not None and error is None
         archived.update(proof.members)
     assert sorted(archived.values()) == sorted(source)

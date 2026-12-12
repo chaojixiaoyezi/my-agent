@@ -39,6 +39,7 @@ from ..common.nofollow_fs import (
 from .candidate_models import (
     MemoryCandidate,
     normalize_lesson_asset_refs,
+    normalize_utc_now,
     normalized_validity_window,
     utc_now_iso,
 )
@@ -777,7 +778,7 @@ class LessonRepository:
         days = int(archive_days)
         if days < 0:
             raise ValueError(f"archive_days must be non-negative; actual={days}")
-        now_dt = _normalize_utc_datetime(now)
+        now_dt = normalize_utc_now(now)
         now_epoch = max(0.0, now_dt.timestamp())
         now_iso = now_dt.isoformat(timespec="seconds")
         cutoff_seconds = float(days * _LESSON_DAY_SECONDS)
@@ -1938,16 +1939,8 @@ def _canonical_scope_pair_safe(scope_type: str, scope_key: str) -> tuple[str, st
         return stype, skey
 
 
-def _normalize_utc_datetime(now: datetime | None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        return now.replace(tzinfo=timezone.utc)
-    return now.astimezone(timezone.utc)
-
-
 def _to_epoch(value: datetime) -> float:
-    return max(0.0, _normalize_utc_datetime(value).timestamp())
+    return max(0.0, normalize_utc_now(value).timestamp())
 
 
 def _parse_iso_epoch(value: object) -> float:

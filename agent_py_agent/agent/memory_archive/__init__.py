@@ -42,7 +42,7 @@ from .daily_ledger import (
     daily_events_path_for,
 )
 from .models import CompressionSnapshot, RawMemoryEvent
-from .resume_context import ResumeContextResult, build_auto_resume_context, has_resume_trigger
+from .resume_context import ResumeContextResult, build_auto_resume_context
 from .runtime import ArchiveRunTurnResult, archive_run_turn
 from .schema import (
     RUNTIME_MEMORY_SCHEMA_VERSION,
@@ -70,9 +70,7 @@ from .storage import (
     append_snapshot,
     compression_snapshot_dir,
     compression_snapshot_file_for,
-    enforce_retention,
     filter_raw_event_for_level,
-    filter_snapshot_for_level,
     raw_event_path_for,
     snapshot_path_for,
     write_compression_snapshot_file,
@@ -81,7 +79,6 @@ from .task_workspace import (
     EnsureSubagentTaskWorkspaceRequest,
     TaskWorkspacePaths,
     ensure_subagent_task_workspace,
-    task_workspace_path,
 )
 from .tokens import (
     TurnTokenUsage,
@@ -129,7 +126,6 @@ __all__ = [
     "apply_memory_compact",
     "append_subagent_task_event",
     "build_auto_resume_context",
-    "has_resume_trigger",
     "build_compact_continue_packet",
     "build_memory_compact_resume",
     "build_compact_action_guard",
@@ -139,13 +135,11 @@ __all__ = [
     "compression_snapshot_dir",
     "compression_snapshot_file_for",
     "daily_events_path_for",
-    "enforce_retention",
     "estimate_tokens",
     "externalize_tool_output_record",
     "agent_run_workspace_paths",
     "ensure_agent_run_workspace",
     "filter_raw_event_for_level",
-    "filter_snapshot_for_level",
     "on_before_compression",
     "query_memory_control_plane",
     "raw_event_path_for",
@@ -156,7 +150,6 @@ __all__ = [
     "ensure_subagent_task_workspace",
     "sync_artifact_manifests",
     "sync_shared_workspace",
-    "task_workspace_path",
     "token_ledger_dir",
     "write_compression_snapshot",
     "write_compression_snapshot_file",

@@ -6,7 +6,6 @@ from types import SimpleNamespace as NS
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.create_policy import create_task_attributes
-from agent_py_agent.agent.agent_core.runtime.loop_support import _budgeted_formal_memories
 from agent_py_agent.agent.capability.persona_repository import PersonaRepository
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import learning_source as ls
@@ -22,7 +21,7 @@ from agent_py_agent.agent.memory_store.curator import (
     _attach_learning_source,
     _fill_candidate_promotion_authority,
 )
-from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
+from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.memory_store.lessons import HotRuleRepository, LessonRepository
 from agent_py_agent.agent.memory_store.promotion import (
     ConversationMessageEvidenceVerifier,
@@ -212,7 +211,7 @@ def test_deleted_agreement_cannot_revive_from_stale_indexes(env, monkeypatch):
                  'content_hash': memory_content_hash(stale.content), 'operation_id': root['operation_id']}
     monkeypatch.setattr(MemoryReadIndex, 'query', lambda self, query, *, limit=64: (
         [stale_hit], {'status': 'complete', 'operation_id': root['operation_id']}))
-    monkeypatch.setattr(env.service.long_term, '_semantic_records', lambda *args: [stale])
+    monkeypatch.setattr(env.service.long_term, '_semantic_records_report', lambda *args, **kwargs: ([stale], ""))
     scope = MemoryRecallScope.from_runtime()
     assert env.service.long_term.search_scoped('提交核对', 5, lambda row: long_term_record_matches_scope(row, scope)) == []
     agent = NS(memory=env.service.long_term, memory_hot=env.service.hot, memory_lessons=env.service.lessons, config=NS(home_lesson_stale_caveat_days=7))

@@ -497,6 +497,10 @@ def _evict_hot_body_cache(path, stamp):
 # LLM: 复用规范2秒粗时钟窗口，mtime/ctime取较新者；窗口内文件和目录都做内容观察，窗口外只核元数据。
 # 函数用途: 取得来源代次；单次文件读取严格受256KiB上限约束。
 def source_stamp(path):
+    return _stamp_with_digest(path, _file_digest)
+
+
+def _stamp_with_digest(path, digest):
     if not isinstance(path, Path):
         path = Path(path)
     try:
@@ -509,7 +513,7 @@ def source_stamp(path):
         _evict_hot_body_cache(path, stamp)
         return stamp
     if stat.S_ISREG(info.st_mode):
-        return (*stamp, _file_digest(path, stamp))
+        return (*stamp, digest(path, stamp))
     if stat.S_ISDIR(info.st_mode):
         return (*stamp, _directory_digest(path, stamp))
     return stamp
@@ -518,22 +522,7 @@ def source_stamp(path):
 # LLM: 快照监测入口对大热源执行有界多片核验（最多1MiB），未完成全片核验时返回partial代次以阻断放行。
 # 函数用途: 为引用快照收集或复核来源代次。
 def _watched_source_stamp(path):
-    if not isinstance(path, Path):
-        path = Path(path)
-    try:
-        info = path.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        _cached_source_body(path, None)
-        return None
-    stamp = _metadata_stamp(info)
-    if _is_settled(stamp):
-        _evict_hot_body_cache(path, stamp)
-        return stamp
-    if stat.S_ISREG(info.st_mode):
-        return (*stamp, _verify_complete_file_digest(path, stamp))
-    if stat.S_ISDIR(info.st_mode):
-        return (*stamp, _directory_digest(path, stamp))
-    return stamp
+    return _stamp_with_digest(path, _verify_complete_file_digest)
 
 
 # LLM: 热转冷只在全部切片真实字节仍等于旧摘要时通过；未完成切片抛_PartialPinVerification等待下轮续验。
@@ -609,16 +598,6 @@ def watch_pin_source(path):
             elif not _matching_stamp(path, stamp, previous):
                 raise OSError("MEMORY_RETENTION_PIN_SOURCE_CHANGED")
         sources[path] = stamp
-
-
-# LLM: 仅重置本次扫描的观察集合，不重置current摘要预算；重试和目标重建共用该入口。
-# 函数用途: 丢弃失败尝试的旧来源并重新绑定owner与策略。
-def reset_watched_pin_sources(home):
-    sources = _SOURCES.get()
-    if isinstance(sources, dict):
-        sources.clear()
-        watch_pin_source(home.owner_home_dir)
-        watch_pin_source(home.owner_retention_json)
 
 
 # LLM: 仅在调用方已验证同inode非缩短的目标FD起点时使用，不解除读中变化或JSON损坏检查。

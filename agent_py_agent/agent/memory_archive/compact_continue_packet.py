@@ -17,6 +17,15 @@ from .compact_resume.focus import (
     resume_focus_payload,
 )
 from .compact_runtime_handoff import runtime_handoff_payload
+from .compact_state_run_intent import (
+    action_guard_payload,
+    compaction_state_payload,
+    desired_outputs_payload,
+    handoff_summary_payload,
+    optional_int,
+    positive_int,
+    tests_payload,
+)
 from .schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,
@@ -54,7 +63,7 @@ def build_compact_continue_packet(request: CompactContinuePacketRequest) -> dict
         "continue_mode": _continue_mode(guard),
         "automatic_tool_execution": "none",
         "work_state_snapshot": _work_state_payload(request.work_state, missing),
-        "guard": _guard_payload(guard),
+        "guard": action_guard_payload(guard),
         "recommended_read_paths": list(request.recommended_read_paths),
         "artifact_read_hints": artifact_read_hints_from_work_state(request.work_state),
         "pending_deferred_tool_calls": _pending_deferred_tool_calls_payload(
@@ -63,8 +72,8 @@ def build_compact_continue_packet(request: CompactContinuePacketRequest) -> dict
         "next_actions": action_first_actions(request.next_actions, request.work_state),
         "resume_focus": resume_focus_payload(request.work_state, request.next_actions),
         "main_context_bundle": _main_context_bundle_payload(request.main_context_bundle),
-        "compaction_state": _compaction_state_payload(request.compaction_state),
-        "handoff_summary": _handoff_summary_payload(request.compaction_state, request.handoff_summary),
+        "compaction_state": compaction_state_payload(request.compaction_state, positive_only=True),
+        "handoff_summary": handoff_summary_payload(request.compaction_state, request.handoff_summary),
         "semi_auto": _semi_auto_payload(request.handoff, missing, guard),
         "consistency_status": str(request.consistency.get("status", "")),
         "resume_instructions": _resume_instructions(guard),
@@ -119,9 +128,9 @@ def _work_state_payload(work_state: dict[str, Any], missing: list[str]) -> dict[
         "goal": str(work_state.get("goal") or ""),
         "current_phase": str(work_state.get("phase") or ""),
         "next_step": str(work_state.get("next_step") or ""),
-        "acceptance": _items_payload(work_state.get("acceptance")),
-        "constraints": _items_payload(work_state.get("constraints")),
-        "latest_tests": _tests_payload(work_state.get("latest_tests")),
+        "acceptance": desired_outputs_payload(work_state.get("acceptance")),
+        "constraints": desired_outputs_payload(work_state.get("constraints")),
+        "latest_tests": tests_payload(work_state.get("latest_tests")),
         "changed_files": sequence_strings(work_state.get("changed_files")),
         "read_files": sequence_strings(work_state.get("read_files")),
         "task_progress": _task_progress_payload(work_state.get("task_progress")),
@@ -137,17 +146,6 @@ def _work_state_payload(work_state: dict[str, Any], missing: list[str]) -> dict[
     if recheck := pending_task_source_recheck(work_state):
         payload["task_source_recheck"] = recheck
     return payload
-
-
-def _guard_payload(guard: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "status": str(guard.get("status", "")),
-        "mode": str(guard.get("mode", "")),
-        "allowed_to_continue": bool(guard.get("allowed_to_continue")),
-        "allowed_next_action": str(guard.get("allowed_next_action", "")),
-        "automatic_tool_execution": str(guard.get("automatic_tool_execution", "none")),
-        "missing_fields": sequence_strings(guard.get("missing_fields")),
-    }
 
 
 def _semi_auto_payload(handoff: dict[str, Any], missing: list[str], guard: dict[str, Any]) -> dict[str, Any]:
@@ -175,35 +173,11 @@ def _main_context_bundle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _compaction_state_payload(value: dict[str, Any]) -> dict[str, Any]:
-    state = value if isinstance(value, dict) else {}
-    work = state.get("work", {}) if isinstance(state.get("work"), dict) else {}
-    return {
-        "compact_id": str(state.get("compact_id") or ""),
-        "compact_index": _positive_int(state.get("compact_index")),
-        "previous_compact_id": str(state.get("previous_compact_id") or ""),
-        "handoff_summary_ref": str(state.get("handoff_summary_ref") or ""),
-        "previous_handoff_summary_ref": str(state.get("previous_handoff_summary_ref") or ""),
-        "goal": str(work.get("goal") or ""),
-        "next_step": str(work.get("next_step") or ""),
-    }
-
-
-def _handoff_summary_payload(state_value: dict[str, Any], summary: str) -> dict[str, Any]:
-    state = state_value if isinstance(state_value, dict) else {}
-    return {
-        "ref": str(state.get("handoff_summary_ref") or ""),
-        "previous_ref": str(state.get("previous_handoff_summary_ref") or ""),
-        "text": str(summary or ""),
-        "authoritative": False,
-    }
-
-
 def _lineage_payload(value: Any) -> dict[str, Any]:
     lineage = value if isinstance(value, dict) else {}
     return {
         "status": str(lineage.get("status") or ""),
-        "cycle_index": _positive_int(lineage.get("cycle_index")),
+        "cycle_index": positive_int(lineage.get("cycle_index")),
         "current_apply_id": str(lineage.get("current_apply_id") or ""),
         "previous_apply_id": str(lineage.get("previous_apply_id") or ""),
         "previous_metadata_ref": str(lineage.get("previous_metadata_ref") or ""),
@@ -238,24 +212,6 @@ def _continue_mode(guard: dict[str, Any]) -> str:
     return "blocked"
 
 
-def _items_payload(value: Any) -> dict[str, Any]:
-    payload = value if isinstance(value, dict) else {}
-    return {
-        "items": sequence_strings(payload.get("items")),
-        "source_status": str(payload.get("source_status") or "not_recorded"),
-        "source_paths": sequence_strings(payload.get("source_paths")),
-    }
-
-
-def _tests_payload(value: Any) -> dict[str, Any]:
-    payload = value if isinstance(value, dict) else {}
-    return {
-        "status": str(payload.get("status") or "not_recorded"),
-        "items": sequence_strings(payload.get("items")),
-        "source_paths": sequence_strings(payload.get("source_paths")),
-    }
-
-
 def _task_progress_payload(value: Any) -> dict[str, Any]:
     payload = value if isinstance(value, dict) else {}
     if not payload:
@@ -275,8 +231,8 @@ def _task_progress_payload(value: Any) -> dict[str, Any]:
             "severity": str(quality.get("severity") or ""),
             "messages": sequence_strings(quality.get("messages"))[:4],
             "next_suggestions": sequence_strings(quality.get("next_suggestions"))[:4],
-            "result_without_evidence_count": _positive_int(quality.get("result_without_evidence_count")),
-            "coverage_incomplete_count": _positive_int(quality.get("coverage_incomplete_count")),
+            "result_without_evidence_count": positive_int(quality.get("result_without_evidence_count")),
+            "coverage_incomplete_count": positive_int(quality.get("coverage_incomplete_count")),
         }
     coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else {}
     if coverage:
@@ -322,14 +278,14 @@ def _tool_progress_payload(value: Any) -> list[dict[str, Any]]:
             "tool": str(item.get("tool") or "").strip(),
             "source_path": source_path,
             "artifact_ref": artifact_ref,
-            "size_bytes": _positive_int(item.get("size_bytes")),
-            "offset": _optional_int(item.get("offset")),
-            "next_offset": _optional_int(item.get("next_offset")),
-            "total_chars": _optional_int(item.get("total_chars")),
-            "start_line": _optional_int(item.get("start_line")),
-            "end_line": _optional_int(item.get("end_line")),
-            "next_start_line": _optional_int(item.get("next_start_line")),
-            "total_lines": _optional_int(item.get("total_lines")),
+            "size_bytes": positive_int(item.get("size_bytes")),
+            "offset": optional_int(item.get("offset")),
+            "next_offset": optional_int(item.get("next_offset")),
+            "total_chars": optional_int(item.get("total_chars")),
+            "start_line": optional_int(item.get("start_line")),
+            "end_line": optional_int(item.get("end_line")),
+            "next_start_line": optional_int(item.get("next_start_line")),
+            "total_lines": optional_int(item.get("total_lines")),
         }
         rows.append({key: value for key, value in row.items() if value not in ("", [], {}, None)})
     return rows[-48:]
@@ -354,26 +310,26 @@ def _read_coverage_payload(value: Any) -> dict[str, Any]:
     ] or [row for row in sources if row.get("complete") is not True]
     result = {
         "schema_version": coverage.get("schema_version", 1),
-        "source_count": _positive_int(coverage.get("source_count")),
-        "omitted_source_count": _positive_int(coverage.get("omitted_source_count")),
+        "source_count": positive_int(coverage.get("source_count")),
+        "omitted_source_count": positive_int(coverage.get("omitted_source_count")),
         "sources": sources[:24],
-        "incomplete_source_count": _positive_int(coverage.get("incomplete_source_count")) or len(incomplete_sources),
-        "omitted_incomplete_source_count": _positive_int(coverage.get("omitted_incomplete_source_count")),
+        "incomplete_source_count": positive_int(coverage.get("incomplete_source_count")) or len(incomplete_sources),
+        "omitted_incomplete_source_count": positive_int(coverage.get("omitted_incomplete_source_count")),
         "incomplete_sources": incomplete_sources[:24],
         "primary": {
             "kind": str(primary.get("kind") or "char_window"),
             "source_path": str(primary.get("source_path") or ""),
-            "covered_until": _positive_int(primary.get("covered_until")),
-            "covered_until_offset": _positive_int(primary.get("covered_until_offset")),
-            "covered_until_line": _positive_int(primary.get("covered_until_line")),
-            "total": _positive_int(primary.get("total")),
-            "total_chars": _positive_int(primary.get("total_chars")),
-            "total_lines": _positive_int(primary.get("total_lines")),
-            "next_offset": _positive_int(primary.get("next_offset")),
-            "next_start_line": _positive_int(primary.get("next_start_line")),
+            "covered_until": positive_int(primary.get("covered_until")),
+            "covered_until_offset": positive_int(primary.get("covered_until_offset")),
+            "covered_until_line": positive_int(primary.get("covered_until_line")),
+            "total": positive_int(primary.get("total")),
+            "total_chars": positive_int(primary.get("total_chars")),
+            "total_lines": positive_int(primary.get("total_lines")),
+            "next_offset": positive_int(primary.get("next_offset")),
+            "next_start_line": positive_int(primary.get("next_start_line")),
             "complete": bool(primary.get("complete")),
-            "range_count": _positive_int(primary.get("range_count")),
-            "omitted_range_count": _positive_int(primary.get("omitted_range_count")),
+            "range_count": positive_int(primary.get("range_count")),
+            "omitted_range_count": positive_int(primary.get("omitted_range_count")),
         },
     }
     result["primary"] = {key: item for key, item in result["primary"].items() if item not in ("", 0, [], {}, None)}
@@ -387,17 +343,17 @@ def _read_coverage_source_payload(item: Any) -> dict[str, Any]:
     result = {
         "kind": str(source.get("kind") or "char_window"),
         "source_path": str(source.get("source_path") or ""),
-        "covered_until": _positive_int(source.get("covered_until")),
-        "covered_until_offset": _positive_int(source.get("covered_until_offset")),
-        "covered_until_line": _positive_int(source.get("covered_until_line")),
-        "total": _positive_int(source.get("total")),
-        "total_chars": _positive_int(source.get("total_chars")),
-        "total_lines": _positive_int(source.get("total_lines")),
-        "next_offset": _positive_int(source.get("next_offset")),
-        "next_start_line": _positive_int(source.get("next_start_line")),
+        "covered_until": positive_int(source.get("covered_until")),
+        "covered_until_offset": positive_int(source.get("covered_until_offset")),
+        "covered_until_line": positive_int(source.get("covered_until_line")),
+        "total": positive_int(source.get("total")),
+        "total_chars": positive_int(source.get("total_chars")),
+        "total_lines": positive_int(source.get("total_lines")),
+        "next_offset": positive_int(source.get("next_offset")),
+        "next_start_line": positive_int(source.get("next_start_line")),
         "complete": bool(source.get("complete")),
-        "range_count": _positive_int(source.get("range_count")),
-        "omitted_range_count": _positive_int(source.get("omitted_range_count")),
+        "range_count": positive_int(source.get("range_count")),
+        "omitted_range_count": positive_int(source.get("omitted_range_count")),
     }
     return {key: value for key, value in result.items() if value not in ("", 0, [], {}, None)}
 
@@ -429,21 +385,6 @@ def _pending_deferred_tool_calls_payload(value: Any) -> list[dict[str, Any]]:
             }
         )
     return rows[-12:]
-
-
-def _optional_int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _positive_int(value: Any) -> int:
-    try:
-        result = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return result if result > 0 else 0
 
 
 __all__ = ["CompactContinuePacketRequest", "build_compact_continue_packet"]

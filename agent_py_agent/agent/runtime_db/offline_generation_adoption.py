@@ -1205,11 +1205,6 @@ def _load_prior_context(
     return context
 
 
-def _prior_partial_state(state_path: Path | None) -> bool:
-    ctx = _load_prior_context(state_path)
-    return bool(ctx["corrupt"] or ctx["prior_data_partial"] or ctx["prior_activation_pending"])
-
-
 def _persist_receipt(state_path: Path | None, receipt: dict[str, Any]) -> None:
     if state_path is None:
         return
@@ -1931,61 +1926,12 @@ def adoption_state_blocks_old_resume(
     return False
 
 
-def merge_adoption_receipts(
-    receipts: list[dict[str, Any]],
-    *,
-    release_version: str = "",
-) -> dict[str, Any]:
-    """合并同一安装下多个 home root（如自定义 my_agent_home 与 prefix/data）的核对回执。"""
-    if len(receipts) == 1:
-        return receipts[0]
-    all_owners: list[dict[str, Any]] = []
-    for item in receipts:
-        all_owners.extend(item.get("owners") or ())
-    any_partial = any(item.get("state") == "partial" or item.get("effect_outcome") == "partial" for item in receipts)
-    any_committed = any(item.get("effect_outcome") == "committed" for item in receipts)
-    any_refused = any(item.get("state") in {"refused", "partial"} for item in receipts)
-    effect = "partial" if any_partial else ("committed" if any_committed else "not_started")
-    state = "partial" if any_partial else ("refused" if any_refused else "completed")
-    first_err = next((item for item in receipts if item.get("error_code")), {})
-    return {
-        "schema": ADOPTION_RECEIPT_SCHEMA,
-        "phase": state,
-        "state": state,
-        "release_version": str(release_version or ""),
-        "home_root": ",".join(str(item.get("home_root") or "") for item in receipts),
-        "effect_outcome": effect,
-        "error_code": str(first_err.get("error_code") or ""),
-        "next_action": str(first_err.get("next_action") or ""),
-        "counts": _summarize_counts(all_owners),
-        "owners": all_owners,
-        "roots": receipts,
-    }
-
-
 def load_adoption_receipt(state_path: Path) -> dict[str, Any] | None:
     """读取最近一次安装代际核对回执；不存在时返回 None。"""
     if _lstat_optional(state_path) is None:
         return None
     payload = json.loads(state_path.read_text(encoding="utf-8"))
     return payload if isinstance(payload, dict) else None
-
-
-def is_error_code_registered(code: str) -> bool:
-    """供测试/诊断核对错误码登记状态，不吞未登记错误码。"""
-    from ..contracts.error_taxonomy import ERROR_CONTRACTS
-
-    return code in ERROR_CONTRACTS
-
-
-def format_adoption_summary(receipt: Mapping[str, Any]) -> str:
-    counts = receipt.get("counts") or {}
-    return (
-        f"state={receipt.get('state')} effect={receipt.get('effect_outcome')} "
-        f"owners={counts.get('total_owners', 0)} dbs={counts.get('total_databases', 0)} "
-        f"adopted={counts.get('adopted', 0)} verified={counts.get('verified', 0)} "
-        f"missing={counts.get('missing', 0)} refused={counts.get('refused', 0)}"
-    )
 
 
 __all__ = [
@@ -1996,10 +1942,8 @@ __all__ = [
     "adopt_offline_runtime_db_generations",
     "adoption_state_blocks_old_resume",
     "discover_runtime_db_targets",
-    "format_adoption_summary",
     "inspect_release_identity",
     "load_adoption_receipt",
-    "merge_adoption_receipts",
     "reconcile_activation_state",
     "record_activation_publication_failure",
     "record_adoption_discovery_error",

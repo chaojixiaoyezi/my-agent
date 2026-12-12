@@ -28,7 +28,6 @@ from typing import Any
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
-    read_jsonl_objects_report,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
@@ -76,6 +75,7 @@ from .candidate_models import (
     CandidateObservation,
     MemoryCandidate,
     MemoryScope,
+    _quota_admission,
     candidate_transition_allowed,
     host_promotion_mode,
     normalize_iso_time,
@@ -88,6 +88,7 @@ from .candidate_models import (
     utc_now_iso,
     versioned_candidate_id,
 )
+from .candidate_models import _NullAdmission as _NullAdmission
 from .candidate_page_index import (
     CandidateIndexUnavailableError,
     CandidatePage,
@@ -234,8 +235,6 @@ _CANDIDATE_LOAD_CACHE: OrderedDict[
     str, tuple[tuple[int, int, int, int], str, tuple[MemoryCandidate, ...], dict[str, MemoryCandidate], int]
 ] = OrderedDict()
 _CANDIDATE_LOAD_CACHE_LOCK = threading.Lock()
-# 旧注入点仅在显式替换时接管冷读；正常路径保持M1同FD流式解析。
-_DEFAULT_JSONL_READER = read_jsonl_objects_report
 
 
 # LLM: 四元内容身份之外以ctime检测探测/解析窗口内改写；错误不在这里吞成健康空候选。
@@ -958,16 +957,6 @@ class CandidateService:
                 _write_candidates_unlocked(self.path, rows, admission=admission, **cold)
             return tuple(results)
 
-    # LLM: 仅合并候选批准与默认落点，不授予正式发布权限；snapshot CAS及原状态机/配额/锁仍由transition执行。
-    # 函数用途: 给自动晋升调用者提供一次写盘的准备入口，代替补落点后再次批准。
-    def prepare_automatic_promotion(self, candidate_id: str | MemoryCandidate, *, reviewer: str,
-                                    reason: str = "") -> MemoryCandidate:
-        from .candidate_models import effective_promotion_target
-
-        expected = candidate_id if isinstance(candidate_id, MemoryCandidate) else self.get(candidate_id)
-        target = effective_promotion_target(expected.promotion_target, expected.origin, expected.candidate_type)
-        return self.transition(expected, "approved", reviewer=reviewer, review_note=reason, promotion_target=target)
-
     # LLM: 在所有正式锁释放后按完整快照CAS记履约退避；不覆盖并发批准、拒绝或成功终态。
     # 函数用途: 把暂时提交失败留在唯一候选账本，保留证据供后续安全重试。
     def defer_commit(self, expected: MemoryCandidate, reason: str) -> MemoryCandidate:
@@ -1511,45 +1500,6 @@ def _redacted_candidate(
         target_evidence_bindings=binding_history(item), evidence_refs=[], source_message_refs=[],
         source_tool_refs=[], source_artifact_refs=[], source_task_ids=[], source_run_ids=[],
         learning_source={}, learning_source_coverage={})
-
-
-# LLM: quota 锁必须先于候选文件锁，和其他 owner 仓库保持统一锁序。
-# 类用途: 为无 quota 的测试和有 quota 的正式运行提供同一上下文接口。
-class _NullAdmission:
-    # LLM: 无 quota 模式仍保留 check 调用点，不能在这里实现另一套容量策略。
-    # 函数用途: 接受一次候选整文件容量检查并保持空操作。
-    def check(self, _changes: list[OwnerQuotaChange]) -> None:
-        return None
-
-
-# LLM: 本地上下文只模拟 admission 生命周期，不吞异常或更改候选结果。
-# 类用途: 在未配置 owner quota 时提供统一 with 接口。
-class _QuotaAdmissionContext:
-    # LLM: 进入时返回无状态 admission；不得写任何配额事实。
-    # 函数用途: 开始无 quota 候选写入临界区。
-    def __enter__(self) -> _NullAdmission:
-        return _NullAdmission()
-
-    # LLM: 退出时不拦截调用方异常，保证存储失败原样上抛。
-    # 函数用途: 结束无 quota 候选写入临界区。
-    def __exit__(
-        self,
-        exc_type: object,
-        exc: object,
-        traceback: object,
-    ) -> None:
-        return None
-
-
-# LLM: 上下文管理只包 owner quota admission，不吞掉任何配额异常。
-# 函数用途: 获取候选整文件 mutation 的 quota admission。
-def _quota_admission(enforcer: OwnerQuotaEnforcer | None, *, blocking=True, birth_commit=None):
-    if enforcer is not None:
-        options = {} if blocking else {"blocking": False}
-        if birth_commit is not None:
-            options["birth_commit"] = birth_commit
-        return enforcer.admission(**options)
-    return _QuotaAdmissionContext()
 
 
 # LLM: 写入用完整当前态原子 replace；不能 append 第二条相同 candidate_id。候选装记忆正文，走私有原子写（0600，目录 0700），
@@ -2336,15 +2286,6 @@ def _parse_candidate_ledger(path: Path, *, project=None):
     try:
         descriptor = open_readonly_file_beneath(path.parent, (path.name,))
         with os.fdopen(descriptor, "r", encoding="utf-8", newline="") as stream:
-            if read_jsonl_objects_report is not _DEFAULT_JSONL_READER:
-                from ._candidate_read_compat import read_candidate_override
-
-                records, checksum = read_candidate_override(path, stream, read_jsonl_objects_report, _parse_candidate_line)
-                if len({row.candidate_id for row in records}) != len(records):
-                    raise CandidateStoreCorruptError("candidate ledger contains duplicate candidate_id")
-                probe = ((stamp, checksum) if checksum is not None and stamp is not None
-                         and stamp[1] <= _CANDIDATE_LOAD_CACHE_MAX_BYTES and _candidate_load_stamp(path) == stamp else None)
-                return probe, records if project is None else list(map(project, records))
             for line_no, raw in enumerate(stream, start=1):
                 digest.update(raw.encode("utf-8"))
                 if not raw.strip():

@@ -10,6 +10,10 @@ from typing import Any
 
 from ...common.value_parsing import dedupe_strings, sequence_strings
 from ..compact import ScopedActivityReader
+from ..compact_state_run_intent import (
+    optional_int,
+    successful_read_ref,
+)
 from ..compact_tool_output_refs import tool_call_refs, tool_output_artifact_refs
 from ..schema import (
     RuntimeMemorySchemaOptions,
@@ -328,31 +332,22 @@ def _tool_progress_item(ref: dict[str, Any]) -> dict[str, Any]:
         "size_bytes": int(ref.get("size_bytes", 0) or 0),
     }
     if tool in {"read_file", "read_artifact"}:
-        if not _successful_read_ref(ref):
+        if not successful_read_ref(ref):
             return {}
         item.update(_read_cursor_fields(ref, parameters))
     if tool in {"list_files", "find_files", "search_text"}:
-        if not _successful_read_ref(ref):
+        if not successful_read_ref(ref):
             return {}
         item.update(_page_cursor_fields(ref, parameters))
     return item
 
 
-def _successful_read_ref(ref: dict[str, Any]) -> bool:
-    if ref.get("ok") is not True:
-        return False
-    if str(ref.get("error_code") or "").strip():
-        return False
-    status = str(ref.get("status") or "").strip()
-    return status in {"", "ok"}
-
-
 def _read_cursor_fields(ref: dict[str, Any], parameters: dict[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {
-        "offset": _optional_int(parameters.get("offset")),
-        "max_chars": _optional_int(parameters.get("max_chars")),
-        "start_line": _optional_int(parameters.get("start_line")),
-        "end_line": _optional_int(parameters.get("end_line")),
+        "offset": optional_int(parameters.get("offset")),
+        "max_chars": optional_int(parameters.get("max_chars")),
+        "start_line": optional_int(parameters.get("start_line")),
+        "end_line": optional_int(parameters.get("end_line")),
     }
     window = _read_window_from_ref(ref)
     if window.get("kind") == "char_window":
@@ -386,29 +381,29 @@ def _read_window_from_ref(ref: dict[str, Any]) -> dict[str, Any]:
         return {}
     kind = str(window.get("kind") or "").strip()
     if kind == "char_window":
-        offset = _optional_int(window.get("offset"))
-        next_offset = _optional_int(window.get("next_offset"))
-        total_chars = _optional_int(window.get("total_chars"))
+        offset = optional_int(window.get("offset"))
+        next_offset = optional_int(window.get("next_offset"))
+        total_chars = optional_int(window.get("total_chars"))
         if offset is None or next_offset is None or total_chars is None:
             return {}
         return {
             "kind": kind,
             "offset": offset,
-            "chars": _optional_int(window.get("chars")) or max(0, next_offset - offset),
+            "chars": optional_int(window.get("chars")) or max(0, next_offset - offset),
             "next_offset": next_offset,
             "total_chars": total_chars,
         }
     if kind == "line_window":
-        start_line = _optional_int(window.get("start_line"))
-        end_line = _optional_int(window.get("end_line"))
-        total_lines = _optional_int(window.get("total_lines"))
+        start_line = optional_int(window.get("start_line"))
+        end_line = optional_int(window.get("end_line"))
+        total_lines = optional_int(window.get("total_lines"))
         if start_line is None or end_line is None or total_lines is None:
             return {}
         return {
             "kind": kind,
             "start_line": start_line,
             "end_line": end_line,
-            "next_start_line": _optional_int(window.get("next_start_line")) or 0,
+            "next_start_line": optional_int(window.get("next_start_line")) or 0,
             "total_lines": total_lines,
         }
     return {}
@@ -416,8 +411,8 @@ def _read_window_from_ref(ref: dict[str, Any]) -> dict[str, Any]:
 
 def _page_cursor_fields(ref: dict[str, Any], parameters: dict[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {
-        "offset": _optional_int(parameters.get("offset")),
-        "limit": _optional_int(parameters.get("limit")),
+        "offset": optional_int(parameters.get("offset")),
+        "limit": optional_int(parameters.get("limit")),
     }
     window = _page_window_from_ref(ref)
     if window:
@@ -447,10 +442,10 @@ def _page_window_from_ref(ref: dict[str, Any]) -> dict[str, Any]:
         window = envelope.get("page_window") if isinstance(envelope, dict) else {}
     if not isinstance(window, dict) or str(window.get("kind") or "").strip() != "offset_page":
         return {}
-    offset = _optional_int(window.get("offset"))
-    limit = _optional_int(window.get("limit"))
-    returned = _optional_int(window.get("returned"))
-    next_offset = _optional_int(window.get("next_offset"))
+    offset = optional_int(window.get("offset"))
+    limit = optional_int(window.get("limit"))
+    returned = optional_int(window.get("returned"))
+    next_offset = optional_int(window.get("next_offset"))
     if offset is None or limit is None or returned is None:
         return {}
     if next_offset is None:
@@ -651,13 +646,6 @@ def _tool_call_key(record: dict[str, Any]) -> str:
         return json.dumps({**params, "tool": tool}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except TypeError:
         return ""
-
-
-def _optional_int(value: object) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _work_state_restore_refs(paths: dict[str, Path], restore_refs: dict[str, Any]) -> dict[str, Any]:

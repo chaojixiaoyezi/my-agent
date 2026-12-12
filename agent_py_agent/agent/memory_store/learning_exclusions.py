@@ -75,24 +75,6 @@ def sync_learning_exclusion_marks(
 
 
 
-# LLM: 映射方向只有 thread→channel 一种：排除名单按 channel_conversation_id，候选与 audit 引用按
-#   thread_id，所以先把名单翻译成被排除的 thread_id 集合，消息/audit/候选判定全部走同一集合。
-# 函数用途: 显式完整清单导出；后台同步和候选准入不得调用此穷举入口。
-def excluded_thread_ids(
-    conversation_store: object,
-    excluded_conversation_ids: frozenset[str],
-) -> set[str]:
-    list_report = getattr(getattr(conversation_store, "threads", None), "list_report", None)
-    if not callable(list_report):
-        return set()
-    threads, _errors = list_report(limit=0)
-    return {
-        str(getattr(thread, "thread_id", "") or "")
-        for thread in threads
-        if thread_is_excluded(thread, excluded_conversation_ids)
-    }
-
-
 def candidate_exclusion_report(
     *, conversation_store: object, rows: object,
     excluded_conversation_ids: frozenset[str], max_thread_reads: int = 128,
@@ -177,7 +159,6 @@ __all__ = [
     "curator_learning_exclusions_revision",
     "candidate_exclusion_report",
     "excluded_candidate_ids",
-    "excluded_thread_ids",
     "sync_learning_exclusion_marks",
     "thread_is_excluded",
 ]

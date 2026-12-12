@@ -86,19 +86,6 @@ def record_compact_outcome(
     return new_state
 
 
-def compact_circuit_blocker_payload(state: CompactCircuitState) -> dict[str, object]:
-    """熔断 open 时给上层的结构化说明（next_action 人工介入，而非无限重试）。"""
-    return {
-        "code": "COMPACT_CIRCUIT_OPEN",
-        "consecutive_failures": state.consecutive_failures,
-        "last_status": state.last_status,
-        "message": (
-            f"compact 连续失败 {state.consecutive_failures} 次已熔断，冷却期内暂停自动 compact；"
-            "请检查 compact 失败原因（self-check / action guard / 磁盘）后再重试。"
-        ),
-    }
-
-
 def _write_compact_circuit(workspace: Path | str, state: CompactCircuitState) -> None:
     path = compact_circuit_path(workspace)
     try:
@@ -123,7 +110,6 @@ __all__ = [
     "CompactCircuitState",
     "DEFAULT_COMPACT_COOLDOWN_SECONDS",
     "DEFAULT_COMPACT_FAILURE_THRESHOLD_COUNT",
-    "compact_circuit_blocker_payload",
     "compact_circuit_open",
     "compact_circuit_path",
     "read_compact_circuit",

@@ -758,10 +758,6 @@ def test_w2_ori_usage_projected_fields_and_lazy_column_upgrade(tmp_path):
     assert queried['rows'][1]['body_chars'] == 0
     assert queried['rows'][1]['strike_epoch'] == 1
 
-    quant = index.quantiles(view, field='body_chars', probabilities=(0.5,))
-    assert quant['total_count'] == 2
-    assert quant['values']['0.5'] == 0
-
 
 def _rewrite_owner_binding(database, transform):
     import sqlite3

@@ -96,19 +96,6 @@ def build_owner_persona(home_paths: object, quota: OwnerQuotaEnforcer | None) ->
     return PersonaRepository.from_home_paths(home_paths, quota_enforcer=quota)
 
 
-# LLM: 显式调用方已持真实semantic通道；此便利组合依次调用唯一原构造叶，不伪造Agent或聊天主机快照，原core用分阶段叶保时点。
-# 函数用途: 从真实资源参数组装完整authority引用束，构造副作用仍由原仓库实现承担。
-def build_owner_memory_authorities(config: object, home_paths: object, paths: dict[str, object],
-                                   quota: OwnerQuotaEnforcer | None, *, embedder: object | None,
-                                   semantic_status: dict[str, str], vector_identity: dict[str, object] | None) -> OwnerMemoryResources:
-    local_store = build_owner_local_store(config, paths)
-    candidates = build_owner_candidates(home_paths, quota)
-    long_term = build_owner_long_term(home_paths, paths, quota, local_store=local_store, candidates=candidates,
-        embedder=embedder, semantic_status=semantic_status, vector_identity=vector_identity)
-    persona = build_owner_persona(home_paths, quota)
-    return OwnerMemoryResources(local_store, candidates, long_term, persona)
-
-
 # LLM: Lesson构造会准备原正文与routing父目录，不扫描正式库、不启动curator。
 # 函数用途: 在原curator装配前段构造正式lesson仓库。
 # LLM: C目录出生由73当前scope负责，原顺序/目录不变，不自动晋升或加载业务Agent。

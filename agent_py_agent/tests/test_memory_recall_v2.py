@@ -197,7 +197,7 @@ def test_active_allowlist_prevents_stale_text_or_vector_index_resurrection(
     assert [row["id"] for row in stale_rows] == [added.entry_id]
     memory.remove(added.entry_id, expected_version=added.version)
     monkeypatch.setattr(MemoryReadIndex, "query", lambda *_args, **_kwargs: (stale_rows, stale_coverage))
-    monkeypatch.setattr(memory, "_semantic_records", lambda *_args: [stale])
+    monkeypatch.setattr(memory, "_semantic_records_report", lambda *args, **kwargs: ([stale], ""))
 
     scope = MemoryRecallScope.from_runtime()
     recalled = memory.search_scoped(

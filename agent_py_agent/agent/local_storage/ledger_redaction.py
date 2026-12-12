@@ -10,7 +10,6 @@ caller-supplied plaintext is removed from JSON payload columns for one tool.
 import json
 import sqlite3
 from collections.abc import Collection
-from dataclasses import dataclass
 from typing import Any
 
 _DELETED_CONTENT = "[deleted-content]"
@@ -173,15 +172,3 @@ def _content_variants(contents: Collection[str]) -> tuple[str, ...]:
 
 
 __all__ = ["LocalStoreLedgerRedactionMixin"]
-
-
-# LLM: 仅本次栈内准备事实与原SQL参数，不是缓存/恢复账/权限；不保存source或事务连接。
-# 类用途: 将完整原行与门外计算的脱敏结果传给同一次C本地事务。
-@dataclass(frozen=True)
-class _LedgerRedactionPlan:
-    runtime: tuple
-    operations: tuple
-    runtime_updates: tuple
-    operation_updates: tuple
-    db_identity: tuple
-    content_bytes: int

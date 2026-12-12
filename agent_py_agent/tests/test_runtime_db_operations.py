@@ -1,29 +1,22 @@
 """R2 权威操作测试（3.txt §5 测试 4-13 + F/G/H 不变量）。
 
-覆盖：三层 fence（F.6/F.7，测试 9）、ToolOperation 状态机（G.1-G.5）、
-资源锁（G.6-G.9，测试 11/12）、mutation 账（G.12-G.14）、PublishOperation
-（H.2-H.9，测试 10/13）、root claim 规范化（测试 5/6）、binding 复用
+覆盖：ToolOperation 状态机（G.1-G.5）、
+资源锁（G.6-G.9，测试 11/12）、mutation 账（G.12-G.14）、root claim 规范化（测试 5/6）、binding 复用
 （D.6，测试 4）、epoch 联动（F.1）。
 """
 
 from __future__ import annotations
 
 import json
-import os
-import platform
 import sys
-from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.runtime_db.operations import (
-    RESOURCE_VERSION_CONFLICT,
     OpaqueIdError,
     directory_id_for_opaque,
-    sha256_of,
 )
 from agent_py_agent.agent.runtime_db.repository import (
-    BINDING_ROOT_OVERLAP,
     ROOT_CLAIM_CONFLICT,
     RuntimeConflictError,
     RuntimeRepository,
@@ -41,215 +34,6 @@ def repo(tmp_path):
 def ctx(repo):
     chain = repo.record_run_creation(owner_id=OWNER, run_id="run-main", goal="g")
     return chain, repo
-
-
-# ------------------------------------------------------------------ 三层 fence
-def test_fence_clean_pass(ctx):
-    chain, repo = ctx
-    attempt = repo.verify_fence(
-        agent_run_id=chain["agent_run_id"], attempt_id=chain["attempt_id"]
-    )
-    assert attempt["attempt_id"] == chain["attempt_id"]
-
-
-def test_fence_stale_attempt_rejected(ctx):
-    chain, repo = ctx
-    new = repo.create_attempt(chain["agent_run_id"])  # 接管：新 current
-    with pytest.raises(RuntimeConflictError, match="已不是 current pointer"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"], attempt_id=chain["attempt_id"]
-        )
-    # 新 attempt 放行。
-    repo.verify_fence(agent_run_id=chain["agent_run_id"], attempt_id=new["attempt_id"])
-
-
-def test_fence_epoch_mismatch_rejected(ctx, tmp_path):
-    chain, repo = ctx
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(tmp_path / "work"),
-    )
-    repo.supersede_binding(binding_id=binding["binding_id"], expected_epoch=1)
-    with pytest.raises(RuntimeConflictError, match="workspace_epoch"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            workspace_epoch=1,
-        )
-
-
-def test_fence_operation_generation_invalid(ctx):
-    chain, repo = ctx
-    with pytest.raises(RuntimeConflictError, match="tool_operation_generation"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_generation=0,
-        )
-
-
-def test_fence_operation_generation_must_match_own_row(ctx):
-    """F.6：tool_operation_generation 必须等于操作行自己的 generation。"""
-    chain, repo = ctx
-    op = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="write",
-    )
-    row = repo.get_operation(op["operation_id"])
-    own = int(row["tool_operation_generation"])
-    assert own == 1
-    # 代数 = 行自身值 → 放行。
-    repo.verify_fence(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        tool_operation_id=op["operation_id"],
-        tool_operation_generation=own,
-    )
-    # 代数 ≠ 行自身值 → 拒绝（拿错代数防不了旧操作重放）。
-    with pytest.raises(RuntimeConflictError, match="≠ 行自身"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=own + 1,
-        )
-
-
-def test_fence_operation_generation_requires_operation_id(ctx):
-    """F.6：只有代数没有操作行 → 无从对照自身代数，拒绝凭空代数。"""
-    chain, repo = ctx
-    with pytest.raises(RuntimeConflictError, match="必须配 tool_operation_id"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_generation=3,
-        )
-
-
-def test_fence_unknown_operation_id_rejected(ctx):
-    chain, repo = ctx
-    with pytest.raises(RuntimeConflictError, match="tool_operation 不存在"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id="tool_call:nope",
-        )
-
-
-def test_fence_operation_from_other_run_rejected(ctx):
-    """F.6：操作行属于其它 run → 拒绝（跨 run 重放）。"""
-    chain, repo = ctx
-    other = repo.record_run_creation(owner_id=OWNER, run_id="run-other", goal="g2")
-    op = repo.create_tool_operation(
-        agent_run_id=other["agent_run_id"],
-        attempt_id=other["attempt_id"],
-        operation_type="write",
-    )
-    with pytest.raises(RuntimeConflictError, match="属于其它 run"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=1,
-        )
-
-
-def test_fence_operation_stale_attempt_rejected(ctx):
-    """F.6：操作行挂在旧 attempt（已接管）→ 拒绝（旧行不获权）。"""
-    chain, repo = ctx
-    op = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="write",
-    )
-    new = repo.create_attempt(chain["agent_run_id"])  # 接管：旧 attempt 下线
-    with pytest.raises(RuntimeConflictError, match="已不是 current pointer"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=chain["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=1,
-        )
-    # 新 attempt 下同一操作行也不获权（行挂旧 attempt）。
-    with pytest.raises(RuntimeConflictError, match="属于其它 attempt"):
-        repo.verify_fence(
-            agent_run_id=chain["agent_run_id"],
-            attempt_id=new["attempt_id"],
-            tool_operation_id=op["operation_id"],
-            tool_operation_generation=1,
-        )
-
-
-def test_takeover_old_publish_rejected(ctx, tmp_path):
-    """测试 9：takeover A 后旧 publish 拒绝（fence 在 publish 点重验）。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    src = staging / "a.txt"
-    src.write_text("v1", encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "a.txt", "kind": "created", "postimage_digest": sha256_of(src)}],
-    )
-    # takeover：新 attempt 替换 current pointer。
-    repo.create_attempt(chain["agent_run_id"])
-    with pytest.raises(RuntimeConflictError, match="已不是 current pointer"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    # 共享目录未被写入（fail-closed）。
-    assert not (shared / "a.txt").exists()
-
-
-def test_sibling_publish_unaffected(ctx, tmp_path):
-    """测试 9：A 被 takeover，B/C 的 publish 正常。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub_a = _staged_publish(repo, chain, shared, staging, "a.txt", "A")
-    repo.create_attempt(chain["agent_run_id"])  # A 被接管
-    with pytest.raises(RuntimeConflictError):
-        repo.publish(publish_id=pub_a["publish_id"], staging_root=staging, shared_root=shared)
-    # 兄弟 B 的 publish 不受影响。
-    sibling = repo.record_run_creation(owner_id=OWNER, run_id="run-b", goal="b")
-    binding_b = repo.create_binding(
-        agent_run_id=sibling["agent_run_id"],
-        attempt_id=sibling["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub_b = repo.create_publish(
-        binding_id=binding_b["binding_id"],
-        agent_run_id=sibling["agent_run_id"],
-        attempt_id=sibling["attempt_id"],
-        workspace_epoch=1,
-    )
-    src_b = staging / "b.txt"
-    src_b.write_text("B", encoding="utf-8")
-    repo.stage_publish_manifest(
-        pub_b["publish_id"],
-        [{"path": "b.txt", "kind": "created", "postimage_digest": sha256_of(src_b)}],
-    )
-    done = repo.publish(publish_id=pub_b["publish_id"], staging_root=staging, shared_root=shared)
-    assert done["status"] == "COMMITTED"
-    assert (shared / "b.txt").read_text(encoding="utf-8") == "B"
 
 
 # ----------------------------------------------------------------- ToolOperation
@@ -367,30 +151,6 @@ def test_operation_cancelled_requires_not_started(ctx):
     )
     cancelled = repo.settle_operation(idle["operation_id"], "CANCELLED", {"reason": "cancel"})
     assert cancelled["status"] == "CANCELLED"
-
-
-def test_operation_unknown(ctx):
-    chain, repo = ctx
-    op = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="run_command",
-    )
-    repo.mark_operation_executing(op["operation_id"])
-    unknown = repo.mark_operation_unknown(op["operation_id"], "owner 消失")
-    assert unknown["status"] == "UNKNOWN"
-
-
-def test_operation_reopen_only_claimed(ctx):
-    chain, repo = ctx
-    idle = repo.create_tool_operation(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        operation_type="write",
-    )
-    assert repo.can_reopen_operation(idle["operation_id"])
-    repo.mark_operation_executing(idle["operation_id"])
-    assert not repo.can_reopen_operation(idle["operation_id"])
 
 
 # ------------------------------------------------- G4 补（3.txt G4-2/3/4）
@@ -669,7 +429,11 @@ def test_acquire_reverse_order_no_deadlock(ctx):
             workspace_epoch=1,
         )
     # 释放后反向申请成功。
-    assert repo.release_locks(["y", "x"], holder_instance=holder) == 2
+    with repo.transaction() as conn:
+        assert conn.execute(
+            "DELETE FROM resource_locks WHERE canonical_scope IN ('x','y') AND holder_instance = ?",
+            (holder,),
+        ).rowcount == 2
     locks = repo.acquire_locks(
         ["y", "x"],
         holder_instance="proc-2",
@@ -737,7 +501,10 @@ def test_expired_lock_not_handed_to_second_writer(ctx):
         workspace_epoch=1,
         lease_seconds=1,
     )
-    expired = repo.expired_locks(now=10**18)  # 模拟未来：lease 已过期
+    with repo._runtime_connection() as conn:
+        expired = conn.execute(
+            "SELECT canonical_scope FROM resource_locks WHERE lease_expires_at < ?", (10**18,)
+        ).fetchall()
     assert [lock["canonical_scope"] for lock in expired] == ["w"]
     # 过期 ≠ 可抢占：第二 writer 仍被 UNIQUE 拒绝，须先对账/终止旧持有者。
     with pytest.raises(RuntimeConflictError, match="资源锁冲突"):
@@ -748,19 +515,6 @@ def test_expired_lock_not_handed_to_second_writer(ctx):
             attempt_generation=1,
             workspace_epoch=1,
         )
-
-
-def test_release_idempotent(ctx):
-    chain, repo = ctx
-    repo.acquire_locks(
-        ["w"],
-        holder_instance="proc-1",
-        attempt_id=chain["attempt_id"],
-        attempt_generation=1,
-        workspace_epoch=1,
-    )
-    assert repo.release_locks(["w"], holder_instance="proc-1") == 1
-    assert repo.release_locks(["w"], holder_instance="proc-1") == 0
 
 
 # ------------------------------------------------------------------- mutation
@@ -779,520 +533,17 @@ def test_mutation_begin_conflict(ctx):
         repo.begin_mutation(canonical_scope="w", attempt_id=chain["attempt_id"])
 
 
-def test_dirty_blocks_publish(ctx, tmp_path):
-    """G.14：unknown/unscoped 写置 DIRTY → 阻止发布/验收/交付。"""
+def test_unscoped_mutation_is_dirty(ctx):
+    """G.14：unknown/unscoped 写置 DIRTY。"""
     chain, repo = ctx
     repo.mark_mutation_dirty(
         canonical_scope="", reason="unscoped shell write", attempt_id=chain["attempt_id"]
     )
-    assert [r["canonical_scope"] for r in repo.workspace_dirty()] == [""]
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub = _staged_publish(repo, chain, shared, staging, "a.txt", "v1")
-    with pytest.raises(RuntimeConflictError, match="DIRTY mutation"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-
-
-# -------------------------------------------------------------------- publish
-def _staged_publish(repo, chain, shared, staging, rel, content):
-    src = staging / rel
-    src.parent.mkdir(parents=True, exist_ok=True)
-    src.write_text(content, encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": rel, "kind": "created", "postimage_digest": sha256_of(src)}],
-    )
-    return pub
-
-
-def test_publish_happy_path(ctx, tmp_path):
-    """H.5-H.8：staging→共享原子发布，完成后才写 ArtifactRecord。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub = _staged_publish(repo, chain, shared, staging, "a.txt", "hello")
-    assert pub["status"] == "STAGING"
-    done = repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert done["status"] == "COMMITTED"
-    assert done["committed_at"] > 0
-    assert (shared / "a.txt").read_text(encoding="utf-8") == "hello"
-    artifacts = repo.artifacts_for_attempt(chain["attempt_id"])
-    assert [a["rel_path"] for a in artifacts] == ["a.txt"]
-    assert artifacts[0]["content_digest"] == sha256_of(shared / "a.txt")
-    assert artifacts[0]["content_path"]  # G2：内容寻址落盘，validator 只读该对象
-    assert Path(artifacts[0]["content_path"]).read_text(encoding="utf-8") == "hello"
-
-
-@pytest.mark.parametrize(
-    "evil_path",
-    [
-        "../outside.txt",
-        "a/../../outside.txt",
-        "../../etc/passwd",
-        "a/../b.txt",
-        "/abs/path.txt",
-        "a//b.txt",
-        "a\\b.txt",
-        "a/./b.txt",
-        "a/\tb.txt",
-    ],
-)
-def test_publish_manifest_rejects_escaping_paths(ctx, evil_path):
-    """H.3/B.2：manifest 路径拒绝绝对路径、点段、反斜杠与控制字符（发布逃逸）。"""
-    chain, repo = ctx
-    pub = repo.create_publish(
-        binding_id="binding-1",
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    with pytest.raises(RuntimeConflictError, match="manifest 路径非法"):
-        repo.stage_publish_manifest(
-            pub["publish_id"],
-            [{"path": evil_path, "kind": "updated"}],
-        )
-
-
-def test_publish_manifest_accepts_normal_relative_paths(ctx):
-    chain, repo = ctx
-    pub = repo.create_publish(
-        binding_id="binding-1",
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [
-            {"path": "output/report.md", "kind": "updated"},
-            {"path": "src/pkg/mod.go", "kind": "created"},
-        ],
-    )
-    row = repo.get_publish(pub["publish_id"])
-    assert row["manifest_json"] != "[]"
-
-
-def test_publish_rejects_symlink_parent_escape(ctx, tmp_path):
-    """G3（探针 symlink_publish_wrote_outside 复现）：共享根下 symlink
-    目录把发布写出根外 —— apply 的 os.replace 沿中间组件 symlink 出根。
-
-    修复前：stage 只有字符串级路径检查（H.3），apply 前无文件系统级
-    resolve/symlink 校验 —— manifest 声明 link/evil.txt（link → 根外），
-    preimage 校验与 os.replace 都会写/读根外。
-    """
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    outside = tmp_path / "outside"
-    shared.mkdir()
-    staging.mkdir()
-    outside.mkdir()
-    (outside / "evil.txt").write_text("v1", encoding="utf-8")
-    (shared / "link").symlink_to(outside, target_is_directory=True)
-    # preimage digest 匹配根外文件 → 若没有 symlink 防线，publish 会把它
-    # 替换成 staging 内容（越界写）。
-    src = staging / "link" / "evil.txt"
-    src.parent.mkdir(parents=True, exist_ok=True)
-    src.write_text("evil-payload", encoding="utf-8")
-    pub = repo.create_publish(
-        binding_id="binding-1",
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "link/evil.txt", "kind": "updated", "preimage_digest": sha256_of(outside / "evil.txt")}],
-    )
-    with pytest.raises(RuntimeConflictError, match="symlink"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    # 根外文件原封未动，publish 保持 STAGING（零副作用）。
-    assert (outside / "evil.txt").read_text(encoding="utf-8") == "v1"
-    assert repo.get_publish(pub["publish_id"])["status"] == "STAGING"
-
-
-def test_publish_rejects_db_tampered_dotdot_path(ctx, tmp_path):
-    """G3：DB 直改 manifest 绕开 stage 字符串检查 → 执行级 resolve 根包含兜底。
-
-    stage 的 _validate_manifest_rel_path 只在写入时拦字符串形态；manifest
-    存库后被人为改写（本地权威库被篡改）时，apply 前的 resolve 检查必须
-    独立再拦一次（B.2 拒绝式，不依赖存量数据可信）。
-    """
-    import sqlite3
-
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub = repo.create_publish(
-        binding_id="binding-1",
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "a.txt", "kind": "created", "postimage_digest": "d" * 64}],
-    )
-    # 直改 manifest_json：注入逃逸路径。
-    import json
-
-    tampered = json.dumps(
-        [{"path": "../escape.txt", "kind": "created", "postimage_digest": "d" * 64}]
-    )
-    with sqlite3.connect(str(repo.db_path)) as conn:
-        conn.execute(
-            "UPDATE publish_operations SET manifest_json = ? WHERE publish_id = ?",
-            (tampered, pub["publish_id"]),
-        )
-        conn.commit()
-    with pytest.raises(RuntimeConflictError, match="逃逸"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert not (tmp_path / "escape.txt").exists()
-    assert not (shared / "escape.txt").exists()
-
-
-def test_publish_rejects_staging_symlink_escape(ctx, tmp_path):
-    """G3：staging 侧 symlink 同样拒绝 —— os.replace 移动的是链接本身，
-    共享区会得到指向根外的 symlink（内容寻址断裂：digest 记账与实际
-    内容不符）。
-    """
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    outside = tmp_path / "outside"
-    shared.mkdir()
-    staging.mkdir()
-    outside.mkdir()
-    (outside / "evil.txt").write_text("payload", encoding="utf-8")
-    (staging / "link").symlink_to(outside, target_is_directory=True)
-    (staging / "link" / "evil.txt").write_text("real", encoding="utf-8")
-    pub = repo.create_publish(
-        binding_id="binding-1",
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "link/evil.txt", "kind": "created", "postimage_digest": sha256_of(staging / "link" / "evil.txt")}],
-    )
-    with pytest.raises(RuntimeConflictError, match="symlink"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert repo.get_publish(pub["publish_id"])["status"] == "STAGING"
-
-
-def test_publish_preimage_conflict(ctx, tmp_path):
-    """测试 10：同资源同 preimage 恰一发布，另一争用方 RESOURCE_VERSION_CONFLICT。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    # 第一个 publish：staging v1 → 共享 v1。
-    first = _staged_publish(repo, chain, shared, staging, "a.txt", "v1")
-    repo.publish(publish_id=first["publish_id"], staging_root=staging, shared_root=shared)
-    # 第二个 publish 声明同样 preimage（v1 的 digest）但共享已是 v1——
-    # preimage 匹配 → 恰好一次提交；再试一次（共享仍是 v1,preimage 仍匹配）
-    # 应正常（幂等内容）。构造真正的冲突：第二个 publish 用旧 digest 声明。
-    stale = staging / "a.txt"
-    stale.write_text("stale-preimage", encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub2 = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    # 声明 preimage = 一个不存在的旧版本 digest → 与共享现状失配 → 冲突。
-    repo.stage_publish_manifest(
-        pub2["publish_id"],
-        [{
-            "path": "a.txt",
-            "kind": "updated",
-            "preimage_digest": "f" * 64,
-            "postimage_digest": sha256_of(stale),
-        }],
-    )
-    with pytest.raises(RuntimeConflictError, match=RESOURCE_VERSION_CONFLICT):
-        repo.publish(publish_id=pub2["publish_id"], staging_root=staging, shared_root=shared)
-
-
-def test_publish_created_conflict(ctx, tmp_path):
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    (shared / "a.txt").write_text("exists", encoding="utf-8")
-    pub = _staged_publish(repo, chain, shared, staging, "a.txt", "v1")
-    with pytest.raises(RuntimeConflictError, match=RESOURCE_VERSION_CONFLICT):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-
-
-def test_publish_deleted(ctx, tmp_path):
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    target = shared / "old.txt"
-    target.write_text("bye", encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "old.txt", "kind": "deleted", "preimage_digest": sha256_of(target)}],
-    )
-    done = repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert done["status"] == "COMMITTED"
-    assert not target.exists()
-
-
-def test_publish_rejects_terminal_symlink_created(ctx, tmp_path):
-    """G3 补：created 项末段是 symlink → CAS 探测 openat(O_NOFOLLOW)
-    ELOOP 拒绝。修复前 target.exists() 跟随链接判「已存在」也能拦，但
-    仅靠路径级检查存在检查与 apply 之间的替换窗口；fd 层 O_NOFOLLOW
-    把探测与 apply 绑到同一父 fd，替换无隙可乘。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    real = tmp_path / "real.txt"
-    real.write_text("outside", encoding="utf-8")
-    (shared / "a.txt").symlink_to(real)
-    (staging / "a.txt").write_text("new", encoding="utf-8")  # CAS 在 preimage 前拒绝,不会读到它
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "a.txt", "kind": "created",
-          "postimage_digest": sha256_of(staging / "a.txt")}],
-    )
-    with pytest.raises(RuntimeConflictError, match="symlink"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert repo.get_publish(pub["publish_id"])["status"] == "STAGING"  # fail-closed 零副作用
-    assert (shared / "a.txt").is_symlink()  # 链接未被跟随/替换
-
-
-def test_publish_rejects_terminal_symlink_updated(ctx, tmp_path):
-    """G3 补：updated 项末段是 symlink（指向根外）→ preimage CAS
-    openat(O_NOFOLLOW) ELOOP 拒绝。修复前 sha256_of 跟随链接把根外
-    文件内容当 preimage 比对（CAS 可通过），TOCTOU 面在读取与替换之间；
-    fd 层探测即拒绝，外部文件连读都不发生。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    outside = tmp_path / "outside.txt"
-    outside.write_text("secret", encoding="utf-8")
-    (shared / "a.txt").symlink_to(outside)
-    (staging / "a.txt").write_text("new", encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "a.txt", "kind": "updated", "preimage_digest": sha256_of(outside)}],
-    )
-    with pytest.raises(RuntimeConflictError, match="symlink"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert outside.read_text(encoding="utf-8") == "secret"  # 外部未被写入
-    assert (shared / "a.txt").is_symlink()  # 链接未被替换
-
-
-def test_publish_rejects_terminal_symlink_deleted(ctx, tmp_path):
-    """G3 补：deleted 项末段是 symlink → CAS ELOOP 拒绝。修复前
-    is_file() 跟随链接判存在、unlink 只删链接（不逃逸但 preimage 校验
-    读了外部）；fd 层 fail-closed：链接既不读也不删。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    outside = tmp_path / "outside.txt"
-    outside.write_text("secret", encoding="utf-8")
-    link = shared / "a.txt"
-    link.symlink_to(outside)
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "a.txt", "kind": "deleted", "preimage_digest": sha256_of(outside)}],
-    )
-    with pytest.raises(RuntimeConflictError, match="symlink"):
-        repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert link.is_symlink()  # 链接未被删
-
-
-def test_publish_creates_nested_parent_dirs(ctx, tmp_path):
-    """G3 补：created 项目标父目录不存在 → fd-relative 逐段 mkdirat
-    创建（O_NOFOLLOW 保证中间段无 symlink），发布成功。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub = _staged_publish(repo, chain, shared, staging, "a/b/c.txt", "deep")
-    done = repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert done["status"] == "COMMITTED"
-    assert (shared / "a" / "b" / "c.txt").read_text(encoding="utf-8") == "deep"
-
-
-def test_publish_applies_permissions_fchmod(ctx, tmp_path):
-    """G3 补：permissions 项 fd-relative 后经 openat+O_NOFOLLOW 打开再
-    fchmod（路径不重解析），权限仍生效。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    src = staging / "a.txt"
-    src.write_text("hi", encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [{"path": "a.txt", "kind": "created", "postimage_digest": sha256_of(src),
-          "permissions": 0o640}],
-    )
-    done = repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-    assert done["status"] == "COMMITTED"
-    assert (shared / "a.txt").stat().st_mode & 0o777 == 0o640
-
-
-@pytest.mark.parametrize("crash_point", ["after_fence", "after_preimage", "mid_apply"])
-def test_publish_crash_points_land_dirty(ctx, tmp_path, crash_point):
-    """测试 13：publish 任一 crash point 只得到 COMMITTED 或 DIRTY/UNKNOWN。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub = _staged_publish(repo, chain, shared, staging, "a.txt", "v1")
-    result = repo.publish(
-        publish_id=pub["publish_id"],
-        staging_root=staging,
-        shared_root=shared,
-        crash_point=crash_point,
-    )
-    assert result["status"] in {"COMMITTED", "DIRTY", "UNKNOWN"}
-    if crash_point == "after_fence":
-        # fence 后立即崩 → 共享未动。
-        assert not (shared / "a.txt").exists()
-
-
-def test_publish_mid_apply_partial_files(ctx, tmp_path):
-    """mid_apply 崩溃：首个文件已写入，其余未动，状态 DIRTY（H.7 不谎报）。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    for name, content in (("one.txt", "1"), ("two.txt", "2")):
-        (staging / name).write_text(content, encoding="utf-8")
-    binding = repo.create_binding(
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        owner_id=OWNER,
-        root_path=str(shared),
-    )
-    pub = repo.create_publish(
-        binding_id=binding["binding_id"],
-        agent_run_id=chain["agent_run_id"],
-        attempt_id=chain["attempt_id"],
-        workspace_epoch=1,
-    )
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [
-            {"path": "one.txt", "kind": "created", "postimage_digest": sha256_of(staging / "one.txt")},
-            {"path": "two.txt", "kind": "created", "postimage_digest": sha256_of(staging / "two.txt")},
-        ],
-    )
-    result = repo.publish(
-        publish_id=pub["publish_id"],
-        staging_root=staging,
-        shared_root=shared,
-        crash_point="mid_apply",
-    )
-    assert result["status"] == "DIRTY"
-    assert (shared / "one.txt").exists()          # 第一个已 apply
-    assert not (shared / "two.txt").exists()      # 第二个未动
-    assert not (shared / "one.txt").is_symlink()
+    with repo._runtime_connection() as conn:
+        dirty = conn.execute(
+            "SELECT canonical_scope FROM resource_mutations WHERE state = 'DIRTY'"
+        ).fetchall()
+    assert [r["canonical_scope"] for r in dirty] == [""]
 
 
 # ------------------------------------------------------------ claim/binding
@@ -1464,61 +715,6 @@ def test_invalid_id_rejected_fail_closed(repo):
             directory_id_for_opaque(bad, kind="run_id")
     with repo._runtime_connection() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM id_path_mapping").fetchone()["n"] == 0
-
-
-# ------------------------------------------------------------------ G2 补（H.8/3.txt:303）
-# artifact record 主键独立 + 内容寻址 store：两个不同路径即使内容相同，
-# 也必须各有一条记录（修复前 INSERT OR IGNORE + digest 主键坍缩）。
-def test_publish_same_content_two_paths_keeps_two_records(ctx, tmp_path):
-    """G2（3.txt:303）：同内容不同路径 → 两条记录，artifact_record_id 独立，
-    content_digest 相同，content_path 指向同一内容寻址 store 文件（单副本）。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub = _staged_publish(repo, chain, shared, staging, "a.txt", "same")
-    (staging / "b.txt").write_text("same", encoding="utf-8")
-    repo.stage_publish_manifest(
-        pub["publish_id"],
-        [
-            {"path": "a.txt", "kind": "created", "postimage_digest": sha256_of(staging / "a.txt")},
-            {"path": "b.txt", "kind": "created", "postimage_digest": sha256_of(staging / "b.txt")},
-        ],
-    )
-    repo.publish(publish_id=pub["publish_id"], staging_root=staging, shared_root=shared)
-
-    artifacts = repo.artifacts_for_attempt(chain["attempt_id"])
-    assert sorted(a["rel_path"] for a in artifacts) == ["a.txt", "b.txt"]
-    ids = {a["artifact_record_id"] for a in artifacts}
-    digests = {a["content_digest"] for a in artifacts}
-    paths = {a["content_path"] for a in artifacts}
-    assert len(ids) == 2  # 主键独立：不坍缩
-    assert len(digests) == 1  # 内容 hash 相同
-    assert len(paths) == 1  # 内容寻址：store 单副本
-    for a in artifacts:
-        assert Path(a["content_path"]).read_text(encoding="utf-8") == "same"
-
-
-def test_publish_store_immutable_and_shared_across_attempts(ctx, tmp_path):
-    """G2：两次发布同内容（不同路径）→ 同一 store 文件（内容寻址去重），
-    记录各自独立；store 内容保持发布时冻结（immutable）。"""
-    chain, repo = ctx
-    shared = tmp_path / "shared"
-    staging = tmp_path / "staging"
-    shared.mkdir()
-    staging.mkdir()
-    pub1 = _staged_publish(repo, chain, shared, staging, "a.txt", "stable")
-    repo.publish(publish_id=pub1["publish_id"], staging_root=staging, shared_root=shared)
-    pub2 = _staged_publish(repo, chain, shared, staging, "b.txt", "stable")
-    repo.publish(publish_id=pub2["publish_id"], staging_root=staging, shared_root=shared)
-
-    artifacts = repo.artifacts_for_attempt(chain["attempt_id"])
-    assert len(artifacts) == 2
-    assert len({a["artifact_record_id"] for a in artifacts}) == 2
-    assert len({a["content_path"] for a in artifacts}) == 1  # 同 digest 单副本
-    # store 内容保持发布时冻结（immutable：二次发布不改首次 store 文件）。
-    assert Path(artifacts[0]["content_path"]).read_text(encoding="utf-8") == "stable"
 
 
 def test_legacy_artifact_schema_migrates_pk_and_backfills_digest(tmp_path):

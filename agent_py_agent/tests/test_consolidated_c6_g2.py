@@ -56,7 +56,6 @@ from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.agent.capability.skill_learning_protection import learning_protection_for_agent
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity
-from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import compact_operations as idle
@@ -1263,7 +1262,7 @@ def populated(tmp_path):
                          created_at=1.0, updated_at=1.0)
     rollup = TaskRollupRecord("task", status="RUNNING", running_agents=1, updated_at=1.0)
     store.upsert_agent_run(run)
-    store.upsert_task_rollup(rollup)
+    assert store.rebuild_task_rollup(run.root_task_id) == rollup
     return store, writer, run, rollup
 
 

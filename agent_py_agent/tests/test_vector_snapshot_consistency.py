@@ -260,7 +260,7 @@ def test_dimension_change_is_an_explicit_mismatch(tmp_path, monkeypatch) -> None
     mem.add("user", _FACTS[1])
     errors = mem.runtime_snapshot()["semantic_recall"]["errors"]
     assert errors["index"] == "VECTOR_DIMENSION_MISMATCH" and len(mem._vector_store()) == 1  # 不混进第二种长度
-    assert mem._semantic_records(_FACTS[0], 3) == []  # 3 维 query 对 2 维快照：明确失配，不打垃圾分
+    assert mem._semantic_records_report(_FACTS[0], 3)[0] == []  # 3 维 query 对 2 维快照：明确失配，不打垃圾分
     assert mem.runtime_snapshot()["semantic_recall"]["errors"]["identity"] == "VECTOR_DIMENSION_MISMATCH"
 
 

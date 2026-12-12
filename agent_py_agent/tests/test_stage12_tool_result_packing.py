@@ -302,10 +302,10 @@ def test_rotation_dedup_fallback_and_damaged_segment(home):
         stream.seek(offset)
         stream.write(b"!")
     assert blobs.rehydrate_tool_result(receipt, home) == result
-    assert archive._blob_record(home, good.ref)["text"].encode() == good.data
+    assert archive._blob_record_with_status(home, good.ref)[0]["text"].encode() == good.data
     path.unlink()
     with pytest.raises(archive._BodyUnavailable):
-        archive._blob_record(home, good.ref)
+        archive._blob_record_with_status(home, good.ref)[0]
     assert blobs.unpack_segments_to_legacy(home)["skipped"] == 1
     assert not path.exists()
     assert legacy_path(home, other).read_bytes() == other.data

@@ -1,17 +1,12 @@
 """memory_routing models 模块测试。
 
-测试 MemoryRoute、MemoryRouteMatch、MemoryPathResolution、MemoryReadReceipt 等数据类。
+测试 MemoryRoute、MemoryRouteMatch、MemoryPathResolution 等数据类。
 """
 from __future__ import annotations
-
-import time
-
-import pytest
 
 from agent_py_agent.agent.common.value_parsing import dedupe_strings
 from agent_py_agent.agent.memory_routing.models import (
     MemoryPathResolution,
-    MemoryReadReceipt,
     MemoryRoute,
     MemoryRouteMatch,
 )
@@ -73,31 +68,6 @@ def test_memory_route_authority_file_strips_whitespace():
     """测试 authority_file 去除空白。"""
     route = MemoryRoute(route_id="r1", topic="t", source_file="  rules/test.md  ")
     assert route.authority_file() == "rules/test.md"
-
-
-def test_memory_route_trigger_terms():
-    """测试 trigger_terms 合并关键词和相关词。"""
-    route = MemoryRoute(
-        route_id="r1",
-        topic="t",
-        trigger_keywords=["kw1"],
-        related_terms=["related_term1"],
-    )
-    terms = route.trigger_terms()
-    assert "kw1" in terms
-    assert "related_term1" in terms
-
-
-def test_memory_route_trigger_terms_removes_duplicates():
-    """测试 trigger_terms 去除重复。"""
-    route = MemoryRoute(
-        route_id="r1",
-        topic="t",
-        trigger_keywords=["same"],
-        related_terms=["same"],
-    )
-    terms = route.trigger_terms()
-    assert terms.count("same") == 1
 
 
 # ── MemoryRouteMatch 测试 ───────────────────────────────────────────────────
@@ -168,64 +138,6 @@ def test_memory_path_resolution_strict():
 
 # ── MemoryReadReceipt 测试 ─────────────────────────────────────────────────
 
-def test_memory_read_receipt_basic():
-    """测试基本 MemoryReadReceipt。"""
-    receipt = MemoryReadReceipt(
-        route_id="r1",
-        authority_path="rules/test.md",
-        status="planned",
-    )
-    assert receipt.route_id == "r1"
-    assert receipt.status == "planned"
-    assert receipt.read_at == 0.0
-    assert receipt.content_hash == ""
-
-
-def test_memory_read_receipt_mark_now():
-    """测试 mark_now 补时间戳。"""
-    receipt = MemoryReadReceipt(
-        route_id="r1",
-        authority_path="p.md",
-        status="read",
-    )
-    before = time.time() - 1
-    result = receipt.mark_now()
-    after = time.time() + 1
-
-    assert receipt.read_at >= before
-    assert receipt.read_at <= after
-    assert result is receipt  # 返回 self
-
-
-def test_memory_read_receipt_mark_now_idempotent():
-    """测试 mark_now 已有时戳不覆盖。"""
-    receipt = MemoryReadReceipt(
-        route_id="r1",
-        authority_path="p.md",
-        status="read",
-        read_at=12345.0,
-    )
-    receipt.mark_now()
-    assert receipt.read_at == 12345.0
-
-
-def test_memory_read_receipt_full_fields():
-    """测试完整字段。"""
-    receipt = MemoryReadReceipt(
-        route_id="full-receipt",
-        authority_path="rules/full.md",
-        status="read",
-        reasons=["命中关键词"],
-        read_at=123456.0,
-        content_hash="sha256abc",
-        elapsed_ms=15.5,
-        error="",
-    )
-    assert receipt.reasons == ["命中关键词"]
-    assert receipt.content_hash == "sha256abc"
-    assert receipt.elapsed_ms == 15.5
-
-
 # ── _dedupe 测试 ───────────────────────────────────────────────────────────
 
 def test_dedupe_preserves_order():
@@ -255,18 +167,6 @@ def test_memory_route_empty_route_id():
     """测试空 route_id 可以创建（验证层会报错）。"""
     route = MemoryRoute(route_id="", topic="测试")
     assert route.route_id == ""
-
-
-def test_memory_read_receipt_error_status():
-    """测试错误状态回执。"""
-    receipt = MemoryReadReceipt(
-        route_id="r1",
-        authority_path="p.md",
-        status="error",
-        error="文件不存在",
-    )
-    assert receipt.status == "error"
-    assert receipt.error == "文件不存在"
 
 
 def test_memory_route_match_negative_score():

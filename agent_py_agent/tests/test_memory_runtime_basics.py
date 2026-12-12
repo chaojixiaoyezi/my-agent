@@ -14,13 +14,7 @@ from agent_py_agent.agent.agent_core._runtime_params import ArchiveRunParams, Es
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.backends.errors import ProviderContextWindowError
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.memory_archive import (
-    CompressionSnapshot,
-    RawMemoryEvent,
-    append_raw_event,
-    append_snapshot,
-    has_resume_trigger,
-)
+from agent_py_agent.agent.memory_archive.resume_context import _has_resume_trigger
 from agent_py_agent.agent.settings import AgentConfig
 
 
@@ -489,6 +483,6 @@ def test_continue_inside_new_cli_task_does_not_resume_old_task(tmp_path):
 
     result = agent.run("请整理这个目录，内容很多也要继续往下做，最后写报告。", save=False)
 
-    assert has_resume_trigger("请整理这个目录，内容很多也要继续往下做，最后写报告。") is False
+    assert _has_resume_trigger("请整理这个目录，内容很多也要继续往下做，最后写报告。") is False
     assert result.memory_resume_context_injected is False
     assert "huge-md5-100mb" not in result.prompt

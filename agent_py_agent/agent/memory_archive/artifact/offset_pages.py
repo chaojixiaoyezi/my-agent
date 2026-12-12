@@ -242,11 +242,6 @@ def _fresh_doc(leaf: str, info: os.stat_result, sealed: str, next_seq: int) -> d
             "runs": [], "next_seq": next_seq, "retire": [], "generation": []}
 
 
-# 函数用途: 计算 run 头的 16 字节摘要十六进制。
-def _header_digest(header: bytes) -> str:
-    return hashlib.blake2b(header, digest_size=16).hexdigest()
-
-
 # 函数用途: 计算 run 文件各段的起始偏移与总长。
 def _run_layout(bits: int, rows: int, refs: int) -> tuple[int, int, int, int, int, int]:
     table = _HEADER.size + 16

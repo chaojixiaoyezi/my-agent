@@ -122,12 +122,6 @@ class EnsureSubagentTaskWorkspaceRequest:
     task: Any
 
 
-def task_workspace_path(workspace: str | Path, task_id: str) -> Path:
-    """Return the task workspace path under a subagent manager workspace."""
-
-    return Path(workspace) / "tasks" / safe_path_segment(task_id, default="task", replacement="_")
-
-
 def resolve_task_workspace_root(workspace: str | Path, task: Any, task_id: str) -> Path:
     # attributes 里的 task_root 是自报路径（audit 体系有意把任务工作区放到
     # manager workspace 外），只在与框架已写字段 task_workspace_dir 同域、或
@@ -412,5 +406,4 @@ __all__ = [
     "TaskWorkspacePaths",
     "ensure_subagent_task_workspace",
     "subagent_task_workspace_paths",
-    "task_workspace_path",
 ]

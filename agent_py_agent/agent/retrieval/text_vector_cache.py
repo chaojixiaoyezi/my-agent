@@ -39,15 +39,7 @@ import threading
 from array import array
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Protocol, runtime_checkable
 from weakref import WeakValueDictionary
-
-
-@runtime_checkable
-class EmbeddingIdentity(Protocol):
-    """能提供缓存键指纹所需的嵌入身份(实现类/端点/模型)。"""
-
-    def __call__(self) -> str: ...
 
 
 class _TextSnapshot(Mapping):

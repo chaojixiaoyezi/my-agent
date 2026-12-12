@@ -4,7 +4,7 @@ USER.md 同键不同值新增的回执提示，以及做梦计划报告里的同
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -30,7 +30,6 @@ from agent_py_agent.agent.memory_store.lessons import (
 )
 from agent_py_agent.agent.memory_store.recall import MemoryRecallScope, hot_memory_records
 from agent_py_agent.agent.memory_store.user_profile_dream import (
-    plan_report_dict,
     plan_user_profile_consolidation,
 )
 from agent_py_agent.tests.test_hot_budget import _hot_candidate, _lesson, _ListRepository
@@ -413,7 +412,7 @@ def test_dream_plan_report_lists_same_key_conflicts_and_keeps_both_values() -> N
     plan = plan_user_profile_consolidation(content)
 
     terminals = (persona_entry_id("user", "常用终端: iTerm2"), persona_entry_id("user", "常用终端: Ghostty"))
-    assert plan_report_dict(plan)["same_key_conflicts"] == (("常用终端", terminals),)
+    assert asdict(plan)["same_key_conflicts"] == (("常用终端", terminals),)
     assert set(terminals) <= set(plan.kept_source_ids)
     assert persona_entry_id("user", "语言: 中文") in plan.superseded_ids
     assert "常用终端: iTerm2" in plan.consolidated_content and "常用终端: Ghostty" in plan.consolidated_content

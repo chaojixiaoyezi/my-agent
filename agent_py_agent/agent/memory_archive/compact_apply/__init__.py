@@ -9,6 +9,10 @@ from ...common.json_io import (
     locked_json_path,
     write_private_text_file_atomic,
 )
+from ..compact_state_run_intent import (
+    compaction_state_payload,
+    positive_int,
+)
 
 """non-destructive memory compact apply records.
 
@@ -409,7 +413,7 @@ def apply_bundle_payload(
         "refs": dict(payload.get("refs", compact_apply_refs(paths))),
         "lineage": dict(payload.get("lineage", {})),
         "main_context_bundle_match": dict(payload.get("main_context_bundle_match", {})),
-        "compaction_state": _compaction_state_summary(payload.get("compaction_state", {})),
+        "compaction_state": compaction_state_payload(payload.get("compaction_state", {})),
         "restore_refs_summary": restore_refs_summary(restore_refs),
         "work_state_summary": work_state_summary(work_state),
         "resume_focus": _resume_focus_summary(work_state),
@@ -432,7 +436,7 @@ def ledger_record(payload: dict[str, Any]) -> dict[str, Any]:
         "scope": payload["scope"],
         "refs": payload["refs"],
         "lineage": dict(payload.get("lineage", {})),
-        "compaction_state": _compaction_state_summary(payload.get("compaction_state", {})),
+        "compaction_state": compaction_state_payload(payload.get("compaction_state", {})),
         "main_context_bundle_match": dict(payload.get("main_context_bundle_match", {})),
         "created_at": payload["created_at"],
         "content_preserved": payload["content_preserved"],
@@ -467,7 +471,7 @@ def build_compact_apply_lineage(request: CompactApplyLineageRequest) -> dict[str
     with closing(_committed_scope_records(request.ledger_path, request.run_scope_id)) as records:
         previous = next(records, {})
     previous_lineage = previous.get("lineage", {}) if isinstance(previous.get("lineage"), dict) else {}
-    previous_cycle = _positive_int(previous_lineage.get("cycle_index"))
+    previous_cycle = positive_int(previous_lineage.get("cycle_index"))
     if previous and previous_cycle == 0:
         previous_cycle = sum(1 for _ in _committed_scope_records(request.ledger_path, request.run_scope_id))
     refs = previous.get("refs", {}) if isinstance(previous.get("refs"), dict) else {}
@@ -485,12 +489,6 @@ def build_compact_apply_lineage(request: CompactApplyLineageRequest) -> dict[str
         "previous_apply_bundle_ref": str(refs.get("apply_bundle") or ""),
         "content_preserved": True,
     }
-
-
-def finalize_apply_payload(request: CompactApplyFinalizeRequest) -> None:
-    """Attach validation outputs and write metadata plus ledgers."""
-    with locked_json_path(request.paths["ledger_jsonl"]):
-        _finalize_apply_payload_unlocked(request)
 
 
 def _finalize_apply_payload_unlocked(request: CompactApplyFinalizeRequest) -> None:
@@ -642,20 +640,6 @@ def _file_refs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             **{key: list(item[key]) for key in ("event_ids", "content_hashes") if key in item},
         })
     return refs
-
-
-def _compaction_state_summary(value: Any) -> dict[str, Any]:
-    state = value if isinstance(value, dict) else {}
-    work = state.get("work", {}) if isinstance(state.get("work"), dict) else {}
-    return {
-        "compact_id": str(state.get("compact_id") or ""),
-        "compact_index": int(state.get("compact_index", 0) or 0),
-        "previous_compact_id": str(state.get("previous_compact_id") or ""),
-        "handoff_summary_ref": str(state.get("handoff_summary_ref") or ""),
-        "previous_handoff_summary_ref": str(state.get("previous_handoff_summary_ref") or ""),
-        "goal": str(work.get("goal") or ""),
-        "next_step": str(work.get("next_step") or ""),
-    }
 
 
 def _restore_steps() -> list[str]:
@@ -812,14 +796,6 @@ def _open_compact_file(root: Path, parts: tuple[str, ...]) -> Iterator[BinaryIO]
         yield handle
 
 
-def _positive_int(value: Any) -> int:
-    try:
-        result = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return result if result > 0 else 0
-
-
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     # LLM: self-check/metadata 等 JSON 带压缩正文，改走私有原子写（0600/0700）；缩进与尾换行保持原样。
     # 函数用途: 以仅本人可读写的权限原子替换一个 JSON 文件（写文件、可能 chmod 目录）。
@@ -893,7 +869,6 @@ __all__ = [
     "compact_candidate_counts",
     "compact_risk_level",
     "compact_scope_hash",
-    "finalize_apply_payload",
     "ledger_record",
     "render_compact_context_markdown",
     "restore_refs_payload",

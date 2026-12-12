@@ -87,19 +87,6 @@ def write_parent_summary_placeholder(path: Path, task_id: str, child_run_id: str
     write_private_text_file_atomic(path, content)
 
 
-def blackboard_content(task_id: str) -> str:
-    """Return the default task-local shared blackboard body."""
-
-    return (
-        "# Blackboard\n\n"
-        f"- task_id: {task_id}\n"
-        "- purpose: shared task-local facts, decisions, blockers, and handoff notes\n\n"
-        "## Facts\n\n- 暂无\n\n"
-        "## Decisions\n\n- 暂无\n\n"
-        "## Blockers\n\n- 暂无\n"
-    )
-
-
 def _yaml_quote(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -110,7 +97,6 @@ def _indent_block(value: str) -> str:
 
 __all__ = [
     "WriteTaskYamlRequest",
-    "blackboard_content",
     "write_parent_summary_placeholder",
     "write_summary",
     "write_task_yaml",

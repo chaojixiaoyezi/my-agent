@@ -122,21 +122,6 @@ def test_writer_normalizes_owned_copy(tmp_path):
     validate_candidate(loaded)
 
 
-# LLM: 合并预备必须沿原CAS与状态机，不能因一个快捷入口绕过用户确认或正式提交。
-# 函数用途: 验证补默认落点和批准只写一次，同时拒绝陈旧快照。
-def test_automatic_preparation_combines_default_target_and_approval(tmp_path):
-    service = module.CandidateService(tmp_path / "candidates.jsonl")
-    original = service.observe(replace(_user_observation(), promotion_target="none"))
-    prepare = getattr(service, "prepare_automatic_promotion", None)
-    assert callable(prepare), "缺少单写晋升准备入口"
-    with patch.object(module, "_write_candidates_unlocked", wraps=module._write_candidates_unlocked) as writer:
-        prepared = prepare(original, reviewer="promotion-service", reason="verified")
-    assert writer.call_count == 1
-    assert prepared.status == "approved" and prepared.promotion_target == "long_term"
-    with pytest.raises(module.CandidateStateChangedError):
-        prepare(original, reviewer="promotion-service")
-
-
 # LLM: 仅spy索引构建次数，实际合并/冲突算法照跑；拒绝观察不得留下来源版本约束污染下一条。
 # 函数用途: 验证冲突预演一次建索引且拒绝项没有半合并副作用。
 def test_split_conflicts_builds_indices_once_and_never_mutates_rejected_state():
@@ -496,17 +481,6 @@ def test_promoted_remove_retry_still_cleans_orphan_cold_versions(tmp_path):
     module._write_cold_changes(service.path, {archive.name: old_cold})
     service.mark_promoted(row.candidate_id, reviewer="test", promotion_ref="entry-1")
     assert "macOS" not in archive.read_text()
-
-
-# LLM: 已批准但未补默认落点的合法旧候选，也应由同一个快照CAS入口一次写盘完成准备。
-# 函数用途: 验证同状态只放行受限默认目标修复，且不是第二次全表写入。
-def test_automatic_preparation_repairs_only_missing_target_of_approved_candidate(tmp_path):
-    service = module.CandidateService(tmp_path / "candidates.jsonl")
-    row = service.observe(replace(_user_observation(), promotion_target="none"))
-    approved = service.transition(row.candidate_id, "approved", reviewer="test")
-    with patch.object(module, "_write_candidates_unlocked", wraps=module._write_candidates_unlocked) as writer:
-        updated = service.prepare_automatic_promotion(approved, reviewer="promotion-service")
-    assert writer.call_count == 1 and updated.promotion_target == "long_term" and updated.status == "approved"
 
 
 # LLM: 数量溢出不能无视一天冷却，新终态即使超限仍保完整；未达年龄阈值的冷却行才按溢出压实。

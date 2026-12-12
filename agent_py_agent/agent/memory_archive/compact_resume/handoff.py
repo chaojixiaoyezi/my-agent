@@ -15,6 +15,13 @@ from ..compact_artifact_read_hints import (
     artifact_read_hints_from_work_state,
 )
 from ..compact_runtime_handoff import render_runtime_handoff_lines, runtime_handoff_payload
+from ..compact_state_run_intent import (
+    action_guard_payload,
+    compaction_state_payload,
+    desired_outputs_payload,
+    handoff_summary_payload,
+    tests_payload,
+)
 from ..schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,
@@ -53,9 +60,9 @@ def build_compact_resume_handoff(request: CompactResumeHandoffRequest) -> dict[s
         "current_phase": str(work_state.get("phase") or ""),
         "next_step": str(work_state.get("next_step") or ""),
         "next_actions": list(request.next_actions),
-        "acceptance": _items_payload(work_state.get("acceptance")),
-        "constraints": _items_payload(work_state.get("constraints")),
-        "latest_tests": _tests_payload(work_state.get("latest_tests")),
+        "acceptance": desired_outputs_payload(work_state.get("acceptance")),
+        "constraints": desired_outputs_payload(work_state.get("constraints")),
+        "latest_tests": tests_payload(work_state.get("latest_tests")),
         "changed_files": sequence_strings(work_state.get("changed_files")),
         "read_files": sequence_strings(work_state.get("read_files")),
         "captured_refs": captured_refs_payload(work_state),
@@ -65,14 +72,14 @@ def build_compact_resume_handoff(request: CompactResumeHandoffRequest) -> dict[s
         "recommended_read_paths": list(request.recommended_read_paths),
         "main_context_bundle": dict(request.main_context_bundle),
         "runtime_handoff": runtime_handoff_payload(work_state.get("runtime_handoff")),
-        "compaction_state": _compaction_state_payload(request.compaction_state),
-        "handoff_summary": _handoff_summary_payload(request.compaction_state, request.handoff_summary),
+        "compaction_state": compaction_state_payload(request.compaction_state),
+        "handoff_summary": handoff_summary_payload(request.compaction_state, request.handoff_summary),
         "fail_safe_checkpoints": _fail_safe_checkpoint_payloads(request.fail_safe_checkpoints),
         "fail_safe_checkpoint_load_errors": _load_error_payloads(request.fail_safe_checkpoint_load_errors),
         "missing_fields": sequence_strings(work_state.get("missing_fields")),
         "completion_prompt": dict(request.completion_prompt),
         "consistency_status": str(request.consistency.get("status", "")),
-        "action_guard": _action_guard_payload(request.action_guard),
+        "action_guard": action_guard_payload(request.action_guard),
     }
     if recheck := pending_task_source_recheck(work_state):
         payload["task_source_recheck"] = recheck
@@ -178,59 +185,6 @@ def _coverage_line(label: str, item: dict[str, Any]) -> str:
     total = item.get("total_chars")
     next_value = item.get("next_offset")
     return f"{label}: source_path={source} covered_until={covered} total_chars={total} next_offset={next_value} complete={complete}"
-
-
-def _items_payload(value: Any) -> dict[str, Any]:
-    payload = value if isinstance(value, dict) else {}
-    return {
-        "items": sequence_strings(payload.get("items")),
-        "source_status": str(payload.get("source_status") or "not_recorded"),
-        "source_paths": sequence_strings(payload.get("source_paths")),
-    }
-
-
-def _tests_payload(value: Any) -> dict[str, Any]:
-    payload = value if isinstance(value, dict) else {}
-    return {
-        "status": str(payload.get("status") or "not_recorded"),
-        "items": sequence_strings(payload.get("items")),
-        "source_paths": sequence_strings(payload.get("source_paths")),
-    }
-
-
-def _action_guard_payload(action_guard: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "status": str(action_guard.get("status", "")),
-        "mode": str(action_guard.get("mode", "")),
-        "allowed_to_continue": bool(action_guard.get("allowed_to_continue")),
-        "allowed_next_action": str(action_guard.get("allowed_next_action", "")),
-        "automatic_tool_execution": str(action_guard.get("automatic_tool_execution", "none")),
-        "missing_fields": sequence_strings(action_guard.get("missing_fields")),
-    }
-
-
-def _compaction_state_payload(value: Any) -> dict[str, Any]:
-    state = value if isinstance(value, dict) else {}
-    work = state.get("work", {}) if isinstance(state.get("work"), dict) else {}
-    return {
-        "compact_id": str(state.get("compact_id") or ""),
-        "compact_index": int(state.get("compact_index", 0) or 0),
-        "previous_compact_id": str(state.get("previous_compact_id") or ""),
-        "handoff_summary_ref": str(state.get("handoff_summary_ref") or ""),
-        "previous_handoff_summary_ref": str(state.get("previous_handoff_summary_ref") or ""),
-        "goal": str(work.get("goal") or ""),
-        "next_step": str(work.get("next_step") or ""),
-    }
-
-
-def _handoff_summary_payload(state_value: Any, summary: str) -> dict[str, Any]:
-    state = state_value if isinstance(state_value, dict) else {}
-    return {
-        "ref": str(state.get("handoff_summary_ref") or ""),
-        "previous_ref": str(state.get("previous_handoff_summary_ref") or ""),
-        "text": str(summary or ""),
-        "authoritative": False,
-    }
 
 
 def _fail_safe_checkpoint_payloads(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -180,14 +180,6 @@ def test_compact_fallbacks_follow_the_canonical_defaults(monkeypatch):
         compact_landmark_max_tokens=0))).landmark_budget_tokens == 0
 
 
-def test_legacy_library_cap_is_only_a_canonical_default_alias(monkeypatch):
-    from agent_py_agent.agent.memory_store import generation_manifest
-
-    monkeypatch.setattr(generation_manifest, "MemoryPolicyV2", lambda: SimpleNamespace(active_library_max_chars=43210))
-    module = runpy.run_path(jsonl.__file__, run_name=jsonl.__name__)
-    assert module["MEMORY_LIBRARY_WRITE_CAP_CHARS"] == 43210
-
-
 def test_retention_slice_reads_each_configured_dimension(monkeypatch):
     clock = [10.0]
     monkeypatch.setattr(retention_scan_budget.time, "monotonic", lambda: clock[0])

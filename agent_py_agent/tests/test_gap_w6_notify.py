@@ -485,7 +485,7 @@ def test_keyset_100k_rows_equal_timestamps_index_and_owner_filtering(world, monk
     def forbidden_scan(*_a, **_k):
         pytest.fail('不得退回全量 outbox 扫描')
 
-    monkeypatch.setattr(notify.RuntimeRepository, 'list_outbox', forbidden_scan)
+    monkeypatch.setattr(notify.RuntimeRepository, 'list_outbox', forbidden_scan, raising=False)
     first_call = world.call('notify.deliveries.list', {'limit': 17})
     first = notify.handle_notify(first_call)
     second = notify.handle_notify(world.call('notify.deliveries.list', {'limit': 17, 'cursor': first['next_cursor']}))

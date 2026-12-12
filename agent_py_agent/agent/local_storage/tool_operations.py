@@ -21,6 +21,7 @@ from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
 from ..contracts.tool_execution_result import matches_tool_execution_result
+from .runtime_gate_ledger import _json_loads
 
 TOOL_OPERATION_RUNNING = "running"
 TOOL_OPERATION_SUCCEEDED = "succeeded"
@@ -1042,16 +1043,6 @@ def _json_dumps(value: object) -> str:
         separators=(",", ":"),
         default=str,
     )
-
-
-def _json_loads(value: object) -> dict[str, Any]:
-    if not isinstance(value, str) or not value:
-        return {}
-    try:
-        payload = json.loads(value)
-    except json.JSONDecodeError:
-        return {}
-    return dict(payload) if isinstance(payload, dict) else {}
 
 
 __all__ = [

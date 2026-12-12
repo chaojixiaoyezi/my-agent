@@ -284,12 +284,6 @@ def _blob_record_with_status(owner_root: Path, ref: str) -> tuple[dict, bool]:
         return {"ref": ref, "base64": base64.b64encode(data).decode("ascii")}, False
 
 
-# 函数用途: 读取并按摘要校验一份外置正文，返回冷档里随行携带的正文记录。
-def _blob_record(owner_root: Path, ref: str) -> dict:
-    record, _is_missing = _blob_record_with_status(owner_root, ref)
-    return record
-
-
 def _prepare_segments(generation: str, groups: dict[str, list[tuple[int, bytes]]]) -> list:
     """准备同期间段字节。内容摘要让完整正文补封与先前的缺正文段各有独立路径。"""
     tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
@@ -990,12 +984,6 @@ def verify_runtime_segment_slice(owner_root: Path, segment: dict, *, max_bytes: 
     )
     _store_verified_segment(root, proof)
     return proof, None, bytes_read, False
-
-
-# 函数用途: 在写锁外调用统一段校验器读取并解析冷档段成员，返回 (已核验段或 None, 错误或 None, 读盘字节)。
-def verify_runtime_segment(owner_root: Path, segment: dict) -> tuple[_VerifiedSegment | None, dict | None, int]:
-    proof, err, bytes_read, _deferred = verify_runtime_segment_slice(owner_root, segment)
-    return proof, err, bytes_read
 
 
 # 函数用途: 分片扫描历史已发布冷段中的 missing:true 记录，供迁移编排器发现并补封已恢复的旧段正文。
