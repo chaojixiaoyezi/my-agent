@@ -438,3 +438,55 @@ def test_disable_drain_then_delete_via_admin_and_ordinary_queue(admin, monkeypat
         assert _delete(tool).ok and store.get("alpha") is None
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("home_present", [True, False], ids=["original-home", "no-home"])
+def test_previous_enabled_snapshot_keeps_pending_deletion_on_read(tmp_path, home_present):
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+    from agent_py_agent.agent.user_space.local_user_store import LocalUser
+
+    store = LocalUserStore(tmp_path)
+    uid = "fixture"
+    home = store.owner_home(uid).home_dir
+    if home_present:
+        home.mkdir(parents=True)
+    source = store.directory_identity(("owners", "local", uid)) if home_present else [12, 34]
+    initial = LocalUser(uid, "enabled", 1, "示例", "t0", "t0", 1).to_dict()
+    pending = {"key": "a" * 32, "source": source}
+    record = {"schema": "local-user.v1", "user": {**initial, "revision": 3},
+              "provision": {"phase": "committed", "operation_id": "fixture-op", "home_identity": source},
+              "operations": {"fixture-op": initial}, "deletion": pending}
+    path = tmp_path / "local_users" / f"{uid}.json"
+    path.parent.mkdir()
+    original = json.dumps(record).encode()
+    path.write_bytes(original)
+
+    user, = store.list_users()
+    assert (user.user_id, user.status, user.revision) == (uid, "deleting", 3)
+    assert store.read_record(uid)["deletion"] == pending
+    with pytest.raises(HostAPIError) as refused:
+        store.require_enabled(uid)
+    assert (refused.value.code, refused.value.status) == ("USER_DISABLED", 403)
+    assert path.read_bytes() == original and home.exists() is home_present
+    assert not (path.parent / "archive").exists()
+
+
+def test_deletion_retry_hides_exception_type_from_public_text(monkeypatch):
+    from agent_py_agent.agent.gateway_parts import users_control_service
+    from agent_py_agent.agent.tooling.admin_controls_tool import _user_control
+    from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserDeletionIncomplete
+
+    error = LocalUserDeletionIncomplete(7, "OSError")
+
+    def incomplete(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(users_control_service, "delete_local_user", incomplete)
+    result = _user_control(SimpleNamespace(home_paths=None), {"action": "delete_user", "user_id": "fixture"})
+    assert not result.ok and result.error_code == "STORE_UNAVAILABLE" and result.effect_outcome == "unknown"
+    assert "OSError" not in result.output + result.next_action + str(error)
+    reply = json.loads(result.output)
+    assert reply["error"]["retryable"] and reply["error"]["expected_revision"] == 7
+    assert reply["error"]["message"] == reply["next_action"] == result.next_action
+    assert "清理" in result.next_action and "继续删除" in result.next_action and "7" in result.next_action
+    assert error.exception_type == "OSError"

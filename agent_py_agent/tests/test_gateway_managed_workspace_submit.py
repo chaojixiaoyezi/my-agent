@@ -639,3 +639,43 @@ def test_running_personal_turn_steers_once_then_stops_and_starts_fresh(portal, r
     assert not next_turn.get("target_turn_id") and queued["request_id"] != input_id
     if not stop_after_ack:
         assert read_json_file(pending)["conversation"]["thread_id"] == old_thread
+
+
+@pytest.mark.parametrize("case", ["disabled", "maintenance", "revision"])
+def test_registered_refusal_explains_next_choice_without_changing_contract(tmp_path, case):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.http_handlers import _send_personal_control_error
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+    from agent_py_agent.agent.user_space.local_user_store import LocalUser
+
+    store = LocalUserStore(tmp_path)
+    uid = "fixture"
+    home = store.owner_home(uid).home_dir
+    home.mkdir(parents=True)
+    initial = LocalUser(uid, "enabled", 1, "示例", "t0", "t0", 1).to_dict()
+    status = "disabled" if case == "disabled" else "enabled"
+    record = {"schema": "local-user.v1", "user": {**initial, "status": status, "revision": 2},
+              "provision": {"phase": "committed", "operation_id": "fixture-op",
+                            "home_identity": store.directory_identity(("owners", "local", uid))},
+              "operations": {"fixture-op": initial}}
+    store.save(uid, record)
+    if case == "maintenance":
+        (home / "owner_status.json").write_text('{"status":"disabled"}', encoding="utf-8")
+
+    with pytest.raises(HostAPIError) as refused:
+        store.require_enabled(uid, revision=1 if case == "revision" else 2)
+    sent = []
+    _send_personal_control_error(SimpleNamespace(_send_json=lambda *args: sent.append(args)), refused.value)
+    (http_status, response), = sent
+    expected = (409, "USER_REVISION_CHANGED") if case == "revision" else (403, "USER_DISABLED")
+    assert (http_status, response["error_code"]) == expected
+    assert response["ok"] is False and response["effect_outcome"] == "not_started"
+    message = response["message"]
+    assert response["error"] == {"code": expected[1], "outcome": "not_started",
+                                  "message": message, "retryable": False}
+    assert expected[1] not in message and "未执行" in message
+    if case == "revision":
+        assert "变化" in message and "刷新" in message
+    else:
+        assert "停用" in message and "管理员" in message and "切换" in message
