@@ -162,13 +162,13 @@ from agent_py_agent.agent.prompting_parts.memory_context import BudgetedMemoryRe
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.settings.config import AgentConfig
-from agent_py_agent.agent.subagents.manager import SubAgentManager
-from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
-from agent_py_agent.agent.subagents.models import SubAgentParsedOutput, SubAgentTask
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaProjection
 from agent_py_agent.tests.test_skill_learning import BODY
-from agent_py_agent.tests.test_skill_proposals import seed_proposals_from_candidates
+from agent_py_agent.tests.test_skill_proposals import (
+    _record_lesson,
+    seed_proposals_from_candidates,
+)
 from agent_py_agent.tests.test_sm_w2_usage_strikes import (
     _publish,
     _record_real_use,
@@ -2744,13 +2744,11 @@ def _make_candidate(
 def _runner_runtime(tmp_path: Path) -> SimpleNamespace:
     home = ensure_my_agent_home(tmp_path / "home")
     candidates = CandidateService(home.owner_memory_candidates_jsonl)
-    manager = SubAgentManager(tmp_path / "subagents", candidate_service=candidates)
     s1_service = SkillProposalService(home)
     learning_store = SkillLearningStore.for_home(home)
     return SimpleNamespace(
         home=home,
         candidates=candidates,
-        manager=manager,
         s1_service=s1_service,
         learning_store=learning_store,
     )
@@ -2851,124 +2849,6 @@ def test_lesson_carrier_distinguishes_raw_inputs_and_never_inflates_draft_templa
         _make_candidate("1. a\n2. b", scope="invalid"),  # type: ignore[arg-type]
     ):
         assert lesson_carrier(malformed) == "lesson"  # type: ignore[arg-type]
-
-
-# ---- 2. runner_result_service 独家路由与 V2-4 防弹窗 ----
-
-
-def test_runner_exclusive_carrier_routing_never_creates_s1_popups(tmp_path: Path) -> None:
-    ctx = _runner_runtime(tmp_path)
-    ctx.manager.skill_proposals = ctx.s1_service
-    received: list[list[str]] = []
-
-    def _enqueue(candidates):
-        ids = [item.candidate_id for item in candidates]
-        received.append(ids)
-        return {
-            "queued": [{"candidate_id": cid, "request_key": "aa11bb22cc33dd44", "status": "queued"} for cid in ids],
-            "refused": [],
-            "deferred": [],
-        }
-
-    ctx.manager.enqueue_lesson_candidates = _enqueue
-    task = ctx.manager.create_run(goal="排查并沉淀工作流经验", thought="记录", plan=["检查"])
-    decl = "修改共享文件前先核对版本号。"
-    proc = "1. 先读取当前版本。\n2. 执行比较交换更新。"
-    structured = SubAgentParsedOutput(found=True, ok=True, status="DONE", summary="完成", lessons=[decl, proc])
-
-    result = ctx.manager.runner_result.record_runner_result(
-        RecordRunnerResultParams(
-            run_id=task.id,
-            dry_run=False,
-            ok=True,
-            message="完成",
-            status="DONE",
-            turn_end_reason="completed",
-            structured_output=structured,
-        )
-    )
-    saved = ctx.manager.load(task.id)
-    work_log = Path(saved.work_log_file).read_text(encoding="utf-8")
-    recorded_candidates = ctx.candidates.list()
-
-    assert result.ok is True and saved.status == "DONE"
-    assert len(recorded_candidates) == 2
-    assert len(received) == 1 and len(received[0]) == 1
-    proc_cand = next(item for item in recorded_candidates if item.content == proc)
-    assert received[0] == [proc_cand.candidate_id]
-    assert "skill_carrier_queued=1 skill_carrier_duplicate=0 skill_carrier_deferred=0 skill_carrier_refused=0" in work_log
-    assert "skill_proposals" not in work_log
-    assert not ctx.home.owner_skill_proposals_dir.exists()
-
-
-def test_runner_missing_disabled_or_failing_callback_defers_without_s1_fallback(tmp_path: Path) -> None:
-    proc = "1. 先检查环境。\n2. 再执行写入。"
-
-    # A. 回调缺失（即使挂着 S1 skill_proposals 也绝不回退生成 S1 待确认提案）
-    ctx_missing = _runner_runtime(tmp_path / "missing")
-    ctx_missing.manager.skill_proposals = ctx_missing.s1_service
-    task_a = ctx_missing.manager.create_run(goal="验证缺失回调", thought="t", plan=["p"])
-    res_a = ctx_missing.manager.runner_result.record_runner_result(
-        RecordRunnerResultParams(
-            run_id=task_a.id,
-            dry_run=False,
-            ok=True,
-            message="ok",
-            status="DONE",
-            turn_end_reason="completed",
-            structured_output=SubAgentParsedOutput(found=True, ok=True, status="DONE", summary="ok", lessons=[proc]),
-        )
-    )
-    log_a = Path(ctx_missing.manager.load(task_a.id).work_log_file).read_text(encoding="utf-8")
-    assert res_a.ok is True
-    assert len(ctx_missing.candidates.list()) == 1
-    assert "skill_carrier_deferred=1" in log_a and "SKILL_CARRIER_UNAVAILABLE" in log_a
-    assert not ctx_missing.home.owner_skill_proposals_dir.exists()
-
-    # B. 回调返回 disabled deferred / 抛错均不影响交付、保留源候选且零 S1 弹窗
-    ctx_err = _runner_runtime(tmp_path / "error")
-    ctx_err.manager.skill_proposals = ctx_err.s1_service
-    ctx_err.manager.enqueue_lesson_candidates = lambda items: {
-        "queued": [],
-        "refused": [],
-        "deferred": [{"candidate_id": item.candidate_id, "code": "SKILL_LEARNING_DISABLED", "reason": "learning off"} for item in items],
-    }
-    task_b = ctx_err.manager.create_run(goal="验证延迟回执", thought="t", plan=["p"])
-    res_b = ctx_err.manager.runner_result.record_runner_result(
-        RecordRunnerResultParams(
-            run_id=task_b.id,
-            dry_run=False,
-            ok=True,
-            message="ok",
-            status="DONE",
-            turn_end_reason="completed",
-            structured_output=SubAgentParsedOutput(found=True, ok=True, status="DONE", summary="ok", lessons=[proc]),
-        )
-    )
-    log_b = Path(ctx_err.manager.load(task_b.id).work_log_file).read_text(encoding="utf-8")
-    assert res_b.ok is True
-    assert len(ctx_err.candidates.list()) == 1
-    assert "skill_carrier_deferred=1" in log_b
-    assert not ctx_err.home.owner_skill_proposals_dir.exists()
-
-    # C. 失败任务即使包含步骤文本也不触发自动入队
-    called_on_fail = []
-    ctx_fail = _runner_runtime(tmp_path / "failed")
-    ctx_fail.manager.enqueue_lesson_candidates = lambda items: called_on_fail.append(items)
-    task_c = ctx_fail.manager.create_run(goal="验证失败不入队", thought="t", plan=["p"])
-    ctx_fail.manager.runner_result.record_runner_result(
-        RecordRunnerResultParams(
-            run_id=task_c.id,
-            dry_run=False,
-            ok=False,
-            message="failed",
-            status="FAILED",
-            turn_end_reason="failed",
-            structured_output=SubAgentParsedOutput(found=True, ok=False, status="FAILED", summary="failed", lessons=[proc]),
-        )
-    )
-    assert called_on_fail == []
-    assert not ctx_fail.home.owner_skill_proposals_dir.exists()
 
 
 # ---- 3. S3 prune_learning_proposals 有界裁剪与崩溃恢复 ----
@@ -3080,16 +2960,7 @@ def test_s3_prune_crash_recovery_corrupt_tolerance_and_batch_convergence(tmp_pat
 
 
 def _seed_s1(ctx: SimpleNamespace, lesson: str, run_id: str) -> tuple[str, str]:
-    task = SubAgentTask(
-        id=run_id,
-        root_id=f"root-{run_id}",
-        goal="测试 S1 提案生命周期",
-        thought="",
-        plan=[],
-        output_json=f"/artifacts/{run_id}/output.json",
-        updated_at=100.0,
-    )
-    recorded = ctx.manager.memory_candidates.record_result_candidates(task, lessons=[lesson], findings=[])
+    recorded = _record_lesson(ctx, lesson, run_id)
     [proposal] = seed_proposals_from_candidates(ctx.s1_service, recorded)
     return proposal.proposal_id, recorded[0].candidate_id
 

@@ -128,36 +128,7 @@ class _DispatchFailureMixin:
         }
         if introspection.suggested_params:
             self._apply_introspection_params(task, introspection.suggested_params)
-            self._record_introspection_lesson(task, introspection)
         self._apply_introspection_split(task, introspection)
-
-    # LLM: 失败自省只提交 model_inferred lesson Candidate；统一审核/Promotion 之前不得成为可召回正文。
-    # 函数用途: 把结构化失败与调参建议投递到 owner 唯一候选账本，供后续人工审核和重复验证。
-    def _record_introspection_lesson(self, task, introspection) -> None:
-        candidate_adapter = getattr(
-            getattr(self, "subagents", None),
-            "memory_candidates",
-            None,
-        )
-        record = getattr(candidate_adapter, "record_introspection_lesson", None)
-        if not callable(record):
-            return
-        failure_type = str(getattr(task, "failure_type", "") or "")
-        try:
-            record(
-                task,
-                suggested_params=dict(introspection.suggested_params or {}),
-                failure_type=failure_type,
-                attempts=max(0, int(getattr(task, "runner_attempts", 0) or 0)),
-                confidence=float(getattr(introspection, "confidence", 0.0) or 0.0),
-            )
-        except Exception:
-            import logging
-
-            logging.getLogger(__name__).warning(
-                "introspection lesson candidate write failed",
-                exc_info=True,
-            )
 
     # LLM: 消费 key 必须与生产端对齐：new_timeout_seconds（runner 超时，读取方
     #   get_task_timeout）、max_tool_rounds（工具轮上限，读取方 _effective_max_tool_rounds；

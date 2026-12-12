@@ -2,7 +2,7 @@
 #   四个字段规范成单行并各自有界，id 取四字段内容 hash，同 run 相同参数只记一次；每 run 条数与账本字节有上限，
 #   超限返回结构化结论、不静默丢弃；run/attempt/task 身份只来自宿主 runner 上下文与任务记录，模型不能自报。
 #   读回逐行复核版本、字段、id 与 run 归属，不合规行只计数不采用；宿主绝不从模型自然语言回复里提取经验。
-#   改字段、上限或模板时同步 record_lesson_tool.py 的 Schema、runner_result_service 的合并与 memory_candidates 的候选。
+#   改字段、上限或模板时同步 record_lesson_tool.py 的 Schema、runner_result_service 的合并与父级结果交接。
 # 模块用途: 定义子代理“可复用经验”账本 lessons.jsonl 的字段、固定渲染模板、追加与读回规则。
 from __future__ import annotations
 

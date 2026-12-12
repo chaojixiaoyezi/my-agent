@@ -371,6 +371,19 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
             handler_executed=False,
         )
     boundary = request.write_boundary or {}
+    if boundary.get("child_memory_owner"):
+        from ..common.owner_memory import (
+            CHILD_MEMORY_REFUSAL,
+            CHILD_MEMORY_WRITE_DENIED,
+            MEMORY_WRITE_TOOLS,
+        )
+
+        if request.tool_name in MEMORY_WRITE_TOOLS:
+            return apply_tool_execution_facts(
+                ToolHandlerOutcome(request.tool_name, False, CHILD_MEMORY_REFUSAL,
+                                   error_code=CHILD_MEMORY_WRITE_DENIED, effect_outcome="not_started"),
+                failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False,
+            )
     if "workspace_ref" in boundary and (denial := frozen_tool_workspace_denial(
         request.tool_name, request.arguments, boundary, file_write=_request_file_write_policy(request),
     )):

@@ -158,6 +158,11 @@ class SubAgentCapabilityService:
         if task.parent_id and any(hit.card.kind in {"tool", "mcp"} for hit in selected_hits):
             return _parent_resolution_record(task, request, query, hits)
         selected_cards, granted_skills, granted_tools, reasons = extract_selected_hits_data(selected_hits)
+        from ..capability_scope import child_memory_denied
+
+        if child_memory_denied(self.manager, task, [*granted_tools, *requested_tool_names],
+                               effective_request_path_scope(request), commands=request.requested_commands):
+            return _parent_resolution_record(task, request, query, hits)
         if existing_grant := existing_delete_trash_grant(task, request):
             return route_existing_capability_grant(
                 self.manager,

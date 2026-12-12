@@ -755,7 +755,6 @@ class SimpleAgent(
             _, _, services = cache
             services.background = None
         self.subagents.owner_policy_snapshot = None
-        self.subagents.enqueue_lesson_candidates = None
         self.capability_router._skill_snapshot_provider = None
         self.capability_router._ensure_mcp_catalog = None
         self.skills_service.plugin_roots = self.skills_service.package_provider = None
@@ -1264,9 +1263,8 @@ def _scheduler_follow_up_policy(agent: SimpleAgent) -> SchedulerFollowUpPolicy:
 
 # LLM: 挂接的目录准备回调只在真实OPEN路由前执行，不在manager构造期连接MCP；子权限边界保持。
 #   子代理继承父级的有效项目根目录，但绝不从管理员Full Access会话继承缺失的owner边界墙；
-#   子代理权限独立封顶于WorkspaceWrite并留在结构化owner/task范围内；仅当enable_self_learning开启时挂载skill_proposals。
+#   子代理权限独立封顶于WorkspaceWrite并留在结构化owner/task范围内。
 # 函数用途: 创建子代理管理器并绑定原能力配置读口；共享工作区但不递归传递管理员全盘权限；
-# 同时按自学习开关接上当前 owner 的 Skill 提案服务。
 def _build_subagent_manager(agent: SimpleAgent, paths: dict) -> SubAgentManager:
     from .capability.runtime_config_reload import capability_config_for_paths
 
@@ -1281,7 +1279,6 @@ def _build_subagent_manager(agent: SimpleAgent, paths: dict) -> SubAgentManager:
         workspace_root=workspace_root,
         workspace_roots=workspace_roots,
         role_template_dirs=agent.config.subagent_role_template_dirs,
-        candidate_service=agent.memory_candidates,
         debug_trace_level=agent.config.subagent_debug_trace_level,
         takeover_chain_max_depth=agent.config.subagent_takeover_chain_max_depth,
         owner_id=str(getattr(agent.home_paths, "owner_id", "") or ""),
@@ -1296,39 +1293,8 @@ def _build_subagent_manager(agent: SimpleAgent, paths: dict) -> SubAgentManager:
     manager.recovery_capability_config = partial(
         capability_config_for_paths, root=agent.root, user_path=agent.capability_config_path,
     )
-    manager.skill_proposals = _skill_proposal_service(agent)
-
-    # LLM: 延迟解析当前有效 agent.skill_learning，支持运行时热开关且在关闭或服务缺席时显式 deferred，绝不回退 S1 弹窗。
-    # 函数用途: 宿主侧子代理过程性经验候选入队回调。
-    def _enqueue_subagent_lesson_candidates(candidates):
-        learning = getattr(agent, "skill_learning", None)
-        if learning is None or not callable(getattr(learning, "enqueue_lesson_candidates", None)):
-            return {
-                "queued": [],
-                "refused": [],
-                "deferred": [
-                    {
-                        "candidate_id": str(getattr(item, "candidate_id", "") or ""),
-                        "code": "SKILL_LEARNING_DISABLED",
-                        "reason": "自学习开关关闭或服务未激活，过程性候选已保留等待重新启用后重放。",
-                    }
-                    for item in (candidates or ())
-                ],
-            }
-        return learning.enqueue_lesson_candidates(candidates)
-
-    manager.enqueue_lesson_candidates = _enqueue_subagent_lesson_candidates
     agent.capability_router._ensure_mcp_catalog = partial(agent.ensure_mcp_catalog_ready, agent.capability_router)
     return manager
-
-
-# LLM: enable_self_learning 只控制子代理 lesson 是否自动生成提案；关闭时返回 None，结果链不创建提案目录。
-# 服务本身没有确认权：确认只走用户 CLI，这里不注册任何模型可调用的确认工具。
-# 函数用途: 按自学习开关为当前 owner 创建 Skill 提案服务，关闭时返回 None。
-def _skill_proposal_service(agent: SimpleAgent) -> SkillProposalService | None:
-    if not agent.config.enable_self_learning:
-        return None
-    return SkillProposalService(agent.home_paths, config=agent.config)
 
 
 # F11④ 多用户隔离 / admin 降权：任何 owner 默认只看/写自己的 owner home 与 shared。
@@ -1709,7 +1675,7 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     agent.tools.register(ResolveCapabilityRequestsTool(agent), live_gate="enable_subagents")
     # 未决申请收件箱:只读;工具的可用性每次快照现读能力开关 orchestration_pending_inbox_enabled,关着时模型看不到也调不了。
     agent.tools.register(ListPendingRequestsTool(agent), live_gate="enable_subagents")
-    # 子代理可复用经验账(record_lesson):只写当前 child run 的 lessons.jsonl,结果收口合并成经验候选;
+    # 子代理可复用经验账(record_lesson):只写当前 child run 的 lessons.jsonl,收尾时随结果交回父级;
     # 注册表默认隐藏,只随子代理 allowed_tools 显式下发,主线程没有 child run 不提供。
     agent.tools.register(RecordLessonTool(agent), live_gate="enable_subagents")
     # 原生交接板(manage_handoff_board)与需求溯源(manage_requirement_provenance):默认延迟收起(default_deferred=True);

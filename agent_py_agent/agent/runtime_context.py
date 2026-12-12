@@ -246,6 +246,12 @@ def current_subagent_run_id(agent: object) -> str:
     return state.scope.run_id if state is not None and state.is_subagent else ""
 
 
+def is_main_agent_run(agent: object, params: object) -> bool:
+    """CLI 与会话主轮分别用 default 和 conversation。无父边的派工仍绑定子运行。"""
+    scope = str(getattr(params, "context_scope", "default") or "default").strip().lower()
+    return scope in {"default", "conversation"} and not current_subagent_run_id(agent)
+
+
 def current_subagent_attempt_id(agent: object) -> str:
     state = _current_run_state(agent)
     return state.scope.attempt_id if state is not None and state.is_subagent else ""
@@ -302,6 +308,7 @@ __all__ = [
     "current_run_scope",
     "current_subagent_attempt_id",
     "current_subagent_run_id",
+    "is_main_agent_run",
     "current_task_attributes",
     "restore_current_subagent_context",
     "run_scope_for_owner",

@@ -15,8 +15,9 @@ import os
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
@@ -82,10 +83,15 @@ class _ExecutionCapture:
     started: bool = True
 
 
+if TYPE_CHECKING:
+    from ..attempt.sandbox import SandboxBackend
+
+
 # LLM: 计划只认原 grant；凭据来源仅是宿主 keyword 输入，不进入请求正文、决策审计或模型可覆写字段。
 # 函数用途: 运行获批的受控命令并存原输出产物，默认剥除宿主自管环境凭据。
 def execute_shell_command(
     request: ShellGatewayRequest, *, host_credential_env_names: frozenset[str] = frozenset(),
+    sandbox: SandboxBackend | None = None,
 ) -> ShellGatewayExecutionResult:
     decision = plan_shell_command(request)
     result = ShellGatewayExecutionResult(decision=decision)
@@ -93,9 +99,11 @@ def execute_shell_command(
         return result
     start = time.monotonic()
     budget = decision.output_budget
+    # 平台包装只用于实际启动，保留原始命令决策供审计，沙箱不可用时不能裸跑。
+    launch = replace(decision, argv=sandbox.build_argv(decision.argv)) if sandbox is not None else decision
     try:
         capture = _run_subprocess_with_budget(
-            decision,
+            launch,
             int(budget["stdout_bytes"]),
             int(budget["stderr_bytes"]),
             int(budget["timeout_seconds"]),

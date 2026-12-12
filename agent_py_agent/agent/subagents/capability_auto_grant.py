@@ -5,12 +5,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ..common.owner_memory import CHILD_MEMORY_REFUSAL, CHILD_MEMORY_WRITE_DENIED
 from ..concurrency.exceptions import ConcurrencyConflictError
 from ..tooling.write_boundary import WRITE_TOOL_NAMES
 from .capability_scope import (
     CapabilityOwnerScopeViolation,
     _delete_only_request,
     capability_request_declares_target,
+    child_memory_denied,
     grant_command_allowlist,
     request_scope_snapshot,
     scoped_constraints,
@@ -387,6 +389,9 @@ def settle_capability_request(manager, run_id, request_id, *, registry=None, ext
         if existing:
             assessment = assess_routine_capability_request(
                 task, replace(request, requested_tools=existing), extra_safe_roots=extra_safe_roots)
+    if child_memory_denied(manager, task, assessment.tools or request.requested_tools,
+                           assessment.path_scope or _requested_paths(request), commands=request.requested_commands):
+        return _defer(CHILD_MEMORY_WRITE_DENIED, CHILD_MEMORY_REFUSAL)
     if not assessment.eligible:
         code = assessment.blockers[0].partition(":")[0]
         return _defer(code)
@@ -455,6 +460,9 @@ def auto_grant_routine_request(manager, run_id, request_id, *, extra_safe_roots=
 def inherited_grant_denial(manager, task, grant, *, ancestors=frozenset()):
     from .role_templates import active_model_subagent_tools
 
+    if child_memory_denied(manager, task, [*grant.tools, *grant.mcp_tools], grant.path_scope,
+                           commands=grant.command_allowlist):
+        return _defer(CHILD_MEMORY_WRITE_DENIED, CHILD_MEMORY_REFUSAL)
     scope = grant.request_scope
     if not isinstance(scope, dict) or "outside_task" not in scope:
         return None
@@ -486,6 +494,7 @@ def current_context_grants(manager, task, *, ancestors=frozenset(), now=None, de
 def definitive_denial(denial):
     """只有已证实的拒绝才能截止授权。读取失败、缺证和未识别的码仅收窄本次调用。"""
     return denial.reason_code in {
+        CHILD_MEMORY_WRITE_DENIED,
         "OWNER_CONFIRMATION_REQUIRED", "PARENT_TOOL_UNAVAILABLE", "PARENT_WRITE_LIMIT",
         "RESTRICTED_PARENT", "PARENT_RUN_MISMATCH", "CAPABILITY_PATH_CHANGED",
         "DELEGATION_TOOL_LIMIT", "DELEGATION_COMMAND_LIMIT", "DELEGATION_WRITE_LIMIT", "DELEGATION_READ_LIMIT",

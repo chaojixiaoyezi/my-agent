@@ -48,7 +48,6 @@ def capability_manager():
             self.conversation_store = None
             self.actions = SimpleNamespace(_append_task_work_log=self._append_task_work_log)
             self.indexing = SimpleNamespace(index_runner_result=self._index_runner_result)
-            self.memory_candidates = SimpleNamespace(record_result_candidates=self.record_result_candidates)
             self.runner_result = SubAgentRunnerResultService(self)
 
         def record_runner_result(self, params: RecordRunnerResultParams):
@@ -68,9 +67,6 @@ def capability_manager():
 
         def _index_runner_result(self, result, payload):
             pass
-
-        def record_result_candidates(self, task, *, lessons, findings):
-            return []
 
     return TestManager()
 

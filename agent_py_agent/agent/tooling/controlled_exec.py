@@ -44,7 +44,7 @@ class ControlledExecToolRequest:
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
-# LLM: apply=true 会直接进入 subprocess.Popen，当前没有 bwrap/OS sandbox；即使已有父级 grant 也必须单独审批。
+# 子运行的命令复用平台写保护，仍须单独审批。
 # 类用途: 让子代理在父级限定的命令和目录内先预览计划，获得用户批准后再真正执行。
 class ControlledExecTool(BaseTool):
     # LLM: 仅 registry 构造注入宿主来源，grant 和用户 apply 参数都不能把自管凭据加入环境。
@@ -153,6 +153,20 @@ class ControlledExecTool(BaseTool):
         )
 
 
+def _child_sandbox(boundary, owner, decision):
+    from ..attempt.sandbox import AttemptExecutionSandbox, AttemptSandboxSpec
+
+    cwd = Path(decision.cwd)
+    return AttemptExecutionSandbox(AttemptSandboxSpec(
+        attempt_view=cwd, staging_root=cwd, shared_workspace=owner, owner_home=owner,
+        protected_persona_root=owner, implicit_attempt_write_roots=False,
+        extra_write_roots=tuple(Path(root) for root in decision.audit["allowed_roots"]),
+        protected_write_paths=tuple(Path(path) for path in boundary["locked_files"]),
+        write_scope_denied_roots=tuple(Path(path) for path in boundary.get("forbidden_write_roots", ())),
+        network_access=boundary.get("network_access_mode") != "disabled",
+    ))
+
+
 # LLM: 原 grant、审批和清理合同不变；实际 shell 启动沿宿主来源擦洗，不把来源名写入计划或工具结果。
 # 函数用途: 预览受控命令或执行已经获批的命令和任务清理，并保留原结构化结果。
 def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHandlerOutcome:
@@ -192,6 +206,21 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
         apply=_bool_value(request.params.get("apply")),
     )
     plan = plan_controlled_exec(exec_request)
+    owner = _boundary_value(request.write_boundary, "child_memory_owner")
+    if owner:
+        from ..common.owner_memory import (
+            CHILD_MEMORY_REFUSAL,
+            CHILD_MEMORY_WRITE_DENIED,
+            owner_memory_target,
+        )
+
+        # 回收和命令回执由宿主落盘，不经过子进程沙箱。
+        targets = [plan.trash_hint.get("source_path"), exec_request.task_dir if plan.trash_hint else None,
+                   exec_request.artifact_dir or "shell_gateway_outputs", *grant.path_scope]
+        if any(owner_memory_target(Path(owner), (request.workspace_root / Path(raw).expanduser()).resolve())
+               for raw in targets if raw):
+            return ToolHandlerOutcome("controlled_exec", False, CHILD_MEMORY_REFUSAL,
+                                      error_code=CHILD_MEMORY_WRITE_DENIED, effect_outcome="not_started")
     if exec_request.apply and plan.action == "use_task_trash":
         trash_result = move_to_task_trash(
             TaskTrashMoveRequest(
@@ -208,8 +237,16 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
             _trash_payload(trash_result, grant.id, plan.reason),
         )
     if exec_request.apply and plan.allowed and plan.action == "execute_shell":
-        execution = execute_shell_command(shell_request_from_controlled_exec(exec_request),
-                                          host_credential_env_names=request.host_credential_env_names)
+        from ..attempt.sandbox import SandboxUnavailableError
+
+        try:
+            sandbox = _child_sandbox(request.write_boundary, Path(owner), plan.shell_decision) if owner else None
+            execution = execute_shell_command(shell_request_from_controlled_exec(exec_request),
+                                              host_credential_env_names=request.host_credential_env_names, sandbox=sandbox)
+        except SandboxUnavailableError:
+            return ToolHandlerOutcome("controlled_exec", False,
+                "当前平台无法建立只读保护，命令未启动。请使用已授权的文件工具，把经验写进结果交给主代理决定。",
+                error_code="SANDBOX_UNAVAILABLE", effect_outcome="not_started")
         if execution.cleanup_required:
             return ToolHandlerOutcome(
                 "controlled_exec",

@@ -564,7 +564,7 @@ class SkillLearningService:
 
     # LLM: V2-4 直通S3 FIFO收口：只收经lesson_candidate_eligible与lesson_carrier=='skill'判定的过程性候选；
     #   绝不写入S1弹窗目录，开关关闭或队列/配额满返回结构化deferred等待重放。
-    # 函数用途: 接收子代理产出的过程性经验候选并直投S3学习队列，返回标准CarrierEnqueueResult字典。
+    # 函数用途: 接收经审核或历史存量的过程性经验候选并投递到 S3 学习队列，返回标准CarrierEnqueueResult字典。
     def enqueue_lesson_candidates(
         self, candidates: Sequence[object], *, curator_admitted: bool = False,
     ) -> dict[str, list[dict[str, str]]]:

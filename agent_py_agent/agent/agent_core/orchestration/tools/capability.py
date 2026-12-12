@@ -384,12 +384,18 @@ class ResolveCapabilityRequestsTool(BaseTool):
         linked_allowed = (getattr(ctx.task, "attributes", {}).get("pack_linked_tools_allowed") is True)
         linked = (pack_linked_tool_names(self.agent.current_skill_snapshot(), requested_skills)
                   if requested_skills and linked_allowed else ())
+        from ....common.owner_memory import CHILD_MEMORY_REFUSAL, CHILD_MEMORY_WRITE_DENIED
         from ....subagents.capability_auto_grant import (
             ROUTINE_GRANT_TOOLS,
             explicit_inheritance_denial,
         )
+        from ....subagents.capability_scope import child_memory_denied
         from ....subagents.role_templates import active_model_subagent_tools
 
+        if child_memory_denied(self.agent.subagents, ctx.task, [*requested_tool_names, *linked],
+                               requested_roots, commands=request.requested_commands):
+            return _refusal(request.id, "MISSING_CAPABILITY", CHILD_MEMORY_REFUSAL,
+                            {"reason_code": CHILD_MEMORY_WRITE_DENIED})
         recheck = bool(ctx.task.parent_id and ROUTINE_GRANT_TOOLS.intersection(tools))
         if recheck:
             requested_tool_names = active_model_subagent_tools(requested_tool_names)

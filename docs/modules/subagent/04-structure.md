@@ -225,7 +225,7 @@ subagents 目录内缺单位/缺说明的常数统一按生成器后缀表改名
 - `agent_core/runtime/record_lesson_tool.py` 只做身份与结果映射：`current_subagent_run_id/attempt_id` 取身份，`subagents.load(run_id)` 取任务记录里的 `agent_run_lessons_jsonl` 与 root 任务；所有拒绝都声明 `effect_outcome=not_started`。
 - 路径登记：`memory_archive/agent_run_workspace.py::AgentRunWorkspacePaths.lessons_jsonl` → `services/task_workspace_adapter.py::_sync_agent_run_paths` → `SubAgentTask.agent_run_lessons_jsonl`。工作区同步从不创建或覆盖该文件。
 - 暴露：`role_templates.RECORD_LESSON_TOOL` 进入 `ROLE_BASE_TOOLS`、`orchestration/tool_grants.py` 两个预设和 `services/hierarchy/tool_policy.py` 的缺省候选；`tooling/registry.py::_DEFAULT_HIDDEN_TOOL_NAMES` 让主线程看不到它；`core.py::_register_orchestration_tools` 只在启用子代理时注册。
-- 数据流：`runner_result_service._extract_parsed_output` → `_merge_lesson_ledger` 读回并合并进 `_ExtractedOutput.lessons`，读回报告放进 `lesson_ledger` → `_post_result_side_effects` → `_record_memory_candidates` → `SubAgentMemoryCandidateService.record_result_candidates(lesson_entries=...)` → 可选 `_skill_proposal_note`（S1）。`result_processors`/`result_structured` 无需改动，照常用合并后的 `lessons` 生成 `output.json` 与 `lesson_count`。
+- `runner_result_service._merge_lesson_ledger` 将账本与结构化经验合并去重。父级从完成通知里的 `output_json` 读取 `lessons`，运行结果保留 `lesson_count`。主代理决定是否写入记忆。
 
 ## 创建前可选模型建议
 
@@ -1013,25 +1013,12 @@ findings、artifact refs 和 result payload 阅读子代理工作，再由模型
   denied/cancelled 进入既有 rejected-action 账。该链不改变 child DONE/BLOCKED、capability lifecycle、
   completion wake、Todo 或 Compact。
 
-## Memory Candidate 接口
+## 用户记忆的写入权限
 
-- `SubAgentManagerInitParams.candidate_service` 只接收当前 owner 已创建的 CandidateService，不在
-  `subagents/` 内创建候选仓库。
-- `services/runner_result_service.py` 在 canonical result 已成功解析和保存后调用
-  `services/memory_candidates.py`；一次批次把去重后的 lesson 与结构化 finding 转成统一
-  `CandidateObservation`。
-- task/run/artifact/evidence 只以 typed refs 传递；子代理自然语言摘要不决定 scope、审核状态或晋升。
-- dry-run、坏 result 和未找到正式 CandidateService 时不写候选；正式结果事实仍由 canonical task/result
-  持有，Candidate 只是待审核的跨任务复用提议。
-- scope 统一：`memory_candidates.py::_task_scope` 是唯一构造点（`scope_type=project`、
-  `scope_key=f"project:{safe_id}"`）；新持久化一律 project 单一权威，`task:<id>` 仅旧账本召回
-  read alias，由 curator 侧 `canonical_scope_key` 归一，不允许以 `task:<id>` 新持久化；goal 只作
-  `applies_when` 人类说明。
-- 自学习 S1：组合根仅在 `enable_self_learning` 开启时给 manager 注入 `skill_proposals`
-  （`capability/skill_proposals.py`，否则为 None）。`runner_result_service._post_result_side_effects`
-  在记录候选之后调用 `_skill_proposal_note`，把本批 Candidate 交给提案服务，并对新提案以 `actor="auto"` 调用
-  服务自己的 `confirm`（2026-09-26 起，用户决定不逐条审批）；异常只写成工作日志的 `skill_proposals_error=<类型>`，
-  不改结果保存、提交或父级通知。`subagents/` 不导入提案服务，安装与全部复核仍只在 `capability/skill_proposals.py` 内完成。
+- `runtime_context.is_main_agent_run` 核对运行范围和当前绑定的执行身份。普通主轮、Gateway 会话和后台主代理沿用原权限。无父边的 CLI 派工、递归执行和接管替身均属子运行。
+- `common/owner_memory.py` 从用户目录布局取得记忆导航文件、策略文件和记忆目录，连同归档目录一起保护。宿主在执行上下文及工具派发时将这些路径加入绝对只读范围。更具体的写根不能覆盖这项限制，普通工程中的同名文件不受影响。
+- 子运行不提供 `remember` 或 `update_persona`。申请、父级裁决、授权落账和旧授权重放共用 `child_memory_denied`。工具拒绝码为 `CHILD_MEMORY_WRITE_DENIED`。
+- 子运行的经验、发现和失败自省只保存在任务中。收尾不写用户记忆候选，也不向自学习队列自动投递。历史候选仍按原审核流程处理。
 
 ## 2026-07-30 启动上下文必需字段
 

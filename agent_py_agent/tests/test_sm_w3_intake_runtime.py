@@ -485,18 +485,19 @@ def test_enqueue_lesson_candidates_filters_dedups_and_defers_without_s1_popups(t
         )
     )
 
-    first = agent.subagents.enqueue_lesson_candidates([proc, decl])
+    service = agent.skill_learning
+    first = service.enqueue_lesson_candidates([proc, decl])
     assert [row["status"] for row in first["queued"]] == ["queued"]
     assert len(first["refused"]) == 1
     assert first["deferred"] == []
     assert not (agent.home_paths.owner_home_dir / "data" / "skill_proposals").exists()
     assert len(agent.skill_learning.store.pending_requests()) == 1
 
-    replay = agent.subagents.enqueue_lesson_candidates([proc])
+    replay = service.enqueue_lesson_candidates([proc])
     assert [row["status"] for row in replay["queued"]] == ["duplicate"]
 
     agent.config.enable_self_learning = False
-    disabled = agent.subagents.enqueue_lesson_candidates([proc])
+    disabled = service.enqueue_lesson_candidates([proc])
     assert len(disabled["deferred"]) == 1
     assert disabled["deferred"][0]["code"] == "SKILL_LEARNING_DISABLED"
 

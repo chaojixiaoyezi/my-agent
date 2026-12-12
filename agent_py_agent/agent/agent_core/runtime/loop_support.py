@@ -57,7 +57,7 @@ from ...prompting_parts.memory_context import (
     memory_context_text,
     memory_inspect_tool,
 )
-from ...runtime_context import current_subagent_run_id
+from ...runtime_context import current_subagent_run_id, is_main_agent_run
 from ...runtime_errors import runtime_error_report
 from ...settings.defaults import config_value_or_default, context_window_or_default
 from ...tooling.delegated_scope import is_delegated_read_only
@@ -474,8 +474,14 @@ def _rule_notice_tail(agent, request, recall_scope, *, suppressed: bool = False)
 #   读取的是同一个值（Full Access 父代理的 task_local 子代理也有墙）；子代理 compact 缓存面经 _tool_snapshots_for_run 走到这里。
 # 函数用途: 按本 run 允许的工具和实际路径范围冻结一次工具快照，供模型请求、工具搜索、清单和 compact 共用。
 def _frozen_tool_snapshot(agent: object, request: RuntimeContextRequest) -> object:
+    allowed = request.allowed_tools
+    if not is_main_agent_run(agent, request):
+        from ...common.owner_memory import MEMORY_WRITE_TOOLS
+
+        # 非主轮必须持有显式工具范围，旧上下文也不能通过搜索加载记忆写工具。
+        allowed = [name for name in allowed or () if name.strip().partition(":")[0] not in MEMORY_WRITE_TOOLS]
     return agent.tools.runtime_snapshot(
-        allowed_tools=request.allowed_tools,
+        allowed_tools=allowed,
         run_id=request.run_id,
         owner_scope_root=effective_owner_scope_root(
             agent, context_scope=request.context_scope, write_boundary=request.write_boundary),

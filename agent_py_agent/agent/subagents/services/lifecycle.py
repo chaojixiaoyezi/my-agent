@@ -58,6 +58,16 @@ class CapabilityTargetChanged(ValueError):
     """落账时申请的绝对路径已改指其他位置。"""
 
 
+def _ensure_grant_scope(manager, task, grant):
+    from ...common.owner_memory import CHILD_MEMORY_REFUSAL
+    from ..capability_scope import child_memory_denied
+
+    if child_memory_denied(manager, task, [*grant.tools, *grant.mcp_tools], grant.path_scope,
+                           commands=grant.command_allowlist):
+        raise CapabilityTargetChanged(CHILD_MEMORY_REFUSAL)
+    ensure_grant_path_scope_within_owner(manager, task, grant.path_scope)
+
+
 @dataclass(frozen=True)
 class RecordCapabilityGrantParams:
     """Params bundle for record_capability_grant."""
@@ -230,11 +240,7 @@ class SubAgentLifecycleService:
                 if params.expected_revision is not None and paths != params.path_scope:
                     raise CapabilityTargetChanged("授权路径已变化，请重新核对目标目录。")
                 grant = build_capability_grant(run_id, replace(params, path_scope=paths))
-            ensure_grant_path_scope_within_owner(
-                self.manager,
-                task,
-                list(getattr(grant, "path_scope", []) or []),
-            )
+            _ensure_grant_scope(self.manager, task, grant)
             if grant not in task.capability_grants:
                 task.capability_grants.append(grant)
             for request in task.capability_requests:
@@ -285,11 +291,7 @@ class SubAgentLifecycleService:
             )
             if grant is None or request is None:
                 raise ValueError("capability_existing_grant_resolution_missing_record")
-            ensure_grant_path_scope_within_owner(
-                self.manager,
-                task,
-                list(getattr(grant, "path_scope", []) or []),
-            )
+            _ensure_grant_scope(self.manager, task, grant)
             current_status = str(request.status or "").strip()
             if current_status not in {"OPEN", "GRANTED"}:
                 raise ValueError(
