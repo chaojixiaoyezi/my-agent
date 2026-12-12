@@ -274,3 +274,18 @@ def test_rpc_staging_file(tmp_path):
         assert path.parent == tmp_path and stat.S_IMODE(path.stat().st_mode) == 0o600
         assert path.stat().st_size == 64
     assert not path.exists()
+
+
+def test_linux_rpc_socket_root(tmp_path, monkeypatch):
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
+
+    with tempfile.TemporaryDirectory() as runtime:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", runtime)
+        with credential_rpc({}, tmp_path, None, "read_only", {}) as (path, _start):
+            assert path.parent.parent in (Path("/dev/shm"), Path(runtime).resolve())
+        assert not path.parent.exists()

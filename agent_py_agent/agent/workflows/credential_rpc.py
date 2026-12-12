@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import socket
 import struct
 import sys
@@ -156,10 +157,34 @@ def _token_file(scratch, token):
 
 
 @contextmanager
+def _socket_directory():
+    if sys.platform != "linux":
+        with tempfile.TemporaryDirectory(prefix="cr-") as root:
+            yield Path(root)
+        return
+
+    # bwrap 会重挂 /tmp；与出站代理共用选址，避免在持久用户临时区留下挂载点。
+    from ..attempt.egress_broker import EgressUnavailable, _default_socket_root
+    from ..attempt.sandbox import SandboxUnavailableError
+
+    try:
+        directory = _default_socket_root()
+    except EgressUnavailable as exc:
+        refusal = SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.reason}")
+        refusal.inner_code = exc.reason
+        refusal.next_action = "脚本未启动。请恢复宿主 /dev/shm 或 XDG_RUNTIME_DIR 的写入权限后重试。"
+        raise refusal from exc
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
+
+
+@contextmanager
 def credential_rpc(targets, scratch, network, effects, env):
     run = _Run(targets, scratch, network, effects)
-    with tempfile.TemporaryDirectory(prefix="cr-") as root, socket.socket(socket.AF_UNIX) as listener:
-        path = Path(root).resolve() / "rpc.sock"
+    with _socket_directory() as root, socket.socket(socket.AF_UNIX) as listener:
+        path = root.resolve() / "rpc.sock"
         listener.bind(str(path))
         path.chmod(0o600)
         listener.listen(8)
