@@ -950,6 +950,17 @@ def _needs_ready_scan_start(sweep: tuple, audit: tuple, current: str, now: float
     return bool((complete and (stamp != current or rescan)) or (not complete and not cookie))
 
 
+@contextmanager
+def _ready_page_snapshot(db_path: Path, budget: _ReadyDeadline):
+    # 同一只读连接并不固定多条 SELECT 的版本。页和预取共用短读事务，目录遍历前即释放。
+    with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+        db.execute("BEGIN").close()
+        try:
+            yield db
+        finally:
+            db.rollback()
+
+
 def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
                           hint_names: tuple[str, ...], limit: int):
     has_hints = bool(hint_names)
@@ -958,7 +969,7 @@ def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, n
     prefetched_rows = None
     if db_path.exists():
         try:
-            with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+            with _ready_page_snapshot(db_path, budget) as db:
                 if db.execute("PRAGMA user_version").fetchone() == (3,):
                     page = _ready_page_rows(db, current, now, has_hints, limit)
                     if _has_backoff_extension(db) and projection_uses_wal(db):
@@ -991,7 +1002,7 @@ def _read_ready_page_open(db_path: Path, budget: _ReadyDeadline, current: str, n
     budget.check("snapshot")
     if page is not None:
         return (*page, migrating, None, None)
-    with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+    with _ready_page_snapshot(db_path, budget) as db:
         page = _ready_page_rows(db, current, now, has_hints, limit)
         sweep, audit, _dirty, _audit_names, settled = page
         if not settled and _needs_ready_scan_start(sweep, audit, current, now):

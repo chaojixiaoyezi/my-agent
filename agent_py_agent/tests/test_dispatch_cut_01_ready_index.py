@@ -162,3 +162,49 @@ def test_ready_index_regression_guard_steady_zero_opens_and_hot_single_open(tmp_
     request_ready_index.enqueue_coalesced_ready_names(paths.inbox, ("tui-req-1.json",), wake=False)
     request_ready_index.reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 5.0)
     assert opens[0] == 1, f"expected 1 readonly SQLite open for snapshot+row_lookup, got {opens[0]}"
+
+
+@pytest.mark.parametrize("owner,channel", [("local/main", "tui"), ("providers/feishu/users/ou_sample", "feishu")])
+@pytest.mark.parametrize("phase", ["initial", "rescan", "hint"])
+def test_ready_prefetch_shares_page_read_transaction(tmp_path, monkeypatch, owner, channel, phase):
+    """同一连接上的独立 SELECT 不等于同一快照；页和预取都必须在原只读事务内。"""
+    ready = request_ready_index
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir(mode=0o700)
+    for folder in (paths.inbox, paths.processing):
+        folder.mkdir(mode=0o700, parents=True)
+
+    def settle():
+        for _ in range(20):
+            if not ready.reconcile_ready_slice(paths.inbox):
+                return
+        pytest.fail("ready index did not settle")
+
+    if phase == "rescan":
+        settle()
+    leaf = _write_pending(paths.inbox, "sample", owner_id=owner, channel=channel, not_before=0.0)
+    if phase == "hint":
+        settle()
+
+    observed = []
+
+    def watch(name):
+        original = getattr(ready, name)
+
+        def read(db, *args):
+            value = original(db, *args)
+            observed.append((name, db, db.in_transaction))
+            return value
+
+        monkeypatch.setattr(ready, name, read)
+
+    prefetch = "_query_ready_rows" if phase == "hint" else "_managed_directory_chains"
+    watch("_ready_page_rows")
+    watch(prefetch)
+    ready._read_ready_page_open(
+        ready._database(paths.inbox), ready._ReadyDeadline(None), ready._inbox_stamp(paths.inbox),
+        time.time(), (leaf.name,) if phase == "hint" else (), 16,
+    )
+    assert [name for name, _, _ in observed] == ["_ready_page_rows", prefetch]
+    assert observed[0][1] is observed[1][1]
+    assert [active for _, _, active in observed] == [True, True]
