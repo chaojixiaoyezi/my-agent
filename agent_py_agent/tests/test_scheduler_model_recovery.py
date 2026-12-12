@@ -174,14 +174,17 @@ def test_direct_scope_defers_missing_model_until_called_and_uses_owner_default(m
     paused = c.repo.get_job(c.job_id)
     assert paused["status"] == "paused" and paused["rules"][0]["enabled"]
     assert paused["rules"][0]["last_error_code"] == "MODEL_NOT_CONFIGURED"
+    notices = paused["attention"]["notices"]
+    assert [n["event"] for n in notices] == ["model_paused"]
     profile = _default(c.agent)
     assert c.tool.execute({"action": "resume", "job_id": c.job_id}).ok
+    assert not c.repo.get_job(c.job_id)["attention"]["notices"]
     claim, scope = start()
     with scope:
         assert current_model_selection(c.agent).resolved_profile_id == profile
         assert c.agent.backend.generate("检查").text
     service.finish(claim, status="done", model_call_count=1)
-    notices = c.repo.get_job(c.job_id)["attention"]["notices"]
+    notices = [*notices, *c.repo.get_job(c.job_id)["attention"]["notices"]]
     assert [n["event"] for n in notices] == ["model_paused", "model_fallback"]
 
 
