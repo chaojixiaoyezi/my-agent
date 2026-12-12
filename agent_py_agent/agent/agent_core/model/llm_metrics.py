@@ -198,7 +198,9 @@ def reset_for_test() -> None:
         _METRICS = None
 
 
+# 单条模型调用元数据序列化后的字节上限。
 LLM_RECORDS_METADATA_MAX_BYTES = 4096
+# 每批清理过期模型调用记录的最大行数。
 LLM_RECORDS_PRUNE_BATCH_ROWS = 500
 
 _table_ddl = """CREATE TABLE IF NOT EXISTS llm_call_records (

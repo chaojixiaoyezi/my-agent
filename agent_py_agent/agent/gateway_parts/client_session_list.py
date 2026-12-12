@@ -18,7 +18,9 @@ from ..common.fast_dataclass import fast_replace
 _COUNT_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], int]] = OrderedDict()
 _COUNT_LOCK = threading.Lock()
 
+# 客户端会话列表每页默认行数。
 SESSION_LIST_DEFAULT_ROWS = 50
+# 客户端会话列表每页返回行数上限。
 SESSION_LIST_MAX_ROWS = 100
 
 

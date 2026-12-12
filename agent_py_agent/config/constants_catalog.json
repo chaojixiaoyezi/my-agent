@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2020,
+  "count": 2018,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -497,7 +497,7 @@
       "value": 4096,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "单条模型调用元数据序列化后的字节上限。"
     },
     {
       "name": "LLM_RECORDS_PRUNE_BATCH_ROWS",
@@ -505,7 +505,7 @@
       "value": 500,
       "unit": "行",
       "category": "其它",
-      "description": ""
+      "description": "每批清理过期模型调用记录的最大行数。"
     },
     {
       "name": "_BACKGROUND_DISPATCH_HISTORY_LIMIT",
@@ -6457,7 +6457,7 @@
       "value": 50,
       "unit": "行",
       "category": "其它",
-      "description": ""
+      "description": "客户端会话列表每页默认行数。"
     },
     {
       "name": "SESSION_LIST_MAX_ROWS",
@@ -6465,7 +6465,7 @@
       "value": 100,
       "unit": "行",
       "category": "上限预算",
-      "description": ""
+      "description": "客户端会话列表每页返回行数上限。"
     },
     {
       "name": "_HEARTBEAT_SECONDS",
@@ -6884,11 +6884,11 @@
       "description": "本轮无法确认入队票据状态时重新检查前的等待时间。"
     },
     {
-      "name": "_RETURN_ROOTS_LIMIT",
+      "name": "_RETURN_ROOTS_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
       "value": 8,
-      "unit": "",
-      "category": "上限预算",
+      "unit": "个",
+      "category": "其它",
       "description": "同一进程短期保留归还提示的 Gateway 根数上限。"
     },
     {
@@ -7025,7 +7025,7 @@
       "value": 16,
       "unit": "tokens",
       "category": "上限预算",
-      "description": ""
+      "description": "模型网关连通性探测允许的最大输出 token 数。"
     },
     {
       "name": "OPENAI_COMPAT_MAX_MESSAGES",
@@ -7033,7 +7033,7 @@
       "value": 512,
       "unit": "条消息",
       "category": "上限预算",
-      "description": ""
+      "description": "兼容接口单次请求允许携带的消息条数上限。"
     },
     {
       "name": "OPENAI_COMPAT_STREAM_CHUNK_CHARS",
@@ -7041,7 +7041,7 @@
       "value": 2048,
       "unit": "字符",
       "category": "其它",
-      "description": ""
+      "description": "兼容接口单个流式分块包含的字符数上限。"
     },
     {
       "name": "OWNER_MEMORY_PRESSURE_IDLE_SECONDS",
@@ -11500,22 +11500,6 @@
       "description": "一组 uses（顶层或单条规则）最多的条目数。"
     },
     {
-      "name": "NOTIFY_DRAIN_BATCH",
-      "file": "agent_py_agent/agent/scheduler/notification_binding.py",
-      "value": 20,
-      "unit": "条",
-      "category": "其它",
-      "description": ""
-    },
-    {
-      "name": "NOTIFY_WORKERS",
-      "file": "agent_py_agent/agent/scheduler/notification_binding.py",
-      "value": 2,
-      "unit": "个线程",
-      "category": "其它",
-      "description": ""
-    },
-    {
       "name": "_STDERR_MAX_BYTES",
       "file": "agent_py_agent/agent/scheduler/pre_script.py",
       "value": 2048,
@@ -12849,7 +12833,7 @@
       "value": 8,
       "unit": "个分段",
       "category": "上限预算",
-      "description": ""
+      "description": "每位用户保留的策略历史分段数上限。"
     },
     {
       "name": "POLICY_HISTORY_SEGMENT_BYTES",
@@ -12857,7 +12841,7 @@
       "value": 4194304,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "单个策略历史分段允许写入的字节上限。"
     },
     {
       "name": "POLICY_JUDGE_WORKERS",
@@ -12865,7 +12849,7 @@
       "value": 2,
       "unit": "个线程",
       "category": "其它",
-      "description": ""
+      "description": "并发处理策略辅助判定的工作线程数上限。"
     },
     {
       "name": "POLICY_PENDING_MAX_PER_OWNER",
@@ -12873,7 +12857,7 @@
       "value": 200,
       "unit": "条",
       "category": "上限预算",
-      "description": ""
+      "description": "每位用户可保留的待审策略记录条数上限。"
     },
     {
       "name": "POLICY_RULES_MAX_PER_OWNER",
@@ -12881,7 +12865,7 @@
       "value": 500,
       "unit": "条规则",
       "category": "上限预算",
-      "description": ""
+      "description": "每位用户单个命令策略集合允许的规则条数上限。"
     },
     {
       "name": "SCOPE_RULES_MAX_PER_OWNER",
@@ -12889,7 +12873,7 @@
       "value": 500,
       "unit": "条规则",
       "category": "上限预算",
-      "description": ""
+      "description": "每位用户单个范围策略集合允许的规则条数上限。"
     },
     {
       "name": "_MAX_OWNERS_COUNT",
@@ -14513,7 +14497,7 @@
       "value": 16777216,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "单份旧业务源记录允许读取的字节上限。"
     },
     {
       "name": "_OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS",
@@ -14522,14 +14506,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "配额高水位时维护提前到期的最短间隔秒数。"
-    },
-    {
-      "name": "_PAGE_ITEMS",
-      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
-      "value": 24,
-      "unit": "",
-      "category": "其它",
-      "description": ""
     },
     {
       "name": "_QUARANTINE_RAW_BYTES",
@@ -14586,6 +14562,14 @@
       "unit": "个",
       "category": "重试",
       "description": "同一页里读不出、无主或属主不符的记录最多重试三拍，之后隔离并继续分页。"
+    },
+    {
+      "name": "_RETIREMENT_PAGE_COUNT",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 24,
+      "unit": "个",
+      "category": "其它",
+      "description": "每页退役归档最多处理的记录数。"
     },
     {
       "name": "OWNER_QUOTA_PERMANENT_HEADROOM_PERCENT",

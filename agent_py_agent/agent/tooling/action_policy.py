@@ -1218,9 +1218,13 @@ _POLICY_HISTORY_CURSOR_KEY = os.urandom(32)
 _POLICY_HISTORY_PARTS = ('data', 'business_v13', 'policy_history')
 
 
+# 每位用户可保留的待审策略记录条数上限。
 POLICY_PENDING_MAX_PER_OWNER = 200
+# 单个策略历史分段允许写入的字节上限。
 POLICY_HISTORY_SEGMENT_BYTES = 4194304
+# 每位用户保留的策略历史分段数上限。
 POLICY_HISTORY_MAX_SEGMENTS = 8
+# 并发处理策略辅助判定的工作线程数上限。
 POLICY_JUDGE_WORKERS = 2
 
 
@@ -1301,7 +1305,9 @@ _policy_collections = {
     'scope_policy.task_scope': ('scope_task_scopes', 'TaskScope', 'task_id', 'scope'),
     'scope_policy.task_constraints': ('scope_task_constraints', 'TaskConstraint', 'constraint_id', 'constraint'),
 }
+# 每位用户单个命令策略集合允许的规则条数上限。
 POLICY_RULES_MAX_PER_OWNER = 500
+# 每位用户单个范围策略集合允许的规则条数上限。
 SCOPE_RULES_MAX_PER_OWNER = 500
 
 _snapshot_cache = OrderedDict()

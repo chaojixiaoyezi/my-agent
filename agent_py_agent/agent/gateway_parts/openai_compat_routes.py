@@ -31,8 +31,11 @@ from ..settings.model_scope import (
     prepare_model_dependencies,
 )
 
+# 模型网关连通性探测允许的最大输出 token 数。
 LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS = 16
+# 兼容接口单次请求允许携带的消息条数上限。
 OPENAI_COMPAT_MAX_MESSAGES = 512
+# 兼容接口单个流式分块包含的字符数上限。
 OPENAI_COMPAT_STREAM_CHUNK_CHARS = 2048
 
 

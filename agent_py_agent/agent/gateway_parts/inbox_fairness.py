@@ -45,7 +45,7 @@ _ABORTED_TICKETS: OrderedDict[str, None] = OrderedDict()
 # 入队账本在内存中保留的已撤销票据数量上限。
 _ABORTED_TICKETS_LIMIT = 4096
 # 同一进程短期保留归还提示的 Gateway 根数上限。
-_RETURN_ROOTS_LIMIT = 8
+_RETURN_ROOTS_COUNT = 8
 # 同一 Gateway 入箱账本持续复核失败时两次告警之间的最短间隔。
 _INBOX_RECHECK_WARNING_SECONDS = 30.0
 _RECHECK_WARNED_AT: OrderedDict[Path, float] = OrderedDict()
@@ -405,7 +405,7 @@ def _schedule_return(paths, request_id, *, confirmed=False):
             return
         if hints is None:
             hints = _RETURN_HINTS[root] = _ReturnHints()
-            if len(_RETURN_HINTS) > _RETURN_ROOTS_LIMIT:
+            if len(_RETURN_HINTS) > _RETURN_ROOTS_COUNT:
                 _RETURN_HINTS.popitem(last=False)
         _RETURN_HINTS.move_to_end(root)
         hints.passive.pop(request_id, None)
@@ -601,7 +601,7 @@ def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -
             if warn:
                 _RECHECK_WARNED_AT[paths.root] = now
                 _RECHECK_WARNED_AT.move_to_end(paths.root)
-                if len(_RECHECK_WARNED_AT) > _RETURN_ROOTS_LIMIT:
+                if len(_RECHECK_WARNED_AT) > _RETURN_ROOTS_COUNT:
                     _RECHECK_WARNED_AT.popitem(last=False)
         if warn:
             logging.getLogger(__name__).warning(

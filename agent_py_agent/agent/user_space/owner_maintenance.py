@@ -2526,9 +2526,11 @@ def _maintenance_store_position(selected, home, results, position):
 
 _ARCHIVE = ("data", "retired_business", "v1")
 _RECEIPT = (*_ARCHIVE, "receipt.json")
+# 单份旧业务源记录允许读取的字节上限。
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
-_PAGE_ITEMS = 24
-# 这些集合包含旧业务记录。正在使用的通知和命令审批留在各自原存储。
+# 每页退役归档最多处理的记录数。
+_RETIREMENT_PAGE_COUNT = 24
+# 这些集合包含旧业务记录。不迁移原渠道与命令审批记录。
 _COLLECTIONS = frozenset({"autonomy_grants", "autonomy_policy", "scope_rules", "scope_task_rules",
                           "scope_task_scopes", "scope_task_constraints", "policy_command_rules", "policy_tool_config"})
 # 同一页里读不出、无主或属主不符的记录最多重试三拍，之后隔离并继续分页。
@@ -2789,7 +2791,7 @@ def advance_business_retirement(home) -> dict:
             "stores": [list(path.relative_to(root).parts) for path in owner_conversation_roots(home)],
             "index": 0, "lane": "threads", "cursor": {}})
     # 小 owner 一次维护即可走完；空车道也占一份预算，单次持锁处理量仍以一页为界。
-    budget = _PAGE_ITEMS
+    budget = _RETIREMENT_PAGE_COUNT
     while advanced and budget > 0 and state["stores"] is not None and state["index"] < len(state["stores"]):
         failures = {}
         step, used = _archive_store_page(root, owner, state, failures, budget)
