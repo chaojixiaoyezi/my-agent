@@ -10,7 +10,7 @@ reuse it without adding a second business-specific config hierarchy.
 """
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..common.fast_dataclass import fast_frozen
@@ -24,12 +24,6 @@ class ConfigLayer:
     source: str
     priority: int
     values: Mapping[str, Any] = field(default_factory=dict)
-
-    # LLM: 分层配置值及来源；覆盖不能冒充管理员来源或解锁强制政策，联测多层压缩阈值。
-    # 函数用途: 由对象构造独立配置层，保留显式来源和优先级。
-    @classmethod
-    def from_object(cls, *, source: str, priority: int, obj: object) -> ConfigLayer:
-        return cls(source=source, priority=priority, values=_object_values(obj))
 
 
 # LLM: 分层配置值及来源；覆盖不能冒充管理员来源或解锁强制政策，联测多层压缩阈值。
@@ -98,22 +92,6 @@ def _iter_layer_items(
         if drop_none and value is None:
             continue
         yield key, value
-
-
-# LLM: 分层配置值及来源；覆盖不能冒充管理员来源或解锁强制政策，联测多层压缩阈值。
-# 函数用途: 从对象投影可合并的配置字段，不修改原对象。
-def _object_values(obj: object) -> dict[str, Any]:
-    if isinstance(obj, Mapping):
-        return dict(obj)
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return asdict(obj)
-    return {
-        key: value
-        for key in dir(obj)
-        if not key.startswith("_")
-        for value in [getattr(obj, key)]
-        if not callable(value)
-    }
 
 
 # LLM: 百分比只接受严格整数，非法值使用调用方的明确缺省；此函数不读写配置或修改输入。

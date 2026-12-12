@@ -56,13 +56,6 @@ def runtime_guard_bool(key: str, default: bool = False, *, path: Path | str | No
     return _effective_policy(path=path, policy=policy).bool_value(key, default)
 
 
-# LLM: 元组已在 typed 构造校验；显式空序列不能被默认序列替代。
-# 函数用途: 为原重试调用方读取冻结的有限数字序列。
-def runtime_guard_float_tuple(key: str, default: tuple[float, ...], *, path: Path | str | None = None,
-                              policy: RuntimeGuardPolicy | None = None) -> tuple[float, ...]:
-    return _effective_policy(path=path, policy=policy).float_tuple_value(key, default)
-
-
 # LLM: 已冻结快照直接复用；没有快照才读唯一宿主策略，错误不得被吞成默认。
 # 函数用途: 统一原各类守卫读取入口。
 def _effective_policy(*, path: Path | str | None = None, policy: RuntimeGuardPolicy | None = None) -> RuntimeGuardPolicy:
@@ -73,5 +66,5 @@ def _effective_policy(*, path: Path | str | None = None, policy: RuntimeGuardPol
     return runtime_guard_policy(path)
 
 
-__all__ = ["RuntimeGuardPolicy", "runtime_guard_bool", "runtime_guard_data", "runtime_guard_float_tuple",
+__all__ = ["RuntimeGuardPolicy", "runtime_guard_bool", "runtime_guard_data",
            "runtime_guard_int", "runtime_guard_policy"]

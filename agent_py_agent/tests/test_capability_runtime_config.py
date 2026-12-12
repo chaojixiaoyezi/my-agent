@@ -167,7 +167,7 @@ def test_runtime_source_copy_keeps_live_metadata_without_mutating_base(tmp_path,
     path.write_text("enable_tools: false\n", encoding="utf-8")
     base = load_config(path)
     live.register_live_config(base)
-    before = base.config_source_snapshot()
+    before = (base.config_path, list(base.config_layers), dict(base.config_sources))
     provenance = base.config_sources
     for scope in ("owner", "task", "run"):
         effective = merge_runtime_config_layers(base, [
@@ -180,7 +180,7 @@ def test_runtime_source_copy_keeps_live_metadata_without_mutating_base(tmp_path,
         assert effective.sources.guard_applied is provenance.guard_applied
         assert effective.sources["enable_tools"] == provenance["enable_tools"]
         assert effective.sources["tool_read_max_chars"]["source"] == f"{scope}-settings"
-        assert base.config_source_snapshot() == before
+        assert (base.config_path, list(base.config_layers), dict(base.config_sources)) == before
 
 
 def test_task_projection_adopts_file_edit_before_first_refresh(tmp_path, monkeypatch):

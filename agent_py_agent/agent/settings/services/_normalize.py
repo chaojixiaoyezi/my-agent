@@ -387,13 +387,6 @@ def _normalize_user_id(out: dict[str, object], defaults: object, warnings: list[
     warnings.append(f"user_id: expected a non-empty string, got {describe_raw_value('user_id', raw_user_id)}; using default")
 
 
-def _normalize_user_auth(out: dict[str, object], defaults: object, warnings: list[str]) -> None:
-    value, warn = CoercionService.coerce_bool("auth_enabled", out.get("auth_enabled"), defaults.auth_enabled)
-    out["auth_enabled"] = value
-    if warn:
-        warnings.append(warn)
-
-
 def _normalize_admin_user(out: dict[str, object], defaults: object) -> None:
     raw_admin = out.get("admin_user_id", defaults.admin_user_id)
     out["admin_user_id"] = raw_admin.strip() if isinstance(raw_admin, str) and raw_admin.strip() else defaults.admin_user_id
@@ -405,7 +398,7 @@ class UserFieldsService:
         warnings: list[str] = []
         out = dict(data)
         _normalize_user_id(out, defaults, warnings)
-        _normalize_user_auth(out, defaults, warnings)
+        warnings.extend(_apply_bool_fields(out, defaults, ("auth_enabled",)))
         _normalize_admin_user(out, defaults)
         return out, warnings
 
@@ -424,15 +417,6 @@ _RUNTIME_BOOL_FIELDS = (
     "gateway_receipt_monthly_partitions",
     "owner_heap_trim_full_gc",
 )
-
-
-def _normalize_runtime_bools(out: dict[str, object], defaults: object) -> list[str]:
-    warnings: list[str] = []
-    for key in _RUNTIME_BOOL_FIELDS:
-        value, warn = CoercionService.coerce_bool(key, out.get(key), getattr(defaults, key))
-        out[key] = value
-        _append_warning(warnings, warn)
-    return warnings
 
 
 # LLM: 运行策略只读显式枚举，维护缺省observe、快照缺省full，非法值告警且不推进部署迁移。
@@ -456,7 +440,7 @@ class RuntimeBoolFieldsService:
     @staticmethod
     def normalize(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
         out = dict(data)
-        warnings = _normalize_runtime_bools(out, defaults)
+        warnings = _apply_bool_fields(out, defaults, _RUNTIME_BOOL_FIELDS)
         warnings.extend(_normalize_runtime_choices(out, defaults))
         return out, warnings
 
@@ -467,31 +451,6 @@ class RuntimeBoolFieldsService:
 
 def _normalize_tool_int_fields(out: dict[str, object], defaults: object) -> list[str]:
     return _apply_int_fields(out, defaults, 'tool_int')
-
-
-# LLM: 工具、插件、显式后台回执和群引用附件共用布尔转换与默认；新增开关同时检查 YAML、原启动入口和配置回归，不在加载时取资源。
-# 函数用途: 把配置中的开关转成真实布尔值，避免带引号的 false 在权限判断中变成真。
-def _normalize_tool_bool_fields(out: dict[str, object], defaults: object) -> list[str]:
-    return _apply_bool_fields(
-        out, defaults,
-        (
-            "enable_plugins",
-            "plugin_process_sandbox",
-            "plugin_legacy_sandbox_default",
-            "shell_sandbox_hide_user_home",
-            "shell_sandbox_boundary_facts",
-            "stream_enabled",
-            "tool_discovery_cache_pin_enabled",
-            "tool_vector_search_enabled",
-            "enable_memory_search_tool",
-            "computer_use_enabled",
-            "computer_use_observation_enabled",
-            "background_public_receipt_contract_enabled",
-            "feishu_quoted_media_enabled",
-            "feishu_image_input_enabled",
-            "feishu_quoted_text_enabled",
-        ),
-    )
 
 
 def _normalize_tool_catalog_fields(out: dict[str, object], defaults: object) -> list[str]:
@@ -589,7 +548,23 @@ class ToolFieldsService:
     def normalize(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
         out = dict(data)
         warnings = _normalize_tool_int_fields(out, defaults)
-        warnings.extend(_normalize_tool_bool_fields(out, defaults))
+        warnings.extend(_apply_bool_fields(out, defaults, (
+            "enable_plugins",
+            "plugin_process_sandbox",
+            "plugin_legacy_sandbox_default",
+            "shell_sandbox_hide_user_home",
+            "shell_sandbox_boundary_facts",
+            "stream_enabled",
+            "tool_discovery_cache_pin_enabled",
+            "tool_vector_search_enabled",
+            "enable_memory_search_tool",
+            "computer_use_enabled",
+            "computer_use_observation_enabled",
+            "background_public_receipt_contract_enabled",
+            "feishu_quoted_media_enabled",
+            "feishu_image_input_enabled",
+            "feishu_quoted_text_enabled",
+        )))
         warnings.extend(_normalize_tool_catalog_fields(out, defaults))
         warnings.extend(_normalize_path_access_fields(out, defaults))
         warnings.extend(_normalize_command_access_mode(out, defaults))

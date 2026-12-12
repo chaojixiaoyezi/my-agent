@@ -175,12 +175,6 @@ class RuntimeGuardPolicy(_PolicyNode):
             raise DeploymentPolicyError()
         return value
 
-    # LLM: 空重试序列是明确关闭，不能用 or default 偷换；非法元组在构造时已经拒绝。
-    # 函数用途: 保留原序列读取 API 并返回冻结元组。
-    def float_tuple_value(self, key: str, default: tuple[float, ...]) -> tuple[float, ...]:
-        read = _runtime_guard_reader(self, key)
-        return tuple(read(self) if read is not None else getattr(self, key, default))
-
     # LLM: 运行快照仅投影本次值、来源和准确任务编号，不写配置或签发权限。
     # 函数用途: 为原日志和恢复链生成独立守卫快照。
     def snapshot(self, *, task_id: str = "", run_id: str = "") -> dict:

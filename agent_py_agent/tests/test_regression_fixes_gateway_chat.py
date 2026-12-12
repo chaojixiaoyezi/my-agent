@@ -71,14 +71,14 @@ def test_regression_chat_plain_prompt_redraw():
 
 def test_regression_config_temperature_range_validation():
     """验证 temperature 在 0.0-2.0 范围内"""
-    from agent_py_agent.agent.settings.config import _coerce_float_config
+    from agent_py_agent.agent.settings.services._coercion import CoercionService
 
     # 有效范围
-    result, _ = _coerce_float_config("temperature", "1.5", 0.5, min_val=0.0, max_val=2.0)
+    result, _ = CoercionService.coerce_float("temperature", "1.5", 0.5, min_val=0.0, max_val=2.0)
     assert result == 1.5
 
     # 超出范围
-    result, warn = _coerce_float_config("temperature", "3.0", 0.5, min_val=0.0, max_val=2.0)
+    result, warn = CoercionService.coerce_float("temperature", "3.0", 0.5, min_val=0.0, max_val=2.0)
     assert result == 0.5  # 回退到默认值
     assert warn is not None
 

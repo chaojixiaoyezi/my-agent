@@ -45,12 +45,12 @@ from agent_py_agent.agent.prompting_parts.thread_persona import (
 )
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.live_switches import SELF_LEARNING_LIVE_POLICY_KEYS
+from agent_py_agent.agent.settings.parameter_changes import ChangeOrigin, WritePaths, set_parameter
 from agent_py_agent.agent.settings.parameter_registry import parameter_registry
 from agent_py_agent.agent.settings.user_config_capability import (
     TUNABLE_KEYS,
     packaged_config_path,
     read_config_fact,
-    set_tunable_value,
 )
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
 
@@ -125,10 +125,10 @@ def test_w9_dream_thresholds_registered_and_live_configurable(tmp_path: Path) ->
         config=cfg,
     )
     assert str(fact["effective"]) == "70"
-    update_res = set_tunable_value(
+    update_res = set_parameter(
         "user_profile_dream_entry_threshold",
         25,
-        user_path=config_path,
+        paths=WritePaths(user_path=config_path), origin=ChangeOrigin("model"),
     )
     assert update_res["ok"] is True
     assert load_config(config_path).user_profile_dream_entry_threshold == 25

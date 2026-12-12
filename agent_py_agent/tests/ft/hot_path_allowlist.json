@@ -232,15 +232,7 @@
       "count": 1,
       "reason": "cold-path: client-side response rendering, once per completed response; keys are the four literal context-estimate field names"
     },
-    "agent/settings/config_layers.py::_object_values::dyn_getattr": {
-      "count": 1,
-      "reason": "cold-path: optional projection of arbitrary objects via from_object. Runtime layer resolution uses mappings."
-    },
     "agent/settings/deployment_policy.py::RuntimeGuardPolicy.bool_value::dyn_getattr": {
-      "count": 1,
-      "reason": "cold-path: open attribute lookup for undeclared keys and policy subclasses. Built-in fields use prebound readers."
-    },
-    "agent/settings/deployment_policy.py::RuntimeGuardPolicy.float_tuple_value::dyn_getattr": {
       "count": 1,
       "reason": "cold-path: open attribute lookup for undeclared keys and policy subclasses. Built-in fields use prebound readers."
     },

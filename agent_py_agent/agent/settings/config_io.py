@@ -268,20 +268,6 @@ def _format_yaml_scalar(value: str) -> str:
     return f'"{value}"'
 
 
-def _replace_top_level_line(lines: list[str], key: str, new_line: str) -> str | None:
-    """就地把首个顶层 `key:` 行换成 new_line,返回其旧值文本;没有这行返回 None。
-
-    只认顶层标量行(行首无缩进、非注释、含冒号),不碰缩进行/注释/列表项。
-    """
-    for i, raw in enumerate(lines):
-        if raw.startswith((" ", "\t")) or raw.lstrip().startswith("#") or ":" not in raw:
-            continue
-        if raw.split(":", 1)[0].strip() == key:
-            lines[i] = new_line
-            return raw.split(":", 1)[1].strip()
-    return None
-
-
 # LLM: 旧单值调用保留签名和返回值，候选构造复用事务的重复键/多行/字符拒绝，不供多字段事务调用。
 # 函数用途: 校验完整候选后一次原子写回，保留原文件的 BOM、换行和无关字节。
 def set_simple_yaml_value(path: Path, key: str, value: str) -> tuple[str | None, str]:
@@ -301,7 +287,7 @@ def set_simple_yaml_value(path: Path, key: str, value: str) -> tuple[str | None,
     return old, new_line
 
 
-# LLM: 与 _replace_top_level_line 同一识别规则找首个顶层 `key:` 标量行；该行后面紧跟缩进行（多行列表/映射）时拒绝，
+# LLM: 找首个顶层 `key:` 标量行；该行后面紧跟缩进行（多行列表/映射）时拒绝，
 #   只改一行会留下孤立子项把配置写坏。供参数中心的原样写入与删除覆盖共用。
 # 函数用途: 返回顶层标量键所在行号，没有这行返回 None，多行结构抛 ValueError。
 def _top_level_scalar_index(lines: list[str], key: str) -> int | None:
@@ -321,7 +307,7 @@ def _is_top_level_key_line(raw: str, key: str) -> bool:
 
 # LLM: 同目录唯一临时文件（mkstemp 以 0600 新建）+ 原子替换；目标已存在时先把它原来的权限位抄到临时文件，
 #   600 的配置写回后仍是 600。不用固定的 "<name>.tmp"：并发写会互相覆盖，同名目录或残留文件也会让写回失败。
-#   set_simple_yaml_value 与参数中心的 set_simple_yaml_raw / unset_simple_yaml_value 共用这一个写回点。
+#   set_simple_yaml_raw 通过这里写回。
 # 函数用途: 原子写回配置文件并保留原权限，避免写一半把文件弄残。副作用：改写配置文件。
 def _write_config_lines(path: Path, lines: list[str]) -> None:
     write_config_bytes_atomic_unlocked(path, ("\n".join(lines) + "\n").encode("utf-8"))
@@ -374,19 +360,6 @@ def set_simple_yaml_raw(path: Path, key: str, rendered: str) -> tuple[str | None
         lines[index] = new_line
     _write_config_lines(path, lines)
     return old, new_line
-
-
-# LLM: 只删顶层标量行，不碰注释、缩进行与其它键；删除后该键回到随包默认值。没有这行时不写文件。
-# 函数用途: 删除一个顶层键的覆盖并返回其旧值文本（没有覆盖时返回 None）。副作用：原子改写配置文件。
-def unset_simple_yaml_value(path: Path, key: str) -> str | None:
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
-    index = _top_level_scalar_index(lines, key)
-    if index is None:
-        return None
-    old = lines[index].split(":", 1)[1].strip()
-    del lines[index]
-    _write_config_lines(path, lines)
-    return old
 
 
 # LLM: 纯编辑保留无关字节、注释、BOM、CRLF；重复目标键拒绝；仅已登记结构 writer 可替换多行列表，未知缩进映射拒绝。

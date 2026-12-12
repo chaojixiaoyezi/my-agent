@@ -208,7 +208,7 @@ def test_runtime_guard_reads_declared_and_extended_fields():
     assert guard.int_value("repeat_fail_threshold", 5) == 0
     assert guard.int_value("missing", 6) == 6
     assert guard.bool_value("terminal_block_enabled", True) is False
-    assert guard.float_tuple_value("provider_transient_auto_resume_delays_seconds", (9.0,)) == ()
+    assert guard.provider_transient_auto_resume_delays_seconds == ()
 
     extended = ExtendedRuntimeGuardPolicy(repeat_fail_threshold=0, provider_transient_auto_resume_delays_seconds=[])
     assert extended.int_value("extra_threshold") == 7

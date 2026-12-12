@@ -84,7 +84,6 @@ from .new_owner_network_defaults import (
 from .normalize import (
     _coerce_bool_config,
     _coerce_choice_config,
-    _coerce_float_config,
     _coerce_int_config,
     normalize_agent_config,
 )
@@ -119,7 +118,6 @@ __all__ = [
     "INTERNAL_RUNTIME_CONFIG_FIELDS",
     "_coerce_bool_config",
     "_coerce_choice_config",
-    "_coerce_float_config",
     "_coerce_int_config",
     "load_config",
     "load_simple_yaml",
@@ -3018,15 +3016,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     def config_source_for(self, key: str) -> dict[str, object]:
         return dict(self.config_sources.get(key, {}))
 
-    # LLM: 配置值/来源入口；公开值与内部诊断分离，日志设置副作用限原进程，联测配置加载。
-    # 函数用途: 复制配置来源快照，避免调用方修改原来源记录。
-    def config_source_snapshot(self) -> dict[str, object]:
-        return {
-            "schema_version": "agent_config_sources.v1",
-            "config_path": self.config_path,
-            "layers": list(self.config_layers),
-            "sources": dict(self.config_sources),
-        }
 
 # LLM: 简化 YAML 只把 Python 字面量的行内映射解析成字典；模板按 #195 network 块的 JSON 写法（小写 true/false）登记，
 #   这里再按 JSON 解一次。解不出时原样返回，由调用方按"与随包默认不同"告警，不猜内容。

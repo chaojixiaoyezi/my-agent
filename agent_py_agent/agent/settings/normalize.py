@@ -8,7 +8,6 @@ from agent_py_agent.agent.settings.services._normalize import AgentConfigNormali
 __all__ = [
     "_coerce_bool_config",
     "_coerce_choice_config",
-    "_coerce_float_config",
     "_coerce_int_config",
     "normalize_agent_config",
 ]
@@ -29,19 +28,6 @@ def _coerce_choice_config(
 ) -> tuple[str, str | None]:
     """Coerce a raw config value to one of the allowed string choices."""
     return CoercionService.coerce_choice(key, value, default, choices)
-
-
-def _coerce_float_config(
-    key: str,
-    value: object,
-    default: float,
-    *,
-    params: CoerceNumberParams | None = None,
-    min_val: float | None = None,
-    max_val: float | None = None,
-) -> tuple[float, str | None]:
-    """Coerce a raw config value to float with optional range checks."""
-    return CoercionService.coerce_float(key, value, default, params=params, min_val=min_val, max_val=max_val)
 
 
 def _coerce_int_config(
