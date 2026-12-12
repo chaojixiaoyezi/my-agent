@@ -1,8 +1,8 @@
-"""R2 执行与发布权威操作（3.txt F/G/H 节落地）。
+"""R2 执行权威操作（3.txt F/G/H 节落地）。
 
 本 mixin 在 RuntimeRepository 上补充：
-- 三层 fence 校验（F.6/F.7）：claim/renew/handler 前/settle/PublishOperation
-  五处同时验证 current_attempt_id + current_attempt_generation +
+- 三层 fence 校验（F.6/F.7）：claim/renew/handler 前/settle
+  同时验证 current_attempt_id + current_attempt_generation +
   workspace_epoch + tool_operation_generation；旧 attempt 靠旧行不得获权。
 - ToolOperation 状态机（G.1-G.5）：CLAIMED→EXECUTING（CAS 写
   handler_started_at）→SUCCEEDED/FAILED/CANCELLED/UNKNOWN。
@@ -11,16 +11,13 @@
   一次取得全部锁，未取得全部时 handler=0。
 - 资源 mutation 账（G.12-G.14）：canonical scope + version + 状态；
   unknown/unscoped 写置 DIRTY → 阻止文件发布等不可逆后续动作。
-- PublishOperation（H.2-H.9）：staging→共享唯一通道；preimage CAS、
-  原子 replace、崩溃只落 COMMITTED 或 DIRTY/UNKNOWN；完成后才写
-  ArtifactRecord。
 
 所有状态转换 fail-closed：CAS rowcount≠1 一律 RuntimeConflictError。
 """
 
-# LLM: 这里仅定义真实执行、资源修改和发布状态；机器验收合同已经退休，
+# LLM: 这里仅定义真实执行、资源修改和历史发布状态；机器验收合同已经退休，
 # 不得重新加入 VERIFIED/NOT_VERIFIED 一类业务质量终态。
-# 模块用途: 为 runtime.db 提供工具执行、资源锁、发布和崩溃恢复原语。
+# 模块用途: 为 runtime.db 提供工具执行、资源锁和崩溃恢复原语。
 
 from __future__ import annotations
 
@@ -172,11 +169,8 @@ MUT_MUTATING = "MUTATING"
 MUT_STABLE = "STABLE"
 MUT_DIRTY = "DIRTY"
 
-# H.7 publish 状态：崩溃只允许 COMMITTED 或 DIRTY/UNKNOWN。
-PUB_STAGING = "STAGING"
+# 存量发布记录的终态供独立运行库盘点使用。
 PUB_COMMITTED = "COMMITTED"
-PUB_DIRTY = "DIRTY"
-PUB_UNKNOWN = "UNKNOWN"
 
 #: 测试 10：同资源同 preimage 恰一发布，另一争用发布方收到此冲突码。
 RESOURCE_VERSION_CONFLICT = "RESOURCE_VERSION_CONFLICT"
@@ -551,7 +545,7 @@ class RuntimeOperationsMixin:
         tool_operation_id: str | None = None,
         tool_operation_generation: int | None = None,
     ) -> sqlite3.Row:
-        """F.6：claim/renew/handler 前/settle/PublishOperation 五处统一校验。
+        """F.6：claim/renew/handler 前/settle 五处统一校验。
 
         校验项：
         - attempt_id 必须是当前 current pointer（F.7：旧 attempt 靠旧行不获权）；
@@ -1160,369 +1154,5 @@ class RuntimeOperationsMixin:
         with self._runtime_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM resource_mutations WHERE state = 'DIRTY'"
-            ).fetchall()
-        return list(rows)
-
-    # --------------------------------------------------- PublishOperation
-    def create_publish(
-        self,
-        *,
-        binding_id: str,
-        agent_run_id: str,
-        attempt_id: str,
-        workspace_epoch: int,
-    ) -> sqlite3.Row:
-        """H.2：publish 的唯一入口——先立 STAGING 记录，再写 manifest。"""
-        self.verify_fence(
-            agent_run_id=agent_run_id, attempt_id=attempt_id, workspace_epoch=workspace_epoch
-        )
-        publish_id = new_id("delegation_id")  # publish 复用 delegation 前缀（框架 ID 族）
-        now = time.time()
-        with self._runtime_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO publish_operations(publish_id, binding_id, agent_run_id,
-                                               attempt_id, workspace_epoch, status,
-                                               manifest_json, preimage_digests_json,
-                                               postimage_digests_json, committed_at,
-                                               created_at, updated_at)
-                VALUES(?, ?, ?, ?, ?, 'STAGING', '[]', '{}', '{}', 0, ?, ?)
-                """,
-                (publish_id, binding_id, agent_run_id, attempt_id,
-                 int(workspace_epoch), now, now),
-            )
-            conn.commit()
-        row = self.get_publish(publish_id)
-        assert row is not None
-        return row
-
-    def get_publish(self, publish_id: str) -> sqlite3.Row | None:
-        with self._runtime_connection() as conn:
-            return conn.execute(
-                "SELECT * FROM publish_operations WHERE publish_id = ?", (publish_id,)
-            ).fetchone()
-
-    def publishes_for_attempt(self, attempt_id: str) -> list[sqlite3.Row]:
-        with self._runtime_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM publish_operations WHERE attempt_id = ? ORDER BY created_at",
-                (attempt_id,),
-            ).fetchall()
-        return list(rows)
-
-    def stage_publish_manifest(
-        self,
-        publish_id: str,
-        manifest: list[dict[str, Any]],
-    ) -> sqlite3.Row:
-        """H.3：publish_manifest 记录路径/kind/preimage/postimage/权限。
-
-        B.2/H.3：manifest 路径是共享根下的相对路径——拒绝绝对路径、
-        点段（. / ..）、反斜杠与控制字符，防止发布路径逃逸出共享根。
-        """
-        normalized: list[dict[str, Any]] = []
-        for item in manifest:
-            raw = str(item.get("path") or "").strip()
-            if not raw:
-                raise RuntimeConflictError("manifest 项缺少 path")
-            # 校验必须在剥前导斜杠之前：lstrip("/") 会把绝对路径伪装成相对路径。
-            _validate_manifest_rel_path(raw)
-            rel = raw.lstrip("/")
-            kind = str(item.get("kind") or "updated").strip()
-            if kind not in {"created", "updated", "deleted"}:
-                raise RuntimeConflictError(f"manifest 项非法 kind: {kind!r}")
-            normalized.append(
-                {
-                    "path": rel,
-                    "kind": kind,
-                    "preimage_digest": str(item.get("preimage_digest") or "").strip(),
-                    "postimage_digest": str(item.get("postimage_digest") or "").strip(),
-                    "permissions": int(item.get("permissions") or 0),
-                }
-            )
-        with self._runtime_connection() as conn:
-            conn.execute(
-                """
-                UPDATE publish_operations
-                SET manifest_json = ?, updated_at = ?
-                WHERE publish_id = ? AND status = 'STAGING'
-                """,
-                (json.dumps(normalized, ensure_ascii=False), time.time(), publish_id),
-            )
-            conn.commit()
-        row = self.get_publish(publish_id)
-        assert row is not None
-        return row
-
-    def publish(
-        self,
-        *,
-        publish_id: str,
-        staging_root: str | Path,
-        shared_root: str | Path,
-        crash_point: str = "",
-        artifact_store_root: str | Path | None = None,
-    ) -> sqlite3.Row:
-        """H.4-H.8：staging→共享唯一通道，preimage CAS + 原子 apply。
-
-        流程（fail-closed）：
-        1. 重验三层 fence（F.6 publish 点）+ workspace_dirty 检查（G.14）；
-        2. preimage CAS：逐项比对共享现文件 digest 与 manifest 声明的
-           preimage（created=必须不存在；updated/deleted=必须存在且匹配），
-           任一失配 → RESOURCE_VERSION_CONFLICT（测试 10）；
-        3. G2 补（H.8）：内容寻址落盘——apply 前把每个 postimage 复制进
-           artifact store（不可变、同 digest 单副本，写时先重算 staging
-           实际 digest 与 manifest 声明比对，防「声明 A 实为 B」）；
-           store 写入失败 → 停在 STAGING（无副作用，可重试）；
-        4. crash_point 注入（测试 13 用）：after_fence / after_preimage /
-           mid_apply → 落 DIRTY 返回，不继续；
-        5. 逐项原子 apply：fd-relative os.rename（G3 补，同文件系统原子
-           H.5，父目录 fd 在 CAS 前已固定，无 TOCTOU）；删除项 unlink；
-           文件系统侧无法整树原子时库内 manifest 即 journal（H.6）；
-        6. 全部成功后 status=COMMITTED + committed_at（H.7），随后写
-           ArtifactRecord（H.8：发布完成才写；主键独立 artifact_record_id，
-           content_digest 只是内容 hash，同内容不同路径各一条记录）。
-
-        崩溃（真实进程死/注入）只可能观测到 COMMITTED 或 DIRTY/UNKNOWN。
-        artifact_store_root 缺省 = 共享区同级的 .artifacts（owner 级元数据，
-        不混入共享区交付内容）。
-        """
-        publish_row = self.get_publish(publish_id)
-        if publish_row is None:
-            raise KeyError(f"publish 不存在: {publish_id}")
-        if str(publish_row["status"]) not in {PUB_STAGING}:
-            raise RuntimeConflictError(
-                f"publish {publish_id} 已处于 {publish_row['status']},不可重放"
-            )
-        manifest: list[dict[str, Any]] = json.loads(publish_row["manifest_json"] or "[]")
-        self.verify_fence(
-            agent_run_id=str(publish_row["agent_run_id"]),
-            attempt_id=str(publish_row["attempt_id"]),
-            workspace_epoch=int(publish_row["workspace_epoch"]),
-        )
-        if crash_point == "after_fence":
-            return self._set_publish_state(publish_id, PUB_DIRTY, {"stage": crash_point})
-        if self.workspace_dirty():
-            raise RuntimeConflictError(
-                f"workspace 有 DIRTY mutation,阻止发布: "
-                f"{[r['canonical_scope'] for r in self.workspace_dirty()]}"
-            )
-        staging = Path(staging_root).resolve()
-        shared = Path(shared_root).resolve()
-        # G3：执行级路径防线——每项（staging/shared 两侧）resolve 根包含 +
-        # symlink 组件拒绝（第一层防线，挡 DB 直改注入的越界路径）。随后
-        # G3 补 fd-relative 化：从根 fd 逐段 openat/O_NOFOLLOW，检查与使用
-        # 共用同一父 fd，路径不再重解析（TOCTOU 面消除）。
-        for item in manifest:
-            rel = str(item["path"])
-            _assert_publish_path_contained(shared, rel, "共享根")
-            if str(item["kind"]) != "deleted":
-                _assert_publish_path_contained(staging, rel, "staging")
-        open_fds: list[int] = []
-        try:
-            # G3 补：持根 fd（O_NOFOLLOW 防根本身被换 symlink），逐段 openat
-            # 预解析每项父目录 fd；父 fd 固定后 CAS/apply 全程不重解析路径。
-            shared_fd = os.open(shared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            open_fds += [shared_fd, staging_fd]
-            resolved_items: list[tuple[int | None, str, int, str]] = []
-            for item in manifest:
-                rel = str(item["path"])
-                kind = str(item["kind"])
-                if kind == "deleted":
-                    s_parent: int | None = None
-                    s_name = ""
-                else:
-                    try:
-                        s_parent, s_name = _resolve_parent_fd(staging_fd, rel, create_dirs=False)
-                    except FileNotFoundError:
-                        raise RuntimeConflictError(
-                            f"staging 缺失发布文件: {rel}"
-                        ) from None
-                    open_fds.append(s_parent)
-                try:
-                    d_parent, d_name = _resolve_parent_fd(
-                        shared_fd, rel, create_dirs=(kind != "deleted")
-                    )
-                except FileNotFoundError:
-                    raise RuntimeConflictError(
-                        f"{RESOURCE_VERSION_CONFLICT}: {rel} 不存在/非文件"
-                    ) from None
-                open_fds.append(d_parent)
-                resolved_items.append((s_parent, s_name, d_parent, d_name))
-            # H.4：preimage CAS（fd-relative：created 探测与 updated/deleted
-            # 读 digest 都走已固定的父 fd + openat(O_NOFOLLOW)，无路径重解析）。
-            for (s_parent, s_name, d_parent, d_name), item in zip(resolved_items, manifest):
-                rel = str(item["path"])
-                expected = str(item["preimage_digest"] or "").strip()
-                kind = str(item["kind"])
-                if kind == "created":
-                    if _exists_at(d_parent, d_name, rel):
-                        raise RuntimeConflictError(
-                            f"{RESOURCE_VERSION_CONFLICT}: {rel} 已存在(预期 created)"
-                        )
-                else:
-                    actual = _digest_at(d_parent, d_name, rel)
-                    if expected and actual != expected:
-                        raise RuntimeConflictError(
-                            f"{RESOURCE_VERSION_CONFLICT}: {rel} preimage digest 失配 "
-                            f"(期望 {expected[:12]}…,实际 {actual[:12]}…)"
-                        )
-            if crash_point == "after_preimage":
-                return self._set_publish_state(publish_id, PUB_DIRTY, {"stage": crash_point})
-            # G2 补（H.8）：内容寻址落盘——发布即冻结。apply 前完成，失败停在
-            # STAGING（无副作用，可重试）。落盘内容以重算 digest 为权威：manifest
-            # 的 postimage_digest 是 staging 阶段算的，若 staging 被改则声明失配
-            # → fail-closed，绝不让「声明 A 实为 B」进 store/验收。
-            # G3 补：digest 计算与 store 复制共用同一 staging fd——「算的
-            # 内容」与「复制的内容」强绑定，无复制窗口。
-            if artifact_store_root is None:
-                artifact_store_root = Path(shared).parent / ".artifacts"
-            store_root = Path(artifact_store_root).resolve()
-            store_root.mkdir(parents=True, exist_ok=True)
-            for (s_parent, s_name, d_parent, d_name), item in zip(resolved_items, manifest):
-                if str(item["kind"]) == "deleted":
-                    continue
-                staged_fd = _open_staged_file(s_parent, s_name, str(item["path"]))
-                open_fds.append(staged_fd)
-                actual = _sha256_fd(staged_fd)
-                declared = str(item.get("postimage_digest") or "").strip()
-                if declared and actual != declared:
-                    raise RuntimeConflictError(
-                        f"postimage digest 失配(staging 被改): {str(item['path'])} "
-                        f"(声明 {declared[:12]}…,实际 {actual[:12]}…)"
-                    )
-                store_file = store_root / actual
-                if not store_file.exists():
-                    _write_store_from_fd(store_file, staged_fd)
-                item["_store_path"] = str(store_file)
-                item["_store_digest"] = actual
-            # H.6：逐项 apply（库内 manifest 即 journal；中间崩 → 部分项已写，
-            # 状态由 _set_publish_state 落 DIRTY，reconcile 用 journal 对账）。
-            # G3 补：fd-relative 原子替换——rename/unlink 都指已固定的父 fd
-            # 与末段名，目标目录/源目录不再按路径字符串解析。
-            applied = 0
-            for (s_parent, s_name, d_parent, d_name), item in zip(resolved_items, manifest):
-                rel = str(item["path"])
-                kind = str(item["kind"])
-                if kind == "deleted":
-                    try:
-                        os.unlink(d_name, dir_fd=d_parent)
-                    except FileNotFoundError:
-                        pass  # 现代码 unlink(missing_ok=True)
-                else:
-                    try:
-                        # 同文件系统原子（H.5）；父 fd 固定，不重解析路径。
-                        os.rename(s_name, d_name, src_dir_fd=s_parent, dst_dir_fd=d_parent)
-                    except OSError as exc:
-                        if exc.errno == errno.ENOENT:
-                            raise RuntimeConflictError(
-                                f"staging 缺失发布文件: {rel}"
-                            ) from exc
-                        raise
-                    if int(item.get("permissions") or 0):
-                        tfd = os.open(d_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d_parent)
-                        try:
-                            os.fchmod(tfd, int(item["permissions"]))
-                        finally:
-                            os.close(tfd)
-                applied += 1  # noqa: SIM113
-                if crash_point == "mid_apply" and applied == 1:
-                    return self._set_publish_state(publish_id, PUB_DIRTY, {"stage": crash_point})
-        except RuntimeConflictError:
-            raise
-        except OSError as exc:
-            # 文件系统侧失败：无法证明零副作用 → DIRTY（H.7）。
-            return self._set_publish_state(
-                publish_id, PUB_DIRTY, {"stage": "apply", "error": str(exc)}
-            )
-        finally:
-            for fd in open_fds:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        # H.7/H.8：全量成功 → COMMITTED + ArtifactRecord。
-        with self._runtime_connection() as conn:
-            conn.execute(
-                """
-                UPDATE publish_operations
-                SET status = 'COMMITTED', committed_at = ?, updated_at = ?
-                WHERE publish_id = ?
-                """,
-                (time.time(), time.time(), publish_id),
-            )
-            for item in manifest:
-                if str(item["kind"]) == "deleted":
-                    continue
-                store_path = str(item.get("_store_path") or "")
-                content_digest = str(item.get("_store_digest") or "")
-                if not store_path or not content_digest:
-                    raise RuntimeConflictError(
-                        f"artifact 未落盘（发布流程缺陷）: {str(item['path'])}"
-                    )
-                conn.execute(
-                    """
-                    INSERT INTO artifact_records(artifact_record_id, attempt_id,
-                                                 agent_run_id, publish_id, rel_path,
-                                                 content_digest, size, content_path,
-                                                 created_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        new_id("artifact_record_id"),
-                        str(publish_row["attempt_id"]),
-                        str(publish_row["agent_run_id"]),
-                        publish_id,
-                        str(item["path"]),
-                        content_digest,
-                        Path(store_path).stat().st_size,
-                        store_path,
-                        time.time(),
-                    ),
-                )
-            conn.commit()
-        self.append_event(
-            event_type="publish.committed",
-            attempt_id=str(publish_row["attempt_id"]),
-            agent_run_id=str(publish_row["agent_run_id"]),
-            payload={"publish_id": publish_id, "items": len(manifest)},
-        )
-        row = self.get_publish(publish_id)
-        assert row is not None
-        return row
-
-    def _set_publish_state(
-        self,
-        publish_id: str,
-        state: str,
-        details: dict[str, Any],
-    ) -> sqlite3.Row:
-        with self._runtime_connection() as conn:
-            conn.execute(
-                """
-                UPDATE publish_operations
-                SET status = ?, updated_at = ?
-                WHERE publish_id = ?
-                """,
-                (state, time.time(), publish_id),
-            )
-            conn.commit()
-        row = self.get_publish(publish_id)
-        assert row is not None
-        # A.8：崩溃/失败也进权威事件流（append-only，追到 attempt）。
-        self.append_event(
-            event_type=f"publish.{state.lower()}",
-            attempt_id=str(row["attempt_id"]),
-            agent_run_id=str(row["agent_run_id"]),
-            payload={"publish_id": publish_id, **details},
-        )
-        return row
-
-    def artifacts_for_attempt(self, attempt_id: str) -> list[sqlite3.Row]:
-        with self._runtime_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM artifact_records WHERE attempt_id = ? ORDER BY created_at",
-                (attempt_id,),
             ).fetchall()
         return list(rows)
