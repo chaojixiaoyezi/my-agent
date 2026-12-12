@@ -63,6 +63,21 @@ import pytest
         }}
         assert PluginActivation.from_payload(payload).to_payload() == payload
     """),
+    ("conversation.background_shutdown", """
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
+        from agent_py_agent.agent.user_space.owner_quota import _locked_owner_quota
+        refusal = GlobalWriteCommitUnavailable()
+        def refuse(operation):
+            raise refusal
+        with TemporaryDirectory() as root:
+            try:
+                with _locked_owner_quota(Path(root) / "quota.json", birth_commit=refuse):
+                    raise AssertionError
+            except GlobalWriteCommitUnavailable as exc:
+                assert exc is refusal
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"

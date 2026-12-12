@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from ..common.heartbeat import process_start_time, start_time_relation
+from ..common.owner_write_errors import BackgroundCommitRefused
 from ..concurrency.interrupt import WorkObservation, _ThreadExitObservation, interrupt_by_name
 from ..concurrency.work_item_pool import WorkItemHandle, WorkItemObservation
 from ..gateway_parts.io import GatewayLockDeadlineExpired, gateway_terminal_cleanup_scope
@@ -42,15 +43,6 @@ _FINISHED_RECHECK_LIMIT = 8
 
 class BackgroundAdmissionClosed(InterruptedError):
     """排空期间原后台片不再取得下一份执行租约。"""
-
-
-class BackgroundCommitRefused(RuntimeError):
-    """当前代已停止接纳提交，调用方保留原续作位置。"""
-
-    def __init__(self, owner: str, watermark: object = None):
-        self.owner = owner
-        self.watermark = watermark
-        RuntimeError.__init__(self, "后台提交未执行：本代正在排空，请由接班进程按原续点继续。")
 
 
 @contextmanager
