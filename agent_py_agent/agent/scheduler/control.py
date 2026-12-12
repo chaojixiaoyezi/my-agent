@@ -59,6 +59,11 @@ def authorize_job(repository, job, actor=None, *, home_root=None, agent=None, op
                     and find_admin_channel_identity(home_root, actor.channel, actor.actor_id) is not None):
                 return
             raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
+    # 私人入口须由冻结的通道和本人编号还原出同一 owner。旧任务的本机标记不是另一位用户。
+    if (operation in {'pause', 'resume', 'settle'} and repository.owner['kind'] == 'user'
+            and actor is not None and actor.channel == repository.owner['provider']
+            and actor.owner_id == repository.owner['id'] == f'providers/{actor.channel}/users/{actor.actor_id}'):
+        return
     creator = job.get('creator')
     local = repository.owner['provider'] == 'local' and repository.owner['kind'] == 'main'
     if (creator == {'local': True} or local_owner_managed(repository, job)) and (local or repository.owner['kind'] == 'user' and actor is None):
@@ -73,6 +78,12 @@ def authorize_job(repository, job, actor=None, *, home_root=None, agent=None, op
         authorize_departed_creator(agent, repository, job, actor, operation)
     if actor.owner_id != repository.owner['id']:
         raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
+
+
+def pause_monitor(repository, job_id, expected_version, actor):
+    """仅传递通过本次授权的发起人，不接收工具参数中的身份。"""
+    identity = {'channel': actor.channel, 'actor_id': actor.actor_id} if actor else {'local': True}
+    return repository.pause_job(job_id, expected_version=expected_version, paused_by=identity)
 
 
 def reserve_requested_run(agent, repository, job_id, *, rule_id=''):
@@ -364,3 +375,132 @@ def recover_monitor(agent, repository, job_id, expected_version, *, actor=None, 
             if run['job_id'] == job_id and run['status'] == 'waiting':
                 service.reconcile_waiting_run(run['run_id'])
     return {**inspect_monitor_execution(agent, repository, job_id, actor=actor), 'recovered_run_ids': recovered}
+
+
+# 用户决定只接受协议值，不从聊天正文推断。
+SETTLE_WORDS = {'done': 'confirm_done', 'not_done': 'confirm_not_done', 'redo': 'redo'}
+
+
+# 函数用途: 只读核对工作流运行是否存在（不建目录、不取锁）；崩溃轮次的派生编号可能从未创建。
+def _occurrence_workflow_run(owner_home, workflow_run_id):
+    from pathlib import Path
+
+    from ..workflows.run_store import WorkflowRunStore
+    try:
+        return WorkflowRunStore(Path(owner_home)).load_run(workflow_run_id)
+    except FileNotFoundError:
+        return None
+
+
+def settle_monitor_occurrence(agent, repository, job, word: str, number: int | None, *,
+                              channel: str = '', actor=None, run_id: str = '') -> dict:
+    """命令和模型工具共用。调用方先核实本人和监控权限，重做还须有发起新工作的权限。"""
+    from contextlib import nullcontext
+
+    from ..user_space.group_authorization_context import group_capability_guard
+    from .monitor_attention import clock_text, open_occurrences
+
+    open_items = open_occurrences(job)
+    if run_id:
+        open_items = [item for item in open_items if run_id in (item.get('scheduler_run_id'), item.get('workflow_run_id'))]
+    if not open_items:
+        return {'ok': False, 'error_code': 'SCHEDULE_NO_UNSETTLED_OCCURRENCE',
+                'text': '没有匹配的待确认轮次，未改动。可以让我查看最近执行。'}
+    listing = '；'.join(f"{index}. {clock_text(item['at'])} 运行 {item.get('workflow_run_id') or item.get('scheduler_run_id')}"
+                       for index, item in enumerate(open_items, 1))
+    if number is None and len(open_items) > 1 or number is not None and not 1 <= number <= len(open_items):
+        return {'ok': False, 'error_code': 'SCHEDULER_ARGUMENTS_INVALID',
+                'text': f"有 {len(open_items)} 个待裁决轮次：{listing}。请回复要处理的轮次序号和决定。"}
+    item = open_items[(number or 1) - 1]
+    guard = nullcontext()
+    if word == 'redo' and job.get('owner', {}).get('kind') == 'group':
+        guard = group_capability_guard(agent, 'monitors.create', thread_id=actor.source_thread_id, actor=actor)
+    return _settle_occurrence(agent, repository, job, item, SETTLE_WORDS[word], channel, guard)
+
+
+def _settle_occurrence(agent, repository, job, item, decision, channel, guard):
+    from pathlib import Path
+
+    from ..user_space.group_authorization import GroupAuthorizationError
+    from .monitor_attention import clock_text, monitor_name, record_uncertain_decision
+
+    redo, already = None, False
+    home = agent.home_paths
+    record = _occurrence_workflow_run(home.owner_home_dir, item['workflow_run_id']) if item.get('workflow_run_id') else None
+    if item.get('workflow_run_id') and record is None:
+        # 进程在本轮创建工作流运行之前就退出：没有可裁决的工作流运行，只在监控上记裁决；不能按原输入重做。
+        if decision == 'redo':
+            return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
+                    'text': "这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
+        item = {**item, 'workflow_run_id': ''}
+    if item.get('workflow_run_id'):
+        from ..workflows.business_scope import WorkflowPolicyRefusal
+        from ..workflows.engine import WorkflowEngine
+        from ..workflows.run_store import SETTLE_DECISIONS, WorkflowRedoDecision
+
+        engine = WorkflowEngine(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
+        actor = {
+            'actor_kind': 'user',
+            'channel': channel or 'slash_command',
+            'resolution_origin': 'user',
+            'foreground_user': True,
+        }
+        try:
+            if decision not in SETTLE_DECISIONS:
+                raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
+            # 群授权覆盖决定落账，不能持策略锁运行后续脚本。
+            with guard:
+                receipt = engine.settle_workflow_run(
+                    item['workflow_run_id'],
+                    decision,
+                    actor=actor,
+                    redo_decision=WorkflowRedoDecision.for_record(record) if decision == 'redo' else None,
+                )
+            if decision == 'redo':
+                prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
+                if receipt.get('replayed'):
+                    redo = {'workflow_run_id': prior or '', 'replayed': True}
+                    if not prior:
+                        redo.update(status='unknown', message='已记录重做决定，新运行的启动回执尚未确认。')
+                else:
+                    started = engine.run_workflow(
+                        receipt['workflow_id'],
+                        inputs=receipt.get('inputs') or {},
+                        concurrency_policy='skip_if_running',
+                    )
+                    redo_id = str(getattr(started, 'workflow_run_id', '') or '')
+                    if redo_id:
+                        engine.record_redo_run(item['workflow_run_id'], redo_id)
+                    redo = {'workflow_run_id': redo_id, 'status': str(getattr(started, 'status', '') or '')}
+        except GroupAuthorizationError:
+            raise
+        except (WorkflowPolicyRefusal, ValueError, PermissionError, RuntimeError) as exc:
+            code = exc.code if isinstance(exc, WorkflowPolicyRefusal) else str(exc)
+            if code != 'WORKFLOW_RUN_NOT_UNSETTLED':
+                next_action = (exc.details or {}).get('next_action') if isinstance(exc, WorkflowPolicyRefusal) else ''
+                return {'ok': False, 'error_code': code, 'text': str(next_action or code)}
+            already = True
+    elif decision == 'redo':
+        # 普通监控按当前定义开一轮，不重放旧工具调用。预约和决定共用一次账本提交。
+        with guard:
+            run = repository.reserve_manual_run(job['job_id'], rule_id=item.get('rule_id') or '',
+                redo_occurrence=(item['scheduler_run_id'], channel, job['version']))
+        return {'ok': True, 'decision': decision, 'workflow_run_id': '',
+                'redo': {'scheduler_run_id': run['run_id'], 'status': run['status']},
+                'text': f"监控「{monitor_name(job)}」已按当前设置排队重做一次，原来的计划不变。"}
+
+    def mark(current):
+        changed = record_uncertain_decision(current, item['scheduler_run_id'],
+            'settled_elsewhere' if already else decision, now=time.time(), channel=channel)
+        if changed is None:
+            raise SchedulerConflictError('这轮已被处理或不再待确认，请查看最新执行记录，不要重复操作。')
+        return changed
+
+    repository.update_job_attention(job['job_id'], mark)
+    words = {'confirm_done': '已记录为"已发生"', 'confirm_not_done': '已记录为"未发生/接受不确定"', 'redo': '已按原输入另起一次新运行'}
+    text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮：{words[decision]}。"
+    if already:
+        text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮已经裁决过，本次未改动、未重做；已从待处理列表移除。"
+    if redo:
+        text += f"新运行 {redo.get('workflow_run_id') or '未启动'}（{redo.get('status') or '已受理'}）。"
+    return {'ok': True, 'decision': decision, 'workflow_run_id': item.get('workflow_run_id', ''), 'redo': redo, 'text': text}

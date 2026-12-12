@@ -238,6 +238,7 @@ def test_host_error_after_the_script_still_reaches_the_model(tmp_path, kind, mon
 def test_pre_script_only_uses_targets_at_reservation(tmp_path, kind, bound):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor, CredentialBindingRef
     from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.user_space.task_credential_material import HostCredentialUse
     from agent_py_agent.agent.user_space.task_credential_verification import (
         bind_job_credential_targets,
     )
@@ -254,12 +255,254 @@ def test_pre_script_only_uses_targets_at_reservation(tmp_path, kind, bound):
         'import json, os\nprint("targets=" + ",".join(json.loads(os.getenv("MY_AGENT_CREDENTIAL_FILES", "{}"))))\n')
     job_id = _create_monitor(space, 'snapshot', targets)
     repo = space.agent.scheduler_repository
+    if not bound:
+        # 即使旧账声称有目标也不能为新一轮授权。
+        with space.agent.owner_quota.admission() as admission:
+            bind_job_credential_targets(space.agent.home_paths.owner_home_dir, job_id, [P.LOG_ALIAS], admission=admission)
     reserved = repo.reserve_manual_run(job_id)
     if bound:
-        bind_job_credential_targets(space.agent, job_id, [P.PORTAL_ORIGIN])
+        result = ScheduleTool(space.agent).execute({
+            'action': 'update', 'job_id': job_id, 'credential_targets': [P.PORTAL_ORIGIN]})
+        assert result.ok, result.error_code
+        assert repo.get_job(job_id)['definition_generation'] == reserved['definition_generation'] + 1
     done = _round(space, job_id, reserved=reserved)
     row = repo.get_active_run(done.run_id)
     observation = row['pre_script_observation']
     assert observation['status'] == 'output', observation
     assert observation['stdout'].strip() == 'targets=' + ','.join(targets)
     assert row['credential_targets'] == targets
+    use = HostCredentialUse(space.agent, space.agent._current_run_params, turn_redaction=None, redaction=None)
+    assert use.job_credential_targets() == targets
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('case', ('timed', 'manual', 'write_failure'))
+def test_monitor_edit_publishes_script_and_targets_together(tmp_path, monkeypatch, kind, case):
+    from agent_py_agent.agent.user_space import task_credential_verification as ledger
+
+    space = P._space(tmp_path, kind)
+    agent = space.agent
+    repo = agent.scheduler_repository
+    home = agent.home_paths.owner_home_dir
+    for suffix, portal in (('a', P.PORTAL), ('b', P.LOG_PORTAL)):
+        target = f'site-{suffix}'
+        P._submit(space, portal, secret=P._secret(kind, suffix), alias=target)
+        _save_script(space, f'sync_{suffix}', (
+            'import json, os\n'
+            'targets = list(json.loads(os.getenv("MY_AGENT_CREDENTIAL_FILES", "{}")))\n'
+            f'print("matched" if targets == [{target!r}] else "mismatch")\n'))
+    job_id = _create_monitor(space, 'sync_a', targets=['site-a'])
+    before = repo.get_job(job_id)
+    reserved = []
+    update = repo.update_job
+
+    def reserve_before_tool_returns(*args, **kwargs):
+        # 仓库刚释放原写锁，工具尚未返回。旧实现此时才开始写新目标。
+        job = update(*args, **kwargs)
+        if case == 'timed':
+            reserved.extend(repo.reserve_due_runs(now=job['next_run_at']))
+        elif case == 'manual':
+            reserved.append(repo.reserve_manual_run(job_id))
+        return job
+
+    def fail_binding(path, *_args, **_kwargs):
+        assert path == ledger._jobs_path(home)
+        raise OSError('binding write denied')
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(repo, 'update_job', reserve_before_tool_returns)
+        if case == 'write_failure':
+            hooks.setattr(ledger, 'write_private_json_file_atomic_unlocked', fail_binding)
+        result = ScheduleTool(agent).execute({
+            'action': 'update', 'job_id': job_id, 'description': '每十分钟用乙系统脚本和凭据巡检。',
+            'pre_script': 'sync_b', 'credential_targets': ['site-b'], '__tool_call_id': uuid.uuid4().hex})
+
+    current = repo.get_job(job_id)
+    if case == 'write_failure':
+        assert not result.ok
+        assert current == before
+        assert result.error_code == 'CREDENTIAL_STORAGE_UNAVAILABLE'
+        assert result.effect_outcome == 'not_started' and result.next_action
+        reserved.append(repo.reserve_manual_run(job_id))
+        expected = ('sync_a', ['site-a'], before['definition_generation'])
+    else:
+        assert result.ok, result.error_code
+        expected = ('sync_b', ['site-b'], before['definition_generation'] + 1)
+    run, = reserved
+    assert (run['pre_script'], run['credential_targets'], run['definition_generation']) == expected
+    assert (current['pre_script'], current['credential_targets'], current['definition_generation']) == expected
+    assert ledger.job_credential_targets(home, job_id) == expected[1]
+    done = _round(space, job_id, reserved=run)
+    observation = repo.get_active_run(done.run_id)['pre_script_observation']
+    assert observation['status'] == 'output' and observation['stdout'].strip() == 'matched'
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('edit_kind', ('replace', 'revoke'))
+def test_monitor_revert_pairs_script_with_targets_and_rejects_stale_undo(tmp_path, kind, edit_kind):
+    space = P._space(tmp_path, kind)
+    tool = ScheduleTool(space.agent)
+    repo = space.agent.scheduler_repository
+    for name in ('sync_a', 'sync_b'):
+        _save_script(space, name, _PROBE)
+    job_id = _create_monitor(space, 'sync_a', ['site-a'])
+
+    def execute(action, **fields):
+        result = tool.execute(dict(action=action, job_id=job_id, **fields))
+        assert result.ok, result.error_code
+        return json.loads(result.output)['job']
+
+    def check_pair(script, targets):
+        restored = execute('revert')
+        for job in (restored, execute('get'), repo.get_job(job_id)):
+            assert (job['pre_script'], job['credential_targets']) == (script, targets)
+        assert P._ledger(space)['job_targets'].get(job_id, []) == targets
+        return restored
+
+    if edit_kind == 'replace':
+        execute('update', credential_targets=['site-b'])
+        check_pair('sync_a', ['site-a'])
+        execute('update', pre_script='sync_b', credential_targets=['site-b'], description='改用乙系统巡检。')
+        check_pair('sync_a', ['site-a'])
+        return
+    prompt = '有新消息时汇总。'
+    edit = execute('update', prompt=prompt, description='汇总新消息。')
+    undo = repo.root / 'descriptions' / (job_id + '.json.undo')
+    stale = undo.read_bytes()
+    revoked = execute('update', credential_targets=[])
+    current = undo.read_bytes()
+    # 模拟只恢复了上次的旁路快照，不能拿旧版提示词的前像覆盖已撤销的目标。
+    undo.write_bytes(stale)
+    refused = tool.execute({'action': 'revert', 'job_id': job_id})
+    assert not refused.ok and refused.error_code == 'ASSET_REVISION_CONFLICT'
+    assert repo.get_job(job_id)['credential_targets'] == [] and job_id not in P._ledger(space)['job_targets']
+    assert revoked['description'] == edit['description']
+    assert revoked['description_revision'] == edit['description_revision'] + 1
+    undo.write_bytes(current)
+    assert check_pair('sync_a', ['site-a'])['prompt'] == prompt
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_legacy_binding_adopted_once_and_script_change_clears_rollback_ledger(tmp_path, kind):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.user_space import task_credential_verification as ledger
+
+    space = P._space(tmp_path, kind)
+    repo = space.agent.scheduler_repository
+    for script in ('sync_a', 'sync_b'):
+        _save_script(space, script, _PROBE)
+    job_id = _create_monitor(space, 'sync_a', ['site-a'])
+    # 12-11 只把目标写在凭据账里，调度账没有此字段。
+    with repo._mutation_scope() as (store, admission):
+        old = store['jobs'][job_id]
+        del old['credential_targets']
+        repo._write_store_unlocked(store, admission)
+    page = SchedulerTickPage(float('inf'), limit=1)
+    run, = repo.reserve_due_runs(now=old['next_run_at'], page=page)
+    adopted = repo.get_job(job_id)
+    assert run['credential_targets'] == adopted['credential_targets'] == ['site-a']
+    assert adopted['definition_generation'] == old['definition_generation']
+    assert repo.get_active_run(run['run_id'])['credential_targets'] == ['site-a']
+
+    tool = ScheduleTool(space.agent)
+    update = tool.execute({'action': 'update', 'job_id': job_id, 'pre_script': 'sync_b', 'description': '改用乙系统。'})
+    assert update.ok, update.error_code
+    result = json.loads(update.output)
+    assert result['credential_targets_cleared'] and 'credential_targets' in result['next_action']
+    assert repo.get_job(job_id)['credential_targets'] == []
+    assert job_id not in P._ledger(space)['job_targets']
+    assert repo.get_active_run(run['run_id'])['credential_targets'] == ['site-a']
+    repo.cancel_job_runs(job_id, expected_version=None)
+    pending = repo.reserve_manual_run(job_id)
+    # 12-11 启动排队中的乙脚本时会读最新账本，此时不能提前恢复甲的授权。
+    refused = tool.execute({'action': 'revert', 'job_id': job_id})
+    assert not refused.ok and refused.error_code == 'SCHEDULER_CONFLICT'
+    assert refused.effect_outcome == 'not_started' and refused.next_action
+    assert repo.get_active_run(pending['run_id'])['credential_targets'] == []
+    assert job_id not in P._ledger(space)['job_targets']
+    # 已接管过的空绑定不再信任旧账，即使旧版本又写入了目标。
+    with space.agent.owner_quota.admission() as admission:
+        ledger.bind_job_credential_targets(space.agent.home_paths.owner_home_dir, job_id, ['site-a'], admission=admission)
+    repo.cancel_job_runs(job_id, expected_version=None)
+    assert repo.reserve_manual_run(job_id)['credential_targets'] == []
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('bound', (False, True))
+def test_detached_legacy_round_requires_provably_empty_binding(tmp_path, kind, bound):
+    from agent_py_agent.agent.scheduler.repository import SchedulerStateError
+
+    space = P._space(tmp_path, kind)
+    repo = space.agent.scheduler_repository
+    if bound:
+        _save_script(space, 'sync_a', _PROBE)
+    job_id = _create_monitor(space, 'sync_a' if bound else None, ['site-a'] if bound else [])
+    run_id = repo.reserve_manual_run(job_id)['run_id']
+    with repo._mutation_scope() as (store, admission):
+        del store['jobs'][job_id]
+        del store['runs'][run_id]['credential_targets']
+        repo._write_store_unlocked(store, admission)
+
+    if bound:
+        with pytest.raises(SchedulerStateError) as refused:
+            repo.claim_run(run_id, lease_seconds=60)
+        assert refused.value.error_code == 'SCHEDULER_CONFLICT'
+        assert refused.value.details['effect_outcome'] == 'not_started' and refused.value.details['next_action']
+        assert repo.get_active_run(run_id)['status'] == 'queued'
+        assert P._ledger(space)['job_targets'][job_id] == ['site-a']
+    else:
+        claim = repo.claim_run(run_id, lease_seconds=60)
+        assert claim['status'] == 'claimed' and claim['credential_targets'] == []
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_rollback_never_sees_other_script_grant_during_pair_switch(tmp_path, monkeypatch, kind):
+    from agent_py_agent.agent.user_space import task_credential_verification as ledger
+
+    space = P._space(tmp_path, kind)
+    repo = space.agent.scheduler_repository
+    home = space.agent.home_paths.owner_home_dir
+    for script in ('sync_a', 'sync_b'):
+        _save_script(space, script, _PROBE)
+    job_id = _create_monitor(space, 'sync_b', ['site-b'])
+    with repo._mutation_scope() as (store, admission):
+        del store['jobs'][job_id]['credential_targets']
+        repo._write_store_unlocked(store, admission)
+
+    write = repo._write_store_unlocked
+    boundary = []
+
+    def observe_write(store, *args, **kwargs):
+        if store['jobs'][job_id]['pre_script'] == 'sync_a':
+            disk = json.loads(repo.store_path.read_text())['jobs'][job_id]
+            boundary.append((disk['pre_script'], disk.get('credential_targets'), ledger.job_credential_targets(home, job_id)))
+        return write(store, *args, **kwargs)
+
+    monkeypatch.setattr(repo, '_write_store_unlocked', observe_write)
+    tool = ScheduleTool(space.agent)
+    updated = tool.execute({'action': 'update', 'job_id': job_id, 'description': '使用甲系统。',
+                            'pre_script': 'sync_a', 'credential_targets': ['site-a']})
+    assert updated.ok, updated.error_code
+    assert boundary == [('sync_b', ['site-b'], [])]
+    assert repo.get_job(job_id)['credential_targets'] == ledger.job_credential_targets(home, job_id) == ['site-a']
+
+    # 新定义已发布，旧版副本的最后一步单独失败。不能谎报主体未提交，也不能退回甲的授权。
+    bind = ledger.bind_job_credential_targets
+
+    def fail_publish(owner, key, targets, **kwargs):
+        if targets == ['site-b'] and json.loads(repo.store_path.read_text())['jobs'][key]['pre_script'] == 'sync_b':
+            raise OSError('projection unavailable')
+        return bind(owner, key, targets, **kwargs)
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(ledger, 'bind_job_credential_targets', fail_publish)
+        failed = tool.execute({'action': 'update', 'job_id': job_id, 'description': '切回乙系统。',
+                               'pre_script': 'sync_b', 'credential_targets': ['site-b']})
+    assert not failed.ok and failed.error_code == 'CREDENTIAL_STORAGE_UNAVAILABLE'
+    assert failed.effect_outcome == 'unknown' and not failed.retryable and failed.next_action
+    assert failed.result_envelope['committed'] is True and failed.result_envelope['job_id'] == job_id
+    committed = repo.get_job(job_id)
+    assert (committed['pre_script'], committed['credential_targets']) == ('sync_b', ['site-b'])
+    assert ledger.job_credential_targets(home, job_id) == []
+    repaired = tool.execute({'action': 'update', 'job_id': job_id, 'credential_targets': ['site-b']})
+    assert repaired.ok and ledger.job_credential_targets(home, job_id) == ['site-b']

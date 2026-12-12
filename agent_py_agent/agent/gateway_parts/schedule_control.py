@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..conversation.control_commands import ConversationControlResult
+from ..scheduler.control import settle_monitor_occurrence
 from ..scheduler.repository import SchedulerRepositoryError, SchedulerStateError
 from ..scheduler.schedule import ScheduleValidationError, _canonical_zone_name
 from ..user_space.group_authorization import GroupAuthorizationError
@@ -118,17 +119,19 @@ def execute_schedule_control(agent, command, scope):
             if overflow_note:
                 text = f"{text}\n{overflow_note}" if text else overflow_note
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
+        actor = None
         if operation not in {'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from ..scheduler.control import authorize_job
             owner_agent = _control_agent(agent, repo)
-            authorize_job(repo, job, _control_actor(owner_agent, scope), home_root=owner_agent.home_paths.root,
+            actor = _control_actor(owner_agent, scope)
+            authorize_job(repo, job, actor, home_root=owner_agent.home_paths.root,
                           agent=owner_agent, operation=operation,
                           host_foreground_interactive=_foreground_admin_scope(owner_agent, scope))
         if operation not in {'get', 'history'}:
             stage = 'control'
         if operation == 'settle':
-            facts = settle_monitor_occurrence(_control_agent(agent, repo), repo, job, parts[2],
-                                              int(parts[3]) if len(parts) == 4 else None,
+            facts = settle_monitor_occurrence(owner_agent, repo, job, parts[2],
+                                              int(parts[3]) if len(parts) == 4 else None, actor=actor,
                                               channel=str(getattr(scope, 'channel', '') or 'slash_command'))
             return _result(facts['ok'], facts['text'], facts, **({} if facts['ok'] else {'code': facts['error_code']}))
         if operation in {'delete', 'takeover', 'execution', 'cancel', 'recover'}:
@@ -173,7 +176,7 @@ def execute_schedule_control(agent, command, scope):
             return _result(True,f"已排队：{job['name']} {run.get('rule_id') or 'rule1'}。", {'run_id':run['run_id']})
         creator_display = job['creator_display']
         with _new_monitor_work_guard(agent, repo, scope, operation):
-            job = {**_apply_monitor_control(repo, job, operation, parts), 'creator_display': creator_display}
+            job = {**_apply_monitor_control(repo, job, operation, parts, actor), 'creator_display': creator_display}
         from .asset_view_control import clean_view_text, fit_im_message
 
         safe_job_name = clean_view_text(str(job['name'])) or str(job['name'])
@@ -486,13 +489,14 @@ def _result(ok,text,details=None,*,code=''):
 
 # LLM: 所有变更走原 version CAS，来源和已预留 run 不改；通知字段不从 prompt 推断。
 # 函数用途: 对原监控应用明确暂停、恢复或通知设置，其它操作只读。
-def _apply_monitor_control(repository,job,operation,parts):
+def _apply_monitor_control(repository, job, operation, parts, actor):
     if operation in {'pause','resume'} and len(parts)==3:
         from ..scheduler.monitor_state import rule_enable_patch
         updated=repository.update_job(job['job_id'],patch=rule_enable_patch(job,parts[2],operation=='resume'),expected_version=job['version'])
         return repository.resume_job(job['job_id'],expected_version=updated['version']) if operation=='resume' else updated
     if operation=='pause':
-        return repository.pause_job(job['job_id'],expected_version=job['version'])
+        from ..scheduler.control import pause_monitor
+        return pause_monitor(repository, job['job_id'], job['version'], actor)
     if operation=='resume':
         return repository.resume_job(job['job_id'],expected_version=job['version'])
     if operation=='notify':
@@ -518,13 +522,14 @@ def _control_agent(base, repository):
 
 def _foreground_admin_scope(agent, scope):
     """命令入口只接受认证后的本机通道或当前管理员私人绑定。"""
+    from ..conversation.channels import LOCAL_PRIVATE_CHANNELS
     from ..user_space.admin_channel_identity import find_admin_channel_identity
     home = getattr(agent, 'home_paths', None)
     owner = getattr(scope, 'resolved_owner', None)
     if (home is None or owner is None or (home.owner_provider, home.owner_kind, home.owner_id) != ('local', 'main', 'local/main')
             or (owner.provider, owner.owner_kind, owner.owner_id) != ('local', 'main', 'main')):
         return False
-    if scope.channel in {'tui', 'cli', 'local', 'terminal', 'gateway-cli'}:
+    if scope.channel in LOCAL_PRIVATE_CHANNELS:
         return True
     return (scope.metadata.get('channel_chat_type') in {'p2p', 'private'}
             and find_admin_channel_identity(home.root, scope.channel, scope.user_id) is not None)
@@ -562,111 +567,3 @@ def _space_label(scope):
     if owner.owner_kind == 'group':
         return f'监控空间：当前群（{owner.provider}:{owner.owner_id}）'
     return '监控空间：本人私人助手'
-
-
-# 用户可读的裁决词与 workflows settle_run 的 decision 一一对应。
-SETTLE_WORDS = {'done': 'confirm_done', 'not_done': 'confirm_not_done', 'redo': 'redo'}
-
-
-# 函数用途: 只读核对工作流运行是否存在（不建目录、不取锁）；崩溃轮次的派生编号可能从未创建。
-def _occurrence_workflow_run(owner_home, workflow_run_id):
-    from pathlib import Path
-
-    from ..workflows.run_store import WorkflowRunStore
-    try:
-        return WorkflowRunStore(Path(owner_home)).load_run(workflow_run_id)
-    except FileNotFoundError:
-        return None
-
-
-# 斜杠命令来自用户本人（TUI/飞书），redo 视为用户前台发起；多个待裁决轮次必须带序号，不替用户挑选。
-# 函数用途: 处理 /schedule settle：对监控的一个未确认轮次记录裁决，工作流运行经 workflows settle_run 收口。
-def settle_monitor_occurrence(agent, repository, job, word: str, number: int | None, *, channel: str = '') -> dict:
-    from copy import deepcopy
-    from pathlib import Path
-
-    from ..scheduler.monitor_attention import clock_text, monitor_name
-    from ..workflows.business_scope import WorkflowPolicyRefusal
-    from ..workflows.engine import WorkflowEngine
-    from ..workflows.run_store import SETTLE_DECISIONS, WorkflowRedoDecision
-
-    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
-    open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
-    if not open_items:
-        return {'ok': False, 'error_code': 'SCHEDULE_NO_UNSETTLED_OCCURRENCE',
-                'text': '这个监控没有待裁决的未确认轮次。可以让我查看最近执行。'}
-    listing = '；'.join(f"{index}. {clock_text(item['at'])} 运行 {item.get('workflow_run_id') or item.get('scheduler_run_id')}"
-                       for index, item in enumerate(open_items, 1))
-    if number is None and len(open_items) > 1 or number is not None and not 1 <= number <= len(open_items):
-        return {'ok': False, 'error_code': 'SCHEDULER_ARGUMENTS_INVALID',
-                'text': f"有 {len(open_items)} 个待裁决轮次：{listing}。请回复要处理的轮次序号和决定。"}
-    item = open_items[(number or 1) - 1]
-    decision = SETTLE_WORDS[word]
-    redo, already = None, False
-    home = agent.home_paths
-    record = _occurrence_workflow_run(home.owner_home_dir, item['workflow_run_id']) if item.get('workflow_run_id') else None
-    if item.get('workflow_run_id') and record is None:
-        # 进程在本轮创建工作流运行之前就退出：没有可裁决的工作流运行，只在监控上记裁决；不能按原输入重做。
-        if decision == 'redo':
-            return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
-                    'text': "这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
-        item = {**item, 'workflow_run_id': ''}
-    if item.get('workflow_run_id'):
-        engine = WorkflowEngine(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
-        actor = {
-            'actor_kind': 'user',
-            'channel': channel or 'slash_command',
-            'resolution_origin': 'user',
-            'foreground_user': True,
-        }
-        try:
-            if decision not in SETTLE_DECISIONS:
-                raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
-            receipt = engine.settle_workflow_run(
-                item['workflow_run_id'],
-                decision,
-                actor=actor,
-                redo_decision=WorkflowRedoDecision.for_record(record) if decision == 'redo' else None,
-            )
-            if decision == 'redo':
-                prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
-                if receipt.get('replayed'):
-                    redo = {'workflow_run_id': prior or '', 'replayed': True}
-                    if not prior:
-                        redo.update(status='unknown', message='已记录重做决定，新运行的启动回执尚未确认。')
-                else:
-                    started = engine.run_workflow(
-                        receipt['workflow_id'],
-                        inputs=receipt.get('inputs') or {},
-                        concurrency_policy='skip_if_running',
-                    )
-                    redo_id = str(getattr(started, 'workflow_run_id', '') or '')
-                    if redo_id:
-                        engine.record_redo_run(item['workflow_run_id'], redo_id)
-                    redo = {'workflow_run_id': redo_id, 'status': str(getattr(started, 'status', '') or '')}
-        except (WorkflowPolicyRefusal, ValueError, PermissionError, RuntimeError) as exc:
-            code = exc.code if isinstance(exc, WorkflowPolicyRefusal) else str(exc)
-            if code != 'WORKFLOW_RUN_NOT_UNSETTLED':
-                next_action = (exc.details or {}).get('next_action') if isinstance(exc, WorkflowPolicyRefusal) else ''
-                return {'ok': False, 'error_code': code, 'text': str(next_action or code)}
-            already = True
-    elif decision == 'redo':
-        return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
-                'text': "这一轮不是工作流运行，不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
-    run_id = item.get('scheduler_run_id')
-
-    def mark(current):
-        changed = deepcopy(current.get('attention') or {})
-        changed['uncertain'] = [{**entry, 'decision': 'settled_elsewhere' if already else decision, 'decided_at': time.time(), 'decided_via': channel or 'slash_command'}
-                                if isinstance(entry, dict) and entry.get('scheduler_run_id') == run_id and entry.get('decision') is None
-                                else entry for entry in changed.get('uncertain', [])]
-        return {**current, 'attention': changed}
-
-    repository.update_job_attention(job['job_id'], mark)
-    words = {'confirm_done': '已记录为"已发生"', 'confirm_not_done': '已记录为"未发生/接受不确定"', 'redo': '已按原输入另起一次新运行'}
-    text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮：{words[decision]}。"
-    if already:
-        text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮已经裁决过，本次未改动、未重做；已从待处理列表移除。"
-    if redo:
-        text += f"新运行 {redo.get('workflow_run_id') or '未启动'}（{redo.get('status') or '已受理'}）。"
-    return {'ok': True, 'decision': decision, 'workflow_run_id': item.get('workflow_run_id', ''), 'redo': redo, 'text': text}
