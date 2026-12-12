@@ -449,15 +449,24 @@ class ClaimStore:
 
     def foreground_blocks_background(self, thread_id: str, *, current: float) -> bool:
         """只读车道提示。钉住的前台即使过期也只能由原任务恢复或结清。"""
+        return self.turn_blocks_background(thread_id, current=current, foreground_only=True)
+
+    def turn_blocks_background(self, thread_id: str, *, current: float, foreground_only: bool,
+                               exclude_task_id: str = "") -> bool:
+        """只读诊断也可识别同车道的后台回合，前台让行规则保持不变。"""
         try:
             claim, error = self.load_report(thread_id)
         except KeyError:
             return False  # 已删除的会话仍交由原唤醒恢复逻辑裁决。
         if error or claim.get("status") != "running":
             return False
+        if exclude_task_id and (claim.get("task_id") == exclude_task_id
+                                or claim.get("thread_id") != thread_id
+                                or claim.get("claim_scope_id", thread_id) != thread_id):
+            return False
         if claim.get("recover_same_task_only") is True:
             return True
-        if claim.get("reason") != "user_input" and not _is_gateway_claim(claim):
+        if foreground_only and claim.get("reason") != "user_input" and not _is_gateway_claim(claim):
             return False
         owner_live = _safe_process_identity_is_live(claim.get("owner_process"))
         if running_claim_expiry(claim) > current:
