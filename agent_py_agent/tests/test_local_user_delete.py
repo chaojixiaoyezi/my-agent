@@ -322,6 +322,42 @@ def test_deleting_never_runs_maintenance_before_move(admin, monkeypatch):
     assert _delete(tool).ok
 
 
+def test_after_move_retry_preserves_original_and_late_directory(admin, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+
+    agent, store, tool = admin
+    stale = _stale_home(agent, store)
+    home = stale.owner_home_dir
+    (home / "workspace/original").write_text("original")
+    _interrupt_delete(monkeypatch, tool, "_purge_login")
+    assert store.get("alpha").status == "deleting" and not home.exists()
+    report = run_owner_retention_if_due(stale)
+    # 也要能接手旧代码已经留下的同名迟到目录，不能覆盖原归档。
+    home.mkdir(exist_ok=True)
+    (home / "late").write_text("late")
+    result = _delete(tool)
+    assert result.ok, result.output
+    original = store.root / json.loads(result.output)["archive"]
+    late, = original.parent.glob(original.name + "-late-*")
+    assert (original / "workspace/original").read_text() == "original"
+    assert (late / "late").read_text() == "late" and not report.ran
+    assert not home.exists() and store.get("alpha") is None
+    assert json.loads(_delete(tool).output)["archive"] == str(original.relative_to(store.root))
+
+
+def test_torn_unrelated_operation_is_counted_not_erased(admin):
+    _, store, tool = admin
+    operations = store.root / "local_users/operations"
+    broken, = [f for f in operations.glob("*.json") if json.loads(f.read_bytes())["user_id"] == "beta"]
+    broken.write_bytes(b"{")
+    result = _delete(tool)
+    assert result.ok, result.output
+    assert json.loads(result.output)["operation_files_skipped"] == 1
+    assert json.loads(_delete(tool).output)["operation_files_skipped"] == 1
+    assert store.require_enabled("beta") and store.get("alpha") is None
+    assert broken.read_bytes() == b"{" and list(operations.glob("*.json")) == [broken]
+
+
 def test_v1_deleting_record_is_readable_as_suspended(admin, monkeypatch):
     _, store, tool = admin
     _interrupt_delete(monkeypatch, tool, "_archive_home")
@@ -329,3 +365,27 @@ def test_v1_deleting_record_is_readable_as_suspended(admin, monkeypatch):
     assert disk["schema"] == "local-user.v1" and disk["user"]["status"] == "disabled"
     assert {row.user_id: row.status for row in store.list_users()} == {"alpha": "deleting", "beta": "enabled"}
     assert _delete(tool).ok
+
+
+def test_delete_recovery_hints_are_actionable_and_revision_bound(admin, monkeypatch):
+    _, store, tool = admin
+    failed = _interrupt_delete(monkeypatch, tool, "_archive_home")
+    reply = json.loads(failed.output)
+    assert reply["error"]["retryable"] and failed.effect_outcome == "unknown"
+    assert "继续删除" in reply["next_action"] and "修订" in reply["next_action"]
+    stale = _delete(tool, expected_revision=store.get("alpha").revision + 1)
+    assert stale.error_code == "REVISION_CONFLICT" and "修订" in stale.next_action and "核对" in stale.next_action
+    assert _delete(tool).ok
+
+
+def test_feishu_mapping_change_survives_interruption_before_receipt(admin, monkeypatch):
+    _, store, tool = admin
+    db = SessionLockStore(store.root / "session_lock/private_chat_locks.db")
+    with db._connect() as conn:
+        conn.execute("INSERT INTO private_chat_locks(user_id,login_username,last_activity_at,updated_at) "
+                     "VALUES ('ou_fixture','alpha',0,0)")
+    _interrupt_delete(monkeypatch, tool, "_purge_operations")
+    assert not db.login_username("ou_fixture")
+    result = _delete(tool)
+    assert result.ok and json.loads(result.output)["feishu_login_mapping_cleared"] is True
+    assert json.loads(_delete(tool).output)["feishu_login_mapping_cleared"] is True

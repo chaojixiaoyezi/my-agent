@@ -47,6 +47,18 @@ class LocalUserOperation:
         return digest([self.installation_ref, action, self.idempotency_key])
 
 
+class LocalUserDeletionIncomplete(HostAPIError):
+    """仅同一删除修订可续办；不把其他未确认的宿主操作改成可重放。"""
+
+    def __init__(self, revision, cause):
+        HostAPIError.__init__(self, "STORE_UNAVAILABLE", 503, "unknown",
+                              f"账号已暂停使用，删除未确认完成（{cause}）。请按修订号 {revision} 继续删除同一账号以完成清理。")
+        self.revision = revision
+
+    def to_payload(self):
+        return {**HostAPIError.to_payload(self), "retryable": True, "expected_revision": self.revision}
+
+
 # LLM: 回执包含原终态快照，重放不会重新执行；资源状态未观察时为None。
 # 类用途: 返回已提交用户状态和幂等来源。
 @dataclass(frozen=True)
@@ -457,18 +469,25 @@ class LocalUserLifecycle:
                 record["user"].update(status="deleting", revision=user.revision + 1, updated_at=now_utc())
                 self.store.save(uid, record)
             elif expected_revision not in (user.revision, user.revision - 1):
-                raise HostAPIError("REVISION_CONFLICT", 409)
+                raise HostAPIError("REVISION_CONFLICT", 409, message=(
+                    "账号正在删除，但修订号已变更，本次未继续清理。请核对账号及最新修订号，再决定是否继续删除。"))
+            revision = record["user"]["revision"]
             try:
                 archive = self._archive_home(uid, record["deletion"])
-                self._purge_login(uid)
-                self._purge_operations(uid)
-                receipt = {"revision": record["user"]["revision"], "archive": archive}
+                self._purge_login(uid, record)
+                skipped = self._purge_operations(uid)
+                receipt = {"revision": revision, "archive": archive, "operation_files_skipped": skipped,
+                           "feishu_login_mapping_cleared": record["deletion"].get("had_feishu_login", False)}
                 self.store.write_json(("local_users", "deleted", f"{uid}.json"), receipt)
                 unlink_file_beneath(self.store.root, ("local_users", f"{uid}.json"))
             except (OSError, ValueError, sqlite3.Error, CredentialUpdateError) as error:
-                raise HostAPIError("STORE_UNAVAILABLE", 503, "unknown",
-                    f"账号已暂停使用，删除未确认完成（{type(error).__name__}）。请继续删除同一账号以完成清理。") from None
-            return {**receipt, "status": "deleted", "message": "账号已删除。" + ("用户目录已归档。" if archive else "")}
+                raise LocalUserDeletionIncomplete(revision, type(error).__name__) from None
+            message = "账号已删除。" + ("用户目录已归档。" if archive else "")
+            if receipt["feishu_login_mapping_cleared"]:
+                message += "已解除飞书用户的同名登录映射，保留其独立账号。"
+            if skipped:
+                message += f"已跳过 {skipped} 份无法核实归属的操作记录，原文件保留。"
+            return {**receipt, "status": "deleted", "message": message}
 
     def _home_identity(self, parts):
         try:
@@ -477,37 +496,43 @@ class LocalUserLifecycle:
             return None
 
     def _archive_home(self, uid, deletion):
-        root, expected, key = self.store.root, deletion["source"], deletion["key"]
+        expected, key = deletion["source"], deletion["key"]
         if not re.fullmatch("[0-9a-f]{32}", key):
             raise ValueError("invalid archive id")
         source, destination = ("owners", "local"), ("local_users", "archive", uid)
-        current = self._home_identity((*source, uid))
-        if expected is None and current is None:
-            return ""
-        if current is not None:
-            if current != expected or self._home_identity((*destination, key)) is not None:
-                raise ValueError("archive identity changed")
-            ensure_private_dir(root.joinpath(*destination), canonical_root=root)
-            src = open_directory_beneath(root, source, require_dir_fd=True)
+        archived = self._home_identity((*destination, key))
+        if archived is None and expected is not None:
+            self._move_home(uid, destination, key, expected)
+        elif archived != expected:
+            raise ValueError("archive identity changed")
+        # 只有原件已按设备/inode 验明归档（或起初就没有原件）才允许隔离迟到目录。
+        # 不覆盖原归档、不复用旧文件名，移动前后中断都可按原进度再入。
+        late = self._home_identity((*source, uid))
+        if late is not None:
+            self._move_home(uid, destination, f"{key}-late-{secrets.token_hex(16)}", late)
+        return "/".join((*destination, key)) if expected is not None else ""
+
+    def _move_home(self, uid, destination, key, expected):
+        root = self.store.root
+        ensure_private_dir(root.joinpath(*destination), canonical_root=root)
+        src = open_directory_beneath(root, ("owners", "local"), require_dir_fd=True)
+        try:
+            dst = open_directory_beneath(root, destination, require_dir_fd=True)
             try:
-                dst = open_directory_beneath(root, destination, require_dir_fd=True)
-                try:
-                    stat = os.stat(uid, dir_fd=src, follow_symlinks=False)
-                    if [stat.st_dev, stat.st_ino] != expected:
-                        raise ValueError("owner home changed")
-                    os.rename(uid, key, src_dir_fd=src, dst_dir_fd=dst)
-                    os.fsync(dst)
-                    os.fsync(src)
-                finally:
-                    os.close(dst)
+                stat = os.stat(uid, dir_fd=src, follow_symlinks=False)
+                if [stat.st_dev, stat.st_ino] != expected or self._home_identity((*destination, key)) is not None:
+                    raise ValueError("owner home changed")
+                os.rename(uid, key, src_dir_fd=src, dst_dir_fd=dst)
+                os.fsync(dst)
+                os.fsync(src)
             finally:
-                os.close(src)
+                os.close(dst)
+        finally:
+            os.close(src)
         if self._home_identity((*destination, key)) != expected:
             raise ValueError("archive missing")
-        # quota.json 与家目录一同退出活动命名空间；归档不注册为 owner。
-        return "/".join((*destination, key))
 
-    def _purge_login(self, uid):
+    def _purge_login(self, uid, record):
         from .totp_sso_auth import TotpSSOAuthService
 
         root = self.store.root
@@ -524,6 +549,10 @@ class LocalUserLifecycle:
         if subject is not None:
             snapshot = db.credential_snapshot(subject)
             if snapshot.login_username and snapshot.login_username.lower() == uid:
+                # SQLite 提交后若在落回执前退出，重试仍须说明另一个账号的登录映射已解除。
+                if not record["deletion"].get("had_feishu_login"):
+                    record["deletion"]["had_feishu_login"] = True
+                    self.store.save(uid, record)
                 SessionLockStore.open_existing(root, read_only=False).write_credentials(
                     subject, expected=snapshot, clear_username=True)
 
@@ -533,7 +562,8 @@ class LocalUserLifecycle:
         try:
             directory = open_directory_beneath(root, parts, require_dir_fd=True)
         except FileNotFoundError:
-            return
+            return 0
+        skipped = 0
         try:
             owned = []
             with os.scandir(directory) as entries:
@@ -541,13 +571,25 @@ class LocalUserLifecycle:
                     if not re.fullmatch(r"[0-9a-f]{64}\.json", entry.name):
                         continue
                     path = (*parts, entry.name)
-                    binding = self.store.read_json(path)
-                    if binding and binding.get("user_id") == uid:
+                    try:
+                        binding = self.store.read_json(path)
+                    except HostAPIError as error:
+                        if error.code != "STORE_UNAVAILABLE":
+                            raise
+                        # 只能移除归属可证的索引。另一账号的撕裂记录不阻塞本次删除。
+                        skipped += 1
+                        continue
+                    if binding is None:
+                        continue
+                    if not isinstance(binding.get("user_id"), str):
+                        skipped += 1
+                    elif binding["user_id"] == uid:
                         owned.append(path)
             for path in owned:
                 unlink_file_beneath(root, path)
         finally:
             os.close(directory)
+        return skipped
 
     # LLM: 可省CAS仅供已授权宿主管理，原插件传入int不变；停用修订仍先于锁外取消。
     # 函数用途: 禁止用户新工作，省略修订时在同一用户锁内读取当前值。
