@@ -418,25 +418,6 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
                 'kind': 'method'
             }
 
-        # 8. workflow: 工作流定义
-        if kind == 'workflow':
-            clean_ref = str(ref_id)[9:] if str(ref_id).startswith('workflow:') else str(ref_id)
-            if owner_home_path is not None:
-                try:
-                    from ..assets.workflow_store import WorkflowStore
-                    wstore = WorkflowStore(owner_home_path)
-                    fn = getattr(wstore, 'get_workflow', None) or getattr(wstore, 'get', None)
-                    definition = fn(clean_ref) if fn is not None else None
-                    if definition is not None:
-                        return {
-                            'owner_id': owner_id,
-                            'ref': str(ref_id),
-                            'state': 'available',
-                            'kind': 'workflow'
-                        }
-                except (OSError, ValueError, LookupError, RuntimeError, FileNotFoundError):
-                    return None
-            return None
 
         # 9. release_scope: 发布作用域
         if kind == 'release_scope':
@@ -462,26 +443,6 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
     return space_reference_resolver
 
 
-def build_default_business_workflow_reference_reader(host: Any) -> Callable[[str], dict[str, Any]]:
-    """沿唯一引用读口检查清理阻断项，保留公开的 task 类型名称。"""
-    from ..workflows.reference_sources import build_workflow_reference_reader
-
-    reader = build_workflow_reference_reader(host)
-
-    def workflow_reference_reader(workflow_ref: str) -> dict[str, Any]:
-        # ConversationStore 可在宿主端口之后装配；每次读取准确的当前实例。
-        tasks = getattr(getattr(host, 'conversation_store', None), 'session_tasks', None)
-        if tasks is not None:
-            reader.session_task_store = tasks
-        result = reader(workflow_ref)
-        return {**result, 'blockers': [
-            {**blocker, 'kind': 'task'} if blocker.get('kind') == 'session_task' else blocker
-            for blocker in result['blockers']
-        ]}
-
-    return workflow_reference_reader
-
-
 def _read_optional_reference_json(path: Path) -> Any | None:
     """直接打开并解析可选引用 JSON，只把 FileNotFoundError 视作缺失，保留其它存储错误。"""
     try:
@@ -497,8 +458,6 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
     from ..conversation.managed_subscriptions import has_open_obligation as subscription_is_open
     from ..conversation.session_tasks import has_open_obligation as task_is_open
     from ..memory_store.retention_scan_budget import RetentionScanBudget
-    from ..workflows.run_store import WorkflowRunStore
-    from ..workflows.run_store import has_open_obligation as run_is_open
 
     owner_home = getattr(getattr(host, 'home_paths', None), 'owner_home_dir', None)
     owner = Path(owner_home).resolve() if owner_home else None
@@ -511,8 +470,7 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
         paths = [getattr(storage, name, None) for name in ('threads_dir', 'session_tasks_dir')]
         if owner is not None:
             paths.extend(owner / name for name in (
-                'data/workflow_runs', 'data/workflow_run_index.sqlite3',
-                'data/workflow_run_index.sqlite3-wal', 'data/business/catalog.json', 'data/subscriptions.json',
+                'data/business/catalog.json', 'data/subscriptions.json',
             ))
         versions = []
         for path in paths:
@@ -548,12 +506,6 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
             identity = {**metadata, 'identity_state': 'retired' if metadata.get('retired') else 'available'}
         if isinstance(identity, Mapping) and identity.get('space_id') == space_id and identity_is_open(identity):
             return {'ref': str(getattr(thread, 'thread_id', 'thread')), 'kind': 'agent', 'reason_code': 'ACTIVE_AGENT'}
-        return None
-
-    def run_blocker(run, space_id):
-        context = run.get('business_context') or {}
-        if context.get('space_id') == space_id and run_is_open(run):
-            return {'ref': run['workflow_run_id'], 'kind': 'workflow_run', 'reason_code': 'ACTIVE_WORKFLOW_RUN'}
         return None
 
     def subscription_blocker(space_id):
@@ -596,7 +548,7 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
         source, cursor, checked = previous[1:] if previous is not None and previous[0] == versions else (0, None, 0)
         budget = RetentionScanBudget.default(getattr(host, 'config', None))
         store = getattr(host, 'conversation_store', None)
-        while source < 3 and not budget.exhausted():
+        while source < 2 and not budget.exhausted():
             limit = min(100, budget.max_entries - budget.entries)
             if source == 0:
                 task_store = getattr(store, 'session_tasks', None)
@@ -604,16 +556,11 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
                     source, cursor = source + 1, None
                     continue
                 reader, blocker, label = task_store, task_blocker, 'SESSION_TASK'
-            elif source == 1:
+            else:
                 reader, blocker, label = getattr(store, 'threads', None), thread_blocker, 'THREAD'
                 if reader is None:
                     source, cursor = source + 1, None
                     continue
-            else:
-                if owner is None:
-                    source, cursor = source + 1, None
-                    continue
-                reader, blocker, label = WorkflowRunStore(owner), run_blocker, 'WORKFLOW_RUN'
             try:
                 if source == 1:
                     rows, following, observed = _thread_reference_page(reader, limit=limit, cursor=cursor)
@@ -626,7 +573,7 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
             except BusinessError:
                 raise
             except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as error:
-                reason = 'WORKFLOW_RUN_UNREADABLE' if source == 2 else f'{label}_SCAN_FAILED'
+                reason = f'{label}_SCAN_FAILED'
                 _fail_host_not_ready(reason, '责任来源不可读，修复来源后重试空间归档。', error)
             budget.charge(entries=observed)
             checked += observed
@@ -636,14 +583,14 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
                 cursor = following
                 if observed == 0:
                     break
-        if source < 3:
+        if source < 2:
             with guard:
                 receipts[space_id] = (versions, source, cursor, checked)
                 while len(receipts) > 100:
                     receipts.popitem(last=False)
             raise BusinessError('HOST_NOT_READY', details={
                 'reason': 'OPEN_OBLIGATION_SCAN_PENDING', 'effect_outcome': 'not_started',
-                'checked_entries': checked, 'source': ('session_tasks', 'threads', 'workflow_runs')[source],
+                'checked_entries': checked, 'source': ('session_tasks', 'threads')[source],
                 'next_action': '使用原空间和幂等键重试归档，以继续检查余下的责任条目。',
             })
         opened = subscription_blocker(space_id)
@@ -655,22 +602,6 @@ def build_default_business_active_references(host: Any) -> Callable[[str, Any], 
 
     active_references.source_versions = source_versions
     return active_references
-
-
-# LLM: 构造工作流原生的后台代理步骤执行器 (WorkflowAgentSteps)。
-# 函数用途: 连接 BackgroundAgentService 并接入会话任务完成检查与取消处理器 (G5b/BIZ-011)。
-def build_default_workflow_agent_steps(host: Any) -> Any | None:
-    try:
-        from ..workflows import agent_steps
-        builder = getattr(agent_steps, 'build_default_workflow_agent_steps', None)
-        if callable(builder):
-            steps = builder(host)
-            if steps is not None:
-                return steps
-    except (ImportError, AttributeError):
-        pass
-
-    return None
 
 
 # LLM: 一键向指定的 Agent / Host 注入所有标准原生业务端口。
@@ -685,14 +616,8 @@ def wire_business_host_ports(target: Any) -> Any:
     if not hasattr(receiver, 'business_space_reference_resolver') or getattr(receiver, 'business_space_reference_resolver', None) is None:
         receiver.business_space_reference_resolver = build_default_business_space_reference_resolver(receiver)
 
-    if not hasattr(receiver, 'business_workflow_reference_reader') or getattr(receiver, 'business_workflow_reference_reader', None) is None:
-        receiver.business_workflow_reference_reader = build_default_business_workflow_reference_reader(receiver)
-
     if not hasattr(receiver, 'business_active_references') or getattr(receiver, 'business_active_references', None) is None:
         receiver.business_active_references = build_default_business_active_references(receiver)
-
-    if not hasattr(receiver, 'workflow_agent_steps') or getattr(receiver, 'workflow_agent_steps', None) is None:
-        receiver.workflow_agent_steps = build_default_workflow_agent_steps(receiver)
 
     if not hasattr(receiver, 'task_business_context') or getattr(receiver, 'task_business_context', None) is None:
         receiver.task_business_context = build_default_task_business_context(receiver)
@@ -703,22 +628,3 @@ def wire_business_host_ports(target: Any) -> Any:
 
     receiver._business_host_ports_wired = True
     return receiver
-
-
-def build_default_workflow_governance(host: Any) -> Any:
-    """复用原ORCH证据库和操作库，只有显式工作流审核策略才创建待审需求。"""
-    from ..runtime_db.managed_operation_store import ManagedOperationStore
-    from ..workflows.native_governance import NativeWorkflowGovernance
-    from ..workflows.run_store import WorkflowRunStore
-
-    operation_store = getattr(host, 'business_operation_store', None) or getattr(getattr(host, 'tools', None), 'operation_store', None)
-    if not isinstance(operation_store, ManagedOperationStore):
-        return None
-    author_provider = getattr(host, 'business_review_author_provider', None)
-    if not callable(author_provider):
-        def author_provider():
-            from ..workflows.native_governance import current_workflow_author
-            return current_workflow_author(host)
-    home = host.home_paths.owner_home_dir
-    return NativeWorkflowGovernance(operation_store, WorkflowRunStore(home), owner_home=home,
-        owner_id=host.home_paths.owner_id, author_provider=author_provider)

@@ -326,7 +326,7 @@ def _validate_query(action, payload):
         'telemetry.tool_calls.list': {'task_id', 'run_id', 'workflow_run_id', 'tool_name', 'status',
                                      'min_duration_ms', 'since', 'until', 'limit', 'cursor'},
         'telemetry.tasks.get': {'task_id'}, 'telemetry.tool_calls.get': {'call_id'},
-        'telemetry.workflows.runs.get': {'workflow_run_id'}, 'telemetry.tool_stats': {'since', 'until'}}
+        'telemetry.tool_stats': {'since', 'until'}}
     if payload.keys() - filters[action]:
         raise ValueError('未知查询条件')
     for key in ('limit', 'cursor'):
