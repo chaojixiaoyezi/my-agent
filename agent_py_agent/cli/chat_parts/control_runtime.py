@@ -344,6 +344,8 @@ def _retry_plain_refusal(execution, result, deadline, post):
     """只重发网关明确未执行的同一载荷，取得操作号后永远只读。"""
     if execution.on_control_retry is not None:
         execution.on_control_retry(result.message)
+    # 仅沿用首条明确拒收的说明，结束时不重复承诺自动重试。
+    first_reason = result.message.partition("。")[0].partition("，")[0]
     kind = result.kind
     operation_id = ""
     attempts = 0
@@ -380,7 +382,7 @@ def _retry_plain_refusal(execution, result, deadline, post):
     if operation_id:
         return ConversationControlResult(kind, False, "期限内未能确认操作结果，已停止查询。请先核对当前状态。",
                                          operation_id=operation_id, control_state="terminal_unknown", delivery_status="unknown")
-    reason = f"本次操作未生效（{result.error_code}）"
+    reason = f"{first_reason}，本次操作未生效"
     message = (new_session_retry_ended_message(reason) if kind == "new"
                else f"{reason}，已停止自动重试。你可以稍后再试。")
     return fast_replace(result, message=message, control_state="rejected",

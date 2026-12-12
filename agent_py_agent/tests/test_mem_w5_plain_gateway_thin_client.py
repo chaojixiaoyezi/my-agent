@@ -444,6 +444,8 @@ def test_plain_refused_control_retries_only_before_effect(monkeypatch, capsys, c
             assert len(posts) == 2 and not gets and "无法确认" in lines[-1] and "未生效" not in lines[-1]
         elif outcome == "expiry":
             assert 115 <= sum(waits) <= 120 and "已停止" in lines[-1] and "未生效" in lines[-1]
+            assert "本地读写资源暂时不足" in lines[-1] and refusal["error_code"] not in lines[-1]
+            assert "将自动重试" not in lines[-1]
         else:
             assert len(posts) == (2 if outcome == "bound" else 3)
             assert gets == (["/control-status/bound"] if outcome == "bound" else [])
