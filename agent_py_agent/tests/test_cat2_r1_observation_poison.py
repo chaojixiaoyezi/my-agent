@@ -49,7 +49,7 @@ def observation_lane(monkeypatch):
         _supply_backoff=None,
         _recovery_guard=SimpleNamespace(block_for_task=lambda task_id: None),
     )
-    monkeypatch.setattr(rt, "consume_with_supply_guard", lambda backoff, thread_id, now, run: run())
+    monkeypatch.setattr(rt, "consume_with_supply_guard", lambda backoff, thread_id, now, run, **kwargs: run())
     # 基线也可运行同一探针；缺少新增导入时仍要在第五次失败处证伪。
     monkeypatch.setattr(rt, "queue_host_notice", record_notice, raising=False)
     return SimpleNamespace(

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2089,
+  "count": 2091,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4986,6 +4986,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。"
+    },
+    {
+      "name": "_SUPPLY_NOTICE_AFTER_SECONDS",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 1800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "从本轮首次失败起，达到连续失败次数且满半小时才提醒。"
+    },
+    {
+      "name": "_SUPPLY_NOTICE_FAILURE_COUNT",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 6,
+      "unit": "个",
+      "category": "其它",
+      "description": "提醒前同一会话至少连续遇到多少次临时供应故障。"
     },
     {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",

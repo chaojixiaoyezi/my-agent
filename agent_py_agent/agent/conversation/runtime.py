@@ -100,7 +100,14 @@ from .background_shutdown import (
     current_slice_restart_parked,
     current_slice_stopping,
 )
-from .background_supply_backoff import ProviderSupplyBackoff, consume_with_supply_guard
+from .background_supply_backoff import (
+    QUOTA_NOTICE_REPORT_REASON as _QUOTA_NOTICE_REPORT_REASON,
+)
+from .background_supply_backoff import (
+    ProviderSupplyBackoff,
+    SupplyNotice,
+    consume_with_supply_guard,
+)
 from .background_tool_policy import (
     EXTENSION_TOOLS_INHERIT,
     SCHEDULED_WAKE_REASONS,
@@ -3426,6 +3433,85 @@ def _supply_backoff_from_agent(agent: object) -> ProviderSupplyBackoff:
     )
 
 
+def _supply_task_label(agent, thread, notice: SupplyNotice, run) -> str:
+    from ..scheduler.monitor_attention import monitor_name
+
+    if run and run.get("job_id"):
+        job = agent.scheduler_repository.get_job(run["job_id"], include_deleted=True)
+        return f"监控「{monitor_name(job)}」"
+    name = ""
+    if notice.task_id:
+        link, error = agent.conversation_store.tasks.link_report(thread.thread_id, notice.task_id)
+        if link and not error:
+            name = link.work_name
+    # 只用公开名称或稳定标识；不把完整目标、内部提示、异常信息当作任务名。
+    label = name or thread.title or notice.task_id or thread.thread_id
+    return f"后台任务「{label[:60]}」"
+
+
+def _has_other_supply_route(agent, thread_id, run) -> bool:
+    from ..settings.model_profiles import execute_model_profile_operation
+
+    try:
+        view = execute_model_profile_operation(
+            agent, "list", {}, thread_id=(run or {}).get("origin_thread_id") or thread_id, read_only=True, blocking=False,
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False  # 模型目录暂不可读时，不承诺有其他路线，也不丢弃断供提醒。
+    policy = (run or {}).get("execution") or {}
+    current = policy.get("profile_id") if policy.get("model_policy") == "fixed" else view.get("selected")
+    # 管理员初始模型同时以 default 和共享编号展示，两行不等于两条路线。
+    initial = view.get("initial_profile") if not view.get("can_share") else None
+    same_route = {"default", initial} if initial and current in {"default", initial} else {current}
+    return any(row.get("available") and row["id"] not in same_route for row in view["profiles"])
+
+
+def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
+    from ..scheduler.execution import execution_run
+    from ..scheduler.monitor_attention import clock_text
+    from .background_delivery import (
+        attention_route,
+        deliver_thread_attention,
+        resolve_delivery_channels,
+    )
+
+    agent = scheduler.runtime.agent
+    # 这是给 owner 的决定，不是任务结果。只交付到该线程，不带监控的订阅目标或接管绑定。
+    route = attention_route(agent, {"thread_id": notice.thread_id}, decision=True)
+    if not route:
+        return ""
+    thread, channel, target, _ = route
+    service = resolve_delivery_channels(agent, _configured_runtime_channels(scheduler.runtime))
+    if service is None:
+        # 纯本地 CLI 可以只有默认的 transcript 服务；外发不能拿默认测试回执冒充已送达。
+        service = scheduler.runtime.channels
+        if not channel_supports_transcript(service, channel):
+            return ""
+    if notice.recovered:
+        label = notice.recovered_label
+        text = f"{label}的模型服务已恢复。"
+    else:
+        run = execution_run(agent, notice)
+        label = _supply_task_label(agent, thread, notice, run)
+        seconds = notice.retry_seconds
+        interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
+        text = (f"{label}从 {clock_text(notice.first_failure_at)} 起一直连不上模型服务（{notice.error_type}）。"
+                f"我会每隔 {interval}自动重试。想继续等就不用回复；也可以直接在这里告诉我停止这项任务。")
+        if _has_other_supply_route(agent, notice.thread_id, run):
+            text += "你也可以告诉我切换到另一条已配置的模型线路。"
+    event = "recovered" if notice.recovered else "outage"
+    key = f"provider-supply:{notice.outage_id}:{event}"
+    context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=notice.task_id,
+                              mode="proactive", idempotency_key=key)
+    metadata = {"background_delivery_reason": f"provider_supply_{event}", "task_id": notice.task_id,
+                LEARNING_SOURCE_KEY: background_projection()}
+    status = commit_background_slice(
+        partial(deliver_thread_attention, scheduler.store, service, thread, context, text, metadata),
+        owner=thread.thread_id, watermark=key,
+    )
+    return label if status == "sent" else ""
+
+
 # 三条后台消费车道(唤醒信号/观察批/到点 policy)。都过 consume_with_supply_guard:
 # 供应断供时按会话退避而不是中断整个 tick,恢复后自动续跑。
 def _is_scheduler_wake_signal(signal: WakeSignal) -> bool:
@@ -3649,6 +3735,7 @@ def _consume_wake_signal_batch(
         execution_signal.thread_id,
         current,
         partial(scheduler._run_wake_signal, execution_signal, now=current),
+        task_id=execution_signal.root_task_id, notify=partial(_send_supply_notice, scheduler),
     )
     if report is None and current_slice_stopping():
         return
@@ -4119,6 +4206,7 @@ def _consume_observation_batches(
                 thread_id,
                 current,
                 partial(_run_observation_batch, scheduler, thread_id, selected, now=current),
+                task_id=task_id, notify=partial(_send_supply_notice, scheduler),
             )
         except Exception as exc:
             if not _quarantine_poison_observations(scheduler, (thread_id, task_id), selected, exc, now=current):
@@ -4255,6 +4343,7 @@ def _consume_due_policies(
             policy.thread_id,
             current,
             partial(scheduler._run_due_policy, policy, now=current),
+            task_id=policy.task_id, notify=partial(_send_supply_notice, scheduler),
         )
         if report:
             reports.append(report)
@@ -6001,8 +6090,6 @@ def _complete_wake_report(
     return report
 
 
-# 额度通知报告的 reason。_finish_scheduler_wake_claim 按它识别「这一轮已因额度用完收尾」，不看通知正文。
-_QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
 # Goal 裁决恢复报告的 delivery_reason。_complete_wake_report 按它识别「本片已记账、未运行模型」，不覆盖原片交付记录。
 _GOAL_DISPOSITION_RECOVERY_REASON = "goal_disposition_recovery"
 _GOAL_WAKE_SETTLEMENT = "goal_slice_settlement"
