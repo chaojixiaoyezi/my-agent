@@ -821,12 +821,16 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
     marker_error = None
 
     def begin(thread_id):
+        from .durable_commit import flush_group_immediately
+
         nonlocal executing, marker_error
         if command.kind == "new" and not _new_session_retry_open(receipt):
             raise GatewayNewSessionBindingChanged()
         marker = replace(receipt, state="executing", conversation_thread_id=thread_id, updated_at=time.time())
         try:
-            executing = _write_control_receipt(paths, operation_id, marker)
+            # 设置须在线程锁内通过 CAS 后才可发表执行标记；不持锁等下一批写者。
+            with flush_group_immediately.set(True) if setting else nullcontext():
+                executing = _write_control_receipt(paths, operation_id, marker)
         except Exception as exc:
             marker_error = exc
             raise

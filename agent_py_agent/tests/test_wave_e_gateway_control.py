@@ -786,3 +786,24 @@ def test_stop_http_during_compact_check(gateway, channel, monkeypatch, caplog):
     operations.drain_stop_obligations(agent, paths)
     code, replay = _submit_control(gateway, channel, "/stop", "compact-stop")
     assert code == 200 and replay["control_state"] == "completed" and replay["operation_id"] == stop["operation_id"], replay
+
+
+def test_setting_marker_skips_batch_wait_but_still_syncs(gateway, monkeypatch):
+    import sys
+
+    from agent_py_agent.agent.gateway_parts import durable_commit
+
+    if sys.platform != "darwin":
+        pytest.skip("仅 Darwin 受理写使用介质屏障")
+    assert _submit_control(gateway, "chat", "/verbose off", "initial")[0] == 200
+    ready = []
+    finish = durable_commit._finish_sync_group
+
+    def observe(fd, key, batch):
+        if key[2] == "admission":
+            ready.append(batch.ready.is_set())
+        return finish(fd, key, batch)
+
+    monkeypatch.setattr(durable_commit, "_finish_sync_group", observe)
+    assert _submit_control(gateway, "chat", "/route true", "route-marker")[0] == 200
+    assert ready == [True]

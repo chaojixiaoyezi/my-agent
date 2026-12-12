@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +16,8 @@ TERMINAL_COMMIT_TOKEN = "durable_terminal_commit_token"
 _GROUP_SECONDS = 0.002
 # 持久化批次同时等待同一次提交的成员数上限。
 _GROUP_LIMIT = 32
+# 已持业务锁的规范写可提前合批；不跳过文件、目录或设备同步，不改变同批成员的确认顺序。
+flush_group_immediately = ContextVar("gateway_flush_group_immediately", default=False)
 
 
 @dataclass(slots=True)
@@ -88,7 +91,7 @@ def _fullsync_group(fd: int, device: int, phase: str) -> None:
             batch = _SyncGroup()
             _groups[key] = batch
         batch.members += 1
-        if batch.members == _GROUP_LIMIT:
+        if batch.members == _GROUP_LIMIT or flush_group_immediately.get():
             del _groups[key]
             batch.ready.set()
     if leader:
