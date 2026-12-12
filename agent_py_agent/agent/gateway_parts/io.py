@@ -44,9 +44,9 @@ from ..common.json_io import (
 from ..common.logical_reference_ids import GATEWAY_REQUEST_ID_PREFIX
 from ..common.nofollow_fs import (
     open_directory_beneath,
-    open_private_lock_beneath_tightened,
+    open_private_lock_at_path_tightened,
+    open_verified_nofollow_directory,
     read_bytes_beneath,
-    split_existing_anchor,
 )
 from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
@@ -1421,7 +1421,7 @@ def _open_existing_lock_handle(lock_path: Path):
     root, parts = Path(path.anchor), path.parts[1:]
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if nofollow_fs._supports_dir_fd():
-        directory = open_directory_beneath(root, parts[:-1], require_dir_fd=True)
+        directory = open_verified_nofollow_directory(path.parent)
         try:
             descriptor = os.open(parts[-1], flags, dir_fd=directory)
         finally:
@@ -1445,9 +1445,7 @@ def _open_existing_lock_handle(lock_path: Path):
 #   nofollow_fs.split_existing_anchor），让缺失目录仍统一经 no-follow 原语按 0700 创建。
 # 函数用途: 打开一个私有锁文件描述符。
 def _open_private_lock_descriptor(lock_path: Path) -> int:
-    lock_path = Path(os.path.abspath(lock_path))
-    anchor, missing = split_existing_anchor(lock_path.parent)
-    return open_private_lock_beneath_tightened(anchor, (*missing, lock_path.name))
+    return open_private_lock_at_path_tightened(lock_path)
 
 
 # LLM: Gateway 以 POSIX flock 或 Windows 字节锁实现同一阻塞跨进程边界；无可用原语必须拒绝，不能退为仅线程锁而破坏单次执行合同。

@@ -13,6 +13,11 @@ import errno
 import os
 import secrets
 import stat
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from ctypes import wintypes
@@ -23,6 +28,39 @@ from pathlib import Path
 
 # dir_fd 是解释器构建能力；受管文件热路径只读取启动时的布尔结果。
 _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
+_F_GETPATH = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+_GETPATH_BUFFER = bytes(1024)
+_HAS_PROC_SELF_FD = os.name != "nt" and _F_GETPATH is None and os.path.isdir("/proc/self/fd")
+
+
+def _kernel_fd_realpath(descriptor: int) -> bytes | None:
+    try:
+        if _F_GETPATH is not None:
+            return bytes(fcntl.fcntl(descriptor, _F_GETPATH, _GETPATH_BUFFER)).split(b"\0", 1)[0] or None
+        if _HAS_PROC_SELF_FD:
+            real = os.readlink(f"/proc/self/fd/{descriptor}")
+            if real and not real.endswith(" (deleted)"):
+                return os.fsencode(real)
+    except OSError:
+        return None
+    return None
+
+
+def open_verified_nofollow_directory(directory: str | Path) -> int:
+    target = Path(os.path.abspath(directory))
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if _supports_dir_fd() and o_dir and o_nofollow:
+        flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            descriptor = os.open(target, flags)
+        except OSError:
+            descriptor = -1
+        if descriptor >= 0:
+            if _kernel_fd_realpath(descriptor) == os.fsencode(str(target)):
+                return descriptor
+            os.close(descriptor)
+    return open_directory_beneath(Path(target.anchor), target.parts[1:], require_dir_fd=True)
 
 _LAST_APPEND_PRE_STAMP: ContextVar[tuple[int, int, int, int, int] | None] = ContextVar(
     "nofollow_last_append_pre_stamp", default=None,
@@ -860,6 +898,60 @@ def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[
     except OSError:
         pass
     return descriptor
+
+
+_NONREGULAR_OPEN_ERRNOS = frozenset({
+    errno.ELOOP,
+    errno.EISDIR,
+    errno.ENOTDIR,
+    *( (errno.EMLINK,) if hasattr(errno, "EMLINK") else () ),
+})
+
+
+def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
+    target = Path(os.path.abspath(lock_path))
+    parent = target.parent
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if _supports_dir_fd() and o_dir and o_nofollow:
+        dir_flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parent_fd = os.open(parent, dir_flags)
+        except OSError:
+            parent_fd = -1
+        if parent_fd >= 0:
+            try:
+                file_flags = os.O_RDWR | o_nofollow | getattr(os, "O_NONBLOCK", 0)
+                try:
+                    descriptor = os.open(target.name, file_flags, 0o600, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    descriptor = _open_lock_leaf(parent_fd, target.name, exclusive=False)
+                    after = os.fstat(descriptor)
+                except OSError as exc:
+                    if exc.errno in _NONREGULAR_OPEN_ERRNOS:
+                        raise NoFollowPathError("managed file is not a regular file") from exc
+                    try:
+                        observed = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                    except OSError:
+                        observed = None
+                    if observed is not None and (not stat.S_ISREG(observed.st_mode) or int(observed.st_nlink) != 1):
+                        raise NoFollowPathError("managed file is not a regular file") from exc
+                    raise
+                else:
+                    after = os.fstat(descriptor)
+                    if not stat.S_ISREG(after.st_mode) or int(after.st_nlink) != 1:
+                        os.close(descriptor)
+                        raise NoFollowPathError("managed file is not a single-link regular file")
+                try:
+                    if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(after.st_mode) & 0o077:
+                        os.fchmod(descriptor, 0o600)
+                except OSError:
+                    pass
+                return descriptor
+            finally:
+                os.close(parent_fd)
+    anchor, missing = split_existing_anchor(parent)
+    return open_private_lock_beneath_tightened(anchor, (*missing, target.name))
 
 
 # LLM: 缺少 dir_fd 时仍检查父链、锁叶子与打开后身份；无法承诺 POSIX 的目录替换竞态强度。

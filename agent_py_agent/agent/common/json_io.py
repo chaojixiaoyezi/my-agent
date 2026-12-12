@@ -29,9 +29,8 @@ from .nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     open_directory_beneath,
-    open_private_lock_beneath_tightened,
+    open_private_lock_at_path_tightened,
     read_bytes_beneath,
-    split_existing_anchor,
 )
 from .value_parsing import decode_json_document
 
@@ -1381,9 +1380,7 @@ def _descriptor_matches_lock_path(descriptor: int, lock_path: Path, *, directory
 #   nofollow_fs.split_existing_anchor），让缺失目录仍统一经 no-follow 原语创建（0700；已存在的目录一律不动）。
 # 函数用途: 打开一个私有锁文件描述符，顺带把已存在的宽权限锁收紧到 0600。
 def _open_private_lock_descriptor(lock_path: Path) -> int:
-    lock_path = Path(os.path.abspath(lock_path))
-    anchor, missing = split_existing_anchor(lock_path.parent)
-    return open_private_lock_beneath_tightened(anchor, (*missing, lock_path.name))
+    return open_private_lock_at_path_tightened(lock_path)
 
 
 # LLM: 不支持 OS 锁的平台沿原告警策略；支持时两种等待模式使用同一 flock，默认行为不变。
