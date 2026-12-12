@@ -110,6 +110,24 @@ V13_DEFS = {
     "ScmPathFailure": closed({"path": text(4096), "code": text(64, minimum=1)}),
 }
 
+
+def _scm_result_schema() -> dict:
+    return closed({
+        "succeeded": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "x-path-rule": "workspace-relative POSIX path; reject absolute, '..' segments, NUL, leading '-', and any resolved target outside the confined root (symlinks resolved before the check)",
+            },
+            "maxItems": 200,
+        },
+        "failed": {"type": "array", "items": {"$ref": "#/$defs/ScmPathFailure"}, "maxItems": 200},
+        "repo_seq": {"type": "integer", "minimum": 0},
+    })
+
+
 V13_ACTIONS = (
     V13Action('fs_watch.subscribe', 'control',
         closed(
@@ -222,20 +240,7 @@ V13_ACTIONS = (
                 "maxItems": 200,
             },
         }),
-        closed({
-            "succeeded": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 4096,
-                    "x-path-rule": "workspace-relative POSIX path; reject absolute, '..' segments, NUL, leading '-', and any resolved target outside the confined root (symlinks resolved before the check)",
-                },
-                "maxItems": 200,
-            },
-            "failed": {"type": "array", "items": {"$ref": "#/$defs/ScmPathFailure"}, "maxItems": 200},
-            "repo_seq": {"type": "integer", "minimum": 0},
-        }),
+        _scm_result_schema(),
         scm.stage, idempotency_required=True),
     V13Action('scm.unstage', 'execute',
         closed({
@@ -251,20 +256,7 @@ V13_ACTIONS = (
                 "maxItems": 200,
             },
         }),
-        closed({
-            "succeeded": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 4096,
-                    "x-path-rule": "workspace-relative POSIX path; reject absolute, '..' segments, NUL, leading '-', and any resolved target outside the confined root (symlinks resolved before the check)",
-                },
-                "maxItems": 200,
-            },
-            "failed": {"type": "array", "items": {"$ref": "#/$defs/ScmPathFailure"}, "maxItems": 200},
-            "repo_seq": {"type": "integer", "minimum": 0},
-        }),
+        _scm_result_schema(),
         scm.unstage, idempotency_required=True),
     V13Action('scm.discard', 'execute',
         closed({
@@ -281,19 +273,6 @@ V13_ACTIONS = (
             },
             "expected_repo_seq": {"type": "integer", "minimum": 0},
         }),
-        closed({
-            "succeeded": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 4096,
-                    "x-path-rule": "workspace-relative POSIX path; reject absolute, '..' segments, NUL, leading '-', and any resolved target outside the confined root (symlinks resolved before the check)",
-                },
-                "maxItems": 200,
-            },
-            "failed": {"type": "array", "items": {"$ref": "#/$defs/ScmPathFailure"}, "maxItems": 200},
-            "repo_seq": {"type": "integer", "minimum": 0},
-        }),
+        _scm_result_schema(),
         scm.discard, idempotency_required=True),
 )
