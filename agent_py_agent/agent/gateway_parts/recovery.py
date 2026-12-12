@@ -27,6 +27,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -512,6 +513,11 @@ def recover_deferred_terminal_closeouts(paths: GatewayPaths, params: _RecoveryCo
     return next_due_closeout_seconds(paths)
 
 
+_PRECOMPUTED_RECOVERY_EVIDENCE: ContextVar[tuple[Path, str, tuple[bool, bool, bool | None]] | None] = ContextVar(
+    "gateway_precomputed_recovery_evidence", default=None,
+)
+
+
 # 函数用途: 对一条到期的延期收尾做一次定向结清，返回本条是否已不再需要 due 记录。
 def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _RecoveryContext) -> bool:
     request_path = paths.processing / f"{entry.request_id}.json"
@@ -526,9 +532,14 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
     require_standalone_request(payload)
     if payload.get("execution_attempt_id") != entry.attempt_id:
         return True
-    if _deferred_closeout_moot(paths, request_path, payload, context):
+    evidence = _processing_recovery_evidence(paths, request_path, payload, context)
+    if not evidence[0] and not evidence[1]:
         return True
-    action = _recover_one_processing_request(paths, request_path, context, report)
+    token = _PRECOMPUTED_RECOVERY_EVIDENCE.set((request_path, entry.attempt_id, evidence))
+    try:
+        action = _recover_one_processing_request(paths, request_path, context, report)
+    finally:
+        _PRECOMPUTED_RECOVERY_EVIDENCE.reset(token)
     return bool(action) or not request_path.exists()
 
 
@@ -586,7 +597,12 @@ def _recover_one_processing_request(
             f"gateway processing filename and payload id conflict: {request_id}"
         )
     validated_gateway_request_fingerprint(payload, request_id)
-    terminal, intent, lease_live = _processing_recovery_evidence(paths, request_path, payload, context)
+    cached_ev = _PRECOMPUTED_RECOVERY_EVIDENCE.get()
+    if (cached_ev is not None and cached_ev[0] == request_path
+            and cached_ev[1] == payload.get("execution_attempt_id")):
+        terminal, intent, lease_live = cached_ev[2]
+    else:
+        terminal, intent, lease_live = _processing_recovery_evidence(paths, request_path, payload, context)
     deadline = gateway_cleanup_deadline()
     if terminal or intent:
         try:
