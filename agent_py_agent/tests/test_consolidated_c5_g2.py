@@ -168,7 +168,7 @@ def test_invalid_canvas_edges_rejected(edges):
         WorkflowDefinition.from_any({**golden().to_dict(), "edges": edges})
 
 
-def test_refs_aggregate_scripts_skills_sources_and_schedules():
+def test_refs_aggregate_scripts_skills_and_schedules():
     definition = replace(
         golden(),
         steps=(
@@ -178,12 +178,11 @@ def test_refs_aggregate_scripts_skills_sources_and_schedules():
     )
     result = with_workflow_step_refs(
         definition,
-        script_datasources={"one": ("a", "b"), "two": ("b", "c"), "unused": ("d",)},
         schedule_ids=("job-a", "job-a", "job-b"),
     )
     assert result.descriptor.refs.scripts == ("one", "two")
     assert result.descriptor.refs.skills == ("triage",)
-    assert result.datasource_ids == ("a", "b", "c") and result.schedule_ids == ("job-a", "job-b")
+    assert result.datasource_ids == definition.datasource_ids and result.schedule_ids == ("job-a", "job-b")
     assert with_workflow_step_refs(result).datasource_ids == result.datasource_ids
 
 

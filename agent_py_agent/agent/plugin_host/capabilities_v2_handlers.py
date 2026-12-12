@@ -76,9 +76,7 @@ def capabilities_v2_ready(action, ports):
         "conversations.threads.fork": ("conversation.thread_fork_service", "fork_conversation_thread"),
         "conversations.turns.search": ("assets.turn_extractor", "search_user_turns"),
     }
-    if action.startswith("datasources."):
-        dependency = ("assets.datasource_store", "DatasourceStore")
-    elif action.startswith("assets.extract.from_turns."):
+    if action.startswith("assets.extract.from_turns."):
         dependency = ("assets.turn_extractor", {"propose": "propose_assets_from_turns", "get": "get_extraction_proposal",
                                                "commit": "commit_extracted_assets"}[action.rsplit(".", 1)[1]])
     elif action.startswith("recorder."):
@@ -261,8 +259,6 @@ def _effect(action, payload, authorized, context, ports, store):
         return DomainResult(200, result)
     if action == "conversations.threads.fork":
         return _fork(payload, authorized, context, conversation, store)
-    if action.startswith("datasources."):
-        return _datasource(action, payload, authorized, context, conversation, store)
     if action == "conversations.turns.search" or action.startswith("assets.extract.from_turns."):
         return _extraction(action, payload, authorized, context, conversation, store)
     if action.startswith("recorder."):
@@ -306,31 +302,6 @@ def _fork(payload, authorized, context, conversation, store):
         "message_count": result.get("forked_message_count", result.get("message_count", 0)),
         "boundary_adjusted": result.get("boundary_adjusted", False), "workspace_root": thread_workspace(branch)
     })
-
-
-# LLM: Store只用已核owner构造，workspace_root由统一目录门提供；不把spec/secret中的字段当宿主身份。
-# 函数用途: 显式适配WP-2数据源五个公开接口。
-def _datasource(action, payload, authorized, context, conversation, store):
-    directory = _workspace(payload, authorized, context, conversation, store)
-    backend = _module("assets.datasource_store").DatasourceStore(context.owner_home.home_dir)
-    if payload.get("scope") == "workspace" and directory is None:
-        raise HostAPIError("WORKSPACE_DIR_REQUIRED")
-    if action == "datasources.list":
-        rows = backend.list_datasources(workspace_root=directory)
-        return DomainResult(200, {"items": rows, "total": len(rows)})
-    if action == "datasources.save":
-        result = backend.save_datasource(payload["spec"], secret_payload=payload.get("secret"),
-            scope=payload.get("scope", "owner"), workspace_root=directory, expected_revision=payload.get("expected_revision"))
-    elif action == "datasources.test":
-        result = backend.test_datasource(payload["datasource_id"], workspace_root=directory)
-    elif action == "datasources.schema.inspect":
-        result = backend.inspect_schema(payload["datasource_id"], workspace_root=directory)
-    else:
-        result = backend.migrate_datasource(payload["source_id"], payload["target_spec"],
-            mode=payload["mode"], workspace_root=directory)
-    if isinstance(result, dict) and result.get("effect_outcome") == "unknown":
-        raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown")
-    return DomainResult(200, result)
 
 
 # LLM: 只在原owner规范记录集合确认存在；ID沿原validator，错误/链接不洗成空记录，亦不读取其它owner目录。

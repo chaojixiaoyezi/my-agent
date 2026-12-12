@@ -127,11 +127,11 @@ def _descriptor(directory, meta, owner_id):
 
 # LLM: None保留、空容器清空；原路径锁保护读改写，全部验证后原子提交，未知侧元数据保留且统一去秘密键。
 # 函数用途: 更新提取Key但绝不改SKILL.md正文，返回更新后的描述符。
-def update_skill_extraction_keys(skill_dir, *, access_targets=None, data_sources=None, credential_refs=None, io_contract=None, tags=None):
+def update_skill_extraction_keys(skill_dir, *, access_targets=None, credential_refs=None, io_contract=None, tags=None):
     directory = _directory(skill_dir)
     if _text(directory, 'SKILL.md') is None:
         raise FileNotFoundError('Skill正文不存在')
-    updates = {'access_targets': access_targets, 'data_sources': data_sources, 'credential_refs': credential_refs,
+    updates = {'access_targets': access_targets, 'credential_refs': credential_refs,
                'io_contract': io_contract, 'tags': tags}
     with locked_json_path(directory / 'skill_meta.json'):
         text = _text(directory, 'SKILL.md')

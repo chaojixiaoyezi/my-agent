@@ -42,7 +42,6 @@ _W3_TOOLS = (
     "feishu_auth",
     "channel_messages",
     "scripts",
-    "datasources",
 )
 
 

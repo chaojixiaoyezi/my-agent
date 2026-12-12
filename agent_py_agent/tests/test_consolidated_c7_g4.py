@@ -269,7 +269,7 @@ def test_script_tool_passes_expected_pin_to_original_seam(tmp_path, monkeypatch)
         calls.append(expected_script_pin)
         return {'ok': True, 'output_data': {'version': 1}}
 
-    monkeypatch.setattr(datasource_runtime, 'run_script_with_datasources', seam)
+    monkeypatch.setattr(datasource_runtime, 'run_bound_script', seam)
     original = ScriptsTool(tmp_path, store=store)
     pinned = bind(original, {'kind': 'script', 'asset_id': 'collect', 'expected_script_pin': pin}, definition)
     result = pinned.execute({'action': 'run', 'script_id': 'collect', 'inputs': {}})

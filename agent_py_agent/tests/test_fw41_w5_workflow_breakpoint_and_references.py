@@ -403,7 +403,7 @@ def test_concurrent_recycle_and_first_run_creation_serialize_without_orphan_exec
     monkeypatch.setattr(WorkflowStore, 'register_run_locked', pause_before_register)
     monkeypatch.setattr(
         engine_module,
-        'run_script_with_datasources',
+        'run_bound_script',
         lambda *args, **kwargs: executed_a.append(args) or {'ran': True},
     )
 
@@ -466,7 +466,7 @@ def test_concurrent_recycle_and_first_run_creation_serialize_without_orphan_exec
             assert allow_execution_start.wait(timeout=5.0)
         return saved
 
-    real_run_script = engine_module.run_script_with_datasources
+    real_run_script = engine_module.run_bound_script
 
     def slow_script(*args, **kwargs):
         lock_observations['asset_lock_held_in_step'] = asset_root_lock_held(home_b)
@@ -484,7 +484,7 @@ def test_concurrent_recycle_and_first_run_creation_serialize_without_orphan_exec
         scope={'scope_mode': 'spaces', 'space_ids': [space_b]},
     )
     monkeypatch.setattr(WorkflowRunStore, 'create_run', observe_after_create_run)
-    monkeypatch.setattr(engine_module, 'run_script_with_datasources', slow_script)
+    monkeypatch.setattr(engine_module, 'run_bound_script', slow_script)
 
     run_results: list[dict] = []
 
@@ -635,7 +635,7 @@ def test_concurrent_duplicate_run_registration_does_not_deadlock_with_asset_read
 
     real_exec_lock = WorkflowRunStore.execution_lock
     real_get_script = ScriptStore.get_script
-    real_run_script_wd = engine_module.run_script_with_datasources
+    real_run_script_wd = engine_module.run_bound_script
 
     def wrapped_run_script_wd(*args, **kwargs):
         exec_calls.append(1)
@@ -668,7 +668,7 @@ def test_concurrent_duplicate_run_registration_does_not_deadlock_with_asset_read
 
     monkeypatch.setattr(WorkflowRunStore, 'execution_lock', wrapped_exec_lock)
     monkeypatch.setattr(ScriptStore, 'get_script', wrapped_get_script)
-    monkeypatch.setattr(engine_module, 'run_script_with_datasources', wrapped_run_script_wd)
+    monkeypatch.setattr(engine_module, 'run_bound_script', wrapped_run_script_wd)
 
     t1_results: list[dict] = []
     t1_errors: list[BaseException] = []

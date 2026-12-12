@@ -366,8 +366,7 @@ def test_repair_options_cannot_reopen_confirmed_prefix(terminal, monkeypatch):
     with pytest.raises(PermissionError, match=code):
         resume(f, case.run_id, 'resolution', resolution_ref='resolution-1')
     engine = f.api._engine(f.actor)
-    for option in ({'from_step_id': 'agent'}, {'patched_step_output': {'value': 'client'}},
-                   {'updated_data_sources': {}}):
+    for option in ({'from_step_id': 'agent'}, {'patched_step_output': {'value': 'client'}}):
         with pytest.raises(ValueError, match='WORKFLOW_TERMINAL_PUBLICATION_ONLY'):
             engine.resume_workflow_run(case.run_id, **option)
     current = f.runs.load_run(case.run_id)

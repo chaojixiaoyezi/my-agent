@@ -794,11 +794,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "该审计组资产没有授权调用入口；改用该资产允许的只读查看动作。",
     ),
     error_entry(
-        "AUDIT_GROUP_DATASOURCE_BLACKBOX_UNSUPPORTED", "capability",
-        RecoveryAction.CHANGE_STRATEGY,
-        "该数据源未提供审计组黑盒执行入口；沿授权的数据源只读查看入口核对。",
-    ),
-    error_entry(
         "AUDIT_GROUP_EXECUTION_CLEANUP_UNVERIFIED", "execution",
         RecoveryAction.MANUAL_REVIEW,
         "审计组隔离执行的清理结果尚不可核验；保留原执行回执并核对宿主进程退出，再决定后续。",

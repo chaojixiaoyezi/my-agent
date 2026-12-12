@@ -56,7 +56,7 @@ def _read_object(home, parts):
 # 函数用途: 固定发布版本、更新隐藏组合并原子保存监控绑定，不修改Scheduler原任务。
 def save_monitor_binding(owner_home, monitor_id, *, name='', summary='', schedule_spec=None, **bindings):
     home, identifier = Path(owner_home).absolute(), safe_asset_id(monitor_id)
-    allowed = {'workflow_ids', 'script_ids', 'skill_ids', 'access_targets', 'data_sources', 'credential_refs', 'expected_revision',
+    allowed = {'workflow_ids', 'script_ids', 'skill_ids', 'access_targets', 'credential_refs', 'expected_revision',
                'alias', 'trigger_matchers', 'pinned_version', 'upgrade_policy', 'appended_steps', 'execution_target'}
     if bindings.keys() - allowed:
         raise TypeError('监控绑定包含未知字段')
@@ -64,7 +64,7 @@ def save_monitor_binding(owner_home, monitor_id, *, name='', summary='', schedul
             (('workflows', 'workflow_ids'), ('scripts', 'script_ids'), ('skills', 'skill_ids'))}
     payload = {'name': name, 'summary': summary, 'schedule_spec': schedule_spec or {}, 'refs': refs,
                'metadata': {key: bindings[key] for key in ('alias', 'trigger_matchers') if key in bindings},
-               **{key: bindings.get(key, ()) for key in ('access_targets', 'data_sources', 'credential_refs')}}
+               **{key: bindings.get(key, ()) for key in ('access_targets', 'credential_refs')}}
     parts = ('data', 'monitors', identifier + '.json')
     home.mkdir(parents=True, exist_ok=True)
     _verify_directory_beneath(home, ('data', 'monitors'), create=True)

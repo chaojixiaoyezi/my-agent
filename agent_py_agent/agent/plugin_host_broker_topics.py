@@ -8,7 +8,7 @@ TOPIC_ACTIONS = {'assets_summary': 'assets.list', 'topology': 'assets.topology',
     'recent_tasks': 'telemetry.tasks.list', 'recent_tool_calls': 'telemetry.tool_calls.list',
     'tool_stats': 'telemetry.tool_stats', 'workflow_runs': 'telemetry.workflows.runs.list',
     'workspace_context': 'conversations.threads.workspace.get', 'workspace_assets': 'assets.workspace.list',
-    'datasources': 'datasources.list', 'recordings': 'recorder.sessions.get',
+    'recordings': 'recorder.sessions.get',
     'capability_packages': 'capability_packages.list', 'identity': 'user_space.identity.resolve',
     'background_processes': 'processes.background.list', 'turns': 'conversations.turns.search'}
 
@@ -100,12 +100,8 @@ def asset_topology(home, owner_id, root=None):
 def _project_asset(home, record, original=None):
     if record.get('kind') != 'script' or record.get('missing'):
         return record
-    from .workflows.datasource_runtime import project_script_asset_fields
-    keys = ('script_name', 'summary', 'device_name', 'log_source_name', 'source_bindings', 'source_check')
     source = original or record
-    projection = ({key: source[key] for key in keys} if all(key in source for key in keys)
-                  else project_script_asset_fields(home, source))
-    return {**record, **projection}
+    return {**record, 'script_name': source['name'], 'summary': source.get('summary', '')}
 
 
 # LLM: Skill 路径沿适配器同序发现并核对元数据ID；不把ID当目录，不接受额外根。
@@ -193,14 +189,11 @@ def _bind_workflow(store, payload):
 
 
 # LLM: 所有变更只委托权威存储；不执行保存的脚本，不维护第二套资产账本。
-# 函数用途: 保存资产、热更新脚本数据源、绑定工作流与监控。
+# 函数用途: 保存资产、绑定工作流与监控。
 def mutate_assets(home, owner_id, action, payload):
     from .assets.script_store import ScriptStore
     from .assets.workflow_store import WorkflowDefinition, WorkflowStepSpec, WorkflowStore
     kind = payload['kind']
-    if action == 'assets.update_sources' and kind == 'script':
-        return ScriptStore(home).update_data_sources(payload['id'], payload['source_id'],
-            query_scope=payload.get('query_scope'), candidate=payload.get('candidate'))
     if kind == 'monitor' and action in ('assets.save', 'assets.bind'):
         return _save_monitor(home, owner_id, action, payload)
     if action == 'assets.bind' and kind == 'workflow':
@@ -229,7 +222,7 @@ def _save_monitor(home, owner_id, action, payload):
             old = None
         if old is not None:
             values = {key: old[key] for key in ('name', 'summary', 'schedule_spec',
-                      'access_targets', 'data_sources', 'credential_refs')}
+                      'access_targets', 'credential_refs')}
             refs = old.get('metadata', {}).get('asset_refs')
             if not isinstance(refs, dict):
                 refs = old.get('refs') if isinstance(old.get('refs'), dict) else {}

@@ -11,7 +11,7 @@ def host_capabilities() -> frozenset[str]:
     return frozenset({"read", "write", "chat.history", "chat", "threads.manage", "requests.cancel", "execute",
                       "users.read", "users.manage", "act_as_user", "interactions.read", "interactions.respond",
                       "tasks.read", "tasks.control", "goals.read", "goals.control", "memory.read", "artifacts.read",
-                      "assets.read", "assets.write", "datasources.read", "datasources.write", "recorder.control",
+                      "assets.read", "assets.write", "recorder.control",
                       "audit_group.read", "audit_group.invoke", "plugins.manage", "workflows.debug"}) | business_capabilities()
 
 

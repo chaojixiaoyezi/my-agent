@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from ..business_spaces import v13_w9_ai_assets as assets
 from ..business_spaces import v13_w9_canary_markers as markers
-from ..business_spaces import v13_w9_datasources as datasources
 from ..business_spaces import v13_w9_hunting as hunting
 from ..business_spaces import v13_w9_inbox_oauth as inbox
 from ..plugin_host.schemas import closed, text
@@ -19,12 +18,6 @@ from .business_api_v13_contracts import (
 # 函数用途: 判断已声明的外部适配器是否可用。
 def _provider_ready(call, name):
     return business_store_ready(call) and getattr(call.services.host, "business_v13_providers", {}).get(name) is not None
-
-
-# LLM: 只读解析器不会发 HTTP。
-# 函数用途: 报告 OAuth 交换适配器就绪情况。
-def _oauth_ready(call):
-    return _provider_ready(call, "oauth_http")
 
 
 # LLM: 当前没有内建 FIM 引擎，必须有宿主适配器。
@@ -87,22 +80,6 @@ V13_DEFS = {
     "V13CountRow": closed(
         {"key": text(4096, minimum=1), "count": {"type": "integer", "minimum": 0}}
     ),
-    "V13DatasourceView": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "name": text(200, minimum=1),
-            "kind": text(64, minimum=1),
-            "scope": {"type": "string", "enum": ["owner", "workspace"]},
-            "queryable": {"type": "boolean"},
-            "credential_ref": {"anyOf": [text(256, minimum=1), {"type": "null"}]},
-            "has_secret": {"type": "boolean"},
-            "credential_keys": {"type": "array", "items": text(128, minimum=1), "maxItems": 50},
-            "allowed_tables": {"type": "array", "items": text(128, minimum=1), "maxItems": 500},
-            "poll_interval_sec": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
-            "revision": {"type": "integer", "minimum": 0},
-            "deleted": {"type": "boolean"},
-        }
-    ),
     "V13Entity": closed(
         {
             "type": {
@@ -124,18 +101,6 @@ V13_DEFS = {
             "sha256_before": {"anyOf": [text(64, minimum=1), {"type": "null"}]},
             "sha256_after": {"anyOf": [text(64, minimum=1), {"type": "null"}]},
             "observed_at": {"$ref": "#/$defs/Timestamp"},
-        }
-    ),
-    "V13FleetItem": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "name": text(200, minimum=1),
-            "kind": text(64, minimum=1),
-            "status": {"type": "string", "enum": ["healthy", "lagging", "down", "unknown"]},
-            "last_event_at": {"$ref": "#/$defs/Timestamp"},
-            "poll_interval_sec": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
-            "lag_sec": {"anyOf": [{"type": "number"}, {"type": "null"}]},
-            "last_test": {"anyOf": [{"$ref": "#/$defs/V13LastTest"}, {"type": "null"}]},
         }
     ),
     "V13HuntFinding": closed(
@@ -162,47 +127,10 @@ V13_DEFS = {
             "token_id": {"$ref": "#/$defs/Id"},
             "label": text(120, minimum=1),
             "template_id": {"$ref": "#/$defs/NullableId"},
-            "datasource_id": {"$ref": "#/$defs/NullableId"},
             "enabled": {"type": "boolean"},
             "expires_at": {"$ref": "#/$defs/Timestamp"},
             "created_at": {"$ref": "#/$defs/Timestamp"},
             "last_used_at": {"$ref": "#/$defs/Timestamp"},
-        }
-    ),
-    "V13LakeColumn": closed(
-        {
-            "name": text(256, minimum=1),
-            "type": text(64, minimum=1),
-            "notnull": {"type": "boolean"},
-            "pk": {"type": "boolean"},
-        }
-    ),
-    "V13LakeTable": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "table": text(256, minimum=1),
-            "ocsf_class": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-            "columns": {
-                "type": "array",
-                "items": {"$ref": "#/$defs/V13LakeColumn"},
-                "maxItems": 500,
-            },
-            "row_count_estimate": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
-        }
-    ),
-    "V13LakeUnsupported": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "kind": text(64, minimum=1),
-            "error_code": text(128, minimum=1),
-        }
-    ),
-    "V13LastTest": closed(
-        {
-            "ok": {"type": "boolean"},
-            "error_code": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-            "latency_ms": {"type": "number"},
-            "tested_at": {"$ref": "#/$defs/Timestamp"},
         }
     ),
     "V13MarkerTrigger": closed(
@@ -251,25 +179,6 @@ V13_DEFS = {
             "signature": text(256, minimum=1),
         }
     ),
-    "V13QueryResult": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "ok": {"type": "boolean"},
-            "columns": {"type": "array", "items": text(256, minimum=1), "maxItems": 500},
-            "rows": {
-                "type": "array",
-                "items": {
-                    "type": "array",
-                    "items": {"$ref": "#/$defs/JsonScalar"},
-                    "maxItems": 500,
-                },
-                "maxItems": 1000,
-            },
-            "truncated": {"type": "boolean"},
-            "error_code": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-            "latency_ms": {"type": "number"},
-        }
-    ),
     "V13SavedHunt": closed(
         {
             "hunt_id": {"$ref": "#/$defs/Id"},
@@ -278,7 +187,6 @@ V13_DEFS = {
             "description": text(4000),
             "query": text(20000),
             "language": {"type": "string", "enum": ["sql"]},
-            "datasource_ids": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "maxItems": 20},
             "created_by": text(128, minimum=1),
             "last_run": {"anyOf": [{"$ref": "#/$defs/JsonObject"}, {"type": "null"}]},
             "revision": {"type": "integer", "minimum": 0},
@@ -288,10 +196,8 @@ V13_DEFS = {
     ),
 }
 
-V13_COLLECTIONS = {'datasource_health': 'owner',
- 'datasource_tombstones': 'owner',
+V13_COLLECTIONS = {'inbox_token_receipts': 'owner',
  'oauth_apps': 'owner',
- 'oauth_states': 'owner',
  'ai_asset_decisions': 'owner',
  'saved_hunts': 'owner',
  'retro_hunt_settings': 'owner',
@@ -342,128 +248,6 @@ def _retro_settings_result_schema() -> dict:
 
 V13_ACTIONS = (
     V13Action(
-        name='datasources.list',
-        effect='read',
-        params_schema=closed(
-            {},
-            {
-                "space_id": {"$ref": "#/$defs/Id"},
-                "kind": text(64, minimum=1),
-                "queryable": {"type": "boolean"},
-                "include_deleted": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-                "cursor": {"$ref": "#/$defs/Cursor"},
-            },
-        ),
-        result_schema=v13_page_schema('V13DatasourceView', 100),
-        handler=datasources.list_datasources, ready=business_store_ready,
-    ),
-    V13Action(
-        name='datasources.create',
-        effect='config',
-        params_schema={'type': 'object',
- 'properties': {'space_id': {'$ref': '#/$defs/Id'},
-                'datasource_id': {'$ref': '#/$defs/Id'},
-                'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
-                'kind': {'type': 'string', 'minLength': 1, 'maxLength': 64},
-                'scope': {'type': 'string', 'enum': ['owner', 'workspace']},
-                'dsn_template': {'type': 'string', 'minLength': 1, 'maxLength': 2048},
-                'allowed_tables': {'type': 'array',
-                                   'items': {'type': 'string', 'minLength': 1, 'maxLength': 128},
-                                   'maxItems': 500},
-                'poll_interval_sec': {'type': 'integer', 'minimum': 10, 'maximum': 86400},
-                'credentials': {'$ref': '#/$defs/JsonObject'}},
- 'required': ['datasource_id', 'name', 'kind'],
- 'additionalProperties': False},
-        result_schema=closed({"datasource": {"$ref": "#/$defs/V13DatasourceView"}}),
-        handler=datasources.create_datasource, ready=business_store_ready,
-        idempotency_required=True,
-    ),
-    V13Action(
-        name='datasources.update',
-        effect='config',
-        params_schema=closed(
-            {"datasource_id": {"$ref": "#/$defs/Id"}},
-            {
-                "name": text(200, minimum=1),
-                "dsn_template": text(2048, minimum=1),
-                "allowed_tables": {"type": "array", "items": text(128, minimum=1), "maxItems": 500},
-                "poll_interval_sec": {"type": "integer", "minimum": 10, "maximum": 86400},
-                "credentials": {"$ref": "#/$defs/JsonObject"},
-            },
-        ),
-        result_schema=closed({"datasource": {"$ref": "#/$defs/V13DatasourceView"}}),
-        handler=datasources.update_datasource, ready=business_store_ready,
-        idempotency_required=True, expected_revision_required=True,
-    ),
-    V13Action(
-        name='datasources.delete',
-        effect='config',
-        params_schema=closed({"datasource_id": {"$ref": "#/$defs/Id"}}),
-        result_schema=closed(
-            {
-                "datasource_id": {"$ref": "#/$defs/Id"},
-                "deleted": {"type": "boolean"},
-                "mode": {"const": "tombstone"},
-            }
-        ),
-        handler=datasources.delete_datasource, ready=business_store_ready,
-        idempotency_required=True, expected_revision_required=True,
-    ),
-    V13Action(
-        name='datasources.test',
-        effect='execute',
-        params_schema=closed({"datasource_id": {"$ref": "#/$defs/Id"}}),
-        result_schema=closed(
-            {
-                "ok": {"type": "boolean"},
-                "datasource_id": {"$ref": "#/$defs/Id"},
-                "kind": text(64, minimum=1),
-                "error_code": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-                "observation": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-                "connected": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
-                "latency_ms": {"type": "number"},
-                "tested_at": {"$ref": "#/$defs/Timestamp"},
-            }
-        ),
-        handler=datasources.test_datasource, ready=business_store_ready,
-        idempotency_required=True,
-    ),
-    V13Action(
-        name='datasources.fleet_health',
-        effect='read',
-        params_schema=closed(
-            {}, {"space_id": {"$ref": "#/$defs/Id"}, "datasource_id": {"$ref": "#/$defs/Id"}}
-        ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13FleetItem"}, "maxItems": 500},
-                "generated_at": {"$ref": "#/$defs/Timestamp"},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=datasources.fleet_health, ready=business_store_ready,
-    ),
-    V13Action(
-        name='datasources.query',
-        effect='read',
-        params_schema={'type': 'object',
- 'properties': {'space_id': {'$ref': '#/$defs/Id'},
-                'statement': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'language': {'type': 'string', 'enum': ['sql']},
-                'datasource_ids': {'type': 'array', 'items': {'$ref': '#/$defs/Id'}, 'maxItems': 20},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}},
- 'required': ['statement'],
- 'additionalProperties': False},
-        result_schema=closed(
-            {
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=datasources.query, ready=business_store_ready,
-    ),
-    V13Action(
         name='inbox.templates.list',
         effect='read',
         params_schema=closed({}, {"space_id": {"$ref": "#/$defs/Id"}}),
@@ -482,7 +266,6 @@ V13_ACTIONS = (
             {},
             {
                 "space_id": {"$ref": "#/$defs/Id"},
-                "datasource_id": {"$ref": "#/$defs/Id"},
                 "include_disabled": {"type": "boolean"},
             },
         ),
@@ -502,7 +285,6 @@ V13_ACTIONS = (
                 'subscription_id': {'$ref': '#/$defs/Id'},
                 'label': {'type': 'string', 'minLength': 1, 'maxLength': 120},
                 'template_id': {'$ref': '#/$defs/Id'},
-                'datasource_id': {'$ref': '#/$defs/Id'},
                 'expires_in_days': {'type': 'integer', 'minimum': 1, 'maximum': 365},
                 'allowed_source_ips': {'type': 'array',
                                        'items': {'type': 'string', 'minLength': 1, 'maxLength': 64},
@@ -584,56 +366,6 @@ V13_ACTIONS = (
         idempotency_required=True,
     ),
     V13Action(
-        name='oauth.start',
-        effect='config',
-        params_schema=closed(
-            {
-                "connector_type": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-                "datasource_id": {"$ref": "#/$defs/Id"},
-            }
-        ),
-        result_schema=closed(
-            {
-                "authorize_url": text(4096, minimum=1),
-                "state": text(128, minimum=1),
-                "expires_at": {"$ref": "#/$defs/Timestamp"},
-            }
-        ),
-        handler=inbox.oauth_start, ready=business_store_ready,
-        idempotency_required=True,
-    ),
-    V13Action(
-        name='oauth.complete',
-        effect='config',
-        params_schema=closed({"state": text(128, minimum=1), "code": text(2048, minimum=1)}),
-        result_schema=closed(
-            {
-                "datasource_id": {"$ref": "#/$defs/Id"},
-                "connected": {"type": "boolean"},
-                "credential_ref": {"anyOf": [text(256, minimum=1), {"type": "null"}]},
-            }
-        ),
-        handler=inbox.oauth_complete, ready=_oauth_ready,
-        idempotency_required=True,
-    ),
-    V13Action(
-        name='datasources.refresh_push_token',
-        effect='config',
-        params_schema=closed(
-            {"datasource_id": {"$ref": "#/$defs/Id"}},
-            {"grace_hours": {"type": "integer", "minimum": 0, "maximum": 168}},
-        ),
-        result_schema=closed(
-            {
-                "token": {"$ref": "#/$defs/V13InboxToken"},
-                "secret": text(128, minimum=1),
-                "signing": {"$ref": "#/$defs/V13PushSigning"},
-            }
-        ),
-        handler=inbox.refresh_push_token, ready=business_store_ready,
-        idempotency_required=True,
-    ),
-    V13Action(
         name='ai_assets.list',
         effect='read',
         params_schema=closed(
@@ -662,51 +394,12 @@ V13_ACTIONS = (
         idempotency_required=True,
     ),
     V13Action(
-        name='lake.schema',
-        effect='read',
-        params_schema=closed(
-            {}, {"space_id": {"$ref": "#/$defs/Id"}, "datasource_id": {"$ref": "#/$defs/Id"}}
-        ),
-        result_schema=closed(
-            {
-                "tables": {"type": "array", "items": {"$ref": "#/$defs/V13LakeTable"}, "maxItems": 2000},
-                "unsupported": {
-                    "type": "array",
-                    "items": {"$ref": "#/$defs/V13LakeUnsupported"},
-                    "maxItems": 500,
-                },
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.lake_schema, ready=business_store_ready,
-    ),
-    V13Action(
-        name='lake.sql',
-        effect='read',
-        params_schema={'type': 'object',
- 'properties': {'space_id': {'$ref': '#/$defs/Id'},
-                'statement': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'language': {'type': 'string', 'enum': ['sql', 'kql']},
-                'datasource_id': {'$ref': '#/$defs/Id'},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}},
- 'required': ['statement'],
- 'additionalProperties': False},
-        result_schema=closed(
-            {
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.lake_sql, ready=business_store_ready,
-    ),
-    V13Action(
         name='nl_query.translate',
         effect='execute',
         params_schema={'type': 'object',
  'properties': {'space_id': {'$ref': '#/$defs/Id'},
                 'prompt': {'type': 'string', 'minLength': 0, 'maxLength': 4000},
-                'target': {'type': 'string', 'enum': ['sql', 'sigma', 'kql']},
-                'datasource_id': {'$ref': '#/$defs/Id'}},
+                'target': {'type': 'string', 'enum': ['sql', 'sigma', 'kql']}},
  'required': ['prompt', 'target'],
  'additionalProperties': False},
         result_schema=closed({"job_id": {"$ref": "#/$defs/Id"}}),
@@ -727,18 +420,10 @@ V13_ACTIONS = (
         params_schema={'type': 'object',
  'properties': {'space_id': {'$ref': '#/$defs/Id'},
                 'query': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'mode': {'type': 'string', 'enum': ['query', 'agent']},
-                'language': {'type': 'string', 'enum': ['sql']},
-                'datasource_ids': {'type': 'array', 'items': {'$ref': '#/$defs/Id'}, 'maxItems': 20},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}},
- 'required': ['query'],
+                'mode': {'const': 'agent'}},
+ 'required': ['query', 'mode'],
  'additionalProperties': False},
-        result_schema=closed(
-            {
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=closed({"job_id": {"$ref": "#/$defs/Id"}}),
         accepted_result_schema=closed(
             {
                 "state": {"const": "accepted"},
@@ -781,8 +466,7 @@ V13_ACTIONS = (
                 'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                 'description': {'type': 'string', 'minLength': 0, 'maxLength': 4000},
                 'query': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'language': {'type': 'string', 'enum': ['sql']},
-                'datasource_ids': {'type': 'array', 'items': {'$ref': '#/$defs/Id'}, 'maxItems': 20}},
+                'language': {'type': 'string', 'enum': ['sql']}},
  'required': ['name', 'query'],
  'additionalProperties': False},
         result_schema=closed({"hunt": {"$ref": "#/$defs/V13SavedHunt"}}),
@@ -797,24 +481,6 @@ V13_ACTIONS = (
         result_schema=closed({"hunt_id": {"$ref": "#/$defs/Id"}, "deleted": {"type": "boolean"}}),
         handler=hunting.delete_saved, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
-    ),
-    V13Action(
-        name='hunts.saved.run',
-        effect='execute',
-        params_schema=closed(
-            {"hunt_id": {"$ref": "#/$defs/Id"}},
-            {"limit": {"type": "integer", "minimum": 1, "maximum": 1000}},
-        ),
-        result_schema=closed(
-            {
-                "hunt": {"$ref": "#/$defs/V13SavedHunt"},
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.run_saved, ready=business_store_ready,
-        idempotency_required=True,
-        aliases=('soc.hunt.saved.run',),
     ),
     V13Action(
         name='retro_hunts.settings.get',

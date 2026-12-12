@@ -212,16 +212,14 @@ def test_transform_nested_size_budget_is_checked_before_replication(monkeypatch)
     assert not seen
 
 
-# LLM: 通用转换引用脚本时仍须传原冻结工作流数据源，不能因新模式丢失原执行合同。
-# 函数用途: 验证显式执行的script_transform与deterministic_script读取相同的工作流覆盖。
-def test_debug_script_transform_preserves_workflow_datasource_override(tmp_path):
-    script(tmp_path, 'source', 'import os,json; print(json.dumps({"value":json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])}))')
+def test_debug_script_transform_ignores_legacy_sources(tmp_path):
+    script(tmp_path, 'source', 'import os,json; print(json.dumps({"value":os.environ.get("MY_AGENT_DATA_SOURCES_JSON")}))')
     value = definition({'step_id': 'target', 'mode': 'script_transform', 'script_id': 'source'})
     sources = [{'source_id': 'fixture', 'system': 'logs', 'query_scope': {'scope': 'workflow'}, 'evaluated_candidates': []}]
     value['descriptor']['data_sources'] = sources
     WorkflowStore(tmp_path).save_workflow(value)
     result = WorkflowEngine(tmp_path).debug_step('debug-flow', 'target', allow_side_effects=True)
-    assert result['status'] == 'succeeded' and result['output_data'] == {'value': sources}
+    assert result['status'] == 'succeeded' and result['output_data'] == {'value': None}
     assert result['rendered_input'] == {} and result['condition_branch'] is None
 
 

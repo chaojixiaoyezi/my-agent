@@ -1902,39 +1902,6 @@ def test_tool_preserves_closure_error_from_downstream_adapter(kit, monkeypatch):
     assert payload['missing_refs'] == ['script:absent']
 
 
-@pytest.mark.parametrize('secret', ['CustomDbPass_998877', 'q9Z!', 'z'])
-def test_datasource_secret_raw_scan_precedes_cleaning_and_never_echoes(kit, monkeypatch, secret):
-    import json
-
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-
-    monkeypatch.delenv('FIXTURE_DELIVERY_TOKEN', raising=False)
-    secret_file = kit.main / 'data/datasource_secrets/cred-1.json'
-    secret_file.parent.mkdir(parents=True)
-    secret_file.write_text(json.dumps({'schema_version': 'v1', 'credential_ref': 'cred-1',
-        'fields': {'nested': ['ignore', {'custom_field': secret}]}}))
-    ScriptStore(kit.main).save_script(AssetDescriptor('custom_secret', 'script', '合成脚本'),
-        'value = ' + repr(secret) + '\nprint("{}")')
-    with pytest.raises(AssetDeliveryError) as error:
-        kit.service.send_bundle('local/main', 'local/alice', 'script', 'custom_secret')
-    assert error.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    assert secret not in str(error.value.to_dict())
-    assert kit.service.list_inbox('local/alice')['deliveries'] == []
-    assert not (kit.main / 'data/asset_delivery/outbox').exists()
-
-
-def test_datasource_secret_metadata_does_not_block_safe_script(kit):
-    import json
-
-    secret_file = kit.main / 'data/datasource_secrets/cred-1.json'
-    secret_file.parent.mkdir(parents=True)
-    secret_file.write_text(json.dumps({'schema_version': 'metadata_marker', 'credential_ref': 'cred-1',
-        'datasource_id': 'source-1', 'updated_at': '2026-10-26', 'created_at': 'fixture-created'}))
-    ScriptStore(kit.main).save_script(AssetDescriptor('safe', 'script', '安全'),
-        'value = "metadata_marker cred-1 source-1 2026-10-26 fixture-created"\nprint("{}")')
-    assert kit.service.send_bundle('local/main', 'local/alice', 'script', 'safe')['ok'] is True
-
-
 @pytest.mark.parametrize('recipient,home_name,channel', [
     ('local/alice', 'alice', 'local'), ('providers/feishu/users/ou_fixture', 'feishu', 'feishu')])
 def test_notification_is_durable_queued_and_visible_to_inbox(kit, recipient, home_name, channel):
@@ -1972,50 +1939,6 @@ def test_notification_write_failure_does_not_report_send_success(kit, monkeypatc
         kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
     assert kit.service.list_inbox('local/alice')['deliveries'] == []
     assert not list((kit.main / 'data/asset_delivery/outbox').glob('*.json'))
-
-
-def test_configured_encrypted_datasource_secret_is_also_scanned(kit):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-
-    secret = 'FixtureVaultPrivateValue_77336'
-    DatasourceStore(kit.main)._save_secret({'custom_field': secret})
-    ScriptStore(kit.main).save_script(AssetDescriptor('vault', 'script', '合成密文凭据'),
-        'value = ' + repr(secret) + '\nprint("{}")')
-    with pytest.raises(AssetDeliveryError) as error:
-        kit.service.preview_bundle('local/main', 'script', 'vault')
-    assert error.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    assert secret not in str(error.value.to_dict())
-
-
-def test_configured_secret_explicit_replacement_cleans_payload_and_note(kit):
-    import json
-
-    secret = 'FixturePrivateDbValue_998877'
-    path = kit.main / 'data/datasource_secrets/cred-1.json'
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({'fields': {'custom_field': secret}}))
-    ScriptStore(kit.main).save_script(AssetDescriptor('s', 'script', '合成'),
-        'value = ' + repr(secret) + '\nprint("{}")')
-    sent = kit.service.send_bundle('local/main', 'local/alice', 'script', 's', note=secret,
-        allow_secret_placeholder_replace=True)
-    kit.service.accept_delivery('local/alice', sent['delivery_id'])
-    assert secret not in ScriptStore(kit.alice).get_script('s')['code']
-    envelope = kit.service.list_inbox('local/alice')['deliveries'][0]
-    assert secret not in str(envelope) and envelope['note'] == '${REDACTED_SECRET}'
-
-
-def test_datasource_secret_symlink_is_rejected_without_reading_target(kit):
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-
-    seed_delivery_bundle(kit)
-    directory = kit.main / 'data/datasource_secrets'
-    directory.mkdir(parents=True)
-    (directory / 'bad.json').symlink_to(kit.alice / 'unreadable-fixture.json')
-    with pytest.raises(AssetDeliveryError) as error:
-        kit.service.send_bundle('local/main', 'local/alice', 'workflow', 'flow')
-    assert error.value.error_code == 'ASSET_DELIVERY_SECRET_SCAN_FAILED'
-    assert kit.service.list_inbox('local/alice')['deliveries'] == []
 
 
 @pytest.mark.parametrize('key', ['api_key', 'secret', 'token', 'password', 'passwd',
@@ -2089,26 +2012,6 @@ def test_inbox_notification_tracks_consumed_status_without_writes(kit):
     row = kit.service.list_inbox('local/alice')['deliveries'][0]
     assert row['notification_status'] == 'delivered'
     assert row['notification_event'] == event and path.read_bytes() == before
-
-
-@pytest.mark.parametrize('replace_secrets', [False, True])
-def test_known_secret_resource_filename_never_leaves_sender(kit, replace_secrets):
-    import json
-
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-
-    secret = 'FixturePathPrivateValue_7753'
-    vault = kit.main / 'data/datasource_secrets/cred.json'
-    vault.parent.mkdir(parents=True)
-    vault.write_text(json.dumps({'custom_field': secret}))
-    ScriptStore(kit.main).save_script(AssetDescriptor('safe', 'script', '安全正文'), 'print("{}")')
-    (kit.main / 'scripts/safe' / (secret + '.txt')).write_text('harmless fixture')
-    with pytest.raises(AssetDeliveryError) as error:
-        kit.service.send_bundle('local/main', 'local/alice', 'script', 'safe',
-            allow_secret_placeholder_replace=replace_secrets)
-    assert error.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    assert secret not in str(error.value.to_dict())
-    assert kit.service.list_inbox('local/alice')['deliveries'] == []
 
 
 @pytest.mark.parametrize('after_inbox', [False, True])
@@ -2397,38 +2300,6 @@ def test_delivery_explicitly_excluded_dependencies_do_not_change_bundle_digest(k
 
 
 @pytest.mark.parametrize('encoded', [b'{"n":35e-1}', b'{"n":3.50}', b'{"n":0.35e1}'])
-def test_equivalent_registered_numeric_value_must_not_be_delivered(kit, encoded):
-    import json
-
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-
-    ds = DatasourceStore(kit.main)
-    summary = ds.save_datasource(
-        {'datasource_id': 'numeric-source', 'kind': 'http', 'title': 'Numeric fixture'},
-        credential_values={'ratio': 3.5},
-    )
-    actual = ds.resolve_secret(summary['credential_ref'])['ratio']
-    assert type(actual) is float and type(json.loads(encoded)['n']) is float
-    assert json.loads(encoded)['n'] == actual
-    ScriptStore(kit.main).save_script(AssetDescriptor('numeric_copy', 'script', 'Numeric fixture'), 'print("ok")\n')
-    (kit.main / 'scripts/numeric_copy/config.json').write_bytes(encoded)
-    with pytest.raises(AssetDeliveryError) as exc:
-        kit.service.send_bundle('local/main', 'local/alice', 'script', 'numeric_copy')
-    assert exc.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    assert '3.5' not in str(exc.value.to_dict())
-    assert kit.service.list_inbox('local/alice')['deliveries'] == []
-
-    sent = kit.service.send_bundle(
-        'local/main', 'local/alice', 'script', 'numeric_copy', allow_secret_placeholder_replace=True
-    )
-    accepted = kit.service.accept_delivery('local/alice', sent['delivery_id'])
-    assert accepted['status'] == 'accepted'
-    delivered = json.loads((kit.alice / 'scripts/numeric_copy/config.json').read_bytes())
-    assert delivered == {'n': '<REDACTED_SECRET>'}
-
-
-@pytest.mark.parametrize('encoded', [b'{"n":35e-1}', b'{"n":3.50}', b'{"n":0.35e1}'])
 def test_equivalent_registered_numeric_value_replacement(sanitize, tmp_path, encoded):
     import json
 
@@ -2450,7 +2321,6 @@ def test_unregistered_numbers_and_booleans_are_preserved(sanitize, tmp_path):
 def test_registered_numeric_value_root_array_duplicates_placeholders_and_binary(kit, sanitize, tmp_path):
     import json
 
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 
     for raw_json, expected in (
@@ -2468,29 +2338,17 @@ def test_registered_numeric_value_root_array_duplicates_placeholders_and_binary(
         )
         assert json.loads(replaced['scalar.json']) == expected
 
-    ds = DatasourceStore(kit.main)
-    ds.save_datasource(
-        {'datasource_id': 'numeric-controls', 'kind': 'http', 'title': 'Numeric controls'},
-        credential_values={'ratio': 3.5},
-    )
-    ScriptStore(kit.main).save_script(AssetDescriptor('numeric_ctrl', 'script', 'Numeric controls'), 'print("ok")\n')
     raw_doc = (
         b'{"n":35e-1,"safe":42,"v":4.50,"n":3.50,'
         b'"tpl":"${MY_SECRET}","redacted":"<REDACTED_SECRET>","ok":true,"no":false,"none":null}'
     )
     raw_bin = bytes([0, 255, 128, 254, 10])
-    (kit.main / 'scripts/numeric_ctrl/config.json').write_bytes(raw_doc)
-    (kit.main / 'scripts/numeric_ctrl/blob.bin').write_bytes(raw_bin)
+    files = {'config.json': raw_doc, 'blob.bin': raw_bin}
     with pytest.raises(AssetDeliveryError) as exc:
-        kit.service.send_bundle('local/main', 'local/alice', 'script', 'numeric_ctrl')
+        sanitize(files, owner_home=tmp_path, extra_secrets=('3.5',))
     assert exc.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    assert kit.service.list_inbox('local/alice')['deliveries'] == []
-
-    sent = kit.service.send_bundle(
-        'local/main', 'local/alice', 'script', 'numeric_ctrl', allow_secret_placeholder_replace=True
-    )
-    assert kit.service.accept_delivery('local/alice', sent['delivery_id'])['status'] == 'accepted'
-    delivered_pairs = json.loads((kit.alice / 'scripts/numeric_ctrl/config.json').read_bytes(), object_pairs_hook=list)
+    delivered = sanitize(files, owner_home=tmp_path, extra_secrets=('3.5',), allow_secret_placeholder_replace=True)
+    delivered_pairs = json.loads(delivered['config.json'], object_pairs_hook=list)
     assert delivered_pairs == [
         ('n', '<REDACTED_SECRET>'),
         ('safe', 42),
@@ -2502,7 +2360,7 @@ def test_registered_numeric_value_root_array_duplicates_placeholders_and_binary(
         ('no', False),
         ('none', None),
     ]
-    assert (kit.alice / 'scripts/numeric_ctrl/blob.bin').read_bytes() == raw_bin
+    assert delivered['blob.bin'] == raw_bin
 
     ScriptStore(kit.main).save_script(AssetDescriptor('numeric_safe', 'script', 'Numeric safe'), 'print("ok")\n')
     safe_doc = b'{"safe":42,"v":4.50,"tpl":"${MY_SECRET}","ok":true,"no":false,"none":null}'
@@ -2514,65 +2372,7 @@ def test_registered_numeric_value_root_array_duplicates_placeholders_and_binary(
     assert (kit.alice / 'scripts/numeric_safe/blob.bin').read_bytes() == raw_bin
 
 
-@pytest.mark.parametrize('registered,encoded', [
-    (31337, b'{"n":31337.0}'),
-    (31337, b'{"n":313370e-1}'),
-    (31337.0, b'{"n":31337}'),
-])
-def test_numeric_equivalence_rejected_before_publication(kit, registered, encoded):
-    import json
-
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-    from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
-
-    ds = DatasourceStore(kit.main)
-    item = ds.save_datasource(
-        {'datasource_id': 'numeric-check', 'kind': 'http', 'title': 'Numeric fixture'},
-        credential_values={'value': registered},
-    )
-    stored = ds.resolve_secret(item['credential_ref'])['value']
-    assert json.loads(encoded)['n'] == stored
-    ScriptStore(kit.main).save_script(
-        AssetDescriptor('numeric_copy', 'script', 'Numeric fixture'), 'print("ok")\n'
-    )
-    (kit.main / 'scripts/numeric_copy/config.json').write_bytes(encoded)
-    with pytest.raises(AssetDeliveryError) as error:
-        kit.service.send_bundle('local/main', 'local/alice', 'script', 'numeric_copy')
-    assert error.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    assert '31337' not in str(error.value.to_dict())
-    assert kit.service.list_inbox('local/alice')['deliveries'] == []
-
-
-@pytest.mark.parametrize('registered,encoded', [
-    (31337, b'{"n":31337.0}'),
-    (31337, b'{"n":313370e-1}'),
-    (31337.0, b'{"n":31337}'),
-])
-def test_numeric_equivalence_replaced_before_acceptance(kit, registered, encoded):
-    import json
-
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    ds = DatasourceStore(kit.main)
-    ds.save_datasource(
-        {'datasource_id': 'numeric-check', 'kind': 'http', 'title': 'Numeric fixture'},
-        credential_values={'value': registered},
-    )
-    ScriptStore(kit.main).save_script(
-        AssetDescriptor('numeric_copy', 'script', 'Numeric fixture'), 'print("ok")\n'
-    )
-    (kit.main / 'scripts/numeric_copy/config.json').write_bytes(encoded)
-    sent = kit.service.send_bundle(
-        'local/main', 'local/alice', 'script', 'numeric_copy',
-        allow_secret_placeholder_replace=True,
-    )
-    assert kit.service.accept_delivery('local/alice', sent['delivery_id'])['status'] == 'accepted'
-    delivered = json.loads((kit.alice / 'scripts/numeric_copy/config.json').read_bytes())
-    assert delivered == {'n': '<REDACTED_SECRET>'}
-
-
 def test_unrelated_large_integer_and_boolean_values_remain_unchanged(kit, sanitize, tmp_path):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 
     raw = b'{"n":9007199254740993,"enabled":true,"absent":null}'
     result = sanitize(
@@ -2582,10 +2382,6 @@ def test_unrelated_large_integer_and_boolean_values_remain_unchanged(kit, saniti
     )
     assert result['config.json'] == raw
 
-    DatasourceStore(kit.main).save_datasource(
-        {'datasource_id': 'large-int-check', 'kind': 'http', 'title': 'Large int fixture'},
-        credential_values={'value': 9007199254740992},
-    )
     ScriptStore(kit.main).save_script(
         AssetDescriptor('large_int_safe', 'script', 'Large int fixture'), 'print("ok")\n'
     )
@@ -2595,10 +2391,9 @@ def test_unrelated_large_integer_and_boolean_values_remain_unchanged(kit, saniti
     assert (kit.alice / 'scripts/large_int_safe/config.json').read_bytes() == raw
 
 
-def test_current_same_type_numeric_equivalence_is_preserved(kit, sanitize, tmp_path):
+def test_current_same_type_numeric_equivalence_is_preserved(sanitize, tmp_path):
     import json
 
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
     from agent_py_agent.agent.assets.delivery_contracts import AssetDeliveryError
 
     raw = b'{"n":35e-1,"safe":17}'
@@ -2609,24 +2404,3 @@ def test_current_same_type_numeric_equivalence_is_preserved(kit, sanitize, tmp_p
         allow_secret_placeholder_replace=True,
     )
     assert json.loads(result['config.json']) == {'n': '<REDACTED_SECRET>', 'safe': 17}
-
-    DatasourceStore(kit.main).save_datasource(
-        {'datasource_id': 'same-type-check', 'kind': 'http', 'title': 'Float fixture'},
-        credential_values={'value': 3.5},
-    )
-    ScriptStore(kit.main).save_script(
-        AssetDescriptor('same_type_float', 'script', 'Float fixture'), 'print("ok")\n'
-    )
-    (kit.main / 'scripts/same_type_float/config.json').write_bytes(raw)
-    with pytest.raises(AssetDeliveryError) as exc_info:
-        kit.service.send_bundle('local/main', 'local/alice', 'script', 'same_type_float')
-    assert exc_info.value.error_code == 'ASSET_DELIVERY_SECRET_DETECTED'
-    sent = kit.service.send_bundle(
-        'local/main', 'local/alice', 'script', 'same_type_float',
-        allow_secret_placeholder_replace=True,
-    )
-    assert kit.service.accept_delivery('local/alice', sent['delivery_id'])['status'] == 'accepted'
-    assert json.loads((kit.alice / 'scripts/same_type_float/config.json').read_bytes()) == {
-        'n': '<REDACTED_SECRET>',
-        'safe': 17,
-    }

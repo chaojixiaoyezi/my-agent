@@ -11,9 +11,8 @@ from decimal import Decimal, InvalidOperation
 from itertools import islice
 from pathlib import Path
 
-from ..common.log_redaction import credential_echo_variants, redact_sensitive_text
-from ..common.nofollow_fs import list_names_beneath, read_bytes_beneath
-from .delivery_contracts import MAX_BUNDLE_BYTES, AssetDeliveryError
+from ..common.log_redaction import redact_sensitive_text
+from .delivery_contracts import AssetDeliveryError
 
 _SECRET_KEYS = frozenset(('secret', 'token', 'password', 'passwd', 'pwd', 'passphrase', 'pass_phrase',
     'apikey', 'api_key', 'access_key', 'access_token', 'refresh_token', 'client_secret',
@@ -37,8 +36,6 @@ _PATTERNS = (
 _PLACEHOLDER = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*\}|<[A-Za-z_][A-Za-z0-9_.-]*>|\bYOUR_[A-Za-z0-9_]+|\bCHANGE_ME\b|\*\*\*REDACTED\*\*\*', re.I)
 _ENV_REFERENCE = re.compile(
     r'''\$[A-Za-z_][A-Za-z0-9_]*|env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\[[ \t]*(?P<bracket>["'])[A-Za-z_][A-Za-z0-9_]*(?P=bracket)[ \t]*\])?|(?:os\.environ\.get|os\.getenv|env\.get)\([ \t]*(?P<call>["'])[A-Za-z_][A-Za-z0-9_]*(?P=call)[ \t]*\)''')
-_SECRET_METADATA = frozenset({'schema_version', 'credential_ref', 'datasource_id',
-    'updated_at', 'created_at', 'kind', 'driver'})
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 _NUMERIC_SECRET = re.compile(r'-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 _JSON_UNQUOTED_SCALAR = re.compile(
@@ -59,44 +56,6 @@ def _sensitive_key(key):
     if normalized == 'base_workflow_pin':
         return False
     return any(normalized == word or normalized.endswith('_' + word) for word in _SECRET_KEYS)
-
-
-# LLM: 只遍历已由本Owner凭据读口认证的内存值；元数据整支排除，任意非空字符串均作为秘密而不按长度猜测。
-# 函数用途: 从嵌套凭据字典和列表提取待拦截字面值，不记录键名或明文。
-def _secret_strings(value):
-    pending, result = [value], set()
-    while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            pending.extend(child for key, child in item.items() if key not in _SECRET_METADATA)
-        elif isinstance(item, list):
-            pending.extend(item)
-        elif isinstance(item, str) and item:
-            result.add(item)
-        elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
-            result.add(str(item))
-    return result
-
-
-# LLM: 本Owner目录逐叶nofollow有界读取；原Vault解密只读且须先认证，不创建主密钥；坏库失败关闭且不暴露异常正文。
-# 函数用途: 将已配置明文或认证密文中的真实秘密留在本次内存扫描，不复制凭据库到包裹。
-def datasource_secret_values(owner_home):
-    from .datasource_store import _unseal_secret
-
-    home, result = Path(owner_home).absolute(), set()
-    parts = ('data', 'datasource_secrets')
-    try:
-        for name in list_names_beneath(home, parts):
-            if not name.endswith('.json'):
-                continue
-            raw = read_bytes_beneath(home, (*parts, name), max_bytes=MAX_BUNDLE_BYTES, require_dir_fd=True)
-            if raw is None:
-                raise ValueError('credential changed during scan')
-            data = json.loads(raw)
-            result.update(_secret_strings(_unseal_secret(home, data) if isinstance(data, dict) else data))
-    except (OSError, ValueError, TypeError, RecursionError):
-        raise AssetDeliveryError('ASSET_DELIVERY_SECRET_SCAN_FAILED', '已配置秘密无法安全读取，投递已停止') from None
-    return credential_echo_variants(result, include_whitespace=True)
 
 
 # LLM: 只豁免完整单行模板/变量引用；续行、拼接及字面量默认值不因变量前缀放行，布尔/空值仍仅限未引用值。

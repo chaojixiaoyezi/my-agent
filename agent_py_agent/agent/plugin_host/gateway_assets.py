@@ -284,7 +284,6 @@ def execute_registered_asset(
         inputs=None,
         *,
         timeout_seconds: int | float | None = None,
-        override_data_sources=None,
         network_access: bool | None = None,
     ):
         try:
@@ -301,7 +300,6 @@ def execute_registered_asset(
                     script_id,
                     inputs=inputs,
                     timeout_seconds=eff_timeout,
-                    override_data_sources=override_data_sources,
                     network_access=False,
                 )
             fence.check()

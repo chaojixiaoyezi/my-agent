@@ -190,7 +190,6 @@ V13_DEFS = {
                 "type": "string",
                 "enum": [
                     "llm_configured",
-                    "connector_added",
                     "space_created",
                     "sample_data_loaded",
                     "first_rule_enabled",
@@ -868,7 +867,6 @@ _ACTION_CONTRACTS = (
             {
                 "completed_steps": {"type": "array", "items": text(64, minimum=1), "maxItems": 10},
                 "steps": {"type": "array", "items": {"$ref": "#/$defs/V13OnboardingStep"}, "maxItems": 10},
-                "has_connectors": {"type": "boolean"},
                 "has_llm": {"type": "boolean"},
                 "sample_data_loaded": {"type": "boolean"},
                 "coverage": {"$ref": "#/$defs/Coverage"},

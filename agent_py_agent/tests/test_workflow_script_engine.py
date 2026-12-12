@@ -48,7 +48,6 @@ def step(step_id='collect', **options):
             'script_id': '' if options.get('mode') == 'llm_skill_analysis' else 'collect', **options}
 
 
-# LLM: 测试真实 stdin、环境数据源与输出合同，防止数据源被写死。
 # 函数用途: 验证正常脚本没有任何模型依赖，且输入和配置确实传到子进程。
 def test_script_inputs_sources_and_timing(tmp_path, monkeypatch):
     monkeypatch.setenv('HOST_API_SECRET', 'must-not-inherit')
@@ -56,13 +55,13 @@ def test_script_inputs_sources_and_timing(tmp_path, monkeypatch):
 inputs = json.load(sys.stdin)
 assert inputs == json.loads(os.environ['MY_AGENT_SCRIPT_INPUT_JSON'])
 assert 'HOST_API_SECRET' not in os.environ
-print(json.dumps({'value': inputs['number'], 'sources': json.loads(os.environ['MY_AGENT_DATA_SOURCES_JSON'])}))
+print(json.dumps({'value': inputs['number'], 'sources': os.environ.get('MY_AGENT_DATA_SOURCES_JSON')}))
 ''')
     result = ScriptRunner(tmp_path).run_script('collect', {'number': 7})
     assert result is not None
     assert result.ok and not result.needs_repair
     assert result.output_data['value'] == 7
-    assert result.output_data['sources'][0]['query_scope'] == {'active_appnames': ['A', 'B']}
+    assert result.output_data['sources'] is None
     assert result.exit_code == 0 and result.error_code == ''
     assert result.started_at <= result.ended_at and result.duration_ms >= 0
 
@@ -84,7 +83,7 @@ def test_script_failures_are_repairable(tmp_path, code, error):
     assert result.error_code == error
     assert result.escalation_context['script_id'] == 'collect'
     assert result.escalation_context['inputs'] == {'task': 'sample'}
-    assert result.escalation_context['data_sources'][0]['query_scope']['active_appnames'] == ['A', 'B']
+    assert 'data_sources' not in result.escalation_context
     assert result.escalation_context['error_code'] == error
     assert result.escalation_context['exit_code'] == result.exit_code
     assert result.escalation_context['stderr_preview'] == result.stderr_preview
@@ -149,9 +148,7 @@ def test_escalated_recovery_and_dynamic_skill_merge(tmp_path):
     # LLM: 模拟技能解析器，断言传入资产配置而非硬编码来源。
     # 函数用途: 返回含重复项的动态技能列表以验证去重。
     def resolve(spec, context):
-        sources = context.data_sources
         assert tuple(spec.skill_ids) == ('static',) and tuple(spec.skill_tags) == ('security',)
-        assert sources[0]['query_scope'] == {'active_appnames': ['A', 'B']}
         return ['static', 'dynamic', 'static']
     # LLM: 只消费输入副本，校验分析器实际拿到恢复数据。
     # 函数用途: 返回结构化分析结果。
@@ -171,15 +168,14 @@ def test_escalated_recovery_and_dynamic_skill_merge(tmp_path):
     assert (folder / 'main.py').read_text() == 'raise RuntimeError("upstream failed")'
 
 
-# LLM: 真实失败账本经补丁入口恢复，旧query_health留作诊断，不能再次阻断后续分析。
+# LLM: 真实失败账本经补丁入口恢复，原失败留作诊断，不能再次阻断后续分析。
 # 函数用途: 验证进程重建后的输出补丁能推进分析且不重跑或改写失败脚本。
-def test_patched_resume_before_analysis_ignores_failed_query_health(tmp_path):
+def test_patched_resume_before_analysis_preserves_failure_history(tmp_path):
     folder = script(tmp_path, 'raise SystemExit(4)')
     first = WorkflowEngine(tmp_path).run_workflow(workflow(
         step(), step('judge', mode='llm_skill_analysis',
                      inputs_map={'value': {'step_id': 'collect', 'key': 'value'}})))
     assert first.status == 'paused_for_resume' and first.failed_step_id == 'collect'
-    assert first.steps[0].escalation_result['query_health']['analysis_blocked'] is True
     calls = []
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills:
                             calls.append(context.prior_outputs) or {'decision': 'repaired'})
@@ -208,27 +204,6 @@ def test_hybrid_recovery_runs_own_analysis(tmp_path):
     assert run.status == 'succeeded' and run.final_output == {'analyzed': True}
     assert calls == [{'collect': {'value': 9}}]
     assert run.steps[0].escalation_result['recovered'] is True
-
-
-# LLM: 只有合同校验后的成功状态与严格True组成恢复事实，不能把成功空查询或失败恢复声明当有效数据。
-# 函数用途: 成对验证成功恢复放行和未恢复、错误标记、非成功状态继续阻断。
-@pytest.mark.parametrize('status,recovered,blocked', [
-    ('succeeded', True, False), ('escalated_recovered', True, False),
-    ('succeeded', False, True), ('succeeded', 1, True), ('succeeded', 'true', True),
-    ('escalated_recovered', False, True), ('failed', True, True),
-    ('paused_for_resume', True, True), ('running', True, True),
-])
-def test_analysis_gate_requires_validated_recovery(status, recovered, blocked):
-    from agent_py_agent.agent.workflows.analysis_gate import blocked_inputs
-
-    health = {'analysis_blocked': True, 'block_reason': 'source_error'}
-    upstream = StepExecutionRecord('collect', 'collect', 'deterministic_script', status, 0, 0, 0, False,
-                                   escalation_result={'query_health': health, 'recovered': recovered})
-    own = StepExecutionRecord('judge', 'judge', 'llm_skill_analysis', 'running', 0, 0, 0, False)
-    before = json.dumps(asdict(upstream), sort_keys=True)
-    spec = {'inputs_map': {'value': {'step_id': 'collect', 'key': 'value'}}}
-    assert blocked_inputs(spec, [upstream], own) == ([('collect', health)] if blocked else [])
-    assert json.dumps(asdict(upstream), sort_keys=True) == before
 
 
 # LLM: 失败后重建引擎模拟进程重启；前步计数器不得再次增长。
@@ -300,10 +275,8 @@ def test_run_store_round_trip_filtering_and_defaults(tmp_path):
     assert WorkflowRunRecord('r3', 'w', 'a', 'm', 'pending', 0, 0, 0).inputs == {}
 
 
-# LLM: 单次源覆盖只改变子进程输入，不得改写 script.json。
-# 函数用途: 验证覆盖与数据源热更新独立于脚本代码。
-def test_source_override_is_ephemeral_and_nested_descriptor_supported(tmp_path, monkeypatch):
-    folder = script(tmp_path, 'import os,json; print(json.dumps({"value": json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])}))')
+def test_legacy_nested_descriptor_is_inert(tmp_path, monkeypatch):
+    folder = script(tmp_path, 'import os,json; print(json.dumps({"value": os.environ.get("MY_AGENT_DATA_SOURCES_JSON")}))')
     original = json.loads((folder / 'script.json').read_text())
     runtime = {key: original.pop(key) for key in ('entrypoint', 'interpreter', 'timeout_seconds')}
     from agent_py_agent.agent.assets.script_store import ScriptStore
@@ -311,8 +284,7 @@ def test_source_override_is_ephemeral_and_nested_descriptor_supported(tmp_path, 
     monkeypatch.setattr(ScriptStore, 'get_script', lambda *args: None)
     before = (folder / 'meta.json').read_bytes()
     runner = ScriptRunner(tmp_path)
-    assert runner.run_script('collect', override_data_sources={'active_appnames': ['C']}).output_data['value'] == {'active_appnames': ['C']}
-    assert runner.run_script('collect').output_data['value'][0]['query_scope'] == {'active_appnames': ['A', 'B']}
+    assert runner.run_script('collect').output_data['value'] is None
     assert (folder / 'meta.json').read_bytes() == before
 
 
@@ -578,36 +550,6 @@ print(json.dumps({'value': 'x' * 6000, 'text': '[' * 200 + '"'}))
     assert result.ok and result.output_data['value'] == 'x' * 6000
     assert result.output_data['text'] == '[' * 200 + '"'
     assert len(result.stdout_preview) == 4096
-
-
-# LLM: 直接使用同批资产模块写出的权威格式，只在 pytest 临时 Owner 内执行无害脚本。
-# 函数用途: 验证真实资产存储到工作流执行的接口，以及源配置热更新无需改代码。
-def test_real_asset_store_to_engine_and_hot_sources(tmp_path):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec, IOContract
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
-
-    scripts = ScriptStore(tmp_path)
-    sources = (DataSourceSpec('logs', 'logging', {'active_appnames': ['A', 'B']}),)
-    descriptor = AssetDescriptor('collect', 'script', '采集', owner_id='alice',
-                                 data_sources=sources, io_contract=IOContract(outputs=('value',)))
-    code = '''import json,os
-sources=json.loads(os.environ['MY_AGENT_DATA_SOURCES_JSON'])
-print(json.dumps({'value':len(sources[0]['query_scope']['active_appnames'])}))
-'''
-    scripts.save_script(descriptor, code)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报', owner_id='alice'),
-                                    (WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect'),))
-    WorkflowStore(tmp_path).save_workflow(definition)
-    engine = WorkflowEngine(tmp_path)
-    assert engine.run_workflow('daily', owner_id='alice').final_output == {'value': 2}
-    scripts.update_data_sources('collect', 'logs', query_scope={'active_appnames': ['A', 'B', 'C']})
-    assert engine.run_workflow(definition, owner_id='alice').final_output == {'value': 3}
-    assert scripts.get_script('collect')['code'] == code
 
 
 # LLM: 模拟真实脚本退出后的清理拒绝，不能让次级异常覆盖原失败或被吞成成功。
@@ -967,7 +909,7 @@ def test_repair_guide_and_patched_resume(tmp_path):
     guide = run.steps[0].escalation_result['repair_guide']
     assert (guide['failed_step_id'], guide['script_id'], guide['error_code']) == ('collect', 'collect', 'SCRIPT_EXIT_NONZERO')
     assert guide['io_contract']['outputs'] == ['value']
-    assert tuple(guide['resume_options']) == ('patched_step_output', 'updated_data_sources', 'rerun_from_step')
+    assert tuple(guide['resume_options']) == ('patched_step_output', 'rerun_from_step')
     before = engine.store.load_run(run.workflow_run_id)
     with pytest.raises(ValueError, match='修复输出不符合脚本契约: SCRIPT_MISSING_OUTPUT_KEYS'):
         engine.resume_workflow_run(run.workflow_run_id, patched_step_output={})
@@ -983,28 +925,9 @@ def test_repair_guide_and_patched_resume(tmp_path):
     assert (folder / 'main.py').read_text() == 'raise SystemExit(4)'
 
 
-# LLM: 更新只属于同一运行的冻结定义，不改资产；空容器也表示显式清空，不可被truthiness吞掉。
-# 函数用途: 验证字典及列表数据源覆盖会跨引擎重建保留且真实传入脚本。
-@pytest.mark.parametrize('sources', [{'active': ['new']}, [], {}])
-def test_resume_sources_survive_restart_and_clear(tmp_path, sources):
-    script(tmp_path, 'import json,os;print(json.dumps({"value":json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])}))')
-    definition = workflow(step(), step('broken', script_id='missing'))
-    engine = WorkflowEngine(tmp_path)
-    first = engine.run_workflow(definition)
-    changed = engine.resume_workflow_run(first.workflow_run_id, 'collect', updated_data_sources=sources)
-    assert changed.steps[0].output_snapshot == {'value': sources}
-    snapshot = json.loads((engine.store.run_dir(first.workflow_run_id) / 'workflow_snapshot.json').read_text())
-    assert snapshot['descriptor']['data_sources'] == sources
-    assert engine.store.load_workflow_snapshot(first.workflow_run_id)['descriptor']['data_sources'] == sources
-    again = WorkflowEngine(tmp_path).resume_workflow_run(first.workflow_run_id, 'collect')
-    assert again.steps[0].output_snapshot == {'value': sources}
-    assert 'data_sources' not in definition['descriptor']
-
-
 # LLM: 参数非法时不发布运行或冻结快照变更，避免补丁验证之前先改数据源。
 # 函数用途: 覆盖恢复参数类型与非法合同的无副作用拒绝。
-@pytest.mark.parametrize('options', [{'patched_step_output': []}, {'updated_data_sources': '[]'},
-    {'patched_step_output': {}, 'updated_data_sources': {'new': True}}])
+@pytest.mark.parametrize('options', [{'patched_step_output': []}, {'patched_step_output': {}}])
 def test_invalid_repair_does_not_change_run(tmp_path, options):
     script(tmp_path, 'raise SystemExit(4)')
     engine = WorkflowEngine(tmp_path)

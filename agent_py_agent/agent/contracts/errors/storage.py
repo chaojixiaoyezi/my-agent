@@ -1,4 +1,4 @@
-"""文件、产物、数据源、持久化和版本迁移。"""
+"""文件、产物、持久化和版本迁移。"""
 
 from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, error_entries_with_hint, error_entry
@@ -80,14 +80,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "依赖回放门未通过，晋升被拒绝；查看准确回放结果并修复原资产，不绕过验证门或自动发布未验证版本。",
     ),
     *(error_entry(
-        code, "contract",
-        RecoveryAction.CHANGE_STRATEGY,
-        "原参数或能力声明不满足合同；核对结构化错误及准确schema，修正后沿原入口提交，不删约束、改身份或盲目重试。",
-    )
-      for code in (
-        "DATASOURCE_DRIVER_UNSUPPORTED",
-    )),
-    *(error_entry(
         code, "state",
         RecoveryAction.CHANGE_STRATEGY,
         "原状态、版本或目标与当前请求不一致；读取准确记录并保留已有执行事实，修正后由原入口继续，不补造状态或重放旧控制。",
@@ -95,26 +87,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
       for code in (
         "ASSET_REVISION_CONFLICT",
     )),
-    *(error_entry(
-        code, "execution",
-        RecoveryAction.MANUAL_REVIEW,
-        "原执行、投递、写入或退出结果需要核实；沿准确调用读取原回执及实际状态，确认前不重放、补写成功或擅自释放资源。",
-    )
-      for code in (
-        "DATASOURCE_MIGRATION_COMMIT_UNCERTAIN",
-    )),
     error_entry(
         'ASSET_DELIVERY_FAILED', 'execution', RecoveryAction.MANUAL_REVIEW,
         '投递工具执行异常。只读查询可稍后再查一次；写动作先核对接收方的 asset_delivery(action="inbox")、目标启用状态或屏蔽名单。未确认前勿重发或重复变更。',
     ),
-    *(error_entry(
-        code, "state",
-        RecoveryAction.REPORT_BLOCKER,
-        "原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
-    )
-      for code in (
-        "DATASOURCE_SCHEMA_FAILED",
-    )),
     error_entry(
         "FILE_SNAPSHOT_STALE", "state",
         RecoveryAction.CHANGE_STRATEGY,
@@ -125,11 +101,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "ASSET_DEPENDENCY_MISSING", "state",
         RecoveryAction.CHANGE_STRATEGY,
         "核对原资产及缺失依赖的准确引用，在原授权范围修复依赖后再执行；不补造资产、不绕过依赖门或盲目重放。",
-    ),
-    error_entry(
-        "DATASOURCE_CONNECT_FAILED", "tool",
-        RecoveryAction.CHANGE_STRATEGY,
-        "数据源检查连接失败；查看原检查的异常类型及连接配置，修复后显式复查，不把失败当空数据、不换他人凭据或重放业务写入。",
     ),
     error_entry(
         "WORKSPACE_CONTROL_INVALID", "contract",
@@ -608,11 +579,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '资产含疑似明文秘密，打包受阻。按脱敏定位移除秘密；本人同意替换时，用原资产参数加 allow_secret_placeholder_replace=true 重新 preview。仍拒绝时修正源资产，勿带明文发送。',
     ),
     error_entry(
-        'ASSET_DELIVERY_SECRET_SCAN_FAILED', 'acceptance',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
-    ),
-    error_entry(
         'ASSET_DENIED', 'permission',
         RecoveryAction.REQUEST_PERMISSION,
         '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
@@ -671,215 +637,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
     error_entry(
-        'DATASOURCE_BINDING_CHANGED', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
-        'DATASOURCE_CONTRACT_ID_CONFLICT', 'contract',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
-        'DATASOURCE_CORRUPT_RECORD', 'storage',
-        RecoveryAction.RECOVER_FROM_CHECKPOINT,
-        '检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
-    ),
-    *error_entries_with_hint(
-        (
-            'DATASOURCE_DRIVER_IMPORT_FAILED',
-            'DATASOURCE_DRIVER_VALIDATION_ONLY',
-        ),
-        'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
-    ),
-    error_entry(
-        'DATASOURCE_EMPTY', 'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_GATE_BUSY', 'transient',
-        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
-        '相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
-        retryable=True,
-    ),
-    error_entry(
-        'DATASOURCE_HOST_REQUIRED', 'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_INVALID_CONTRACT', 'contract',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_INVALID_HTTP_ENDPOINT', 'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_INVALID_JSON', 'contract',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    *error_entries_with_hint(
-        (
-            'DATASOURCE_INVALID_MIGRATION_MODE',
-            'DATASOURCE_INVALID_MIGRATION_TRANSITION',
-            'DATASOURCE_INVALID_REVISION',
-            'DATASOURCE_INVALID_RUNTIME_MANIFEST',
-            'DATASOURCE_INVALID_SECRET',
-            'DATASOURCE_INVALID_SPEC',
-            'DATASOURCE_LOCAL_DATA_MIGRATION_REQUIRED',
-        ),
-        'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_MIGRATION_CONTENT_CHANGED', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
-        'DATASOURCE_MIGRATION_FAILED', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
-    ),
-    error_entry(
-        'DATASOURCE_MIGRATION_NOT_SWITCHABLE', 'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    error_entry(
-        'DATASOURCE_MIGRATION_SCOPE_MISMATCH', 'source',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
-    ),
-    error_entry(
-        'DATASOURCE_MIGRATION_SOURCE_SCOPE_CHANGED', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    *error_entries_with_hint(
-        (
-            'DATASOURCE_MIGRATION_SOURCE_UNSUPPORTED',
-            'DATASOURCE_MIGRATION_TARGET_UNSUPPORTED',
-        ),
-        'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_MIGRATION_VALIDATION_FAILED', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
-    ),
-    error_entry(
-        'DATASOURCE_MISSING', 'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
-    ),
-    error_entry(
-        'DATASOURCE_NOT_FOUND', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
-        'DATASOURCE_PATH_OUTSIDE_SCOPE', 'path',
-        RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
-        '路径范围校验未通过；操作未执行或已安全中止，请修正为允许写根内的规范路径后重新调用。',
-    ),
-    error_entry(
-        'DATASOURCE_PRIVATE_HTTP_HOST', 'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    error_entry(
-        'DATASOURCE_PYTHON_RUNTIME_REQUIRED', 'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_RECORD_IDENTITY_MISMATCH', 'authorization',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
-    ),
-    *error_entries_with_hint(
-        (
-            'DATASOURCE_REVISION_CONFLICT',
-            'DATASOURCE_RUNTIME_ID_MISMATCH',
-        ),
-        'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
-        'DATASOURCE_SCOPE_MISMATCH', 'source',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
-    ),
-    error_entry(
-        'DATASOURCE_SECRET_CONFLICT', 'source',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    error_entry(
         'DATASOURCE_SQLITE_PATH_REPLACED', 'path',
         RecoveryAction.REPORT_BLOCKER,
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    *error_entries_with_hint(
-        (
-            'DATASOURCE_SQL_DRIVER_UNSUPPORTED',
-            'DATASOURCE_SQL_INVALID_PARAMS',
-            'DATASOURCE_SQL_REQUIRED',
-        ),
-        'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_SQL_SCOPE_VIOLATION', 'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    error_entry(
-        'DATASOURCE_TABLE_NOT_ALLOWED', 'permission',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
-    ),
-    error_entry(
-        'DATASOURCE_UNSAFE_DATABASE_PATH', 'path',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    *error_entries_with_hint(
-        (
-            'DATASOURCE_UNSAFE_OWNER',
-            'DATASOURCE_UNSAFE_WORKSPACE',
-        ),
-        'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    error_entry(
-        'DATASOURCE_VAULT_CORRUPTED', 'storage',
-        RecoveryAction.RECOVER_FROM_CHECKPOINT,
-        '检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
-    ),
-    error_entry(
-        'DATASOURCE_WORKSPACE_REQUIRED', 'source',
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    error_entry(
-        'DATASOURCE_WRITER_GATE_UNAVAILABLE', 'source',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
     error_entry(
         'DIRECTORY_CHANGED_DURING_READ', 'runtime',
@@ -997,11 +757,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.RETRY_AFTER_BACKOFF,
         "旧资产目录未通过当前来源代次核验，读取没有写入。等待新目录发布，或通过资产工具按原引用核实。",
         retryable=True,
-    ),
-    error_entry(
-        "DATASOURCE_SQL_RESULT_LIMIT", "resource",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "查询超出行数、字节或时限预算。按 reason 缩小 SQL 范围，只读行数或字节超限可按 continuation 使用 query_sql_pages。",
     ),
     error_entry(
         "REVISION_CHANGED", "state",

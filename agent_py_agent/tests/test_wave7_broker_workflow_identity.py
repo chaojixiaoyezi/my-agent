@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.revision_history import blob_get, latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
@@ -29,9 +29,9 @@ def api(module, name):
 
 # LLM: 正式Store写合成脚本，不依赖真实用户目录或模型服务。
 # 函数用途: 建立一条可带源绑定的脚本。
-def save_script(home, name='collect', sources=(), code='print("{\\"value\\": 1}")', **options):
+def save_script(home, name='collect', code='print("{\\"value\\": 1}")', **options):
     return ScriptStore(home, workspace_root=options.pop('workspace_root', None)).save_script(
-        AssetDescriptor(name, 'script', '采集', summary='汇总', data_sources=tuple(sources)), code, **options)
+        AssetDescriptor(name, 'script', '采集', summary='汇总'), code, **options)
 
 
 # LLM: 只删除测试Owner已存在的准确历史blob，并核对删除前后；不影响当前发布的脚本。
@@ -43,76 +43,16 @@ def remove_history_code(home, sha):
     assert blob_get(home, sha) is None
 
 
-# LLM: 源名称写在options而非扩展AssetDescriptor；文件只位于测试Owner。
-# 函数用途: 登记一个真实本地日志数据源。
-def file_source(home, name='traffic', content='record\n', **options):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-    home.mkdir(parents=True, exist_ok=True)
-    path = home / (name + '.log')
-    path.write_text(content)
-    DatasourceStore(home).save_datasource({'datasource_id': name, 'kind': 'file', 'title': name,
-        'options': {'path': str(path), 'device_name': 'fw-01', 'log_source_name': name + '.log', 'system': 'logs', **options}})
-    return DataSourceSpec(name, 'logs', query_scope={'device_name': 'fw-01', 'log_source_name': name + '.log'})
-
-
 # LLM: 公共展示固定字段不得回写正式描述符；普通工具无源不探测连接。
-# 函数用途: 验证get/list统一四字段且可继续更新摘要。
+# 函数用途: 验证get/list统一脚本名且可继续更新摘要。
 def test_script_fixed_fields_and_descriptor_roundtrip(tmp_path):
     row = save_script(tmp_path)
     assert row.get('script_name') == '采集'
-    assert row.get('device_name') == row.get('log_source_name') == ''
-    assert row['source_bindings'] == [] and row['source_check']['status'] == 'not_applicable'
     assert ScriptStore(tmp_path).list_scripts()[0]['script_name'] == '采集'
     raw = json.loads((tmp_path / 'scripts/collect/script.json').read_text())
     assert 'source_check' not in raw and 'script_name' not in raw
     ScriptStore(tmp_path).record_run_summary('collect', 'succeeded', 1)
     assert ScriptStore(tmp_path).get_script('collect')['runtime_summary']['run_count'] == 1
-
-
-# LLM: 断言实际差集和优先级，不把列表为空当作来源无数据。
-# 函数用途: 覆盖缺失、禁用、空文件、同设备新增及正常源。
-@pytest.mark.parametrize('state', ['ok', 'source_missing', 'disabled', 'source_empty', 'source_added'])
-def test_source_check_real_registry_and_file(tmp_path, state):
-    source = DataSourceSpec('absent', 'logs') if state == 'source_missing' else file_source(
-        tmp_path, content='' if state == 'source_empty' else 'record\n', enabled=state != 'disabled')
-    if state == 'source_added':
-        file_source(tmp_path, 'threat')
-    descriptor = AssetDescriptor('collect', 'script', '采集', data_sources=(source,))
-    bindings, check = api(runtime, 'evaluate_script_source_check')(tmp_path, descriptor)
-    assert bindings[0]['source_id'] == source.source_id
-    assert check['status'] == ('source_missing' if state == 'disabled' else state)
-    assert check['checked_at']
-    key = {'source_missing': 'missing_sources', 'disabled': 'missing_sources',
-           'source_empty': 'empty_sources', 'source_added': 'added_sources'}.get(state)
-    if key:
-        assert check[key]
-
-
-# LLM: SELECT由只读SDK执行，空结果不以SQLite文件非零大小掩盖。
-# 函数用途: 验证显式查询返回零行也会被识别为空源。
-def test_source_check_empty_sql_query(tmp_path):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-    path = tmp_path / 'events.sqlite'
-    with sqlite3.connect(path) as conn:
-        conn.execute('CREATE TABLE events(id INTEGER)')
-    DatasourceStore(tmp_path).save_datasource({'datasource_id': 'events', 'kind': 'sqlite', 'title': 'events', 'database_path': str(path)})
-    source = DataSourceSpec('events', 'sqlite', query_scope={'query': 'SELECT id FROM events'})
-    _, check = api(runtime, 'evaluate_script_source_check')(tmp_path, AssetDescriptor('s', 'script', 's', data_sources=(source,)))
-    assert check['status'] == 'source_empty' and check['empty_sources'][0]['source_id'] == 'events'
-
-
-# LLM: 缺源应在运行入口前拦截，持久告警不等于已送达外部IM。
-# 函数用途: 证明脚本失败不执行用户代码且告警包含准确源信息。
-def test_script_source_guard_stops_before_execution(tmp_path):
-    save_script(tmp_path, sources=(DataSourceSpec('missing', 'logs'),), code='raise AssertionError("must not run")')
-    tool = ScriptsTool(tmp_path)
-    result = tool.execute({'action': 'run', 'script_id': 'collect'})
-    assert not result.ok
-    data = json.loads(result.output)
-    assert data['error_code'] == 'DATASOURCE_MISSING' and data['started'] is False
-    assert data['source_check']['status'] == 'source_missing'
-    notices = [json.loads(line) for line in (tmp_path / 'workspace/runtime/notifications/im_alerts.jsonl').read_text().splitlines()]
-    assert notices[-1]['event_type'] == 'source_missing'
 
 
 # LLM: stale CAS必须保持原代码，错误码不能只埋在自由文本里。
@@ -195,25 +135,20 @@ def test_event_actor_fields_round_trip():
     assert data['actor_user_ref'] == 'feishu:ou_test' and data['actor_display_name'] == '测试用户'
 
 
-# LLM: R2将不可绕过的硬门限定于源缺失、空源和版本漂移；宿主显式策略不授予绕过权限。
+# LLM: R2将不可绕过的硬门限定于版本漂移；宿主显式策略不授予绕过权限。
 # 函数用途: 验证预检失败始终停在当前步，成功前缀及尾步状态准确。
 @pytest.mark.parametrize('policy', ['skip', 'escalate_to_agent'])
-@pytest.mark.parametrize('state,error', [('missing', 'DATASOURCE_MISSING'),
-    ('empty', 'DATASOURCE_EMPTY'), ('drift', 'SCRIPT_REVISION_DRIFT')])
-def test_workflow_script_hard_stop_cannot_skip_or_auto_recover(tmp_path, policy, state, error):
+def test_workflow_script_hard_stop_cannot_skip_or_auto_recover(tmp_path, policy):
     from agent_py_agent.agent.workflows.engine import WorkflowEngine
     from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    sources = (DataSourceSpec('missing', 'logs'),) if state == 'missing' else (
-        (file_source(tmp_path, content=''),) if state == 'empty' else ())
-    save_script(tmp_path, name='broken', sources=sources)
+    save_script(tmp_path, name='broken')
     frozen = latest_version(tmp_path, 'script', 'broken')
     calls = []
     # LLM: 前序分析后修改后续代码且准确历史不可用，漂移必须在runner前被拦截。
     # 函数用途: 为版本门构造确定性交错。
     def analyze(*_):
-        if state == 'drift':
-            save_script(tmp_path, name='broken', code='print("{}")')
-            remove_history_code(tmp_path, frozen['code_sha256'])
+        save_script(tmp_path, name='broken', code='print("{}")')
+        remove_history_code(tmp_path, frozen['code_sha256'])
         return {'prefix': True}
     engine = WorkflowEngine(tmp_path, analysis_handler=analyze,
         escalation_handler=lambda *args: calls.append(args) or {'recovered': True, 'output_data': {'value': 1}})
@@ -226,44 +161,7 @@ def test_workflow_script_hard_stop_cannot_skip_or_auto_recover(tmp_path, policy,
     assert run.status in ('failed', 'paused_for_resume')
     assert run.steps[0].output_snapshot == {'prefix': True} and run.steps[2].status == 'pending'
     assert run.breakpoint['step_id'] == 'broken' and run.breakpoint['step_index'] == 2
-    assert run.completed_steps == 1 and calls == [] and run.steps[1].error_code == error
-
-
-# LLM: 仅空登记表允许不含连接键的被动内联范围；并不授予SDK访问不存在连接的权限。
-# 函数用途: 验证旧参数源不再误报连接缺失。
-def test_r2_passive_inline_scope_without_registry(tmp_path):
-    source = DataSourceSpec('apps', 'logs', query_scope={'active_appnames': ['A', 'B']})
-    _, check = runtime.evaluate_script_source_check(tmp_path, AssetDescriptor('collect', 'script', '采集', data_sources=(source,)))
-    assert check['status'] == 'ok' and check['missing_sources'] == []
-
-
-# LLM: 空范围及任何显式连接/权限键都不属于被动参数，即使键值为空也不得回退。
-# 函数用途: 保护被动范围兼容规则的严格边界。
-@pytest.mark.parametrize('scope', [{}, *[{key: ''} for key in (
-    'device_name', 'log_source_name', 'path', 'file_path', 'database_path', 'query', 'sql', 'access')]])
-def test_r2_explicit_connection_scope_still_missing(tmp_path, scope):
-    source = DataSourceSpec('apps', 'logs', query_scope=scope)
-    _, check = runtime.evaluate_script_source_check(tmp_path, AssetDescriptor('collect', 'script', '采集', data_sources=(source,)))
-    assert check['status'] == 'source_missing'
-
-
-# LLM: 已有登记连接时，旧参数样式也不能掩盖删除或错配的源ID。
-# 函数用途: 验证兼容回退仅限全空的连接目录。
-def test_r2_passive_scope_with_other_registry_entry_still_missing(tmp_path):
-    file_source(tmp_path)
-    source = DataSourceSpec('apps', 'logs', query_scope={'active_appnames': ['A']})
-    _, check = runtime.evaluate_script_source_check(tmp_path, AssetDescriptor('collect', 'script', '采集', data_sources=(source,)))
-    assert check['status'] == 'source_missing' and check['missing_sources'][0]['source_id'] == 'apps'
-
-
-# LLM: 环境覆盖不扩大SDK授权；显式空列表/字典只清除本次健康预检声明，不能落盘改描述符。
-# 函数用途: 验证空覆盖与旧被动dict不再沿用缺失的原源。
-@pytest.mark.parametrize('overrides', [[], {}, {'active': ['new']}])
-def test_r2_explicit_passive_override_clears_preflight(tmp_path, overrides):
-    row = save_script(tmp_path, sources=(DataSourceSpec('missing', 'logs'),))
-    check = runtime._execution_source_check(tmp_path, row, overrides, None)
-    assert check['status'] == 'not_applicable' and check['missing_sources'] == []
-    assert ScriptStore(tmp_path).get_script('collect')['source_check']['status'] == 'source_missing'
+    assert run.completed_steps == 1 and calls == [] and run.steps[1].error_code == 'SCRIPT_REVISION_DRIFT'
 
 
 # LLM: 默认引擎不能把真实运行失败或缺输出当成功；错误需要保留具体修复指引。
@@ -306,31 +204,6 @@ def test_r2_runtime_errors_obey_explicit_policy(tmp_path, policy):
     assert result.steps[0].status == 'succeeded' and result.steps[0].output_snapshot == {'value': 1}
     assert result.steps[1].status == ('skipped' if policy == 'skip' else 'succeeded')
     assert calls == ([] if policy == 'skip' else [True])
-
-
-# LLM: 默认分析依赖全部前序步骤；运行失败即便被skip也不得触发模型，暂停事实必须落盘。
-# 函数用途: 区分跳过故障与批准缺失数据分析，保留查询健康门的负向对照。
-def test_skipped_query_failure_still_blocks_dependent_analysis(tmp_path):
-    """skip只处理故障步骤，不能把未取得的数据交给模型分析。"""
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-
-    save_script(tmp_path, code='raise RuntimeError("broken")')
-    calls = []
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *_: calls.append(True) or {'done': True})
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect', on_error='skip'),
-        WorkflowStepSpec('tail', '依赖失败数据', 'llm_skill_analysis')))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'paused_for_resume' and calls == []
-    assert result.steps[0].status == 'skipped' and result.steps[0].error_code == 'SCRIPT_EXIT_NONZERO'
-    assert result.steps[0].escalation_result['query_health']['analysis_blocked'] is True
-    assert result.steps[1].error_code == 'ANALYSIS_BLOCKED_NO_DATA'
-    assert result.steps[1].llm_involved is False
-    assert result.breakpoint['step_id'] == 'tail'
-    persisted = engine.store.load_run(result.workflow_run_id)
-    assert persisted.steps[1].to_dict() == result.steps[1].to_dict()
 
 
 # LLM: 最后一步保持真实输出；显式类型合同可由成功前序步骤满足，不合并跳过或失败步骤。
@@ -400,7 +273,7 @@ def test_r2_sdk_preload_does_not_eagerly_import_engine():
     from pathlib import Path
     code = '''import sys
 sys.path.insert(0, ROOT)
-import agent_py_agent.runtime_sdk
+import agent_py_agent.agent.workflows.runtime_sdk
 assert 'agent_py_agent.agent.workflows.engine' not in sys.modules
 assert 'agent_py_agent.agent.workflows.script_runner' not in sys.modules
 assert 'agent_py_agent.agent.runtime_errors' not in sys.modules
@@ -608,7 +481,6 @@ def test_broker_new_read_topics_and_script_projection(tmp_path):
     assert not service.dispatch('user_space.identity.resolve', {'feishu_credentials': {'app_secret': 'unsafe'}})['ok']
     assets = service.dispatch('assets.list', {'kind': 'script'})
     assert assets['ok'] and assets['data'][0]['script_name'] == '采集'
-    assert assets['data'][0]['device_name'] == assets['data'][0]['log_source_name'] == ''
 
 
 # LLM: 同一脚本正常运行的摘要revision不是用户改代码；暂停后仍需区分真实修改，不能误报自己的计数写入。
@@ -753,26 +625,6 @@ def test_workflow_check_to_load_uses_same_code_snapshot(tmp_path):
     result = engine.run_workflow(definition.to_dict())
     assert result.status == 'succeeded' and result.final_output == {'value': 1}
     assert '\\"value\\": 2' in ScriptStore(tmp_path).get_script('collect')['code']
-
-
-# LLM: 有效运行覆盖需要额外源健康检查，但不能借环境覆盖抹除原SDK声明或扩大原授权。
-# 函数用途: 证明不会检查旧非空源却对空的新覆盖继续执行。
-def test_script_override_sources_are_preflighted(tmp_path):
-    source = file_source(tmp_path)
-    empty = file_source(tmp_path, 'empty', content='')
-    save_script(tmp_path, sources=(source,))
-    calls = []
-    # LLM: 到达此runner就是硬门失败，结果不参与成功判断。
-    # 类用途: 断言源错误之前绝不启动执行器。
-    class ForbiddenRunner:
-        # LLM: 只记录越过硬门的调用，不执行用户代码。
-        # 函数用途: 让缺失预检表现为明确的失败断言。
-        def run_script(self, *_args, **_kwargs):
-            calls.append(True)
-            raise AssertionError('empty source must not execute')
-    result = runtime.run_script_with_datasources(tmp_path, 'collect', runner=ForbiddenRunner(),
-        override_data_sources=[empty.to_dict()])
-    assert result.error_code == 'DATASOURCE_EMPTY' and calls == []
 
 
 # LLM: 本地用户和群的实体类型不能被页面参数混淆，本人缺省类型从可信Owner路径推导。

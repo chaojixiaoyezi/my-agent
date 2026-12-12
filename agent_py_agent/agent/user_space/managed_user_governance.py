@@ -1287,7 +1287,6 @@ def _managed_monitor_rows(home):
 # 函数用途: 从管理员原空间读取一份完整资产传输值。
 def _managed_asset_payload(home, kind, asset_id):
     from ..assets import safe_asset_id
-    from ..assets.datasource_store import DatasourceStore
     from ..assets.script_store import ScriptStore
     from ..assets.workflow_store import WorkflowStore
     from .resource_grants import read_resource_grants
@@ -1305,8 +1304,6 @@ def _managed_asset_payload(home, kind, asset_id):
         return record.to_dict()
     if kind == "monitor":
         return _managed_scheduler(home).get_job(asset_id)
-    if kind == "datasource":
-        return asdict(DatasourceStore(home.home_dir).get_datasource_spec(asset_id))
     if kind == "grant":
         rows = [row for row in read_resource_grants(_managed_home_paths(home)) if row["resource_token"] == asset_id]
         if len(rows) != 1:
@@ -1421,14 +1418,6 @@ def _target_asset_exists(home, kind, asset_id):
         return any(row["job_id"] == asset_id for row in _managed_monitor_rows(home))
     if kind == "skill":
         return read_bytes_beneath(home.root, ("owners", "local", home.identity.owner_id, "skills", asset_id, "SKILL.md"), max_bytes=2097152) is not None
-    if kind == "datasource":
-        from ..assets.datasource_store import DatasourceStore
-
-        try:
-            DatasourceStore(home.home_dir).get_datasource_spec(asset_id)
-            return True
-        except KeyError:
-            return False
     return False
 
 
@@ -1498,7 +1487,6 @@ def _install_managed_asset(home, source, kind, asset_id, payload, mapping, metad
 # 函数用途: 安装非脚本工作流的受管资产及来源记录。
 def _install_other_managed_asset(home, source, kind, asset_id, payload, metadata, mapping):
     from ..assets import safe_asset_id
-    from ..assets.datasource_store import DatasourceStore
     from .resource_grants import set_resource_grant
 
     safe_asset_id(asset_id)
@@ -1513,15 +1501,7 @@ def _install_other_managed_asset(home, source, kind, asset_id, payload, metadata
         return _toggle_managed_asset(home, "skill", asset_id, metadata["enabled"])
     if kind == "monitor":
         return _install_managed_monitor(home, asset_id, payload, metadata, mapping)
-    if kind == "datasource":
-        spec = copy.deepcopy(payload)
-        if spec.get("kind") == "sqlite" and spec.get("database_path") not in {None, "", ":memory:"}:
-            raise HostAPIError("DATASOURCE_LOCAL_DATA_MIGRATION_REQUIRED", 409)
-        source_store = DatasourceStore(source.home_dir)
-        secret = source_store.resolve_secret(spec.get("credential_ref", ""))
-        spec.update(datasource_id=asset_id, credential_ref="", scope="owner")
-        result = DatasourceStore(home.home_dir).save_datasource(spec, secret_payload=secret)
-    elif kind == "grant":
+    if kind == "grant":
         result = set_resource_grant(_managed_home_paths(source), _managed_home_paths(home), payload, revoke=not metadata["enabled"])
     else:
         raise ValueError("unsupported asset kind")
@@ -1730,7 +1710,7 @@ def governance_tool_schema() -> dict[str, Any]:
     fields["expected_revision"] = {"type": "integer", "minimum": 0}
     fields["persona_mode"] = {"type": "string", "enum": sorted(_PERSONA_MODES)}
     fields["operation"] = {"type": "string", "enum": ["add_memory", "edit_memory", "delete_memory", "approve_candidate", "reject_candidate", "clear_stale_candidates"]}
-    fields["asset_kind"] = {"type": "string", "enum": ["workflow", "monitor", "script", "skill", "datasource", "grant"]}
+    fields["asset_kind"] = {"type": "string", "enum": ["workflow", "monitor", "script", "skill", "grant"]}
     fields["decision"] = {"type": "string", "enum": ["approve", "reject_with_feedback"]}
     return fields
 

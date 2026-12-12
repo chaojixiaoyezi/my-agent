@@ -78,8 +78,7 @@ def perform_replan(engine, run, step, feedback):
             'requirement_id': feedback['requirement_id'], 'input_version': feedback['input_version'],
             'round': state['rounds']}})
     context = AnalysisContext({item.step_id: item.output_snapshot for item in run.steps
-        if item.status in ('succeeded', 'escalated_recovered')}, run.inputs, plan.input_snapshot,
-        data_sources=engine._sources(definition))
+        if item.status in ('succeeded', 'escalated_recovered')}, run.inputs, plan.input_snapshot)
     # 原分析handler仍使用原core轮/global admission；不重放规划步骤原先的副作用准入或任何成功业务步骤。
     try:
         engine._analysis_step(plan, spec, context)

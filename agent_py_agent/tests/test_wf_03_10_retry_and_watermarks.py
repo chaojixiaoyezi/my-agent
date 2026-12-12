@@ -604,7 +604,7 @@ def test_script_runner_watermark_env_injection(tmp_path):
     metadata = {"metadata": {"script_input_protocol": "script-input.v1"}}
 
     # 无 watermark 时环境变量不包含
-    env_clean = _environment(metadata, folder, "{}", sources={})
+    env_clean = _environment(metadata, folder, "{}")
     assert "MY_AGENT_SCRIPT_WATERMARK_JSON" not in env_clean
 
     # 在 work_context 中传递 watermark
@@ -612,7 +612,6 @@ def test_script_runner_watermark_env_injection(tmp_path):
         metadata,
         folder,
         "{}",
-        sources={},
         work_context={"watermark": {"cursor": "row_100", "table": "users"}},
     )
     assert "MY_AGENT_SCRIPT_WATERMARK_JSON" in env_wm
@@ -620,7 +619,7 @@ def test_script_runner_watermark_env_injection(tmp_path):
 
     # 在 input_json 中传递 watermark
     input_with_wm = json.dumps({"watermark": {"offset": 500}})
-    env_in_wm = _environment(metadata, folder, input_with_wm, sources={})
+    env_in_wm = _environment(metadata, folder, input_with_wm)
     assert "MY_AGENT_SCRIPT_WATERMARK_JSON" in env_in_wm
     assert json.loads(env_in_wm["MY_AGENT_SCRIPT_WATERMARK_JSON"]) == {"offset": 500}
 

@@ -32,13 +32,6 @@ ACTION_CASES = (
     ("assets.workspace.promote", "write", {"assets.write"},
      {"workspace_dir": "/tmp/project", "asset_kind": "script", "asset_id": "daily"}),
     ("conversations.threads.fork", "write", {"threads.manage"}, {"source_thread_id": "thread-source"}),
-    ("datasources.list", "read", {"datasources.read"}, {}),
-    ("datasources.save", "write", {"datasources.write"},
-     {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单"}}),
-    ("datasources.test", "read", {"datasources.read"}, {"datasource_id": "orders"}),
-    ("datasources.schema.inspect", "read", {"datasources.read"}, {"datasource_id": "orders"}),
-    ("datasources.migrate", "write", {"datasources.write"},
-     {"source_id": "orders", "target_spec": {"datasource_id": "orders-next", "kind": "sqlite"}}),
     ("conversations.turns.search", "read", {"chat.history"}, {"query": "中文查询", "cursor": 0}),
     ("assets.extract.from_turns.propose", "write", {"chat.history", "assets.write"},
      {"turn_refs": [{"thread_id": "thread-source", "message_id": "message-source"}]}),
@@ -65,7 +58,7 @@ def call_bytes(action, payload, *, key=None):
 # LLM: 需求矩阵独立于实现；此处只证明合同，不证明领域业务成功。
 # 函数用途: 逐动作核对闭合参数和准确能力。
 @pytest.mark.parametrize("action,mode,caps,payload", ACTION_CASES, ids=[row[0] for row in ACTION_CASES])
-def test_twenty_actions_have_closed_schemas_and_exact_capabilities(action, mode, caps, payload):
+def test_fifteen_actions_have_closed_schemas_and_exact_capabilities(action, mode, caps, payload):
     assert action in action_specs(), f"缺少标准动作: {action}"
     spec = action_specs()[action]
     assert spec.mode == mode
@@ -90,9 +83,10 @@ def test_writes_require_idempotency_and_reads_forbid_it(action, mode, caps, payl
 
 
 # LLM: 仅检查显式能力集合，不把能力登记当执行授权。
-# 函数用途: 检查v9认得四个新增能力。
-def test_v9_understands_the_four_new_explicit_capabilities():
-    assert {"assets.write", "datasources.read", "datasources.write", "recorder.control"} <= host_capabilities()
+# 函数用途: 检查v9认得两个新增能力。
+def test_v9_understands_the_two_new_explicit_capabilities():
+    assert {"assets.write", "recorder.control"} <= host_capabilities()
+    assert host_capabilities().isdisjoint({"datasources.read", "datasources.write"})
 
 
 # LLM: 参数通过不授目录访问权，权限在后续真实目录测试校验。
@@ -285,39 +279,6 @@ def backend_case(domain_case, monkeypatch):
                 "source_turn_refs": [{"thread_id": case.thread_id, "message_id": "message-source"}],
                 "scope": "owner", "workspace_root": "", **extra}
 
-    # LLM: 仅提供WP-2约定的五个公开方法；实际数据库、保险箱和迁移另走真实集成测试。
-    # 类用途: 校验Host将已核owner和参数交给数据源领域。
-    class Datasources:
-        # LLM: 不初始化文件，只保存宿主传入的家目录。
-        # 函数用途: 模拟数据源Store构造。
-        def __init__(self, home):
-            self.home = home
-
-        # LLM: 明确只读，不提供任意反射方法。
-        # 函数用途: 返回测试数据源摘要。
-        def list_datasources(self, **options):
-            return [result(self.home)]
-
-        # LLM: 验证secret和scope走明确kwargs，不作为owner构造参数。
-        # 函数用途: 返回保存接线回执。
-        def save_datasource(self, spec, **options):
-            return result(self.home, received_spec=spec)
-
-        # LLM: 不发网络请求。
-        # 函数用途: 返回连通性测试接线回执。
-        def test_datasource(self, datasource_id, **options):
-            return result(self.home, datasource_id=datasource_id)
-
-        # LLM: 不连接真实库。
-        # 函数用途: 返回表结构接线回执。
-        def inspect_schema(self, datasource_id, **options):
-            return result(self.home, datasource_id=datasource_id)
-
-        # LLM: 不执行迁移或切换。
-        # 函数用途: 返回迁移接线回执。
-        def migrate_datasource(self, source_id, target_spec, **options):
-            return result(self.home, target_spec=target_spec)
-
     # LLM: 使用真实临时线程保存假后端的fork结果，只验证Host归属重新绑定，不验证消息克隆算法。
     # 函数用途: 提供WP-1的公开分叉函数形状。
     def fork(store, *, source_thread_id, **options):
@@ -329,7 +290,6 @@ def backend_case(domain_case, monkeypatch):
                       forked_from_thread_id=source_thread_id, forked_from_message_id="message-source",
                       fork_lineage_depth=1, message_count=1, boundary_adjusted=False)
 
-    module("assets.datasource_store", {"DatasourceStore": Datasources})
     module("conversation.thread_fork_service", {"fork_conversation_thread": fork})
     module("assets.workspace_assets", {"promote_to_owner": lambda *args, **kw: result(kw["owner_home"])})
     module("assets.turn_extractor", {
@@ -402,22 +362,6 @@ def test_background_inspect_is_read_only_and_respects_owner_and_thread(domain_ca
     assert foreign.value.status == 404
 
 
-# LLM: 值为合成测试内容，原幂等账不得保存其正文，后端只调用一次。
-# 函数用途: 检查写入重放的秘密隔离。
-def test_write_idempotency_receipt_never_stores_raw_secret(backend_case):
-    secret = "wp4-fixture-secret-not-a-real-key"
-    payload = {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单"},
-               "secret": {"password": secret}}
-    try:
-        first = backend_case.call("datasources.save", payload)
-        assert backend_case.call("datasources.save", payload) == first
-    except HostAPIError as error:
-        pytest.fail(f"数据源写入和重放未接通: {error.code}")
-    home = backend_case.base.homes["alice"].home_dir
-    assert all(secret.encode() not in path.read_bytes() for path in home.rglob("*.json"))
-    assert len(backend_case.backend_calls) == 1
-
-
 # LLM: 此夹具走真实安装、v9令牌、IngressIssuer及Gateway组合，不替换认证函数，不启动Gateway或执行插件进程。
 # 函数用途: 验证新增动作确实受原授权交集约束。
 @pytest.fixture
@@ -458,7 +402,7 @@ def test_real_ingress_checks_every_required_capability(real_host, action, mode, 
 
 # LLM: 新动作独立集合不加入旧Broker宽松路由。
 # 函数用途: 检查Broker登记20个v2动作。
-def test_broker_registers_all_twenty_actions_without_legacy_grant_downgrade():
+def test_broker_registers_all_fifteen_actions_without_legacy_grant_downgrade():
     from agent_py_agent.agent.gateway_parts import plugin_broker_api
     assert hasattr(plugin_broker_api, "HOST_V2_ACTIONS"), "Broker尚未登记v2动作"
     assert {row[0] for row in ACTION_CASES} <= plugin_broker_api.HOST_V2_ACTIONS
@@ -480,17 +424,6 @@ def test_broker_uses_real_v2_ingress_and_topics(real_host):
     assert topics["workspace_assets"]["ok"] is True
     denied = broker.dispatch("conversations.threads.workspace.get", {"owner_home": "/untrusted"})
     assert denied["ok"] is False and denied["error_code"] == "INVALID_SCHEMA"
-
-
-# LLM: 原Store的新建CAS为0，不能被外围schema错误拒绝。
-# 函数用途: 保持数据源新建修订合同。
-def test_datasource_create_cas_accepts_zero_revision():
-    payload = {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单"}, "expected_revision": 0}
-    try:
-        call = decode_call(call_bytes("datasources.save", payload, key="wp4-create-cas-001"))
-    except HostAPIError:
-        pytest.fail("新建数据源CAS必须可以声明expected_revision=0")
-    assert call.payload["expected_revision"] == 0
 
 
 # LLM: 原Overlay被观察而非替换，其冷读仍真实执行；只在临时项目构造原ScriptStore资产。
@@ -634,7 +567,7 @@ def workbench_definition(name):
 
 # LLM: 模板经真实v2解码，不因前端存在按钮就认为动作可用。
 # 函数用途: 确认Action Explorer覆盖全部新增合同。
-def test_workbench_templates_cover_all_twenty_actions():
+def test_workbench_templates_cover_all_fifteen_actions():
     sample = workbench_definition("_sample_payload_for_action")
     for action, mode, _, required in ACTION_CASES:
         payload = sample(action)
@@ -648,27 +581,8 @@ def test_core_lab_rejects_forged_owner_before_dispatch():
     import threading
     method = workbench_definition("execute_core_lab_call")
     runtime = SimpleNamespace(_lock=threading.RLock(), _core_lab_sessions={})
-    result = method(runtime, {"action": "datasources.list", "caller_owner_id": "local/main", "is_admin": True})
+    result = method(runtime, {"action": "assets.workspace.list", "caller_owner_id": "local/main", "is_admin": True})
     assert result["ok"] is False and result["http_status"] == 401
-
-
-# LLM: 真实C1 SQLite规格/秘密/测试/迁移在临时Owner内执行，无外部网络或生产库。
-# 函数用途: 验证五个数据源动作的完整本地服务接线和跨用户隔离。
-def test_real_sqlite_datasource_lifecycle(domain_case):
-    secret = "wp4-only-synthetic-value"
-    payload = {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单"},
-               "secret": {"password": secret}, "expected_revision": 0}
-    saved = domain_case.call("datasources.save", payload)
-    assert domain_case.call("datasources.save", payload) == saved
-    assert saved["revision"] == 1 and secret not in canonical_json(saved)
-    assert domain_case.call("datasources.test", {"datasource_id": "orders"})["ok"] is True
-    assert isinstance(domain_case.call("datasources.schema.inspect", {"datasource_id": "orders"}), dict)
-    assert domain_case.call("datasources.list", owner="bob")["items"] == []
-    target = {"datasource_id": "orders_next", "kind": "sqlite", "title": "迁移目标"}
-    prepared = domain_case.call("datasources.migrate", {"source_id": "orders", "target_spec": target})
-    assert prepared["state"] == "READY_TO_SWITCH"
-    switched = domain_case.call("datasources.migrate", {"source_id": "orders", "target_spec": {"migration_id": prepared["migration_id"]}, "mode": "switch"}, key="wp4-migration-switch-001")
-    assert switched["state"] == "SWITCHED"
 
 
 # LLM: 真实C2动作导入/冻结/编译及原ScriptStore，不启动浏览器，不把编译通过当真实回放。
@@ -718,9 +632,9 @@ def test_core_lab_browser_contract():
         page.set_content(html)
         page.evaluate("document.getElementById('loginScreen').classList.add('hidden'); switchModule('mod-core-lab'); sessionStorage.setItem('ma_core_lab_session','lab-first')")
         page.evaluate("coreLabLoadCatalog()")
-        assert page.locator("#coreLabAction option").count() == 20
+        assert page.locator("#coreLabAction option").count() == 15
         page.on("dialog", lambda dialog: dialog.accept())
-        page.select_option("#coreLabAction", "datasources.save")
+        page.select_option("#coreLabAction", "recorder.sessions.start")
         page.evaluate("coreLabTemplate(); coreLabExplore()")
         page.evaluate("coreLabRetry()")
         assert len(calls) == 2 and calls[0]["idempotency_key"] == calls[1]["idempotency_key"]
@@ -733,7 +647,7 @@ def test_core_lab_browser_contract():
 # 函数用途: 无浏览器时保留模板、身份剥离、原键重放和跨登录阻断的核心断言。
 def assert_portable_lab_contract(catalog):
     import threading
-    assert len(catalog) == 20
+    assert len(catalog) == 15
     method = workbench_definition("execute_core_lab_call")
     observed = []
     runtime = SimpleNamespace(_lock=threading.RLock(), _core_lab_sessions={
@@ -742,8 +656,8 @@ def assert_portable_lab_contract(catalog):
         execute_host_call=lambda request, **_: observed.append(request))
     for row in catalog:
         decode_call(call_bytes(row["action"], row["sample_payload"], key="portable-key-001" if row["requires_idempotency"] else None))
-    sample = next(row["sample_payload"] for row in catalog if row["action"] == "datasources.save")
-    pending = {"lab_session_token": "lab-first", "action": "datasources.save", "payload": sample,
+    sample = next(row["sample_payload"] for row in catalog if row["action"] == "recorder.sessions.start")
+    pending = {"lab_session_token": "lab-first", "action": "recorder.sessions.start", "payload": sample,
                "idempotency_key": "portable-key-001", "caller_owner_id": "local/main", "as_user": {"user_id": "bob"}}
 
     # LLM: 便携客户端合同把待发请求绑定创建时登录态；旧租约仍有效时也不允许跨登录重试。
@@ -772,9 +686,9 @@ def test_write_replay_preserves_warnings(domain_case, monkeypatch):
         called.append(True)
         return contracts.DomainResult(200, {"ok": True}, warnings=("仅保存草稿，未执行",))
     monkeypatch.setattr(handlers, "_effect", effect)
-    payload = {"spec": {"datasource_id": "orders", "kind": "sqlite", "title": "订单"}}
-    first = composition.dispatch_call(domain_case.request("datasources.save", payload), domain_case.ports)
-    second = composition.dispatch_call(domain_case.request("datasources.save", payload), domain_case.ports)
+    payload = {"start_url": "https://example.com/"}
+    first = composition.dispatch_call(domain_case.request("recorder.sessions.start", payload), domain_case.ports)
+    second = composition.dispatch_call(domain_case.request("recorder.sessions.start", payload), domain_case.ports)
     assert first.warnings == second.warnings == ("仅保存草稿，未执行",)
     assert len(called) == 1
 
@@ -793,7 +707,7 @@ def test_core_lab_logout_revokes_lease():
 # 函数用途: 确认管理员默认改用完整能力的兼容公共包，而不是无条件复用旧清单。
 def test_workbench_does_not_reuse_legacy_public_capabilities():
     method = workbench_definition("install_and_activate_v9_plugin")
-    needed = {"assets.write", "datasources.read", "datasources.write", "recorder.control"}
+    needed = {"assets.write", "recorder.control"}
     old = SimpleNamespace(manifest=SimpleNamespace(plugin_id="host-workbench", host_api=tuple(host_capabilities() - needed)), enabled=True, activation_id="old")
     new = SimpleNamespace(manifest=SimpleNamespace(plugin_id="host-workbench-core", host_api=tuple(host_capabilities())), enabled=True, activation_id="new")
     home = SimpleNamespace(owner_id="local/main")
@@ -809,22 +723,11 @@ def test_workbench_does_not_reuse_legacy_public_capabilities():
     assert needed <= set(entry.manifest.host_api)
 
 
-# LLM: 领域明确标unknown时，宿主不得保存成completed或让门户显示确定成功。
-# 函数用途: 验证迁移不确定提交沿原未知结果返回。
-def test_migration_unknown_is_not_cached_as_success(backend_case, monkeypatch):
-    backend = sys.modules["agent_py_agent.agent.assets.datasource_store"]
-    monkeypatch.setattr(backend.DatasourceStore, "migrate_datasource", lambda *_args, **_kw:
-        {"effect_outcome": "unknown", "error_code": "DATASOURCE_MIGRATION_COMMIT_UNCERTAIN"})
-    with pytest.raises(HostAPIError) as error:
-        backend_case.call("datasources.migrate", {"source_id": "orders", "target_spec": {}})
-    assert error.value.code == "OUTCOME_UNKNOWN" and error.value.outcome == "unknown"
-
-
 # LLM: 家目录本身及内部子目录都不授予普通用户显式目录权；拒绝不得改线程或业务回执。
 # 函数用途: 验证所有目录参数入口只对管理员开放。
 @pytest.mark.parametrize("action", ["conversations.threads.create", "conversations.threads.list",
     "conversations.threads.workspace.switch", "assets.workspace.list", "assets.workspace.promote",
-    "datasources.list", "datasources.save", "conversations.turns.search", "conversations.threads.fork",
+    "conversations.turns.search", "conversations.threads.fork",
     "assets.extract.from_turns.propose", "recorder.sessions.start", "recorder.sessions.compile"])
 @pytest.mark.parametrize("location", ["home", "child"])
 def test_non_admin_explicit_directory_is_always_forbidden(domain_case, action, location):
@@ -912,7 +815,7 @@ def test_workbench_contract_does_not_require_external_checkout(monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", no_external)
     monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
-    for check in (test_workbench_templates_cover_all_twenty_actions,
+    for check in (test_workbench_templates_cover_all_fifteen_actions,
                   test_core_lab_rejects_forged_owner_before_dispatch, test_core_lab_logout_revokes_lease,
                   test_workbench_does_not_reuse_legacy_public_capabilities, test_core_lab_browser_contract):
         try:

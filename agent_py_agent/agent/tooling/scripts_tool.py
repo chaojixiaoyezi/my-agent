@@ -927,10 +927,6 @@ def _runtime_error_message(
         cause = str(failure.get("message") or failure.get("exception_type") or code)[:300]
         stage = "投递受理" if escalation.get("effect_basis") == "delivery_unverified" else "宿主处理"
         return f'脚本 "{script_id}" 已启动，{stage}时出错（{cause}）。请先核实业务结果和投递状态，勿直接重跑。'
-    if code == "DATASOURCE_MISSING":
-        return f'脚本关联的数据源缺失："{script_id}" 绑定的旧数据源不可用，脚本未启动。请核查数据源配置或改写脚本。'
-    if code == "DATASOURCE_EMPTY":
-        return f'脚本关联的数据源为空："{script_id}" 绑定的数据源当前无可用数据，脚本未启动。'
     if code == "ASSET_DISABLED_BY_OWNER":
         hint = (escalation.get("execution_error") or {}).get("next_action") or "该固定脚本已被停用，未启动。"
         return f'脚本已停用："{script_id}" 当前处于停用状态。{hint}'
@@ -973,7 +969,7 @@ def execute_fixed_script(
     from ..assets.delivery_contracts import AssetDisabledError
     from ..user_space.task_credential_groups import resolve_execution_credential
     from ..user_space.task_credential_storage import CredentialInputError
-    from ..workflows.datasource_runtime import run_script_with_datasources
+    from ..workflows.datasource_runtime import run_bound_script
     from ..workflows.models import payload
     from ..workflows.script_runner import (
         ScriptCredentialLease,
@@ -1325,7 +1321,7 @@ def execute_fixed_script(
         run_options = {"require_json_output": False, "offline_test": True, "record_summary": False}
 
     try:
-        raw = run_script_with_datasources(
+        raw = run_bound_script(
             resolved_home,
             script_id,
             clean_inputs,
@@ -1860,7 +1856,7 @@ class ScriptsTool(BaseTool):
                 "name": str(prior.get("name") or script_id),
                 "summary": desc_text[:200] if desc_text else str(prior.get("summary") or ""),
                 "access_targets": list(prior.get("access_targets") or []),
-                "data_sources": list(prior.get("data_sources") or []),
+                "data_sources": [],
                 "credential_refs": list(prior.get("credential_refs") or []),
                 "io_contract": dict(prior.get("io_contract") or {}),
                 "tags": list(prior.get("tags") or []),

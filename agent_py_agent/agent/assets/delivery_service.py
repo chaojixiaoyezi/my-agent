@@ -37,7 +37,7 @@ from .delivery_contracts import (
     AssetDeliveryError,
     DeliverySendOptions,
 )
-from .delivery_sanitizer import datasource_secret_values, sanitize_bundle_files
+from .delivery_sanitizer import sanitize_bundle_files
 from .script_store_support import (
     commit_delivery_items,
     delivery_item_manifest,
@@ -378,7 +378,6 @@ class AssetDeliveryService(_DeliveryStorage):
         if not isinstance(note, str) or len(note) > 4000:
             raise ValueError('note必须是最多4000字符的文本')
         safe_note = sanitize_bundle_files({'note.txt': note.encode()}, owner_home=sender,
-            extra_secrets=datasource_secret_values(sender),
             allow_secret_placeholder_replace=allow_secret_placeholder_replace)['note.txt'].decode()
         items = snapshot_delivery_bundle(sender, root_asset_kind, root_asset_id,
             include_dependencies=include_dependencies, allow_secret_placeholder_replace=allow_secret_placeholder_replace)

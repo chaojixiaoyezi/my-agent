@@ -109,9 +109,6 @@ def route_evolution_lesson(home, request, target, *, asset_id=None, lesson_sink=
         return None
     safe_asset_id(identifier)
     refs = ['script:owner:' + identifier]
-    record = ScriptStore(home).get_script(identifier)
-    if record:
-        refs.extend('data_source:' + item['system'] for item in record.get('data_sources', []) if item.get('system'))
     failed = next(row for row in reversed(target['facts']) if row.get('schema_version') == 'asset_execution.v1' and row.get('ok') is False)
     success = target['execution']
     text = f"脚本 {identifier} 的 {failed.get('error_code') or 'WORKFLOW_FAILED（缺失错误码）'} 已经变更后同字节执行核对；重用前复核输入合同与依赖回放。"

@@ -1,23 +1,18 @@
-"""W9 收件箱令牌及 OAuth；秘密沿原 Vault，推送配置沿原全局写门。"""
+"""W9 收件箱令牌及 OAuth；推送配置沿原全局写门。"""
 from __future__ import annotations
 
-import base64
 import copy
 import hashlib
 import ipaddress
 import json
 import secrets
-from dataclasses import replace
 from datetime import datetime, timezone
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..common.json_io import locked_json_path
 from ..gateway_parts.remote_push_service import persist_push_json, read_push_json
 from ..plugin_host.errors import HostAPIError
-from ..settings.secret_ref import is_secret_ref, resolve_secret_ref
-from .v13_w9_datasources import (
-    w9_datasource,
-    w9_datasource_store,
+from ..settings.secret_ref import is_secret_ref
+from .v13_w9_common import (
     w9_get,
     w9_now,
     w9_push_entries,
@@ -63,7 +58,7 @@ def _token_view(call, row):
               if entry.get('token_id') == row['token_id']]
     return {'fingerprint': row['token_sha256'][:16], 'token_id': row['token_id'],
             'label': row.get('label', row['token_id']), 'template_id': row.get('template_id'),
-            'datasource_id': row.get('datasource_id'), 'enabled': row['enabled'],
+            'enabled': row['enabled'],
             'expires_at': _timestamp(row.get('expires_at')), 'created_at': row.get('created_at'),
             'last_used_at': _timestamp(max(stamps)) if stamps else None}
 
@@ -102,7 +97,7 @@ def _token_transaction(call, mutate):
             persist_push_json(root / 'tokens.json', config)
             return result
 
-    return w9_write(call, 'datasource_health', commit, receipt_view=_secret_receipt)
+    return w9_write(call, 'inbox_token_receipts', commit, receipt_view=_secret_receipt)
 
 
 # LLM: ACL 固定为本 owner 的单向事件，明文不落盘。
@@ -110,8 +105,6 @@ def _token_transaction(call, mutate):
 def _mint_row(call, rows, metadata):
     if metadata.get('space_id'):
         w9_require_space(call, metadata['space_id'])
-    if metadata.get('datasource_id'):
-        w9_datasource(call, metadata['datasource_id'])
     secret = secrets.token_urlsafe(32)
     row = {**metadata, 'token_id': 'inbox-' + secrets.token_hex(16),
            'token_sha256': hashlib.sha256(secret.encode()).hexdigest(), 'enabled': True,
@@ -141,7 +134,7 @@ def _rotate_row(call, rows, row):
     expiry = call.clock() + call.params.get('grace_hours', 24) * 3600
     row['expires_at'] = min(row['expires_at'], expiry) if row.get('expires_at') is not None else expiry
     metadata = {key: row.get(key) for key in
-                ('label', 'template_id', 'datasource_id', 'space_id', 'allowed_source_ips')}
+                ('label', 'template_id', 'space_id', 'allowed_source_ips')}
     metadata['expires_at'] = None
     if 'business_subscription' in row:
         from ..gateway_parts.native_subscription_source import subscription_token_grant
@@ -185,8 +178,6 @@ def list_templates(call):
 def list_tokens(call):
     if call.params.get('space_id'):
         w9_require_space(call, call.params['space_id'])
-    if call.params.get('datasource_id'):
-        w9_datasource(call, call.params['datasource_id'])
     rows = read_push_json(_push_root(call), 'tokens.json').get('tokens', [])
     if not isinstance(rows, list):
         raise HostAPIError('HOST_NOT_READY', 503)
@@ -194,7 +185,7 @@ def list_tokens(call):
     for row in rows:
         if not _owned_token(call, row):
             continue
-        if any(call.params.get(key) and row.get(key) != call.params[key] for key in ('space_id', 'datasource_id')):
+        if call.params.get('space_id') and row.get('space_id') != call.params['space_id']:
             continue
         if not call.params.get('include_disabled', False) and row.get('enabled') is not True:
             continue
@@ -202,12 +193,10 @@ def list_tokens(call):
     return {'items': items[:500], 'coverage': 'partial' if len(items) > 500 else 'complete'}
 
 
-# LLM: 数据源、空间和 IP 在原生副作用前校验。
+# LLM: 空间和 IP 在原生副作用前校验。
 # 函数用途: 签发严格同 owner 的推送令牌。
 def mint_token(call):
     space_id = w9_require_space(call, call.params.get('space_id'))
-    if call.params.get('datasource_id'):
-        w9_datasource(call, call.params['datasource_id'])
     ips = call.params.get('allowed_source_ips', [])
     try:
         for address in ips:
@@ -218,7 +207,7 @@ def mint_token(call):
     if template_id and template_id not in {item['template_id'] for item in list_templates(call)['items']}:
         raise HostAPIError('RESOURCE_NOT_FOUND', 404)
     metadata = {'label': call.params['label'], 'template_id': template_id,
-                'datasource_id': call.params.get('datasource_id'), 'space_id': space_id,
+                'space_id': space_id,
                 'allowed_source_ips': ips, 'expires_at': (
                     call.clock() + call.params['expires_in_days'] * 86400 if 'expires_in_days' in call.params else None)}
 
@@ -235,12 +224,11 @@ def mint_token(call):
 # LLM: 指纹查找与变更同锁，防止并发吊销后旧快照复活。
 # 函数用途: 按指纹轮换令牌。
 def rotate_token(call):
-    # LLM: 数据源仍须属于当前 owner 且未删除。
     # 函数用途: 轮换锁内的有效行。
     def mutate(rows):
         row = _find_token(call, rows, call.params['fingerprint'], active=True)
         if row.get('datasource_id'):
-            w9_datasource(call, row['datasource_id'])
+            raise HostAPIError('STATE_CONFLICT', 409)
         return _rotate_row(call, rows, row)
 
     return _token_transaction(call, mutate)
@@ -255,25 +243,6 @@ def revoke_token(call):
         row = _find_token(call, rows, call.params['fingerprint'])
         row['enabled'] = False
         return {'token': _token_view(call, row)}
-
-    return _token_transaction(call, mutate)
-
-
-# LLM: 刷新同时核 owner、数据源及 active 状态。
-# 函数用途: 轮换指定数据源最近签发的有效令牌，没有绑定时返回 404。
-def refresh_push_token(call):
-    w9_datasource(call, call.params['datasource_id'])
-
-    # LLM: 在原锁内选择最新行，不命中其他 owner 的同名数据源。
-    # 函数用途: 轮换当前绑定。
-    def mutate(rows):
-        candidates = [row for row in rows if _owned_token(call, row)
-                      and row.get('datasource_id') == call.params['datasource_id']
-                      and row.get('enabled') is True
-                      and (row.get('expires_at') is None or row['expires_at'] > call.clock())]
-        if not candidates:
-            raise HostAPIError('RESOURCE_NOT_FOUND', 404)
-        return _rotate_row(call, rows, max(candidates, key=lambda row: row.get('created_at') or ''))
 
     return _token_transaction(call, mutate)
 
@@ -335,114 +304,5 @@ def delete_oauth_app(call):
         _owned_record(call, records.get(key))
         del records[key]
         return {'connector_type': key, 'deleted': True}
-
-    return w9_write(call, 'oauth_apps', mutate)
-
-
-# LLM: 保留其它 URL 参数，覆盖 OAuth 控制字段以避免重复 state 歧义。
-# 函数用途: 构造 S256 PKCE 授权 URL。
-def _authorize_url(app, state, verifier):
-    url = urlsplit(app['authorize_url'])
-    fields = {'response_type': 'code', 'client_id': app['client_id'], 'redirect_uri': app['redirect_uri'],
-              'scope': ' '.join(app['scopes']), 'state': state,
-              'code_challenge': base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('='),
-              'code_challenge_method': 'S256'}
-    query = [(key, value) for key, value in parse_qsl(url.query, keep_blank_values=True) if key not in fields]
-    return urlunsplit((url.scheme, url.netloc, url.path, urlencode(query + list(fields.items())), url.fragment))
-
-
-# LLM: state/verifier 绑定本 owner 与数据源；十分钟到期，verifier 不进入 URL 或回执。
-# 函数用途: 持久创建一次 OAuth 授权尝试。
-def oauth_start(call):
-    w9_datasource(call, call.params['datasource_id'])
-    app = _owned_record(call, w9_get(call, 'oauth_apps', call.params['connector_type']))
-
-    # LLM: 随机值仅在首次事务产生，幂等重放复用已签 state。
-    # 函数用途: 提交 PKCE 状态并返回跳转信息。
-    def mutate(records):
-        state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-        expiry = _timestamp(call.clock() + 600)
-        url = _authorize_url(app, state, verifier)
-        if len(url) > 4096:
-            raise HostAPIError('LIMIT_EXCEEDED', 400)
-        records[state] = {'state': state, 'owner_id': call.owner_id,
-                          'connector_type': app['connector_type'], 'datasource_id': call.params['datasource_id'],
-                          'code_verifier': verifier, 'used': False, 'expires_at': expiry, 'revision': 1,
-                          'created_at': w9_now(call), 'updated_at': w9_now(call)}
-        return {'authorize_url': url, 'state': state, 'expires_at': expiry}
-
-    return w9_write(call, 'oauth_states', mutate)
-
-
-# LLM: 在 provider 前单次消费并耐久提交，失败或进程退出不能重复交换。
-# 函数用途: 领取同 owner、未过期且未用的 OAuth state。
-def _consume_state(call):
-    state_call = replace(call, idempotency_key=hashlib.sha256(
-        ('oauth-consume:' + call.idempotency_key).encode()).hexdigest())
-    state = {}
-
-    # LLM: 在状态锁内重读，仅首次领取者取得 verifier 内存副本。
-    # 函数用途: 标记 state 已用并擦除存储 verifier。
-    def mutate(records):
-        row = records.get(call.params['state'])
-        if (row is None or row.get('owner_id') != call.owner_id or row.get('used') is not False
-                or not row.get('expires_at')
-                or datetime.fromisoformat(row['expires_at']).timestamp() <= call.clock()):
-            raise HostAPIError('STATE_CONFLICT', 409)
-        state.update(row)
-        row.update(used=True, code_verifier='<redacted>', revision=row['revision'] + 1, updated_at=w9_now(call))
-        return {'consumed': True}
-
-    w9_write(state_call, 'oauth_states', mutate)
-    return state
-
-
-# LLM: provider 是唯一网络出口；消费与成功回执顺序提交，不嵌套不可重入的 W0 目录锁。
-# 函数用途: 完成交换并把凭据送入原 Vault。
-def oauth_complete(call):
-    from ..gateway_parts.business_api_v13 import v13_provider
-
-    provider = v13_provider(call, 'oauth_http')
-    if provider is None or not callable(getattr(provider, 'exchange_code', None)):
-        raise HostAPIError('HOST_NOT_READY', 503)
-
-    try:
-        pending = w9_get(call, 'oauth_states', call.params['state'])
-    except HostAPIError as error:
-        if error.status == 404:
-            raise HostAPIError('STATE_CONFLICT', 409) from None
-        raise
-    if pending is None or pending.get('owner_id') != call.owner_id:
-        raise HostAPIError('STATE_CONFLICT', 409)
-    app = _owned_record(call, w9_get(call, 'oauth_apps', pending['connector_type']))
-    spec = w9_datasource(call, pending['datasource_id'])
-    state = _consume_state(call)
-    result = None
-    if state:
-        try:
-            call.context.check(call.action, {'owner_id': call.owner_id, 'datasource_id': spec['datasource_id']})
-            client_secret = resolve_secret_ref(app['client_secret_ref'], required=True) if app['client_secret_ref'] else ''
-            credentials = provider.exchange_code(token_url=app['token_url'], client_id=app['client_id'],
-                client_secret=client_secret, code=call.params['code'], code_verifier=state['code_verifier'],
-                redirect_uri=app['redirect_uri'])
-            if not isinstance(credentials, dict) or not isinstance(credentials.get('access_token'), str) or not credentials['access_token']:
-                raise ValueError('invalid_token_response')
-            call.context.check(call.action, {'owner_id': call.owner_id, 'datasource_id': spec['datasource_id']})
-            summary = w9_datasource_store(call).save_datasource(spec, credential_values=credentials,
-                scope=spec['scope'], workspace_root=getattr(call.context.host, 'workspace', None),
-                expected_revision=spec['revision'])
-        except HostAPIError:
-            raise
-        except (OSError, ValueError, TypeError, RuntimeError, KeyError):
-            raise HostAPIError('HOST_NOT_READY', 503) from None
-        result = {'datasource_id': spec['datasource_id'], 'connected': True,
-                  'credential_ref': summary.get('credential_ref') or None}
-
-    # LLM: 消费回执重放时不再调用 provider；仅重放已有成功结果，恢复不确定窗口拒绝重复交换。
-    # 函数用途: 提交或重放公开完成回执。
-    def mutate(records):
-        if result is None:
-            raise HostAPIError('STATE_CONFLICT', 409)
-        return result
 
     return w9_write(call, 'oauth_apps', mutate)

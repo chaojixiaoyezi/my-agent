@@ -282,4 +282,3 @@ def test_legacy_multi_owner_push_does_not_block_w9_readers(marker_http):
     assert data["coverage"] == "partial"
     listed = _completed(_call(marker_http, "inbox.tokens.list"))["items"]
     assert next(row for row in listed if row["token_id"] == normal["token"]["token_id"])["last_used_at"] is not None
-    assert _completed(_call(marker_http, "datasources.fleet_health"))["coverage"] == "partial"

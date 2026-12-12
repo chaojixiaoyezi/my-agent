@@ -34,11 +34,9 @@ from agent_py_agent.agent.agent_core import (
     _tool_loop_service as tool_loop,
 )
 from agent_py_agent.agent.assets import revision_history as history
-from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.descriptor import (
     AccessTarget,
     AssetDescriptor,
-    DataSourceSpec,
     IOContract,
 )
 from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
@@ -122,7 +120,7 @@ from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
 from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
     completed,
 )
-from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, result
+from agent_py_agent.tests.test_v15_w6_pinned_code_run import CountingRunner, result
 
 # ==========================================================================
 # Source: agent_py_agent/tests/test_v15_rework_asset_history_recovery.py
@@ -382,10 +380,7 @@ def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, m
 _SOURCE = '''import json, os, sys
 inputs = json.load(sys.stdin)
 rows = inputs.get("rows", [1])
-output = {"execution_pid": os.getpid(), "source_report": {
-    "stage": "probe+fetch", "discovered_sources": ["local-source"],
-    "sources": [{"source_id": "local-source", "status": "ok",
-                 "hit_count": len(rows), "http_status": None, "error_code": ""}]}}
+output = {"execution_pid": os.getpid()}
 if not inputs.get("historical_fail", True):
     output["result"] = len(rows)
 print(json.dumps({"protocol_version": "script-output.v1", "result": output}))
@@ -398,8 +393,6 @@ def _case(tmp_path):
     runtime = _runtime(tmp_path, _output('skip'))
     home, work = runtime.home.owner_home_dir, tmp_path / 'work'
     work.mkdir()
-    DatasourceStore(home).save_datasource({
-        'datasource_id': 'local-source', 'kind': 'custom', 'title': '本地输入样本'})
     runner = ScriptRunner(home, workspace_root=work, use_sandbox=False, restrict_to_roots=True)
     tool = ScriptsTool(home, workspace_root=work, runner=runner)
     service = SkillLearningService(runtime.store, runtime.service.settings, runtime.service.runtime)
@@ -435,7 +428,6 @@ def _seed_script(case, code=_SOURCE, *, inputs=(), book=None):
         '身份检查',
         access_targets=(),
         credential_refs=(),
-        data_sources=(DataSourceSpec(source_id='local-source', system='custom', query_scope={'access': 'read'}),),
         io_contract=IOContract(inputs=tuple(inputs), outputs=('result', 'execution_pid')),
     )
     saved = case.store.save_script(descriptor, code)
@@ -547,21 +539,6 @@ def test_workspace_source_keeps_precedence_and_cannot_fail_owner_trial(tmp_path)
         assert row['execution']['source_scope'] == 'workspace'
     assert case.service.run_pending().status == 'skipped'
     assert case.store.get_script('sample')['revision'] == current['revision']
-    assert _trial(case)['failures'] == 0
-
-
-def test_query_blocked_current_failure_is_not_a_trial_failure(tmp_path):
-    case = _case(tmp_path)
-    _seed_script(case)
-    _promote(case)
-    for index in range(2):
-        run_id = f'blocked-{index}'
-        book = _mutation_book(run_id)
-        _, _, value = _run(case, inputs={'rows': [], 'fail': True}, book=book, call_id=run_id)
-        assert value['source_check']['query_health']['analysis_blocked'] is True
-        request = freeze_asset_mutations(case.home, book.mutations[0], run_id=run_id)
-        assert request['evidence_tags'] == ['query_failed'] and request['executions'] == []
-        assert AssetEvolutionService(case.home).process(run_id)['status'] == 'query_failed'
     assert _trial(case)['failures'] == 0
 
 
@@ -841,7 +818,6 @@ def test_real_execution_observe_and_process_release_descriptors(tmp_path, fail):
     book = _mutation_book('fd-measured')
     _, _, value = _run(case, inputs={'fail': fail}, book=book, call_id='measured-call')
     assert value['ok'] is not fail
-    assert value['source_check']['query_health']['analysis_blocked'] is False
     request = freeze_asset_mutations(case.home, book.mutations[0], run_id=book.run_id)
     assert request['executions'][0]['execution']['verified'] is True
     assert AssetEvolutionService(case.home).process('fd-measured')['status'] == 'processed'
@@ -884,7 +860,7 @@ def test_normal_summary_fold_does_not_invalidate_execution(tmp_path, blocking, r
     store, _, row, published = published_script(tmp_path)
     pin = frozen_pin(row, published, version=False, reference=reference)
     runner = ScriptRunner(tmp_path)
-    first = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
+    first = runtime.run_bound_script(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
     assert first.ok and first.output_data == {'value': 7}, first
     if blocking:
         store.record_run_summary('probe', 'succeeded', 1, blocking=True, run_id='explicit-fold')
@@ -894,13 +870,13 @@ def test_normal_summary_fold_does_not_invalidate_execution(tmp_path, blocking, r
     assert folded['revision'] > row['revision']
     assert folded['execution_definition_ref'] == row['execution_definition_ref']
     assert latest_version(tmp_path, 'script', 'probe')['version'] == published['version']
-    second = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
+    second = runtime.run_bound_script(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
     assert second.ok and second.output_data == {'value': 7}, second
     assert second.source_check['pin_resolution'] == {'mode': 'current'}
 
 
-@pytest.mark.parametrize('selection,attempts', [('current', 3), ('version', 3), ('old_ref', 1), ('fresh_ref', 3)])
-def test_summary_fold_only_withholds_unproven_legacy_retry_permission(tmp_path, monkeypatch, selection, attempts):
+@pytest.mark.parametrize('selection', ['current', 'version', 'old_ref', 'fresh_ref'])
+def test_summary_fold_does_not_replay_script(tmp_path, monkeypatch, selection):
     descriptor = AssetDescriptor('probe', 'script', '固定副作用',
         access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='POST'),),
         metadata={'retry_policy': {'idempotent': True}})
@@ -914,9 +890,9 @@ def test_summary_fold_only_withholds_unproven_legacy_retry_permission(tmp_path, 
         current if selection == 'fresh_ref' else row, published, version=selection == 'version')
     runner = CountingRunner([result(error_code='ECONNRESET')])
     monkeypatch.setattr(runtime.time, 'sleep', lambda delay: None)
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
+    value = runtime.run_bound_script(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
     assert not value.ok and value.error_code == 'ECONNRESET'
-    assert len(runner.calls) == attempts
+    assert len(runner.calls) == 1
     assert store.get_script('probe')['metadata']['retry_policy']['idempotent'] is True
 
 
@@ -932,7 +908,7 @@ def test_explicit_same_code_version_intersects_both_retry_permissions(tmp_path, 
     store.save_script(replace(old, metadata={'retry_policy': {'idempotent': current_idempotent}}), CODE)
     runner = CountingRunner([result(error_code='ECONNRESET')])
     monkeypatch.setattr(runtime.time, 'sleep', lambda delay: None)
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner,
+    value = runtime.run_bound_script(tmp_path, 'probe', runner=runner,
         expected_script_pin=frozen_pin(row, published))
     assert not value.ok and value.error_code == 'ECONNRESET' and len(runner.calls) == 1
     assert value.source_check['pin_resolution']['version'] == published['version']
@@ -941,7 +917,7 @@ def test_explicit_same_code_version_intersects_both_retry_permissions(tmp_path, 
 def test_explicit_version_without_ref_never_uses_new_same_sha_contract(tmp_path):
     store, descriptor, row, old = published_script(tmp_path)
     store.save_script(replace(descriptor, io_contract={'outputs': ['later']}), CODE)
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=ScriptRunner(tmp_path),
+    value = runtime.run_bound_script(tmp_path, 'probe', runner=ScriptRunner(tmp_path),
         expected_script_pin=frozen_pin(row, old, reference=False))
     assert value.ok and value.output_data == {'value': 7}, value
     assert value.source_check['pin_resolution']['version'] == old['version']
@@ -994,7 +970,7 @@ def test_explicit_pin_requires_exact_complete_history_even_if_current_code_match
         (tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
     assert historical_pin_available(tmp_path, pin) is False
     runner = CountingRunner([result()])
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
+    value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
     assert not value.ok and value.error_code == 'SCRIPT_REVISION_DRIFT'
     assert value.source_check['pin_resolution'] == {'mode': 'missing', 'reason': 'history_blob_missing'}
     assert not runner.calls
@@ -1007,7 +983,7 @@ def test_exact_version_cannot_be_rebound_to_same_sha_different_reference(tmp_pat
     pin = {**frozen_pin(row, old), 'execution_definition_ref': new['execution_definition_ref']}
     assert historical_pin_available(tmp_path, pin) is False
     runner = CountingRunner([result()])
-    value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
+    value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
     assert not value.ok and not runner.calls
     assert get_version(tmp_path, 'script', 'probe', old['version']) == old
 
@@ -1107,10 +1083,10 @@ def test_historical_execution_releases_handles_on_success_and_prepare_error(tmp_
     pin = frozen_pin(row, published)
     runner = ScriptRunner(tmp_path)
     # 先经过一次原生准备、执行和摘要路径，把一次性模块加载排除出泄漏计数。
-    warm = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
+    warm = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
     assert warm.ok and warm.output_data == {'value': 7}, warm
     before = open_handle_count()
-    success = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
+    success = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
     assert success.ok and success.output_data == {'value': 7}
     assert open_handle_count() - before == 0
     prepared = []
@@ -1121,7 +1097,7 @@ def test_historical_execution_releases_handles_on_success_and_prepare_error(tmp_
 
     monkeypatch.setattr(script_runner, '_execute', unavailable)
     before = open_handle_count()
-    failure = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
+    failure = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin, runner=runner)
     assert not failure.ok and len(prepared) == 1
     assert open_handle_count() - before == 0
     assert not prepared[0].exists() and not list((tmp_path / 'tmp/script_exec').iterdir())

@@ -14,7 +14,7 @@ READ_ACTIONS = frozenset(('assets.list', 'assets.get', 'assets.topology',
     'telemetry.tasks.list', 'telemetry.tasks.get', 'telemetry.workflows.runs.list',
     'telemetry.workflows.runs.get', 'telemetry.tool_calls.list',
     'telemetry.tool_calls.get', 'telemetry.tool_stats'))
-WRITE_ACTIONS = frozenset(('assets.save', 'assets.update_sources', 'assets.bind'))
+WRITE_ACTIONS = frozenset(('assets.save', 'assets.bind'))
 EXEC_ACTIONS = frozenset(('execute.tool', 'execute.script', 'execute.workflow', 'execute.workflow_resume'))
 
 
@@ -280,16 +280,18 @@ class PluginBrokerService:
             'result': result, 'telemetry_persisted': persisted}
 
 
-# LLM: 身份由Service裁决；恢复补丁/数据源/显式漂移确认只透传给受控工具，不覆盖宿主身份或路径。
+# LLM: 身份由Service裁决；恢复补丁/显式漂移确认只透传给受控工具，不覆盖宿主身份或路径。
 # 函数用途: 将脚本、工作流及其修复恢复动作转换为受控工具调用。
 def _execution_arguments(action, payload):
     if action == 'execute.tool':
         name, arguments = payload['tool_name'], payload.get('arguments', {})
     else:
-        mapping = {'execute.script': ('scripts', 'run', 'script_id', ('inputs', 'override_data_sources')),
+        if 'override_data_sources' in payload or 'updated_data_sources' in payload:
+            raise ValueError('数据源覆盖已停用，未执行。请用固定脚本（scripts）的 inputs 传入参数。')
+        mapping = {'execute.script': ('scripts', 'run', 'script_id', ('inputs',)),
                    'execute.workflow': ('workflows', 'run', 'workflow_id', ('inputs',)),
                    'execute.workflow_resume': ('workflows', 'resume', 'workflow_run_id',
-                                               ('from_step_id', 'patched_step_output', 'updated_data_sources'))}
+                                               ('from_step_id', 'patched_step_output'))}
         name, operation, id_key, options = mapping[action]
         arguments = {'action': operation, id_key: payload[id_key]}
         if operation == 'resume':

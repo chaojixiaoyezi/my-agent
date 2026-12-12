@@ -50,7 +50,6 @@ def test_monitor_binding_roundtrip(tmp_path):
         schedule_spec={'kind': 'cron', 'expression': '0 9 * * *', 'timezone': 'UTC', 'enabled': True},
         workflow_ids=['flow_a', 'flow_a'], script_ids=['script_a'], skill_ids=['analyse'],
         access_targets=[{'target_id': 'api', 'type': 'http', 'endpoint': 'https://example.test', 'extra': {'password': 'synthetic'}}],
-        data_sources=[{'source_id': 'logs', 'system': 'audit', 'query_scope': {'apps': ['a']}}],
         credential_refs=[{'credential_ref': 'cred_synthetic', 'status': 'configured'}])
     _standard(descriptor, 'monitor')
     assert descriptor['refs'] == [{'kind': 'workflow', 'id': 'flow_a'}, {'kind': 'script', 'id': 'script_a'}]

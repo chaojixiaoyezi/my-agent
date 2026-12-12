@@ -22,7 +22,6 @@ from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 
-from ..assets.datasource_store import redact_known_values
 from ..assets.delivery_contracts import AssetDisabledError
 from ..assets.descriptor import (
     access_target_requires_network,
@@ -80,7 +79,6 @@ from ..user_space.managed_owner_generation import (
     require_managed_owner_generation,
 )
 from .datasource_runtime import (
-    ScriptDatasourceRuntime,
     script_history_record,
     sdk_preload_bootstrap,
 )
@@ -872,7 +870,7 @@ def _network_access(metadata, override):
 
 # LLM: 从宿主副本清洗凭据及旧run-out，仅添加引用占位符；HOME与TMPDIR指向本次冻结scratch，数据抽屉单独注入。
 # 函数用途: 准备脚本输入和不携带宿主密钥的环境。
-def _environment(metadata, folder, input_json, sources, *, host_credential_env_names=frozenset(), work_context=None,
+def _environment(metadata, folder, input_json, *, host_credential_env_names=frozenset(), work_context=None,
                  drawer_dir: Path | None = None):
     environment = scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names)
     # 不继承另一运行或操作者环境伪造的工作上下文；只有本启动器可注入当前冻结值。
@@ -880,10 +878,10 @@ def _environment(metadata, folder, input_json, sources, *, host_credential_env_n
         if key.startswith('MY_AGENT_SCRIPT_INPUT_') or key in (
                 'MY_AGENT_SCRIPT_WORK_CONTEXT_JSON', 'MY_AGENT_SCRIPT_WORK_CONTEXT_FILE', 'MY_AGENT_RUN_OUT',
                 'MY_AGENT_SCRIPT_WATERMARK_JSON', 'MY_AGENT_SCRIPT_DATA_DIR',
+                'MY_AGENT_DATA_SOURCES_JSON', 'MY_AGENT_DATASOURCE_RUNTIME_MANIFEST', 'MY_AGENT_DATASOURCE_RUNTIME_SECRET',
                 'MY_AGENT_CREDENTIAL_FILE', 'MY_AGENT_CREDENTIAL_FILES'):
             environment.pop(key, None)
-    environment.update(PYTHONIOENCODING='utf-8', PAGER='cat', GIT_PAGER='cat', HOME=str(folder), TMPDIR=str(folder),
-                       MY_AGENT_DATA_SOURCES_JSON=json.dumps(sources, ensure_ascii=False, allow_nan=False))
+    environment.update(PYTHONIOENCODING='utf-8', PAGER='cat', GIT_PAGER='cat', HOME=str(folder), TMPDIR=str(folder))
     if drawer_dir is not None:
         environment['MY_AGENT_SCRIPT_DATA_DIR'] = str(drawer_dir)
     protocol = metadata.get('metadata', {}).get('script_input_protocol', 'script-input.v1')
@@ -1266,11 +1264,8 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
         if stdout_size + stderr_size > MAX_OUTPUT_BYTES:
             error = error or 'SCRIPT_OUTPUT_LIMIT'
         capture['error_code'] = error
-        secrets = capture.get('datasource_variants', ())
+        secrets = ()
         if cred_redaction is not None:
-            # 只扩展本次子进程的快照，不能把数据源凭据登记到整个回合。
-            if secrets:
-                cred_redaction = cred_redaction.with_credential_variants(secrets)
             secrets = cred_redaction.snapshot.secret_values
             if max(stdout_size, stderr_size) > MAX_OUTPUT_BYTES:
                 configured = set(secrets).difference(getattr(secrets, 'credential_values', ()))
@@ -1787,7 +1782,7 @@ class ScriptRunner:
     # LLM: 历史快照只取可信调用栈绑定，W1物化在同一scratch内；原沙箱/凭据上限、run-out及清理语义不变。
     # 函数用途: 冻结代码、绑定连接，投影宿主及人格保护并清理本次临时目录。
     @contextmanager
-    def _prepare(self, script_id, inputs, timeout_seconds, override_data_sources, network_access, *, capture=None):
+    def _prepare(self, script_id, inputs, timeout_seconds, network_access, *, capture=None):
         import platform as _platform
         from contextlib import ExitStack
 
@@ -1836,10 +1831,9 @@ class ScriptRunner:
         )
         if not math.isfinite(timeout) or not 0 < timeout <= 3600:
             raise ValueError('脚本超时必须为 (0, 3600] 秒')
-        sources = payload(metadata.get('data_sources', {}) if override_data_sources is None else override_data_sources)
         offline_test = capture.get('offline_test') is True
-        # 只认本次实际绑定的定义。旧数据源可另外授予数据库写权限，必须在解密和启动前拒绝。
-        if offline_test and (has_cred or sources or metadata.get('data_sources')
+        # 离线试跑仍拒绝绑定旧数据源的定义，不读取数据源存储。
+        if offline_test and (has_cred or metadata.get('data_sources')
                              or (metadata.get('access_contract') or {}).get('data_sources')):
             raise ValueError('离线试跑不支持凭据和数据源，未启动。请将计算逻辑拆成独立脚本，用 inputs 传测试数据。')
         extra_writes = () if offline_test else self.extra_write_roots
@@ -1851,7 +1845,6 @@ class ScriptRunner:
         staging_root = Path(tempfile.mkdtemp(prefix=f'{script_id}_', dir=root))
         folder = staging_root
         capture['scratch_folder'] = folder
-        ds_runtime = None
         cred_stack = ExitStack()
         cred_files: list = []
         cancelling: ToolCancelled | None = None
@@ -1897,23 +1890,20 @@ class ScriptRunner:
                 if context is not None:
                     context['run_out_dir'] = str(folder / 'run_out')
             capture['work_context'] = context
-            env = _environment(metadata, folder, input_json, sources,
+            env = _environment(metadata, folder, input_json,
                 host_credential_env_names=self.host_credential_env_names, work_context=context,
                 drawer_dir=drawer_dir)
             if target is not None:
                 env['MY_AGENT_RUN_OUT'] = str(folder / 'run_out')
-            ds_runtime = ScriptDatasourceRuntime(self.owner_home, metadata, folder, env, timeout,
-                capture if capture is not None else {}, workspace_root=self.workspace_root)
+            sdk_root = Path(__file__).resolve().parents[2]
             private_roots = _script_private_roots(self.owner_home, self.workspace_root) if (self.restrict_to_roots or has_cred) else ()
             host = self.host_path_protection
             protected_paths = tuple(dict.fromkeys((*self.write_protection.absolute_paths, *host.readonly)))
-            # 数据源写者复核依赖的精确规格/闸门叶：沙箱与Python守卫都按只读保护，更宽写根下也不可改写；不单独改变守卫启用条件。
-            readonly_paths = tuple(dict.fromkeys((*protected_paths, *ds_runtime.readonly_control_paths)))
             denied_write_roots = tuple(dict.fromkeys((*private_roots, *self.write_protection.denied_roots)))
             hidden_paths = tuple(dict.fromkeys((*host.hidden, *self.host_exclusive_paths)))
             quarantine = quarantine_dir(self.owner_home)
             if not any(quarantine.is_relative_to(path) for path in hidden_paths) and (
-                has_cred or capture.get('datasource_variants') or quarantine.is_dir()
+                has_cred or quarantine.is_dir()
             ):
                 hidden_paths = (*hidden_paths, quarantine)
             if has_cred:
@@ -1968,7 +1958,7 @@ class ScriptRunner:
                 runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(executable))
             drawer_check()
             if exact_read_scope:
-                _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, *ds_runtime.read_roots),
+                _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, sdk_root),
                                            self.owner_scope_root, self.agent_home_root)
             child_cwd = folder if history is not None else drawer_dir
             if self.use_sandbox:
@@ -1983,12 +1973,12 @@ class ScriptRunner:
                         shared_skill_roots = (skills,)
                 sandbox = AttemptExecutionSandbox(AttemptSandboxSpec(
                     attempt_view=child_cwd, staging_root=folder, shared_workspace=shared_root, owner_home=shared_root,
-                    extra_write_roots=(folder, drawer_dir, *extra_writes, *ds_runtime.write_roots),
+                    extra_write_roots=(folder, drawer_dir, *extra_writes),
                     public_read_roots=tuple(dict.fromkeys((folder, drawer_dir, *runtime_read_roots,
-                                                          *self.public_read_roots, *ds_runtime.read_roots,
+                                                          *self.public_read_roots, sdk_root,
                                                           *shared_skill_roots))),
                     private_read_roots=private_roots,
-                    protected_write_paths=readonly_paths,
+                    protected_write_paths=protected_paths,
                     write_scope_denied_roots=denied_write_roots,
                     protected_persona_root=self.owner_home,
                     hidden_paths=hidden_paths,
@@ -2017,17 +2007,17 @@ class ScriptRunner:
                                           _PYTHON_GUARD_CODE, file_mode=0o700)
                 resolved_folder = folder.resolve(strict=False)
                 resolved_drawer = drawer_dir.resolve(strict=False)
-                write_roots = (resolved_folder, resolved_drawer, *extra_writes, *ds_runtime.write_roots, Path('/dev'))
+                write_roots = (resolved_folder, resolved_drawer, *extra_writes, Path('/dev'))
                 persona_paths = tuple(path.resolve(strict=False) for path in persona_process_protected_paths(self.owner_home))
                 guard_cfg = {
                     'read_scope_mode': self.read_scope_mode,
-                    'read_roots': [str(p) for p in (resolved_folder, resolved_drawer, *self.public_read_roots, *self.extra_write_roots, *ds_runtime.read_roots)],
+                    'read_roots': [str(p) for p in (resolved_folder, resolved_drawer, *self.public_read_roots, *self.extra_write_roots, sdk_root)],
                     'runtime_read_roots': [str(p) for p in (*runtime_read_roots, *system_read_roots)],
                     'owner_scope_root': str(self.owner_scope_root or ''),
                     'agent_home_root': str(self.agent_home_root or ''),
                     'write_roots': [str(p) for p in write_roots],
                     'write_scope_rules': [(str(root), allowed) for root, allowed in ordered_write_scope_roots(write_roots, denied_write_roots)],
-                    'protected_write_paths': [str(p) for p in (*readonly_paths, *persona_paths)],
+                    'protected_write_paths': [str(p) for p in (*protected_paths, *persona_paths)],
                     'protected_write_patterns': host.patterns,
                     'protected_directory_write_patterns': host.directory_write_patterns,
                     'protected_directory_unlink_patterns': host.directory_unlink_patterns,
@@ -2048,7 +2038,10 @@ class ScriptRunner:
                     'NESTED_SHELL_SANDBOX_UNAVAILABLE', 'sandbox_prepare', 'not_started')
                 refusal.next_action = _NESTED_SHELL_NEXT_ACTION
                 raise refusal
-            command = ds_runtime.wrap_command(command, interpreter, guarded=bool(guarded))
+            if interpreter == 'python3':
+                # 只读预载工作上下文 SDK，避免为包定位授权整个安装目录。
+                bootstrap = sdk_preload_bootstrap() + 'runpy.run_path(sys.argv.pop(1),run_name="__main__")'
+                command = [*command[:3], '-c', bootstrap, str(sdk_root.parent), *command[3:]]
             timings['environment_setup_ms'] += (time.monotonic() - clock) * 1000
             clock = time.monotonic()
             if applied_sandbox:
@@ -2058,7 +2051,7 @@ class ScriptRunner:
                 if sys.platform == 'linux' and interpreter == 'python3':
                     command = _linux_python_loader_argv(command, env, executable, runtime_read_roots)
             timings['directory_discovery_ms'] += (time.monotonic() - clock) * 1000
-            yield metadata, sources, (command, str(child_cwd), env, input_json, timeout)
+            yield metadata, (command, str(child_cwd), env, input_json, timeout)
         except ToolCancelled as exc:
             # 取消是本次尝试的首要终态：下方各拆除步骤照常执行，其异常只记诊断，不能替换取消而改判为配置/清理失败。
             cancelling = exc
@@ -2078,38 +2071,25 @@ class ScriptRunner:
                     if cred_files:
                         capture['cred_fd_closed'] = all(cf.fd_closed for cf in cred_files)
             finally:
-                try:
-                    if ds_runtime is not None:
-                        try:
-                            ds_runtime.close()
-                        except Exception as exc:
-                            if cancelling is not None:
-                                _record_teardown_error(capture, 'data_source_close', 'datasource_manifest', exc)
-                            elif capture.get('run_out_target') is not None:
-                                raise RunOutError('SCRIPT_RUN_OUT_HARVEST_FAILED', archive_phase='data_source_close',
-                                                  path_role='datasource_manifest') from exc
-                            else:
-                                raise
-                finally:
-                    if capture.get('run_out_target') is None:
-                        shutil.rmtree(staging_root, ignore_errors=True)
-                        capture['cred_scratch_cleaned'] = not staging_root.exists()
-                    else:
-                        try:
-                            shutil.rmtree(staging_root)
-                            capture['cred_scratch_cleaned'] = True
-                        except OSError as exc:
-                            capture['cred_scratch_cleaned'] = False
-                            if cancelling is not None:
-                                _record_teardown_error(capture, 'scratch_cleanup', 'staging_root', exc)
-                            else:
-                                raise RunOutError('SCRIPT_RUN_OUT_HARVEST_FAILED', archive_phase='scratch_cleanup',
-                                                  path_role='staging_root') from exc
+                if capture.get('run_out_target') is None:
+                    shutil.rmtree(staging_root, ignore_errors=True)
+                    capture['cred_scratch_cleaned'] = not staging_root.exists()
+                else:
+                    try:
+                        shutil.rmtree(staging_root)
+                        capture['cred_scratch_cleaned'] = True
+                    except OSError as exc:
+                        capture['cred_scratch_cleaned'] = False
+                        if cancelling is not None:
+                            _record_teardown_error(capture, 'scratch_cleanup', 'staging_root', exc)
+                        else:
+                            raise RunOutError('SCRIPT_RUN_OUT_HARVEST_FAILED', archive_phase='scratch_cleanup',
+                                              path_role='staging_root') from exc
 
     # LLM: 原摘要/超时/沙箱链不变；run-out清理前暂存、清理后发表；归档异常硬失败并透传有界脱敏首因。
     # 函数用途: 执行脚本并返回结构化结果，单步调试可显式禁止资产摘要写入。
     def run_script(self, script_id, inputs=None, *, timeout_seconds: int | float | None = None,
-                   override_data_sources=None, network_access: bool | None = None, record_summary: bool = True,
+                   network_access: bool | None = None, record_summary: bool = True,
                    require_json_output: bool = True, offline_test: bool = False):
         from ..tooling.sandbox import SandboxUnavailable
         from ..user_space.task_credential_storage import CredentialInputError
@@ -2126,7 +2106,7 @@ class ScriptRunner:
         # 每次启动尝试在第一道启动前闸门之前取得唯一 launch_id；重试同一逻辑任务会得到新值，不能用可重现的 run_id 代替。
         launch_id = uuid.uuid4().hex
         started_at, timer = time.time(), time.monotonic()
-        metadata, sources, output, stdout, stderr, error, exit_code = {}, {}, {}, '', '', '', None
+        metadata, output, stdout, stderr, error, exit_code = {}, {}, '', '', '', None
         cleanup, capture, execution_error = {}, {'phase': 'preflight', 'timings': dict.fromkeys(_TIMING_FIELDS, 0.0)}, {}
         # 脚本进程与同一 owner 的 shell、沙箱与受控命令共用一个准入份额键（Q-20：受管代次的 user_id 优先，否则 owner 根）。
         capture['admission_owner'] = foreground_admission_owner_key(self.owner_scope_root or self.owner_home)
@@ -2138,16 +2118,15 @@ class ScriptRunner:
         teardown: list[dict] = []
         try:
             inputs = payload({} if inputs is None else inputs)
-            with self._prepare(script_id, inputs, timeout_seconds, override_data_sources, network_access, capture=capture) as prepared:
-                metadata, sources, execution = prepared
+            with self._prepare(script_id, inputs, timeout_seconds, network_access, capture=capture) as prepared:
+                metadata, execution = prepared
                 # 工具初查后脚本可能已更新。两条解析路径都以本次绑定的代码和输出合同为准。
                 contract = metadata.get('io_contract', {})
                 strict_output = require_json_output or any(output_contract_fields(contract))
                 parse_envelope = _parse_result_envelope if strict_output else _parse_flexible_script_output
                 # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
-                variants = capture.get('datasource_variants', ())
-                drawer = DrawerSecretGuard(self.owner_home, script_id) if capture.get('cred_lease_materials') or variants else None
+                drawer = DrawerSecretGuard(self.owner_home, script_id) if capture.get('cred_lease_materials') else None
 
                 def prelaunch_check():
                     _recheck_before_launch(cred_leases, capture)
@@ -2187,8 +2166,6 @@ class ScriptRunner:
                 error = error or 'SCRIPT_CLEANUP_ERROR'
             if not error:
                 # 数字口令替换后可能不再是合法 JSON，先按原合同解析，再脱敏交付。
-                if variants and intents:
-                    output, intents = redact_known_values([output, intents], variants)
                 if has_cred:
                     for lease in cred_leases:
                         turn_red = getattr(lease.credential_use, 'turn_redaction', None)
@@ -2267,12 +2244,6 @@ class ScriptRunner:
             stderr += '\n进程组清理失败: ' + cleanup['message']
         # 后置检查可能已撤回进程输出并换成宿主诊断，不能再从旁路带回原首段。
         stderr_head = capture.get('stderr_head') if not execution_error and error == capture.get('error_code') else None
-        # 完整窗口在字符截断前统一处理，包括没有卡片快照的脚本和宿主追加的诊断。
-        if variants := capture.get('datasource_variants'):
-            (output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown,
-             delivery_receipts) = redact_known_values(
-                [output, stdout, stderr, stderr_head, cleanup, execution_error, inputs, sources, teardown,
-                 delivery_receipts], variants)
         if has_cred:
             for lease in cred_leases:
                 turn_red = getattr(lease.credential_use, 'turn_redaction', None)
@@ -2286,7 +2257,6 @@ class ScriptRunner:
                     execution_error = turn_red.redact_value(execution_error)
                     teardown = turn_red.redact_value(teardown)
                     inputs = turn_red.redact_value(inputs)
-                    sources = turn_red.redact_value(sources)
                     delivery_receipts = list(turn_red.redact_value(delivery_receipts))
         if stderr and not has_cred:
             stderr = redact_sensitive_output_text(stderr)
@@ -2294,18 +2264,18 @@ class ScriptRunner:
             stderr_head = redact_sensitive_output_text(stderr_head)
         stderr_preview = (stderr if stderr_head is None else stderr_head)[:PREVIEW_CHARS]
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
-        # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
+        # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、清理与声明裁决。
         #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。
         effects = script_effects(metadata)
         # 回收时子进程可能返回 0，隔离错误不能覆盖宿主已确认的超时事实。
         failure_outcome, effect_basis = classify_started_failure(
             error_code=capture.get('error_code') or error, exit_code=exit_code, cleanup_failed=bool(cleanup),
-            network_access=capture.get('network_access'), has_sources=bool(sources), effects=effects,
+            network_access=capture.get('network_access'), effects=effects,
             delivery_unverified=bool(delivery_receipts) or delivery_unverified,
         ) if capture.get('started') and error else ('', '')
         context = {'script_id': script_id, 'error_code': error, 'exit_code': exit_code,
                    'stderr_preview': stderr_preview, 'stdout_tail': stdout[-PREVIEW_CHARS:],
-                   'stderr_tail': stderr[-PREVIEW_CHARS:], 'input_payload': inputs, 'data_sources': sources, 'inputs': inputs,
+                   'stderr_tail': stderr[-PREVIEW_CHARS:], 'input_payload': inputs, 'inputs': inputs,
                    'io_contract': metadata.get('io_contract', {})}
         if cleanup:
             context['cleanup_error'] = cleanup
