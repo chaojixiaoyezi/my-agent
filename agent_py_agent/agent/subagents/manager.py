@@ -6,11 +6,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -110,38 +109,10 @@ class SubAgentManager(SubagentKernelMixin):
         execution_mode="",
         owner_scope_root="",
         owner_policy_snapshot=None,
-        collaboration_store_factory=None,
-        defer_persistence=False,
     ):
         params = params or _init_params_from_kwargs(locals())
         _init_manager_state(self, workspace, params)
-        if params.collaboration_store is None and collaboration_store_factory is not None:
-            self._collaboration_store_factory = collaboration_store_factory
-        else:
-            self.collaboration_store = params.collaboration_store
-        _attach_services(self, defer_persistence=defer_persistence)
-
-    def _first_use(self, key, factory):
-        # cached_property 在无 GIL 下允许并发进入。每项只由 setdefault 胜者建库、启动维护。
-        candidate = Future()
-        pending = vars(self).setdefault(key, candidate)
-        if pending is candidate:
-            try:
-                value = factory()
-            except BaseException as exc:
-                vars(self).pop(key)
-                pending.set_exception(exc)
-                raise
-            pending.set_result(value)
-        return pending.result()
-
-    @cached_property
-    def collaboration_store(self):
-        return self._first_use("_collaboration_build", self._collaboration_store_factory)
-
-    @cached_property
-    def persistence(self):
-        return self._first_use("_persistence_build", partial(SubAgentPersistenceService, self))
+        _attach_services(self)
 
     # LLM: 创建、换轮、插话预留和取消共用原 owner 文件锁；同线程嵌套复用，禁止锁内等待模型、启动探测或进程退出。
     # 函数用途: 返回子代理短事务边界，避免旧停止覆盖新执行轮或漏掉正在落盘的孩子。
@@ -761,10 +732,9 @@ def _create_run_params_from_kwargs(values: dict[str, object]) -> CreateRunParams
 
 # LLM: Learning and memory_gate services were removed; this adapter is the only subagent-to-Memory write seam.
 # 函数用途: 装配子代理服务，并把 lesson/finding 统一接到 owner CandidateService。
-def _attach_services(manager: SubAgentManager, *, defer_persistence=False) -> None:
+def _attach_services(manager: SubAgentManager) -> None:
     manager.lifecycle = SubAgentLifecycleService(manager)
-    if not defer_persistence:
-        manager.persistence = SubAgentPersistenceService(manager)
+    manager.persistence = SubAgentPersistenceService(manager)
     manager.base_service = SubAgentBaseService(manager)
     manager.actions = SubAgentActionService(manager)
     manager.board = SubAgentBoardService(manager)
@@ -787,6 +757,7 @@ def _init_manager_state(manager: SubAgentManager, workspace: str | Path, params:
     manager.workspace.mkdir(parents=True, exist_ok=True)
     manager.cards: dict[str, SubAgentCard] = {}
     manager.local_store = params.local_store
+    manager.collaboration_store = params.collaboration_store
     manager.conversation_store = params.conversation_store
     manager.workspace_root = (
         Path(params.workspace_root).resolve()

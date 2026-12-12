@@ -234,7 +234,6 @@ def build_owner_scoped_agent(
             workspace_roots=workspace_roots,
             channel_runtime_health_provider=channel_runtime_health_provider,
             defer_mcp_connect=True,
-            defer_new_stores=True,
         )
     _maybe_seed_feishu_call_name(base_config, owner, agent)  # 飞书首聊自动称呼,best-effort 永不抛
     # J17：作用域 agent 的模型调用账本在构造时已登记进进程准入表，Gateway 停机时一并关门结清（弱引用，逐出回收后自动消失）。

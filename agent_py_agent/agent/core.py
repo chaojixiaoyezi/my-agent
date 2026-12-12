@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from functools import cached_property, partial
+from functools import partial
 from pathlib import Path
 
 from .agent_core.capability_request_tool import CapabilityRequestTool
@@ -569,10 +569,8 @@ class SimpleAgent(
     def skill_learning(self, value: SkillLearningService | None) -> None:
         self._injected_skill_learning = value
 
-    @cached_property
-    def collaboration_store(self):
-        return self.subagents.collaboration_store
-
+    # LLM: 保持 owner 初始化顺序；会话库显式绑定owner_compact_dir，defer仅透传实例MCP策略，默认eager、不修改配置或子worker策略；home绑定后登记弱活动源。
+    # 函数用途: 按真实owner装配代理及统一冷检查点路径，可为控制面延后普通MCP连接。
     def __init__(
         self,
         config: AgentConfig,
@@ -581,7 +579,6 @@ class SimpleAgent(
         *,
         channel_runtime_health_provider: RuntimeHealthProvider | None = None,
         defer_mcp_connect: bool = True,
-        defer_new_stores: bool = False,
     ):
         """initialize all SimpleAgent collaborators and register orchestration tools.
 
@@ -658,9 +655,7 @@ class SimpleAgent(
             compact_root=self.home_paths.owner_compact_dir, subagent_workspace=paths["subagent_workspace"],
         )
         _wire_memory_curator(self, config)
-        # 已有工作区保留原启动修复。首次使用的新工作区无需预建空投影。
-        if not defer_new_stores or paths["collaboration_workspace"].exists():
-            self.collaboration_store = CollaborationStore(paths["collaboration_workspace"])
+        self.collaboration_store = CollaborationStore(paths["collaboration_workspace"])
         with measure_restart_startup("index_warm"):
             self.scheduler_repository = SchedulerRepository(
                 self.home_paths.owner_scheduler_dir,
@@ -705,7 +700,7 @@ class SimpleAgent(
                 self.subagents.runtime_db, self.conversation_store, task_id=task_id),
         )
         with measure_restart_startup("db_open"):
-            self.subagents = _build_subagent_manager(self, paths, defer_new_stores=defer_new_stores)
+            self.subagents = _build_subagent_manager(self, paths)
         from .scheduler.active_run_closeout import RoundSupervision
         self.scheduler_service.round_supervision = RoundSupervision(self)
         self.memory_curator.state_store.bind_compact_repository(self.subagents.runtime_db)
@@ -1272,7 +1267,7 @@ def _scheduler_follow_up_policy(agent: SimpleAgent) -> SchedulerFollowUpPolicy:
 #   子代理权限独立封顶于WorkspaceWrite并留在结构化owner/task范围内；仅当enable_self_learning开启时挂载skill_proposals。
 # 函数用途: 创建子代理管理器并绑定原能力配置读口；共享工作区但不递归传递管理员全盘权限；
 # 同时按自学习开关接上当前 owner 的 Skill 提案服务。
-def _build_subagent_manager(agent: SimpleAgent, paths: dict, *, defer_new_stores=False) -> SubAgentManager:
+def _build_subagent_manager(agent: SimpleAgent, paths: dict) -> SubAgentManager:
     from .capability.runtime_config_reload import capability_config_for_paths
 
     workspace_root = agent.effective_workspace_root
@@ -1281,9 +1276,7 @@ def _build_subagent_manager(agent: SimpleAgent, paths: dict, *, defer_new_stores
     manager = SubAgentManager(
         paths["subagent_workspace"],
         local_store=agent.local_store,
-        collaboration_store=vars(agent).get("collaboration_store"),
-        collaboration_store_factory=partial(CollaborationStore, paths["collaboration_workspace"]),
-        defer_persistence=defer_new_stores and not paths["subagent_workspace"].exists(),
+        collaboration_store=agent.collaboration_store,
         conversation_store=agent.conversation_store,
         workspace_root=workspace_root,
         workspace_roots=workspace_roots,
