@@ -17,6 +17,12 @@ def _no_repair_scan(monkeypatch):
                         lambda home, **_kwargs: {'scanned': 0, 'created': 0, 'woken': 0, 'closed': 0})
 
 
+@pytest.fixture(autouse=True)
+def _verified_im_owner(tmp_path):
+    from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+    bind_admin_channel_identity(tmp_path / 'home', 'feishu', 'synthetic')
+
+
 # LLM: PA（01f1a9234）起监控提醒另走 monitor-attention:<job>:<notice> 键发到来源会话，与本轮冻结结果投递
 #   （background-wake:<wake>）互不替代；本文件的次数断言只数本轮结果投递，提醒单独核对。
 # 函数用途: 把渠道尝试拆成本轮结果投递与监控提醒两组。
@@ -68,7 +74,9 @@ def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monke
     original = notices[0][0].idempotency_key
     channel.status = 'sent'
     from agent_py_agent.agent.conversation.background_delivery import flush_attention
-    flush_attention(case.agent, job_id)
+    flush_attention(case.agent, job_id, now=held[0]['retry_at']-1)
+    assert len(_split_attempts(channel)[1]) == 1
+    flush_attention(case.agent, job_id, now=held[0]['retry_at'])
     attempts, notices = _split_attempts(channel)
     assert attempts == [] and [row[0].idempotency_key for row in notices] == [original, original]
     assert case.agent.scheduler_repository.get_job(job_id)['attention']['notices'] == []

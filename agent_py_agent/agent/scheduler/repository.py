@@ -570,7 +570,7 @@ class _SchedulerJobOperations:
             now=current,
         ))
         from .delivery_policy import validate_repository_delivery
-        validate_repository_delivery(self, normalized.get("delivery"))
+        normalized["delivery"] = validate_repository_delivery(self, normalized.get("delivery"))
         for rule in normalized.get("rules", []):
             validate_repository_delivery(self, rule.get("delivery"))
         from .event_source_lifecycle import validate_event_job
@@ -645,7 +645,7 @@ class _SchedulerJobOperations:
                 base = single_job_before_restore(job)
             updated = sync_definition_generations(_updated_job(base, patch, now=current), job)
             from .delivery_policy import validate_repository_delivery
-            validate_repository_delivery(self, updated.get("delivery"))
+            updated["delivery"] = validate_repository_delivery(self, updated.get("delivery"))
             for rule in updated.get("rules", []):
                 validate_repository_delivery(self, rule.get("delivery"))
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job

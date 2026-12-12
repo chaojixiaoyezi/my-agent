@@ -353,7 +353,6 @@ class _AttentionWake:
             record_notice_results,
         )
         from .service import _SCHEDULER_WAKE_REASON
-        from .thread_fallback import attention_delivery_thread
 
         repo, store = service.repository, service.conversation_store
         try:
@@ -363,13 +362,12 @@ class _AttentionWake:
             pending = pending_attention_notices(job, now=clock)
             if not pending:
                 return
-            if (job.get('delivery') or {}).get('targets'):
-                from ..conversation.background_delivery import attention_routes
-                from .delivery_policy import _repository_delivery_agent
-                routes = attention_routes(_repository_delivery_agent(repo), job, decision=False)
-                thread = next((dest[0] for dest in routes.values() if dest), None)
-            else:
-                thread = attention_delivery_thread(repo, store, job)
+            from ..conversation.background_delivery import attention_routes
+            from .delivery_policy import _repository_delivery_agent
+
+            agent = getattr(getattr(service, 'round_supervision', None), 'agent', None)
+            routes = attention_routes(agent or _repository_delivery_agent(repo), job, decision=False)
+            thread = next((dest[0] for dest in routes.values() if dest), None)
             if thread is not None:
                 try:
                     store.wakes.raise_signal({

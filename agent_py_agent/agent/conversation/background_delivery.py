@@ -1424,6 +1424,9 @@ def _attention_route(agent, job, decision):
     thread = attention_delivery_thread(agent.scheduler_repository, agent.conversation_store, job, prefer_notification=decision)
     if thread is None:
         return None
+    if ((thread.owner_id and thread.owner_id != home.owner_id)
+            or (thread.owner_home and thread.owner_home != str(home.owner_home_dir))):
+        return None
     # 已验证的兜底快照只含授权绑定，重载同一线程会把竞争绑定重新带进路由。
     channel, target = resolve_background_route(BackgroundRouteDependencies(
         load_thread=lambda key: thread if key == thread.thread_id else load_source(key),
@@ -1431,13 +1434,18 @@ def _attention_route(agent, job, decision):
         owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
                                 str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
     explicit_route = bool(job.get('notification_binding')) or thread.thread_id != job['thread_id']
-    if decision and not explicit_route and getattr(home, 'owner_kind', '') == 'user':
-        # 多监控汇总只发给这位 owner，不能把其他来源会话的监控名发进一个群。
+    if not explicit_route and getattr(home, 'owner_kind', '') == 'user' and (
+            decision or channel in PROACTIVE_PUSH_CHANNELS):
+        # 个人空间的会话可能还有其他成员，提醒只给本人。
         from ..user_space.owner_resolver import owner_identity_from_owner_id
         owner = owner_identity_from_owner_id(home.owner_id)
         if owner.provider != 'local':
             channel, target = owner.provider, owner.owner_id
     if channel in PROACTIVE_PUSH_CHANNELS and target:
+        if getattr(home, 'owner_kind', '') == 'main' and thread.owner_id:
+            from ..user_space.admin_channel_identity import find_admin_channel_identity
+            if find_admin_channel_identity(home.root, channel, target) is None:
+                return None
         destination = ('channel', channel, target)
         if decision and (explicit_route or getattr(home, 'owner_kind', '') == 'main'):
             origin = (thread.metadata.get(EXECUTION_ORIGIN_KEY) or {}).get('binding')
@@ -1453,8 +1461,46 @@ def _attention_route(agent, job, decision):
     return thread, channel, target, json.dumps(destination, ensure_ascii=True)
 
 
+def _primary_attention_route(agent, job):
+    from ..runtime_errors import DataCorruptionError
+
+    try:
+        return _verified_primary_route(agent, job)
+    except (DataCorruptionError, KeyError, ValueError):
+        return None
+
+
+def _verified_primary_route(agent, job):
+    """只认本机默认对话或可核实的本人私聊。群没有个人兜底，不能按最近活跃的人选收件人。"""
+    import json
+
+    from ..scheduler.delivery_policy import available_delivery_targets, verified_target_thread
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .channels import LOCAL_AGENT_USER_ID, LOCAL_CHAT_CHANNEL
+
+    home = agent.home_paths
+    owner = owner_identity_from_owner_id(home.owner_id)
+    if (job.get('owner') or {}).get('id') != home.owner_id:
+        return None
+    if owner.provider == 'local' and owner.owner_kind == 'main':
+        thread, error = agent.conversation_store.threads.resolve_report(channel=LOCAL_CHAT_CHANNEL,
+            channel_user_id=LOCAL_AGENT_USER_ID, channel_conversation_id='default')
+        if error or thread is None:
+            return None
+        row = {'channel': LOCAL_CHAT_CHANNEL, 'account_id': LOCAL_AGENT_USER_ID, 'chat_id': 'default'}
+        thread = verified_target_thread(agent, row, thread.thread_id)
+        return thread, 'internal', thread.thread_id, json.dumps(('thread', thread.thread_id))
+    if owner.owner_kind == 'user' and owner.provider in PROACTIVE_PUSH_CHANNELS:
+        rows = [row for row in available_delivery_targets(agent)
+                if row['channel'] == owner.provider and row['account_id'] == owner.owner_id]
+        if len(rows) == 1:
+            thread = verified_target_thread(agent, rows[0], rows[0]['thread_id'])
+            return thread, owner.provider, owner.owner_id, json.dumps(('channel', owner.provider, owner.owner_id))
+    return None
+
+
 def attention_routes(agent, job, *, decision):
-    """目的地按实际收件人或本地会话去重；失效绑定独立记欠账，不替换收件人。"""
+    """按实际收件人去重。仅提醒可回到本人的主会话，业务结果不走此入口。"""
     import json
 
     from ..runtime_errors import DataCorruptionError
@@ -1462,7 +1508,7 @@ def attention_routes(agent, job, *, decision):
         ScheduleDeliveryTargetUnauthorized,
         available_delivery_targets,
         normalize_delivery,
-        verified_target_row,
+        verified_notice_target,
         verified_target_thread,
     )
     from ..scheduler.repository import _thaw_store_payload
@@ -1471,7 +1517,7 @@ def attention_routes(agent, job, *, decision):
 
     delivery = job.get('delivery') or {}
     if not delivery.get('targets'):
-        route = attention_route(agent, job, decision=decision)
+        route = attention_route(agent, job, decision=decision) or _primary_attention_route(agent, job)
         return {route[3]: route[:3]} if route else {'missing:' + job['job_id']: None}
 
     policy = normalize_delivery(_thaw_store_payload(delivery))
@@ -1503,7 +1549,7 @@ def attention_routes(agent, job, *, decision):
                         raise KeyError('本地会话归属已变化')
                     channel, target = 'internal', thread.thread_id
                 else:
-                    row = verified_target_row(available, spec)
+                    row = verified_notice_target(available, spec)
                     thread = verified_target_thread(agent, row, row['thread_id'])
                     channel = 'internal' if row['local'] else row['channel']
                     target = thread.thread_id if row['local'] else binding_delivery_target(
@@ -1513,6 +1559,11 @@ def attention_routes(agent, job, *, decision):
             routes.setdefault(key, (thread, channel, target))
         except (DataCorruptionError, KeyError, ValueError):
             routes['missing:' + job['job_id'] + ':' + spec.get('binding_id', kind)] = None
+    if any(dest is None for dest in routes.values()):
+        primary = _primary_attention_route(agent, job)
+        if primary:
+            routes = {key: dest for key, dest in routes.items() if dest}
+            routes.setdefault(primary[3], primary[:3])
     return routes
 
 
@@ -1559,7 +1610,10 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
             routed = {**item, 'text': text, 'dispatch_key': dispatch_key}
             statuses[key] = _deliver_attention(agent, service, job, routed, dest,
                 decision=expected_route is not None, exact_local=explicit and dest[1] == 'internal')
-        if any(status is not None for status in statuses.values()):
+        if explicit and expected_route is None and routes and all(not route_notice_pending(item, k) for k in routes):
+            # 消失的地址回落到了本次已成功的目的地，直接核销旧欠账。
+            results[item['notice_id']] = 'sent'
+        elif any(status is not None for status in statuses.values()):
             results[item['notice_id']] = statuses if explicit and expected_route is None else next(iter(statuses.values()))
     return results
 
