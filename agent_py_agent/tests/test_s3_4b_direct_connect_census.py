@@ -47,8 +47,6 @@ _REGISTERED = {
     ("agent/gateway_parts/history_ledger.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/owner_snapshot_cache.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/local_storage/schema.py", "_connect"): (1, "scoped_connection 工厂；协调器分支改走 _connect_coordinator 的预算连接"),
-    ("agent/assets/datasource_store.py", "open_sqlite"): (1, ":memory: 数据源"),
-    ("agent/assets/datasource_store.py", "_export_sqlite"): (1, ":memory: 校验库"),
     ("agent/common/runtime_manifest.py", "_static_manifest"): (1, ":memory: 读 SQLite 版本"),
     ("agent/user_space/owner_directory_index.py", "__init__"): (1, "匿名临时库，SQLite 自建自删，不落 owner 目录"),
     ("agent/conversation/claim_activity_projection.py", "_connection"): (1, "进程私有临时目录里的单条缓存连接，无人共用"),
