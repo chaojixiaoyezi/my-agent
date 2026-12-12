@@ -259,6 +259,21 @@ class _RunIndexPool(PooledSqlite):
             state.file_binding = (main.st_dev, main.st_ino), {}
 
     def _cached_schema_current(self, db):
+        # 池已比对目录、主库、侧车和池代次。只在独占物理连接上记一次完整核验的结果。
+        # 只读连接不做 DDL；写连接还要识别不会增加 total_changes 的本地 DDL。
+        if not self._check_meta or db.in_transaction:
+            return self._verify_schema(db)
+        stamp = (db._index_identity, self.read_only, db.total_changes,
+                 db.execute("PRAGMA data_version").fetchone()[0],
+                 None if self.read_only else db.execute("PRAGMA schema_version").fetchone()[0])
+        if getattr(db, "_verified_index_schema", None) == stamp:
+            return True
+        if not self._verify_schema(db):
+            return False
+        db._verified_index_schema = stamp
+        return True
+
+    def _verify_schema(self, db):
         if not self._schema_current(db):
             return False
         if self._runtime_schema_current is not None and not self._runtime_schema_current(db):
@@ -1016,6 +1031,8 @@ class SubagentRunIndex:
                                  check_same_thread=False, cached_statements=0, factory=_RunIndexConnection)
             try:
                 verified = _verify_sqlite_files(self.workspace, self.path, root, files)
+                main = verified[self.path]
+                db._index_identity = main.st_dev, main.st_ino
                 if born_without_family:
                     self._pool._bind_born_main(_require_empty_sqlite_birth(self.path, verified))
                 if self.read_only:

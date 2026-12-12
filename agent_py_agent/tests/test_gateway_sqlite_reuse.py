@@ -22,6 +22,7 @@ from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
+from agent_py_agent.agent.subagents.services.persistence import run_index
 from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
@@ -258,6 +259,29 @@ def test_write_generation_read_once_per_transaction(tmp_path, isolated_sqlite_ca
             db.execute("BEGIN IMMEDIATE")
         assert not db.in_transaction
     assert sum("FROM metadata WHERE key='schema_generation'" in sql for sql in trace) == 2
+
+
+def test_run_index_rechecks_changed_generation(tmp_path, monkeypatch, isolated_sqlite_cache):
+    index = SubagentRunIndex(tmp_path)
+    calls = []
+    original = run_index._schema_generation
+
+    def read(db):
+        calls.append(db)
+        return original(db)
+
+    monkeypatch.setattr(run_index, "_schema_generation", read)
+    for _ in range(4):
+        with index.committed() as db:
+            assert db.execute("SELECT 1").fetchone() == (1,)
+    stable = len(calls)
+    with closing(sqlite3.connect(index.path)) as other:
+        other.execute("UPDATE meta SET value=value+1 WHERE key='schema'")
+        other.commit()
+    with pytest.raises(run_index.SubagentRunIndexUnavailable), index.committed():
+        pytest.fail("已升代的索引不能再借出")
+    assert len(calls) > stable
+    assert stable <= 2
 
 
 def test_local_sibling_preserves_maintenance_deadline(tmp_path, isolated_sqlite_cache):
