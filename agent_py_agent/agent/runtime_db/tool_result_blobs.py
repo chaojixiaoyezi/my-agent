@@ -773,12 +773,12 @@ def _remove_due(home, db, row, unlink_guard, *, deadline):
         return True
 
 
-def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline):
-    # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进。
+def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, skip=""):
+    # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进；skip 分片正在枚举时不删。
     _refresh_index_busy_timeout(db, deadline)
     row = db.execute("SELECT * FROM blobs WHERE legacy_at<=? AND packed_at<=? AND (legacy_at,sha256)>(?,?) "
-                     "ORDER BY legacy_at,sha256 LIMIT 1", (cutoff, cutoff, cursor.get("at", -1e100),
-                                                          cursor.get("digest", ""))).fetchone()
+                     "AND substr(sha256,1,2)<>? ORDER BY legacy_at,sha256 LIMIT 1",
+                     (cutoff, cutoff, cursor.get("at", -1e100), cursor.get("digest", ""), skip)).fetchone()
     if row is None:
         return None
     facts["scanned"] += 1
@@ -846,9 +846,18 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
             shard, cursor = start[0], json.loads(start[1])
             scan.valid &= start == (0, "{}")
             with _index(home, write=True, deadline=deadline) as db:
+                # 到期旧件不等整轮发现扫完：每片先用至多一半条数与时长删一页，发现总留另一半，不会饿死；
+                # 发现游标停在分片中途时不删该分片，免得移动其目录枚举偏移。
+                due = {} if allow_unlink and shard < 256 and max_entries > 1 else None
+                due_until = (time.monotonic() + deadline) / 2
+                skip = f"{shard:02x}" if cursor else ""
                 while facts["scanned"] < max_entries and time.monotonic() < deadline:
                     try:
-                        if shard < 256:
+                        if due is not None and facts["scanned"] < max_entries // 2 and time.monotonic() < due_until:
+                            due = _expire(home, db, due, now - unlink_grace_seconds, facts, unlink_guard,
+                                          deadline=deadline, skip=skip)
+                        elif shard < 256:
+                            due = None
                             shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts,
                                                       deadline=deadline, scan=scan)
                         else:

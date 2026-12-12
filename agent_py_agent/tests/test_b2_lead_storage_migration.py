@@ -1614,3 +1614,71 @@ def test_idle_shadow_rechecks_on_wal_and_audit_but_keeps_backup_expiration(tmp_p
             pytest.fail("本地库发现未到轮尾")
     assert expiration == [database] * 4
     assert calls == [database] * 3
+
+
+@pytest.mark.parametrize("relative", ["local/main", "providers/feishu/users/ou-due"])
+def test_due_legacy_tool_result_is_unlinked_while_grace_scan_is_mid_cycle(tmp_path, relative):
+    from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
+
+    home = tmp_path / "owners" / relative
+
+    def write(text):
+        raw = json.dumps({"output": text}).encode()
+        source = home.joinpath(*blobs.legacy_parts(hashlib.sha256(raw).hexdigest()))
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(raw)
+        return source
+
+    def run(now):
+        receipt = blobs.compact_legacy_tool_result_blobs_slice(
+            home, max_entries=16, max_ms=5000, now=now, unlink_grace_seconds=600)
+        assert not receipt.get("error"), receipt
+        return receipt
+
+    def settle(now):
+        for _ in range(100):
+            if run(now)["complete"]:
+                return
+        raise AssertionError("pack cycle did not finish")
+
+    due = write("due")
+    settle(500)
+    in_grace = [write(f"grace-{index}") for index in range(300)]
+    settle(1000)
+    assert due.exists()
+    # 300 个冷静期旧件约需 19 片才扫完一轮；已到期的那一件不能等整轮发现结束（K=1 片）。
+    receipts = [run(1100) for _ in range(2)]
+    assert not due.exists() and sum(receipt["unlinked"] for receipt in receipts) == 1
+    assert not any(receipt["complete"] for receipt in receipts)
+    assert all(path.exists() for path in in_grace)
+
+
+def test_idle_scan_proof_cache_keeps_string_paths_under_total_bound(tmp_path):
+    import threading
+
+    from agent_py_agent.agent.local_storage import cold_segment_engine as engine
+
+    def fill(out):
+        limit = engine.IdleStorageScan
+        for key in range(limit.max_proofs + 8):
+            owner = tmp_path / f"owner-{key}"
+            scan = engine.IdleStorageScan(owner / "index.sqlite3", 1, owner)
+            assert not scan.unchanged(1.0)
+            for name in range(limit.max_proof_paths - 3):
+                scan.watch(owner / f"source-{name}")
+            scan.remember()
+        state = vars(engine._idle_scans)
+        stored = [path for _, _, stamps in state["entries"].values() for path, _ in stamps]
+        kinds = {type(path) for path in stored} | {type(part) for key in state["entries"] for part in (key[0], *key[1])}
+        hits = [engine.IdleStorageScan(tmp_path / f"owner-{key}" / "index.sqlite3", 1, tmp_path / f"owner-{key}")
+                .unchanged(1.0) for key in (0, limit.max_proofs + 7)]
+        out.append((state["paths"], len(stored), len(state["entries"]), kinds, hits))
+
+    out = []
+    worker = threading.Thread(target=fill, args=(out,))
+    worker.start()
+    worker.join()
+    paths, stored, proofs, kinds, hits = out[0]
+    # 总路径封顶（字符串键，约数 MB），满载不挤掉仍在复查期内的证明，轮转访问保住已有命中。
+    assert paths == stored <= engine.IdleStorageScan.max_paths and proofs <= engine.IdleStorageScan.max_proofs
+    assert kinds <= {str, int} and str in kinds and hits == [True, False]
