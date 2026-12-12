@@ -337,6 +337,53 @@ def cancel_scheduled_task(agent, repository, run):
         return {**facts, 'error_code': getattr(exc, 'error_code', 'SCHEDULER_CANCEL_UNCONFIRMED'), 'error_type': type(exc).__name__}
 
 
+def _pending_reason(agent, run, current):
+    from ..conversation.run_claim import user_input_turn_on_lane
+    from ..conversation.runtime import _background_claim_scope_id
+    from ..runtime_errors import DataCorruptionError
+    from .policy import queue_expired
+
+    service = getattr(agent, "scheduler_service", None)
+    if run["status"] == "running":
+        # 原执行链先写 started_at，再把脚本交给池。不能把池里别的任务算成本轮排队。
+        pool = getattr(service, "monitor_pool", None)
+        if pool is not None and pool.waiting_for_capacity(
+                agent.home_paths.owner_home_dir, run["job_id"], run["run_id"]):
+            return "monitor_pool", "等待监控执行池空位"
+        return None
+    if run["status"] not in {"queued", "claimed"} or run.get("started_at"):
+        return None
+    if run.get("cancel_requested_at"):
+        return "cancel_requested", "已请求停止，等待确认"
+    if queue_expired(run, current):
+        return "queue_expired", "排队已超时，等待结清"
+    if run["status"] == "claimed":
+        return "claimed", "调度已领取，尚未开工"
+    if not run.get("wake_signal_id"):
+        return "awaiting_dispatch", "已预约，等待派发"
+    store, thread = agent.conversation_store, run["thread_id"]
+    try:
+        if service is None or service.pending_run_wake(run) is None:
+            return "wake_unverified", "暂未核实本轮唤醒，等待调度复核"
+        if (user_input_turn_on_lane(store, thread, agent=agent)
+                or store.claims.turn_blocks_background(thread, current=current, foreground_only=False,
+                                                       exclude_task_id=run["run_id"])):
+            if not _background_claim_scope_id(store, thread, run["run_id"]):
+                return "conversation_busy", "等待当前会话回合结束"
+    except (OSError, ValueError, KeyError, DataCorruptionError):
+        return "wake_unverified", "暂未核实本轮唤醒，等待调度复核"
+    return "wake_pending", "唤醒已发布，尚未领取"
+
+
+def pending_run_fields(agent, run, current):
+    """从预约时刻计算轮次年龄，不把等待时长当作执行耗时。"""
+    reason = _pending_reason(agent, run, current)
+    if reason is None:
+        return {}
+    return {"pending_reason": reason[0], "pending_message": reason[1],
+            "pending_age_seconds": round(max(0.0, current - float(run["created_at"])), 3)}
+
+
 # LLM: 检查只读准确 job 所有 active rules 和 TaskLink，不读正文或其它监控；runner 活性由原出生指纹合同判定。
 # 函数用途: 展示当前执行、等待及取消状态，供用户决定是否重新核对或停止。
 def inspect_monitor_execution(agent, repository, job_id, *, actor=None):
@@ -345,6 +392,7 @@ def inspect_monitor_execution(agent, repository, job_id, *, actor=None):
     authorize_job(repository, job, actor, home_root=getattr(getattr(agent, 'home_paths', None), 'root', None), operation='read')
     rows, errors = repository._valid_runs(repository._store_snapshot(readonly=True))
     result = []
+    current = time.time()
     for run in rows:
         if run['job_id'] != job_id:
             continue
@@ -354,8 +402,10 @@ def inspect_monitor_execution(agent, repository, job_id, *, actor=None):
             'task_status': getattr(link, 'status', 'unknown') if not error else 'unknown',
             'runner_liveness': _runner_liveness(run) if run['status'] in {'claimed', 'running'} else 'not_claimed',
             'cancel_requested': bool(run.get('cancel_requested_at')), 'cancel_cleanup_confirmed': run.get('cancel_cleanup_confirmed') is True,
-            'pending_input_count': len(getattr(link, 'input_dependency_refs', ())) if not error else None})
-    return {'job_id': job_id, 'version': job['version'], 'runs': result, 'load_error_codes': errors}
+            'pending_input_count': len(getattr(link, 'input_dependency_refs', ())) if not error else None,
+            **pending_run_fields(agent, run, current)})
+    return {'job_id': job_id, 'version': job['version'], 'definition_generation': job.get('definition_generation', 1),
+            'runs': result, 'load_error_codes': errors}
 
 
 # LLM: recovery 只做原死亡证明与同 ID waiting 对账，禁止重开存活执行或借用另一监控；CAS 由原恢复事务复核。

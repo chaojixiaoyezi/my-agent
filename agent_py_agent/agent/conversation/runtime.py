@@ -4260,6 +4260,31 @@ def _consume_due_policies(
             reports.append(report)
 
 
+def _gateway_ready_wakes(scheduler, page, deadline):
+    """先让原分页取得工位，空位再查本次派发已确认的信号，不等目录游标绕回。"""
+    yield from page
+    if time.monotonic() >= deadline:
+        return
+    hints = scheduler.__dict__.pop("_gateway_scheduler_wake_ids", ())
+    if not hints:
+        return
+    from ..runtime_errors import DataCorruptionError
+    from ..scheduler.service import is_scheduler_run_wake
+
+    seen = {signal.wake_signal_id for signal in page}
+    for wake_id in hints:
+        if time.monotonic() >= deadline:
+            break
+        if wake_id in seen:
+            continue
+        try:
+            signal = scheduler.store.wakes.pending_one(wake_id, deadline=deadline)
+        except (OSError, ValueError, DataCorruptionError):
+            continue  # 提示不接管坏行或锁忙，原派发和目录游标仍会复核。
+        if signal is not None and signal.wake_signal_id == wake_id and is_scheduler_run_wake(signal):
+            yield signal
+
+
 # LLM: Ready-thread discovery may inspect durable sources but must not claim, consume, or run them;
 # the per-thread execution lane remains authoritative; an admitted-thread limit skips lower-priority scans.
 # 函数用途: 按持久 wake、observation 和到期 policy 找出后台会话，满额后立即停止后续扫描。
@@ -4294,7 +4319,8 @@ def _ready_background_thread_ids(
         if wake_cursor is None or wake_cursor.done:
             wake_cursor = scheduler.store.wakes.planning_pending_cursor()
             scheduler._gateway_ready_wake_cursor = wake_cursor
-        signals = wake_cursor.page(limit=max(1, min(limit, 16)), deadline=deadline)
+        page = wake_cursor.page(limit=max(1, min(limit, 16)), deadline=deadline)
+        signals = _gateway_ready_wakes(scheduler, page, deadline)
     else:
         return ()
     for signal in signals:
@@ -4561,6 +4587,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         if cursor is not None:
             cursor.close()
             self._gateway_ready_wake_cursor = None
+        self.__dict__.pop("_gateway_scheduler_wake_ids", None)
         self._gateway_ready_observation_cursor = None
         self._gateway_ready_observations_incomplete = False
         self._gateway_ready_progress_names = []
@@ -5143,9 +5170,12 @@ class _BackgroundSchedulerTickMixin:
                     self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
                     notify()
                 else:
-                    self.scheduler_service.prepare_tick_slice(
+                    wake_ids = self.scheduler_service.prepare_tick_slice(
                         now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
                     )
+                    if wake_ids:
+                        # 只留最近一页定位提示。执行权仍取自原唤醒、调度租约和会话车道。
+                        self._gateway_scheduler_wake_ids = wake_ids
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
                 reason = exc.reason_code or "owner_quota_unavailable"

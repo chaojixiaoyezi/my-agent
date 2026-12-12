@@ -139,7 +139,7 @@ class SchedulerTickProgress:
             or any(key is not None for key in self.after.values())
         )
 
-    def run(self, service, *, now, deadline, limit, notify):
+    def run(self, service, *, now, deadline, limit, notify, ready_wake_ids):
         repo = service.repository
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         supervisor = getattr(service, "round_supervision", None)
@@ -216,6 +216,8 @@ class SchedulerTickProgress:
                     self._held_log_at.pop(name, None)
                     if name == "history":
                         self.history_pending = not result.get("complete", False)
+                    elif name == "dispatch":
+                        ready_wake_ids.extend(result)
                     if page.resume_phase:
                         return
                 finally:

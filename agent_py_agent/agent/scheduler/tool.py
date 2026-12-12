@@ -94,11 +94,11 @@ _ACTIONS = {
     "settle": "按本人决定结清",
     "delete": "删除并停跑",
     "takeover": "接管通知",
-    "execution": "查执行和等待",
+    "execution": "查执行、等待原因和预约时长",
     "cancel": "只停当轮",
     "recover": "核对中断或卡顿",
     "run_now": "预约一轮，等待调度",
-    "history": "查历史(上次limit=1)",
+    "history": "查历史(上次limit=1)，另列等待中的轮次",
     "status": "调度器状态",
 }
 _REMOVED_PARAMS = frozenset({
@@ -478,8 +478,10 @@ class ScheduleTool(BaseTool):
         if action == 'execution':
             from .control import inspect_monitor_execution
             thread_id, _task = _conversation_scope(self.agent)
-            return _success(action, inspect_monitor_execution(self.agent, repository, job_id,
-                actor=resolve_host_actor(self.agent, thread_id)))
+            facts = inspect_monitor_execution(self.agent, repository, job_id,
+                actor=resolve_host_actor(self.agent, thread_id))
+            facts.pop("version")
+            return _success(action, facts)
         if action == "history":
             statuses = _parse_statuses(params.get("status"), action="history")
             since = _parse_history_time_bound(params.get("since"), field_name="since")
@@ -503,6 +505,10 @@ class ScheduleTool(BaseTool):
                 "runs": [_run_projection(row, metadata_only=metadata_only) for row in rows],
                 "load_error_codes": errors,
             }
+            pending = _pending_history(self.agent, repository, job_id, statuses=statuses, since=since, until=until,
+                                       trigger=trigger_filter, limit=_limit(params))
+            if pending:
+                payload["pending_runs"] = pending
             coverage = repository.last_history_coverage
             if coverage:
                 payload["coverage"] = coverage
@@ -1420,6 +1426,33 @@ def _parse_statuses(value: object, *, action: str) -> tuple[str, ...]:
         if normalized not in cleaned:
             cleaned.append(normalized)
     return tuple(cleaned)
+
+
+def _pending_history(agent, repository, job_id, *, statuses, since, until, trigger, limit):
+    """终态历史仍按结束时间分页。另列等待中的轮次，时间过滤用预约时间。"""
+    from .control import pending_run_fields
+
+    if statuses and not {"queued", "claimed", "running"}.intersection(statuses):
+        return []
+    store = repository._store_snapshot(readonly=True, include_clock=False)
+    rows = repository._runs_for_jobs(store, {job_id})
+    current = time.time()
+    result = []
+    for run in sorted(rows, key=lambda row: row["created_at"], reverse=True):
+        if (statuses and run["status"] not in statuses) or (trigger and run.get("trigger") != trigger):
+            continue
+        reserved = run["created_at"]
+        if (since is not None and reserved < since) or (until is not None and reserved > until):
+            continue
+        if fields := pending_run_fields(agent, run, current):
+            result.append({"run_id": run["run_id"], "rule_id": run.get("rule_id") or "rule1",
+                           "trigger": run.get("trigger", ""), "status": run["status"],
+                           "definition_generation": run["definition_generation"],
+                           "reserved_at": iso_from_timestamp(reserved),
+                           "started_at": iso_from_timestamp(run.get("started_at")), **fields})
+            if len(result) == limit:
+                break
+    return result
 
 
 def _parse_history_time_bound(value: object, *, field_name: str) -> float | None:

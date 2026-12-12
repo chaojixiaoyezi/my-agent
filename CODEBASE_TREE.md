@@ -7,6 +7,7 @@
 - `agent_py_agent/tests/test_scheduler_merge_recovery.py` 联测两类 owner 的提醒归属、取消墓碑和投递路由。
 - `agent_py_agent/tests/test_scheduler_quarantined_wake_heal.py` 覆盖 TUI 与飞书的定时唤醒隔离、原轮结算和后续周期。
 - `agent_py_agent/tests/test_scheduler_wake_progress.py` 验证手动轮次等候前台释放，以及准备阶段耗尽预算后下一轮唤醒仍能执行。
+- `agent_py_agent/tests/test_scheduler_admission.py` 验证分页未扫到已发布轮次时的及时领取、回合让行和两类用户的等待原因。
 - `agent_py_agent/tests/test_scheduler_model_recovery.py` 覆盖两类用户的监控模型替代、原会话提醒、暂停恢复与旧代隔离。
 
 ## 8420 工具归档索引回归

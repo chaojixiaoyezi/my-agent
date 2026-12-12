@@ -227,7 +227,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "b8f856c20bb29483cfbb27c99d5bbbd81a052d5e503c2d7b493e8b675a723445",
+    "body_hash": "85fb6c236e126671cc00bd7e6895bc475cb7bba9fa722e0a9d71d29a81dd6bca",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1498,7 +1498,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。已有credential_ref用status查安全状态和别名。仅有别名无法核实，未获授权也不能判定不存在。只查询时不发卡。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。固定脚本用 agent_py_agent.runtime_sdk 的 credential_request(target, method, path_or_url)，collected 先 configure。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -2188,7 +2188,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "6a1821dfe648d6ae591cce384bdc6fd189dcaf055ec9a44347b8224aea1e5ba2",
+    "body_hash": "f276690084a16415e044db5c890bb8d79fd3e0f89cf6eba04d627107ce85726a",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -3482,7 +3482,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。已有credential_ref用status查安全状态和别名。仅有别名无法核实，未获授权也不能判定不存在。只查询时不发卡。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。固定脚本用 agent_py_agent.runtime_sdk 的 credential_request(target, method, path_or_url)，collected 先 configure。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
@@ -4271,7 +4271,7 @@
     "timestamp": 5,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "53a89fec857464d7a863e47c67106c3d5a2e5ee54ec9835a3087516fce688cde",
+    "body_hash": "94a056802ea4c2fe56388f628184bbc940d66130d4bd6a0910952d85aaf46554",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -5588,7 +5588,7 @@
           "type": "function",
           "function": {
             "name": "request_credentials",
-            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。已有credential_ref用status查安全状态和别名。仅有别名无法核实，未获授权也不能判定不存在。只查询时不发卡。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。固定脚本用 agent_py_agent.runtime_sdk 的 credential_request(target, method, path_or_url)，collected 先 configure。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
+            "description": "用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。被拒按提示修正，保留url和access_scope，改范围先告知用户。有引用用 status 查状态。只有别名先用 list 看本空间账本，匹配后用 status 核实可用性。未获授权也不能判定不存在。只查询时不发卡、不申请、不展示账号内容。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。群、私聊、本机凭据池分开。个人有url默认owner，无url为task；群默认group，旧task卡仅按本人明确要求share。web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。",
             "parameters": {
               "additionalProperties": false,
               "anyOf": [
