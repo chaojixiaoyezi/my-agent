@@ -963,9 +963,11 @@ def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner):
         registry, 'scripts', {'action': 'run', 'script_id': 'collect_fail'}, call_id='test-call-fail'
     )
     assert result.handler_executed and not result.ok, result.output
-    receipt = json.loads(result.output)
+    receipt = result.metadata['handler_details']
     assert receipt['exit_code'] == 2 and receipt['error_code'] == 'SCRIPT_EXIT_NONZERO'
-    assert result.error_code == 'SCRIPT_EXIT_NONZERO'
+    assert result.reported_error_code == json.loads(result.output)['reported_error_code'] == 'SCRIPT_EXIT_NONZERO'
+    assert result.effect_outcome == receipt['effect_outcome'] == 'unknown'
+    assert result.error_code == 'TOOL_OPERATION_OUTCOME_UNKNOWN' and not result.retryable
 
 
 def test_scripts_list_keeps_readable_scripts_when_one_record_is_broken(tmp_path):

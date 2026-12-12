@@ -86,6 +86,11 @@ class DrawerSecretGuard:
                     self._warn('/'.join(parts) or '.', f'已达 {self.max_entries} 个目录项上限，后续条目未扫描')
                     return
                 self.entries -= 1
+                raw = os.fsencode(entry.name)
+                if any(value in raw for value in patterns):
+                    # 名字本身就包含凭据。整体移走该项，不遍历子树或跟随链接。
+                    self._contain(parent, entry.name, '/'.join((*parts, '[已隐藏]')))
+                    continue
                 label = '/'.join(parts) or '.'
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -93,9 +98,7 @@ class DrawerSecretGuard:
                     directory = stat.S_ISDIR(info.st_mode)
                     if not directory and max(info.st_mtime_ns, info.st_ctime_ns) < self.launch_ns:
                         continue
-                    raw = os.fsencode(entry.name)
-                    hidden = any(value in raw for value in patterns)
-                    display = '[已隐藏]' if hidden else ''.join(c if c.isprintable() else '?' for c in entry.name)
+                    display = ''.join(c if c.isprintable() else '?' for c in entry.name)
                     path = (*parts, display)
                     label = '/'.join(path)
                     if directory:
@@ -108,35 +111,50 @@ class DrawerSecretGuard:
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        self._inspect(parent, entry.name, info, label, hidden, patterns)
+                        self._inspect(parent, entry.name, info, label, patterns)
                     else:
                         self._warn(label, '链接或非普通文件，未读取')
                 except OSError as exc:
                     self._warn(label, f'无法核验文件，{type(exc).__name__} errno={exc.errno}')
 
-    def _inspect(self, parent, name, info, label, hidden, patterns):
+    def _inspect(self, parent, name, info, label, patterns):
         fd = _openat_file(parent, name, os.O_RDONLY, 0o600, observed=info)
         try:
             data = os.read(fd, min(info.st_size, self.remaining))
             self.remaining -= len(data)
-            if not hidden and not any(value in data for value in patterns):
+            if not any(value in data for value in patterns):
                 if len(data) < info.st_size:
                     self._warn(label, f'本次上限 {self.max_bytes} 字节，此文件剩余 {info.st_size - len(data)} 字节未读')
                 elif _version(os.fstat(fd)) != _version(info):
                     self._warn(label, '检查期间文件发生变化')
                 return
-            try:
-                self._isolate(parent, name, fd, info)
-            except NoFollowPathError:
-                self.failed.append(f'{label}（路径身份或权限不符）')
-            except OSError as exc:
-                self.failed.append(f'{label}（errno={exc.errno}）')
-            else:
-                self.isolated.append(label)
+            self._contain(parent, name, label, info=info, fd=fd)
         finally:
             os.close(fd)
 
-    def _isolate(self, parent, name, fd, info):
+    def _contain(self, parent, name, label, *, info=None, fd=None):
+        try:
+            matched_name = info is None
+            if matched_name:
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            self._isolate(parent, name, info, fd)
+            if matched_name:
+                # 目标 inode 正确也不能排除并发写者重建了含凭据的原名。
+                try:
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    self.failed.append(f'{label}（隔离后原名仍可见）')
+                    return
+        except NoFollowPathError:
+            self.failed.append(f'{label}（路径身份或权限不符）')
+        except OSError as exc:
+            self.failed.append(f'{label}（errno={exc.errno}）')
+        else:
+            self.isolated.append(label)
+
+    def _isolate(self, parent, name, info, fd):
         if self.quarantine_fd is None:
             destination = quarantine_dir(self.owner)
             day = time.strftime('%Y-%m-%d', time.gmtime())
@@ -156,6 +174,18 @@ class DrawerSecretGuard:
             raise NoFollowPathError('抽屉文件在隔离前已变化')
         os.rename(name, key, src_dir_fd=parent, dst_dir_fd=self.quarantine_fd)
         moved = os.stat(key, dir_fd=self.quarantine_fd, follow_symlinks=False)
-        if not os.path.samestat(info, moved) or moved.st_nlink != 1:
+        if not os.path.samestat(info, moved) or stat.S_IFMT(info.st_mode) != stat.S_IFMT(moved.st_mode):
             raise NoFollowPathError('隔离文件身份已变化')
-        os.fchmod(fd, 0o600)
+        directory = stat.S_ISDIR(moved.st_mode)
+        if not directory and not stat.S_ISREG(moved.st_mode):
+            return  # 只隔离名字，绝不打开特殊文件或修改链接目标。
+        if not directory and moved.st_nlink != 1:
+            raise NoFollowPathError('隔离文件仍有其它链接')
+        with ExitStack() as opened:
+            if fd is None:
+                fd = (_openat_directory(self.quarantine_fd, key) if directory else
+                      _openat_file(self.quarantine_fd, key, os.O_RDONLY, 0o600, observed=moved))
+                opened.callback(os.close, fd)
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise NoFollowPathError('隔离项在设定权限前已变化')
+            os.fchmod(fd, 0o700 if directory else 0o600)

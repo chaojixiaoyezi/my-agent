@@ -1411,14 +1411,10 @@ def execute_fixed_script(
                 [lease.credential_ref for _t, lease in lease_entries],
             )
 
-        if ok:
-            effect_outcome = "confirmed"
-        elif not started:
-            effect_outcome = "not_started"
-        elif cleanup_failed:
-            effect_outcome = "unknown"
-        else:
-            effect_outcome = "failed"
+        # 进程回收不能证明外部副作用。沿用 runner 的裁决，已启动的失败缺裁决时保持未确认。
+        effect_outcome = _rfield(raw_res, "effect_outcome") or (
+            "confirmed" if ok else "unknown" if started else "not_started"
+        )
 
         run_result = ScriptRunResult(
             ok=ok,

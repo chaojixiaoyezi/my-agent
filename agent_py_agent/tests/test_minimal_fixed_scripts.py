@@ -440,8 +440,23 @@ def test_precise_prestart_and_runtime_errors_never_mask_as_outcome_unknown(tmp_p
     # Distinct error codes across the 4 pre-start error categories
     assert len({missing_cred.error_code, unknown_script.error_code, bad_inputs.error_code, no_ctx.error_code}) == 4
 
-    # 5. Started script non-zero exit on host tool-call path must NOT mask as TOOL_OPERATION_OUTCOME_UNKNOWN
-    failed_run = _tool(space, "scripts", {"action": "run", "script_id": "step_fail_probe"})
+    # 允许出站且未声明副作用的脚本：保留原始错误，退出码不能替外部操作结算。
+    uncertain = _tool(space, "scripts", {"action": "run", "script_id": "step_fail_probe"})
+    details = uncertain.metadata["handler_details"]
+    assert not uncertain.ok and not uncertain.retryable
+    assert uncertain.effect_outcome == details["effect_outcome"] == "unknown"
+    assert uncertain.metadata["reported_error_code"] == details["error_code"] == "SCRIPT_EXIT_NONZERO"
+    assert details["started"] is True and details["exit_code"] == 2
+    assert "fetch_invoices" in details["stderr"] and "fetch_invoices" in details["error_message"]
+
+    # 同一段代码只允许访问本地文件、没有数据源时，仍须给出确定失败及精确错误码。
+    store = ScriptStore(owner_home)
+    local = AssetDescriptor.from_dict({
+        "id": "local_fail_probe", "kind": "script", "name": "本地失败脚本",
+        "access_targets": [{"target_id": "local", "type": "file", "endpoint": "workspace"}],
+    })
+    store.save_script(local, store.get_script("step_fail_probe")["code"])
+    failed_run = _tool(space, "scripts", {"action": "run", "script_id": "local_fail_probe"})
     assert not failed_run.ok
     assert failed_run.error_code == "SCRIPT_EXIT_NONZERO"
     assert failed_run.error_code != "TOOL_OPERATION_OUTCOME_UNKNOWN"

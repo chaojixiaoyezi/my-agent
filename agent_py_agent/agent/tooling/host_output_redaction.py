@@ -82,14 +82,13 @@ def credential_echo_variants(values: Iterable[str]) -> tuple[str, ...]:
         if '\\u' in ascii_escaped:
             variants.add(_UNICODE_ESCAPE_RE.sub(lambda m: '\\u' + m.group(1).upper(), ascii_escaped))
         variants.add(json.dumps(raw, ensure_ascii=False)[1:-1])
-        pct = quote(raw, safe='')
-        variants.add(pct)
-        if '%' in pct:
-            variants.add(_PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), pct))
-        plus = quote_plus(raw, safe='')
-        variants.add(plus)
-        if '%' in plus:
-            variants.add(_PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), plus))
+        url_forms = {quote(raw, safe=''), quote_plus(raw, safe='')}
+        if '/' in raw:
+            url_forms.add(quote(raw))
+        for encoded in url_forms:
+            variants.add(encoded)
+            if '%' in encoded:
+                variants.add(_PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded))
         utf8 = raw.encode('utf-8')
         for encoder in (base64.b64encode, base64.urlsafe_b64encode):
             encoded = encoder(utf8).decode('ascii')
