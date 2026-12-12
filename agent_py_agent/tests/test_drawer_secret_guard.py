@@ -16,7 +16,7 @@ from agent_py_agent.tests import test_space_shared_credential_pool as pool
 from agent_py_agent.tests.test_monitor_pre_script_e2e import _create_monitor, _round, _save_script
 
 _SCRIPT = r'''
-import base64, json, os, signal, sys
+import base64, json, os, re, signal, sys
 from pathlib import Path
 from urllib.parse import quote
 
@@ -28,6 +28,7 @@ if opts.get("watermark"):
 if opts.get("inspect"):
     assert "MY_AGENT_CREDENTIAL_FILES" not in os.environ
     assert not cursor.exists()
+    assert not os.listdir(".")
     try:
         assert not os.listdir(opts["inspect"])
     except (PermissionError, FileNotFoundError):
@@ -40,6 +41,15 @@ if opts.get("large"):
 files = json.loads(os.environ["MY_AGENT_CREDENTIAL_FILES"])
 with open(list(files.values())[-1]) as f:
     value = json.load(f)["values"]["secret"]
+if opts.get("url") or opts.get("echo"):
+    path = quote(value)
+    lower = re.sub(r"%[0-9A-F]{2}", lambda m: m[0].lower(), path)
+    if opts.get("echo"):
+        print(path, lower)
+    else:
+        cursor.write_text(path)
+        Path("lower").write_text(lower)
+    sys.exit(0)
 if opts.get("encoded"):
     sub = Path("cache")
     sub.mkdir()
@@ -63,7 +73,10 @@ if opts.get("wait"):
 
 
 @pytest.mark.parametrize('kind', ('main', 'user'))
-@pytest.mark.parametrize('case', ('plain', 'encoded', 'timeout', 'deadline', 'cancel', 'monitor', 'large', 'blocked'))
+@pytest.mark.parametrize('case', (
+    'plain', 'encoded', 'timeout', 'deadline', 'cancel', 'monitor', 'large', 'blocked',
+    'url', 'echo',
+))
 def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
     space = pool._space(tmp_path, kind)
     agent = space.agent
@@ -129,6 +142,12 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             result = pool._tool(space, 'scripts', params)
         receipt = json.loads(result.output)
         assert receipt['started'] is True
+        if case == 'echo':
+            assert result.ok
+            masked = receipt['stdout'].split() == ['[REDACTED]', '[REDACTED]']
+            assert masked
+            assert not quarantine.exists()
+            return
         if case == 'large':
             assert result.ok and 'SCRIPT_DRAWER_SCAN_INCOMPLETE' in receipt['stderr_tail']
             assert '8388608' in receipt['stderr_tail'] and 'history' in receipt['stderr_tail']
@@ -149,7 +168,10 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             assert '[已隐藏]' in receipt['error_message']
             assert not list((drawer / 'cache').iterdir())
         else:
-            assert message in receipt['stderr_tail']
+            if case == 'url':
+                assert all(name in receipt['error_message'] for name in ('cursor', 'lower'))
+            else:
+                assert message in receipt['stderr_tail']
             if case == 'timeout':
                 assert 'SCRIPT_TIMEOUT' in receipt['stderr_tail'] and receipt['exit_code'] != 0
             if case == 'deadline':
@@ -157,14 +179,14 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             if case == 'plain':
                 assert receipt['exit_code'] == 0 and message in receipt['error_message']
                 assert receipt['effect_outcome'] == 'failed'
-        assert receipt['credential_execution']['effect_outcome'] == ('failed' if case == 'plain' else 'unknown')
+        assert receipt['credential_execution']['effect_outcome'] == ('failed' if case in ('plain', 'url') else 'unknown')
         public = [result.output, getattr(result, 'metadata', {})]
     assert not (drawer / 'cursor').exists()
     assert stat.S_IMODE(quarantine.stat().st_mode) == 0o700
     moved = list(quarantine.glob('*/*'))
-    assert len(moved) == (5 if case == 'encoded' else 1)
+    assert len(moved) == {'encoded': 5, 'url': 2}.get(case, 1)
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in moved)
-    if case == 'plain':
+    if case in ('plain', 'url'):
         later = pool._tool(space, 'scripts', {'action': 'run', 'script_id': 'sync', 'inputs': {'inspect': str(quarantine)}})
         assert later.ok
     visible = json.dumps([*public, space.texts, caplog.text], ensure_ascii=False, default=str)
