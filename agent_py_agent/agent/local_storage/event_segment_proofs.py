@@ -1334,7 +1334,3 @@ def quarantined_segments_due(segment_dir: Path, age_before: float | None) -> boo
         return False
     return any(_quarantine_name_expired(name, age_before)
                for name in _quarantine_page(segment_dir / EVENT_SEGMENT_QUARANTINE_DIRNAME))
-
-
-def _unlink_if_present(path: Path) -> None:
-    path.unlink(missing_ok=True)

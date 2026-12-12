@@ -1,6 +1,6 @@
 """memory_routing matcher 模块测试。
 
-测试 match_routes、score_route、resolve_required_paths、build_read_receipt 等函数。
+测试 match_routes、score_route、resolve_required_paths 等函数。
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from agent_py_agent.agent.memory_routing.matcher import (
     _normalize,
     _tokens,
     _unique_paths,
-    build_read_receipt,
     match_routes,
     resolve_required_paths,
     score_route,
@@ -375,45 +374,6 @@ def test_resolve_required_paths_deduplicates_paths():
 
 
 # ── build_read_receipt 测试 ────────────────────────────────────────────────
-
-def test_build_read_receipt_basic():
-    """测试生成基本回执。"""
-    route = MemoryRoute(
-        route_id="receipt-route",
-        topic="测试",
-        trigger_keywords=["测试"],
-        authority_path="rules/test.md",
-    )
-    match = MemoryRouteMatch(route=route, score=10.0, reasons=["命中测试"])
-
-    receipt = build_read_receipt(match)
-
-    assert receipt.route_id == "receipt-route"
-    assert receipt.authority_path == "rules/test.md"
-    assert receipt.status == "planned"
-    assert receipt.reasons == ["命中测试"]
-    assert receipt.read_at > 0
-
-
-def test_build_read_receipt_custom_status():
-    """测试自定义状态。"""
-    route = MemoryRoute(route_id="r1", topic="t", authority_path="p.md")
-    match = MemoryRouteMatch(route=route, score=1.0)
-    receipt = build_read_receipt(match, status="read", content_hash="abc123")
-
-    assert receipt.status == "read"
-    assert receipt.content_hash == "abc123"
-
-
-def test_build_read_receipt_error_status():
-    """测试错误状态。"""
-    route = MemoryRoute(route_id="r1", topic="t", authority_path="p.md")
-    match = MemoryRouteMatch(route=route, score=1.0)
-    receipt = build_read_receipt(match, status="error", error="文件不存在")
-
-    assert receipt.status == "error"
-    assert receipt.error == "文件不存在"
-
 
 # ── 边界场景测试 ──────────────────────────────────────────────────────────
 

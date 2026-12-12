@@ -59,13 +59,6 @@ class LocalStoreControlPlaneMixin:
             conn.commit()
         return rollup
 
-    def upsert_task_rollup(self, rollup: TaskRollupRecord) -> TaskRollupRecord:
-        updated_at = rollup.updated_at or time.time()
-        with self._connection() as conn:
-            conn.execute(TASK_ROLLUP_UPSERT_SQL, task_rollup_values(rollup, updated_at))
-            conn.commit()
-        return self.get_task_rollup(rollup.task_id) or rollup
-
     def get_task_rollup(self, task_id: str) -> TaskRollupRecord | None:
         with self._passive_connection() as conn:
             row = conn.execute("SELECT * FROM task_rollups WHERE task_id = ?", (task_id,)).fetchone()

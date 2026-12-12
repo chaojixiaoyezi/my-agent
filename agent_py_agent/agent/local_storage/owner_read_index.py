@@ -1615,13 +1615,6 @@ class OwnerReadIndex:
             'INSERT INTO ori_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
             ('proof:' + checkpoint['sid'], value),
         )
-        self._memo_put(("proof_progress", checkpoint["sid"], checkpoint["generation"]), position)
-
-    # 前缀复核尚未发布新记录时 through 不变；显式完整读取仍须按真实字节进展续跑。
-    def _advance_progress(self, view):
-        checked, _ = self._validate_view(view)
-        proof = self._memo_get(("proof_progress", checked["source_id"], checked["generation"])) or 0
-        return checked["through"], proof
 
     # LLM: 未见证的已发布字节逐块完整复核；见证只认可领域锁内写后的有界头尾核验，共享hasher锁内复制。
     # 函数用途: 有界、可跨实例且可跨冷进程地核验检查点的完整已验证前缀。
@@ -2885,34 +2878,20 @@ class OwnerReadIndex:
 
     # LLM: 失败的空集合不代表“不存在”，只有 complete coverage 才能用于负判断。
     # 函数用途: 生成批量 API 的一致失败信封。
-    def _batch_failure(self, checked, error, *, lookup=False):
+    def _batch_failure(self, checked, error):
         coverage = self._failure_coverage(checked, error)
-        if lookup:
-            return {"rows": {}, "coverage": coverage}
         return {"ids": frozenset(), "coverage": coverage}
 
-    def _identity_rows(self, connection, view, requested, *, lookup=False):
+    def _identity_rows(self, connection, view, requested):
         table, condition, args = self._visible(view)
         identity = _ID_FIELDS[view["domain"]]
-        if lookup:
-            select = f"SELECT r.{identity} AS identity,r.payload"
-            suffix = (
-                f" AND r.pos=(SELECT MAX(n.pos) FROM {table} n"
-                " WHERE n.sid=r.sid AND n.generation=r.generation"
-                f" AND n.{identity}=r.{identity} AND n.stop<=?)"
-            )
-            suffix_args = [view["through"]]
-        else:
-            select = f"SELECT DISTINCT r.{identity} AS identity"
-            suffix = ""
-            suffix_args = []
         for start in range(0, len(requested), 200):
             batch = requested[start:start + 200]
             placeholders = ",".join("?" for _ in batch)
             yield from connection.execute(
-                f"{select} FROM {table} r WHERE {condition}"
-                f" AND r.{identity} IN ({placeholders}){suffix}",
-                [*args, *batch, *suffix_args],
+                f"SELECT DISTINCT r.{identity} AS identity FROM {table} r WHERE {condition}"
+                f" AND r.{identity} IN ({placeholders})",
+                [*args, *batch],
             )
 
     def _batch_coverage(self, view):
@@ -2937,97 +2916,6 @@ class OwnerReadIndex:
             return result
         except (_Issue, OSError, sqlite3.Error) as error:
             return self._batch_failure(checked, error)
-
-    # LLM: 只查请求身份，重复 call_id 按固定 through 内最后物理记录胜出，历史 query 不去重。
-    # 函数用途: 批量读取遥测或其它领域的 last-wins 身份明细。
-    def lookup_many(self, view, ids):
-        requested = self._ids(ids)
-        checked = None
-        try:
-            checked, _ = self._validate_view(view)
-            found = {}
-            with self._reading(checked) as (current, connection, _checkpoint):
-                if connection is not None:
-                    records = self._identity_rows(connection, current, requested, lookup=True)
-                    for record, row in self._decoded_payloads(records):
-                        found[record["identity"]] = row
-                result = {
-                    "rows": found,
-                    "coverage": self._batch_coverage(current),
-                }
-            return result
-        except (_Issue, OSError, sqlite3.Error) as error:
-            return self._batch_failure(checked, error, lookup=True)
-
-    # LLM: 精确 nearest-rank 使用 SQLite 排序样本，不以日桶或近似算法冒充 p50/p95。
-    # 函数用途: 在完整固定 view 和白名单过滤下计算精确分位。
-    def quantiles(
-        self, view, *, field="duration_ms",
-        probabilities=(0.5, 0.95), filters=None,
-    ):
-        probabilities = tuple(probabilities)
-        if (
-            len(probabilities) > 32
-            or any(
-                type(value) not in (int, float)
-                or not math.isfinite(value) or not 0 <= value <= 1
-                for value in probabilities
-            )
-        ):
-            raise ValueError("invalid probabilities")
-        checked = None
-        try:
-            checked, _ = self._validate_view(view)
-            allowed = {
-                "telemetry": {"duration_ms", "started_at", "ended_at", "output_bytes"},
-                "audit": {"timestamp"},
-                "scheduler": set(),
-                "usage": {"sequence", "chars", "body_chars", "strike_epoch"},
-            }
-            if field not in allowed[checked["domain"]]:
-                raise ValueError("unknown numeric field")
-            extra, filter_args = self._filters(checked["domain"], filters)
-            with self._reading(checked) as (current, connection, _checkpoint):
-                if current["captured_status"] != "complete":
-                    raise _Issue("incomplete_capture", "partial")
-                if connection is None:
-                    result = {
-                        "values": {str(value): None for value in probabilities},
-                        "total_count": 0,
-                        "coverage": self._coverage(current, "complete", "source_absent"),
-                    }
-                else:
-                    table, condition, args = self._visible(current)
-                    condition += extra + f" AND r.{field} IS NOT NULL"
-                    args.extend(filter_args)
-                    total = connection.execute(
-                        f"SELECT COUNT(*) FROM {table} r WHERE {condition}",
-                        args,
-                    ).fetchone()[0]
-                    values = {}
-                    for probability in probabilities:
-                        if total == 0:
-                            values[str(probability)] = None
-                            continue
-                        rank = max(1, math.ceil(total * probability))
-                        value = connection.execute(
-                            f"SELECT r.{field} FROM {table} r"
-                            f" WHERE {condition}"
-                            f" ORDER BY r.{field} ASC,r.pos ASC LIMIT 1 OFFSET ?",
-                            [*args, rank - 1],
-                        ).fetchone()
-                        if value is None:
-                            raise _Issue("corrupt_quantile_projection")
-                        values[str(probability)] = value[0]
-                    result = {
-                        "values": values,
-                        "total_count": total,
-                        "coverage": self._coverage(current, "complete", "covered"),
-                    }
-            return result
-        except (_Issue, OSError, sqlite3.Error) as error:
-            return {"values": {}, "total_count": None, "coverage": self._failure_coverage(checked, error)}
-
 
     # LLM: 聚合失败不带业务零计数，保留真实coverage类别。
     # 函数用途: 生成聚合错误信封。
