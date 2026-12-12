@@ -2939,14 +2939,23 @@ def load_config(config_path: str | Path) -> AgentConfig:
         from .memory import normalize_memory_settings
 
         raw["force_compact_trigger_percent"] = normalize_memory_settings(raw)[0].force_compact_trigger_percent
-    # 切代只忽略旧文件中的字段，保留原配置字节供回滚。
-    for key in ("side_questions_enabled", "custom_tools_enabled", "ops_remote_update_enabled",
-                "acp_bridge_enabled", "acp_bridge_agents", "web_terminal_enabled", "notify_delivery_enabled",
-                "business_spaces_enabled", "max_background_agents",
-                "max_background_agents_per_user", "background_agent_idle_retire_hours"):
-        raw.pop(key, None)
+    # 回滚仍读原文件。只按旧默认值判断是否需要告警，绝不回显命令、环境或配置正文。
+    retired_defaults = {
+        "side_questions_enabled": False, "custom_tools_enabled": False, "ops_remote_update_enabled": False,
+        "acp_bridge_enabled": False, "acp_bridge_agents": {}, "web_terminal_enabled": False,
+        "notify_delivery_enabled": False, "business_spaces_enabled": True, "max_background_agents": 8,
+        "max_background_agents_per_user": 2, "background_agent_idle_retire_hours": 48,
+    }
+    retired_overrides = []
+    for key, default in retired_defaults.items():
+        if key not in raw:
+            continue
+        value = raw.pop(key)
+        if type(value) is not type(default) or value != default:
+            retired_overrides.append(key)
     # 先做类型验证和默认值归一（在过滤未知 key 之前）
     normalized, config_warnings = normalize_agent_config(raw)
+    config_warnings.extend(f"{key}: 此配置已退役，非默认值未生效；原文件已保留。" for key in retired_overrides)
     # 新 owner 网络默认模板只由管理员接口写入宿主文档；YAML 只登记随包默认（JSON 写法，小写 true/false），写其它值不生效，
     #   给出具体告警。
     for key in sorted(NEW_OWNER_NETWORK_TEMPLATE_KEYS & raw.keys()):

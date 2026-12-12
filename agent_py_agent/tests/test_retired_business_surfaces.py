@@ -184,3 +184,25 @@ def test_admin_can_inspect_and_retire_only_approved_revision(tmp_path, group, co
     assert store.get(collection, key) is None
     if group == "intercept.rules":
         assert not get_snapshot(home, "command")["rules"]
+
+
+def test_retired_config_non_default_values_warn_without_exposing_contents(tmp_path):
+    path = tmp_path / "retired.yaml"
+    defaults = dict.fromkeys(("side_questions_enabled", "custom_tools_enabled", "ops_remote_update_enabled",
+                              "acp_bridge_enabled", "web_terminal_enabled", "notify_delivery_enabled"), False)
+    defaults.update(acp_bridge_agents={}, business_spaces_enabled=True, max_background_agents=8,
+                    max_background_agents_per_user=2, background_agent_idle_retire_hours=48)
+
+    def yaml_rows(values):
+        return "".join(f"{name}: {json.dumps(value)}\n" for name, value in values.items())
+
+    path.write_text(yaml_rows(defaults))
+    assert not any(key in notice for notice in load_config(path).config_warnings for key in defaults)
+    overrides = {key: True for key in defaults}
+    overrides.update(acp_bridge_agents={"synthetic-hidden": {}}, business_spaces_enabled=False,
+                     max_background_agents=5, max_background_agents_per_user=1, background_agent_idle_retire_hours=24)
+    original = yaml_rows(overrides)
+    path.write_text(original)
+    warnings = load_config(path).config_warnings
+    assert all(any(notice.startswith(key + ":") and "已退役" in notice for notice in warnings) for key in defaults)
+    assert "synthetic-hidden" not in str(warnings) and path.read_text() == original
