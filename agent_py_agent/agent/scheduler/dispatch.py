@@ -128,11 +128,14 @@ class SchedulerTickProgress:
         self._latency_started = {}
         self._latency_logged = {}
         self._attention_scan_after = 0.0
+        self.attention_request = self._attention_seen = None
+        self._healthy_channels = None
         self.cancel_retries = OrderedDict()
 
     def pending(self):
         return bool(
             self.phase or self._exhausted_phase or self._phase_waits or self.history_pending
+            or self.attention_request is not self._attention_seen
             or any(key is not None for key in self.after.values())
         )
 
@@ -145,12 +148,12 @@ class SchedulerTickProgress:
             ("asset", lambda page: _asset_phase(repo)),
             ("history", lambda page: advance_history(deadline=deadline)),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
-            ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries)),
+            ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries, now=now)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
             ("due", lambda page: repo.reserve_due_runs(now=now, limit=limit, page=page)),
             ("event", lambda page: repo.reserve_event_runs(now=now, limit=limit, page=page)),
             ("dispatch", lambda page: _dispatch_queued_runs(service, now=now, limit=limit, page=page)),
-            ("attention", lambda page: self._publish_pending_attention(service, page)),
+            ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
             ("notify", lambda page: notify()),
         )
         with scheduler_tick_deadline(deadline):
@@ -227,36 +230,58 @@ class SchedulerTickProgress:
             if not self.pending():
                 repo._release_tick_store_source()
 
-    def _publish_pending_attention(self, service, page):
-        from .monitor_attention import pending_attention_notices
+    def _publish_pending_attention(self, service, page, *, now=None):
+        from .monitor_attention import rearm_notices, retryable_notices
 
-        if page.after is None and time.monotonic() < self._attention_scan_after:
-            return
+        # 只在原有有界扫描中消费请求。跨页期间收到的新请求留到下一轮。
+        if page.after is None:
+            request = self.attention_request
+            if request is self._attention_seen and time.monotonic() < self._attention_scan_after:
+                return
+            page.after = _OrderedKeySweep(inputs=request)
+        sweep = page.after
         repo = service.repository
         candidates = page.prepare_keys(
             lambda: repo._tick_store_view()["jobs"].items(),
-            lambda job_id, raw: ((job_id,),) if pending_attention_notices(raw) else (),
+            lambda job_id, raw: ((job_id,),) if retryable_notices(raw) else (),
         )
         if candidates is None:
             return
         if not candidates:
             page.complete_keys()
         else:
+            if sweep.draft is None:
+                sweep.draft = self._adapter_recovered(service) or sweep.inputs is not self._attention_seen
+            force = sweep.draft
             jobs = repo._tick_store_view()["jobs"]
             for (job_id,) in page.consume_keys(candidates):
                 raw = jobs.get(job_id)
-                if not pending_attention_notices(raw):
+                notices = retryable_notices(raw)
+                if not notices:
                     continue
                 job, _error = repo._parse_job(raw)
                 if job is not None and job["job_id"] == job_id:
                     try:
-                        _AttentionWake(job_id).publish(service, job=job)
+                        if any(n['status'] == 'undelivered' or force and n.get('retry_at') for n in notices):
+                            job = repo.update_job_attention(job_id, lambda current: rearm_notices(current, force=force),
+                                                            expected_version=job['version'])
+                        _AttentionWake(job_id).publish(service, job=job, now=now)
                     except SchedulerTickBudgetExhausted:
                         # 当前键仍由作业账本持有。续页从同批其它作业继续。
                         continue
         if page.after is None:
+            self._attention_seen = sweep.inputs
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
 
+    def _adapter_recovered(self, service):
+        # 入站适配器在另一进程，只读共享健康快照，不构造适配器或探测网络。
+        agent = getattr(getattr(service, 'round_supervision', None), 'agent', None)
+        registry = getattr(agent, 'channel_registry', None)
+        if registry is None:
+            return False
+        healthy = {row.name for row in registry.runtime_snapshot() if row.health.state == 'healthy'}
+        previous, self._healthy_channels = self._healthy_channels, healthy
+        return previous is not None and bool(healthy - previous)
 
     def _note_latency(self, service, phase, page, result, outcome, *, now, started):
         current = time.monotonic()
@@ -321,7 +346,7 @@ class _CancelRetry:
 class _AttentionWake:
     job_id: str
 
-    def publish(self, service, *, job=None):
+    def publish(self, service, *, job=None, now=None):
         from .monitor_attention import (
             ATTENTION_DELIVERY_WAKE_FIELD,
             pending_attention_notices,
@@ -334,7 +359,8 @@ class _AttentionWake:
         try:
             if job is None:
                 job = repo.get_job(self.job_id)
-            pending = pending_attention_notices(job)
+            clock = time.time() if now is None else now
+            pending = pending_attention_notices(job, now=clock)
             if not pending:
                 return
             if (job.get('delivery') or {}).get('targets'):
@@ -359,8 +385,8 @@ class _AttentionWake:
                     # 发布前会话可能刚被删除，下一次扫描会重新核对原认证路由。
                     pass
             results = {notice["notice_id"]: "no_route" for notice in pending}
-            repo.update_job_attention(self.job_id, lambda current: record_notice_results(current, results, now=time.time()),
-                                      expected_version=job["version"])
+            repo.update_job_attention(self.job_id, lambda current: record_notice_results(current, results, now=clock),
+                                      expected_version=job["version"], now=clock)
         except (BlockingIOError, SchedulerNotFoundError):
             # 作业账本仍持有待投递记录，当前页可继续处理其它作业。
             return
@@ -372,7 +398,7 @@ class _AttentionWake:
                             self.job_id, type(exc).__name__)
 
 
-def _retry_cancellations(service, *, page=None, retries=None):
+def _retry_cancellations(service, *, page=None, retries=None, now=None):
     from .control import capture_cancel_confirmation
 
     if service.cancellation_handler is None:
@@ -394,7 +420,7 @@ def _retry_cancellations(service, *, page=None, retries=None):
             # 已持久化的待投递记录负责补发；发布异常不应再占住取消续点。
             page.after.draft = None
             try:
-                draft.publish(service)
+                draft.publish(service, now=now)
             except SchedulerTickBudgetExhausted:
                 page.attention_recheck_due = True
         else:

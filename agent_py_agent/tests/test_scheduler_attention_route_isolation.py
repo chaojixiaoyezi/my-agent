@@ -89,8 +89,9 @@ def test_bad_attention_route_settles_and_sibling_monitors_keep_running(tmp_path,
     assert len(_notices(agent, other)) == 1
     notice, = repo.get_job(job["job_id"])["attention"]["notices"]
     assert (notice["status"], notice["attempts"], notice["last_status"]) == (
-        "undelivered", NOTICE_ATTEMPTS_MAX_COUNT, "no_route",
+        "pending", 1, "no_route",
     )
+    assert notice["retry_at"] > current
     assert not _attention_wakes(store)
 
 

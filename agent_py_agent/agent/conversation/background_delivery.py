@@ -1528,7 +1528,8 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
 
     if job.get('status') == 'deleted':
         return {}
-    pending = pending_attention_notices(job) if selection is None else selection
+    clock = time.time() if now is None else now
+    pending = pending_attention_notices(job, now=clock) if selection is None else selection
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
@@ -1540,7 +1541,6 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
             dest and dest[0].thread_id == expected_thread_id for dest in routes.values()):
         return {}
     results = {}
-    clock = time.time() if now is None else now
     for item in pending:
         text = notice_display_text(item)
         base_key = item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}"

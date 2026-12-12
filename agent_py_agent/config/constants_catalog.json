@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2104,
+  "count": 2105,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12078,10 +12078,18 @@
     {
       "name": "NOTICE_ATTEMPTS_MAX_COUNT",
       "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
-      "value": 5,
+      "value": 9,
       "unit": "个",
       "category": "重试",
-      "description": "一条提醒最多尝试发送的次数；之后只在 /status 显示。"
+      "description": "只封顶退避计数，达到上限后仍按最长间隔重试。"
+    },
+    {
+      "name": "NOTICE_RETRY_CAP_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 7200,
+      "unit": "秒",
+      "category": "重试",
+      "description": "持续失败时最多等两小时；重连和本人新消息可以提前唤起。"
     },
     {
       "name": "NOTICE_RETRY_SECONDS",
@@ -12094,7 +12102,7 @@
     {
       "name": "PENDING_NOTICES_MAX_COUNT",
       "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
-      "value": 8,
+      "value": 32,
       "unit": "个",
       "category": "上限预算",
       "description": "每个监控最多排队的待发提醒条数。"

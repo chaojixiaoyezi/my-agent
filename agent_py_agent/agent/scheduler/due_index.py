@@ -963,6 +963,7 @@ def _earliest_due_at(store: dict[str, object], *, now: float) -> float:
 def _due_components(
     store: dict[str, object], *, now: float, round_checks=None,
 ) -> tuple[float, dict[str, tuple[str, float, float]]]:
+    from .monitor_attention import retryable_notices
     from .repository import _claim_matches
 
     candidates: list[float] = []
@@ -978,6 +979,11 @@ def _due_components(
     jobs = store.get("jobs")
     if isinstance(jobs, dict):
         for job_id, raw in jobs.items():
+            # 暂停的监控也可能有欠发提醒。延后到真实重试点，避免退避期间常驻空转。
+            if isinstance(raw, dict) and raw.get('attention'):
+                for notice in retryable_notices(raw):
+                    if notice.get('retry_at'):
+                        candidates.append(notice['retry_at'])
             if not isinstance(raw, dict) or str(raw.get("status") or "") != "active":
                 continue
             candidates.extend(_job_due_times(raw, active_rules.get(str(raw.get("job_id") or job_id), ()), now))

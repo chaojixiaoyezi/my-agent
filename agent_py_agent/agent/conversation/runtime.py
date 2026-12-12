@@ -33,7 +33,7 @@ from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 from ..runtime_errors import compact_error_message, fallback_error_code
-from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD
+from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD, request_attention_flush
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
 from ..settings.runtime_guard_config import runtime_guard_int
 from ..settings.thread_model_selection import is_model_configuration_unavailable
@@ -344,6 +344,7 @@ class ChannelMessageRuntime:
         from .goal_progress_fuse import reset_goal_progress_fuse
 
         reset_goal_progress_fuse(self.store, thread.thread_id)
+        request_attention_flush(self.runtime.agent)
         if request.get("run_background", True):
             self.runtime.run_once(
                 {
@@ -3534,7 +3535,7 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
             elif job_id != signal.root_task_id:
                 job_id = ''
             with bound_delivery_channels(agent, _configured_runtime_channels(runtime)):
-                flushed = not job_id or flush_attention(agent, job_id, expected_thread_id=target_thread_id)
+                flushed = not job_id or flush_attention(agent, job_id, now=current, expected_thread_id=target_thread_id)
             if flushed:
                 scheduler._mark_signal(signal, current, handled)
                 scheduler._wake_retry_after.pop(wake_id, None)
