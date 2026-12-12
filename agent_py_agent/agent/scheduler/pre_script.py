@@ -83,8 +83,12 @@ def pre_script_block(script_id: str, observation: dict) -> str:
         lines.append(f"退出码：{observation['exit_code']}")
     if reason := DRAWER_FAILURES.get(observation.get("error_code")):
         lines.append(f"错误：{observation['error_code']}，脚本{reason}。")
-        # 隔离时宿主已用脱敏诊断替换子进程输出。检查不完整时仍可能是原输出，不转述。
-        if observation["error_code"] != "SCRIPT_DRAWER_SCAN_INCOMPLETE" and observation.get("stderr_tail"):
+        # 检查未完成时，宿主把脱敏后的扫描诊断附在最后一行并提取为错误摘要。
+        # stderr 还可能含有子进程原文，只有隔离已替换整个输出时才可转述。
+        if observation["error_code"] == "SCRIPT_DRAWER_SCAN_INCOMPLETE":
+            if diagnostic := observation.get("error_message"):
+                lines.append(f"检查详情：{diagnostic}")
+        elif observation.get("stderr_tail"):
             lines.append("错误输出（末尾）：\n" + str(observation["stderr_tail"]))
         lines.append(
             "脚本出错了。只用 scripts view 检查代码，改为只保存必要的少量进度，不存账号密码。"
