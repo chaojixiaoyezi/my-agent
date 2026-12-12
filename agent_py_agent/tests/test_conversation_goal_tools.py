@@ -570,6 +570,8 @@ def test_stop_named_work_without_kind_fails_closed_on_cross_kind_name_conflict(
 
     assert result.ok is False
     assert result.error_code == "NAMED_WORK_CONFLICT"
+    assert result.effect_outcome == "not_started"
+    assert all(term in result.next_action for term in ("kind", "audit", "goal"))
     assert agent.conversation_store.goals.load(
         thread.thread_id,
         goal_id=goal.goal_id,

@@ -600,6 +600,13 @@ def _tool_result(
     name: str,
     error_code: str = "",
 ) -> ToolHandlerOutcome:
+    next_action = {
+        "CONVERSATION_CONTEXT_REQUIRED": "缺少会话身份，请在原会话中操作。",
+        "TOOL_INVALID_ARGUMENTS": "请提供完整 name，kind 只支持 audit 或 goal。",
+        "NAMED_WORK_NOT_FOUND": "当前会话未找到同名未结束工作。请核对名称和类型。",
+        "NAMED_WORK_CONFLICT": "目标不唯一或已变化。请核对名称并指定 kind 为 audit 或 goal，仍有重名时勿猜。",
+        "CONVERSATION_TASK_STATE_UNAVAILABLE": "无法确认任务状态，请先核对目标和执行情况，勿重复停止。",
+    }.get(error_code, "")
     return ToolHandlerOutcome(
         "stop_named_work",
         ok,
@@ -613,6 +620,10 @@ def _tool_result(
             ensure_ascii=False,
         ),
         error_code=error_code,
+        next_action=next_action,
+        effect_outcome="not_started" if error_code in {
+            "CONVERSATION_CONTEXT_REQUIRED", "TOOL_INVALID_ARGUMENTS", "NAMED_WORK_NOT_FOUND", "NAMED_WORK_CONFLICT",
+        } else "",
     )
 
 
