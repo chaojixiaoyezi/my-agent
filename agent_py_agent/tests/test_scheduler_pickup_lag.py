@@ -220,3 +220,35 @@ def test_supervision_commit_does_not_skip_due_phase(tmp_path, owner, monkeypatch
         tick()
     (run,) = _job_runs(repo, second["job_id"])
     assert run["wake_signal_id"] and run["scheduled_for"] == 1180
+
+
+def _start_due(agent, run, now):
+    wake = agent.conversation_store.wakes.pending_one(run["wake_signal_id"])
+    claim = agent.scheduler_service.claim_wake(wake, now=now).claim
+    assert claim and claim.run_id == run["run_id"]
+    agent.scheduler_repository.mark_run_running(claim.run_id, claim.claim_id, now=now)
+    return claim
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("start,end,following", [(1110, 1115, 1120), (1118, 1123, 1180)])
+def test_released_due_covers_wait_and_execution_once(tmp_path, owner, start, end, following):
+    agent, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, 60, 60)
+    service, scheduler = agent.scheduler_service, _background_scheduler(agent)
+    thread = job["thread_id"]
+    with _foreground(agent.conversation_store, thread):
+        service.enqueue_ready_runs(now=1000)
+        (run,) = _job_runs(repo, job["job_id"])
+        assert scheduler.tick_thread(thread, now=start - 1) == []
+    assert thread in scheduler.ready_thread_ids(now=start)
+    claim = _start_due(agent, run, start)
+    at_start = repo.get_job(job["job_id"])["next_run_at"]
+    service.finish(claim, status="done", now=end)
+    after = repo.get_job(job["job_id"])
+    immediate = [r["scheduled_for"] for r in repo.reserve_due_runs(now=end + .1)]
+    assert (at_start, after["next_run_at"], immediate) == (1120, following, [])
+    assert after["schedule"] == job["schedule"] and after["run_count"] == 1
+    (fresh,) = repo.reserve_due_runs(now=following)
+    assert fresh["scheduled_for"] == following and fresh["run_id"] != run["run_id"]
+    assert not repo.reserve_due_runs(now=following)

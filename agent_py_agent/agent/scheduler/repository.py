@@ -96,6 +96,7 @@ from .monitor_attention import normalize_notice_policy, record_pickup, update_at
 from .monitor_state import (
     adapt_definition_generations,
     close_batch,
+    covers_queued_intervals,
     definition_generation,
     persisted_store,
     register_stall,
@@ -5283,11 +5284,12 @@ def _job_after_run(
     next_run = float(updated.get("next_run_at") or 0.0)
     started = float(run.get("started_at") or 0.0)
     # 只处理执行期间占住同一车道的到期周期。在原终态事务提交新时刻，重启无需另扫欠账。
-    if (overlap_policy in {"skip", "coalesce"} and updated["status"] == "active"
-            and schedule["kind"] == "every" and 0 < next_run <= now and 0 < started <= now):
+    if (updated["status"] == "active" and schedule["kind"] == "every"
+            and 0 < next_run <= now and 0 < started <= now):
         next_slot = float(compute_next_run(schedule, after=now))
         slot = next_slot - int(schedule["every_seconds"])
-        if overlap_policy == "skip" and started <= next_run:
+        # 合并排队积压的这一轮如果又跨过边界，覆盖到结清为止，不能重新补跑。
+        if covers_queued_intervals(job, run, started) or (overlap_policy == "skip" and started <= next_run):
             updated["next_run_at"] = next_slot
         elif overlap_policy == "coalesce" and slot >= max(started, next_run):
             updated["next_run_at"] = slot

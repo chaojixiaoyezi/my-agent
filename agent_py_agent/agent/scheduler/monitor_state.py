@@ -515,6 +515,13 @@ def uses_interval_window(job):
             and job.get('misfire_grace_seconds') == default_misfire_grace_seconds(schedule))
 
 
+def covers_queued_intervals(job, run, started):
+    """只合并跨过自然时点才开工的普通 skip 轮。首次开工时间重启后仍可核对。"""
+    return (run.get('trigger') == 'due' and run.get('misfire_policy') == 'skip'
+            and uses_interval_window(job)
+            and started >= run['scheduled_for'] + job['schedule']['every_seconds'])
+
+
 def record_run_start(repository,store,run,now):
     if not run.get('started_at'):
         identifier = str(run['job_id'])
@@ -523,10 +530,8 @@ def record_run_start(repository,store,run,now):
             from .monitor_attention import record_pickup, update_attention_due
 
             job = record_pickup(job, run['scheduled_for'], now)
-            # 等候期间连下一轮也过期时，本次开工覆盖积压。仍在宽限内的下一轮
-            # 和开工后的重叠继续由原终态策略处理。
-            pending = job.get('next_run_at', 0)
-            if pending > 0 and now - pending > job['misfire_grace_seconds'] and uses_interval_window(job):
+            # 同一轮排队后实际开工即覆盖当前时点，宽限内也不能再预留一次。
+            if 0 < job.get('next_run_at', 0) <= now and covers_queued_intervals(job, run, now):
                 job['next_run_at'] = compute_next_run(job['schedule'], after=now)
             update_attention_due(store, job, now)
         store['jobs'][identifier] = job
