@@ -502,7 +502,10 @@ def _protocol_violation_decision(
     # 审计附加保证绝不反噬执行路径。
     _persist_protocol_violation_event(request, payload, model_output)
     unavailable = _unavailable_tool_guidance(request.params, violations)
-    format_hint = not unavailable or any(str(item.code or "") != "TOOL_UNAVAILABLE" for item in violations)
+    # 修复轮的结构化回执已带改名指引，耗尽预算后的终态也要保留它。
+    redirects = list(dict.fromkeys(row["detail"] for row in payload
+                                  if row.get("reported_error_code") == "TOOL_RETIRED_REDIRECT"))[:3]
+    format_hint = not (unavailable or redirects) or any(str(item.code or "") != "TOOL_UNAVAILABLE" for item in violations)
     request.params.tool_context.append(
         "[tool-protocol-violation]\n"
         + hot_json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -565,6 +568,7 @@ def _protocol_violation_decision(
                 "本轮工具协议连续不符合运行约定，系统没有执行任何正文或伪工具块。"
                 + ("请重新发起请求，或改用当前模型真实支持的工具协议。" if format_hint else "")
                 + unavailable
+                + "".join(redirects)
             ),
             backend=str(getattr(request.response, "backend", "") or ""),
             runtime_status="blocked",
@@ -583,7 +587,7 @@ def _protocol_violation_decision(
 def _unavailable_tool_guidance(params: object, violations: tuple[ToolProtocolViolation, ...]) -> str:
     names: list[str] = []
     for item in violations:
-        if str(item.code or "") != "TOOL_UNAVAILABLE":
+        if str(item.code or "") != "TOOL_UNAVAILABLE" or item.reported_error_code == "TOOL_RETIRED_REDIRECT":
             continue
         label = hot_json.dumps(str(getattr(item, "evidence_preview", "") or "").strip(), ensure_ascii=False)
         if label not in names:
