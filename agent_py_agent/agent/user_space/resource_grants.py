@@ -10,6 +10,7 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from .approval_mode import is_permission_admin
+from .feishu_cloud_operations import GRANTABLE_OPERATIONS
 
 _FIELD = 'resource_grants'
 _SCHEMA = 'owner_resource_grants.v1'
@@ -63,6 +64,13 @@ def set_resource_grant(admin_home: object, target_home: object, value: object, *
     if not is_permission_admin(admin_home):
         raise PermissionError('只有管理员能登记外部资源授权。')
     grant = normalized_resource_grant(value)
+    # 只校验新增许可。旧操作即使已经停用，也必须能读取和撤销。
+    if not revoke and grant['provider'] == 'feishu':
+        allowed = GRANTABLE_OPERATIONS.get(grant['resource_type'])
+        if not allowed:
+            raise ValueError(f"未授权。飞书 resource_type 请填 {'、'.join(GRANTABLE_OPERATIONS)}。")
+        if not set(grant['operations']).issubset(allowed):
+            raise ValueError(f"未授权。{grant['resource_type']} 的 operations 仅可填 {'、'.join(allowed)}。")
     path = target_home.owner_tool_policy_json
     with locked_json_path(path):
         rows = read_resource_grants(target_home)

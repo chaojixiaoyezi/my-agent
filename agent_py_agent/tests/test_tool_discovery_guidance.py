@@ -9,6 +9,11 @@ from agent_py_agent.agent.gateway_parts.business_api import register_business_to
 from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.tool_aliases import RENAMED_TOOLS
+from agent_py_agent.agent.user_space.feishu_cloud_authorization import (
+    CLOUD_OPERATIONS,
+    USER_ONLY_ACTIONS,
+)
+from agent_py_agent.agent.user_space.resource_grants import resource_operation_allowed
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 
 
@@ -87,3 +92,40 @@ def test_renamed_query_resolves_exact_token_only(call, monkeypatch):
     assert receipt["loaded_for_next_model_call"] == ["skill_transfer"]
     assert receipt["renamed_aliases"][0]["action"] == "status"
     assert "renamed_aliases" not in _search(call, query=f"other_{old} 查看状态")
+
+
+def test_cloud_grants_match_runtime_operations(agent, call, tmp_path):
+    if agent.home_paths.owner_provider == "feishu":
+        assert not _search(call, names=["admin_controls"])["tools"]
+        denied = call("admin_controls", action="resources", owner_id=agent.home_paths.owner_id)
+        assert not denied.ok and not denied.handler_executed
+        admin = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(agent.home_paths.root),
+                                        execution_mode="local_unmanaged", enable_plugins=False), tmp_path)
+        target = agent
+    else:
+        admin = agent
+        target = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(agent.home_paths.root),
+                                         execution_mode="local_unmanaged", enable_plugins=False,
+                                         my_agent_owner_kind="user", my_agent_owner_id="recipient"), tmp_path)
+    home = target.home_paths
+    ids = itertools.count()
+
+    def grant(name, **params):
+        return execute_registry_test_call(admin.tools, name, params, register_with=admin,
+                                          call_id=f"grant-{next(ids)}")
+
+    schema = _search(grant, names=["admin_controls"])["tools"][0]["input_schema"]
+    description = schema["properties"]["resource"]["properties"]["operations"]["description"]
+    for kind, typo in (("sheet", "sheet_write"), ("docx", "docx_read"), ("wiki", "document_read")):
+        operations = [op.action for op in CLOUD_OPERATIONS.values()
+                      if op.resource_type == kind and op.action not in USER_ONLY_ACTIONS]
+        resource = dict(provider="feishu", resource_type=kind, resource_token="demo", operations=operations)
+        ok = grant("admin_controls", action="grant_resource", owner_id=home.owner_id, resource=resource)
+        assert ok.ok, ok.output
+        bad = grant("admin_controls", action="grant_resource", owner_id=home.owner_id,
+                    resource={**resource, "operations": [typo]})
+        assert not bad.ok and bad.effect_outcome == "not_started"
+        for operation in operations:
+            assert operation in description and operation in bad.output
+            assert resource_operation_allowed(home, "feishu", kind, "demo", operation)
+        assert not resource_operation_allowed(home, "feishu", kind, "demo", typo)
