@@ -1,0 +1,161 @@
+"""在携卡启动时固定的抽屉内检查本次写入，命中后才建立宿主隔离区。"""
+from __future__ import annotations
+
+import os
+import stat
+import time
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    _openat_directory,
+    _openat_file,
+    open_directory_beneath,
+)
+from ..path_access_policy import HOST_SECRET_DIR_NAME, agent_home_root_for_owner
+from ..tooling.host_output_redaction import credential_echo_variants
+
+
+def quarantine_dir(owner: Path) -> Path:
+    # 正式 owner 共用已被宿主隐藏的 secrets，独立 runner 也只使用宿主传入的根。
+    return (agent_home_root_for_owner(owner) or owner) / HOST_SECRET_DIR_NAME / 'drawer_quarantine'
+
+
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _names(paths):
+    text = '、'.join(paths)
+    return text if len(text) <= 384 else f'{text[:384]}…（共 {len(paths)} 个文件）'
+
+
+class DrawerSecretGuard:
+    """只匹配实际交给本次子进程的字段，不扩大到整个会话的脱敏快照。"""
+
+    def __init__(self, owner: Path, script_id: str, *, max_bytes=8 * 1024 * 1024, max_entries=4096):
+        self.owner = owner
+        self.script_id = script_id
+        self.max_bytes = self.remaining = max_bytes
+        self.max_entries = self.entries = max_entries
+        self.descriptors = ExitStack()
+        self.drawer_fd = self.quarantine_fd = None
+        self.isolated, self.failed = [], []
+        self.warning = ''
+
+    def start(self):
+        self.drawer_fd = open_directory_beneath(self.owner, ('script_data', self.script_id), require_dir_fd=True)
+        self.descriptors.callback(os.close, self.drawer_fd)
+        self.launch_ns = time.time_ns()
+
+    def finish(self, capture, error, stdout, stderr):
+        try:
+            with self.descriptors:
+                if self.drawer_fd is None or not capture.get('started'):
+                    return error, stdout, stderr
+                values = (v for _, material in capture['cred_lease_materials'] for v in material.values.values())
+                patterns = tuple(value.encode() for value in credential_echo_variants(values))
+                if patterns:
+                    self._scan(self.drawer_fd, (), patterns)
+        except OSError as exc:
+            self._warn('.', f'目录检查或关闭失败，errno={exc.errno}')
+        if not (self.isolated or self.failed):
+            if self.warning:
+                stderr = '\n'.join(filter(None, (stderr, self.warning)))
+            return error, stdout, stderr
+        # 不再投影命中时的子进程输出，也不让它进入产物发布与投递。取消仍由调用方原样上抛。
+        lines = [error or capture.get('error_code'), self.warning]
+        if self.isolated:
+            lines.append(f'脚本把账号密码写进了抽屉文件 {_names(self.isolated)}，已隔离；请改脚本只存水位线等状态')
+        if self.failed:
+            lines.append(f'抽屉文件 {_names(self.failed)} 含账号密码，隔离未确认；请先停用该脚本，检查隔离区权限和文件状态')
+        code = 'SCRIPT_DRAWER_QUARANTINE_FAILED' if self.failed else 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED'
+        return code, '', '\n'.join(filter(None, lines))
+
+    def _warn(self, label, reason):
+        if not self.warning:
+            self.warning = (f'SCRIPT_DRAWER_SCAN_INCOMPLETE：抽屉文件 {label} 未查完（{reason}），'
+                            '不能确认没有账号密码；请检查未扫描内容，抽屉只存水位线等状态')
+
+    def _scan(self, parent, parts, patterns):
+        with os.scandir(parent) as children:
+            for entry in children:
+                if not self.entries:
+                    self._warn('/'.join(parts) or '.', f'已达 {self.max_entries} 个目录项上限，后续条目未扫描')
+                    return
+                self.entries -= 1
+                label = '/'.join(parts) or '.'
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    # 改写旧文件不会更新父目录时间，因此不能按目录时间剪枝。
+                    directory = stat.S_ISDIR(info.st_mode)
+                    if not directory and max(info.st_mtime_ns, info.st_ctime_ns) < self.launch_ns:
+                        continue
+                    raw = os.fsencode(entry.name)
+                    hidden = any(value in raw for value in patterns)
+                    display = '[已隐藏]' if hidden else ''.join(c if c.isprintable() else '?' for c in entry.name)
+                    path = (*parts, display)
+                    label = '/'.join(path)
+                    if directory:
+                        if len(path) > 32:
+                            self._warn(label, '目录超过 32 层')
+                            continue
+                        child = _openat_directory(parent, entry.name)
+                        try:
+                            self._scan(child, path, patterns)
+                        finally:
+                            os.close(child)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        self._inspect(parent, entry.name, info, label, hidden, patterns)
+                    else:
+                        self._warn(label, '链接或非普通文件，未读取')
+                except OSError as exc:
+                    self._warn(label, f'无法核验文件，{type(exc).__name__} errno={exc.errno}')
+
+    def _inspect(self, parent, name, info, label, hidden, patterns):
+        fd = _openat_file(parent, name, os.O_RDONLY, 0o600, observed=info)
+        try:
+            data = os.read(fd, min(info.st_size, self.remaining))
+            self.remaining -= len(data)
+            if not hidden and not any(value in data for value in patterns):
+                if len(data) < info.st_size:
+                    self._warn(label, f'本次上限 {self.max_bytes} 字节，此文件剩余 {info.st_size - len(data)} 字节未读')
+                elif _version(os.fstat(fd)) != _version(info):
+                    self._warn(label, '检查期间文件发生变化')
+                return
+            try:
+                self._isolate(parent, name, fd, info)
+            except NoFollowPathError:
+                self.failed.append(f'{label}（路径身份或权限不符）')
+            except OSError as exc:
+                self.failed.append(f'{label}（errno={exc.errno}）')
+            else:
+                self.isolated.append(label)
+        finally:
+            os.close(fd)
+
+    def _isolate(self, parent, name, fd, info):
+        if self.quarantine_fd is None:
+            destination = quarantine_dir(self.owner)
+            day = time.strftime('%Y-%m-%d', time.gmtime())
+            target = open_directory_beneath(destination.parent.parent, (HOST_SECRET_DIR_NAME, destination.name, day),
+                                            create=True, require_dir_fd=True)
+            try:
+                directory = os.fstat(target)
+                if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) != 0o700:
+                    raise NoFollowPathError('隔离区不是宿主私有目录')
+            except BaseException:
+                os.close(target)
+                raise
+            self.descriptors.callback(os.close, target)
+            self.quarantine_fd = target
+        key = uuid.uuid4().hex
+        if _version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _version(info):
+            raise NoFollowPathError('抽屉文件在隔离前已变化')
+        os.rename(name, key, src_dir_fd=parent, dst_dir_fd=self.quarantine_fd)
+        moved = os.stat(key, dir_fd=self.quarantine_fd, follow_symlinks=False)
+        if not os.path.samestat(info, moved) or moved.st_nlink != 1:
+            raise NoFollowPathError('隔离文件身份已变化')
+        os.fchmod(fd, 0o600)

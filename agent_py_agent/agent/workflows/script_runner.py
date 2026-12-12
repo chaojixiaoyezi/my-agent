@@ -78,6 +78,7 @@ from .datasource_runtime import (
     script_history_record,
     sdk_preload_bootstrap,
 )
+from .drawer_secret_guard import DrawerSecretGuard, quarantine_dir
 from .models import ScriptExecutionResult, payload, safe_path
 from .run_artifacts import (
     RunArtifactBatch,
@@ -1875,6 +1876,9 @@ class ScriptRunner:
             readonly_paths = tuple(dict.fromkeys((*protected_paths, *ds_runtime.readonly_control_paths)))
             denied_write_roots = tuple(dict.fromkeys((*private_roots, *self.write_protection.denied_roots)))
             hidden_paths = tuple(dict.fromkeys((*host.hidden, *self.host_exclusive_paths)))
+            quarantine = quarantine_dir(self.owner_home)
+            if not any(quarantine.is_relative_to(path) for path in hidden_paths) and (has_cred or quarantine.is_dir()):
+                hidden_paths = (*hidden_paths, quarantine)
             if has_cred:
                 from ..user_space.task_credential_material import (
                     CREDENTIAL_FILE_ENV,
@@ -2097,8 +2101,19 @@ class ScriptRunner:
                 metadata, sources, execution = prepared
                 # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
-                capture['prelaunch_check'] = lambda: _recheck_before_launch(cred_leases, capture)
-                exit_code, stdout, stderr, error, cleanup = _execute(*execution, capture)
+                drawer = DrawerSecretGuard(self.owner_home, script_id) if capture.get('cred_lease_materials') else None
+
+                def prelaunch_check():
+                    _recheck_before_launch(cred_leases, capture)
+                    if drawer is not None:
+                        drawer.start()
+
+                capture['prelaunch_check'] = prelaunch_check
+                try:
+                    exit_code, stdout, stderr, error, cleanup = _execute(*execution, capture)
+                finally:
+                    if drawer is not None:
+                        error, stdout, stderr = drawer.finish(capture, error, stdout, stderr)
                 scratch_folder = Path(capture.get('scratch_folder') or execution[1])
                 if capture.get('run_out_target') is not None and not error and exit_code == 0 and not cleanup:
                     capture['phase'] = 'finalize'
@@ -2213,8 +2228,9 @@ class ScriptRunner:
         # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
         #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。
         effects = script_effects(metadata)
+        # 回收时子进程可能返回 0，隔离错误不能覆盖宿主已确认的超时事实。
         failure_outcome, effect_basis = classify_started_failure(
-            error_code=error, exit_code=exit_code, cleanup_failed=bool(cleanup),
+            error_code=capture.get('error_code') or error, exit_code=exit_code, cleanup_failed=bool(cleanup),
             network_access=capture.get('network_access'), has_sources=bool(sources), effects=effects,
             delivery_unverified=bool(delivery_receipts) or delivery_unverified,
         ) if capture.get('started') and error else ('', '')
