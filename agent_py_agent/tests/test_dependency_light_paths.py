@@ -41,6 +41,10 @@ import pytest
         snapshot = {"schema_version": "direct_parent_tool_authority.v1", "available_tool_names": []}
         assert _tools_within_creation_scope(["read_file"], {"direct_parent_tool_authority": snapshot}) == []
     """),
+    ("capability.router", """
+        from agent_py_agent.agent.subagents.policies import _select_capability_hits
+        assert _select_capability_hits([], None) == []
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
