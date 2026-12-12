@@ -21,6 +21,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 RETIRED_WORKFLOW_CODE = 'SCHEDULER_WORKFLOW_RETIRED'
 RETIRED_WORKFLOW_MESSAGE = '旧工作流引擎已退役，未执行。可以帮你用固定脚本和一段说明重建监控。'
+# 业务空间已移除：绑定旧空间的监控首轮即被拒并暂停，只提醒一次，不再每轮静默失败。
+RETIRED_SPACE_CODE = 'SCHEDULER_SPACE_RETIRED'
+RETIRED_SPACE_MESSAGE = '原监控绑定的业务空间已移除，本轮未执行，监控已暂停。如果还需要，告诉我要监控什么，我会重新安排。'
 
 
 _UTC = timezone.utc

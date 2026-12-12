@@ -81,16 +81,30 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
 
         request = _run_request(kwargs)
         from .monitor_state import retired_workflow
-        from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE
-        if retired_workflow(claim.run):
+        from .schedule import (
+            RETIRED_SPACE_CODE,
+            RETIRED_SPACE_MESSAGE,
+            RETIRED_WORKFLOW_CODE,
+            RETIRED_WORKFLOW_MESSAGE,
+        )
+        retired = ((RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE) if retired_workflow(claim.run)
+                   # 旧业务空间快照在任何执行方式之前统一拒绝；终态事务据此暂停监控并只提醒一次。
+                   else (RETIRED_SPACE_CODE, RETIRED_SPACE_MESSAGE) if claim.run.get('business_context') is not None
+                   else None)
+        if retired is not None:
             def retire():
                 close_unstarted_task(service, claim.run, now=now)
-                terminal = service.finish(claim, status='failed', error_code=RETIRED_WORKFLOW_CODE,
-                                          error_message=RETIRED_WORKFLOW_MESSAGE, now=now)
+                terminal = service.finish(claim, status='failed', error_code=retired[0],
+                                          error_message=retired[1], now=now)
                 if terminal is not None:
                     service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
 
             commit_transition_gate(retire, owner=request.thread_id, watermark=claim.run_id, settle=False)
+            if retired[0] == RETIRED_SPACE_CODE:
+                from ..conversation.background_delivery import flush_attention
+
+                # 终态事务已暂停监控并登记一条提醒；在事务外立即发到监控原通道。
+                flush_attention(agent, str(claim.run.get('job_id') or ''))
             return None
         if required_notice(agent, request) is not None:
             return dependencies.run_once(kwargs)

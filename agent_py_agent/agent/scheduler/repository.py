@@ -96,8 +96,10 @@ from .monitor_attention import (
     missing_monitor_model,
     normalize_notice_policy,
     pause_for_missing_model,
+    pause_for_retired_space,
     record_model_choice,
     record_pickup,
+    retired_space_monitor,
     update_attention_due,
 )
 from .monitor_state import (
@@ -896,8 +898,9 @@ class _SchedulerJobOperations:
             # 恢复已经回答了暂停请求。离线期间积压的旧问题不能在重连时再要求用户恢复。
             attention = updated.get('attention') or {}
             notices = attention.get('notices') or ()
-            if any(item['event'] == 'model_paused' for item in notices):
-                updated['attention'] = {**attention, 'notices': [n for n in notices if n['event'] != 'model_paused']}
+            paused = ('model_paused', 'space_paused')
+            if any(item['event'] in paused for item in notices):
+                updated['attention'] = {**attention, 'notices': [n for n in notices if n['event'] not in paused]}
                 update_attention_due(store, updated, current)
             updated.pop("paused_by", None)
             store["jobs"][job_id] = updated
@@ -2002,10 +2005,11 @@ class _SchedulerRunOperations:
             elif (terminal.get("cancel_cleanup_confirmed") is False
                   and terminal.get("cancel_cleanup_settlement") and run_id not in pending):
                 job = {**job, "cancel_pending_run_ids": [*pending, run_id]}
-            if missing_monitor_model(terminal):
+            if missing_monitor_model(terminal) or retired_space_monitor(terminal):
                 # 在原终态事务里暂停，不给同一坏配置再预约调查或重试。旧代只能写历史。
                 if job['status'] == 'active' and _current_monitor_definition(job, terminal):
-                    job = pause_for_missing_model(job, terminal, now)
+                    pause = pause_for_missing_model if missing_monitor_model(terminal) else pause_for_retired_space
+                    job = pause(job, terminal, now)
                     update_attention_due(store, job, now)
                 store['jobs'][job_id] = job
                 return

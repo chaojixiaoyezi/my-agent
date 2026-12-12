@@ -18,7 +18,13 @@ from ..conversation.execution_threads import (
 )
 from ..conversation.host_actor import HostActorError, HostChannelActor, resolve_host_actor
 from ..runtime_errors import DataCorruptionError
-from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE, ScheduleValidationError
+from .schedule import (
+    RETIRED_SPACE_CODE,
+    RETIRED_SPACE_MESSAGE,
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
+    ScheduleValidationError,
+)
 
 EXECUTION_DEFAULTS = {"mode": "followup", "model_policy": "inherit", "profile_id": ""}
 
@@ -82,8 +88,7 @@ def scheduled_business_context(agent, run):
         raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_CONFLICT', '计划与运行的冻结范围不一致；尚未执行，请核对原计划，禁止改用当前空间重试。')
     if value is None:
         return None
-    raise ScheduledBusinessContextError('SCHEDULER_SPACE_RETIRED',
-        '原监控绑定的业务空间已移除，本轮尚未执行。请在原会话查看监控并确认是否用普通会话的权限重新安排。')
+    raise ScheduledBusinessContextError(RETIRED_SPACE_CODE, RETIRED_SPACE_MESSAGE)
 
 
 def verified_scheduled_business_metadata(agent, params, owner_id):
