@@ -270,11 +270,15 @@ class _Registry:
                     retired = 1
             yield retired
 
-    def evict_idle(self, *, lane, requester, path=None):
+    def evict_idle(self, *, lane, requester, path=None, cache_only=False):
         """压力下只退一条同车道的空闲实体；在全局登记锁外关闭。"""
         with self.lock:
-            groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
-            candidates = tuple(entry for group in groups for entry in group)
+            if cache_only:
+                # 只是争取复用，不遍历所有连接，也不抢当前请求已留用的连接。
+                candidates = next(iter(self.idle.values()), ())[:1]
+            else:
+                groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
+                candidates = tuple(entry for group in groups for entry in group)
         for entry in candidates:
             with entry.lock:
                 if entry.closed or entry.leased or entry.generation < 0 or entry.capacity.lane != lane:
@@ -283,7 +287,7 @@ class _Registry:
             try:
                 self.close(entry)
             except Exception:
-                if entry.state.path == requester:
+                if entry.state.path == requester and not cache_only:
                     raise
                 _log_idle_close_failure(entry)
                 return False
@@ -1427,6 +1431,25 @@ def sqlite_cache_has_room(path):
     ledger = _CAPACITY
     with ledger.lock:
         return ledger.cache_total < process_room and ledger.cached[database] < database_room
+
+
+def reclaim_scope_cache_slot(path):
+    """进程缓存被空闲池占满时让出一个位置，实际归属仍由原票据竞争。"""
+    if capacity_class() != "ordinary" or not sqlite_checkout_may_wait() or thread_holds_sqlite_transaction():
+        return False
+    database = _absolute(path)
+    hash(database)
+    limits = _APPLIED_LIMITS
+    process_room = max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process)
+    database_room = max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db)
+    ledger = _CAPACITY
+    with ledger.lock:
+        if ledger.cached[database] >= database_room or ledger.cache_total < process_room:
+            return False
+    from ..runtime_db.recovery_guard import evict_parked_runtime_connection
+
+    return (_REGISTRY.evict_idle(lane="ordinary", requester=database, cache_only=True)
+            or evict_parked_runtime_connection())
 
 
 def register_connection_pool(pool) -> None:

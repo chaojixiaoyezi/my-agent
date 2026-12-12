@@ -13,9 +13,16 @@ from agent_py_agent.agent.gateway_parts import request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io.sqlite_scope import (
+    release_idle_scope_connections,
+    sqlite_connection_scope,
+)
+from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
+from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 
 @pytest.fixture
@@ -156,3 +163,53 @@ def test_worker_terminal_paths_release_reused_connections_without_delaying_commi
     with closing(sqlite3.connect(repo.db_path)) as observer:
         assert observer.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == 2
         assert observer.execute("SELECT 1 FROM metadata WHERE key='uncommitted'").fetchone() is None
+
+
+@pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sqlite")])
+def test_turn_reuses_sibling_projections_under_idle_pressure(tmp_path, monkeypatch, isolated_sqlite_cache, owner):
+    home = resolve_owner_home(tmp_path, owner).home_dir
+    repo = RuntimeRepository(home / "runtime.db")
+    local = LocalStore(home / "local.db")
+    # 两个已归还的池连接占满缓存，但物理连接和文件描述符仍有余量。
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", 2)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+    for name in ("prior", "other"):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        index = SubagentRunIndex(directory)
+        with index.connect():
+            pass
+    assert sqlite_pool._CAPACITY.cache_total == 2
+    runtime_opens = _observe_opens(repo, monkeypatch)
+    local_opens = []
+    original = local._connect
+
+    def observed_local():
+        conn = original()
+        local_opens.append(conn)
+        return conn
+
+    monkeypatch.setattr(local, "_connect", observed_local)
+    with sqlite_connection_scope(True):
+        for _ in range(3):
+            with repo._runtime_connection() as db:
+                assert db.execute("SELECT 1 FROM metadata LIMIT 1").fetchone()
+            with local._connection() as db:
+                assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert (len(runtime_opens), len(local_opens)) == (1, 1)
+    assert all(sqlite_pool.physical_sqlite_close_confirmed(db) for db in runtime_opens + local_opens)
+
+
+def test_local_sibling_preserves_maintenance_deadline(tmp_path, isolated_sqlite_cache):
+    from time import monotonic
+
+    from agent_py_agent.agent.local_storage.events import event_maintenance_slice
+
+    local = LocalStore(tmp_path / "local.db")
+    with sqlite_connection_scope(True):
+        with local._connection() as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        with event_maintenance_slice(monotonic() + 1), local._connection() as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+        with local._connection() as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
