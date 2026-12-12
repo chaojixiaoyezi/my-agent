@@ -1392,8 +1392,11 @@ def test_h09_process_ttl_does_not_delete_other_store_pending_wake(tmp_path, monk
     signal_b = store_b.wakes.raise_signal({"thread_id": thread_b.thread_id, "reason": "cross_store_pending"})
     payload = authority.load("bg-test-notice").record
     scope = {**dict(payload.get("access_scope") or {}), "conversation_id": thread_b.thread_id}
+    execution = {**dict(payload.get("execution_scope") or {}), "thread_id": thread_b.thread_id}
     target = {**dict(payload.get("completion_target") or {}), "store_root": str(store_b.storage.root), "thread_id": thread_b.thread_id}
-    authority.write({**payload, "session_id": "bg-test-other-store", "finished_at": 1_000_000_000.0, "access_scope": scope, "completion_target": target, "completion_notice_id": signal_b.wake_signal_id})
+    authority.write({**payload, "session_id": "bg-test-other-store", "revision": 0, "finished_at": 1_000_000_000.0,
+                     "access_scope": scope, "execution_scope": execution, "completion_target": target,
+                     "completion_notice_id": signal_b.wake_signal_id})
     monkeypatch.setattr(module, "_PROCESS_COMPLETION_PRUNE_TIMES", OrderedDict())
     module._prune_consumed_process_records(store_a, authority)
     assert bool(authority.load("bg-test-other-store").record) is True
