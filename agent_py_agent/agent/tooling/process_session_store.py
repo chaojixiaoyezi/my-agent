@@ -182,7 +182,7 @@ def _process_records_capacity() -> int:
 # LLM: 进程记录目录投影缓存: 缓存"读到的记录/错误 +
 #   目录身份 + 最近一次全量读取时刻",不含任何"无事"结论——调用方每次重新决定要不要通知。
 #   命中只凭目录身份 (dev, ino, mtime_ns): 记录的新建/改写/删除全走 root 内 rename/unlink,
-#   目录 mtime 必变;锁文件稳态 flock 不改 mtime。2 秒保护窗口 + 60 秒全量兜底由共用设施保证。
+#   同一粗时间片可能看不到变化，故加 2 秒保护窗口和 60 秒全量兜底；稳态 flock 不改 mtime。
 #   每个 owner 只有一个记录根，条目按根 LRU，上限跟随本进程 owner 池常驻容量(owner_agent_pool_max_agents)：
 #   配置内常驻的 owner 互不挤掉；被逐出的根下次全读，只变慢不出错。调用方拿到的永远是 deepcopy。
 # 类用途: 保存一代目录中的记录与错误；命中仅提供内容，调用方仍实时决定完成通知。
@@ -211,6 +211,12 @@ _PROCESS_RECORDS_PROJECTION_LOCK = threading.Lock()
 class _ProcessRecordFiles:
     entries: dict[str, tuple[tuple[int, ...], dict[str, object]]]
     validated_at: float
+    # 完整扫描已见的待通知义务是索引必须覆盖的下界；不能在兜底读后再次漏掉同一条。
+    pending: tuple[tuple[str, str], ...] | None = None
+
+    def fresh(self, now: float) -> bool:
+        return (self.validated_at > 0 and self.pending is not None
+                and 0 <= now - self.validated_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS)
 
 
 _PROCESS_RECORD_FILES_CACHE: OrderedDict[str, _ProcessRecordFiles] = OrderedDict()
@@ -283,7 +289,7 @@ def _lookup_process_records_projection(root: Path) -> _ProcessRecordsProjection 
             return None
         if not cache_entry_trustworthy(stat_key[2]):
             return None
-        if now - entry.verified_at >= _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS:
+        if not 0 <= now - entry.verified_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS:
             return None
         _PROCESS_RECORDS_PROJECTION_CACHE.move_to_end(key)
         return entry
@@ -303,7 +309,7 @@ def _store_process_records_projection(
     before: tuple[int, int, int] | None,
     records: list[dict[str, object]],
     errors: list[dict[str, object]],
-    *, take_ownership: bool = False,
+    *, take_ownership: bool = False, verified_at: float | None = None,
 ) -> None:
     after = _process_dir_stat_key(root)
     if before is None or after is None or after != before:
@@ -313,7 +319,7 @@ def _store_process_records_projection(
         stat_key=after, records=stored,
         active_records=tuple(r for r in stored if r["status"] not in PROCESS_TERMINAL_STATUSES),
         errors=tuple(errors) if take_ownership else tuple(deepcopy(error) for error in errors),
-        verified_at=time.time(),
+        verified_at=time.time() if verified_at is None else verified_at,
     )
     key = str(root)
     with _PROCESS_RECORDS_PROJECTION_LOCK:
@@ -562,6 +568,7 @@ class ProcessSessionTransaction:
         start = clock()
         deadline = start + (max_ms if max_ms is not None else _PROCESS_SESSION_SCAN_BASE_MS) / 1000
         names: list[tuple[str, int | None]] = []
+        scanned_at = time.time()
         skip_settled = self.reuse_listed_records and self.skip_settled_records
         # 默认额度随已见目录项线性增长；显式额度仍固定，超限拒绝整份选择，不返回半份停止/裁剪清单。
         with os.scandir(self.root) as entries:
@@ -574,11 +581,9 @@ class ProcessSessionTransaction:
                     names.append((entry.name, _listed_inode(entry) if skip_settled else None))
         # deadline 保留最终目录项计数的额度，读取阶段不能继续无限延长。
         records, errors = [], []
-        scanned_at = time.time()
         previous = _process_record_files(self.root) if self.reuse_listed_records else None
         # 免核复用只在上一轮逐文件核对后的全量兜底期内成立；到期这一轮逐个核对并刷新核对时刻。
-        skip_settled = skip_settled and previous is not None and (
-            scanned_at - previous.validated_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS)
+        skip_settled = skip_settled and previous is not None and previous.fresh(scanned_at)
         current: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
         reused_unverified = False
         dir_fd = open_directory_beneath(self.root, ()) if previous is not None and names and _STAT_BY_DIR_FD else None
@@ -621,7 +626,10 @@ class ProcessSessionTransaction:
         if previous is not None:
             self.listed_unverified = reused_unverified
             validated_at = previous.validated_at if reused_unverified else scanned_at
-            _store_process_record_files(self.root, _ProcessRecordFiles(current, validated_at))
+            pending = None if errors else tuple(
+                (r["session_id"], process_completion_task(r)) for r in records if _completion_pending(r)
+            )
+            _store_process_record_files(self.root, _ProcessRecordFiles(current, validated_at, pending))
         return records, errors
 
     # LLM: v1 沿原逐记录锁，v2/v3/v4 共用 revision CAS 和 redo；旧版本原样更新，不能迁移或覆盖坏记录。
@@ -816,6 +824,8 @@ class ProcessSessionTransaction:
     def publish_list(self, before: str) -> bool:
         """投影已就绪时增量发布，构建中只记录本次事务的变更。"""
         self._require_active()
+        published = False
+        stamp = None
         try:
             stamp = _process_list_stamp(self.root)
             try:
@@ -825,6 +835,7 @@ class ProcessSessionTransaction:
             if prior is not None and prior[1] == before:
                 if self.list_changes or stamp != before:
                     publish_process_list(self.root, stamp, self.list_changes, rebuild=False)
+                    published = True
                 return False
             try:
                 build = _checked_list_build(self.root)
@@ -860,7 +871,29 @@ class ProcessSessionTransaction:
         except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
             # 摘要延迟只影响覆盖，不能把正文提交后失败解释为重派许可。
             _LOGGER.warning("PROCESS_LIST_PUBLICATION_DEFERRED %s", type(exc).__name__)
+        finally:
+            if self.list_changes and not published:
+                self._invalidate_deferred_list(same_stamp=stamp == before)
         return False
+
+    def _invalidate_deferred_list(self, *, same_stamp: bool) -> None:
+        key = str(self.root)
+        with _PROCESS_RECORDS_PROJECTION_LOCK:
+            _PROCESS_RECORDS_PROJECTION_CACHE.pop(key, None)
+            files = _PROCESS_RECORD_FILES_CACHE.get(key)
+            if files is not None:
+                _PROCESS_RECORD_FILES_CACHE[key] = replace(files, pending=None)
+        if not same_stamp:
+            return
+        # 粗时钟下旧代次仍可能匹配；仅撤下可安全换代的派生库，保留日志和未完成的构建。
+        try:
+            target, _ = _checked_process_list_path(self.root)
+            if ProcessSessionStore._projection_replace_ready(target):
+                unlink_file_beneath(self.root, target.relative_to(self.root).parts)
+        except FileNotFoundError:
+            pass
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            _LOGGER.warning("PROCESS_LIST_INVALIDATION_DEFERRED %s", type(exc).__name__)
 
 
 # LLM: pending状态优先保留；规范空目标{}无收件人，有目标必须有回执且消费读口明确证明结清，缺读口即保留。
@@ -1483,10 +1516,16 @@ class ProcessSessionStore:
 
     def _indexed_pending_records(self, task_id: str, deadline: float):
         """在原有有界读者内核验本代候选；不把候选子集发布成目录投影。"""
+        files = _process_record_files(self.root)
+        if not files.fresh(time.time()):
+            return None
         try:
             stamp = _process_list_stamp(self.root)
             rows = read_pending_completions(self.root, stamp, task_id, _PROCESS_SESSION_SCAN_MAX_ENTRIES)
             if len(rows) > _PROCESS_SESSION_SCAN_MAX_ENTRIES:
+                return None
+            indexed = {(sid, task) for sid, _, task in rows}
+            if any(pair not in indexed for pair in files.pending if not task_id or pair[1] == task_id):
                 return None
             records = []
             # 与目录扫描按完整文件名排序一致，包括句柄互为前缀的情况。
@@ -1502,7 +1541,8 @@ class ProcessSessionStore:
                     return None
                 records.append(record)
             _raise_if_process_redo_pending(self.root)
-            if stamp == _process_list_stamp(self.root):
+            if (stamp == _process_list_stamp(self.root) and files.fresh(time.time())
+                    and _process_record_files(self.root) is files):
                 return records
         except (OSError, sqlite3.Error, ProcessListProjectionUnavailable, ValueError, TypeError, RecursionError):
             return None
@@ -1620,6 +1660,7 @@ class ProcessSessionStore:
     def _scan_records_projection(self, *, scan_budget: dict | None = None, pending_only: bool = False,
                                  task_id: str = ""):
         started = time.monotonic()
+        verified_at = time.time()
         before = _process_dir_stat_key(self.root)
         # MC4-1201: 在读取这一刻冻结"本次读取是否可信"——读取前目录 mtime 已离开 2 秒窗口才允许
         #   把结果写进缓存;发布处只认这个事实,不用发布时的目录年龄(跨窗口延迟发布时旧结果不得
@@ -1656,7 +1697,9 @@ class ProcessSessionStore:
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
         if read_trusted and complete:
-            _store_process_records_projection(self.root, before, records, errors, take_ownership=True)
+            _store_process_records_projection(
+                self.root, before, records, errors, take_ownership=True, verified_at=verified_at,
+            )
         return records, errors
 
     # LLM: 与预留和交接共用锁；调用方先关闭旧执行轮准入；include_terminal 只扩展同一精确身份的退出证据。

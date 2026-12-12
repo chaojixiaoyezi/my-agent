@@ -54,6 +54,7 @@ def _compare_pending(store):
 def test_pending_index_validates_candidates_without_listing(listing, monkeypatch):
     store, _, put = listing
     assert store.list_projection_current()
+    assert store.list_records() == (_full(store), [])
     scans = []
     original = os.scandir
 
@@ -194,3 +195,48 @@ def test_pending_commit_defers_all_projected_reads_without_installation(listing)
         assert not rows and errors[0]["transaction_id"] == redo["transaction_id"]
     assert json.loads(marker.read_text(encoding="utf-8")) == redo
     assert _full(store)[0] == before
+
+
+@pytest.mark.parametrize("change", ["unpublished", "inplace", "deferred"])
+def test_pending_index_validation_horizon(listing, monkeypatch, change):
+    store, _, put = listing
+    running = put("bg-new")
+    stamp = storage._process_list_stamp(store.root)
+    monkeypatch.setattr(storage, "_process_list_stamp", lambda root: stamp)
+    now = [time.time()]
+    monkeypatch.setattr(storage, "time", SimpleNamespace(**{**vars(time), "time": lambda: now[0]}))
+    records, errors = store.list_records()
+    assert not errors and store.list_projection_current()
+    target = records[0]["completion_target"]
+    if change == "inplace":
+        record = dict(running, completion_target=target, status="exited", finished_at=4.0, exit_code=0)
+        store.record_path("bg-new").write_text(json.dumps(record), encoding="utf-8")
+    else:
+        def defer(*args, **kwargs):
+            if change == "deferred":
+                raise storage.sqlite3.OperationalError("publication deferred")
+
+        monkeypatch.setattr(storage, "publish_process_list", defer)
+        put("bg-added", completion_target=target)
+    if change != "deferred":
+        now[0] += 59.0
+        store.list_pending_completion_records_report()
+        now[0] += 1.0
+    # 过期后首读和后续按任务过滤都不能再信漏项的旧索引；已知发表失败则不等超时。
+    _compare_pending(store)
+    assert storage._process_record_files(store.root).validated_at == now[0]
+
+
+def test_pending_index_requires_initial_validation(listing, monkeypatch):
+    store, _, _ = listing
+    scans = []
+
+    def counted(root):
+        scans.append(root)
+        return os.scandir(root)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "scandir": counted}))
+    for _ in range(2):
+        report = store.list_pending_completion_records_report()
+        assert not report.load_errors and len(report.records) == 2
+    assert scans == [store.root]
