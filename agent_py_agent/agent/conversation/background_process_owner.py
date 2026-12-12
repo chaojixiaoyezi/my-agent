@@ -7,9 +7,9 @@ from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 # LLM: 只匹配home完整布局后缀并经原resolver回验；同名owners组件不改变根推导，拒绝后代目录，不物化目录。
 # 函数用途: 只为规范owner home本身取得稳定编号，供观察兼容和显式上下文冲突检查使用。
-def canonical_observation_owner_id(home: Path) -> str | None:
+def canonical_observation_owner_id(home: Path, *, resolved: Path | None = None) -> str | None:
     try:
-        canonical = home.resolve()
+        canonical = resolved if resolved is not None else home.resolve()
         parts = canonical.parts
         if len(parts) >= 4 and parts[-3:-1] == ("owners", "local"):
             root = canonical.parents[2]

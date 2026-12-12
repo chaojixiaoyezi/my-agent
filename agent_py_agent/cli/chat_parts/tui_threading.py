@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import os
 import re
 import threading
 import time
@@ -226,10 +227,23 @@ def _record_background_sync_failure_diagnostic(
 
 # LLM: 只取宿主home_paths、显示会话与原reset代次；不从命令、记录、日志或cwd推owner。
 # 函数用途: 冻结同一轮观察可保留旧帧的完整上下文，不包含任何控制授权。
-def _background_watch_context(agent, session_id, runtime):
+def _background_watch_context(agent, session_id, runtime, *, refresh_home: bool = False):
     paths = getattr(agent, "home_paths", None)
     home = getattr(paths, "owner_home_dir", None)
-    return (str(Path(home).resolve()) if home else "", getattr(paths, "owner_id", None),
+    resolved = ""
+    if home:
+        cache_key = (str(home), os.environ.get("HOME"), os.environ.get("MY_AGENT_HOME"))
+        cached = None if refresh_home else getattr(runtime, "_background_watch_resolved_home", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            resolved = cached[1]
+        else:
+            resolved = str(Path(home).expanduser().resolve())
+            if runtime is not None:
+                try:
+                    runtime._background_watch_resolved_home = (cache_key, resolved)
+                except (AttributeError, TypeError):
+                    pass
+    return (resolved, getattr(paths, "owner_id", None),
             session_id, getattr(runtime, "conversation_reset_generation", 0))
 
 
@@ -745,7 +759,10 @@ def _consume_background_notices(
 # 函数用途: 在IO前冻结完整范围，切owner/session/reset先清旧展示和自身提示，再淘汰旧绑定。
 def _begin_background_poll(agent, session_id, runtime, navigation=None):
     with getattr(runtime, "_lock", nullcontext()):
-        report = _BackgroundPollReport(_background_watch_context(agent, session_id, runtime), started_at=time.monotonic())
+        report = _BackgroundPollReport(
+            _background_watch_context(agent, session_id, runtime, refresh_home=True),
+            started_at=time.monotonic(),
+        )
         runtime._background_watch_poll_context = report.context
         if getattr(runtime, "_background_watch_gateway_context", None) != report.context:
             runtime._background_watch_gateway_binding = (session_id, "")
@@ -1554,7 +1571,7 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
         return False
     root = getattr(navigation, "root_runtime", None)
     context = ((*scope[:3], scope[4]) if scope is not None
-               else _background_watch_context(agent, "", root))
+               else _background_watch_context(agent, "", root, refresh_home=True))
     changed = False
     with getattr(root, "_lock", nullcontext()):
         if not _background_poll_current(agent, root, _BackgroundPollReport(context)):
@@ -1634,7 +1651,7 @@ def _sync_background_watch(agent: object, navigation: object | None, *, session_
         return False
     root = getattr(navigation, "root_runtime", None) or runtime
     report = poll_report if poll_report is not None else _BackgroundPollReport(
-        _background_watch_context(agent, session_id, root), snapshot_ok=snapshot_ok)
+        _background_watch_context(agent, session_id, root, refresh_home=True), snapshot_ok=snapshot_ok)
     if not _background_watch_poll_current(agent, root, report):
         return False
     display_runtime = runtime_reader()
