@@ -302,3 +302,28 @@ def test_legacy_creator_requires_verified_owner(tmp_path, monkeypatch, kind, mod
     prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
     assert 'request_credentials' not in prompt and '重新绑定' not in prompt
     pool._no_secret(space, observation, prompt)
+
+
+@pytest.mark.parametrize(('changed', 'reason'), [
+    ({'claim_epoch': 2}, '认领'), ({'cancel_requested_at': 1.0}, '停止'),
+    ({'pre_script_observation': {'status': 'quiet'}}, '阶段'),
+])
+def test_monitor_authority_lost_needs_no_card_action(changed, reason):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.scheduler.execution import _pre_script_authority
+    from agent_py_agent.agent.scheduler.pre_script import pre_script_block
+    from agent_py_agent.agent.user_space.task_credential_storage import CredentialInputError
+
+    owner = {'id': 'local/main', 'provider': 'local', 'kind': 'main'}
+    run = {'owner': owner, 'status': 'running', 'claim_id': 'claim_1_abcd', 'claim_epoch': 1,
+           'pre_script_observation': {'status': 'started'}}
+    repo = SimpleNamespace(owner=owner, get_active_run=lambda _: {**run, **changed})
+    claim = SimpleNamespace(run=run, claim_id=run['claim_id'], run_id='round')
+    with pytest.raises(CredentialInputError) as caught:
+        _pre_script_authority(None, SimpleNamespace(repository=repo), claim, None)
+    error = caught.value
+    assert error.stage == 'monitor_authority' and reason in str(error)
+    block = pre_script_block('probe', {'status': 'failed', 'started': False,
+        'error_code': error.code, 'error_message': str(error)})
+    assert '无需' in block and '重新绑定' not in block and 'request_credentials' not in block

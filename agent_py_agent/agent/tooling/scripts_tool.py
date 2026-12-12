@@ -858,6 +858,7 @@ def _prestart_error(
 def _format_credential_prestart_error(
     exc: BaseException,
     *,
+    monitor: bool = False,
     failed_target: str = "",
     cred_ref: str = "",
 ) -> tuple[ScriptRunResult, dict[str, object]]:
@@ -888,7 +889,12 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if classified["detail_stage"] in ("monitor_adoption", "monitor_authority") and isinstance(exc, CredentialInputError):
+    if monitor and classified["error_code"] == "CREDENTIAL_TASK_NOT_ACTIVE":
+        code = classified["error_code"]
+        msg = classified["next_action"] = (str(exc) if classified["detail_stage"] == "monitor_authority"
+                                           else "本轮执行已失效或已停止，脚本未启动，无需操作。")
+        classified["detail_stage"] = "monitor_authority"
+    elif classified["detail_stage"] in ("monitor_adoption", "monitor_authority") and isinstance(exc, CredentialInputError):
         code = exc.code
         target_label = str(space.get("target") or "")
         msg = classified["next_action"] = str(exc)
@@ -1239,6 +1245,7 @@ def execute_fixed_script(
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         return _format_credential_prestart_error(
             exc,
+            monitor=getattr(credential_use, "pre_script_authority", None) is not None,
             failed_target=current_target,
             cred_ref=str(explicit_credential_ref or ""),
         )
@@ -1407,6 +1414,7 @@ def execute_fixed_script(
                 ref = lease.credential_ref
             return _format_credential_prestart_error(
                 exc,
+                monitor=getattr(credential_use, "pre_script_authority", None) is not None,
                 failed_target=failed_target,
                 cred_ref=str(ref or ""),
             )

@@ -477,15 +477,21 @@ def _pre_script_authority(agent, service, claim, scope):
     if claim.run.get('owner') != service.repository.owner or (run and run.get('owner') != claim.run.get('owner')):
         raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，脚本未启动。请本人在原会话确认应由哪个空间运行监控。',
                                    stage='monitor_authority')
-    if (not run or not _claim_matches(run, claim.claim_id) or run['status'] != 'running'
-            or run.get('cancel_requested_at') or (run.get('pre_script_observation') or {}).get('status') != 'started'
-            or scope.agent_kind != 'main' or scope.root_task_id != claim.run_id or scope.run_id != claim.run_id
-            or scope.thread_id != run['thread_id'] or run['run_id'] != claim.run_id
-            or any(run.get(key) != claim.run.get(key) for key in (
-                'job_id', 'owner', 'creator', 'thread_id', 'origin_thread_id', 'pre_script',
-                'credential_targets', 'credential_bindings'))):
-        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控认领已失效或本轮绑定不一致，未使用凭据。请核对本轮状态。',
-                                   stage='authorization')
+    if not run or not _claim_matches(run, claim.claim_id):
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮认领已失效，脚本未启动，无需操作。', stage='monitor_authority')
+    if run.get('cancel_requested_at'):
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮已请求停止，脚本未启动，无需操作。', stage='monitor_authority')
+    if run['status'] != 'running' or (run.get('pre_script_observation') or {}).get('status') != 'started':
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮已不在先跑脚本阶段，未启动新脚本，无需操作。', stage='monitor_authority')
+    if (scope.agent_kind != 'main' or scope.root_task_id != claim.run_id or scope.run_id != claim.run_id
+            or scope.thread_id != run['thread_id'] or run['run_id'] != claim.run_id):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '执行任务或会话与监控认领不一致，脚本未启动。请在原会话核对本轮执行记录。',
+                                   stage='monitor_authority')
+    if any(run.get(key) != claim.run.get(key) for key in (
+            'job_id', 'owner', 'creator', 'thread_id', 'origin_thread_id', 'pre_script',
+            'credential_targets', 'credential_bindings')):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '本轮监控定义或绑定与认领快照不一致，脚本未启动。请在原会话核对监控设置。',
+                                   stage='monitor_authority')
     try:
         _verify_monitor_origin(agent, service, run, scope)
     except HostActorError as exc:

@@ -861,6 +861,8 @@ def _scheduled_actor_scope(agent, scope, creator, selection):
     try:
         identity = current_credential_actor_scope(agent)
     except CredentialInputError as exc:
+        if exc.stage == 'execution_scope':
+            raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮执行已失效，脚本未启动，无需操作。', stage='monitor_authority') from exc
         raise CredentialInputError(exc.code, '监控缺少可核验的本人身份，脚本未启动。请本人在原会话确认监控的执行会话。',
                                    stage='monitor_authority') from exc
     if host_created:
@@ -903,7 +905,7 @@ def legacy_monitor_cards(agent, scope, run):
                                        stage='monitor_adoption', diagnostic={'target': target})
         bindings[target] = {'credential_ref': selection.credential_ref, 'generation': generation}
     if not _runner_scope_is_current(agent, scope):
-        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮执行已失效，未绑定卡片。请等待下一轮。', stage='monitor_adoption')
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮执行已失效，未绑定卡片，无需操作。', stage='monitor_authority')
     return bindings
 
 
@@ -915,7 +917,7 @@ def scheduled_card_selection(agent, authority, scope, *, target=None, reference=
         raise CredentialInputError(code, f'{reason}，未使用凭据。', stage='monitor_binding')
 
     if not _runner_scope_is_current(agent, scope):
-        refuse('监控执行已失效', 'CREDENTIAL_NOT_AUTHORIZED')
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮执行已失效，脚本未启动，无需操作。', stage='monitor_authority')
     run = authority(scope)
     bindings = run.get('credential_bindings') or {}
     targets = run.get('credential_targets') or []
