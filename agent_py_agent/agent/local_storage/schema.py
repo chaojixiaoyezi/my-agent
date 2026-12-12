@@ -597,20 +597,24 @@ class LocalStoreSchemaMixin:
             ensure_private_dir(self.events_path.parent)
         _private_sqlite_files(self.db_path, create=True)
         fresh = os.stat(self.db_path).st_size == 0
-        conn = sqlite3.connect(self.db_path, timeout=_LOCAL_CONNECTION_TIMEOUT.get(), factory=sqlite_connection_factory())
+        timeout = _LOCAL_CONNECTION_TIMEOUT.get()
+        conn = sqlite3.connect(self.db_path, timeout=timeout, factory=sqlite_connection_factory())
         try:
             # 最后一条短连接关闭也只还资源。回填仍由 SQLite 自动检查点和显式维护负责。
             suppress_close_checkpoint(conn)
             conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout={int(_LOCAL_CONNECTION_TIMEOUT.get() * 1000)}")
             # LLM: 只在尚未建表的空文件启用增量回收；现存数据库绝不在连接时转换。
             if fresh:
                 conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError as exc:
-                if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
-                    raise
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                # 旧库读者会挡住切换所需的独占锁。只对可选切换免等待，下次物理打开再试。
+                conn.execute("PRAGMA busy_timeout=0")
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError as exc:
+                    if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
+                        raise
+                conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
             _configure_local_wal_connection(conn)
             if fresh or not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
