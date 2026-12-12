@@ -201,3 +201,40 @@ def test_retired_gc_cursors_cannot_delete_evolution_files(home):
         else:
             pytest.fail("旧维护游标没有退出")
     assert all(path.read_bytes() == body for path, body in original.items())
+
+
+def test_learned_registry_ignores_legacy_priority(home):
+    from agent_py_agent.agent.capability.skill_learning_maintenance import (
+        control_learning,
+        recommended_learning,
+    )
+    from agent_py_agent.agent.capability.skill_learning_store import (
+        LearnedSkill,
+        SkillLearningRegistry,
+        SkillLearningStore,
+    )
+
+    store = SkillLearningStore(home / "learning", home / "skills")
+    stamp = "2026-12-11T00:00:00Z"
+    records = {}
+    for index in range(307):
+        name = f"skill-{index:03}"
+        records[name] = LearnedSkill(name, 1, "a" * 64, stamp, stamp,
+                                     maintenance={"state": "trial", "pinned": index == 306})
+    original = _save(store.registry_path, SkillLearningRegistry(skills=records).to_record())
+    registry = store.load_registry()
+    assert len(registry.skills) == 307 and registry.skills["skill-306"].maintenance["pinned"]
+    assert recommended_learning(registry, 1) == {"skill-000"}
+    for action in ("pin", "unpin"):
+        with pytest.raises(ValueError, match="正式 Skill"):
+            control_learning(store, "skill-306", operation=action)
+    assert store.registry_path.read_bytes() == original
+
+
+def test_retired_learned_actions_have_a_redirect(home):
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_command
+
+    for action in ("pin", "unpin"):
+        command = parse_conversation_command(f"/skills learned {action} skill-306")
+        assert not command.valid and "正式 Skill" in command.usage
+    assert parse_conversation_command("/skills learned restore skill-306").valid

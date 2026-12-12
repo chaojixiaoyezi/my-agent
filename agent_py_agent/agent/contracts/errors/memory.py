@@ -103,7 +103,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "SKILL_LEARNING_LIMIT_REACHED", "capability",
         RecoveryAction.REPORT_BLOCKER,
-        "当前在役自学 Skill 数量已达上限（self_learning_max_skills）且其余条目均受活跃任务或置顶保护；请先人工移除或取消置顶其他条目后再恢复。",
+        "当前在役自学 Skill 数量已达上限（self_learning_max_skills），没有可安全换出的条目。请等活跃任务结束或提高上限后再恢复。",
     ),
     error_entry(
         "SKILL_LEARNING_REVISION_CONFLICT", "capability",

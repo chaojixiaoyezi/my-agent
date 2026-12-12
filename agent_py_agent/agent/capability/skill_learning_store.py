@@ -1567,7 +1567,7 @@ class SkillLearningStore:
         registry = self._prepare_clean_registry_locked(registry, now=now)
         restored, _, _ = self._checked_restore_target_locked(registry, target)
         current = registry.skills.get(victim)
-        if (current is None or owner_layout_exempt(current) or current.maintenance.get("pinned") is True
+        if (current is None or owner_layout_exempt(current)
                 or current.maintenance.get("ownership") in {"unknown", "user_modified"}
                 or current.maintenance.get("state") in {"archived", "disabled"}):
             raise SkillLearningStoreError(CODE_EVIDENCE_INCOMPLETE, detail={"skill_name": victim})
@@ -2361,7 +2361,6 @@ class SkillLearningStore:
                             "state": "trial",
                             "quality": "trial",
                             "quality_basis": "trial_unproven",
-                            "pinned": False,
                             "baseline_at": float(op.get("created_at") or ts),
                             "independent_uses": 0,
                             "independent_uses_coverage": "exact",
@@ -3265,7 +3264,7 @@ def _prepared_lifecycle_operation(
 
 def publication_record_digest(record: LearnedSkill) -> str:
     payload = record.to_record()
-    # 固定与撤销固定不改变发布正文，可随升级后的登记一并保留。
+    # 与旧版未决发布使用同一摘要，忽略已退役字段。
     payload["maintenance"].pop("pinned", None)
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

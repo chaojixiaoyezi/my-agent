@@ -481,6 +481,7 @@ def _recover_publication_locked(store, registry, op):
 
     if current is not None:
         maintenance = dict(record.maintenance)
+        # 旧版未决发布只透传原字段供回退，不影响本版维护或排序。
         maintenance.pop("pinned", None)
         if "pinned" in current.maintenance:
             maintenance["pinned"] = current.maintenance["pinned"]
@@ -963,8 +964,7 @@ def _admit_capacity_or_select_victim_locked(
             {"reason": "protection_incomplete", "limit": publish.max_skills, "live": live},
         )
     protected_raw = {str(item) for item in (protection_snapshot.get("protected_ids") or ())}
-    for key in ("pinned_ids", "active_ids"):
-        protected_raw.update(str(item) for item in (protection_snapshot.get(key) or ()))
+    protected_raw.update(str(item) for item in (protection_snapshot.get("active_ids") or ()))
     if "*" in protected_raw:
         raise SkillLearningGateError(
             CODE_LIMIT_REACHED,
@@ -974,8 +974,7 @@ def _admit_capacity_or_select_victim_locked(
     for candidate_name, record in sorted(managed.items()):
         maint = record.maintenance
         if (
-            maint.get("pinned") is True
-            or maint.get("state") in {"disabled", "archived"}
+            maint.get("state") in {"disabled", "archived"}
             or candidate_name in protected_raw
             or f"owner:{candidate_name}" in protected_raw
         ):
@@ -997,10 +996,6 @@ def _recheck_displacement_locked(store, registry, victim_name, snapshot):
         raise SkillLearningGateError(CODE_EVIDENCE_INCOMPLETE, {
             "reason": "victim_revision_changed", "skill_name": victim_name,
             "expected_revision": expected.revision, "committed": False,
-        })
-    if latest.maintenance.get("pinned") is True:
-        raise SkillLearningGateError(CODE_LIMIT_REACHED, {
-            "reason": "victim_protected", "skill_name": victim_name, "committed": False,
         })
     # 只读源代次与准确引用成员资格，不调用会更新 watermark 的提供者。
     recheck = getattr(snapshot, "recheck", None)
@@ -1061,7 +1056,6 @@ def _initial_maintenance(*, publish: PublishRequest, family: str, now_ts: float)
         "state": "trial",
         "quality": "trial",
         "quality_basis": "trial_unproven",
-        "pinned": False,
         "baseline_at": float(now_ts),
         "independent_uses": 0,
         "independent_uses_coverage": "exact",

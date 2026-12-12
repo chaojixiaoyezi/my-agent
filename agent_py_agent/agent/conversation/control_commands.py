@@ -459,7 +459,7 @@ def _model_command(trailing: object) -> ConversationControlCommand:
 
 
 _SKILLS_USAGE = (
-    "学习候选：/skills learned proposals、proposal-show <编号>、confirm|reject <编号> <修订>；维护：pin|unpin|disable|enable|restore <名称>。"
+    "学习候选：/skills learned proposals、proposal-show <编号>、confirm|reject <编号> <修订>；维护：disable|enable|restore <名称>。"
     "用法：/skills 查看待确认的技能提案与自动总结的 Skill；/skills proposals [all] 列出提案；"
     "/skills show <提案编号>；/skills confirm <提案编号> <版本>；/skills reject <提案编号> <版本>；"
     "/skills learned 列出自动总结的 Skill；/skills learned show|revert|remove <名称>；"
@@ -499,11 +499,14 @@ def _skills_command(trailing: object) -> ConversationControlCommand:
         if action != "proposals":
             valid = valid and len(rest)>=2 and bool(re.fullmatch(r"learning-proposal-[0-9a-f]{32}",rest[1]))
         return ConversationControlCommand("skills",value=" ".join(tokens),operation="learning_proposal",valid=valid,usage="用法：/skills learned proposals；/skills learned proposal-show <编号>；/skills learned confirm|reject <编号> <修订>")
-    if action in {"pin", "unpin", "disable", "enable", "restore", "feedback"}:
+    if action in {"pin", "unpin"}:
+        return ConversationControlCommand("skills", value=" ".join(tokens), operation="unknown", valid=False,
+                                          usage="已取消置顶，未更改自学条目。需要长期保留时请保存为正式 Skill。")
+    if action in {"disable", "enable", "restore", "feedback"}:
         valid = len(rest)==(5 if action == "feedback" else 2) and bool(_LEARNED_SKILL_NAME.fullmatch(rest[1]))
         if action == "feedback":
             valid = valid and bool(re.fullmatch(r"[0-9a-f]{64}",rest[2])) and rest[3] in {"effective","ineffective","environment","unknown"}
-        return ConversationControlCommand("skills",value=" ".join(tokens),operation="learning_maintenance",valid=valid,usage="用法：/skills learned pin|unpin|disable|enable|restore <名称>；/skills learned feedback <名称> <hash> effective|ineffective|environment|unknown <任务编号>")
+        return ConversationControlCommand("skills",value=" ".join(tokens),operation="learning_maintenance",valid=valid,usage="用法：/skills learned disable|enable|restore <名称>；/skills learned feedback <名称> <hash> effective|ineffective|environment|unknown <任务编号>")
     known = action in {"show", "revert", "remove"}
     valid = known and len(rest) == 2 and bool(_LEARNED_SKILL_NAME.fullmatch(rest[1]))
     return ConversationControlCommand("skills", value=" ".join(tokens), operation=f"learned_{action}" if known else "unknown",

@@ -4,7 +4,7 @@
 且要求那一片 protection_complete；任一片保护不完整就跳过容量阶段、清空游标，下一轮要重新走完
 usage/ownership/lifecycle 才能回到容量阶段。负载下保护名单时常不完整，于是 4 小时内没有一条被换出。
 修复：超额而本片保护或使用证据不完整时，游标停在容量阶段，下一片直接重试；保护规则本身不变，
-固定（pinned）与活跃引用条目照旧不动，换出只归档不删除。
+活跃引用条目照旧不动，换出只归档不删除。
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from agent_py_agent.agent.capability.skill_learning_maintenance import (
-    control_learning,
     maintain_learning,
 )
 from agent_py_agent.agent.capability.skill_learning_publish import (
@@ -95,11 +94,10 @@ def test_incomplete_protection_slice_keeps_the_cap_backlog_for_the_next_slice(tm
     assert len(_live(store)) == len(live_before) - 1
 
 
-def test_alternating_protection_converges_to_cap_without_touching_pinned_or_active(tmp_path: Path) -> None:
+def test_alternating_protection_converges_to_cap_without_touching_active(tmp_path: Path) -> None:
     store = _store(tmp_path / "home")
     names = _seed(store)
-    pinned, active = names[0], names[1]
-    control_learning(store, pinned, operation="pin")
+    active = names[1]
     protected = (f"owner:{active}",)
     now = time.time() + 60.0
 
@@ -111,7 +109,7 @@ def test_alternating_protection_converges_to_cap_without_touching_pinned_or_acti
             break
     live = _live(store)
     assert len(live) == MAX_SKILLS, f"not converged after {ticks} ticks: {sorted(live)}"
-    assert {pinned, active} <= live
+    assert active in live
 
     registry = store.load_registry()
     archived = sorted(name for name, rec in registry.skills.items() if rec.maintenance.get("state") == "archived")
