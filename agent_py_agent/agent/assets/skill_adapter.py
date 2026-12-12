@@ -125,25 +125,6 @@ def _descriptor(directory, meta, owner_id):
     return {**descriptor, **descriptor['metadata']}
 
 
-# LLM: None保留、空容器清空；原路径锁保护读改写，全部验证后原子提交，未知侧元数据保留且统一去秘密键。
-# 函数用途: 更新提取Key但绝不改SKILL.md正文，返回更新后的描述符。
-def update_skill_extraction_keys(skill_dir, *, access_targets=None, data_sources=None, credential_refs=None, io_contract=None, tags=None):
-    directory = _directory(skill_dir)
-    if _text(directory, 'SKILL.md') is None:
-        raise FileNotFoundError('Skill正文不存在')
-    updates = {'access_targets': access_targets, 'data_sources': data_sources, 'credential_refs': credential_refs,
-               'io_contract': io_contract, 'tags': tags}
-    with locked_json_path(directory / 'skill_meta.json'):
-        text = _text(directory, 'SKILL.md')
-        if text is None:
-            raise FileNotFoundError('Skill正文不存在')
-        meta = {**_sidecar(directory), **{key: value for key, value in updates.items() if value is not None}}
-        descriptor = _descriptor(directory, _merged_metadata(_frontmatter(text), meta), '')
-        write_text_atomic_beneath(directory, ('skill_meta.json',), json.dumps(
-            clean_json(meta), ensure_ascii=False, allow_nan=False) + '\n')
-    return descriptor
-
-
 # LLM: 只遍历显式root且逐层nofollow，坏子树隔离；中断不作为坏文件吞掉。
 # 函数用途: 收集一个根目录中的准确SKILL.md路径，不创建目录或缓存。
 def _skill_paths(root, *, skip_learned=False):
@@ -180,13 +161,6 @@ def _catalog_paths(home, extra_roots=(), workspace_root=None):
             if key not in seen:
                 seen.add(key)
                 yield path, source
-
-
-# LLM: 保留内部路径入口，不能用它绕过已提供的授权快照。
-# 函数用途: 复用唯一根声明枚举路径。
-def _owner_skill_paths(home, extra_roots, workspace_root=None):
-    for path, _ in _catalog_paths(home, extra_roots, workspace_root):
-        yield path
 
 
 # LLM: 显式来源保留plugin包段，裸名仅在已发现别名内匹配。

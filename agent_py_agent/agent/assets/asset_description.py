@@ -153,14 +153,6 @@ def description_block_of(metadata) -> dict | None:
     return dict(block) if isinstance(block, Mapping) else None
 
 
-# LLM: 纯函数，返回新字典，不修改调用者的 metadata。
-# 函数用途: 把描述块放回资产描述符 metadata。
-def with_description_block(metadata, block: Mapping) -> dict:
-    merged = dict(metadata) if isinstance(metadata, Mapping) else {}
-    merged[DESCRIPTION_KEY] = dict(block)
-    return merged
-
-
 # LLM: 规范 JSON 比较，键顺序不同不算改动；缺失与 None 视为相同；无法序列化的值按 repr 比较。
 # 函数用途: 判断一次修改有没有动到"逻辑"字段，供 R2 校验使用。
 def logic_changed(before, after, logic_keys: Iterable[str]) -> bool:

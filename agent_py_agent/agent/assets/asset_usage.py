@@ -178,27 +178,6 @@ def _skill_lifecycle(owner_home, skill_id) -> tuple[dict | None, dict[str, str]]
              "uses_to_establish": uses_to_establish(maint)}, names)
 
 
-# LLM: "高频"排行口径：按窗口内主动使用涉及的不同任务数降序，再按主动使用次数降序、skill 名升序；
-#   只统计有过主动使用的 skill，携带注入只作附带数字、不参与排序。最多 limit 项。
-# 函数用途: 给出 skill 高频排行。
-def frequent_skills(owner_home, *, window_days=7, now=None, limit=50) -> list[dict]:
-    from .usage_store import _ACTIVE_SKILL_EVENTS, _CARRIED_SKILL_EVENTS
-
-    since, current = _window(window_days, now)
-    active = ",".join(f"'{event}'" for event in sorted(_ACTIVE_SKILL_EVENTS))
-    carried = ",".join(f"'{event}'" for event in sorted(_CARRIED_SKILL_EVENTS))
-    with readonly_usage_connection(owner_home) as conn:
-        if conn is None:
-            return []
-        rows = conn.execute(
-            f"SELECT skill_id,count(DISTINCT CASE WHEN event IN ({active}) AND task_key<>'' THEN task_key END) AS tasks,"
-            f"sum(event IN ({active})) AS uses,sum(event IN ({carried})) FROM usage_skill_events "
-            "WHERE at>=? AND at<=? GROUP BY skill_id HAVING uses>0 ORDER BY tasks DESC, uses DESC, skill_id LIMIT ?",
-            (since, current, int(limit))).fetchall()
-    return [{"id": skill_id, "distinct_tasks": tasks, "active_uses": uses, "carried_injections": carried_count}
-            for skill_id, tasks, uses, carried_count in rows]
-
-
 # LLM: 汇总一个监控在窗口内观察到的已登记资产与未登记指纹（执行器镜像行不属于任何监控，不出现）；
 #   每项给出出现次数与涉及轮次数，按轮次数、次数降序，最多 limit 项。
 # 函数用途: 列出监控实际用到的资产与指纹，供描述引用与候选使用。

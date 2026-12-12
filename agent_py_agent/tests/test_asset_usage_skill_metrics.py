@@ -53,9 +53,6 @@ def test_carried_active_split_distinct_tasks_and_helped_hurt_at_round_end(tmp_pa
     assert pdf["lifecycle"] is None and pdf["last_active_use_at"] is not None
     refs = {(item["kind"], item["id"]) for item in asset_usage.observed_refs(home.owner_home_dir, job_id)}
     assert {("skill", "pdf"), ("skill", "docx")} <= refs
-    # 高频排行只收有主动使用的 skill，按主动不同任务数排序。
-    assert asset_usage.frequent_skills(home.owner_home_dir) == [
-        {"id": "pdf", "distinct_tasks": 3, "active_uses": 4, "carried_injections": 2}]
 
 
 def test_minor_fingerprint_definition():

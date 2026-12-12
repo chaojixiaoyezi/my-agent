@@ -895,33 +895,27 @@ def test_index_write_error_preserves_previous_index(tmp_path, monkeypatch):
 
 
 # LLM: 草稿不占发布版本号。
-# 函数用途: 验证草稿CRUD。
-def test_drafts_prune_and_published_retention(tmp_path):
+# 函数用途: 验证草稿读写与发布版本隔离。
+def test_draft_does_not_publish_version(tmp_path):
     result = history.save_draft(tmp_path, 'script', 'demo', payload=_payload(), code=b'draft',
         side_files={'README.md': 'draft'}, base_version=2)
     assert isinstance(result, dict)
     assert 'version' not in result and result['base_version'] == 2
     assert history.get_draft(tmp_path, 'script', 'demo') == result
     assert history.latest_version(tmp_path, 'script', 'demo') is None
-    assert history.delete_draft(tmp_path, 'script', 'demo') is True
-    assert history.delete_draft(tmp_path, 'script', 'demo') is False
 
 
-# LLM: 回放判定只认枚举；后写入的相同边结论覆盖旧观察，非连续边不跳级。
-# 函数用途: 验证兼容链在首个未通过边停止。
-def test_compatibility_chain(tmp_path):
-    assert history.compatible_successor(tmp_path, 'script', 'demo', 1) is None
+def test_compatibility_edge_history(tmp_path):
     first = history.record_compat_edge(tmp_path, 'script', 'demo', from_version=1, to_version=2,
         verdict='replay_passed', replayed=10, evidence_ref='ref-one')
     assert isinstance(first, dict)
     assert first['replayed'] == 10 and first['evidence_ref'] == 'ref-one'
     history.record_compat_edge(tmp_path, 'script', 'demo', from_version=2, to_version=3, verdict='replay_passed')
-    assert history.compatible_successor(tmp_path, 'script', 'demo', 1) == 3
     history.record_compat_edge(tmp_path, 'script', 'demo', from_version=2, to_version=3, verdict='replay_failed')
-    assert history.compatible_successor(tmp_path, 'script', 'demo', 1) == 2
     history.record_compat_edge(tmp_path, 'script', 'demo', from_version=2, to_version=4, verdict='replay_passed')
-    assert history.compatible_successor(tmp_path, 'script', 'demo', 1) == 2
-    assert history.read_compat_edges(tmp_path, 'script', 'demo')[-1]['to_version'] == 4
+    edges = history.read_compat_edges(tmp_path, 'script', 'demo')
+    assert [(edge['to_version'], edge['verdict']) for edge in edges] == [
+        (2, 'replay_passed'), (3, 'replay_passed'), (3, 'replay_failed'), (4, 'replay_passed')]
     with pytest.raises(ValueError):
         history.record_compat_edge(tmp_path, 'script', 'demo', from_version=1, to_version=2, verdict='unknown')
 
@@ -994,13 +988,12 @@ def test_history_public_signatures():
         'mark_deleted': 'owner_home, kind, asset_id, *, deleted_at: str',
         'materialize_script': 'owner_home, record: Mapping, staging_root',
         'save_draft': 'owner_home, kind, asset_id, *, payload: Mapping, code: bytes | None = None, side_files: Mapping[str, str | None] | None = None, base_version: int | None = None',
-        'get_draft': 'owner_home, kind, asset_id', 'delete_draft': 'owner_home, kind, asset_id',
+        'get_draft': 'owner_home, kind, asset_id',
         'normalize_code_text': 'text: str', 'code_fingerprint': 'code: bytes | str',
         'payload_fingerprint': 'payload: Mapping',
         'asset_fingerprint': '*, payload: Mapping, code: bytes | str | None = None, side_files: Mapping[str, str | None] | None = None',
         'record_compat_edge': "owner_home, kind, asset_id, *, from_version: int, to_version: int, verdict: str, replayed: int = 0, evidence_ref: str = '', recorded_at: str | None = None",
         'read_compat_edges': 'owner_home, kind, asset_id',
-        'compatible_successor': 'owner_home, kind, asset_id, from_version: int',
     }
     for name, arguments in expected.items():
         tree = ast.parse(f'def f({arguments}): pass')

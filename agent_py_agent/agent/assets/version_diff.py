@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import difflib
-import json
 
 from . import revision_history as history
 
@@ -76,25 +75,3 @@ def workflow_diff(previous, current):
     return {'added': added, 'removed': removed, 'changed': changed, 'unchanged_count': unchanged,
             'folded': f'其余 {unchanged} 个步骤无变化', 'descriptor_changes': fields,
             'summary_line': single_line(summary)}
-
-
-# LLM: 精确版本和blob缺失明确失败，不使用最新asset兜底。
-# 函数用途: 读取一个版本的完整定义、代码及侧文件。
-def load_snapshot(owner_home, kind, asset_id, version=None):
-    record = (history.latest_version(owner_home, kind, asset_id) if version is None
-              else history.get_version(owner_home, kind, asset_id, version))
-    if record is None:
-        raise history.AssetHistoryError('ASSET_VERSION_NOT_FOUND')
-    payload = json.loads(history._required_blob(owner_home, record['payload_blob']))
-    code = history._required_blob(owner_home, record['code_sha256']) if kind == 'script' else None
-    sides = {key: history._required_blob(owner_home, sha).decode('utf-8') for key, sha in record['side_blobs'].items()}
-    return record, payload, code, sides
-
-
-# LLM: 两端都来自W1历史，工具不重建另一套历史读取协议。
-# 函数用途: 按种类生成指定版本间的差异。
-def diff_versions(owner_home, kind, asset_id, from_version, to_version=None):
-    _, previous, code_before, _ = load_snapshot(owner_home, kind, asset_id, from_version)
-    _, current, code_after, _ = load_snapshot(owner_home, kind, asset_id, to_version)
-    return (script_diff(previous, current, previous_code=code_before, current_code=code_after)
-            if kind == 'script' else workflow_diff(previous, current))
