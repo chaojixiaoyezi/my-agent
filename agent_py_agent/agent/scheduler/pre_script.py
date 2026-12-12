@@ -60,6 +60,7 @@ def observation_from_result(ok: bool, output: object) -> dict[str, object]:
     return {
         "status": status,
         **({"started": merged["started"]} if type(merged.get("started")) is bool else {}),
+        **({"stage": "monitor_authority"} if merged.get("stage") == "monitor_authority" else {}),
         "exit_code": exit_code,
         "stdout": _bounded(stdout, _STDOUT_MAX_BYTES),
         "stderr_tail": _bounded(stderr, _STDERR_MAX_BYTES, tail=True),
@@ -84,6 +85,9 @@ def pre_script_block(script_id: str, observation: dict) -> str:
         lines.append(f"脚本未运行。启动失败的原因是 {reason}" if reason else "脚本未运行。请核对本轮启动回执。")
         if observation.get("error_code") == "SCHEDULER_CONFLICT":
             lines.append("保留最新设置，无需询问用户，不要改脚本或补跑本轮。")
+            return "\n".join(lines)
+        if observation.get("stage") == "monitor_authority":
+            lines.append("只说明上述身份问题和所需决定，不要改脚本或重跑本轮。")
             return "\n".join(lines)
         lines.append("向用户说明原因和所需决定，不要改脚本或重跑业务。"
                      "如凭据失效，请让本人通过安全卡更新，再为监控重新绑定凭据。")

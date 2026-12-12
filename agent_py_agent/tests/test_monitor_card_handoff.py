@@ -1,6 +1,7 @@
 """用真实调度、卡片和子进程核对监控绑定，只有发卡运输和目标服务使用替身。"""
 import hashlib
 import json
+import time
 import uuid
 
 import pytest
@@ -154,15 +155,32 @@ print("ready", len(files))
     return job_id
 
 
-@pytest.mark.parametrize('kind', ['user', 'main'])
-@pytest.mark.parametrize('mode', ['isolated', 'followup'])
-def test_legacy_card_adopted_once(tmp_path, kind, mode):
+def _legacy_creator(repo, job_id, creator, *, managed=False):
+    with repo._mutation_scope() as (store, admission):
+        job = store['jobs'][job_id]
+        job['creator'] = creator
+        if managed:
+            job['creator_migration'] = {'schema_version': 'scheduler_creator_migration.v1',
+                'status': 'owner_managed', 'reason_code': 'SCHEDULER_LEGACY_LOCAL_OWNER', 'at': time.time()}
+        repo._write_store_unlocked(store, admission)
+    assert repo.get_job(job_id)['creator'] == creator
+
+
+@pytest.mark.parametrize(('kind', 'mode', 'creator'), [
+    ('user', 'isolated', 'original'), ('user', 'followup', 'original'),
+    ('main', 'isolated', 'original'), ('main', 'followup', 'original'),
+    ('main', 'followup', None), ('main', 'isolated', None),
+    ('user', 'followup', None), ('user', 'followup', {'local': True}),
+])
+def test_legacy_card_adopted_once(tmp_path, kind, mode, creator):
     space = pool._space(tmp_path, kind)
     ref = pool._submit(space, pool.PORTAL, secret=pool._secret(kind, 'first'), alias=pool.LOG_ALIAS)
     if kind == 'main':
         _tui(space)
     repo = space.agent.scheduler_repository
     job_id = _legacy_monitor(space, mode, ledger_only=mode == 'followup')
+    if creator != 'original':
+        _legacy_creator(repo, job_id, creator, managed=kind == 'main')
     reserved, = repo.reserve_due_runs(now=repo.get_job(job_id)['next_run_at'])
     before = repo.get_job(job_id)
     assert 'credential_bindings' not in before and 'credential_bindings' not in reserved
@@ -251,4 +269,36 @@ def test_legacy_card_refused_before_launch(tmp_path, monkeypatch, case, reason):
     elif case != 'owner':
         assert ('second-site' if case == 'partial' else pool.LOG_ALIAS) in observation['error_message']
         assert '安全卡' in observation['error_message']
+    pool._no_secret(space, observation, prompt)
+
+
+@pytest.mark.parametrize(('kind', 'mode', 'creator', 'reason'), [
+    ('main', 'followup', None, '归属'),
+    ('user', 'followup', None, '本人'),
+    ('user', 'isolated', {'local': True}, '本人'),
+])
+def test_legacy_creator_requires_verified_owner(tmp_path, monkeypatch, kind, mode, creator, reason):
+    from agent_py_agent.agent.user_space import task_credentials
+
+    space = pool._space(tmp_path, kind)
+    pool._submit(space, pool.PORTAL, secret=pool._secret(kind, 'first'), alias=pool.LOG_ALIAS)
+    if kind == 'main':
+        _tui(space)
+    repo = space.agent.scheduler_repository
+    job_id = _legacy_monitor(space, mode)
+    _legacy_creator(repo, job_id, creator)
+    if kind == 'main':
+        # 冷启动迁移若被推迟，缺标记的旧记录不能直接借用本机身份。
+        from agent_py_agent.agent.scheduler import creator_migration
+
+        monkeypatch.setattr(creator_migration, 'migrate_monitor_creators', lambda *_a, **_k: None)
+    if kind == 'user' and mode == 'followup':
+        monkeypatch.setattr(task_credentials, 'approval_recipient', lambda *_: ('feishu', 'ou_other'))
+    done = _round(space, job_id)
+    run = repo.get_active_run(done.run_id)
+    observation = run['pre_script_observation']
+    assert observation['started'] is False and reason in observation['error_message']
+    assert 'credential_bindings' not in run and 'credential_bindings' not in repo.get_job(job_id)
+    prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert 'request_credentials' not in prompt and '重新绑定' not in prompt
     pool._no_secret(space, observation, prompt)

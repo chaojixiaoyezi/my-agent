@@ -888,7 +888,7 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if classified["detail_stage"] == "monitor_adoption" and isinstance(exc, CredentialInputError):
+    if classified["detail_stage"] in ("monitor_adoption", "monitor_authority") and isinstance(exc, CredentialInputError):
         code = exc.code
         target_label = str(space.get("target") or "")
         msg = classified["next_action"] = str(exc)

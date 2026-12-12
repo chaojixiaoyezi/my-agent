@@ -15,8 +15,10 @@ from .delivery_policy import TARGET_DELIVERY_MODES
 from .effect_scope import _canonical_scheduled_root
 from .execution_policy import (
     freeze_fallback_actor,
+    local_execution_origin,
     migrate_queued_execution_origin,
     normalize_execution,
+    owner_managed_monitor,
     scheduled_execution_metadata,
 )
 
@@ -434,10 +436,35 @@ def _pre_script_params(agent, service, claim, kwargs):
     return replace(params, business_context=scheduled_business_context(agent, claim.run))
 
 
-def _pre_script_authority(agent, service, claim, scope):
-    """以仍在先跑阶段的原认领和冻结来源核验调用，不能借用同任务的后续模型轮。"""
+def _verify_monitor_origin(agent, service, run, scope):
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY
     from ..conversation.host_actor import HostActorError, background_host_actor
+    from ..user_space.task_credential_storage import CredentialInputError
+
+    actor = background_host_actor(agent, scope.thread_id, scope.root_task_id)
+    if run.get('creator') in (None, {'local': True}):
+        owner = run['owner']
+        if owner['provider'] == 'feishu' and owner['kind'] == 'user':
+            # 私聊的本人身份在选卡和取用时都经原审批接收人核验。
+            return
+        if owner['provider'] != 'local' or (run.get('creator') is None and not owner_managed_monitor(service, run)):
+            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '旧监控缺少创建人和可核验的归属记录，脚本未启动。请本人在原会话确认监控归属。',
+                                       stage='monitor_authority')
+        expected = local_execution_origin(service, run)
+        if scope.thread_id == run['origin_thread_id']:
+            if actor is not None:
+                raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+            return
+    else:
+        expected = scheduled_execution_metadata(service, run)[EXECUTION_ORIGIN_KEY]
+    if (actor is None or actor.source_thread_id != expected['source_thread_id']
+            or actor.binding() != expected['binding'] or actor.entry_request_id != expected['operation_key']):
+        raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+
+
+def _pre_script_authority(agent, service, claim, scope):
+    """以仍在先跑阶段的原认领和冻结来源核验调用，不能借用同任务的后续模型轮。"""
+    from ..conversation.host_actor import HostActorError
     from ..user_space.task_credential_storage import CredentialInputError
     from .repository import (
         SchedulerConflictError,
@@ -448,26 +475,22 @@ def _pre_script_authority(agent, service, claim, scope):
 
     run = service.repository.get_active_run(claim.run_id)
     if claim.run.get('owner') != service.repository.owner or (run and run.get('owner') != claim.run.get('owner')):
-        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，未使用凭据。请由创建人在原会话确认监控归属。',
-                                   stage='monitor_adoption')
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，脚本未启动。请本人在原会话确认应由哪个空间运行监控。',
+                                   stage='monitor_authority')
     if (not run or not _claim_matches(run, claim.claim_id) or run['status'] != 'running'
             or run.get('cancel_requested_at') or (run.get('pre_script_observation') or {}).get('status') != 'started'
             or scope.agent_kind != 'main' or scope.root_task_id != claim.run_id or scope.run_id != claim.run_id
             or scope.thread_id != run['thread_id'] or run['run_id'] != claim.run_id
-            or not run.get('creator')
             or any(run.get(key) != claim.run.get(key) for key in (
                 'job_id', 'owner', 'creator', 'thread_id', 'origin_thread_id', 'pre_script',
                 'credential_targets', 'credential_bindings'))):
         raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控认领已失效或本轮绑定不一致，未使用凭据。请核对本轮状态。',
                                    stage='authorization')
-    expected = scheduled_execution_metadata(service, run)[EXECUTION_ORIGIN_KEY]
-    actor = background_host_actor(agent, scope.thread_id, scope.root_task_id)
-    if run['creator'] == {'local': True} and scope.thread_id == run['origin_thread_id']:
-        if actor is not None:
-            raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
-    elif (actor is None or actor.source_thread_id != expected['source_thread_id']
-          or actor.binding() != expected['binding'] or actor.entry_request_id != expected['operation_key']):
-        raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+    try:
+        _verify_monitor_origin(agent, service, run, scope)
+    except HostActorError as exc:
+        raise CredentialInputError(exc.error_code, f'监控脚本未启动。{exc}请本人在原会话确认监控归属。',
+                                   stage='monitor_authority') from exc
     if run.get('credential_targets') and 'credential_bindings' not in run:
         from ..user_space.task_credentials import legacy_monitor_cards
 
@@ -476,8 +499,8 @@ def _pre_script_authority(agent, service, claim, scope):
                 run, claim.claim_id, partial(legacy_monitor_cards, agent, scope, run))
         except (SchedulerConflictError, SchedulerNotFoundError, SchedulerStateError) as exc:
             if exc.error_code == 'SCHEDULER_OWNER_MISMATCH':
-                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，未使用凭据。请由创建人在原会话确认监控归属。',
-                                           stage='monitor_adoption') from exc
+                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，脚本未启动。请本人在原会话确认应由哪个空间运行监控。',
+                                           stage='monitor_authority') from exc
             if isinstance(exc, SchedulerStateError) and exc.error_code != 'SCHEDULER_CONFLICT':
                 raise
             raise CredentialInputError('SCHEDULER_CONFLICT', '监控已修改或本轮认领已改变，脚本未启动。无需操作，后续按最新设置执行。',

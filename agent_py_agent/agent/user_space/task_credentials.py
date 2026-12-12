@@ -850,14 +850,27 @@ def _map_credential_use_error(exc: ValueError) -> CredentialInputError:
 
 
 def _scheduled_actor_scope(agent, scope, creator, selection):
-    if creator == {'local': True}:
-        owner = owner_identity_from_config(agent.config)
-        if owner.provider != 'local' or owner.owner_kind not in ('main', 'user') or selection.pool_scope != 'owner':
-            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控绑定不属于本机用户。', stage='authorization')
-        return f'{owner.provider}/{owner.owner_kind}/{owner.owner_id}', owner.owner_id, scope.thread_id
-    identity = current_credential_actor_scope(agent)
-    if creator != {'channel': selection.row['channel'], 'actor_id': identity[1]}:
-        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控创建人与原通道身份不一致。', stage='authorization')
+    owner = owner_identity_from_config(agent.config)
+    host_created = creator in (None, {'local': True})
+    if host_created and owner.provider == 'local':
+        # 未署名的本机监控必须先经调度端核验原任务的 owner_managed 迁移标记。
+        if (owner.owner_kind == 'main' or (owner.owner_kind == 'user' and creator is not None)) and selection.pool_scope == 'owner':
+            return f'{owner.provider}/{owner.owner_kind}/{owner.owner_id}', owner.owner_id, scope.thread_id
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本机凭据池归属不一致，脚本未启动。请本人在原会话确认监控所属空间。',
+                                   stage='monitor_authority')
+    try:
+        identity = current_credential_actor_scope(agent)
+    except CredentialInputError as exc:
+        raise CredentialInputError(exc.code, '监控缺少可核验的本人身份，脚本未启动。请本人在原会话确认监控的执行会话。',
+                                   stage='monitor_authority') from exc
+    if host_created:
+        if (owner.provider != 'feishu' or owner.owner_kind != 'user' or identity[1] != owner.owner_id
+                or selection.row['channel'] != 'feishu' or selection.pool_scope != 'owner'):
+            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控的执行身份与飞书个人空间本人不一致，脚本未启动。请本人在原私聊确认监控归属。',
+                                       stage='monitor_authority')
+    elif creator != {'channel': selection.row['channel'], 'actor_id': identity[1]}:
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控创建人与原通道身份不一致，脚本未启动。请创建人在原会话确认监控归属。',
+                                   stage='monitor_authority')
     return identity
 
 
@@ -869,9 +882,10 @@ def legacy_monitor_cards(agent, scope, run):
     owner = owner_identity_from_config(agent.config)
     creator = run['creator']
     if (owner_identity_from_owner_id(run['owner']['id']) != owner
-            or (creator == {'local': True} and owner != OwnerIdentity.local_main())):
-        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控和当前空间的所有者不一致，未使用凭据。请由创建人在原会话确认监控归属。',
-                                   stage='monitor_adoption')
+            or (creator in (None, {'local': True}) and owner != OwnerIdentity.local_main()
+                and not (owner.provider == 'feishu' and owner.owner_kind == 'user'))):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控和当前空间的所有者不一致，脚本未启动。请本人在原会话确认监控所属空间。',
+                                   stage='monitor_authority')
     bindings = {}
     for target in run['credential_targets']:
         selection = select_space_credential(agent, target, consumer='shell', scope=scope, notify_expiry=False)
