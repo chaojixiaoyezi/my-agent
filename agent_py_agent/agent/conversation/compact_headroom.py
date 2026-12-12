@@ -121,7 +121,7 @@ def projected_empty_floor(projection, surface_key: str) -> EmptyFloor | None:
 
 
 def exposure_revision(thread: object) -> str:
-    """对同一线程已呈现、发现和 pin 事实做 CAS。只读当前线程记录。"""
+    """对同一线程已呈现、已发现和待并入的工具做 CAS。只读当前线程记录。"""
     metadata = getattr(thread, "metadata", None) or {}
     epoch = metadata.get("discovery_exposure_epoch")
     if type(epoch) is int and epoch > 0:

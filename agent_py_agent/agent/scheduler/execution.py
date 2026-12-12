@@ -256,7 +256,7 @@ def _release_interrupted_target(agent, claim) -> None:
         logging.getLogger(__name__).warning('terminal attempt release failed: %s', type(exc).__name__)
 
 
-# LLM: 历史定义只选内容，不签发当前授权；脚本由原数据源执行器加载当前记录、校验 pin 并绑定有效快照。
+# 调度核准本轮当前定义，脚本在实际启动前还要复核来源与内容摘要。
 # 函数用途: 通过原工具执行器运行固定资产，保留审批、取消、归档、当前权限上限和 attempt 结算。
 def _execute_target_tool(agent, params, target, *, on_target_start=None):
     from ..agent_core._tool_loop_service import _record_tool_call

@@ -705,7 +705,7 @@ agent_py_agent/tests/
 ```text
 agent_py_agent/agent/
 |-- agent_core/workflow_review_dispatch.py                        # 在原业务任务内按冻结候选派出独立审核者
-|-- agent_core/orchestration/tools/requirement_review_material.py # 按审核权限汇集原步骤、冻结脚本和输入
+|-- agent_core/orchestration/tools/requirement_review_material.py # 按审核权限汇集原步骤、脚本摘要和输入，标出不可用的历史正文
 |-- gateway_parts/business_artifact_stream.py                     # 分块校验正式工作流文件并发送选定范围
 `-- subagents/role_template_catalog/builtin/reviewer.json          # 独立审核子代理的默认职责和工具
 agent_py_agent/tests/
@@ -1492,7 +1492,7 @@ agent_py_agent/
 |   |-- __init__.py # 四类一等公民资产描述符、存储与拓扑导出
 |   |-- descriptor.py # 统一标准提取键 AssetDescriptor 与候选数据源评估校验
 |   |-- lookup.py # 监控和固定脚本查询共用的分页与续页回执
-|   |-- monitor_adapter.py # Monitor 计划与绑定向统一 AssetDescriptor 适配
+|   |-- monitor_adapter.py # 只读投影监控计划、引用与旧绑定，独立旧绑定显示为停用
 |   |-- script_effects.py # 脚本副作用声明 effects 词表与启动后失败的效果裁决（确定失败/结果未确认）
 |   |-- script_store.py # Owner 固化脚本原子存储与数据源/候选评估热更新
 |   |-- skill_adapter.py # Owner Skill frontmatter 向统一 AssetDescriptor 适配
@@ -2282,6 +2282,8 @@ docs/tasks/HANDOFF_CI_FIX_20261107.md # 本地 CI 修复的范围、验证结果
 
 以下登记当前源码中的新增入口及职责，不代表真实通道、完整业务链路或部署已验收；原有历史地图保持不变。
 
+旧版本引用退役的合成存量夹具见 `agent_py_agent/tests/legacy_asset_records.py`，双渠道存量读取、拒绝旧操作和事务恢复回归见 `agent_py_agent/tests/test_legacy_pin_retirement.py`。
+
 ```text
 agent_py_agent/
 |-- agent/
@@ -2289,10 +2291,10 @@ agent_py_agent/
 |   |   |-- inbound_notes.py # 当前 Owner 附件定位便签与有界脱敏摘要，不授予文件读取权限
 |   |   `-- topic_seed.py # 按 Owner 保存首条话题根消息及附件种子，幂等供首条用户消息消费
 |   |-- assets/
-|   |   |-- asset_dependents.py # 结构化资产依赖反查、版本与监控绑定只读投影及更新 CAS 预检
+|   |   |-- asset_dependents.py # 结构化资产依赖反查、监控引用投影及更新 CAS 预检
 |   |   |-- asset_metadata.py # 资产归属和触发提示归一、宿主管理字段剥离，不授予执行权限
 |   |   |-- pitfalls.py # 按资产 ID 维护已知陷阱侧账本，不修改描述符或发布版本
-|   |   |-- revision_history.py # 资产草稿、已知问题的共享存储与提炼草稿维护
+|   |   |-- revision_history.py # 已知问题的侧账本与提炼草稿维护
 |   |   `-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据
 |   |-- capability/
 |   |   |-- asset_evolution_replay.py # 候选依赖回放闸，原始输入只用于临时 stage，回执不携快照正文
@@ -2309,7 +2311,7 @@ agent_py_agent/
 |   |   |-- alert_topic_anchor_migration.py # 旧告警锚点账本有界迁入逐事件记录，未完成不得视为不存在
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
-|   |   |-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
+|   |   `-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   `-- workflows/
 |       |-- analysis_gate.py # 消费结构化查询健康事实阻断分析，不检查模型正文或另建状态
 |       |-- analysis_isolation.py # 选择单步研判隔离模式，本模块不建立会话、回忆记忆或挂载工具
@@ -5509,7 +5511,7 @@ agent_py_agent/agent/capability/
 |   |   |-- skill_learning_budget.py # 共享home根的UTC日部署总模型预算，与owner预算并守
 |   |   |-- skill_learning_proposals.py # 待确认S3候选，准确修订的人类确认/拒绝后才走原发布
 |   |   |-- skill_learning_host_feedback.py # 原验证命令/包检查器准确采用归因、唯一技能无目标反馈、默认机器核验及原registry证明绑定
-|   |   |-- skill_learning_maintenance.py # 原registry的观察、固定/停用、冷藏、可恢复归档与推荐
+|   |   |-- skill_learning_maintenance.py # 原 registry 的观察、停用、冷藏、可恢复归档与推荐
 |   |   |-- skill_learning_protection.py # 原任务/子代理/未删除监控refs保护与完整性
 |   |   |-- skill_learning_migration.py # 按原committed来源与hash纳管S1，保原路径和身份
 |   |   |-- skill_feedback_tool.py # 当前任务结构化采用声明，不能冒充人类结果或自批

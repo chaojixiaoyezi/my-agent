@@ -396,3 +396,34 @@ def test_pending_review_does_not_reopen_archived_code(home):
     assert material["coverage"] == "partial" and "code" not in material["script"]
     assert material["script"]["reason_code"] == "SCRIPT_HISTORY_RETIRED"
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_interrupted_legacy_batch_respects_only_commit_decision(home, committed):
+    from agent_py_agent.agent.assets import asset_root_lock
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
+    assets = home / "scripts/collect"
+    store = ScriptStore(home)
+    store.save_script(AssetDescriptor("collect", "script", "历史采集"), "print(7)\n")
+    updates = {key: (assets / key).read_text() for key in ("script.json", "main.py")}
+    entries = [{"parts": ["scripts", "collect", key], "previous": None, "stage": f".{key}.stage-" + "0" * 32}
+               for key in updates]
+    obligation = {"kind": "script", "id": "collect", "payload": json.loads(updates["script.json"]),
+                  "previous": dict.fromkeys(updates), "updates": updates}
+    journal = home / ".asset-batch.json"
+    _save(journal, {"schema_version": "asset_batch.v1", "entries": entries, "committed": committed,
+                    "asset_history": [obligation]})
+    history = home / "data/asset_evolution"
+    requests = {history / f"requests/run_{index}.json": {"schema_version": "asset_evolution_request.v1",
+                "run_id": f"run_{index}", "executions": []} for index in range(313 if home.name == "main" else 0)}
+    before = {path: _save(path, data) for path, data in requests.items()}
+    with asset_root_lock(home):
+        assert not journal.exists()
+    if committed:
+        assert ScriptStore(home).get_script("collect")["code"].strip() == "print(7)"
+    else:
+        assert all(not (assets / name).exists() for name in updates)
+    assert not (history / "versions/script/collect.json").exists()
+    assert all(path.read_bytes() == data for path, data in before.items())

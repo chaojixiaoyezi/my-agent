@@ -2543,7 +2543,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if descriptor.get('enabled', True) is False:
                 raise AssetDisabledError('skill', reference)
 
-    # LLM: 源/漂移门不变；冻结pin保留历史版本与策略来源，当前快照只作权限上限/一致性绑定；debug不写正式账。
+    # 本轮保存的摘要只用于拦截执行内容漂移，不授予重放旧代码的权限。
     # 函数用途: 沿原脚本链执行并保留成功/失败日志及调试合同，内存调试不写资产或运行账。
     def _script_step(self, record, spec, run, definition, *, record_summary=True):
         sources = definition.get('descriptor', definition).get('data_sources')

@@ -626,7 +626,7 @@ def test_dag_resume_preserves_succeeded_sibling_validates_ancestors_and_scopes_s
     sc_run = sc_engine.run_workflow(sc_def, workflow_run_id='dag-script-scope')
     assert sc_run.status in ('failed', 'paused_for_resume')
 
-    # 修改已成功旁路 sibling sc_b ：恢复 step_a 不得因 unrelated step_b 触发 SCRIPT_REVISION_DRIFT
+    # 修改已成功旁路 sibling sc_b：恢复 step_a 不得因 unrelated step_b 触发 SCRIPT_REVISION_DRIFT
     flag_file.write_text('ok', encoding='utf-8')
     scripts.save_script(AssetDescriptor(id='sc_b', kind='script', name='sc_b'), 'print(\'{"b":999}\')')
     resumed_without_drift = sc_engine.resume_workflow_run(sc_run.workflow_run_id, from_step_id='step_a')

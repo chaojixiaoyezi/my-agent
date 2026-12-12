@@ -1,4 +1,4 @@
-"""原脚本执行器；历史代码在同一run scratch中物化，沿原权限与清理链执行。"""
+"""固定脚本执行器，按本次授权运行当前定义并清理临时目录。"""
 # LLM: 仅执行授权nofollow快照；debug可禁摘要但不绕过数据源、沙箱、超时或清理，不冒称内核隔离。
 # 模块用途: 执行Owner脚本并脱敏回执，正式运行回写摘要，内存调试不改资产计数和修订。
 from __future__ import annotations
@@ -623,7 +623,7 @@ class _EntrypointMissing(ValueError):
 
 
 class _HistorySnapshotMissing(ValueError):
-    """历史查找后、物化前blob失效，仍按原pin漂移合同失败关闭。"""
+    """保留回执里的异常类型名。凭据租约绑定的定义已变化，当前尝试不得启动。"""
 
 
 class ScriptCredentialLease:
@@ -1782,7 +1782,6 @@ class ScriptRunner:
             receipts.append(payload(receipt))
         return tuple(receipts)
 
-    # LLM: 历史快照只取可信调用栈绑定，W1物化在同一scratch内；原沙箱/凭据上限、run-out及清理语义不变。
     # 函数用途: 冻结代码、绑定连接，投影宿主及人格保护并清理本次临时目录。
     @contextmanager
     def _prepare(self, script_id, inputs, timeout_seconds, override_data_sources, network_access, *, capture=None):

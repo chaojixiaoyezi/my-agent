@@ -1338,7 +1338,7 @@ def _put_text(root, parts, content):
         write_text_atomic_beneath(root, parts, content)
 
 
-# LLM: 先undo再发表资产/job/due；含资产历史义务或v2的耐久提交决定之后只补账，不回滚canonical。
+# LLM: 先undo再发表资产/job/due；旧版资产批次和调度批次都按持久提交位恢复，提交后只补调度账与引用索引。
 # 函数用途: 执行两阶段批量提交，成功时删除暂存和undo才返回。
 def _commit_staged(root, entries, journal, *, admission=None):
     from .script_store_support import apply_scheduler_batch

@@ -226,10 +226,10 @@ def resolve_execution_target(agent, value, *, runtime=None):
 
 
 # LLM: 机器分类只读取类型及错误码，文案仅供解释；继承原校验异常保持工具旧错误出口。
-# 类用途: 区分目标定义漂移与一般输入失败，不从异常正文推导状态。
+# 类用途: 区分目标不可用与一般输入失败，不从异常正文推导状态。
 class ExecutionTargetError(ScheduleValidationError):
     # LLM: 原错误码不变，额外reason只供结构化展示和验证。
-    # 函数用途: 携带固定版本失败的准确分类。
+    # 函数用途: 携带执行目标不可用的准确分类。
     def __init__(self, message, *, error_code, reason=''):
         super().__init__(message)
         self.error_code = error_code
