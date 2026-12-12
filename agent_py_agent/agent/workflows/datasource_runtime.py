@@ -30,6 +30,7 @@ from ..assets.descriptor import (
     execution_definition_ref,
 )
 from ..assets.source_manifest import load_manifest, should_emit_alert
+from ..common.log_redaction import credential_echo_variants
 from ..common.nofollow_fs import (
     append_text_beneath,
     open_readonly_file_beneath,
@@ -756,7 +757,8 @@ class ScriptDatasourceRuntime:
             self.read_roots, self.write_roots = self._roots({})
             return
         bindings = _resolve_bindings(DatasourceStore(owner_home), sources, workspace_root)
-        capture['datasource_secrets'] = secret_values([row['secret'] for row in bindings.values()])
+        values = secret_values([row['secret'] for row in bindings.values()])
+        capture['datasource_variants'] = credential_echo_variants(values, include_whitespace=True)
         self.read_roots, self.write_roots = self._roots(bindings)
         # 规格/闸门控制叶只读暴露；ScriptRunner即使在更宽写根下也把它们列为受保护只读路径。
         self.readonly_control_paths = tuple(leaf for row in bindings.values() for leaf in _control_leaves(row))

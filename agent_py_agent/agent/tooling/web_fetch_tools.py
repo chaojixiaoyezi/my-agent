@@ -2,7 +2,6 @@
 # 模块用途: 提供可归档的单页/批量 HTTP 读取，准确报告缓存、失败和未完成 URL。
 from __future__ import annotations
 
-import base64
 import http.client
 import json
 import threading
@@ -12,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import urlsplit
 
 from ..common.cancellation import cancellation_requested
 from ..common.log_redaction import configured_secret_redaction
@@ -557,29 +556,10 @@ def _credential_value_error_outcome(exc: Exception, *, sent_requests: int) -> To
     )
 
 
-# LLM: 优先委派 C5 共享变体函数，合入前保留同构本地回退；只净化已知凭据的原文、JSON、URL/表单及常见 Base64 回显。
-# 函数用途: 生成本次秘密的有限编码变体，先替换长串；不改变实际请求或增加跨 owner 的秘密表。
 def _secret_echo_variants(secrets):
-    from . import host_output_redaction
+    from .host_output_redaction import credential_echo_variants
 
-    shared = getattr(host_output_redaction, "credential_echo_variants", None)
-    if callable(shared):
-        return list(shared(secrets))
-    values = set()
-    for value in secrets:
-        if not value:
-            continue
-        values.update((
-            value,
-            json.dumps(value, ensure_ascii=True)[1:-1],
-            json.dumps(value, ensure_ascii=False)[1:-1],
-            quote(value, safe=""),
-            quote_plus(value, safe=""),
-        ))
-        for encoder in (base64.b64encode, base64.urlsafe_b64encode):
-            encoded = encoder(value.encode("utf-8")).decode("ascii")
-            values.update((encoded, encoded.rstrip("=")))
-    return sorted(values, key=len, reverse=True)
+    return list(credential_echo_variants(secrets))
 
 
 # LLM: 保持错误信封结构，只替换字符串值（保留旧 HTTP 对外标记 [private] 兼容）；不把外部响应当控制字段，也不泄露认证回显。

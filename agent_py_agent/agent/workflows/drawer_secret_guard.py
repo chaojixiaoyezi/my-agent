@@ -1,4 +1,4 @@
-"""在携卡启动时固定的抽屉内检查本次写入，命中后才建立宿主隔离区。"""
+"""在注入凭据前固定的抽屉内检查本次写入，命中后才建立宿主隔离区。"""
 from __future__ import annotations
 
 import os
@@ -73,11 +73,12 @@ class DrawerSecretGuard:
                 if self.drawer_fd is None or not capture.get('started'):
                     return error, stdout, stderr
                 values = (
-                    value for _, material in capture['cred_lease_materials']
+                    value for _, material in capture.get('cred_lease_materials', ())
                     for value in _material_raw_values(material, secrets_only=True)
                 )
                 # 密码控件允许非空的纯空白值，抽屉也必须检查其原文和编码。
-                patterns = tuple(value.encode() for value in credential_echo_variants(values, include_whitespace=True))
+                variants = credential_echo_variants(values, include_whitespace=True)
+                patterns = tuple(value.encode() for value in (*variants, *capture.get('datasource_variants', ())))
                 if patterns:
                     self._scan(self.drawer_fd, (), patterns)
         except OSError as exc:
