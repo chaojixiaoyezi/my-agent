@@ -60,6 +60,7 @@ _SCRIPTS_DANGEROUS_ACTIONS = ("run", "delete")
 _SCRIPTS_DESCRIPTION = (
     "保存、查找、查看、运行和删除固定脚本。"
     "长期要做、不用动脑子的活（如定时拉取数据、巡检状态、核对账目）保存为固定脚本重复使用；修改脚本直接再次 save 覆盖。\n"
+    "- 工作流已去掉，不能直接运行。用户点名旧工作流时，先用 find 按原名或 ID 只读查步骤，不用翻文件；\n"
     "- 写新脚本前先用 find 查有没有现成的；\n"
     "- 脚本出错时必须在 stderr 写清失败项、失败在哪一步及原因，并以非零状态退出；\n"
     "- 结果不完整或被截断一律算出错；\n"
@@ -529,6 +530,47 @@ def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
     ]
 
 
+def _find_legacy_workflow(owner_home: Path, query: str) -> dict:
+    from ..assets import plain_asset_error_reason
+    from ..assets.workspace_assets import WorkspaceAssetOverlay
+
+    # 只读视图复用 WorkflowStore 解码，不恢复旧事务，也不引入项目或其他用户的定义。
+    errors = []
+    try:
+        rows = WorkspaceAssetOverlay(owner_home=owner_home).list_assets("workflow", errors=errors)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        rows = []
+        errors = [{"reason": plain_asset_error_reason(exc)}]
+
+    key = query.strip()
+    matches = [row for row in rows if row["id"] == key] or [row for row in rows if row["name"] == key]
+    if len(matches) > 1:
+        return {
+            "status": "ambiguous",
+            "workflow_ids": [row["id"] for row in matches],
+            "note": "工作流已去掉，找到多个同名记录。请用 find 按 ID 只读查步骤。",
+        }
+    if matches:
+        row = matches[0]
+        return {
+            "status": "found",
+            "read_only": True,
+            "workflow_id": row["id"],
+            "name": row["name"],
+            "note": "已去掉的工作流，只读，不能运行。请把固定步骤写成脚本，作为监控的 pre_script，其余步骤写进监控那段话。",
+            "steps": row["steps"],
+        }
+    if errors:
+        return {
+            "status": "incomplete",
+            "note": f"工作流已去掉，旧记录未查全（{errors[0]['reason']}）。请按已知需求改用固定脚本＋监控，缺少步骤时向用户确认。",
+        }
+    return {
+        "status": "not_found",
+        "note": "没有这个工作流。工作流已去掉，请改用固定脚本＋监控，把脚本 ID 填入监控的 pre_script。",
+    }
+
+
 def search_owned_assets(owner_home, kind, rows, query, *, limit, descriptor_of, id_key):
     from ..capability.router import CapabilityCard, rank_cards
 
@@ -772,7 +814,7 @@ def _build_scripts_spec():
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "find 必填：用一句话描述要找的脚本做什么。",
+                "description": "find 必填：描述脚本用途，或只填旧工作流的完整名称或 ID。",
             },
             "script_id": {
                 "type": "string",
@@ -822,7 +864,7 @@ def _build_scripts_spec():
     hints = ToolModelHints(
         category="capability",
         default_deferred=True,
-        deferred_summary="保存、查找、查看、运行和删除固定脚本（长期要做、不用动脑子的活）",
+        deferred_summary="保存、查找、查看、运行和删除固定脚本；工作流已去掉，用 find 按原名或 ID 只读查步骤",
         use_cases=(
             "把长期要做、不用动脑子的活保存为固定脚本并重复运行",
             "写新脚本前用 find 查找现成脚本，或用 view 查看脚本说明、代码与最近运行结果",
@@ -1678,7 +1720,8 @@ class ScriptsTool(BaseTool):
                 id_key="script_id",
             )
             result: dict[str, object] = {
-                "scripts": [{"script_id": item["script_id"], "description": item["description"]} for item in hits]
+                "scripts": [{"script_id": item["script_id"], "description": item["description"]} for item in hits],
+                "legacy_workflow": _find_legacy_workflow(self.owner_home, params["query"]),
             }
             if errors:
                 result["unreadable"] = [{"script_id": entry["id"], "reason": entry["reason"]} for entry in errors]

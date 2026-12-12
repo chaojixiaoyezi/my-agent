@@ -6,6 +6,12 @@ import pytest
 
 from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.workflow_store import (
+    WorkflowDefinition,
+    WorkflowStepSpec,
+    WorkflowStore,
+)
 from agent_py_agent.agent.capability.router import CapabilityCard, rank_cards
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
@@ -54,6 +60,35 @@ def test_scripts_search_finds_the_weekly_report_first(tmp_path, monkeypatch, ide
     assert scripts[0]["script_id"] == "weekly" and "周报" in scripts[0]["description"]
     result, payload = _tool(agent, "scripts", action="find")
     assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS" and payload["required"] == ["query"]
+
+
+@pytest.mark.parametrize("identity", IDENTITIES)
+def test_scripts_find_removed_workflow_by_name_or_id(tmp_path, monkeypatch, identity):
+    agent = _agent(tmp_path, monkeypatch, identity)
+    home = agent.home_paths.owner_home_dir
+    definition = WorkflowDefinition(
+        AssetDescriptor("weekly-flow", "workflow", "销售周报"),
+        (WorkflowStepSpec("read", "取数", "script", script_id="weekly"),
+         WorkflowStepSpec("report", "汇总", "agent_task", depends_on=("read",), description="列出本周异常")),
+    )
+    WorkflowStore(home).save_workflow(definition)
+    path = home / "workflows" / "weekly-flow" / "workflow.json"
+    before = path.read_bytes()
+
+    def find(query):
+        return _ok(_tool(agent, "scripts", action="find", query=query))["legacy_workflow"]
+
+    hit = find("销售周报")
+    assert hit == find("weekly-flow")
+    assert hit["read_only"] is True and hit["workflow_id"] == "weekly-flow"
+    assert "已去掉的工作流" in hit["note"] and "pre_script" in hit["note"]
+    assert hit["steps"] == [step.to_dict() for step in definition.steps]
+    missing = find("weekly-flow-old")
+    assert missing["status"] == "not_found" and "没有这个工作流" in missing["note"]
+    assert "工作流已去掉" in missing["note"] and "固定脚本" in missing["note"] and "监控" in missing["note"]
+    assert path.read_bytes() == before
+    spec = agent.tools.tools["scripts"].model_spec
+    assert "工作流已去掉" in spec.hints.deferred_summary and "find" in spec.hints.deferred_summary
 
 
 @pytest.mark.parametrize("owner", SCHEDULE_OWNERS)
