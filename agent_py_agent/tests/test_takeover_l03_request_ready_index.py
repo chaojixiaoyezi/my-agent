@@ -623,7 +623,7 @@ def test_only_one_aged_request_per_tick_uses_extended_claim_wait(tmp_path, monke
         finally:
             waits.pop()
 
-    def blocked(_paths, request, _lane):
+    def blocked(_paths, request, _lane, *, claims=None):
         tries.append((request.path.stem, waits[-1]))
         return "busy"
 

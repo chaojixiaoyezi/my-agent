@@ -13,6 +13,7 @@ from agent_py_agent.agent.conversation.process_events import (
     task_has_pending_process_completion,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.tooling import process_registry as _process_registry_module
 from agent_py_agent.agent.tooling.process_registry import (
     BackgroundProcess,
     capture_process_birth_token,
@@ -109,7 +110,7 @@ def test_completion_ttl_runs_without_candidates_and_is_throttled_per_root(tmp_pa
 
 # LLM: 测试使用真实持久存储与伪终态进程记录，不启动或杀宿主进程。
 # 函数用途: 组装隔离 owner/thread 的旧 v1 或 v4 普通任务记录，验证通知重入与权限边界。
-def _fixture(tmp_path, status="exited", *, stopped=False):
+def _fixture(tmp_path, status="exited", *, stopped=False, finished_at=2.0):
     owner = tmp_path / "owner"
     store = ConversationStore(owner / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "a", "channel": "tui", "channel_conversation_id": "a"})
@@ -129,12 +130,13 @@ def _fixture(tmp_path, status="exited", *, stopped=False):
     payload.update(schema=PROCESS_SESSION_SCHEMA, revision=0, activation_scope=None, retain_until_consumed=False,
                    execution_scope={"owner_home": str(owner), "thread_id": thread.thread_id,
                                     "root_task_id": "task-a", "run_id": "run-a", "attempt_id": "attempt-a"},
-                   launcher_pid=os.getpid(), launcher_birth_token=capture_process_birth_token(os.getpid()),
+                   launcher_pid=os.getpid(),
+                   launcher_birth_token=_process_registry_module.capture_process_birth_token(os.getpid()),
                    pid=99999999 if child_known else 0, pid_birth_token="test" if child_known else "",
                    child_pid=99999998 if child_known else 0, child_pid_birth_token="test-child" if child_known else "",
                    reserved_at=1.0, started_at=1.0 if child_known else 0, child_launch_started=child_known,
                    handoff_confirmed=child_known, stop_requested=stopped,
-                   finished_at=2.0 if status in {"exited", "killed", "not_started"} else None,
+                   finished_at=finished_at if status in {"exited", "killed", "not_started"} else None,
                    exit_code=0 if status in {"exited", "killed"} else None)
     authority.write(payload)
     process_registry.clear()
@@ -591,7 +593,7 @@ def test_legacy_birth_equivalence_never_rewrites_persisted_process_token(tmp_pat
     events = _legacy_completion_probe(monkeypatch, probe)
     _, _, authority = _fixture(tmp_path)
     payload = dict(authority.load("bg-test-notice").record)
-    payload.update(session_id="bg-legacy-cache", pid=probe.pid, pid_birth_token=probe.legacy,
+    payload.update(session_id="bg-legacy-cache", revision=0, pid=probe.pid, pid_birth_token=probe.legacy,
         status="running", exit_code=None, finished_at=None)
     payload = authority.write(payload)
     path = authority.root / "bg-legacy-cache.json"
@@ -1358,7 +1360,7 @@ def test_h09_process_ttl_queries_real_pending_wake(tmp_path, monkeypatch, wake_s
 
     from agent_py_agent.agent.conversation import process_events as module
 
-    agent, params, authority = _fixture(tmp_path)
+    agent, params, authority = _fixture(tmp_path, finished_at=1_000_000_000.0)
     store = agent.conversation_store
     if wake_state == "missing":
         notice_id = "wake-missing"
@@ -1369,7 +1371,7 @@ def test_h09_process_ttl_queries_real_pending_wake(tmp_path, monkeypatch, wake_s
         if wake_state == "handled":
             store.wakes.mark_handled(notice_id)
     payload = authority.load("bg-test-notice").record
-    authority.write({**payload, "finished_at": 1_000_000_000.0, "completion_notice_id": notice_id})
+    authority.write({**payload, "completion_notice_id": notice_id})
     monkeypatch.setattr(module, "_PROCESS_COMPLETION_PRUNE_TIMES", OrderedDict())
     module._prune_consumed_process_records(store, authority)
     assert bool(authority.load("bg-test-notice").record) is (wake_state == "pending")
@@ -1390,8 +1392,11 @@ def test_h09_process_ttl_does_not_delete_other_store_pending_wake(tmp_path, monk
     signal_b = store_b.wakes.raise_signal({"thread_id": thread_b.thread_id, "reason": "cross_store_pending"})
     payload = authority.load("bg-test-notice").record
     scope = {**dict(payload.get("access_scope") or {}), "conversation_id": thread_b.thread_id}
+    execution = {**dict(payload.get("execution_scope") or {}), "thread_id": thread_b.thread_id}
     target = {**dict(payload.get("completion_target") or {}), "store_root": str(store_b.storage.root), "thread_id": thread_b.thread_id}
-    authority.write({**payload, "session_id": "bg-test-other-store", "finished_at": 1_000_000_000.0, "access_scope": scope, "completion_target": target, "completion_notice_id": signal_b.wake_signal_id})
+    authority.write({**payload, "session_id": "bg-test-other-store", "revision": 0, "finished_at": 1_000_000_000.0,
+                     "access_scope": scope, "execution_scope": execution, "completion_target": target,
+                     "completion_notice_id": signal_b.wake_signal_id})
     monkeypatch.setattr(module, "_PROCESS_COMPLETION_PRUNE_TIMES", OrderedDict())
     module._prune_consumed_process_records(store_a, authority)
     assert bool(authority.load("bg-test-other-store").record) is True
@@ -1405,7 +1410,7 @@ def test_h09_process_ttl_does_not_delete_other_store_pending_wake(tmp_path, monk
 def test_process_prune_preserves_record_after_wake_lookup_error(tmp_path, monkeypatch, caplog, error_type):
     from agent_py_agent.agent.conversation import process_events as module
 
-    agent, params, authority = _fixture(tmp_path)
+    agent, params, authority = _fixture(tmp_path, finished_at=1_000_000_000.0)
     store = agent.conversation_store
     signal = store.wakes.raise_signal({
         "thread_id": params.task_attributes["conversation_thread_id"],
@@ -1414,7 +1419,7 @@ def test_process_prune_preserves_record_after_wake_lookup_error(tmp_path, monkey
     notice_id = signal.wake_signal_id
     store.wakes.mark_handled(notice_id)
     payload = authority.load("bg-test-notice").record
-    authority.write({**payload, "finished_at": 1_000_000_000.0, "completion_notice_id": notice_id})
+    authority.write({**payload, "completion_notice_id": notice_id})
 
     def fail_pending_read(_notice_id, *, deadline=None):
         raise error_type("process prune wake lookup failed")
