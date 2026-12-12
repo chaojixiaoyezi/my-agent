@@ -50,6 +50,19 @@ def test_monitor_identifiers_and_overlapping_keyword(owner, monitor):
     assert "仅为关键词匹配" in fuzzy["message"] and "不列举" in fuzzy["message"]
 
 
+def test_schedule_spec_reserves_room_for_settlement():
+    from agent_py_agent.agent.backends.tool_schema import tool_model_spec_to_anthropic_tool
+    from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
+    from scripts.check_tool_schema_budget import MAX_TOOL_SCHEMA_TOKENS, measure_tool_spec
+
+    spec = build_schedule_tool_model_spec()
+    tokens, _ = measure_tool_spec(tool_model_spec_to_anthropic_tool(spec))
+    # 合入结算动作后，预留空间已由该动作使用。
+    reserve = 0 if "settle" in spec.input_schema["properties"]["action"]["enum"] else 300
+    assert tokens + reserve <= MAX_TOOL_SCHEMA_TOKENS
+    assert all(term in spec.description for term in ("pre_script", "stdout", "/group", "delivery_targets", "get(name)"))
+
+
 def test_monitor_name_search_is_conclusive_only_for_complete_reads(owner, monitor, monkeypatch):
     job = monitor
     missing = "absent-ledger"

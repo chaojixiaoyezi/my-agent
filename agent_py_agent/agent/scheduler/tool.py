@@ -79,24 +79,24 @@ if TYPE_CHECKING:
     from ..core import SimpleAgent
 
 _ACTIONS = {
-    "create": "登记新监控，不立即跑",
-    "list": "按状态和触发类型交错分页",
-    "search": "name 精确查 ID，query 按关键词搜索",
-    "get": "按 name 或 job_id 查详情",
-    "update": "改监控定义",
+    "create": "登记，不立即跑",
+    "list": "分页列表",
+    "search": "查ID",
+    "get": "查详情",
+    "update": "改定义",
     "revert": "撤销上次修改",
-    "update_delivery": "只改通知方式",
-    "delivery_targets": "查可用通知目标",
-    "pause": "暂停后续触发",
+    "update_delivery": "只改通知",
+    "delivery_targets": "查通知目标",
+    "pause": "暂停触发",
     "resume": "恢复触发",
-    "delete": "删除监控并停止执行",
+    "delete": "删除并停跑",
     "takeover": "接管通知",
-    "execution": "查当前执行和等待状态",
-    "cancel": "只停当前执行",
-    "recover": "核对中断或卡住的执行",
+    "execution": "查执行和等待",
+    "cancel": "只停当轮",
+    "recover": "核对中断或卡顿",
     "run_now": "立即跑一次",
-    "history": "按 job_id 查过去结果，上次用 limit=1",
-    "status": "看调度器整体状态",
+    "history": "查历史(上次limit=1)",
+    "status": "调度器状态",
 }
 _REMOVED_PARAMS = frozenset({
     "precheck", "postcheck", "execution_target", "use_llm", "uses", "new_monitor_basis",
@@ -108,10 +108,10 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
     event_source = {
         "type": "object",
         "additionalProperties": False,
-        "description": "群消息订阅（event_source 必填）",
+        "description": "订阅群消息",
         "properties": {
-            "source_message_refs": {"type": "array", "items": {"type": "string"}, "description": "本请求消息引用"},
-            "source_message_ids": {"type": "array", "items": {"type": "string"}, "description": "消息 ID om_..."},
+            "source_message_refs": {"type": "array", "items": {"type": "string"}, "description": "本次消息引用"},
+            "source_message_ids": {"type": "array", "items": {"type": "string"}, "description": "om_消息ID"},
             "min_interval_seconds": {"type": "integer", "description": "最小间隔秒"},
             "max_batch_events": {"type": "integer", "description": "单批条数"},
         },
@@ -128,8 +128,8 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
             "follow_latest_channel_session": {"type": "boolean", "description": "跟随最新会话"},
             "targets": {
                 "type": "array",
-                "description": "delivery_targets 已认证目标列表",
-                "items": {"type": "object", "description": "已认证目标（target_kind、binding_id 等）"},
+                "description": "已认证目标",
+                "items": {"type": "object", "description": "target_kind/binding_id"},
             },
         },
     }
@@ -142,15 +142,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="schedule",
         description=(
-            "管理持久定时监控与提醒。"
-            "监控 = 何时运行 + 一段话（prompt）+ 可选前置脚本（pre_script）。"
-            "pre_script 没事做时不输出（exit 0 且 stdout 为空即安静结束、不调模型）；有输出或失败时交给模型按 prompt 处理。"
-            "多步骤写在 prompt 和固定脚本（scripts）里；旧多规则只读可见，禁新建或修改。"
-            f"{file_event_limit}：用户要事件触发时先说明，用户同意定时轮询后再创建；"
-            "event_source 只订阅已授权的飞书群成员或机器人消息。最快 60 秒；群内建改需 /group 授权。"
-            "create 必填 name、description、prompt、schedule_kind 和对应时间或事件参数；update 改逻辑须同步改 description。"
-            "提醒用 delivery.mode=origin，纯巡检用 local；指定渠道先查 delivery_targets。"
-            "点名查监控用 get(name)，没有就直接告知用户。"
+            "定时监控=触发+prompt+可选pre_script（exit 0且stdout为空则静默跳过模型，否则连输出交模型）。"
+            "多步用scripts，旧rules只读。"
+            f"{file_event_limit}，先说明，同意定时轮询后再创建；event_source限已授权飞书群成员或机器人消息。"
+            "最快60秒，群建改需/group授权。create必填name/description/prompt/schedule_kind及时间或事件；改逻辑须同步改description。"
+            "提醒delivery.mode=origin，纯巡检local，指定渠道先查delivery_targets。点名或查上次先get(name)，确认没有就停止并告知。"
         ),
         input_schema={
             "type": "object",
@@ -159,25 +155,25 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             },
             "properties": {
                 "action": {"type": "string", "enum": list(_ACTIONS),
-                           "description": "\n".join(f"{key} {usage}" for key, usage in _ACTIONS.items())},
-                "job_id": {"type": "string", "description": "监控 ID"},
-                "query": {"type": "string", "description": "search 关键词"},
-                "name": {"type": "string", "description": "get/search 精确查全名、别名或 ID"},
-                "description": {"type": "string", "description": "给人看的简明说明"},
-                "prompt": {"type": "string", "description": "到点执行的一段话"},
-                "pre_script": {"type": ["string", "null"], "description": "已有固定脚本 ID（无输出跳过模型，空值清除）"},
-                "pre_script_inputs": {"type": ["object", "null"], "description": "传给 pre_script 的 JSON 对象"},
-                "credential_targets": {"type": "array", "items": {"type": "string"}, "description": "前置脚本可用凭据目标"},
+                           "description": "；".join(f"{key} {usage}" for key, usage in _ACTIONS.items())},
+                "job_id": {"type": "string", "description": "get/history用ID"},
+                "query": {"type": "string", "description": "search模糊关键词"},
+                "name": {"type": "string", "description": "get/search精确查全名、别名或ID"},
+                "description": {"type": "string", "description": "简明说明"},
+                "prompt": {"type": "string", "description": "执行指令"},
+                "pre_script": {"type": ["string", "null"], "description": "固定脚本ID，空清除"},
+                "pre_script_inputs": {"type": ["object", "null"], "description": "pre_script输入"},
+                "credential_targets": {"type": "array", "items": {"type": "string"}, "description": "pre_script凭据目标"},
                 "schedule_kind": {"type": "string", "enum": ["at", "every", "cron", "event_source"], "description": "触发类型"},
                 "event_source": subschemas["event_source"],
-                "at": {"type": "string", "description": "at 绝对时间（ISO-8601，带时区）"},
-                "after_seconds": {"type": "integer", "description": "at 距现在秒数"},
-                "every_seconds": {"type": "integer", "description": "every 间隔秒（≥60）"},
-                "anchor_at": {"description": "every 锚点"},
-                "cron": {"type": "string", "description": "五段 cron"},
-                "timezone": {"type": "string", "description": "IANA 时区"},
+                "at": {"type": "string", "description": "带时区ISO-8601"},
+                "after_seconds": {"type": "integer", "description": "at相对秒数"},
+                "every_seconds": {"type": "integer", "description": "间隔秒(≥60)"},
+                "anchor_at": {"description": "every锚点"},
+                "cron": {"type": "string", "description": "五段cron"},
+                "timezone": {"type": "string", "description": "IANA时区"},
                 "misfire_grace_seconds": {"type": "integer", "description": "逾期宽限秒"},
-                "notice_policy": {"type": "object", "description": "失败/恢复提醒开关（notify_on_failure/notify_on_recovery）"},
+                "notice_policy": {"type": "object", "description": "notify_on_failure/notify_on_recovery开关"},
                 "policy": {
                     "type": "object",
                     "additionalProperties": False,
@@ -185,22 +181,22 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                     "properties": {
                         "misfire": {"type": "string", "enum": ["skip", "coalesce"], "description": "逾期策略"},
                         "queue_timeout_seconds": {"type": "integer", "description": "排队超时秒"},
-                        "failure_pause_after": {"type": "integer", "description": "连败 N 次暂停"},
+                        "failure_pause_after": {"type": "integer", "description": "连败N次暂停"},
                         "failure_backoff_seconds": {"type": "integer", "description": "失败退避秒"},
-                        "on_failure": {"type": ["object", "null"], "description": "失败重试/调查（retry_once/investigate/after_failures/prompt）"},
+                        "on_failure": {"type": ["object", "null"], "description": "retry_once/investigate/after_failures/prompt"},
                     },
                 },
-                "skill_ids": {"type": "array", "items": {"type": "string"}, "description": "Skill 名称（按名实时解析）"},
-                "rule_id": {"type": "string", "description": "旧多规则 run_now 规则 ID"},
-                "execution": {"type": "object", "description": "执行策略（mode: followup|isolated, model_policy: inherit|fixed, profile_id）"},
+                "skill_ids": {"type": "array", "items": {"type": "string"}, "description": "技能按名实时解析"},
+                "rule_id": {"type": "string", "description": "旧规则run_now用"},
+                "execution": {"type": "object", "description": "mode(followup|isolated)/model_policy(inherit|fixed)/profile_id"},
                 "delivery": subschemas["delivery"],
-                "allow_self_repair": {"type": "boolean", "description": "允许自修（仅用户决定）"},
-                "limit": {"type": "integer", "description": "list 默认 8，最多 50；search 最多 8"},
-                "offset": {"type": "integer", "minimum": 0, "description": "list/search 续页传 next_offset"},
-                "status": {"type": ["string", "array"], "items": {"type": "string"}, "description": "list 筛 active/paused，history 筛运行状态"},
-                "since": {"type": "string", "description": "history 起始时间"},
-                "until": {"type": "string", "description": "history 结束时间"},
-                "trigger": {"type": "string", "description": "history 触发类型"},
+                "allow_self_repair": {"type": "boolean", "description": "自修仅用户决定"},
+                "limit": {"type": "integer", "description": "list默认8最多50，search最多8"},
+                "offset": {"type": "integer", "minimum": 0, "description": "续页传next_offset"},
+                "status": {"type": ["string", "array"], "items": {"type": "string"}, "description": "list筛active/paused，history筛状态"},
+                "since": {"type": "string", "description": "history起始"},
+                "until": {"type": "string", "description": "history截止"},
+                "trigger": {"type": "string", "description": "history触发类型"},
                 "metadata_only": {"type": "boolean", "description": "仅状态元数据"},
             },
             "required": ["action"],
@@ -223,6 +219,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 '{"action":"create","name":"稍后提醒","prompt":"提醒用户检查备份","description":"90 秒后提醒检查备份，仅提醒一次。","schedule_kind":"at","after_seconds":90,"delivery":{"mode":"origin"}}',
                 '{"action":"create","name":"收件箱巡检","prompt":"根据前置脚本输出整理重要新邮件并提醒我。","description":"每 5 分钟先跑 check_inbox，有输出才让模型整理提醒。","schedule_kind":"every","every_seconds":300,"pre_script":"check_inbox","pre_script_inputs":{"folder":"inbox"},"delivery":{"mode":"origin"}}',
                 '{"action":"list"}',
+                '{"action":"get","name":"收件箱巡检"}',
                 '{"action":"pause","job_id":"job_..."}',
             ),
             default_deferred=True,
