@@ -27,6 +27,11 @@ def _version(info):
     return info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _identity(info):
+    # 目录增删子项、旧文件原地改写都能刷新 ctime，不能据此认定名字变了。
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), getattr(info, 'st_gen', 0)
+
+
 def _names(paths):
     text = '、'.join(paths)
     return text if len(text) <= 384 else f'{text[:384]}…（共 {len(paths)} 个文件）'
@@ -44,10 +49,20 @@ class DrawerSecretGuard:
         self.drawer_fd = self.quarantine_fd = None
         self.isolated, self.failed = [], []
         self.warning = ''
+        self.original = {}
+        self.listed = set()
+        self.baseline_complete = False
 
     def start(self):
         self.drawer_fd = open_directory_beneath(self.owner, ('script_data', self.script_id), require_dir_fd=True)
         self.descriptors.callback(os.close, self.drawer_fd)
+        # 只记本轮开始前的目录项身份，不读正文，也不占用退出时的检查额度。
+        self.descriptors.callback(self.original.clear)
+        try:
+            self.baseline_complete = self._scan(self.drawer_fd, (), None)
+        except OSError as exc:
+            self._warn('.', f'启动前目录核验失败，errno={exc.errno}')
+        self.entries = self.max_entries
         self.launch_ns = time.time_ns()
 
     def finish(self, capture, error, stdout, stderr):
@@ -79,45 +94,80 @@ class DrawerSecretGuard:
             self.warning = (f'SCRIPT_DRAWER_SCAN_INCOMPLETE：抽屉文件 {label} 未查完（{reason}），'
                             '不能确认没有账号密码；请检查未扫描内容，抽屉只存水位线等状态')
 
-    def _scan(self, parent, parts, patterns):
+    def _name_changed(self, scope, name, info) -> bool | None:
+        key = scope, name
+        if key in self.original:
+            before = self.original[key]
+            return None if before is None else before != _identity(info)
+        # 启动前没有查完的目录里，缺少记录不能证明是新名字。
+        return True if self.baseline_complete or scope in self.listed else None
+
+    def _scan(self, parent, parts, patterns) -> bool:
+        recording = patterns is None
+        complete = True
+        scope = _identity(os.fstat(parent))
         with os.scandir(parent) as children:
             for entry in children:
                 if not self.entries:
                     self._warn('/'.join(parts) or '.', f'已达 {self.max_entries} 个目录项上限，后续条目未扫描')
-                    return
+                    return False
                 self.entries -= 1
-                raw = os.fsencode(entry.name)
-                if any(value in raw for value in patterns):
-                    # 名字本身就包含凭据。整体移走该项，不遍历子树或跟随链接。
-                    self._contain(parent, entry.name, '/'.join((*parts, '[已隐藏]')))
-                    continue
-                label = '/'.join(parts) or '.'
+                matched = False
+                if not recording:
+                    raw = os.fsencode(entry.name)
+                    matched = any(value in raw for value in patterns)
+                # 旧项仍可能有待检查的子项或正文，诊断中连同命中的祖先名一起隐藏。
+                display = '[已隐藏]' if recording or matched else ''.join(
+                    c if c.isprintable() else '?' for c in entry.name)
+                path = (*parts, display)
+                label = '/'.join(path)
                 try:
                     info = entry.stat(follow_symlinks=False)
-                    # 改写旧文件不会更新父目录时间，因此不能按目录时间剪枝。
-                    directory = stat.S_ISDIR(info.st_mode)
-                    if not directory and max(info.st_mtime_ns, info.st_ctime_ns) < self.launch_ns:
+                except OSError as exc:
+                    complete = False
+                    if matched:
+                        self.failed.append(f'{label}（errno={exc.errno}）')
+                    else:
+                        if recording:
+                            self.original[scope, entry.name] = None
+                        self._warn(label, f'无法核验目录项，errno={exc.errno}')
+                    continue
+                if recording:
+                    self.original[scope, entry.name] = _identity(info)
+                elif matched:
+                    changed = self._name_changed(scope, entry.name, info)
+                    if changed:
+                        self._contain(parent, entry.name, label, info, matched_name=True)
                         continue
-                    display = ''.join(c if c.isprintable() else '?' for c in entry.name)
-                    path = (*parts, display)
-                    label = '/'.join(path)
-                    if directory:
+                    if changed is None:
+                        self.failed.append(f'{label}（启动前目录项身份未确认）')
+                try:
+                    # 改写旧文件不会更新父目录时间，因此不能按目录时间剪枝。
+                    if stat.S_ISDIR(info.st_mode):
                         if len(path) > 32:
+                            complete = False
                             self._warn(label, '目录超过 32 层')
                             continue
                         child = _openat_directory(parent, entry.name)
                         try:
-                            self._scan(child, path, patterns)
+                            if not self._scan(child, path, patterns):
+                                complete = False
                         finally:
                             os.close(child)
+                    elif recording or max(info.st_mtime_ns, info.st_ctime_ns) < self.launch_ns:
+                        continue
                     elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        self._inspect(parent, entry.name, info, label, patterns)
+                        self._inspect(parent, entry.name, info, label, patterns, matched_name=matched)
                     else:
                         self._warn(label, '链接或非普通文件，未读取')
                 except OSError as exc:
+                    complete = False
                     self._warn(label, f'无法核验文件，{type(exc).__name__} errno={exc.errno}')
+        if recording:
+            self.listed.add(scope)
+        return complete
 
-    def _inspect(self, parent, name, info, label, patterns):
+    def _inspect(self, parent, name, info, label, patterns, *, matched_name):
         fd = _openat_file(parent, name, os.O_RDONLY, 0o600, observed=info)
         try:
             data = os.read(fd, min(info.st_size, self.remaining))
@@ -128,15 +178,12 @@ class DrawerSecretGuard:
                 elif _version(os.fstat(fd)) != _version(info):
                     self._warn(label, '检查期间文件发生变化')
                 return
-            self._contain(parent, name, label, info=info, fd=fd)
+            self._contain(parent, name, label, info, matched_name=matched_name, fd=fd)
         finally:
             os.close(fd)
 
-    def _contain(self, parent, name, label, *, info=None, fd=None):
+    def _contain(self, parent, name, label, info, *, matched_name, fd=None):
         try:
-            matched_name = info is None
-            if matched_name:
-                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             self._isolate(parent, name, info, fd)
             if matched_name:
                 # 目标 inode 正确也不能排除并发写者重建了含凭据的原名。
