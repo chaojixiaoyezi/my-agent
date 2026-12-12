@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -199,12 +200,17 @@ def test_user_config_schema_guides_compact_edits_to_compact_policy(
     tool = UserConfigTool(admin)
     spec = tool.model_spec
     assert "compact 百分比" not in spec.description
+    assert "compact_policy" in spec.description
+    assert "memory_compact_trigger_percent" not in spec.description
     key_desc = spec.input_schema["properties"]["key"]["description"]
-    assert "conversation_history_max_turns" in key_desc
+    assert {"view", "set", "reset"} <= set(re.findall(r"[a-z_]+", key_desc))
     assert "memory_compact_trigger_percent" not in key_desc
-    examples_text = " ".join(spec.hints.examples)
-    assert "conversation_history_max_turns" in examples_text
-    assert "memory_compact_trigger_percent" not in examples_text
+    # 字段说明列出使用配置键的操作，具体键名由可执行示例给出。
+    examples = [json.loads(example) for example in spec.hints.examples]
+    history_view = {"action": "view", "key": "conversation_history_max_turns"}
+    assert history_view in examples
+    assert tool.execute(history_view).ok is True
+    assert "memory_compact_trigger_percent" not in " ".join(spec.hints.examples)
     avoid_text = " ".join(spec.hints.avoid_when)
     assert "compact_policy" in avoid_text
     assert "set_thread" in avoid_text and "set_user" in avoid_text

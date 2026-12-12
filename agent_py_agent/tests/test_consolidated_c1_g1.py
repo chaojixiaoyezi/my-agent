@@ -119,7 +119,7 @@ def test_auto_collection_marks_only_declared_executable_entry(tmp_path, monkeypa
 
 
 def test_model_description_explains_single_mcp_runtime_and_preserves_language_tokens():
-    text = PackageBuildTool.model_spec.description
+    text = PackageBuildTool.model_spec.input_schema["properties"]["declaration"]["description"]
     for token in ("mcp_servers", "root", "pinned_on_enable", "permissions.network", "npx", "uvx",
                   "summary", "capability.description", "capability.keywords", "和用户对话时用的语言",
                   "另一种语言", "中英文", "目录展示", "关键词推荐"):

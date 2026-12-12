@@ -220,8 +220,8 @@ def test_goal_controls_are_visible_without_search_by_default(tmp_path) -> None:
     visible = {spec.name for spec in agent.tools.model_visible_specs()}
     assert {"get_goal", "create_goal", "update_goal"} <= visible
     description = agent.tools.tools["create_goal"].model_spec.description
-    assert "at most one unfinished goal" in description
-    assert "does not create a second executor" in description
+    assert "每个代理只允许一个未完成目标" in description
+    assert "改名不会新增执行者" in description
 
 
 @pytest.mark.parametrize("status", ["active", "complete", "paused", "blocked", "budget_limited", "usage_limited"])
@@ -381,6 +381,10 @@ def test_goal_tool_errors_keep_registered_control_codes(tmp_path) -> None:
     agent._current_run_params = RunParams(task_attributes={})
     missing_context = agent.tools.tools["get_goal"].execute({})
     assert missing_context.error_code == "GOAL_CONTEXT_REQUIRED"
+    assert "原会话" in missing_context.output and missing_context.effect_outcome == "not_started"
+    invalid = agent.tools.tools["update_goal"].execute({})
+    assert invalid.error_code == "TOOL_INVALID_ARGUMENTS" and invalid.effect_outcome == "not_started"
+    assert all(field in invalid.output for field in ("objective", "status", "complete", "blocked"))
 
     agent._current_run_params = RunParams(
         task_id=goal.task_id,
@@ -394,6 +398,7 @@ def test_goal_tool_errors_keep_registered_control_codes(tmp_path) -> None:
     assert missing_goal.reported_error_code == "GOAL_NOT_FOUND"
     assert missing_goal.error_code == "GOAL_NOT_FOUND"
     assert missing_goal.recommended_action == "change_strategy"
+    assert "create_goal" in missing_goal.output and "明确" in missing_goal.output
 
     recreated = agent.conversation_store.goals.create(
         {"thread_id": thread.thread_id, "objective": "仍在进行的目标"}
@@ -402,6 +407,7 @@ def test_goal_tool_errors_keep_registered_control_codes(tmp_path) -> None:
     assert recreated.status == "active"
     assert invalid_create.reported_error_code == "GOAL_STATE_CONFLICT"
     assert invalid_create.error_code == "GOAL_STATE_CONFLICT"
+    assert "get_goal" in invalid_create.output and "update_goal" in invalid_create.output
 
 
 def test_get_goal_without_existing_goal_matches_sample_a_response(tmp_path) -> None:
@@ -564,6 +570,8 @@ def test_stop_named_work_without_kind_fails_closed_on_cross_kind_name_conflict(
 
     assert result.ok is False
     assert result.error_code == "NAMED_WORK_CONFLICT"
+    assert result.effect_outcome == "not_started"
+    assert all(term in result.next_action for term in ("kind", "audit", "goal"))
     assert agent.conversation_store.goals.load(
         thread.thread_id,
         goal_id=goal.goal_id,

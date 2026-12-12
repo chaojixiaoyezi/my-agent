@@ -35,14 +35,20 @@ def test_create_subagents_spec_loads_role_templates_once(monkeypatch):
     spec = tool_specs.build_create_subagents_model_spec()
     assert len(calls) == 1
     assert "{role_template_index}" not in json.dumps(spec.input_schema, ensure_ascii=False)
-    index = role_templates.role_template_index_text()
+    index = "\n".join(
+        f"{role.id} {role.name_zh} {role_templates._capability_tags(role)}"
+        for role in role_templates.load_role_template_store().all()[:12]
+    )
     assert index and any(index in text for text in _strings(spec.input_schema))
 
 
 def test_role_template_index_replacement_matches_per_key_replacement(monkeypatch):
-    monkeypatch.setattr(tool_specs, "role_template_index_text", lambda: "<<INDEX>>")
+    from types import SimpleNamespace
+
+    role = role_templates.load_role_template_store().get("reviewer")
+    monkeypatch.setattr(role_templates, "load_role_template_store", lambda: SimpleNamespace(all=lambda: [role]))
     details = {**tool_specs._CREATE_PARAMETER_DETAILS, "plain": "无占位符"}
-    expected = {key: value.replace("{role_template_index}", "<<INDEX>>") for key, value in details.items()}
+    expected = {key: value.replace("{role_template_index}", "reviewer 独立审核子代理 read_only") for key, value in details.items()}
     assert tool_specs._with_role_template_index(details) == expected
 
 

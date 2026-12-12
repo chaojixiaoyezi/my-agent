@@ -265,11 +265,8 @@ class CompactPolicyTool(BaseTool):
     model_spec = ToolModelSpec(
         name="compact_policy",
         description=(
-            "查询或配置会话级、用户级与管理员全局上下文压缩触发比例（50%–95%）及强制锁定开关。"
-            "action=status 只读返回当前会话解析后的四层压缩比例（admin_forced > thread > user > admin_default）与闲置自动压缩参数；"
-            "action=set_thread / reset_thread 设置或重置当前会话的压缩触发比例（受管理员强制锁约束）；"
-            "action=set_user / reset_user 设置或重置当前本地用户的默认压缩比例；"
-            "action=admin_force / admin_set_user / admin_reset_user / admin_batch_users 仅供本机管理员切换全局强制开关或单改、批量修改受管用户压缩比例。"
+            "status 查上下文压缩比例、来源和闲置设置。set_thread、set_user 设置会话或本人默认比例，reset_thread、reset_user 恢复继承。"
+            "管理员强制优先，其次会话、用户、全局默认。"
         ),
         input_schema={
             "type": "object",
@@ -287,48 +284,48 @@ class CompactPolicyTool(BaseTool):
                         "admin_reset_user",
                         "admin_batch_users",
                     ],
-                    "description": "status 只读查询；set_thread/reset_thread 管理当前会话阈值；set_user/reset_user 管理个人默认阈值；admin_* 仅限管理员治理。",
+                    "description": "admin_force 全局锁定，admin_*_user 单改，admin_batch_users 批量，仅限管理员。",
                 },
                 "trigger_percent": {
                     "type": "integer",
                     "minimum": 50,
                     "maximum": 95,
-                    "description": "目标压缩触发百分比（50–95）。",
+                    "description": "触发百分比。",
                 },
                 "admin_force_enabled": {
                     "type": "boolean",
-                    "description": "action=admin_force 时必填：是否开启管理员全局强制压缩阈值锁定。",
+                    "description": "admin_force 必填，锁定全局比例。",
                 },
                 "target_owner_id": {
                     "type": "string",
-                    "description": "action=admin_set_user / admin_reset_user 时的目标受管用户（如 local/alice 或 alice）。",
+                    "description": "管理员单改的用户，如 local/alice。",
                 },
                 "user_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "action=admin_batch_users 时指定目标受管用户 ID 列表。",
+                    "description": "批量用户编号。",
                 },
                 "all_users": {
                     "type": "boolean",
-                    "description": "action=admin_batch_users 时是否作用于全部受管用户。",
+                    "description": "批量作用全部受管用户。",
                 },
                 "reset": {
                     "type": "boolean",
-                    "description": "action=admin_batch_users 时是否清除用户默认比例以恢复跟随管理员默认。",
+                    "description": "批量恢复继承。",
                 },
                 "force_locked": {
                     "type": "boolean",
-                    "description": "管理员设置单用户或批量用户时可选：是否锁定该用户的压缩比例。",
+                    "description": "管理员锁定用户比例。",
                 },
                 "expected_revision": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "单目标更新时可选 CAS 修订号。",
+                    "description": "单目标修订号。",
                 },
                 "expected_revisions": {
                     "type": "object",
                     "additionalProperties": {"type": "integer", "minimum": 0},
-                    "description": "action=admin_batch_users 时可选的逐用户 CAS 修订号字典（键为用户 ID，值为非负整数）。",
+                    "description": "批量用户编号到修订号的映射。",
                 },
             },
             "required": ["action"],
@@ -349,7 +346,7 @@ class CompactPolicyTool(BaseTool):
                 '{"action":"set_user","trigger_percent":75,"expected_revision":0}',
             ),
             default_deferred=True,
-            deferred_summary="查询或配置多级上下文压缩触发比例与管理员强制开关",
+            deferred_summary="查改会话、用户和全局压缩比例",
         ),
     )
     runtime_policy = ToolRuntimePolicy(

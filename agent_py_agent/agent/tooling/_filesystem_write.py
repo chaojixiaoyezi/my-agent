@@ -188,16 +188,20 @@ class WriteFileTool(FileSystemTool):
         prepare_run_intent_locators(self.workspace_root, fact_roots=self.runtime_fact_roots)
         self.model_spec = ToolModelSpec(
             name=WRITE_FILE_NAME,
-            description=("原子写入或覆盖完整文件；支持文本 content 或二进制 data_base64，缺失父目录会自动创建。"
-                         + ("复制已有脚本、模板或资源时优先原样传入 skill_search 返回的完整 source_ref，不经 content 手抄；三种内容输入互斥，复制不执行。" if self.source_resolver else "")),
+            description=(
+                "原子写文件，自动建父目录。"
+                + ("文本 content、二进制 data_base64 或 skill_search 的完整 source_ref 三选一。"
+                   "复制用 source_ref，仅覆盖，不执行。" if self.source_resolver
+                   else "文本 content 或二进制 data_base64 二选一。")
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
                     **source_properties,
-                    "expected_version": {"type": "string", "description": "基于 read_file 内容修改时，填它返回的 file_version；过期会拒绝覆盖，需重新读取合并。"},
+                    "expected_version": {"type": "string", "description": "改写传 read_file 的 file_version，过期重读合并"},
                     "path": {
                         "type": "string",
-                        "description": "相对工作区的目标文件路径；缺失父目录会自动创建。",
+                        "description": "工作区目标路径",
                     },
                     "content": {
                         "type": "string",
@@ -207,12 +211,12 @@ class WriteFileTool(FileSystemTool):
                     },
                     "data_base64": {
                         "type": "string",
-                        "description": "可选。用于 PDF、XLSX、图片、压缩包等二进制文件；传入后按原始字节写入。",
+                        "description": "二进制内容的 Base64",
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["overwrite", "append"],
-                        "description": "可选，精确值 overwrite 或 append。省略时始终覆盖；只有显式 append 才会原子地保留已有内容并追加到文件末尾。不接受 completed/continue 等别名。",
+                        "description": "默认覆盖，续写须用 append",
                     },
                 },
                 "required": ["path"],

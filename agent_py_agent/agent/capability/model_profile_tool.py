@@ -61,17 +61,9 @@ _EMBEDDING_REFUSALS = {"PARAMETER_BOUNDARY": "TOOL_PERMISSION_DENIED", "EMBEDDIN
 _PROFILE_ID_ACTIONS = frozenset({"select", "set_default", "delete_model", "probe"})
 _PROVIDER_ID_ACTIONS = frozenset({"save_provider", "delete_provider"})
 _DESCRIPTION = (
-    "直接管理当前用户的模型目录（等价于 TUI /model）：list 列出、add 快捷新增（服务商+模型一步保存）、"
-    "save_provider/save_model 保存或编辑、select 切换当前会话模型、set_default 设置新会话默认模型、"
-    "delete_model/delete_provider 删除、probe 连通性测试、discover 读取服务商模型列表（可带未保存的 connection 先看有哪些模型）、"
-    "add_models 按一个连接或已有服务商一次加多个模型、set_shared 把自己的模型开放给其他用户、set_initial 指定其他用户的初始模型"
-    "（后两项只有管理员能用，由宿主校验）、set_embedding 选向量模型并打开语义记忆、disable_embedding 关闭语义记忆"
-    "（用户要求开/关语义记忆时直接调用，用户的要求就是授权，不要再请用户确认或让用户自己去 /model；list 回执的 semantic_memory "
-    "给出当前状态和可选的 embedding 模型 id。管理员身份、本人目录与服务商主机由宿主核对，只有回执 needs_user_choice 时才请用户"
-    "自己在 /model → 选择模型 → 向量模型 里选；保存后重启 Gateway 生效。会把当前向量模型挪到别的服务商主机的修改——改它的服务商地址、"
-    "把它挪到别的服务商、删掉它——也回 needs_user_choice，请用户自己在 /model 里改）。"
-    "用户说“帮我加/换/改/删模型或服务商”“默认模型改成 X”“测一下这个模型能不能用”时直接调用，不要让用户自己去 /model 填表。"
-    "密钥只作为参数传一次；回执和你的回复都不得复述密钥。delete_provider 会经统一危险动作审批门。"
+    "主会话管理模型。list 取编号，select 切本会话，set_default 设新会话默认。discover 列远端模型，probe 实测连接。"
+    "add 快捷新增，save_provider/save_model 保存，delete_provider 须审批。密钥只传一次，禁止复述。"
+    "共享、初始和语义记忆设置仅限管理员。向量模型取 semantic_memory.choices，变更后重启生效，needs_user_choice 时请用户决定。"
 )
 _USE_CASES = (
     "用户给出模型名、接口地址和密钥要求加模型 → action=add（缺上下文窗口先问用户或用 discover 读取）",
@@ -99,109 +91,103 @@ _EXAMPLES = (
     '{"action":"set_embedding","profile_id":"embedding-profile-id-from-list"}',
 )
 _PARAMETERS = {
-    "action": "必填。" + "/".join(_ACTIONS) + "。",
+    "action": "按所选动作填对应参数。",
     "profile_id": (
-        "select/set_default/delete_model/probe/set_embedding 必填，save_model 编辑已有模型时必填；只能用 list 返回的精确 id，"
-        "select/set_default 还可用 default 表示显式部署配置。add/save_model 新建时省略，由系统生成。"
+        "取 list 返回的模型编号，选择、删除、测试、共享、设初始或向量模型和编辑模型时用。"
+        "select、set_default 也可填 default。新建省略。"
     ),
-    "provider_id": "save_provider/delete_provider/discover 必填，save_model 新建时必填；1 至 96 个字母、数字、点、横线或下划线。",
+    "provider_id": "保存或删除服务商必填，1–96 位字母、数字或 ._-。",
     "provider": (
-        "save_provider 必填。display_name/api_base/api_key/enabled/capabilities/custom_headers/session_header；"
-        "编辑时 api_key 留空表示保留原密钥。"
+        "save_provider 必填。编辑时密钥留空保留原值。"
     ),
     "profile": (
-        "add/save_model 必填。add 填 model_name/model_backend/api_base/api_key/model_context_window_tokens（可选 capability、temperature、top_p）；"
-        "save_model 填 model_name/model_backend/model_context_window_tokens（provider_id 可放这里或顶层）。"
-        "可选 reasoning_control 声明思考控制方式：auto/effort/budget/chat_template/none，决定智能程度（/effort）怎样发送。"
-        "可选 structured_output 声明结构化输出方式：auto/native/json_object（json_object 只适用于 OpenAI 兼容接口），"
-        "决定记忆整理等后台结构化调用用哪种输出格式。"
+        "add 或 save_model 填模型名、协议和窗口。add 另填地址与密钥，save_model 关联 provider_id。"
     ),
-    "editing": "save_provider/save_model 修改已存在记录时必须为 true；新建时省略。",
+    "editing": "编辑已有档案必须为 true。",
     "connection": (
-        "discover/add_models 用：一个未保存的连接 {model_backend, api_base, api_key, 可选 custom_headers/session_header/display_name}；"
-        "地址、密钥、请求头与会话头都相同时复用已有服务商。与 provider_id 二选一。"
+        "discover、add_models 用临时连接或 provider_id，二选一。"
+        "临时连接填协议、地址和密钥。"
     ),
     "models": (
-        "add_models 必填：[{model_name, model_context_window_tokens, 可选 reasoning_levels}]，一次最多 200 个；"
-        "同一服务商下已有的同名模型不重复添加。"
+        "add_models 必填。同服务商同名模型不重复添加。"
     ),
-    "model_backend": "add_models 对已有服务商（provider_id）添加时必填：接口类型。",
-    "enabled": "set_shared 必填：true 开放共享，false 撤销。",
+    "model_backend": "add_models 用已有服务商时必填。",
+    "enabled": "set_shared 开放或撤销共享。",
 }
 _PROVIDER_SCHEMA = {
     "type": "object",
     "properties": {
-        "display_name": {"type": "string", "description": "服务商显示名称（如 MiniMax 主号）。"},
-        "api_base": {"type": "string", "description": "服务商接口根地址（HTTPS/HTTP URL）。"},
-        "api_key": {"type": "string", "description": "服务商调用密钥；编辑已有服务商时留空表示保留原密钥。"},
-        "enabled": {"type": "boolean", "description": "是否启用该服务商。"},
+        "display_name": {"type": "string", "description": "显示名。"},
+        "api_base": {"type": "string", "description": "接口根地址。"},
+        "api_key": {"type": "string", "description": "密钥，编辑时留空保留。"},
+        "enabled": {"type": "boolean", "description": "启用服务商。"},
         "capabilities": {
             "type": "array",
             "items": {"type": "string", "enum": sorted(CAPABILITIES)},
-            "description": "服务商支持的模型用途列表（agentic、decision、embedding）。",
+            "description": "支持的模型用途。",
         },
-        "custom_headers": {"type": "object", "description": "附加到该服务商请求的可选自定义 HTTP 请求头字典。"},
-        "session_header": {"type": "string", "description": "可选会话粘性请求头名称。"},
+        "custom_headers": {"type": "object", "description": "自定义请求头。"},
+        "session_header": {"type": "string", "description": "会话粘性请求头名。"},
     },
     "additionalProperties": False,
 }
 _PROFILE_SCHEMA = {
     "type": "object",
     "properties": {
-        "provider_id": {"type": "string", "description": "所属已保存服务商 ID（save_model 时可填在此处或顶层）。"},
-        "model_name": {"type": "string", "description": "服务商侧真实模型名称（无需出现在 discover 列表中）。"},
+        "provider_id": {"type": "string", "description": "服务商编号，或填顶层。"},
+        "model_name": {"type": "string", "description": "真实模型名。"},
         "model_backend": {
             "type": "string",
             "enum": sorted(BACKENDS),
-            "description": "接口协议类型枚举（如 openai_compatible、anthropic_compatible 等）。",
+            "description": "接口协议。",
         },
-        "api_base": {"type": "string", "description": "action=add 快捷新建时的服务商接口根地址。"},
-        "api_key": {"type": "string", "description": "action=add 快捷新建时的接口调用密钥（仅传入一次，回执不回显）。"},
+        "api_base": {"type": "string", "description": "add 接口根地址。"},
+        "api_key": {"type": "string", "description": "add 密钥。"},
         "model_context_window_tokens": {
             "type": "integer",
             "minimum": 4096,
-            "description": "模型上下文窗口总 token 数（整数，至少 4096）。",
+            "description": "上下文 token 总数。",
         },
         "capability": {
             "type": "string",
             "enum": sorted(CAPABILITIES),
-            "description": "模型档案用途（agentic 对话主模型、decision 决策模型、embedding 向量模型）。",
+            "description": "对话、决策或向量。",
         },
-        "enabled": {"type": "boolean", "description": "是否启用该模型档案。"},
-        "temperature": {"type": "number", "description": "可选采样温度参数。"},
-        "top_p": {"type": "number", "description": "可选核采样 top_p 参数。"},
+        "enabled": {"type": "boolean", "description": "启用模型。"},
+        "temperature": {"type": "number", "description": "采样温度。"},
+        "top_p": {"type": "number", "description": "核采样概率。"},
         "model_queue_wait_seconds": {
             "type": "integer",
             "minimum": 0,
-            "description": "可选并发排队最长等待秒数（非负整数）。",
+            "description": "排队上限秒数。",
         },
         "usage_tags": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "可选模型用途标签字符串数组。",
+            "description": "用途标签。",
         },
         "input_modalities": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "可选支持输入模态列表（如 text、image）。",
+            "description": "输入模态，如 text、image。",
         },
         # 服务商声明的思考档位（如 low/medium/high/xhigh/max）；Responses 接口用它对应 /effort 档位。
         "reasoning_levels": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "服务商支持的思考强度档位列表（如 low、medium、high、xhigh、max）。",
+            "description": "可用思考档位。",
         },
         # 思考控制方式；取值与 backends/reasoning_control.REASONING_CONTROLS 一致，缺省 auto。
         "reasoning_control": {
             "type": "string",
             "enum": list(REASONING_CONTROLS),
-            "description": "思考控制发送方式（auto/effort/budget/chat_template/none，默认 auto）。",
+            "description": "思考控制方式，默认 auto。",
         },
         # 结构化输出方式；取值与 backends/structured_output_mode.STRUCTURED_OUTPUT_MODES 一致，缺省 auto。
         "structured_output": {
             "type": "string",
             "enum": list(STRUCTURED_OUTPUT_MODES),
-            "description": "结构化输出格式策略（auto/native/json_object，默认 auto）。",
+            "description": "输出格式，json_object 限 OpenAI 兼容接口。",
         },
     },
     "additionalProperties": False,
@@ -212,13 +198,13 @@ _CONNECTION_SCHEMA = {
         "model_backend": {
             "type": "string",
             "enum": sorted(BACKENDS),
-            "description": "未保存临时连接的接口协议类型。",
+            "description": "接口协议。",
         },
-        "api_base": {"type": "string", "description": "未保存临时连接的接口根地址。"},
-        "api_key": {"type": "string", "description": "未保存临时连接的调用密钥（仅本次发现或批量添加使用）。"},
-        "custom_headers": {"type": "object", "description": "未保存临时连接的可选自定义 HTTP 请求头字典。"},
-        "session_header": {"type": "string", "description": "未保存临时连接的可选会话粘性请求头名称。"},
-        "display_name": {"type": "string", "description": "add_models 自动创建服务商时使用的可选显示名称。"},
+        "api_base": {"type": "string", "description": "接口根地址。"},
+        "api_key": {"type": "string", "description": "连接密钥。"},
+        "custom_headers": {"type": "object", "description": "自定义请求头。"},
+        "session_header": {"type": "string", "description": "会话粘性请求头名。"},
+        "display_name": {"type": "string", "description": "新服务商显示名。"},
     },
     "additionalProperties": False,
 }
@@ -228,16 +214,16 @@ _MODELS_SCHEMA = {
     "items": {
         "type": "object",
         "properties": {
-            "model_name": {"type": "string", "description": "要批量添加的模型名称。"},
+            "model_name": {"type": "string", "description": "模型名。"},
             "model_context_window_tokens": {
                 "type": "integer",
                 "minimum": 4096,
-                "description": "该模型的上下文窗口总 token 数（整数，至少 4096）。",
+                "description": "上下文 token 总数。",
             },
             "reasoning_levels": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "该模型可选支持的思考强度档位列表。",
+                "description": "可用思考档位。",
             },
         },
         "required": ["model_name", "model_context_window_tokens"],
@@ -303,7 +289,7 @@ def build_manage_models_model_spec() -> ToolModelSpec:
             keywords=_KEYWORDS,
             examples=_EXAMPLES,
             default_deferred=True,
-            deferred_summary="新增、切换、删除或测试模型与服务商，含语义记忆的向量模型（等同 /model）",
+            deferred_summary="管理和测试模型、服务商及语义记忆向量模型",
         ),
     )
 

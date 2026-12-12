@@ -40,15 +40,12 @@ class StopNamedWorkTool(BaseTool):
 
     model_spec = ToolModelSpec(
         name="stop_named_work",
-        description=(
-            "Stop or cancel one exact user-named persistent Audit or Goal in the current conversation. "
-            "Use it when the user explicitly names the work to stop; it does not stop the foreground reply."
-        ),
+        description="仅在用户明确点名时停止本会话的审计或持续目标。停止目标会删除该目标，保留当前回复。",
         input_schema={
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["audit", "goal"], "description": "Optional persistent work kind."},
-                "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Exact user-visible work name."},
+                "kind": {"type": "string", "enum": ["audit", "goal"], "description": "同名时指定类型。"},
+                "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "工作全名。"},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -56,16 +53,16 @@ class StopNamedWorkTool(BaseTool):
         hints=ToolModelHints(
             category="conversation",
             use_cases=(
-                "The user explicitly asks to stop or cancel an exact named Goal",
+                "用户点名停止审计或持续目标",
                 "用户说停止某个已命名的长期目标",
             ),
             avoid_when=(
-                "The user asks to stop only the current reply",
-                "The user did not identify an exact persistent work name",
+                "只停止当前回复",
+                "未点名",
             ),
             keywords=("stop named goal", "cancel persistent work", "取消命名目标"),
             default_deferred=True,
-            deferred_summary="停止或取消当前会话里点名的一个持续目标",
+            deferred_summary="按名称停止本会话审计或目标",
         ),
     )
     runtime_policy = ToolRuntimePolicy(
@@ -600,6 +597,13 @@ def _tool_result(
     name: str,
     error_code: str = "",
 ) -> ToolHandlerOutcome:
+    next_action = {
+        "CONVERSATION_CONTEXT_REQUIRED": "缺少会话身份，请在原会话中操作。",
+        "TOOL_INVALID_ARGUMENTS": "请提供完整 name，kind 只支持 audit 或 goal。",
+        "NAMED_WORK_NOT_FOUND": "当前会话未找到同名未结束工作。请核对名称和类型。",
+        "NAMED_WORK_CONFLICT": "目标不唯一或已变化。请核对名称并指定 kind 为 audit 或 goal，仍有重名时勿猜。",
+        "CONVERSATION_TASK_STATE_UNAVAILABLE": "无法确认任务状态，请先核对目标和执行情况，勿重复停止。",
+    }.get(error_code, "")
     return ToolHandlerOutcome(
         "stop_named_work",
         ok,
@@ -613,6 +617,10 @@ def _tool_result(
             ensure_ascii=False,
         ),
         error_code=error_code,
+        next_action=next_action,
+        effect_outcome="not_started" if error_code in {
+            "CONVERSATION_CONTEXT_REQUIRED", "TOOL_INVALID_ARGUMENTS", "NAMED_WORK_NOT_FOUND", "NAMED_WORK_CONFLICT",
+        } else "",
     )
 
 

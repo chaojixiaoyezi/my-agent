@@ -152,6 +152,7 @@ def test_cancel_queued_task_withdraws_body_from_target_queue(tmp_path) -> None:
     assert outcome.ok
     assert payload["status"] == "cancelled"
     assert payload["withdrawn_from_queue"] is True
+    assert "withdrawn_from_queue" in CancelSessionTaskTool(agent).model_spec.description
     assert "不会再被执行" in payload["message"]
     # 撤销是真的：注入层已经取不到这条正文，回执为 rejected。
     assert agent.conversation_store.guidance.pending("thread", _TARGET_THREAD_ID) == []
@@ -217,6 +218,7 @@ def test_cancel_unconfirmed_stop_never_claims_stopped(tmp_path, monkeypatch) -> 
     payload = json.loads(outcome.output)
     assert payload["status"] == "cancelled"
     assert payload["stop_confirmed"] is False
+    assert "stop_confirmed" in CancelSessionTaskTool(agent).model_spec.description
     assert "尚未确认" in payload["message"]
     assert "已停止" not in payload["message"]
 

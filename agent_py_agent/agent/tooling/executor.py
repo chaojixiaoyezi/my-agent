@@ -38,6 +38,7 @@ from ..runtime_db.managed_operation_store import (
 )
 from ..runtime_db.operations import RuntimeStopFenced
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
+from . import tool_aliases
 from .action_policy import ActionDecision, ActionPolicy, ActionPolicyRequest
 from .delegated_scope import (
     delegated_read_only_scope,
@@ -739,6 +740,24 @@ def _missing_snapshot_runtime_decision(
     snapshot: ToolRuntimeSnapshot,
     tool_name: str,
 ) -> ActionDecision:
+    redirect = tool_aliases.resolve_tool_redirect(snapshot, tool_name)
+    if redirect is not None:
+        return ActionDecision(
+            "deny",
+            ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",),
+            {
+                "failure_stage": "authorization",
+                "reported_error_code": "TOOL_RETIRED_REDIRECT",
+                "unavailable_reason": f"{redirect.message}。本次未执行。",
+                "error_details": {
+                    "retired_tool": tool_name,
+                    "target_tool": redirect.spec.name,
+                    "action": redirect.action,
+                    "allowed_parameters": list(redirect.parameters[:32]),
+                },
+                "next_action": redirect.next_action,
+            },
+        )
     if tool_name == "workflows":
         msg = "工作流已去掉：请把步骤写进监控的那段话，不用动脑子的步骤用固定脚本 (scripts) 完成。"
         return ActionDecision(
@@ -752,6 +771,9 @@ def _missing_snapshot_runtime_decision(
             },
         )
     failures = {u_name: (u_code, u_reason) for u_name, u_code, u_reason in snapshot.unavailable_tools}
+    if tool_name in tool_aliases.RENAMED_TOOLS:
+        # 已知旧名的目标不在可见范围时，不能再用近似拼写建议泄露目标。
+        failures.setdefault(tool_name, ("TOOL_UNAVAILABLE", "旧名已停用，本轮没有可用的替代工具或动作。本次未执行。"))
     if tool_name in failures:
         u_code, u_reason = failures[tool_name]
         code_text = str(u_code or "TOOL_UNAVAILABLE").strip() or "TOOL_UNAVAILABLE"

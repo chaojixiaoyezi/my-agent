@@ -1135,16 +1135,9 @@ def _build_shell_tool_model_spec(
     return ToolModelSpec(
         name="run_command",
         description=(
-            "Execute one shell command in the workspace. For a server or other persistent "
-            "process or a command expected to take tens of seconds, pass run_in_background=true; keep the command itself in foreground "
-            "form; shell '&' backgrounding is rejected because it cannot return a managed session. "
-            "The tool already returns the final exit code; do not append '; echo $?' or another "
-            "always-successful command because that masks an earlier failure. Long output is already "
-            "truncated for you, so run tests and checks on their own (&& chains are fine) instead of piping "
-            "them into tail/head or joining them with ';': otherwise the exit code is not theirs and the run "
-            "is not recorded as verification evidence."
-            " 查找本地文本或文件名优先使用 search_text / find_files；不要在 ~/.my-agent 或 owner_home 根执行"
-            "未排除运行归档的 grep -r / rg / find。可识别的宽根只读搜索最多运行 15 秒，超时后应缩小范围。"
+            "在授权目录执行命令，交互用 terminal_session。长任务设 run_in_background=true，禁用 &。"
+            "已启动凭 session_id 用 process_session 续查，勿重启。凭据仅限前台，勿写明文。"
+            "搜索用 search_text 或 find_files，勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫归档，宽根搜索限 15 秒。"
         ),
         input_schema={
             "type": "object",
@@ -1152,54 +1145,41 @@ def _build_shell_tool_model_spec(
                 "command": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Required shell command string, for example 'ls -la' or 'python build.py'.",
+                    "description": "前台写法，已返回退出码。测试单跑或用 &&，勿接 tail 或 echo 掩盖失败",
                 },
                 "timeout": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": f"Timeout in seconds; default {default_timeout}.",
+                    "description": f"超时秒数，默认 {default_timeout}",
                 },
                 "working_dir": {
                     "type": "string",
-                    "description": "Execution directory; defaults to this run's trusted effective cwd and must obey workspace access policy.",
+                    "description": "默认本轮工作目录",
                 },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": (
-                        "When true, start a managed background command and briefly observe startup. "
-                        "If it remains alive, promptly return status=started plus session_id/output_file; do not start the same command again. "
-                        "if it exits immediately, return status=exited plus exit_code/output_tail."
-                    ),
+                    "description": "托管后台运行。started 续查，exited 看 exit_code 和 output_tail",
                 },
                 "background_hours": {
                     "type": "number",
                     "exclusiveMinimum": 0,
                     "maximum": BACKGROUND_MAX_HOURS,
-                    "description": (
-                        f"Only with run_in_background=true. The host stops the background command after this many hours "
-                        f"(default {BACKGROUND_DEFAULT_HOURS}), so nothing keeps running after the user has moved on; the start "
-                        f"result says when. Pass a larger value (max {BACKGROUND_MAX_HOURS}) only when the user explicitly wants "
-                        "it kept running longer, e.g. a service they will use for days."
-                    ),
+                    "description": f"后台到时停止，默认 {BACKGROUND_DEFAULT_HOURS} 小时，仅按用户明确要求延长",
                 },
                 "background_listen_scope": {
                     "type": "string",
                     "enum": list(LISTEN_SCOPES),
-                    "description": (
-                        "Only with run_in_background=true. loopback (default): the service may listen on 127.0.0.1/::1 "
-                        "only; the host recycles it if it binds a LAN address. lan: the user asked to expose the service to "
-                        "the local network; the first such call asks the user once and can be remembered for this owner."
-                    ),
+                    "description": "后台默认仅回环，越界会回收。用户明确要局域网访问才选 lan，首次须确认",
                 },
                 "credential_ref": {
                     "type": "string",
                     "pattern": "^cred_[0-9a-f]{32}$",
-                    "description": "同步脚本读 MY_AGENT_CREDENTIAL_FILE；工具参数只填宿主引用。",
+                    "description": "宿主引用，和 credential_target 二选一，脚本读 MY_AGENT_CREDENTIAL_FILE",
                 },
                 "credential_target": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "目标系统URL或别名；每次从本空间凭据池解析并注入 MY_AGENT_CREDENTIAL_FILE，缺失即失败。",
+                    "description": "本空间系统 URL 或别名，缺凭据即拒绝",
                 },
             },
             "required": ["command"],

@@ -223,15 +223,11 @@ def _failure(
 def build_list_owner_sessions_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=LIST_OWNER_SESSIONS_TOOL,
-        description=(
-            "列出本 owner 的会话清单：thread_id、状态、最近活动时间（Unix 秒）、渠道、是否你当前所在会话，"
-            "以及能对它用的发送类型 allowed_kinds（message / task）。只读，不含任何会话正文或标题。"
-            "is_current=true 的是你自己的会话，不要把它当作发送目标。"
-        ),
+        description="只读本人会话编号和状态，不含正文或标题。按 allowed_kinds 选消息或任务目标，排除 is_current。",
         input_schema={
             "type": "object",
             "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": _LIST_SESSIONS_MAX_COUNT,
-                                     "description": f"最多返回几条，按最近活动倒序，默认 {_LIST_SESSIONS_DEFAULT_COUNT}。"}},
+                                     "description": f"按最近活动倒序，默认 {_LIST_SESSIONS_DEFAULT_COUNT}。"}},
             "additionalProperties": False,
         },
         hints=ToolModelHints(
@@ -240,7 +236,7 @@ def build_list_owner_sessions_model_spec() -> ToolModelSpec:
             avoid_when=("要看会话里的具体内容（本工具不返回正文）",),
             keywords=("会话列表", "其他会话", "list sessions", "thread id"),
             default_deferred=True,
-            deferred_summary="列出本人可发消息或派活的会话",
+            deferred_summary="查本人会话及可发送类型",
             examples=('{"tool":"list_owner_sessions"}', '{"tool":"list_owner_sessions","limit":5}'),
         ),
     )

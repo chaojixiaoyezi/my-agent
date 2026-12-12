@@ -44,7 +44,7 @@ PROC_ROOT = Path('/proc')
 TOOL_NAME = 'runtime_governance'
 WRITES = ('set_maintenance_lock', 'clear_maintenance_lock', 'terminate_orphan', 'configure_watchdog_service', 'reconcile_apply',
           'quarantined_wakes_dismiss', 'quarantined_wakes_replay', 'settle_stale_attempts')
-DENIED = 'PERMISSION_DENIED: Watchdog and runtime control actions require admin identity and explicit admin_authorized=True.'
+DENIED = 'PERMISSION_DENIED：仅管理员主会话可操作。写入前须取得管理员明确同意，并传 admin_authorized=true。'
 MARKER = '.my-agent-private-install.json'
 DEFAULT_UNIT = 'my-agent-gw-supervisor.service'
 SERVICE_FILES = ('gateway.pid', 'gateway_state.json', 'gateway_heartbeat.json', 'adapter.pid', 'adapter_state.json',
@@ -123,14 +123,14 @@ def _exempt_cursor(value):
 # LLM: 所有公开字段走工作流共用的递归脱敏；宿主结果使用现有ToolHandlerOutcome，不引入平行ToolResult协议。
 #   唯一例外是通过文法核验的next_cursor（见 _exempt_cursor），否则第二页永远验不过绑定摘要。
 # 函数用途: 生成结构化治理回执和明确失败状态。
-def _reply(data, error='', *, effect='not_started'):
+def _reply(data, error='', *, effect='not_started', next_action=''):
     cursor = _exempt_cursor(data.get('next_cursor')) if isinstance(data, dict) else None
     data = redact_bearer_values(data)
     if cursor is not None:
         data['next_cursor'] = cursor
     return ToolHandlerOutcome(TOOL_NAME, not error, json.dumps(data, ensure_ascii=False),
                               error_code='ADMIN_CONTROL_DENIED' if error == 'PERMISSION_DENIED' else error, reported_error_code=error,
-                              effect_outcome=effect if error else '', result_envelope={TOOL_NAME: data})
+                              effect_outcome=effect if error else '', next_action=next_action, result_envelope={TOOL_NAME: data})
 
 
 # LLM: 单元名称只能是一个.service文件名，既用于systemctl参数也用于写入，不能注入路径或systemd指令。
@@ -331,7 +331,7 @@ def _owner_view(agent, owner_id, *, writable):
 class RuntimeGovernanceTool(BaseTool):
     model_spec = ToolModelSpec(
         TOOL_NAME,
-        '管理员运行治理：只读查看看门狗/版本/未受管进程、对账预览与隔离唤醒预览；写动作须管理员与 admin_authorized=true。已核验的前台全权限主代理免逐次审批，其余沿宿主审批。',
+        "管理员查运行状态、对账预览与隔离唤醒预览。写入须明确授权并传 admin_authorized=true，审批由宿主核验。",
         {
             'type': 'object',
             'properties': {
@@ -339,56 +339,49 @@ class RuntimeGovernanceTool(BaseTool):
                     'type': 'string',
                     'enum': ['status', 'reconcile_preview', 'quarantined_wakes_preview', *WRITES],
                     'description': (
-                        '只读动作：status（看门狗、版本与未受管进程）、reconcile_preview（对账预览；传 cursor=next_cursor 续页，'
-                        '传 run_ids 从能力阶段开始）、quarantined_wakes_preview（隔离唤醒预览）；本 owner 无需 admin_authorized，'
-                        '传 owner_id 查其他 owner 须本机管理员前台。'
-                        '写动作须管理员与 admin_authorized=true：set_maintenance_lock、clear_maintenance_lock、'
-                        'terminate_orphan、configure_watchdog_service，以及须本机管理员前台的 reconcile_apply、'
-                        'quarantined_wakes_dismiss、quarantined_wakes_replay、settle_stale_attempts（结清本 owner 长期未确认的'
-                        '悬挂运行、资源锁与定时取消；跨 owner 只接受一条已限次结案的清理记录，须同时提供 owner_id 与 run_ids。'
-                        '结清的轮次记为结果未确认、不重做；先把要结清的内容告诉管理员并取得同意）。'
+                        "只读 status、reconcile_preview、quarantined_wakes_preview。维护用 set_maintenance_lock、clear_maintenance_lock、"
+                        "terminate_orphan、configure_watchdog_service。仅管理员前台可 reconcile_apply、quarantined_wakes_dismiss、"
+                        "quarantined_wakes_replay、settle_stale_attempts。结清悬挂运行或取消前说明范围征得同意，结果未确认且不重做。"
                     ),
                 },
-                'cursor': {'type': 'string', 'maxLength': 8192, 'description': '上一页 next_cursor；首次使用空字符串，绑定当前 owner 与过滤。'},
-                'limit': {'type': 'integer', 'minimum': 1, 'description': '对账或唤醒预览的分页条目数；不传使用 retention_scan_slice_entries。'},
+                'cursor': {'type': 'string', 'maxLength': 8192, 'description': "同条件续传 next_cursor。"},
+                'limit': {'type': 'integer', 'minimum': 1, 'description': "预览页条数。"},
                 'run_ids': {'type': 'array', 'items': {'type': 'string', 'minLength': 1},
-                            'description': '对账预览的准确子代理编号，或跨 owner 确认时的一条准确调度轮次编号。'},
+                            'description': "对账用子代理编号，跨用户结清限一条已限次结案的轮次。"},
                 'older_than_days': {
                     'type': 'number', 'minimum': 0, 'default': 1.0,
-                    'description': '本 owner 的 settle_stale_attempts，或未传 limit、cursor、run_ids 的 reconcile_apply，'
-                                   '按此历史年龄（天，默认 1.0；0 表示不按年龄过滤）结清。仍须核验进程及租约。',
+                    'description': "按天过滤，0 不限。仅本人结清或未传 limit、cursor、run_ids 的 reconcile_apply。",
                 },
                 'owner_id': {'type': 'string', 'minLength': 1, 'maxLength': 300,
-                             'description': '可选目标 owner（如 local/main、providers/feishu/users/<id>、providers/feishu/groups/<id>）；'
-                                            '仅本机管理员前台可用，跨 owner 对账只处理执行账。'},
+                             'description': "跨用户限管理员前台，须规范 ID。对账仅执行账，结清须带 run_ids。"},
                 'wake_signal_ids': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'items': {'type': 'string', 'minLength': 1},
-                                    'description': 'quarantined_wakes_dismiss / quarantined_wakes_replay 的准确唤醒编号。'},
+                                    'description': "忽略或重放的准确唤醒编号。"},
                 'admin_authorized': {
                     'type': 'boolean',
-                    'description': '管理员明确授权本次控制动作；宿主独立核验身份、前台和权限模式。',
+                    'description': "管理员已明确同意本次操作。",
                 },
                 'reason': {
                     'type': 'string',
                     'minLength': 1,
                     'maxLength': 1000,
-                    'description': '设置维护锁等治理动作的原因说明（1–1000 字符）。',
+                    'description': "维护原因。",
                 },
                 'ttl_seconds': {
                     'type': 'integer',
                     'minimum': 1,
                     'maximum': 604800,
                     'default': 1800,
-                    'description': 'action=set_maintenance_lock 时维护锁的有效秒数（1–604800，默认 1800）。',
+                    'description': "维护锁有效秒数。",
                 },
                 'target_pid': {
                     'type': 'integer',
                     'minimum': 2,
-                    'description': 'action=terminate_orphan 时要终止的本发行非交互未受管进程 PID（>=2）。',
+                    'description': "本发行非交互孤儿进程 PID。",
                 },
                 'unit_name': {
                     'type': 'string',
                     'default': DEFAULT_UNIT,
-                    'description': 'action=configure_watchdog_service 时的单段安全 .service 单元名，默认 my-agent-gw-supervisor.service。',
+                    'description': "看门狗单段 .service 名。",
                 },
             },
             'required': ['action'],
@@ -416,7 +409,7 @@ class RuntimeGovernanceTool(BaseTool):
                 '{"action":"settle_stale_attempts","admin_authorized":true,"older_than_days":0}',
             ),
             default_deferred=True,
-            deferred_summary='管理员运行治理：三层看门狗、维护锁与准确孤儿清理，不限制普通脚本',
+            deferred_summary='查询看门狗、对账、维护和结清悬挂运行',
         ),
     )
     runtime_policy = ToolRuntimePolicy(
@@ -480,8 +473,18 @@ class RuntimeGovernanceTool(BaseTool):
         action = params.get('action') if isinstance(params, dict) else None
         if action in WRITES and (not self._admin() or params.get('admin_authorized') is not True):
             return _reply({'error': DENIED}, 'PERMISSION_DENIED')
-        if not validate_tool_input(params, self.model_spec.input_schema).ok:
-            return _reply({'error': '参数不符合治理工具Schema'}, 'TOOL_INVALID_ARGUMENTS')
+        schema = self.model_spec.input_schema
+        validation = validate_tool_input(params, schema)
+        if not validation.ok:
+            issue = validation.issues[0]
+            if issue.keyword == 'additionalProperties':
+                return _reply({'error': '含未声明的治理参数。'}, 'TOOL_INVALID_ARGUMENTS',
+                              next_action='请移除多余参数，仅可使用 ' + '、'.join(schema['properties']) + '。')
+            expected = json.dumps(issue.expected, ensure_ascii=False)
+            correction = (f'请补充必填参数 {issue.path}，只查状态用 {self.model_spec.hints.examples[0]}。'
+                          if issue.keyword == 'required' else f'请按 {issue.keyword}={expected} 修正 {issue.path} 后重试。')
+            return _reply({'error': f'{issue.path} 不符合 {issue.keyword} 约束。', 'issues': [issue.to_dict()]},
+                          'TOOL_INVALID_ARGUMENTS', next_action=correction)
         try:
             if action == 'settle_stale_attempts':
                 return self._settle_stale_attempts(params)

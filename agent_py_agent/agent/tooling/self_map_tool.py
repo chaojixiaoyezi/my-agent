@@ -56,29 +56,37 @@ class SelfMapResponseTooLarge(ValueError):
     pass
 
 
+class _QueryError(ValueError):
+    """只公开本工具定义的参数提示，避免回显目录来源抛出的异常。"""
+
+    def __init__(self, reason: str, next_action: str):
+        super().__init__(reason)
+        self.next_action = next_action
+
+
 # LLM: provider 由 composition root 注入；handler 不保存库存、原始对象或 loaded，每调用只做临时投影。
 # 类用途: 为主会话提供常驻的统一自我目录入口。
 class SelfMapTool(BaseTool):
     _base_spec = ToolModelSpec(
-        name="self_map", description="查询自己的目录、工具、能力、模型、权限和工作状态；business 分块介绍业务空间与后台代理内置工具。无参数总览，section 分块，cursor 翻页。",
+        name="self_map", description="只读本人能力、目录、权限、模型和工作状态。无参总览，按 section 查详情，目录不授予权限。",
         input_schema={"type": "object", "properties": {
             "section": {
                 "type": "string",
-                "description": "可选。目录分块编号（枚举见当前注册声明，如 tools、skills 等；省略时返回全部分块总览）。",
+                "description": "分块编号。",
             },
             "item": {
                 "type": "string",
-                "description": "可选。指定分块内条目的精确稳定 ID（来自列表页返回行），读取单条完整详情；须同时传 section，且不可与 cursor/limit 同传。",
+                "description": "分块内的精确 ID，与翻页参数互斥。",
             },
             "cursor": {
                 "type": "string",
-                "description": "可选。上一页返回的 base64url 分页游标 next_cursor（绑定来源快照指纹，快照变化返回 SELF_MAP_CURSOR_STALE）；须同时传原 section。",
+                "description": "同一分块用 next_cursor。",
             },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100,
-                "description": "可选。单页最大返回条数（1-100 整数）；显式传入时返回展开详情页，省略时按默认紧凑列式页返回。",
+                "description": "指定条数看详细页，省略看紧凑列表。",
             },
         }, "additionalProperties": False},
         hints=ToolModelHints(
@@ -134,8 +142,11 @@ class SelfMapTool(BaseTool):
             return _outcome(False, {"error": "当前输出预算无法容纳最小目录回执，请调整预览预算或查询精确条目。"}, "SELF_MAP_RESPONSE_TOO_LARGE")
         except SelfMapCursorStale:
             return _outcome(False, {"error": "来源快照已变化，请重读本分块。", "next_read": next_read("self_map", {"section": params["section"]})}, "SELF_MAP_CURSOR_STALE")
+        except _QueryError as exc:
+            return _outcome(False, {"error": str(exc)}, "TOOL_INVALID_ARGUMENTS", next_action=exc.next_action)
         except ValueError:
-            return _outcome(False, {"error": "section/item/cursor/limit 参数无效。"}, "TOOL_INVALID_ARGUMENTS")
+            return _outcome(False, {"error": "无法解析当前目录投影。"}, "TOOL_INVALID_ARGUMENTS",
+                            next_action="请无参重读总览，再按返回的 next_read 查询。")
         return _outcome(True, payload)
 
     # LLM: 总览只读overview声明，专项按完整登记寻址；保留真实归档预算、原分页和详情权限，不复制编号枚举。
@@ -155,7 +166,7 @@ class SelfMapTool(BaseTool):
         if params.get("item"):
             item = next((row for row in projection.items if row["id"] == params["item"]), None)
             if item is None:
-                raise ValueError("unknown item")
+                raise _QueryError("当前分块未找到该 item。", "去掉 item 重读分块，复制列表中的精确编号。")
             return {"section": section, "item": _item_entry(item, section, context, detail=True), "detail_complete": True,
                     "completeness": projection.completeness, "source": projection.source, "errors": projection.errors,
                     **_summary(projection, "total"), "locations": projection.locations,
@@ -167,16 +178,16 @@ class SelfMapTool(BaseTool):
 # 函数用途: 在来源读取前拒绝错误参数组合。
 def _validate_query(params: dict[str, Any], registry: SelfMapRegistry) -> None:
     if set(params) - {"section", "item", "cursor", "limit"}:
-        raise ValueError("unknown argument")
+        raise _QueryError("含未声明的参数。", "仅保留 section、item、cursor、limit 中需要的字段。")
     for field in ("section", "item", "cursor"):
         if field in params and (type(params[field]) is not str or not params[field].strip()):
-            raise ValueError("invalid selector")
+            raise _QueryError(f"{field} 必须是非空字符串。", f"请复制上次回执中的 {field} 或省略该字段。")
     if any(key in params for key in ("item", "cursor", "limit")) and "section" not in params:
-        raise ValueError("section required")
+        raise _QueryError("缺少 section。", "请无参查总览，再带分块编号 section 查询。")
     if "item" in params and any(key in params for key in ("cursor", "limit")):
-        raise ValueError("item cannot paginate")
+        raise _QueryError("按 item 查单项不能翻页。", "仅传 section 和 item，去掉 cursor、limit。")
     if "limit" in params and (type(params["limit"]) is not int or not 1 <= params["limit"] <= 100):
-        raise ValueError("invalid limit")
+        raise _QueryError("limit 超出范围或类型错误。", "请填 1–100 的整数或省略 limit。")
     if "section" in params:
         registry.get(params["section"])
     if "cursor" in params:
@@ -269,11 +280,10 @@ def _decode_cursor(cursor: str) -> dict[str, Any]:
     try:
         value = json.loads(base64.b64decode(cursor.encode(), altchars=b"-_", validate=True))
     except (ValueError, UnicodeError):
-        raise ValueError("bad cursor") from None
-    if not isinstance(value, dict) or set(value) != {"offset", "fingerprint"}:
-        raise ValueError("bad cursor fields")
-    if type(value["offset"]) is not int or value["offset"] < 0 or type(value["fingerprint"]) is not str:
-        raise ValueError("bad cursor values")
+        value = None
+    if (not isinstance(value, dict) or set(value) != {"offset", "fingerprint"}
+            or type(value["offset"]) is not int or value["offset"] < 0 or type(value["fingerprint"]) is not str):
+        raise _QueryError("cursor 格式无效。", "原样传同一分块的 next_cursor，或省略 cursor 从首页重查。")
     return value
 
 
@@ -287,7 +297,7 @@ def _page(params: dict[str, Any], context: SelfMapReadContext, projection: Secti
         raise SelfMapCursorStale()
     offset, limit = cursor["offset"], params.get("limit", SELF_MAP_PAGE_DEFAULT_COUNT)
     if offset > len(items):
-        raise ValueError("offset out of range")
+        raise _QueryError("cursor 已超过当前列表末尾。", "省略 cursor 重查该分块，按新的 next_cursor 翻页。")
     compact = "limit" not in params and projection.list_mode
     columns = compact_columns(items)
     if any('integrity_state' in row for row in items):
@@ -413,8 +423,9 @@ def _default_budget(config):
 
 # LLM: 只序列化原公共投影与固定错误，不回显异常/输入值。
 # 函数用途: 返回工具框架的标准结果。
-def _outcome(ok: bool, payload: dict[str, Any], code: str = "") -> ToolHandlerOutcome:
-    return ToolHandlerOutcome("self_map", ok, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), error_code=code)
+def _outcome(ok: bool, payload: dict[str, Any], code: str = "", *, next_action: str = "") -> ToolHandlerOutcome:
+    return ToolHandlerOutcome("self_map", ok, json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                              error_code=code, effect_outcome="" if ok else "not_started", next_action=next_action)
 
 
 # LLM: schema和说明仅由登记声明生成；空装配不生成非法空enum，不执行reader、不拼运行态，返回独立字典避免跨Agent污染。
@@ -426,6 +437,6 @@ def _registered_spec(base, registry):
         **({"enum": [row.id for row in descriptors]} if descriptors else {}),
     }
     properties = base.input_schema["properties"] | {"section": selector}
-    description = base.description + "\n" + "\n".join(row.id + "：" + (row.purpose or row.title) + "。" for row in descriptors)
-    description += "\n默认列表用item_columns声明短行；省略列沿item_defaults，item_name_from明确同ID名称来源。首列next_read是完整item参数，合并detail_next_read.arguments后调详情；显式limit给详细页。"
+    description = base.description + "紧凑行按 item_columns 和 item_defaults 读，合并 detail_next_read.arguments 查单项。"
+    selector["description"] += "、".join(row.id + " " + (row.purpose or row.title) for row in descriptors)
     return replace(base, description=description, input_schema=base.input_schema | {"properties": properties}, schema_hash="")

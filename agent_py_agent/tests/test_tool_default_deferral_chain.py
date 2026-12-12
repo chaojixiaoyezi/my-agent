@@ -17,6 +17,7 @@ import pytest
 
 from agent_py_agent.agent.backends import gateway_helpers, http
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 from agent_py_agent.tests.test_session_task_real_chain import (
     RealChain,
     _agent_config,
@@ -40,6 +41,7 @@ class _DeferralWire:
         self._script = script
         self.calls: list[tuple[str, ...]] = []
         self.tool_results: list[dict] = []
+        self.last_context = ""
 
     # 函数用途: 替换 backends.http.post_json；探测请求照实回答，前台回合按次序出招。
     def __call__(self, request) -> dict:
@@ -54,6 +56,7 @@ class _DeferralWire:
             return self._reply(payload, "好的。", None)
         self.calls.append(names)
         self.tool_results = [message for message in messages if message.get("role") == "tool"]
+        self.last_context = _text_of(messages[-1].get("content"))
         step = len(self.calls)
         if step <= len(self._script):
             return self._reply(payload, None, self._script[step - 1])
@@ -98,6 +101,45 @@ _OWNERS = {
     "local-main": {},
     "feishu-user": {"my_agent_owner_provider": "feishu", "my_agent_owner_kind": "user", "my_agent_owner_id": "td-feishu"},
 }
+
+
+@pytest.mark.parametrize("owner", sorted(_OWNERS))
+def test_renamed_tool_is_discoverable_but_never_dispatched(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.tooling.tool_aliases import RENAMED_TOOLS
+
+    old, target = "legacy_lookup", "channel_messages"
+    monkeypatch.setitem(RENAMED_TOOLS, old, (target, "search"))
+    arguments = {"query": "private-search-text"}
+    script = (("tool_search", {"query": old}), ("tool_search", {"query": "找人", "limit": 1}), (old, arguments))
+    chain, wire = _chain(tmp_path, monkeypatch, _Setup(script, owner=_OWNERS[owner]))
+    chain.agent.config.tool_discovery_cache_pin_enabled = False
+    chain.ask("A", "RC-DEFER 查一下旧工具和找人功能。")
+
+    # 原生调用在协议层即被拒绝，宿主直接传入 ToolCall 时仍要在执行器拒绝。
+    found, purpose = [_text_of(row["content"]) for row in wire.tool_results]
+    direct = execute_registry_test_call(chain.agent.tools, old, arguments)
+    assert "[tool-protocol-violation]" in wire.last_context
+    assert not direct.ok and not direct.handler_executed and direct.effect_outcome == "not_started"
+    for denied in (wire.last_context, direct.render_for_prompt()):
+        assert "TOOL_RETIRED_REDIRECT" in denied
+        assert target in denied and "action=search" in denied and "query" in denied
+        assert "private-search-text" not in denied
+    assert target not in wire.calls[0] and target in wire.calls[1]
+    assert all(old not in names for names in wire.calls)
+    assert found.count(f"{old} 已并入 {target}（action=search）") == 1
+    assert json.loads(purpose.split("\n", 1)[1])["loaded_for_next_model_call"] == [target]
+
+    # 动作被收窄后，既不能借旧名加载，也不能通过相近拼写提示该动作的目标。
+    similar = "channel_message"
+    monkeypatch.setitem(RENAMED_TOOLS, similar, (target, "search"))
+    grants = ["tool_search", target, f"{target}:status"]
+    lookup = execute_registry_test_call(chain.agent.tools, "tool_search", {"query": similar}, allowed_tools=grants,
+                                        register_with=chain.agent, call_id="scoped-search")
+    assert lookup.ok, lookup.error_code
+    assert json.loads(lookup.output)["not_found"] == [similar] and target not in lookup.output
+    refused = execute_registry_test_call(chain.agent.tools, similar, arguments, allowed_tools=grants,
+                                         register_with=chain.agent, call_id="scoped-call")
+    assert not refused.ok and not refused.handler_executed and target not in refused.render_for_prompt()
 
 
 @pytest.mark.parametrize("owner", sorted(_OWNERS))

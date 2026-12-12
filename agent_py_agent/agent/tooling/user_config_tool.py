@@ -64,19 +64,19 @@ _DECISION_POINT_LABELS = {
     "action_candidate": "动作候选评估",
 }
 _DECISION_GENERAL_DESCRIPTIONS = {
-    "enabled": "是否启用当前范围的 Jev 决策模型总开关。",
-    "observe_sampling_enabled": "是否开启决策模型 observe 观察采样。",
-    "observe_nonblocking_enabled": "observe 模式是否采用后台非阻塞执行。",
-    "timeout_seconds": "前台单次决策模型调用等待超时秒数（正数，须在 agent_timeout_bounds 范围内）。",
-    "stage_timeout_seconds": "单阶段决策流程累计等待超时秒数（正数，须在 agent_timeout_bounds 范围内）。",
-    "background_timeout_seconds": "后台整理类决策调用超时秒数（正数，仅 scope=owner 支持，须在 agent_timeout_bounds 范围内）。",
+    "enabled": "决策总开关，关闭保留各点模式。",
+    "observe_sampling_enabled": "观察采样。",
+    "observe_nonblocking_enabled": "后台非阻塞观察。",
+    "timeout_seconds": "前台单次秒数。",
+    "stage_timeout_seconds": "单阶段总秒数。",
+    "background_timeout_seconds": "后台单次秒数，仅 owner。",
 }
 _DECISION_EXTRA_DESCRIPTIONS = {
-    "points.model_selection.cadence": "主会话选模型询问节奏（every_turn 每轮询问，structure_change 仅结构变化时询问）。",
-    "points.subagent_model.candidate_profile_ids": "子代理选模型可用的档案编号。先 decision_read 看本层 overrides，模型只能缩减为已有授权的非空子集；新增或恢复继承需用户在 /model 决策设置中操作。",
-    "points.skill_tool.context_policy": "技能与工具裁剪接入点的上下文披露策略（metadata 仅摘要，progressive 渐进展开）。",
-    "points.skill_tool.optional_categories": "技能与工具裁剪接入点默认按需收起的可选工具类别名称列表。",
-    "points.pre_recall.fragment_material": "预召回接入点交给决策模型的片段材料模式（query_text 仅查询文本，with_new_facts 附预检新增事实）。",
+    "points.model_selection.cadence": "每轮或结构变化时选模型。",
+    "points.subagent_model.candidate_profile_ids": "仅可缩减 decision_read 本层已有候选，至少留一个。",
+    "points.skill_tool.context_policy": "仅摘要或渐进展开。",
+    "points.skill_tool.optional_categories": "按需加载的工具类别。",
+    "points.pre_recall.fragment_material": "仅查询或附新增事实。",
 }
 _PRE_WRITE_PERMISSION_CODES = frozenset({"PARAMETER_BOUNDARY", "PARAMETER_SOURCE_READ_ONLY"})
 _PRE_WRITE_REVISION_CODES = frozenset({"CONFIG_REVISION_CONFLICT"})
@@ -119,9 +119,9 @@ def _decision_change_properties() -> dict:
             _, point, field = path.split(".")
             label = _DECISION_POINT_LABELS.get(point, point)
             if field == "mode":
-                shape["description"] = f"{label}接入点的决策运行模式（off 关闭、observe 仅观察、apply 实际采用）。"
+                shape["description"] = f"{label}模式。"
             elif field == "timeout_seconds":
-                shape["description"] = f"{label}接入点的单次决策等待超时秒数（正数，须在 agent_timeout_bounds 范围内）。"
+                shape["description"] = f"{label}单次秒数。"
     return properties
 
 
@@ -149,16 +149,12 @@ def _decision_only_spec(full_spec: ToolModelSpec) -> ToolModelSpec:
                   if key not in {"key", "value", "include_constants", "include_full_config"}}
     properties["action"] = {**properties["action"],
         "enum": ["decision_read", "decision_patch", "decision_reset", "decision_models", "decision_probe"],
-        "description": "仅管理当前可信 owner 的决策设置；读取后携完整 revision 修改。连接测试须用户明确要求。"}
+        "description": "仅本人决策设置。"}
     return ToolModelSpec(
         name=full_spec.name,
-        description=("读取或修改当前用户自己的决策设置。先 decision_read 获取 owner/thread revision，"
-                     "再用 decision_patch 或 decision_reset 修改并读回生效值；scope=thread 只用于当前可信会话。"
-                     "decision_patch 只填 scope、expected_revision、changes，decision_reset 只填 scope、expected_revision、fields，"
-                     "另可带 reason（见参数说明），多带的字段会被拒绝并在回执 unknown_fields 里列出。"
-                     "等待时间只能在 decision_read 返回的 agent_timeout_bounds 范围内调整，越界会被拒绝。"
-                     "decision_models 只读脱敏目录；decision_probe 仅在用户明确要求测试连接时使用，会联网并产生用量。"
-                     "本工具不开放本机全局配置、凭据或其他用户设置。"),
+        description=("管理本人决策设置。先 decision_read 读版本与范围，decision_models 查脱敏目录。"
+                     "decision_patch 仅带 scope、expected_revision、changes，可附 reason。decision_reset 换用 fields。"
+                     "decision_probe 联网计费，仅用户明确要求时测试。"),
         input_schema={"type": "object", "properties": properties, "required": ["action"], "additionalProperties": False},
         hints=ToolModelHints(
             category="system",
@@ -263,24 +259,9 @@ class UserConfigTool(BaseTool):
     model_spec = ToolModelSpec(
         name="user_config",
         description=(
-            "读取或修改本机用户级配置（参数中心：输出上限、超时、历史轮数、各类预算与开关等两百多项）。"
-            "用户问'这个参数能不能改/现在是多少/配置在哪'时必须先用本工具查结构化事实，"
-            "不要凭感觉回答'我没有权限'，也不要把随包默认 YAML 当成用户配置。"
-            "action=search 按关键词（query）找参数名与中文说明，结果里 common=true 的是常用参数（聊天 /settings 默认列出的那些），"
-            "给用户推荐调哪个参数时优先从常用参数里选；action=view 返回单个参数的说明、默认值、当前值、来源与能否修改；"
-            "action=set 修改非安全参数：按类型校验、写入当前加载的用户配置、用正式加载回读核对并记入修改记录；"
-            "action=reset 删除覆盖恢复默认；action=history 查看修改记录；action=revert 按记录编号（change_id）回滚。"
-            "生效时机以单项回执中的 effect_text 为准；支持热更新的参数无需重启 Gateway。安全边界（凭据、权限、身份、路径、外部地址、会运行代码的设置）永远不可写。"
-            "decision_read/decision_patch/decision_reset 读取、字段修改或恢复决策设置继承；"
-            "decision_patch 只填 scope/expected_revision/changes，decision_reset 只填 scope/expected_revision/fields，"
-            "另可带 reason（见参数说明），多带的字段会被拒并在回执 unknown_fields 列出；"
-            "先读 revision 再作为 expected_revision 提交。scope=owner 为长期设置，thread 仅当前可信会话；"
-            "时间使用有限正秒数，且须在 decision_read 返回的 agent_timeout_bounds 范围内（越界拒绝、不自动夹取）；"
-            "总开关关闭保留各点模式，observe 也会产生用量；"
-            "保存不联网，时间只用于后续请求且不重置正在进行的阶段预算。"
-            "decision_models 只读当前用户已保存或获共享授权的脱敏 Decision 目录，可用返回的编号绑定配置。"
-            "decision_probe 仅在用户要求测试连接时使用；"
-            "它会联网并产生用量，不能在读取目录或保存配置后自动测试，也不能据测试通过声称判断质量可靠。"
+            "查改本机配置。先 search 找键，view 核对值、来源和可写性。set 修改，reset 恢复，history 查记录，revert 回滚。"
+            "安全项不可写，生效看 effect_text。会话压缩用 compact_policy。"
+            "本人决策设置先 decision_read 读版本，decision_models 查目录。decision_probe 联网计费，仅用户明确要求时测试。"
         ),
         input_schema={
             "type": "object",
@@ -288,42 +269,42 @@ class UserConfigTool(BaseTool):
                 "action": {
                     "type": "string",
                     "enum": ["view", "search", "set", "reset", "history", "revert", "decision_read", "decision_patch", "decision_reset", "decision_models", "decision_probe"],
-                    "description": "view/search/set/reset/history/revert 管理本机配置；decision_read/patch/reset 管理覆盖，decision_models 只读目录，decision_probe 显式测试连接。",
+                    "description": "决策修改仅填 scope、expected_revision、changes（decision_reset 换用 fields），可附 reason。",
                 },
                 "key": {
                     "type": "string",
-                    "description": "配置键名，例如 conversation_history_max_turns。",
+                    "description": "view、set、reset 配置键。",
                 },
                 "value": {
                     "type": "string",
-                    "description": "action=set 时的目标值（数字、布尔也用字符串传，服务端按类型校验）。",
+                    "description": "set 值一律用字符串。",
                 },
-                "query": {"type": "string", "description": "action=search 的关键词，匹配参数名与中文说明。"},
-                "include_constants": {"type": "boolean", "description": "search时显式附加只读源码常数；默认仅参数命中少于5项时附加。"},
-                "include_full_config": {"type": "boolean", "description": "set/reset/revert成功时显式附完整脱敏配置；默认仅回显修改键。"},
-                "change_id": {"type": "string", "description": "action=revert 要回滚的修改记录编号（history 返回的 id，至少 6 位）。"},
-                "reason": {"type": "string", "description": "set/reset/revert 可选：这次修改的原因，记入修改记录；decision_patch/decision_reset 也可带，记入决策设置修改记录并展示（截断 200 字）。"},
-                "scope": {"type": "string", "enum": ["owner", "thread"], "description": "决策设置范围，默认 owner；thread 只指当前可信运行会话。"},
+                "query": {"type": "string", "description": "search 按名称或说明查找。"},
+                "include_constants": {"type": "boolean", "description": "搜索附只读常数。"},
+                "include_full_config": {"type": "boolean", "description": "修改成功附脱敏全量配置。"},
+                "change_id": {"type": "string", "description": "revert 用 history 编号，至少 6 位。"},
+                "reason": {"type": "string", "description": "修改原因，记入历史。"},
+                "scope": {"type": "string", "enum": ["owner", "thread"], "description": "默认 owner 长期，thread 仅当前会话。"},
                 "expected_revision": {
                     "type": "object",
-                    "description": "decision_patch / decision_reset 必填的并发校验修订号对象，取自最近一次 decision_read 返回的 revision。",
+                    "description": "决策修改必填，复制 decision_read 的 revision。",
                     "properties": {
-                        "owner": {"type": "integer", "minimum": 0, "description": "当前用户长期决策设置的非负整数 revision。"},
-                        "thread": {"type": "integer", "minimum": 0, "description": "当前可信会话临时决策覆盖的非负整数 revision。"},
+                        "owner": {"type": "integer", "minimum": 0, "description": "本人版本。"},
+                        "thread": {"type": "integer", "minimum": 0, "description": "当前会话版本。"},
                     },
                     "required": ["owner", "thread"],
                     "additionalProperties": False,
                 },
                 "changes": {
                     "type": "object",
-                    "description": "decision_patch 必填：要修改的决策设置字段键值字典（至少一项；等待秒数须在 agent_timeout_bounds 范围内）。",
+                    "description": "decision_patch 必填。用点分键，秒数须为 decision_read 返回的 agent_timeout_bounds 内正数。模式 off 关闭、observe 观察也耗用量、apply 采用。",
                     "properties": _decision_change_properties(),
                     "additionalProperties": False,
                     "minProperties": 1,
                 },
-                "fields": {"type": "array", "items": {"type": "string", "enum": list(_decision_change_properties())}, "minItems": 1, "description": "decision_reset 删除这些覆盖字段以恢复继承。"},
-                "profile_id": {"type": "string", "description": "decision_probe 必填：decision_models 返回的已保存 Decision 编号或 shared:编号，不能传模型名称、地址或凭据。"},
-                "timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "description": "decision_probe 必填：用户明确要求的有限正测试预算秒数，包含准备与完整请求。"},
+                "fields": {"type": "array", "items": {"type": "string", "enum": list(_decision_change_properties())}, "minItems": 1, "description": "decision_reset 必填，恢复继承的键。"},
+                "profile_id": {"type": "string", "description": "decision_probe 必填，取 decision_models 的编号或 shared:编号。"},
+                "timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "description": "decision_probe 必填，用户指定总秒数。"},
             },
             "additionalProperties": False,
         },
@@ -348,7 +329,7 @@ class UserConfigTool(BaseTool):
                 '{"action":"decision_patch","scope":"owner","expected_revision":{"owner":0,"thread":0},"changes":{"enabled":true,"timeout_seconds":6}}',
             ),
             default_deferred=True,
-            deferred_summary="查看或修改配置参数（参数中心，等同 /settings；含决策模型设置）",
+            deferred_summary="查改配置参数与决策模型设置",
         ),
     )
     # LLM: view/目录只读，set 改配置，显式 probe 会联网并记用量；保持原 mutating 中央门、串行策略和操作审计。
