@@ -418,7 +418,7 @@ def _invoke_auxiliary_generate(
         _observe_provider_attempt, cache_diagnostics=_is_compact_purpose(request.purpose),
     ):
         with (global_llm_admission_slot(), owner_model_activity_scope(request.agent),
-              model_transport_scope(request.agent, request.attempt_id)):
+              sqlite_connection_scope(enabled=False), model_transport_scope(request.agent, request.attempt_id)):
             from ..user_space.managed_owner_generation import require_managed_owner_generation
 
             # 准入槽等待之后、后端调用之前复核受管原代次。
@@ -429,9 +429,8 @@ def _invoke_auxiliary_generate(
             try:
                 if request.on_submitted is not None:
                     request.on_submitted(call_id)
-                with sqlite_connection_scope(enabled=False):
-                    return _call_backend(generate, request, on_chunk, timeouts=call.timeouts,
-                                         budget_state=call.token_budget_state)
+                return _call_backend(generate, request, on_chunk, timeouts=call.timeouts,
+                                     budget_state=call.token_budget_state)
             finally:
                 llm_inflight(-1)
 

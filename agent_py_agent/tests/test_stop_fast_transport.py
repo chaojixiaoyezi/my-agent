@@ -424,3 +424,24 @@ def test_feishu_stop_escapes_expired_ask_queue(gateway, tmp_path, monkeypatch, c
     assert receipt.channel_chat_type == "p2p" and receipt.channel_chat_id == "wave-session"
     assert receipt.stop_scope == ("session" if content == "/stop all" else "")
     assert read_json_file(paths.terminal / queued.name)["terminal_response"]["status"] == "cancelled"
+
+
+def test_auxiliary_fence_does_not_pin_idle_connection_during_stream(gateway):
+    from agent_py_agent.agent.io.sqlite_scope import (
+        current_connection_scope,
+        sqlite_connection_scope,
+    )
+
+    owner, _ = _owner_thread(gateway, "feishu")
+    agent = _model_agent(owner, None, "aux")
+    observed = []
+    with sqlite_connection_scope(enabled=True):
+        outer = current_connection_scope()
+
+        def send(prompt, **kwargs):
+            observed.append(len(outer.entries))
+            return ModelResponse(backend="echo", text="done")
+
+        agent.backend.generate = send
+        generate_auxiliary_model_response(AuxiliaryModelCallRequest(agent, "aux", attempt_id="aux"))
+    assert observed == [0]
