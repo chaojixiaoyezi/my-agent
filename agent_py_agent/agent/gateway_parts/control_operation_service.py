@@ -33,6 +33,7 @@ from ..conversation.control_commands import (
     ConversationControlResult,
     parse_conversation_control,
     persisted_control_command_text,
+    unconfirmed_stop_message,
 )
 from ..conversation.verbose import tui_streaming_client
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -1816,13 +1817,7 @@ def read_gateway_control_operation(
 def gateway_control_operation_status_payload(
     receipt: GatewayControlOperationReceipt,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "operation_id": receipt.operation_id,
-        "receipt_id": receipt.operation_id,
-        "control_state": receipt.state,
-        "status": "control",
-        "disposition": "system_command",
-    }
+    payload: dict[str, Any] = {}
     if receipt.submission_refusal is not None:
         refusal = receipt.submission_refusal.to_dict()
         payload.update({key: refusal[key] for key in _CONTROL_RESULT_PROJECTION_FIELDS if key in refusal})
@@ -1846,7 +1841,6 @@ def gateway_control_operation_status_payload(
     elif receipt.state in {"prepared", "executing"}:
         payload.update(
             {
-                "kind": receipt.command_kind,
                 "ok": True,
                 "message": "控制操作正在处理；客户端可使用同一 operation_id 查询进度。",
                 "request_id": receipt.expected_turn_id,
@@ -1855,7 +1849,6 @@ def gateway_control_operation_status_payload(
         )
     elif receipt.error.get("error_code") == QueuedStopCleanupPending.error_code:
         payload.update({
-            "kind": receipt.command_kind,
             "ok": False,
             "message": str(receipt.error.get("message") or "排队取消已提交，原车道的清理结果尚未确认。"),
             "request_id": receipt.expected_turn_id,
@@ -1866,7 +1859,6 @@ def gateway_control_operation_status_payload(
     else:
         payload.update(
             {
-                "kind": receipt.command_kind,
                 "ok": False,
                 "message": "控制操作的最终结果无法确认；系统不会自动重复执行。",
                 "request_id": receipt.expected_turn_id,
@@ -1874,6 +1866,12 @@ def gateway_control_operation_status_payload(
                 "error_code": "CONTROL_OPERATION_DELIVERY_UNKNOWN",
             }
         )
+    # 只在对外投影时补充选择，旧件、重放和新写使用同一说明，不把展示文案写回证明。
+    if receipt.command_kind == "stop" and receipt.state in {"physical_exit_unconfirmed", "terminal_unknown"}:
+        reason = payload.get("message")
+        if receipt.state == "terminal_unknown" and not payload.get("details", {}).get("cleanup_pending"):
+            reason = "停止操作中途结束，网关未能保存最终结果，无法确认目标是否已退出。"
+        payload["message"] = unconfirmed_stop_message(reason)
     payload["operation_id"] = receipt.operation_id
     payload["receipt_id"] = receipt.operation_id
     payload["control_state"] = receipt.state

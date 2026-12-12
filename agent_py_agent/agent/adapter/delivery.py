@@ -1394,28 +1394,14 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
         if bound is None:
             return 0
         record = bound
-        if (record.control_kind == "stop" and result.delivery_status == "accepted"
-                and result.control_state in {"completed", "stop_convergence_pending", "physical_exit_unconfirmed"}):
-            self.discard_interrupted(record)
-        if (record.control_kind == "stop" and result.control_kind == "stop"
-                and result.control_state in {"completed", "physical_exit_unconfirmed", "terminal_unknown"}):
-            return self._deliver_final(
-                record, result.message or "原停止回执缺少结果说明，无法确认目标是否已退出。不会重复停止后续回合。",
-            )
-        if result.control_state == "terminal_unknown":
-            if record.control_kind != "steer":
-                self._terminalize_without_reply(
-                    record,
-                    disposition="unknown",
-                    reason=f"control_{record.control_kind}_terminal_unknown",
-                )
-                return 0
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
+        if record.control_kind == "stop":
+            if (result.delivery_status == "accepted"
+                    and result.control_state in {"completed", "stop_convergence_pending", "physical_exit_unconfirmed"}):
+                self.discard_interrupted(record)
+            if result.control_state in {"completed", "physical_exit_unconfirmed", "terminal_unknown"}:
+                from ..conversation.control_commands import unconfirmed_stop_message
+
+                return self._deliver_final(record, result.message or unconfirmed_stop_message())
         if result.control_state in {"prepared", "claimed", "executing", "stop_convergence_pending"}:
             released = self.store.release_claim(
                 record,
@@ -1425,23 +1411,13 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
             if released is not None and released.claim_epoch == 1:
                 self._queue_initial_control_repoll(released, initial_controls)
             return 0
-        if result.control_state == "physical_exit_unconfirmed" and result.delivery_status not in {"accepted", "rejected"}:
-            # 退出未确认且取消送达也无从证明（旧回执）：结论不会再变，像 terminal_unknown 一样收口，不再轮询。
-            self._terminalize_without_reply(record, disposition="unknown",
-                                            reason="control_stop_physical_exit_unconfirmed")
-            return 0
-        if result.delivery_status == "unknown":
-            if record.control_kind != "steer":
-                # 到这里只剩 completed：只有 steer 在 completed 之后还会对账投递，其它终态回执的投递状态不会再变，
-                #   像 terminal_unknown 一样收口，不再永久轮询。
-                self._terminalize_without_reply(record, disposition="unknown",
-                                                reason=f"control_{record.control_kind}_delivery_unknown")
-                return 0
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
+        if result.control_state == "terminal_unknown" or result.delivery_status == "unknown":
+            # 停止已在上方回送唯一结论。其它控制只有插话的投递事实还可能变化。
+            if record.control_kind == "steer":
+                self.store.release_claim(record, owner=self._claim_owner, epoch=record.claim_epoch)
+            else:
+                suffix = "terminal_unknown" if result.control_state == "terminal_unknown" else "delivery_unknown"
+                self._terminalize_without_reply(record, disposition="unknown", reason=f"control_{record.control_kind}_{suffix}")
             return 0
         return self._deliver_control_receipt_result(record, result)
 

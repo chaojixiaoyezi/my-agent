@@ -444,11 +444,8 @@ def _status_counts_view(server) -> ReadView:
 GATEWAY_LOCK_BUSY_RETRY_AFTER_SECONDS = 1
 
 
-def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = None) -> None:
-    started = gateway_request_effect_started() or (error is not None and error.effect_outcome != "not_started")
-    outcome = "unknown" if started else "not_started"
+def _effect_status_details(reference):
     details = {}
-    reference = gateway_http_effect_reference() if started else None
     if reference is not None:
         identifier_key, status_route = {
             "control": ("operation_id", "/control-status/"),
@@ -458,6 +455,14 @@ def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = N
         details.update({identifier_key: reference.identifier, "status_path": status_route + reference.identifier})
         if reference.reconciliation_owner:
             details["reconciliation_owner"] = reference.reconciliation_owner
+    return details
+
+
+def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = None) -> None:
+    started = gateway_request_effect_started() or (error is not None and error.effect_outcome != "not_started")
+    outcome = "unknown" if started else "not_started"
+    reference = gateway_http_effect_reference() if started else None
+    details = _effect_status_details(reference)
     if started:
         message = ("Gateway 写入结果待确认，请通过 status_path 查询原回执。"
                    if reference is not None else "Gateway 已进入写入，结果待确认。请核对原操作状态后再处理。")
@@ -2072,8 +2077,12 @@ def handle_client_turn_stop(handler, server) -> None:
         handler._send_json(409, {"error": str(error), "error_code": "IDEMPOTENCY_CONFLICT"})
         return
     except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, DataCorruptionError, OSError) as error:
+        # 预分配编号早于回执落盘。只有已进入执行且由网关负责对账的操作才能切到只读查询。
+        reference = gateway_http_effect_reference()
+        bound = reference if reference and reference.kind == "control" and reference.reconciliation_owner else None
         handler._send_json(500, {"ok": False, "error_code": getattr(error, "error_code", type(error).__name__),
-                                 "message": "停止回执暂时无法确认，请使用同一 message_id 对账。"})
+                                 "message": "停止回执暂时无法确认，客户端将自动核对原请求。",
+                                 **_effect_status_details(bound)})
         return
     except ValueError as error:
         handler._send_json(400, {"error": str(error), "error_code": "INVALID_ARGUMENTS"})

@@ -1123,3 +1123,38 @@ def test_two_reconcilers_observing_the_same_stop_receipt_reply_once(tmp_path):
     first._reconcile_one(entry)
     assert not second._read_entries()
     assert [event for event in replies if event[0] == "complete"] == [("complete", "stop-shared", "original")]
+
+
+def test_legacy_stop_without_age_does_not_receive_a_fresh_window(tmp_path):
+    callbacks = []
+    old = TuiControlOperationEntry("old", "/stop", "stop").to_dict()
+    old.pop("stop_expires_at", None)
+    old["next_attempt_at"] = time.time() + 1000
+    (tmp_path / "control-outbox.json").write_text(json.dumps({
+        "schema_version": "tui_control_operation_outbox.v1", "entries": {"old": old},
+    }))
+    worker = _reconciler(tmp_path, submit=lambda _: pytest.fail("expired POST"), status=None, callbacks=callbacks)
+    entry = worker._read_entries()["old"]
+    assert entry.next_attempt_at <= time.time()
+    worker._reconcile_one(entry)
+    assert not worker._read_entries()
+    assert callbacks == [("restore", "old"), ("unknown", "old", "")]
+
+
+def test_expiring_stop_cannot_remove_another_terminals_get_only_row(tmp_path, monkeypatch):
+    events = []
+    stop = TuiControlOperationEntry("original", "/stop", "stop")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def submit(entry):
+        nonlocal now
+        assert other._replace(replace(entry, operation_id="bound"))
+        now = stop.stop_expires_at
+        return ConversationControlResult("stop", False, "", control_state="transport_unknown")
+
+    first = _reconciler(tmp_path, submit=submit, status=None, callbacks=events)
+    first.enqueue(stop)
+    other = _reconciler(tmp_path, submit=None, status=None)
+    first._reconcile_one(stop)
+    assert not events and other._read_entries()["original"].operation_id == "bound"

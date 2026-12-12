@@ -148,6 +148,11 @@ class NamedConversationWorkStatus:
     elapsed_seconds: float = 0.0
 
 
+def unconfirmed_stop_message(reason: str = "") -> str:
+    explanation = reason or "原停止回执缺少结果说明，无法确认目标是否已退出。"
+    return f"{explanation}请先核对原任务是否仍在运行，再决定是否重新停止该任务。"
+
+
 # LLM: 控制回复分别保留任务状态、运输投递及类型化错误身份；ok 表示命令语义，error_code 区分中断、繁忙与失败，不解析本地化文案。
 # 类用途: 表示一条会话控制命令的结构化结果，并在跨进程边界保留投递三态和错误码。
 @fast_frozen

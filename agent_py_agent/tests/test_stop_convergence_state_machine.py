@@ -219,6 +219,7 @@ def test_deadline_turns_pending_into_unconfirmed_without_restopping(gateway, mon
     assert code == 200 and polled["control_state"] == "physical_exit_unconfirmed"
     assert polled["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED" and polled["delivery_status"] == "accepted"
     assert "/status" not in polled["message"] and "退出无法确认" in polled["message"]
+    assert "决定" in polled["message"]
     assert _obligations(gateway) == [] and read_json_file(path)["cancel_requested"] is True
 
     # 之后证明成立时，同 ID 重试只复核冻结目标并升级为 completed。
@@ -266,6 +267,7 @@ def test_legacy_executing_stop_is_projected_by_get_and_persisted_only_by_post(ga
     code, polled = _request(gateway, "GET", f"/control-status/{body['operation_id']}")
     assert code == 200 and polled["control_state"] == "physical_exit_unconfirmed"
     assert polled["details"]["convergence"]["manifest_complete"] is False
+    assert "决定" in polled["message"]
     assert receipt_path.read_bytes() == before
 
     code, retried = _stop(gateway, "stop-legacy")

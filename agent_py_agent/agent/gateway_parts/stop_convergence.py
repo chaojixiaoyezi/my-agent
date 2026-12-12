@@ -2277,7 +2277,10 @@ def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[
             causes["root", task_id] = ["owner_resource_inventory_unavailable"]
         return ([("root", task_id, unknown) for task_id in roots]
                 + [(kind[:-1], target_id, unknown) for kind in ("turns", "processes") for target_id in acted[kind]])
-    running_roots = {str(row.get("root_task_id") or "") for row in running}
+    running_attempts = {}
+    for row in running:
+        root = str(row.get("root_task_id") or "")
+        running_attempts.setdefault(root, set()).add(str(row.get("attempt_id") or ""))
     running_sessions = {str(row.get("session_id") or "") for row in running}
     pending = []
     frozen_claims = manifest.get("turn_claims", {})
@@ -2299,6 +2302,7 @@ def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[
         except Exception:  # noqa: BLE001 - 任务链接读不出按未证明
             link, error = None, {"error_type": "unreadable"}
         frozen = frozen_roots[task_id][2:] if task_id in frozen_roots else None
+        takeover = None
         exec_active = False
         if frozen is not None and repo is None:
             observations.append("runtime_attempt_store_unavailable")
@@ -2309,7 +2313,8 @@ def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[
                 if frozen is None:
                     row = repo.main_agent_run_for_task(task_id) or repo.agent_run_for_run_id(task_id)
                     if task_id in acted["requests"]:
-                        frozen = _cancelled_root_before_takeover(repo, paths, scope, manifest, task_id, row)
+                        takeover = _cancelled_root_before_takeover(repo, paths, scope, manifest, task_id, row)
+                        frozen = takeover
                 if frozen is None:
                     exec_active = row is not None and repo.has_active_exec_lock(str(row["agent_run_id"]))
                 else:
@@ -2350,7 +2355,15 @@ def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[
         if errors:
             blockers.append("process_inventory_unreadable")
         resources = activated.get(task_id)
-        if (running_sessions.intersection(resources[6]["processes"]) if resources else task_id in running_roots):
+        attempts = running_attempts.get(task_id, ())
+        if resources:
+            process_running = bool(running_sessions.intersection(resources[6]["processes"]))
+        elif takeover:
+            # 只有接管证据完整时才能排除新代进程。缺少尝试身份的旧登记仍阻断退出证明。
+            process_running = takeover[1] in attempts or "" in attempts
+        else:
+            process_running = bool(attempts)
+        if process_running:
             blockers.append("managed_process_running")
         if blockers:
             observations.extend(blockers)

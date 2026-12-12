@@ -777,12 +777,17 @@ class _ChannelIngressCoordinator:
                     progress_handle=handle,
                 )
             reply_id = submission.operation_id or request_id
+            message = submission.message
+            if submission.kind == "stop" and not message:
+                from ..conversation.control_commands import unconfirmed_stop_message
+
+                message = unconfirmed_stop_message()
             # S12：控制回执里宿主给出的路径展示事实覆盖本条入站消息的路由元数据，同敏感命令出口。
             msg.metadata["host_path_display"] = submission.host_path_display
             sent = self._manager._send_gateway_reply(
                 msg,
                 reply_id,
-                submission.message or "系统命令没有返回结果。",
+                message or "系统命令没有返回结果。",
             )
             if not sent:
                 raise RuntimeError("gateway control reply delivery was not accepted")

@@ -361,3 +361,15 @@ def test_unconfirmed_stop_delivers_the_bound_server_conclusion_once(reply_case, 
     assert case.worker.run_once() == 0 and case.worker.enqueue(record) == (None, False)
     assert case.io == [("final", case.control.message)]
     assert not case.store.pending()
+
+
+def test_missing_stop_conclusion_explains_the_choice_once(reply_case):
+    case = reply_case
+    record = replace(case.record, watch_kind="control_receipt", control_kind="stop",
+                     operation_id="operation", receipt_id="operation")
+    case.worker.enqueue(record)
+    case.control = GatewayControlReceiptResult("physical_exit_unconfirmed", "unknown", control_kind="stop")
+    assert case.worker.run_once() == 1
+    assert case.worker.run_once() == 0 and not case.store.pending()
+    (kind, message), = case.io
+    assert kind == "final" and "无法确认" in message and "决定是否重新停止" in message

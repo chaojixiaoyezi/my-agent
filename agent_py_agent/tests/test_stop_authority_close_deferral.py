@@ -745,6 +745,10 @@ def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, mon
         )
         assert not check["candidates"]["roots"]
         assert check["_unavailable_deliveries"]["root_delivery"] == "original_identity_unavailable"
+        from agent_py_agent.agent.gateway_parts import background_resource_report
+
+        processes = [{"root_task_id": "message", "attempt_id": successor["attempt_id"], "session_id": "later"}]
+        monkeypatch.setattr(background_resource_report, "list_running_background_processes", lambda _: (processes, []))
     _restart(monkeypatch)
     final = Context().run(_drive, hot, first.operation_id, until=lambda row: (
         row.state != "stop_convergence_pending" or "root_delivery" in row.stop_manifest.get("fence_errors", {})
@@ -754,6 +758,15 @@ def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, mon
     assert proof["manifest_complete"] and proof["proofs"] == dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, True)
     assert final.stop_manifest["acted"]["roots"] == ["message"]
     if takeover:
+        # 与后继同根的原代进程仍然阻断退出证明，缺失尝试身份也不能当成后继。
+        for original in (attempt, ""):
+            processes.append({"root_task_id": "message", "attempt_id": original, "session_id": "earlier"})
+            causes = {}
+            scope_for_stop = replace(scope, metadata={"message_id": "stop-c1"})
+            pending = stop_convergence._owner_missing_proofs(
+                base, paths, scope_for_stop, final.stop_manifest, final.stop_manifest["acted"], causes)
+            assert pending and "managed_process_running" in causes["root", "message"]
+            processes.pop()
         assert repo.get_attempt(successor["attempt_id"])["status"] == "running"
         assert store.tasks.load("message").status == "active"
     else:

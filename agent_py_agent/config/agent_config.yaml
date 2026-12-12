@@ -812,7 +812,7 @@ feishu_quoted_media_enabled: true
 # 同群/话题核验与当前用户权限保持。最多带入16000字符，超长明确标注截断，未知或缺失资料说明覆盖。
 # 与附件开关独立，复用同一次引用消息查询；两项都关闭则不查。需要群消息读取权限，重启飞书通道生效。
 feishu_quoted_text_enabled: true
-# 适配器普通入站阶段的并发槽位，1～64，默认 4。保存后热更新，只影响后续派发，停止命令走独立槽位。
+# 适配器普通入站阶段的并发槽位，1～64，默认 4。保存后热更新，只影响后续派发，停止命令走独立槽位，跨会话并发数跟随宿主停止池。
 im_ingress_stage_workers: 4
 # 飞书入站媒体获取的总时限，从认证到正文读取共用，1～120 秒，默认 30 秒。保存后热更新，对新下载生效。
 feishu_media_download_timeout_seconds: 30.0
@@ -1466,7 +1466,8 @@ gateway_event_fallback_poll_seconds: auto
 sqlite_connections_per_db: auto
 # HTTP socket 阶段超时，单位秒，0.1..300；宿主参数，与请求排队超时分开，重启加载。
 gateway_http_socket_timeout_seconds: 5.0
-# 普通 HTTP 请求的排队超时，单位秒，0.01..300，重启加载。停止专用车道保留已入队请求，仍受队列容量和连接读写超时约束。
+# 普通 HTTP 请求的排队超时，单位秒，0.01..300，重启加载。只有明文选择器的停止专用车道保留已入队请求，仍受容量和读写超时约束。
+# TLS、关闭独立车道（gateway_http_control_lane_workers 为 0）和飞书 /ask 均沿用普通排队超时。
 gateway_http_queue_timeout_seconds: 2.0
 # Curator 每日调用额度，单位次/日，非负整数，0表示不限；宿主配额不可由模型自改，重启加载。
 curator_daily_quota: 5000

@@ -9,6 +9,7 @@ from __future__ import annotations
 """
 
 import hashlib
+import math
 import random
 import threading
 import time
@@ -51,6 +52,15 @@ class TuiControlOperationEntry:
     expected_execution: dict | None = None
     sequence: int = 0
     model_payload: dict | None = None
+    stop_expires_at: float | None = None
+    stop_outcome_unknown: bool = False
+
+    def __post_init__(self):
+        if self.command_kind == "stop" and not self.operation_id and self.stop_expires_at is None:
+            from ...agent.gateway_parts.stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+            # 从用户发起时计时，排队、保存重试和重启都不能延长这次停止的有效期。
+            object.__setattr__(self, "stop_expires_at", time.time() + STOP_CONVERGENCE_DEADLINE_SECONDS)
 
     @property
     def thread_bound(self) -> bool:
@@ -71,6 +81,8 @@ class TuiControlOperationEntry:
             "next_attempt_at": self.next_attempt_at,
             "sequence": self.sequence,
             "model_payload": self.model_payload,
+            **({"stop_expires_at": self.stop_expires_at} if self.stop_expires_at is not None else {}),
+            **({"stop_outcome_unknown": True} if self.stop_outcome_unknown else {}),
         }
 
     # LLM: Missing identity/content is corruption; a partial row is never retried with defaults.
@@ -84,16 +96,26 @@ class TuiControlOperationEntry:
             next_attempt_at = max(0.0, float(payload.get("next_attempt_at") or 0.0))
         except (TypeError, ValueError) as exc:
             raise ValueError("TUI control outbox retry state is invalid") from exc
+        # 旧版未绑定行无法证明年龄，不能按重启时间重新授予停止权。
+        kind = str(payload.get("command_kind") or "").strip()
+        operation = str(payload.get("operation_id") or "").strip()
+        expires = payload.get("stop_expires_at") if kind == "stop" else None
+        if kind == "stop" and not operation:
+            if type(expires) not in (int, float) or not math.isfinite(expires):
+                expires = 0.0
+            next_attempt_at = min(next_attempt_at, expires)
         entry = cls(
+            stop_expires_at=expires,
+            stop_outcome_unknown=payload.get("stop_outcome_unknown") is True or expires == 0.0,
             message_id=str(payload.get("message_id") or "").strip(),
             command_text=str(payload.get("command_text") or "").strip(),
-            command_kind=str(payload.get("command_kind") or "").strip(),
+            command_kind=kind,
             expected_turn_id=str(payload.get("expected_turn_id") or "").strip(),
             expected_execution=payload.get("expected_execution"),
             target_control_message_id=str(
                 payload.get("target_control_message_id") or ""
             ).strip(),
-            operation_id=str(payload.get("operation_id") or "").strip(),
+            operation_id=operation,
             attempts=attempts,
             next_attempt_at=next_attempt_at,
             sequence=max(0, int(payload.get("sequence") or 0)),
@@ -374,6 +396,9 @@ class TuiControlOperationReconciler:
                 if not entry.operation_id:
                     # 另一个进程可能在替换后、同步目录前退出。确认同一行仍可恢复再发首次 POST。
                     reaffirm_durable_commit(self.path, "state")
+        if entry.command_kind == "stop" and not entry.operation_id and time.time() >= entry.stop_expires_at:
+            self._expire_stop(entry)
+            return
         if entry.command_kind == "status":
             # 先消费本次查询资格，收尾写盘失败也不会再次请求或重复显示旧卡。
             with self._lock:
@@ -416,12 +441,22 @@ class TuiControlOperationReconciler:
         attempts = entry.attempts + 1
         base = min(self.maximum_delay, self.initial_delay * (2 ** min(attempts, 12)))
         delay = min(self.maximum_delay, base * random.uniform(0.8, 1.2))
+        now = time.time()
+        next_attempt_at = now + delay
+        if entry.command_kind == "stop" and not operation_id:
+            # 丢失应答可能发生在服务端提交之后，后一次明确未执行不能抹去前一次的不确定性。
+            if (result.details or {}).get("effect_outcome") != "not_started":
+                entry = replace(entry, stop_outcome_unknown=True)
+            if now >= entry.stop_expires_at:
+                self._expire_stop(entry)
+                return
+            next_attempt_at = min(next_attempt_at, entry.stop_expires_at)
         retry_saved = self._replace(
             replace(
                 entry,
                 operation_id=operation_id,
                 attempts=attempts,
-                next_attempt_at=time.time() + delay,
+                next_attempt_at=next_attempt_at,
             )
         )
         stop_delivery_confirmed = (
@@ -433,12 +468,23 @@ class TuiControlOperationReconciler:
         if retry_saved and attempts == 1 and not stop_delivery_confirmed:
             self.on_error(RuntimeError("控制确认尚未收到，已安排退避重试。"))
 
-    def _finish(self, entry: TuiControlOperationEntry, callback: Callable[[], None]) -> None:
+    def _expire_stop(self, entry: TuiControlOperationEntry) -> None:
+        reason = ("停止请求已过期，网关未返回送达确认，无法确定原任务是否已停止。系统已停止重试。"
+                  if entry.stop_outcome_unknown else "停止请求未能在期限内送达网关执行，本次没有停止任何任务。")
+        result = ConversationControlResult(
+            "stop", False, reason + "请先核对当前任务，再决定是否重新停止。",
+            error_code="STOP_SUBMISSION_EXPIRED", delivery_status="unknown", control_state="terminal_unknown",
+        )
+        self._finish(entry, lambda: self.on_terminal_unknown(entry, result), only_unbound=True)
+
+    def _finish(self, entry: TuiControlOperationEntry, callback: Callable[[], None], *, only_unbound=False) -> None:
         # 多个终端可能同时读到原回执，只有取走同一持久行的终端展示结果。状态查询另有本机领取权。
         with self._lock, locked_file_transition(self._transition_path()):
             entries = self._read_entries_locked()
             current = entries.pop(entry.message_id, None)
             if current is not None:
+                if only_unbound and current.operation_id:
+                    return  # 另一终端已确认操作号，期限不能截断只读对账。
                 if _control_entry_identity(current) != _control_entry_identity(entry):
                     raise ValueError("TUI control outbox identity changed before completion")
                 self._write_entries_locked(entries, thread_bound=current.thread_bound)
@@ -461,6 +507,8 @@ class TuiControlOperationReconciler:
                 raise ValueError("TUI control outbox identity changed during retry")
             if current.operation_id and entry.operation_id != current.operation_id:
                 return False  # 晚到的运输失败不能覆盖另一终端已确认的只读对账入口。
+            if current.stop_outcome_unknown and not entry.stop_outcome_unknown:
+                entry = replace(entry, stop_outcome_unknown=True)
             entries[entry.message_id] = entry
             self._write_entries_locked(entries, thread_bound=entry.thread_bound)
             return True

@@ -108,7 +108,81 @@ def test_original_runner_ends_on_stop_lane_while_business_and_recovery_are_block
         dispatcher.shutdown()
 
 
-def test_simultaneous_turn_stops_survive_queue_wait_and_settle_original_turns(tmp_path, monkeypatch):
+def _feishu_batch(agent, paths, server, scopes, tmp_path, monkeypatch):
+    import time
+    from collections import Counter
+
+    from agent_py_agent.agent.adapter.manager import ChannelManager, configure_gateway_client
+    from agent_py_agent.agent.adapter.protocol import IncomingMessage
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.tests.test_adapter_ingress import _register_dummy
+
+    manager = ChannelManager(server.server.server_address[1], delivery_state_dir=tmp_path / "delivery",
+                             delivery_poll_interval=0.05)
+    configure_gateway_client(manager, agent)
+    adapter = _register_dummy(manager)
+    adapter.start()
+    submissions, replies = {}, []
+    submit = manager._submit_gateway_payload
+    send = manager._send_gateway_reply
+
+    def measured_submit(payload, msg):
+        start = time.monotonic()
+        result = submit(payload, msg)
+        submissions[msg.message_id] = (start, time.monotonic(), result.operation_id)
+        return result
+
+    def record_reply(msg, *args, **kwargs):
+        sent = send(msg, *args, **kwargs)
+        if sent:
+            replies.append(msg.message_id)
+        return sent
+
+    monkeypatch.setattr(manager, "_submit_gateway_payload", measured_submit)
+    monkeypatch.setattr(manager, "_send_gateway_reply", record_reply)
+    # 让所有会话先持久入队，再同时开放调度，不让顺序构造消息的时间掩盖跨会话串行。
+    pending = {}
+    for scope, owner, path in scopes:
+        chat = scope.conversation_id
+        msg = IncomingMessage(channel="feishu", user_id=scope.user_id, content="/stop",
+                              message_id=f"stop-{path.stem}", conversation_id=chat, timestamp=time.time(),
+                              metadata={"feishu_chat_type": "group", "feishu_chat_id": chat})
+        assert manager.route_message(msg)
+        pending[path] = owner
+
+    start = time.monotonic()
+    manager._delivery_worker.start()
+    try:
+        while pending or len(replies) < len(scopes):
+            assert time.monotonic() - start < 60, (len(pending), len(submissions), len(replies))
+            for path, owner in list(pending.items()):
+                if read_json_file(path).get("cancel_requested"):
+                    request_worker._finish_claimed_gateway_request(
+                        paths, path, path.stem, {"id": path.stem, "status": "interrupted", "ok": False, "response": "已中断"},
+                        conversation_store=owner.conversation_store, execution_agent=owner,
+                    )
+                    del pending[path]
+            operations.drain_stop_obligations(agent, paths)
+            time.sleep(0.01)
+        elapsed = time.monotonic() - start
+    finally:
+        manager._delivery_worker.stop()
+        adapter.stop()
+    expected = [f"stop-{path.stem}" for _, _, path in scopes]
+    assert Counter(replies) == Counter(expected)
+    assert len(adapter._send_calls) == len(expected)
+    for _, _, path in scopes:
+        receipt = operations.read_gateway_control_operation(paths, submissions[f"stop-{path.stem}"][2])
+        assert receipt.state == "completed" and receipt.stop_manifest["acted"]["requests"] == [path.stem]
+        assert receipt.result["details"]["convergence"]["proofs"] == _ALL_PROVEN
+    spans = list(submissions.values())
+    peak = max(sum(a <= t < b for a, b, _ in spans) for t, _, _ in spans)
+    print(f"feishu stops={len(replies)} elapsed={elapsed:.3f}s peak_ask={peak}")
+    assert peak > 1
+
+
+@pytest.mark.parametrize("feishu_ingress", [False, True], ids=["turn-stop", "feishu-ingress"])
+def test_simultaneous_turn_stops_survive_queue_wait_and_settle_original_turns(tmp_path, monkeypatch, feishu_ingress):
     import json
     import time
     from contextlib import ExitStack, closing
@@ -141,14 +215,16 @@ def test_simultaneous_turn_stops_survive_queue_wait_and_settle_original_turns(tm
     server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
 
     def admit(i):
-        channel = "feishu" if i % 2 else "chat"
-        scope = control_service.GatewayControlScope("tester", channel, f"session-{i}")
+        channel = "feishu" if feishu_ingress or i % 2 else "chat"
+        chat = f"oc_chat_{i}" if feishu_ingress else f"session-{i}"
+        metadata = {"channel_chat_type": "group", "channel_chat_id": chat} if feishu_ingress else {}
+        scope = control_service.GatewayControlScope("ou_tester" if feishu_ingress else "tester", channel, chat, metadata)
         owner = control_service.resolve_gateway_scope_agent(agent, scope)
         assert (owner is agent) == (channel == "chat")
         with closing(HTTPConnection(*server.server.server_address, timeout=10)) as client:
             client.request("POST", "/ask", json.dumps({
                 "goal": "queued turn", "conversation_id": scope.conversation_id,
-                "delivery_intent": "queue", "metadata": {"message_id": f"ask-{i}"},
+                "delivery_intent": "queue", "metadata": {**metadata, "message_id": f"ask-{i}"},
             }), {**headers, "X-User-Id": scope.user_id, "X-Channel": channel, "Content-Type": "application/json"})
             with client.getresponse() as response:
                 reply = json.loads(response.read())
@@ -175,6 +251,21 @@ def test_simultaneous_turn_stops_survive_queue_wait_and_settle_original_turns(tm
         scopes = [admit(i) for i in range(42)]
         _drain(paths)
         stack.callback(stop_convergence.register_stop_obligation_waker(paths, lambda: None))
+        finish = server.server._finish_http_request
+        tickets = []
+
+        def timed(request, address):
+            start = time.monotonic()
+            try:
+                return finish(request, address)
+            finally:
+                tickets.append((current_thread().name, round((time.monotonic() - start) * 1000, 2)))
+
+        monkeypatch.setattr(server.server, "_finish_http_request", timed)
+        stack.callback(lambda: print("handler_ms", tickets))
+        if feishu_ingress:
+            _feishu_batch(agent, paths, server, scopes, tmp_path, monkeypatch)
+            return
         router = server.server._lanes
         run = router._run_ticket
         workers = router._stop_executor._max_workers
