@@ -12,7 +12,7 @@ from ..common.strict_json import load_strict_json
 # 函数用途: 取得固定安装的权限事实副本。
 def legacy_permissions(entry) -> dict | None:
     if entry.manifest.host_api_v9:
-        from .host_grants import validate_installation_grant
+        from .host_grant_validation import validate_installation_grant
 
         validate_installation_grant(entry)
     if entry.activation is None or entry.activation.phase == "revoked":

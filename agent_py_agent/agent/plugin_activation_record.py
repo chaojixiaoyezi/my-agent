@@ -43,7 +43,7 @@ class PluginActivation:
                 raise ValueError("固定目录的状态或授权组合无效")
             pinned_tool_declarations(self.pinned_catalog_json)
         # 归一化并核验插件激活记录的 OS 与宿主 API v2 授权集合。
-        from .plugin_permissions.host_grants import normalize_activation_grant
+        from .plugin_permissions.host_grant_validation import normalize_activation_grant
         from .plugin_permissions.records import validate_activation_permission
 
         normalize_activation_grant(self)

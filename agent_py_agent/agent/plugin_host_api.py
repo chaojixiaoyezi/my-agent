@@ -70,7 +70,7 @@ def set_host_api_base(url: str | None) -> None:
 # 函数用途: 为一个插件激活发放宿主 API 地址和令牌，返回要放进插件进程环境的变量。
 def issue_host_api_env(activation_ref, plugin_id: str) -> dict[str, str]:
     from .plugin_activation_ref import PluginActivationRef
-    from .plugin_permissions.host_grants import validate_installation_grant
+    from .plugin_permissions.host_grant_validation import validate_installation_grant
 
     host_json = None
     if isinstance(activation_ref, PluginActivationRef):
@@ -137,7 +137,7 @@ def verify_host_api_token(token: str) -> _Grant | None:
         current = grant.activation_ref.require()
         valid = getattr(current.activation, "activation_id", None) == grant.activation_ref.scope.activation_id
         if grant.host_api_grant_json is not None:
-            from .plugin_permissions.host_grants import (
+            from .plugin_permissions.host_grant_validation import (
                 expiry_timestamp,
                 validate_installation_grant,
             )

@@ -152,7 +152,7 @@ class PluginInstallation:
         from .plugin_permissions.state import validate_legacy_permission
 
         validate_legacy_permission(self)
-        from .plugin_permissions.host_grants import validate_installation_grant
+        from .plugin_permissions.host_grant_validation import validate_installation_grant
 
         validate_installation_grant(self)
 

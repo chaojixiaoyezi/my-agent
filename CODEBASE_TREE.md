@@ -1425,7 +1425,8 @@ agent_py_agent/
 |   |-- streams.py # B2 实时增量回复与终态事件 SSE 流及 MAC 断点重连
 |   `-- tasks.py # D1 任务状态、调用链与子代理树只读观察领域适配器
 |-- agent_py_agent/agent/plugin_manifest_host_v9.py # 插件 Manifest v9 schema 解析与 host_api_v2 权限声明校验
-|-- agent_py_agent/agent/plugin_permissions/host_grants.py # 插件安装/激活授权记录归一化与 v9 能力交集计算
+|-- agent_py_agent/agent/plugin_permissions/host_grant_validation.py # 插件安装和激活授权记录的校验与归一化
+|-- agent_py_agent/agent/plugin_permissions/host_grants.py # 交互选择与 v9 授权确认
 |-- agent_py_agent/agent/user_space/local_user_store.py # 本地普通账号（owners/local/<user_id>）无链接原子存储与状态投影
 |-- agent_py_agent/agent/user_space/local_user_lifecycle.py # 本地普通账号创建、密码哈希/改密、幂等回执、种子初始化与启停生命周期服务
 |-- agent_py_agent/agent/user_space/user_auth.py # 本地普通用户与飞书首连用户双源统一密码登录、HMAC 会话签发与实时修订验签服务

@@ -49,6 +49,12 @@ import pytest
         from agent_py_agent.agent.user_space.feishu_sheet_authorization import authorize_sheet_write
         assert authorize_sheet_write(None, None, {"action": "sheet_read"}, {}) is None
     """),
+    ("plugin_permissions.host_grants", """
+        from types import SimpleNamespace
+        from agent_py_agent.agent.plugin_permissions.state import legacy_permissions
+        entry = SimpleNamespace(manifest=SimpleNamespace(host_api_v9=True), activation=None, legacy_permission_json=None)
+        assert legacy_permissions(entry) is None
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"
