@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import stat
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -13,7 +14,52 @@ from ..common.nofollow_fs import (
     _openat_file,
     open_directory_beneath,
 )
+from ..io.verified_read_cache import _directory_real_path
 from ._agents_contract_fields import AgentsContractError
+
+_DEFAULT_OPEN_DIRECTORY_BENEATH = open_directory_beneath
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+
+
+def _try_open_verified_nofollow_dir(target: Path) -> int:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if (open_directory_beneath is not _DEFAULT_OPEN_DIRECTORY_BENEATH
+            or not target.is_absolute() or os.path.normpath(str(target)) != str(target)
+            or not _OPEN_BY_DIR_FD or not o_dir or not o_nofollow):
+        return -1
+    flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(target, flags)
+    except OSError:
+        return -1
+    if _directory_real_path(descriptor) == os.fsencode(str(target)):
+        return descriptor
+    os.close(descriptor)
+    return -1
+
+
+def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, int]] | None:
+    expected = os.fsencode(str(path.parent))
+    current = Path(path.anchor)
+    chain: list[tuple[int, int]] = []
+    try:
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+        chain.append((info.st_dev, info.st_ino))
+        for part in path.parts[1:-1]:
+            current = current / part
+            info = os.lstat(current)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                return None
+            chain.append((info.st_dev, info.st_ino))
+        actual = os.fstat(parent_fd)
+    except OSError:
+        return None
+    if chain[-1] != (actual.st_dev, actual.st_ino) or _directory_real_path(parent_fd) != expected:
+        return None
+    return chain
 
 # 本地来源原字节最大2MiB；读取同FD时多取一字节判断超限，不静默裁剪正文。
 AGENTS_SOURCE_MAX_BYTES = 2 * 1024 * 1024
@@ -32,20 +78,53 @@ def _identity_digest(records: list[tuple[int, int]]) -> str:
 @contextmanager
 def source_descriptor(path: Path, *, writable: bool = False, create: bool = False, expected_parent: int | None = None):
     parent = descriptor = None
+    chain = None
     try:
-        parent = open_directory_beneath(path.anchor, (), require_dir_fd=True)
-        value = os.fstat(parent)
-        chain = [(value.st_dev, value.st_ino)]
-        for part in path.parts[1:-1]:
-            child = _openat_directory(parent, part)
-            os.close(parent)
-            parent = child
+        fast_parent = _try_open_verified_nofollow_dir(path.parent)
+        if fast_parent >= 0:
+            parent = fast_parent
+            _verify_parent_descriptor(parent, expected_parent)
+            if not create:
+                descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600)
+                chain = _ancestor_chain_identities(path, parent)
+                if chain is not None:
+                    value = os.fstat(descriptor)
+                    chain.append((value.st_dev, value.st_ino))
+                else:
+                    _close_source_descriptors(descriptor, parent)
+                    parent = descriptor = None
+            else:
+                chain = _ancestor_chain_identities(path, parent)
+                if chain is not None:
+                    descriptor = _openat_file(parent, path.name, _source_open_flags(writable, True), 0o600)
+                    value = os.fstat(descriptor)
+                    chain.append((value.st_dev, value.st_ino))
+                else:
+                    os.close(parent)
+                    parent = None
+        elif not create and expected_parent is None and path.parent.parent != path.parent:
+            gp_fd = _try_open_verified_nofollow_dir(path.parent.parent)
+            if gp_fd >= 0:
+                try:
+                    os.stat(path.parent.name, dir_fd=gp_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    raise
+                finally:
+                    os.close(gp_fd)
+        if descriptor is None:
+            parent = open_directory_beneath(path.anchor, (), require_dir_fd=True)
             value = os.fstat(parent)
+            chain = [(value.st_dev, value.st_ino)]
+            for part in path.parts[1:-1]:
+                child = _openat_directory(parent, part)
+                os.close(parent)
+                parent = child
+                value = os.fstat(parent)
+                chain.append((value.st_dev, value.st_ino))
+            _verify_parent_descriptor(parent, expected_parent)
+            descriptor = _openat_file(parent, path.name, _source_open_flags(writable, create), 0o600)
+            value = os.fstat(descriptor)
             chain.append((value.st_dev, value.st_ino))
-        _verify_parent_descriptor(parent, expected_parent)
-        descriptor = _openat_file(parent, path.name, _source_open_flags(writable, create), 0o600)
-        value = os.fstat(descriptor)
-        chain.append((value.st_dev, value.st_ino))
     except FileNotFoundError:
         _close_source_descriptors(descriptor, parent)
         raise
@@ -119,7 +198,9 @@ def read_source_bytes(path: Path, *, limit=AGENTS_SOURCE_MAX_BYTES, expected_ide
 # LLM: 只从受控owner根创建persona；根身份及各段均严格核验，不因目录不存在走普通mkdir路径。
 # 函数用途: 安全创建配置目录并返回可供后续at操作的父FD。
 def open_control_directory(home: Path, *, create=False) -> int:
-    descriptor = open_directory_beneath(home.anchor, home.parts[1:], require_dir_fd=True)
+    descriptor = _try_open_verified_nofollow_dir(Path(home))
+    if descriptor < 0:
+        descriptor = open_directory_beneath(home.anchor, home.parts[1:], require_dir_fd=True)
     try:
         if create:
             _create_persona_directory(descriptor)
