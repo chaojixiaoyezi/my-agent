@@ -11,13 +11,13 @@ run snapshot passed to this module.
 
 from typing import Any
 
-from .error_taxonomy import error_contract, tool_failure_taxonomy
+from .error_taxonomy import ErrorContract, error_contract, tool_failure_taxonomy
 from .tool_runtime_snapshot import ToolRuntimeSnapshot
 
 
 # LLM: manifest 只能投影同一 run 的 ToolRuntimeSnapshot；禁止接收 dict/spec 并猜测已删除字段。
 # 函数用途: 将不可变工具运行快照转成目录、归档和诊断共用的机器清单。
-def tool_manifest_payload(snapshot: object) -> dict[str, object]:
+def tool_manifest_payload(snapshot: object, *, include_failure_catalog: bool = True) -> dict[str, object]:
     if not isinstance(snapshot, ToolRuntimeSnapshot):
         raise TypeError("tool manifest requires ToolRuntimeSnapshot")
     # snapshot.runtimes 已经是本 run 的 owner、allowlist 与 availability 交集。
@@ -50,8 +50,7 @@ def tool_manifest_payload(snapshot: object) -> dict[str, object]:
             {"name": name, "error_code": code, "reason": reason}
             for name, code, reason in snapshot.unavailable_tools
         ],
-        "failure_taxonomy": tool_failure_taxonomy(),
-        "failure_contracts": _failure_contracts(),
+        **(manifest_failure_fields(*manifest_failure_catalog()) if include_failure_catalog else {}),
         "tools": [
             _runtime_item(
                 runtime,
@@ -213,7 +212,17 @@ def _permission_mode(owner_type: str) -> str:
     return "same_as_root_agent" if owner_type == "main_agent" else "owner_scoped"
 
 
-def _failure_contracts() -> list[dict[str, Any]]:
+def manifest_failure_catalog() -> tuple[tuple[str, ...], tuple[ErrorContract, ...]]:
+    """保留排序后的代码及其冻结合同，目录和投影共用同一次读取。"""
+    codes = tuple(tool_failure_taxonomy())
+    return codes, tuple(map(error_contract, codes))
+
+
+def manifest_failure_fields(codes: tuple[str, ...], contracts: tuple[ErrorContract, ...]) -> dict[str, object]:
+    return {"failure_taxonomy": list(codes), "failure_contracts": _failure_contracts(codes, contracts)}
+
+
+def _failure_contracts(codes: tuple[str, ...], contracts: tuple[ErrorContract, ...]) -> list[dict[str, Any]]:
     return [
         {
             "code": code,
@@ -222,9 +231,8 @@ def _failure_contracts() -> list[dict[str, Any]]:
             "recommended_action": contract.recommended_action,
             "recovery_hint": contract.recovery_hint,
         }
-        for code in tool_failure_taxonomy()
-        for contract in [error_contract(code)]
+        for code, contract in zip(codes, contracts, strict=True)
     ]
 
 
-__all__ = ["tool_manifest_payload"]
+__all__ = ["manifest_failure_catalog", "manifest_failure_fields", "tool_manifest_payload"]
