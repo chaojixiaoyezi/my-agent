@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -20,6 +21,7 @@ import tracemalloc
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, contextmanager
+from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,8 @@ from ..runtime_db.operations import (
 )
 from ..runtime_db.schema import runtime_db_path
 from ..scheduler.store_snapshot import read_atomic_store_bytes
+from ..tooling.mcp_client import open_gateway_mcp_pool as open_gateway_mcp_pool
+from ..tooling.mcp_client import seal_shared_mcp_servers, unsettled_shared_mcp_count
 from ..tooling.process_registry import _process_instance_terminated
 from ..tooling.process_resource_stop import (
     FrozenProcessStop,
@@ -57,6 +61,38 @@ DEFAULT_BACKGROUND_STOP_TIMEOUT_SECONDS = 10.0
 _POLL_SECONDS = 0.1
 # tracemalloc是进程全局设施；本入口串行短快照，不能互相停止对方的追踪窗口。
 _MEMORY_DIAGNOSTICS_LOCK = threading.RLock()
+
+
+def begin_gateway_mcp_drain():
+    """与 HTTP 和后台收尾并行，所有进程共享同一停机截止时间。"""
+    servers = seal_shared_mcp_servers()
+
+    def stop_batch(batch):
+        for server in batch:
+            try:
+                server.retire("MCP_GATEWAY_DRAIN")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("MCP_DRAIN_FAILED server=%s error=%s", server.config.name, type(exc).__name__)
+
+    workers = []
+    # 固定清理并发上限，避免停机时按用户数创建线程。
+    count = min(8, len(servers))
+    for index in range(count):
+        worker = threading.Thread(target=stop_batch, args=(servers[index::count],), name="mcp-drain", daemon=True)
+        try:
+            Context().run(worker.start)
+        except RuntimeError:
+            logging.getLogger(__name__).warning("MCP_DRAIN_WORKER_UNAVAILABLE")
+            continue
+        workers.append(worker)
+
+    def finish(timeout):
+        end = time.monotonic() + timeout
+        for worker in workers:
+            worker.join(max(0.0, end - time.monotonic()))
+        return unsettled_shared_mcp_count()
+
+    return finish
 
 
 def _allocation_tracing_unavailable():

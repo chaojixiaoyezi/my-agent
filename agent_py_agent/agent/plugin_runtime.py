@@ -15,8 +15,6 @@ import weakref
 import zipfile
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, wait
-from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,7 +29,6 @@ from .capability.agents_source_processes import (
     register_source_registry,
     source_process_boundary,
 )
-from .common.cancellation import register_cancellation_callback
 from .common.fast_dataclass import fast_replace
 from .common.log_redaction import credential_echo_variants as _credential_variants_from_values
 from .common.nofollow_fs import open_directory_beneath
@@ -71,10 +68,11 @@ from .tooling.mcp_client import (
     MCPServerConfig,
     MCPStdioClient,
     MCPToolInfo,
+    RegistryMCPClient,
     sanitize_credentials,
 )
 from .tooling.mcp_declarations import MCPPublication, resolve_server_declarations
-from .tooling.mcp_protocol import require_mcp_execution_authority, require_mcp_wait
+from .tooling.mcp_protocol import require_mcp_execution_authority
 from .tooling.mcp_registration import (
     _ERROR_CODE_MAP,
     MCPProxyTool,
@@ -1007,37 +1005,32 @@ class DeclaredMCPProxyTool(MCPProxyTool):
         return ToolAvailability.ready()
 
     def _execute(self, params, context):
-        with self.client.reserve_call():
-            try:
-                require_mcp_execution_authority(context.execution_authority_check if context else None)
+        try:
+            require_mcp_execution_authority(context.execution_authority_check if context else None)
+            with self.client.reserve_call():
                 _, tools = self.client.ensure_started()
-            except MCPError as exc:
-                return self._error_result(
-                    str(exc), _ERROR_CODE_MAP.get(exc.code, "TOOL_UNAVAILABLE"),
-                    reported_error_code=exc.code, effect_outcome="not_started",
-                    error_details={"stage": "pre_call", "reported_cause": exc.code, "side_effect_state": "not_started"},
-                    next_action=self._mcp_exception_next_action(exc.code, "not_started", self._resolved_effect()),
-                )
-            return tools[self.remote_tool]._execute(params, context)
+                return tools[self.remote_tool]._execute(params, context)
+        except MCPError as exc:
+            return self._error_result(
+                str(exc), _ERROR_CODE_MAP.get(exc.code, "TOOL_UNAVAILABLE"),
+                reported_error_code=exc.code, effect_outcome="not_started",
+                error_details={"stage": "pre_call", "reported_cause": exc.code, "side_effect_state": "not_started"},
+                next_action=self._mcp_exception_next_action(exc.code, "not_started", self._resolved_effect()),
+            )
 
 
-class DeclaredMCPClient(MCPStdioClient):
-    """一份服务配置持有一份连接租约。并发首用等待同一个启动结果。"""
+class DeclaredMCPClient(RegistryMCPClient):
+    """静态目录可在启动前展示，首次执行必须对照本代真实 schema。"""
 
     lazy = True
 
-    def __init__(self, config: MCPServerConfig, tools: tuple[MCPToolInfo, ...], *, runtime_repo: object | None):
-        MCPStdioClient.__init__(self, config)
-        self._ready = threading.Condition()
-        self._startup: Future[tuple[MCPTransport, dict[str, MCPProxyTool]]] | None = None
-        self._active: tuple[MCPTransport, dict[str, MCPProxyTool]] | None = None
-        self._attempts, self._retry_at = 0, 0.0
-        self._failure: tuple[str, str] | None = None
-        self._in_flight = 0
-        self.last_used = time.monotonic()
+    def __init__(self, config: MCPServerConfig, tools: tuple[MCPToolInfo, ...], *, runtime_repo: object | None,
+                 root=None, idle=600):
+        super().__init__(config, root=root, idle=idle, catalog=[asdict(tool) for tool in tools])
         self._declarations = resolve_server_declarations(config, tools)
         self._source = _BindingSource(config.name, f"mcp:{config.name}", "", runtime_repo)
         self._schemas = {tool.name: tool.input_schema for tool in tools}
+        self._bound = None
         self.tools = tuple(self._proxy(tool) for tool in tools)
         if len({tool.model_spec.name for tool in self.tools}) != len(self.tools):
             raise MCPError("MCP 宿主工具目录名称冲突。请核对工具的注册名称。", code="MCP_CONFIG_INVALID")
@@ -1053,10 +1046,10 @@ class DeclaredMCPClient(MCPStdioClient):
         facade.observation_binding = proxy.observation_binding
         return facade
 
-    def _bind_tools(self, transport: MCPTransport) -> dict[str, MCPProxyTool]:
+    def validate_catalog(self, tools):
         actual = {
             info.name: canonicalize_tool_input_schema(info.input_schema)
-            for info in self.list_tools(transport=transport)
+            for info in tools
         }
         if actual != self._schemas:
             mismatch = sorted(name for name in actual.keys() | self._schemas.keys()
@@ -1065,6 +1058,12 @@ class DeclaredMCPClient(MCPStdioClient):
                                               reasons=tuple({"tool": name, "code": "schema_mismatch"} for name in mismatch))
             raise MCPError("MCP 实际工具目录与宿主声明不匹配。请核对已部署服务版本和宿主声明。",
                            code="MCP_PROTOCOL_ERROR")
+
+    def ensure_started(self) -> tuple[MCPTransport, dict[str, MCPProxyTool]]:
+        transport = self.reconnect()
+        cached = self._bound
+        if cached and cached[0] is self.published_catalog:
+            return transport, cached[1]
         activation_id = f"{self._source.provider_id}:{transport.connection_id[:16]}"
         bound = {}
         for facade in self.tools:
@@ -1073,114 +1072,13 @@ class DeclaredMCPClient(MCPStdioClient):
             if binding is not None:
                 proxy.observation_binding = fast_replace(binding, activation_id=activation_id)
             bound[proxy.remote_tool] = proxy
-        return self.publish_tools(transport, lambda: bound)
 
-    def _start_and_publish(self, future: Future) -> None:
-        transport = None
-        try:
-            transport = self.reconnect()
-            tools = self._bind_tools(transport)
-        except BaseException as exc:
-            if transport is not None:
-                disconnect_failed_mcp_transport(self, transport)
-            with self._ready:
-                code = exc.code if isinstance(exc, MCPError) else "MCP_SERVER_START_FAILED"
-                if not self.is_closed() and code != "MCP_CANCELLED":
-                    self._attempts += 1
-                    self._retry_at = time.monotonic() + min(60.0, float(2 ** min(self._attempts - 1, 6)))
-                    self._failure = (code, str(exc))
-                    if self.publication is None or self.publication.status != "rejected":
-                        self.publication = MCPPublication("unavailable", code=code)
-                self._active = self._startup = None
-                future.set_exception(exc)
-                self._ready.notify_all()
-            if not isinstance(exc, Exception):
-                raise
-        else:
-            with self._ready:
-                self._attempts, self._retry_at = 0, 0.0
-                self._failure = None
-                self._active = (transport, tools)
-                self.publication = MCPPublication("published", tool_count=len(tools), notices=self._declarations.notices)
-                self._startup = None
-                future.set_result(self._active)
-                self._ready.notify_all()
+        def publish():
+            self._bound = self.published_catalog, bound
+            self.publication = MCPPublication("published", tool_count=len(bound), notices=self._declarations.notices)
+            return bound
 
-    def _wake_waiters(self) -> None:
-        with self._ready:
-            self._ready.notify_all()
-
-    def ensure_started(self) -> tuple[MCPTransport, dict[str, MCPProxyTool]]:
-        deadline = time.monotonic() + self.config.connect_timeout
-        with register_cancellation_callback(self._wake_waiters):
-            while True:
-                with self._ready:
-                    require_mcp_wait(deadline, self._closed)
-                    if (self._startup is None and self._active is not None
-                            and self.is_running() and not self.tools_changed):
-                        return self._active
-                    if self._failure is not None and time.monotonic() < self._retry_at:
-                        code, detail = self._failure
-                        raise MCPError(f"MCP 服务正在退避：{detail}", code=code, effect_outcome="not_started")
-                    future = self._startup
-                    leader = future is None
-                    if leader:
-                        future = self._startup = Future()
-                    else:
-                        while not future.done():
-                            require_mcp_wait(deadline, self._closed)
-                            self._ready.wait(max(0, deadline - time.monotonic()))
-                if leader:
-                    self._start_and_publish(future)
-                require_mcp_wait(deadline, self._closed)
-                error = future.exception()
-                if error is None:
-                    return future.result()
-                if isinstance(error, MCPError):
-                    if error.code == "MCP_CANCELLED" and not leader:
-                        continue
-                    raise MCPError(str(error), code=error.code, effect_outcome="not_started") from error
-                raise MCPError(f"MCP 服务启动或目录核对失败：{type(error).__name__}: {error}",
-                               code="MCP_SERVER_START_FAILED", effect_outcome="not_started") from error
-
-    @contextmanager
-    def reserve_call(self):
-        with self._ready:
-            self._in_flight += 1
-        try:
-            yield
-        finally:
-            with self._ready:
-                self._in_flight -= 1
-                self.last_used = time.monotonic()
-
-    def idle_stop_if_due(self, now, idle_stop_seconds):
-        with self._ready:
-            if (self._startup is not None or self._in_flight or self.is_closed()
-                    or idle_stop_seconds <= 0 or now - self.last_used < idle_stop_seconds):
-                return None
-            with self._state_lock:
-                transport = self._transport
-                published = self._active is not None and self._active[0] is transport
-                if transport is None or not (published and transport.is_running() or transport.cleanup_unconfirmed()):
-                    return None
-            receipt = self.disconnect(transport=transport)
-            if published:
-                self._active = None
-            return receipt
-
-    def stop(self):
-        receipt = MCPStdioClient.stop(self)
-        with self._ready:
-            pending = self._startup
-            self._ready.notify_all()
-        if pending is not None:
-            # Popen 尚未返回时原 stop 只能撤销准入，须等启动线程回收同一候选。
-            wait((pending,))
-            receipt = MCPStdioClient.stop(self)
-        with self._ready:
-            self._active = None
-        return receipt
+        return transport, self.publish_tools(transport, publish)
 
 
 # LLM: 一个客户端只属于安装表中的固定代次；沿原 MCP 重连/关闭与资源登记，不接收包提供的 owner、argv 或宿主地址。

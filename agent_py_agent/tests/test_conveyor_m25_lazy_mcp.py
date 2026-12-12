@@ -21,7 +21,7 @@ from agent_py_agent.agent import plugin_runtime
 from agent_py_agent.agent.agent_core.runner import worker
 from agent_py_agent.agent.common.cancellation import CancellationToken
 from agent_py_agent.agent.common.fast_dataclass import fast_replace
-from agent_py_agent.agent.plugin_runtime import DeclaredMCPClient, PluginMCPClient, plugin_tool_name
+from agent_py_agent.agent.plugin_runtime import PluginMCPClient, plugin_tool_name
 from agent_py_agent.agent.tooling import mcp_client, mcp_protocol, plugin_registration
 from agent_py_agent.agent.tooling import registry as registry_module
 from agent_py_agent.agent.tooling.computer_use_profile import (
@@ -229,7 +229,7 @@ def test_close_racing_first_process_creation_waits_for_cleanup(tmp_path, process
                 assert process_created.wait(_WAIT)
                 close = pool.submit(worker._close_worker_mcp_clients, agent)
                 assert close_entered.wait(_WAIT)
-                assert client._closed.wait(_WAIT)
+                assert client._server._closed.wait(_WAIT)
                 assert not close.done()
             finally:
                 release.set()
@@ -288,7 +288,7 @@ def test_cancelled_worker_releases_borrow_and_next_worker_uses_service(tmp_path,
     assert all(process.poll() is not None for _, process in processes)
 
 
-def test_declared_worker_keeps_dynamic_discovery_and_main_eagerness(tmp_path, processes):
+def test_declared_worker_keeps_dynamic_discovery_and_main_lazy_start(tmp_path, processes):
     servers = {
         "computer_use": _server("computer_use"),
         "workspace_peek": _server("workspace_peek", declared=False),
@@ -302,6 +302,7 @@ def test_declared_worker_keeps_dynamic_discovery_and_main_eagerness(tmp_path, pr
         assert [name for name, _ in processes] == ["workspace_peek"]
         main.prepare_for_run()
         main.prepare_for_run()
+        assert [name for name, _ in processes] == ["workspace_peek"]
         assert _invoke(main, main.runtime_snapshot(allowed_tools=[_ECHO])).ok
         assert [name for name, _ in processes] == ["workspace_peek", "computer_use"]
     finally:
@@ -497,11 +498,3 @@ def test_fast_frozen_dto_matches_plain_dataclass(cls, arguments, changes):
         assert hash(converted) == expected_hash
     assert asdict(replace(baseline, **changes)) == asdict(fast_replace(converted, **changes))
     assert pickle.loads(pickle.dumps(converted)) == converted
-
-
-def test_declared_client_direct_base_calls_keep_mro():
-    descendants = [DeclaredMCPClient]
-    for cls in descendants:
-        descendants.extend(cls.__subclasses__())
-        mro = cls.__mro__
-        assert mro[mro.index(DeclaredMCPClient) + 1] is mcp_client.MCPStdioClient

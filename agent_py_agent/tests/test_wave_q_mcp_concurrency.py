@@ -140,7 +140,9 @@ def test_slow_handshake_only_waits_for_explicit_mcp_dependency(registry, monkeyp
 
     monkeypatch.setattr(MCPStdioClient, "start", start)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        prepare = pool.submit(registry.prepare_for_run)
+        registry.prepare_for_run()
+        assert not entered.is_set()
+        prepare = pool.submit(registry.runtime_snapshot, allowed_tools=[_REMOTE])
         try:
             assert entered.wait(_WAIT), "初次准备未进入 MCP 握手"
             snapshot = pool.submit(prepare_local).result(timeout=2)
@@ -153,7 +155,7 @@ def test_slow_handshake_only_waits_for_explicit_mcp_dependency(registry, monkeyp
         prepare.result(timeout=_WAIT)
 
     with attempts_lock:
-        assert attempts == registry._mcp_clients and len(attempts) == 1
+        assert attempts == [registry._mcp_clients[0]._server]
     ready = registry.runtime_snapshot(allowed_tools=[_REMOTE], mcp_deadline=monotonic() + _WAIT)
     assert _REMOTE in ready.available_tool_names
 
@@ -222,6 +224,7 @@ def test_borrowed_facade_projects_owner_catalog_after_connection_claim_is_remove
     try:
         assert facade.share_same_owner_mcp_state_from(registry)
         registry.prepare_for_run()
+        registry.runtime_snapshot(allowed_tools=[_REMOTE], mcp_deadline=monotonic() + 0.05)
         assert entered.wait(_WAIT), "owner 未进入 MCP 握手"
         with registry._mcp_prepare_lock:
             (client,) = registry._mcp_clients
@@ -234,7 +237,7 @@ def test_borrowed_facade_projects_owner_catalog_after_connection_claim_is_remove
         assert _REMOTE in registry.tools
         assert _REMOTE not in facade.tools
 
-        monkeypatch.setattr(client, "start", unexpected_network_call)
+        monkeypatch.setattr(client._server, "start", unexpected_network_call)
         monkeypatch.setattr(client, "reconnect", unexpected_network_call)
         monkeypatch.setattr(client, "list_tools", unexpected_network_call)
         snapshot = facade.runtime_snapshot(allowed_tools=[_REMOTE])

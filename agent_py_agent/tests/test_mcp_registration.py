@@ -691,7 +691,7 @@ def test_registry_retains_failed_startup_and_recovers_on_later_run(tmp_path):
         assert "mcp__late__ready" not in registry.tools
 
         server.write_text(_single_tool_server("ready"), encoding="utf-8")
-        registry._mcp_retry_state.clear()
+        registry._mcp_clients[0]._server.retry_at = 0.0
         registry.prepare_for_run_and_wait()
 
         snapshot = registry.runtime_snapshot()

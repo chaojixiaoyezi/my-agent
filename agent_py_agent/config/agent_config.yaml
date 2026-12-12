@@ -1109,7 +1109,7 @@ plugin_events_enabled: false
 # 能力包自带 MCP 工具服务的总开关（默认关闭）。false 只允许安装和查看，拒绝启用且不启动服务；true 才允许确认后启用。
 # 这是安全边界，只能你本人在 /settings 修改；模型不能改。修改后重启 Gateway 生效，服务始终强制使用系统沙箱。
 capability_pack_mcp_enabled: false
-# 能力包 MCP 服务空闲多少秒后停止（默认 600 秒）；0 表示永不因空闲停止，不会因此停用能力包。
+# 普通共享 MCP 和能力包 MCP 服务空闲多少秒后停止（默认 600 秒）；0 表示永不因空闲停止，不会因此停用能力包。
 # 这是安全边界，只能你本人在 /settings 修改；模型不能改。修改后重启 Gateway 生效。
 capability_pack_mcp_idle_stop_seconds: 600
 

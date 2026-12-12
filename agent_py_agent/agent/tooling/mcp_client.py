@@ -28,6 +28,8 @@ from __future__ import annotations
 """
 
 import atexit
+import hashlib
+import json
 import logging
 import os
 import queue
@@ -38,8 +40,10 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import Context
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -47,7 +51,7 @@ from ..common.log_redaction import redact_sensitive_output_text
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from .background_process_launch import BackgroundLaunchError, _StartupAuthorityTimeout
 from .mcp_declarations import MCPPublication, parse_tool_approvals, parse_tool_observations
-from .mcp_protocol import MCPError, bounded_mcp_lock
+from .mcp_protocol import MCPError, bounded_mcp_lock, require_mcp_wait
 from .mcp_transport import (
     MCPCleanupReceipt,
     MCPTransport,
@@ -514,12 +518,17 @@ _PENDING_MCP_CLEANUP_BY_OWNER: dict[str, set[MCPStdioClient]] = {}
 _COLLECTED_MCP_OWNERS: queue.SimpleQueue[str] = queue.SimpleQueue()
 _EXIT_HOOK_LOCK = threading.Lock()
 _EXIT_HOOK_REGISTERED = False
+_SHARED_SERVERS: dict[tuple, _SharedMCPServer] = {}
+_SHARED_DRAINING = False
 _MCP_REAPER_RUNNING = False
 # H17D-06：回收线程启动失败后不早于该单调时刻再试（None 表示没有待退避的失败），线程耗尽时不让每个入口都重复尝试。
 _MCP_REAPER_RETRY_AT: float | None = None
 
 
 def _reset_mcp_lifecycle_after_fork() -> None:
+    global _SHARED_SERVERS, _SHARED_DRAINING
+    _SHARED_DRAINING = False
+    _SHARED_SERVERS = {}
     global _LIVE_MCP_CLIENTS, _PENDING_MCP_CLEANUP, _EXIT_HOOK_LOCK, _MCP_REAPER_RUNNING
     global _LIVE_MCP_CLIENTS_BY_OWNER, _PENDING_MCP_CLEANUP_BY_OWNER, _COLLECTED_MCP_OWNERS, _MCP_REAPER_RETRY_AT
     _LIVE_MCP_CLIENTS = weakref.WeakSet()
@@ -1169,7 +1178,7 @@ class MCPStdioClient:
 
     # LLM: 先撤销再清理；仅确认清理后移除弱追踪，启动pending和未知异常留在集合，不改报not_started。
     # 函数用途: 永久关闭客户端，返回原资源或进程树回执，禁止后续重连。
-    def stop(self) -> MCPCleanupReceipt:
+    def stop(self, *, grace_seconds: float | None = None) -> MCPCleanupReceipt:
         with self._state_lock:
             self._closed.set()
             transport, starting, failure = self._transport, self._starting, self._launch_failure
@@ -1179,7 +1188,7 @@ class MCPStdioClient:
             if transport is not None:
                 transport.revoke()
         if transport is not None:
-            receipt = transport.terminate()
+            receipt = transport.terminate() if grace_seconds is None else transport.terminate(grace_seconds=grace_seconds)
             if receipt.confirmed:
                 with _EXIT_HOOK_LOCK:
                     _untrack_live_client_locked(self)
@@ -1352,3 +1361,297 @@ class MCPStdioClient:
             if isinstance(normalized.get("content"), str):
                 normalized["content"] += warning_suffix
         return normalized
+
+
+def _shared_mcp_key(config, root, catalog):
+    # 包含不可由 raw 声明覆盖的宿主身份、环境过滤和目录。索引与日志不保存明文启动参数。
+    effective = asdict(config)
+    effective["host_credential_env_names"] = sorted(config.host_credential_env_names)
+    effective["env"] = build_safe_env(config.env, host_credential_env_names=config.host_credential_env_names)
+    effective["cwd"] = str(Path(config.cwd).absolute())
+    payload = json.dumps([root, effective, catalog], sort_keys=True, default=str, ensure_ascii=False)
+    return config.runtime_owner_id, config.name, hashlib.sha256(payload.encode()).digest()
+
+
+@dataclass(frozen=True, eq=False)
+class _SharedCatalog:
+    transport: MCPTransport
+    tools: list[MCPToolInfo]
+
+
+class _SharedMCPServer(MCPStdioClient):
+    def __init__(self, config, key, idle):
+        super().__init__(config)
+        self.key = key
+        self.idle = idle
+        self.users = weakref.WeakSet()
+        self.last_used = time.monotonic()
+        self.busy = 0
+        self.retiring = False
+        self.catalog: _SharedCatalog | None = None
+        self.failure: tuple[str, str] | None = None
+        self.attempts = 0
+        self.retry_at = 0.0
+
+    def discover(self, lease: RegistryMCPClient) -> _SharedCatalog:
+        deadline = time.monotonic() + self.config.connect_timeout
+        # 原连接锁只串行化启动和分页发现。tools/call 继续使用 transport 的逐请求 ID 和读写准入。
+        with bounded_mcp_lock(self._connect_lock, deadline, closed=self._closed):
+            lease.require_open()
+            if self.failure and time.monotonic() < self.retry_at:
+                code, message = self.failure
+                raise MCPError(message, code=code, effect_outcome="not_started")
+            current = self.catalog
+            if current and self.is_running() and not self.tools_changed:
+                return current
+            transport = None
+            try:
+                transport = self.reconnect()
+                tools = self.list_tools(transport=transport)
+                lease.validate_catalog(tools)
+                self.catalog = self.publish_tools(transport, lambda: _SharedCatalog(transport, tools))
+            except Exception as exc:
+                code = exc.code if isinstance(exc, MCPError) else "MCP_SERVER_START_FAILED"
+                # 调用者取消/排队超时不能撤销别人的连接。未完成的目录由下一位重新发现。
+                if code in {"MCP_CANCELLED", "MCP_TIMEOUT"} and current and current.transport is transport:
+                    raise
+                self.catalog = None
+                if transport is not None:
+                    self.disconnect(transport=transport)
+                if code == "MCP_CANCELLED" or self.is_closed():
+                    raise
+                detail = sanitize_credentials(str(exc))[:400] if isinstance(exc, MCPError) else type(exc).__name__
+                message = (f"服务 {self.config.name} 无法提供工具目录（{code}）：{detail}。本次工具未执行。"
+                           "可以先用其他可用工具，或询问用户是否稍后再试；服务恢复后将自动重新连接。")
+                delay = min(60, 2 ** min(self.attempts, 6))
+                self.attempts += 1
+                self.retry_at = time.monotonic() + delay
+                self.failure = code, message
+                logging.getLogger(__name__).warning("MCP_DISCOVERY_BACKOFF server=%s code=%s retry_seconds=%s", self.config.name, code, delay)
+                raise MCPError(message, code=code, effect_outcome="not_started") from exc
+            self.attempts, self.retry_at, self.failure = 0, 0.0, None
+            require_mcp_wait(deadline, self._closed)
+            return self.catalog
+
+    def reap(self, now):
+        with _EXIT_HOOK_LOCK:
+            if self.retiring or self.busy:
+                return
+            if self.failure:
+                if now < self.retry_at + 60:
+                    return
+            elif self.users and (not self.idle or now - self.last_used < self.idle):
+                return
+            self.retiring = True
+        self.retire("MCP_IDLE")
+
+    def stop(self, *, grace_seconds=3.0):
+        receipt = super().stop(grace_seconds=grace_seconds)
+        if receipt.confirmed:
+            with _EXIT_HOOK_LOCK:
+                if _SHARED_SERVERS.get(self.key) is self:
+                    del _SHARED_SERVERS[self.key]
+        return receipt
+
+    def retire(self, reason):
+        grace = 0 if _SHARED_DRAINING else 3.0
+        receipt = self.stop(grace_seconds=grace)
+        if not receipt.confirmed and receipt.method == "launch_pending":
+            # Popen 尚未交付句柄。stop 已封闭准入，等原启动者交还同一进程再确认。
+            with self._connect_lock:
+                receipt = self.stop(grace_seconds=grace)
+        if not receipt.confirmed and self.cleanup_has_retry_target():
+            with _EXIT_HOOK_LOCK:
+                _add_pending_cleanup_locked(self)
+            _ensure_mcp_reaper()
+        logging.getLogger(__name__).info("%s server=%s confirmed=%s", reason, self.config.name, receipt.confirmed)
+        return receipt
+
+
+class RegistryMCPClient:
+    """一个注册表的一份租约。共享原始目录，不共享代理、观察库、授权或请求上下文。"""
+
+    def __init__(self, config: MCPServerConfig, *, root=None, idle=600, catalog=None):
+        self.config = config
+        self.key = _shared_mcp_key(config, root, catalog)
+        self.idle = idle
+        self.pid = os.getpid()
+        self._server = None
+        self._released = False
+        self.catalog_requested = False
+        self.published_catalog: _SharedCatalog | None = None
+        self.publication = None
+
+    def is_closed(self):
+        return self._released or self.pid != os.getpid() or getattr(self, "_registry_policy_retiring", False)
+
+    def require_open(self):
+        if _SHARED_DRAINING or self.is_closed():
+            raise MCPError("MCP 注册已撤销，请从新一轮目录选择工具", code="MCP_CONNECTION_CLOSED",
+                           effect_outcome="not_started")
+
+    @contextmanager
+    def reserve_call(self, *, acquire=True):
+        with _EXIT_HOOK_LOCK:
+            self.require_open()
+            server = _SHARED_SERVERS.get(self.key)
+            if not acquire and (server is None or server is not self._server):
+                raise MCPError("原服务已停止，请在下一轮重新发现工具", code="MCP_CONNECTION_CLOSED",
+                               effect_outcome="not_started")
+            if server is None:
+                server = _SHARED_SERVERS[self.key] = _SharedMCPServer(self.config, self.key, self.idle)
+            if server.retiring:
+                raise MCPError("原服务正在退出，请稍后重试", code="MCP_CLEANUP_UNKNOWN", effect_outcome="not_started")
+            self._server = server
+            server.users.add(self)
+            server.busy += 1
+        try:
+            yield server
+        finally:
+            with _EXIT_HOOK_LOCK:
+                server.busy -= 1
+                server.last_used = time.monotonic()
+
+    @property
+    def last_used(self):
+        return self._server.last_used if self._server else 0.0
+
+    def in_backoff(self, now: float) -> bool:
+        # 新注册表也直接投影拒绝，不为每次快照创建连接线程。
+        with _EXIT_HOOK_LOCK:
+            server = _SHARED_SERVERS.get(self.key)
+            failure = server.failure if server else None
+            if failure is None or now >= server.retry_at or server.retiring:
+                return False
+            self._server = server
+            server.users.add(self)
+            if not self.publication or self.publication.status != "rejected":
+                self.publication = MCPPublication("unavailable", code=failure[0])
+            return True
+
+    @property
+    def refusal(self):
+        server = self._server
+        return server.failure if server is not None and not self.is_closed() else None
+
+    @property
+    def tools_changed(self):
+        server = self._server
+        return server is not None and (server.tools_changed or self.published_catalog is not server.catalog)
+
+    def is_running(self):
+        server = self._server
+        return (not self.is_closed() and server is not None and self.published_catalog is not None
+                and self.published_catalog is server.catalog and server.is_running())
+
+    def validate_catalog(self, tools):
+        from .mcp_declarations import MCPDeclarationError, resolve_server_declarations
+
+        try:
+            resolve_server_declarations(self.config, tools)
+        except MCPDeclarationError as exc:
+            self.publication = MCPPublication("rejected", code=exc.code, reasons=exc.reasons)
+            raise
+
+    def reconnect(self):
+        with self.reserve_call() as server:
+            try:
+                catalog = server.discover(self)
+            except MCPError as exc:
+                if not self.publication or self.publication.status != "rejected":
+                    self.publication = MCPPublication("unavailable", code=exc.code)
+                raise
+            self.require_open()
+            self.published_catalog = catalog
+            return catalog.transport
+
+    def connection(self):
+        self.require_open()
+        if not self.is_running():
+            raise MCPError("目录对应的连接已失效，请从下一轮目录重新选择", code="MCP_CONNECTION_CLOSED",
+                           effect_outcome="not_started")
+        return self.published_catalog.transport
+
+    def list_tools(self, *, transport):
+        catalog = self.published_catalog
+        if not catalog or catalog.transport is not transport:
+            raise MCPError("MCP 目录已换代", code="MCP_CONNECTION_CLOSED")
+        return deepcopy(catalog.tools)
+
+    def publish_tools(self, transport, publisher):
+        server = self._server
+
+        def publish():
+            self.require_open()
+            if server.catalog is not self.published_catalog:
+                raise MCPError("MCP 目录已换代，请重新读取目录", code="MCP_CONNECTION_CLOSED")
+            return publisher()
+
+        return server.publish_tools(transport, publish)
+
+    def call_tool(self, tool_name, arguments, *, transport=None, authority_check=None, catalog=None, **options):
+        with self.reserve_call(acquire=False) as server:
+            selected = transport if transport is not None else self.connection()
+
+            expected = catalog if catalog is not None else self.published_catalog
+
+            def check():
+                if authority_check is not None:
+                    authority_check()
+                # 权限回调期间可能撤销租约，或在同一 transport 上换过目录。
+                self.require_open()
+                if expected is None or expected is not server.catalog or expected.transport is not selected:
+                    raise MCPError("原连接或目录已失效，请在下一轮重新选择工具", code="MCP_CONNECTION_CLOSED",
+                                   effect_outcome="not_started")
+
+            return server.call_tool(tool_name, arguments, transport=selected, authority_check=check, **options)
+
+    def idle_stop_if_due(self, now, idle_stop_seconds):
+        server = self._server
+        if server is not None and not self.is_closed() and not server.is_closed():
+            server.reap(now)
+
+    def stop(self):
+        with _EXIT_HOOK_LOCK:
+            self._released = True
+            if self.pid != os.getpid():
+                return ProcessTerminationReceipt("foreign_process", True, None, 0)
+            server = self._server
+            if server is not None:
+                server.users.discard(self)
+            if server is None or server.users or server.failure or server.retiring:
+                return ProcessTerminationReceipt("lease_released", True, None, 0)
+            server.retiring = True
+        return server.retire("MCP_LAST_LEASE")
+
+
+def reap_idle_mcp_servers() -> None:
+    with _EXIT_HOOK_LOCK:
+        servers = tuple(_SHARED_SERVERS.values())
+    for server in servers:
+        try:
+            server.reap(time.monotonic())
+        except Exception as exc:
+            logging.getLogger(__name__).warning("MCP_IDLE_CLEANUP_FAILED server=%s error=%s", server.config.name, type(exc).__name__)
+
+
+def open_gateway_mcp_pool():
+    global _SHARED_DRAINING
+    with _EXIT_HOOK_LOCK:
+        _SHARED_DRAINING = False
+
+
+def seal_shared_mcp_servers():
+    """撤销新连接和发送准入。旧进程由宿主在锁外交给原客户端清理。"""
+    global _SHARED_DRAINING
+    with _EXIT_HOOK_LOCK:
+        _SHARED_DRAINING = True
+        servers = list(_SHARED_SERVERS.values())
+        for server in servers:
+            server.retiring = True
+        return servers
+
+
+def unsettled_shared_mcp_count() -> int:
+    with _EXIT_HOOK_LOCK:
+        return len(_SHARED_SERVERS)

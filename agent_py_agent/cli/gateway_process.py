@@ -61,9 +61,11 @@ from ..agent.gateway_parts import (
 from ..agent.gateway_parts.background_resource_report import (
     DEFAULT_BACKGROUND_STOP_TIMEOUT_SECONDS,
     background_store_root,
+    begin_gateway_mcp_drain,
     freeze_settled_leftover_processes,
     gateway_memory_tracing,
     list_running_background_processes,
+    open_gateway_mcp_pool,
     stop_background_processes,
 )
 from ..agent.gateway_parts.daemon_control import (
@@ -698,6 +700,7 @@ class _GatewayHostStop(threading.Event):
 
 # 在本进程内启动请求、后台和心跳服务。
 def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=None):
+    open_gateway_mcp_pool()
     _record_gil_state("startup")
     _record_runtime_manifest()
     _tune_gateway_gil_switch_interval()
@@ -1087,6 +1090,7 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         stop_event.set()
     if background is not None:
         background.stop()
+    finish_mcp = begin_gateway_mcp_drain()
     _cancel_active_decisions(request)
     finish_http = None
     if request.http_server:
@@ -1102,7 +1106,8 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
             finish_http = _start_gateway_http_stop(request, host_stop, host_stop.cleanup_deadline)
         else:
             request.http_server.stop()
-    return _finish_gateway_run_cleanup(request, host_stop, natural_drain=natural_drain, finish_http=finish_http)
+    return _finish_gateway_run_cleanup(request, host_stop, natural_drain=natural_drain, finish_http=finish_http,
+                                       finish_mcp=finish_mcp)
 
 
 def _finish_deferred_http_stop(request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop) -> None:
@@ -1121,6 +1126,7 @@ def _finish_deferred_http_stop(request: GatewayRunCleanupRequest, host_stop: _Ga
 def _finish_gateway_run_cleanup(
     request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop | None, *, natural_drain: bool,
     finish_http: Callable[[], dict[str, object] | None] | None = None,
+    finish_mcp: Callable[[float], int] | None = None,
 ) -> dict[str, object]:
     background = getattr(request.context, "background_shutdown", None)
     alive_threads = _join_gateway_loops(request)
@@ -1145,6 +1151,12 @@ def _finish_gateway_run_cleanup(
         unresolved_refs.append(unidentified_ref)
     if http_ref is not None:
         unresolved_refs.append(http_ref)
+    if finish_mcp is not None:
+        remaining = finish_mcp(_gateway_cleanup_wait(request, _NONBLOCKING_DRAIN_SECONDS))
+        if remaining:
+            unresolved_refs.append({"reason": "mcp_shutdown_unconfirmed", "ref": "mcp_pool", "count": remaining,
+                                    "side_effect_state": "unknown",
+                                    "next_step": "等待原服务退出并复核工具回执，再决定是否重启。"})
     drain_complete = not alive_threads and not background_blockers and not unresolved_refs
     interrupted_model_calls = 0
     # 普通停止只能在物理执行返回后结清遗留逻辑账；仍被调用持有的模型句柄留作未排空证明。

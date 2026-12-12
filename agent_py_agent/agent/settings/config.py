@@ -367,7 +367,7 @@ class _ToolConfigFields:
             "live": True,
         },
     )
-    # 包服务空闲后的停止秒数；0 表示永不因空闲停止，修改后重启 Gateway。
+    # 普通共享 MCP 和能力包 MCP 服务空闲后的停止秒数；0 表示永不因空闲停止，修改后重启 Gateway。
     capability_pack_mcp_idle_stop_seconds: int = field(
         default=600,
         metadata={

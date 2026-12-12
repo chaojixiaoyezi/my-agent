@@ -43,6 +43,7 @@ from .mcp_client import (
     MCPServerConfig,
     MCPStdioClient,
     MCPToolInfo,
+    RegistryMCPClient,
     sanitize_credentials,
     stop_owned_mcp_client,
 )
@@ -77,6 +78,7 @@ from .process_session_cleanup import ProcessSessionCleanupError
 logger = logging.getLogger(__name__)
 
 # 只由可信宿主装配；协议客户端继续负责原有连接、发布与清理合同。
+MCPClient = MCPStdioClient | RegistryMCPClient
 MCPClientFactory = Callable[[MCPServerConfig], MCPStdioClient]
 
 # 工具名前缀：mcp__<server>__<tool>。双下划线分隔，server/tool 各自做字符清洗，
@@ -135,7 +137,7 @@ class MCPProxyTool(BaseTool):
     # 函数用途: 绑定工具声明、策略与原服务连接，不发请求或启动进程。
     def __init__(
         self,
-        client: MCPStdioClient,
+        client: MCPClient,
         remote_tool: str,
         model_spec: ToolModelSpec,
         runtime_policy: ToolRuntimePolicy,
@@ -147,6 +149,7 @@ class MCPProxyTool(BaseTool):
         self.model_spec = model_spec
         self.runtime_policy = runtime_policy
         self.transport = transport
+        self._catalog = client.published_catalog if isinstance(client, RegistryMCPClient) else None
         # 观察绑定：插件子类按安装描述在构造时算出；普通 MCP 工具由注册层在发布前按逐工具声明设置一次；None 表示执行链完全不变
         self.observation_binding: ObservationBinding | None = self._initial_observation_binding()
 
@@ -159,6 +162,8 @@ class MCPProxyTool(BaseTool):
     # LLM: 只读原连接，不自动重启或跟随新的 current；目录可见不代替真正发送前的激活和任务权限检查。
     # 函数用途: 隐藏已断开的原代理，防止新连接让旧工具声明重新可用。
     def availability(self) -> ToolAvailability:
+        if self._catalog is not None and self._catalog is not self.client.published_catalog:
+            return ToolAvailability.unavailable("MCP 目录已更新，请从下一轮目录重新选择工具")
         if self.client.is_running():
             try:
                 if self.transport is None or self.client.connection() is self.transport:
@@ -278,7 +283,9 @@ class MCPProxyTool(BaseTool):
                 options["transport"] = self.transport
             if context is not None and context.execution_authority_check is not None:
                 options["authority_check"] = context.execution_authority_check
-            if isinstance(self.client, MCPStdioClient):
+            if self._catalog is not None:
+                options["catalog"] = self._catalog
+            if isinstance(self.client, (MCPStdioClient, RegistryMCPClient)):
                 options["parallel_safe"] = (
                     self.runtime_policy.concurrency_policy.mode == "parallel_safe"
                     and tool_effect_for_runtime_policy(self.runtime_policy, arguments) == "read_only"
@@ -449,7 +456,7 @@ _ERROR_CODE_MAP = {
 # LLM: Schema 先编译，effect 来自宿主声明，transport 固定发现实例；非法声明不能降级透传或改绑新连接。
 # 函数用途: 构造进入统一权限和工具执行链的代理，参数与效果继续以原 canonical 声明为准。
 def build_proxy_tool(
-    client: MCPStdioClient,
+    client: MCPClient,
     server_name: str,
     info: MCPToolInfo,
     *,
@@ -609,9 +616,9 @@ def build_mcp_clients(
     mcp_servers: object,
     *,
     host_credential_env_names: frozenset[str] = frozenset(),
-    mcp_client_factory: MCPClientFactory | None = None,
+    mcp_client_factory: Callable[[MCPServerConfig], MCPClient] | None = None,
     default_timeout: float | None = None,
-) -> list[MCPStdioClient]:
+) -> list[MCPClient]:
     """只构造客户端，宿主先认领连接代次再启动进程。"""
     configs = parse_mcp_servers(mcp_servers, default_timeout=default_timeout)
     if not configs:
@@ -619,7 +626,7 @@ def build_mcp_clients(
 
     factory = MCPStdioClient if mcp_client_factory is None else mcp_client_factory
     owner_identity = _host_owner_identity(registry)
-    clients: list[MCPStdioClient] = []
+    clients: list[MCPClient] = []
     try:
         for config in configs:
             config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
@@ -655,7 +662,7 @@ def disconnect_failed_mcp_transport(client: MCPStdioClient, transport: MCPTransp
 # 函数用途: 刷新一个 MCP 服务的工具目录；停用或重连已使候选失效时拒绝发布。
 def refresh_registered_mcp_client(
     registry: Any,
-    client: MCPStdioClient,
+    client: MCPClient,
     *,
     transport: MCPTransport,
     publish: Callable[[dict[str, MCPProxyTool]], tuple[int, tuple[str, ...]] | None] | None = None,
@@ -725,7 +732,7 @@ class _BindingSource:
 #   换代，旧观察自然 stale。不用 ps 出生身份（macOS 只精确到秒、取不到时为空，同一秒重启会撞车），也不做"取不到再退回"的兜底。
 #   复核库与插件同源（registry 构造参数 runtime_repo），不新建存储。
 # 函数用途: 汇集本次发布的观察绑定来源事实。
-def _binding_source(registry: Any, client: MCPStdioClient, transport: MCPTransport) -> _BindingSource:
+def _binding_source(registry: Any, client: MCPClient, transport: MCPTransport) -> _BindingSource:
     connection_id = str(transport.connection_id)
     return _BindingSource(
         server_name=client.config.name, provider_id="mcp:" + client.config.name,
@@ -763,6 +770,6 @@ def _declared_proxy(proxy: MCPProxyTool, declarations: ResolvedServerDeclaration
 
 
 # 函数用途: 启动/发现失败时记一条 unavailable 发布事实；声明拒绝已在发布前记成 rejected，不覆盖。
-def _note_unavailable(client: MCPStdioClient, exc: MCPError) -> None:
+def _note_unavailable(client: MCPClient, exc: MCPError) -> None:
     if getattr(client, "publication", None) is None or client.publication.status != "rejected":
         client.publication = MCPPublication("unavailable", code=str(exc.code))
