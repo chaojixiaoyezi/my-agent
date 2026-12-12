@@ -26,17 +26,11 @@ from ..settings.model_scope import (
     model_dependencies_scope,
     prepare_model_dependencies,
 )
-
-try:
-    from .gap158_limits import (
-        LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS,
-        OPENAI_COMPAT_MAX_MESSAGES,
-        OPENAI_COMPAT_STREAM_CHUNK_CHARS,
-    )
-except ImportError:
-    # W0 尚未合入时使用冻结契约的默认值；合入后唯一来源自动恢复为 limits 模块。
-    (LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS, OPENAI_COMPAT_MAX_MESSAGES,
-     OPENAI_COMPAT_STREAM_CHUNK_CHARS) = (16, 512, 2048)
+from .gap158_limits import (
+    LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS,
+    OPENAI_COMPAT_MAX_MESSAGES,
+    OPENAI_COMPAT_STREAM_CHUNK_CHARS,
+)
 
 
 def affinity_key(owner_id, value):

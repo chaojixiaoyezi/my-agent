@@ -40,16 +40,7 @@ def _foundation():
 
 
 def _limit(name):
-    # W0 未合入时保留契约默认；正式限制模块一旦存在就必须读取它。
-    defaults = {'POLICY_RULES_MAX_PER_OWNER': 500, 'SCOPE_RULES_MAX_PER_OWNER': 500,
-                'SCOPE_TASK_RULES_MAX_PER_TASK': 100}
-    try:
-        limits = importlib.import_module(__package__ + '.gap158_limits')
-    except ModuleNotFoundError as error:
-        if error.name != __package__ + '.gap158_limits':
-            raise
-        return defaults[name]
-    value = getattr(limits, name, defaults[name])
+    value = getattr(importlib.import_module('.gap158_limits', __package__), name)
     if type(value) is not int or value < 1:
         raise HostAPIError('HOST_NOT_READY', 503)
     return value

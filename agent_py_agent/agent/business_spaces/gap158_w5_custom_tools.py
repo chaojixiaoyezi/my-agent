@@ -37,21 +37,11 @@ from ..tooling.input_schema import canonicalize_tool_input_schema, validate_tool
 from ..tooling.mcp_registration import MCPProxyTool
 from . import gap158_w5_mcp_servers as mcp
 from . import v13_w11_plugins as plugins
-from .v13_store import _page_rows, v13_store_for
+from .gap158_limits import CUSTOM_TOOLS_MAX_PER_OWNER, CUSTOM_TOOLS_PROBE_TIMEOUT_SECONDS
+from .v13_store import _page_rows, v13_digest, v13_store_for
 
 if TYPE_CHECKING:
     from ..gateway_parts.business_api_v13 import V13Call
-
-try:
-    from .gap158_limits import CUSTOM_TOOLS_MAX_PER_OWNER, CUSTOM_TOOLS_PROBE_TIMEOUT_SECONDS
-except ImportError:  # W0 尚未合入时仅使用派工明确批准的默认值。
-    CUSTOM_TOOLS_MAX_PER_OWNER = 50
-    CUSTOM_TOOLS_PROBE_TIMEOUT_SECONDS = 5
-
-
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                    separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def _access(call, *, execute=False, admin=False):
@@ -70,7 +60,7 @@ def ready(call: V13Call) -> bool:
 
 
 def _operation(call):
-    return "ct-" + _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:40]
+    return "ct-" + v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:40]
 
 
 # LLM: reserve 失败仍可确定未开始；finish 位于原生副作用之后，持久化不确定时不得降为普通拒绝。
@@ -79,7 +69,7 @@ def _transaction(call, stage, mutate):
     try:
         return v13_store_for(call, "owner").transaction(
             "custom_tools", mutate, idempotency_key=_operation(call) + "-" + stage,
-            params_digest=_digest([call.params, call.expected_revision]))
+            params_digest=v13_digest([call.params, call.expected_revision]))
     except BusinessError as error:
         if stage == 'finish':
             raise HostAPIError('OUTCOME_UNKNOWN', 503, 'unknown', '实体收尾提交尚未确认。') from None
@@ -102,8 +92,8 @@ def _receipted(call, work, *, on_claim=None):
     """同一 owner Store 保存有界在途元数据与逐键终态事实，副作用在原事务锁外执行。"""
     _access(call)
     store = v13_store_for(call, "owner")
-    identity = _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])
-    fingerprint = _digest([call.action, call.params, call.expected_revision])
+    identity = v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])
+    fingerprint = v13_digest([call.action, call.params, call.expected_revision])
     claim = uuid4().hex
     claimed_records = None
 
@@ -249,7 +239,7 @@ def _package(plugin_id, definition):
     contents = {"server.py": _server_source(definition), script: definition["entry_script"].encode("utf-8")}
     payload = {
         "schema_version": "plugin_package.v6", "plugin_id": plugin_id,
-        "version": "1." + _digest(definition)[:24], "summary": definition["description"] or "自定义工具",
+        "version": "1." + v13_digest(definition)[:24], "summary": definition["description"] or "自定义工具",
         "entry": {"kind": "interpreter", "command": "server.py", "args": [], "interpreter": "python3"},
         "files": [{"path": name, "sha256": hashlib.sha256(raw).hexdigest(), "executable": False}
                   for name, raw in sorted(contents.items())], "platforms": ["any"],
@@ -443,7 +433,7 @@ def create(call: V13Call) -> dict:
     definition = _definition(call.params)
     if not definition["entry_script"] or not definition["description"]:
         raise HostAPIError("INVALID_SCHEMA", message="创建工具时脚本与说明不能为空。")
-    tool_id = "custom-" + _digest([call.owner_id, definition["name"]])[:24]
+    tool_id = "custom-" + v13_digest([call.owner_id, definition["name"]])[:24]
     raw = _package(tool_id, definition)
     candidate = {"tool_id": tool_id, "owner_id": call.owner_id, "plugin_id": tool_id,
                  "definition": definition, "sha256": hashlib.sha256(raw).hexdigest(),

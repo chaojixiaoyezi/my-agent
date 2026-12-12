@@ -517,11 +517,6 @@ def _write_skill_staged(call, skill_id, body, *, creating=False, plan=None):
     return result, rollback
 
 
-def _write_skill(call, skill_id, body, *, creating=False):
-    result, _ = _write_skill_staged(call, skill_id, body, creating=creating)
-    return result
-
-
 # 函数用途: 核查指定技能操作的耐久幂等回执是否已写入日志或历史行，状态未知返回 None 以防误删原生资产。
 def _has_durable_skill_receipt(store, receipt_key, fingerprint):
     try:
@@ -806,13 +801,6 @@ def _toggle_staged(call, enabled, *, plan=None):
         return False
 
     return result, rollback
-
-
-# LLM: 启停只沿原生侧元数据锁与 owner 配额，已在目标态时不重复写。
-# 函数用途: 切换一个可管理 Skill 的启停状态。
-def _toggle(call, enabled):
-    result, _ = _toggle_staged(call, enabled)
-    return result
 
 
 # LLM: 启用沿原生技能侧文件，重放返回旧回执而不覆写后来停用的当前状态。

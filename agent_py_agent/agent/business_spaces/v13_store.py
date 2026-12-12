@@ -28,6 +28,12 @@ from .v13_history_rows import HistoryRows, TouchedRows
 _CURSOR_KEY = os.urandom(32)
 
 
+def v13_digest(value):
+    # 幂等指纹使用紧凑 JSON，不包含持久化行尾的换行符。
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 # LLM: 严格 JSON 同时拒绝不可序列化结果和非有限数字。
 # 函数用途: 生成稳定的私有 JSON 字节，用于指纹和原子写。
 def _encode(value):

@@ -28,16 +28,8 @@ from ..tooling.write_boundary import SandboxWriteProtection
 from . import v13_w12_oncall_push as tickets
 
 
-def _limit(name, default):
-    # W0 尚未合入时只保留本片的安全默认，不把共享配置写进第二个权威文件。
-    module_name = __package__ + '.gap158_limits'
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as error:
-        if error.name != module_name:
-            raise
-        return default
-    return getattr(module, name)
+def _limit(name):
+    return getattr(importlib.import_module('.gap158_limits', __package__), name)
 
 
 def _owner(call):
@@ -179,11 +171,11 @@ class WebTerminalRegistry:
             except HostAPIError as error:
                 if error.outcome == 'unknown':
                     # 保存独立错误，避免保留 traceback 和调用参数中的原票据。
-                    self.receipts[key] = (now + _limit('WEB_TERMINAL_GRANT_TTL_SECONDS', 120),
+                    self.receipts[key] = (now + _limit('WEB_TERMINAL_GRANT_TTL_SECONDS'),
                         fingerprint, HostAPIError(error.code, error.status, error.outcome, error.message))
                 raise
             safe = {**result, 'ticket': '<redacted>'} if method == 'grant' else result
-            self.receipts[key] = (now + _limit('WEB_TERMINAL_GRANT_TTL_SECONDS', 120),
+            self.receipts[key] = (now + _limit('WEB_TERMINAL_GRANT_TTL_SECONDS'),
                                   fingerprint, json.loads(json.dumps(safe)))
             return result
 
@@ -248,10 +240,10 @@ class WebTerminalRegistry:
         with self.lock:
             self.sweep(call.clock())
             own = [g for g in self.grants.values() if g.owner == _owner(call)]
-            if len(own) >= _limit('WEB_TERMINAL_MAX_SESSIONS_PER_OWNER', 4) * 4 or len(self.grants) >= _MAX_SESSION_COUNT * 4:
+            if len(own) >= _limit('WEB_TERMINAL_MAX_SESSIONS_PER_OWNER') * 4 or len(self.grants) >= _MAX_SESSION_COUNT * 4:
                 raise _failure('LIMIT_EXCEEDED', 400)
             minted = tickets.ticket_mint(replace(call, action='realtime.ticket.mint', params={
-                'channel': 'web_terminal', 'ttl_seconds': _limit('WEB_TERMINAL_GRANT_TTL_SECONDS', 120)},
+                'channel': 'web_terminal', 'ttl_seconds': _limit('WEB_TERMINAL_GRANT_TTL_SECONDS')},
                 expected_revision=None))
             ticket = minted['ticket']
             if ticket == '<redacted>':
@@ -292,7 +284,7 @@ class WebTerminalRegistry:
         with self.lock:
             grant = self._verified(call)
             sessions = [s for g in self.grants.values() if g.owner == grant.owner for s in g.sessions.values()]
-            maximum = _limit('WEB_TERMINAL_MAX_SESSIONS_PER_OWNER', 4)
+            maximum = _limit('WEB_TERMINAL_MAX_SESSIONS_PER_OWNER')
             if sum(s.termination is None or not s.termination.confirmed for s in sessions) >= maximum:
                 raise _failure('LIMIT_EXCEEDED', 400)
             if len(sessions) >= maximum * 4:
@@ -348,7 +340,7 @@ class WebTerminalRegistry:
                 data = base64.b64decode(call.params['data_b64'], validate=True)
             except (ValueError, TypeError) as error:
                 raise _failure('INVALID_SCHEMA', 400) from error
-            if not data or len(data) > _limit('WEB_TERMINAL_READ_MAX_BYTES', 65536):
+            if not data or len(data) > _limit('WEB_TERMINAL_READ_MAX_BYTES'):
                 raise _failure('INVALID_SCHEMA', 400)
             if session.closed or session.process.poll() is not None:
                 raise _failure('STATE_CONFLICT', 409)
@@ -367,8 +359,8 @@ class WebTerminalRegistry:
         with self.lock:
             grant = self._verified(call, 'read')
             session = self._session(call, grant=grant)
-            maximum = call.params.get('max_bytes', min(32000, _limit('WEB_TERMINAL_READ_MAX_BYTES', 65536)))
-            if type(maximum) is not int or not 1 <= maximum <= _limit('WEB_TERMINAL_READ_MAX_BYTES', 65536):
+            maximum = call.params.get('max_bytes', min(32000, _limit('WEB_TERMINAL_READ_MAX_BYTES')))
+            if type(maximum) is not int or not 1 <= maximum <= _limit('WEB_TERMINAL_READ_MAX_BYTES'):
                 raise _failure('INVALID_SCHEMA', 400)
             # get 保留原 PTY 来源版本核验；已结束对象仍由本授权保留，以便读回尾部和原回执。
             if self.backend.get(session.session_id, session.access_scope) is None and not session.closed:

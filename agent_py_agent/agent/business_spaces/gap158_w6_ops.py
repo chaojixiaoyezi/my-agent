@@ -33,14 +33,7 @@ _run_lock = threading.Lock()
 
 
 def _ring_limit():
-    """W0 未合入仅使用合同默认值；缺少内部依赖不能伪装成 W0 缺失。"""
-    name = __package__ + '.gap158_limits'
-    try:
-        limits = importlib.import_module(name)
-    except ModuleNotFoundError as exc:
-        if exc.name != name:
-            raise
-        return 2000
+    limits = importlib.import_module(__package__ + '.gap158_limits')
     return max(1, int(limits.OPS_UPDATE_LOG_RING))
 
 

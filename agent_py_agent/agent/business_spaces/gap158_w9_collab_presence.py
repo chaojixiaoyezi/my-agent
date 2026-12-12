@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import math
 import re
@@ -11,21 +10,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from ..conversation.business_access import BusinessError
+from . import gap158_limits as limits
 from .v13_store import v13_store_for
-
-try:
-    limits = importlib.import_module('.gap158_limits', __package__)
-except ModuleNotFoundError as error:
-    # 仅允许 W0 本模块尚未合入；它内部缺依赖或导入错误不能被默认值掩盖。
-    if error.name != __package__ + '.gap158_limits':
-        raise
-    limits = None
 
 
 def _bounds():
-    if limits is None:
-        ttl_seconds, max_members, max_bytes = 30, 50, 262144
-        return ttl_seconds, max_members, max_bytes
     return (limits.PRESENCE_TTL_SECONDS, limits.PRESENCE_MAX_MEMBERS_PER_DOC,
             limits.DOC_STATE_MAX_BYTES)
 

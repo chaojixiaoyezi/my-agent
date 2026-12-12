@@ -30,15 +30,7 @@ def _access(call):
 
 
 def _limit(name):
-    """W0 尚未合入时只用已批准的合同默认值，存在模块的内部导入错误不能被吞掉。"""
-    module_name = __package__ + '.gap158_limits'
-    try:
-        limits = importlib.import_module(module_name)
-    except ModuleNotFoundError as error:
-        if error.name != module_name:
-            raise
-        return {'AGENT_PROMPT_HISTORY_MAX_PER_ROLE': 20, 'PROMPT_TRIGGERS_MAX_PER_ROLE': 32}[name]
-    return getattr(limits, name)
+    return getattr(importlib.import_module('.gap158_limits', __package__), name)
 
 
 def _role_id(value):

@@ -25,18 +25,8 @@ _PARTS = ('data', 'business_v13', 'policy_history')
 
 
 def limit_value(name):
-    """W0 尚未合入时沿派工冻结的同值默认；整合后只认公共限制模块。"""
     from importlib import import_module
-    defaults = {'POLICY_HISTORY_SEGMENT_BYTES': 4194304, 'POLICY_HISTORY_MAX_SEGMENTS': 8,
-                'POLICY_HISTORY_SCAN_MAX_RECORDS': 5000, 'POLICY_TASK_SUMMARY_SCAN_RECORDS': 2000,
-                'POLICY_PENDING_MAX_PER_OWNER': 200, 'POLICY_JUDGE_WORKERS': 2}
-    try:
-        module = import_module('.gap158_limits', __package__)
-    except ModuleNotFoundError as error:
-        if error.name != __package__ + '.gap158_limits':
-            raise
-        return defaults[name]
-    return getattr(module, name, defaults[name])
+    return getattr(import_module('.gap158_limits', __package__), name)
 
 
 def _encode(value):

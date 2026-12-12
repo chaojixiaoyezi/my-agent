@@ -1247,8 +1247,6 @@ def test_registries_receipts_are_bounded_without_restarting_old_search(harness, 
     assert state.receipts == {}
 
 
-# LLM: 在独立模块名下执行真实源码，既不改生产缓存，也不创建替代限额源码。
-# 函数用途: 装载受控 W0 缺失或已安装分支供导入回归。
 def _load_fs_variant(monkeypatch, limits):
     package = 'agent_py_agent.agent.business_spaces'
     monkeypatch.setitem(sys.modules, package + '.gap158_limits', limits)
@@ -1261,18 +1259,7 @@ def _load_fs_variant(monkeypatch, limits):
     return module
 
 
-# LLM: 缺失分支必须独立导入成功，并逐项匹配冻结合同，不借测试补发常量。
-# 函数用途: 检验未合入 W0 时生产 fallback 真正可用。
-def test_real_fallback_import_matches_frozen_limits(monkeypatch, contracts):
-    module = _load_fs_variant(monkeypatch, None)
-    for row in contracts['limits']['constants']:
-        if row['name'].startswith(('FS_WATCH_', 'FS_SEARCH_')):
-            assert getattr(module, row['name']) == row['value']
-
-
-# LLM: 替换分支只在此测试注入 W0，并用不同于 fallback 的值证明导入优先级。
-# 函数用途: 检验 W0 合入后的常量会覆盖兼容默认值。
-def test_w0_limits_replace_fallback(monkeypatch, contracts):
+def test_w0_limits_loaded_from_shared_module(monkeypatch, contracts):
     limits = types.ModuleType('agent_py_agent.agent.business_spaces.gap158_limits')
     values = {}
     for row in contracts['limits']['constants']:

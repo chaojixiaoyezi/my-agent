@@ -14,7 +14,7 @@ from ..common.directory_lock import locked_private_directory
 from ..conversation.business_access import BusinessError, require_revision
 from ..plugin_host.contracts import DomainResult
 from ..plugin_host.schemas import thaw, validate_object
-from .v13_store import v13_store_for
+from .v13_store import v13_digest, v13_store_for
 
 EVALUATION_RESULT_SCHEMA = {
     'type': 'object', 'properties': {
@@ -38,29 +38,22 @@ def _api():
     return business_api_v13
 
 
-# LLM: 指纹只编码结构化事实，不依赖展示文字或字典插入顺序。
-# 函数用途: 计算稳定 JSON 摘要。
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
-
-
 # LLM: 编号绑定真实主体与规范动作，同键跨进程重试不会创建第二条记录。
 # 函数用途: 生成领域记录编号。
 def _operation_id(call, label):
-    return label + '-' + _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:48]
+    return label + '-' + v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:48]
 
 
 # LLM: 子步骤不能复用同一回执槽。
 # 函数用途: 派生受限长度的内部幂等键。
 def _step_key(call, label):
-    return 'lifecycle-' + _digest([call.action, call.idempotency_key, label])[:48]
+    return 'lifecycle-' + v13_digest([call.action, call.idempotency_key, label])[:48]
 
 
 # LLM: 记录 CAS 参与请求指纹，但不误传为集合 CAS。
 # 函数用途: 生成写入参数指纹。
 def _fingerprint(call):
-    return _digest([call.action, call.params, call.expected_revision])
+    return v13_digest([call.action, call.params, call.expected_revision])
 
 
 # LLM: 所有时间来自注入时钟，不从正文推断。
@@ -440,7 +433,7 @@ def complete_evaluation(call, job):
         return {'updated': True, 'proposal': _proposal_view(row)}
 
     with _lifecycle_lock(call):
-        completion = replace(call, idempotency_key='evaluation-result-' + _digest(job['job_id'])[:48],
+        completion = replace(call, idempotency_key='evaluation-result-' + v13_digest(job['job_id'])[:48],
             params={'job_id': job['job_id'], 'proposal_id': observed['proposal_id'],
                     'state': job['state'], 'result': result}, expected_revision=None)
         return _transaction(completion, 'detection_proposals', mutate)
@@ -479,7 +472,7 @@ def promote(call):
 
         return store.transaction_many(('monitor_rules', 'detection_proposals'), mutate,
             idempotency_key=call.idempotency_key,
-            params_digest=_digest([_fingerprint(call), prepared, extra]))
+            params_digest=v13_digest([_fingerprint(call), prepared, extra]))
 
     with _lifecycle_lock(call):
         prepared = _transaction(call, 'detection_proposals', prepare, step='promotion-prepare')
@@ -623,7 +616,7 @@ def _derived_tuning(call):
         if status == 'dismissed':
             rows[suggestion_id] = previous
             continue
-        if any(item['exclusion_id'] == 'exclusion-' + _digest(suggestion_id)[:48]
+        if any(item['exclusion_id'] == 'exclusion-' + v13_digest(suggestion_id)[:48]
                for item in rule['exclusions']) and status != 'dismissed':
             status = 'applied'
         at = _now(call)
@@ -667,7 +660,7 @@ def _refresh_tuning(call):
                 records[key] = updated
             return {'updated': len(keys)}
 
-        identity = _digest([keys, [rows.get(key) for key in keys], [existing.get(key) for key in keys]])
+        identity = v13_digest([keys, [rows.get(key) for key in keys], [existing.get(key) for key in keys]])
         _guarded_store(call, records=tuple(('detection_tuning', key, False) for key in keys),
             space_ids=tuple(rows[key]['space_id'] for key in keys if key in rows)).transaction('detection_tuning', mutate,
             idempotency_key='derive-' + identity[:48], params_digest=identity)
@@ -708,7 +701,7 @@ def tuning_summary(call):
 def _exclusion(row, source):
     if row['kind'] != 'exclusion' or row['field'] is None or row['value'] is None:
         raise BusinessError('STATE_CONFLICT')
-    return {'exclusion_id': 'exclusion-' + _digest(row['suggestion_id'])[:48],
+    return {'exclusion_id': 'exclusion-' + v13_digest(row['suggestion_id'])[:48],
             'field': row['field'], 'value': row['value'], 'reason': row['reason'] or '', 'source': source}
 
 
@@ -773,7 +766,7 @@ def _apply_suggestions(call, *, automatic):
 
         return store.transaction_many(('monitor_rules', 'detection_tuning'), mutate,
             idempotency_key=call.idempotency_key,
-            params_digest=_digest([_fingerprint(call), prepared, extra]))
+            params_digest=v13_digest([_fingerprint(call), prepared, extra]))
 
     with _lifecycle_lock(call):
         prepared = _transaction(call, 'detection_tuning', prepare, step='tuning-prepare')

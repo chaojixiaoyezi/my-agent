@@ -31,7 +31,7 @@ from ..plugin_manifest import PluginPackageError
 from ..plugin_package import HOST_PACKAGE_LIMITS, inspect_plugin_package, read_zip_member
 from ..user_space.owner_access import is_complete_local_admin_owner
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from .v13_store import v13_store_for
+from .v13_store import v13_digest, v13_store_for
 
 # 包内合规声明只认这个目录前缀和固定三段路径，别处的文件不参与合规控制项目录。
 _COMPLIANCE_PREFIX = 'compliance/'
@@ -40,13 +40,6 @@ _CONTENT_BUCKETS = {'skills': 'skills', 'workflows': 'workflows', 'scripts': 'sc
                     'rules': 'detection_rules', 'detections': 'detection_rules'}
 # 合规映射只能引用这四类运行资产，与 V13ControlMapping 的枚举一致。
 _ASSET_KINDS = ('rule', 'workflow', 'script', 'skill')
-
-
-# LLM: 只做稳定 JSON 指纹，不解析业务语义；用于幂等参数绑定与确定性证据 ID。
-# 函数用途: 生成键序无关的 SHA-256 摘要。
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
 # LLM: 时间只来自注入时钟，输出可排序 UTC 时间，不读展示时间作为执行事实。
@@ -89,7 +82,7 @@ def _management(call):
     owner = resolve_owner_home(paths.root, _owner_identity(paths))
     if Path(owner.home_dir) != Path(paths.owner_home_dir):
         raise HostAPIError('HOST_NOT_READY', 503)
-    conversation = 'v13-package-' + _digest([call.owner_id, call.subject_id,
+    conversation = 'v13-package-' + v13_digest([call.owner_id, call.subject_id,
         call.action, call.idempotency_key or call.request_id])[:32]
     context = plugin_management_context(owner, paths, host.config, store.threads,
         actor_id=call.subject_id, channel='business', conversation_id=conversation,
@@ -145,7 +138,7 @@ def _package_receipted(call, mutate):
     key = call.idempotency_key
     if type(key) is not str or not key or len(key) > 128:
         raise BusinessError('INVALID_SCHEMA')
-    params_digest = _digest([call.action, call.params, call.expected_revision])
+    params_digest = v13_digest([call.action, call.params, call.expected_revision])
     store = v13_store_for(call)
     store._authorize()
     receipt_key = hashlib.sha256(encode([store.subject_id, store.action, key])).hexdigest()
@@ -175,7 +168,7 @@ def _package_receipted(call, mutate):
 # LLM: 原生安装表操作身份绑定当前主体与规范动作，不跨主体或动作碰撞。
 # 函数用途: 生成稳定的原生包操作编号。
 def _operation_id(call):
-    return 'v13-' + _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:40]
+    return 'v13-' + v13_digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])[:40]
 
 
 # LLM: 静态检查走宿主同一个读包校验器；坏包属于来源故障而不是空成功。
@@ -412,7 +405,7 @@ def _uninstall_once(call):
         v13_call_frozen(call, 'spaces.packages.detach',
                         {'space_id': space_id, 'package_refs': [package_id]},
                         expected_revision=revisions[space_id],
-                        idempotency_key=_operation_id(call) + '-' + _digest(space_id)[:16])
+                        idempotency_key=_operation_id(call) + '-' + v13_digest(space_id)[:16])
     v13_require_access(call)
     current, result = manager.package_lifecycle(package_id, 'uninstall',
                                                  operation_id=_operation_id(call))
@@ -447,7 +440,7 @@ def compliance_collect(call):
     def mutate(rows):
         changed = 0
         for control_id, (status, facts) in evaluated.items():
-            evidence_id = 'evidence-' + _digest([call.owner_id, framework, space_id, control_id])[:32]
+            evidence_id = 'evidence-' + v13_digest([call.owner_id, framework, space_id, control_id])[:32]
             row = rows.get(evidence_id)
             if row is None:
                 rows[evidence_id] = {'evidence_id': evidence_id, 'owner_id': call.owner_id,
@@ -463,7 +456,7 @@ def compliance_collect(call):
                 'collected_at': collected_at, 'coverage': coverage}
 
     return store.transaction('compliance_evidence', mutate, idempotency_key=call.idempotency_key,
-                             params_digest=_digest([framework, space_id]))
+                             params_digest=v13_digest([framework, space_id]))
 
 
 # LLM: 导出正文只由同一状态投影生成，确定性序列化便于核对摘要；产物仍由原媒体上传口登记。

@@ -28,32 +28,20 @@ from ..common.nofollow_fs import (
 from ..conversation.business_access import BusinessError
 from ..plugin_host.workspace_v2_handlers import _forbid_internal
 from ..tooling.mcp_protocol import MCPError
+from .gap158_limits import (
+    ACP_EVENT_RING as _event_ring,
+)
+from .gap158_limits import (
+    ACP_MAX_SESSIONS_PER_OWNER as _max_sessions,
+)
+from .gap158_limits import (
+    ACP_PROBE_TIMEOUT_SECONDS as _probe_timeout,
+)
+from .gap158_limits import (
+    ACP_TERMINATE_GRACE_SECONDS as _terminate_grace,
+)
 from .gap158_w8_acp_protocol import AcpTransport, normalize_update
-from .v13_store import v13_store_for
-
-try:
-    from .gap158_limits import (
-        ACP_EVENT_RING as _event_ring,
-    )
-    from .gap158_limits import (
-        ACP_MAX_SESSIONS_PER_OWNER as _max_sessions,
-    )
-    from .gap158_limits import (
-        ACP_PROBE_TIMEOUT_SECONDS as _probe_timeout,
-    )
-    from .gap158_limits import (
-        ACP_TERMINATE_GRACE_SECONDS as _terminate_grace,
-    )
-except ModuleNotFoundError as exc:
-    if exc.name != __package__ + '.gap158_limits':
-        raise
-    # W8 r2 明确允许依赖片尚未合入时使用同合同值；不吞掉依赖内部损坏。
-    _max_sessions, _event_ring, _probe_timeout, _terminate_grace = 4, 2048, 15, 3.0
-
-
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+from .v13_store import v13_digest, v13_store_for
 
 
 def _parts(value, *, absolute=False):
@@ -211,7 +199,7 @@ class AcpBridge:
                     records[snapshot['session_id']] = snapshot
             return {}
         session.store.transaction('acp_sessions', mutate, idempotency_key=uuid.uuid4().hex,
-                                  params_digest=_digest([session.record['session_id'], generation]))
+                                  params_digest=v13_digest([session.record['session_id'], generation]))
 
     def _replay(self, call, store, digest):
         def missing(records):
@@ -261,8 +249,8 @@ class AcpBridge:
                 session = self._owned(call)
             self._expire(session)
             return self._events(session, call.params)
-        digest = _digest({'action': call.action, 'params': call.params})
-        operation_key = _digest([call.subject_id, call.action, call.idempotency_key])
+        digest = v13_digest({'action': call.action, 'params': call.params})
+        operation_key = v13_digest([call.subject_id, call.action, call.idempotency_key])
         with self.lock:
             if self.closed.is_set():
                 raise BusinessError('HOST_NOT_READY')
@@ -280,7 +268,7 @@ class AcpBridge:
                     return {'operation_id': uuid.uuid4().hex}
                 # 预留与最终回执都归同一 Store。重启后只有预留无终态时保持未知，绝不盲重发。
                 store.transaction('acp_sessions', reserve,
-                    idempotency_key=_digest(['reservation', call.idempotency_key]), params_digest=digest)
+                    idempotency_key=v13_digest(['reservation', call.idempotency_key]), params_digest=digest)
                 if not fresh:
                     raise BusinessError('OUTCOME_UNKNOWN')
                 active = {'done': threading.Event(), 'error': None}
@@ -310,7 +298,7 @@ class AcpBridge:
                 if self.closed.is_set():
                     raise BusinessError('HOST_NOT_READY')
                 prepared = store.transaction('acp_sessions', lambda records: self._create(call, records, store),
-                    idempotency_key=_digest(['prepare', call.idempotency_key]), params_digest=_digest(call.params))
+                    idempotency_key=v13_digest(['prepare', call.idempotency_key]), params_digest=v13_digest(call.params))
                 session = self.sessions[prepared['session_id']]
             if prepared['created']:
                 try:
@@ -369,7 +357,7 @@ class AcpBridge:
 
         root = self._project(call.params['project_root'])
         self._agent(call.params['agent_id'])
-        ensure = _digest([call.owner_id, str(root), call.params['agent_id'], call.params.get('client_session_key', '')])
+        ensure = v13_digest([call.owner_id, str(root), call.params['agent_id'], call.params.get('client_session_key', '')])
         for record in tuple(records.values()):
             if record.get('owner_id') == call.owner_id and record.get('ensure_key') == ensure:
                 session = self._owned_session(record['session_id'])
@@ -501,10 +489,6 @@ class AcpBridge:
                 if results['probe:' + identifier]['process_group_released']:
                     self.probe_transports.pop(identifier, None)
         return results
-
-    def revoke_owner(self):
-        """撤权只收回当前 owner 原资源，不接受参数中的 owner 或跨 owner 的会话编号。"""
-        return self.shutdown()
 
     def _watch(self, session, generation):
         while not session.stopped.wait(0.05):
