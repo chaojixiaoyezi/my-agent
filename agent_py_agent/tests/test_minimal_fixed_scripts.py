@@ -40,6 +40,8 @@ def test_scripts_tool_compact_spec_under_token_budget_and_five_actions():
     assert set(ms.input_schema["properties"]) == {
         "action",
         "query",
+        "limit",
+        "offset",
         "script_id",
         "description",
         "code",

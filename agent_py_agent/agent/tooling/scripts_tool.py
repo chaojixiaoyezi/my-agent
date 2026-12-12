@@ -37,6 +37,7 @@ from ..assets.descriptor import (
     clean_json,
     execution_definition_ref,
 )
+from ..assets.lookup import asset_page
 from ..assets.script_store import ScriptStore, _logic_ref
 from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
@@ -279,6 +280,8 @@ def _validate_scripts_params(tool, params):
         "delete": ("query", "description", "code", "interpreter", "inputs", "credentials", "timeout_seconds"),
     }
     extra_used = [k for k in forbidden_by_action.get(action, ()) if norm_params.get(k) is not None]
+    if action != "find":
+        extra_used.extend(k for k in ("limit", "offset") if k in norm_params)
     if extra_used:
         msg = f"参数组合无效：动作 {action} 不接受参数 {extra_used}；请移除这些字段后重试。"
         return _outcome(
@@ -576,31 +579,28 @@ def _find_legacy_workflow(owner_home: Path, query: str) -> dict:
     }
 
 
-def search_owned_assets(owner_home, kind, rows, query, *, limit, descriptor_of, id_key):
+def _find_scripts(owner_home, rows, params):
     from ..capability.router import CapabilityCard, rank_cards
 
-    descriptors = [descriptor_of(row) for row in rows]
-    owned = [item["id"] for item in descriptors if item.get("scope_layer", "owner") == "owner"]
-    blocks = read_description_blocks(owner_home, kind, owned)
+    query = params["query"].strip()
+    listing = query == "*"
+    if listing:
+        rows, page = asset_page(rows, params)
+    owned = [row["id"] for row in rows if row.get("scope_layer", "owner") == "owner"]
+    blocks = read_description_blocks(owner_home, "script", owned)
     cards = [
         CapabilityCard(
-            id=item["id"],
-            kind=kind,
-            name=str(item.get("name") or item["id"]),
-            description=description_view(blocks.get(item["id"]))["text"] or str(item.get("summary") or ""),
-            keywords=[item["id"]],
+            id=row["id"], kind="script", name=str(row.get("name") or row["id"]),
+            description=description_view(blocks.get(row["id"]))["text"] or str(row.get("summary") or ""),
+            keywords=[row["id"]],
         )
-        for item in descriptors
+        for row in rows
     ]
-    return [
-        {
-            id_key: hit.card.id,
-            "name": hit.card.name,
-            "description": hit.card.description[:200],
-            "score": round(hit.score, 1),
-        }
-        for hit in rank_cards(str(query), cards)[:limit]
-    ]
+    if not listing:
+        hits, page = asset_page(rank_cards(query, cards), params)
+        cards = [hit.card for hit in hits]
+        page["legacy_workflow"] = _find_legacy_workflow(owner_home, query)
+    return {**page, "scripts": [{"script_id": card.id, "description": card.description[:200]} for card in cards]}
 
 
 def _get_description_fields(owner_home, kind, descriptor):
@@ -819,8 +819,10 @@ def _build_scripts_spec():
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "find 必填：描述脚本用途，或只填旧工作流的完整名称或 ID。",
+                "description": "find 必填，* 分页列出脚本，也可按用途搜索或填旧工作流完整名称或 ID。",
             },
+            "limit": {"type": "integer", "minimum": 1, "description": "find 每页条数，最多 8 条"},
+            "offset": {"type": "integer", "minimum": 0, "description": "find 续页传 next_offset"},
             "script_id": {
                 "type": "string",
                 "description": "view/save/run/delete 必填：脚本唯一 ID。",
@@ -1730,21 +1732,10 @@ class ScriptsTool(BaseTool):
         if action == "find":
             errors: list[dict] = []
             rows = _plain(store.list_scripts(errors=errors))
-            hits = search_owned_assets(
-                self.owner_home,
-                "script",
-                rows,
-                params["query"],
-                limit=8,
-                descriptor_of=lambda row: row,
-                id_key="script_id",
-            )
-            result: dict[str, object] = {
-                "scripts": [{"script_id": item["script_id"], "description": item["description"]} for item in hits],
-                "legacy_workflow": _find_legacy_workflow(self.owner_home, params["query"]),
-            }
+            result = _find_scripts(self.owner_home, rows, params)
             if errors:
-                result["unreadable"] = [{"script_id": entry["id"], "reason": entry["reason"]} for entry in errors]
+                result["unreadable_count"] = len(errors)
+                result["unreadable"] = [{"script_id": entry["id"], "reason": entry["reason"]} for entry in errors[:3]]
             return result
 
         script_id = params["script_id"]

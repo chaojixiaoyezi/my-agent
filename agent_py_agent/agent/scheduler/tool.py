@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ..assets.asset_description import AssetDescriptionError, apply_description, description_view
+from ..assets.lookup import asset_page
 from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
 from ..conversation.host_actor import HostActorError, resolve_host_actor
 from ..tooling.models import (
@@ -176,7 +177,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "execution": {"type": "object", "description": "执行策略（mode: followup|isolated, model_policy: inherit|fixed, profile_id）"},
                 "delivery": subschemas["delivery"],
                 "allow_self_repair": {"type": "boolean", "description": "允许自修（仅用户决定）"},
-                "limit": {"type": "integer", "description": "返回条数"},
+                "limit": {"type": "integer", "description": "返回条数，list/search 最多 8 条"},
+                "offset": {"type": "integer", "minimum": 0, "description": "list/search 续页传 next_offset"},
                 "status": {"type": ["string", "array"], "items": {"type": "string"}, "description": "history 状态过滤"},
                 "since": {"type": "string", "description": "history 起始时间"},
                 "until": {"type": "string", "description": "history 结束时间"},
@@ -411,16 +413,17 @@ class ScheduleTool(BaseTool):
         if action == "search":
             if not str(params.get("query") or "").strip():
                 return _error('search 需要 query：用一句话写要找的监控，中文即可，例如 query="周报"。', 'TOOL_INVALID_ARGUMENTS')
-            return _success(action, {"jobs": _search_monitors(self.agent, repository, params)})
+            return _success(action, _search_monitors(self.agent, repository, params))
         if action == "list":
             jobs, errors = repository.list_jobs()
-            jobs = _visible_jobs(self.agent, jobs)
+            jobs, page = asset_page(_visible_jobs(self.agent, jobs), params, default=3)
             active_runs, run_errors = repository.active_runs_by_job()
-            blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs[:_limit(params)]],
+            blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs],
                                              owner=repository.owner)
             return _success(
                 action,
                 {
+                    **page,
                     "jobs": [
                         _with_monitor_list_fields(_job_projection(
                             job,
@@ -428,10 +431,8 @@ class ScheduleTool(BaseTool):
                             metadata_only=metadata_only,
                             active_run=active_runs.get(str(job["job_id"])),
                         ), job, blocks.get(str(job["job_id"])), metadata_only=metadata_only)
-                        for job in jobs[:_limit(params)]
+                        for job in jobs
                     ],
-                    "total": len(jobs),
-                    "has_more": len(jobs) > _limit(params),
                     "load_error_codes": [*errors, *run_errors],
                 },
             )
@@ -980,8 +981,8 @@ def _optional_int(value: object) -> int | None:
 
 
 # LLM: 与 skill_search 同一套打分（capability.router.rank_cards），名称、别名、描述参与；只读，只给最相关的几条。
-# 函数用途: 按一句话查询给本人可见的监控排序，返回 [{job_id, alias, name, status, description, score}]。
-def _search_monitors(agent, repository, params: dict[str, object]) -> list[dict[str, object]]:
+# 函数用途: 按一句话查询给本人可见的监控排序，只投影请求页。
+def _search_monitors(agent, repository, params: dict[str, object]) -> dict[str, object]:
     from ..capability.router import CapabilityCard, rank_cards
 
     query = str(params.get("query")).strip()
@@ -992,10 +993,10 @@ def _search_monitors(agent, repository, params: dict[str, object]) -> list[dict[
         description=description_view(blocks.get(str(job["job_id"])))["text"] or str(job.get("prompt") or "")[:400],
         keywords=[str(job.get("alias") or "")]) for job in jobs}
     status = {str(job["job_id"]): str(job.get("status") or "") for job in jobs}
-    limit = max(1, min(int(params.get("limit") or 8), 50))
-    return [{"job_id": hit.card.id, "alias": hit.card.keywords[0], "name": hit.card.name, "status": status[hit.card.id],
+    hits, page = asset_page(rank_cards(query, cards.values()), params)
+    return {**page, "jobs": [{"job_id": hit.card.id, "alias": hit.card.keywords[0], "name": hit.card.name, "status": status[hit.card.id],
              "description": hit.card.description[:200], "score": round(hit.score, 1)}
-            for hit in rank_cards(query, cards.values())[:limit]]
+            for hit in hits]}
 
 
 def _limit(params: dict[str, object]) -> int:
