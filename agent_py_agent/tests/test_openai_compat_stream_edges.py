@@ -7,11 +7,14 @@ from io import BytesIO
 
 import pytest
 
+from agent_py_agent.agent.backends.base import BackendOptions
 from agent_py_agent.agent.backends.errors import (
     ProviderContextWindowError,
     ProviderRequestRejectedError,
+    ProviderResponseError,
 )
 from agent_py_agent.agent.backends.gateway_helpers import _runtime_http_error
+from agent_py_agent.agent.backends.openai_chat import OpenAICompatibleBackend
 
 
 @pytest.mark.parametrize(("message", "expected"), [
@@ -48,3 +51,38 @@ def test_http_400_overflow_classifies_provider_diagnostic(message, expected):
     assert isinstance(result, expected)
     assert result.status_code == 400
     assert message in str(result)
+
+
+def _backend(*, stream=True):
+    return OpenAICompatibleBackend(BackendOptions(
+        api_base="https://provider.example/v1", api_key="fixture", model_name="fixture-model",
+        max_tokens=1024, stream_enabled=stream,
+    ))
+
+
+def _sse(*frames):
+    def events(*_args):
+        for frame in frames:
+            yield json.dumps(frame)
+        yield "[DONE]"
+    return events
+
+
+def _chunk(delta, *, stop=None):
+    return {"choices": [{"delta": delta, "finish_reason": stop}]}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["flat", "wrapped"])
+def test_sse_error_cannot_commit_partial_answer(wrapped):
+    backend = _backend()
+    failure = {"object": "error", "type": "InternalServerError", "code": 500, "message": "engine aborted request"}
+    backend.request_stream_iter = _sse(_chunk({"content": "partial "}), {"error": failure} if wrapped else failure)
+
+    seen = []
+    with pytest.raises(ProviderResponseError, match="engine aborted request") as caught:
+        backend.generate("fixture", on_chunk=seen.append)
+    assert "".join(seen) == "partial "
+    assert caught.value.error_code == "MODEL_RESPONSE_FAILED"
+    assert caught.value.details["provider_error"] == {
+        "type": "InternalServerError", "code": "500", "message": "engine aborted request",
+    }

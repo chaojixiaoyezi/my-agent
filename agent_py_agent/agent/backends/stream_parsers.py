@@ -132,6 +132,8 @@ _SSE_CONTEXT_WINDOW_MARKERS = (
 def _stream_error_details(event: dict[str, Any]) -> tuple[dict[str, str], bool]:
     raw = event.get("error")
     top = {key: event[key] for key in ("code", "message", "param") if key in event}
+    if event.get("object") == "error" and "type" in event:
+        top["type"] = event["type"]
     truncated = False
     if isinstance(raw, str):
         raw = {**top, "message": raw}
@@ -181,7 +183,10 @@ def _stream_error(event: dict[str, Any]) -> Exception:
 
 def _is_stream_error(obj: dict[str, Any]) -> bool:
     error = obj.get("error")
-    return obj.get("type") == "error" or isinstance(error, dict) or (isinstance(error, str) and bool(error))
+    return (
+        obj.get("object") == "error" or obj.get("type") == "error"
+        or isinstance(error, dict) or (isinstance(error, str) and bool(error))
+    )
 
 
 # LLM: SSE delta 是增量；工具参数过程只投影计数，完整工具仍在流结束解析，不能据进度提前执行。
