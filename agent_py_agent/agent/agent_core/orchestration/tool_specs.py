@@ -81,6 +81,7 @@ def build_create_subagents_model_spec(*, input_media: bool = False) -> ToolModel
             "将独立工作派给直属子代理。items 每项必填 goal，写清共同目录、独占范围、交付物与验收。"
             "同批立即并发，文字顺序无效。相互依赖或可能写同一文件或模块时分批。"
             "遵守用户指定的分工，自己负责的工作勿转交，勿重复下级工作。"
+            "用户要求独立读取时，先委派，按要求填 agent_name，在 goal 写明路径和问题，勿先读写目标文件。"
             "沿用原工作区授权，output_files 不授予权限、不锁定写集。承接未完成项时在 covers 复制原 id。"
             "生命周期事件自动通知父级，无需轮询。核验后再整合交付。"
         ),
@@ -149,7 +150,8 @@ def build_task_progress_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="task_progress",
         description=(
-            "读写可选进度清单，不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。"
+            "查当前会话的待办用 read，省略 run_id。没有未完成项就回答，不用查目标或监控。"
+            "进度清单不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。"
             "status 和 checks 值只用 pending/in_progress/done/skipped/blocked。有证据才标 done。"
             "返工传原 id、status=in_progress 和 correction=true。"
         ),

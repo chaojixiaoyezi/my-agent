@@ -76,6 +76,34 @@ def test_memory_verbs_load_writable_tool_without_model_settings(call):
     assert "manage_models" in _search(call, query="语义记忆")["loaded_for_next_model_call"]
 
 
+@pytest.mark.parametrize(("name", "guidance"), [
+    ("search_text", ("files_with_matches", "完整编号", "只回所问字段")),
+    ("find_files", ("完整查完仍无匹配", "不用再列目录")),
+    ("create_subagents", ("独立读取", "路径和问题", "勿先读写")),
+    ("get_goal", ("省略 target_run_id", "不用列子代理")),
+    ("manage_models", ("profiles", "available=true", "按 model_name 去重")),
+    ("remember", ("明确要记住", "用 add 提交", "预览确认")),
+    ("memory_search", ("项目名", "命中就回答")),
+    ("channel_messages", ("status 只查读取权限", "勿试发")),
+    ("task_progress", ("当前会话的待办", "没有未完成项就回答", "不用查目标或监控")),
+    ("request_credentials", ("仅有别名无法核实", "未获授权也不能判定不存在", "不发卡")),
+])
+def test_tool_guidance_matches_read_and_write_boundaries(agent, name, guidance):
+    spec = agent.tools.tools[name].model_spec
+    for instruction in guidance:
+        assert instruction in spec.description
+
+
+def test_admin_persona_refusal_redirects_only_to_read_only_lookup(agent):
+    from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
+
+    outcome = AdminControlsTool(agent).execute({"action": "get_user_persona", "target_owner_id": "local/main"})
+    assert not outcome.ok
+    assert outcome.effect_outcome == "not_started"
+    assert "查询当前助手请停止管理查询" in outcome.next_action
+    assert 'update_persona(action="list", target="soul")' in outcome.next_action
+
+
 def test_redirect_avoids_sibling_parameters(call, monkeypatch):
     for name, action, extra in (
         ("skill_transfer", "status", {"target": {"provider": "local", "owner_kind": "user", "owner_id": "demo"}}),

@@ -350,7 +350,7 @@ def _invalid_action_result(action: str) -> ToolHandlerOutcome | None:
         return None
     payload = {
         "ok": False,
-        "error": "task_progress action must be exactly read or update.",
+        "error": "action 无效，未执行。查询用 read，新建或更新用 update。",
         "invalid_action": action,
         "allowed_actions": ["read", "update"],
     }
@@ -393,11 +393,11 @@ def _invalid_action_fields_result(
         return None
     payload = {
         "ok": False,
-        "error": "task_progress fields must match the selected action.",
+        "error": "参数不适用于当前 action，未执行。",
         "action": action,
         "invalid_fields": invalid,
         "allowed_fields": sorted(action_fields[action] - {"action"}),
-        "how_to_fix": "Use action=read to inspect progress or action=update to record progress.",
+        "how_to_fix": "read 只接受可选的 run_id；写清单用 update，并按 allowed_fields 提交。",
     }
     return ToolHandlerOutcome(
         "task_progress",

@@ -211,6 +211,7 @@ def _build_find_files_model_spec() -> ToolModelSpec:
         description=(
             "按 glob 找路径，不搜正文。默认跳过归档，8 秒未扫完须缩小 path。"
             "勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。"
+            "查指定目录里的全名时，完整查完仍无匹配就回答没有，不用再列目录。"
         ),
         input_schema={
             "type": "object",

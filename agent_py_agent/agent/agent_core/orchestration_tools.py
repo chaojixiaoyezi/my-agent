@@ -743,7 +743,7 @@ def _prepare_create_subagents(agent: SimpleAgent, params: dict[str, object]) -> 
         return ToolHandlerOutcome(
             "create_subagents",
             False,
-            "配置已禁用 subagent。",
+            "当前未启用子代理，未创建。若任务必须由子代理独立完成，请说明限制并让用户决定是否改由当前助手完成。",
             error_code="TOOL_UNAVAILABLE",
             effect_outcome="not_started",
         )
