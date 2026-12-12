@@ -317,3 +317,68 @@ def test_regression_guard_realpath_and_policy_property_counts(tmp_path: Path, mo
     require_local_permission(_CountingRepo(), doc)
     assert eval_count[0] == 1, f"expected 1 path_policy evaluation, got {eval_count[0]}"
     assert hasattr(path_access_policy, "_RESOLVED_ROOT_DIRS")
+
+
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_p2_2_no_stale_target_on_symlink_to_bind_mount_swap_and_single_home_read(
+    tmp_path: Path, monkeypatch, owner_kind: str
+) -> None:
+    base = _deep_base(tmp_path)
+    user_home = base / "p22_home"
+    user_home.mkdir(parents=True)
+    agent_home = base / "p22_agent_home"
+    feishu_owner = agent_home / "owners" / "providers" / "feishu" / "users" / "ou_synth_p22"
+    feishu_owner.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("MY_AGENT_HOME", str(agent_home))
+
+    real_target = base / "bind_source_dir"
+    real_target.mkdir(parents=True)
+    raw_link = base / f"mount_slot_{owner_kind}"
+    raw_link.symlink_to(real_target)
+    assert len(raw_link.parts) >= 8
+
+    scope_arg = None if owner_kind == "local" else str(feishu_owner)
+    first = PathAccessPolicy.from_values(
+        mode="normal",
+        owner_scope_root=scope_arg,
+        workspace_roots=[str(raw_link)],
+    )
+    assert first.workspace_roots == (real_target.resolve(),)
+
+    # Simulate Linux replacing symlink raw_link with a directory + bind mount of real_target:
+    # raw_link is now a real directory whose realpath is raw_link, while os.stat(raw_link) shares real_target's (dev, ino).
+    target_stat = os.stat(real_target)
+    raw_link.unlink()
+    raw_link.mkdir()
+    expected_mount_path = raw_link.resolve()
+    assert expected_mount_path != real_target.resolve()
+
+    orig_stat = os.stat
+
+    def bind_mount_stat(path, *args, **kwargs):
+        if not kwargs.get("dir_fd") and kwargs.get("follow_symlinks", True) and Path(path) == raw_link:
+            return target_stat
+        return orig_stat(path, *args, **kwargs)
+
+    home_reads = [0]
+    orig_home = Path.home
+
+    def counting_home():
+        home_reads[0] += 1
+        return orig_home()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", bind_mount_stat)
+        mp.setattr(Path, "home", staticmethod(counting_home))
+        second = PathAccessPolicy.from_values(
+            mode="normal",
+            owner_scope_root=scope_arg,
+            workspace_roots=[str(raw_link)],
+        )
+
+    assert second.workspace_roots == (expected_mount_path,)
+    assert str(raw_link) not in path_access_policy._RESOLVED_ROOT_DIRS or (
+        path_access_policy._RESOLVED_ROOT_DIRS[str(raw_link)][0] == expected_mount_path
+    )
+    assert home_reads[0] <= 1, f"expected Path.home() to be read at most once per from_values, got {home_reads[0]}"

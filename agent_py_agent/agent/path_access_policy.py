@@ -315,12 +315,13 @@ class PathAccessPolicy:
     ) -> PathAccessPolicy:
         memo: dict[str, Path] = {}
         normalized_mode = normalize_path_access_mode(mode)
-        home = _current_user_home()
-        if home is not None and _current_user_home is _default_current_user_home:
+        if _current_user_home is _default_current_user_home:
             try:
-                memo[str(Path.home())] = home
+                home = _resolve_root_path(Path.home(), memo)
             except (OSError, RuntimeError, ValueError):
-                pass
+                home = None
+        else:
+            home = _current_user_home()
         roots = tuple(_resolve_normalized_root(item, memo) for item in (dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS))
         scope = _resolve_normalized_root(owner_scope_root, memo) if owner_scope_root else None
         # 当前用户 home 的整根放行只属于无 owner scope 的本地管理员：root 部署时否则会误伤
@@ -706,20 +707,16 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
         entry = cache.get(key)
         if entry is not None:
             resolved, identity, real = entry
-            try:
-                target = os.stat(raw)
-            except OSError:
-                target = None
-            if (target is not None and (target.st_dev, target.st_ino) == identity
-                    and _verified_dir_location(resolved) == (identity, real)):
+            if resolved == raw and _verified_dir_location(raw) == (identity, real):
                 if _memo is not None:
                     _memo[key] = resolved
                 return resolved
     resolved = raw.resolve(strict=False)
-    if deep_posix:
-        location = _verified_dir_location(resolved)
-        if location is not None:
-            new_entry = (resolved, location[0], location[1])
+    if deep_posix and resolved == raw:
+        raw_bytes = os.fsencode(key)
+        location = _verified_dir_location(raw)
+        if location is not None and location[1] == raw_bytes:
+            new_entry = (resolved, location[0], raw_bytes)
             cache = _RESOLVED_ROOT_DIRS
             if len(cache) >= 256:
                 _RESOLVED_ROOT_DIRS = {key: new_entry}
