@@ -39,6 +39,7 @@ _RECEIPT_KEYS = (
     "error_code",
     "effect_outcome",
     "next_action",
+    "gateway_projections",
 )
 
 
@@ -299,10 +300,11 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
     assert blocked["kind"] == "error" and blocked["code"] == "STORE_SCHEMA_NEWER"
     assert blocked["handler_calls"] == 0
 
-    # CLI 默认只读预览：不得改动 runtime.db。
+    # 此副本只有 owner，预览和执行都显式限定同一范围。默认预览不得改动 runtime.db。
+    owner_cmd = [sys.executable, str(_CLI_PATH), "--owner-home", str(owner_home), "--skip-gateway"]
     before_bytes = repo.db_path.read_bytes()
     preview_proc = subprocess.run(
-        [sys.executable, str(_CLI_PATH), "--owner-home", str(owner_home)],
+        owner_cmd,
         capture_output=True,
         text=True,
         env=_isolated_env(tmp_path, home_name="cli_preview", pythonpath=_WORKTREE_ROOT),
@@ -311,6 +313,7 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
     )
     preview = json.loads(preview_proc.stdout)
     assert tuple(preview.keys()) == _RECEIPT_KEYS
+    assert preview["gateway_projections"] == {"root": None, "checked": [], "state": "skipped"}
     assert preview["state"] == "preview"
     assert preview["prior_generation"] == prior_gen
     assert preview["checked"] == 1
@@ -322,7 +325,7 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
 
     # 执行 --apply 转换。
     apply_proc = subprocess.run(
-        [sys.executable, str(_CLI_PATH), "--owner-home", str(owner_home), "--apply"],
+        [*owner_cmd, "--apply"],
         capture_output=True,
         text=True,
         env=_isolated_env(tmp_path, home_name="cli_apply", pythonpath=_WORKTREE_ROOT),
@@ -331,6 +334,7 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
     )
     applied = json.loads(apply_proc.stdout)
     assert tuple(applied.keys()) == _RECEIPT_KEYS
+    assert applied["gateway_projections"] == preview["gateway_projections"]
     assert applied["state"] == "ready"
     assert applied["prior_generation"] == prior_gen
     assert applied["converted"] == 1
