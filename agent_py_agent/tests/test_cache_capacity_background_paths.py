@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import cache_capacity
-from agent_py_agent.agent.gateway_parts import request_worker
 from agent_py_agent.agent.plugin_installation_state import encode_installation_state
 from agent_py_agent.agent.scheduler import repository as scheduler
 from agent_py_agent.agent.tooling import plugin_registration
@@ -26,7 +25,6 @@ def isolated_caches(monkeypatch):
     for module, names in (
         (quota, ("_QUOTA_SCANS", "_QUOTA_FINITE_ROOTS", "_DISPLAY_USAGE_CACHE")),
         (scheduler, ("_WAITING_PROJECTION_CACHE", "_STORE_PROJECTION_CACHE")),
-        (request_worker, ("_PENDING_SCAN_CACHE",)),
         (plugin_registration, ("_INSTALLATION_SNAPSHOTS",)),
     ):
         for name in names:
@@ -248,8 +246,6 @@ def test_unconfigured_capacity_keeps_every_original_floor():
                   quota._QUOTA_FINITE_ROOT_CACHE_SIZE, quota._DISPLAY_USAGE_CACHE_MAX_ENTRIES,
                   plugin_registration._PLUGIN_CACHE_MAX_ENTRIES):
         assert cache_capacity.resident_owners(floor) == floor
-    assert cache_capacity.global_inflight(request_worker._PENDING_SCAN_CACHE_MAX_ENTRIES) == (
-        request_worker._PENDING_SCAN_CACHE_MAX_ENTRIES)
 
 
 @pytest.mark.parametrize("owners", [0, 4])
@@ -268,38 +264,6 @@ def test_quota_auxiliary_caches_follow_owner_capacity(tmp_path, monkeypatch, own
         assert quota._directory_usage_bytes(root, root, [], cached=True) == 0
     assert list(quota._QUOTA_FINITE_ROOTS) == roots[1:]
     assert list(quota._DISPLAY_USAGE_CACHE) == roots[1:]
-
-
-@pytest.mark.parametrize("inflight", [0, 4])
-def test_pending_scan_entry_limit_follows_global_inflight(tmp_path, monkeypatch, inflight):
-    monkeypatch.setattr(request_worker, "_PENDING_SCAN_CACHE_MAX_ENTRIES", 2)
-    monkeypatch.setattr(request_worker, "_PENDING_SCAN_CACHE_MAX_BYTES", 1024)
-    _configure(inflight=inflight)
-    capacity = max(2, inflight)
-    for index in range(capacity + 1):
-        path = tmp_path / f"request-{index}.json"
-        payload = {"request_id": str(index)}
-        path.write_text(json.dumps(payload), encoding="utf-8")
-        request_worker._cache_verified_pending_payload(path, payload)
-    assert len(request_worker._PENDING_SCAN_CACHE) == capacity
-    assert [key[0] for key in request_worker._PENDING_SCAN_CACHE] == [
-        str(tmp_path / f"request-{index}.json") for index in range(1, capacity + 1)]
-
-
-@pytest.mark.parametrize("inflight", [0, 4])
-def test_pending_scan_byte_budget_scales_with_the_entry_limit(tmp_path, monkeypatch, inflight):
-    payload = {"prompt": "x" * 20}
-    raw = json.dumps(payload)
-    monkeypatch.setattr(request_worker, "_PENDING_SCAN_CACHE_MAX_ENTRIES", 2)
-    monkeypatch.setattr(request_worker, "_PENDING_SCAN_CACHE_MAX_BYTES", len(raw))
-    _configure(inflight=inflight)
-    for index in range(3):
-        path = tmp_path / f"request-{index}.json"
-        path.write_text(raw, encoding="utf-8")
-        request_worker._cache_verified_pending_payload(path, payload)
-    expected = 2 if inflight else 1
-    assert len(request_worker._PENDING_SCAN_CACHE) == expected
-    assert sum(len(key[-1]) for key in request_worker._PENDING_SCAN_CACHE) == expected * len(raw)
 
 
 @pytest.mark.parametrize("owners", [0, 4])

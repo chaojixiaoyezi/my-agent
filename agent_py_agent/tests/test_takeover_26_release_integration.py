@@ -29,6 +29,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayRunContext
+from agent_py_agent.tests.gateway_pending_samples import pending_samples
 
 
 class _Clock:
@@ -349,7 +350,7 @@ def test_real_requeue_preserves_a_claim_then_a_and_b_complete_once(wire, monkeyp
     b = wire.ask("beta-wire")
     if restart:
         wire.restart(monkeypatch)
-        order = [item.path.stem for item in rw._fair_dispatch_order(rw._iter_pending_requests(wire.paths), {}, wire.clock.now)]
+        order = [item.path.stem for item in rw._fair_dispatch_order(pending_samples(wire.paths), {}, wire.clock.now)]
         assert order == [b, a]
     assert wire.dispatch() == 0
     assert wire.pending(b)["admission_wait_reason"] == "conversation_pinned"

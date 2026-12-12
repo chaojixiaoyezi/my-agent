@@ -51,6 +51,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     requeue_provider_transient_processing,
     terminalize_gateway_request_file,
 )
+from agent_py_agent.tests.gateway_pending_samples import pending_samples
 from agent_py_agent.tests.test_gateway_request_runtime_errors import _make_agent
 
 _SESSION = {"channel": "chat", "channel_conversation_id": "session-1",
@@ -234,7 +235,7 @@ def test_w50_restart_with_b_first(gateway, clock, admission, monkeypatch, bindin
 
     clock.now += 0.031
     _enqueue(paths, _ask("B", clock.now))
-    order = [request.path.stem for request in rw._fair_dispatch_order(rw._iter_pending_requests(paths), {}, clock.now)]
+    order = [request.path.stem for request in rw._fair_dispatch_order(pending_samples(paths), {}, clock.now)]
     assert order == ["B", "A"]  # 重启后 B 先被扫描到
     _dispatch(paths, executor)
     if binding == "kept":
@@ -443,7 +444,7 @@ def test_aged_due_recovery_gets_one_fair_share_per_owner(tmp_path, clock):
         _ask("y-fresh", now - 5, owner="owner-y", session="fresh-y"),
     ):
         _enqueue(paths, payload)
-    order = [request.path.stem for request in rw._fair_dispatch_order(rw._iter_pending_requests(paths), {}, now)]
+    order = [request.path.stem for request in rw._fair_dispatch_order(pending_samples(paths), {}, now)]
     # 每个 owner 每轮至多提升一条：x 的老化恢复按原 created_at 排到新请求前；未老化与达失败上限前的坏请求保持隔离。
     assert order == ["x-rec-1", "x-fresh", "y-fresh", "x-rec-2", "y-rec-young", "y-rec-failed"]
 
@@ -471,7 +472,7 @@ def test_continuous_fresh_load_cannot_starve_aged_recovery(tmp_path, clock, admi
 # ---------------------------------------------------------------- L02
 
 
-@pytest.mark.parametrize("held_lock", ["record_json", "record_json_cached", "turn_transition"])
+@pytest.mark.parametrize("held_lock", ["record_json", "turn_transition"])
 def test_held_record_lock_does_not_block_unrelated_owner(tmp_path, admission, held_lock):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
@@ -480,13 +481,10 @@ def test_held_record_lock_does_not_block_unrelated_owner(tmp_path, admission, he
     now = time.time()
     busy_path = _enqueue(paths, _ask("x-busy", now - 10, owner="owner-x", session="sx"))
     _enqueue(paths, _ask("y-free", now - 5, owner="owner-y", session="sy"))
-    if held_lock == "record_json_cached":
-        assert rw._read_pending_request_payload(busy_path, context="test.warm_scan_cache")["id"] == "x-busy"
-        assert rw._pending_scan_cache_key(busy_path) in rw._PENDING_SCAN_CACHE
     held, release = threading.Event(), threading.Event()
 
     def hold():
-        lock = (gateway_io._locked_json_path(busy_path) if held_lock.startswith("record_json")
+        lock = (gateway_io._locked_json_path(busy_path) if held_lock == "record_json"
                 else gateway_turn_transition(paths, "x-busy"))
         with lock:
             held.set()

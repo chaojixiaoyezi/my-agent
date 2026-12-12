@@ -2900,11 +2900,6 @@ def provider_resume_count(payload: dict) -> int:
     return value
 
 
-def requeue_gateway_processing_requests(paths: GatewayPaths) -> int:
-
-    return recover_gateway_processing_requests(paths, startup=True)["requeued"]
-
-
 def _gateway_request_attempts(payload: dict) -> int:
     return gateway_request_attempts(payload)
 
@@ -3306,42 +3301,6 @@ def _same_gateway_request_identity(
     except DataCorruptionError:
         return False
     return left_fingerprint == right_fingerprint
-
-
-# LLM: Projection repair trusts only the exact canonical terminal archive. It never fabricates
-# owner/request facts from a standalone response after the processing record disappeared.
-# 函数用途: 校验唯一终态归档与完整答复一致，并幂等修复完成或失败目录投影。
-def repair_gateway_terminal_request(
-    paths: GatewayPaths,
-    target_dir: Path,
-    request_id: str,
-    response: dict,
-) -> Path:
-    turn_id = str(request_id or "").strip()
-    if not turn_id:
-        raise ValueError("gateway terminal repair requires request_id")
-    with gateway_turn_transition(paths, turn_id):
-        canonical = paths.terminal / f"{turn_id}.json"
-        report = read_json_file_report(
-            canonical,
-            context="gateway.terminal_repair.read",
-        )
-        if report.load_error is not None or not report.payload:
-            raise DataCorruptionError(
-                f"canonical gateway terminal outcome is unavailable: {turn_id}"
-            )
-        terminal_response = report.payload.get("terminal_response")
-        if not isinstance(terminal_response, dict) or terminal_response != response:
-            raise DataCorruptionError(
-                f"gateway terminal response conflicts with canonical outcome: {turn_id}"
-            )
-        return _commit_gateway_terminal_request(
-            paths,
-            canonical,
-            target_dir,
-            turn_id,
-            report.payload,
-        )
 
 
 def _settle_stopped_foreground_link(payload, request_id, store, binding, identity) -> None:

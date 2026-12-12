@@ -22,12 +22,12 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     MAX_UNPLANNED_RESUME_COUNT,
     repair_gateway_terminal_projections,
 )
-from agent_py_agent.agent.gateway_parts.request_worker import _iter_pending_request_paths
 from agent_py_agent.agent.io import append_jsonl
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.memory_store import JsonlMemory
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.local_doctor import build_local_doctor_report, rebuild_local_store
+from agent_py_agent.tests.gateway_pending_samples import pending_paths
 
 
 def _wait_for_lease_heartbeat(processing_path, *, greater_than=0.0) -> float:
@@ -295,7 +295,7 @@ def test_gateway_startup_requeued_request_does_not_block_fresh_pending():
         fresh_id, fresh_path, _ = submit_gateway_ask(
             paths, params=GatewayAskParams(prompt="新请求", save=False)
         )
-        assert _iter_pending_request_paths(paths)[0].name == fresh_path.name
+        assert pending_paths(paths)[0].name == fresh_path.name
         assert _process_gateway_requests(agent, paths, worker_id="test-worker") == 1
 
         assert (paths.responses / f"{fresh_id}.json").exists()
@@ -373,7 +373,7 @@ def test_gateway_worker_prioritizes_fresh_pending_over_due_recovery_request():
             paths, params=GatewayAskParams(prompt="新请求", save=False)
         )
 
-        ordered = _iter_pending_request_paths(paths)
+        ordered = pending_paths(paths)
 
         assert ordered[0].name == fresh_path.name
         assert ordered[-1].name == recovery_path.name

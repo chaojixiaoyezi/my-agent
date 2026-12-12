@@ -120,13 +120,13 @@ def test_redispatch_if_inbox_changed_skips_dir_listing_when_inbox_unchanged(
     assert dispatcher.tick() == 0
 
     iter_calls: list[object] = []
-    real_iter = rw._iter_pending_requests
+    real_iter = rw._ready_dispatch_page
 
-    def spy_iter(paths_):
+    def spy_iter(paths_, *args, **kwargs):
         iter_calls.append(paths_)
-        return real_iter(paths_)
+        return real_iter(paths_, *args, **kwargs)
 
-    monkeypatch.setattr(rw, "_iter_pending_requests", spy_iter)
+    monkeypatch.setattr(rw, "_ready_dispatch_page", spy_iter)
 
     assert dispatcher._redispatch_if_inbox_changed() == 0
     assert iter_calls == []

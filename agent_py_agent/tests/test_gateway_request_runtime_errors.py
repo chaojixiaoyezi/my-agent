@@ -30,10 +30,10 @@ from agent_py_agent.agent.gateway_parts.request_execution import (
 )
 from agent_py_agent.agent.gateway_parts.request_worker import (
     _finish_claimed_gateway_request,
-    _iter_pending_request_paths,
     _process_gateway_requests,
 )
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.gateway_pending_samples import pending_paths
 
 
 def test_request_rejection_does_not_guess_credentials_or_deny_prior_work():
@@ -821,7 +821,7 @@ def test_pending_request_iteration_keeps_fresh_requests_ahead_of_recovery(tmp_pa
         encoding="utf-8",
     )
 
-    assert [path.name for path in _iter_pending_request_paths(paths)] == ["normal.json", "recovery.json"]
+    assert [path.name for path in pending_paths(paths)] == ["normal.json", "recovery.json"]
 
 
 def test_process_gateway_requests_skips_future_not_before_request(tmp_path: Path) -> None:

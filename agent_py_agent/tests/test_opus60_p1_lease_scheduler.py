@@ -53,7 +53,7 @@ def test_many_heartbeats_share_one_scheduler_and_bounded_pool(tmp_path):
         handle.join(timeout=2)
         assert not handle.is_alive()
     assert time.monotonic() - started < 2.0, "停止后 join 不能等满一个间隔"
-    assert not lease_service.get_active_heartbeat_request_ids() & {f"req-{index}" for index in range(40)}
+    assert not any(lease_service.is_heartbeat_alive_for_request(f"req-{index}") for index in range(40))
 
 
 def test_no_refresh_after_stop(tmp_path, monkeypatch):
@@ -75,7 +75,7 @@ def test_lost_lease_stops_heartbeat(tmp_path):
     path = _request(tmp_path, "lost")
     stop, handle = lease_service.start_lease_heartbeat(_agent(), path, request_id="req-lost", lease_epoch=7)
     handle.join(timeout=3)  # 租约代次不符：首拍即停
-    assert not handle.is_alive() and "req-lost" not in lease_service.get_active_heartbeat_request_ids()
+    assert not handle.is_alive() and not lease_service.is_heartbeat_alive_for_request("req-lost")
     stop.set()
 
 

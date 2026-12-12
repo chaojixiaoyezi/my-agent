@@ -37,10 +37,10 @@ from itertools import chain, repeat
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from .. import owner_scoped_pool
-from ..common import cache_capacity, hot_json, owner_write_errors
+from ..common import owner_write_errors
 from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.memory_headroom import memory_gate_for_new_work, refresh_memory_admission_gate
@@ -101,7 +101,6 @@ from . import (
 from . import logging as side_effect_logging
 from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
-    GatewayJsonReadReport,
     GatewayLockDeadlineExpired,
     append_gateway_history_once,
     gateway_cleanup_deadline,
@@ -112,9 +111,6 @@ from .io import (
     try_gateway_turn_transition,
     update_json_file_atomic,
     write_json_file_atomic,
-)
-from .io import (
-    read_json_file as read_json_file,
 )
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_paths_from_root
@@ -178,10 +174,7 @@ if TYPE_CHECKING:
     from ..core import SimpleAgent
 
 
-_DEFAULT_READ_JSON_FILE_REPORT = read_json_file_report
-_DEFAULT_PATH_READ_BYTES = Path.read_bytes
-_PENDING_SCAN_CACHE: OrderedDict[tuple[str, int, int, int, int, int, bytes], dict[str, Any]] = OrderedDict()
-_PENDING_SCAN_CACHE_LOCK = threading.Lock()
+# 旧扫描缓存已移除，以下三个预算随共享常量目录统一退役。
 # 同时限制条目和保留的原JSON字节，避免多个队列或文件版本使缓存无界增长。
 _PENDING_SCAN_CACHE_MAX_ENTRIES = 1024
 # pending队列扫描缓存允许占用的最大总字节数
@@ -721,7 +714,6 @@ def request_conversation_parts(payload: dict) -> tuple[str, ...]:
 # 写入只做节流(见 _ADMISSION_WAIT_REFRESH_SECONDS),不做"到点停止续期"——那会把前台报失败与
 # 后台照常执行同时留在系统里。
 _ADMISSION_WAIT_REFRESH_SECONDS = 30.0
-_ADMISSION_WAIT_FIELDS = ("admission_wait_at", "admission_wait_reason", "admission_wait_count")
 # 手工构造准入上限时片维护的默认条数与毫秒；进程内首次构造时解析，未解析为 None。
 _admission_pin_entries_default: int | None = None
 _admission_pin_ms_default: int | None = None
@@ -1407,10 +1399,6 @@ def _report_unsupported_request(path, error):
     side_effect_logging._report_gateway_side_effect_error("request_admission", path.stem, error)
 
 
-def _iter_pending_request_paths(paths: GatewayPaths) -> list[Path]:
-    return [entry.path for entry in _iter_pending_requests(paths)]
-
-
 # LLM: 仅只读lstat检查伴随.lock是否为常规文件（或不存在），不创建文件、不阻塞FIFO、不跟随符号链接。
 # 函数用途: 校验请求伴随锁文件未被替换为符号链接或管道。
 def _lock_sidecar_is_safe(request_path: Path) -> bool:
@@ -1421,141 +1409,6 @@ def _lock_sidecar_is_safe(request_path: Path) -> bool:
         return True
     except OSError:
         return False
-
-
-# LLM: 单FD O_NONBLOCK|O_NOFOLLOW读取原字节与fstat并核对伴随.lock常规文件身份，不阻塞FIFO或绕过锁路径拒绝。
-# 函数用途: 对不超过64KiB的常规请求文件取代次与精确字节，其他情况交原reader处理。
-def _pending_scan_cache_key(request_path: Path) -> tuple[str, int, int, int, int, int, bytes] | None:
-    if not _lock_sidecar_is_safe(request_path):
-        return None
-    fd = -1
-    try:
-        if Path.read_bytes is not _DEFAULT_PATH_READ_BYTES:
-            st = request_path.lstat()
-            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= _PENDING_SCAN_CACHE_MAX_FILE_BYTES:
-                return None
-            raw = request_path.read_bytes()
-        else:
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_BINARY", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-            )
-            fd = os.open(request_path, flags)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= _PENDING_SCAN_CACHE_MAX_FILE_BYTES:
-                return None
-            chunks: list[bytes] = []
-            remaining = _PENDING_SCAN_CACHE_MAX_FILE_BYTES + 1
-            while remaining > 0 and (chunk := os.read(fd, min(65536, remaining))):
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            raw = b"".join(chunks)
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    if len(raw) != st.st_size:
-        return None
-    return (str(request_path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, raw)
-
-
-# LLM: 原reader后确认字节与JSON值/类型；拒绝True==1和旧快照。确认的ValueError（含整数位限）/递归失败只弃缓存，深拷贝在锁外。
-# 函数用途: 尽力保存可信读取的独立副本，按LRU双预算淘汰，确认失败不影响原读取结果。
-def _cache_verified_pending_payload(request_path: Path, payload: dict[str, Any]) -> None:
-    key = _pending_scan_cache_key(request_path)
-    if key is None:
-        return
-    try:
-        verified = json.loads(key[-1].decode("utf-8"))
-        if verified != payload or hot_json.dumps(verified, sort_keys=True) != hot_json.dumps(payload, sort_keys=True):
-            return
-        saved = copy.deepcopy(payload)
-    except (ValueError, RecursionError):
-        return
-    max_entries = cache_capacity.global_inflight(_PENDING_SCAN_CACHE_MAX_ENTRIES)
-    max_bytes = _PENDING_SCAN_CACHE_MAX_BYTES * max_entries // _PENDING_SCAN_CACHE_MAX_ENTRIES
-    with _PENDING_SCAN_CACHE_LOCK:
-        _PENDING_SCAN_CACHE[key] = saved
-        _PENDING_SCAN_CACHE.move_to_end(key)
-        cached_bytes = sum(len(entry[-1]) for entry in _PENDING_SCAN_CACHE)
-        while _PENDING_SCAN_CACHE and (len(_PENDING_SCAN_CACHE) > max_entries
-                                      or cached_bytes > max_bytes):
-            oldest, _payload = _PENDING_SCAN_CACHE.popitem(last=False)
-            cached_bytes -= len(oldest[-1])
-
-
-# LLM: 被替换的reader完整旁路；热命中在锁外深拷贝且再次核对伴随.lock安全性，返回副本永不暴露缓存嵌套对象。
-# 函数用途: 加速扫描/排序的payload读取，未命中或探针失败仍沿原文件锁和错误报告读取。
-def _read_pending_request_payload(request_path: Path, *, context: str) -> dict[str, Any]:
-    return _read_pending_request_report(request_path, context=context).payload
-
-
-# LLM: L02 扫描读在派发截止作用域内进行：记录锁忙时只得到 lock_busy 报告，调用方把该条标记为忙并延后，
-#   不在派发线程上等单条记录；其余缓存/替身读口语义与 _read_pending_request_payload 一致。
-# 函数用途: 读取一条 pending 记录并保留锁忙分类。
-def _read_pending_request_report(request_path: Path, *, context: str):
-    if read_json_file_report is not _DEFAULT_READ_JSON_FILE_REPORT:
-        return read_json_file_report(request_path, context=context)
-    key = _pending_scan_cache_key(request_path)
-    if key is not None:
-        with _PENDING_SCAN_CACHE_LOCK:
-            cached = _PENDING_SCAN_CACHE.get(key)
-            if cached is not None:
-                _PENDING_SCAN_CACHE.move_to_end(key)
-        if cached is not None:
-            if _lock_sidecar_is_safe(request_path):
-                try:
-                    return GatewayJsonReadReport(copy.deepcopy(cached))
-                except RecursionError:
-                    pass
-            with _PENDING_SCAN_CACHE_LOCK:
-                _PENDING_SCAN_CACHE.pop(key, None)
-    report = read_json_file_report(request_path, context=context)
-    if report.load_error is None and not report.lock_busy and isinstance(report.payload, dict) and report.payload:
-        _cache_verified_pending_payload(request_path, report.payload)
-    return report
-
-
-# LLM: 只清本inbox路径分量内未见项，不按字符串前缀误伤相邻队列；锁内只遍历推导容量内的缓存，不做文件IO。
-# 函数用途: 每轮扫描后移除已消失/认领/取消的缓存记录，不串工作区。
-def _prune_pending_scan_cache(inbox: Path, seen_paths: set[str]) -> None:
-    with _PENDING_SCAN_CACHE_LOCK:
-        for key in list(_PENDING_SCAN_CACHE):
-            if key[0] not in seen_paths and Path(key[0]).is_relative_to(inbox):
-                del _PENDING_SCAN_CACHE[key]
-
-
-# LLM: 缓存只加速静态payload读取，保留原排序与逐拍延迟判定；扫描完成清已消失项，claim和等待更新仍各走原锁内复读。
-#   L02：每条记录的读取各自受派发截止约束，锁忙的记录标成 busy（空正文）留到下一轮，不让一把记录锁挡住整轮扫描。
-# 函数用途: 返回隔离的待处理请求快照，并清本队列不再存在的缓存。
-def _iter_pending_requests(paths: GatewayPaths) -> list[_PendingGatewayRequest]:
-    entries = []
-    seen_paths = set()
-    for request_path in paths.inbox.glob("*.json"):
-        seen_paths.add(str(request_path))
-        with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
-            report = _read_pending_request_report(request_path, context="gateway.worker.pending_scan.read")
-        busy = bool(getattr(report, "lock_busy", False))
-        entries.append(_PendingGatewayRequest(request_path, {} if busy else report.payload, busy))
-    _prune_pending_scan_cache(paths.inbox, seen_paths)
-    return sorted(entries, key=_pending_request_entry_sort_key)
-
-
-# LLM: 单路径排序与批量扫描共用同一精确字节缓存，原priority context、排序字段与空payload回退保持不变。
-# 函数用途: 读取当前请求并计算原排队顺序，不缓存排序或时间决策。
-def _pending_request_sort_key(request_path: Path) -> tuple[int, float, str]:
-    payload = _read_pending_request_payload(
-        request_path, context="gateway.worker.pending_priority.read"
-    )
-    return _pending_request_entry_sort_key(
-        _PendingGatewayRequest(request_path, payload or {})
-    )
 
 
 # LLM: 排序只读结构化字段：安全重启接班的续跑回合最先（它们在重启前已在跑，且同会话后来的消息必须排在它后面），

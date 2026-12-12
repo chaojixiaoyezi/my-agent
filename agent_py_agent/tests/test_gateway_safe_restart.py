@@ -25,7 +25,6 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.gateway_parts import restart_service as service
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.request_worker import _iter_pending_request_paths
 from agent_py_agent.agent.gateway_parts.restart_control import execute_restart_control
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli import gateway_restart_handover as handover
@@ -33,6 +32,7 @@ from agent_py_agent.cli.gateway_process import (
     _classify_gateway_service_return,
     _record_gateway_service_termination,
 )
+from agent_py_agent.tests.gateway_pending_samples import pending_paths
 
 
 @pytest.fixture(autouse=True)
@@ -332,7 +332,7 @@ def test_planned_restart_resumes_turns_immediately_and_first(tmp_path):
     payload = read_json_file(paths.inbox / old.name)
     assert float(payload.get("not_before_at") or 0) <= time.time(), "计划内重启不加 10 秒等待"
     assert payload["active_turn_recovery"]["cause"] == "gateway_safe_restart"
-    ordered = [path.name for path in _iter_pending_request_paths(paths)]
+    ordered = [path.name for path in pending_paths(paths)]
     assert ordered[0] == old.name, "续跑回合排在重启期间的新消息前面"
     assert fresh_path.name in ordered
 
