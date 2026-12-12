@@ -28,11 +28,6 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.services.output_alignment import anchored_output_refs
 from agent_py_agent.agent.tooling.registry_workspace import freeze_workspace_ref, read_workspace_ref
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
-from agent_py_agent.tests.test_content_adoption_human_approval import (
-    approve_through_original_input,
-    execute,
-    setup_adoption,
-)
 from agent_py_agent.tests.test_conveyor_m27_delegable_scope import _fixture_agent
 from agent_py_agent.tests.test_gateway_conversation_compact import _agent
 from agent_py_agent.tests.test_tools.backends import make_tool_registry

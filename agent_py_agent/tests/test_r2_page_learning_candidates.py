@@ -1,4 +1,4 @@
-"""真实 V13 调用覆盖候选混排、S1 裁剪锁序与原档版本。"""
+"""原生技能提案服务的 S1 裁剪与确认锁序回归；经业务 HTTP 的候选分页用例已随业务空间移除。"""
 from __future__ import annotations
 
 import threading
@@ -10,89 +10,6 @@ from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.tests import test_consolidated_c9_g1 as c9
 
 v13_native = c9.v13_native
-
-
-def _page(server, **params):
-    return c9.v13_call(server, "learning.candidates.list", params, user=c9.USER)
-
-
-
-
-def test_skill_cursor_keeps_order_and_expires_after_native_write(v13_native):
-    server, agent = v13_native
-    proposals = [c9._seed_lesson(agent, f"筛选和游标经验 {i}")[1] for i in range(3)]
-    ordered = sorted((row.proposal_id for row in proposals), reverse=True)
-    status, body = _page(server, kind="skill", status="pending", limit=1)
-    assert status == 200, body
-    cursor = body["data"]["next_cursor"]
-    assert [row["candidate_id"] for row in body["data"]["items"]] == ordered[:1]
-    status, body = _page(server, kind="skill", status="pending", limit=2, cursor=cursor)
-    assert status == 200, body
-    assert [row["candidate_id"] for row in body["data"]["items"]] == ordered[1:]
-    status, body = _page(server, kind="skill", status="rejected", cursor=cursor)
-    assert status == 410 and body["error"]["code"] == "CURSOR_EXPIRED", body
-    proposals_service = skill.SkillProposalService(c9._user_paths(agent))
-    assert proposals_service.reject(ordered[1], 1).ok
-    status, body = _page(server, kind="skill", status="pending", limit=2, cursor=cursor)
-    assert status == 410 and body["error"]["code"] == "CURSOR_EXPIRED", body
-    status, body = _page(server, kind="skill", status="rejected")
-    assert status == 200, body
-    assert [row["candidate_id"] for row in body["data"]["items"]] == [ordered[1]]
-
-
-def test_maintenance_checkpoint_does_not_expire_proposal_cursor(v13_native, monkeypatch):
-    from agent_py_agent.agent.user_space import directory_paging
-
-    server, agent = v13_native
-    for i in range(3):
-        c9._seed_lesson(agent, f"维护游标不是候选变动 {i}")
-    service = skill.SkillProposalService(c9._user_paths(agent))
-    status, body = _page(server, kind="skill", limit=1)
-    assert status == 200, body
-    user_cursor = body["data"]["next_cursor"]
-
-    actual_page = directory_paging.directory_page
-
-    def tiny_page(root, parts, cursor, limit, **options):
-        return actual_page(root, parts, cursor, 1, **options)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(directory_paging, "directory_page", tiny_page)
-        assert service.prune_orphaned() == 0
-        checkpoint = service.directory.with_name(skill._PRUNE_CURSOR_NAME)
-        first = skill._read_prune_cursor(checkpoint)
-        assert first
-        assert service.prune_orphaned() == 0
-        assert skill._read_prune_cursor(checkpoint) != first
-    status, body = _page(server, kind="skill", limit=1, cursor=user_cursor)
-    assert status == 200, body
-
-
-def test_curator_source_io_allows_list_and_proposal_cas(v13_native, monkeypatch):
-    server, agent = v13_native
-    _, proposal = c9._seed_lesson(agent)
-    service = skill.SkillProposalService(c9._user_paths(agent))
-    source_started, allow_source = threading.Event(), threading.Event()
-
-    def gated_source(_service, _source):
-        source_started.set()
-        assert allow_source.wait(10)
-        raise skill.SkillProposalError(skill.CODE_SOURCE_MISSING)
-
-    monkeypatch.setattr(skill, "_verify_source", gated_source)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        prune = pool.submit(service.prune_orphaned)
-        assert source_started.wait(5)
-        try:
-            read = pool.submit(_page, server, kind="skill", limit=1)
-            status, body = read.result(timeout=5)
-            assert status == 200, body
-            assert body["data"]["items"][0]["candidate_id"] == proposal.proposal_id
-            assert service.reject(proposal.proposal_id, 1).ok
-        finally:
-            allow_source.set()
-        assert prune.result(timeout=10) == 0
-    assert service.show(proposal.proposal_id).status == skill.PROPOSAL_REJECTED
 
 
 def test_prune_retains_proposal_if_source_reappears_before_unlink(v13_native, monkeypatch):
@@ -150,63 +67,3 @@ def test_confirmation_revalidates_source_when_writer_waits(v13_native, monkeypat
     assert not outcome.ok and outcome.code == skill.CODE_SOURCE_REDACTED
     assert service.show(proposal.proposal_id).status == skill.PROPOSAL_PENDING
     assert not (service.skills_root / proposal.target.skill_name).exists()
-
-
-def test_same_owner_cold_projection_is_single_flight(v13_native, monkeypatch):
-    server, agent = v13_native
-    c9._seed_lesson(agent)
-    building, proceed = threading.Event(), threading.Event()
-    original = skill._read_proposal
-
-    def gated_read(path):
-        if not building.is_set():
-            building.set()
-            assert proceed.wait(10)
-        return original(path)
-
-    monkeypatch.setattr(skill, "_read_proposal", gated_read)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        initial = pool.submit(_page, server, kind="skill", limit=1)
-        try:
-            assert building.wait(5)
-            peer = pool.submit(_page, server, kind="skill", limit=1)
-            status, body = peer.result(timeout=5)
-            assert status == 503 and body["error"]["code"] == "HOST_NOT_READY", body
-        finally:
-            proceed.set()
-        status, body = initial.result(timeout=10)
-        assert status == 200, body
-    status, body = _page(server, kind="skill", limit=1)
-    assert status == 200, body
-
-
-def test_cold_skill_index_advances_with_bounded_native_reads(v13_native, monkeypatch):
-    server, agent = v13_native
-    for i in range(5):
-        c9._seed_lesson(agent, f"有界恢复经验 {i}")
-    monkeypatch.setattr(skill, "_S1_PRUNE_MAX_INSPECT_COUNT", 3)
-    original = skill._read_proposal
-    reads = 0
-
-    def track(path):
-        nonlocal reads
-        reads += 1
-        return original(path)
-
-    monkeypatch.setattr(skill, "_read_proposal", track)
-    first_status, first = _page(server, kind="skill", limit=1)
-    assert first_status == 503 and first["error"]["code"] == "HOST_NOT_READY", first
-    assert reads <= 3
-    for _ in range(10):
-        reads = 0
-        status, body = _page(server, kind="skill", limit=1)
-        assert reads <= 5
-        if status == 200:
-            break
-        assert status == 503, body
-    else:
-        raise AssertionError("legacy proposal projection never became ready")
-    assert len(body["data"]["items"]) == 1
-    reads = 0
-    status, body = _page(server, kind="skill", limit=1, cursor=body["data"]["next_cursor"])
-    assert status == 200 and reads == 2, body

@@ -189,7 +189,6 @@ def _run_replay(root):
     # 冷导入及共享不可变目录属于夹具准备；所有 Agent 实例和请求仍在完整追踪窗口内创建。
     from agent_py_agent.agent.core import SimpleAgent
 
-    import_module("agent_py_agent.agent.gateway_parts.business_api").business_action_specs()
     import_module("agent_py_agent.agent.agent_core.self_map_bootstrap")
     root.mkdir(parents=True, exist_ok=True)
     config = AgentConfig(my_agent_home=str(root / "home"), enable_plugins=False,

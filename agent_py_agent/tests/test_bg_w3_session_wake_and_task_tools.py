@@ -74,7 +74,8 @@ def test_result_report_preserves_passive_senders_and_wakes_business_recipients(
     assert pending[0].metadata["session_task_id"] == task.task_id
     assert pending[0].metadata["session_task_status"] == status
     wakes = store.wakes.pending(limit=0)
-    if business and sender_kind != "ordinary":
+    # 后台代理与空间控制会话已退役：旧数据里的这类来源只收 next_turn 回报，不再被主动唤醒。
+    if business and sender_kind in {"tui", "feishu"}:
         assert [(wake.thread_id, wake.reason, wake.dedupe_key) for wake in wakes] == [
             (sender.thread_id, "session_message", result_report_key(task))
         ]

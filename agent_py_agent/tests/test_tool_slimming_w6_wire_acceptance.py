@@ -1,4 +1,4 @@
-"""W6 集成验收测试：原生与 HTTP 往返契约、104 项双版本别名迁移、只读动作上界、单故障副作用重放与提示词快照复用。"""
+"""W6 集成验收测试：单故障副作用重放。"""
 from __future__ import annotations
 
 import errno
@@ -15,7 +15,6 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from agent_py_agent.cli.space_commands import BusinessClient
 
 from agent_py_agent.agent.agent_core._tool_loop_service import (
     _dedup_native_recommendations_section,
@@ -101,44 +100,6 @@ from agent_py_agent.tests._tool_runtime_harness import (
     execute_canonical_test_call,
     execute_registry_test_call,
 )
-
-_V13_ACTION_NAMES = ("sessions.space.get", "sessions.space.set")
-
-
-
-
-
-
-def _http_business_transport(server: GatewayHTTPServer):
-    port = server.server.server_address[1]
-    token = server._local_client_credential
-
-    def _send(path: str, request_body: dict[str, Any], timeout: float = 10.0) -> tuple[int, dict[str, Any]]:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        headers = {
-            "Content-Type": "application/json",
-            "Connection": "close",
-            "X-Gateway-Token": token,
-        }
-        try:
-            conn.request(
-                "POST",
-                path,
-                json.dumps(request_body, ensure_ascii=False).encode("utf-8"),
-                headers,
-            )
-            resp = conn.getresponse()
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-        finally:
-            conn.close()
-
-    return _send
-
-
-
-
-
-
 
 
 def test_effect_replay_single_faults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

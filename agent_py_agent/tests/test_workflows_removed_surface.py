@@ -9,7 +9,6 @@ from agent_py_agent.agent.conversation.control_commands import parse_conversatio
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
-from agent_py_agent.cli.chat_parts.tui_business_spaces import handle_tui_business_command
 from agent_py_agent.cli.parser import build_parser
 
 EXPECTED_WORKFLOWS_UNKNOWN_MSG = (
@@ -91,18 +90,12 @@ def test_calling_workflows_tool_returns_precise_unknown_tool_message(tmp_path, m
     assert EXPECTED_WORKFLOWS_UNKNOWN_MSG not in other_res.output
 
 
-def test_tui_and_feishu_no_longer_have_workflow_command(tmp_path, monkeypatch):
+def test_tui_and_feishu_no_longer_have_workflow_command():
     """TUI/CLI and Feishu command catalog no longer expose /workflow."""
     assert "workflow" not in COMMAND_INDEX
     assert all(spec.name != "workflow" for spec in COMMAND_CATALOG)
     assert parse_conversation_control("/workflow") is None
     assert parse_conversation_control("/workflow demo") is None
-
-    agent = _make_feishu_user_agent(tmp_path, monkeypatch)
-    printed: list[str] = []
-    assert handle_tui_business_command("/workflow", agent=agent, print_line=printed.append) is False
-    assert handle_tui_business_command("/workflow list", agent=agent, print_line=printed.append) is False
-    assert printed == []
 
     parser = build_parser()
     subparsers_action = next(

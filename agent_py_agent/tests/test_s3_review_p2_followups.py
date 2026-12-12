@@ -1,11 +1,10 @@
-"""S3 复审 P2 收口（D-P2-1/3/5/6/7/8）。
+"""S3 复审 P2 收口（D-P2-1/3/5/6/8）。
 
 - D-P2-1：open_budgeted_sqlite 的 before_connect 在准入之后、打开之前调用；运行列表投影的"打开前 FD 快照"改在这里取，
   快照与打开之间不再夹着准入等待。
 - D-P2-3：非阻塞的唤醒任务索引初始化（新建与从 canonical 重建两条路）持着排他门，打开临时库时不在容量准入上等（timeout=0）。
 - D-P2-5：不等待（wait=0）的普通打开也先回收一条闲置连接再试一次，只是不排队。
 - D-P2-6：借用期间记过语句错误的池连接不放回共享空闲栈。
-- D-P2-7：执行详情的结束时刻读不成时间时按未命中处理，不抛 ValueError。
 - D-P2-8：工具批部分提交失败、等已提交项之前，同样归还本线程作用域的空闲缓存连接。
 """
 from __future__ import annotations
@@ -29,11 +28,6 @@ from agent_py_agent.agent.io.sqlite_scope import (
 )
 from agent_py_agent.agent.tooling import owner_tool_scheduler
 from agent_py_agent.agent.workflows import run_summary_index
-from agent_py_agent.tests.test_s2_6c_archived_history_hint import (  # noqa: F401 - archived 是夹具
-    _execution,
-    _lifecycle_service,
-    archived,
-)
 
 
 @pytest.fixture

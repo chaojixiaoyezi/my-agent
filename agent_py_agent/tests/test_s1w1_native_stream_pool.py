@@ -1,4 +1,4 @@
-"""原生流池容量、线程所有权及真实HTTP移交回归。"""
+"""原生流池容量、线程所有权及真实HTTP移交回归；HTTP移交经仍由流池承载的请求事件SSE路由。"""
 from __future__ import annotations
 
 import json
@@ -14,6 +14,8 @@ from agent_py_agent.agent.gateway_parts.business_stream_pool import (
     NativeStreamStopped,
 )
 from agent_py_agent.agent.gateway_parts.request_event_hub import RequestEventHub
+
+STREAM_REQUEST = 'pool-stream-request'
 
 
 def eventually(predicate, timeout=1):
@@ -174,7 +176,6 @@ def native(tmp_path, monkeypatch):
     )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.tests.test_mega_business_api_actions import observed_native_task
 
     monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
     config = AgentConfig(model_backend='echo', enable_tools=False,
@@ -187,7 +188,10 @@ def native(tmp_path, monkeypatch):
     server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
         params=GatewayHTTPServerParams(agent=agent))
     server.start()
-    observed_native_task((server, agent))
+    # 一条在途请求：事件流先发心跳帧，再由流池写者持有长连接，直到请求终态、停机或断连。
+    server.paths.processing.mkdir(parents=True, exist_ok=True)
+    (server.paths.processing / (STREAM_REQUEST + '.json')).write_text(json.dumps({
+        'id': STREAM_REQUEST, 'user_id': 'local-main', 'channel': 'chat', 'execution_attempt_id': 'attempt-a'}))
     assert server.business_stream_pool is not None
     assert server.server._lanes is not None
     try:
@@ -196,10 +200,26 @@ def native(tmp_path, monkeypatch):
         server.stop()
 
 
-def open_stream(native, request_id='open'):
-    from agent_py_agent.tests.test_mega_business_api_actions import open_native_observation
+def open_stream(native):
+    import http.client
 
-    return open_native_observation(native, {'request_id': request_id, 'filter': {}})
+    server, _agent = native
+    conn = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=20)
+    conn.request('GET', '/client/requests/' + STREAM_REQUEST + '/events',
+        headers={'X-Gateway-Token': server._local_client_credential})
+    return conn, conn.getresponse()
+
+
+def first_event(response):
+    """读完第一条SSE帧并返回事件名；真实HTTP响应先于流池移交写出这一帧。"""
+    name = None
+    for _ in range(8):
+        line = response.readline()
+        if line.startswith(b'event: '):
+            name = line[7:].strip().decode()
+        if line in (b'\n', b''):
+            return name
+    pytest.fail('没有读到完整SSE帧')
 
 
 def close_stream(conn, response):
@@ -208,8 +228,9 @@ def close_stream(conn, response):
 
 
 def test_http_open_stream_releases_single_general_worker(native, monkeypatch):
+    import http.client
+
     from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
-    from agent_py_agent.tests.test_mega_business_api_actions import background_call
 
     server, agent = native
     server.stop()
@@ -219,13 +240,18 @@ def test_http_open_stream_releases_single_general_worker(native, monkeypatch):
     conn, response = open_stream(native)
     try:
         assert response.status == 200
-        assert json.loads(response.readline())['stream_item'] == 'snapshot'
+        assert first_event(response) == 'heartbeat'
         pool = server.business_stream_pool
         eventually(lambda: pool.active_count == 1)
         eventually(lambda: server.server._request_slots._value == server.server.max_outstanding_requests)
         start = time.monotonic()
-        status, value = background_call(native, 'tasks.list')
-        assert status == 200 and value['error'] is None
+        plain = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=5)
+        try:
+            plain.request('GET', '/result/' + STREAM_REQUEST, headers={'X-Gateway-Token': server._local_client_credential})
+            pending = plain.getresponse()
+            assert pending.status == 202 and json.loads(pending.read())['status'] == 'processing'
+        finally:
+            plain.close()
         assert time.monotonic() - start < 1
         assert pool.active_count == 1
     finally:
@@ -239,7 +265,7 @@ def test_http_stop_ends_live_stream_within_two_seconds(native):
     server, _agent = native
     conn, response = open_stream(native)
     assert response.status == 200
-    assert json.loads(response.readline())['stream_item'] == 'snapshot'
+    assert first_event(response) == 'heartbeat'
     pool = server.business_stream_pool
     start = time.monotonic()
     try:
@@ -256,7 +282,7 @@ def test_http_disconnect_returns_reservation_within_two_seconds(native):
     server, _agent = native
     conn, response = open_stream(native)
     assert response.status == 200
-    assert json.loads(response.readline())['stream_item'] == 'snapshot'
+    assert first_event(response) == 'heartbeat'
     pool = server.business_stream_pool
     assert pool.active_count == 1
     close_stream(conn, response)
@@ -379,7 +405,7 @@ def test_http_socket_wrapper_failure_closes_detached_descriptor(native, monkeypa
             patch.setattr(socket, 'socket', fail_wrapper)
             conn, response = open_stream(native)
             assert response.status == 200
-            assert json.loads(response.readline())['stream_item'] == 'snapshot'
+            assert first_event(response) == 'heartbeat'
             assert response.read() == b''
             eventually(lambda: native[0].business_stream_pool.active_count == 0)
         assert len(detached) == 1

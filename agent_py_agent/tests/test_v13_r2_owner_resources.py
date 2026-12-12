@@ -1,4 +1,4 @@
-"""真实本地模型执行、物理 owner 资源来源与原生 HTTP 用量读口的组合回归。"""
+"""真实本地模型执行与物理 owner 资源来源的组合回归；经业务 HTTP 的用量读口用例已随业务空间移除。"""
 from __future__ import annotations
 
 import gc
@@ -20,13 +20,7 @@ import pytest
 
 from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.http_service import (
-    GatewayHTTPServer,
-    GatewayHTTPServerParams,
-)
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests.test_v13_w0_harness import v13_call
 
 
 class _UsageBackend(EchoBackend):
@@ -54,74 +48,6 @@ def _agent(root, *, owner='business-alice'):
         my_agent_home=str(root), my_agent_owner_provider='feishu',
         my_agent_owner_kind='user', my_agent_owner_id=owner,
         memory_path='memory.jsonl'), root / 'workspace')
-
-
-# LLM: 先核对HTTP与执行者同owner/home/store，再验原生usage事件和两个真实读口。
-# 函数用途: 复现并回归P1-05，不注入资源provider或手工写用量。
-def test_real_run_usage_event_reaches_default_http_usage_and_costs(tmp_path, monkeypatch):
-    """先产出原生调用与 canonical 事件，再经真实 HTTP 验证默认装配。"""
-    monkeypatch.setenv('HOME', str(tmp_path / 'os-home'))
-    monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
-    agent = _agent(tmp_path / 'home')
-    backend = _UsageBackend()
-    agent.backend = backend
-    # 成本目录沿原background actor门读取；先用真实Store建立本次HTTP的通道会话，不伪造上下文。
-    agent.conversation_store.threads.get_or_create({'channel': 'feishu', 'channel_conversation_id': 'default',
-        'channel_user_id': 'business-alice', 'canonical_user_id': 'business-alice',
-        'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir)})
-    server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
-        params=GatewayHTTPServerParams(agent=agent))
-    server.start()
-    try:
-        status, before = v13_call(server, 'system.capabilities', {}, user='business-alice')
-        assert status == 200 and before['error'] is None, before
-        [services] = server._business_services.values()
-        assert services.owner_id == agent.home_paths.owner_id
-        assert services.owner_home == agent.home_paths.owner_home_dir.resolve()
-        assert services.projection.store.storage.root == agent.conversation_store.storage.root
-        agent.run('只输出本地完成说明，不调用工具。', source='cli_run', save=False,
-            request_id='resource-request', run_id='resource-run', task_id='resource-task')
-        assert backend.calls == 1
-        threads, errors = agent.conversation_store.threads.list_report(limit=0)
-        assert not errors
-        events = []
-        for thread in threads:
-            rows, issues = agent.conversation_store.model_usage.events_report(thread.thread_id)
-            assert not issues
-            events.extend(rows)
-        assert len(events) == 1
-        assert events[0].request_id == 'resource-request'
-        assert events[0].model_calls['physical_model_attempt_count'] == 1
-        assert events[0].model_calls['usage_breakdown']['provider']['input_tokens'] == 37
-        # 当前资源独立可读；历史来源尚未追平时仍明确unknown，不借资源0捏造完整用量。
-        status, partial_usage = v13_call(server, 'usage.get', {}, user='business-alice')
-        assert status == 200 and partial_usage['data']['resource_usage']['active_model_calls'] == 0, partial_usage
-        if 'usage_source_unavailable' in partial_usage['data']['unknown']:
-            assert partial_usage['data']['actual']['coverage'] == 'unknown'
-            assert partial_usage['data']['actual']['input_tokens'] is None
-        # 原生追加不替历史目录发现签complete；沿真实有界维护口追平后再核原费用读口。
-        for _ in range(32):
-            prepared = agent.conversation_store.model_usage.prepare_window_sources(limit=16,
-                deadline=time.monotonic() + 0.25)
-            assert not prepared['errors'], prepared
-            if prepared['coverage'] == 'complete':
-                break
-        assert prepared['coverage'] == 'complete', prepared
-        status, usage = v13_call(server, 'usage.get', {}, user='business-alice')
-        assert status == 200, usage
-        assert usage['state'] == 'completed' and usage['error'] is None
-        assert usage['data']['resource_usage']['active_model_calls'] == 0
-        assert usage['data']['actual']['input_tokens'] == 37
-        assert usage['data']['actual']['output_tokens'] == 5
-        assert 'decision_usage_only' not in usage['data']['unknown']
-        assert 'call_purpose_unavailable' not in usage['data']['unknown']
-        status, costs = v13_call(server, 'costs.dashboard', {}, user='business-alice')
-        assert status == 200, json.dumps(costs, ensure_ascii=False)
-        assert costs['state'] == 'completed' and costs['error'] is None
-        assert costs['data']['totals']['actual'] == usage['data']['actual']
-        assert costs['data']['totals']['actual']['cost'] is None
-    finally:
-        server.stop()
 
 
 # LLM: 环境只在每个用例内替换，子进程继承同一隔离边界。
@@ -279,46 +205,6 @@ def _capture(target, errors):
         target()
     except BaseException as error:
         errors.append(error)
-
-
-# LLM: 用原生HTTP证明在途1，冷owner未知；另一实际Agent就绪后只刷新同一缓存投影。
-# 函数用途: 验证默认装配的实时owner隔离和缓存身份保持。
-def test_live_http_owner_activity_and_cached_projection_never_borrow_base_owner(tmp_path):
-    alice = _agent(tmp_path / 'home')
-    provider = _provider(alice)
-    backend = _BlockingUsageBackend()
-    alice.backend = backend
-    errors = []
-    worker = threading.Thread(target=_capture, args=(lambda: alice.run('本地输出。',
-        source='cli_run', save=False, request_id='live-request', run_id='live-run', task_id='live-task'), errors))
-    server = GatewayHTTPServer(0, gateway_paths_from_root(alice.home_paths.root / 'gateway'),
-        params=GatewayHTTPServerParams(agent=alice))
-    server.start()
-    worker.start()
-    try:
-        assert backend.entered.wait(5)
-        assert provider()['active_model_calls'] == 1
-        status, current = v13_call(server, 'usage.get', {}, user='business-alice')
-        assert status == 200 and current['data']['resource_usage']['active_model_calls'] == 1, current
-        status, missing = v13_call(server, 'usage.get', {}, user='business-bob')
-        assert status == 503 and missing['error']['code'] == 'HOST_NOT_READY', missing
-        bob_services = next(service for service in server._business_services.values()
-            if service.owner_id.endswith('/business-bob'))
-        projection = bob_services.projection
-        bob = _agent(tmp_path / 'home', owner='business-bob')
-        assert _provider(bob)()['active_model_calls'] == 0
-        status, idle = v13_call(server, 'usage.get', {}, user='business-bob')
-        assert status == 200 and idle['data']['resource_usage']['active_model_calls'] == 0, idle
-        assert bob_services.projection is projection
-        assert provider()['active_model_calls'] == 1
-    finally:
-        backend.release.set()
-        worker.join(10)
-        server.stop()
-    assert not worker.is_alive() and not errors
-    assert provider()['active_model_calls'] == 0
-
-
 
 
 # LLM: 辅助入口实际阻塞生成，成功和异常都由同一物理栈平衡。

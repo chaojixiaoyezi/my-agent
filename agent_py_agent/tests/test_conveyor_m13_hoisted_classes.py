@@ -14,15 +14,6 @@ _HOISTED_CLASSES = {
     "agent.memory_store.candidates": (),
     "agent.memory_store.candidate_models": ("_NullAdmission",),
     "agent.common.nofollow_fs": ("_WindowsChangeQueryBasicInfo",),
-    "agent.gateway_parts.native_subscription_source": (
-        "_PrepareNativeSubscriptionNativeSubscription",
-        "_PrepareNativeSubscriptionRoutedBackground",
-    ),
-    "agent.gateway_parts.business_api": (
-        "_RequireBusinessTransportSourceResponse",
-        "_RegisterBusinessToolsBusinessDomainTool",
-        "_RegisterBusinessToolsBusinessAcceptTool",
-    ),
     "agent.memory_archive.tool_output_retention": (),
     "agent.user_space.home_index_compact": ("_CompactIndexPageSourceIdentity",),
     "agent.conversation.runtime_reconciliation": ("_SchedulerEffectReadonlyReadOnlyHistory",),

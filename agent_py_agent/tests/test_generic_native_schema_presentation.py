@@ -43,7 +43,6 @@ from agent_py_agent.tests._tool_runtime_harness import (
     make_test_runtime_policy,
 )
 from agent_py_agent.tests.test_scoped_tool_schema_detail import UnfamiliarTool
-from agent_py_agent.tests.test_tool_slimming_w6_wire_acceptance import _make_business_agent
 
 
 def _backend(backend_type, *, stream=False):
@@ -64,11 +63,9 @@ def _descriptor(backend, spec, *, compact=True, strict=False, detail=True):
 
 
 @pytest.mark.parametrize("backend_type", [AnthropicCompatibleBackend, OpenAICompatibleBackend])
-@pytest.mark.parametrize("all_ready", [False, True])
-def test_largest_six_real_frozen_wire_tables_fit_fourfold(tmp_path, monkeypatch, backend_type, all_ready):
+def test_largest_six_real_frozen_wire_tables_fit_at_least_twofold(tmp_path, monkeypatch, backend_type):
     backend = _backend(backend_type)
-    agent = (_make_business_agent(tmp_path, monkeypatch, tag="all-ready") if all_ready else
-             SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "default")), tmp_path / "work"))
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "default")), tmp_path / "work")
     try:
         snapshot = agent.tools.runtime_snapshot(run_id="measure-ranking")
         all_specs = agent.tools.specs(include_orchestration=True, runtime_snapshot=snapshot)
@@ -86,13 +83,15 @@ def test_largest_six_real_frozen_wire_tables_fit_fourfold(tmp_path, monkeypatch,
             slim = _view(backend, [_descriptor(backend, spec, detail=spec.name != "tool_search") for spec in specs])
             full_tokens = estimate_tokens(list(full.tools))
             slim_tokens = estimate_tokens(list(slim.tools))
-            print(backend.native_schema_dialect, all_ready, label, len(specs), full_tokens, slim_tokens,
+            print(backend.native_schema_dialect, label, len(specs), full_tokens, slim_tokens,
                   len(json.dumps(full.tools, ensure_ascii=False, separators=(",", ":")).encode()),
                   len(json.dumps(slim.tools, ensure_ascii=False, separators=(",", ":")).encode()),
                   full.tool_names if label == "top-six" else "")
             assert full.tool_names == slim.tool_names
             if label == "top-six":
-                assert 4 * slim_tokens <= full_tokens
+                # 原四倍口径量的是三套业务空间大表；移除后最重六项（user_config、admin_controls、schedule 等）
+                #   实测约 2.5 倍，这里守住精简表至少减半。
+                assert 2 * slim_tokens <= full_tokens
         for spec in all_specs:
             spec.assert_schema_hash()
     finally:

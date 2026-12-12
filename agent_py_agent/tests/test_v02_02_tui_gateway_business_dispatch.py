@@ -1,15 +1,11 @@
-"""V02-02 回归：Gateway 模式 TUI Enter 的 /space、/team 必须由业务适配器执行。
+"""V02-02 回归：Gateway 模式 TUI Enter 的 /space、/team 在本地答复已移除，不进入控制 outbox。
 
-缺陷：`_submit_input_area` 在 slash/business 分派之前先把任何合法 typed control 写进
-durable control outbox。解析器把 `/space`、`/team` 判为合法控制（operation=business），
-于是参数被丢成裸 `/space` / `/team` 发给 Gateway `/control`，落到无分支的 idle 兜底
-（`当前没有运行中的内容，无需停止。`）。`/workflow` 自 1f65ce598 起是只读资产视图 typed control（进控制 outbox、
-原样 `/workflow list` 发 Gateway），作为对照。
+原缺陷：`_submit_input_area` 在 slash 分派之前先把任何合法 typed control 写进 durable control outbox，
+`/space`、`/team` 的参数被丢成裸命令发给 Gateway `/control`，落到无分支的 idle 兜底
+（`当前没有运行中的内容，无需停止。`）。业务空间与团队退役后，这两个命令只在本地显示已移除说明，
+不写控制 outbox、不发 Gateway；`/status`、`/stop` 仍走控制 outbox 作为对照。
 
-本模块只验证行为合同，不读取 git 历史、不连外网；业务请求只到 in-process loopback Gateway。
-A：`_tui_submit_control_operation` 合同（unit）。
-B：真实 `_submit_input_area` Enter seam + 只允许 `/client/business` 的假传输。
-C：真实 Client → in-process Gateway → Client Envelope 往返。
+本模块只验证行为合同，不读取 git 历史、不连外网。
 """
 from __future__ import annotations
 
@@ -78,7 +74,7 @@ def _control_params(
 
 @pytest.mark.parametrize("raw", BUSINESS_RAWS)
 @pytest.mark.parametrize("running", [False, True])
-def test_space_and_team_are_not_conversation_controls(raw: str, running: bool) -> None:
+def test_retired_space_and_team_are_answered_locally_not_as_controls(raw: str, running: bool) -> None:
     runtime = TuiRuntime("v0202-contract")
     if running:
         _publish_execution(runtime)
@@ -87,9 +83,12 @@ def test_space_and_team_are_not_conversation_controls(raw: str, running: bool) -
 
     consumed = tui_actions._tui_submit_control_operation(params, raw)
 
-    assert consumed is False, f"{raw} 必须留给业务适配器"
+    assert consumed is True, f"{raw} 必须在本地答复已移除"
     assert reconciler.rows == [], f"{raw} 不能写控制 outbox"
     assert runtime.notice() == "", f"{raw} 不能出现控制确认提示"
+    name = raw.split()[0]
+    shown = [block.text for block in runtime.store.snapshot().stable_blocks]
+    assert any(f"{name} 已移除" in item for item in shown), shown
 
 
 @pytest.mark.parametrize(

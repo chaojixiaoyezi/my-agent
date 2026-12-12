@@ -1,12 +1,9 @@
 """显式后台会话兴趣不授票，双界面独立，离开/失效不复活旧决定。"""
-import json
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.tests.test_background_tool_approval import background as background
-from agent_py_agent.tests.test_mega_business_api_actions import background_http as background_http
-from agent_py_agent.tests.test_mega_business_api_actions import native_request
 
 
 @pytest.mark.parametrize('permission_active,agent_id,expected', [(True, 'bg-own', 1), (True, '', 0), (False, 'bg-own', 0)])
@@ -118,33 +115,6 @@ def test_scope_failure_diagnostic_roundtrip_is_bounded_and_keeps_not_started():
     assert result.handler_executed is False
 
 
-def call(native, path, body):
-    status, _, raw = native_request(native, 'POST', path, body, user='local-agent',
-                                   headers={'X-Channel': 'chat', 'X-Conversation-Id': body.get('conversation_id', 'view-source')})
-    return status, json.loads(raw)
-
-
-def target(native):
-    from uuid import uuid4
-    request = {'action': 'background_agents.create', 'request_id': uuid4().hex,
-               'idempotency_key': uuid4().hex, 'params': {'space_id': None, 'name': 'approval-view-qa'}}
-    status, result = call(native, '/client/business', request)
-    assert status == 200, result
-    return result['data']['agent']['agent_id']
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_reenter_same_pending_request_uses_new_interest_ui_key_without_reusing_old_callback():
     from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
     from agent_py_agent.tests.test_gateway_agent_control_service import _child_approval_request
@@ -177,37 +147,3 @@ def test_original_root_notice_poll_cannot_erase_selected_background_interest_pan
     runtime.sync_agent_permission_requests([], decision_writer=lambda *_: {'ok': False}, interest_id='selected-view')
     assert runtime._permission_coordinator.active_controller() is not None
     assert runtime._permission_coordinator.active_controller() is not original
-
-
-def test_real_wire_cursor_continues_the_original_authorized_view(background_http):
-    from agent_py_agent.agent.conversation import agent_tool_approval as approvals
-
-    _, agent = background_http
-    agent_id = target(background_http)
-    store = agent.conversation_store
-    store.tasks.bind({'thread_id': agent_id, 'task_id': 'root-wire-page', 'status': 'active', 'goal': '原任务'})
-    store.tasks.select_workspace_task({'thread_id': agent_id, 'task_id': 'root-wire-page'})
-    directory = approvals._approval_root(agent, 'root-wire-page')
-    directory.mkdir(parents=True, exist_ok=True)
-    for i in range(64):
-        (directory / f'history-{i:02d}.json').write_text('{"status":"decided"}')
-
-    path = '/client/agent-approval-view'
-    body = {'conversation_id': 'view-source', 'operation': 'observe',
-            'view': {'agent_id': agent_id, 'view_id': 'wire-page-a'}}
-    status, first = call(background_http, path, body)
-    assert status == 200 and first['coverage'] == 'partial' and first['next_cursor'], first
-    continuation = {**body, 'cursor': first['next_cursor']}
-    wrong_view = {**continuation, 'view': {**body['view'], 'view_id': 'wire-page-b'}}
-    status, result = call(background_http, path, wrong_view)
-    assert status == 200 and result['incomplete_reason'] == 'APPROVAL_CURSOR_STALE', result
-    for _ in range(10):
-        status, result = call(background_http, path, continuation)
-        assert status == 200 and result['root_task_id'] == 'root-wire-page', result
-        if result['coverage'] == 'complete':
-            assert result['next_cursor'] is None
-            break
-        assert result['next_cursor']
-        continuation['cursor'] = result['next_cursor']
-    else:
-        pytest.fail('原授权视图续页未到达目录尾')

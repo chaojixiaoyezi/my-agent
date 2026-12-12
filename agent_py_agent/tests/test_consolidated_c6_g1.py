@@ -73,18 +73,11 @@ from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_lane_retry, gateway_loops
-from agent_py_agent.tests import test_v13_w0_harness as harness
 from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
 from agent_py_agent.tests.test_gateway_agent_control_service import (
     _bound_agent_tree,
     _child_approval_request,
 )
-from agent_py_agent.tests.test_v13_w0_harness import v13_call, v13_seed, v13_space
-
-pytest_plugins = ('agent_py_agent.tests.test_v13_w0_harness',)
-v13_host = harness.v13_host
-v13_native = harness.v13_native
-
 
 # === test_v13_w10_credentials.py: #101：原生模型目录、真实W0持久化生命周期和HTTP入口回归，不触碰真实凭据或网络。 ===
 
@@ -96,87 +89,6 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path))
     paths = home_paths(tmp_path / 'native')
     return SimpleNamespace(context=SimpleNamespace(host=SimpleNamespace(home_paths=paths)), params={})
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# LLM: 使用共享真实Gateway夹具，不修改它的身份映射或注册表。
-# 函数用途: 核对HTTP标准信封、生命周期及未绑定探测缺席。
-def test_credentials_envelopes(v13_native):
-    for action in ('deployment.airgap_status', 'deployment.llm.status', 'deployment.llm.credentials.get', 'api_keys.list'):
-        status, body = v13_call(v13_native, action, {}, user='credential-alice')
-        assert status == 200, body
-        assert body['state'] == 'completed' and body['error'] is None
-    status, body = v13_call(v13_native, 'system.capabilities.extensions', {}, user='credential-alice')
-    assert status == 200, body
-    assert 'deployment.llm.credentials.test' not in body['data']['supported_actions']
-    assert 'deployment.llm.credentials.discover_models' not in body['data']['supported_actions']
-    status, body = v13_call(v13_native, 'deployment.llm.credentials.test', {'provider_id': 'synthetic'},
-        user='credential-alice', idempotency_key=uuid4().hex)
-    assert status == 503 and body['error']['code'] == 'HOST_NOT_READY'
-    key = uuid4().hex
-    status, body = v13_call(v13_native, 'api_keys.create', {'name': 'HTTP key'}, user='credential-alice', idempotency_key=key)
-    assert status == 200, body
-    data = body['data']
-    status, replay = v13_call(v13_native, 'api_keys.create', {'name': 'HTTP key'}, user='credential-alice', idempotency_key=key)
-    assert status == 200 and replay['data']['secret'] == '<redacted>'
-    status, verified = v13_call(v13_native, 'api_keys.verify', {'secret': data['secret']}, user='credential-alice')
-    assert status == 200 and verified['data']['valid'] is True
-    status, other = v13_call(v13_native, 'api_keys.verify', {'secret': data['secret']}, user='credential-bob')
-    assert status == 200 and other['data']['valid'] is False
-    status, revoked = v13_call(v13_native, 'api_keys.revoke', {'key_id': data['key']['key_id']},
-        user='credential-alice', idempotency_key=uuid4().hex)
-    assert status == 200 and revoked['data']['key']['enabled'] is False
-    status, verified = v13_call(v13_native, 'api_keys.verify', {'secret': data['secret']}, user='credential-alice')
-    assert status == 200 and verified['data']['valid'] is False
-    status, rejected = v13_call(v13_native, 'scim_tokens.list', {}, user='credential-alice')
-    assert status == 403 and rejected['error']['code'] == 'BUSINESS_ACCESS_DENIED'
-    status, invalid = v13_call(v13_native, 'api_keys.list', {'owner_id': 'local/main'}, user='credential-alice')
-    assert status == 400 and invalid['error']['code'] == 'INVALID_SCHEMA'
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # LLM: 无身份头时沿共享夹具真实本机管理员认证，不替换HTTP身份和派发。
@@ -278,71 +190,6 @@ def _run(repository, job_id, ended, *, status='done', wake='wake-one',
     records, errors = repository.history(limit=200)
     assert not errors
     return next(row for row in records if row['run_id'] == run['run_id'])
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# LLM: 参数越界在领域调用前失败，显式空间不存在及其它 owner 均不返回空成功。
-# 函数用途: 验证真实 HTTP 的闭合参数与精确 404 错误。
-def test_http_schema_errors_and_funnel_space_not_found(v13_native):
-    server, _agent = v13_native
-    space = v13_space(server)
-    for action in ('telemetry.funnel.get', 'telemetry.pipeline.health', 'telemetry.dead_letters.list'):
-        for params in ({'window_hours': 0}, {'window_hours': 721}, {'window_hours': True}, {'unexpected': 1}):
-            status, body = v13_call(server, action, params, user='business-alice')
-            assert status == 400 and body['error']['code'] == 'INVALID_SCHEMA', body
-            assert body['state'] == 'failed' and body['data'] == {}
-    for owner, selected in (('business-alice', 'missing-space'), ('business-bob', space)):
-        status, body = v13_call(server, 'telemetry.funnel.get', {'space_id': selected}, user=owner)
-        assert status == 404 and body['error']['code'] == 'RESOURCE_NOT_FOUND', body
-        assert body['state'] == 'failed' and body['data'] == {}
-
-
-# LLM: 底座停用必须保持原 503，不让容错聚合绕过 feature gate。
-# 函数用途: 验证真实 HTTP 的未就绪错误信封。
-def test_http_feature_disabled_is_host_not_ready(v13_native, monkeypatch):
-    server, agent = v13_native
-    monkeypatch.setattr(agent.config, 'business_spaces_enabled', False)
-    for action in ('telemetry.funnel.get', 'telemetry.pipeline.health', 'telemetry.dead_letters.list'):
-        status, body = v13_call(server, action, {}, user='business-alice')
-        assert status == 503 and body['error']['code'] == 'HOST_NOT_READY', body
-        assert body['state'] == 'failed' and body['data'] == {}
-
-
-
-
-
-
-
-
 
 
 # === test_v13_w1_closing_deadline_quota.py: W1 closing催收的真实审批/claim交错，不启动模型或生产服务。 ===

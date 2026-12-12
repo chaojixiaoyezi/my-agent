@@ -56,19 +56,10 @@ from agent_py_agent.tests.test_compact_cache_surface_fit import _capturing_backe
 from agent_py_agent.tests.test_compact_calibrated_candidate_gate import _calibration
 from agent_py_agent.tests.test_compact_capacity_facts import _transcript_case
 from agent_py_agent.tests.test_compact_request_budget import _request, _request_between_budgets
-from agent_py_agent.tests.test_mega_business_api_actions import native_http as native_http
 from agent_py_agent.tests.test_v14_r1_task_wake_bootstrap import (
     _fd_count,
     _legacy_root,
-    _tool_dispatch,
     _w5_unknown_index,
-)
-from agent_py_agent.tests.test_v14_w5_background_wakes import (
-    assign,
-    finish_retirement,
-    producer_service,
-    runtime_case,
-    task_wakes,
 )
 
 # ==========================================================================
@@ -246,46 +237,6 @@ def test_real_recurring_schedule_runs_again_after_normal_summary_fold(tmp_path):
 # Source: agent_py_agent/tests/test_v15_rework_wake_recovery.py
 # R6：单次迁移读盘失败后的同进程恢复，真实 Client/Gateway/Store/消费者。
 # ==========================================================================
-
-def _unknown_after_normal_turn(case):
-    """保留真实已处理发布账，将唯一派生库降为受支持的旧 unknown schema。"""
-    host, _client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    earlier = assign(case, "r6-before-migration")
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(earlier).status == "done" and model.calls == 1
-    record = next(store.storage.wake_dedupe_dir.glob("*.json"))
-    proof = record.read_bytes()
-    store.storage.wake_task_index_path.unlink()
-    _w5_unknown_index(store.storage)
-    return record, proof
-
-
-def _transient_migration(case, monkeypatch, record):
-    """只在一个原发布记录的文件读取边界制造一次 EIO，不替换生产恢复路线。"""
-    host = case[0]
-    store = host.conversation_store
-    read_text, failures = Path.read_text, []
-
-    def read(path, *args, **kwargs):
-        if path == record and not failures:
-            failures.append(path)
-            raise OSError(errno.EIO, "simulated I/O error")
-        return read_text(path, *args, **kwargs)
-
-    before = _fd_count()
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", read)
-        reopened = ConversationStore(store.storage.root)
-    assert failures == [record]
-    assert publication._task_index_coverage(reopened.storage) == "unknown"
-    assert _fd_count() == before
-
-
-
-
-
-
 
 
 def test_complete_responsibility_recovery_keeps_point_access(tmp_path, monkeypatch):
@@ -510,36 +461,6 @@ def test_writable_recovery_preserves_original_io_cause(tmp_path, monkeypatch):
 # Source: agent_py_agent/tests/test_v15_w11_background_agent_quota.py
 # W11：额度沿canonical身份及跨进程门，重放不重新占槽。
 # ==========================================================================
-
-
-
-
-
-# LLM: pytest仅构造配置并检查参数注册表，验证后台额度默认值、零值及非法类型/负数边界；不写部署配置或运行模型。
-# 函数用途: 检查后台助手额度属于不可由普通用户改写的部署安全参数。
-def test_config_default_validation_and_admin_boundary():
-    from agent_py_agent.agent.settings.config import AgentConfig
-    from agent_py_agent.agent.settings.parameter_registry import parameter_registry
-    assert AgentConfig().max_background_agents == AgentConfig().max_subagents
-    assert AgentConfig().max_background_agents == 0
-    for invalid in (-1, True, "8", 1.5):
-        with pytest.raises((ValueError, TypeError)):
-            AgentConfig()
-    spec = parameter_registry()["max_background_agents"]
-    assert spec.tier == "deployment" and not spec.writable
-    assert spec.safety == "boundary"
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

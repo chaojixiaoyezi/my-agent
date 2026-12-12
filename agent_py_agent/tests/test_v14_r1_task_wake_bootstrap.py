@@ -11,12 +11,6 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    business_wire as business_wire,
-)
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    completed,
-)
 
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.conversation import (
@@ -34,12 +28,6 @@ from agent_py_agent.agent.conversation.session_task_report import (
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.tests.test_im_delegation_runtime import runtime_fixture
-from agent_py_agent.tests.test_v14_w5_background_wakes import (
-    assign,
-    finish_retirement,
-    runtime_case,
-    task_wakes,
-)
 
 THREAD = "thread-r1"
 

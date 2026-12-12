@@ -1,9 +1,8 @@
-"""SW-W8：同实例逐消息/请求读取开关；供应商响应替身不替换入站和业务合同。"""
+"""SW-W8：同实例逐消息/请求读取开关；供应商响应替身不替换入站合同。"""
 import threading
 from types import SimpleNamespace
 
 import pytest
-from agent_py_agent.cli.space_commands import business_client_for_agent
 
 from agent_py_agent.agent.adapter import feishu
 from agent_py_agent.agent.adapter.manager import ChannelManager
@@ -11,8 +10,6 @@ from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.cli.adapter import _register_channel_adapter
 from agent_py_agent.tests.test_feishu_quoted_media import _event, _manager, _parent, _prepare
 from agent_py_agent.tests.test_feishu_quoted_text import _text_parent
-from agent_py_agent.tests.test_rework_r8_business_wire_contract import ALICE, thin_client
-from agent_py_agent.tests.test_rework_r8_business_wire_contract import gateway as gateway
 
 
 def _live_adapter(tmp_path, config, *, delivery_state_dir=None):

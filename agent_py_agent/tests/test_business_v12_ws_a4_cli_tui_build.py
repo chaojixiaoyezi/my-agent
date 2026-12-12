@@ -1,10 +1,8 @@
-# LLM: WS-A4 专项验收套件，覆盖 CLI 引导配置韧性 (BIZ-010)、构建标识跨端一致性 (BIZ-007 / V15-01)、
-# 统一 CLI 与 Slash 业务命令 (V02-02, V07-03, V13-03)、以及 TUI 底栏顺序与后台名册扩展视图 (G3, V13-01..02)。
-# 模块用途: 自动化验证 CLI/TUI/构建标识/业务命令合同与有界视口约束。
+# LLM: WS-A4 专项验收套件，覆盖 CLI 引导配置韧性 (BIZ-010) 与构建标识跨端一致性 (BIZ-007 / V15-01)。
+# 模块用途: 自动化验证 CLI 引导与构建标识合同。
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import subprocess
@@ -12,38 +10,10 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-from agent_py_agent.cli.chat_parts.tui_background_agents import TuiBackgroundAgents
-from agent_py_agent.cli.chat_parts.tui_business_spaces import handle_tui_business_command
-from agent_py_agent.cli.space_commands import (
-    BusinessClient,
-    BusinessCommandSession,
-    PreparedBusinessCall,
-    cmd_space,
-    cmd_team,
-    consume_business_command,
-    run_business_cli,
-)
-
 from agent_py_agent import __version__
 from agent_py_agent.agent.common.build_identity import get_build_identity
-from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.http_service import (
-    GatewayHTTPServer,
-    GatewayHTTPServerParams,
-)
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.cli.chat_parts.slash_command_types import SlashCommandContext
-from agent_py_agent.cli.chat_parts.slash_commands import _handle_business_command
-from agent_py_agent.cli.chat_parts.tui_block_renderer import (
-    TuiRenderContext,
-    _render_footer,
-)
-from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
-from agent_py_agent.cli.parser import build_parser, main
+from agent_py_agent.cli.parser import main
 from agent_py_agent.tests._gateway_status_sampling import sample_status_once
-from agent_py_agent.tests.test_business_v12_f5_tui import dto, minimal
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
 
@@ -58,13 +28,6 @@ def test_biz010_help_and_version_with_missing_config(monkeypatch):
     assert main(["-V"]) == 0
     assert main(["--help"]) == 0
     assert main(["-h"]) == 0
-    assert main(["space", "--help"]) == 0
-    assert main(["team", "--help"]) == 0
-    parser = build_parser()
-    for namespace, handler in (("space", cmd_space), ("team", cmd_team)):
-        parsed = parser.parse_args([namespace, "list"])
-        assert parsed.func is handler and parsed.business_namespace == namespace
-        assert parsed.business_args == ["list"]
 
     # 2. 真实子进程调用检验隔离与退出码 0
     env = {
@@ -78,8 +41,6 @@ def test_biz010_help_and_version_with_missing_config(monkeypatch):
         ["-m", "agent_py_agent", "--version"],
         ["-m", "agent_py_agent", "-V"],
         ["-m", "agent_py_agent", "--help"],
-        ["-m", "agent_py_agent", "space", "--help"],
-        ["-m", "agent_py_agent", "team", "--help"],
     ]:
         res = subprocess.run(
             [python_bin, *args],
@@ -127,17 +88,3 @@ def test_biz007_v1501_build_identity_parity_and_caching(capsys, tmp_path):
     main(["--version"])
     out = capsys.readouterr().out
     assert identity["version"] in out
-
-
-# LLM: 验证工作流表格编号解析与两列格式：只含名称与关联空间，编号绑定快照与稳定 ref。
-# 函数用途: 验证 V07-03 工作流两列表格与快照编号解析契约。
-
-
-# LLM: 验证工作流详情展示函数包含用途、IO合同、版本、步骤摘要、运行引用及草稿状态。
-# 函数用途: 验证 V07-03 详情多行文本渲染能力。
-
-
-
-
-# LLM: 验证统一 CLI 与 Slash /space, /team, /workflow 命令及参数转发、幂等键与期望版本。
-# 函数用途: 验证 V02-02, V07-03, V13-03 业务命令端到端调用与回执投影。

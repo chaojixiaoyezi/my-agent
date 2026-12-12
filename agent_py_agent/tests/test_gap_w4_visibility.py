@@ -27,30 +27,8 @@ def _skill(home, name):
     return directory
 
 
-
-
 def _rows(service, env, params, *, owner='main'):
     return service.visibility_item_get(env.call('visibility.item.get', params, owner=owner))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX dir_fd 来控制真实原子替换窗口')
@@ -105,7 +83,6 @@ def test_policy_digest_retries_real_atomic_replace(tmp_path, monkeypatch, window
         thread.join(10)
     assert not thread.is_alive() and not failures
     assert len(reads) == 2
-
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX dir_fd 来控制真实原子替换窗口')
@@ -241,43 +218,3 @@ def test_policy_read_rejects_symlink_on_retry(tmp_path, monkeypatch):
         owner_policy.owner_policy_document_sha256(path)
     assert not caught.value.transient_open_race and len(attempts) == 2
     assert protected.read_bytes() == b'protected'
-
-
-
-
-
-
-
-
-
-
-
-
-def test_plugin_toggle_real_http_and_native_installation(tmp_path, monkeypatch):
-    from agent_py_agent.tests import test_v13_w0_harness as harness
-    from agent_py_agent.tests.test_gap_w4_agent_prompts import w4_registry
-    from agent_py_agent.tests.test_v13_w11_plugins import _install
-
-    registry = w4_registry.__wrapped__(monkeypatch)
-    assert 'visibility.item.toggle' in registry._ACTIONS
-    fixture = harness.v13_native.__wrapped__(tmp_path, monkeypatch)
-    native = next(fixture)
-    try:
-        server, agent = native
-        agent.config.gateway_per_user_owner_scoping = False
-        agent.config.enable_tools = True
-        agent.config.enable_plugins = True
-        server.auth_middleware.auth_manager.admin_user_id = 'business-alice'
-        _install(agent, agent.home_paths.root / 'seeds', plugin_id='w4-content')
-        for visible in (True, False):
-            status, result = harness.v13_call(native, 'visibility.item.toggle', {
-                'kind': 'plugin', 'id': 'w4-content', 'visible': visible,
-            }, user='business-alice', idempotency_key='w4-plugin-' + str(visible) + '-abcdefghijk')
-            assert status == 200 and result['error'] is None, result
-            assert result['data']['item']['visible'] is visible
-            status, listed = harness.v13_call(native, 'visibility.item.get', {
-                'kind': 'plugin', 'id': 'w4-content'}, user='business-alice')
-            assert status == 200 and listed['data']['items'] == [result['data']['item']], listed
-    finally:
-        with pytest.raises(StopIteration):
-            next(fixture)

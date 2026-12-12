@@ -92,14 +92,14 @@ def test_process_exit_after_journal_recovers_once(tmp_path):
     home = tmp_path / 'owner'
     program = '''
 import os, sys
-from agent_py_agent.agent.business_spaces import v13_store as storage
+from agent_py_agent.agent.user_space import owner_policy as storage
 original = storage.write_bytes_atomic_beneath
 def write(root, parts, raw):
     if parts[-1] == 'projects.json':
         os._exit(23)
     return original(root, parts, raw)
 storage.write_bytes_atomic_beneath = write
-store = storage.V13Store(sys.argv[1], action='multi')
+store = storage.OwnerServiceStore(sys.argv[1], action='multi')
 def mutate(rows):
     rows['projects']['target'] = {'value': 1}
     rows['script_runs']['run'] = {'state': 'completed'}

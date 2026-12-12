@@ -1,21 +1,15 @@
-"""60-TUI P0-2/0.4 回归：名册 N+1 批量首页、服务端名册方法并发上限（owner 公平子配额、引用计数 owner 表、
-控制预留）、TUI 单飞与忙退避。
+"""60-TUI P0-2 回归：会话任务索引的 N 个首页批量读取只开一次连接，且与每个键的历史长度无关。
 
-现场：background_agents.list 每个助手各取一次任务索引页（每次独占锁+刷新），121/128 个 HTTP 工人卡住。
+现场：名册每个助手各取一次任务索引页（每次独占锁+刷新），121/128 个 HTTP 工人卡住。
 """
 
 from __future__ import annotations
 
-import io
 import json
-import threading
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
-from agent_py_agent.cli.chat_parts import tui_background_agents as tui_agents
 
 
 def _reader(path):
@@ -101,107 +95,3 @@ def test_keyed_first_page_query_work_is_independent_of_key_history(tmp_path):
         conn.executemany("INSERT INTO entries VALUES(?, ?, ?, ?, ?)",
                          [(f"{key}-older-{i}.json", -i, key, "stamp", 1) for key in ("th-a", "th-b") for i in range(2048)])
         assert measure() <= sparse + 2
-
-
-class _Handler:
-    def __init__(self, body):
-        raw = json.dumps(body).encode()
-        self.headers = SimpleNamespace()
-        self.rfile = io.BytesIO(raw)
-        self.wfile = io.BytesIO()
-        self.status = None
-        self.sent_headers = {}
-        self.json = None
-
-    def send_response(self, status):
-        self.status = status
-
-    def send_header(self, name, value):
-        self.sent_headers[name] = value
-
-    def end_headers(self):
-        pass
-
-    def _send_json(self, status, body):
-        self.status, self.json = status, body
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-class _Client:
-    def __init__(self, status):
-        self.status, self.calls, self.entered, self.release = status, 0, threading.Event(), threading.Event()
-
-    def call(self, action, params):
-        self.calls += 1
-        self.entered.set()
-        self.release.wait(5)
-        return {"ok": False, "http_status": self.status, "data": {}}
-
-
-def test_tui_refresh_is_single_flight_and_marks_busy():
-    client = _Client(503)
-    projection = tui_agents.TuiBackgroundAgents(client)
-    first = threading.Thread(target=projection.refresh)
-    first.start()
-    assert client.entered.wait(5)
-    projection.refresh()  # 在途时第二次直接放弃
-    client.release.set()
-    first.join(5)
-    assert client.calls == 1
-    assert projection.busy is True
-
-
-def test_tui_observation_backs_off_with_jitter_up_to_cap(monkeypatch):
-    waits = []
-    stop = threading.Event()
-
-    class _Stop:
-        def is_set(self):
-            return len(waits) >= 8
-
-        def wait(self, seconds):
-            waits.append(seconds)
-
-    class _Projection:
-        busy, count, running_count, coverage, read_denied, rows = True, None, None, "unknown", False, ()
-
-        def __init__(self, *args):
-            pass
-
-        def refresh(self):
-            pass
-
-    monkeypatch.setattr(tui_agents, "TuiBackgroundAgents", _Projection)
-    monkeypatch.setattr(tui_agents, "business_client_for_agent", lambda *a, **k: None)
-    import agent_py_agent.cli.chat_parts.tui_background_approvals as approvals
-    monkeypatch.setattr(approvals, "start_background_approval_observation", lambda *a: None)
-    monkeypatch.setattr(tui_agents.random, "uniform", lambda low, high: 1.0)
-    navigation = SimpleNamespace(root_runtime=SimpleNamespace(session_id="s"), update_business_agents=lambda p: None)
-    thread = tui_agents.start_business_observation(SimpleNamespace(config=None), navigation, _Stop())
-    thread.join(5)
-    stop.set()
-    assert waits[:5] == [5.0, 10.0, 20.0, 40.0, 60.0]
-    assert max(waits) == tui_agents.TUI_LIST_BUSY_BACKOFF_MAX_SECONDS

@@ -1,9 +1,6 @@
-# LLM: WS-A3 业务空间后台代理生命周期、退休清算、素材版本冻结与命名路由入口验收测试集。
-#   覆盖 G1 纯文本任务收口与回报回执（V05-03/V10-03/ROUTE-01/05）、after_task 强制收敛（reuse/suspend/retire, V06-05/06/07）、
-#   BIZ-009 退休义务完整核验与配额释放、V09-02/V11-03 资产接受版本冻结与候选版本 409 拒绝、
-#   ROUTE-02 准入饱和阻塞报告（ADMISSION_LIMIT_REACHED）、ROUTE-03/06 命名后台代理查询与路由持久化、
-#   以及 BIZ-001 隔离并发订单计算（A=4200, B=330）。只用 tmp 隔离 home。
-# 模块用途: 验收后台生命周期、退休责任、资产冻结及命名路由全链路行为。
+# LLM: G1 纯文本会话任务收口与回报回执（V05-03/V10-03/ROUTE-01/05）验收；后台代理生命周期、退休清算、素材版本冻结
+#   与命名路由用例随业务空间与命名后台代理一并移除。只用 tmp 隔离 home。
+# 模块用途: 验收普通会话任务纯文本收口、回复关联与结果回报回执。
 from __future__ import annotations
 
 import json
@@ -57,11 +54,8 @@ from agent_py_agent.agent.gateway_parts.im_task_routing import (
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests.test_business_v12_background_scheduling import (
     add_echo_profile,
-    assigned_task,
     native,
-    ok,
-    scheduler_for,
-    tick,
+    ordinary_session_task,
 )
 
 
@@ -103,15 +97,16 @@ def _make_agent_and_actor(tmp_path):
     return agent, actor
 
 
-# LLM: 验证 G1 纯文本任务收口时持久化 reply_message_id 及任务元数据关联，并向 tasks.get 暴露完整 result + report。
+# LLM: 验证 G1 纯文本任务收口时持久化 reply_message_id 及任务元数据关联，结果视图给出完整 result + report。
 # 函数用途: 验证纯文本交付收口时消息与回报关联，以及公开 result_refs 对绝对路径的脱敏。
 def test_g1_text_only_closeout_and_reply_linkage(native):  # noqa: F811
     _, host = native
     add_echo_profile(host)
-    agent, task_id = assigned_task(native, name="g1-worker")
+    task = ordinary_session_task(host)
+    task_id, target = task.task_id, task.target_thread_id
 
     # 派发执行轮并模拟纯文本回复（0 文件产物）
-    req = BackgroundRunRequest(thread_id=agent["agent_id"], task_id=task_id, reason="session_task")
+    req = BackgroundRunRequest(thread_id=target, task_id=task_id, reason="session_task")
     exec_result = BackgroundExecutionResult(
         response="Calculated final total: 4200 units",
         runtime_status="ok",
@@ -127,15 +122,10 @@ def test_g1_text_only_closeout_and_reply_linkage(native):  # noqa: F811
     turn_id = "turn-" + task_id
     host.conversation_store.session_tasks.bind_turn(task_id, turn_id=turn_id)
 
-    # fake执行回执不等于规范工作已结束；受管订单须复用宿主TaskLink的客观终态。
-    host.conversation_store.tasks.bind({"thread_id": agent["agent_id"], "task_id": task_id,
+    host.conversation_store.tasks.bind({"thread_id": target, "task_id": task_id,
                                         "goal": "compute order A total", "status": "active"})
-    _close_out_session_task_turn(host, req, exec_result, turn_id=turn_id)
-    assert host.conversation_store.session_tasks.require(task_id).status == "accepted"
-    host.conversation_store.tasks.update_status({"thread_id": agent["agent_id"], "task_id": task_id,
-                                                 "status": "completed"})
 
-    # 执行收口
+    # 执行收口：普通会话任务按成功回合直接收口
     _close_out_session_task_turn(host, req, exec_result, turn_id=turn_id)
 
     # 驱动真实后台交付收口（唯一的 canonical assistant 消息提交通道）
@@ -149,10 +139,10 @@ def test_g1_text_only_closeout_and_reply_linkage(native):  # noqa: F811
     plan = _BackgroundSlicePlan(
         request=req,
         delivery_context=DeliveryContext(
-            channel="local", target=agent["agent_id"], thread_id=agent["agent_id"]
+            channel="local", target=target, thread_id=target
         ),
         channel="local",
-        target=agent["agent_id"],
+        target=target,
         response=exec_result.response,
         deliver=True,
         delivery_reason="session_task",
@@ -167,7 +157,7 @@ def test_g1_text_only_closeout_and_reply_linkage(native):  # noqa: F811
     report = _complete_background_slice(runtime, plan)
 
     # 验证 messages 中仅存在 1 条对应 assistant 消息（无重复 final 消息）
-    page = host.conversation_store.messages.history_page_report(agent["agent_id"], limit=10)
+    page = host.conversation_store.messages.history_page_report(target, limit=10)
     replies = [
         m
         for m in page.rows
@@ -186,12 +176,11 @@ def test_g1_text_only_closeout_and_reply_linkage(native):  # noqa: F811
     assert stored.metadata.get("reply_message_id") == replies[0].message_id
     assert stored.metadata.get("result_report_receipt")
 
-    # 验证 tasks.get 暴露的结构化 result 与 report
-    detail = ok(native, "tasks.get", {"task_id": task_id})
-    assert detail["result"]["summary"] == "Calculated final total: 4200 units"
-    assert detail["result"]["summary_truncated"] is False
-    assert "report" in detail["result"]
-    assert detail["result"]["report"]["guidance"] in {"pending", "submitted", "consumed"}
+    # 验证结构化 result 与 report
+    result = task_result_view(host.conversation_store, stored)
+    assert result["summary"] == "Calculated final total: 4200 units"
+    assert result["summary_truncated"] is False
+    assert result["report"]["guidance"] in {"pending", "submitted", "consumed"}
 
     # 验证 public_result_refs 在无产物时返回空列表及 None
     refs, cov = public_result_refs(stored)

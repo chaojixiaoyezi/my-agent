@@ -2,11 +2,6 @@
 import pytest
 
 from agent_py_agent.agent.conversation.business_access import BusinessError
-from agent_py_agent.tests import test_business_model_tools as business
-
-agent = business.agent
-
-
 
 
 def test_business_error_default_stays_rejection_but_is_not_body_proof():

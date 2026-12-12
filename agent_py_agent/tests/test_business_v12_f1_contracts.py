@@ -134,7 +134,7 @@ def test_clear_text_is_exact_and_not_a_business_absence_claim():
         mod.runtime_injection_clear_text("other.source")
 
 
-@pytest.mark.parametrize("key, default", [("business_spaces_enabled", True), ("prompt_runtime_snapshots_enabled", True)])
+@pytest.mark.parametrize("key, default", [("prompt_runtime_snapshots_enabled", True)])
 def test_shared_flags_have_matching_python_yaml_registry_defaults(key, default):
     assert getattr(AgentConfig(), key, None) is default
     path = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
@@ -146,7 +146,7 @@ def test_shared_flags_have_matching_python_yaml_registry_defaults(key, default):
     assert not any(key in warning for warning in config.config_warnings)
 
 
-@pytest.mark.parametrize("key", ["business_spaces_enabled", "prompt_runtime_snapshots_enabled"])
+@pytest.mark.parametrize("key", ["prompt_runtime_snapshots_enabled"])
 @pytest.mark.parametrize("raw, expected", [("false", False), ("true", True), (False, False), (True, True)])
 def test_shared_flags_use_existing_boolean_normalizer(key, raw, expected):
     original = {key: raw}
@@ -154,7 +154,7 @@ def test_shared_flags_use_existing_boolean_normalizer(key, raw, expected):
     assert normalized[key] is expected and original[key] == raw and warnings == []
 
 
-@pytest.mark.parametrize("key, default", [("business_spaces_enabled", True), ("prompt_runtime_snapshots_enabled", True)])
+@pytest.mark.parametrize("key, default", [("prompt_runtime_snapshots_enabled", True)])
 def test_invalid_shared_flags_warn_and_use_safe_defaults(key, default):
     normalized, warnings = normalize_agent_config({key: ["false"]})
     assert normalized[key] is default

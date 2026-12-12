@@ -102,7 +102,6 @@ from agent_py_agent.tests.test_background_owner_delivery_commit import (
     _ScriptedDelivery,
 )
 from agent_py_agent.tests.test_bounded_call_error_origin import held_call
-from agent_py_agent.tests.test_mega_business_plugin_compatibility import scoped_authorized
 from agent_py_agent.tests.test_plugin_host_gateway_composition import (
     production_call,
 )
@@ -212,7 +211,6 @@ def test_consumed_provider_failure_preserves_original_exception_and_traceback(mo
     assert workers[0].join(3) and released.is_set()
 
 
-
 # ==========================================================================
 # Source: agent_py_agent/tests/test_r9_tui_stream_bootstrap_wire.py
 # 真实瘦客户端建档、模型菜单与状态只读往返，仅隔离echo执行，无外部模型调用。
@@ -285,7 +283,6 @@ def test_tui_first_metadata_thread_is_stream(startup_gateway, first, monkeypatch
     assert current.verbose_level == 'stream' and current.metadata['verbose_level_source'] == 'tui_default'
 
 
-
 def test_control_receipt_freezes_display_capability_and_preserves_legacy_replay(startup_gateway):
     import json
     from dataclasses import replace
@@ -348,7 +345,6 @@ def test_control_receipt_freezes_display_capability_and_preserves_legacy_replay(
     changed_scope = replace(retry_scope, workspace={'cwd': '/different/workspace', 'roots': []})
     _, changed_digest = gateway_control_operation_identity(changed_scope, '/verbose')
     assert not control_input_matches_receipt(old_receipt, changed_scope, '/verbose', changed_digest)
-
 
 
 # ==========================================================================
@@ -1255,7 +1251,6 @@ def test_recovery_notifies_actor_after_original_transition_exit(lane, monkeypatc
     assert exact not in worker._CLAIM_EPOCHS
 
 
-
 # ==========================================================================
 # Source: agent_py_agent/tests/test_rework_r3_plugin_execution_scope.py
 # R3-R2: refuse unsupported plugin execution, including durable legacy input.
@@ -1277,14 +1272,10 @@ PAYLOADS = {
 }
 
 
-
-
 # LLM: 691c5345d 的代次锁侧车在首次读取既有库时建立，属于锁文件而非业务状态写入。
 # 函数用途: 列出 owner 树中除代次锁侧车外的全部路径。
 def _owner_tree(root):
     return sorted(str(path.relative_to(root)) for path in root.rglob('*') if not path.name.endswith('.generation.lock'))
-
-
 
 
 @pytest.fixture
@@ -1329,17 +1320,6 @@ def run_wake(case, signal):
         'wake_signal': signal.to_dict()})
 
 
-def test_queued_plugin_task_closes_original_body_and_result_without_model(legacy):
-    task, signal = queue_task(legacy)
-    report = run_wake(legacy, signal)
-    current = legacy.store.session_tasks.require(task.task_id)
-    assert current.status == 'failed' and current.failure_code == 'HOST_NOT_READY'
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'rejected'
-    assert legacy.store.guidance.receipt(result_report_key(current)) is not None
-    assert report.runtime_status == 'failed' and report.runtime_reason == 'HOST_NOT_READY'
-    assert report.wake_handled and report.tool_call_count == 0 and legacy.calls == []
-
-
 @pytest.mark.parametrize('target_type', ['thread', 'agent_run'])
 def test_pending_plugin_instruction_is_rejected_before_claim_and_probe(legacy, target_type):
     target_id = legacy.target.thread_id if target_type == 'thread' else 'child-run'
@@ -1372,42 +1352,6 @@ def test_host_generated_terminal_result_from_plugin_thread_is_preserved(legacy):
     assert inject_pending_guidance(legacy.agent, params)
     assert legacy.store.guidance.receipt(result_report_key(done)).status == 'reserved'
     assert legacy.store.session_tasks.require(task.task_id).status == 'queued'
-
-
-@pytest.mark.parametrize('failure', ['reject', 'advance', 'report'])
-def test_interrupted_task_closeout_retries_only_bookkeeping(legacy, monkeypatch, failure):
-    from agent_py_agent.agent.conversation import session_task_report
-    task, signal = queue_task(legacy)
-    if failure == 'report':
-        service, method = session_task_report, 'report_task_result'
-    elif failure == 'advance':
-        service, method = legacy.store.session_tasks, 'advance'
-    else:
-        service, method = legacy.store.guidance, 'mark_status'
-    original = getattr(service, method)
-    remaining = [True]
-
-    def interrupt(*args, **kwargs):
-        if remaining[0]:
-            remaining[0] = False
-            if failure == 'report':
-                assert original(*args, **kwargs)  # simulate a lost acknowledgement after durable publish
-                return False
-            raise OSError('injected closeout interruption')
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(service, method, interrupt)
-    first = run_wake(legacy, signal)
-    assert not first.wake_handled and legacy.calls == []
-    second = run_wake(legacy, signal)
-    assert second.wake_handled and legacy.calls == []
-    current = legacy.store.session_tasks.require(task.task_id)
-    assert current.status == 'failed' and current.failure_code == 'HOST_NOT_READY'
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'rejected'
-    result = legacy.store.guidance.receipt(result_report_key(current))
-    assert result is not None
-    assert run_wake(legacy, signal).wake_handled
-    assert legacy.store.guidance.receipt(result_report_key(current)).entry.guidance_id == result.entry.guidance_id
 
 
 def test_only_exact_plugin_task_body_is_rejected(legacy):
@@ -1475,42 +1419,6 @@ def test_source_classifier_uses_canonical_facts_not_thread_prefix_or_text(legacy
     assert is_plugin_business_source_thread(legacy.store, legacy.source.thread_id, owner_id=legacy.owner) is True
 
 
-@pytest.mark.parametrize('field', ['task_run_id', 'conversation_request_id'])
-def test_accepted_unknown_or_foreign_execution_is_not_overwritten(legacy, field):
-    task, signal = queue_task(legacy)
-    current = legacy.store.session_tasks.advance(task.task_id,
-        SessionTaskUpdate(status='accepted', **{field: 'original-live-execution'}))
-    before = legacy.store.session_tasks._path(task.task_id).read_bytes()
-    report = run_wake(legacy, signal)
-    assert not report.wake_handled and legacy.calls == []
-    assert legacy.store.session_tasks._path(task.task_id).read_bytes() == before
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'pending'
-    assert legacy.store.session_tasks.require(task.task_id) == current
-
-
-def test_accepted_reserved_body_requires_exact_recovery_claim_ownership(legacy):
-    from agent_py_agent.agent.conversation.claim_execution_binding import (
-        ClaimExecutionBinding,
-        bind_claim_execution,
-    )
-    task, signal = queue_task(legacy)
-    legacy.store.session_tasks.advance(task.task_id,
-        SessionTaskUpdate(status='accepted', conversation_request_id=task.task_id))
-    body = legacy.store.guidance.receipt(task.body_dedupe_key).entry
-    assert legacy.store.guidance.claim_for_turn(body, expected_turn_id=task.task_id,
-        attempt_id='original-attempt', owning_task_id=task.task_id)
-    assert not run_wake(legacy, signal).wake_handled
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'reserved'
-    old = legacy.store.claims.acquire({'thread_id': legacy.target.thread_id, 'task_id': task.task_id, 'reason': 'session_task'})
-    assert legacy.store.claims.finish({'thread_id': legacy.target.thread_id, 'claim_id': old['claim_id'], 'status': 'failed'})
-    recovery = legacy.store.claims.acquire({'thread_id': legacy.target.thread_id, 'reason': 'session_task'})
-    with bind_claim_execution(ClaimExecutionBinding(legacy.store.claims, legacy.target.thread_id, recovery['claim_id'], '')):
-        report = run_wake(legacy, signal)
-    assert report.wake_handled and legacy.calls == []
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'rejected'
-    assert legacy.store.session_tasks.require(task.task_id).status == 'failed'
-
-
 def test_historical_terminal_task_result_and_execution_refs_are_preserved(legacy):
     task, signal = queue_task(legacy)
     legacy.store.session_tasks.advance(task.task_id, SessionTaskUpdate(status='accepted', task_run_id='historical-run'))
@@ -1561,21 +1469,13 @@ def test_exact_wake_finishes_only_after_durable_task_result(legacy):
     assert legacy.store.guidance.receipt(result_report_key(legacy.store.session_tasks.require(task.task_id))) is not None
 
 
-
-
-@pytest.mark.parametrize('mismatch', ['target', 'sender_owner', 'business_owner'])
+@pytest.mark.parametrize('mismatch', ['target', 'sender_owner'])
 def test_canonical_task_scope_mismatch_is_not_closed_or_executed(legacy, mismatch):
     task, signal = queue_task(legacy)
     if mismatch == 'target':
         signal = replace(signal, thread_id=legacy.source.thread_id)
-    elif mismatch == 'sender_owner':
-        legacy.store.threads.write(replace(legacy.source, owner_id='foreign-owner'))
     else:
-        from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
-        def replace_owner(data):
-            data['metadata']['business_context']['owner_id'] = 'foreign-owner'
-            return data
-        update_json_file_atomic(legacy.store.session_tasks._path(task.task_id), replace_owner, require_existing=True)
+        legacy.store.threads.write(replace(legacy.source, owner_id='foreign-owner'))
     before = legacy.store.session_tasks._path(task.task_id).read_bytes()
     with pytest.raises(PermissionError):
         run_wake(legacy, signal)
@@ -1648,90 +1548,10 @@ def test_missing_declared_canonical_guidance_source_is_never_native(legacy, monk
     assert legacy.calls == []
 
 
-@pytest.mark.parametrize('other_status', ['pending', 'reserved'])
-def test_reserved_task_closeout_does_not_settle_other_inputs_on_same_turn(legacy, other_status):
-    from agent_py_agent.agent.conversation.claim_execution_binding import (
-        ClaimExecutionBinding,
-        bind_claim_execution,
-    )
-
-    task, signal = queue_task(legacy)
-    task = legacy.store.session_tasks.advance(task.task_id,
-        SessionTaskUpdate(status='accepted', conversation_request_id=task.task_id))
-    body = legacy.store.guidance.receipt(task.body_dedupe_key).entry
-    assert legacy.store.guidance.claim_for_turn(body, expected_turn_id=task.task_id,
-        attempt_id='original-attempt', owning_task_id=task.task_id)
-    other = legacy.store.guidance.append_once({'target_type': 'thread', 'target_id': legacy.target.thread_id,
-        'message': 'unrelated original native input', 'sender': 'host',
-        'metadata': {'expected_turn_id': task.task_id}}, dedupe_key='same-turn-native')
-    if other_status == 'reserved':
-        assert legacy.store.guidance.claim_for_turn(other, expected_turn_id=task.task_id,
-            attempt_id='original-attempt')
-    before = legacy.store.guidance.receipt('same-turn-native')
-    old = legacy.store.claims.acquire({'thread_id': legacy.target.thread_id, 'task_id': task.task_id})
-    assert legacy.store.claims.finish({'thread_id': legacy.target.thread_id, 'claim_id': old['claim_id'], 'status': 'failed'})
-    current = legacy.store.claims.acquire({'thread_id': legacy.target.thread_id})
-    with bind_claim_execution(ClaimExecutionBinding(legacy.store.claims, legacy.target.thread_id, current['claim_id'], '')):
-        report = run_wake(legacy, signal)
-    assert legacy.store.guidance.receipt('same-turn-native') == before
-    assert not report.wake_handled and legacy.calls == []
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'reserved'
-    assert legacy.store.session_tasks.require(task.task_id).status == 'accepted'
-
-
-def test_foreign_current_claim_cannot_close_plugin_task(legacy):
-    from agent_py_agent.agent.conversation.claim_execution_binding import (
-        ClaimExecutionBinding,
-        bind_claim_execution,
-    )
-
-    task, signal = queue_task(legacy)
-    current = legacy.store.claims.acquire({'thread_id': legacy.target.thread_id, 'task_id': 'other-root'})
-    with bind_claim_execution(ClaimExecutionBinding(legacy.store.claims, legacy.target.thread_id,
-            current['claim_id'], '')):
-        report = run_wake(legacy, signal)
-    assert not report.wake_handled and legacy.calls == []
-    assert legacy.store.guidance.receipt(task.body_dedupe_key).status == 'pending'
-    assert legacy.store.session_tasks.require(task.task_id).status == 'queued'
-
-
-
 # ==========================================================================
 # Source: agent_py_agent/tests/test_rework_r4_background_retirement.py
 # R4-02：原业务入口/调度器/输入账本的取消及退休回归，只控制外部模型。
 # ==========================================================================
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ==========================================================================
@@ -1965,9 +1785,6 @@ def test_observer_preparation_failure_releases_guard_token_without_attempting_st
     finally:
         for token in _retentions(ledger, 'guard-call'):
             token.release()
-
-
-
 
 
 # ==========================================================================

@@ -1,10 +1,8 @@
 """展示 runtime 的有界缓存、导航保护与回收后重放回归。"""
 from __future__ import annotations
 
-import threading
 from dataclasses import fields
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,14 +11,8 @@ from agent_py_agent.agent.settings.config_io import load_simple_yaml
 from agent_py_agent.agent.settings.parameter_registry import parameter_registry
 from agent_py_agent.agent.settings.user_config_capability import EFFECT_NEXT_SESSION, TUNABLE_KEYS
 from agent_py_agent.cli.chat_parts import tui_agent_navigation as navigation
-from agent_py_agent.cli.chat_parts.tui_background_agents import TuiBackgroundAgents
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 from agent_py_agent.tests.test_tui_agent_navigation import _goal, _row
-from agent_py_agent.tests.test_v15_w11_tui_navigation import (
-    InlineThread,
-    NavigationClient,
-    agent_row,
-)
 
 
 def _view(run_id, *, parent=""):
@@ -100,45 +92,6 @@ def test_entire_navigation_path_and_returned_runtime_survive_over_cap():
     assert nav.active_runtime() is originals["grandchild"]
     assert set(nav._runtimes) == set(originals)
     assert nav.back() and nav.active_runtime() is originals["child"]
-
-
-@pytest.mark.parametrize("limit", [1, 3])
-def test_business_targets_remain_pinned_when_read_is_denied(monkeypatch, limit):
-    monkeypatch.setattr(navigation, "threading", SimpleNamespace(Thread=InlineThread, RLock=threading.RLock))
-    client = NavigationClient()
-    client.spaces = []
-    client.agents = [agent_row("business-agent")]
-    projection = TuiBackgroundAgents(client)
-    projection.refresh()
-    nav = navigation.TuiAgentNavigationState(TuiRuntime("business-pinned"), max_cached_runtimes=limit)
-    nav.update_business_agents(projection)
-    assert nav.move_selection(1) and nav.enter_selected()
-    assert nav.move_selection(1) and nav.enter_selected()
-    assert nav.snapshot().active_thread_id == "business-agent"
-    runtime = nav.active_runtime()
-    # 当前显示的业务页是pin；离开后不能把所有历史业务会话永久钉住，突破容量上限。
-    for number in range(6):
-        run_id = f"other-{number}"
-        assert nav.apply_agent_view(run_id, _view(run_id))
-        assert nav._runtimes["business:business-agent"] is runtime
-        assert len(nav._runtimes) <= max(limit, 3)  # 两级当前业务路径与本次返回页。
-    generation = runtime.conversation_reset_generation
-    client.denied = True
-    projection.refresh()
-    nav.update_business_agents(projection)
-    assert runtime.conversation_reset_generation == generation + 1
-    assert nav._runtimes["business:business-agent"] is runtime
-    assert nav.back() and nav.back()
-    for number in range(6, 12):
-        run_id = f"other-{number}"
-        assert nav.apply_agent_view(run_id, _view(run_id))
-        assert len(nav._runtimes) <= limit
-    assert "business:business-agent" not in nav._runtimes
-    assert "business:business-agent" not in nav._business_targets
-    assert "business-agent" not in nav._business_messages
-    assert "business-agent" not in nav._business_history
-    assert "business-agent" not in nav._business_tools
-    assert not nav._business_messages and not nav._business_history
 
 
 def test_evicted_view_gets_fresh_runtime_and_first_goal_replay(monkeypatch):

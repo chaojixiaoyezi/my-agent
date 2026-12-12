@@ -1,9 +1,10 @@
 """公开引用核当前原登记归属与状态；旧ID保留，缺证明不声明complete。"""
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from agent_py_agent.tests.test_unassigned_session_registered_artifacts import prepared
 
 from agent_py_agent.agent.agent_core._finalization_service import (
     _delivery_artifact_from_registry_ref,
@@ -13,10 +14,58 @@ from agent_py_agent.agent.artifacts.registry import (
     register_artifact,
     registry_path,
 )
-from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
+from agent_py_agent.agent.conversation.execution_threads import (
+    IM_TASK_EXECUTION_KEY,
+    bind_delegated_task,
+    ensure_execution_thread,
+)
 from agent_py_agent.agent.conversation.runtime import delivery_result_artifacts
 from agent_py_agent.agent.conversation.session_task_report import public_result_refs
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space.home_layout import task_workspace_path
+from agent_py_agent.tests.test_im_execution_threads import fixture_agent
+
+
+# LLM: GUI/IM 无业务 DTO 的正规 SessionTask 子登记：委派会话、原 runtime 父子链与任务输出合同均由真实入口建立。
+# 函数用途: 准备一个已委派、子 run 已登记产物的 IM 会话任务。
+def prepared(tmp_path):
+    from dataclasses import replace
+    agent, sender = fixture_agent(tmp_path / 'app')
+    store = agent.conversation_store
+    receiver = ensure_execution_thread(agent, sender.thread_id, 'artifact-order', kind='delegated')
+    store.threads.update_atomic(receiver.thread_id, lambda value: replace(value,
+        metadata={**value.metadata, IM_TASK_EXECUTION_KEY: {'mode': 'delegated'}}))
+    task = store.session_tasks.create(SessionTaskDraft(sender.thread_id, receiver.thread_id, 'CSV交付', dedupe_key='fixture-order'))
+    bind_delegated_task(store, receiver.thread_id, task.task_id)
+    store.session_tasks.bind_turn(task.task_id, turn_id=task.task_id)
+    root = agent.home_paths.owner_home_dir / 'runs/fixture-root'
+    root.mkdir(parents=True)
+    store.tasks.bind({'task_id': task.task_id, 'thread_id': receiver.thread_id, 'task_path': str(root)},
+        host_channel_actor=agent._current_run_params.host_channel_actor)
+    repo = RuntimeRepository(agent.home_paths.owner_home_dir / 'runtime.db')
+    repo.record_run_creation(owner_id=agent.home_paths.owner_id, run_id=task.task_id,
+        thread_id=receiver.thread_id, conversation_task_id=task.task_id, role='main')
+    child_id = 'child-registered'
+    repo.record_run_creation(owner_id=agent.home_paths.owner_id, run_id=child_id,
+        thread_id=receiver.thread_id, host_parent_execution=repo.parent_execution_ref(owner_id=agent.home_paths.owner_id, run_id=task.task_id))
+    child_root = root / 'work/agents' / child_id
+    child_root.mkdir(parents=True)
+    store.tasks.bind({'task_id': child_id, 'thread_id': receiver.thread_id, 'task_path': str(child_root)})
+    template = 'tasks/{date}/{task_slug}'
+    day = datetime.fromtimestamp(task.created_at, timezone.utc).date().isoformat()
+    output = task_workspace_path(agent.home_paths.owner_home_dir, template, date=day, task_name=task.task_id) / 'output'
+    output.mkdir(parents=True)
+    path = output / 'data.csv'
+    path.write_bytes(b'label,value\nalpha,7\nbeta,9\n')
+    (root/'work/run_workspace.json').write_text(json.dumps({'schema_version': 'run_workspace.v1',
+        'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir),
+        'task_root': str(root), 'run_id': task.task_id, 'task_id': task.task_id,
+        'delivery_contract': {'task_workspace': {'output_dir': str(output)}}}))
+    record = register_artifact(ArtifactRegistration(child_root, path, run_id=child_id, task_id=task.task_id,
+        agent_id=agent.home_paths.owner_id, status='ready', source='tool_result', created_by_tool='write_file'))
+    source = SimpleNamespace(home=agent.home_paths.owner_home_dir, owner=agent.home_paths.owner_id, repo=repo, store=store)
+    return SimpleNamespace(agent=agent, store=store, source=source, task=task, root=root, path=path, record=record)
 
 
 def delivered(tmp_path, *, root_alias=False, legacy=False):

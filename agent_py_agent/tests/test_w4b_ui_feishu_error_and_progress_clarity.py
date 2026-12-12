@@ -40,7 +40,6 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolv
 from agent_py_agent.cli.chat_parts import plain_handlers, rendering, slash_commands, tui
 from agent_py_agent.cli.chat_parts.plain_state import ChatJob
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
-from agent_py_agent.cli.chat_parts.tui_background_agents import _format_bg_lifecycle_failure
 from agent_py_agent.cli.chat_parts.tui_block_renderer import (
     TuiRenderContext,
     _compact_terminal_label,
@@ -656,7 +655,7 @@ def test_slash_commands_split_append_vs_wake_and_translate_codes(monkeypatch: py
     assert "无法连接 Gateway 服务" in lines[-1] and "GATEWAY_UNAVAILABLE" in lines[-1]
 
 
-def test_tui_crash_renderer_tool_preview_menus_and_navigation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tui_crash_renderer_tool_preview_and_menus(monkeypatch: pytest.MonkeyPatch) -> None:
     # 1. tui._print_tui_failure readable crash message without raw str(error)
     printed: list[str] = []
     monkeypatch.setattr(tui, "_cprint", printed.append)
@@ -741,42 +740,6 @@ def test_tui_crash_renderer_tool_preview_menus_and_navigation(monkeypatch: pytes
         "get",
     )
     assert "Gateway 读取权限模式失败" in perm_read_err["message"] and "F4" in perm_read_err["message"]
-
-    # 4. Background agent lifecycle formatter & navigation localization
-    c_msg, n_msg = _format_bg_lifecycle_failure(
-        "后台Agent 暂停",
-        {"error": {"code": "CONFLICT", "message": "修订版本已过期"}, "effect_outcome": "not_started"},
-    )
-    assert "修订版本已过期" in c_msg and "尚未更改后台代理状态" in n_msg
-
-    nav_runtime = TuiRuntime("nav-w4b")
-    nav = TuiAgentNavigationState(nav_runtime)
-    nav._publish_business_activity(
-        "seat-1",
-        nav_runtime,
-        {
-            "coverage": "partial",
-            "tools": [
-                {
-                    "run_id": "r1",
-                    "attempt_id": "a1",
-                    "operation_id": "op1",
-                    "tool_name": "write_file",
-                    "status": "FAILED",
-                    "executed": False,
-                    "effect_outcome": "not_started",
-                    "error": {"code": "TOOL_PERMISSION_DENIED", "message": "拒绝写入"},
-                }
-            ],
-        },
-    )
-    rendered = "\n".join(
-        "".join(text for _style, text in line)
-        for line in render_tui_snapshot(nav_runtime.store.snapshot(), TuiRenderContext(width=120)).transcript_lines
-    )
-    assert "覆盖：部分" in rendered
-    assert "未产生外部副作用" in rendered
-    assert "coverage=unknown" not in rendered
 
 
 def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(tmp_path: Path) -> None:

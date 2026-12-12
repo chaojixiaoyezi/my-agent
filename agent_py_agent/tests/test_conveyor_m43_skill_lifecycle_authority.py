@@ -1,15 +1,9 @@
 from dataclasses import replace
 
 import pytest
-from agent_py_agent.tests.test_nw37_r3_v13_compensation_and_archive import (
-    _http_business,
-    _skill_markdown,
-)
-from agent_py_agent.tests.test_nw37_r3_v13_compensation_and_archive import r3_native as r3_native
 
 from agent_py_agent.agent.capability.skill_learning_maintenance import control_learning
 from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStoreError
-from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
 from agent_py_agent.tests.test_sm_w2_usage_strikes import (
     _publish,
     _record_real_use,
@@ -130,40 +124,3 @@ def test_expired_restore_refusal_is_on_usage_receipt(tmp_path):
     assert store.load_registry().skills["target"] == target
     rows = [json.loads(line) for line in (store.directory / "usage_ledger.jsonl").read_text().splitlines()]
     assert rows[-1]["restore_refusal"] == "SKILL_LEARNING_ARCHIVE_EXPIRED"
-
-
-
-
-def test_equal_create_body_under_new_key_is_a_no_write_success(r3_native):
-    server, agent = r3_native
-    name = "same-body"
-    params = {"skill_id": name, "body_markdown": _skill_markdown(name, "existing")}
-    key = "m43-original-create-key"
-    status, created = _http_business(server, "skills.create", params, idempotency_key=key)
-    assert status == 200, created
-    path = agent.home_paths.owner_home_dir / "skills" / name / "SKILL.md"
-    before = path.stat()
-    status, reply = _http_business(server, "skills.create", params, idempotency_key="m43-independent-key")
-    assert status == 200, reply
-    assert reply["data"]["skill"]["version_ref"] == created["data"]["skill"]["version_ref"]
-    after = path.stat()
-    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-    assert _reservation(agent, name) is None
-    changed = {**params, "body_markdown": _skill_markdown(name, "changed")}
-    status, reply = _http_business(server, "skills.create", changed, idempotency_key="m43-changed-body-key")
-    assert status == 409, reply["error"]
-    assert reply["error"]["code"] == "STATE_CONFLICT"
-    assert _reservation(agent, name) is None and path.read_text() == params["body_markdown"]
-    status, replay = _http_business(server, "skills.create", params, idempotency_key=key)
-    assert status == 200 and replay["data"] == created["data"]
-
-
-def _skill(server, name):
-    status, reply = _http_business(server, "skills.get", {"skill_id": name})
-    assert status == 200, reply
-    return reply["data"]["skill"]
-
-
-def _reservation(agent, name):
-    state = V13Store.read_only(agent.home_paths.owner_home_dir)._read("skill_operations")
-    return state.get("metadata", {}).get("skill-mutation:" + name)

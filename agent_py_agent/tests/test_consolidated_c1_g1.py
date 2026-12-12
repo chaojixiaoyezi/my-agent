@@ -1307,7 +1307,6 @@ def test_controller_retains_unserved_owner_and_future_hint(tmp_path):
 
 
 def test_hint_sampling_failure_preserves_original_business_exception(tmp_path, monkeypatch):
-    from agent_py_agent.agent.user_space import owner_maintenance
     from agent_py_agent.cli import gateway_loops
 
     home = ensure_my_agent_home(tmp_path)
@@ -1323,7 +1322,8 @@ def test_hint_sampling_failure_preserves_original_business_exception(tmp_path, m
         proxy.monotonic = broken_clock
         monkeypatch.setattr(upgrade, 'time', proxy)
         raise original
-    monkeypatch.setattr(owner_maintenance, 'invoke_owner_maintenance', failure)
+    # base owner 维护异常已按 scoped 同口径隔离（P1-1）；用仍上抛的 owner 发现失败验证 hint 采样不替换原异常。
+    monkeypatch.setattr(gateway_loops, 'discover_owner_home_page', failure)
     with pytest.raises(PermissionError) as caught:
         controller.tick(now=1000)
     assert caught.value is original

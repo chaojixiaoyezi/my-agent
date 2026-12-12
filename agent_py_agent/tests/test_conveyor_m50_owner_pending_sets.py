@@ -11,17 +11,22 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from agent_py_agent.tests.test_fw41_w4_native_approvals_wiring import (
-    _make_agent,
-    _sample_approval_request,
-)
 
 from agent_py_agent.agent import owner_wake_discovery as wake
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import compact_operations as compact
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths
-from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
+from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests.test_gateway_agent_control_service import _bound_agent_tree
+
+
+def _make_agent(tmp_path, monkeypatch, *, tag):
+    home = tmp_path / f"home-{tag}"
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    monkeypatch.setenv("HOME", str(tmp_path / f"os-home-{tag}"))
+    config = AgentConfig(model_backend="echo", my_agent_home=str(home), memory_path="memory.jsonl",
+                         execution_mode="local_unmanaged", enable_tools=True)
+    return SimpleAgent(config, tmp_path / f"ws-{tag}")
 
 
 def test_idle_wake_discovery_stops_reading_history(tmp_path, monkeypatch):
@@ -49,38 +54,6 @@ def test_idle_wake_discovery_stops_reading_history(tmp_path, monkeypatch):
     monkeypatch.setattr(wake, "_subagent_run_has_wake_fact", probe)
     assert not wake._has_unfinished_subagent_run(home)
     assert probes == []
-
-
-def _foreground_approvals(tmp_path, monkeypatch, size):
-    agent = _make_agent(tmp_path, monkeypatch, tag="m50")
-    paths = gateway_paths(agent)
-    ensure_gateway_folders(paths)
-    store = agent.conversation_store
-    store.threads.get_or_create({
-        "channel": "chat", "channel_conversation_id": "conv-m50",
-        "channel_user_id": "local-user", "canonical_user_id": "local-user",
-        "owner_id": agent.home_paths.owner_id,
-        "owner_home": str(agent.home_paths.owner_home_dir), "title": "pending test",
-    })
-    expected = set()
-    now = time.time()
-    for number in range(size):
-        key = f"request-{number:05d}"
-        approval = _sample_approval_request(key, f"run-{number:05d}", "Check release status")
-        expected.add(approval.permission_id)
-        document = {
-            "id": key, "kind": "ask", "status": "processing", "turn_phase": "open",
-            "lease_started_at": now - 5, "user_id": "local-user",
-            "conversation": {"channel": "chat", "channel_conversation_id": "conv-m50",
-                             "channel_user_id": "local-user", "canonical_user_id": "local-user"},
-            "host_request_owner.v1": {"provider": "local", "owner_kind": "main", "owner_id": "main"},
-        }
-        (paths.processing / f"{key}.json").write_text(json.dumps(document), encoding="utf-8")
-        event = {"kind": "permission_requested", "t": now, "permission": approval.to_dict()}
-        (paths.processing / f"{key}.chunks.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
-    return agent, paths, store, expected
-
-
 
 
 def _child_process(*args):

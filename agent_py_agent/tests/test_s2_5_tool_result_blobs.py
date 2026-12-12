@@ -46,14 +46,17 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
 )
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
-from agent_py_agent.tests import test_v13_w0_observation_readers as observation
 
-# 业务读方用例沿用观察夹具：真实 Gateway、隔离 HOME（autouse）。
-background_http = observation.background_http
-isolated_home = observation.isolated_home
 LIMIT = default_config_int("tool_output_externalize_min_chars")
 BIG = "大结果" * (LIMIT // 2)
 DAY = 86400
+
+
+# 原观察夹具的自动隔离：每个用例都只用 tmp HOME，不读真实运行环境。
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
 
 
 def _chain(tmp_path, *, owner_id="owner-a", owner_home="home"):
@@ -624,44 +627,6 @@ def test_the_runtime_history_lane_sweeps_only_when_the_blob_directory_exists(tmp
     assert receipt["deleted_result_blobs"] == 1
     assert receipt["cursor"]["tool_result_blobs"] == int(stray.digest[:2], 16) + 1
     assert not _legacy_path(home.owner_home_dir, stray.ref).exists()
-
-
-def test_business_readers_rehydrate_externalized_operations(background_http):
-    from agent_py_agent.agent.conversation.business_access import BusinessActor
-    from agent_py_agent.agent.local_storage.tool_operations import (
-        ToolOperationClaimRequest,
-        ToolOperationCompletionRequest,
-        new_tool_operation_holder,
-    )
-    from agent_py_agent.agent.tooling.tool_operation_coordinator import _result_payload
-
-    services, task = observation.observed_task(background_http)
-    runtime, run = observation.seed_observed_runtime(services, task)
-    operations, run_id, operation_id = ManagedOperationStore(runtime), "observed-" + task.task_id, "op-large-reader"
-    claimed = operations.claim_tool_operation(ToolOperationClaimRequest(
-        owner_id=services.owner_id, run_id=run_id, task_id=run["task_id"], operation_id=operation_id,
-        tool="scripts", args_hash="args", idempotency_key=operation_id, idempotency_scope="operation",
-        idempotency_namespace="roundtrip", holder=new_tool_operation_holder(), lease_expires_at=time.time() + 900,
-        attempt_id=run["attempt_id"]))
-    assert claimed.action == "execute"
-    redacted = {"action": "run", "script_id": "collect"}
-    payload = _result_payload(ToolHandlerOutcome(
-        "scripts", True, "z" * LIMIT, call_id=operation_id, handler_executed=True, duration_ms=17,
-        result_envelope={"tool_operation": {"result_ref": "tool-operation:" + operation_id},
-                         "redacted_input": redacted}))
-    operations.finish_tool_operation(ToolOperationCompletionRequest(
-        services.owner_id, run_id, operation_id, claimed.record.holder_id, claimed.record.generation,
-        "succeeded", payload))
-    with runtime._runtime_connection() as conn:
-        stored = json.loads(conn.execute("SELECT outcome_json FROM tool_operations WHERE operation_id=?",
-                                         (operation_id,)).fetchone()[0])
-    # 输入随大字段外置：库里只剩回执，读方要按回执还原才看得到。
-    assert stored["result"]["redacted_input"] == {} and "externalized" in stored["result"]
-    observation.wire(services, runtime)
-    actor = BusinessActor(services.owner_id, "roundtrip", services.observation, lambda action, facts: True)
-    data = services.observation.query("tool_calls.get", {"operation_id": operation_id}, actor=actor)
-    assert data["redacted_input"] == redacted
-    assert data["result_ref"] == payload["result_ref"] and data["tool_call"]["duration_ms"] == 17
 
 
 def test_the_blob_directory_is_a_business_aggregate(tmp_path):

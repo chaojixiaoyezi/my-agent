@@ -32,7 +32,6 @@ from agent_py_agent.agent.local_storage.diagnostics import (
     local_store_stage,
     local_store_stage_timing_scope,
 )
-from agent_py_agent.tests import test_v13_w0_observation_readers as readers
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_r8_local_store_stage_timing.py
@@ -280,8 +279,11 @@ def test_exit_stack_suppression_survives_broken_diagnostic_clock(monkeypatch, su
 # Source: agent_py_agent/tests/test_r8_log_cursor_lifetime.py
 # ============================================================================
 
-background_http = readers.background_http
-isolated_home = readers.isolated_home
+# 原 readers 模块的自动隔离夹具：每个用例都只用 tmp HOME，不读真实运行环境。
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
 
 
 

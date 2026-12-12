@@ -1,41 +1,19 @@
-# LLM: BG-3/BG-4 回归只用隔离 home 与真实 SessionTask/Wake/Guidance 原语；不调用模型，不新建队列或配置键。
-# 模块用途: 验证业务派活终态唤醒发起会话，以及后台派活回合目录含只读/派活业务工具且不含自递归与编制变更。
+# LLM: BG-3 回归只用隔离 home 与真实 SessionTask/Wake/Guidance 原语；不调用模型，不新建队列或配置键。
+# 模块用途: 验证旧业务派活终态唤醒发起会话且只唤醒一次；普通派活与已归档发起会话保持原合同。
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-from agent_py_agent.agent.conversation.background_tool_policy import (
-    BackgroundToolPolicyRequest,
-    background_tool_policy_decision,
-)
 from agent_py_agent.agent.conversation.session_task_report import (
     report_task_result,
     result_report_key,
 )
+from agent_py_agent.agent.conversation.session_tasks import SessionTask
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
-
-SESSION_TASK_BUSINESS = {
-    'business_space', 'business_execution',
-    'business_space:spaces.get', 'business_space:spaces.list',
-    'business_execution:background_agents.list', 'business_execution:background_agents.get',
-    'business_execution:tasks.assign', 'business_execution:tasks.follow_up',
-    'business_execution:tasks.get', 'business_execution:tasks.list',
-    'business_execution:messages.list',
-}
-NEVER_IN_BACKGROUND = {
-    'business_activity', 'business_assets_versions_accept',
-    'business_execution:tasks.submit', 'business_execution:background_agents.create',
-    'business_execution:background_agents.retire', 'business_execution:background_agents.suspend',
-    'business_execution:background_agents.resume',
-    'business_space:spaces.create', 'business_space:spaces.update',
-}
 
 
 @pytest.fixture
@@ -48,26 +26,16 @@ def agent(tmp_path, monkeypatch):
     return host
 
 
-def _call(agent, action, params=None, **options):
-    if 'idempotency_key' in options:
-        options['idempotency_key'] = 'bg-w3-report-' + options['idempotency_key']
-    outcome = execute_registry_test_call(agent.tools, 'business_' + action.replace('.', '_'),
-        {'action': action, 'request_id': 'bg-w3', 'params': params or {}, **options}, call_id='bg-w3-' + uuid4().hex)
-    assert outcome.ok, outcome.output
-    return json.loads(outcome.output)['data']
-
-
 def _assigned_task(agent):
+    """按升级前旧派活记录的形状构造：业务上下文 + 旧命名后台代理目标线程。"""
     chat = agent.conversation_store.threads.get_or_create({
         'canonical_user_id': 'local-agent', 'channel': 'tui', 'channel_conversation_id': 'sess-bg-w3',
         'channel_user_id': 'local-agent', 'owner_id': agent.home_paths.owner_id,
         'owner_home': str(agent.home_paths.owner_home_dir)})
-    agent._current_run_params = RunParams(request_id='turn-1', task_attributes={'conversation_thread_id': chat.thread_id})
-    sid = _call(agent, 'spaces.create', {'name': '回报空间'}, idempotency_key='space')['space_id']
-    worker = _call(agent, 'background_agents.create', {'name': '工人', 'space_id': sid}, idempotency_key='worker')
-    task_id = _call(agent, 'tasks.assign', {'agent_id': worker['agent']['agent_id'], 'space_id': sid,
-        'instruction': '整理日报'}, idempotency_key='assign')['task_id']
-    return chat, agent.conversation_store.session_tasks.require(task_id)
+    task_id = 'stask-legacy-' + uuid4().hex[:12]
+    task = SessionTask(task_id, chat.thread_id, 'thread-bg-' + 'd' * 32, '整理日报', status='accepted',
+                       metadata={'business_context': {'task_id': task_id, 'space_id': 'old-space'}})
+    return chat, task
 
 
 def _sender_wakes(agent, sender):
@@ -99,9 +67,3 @@ def test_plain_session_task_and_archived_sender_keep_original_contract(agent):
                                                    status='archived'))
     assert report_task_result(agent, replace(task, status='failed', summary='')) is True
     assert _sender_wakes(agent, chat.thread_id) == []
-
-
-def _allowed(agent, reason):
-    decision = background_tool_policy_decision(agent.config,
-        request=BackgroundToolPolicyRequest(reason=reason, config=agent.config))
-    return set(decision.allowed_tools)

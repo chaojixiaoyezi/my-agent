@@ -1,45 +1,8 @@
-import errno
+"""首个 owner 服务集合的锁目录计入配额，即使配额扫描尚不完整也不留下悬空预留。"""
 import json
-import os
-import shutil
 
-import pytest
-
-from agent_py_agent.agent.common import nofollow_fs
-from agent_py_agent.agent.common.directory_lock import locked_private_directory
-from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.user_space import owner_quota
 from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
-from agent_py_agent.agent.user_space.owner_policy_seed_payloads import default_quota_payload
-from agent_py_agent.tests.test_mega_business_api_actions import native_http as native_http
-from agent_py_agent.tests.test_mega_business_api_actions import native_request
-from agent_py_agent.tests.test_rework_r5_media_registry_atomicity import _download, _seed, _upload
-
-
-def _create_space(http):
-    status, _, raw = native_request(http, 'POST', '/client/business', {
-        'action': 'spaces.create', 'request_id': 'a01-space-create',
-        'params': {'name': '产物分段核验'}, 'idempotency_key': 'a01-create-space-key',
-    })
-    assert status == 200, raw
-    services, = http[0]._business_services.values()
-    home = services.owner_home
-    (home / 'quota.json').write_text(json.dumps(default_quota_payload()), encoding='utf-8')
-    return json.loads(raw)['data']['space_id'], services
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def test_v13_first_store_lock_directory_is_accounted_with_incomplete_quota_scan(tmp_path, monkeypatch):
