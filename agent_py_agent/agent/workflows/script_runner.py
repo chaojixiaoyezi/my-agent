@@ -2082,7 +2082,6 @@ class ScriptRunner:
         cred_entries = _normalized_runner_cred_entries(self)
         cred_leases = tuple(lease for _target, lease in cred_entries)
         has_cred = bool(cred_leases)
-        parse_envelope = _parse_result_envelope if require_json_output else _parse_flexible_script_output
         # 每次启动尝试在第一道启动前闸门之前取得唯一 launch_id；重试同一逻辑任务会得到新值，不能用可重现的 run_id 代替。
         launch_id = uuid.uuid4().hex
         started_at, timer = time.time(), time.monotonic()
@@ -2099,6 +2098,10 @@ class ScriptRunner:
             inputs = payload({} if inputs is None else inputs)
             with self._prepare(script_id, inputs, timeout_seconds, override_data_sources, network_access, capture=capture) as prepared:
                 metadata, sources, execution = prepared
+                # 工具初查后脚本可能已更新。两条解析路径都以本次绑定的代码和输出合同为准。
+                contract = metadata.get('io_contract', {})
+                strict_output = require_json_output or any(output_contract_fields(contract))
+                parse_envelope = _parse_result_envelope if strict_output else _parse_flexible_script_output
                 # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
                 capture['prelaunch_check'] = lambda: _recheck_before_launch(cred_leases, capture)
@@ -2106,7 +2109,7 @@ class ScriptRunner:
                 scratch_folder = Path(capture.get('scratch_folder') or execution[1])
                 if capture.get('run_out_target') is not None and not error and exit_code == 0 and not cleanup:
                     capture['phase'] = 'finalize'
-                    output, intents, error = parse_envelope(stdout, metadata.get('io_contract', {}))
+                    output, intents, error = parse_envelope(stdout, contract)
                     envelope_parsed = True
                     if not error:
                         if has_cred:
@@ -2125,7 +2128,7 @@ class ScriptRunner:
                 error = 'SCRIPT_EXIT_NONZERO'
             if not error and not envelope_parsed:
                 capture['phase'] = 'finalize'
-                output, intents, error = parse_envelope(stdout, metadata.get('io_contract', {}))
+                output, intents, error = parse_envelope(stdout, contract)
             if cleanup:
                 error = error or 'SCRIPT_CLEANUP_ERROR'
             if not error:

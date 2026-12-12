@@ -36,7 +36,6 @@ from ..assets.descriptor import (
     asset_descriptor_from_definition,
     clean_json,
     execution_definition_ref,
-    output_contract_fields,
 )
 from ..assets.script_store import ScriptStore, _logic_ref
 from ..assets.version_hook import version_operation
@@ -1429,9 +1428,8 @@ def execute_fixed_script(
         if "require_json_output" in runner_params or any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in runner_params.values()
         ):
-            # 新脚本也有空的 io_contract。只看输出声明，输入字段不妨碍静默或纯文本。
-            contract = old.get("io_contract", {})
-            run_options = {"require_json_output": any(output_contract_fields(contract))}
+            # 固定脚本允许纯文本或静默，实际绑定版本的输出声明由运行器强制执行。
+            run_options = {"require_json_output": False}
 
     try:
         raw = run_script_with_datasources(

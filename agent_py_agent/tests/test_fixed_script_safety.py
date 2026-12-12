@@ -11,6 +11,8 @@ import pytest
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore, remove_script_drawer
 from agent_py_agent.agent.scheduler.pre_script import observation_from_result, pre_script_block
+from agent_py_agent.agent.workflows import datasource_runtime
+from agent_py_agent.tests.test_monitor_pre_script_e2e import _create_monitor, _round
 from agent_py_agent.tests.test_quad_qb_script_prelaunch_recheck import _gate_with_hook
 from agent_py_agent.tests.test_space_shared_credential_pool import (
     PORTAL,
@@ -45,6 +47,41 @@ def test_declared_outputs_checked_for_unversioned_stdout(space):
         (False, "SCRIPT_MISSING_OUTPUT_KEYS"), (False, "SCRIPT_OUTPUT_TYPE_MISMATCH"),
         (False, "SCRIPT_INVALID_JSON"), (True, ""),
     ]
+
+
+@pytest.mark.parametrize("add_outputs", (True, False), ids=("add-outputs", "drop-outputs"))
+def test_monitor_uses_output_contract_of_bound_revision(space, monkeypatch, add_outputs):
+    owner = Path(space.agent.home_paths.owner_home_dir)
+    store = ScriptStore(owner)
+    declared = AssetDescriptor(id="counter", kind="script", name="计数",
+                               io_contract={"outputs": ["count"], "output_types": {"count": "integer"}})
+    flexible = AssetDescriptor(id="counter", kind="script", name="计数", io_contract={"inputs": ["source"]})
+    old, new = (flexible, declared) if add_outputs else (declared, flexible)
+    store.save_script(old, """print('{"count":1}')""")
+    job_id = _create_monitor(space, "counter")
+    run = datasource_runtime.run_script_with_datasources
+
+    def publish_then_run(*args, **kwargs):
+        # 工具已查过旧版，数据源运行器尚未绑定本次尝试的代码与合同。
+        store.save_script(new, 'from pathlib import Path\nPath("ran_new").touch()', expected_revision=1)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(datasource_runtime, "run_script_with_datasources", publish_then_run)
+    done = _round(space, job_id)
+    assert (owner / "script_data" / "counter" / "ran_new").is_file()
+    repo = space.agent.scheduler_repository
+    if add_outputs:
+        assert len(done.model) == 1
+        observation = repo.get_active_run(done.run_id)["pre_script_observation"]
+        assert observation["status"] == "failed" and observation["exit_code"] == 0
+        assert observation["error_code"] == "SCRIPT_INVALID_JSON"
+        assert "SCRIPT_INVALID_JSON" in done.model[0]["wake_signal"]["metadata"]["scheduler_prompt"]
+    else:
+        assert done.model == []
+        rows, errors = repo.history(job_id=job_id)
+        assert not errors
+        row = next(item for item in rows if item["run_id"] == done.run_id)
+        assert row["status"] == "done" and row["delivery_reason"] == "pre_script_quiet"
 
 
 def test_real_stderr_tail_reaches_summary_and_monitor(space):
