@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.home_paths import resolve_my_agent_home
 from agent_py_agent.agent.conversation import background_process_view as bg
 from agent_py_agent.agent.tooling.process_session_store import process_session_store_root
-from agent_py_agent.agent.common.home_paths import resolve_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli.chat_parts import tui_threading
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
