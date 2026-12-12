@@ -37,6 +37,7 @@ from .cancellation_hosts import (
     freeze_runner_stop,
     signal_runner_attempt,
 )
+from .direct_parent_lifecycle import terminal_lessons, terminal_snapshot
 from .lesson_ledger import LessonIdentity, append_run_status
 from .model_capabilities import capability_request_requires_parent_resolution
 from .models import (
@@ -49,7 +50,6 @@ from .models import (
 )
 from .runner_session_liveness import has_fresh_runner_session, runner_session_of
 from .task_control import TASK_CONTROL_ATTR
-from .terminal_lessons import terminal_lessons, terminal_snapshot
 
 # 停止后的投影：默认仍是原 CANCELLED；显式任务控制只可选择 PAUSED/ABANDONED，且必须带已落盘的精确控制代次。
 _CONTROL_PROJECTIONS = frozenset({TaskStatus.PAUSED.value, TaskStatus.ABANDONED.value})

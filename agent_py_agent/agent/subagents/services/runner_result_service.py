@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from .. import debug_trace, runner_completion_wake
+from ..direct_parent_lifecycle import terminal_lessons, terminal_snapshot
 from ..lesson_ledger import (
     LEDGER_ABSENT,
     LessonLedgerReport,
@@ -43,7 +44,6 @@ from ..result_processors import (
 from ..result_registered_artifacts import collect_registered_artifacts
 from ..runner_rendering import render_runner_result_markdown
 from ..runner_result_admission import reject_stale_runner_result
-from ..terminal_lessons import terminal_lessons, terminal_snapshot
 from ..tool_failure_ledger import record_tool_failure_ledger
 from ..utils import _apply_missing_paths
 from .executor_recovery import record_takeover_hint

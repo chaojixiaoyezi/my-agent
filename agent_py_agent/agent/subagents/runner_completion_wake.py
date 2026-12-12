@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 from ..contracts.subagent_completion import completion_takeover_hint_facts
 from ..runtime_errors import runtime_error_report
 from .capability_scope import request_scope_snapshot
+from .direct_parent_lifecycle import terminal_lessons
 from .models import (
     SUBAGENT_WAKE_STATUSES,
     TaskStatus,
@@ -24,7 +25,6 @@ from .models import (
 )
 from .recovery_eligibility import is_retired_audit_run
 from .runner_completion_payload import completion_evidence_refs, completion_handoff_payload
-from .terminal_lessons import terminal_lessons
 from .tool_failure_ledger import REPEATED_IDENTICAL_TOOL_FAILURE, ledger_tool_failure_halt
 
 _LOGGER = logging.getLogger(__name__)

@@ -896,7 +896,9 @@ def test_recovered_coordinator_without_output_delivers_worker_lessons(agent, tmp
 
 def test_foreground_lesson_section_budget():
     from agent_py_agent.agent.contracts.subagent_completion import COMPLETION_LESSON_COUNT
-    from agent_py_agent.agent.gateway_parts.request_prompt import _append_subagent_completions_prompt
+    from agent_py_agent.agent.gateway_parts.request_prompt import (
+        _append_subagent_completions_prompt,
+    )
     from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 
     rows = [dict(task_id=f"child-{i}", root_task_id="root", completion_message="完成",
