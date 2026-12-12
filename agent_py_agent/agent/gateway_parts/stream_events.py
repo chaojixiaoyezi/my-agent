@@ -22,15 +22,6 @@ _THINKING_FLUSH_IDLE_SLICE_SECONDS = 1.0
 _THINKING_FLUSH_IDLE_MAX_TURNS = 3
 # 思考尾块刷新共用一条常驻延时线程：每个刷新窗口不再新建一条 Timer 线程（3.14t 短命线程按创建次数涨 RSS）。
 _THINKING_FLUSH_CALLS = SharedDeferredCalls("thinking-flush-timer", resident=True)
-_CONTEXT_USAGE_TOKEN_FIELDS = (
-    "context_window_tokens",
-    "compact_trigger_tokens",
-    "current_tokens",
-    "prompt_tokens",
-    "messages_tokens",
-    "runtime_guidance_tokens",
-    "tool_schema_tokens",
-)
 _CONTEXT_COMPACTION_SCHEMA = "model_visible_context_compaction.v1"
 _CONTEXT_COMPACTION_FIELDS = (
     "generation",
@@ -58,11 +49,6 @@ def provider_queue_event(value: object) -> dict[str, object]:
 # 函数用途: 让Gateway事件与持久快照使用同一上下文用量投影。
 def public_context_usage_payload(value: object) -> dict[str, object]:
     return public_context_usage(value)
-
-
-# 函数用途: 只接受字符串、去首尾空白、截到 80 字符；其它类型按空串，不让长正文借这两个字段进事件流。
-def _short_label(value: object) -> str:
-    return value.strip()[:80] if isinstance(value, str) else ""
 
 
 # LLM: 工作流执行器提供事实；这里只做 XC-1 schema 投影，拒绝错误类型和额外字段，不初始化或推进任何工作流。
