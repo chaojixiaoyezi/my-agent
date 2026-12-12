@@ -1665,22 +1665,34 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
 
 def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tuple[tuple[tuple[Path, dict], ...], str]:
     """只读已发表的等待区。缺库等待原写者建立投影，下轮仍重查。"""
+    from ..io.verified_read_cache import read_verified_projection_keys
+
     if type(limit) is not int or not 1 <= limit <= _PAGE:
         raise ValueError(f"等待历史的页大小必须在 1 到 {_PAGE} 之间")
-    try:
-        with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+    db_path = _database(inbox)
+
+    def _read_waiting_rows(_key):
+        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             version_row = db.execute("PRAGMA user_version").fetchone()
             if version_row is None or version_row[0] < 3:
-                return (), ""
-            rows = db.execute("""SELECT name, stamp FROM requests
+                return None
+            return tuple(db.execute("""SELECT name, stamp FROM requests
                 WHERE dirty=0 AND history_wait=1 AND name>? ORDER BY name LIMIT ?""",
-                              (after, limit + 1)).fetchall()
+                                    (after, limit + 1)).fetchall())
+
+    cache_key = ("waiting_history", after, limit)
+    try:
+        rows = read_verified_projection_keys(
+            db_path, (cache_key,), _read_waiting_rows, scope=str(db_path.parent),
+        )[cache_key]
     except (FileNotFoundError, ProjectionReadUnavailableError) as error:
         if (isinstance(error, FileNotFoundError)
                 or getattr(error, "reason", "") == "projection_file_missing"
                 or isinstance(error.__cause__, FileNotFoundError)):
             return (), ""
         raise
+    if not rows:
+        return (), ""
     candidates = []
     for name, stamp in rows[:limit]:
         path = inbox / projection_key(name)
