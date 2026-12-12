@@ -107,11 +107,21 @@ def supply_binding_key(agent):
 
 
 def alternate_supply_routes(view, current):
-    # 管理员初始模型同时以 default 和共享编号展示，两行不等于两条路线。
-    initial = view.get("initial_profile") if not view.get("can_share") else None
-    same_route = {"default", initial} if initial and current in {"default", initial} else {current}
-    rows = (row for row in view["profiles"] if row.get("available") and row["id"] not in same_route)
-    return sorted(rows, key=lambda row: row["id"] != view.get("default_selected"))
+    from ..settings.shared_model_catalog import shared_profile_key
+
+    # 只比较已授权行的线路身份；实际选模保留目录给出的原编号和默认优先级。
+    def identity(key):
+        if view.get("can_share"):
+            return shared_profile_key(key) or key
+        return (view.get("initial_profile") or key) if key == "default" else key
+
+    seen = {identity(current)}
+    result = []
+    for row in sorted(view["profiles"], key=lambda row: row["id"] != view.get("default_selected")):
+        if row.get("available") and (key := identity(row["id"])) not in seen:
+            result.append(row)
+            seen.add(key)
+    return result
 
 
 @dataclass(frozen=True)

@@ -112,3 +112,18 @@ def test_timeout_while_probing_backup(turn):
     with pytest.raises(gateway.ForegroundSupplyUnavailable, match="清晨"):
         turn.supply.on_failure(turn.agent, ProviderTransientError("synthetic"), turn.params)
     assert turn.probes == ["清晨"]
+
+
+@pytest.mark.parametrize("tui", [True, False], ids=["tui", "feishu"])
+def test_route_aliases_keep_preferred_authorized_row(tui):
+    from agent_py_agent.agent.conversation.background_supply_backoff import alternate_supply_routes
+
+    key = "00000000-0000-4000-8000-000000000001"
+    shared = "shared:" + key
+    alias = key if tui else "default"
+    rows = [{"id": name, "available": True} for name in (shared, alias, "backup")]
+    view = {"can_share": tui, "profiles": rows, "default_selected": alias, "initial_profile": shared}
+    assert alternate_supply_routes(view, "backup") == [rows[1]]
+    assert alternate_supply_routes(view, shared) == [rows[2]]
+    assert alternate_supply_routes(view, alias) == [rows[2]]
+    assert not alternate_supply_routes({**view, "profiles": rows[:2]}, shared)
