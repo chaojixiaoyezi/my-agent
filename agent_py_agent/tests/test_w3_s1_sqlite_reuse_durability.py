@@ -29,6 +29,7 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     ToolOperationExecutionRequest,
     execute_tool_operation,
 )
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.support.sqlite_lease_assertions import (
     sqlite_cache_room as sqlite_cache_room,
 )
@@ -198,25 +199,35 @@ def test_durability_declaration_requires_typed_member():
             pass
 
 
-def test_fresh_borrow_skips_the_repeat_generation_probe_and_reuse_rechecks(tmp_path, monkeypatch):
-    repo, _ = _chain(tmp_path)
+@pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sqlite")])
+def test_unchanged_borrow_skips_probe_but_first_write_rechecks_under_lock(tmp_path, monkeypatch, owner):
+    repo, _ = _chain(resolve_owner_home(tmp_path, owner).home_dir)
     real = schema.require_runtime_schema_generation
     calls = []
+    trace = []
 
     def spy(conn, **kwargs):
-        calls.append(kwargs)
+        calls.append((kwargs, conn.in_transaction))
         return real(conn, **kwargs)
 
     monkeypatch.setattr(schema, "require_runtime_schema_generation", spy)
     with sqlite_connection_scope(True):
         with repo._runtime_connection() as conn:
             conn.execute("SELECT 1").fetchone()
-        fresh = list(calls)
+        assert calls == [({"metadata_present": True}, False)]
         with repo._runtime_connection() as conn:
             conn.execute("SELECT 1").fetchone()
-    # 新开连接只由 _runtime_connect 核一次代际；复用缓存连接时每次借用仍重核。
-    assert fresh == [{"metadata_present": True}]
-    assert calls == [{"metadata_present": True}, {}]
+            assert calls == [({"metadata_present": True}, False)]
+            conn.set_trace_callback(trace.append)
+            write = "INSERT INTO metadata VALUES('s1-probe', 'saved')"
+            conn.execute(write)
+            conn.commit()
+        assert calls == [({"metadata_present": True}, False), ({}, True)]
+        header, = [sql for sql in trace if "FROM metadata WHERE key='schema_generation'" in sql]
+        assert trace.index("BEGIN IMMEDIATE") < trace.index(header) < trace.index(write) < trace.index("COMMIT")
+        with repo._runtime_connection() as conn:
+            assert conn.execute("SELECT value FROM metadata WHERE key='s1-probe'").fetchone()[0] == "saved"
+        assert calls == [({"metadata_present": True}, False), ({}, True), ({"metadata_present": None}, False)]
 
 
 def _child_env():
