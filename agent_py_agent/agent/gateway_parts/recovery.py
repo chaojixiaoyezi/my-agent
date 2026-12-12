@@ -1757,6 +1757,8 @@ def _terminal_projection_cursor_unchanged(previous: dict, state: _TerminalProjec
 _TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT = 8192
 _TERMINAL_MARKER_AUDIT_CACHE: dict[str, tuple[tuple, float]] = {}
 _TERMINAL_MARKER_AUDIT_LOCK = threading.Lock()
+# 规范目录不变时也要轮转停放到期和派生文件损坏的复核。只记成功完成的一页。
+_TERMINAL_AUDIT_AFTER: dict[Path, float] = {}
 
 
 # LLM: S5-1c P4：缓存键只用投影目录给出的派生文件（marker、两种展示投影、答复）；canonical不必再stat——审计返回的已确认行
@@ -1818,17 +1820,24 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
         if index.deadline is None or not _retryable_recovery_io(exc):
             raise
         return False
+    with _TERMINAL_MARKER_AUDIT_LOCK:
+        _TERMINAL_AUDIT_AFTER[paths.terminal] = now + _CAPABILITY_CLOSEOUT_RETRY_BASE_SECONDS
+        if len(_TERMINAL_AUDIT_AFTER) > _TERMINAL_CANDIDATES_CACHE_MAX_COUNT:
+            _TERMINAL_AUDIT_AFTER.pop(next(iter(_TERMINAL_AUDIT_AFTER)))
     return True
 
 
-def _recorded_terminal_page(index: RecoveryPendingIndex, *, after: str, limit: int) -> tuple[tuple[str, int], ...]:
+def _recorded_terminal_page(index, directory, *, after, limit, force):
+    with _TERMINAL_MARKER_AUDIT_LOCK:
+        audit_after = _TERMINAL_AUDIT_AFTER.get(directory, 0)
     try:
-        return index.page("terminal", after=after, limit=limit)
+        return index.maintenance_page("terminal", directory, after=after, limit=limit,
+                                      audit_due=force or time.time() >= audit_after)
     except ProjectionReadUnavailableError as exc:
         # 冷启动仍走原刷新初始化/修复，已存在的索引不必先做这一步。
         if exc.reason not in {"projection_file_missing", "projection_permission_repair_required", "schema_unavailable"}:
             raise
-        return ()
+        return (), None
 
 
 def _cache_terminal_candidates(
@@ -1966,8 +1975,14 @@ def _repair_gateway_terminal_projection_page(
     with segment_stage("candidates"):
         try:
             # 限时车道先处理已登记版本；无待核项时，保留发现后同拍处理的路径。
-            pending = _recorded_terminal_page(index, after=after, limit=page_limit) if deadline is not None else ()
-            if not pending:
+            pending, idle_count = (), None
+            if deadline is not None:
+                pending, idle_count = _recorded_terminal_page(
+                    index, paths.terminal, after=after, limit=page_limit, force=full_due,
+                )
+            if idle_count is not None:
+                discovery_pending = False
+            elif not pending:
                 discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
                 if discovery_pending:
                     return _terminal_page_deferred(page_report, deadline)
@@ -2089,7 +2104,7 @@ def _repair_gateway_terminal_projection_page(
     with segment_stage("cursor"):
         try:
             check_io_deadline(deadline)
-            drained, quarantined = index.terminal_work_state()
+            drained, quarantined = index.terminal_work_state() if idle_count is None else (True, idle_count)
             runnable_pending = (discovery_pending or not drained or settlement_pending
                                 or any(not error.get("quarantined") for error in errors))
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:

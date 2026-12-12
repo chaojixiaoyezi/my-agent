@@ -17,6 +17,8 @@ _SQLITE_SHARED_FIRST, _SQLITE_SHARED_SIZE = 0x40000000 + 2, 510
 # S3-2：原为线程本地；线程频繁生灭时新线程的提示必然落空、退回 /dev/fd 全量扫描（负载下约 31.6k 次 fstat/s）。
 _HEADER_FD_HINTS: dict[tuple[int, int], int] = {}
 _HEADER_FD_HINTS_LOCK = threading.Lock()
+# 只记稳定快照前后已核验的冷 WAL 格式，不保留 FD；锁和容量复用库头提示。
+_COLD_WAL_HINTS: dict[tuple, None] = {}
 # 进程内最多记住的库文件 FD 号提示条数；超出时淘汰最早写入的一条。
 _SQLITE_HEADER_FD_HINT_MAX_ENTRIES = 1024
 # S3-2b：新连接的库 FD 候选窗口，从连接打开前的最低空闲 FD 号起往后试几个（并发线程同时开 FD 会把它往后挤）。
@@ -88,6 +90,18 @@ def lowest_free_descriptor() -> int | None:
         return None
     os.close(descriptor)
     return descriptor
+
+
+def cold_wal_hint(version: tuple) -> bool:
+    with _HEADER_FD_HINTS_LOCK:
+        return version in _COLD_WAL_HINTS
+
+
+def remember_cold_wal(version: tuple) -> None:
+    with _HEADER_FD_HINTS_LOCK:
+        if version not in _COLD_WAL_HINTS and len(_COLD_WAL_HINTS) >= _SQLITE_HEADER_FD_HINT_MAX_ENTRIES:
+            _COLD_WAL_HINTS.pop(next(iter(_COLD_WAL_HINTS)))
+        _COLD_WAL_HINTS[version] = None
 
 
 def _remember_header_fd(identity: tuple[int, int], descriptor: int) -> None:

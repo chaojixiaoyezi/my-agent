@@ -405,16 +405,24 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 options = {"cached_statements": 0} if stable_wal_snapshot else {}
                 if generation is not None and generation[0]:
                     # 无侧车时先无 SQL 地核实日志格式。冷 WAL 可保留此连接，回滚日志须由 SQLite 原生协调。
-                    from .sqlite_probe import lowest_free_descriptor
+                    from .sqlite_probe import (
+                        cold_wal_hint,
+                        lowest_free_descriptor,
+                        remember_cold_wal,
+                    )
 
-                    near = lowest_free_descriptor()
+                    # 只复用同一 dev/inode/size/mtime/ctime 的冷 WAL 正证据，仍逐次核实侧车与完整代次。
+                    known_wal = cold_wal_hint(generation[1])
+                    near = None if known_wal else lowest_free_descriptor()
                     probe = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=budget,
                                             factory=_ProjectionSQLiteConnection, **options)
                     try:
-                        cold_wal = _is_cold_wal(path, generation[1][2], near=near)
+                        cold_wal = known_wal or _is_cold_wal(path, generation[1][2], near=near)
                         if cold_wal:
                             immutable_version.append(generation[1])
                         verify_read()
+                        if cold_wal and not known_wal:
+                            remember_cold_wal(generation[1])
                     except BaseException as error:
                         try:
                             probe.close()
