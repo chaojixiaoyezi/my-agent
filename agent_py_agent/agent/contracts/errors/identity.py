@@ -121,7 +121,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "MANAGED_USER_BUSINESS_SCOPE_REQUIRED", "permission",
         RecoveryAction.CHANGE_STRATEGY,
-        "受管本地用户请通过已授权的业务会话提交入口。",
+        "受管本地用户的旧工作区提交入口已退役。本次请求未入队。请联系账号管理员核对提交授权。",
     ),
     error_entry(
         "USER_DISABLED", "permission",
