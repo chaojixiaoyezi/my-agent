@@ -273,7 +273,7 @@ def test_r2_sdk_preload_does_not_eagerly_import_engine():
     from pathlib import Path
     code = '''import sys
 sys.path.insert(0, ROOT)
-import agent_py_agent.runtime_sdk
+import agent_py_agent.agent.workflows.runtime_sdk
 assert 'agent_py_agent.agent.workflows.engine' not in sys.modules
 assert 'agent_py_agent.agent.workflows.script_runner' not in sys.modules
 assert 'agent_py_agent.agent.runtime_errors' not in sys.modules

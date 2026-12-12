@@ -78,7 +78,7 @@ class DrawerSecretGuard:
                 )
                 # 密码控件允许非空的纯空白值，抽屉也必须检查其原文和编码。
                 variants = credential_echo_variants(values, include_whitespace=True)
-                patterns = tuple(value.encode() for value in (*variants, *capture.get('datasource_variants', ())))
+                patterns = tuple(value.encode() for value in variants)
                 if patterns:
                     self._scan(self.drawer_fd, (), patterns)
         except OSError as exc:
