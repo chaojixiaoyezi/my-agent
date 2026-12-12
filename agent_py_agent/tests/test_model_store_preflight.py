@@ -150,7 +150,10 @@ def test_no_deadline_uses_default_budget(store):
     recovery_guard.RuntimeDatabaseRecoveryRequired("timeout"),
 ])
 def test_local_error_never_retries_provider(error):
-    from agent_py_agent.agent.contracts.provider_error_classifier import ProviderFailureReason, classify_provider_error
+    from agent_py_agent.agent.contracts.provider_error_classifier import (
+        ProviderFailureReason,
+        classify_provider_error,
+    )
 
     result = classify_provider_error(error)
     assert result.reason is ProviderFailureReason.UNKNOWN and not result.retryable
@@ -159,7 +162,10 @@ def test_local_error_never_retries_provider(error):
 
 
 def test_exhaustion_explains_local_pressure(store, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message, gateway_im_error_message
+    from agent_py_agent.agent.gateway_parts.request_errors import (
+        gateway_client_error_message,
+        gateway_im_error_message,
+    )
     from agent_py_agent.agent.runtime_errors import fallback_error_code
     from agent_py_agent.agent.settings.runtime_guard_config import RuntimeGuardPolicy
 
@@ -175,7 +181,10 @@ def test_exhaustion_explains_local_pressure(store, monkeypatch):
 
 
 def test_runner_reads_and_loads_before_slot(store):
-    from agent_py_agent.agent.runtime_context import restore_current_subagent_context, set_current_subagent_context
+    from agent_py_agent.agent.runtime_context import (
+        restore_current_subagent_context,
+        set_current_subagent_context,
+    )
 
     def status(run_id, attempt_id):
         store.read("status")
@@ -200,3 +209,54 @@ def test_runner_reads_and_loads_before_slot(store):
     assert store.call(runner).text == "ok"
     assert store.now >= 2 and store.reads[-1] == ("load", 0)
     assert len(store.sent) == 2 and not any(count for _, count in store.reads)
+
+
+def test_runner_stopped_before_slot_records_skip(store):
+    def stopped():
+        raise InterruptedError("stopped")
+
+    with pytest.raises(InterruptedError):
+        store.call(stopped)
+    assert not store.sent and store.events == [("call", main.MODEL_CALL_SUBMISSION_SKIPPED_EVENT)]
+
+
+def test_interruptible_queue_stops_without_acquiring(store, monkeypatch):
+    limiter = hot_path._limiter()
+    waits = []
+
+    def wait_for(predicate, timeout):
+        waits.append(timeout)
+        interrupt.set_interrupt(True)
+        return False
+
+    monkeypatch.setattr(limiter._condition, "wait_for", wait_for)
+    with limiter.slot(), pytest.raises(InterruptedError), operations.model_transport_scope(store.agent, "attempt") as check:
+        with hot_path.global_llm_admission_slot(after_wait=check):
+            pytest.fail("unexpected admission")
+    assert len(waits) == 1 and waits[0] <= 0.1
+    assert limiter.in_flight() == 0
+
+
+def test_runner_rechecks_after_queue_before_admission(store, monkeypatch):
+    original = hot_path.global_llm_admission_slot
+
+    @contextmanager
+    def queued(*, after_wait):
+        after_wait()
+        with original():
+            yield
+
+    monkeypatch.setattr(hot_path, "global_llm_admission_slot", queued)
+    assert store.call(lambda: store.read("runner")).text == "ok"
+    assert store.reads == [("runner", 0), ("runner", 0)]
+    assert store.sent == [(0, 1)]
+
+
+def test_runner_interruption_after_invocation_is_not_a_skip(store, monkeypatch):
+    def interrupted(prompt, **kwargs):
+        raise InterruptedError("interrupted during echo")
+
+    monkeypatch.setattr(store, "generate", interrupted)
+    with pytest.raises(InterruptedError):
+        store.call(lambda: store.read("runner"))
+    assert store.reads == [("runner", 0)] and not store.events

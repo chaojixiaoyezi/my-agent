@@ -420,7 +420,7 @@ def _invoke_auxiliary_generate(
         with (sqlite_connection_scope(enabled=False),
               model_transport_scope(request.agent, getattr(request, "attempt_id", ""),
                                     remaining=call.timeouts.total_deadline_seconds) as verify,
-              global_llm_admission_slot(**({"after_wait": verify} if verify else {})),
+              global_llm_admission_slot(after_wait=verify or raise_if_cancelled),
               owner_model_activity_scope(request.agent)):
             if is_interrupted():
                 raise InterruptedError("原执行轮已被停止，模型请求未发送。")

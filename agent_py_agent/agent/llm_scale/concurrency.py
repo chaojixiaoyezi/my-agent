@@ -42,12 +42,15 @@ class ConcurrencyLimiter:
                     self._in_flight += 1
                     break
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-                if available <= 0 or not self._condition.wait_for(lambda: self._in_flight < available, remaining):
+                if available <= 0:
                     raise ConcurrencyTimeout(f"等不到并发槽(上限 {self._max},等待 {timeout}s 超时)")
                 if after_wait is None:
+                    if not self._condition.wait_for(lambda: self._in_flight < available, remaining):
+                        raise ConcurrencyTimeout(f"等不到并发槽(上限 {self._max},等待 {timeout}s 超时)")
                     self._in_flight += 1
                     break
             # 唤醒不是占用；复核期间不持条件锁或名额。若被抢先，按原期限再等。
+            self._wait_for_recheck(available, deadline, timeout)
             after_wait()
         try:
             yield
@@ -55,6 +58,23 @@ class ConcurrencyLimiter:
             with self._condition:
                 self._in_flight -= 1
                 self._condition.notify_all()
+
+    def _wait_for_recheck(self, available, deadline, timeout):
+        from ..common.cancellation import raise_if_cancelled
+        from ..concurrency.interrupt import is_interrupted
+
+        while True:
+            # 只在有空位时重读持久状态；轮询仅查本地停止，不在条件锁内执行外部回调。
+            if is_interrupted():
+                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+            raise_if_cancelled()
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise ConcurrencyTimeout(f"等不到并发槽(上限 {self._max},等待 {timeout}s 超时)")
+            with self._condition:
+                interval = 0.1 if remaining is None else min(0.1, remaining)
+                if self._condition.wait_for(lambda: self._in_flight < available, interval):
+                    return
 
     # LLM: 统计读同一准入计数，不推导线程数或形成第二容量权威。
     # 函数用途: 返回当前确实持有名额的调用数。

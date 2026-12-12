@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -1965,6 +1966,37 @@ def _generate_backend_response(
         backend.request_timeout = original
 
 
+@contextmanager
+def _model_generation_admission(state, profile_wait):
+    """登记停止身份和复核原执行权在槽外；只有进入成功才交给实际调用记账。"""
+    admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
+    preflight_wait = profile_wait
+    fence = state.liveness._stop_fence
+    if fence is not None and fence[1] is not None:
+        wall_remaining = max(0.0, fence[1] - time.monotonic())
+        preflight_wait = min(wall_remaining, profile_wait) if profile_wait is not None else wall_remaining
+    runner = state.liveness._runner_admission is not None
+
+    def verify_runner(deadline):
+        if not state.liveness.run_if_current(lambda: None, deadline=deadline):
+            _raise_abandoned_before_send(state)
+
+    admitted = False
+    try:
+        with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
+                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait) as verify,
+              hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
+              owner_model_activity_scope(state.agent)):
+            admitted = True
+            yield runner
+    except InterruptedError:
+        # 注册本身或等槽期间就可能收到停止；进入之后仍由原发送边界处理。
+        if runner and not admitted:
+            state.liveness.runner_admission_failed = True
+            state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
+        raise
+
+
 # LLM: 原observer/并发槽内核对宿主最终请求，再提交child/guidance；发送前拒绝HTTP为零，网络开始后不跨模型重发；owner占用随实际worker退出释放。
 # 函数用途: 调用真实模型后端，记录物理尝试、耗时、并发与费用；排队事件只交当前用户显示。
 def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState):
@@ -2001,22 +2033,7 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         components_unavailable_reason=_prompt_components_unavailable_reason(prompt),
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
-        admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
-        preflight_wait = profile_wait
-        fence = state.liveness._stop_fence
-        if fence is not None and fence[1] is not None:
-            wall_remaining = max(0.0, fence[1] - time.monotonic())
-            preflight_wait = min(wall_remaining, profile_wait) if profile_wait is not None else wall_remaining
-        runner = state.liveness._runner_admission is not None
-
-        def verify_runner(deadline):
-            if not state.liveness.run_if_current(lambda: None, deadline=deadline):
-                _raise_abandoned_before_send(state)
-
-        with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
-                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait) as verify,
-              hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
-              owner_model_activity_scope(state.agent)):
+        with _model_generation_admission(state, profile_wait) as runner:
             llm_inflight(1)
             try:
                 if is_interrupted():
