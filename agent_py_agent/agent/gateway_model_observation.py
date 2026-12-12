@@ -12,7 +12,7 @@ from functools import partial
 from types import SimpleNamespace
 
 from .backends.decision_protocol import decision_json
-from .backends.errors import ProviderTransientError
+from .backends.errors import ProviderTimeoutError, ProviderTransientError
 from .backends.provider_backoff import (
     current_provider_retry_scope,
     provider_gateway_retry_active,
@@ -603,7 +603,7 @@ class ForegroundSupply:
                 self.alternate = _supply_public_name(config, "备用模型")
                 self.prefix = f"这个会话原来用的模型（{self.original}）现在连不上，这次先用 {self.alternate} 回答你。"
                 return
-        except ProviderTransientError as exc:
+        except (ProviderTransientError, ProviderTimeoutError) as exc:
             if not is_supply_outage(exc):
                 raise
         except InterruptedError:
