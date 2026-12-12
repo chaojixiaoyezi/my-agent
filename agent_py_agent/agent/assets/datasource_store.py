@@ -21,9 +21,10 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from ..common.json_io import locked_json_path
+from ..common.log_redaction import credential_echo_variants
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _supports_dir_fd,
@@ -231,16 +232,20 @@ def secret_values(value):
 # LLM: 不修改输入，字典键与数值秘密同样清洗；所有长短字符串与数值均直接匹配替换，无键名豁免。
 # 函数用途: 将实际秘密值从结果对象、数值字段或文本中替换。
 def redact_datasource_values(value, secrets):
+    return redact_known_values(value, credential_echo_variants(secrets, include_whitespace=True))
+
+
+def redact_known_values(value, variants):
+    """同一份已展开的变体用于整棵结果树，避免每个键和值重复编码。"""
     if isinstance(value, str):
-        variants = {v for s in secrets for v in (s, quote(s, safe=''), json.dumps(s, ensure_ascii=True)[1:-1]) if v}
-        for item in sorted(variants, key=len, reverse=True):
+        for item in variants:
             value = value.replace(item, '<redacted>')
         return value
     if isinstance(value, dict):
-        return {redact_datasource_values(k, secrets): redact_datasource_values(v, secrets) for k, v in value.items()}
+        return {redact_known_values(k, variants): redact_known_values(v, variants) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
-        return [redact_datasource_values(v, secrets) for v in value]
-    if type(value) in (int, float) and str(value) in secrets:
+        return [redact_known_values(v, variants) for v in value]
+    if type(value) in (int, float) and str(value) in variants:
         return '<redacted>'
     return value
 
