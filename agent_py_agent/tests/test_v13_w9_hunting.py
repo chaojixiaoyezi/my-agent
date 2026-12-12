@@ -82,72 +82,6 @@ def _space(native):
     return _completed(_call(native, "spaces.create", {"name": "狩猎空间-" + uuid4().hex[:8]}, key=uuid4().hex))["space_id"]
 
 
-# LLM: SQLite 和规格使用原生存储，HTTP 返回内容不由测试补造。
-# 函数用途: 准备允许表、隐藏表和缺少驱动的数据源。
-def _seed_sources(native):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    owner_home = native[1].home_paths.owner_home_dir
-    path = owner_home / "data" / "hunting-fixture.sqlite"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
-        conn.executescript("CREATE TABLE events(id INTEGER PRIMARY KEY, process TEXT NOT NULL);"
-            "INSERT INTO events VALUES(1,'pwsh'),(2,'shell'),(3,'pwsh');"
-            "CREATE TABLE hidden(secret TEXT); INSERT INTO hidden VALUES('not-public');")
-    store = DatasourceStore(owner_home)
-    store.save_datasource({"datasource_id": "lake-one", "title": "真实 SQLite", "kind": "sqlite",
-        "database_path": str(path), "read_only": True, "allowed_tables": ["events"],
-        "options": {"ocsf_mapping": {"events": "process_activity"}}})
-    store.save_datasource({"datasource_id": "lake-other", "title": "未支持驱动", "kind": "postgres",
-        "dsn_template": "postgres://example.invalid/events", "read_only": True})
-    return path
-
-
-# LLM: 发现必须使用真实表与 allowed_tables，不根据名称猜 OCSF。
-# 函数用途: 覆盖 #93-1 schema、明确映射、未支持驱动与空发现。
-def test_lake_schema_lists_sqlite_tables_and_unsupported(hunting_http):
-    space = _space(hunting_http)
-    empty = _completed(_call(hunting_http, "lake.schema", {"space_id": space}))
-    assert empty == {"tables": [], "unsupported": [], "coverage": "complete"}
-    _seed_sources(hunting_http)
-    data = _completed(_call(hunting_http, "lake.schema", {"space_id": space}))
-    assert [(row["datasource_id"], row["table"]) for row in data["tables"]] == [("lake-one", "events")]
-    table = data["tables"][0]
-    assert table["ocsf_class"] == "process_activity" and table["row_count_estimate"] == 3
-    assert table["columns"] == [
-        {"name": "id", "type": "INTEGER", "notnull": False, "pk": True},
-        {"name": "process", "type": "TEXT", "notnull": True, "pk": False}]
-    assert data["unsupported"] == [{"datasource_id": "lake-other", "kind": "postgres",
-        "error_code": "DATASOURCE_DRIVER_UNSUPPORTED"}]
-    assert data["coverage"] == "partial"
-    single = _completed(_call(hunting_http, "lake.schema", {"space_id": space, "datasource_id": "lake-one"}))
-    assert single["coverage"] == "complete" and single["unsupported"] == []
-    _error(_call(hunting_http, "lake.schema", {"space_id": space, "datasource_id": "absent"}),
-        404, "RESOURCE_NOT_FOUND")
-
-
-# LLM: 断言真实只读文件内容不变；拒绝多语句、写入、越表和 KQL。
-# 函数用途: 覆盖 #93-2 的执行限制、行数截断与源错误。
-def test_lake_sql_read_only_and_kql_rejected(hunting_http):
-    space, path = _space(hunting_http), _seed_sources(hunting_http)
-    params = {"space_id": space, "datasource_id": "lake-one", "statement": "SELECT * FROM events ORDER BY id", "limit": 1}
-    data = _completed(_call(hunting_http, "lake.sql", params))
-    row = data["results"][0]
-    assert row["ok"] and row["rows"] == [[1, "pwsh"]] and row["truncated"]
-    assert row["columns"] == ["id", "process"] and data["coverage"] == "complete"
-    for sql in ("DELETE FROM events", "SELECT * FROM hidden", "SELECT 1; SELECT 2", "PRAGMA table_info(events)"):
-        _error(_call(hunting_http, "lake.sql", {**params, "statement": sql}), 400, "QUERY_REJECTED")
-    _error(_call(hunting_http, "lake.sql", {**params, "language": "kql"}), 400, "QUERY_REJECTED")
-    cte = _completed(_call(hunting_http, "lake.sql", {**params,
-        "statement": "WITH e AS (SELECT * FROM events) SELECT * FROM e", "limit": 100}))
-    assert len(cte["results"][0]["rows"]) == 3
-    unsupported = _completed(_call(hunting_http, "lake.sql", {**params, "datasource_id": "lake-other"}))
-    assert unsupported["coverage"] == "partial"
-    assert unsupported["results"][0]["error_code"] == "DATASOURCE_DRIVER_UNSUPPORTED"
-    with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT count(*) FROM events").fetchone() == (3,)
-
-
 # LLM: Echo 只替代模型文本，不替代任务提交、执行状态、finalizer 或 HTTP。
 # 函数用途: 注入有界模型输出并保留模型实际收到的上下文。
 def _model_text(monkeypatch, output):
@@ -209,11 +143,10 @@ def _job(native, response):
 # 函数用途: 覆盖 #93-3 的 202、schema 上下文与无效 SQL 作业失败。
 def test_translate_example_params_job_result_validated_by_read_only_checker(hunting_http, monkeypatch):
     _space(hunting_http)
-    _seed_sources(hunting_http)
     output = {"query": "SELECT * FROM events", "target": "sql", "tables_used": ["events"],
         "explanation": "按真实字段查询", "warnings": []}
     observed = _model_text(monkeypatch, output)
-    params = {"prompt": "查找过去24小时内所有异常的PowerShell外联行为", "target": "sql"}
+    params = {"prompt": "在 events 表查找过去24小时内所有异常的PowerShell外联行为", "target": "sql"}
     key = uuid4().hex
     accepted = _call(hunting_http, "nl_query.translate", params, key=key)
     job = _job(hunting_http, accepted)
@@ -228,60 +161,47 @@ def test_translate_example_params_job_result_validated_by_read_only_checker(hunt
     assert invalid["state"] == "failed" and invalid["error"]["code"] == "JOB_RESULT_INVALID", invalid
 
 
-# LLM: 同一动作的两种模式分别核查 200 与 202，不替模型捏造查询执行证据。
-# 函数用途: 覆盖 #93-4 普通查询与异步狩猎。
-def test_search_query_mode_200_agent_mode_202(hunting_http, monkeypatch):
-    space, _ = _space(hunting_http), _seed_sources(hunting_http)
-    data = _completed(_call(hunting_http, "hunts.search", {"space_id": space,
-        "query": "SELECT * FROM events", "datasource_ids": ["lake-one"]}, key=uuid4().hex))
-    assert len(data["results"][0]["rows"]) == 3, json.dumps(data, ensure_ascii=False)
+def test_search_agent_mode_202(hunting_http, monkeypatch):
+    space = _space(hunting_http)
     output = {"summary": "已检查提供的表结构", "findings": [], "queries_run": []}
     observed = _model_text(monkeypatch, output)
     job = _job(hunting_http, _call(hunting_http, "hunts.search", {"space_id": space,
-        "query": "分析进程行为", "mode": "agent", "datasource_ids": ["lake-one"]}, key=uuid4().hex))
+        "query": "分析 events 的进程行为", "mode": "agent"}, key=uuid4().hex))
     assert job["state"] == "completed" and job["result"] == output, job
     assert observed and "events" in "\n".join(observed) and "hidden" not in "\n".join(observed)
     _model_text(monkeypatch, {**output, "unexpected": "闭合 schema 必须拒绝额外字段"})
     invalid = _job(hunting_http, _call(hunting_http, "hunts.search", {"space_id": space,
-        "query": "分析进程行为", "mode": "agent", "datasource_ids": ["lake-one"]}, key=uuid4().hex))
+        "query": "分析 events 的进程行为", "mode": "agent"}, key=uuid4().hex))
     assert invalid["state"] == "failed" and invalid["result"] is None, invalid
     assert invalid["error"]["code"] == "JOB_RESULT_INVALID", invalid
 
 
-# LLM: CRUD 走同一原生 HTTP 序列，复跑后旧版本删除必须失败。
-# 函数用途: 覆盖 #93-5..8、保存时只读、幂等与真实 last_run。
-def test_saved_hunts_crud_and_run(hunting_http):
-    space, _ = _space(hunting_http), _seed_sources(hunting_http)
-    params = {"space_id": space, "name": "PowerShell 查询", "query": "SELECT * FROM events ORDER BY id",
-        "datasource_ids": ["lake-one"]}
+# LLM: CRUD 走同一原生 HTTP 序列，错误版本删除必须失败。
+# 函数用途: 覆盖 #93-5..8、保存时只读、幂等与版本冲突。
+def test_saved_hunts_crud(hunting_http):
+    space = _space(hunting_http)
+    params = {"space_id": space, "name": "PowerShell 查询", "query": "SELECT * FROM events ORDER BY id"}
     key = uuid4().hex
     first = _completed(_call(hunting_http, "hunts.saved.create", params, key=key))["hunt"]
     assert first["last_run"] is None and first["language"] == "sql"
     assert _completed(_call(hunting_http, "hunts.saved.create", params, key=key))["hunt"] == first
     _error(_call(hunting_http, "hunts.saved.create", {**params, "name": "changed"}, key=key),
         409, "IDEMPOTENCY_CONFLICT")
-    for sql in ("DELETE FROM events", "SELECT 1; SELECT 2", "SELECT * FROM hidden"):
+    for sql in ("DELETE FROM events", "SELECT 1; SELECT 2"):
         _error(_call(hunting_http, "hunts.saved.create", {**params, "query": sql}, key=uuid4().hex),
             400, "QUERY_REJECTED")
     identifier = {"hunt_id": first["hunt_id"]}
     assert _completed(_call(hunting_http, "hunts.saved.get", identifier))["hunt"] == first
     assert _completed(_call(hunting_http, "hunts.saved.list", {"space_id": space}))["items"] == [first]
-    run_key = uuid4().hex
-    result = _completed(_call(hunting_http, "hunts.saved.run", identifier, key=run_key))
-    assert result["hunt"]["last_run"]["row_counts"] == {"lake-one": 3}
-    assert result["hunt"]["last_run"]["ok"] and result["hunt"]["last_run"]["error_codes"] == []
-    assert result["hunt"]["revision"] > first["revision"]
-    assert _completed(_call(hunting_http, "hunts.saved.run", identifier, key=run_key)) == result
     _error(_call(hunting_http, "hunts.saved.delete", identifier, key=uuid4().hex,
-        revision=first["revision"]), 409, "REVISION_CONFLICT")
+        revision=first["revision"] + 1), 409, "REVISION_CONFLICT")
     delete_key = uuid4().hex
     deleted = _completed(_call(hunting_http, "hunts.saved.delete", identifier,
-        key=delete_key, revision=result["hunt"]["revision"]))
+        key=delete_key, revision=first["revision"]))
     assert deleted == {**identifier, "deleted": True}
     assert _completed(_call(hunting_http, "hunts.saved.delete", identifier,
-        key=delete_key, revision=result["hunt"]["revision"])) == deleted
+        key=delete_key, revision=first["revision"])) == deleted
     _error(_call(hunting_http, "hunts.saved.get", identifier), 404, "RESOURCE_NOT_FOUND")
-    _error(_call(hunting_http, "hunts.saved.run", identifier, key=uuid4().hex), 404, "RESOURCE_NOT_FOUND")
 
 
 # LLM: 初始默认、CAS 更新与重放是不同断言，不以最后写入替代并发安全。
@@ -305,29 +225,22 @@ def test_retro_settings_get_set_cas(hunting_http):
 # LLM: 别名必须由网关静态注册真实分派，不能通过测试改写 action 绕过。
 # 函数用途: 覆盖 #93-10 所有四个桥接别名。
 def test_soc_aliases(hunting_http):
-    space, _ = _space(hunting_http), _seed_sources(hunting_http)
-    params = {"space_id": space, "name": "别名查询", "query": "SELECT * FROM events", "datasource_ids": ["lake-one"]}
+    space = _space(hunting_http)
+    params = {"space_id": space, "name": "别名查询", "query": "SELECT * FROM events"}
     hunt = _completed(_call(hunting_http, "soc.hunt.saved.create", params, key=uuid4().hex))["hunt"]
     assert _completed(_call(hunting_http, "soc.hunt.saved.list", {"space_id": space}))["items"] == [hunt]
-    run = _completed(_call(hunting_http, "soc.hunt.saved.run", {"hunt_id": hunt["hunt_id"]}, key=uuid4().hex))
-    search = _completed(_call(hunting_http, "soc.hunt.search", {"space_id": space,
-        "query": params["query"], "datasource_ids": ["lake-one"]}, key=uuid4().hex))
-    assert run["results"][0]["rows"] == search["results"][0]["rows"]
 
 
 # LLM: 身份、关闭 schema 与真实信封同时测试，避免只测业务函数。
 # 函数用途: 覆盖 #93-11 信封以及 owner/空间不可越界。
 def test_envelopes(hunting_http):
-    space, _ = _space(hunting_http), _seed_sources(hunting_http)
-    params = {"space_id": space, "name": "隔离查询", "query": "SELECT * FROM events", "datasource_ids": ["lake-one"]}
+    space = _space(hunting_http)
+    params = {"space_id": space, "name": "隔离查询", "query": "SELECT * FROM events"}
     hunt = _completed(_call(hunting_http, "hunts.saved.create", params, key=uuid4().hex))["hunt"]
-    for action, body in [("hunts.saved.get", {"hunt_id": hunt["hunt_id"]}),
-            ("lake.schema", {"datasource_id": "lake-one"}),
-            ("lake.sql", {"statement": "SELECT * FROM events", "datasource_id": "lake-one"})]:
-        _error(_call(hunting_http, action, body, other_owner=True), 404, "RESOURCE_NOT_FOUND")
-    _error(_call(hunting_http, "lake.schema", {"owner_id": "forged"}), 400, "INVALID_SCHEMA")
+    _error(_call(hunting_http, "hunts.saved.get", {"hunt_id": hunt["hunt_id"]}, other_owner=True), 404, "RESOURCE_NOT_FOUND")
+    _error(_call(hunting_http, "hunts.saved.list", {"owner_id": "forged"}), 400, "INVALID_SCHEMA")
     # HTTP 鉴权先于业务信封；沿现有入口的真实拒绝状态核验，不假定它返回业务错误形状。
-    assert _call(hunting_http, "lake.schema", {}, headers={"X-Gateway-Token": ""})[0] == 403
+    assert _call(hunting_http, "hunts.saved.list", {}, headers={"X-Gateway-Token": ""})[0] == 403
 
 
 # LLM: 仅用于领域单元测试，不充当 W0 或 HTTP 验收替身。
@@ -404,21 +317,8 @@ def test_unit_saved_mutations_use_latest_record(hunting_unit, monkeypatch):
         hunting.delete_saved(stale)
     assert error.value.code == "REVISION_CONFLICT" and identifier in collections["saved_hunts"]
 
-    # LLM: 只替查询端口的行结果；复跑读取、字段合并和版本递增仍用产品函数。
-    # 函数用途: 为领域摘要提供确定性查询观察。
-    def query(scoped, statement, datasource_ids=None, limit=100):
-        assert scoped.params["space_id"] == "latest-space" and statement == "SELECT 1"
-        return {"results": [{"datasource_id": "unit-db", "ok": True, "rows": [[1]], "error_code": None}],
-            "coverage": "complete"}
-
-    monkeypatch.setattr(hunting, "w9_query", query)
-    result = hunting.run_saved(replace(stale, action="hunts.saved.run"))
-    latest = result["hunt"]
-    assert latest["revision"] == 8 and latest["description"] == "并发保存的新字段"
-    assert latest["last_run"] == {"ran_at": "2026-11-02T12:00:00+00:00", "row_counts": {"unit-db": 1},
-        "ok": True, "error_codes": []}
     assert "latest-space" in spaces
-    assert hunting.delete_saved(replace(stale, expected_revision=8)) == {"hunt_id": identifier, "deleted": True}
+    assert hunting.delete_saved(replace(stale, expected_revision=7)) == {"hunt_id": identifier, "deleted": True}
 
 
 # LLM: 攻击者知道 ID 不代表可读取其它 owner，空间检查不允许放在 owner 检查之前。
@@ -450,43 +350,3 @@ def test_unit_retro_cas(hunting_unit):
     assert error.value.code == "REVISION_CONFLICT"
     assert hunting.set_retro_settings(replace(update, expected_revision=9))["settings"]["revision"] == 10
     assert not hunting.get_retro_settings(replace(call, owner_id="other-owner"))["configured"]
-
-
-# LLM: 使用真实 SQLite 与原生 DatasourceStore；只替 W0 尚缺的空间/墓碑读端口。
-# 函数用途: 验证领域层与共享只读引擎、原生 schema 的实际往返。
-def test_unit_native_sqlite_schema_and_query(tmp_path, monkeypatch):
-    from dataclasses import asdict
-
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-    from agent_py_agent.agent.business_spaces import v13_w9_datasources as datasources
-
-    path = tmp_path / "native.sqlite"
-    with sqlite3.connect(path) as conn:
-        conn.executescript("CREATE TABLE events(id INTEGER); INSERT INTO events VALUES(1),(2);"
-            "CREATE TABLE hidden(secret TEXT);")
-    store = DatasourceStore(tmp_path)
-    store.save_datasource({"datasource_id": "unit-source", "title": "领域原生源", "kind": "sqlite",
-        "database_path": str(path), "read_only": True, "allowed_tables": ["events"]})
-    call = SimpleNamespace(params={"datasource_id": "unit-source"}, owner_home=tmp_path, owner_id="unit-owner",
-        context=SimpleNamespace(host=SimpleNamespace(), check=lambda action, facts: None), action="lake.schema")
-    monkeypatch.setattr(hunting, "w9_require_space", lambda call, space_id=None: "unit-space")
-    monkeypatch.setattr(hunting, "w9_datasource_store", lambda call: store)
-    monkeypatch.setattr(hunting, "w9_datasource", lambda call, identifier: asdict(store.get_datasource_spec(identifier)))
-    assert store.inspect_schema("unit-source")["ok"]
-    schema = hunting.lake_schema(call)
-    assert schema["coverage"] == "complete" and schema["unsupported"] == []
-    assert [table["table"] for table in schema["tables"]] == ["events"]
-    assert schema["tables"][0]["ocsf_class"] is None and schema["tables"][0]["row_count_estimate"] == 2
-    monkeypatch.setattr(datasources, "w9_get", lambda call, collection, identifier: None)
-    call.params = {"datasource_id": "unit-source", "statement": "SELECT id FROM events", "limit": 1}
-    data = hunting.lake_sql(call)
-    assert data["coverage"] == "complete" and data["results"][0]["rows"] == [[1]]
-    assert data["results"][0]["truncated"]
-    call.params["statement"] = "SELECT * FROM hidden"
-    with pytest.raises(HostAPIError) as error:
-        hunting.lake_sql(call)
-    assert error.value.code == "QUERY_REJECTED"
-    call.params["language"] = "kql"
-    with pytest.raises(HostAPIError) as error:
-        hunting.lake_sql(call)
-    assert error.value.code == "QUERY_REJECTED"

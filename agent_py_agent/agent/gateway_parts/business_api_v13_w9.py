@@ -169,34 +169,6 @@ V13_DEFS = {
             "last_used_at": {"$ref": "#/$defs/Timestamp"},
         }
     ),
-    "V13LakeColumn": closed(
-        {
-            "name": text(256, minimum=1),
-            "type": text(64, minimum=1),
-            "notnull": {"type": "boolean"},
-            "pk": {"type": "boolean"},
-        }
-    ),
-    "V13LakeTable": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "table": text(256, minimum=1),
-            "ocsf_class": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-            "columns": {
-                "type": "array",
-                "items": {"$ref": "#/$defs/V13LakeColumn"},
-                "maxItems": 500,
-            },
-            "row_count_estimate": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
-        }
-    ),
-    "V13LakeUnsupported": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "kind": text(64, minimum=1),
-            "error_code": text(128, minimum=1),
-        }
-    ),
     "V13LastTest": closed(
         {
             "ok": {"type": "boolean"},
@@ -251,25 +223,6 @@ V13_DEFS = {
             "signature": text(256, minimum=1),
         }
     ),
-    "V13QueryResult": closed(
-        {
-            "datasource_id": {"$ref": "#/$defs/Id"},
-            "ok": {"type": "boolean"},
-            "columns": {"type": "array", "items": text(256, minimum=1), "maxItems": 500},
-            "rows": {
-                "type": "array",
-                "items": {
-                    "type": "array",
-                    "items": {"$ref": "#/$defs/JsonScalar"},
-                    "maxItems": 500,
-                },
-                "maxItems": 1000,
-            },
-            "truncated": {"type": "boolean"},
-            "error_code": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-            "latency_ms": {"type": "number"},
-        }
-    ),
     "V13SavedHunt": closed(
         {
             "hunt_id": {"$ref": "#/$defs/Id"},
@@ -278,7 +231,6 @@ V13_DEFS = {
             "description": text(4000),
             "query": text(20000),
             "language": {"type": "string", "enum": ["sql"]},
-            "datasource_ids": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "maxItems": 20},
             "created_by": text(128, minimum=1),
             "last_run": {"anyOf": [{"$ref": "#/$defs/JsonObject"}, {"type": "null"}]},
             "revision": {"type": "integer", "minimum": 0},
@@ -443,25 +395,6 @@ V13_ACTIONS = (
             }
         ),
         handler=datasources.fleet_health, ready=business_store_ready,
-    ),
-    V13Action(
-        name='datasources.query',
-        effect='read',
-        params_schema={'type': 'object',
- 'properties': {'space_id': {'$ref': '#/$defs/Id'},
-                'statement': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'language': {'type': 'string', 'enum': ['sql']},
-                'datasource_ids': {'type': 'array', 'items': {'$ref': '#/$defs/Id'}, 'maxItems': 20},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}},
- 'required': ['statement'],
- 'additionalProperties': False},
-        result_schema=closed(
-            {
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=datasources.query, ready=business_store_ready,
     ),
     V13Action(
         name='inbox.templates.list',
@@ -662,51 +595,12 @@ V13_ACTIONS = (
         idempotency_required=True,
     ),
     V13Action(
-        name='lake.schema',
-        effect='read',
-        params_schema=closed(
-            {}, {"space_id": {"$ref": "#/$defs/Id"}, "datasource_id": {"$ref": "#/$defs/Id"}}
-        ),
-        result_schema=closed(
-            {
-                "tables": {"type": "array", "items": {"$ref": "#/$defs/V13LakeTable"}, "maxItems": 2000},
-                "unsupported": {
-                    "type": "array",
-                    "items": {"$ref": "#/$defs/V13LakeUnsupported"},
-                    "maxItems": 500,
-                },
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.lake_schema, ready=business_store_ready,
-    ),
-    V13Action(
-        name='lake.sql',
-        effect='read',
-        params_schema={'type': 'object',
- 'properties': {'space_id': {'$ref': '#/$defs/Id'},
-                'statement': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'language': {'type': 'string', 'enum': ['sql', 'kql']},
-                'datasource_id': {'$ref': '#/$defs/Id'},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}},
- 'required': ['statement'],
- 'additionalProperties': False},
-        result_schema=closed(
-            {
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.lake_sql, ready=business_store_ready,
-    ),
-    V13Action(
         name='nl_query.translate',
         effect='execute',
         params_schema={'type': 'object',
  'properties': {'space_id': {'$ref': '#/$defs/Id'},
                 'prompt': {'type': 'string', 'minLength': 0, 'maxLength': 4000},
-                'target': {'type': 'string', 'enum': ['sql', 'sigma', 'kql']},
-                'datasource_id': {'$ref': '#/$defs/Id'}},
+                'target': {'type': 'string', 'enum': ['sql', 'sigma', 'kql']}},
  'required': ['prompt', 'target'],
  'additionalProperties': False},
         result_schema=closed({"job_id": {"$ref": "#/$defs/Id"}}),
@@ -727,18 +621,10 @@ V13_ACTIONS = (
         params_schema={'type': 'object',
  'properties': {'space_id': {'$ref': '#/$defs/Id'},
                 'query': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'mode': {'type': 'string', 'enum': ['query', 'agent']},
-                'language': {'type': 'string', 'enum': ['sql']},
-                'datasource_ids': {'type': 'array', 'items': {'$ref': '#/$defs/Id'}, 'maxItems': 20},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}},
- 'required': ['query'],
+                'mode': {'const': 'agent'}},
+ 'required': ['query', 'mode'],
  'additionalProperties': False},
-        result_schema=closed(
-            {
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=closed({"job_id": {"$ref": "#/$defs/Id"}}),
         accepted_result_schema=closed(
             {
                 "state": {"const": "accepted"},
@@ -781,8 +667,7 @@ V13_ACTIONS = (
                 'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                 'description': {'type': 'string', 'minLength': 0, 'maxLength': 4000},
                 'query': {'type': 'string', 'minLength': 0, 'maxLength': 20000},
-                'language': {'type': 'string', 'enum': ['sql']},
-                'datasource_ids': {'type': 'array', 'items': {'$ref': '#/$defs/Id'}, 'maxItems': 20}},
+                'language': {'type': 'string', 'enum': ['sql']}},
  'required': ['name', 'query'],
  'additionalProperties': False},
         result_schema=closed({"hunt": {"$ref": "#/$defs/V13SavedHunt"}}),
@@ -797,24 +682,6 @@ V13_ACTIONS = (
         result_schema=closed({"hunt_id": {"$ref": "#/$defs/Id"}, "deleted": {"type": "boolean"}}),
         handler=hunting.delete_saved, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
-    ),
-    V13Action(
-        name='hunts.saved.run',
-        effect='execute',
-        params_schema=closed(
-            {"hunt_id": {"$ref": "#/$defs/Id"}},
-            {"limit": {"type": "integer", "minimum": 1, "maximum": 1000}},
-        ),
-        result_schema=closed(
-            {
-                "hunt": {"$ref": "#/$defs/V13SavedHunt"},
-                "results": {"type": "array", "items": {"$ref": "#/$defs/V13QueryResult"}, "maxItems": 20},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.run_saved, ready=business_store_ready,
-        idempotency_required=True,
-        aliases=('soc.hunt.saved.run',),
     ),
     V13Action(
         name='retro_hunts.settings.get',

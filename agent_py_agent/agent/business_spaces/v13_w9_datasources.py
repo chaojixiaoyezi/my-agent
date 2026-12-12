@@ -4,14 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
-import time
-from contextlib import ExitStack, closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 from urllib.parse import unquote
 
-from ..assets.datasource_store import DatasourceStore, open_sqlite
+from ..assets.datasource_store import DatasourceStore
 from ..plugin_host.errors import HostAPIError
 
 
@@ -432,7 +429,7 @@ def fleet_health(call):
         "coverage": "partial" if len(items) > 500 or any(not row.get("source_verified") for row in pushes) else "complete"}
 
 
-# LLM: 词法检查保留引号和注释语义，拒绝多语句和写语句；SQLite authorizer 仍是执行时权限权威。
+# LLM: 词法检查保留引号和注释语义，拒绝多语句和写语句。
 # 函数用途: 检查查询必须是单条 SELECT 或 WITH SELECT。
 def w9_check_query(statement):
     if not isinstance(statement, str) or not statement.strip():
@@ -448,94 +445,6 @@ def w9_check_query(statement):
                 "PRAGMA", "VACUUM", "REINDEX", "ANALYZE", "BEGIN", "COMMIT", "ROLLBACK"
             } for word in words)):
         raise HostAPIError("QUERY_REJECTED", 400)
-
-
-# LLM: 默认拒绝非 SELECT/READ/FUNCTION 指令；表范围取原生 allowed_tables，函数禁文件及扩展装载。
-# 函数用途: 为 SQLite 连接构造不可写的授权器。
-def _authorizer(allowed_tables):
-    allowed = {name.casefold() for name in allowed_tables}
-
-    # LLM: 表名与操作码来自 SQLite，不解析错误字符串或用户提示词决定权限。
-    # 函数用途: 拒绝越表、扩展装载和所有写操作。
-    def authorize(operation, first, second, database, origin):
-        if operation in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
-            return sqlite3.SQLITE_OK
-        if (operation == sqlite3.SQLITE_READ and database in ("main", None)
-                and not first.casefold().startswith("sqlite_") and (not allowed or first.casefold() in allowed)):
-            return sqlite3.SQLITE_OK
-        if operation == sqlite3.SQLITE_FUNCTION and (second or "").casefold() not in {
-                "load_extension", "readfile", "writefile", "fts3_tokenizer"}:
-            return sqlite3.SQLITE_OK
-        return sqlite3.SQLITE_DENY
-
-    return authorize
-
-
-# LLM: 行只含 JSON 标量；SQLite 的 BLOB 用十六进制展示，不把 Python bytes 带出合同。
-# 函数用途: 把 SQLite 行转换为 JSON 安全形式。
-def _query_row(row):
-    return [value.hex() if isinstance(value, bytes) else value for value in row]
-
-
-# LLM: 全部连接先只读准备成功再取结果，authorizer 覆盖真实表访问；断开自动收口，不执行多语句。
-# 函数用途: 在本 owner 的受限数据源上运行联邦只读查询。
-def w9_query(call, statement, datasource_ids=None, limit=100):
-    w9_check_query(statement)
-    if call.params.get("space_id"):
-        w9_require_space(call, call.params["space_id"])
-    if datasource_ids is None:
-        tombstones = {row["datasource_id"] for row in w9_list(call, "datasource_tombstones")}
-        datasource_ids = [row["datasource_id"] for row in w9_datasource_store(call).list_datasources(
-            workspace_root=_workspace(call)) if row["datasource_id"] not in tombstones]
-    identifiers = list(dict.fromkeys(datasource_ids))
-    if len(identifiers) > 20 or not 1 <= limit <= 1000:
-        raise HostAPIError("LIMIT_EXCEEDED", 400)
-    results = []
-    with ExitStack() as stack:
-        prepared = []
-        for identifier in identifiers:
-            from ..assets.datasource_store import DatasourceConnectionSpec
-            spec = DatasourceConnectionSpec(**w9_datasource(call, identifier))
-            started = time.monotonic()
-            if spec.kind != "sqlite":
-                results.append({"datasource_id": identifier, "ok": False, "columns": [], "rows": [],
-                    "truncated": False, "error_code": "DATASOURCE_DRIVER_UNSUPPORTED", "latency_ms": 0.0})
-                continue
-            try:
-                conn = stack.enter_context(closing(open_sqlite(spec, read_only=True)))
-            except (OSError, ValueError, sqlite3.Error):
-                results.append({"datasource_id": identifier, "ok": False, "columns": [], "rows": [],
-                    "truncated": False, "error_code": "DATASOURCE_CONNECT_FAILED", "latency_ms": (time.monotonic() - started) * 1000})
-                continue
-            conn.set_authorizer(_authorizer(spec.allowed_tables))
-            deadline = time.monotonic() + 2
-            conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
-            try:
-                conn.execute("EXPLAIN " + statement).fetchall()
-            except sqlite3.Error:
-                raise HostAPIError("QUERY_REJECTED", 400) from None
-            prepared.append((identifier, conn, started))
-        for identifier, conn, started in prepared:
-            try:
-                cursor = conn.execute(statement)
-                columns = [field[0] for field in cursor.description]
-                if len(columns) > 500:
-                    raise HostAPIError("LIMIT_EXCEEDED", 400)
-                rows = cursor.fetchmany(limit + 1)
-                results.append({"datasource_id": identifier, "ok": True, "columns": columns,
-                    "rows": [_query_row(row) for row in rows[:limit]], "truncated": len(rows) > limit,
-                    "error_code": None, "latency_ms": (time.monotonic() - started) * 1000})
-            except sqlite3.Error:
-                raise HostAPIError("QUERY_REJECTED", 400) from None
-    order = {key: index for index, key in enumerate(identifiers)}
-    results.sort(key=lambda row: order[row["datasource_id"]])
-    return {"results": results, "coverage": "complete" if all(row["ok"] for row in results) else "partial"}
-
-
-# LLM: 查询路由没有写副作用，owner/空间、墓碑、SQL 和表范围在共用引擎统一核验。
-# 函数用途: 执行前端联邦搜索请求。
-def query(call):
-    return w9_query(call, call.params["statement"], call.params.get("datasource_ids"), call.params.get("limit", 100))
 
 
 # LLM: 多集合共用 W0 日志提交点；只派发一次 mutate，回执与审计保持同笔提交。
