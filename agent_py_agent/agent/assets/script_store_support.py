@@ -21,7 +21,6 @@ from .delivery_contracts import MAX_BUNDLE_BYTES, AssetDeliveryError
 from .delivery_sanitizer import datasource_secret_values, sanitize_bundle_files
 from .descriptor import AssetDescriptor, AssetRefs, RuntimeSummary
 from .topology import AssetClosureError, extract_asset_closure
-from .workflow_store import WorkflowDefinition, with_workflow_step_refs
 from .workspace_assets import _DESCRIPTOR_FIELDS, _read_lock, _resource_parts, _strict_skill_paths
 
 
@@ -47,7 +46,7 @@ def _raw_object(home, parts):
 # 函数用途: 收集原始资产索引以计算待扫描的精确可达集合。
 def _raw_catalog(home):
     records = {}
-    for kind in ('script', 'workflow'):
+    for kind in ('script',):
         for identifier in list_names_beneath(home, (kind + 's',)):
             if identifier.startswith('.'):
                 continue
@@ -103,15 +102,10 @@ def _merge_scheduler_monitors(home, records):
         records[key] = {'kind': 'monitor', 'id': identifier, 'meta': meta, 'parts': ('data', 'monitors')}
 
 
-# LLM: 仅读结构化refs/steps，不解释正文或运行工具；工作流脚本和Skill边与原with_workflow_step_refs一致。
 # 函数用途: 在描述符脱敏前提取要连带扫描的资产键。
 def _raw_refs(record):
     refs = dict(record['meta'].get('refs', {}))
-    if record['kind'] == 'workflow':
-        steps = record['meta'].get('steps', ())
-        refs.update(scripts=[step['script_id'] for step in steps if step.get('script_id')],
-            skills=[canonical_skill_name(reference) for step in steps for reference in step.get('skill_ids', ())])
-    return [f'{kind}:{safe_asset_id(identifier)}' for kind in ('script', 'workflow', 'skill', 'monitor')
+    return [f'{kind}:{safe_asset_id(identifier)}' for kind in ('script', 'skill', 'monitor')
         for identifier in refs.get(kind + 's', ())]
 
 
@@ -200,12 +194,7 @@ def _normalize_export(record, files):
     descriptor = _portable_descriptor(record, meta)
     required_grants = sorted({binding['credential_ref'] for binding in meta.get('credential_refs', ())}
         | set(descriptor.metadata.get('required_grants', ())))
-    if kind == 'workflow':
-        definition = with_workflow_step_refs(WorkflowDefinition.from_any({'descriptor': descriptor.to_dict(),
-            'steps': meta['steps'], 'body_markdown': meta.get('body_markdown', '')}))
-        descriptor = definition.descriptor
-        meta = descriptor.to_dict() | {'steps': [step.to_dict() for step in definition.steps], 'body_markdown': definition.body_markdown}
-    elif kind == 'script':
+    if kind == 'script':
         meta = descriptor.to_dict() | {key: meta[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds')}
     elif kind == 'monitor':
         meta = descriptor.to_dict() | {'schedule_spec': meta.get('schedule_spec', {}),
@@ -234,7 +223,7 @@ def _portable_monitor_job(job):
 # 函数用途: 为预览和发送冻结同一安全闭包，包含嵌套配置附件；凭据只用于内存扫描，不导出或创建存储。
 def snapshot_delivery_bundle(home, root_kind, root_id, *, include_dependencies=True, allow_secret_placeholder_replace=False):
     safe_asset_id(root_id)
-    if root_kind not in {'script', 'workflow', 'monitor', 'skill'} or type(include_dependencies) is not bool:
+    if root_kind not in {'script', 'monitor', 'skill'} or type(include_dependencies) is not bool:
         raise ValueError('资产kind或include_dependencies无效')
     root_key = f'{root_kind}:{root_id}'
     with _read_lock(home, ('.asset-batch.lock',)):
@@ -280,7 +269,7 @@ def required_delivery_capabilities(items):
     grants = {grant for item in items for grant in item.get('required_grants', ())}
     return {'required_grants': sorted(grants), 'required_datasources': [{'source_id': key, 'system': system} for key, system in sorted(sources)],
         'required_tools': sorted(tools), 'external_domains': sorted(domain for domain in domains if domain),
-        'estimated_risk_level': 'high' if any(row.kind == 'script' for row in descriptors) else 'medium' if any(row.kind in {'monitor', 'workflow'} for row in descriptors) else 'low'}
+        'estimated_risk_level': 'high' if any(row.kind == 'script' for row in descriptors) else 'medium' if any(row.kind == 'monitor' for row in descriptors) else 'low'}
 
 
 # LLM: 二进制沿原批量事务data_base64合同，不通过文本解码破坏资源或建立旁路资产文件。
@@ -457,9 +446,6 @@ def _delivery_draft_content(item, files, mapping, skill_names, enabled):
         content = {key: meta[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds')}
         content['code'] = files[meta['entrypoint']].decode('utf-8')
         return content, {name: raw for name, raw in files.items() if name not in {'script.json', meta['entrypoint']}}
-    if kind == 'workflow':
-        meta = rewrite_delivery_refs(json.loads(files['workflow.json']), mapping, skill_names)
-        return {'steps': meta['steps'], 'body_markdown': meta.get('body_markdown', ''), 'enabled': enabled}, {}
     if kind == 'skill':
         name = skill_names[f"skill:{item['id']}"]
         return {'body_markdown': _received_skill_body(files['SKILL.md'], name, enabled),

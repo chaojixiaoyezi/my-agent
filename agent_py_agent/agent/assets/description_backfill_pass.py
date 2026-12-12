@@ -35,7 +35,7 @@ DESCRIPTION_BACKFILL_IDLE_SECONDS = 6 * 3600
 DESCRIPTION_BACKFILL_INFLIGHT_COUNT = 2
 # 本进程到期戳最多记住的 owner 数，超出时丢掉最早的。
 _DUE_MAX_OWNERS_COUNT = 4096
-_KIND_ORDER = {'monitor': 0, 'workflow': 1, 'script': 2, 'skill': 3}
+_KIND_ORDER = {'monitor': 0, 'script': 2, 'skill': 3}
 _SUMMARY = {'model': 'R3 回填：agent 按定义生成描述', 'fallback': 'R3 回填：模型不可用，按定义自动生成（模板）'}
 _PURPOSE_SUMMARY = {'backfill': 'R3 回填', 'promotion': '自动固化后重写描述', 'switch': '影子切换后重写描述',
                     'repair': '修复后重写描述'}
@@ -247,12 +247,9 @@ def _snapshot(home: Path, item: dict):
         monitor_view,
         owner_script,
         owner_skill,
-        owner_workflow,
         scheduler_jobs,
         script_snapshot,
         skill_snapshot,
-        workflow_snapshot,
-        workflow_view,
     )
     from .description_scope import read_description_block, skill_description_fields
 
@@ -267,14 +264,6 @@ def _snapshot(home: Path, item: dict):
         view = description_view(block)
         state = {'source': view['source'], 'description_revision': view['revision'], 'token': monitor_logic_version(job)}
         return state, monitor_snapshot(monitor_view(asset_id, job, block), job)
-    if kind == 'workflow':
-        definition = owner_workflow(home, asset_id)
-        if definition is None:
-            return None
-        block = read_description_block(home, 'workflow', asset_id)
-        view = description_view(block)
-        state = {'source': view['source'], 'description_revision': view['revision'], 'token': definition.descriptor.revision}
-        return state, workflow_snapshot(workflow_view(home, definition, block), definition.descriptor.summary)
     if kind == 'script':
         record = owner_script(home, asset_id)
         if record is None:

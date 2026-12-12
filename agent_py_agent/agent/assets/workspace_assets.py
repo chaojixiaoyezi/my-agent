@@ -1147,10 +1147,9 @@ def _validate_schedule(spec):
 # 函数用途: 完成单项描述符、语法及schema预检并生成canonical写入计划。
 def _prepare_item(item, scope, workspace):
     from .script_store import _script_options
-    from .workflow_store import WorkflowDefinition, with_workflow_step_refs
 
     descriptor, values, expected = _split_item(item)
-    if descriptor.kind in ('script', 'workflow'):
+    if descriptor.kind == 'script':
         from .asset_metadata import normalize_member_of, normalize_trigger_matchers
         metadata = dict(descriptor.metadata)
         for key, normalize in (('member_of', normalize_member_of), ('trigger_matchers', normalize_trigger_matchers)):
@@ -1170,12 +1169,7 @@ def _prepare_item(item, scope, workspace):
         updates = {('scripts', identifier, options['entrypoint']): values['code']}
         metadata = ('scripts', identifier, 'script.json')
     elif kind == 'workflow':
-        definition = with_workflow_step_refs(WorkflowDefinition.from_any({'descriptor': descriptor.to_dict(), **values}))
-        descriptor = definition.descriptor
-        payload = descriptor.to_dict() | {'steps': [step.to_dict() for step in definition.steps],
-                                          'body_markdown': definition.body_markdown}
-        updates = {('workflows', identifier, 'WORKFLOW.md'): definition.body_markdown or None}
-        metadata = ('workflows', identifier, 'workflow.json')
+        raise ValueError('旧工作流引擎已退役，未写入。请改用固定脚本和监控。')
     elif kind == 'skill':
         updates = _skill_files(descriptor, values)
         metadata, payload = ('skills', identifier, 'skill_meta.json'), descriptor.to_dict()
@@ -1344,14 +1338,6 @@ def _commit_staged(root, entries, journal, *, admission=None):
     from .script_store_support import apply_scheduler_batch
 
     _decode_journal(_json(journal))
-    from ..workflows.reference_index import mark_pending
-
-    # 批量正文也可能给既有定义增加依赖；必须在第一份canonical发表前留下待确认凭据。
-    for entry in entries:
-        parts = entry['parts']
-        if len(parts) == 3 and parts[0] == 'workflows' and parts[2] == 'workflow.json':
-            _verify_directory_beneath(root, ('workflows',), create=True)
-            mark_pending(_store_view(root, 'workflow'), parts[1])
     write_text_atomic_beneath(root, (_BATCH_FILE,), _json(journal))
     try:
         for entry in entries:
@@ -1401,13 +1387,6 @@ def _finish_batch(root, journal, *, admission=None):
         receipt = view._history_notify('save', payload=item['payload'], previous=item['previous'], updates=item['updates'])
         if receipt is None or (receipt.get('recorded') is not True and receipt.get('retryable', True)):
             return False
-    from ..workflows.reference_index import publish_committed
-
-    for entry in journal['entries']:
-        parts = entry['parts']
-        if len(parts) == 3 and parts[0] == 'workflows' and parts[2] == 'workflow.json':
-            view = _store_view(root, 'workflow')
-            publish_committed(view, parts[1], view._get(parts[1]))
     _clean_stages(root, journal['entries'])
     unlink_file_beneath(root, (_BATCH_FILE,))
     return True
@@ -1555,7 +1534,7 @@ def commit_asset_batch(items, *, scope='owner', workspace_root=None, owner_home)
                 obligations = []
                 for plan in sorted(plans, key=lambda item: item['descriptor'].kind != 'script'):
                     kind = plan['descriptor'].kind
-                    if kind not in ('script', 'workflow'):
+                    if kind != 'script':
                         continue
                     view = _store_view(root, kind)
                     view._read_only = False
@@ -1631,7 +1610,7 @@ def promote_to_owner(asset_kind, asset_id, *, workspace_root, owner_home, expect
     if asset_kind == 'script':
         item.update({key: record[key] for key in ('code', 'entrypoint', 'interpreter', 'timeout_seconds')})
     elif asset_kind == 'workflow':
-        item.update(steps=record['steps'], body_markdown=record.get('body_markdown', ''))
+        raise ValueError('旧工作流引擎已退役，未发布。请改用固定脚本和监控。')
     elif asset_kind == 'skill':
         item.update(body_markdown=record['body_markdown'], files=resources)
     else:
