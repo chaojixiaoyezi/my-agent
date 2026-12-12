@@ -1312,9 +1312,10 @@ class ProcessSessionStore:
             if not self.root.exists():
                 return ProcessSessionLoadReport({})
             with self.transaction() as transaction:
-                return ProcessSessionLoadReport(transaction.load(session_id) or {})
-        except RetiredProcessRecord:
-            return ProcessSessionLoadReport({})
+                try:
+                    return ProcessSessionLoadReport(transaction.load(session_id) or {})
+                except RetiredProcessRecord:
+                    return ProcessSessionLoadReport({})
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             return ProcessSessionLoadReport(
                 {}, process_session_error_report(exc, "process_session_store.load", path=self.root)
