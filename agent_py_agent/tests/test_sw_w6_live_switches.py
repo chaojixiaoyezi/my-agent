@@ -261,7 +261,6 @@ def test_registration_does_not_retain_dead_config(tmp_path):
 
 @pytest.mark.parametrize("key", [
     "tool_program_enabled", "command_approval_filter_enabled", "target_scope_policy_enabled",
-    "workflow_auto_dispatch_reviewers",
 ])
 def test_capability_switch_and_router_see_file_edit_without_restart(tmp_path, key):
     assert key in live.LIVE_SWITCH_KEYS

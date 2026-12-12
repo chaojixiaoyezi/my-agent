@@ -440,7 +440,7 @@ def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve
     rows = []
     try:
         for name in names:
-            view, complete = overlay.committed_catalog_view('script' if name == 'scripts' else 'workflow')
+            view, complete = overlay.committed_catalog_view('script')
             if not complete:
                 return [], [], home
             rows.extend(view)

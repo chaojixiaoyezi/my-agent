@@ -253,16 +253,6 @@ def _insert_runtime_run(
         conn.commit()
 
 
-def _index_workflow_rows(owner_home: Path, rows) -> None:
-    from agent_py_agent.agent.workflows.run_list_index import RunListIndex
-
-    with RunListIndex(owner_home).connection() as conn:
-        conn.executemany(
-            "INSERT INTO runs(run_id, workflow_id, status, sort_time, revision) VALUES(?, 'fixture', ?, 0, 0)",
-            rows,
-        )
-
-
 def test_freeze_settled_leftover_processes_enforces_three_state_active_unknown_settled(tmp_path: Path) -> None:
     owner_home = (tmp_path / "owners" / "local" / "main").resolve()
     conv_root = owner_home / "conversations"
@@ -378,33 +368,6 @@ def test_freeze_settled_leftover_processes_enforces_three_state_active_unknown_s
             thread_id=t_sched,
             root_task_id="task-sched",
             run_id="run-sched",
-            started_at=now - 1000,
-            pid=dead_pid,
-            birth_token=dead_birth,
-            child_pid=dead_pid,
-            child_birth=dead_birth,
-        )
-
-        # 5. Unsettled workflow run referencing task -> active, preserved
-        t_wf = _bind_task_link(conv_store, task_id="task-wf", status="completed")
-        _index_workflow_rows(owner_home, [("wf-active", "running")])
-        wf_steps = owner_home / "data" / "workflow_runs" / "wf-active" / "steps"
-        wf_steps.mkdir(parents=True, exist_ok=True)
-        (wf_steps.parent / "run.json").write_text(
-            json.dumps({"workflow_run_id": "wf-active", "status": "running"}),
-            encoding="utf-8",
-        )
-        (wf_steps / "step-1.json").write_text(
-            json.dumps({"escalation_result": {"task_id": "task-wf", "run_id": "run-wf"}}),
-            encoding="utf-8",
-        )
-        _write_running_session(
-            store,
-            owner_home=owner_home,
-            session_id="bg-active-wf",
-            thread_id=t_wf,
-            root_task_id="task-wf",
-            run_id="run-wf",
             started_at=now - 1000,
             pid=dead_pid,
             birth_token=dead_birth,
@@ -537,7 +500,6 @@ def test_freeze_settled_leftover_processes_enforces_three_state_active_unknown_s
             "bg-interrupted-task",
             "bg-active-child",
             "bg-active-sched",
-            "bg-active-wf",
         }
         assert unknown_ids == {
             "bg-unknown-missing-root",
@@ -549,7 +511,7 @@ def test_freeze_settled_leftover_processes_enforces_three_state_active_unknown_s
         assert stopped_ids == {"bg-settled-old"}
         assert deferred_ids == {"bg-settled-young"}
         assert report["counts"] == {
-            "active": 5,
+            "active": 4,
             "settled": 2,
             "stopped": 1,
             "deferred_settled": 1,
@@ -567,7 +529,6 @@ def test_freeze_settled_leftover_processes_enforces_three_state_active_unknown_s
             "bg-interrupted-task",
             "bg-active-child",
             "bg-active-sched",
-            "bg-active-wf",
             "bg-unknown-missing-root",
             "bg-unknown-incomplete",
             "bg-unknown-attempt",
@@ -907,10 +868,6 @@ def test_stat_eio_and_scheduler_blocking_io_fail_closed_to_unknown(tmp_path: Pat
     t_settled = _bind_task_link(conv_store, task_id="task-eio-settled", status="completed")
 
     RuntimeRepository(runtime_db_path(owner_home))
-    _index_workflow_rows(owner_home, [("wf-settled-1", "completed")])
-    wf_dir = owner_home / "data" / "workflow_runs" / "wf-settled-1"
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    (wf_dir / "run.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
     (conv_root / "wake_queue" / "urgent").mkdir(parents=True, exist_ok=True)
 
     store_root = background_store_root(tmp_path / "workspace", owner_home)
@@ -974,8 +931,6 @@ def test_stat_eio_and_scheduler_blocking_io_fail_closed_to_unknown(tmp_path: Pat
 
         for target, prefix in (
             ("runtime.db", "runtime_db_"),
-            ("workflow_runs", "workflow_runs_"),
-            ("run.json", "workflow_dir_"),
             ("wake_queue", "conversation_wake_"),
             (str(store_root), "store_root_"),
         ):
@@ -1016,7 +971,7 @@ def test_stat_eio_and_scheduler_blocking_io_fail_closed_to_unknown(tmp_path: Pat
 
 
 def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Path) -> None:
-    """ASTRA-F3: long-lived processes settled recently are deferred; max across authorities and skipped workflow runs apply."""
+    """ASTRA-F3: long-lived processes settled recently are deferred; max across active authorities applies."""
     owner_home = tmp_path / "owner_home"
     conv_root = owner_home / "conversations"
     conv_store = ConversationStore(conv_root, initialize=True)
@@ -1025,19 +980,6 @@ def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Pa
     store_root = background_store_root(tmp_path / "workspace", owner_home)
     store = ProcessSessionStore(Path(store_root))
     now = 2_000_000.0
-
-    # wf-259 在首个已终结样本页之外，由本轮引用主键命中。
-    workflow_ids = [f"wf-{idx:03d}" for idx in range(260)]
-    _index_workflow_rows(owner_home, [(run_id, "completed") for run_id in workflow_ids])
-    wf_runs_dir = owner_home / "data" / "workflow_runs"
-    for idx, wf_id in enumerate(workflow_ids):
-        run_dir = wf_runs_dir / wf_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        ended_at = (now - 15.0) if idx == 259 else (now - 1000.0)
-        (run_dir / "run.json").write_text(
-            json.dumps({"workflow_run_id": wf_id, "status": "completed", "ended_at": ended_at}),
-            encoding="utf-8",
-        )
 
     procs: list[subprocess.Popen[str]] = []
     try:
@@ -1103,7 +1045,7 @@ def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Pa
             child_birth=b_old,
         )
 
-        # 3. Multi-authority settled: runtime (400s ago) + scheduler (350s ago) + workflow wf-259 (15s ago, past scan cap) -> max wins -> deferred
+        # 3. Multi-authority settled: runtime (400s ago) + scheduler (15s ago) -> max wins -> deferred
         p_multi = _spawn_sleeper()
         procs.append(p_multi)
         b_multi = bg_launch.capture_process_birth_token(p_multi.pid) or "b-multi"
@@ -1114,7 +1056,7 @@ def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Pa
             task_id="task-multi",
             task_status="done",
             agent_run_id="ar-multi",
-            run_id="wf-259",
+            run_id="run-multi",
             agent_status="done",
             attempt_id="att-multi",
             attempt_status="done",
@@ -1127,10 +1069,10 @@ def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Pa
                 {
                     "runs": {
                         "sched-multi": {
-                            "run_id": "wf-259",
+                            "run_id": "run-multi",
                             "task_id": "task-multi",
                             "status": "done",
-                            "ended_at": now - 350.0,
+                            "ended_at": now - 15.0,
                         }
                     }
                 }
@@ -1140,10 +1082,10 @@ def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Pa
         _write_running_session(
             store,
             owner_home=owner_home,
-            session_id="bg-multi-auth-skipped-wf",
+            session_id="bg-multi-auth",
             thread_id=t_multi,
             root_task_id="task-multi",
-            run_id="wf-259",
+            run_id="run-multi",
             started_at=now - 7200.0,
             pid=p_multi.pid,
             birth_token=b_multi,
@@ -1164,17 +1106,16 @@ def test_settled_age_uses_terminal_timestamp_over_process_birth_age(tmp_path: Pa
         assert stopped_ids == {"bg-old-proc-old-settle"}
 
         deferred_by_id = {row["session_id"]: row for row in report["deferred_settled_processes"]}
-        assert set(deferred_by_id) == {"bg-old-proc-recent-settle", "bg-multi-auth-skipped-wf"}
+        assert set(deferred_by_id) == {"bg-old-proc-recent-settle", "bg-multi-auth"}
         assert deferred_by_id["bg-old-proc-recent-settle"]["reason"] == "younger_than_min_settled_age"
         assert deferred_by_id["bg-old-proc-recent-settle"]["settled_age_known"] is True
         assert deferred_by_id["bg-old-proc-recent-settle"]["settled_age_seconds"] == pytest.approx(20.0)
-        assert deferred_by_id["bg-multi-auth-skipped-wf"]["reason"] == "younger_than_min_settled_age"
-        assert deferred_by_id["bg-multi-auth-skipped-wf"]["settled_age_known"] is True
-        assert deferred_by_id["bg-multi-auth-skipped-wf"]["settled_age_seconds"] == pytest.approx(15.0)
-        assert set(deferred_by_id["bg-multi-auth-skipped-wf"]["affirmed_sources"]) >= {
+        assert deferred_by_id["bg-multi-auth"]["reason"] == "younger_than_min_settled_age"
+        assert deferred_by_id["bg-multi-auth"]["settled_age_known"] is True
+        assert deferred_by_id["bg-multi-auth"]["settled_age_seconds"] == pytest.approx(15.0)
+        assert set(deferred_by_id["bg-multi-auth"]["affirmed_sources"]) >= {
             "runtime_db",
             "scheduler",
-            "workflow",
         }
 
         p_old.wait(timeout=5)
@@ -1254,21 +1195,12 @@ def test_missing_or_invalid_settled_timestamps_defer_when_min_age_positive_and_s
             json.dumps({"runs": {"sched-no-ts": {"run_id": "run-sched-nots", "task_id": "task-sched-nots", "status": "done"}}}),
             encoding="utf-8",
         )
-        # 5. workflow missing ended_at
-        _index_workflow_rows(owner_home, [("run-wf-nots", "completed")])
-        wf_dir = owner_home / "data" / "workflow_runs" / "run-wf-nots"
-        wf_dir.mkdir(parents=True, exist_ok=True)
-        (wf_dir / "run.json").write_text(
-            json.dumps({"workflow_run_id": "run-wf-nots", "task_id": "task-wf-nots", "status": "completed"}),
-            encoding="utf-8",
-        )
 
         cases = [
             ("bg-zero-ts", "task-zero-ts", "run-zero-ts"),
             ("bg-partial-ts", "task-partial-ts", "run-partial-ts"),
             ("bg-future-ts", "task-future-ts", "run-future-ts"),
             ("bg-sched-nots", "task-sched-nots", "run-sched-nots"),
-            ("bg-wf-nots", "task-wf-nots", "run-wf-nots"),
             ("bg-link-only", "task-link-only", "run-link-only"),
         ]
         for session_id, task_id, run_id in cases:
@@ -1293,9 +1225,9 @@ def test_missing_or_invalid_settled_timestamps_defer_when_min_age_positive_and_s
         deferred_report = freeze_settled_leftover_processes(owner_home, min_settled_age_seconds=300, now_ts=now)
         assert deferred_report["counts"] == {
             "active": 0,
-            "settled": 6,
+            "settled": 5,
             "stopped": 0,
-            "deferred_settled": 6,
+            "deferred_settled": 5,
             "stop_failed": 0,
             "unknown": 0,
         }
@@ -1308,7 +1240,7 @@ def test_missing_or_invalid_settled_timestamps_defer_when_min_age_positive_and_s
         assert all(proc.poll() is None for proc in procs)
 
         stop_report = freeze_settled_leftover_processes(owner_home, min_settled_age_seconds=0, now_ts=now)
-        assert stop_report["counts"]["stopped"] == 6
+        assert stop_report["counts"]["stopped"] == 5
         for proc in procs:
             proc.wait(timeout=5)
     finally:

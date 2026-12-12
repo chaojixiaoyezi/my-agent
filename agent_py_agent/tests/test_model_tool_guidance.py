@@ -8,11 +8,6 @@ import pytest
 from agent_py_agent.agent.assets.delivery_contracts import MAX_PENDING_DELIVERY_COUNT
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.capability.router import CapabilityCard, CapabilityRouter
 from agent_py_agent.agent.capability.skill_search_tool import (
     SkillSearchTool,
@@ -27,7 +22,6 @@ from agent_py_agent.agent.plugin_management import _enable_policy
 from agent_py_agent.agent.tooling.asset_delivery_tool import AssetDeliveryTool
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.user_space.task_credential_material import classify_credential_exception
 from agent_py_agent.agent.user_space.task_credential_storage import CredentialInputError
 from agent_py_agent.tests.test_cross_owner_asset_delivery import kit  # noqa: F401
@@ -46,16 +40,15 @@ from agent_py_agent.tests.test_plugin_management import manager
 def test_unpublished_delivery_refusals_explain_preflight(kit, sender, failure, code, next_step):  # noqa: F811
     tool = AssetDeliveryTool(kit.root, sender)
     recipient = 'local/alice'
-    asset = {'asset_kind': 'workflow', 'asset_id': 'partial'}
+    asset = {'asset_kind': 'script', 'asset_id': 'partial'}
     if failure == 'missing_target':
         recipient = 'providers/feishu/users/ou_absent'
     elif failure == 'blocked':
         kit.service.update_blocklist(recipient, 'add', sender)
     elif failure == 'missing_dependency':
-        descriptor = AssetDescriptor('partial', 'workflow', '缺少依赖')
-        definition = WorkflowDefinition(descriptor, (
-            WorkflowStepSpec('collect', '取数', 'deterministic_script', script_id='absent'),))
-        WorkflowStore(kit.root / 'owners' / sender).save_workflow(definition)
+        from agent_py_agent.agent.assets.descriptor import AssetRefs
+        descriptor = AssetDescriptor('partial', 'script', '缺少依赖', refs=AssetRefs(scripts=('absent',)))
+        ScriptStore(kit.root / 'owners' / sender).save_script(descriptor, 'pass')
     elif failure in ('secret', 'quota'):
         ScriptStore(kit.root / 'owners' / sender).save_script(AssetDescriptor('probe', 'script', '核对'), 'print("{}")')
         asset = {'asset_kind': 'script', 'asset_id': 'probe'}

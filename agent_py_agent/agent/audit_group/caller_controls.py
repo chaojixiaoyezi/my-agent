@@ -26,7 +26,7 @@ def caller_policy(root, caller, kind):
     tool_policy, controls = current_tool_policy(root, home)
     if (controls.get("disabled", False)
             or "audit_group_invoke_asset" in tool_policy.get("disabled_tools", [])
-            or {"script": "scripts", "workflow": "workflows", "skill": "skill_search", "monitor": "schedule"}[kind]
+            or {"script": "scripts", "skill": "skill_search", "monitor": "schedule"}[kind]
                 in tool_policy.get("disabled_tools", [])):
         raise AuditGroupError("GOVERNANCE_EXECUTION_DENIED")
     return home, policy

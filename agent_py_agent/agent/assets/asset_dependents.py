@@ -10,12 +10,11 @@ from .asset_metadata import (
     strip_host_managed_metadata,
 )
 from .descriptor import AssetDescriptor
-from .monitor_adapter import list_monitor_descriptors, list_monitor_refs
+from .monitor_adapter import list_monitor_descriptors
 from .pitfalls import read_known_pitfalls
 from .script_store import ScriptStore
 from .skill_adapter import list_owner_skill_descriptors
 from .topology import build_asset_topology
-from .workflow_store import WorkflowStore
 
 
 class AssetActionError(ValueError):
@@ -50,10 +49,9 @@ def _descriptor(value):
 # 函数用途: 生成拓扑使用的当前资产清单。
 def inventory(owner_home, *, workspace_root=None, skill_snapshot=None):
     scripts = ScriptStore(owner_home, workspace_root=workspace_root).list_scripts()
-    workflows = [item.descriptor.to_dict() for item in WorkflowStore(owner_home, workspace_root=workspace_root).list_workflows()]
     skills = list_owner_skill_descriptors(owner_home, workspace_root=workspace_root, skill_snapshot=skill_snapshot)
     monitors = list_monitor_descriptors(owner_home)
-    return [_descriptor(row) for row in [*scripts, *workflows, *skills, *monitors]]
+    return [_descriptor(row) for row in [*scripts, *skills, *monitors]]
 
 
 # LLM: 只沿结构化拓扑边反向查询；未来拓扑新增关系不要求维护另一份关系枚举。
@@ -86,48 +84,6 @@ def asset_projection(owner_home, kind, asset_id, metadata, *, workspace_root=Non
             'versions': {'latest': 0, 'count': 0, 'recent': []},
             'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
             'member_of': normalize_member_of(metadata.get('member_of')), 'source_system': metadata.get('source_system', '')}
-
-
-# LLM: 沿唯一描述符适配公开列表refs；只认准确workflow身份，不写绑定或升级。
-#   轻量投影与完整描述符的refs和绑定字段相同（真实数据与10倍监控逐个核对过），workflow get/impact/保存共用。
-# 函数用途: 为基础工作流及隐藏组合返回真实监控绑定。
-def bound_monitors(owner_home, workflow_id):
-    result = []
-    for row in list_monitor_refs(owner_home):
-        metadata = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
-        binding = metadata.get('workflow_binding')
-        binding = binding if isinstance(binding, dict) else {}
-        workflows = set(metadata['asset_refs'].get('workflows', []))
-        if isinstance(binding.get('workflow_id'), str):
-            workflows.add(binding['workflow_id'])
-        for key in ('base_target', 'execution_target'):
-            target = metadata.get(key)
-            if isinstance(target, dict) and target.get('kind') == 'workflow':
-                workflows.add(target.get('asset_id'))
-        composition = metadata.get('composition')
-        if isinstance(composition, dict):
-            workflows.add(composition.get('base_workflow_id'))
-        if workflow_id not in workflows:
-            continue
-        item = {'monitor_id': row['id']}
-        alias = binding.get('alias', metadata.get('alias', row.get('alias')))
-        if isinstance(alias, str):
-            item['alias'] = alias
-        result.append(item)
-    return result
-
-
-def workflow_projection(owner_home, definition, *, workspace_root=None, skill_snapshot=None):
-    asset_id = definition.descriptor.id
-    result = asset_projection(owner_home, 'workflow', asset_id, definition.descriptor.metadata,
-                              workspace_root=workspace_root, skill_snapshot=skill_snapshot)
-    rows = inventory(owner_home, workspace_root=workspace_root, skill_snapshot=skill_snapshot)
-    refs = definition.descriptor.refs.to_dict()
-    result['bound_methods'] = [{key: row[key] for key in ('kind', 'id', 'name', 'summary')}
-        for row in rows if row['kind'] in ('script', 'skill', 'workflow') and row['id'] in refs.get(row['kind'] + 's', [])]
-    result['draft'] = {'exists': False}
-    result['monitors'] = bound_monitors(owner_home, asset_id)
-    return result
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -178,7 +134,7 @@ def monitors_affected(owner_home, kind, asset_id, *, descriptors=None) -> list[s
             seen.add(source)
             if node['kind'] == 'monitor':
                 monitors.add(node['id'])
-            elif node['kind'] in ('workflow', 'script'):
+            elif node['kind'] == 'script':
                 pending.append(source)
     return sorted(monitors)
 
@@ -255,159 +211,3 @@ def _delete_in_use_error(owner_home, kind, asset_id, params):
         'next_action': ('先用大白话告诉用户：删掉以后，用它的这些东西下次运行会失败（监控每一轮都会失败告警）；'
                         '问用户还要不要删，用它的监控要不要一起删掉或先暂停。用户回答后，在下一轮再调用 delete；'
                         '用户没让删的东西不要删。')})
-
-
-def workflow_definition_from_flat(payload: dict):
-    """从平铺工作流快照恢复严格 WorkflowDefinition。"""
-    from dataclasses import fields as dataclass_fields
-
-    from .descriptor import AssetDescriptor
-    from .workflow_store import WorkflowDefinition
-
-    names = {item.name for item in dataclass_fields(AssetDescriptor)} | {'schema_version'}
-    return WorkflowDefinition.from_any({
-        'descriptor': {key: value for key, value in payload.items() if key in names},
-        **{key: value for key, value in payload.items() if key not in names},
-    })
-
-
-def normalize_workflow_payload(value: dict, workflow_id: str, *, owner_id: str = '') -> tuple[dict, list[str]]:
-    """规范工作流定义为可存的平铺 payload，并返回被剥离的宿主 metadata 键。"""
-    from .descriptor import clean_json
-    from .workflow_store import WORKFLOW_STEP_MODES
-
-    def invalid(path, reason):
-        return ValueError(f'ASSET_DEFINITION_INVALID: {path}: {reason}')
-
-    if not isinstance(value, dict) or not isinstance(value.get('descriptor', {}), dict):
-        raise invalid('definition', '工作流定义和描述符必须是对象')
-    descriptor = dict(value.get('descriptor', {}))
-    for key, target in (('id', workflow_id), ('kind', 'workflow')):
-        if descriptor.get(key, target) != target:
-            raise invalid(f'definition.descriptor.{key}', f'必须与当前目标一致：{target}')
-        descriptor[key] = target
-    for key in ('access_targets', 'data_sources', 'credential_refs'):
-        descriptor.setdefault(key, [])
-    descriptor.setdefault('io_contract', {})
-    if not isinstance(descriptor.get('name'), str) or not descriptor['name'].strip():
-        descriptor['name'] = workflow_id
-    descriptor['metadata'], stripped = model_metadata(descriptor.get('metadata', {}))
-    if descriptor.get('owner_id'):
-        stripped = [*stripped, 'descriptor.owner_id']
-    descriptor['owner_id'] = owner_id
-    steps = value.get('steps', [])
-    if not isinstance(steps, list):
-        raise invalid('definition.steps', '步骤必须是数组')
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict):
-            raise invalid(f'definition.steps[{index}]', '步骤必须是对象')
-        for key in ('step_id', 'name', 'mode'):
-            if not isinstance(step.get(key), str) or not step[key].strip():
-                raise invalid(f'definition.steps[{index}].{key}', '工作流步骤至少要有 step_id、name、mode')
-        if step['mode'] not in WORKFLOW_STEP_MODES:
-            raise invalid(f'definition.steps[{index}].mode', '未知步骤 mode')
-    extra = {
-        key: value[key]
-        for key in ('body_markdown', 'enabled', 'edges', 'schedule_ids', 'datasource_ids')
-        if key in value
-    }
-    try:
-        payload = clean_json({**descriptor, 'steps': steps, **extra})
-        workflow_definition_from_flat(payload)
-    except (ValueError, TypeError, KeyError) as exc:
-        raise invalid(getattr(exc, 'field', 'definition'), str(exc)[:300]) from None
-    return payload, stripped
-
-
-def save_workflow_definition(
-    owner_home,
-    value: dict,
-    workflow_id: str,
-    expected_revision: int | None,
-    *,
-    owner_id: str = '',
-) -> dict:
-    """校验并正式保存工作流定义（供 plugin_host 资产图等共享入口复用）。"""
-    from dataclasses import replace
-    from pathlib import Path
-
-    from .descriptor import asset_descriptor_from_definition, clean_json
-    from .workflow_package_template import WorkflowTemplateError
-    from .workflow_store import (
-        WorkflowDefinition,
-        WorkflowStore,
-        with_workflow_step_refs,
-        workflow_content_changed,
-    )
-
-    home = Path(owner_home)
-    store = WorkflowStore(home)
-    previous = store.get_workflow(workflow_id)
-    if previous is not None:
-        require_revision(home, 'workflow', workflow_id, previous.descriptor.revision, expected_revision)
-    plain = clean_json(value.to_dict() if hasattr(value, 'to_dict') else value)
-    descriptor_raw = plain.get('descriptor') if isinstance(plain, dict) else None
-    if isinstance(plain, dict) and ('description' in plain or isinstance(descriptor_raw, dict) and 'description' in descriptor_raw):
-        where = 'definition.description' if 'description' in plain else 'definition.descriptor.description'
-        raise ValueError(f'ASSET_DESCRIPTOR_INVALID: {where} 不是工作流定义的字段。')
-    plain['descriptor'] = asset_descriptor_from_definition(plain['descriptor'], workflow_id, 'workflow').to_dict()
-    definition = with_workflow_step_refs(WorkflowDefinition.from_any(plain))
-    if (previous is not None and previous.descriptor.owner_id and owner_id
-            and previous.descriptor.owner_id != owner_id):
-        raise PermissionError('WORKFLOW_OWNER_MISMATCH')
-    source = definition.descriptor.metadata.get('derived_from')
-    if isinstance(source, dict):
-        if previous is None or previous.descriptor.metadata.get('derived_from') != source:
-            raise WorkflowTemplateError('WORKFLOW_TEMPLATE_SOURCE_HOST_ONLY')
-    metadata, stripped = model_metadata(definition.descriptor.metadata)
-    if definition.descriptor.owner_id:
-        stripped = [*stripped, 'descriptor.owner_id']
-    definition = replace(
-        definition,
-        descriptor=replace(definition.descriptor, metadata=metadata, owner_id=owner_id),
-    )
-    note = (
-        monitor_content_update_note(home, 'workflow', workflow_id)
-        if previous is not None and workflow_content_changed(definition, previous)
-        else ''
-    )
-    saved = store.save_workflow(definition, expected_revision=expected_revision)
-    result = clean_json(saved.to_dict()) | {'stripped_metadata_keys': stripped}
-    if note:
-        result['monitor_usage_note'] = note
-    return result
-
-
-def preview_workflow_analysis_skills(owner_home, definition) -> dict:
-    """静态解析工作流分析步骤引用的 skill，不执行脚本/模型、不建运行账本。"""
-    from pathlib import Path
-
-    from .skill_adapter import get_owner_skill_descriptor, list_owner_skill_descriptors
-    from .workflow_store import WorkflowDefinition
-
-    home = Path(owner_home)
-    defn = WorkflowDefinition.from_any(definition)
-    steps = []
-    for step in defn.steps:
-        if step.mode in ('llm_skill_analysis', 'hybrid'):
-            found = []
-            for reference in getattr(step, 'skill_ids', ()):
-                get_owner_skill_descriptor(home, reference)
-                found.append(reference)
-            tags = getattr(step, 'skill_tags', ())
-            if tags:
-                for desc in list_owner_skill_descriptors(home):
-                    parts = []
-                    for key in ('name', 'summary', 'refs', 'tags'):
-                        val = desc.get(key)
-                        if isinstance(val, str):
-                            parts.append(val)
-                        elif isinstance(val, (list, tuple)):
-                            parts.extend(str(x) for x in val if isinstance(x, str))
-                    text = ' '.join(parts)
-                    if any(tag in text for tag in tags):
-                        ref = desc.get('metadata', {}).get('stable_id') or desc['id']
-                        if ref not in found:
-                            found.append(ref)
-            steps.append({'step_id': step.step_id, 'resolved_skills': list(dict.fromkeys(found))})
-    return {'status': 'previewed', 'llm_involved': False, 'steps': steps}

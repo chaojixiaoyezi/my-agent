@@ -417,7 +417,7 @@ def _recorder(action, payload, authorized, context, conversation, store):
     result = backend.compile_recording_to_script(home, recording_id=payload["recording_id"],
         script_id=payload.get("script_id", ""), title=payload.get("title", ""),
         parameter_overrides=payload.get("parameter_overrides"), save_to_store=payload["save_to_store"],
-        scope=scope, workspace_root=directory, generate_workflow=payload["generate_workflow"], generate_skill=payload["generate_skill"])
+        scope=scope, workspace_root=directory, generate_skill=payload["generate_skill"])
     return DomainResult(200, result)
 
 

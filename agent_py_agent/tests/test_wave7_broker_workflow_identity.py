@@ -9,10 +9,6 @@ import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-)
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows import datasource_runtime as runtime
 from agent_py_agent.tests.legacy_asset_records import legacy_versions
@@ -65,56 +61,6 @@ def test_workspace_scripts_tools_read_and_run(tmp_path):
     assert result.ok and json.loads(result.output)['output_data']['value'] == 2
 
 
-# LLM: 用真实工作流定义和账本，不让模型回调替代最终输出合同。
-# 函数用途: 检查工作流最终字段缺失及类型错误均产生结构化断点。
-@pytest.mark.parametrize('output', [{}, {'report_uri': 1}])
-def test_workflow_final_contract_hard_stop(tmp_path, output):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    desc = AssetDescriptor.from_dict({'id': 'daily', 'kind': 'workflow', 'name': '日报',
-        'io_contract': {'outputs': ['report_uri'], 'output_types': {'report_uri': 'string'}}})
-    definition = WorkflowDefinition(desc, (WorkflowStepSpec('judge', '研判', 'llm_skill_analysis'),))
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: output)
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'failed'
-    assert result.breakpoint['error_code'] == 'WORKFLOW_OUTPUT_CONTRACT_VIOLATION'
-    assert result.workflow_name == '日报' and result.total_steps == result.completed_steps == 1
-    assert engine.store.load_run(result.workflow_run_id).breakpoint == result.breakpoint
-
-
-# LLM: 历史不可用时从原pending步恢复必须拦截漂移；明确允许后才可采用当前版本。
-# 函数用途: 验证暂停、脚本版本冻结、默认拦截和显式放行后的前缀保留。
-def test_workflow_resume_drift_gate_and_breakpoint(tmp_path):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('prefix', '前序', 'llm_skill_analysis'),
-        WorkflowStepSpec('confirm', '确认', 'llm_skill_analysis'),
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect')))
-    pauses = []
-    # LLM: 确认首次暂停、重跑后完成；前序是独立成功步骤，不把暂停误当成功前缀。
-    # 函数用途: 模拟一次确认暂停的分析器。
-    def analyze(spec, *_):
-        if spec['step_id'] == 'confirm' and not pauses:
-            pauses.append(True)
-            return {'_pause_for_resume': True}
-        return {'approved': True}
-    engine = WorkflowEngine(tmp_path, analysis_handler=analyze)
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    paused = engine.run_workflow(definition.to_dict())
-    assert getattr(paused, 'breakpoint', None) and paused.breakpoint['step_index'] == 2
-    frozen = engine.store.load_workflow_snapshot(paused.workflow_run_id)['_frozen_scripts']['collect']
-    assert frozen['script_id'] == 'collect' and frozen['code_sha256']
-    save_script(tmp_path, code='print("{\\"value\\": 2}")')
-    blocked = engine.resume_workflow_run(paused.workflow_run_id)
-    assert blocked.breakpoint['error_code'] == 'SCRIPT_REVISION_DRIFT'
-    assert blocked.steps[2].error_code == 'SCRIPT_REVISION_DRIFT' and blocked.steps[2].needs_repair
-    assert engine.store.load_run(paused.workflow_run_id).steps[2].error_code == 'SCRIPT_REVISION_DRIFT'
-    resumed = engine.resume_workflow_run(paused.workflow_run_id, allow_script_drift=True)
-    assert resumed.status == 'succeeded' and resumed.final_output == {'value': 2}
-    assert resumed.steps[0] == paused.steps[0]
-
-
 # LLM: 数据类字段向后兼容且事件身份不构成授权，不接触真实IM。
 # 函数用途: 验证actor两字段经过标准化后仍进入公共事件载荷。
 def test_event_actor_fields_round_trip():
@@ -124,131 +70,6 @@ def test_event_actor_fields_round_trip():
     normalized = module.normalize_event_fact(fact)
     data = module.build_event_payload(module.EventEnvelope(normalized, 'event1', 1, 0, 1))
     assert data['actor_user_ref'] == 'feishu:ou_test' and data['actor_display_name'] == '测试用户'
-
-
-# LLM: R2将不可绕过的硬门限定于版本漂移；宿主显式策略不授予绕过权限。
-# 函数用途: 验证预检失败始终停在当前步，成功前缀及尾步状态准确。
-@pytest.mark.parametrize('policy', ['skip', 'escalate_to_agent'])
-def test_workflow_script_hard_stop_cannot_skip_or_auto_recover(tmp_path, policy):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path, name='broken')
-    calls = []
-    # LLM: 前序分析后修改后续代码且准确历史不可用，漂移必须在runner前被拦截。
-    # 函数用途: 为版本门构造确定性交错。
-    def analyze(*_):
-        save_script(tmp_path, name='broken', code='print("{}")')
-        return {'prefix': True}
-    engine = WorkflowEngine(tmp_path, analysis_handler=analyze,
-        escalation_handler=lambda *args: calls.append(args) or {'recovered': True, 'output_data': {'value': 1}})
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('prefix', '前序', 'llm_skill_analysis'),
-        WorkflowStepSpec('broken', '故障', 'deterministic_script', script_id='broken', on_error=policy),
-        WorkflowStepSpec('tail', '尾步', 'llm_skill_analysis')))
-    run = engine.run_workflow(definition.to_dict())
-    assert run.status in ('failed', 'paused_for_resume')
-    assert run.steps[0].output_snapshot == {'prefix': True} and run.steps[2].status == 'pending'
-    assert run.breakpoint['step_id'] == 'broken' and run.breakpoint['step_index'] == 2
-    assert run.completed_steps == 1 and calls == [] and run.steps[1].error_code == 'SCRIPT_REVISION_DRIFT'
-
-
-# LLM: 默认引擎不能把真实运行失败或缺输出当成功；错误需要保留具体修复指引。
-# 函数用途: 验证默认暂停和repair_guide，不注入任何自动恢复策略。
-@pytest.mark.parametrize('code,error', [('raise RuntimeError("broken")', 'SCRIPT_EXIT_NONZERO'),
-    ('print("{}")', 'SCRIPT_MISSING_OUTPUT_KEYS')])
-def test_r2_runtime_error_default_pauses_with_repair_guide(tmp_path, code, error):
-    from agent_py_agent.agent.assets.descriptor import IOContract
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    ScriptStore(tmp_path).save_script(AssetDescriptor('broken', 'script', '故障', io_contract=IOContract(outputs=('value',))), code)
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('broken', '故障', 'deterministic_script', script_id='broken'),))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'paused_for_resume' and result.needs_repair and result.steps[0].error_code == error
-    assert result.steps[0].escalation_result['repair_guide']['error_code'] == error
-
-
-# LLM: 仅显式skip/宿主注入的恢复回调可处理普通运行错误；与预检硬门区别验证。
-# 函数用途: 验证合法的旧错误策略恢复兼容。
-@pytest.mark.parametrize('policy', ['skip', 'escalate_to_agent'])
-def test_r2_runtime_errors_obey_explicit_policy(tmp_path, policy):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path, code='raise RuntimeError("broken")')
-    save_script(tmp_path, name='healthy')
-    calls = []
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *_: {'done': True},
-        escalation_handler=lambda *_: calls.append(True) or {'recovered': True, 'output_data': {'value': 1}})
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('prefix', '独立数据', 'deterministic_script', script_id='healthy'),
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect', on_error=policy),
-        WorkflowStepSpec('tail', '后续', 'llm_skill_analysis',
-            inputs_map={'value': {'step_id': 'prefix', 'key': 'value'}})))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'succeeded' and result.final_output == {'done': True}
-    assert result.steps[0].status == 'succeeded' and result.steps[0].output_snapshot == {'value': 1}
-    assert result.steps[1].status == ('skipped' if policy == 'skip' else 'succeeded')
-    assert calls == ([] if policy == 'skip' else [True])
-
-
-# LLM: 最后一步保持真实输出；显式类型合同可由成功前序步骤满足，不合并跳过或失败步骤。
-# 函数用途: 验证旧工作流与新强类型工作流都可跨步骤产出所需字段。
-@pytest.mark.parametrize('typed', [False, True])
-def test_r2_workflow_contract_uses_merged_successful_outputs(tmp_path, typed):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    desc = AssetDescriptor.from_dict({'id': 'daily', 'kind': 'workflow', 'name': '日报',
-        'io_contract': {'outputs': ['value'], **({'output_types': {'value': 'integer'}} if typed else {})}})
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, *_: {'value': 1} if spec['step_id'] == 'first' else {'decision': 'alert'})
-    definition = WorkflowDefinition(desc, (WorkflowStepSpec('first', '采集', 'llm_skill_analysis'),
-        WorkflowStepSpec('last', '研判', 'llm_skill_analysis')))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'succeeded' and result.final_output == {'decision': 'alert'}
-
-
-# LLM: 未声明类型的旧工作流描述符可能复用脚本必填键；非空结果保持兼容，完全空输出仍校验。
-# 函数用途: 区分非空旧输出与真正空工作流输出。
-@pytest.mark.parametrize('output,expected', [({'decision': 'alert'}, 'succeeded'), ({}, 'failed')])
-def test_r2_legacy_untyped_workflow_contract(tmp_path, output, expected):
-    from agent_py_agent.agent.assets.descriptor import IOContract
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报', io_contract=IOContract(outputs=('value',))), (
-        WorkflowStepSpec('last', '研判', 'llm_skill_analysis'),))
-    result = WorkflowEngine(tmp_path, analysis_handler=lambda *_: output).run_workflow(definition.to_dict())
-    assert result.status == expected
-
-
-# LLM: 原历史不可用时显式续跑可修好当前脚本，但不批准无可用历史的后续变化；成功前缀不得重跑。
-# 函数用途: 验证修复重钉与后续漂移硬门不会互相混淆。
-@pytest.mark.parametrize('change_tail', [False, True])
-def test_r2_repaired_current_step_repins_only_itself(tmp_path, change_tail):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path, name='broken', code='raise RuntimeError("broken")')
-    save_script(tmp_path, name='tail')
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *_: {'prefix': True})
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('prefix', '前序', 'llm_skill_analysis'),
-        WorkflowStepSpec('repair', '修复', 'deterministic_script', script_id='broken'),
-        WorkflowStepSpec('tail', '尾步', 'deterministic_script', script_id='tail')))
-    paused = engine.run_workflow(definition.to_dict())
-    assert paused.status == 'paused_for_resume' and paused.steps[1].needs_repair
-    (tmp_path / 'scripts/broken/main.py').write_text('print("{}")')
-    if change_tail:
-        save_script(tmp_path, name='tail', code='print("{\\"value\\": 2}")')
-    result = WorkflowEngine(tmp_path)
-    result.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    resumed = result.resume_workflow_run(paused.workflow_run_id)
-    assert resumed.steps[0] == paused.steps[0]
-    if change_tail:
-        assert resumed.status == 'paused_for_resume' and resumed.breakpoint['step_id'] == 'tail'
-        assert resumed.breakpoint['error_code'] == 'SCRIPT_REVISION_DRIFT'
-    else:
-        assert resumed.status == 'succeeded'
 
 
 # LLM: SDK可信预载必须保留签名冻结，但不能无关加载整个工作流/技能/归档服务；公开类的身份和导入方式保持。
@@ -264,9 +85,7 @@ assert 'agent_py_agent.agent.workflows.engine' not in sys.modules
 assert 'agent_py_agent.agent.workflows.script_runner' not in sys.modules
 assert 'agent_py_agent.agent.runtime_errors' not in sys.modules
 import agent_py_agent.agent.workflows as public
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.models import ScriptExecutionResult, StepExecutionRecord, WorkflowRunRecord
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 for name in public.__all__:
     assert getattr(public, name) is locals()[name]
@@ -296,60 +115,6 @@ def test_r2_json_error_report_delegates_exact_arguments(monkeypatch):
     error = ValueError('synthetic')
     assert json_io.runtime_error_report(error, context='sdk-test') is expected
     assert seen == [(error, 'sdk-test')]
-
-
-# LLM: 脚本已编辑也不能让非法修复输出在验证前改变冻结pin、账本或旁件。
-# 函数用途: 验证无效恢复请求在任何持久化之前失败。
-def test_r2_invalid_patch_after_edit_has_no_persistent_effect(tmp_path):
-    from agent_py_agent.agent.assets.descriptor import IOContract
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    ScriptStore(tmp_path).save_script(AssetDescriptor('broken', 'script', '故障', io_contract=IOContract(outputs=('value',))),
-        'raise RuntimeError("broken")')
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('broken', '故障', 'deterministic_script', script_id='broken'),))
-    run = engine.run_workflow(definition.to_dict())
-    folder = engine.store.run_dir(run.workflow_run_id)
-    before = {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob('*') if path.is_file()}
-    (tmp_path / 'scripts/broken/main.py').write_text('print("{\\"value\\": 2}")')
-    with pytest.raises(ValueError, match='SCRIPT_MISSING_OUTPUT_KEYS'):
-        engine.resume_workflow_run(run.workflow_run_id, patched_step_output={})
-    after = {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob('*') if path.is_file()}
-    assert before == after
-
-
-# LLM: 真实脚本退出后注入合成的宿主清理上下文，仅验证合并边界，不冒称真实清理故障已复现。
-# 函数用途: 防止恢复回调覆盖原修复指引或重新带回未脱敏的清理字段。
-@pytest.mark.parametrize('field', ['repair_guide', 'cleanup_error'])
-def test_r2_callback_cannot_overwrite_host_repair_context(tmp_path, field):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path, code='raise RuntimeError("broken")')
-    # LLM: 子进程照常执行；合成附加字段不授执行权，只定位恢复结果的合并和脱敏顺序。
-    # 类用途: 在真实失败之后补入一个用于测试的清理诊断。
-    class ContextRunner(ScriptRunner):
-        # LLM: 原始失败、退出码和输出不变；测试秘密仅为合成占位值。
-        # 函数用途: 给故障结果补入明确不可被回调抹掉的上下文。
-        def run_script(self, *args, **kwargs):
-            result = super().run_script(*args, **kwargs)
-            result.escalation_context['cleanup_error'] = {'error_code': 'SCRIPT_CLEANUP_ERROR',
-                'group_cleanup_verified': False, 'password': 'synthetic-test-secret'}
-            return result
-    engine = WorkflowEngine(tmp_path, escalation_handler=lambda *_: {
-        'recovered': False, 'repair_guide': None, 'cleanup_error': {'group_cleanup_verified': True}})
-    engine.runner = ContextRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect'),))
-    run = engine.run_workflow(definition.to_dict())
-    assert run.status == 'paused_for_resume' and run.needs_repair
-    context = run.steps[0].escalation_result
-    if field == 'repair_guide':
-        assert isinstance(context[field], dict) and context[field]['script_id'] == 'collect'
-    else:
-        assert context[field]['group_cleanup_verified'] is False
-        assert 'synthetic-test-secret' not in json.dumps(context)
 
 
 # LLM: 旧清单规范字节保持不变；新范围必须严格解析且不能污染调用方原字典。
@@ -469,32 +234,6 @@ def test_broker_new_read_topics_and_script_projection(tmp_path):
     assert assets['ok'] and assets['data'][0]['script_name'] == '采集'
 
 
-# LLM: 同一脚本正常运行的摘要revision不是用户改代码；暂停后仍需区分真实修改，不能误报自己的计数写入。
-# 函数用途: 验证前后两步复用同一脚本时可以在未修改代码的情况下恢复。
-def test_workflow_resume_ignores_own_summary_revision(tmp_path):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path)
-    pauses = []
-    # LLM: 只在首次确认时暂停，第二次确认后放行，不模拟真实模型验收。
-    # 函数用途: 构造一次中途暂停。
-    def analyze(*_):
-        if not pauses:
-            pauses.append(True)
-            return {'_pause_for_resume': True}
-        return {'approved': True}
-    engine = WorkflowEngine(tmp_path, analysis_handler=analyze)
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('repeat', 'workflow', '重复采集'), (
-        WorkflowStepSpec('first', '第一次', 'deterministic_script', script_id='collect'),
-        WorkflowStepSpec('confirm', '确认', 'llm_skill_analysis'),
-        WorkflowStepSpec('second', '第二次', 'deterministic_script', script_id='collect')))
-    paused = engine.run_workflow(definition.to_dict())
-    assert paused.status == 'paused_for_resume' and paused.completed_steps == 1
-    resumed = engine.resume_workflow_run(paused.workflow_run_id)
-    assert resumed.status == 'succeeded' and resumed.steps[0].to_dict() == paused.steps[0].to_dict()
-
-
 # LLM: 实际HTTP解码面对畸形name对象时不得str化回显其它资料；只有有限字符串能成为名称。
 # 函数用途: 验证上游响应即使name类型错误也不暴露phone/email。
 def test_identity_invalid_upstream_name_never_stringifies_profile(monkeypatch):
@@ -545,65 +284,6 @@ def test_notification_callback_is_scoped_and_fail_open(tmp_path):
     assert result['recorded'] and result['delivery_status'] == 'unavailable'
 
 
-# LLM: 可用历史仍执行原冻结字节；历史不可用或资产删除必须在runner前拦截。
-# 函数用途: 证明普通连续执行也不会运行未经本次快照批准的新代码。
-@pytest.mark.parametrize('mutation', ['edit', 'edit_history_available', 'delete', 'delete_code'])
-def test_workflow_live_edit_stops_before_next_script(tmp_path, mutation):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    row = save_script(tmp_path)
-    if mutation == 'edit_history_available':
-        legacy_versions(tmp_path, 'script', 'collect', 1, code=row['code'].encode(), ref=row['execution_definition_ref'])
-    calls = []
-    # LLM: 保留真实runner执行，只记录是否已经进入执行口。
-    # 类用途: 观察版本硬门是否先于子进程准备。
-    class CountingRunner(ScriptRunner):
-        # LLM: 转发原参数，不伪造脚本结果。
-        # 函数用途: 记录一次真正的runner入口调用。
-        def run_script(self, *args, **kwargs):
-            calls.append(True)
-            return super().run_script(*args, **kwargs)
-    # LLM: 在前序分析期间修改后续真实资产，制造启动冻结之后的漂移。
-    # 函数用途: 模拟并发编辑者提交新版本。
-    def edit(*_):
-        if mutation in ('edit', 'edit_history_available'):
-            save_script(tmp_path, code='print("{\\"value\\": 2}")')
-        elif mutation == 'delete':
-            ScriptStore(tmp_path).delete_script('collect')
-        else:
-            (tmp_path / 'scripts/collect/main.py').unlink()
-        return {'edited': True}
-    engine = WorkflowEngine(tmp_path, analysis_handler=edit)
-    engine.runner = CountingRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('live', 'workflow', '连续执行'), (
-        WorkflowStepSpec('before', '前序', 'llm_skill_analysis'),
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect', on_error='skip')))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'failed' and result.breakpoint['error_code'] == 'SCRIPT_REVISION_DRIFT'
-    assert calls == [] and result.completed_steps == 1
-
-
-# LLM: 验过的代码与实际执行必须是同一份字节，模拟校验后runner加载前的精确交错，不验证真实并发调度。
-# 函数用途: 证明检查与执行之间的编辑不会替换本次已经批准的代码。
-def test_workflow_check_to_load_uses_same_code_snapshot(tmp_path):
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    save_script(tmp_path)
-    # LLM: runner入口处提交新代码后继续真实原runner，不能替换结果或加载器。
-    # 类用途: 注入检查之后、原load_script之前的确定性交错。
-    class EditingRunner(ScriptRunner):
-        # LLM: 修改的是测试Owner正式资产，原runner仍加载并创建真实子进程。
-        # 函数用途: 让原加载器面对一个刚被编辑过的同名资产。
-        def run_script(self, *args, **kwargs):
-            save_script(tmp_path, code='print("{\\"value\\": 2}")')
-            return super().run_script(*args, **kwargs)
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = EditingRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('race', 'workflow', '同份代码'), (
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect'),))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'succeeded' and result.final_output == {'value': 1}
-    assert '\\"value\\": 2' in ScriptStore(tmp_path).get_script('collect')['code']
 
 
 # LLM: 本地用户和群的实体类型不能被页面参数混淆，本人缺省类型从可信Owner路径推导。

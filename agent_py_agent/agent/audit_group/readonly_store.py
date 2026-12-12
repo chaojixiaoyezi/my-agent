@@ -14,7 +14,7 @@ from ..plugin_host.owner_context import reject_constant, unique_object
 from ..user_space.owner_resolver import resolve_owner_home
 from .access_policy import AuditGroupError, owner_identity
 
-KINDS = ("script", "skill", "workflow", "monitor")
+KINDS = ("script", "skill", "monitor")
 
 
 # LLM: 同时属于原ValueError读取失败合同与审计领域错误；观察端保partial，黑盒端保SOURCE_UNAVAILABLE/503。
@@ -134,7 +134,7 @@ class ReadonlyAssetStore:
             bindings = names(self.root, (*self.parts, "data", "monitors"))
             return [(asset_identifier(identifier), ()) for identifier in sorted(set(jobs) | {
                 name[:-5] for name in bindings if name.endswith(".json")})]
-        collection = {"script": "scripts", "workflow": "workflows", "skill": "skills"}[kind]
+        collection = {"script": "scripts", "skill": "skills"}[kind]
         if kind != "skill":
             return [(asset_identifier(name), (collection, name)) for name in names(self.root, (*self.parts, collection))]
         pending, result = [("skills",)], []
@@ -180,7 +180,7 @@ class ReadonlyAssetStore:
             revision = sha256((body + json.dumps(meta, sort_keys=True) + policy_revision).encode()).hexdigest()
             data.update(id=identifier, kind="skill", enabled=enabled, revision=revision)
             return data
-        collection = {"script": "scripts", "workflow": "workflows"}[kind]
+        collection = {"script": "scripts"}[kind]
         self.check_transaction(collection, identifier)
         data = self.object(collection, identifier, kind + ".json")
         if data is None:

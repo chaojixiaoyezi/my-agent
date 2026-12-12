@@ -20,7 +20,7 @@ import tracemalloc
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,6 @@ from ..runtime_db.operations import (
 )
 from ..runtime_db.schema import runtime_db_path
 from ..scheduler.store_snapshot import read_atomic_store_bytes
-from ..settings.config import DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES
 from ..tooling.process_registry import _process_instance_terminated
 from ..tooling.process_resource_stop import (
     FrozenProcessStop,
@@ -52,8 +51,6 @@ from ..tooling.process_session_records import (
     TASK_PROCESS_SESSION_SCHEMA,
 )
 from ..tooling.process_session_store import ProcessSessionStore, process_session_store_root
-from ..workflows.run_list_index import RunListIndex
-from ..workflows.run_store import WorkflowRunStore
 
 # 停止意图落到记录后，原 host 的监控循环按自己的轮询间隔发现；等待回收要留足余量。
 DEFAULT_BACKGROUND_STOP_TIMEOUT_SECONDS = 10.0
@@ -558,9 +555,6 @@ _EXECUTION_PROCESS_SESSION_SCHEMAS = frozenset({PROCESS_SESSION_SCHEMA, TASK_PRO
 # 调度里 "unknown" 不能视作明确终态，必须单独保留。
 _SCHEDULER_SETTLED_STATUSES = frozenset({"done", "failed", "cancelled", "skipped"})
 _SCHEDULER_ACTIVE_STATUSES = frozenset({"queued", "claimed", "running", "waiting"})
-_WORKFLOW_SETTLED_STATES = frozenset({
-    "succeeded", "completed", "done", "failed", "cancelled", "aborted", "retired", "settled", "skipped",
-})
 _WAKE_ACTIVE_STATUSES = frozenset({"pending", "claimed", "waiting", "queued", "running"})
 _ATTEMPT_TERMINAL_STATUSES = frozenset({*AGENT_RUN_TERMINAL_STATUSES, ATTEMPT_STATUS_RECOVERED})
 
@@ -586,17 +580,6 @@ class _SchedulerSnapshot:
     error: str = ""
     runs_by_run_id: dict[str, list[tuple[str, object]]] = None  # type: ignore[assignment]
     runs_by_task_id: dict[str, list[tuple[str, object]]] = None  # type: ignore[assignment]
-
-
-@dataclass(frozen=True)
-class _WorkflowSnapshot:
-    error: str = ""
-    unsettled_run_ids: frozenset[str] = frozenset()
-    unsettled_task_ids: frozenset[str] = frozenset()
-    settled_run_ids: frozenset[str] = frozenset()
-    settled_task_ids: frozenset[str] = frozenset()
-    settled_ended_at_by_run_id: dict[str, list[object]] = field(default_factory=dict)
-    settled_ended_at_by_task_id: dict[str, list[object]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -794,156 +777,6 @@ def _load_scheduler_snapshot(owner_home: Path) -> _SchedulerSnapshot:
                 seen_task_ids.add(t_id)
                 runs_by_task_id.setdefault(t_id, []).append((status, ended_at))
     return _SchedulerSnapshot(runs_by_run_id=runs_by_run_id, runs_by_task_id=runs_by_task_id)
-
-
-def _extract_workflow_refs(workflow_doc: object, run_ids: set[str], task_ids: set[str]) -> None:
-    if not isinstance(workflow_doc, dict):
-        return
-    for key in ("workflow_run_id", "run_id", "agent_run_id"):
-        val = str(workflow_doc.get(key) or "").strip()
-        if val:
-            run_ids.add(val)
-    for key in ("task_id", "root_task_id"):
-        val = str(workflow_doc.get(key) or "").strip()
-        if val:
-            task_ids.add(val)
-    for nested_key in ("business_context", "escalation_result", "result"):
-        nested = workflow_doc.get(nested_key)
-        if isinstance(nested, dict):
-            _extract_workflow_refs(nested, run_ids, task_ids)
-
-
-def _read_workflow_dir_refs(run_dir: Path, run_ids: set[str], task_ids: set[str]) -> tuple[str, object]:
-    run_file = run_dir / "run.json"
-    try:
-        run_st = _optional_lstat(run_file)
-        if run_st is None:
-            return "", None
-        if stat.S_ISLNK(run_st.st_mode):
-            return "workflow_run_symlink", None
-        run_doc = json.loads(run_file.read_text(encoding="utf-8"))
-        if not isinstance(run_doc, dict):
-            return "workflow_run_invalid", None
-        status = str(run_doc.get("status") or "").strip().lower()
-        ended_at = run_doc.get("ended_at")
-        _extract_workflow_refs(run_doc, run_ids, task_ids)
-        steps_dir = run_dir / "steps"
-        steps_st = _optional_lstat(steps_dir)
-        if steps_st is not None:
-            if stat.S_ISLNK(steps_st.st_mode):
-                return "workflow_steps_dir_symlink", None
-            if stat.S_ISDIR(steps_st.st_mode):
-                with os.scandir(steps_dir) as entries:
-                    step_names = sorted(
-                        entry.name for entry in entries if entry.name.endswith(".json")
-                    )
-                for step_name in step_names:
-                    step_file = steps_dir / step_name
-                    step_st = os.lstat(step_file)
-                    if stat.S_ISLNK(step_st.st_mode):
-                        return "workflow_step_symlink", None
-                    step_doc = json.loads(step_file.read_text(encoding="utf-8"))
-                    if not isinstance(step_doc, dict):
-                        return "workflow_step_invalid", None
-                    _extract_workflow_refs(step_doc, run_ids, task_ids)
-        return f"status:{status}", ended_at
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-        return f"workflow_dir_{type(exc).__name__}", None
-
-
-def _is_safe_workflow_dir_name(name: str) -> bool:
-    return bool(name) and "/" not in name and "\\" not in name and name not in {".", ".."} and ".." not in Path(name).parts
-
-
-def _load_workflow_snapshot(
-    owner_home: Path, *,
-    max_settled_dir_scan: int = DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES,
-    referenced_ids: tuple[str, ...] = (),
-) -> _WorkflowSnapshot:
-    index = RunListIndex(owner_home)
-    runs_dir = owner_home / "data" / "workflow_runs"
-    try:
-        runs_dir_st = _optional_lstat(runs_dir)
-    except OSError as exc:
-        return _WorkflowSnapshot(error=f"workflow_runs_stat_{type(exc).__name__}")
-    if runs_dir_st is not None and stat.S_ISLNK(runs_dir_st.st_mode):
-        return _WorkflowSnapshot(error="workflow_runs_dir_symlink")
-    try:
-        if _optional_lstat(index.path) is None:
-            if runs_dir_st is None:
-                return _WorkflowSnapshot()
-            index.backfill(WorkflowRunStore(owner_home))
-            return _WorkflowSnapshot(error="workflow_index_missing")
-        unsettled_run_ids, direct, settled_page, incomplete = index.report_candidates(
-            settled_statuses=_WORKFLOW_SETTLED_STATES, referenced_ids=referenced_ids,
-            limit=max(0, int(max_settled_dir_scan)),
-        )
-        if incomplete:
-            index.backfill(WorkflowRunStore(owner_home))
-    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
-        return _WorkflowSnapshot(error=f"workflow_index_{type(exc).__name__}")
-
-    unsettled_task_ids: set[str] = set()
-    settled_run_ids: set[str] = set()
-    settled_task_ids: set[str] = set()
-    settled_ended_at_by_run_id: dict[str, list[object]] = {}
-    settled_ended_at_by_task_id: dict[str, list[object]] = {}
-
-    def _inspect_workflow_dir(dir_name: str) -> str | None:
-        if not _is_safe_workflow_dir_name(dir_name):
-            return "workflow_run_id_invalid"
-        run_dir = runs_dir / dir_name
-        try:
-            dir_st = _optional_lstat(run_dir)
-        except OSError as exc:
-            return f"workflow_runs_scan_{type(exc).__name__}"
-        if dir_st is None:
-            return "workflow_run_snapshot_missing" if dir_name in direct and dir_name not in unsettled_run_ids else None
-        if stat.S_ISLNK(dir_st.st_mode):
-            return "workflow_run_dir_symlink"
-        if not stat.S_ISDIR(dir_st.st_mode):
-            return None
-        r_ids: set[str] = {dir_name}
-        t_ids: set[str] = set()
-        outcome, wf_ended_at = _read_workflow_dir_refs(run_dir, r_ids, t_ids)
-        if not outcome and dir_name in direct and dir_name not in unsettled_run_ids:
-            return "workflow_run_snapshot_missing"
-        if outcome and not outcome.startswith("status:"):
-            return outcome
-        status = outcome.removeprefix("status:") if outcome else ""
-        if dir_name in unsettled_run_ids or (outcome and status not in _WORKFLOW_SETTLED_STATES):
-            unsettled_run_ids.update(r_ids)
-            unsettled_task_ids.update(t_ids)
-            settled_run_ids.difference_update(r_ids)
-        elif status in _WORKFLOW_SETTLED_STATES:
-            settled_run_ids.update(r_ids)
-            settled_task_ids.update(t_ids)
-            for rid in r_ids:
-                settled_ended_at_by_run_id.setdefault(rid, []).append(wf_ended_at)
-            for tid in t_ids:
-                settled_ended_at_by_task_id.setdefault(tid, []).append(wf_ended_at)
-        return None
-
-    for dir_name in dict.fromkeys([*sorted(unsettled_run_ids | direct), *settled_page]):
-        err = _inspect_workflow_dir(dir_name)
-        if err:
-            return _WorkflowSnapshot(error=err)
-    settled_run_ids.difference_update(unsettled_run_ids)
-    settled_task_ids.difference_update(unsettled_task_ids)
-    for rid in unsettled_run_ids:
-        settled_ended_at_by_run_id.pop(rid, None)
-    for tid in unsettled_task_ids:
-        settled_ended_at_by_task_id.pop(tid, None)
-
-    return _WorkflowSnapshot(
-        error="workflow_index_incomplete" if incomplete else "",
-        unsettled_run_ids=frozenset(unsettled_run_ids),
-        unsettled_task_ids=frozenset(unsettled_task_ids),
-        settled_run_ids=frozenset(settled_run_ids),
-        settled_task_ids=frozenset(settled_task_ids),
-        settled_ended_at_by_run_id=settled_ended_at_by_run_id,
-        settled_ended_at_by_task_id=settled_ended_at_by_task_id,
-    )
 
 
 def _discover_conversation_snapshot(
@@ -1145,7 +978,6 @@ def _classify_execution_record(
     owner_home_str: str,
     runtime: _RuntimeDbSnapshot,
     scheduler: _SchedulerSnapshot,
-    workflow: _WorkflowSnapshot,
     conversations: _ConversationSnapshot,
     min_settled_age_seconds: int,
     effective_now: float,
@@ -1239,30 +1071,12 @@ def _classify_execution_record(
         else:
             affirmed_sources.append("scheduler")
 
-    wf_raw_ended_ats: list[object] = []
-    if (
-        run_id in workflow.unsettled_run_ids
-        or root_task_id in workflow.unsettled_task_ids
-        or root_task_id in workflow.unsettled_run_ids
-    ):
-        active_reasons.append("workflow_run_unsettled")
-    elif (
-        run_id in workflow.settled_run_ids
-        or root_task_id in workflow.settled_task_ids
-        or root_task_id in workflow.settled_run_ids
-    ):
-        wf_raw_ended_ats.extend(workflow.settled_ended_at_by_run_id.get(run_id, ()))
-        wf_raw_ended_ats.extend(workflow.settled_ended_at_by_run_id.get(root_task_id, ()))
-        wf_raw_ended_ats.extend(workflow.settled_ended_at_by_task_id.get(root_task_id, ()))
-        affirmed_sources.append("workflow")
-
     if active_reasons:
         return {**facts, "classification": "active", "reason": active_reasons[0]}
 
     for owner_err in (
         runtime.error,
         scheduler.error,
-        workflow.error,
         conversations.discovery_error,
         conversations.wake_error,
     ):
@@ -1283,15 +1097,6 @@ def _classify_execution_record(
             settled_timestamps.append(runtime_settled_at)
     if "scheduler" in dedup_sources:
         for _, raw_ts in sched_entries:
-            ts = _valid_settled_timestamp(raw_ts, effective_now=effective_now)
-            if ts is None:
-                authority_ts_complete = False
-            else:
-                settled_timestamps.append(ts)
-    if "workflow" in dedup_sources:
-        if not wf_raw_ended_ats:
-            authority_ts_complete = False
-        for raw_ts in wf_raw_ended_ats:
             ts = _valid_settled_timestamp(raw_ts, effective_now=effective_now)
             if ts is None:
                 authority_ts_complete = False
@@ -1436,7 +1241,7 @@ def _stop_settled_batch(
     return stopped_rows
 
 
-# LLM: 按三态合同（active / unknown / settled）只回收"所属 root/thread/task/run/workflow/scheduler 全链路已证实终态
+# LLM: 按三态合同（active / unknown / settled）只回收"所属 root/thread/task/run/scheduler 全链路已证实终态
 #   且年龄达到阈值"的托管执行进程；绝不按命令正文/进程名/端口猜测，绝不停止 unknown（坏记录、缺范围、状态未明或激活域进程）。
 # 函数用途: 分类并按需冻结/停止已证实终态的遗留后台进程，返回含三态明细与计数的结构化报告。
 def freeze_settled_leftover_processes(
@@ -1563,12 +1368,7 @@ def freeze_settled_leftover_processes(
         }
 
     record_conv_roots: list[Path] = []
-    referenced_ids: set[str] = set()
     for rec in non_terminal:
-        scope = rec.get("execution_scope")
-        if isinstance(scope, dict):
-            referenced_ids.update(value for key in ("run_id", "root_task_id")
-                                  if isinstance(value := scope.get(key), str) and value)
         ct = rec.get("completion_target")
         if isinstance(ct, dict) and ct.get("store_root"):
             cand = Path(str(ct["store_root"])).expanduser().resolve(strict=False)
@@ -1577,24 +1377,6 @@ def freeze_settled_leftover_processes(
 
     runtime = _load_runtime_db_snapshot(owner_home_path)
     scheduler = _load_scheduler_snapshot(owner_home_path)
-    if config is None:
-        from ..common.config_paths import default_config_path
-        from ..settings.config_io import load_simple_yaml
-        from ..settings.normalize import normalize_agent_config
-
-        key = "background_report_settled_sample_entries"
-        try:
-            raw = load_simple_yaml(default_config_path())
-        except FileNotFoundError:
-            raw = {}
-        normalized, _ = normalize_agent_config({key: raw[key]} if key in raw else {})
-        sample_entries = normalized.get(key, DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES)
-    else:
-        sample_entries = getattr(config, "background_report_settled_sample_entries",
-                                 DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES)
-    workflow = _load_workflow_snapshot(
-        owner_home_path, max_settled_dir_scan=sample_entries, referenced_ids=tuple(sorted(referenced_ids)),
-    )
     conversations = _discover_conversation_snapshot(owner_home_path, conversation_roots, record_conv_roots)
 
     eligible_entries: list[tuple[dict[str, object], dict[str, Any]]] = []
@@ -1616,7 +1398,6 @@ def freeze_settled_leftover_processes(
             owner_home_str=owner_home_str,
             runtime=runtime,
             scheduler=scheduler,
-            workflow=workflow,
             conversations=conversations,
             min_settled_age_seconds=min_age,
             effective_now=effective_now,

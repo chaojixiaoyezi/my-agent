@@ -4,7 +4,7 @@
 - `agent_py_agent/agent/conversation/task_resources.py` 核验本轮持久进度、执行权与副作用。
 - `agent_py_agent/agent/scheduler/active_run_closeout.py` 将到期轮次交给现有维护工位，复核后停止并结清。
 - `agent_py_agent/tests/test_scheduler_stall_watchdog.py` 覆盖 TUI 与飞书的检测、续跑竞争、用户决定与调度分页。
-- `agent_py_agent/tests/test_scheduler_merge_recovery.py` 联测两类 owner 的提醒归属、取消墓碑、投递路由与工作流重领。
+- `agent_py_agent/tests/test_scheduler_merge_recovery.py` 联测两类 owner 的提醒归属、取消墓碑和投递路由。
 - `agent_py_agent/tests/test_scheduler_quarantined_wake_heal.py` 覆盖 TUI 与飞书的定时唤醒隔离、原轮结算和后续周期。
 - `agent_py_agent/tests/test_scheduler_wake_progress.py` 验证手动轮次等候前台释放，以及准备阶段耗尽预算后下一轮唤醒仍能执行。
 - `agent_py_agent/tests/test_scheduler_model_recovery.py` 覆盖两类用户的监控模型替代、原会话提醒、暂停恢复与旧代隔离。
@@ -1491,28 +1491,31 @@ agent_py_agent/
 
 ```text
 |-- agent_py_agent/agent/assets/
-|   |-- __init__.py # 四类一等公民资产描述符、存储与拓扑导出
-|   |-- descriptor.py # 统一标准提取键 AssetDescriptor 与候选数据源评估校验
+|   |-- __init__.py # 资产描述符、存储与拓扑导出
+|   |-- descriptor.py # 统一标准提取键 AssetDescriptor 与旧声明的只读兼容
 |   |-- lookup.py # 监控和固定脚本查询共用的分页与续页回执
 |   |-- monitor_adapter.py # 只读投影监控计划、引用与旧绑定，独立旧绑定显示为停用
 |   |-- script_effects.py # 脚本副作用声明 effects 词表与启动后失败的效果裁决（确定失败/结果未确认）
-|   |-- script_store.py # Owner 固化脚本原子存储与数据源/候选评估热更新
+|   |-- script_store.py # Owner 固定脚本原子存储与监控修复待确认记录
 |   |-- skill_adapter.py # Owner Skill frontmatter 向统一 AssetDescriptor 适配
 |   |-- topology.py # Monitor/Workflow/Script/Skill 自由组合拓扑图与环路检测
-|   `-- workflow_store.py # Owner 工作流 JSON+MD 双层定义存储与步骤 Skill 挂载
+|   `-- workflow_store.py # 旧工作流的只读覆盖目录和步骤查询
 |-- agent_py_agent/agent/workflows/
-|   |-- __init__.py # 工作流执行引擎、脚本运行器与断点存储导出
-|   |-- engine.py # 双模态工作流引擎、失败上抛 Agent 与断点续跑
-|   |-- models.py # 步骤运行回执与工作流运行快照数据模型
-|   |-- run_store.py # 工作流运行快照与步骤产物持久化；出错暂停/未确认运行被下一轮关闭（不重做）与显式裁决
+|   |-- __init__.py # 按需导出脚本运行器和执行结果
+|   |-- models.py # 脚本回执与投递意向
+|   |-- run_summary_index.py # 脚本摘要索引与 SQLite 连接
+|   |-- run_summary_spool.py # 待写回的脚本运行摘要
+|   |-- run_artifacts.py # 受控脚本产物发布
+|   |-- drawer_secret_guard.py # 脚本抽屉内的凭据检查与隔离
 |   `-- script_runner.py # 受控子进程脚本执行器与凭据环境清洗
 |-- agent_py_agent/agent/observability/
 |   |-- __init__.py # 工具耗时遥测账本与任务调用检查器导出
 |   |-- health_metrics.py # S0-5 热路径无锁的分片计数器/延迟直方图（读时合并）与线程出生计数
 |   |-- task_call_inspector.py # 每次布置任务的完整代理/模型/资产/工具调用数据聚合
 |   `-- telemetry_ledger.py # 每个工具调用耗时账本与 P50/P95/Max 统计聚合
-|-- agent_py_agent/agent/tooling/scripts_tool.py # Agent 固化脚本管理、候选源评估与单次运行工具
-|-- agent_py_agent/agent/tooling/workflows_tool.py # Agent 工作流管理、动态 Skill 绑定与断点续跑工具
+|-- agent_py_agent/agent/tooling/scripts_tool.py # 固定脚本管理、离线试跑、修复确认与单次运行
+|-- agent_py_agent/tests/test_datasource_retirement.py # 旧数据源声明、磁盘保全与停用回执
+|-- agent_py_agent/tests/test_legacy_workflow_retirement.py # 旧工作流只读查询、调度拦截和历史保全
 |-- agent_py_agent/agent/tooling/result_display.py # 工作流与归档读取结果的有界展示摘要，保留原机器结果
 |-- agent_py_agent/tests/test_business_model_tools.py # 普通回合业务工具发现、宿主身份、空间与后台代理真实服务回归
 |-- agent_py_agent/tests/test_business_tool_display.py # 工具结果经进度与 TUI 渲染的摘要及完整归档回归
@@ -1520,8 +1523,8 @@ agent_py_agent/
 |-- agent_py_agent/agent/plugin_host_broker_topics.py # 插件宿主只读主题投影与同 Owner 资产适配
 |-- agent_py_agent/tests/test_asset_descriptors_and_stores.py # 标准提取键、脚本/工作流存储与拓扑单测
 |-- agent_py_agent/tests/test_monitor_and_skill_asset_adapters.py # Monitor 与 Skill 资产描述符适配单测
-|-- agent_py_agent/tests/test_workflow_script_engine.py # 双模态工作流引擎、错误上抛与断点续跑单测
-|-- agent_py_agent/tests/test_scripts_and_workflows_tools.py # scripts 与 workflows 工具合同单测
+|-- agent_py_agent/tests/test_workflow_script_engine.py # 脚本运行、输入输出与进程清理
+|-- agent_py_agent/tests/test_scripts_and_workflows_tools.py # 固定脚本工具合同单测
 |-- agent_py_agent/tests/test_telemetry_ledger_and_inspector.py # 工具耗时账本与任务调用检查器单测
 |-- agent_py_agent/tests/test_plugin_broker_api.py # 插件 Broker 资产/遥测/受控执行与 Owner 隔离单测
 |-- docs/design/COMPOSABLE_WORKFLOW_SCRIPT_PLUGIN_BROKER.md # 可组合工作流、固化脚本一等公民与插件遥测接口设计文档
@@ -2296,8 +2299,7 @@ agent_py_agent/
 |   |   |-- asset_dependents.py # 结构化资产依赖反查、监控引用投影及更新 CAS 预检
 |   |   |-- asset_metadata.py # 资产归属和触发提示归一、宿主管理字段剥离，不授予执行权限
 |   |   |-- pitfalls.py # 按资产 ID 维护已知陷阱侧账本，不修改描述符或发布版本
-|   |   |-- revision_history.py # 已知问题的侧账本与提炼草稿维护
-|   |   `-- source_manifest.py # Owner 数据源清单修订与告警去重，不连接端点或解析真实凭据
+|   |   `-- revision_history.py # 已知问题的侧账本与提炼草稿维护
 |   |-- capability/
 |   |   |-- asset_evolution_replay.py # 候选依赖回放闸，原始输入只用于临时 stage，回执不携快照正文
 |   |   |-- inbound_indicators.py # 有界提取入站指标供方法软推荐，不读取附件或执行动作
@@ -2316,11 +2318,7 @@ agent_py_agent/
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
 |   |   `-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   `-- workflows/
-|       |-- analysis_gate.py # 消费结构化查询健康事实阻断分析，不检查模型正文或另建状态
-|       |-- analysis_isolation.py # 选择单步研判隔离模式，本模块不建立会话、回忆记忆或挂载工具
-|       |-- batching.py # 确定性 foreach 切批、有界调度和聚合，账本仅由协调线程写入
-|       |-- conditions.py # 步骤条件唯一求值/校验：旧 equals 形状原样兼容，类型化 op 表达式与有界正则安全子集
-|       `-- query_health.py # 源报告归一、查询健康回执与安全重试判断，无 I/O 或权限副作用
+|       `-- concurrency_policy.py # 监控运行池并发准入
 `-- skills/
     `-- builtin/
         `-- plugins/
@@ -2398,11 +2396,10 @@ agent_py_agent/
 
 ```text
 |-- agent_py_agent/
-|   |-- runtime_sdk.py # 固定脚本数据源SDK公开导出；唯一实现位于agent/workflows/runtime_sdk.py
+|   |-- runtime_sdk.py # 固定脚本工作上下文 SDK 公开导出；唯一实现位于agent/workflows/runtime_sdk.py
 |   |-- agent/
 |   |   |-- assets/
 |   |   |   |-- browser_recorder.py # 动作记录规范化、秘密剥离与参数化脚本/工作流/Skill草稿编译，不启动浏览器
-|   |   |   |-- datasource_store.py # 数据源规格、0600私有明文凭据引用与受校验SQLite迁移
 |   |   |   |-- turn_extractor.py # 用户回合真实轨迹聚合、脱敏提炼及DRAFT/选择性发布
 |   |   |   `-- workspace_assets.py # 四类项目资产只读覆盖、CAS晋升与两阶段批量保存
 |   |   |-- conversation/
@@ -2413,16 +2410,13 @@ agent_py_agent/
 |   |   |   |-- action_specs_v2_ext.py # 本轮20个准确Host v2动作的闭合schema、能力与幂等规格
 |   |   |   |-- capabilities_v2_handlers.py # 原授权链下新增动作领域分发，不另建权限或幂等账
 |   |   |   `-- observations.py # 工作区/资产冷读投影与后台进程线程/task可见性过滤
-|   |   |-- tooling/
-|   |   |   `-- datasources_tool.py # 当前owner数据源列表、保存、连接测试、探测与迁移工具
 |   |   `-- workflows/
-|   |       |-- datasource_runtime.py # 脚本合同冻结绑定、临时私有清单与真实秘密值输出脱敏
-|   |       `-- runtime_sdk.py # 脚本进程逻辑代号句柄及受只读/表范围约束的SQLite查询实现
+|   |       |-- datasource_runtime.py # 当前脚本绑定、工作区和单次执行
+|   |       `-- runtime_sdk.py # 脚本工作上下文、路径解析和投递意向
 |   `-- tests/
 |       |-- test_browser_recorder_compiler.py # 动作编译、秘密剥离、URL/网络边界与真实ScriptStore入口
 |       |-- test_cli_dir_and_workspace_assets.py # 三目录别名、管理员双根、普通用户边界与资产覆盖/晋升/批量保存
 |       |-- test_conversation_thread_fork.py # 主线程安全工具边界、Compact/人格继承、源不变及目录CAS
-|       |-- test_datasource_keyring_and_script_binding.py # 私有凭据、SQLite、脚本绑定/脱敏及迁移状态边界
 |       |-- test_plugin_host_v2_five_capabilities.py # 20个新增Host动作、闭合参数、能力/幂等与owner隔离
 |       |-- test_tui_turn_completion_and_bg_watch.py # 完成行/历史回放、Footer、后台只读观察、导航和日志边界
 |       `-- test_turn_asset_extractor.py # 回合检索、真实轨迹、脱敏DRAFT、选择发布、依赖及失败回滚
@@ -2798,7 +2792,7 @@ B2 启动模式组件（不是实际 C/W ready 证明）：
 - `agent_py_agent/tests/test_wave8_p0_locks_pty_and_diagnostics.py`：验证 `common/json_io.py` 弱引用路径锁跨模块共享、PTY 会话级空闲超时冻结与惰性巡检、以及显式开启时的有界 `tracemalloc` 资源诊断快照。
 - `agent_py_agent/tests/test_wave8_p1_selection_skill_schema_caches.py`：验证消息位置索引容量与惰性 `deepcopy`、`skill_service.py` 单次读取 TOCTOU 防护与目录全量资源签名缓存、以及 `ToolModelSpec` 哈希校验后的 provider schema 投影缓存。
 
-### 2026-10-25 七项能力的新增入口与直接测试
+### 2026-10-25 七项能力的新增入口与直接测试（历史记录，数据源与工作流执行入口已退役）
 
 - `agent_py_agent/runtime_sdk.py`：公开 `get_datasource` / `query_sql` / `DatasourceHandle`，只重导出唯一工作流SDK；不据设计简称宣称存在 `my_agent_runtime` 兼容模块。
 - `agent_py_agent/agent/assets/browser_recorder.py`：持久化安全动作序列并编译参数化脚本及可选工作流/Skill；创建记录不启动浏览器，真实采集/回放和部署另验。

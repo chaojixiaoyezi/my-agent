@@ -8,11 +8,6 @@ import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.capability import decision_candidates as candidates
 from agent_py_agent.agent.capability.router import CapabilityRouter
 from agent_py_agent.agent.capability.skill_search_tool import SkillSearchTool
@@ -71,31 +66,6 @@ def _script(agent, identifier, *, metadata=None, enabled=True, workspace=False):
         target_scope="workspace" if workspace else "owner")
 
 
-# LLM: refs.scripts 从原工作流步骤汇总，额外工作流引用仍按描述符保留。
-# 函数用途: 用现有 Store 建立可见或隐藏工作流。
-def _workflow(agent, identifier, *, scripts=(), metadata=None, enabled=True):
-    steps = tuple(WorkflowStepSpec(f"step-{index}", "review", "deterministic_script", script_id=script)
-                  for index, script in enumerate(scripts))
-    descriptor = AssetDescriptor(id=identifier, kind="workflow", name=identifier, summary=f"inventory {identifier}",
-        metadata=metadata or {}, enabled=enabled)
-    return WorkflowStore(agent.home_paths.owner_home_dir).save_workflow(
-        WorkflowDefinition(descriptor, steps, body_markdown="WORKFLOW-SIDE-FILE-MUST-NOT-BE-READ"))
-
-
-def _hidden_workflow(agent, monitor_id, *, scripts=()):
-    home = agent.home_paths.owner_home_dir
-    identifier = f"monitor-{monitor_id}"
-    _workflow(agent, identifier, scripts=scripts)
-    path = home / "workflows" / identifier / "workflow.json"
-    payload = json.loads(path.read_bytes())
-    payload["metadata"].update(hidden=True, composition={"monitor_id": monitor_id},
-                               base_workflow_pin={"id": "base", "version": 1})
-    path.write_text(json.dumps(payload))
-    hidden = WorkflowStore(home).get_workflow(identifier)
-    assert hidden.descriptor.metadata["hidden"] is True
-    return hidden
-
-
 # LLM: 只构造原 Tool snapshot 的必要属性；实际选择仍调用生产候选及映射函数。
 # 函数用途: 为公开方法候选绑定当前 agent。
 def _tool_snapshot(agent):
@@ -145,8 +115,6 @@ def test_invisible_parents_promote_children_and_hidden_methods_are_not_searchabl
     agent = _surface(tmp_path)
     _script(agent, "orphan", metadata={"member_of": ["workflow:monitor-hidden", "workflow:disabled", "skill:missing"]})
     _script(agent, "secret", metadata={"hidden": True})
-    _hidden_workflow(agent, "hidden", scripts=("orphan",))
-    _workflow(agent, "disabled", scripts=("orphan",), enabled=False)
     cards = candidates.asset_cards_for_agent(agent)
     assert [card.id for card in cards] == ["script:owner:orphan"]
     result = SkillSearchTool(agent).execute({"action": "search", "query": "orphan"})
@@ -305,7 +273,6 @@ def test_get_excludes_disabled_and_hidden_children(tmp_path):
     _script(agent, "visible")
     _script(agent, "disabled", enabled=False)
     _script(agent, "secret", metadata={"hidden": True})
-    _hidden_workflow(agent, "hidden-flow")
     result = SkillSearchTool(agent).execute({"action": "get", "skill_id": "owner:review"})
     assert result.ok
     assert json.loads(result.output)["bound_methods"] == [

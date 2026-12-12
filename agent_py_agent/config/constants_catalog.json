@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2098,
+  "count": 2083,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1586,14 +1586,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "流程图节点数硬上限，超出截断并给出 FLOW_TRUNCATED 提示。"
-    },
-    {
-      "name": "FLOW_SUBWORKFLOW_DEPTH_COUNT",
-      "file": "agent_py_agent/agent/assets/asset_flow.py",
-      "value": 5,
-      "unit": "个",
-      "category": "其它",
-      "description": "子工作流最多展开的层数（根工作流为第 0 层）。"
     },
     {
       "name": "_STORE_MAX_BYTES",
@@ -6820,22 +6812,6 @@
       "description": "连续不计数满24小时且至少五次非batch尝试才结案；纯批次失败只隔离执行并提醒。"
     },
     {
-      "name": "_SOURCE_BYTES",
-      "file": "agent_py_agent/agent/conversation/workflow_artifact_observation.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "其它",
-      "description": "一次验证正式工作流产物索引时允许读取的最大源文件字节数。"
-    },
-    {
-      "name": "_WORKFLOW_CONTENT_BYTES",
-      "file": "agent_py_agent/agent/conversation/workflow_artifact_observation.py",
-      "value": 67108864,
-      "unit": "字节",
-      "category": "其它",
-      "description": "与正式RUN_OUT生产上限一致；不改变普通任务产物或上传预算。"
-    },
-    {
       "name": "TOOL_CATALOG_LIMIT_COUNT",
       "file": "agent_py_agent/agent/core.py",
       "value": 80,
@@ -7026,22 +7002,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单版业务资产允许核验并按页读取的最大总字节数（64 MiB）。"
-    },
-    {
-      "name": "WORKFLOW_DOWNLOAD_CHUNK_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_artifact_stream.py",
-      "value": 65536,
-      "unit": "字节",
-      "category": "其它",
-      "description": "下载校验和发送每次读取的字节数，用于限制单连接缓冲。"
-    },
-    {
-      "name": "WORKFLOW_DOWNLOAD_MAX_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_artifact_stream.py",
-      "value": 67108864,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单个正式工作流产物可以下载的最大字节数。"
     },
     {
       "name": "UPLOAD_MAX_BYTES",
@@ -12612,22 +12572,6 @@
       "description": "普通入站沿用四个阶段槽位，部署配置可热调整。"
     },
     {
-      "name": "DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS",
-      "file": "agent_py_agent/agent/settings/config.py",
-      "value": 4096,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "工作流正则在求值时读取的默认字符预算，与随包 YAML 一致。"
-    },
-    {
-      "name": "DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT",
-      "file": "agent_py_agent/agent/settings/config.py",
-      "value": 8,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "工作流 foreach 批和 DAG 节点共用的默认并发上限。"
-    },
-    {
       "name": "GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS",
       "file": "agent_py_agent/agent/settings/config.py",
       "value": 30.0,
@@ -15540,62 +15484,6 @@
       "description": "准入 slot 等待超时秒数；超时按拒绝处理，避免请求无限排队。"
     },
     {
-      "name": "_WORKFLOW_DRAIN_GRACE_SECONDS",
-      "file": "agent_py_agent/agent/workflows/batching.py",
-      "value": 0.5,
-      "unit": "秒",
-      "category": "其它",
-      "description": "工作流执行结束后用于排空已提交操作的宽限时间。"
-    },
-    {
-      "name": "_MAX_INT_DIGIT_COUNT",
-      "file": "agent_py_agent/agent/workflows/conditions.py",
-      "value": 1000,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "类型化整数的支持范围：绝对值 < 10**1000。超出者在保存时拒绝；运行时读到的超范围整数按类型不符处理。"
-    },
-    {
-      "name": "BUSINESS_MAINTENANCE_MAX_ROWS",
-      "file": "agent_py_agent/agent/workflows/orphan_maintenance.py",
-      "value": 128,
-      "unit": "行",
-      "category": "上限预算",
-      "description": ""
-    },
-    {
-      "name": "BUSINESS_ORPHAN_AFTER_DAYS",
-      "file": "agent_py_agent/agent/workflows/orphan_maintenance.py",
-      "value": 30,
-      "unit": "天",
-      "category": "其它",
-      "description": ""
-    },
-    {
-      "name": "_COMPLETED_OPERATION_LIMIT_COUNT",
-      "file": "agent_py_agent/agent/workflows/orphan_maintenance.py",
-      "value": 128,
-      "unit": "个",
-      "category": "比例阈值",
-      "description": "保留最近已完成的工作流维护幂等回执数量上限。"
-    },
-    {
-      "name": "_MAX_OPEN_CURSORS",
-      "file": "agent_py_agent/agent/workflows/reference_index.py",
-      "value": 32,
-      "unit": "个游标",
-      "category": "上限预算",
-      "description": "同时保留的工作流引用目录扫描游标上限。"
-    },
-    {
-      "name": "_SCAN_IDLE_SECONDS",
-      "file": "agent_py_agent/agent/workflows/reference_index.py",
-      "value": 60,
-      "unit": "秒",
-      "category": "其它",
-      "description": "超过此空闲秒数的未借出游标可回收。"
-    },
-    {
       "name": "_MAX_WORK_CONTEXT_BYTES",
       "file": "agent_py_agent/agent/workflows/runtime_sdk.py",
       "value": 65536,
@@ -15634,14 +15522,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "输入 v2 保留完整 stdin；大 JSON 不进入单个环境变量，避免 E2BIG。"
-    },
-    {
-      "name": "_WORKFLOW_STOP_POLL_SECONDS",
-      "file": "agent_py_agent/agent/workflows/step_retry.py",
-      "value": 0.2,
-      "unit": "秒",
-      "category": "其它",
-      "description": "等待步骤重试时按此间隔检查工作流停止信号。"
     },
     {
       "name": "SUBAGENT_CLI_DEFAULT_COUNT",

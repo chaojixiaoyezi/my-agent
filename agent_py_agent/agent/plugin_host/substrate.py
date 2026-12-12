@@ -18,7 +18,6 @@ from ..plugin_package import (
 )
 from ..user_space.owner_resolver import OwnerIdentity
 from ..user_space.totp_sso_auth import TotpSSOAuthService
-from ..workflows.debug_nodes import analysis_preview
 from .action_specs import action_spec, required_capabilities
 from .action_specs_substrate import SUBSTRATE_ACTIONS
 from .authorization import revalidate_call
@@ -113,15 +112,6 @@ class GatewaySubstrateDomain:
             return self._package(authorized, context, data)
         if authorized.call.idempotency_key is not None:
             raise HostAPIError('INVALID_SCHEMA')
-        if action == 'workflows.steps.debug':
-            from ..workflows.engine import WorkflowEngine
-            server = self.resources.server
-            analyzer = getattr(server, 'workflow_debug_analyzer', None)
-            result = WorkflowEngine(context.owner_home.home_dir,
-                analysis_handler=analyzer if callable(analyzer) else analysis_preview,
-                debug_node_handler=getattr(server, 'workflow_debug_node_handler', None)).debug_step(
-                    **{**data, 'allow_side_effects': data.get('allow_side_effects', False)})
-            return DomainResult(200, result)
         return DomainResult(200, self._auth(authorized, data))
 
     # LLM: 参数不能选择host_root或verifier；TOTP管理限原manageable_user范围，bool管理员绕过不暴露在schema。

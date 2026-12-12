@@ -1029,6 +1029,10 @@ def _validated_active_runs(store: dict, runs: list[dict]) -> list[dict]:
 # 函数用途: 合并未被占用规则的父子有效到期时间，避免旧顶层退避引起空轮取锁。
 def _job_due_times(job: dict, active_rules, now: float) -> list[float]:
     from .event_sources import event_due_times
+    from .monitor_state import retired_workflow
+
+    if retired_workflow(job):
+        return []
 
     rules = job.get("rules")
     if isinstance(rules, list):

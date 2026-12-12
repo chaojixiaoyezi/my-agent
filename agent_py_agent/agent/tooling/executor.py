@@ -358,6 +358,15 @@ class ToolExecutor:
                 (*states, "persisted", "projected"),
             )
 
+        if not delegated and tool_aliases.retired_workflow_input(request.call.tool_name, request.call.arguments):
+            message = "旧工作流引擎已退役，本次未执行。请把固定步骤写成脚本，用脚本和一段说明重建监控。"
+            decision = ActionDecision("deny", ("TOOL_INVALID_ARGUMENTS",), {
+                "failure_stage": "validation", "boundary_error": message, "next_action": message,
+            })
+            result = _decision_result(request.call, decision, started_at,
+                host_authorization_identity=(request.write_boundary or {}).get("host_authorization_identity"))
+            return ToolExecution(request.call, decision, result, (*states, "validation_failed", "projected"))
+
         call, sources, normalization_error, normalization_details = _normalized_call(request, runtime)
         states.append("normalized")
         if normalization_error:

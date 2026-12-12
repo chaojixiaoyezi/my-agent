@@ -108,6 +108,7 @@ from .monitor_state import (
     persisted_store,
     register_stall,
     restore_persisted_store,
+    retired_workflow,
     run_matches_definition,
     sync_definition_generations,
     uses_interval_window,
@@ -117,6 +118,8 @@ from .policy import ADOPTION_TRIGGER, apply_run_policy, normalize_policy
 from .postcheck import normalize_postcheck
 from .run_preparation import SchedulerRunPreparation
 from .schedule import (
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
     ScheduleValidationError,
     compute_next_run,
     default_misfire_grace_seconds,
@@ -583,6 +586,7 @@ class _SchedulerJobOperations:
             validate_repository_delivery(self, rule.get("delivery"))
         from .event_source_lifecycle import validate_event_job
         validate_event_job(normalized)
+        require_current_monitor(normalized)
         with self._target_admission(normalized), self._mutation_scope() as (store, admission):
             for raw in store["jobs"].values():
                 job, _error = self._parse_job(raw)
@@ -597,6 +601,7 @@ class _SchedulerJobOperations:
             if request.asset_change is not None:
                 from .monitor_state import admit_new_monitor
                 normalized = admit_new_monitor(self, store, normalized, request.asset_change, admission, now=current)
+            require_current_monitor(normalized)
             from .monitor_state import next_alias
             normalized["alias"] = self.due_index.allocate_job_alias() if self.due_index is not None else next_alias(store)
             store["jobs"][str(normalized["job_id"])] = normalized
@@ -641,6 +646,7 @@ class _SchedulerJobOperations:
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
+            require_current_monitor(job)
             if 'notice_policy' in patch:
                 patch = dict(patch)
                 change = patch.pop('notice_policy')
@@ -657,6 +663,7 @@ class _SchedulerJobOperations:
             for rule in updated.get("rules", []):
                 validate_repository_delivery(self, rule.get("delivery"))
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
+            require_current_monitor(updated)
             validate_event_job(updated)
             updated = cancel_retired_event_runs(store, updated, now=current)
             after_commit = []
@@ -664,6 +671,7 @@ class _SchedulerJobOperations:
                 from .monitor_state import apply_monitor_asset_change
                 updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current,
                                                      after_commit=after_commit)
+            require_current_monitor(updated)
             if job.get('script_repair') and (updated.get('rules') or definition_generation(updated) != definition_generation(job)):
                 from .script_repair import clear_repair
 
@@ -730,8 +738,11 @@ class _SchedulerJobOperations:
         repair_decision: str = "",
     ) -> dict[str, object]:
         current = _now(now)
-        with self._target_admission(self.get_job(job_id)), self._mutation_scope() as (store, admission):
+        candidate = self.get_job(job_id)
+        require_current_monitor(candidate)
+        with self._target_admission(candidate), self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
+            require_current_monitor(job)
             if repair_decision and not (job.get('script_repair') and job.get('paused_reason') == 'script_repair'):
                 raise SchedulerConflictError('监控已变化，请重新核对修复。')
             if job.get('script_repair'):
@@ -1139,8 +1150,10 @@ class _SchedulerReservationOperations:
         )
         if candidate["status"] == "deleted":
             raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
+        require_current_monitor(candidate)
         with self._target_admission(candidate), self._mutation_scope(asset_lock=False) as (store, admission):
             job = self._require_job(store, job_id)
+            require_current_monitor(job)
             if job["status"] == "deleted":
                 raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
             if scheduler_job_thread_ids(job) != scheduler_job_thread_ids(candidate):
@@ -1181,37 +1194,6 @@ class _SchedulerReservationOperations:
             )
             store["runs"][str(run["run_id"])] = run
             self._write_store_unlocked(store, admission, history_records=history)
-        return deepcopy(run)
-
-    # LLM: 与 failure_investigation 同形的宿主安排轮：原监控的线程、创建人身份与通知不变，提示词换成整理说明，不跑
-    #   预检/后检/执行目标；只给在用的监控预约，监控有任何活动运行时拒绝（调用方下一拍再试），不排第二轮。
-    # 函数用途: 为监控预约一轮"把固定命令整理成工作流"的模型轮，返回预约的运行记录。
-    def reserve_adoption_run(self, job_id: str, *, rule_id: str = "", prompt: str,
-                             now: float | None = None) -> dict[str, object]:
-        current = _now(now)
-        candidate = self._require_job(
-            self._store_snapshot(readonly=True, asset_lock=False, include_clock=False), job_id,
-        )
-        if candidate["status"] != "active":
-            raise SchedulerConflictError("监控不在运行，未安排整理轮")
-        with self._target_admission(candidate), self._mutation_scope(asset_lock=False) as (store, admission):
-            job = self._require_job(store, job_id)
-            if job["status"] != "active" or scheduler_job_thread_ids(job) != scheduler_job_thread_ids(candidate):
-                raise SchedulerConflictError("监控状态或目标线程已变化，未安排整理轮")
-            self._reconcile_history_runs_unlocked(store, job_id=job_id)
-            if self._job_has_active_run(store, job_id):
-                raise SchedulerConflictError("scheduler job already has an active run")
-            if job.get("rules"):
-                from .monitor_state import manual_rule
-                job = manual_rule(job, rule_id, current)
-            run = _reserved_run(job, trigger=ADOPTION_TRIGGER, scheduled_for=current, dispatch_after=current,
-                                now=current)
-            run.update(use_llm=True, tool=None, execution_target=None, execution_definition_ref=None,
-                       precheck=None, postcheck=None, prompt=str(prompt))
-            run.pop("event_source", None)
-            run.pop("event_batch", None)
-            store["runs"][str(run["run_id"])] = run
-            self._write_store_unlocked(store, admission)
         return deepcopy(run)
 
     # LLM: 空轮排除不读账本；旧副本终态由恢复在预留前对账；退避、规则与活动运行仍在原锁内重核。
@@ -4702,7 +4684,7 @@ def _collect_due_job_keys(
     active_jobs = {str(run["job_id"]) for run in runs}
     active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in runs}
     for job in jobs:
-        if job["status"] != "active":
+        if job["status"] != "active" or retired_workflow(job):
             continue
         job_id = str(job["job_id"])
         rules = job.get("rules")
@@ -4845,8 +4827,14 @@ def _job_sort_time(job) -> float:
     return value if math.isfinite(value) else 1e30
 
 
+def require_current_monitor(job):
+    if retired_workflow(job):
+        raise SchedulerStateError(RETIRED_WORKFLOW_MESSAGE, error_code=RETIRED_WORKFLOW_CODE,
+                                  details={"effect_outcome": "not_started"})
+
+
 def _raw_job_due(row, now):
-    if not isinstance(row, Mapping) or row.get("status") != "active":
+    if not isinstance(row, Mapping) or row.get("status") != "active" or retired_workflow(row):
         return False
     try:
         return 0 < float(row.get("next_run_at") or 0) <= now and float(row.get("backoff_until") or 0) <= now

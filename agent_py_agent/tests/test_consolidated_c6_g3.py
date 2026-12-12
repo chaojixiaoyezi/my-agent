@@ -18,10 +18,6 @@ from agent_py_agent.agent.assets.descriptor import (
     IOContract,
 )
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStore,
-)
 from agent_py_agent.agent.capability.asset_evolution_replay import merge_evolution_candidate
 from agent_py_agent.agent.capability.asset_promotion import _promote_script_asset
 from agent_py_agent.agent.memory_store.candidate_models import (
@@ -33,9 +29,6 @@ from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.lessons import LessonRepository
 from agent_py_agent.agent.scheduler import schedule
 from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
-from agent_py_agent.agent.workflows.analysis_isolation import (
-    resolve_analysis_isolation,
-)
 from agent_py_agent.tests.test_v15_w7_replay_gate import InProcessReplayRunner
 
 # === test_v15_w7_g4_promotion.py: G4无损描述符合并与失败不覆盖。 ===
@@ -170,35 +163,6 @@ def test_lesson_asset_refs_and_old_records_load(tmp_path):
 
 # === test_v15_w8_analysis_isolation.py: 无状态研判的输入边界及轻量子代理条件降级。 ===
 
-# LLM: 纯选择器不发起调用，未知模式保持安全的无状态缺省。
-# 函数用途: 核对默认、显式及条件降级的机器事实。
-@pytest.mark.parametrize('params,requested,note', [
-    ({}, 'stateless_skill', ''),
-    ({'analysis_isolation': 'stateless_skill'}, 'stateless_skill', ''),
-    ({'analysis_isolation': 'future'}, 'stateless_skill', ''),
-])
-def test_mode_selection_records_fallback(params, requested, note):
-    assert resolve_analysis_isolation(params) == {
-        'requested': requested, 'mode': 'stateless_skill', 'note': note}
-
-
-# LLM: 普通保存不是宿主组合入口；同名metadata既不能认领独立资产，也不能撤销既有宿主归属。
-# 函数用途: 验证隐藏字段不能充当替换另一份工作流的授权令牌。
-def test_ordinary_save_cannot_claim_or_remove_composition_provenance(tmp_path):
-    store = WorkflowStore(tmp_path)
-    forged = {'hidden': True, 'composition': {'monitor_id': 'job48'}}
-    independent = store.save_workflow(WorkflowDefinition(
-        AssetDescriptor(id='monitor-job48', kind='workflow', name='普通流程', metadata=forged), ()))
-    assert not independent.descriptor.metadata.get('hidden')
-    assert 'composition' not in independent.descriptor.metadata
-    path = tmp_path / 'workflows/monitor-job48/workflow.json'
-    payload = json.loads(path.read_bytes())
-    payload['metadata'].update(forged)
-    path.write_text(json.dumps(payload))
-    owned = store.get_workflow('monitor-job48')
-    replaced = store.save_workflow(replace(owned, descriptor=replace(owned.descriptor, metadata={})))
-    assert replaced.descriptor.metadata['hidden'] is True
-    assert replaced.descriptor.metadata['composition'] == owned.descriptor.metadata['composition']
 
 
 # === test_v15_w8_monitor_pool_jitter.py: 监控并发、非阻塞准入及重启稳定错峰的确定性交错测试。 ===

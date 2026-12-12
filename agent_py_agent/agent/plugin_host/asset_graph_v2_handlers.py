@@ -17,10 +17,10 @@ from .conversations import BoundCursor, read_context
 from .errors import HostAPIError
 from .schemas import PAGE_MAX_BYTES, canonical_json, thaw
 
-ASSET_KINDS = ('monitor', 'workflow', 'script', 'skill')
+ASSET_KINDS = ('monitor', 'script', 'skill')
 _KIND_RANK = {kind: rank for rank, kind in enumerate(ASSET_KINDS)}
-_SAVE_KINDS = ('workflow', 'script', 'skill')
-_CANDIDATE_KINDS = ('script', 'workflow', 'skill')
+_SAVE_KINDS = ('script', 'skill')
+_CANDIDATE_KINDS = ('script', 'skill')
 # 列表行里描述与简介最多带的字符数；全文用 assets.get。
 _LIST_TEXT_SIZE = 200
 # 列表单页 JSON 预算：页大小之外再按字节截页，给外壳和 meta 留余量。
@@ -39,8 +39,8 @@ _STATUS = {
 }
 _MESSAGES = {
     'ASSET_NOT_FOUND': '资产不存在，或不在当前 owner 下。',
-    'ASSET_KIND_INVALID': 'kind 只能是 monitor、workflow、script 或 skill（按动作要求）。',
-    'FLOW_ROOT_UNSUPPORTED': '流程图起点只能是 monitor 或 workflow。',
+    'ASSET_KIND_INVALID': 'kind 只能是 monitor、script 或 skill。旧工作流已停用，请用固定脚本和监控。',
+    'FLOW_ROOT_UNSUPPORTED': '流程图起点只能是 monitor。',
     'ASSET_DESCRIPTION_STALE': '改了逻辑但没有同步提交新的 description。',
     'ASSET_DESCRIPTION_INVALID': '描述为空、只有空白，或超过 4000 字。',
     'ASSET_DEFINITION_INVALID': '资产定义没通过校验。',
@@ -164,7 +164,7 @@ def _description_blocks(request, nodes) -> dict:
     monitors = [node['id'] for node in nodes if node['kind'] == 'monitor' and node['id'] in _jobs(request)]
     for job_id, block in read_monitor_blocks(request.home / 'data' / 'scheduler', monitors).items():
         blocks[('monitor', job_id)] = block
-    for kind in ('workflow', 'script'):
+    for kind in ('script',):
         ids = [node['id'] for node in nodes if node['kind'] == kind and node.get('scope_layer', 'owner') == 'owner']
         for asset_id, block in read_description_blocks(request.home, kind, ids).items():
             blocks[(kind, asset_id)] = block
@@ -352,10 +352,8 @@ def _get(request) -> DomainResult:
     asset.update(_detail_description(request, kind, asset_id, detail, block, 'description_history' in include))
     if kind == 'monitor' and asset_id in _jobs(request):
         asset.update(_monitor_fields(request, asset_id))
-    elif kind in ('workflow', 'script'):
+    elif kind == 'script':
         asset['version'] = _version(request, detail)
-        if kind == 'workflow':
-            asset['draft'] = False
     if 'usage' in include:
         asset['usage'] = _usage(request, kind, asset_id, 7)
     if kind == 'skill':
@@ -381,7 +379,7 @@ def _detail_description(request, kind, asset_id, detail, block, history) -> dict
         if explicit is not None:
             fields = {**public_description_fields(explicit, include_history=history), 'description_origin': 'block'}
         return fields
-    if kind in ('workflow', 'script') and detail.get('scope_layer', 'owner') == 'owner':
+    if kind == 'script' and detail.get('scope_layer', 'owner') == 'owner':
         block = read_description_block(request.home, kind, asset_id)
     return public_description_fields(block, include_history=history)
 
@@ -465,15 +463,6 @@ class _FlowLoader:
         job = _jobs(self.request).get(job_id)
         return None if job is None else monitor_view(job_id, job, monitor_description_block(self.request.home, job_id))
 
-    def workflow(self, workflow_id):
-        from ..assets.asset_graph_reads import owner_workflow, workflow_view
-        from ..assets.description_scope import read_description_block
-
-        definition = owner_workflow(self.request.home, workflow_id)
-        if definition is None:
-            return None
-        return workflow_view(self.request.home, definition, read_description_block(self.request.home, 'workflow', workflow_id))
-
     def _script_rows(self):
         if self.scripts is None:
             from ..assets.script_store import ScriptStore
@@ -497,10 +486,6 @@ class _FlowLoader:
     def asset(self, kind, asset_id):
         from ..assets.description_scope import read_description_block, skill_description_fields
 
-        if kind == 'workflow':
-            row = self.workflow(asset_id)
-            return None if row is None else {'kind': kind, 'id': asset_id, 'name': row['name'], 'version': row['version'],
-                                             'description': row['description']}
         if kind == 'script':
             row = self._script_rows().get(asset_id)
             if row is None:
@@ -525,18 +510,11 @@ class _FlowLoader:
         return observed_refs(self.request.home, job_id, window_days=window_days)
 
     def catalog(self):
-        from ..assets.workflow_store import WorkflowStore
-
-        try:
-            workflows = [(item.descriptor.id, item.descriptor.name) for item in WorkflowStore(self.request.home).list_workflows()]
-        except (OSError, ValueError, KeyError):
-            workflows = []
-        return ([('workflow', asset_id, name) for asset_id, name in workflows]
-                + [('script', asset_id, row.get('name') or asset_id) for asset_id, row in self._script_rows().items()]
+        return ([('script', asset_id, row.get('name') or asset_id) for asset_id, row in self._script_rows().items()]
                 + [('skill', asset_id, row.get('name') or asset_id) for asset_id, row in self._skill_rows().items()])
 
 
-# LLM: 起点只认 monitor/workflow；监控可用别名。图的字节预算按单页上限留出外壳余量，超限截断并给 FLOW_TRUNCATED。
+# LLM: 起点只认 monitor；监控可用别名。图的字节预算按单页上限留出外壳余量，超限截断并给 FLOW_TRUNCATED。
 # 函数用途: 返回以监控或工作流为起点的流程图（assets.flow）。
 def _flow(request) -> DomainResult:
     from ..assets.asset_flow import FLOW_ROOT_KINDS, AssetFlowError, build_asset_flow
@@ -549,7 +527,6 @@ def _flow(request) -> DomainResult:
     try:
         flow = build_asset_flow(kind, asset_id, _FlowLoader(request),
                                 observed_window_days=request.payload['observed_window_days'],
-                                expand_subworkflows=request.payload['expand_subworkflows'],
                                 include_observed=request.payload['include_observed'], max_bytes=_PAGE_BUDGET_BYTES)
     except AssetFlowError as error:
         raise _error(error.code) from None
@@ -567,10 +544,6 @@ def _exists(request, kind, asset_id) -> bool:
             from ..assets.monitor_adapter import get_monitor_descriptor
 
             return get_monitor_descriptor(request.home, asset_id) is not None
-        if kind == 'workflow':
-            from ..assets.workflow_store import WorkflowStore
-
-            return WorkflowStore(request.home).get_workflow(asset_id) is not None
         if kind == 'script':
             from ..assets.script_store import ScriptStore
 
@@ -608,7 +581,7 @@ def _save_error(error) -> HostAPIError:
 
 
 # LLM: 只改描述（不给 definition）走 S2 set_asset_description（by_kind=user）；给了 definition 时工作流/脚本走 S2 原工具保存
-# 函数用途: 保存工作流、固定脚本或 skill 描述（assets.save）。
+# 函数用途: 保存固定脚本或 skill 描述（assets.save）。
 def _save(request) -> DomainResult:
     from ..assets.asset_description import DESCRIPTION_MAX_SIZE, AssetDescriptionError
 
@@ -622,8 +595,6 @@ def _save(request) -> DomainResult:
     definition = payload.get('definition')
     if definition is None and description is None:
         raise HostAPIError('INVALID_SCHEMA', 400, 'not_started', 'definition 和 description 至少要给一个。')
-    if payload['draft']:
-        raise _error('ASSET_DEFINITION_INVALID', '工作流草稿已停用，未保存。请改用固定脚本，定时运行可设置监控的 pre_script。')
     if definition is not None and kind == 'skill':
         raise _error('ASSET_DEFINITION_INVALID', 'skill 只能通过本接口修改描述。')
     try:
@@ -634,36 +605,11 @@ def _save(request) -> DomainResult:
                                           by_display=_PAGE_DISPLAY, expected_revision=payload.get('expected_revision'))
             return DomainResult(200, {'asset': {'kind': kind, 'id': payload['id']}, 'revision': saved['revision'],
                                       'description_revision': saved['description_revision'], 'draft': False})
-        if kind == 'workflow':
-            return _save_workflow(request, payload, definition, description)
         return _save_script(request, payload, definition, description)
     except HostAPIError:
         raise
     except (AssetDescriptionError, ValueError, TypeError, KeyError, PermissionError) as error:
         raise _save_error(error) from None
-
-
-def _save_workflow(request, payload, definition, description) -> DomainResult:
-    from ..assets.asset_dependents import (
-        normalize_workflow_payload,
-        save_workflow_definition,
-        workflow_definition_from_flat,
-    )
-    from ..assets.asset_description import description_view
-    from ..assets.description_scope import description_scope, read_description_block
-
-    workflow_id = payload['id']
-    flat, stripped = normalize_workflow_payload(dict(definition), workflow_id, owner_id=request.owner_id)
-    with description_scope(request.home, 'workflow', workflow_id, description, by_kind='user', by_display=_PAGE_DISPLAY):
-        saved = save_workflow_definition(
-            request.home, workflow_definition_from_flat(flat).to_dict(), workflow_id,
-            payload.get('expected_revision'), owner_id=request.owner_id,
-        )
-    revision = (saved.get('descriptor') or {}).get('revision', saved.get('revision'))
-    return DomainResult(200, {'asset': {'kind': 'workflow', 'id': workflow_id}, 'revision': revision,
-                              'description_revision': description_view(
-                                  read_description_block(request.home, 'workflow', workflow_id))['revision'],
-                              'draft': False, 'stripped_metadata_keys': list(stripped)})
 
 
 # LLM: 与脚本工具 register/update 同一路径（ScriptsTool._save）：新建需要 descriptor 与 code，更新沿用旧值；描述作用域内保存。

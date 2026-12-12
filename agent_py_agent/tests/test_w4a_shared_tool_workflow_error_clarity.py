@@ -83,9 +83,6 @@ from agent_py_agent.agent.tooling.runtime_contracts import (
     format_tool_error_details_line,
 )
 from agent_py_agent.agent.tooling.shell import ShellTool, ShellToolOptions
-from agent_py_agent.agent.workflows.run_store import WorkflowExecutionError
-from agent_py_agent.agent.workflows.step_watermarks import commit_verified_watermark
-from agent_py_agent.agent.workflows.tool_steps import execute_tool_step
 from agent_py_agent.tests._tool_runtime_harness import canonical_history_call
 
 
@@ -306,51 +303,7 @@ def test_cp4_mcp_protocol_remote_and_deactivated_closed_mapping() -> None:
     assert closed_out.reported_error_code == "MCP_CONNECTION_CLOSED"
 
 
-def test_cp5_workflow_and_scheduler_extract_real_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _FailingDispatcher:
-        def execute(self, tool_name, arguments, **kwargs):
-            return ToolHandlerOutcome(
-                tool_name,
-                False,
-                json.dumps({"error": "missing input table orders"}, ensure_ascii=False),
-                error_code="RESOURCE_NOT_FOUND",
-                reported_error_code="TABLE_ABSENT",
-                effect_outcome="not_started",
-                next_action="Pass an existing table name",
-                recovery_hint="Check schema catalog",
-            )
-
-    step = SimpleNamespace(
-        step_id="s1",
-        step_type="tool",
-        status="pending",
-        effect_id="",
-        error_code="",
-        error_message="",
-        needs_repair=False,
-        input_snapshot={},
-        output_snapshot={},
-        escalation_result={},
-    )
-    run = SimpleNamespace(workflow_run_id="run-1", workflow_id="wf-1", business_context={})
-    engine = SimpleNamespace(tool_dispatcher=_FailingDispatcher(), tool_registry=None)
-    spec = {"tool_spec": {"tool_name": "query_tool", "arguments": {"x": 1}}}
-    execute_tool_step(
-        engine=engine,
-        run=run,
-        workflow={"workflow_id": "wf-1"},
-        step=step,
-        spec=spec,
-        context={},
-        outputs={},
-    )
-    assert step.status == "failed"
-    assert step.error_message != "Tool failed"
-    assert "missing input table orders" in step.error_message
-    receipt = step.escalation_result["tool_receipt"]
-    assert receipt["reported_error_code"] == "TABLE_ABSENT"
-    assert receipt["next_action"] == "Pass an existing table name"
-
+def test_cp5_scheduler_extract_real_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     exc = PrecheckToolFailure("PRECHECK_TOOL_FAILED", call_id="c-1")
     assert "PRECHECK_TOOL_FAILED" in str(exc) and "c-1" in str(exc)
 
@@ -366,49 +319,6 @@ def test_cp5_workflow_and_scheduler_extract_real_errors(monkeypatch: pytest.Monk
     assert sched_out.output != "" and "private_secret" not in sched_out.output
     assert sched_out.effect_outcome == "not_started"
     assert sched_out.next_action
-
-    cause = OSError(errno.EIO, "io broken")
-    cause.error_code = "STEP_IO_ERR"  # type: ignore[attr-defined]
-    record = SimpleNamespace(
-        workflow_id="wf-1",
-        status="failed",
-        needs_repair=True,
-        escalation_result={},
-        workflow_run_id="run-1",
-        steps=[],
-    )
-    wf_err = WorkflowExecutionError(record, cause)
-    assert wf_err.reported_error_code == "STEP_IO_ERR"
-    assert wf_err.receipt["reported_error_code"] == "STEP_IO_ERR"
-    assert wf_err.receipt["error_type"] == "OSError"
-    assert "io broken" in str(wf_err.receipt["error"])
-    assert wf_err.receipt["next_action"]
-
-    saved_wm: list[dict[str, object]] = []
-    wm_store = SimpleNamespace(
-        save_step_result=lambda _rid, _s: SimpleNamespace(revision=2),
-        save_step_watermark=lambda _rid, _sid, _wm, **kw: saved_wm.append(kw)
-        or SimpleNamespace(escalation_result=kw["publication"]),
-    )
-    wm_step = SimpleNamespace(
-        step_id="s-wm",
-        status="succeeded",
-        watermark={"cursor": "10"},
-        output_snapshot={},
-        escalation_result={"attempt_id": "att-1", "effect_id": "eff-1"},
-        started_at=1.0,
-    )
-    wm_run = SimpleNamespace(
-        workflow_id="wf-wm",
-        workflow_run_id="run-wm",
-        owner_home=Path("/nonexistent_w4a_owner_root"),
-        revision=1,
-    )
-    wm_engine = SimpleNamespace(owner_home=Path("/nonexistent_w4a_owner_root"), store=wm_store)
-    commit_verified_watermark(engine=wm_engine, run=wm_run, step=wm_step, spec={})
-    assert saved_wm and saved_wm[0]["publication"]["state"] == "repair"
-    assert saved_wm[0]["publication"]["error_type"]
-    assert saved_wm[0]["publication"]["error"]
 
 
 

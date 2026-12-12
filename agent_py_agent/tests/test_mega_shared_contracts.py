@@ -12,7 +12,6 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams, RuntimeLoopParams
 from agent_py_agent.agent.conversation import models as conversation_models
-from agent_py_agent.agent.workflows.models import WorkflowRunRecord
 
 
 def dto(name):
@@ -219,60 +218,6 @@ def test_conversation_context_is_optional_host_only_and_not_another_persistent_a
     assert cls.from_dict(legacy.to_dict()).to_dict() == legacy.to_dict()
 
 
-def test_workflow_extensions_keep_positional_defaults_and_real_json_roundtrip():
-    names = ('business_context', 'scope_snapshot', 'scope_revision', 'revision')
-    assert set(names) <= {item.name for item in fields(WorkflowRunRecord)}, 'Workflow extension fields missing'
-    old = WorkflowRunRecord('wf-run', 'workflow', 'owner', 'manual', 'running', 1, 0, 0)
-    for name in names:
-        assert signature(WorkflowRunRecord).parameters[name].kind is Parameter.KEYWORD_ONLY
-    assert (old.business_context, old.scope_snapshot, old.scope_revision, old.revision) == ({}, {}, 0, 0)
-    independent = WorkflowRunRecord('other', 'workflow', 'owner', 'manual', 'running', 1, 0, 0)
-    assert independent.business_context is not old.business_context
-    assert independent.scope_snapshot is not old.scope_snapshot
-    context = dto('BusinessExecutionContext')(**dto_values()['BusinessExecutionContext'])
-    scope = dto('WorkflowScope')('spaces', ('space',), 11)
-    run = replace(old, business_context=context.to_dict(), scope_snapshot=scope.to_dict(),
-                  scope_revision=11, revision=4, execution_definition_ref='sha256:execution')
-    restored = WorkflowRunRecord.from_dict(json.loads(json.dumps(run.to_dict())))
-    assert restored == run
-    assert restored.business_context['task_id'] == 'stask-canonical'
-    assert (restored.business_context['space_revision'], restored.scope_revision,
-            restored.revision, restored.execution_definition_ref) == (7, 11, 4, 'sha256:execution')
-    restored.business_context['selected_method_refs'].append('changed')
-    assert run.business_context['selected_method_refs'] == ['method:1']
-    legacy_json = {key: value for key, value in old.to_dict().items() if key not in names}
-    loaded = WorkflowRunRecord.from_dict(legacy_json)
-    assert (loaded.business_context, loaded.scope_snapshot, loaded.scope_revision, loaded.revision) == ({}, {}, 0, 0)
-
-
-def test_workflow_snapshot_fields_reject_non_json_and_bad_revision_types():
-    assert 'business_context' in WorkflowRunRecord.__dataclass_fields__
-    old = WorkflowRunRecord('wf-run', 'workflow', 'owner', 'manual', 'running', 1, 0, 0)
-    for field_name in ('business_context', 'scope_snapshot'):
-        for bad in (None, [], 'snapshot', {'bad': object()}, {'bad': float('nan')}):
-            with pytest.raises((TypeError, ValueError)):
-                replace(old, **{field_name: bad})
-    for field_name in ('scope_revision', 'revision'):
-        for bad in (None, True, 1.0, '1', -1):
-            with pytest.raises((TypeError, ValueError)):
-                replace(old, **{field_name: bad})
-
-
-def test_workflow_snapshot_input_and_json_output_are_independent():
-    assert 'business_context' in WorkflowRunRecord.__dataclass_fields__
-    business_context = {'task_id': 'stask-canonical', 'selected_method_refs': ['method:1']}
-    scope_snapshot = {'scope_mode': 'spaces', 'space_ids': ['space'], 'scope_revision': 3}
-    run = WorkflowRunRecord('wf-run', 'workflow', 'owner', 'manual', 'running', 1, 0, 0,
-                           business_context=business_context, scope_snapshot=scope_snapshot, scope_revision=3)
-    business_context['selected_method_refs'].append('later')
-    scope_snapshot['space_ids'].append('later')
-    assert run.business_context['selected_method_refs'] == ['method:1']
-    assert run.scope_snapshot['space_ids'] == ['space']
-    encoded = run.to_dict()
-    encoded['business_context']['task_id'] = 'changed'
-    assert run.business_context['task_id'] == 'stask-canonical'
-
-
 def test_host_only_context_fields_require_typed_values_without_using_task_attributes():
     context = dto('BusinessExecutionContext')(**dto_values()['BusinessExecutionContext'])
     for cls, args in ((conversation_models.ConversationThread, ('thread', 'owner')),
@@ -290,47 +235,6 @@ def test_frozen_dto_has_no_mutable_attribute_dictionary_and_is_hashable():
         value = dto(name)(**values)
         assert not hasattr(value, '__dict__')
         assert hash(value) == hash(type(value).from_dict(value.to_dict()))
-
-
-def test_workflow_existing_run_store_persists_and_restores_new_snapshots(tmp_path):
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    context = dto('BusinessExecutionContext')(**dto_values()['BusinessExecutionContext'])
-    scope = dto('WorkflowScope')('spaces', ('space',), 11)
-    owner_home = tmp_path / 'owner'
-    owner_home.mkdir()
-    store = WorkflowRunStore(owner_home)
-    run = WorkflowRunRecord('wf-run', 'workflow', 'owner', 'manual', 'running', 1, 0, 0,
-        business_context=context.to_dict(), scope_snapshot=scope.to_dict(), scope_revision=11,
-        revision=4, execution_definition_ref='sha256:execution')
-    from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition
-
-    snapshot = WorkflowDefinition.from_any({'descriptor': {'id': 'workflow', 'name': 'original',
-        'kind': 'workflow'}, 'steps': [], 'body_markdown': 'original'}).to_dict()
-    store.create_run(run, workflow_snapshot=snapshot)
-    # W3 已接入原 Store 的 CAS：新运行不继承 DTO 修订，真实保存后才推进版本。
-    assert run.revision == 1
-    stale = replace(run)
-    for expected_revision in (1, 2, 3):
-        current_store = WorkflowRunStore(owner_home)
-        run = current_store.load_run(run.workflow_run_id)
-        assert run.revision == expected_revision
-        current_store.save_run(run, expected_revision=expected_revision)
-    with pytest.raises(ValueError, match='WORKFLOW_RUN_REVISION_CONFLICT'):
-        store.save_run(stale, expected_revision=stale.revision)
-    restored = WorkflowRunStore(owner_home).load_run(run.workflow_run_id)
-    assert restored == run
-    assert restored.business_context['task_id'] == 'stask-canonical'
-    assert (restored.business_context['space_revision'], restored.scope_revision,
-            restored.revision, restored.execution_definition_ref) == (7, 11, 4, 'sha256:execution')
-    assert store.load_workflow_snapshot(run.workflow_run_id) == snapshot
-    assert restored.business_context is not run.business_context
-    # 原值 4 的持久化断言不变；现在由真实的四次 CAS 写入产生，不绕过版本门。
-    assert restored.revision == 4
-    other = replace(run, workflow_run_id='other-run', workflow_id='other-workflow')
-    store.create_run(other, workflow_snapshot=snapshot)
-    with pytest.raises(ValueError, match='冻结定义身份与运行不匹配'):
-        store.load_workflow_snapshot(other.workflow_run_id)
 
 
 def test_business_context_old_positional_dto_stays_unproven_without_version_lookup():

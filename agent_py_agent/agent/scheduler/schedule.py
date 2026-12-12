@@ -19,6 +19,10 @@ from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+RETIRED_WORKFLOW_CODE = 'SCHEDULER_WORKFLOW_RETIRED'
+RETIRED_WORKFLOW_MESSAGE = '旧工作流引擎已退役，未执行。可以帮你用固定脚本和一段说明重建监控。'
+
+
 _UTC = timezone.utc
 # cron 表达式固定 5 段（分 时 日 月 周）：与标准 cron 语法一致，少一段多一段都按格式错误拒绝。
 _CRON_PARTS_COUNT = 5

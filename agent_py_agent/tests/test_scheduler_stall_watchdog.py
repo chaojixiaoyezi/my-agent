@@ -99,37 +99,28 @@ def test_unconfirmed_exit_releases_due_lane_once_without_notice(tmp_path, owner,
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('shape', ['capacity', 'paused', 'live_worker', 'session_worker', 'waiting_for_agent', 'paused_for_resume'])
+@pytest.mark.parametrize('shape', ['capacity', 'paused', 'live_worker', 'session_worker'])
 def test_waits_and_live_child_are_observed_without_cancellation(tmp_path, owner, shape):
-    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
     from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 
     agent, repo, job, run = _round(tmp_path, owner, readonly=True)
     worker = None
     try:
-        if shape in ('capacity', 'paused', 'live_worker', 'session_worker'):
-            child = _child(agent, run)
-            if shape in ('live_worker', 'session_worker'):
-                worker = subprocess.Popen(['sleep', '3600'])
-                _legacy_cancelled(agent, child, pid=worker.pid, birth=capture_process_birth_token(worker.pid),
-                                  heartbeat_at=time.time() - 14400, fresh_session_id=shape == 'session_worker')
-                def running(task):
-                    task.status, task.ended_at = 'RUNNING', 0.
-                agent.subagents.mutate(child.id, running)
-            elif shape == 'paused':
-                def pause(task):
-                    task.status = 'PAUSED'
-                    task.attributes['task_control'] = {'state': 'paused'}
-                agent.subagents.mutate(child.id, pause)
-            else:
-                agent.subagents.mutate(child.id, lambda task: setattr(task, 'status', 'PENDING'))
+        child = _child(agent, run)
+        if shape in ('live_worker', 'session_worker'):
+            worker = subprocess.Popen(['sleep', '3600'])
+            _legacy_cancelled(agent, child, pid=worker.pid, birth=capture_process_birth_token(worker.pid),
+                              heartbeat_at=time.time() - 14400, fresh_session_id=shape == 'session_worker')
+            def running(task):
+                task.status, task.ended_at = 'RUNNING', 0.
+            agent.subagents.mutate(child.id, running)
+        elif shape == 'paused':
+            def pause(task):
+                task.status = 'PAUSED'
+                task.attributes['task_control'] = {'state': 'paused'}
+            agent.subagents.mutate(child.id, pause)
         else:
-            wf_id = round_workflow_run_id(run['run_id'], run.get('claim_epoch'))
-            folder = WorkflowRunStore(agent.home_paths.owner_home_dir).run_dir(wf_id)
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / 'run.json').write_text(json.dumps({'workflow_run_id': wf_id, 'status': shape,
-                'concurrency_claim': {'phase': 'executing', 'callback_identity': {'pid': _dead_pid()}}}))
+            agent.subagents.mutate(child.id, lambda task: setattr(task, 'status', 'PENDING'))
         _advance(agent, run['waiting_since'] + 4000)
         retained = repo.get_active_run(run['run_id'])
         assert retained['status'] == 'waiting' and not retained.get('cancel_requested_at')
@@ -401,7 +392,7 @@ def test_shared_dependency_suppresses_makeups_and_escalates_once_after_three_win
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('tool', ['read_file', 'scripts', 'workflows'])
+@pytest.mark.parametrize('tool', ['read_file', 'scripts'])
 def test_direct_rule_without_dispatched_tool_uses_one_makeup(tmp_path, owner, tool):
     from agent_py_agent.agent.conversation.control_commands import _monitor_attention_text
     from agent_py_agent.agent.scheduler.monitor_attention import monitor_attention_facts

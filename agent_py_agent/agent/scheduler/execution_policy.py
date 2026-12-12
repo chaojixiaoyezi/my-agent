@@ -18,7 +18,7 @@ from ..conversation.execution_threads import (
 )
 from ..conversation.host_actor import HostActorError, HostChannelActor, resolve_host_actor
 from ..runtime_errors import DataCorruptionError
-from .schedule import ScheduleValidationError
+from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE, ScheduleValidationError
 
 EXECUTION_DEFAULTS = {"mode": "followup", "model_policy": "inherit", "profile_id": ""}
 
@@ -140,8 +140,8 @@ PRECHECK_SCHEMA = {
 EXECUTION_TARGET_SCHEMA = {
     # 公开参数在 handler 中做白名单校验，以便旧调用先丢弃过时的选择器。
     'type': ['object', 'null'], 'additionalProperties': True,
-    'description': '每轮直接执行当前 workflow/script，不启动外层模型。指定 kind、asset_id 和可选的 input_ref.inputs；定义引用由宿主生成。',
-    'properties': {'kind': {'type': 'string', 'enum': ['workflow', 'script']},
+    'description': '每轮直接执行当前 script，不启动外层模型。指定 kind、asset_id 和可选的 input_ref.inputs；定义引用由宿主生成。',
+    'properties': {'kind': {'type': 'string', 'enum': ['script']},
         'asset_id': {'type': 'string'}, 'execution_definition_ref': {'type': 'object'},
         'input_ref': {'type': 'object', 'additionalProperties': False,
             'properties': {'inputs': {'type': 'object'}}, 'required': ['inputs']}},
@@ -161,10 +161,10 @@ def normalize_execution_target(value, *, require_reference=True):
         extra = sorted(map(str, set(value) - allowed)) if isinstance(value, dict) else []
         raise ScheduleValidationError(
             f'execution_target 字段无效{"：不支持 " + "、".join(extra) if extra else "：必须是 JSON 对象"}；'
-            '例: {"kind":"workflow","asset_id":"<工作流ID>","input_ref":{"inputs":{}}}')
+            '例: {"kind":"script","asset_id":"<脚本ID>","input_ref":{"inputs":{}}}')
     kind, identifier = value.get('kind'), value.get('asset_id')
     if kind not in {'workflow', 'script'} or not isinstance(identifier, str):
-        raise ScheduleValidationError('execution_target 需要 workflow/script 与准确 asset_id')
+        raise ScheduleValidationError('execution_target 需要 script 与准确 asset_id')
     safe_asset_id(identifier)
     reference = value.get('execution_definition_ref')
     if reference is not None:
@@ -176,7 +176,7 @@ def normalize_execution_target(value, *, require_reference=True):
                 or any(c not in '0123456789abcdef' for c in reference['definition_sha256'])):
             raise ScheduleValidationError(
                 'execution_definition_ref 必须是宿主固定的原资产定义引用：它由宿主在保存时生成，不要自己填写或从 get 结果复制；'
-                '去掉该字段，只写 execution_target={"kind":"workflow","asset_id":"<ID>","input_ref":{"inputs":{...}}}')
+                '去掉该字段，只写 execution_target={"kind":"script","asset_id":"<ID>","input_ref":{"inputs":{...}}}')
     elif require_reference and 'pinned_version' not in value:
         raise ScheduleValidationError('execution_target 缺少固定 execution_definition_ref')
     inputs = value.get('input_ref', {'inputs': {}})
@@ -194,9 +194,8 @@ def normalize_execution_target(value, *, require_reference=True):
 # 函数用途: 从原领域读取的完整定义计算稳定执行引用，不执行或保存资产。
 def execution_definition_ref(kind, asset_id, definition):
     from ..assets.descriptor import execution_definition_ref as script_reference
-    from ..assets.workflow_store import execution_definition_ref as workflow_reference
     value = definition.to_dict() if hasattr(definition, 'to_dict') else definition
-    digest = workflow_reference(value, kind=kind) if kind == 'workflow' else script_reference(value, kind=kind)
+    digest = script_reference(value, kind=kind)
     return {'schema_version': 'scheduler_execution_definition.v1', 'kind': kind,
         'asset_id': asset_id, 'definition_sha256': digest}
 
@@ -206,7 +205,9 @@ def resolve_execution_target(agent, value, *, runtime=None):
     target = normalize_execution_target(value, require_reference=False)
     if target is None:
         return None, None
-    name = 'workflows' if target['kind'] == 'workflow' else 'scripts'
+    if target['kind'] != 'script':
+        raise ExecutionTargetError(RETIRED_WORKFLOW_MESSAGE, error_code=RETIRED_WORKFLOW_CODE, reason='workflow_retired')
+    name = 'scripts'
     runtime = runtime or agent.tools.runtime_snapshot(allowed_tools=[name]).runtime(name)
     if runtime is None:
         raise ScheduleValidationError('定时执行目标工具当前不可用')
@@ -214,8 +215,7 @@ def resolve_execution_target(agent, value, *, runtime=None):
     if getattr(tool, 'owner_home', None) != agent.home_paths.owner_home_dir:
         raise ScheduleValidationError('执行目标 owner 不一致')
     store = tool._store()
-    definition = (store.get_workflow(target['asset_id']) if target['kind'] == 'workflow'
-                  else store.get_script(target['asset_id']))
+    definition = store.get_script(target['asset_id'])
     kind, identifier = target['kind'], target['asset_id']
     if definition is None:
         raise ExecutionTargetError(

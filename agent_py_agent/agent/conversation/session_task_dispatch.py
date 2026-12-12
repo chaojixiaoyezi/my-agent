@@ -211,7 +211,7 @@ def dispatch_session_task(
     target_thread: object,
     config: object,
     *, count_pair: bool = True, host_message_context=None, host_channel_actor=None,
-    business_context_intent=None, business_context_factory=None, execution_profile=None,
+    business_context_intent=None, business_context_factory=None,
 ) -> ToolHandlerOutcome:
     """在直接派发入口复核后台身份；普通会话沿原派发事务。"""
     from .background_team_lifecycle import (
@@ -225,7 +225,7 @@ def dispatch_session_task(
 
     args = dict(count_pair=count_pair, host_message_context=host_message_context,
                 host_channel_actor=host_channel_actor, business_context_intent=business_context_intent,
-                business_context_factory=business_context_factory, execution_profile=execution_profile)
+                business_context_factory=business_context_factory)
     if BACKGROUND_IDENTITY_KEY in (getattr(target_thread, "metadata", None) or {}):
         store = agent.conversation_store
         if background_identity_admission_held(store, plan.target_thread_id):
@@ -261,7 +261,7 @@ def _dispatch_session_task_admitted(
     target_thread: object,
     config: object,
     *, count_pair: bool = True, host_message_context=None, host_channel_actor=None,
-    business_context_intent=None, business_context_factory=None, execution_profile=None,
+    business_context_intent=None, business_context_factory=None,
 ) -> ToolHandlerOutcome:
     store = agent.conversation_store
     if host_channel_actor is not None:
@@ -324,7 +324,6 @@ def _dispatch_session_task_admitted(
             **({"business_context_intent": business_context_intent,
                 "business_context_factory": business_context_factory}
                if business_context_intent is not None or business_context_factory is not None else {}),
-            **({"execution_profile": execution_profile} if execution_profile is not None else {}),
         )
         from .session_tasks import SESSION_TASK_TERMINAL_STATUSES
 

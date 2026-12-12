@@ -12,9 +12,7 @@ from ..assets.descriptor import (
     output_contract_fields,
 )
 from ..assets.script_store import ScriptStore
-from ..assets.workflow_store import WorkflowStore
 from ..workflows import ScriptRunner
-from ..workflows.run_store import WorkflowRunStore
 
 
 # LLM: 只解码对象或有界JSON，不解释工具正文的自然语言。
@@ -83,21 +81,6 @@ def merge_evolution_candidate(name, summary, candidate, existing=None):
     return AssetDescriptor.from_dict(descriptor), options
 
 
-# LLM: 仅扫描有界最近运行窗口，按真实脚本ID和成功状态选最多K份快照；不读其他Owner。
-# 函数用途: 得到依赖工作流最近成功的输入输出对。
-def dependent_replay_samples(owner_home, script_id, *, limit=10, run_window=200):
-    workflows = WorkflowStore(owner_home).list_workflows()
-    dependent_ids = {row.descriptor.id for row in workflows if any(step.script_id == script_id for step in row.steps)}
-    if not dependent_ids:
-        return [], False
-    runs = WorkflowRunStore(owner_home).list_runs(limit=run_window)
-    samples = [step for run in runs if run.workflow_id in dependent_ids for step in run.steps
-               if step.script_id == script_id and step.status == 'succeeded'
-               and not query_analysis_blocked(step.escalation_result)]
-    samples.sort(key=lambda step: step.ended_at, reverse=True)
-    return samples[:limit], True
-
-
 # LLM: 布尔不是整数，合同值类型按JSON语义校验；未知类型已由描述符硬门拒绝。
 # 函数用途: 对网络脚本只比较输出合同，不签等价证明。
 def evolution_contract_matches(output, contract):
@@ -121,7 +104,7 @@ def replay_evolution_candidate(owner_home, script_id, code, descriptor, *, optio
     from .skill_learning_publish import SkillLearningGateError
 
     if samples is None:
-        samples, has_dependents = dependent_replay_samples(owner_home, script_id, limit=limit)
+        samples = ()
     selected = list(samples)[:limit]
     network = any(access_target_requires_network(target) for target in descriptor.access_targets)
     if network:

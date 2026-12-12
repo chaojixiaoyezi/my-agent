@@ -6,7 +6,6 @@ import http.client
 import json
 import sqlite3
 import threading
-import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -20,7 +19,6 @@ from agent_py_agent.agent.artifacts.registry import REGISTRY_RELATIVE_PATH
 from agent_py_agent.agent.business_spaces import (
     gap158_w7_fs_watch,
     v13_w9_canary_markers,
-    v13_w11_packages,
     v13_w11_skills_learning,
 )
 from agent_py_agent.agent.business_spaces import v13_store as v13_store_mod
@@ -50,8 +48,6 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     resolve_owner_home,
 )
-from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from scripts.build_capability_package import build_capability_package
 
 
@@ -746,36 +742,6 @@ def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path)
     assert clean_probe("sp-1", None) == []
     assert not (owner_home / "data" / "workflow_run_index.sqlite3").exists()
 
-    # 1. 构造 1 条更早的活跃 WorkflowRun + 60 条更新的已完结 WorkflowRun（超过原 limit=50 截断）。
-    rstore = WorkflowRunStore(owner_home)
-    rstore.create_run(
-        WorkflowRunRecord(
-            workflow_run_id="run-old-active",
-            workflow_id="wf-1",
-            owner_id="local/main",
-            trigger_kind="manual",
-            status="running",
-            started_at=10.0,
-            ended_at=0.0,
-            duration_ms=0.0,
-            business_context={"space_id": "space-nw-13"},
-        )
-    )
-    for idx in range(60):
-        rstore.create_run(
-            WorkflowRunRecord(
-                workflow_run_id=f"run-done-{idx:03d}",
-                workflow_id="wf-1",
-                owner_id="local/main",
-                trigger_kind="manual",
-                status="succeeded",
-                started_at=100.0 + idx,
-                ended_at=101.0 + idx,
-                duration_ms=10.0,
-                business_context={"space_id": "space-nw-13"},
-            )
-        )
-
     # 2. 构造 >110 条线程（活跃后台线程排在 100 名之后）与多页 SessionTask。
     tstore = ThreadStore(ConversationStorage(owner_home))
     active_thread = tstore.create(canonical_user_id="local/main", title="worker-old-agent", owner_id="local/main", owner_home=str(owner_home))
@@ -830,7 +796,6 @@ def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path)
     assert scan(host) == [{"kind": "task", "ref": "t-active-tail", "reason_code": "ACTIVE_TASK"}]
     only_threads = SimpleNamespace(home_paths=host.home_paths, conversation_store=SimpleNamespace(threads=tstore))
     assert scan(only_threads) == [{"kind": "agent", "ref": active_thread.thread_id, "reason_code": "ACTIVE_AGENT"}]
-    assert scan(clean_host) == [{"kind": "workflow_run", "ref": "run-old-active", "reason_code": "ACTIVE_WORKFLOW_RUN"}]
 
     resolver = business_host_ports.build_default_business_space_reference_resolver(host)
     resolved = resolver("agent", "worker-old-agent", None)

@@ -39,7 +39,7 @@ _QUERY_SCHEMA = {"type": "object", "required": ["action"], "additionalProperties
 _INVOKE_SCHEMA = {"type": "object", "required": ["source_owner", "asset_type", "asset_id"],
     "additionalProperties": False, "properties": {
     "source_owner": {"type": "string", "maxLength": 530, "description": "来源用户 ID，不能是本人"},
-    "asset_type": {"type": "string", "enum": ["script", "skill", "workflow", "monitor", "monitor_rule"],
+    "asset_type": {"type": "string", "enum": ["script", "skill", "monitor", "monitor_rule"],
         "description": "多规则监控用 monitor 加 rule_id 或 monitor_rule"},
     "asset_id": {"type": "string", "maxLength": 128, "description": "准确资产 ID，规则可填 monitor_id:rule_id"},
     "expected_revision": {"type": ["string", "integer", "null"], "description": "来源版本，不符拒绝执行"},

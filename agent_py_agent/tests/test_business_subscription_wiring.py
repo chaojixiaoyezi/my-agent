@@ -193,11 +193,7 @@ def test_native_subscription_token_routes_only_explicit_bound_source_and_revokes
     binding = ok(native, 'interfaces.bind', {'surface_ref': 'gateway', 'name': 'signed-source', 'space_ids': [space],
         'default_space_id': space, 'controller': {'mode': 'agent', 'agent_id': assistant}},
         idempotency_key='native-event-binding-0001')['binding_id']
-    from agent_py_agent.tests.test_business_v12_f4_workflows import definition
-    ok(native, 'workflows.create', {'definition': definition('native-source-policy'),
-        'scope': {'scope_mode': 'spaces', 'space_ids': [space]}}, idempotency_key='native-event-policy-0001')
-    sub = ok(native, 'subscriptions.create', {'space_id': space, 'source_ref': binding,
-        'policy_ref': 'workflow:native-source-policy'},
+    sub = ok(native, 'subscriptions.create', {'space_id': space, 'source_ref': binding},
         idempotency_key='native-event-subscribe-0001')['subscription']['subscription_id']
     token = ok(native, 'inbox.tokens.mint', {'space_id': space, 'label': 'scoped-service-token', 'subscription_id': sub},
         idempotency_key='native-event-token-0001')
@@ -254,13 +250,6 @@ def test_native_subscription_token_routes_only_explicit_bound_source_and_revokes
     assert status == 409 and paused['error_code'] == 'SUBSCRIPTION_NOT_ACTIVE'
     ok(native, 'subscriptions.resume', {'subscription_id': sub}, expected_revision=1,
         idempotency_key='native-event-resume-0001')
-    other = ok(native, 'spaces.create', {'name': 'policy-other-space'}, idempotency_key='native-policy-other-0001')['space_id']
-    scope = ok(native, 'workflows.scope.get', {'workflow_ref': 'native-source-policy'})
-    ok(native, 'workflows.scope.set', {'workflow_ref': 'native-source-policy',
-        'scope': {'scope_mode': 'spaces', 'space_ids': [other]}}, expected_revision=scope['scope_revision'],
-        idempotency_key='native-policy-move-0001')
-    status, policy_denied = _signed_native_push(native, {**body, 'event_id': 'policy-denied-event'}, token['secret'])
-    assert status == 403 and policy_denied['error_code'] == 'POLICY_AUTHORIZATION_REQUIRED'
     ok(native, 'interfaces.unbind', {'binding_id': binding}, expected_revision=0,
         idempotency_key='native-event-unbind-0001')
     status, unbound = _signed_native_push(native, {**body, 'event_id': 'unbound-event'}, token['secret'])

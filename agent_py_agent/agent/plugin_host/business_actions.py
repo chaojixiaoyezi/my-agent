@@ -111,8 +111,8 @@ class GatewayBusinessDomain:
             for name in ('_business_host_ports_wired', 'business_reference_reader', 'business_active_references',
                          'business_governance', 'business_background', 'business_capabilities',
                          'business_projection', 'business_subscriptions',
-                         'business_context_provider', 'workflow_engine_factory', 'workflow_agent_steps',
-                         'business_space_reference_resolver', 'business_workflow_reference_reader',
+                         'business_context_provider',
+                         'business_space_reference_resolver',
                          'task_business_context'):
                 if hasattr(base, name):
                     setattr(host, name, getattr(base, name))

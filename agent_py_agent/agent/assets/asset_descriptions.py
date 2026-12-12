@@ -51,8 +51,8 @@ def _check_description_revision(block, expected_description_revision):
 # 函数用途: 从代码写入工作流、固定脚本或 skill 的描述，返回对外描述字段与资产当前的存储 revision。
 def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_display='', change_summary='',
                           expected_revision=None, expected_description_revision=None) -> dict:
-    if kind not in ('workflow', 'script', 'skill'):
-        raise AssetDescriptionError('ASSET_KIND_INVALID', 'kind 只能是 workflow、script 或 skill')
+    if kind not in ('script', 'skill'):
+        raise AssetDescriptionError('ASSET_KIND_INVALID', 'kind 只能是 script 或 skill')
     text = requested_text(text, by_kind=by_kind, by_display=by_display)
     if text is None:
         raise AssetDescriptionError('ASSET_DESCRIPTION_INVALID', '描述不能为空')
@@ -61,21 +61,6 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
         return _set_skill_description(Path(owner_home), asset_id, text, options, expected_revision,
                                       expected_description_revision)
     safe_asset_id(asset_id)
-    if kind == 'workflow':
-        from .workflow_store import WorkflowStore
-
-        store = WorkflowStore(owner_home)
-        with store._locked():
-            current = store._get(asset_id)
-            if current is None:
-                raise AssetDescriptionError('ASSET_NOT_FOUND', f'当前 owner 没有工作流 {asset_id}')
-            revision = current.descriptor.revision
-            _check_revision(revision, expected_revision)
-            _check_description_revision(read_description_block(store.owner_home, 'workflow', asset_id),
-                                        expected_description_revision)
-            block = update_description_block(store.owner_home, 'workflow', asset_id, text,
-                                             owner_id=current.descriptor.owner_id, **options)
-        return {'kind': 'workflow', 'id': asset_id, 'revision': revision, **public_description_fields(block)}
     from .script_store import ScriptStore
 
     store = ScriptStore(owner_home)

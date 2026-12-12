@@ -563,6 +563,36 @@ def _safe_asset_id(value):
 # 描述旁路文件所在的调度根子目录名。
 DESCRIPTION_DIR_NAME = 'descriptions'
 _SIDECAR_SCHEMA = 'scheduler_monitor_description.v1'
+def retired_workflow(job):
+    """同一判断用于可变记录和调度器冻结快照。只识别结构化引用，忽略已删除规则的残留。"""
+    def references(items):
+        return isinstance(items, (list, tuple)) and any(
+            isinstance(item, Mapping) and item.get('kind') == 'workflow' for item in items)
+
+    def targets(row):
+        target = row.get('execution_target')
+        if row.get('workflow_id') or isinstance(target, Mapping) and target.get('kind') == 'workflow':
+            return True
+        for key in ('tool', 'precheck', 'postcheck'):
+            tool = row.get(key)
+            if not isinstance(tool, Mapping):
+                continue
+            if tool.get('name') == 'workflows' or tool.get('tool_name') == 'workflows':
+                return True
+            args = tool.get('arguments')
+            if isinstance(args, Mapping) and str(args.get('action', '')).startswith(('workflows.', 'workflow_runs.')):
+                return True
+        return references(row.get('uses'))
+
+    if targets(job):
+        return True
+    uses = job.get('rule_uses')
+    rules = job.get('rules')
+    return isinstance(rules, (list, tuple)) and any(
+        targets(rule) or (isinstance(uses, Mapping) and references(uses.get(rule.get('id'))))
+        for rule in rules if isinstance(rule, Mapping))
+
+
 USES_KINDS: tuple[str, ...] = ('workflow', 'script', 'skill')
 # 一组 uses（顶层或单条规则）最多的条目数。
 _USES_MAX_COUNT = 32

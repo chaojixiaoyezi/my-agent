@@ -6,7 +6,7 @@ from pathlib import Path
 
 TOPIC_ACTIONS = {'assets_summary': 'assets.list', 'topology': 'assets.topology',
     'recent_tasks': 'telemetry.tasks.list', 'recent_tool_calls': 'telemetry.tool_calls.list',
-    'tool_stats': 'telemetry.tool_stats', 'workflow_runs': 'telemetry.workflows.runs.list',
+    'tool_stats': 'telemetry.tool_stats',
     'workspace_context': 'conversations.threads.workspace.get', 'workspace_assets': 'assets.workspace.list',
     'recordings': 'recorder.sessions.get',
     'capability_packages': 'capability_packages.list', 'identity': 'user_space.identity.resolve',
@@ -85,8 +85,7 @@ def asset_topology(home, owner_id, root=None):
     from .assets.script_store import ScriptStore
     from .assets.skill_adapter import list_owner_skill_descriptors
     from .assets.topology import build_asset_topology
-    from .assets.workflow_store import WorkflowStore
-    rows = [*ScriptStore(home).list_scripts(), *WorkflowStore(home).list_workflows(),
+    rows = [*ScriptStore(home).list_scripts(),
             *list_monitor_descriptors(home), *list_owner_skill_descriptors(home)]
     descriptors = [replace(_descriptor(row), owner_id=owner_id) for row in rows]
     result = build_asset_topology(descriptors, root_key=root)
@@ -130,7 +129,7 @@ def _query_assets(home, owner_id, action, payload, include_source):
     if action == 'assets.topology':
         return asset_topology(home, owner_id, payload.get('root'))
     kind = payload.get('kind', 'all')
-    if kind not in ('all', 'monitor', 'workflow', 'script', 'skill'):
+    if kind not in ('all', 'monitor', 'script', 'skill'):
         raise ValueError('非法资产类型')
     nodes = asset_topology(home, owner_id)['nodes']
     rows = [row for row in nodes if not row.get('missing') and (kind == 'all' or row['kind'] == kind)]
@@ -146,11 +145,6 @@ def _query_assets(home, owner_id, action, payload, include_source):
         if not include_source:
             return {**row, 'code': '', 'source_redacted': True}
         return {**ScriptStore(home).get_script(row['id']), **row}
-    if kind == 'workflow':
-        from .assets.workflow_store import WorkflowStore
-        from .gateway_parts.plugin_broker_api import public_payload
-        detail = public_payload(WorkflowStore(home).get_workflow(row['id']))
-        return {**detail, **row}
     if kind == 'skill':
         return {**row, 'body_markdown': _skill_body(home, row['id']) if include_source else ''}
     from .assets.monitor_adapter import get_monitor_descriptor
@@ -173,16 +167,12 @@ def _owned_descriptor(payload, owner_id):
 # LLM: 所有变更只委托权威存储；不执行保存的脚本，不维护第二套资产账本。
 def mutate_assets(home, owner_id, action, payload):
     from .assets.script_store import ScriptStore
-    from .assets.workflow_store import WorkflowDefinition, WorkflowStepSpec, WorkflowStore
     kind = payload['kind']
-    if action != 'assets.save' or kind not in ('script', 'workflow'):
+    if action != 'assets.save' or kind != 'script':
         raise ValueError('不支持该资产变更')
     descriptor = _owned_descriptor(payload, owner_id)
-    if kind == 'script':
-        options = {key: payload[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds') if key in payload}
-        return ScriptStore(home).save_script(descriptor, payload['code'], **options)
-    steps = tuple(WorkflowStepSpec(**step) for step in payload.get('steps', ()))
-    return WorkflowStore(home).save_workflow(WorkflowDefinition(descriptor, steps, payload.get('body_markdown', '')))
+    options = {key: payload[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds') if key in payload}
+    return ScriptStore(home).save_script(descriptor, payload['code'], **options)
 
 
 # LLM: 复用同一账本与nearest-rank算法；脚本分组只统计scripts/run，分页读全而不截断历史。

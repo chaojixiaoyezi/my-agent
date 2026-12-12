@@ -780,7 +780,6 @@ class RoundSupervision:
             advance_root_wake_index,
         )
         from ..conversation.task_resources import (
-            WorkflowPinScanPending,
             decision,
             round_claim_guard,
         )
@@ -813,9 +812,6 @@ class RoundSupervision:
                 store.tasks.update_status({'task_id': task_id, 'status': 'cancelled',
                                            'expected_status': 'active', 'now': now})
             return self._finish(marked, now)
-        except WorkflowPinScanPending as exc:
-            deferred = watchdog.defer_read(watch, now, exc)
-            return repo.update_round_check(run, {**deferred, 'workflow_pin_scan': exc.cursor})
         except WakeIndexRepairRequired as exc:
             try:
                 advance_root_wake_index(agent.conversation_store.storage, watchdog.EVIDENCE_LIMIT_COUNT, rebuild=True)
@@ -866,7 +862,7 @@ class RoundSupervision:
             children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
             if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
                 return
-            _, _, effects, _, _, _ = round_runtime_facts(agent, current, children)
+            _, _, effects, _, _ = round_runtime_facts(agent, current, children)
             if not effects:
                 _, effects, _ = round_process_facts(agent, current, children)
         status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', watchdog.STALL_CODE)
@@ -880,11 +876,10 @@ class RoundSupervision:
 
 
 def unsafe_for_absence(agent, run):
-    """显式生命周期通知已按原合同核对执行者和后续义务；独立核实工具与工作流权威。"""
+    """显式生命周期通知已按原合同核对执行者和后续义务；独立核实工具与进程状态。"""
     from ..conversation.task_resources import (
         round_process_facts,
         round_runtime_facts,
-        round_workflow_head,
         target_effects_possible,
     )
 
@@ -892,9 +887,8 @@ def unsafe_for_absence(agent, run):
         children = list(agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1))
         if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
             return True
-        _cursor, _last, effects, _visited, approval, workflow_ids = round_runtime_facts(agent, run, children)
+        _cursor, _last, effects, _visited, approval = round_runtime_facts(agent, run, children)
         live, process_effects, _growth = round_process_facts(agent, run, children)
-        workflow_wait, _cursor = round_workflow_head(agent, run, workflow_ids)
-        return bool(approval or workflow_wait or live or process_effects or effects or target_effects_possible(run))
+        return bool(approval or live or process_effects or effects or target_effects_possible(run))
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         return True

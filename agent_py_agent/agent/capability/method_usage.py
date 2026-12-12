@@ -8,7 +8,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from ..conversation.business_contracts import BusinessExecutionContext
-from .skill_learning_store import SkillLearningStore
 from .skill_usage_ledger import _usage_store, learning_usage_binding, record_skill_usage_events
 
 
@@ -123,70 +122,3 @@ def record_read(agent, entry, *, chars):
             row = {'event': 'manual_get', 'kind': kind, 'skill_id': entry.stable_id,
                    'source': 'package' if kind == 'capability_package' else entry.source, 'chars': chars, 'body_chars': chars, **binding}
         record_skill_usage_events(_usage_store(agent), [row], restore_agent=agent)
-
-
-def record_template_selection(tool, definition, source_ref, *, chars=0):
-    with _best_effort('record_template_selection'):
-        """仅原源验证和Store登记成功后调用；纯get/preview不代表选择。"""
-        params = tool.run_params_provider() if callable(tool.run_params_provider) else None
-        row = method_row(params, event='selected', kind='capability_package',
-            stable_id=source_ref['stable_id'], version_ref=source_ref['content_sha256'],
-            activation_id=source_ref['activation_id'], source='accepted_explicit_template_selection', method_source='package',
-            receipt_ref='workflow-definition:' + definition.execution_definition_ref)
-        if row:
-            read = method_row(params, event='manual_get', kind='capability_package',
-                stable_id=source_ref['stable_id'], version_ref=source_ref['content_sha256'],
-                activation_id=source_ref['activation_id'], source='workflow_template_source_read', method_source='package',
-                receipt_ref=row['receipt_ref'], chars=chars)
-            record_skill_usage_events(SkillLearningStore(tool.owner_home / 'data/skill_learning', tool.owner_home / 'skills'), [read, row])
-
-
-def record_workflow_receipts(tool, params, outcome):
-    """观察原run事实；选择、读取、执行分开，不把点选或失败前置门当执行。"""
-    if params.get('action') not in ('run', 'resume', 'workflows.run', 'workflow_runs.resume'):
-        return
-    run_id = outcome.result_envelope.get('workflow_run_id')
-    if not run_id:
-        return
-    try:
-        current = tool.run_params_provider() if callable(tool.run_params_provider) else None
-        if not _context(_producer_params(current))['task_id']:
-            return
-        run = tool._engine().store.load_run(run_id)
-        steps = [step for step in run.steps if step.escalation_result.get('effect_started') is True
-                 and not (step.batches_summary and step.batches_summary.get('total') == 0)
-                 and (step.status in ('succeeded', 'escalated_recovered')
-                      or step.escalation_result.get('tool_receipt', {}).get('handler_executed') is True
-                      or type(step.escalation_result.get('script_execution', {}).get('exit_code')) is int)]
-        if not steps:
-            return
-        rows = []
-        frozen = tool._engine().store.load_workflow_snapshot(run_id)
-        raw = frozen.get('descriptor', {}).get('metadata', {}).get('derived_from', {})
-        reference = raw.get('source_ref', {}) if raw.get('verified') is True else {}
-        if reference.get('kind') == 'capability_package':
-            rows.append(method_row(current, event='executed', kind='capability_package',
-                stable_id=reference['stable_id'], version_ref=reference['content_sha256'],
-                activation_id=reference['activation_id'], source='workflow_run_receipt', method_source='package',
-                receipt_ref=f'workflow_run:{run_id}'))
-        snapshot = tool.skill_snapshot_provider() if callable(tool.skill_snapshot_provider) else None
-        specs = {item['step_id']: item for item in frozen.get('steps', [])}
-        for step in steps:
-            if snapshot is None:
-                break
-            for ref in step.resolved_skill_ids:
-                entry = snapshot.resolve_reference(ref)
-                if entry is None:
-                    continue
-                declared = specs.get(step.step_id, {}).get('skill_ids', [])
-                explicit = any((chosen := snapshot.resolve_reference(item)) is not None
-                               and chosen.stable_id == entry.stable_id for item in declared)
-                selection_source = 'accepted_explicit_skill_selection' if explicit else 'accepted_resolved_skill_selection'
-                for event, source in (('selected', selection_source),
-                                      ('manual_get', 'workflow_skill_details_read'), ('executed', 'workflow_step_receipt')):
-                    rows.append(snapshot_row(current, entry, event=event, source=source,
-                        receipt_ref=f'workflow_run:{run_id}'))
-        record_skill_usage_events(SkillLearningStore(tool.owner_home / 'data/skill_learning', tool.owner_home / 'skills'),
-                                  [row for row in rows if row])
-    except Exception as error:
-        logging.getLogger(__name__).warning('METHOD_USAGE_WORKFLOW_UNRECORDED: %s', type(error).__name__)

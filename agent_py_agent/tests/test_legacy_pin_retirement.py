@@ -31,7 +31,7 @@ def test_legacy_scheduler_target(home):
 
 def test_monitor_binding_read_only(home):
     from agent_py_agent.agent.assets.monitor_adapter import get_monitor_descriptor
-    from agent_py_agent.agent.gateway_parts.plugin_broker_api import dispatch_plugin_broker_request
+    from agent_py_agent.agent.gateway_parts.plugin_broker_api import PluginBrokerService
 
     path = home / "data/monitors/watch.json"
     before = _save(path, {"id": "watch", "kind": "monitor", "refs": {"scripts": ["collect"]},
@@ -39,9 +39,9 @@ def test_monitor_binding_read_only(home):
                                        "base_target": {"kind": "script", "asset_id": "collect"},
                                        "execution_target": {"kind": "script", "asset_id": "old"}}})
     assert get_monitor_descriptor(home, "watch")["refs"] == [{"kind": "script", "id": "collect"}]
+    broker = PluginBrokerService(home, owner_id=home.as_posix().split("/owners/")[1])
     for action in ("assets.bind", "assets.save"):
-        result = dispatch_plugin_broker_request(home, owner_id=home.as_posix().split("/owners/")[1],
-            action=action, payload={"kind": "monitor", "id": "watch"})
+        result = broker.dispatch(action, {"kind": "monitor", "id": "watch"})
         assert result["error_code"] == "MONITOR_BINDING_RETIRED" and result["effect_outcome"] == "not_started"
         assert "pre_script" in result["error_message"]
     assert path.read_bytes() == before
@@ -370,10 +370,10 @@ def test_pending_review_does_not_reopen_archived_code(home):
     import hashlib
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.agent_core.orchestration.tools.requirement_review_material import (
-        workflow_review_material,
+    from agent_py_agent.agent.scheduler.execution_policy import (
+        ExecutionTargetError,
+        resolve_execution_target,
     )
-    from agent_py_agent.agent.workflows.native_governance import review_binding
 
     raw = b"print('old script')"
     digest = hashlib.sha256(raw).hexdigest()
@@ -384,17 +384,14 @@ def test_pending_review_does_not_reopen_archived_code(home):
     snapshot = {"descriptor": {"id": "flow", "kind": "workflow", "name": "旧流程",
                                "metadata": {"workflow_review_policy": {"steps": ["review"]}}},
                 "steps": [spec], "_frozen_scripts": {"review": {"script_id": "collect", "code_sha256": digest}}}
-    step = SimpleNamespace(**spec, status="failed", error_code="WORKFLOW_REVIEW_REQUIRED", input_snapshot={},
-                           escalation_result={"attempt_id": "first", "effect_started": False})
-    run = SimpleNamespace(owner_id=home.name, workflow_run_id="pending", scope_snapshot={}, business_context={},
-                          status="paused_for_resume", steps=[step], execution_definition_ref="a" * 64)
-    binding = review_binding(run, step, snapshot)
-    step.escalation_result["pending_review"] = binding
-    requirement = SimpleNamespace(root=str(home), task_id=run.workflow_run_id, owner_ref=run.owner_id,
-                                  requirement_id=binding["requirement_id"], input_version=binding["input_version"])
-    material = workflow_review_material(home, run, requirement, snapshot)
-    assert material["coverage"] == "partial" and "code" not in material["script"]
-    assert material["script"]["reason_code"] == "SCRIPT_HISTORY_RETIRED"
+    review = home / "data/workflow_runs/pending/run.json"
+    before = _save(review, {"status": "paused_for_resume", "workflow_run_id": "pending",
+                            "steps": [dict(spec, error_code="WORKFLOW_REVIEW_REQUIRED")], "snapshot": snapshot})
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=home))
+    with pytest.raises(ExecutionTargetError) as exc:
+        resolve_execution_target(agent, {"kind": "workflow", "asset_id": "flow", "pinned_version": 1})
+    assert exc.value.error_code == "SCHEDULER_WORKFLOW_RETIRED"
+    assert review.read_bytes() == before
     assert path.read_bytes() == raw
 
 

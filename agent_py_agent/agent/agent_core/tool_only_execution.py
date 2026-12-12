@@ -47,54 +47,9 @@ def execute_tool_work(agent, params: RunParams, *, tool_name: str, arguments: di
                 raise InterruptedError("宿主工具执行已中断")
             output = outputs[-1] if outputs else ""
             turn.runtime_status = (
-                "ok" if result.result.ok or _is_confirmed_host_breakpoint(tool_name, result.result, output) else "failed"
+                "ok" if result.result.ok else "failed"
             )
             return result, output
-
-
-def is_resumable_pause_breakpoint(tool_name: str, result, parsed: object) -> bool:
-    """仅当工作流工具真实返回可恢复修复断点（WORKFLOW_PAUSED、needs_repair=True 且非打断/异常）时确认为断点阶段。"""
-    if tool_name not in ("workflows", "scripts"):
-        return False
-    if getattr(result, "effect_outcome", "") == "unknown" or getattr(result, "error_code", "") != "WORKFLOW_PAUSED":
-        return False
-    if not isinstance(parsed, dict) or parsed.get("effect_outcome") == "unknown" or parsed.get("can_resume") is False:
-        return False
-    breakpoint_info = parsed.get("breakpoint")
-    if isinstance(breakpoint_info, dict):
-        from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES
-
-        if (
-            breakpoint_info.get("can_resume") is False
-            or breakpoint_info.get("error_code") in ("WORKFLOW_EXECUTION_FAILED", "WORKFLOW_COMPLETION_CLOCK_FAILED")
-            or (
-                breakpoint_info.get("error_code") == "WORKFLOW_PAUSED"
-                and breakpoint_info.get("error_type") in _INTERRUPTED_PAUSE_TYPES
-            )
-        ):
-            return False
-    needs_repair = (
-        parsed.get("needs_repair") is True
-        if "needs_repair" in parsed
-        else parsed.get("status") == "paused_for_resume"
-    )
-    return needs_repair and (
-        parsed.get("status") == "paused_for_resume"
-        or (parsed.get("ok") is not False and parsed.get("status") != "failed")
-    )
-
-
-def _is_confirmed_host_breakpoint(tool_name: str, result, output: str) -> bool:
-    """确定性可恢复暂停断点（非未知副作用、非引擎异常）属于已确认宿主阶段，使同租约后续模型修复轮可合法换代。"""
-    if not isinstance(output, str) or not output.lstrip().startswith("{"):
-        return False
-    import json
-
-    try:
-        parsed = json.loads(output)
-    except (ValueError, TypeError):
-        return False
-    return is_resumable_pause_breakpoint(tool_name, result, parsed)
 
 
 # LLM: 只装配已有 ToolLoopExecuteParams，不启动模型或消费输入；原 run/attempt、工作区、取消及归档配置沿用宿主绑定。

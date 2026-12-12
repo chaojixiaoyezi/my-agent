@@ -103,11 +103,6 @@ GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS = 30.0
 
 # 控制回执默认留存七天，实际部署值由同名配置项决定。
 _GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS = 7
-# 工作流正则在求值时读取的默认字符预算，与随包 YAML 一致。
-DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS = 4096
-
-# 工作流 foreach 批和 DAG 节点共用的默认并发上限。
-DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT = 8
 
 __all__ = [
     "AgentConfig",
@@ -1113,24 +1108,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "deployment": True,
             "security_boundary": True,
             "host_capacity": True,
-        },
-    )
-    workflow_condition_max_subject_chars: int = field(
-        default=DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS,
-        kw_only=True,
-        metadata={
-            "bounds": (1, None),
-            "unit": "字符",
-            "deployment": True,
-        },
-    )
-    workflow_foreach_max_parallel: int = field(
-        default=DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT,
-        kw_only=True,
-        metadata={
-            "bounds": (1, None),
-            "unit": "个线程",
-            "deployment": True,
         },
     )
     reasoning_probe_max_output_tokens: int = field(default=40000, metadata={"bounds": (1, None)})

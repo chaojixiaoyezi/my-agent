@@ -207,7 +207,7 @@ class ExecutionDomain:
              "state": "queued", "replayed": receipt.replayed}, status=202,
         )
 
-    # LLM: 四个动作schema闭合，缺键、身份覆盖和未知动作在原队列之前拒绝。
+    # LLM: 两个动作schema闭合，缺键、身份覆盖和未知动作在原队列之前拒绝。
     # 函数用途: 检查准确执行请求的公共参数及动作专有约束。
     def validate(self, context, payload):
         call = context.call
@@ -216,8 +216,6 @@ class ExecutionDomain:
         schemas = {
             "execute.tool": ({"thread_id", "tool_name", "arguments"}, set()),
             "execute.script": ({"thread_id", "script_id", "expected_revision"}, {"inputs"}),
-            "execute.workflow": ({"thread_id", "workflow_id", "expected_revision"}, {"inputs"}),
-            "execute.workflow_resume": ({"thread_id", "workflow_run_id", "expected_revision", "from_step_id"}, set()),
         }
         if call.action not in schemas:
             raise HostAPIError("ACTION_NOT_AVAILABLE", 403)
@@ -254,10 +252,10 @@ class ExecutionDomain:
             raise HostAPIError("HOST_NOT_READY", 503)
         asset = self.ports.read_asset(context, payload)
         require_asset(context.execution_policy, asset)
-        kind = "script" if context.call.action == "execute.script" else "workflow"
+        kind = "script"
         if asset.kind != kind or asset.revision != payload["expected_revision"]:
             raise HostAPIError("ASSET_CHANGED", 409)
-        if context.call.action != "execute.workflow_resume" and asset.asset_id != payload[kind + "_id"]:
+        if asset.asset_id != payload[kind + "_id"]:
             raise HostAPIError("ASSET_DENIED", 403)
         return asset, AssetStepFence(self.factory, context, asset, self.current_asset)
 

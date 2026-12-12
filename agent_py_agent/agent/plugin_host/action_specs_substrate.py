@@ -19,10 +19,6 @@ def substrate_action_specs():
             'plugin_id': id_schema()}), 'admin staging_or_artifact'),
         _spec('plugins.packages.lifecycle', 'execute', 'plugins.manage', closed({'plugin_id': id_schema(),
             'action': {'enum': ['enable', 'disable', 'reload', 'uninstall', 'status']}}), 'admin'),
-        _spec('workflows.steps.debug', 'execute', 'workflows.debug', closed({'workflow_id': id_schema(), 'step_id': id_schema()}, {
-            'mock_inputs': {'type': 'object'}, 'context_overrides': {'type': 'object'},
-            'allow_side_effects': {'type': 'boolean'},
-            'timeout_seconds': {'type': 'number', 'minimum': 0.001, 'maximum': 3600}}), 'admin owner_workflow'),
         _spec('users.auth.totp.setup', 'execute', 'users.manage', closed(uid), 'manageable_user'),
         _spec('users.auth.totp.verify', 'execute', 'users.manage', closed({**uid, **code}), 'manageable_user'),
         _spec('users.auth.totp.disable', 'execute', 'users.manage', closed({**uid, **code}), 'manageable_user'),

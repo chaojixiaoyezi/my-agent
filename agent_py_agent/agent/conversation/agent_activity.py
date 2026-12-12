@@ -273,13 +273,6 @@ class BackgroundMainActivitySink:
             activity = "正在处理工具结果"
         self._publish("tool", activity)
 
-    def write_workflow_step_progress(self, event: dict[str, object]) -> bool:
-        """沿当前后台工作片公开原步骤进度；显示不推进工作流或改变工具授权。"""
-        published = self._transcript.write_workflow_step_progress(event)
-        if published:
-            self._publish('tool', '正在处理工作流步骤')
-        return published
-
     # LLM: 排队事实只经原白名单构造展示；沿 _publish 更新同一 main 行和原 IM pulse，不创建模型调用、投递或状态权威。
     # 函数用途: 显示后台主代理正在排队或已解除等待，保留原请求的短状态窗口。
     def write_provider_queue(self, value: object) -> bool:

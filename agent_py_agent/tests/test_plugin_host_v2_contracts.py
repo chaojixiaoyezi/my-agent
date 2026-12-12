@@ -39,7 +39,6 @@ def action_cases():
         "users.auth.verify": ({"session_token": "session_token_valid_sample_01"}, "read"),
         "plugins.packages.install": ({"package_base64": "AA=="}, "write"),
         "plugins.packages.lifecycle": ({"plugin_id": "example", "action": "status"}, "execute"),
-        "workflows.steps.debug": ({"workflow_id": "example", "step_id": "one"}, "execute"),
         "users.auth.totp.setup": (user, "execute"),
         "users.auth.totp.verify": ({**user, "code": "123456"}, "execute"),
         "users.auth.totp.disable": ({**user, "code": "123456"}, "execute"),
@@ -60,9 +59,6 @@ def action_cases():
         "conversations.bots.history.list": ({}, "read"),
         "execute.tool": ({**thread, "tool_name": "read_file", "arguments": {"path": "a.txt"}}, "async"),
         "execute.script": ({**thread, "script_id": "script-test", "expected_revision": 1}, "async"),
-        "execute.workflow": ({**thread, "workflow_id": "workflow-test", "expected_revision": 1}, "async"),
-        "execute.workflow_resume": ({**thread, "workflow_run_id": "run-test", "expected_revision": 1,
-                                     "from_step_id": "step-one"}, "async"),
         "interactions.pending_approvals.list": (thread, "read"),
         "interactions.pending_inputs.list": (thread, "read"),
         "interactions.approvals.respond": ({"interaction_id": "card-test", "expected_revision": 1,
@@ -87,9 +83,6 @@ def action_cases():
 #   required 字段写成最小合法字面量，模式逐项写死，不在运行时从待测 schema 反向生成——必填字段或模式漂移即红。
 # 函数用途: 给出全部 business.* 插件动作（含 transport-only 的 events.stream）的最小合法输入及读写分类。
 def business_action_cases():
-    workflow_definition = {"descriptor": {"id": "workflow-test", "kind": "workflow", "name": "测试",
-                                          "access_targets": [], "data_sources": [], "credential_refs": [],
-                                          "io_contract": {}}, "steps": []}
     return {
         "business.system.capabilities": ({}, "read"),
         "business.operations.get": ({"operation_id": "operation-test"}, "read"),
@@ -167,32 +160,6 @@ def business_action_cases():
                                        "response_ticket": "opaque-ticket", "expected_revision": 1}, "write"),
         "business.executions.cancel": ({"run_id": "run-test", "attempt_id": "attempt-test",
                                         "include_descendants": False}, "async"),
-        "business.workflows.create": ({"definition": workflow_definition}, "write"),
-        "business.workflows.update": ({"workflow_ref": "workflow-test", "definition": workflow_definition,
-                                       "expected_revision": 1}, "write"),
-        "business.workflows.list": ({}, "read"),
-        "business.workflows.get": ({"workflow_ref": "workflow-test"}, "read"),
-        "business.workflows.scope.get": ({"workflow_ref": "workflow-test"}, "read"),
-        "business.workflows.scope.set": ({"workflow_ref": "workflow-test",
-                                          "scope": {"scope_mode": "owner_global", "space_ids": []},
-                                          "expected_revision": 1}, "write"),
-        "business.workflows.enable": ({"workflow_ref": "workflow-test", "expected_revision": 1}, "write"),
-        "business.workflows.disable": ({"workflow_ref": "workflow-test", "expected_revision": 1}, "write"),
-        "business.workflows.preview": ({"workflow_ref": "workflow-test"}, "read"),
-        "business.workflows.run": ({"workflow_ref": "workflow-test"}, "async"),
-        "business.workflow_runs.list": ({}, "read"),
-        "business.workflow_runs.get": ({"workflow_run_id": "workflow-run-test"}, "read"),
-        "business.workflow_runs.resume": ({"workflow_run_id": "workflow-run-test", "expected_revision": 1}, "async"),
-        "business.workflow_runs.cancel": ({"workflow_run_id": "workflow-run-test", "expected_revision": 1}, "async"),
-        "business.workflows.recycle": ({"workflow_ref": "workflow-test", "expected_revision": 1}, "write"),
-        "business.workflows.restore": ({"workflow_ref": "workflow-test", "expected_revision": 1}, "write"),
-        "business.workflows.protection.set": ({"workflow_ref": "workflow-test", "protected": False,
-                                               "expected_revision": 1}, "write"),
-        "business.workflows.cleanup.policy.get": ({}, "read"),
-        "business.workflows.cleanup.policy.set": ({"policy": {"enabled": False, "orphan_after_days": 1, "mode": "recycle"},
-                                                   "expected_revision": 1}, "write"),
-        "business.workflows.cleanup.preview": ({}, "read"),
-        "business.workflows.cleanup.run": ({}, "async"),
         "business.assets.list": ({"space_id": "space-test"}, "read"),
         "business.assets.get": ({"space_id": "space-test", "asset_id": "asset-test"}, "read"),
         "business.assets.versions.list": ({"space_id": "space-test", "asset_id": "asset-test"}, "read"),
@@ -219,11 +186,11 @@ def business_action_cases():
                                      "expected_revision": 1}, "write"),
         "business.events.stream": ({"filter": {}, "request_id": "request-test"}, "stream"),
         "assets.list": ({}, "read"),
-        "assets.get": ({"kind": "workflow", "id": "workflow-test"}, "read"),
+        "assets.get": ({"kind": "script", "id": "script-test"}, "read"),
         "assets.topology": ({}, "read"),
-        "assets.flow": ({"root": {"kind": "workflow", "id": "workflow-test"}}, "read"),
+        "assets.flow": ({"root": {"kind": "script", "id": "script-test"}}, "read"),
         "assets.usage": ({"kind": "script", "id": "script-test"}, "read"),
-        "assets.save": ({"kind": "workflow", "id": "workflow-test", "description": "说明"}, "write"),
+        "assets.save": ({"kind": "script", "id": "script-test", "description": "说明"}, "write"),
         "assets.candidates.list": ({}, "read"),
         "assets.candidates.approve": ({"candidate_id": "candidate-test"}, "write"),
         "assets.candidates.reject": ({"candidate_id": "candidate-test"}, "write"),
@@ -381,8 +348,8 @@ def test_request_event_strict_timestamp_and_nullable_integer(change):
 # 投递、治理及压缩策略样例来自公开方法契约，不从生产schema反向生成。
 DELIVERY_GOVERNANCE_CASES = (
     ("assets.delivery.targets.list", "read", "assets.read", {}),
-    ("assets.delivery.preview_bundle", "read", "assets.read", {"root_asset_kind": "workflow", "root_asset_id": "demo"}),
-    ("assets.delivery.send", "write", "assets.write", {"recipient_owner_id": "local/alice", "root_asset_kind": "workflow", "root_asset_id": "demo"}),
+    ("assets.delivery.preview_bundle", "read", "assets.read", {"root_asset_kind": "script", "root_asset_id": "demo"}),
+    ("assets.delivery.send", "write", "assets.write", {"recipient_owner_id": "local/alice", "root_asset_kind": "script", "root_asset_id": "demo"}),
     ("assets.delivery.inbox.list", "read", "assets.read", {}),
     ("assets.delivery.accept", "write", "assets.write", {"delivery_id": "delivery-one"}),
     ("assets.delivery.reject", "write", "assets.write", {"delivery_id": "delivery-one"}),
@@ -780,35 +747,6 @@ def test_stage3_zero_revision_memory_add_schema():
     assert call.payload["expected_revision"] == 0
 
 
-# LLM: 缺依赖使用真实资产库复现，领域拒绝须保留not_started且补齐后可沿原key重试。
-# 函数用途: 验证资产闭包缺失的可重试错误及恢复后的成功调用。
-@pytest.mark.parametrize("action,mode", [("assets.delivery.preview_bundle", "read"), ("assets.delivery.send", "write")])
-def test_stage3_real_missing_closure_is_retryable_domain_rejection(stage3_host, action, mode):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-
-    _, _, owner = stage3_host
-    WorkflowStore(owner.home_dir).save_workflow(WorkflowDefinition(AssetDescriptor("broken", "workflow", "缺依赖"),
-        (WorkflowStepSpec("step", "步骤", "deterministic_script", script_id="absent"),)))
-    payload = {"root_asset_kind": "workflow", "root_asset_id": "broken"}
-    if mode == "write":
-        payload["recipient_owner_id"] = "local/alice"
-    for _ in range(2):
-        with pytest.raises(HostAPIError) as failure:
-            stage3_call(stage3_host, action, payload, mode)
-        assert (failure.value.status, failure.value.code, failure.value.outcome) == (
-            422, "ASSET_DELIVERY_DEPENDENCY_MISSING", "not_started")
-        assert failure.value.to_payload()["details"]["missing_refs"] == ["script:absent"]
-    ScriptStore(owner.home_dir).save_script(AssetDescriptor("absent", "script", "补齐依赖"), 'print("{}")')
-    assert stage3_call(stage3_host, action, payload, mode).http_status == 200
-
-
 # LLM: 使用真实投递服务和Alice授权上下文；安装者身份不得污染发送、读取或接受归属。
 # 函数用途: 验证公共插件代表普通用户执行时采用实际Alice身份。
 @pytest.mark.parametrize("action", ["assets.delivery.inbox.list", "assets.delivery.send", "assets.delivery.accept"])
@@ -918,7 +856,7 @@ def test_stage3_deterministic_errors_clear_executing_receipt(stage3_host, monkey
 
 # LLM: 不替换领域服务或仓库；真实空Store保持稳定404及not_started，不能降成unknown。
 # 函数用途: 覆盖四类根预览、发送和启停缺失的HTTP错误合同。
-@pytest.mark.parametrize('kind', ['script', 'workflow', 'skill', 'monitor'])
+@pytest.mark.parametrize('kind', ['script', 'skill', 'monitor'])
 @pytest.mark.parametrize('action,mode', [('assets.delivery.preview_bundle', 'read'),
     ('assets.delivery.send', 'write'), ('assets.delivery.toggle_asset', 'write')])
 def test_round2_real_missing_asset_maps_to_404(stage3_host, kind, action, mode):
@@ -989,7 +927,7 @@ def test_stage3_gateway_delivery_send_inbox_accept_real_entry(stage3_host, monke
 # LLM: 真实Host写入不能将源/目标不存在洗成unknown；修复缺失后原key必须可重试。
 # 函数用途: 验证治理资产缺失的领域拒绝经过完整解析、鉴权和幂等门。
 @pytest.mark.parametrize("action", ["users.managed.assets.provision", "users.managed.assets.toggle"])
-@pytest.mark.parametrize("kind", ["script", "workflow", "skill", "monitor"])
+@pytest.mark.parametrize("kind", ["script", "skill", "monitor"])
 def test_r2_governance_missing_asset_is_retryable_not_started(stage3_host, action, kind):
     from agent_py_agent.agent.plugin_host.errors import HostAPIError
 

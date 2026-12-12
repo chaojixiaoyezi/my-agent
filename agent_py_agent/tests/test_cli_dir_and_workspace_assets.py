@@ -14,7 +14,7 @@ from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_w
 from agent_py_agent.agent.assets import skill_asset_id
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
+from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
@@ -366,7 +366,7 @@ def asset_item(kind='script', identifier='sample', **options):
     return item | options
 
 
-# LLM: 冷读必须走真实Overlay与两种Store，不允许以构造锁或目录充当缓存。
+# LLM: 冷读必须走真实Overlay与脚本Store，不允许以构造锁或目录充当缓存。
 # 函数用途: 验证空项目没有任何.agent写入。
 def test_asset_cold_overlay_and_stores_create_no_agent(tmp_path):
     api = asset_api()
@@ -382,7 +382,7 @@ def test_asset_cold_overlay_and_stores_create_no_agent(tmp_path):
 
 # LLM: 来源字段故意伪造以验证展示值不能重定位写根或覆盖真实来源。
 # 函数用途: 验证四类资产的同ID覆盖顺序与来源投影。
-@pytest.mark.parametrize('kind', ['script', 'workflow', 'skill', 'monitor'])
+@pytest.mark.parametrize('kind', ['script', 'skill', 'monitor'])
 def test_asset_precedence_and_scope_is_projection(tmp_path, kind):
     api = asset_api()
     home, project, builtin = (tmp_path / name for name in ('home', 'project', 'builtin'))
@@ -420,34 +420,26 @@ def test_asset_agents_merge_source_order_and_cold_read(tmp_path):
 
 
 # LLM: 保存默认Owner，只有显式workspace目标才建立覆盖；旧CAS必须在写前失败。
-# 函数用途: 验证两种Store的写入目标与版本冲突。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+# 函数用途: 验证脚本Store的写入目标与版本冲突。
+@pytest.mark.parametrize('kind', ['script'])
 def test_asset_store_explicit_scope_and_cas(tmp_path, kind):
     asset_api()
     home, project = tmp_path / 'home', tmp_path / 'project'
     project.mkdir()
-    store = (ScriptStore if kind == 'script' else WorkflowStore)(home, workspace_root=project)
+    store = ScriptStore(home, workspace_root=project)
     descriptor = AssetDescriptor('sample', kind, 'sample', scope_layer='workspace', workspace_root='/untrusted')
-    if kind == 'script':
-        store.save_script(descriptor, 'pass\n')
-        saved = store.save_script(descriptor, 'print(1)\n', target_scope='workspace', expected_revision=0)
-        assert saved['revision'] == 1 and store.get_script('sample')['code'] == 'print(1)\n'
-        with pytest.raises(ValueError, match='ASSET_REVISION_CONFLICT'):
-            store.save_script(descriptor, 'pass\n', target_scope='workspace', expected_revision=0)
-    else:
-        definition = WorkflowDefinition(descriptor, ())
-        store.save_workflow(definition)
-        saved = store.save_workflow(definition, target_scope='workspace', expected_revision=0)
-        assert saved.descriptor.revision == 1 and store.get_workflow('sample').descriptor.source_scope == 'workspace'
-        with pytest.raises(ValueError, match='ASSET_REVISION_CONFLICT'):
-            store.save_workflow(definition, target_scope='workspace', expected_revision=0)
+    store.save_script(descriptor, 'pass\n')
+    saved = store.save_script(descriptor, 'print(1)\n', target_scope='workspace', expected_revision=0)
+    assert saved['revision'] == 1 and store.get_script('sample')['code'] == 'print(1)\n'
+    with pytest.raises(ValueError, match='ASSET_REVISION_CONFLICT'):
+        store.save_script(descriptor, 'pass\n', target_scope='workspace', expected_revision=0)
     assert (home / f'{kind}s/sample/{kind}.json').exists()
     assert (project / f'.agent/{kind}s/sample/{kind}.json').exists()
 
 
 # LLM: 晋升不移动或覆盖项目源，目标版本与出处从正式Owner读口核验。
 # 函数用途: 验证四类资产晋升写入原canonical路径并受CAS保护。
-@pytest.mark.parametrize('kind', ['script', 'workflow', 'skill', 'monitor'])
+@pytest.mark.parametrize('kind', ['script', 'skill', 'monitor'])
 def test_asset_promote_canonical_cas_and_provenance(tmp_path, kind):
     api = asset_api()
     home, project = tmp_path / 'home', tmp_path / 'project'
@@ -495,7 +487,7 @@ def test_asset_batch_publish_failure_rolls_back_every_kind(tmp_path, monkeypatch
     # 函数用途: 模拟跨集合发表第二项失败。
     def asset_fail_once(root, parts, text, **options):
         nonlocal failed
-        if parts == ('workflows', 'flow', 'workflow.json') and not failed:
+        if parts == ('scripts', 'z_flow', 'script.json') and not failed:
             failed = True
             raise OSError('synthetic publish failure')
         return original(root, parts, text, **options)
@@ -503,11 +495,11 @@ def test_asset_batch_publish_failure_rolls_back_every_kind(tmp_path, monkeypatch
     monkeypatch.setattr(api, 'write_text_atomic_beneath', asset_fail_once)
     with pytest.raises(OSError, match='synthetic publish failure'):
         api.commit_asset_batch([asset_item(code='print("new")\n'), asset_item('skill', 'guide'),
-                                asset_item('monitor', 'watch'), asset_item('workflow', 'flow')], owner_home=home)
+                                asset_item('monitor', 'watch'), asset_item('script', 'z_flow')], owner_home=home)
     assert ScriptStore(home).get_script('sample')['code'] == 'print("old")\n'
     assert not (home / 'skills/guide/SKILL.md').exists()
     assert not (home / 'data/monitors/watch.json').exists()
-    assert not (home / 'workflows/flow/workflow.json').exists()
+    assert not (home / 'scripts/z_flow/script.json').exists()
     assert not list(home.rglob('*.stage-*'))
 
 
@@ -621,16 +613,16 @@ def test_asset_batch_failure_during_staging_has_no_formal_assets(tmp_path, monke
     # 函数用途: 模拟磁盘错误导致阶段一失败。
     def asset_stage_failure(root, parts, text, **options):
         nonlocal failed
-        if parts[0] == 'workflows' and '.stage-' in parts[-1] and not failed:
+        if parts[:2] == ('scripts', 'z_flow') and '.stage-' in parts[-1] and not failed:
             failed = True
             raise OSError('synthetic stage failure')
         return original(root, parts, text, **options)
 
     monkeypatch.setattr(api, 'write_text_atomic_beneath', asset_stage_failure)
     with pytest.raises(OSError, match='synthetic stage failure'):
-        api.commit_asset_batch([asset_item(), asset_item('workflow', 'flow')], owner_home=home)
+        api.commit_asset_batch([asset_item(), asset_item('script', 'z_flow')], owner_home=home)
     assert not (home / 'scripts/sample/script.json').exists()
-    assert not (home / 'workflows/flow/workflow.json').exists()
+    assert not (home / 'scripts/z_flow/script.json').exists()
     assert not list(home.rglob('*.stage-*'))
     assert not (home / '.asset-batch.json').exists()
 
@@ -656,7 +648,7 @@ def asset_exit_after_publish(root,parts,content):
 assets._put_text=asset_exit_after_publish
 assets.commit_asset_batch(json.loads(sys.argv[2]),owner_home=Path(sys.argv[1]))
 '''
-    items = [asset_item(code='print("changed")\n'), asset_item('workflow', 'flow'),
+    items = [asset_item(code='print("changed")\n'), asset_item('script', 'z_flow'),
              asset_item('skill', 'guide'), asset_item('monitor', 'watch')]
     result = subprocess.run([sys.executable, '-c', program, str(home), json.dumps(items)], capture_output=True, timeout=20)
     assert result.returncode == 23, result.stderr.decode()
@@ -665,7 +657,7 @@ assets.commit_asset_batch(json.loads(sys.argv[2]),owner_home=Path(sys.argv[1]))
         api.WorkspaceAssetOverlay(None, owner_home=home).list_assets()
     restored = ScriptStore(home).get_script('sample')
     assert restored['code'] == 'print("ok")\n' and restored['revision'] == 1
-    assert not (home / 'workflows/flow/workflow.json').exists()
+    assert not (home / 'scripts/z_flow/script.json').exists()
     assert not (home / 'skills/guide/SKILL.md').exists()
     assert not (home / 'data/monitors/watch.json').exists()
     assert not (home / '.asset-batch.json').exists()
@@ -686,7 +678,7 @@ def test_asset_monitor_deleted_job_is_not_resurrected_by_binding(tmp_path):
 
 # LLM: 重复身份的预检必须在.agent和锁创建前发生，兼顾大小写不敏感文件系统。
 # 函数用途: 验证重复四类资产均被整包拒绝。
-@pytest.mark.parametrize('kind', ['script', 'workflow', 'skill', 'monitor'])
+@pytest.mark.parametrize('kind', ['script', 'skill', 'monitor'])
 def test_asset_duplicate_casefold_ids_rejected_before_workspace_creation(tmp_path, kind):
     api = asset_api()
     project = tmp_path / 'project'
@@ -731,20 +723,20 @@ def test_asset_batch_keeps_undo_if_rollback_fails_then_recovers(tmp_path, monkey
     # LLM: 同时破坏后项发表和旧代码回滚，必须保留整包undo供下一次原Store入口恢复。
     # 函数用途: 构造不能靠当前except完成恢复的故障现场。
     def asset_fail_publish_and_undo(root, parts, text, **options):
-        if parts == ('workflows', 'flow', 'workflow.json') or parts == ('scripts', 'sample', 'main.py') and text == 'print("ok")\n':
+        if parts == ('scripts', 'z_flow', 'script.json') or parts == ('scripts', 'sample', 'main.py') and text == 'print("ok")\n':
             raise OSError('synthetic rollback failure')
         return original(root, parts, text, **options)
 
     monkeypatch.setattr(api, 'write_text_atomic_beneath', asset_fail_publish_and_undo)
     with pytest.raises(OSError, match='synthetic rollback failure'):
-        api.commit_asset_batch([asset_item(code='print("changed")\n'), asset_item('workflow', 'flow')], owner_home=home)
+        api.commit_asset_batch([asset_item(code='print("changed")\n'), asset_item('script', 'z_flow')], owner_home=home)
     assert (home / '.asset-batch.json').exists()
     with pytest.raises(ValueError, match='批量事务未提交'):
         api.WorkspaceAssetOverlay(None, owner_home=home).get_asset('script', 'sample')
     monkeypatch.setattr(api, 'write_text_atomic_beneath', original)
     assert ScriptStore(home).get_script('sample')['code'] == 'print("ok")\n'
     assert not (home / '.asset-batch.json').exists()
-    assert not (home / 'workflows/flow/workflow.json').exists()
+    assert not (home / 'scripts/z_flow/script.json').exists()
 
 
 # LLM: 独立进程只打开原根锁和Skill锁，非阻塞探测后立即释放，不出生锁或改锁协议。
