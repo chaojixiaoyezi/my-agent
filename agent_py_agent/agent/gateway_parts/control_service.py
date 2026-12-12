@@ -77,6 +77,7 @@ from ..memory_store.lifecycle import (
     MemoryCuratorLifecycleRequest,
     request_memory_curator_for_session,
 )
+from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError
 from ..user_space.approval_mode import read_permission_state
 from ..user_space.home_layout import home_paths
@@ -216,6 +217,8 @@ class _GatewayRequestRecord:
 class _PreparedNewSession(NamedTuple):
     owner_agent: object
     busy: bool
+    expected_thread_id: str = ""
+    before_switch: Callable[[str], None] | None = None
 
 
 # LLM: 承接本次控制锁内的整树停止准备；错误保留固定清单，接纳不等于资源已退出。
@@ -496,11 +499,24 @@ def execute_gateway_conversation_control(
     new_session_owner: _PreparedNewSession | None = None,
     control_activity: _PreparedControlActivity | None = None,
 ) -> ConversationControlResult:
-    keep = _control_reply_keeps_host_paths(agent, scope)
+    try:
+        keep = _control_reply_keeps_host_paths(agent, scope)
+    except (BlockingIOError, PoolCapacityExceededError) as exc:
+        if command.kind == "stop":
+            raise
+        return control_resource_refusal(command.kind, exc)
     result = _dispatch_gateway_conversation_control(
         agent, paths, command, scope, preserve_host_paths=keep, new_session_owner=new_session_owner,
         control_activity=control_activity,
     )
+    note_control_status_change(paths, scope, command, result)
+    if keep and result.kind not in {"admin", "approve", "deny"}:
+        return fast_replace(result, host_path_display="full")
+    return result
+
+
+def note_control_status_change(paths, scope, command, result):
+    """现场执行和读回确认使用同一状态刷新条件。"""
     stopped = command.kind == "stop" and command.operation != "interrupt"
     switched = command.kind == "new" and (result.details or {}).get("binding_confirmed") is True
     verbose_changed = command.kind == "verbose" and bool(command.value)
@@ -508,9 +524,6 @@ def execute_gateway_conversation_control(
         from .conversation_status_view import note_conversation_status_write
 
         note_conversation_status_write(paths, scope)
-    if keep and result.kind not in {"admin", "approve", "deny"}:
-        return fast_replace(result, host_path_display="full")
-    return result
 
 
 # LLM: 与普通 /ask 受理同一判据（admin_private_host_paths：已核实的管理员私聊绑定 + 本机主 owner 的有效
@@ -1422,7 +1435,6 @@ def prepare_gateway_new_session(
     base_agent: object, paths: GatewayPaths, scope: GatewayControlScope, leases: ExitStack,
 ) -> tuple[_PreparedNewSession | None, ConversationControlResult | None]:
     """在写执行回执前取得并保留原 owner 租约，核实前台活动。"""
-    from ..owner_scoped_pool import PoolCapacityExceededError
     from .request_worker import _resolve_request_agent_for_owner
 
     scope = bind_gateway_control_scope_owner(base_agent, scope)
@@ -1452,6 +1464,9 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
     current, error = store.threads.resolve_report(**_control_scope_binding_fields(scope))
     if error:
         return ConversationControlResult("new", False, "会话绑定不可读，未切换。", error_code="THREAD_BINDING_UNAVAILABLE")
+    if prepared.expected_thread_id and (current is None or current.thread_id != prepared.expected_thread_id):
+        # 对账与重新分派之间可能已有另一次切换，不能把新绑定当作原操作的起点。
+        raise GatewayNewSessionBindingChanged()
     if current is None:
         current = store.threads.get_or_create({**initial_verbose_settings(getattr(agent, "config", None), scope.metadata, channel=scope.channel), "canonical_user_id": scope.user_id, "channel": scope.channel,
             "channel_user_id": scope.user_id, "channel_conversation_id": scope.conversation_id,
@@ -1459,6 +1474,8 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
             metadata_workspace_unbound=True)
     if home is not None and (current.owner_id != home.owner_id or current.owner_home != str(home.owner_home_dir)):
         return ConversationControlResult("new", False, "会话不属于当前用户。", error_code="THREAD_SUCCESSOR_OWNER_MISMATCH")
+    if prepared.before_switch is not None:
+        prepared.before_switch(current.thread_id)
     binding = _matching_control_thread_binding(current, scope)
     if binding is None and current.channel_bindings:
         # 2.9：通道索引已解析到本线程却缺本窗口的绑定行时，先在同线程补记本窗口绑定（不改路由），
@@ -1472,6 +1489,25 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
     result = new_session_result(store, current.thread_id, title=command.value, binding=binding,
                                 background_root_count=len(roots))
     return _confirm_control_channel_binding(store, scope, current, result)
+
+
+def control_resource_refusal(kind, exc):
+    from .io import GatewayLockDeadlineExpired
+
+    if isinstance(exc, GatewayLockDeadlineExpired):
+        code, reason = exc.error_code, "等待会话锁超时"
+    elif isinstance(exc, PoolCapacityExceededError):
+        code, reason = "OWNER_POOL_CAPACITY_EXCEEDED", "用户执行池已满"
+    else:
+        code, reason = "GATEWAY_CONTROL_IO_BUSY", "本地读写资源暂时不足"
+    return ConversationControlResult(
+        kind, False, f"{reason}，本次操作尚未生效。可以等待重试，也可以保留当前状态。",
+        delivery_status="rejected", error_code=code, details={"effect_outcome": "not_started", "retryable": True},
+    )
+
+
+class GatewayNewSessionBindingChanged(RuntimeError):
+    """原回执指定的前任已失去当前绑定，须重新读回。"""
 
 
 # 函数用途: 取线程上与本次认证窗口（通道、用户、会话）完全相同的绑定行。
@@ -2019,7 +2055,8 @@ def _execute_compact_control(
             "compact",
             False,
             "网关正有多个手动 /compact 同时进行，本次未压缩，会话历史与游标保持原状；请稍后重试。",
-            error_code="COMPACT_CONTROL_BUSY",
+            error_code="COMPACT_CONTROL_BUSY", delivery_status="rejected",
+            details={"effect_outcome": "not_started", "retryable": True},
         )
     try:
         with register_interruptible(interrupt_name):

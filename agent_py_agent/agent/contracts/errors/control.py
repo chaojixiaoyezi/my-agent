@@ -1978,6 +1978,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "历史等待记录缺少有效线程标识。核实原请求的规范线程绑定后重新查询等待状态。",
     ),
     error_entry(
+        "GATEWAY_CONTROL_IO_BUSY", "resource",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "本地读写资源暂时不足，控制操作尚未生效。保留原消息身份，等待资源释放后重试。",
+        retryable=True,
+    ),
+    error_entry(
         "GATEWAY_CONTROL_ACTIVITY_UNAVAILABLE", "state",
         RecoveryAction.RETRY_AFTER_BACKOFF,
         "无法核验原会话的活动请求，控制命令尚未执行。请稍后按原会话与操作重试。",

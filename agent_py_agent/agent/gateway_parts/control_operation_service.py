@@ -35,13 +35,17 @@ from ..conversation.control_commands import (
     persisted_control_command_text,
 )
 from ..conversation.verbose import tui_streaming_client
+from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space.owner_resolver import OwnerIdentity
 from . import http_lanes
 from .control_service import (
     GatewayControlScope,
+    GatewayNewSessionBindingChanged,
     bind_gateway_control_scope_owner,
+    control_resource_refusal,
     execute_gateway_conversation_control,
+    note_control_status_change,
     reconcile_gateway_steer_delivery,
     resolve_turn_stop_targets,
 )
@@ -51,6 +55,7 @@ from .io import (
     GatewayHTTPEffectReference,
     GatewayLockDeadlineExpired,
     bind_gateway_http_effect_reference,
+    gateway_terminal_cleanup_scope,
     gateway_turn_transition,
     read_json_file_report,
     try_gateway_turn_transition,
@@ -743,6 +748,8 @@ def _execute_gateway_control_operation_locked(
             if stop_handoff_available(paths, receipt):
                 return receipt
         return _continue_stop_operation_locked(agent, paths, receipt)
+    if _new_session_needs_readback(receipt):
+        return _reconcile_new_session_locked(agent, paths, receipt)
     if receipt.state in {"completed", "terminal_unknown"}:
         if receipt.command_kind == "stop":
             from .stop_convergence import acknowledge_stop_pty_proofs
@@ -754,25 +761,33 @@ def _execute_gateway_control_operation_locked(
     if receipt.state == "executing":
         uncertain = _write_interrupted_control_receipt(paths, operation_id, receipt)
         return _reconcile_control_operation_locked(agent, paths, uncertain)
+    return _run_control_locked(agent, paths, receipt, command, scope)
+
+
+def _run_control_locked(agent, paths, receipt, command, scope):
     effect_scope = _receipt_scope(receipt, scope.event_hub)
     with ExitStack() as leases:
         execution_options = {}
         refusal = None
-        if command.kind == "new":
-            from .control_service import prepare_gateway_new_session
+        try:
+            if command.kind == "new":
+                from .control_service import prepare_gateway_new_session
 
-            new_session_owner, refusal = prepare_gateway_new_session(agent, paths, effect_scope, leases)
-            if new_session_owner is not None:
-                execution_options["new_session_owner"] = new_session_owner
-        elif command.kind in _CONTROL_PREFLIGHT_KINDS:
-            from .control_service import prepare_gateway_control_activity
+                new_session_owner, refusal = prepare_gateway_new_session(agent, paths, effect_scope, leases)
+                if new_session_owner is not None:
+                    execution_options["new_session_owner"] = new_session_owner
+            elif command.kind in _CONTROL_PREFLIGHT_KINDS:
+                from .control_service import prepare_gateway_control_activity
 
-            activity, refusal = prepare_gateway_control_activity(agent, paths, command, effect_scope)
-            if activity is not None:
-                execution_options["control_activity"] = activity
+                activity, refusal = prepare_gateway_control_activity(agent, paths, command, effect_scope)
+                if activity is not None:
+                    execution_options["control_activity"] = activity
+        except (BlockingIOError, PoolCapacityExceededError) as exc:
+            return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
         if refusal is not None:
             return replace(receipt, submission_refusal=refusal)
-        receipt = _with_control_conversation_thread(agent, receipt, scope)
+        if command.kind != "new":
+            receipt = _with_control_conversation_thread(agent, receipt, effect_scope)
         return _execute_prepared_control_locked(
             agent, paths, receipt, command, scope, effect_scope, execution_options,
         )
@@ -780,8 +795,21 @@ def _execute_gateway_control_operation_locked(
 
 def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effect_scope, execution_options):
     operation_id = receipt.operation_id
-    executing = replace(receipt, state="executing", updated_at=time.time())
-    _write_control_receipt(paths, operation_id, executing)
+    executing = receipt
+
+    def begin(thread_id):
+        nonlocal executing
+        marker = replace(receipt, state="executing", conversation_thread_id=thread_id, updated_at=time.time())
+        executing = _write_control_receipt(paths, operation_id, marker)
+
+    if command.kind == "new":
+        # 首次窗口可能尚未建档。仅在取得实际前任后，才允许补绑定或发表后继。
+        prepared = execution_options["new_session_owner"]
+        execution_options["new_session_owner"] = prepared._replace(
+            before_switch=begin, expected_thread_id=receipt.conversation_thread_id,
+        )
+    else:
+        begin(receipt.conversation_thread_id)
     if command.kind == "agents":
         from .agents_control_service import bind_agents_effect_scope
         effect_scope = bind_agents_effect_scope(scope, effect_scope, command)
@@ -790,16 +818,33 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
         effect_scope = bind_memory_effect_scope(scope, effect_scope, command)
     try:
         result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
-    except GatewayLockDeadlineExpired:
-        # 已提交 executing；原 status 对账将它结为 unknown，无需再次执行命令。
-        raise
-    except Exception as exc:  # noqa: BLE001 - any partial command effect must remain unknown.
+    except Exception as exc:  # noqa: BLE001 未证明副作用状态时不重放
+        if command.kind == "new":
+            if executing.state == "prepared" and isinstance(exc, (BlockingIOError, PoolCapacityExceededError)):
+                return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
+            if executing.conversation_thread_id:
+                # 请求本身的截止点可能已经过去；只用现有收尾预算读回和记账，不在其中重跑业务。
+                with gateway_terminal_cleanup_scope():
+                    return _reconcile_new_session_locked(
+                        agent, paths, executing, failure=exc, redriven=bool(receipt.conversation_thread_id),
+                    )
+        if isinstance(exc, GatewayLockDeadlineExpired):
+            raise
         error = runtime_error_report(exc, context="gateway.control_operation.execute")
         if isinstance(exc, QueuedStopCleanupPending):
             error.update(error_code=exc.error_code, effect_outcome="committed")
         uncertain = replace(executing, state="terminal_unknown", error=error, updated_at=time.time())
         _write_control_receipt(paths, operation_id, uncertain)
         return _reconcile_control_operation_locked(agent, paths, uncertain)
+    if (not result.ok and result.delivery_status == "rejected"
+            and (result.details or {}).get("effect_outcome") == "not_started"
+            and result.details.get("retryable") is True):
+        with gateway_terminal_cleanup_scope():
+            _write_control_receipt(paths, operation_id, receipt)
+        return replace(receipt, submission_refusal=result)
+    if command.kind == "new" and result.error_code == "THREAD_SUCCESSOR_BINDING_UNCONFIRMED":
+        with gateway_terminal_cleanup_scope():
+            return _reconcile_new_session_locked(agent, paths, executing, failure=GatewayNewSessionBindingChanged())
     completed = _write_completed_control_receipt(paths, operation_id, executing, result)
     command_completed(agent, completed)
     return completed
@@ -1778,7 +1823,7 @@ def _control_operation_agent(agent: object, scope: GatewayControlScope):
         return None
 
 
-# 函数用途: 查询并对账一条控制操作，不重新执行停止、压缩或持续任务。
+# 查询只在原前任仍绑定时接续已受理的切换，不重新执行停止、压缩或持续任务。
 def reconcile_gateway_control_operation(
     agent: object,
     paths: GatewayPaths,
@@ -1820,6 +1865,8 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id):
             if receipt.state != "physical_exit_unconfirmed":
                 return _past_deadline_stop_projection(agent, paths, receipt)
         return receipt
+    if _new_session_needs_readback(receipt):
+        return _reconcile_new_session_locked(agent, paths, receipt)
     if receipt.state == "executing":
         receipt = _write_interrupted_control_receipt(paths, operation_id, receipt)
     return _reconcile_control_operation_locked(agent, paths, receipt)
@@ -1912,7 +1959,7 @@ def gateway_control_operation_status_payload(
             {
                 "kind": receipt.command_kind,
                 "ok": False,
-                "message": "控制操作的最终结果无法确认；系统不会自动重复执行。",
+                "message": "控制操作中断，缺少可核实的完成记录。为避免重复操作，已停止重试。你可以保留当前状态，或核实结果后决定是否重新操作。",
                 "request_id": receipt.expected_turn_id,
                 "delivery_status": "unknown",
                 "error_code": "CONTROL_OPERATION_DELIVERY_UNKNOWN",
@@ -1929,12 +1976,139 @@ def gateway_control_operation_status_payload(
     return payload
 
 
-# 函数用途: 用已有插话回执刷新投递结果，其他命令保持原终态，不重做控制副作用。
+def _new_session_needs_readback(receipt):
+    return receipt.command_kind == "new" and (
+        receipt.state in {"executing", "terminal_unknown"}
+        or (receipt.state == "prepared" and bool(receipt.conversation_thread_id))
+    )
+
+
+def _read_control_binding(agent, scope):
+    from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
+    from .owner_conversation_store import owner_conversation_store
+
+    base = agent.home_paths
+    home = home_paths_with_owner(base, resolve_owner_home(base.root, scope.resolved_owner))
+    store = owner_conversation_store(agent, home, initialize=False)
+    current, error = store.threads.resolve_report(
+        channel=scope.channel, channel_user_id=scope.user_id, channel_conversation_id=scope.conversation_id,
+    )
+    if error or current is None or (current.owner_id, current.owner_home) != (home.owner_id, str(home.owner_home_dir)):
+        current = None
+    return home, store, current
+
+
+def _reconcile_new_session_locked(agent, paths, receipt, *, failure=None, redriven=False):
+    """原操作锁内只认冻结的前任和本窗口；同 ID 的重投与仅轮询的客户端走同一条恢复链。"""
+    from ..conversation.new_session import new_session_success
+
+    scope = _receipt_scope(receipt)
+    original = receipt.conversation_thread_id
+    command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
+    reason = "原回执缺少切换前的会话编号"
+    if original and command is not None and command.valid and command.kind == "new":
+        _, store, current = _read_control_binding(agent, scope)
+        reason = "无法核实原窗口的会话归属或绑定"
+        if current is not None and current.thread_id == original:
+            # 只有核实未发表后继才可撤回执行标记，且保留前任以防重投期间窗口再次切换。
+            prepared = replace(receipt, state="prepared", error={}, updated_at=time.time())
+            if receipt.state != "prepared":
+                _write_control_receipt(paths, receipt.operation_id, prepared)
+            if failure is None:
+                return _run_control_locked(agent, paths, prepared, command, scope)
+            if isinstance(failure, (BlockingIOError, PoolCapacityExceededError)):
+                return replace(prepared, submission_refusal=control_resource_refusal(command.kind, failure))
+            if not redriven and not isinstance(failure, GatewayNewSessionBindingChanged):
+                # 首次中断交给后续轮询恢复。再次遇到非暂态故障时，给出一次明确答复。
+                return prepared
+            reason = "切换过程中断，当前窗口仍指向原会话"
+        elif current is not None:
+            previous, error = store.threads.load_published_predecessor_report(
+                current, [scope.channel, scope.user_id, scope.conversation_id],
+            )
+            if not error and previous is not None and previous.thread_id == original:
+                result = new_session_success(original, current)
+                result = replace(result, details={**result.details, "binding_confirmed": True})
+                completed = _write_completed_control_receipt(paths, receipt.operation_id, receipt, result)
+                note_control_status_change(paths, scope, command, result)
+                command_completed(agent, completed)
+                return completed
+            reason = "当前窗口已切换到其他会话，无法确认本次切换结果"
+    # 飞书只投递有明确结论的回执。拒绝再切换不代表此前的副作用未发生。
+    result = ConversationControlResult(
+        "new", False, f"{reason}，已停止自动切换。你可以继续当前会话，或决定另开会话。",
+        error_code="THREAD_SUCCESSOR_BINDING_UNCONFIRMED", delivery_status="rejected",
+        details={"effect_outcome": "unknown", "view_reset": False, "binding_confirmed": False},
+    )
+    return _write_completed_control_receipt(paths, receipt.operation_id, receipt, result)
+
+
+def _read_setting_result(agent, receipt):
+    """仅确认原线程上可直接验证的显式设置，不重写设置或覆盖更晚的选择。"""
+    from ..conversation.control_commands import render_verbose_control
+    from ..conversation.route_mode import parse_route_mode, route_setting_for_paths
+
+    command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
+    if command is None or not command.valid or not receipt.conversation_thread_id:
+        return None
+    if command.kind == "compact" and command.operation != "threshold":
+        return None
+    if command.kind == "model" and (command.operation != "select" or not isinstance(receipt.model_payload, dict)):
+        return None
+    home, _, current = _read_control_binding(agent, _receipt_scope(receipt))
+    if current is None or current.thread_id != receipt.conversation_thread_id:
+        return None
+    if command.kind == "verbose" and command.value:
+        if current.verbose_level == command.value and current.metadata.get("verbose_level_source") == "user":
+            return ConversationControlResult("verbose", True, render_verbose_control(current.verbose_level, command))
+    if command.kind == "route":
+        try:
+            setting = route_setting_for_paths(home, current, actor_id=receipt.user_id)
+        except (DataCorruptionError, ValueError, PermissionError):
+            return None
+        if setting["source"] == "thread" and setting["enabled"] is parse_route_mode(command.value):
+            return ConversationControlResult("route", True, f"当前会话路由已{'开启' if setting['enabled'] else '关闭'}。",
+                                             details=setting)
+    if command.kind == "effort" and command.operation == "set":
+        expected = "" if command.value == "default" else command.value
+        if current.reasoning_effort == expected:
+            return ConversationControlResult("effort", True, f"当前会话智能程度设置为 {expected or '全局默认'}。",
+                details={"thread_id": current.thread_id, "reasoning_effort": expected, "adoption_status": "pending"})
+    if command.kind == "compact":
+        settings = current.metadata.get("settings")
+        value = None if command.value in {"reset", "default"} else int(command.value)
+        if isinstance(settings, dict) and settings.get("compact_trigger_percent") == value:
+            return ConversationControlResult("compact", True,
+                f"当前会话压缩比例设置为 {str(value) + '%' if value else '默认值'}。",
+                details={"thread_id": current.thread_id, "compact_trigger_percent": value})
+    if command.kind == "model":
+        from ..settings.model_profiles import ModelProfileError
+        from .session_setting_control import model_selection_payload
+
+        try:
+            selection = model_selection_payload(_receipt_scope(receipt), command, {"id": current.model_profile_id})
+        except ModelProfileError:
+            return None
+        if (selection.get("expected_thread_id", current.thread_id) == current.thread_id
+                and selection["expected_revision"] + 1 == current.model_selection_revision
+                and current.model_selection_source == "explicit"
+                and current.model_selection_last_explicit_revision == current.model_selection_revision):
+            return ConversationControlResult("model", True, "已确认本会话的模型选择，下次请求将采用该设置。",
+                details={"thread_id": current.thread_id, "selected": current.model_profile_id,
+                         "selection_revision": current.model_selection_revision, "adoption_status": "pending"})
+    return None
+
+
+# 线程设置只查最终值，插话只查原投递回执，两者均不补写业务状态。
 def _reconcile_control_operation_locked(
     agent: object,
     paths: GatewayPaths,
     receipt: GatewayControlOperationReceipt,
 ) -> GatewayControlOperationReceipt:
+    if receipt.state == "terminal_unknown" and receipt.command_kind in {"verbose", "effort", "route", "compact", "model"}:
+        result = _read_setting_result(agent, receipt)
+        if result is not None:
+            return _write_completed_control_receipt(paths, receipt.operation_id, receipt, result)
     if receipt.command_kind != "steer":
         return receipt
     delivery_status = str(receipt.result.get("delivery_status") or "").strip()
