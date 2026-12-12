@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.tests.test_asset_search_actions import IDENTITIES, _agent
@@ -77,3 +78,27 @@ def test_lists_are_bounded_and_pageable(owner, monitor, monkeypatch):
         assert second[key] and not {row[field] for row in first[key]} & {row[field] for row in second[key]}
         last = _read(owner, tool, **args, offset=size - 1)
         assert len(last[key]) == 1 and not last["has_more"] and last["next_offset"] is None
+
+
+def test_script_name_miss_does_not_return_sibling_details(owner):
+    home = owner.home_paths.owner_home_dir
+    store = ScriptStore(home)
+    store.save_script(AssetDescriptor("stock-sync", "script", "库存同步", summary="只供内部核对"),
+                      "print('internal')\n")
+    missing = "stock-sync-old"
+    for query in ({"query": missing}, {"query": "库存同步旧版", "exact": True}):
+        result = _read(owner, "scripts", action="find", **query)
+        assert result["scripts"] == [] and result["found"] is False
+        assert query["query"] in result["message"] and "不存在" in result["message"]
+        assert "只供内部核对" not in str(result) and "internal" not in str(result)
+        assert len(result.get("similar_names", [])) <= 3
+        if query["query"] == missing:
+            assert result["similar_names"] == ["stock-sync"] and "近似" in result["hint"]
+    view = owner.tools.tools["scripts"].execute({"action": "view", "script_id": missing})
+    assert not view.ok and view.error_code == "RESOURCE_NOT_FOUND" and view.effect_outcome == "not_started"
+    assert missing in view.output and "不存在" in view.output and "停止" in view.next_action
+    assert "save" not in view.output and "只供内部核对" not in view.output
+    ranked = _read(owner, "scripts", action="find", query="stock", exact=False)
+    assert ranked["match_kind"] == "keyword" and ranked["scripts"][0]["script_id"] == "stock-sync"
+    found = _read(owner, "scripts", action="find", query="库存同步")
+    assert [row["script_id"] for row in found["scripts"]] == ["stock-sync"]
