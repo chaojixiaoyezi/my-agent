@@ -172,3 +172,31 @@ def test_exhaustion_explains_local_pressure(store, monkeypatch):
     render = gateway_im_error_message if store.owner.startswith("feishu/") else gateway_client_error_message
     message = render(fallback_error_code(caught.value))
     assert "本地" in message and "未发送" in message and "继续" in message
+
+
+def test_runner_reads_and_loads_before_slot(store):
+    from agent_py_agent.agent.runtime_context import restore_current_subagent_context, set_current_subagent_context
+
+    def status(run_id, attempt_id):
+        store.read("status")
+        return dict(current_attempt_id=attempt_id, status="running", stop_requested=False)
+
+    def load(run_id):
+        store.read("load")
+        return SimpleNamespace(id=run_id, status="running", runner_abandoned_attempt_ids=(),
+                               runner_active_attempt_id="attempt")
+
+    store.runner_attempt_stop_status = status
+    store.agent.subagents.load = load
+    previous = set_current_subagent_context(store.agent, run_id="run", attempt_id="attempt")
+    try:
+        runner = main._capture_runner_model_admission(store.agent)
+    finally:
+        restore_current_subagent_context(store.agent, previous)
+    assert runner is not None
+    assert store.call(runner).text == "ok"
+    assert store.reads == [("status", 0), ("load", 0)]
+    store.blocked_until = 2
+    assert store.call(runner).text == "ok"
+    assert store.now >= 2 and store.reads[-1] == ("load", 0)
+    assert len(store.sent) == 2 and not any(count for _, count in store.reads)

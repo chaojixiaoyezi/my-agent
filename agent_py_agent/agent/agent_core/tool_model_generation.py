@@ -48,7 +48,7 @@ from ..conversation.tool_discovery import (
     finish_compact_response,
     retire_compact_retry,
 )
-from ..io.sqlite_scope import release_idle_scope_connections
+from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..llm_scale import hot_path
 from ..model_guidance import provider_system_instruction
 from ..model_request_selection import _HOST as _MODEL_REQUEST_SELECTION_HOST
@@ -60,7 +60,7 @@ from ..runtime_context import (
     current_subagent_attempt_id,
     current_subagent_run_id,
 )
-from ..runtime_db.operations import model_transport_scope
+from ..runtime_db.operations import model_read_deadline, model_transport_scope, verify_model_read
 from ..scheduler.effect_scope import SchedulerEffectRejected, scheduler_effect_scope
 from ..settings.defaults import config_value_or_default
 from ..settings.reasoning_effort import (
@@ -303,11 +303,11 @@ class _CallLiveness:
             waiter.close()
 
     # 复核 runner 持久资格；operation 只能发布内存状态。
-    def run_if_current(self, operation) -> bool:
-        # 原执行轮冻结在提交线程。排队取槽后读取持久事实，数据库等待不占本调用的取消锁。
+    def run_if_current(self, operation, *, deadline=None) -> bool:
+        # 读取原执行轮的持久事实时不占名额或取消锁；成功后才在锁内确认活性。
         if self._runner_admission is not None:
             try:
-                self._runner_admission()
+                _check_runner_model_admission(self._runner_admission, deadline=deadline)
             except Exception:
                 # 状态读取失败只证明本次未发送；把具体异常交还原调用方，不伪造停止。
                 self.runner_admission_failed = True
@@ -970,12 +970,17 @@ def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
     return require_current_attempt
 
 
-def _check_runner_model_admission(runner_admission: Callable[[], None] | None) -> None:
+def _check_runner_model_admission(runner_admission: Callable[[], None] | None, *, deadline=None) -> None:
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
     if runner_admission is not None:
-        runner_admission()
+        def read_runner():
+            # 不并入调用方长期作用域；runner_control 自有短租在退避或排队前归还。
+            with sqlite_connection_scope(enabled=False):
+                runner_admission()
+
+        verify_model_read(read_runner, model_read_deadline() if deadline is None else deadline)
 
 
 def _trace_model_start(request: ModelGenerateParams) -> None:
@@ -1997,9 +2002,19 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
+        preflight_wait = profile_wait
+        fence = state.liveness._stop_fence
+        if fence is not None and fence[1] is not None:
+            wall_remaining = max(0.0, fence[1] - time.monotonic())
+            preflight_wait = min(wall_remaining, profile_wait) if profile_wait is not None else wall_remaining
         runner = state.liveness._runner_admission is not None
+
+        def verify_runner(deadline):
+            if not state.liveness.run_if_current(lambda: None, deadline=deadline):
+                _raise_abandoned_before_send(state)
+
         with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
-                                    runner_admission=runner, remaining=profile_wait) as verify,
+                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait) as verify,
               hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
               owner_model_activity_scope(state.agent)):
             llm_inflight(1)
@@ -2103,7 +2118,7 @@ def _raise_abandoned_before_send(state: _ModelGenerationState) -> None:
 
 
 def _register_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
-    if not state.liveness.run_if_current(lambda: None):
+    if not state.liveness.commit_if_current(lambda: None):
         _raise_abandoned_before_send(state)
     _mark_call_before_send(backend, prompt, state)
 

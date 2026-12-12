@@ -25,7 +25,7 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
@@ -293,19 +293,14 @@ def _model_attempt_name(repo, attempt_id):
 
 
 @contextmanager
-def model_transport_scope(agent, attempt_id, *, runner_admission=False, remaining=None):
+def model_transport_scope(agent, attempt_id, *, runner_admission=None, remaining=None):
     """物理调用先登记、后查围栏，直至最后一次传输/退避结束。无执行轮的独立调用保持原中断链。"""
     repo = getattr(getattr(agent, "subagents", None), "runtime_db", None) if attempt_id else None
-    if not isinstance(repo, RuntimeOperationsMixin):
+    name = _model_attempt_name(repo, attempt_id) if isinstance(repo, RuntimeOperationsMixin) else None
+    if name is None and runner_admission is None:
         yield
         return
-    name = _model_attempt_name(repo, attempt_id)
-    with register_interruptible(name):
-        if runner_admission:
-            # runner 取槽后仍核对原执行权及同一持久围栏。
-            yield
-            return
-
+    with register_interruptible(name) if name is not None else nullcontext():
         from .recovery_guard import RuntimeDatabaseDeferred
 
         deadline = model_read_deadline(remaining)
@@ -318,6 +313,12 @@ def model_transport_scope(agent, attempt_id, *, runner_admission=False, remainin
                 return conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone()
 
         def verify():
+            if runner_admission is not None:
+                # runner 原有的同快照查询已含停止围栏；注册后和排队后均查原执行权及任务记录。
+                runner_admission(deadline)
+                if name is not None and _model_attempt_name(repo, attempt_id) != name:
+                    raise RuntimeDatabaseDeferred("connection_generation_conflict")
+                return
             if verify_model_read(read_stop, deadline):
                 remember_stopped_name(name)
                 raise InterruptedError("原执行轮已被停止，模型请求未发送。")
