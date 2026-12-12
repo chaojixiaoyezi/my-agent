@@ -675,9 +675,12 @@ def test_late_completion_passes_scheduler_and_claim_admission(tmp_path, monkeypa
     agent = SimpleAgent(AgentConfig(model_backend="echo", enable_tools=False), prepared.home_paths.owner_home_dir)
     agent.conversation_store = store = prepared.conversation_store
     root = process_session_store_root(agent.effective_workspace_root, agent.home_paths.owner_home_dir)
-    record = authority.load("bg-test-notice").record
-    record["access_scope"]["owner_home"] = str(agent.home_paths.owner_home_dir)
-    ProcessSessionStore(root).write(record)
+    destination = ProcessSessionStore(root)
+    if destination.root != authority.root:
+        record = authority.load("bg-test-notice").record
+        record["access_scope"]["owner_home"] = str(agent.home_paths.owner_home_dir)
+        record["execution_scope"]["owner_home"] = str(agent.home_paths.owner_home_dir)
+        destination.write({**record, "revision": 0})
     calls = []
 
     class Backend:
@@ -737,7 +740,8 @@ def test_notified_receipt_survives_stale_registry_write(tmp_path):
     agent, _, authority = _fixture(tmp_path)
     stale = authority.load("bg-test-notice").record
     reconcile_process_completions(agent)
-    authority.write(stale)
+    with pytest.raises(ValueError, match="revision conflict"):
+        authority.write(stale)
     assert authority.load("bg-test-notice").record["completion_notice_id"]
     assert reconcile_process_completions(agent) == 0
 

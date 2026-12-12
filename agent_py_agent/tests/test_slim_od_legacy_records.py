@@ -39,13 +39,15 @@ def test_pre_sqlite_ack_maps_are_ignored(tmp_path, kind):
 def test_old_wake_receipt_is_skipped(tmp_path):
     store = ConversationStore(tmp_path / "conversation")
     storage = store.storage
-    path = storage.wake_dedupe_path("thread", "key")
+    thread = store.threads.create(canonical_user_id="fixture").thread_id
+    path = storage.wake_dedupe_path(thread, "key")
     path.parent.mkdir(parents=True, exist_ok=True)
-    original = b'{"schema_version":"wake_dedupe.v1","thread_id":"thread","dedupe_key":"key","wake_signal_id":"old"}'
+    original = json.dumps({"schema_version": "wake_dedupe.v1", "thread_id": thread,
+                           "dedupe_key": "key", "wake_signal_id": "old"}).encode()
     path.write_bytes(original)
-    assert published_signal(storage, "thread", "key") is None
+    assert published_signal(storage, thread, "key") is None
     with pytest.raises(DataCorruptionError, match="retired receipt"):
-        store.wakes.raise_signal({"thread_id": "thread", "dedupe_key": "key", "summary": "new signal"})
+        store.wakes.raise_signal({"thread_id": thread, "dedupe_key": "key", "summary": "new signal"})
     assert path.read_bytes() == original
 
 
@@ -81,4 +83,41 @@ def test_retired_process_record_is_skipped(tmp_path, schema):
     records, errors = store.list_records()
     assert [record["session_id"] for record in records] == ["bg-current", "bg-shared"]
     assert errors == []
+    assert path.read_bytes() == original
+
+
+def test_owner_usage_reopens_with_old_projection_present(tmp_path):
+    from agent_py_agent.tests.test_s8_4_owner_usage_index_merge import _make_legacy
+
+    root = tmp_path / "conversation"
+    store = ConversationStore(root)
+    thread = store.threads.create(canonical_user_id="fixture").thread_id
+    index = _make_legacy(store.model_usage, thread)
+    try:
+        original = index.legacy_path.read_bytes()
+        reopened = ConversationStore(root).model_usage
+        try:
+            assert reopened.summary(thread)["event_count"] == 1
+            assert index.legacy_path.read_bytes() == original
+        finally:
+            assert reopened.wait_window_sources(10)
+    finally:
+        assert store.model_usage.wait_window_sources(10)
+
+
+def test_decision_policy_ignores_retired_cooldown_snapshot(tmp_path):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation import decision_policy
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+
+    home = ensure_my_agent_home(tmp_path / "home")
+    owner = decision_policy.decision_owner_ref(SimpleNamespace(home_paths=home))
+    key = (owner, "fixture-profile", "fixture-revision")
+    path = home.owner_skill_proposals_dir / ".cooldown.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = json.dumps({"schema": "decision-cooldown.v1", "owner": owner,
+                           "entries": {json.dumps(key): ["configuration_required", key[-1], None, 1]}}).encode()
+    path.write_bytes(original)
+    assert decision_policy.cooldown_state(key, key[-1]) == ("", 0.0)
     assert path.read_bytes() == original
