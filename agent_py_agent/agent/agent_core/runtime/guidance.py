@@ -885,6 +885,20 @@ def _entry_as_claimed(store: object, entry: Any) -> Any:
     return receipt.entry
 
 
+def _active_turn_sink(params: object):
+    sink = getattr(params, "effective_on_chunk", None)
+    return getattr(params, "on_chunk", None) if sink is None else sink
+
+
+def _guidance_client_messages(entries: list[Any]) -> tuple[tuple[str, str], ...]:
+    messages = []
+    for entry in entries:
+        message_id = str((getattr(entry, "metadata", {}) or {}).get("channel_message_id") or "").strip()
+        if message_id:
+            messages.append((message_id, str(getattr(entry, "message", "") or "")))
+    return tuple(messages)
+
+
 # LLM: User steering may arrive after the run's first commentary; only the Gateway stream
 # sink owns whether another user-visible model segment can be emitted.
 # 函数用途：通知当前输出流“这是新的真实用户输入”，让当前轮可再自然回复一次。
@@ -892,9 +906,7 @@ def _begin_active_turn_user_reply_segment(
     params: object,
     client_message_ids: tuple[str, ...],
 ) -> None:
-    sink = getattr(params, "effective_on_chunk", None)
-    if sink is None:
-        sink = getattr(params, "on_chunk", None)
+    sink = _active_turn_sink(params)
     begin = getattr(sink, "begin_active_turn_input", None)
     if callable(begin):
         begin(client_message_ids)
@@ -908,26 +920,11 @@ def _complete_active_turn_user_reply_segment(
     params: object,
     entries: list[Any],
 ) -> None:
-    sink = getattr(params, "effective_on_chunk", None)
-    if sink is None:
-        sink = getattr(params, "on_chunk", None)
+    sink = _active_turn_sink(params)
     complete = getattr(sink, "complete_active_turn_input", None)
     if callable(complete):
         client_message_ids = _guidance_client_message_ids(entries)
-        client_messages = tuple(
-            (
-                str(
-                    (getattr(entry, "metadata", {}) or {}).get("channel_message_id")
-                    or ""
-                ).strip(),
-                str(getattr(entry, "message", "") or ""),
-            )
-            for entry in entries
-            if str(
-                (getattr(entry, "metadata", {}) or {}).get("channel_message_id")
-                or ""
-            ).strip()
-        )
+        client_messages = _guidance_client_messages(entries)
         complete(client_message_ids, client_messages=client_messages)
 
 
@@ -955,29 +952,14 @@ def _submit_active_turn_user_reply_segment(
     *,
     provider_call_id: str = "",
 ) -> None:
-    sink = getattr(params, "effective_on_chunk", None)
-    if sink is None:
-        sink = getattr(params, "on_chunk", None)
+    sink = _active_turn_sink(params)
     submit = getattr(sink, "submit_active_turn_input", None)
     if not callable(submit):
         return
     client_message_ids = _guidance_client_message_ids(entries)
     if not client_message_ids:
         return
-    client_messages = tuple(
-        (
-            str(
-                (getattr(entry, "metadata", {}) or {}).get("channel_message_id")
-                or ""
-            ).strip(),
-            str(getattr(entry, "message", "") or ""),
-        )
-        for entry in entries
-        if str(
-            (getattr(entry, "metadata", {}) or {}).get("channel_message_id")
-            or ""
-        ).strip()
-    )
+    client_messages = _guidance_client_messages(entries)
     submit(
         client_message_ids,
         provider_call_id=str(provider_call_id or "").strip(),

@@ -255,16 +255,10 @@ def _failure_auto_split_settings(agent) -> tuple[bool, int]:
     return enabled, max_depth
 
 
-class _DispatchCollectionBase:
+class SimpleAgentDispatchMixin(_DispatchWatchMixin, _DispatchFailureMixin):
 
     def _collect_dispatch_records(self, ctx: DispatchContext):
         return collect_dispatch_records(self, ctx)
-
-    def _finalize_dispatch(self, params: DispatchParams, records: list):
-        return list(records)
-
-
-class _DispatchReportMixin:
 
     def _build_and_write_report(self, records, execution_plan: DispatchExecutionPlan, *, ctx=None):
         mutate_state = bool(execution_plan.mutate_state)
@@ -272,14 +266,6 @@ class _DispatchReportMixin:
         report = self.subagents.dispatch.write_dispatch_report(report, append_log=mutate_state)
         self._has_pending_work = update_pending_work_state(self, ctx=ctx)
         return report
-
-
-class SimpleAgentDispatchMixin(
-    _DispatchWatchMixin,
-    _DispatchCollectionBase,
-    _DispatchReportMixin,
-    _DispatchFailureMixin,
-):
 
     def dispatch_subagents(
         self,
@@ -337,8 +323,7 @@ def _run_dispatch_from_params(
     records = run_dispatch_runner_stage(agent, ctx=ctx, params=params, records=records)
     records = run_post_runner_capability_followup(agent, (ctx, params, records))
     ctx.records = records
-    records = agent._finalize_dispatch(params, records)
-    return agent._build_and_write_report(records, params.execution_plan, ctx=ctx)
+    return agent._build_and_write_report(list(records), params.execution_plan, ctx=ctx)
 
 
 def _dispatch_params_from_call(

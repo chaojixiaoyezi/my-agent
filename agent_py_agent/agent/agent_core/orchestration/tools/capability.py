@@ -55,6 +55,7 @@ from ..management_continuity import (
     authorize_managed_child,
     management_principals,
     scoped_requester_proven,
+    unproven_requester_outcome,
 )
 from ..tool_specs import build_resolve_capability_requests_model_spec
 
@@ -129,7 +130,9 @@ class ResolveCapabilityRequestsTool(BaseTool):
         context: ToolInvocationContext,
     ) -> ToolHandlerOutcome:
         if not scoped_requester_proven(self.agent, context):
-            return _unproven_requester_capability_failure()
+            return unproven_requester_outcome(
+                "resolve_capability_requests", "当前工具调用缺少已证明的请求方执行身份，本次没有读取或改动任何能力申请。",
+            )
         return self.execute(params)
 
     # LLM: 工具响应必须是结构化 JSON（resolved/errors），失败也要给出机器可读原因；
@@ -856,31 +859,6 @@ def _resolution_outcome(payload: dict[str, object]) -> ToolHandlerOutcome:
         output,
         error_code=error_code,
         effect_outcome="failed",
-    )
-
-
-# LLM: 未证明身份在任何申请读取、授权落盘或唤醒前同步返回 TOOL_PERMISSION_DENIED + not_started，并保留 REQUESTER_IDENTITY_UNPROVEN 结构化原因。
-# 函数用途: 生成 resolve_capability_requests 在 execute_scoped 边界缺少已证明请求方身份时的拒绝结果。
-def _unproven_requester_capability_failure() -> ToolHandlerOutcome:
-    reason = "REQUESTER_IDENTITY_UNPROVEN"
-    message = "当前工具调用缺少已证明的请求方执行身份，本次没有读取或改动任何能力申请。"
-    details: dict[str, object] = {
-        "reason": reason,
-        "error": {"reason": reason, "message": message},
-    }
-    payload: dict[str, object] = {
-        "ok": False,
-        "reason": reason,
-        "message": message,
-        "details": details,
-    }
-    return ToolHandlerOutcome(
-        "resolve_capability_requests",
-        False,
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        result_envelope={"details": details},
-        error_code="TOOL_PERMISSION_DENIED",
-        effect_outcome="not_started",
     )
 
 

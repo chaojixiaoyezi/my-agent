@@ -13,16 +13,16 @@ from ...backends.decision_protocol import (
     decision_json,
     decision_request_excerpt,
 )
-from ...common.cancellation import ToolCancelled, bind_cancellation_token, raise_if_cancelled
+from ...common.cancellation import raise_if_cancelled
 from ...concurrency.interrupt import is_interrupted
 from ...conversation import decision_point_limits as limits
+from ...conversation import decision_reach_counts as reach
 from ...conversation.decision_outcome_log import (
     DROP_ADOPTION_DEADLINE,
     DROP_SOURCES_CHANGED,
     material_or_skip,
     record_decision_dropped,
 )
-from ...conversation.decision_reach_counts import CALLED, note_decision_reach, stage_miss_reason
 from ...conversation.decision_service import (
     begin_decision_stage,
     decide,
@@ -35,6 +35,7 @@ from ...tooling.output_projection import project_tool_output_body
 from ...tooling.runtime_contracts import ToolCall, ToolResult
 from ...tooling.write_boundary import WRITE_TOOL_NAMES
 from .context_fingerprint import context_fingerprint as _context_revision
+from .decision_hint import run_decision_hint, verified_decision_stage
 
 # URL 查询串拒绝沿用外部材料首片的同一策略，不在本点另立第二份规则。
 from .external_material_order import _URL_WITH_QUERY
@@ -69,27 +70,18 @@ _INSTRUCTIONS = ("依据当前请求，从本轮已有验证焦点中选一个�
 def delivery_quality_hint(agent: object, record: object, archive_record: dict) -> str:
     if _POINT not in POINT_RUNTIME_SCOPES:
         return ""
-    token = getattr(getattr(record, "params", None), "cancellation_token", None)
-    try:
-        with bind_cancellation_token(token):
-            return _advise(agent, record, archive_record)
-    except (InterruptedError, ToolCancelled):
-        raise
-    except Exception:
-        with bind_cancellation_token(token):
-            _check_interrupted()
-        return ""
+    return run_decision_hint(record, lambda: _advise(agent, record, archive_record), _check_interrupted)
 
 
 # LLM: 资格与材料只读结构化事实；发送前领取本轮请求标记，写入与 run_command 共用精确调用键，非选择/失败也不重试。
 #   采用前在配置复核之后再比对原来源/参数版本与同一绝对期限，任一变化都不采用，并按结构化原因码留下丢弃记录。
 # 函数用途: 完成一次“资格→阶段→材料→领取→决策→复核→渲染”，只改临时去重与原诊断/用量账，不改工具或收口事实。
 def _advise(agent: object, record: object, archive: dict) -> str:
-    reason = _miss_reason(agent, record, archive)
-    stage = None if reason else begin_decision_stage(agent, record.params, operation_id=_operation_id(record))
-    reason = reason or stage_miss_reason(stage, _POINT, record.call.run_id)
-    if reason:
-        note_decision_reach(agent, _POINT, reason)
+    stage = verified_decision_stage(
+        agent, record, _POINT, _miss_reason(agent, record, archive),
+        lambda: begin_decision_stage(agent, record.params, operation_id=_operation_id(record)), reach=reach,
+    )
+    if stage is None:
         return ""
     params = record.params
     # 资格检查已保证当前请求非空；长请求在材料里取首尾节选并标注，不再按长度整点跳过。
@@ -101,9 +93,9 @@ def _advise(agent: object, record: object, archive: dict) -> str:
     state, questions, revision = material
     frozen = (_context_revision(params), revision)
     if not _claim_review_request(record):
-        note_decision_reach(agent, _POINT, "already_requested")
+        reach.note_decision_reach(agent, _POINT, "already_requested")
         return ""
-    note_decision_reach(agent, _POINT, CALLED)
+    reach.note_decision_reach(agent, _POINT, reach.CALLED)
     outcome = decide(agent, params, stage, point=_POINT, state=state, questions=questions,
                      candidates_revision=revision, source_refs=(archive["scoped_call_id"],))
     _check_interrupted()

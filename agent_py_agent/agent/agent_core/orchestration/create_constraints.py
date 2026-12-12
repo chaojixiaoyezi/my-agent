@@ -426,7 +426,7 @@ def dispatchable_tasks(tasks: list[Any]) -> list[Any]:
     ]
 
 
-def _same_repair_scope(task: Any, params: CreateRunParams, repair_identity: tuple[object, ...]) -> bool:
+def _same_reusable_scope(task: Any, params: CreateRunParams, *, match_name: bool = False) -> bool:
     if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
         return False
     if _text(getattr(task, "parent_id", "")) != _text(params.parent_id):
@@ -435,40 +435,25 @@ def _same_repair_scope(task: Any, params: CreateRunParams, repair_identity: tupl
         return False
     if not _matching_role(getattr(task, "role", ""), params.role):
         return False
-    if _external_write_roots(task) != _params_extra_write_roots(params):
+    if match_name and not _same_idempotency_display_identity(getattr(task, "agent_name", ""), params.agent_name):
+        return False
+    return _external_write_roots(task) == _params_extra_write_roots(params)
+
+
+def _same_repair_scope(task: Any, params: CreateRunParams, repair_identity: tuple[object, ...]) -> bool:
+    if not _same_reusable_scope(task, params):
         return False
     return repair_contract_identity_from_context_packs(getattr(task, "context_packs", [])) == repair_identity
 
 
 def _same_idempotency_scope(task: Any, params: CreateRunParams, idempotency_identity: tuple[object, ...]) -> bool:
-    if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
-        return False
-    if _text(getattr(task, "parent_id", "")) != _text(params.parent_id):
-        return False
-    if _requested_root_id(params) and _text(getattr(task, "root_id", "")) != _requested_root_id(params):
-        return False
-    if not _matching_role(getattr(task, "role", ""), params.role):
-        return False
-    if not _same_idempotency_display_identity(
-        getattr(task, "agent_name", ""),
-        params.agent_name,
-    ):
-        return False
-    if _external_write_roots(task) != _params_extra_write_roots(params):
+    if not _same_reusable_scope(task, params, match_name=True):
         return False
     return idempotency_contract_identity_from_context_packs(getattr(task, "context_packs", [])) == idempotency_identity
 
 
 def _same_work_scope(task: Any, params: CreateRunParams, work_scope_key: str) -> bool:
-    if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
-        return False
-    if _text(getattr(task, "parent_id", "")) != _text(params.parent_id):
-        return False
-    if _requested_root_id(params) and _text(getattr(task, "root_id", "")) != _requested_root_id(params):
-        return False
-    if not _matching_role(getattr(task, "role", ""), params.role):
-        return False
-    if _external_write_roots(task) != _params_extra_write_roots(params):
+    if not _same_reusable_scope(task, params):
         return False
     attrs = getattr(task, "attributes", {}) or {}
     return isinstance(attrs, dict) and _text(attrs.get("work_scope_key")) == work_scope_key

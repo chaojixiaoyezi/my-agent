@@ -16,16 +16,16 @@ from ...backends.decision_protocol import (
     decision_json,
     decision_request_excerpt,
 )
-from ...common.cancellation import ToolCancelled, bind_cancellation_token, raise_if_cancelled
+from ...common.cancellation import raise_if_cancelled
 from ...concurrency.interrupt import is_interrupted
 from ...conversation import decision_point_limits as limits
+from ...conversation import decision_reach_counts as reach
 from ...conversation.decision_outcome_log import (
     DROP_ADOPTION_DEADLINE,
     DROP_SOURCES_CHANGED,
     material_or_skip,
     record_decision_dropped,
 )
-from ...conversation.decision_reach_counts import CALLED, note_decision_reach, stage_miss_reason
 from ...conversation.decision_service import (
     begin_decision_stage,
     decide,
@@ -56,6 +56,7 @@ from .decision_action_execute import (
     host_executed_actions,
     plan_auto_execution,
 )
+from .decision_hint import run_decision_hint, verified_decision_stage
 
 # URL 查询串拒绝沿用外部材料首片的同一策略，不在本点另立第二份规则。
 from .external_material_order import _URL_WITH_QUERY
@@ -82,16 +83,7 @@ _INSTRUCTIONS = ("依据当前请求，从本次观察到的候选中选一个�
 def action_candidate_hint(agent: object, record: object, archive_record: dict) -> str:
     if _POINT not in POINT_RUNTIME_SCOPES:
         return ""
-    token = getattr(getattr(record, "params", None), "cancellation_token", None)
-    try:
-        with bind_cancellation_token(token):
-            return _advise(agent, record, archive_record)
-    except (InterruptedError, ToolCancelled):
-        raise
-    except Exception:
-        with bind_cancellation_token(token):
-            _check_interrupted()
-        return ""
+    return run_decision_hint(record, lambda: _advise(agent, record, archive_record), _check_interrupted)
 
 
 # LLM: 资格与材料都只读结构化事实；每次到达都在 decision_reach_counts 记一次结果（没调用的原因码，或真正调用前记 CALLED）。
@@ -99,11 +91,11 @@ def action_candidate_hint(agent: object, record: object, archive_record: dict) -
 #   计划成功时提示改成“宿主将自动执行”，执行与否以随后 actor=decision 的宿主记录为准。
 # 函数用途: 完成一次“资格→阶段→材料→决策→复核→渲染→（可选）自动执行规划”，调用方负责取消绑定和普通故障回退。
 def _advise(agent: object, record: object, archive: dict) -> str:
-    reason = _miss_reason(agent, record, archive)
-    stage = None if reason else begin_decision_stage(agent, record.params, operation_id=_operation_id(record))
-    reason = reason or stage_miss_reason(stage, _POINT, record.call.run_id)
-    if reason:
-        note_decision_reach(agent, _POINT, reason)
+    stage = verified_decision_stage(
+        agent, record, _POINT, _miss_reason(agent, record, archive),
+        lambda: begin_decision_stage(agent, record.params, operation_id=_operation_id(record)), reach=reach,
+    )
+    if stage is None:
         return ""
     params = record.params
     # 资格检查已保证当前请求非空；长请求在材料里取首尾节选并标注，不再按长度整点跳过。
@@ -115,7 +107,7 @@ def _advise(agent: object, record: object, archive: dict) -> str:
         return ""
     state, questions, revision = material
     frozen = (_context_revision(params), revision)
-    note_decision_reach(agent, _POINT, CALLED)
+    reach.note_decision_reach(agent, _POINT, reach.CALLED)
     outcome = decide(agent, params, stage, point=_POINT, state=state, questions=questions,
                      candidates_revision=revision, source_refs=(archive["scoped_call_id"],))
     _check_interrupted()

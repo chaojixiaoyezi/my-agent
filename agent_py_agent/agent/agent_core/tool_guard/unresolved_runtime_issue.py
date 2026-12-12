@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ...common import hot_json
+from ...common.value_parsing import dedupe_strings
 
 
 def unresolved_runtime_issues(params: object) -> list[dict[str, object]]:
@@ -155,7 +156,7 @@ def _target_refs(payload: dict[str, object]) -> list[str]:
     refs: list[str] = []
     for key in ("path", "target_path", "output_path"):
         refs.extend(_path_values(payload.get(key)))
-    return _dedupe_refs(refs)
+    return dedupe_strings(refs)
 
 
 def _path_values(value: object) -> list[str]:
@@ -179,17 +180,6 @@ def _artifact_kinds_for_path(path: str) -> list[str]:
     if lowered.endswith(".json"):
         return ["json", "artifact"]
     return ["artifact"]
-
-
-def _dedupe_refs(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    refs: list[str] = []
-    for value in values:
-        text = str(value or "").strip()
-        if text and text not in seen:
-            seen.add(text)
-            refs.append(text)
-    return refs
 
 
 def _issue_payload(fact: dict[str, object], record: dict[str, object]) -> dict[str, object]:

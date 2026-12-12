@@ -386,9 +386,17 @@ def _execute_planner_llm(agent, params: PlannerLLMParams):
     return PlannerLLMResult(response=response)
 
 
+def _persist_planner_record(agent, params: ParentPlannerRecordParams):
+    record = agent.subagents.parent_planner.make_parent_planner_record(params=params)
+    report = agent.subagents.parent_planner.build_parent_planner_report([record], dry_run=params.dry_run)
+    agent.subagents.parent_planner.write_parent_planner_report(report, append_log=not params.dry_run)
+    return record
+
+
 def _make_planner_error_record(agent, params: PlannerErrorRecordParams):
-    record = agent.subagents.parent_planner.make_parent_planner_record(
-        params=ParentPlannerRecordParams(
+    return _persist_planner_record(
+        agent,
+        ParentPlannerRecordParams(
             dry_run=not params.mutate_state,
             triggered=True,
             ok=False,
@@ -400,15 +408,6 @@ def _make_planner_error_record(agent, params: PlannerErrorRecordParams):
             evidence_paths=[],
         ),
     )
-    report = agent.subagents.parent_planner.build_parent_planner_report(
-        [record],
-        dry_run=not params.mutate_state,
-    )
-    agent.subagents.parent_planner.write_parent_planner_report(
-        report,
-        append_log=params.mutate_state,
-    )
-    return record
 
 
 def _build_planner_record(agent, params: PlannerRecordBuildParams):
@@ -419,8 +418,9 @@ def _build_planner_record(agent, params: PlannerRecordBuildParams):
     parsed = parse_parent_planner_output(params.result.response)
     ok, decision, message, parse_error = _planner_record_status(parsed, params.state)
 
-    record = agent.subagents.parent_planner.make_parent_planner_record(
-        params=ParentPlannerRecordParams(
+    return _persist_planner_record(
+        agent,
+        ParentPlannerRecordParams(
             dry_run=not params.mutate_state,
             triggered=True,
             ok=ok,
@@ -442,15 +442,6 @@ def _build_planner_record(agent, params: PlannerRecordBuildParams):
             evidence_paths=[prompt_path, response_path],
         ),
     )
-    report = agent.subagents.parent_planner.build_parent_planner_report(
-        [record],
-        dry_run=not params.mutate_state,
-    )
-    agent.subagents.parent_planner.write_parent_planner_report(
-        report,
-        append_log=params.mutate_state,
-    )
-    return record
 
 
 def _recovery_snapshot_params(

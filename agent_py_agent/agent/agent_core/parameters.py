@@ -14,8 +14,6 @@ import json
 import time
 from pathlib import Path
 
-from ..common.value_parsing import bool_value, non_negative_int, positive_int
-
 ONE_SHOT_TOOL_NAMES = frozenset({
     "create_subagents",
 })
@@ -148,18 +146,6 @@ def _json_items_param(value: object) -> list[object]:
     if isinstance(parsed, dict):
         return [parsed]
     return []
-
-
-def _bool_param(value: object, *, default: bool = False) -> bool:
-    return bool_value(value, default=default)
-
-
-def _positive_int(value: object, *, default: int) -> int:
-    return positive_int(value, default=default)
-
-
-def _non_negative_int(value: object, *, default: int) -> int:
-    return non_negative_int(value, default=default)
 
 
 def _sleep_with_stop(interval: float, stop_path: Path | None) -> bool:

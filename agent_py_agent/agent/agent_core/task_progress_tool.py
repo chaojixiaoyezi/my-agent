@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..agent_core.orchestration.scope_resolution import UNMATCHED_RUN_SCOPE_CODE
+from ..common.value_parsing import dedupe_strings, sequence_strings
 from ..runtime_context import current_subagent_run_id
 from ..task_progress import (
     invalid_coverage_statuses,
@@ -570,7 +571,7 @@ def _with_evidence_source_feedback(agent: object, payload: dict[str, object]) ->
     feedback["message"] = f"{message} {source_message}".strip() if message else source_message
     suggestions = list(feedback.get("next_suggestions") if isinstance(feedback.get("next_suggestions"), list) else [])
     suggestions.append("把失败或未确认的证据路径重新用 read_file/list_files 确认后，再把它写成结论。")
-    feedback["next_suggestions"] = _dedupe_texts(suggestions)
+    feedback["next_suggestions"] = dedupe_strings(suggestions)
     feedback["evidence_source_warnings"] = {
         "failed_refs": failed_refs[:12],
         "unseen_refs": unseen_refs[:12],
@@ -580,7 +581,7 @@ def _with_evidence_source_feedback(agent: object, payload: dict[str, object]) ->
     hints = dict(payload.get("quality_hints") if isinstance(payload.get("quality_hints"), dict) else {})
     messages = list(hints.get("messages") if isinstance(hints.get("messages"), list) else [])
     messages.append(source_message)
-    hints["messages"] = _dedupe_texts(messages)
+    hints["messages"] = dedupe_strings(messages)
     hints["severity"] = "soft"
     hints["evidence_source_warning_count"] = len(failed_refs) + len(unseen_refs)
     if failed_refs:
@@ -601,12 +602,12 @@ def _current_archive_tool_calls(agent: object) -> list[dict[str, object]]:
 def _progress_evidence_refs(payload: dict[str, object]) -> list[str]:
     refs: list[str] = []
     for item in _dict_items(payload.get("items")):
-        refs.extend(_string_items(item.get("evidence")))
+        refs.extend(sequence_strings(item.get("evidence")))
     coverage = payload.get("coverage")
     targets = coverage.get("targets") if isinstance(coverage, dict) else []
     for target in _dict_items(targets):
-        refs.extend(_string_items(target.get("evidence")))
-    return _dedupe_texts(refs)
+        refs.extend(sequence_strings(target.get("evidence")))
+    return dedupe_strings(refs)
 
 
 def _tool_path_index(archive_calls: list[dict[str, object]]) -> tuple[list[str], list[str]]:
@@ -616,7 +617,7 @@ def _tool_path_index(archive_calls: list[dict[str, object]]) -> tuple[list[str],
         record_successful, record_failed = _classified_record_paths(record)
         successful.extend(record_successful)
         failed.extend(record_failed)
-    return _dedupe_texts(successful), _dedupe_texts(failed)
+    return dedupe_strings(successful), dedupe_strings(failed)
 
 
 def _classified_record_paths(record: dict[str, object]) -> tuple[list[str], list[str]]:
@@ -641,13 +642,13 @@ def _record_path_refs(record: dict[str, object]) -> list[str]:
     if isinstance(tool_refs, list):
         for item in tool_refs:
             refs.extend(_path_values(_mapping(item)))
-    return _dedupe_texts(refs)
+    return dedupe_strings(refs)
 
 
 def _path_values(source: dict[str, object]) -> list[str]:
     refs: list[str] = []
     for key in ("path", "root", "artifact_ref", "source_ref", "target_path", "output_path", "uri", "url"):
-        refs.extend(_string_items(source.get(key), allow_scalar=True))
+        refs.extend(sequence_strings(source.get(key), allow_scalar=True))
     return refs
 
 
@@ -732,26 +733,6 @@ def _dict_items(value: object) -> list[dict[str, object]]:
     if not isinstance(value, list):
         return []
     return [dict(item) for item in value if isinstance(item, dict)]
-
-
-def _string_items(value: object, *, allow_scalar: bool = False) -> list[str]:
-    if isinstance(value, list | tuple | set):
-        return [str(item).strip() for item in value if str(item or "").strip()]
-    if allow_scalar:
-        text = str(value or "").strip()
-        return [text] if text else []
-    return []
-
-
-def _dedupe_texts(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values:
-        text = str(value or "").strip()
-        if text and text not in seen:
-            seen.add(text)
-            result.append(text)
-    return result
 
 
 def _missing_evidence_ids(hints: dict[str, object]) -> list[str]:
