@@ -14,7 +14,7 @@ import pytest
 from agent_py_agent.agent.subagents import capability_updates
 from agent_py_agent.agent.subagents.services.persistence import projections
 from agent_py_agent.agent.subagents.services.persistence import service as service_module
-from agent_py_agent.agent.user_space.home_indexes import latest_run_refs
+from agent_py_agent.tests.support.home_records import index_rows
 from agent_py_agent.tests.test_wave_b_p4_projection_publication import (
     _manager,
     _owner_projection,
@@ -54,7 +54,7 @@ def _latched(persistence) -> bool:
 
 # 函数用途: 返回 owner 全局索引中的 run 编号。
 def _run_ref_ids(home):
-    return [ref.get("run_id") for ref in latest_run_refs(home, owner_id=home.owner_id)]
+    return [ref.get("run_id") for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)]
 
 
 # 函数用途: 读取 owner 级子代理投影，尚未发表时返回 None。
@@ -510,12 +510,12 @@ def test_global_index_write_error_is_visible_and_replayed(tmp_path, monkeypatch)
     assert [(item["step"], item["error_type"]) for item in warnings] == [("owner_runtime_indexes", "OSError")]
     assert _published(manager, task.id) == before
     assert _markers(manager) == [f"{task.id}.{committed.state_revision}"]
-    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "RUNNING"
+    assert index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)[0]["status"] == "RUNNING"
 
     fault["on"] = False
     persistence.prepare_run_index()
     assert _settle(persistence) == {"replayed": 1, "skipped": 0, "cleared": 1, "busy": 0, "errors": 0}
     assert _published(manager, task.id) == committed.state_revision
-    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "BLOCKED"
+    assert index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)[0]["status"] == "BLOCKED"
     assert _markers(manager) == []
     assert not warnings_path.exists()

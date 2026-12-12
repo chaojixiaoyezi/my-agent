@@ -66,11 +66,8 @@ def test_subagent_runtime_index_never_overwrites_root_task_projection(tmp_path) 
     from agent_py_agent.agent.subagents.services.persistence.projections import (
         register_owner_runtime_indexes,
     )
-    from agent_py_agent.agent.user_space.home_indexes import (
-        latest_agent_refs,
-        latest_run_refs,
-    )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path / "home")
     run_path = tmp_path / "task" / "agents" / "child-1"
@@ -88,8 +85,8 @@ def test_subagent_runtime_index_never_overwrites_root_task_projection(tmp_path) 
     register_owner_runtime_indexes(manager, child)
 
     assert home.global_index_active_tasks_jsonl.read_text(encoding="utf-8") == ""
-    assert latest_run_refs(home, owner_id=home.owner_id)[0]["run_id"] == "child-1"
-    assert latest_agent_refs(home, owner_id=home.owner_id)[0]["agent_id"] == "child-1"
+    assert index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)[0]["run_id"] == "child-1"
+    assert index_rows(home.global_index_active_agents_jsonl, owner_id=home.owner_id)[0]["agent_id"] == "child-1"
 
 
 def test_subagent_save_keeps_canonical_state_when_projection_fails(tmp_path) -> None:
@@ -255,12 +252,8 @@ def test_subagent_persistence_creates_task_workspace_skeleton(tmp_path) -> None:
 
 
 def test_subagent_persistence_registers_owner_task_run_agent_indexes(tmp_path) -> None:
-    from agent_py_agent.agent.user_space.home_indexes import (
-        latest_agent_refs,
-        latest_run_refs,
-        latest_task_refs,
-    )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path / "home")
     manager = SubAgentManager(tmp_path / "subagents")
@@ -274,9 +267,9 @@ def test_subagent_persistence_registers_owner_task_run_agent_indexes(tmp_path) -
     task.status = "RUNNING"
     manager.save(task)
 
-    tasks = latest_task_refs(home, owner_id=home.owner_id)
-    runs = latest_run_refs(home, owner_id=home.owner_id, task_id=task.root_id)
-    agents = latest_agent_refs(home, owner_id=home.owner_id, task_id=task.root_id)
+    tasks = index_rows(home.global_index_active_tasks_jsonl, owner_id=home.owner_id)
+    runs = index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id, task_id=task.root_id)
+    agents = index_rows(home.global_index_active_agents_jsonl, owner_id=home.owner_id, task_id=task.root_id)
 
     assert [item["task_id"] for item in tasks] == [task.root_id]
     assert Path(tasks[0]["task_path"]) == Path(task.task_workspace_dir)

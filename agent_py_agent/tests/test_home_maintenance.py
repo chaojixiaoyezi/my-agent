@@ -354,16 +354,12 @@ def test_home_retention_cli_plans_and_applies_owner_cleanup(tmp_path: Path, caps
 
 def test_home_index_rebuild_recreates_task_run_and_agent_refs(tmp_path: Path) -> None:
     from agent_py_agent.agent.user_space.home_index_rebuild import rebuild_home_indexes
-    from agent_py_agent.agent.user_space.home_indexes import (
-        latest_agent_refs,
-        latest_run_refs,
-        latest_task_refs,
-    )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.run_workspace import (
         EnsureRunWorkspaceRequest,
         ensure_run_workspace,
     )
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path)
     ensure_run_workspace(
@@ -391,14 +387,14 @@ def test_home_index_rebuild_recreates_task_run_and_agent_refs(tmp_path: Path) ->
 
     assert dry.applied is False
     assert len(dry.task_refs) == 1
-    assert latest_task_refs(home, owner_id=home.owner_id) == []
+    assert index_rows(home.global_index_active_tasks_jsonl, owner_id=home.owner_id) == []
 
     applied = rebuild_home_indexes(home, apply=True)
 
     assert applied.applied is True
-    assert [ref["task_id"] for ref in latest_task_refs(home, owner_id=home.owner_id)] == ["task-rebuild"]
-    assert [ref["run_id"] for ref in latest_run_refs(home, owner_id=home.owner_id)] == ["run-rebuild"]
-    assert [ref["agent_id"] for ref in latest_agent_refs(home, owner_id=home.owner_id)] == ["agent-rebuild"]
+    assert [ref["task_id"] for ref in index_rows(home.global_index_active_tasks_jsonl, owner_id=home.owner_id)] == ["task-rebuild"]
+    assert [ref["run_id"] for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)] == ["run-rebuild"]
+    assert [ref["agent_id"] for ref in index_rows(home.global_index_active_agents_jsonl, owner_id=home.owner_id)] == ["agent-rebuild"]
     assert len(home.global_index_active_tasks_jsonl.read_text(encoding="utf-8").splitlines()) == 1
 
     home.global_index_active_tasks_jsonl.write_text(
@@ -439,13 +435,13 @@ def test_home_index_rebuild_cli_defaults_to_dry_run(tmp_path: Path, capsys) -> N
 
 def test_home_index_rebuild_keeps_provider_task_refs_isolated(tmp_path: Path) -> None:
     from agent_py_agent.agent.user_space.home_index_rebuild import rebuild_home_indexes
-    from agent_py_agent.agent.user_space.home_indexes import latest_run_refs, latest_task_refs
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
     from agent_py_agent.agent.user_space.run_workspace import (
         EnsureRunWorkspaceRequest,
         ensure_run_workspace,
     )
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path)
     owner_a = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "ou_a"))
@@ -468,10 +464,10 @@ def test_home_index_rebuild_keeps_provider_task_refs_isolated(tmp_path: Path) ->
 
     rebuild_home_indexes(home, apply=True)
 
-    assert [ref["task_id"] for ref in latest_task_refs(home, owner_id=owner_a.owner_id)] == ["shared-task"]
-    assert [ref["task_id"] for ref in latest_task_refs(home, owner_id=owner_b.owner_id)] == ["shared-task"]
-    assert [ref["run_id"] for ref in latest_run_refs(home, owner_id=owner_a.owner_id)] == ["run-a"]
-    assert [ref["run_id"] for ref in latest_run_refs(home, owner_id=owner_b.owner_id)] == ["run-b"]
+    assert [ref["task_id"] for ref in index_rows(home.global_index_active_tasks_jsonl, owner_id=owner_a.owner_id)] == ["shared-task"]
+    assert [ref["task_id"] for ref in index_rows(home.global_index_active_tasks_jsonl, owner_id=owner_b.owner_id)] == ["shared-task"]
+    assert [ref["run_id"] for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=owner_a.owner_id)] == ["run-a"]
+    assert [ref["run_id"] for ref in index_rows(home.global_index_active_runs_jsonl, owner_id=owner_b.owner_id)] == ["run-b"]
 
 
 def _task_workspace(tasks_root: Path, task_id: str, status: str, updated_at: str) -> Path:

@@ -1,4 +1,4 @@
-"""历史身份记录夹具，供读取和投影测试使用。"""
+"""身份与索引测试共用的历史记录夹具。"""
 from agent_py_agent.agent.common.json_io import append_private_jsonl_records
 
 
@@ -7,3 +7,13 @@ def seed_provider_identity(home, record):
     path = home.provider_identity_dir / f"{payload['provider']}.jsonl"
     append_private_jsonl_records(path, [payload], sort_keys=True)
     return path
+
+
+def index_rows(path, **scope):
+    from agent_py_agent.agent.user_space.home_indexes import (
+        _latest_unique_refs,
+        key_fields_for_index_file,
+    )
+
+    rows = _latest_unique_refs(path, key_fields=key_fields_for_index_file(path), limit=0)
+    return [row for row in rows if all(row.get(key) == value for key, value in scope.items())]

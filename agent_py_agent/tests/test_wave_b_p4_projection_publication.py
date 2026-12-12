@@ -16,8 +16,8 @@ from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.services.persistence import projections
 from agent_py_agent.agent.subagents.services.persistence import service as service_module
 from agent_py_agent.agent.user_space import home_indexes
-from agent_py_agent.agent.user_space.home_indexes import latest_run_refs
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.tests.support.home_records import index_rows
 
 
 class _SimulatedCrash(RuntimeError):
@@ -110,7 +110,7 @@ def test_subagent_commit_appends_global_index_after_releasing_canonical_guard(tm
     task.status = "RUNNING"
     manager.save(task)
     assert observed and all(observed)
-    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "RUNNING"
+    assert index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)[0]["status"] == "RUNNING"
     assert _owner_projection(tmp_path, task.id)["status"] == "RUNNING"
 
 
@@ -169,7 +169,7 @@ def test_older_revision_publication_is_skipped_after_newer_revision_published(tm
     assert synced == [(newer.state_revision, "RUNNING", 0.8)]
     projection = _owner_projection(tmp_path, task.id)
     assert (projection["status"], projection["progress"]) == ("RUNNING", 0.8)
-    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "RUNNING"
+    assert index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)[0]["status"] == "RUNNING"
     assert _published(manager, task.id) == newer.state_revision
     assert projections.pending_projection_names(manager.workspace) == []
 
@@ -198,7 +198,7 @@ def test_crash_after_canonical_commit_converges_through_replay_after_restart(tmp
     report = _wait_replay(restarted.persistence)
 
     assert _owner_projection(tmp_path, task.id)["status"] == "BLOCKED"
-    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "BLOCKED"
+    assert index_rows(home.global_index_active_runs_jsonl, owner_id=home.owner_id)[0]["status"] == "BLOCKED"
     assert report == {"replayed": 1, "skipped": 0, "cleared": 1, "busy": 0, "errors": 0}
     assert projections.pending_projection_names(restarted.workspace) == []
     assert _published(restarted, task.id) == committed.state_revision

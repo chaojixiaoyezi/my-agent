@@ -9,10 +9,6 @@ def test_global_index_can_read_latest_owner_and_task_refs(tmp_path: Path) -> Non
         RunIndexRef,
         TaskIndexRef,
         dangling_index_refs,
-        latest_agent_refs,
-        latest_owner_refs,
-        latest_run_refs,
-        latest_task_refs,
         register_agent_ref,
         register_owner_ref,
         register_run_ref,
@@ -20,6 +16,7 @@ def test_global_index_can_read_latest_owner_and_task_refs(tmp_path: Path) -> Non
     )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path)
     owner = ensure_owner_home(tmp_path, OwnerIdentity.provider_user("feishu", "ou_1"))
@@ -31,10 +28,10 @@ def test_global_index_can_read_latest_owner_and_task_refs(tmp_path: Path) -> Non
     register_run_ref(home, RunIndexRef(owner_id=owner.owner_id, task_id="task-1", run_id="run-1", run_path=run_path, status="running"))
     register_agent_ref(home, AgentIndexRef(owner_id=owner.owner_id, task_id="task-1", agent_id="agent-1", run_path=run_path, status="running"))
 
-    owners = latest_owner_refs(home)
-    tasks = latest_task_refs(home, owner_id=owner.owner_id)
-    runs = latest_run_refs(home, owner_id=owner.owner_id, task_id="task-1")
-    agents = latest_agent_refs(home, owner_id=owner.owner_id, task_id="task-1")
+    owners = index_rows(home.global_index_owners_jsonl)
+    tasks = index_rows(home.global_index_active_tasks_jsonl, owner_id=owner.owner_id)
+    runs = index_rows(home.global_index_active_runs_jsonl, owner_id=owner.owner_id, task_id="task-1")
+    agents = index_rows(home.global_index_active_agents_jsonl, owner_id=owner.owner_id, task_id="task-1")
 
     assert owners[0]["owner_id"] == "providers/feishu/users/ou_1"
     assert tasks[0]["task_id"] == "task-1"

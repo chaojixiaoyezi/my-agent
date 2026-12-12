@@ -61,11 +61,11 @@ def test_global_index_latest_refs_ignore_stale_duplicate_paths(tmp_path: Path):
     from agent_py_agent.agent.user_space.home_indexes import (
         TaskIndexRef,
         dangling_index_refs,
-        latest_task_refs,
         register_task_ref,
     )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+    from agent_py_agent.tests.support.home_records import index_rows
 
     home = ensure_my_agent_home(tmp_path)
     owner = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "ou_2"))
@@ -76,7 +76,7 @@ def test_global_index_latest_refs_ignore_stale_duplicate_paths(tmp_path: Path):
     register_task_ref(home, TaskIndexRef(owner_id=owner.owner_id, task_id="task_1", task_path=missing_old, status="running", title="旧标题"))
     register_task_ref(home, TaskIndexRef(owner_id=owner.owner_id, task_id="task_1", task_path=current, status="done", title="新标题"))
 
-    tasks = latest_task_refs(home, owner_id=owner.owner_id)
+    tasks = index_rows(home.global_index_active_tasks_jsonl, owner_id=owner.owner_id)
 
     assert len(tasks) == 1
     assert tasks[0]["status"] == "done"
@@ -84,10 +84,9 @@ def test_global_index_latest_refs_ignore_stale_duplicate_paths(tmp_path: Path):
     assert dangling_index_refs(home) == []
 
 
-def test_global_index_latest_task_refs_report_corrupt_rows(tmp_path: Path):
+def test_global_index_reports_corrupt_rows(tmp_path: Path):
     from agent_py_agent.agent.user_space.home_indexes import (
         TaskIndexRef,
-        latest_task_refs_report,
         register_task_ref,
     )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -100,7 +99,14 @@ def test_global_index_latest_task_refs_report_corrupt_rows(tmp_path: Path):
     task_path.mkdir(parents=True)
     register_task_ref(home, TaskIndexRef(owner_id=owner.owner_id, task_id="task_1", task_path=task_path, status="running", title="新标题"))
 
-    report = latest_task_refs_report(home, owner_id=owner.owner_id)
+    from agent_py_agent.agent.user_space.home_indexes import (
+        _latest_unique_refs_report,
+        key_fields_for_index_file,
+    )
+
+    path = home.global_index_active_tasks_jsonl
+    report = _latest_unique_refs_report(path, key_fields=key_fields_for_index_file(path), limit=0,
+                                        context="home_indexes.active_tasks")
 
     assert [row["task_id"] for row in report.records] == ["task_1"]
     assert report.load_errors

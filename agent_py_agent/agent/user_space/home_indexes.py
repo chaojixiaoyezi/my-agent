@@ -11,7 +11,6 @@ import json
 import os
 import sqlite3
 import stat
-import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -79,8 +78,6 @@ _INDEX_WRITE_FILES = ShardedByteBudgetCache(
         ceiling_bytes=_INDEX_WRITE_FILES_MAX_BYTES,
     ),
 )
-# 兼容保留的索引写缓存可重入锁（分片缓存热路径直接持分片短锁）。
-_INDEX_WRITE_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -134,19 +131,6 @@ INDEX_KEY_FIELDS_BY_FILE: dict[str, tuple[str, ...]] = {
 def key_fields_for_index_file(path: str | Path) -> tuple[str, ...]:
     """按索引文件名返回权威键定义；未知文件名退化成 owners 的键（最保守的单一键）。"""
     return INDEX_KEY_FIELDS_BY_FILE.get(Path(path).name, ("owner_id",))
-
-
-@dataclass(frozen=True)
-class _ScopeFilter:
-    owner_id: str = ""
-    task_id: str = ""
-
-
-@dataclass(frozen=True)
-class _LatestRefSource:
-    path: Path
-    key_fields: tuple[str, ...]
-    context: str
 
 
 @dataclass(frozen=True)
@@ -736,82 +720,6 @@ def _index_file_generation(path: str) -> object:
     return cached[1] if cached is not None and cached[0] == stamp else object()
 
 
-def latest_owner_refs(home: MyAgentHomePaths, *, limit: int = 20) -> list[dict[str, Any]]:
-    return latest_owner_refs_report(home, limit=limit).records
-
-
-def latest_owner_refs_report(home: MyAgentHomePaths, *, limit: int = 20) -> IndexRefsReport:
-    return _latest_unique_refs_report(
-        home.global_index_owners_jsonl,
-        key_fields=key_fields_for_index_file(home.global_index_owners_jsonl),
-        limit=limit,
-        context="home_indexes.owners",
-    )
-
-
-def latest_task_refs(home: MyAgentHomePaths, *, owner_id: str = "", status: str = "", limit: int = 20) -> list[dict[str, Any]]:
-    return latest_task_refs_report(home, owner_id=owner_id, status=status, limit=limit).records
-
-
-def latest_task_refs_report(
-    home: MyAgentHomePaths,
-    *,
-    owner_id: str = "",
-    status: str = "",
-    limit: int = 20,
-) -> IndexRefsReport:
-    owner = str(owner_id or "")
-    wanted_status = str(status or "")
-    rows = []
-    report = _latest_unique_refs_report(
-        home.global_index_active_tasks_jsonl,
-        key_fields=key_fields_for_index_file(home.global_index_active_tasks_jsonl),
-        limit=0,
-        context="home_indexes.active_tasks",
-    )
-    for record in report.records:
-        if owner and str(record.get("owner_id") or "") != owner:
-            continue
-        if wanted_status and str(record.get("status") or "") != wanted_status:
-            continue
-        rows.append(record)
-        if limit > 0 and len(rows) >= limit:
-            break
-    return IndexRefsReport(rows, report.load_errors)
-
-
-def latest_run_refs(home: MyAgentHomePaths, *, owner_id: str = "", task_id: str = "", limit: int = 20) -> list[dict[str, Any]]:
-    return latest_run_refs_report(home, owner_id=owner_id, task_id=task_id, limit=limit).records
-
-
-def latest_run_refs_report(home: MyAgentHomePaths, *, owner_id: str = "", task_id: str = "", limit: int = 20) -> IndexRefsReport:
-    return _latest_scoped_refs_report(
-        _LatestRefSource(
-            home.global_index_active_runs_jsonl,
-            key_fields_for_index_file(home.global_index_active_runs_jsonl),
-            "home_indexes.active_runs",
-        ),
-        filters=_ScopeFilter(owner_id=owner_id, task_id=task_id),
-        limit=limit,
-    )
-
-
-def latest_agent_refs(home: MyAgentHomePaths, *, owner_id: str = "", task_id: str = "", limit: int = 20) -> list[dict[str, Any]]:
-    return latest_agent_refs_report(home, owner_id=owner_id, task_id=task_id, limit=limit).records
-
-
-def latest_agent_refs_report(home: MyAgentHomePaths, *, owner_id: str = "", task_id: str = "", limit: int = 20) -> IndexRefsReport:
-    return _latest_scoped_refs_report(
-        _LatestRefSource(
-            home.global_index_active_agents_jsonl,
-            key_fields_for_index_file(home.global_index_active_agents_jsonl),
-            "home_indexes.active_agents",
-        ),
-        filters=_ScopeFilter(owner_id=owner_id, task_id=task_id),
-        limit=limit,
-    )
-
-
 def dangling_index_refs(home: MyAgentHomePaths, *, limit: int = 100) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for spec in _dangling_index_specs(home):
@@ -866,27 +774,6 @@ def _dangling_refs_for(
     return findings
 
 
-def _latest_scoped_refs_report(
-    source: _LatestRefSource,
-    *,
-    filters: _ScopeFilter,
-    limit: int,
-) -> IndexRefsReport:
-    owner = str(filters.owner_id or "")
-    task = str(filters.task_id or "")
-    rows = []
-    report = _latest_unique_refs_report(source.path, key_fields=source.key_fields, limit=0, context=source.context)
-    for record in report.records:
-        if owner and str(record.get("owner_id") or "") != owner:
-            continue
-        if task and str(record.get("task_id") or "") != task:
-            continue
-        rows.append(record)
-        if limit > 0 and len(rows) >= limit:
-            break
-    return IndexRefsReport(rows, report.load_errors)
-
-
 def _latest_unique_refs(path: Path, *, key_fields: tuple[str, ...], limit: int) -> list[dict[str, Any]]:
     return _latest_unique_refs_report(path, key_fields=key_fields, limit=limit, context="home_indexes.refs").records
 
@@ -904,10 +791,6 @@ def _latest_unique_refs_report(path: Path, *, key_fields: tuple[str, ...], limit
         if limit > 0 and len(rows) >= limit:
             break
     return IndexRefsReport(rows, report.load_errors)
-
-
-def _latest_jsonl_records(path: Path, *, limit: int) -> list[dict[str, Any]]:
-    return _latest_jsonl_records_report(path, limit=limit, context="home_indexes.records").records
 
 
 def _latest_jsonl_records_report(path: Path, *, limit: int, context: str) -> IndexRefsReport:
@@ -930,14 +813,6 @@ __all__ = [
     "RunIndexRef",
     "TaskIndexRef",
     "dangling_index_refs",
-    "latest_agent_refs",
-    "latest_agent_refs_report",
-    "latest_owner_refs",
-    "latest_owner_refs_report",
-    "latest_run_refs",
-    "latest_run_refs_report",
-    "latest_task_refs",
-    "latest_task_refs_report",
     "lookup_task_ref",
     "register_agent_ref",
     "register_owner_ref",
