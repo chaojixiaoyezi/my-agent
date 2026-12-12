@@ -45,18 +45,15 @@ class RestartGatewayTool(BaseTool):
     model_spec = ToolModelSpec(
         name=TOOL_NAME,
         description=(
-            "安排当前 Gateway 按生效模式安全重启。回执会显示排空预算。Gateway 停领新请求并关闭新副作用工具的准入，"
-            "具备接班条件后换进程。可续跑的回合会恢复，TUI 和 IM 自动重连。"
-            "只在确实需要时调用，例如用户要求重启、改了只在启动时读取的配置、部署了新版本。"
-            "用 /model 或 manage_models 改的模型配置下一次请求直接生效，不需要重启。"
-            "调用后立刻返回 scheduled；不要再用 shell 执行 my-agent gateway restart/stop 或 kill 进程。"
+            "管理员主会话仅在用户要求或确需重启时安排 Gateway 安全重启。scheduled 仅表示已安排，等通知，勿重复或用 shell 停服。"
+            "切换对话模型无需重启。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "reason": {
                     "type": "string",
-                    "description": "为什么需要重启，一句话；会写进 Gateway 日志并展示给用户。",
+                    "description": "一句话原因，将记录并展示。",
                 },
             },
             "required": ["reason"],
@@ -76,7 +73,7 @@ class RestartGatewayTool(BaseTool):
             keywords=("restart gateway", "gateway restart", "重启 gateway", "重启网关", "安全重启"),
             examples=('{"tool":"restart_gateway","reason":"用户要求重启以加载新的通道配置"}',),
             default_deferred=True,
-            deferred_summary="安排 Gateway 安全重启（不要用 shell 重启或 kill 进程）",
+            deferred_summary="安排 Gateway 安全重启，禁用 shell 停服",
         ),
     )
     runtime_policy = ToolRuntimePolicy(

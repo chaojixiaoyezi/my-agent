@@ -19,7 +19,11 @@ from agent_py_agent.agent.conversation.background_tool_policy import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.tooling.models import TOOL_DISCOVERY_ENTRY_NAMES, ToolModelHints
+from agent_py_agent.agent.tooling.models import (
+    TOOL_DISCOVERY_ENTRY_NAMES,
+    ToolInvocationContext,
+    ToolModelHints,
+)
 from agent_py_agent.agent.tooling.registry import _declared_deferred_names
 
 # 第一阶段按近 30 天生产调用频率和风险定的名单；新增声明时同步这里和 DESIGN_LEDGER 的理由。
@@ -30,7 +34,7 @@ from agent_py_agent.agent.tooling.registry import _declared_deferred_names
 DECLARED = {
     "asset_delivery", "datasources", "audit_group_invoke_asset", "audit_group_query",
     "admin_controls", "cancel_session_task", "compact_policy", "gateway_status",
-    "manage_models", "memory_search", "package_build", "package_install",
+    "manage_models", "memory_search", "remember", "package_build", "package_install",
     "remote_agent_push", "restart_gateway", "runtime_governance", "schedule",
     "scripts", "send_message", "send_session_message", "skill_summarize", "stop_named_work", "update_persona",
     "create_session_task", "get_session_task", "list_owner_sessions",
@@ -66,7 +70,8 @@ def test_declared_tools_leave_the_native_surface_and_get_a_compact_index(tmp_pat
     available = set(agent.tools.runtime_snapshot().available_tool_names)
     assert not ((DECLARED & BACKGROUND_CONTINUATION_REQUIRED_TOOLS) & available & visible)
     assert TOOL_DISCOVERY_ENTRY_NAMES & set(agent.tools.tools) <= visible
-    assert {"read_file", "write_file", "run_command", "create_subagents", "remember"} <= visible
+    assert {"read_file", "write_file", "run_command", "create_subagents"} <= visible
+    assert "remember" in available and "remember" not in visible
     section = agent.tools.render_catalog_section()
     index = section.split("默认收起的工具", 1)[1]
     available = set(agent.tools.runtime_snapshot().available_tool_names)
@@ -99,6 +104,7 @@ def test_tool_search_loads_a_declared_tool_for_the_next_call(tmp_path):
 
 
 @pytest.mark.parametrize(("query", "tool"), [
+    ("记住项目知识", "remember"),
     ("帮我换个模型", "manage_models"),
     ("帮我配置一个向量模型", "manage_models"),
     ("改一下配置项", "user_config"),
@@ -271,7 +277,8 @@ def test_handler_side_argument_errors_also_reload_the_schema(tmp_path, stage, er
 def test_continuation_required_tools_do_not_override_foreground_deferral(tmp_path):
     agent = _agent(tmp_path)
     visible = _visible(agent)
-    assert {"remember", "skill_search", "run_command"} <= visible
+    assert {"skill_search", "run_command"} <= visible
+    assert "remember" in BACKGROUND_CONTINUATION_REQUIRED_TOOLS and "remember" not in visible
     assert {"update_persona", "package_build", "package_install", "user_config", "schedule", "manage_models"}.isdisjoint(visible)
     assert {"update_persona", "package_build", "package_install"} <= BACKGROUND_CONTINUATION_REQUIRED_TOOLS
 
@@ -295,3 +302,29 @@ def test_tool_search_finds_each_newly_declared_tool(tmp_path):
         loaded = result.result_envelope["tool_search"]["loaded_tool_names"]
         assert name in loaded, f"{name} 应能被 tool_search 一步找回"
         assert name in _visible(agent, loaded_tool_names=set(loaded))
+
+
+@pytest.mark.parametrize("owner", ["local/main", "feishu/user"])
+def test_remember_discovery_keeps_scoped_schema_and_admin_boundary(tmp_path, owner):
+    options = {} if owner == "local/main" else dict(
+        my_agent_owner_provider="feishu", my_agent_owner_kind="user", my_agent_owner_id="ou_synthetic",
+    )
+    agent = _agent(tmp_path, my_agent_home=str(tmp_path / "home"), **options)
+    snapshot = agent.tools.runtime_snapshot()
+    admin = {"admin_controls", "gateway_status", "restart_gateway", "runtime_governance"}
+    visible = _visible(agent, runtime_snapshot=snapshot)
+    assert admin.isdisjoint(visible)
+    assert admin & snapshot.available_tool_names == (admin if owner == "local/main" else set())
+    assert "remember" not in visible
+    search = agent.tools.tools["tool_search"]
+    context = ToolInvocationContext(snapshot)
+    result = search.execute_scoped({"names": ["remember"]}, context)
+    assert result.ok and result.result_envelope["tool_search"]["loaded_tool_names"] == ["remember"]
+    schema = snapshot.runtime("remember").model_spec.input_schema
+    assert json.loads(result.output)["tools"][0]["input_schema"] == schema
+    assert "remember" in _visible(agent, runtime_snapshot=snapshot, loaded_tool_names={"remember"})
+    detail = search.execute_scoped({"schema_request": {"name": "remember", "pointer": "/properties/scope"}}, context)
+    assert detail.ok and json.loads(detail.result_envelope["tool_schema_detail"]["fragment"]) == schema["properties"]["scope"]
+    assert _visible(agent, allowed_tools=["remember"]) == {"remember"}
+    assert _visible(agent, allowed_tools=["remember", "tool_search", "tool_search:catalog"]) == {"remember", "tool_search"}
+    assert "remember" not in _visible(agent, allowed_tools=["tool_search"], loaded_tool_names={"remember"})

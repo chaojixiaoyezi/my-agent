@@ -51,7 +51,7 @@ def test_native_visible_surface_keeps_recursive_agent_control_direct(tmp_path) -
     names = {spec.name for spec in agent.tools.model_visible_specs()}
 
     assert "tool_search" in names
-    assert "remember" in names
+    assert "remember" not in names and "remember" in agent.tools.runtime_snapshot().available_tool_names
     assert "create_subagents" in names
     assert "list_agents" in names
     assert "send_guidance" in names

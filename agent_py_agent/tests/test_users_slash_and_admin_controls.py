@@ -324,12 +324,17 @@ def test_enable_clears_disabled_admin_control(admin):
 # LLM: 参数校验与权限拒绝不得先物化另一账号；错误只报告固定消息，不回显秘密。
 # 函数用途: 验证工具输入的非法密码、配额、控制及互相矛盾的目标。
 @pytest.mark.parametrize("overrides", [{"password": "weak"}, {"quotas": {"max_active_agents": True}},
-    {"controls": {"cross_owner_audit_allowed": True}}, {"owner_id": "local/bob"}, {"user_id": "../bob"}])
+    {"controls": {"cross_owner_audit_allowed": True}}, {"owner_id": "local/bob"}, {"user_id": "../bob"},
+    pytest.param({"reason": "synthetic-extra-value"}, id="unexpected-field")])
 def test_tool_invalid_create_has_no_side_effect(admin, overrides):
     from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
     outcome = AdminControlsTool(admin).execute({"action": "create_user", "user_id": "alice", "password": "ExamplePass9", **overrides})
     assert not outcome.ok and "ExamplePass9" not in outcome.output
     assert not (admin.home_paths.root / "local_users").exists()
+    if "reason" in overrides:
+        assert outcome.effect_outcome == "not_started" and "synthetic-extra-value" not in outcome.output
+        assert "create_user" in outcome.output and "reason" in json.loads(outcome.output)["message"]
+        assert "user_id" in outcome.next_action and "password" in outcome.next_action
 
 
 # LLM: 新方法按声明签名传参，不以捕获异常重做操作；底层创建与密码保存仍为真实事务。

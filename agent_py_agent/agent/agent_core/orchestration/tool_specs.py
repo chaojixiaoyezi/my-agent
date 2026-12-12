@@ -371,24 +371,19 @@ def build_list_pending_requests_model_spec() -> ToolModelSpec:
 # 函数用途: 构造批准或拒绝直属子代理权限申请的模型合同。
 def build_resolve_capability_requests_model_spec() -> ToolModelSpec:
     parameters = {
-        "run_id": "必填。子代理 run_id。",
-        "decision": "必填。grant=授权能力申请，deny=显式拒绝能力申请。deny 会把请求置为 CLOSED 并唤醒子代理按现有权限调整方案；不会终止子代理。",
-        "reason": "必填。裁决原因，写入审计。",
-        "request_id": "可选。grant/deny 时指定单个请求 id；缺省处理该 run 全部未决请求。",
-        "write_roots": "可选。grant 文件系统请求时授权的目录列表；缺省用请求自带 path_scope。目录必须落在当前任务工作区或主代理 workspace 内；若请求的是兄弟/越界目录，不要重试 grant，改用 deny 唤醒 child 回现有写区。",
+        "run_id": "直属子代理编号。",
+        "decision": "grant 授权，deny 拒绝，均唤醒子代理。",
+        "reason": "裁决依据，记入审计。",
+        "request_id": "省略将处理该代理全部未决申请。",
+        "write_roots": "默认申请目录，仅限父级允许的工作区。",
         "tools": (
-            "可选。grant 时附加授权的精确模型工具名；缺省用请求自带 requested_tools。"
-            "只能授予宿主 parent_tool_authority 标为 grantable 的工具；能力 grant 不等于用户批准"
-            "随后某一次危险 ToolCall。"
+            "默认申请工具，仅授予父级可授权的精确工具名。"
         ),
     }
     return ToolModelSpec(
         name="resolve_capability_requests",
         description=(
-            "主代理对子代理能力申请的裁决入口：grant 授权（可附目录写权限），deny 显式拒绝。"
-            "两种处理都会唤醒子代理继续任务，并保留结构化审计记录。grant 不能扩出父级 workspace；"
-            "也不能超出直属父级当前 ToolRuntimeSnapshot。越界请求应 deny，让 child 使用现有目录，"
-            "不能反复 grant。这里不走用户审批；获批工具的具体危险调用仍单独进入用户审批。"
+            "裁决直属子代理的能力申请。越界用 deny 让其调整，勿重复授权。grant 不能替代危险调用的用户审批。"
         ),
         input_schema=_input_schema(parameters, _RESOLVE_CAPABILITY_PARAMETER_SCHEMA, required=("run_id", "decision")),
         hints=_hints(
