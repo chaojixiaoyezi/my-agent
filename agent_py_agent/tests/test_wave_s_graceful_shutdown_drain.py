@@ -237,3 +237,41 @@ def test_live_background_future_respects_small_configured_shutdown_budget(tmp_pa
         "reason": "background_future_unsettled", "ref": '["local/main","busy"]',
     }]
     settle.assert_not_called()
+
+
+@pytest.mark.parametrize("owner", _OWNER_KEYS)
+def test_host_drain_allows_curator_slice_to_finish_after_local_wait(tmp_path, monkeypatch, owner):
+    clock = _Clock()
+    monkeypatch.setattr(process, "time", clock)
+    monkeypatch.setattr(background_shutdown, "time", clock)
+    control = background_shutdown.BackgroundShutdown()
+    stop = process._GatewayHostStop()
+    context = SimpleNamespace(
+        agent=SimpleNamespace(config=SimpleNamespace(gateway_stop_timeout=5)),
+        paths=gateway_paths_from_root(tmp_path), process_started_at=0, process_identity={},
+        background_shutdown=control,
+    )
+    request = GatewayRunCleanupRequest(context, 123, stop, _Thread(clock), _Thread(clock), _Thread(clock), None)
+    for name in ("_cancel_active_decisions", "_mark_host_shutdown_executors", "_record_surviving_background_sessions",
+                 "_flush_decision_reach_counts", "_write_gateway_heartbeat", "_settle_interrupted_model_calls"):
+        monkeypatch.setattr(process, name, Mock(return_value=0))
+
+    # 整理线程还在原反馈片内。用同一单调钟驱动退出，不另建等待器。
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        stack.enter_context(control.observe(None))
+        finished = []
+        control.bind(SimpleNamespace(_curator_inflight={owner: SimpleNamespace(done=lambda: bool(finished))}))
+
+        def advance(seconds):
+            clock.now += seconds
+            if not finished and clock.now >= 3:
+                stack.close()
+                finished.append(clock.now)
+
+        monkeypatch.setattr(clock, "sleep", advance)
+        report = process._cmd_gateway_run_cleanup(request)
+        assert report["drain_complete"], report["background_blockers"]
+        assert finished and finished[0] <= clock.now < stop.cleanup_deadline < 5
+        assert not control.blockers()
