@@ -80,16 +80,23 @@ def test_interval_overlap_policy_is_applied_in_terminal_commit(tmp_path, policy,
     assert current["next_run_at"] == next_slot and "coalesced_occurrences" not in current
 
 
-@pytest.mark.parametrize(("policy", "finished", "pending_slot"), [
-    ("coalesce", 1185, 1180),
-    ("coalesce", 1075, 1060),
-    ("skip", 1185, 1060),
-    ("backlog", 1185, 1060),
+@pytest.mark.parametrize(("misfire", "policy", "finished", "pending_slot"), [
+    # 普通 skip 的排队轮覆盖开工前和执行中的到期时点，重启也不能重放。
+    ("skip", "coalesce", 1185, 1240),
+    ("skip", "coalesce", 1075, 1120),
+    ("skip", "skip", 1185, 1240),
+    ("skip", "backlog", 1185, 1240),
+    # 显式补跑仍按原策略保留最近的重叠时点。
+    ("coalesce", "coalesce", 1185, 1180),
+    ("coalesce", "coalesce", 1075, 1060),
+    ("coalesce", "skip", 1185, 1060),
+    ("coalesce", "backlog", 1185, 1060),
 ])
-def test_interval_coalesce_uses_newest_slot_inside_actual_execution(tmp_path, policy, finished, pending_slot):
+def test_interval_coalesce_uses_newest_slot_inside_actual_execution(tmp_path, misfire, policy, finished, pending_slot):
     store, thread, repository = _setup(tmp_path)
     job, _ = repository.create_job(SchedulerJobCreateRequest(
         name="delayed periodic start", prompt="run periodic task", thread_id=thread.thread_id,
+        policy={"misfire": misfire},
         source_task_id="", source_request_id="delayed periodic overlap", now=900,
         schedule={"kind": "every", "every_seconds": 60, "anchor_at": 1000, "timezone": "UTC"},
     ))
@@ -105,6 +112,8 @@ def test_interval_coalesce_uses_newest_slot_inside_actual_execution(tmp_path, po
     assert repository.get_job(job["job_id"])["next_run_at"] == pending_slot
 
     restarted = SchedulerRepository(repository.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    if misfire == "skip":
+        assert restarted.reserve_due_runs(now=finished + .1) == []
     if pending_slot == 1180:
         service = SchedulerService(restarted, conversation_store=store, cancel_retry_config_provider=lambda: config)
         wake_id, = service.enqueue_ready_runs(now=1186)

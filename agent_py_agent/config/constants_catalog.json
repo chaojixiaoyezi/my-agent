@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2104,
+  "count": 2102,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -978,22 +978,6 @@
       "unit": "%",
       "category": "比例阈值",
       "description": "上一条用户消息那一路在融合排序里的权重占当前这一路的百分比：当前轮命中总排在只被上一轮命中的条目之前。"
-    },
-    {
-      "name": "_MAX_CLAIM_CHARS",
-      "file": "agent_py_agent/agent/agent_core/runtime/record_finding_tool.py",
-      "value": 2000,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "认领字段的最大字符数。"
-    },
-    {
-      "name": "_MAX_REF_COUNT",
-      "file": "agent_py_agent/agent/agent_core/runtime/record_finding_tool.py",
-      "value": 20,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "记录发现工具最多携带的引用条数。"
     },
     {
       "name": "SUBAGENT_SPAWN_DEFAULT_COUNT",
@@ -4162,6 +4146,14 @@
       "unit": "字节",
       "category": "其它",
       "description": "进程内子代理 runner 常驻内存 p95 的初值（字节）：S7 门 100 个活跃 runner 峰值约 4.0 GB 折算，用于推导 runner 在途上限。"
+    },
+    {
+      "name": "SQLITE_FDS_PER_CONNECTION_COUNT",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。"
     },
     {
       "name": "SUBPROCESS_MEMORY_SHARE_PERCENT",
@@ -8930,14 +8922,6 @@
       "unit": "个",
       "category": "其它",
       "description": "进程内普通 SQLite 连接准入容量的默认下界。"
-    },
-    {
-      "name": "SQLITE_FDS_PER_CONNECTION_COUNT",
-      "file": "agent_py_agent/agent/io/sqlite_pool.py",
-      "value": 4,
-      "unit": "个",
-      "category": "其它",
-      "description": "一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。"
     },
     {
       "name": "SQLITE_FD_RESERVE_COUNT",

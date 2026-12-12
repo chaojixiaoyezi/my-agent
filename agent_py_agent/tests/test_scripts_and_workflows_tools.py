@@ -1,5 +1,5 @@
 # LLM: 工具入口与真实受限子进程分开验证；网络仅用测试自建回环socket或无IO替身，不访问在线Gateway或模型。
-# 模块用途: 守住脚本/工作流合同以及S1–S4的路径、metadata、环境和网络边界。
+# 模块用途: 守住脚本与技能引用合同以及S1–S4的路径、metadata、环境和网络边界。
 import importlib
 import importlib.util
 import json
@@ -8,7 +8,7 @@ import pytest
 
 
 # LLM: FF-04使用真实Store读回代码，展示脱敏不能成为下次持久化的输入。
-# 函数用途: 验证更新超时、描述符或代码时，磁盘代码保持原样且展示仍脱敏。
+# 函数用途: 验证更新超时或代码时，磁盘代码保持原样且展示仍脱敏。
 @pytest.mark.parametrize('field', ['timeout_seconds', 'code'])
 def test_script_update_preserves_raw_code_and_redacts_display(tmp_path, api, field):
     from agent_py_agent.agent.assets.script_store import ScriptStore
@@ -32,10 +32,6 @@ def test_script_update_preserves_raw_code_and_redacts_display(tmp_path, api, fie
     assert displayed.ok, displayed.output
     assert json.loads(displayed.output)['code'] != expected
     assert '<redacted>' in displayed.output
-
-
-# LLM: FF-11引用实际SkillsService快照；目录ID与逻辑中文稳定引用分别核对。
-# 函数用途: 验证英文目录别名、中文稳定引用及中文真实目录均可保存并绑定工作流。
 
 
 # LLM: 仅放宽Skill逻辑名称，不放宽脚本/工作流磁盘ID或来源命名域。
@@ -72,7 +68,7 @@ def test_unicode_skill_reference_rejects_unsafe_identity(reference):
 
 
 # LLM: 未实现时用断言报红，不把导入异常当业务证据；接口构造不执行资产。
-# 函数用途: 加载两个工具公共类型供定向测试。
+# 函数用途: 加载脚本工具，保留现有用例的索引。
 @pytest.fixture
 def api():
     mod = importlib.import_module('agent_py_agent.agent.tooling.scripts_tool')
@@ -103,14 +99,6 @@ def call(tool, action, **params):
 def register(tool, asset_id='collect', code='print(\'{"value": 1}\')', **options):
     save_opts = {k: v for k, v in options.items() if k in ('interpreter', 'timeout_seconds')}
     return call(tool, 'save', script_id=asset_id, code=code, description='测试描述', **save_opts)
-
-
-# LLM: 工作流与c4 WorkflowDefinition同形，所有引用由工具保存时重算。
-# 函数用途: 合成固定采集和可失败分析的两步链路。
-def definition():
-    return {'descriptor': descriptor('daily', 'workflow'), 'body_markdown': '# 每日链路\n', 'steps': [
-        {'step_id': 'fetch', 'name': '采集', 'mode': 'deterministic_script', 'script_id': 'collect'},
-        {'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_ids': ['skill-A']}]}
 
 
 # LLM: find 只返回匹配项的 script_id 和 description，view 返回完整代码；再次 save 直接覆盖。
@@ -155,22 +143,6 @@ def test_script_run_and_override(api, tmp_path):
     failed = tool.execute({'action': 'run', 'script_id': 'collect'})
     data = json.loads(failed.output)
     assert not failed.ok and data['exit_code'] == 9 and data['error_code'] == 'SCRIPT_EXIT_NONZERO'
-
-
-# LLM: 保存时覆盖陈旧refs；Skill只能挂分析/混合步，解绑后移除不再被其他步骤使用的引用。
-# 函数用途: 验证工作流CRUD、说明文件、引用重算和Skill动态绑定。
-
-
-# LLM: 成功引用必须有可读Skill，不让任意字符串绕过缺失校验。
-# 函数用途: 给工具回归建立真实Owner技能。
-def readable_skill(home, name):
-    path = home / 'skills' / name / 'SKILL.md'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'---\nname: {name}\ndescription: fixture\n---\n真实分析方法。\n')
-
-
-# LLM: 实际引擎失败后重建工具续跑，真实Skill存在但缺分析器时保留失败，成功前缀不得重跑。
-# 函数用途: 从工具端到端验证失败断点与恢复后的每步输出。
 
 
 # LLM: 符号链接叶不得成为读写跳板，失败后外部哨兵逐字保持。
@@ -221,10 +193,6 @@ def test_preclaim_rejects_without_io(api, tmp_path, which, params):
     assert not home.exists()
 
 
-# LLM: 注入对象也必须绑定当前Owner，不可把另一Owner的Store/Engine当正常依赖。
-# 函数用途: 验证构造器拒绝明显跨Owner的领域实例。
-
-
 # LLM: 固定资产协议不再猜可选模块；注入Store接收正式描述符，业务行为保持可观测。
 # 函数用途: 验证轻量Store注入遵守统一类型合同。
 def test_lightweight_store_without_assets(api, tmp_path):
@@ -262,10 +230,6 @@ def test_script_run_repairable_errors(api, tmp_path, code):
     result = tool.execute({'action': 'run', 'script_id': 'collect'})
     body = json.loads(result.output)
     assert not result.ok and body['error_code'] in ('SCRIPT_EXIT_NONZERO', 'SCRIPT_TIMEOUT')
-
-
-# LLM: 工作流显式回退只重跑后缀，空或非法步骤不能改变原运行。
-# 函数用途: 验证from_step_id的真实续跑行为及坏目标拒绝。
 
 
 # LLM: 使用原唯一ToolExecutor，不把直接execute当作已验证全宿主；拒绝回执不得执行脚本。
@@ -349,30 +313,6 @@ def test_run_inherits_script_timeout(api, tmp_path):
     assert not result.ok and json.loads(result.output)['error_code'] == 'SCRIPT_TIMEOUT'
     assert call(tool, 'run', script_id='collect', timeout_seconds=2)['output_data'] == {'value': 1}
     assert call(tool, 'view', script_id='collect')['timeout_seconds'] == .05
-
-
-# LLM: refs空字段的键名和序列化标点不是技能标签，不得扩大匹配结果。
-# 函数用途: 验证只出现于refs结构键名中的词不会误命中。
-
-
-# LLM: 工具使用真实资产与运行账本；修复输出必须经过Schema和脚本契约而不是直接改状态。
-# 函数用途: 验证工具补丁恢复、摘要回写及全流程修复标记清除。
-
-
-
-
-
-
-# LLM: 显式预览脱敏截断，实际分析器仍须取得完整正文和输入，不能互相冒充。
-# 函数用途: 校验静态预览与完整分析详情边界。
-
-
-# LLM: Full Access下run/resume不应反复弹审批，已启动脚本退出失败保留业务效果unknown，未启动拒绝保持not_started。
-# 函数用途: 回归本地TUI创建脚本与工作流时的审批模式、确定性失败终态与无错暂停契约。
-
-
-# LLM: 确认值经显式fallback进入部署，原始输入不暗改；真实分析使用工作区Skill正文。
-# 函数用途: 验证工作流可按初始输入分支并在无错确认点暂停与续跑。
 
 
 # LLM: Linux便携式runtime不在/usr只读根内，ScriptRunner必须将解析后的prefix/base_prefix作为public_read_roots挂入AttemptSandboxSpec。

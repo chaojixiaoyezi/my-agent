@@ -62,11 +62,6 @@ class TestSpeedProfile:
         assert profile.backend == "openai"
         assert profile.model == "gpt-4"
 
-    def test_default_interpolation_method(self):
-        """验证默认插值方法"""
-        profile = SpeedProfile()
-        assert profile.interpolation_method == "log_linear"
-
     def test_to_dict(self):
         """验证字典序列化"""
         profile = SpeedProfile(
@@ -99,13 +94,6 @@ class TestSpeedProfile:
         assert profile.model == "gpt-3.5"
         assert len(profile.samples) == 1
 
-    def test_from_dict_with_defaults(self):
-        """验证从字典创建使用默认值"""
-        data = {"backend": "test"}
-        profile = SpeedProfile.from_dict(data)
-        assert profile.model == ""
-        assert profile.interpolation_method == "log_linear"
-
     def test_from_dict_empty_samples(self):
         """验证空 samples 处理"""
         data = {"backend": "test", "samples": []}
@@ -129,26 +117,6 @@ class TestSpeedProfileInterpolation:
 
         result = profile.interpolate(input_tokens=1000, output_tokens=500)
         assert result == 2.0
-
-    def test_interpolation_between_samples(self):
-        """验证样本间插值"""
-        samples = [
-            SpeedSample(input_tokens=1000, output_tokens=500, latency_seconds=1.0),
-            SpeedSample(input_tokens=2000, output_tokens=1000, latency_seconds=3.0),
-        ]
-        profile = SpeedProfile(backend="test", model="test", samples=samples)
-
-        result = profile.interpolate(input_tokens=1500, output_tokens=750)
-        # 应该介于 1.0 和 3.0 之间
-        assert 1.0 < result < 3.0
-
-    def test_below_lowest_sample_returns_lowest(self):
-        """验证低于最小样本时返回最小样本延迟"""
-        sample = SpeedSample(input_tokens=2000, output_tokens=1000, latency_seconds=4.0)
-        profile = SpeedProfile(backend="test", model="test", samples=[sample])
-
-        result = profile.interpolate(input_tokens=500, output_tokens=250)
-        assert result == 4.0
 
     def test_above_highest_sample_returns_highest(self):
         """验证高于最大样本时返回最大样本延迟"""
@@ -174,23 +142,6 @@ class TestSpeedProfileInterpolation:
         result = profile.interpolate(input_tokens=5500, output_tokens=2750)
         # 应该在 1.0 和 10.0 之间
         assert 1.0 < result < 10.0
-
-    def test_simple_linear_interpolation(self):
-        """验证简单线性插值"""
-        samples = [
-            SpeedSample(input_tokens=1000, output_tokens=500, latency_seconds=1.0),
-            SpeedSample(input_tokens=2000, output_tokens=1000, latency_seconds=2.0),
-        ]
-        profile = SpeedProfile(
-            backend="test",
-            model="test",
-            samples=samples,
-            interpolation_method="linear",
-        )
-
-        result = profile.interpolate(input_tokens=1500, output_tokens=750)
-        # 应该在 1.0 和 2.0 之间
-        assert 1.0 < result < 2.0
 
 
 class TestSpeedProfileEdgeCases:

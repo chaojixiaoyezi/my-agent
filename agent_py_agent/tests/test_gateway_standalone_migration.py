@@ -15,12 +15,12 @@ import pytest
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.conversation.models import ConversationThread, ThreadTaskLink
 from agent_py_agent.agent.gateway_parts import standalone_inventory as inventory
-from agent_py_agent.agent.gateway_parts import standalone_stop as stop
+from agent_py_agent.agent.gateway_parts import standalone_stop_writer as stop
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import StopInventoryBlocked
-from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
+from agent_py_agent.agent.gateway_parts.standalone_stop_writer import record_standalone_stop
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.tooling.process_session_store import (

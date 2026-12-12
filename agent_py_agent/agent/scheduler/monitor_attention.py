@@ -204,22 +204,27 @@ def queue_monitor_change(job, revision, summary, preview, now):
 NOTICE_RETRY_SECONDS = 60
 
 
-def record_pickup(job, scheduled_for, now, *, skipped=False, replacement=None, queue_stalled=False):
+def record_pickup(job, scheduled_for, now, *, skipped=False, replacement=None, queue_stalled=False, eligible_at=None):
     """漏跑和开工延迟共用同一段计数，与业务失败、结果未确认分别记账。"""
     schedule = job.get('schedule') or {}
     if schedule.get('kind') != 'every' or job.get('rule_id') or job.get('rules'):
         return job
     period = schedule['every_seconds']
-    late = max(0, now - scheduled_for)
+    late = max(0, now - (scheduled_for if eligible_at is None else eligible_at))
     episode = pickup_streak(job)
     attention = dict(job.get('attention') or {})
     # 同一次合并只记一次。本轮开工既不再累加，也不提前宣告恢复。
     if not skipped and not queue_stalled and episode.get('replacement') == scheduled_for:
         return job
-    if not skipped and not queue_stalled and late <= min(period / 2, job['misfire_grace_seconds']):
+    # 零宽限只约束预留。开工还需经过派发、车道领取，健康观察至少允许一拍。
+    tolerance = min(period / 2, max(1.0, job['misfire_grace_seconds']))
+    if not skipped and not queue_stalled and late <= tolerance:
         if not episode:
             return job
         attention.pop('pickup_delay', None)
+        if attention.get('notices'):
+            attention['notices'] = [n for n in attention['notices']
+                                    if n['event'] != 'pickup_delay' or n['status'] != 'pending']
     else:
         previous = episode.get('count', 0)
         # 一次停机跨过很多时点，只有一次调度观察。已持久排队的轮次则有连续等待的证据。

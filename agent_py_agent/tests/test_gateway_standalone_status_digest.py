@@ -25,7 +25,7 @@ def test_unknown_runtime_status_is_not_migration_authority(tmp_path, monkeypatch
 @pytest.mark.parametrize("status", ["","created","done","failed","cancelled"])
 def test_original_known_run_states_do_not_become_physical_busy(tmp_path,monkeypatch,table,status):
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
-    from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
+    from agent_py_agent.agent.gateway_parts.standalone_stop_writer import record_standalone_stop
     case=stopped_home(tmp_path,monkeypatch)
     case.configure()
     with case.repo._runtime_connection() as conn:

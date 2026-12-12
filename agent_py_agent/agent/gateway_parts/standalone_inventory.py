@@ -53,6 +53,7 @@ from .standalone_runtime_inventory import (
     responsibility_digest,
     runtime_responsibility_snapshot,
 )
+from .standalone_stop import NORMAL_STOP_KINDS
 
 
 # LLM: 目录遍历只持原root的FD链；失败关闭，调用方负责关闭成功返回的描述符。
@@ -522,7 +523,6 @@ def _gateway_sources(paths, namespaces, files, *, cleanup=False, owners=()):
 # 函数用途: 在不改stop调用方的边界内核实际原生命周期锁及本进程正常终止事实，预检标志本身不授删除权。
 def _normal_stop_cleanup(paths):
     from .standalone_lifecycle import _HELD
-    from .standalone_stop import NORMAL_STOP_KINDS
 
     for lifecycle in tuple(_HELD):
         if lifecycle.path.parent != paths.root:

@@ -96,6 +96,7 @@ from .monitor_attention import normalize_notice_policy, record_pickup, update_at
 from .monitor_state import (
     adapt_definition_generations,
     close_batch,
+    covers_queued_intervals,
     definition_generation,
     persisted_store,
     register_stall,
@@ -3814,6 +3815,7 @@ class SchedulerRepository(
         self.due_index = due_index
         self.conversation_store = conversation_store
         self.interval_overlap_policy_provider: Callable[[], str] | None = None
+        self.monitor_jitter_window_provider: Callable[[], int] | None = None
         self._store_payload_cache_lock = threading.Lock()
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
@@ -5209,11 +5211,9 @@ def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
     schedule = job["schedule"]
     if not overlap and uses_interval_window(job):
         interval = int(schedule["every_seconds"])
-        if current < scheduled_for + interval:
-            return scheduled_for
-        # 按锚点直接定位，停机再久也只领一次。不能拿前一轮的迟到时间判定最新轮已过期。
-        latest = compute_next_run(schedule, after=current) - interval
-        return latest if current - latest <= grace else None
+        # 首个时点沿用原值，跨期才按锚点定位。两个分支都要核对本轮宽限。
+        if current >= scheduled_for + interval:
+            scheduled_for = grace_start = compute_next_run(schedule, after=current) - interval
     return scheduled_for if current - grace_start <= grace else None
 
 
@@ -5283,11 +5283,12 @@ def _job_after_run(
     next_run = float(updated.get("next_run_at") or 0.0)
     started = float(run.get("started_at") or 0.0)
     # 只处理执行期间占住同一车道的到期周期。在原终态事务提交新时刻，重启无需另扫欠账。
-    if (overlap_policy in {"skip", "coalesce"} and updated["status"] == "active"
-            and schedule["kind"] == "every" and 0 < next_run <= now and 0 < started <= now):
+    if (updated["status"] == "active" and schedule["kind"] == "every"
+            and 0 < next_run <= now and 0 < started <= now):
         next_slot = float(compute_next_run(schedule, after=now))
         slot = next_slot - int(schedule["every_seconds"])
-        if overlap_policy == "skip" and started <= next_run:
+        # 合并排队积压的这一轮如果又跨过边界，覆盖到结清为止，不能重新补跑。
+        if covers_queued_intervals(job, run, started) or (overlap_policy == "skip" and started <= next_run):
             updated["next_run_at"] = next_slot
         elif overlap_policy == "coalesce" and slot >= max(started, next_run):
             updated["next_run_at"] = slot

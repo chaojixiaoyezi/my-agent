@@ -1,53 +1,13 @@
-# LLM: 同时验证 provider Schema 不可达 $defs 裁剪与 WorkflowsTool 失败步骤结构化回执；隔离临时目录运行，不触碰真实宿主状态。
-# 模块用途: 锁定 NW3-W4（INIT-CTX Bucket A.1 + LIVE4V-P2-01）在工具裁剪、描述符引导保留与工作流失败诊断上的核心契约。
+"""验证工具 Schema 裁剪不可达定义，保留环引用和无法安全裁剪的结构。"""
 from __future__ import annotations
 
 import copy
-import json
-from pathlib import Path
 
 from agent_py_agent.agent.backends.tool_schema import (
     _prune_unreachable_defs,
     tool_model_spec_to_input_schema,
 )
-from agent_py_agent.agent.tooling.input_schema import validate_tool_input
 from agent_py_agent.agent.tooling.models import ToolModelSpec
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.workflows import WorkflowEngine
-from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-
-def _write_skill(owner_home: Path, name: str) -> None:
-    path = owner_home / "skills" / name / "SKILL.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"---\nname: {name}\ndescription: fixture\n---\n按规范步骤分析。\n", encoding="utf-8")
-
-
-def _sample_descriptor(asset_id: str, kind: str) -> dict[str, object]:
-    return {
-        "id": asset_id,
-        "kind": kind,
-        "name": f"{asset_id}-名称",
-        "access_targets": [],
-        "data_sources": [],
-        "credential_refs": [],
-        "io_contract": {"inputs": ["number"], "outputs": ["value"]},
-    }
-
-
-def _register_script(scripts_tool: ScriptsTool, script_id: str, code: str) -> None:
-    outcome = scripts_tool.execute(
-        {
-            "action": "register", "effects": "external", "description": "测试描述",
-            "script_id": script_id,
-            "descriptor": _sample_descriptor(script_id, "script"),
-            "code": code,
-        }
-    )
-    assert outcome.ok, outcome.output
-
-
 
 
 def test_prune_unreachable_defs_handles_transitive_cycles_and_pops_empty_defs():
@@ -159,11 +119,3 @@ def test_prune_unreachable_defs_fails_safe_on_non_plain_or_missing_refs():
         spec = ToolModelSpec(name="failsafe_probe", description="安全退回", input_schema=snapshot)
         rendered = tool_model_spec_to_input_schema(spec)
         assert rendered == snapshot
-
-
-
-
-
-
-
-

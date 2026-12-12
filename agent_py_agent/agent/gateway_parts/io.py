@@ -51,6 +51,7 @@ from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .paths import GatewayPaths, gateway_paths_from_root
+from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
 try:
     import fcntl
@@ -1041,7 +1042,6 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
     from .daemon_metadata import process_identity_is_live
     from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
     from .standalone_lifecycle import StandaloneLifecycle
-    from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
     root = Path(os.path.abspath(paths.root))
     if type(lifecycle) is not StandaloneLifecycle:

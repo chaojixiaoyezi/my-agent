@@ -91,6 +91,8 @@ scripts/
 
 ```text
 agent_py_agent/agent/contracts/
+|-- delivery_schema.py        # 插件门户和调度共用的通知目标与严重程度定义
+|-- session_search.py         # 检索工具和旧输入解码共用的模式字段表
 |-- recovery_actions.py       # 恢复信封和错误目录共用的动作枚举
 `-- errors/                   # 按域维护错误码、处置动作和引导，统一拒绝重复码
 ```
@@ -1423,7 +1425,8 @@ agent_py_agent/
 |   |-- streams.py # B2 实时增量回复与终态事件 SSE 流及 MAC 断点重连
 |   `-- tasks.py # D1 任务状态、调用链与子代理树只读观察领域适配器
 |-- agent_py_agent/agent/plugin_manifest_host_v9.py # 插件 Manifest v9 schema 解析与 host_api_v2 权限声明校验
-|-- agent_py_agent/agent/plugin_permissions/host_grants.py # 插件安装/激活授权记录归一化与 v9 能力交集计算
+|-- agent_py_agent/agent/plugin_permissions/host_grant_validation.py # 插件安装和激活授权记录的校验与归一化
+|-- agent_py_agent/agent/plugin_permissions/host_grants.py # 交互选择与 v9 授权确认
 |-- agent_py_agent/agent/user_space/local_user_store.py # 本地普通账号（owners/local/<user_id>）无链接原子存储与状态投影
 |-- agent_py_agent/agent/user_space/local_user_lifecycle.py # 本地普通账号创建、密码哈希/改密、幂等回执、种子初始化与启停生命周期服务
 |-- agent_py_agent/agent/user_space/user_auth.py # 本地普通用户与飞书首连用户双源统一密码登录、HMAC 会话签发与实时修订验签服务
@@ -2440,7 +2443,8 @@ agent_py_agent/
 本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/standalone_stop.py # 原Count0正常停止writer的版本化真实来源
+|-- agent_py_agent/agent/gateway_parts/standalone_stop.py # 停机读写共用的版本与正常终止类型
+|-- agent_py_agent/agent/gateway_parts/standalone_stop_writer.py # 原Count0正常停止writer的版本化真实来源
 |-- agent_py_agent/agent/gateway_parts/standalone_inventory.py # 规范owner/会话/native的无恢复读取组合
 |-- agent_py_agent/agent/gateway_parts/standalone_runtime_inventory.py # 原ro事务的完整规范责任行/ref摘要
 `-- agent_py_agent/tests/test_gateway_standalone_migration.py # 历史/native/future贯通与必要硬拒绝
@@ -2914,6 +2918,7 @@ Gateway 安全初始化：`agent/auth/configuration.py` 是 CLI 与 HTTP 服务�
 |-- agent_py_agent/tests/test_schedule_owner_scope.py # 当前owner监控、同群代清理及原累计指标矩阵
 |-- docs/tasks/SCHEDULE_OWNER_SCOPE_HANDOFF.md # S01–S05独立开发线交接
 |-- agent_py_agent/agent/user_space/feishu_cloud_operations.py # 飞书云操作、资源类型与管理员可授权动作
+|-- agent_py_agent/agent/user_space/feishu_cloud_resource.py # 资源定位和工作表保护共用的对象身份
 |-- agent_py_agent/agent/user_space/feishu_cloud_authorization.py # 真实个人/群协作者权限验证
 |-- agent_py_agent/agent/user_space/feishu_sheet_authorization.py # 表格保护范围与准确主体编辑权限
 |-- agent_py_agent/agent/contracts/model_call_latency.py # 原模型调用账的匿名单调耗时
@@ -3592,7 +3597,8 @@ agent_py_agent/
 |   |-- plugin_wheel_layout.py         # 环境内文件计划、引导文件保护与宿主只读核对
 |   |-- plugin_environment.py          # 固定地址的 owner 独立 venv 准备，尚不发布激活
 |   |-- plugin_files_environment.py    # v6 包的环境准备：按摘要排他解包随包文件并设权限，不执行任何文件
-|   |-- plugin_environment_plan.py     # 原 operation 领取前冻结包、配置版本、解释器与候选身份
+|   |-- plugin_environment_identity.py # 安装与激活记录共享的操作身份和原环境计划类型
+|   |-- plugin_environment_plan.py     # 原 operation 领取前解析解释器指纹与构造环境计划
 |   |-- plugin_environment_process.py  # 原 claim 精确复查、托管准备命令与有界取消清理
 |   |-- plugin_installation.py         # 安装请求、私有配置事实、通用提交回执与安装准入
 |   |-- plugin_installation_state.py   # 唯一安装表 v3 编解码及 v1/v2 明确迁移来源
@@ -3910,7 +3916,7 @@ agent_py_agent/
 |   |   |-- compact_remote.py            # 服务端压缩（Codex 路线）共享助手：触发请求、预算与瘦身、provider_compaction 记录与兼容性判断
 |   |   |-- compact_landmarks.py        # 压缩摘要末尾原话备份：按 token 随窗口放大、带消息编号、放不下保留头尾、省略列编号与回查说明
 |   |   |-- compact_tool_refs.py        # 从匹配原生工具往返保留原样路径线索，不靠模型摘要记忆目录
-|   |   |-- compact_guard.py            # 结构化完整回合选择、连续失败冷却与 typed compact 错误
+|   |   |-- compact_guard.py            # 结构化完整回合选择、连续失败冷却、摘要尝试账本与错误事实
 |   |   |-- compact_checkpoint_scan.py  # 同次固定EOF临时行地址与hash读取，不新增持久索引
 |   |   |-- compact_checkpoint.py       # 原提交链v3检查点、版本封印与scope/base精确来源
 |   |   |-- compact_scope.py            # 全线程、任务和活动轮的结构化摘要适用范围
@@ -4047,6 +4053,7 @@ agent_py_agent/
 |   |   `-- tool_input_schema.py       # 工具参数有限 JSON Schema 纠正/完整校验与脱敏问题路径
 |   |-- tooling/                       # 唯一 ToolRuntime/ActionPolicy/ToolExecutor、写入边界与结果投影
 |   |   |-- mcp_client.py             # MCP 配置、握手、当前连接及永久关闭；目录发布核对同一连接
+|   |   |-- mcp_server_facts.py       # 已有 MCP 连接与发布状态的只读投影，不加载注册流程
 |   |   |-- mcp_declarations.py       # MCP 逐工具声明表：审批只能更严、观察声明解析、按发现到的工具核对、发布结果事实
 |   |   |-- mcp_transport.py          # 固定进程与出生身份、请求队列、读写线程和原进程树清理
 |   |   |-- mcp_managed_process.py    # 插件 MCP 接原托管管道、资源锁准入和原生清理回执
@@ -4161,6 +4168,7 @@ agent_py_agent/
 |       |-- typesafe_decision_wire.py  # TypeSafe 题目/结果校验，未知用量保留缺失；jev_wire_bytes.v1 经验输入上界
 |       |-- cache_diagnostics.py       # 出站请求摘要及前缀变化诊断，不存正文或改变缓存布局
 |       |-- sampling.py                # top_p 校验与精确端点 V4 Flash 采样默认，不改变身份或重试
+|       |-- reasoning_levels.py        # 派工档位枚举、供应商候选值与预算共用的换算表
 |       |-- reasoning_control.py       # 智能程度档位与模型思考控制方式（effort/budget/none）的唯一换算点，只对实测供应商给默认
 |       |-- structured_output_mode.py  # 结构化输出方式（native/json_object）的唯一换算点；只对实测不接受 json_schema 的供应商改用 json_object
 |       |-- responses.py               # Responses 协议生成入口，复用正式 HTTP/取消/超时主链

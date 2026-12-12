@@ -98,7 +98,7 @@ def prepare_activation(request: PluginActivationRequest, entries: tuple[PluginIn
 # 函数用途: 守住准备、发布、撤销的顺序和不可逆边界。
 def _validate_transition(request: PluginActivationRequest, existing: PluginInstallation) -> None:
     target, current = request.activation, existing.activation
-    from .plugin_permissions.host_grants import validate_installation_grant
+    from .plugin_permissions.host_grant_validation import validate_installation_grant
 
     validate_installation_grant(existing, target, preparing=target.phase == "preparing")
     if target.phase == "preparing":

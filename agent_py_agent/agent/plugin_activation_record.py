@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields
 
 from .common.strict_json import load_strict_json
 from .plugin_content_activation import CONTENT_ACTIVATION_SCHEMA, PluginContentActivation
-from .plugin_environment_plan import PluginEnvironmentPlan
+from .plugin_environment_identity import PluginEnvironmentPlan
 from .plugin_manifest import _TOOL_NAME, PluginToolDeclaration
 
 
@@ -43,7 +43,7 @@ class PluginActivation:
                 raise ValueError("固定目录的状态或授权组合无效")
             pinned_tool_declarations(self.pinned_catalog_json)
         # 归一化并核验插件激活记录的 OS 与宿主 API v2 授权集合。
-        from .plugin_permissions.host_grants import normalize_activation_grant
+        from .plugin_permissions.host_grant_validation import normalize_activation_grant
         from .plugin_permissions.records import validate_activation_permission
 
         normalize_activation_grant(self)

@@ -126,9 +126,18 @@ def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
     from .paths import gateway_paths
     from .request_owner_binding import frozen_request_owner
 
-    identity = getattr(getattr(agent, "home_paths", None), "identity", None)
-    if identity is None or not getattr(getattr(agent, "config", None), "gateway_workspace", None):
+    if not getattr(getattr(agent, "config", None), "gateway_workspace", None):
         return False
+    home = getattr(agent, "home_paths", None)
+    identity = getattr(home, "identity", None)
+    if identity is None:
+        # SimpleAgent 的 home_paths 持有完整路径编号，冻结请求使用短编号。
+        from ..user_space.owner_resolver import owner_identity_from_owner_id
+
+        try:
+            identity = owner_identity_from_owner_id(getattr(home, "owner_id", ""))
+        except ValueError:
+            return False
     paths = gateway_paths(agent)
 
     def matches(path):

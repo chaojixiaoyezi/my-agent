@@ -2,6 +2,7 @@
 # 模块用途: 统一门户通用宿主动作与新会话/通知控制，不增加第二会话、调度或分发账。
 from __future__ import annotations
 
+from ..contracts.delivery_schema import DELIVERY_SCHEMA
 from .action_specs import _spec, id_schema
 from .schemas import closed, integer, text
 
@@ -115,7 +116,6 @@ def _workspace_specs():
 # LLM: 告警策略复用原schema及monitor授权范围，不能由参数选择owner或任意地址。
 # 函数用途: 声明已认证目标目录和原监控通知方式的读写入口。
 def _delivery_specs():
-    from ..scheduler.delivery_policy import DELIVERY_SCHEMA
     monitor = {"monitor_id": id_schema()}
     return [
         _spec("monitors.delivery.targets.list", "read", "read assets.read", closed({})),

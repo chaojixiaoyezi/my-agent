@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_run_state_snapshot_projects_running_without_progress_to_waiting_for_local_progress():
     from agent_py_agent.agent.contracts.state_machine import run_state_snapshot_from_task
@@ -21,13 +23,18 @@ def test_run_state_snapshot_projects_running_without_progress_to_waiting_for_loc
     assert snapshot["can_closeout"] is False
 
 
-def test_run_state_snapshot_projects_done_without_machine_acceptance_to_done():
+@pytest.mark.parametrize("run_id, verification", [
+    pytest.param("run-2", "UNVERIFIED", id="without_machine_acceptance"),
+    pytest.param("run-4", "VERIFIED", id="verified"),
+    pytest.param("run-legacy-verification", "FAILED", id="legacy_verification"),
+])
+def test_run_state_snapshot_projects_done_to_done(run_id, verification):
     from agent_py_agent.agent.contracts.state_machine import run_state_snapshot_from_task
 
     task = SimpleNamespace(
-        id="run-2",
+        id=run_id,
         status="DONE",
-        verification_status="UNVERIFIED",
+        verification_status=verification,
         channel_status="OK",
         has_progress=True,
     )
@@ -56,42 +63,6 @@ def test_run_state_snapshot_projects_broken_channel_to_blocked():
     assert snapshot["lifecycle_phase"] == "BLOCKED"
     assert snapshot["recovery_decision"]["action"] == "repair_channel"
     assert snapshot["can_closeout"] is False
-
-
-def test_run_state_snapshot_projects_verified_done_to_done():
-    from agent_py_agent.agent.contracts.state_machine import run_state_snapshot_from_task
-
-    task = SimpleNamespace(
-        id="run-4",
-        status="DONE",
-        verification_status="VERIFIED",
-        channel_status="OK",
-        has_progress=True,
-    )
-
-    snapshot = run_state_snapshot_from_task(task)
-
-    assert snapshot["lifecycle_phase"] == "DONE"
-    assert snapshot["recovery_decision"]["action"] == "closeout"
-    assert snapshot["can_closeout"] is True
-
-
-def test_run_state_snapshot_ignores_legacy_verification_value_for_done():
-    from agent_py_agent.agent.contracts.state_machine import run_state_snapshot_from_task
-
-    task = SimpleNamespace(
-        id="run-legacy-verification",
-        status="DONE",
-        verification_status="FAILED",
-        channel_status="OK",
-        has_progress=True,
-    )
-
-    snapshot = run_state_snapshot_from_task(task)
-
-    assert snapshot["lifecycle_phase"] == "DONE"
-    assert snapshot["recovery_decision"]["action"] == "closeout"
-    assert snapshot["can_closeout"] is True
 
 
 def test_run_state_snapshot_does_not_promote_previous_planned_status_alias():

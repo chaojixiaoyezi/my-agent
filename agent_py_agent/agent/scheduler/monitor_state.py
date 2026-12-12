@@ -30,6 +30,7 @@ from .schedule import (
     compute_next_run,
     default_misfire_grace_seconds,
     iso_from_timestamp,
+    monitor_pickup_at,
 )
 
 _RUNTIME_FIELDS = frozenset({'next_run_at', 'last_run_at', 'last_run_status', 'last_error_code',
@@ -515,6 +516,13 @@ def uses_interval_window(job):
             and job.get('misfire_grace_seconds') == default_misfire_grace_seconds(schedule))
 
 
+def covers_queued_intervals(job, run, started):
+    """只合并跨过自然时点才开工的普通 skip 轮。首次开工时间重启后仍可核对。"""
+    return (run.get('trigger') == 'due' and run.get('misfire_policy') == 'skip'
+            and uses_interval_window(job)
+            and started >= run['scheduled_for'] + job['schedule']['every_seconds'])
+
+
 def record_run_start(repository,store,run,now):
     if not run.get('started_at'):
         identifier = str(run['job_id'])
@@ -522,11 +530,14 @@ def record_run_start(repository,store,run,now):
         if run.get('trigger') == 'due' and not run.get('rule_id') and run_matches_definition(job, run):
             from .monitor_attention import record_pickup, update_attention_due
 
-            job = record_pickup(job, run['scheduled_for'], now)
-            # 等候期间连下一轮也过期时，本次开工覆盖积压。仍在宽限内的下一轮
-            # 和开工后的重叠继续由原终态策略处理。
+            window = repository.monitor_jitter_window_provider
+            eligible = monitor_pickup_at(run, owner_id=repository.owner['id'],
+                                         **({'window_seconds': window()} if window else {}))
+            job = record_pickup(job, run['scheduled_for'], now, eligible_at=eligible)
+            # 显式合并原本就覆盖宽限外的积压。普通 skip 轮还要覆盖宽限内已到达的时点。
             pending = job.get('next_run_at', 0)
-            if pending > 0 and now - pending > job['misfire_grace_seconds'] and uses_interval_window(job):
+            if 0 < pending <= now and (covers_queued_intervals(job, run, now)
+                    or (now - pending > job['misfire_grace_seconds'] and uses_interval_window(job))):
                 job['next_run_at'] = compute_next_run(job['schedule'], after=now)
             update_attention_due(store, job, now)
         store['jobs'][identifier] = job

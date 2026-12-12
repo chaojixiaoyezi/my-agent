@@ -27,7 +27,7 @@ from .tooling.process_session_store import ProcessSessionStore, process_session_
 from .user_space.owner_resolver import OwnerHomeResult
 
 if TYPE_CHECKING:
-    from .plugin_environment_plan import PluginEnvironmentPlan
+    from .plugin_environment_identity import PluginEnvironmentPlan
 
 
 # LLM: 原 claim 与 host 来源为进程内冻结投影，不能重读 holder 或模型 params 补权；持久资源仍归原操作 Store。
