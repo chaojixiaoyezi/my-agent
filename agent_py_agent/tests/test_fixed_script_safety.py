@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 from functools import wraps
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.assets.descriptor import AccessTarget, AssetDescriptor
+from agent_py_agent.agent.assets.datasource_store import DatasourceStore
+from agent_py_agent.agent.assets.descriptor import AccessTarget, AssetDescriptor, DataSourceSpec
 from agent_py_agent.agent.assets.script_store import ScriptStore, remove_script_drawer
+from agent_py_agent.agent.common.log_redaction import configured_secret_redaction
 from agent_py_agent.agent.scheduler.pre_script import observation_from_result, pre_script_block
-from agent_py_agent.agent.workflows import datasource_runtime
+from agent_py_agent.agent.workflows import datasource_runtime, script_runner
 from agent_py_agent.tests.test_monitor_pre_script_e2e import _create_monitor, _round
 from agent_py_agent.tests.test_quad_qb_script_prelaunch_recheck import _gate_with_hook
 from agent_py_agent.tests.test_space_shared_credential_pool import (
@@ -125,6 +129,69 @@ def test_real_stderr_tail_reaches_summary_and_monitor(space, network_enabled):
     block = pre_script_block("diagnose", observation)
     assert "同步失败，游标无效" in block
     _no_secret(space, result.output, receipt, observation, block)
+
+
+def test_stderr_cut_keeps_head_and_tail_without_credential_suffix(space):
+    owner = Path(space.agent.home_paths.owner_home_dir)
+    secret = secrets.token_hex(16)
+    _submit(space, PORTAL, secret=secret)
+    # 单次写入让旧版从 EOF 回读时恰好落在凭据中间。
+    ScriptStore(owner).save_script(
+        AssetDescriptor(id="burst_err", kind="script", name="超限诊断", metadata={"effects": "read_only"}),
+        "import json, os\n"
+        "with open(os.environ['MY_AGENT_CREDENTIAL_FILE']) as fh:\n"
+        "    value = json.load(fh)['values']['secret'].encode()\n"
+        "end = b'\\nfinal diagnostic\\n'\n"
+        f"pad = {script_runner.MAX_OUTPUT_BYTES} - 16 - len(end) - 1\n"
+        "lines = (b'd' * 4095 + b'\\n') * (pad // 4096) + b'd' * (pad % 4096)\n"
+        "os.write(2, b'first diagnostic\\n' + value + b'\\n' + lines + end)\n",
+    )
+    result = _tool(space, "scripts", {"action": "run", "script_id": "burst_err", "credentials": [PORTAL]})
+    assert not result.ok and result.error_code == "SCRIPT_OUTPUT_LIMIT"
+    receipt = json.loads(result.output)
+    preview = receipt["escalation_context"]["stderr_preview"]
+    checks = {
+        "head": preview.startswith("first diagnostic\n"),
+        "tail": receipt["stderr_tail"].endswith("final diagnostic\n"),
+        "suffix_in_preview": secret[16:] in preview,
+        "suffix_in_output": secret[16:] in result.output,
+    }
+    assert checks == {"head": True, "tail": True, "suffix_in_preview": False, "suffix_in_output": False}
+
+
+def test_stdout_cut_hides_encoded_datasource_prefix(space):
+    owner = Path(space.agent.home_paths.owner_home_dir)
+    secret = secrets.token_hex(8) + "中" * 12
+    DatasourceStore(owner).save_datasource(
+        {"datasource_id": "metrics", "kind": "sqlite", "title": "指标", "database_path": ":memory:"},
+        secret_payload={"password": secret},
+    )
+    source = DataSourceSpec(source_id="metrics", system="sqlite", query_scope={"access": "read"})
+    ScriptStore(owner).save_script(
+        AssetDescriptor(id="burst_out", kind="script", name="超限输出", data_sources=(source,)),
+        "import json, os\n"
+        "from urllib.parse import quote\n"
+        "with open(os.environ['MY_AGENT_DATASOURCE_RUNTIME_MANIFEST']) as fh:\n"
+        "    value = json.load(fh)['bindings']['metrics']['secret']['password']\n"
+        f"pad = {script_runner.MAX_OUTPUT_BYTES} - 16\n"
+        "os.write(1, b'begin\\n'.ljust(pad, b'.') + quote(value, safe='').encode())\n",
+    )
+    result = script_runner.ScriptRunner(owner).run_script("burst_out")
+    assert result.error_code == "SCRIPT_OUTPUT_LIMIT"
+    assert result.full_stdout.startswith("begin\n")
+    leaked = secret[:16] in result.full_stdout or secret[:16] in result.escalation_context["stdout_tail"]
+    assert not leaked
+
+
+def test_sdk_probe_redacts_before_stderr_cut(monkeypatch):
+    secret = secrets.token_hex(16)
+    probe = SimpleNamespace(returncode=1, stdout=b"", stderr=secret.encode() + b"." * (512 - 16))
+    monkeypatch.setattr(script_runner.sys, "platform", "darwin")
+    monkeypatch.setattr(script_runner.subprocess, "run", lambda *args, **kwargs: probe)
+    with configured_secret_redaction((secret,)), pytest.raises(script_runner.SandboxUnavailableError) as exc:
+        script_runner._sdk_native_read_files("/synthetic/failing-python")
+    leaked = secret[16:] in str(exc.value)
+    assert not leaked
 
 
 def test_drawer_removal_stays_with_checked_parent(tmp_path, space, monkeypatch):

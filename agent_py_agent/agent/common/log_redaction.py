@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from types import MappingProxyType
-from typing import Any
+from typing import Any, BinaryIO
 
 from .mapping_types import is_structured_mapping
 
@@ -70,6 +70,35 @@ def configured_secret_redaction(secret_values: tuple[str, ...] = ()):
         _CONFIGURED_REDACTION_DEPTH.reset(depth_token)
         _CONFIGURED_CREDENTIAL_VALUES.reset(cred_token)
         _CONFIGURED_SECRET_VALUES.reset(token)
+
+
+def read_redacted_output_window(stream: BinaryIO, *, size: int, limit: int, tail: bool = False,
+                                secret_values: tuple[str, ...] = ()) -> bytes:
+    """在原字节坐标遮住跨截断点的值，再交给整段脱敏。替换标记可能变长或变短。"""
+    if size <= limit:
+        stream.seek(0)
+        return stream.read(size)
+    patterns = {v.encode('utf-8') for v in (*_CONFIGURED_SECRET_VALUES.get(), *secret_values) if v}
+    margin = min(size - limit, max(map(len, patterns), default=0))
+    stream.seek(size - limit - margin if tail else 0)
+    raw = stream.read(limit + margin)
+    cut = margin if tail else limit
+    # 每个命中都包含切点。首段取最早起点，尾段取最晚终点，覆盖互相重叠的命中。
+    boundary = cut
+    for pattern in patterns:
+        start = max(0, cut - len(pattern) + 1)
+        end = cut + len(pattern) - 1
+        if tail:
+            pos = raw.rfind(pattern, start, end)
+            if pos >= 0:
+                boundary = max(boundary, pos + len(pattern))
+        else:
+            pos = raw.find(pattern, start, end)
+            if pos >= 0:
+                boundary = min(boundary, pos)
+    if tail:
+        return b'*' * (boundary - cut) + raw[boundary:]
+    return raw[:boundary] + b'*' * (cut - boundary)
 
 
 def bind_active_credential_log_values(values: tuple[str, ...]) -> None:
