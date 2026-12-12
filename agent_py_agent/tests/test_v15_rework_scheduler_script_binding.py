@@ -18,7 +18,6 @@ from agent_py_agent.agent.assets.descriptor import (
     AccessTarget,
     AssetDescriptor,
     CredentialBindingRef,
-    DataSourceSpec,
 )
 from agent_py_agent.agent.assets.revision_history import blob_get, latest_version, record_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
@@ -307,31 +306,22 @@ def test_explicit_history_preserves_retry_contract_when_ref_and_sha_repeat(case)
 
 
 # LLM: 权限数据来自真实 Store 发布与当前读取；观察器只委托原 runner，子进程仍使用原 SDK。
-# 函数用途: 证明旧内容不能借历史网络、凭据或可写源权限扩大当前权限。
+# 函数用途: 证明旧内容不能借历史网络或凭据扩大当前权限。
 def test_historical_execution_intersects_current_access_ceiling(case):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    for identity in ('events-a', 'events-b', 'events-c'):
-        DatasourceStore(case.home).save_datasource({'datasource_id': identity, 'kind': 'custom', 'title': identity})
     old = replace(case.descriptor,
         access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='GET'),),
-        data_sources=(DataSourceSpec('events-a', 'custom', query_scope={'access': 'read_write'}),
-                      DataSourceSpec('events-b', 'custom')),
         credential_refs=(CredentialBindingRef('cref-old'), CredentialBindingRef('cref-shared')))
     current = replace(case.descriptor,
         access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),),
-        data_sources=(DataSourceSpec('events-a', 'custom', query_scope={'access': 'read'}),
-                      DataSourceSpec('events-c', 'custom')),
         credential_refs=(CredentialBindingRef('cref-new'), CredentialBindingRef('cref-shared')))
     code = '''import json, socket
-from agent_py_agent.agent.workflows.datasource_runtime import current_datasource_bindings
 try:
     with socket.socket() as client:
         client.connect(("127.0.0.1", 9))
     denied = False
 except PermissionError:
     denied = True
-print(json.dumps({"access": {key: row["access"] for key, row in current_datasource_bindings().items()}, "network_denied": denied}))
+print(json.dumps({"network_denied": denied}))
 '''
     case.store.save_script(old, code)
     history = latest_version(case.home, 'script', 'binding')
@@ -340,12 +330,11 @@ print(json.dumps({"access": {key: row["access"] for key, row in current_datasour
     execution, output = _execute_history(case, target=selected)
     data = json.loads(output)
     assert execution.result.ok, data
-    assert data['output_data'] == {'access': {'events-a': 'read'}, 'network_denied': True}
+    assert data['output_data'] == {'network_denied': True}
     effective, record, options = case.calls[0]
     assert record['version'] == history['version'] and options['network_access'] is False
     assert effective['access_targets'] == []
     assert [row['credential_ref'] for row in effective['credential_refs']] == ['cref-shared']
-    assert [(row['source_id'], row['query_scope']['access']) for row in effective['data_sources']] == [('events-a', 'read')]
     assert len(case.processes) == 1
 
 

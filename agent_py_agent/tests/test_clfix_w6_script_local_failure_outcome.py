@@ -53,10 +53,10 @@ def test_runner_outcome_for_observed_exits(tmp_path, code, options, expected):
     assert result.effect_outcome == expected
 
 
-def test_script_with_data_sources_keeps_unknown(tmp_path):
+def test_inert_sources_do_not_change_local_outcome(tmp_path):
     _script(tmp_path, "import sys; sys.exit(1)",
             data_sources=[{"source_id": "apps", "system": "logs", "query_scope": {"active_appnames": ["A"]}}])
-    assert ScriptRunner(tmp_path).run_script("collect", {}).effect_outcome == "unknown"
+    assert ScriptRunner(tmp_path).run_script("collect", {}).effect_outcome == "failed"
 
 
 def test_missing_entrypoint_is_not_started(tmp_path):

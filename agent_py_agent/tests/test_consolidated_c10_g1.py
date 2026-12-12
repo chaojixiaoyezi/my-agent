@@ -26,7 +26,6 @@ from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import pytest
-from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, result
 
 from agent_py_agent.agent.agent_core import (
     _finalization_service as finalization,
@@ -121,6 +120,7 @@ from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
 from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
     completed,
 )
+from agent_py_agent.tests.test_v15_w6_pinned_code_run import CountingRunner, result
 
 # ==========================================================================
 # Source: agent_py_agent/tests/test_v15_rework_asset_history_recovery.py
@@ -875,8 +875,8 @@ def test_normal_summary_fold_does_not_invalidate_execution(tmp_path, blocking, r
     assert second.source_check['pin_resolution'] == {'mode': 'current'}
 
 
-@pytest.mark.parametrize('selection,attempts', [('current', 3), ('version', 3), ('old_ref', 1), ('fresh_ref', 3)])
-def test_summary_fold_only_withholds_unproven_legacy_retry_permission(tmp_path, monkeypatch, selection, attempts):
+@pytest.mark.parametrize('selection', ['current', 'version', 'old_ref', 'fresh_ref'])
+def test_summary_fold_does_not_replay_script(tmp_path, monkeypatch, selection):
     descriptor = AssetDescriptor('probe', 'script', '固定副作用',
         access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='POST'),),
         metadata={'retry_policy': {'idempotent': True}})
@@ -892,7 +892,7 @@ def test_summary_fold_only_withholds_unproven_legacy_retry_permission(tmp_path, 
     monkeypatch.setattr(runtime.time, 'sleep', lambda delay: None)
     value = runtime.run_bound_script(tmp_path, 'probe', runner=runner, expected_script_pin=pin)
     assert not value.ok and value.error_code == 'ECONNRESET'
-    assert len(runner.calls) == attempts
+    assert len(runner.calls) == 1
     assert store.get_script('probe')['metadata']['retry_policy']['idempotent'] is True
 
 

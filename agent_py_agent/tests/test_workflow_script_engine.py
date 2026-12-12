@@ -48,7 +48,6 @@ def step(step_id='collect', **options):
             'script_id': '' if options.get('mode') == 'llm_skill_analysis' else 'collect', **options}
 
 
-# LLM: 测试真实 stdin、环境数据源与输出合同，防止数据源被写死。
 # 函数用途: 验证正常脚本没有任何模型依赖，且输入和配置确实传到子进程。
 def test_script_inputs_sources_and_timing(tmp_path, monkeypatch):
     monkeypatch.setenv('HOST_API_SECRET', 'must-not-inherit')
@@ -56,13 +55,13 @@ def test_script_inputs_sources_and_timing(tmp_path, monkeypatch):
 inputs = json.load(sys.stdin)
 assert inputs == json.loads(os.environ['MY_AGENT_SCRIPT_INPUT_JSON'])
 assert 'HOST_API_SECRET' not in os.environ
-print(json.dumps({'value': inputs['number'], 'sources': json.loads(os.environ['MY_AGENT_DATA_SOURCES_JSON'])}))
+print(json.dumps({'value': inputs['number'], 'sources': os.environ.get('MY_AGENT_DATA_SOURCES_JSON')}))
 ''')
     result = ScriptRunner(tmp_path).run_script('collect', {'number': 7})
     assert result is not None
     assert result.ok and not result.needs_repair
     assert result.output_data['value'] == 7
-    assert result.output_data['sources'][0]['query_scope'] == {'active_appnames': ['A', 'B']}
+    assert result.output_data['sources'] is None
     assert result.exit_code == 0 and result.error_code == ''
     assert result.started_at <= result.ended_at and result.duration_ms >= 0
 
@@ -84,7 +83,7 @@ def test_script_failures_are_repairable(tmp_path, code, error):
     assert result.error_code == error
     assert result.escalation_context['script_id'] == 'collect'
     assert result.escalation_context['inputs'] == {'task': 'sample'}
-    assert result.escalation_context['data_sources'][0]['query_scope']['active_appnames'] == ['A', 'B']
+    assert 'data_sources' not in result.escalation_context
     assert result.escalation_context['error_code'] == error
     assert result.escalation_context['exit_code'] == result.exit_code
     assert result.escalation_context['stderr_preview'] == result.stderr_preview
@@ -276,10 +275,8 @@ def test_run_store_round_trip_filtering_and_defaults(tmp_path):
     assert WorkflowRunRecord('r3', 'w', 'a', 'm', 'pending', 0, 0, 0).inputs == {}
 
 
-# LLM: 单次源覆盖只改变子进程输入，不得改写 script.json。
-# 函数用途: 验证覆盖与数据源热更新独立于脚本代码。
-def test_source_override_is_ephemeral_and_nested_descriptor_supported(tmp_path, monkeypatch):
-    folder = script(tmp_path, 'import os,json; print(json.dumps({"value": json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])}))')
+def test_legacy_nested_descriptor_is_inert(tmp_path, monkeypatch):
+    folder = script(tmp_path, 'import os,json; print(json.dumps({"value": os.environ.get("MY_AGENT_DATA_SOURCES_JSON")}))')
     original = json.loads((folder / 'script.json').read_text())
     runtime = {key: original.pop(key) for key in ('entrypoint', 'interpreter', 'timeout_seconds')}
     from agent_py_agent.agent.assets.script_store import ScriptStore
@@ -287,8 +284,7 @@ def test_source_override_is_ephemeral_and_nested_descriptor_supported(tmp_path, 
     monkeypatch.setattr(ScriptStore, 'get_script', lambda *args: None)
     before = (folder / 'meta.json').read_bytes()
     runner = ScriptRunner(tmp_path)
-    assert runner.run_script('collect', override_data_sources={'active_appnames': ['C']}).output_data['value'] == {'active_appnames': ['C']}
-    assert runner.run_script('collect').output_data['value'][0]['query_scope'] == {'active_appnames': ['A', 'B']}
+    assert runner.run_script('collect').output_data['value'] is None
     assert (folder / 'meta.json').read_bytes() == before
 
 

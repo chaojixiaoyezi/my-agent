@@ -1125,30 +1125,6 @@ def test_harvest_failure_rolls_back_whole_attempt(tmp_path, monkeypatch, phase):
     assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
 
 
-# LLM: 数据源清理真实执行后注入明确失败，不能因已暂存就发布成功。
-# 函数用途: 验证scratch退出失败会删除已有暂存。
-@pytest.mark.parametrize('policy', ['fail', 'skip', 'escalate_to_agent'])
-def test_datasource_cleanup_failure_discards_staged_files(tmp_path, monkeypatch, policy):
-    home, _, engine = setup(tmp_path, code())
-    close = runner_module.ScriptDatasourceRuntime.close
-
-    # LLM: 先运行真实清理，再抛明确错误，不伪造资源已关闭的事实。
-    # 函数用途: 固定数据源清理失败的归档硬失败出口。
-    def fail_close(runtime):
-        close(runtime)
-        raise OSError('simulated cleanup error')
-
-    monkeypatch.setattr(runner_module.ScriptDatasourceRuntime, 'close', fail_close)
-    flow, repairs = definition(), []
-    flow['steps'][0]['on_error'] = policy
-    engine.escalation_handler = lambda *args: repairs.append(1) or {'value': 7}
-    run = engine.run_workflow(flow)
-    assert run.status == 'failed' and run.steps[0].status == 'failed'
-    assert run.steps[0].error_code == 'SCRIPT_RUN_OUT_HARVEST_FAILED'
-    assert repairs == [] and not run.steps[0].output_artifacts
-    assert not list((home / 'data' / 'workflow_runs' / run.workflow_run_id).glob('artifacts/produce/*'))
-
-
 # LLM: 100次都经过真实脚本、复制、rename与RunStore；先预热解释器及摘要缓存，再比较同一FD观察点。
 # 函数用途: 固定批量归档无文件描述符泄漏。
 def test_hundred_harvested_runs_have_zero_fd_delta(tmp_path, record_property):
@@ -1463,12 +1439,11 @@ def test_workflow_preserves_publish_cause_and_rollback_diagnostics(tmp_path, mon
 @pytest.mark.parametrize('phase,path_role', [
     ('run_out_prepare', 'run_out_dir'),
     ('manifest_read', 'run_out_dir'),
-    ('data_source_close', 'datasource_manifest'),
     ('scratch_cleanup', 'staging_root'),
 ])
 def test_archive_missing_leaf_reports_safe_exact_phase(tmp_path, monkeypatch, phase, path_role):
     """同一errno须定位到宿主实际阶段；不回显路径，也不把执行后故障说成未启动。"""
-    from agent_py_agent.agent.workflows import datasource_runtime, run_artifacts
+    from agent_py_agent.agent.workflows import run_artifacts
 
     home, _, engine = setup(tmp_path, 'import json\nprint(json.dumps({"value":7}))')
     WorkflowStore(home).save_workflow(definition())
@@ -1490,14 +1465,6 @@ def test_archive_missing_leaf_reports_safe_exact_phase(tmp_path, monkeypatch, ph
             raise missing()
 
         monkeypatch.setattr(run_artifacts, '_manifest', manifest)
-    elif phase == 'data_source_close':
-        original = datasource_runtime.ScriptDatasourceRuntime.close
-
-        def close(runtime):
-            original(runtime)
-            raise missing()
-
-        monkeypatch.setattr(datasource_runtime.ScriptDatasourceRuntime, 'close', close)
     else:
         original = runner_module.shutil.rmtree
 

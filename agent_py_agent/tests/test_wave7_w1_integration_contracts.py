@@ -228,13 +228,12 @@ def test_holistic_gateway_identity_resolve_and_public_pack_and_fork_preferences(
 
 
 # LLM: 只调整临时宿主根；真实资产验证、人格保护、投递与四类载体的全部业务断言保持不变。
-# 函数用途: 在非重映射根下验证 IM 出站接线和四类资产的自主晋升闭环。
-def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_root):
+# 函数用途: 在非重映射根下验证 四类资产的自主晋升闭环。
+def test_holistic_four_carrier_autonomous_promotion(asset_root):
     from types import SimpleNamespace
 
     import pytest
 
-    from agent_py_agent.agent.agent_core.self_map_bootstrap import register_self_map
     from agent_py_agent.agent.capability.asset_promotion import (
         bind_promotion_host,
         promote_verified_asset,
@@ -252,51 +251,6 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
 
     home = ensure_my_agent_home(asset_root / 'home')
     owner_home = home.owner_home_dir
-    sent_messages = []
-    state = {'mode': 'active'}
-
-    class FakeDelivery:
-        registry = SimpleNamespace(
-            capabilities_for=lambda _p: SimpleNamespace(proactive=state['mode'] != 'no_channel')
-        )
-
-        def deliver(self, ctx, env):
-            if state['mode'] == 'error':
-                raise RuntimeError('channel down')
-            sent_messages.append((ctx.channel, ctx.target, env.content))
-            return SimpleNamespace(delivery_status='sent')
-
-    registered = {}
-    agent = SimpleNamespace(
-        tools=SimpleNamespace(owner_type='user', register=lambda t: registered.setdefault(type(t).__name__, t),
-            _construction_params=SimpleNamespace(file_source_resolver=None)),
-        home_paths=SimpleNamespace(
-            owner_home_dir=owner_home, owner_provider='feishu', owner_kind='user', owner_id='providers/feishu/users/ou_1',
-            root=home.root,
-        ),
-        config=SimpleNamespace(enable_self_map=False, my_agent_owner_id='ou_1'),
-        effective_workspace_root=owner_home,
-        current_skill_snapshot=lambda: None,
-        delivery_service=FakeDelivery(),
-    )
-    register_self_map(agent)
-    scripts_tool = registered['ScriptsTool']
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.tests.test_wave7_broker_workflow_identity import file_source
-
-    empty_src = file_source(owner_home, 'empty', content='')
-    ScriptStore(owner_home).save_script(
-        AssetDescriptor(id='miss', kind='script', name='缺源脚本', data_sources=(empty_src,)),
-        'print("{}")',
-    )
-    run_active = scripts_tool.execute({'action': 'run', 'script_id': 'miss'})
-    assert not run_active.ok and len(sent_messages) == 1
-    state['mode'] = 'no_channel'
-    assert not scripts_tool.execute({'action': 'run', 'script_id': 'miss'}).ok and len(sent_messages) == 1
-    state['mode'] = 'error'
-    assert not scripts_tool.execute({'action': 'run', 'script_id': 'miss'}).ok and len(sent_messages) == 1
-
     with pytest.raises(SkillLearningGateError):
         promote_verified_asset(owner_home, {'kind': 'skill', 'name': 'AGENTS.md', 'description': '禁止', 'body': BODY})
 

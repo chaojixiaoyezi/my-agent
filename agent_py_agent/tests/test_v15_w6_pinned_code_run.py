@@ -5,13 +5,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, result
 
 from agent_py_agent.agent.assets.descriptor import (
     AccessTarget,
     AssetDescriptor,
     CredentialBindingRef,
-    DataSourceSpec,
 )
 from agent_py_agent.agent.assets.revision_history import (
     blob_get,
@@ -30,6 +28,20 @@ print(json.dumps({"value":1,"stage":os.getcwd(),"source_report":{
 '''
 
 
+def result(*, error_code=''):
+    from agent_py_agent.agent.workflows.models import ScriptExecutionResult
+    return ScriptExecutionResult('probe', not error_code, int(bool(error_code)), 1.0, 0.0, 0.001, {}, '', '', error_code)
+
+
+class CountingRunner:
+    def __init__(self, results):
+        self.results, self.calls = results, []
+
+    def run_script(self, script_id, inputs=None, *, timeout_seconds=None, network_access=None, record_summary=True):
+        self.calls.append(script_id)
+        return self.results[len(self.calls) - 1]
+
+
 class CountingLocalRunner(script_runner.ScriptRunner):
     """每次计数都委托原 runner 执行真实、受沙箱隔离的本地进程。"""
 
@@ -41,13 +53,13 @@ class CountingLocalRunner(script_runner.ScriptRunner):
 
     # LLM: 观察已绑定的真实Store快照，所有调用仍原样交给父类，无结果字典替身。
     # 函数用途: 计数并记录真实子进程使用的版本及重试许可。
-    def run_script(self, script_id, inputs=None, *, timeout_seconds=None, override_data_sources=None,
+    def run_script(self, script_id, inputs=None, *, timeout_seconds=None,
                    network_access=None, record_summary=True):
         self.calls.append({'record': ScriptStore(self.owner_home).get_script(script_id),
             'history': runtime.script_history_record(self.owner_home, script_id, self.workspace_root),
             'record_summary': record_summary})
         value = super().run_script(script_id, inputs, timeout_seconds=timeout_seconds,
-            override_data_sources=override_data_sources, network_access=network_access, record_summary=record_summary)
+            network_access=network_access, record_summary=record_summary)
         self.results.append(value)
         return value
 
@@ -58,14 +70,14 @@ def save_transient_version(home, *, idempotent):
     descriptor = AssetDescriptor('probe', 'script', '本地瞬态报告',
         access_targets=(AccessTarget('local', 'file', 'result.json', extra={'read_only': False}),),
         metadata={'retry_policy': {'idempotent': idempotent}})
-    # 同一预算覆盖三次实际沙箱进程启动；这里断言的是重试许可和次数。
+    # 同一预算覆盖真实沙箱启动，来源报告不触发重放。
     return ScriptStore(home).save_script(descriptor, TRANSIENT_CODE, timeout_seconds=30)
 
 
 # LLM: 编号pin必须点读完整历史；相同代码不允许复用当前重试策略，当前收窄也不能被历史放宽。
 # 函数用途: 用真实runner对照编号来源和三种历史/当前策略交集。
-@pytest.mark.parametrize('old_policy,current_policy,expected_calls', [(False, True, 1), (True, False, 1), (True, True, 3)])
-def test_numbered_equal_code_pin_keeps_policy_intersection(tmp_path, old_policy, current_policy, expected_calls):
+@pytest.mark.parametrize('old_policy,current_policy', [(False, True), (True, False), (True, True)])
+def test_numbered_equal_code_pin_keeps_policy_intersection(tmp_path, old_policy, current_policy):
     first = save_transient_version(tmp_path, idempotent=old_policy)
     history = get_version(tmp_path, 'script', 'probe', 1)
     save_transient_version(tmp_path, idempotent=current_policy)
@@ -73,29 +85,27 @@ def test_numbered_equal_code_pin_keeps_policy_intersection(tmp_path, old_policy,
     value = runtime.run_bound_script(tmp_path, 'probe', runner=runner,
         expected_script_pin={**pin(first), 'version': 1, 'execution_definition_ref': history['execution_definition_ref']})
     assert value.ok, (value.error_code, value.stderr_preview)
-    assert len(runner.calls) == expected_calls
+    assert len(runner.calls) == 1
     assert all(call['history']['version'] == 1 for call in runner.calls)
     assert value.source_check['pin_resolution']['version'] == 1
-    assert len(value.source_check['query_health']['retries']) == expected_calls - 1
     assert all(call['record']['metadata']['retry_policy']['idempotent'] is (old_policy and current_policy)
                for call in runner.calls)
     assert not list((tmp_path / 'tmp/script_exec').iterdir())
 
 
 # LLM: 旧无编号pin只在同存储revision时保留当前重试许可；未知来源仍允许首次执行但不得借新许可。
-# 函数用途: 用真实进程验证legacy保守收窄与当前直接执行没有被一刀切禁重试。
-@pytest.mark.parametrize('selection,expected_calls', [('legacy', 1), ('current', 3), ('unselected', 3)])
-def test_equal_code_legacy_and_current_retry_controls(tmp_path, selection, expected_calls):
+# 函数用途: 用真实进程验证legacy保守收窄与当前直接执行均只启动一次。
+@pytest.mark.parametrize('selection', ['legacy', 'current', 'unselected'])
+def test_equal_code_legacy_and_current_retry_controls(tmp_path, selection):
     first = save_transient_version(tmp_path, idempotent=False)
     current = save_transient_version(tmp_path, idempotent=True)
     expected = pin(first) if selection == 'legacy' else pin(current) if selection == 'current' else None
     runner = CountingLocalRunner(tmp_path)
     value = runtime.run_bound_script(tmp_path, 'probe', runner=runner, expected_script_pin=expected)
     assert value.ok, (value.error_code, value.stderr_preview)
-    assert len(runner.calls) == expected_calls
+    assert len(runner.calls) == 1
     assert all(call['history'] is None for call in runner.calls)
     assert value.source_check['pin_resolution'] == {'mode': 'current'}
-    assert len(value.source_check['query_health']['retries']) == expected_calls - 1
 
 
 # LLM: pin只取宿主已读取的代码身份，不从版本号或说明文本决定正文。
@@ -257,21 +267,13 @@ print(json.dumps({{'loader': os.environ.get('LD_LIBRARY_PATH'), 'outside_denied'
 
 
 # LLM: 历史权限与当前权限取交集；空目标交集不能触发旧runner的默认联网。
-# 函数用途: 验证目标、凭据和源访问级别不扩大。
+# 函数用途: 验证目标和凭据范围不扩大。
 def test_history_intersects_current_permission_contract(tmp_path):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    for identity in ('events-a', 'events-b', 'events-c'):
-        DatasourceStore(tmp_path).save_datasource({'datasource_id': identity, 'kind': 'custom', 'title': identity})
     old = AssetDescriptor('probe', 'script', '旧范围',
         access_targets=(AccessTarget('api', 'http', 'https://example.invalid', method='GET'),),
-        data_sources=(DataSourceSpec('events-a', 'custom', query_scope={'access': 'read_write'}),
-                      DataSourceSpec('events-b', 'custom')),
         credential_refs=(CredentialBindingRef('cref-old'), CredentialBindingRef('cref-shared')))
     current = AssetDescriptor('probe', 'script', '新范围',
         access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),),
-        data_sources=(DataSourceSpec('events-a', 'custom', query_scope={'access': 'read'}),
-                      DataSourceSpec('events-c', 'custom')),
         credential_refs=(CredentialBindingRef('cref-new'), CredentialBindingRef('cref-shared')))
     _, first, _ = versions(tmp_path, old=old, current=current)
     captured = []
@@ -279,11 +281,11 @@ def test_history_intersects_current_permission_contract(tmp_path):
     class CaptureRunner(CountingRunner):
         # LLM: 读取真正绑定到原ScriptStore的执行快照，不从传入pin自造结果。
         # 函数用途: 观察宿主实际下发的最小执行合同。
-        def run_script(self, script_id, inputs=None, *, timeout_seconds=None, override_data_sources=None,
+        def run_script(self, script_id, inputs=None, *, timeout_seconds=None,
                        network_access=None, record_summary=True):
             captured.append((ScriptStore(tmp_path).get_script(script_id), network_access))
             return super().run_script(script_id, inputs, timeout_seconds=timeout_seconds,
-                override_data_sources=override_data_sources, network_access=network_access, record_summary=record_summary)
+                network_access=network_access, record_summary=record_summary)
 
     value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin(first),
         runner=CaptureRunner([result()]))
@@ -291,7 +293,6 @@ def test_history_intersects_current_permission_contract(tmp_path):
     record, network = captured[0]
     assert network is False and record['access_targets'] == []
     assert [row['credential_ref'] for row in record['credential_refs']] == ['cref-shared']
-    assert [(row['source_id'], row['query_scope']['access']) for row in record['data_sources']] == [('events-a', 'read')]
 
 
 # LLM: 原runner的异常清理必须覆盖materialize创建的整个父目录。
@@ -328,30 +329,6 @@ def test_history_cannot_borrow_current_idempotent_policy(tmp_path, monkeypatch):
     assert len(runner.calls) == 1
 
 
-# LLM: 原SDK拒绝的冲突/未知权限不能在历史合并时被洗成有效授权。
-# 函数用途: 用真实历史接缝验证非法权限快照零执行且失败关闭。
-@pytest.mark.parametrize('rows', [
-    [{'source_id': 'events-a', 'id': 'other', 'access': 'read_write'}],
-    [{'id': 'events-a', 'access': 'bogus'}],
-    [{'id': 'events-a', 'access': 'read_write', 'query_scope': {'access': 'read'}}],
-    [{'id': 'events-a', 'access': 'read'}, {'id': 'events-a', 'access': 'read_write'}],
-    [{'id': 'events-a', 'access': 'read', 'query_scope': None}],
-])
-def test_invalid_history_permissions_are_not_laundered(tmp_path, rows):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    DatasourceStore(tmp_path).save_datasource({'datasource_id': 'events-a', 'kind': 'custom', 'title': 'events'})
-    descriptor = AssetDescriptor('probe', 'script', '授权查询', data_sources=(
-        DataSourceSpec('events-a', 'custom', query_scope={'access': 'read_write'}),))
-    _, first, _ = versions(tmp_path, old=descriptor)
-    record_version(tmp_path, 'script', 'probe', payload={**first, 'access_contract': {'data_sources': rows}},
-        code=first['code'].encode())
-    runner = CountingRunner([result()])
-    value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin(first), runner=runner)
-    assert not value.ok and value.error_code == 'SCRIPT_REVISION_DRIFT'
-    assert value.source_check['pin_resolution']['mode'] == 'missing' and not runner.calls
-
-
 # LLM: W1已把坏metadata归一为空；接缝不能借当前True补充历史幂等承诺，纯投影也须容错。
 # 函数用途: 核实真实W1归一事实并验证坏类型不抛异常、不获得自动重试。
 @pytest.mark.parametrize('bad_metadata', [None, ['invalid'], 'invalid'])
@@ -370,92 +347,3 @@ def test_malformed_historical_metadata_does_not_authorize_retry(tmp_path, bad_me
     value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin(first), runner=runner)
     assert not value.ok and value.error_code == 'ECONNRESET' and len(runner.calls) == 1
     assert value.source_check['pin_resolution']['mode'] == 'history'
-
-
-# LLM: 当前可写、历史只读时必须改的是query_scope.access，不能制造SDK双层冲突。
-# 函数用途: 用真实本地子进程证明反向权限收窄仍能执行且SDK仅获得read。
-def test_history_narrowing_to_read_stays_valid_for_sdk(tmp_path):
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    DatasourceStore(tmp_path).save_datasource({'datasource_id': 'events-a', 'kind': 'custom', 'title': 'events'})
-    targets = (AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),)
-    old = AssetDescriptor('probe', 'script', '历史只读', access_targets=targets,
-        data_sources=(DataSourceSpec('events-a', 'custom', query_scope={'access': 'read'}),))
-    current = AssetDescriptor('probe', 'script', '当前可写', access_targets=targets,
-        data_sources=(DataSourceSpec('events-a', 'custom', query_scope={'access': 'read_write'}),))
-    code = '''import json
-from agent_py_agent.agent.workflows.datasource_runtime import current_datasource_bindings
-print(json.dumps({"version":1,"access":current_datasource_bindings()["events-a"]["access"]}))
-'''
-    _, first, _ = versions(tmp_path, old=old, current=current, code=code)
-    value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin(first),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True, restrict_to_roots=True))
-    assert value.ok, value.stderr_preview
-    assert value.output_data == {'version': 1, 'access': 'read'}
-    assert value.source_check['pin_resolution']['mode'] == 'history'
-
-
-@pytest.mark.skipif(sys.platform != 'linux', reason='Linux bwrap directory FD contract')
-def test_linux_sandbox_sdk_reads_only_current_verified_directory_handles(tmp_path):
-    import sqlite3
-    from contextlib import closing
-
-    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
-
-    database = tmp_path / 'orders.sqlite'
-    with closing(sqlite3.connect(database)) as connection:
-        connection.executescript("CREATE TABLE orders(value TEXT); INSERT INTO orders VALUES('real-row');")
-    DatasourceStore(tmp_path).save_datasource({'datasource_id': 'orders', 'kind': 'sqlite', 'title': '订单',
-        'database_path': str(database), 'allowed_tables': ['orders']})
-    descriptor = AssetDescriptor('probe', 'script', '签名授权只读查询',
-        access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),),
-        data_sources=(DataSourceSpec('orders', 'sqlite', query_scope={'access': 'read'}),))
-    code = '''import json, os
-from pathlib import Path
-from agent_py_agent.runtime_sdk import get_datasource, query_sql
-
-def refuses(operation):
-    try:
-        operation()
-    except OSError:
-        return True
-    return False
-
-out = {'read_only': get_datasource('orders').read_only,
-       'rows': query_sql('orders', 'SELECT value FROM orders')}
-if not Path('/proc/self/fd').is_dir():
-    directory = Path('test-directory')
-    directory.mkdir()
-    (directory / 'regular').write_text('old')
-    (directory / 'linked').symlink_to('regular')
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    unknown = os.dup(fd)
-    try:
-        read = lambda item, parent: os.stat(item, dir_fd=parent, follow_symlinks=False)
-        assert read('regular', fd).st_size == 3
-        assert refuses(lambda: read('regular', unknown))
-        assert refuses(lambda: read('../test-directory/regular', fd))
-        assert refuses(lambda: os.open('linked', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd))
-        assert refuses(lambda: os.open('regular', os.O_WRONLY | os.O_NOFOLLOW, dir_fd=fd))
-        directory.rename('original-directory')
-        directory.mkdir()
-        (directory / 'regular').write_text('replacement')
-        slot = os.open(directory / 'regular', os.O_RDONLY)
-        os.close(slot)
-        for _ in range(3):
-            assert refuses(lambda: read('regular', fd))
-        reopened = os.open(directory / 'regular', os.O_RDONLY)
-        try:
-            assert reopened == slot
-        finally:
-            os.close(reopened)
-    finally:
-        os.close(unknown)
-        os.close(fd)
-print(json.dumps(out))
-'''
-    _, first, _ = versions(tmp_path, old=descriptor, code=code)
-    runner = script_runner.ScriptRunner(tmp_path, use_sandbox=True, restrict_to_roots=True)
-    value = runtime.run_bound_script(tmp_path, 'probe', expected_script_pin=pin(first), runner=runner)
-    assert value.ok, (value.error_code, value.stderr_preview)
-    assert value.output_data == {'read_only': True, 'rows': [{'value': 'real-row'}]}
