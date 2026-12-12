@@ -370,6 +370,8 @@ def _direct_parent_tool_grants(
             parent_task = manager.load(parent_run_id)
         except (FileNotFoundError, TypeError, ValueError):
             parent_task = None
+        except OSError:
+            return [], "parent_run_execution_context", "PARENT_TOOL_SNAPSHOT_UNAVAILABLE"
     if parent_task is not None:
         try:
             parent_context = manager.runner_context.build_execution_context(parent_run_id)

@@ -202,9 +202,8 @@ def _notify_parent(agent, child, record, settlement):
     manager = agent.subagents
     authority = direct_parent_tool_authority(agent, child, requested_capability_tool_names(record))
     nested = has_persisted_subagent_parent(manager.load, child)
-    if authority.unavailable_tools or settlement.reason_code in {
-        "PARENT_TOOL_UNAVAILABLE", "PARENT_WRITE_LIMIT", "OWNER_CONFIRMATION_REQUIRED",
-    }:
+    if (authority.unavailable_tools or settlement.escalation_target == "parent_of_parent"
+            or settlement.reason_code in {"PARENT_TOOL_UNAVAILABLE", "OWNER_CONFIRMATION_REQUIRED"}):
         onward = nested and settlement.reason_code != "OWNER_CONFIRMATION_REQUIRED"
         target = "parent_of_parent" if onward else "owner"
         step = ("请直属父级先用 capability_request 向上级申请缺少的范围，获批后再裁决。"

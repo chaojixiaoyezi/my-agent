@@ -717,3 +717,186 @@ def test_gate_refusal_gives_actual_next_step(tmp_path, bind_test_subagent_run, t
     body, _ = _ask(agent, child, target, bind_test_subagent_run)
     assert body["status"] == "OPEN" and body["reason_code"] == code
     assert step in body["message"]
+
+
+@pytest.mark.parametrize("channel", ["feishu", "local"])
+@pytest.mark.parametrize("suffix", ["", "out", "work/agents/other"])
+def test_explicit_business_scope(tmp_path, channel, suffix):
+    from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
+    from agent_py_agent.agent.agent_core.tool_runtime_ledger import (
+        write_boundary_with_runtime_ledger,
+    )
+    from agent_py_agent.agent.core import ResolveCapabilityRequestsTool
+    from agent_py_agent.agent.tooling.write_boundary import validate_write_boundary
+
+    agent, _ = _host(tmp_path, channel)
+    manager = agent.subagents
+    child = _workspace_child(agent)
+    owner = agent.home_paths.owner_home_dir
+    root = owner / "tasks" / "2026-12-12" / "report"
+    target = root / suffix
+    target.mkdir(parents=True)
+    req = manager.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+        problem="写报告", needed_capability="write_file", requested_tools=["write_file"], path_scope=[str(target)]))
+    assert not auto_grant_open_requests(manager, child.id, registry=agent.tools)
+    result = ResolveCapabilityRequestsTool(agent).execute(
+        dict(run_id=child.id, request_id=req.id, decision="grant", reason="写入报告"))
+    if suffix == "work/agents/other":
+        assert not result.ok
+        error = json.loads(result.output)["errors"][0]["error"]
+        assert "未自动授权" not in error and "代理" in error and "请" in error
+        assert not manager.load(child.id).capability_grants
+        return
+    assert result.ok, result.output
+    context = manager.runner_context.build_execution_context(child.id)
+    assert str(target) in context.write_boundary["capability_write_roots"]
+    params = ToolLoopExecuteParams(user_prompt="整理", memories=[], runtime_injections=[], prompt_files=[],
+        tool_catalog_section="", tool_recommendations_section="", tool_context=[], effective_on_chunk=None,
+        allowed_tools=context.allowed_tools, write_boundary=context.write_boundary,
+        task_attributes={"agent_run_workspace_dir": child.agent_run_workspace_dir}, context_scope="task_local",
+        request_id="request", run_id=child.id, task_id=child.root_id, one_shot_tool_calls=set(), executed_tools=[],
+        archive_tool_calls=[], tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=child.id))
+    boundary = write_boundary_with_runtime_ledger(agent, params, for_tool_dispatch=True)
+
+    def blocked(path):
+        return validate_write_boundary("write_file", {"path": str(path), "content": "x"},
+            workspace_root=Path(boundary.get("execution_cwd") or owner),
+            workspace_roots=[Path(r) for r in boundary.get("execution_workspace_roots", [])],
+            owner_scope_root=str(owner), write_boundary=boundary)
+
+    assert not blocked(target / "result.txt")
+    assert blocked(root / "work/agents/other/canonical_state.json")
+
+
+@pytest.mark.parametrize("channel", ["feishu", "local"])
+@pytest.mark.parametrize("fault", ["policy", "parent"])
+def test_transient_grant_recheck(tmp_path, bind_test_subagent_run, monkeypatch, channel, fault):
+    from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
+    from agent_py_agent.agent.agent_core.runtime.capability_refresh import (
+        refresh_subagent_capabilities,
+    )
+    from agent_py_agent.agent.settings import owner_permission_config
+
+    agent, target = _host(tmp_path, channel)
+    manager = agent.subagents
+    parent = manager.create_run(goal="汇总", thought="等待", plan=["核对"], allowed_tools=["write_file"],
+                                extra_write_roots=[str(target)])
+    child = _child(agent, parent.id)
+    payload, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert payload["status"] == "GRANTED"
+
+    def start(task):
+        task.status = "RUNNING"
+        task.runner_active_attempt_id = "active"
+
+    manager.mutate(child.id, start)
+    bind_test_subagent_run(agent, child.id, attempt_id="active")
+    params = ToolLoopExecuteParams(user_prompt="核对", memories=[], runtime_injections=[], prompt_files=[],
+        tool_catalog_section="", tool_recommendations_section="", tool_context=[], effective_on_chunk=None,
+        allowed_tools=["read_file"], write_boundary={}, task_attributes={}, request_id="request", run_id=child.id,
+        task_id=child.root_id, one_shot_tool_calls=set(), executed_tools=[], archive_tool_calls=[], attempt_id="active",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(allowed_tools=["read_file"], run_id=child.id))
+    live = refresh_subagent_capabilities(agent, params)
+    load = manager.load
+    before = load(child.id)
+
+    def fail_read(key, *args, **kwargs):
+        if fault == "policy" or key == parent.id:
+            raise OSError("暂时无法读取")
+        return load(key, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if fault == "policy":
+            patch.setattr(owner_permission_config, "read_owner_tool_policy", fail_read)
+        else:
+            patch.setattr(manager, "load", fail_read)
+        checked = refresh_subagent_capabilities(agent, live, tool_name="write_file")
+        assert "write_file" not in checked.tool_runtime_snapshot.available_tool_names
+        assert str(target) not in checked.write_boundary["capability_write_roots"]
+        assert load(child.id).state_revision == before.state_revision
+        assert all("已失效" not in reason for name, _, reason in checked.tool_runtime_snapshot.unavailable_tools
+                   if name == "write_file")
+        result = CapabilityRequestTool(agent).execute({
+            "problem": "生成报告", "requested_tools": ["write_file"], "path_scope": [str(target)]})
+        assert json.loads(result.output)["request_id"] == payload["request_id"]
+    after = load(child.id)
+    assert after.capability_grants == before.capability_grants and after.capability_requests == before.capability_requests
+    restored = refresh_subagent_capabilities(agent, checked, tool_name="write_file")
+    assert "write_file" in restored.tool_runtime_snapshot.available_tool_names
+    assert str(target) in restored.write_boundary["capability_write_roots"]
+
+
+@pytest.mark.parametrize("change", ["parent", "snapshot", "read_error"])
+def test_review_reoffers_newly_eligible(tmp_path, monkeypatch, bind_test_subagent_run, change):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime.guidance import review_pending_capabilities
+    from agent_py_agent.agent.conversation import auxiliary_model_call
+
+    agent, target = _host(tmp_path)
+    manager = agent.subagents
+    base = ["read_file", "resolve_capability_requests"]
+    full = [*base, "write_file"]
+    parent = manager.create_run(goal="汇总", thought="等待", plan=["核对"],
+        allowed_tools=base if change == "parent" else full, extra_write_roots=[str(target)])
+    child = _child(agent, parent.id)
+    out = CapabilityRequestTool(agent).execute(dict(run_id=child.id, problem="核对",
+        requested_tools=["write_file"], path_scope=[str(target)], risk_level="high"))
+    assert json.loads(out.output)["status"] == "OPEN"
+    bind_test_subagent_run(agent, parent.id)
+    calls = []
+
+    def defer(request):
+        calls.append(request)
+        return SimpleNamespace(text='{"decisions":[{"index":0,"decision":"defer","reason":"待定"}]}')
+
+    monkeypatch.setattr(auxiliary_model_call, "generate_auxiliary_model_response", defer)
+    params = SimpleNamespace(request_id=parent.id, run_id=parent.id, task_id=parent.id, context_scope="task_local",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=parent.id,
+            allowed_tools=base if change == "snapshot" else full, wait_for_mcp=False),
+        task_attributes=parent.attributes, live_archive_state={}, tool_context=[])
+    with monkeypatch.context() as patch:
+        if change == "read_error":
+            original = manager.runner_context.build_execution_context
+
+            def unavailable(run_id, **kwargs):
+                if run_id == parent.id:
+                    raise OSError("暂时无法读取")
+                return original(run_id, **kwargs)
+
+            patch.setattr(manager.runner_context, "build_execution_context", unavailable)
+        review_pending_capabilities(agent, params)
+    assert not calls
+    if change == "parent":
+        req = manager.lifecycle.record_capability_request(parent.id, RecordCapabilityRequestParams(
+            problem="汇总", needed_capability="write_file", requested_tools=["write_file"]))
+        manager.lifecycle.record_capability_grant(parent.id, RecordCapabilityGrantParams(
+            request_id=req.id, tools=["write_file"], path_scope=[str(target)]))
+    elif change == "snapshot":
+        params.tool_runtime_snapshot = agent.tools.runtime_snapshot(run_id=parent.id, allowed_tools=full)
+    review_pending_capabilities(agent, params)
+    review_pending_capabilities(agent, params)
+    assert len(calls) == 1
+
+
+def test_unassigned_business_output_stays_with_direct_parent(tmp_path, bind_test_subagent_run):
+    agent, _ = _host(tmp_path)
+    child = _workspace_child(agent)
+    target = agent.home_paths.owner_home_dir / "tasks/2026-12-12/report/out"
+    body, _ = _ask(agent, child, target, bind_test_subagent_run)
+    assert body["status"] == "OPEN" and body["escalation_target"] == "parent"
+    assert "已分配" in body["message"] and "没有目标目录写权" not in body["message"]
+
+
+def test_explicit_assignment_cannot_include_other_agent_state(tmp_path):
+    from agent_py_agent.agent.core import ResolveCapabilityRequestsTool
+
+    agent, _ = _host(tmp_path)
+    target = agent.home_paths.owner_home_dir / "tasks/2026-12-12/report/work/agents/other"
+    child = _workspace_child(agent, delegation_constraints={"allowed_output_dirs": [str(target)]})
+    request = agent.subagents.lifecycle.record_capability_request(child.id, RecordCapabilityRequestParams(
+        problem="写报告", needed_capability="write_file", requested_tools=["write_file"], path_scope=[str(target)]))
+    result = ResolveCapabilityRequestsTool(agent).execute(
+        dict(run_id=child.id, request_id=request.id, decision="grant", reason="写报告"))
+    assert not result.ok and "代理运行状态" in result.output
+    assert not agent.subagents.load(child.id).capability_grants
