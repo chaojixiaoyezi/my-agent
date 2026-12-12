@@ -109,10 +109,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'SINGLE_AGENT_HANDOFF_NOT_NEEDED', 'contract', RecoveryAction.CHANGE_STRATEGY,
         '当前为单代理独立执行，无需跨代理交接。用 task_progress 管理待办，或直接执行目标任务。',
     ),
-    _state_change_strategy(
-        code="ANALYSIS_BLOCKED_NO_DATA",
-        hint="输入携带analysis_blocked，本次分析未派发；核对原查询健康与数据来源，修复数据后显式恢复，不换模型或把无数据当有效结论。",
-    ),
     _state_report_blocker(
         code="SOURCE_MISSING",
         hint="声明的数据来源缺失或不可取得；核对原来源记录和授权，不补造来源、把未知当零结果或越权扩大查询。",

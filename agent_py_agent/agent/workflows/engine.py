@@ -37,7 +37,7 @@ from ..assets.workflow_store import (
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.nofollow_fs import read_text_beneath, write_text_atomic_beneath
 from ..concurrency.interrupt import interrupt_shield, is_interrupted
-from .analysis_gate import apply_analysis_gate, isolation_params, query_health
+from .analysis_gate import isolation_params
 from .batching import (
     BatchContinuation,
     BatchDispatch,
@@ -720,7 +720,7 @@ class _WorkflowRunLifecycle:
     # LLM: 参数/补丁先完成无副作用验证，非阻塞读取原运行快照校验定义、授权与控制幂等；同键已完成回放走begin_control零写校验，
     #   在途控制指纹交dispatch复用原准入或拒绝并存异键控制，绝不在进入dispatch前争抢正在执行的运行锁。
     # 函数用途: 在独占锁或并发策略门内校验修复请求、去重同键控制并续跑工作流，保留成功前缀。
-    def resume_workflow_run(self, workflow_run_id, from_step_id=None, *, patched_step_output=None, updated_data_sources=None,
+    def resume_workflow_run(self, workflow_run_id, from_step_id=None, *, patched_step_output=None,
                             resolution_origin: Literal['user', 'agent', 'system'] | None = None, allow_script_drift: bool = False,
                             expected_revision=None, operation_key='', control_intent=None,
                             concurrency_policy='allow', queue_limit=8, queue_authority=None, queue_attestor=None):
@@ -728,7 +728,7 @@ class _WorkflowRunLifecycle:
             concurrency_policy = getattr(self, 'default_concurrency_policy', 'allow')
         if concurrency_policy not in ('allow', 'skip_if_running', 'queue'):
             return {'status': 'skipped', 'error_code': 'INVALID_CONCURRENCY_POLICY'}
-        options = dict(patched_step_output=payload(patched_step_output), updated_data_sources=payload(updated_data_sources),
+        options = dict(patched_step_output=payload(patched_step_output),
                        resolution_origin=resolution_origin, allow_script_drift=allow_script_drift,
                        expected_revision=expected_revision, operation_key=operation_key, control_intent=payload(control_intent))
         frozen = self.store._read(workflow_run_id, 'run.json')
@@ -739,7 +739,7 @@ class _WorkflowRunLifecycle:
         validate_definition_eligibility(definition)
         if frozen.get('status') == 'queued':
             # 初始队列的恢复不消费补丁和新控制键，且不能退到 allow。
-            if (from_step_id is not None or patched_step_output is not None or updated_data_sources is not None
+            if (from_step_id is not None or patched_step_output is not None
                     or allow_script_drift or resolution_origin is not None
                     or expected_revision is not None and expected_revision != frozen.get('revision', 0)):
                 raise ValueError('WORKFLOW_QUEUED_INITIAL_START_CANNOT_BE_REPLACED')
@@ -787,7 +787,7 @@ class _WorkflowRunLifecycle:
         intent = None
         if operation_key:
             intent = self._resume_control_intent(options['control_intent'], from_step_id, options['patched_step_output'],
-                options['updated_data_sources'], resolution_origin, allow_script_drift)
+                resolution_origin, allow_script_drift)
             intent_digest = hashlib.sha256(json.dumps(intent, sort_keys=True, ensure_ascii=False,
                                                       allow_nan=False).encode()).hexdigest()
             previous_op = (frozen.get('control_operations') or {}).get(operation_key)
@@ -818,16 +818,16 @@ class _WorkflowRunLifecycle:
     # LLM: 恢复意图是原控制账指纹的唯一形状；准入前回放、排队票据指纹与原执行器共用，避免两处漂移。
     # 函数用途: 由显式恢复选项构造begin_control使用的意图。
     @staticmethod
-    def _resume_control_intent(control_intent, from_step_id, patched_step_output, updated_data_sources,
+    def _resume_control_intent(control_intent, from_step_id, patched_step_output,
                                resolution_origin, allow_script_drift):
         return control_intent if control_intent is not None else {
             'from_step_id': from_step_id, 'patched_step_output': patched_step_output,
-            'updated_data_sources': updated_data_sources, 'resolution_origin': resolution_origin,
+            'updated_data_sources': None, 'resolution_origin': resolution_origin,
             'allow_script_drift': allow_script_drift}
 
     # LLM: 公共准入后只消费原run冻结定义、CAS和控制操作账，不从可编辑资产重建运行。
     # 函数用途: 在原运行排他锁内验证和执行一次显式恢复。
-    def _resume_workflow_run(self, workflow_run_id, from_step_id=None, *, patched_step_output=None, updated_data_sources=None,
+    def _resume_workflow_run(self, workflow_run_id, from_step_id=None, *, patched_step_output=None,
                             resolution_origin: Literal['user', 'agent', 'system'] | None = None, allow_script_drift: bool = False,
                             expected_revision=None, operation_key='', control_intent=None,
                             terminal_agent_reconciliation=False):
@@ -861,11 +861,11 @@ class _WorkflowRunLifecycle:
             if not proof_only and record.status not in ('cancelled', 'cancelling'):
                 cleanup, cleanup_admission = self._observe_resume_cleanup(record)
             if proof_only and any(option is not None for option in (
-                    from_step_id, patched_step_output, updated_data_sources)):
+                    from_step_id, patched_step_output)):
                 raise ValueError('WORKFLOW_AGENT_COMPLETION_HOST_ONLY')
             if operation_key:
                 intent = self._resume_control_intent(control_intent, from_step_id, patched_step_output,
-                                                     updated_data_sources, resolution_origin, allow_script_drift)
+                                                     resolution_origin, allow_script_drift)
                 replay, record = self.store.begin_control(workflow_run_id, action='resume', operation_key=operation_key,
                                                           expected_revision=expected_revision, intent=intent,
                                                           **({'terminal_agent_reconciliation': True} if proof_only else {}))
@@ -896,7 +896,7 @@ class _WorkflowRunLifecycle:
             if _requires_terminal_publication_resume(record):
                 # 不消费对账裁决或修复选项，冻结定义须与原步骤集一致；只沿原结算/发表链补发终态，不执行后缀。
                 if admission is not None or any(option is not None for option in (
-                        from_step_id, patched_step_output, updated_data_sources)):
+                        from_step_id, patched_step_output)):
                     raise ValueError('WORKFLOW_TERMINAL_PUBLICATION_ONLY')
                 if [(step.step_id, step.mode) for step in record.steps] != [
                         (spec['step_id'], spec['mode']) for spec in definition['steps']]:
@@ -921,7 +921,7 @@ class _WorkflowRunLifecycle:
                     'recommended_action': 'request_approval',
                     'recovery_hint': '原待审步骤尚未执行，不能用修复输出替代审核；请完成原候选的独立审核后恢复。'})
             if _requires_native_agent_resume(record):
-                if from_step_id is not None or patched_step_output is not None or updated_data_sources is not None:
+                if from_step_id is not None or patched_step_output is not None:
                     raise ValueError('WORKFLOW_AGENT_COMPLETION_HOST_ONLY')
                 if any(has_subworkflow_obligation(step) for step in record.steps) or _subworkflow_publication_pending(record):
                     result = self._resume_subworkflows(record, definition)
@@ -966,8 +966,6 @@ class _WorkflowRunLifecycle:
                 if start == len(ids):
                     raise ValueError('没有可注入修复输出的目标步骤')
                 repaired = self._patched_step(record.steps[start], definition['steps'][start], patched_step_output, resolution_origin)
-            if updated_data_sources is not None and not isinstance(updated_data_sources, (dict, list)):
-                raise ValueError('updated_data_sources必须为dict或list')
             blocked = self._resume_script_gate(
                 record,
                 definition,
@@ -977,10 +975,6 @@ class _WorkflowRunLifecycle:
             )
             if blocked is not None:
                 return blocked
-            if updated_data_sources is not None:
-                definition.setdefault('descriptor', {})['data_sources'] = payload(updated_data_sources)
-                definition['_override_data_sources'] = True
-                self._save_definition(record, definition)
             if start == len(ids) and record.status == 'succeeded':
                 return self.store.complete_control(workflow_run_id, operation_key) if operation_key else record
             if is_dag:
@@ -1532,7 +1526,7 @@ class _WorkflowRunLifecycle:
             'status': 'failed' if step.needs_repair or step.error_code else step.status,
             'error_code': step.error_code or 'WORKFLOW_PAUSED', 'error_message': step.error_message,
             'failed_at': datetime.fromtimestamp(step.ended_at or time.time(), timezone.utc).isoformat(),
-            'can_resume': True, 'resume_options': ['rerun_from_step', 'updated_data_sources', 'patched_step_output']})
+            'can_resume': True, 'resume_options': ['rerun_from_step', 'patched_step_output']})
 
     # LLM: 通知失败不覆盖已保存运行事实；只经当前Owner通知出口，不自行解析通道或发送认证。
     # 函数用途: 把具体断点交给IM账本及可用outbox。
@@ -2265,7 +2259,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         if record.mode in ('condition', 'condition_branch', 'script_transform', 'http_request', 'tool_call',
                            'subworkflow', 'approval_wait', 'notification'):
             if not run.ephemeral_debug and self._has_formal_step_executor(record.mode, spec):
-                context = AnalysisContext(outputs, run.inputs, record.input_snapshot, data_sources=self._sources(definition))
+                context = AnalysisContext(outputs, run.inputs, record.input_snapshot)
                 self._dispatch_formal_step(record, spec, outputs, definition, run, context)
                 return
             self._generic_debug_step(record, spec, outputs, definition, run)
@@ -2275,10 +2269,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if record.status not in ('succeeded', 'escalated_recovered') or record.mode in ('deterministic_script', 'script'):
                 return
             outputs = {**outputs, record.step_id: payload(record.output_snapshot)}
-        context = AnalysisContext(outputs, run.inputs, record.input_snapshot, data_sources=self._sources(definition),
+        context = AnalysisContext(outputs, run.inputs, record.input_snapshot,
                                   required_output_keys=analysis_required_output_keys(definition, spec, outputs))
-        if apply_analysis_gate(record, spec, run.steps):
-            return
         self._analysis_step(record, spec, context, run=run)
 
     # LLM: 批执行体不能竞争原run写锁；步骤副作用以WorkflowEffectPhase显式标记与控制阶段严格区分（FLAG-5），原账本由协调线程发表。
@@ -2347,13 +2339,6 @@ class WorkflowEngine(_WorkflowRunLifecycle):
 
         def persist():
             record.batches_summary = batch_summary(record.batches)
-            # 重算而非粘住旧阻断：恢复修好失败批后，旧健康也必须随账本更新。
-            healths = [health for row in record.batches if (health := query_health(row.get('query_health'))) is not None]
-            blocked = [health for health in healths if health['analysis_blocked'] is True]
-            if healths:
-                record.escalation_result['query_health'] = payload((blocked or healths)[0])
-            else:
-                record.escalation_result.pop('query_health', None)
             if coordinator_persist is not None:
                 coordinator_persist(record)
             elif not run.ephemeral_debug and not getattr(run, '_batch_worker', False):
@@ -2409,11 +2394,10 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         # LLM: 结果按index放回原槽，完成乱序不会改变聚合顺序；错误批绝不使用confirmed。
         # 函数用途: 发表单批结果并告诉调度器是否停止新增派发。
         def publish(index, child):
-            blocked = child.error_code == 'ANALYSIS_BLOCKED_NO_DATA'
-            status = 'blocked' if blocked else 'succeeded' if child.status in ('succeeded', 'escalated_recovered') else 'skipped' if child.status == 'skipped' else 'failed'
+            status = 'succeeded' if child.status in ('succeeded', 'escalated_recovered') else 'skipped' if child.status == 'skipped' else 'failed'
             record.batches[index].update(status=status, finished_at=child.ended_at, error_code=child.error_code,
-                analysis_blocked=blocked, output=payload(child.output_snapshot),
-                query_health=payload(child.escalation_result.get('query_health')), error_message=child.error_message,
+                output=payload(child.output_snapshot),
+                error_message=child.error_message,
                 output_dir=child.output_dir, output_artifacts=payload(child.output_artifacts))
             record.llm_involved = record.llm_involved or child.llm_involved
             if child.escalation_result.get('analysis_isolation_replaced') is True:
@@ -2556,11 +2540,10 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if descriptor.get('enabled', True) is False:
                 raise AssetDisabledError('skill', reference)
 
-    # LLM: 源/漂移门不变；冻结pin保留历史版本与策略来源，当前快照只作权限上限/一致性绑定；debug不写正式账。
+    # LLM: 漂移门不变；冻结pin保留历史版本与策略来源，当前快照只作权限上限/一致性绑定；debug不写正式账。
     # 函数用途: 沿原脚本链执行并保留成功/失败日志及调试合同，内存调试不写资产或运行账。
     def _script_step(self, record, spec, run, definition, *, record_summary=True):
-        sources = definition.get('descriptor', definition).get('data_sources')
-        options = {'override_data_sources': payload(sources)} if sources or definition.get('_override_data_sources') else {}
+        options = {}
         if not record_summary:
             options['options'] = {'record_summary': False}
         frozen = definition.get('_frozen_scripts', {}).get(spec['step_id'])
@@ -2617,8 +2600,6 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record.error_message = (result.escalation_context.get('error_message') or result.stderr_preview) if not result.ok else ''
         record.status = 'succeeded' if result.ok else 'failed'
         record.needs_repair = not result.ok
-        if isinstance(result.source_check, dict) and isinstance(result.source_check.get('query_health'), dict):
-            record.escalation_result['query_health'] = payload(result.source_check['query_health'])
         if result.error_code.startswith('SCRIPT_RUN_OUT_'):
             # 文件归档损失不能被skip或模型修复输出伪装成成功。
             diagnostic = result.escalation_context.get('execution_error')
@@ -2635,7 +2616,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                           ('condition_branch', 'dry_run', 'side_effects_blocked') if key in record.escalation_result}
         identity = {key: value for key, value in record.escalation_result.items()
                     if key in ('attempt_id', 'review_refs', 'effect_started', 'effect_state', 'effect_outcome',
-                               'script_execution', 'retry', 'retry_history', 'query_health', 'effect_settlement')}
+                               'script_execution', 'retry', 'retry_history', 'effect_settlement')}
         record.escalation_result = {**redact_sensitive_value(payload(result.escalation_context or {})), **identity}
         if not record_summary:
             record.escalation_result.update(debug_logs=debug_logs, **debug_metadata)
@@ -2643,8 +2624,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record.escalation_result['repair_guide'] = redact_sensitive_value({
             'failed_step_id': record.step_id, 'script_id': record.script_id, 'error_code': result.error_code,
             'io_contract': payload(result.escalation_context.get('io_contract', {})),
-            'resume_options': ['patched_step_output', 'updated_data_sources', 'rerun_from_step']})
-        hard_stop = result.error_code in {'SCRIPT_REVISION_DRIFT', 'DATASOURCE_MISSING', 'DATASOURCE_EMPTY'}
+            'resume_options': ['patched_step_output', 'rerun_from_step']})
+        hard_stop = result.error_code == 'SCRIPT_REVISION_DRIFT'
         if hard_stop:
             record.status = 'paused_for_resume' if policy == 'escalate_to_agent' else 'failed'
             return
@@ -2697,7 +2678,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             for item in details:
                 if item.get('enabled', True) is False:
                     raise AssetDisabledError('skill', str(item.get('id', '')))
-            context = AnalysisContext(context.prior_outputs, context.run_inputs, context.step_inputs, details, context.data_sources,
+            context = AnalysisContext(context.prior_outputs, context.run_inputs, context.step_inputs, details,
                                       run_params=isolation_params(spec, record),
                                       required_output_keys=getattr(context, 'required_output_keys', ()))
         except (LookupError, FileNotFoundError, ValueError) as exc:
@@ -2749,30 +2730,10 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             resolved = requested
         else:
             isolated = AnalysisContext(context.prior_outputs, context.run_inputs, context.step_inputs,
-                                       context.skill_details, context.data_sources)
+                                       context.skill_details)
             resolved = skill_sequence(self.skill_resolver(SimpleNamespace(**payload(spec)), isolated))
         missing = [item for item in requested if not any(item == actual or ':' not in item
                    and canonical_skill_name(actual) == item for actual in resolved)]
         if missing:
             raise FileNotFoundError('缺少必需Skill: ' + ', '.join(missing))
         return tuple(dict.fromkeys(resolved))
-
-    # LLM: 数据源来自冻结工作流显式配置或其脚本当前权威配置；禁止将不同形状悄悄覆盖。
-    # 函数用途: 给动态技能匹配提供完整的已配置数据源。
-    def _sources(self, definition):
-        descriptor = definition.get('descriptor', definition)
-        if descriptor.get('data_sources') or definition.get('_override_data_sources'):
-            return payload(descriptor['data_sources'])
-        merged = None
-        for script_id in dict.fromkeys(s.get('script_id') for s in definition['steps'] if s.get('script_id')):
-            metadata = self._script_metadata(script_id)
-            sources = metadata.get('data_sources', {})
-            if merged is None:
-                merged = payload(sources)
-            elif isinstance(merged, dict) and isinstance(sources, dict):
-                merged.update(payload(sources))
-            elif isinstance(merged, list) and isinstance(sources, list):
-                merged.extend(payload(sources))
-            else:
-                raise ValueError('数据源配置形状不一致')
-        return merged if merged is not None else {}

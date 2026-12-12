@@ -308,31 +308,6 @@ def test_r2_runtime_errors_obey_explicit_policy(tmp_path, policy):
     assert calls == ([] if policy == 'skip' else [True])
 
 
-# LLM: 默认分析依赖全部前序步骤；运行失败即便被skip也不得触发模型，暂停事实必须落盘。
-# 函数用途: 区分跳过故障与批准缺失数据分析，保留查询健康门的负向对照。
-def test_skipped_query_failure_still_blocks_dependent_analysis(tmp_path):
-    """skip只处理故障步骤，不能把未取得的数据交给模型分析。"""
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-
-    save_script(tmp_path, code='raise RuntimeError("broken")')
-    calls = []
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *_: calls.append(True) or {'done': True})
-    engine.runner = ScriptRunner(tmp_path, use_sandbox=False)
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), (
-        WorkflowStepSpec('collect', '采集', 'deterministic_script', script_id='collect', on_error='skip'),
-        WorkflowStepSpec('tail', '依赖失败数据', 'llm_skill_analysis')))
-    result = engine.run_workflow(definition.to_dict())
-    assert result.status == 'paused_for_resume' and calls == []
-    assert result.steps[0].status == 'skipped' and result.steps[0].error_code == 'SCRIPT_EXIT_NONZERO'
-    assert result.steps[0].escalation_result['query_health']['analysis_blocked'] is True
-    assert result.steps[1].error_code == 'ANALYSIS_BLOCKED_NO_DATA'
-    assert result.steps[1].llm_involved is False
-    assert result.breakpoint['step_id'] == 'tail'
-    persisted = engine.store.load_run(result.workflow_run_id)
-    assert persisted.steps[1].to_dict() == result.steps[1].to_dict()
-
-
 # LLM: 最后一步保持真实输出；显式类型合同可由成功前序步骤满足，不合并跳过或失败步骤。
 # 函数用途: 验证旧工作流与新强类型工作流都可跨步骤产出所需字段。
 @pytest.mark.parametrize('typed', [False, True])
