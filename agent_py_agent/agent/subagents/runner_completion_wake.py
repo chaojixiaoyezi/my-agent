@@ -413,7 +413,7 @@ def _capability_open_observation(
     run_id = str(getattr(task, "id", "") or "")
     request_id = str(getattr(request, "id", "") or "")
     authority = dict(parent_tool_authority or {})
-    authority_summary = _capability_authority_summary(authority)
+    authority_summary = authority.get("next_action") or _capability_authority_summary(authority)
     return {
         "thread_id": thread.thread_id,
         "event_type": "subagent_capability_request_open",

@@ -54,6 +54,10 @@ from .lifecycle_runner_attempts import (
 )
 
 
+class CapabilityTargetChanged(ValueError):
+    """落账时申请的绝对路径已改指其他位置。"""
+
+
 @dataclass(frozen=True)
 class RecordCapabilityGrantParams:
     """Params bundle for record_capability_grant."""
@@ -74,6 +78,7 @@ class RecordCapabilityGrantParams:
     request_scope: dict[str, object] | None = None
     expires_after_task: bool = True
     expires_at: float = 0.0
+    expected_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -221,8 +226,10 @@ class SubAgentLifecycleService:
             if grant is None:
                 from dataclasses import replace
 
-                grant = build_capability_grant(run_id, replace(params,
-                    path_scope=normalized_capability_paths(self.manager, task, params.path_scope)))
+                paths = normalized_capability_paths(self.manager, task, params.path_scope)
+                if params.expected_revision is not None and paths != params.path_scope:
+                    raise CapabilityTargetChanged("授权路径已变化，请重新核对目标目录。")
+                grant = build_capability_grant(run_id, replace(params, path_scope=paths))
             ensure_grant_path_scope_within_owner(
                 self.manager,
                 task,
@@ -248,7 +255,8 @@ class SubAgentLifecycleService:
             task.updated_at = time.time()
             committed_grant.append(grant)
 
-        task = self.manager.mutate(run_id, _grant_reducer)
+        # 继承只消费检查时的同一子任务版本，不能跨过撤权、换父或并发裁决。
+        task = self.manager.mutate(run_id, _grant_reducer, expected_revision=params.expected_revision)
         _reopen_capability_blocked_conversation_link(self.manager, task)
         return committed_grant[0]
 
