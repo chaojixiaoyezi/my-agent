@@ -7,6 +7,7 @@ from urllib.parse import quote, urlencode
 
 from ..adapter.feishu_cloud import FeishuCloudError, request_cloud_api
 from ..capability.channel_message_target import resolve_message_target
+from .feishu_cloud_resource import CloudResource
 from .resource_grants import resource_operation_allowed
 
 
@@ -41,17 +42,6 @@ USER_ONLY_ACTIONS = frozenset({'docs_search', 'document_text', 'bitable_tables',
 PLATFORM_READ_AUTHORIZATION = {'source': 'feishu_user_token', 'permission': 'platform_enforced_read'}
 WRITE_ACTIONS = frozenset(op.action for op in CLOUD_OPERATIONS.values() if op.write)
 FEISHU_CLOUD_OPERATIONS = {op.action: ('write' if op.write else 'read') for op in CLOUD_OPERATIONS.values()}
-
-
-# LLM: 映射只来自官方 get_node 返回；模型不能提供 canonical token、owner 或 ACL，原输入仅用于准确显式许可匹配。
-# 类用途: 保存当前云操作的原资源与实际业务对象，避免重复解析或把定位结果当成授权。
-@dataclass(frozen=True)
-class CloudResource:
-    resource_type: str
-    resource_token: str
-    source_type: str
-    source_token: str
-    wiki_data: dict | None = None
 
 
 # LLM: 所有对象 ID 走原准确编号校验；wiki 元数据只供宿主内部定位，授权通过前不能返回给模型。

@@ -6,7 +6,7 @@ import re
 from urllib.parse import quote, urlencode
 
 from ..adapter.feishu_cloud import FeishuCloudError, request_cloud_api
-from .feishu_cloud_authorization import CloudResource
+from .feishu_cloud_resource import CloudResource
 
 _A1_RECTANGLE = re.compile(r'\$?([A-Za-z]+)\$?([1-9][0-9]*)(?::\$?([A-Za-z]+)\$?([1-9][0-9]*))?')
 
