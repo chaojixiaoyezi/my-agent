@@ -44,8 +44,14 @@ def _query(case, query, *, allowed=None):
 def test_invalid_query_never_reads_sources(map_case, query):
     _, registry, _ = map_case
     registry.register(SectionDescriptor('x', '测试领域', 1, lambda _: pytest.fail('reader executed')))
-    result, _ = _query(map_case, query)
+    result, body = _query(map_case, query)
     assert not result.ok and result.error_code == 'TOOL_INVALID_ARGUMENTS'
+    assert result.effect_outcome == 'not_started' and result.next_action
+    assert 'owner_id' not in result.output and '%%%' not in result.output
+    if 'item' in query and 'limit' in query:
+        assert 'item' in body['error'] and 'limit' in result.next_action
+    if 'cursor' in query:
+        assert 'cursor' in body['error'] and 'next_cursor' in result.next_action
 
 
 def test_open_registration_schema_and_unknown_section_are_read_free(map_case):
