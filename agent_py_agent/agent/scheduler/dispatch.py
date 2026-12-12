@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 
@@ -131,6 +133,110 @@ class SchedulerTickProgress:
         self.attention_request = self._attention_seen = None
         self._healthy_channels = None
         self.cancel_retries = OrderedDict()
+        self._idle_proof = None
+
+    def _has_pending_asset_batch(self, repo) -> bool:
+        from ..assets.workspace_assets import _BATCH_FILE
+        from ..common.nofollow_fs import regular_file_exists_beneath
+
+        if repo._foreign_asset_batch_visible():
+            return True
+        root = getattr(repo, "root", None)
+        if root is not None and root.parts[-2:] == ("data", "scheduler"):
+            return regular_file_exists_beneath(root.parent.parent, (_BATCH_FILE,))
+        return False
+
+    def _history_idle_token(self, repo):
+        is_new = getattr(repo, "_tick_history_is_new", None)
+        if callable(is_new) and is_new():
+            return ("new",)
+        hist_index = getattr(repo, "_history_index", None)
+        if hist_index is None:
+            return None
+        stamp = hist_index.maintenance_stamp()
+        return None if stamp is None else ("stamp", stamp)
+
+    def _has_pending_recovery_intent(self, repo) -> bool:
+        from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+
+        for component in (getattr(repo, "_claim_clock", None), getattr(repo, "_history_index", None)):
+            path = getattr(component, "path", None)
+            if path is not None and runtime_db_recovery_pending(path):
+                return True
+        return False
+
+    def _try_idle_fast_path(self, service, repo, *, now, deadline, notify) -> bool:
+        proof = self._idle_proof
+        if (proof is None or self.phase or self.pending() or self.cancel_retries
+                or getattr(service, "round_supervision", None) is not None
+                or getattr(service, "_gateway_history_repair", None) is not None
+                or getattr(repo, "_monitor_aliases_deferred", False)):
+            return False
+        store_gen, history_token, next_due_at, attention_seen = proof
+        if (now >= next_due_at
+                or self.attention_request is not attention_seen
+                or time.monotonic() >= self._attention_scan_after):
+            self._idle_proof = None
+            return False
+        if self._has_pending_asset_batch(repo) or self._has_pending_recovery_intent(repo):
+            self._idle_proof = None
+            return False
+        if repo._claim_store_generation() != store_gen:
+            self._idle_proof = None
+            return False
+        if self._history_idle_token(repo) != history_token:
+            self._idle_proof = None
+            return False
+        with scheduler_tick_deadline(deadline):
+            if time.monotonic() < deadline:
+                notify()
+        return True
+
+    def _record_idle_proof(self, service, repo) -> None:
+        from ..common import cache_freshness
+
+        self._idle_proof = None
+        if (self.cancel_retries or self.history_pending
+                or getattr(service, "round_supervision", None) is not None
+                or getattr(service, "_gateway_history_repair", None) is not None
+                or getattr(repo, "_monitor_aliases_deferred", False)):
+            return
+        claim_gen = getattr(repo, "_claim_store_generation", None)
+        hist_index = getattr(repo, "_history_index", None)
+        source = getattr(repo, "_bounded_store_source", None)
+        store_path = getattr(repo, "store_path", None)
+        if not callable(claim_gen) or hist_index is None or source is None or store_path is None:
+            return
+        if self._has_pending_asset_batch(repo) or self._has_pending_recovery_intent(repo):
+            return
+        store = source.store
+        if store.get("runs"):
+            return
+        min_due = math.inf
+        for job in (store.get("jobs") or {}).values():
+            if not isinstance(job, Mapping) or job.get("status") != "active":
+                continue
+            if job.get("event_source") or job.get("event_source_state") or job.get("rules"):
+                return
+            due = job.get("next_run_at")
+            if isinstance(due, (int, float)) and math.isfinite(due):
+                if due < min_due:
+                    min_due = float(due)
+            else:
+                return
+        try:
+            st = store_path.stat()
+        except OSError:
+            return
+        if not cache_freshness.cache_entry_trustworthy(max(st.st_mtime_ns, st.st_ctime_ns)):
+            return
+        gen = claim_gen()
+        if gen is None or gen != source.generation:
+            return
+        history_token = self._history_idle_token(repo)
+        if history_token is None:
+            return
+        self._idle_proof = (gen, history_token, min_due, self._attention_seen)
 
     def pending(self):
         return bool(
@@ -141,6 +247,8 @@ class SchedulerTickProgress:
 
     def run(self, service, *, now, deadline, limit, notify, ready_wake_ids):
         repo = service.repository
+        if self._try_idle_fast_path(service, repo, now=now, deadline=deadline, notify=notify):
+            return
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         supervisor = getattr(service, "round_supervision", None)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
@@ -235,6 +343,7 @@ class SchedulerTickProgress:
         if self.phase == len(operations):
             self.phase = 0
             if not self.pending():
+                self._record_idle_proof(service, repo)
                 repo._release_tick_store_source()
 
     def _publish_pending_attention(self, service, page, *, now=None):
