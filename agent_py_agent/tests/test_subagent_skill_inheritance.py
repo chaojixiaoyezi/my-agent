@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
@@ -107,8 +108,10 @@ def test_runner_skill_tool_sees_only_explicit_snapshot_subset(tmp_path: Path) ->
     finally:
         restore_current_subagent_context(agent, previous)
     assert allowed.ok and "ONE BODY" in allowed.output
-    assert denied.ok is False
-    assert "当前轮没有这个可用 skill_id" in denied.output
+    assert denied.ok and not denied.error_code
+    payload = json.loads(denied.output)
+    assert payload["found"] is False and payload["available"] == ["one"]
+    assert "body" not in payload and "two" not in denied.output and "TWO BODY" not in denied.output
 
 
 def test_runner_skill_snapshot_fails_closed_after_source_changes(tmp_path: Path) -> None:

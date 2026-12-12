@@ -80,6 +80,15 @@ def test_lists_are_bounded_and_pageable(owner, monitor, monkeypatch):
         assert len(last[key]) == 1 and not last["has_more"] and last["next_offset"] is None
 
 
+def test_missing_skill_is_a_scoped_read_result(owner):
+    name = "absent-audit-skill"
+    result = _read(owner, "skill_search", action="get", skill_id=name)
+    assert result["found"] is False and name not in result["message"] and "没有" in result["message"]
+    visible = {row.name for row in owner.current_skill_snapshot().enabled_entries()}
+    assert set(result["available"]) <= visible and len(result["available"]) == min(3, len(visible))
+    assert "body" not in result and "next_read" not in result
+
+
 def test_script_name_miss_does_not_return_sibling_details(owner):
     home = owner.home_paths.owner_home_dir
     store = ScriptStore(home)

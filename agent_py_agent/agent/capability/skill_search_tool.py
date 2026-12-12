@@ -26,6 +26,7 @@ import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from ..assets import valid_skill_reference
 from ..common.cancellation import raise_if_cancelled
 from ..settings.defaults import default_agent_config
 from ..tooling.models import (
@@ -62,7 +63,7 @@ def build_skill_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="skill_search",
         description=(
-            "匹配专业方法时先用 search 搜授权技能、script 和 capability_package，未命中看 categories。"
+            "按全名查技能直接 get(skill_id=名称)，没有就告知用户。按用途用 search 搜授权技能、script 和 capability_package，未命中看 categories。"
             "按 next_read 读取，原生技能核对 kind=skill，交付时核对本人范围的技能 ID。沿用 next_search 或 continuation 续页。"
             "复制资源把完整 source_ref 交给 write_file，不猜路径。"
         ),
@@ -71,7 +72,7 @@ def build_skill_search_model_spec() -> ToolModelSpec:
             "properties": {
                 "action": {"type": "string", "enum": ["search", "get"], "description": "默认 search，有 skill_id 默认 get。"},
                 "query": {"type": "string", "description": "全局搜索必填需求，包内可省略"},
-                "skill_id": {"type": "string", "description": "get 技能原 ID，与 package_id 互斥"},
+                "skill_id": {"type": "string", "description": "get 用技能全名或原 ID，与 package_id 互斥"},
                 "category": {"type": "string", "description": "技能类目"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "默认 5 条"},
                 "package_id": {"type": "string", "description": "包内搜索或显式 get 用包 ID"},
@@ -201,7 +202,7 @@ class SkillSearchTool(BaseTool):
         payload = {
             "matches": matches,
             **page,
-            "hint": "原样使用对应 next_read。脚本用 scripts，工作流用 workflows；Skill 与能力包用 skill_search，分别传 skill_id 和 package_id。",
+            "hint": "原样使用对应 next_read。脚本用 scripts。技能和能力包用 skill_search，分别传 skill_id 和 package_id。",
         }
         outcome = ToolHandlerOutcome("skill_search", True, json.dumps(payload, ensure_ascii=False, indent=2))
         _record_search_matches(self.agent, matches, snapshot=snapshot)
@@ -287,7 +288,19 @@ class SkillSearchTool(BaseTool):
                     selector_mismatch={"received": "skill_id", "expected": "package_id", "kind": "capability_package"},
                     next_read=package_read_parameters(package.to_ref()),
                 )
-            return _invalid("当前轮没有这个可用 skill_id", hint="重新 action=search 查找当前可用摘要，再使用结果的 next_read")
+            try:
+                valid_skill_reference(skill_id)
+            except ValueError:
+                return _invalid("技能名或来源格式无效", hint="请用技能全名或 search 返回的 skill_id，能力包用 package_id。")
+            # 未授权和未安装不可区分。只列同一快照中的可见名称，不回显猜测的私有标识或登记读取。
+            available = [row.name for row in snapshot.enabled_entries()[:3]]
+            payload = {
+                "found": False,
+                "message": "当前可用技能中没有这个名称。可停止查询，直接告诉用户。",
+                "available": available,
+                "hint": "仅供参考的可用技能，用户只问有无时不列举。" if available else "当前没有可用技能。",
+            }
+            return ToolHandlerOutcome("skill_search", True, json.dumps(payload, ensure_ascii=False))
         try:
             body = snapshot.read_body(skill_id)
             tree = _binding_tree(method_descriptors_for_agent(self.agent, skill_snapshot=snapshot))
