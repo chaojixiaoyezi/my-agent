@@ -1388,6 +1388,25 @@ class _OwnerReaders:
                         records.append(_media_observation_record(self.owner, res.record))
                     return None
 
+                def _consume_media_record(record, row_offset: int, row_next: int):
+                    if record is None or record.source != 'business_upload' or record.metadata.get('owner_id') != self.owner:
+                        return None
+                    if small_mode:
+                        return _resolve_inline_small(record.artifact_id, row_offset, row_next)
+                    return ObservationPage(
+                        (),
+                        'partial',
+                        source_paged=True,
+                        next_position={
+                            'phase': 'media',
+                            'after': row_offset,
+                            'media_stamp': stamp,
+                            'media_pending': {'id': record.artifact_id, 'offset': row_offset, 'next': row_next},
+                            'revision': revision,
+                            'source_coverage': source_coverage,
+                        },
+                    )
+
                 while True:
                     buf_pos = 0
                     while True:
@@ -1402,25 +1421,9 @@ class _OwnerReaders:
                         if len(raw_line) > max_line_bytes:
                             raise ObservationSourceError('HOST_NOT_READY', details=budget_details)
                         record = _parse_media_registry_line(raw_line)
-                        if record is not None and record.source == 'business_upload' and record.metadata.get('owner_id') == self.owner:
-                            if small_mode:
-                                early = _resolve_inline_small(record.artifact_id, row_offset, row_next)
-                                if early is not None:
-                                    return early
-                            else:
-                                return ObservationPage(
-                                    (),
-                                    'partial',
-                                    source_paged=True,
-                                    next_position={
-                                        'phase': 'media',
-                                        'after': row_offset,
-                                        'media_stamp': stamp,
-                                        'media_pending': {'id': record.artifact_id, 'offset': row_offset, 'next': row_next},
-                                        'revision': revision,
-                                        'source_coverage': source_coverage,
-                                    },
-                                )
+                        early = _consume_media_record(record, row_offset, row_next)
+                        if early is not None:
+                            return early
 
                     buf = buf[buf_pos:]
                     if len(buf) > max_line_bytes:
@@ -1432,25 +1435,9 @@ class _OwnerReaders:
                             line_offset = row_next
                             record = _parse_media_registry_line(buf)
                             buf = b''
-                            if record is not None and record.source == 'business_upload' and record.metadata.get('owner_id') == self.owner:
-                                if small_mode:
-                                    early = _resolve_inline_small(record.artifact_id, row_offset, row_next)
-                                    if early is not None:
-                                        return early
-                                else:
-                                    return ObservationPage(
-                                        (),
-                                        'partial',
-                                        source_paged=True,
-                                        next_position={
-                                            'phase': 'media',
-                                            'after': row_offset,
-                                            'media_stamp': stamp,
-                                            'media_pending': {'id': record.artifact_id, 'offset': row_offset, 'next': row_next},
-                                            'revision': revision,
-                                            'source_coverage': source_coverage,
-                                        },
-                                    )
+                            early = _consume_media_record(record, row_offset, row_next)
+                            if early is not None:
+                                return early
                         return ObservationPage(tuple(records), source_coverage, source_paged=True, next_position=None)
 
                     if bytes_read >= media_call_budget:
