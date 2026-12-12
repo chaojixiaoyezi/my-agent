@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from ...agent.conversation.channels import LOCAL_CHAT_CHANNEL
 from ...agent.gateway_parts.stream_events import committed_model_events, public_model_text
 from .plain_state import PLAIN_CHAT_PROMPT
-from .renderer import strip_ansi
-from .rendering import GRAY, MAGENTA, _cprint, collapse_response_text, style_text
+from .renderer import GRAY, collapse_response_text, strip_ansi, style_text
+from .rendering import MAGENTA, _cprint
 from .slash_commands import parse_expand_target
 
 

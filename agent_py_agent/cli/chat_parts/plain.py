@@ -19,7 +19,7 @@ from .plain_state import (
 )
 from .plain_ui import _handle_expand_command, _read_user_input
 from .plain_worker import _start_plain_worker
-from .rendering import BLUE, BOLD, RESET, startup_banner, terminal_rule
+from .renderer import BLUE, BOLD, RESET, startup_banner, terminal_rule
 from .slash_command_types import SlashCommandContext
 from .slash_commands import handle_common_slash_command, is_exit_command, is_show_prompt_command
 

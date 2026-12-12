@@ -11,24 +11,14 @@ gateway、adapter、daemon 和 logs 命令注册逻辑集中在这里。
 
 import argparse
 
-from .bootstrap import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches, deferred_cli_handler
-
-
-# LLM: 仅声明能力配置参数，解析阶段不读取或运行配置。
-# 函数用途: 添加能力路由配置选项。
-def _add_capability_config_arg(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--capability-config",
-        default=str(DEFAULT_CAPABILITY_CONFIG),
-        help="能力路由配置文件路径，默认使用 config/capability_config.yaml",
-    )
+from .bootstrap import add_capability_config_arg, add_resume_context_switches, deferred_cli_handler
 
 
 # LLM: 只注册原daemon参数与handler，不启动调度器。
 # 函数用途: 把常驻调度命令加入解析器。
 def add_daemon_subcommand(sub: argparse._SubParsersAction) -> None:
     daemon = sub.add_parser("daemon", help="按配置启动前台常驻调度")
-    _add_capability_config_arg(daemon)
+    add_capability_config_arg(daemon)
     daemon.add_argument("--dry-run", action="store_false", dest="apply", default=None, help="覆盖配置：只生成报告，不写回")
     daemon.add_argument("--apply", action="store_true", default=None, help="覆盖配置：写回低风险动作和审计日志")
     daemon.add_argument("--start-runners", action="store_true", dest="start_runners", default=None, help="覆盖配置：配合 apply 调用真实模型执行 runner")

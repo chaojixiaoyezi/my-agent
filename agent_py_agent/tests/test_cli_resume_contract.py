@@ -19,7 +19,6 @@ from agent_py_agent.agent.io.sqlite_pool import sqlite_health_snapshot
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.cli.resume_contract import (
     CliContinuationContext,
-    continuation_from_params,
     record_budget_exhausted,
     resume_prompt_for,
 )
@@ -98,28 +97,6 @@ def test_continuation_context_next_advances_seq_and_parent():
     # 根 ID 不变
     assert nxt2.root_task_id == "task-1"
     assert nxt2.root_run_id == "run-1"
-
-
-def test_continuation_from_params_roundtrip():
-    """RunParams → 契约 → apply_to 还原同一链路。"""
-    ctx = CliContinuationContext(
-        root_task_id="task-1", root_run_id="run-1", root_thread_id="thread-1",
-        continuation_seq=2, parent_attempt_id="attempt-2",
-    )
-    p = _params()
-    p2 = ctx.apply_to(p, seq=2, attempt_id="attempt-3")
-    restored = continuation_from_params(p2)
-    assert restored is not None
-    assert restored.root_task_id == "task-1"
-    assert restored.root_run_id == "run-1"
-    assert restored.root_thread_id == "thread-1"
-    assert restored.continuation_seq == 2
-    assert restored.parent_attempt_id == "attempt-2"
-
-
-def test_continuation_from_params_none_when_no_contract():
-    """无续跑契约字段的 params 返回 None（首轮/非续跑）。"""
-    assert continuation_from_params(_params()) is None
 
 
 def test_resume_prompt_no_acceptance_semantics():

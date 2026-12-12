@@ -20,6 +20,7 @@ from ...agent.gateway_parts.response_renderer import (
     is_silent_user_stop,
     project_gateway_result_for_delivery,
 )
+from ..bootstrap import resume_context_override
 from .gateway_client import (
     ChatRequestContent,
     GatewayChatObserver,
@@ -30,9 +31,10 @@ from .gateway_client import (
     poll_gateway_chunks,
     submit_chat_request,
 )
-from .plain_state import _CHAT_RESPONSE_STYLE_INJECT, resume_context_override
+from .plain_state import _CHAT_RESPONSE_STYLE_INJECT
 from .plain_ui import _make_chunk_handler, _render_assistant_response
-from .rendering import GRAY, RESET, _cprint
+from .renderer import GRAY, RESET
+from .rendering import _cprint
 
 # 参数减量第 3 批：长输出折叠时保留的预览行数/字数不再是配置项。
 _CHAT_COLLAPSE_PREVIEW_LINE_COUNT = 12

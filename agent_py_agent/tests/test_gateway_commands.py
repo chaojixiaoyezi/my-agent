@@ -793,8 +793,8 @@ class TestGatewayServiceWorkingDirectory:
         config = tmp_path / "agent.yaml"
         config.write_text("model_backend: echo\n")
         with patch.object(gateway_service, "_get_config_path", return_value=str(config)), patch.object(gateway_service, "_service_working_directory", return_value=service_cwd):
-            systemd = gateway_service.generate_systemd_unit_text()
-            launchd = gateway_service.generate_launchd_plist_text()
+            systemd = gateway_service._render_systemd_unit(False, *gateway_service._service_runtime_paths())
+            launchd = gateway_service._render_launchd_plist(*gateway_service._service_runtime_paths())
 
         assert f"WorkingDirectory={service_cwd}" in systemd
         assert f"<string>{service_cwd}</string>" in launchd

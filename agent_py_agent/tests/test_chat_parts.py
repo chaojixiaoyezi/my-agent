@@ -22,7 +22,7 @@ from agent_py_agent.cli.chat_parts.history import (
     build_history_context,
     load_gateway_chat_history,
 )
-from agent_py_agent.cli.chat_parts.rendering import collapse_response_text, startup_banner
+from agent_py_agent.cli.chat_parts.renderer import collapse_response_text, startup_banner
 
 
 def test_history_context_keeps_recent_turns_in_reverse_order() -> None:

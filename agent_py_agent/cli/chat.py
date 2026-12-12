@@ -166,12 +166,6 @@ def request_memory_curator_for_session_best_effort(agent, *, event: str) -> bool
     return _request(agent, event=event)
 
 
-# LLM: Preserve the common CLI helper without importing SimpleAgent at chat module load time.
-# 函数用途: 读取命令参数中是否临时覆盖恢复上下文开关。
-def resume_context_override(args) -> bool | None:
-    return getattr(args, "resume_context", None)
-
-
 def _setup_session(args, session_manager) -> str:
     """入口会话选择(双席 seq1968 技术项): 所有显式指定 session 的入口对
     不存在/跨用户 ID fail-closed——显式指定且不可恢复 → 返回 "" 表示失败

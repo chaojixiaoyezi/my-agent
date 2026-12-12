@@ -28,11 +28,6 @@ class TestSubcommandsBasicImports:
         assert callable(add_memory_subcommands)
         assert callable(add_local_store_subcommands)
 
-    def test_capability_config_arg_imported(self) -> None:
-        """测试 _add_capability_config_arg 已导入。"""
-        from agent_py_agent.cli.subcommands_basic import _add_capability_config_arg
-        assert callable(_add_capability_config_arg)
-
 
 class TestAddBasicSubcommands:
     """测试 add_basic_subcommands 函数。"""

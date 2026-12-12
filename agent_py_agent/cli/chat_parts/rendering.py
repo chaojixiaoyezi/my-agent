@@ -7,27 +7,10 @@ from __future__ import annotations
 聊天界面的颜色、横线、启动 banner 和长回复折叠都放在这里，方便后续独立测试。
 """
 
-import shutil
 import sys
 from collections.abc import Callable
 
-from .renderer import (
-    BLUE as BLUE,
-)
-from .renderer import (
-    BOLD,
-    CYAN,
-    GRAY,
-    RESET,
-    strip_ansi,
-    supports_ansi,
-)
-from .renderer import (
-    collapse_response_text as collapse_response_text,
-)
-from .renderer import (
-    style_text as style_text,
-)
+from .renderer import strip_ansi, supports_ansi
 
 # 会话运行时 风格 TUI 的辅助色(会话运行时s.md: 品牌/marker 用 magenta)
 MAGENTA = "\033[35m"
@@ -57,22 +40,3 @@ def _cprint(text: str) -> None:
         _pt_print(rendered)
     else:
         print(text if supports_ansi() else strip_ansi(text))
-
-
-def startup_banner(agent_name: str, *, use_gateway: bool) -> str:
-
-    mode = "gateway client" if use_gateway else "local runtime"
-    return "\n".join(
-        [
-            f"{CYAN}    /\\_/\\{RESET}",
-            f"{CYAN}   ( o.o ){RESET}   {BOLD}{agent_name}{RESET}",
-            f"{CYAN}    > ^ <{RESET}    {GRAY}{mode}{RESET}",
-            "",
-        ]
-    )
-
-
-def terminal_rule(char: str = "─", *, default_width: int = 119) -> str:
-
-    width = max(20, shutil.get_terminal_size((default_width, 24)).columns)
-    return f"{GRAY}{char * width}{RESET}"

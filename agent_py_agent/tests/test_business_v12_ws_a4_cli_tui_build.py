@@ -40,10 +40,10 @@ from agent_py_agent.cli.space_commands import (
     BusinessCommandSession,
     PreparedBusinessCall,
     cmd_space,
+    cmd_team,
     consume_business_command,
     run_business_cli,
 )
-from agent_py_agent.cli.team_commands import cmd_team
 from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_business_v12_f5_tui import dto, minimal
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
@@ -91,6 +91,11 @@ def test_biz010_help_and_version_with_missing_config(monkeypatch):
     assert main(["-h"]) == 0
     assert main(["space", "--help"]) == 0
     assert main(["team", "--help"]) == 0
+    parser = build_parser()
+    for namespace, handler in (("space", cmd_space), ("team", cmd_team)):
+        parsed = parser.parse_args([namespace, "list"])
+        assert parsed.func is handler and parsed.business_namespace == namespace
+        assert parsed.business_args == ["list"]
 
     # 2. 真实子进程调用检验隔离与退出码 0
     env = {

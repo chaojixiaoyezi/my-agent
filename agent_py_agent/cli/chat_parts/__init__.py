@@ -50,7 +50,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "CHAT_PROMPT": ("..common", "CHAT_PROMPT"),
     "PLAIN_CHAT_PROMPT": ("..common", "PLAIN_CHAT_PROMPT"),
     "make_agent": ("..common", "make_agent"),
-    "resume_context_override": ("..common", "resume_context_override"),
+    "resume_context_override": ("..bootstrap", "resume_context_override"),
 }
 
 __all__ = [

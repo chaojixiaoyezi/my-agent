@@ -302,21 +302,3 @@ class SubagentsTestsOptions:
     run_id: str
     re_run: bool
     timeout: float
-
-
-@dataclass(frozen=True)
-class SubagentsMemoryGateOptions:
-
-    run_id: str
-    candidate_id: str
-    decision: str
-    reviewer: str
-    note: str
-    memory_path: Path | None
-    skill_output_dir: str | None
-    limit: int
-    retention_dry_run: bool
-    retention_apply: bool
-    export_memory: bool
-    export_skill: bool
-    verify: bool

@@ -36,6 +36,18 @@ def add_resume_context_switches(command) -> None:
     command.set_defaults(resume_context=None)
 
 
+def resume_context_override(args) -> bool | None:
+    return getattr(args, "resume_context", None)
+
+
+def add_capability_config_arg(parser) -> None:
+    parser.add_argument(
+        "--capability-config",
+        default=str(DEFAULT_CAPABILITY_CONFIG),
+        help="能力路由配置文件路径，默认使用 config/capability_config.yaml",
+    )
+
+
 # LLM: This is the sole stdio reconfiguration entrypoint. It must remain safe before config
 # loading and preserve replacement semantics for malformed output on every CLI path.
 # 函数用途: 在命令解析和界面启动前把标准输入输出统一为 UTF-8，避免中文终端因编码报错退出。

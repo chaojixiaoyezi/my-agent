@@ -147,12 +147,6 @@ def render_gateway_status(agent, paths):
     return _rgs(agent, paths)
 
 
-def resume_context_override(args) -> str | None:
-    if hasattr(args, "resume_context"):
-        return args.resume_context
-    return None
-
-
 # LLM: ChatJob 是 plain/TUI worker 队列中的唯一任务对象；user 是模型正文，display_text 只保存用户原始输入用于队列编辑投影。
 # 类用途: 携带一次待执行聊天输入、注入、附件 refs、请求身份和结构化系统任务。
 # LLM: original_prompt是本次原用户输入运输事实，不授任务状态或owner；编辑重新建job，显示摘要绝不替代原命令。

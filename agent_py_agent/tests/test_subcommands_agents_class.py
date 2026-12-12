@@ -204,14 +204,14 @@ class TestSubagentsReviewCommandRegistration:
     """测试子代理子命令注册功能。"""
 
     def test_add_capability_config_arg(self):
-        """测试 _add_capability_config_arg 函数。
+        """测试 add_capability_config_arg 函数。
 
         验证 capability-config 参数被正确添加。
         """
-        from agent_py_agent.cli.subagents import _add_capability_config_arg
+        from agent_py_agent.cli.bootstrap import add_capability_config_arg
 
         parser = argparse.ArgumentParser()
-        _add_capability_config_arg(parser)
+        add_capability_config_arg(parser)
 
         # 验证默认值为 DEFAULT_CAPABILITY_CONFIG
         from agent_py_agent.cli.common import DEFAULT_CAPABILITY_CONFIG
