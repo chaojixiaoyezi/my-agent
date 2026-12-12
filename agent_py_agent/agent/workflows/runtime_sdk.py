@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 
+from ...runtime_sdk import credential_json as credential_json
+from ...runtime_sdk import credential_request as credential_request
 from .models import (
     SCRIPT_OUTPUT_PROTOCOL_VERSION as SCRIPT_OUTPUT_PROTOCOL_VERSION,
 )

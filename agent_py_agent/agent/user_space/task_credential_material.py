@@ -350,6 +350,65 @@ class HostCredentialUse:
         finally:
             self._agent._current_run_params = None
 
+    def script_http(self, call, lease, material, *, network, effects, cancel):
+        with self._bound_run_params():
+            try:
+                lease.verify_before_attempt(material=material)
+                return self._script_http(call, lease, material, network=network, effects=effects, cancel=cancel)
+            except CredentialInputError as exc:
+                return {"error_code": exc.code, "message": f"{exc} 请用 request_credentials 查询当前卡片。"}
+
+    def _script_http(self, call, lease, material, *, network, effects, cancel):
+        """固定脚本复用受管 HTTP 请求构造、逐跳检查、认证和响应脱敏。"""
+        from copy import copy
+        from urllib.parse import urljoin, urlsplit
+
+        from ..contracts.gates.network_safety import NetworkEgressPolicy
+        from ..tooling.models import ToolHandlerOutcome
+        from .task_credential_http import credential_authenticated_request
+
+        def _error(code, message):
+            return {"error_code": code, "message": message}
+
+        agent = self._agent
+        web = copy(agent.tools.tools["web_fetch"])
+        if network is not None:
+            web.network_egress_policy = NetworkEgressPolicy.from_record(network)
+            if web.network_egress_policy is None:
+                return _error("NETWORK_ACCESS_DISABLED", "出站权限不可读，未发送。请核对空间权限。")
+        base = urlsplit(material.target_url)._replace(path="/", query="", fragment="").geturl()
+        path = call["path_or_url"]
+        if not isinstance(path, str) or not path.strip():
+            return _error("TOOL_INVALID_ARGUMENTS", "缺少请求路径，未发送。请提供相对路径或同源 URL。")
+        url = urljoin(base, path)
+        if credential_origin(url) != material.origin:
+            return _error("CREDENTIAL_BINDING_INVALID", "不能跨站或降级，未发送。请用相对路径或卡片同源 URL。")
+        request = web._request_parts({"url": url, "credential_ref": material.credential_ref,
+            "method": call["method"], "headers": call.get("headers"), "body": call.get("body")}, "auto", web.max_chars)
+        # 后续只读策略在这里按 effects 和规范化后的 request.method 裁决。
+        if any(key.lower() in {"host", "content-length", "transfer-encoding", "connection",
+                               "proxy-authorization", "cookie", "authorization", "upgrade"} for key in request.headers):
+            return _error("TOOL_INVALID_ARGUMENTS", "未发送。请删除自填的认证、路由和传输头，由宿主设置。")
+
+        def authenticate(ref, raw, send):
+            def checked_send(outbound):
+                cancel.raise_if_cancelled()
+                lease.verify_before_attempt(material=material)
+                return send(outbound)
+
+            return credential_authenticated_request(agent, ref, raw, send=checked_send,
+                                                     credential_use=self, expected_material=material)
+
+        web.credential_authenticator = authenticate
+        response = web._fetch_raw_request(request, credential_use=self)
+        if isinstance(response, ToolHandlerOutcome):
+            if response.error_code == "ARTIFACT_TOO_LARGE":
+                return _error(response.error_code, f"{response.output}。请求已发送，请分页获取。")
+            return _error(response.error_code, f"{response.output} {response.next_action}"[:2048])
+        headers = {k: v for k, v in response.headers.items()
+                   if k.lower() not in {"set-cookie", "set-cookie2", "content-encoding", "transfer-encoding"}}
+        return {"status": response.status, "headers": headers, "body": response.body}
+
     def session_scope(self) -> dict[str, object]:
         inactive = {
             "active": False,
