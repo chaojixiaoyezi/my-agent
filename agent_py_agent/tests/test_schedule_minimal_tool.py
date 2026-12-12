@@ -21,7 +21,11 @@ from agent_py_agent.agent.conversation.host_actor import HostChannelActor
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 from agent_py_agent.agent.scheduler import tool as sched_tool_mod
-from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository, SchedulerRunFinish
+from agent_py_agent.agent.scheduler.repository import (
+    SchedulerJobCreateRequest,
+    SchedulerRepository,
+    SchedulerRunFinish,
+)
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.scheduler.tool import ScheduleTool, build_schedule_tool_model_spec
 from agent_py_agent.agent.tooling.input_schema import validate_tool_input
@@ -141,6 +145,32 @@ def test_pre_script_history_preserves_prestart_refusal(tmp_path, provider, kind,
     projected, = _payload(metadata)["runs"]
     assert projected["pre_script_observation"] == expected
     assert reason not in metadata.output and "private-" not in metadata.output
+
+
+@pytest.mark.parametrize(("provider", "kind", "owner_id"), [
+    ("local", "main", "main"),
+    ("feishu", "user", "ou_synth_1"),
+])
+def test_monitor_update_warning_points_to_supported_script_binding(tmp_path, provider, kind, owner_id):
+    agent, owner_home, _repo, _store, _thread_id = _agent_for_owner(tmp_path, provider, kind, owner_id)
+    _save_owner_script(owner_home, "check_inbox")
+    _save_owner_script(owner_home, "check_orders")
+    tool = ScheduleTool(agent)
+    created = tool.execute({
+        "action": "create", "name": "收件箱监控", "description": "用 check_inbox 检查收件箱",
+        "prompt": "整理新的待办", "schedule_kind": "every", "every_seconds": 300,
+        "pre_script": "check_inbox",
+    })
+    assert created.ok, created.output
+    assert not _payload(created).get("warnings")
+    updated = tool.execute({
+        "action": "update", "job_id": _payload(created)["job"]["job_id"],
+        "description": "用 check_inbox 检查待办", "pre_script": "check_orders",
+    })
+    assert updated.ok, updated.output
+    warning, = _payload(updated)["warnings"]
+    assert warning["code"] == "DESCRIPTION_REF_MISSING" and warning["id"] == "check_inbox"
+    assert "pre_script" in warning["detail"] and "uses" not in warning["detail"]
 
 
 def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path, monkeypatch) -> None:
