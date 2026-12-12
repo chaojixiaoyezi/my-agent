@@ -415,6 +415,7 @@ class WebSearchTool(BaseTool):
                     "研究论文、项目资料、文档和新闻入口时获取可核验链接",
                 ),
                 avoid_when=("已经有确定 URL 或 API 地址时，直接用 web_fetch",),
+                deferred_summary="搜公开网页",
                 keywords=("搜索", "网页搜索", "查找来源", "search", "web_search", "公开来源", "候选链接"),
                 examples=(
                     '{"tool": "web_search", "query": "open model reasoning paper arxiv", "limit": 5}',

@@ -2838,10 +2838,12 @@ def _render_deferred_notice(specs: list[ToolModelSpec], *, presentation_shortlis
     """折叠清单:只列被 defer 工具的名字，按 会话运行时 方式用 tool_search 再加载。"""
     if not specs:
         return ""
-    shown = [spec.name for spec in specs if spec.name not in declared_names
-             and not spec.hints.provider_id.startswith("package:")
-             and (presentation_shortlist_names is None or spec.name in presentation_shortlist_names)]
-    names = ", ".join(sorted(shown))
+    shown = {
+        spec.name: spec.hints.deferred_summary for spec in specs
+        if spec.name not in declared_names and not spec.hints.provider_id.startswith("package:")
+        and (presentation_shortlist_names is None or spec.name in presentation_shortlist_names)
+    }
+    names = ", ".join(f"{name}：{summary}" if summary else name for name, summary in sorted(shown.items()))
     index = _declared_deferred_index(specs, declared_names)
     notice = (
         f"- ⊞ 另有 {len(specs)} 个工具已注册但未直接展开；需要时先用 tool_search 搜索并加载，"
@@ -2866,7 +2868,7 @@ def _declared_deferred_index(specs: list[ToolModelSpec], declared_names: frozens
                   and not spec.hints.provider_id.startswith("package:"))
     if not rows:
         return ""
-    return "\n  默认收起的工具（需要时用 tool_search 按名字或用途搜索，加载后即可调用）：" + "".join(
+    return "\n  默认收起的工具（按名称或用途搜索）：" + "".join(
         f"\n  - {name}：{summary}" for name, summary in rows
     )
 

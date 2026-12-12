@@ -154,3 +154,11 @@ def test_discovery_description_names_deferred_domains(call):
     description = _search(call, names=["tool_search"])["tools"][0]["description"]
     for domain in ("脚本", "监控", "记忆", "技能", "网页", "飞书", "消息", "模型", "配置", "数据源", "人格"):
         assert domain in description
+
+
+def test_web_summaries_reach_visible_catalog(agent, call):
+    section = agent.tools.render_catalog_section()
+    for name in ("web_fetch", "web_search"):
+        summary = agent.tools.tools[name].model_spec.hints.deferred_summary
+        assert summary and f"{name}：{summary}" in section
+        assert _search(call, query=name)["loaded_for_next_model_call"] == [name]
