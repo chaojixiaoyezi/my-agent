@@ -77,7 +77,7 @@ def build_remember_model_spec() -> ToolModelSpec:
         hints=ToolModelHints(
             category="capability",
             default_deferred=True,
-            deferred_summary="记住、列出或修订事实和项目知识，保存须用户预览确认",
+            deferred_summary="记录、查改长期记忆，保存须用户预览确认",
             use_cases=(
                 "用户明确要求长期记住一个具体事实、事件或项目知识",
                 "用户明确要求只在当前会话记住一个具体事实",
@@ -89,7 +89,12 @@ def build_remember_model_spec() -> ToolModelSpec:
                 "教训和高频规则进入 lesson/HOT 候选链",
                 "一次性任务细节、验证码、密钥和临时口令不得长期保存",
             ),
-            keywords=("记住", "remember", "长期事实", "项目知识", "事件"),
+            keywords=(
+                "记住", "记下来", "忘掉", "记忆", "长期记忆", "事实", "长期事实", "项目知识", "事件",
+                "保存记忆", "写入记忆", "添加记忆", "修改记忆", "删除记忆", "更新记忆", "列出记忆",
+                "remember", "memorize", "forget", "memory", "save memory", "write memory", "add memory",
+                "edit memory", "modify memory", "delete memory", "remove memory", "update memory", "list memory",
+            ),
             examples=(
                 '{"tool":"remember","action":"add","content":"社区图书借阅服务使用8080端口",'
                 '"kind":"fact","origin":"user_explicit","subject_key":"library.loan_service.port"}',

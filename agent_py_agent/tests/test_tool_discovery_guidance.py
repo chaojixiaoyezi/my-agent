@@ -50,3 +50,12 @@ def test_purpose_terms_load_only_matching_tools(call):
                             ("脚本", ["scripts"]), ("后台代理", ["business_execution"])):
         assert _search(call, query=query)["loaded_for_next_model_call"] == expected, query
     assert not _search(call, query="找人", category="system")["loaded_for_next_model_call"]
+
+
+def test_memory_verbs_load_writable_tool_without_model_settings(call):
+    for query in ("记忆", "长期记忆", "记住", "事实", "记下来", "忘掉", "memory",
+                  *(verb + "记忆" for verb in ["保存", "写入", "添加", "修改", "删除", "更新", "列出"]),
+                  *(verb + " memory" for verb in ["save", "write", "add", "edit", "modify", "delete", "update", "list", "remove"])):
+        names = _search(call, query=query)["loaded_for_next_model_call"]
+        assert "remember" in names and "manage_models" not in names, (query, names)
+    assert "manage_models" in _search(call, query="语义记忆")["loaded_for_next_model_call"]
