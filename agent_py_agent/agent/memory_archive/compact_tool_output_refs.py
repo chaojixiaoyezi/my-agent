@@ -462,16 +462,8 @@ def _effect_fields_from_row(row: dict[str, Any]) -> dict[str, str]:
     return fields
 
 
-# LLM: A source ref carries the indexed call's exact identity and both parameter views; absent
-# attempt/turn ids remain empty rather than inferred from the current Compact request.
-# 函数用途: 把工具输出索引行转换成保留真实调用身份的 Compact 来源引用。
-def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
-    path = Path(str(row.get("path") or ""))
+def _tool_ref_fields(row: dict[str, Any]) -> dict[str, Any]:
     return {
-        "kind": "tool_output",
-        "path": str(path),
-        "artifact_ref": str(path),
-        "exists": path.exists(),
         "tool": str(row.get("tool", "") or ""),
         "call_id": str(row.get("call_id", "") or ""),
         "scoped_call_id": str(row.get("scoped_call_id", "") or ""),
@@ -490,6 +482,20 @@ def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
         "error_code": str(row.get("error_code") or ""),
         "sha256": str(row.get("sha256", "") or ""),
         "size_bytes": int(row.get("size_bytes", 0) or 0),
+    }
+
+
+# LLM: A source ref carries the indexed call's exact identity and both parameter views; absent
+# attempt/turn ids remain empty rather than inferred from the current Compact request.
+# 函数用途: 把工具输出索引行转换成保留真实调用身份的 Compact 来源引用。
+def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
+    path = Path(str(row.get("path") or ""))
+    return {
+        "kind": "tool_output",
+        "path": str(path),
+        "artifact_ref": str(path),
+        "exists": path.exists(),
+        **_tool_ref_fields(row),
         "read_window": dict(row.get("read_window", {}) if isinstance(row.get("read_window"), dict) else {}),
         "page_window": dict(row.get("page_window", {}) if isinstance(row.get("page_window"), dict) else {}),
         **_effect_fields_from_row(row),
@@ -502,24 +508,7 @@ def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
 def _tool_call_ref(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": "tool_call",
-        "tool": str(row.get("tool", "") or ""),
-        "call_id": str(row.get("call_id", "") or ""),
-        "scoped_call_id": str(row.get("scoped_call_id", "") or ""),
-        "source_input": str(row.get("source_input") or ""),
-        "source_path": str(row.get("source_input") or ""),
-        "parameters": dict(row.get("parameters", {}) if isinstance(row.get("parameters"), dict) else {}),
-        "model_parameters": model_visible_tool_parameters(row),
-        "request_id": str(row.get("request_id", "") or ""),
-        "conversation_request_id": str(row.get("conversation_request_id", "") or ""),
-        "run_id": str(row.get("run_id", "") or ""),
-        "attempt_id": str(row.get("attempt_id") or ""),
-        "turn_id": str(row.get("turn_id") or ""),
-        "task_id": str(row.get("task_id", "") or ""),
-        "ok": row.get("ok"),
-        "status": str(row.get("status") or ""),
-        "error_code": str(row.get("error_code") or ""),
-        "sha256": str(row.get("sha256", "") or ""),
-        "size_bytes": int(row.get("size_bytes", 0) or 0),
+        **_tool_ref_fields(row),
         "output_externalized": bool(row.get("output_externalized")),
         "read_window": dict(row.get("read_window", {}) if isinstance(row.get("read_window"), dict) else {}),
         "page_window": dict(row.get("page_window", {}) if isinstance(row.get("page_window"), dict) else {}),

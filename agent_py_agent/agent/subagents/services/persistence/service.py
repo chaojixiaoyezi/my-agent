@@ -75,6 +75,7 @@ from ...models import (
     task_has_status,
     task_status_in,
 )
+from ...result_registered_artifacts import registry_records as _registry_records
 from ...task_control import TASK_CONTROL_ATTR, task_control_generation
 from ...utils import _apply_missing_paths
 from ..agent_run_state import (
@@ -2671,27 +2672,6 @@ def _safe_float(value: object, default: float = 0.0) -> float:
 
 def _unique_strings(values: list[str]) -> list[str]:
     return list(dict.fromkeys(item for item in values if item))
-
-
-def _registry_records(value: object, *, limit: int = 12) -> list[dict[str, object]]:
-    if not isinstance(value, list):
-        return []
-    rows: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for item in value:
-        if not isinstance(item, dict):
-            continue
-        row = dict(item)
-        artifact_id = str(row.get("artifact_id") or "").strip()
-        path = str(row.get("path") or "").strip()
-        key = artifact_id or path
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        rows.append(row)
-        if len(rows) >= limit:
-            break
-    return rows
 
 
 # LLM: 精确workspace由原runtime路径解析给出；原opaque ID/canonical reader/normalizer共用，不新建路径、Store或manager。

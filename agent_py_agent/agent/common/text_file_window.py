@@ -29,6 +29,26 @@ def text_file_fingerprint(path: Path) -> tuple[int, ...]:
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def artifact_stats(paths: list[str]) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for raw in paths:
+        path = Path(raw).expanduser()
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        row: dict[str, object] = {"path": str(raw), "size_bytes": stat.st_size}
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            rows.append(row)
+            continue
+        row["line_count"] = len(text.splitlines())
+        row["char_count"] = len(text)
+        rows.append(row)
+    return rows
+
+
 # LLM: BOM 和严格 UTF-8 优先；样本末尾可能截断代码点，必须使用增量解码判定。
 # 函数用途: 在有限样本内选文本编码，后续流式读取仍严格校验，绝不用替换字符掩盖错误。
 def _stream_encoding(path: Path) -> str:

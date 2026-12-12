@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from ..turn_end import turn_end_notice
 from .background_history import background_display_turn_from_row
@@ -22,6 +22,36 @@ from .native_history import (
 )
 
 HISTORY_DISPLAY_SCHEMA = "conversation_history_display.v1"
+
+
+def paired_history_messages(rows: Iterable[object]) -> Iterator[tuple[str, str, str]]:
+    """按首次提问顺序配对，只保留同一请求最后的用户正文和最终答复。"""
+    user_by_request: dict[str, str] = {}
+    assistant_by_request: dict[str, str] = {}
+    for row in rows:
+        if is_audit_background_transcript_entry(row):
+            continue
+        metadata = getattr(row, "metadata", {})
+        request_id = str(
+            metadata.get("gateway_request_id") if isinstance(metadata, dict) else ""
+        ).strip()
+        role = str(getattr(row, "role", "") or "").strip().lower()
+        content = str(getattr(row, "content", "") or "")
+        if not request_id or not content:
+            continue
+        if role == "user":
+            user_by_request[request_id] = content
+        elif (
+            role == "assistant"
+            and request_id in user_by_request
+            and str(metadata.get("assistant_part_id") or "final") == "final"
+        ):
+            assistant_by_request[request_id] = content
+    return (
+        (request_id, user, assistant_by_request[request_id])
+        for request_id, user in user_by_request.items()
+        if request_id in assistant_by_request
+    )
 
 
 # LLM: 同片按精确ID关联；计时只读冻结事件并紧随canonical final，不给旧历史补当前时间。

@@ -2,12 +2,11 @@
 # 模块用途: 构建任务状态、时间线和归档引用，供工作区同步使用，不从摘要文字猜状态。
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from ...common.json_io import append_private_jsonl_records, read_json_object
-from ..tail_lines import read_last_nonblank_line
+from ..tail_lines import last_event_signature
 
 
 def state_payload(task_id: str, run_id: str, task: Any, now: float) -> dict[str, object]:
@@ -54,22 +53,8 @@ def append_timeline(path: Path, payload: dict[str, object]) -> None:
     append_private_jsonl_records(path, [payload])
 
 
-# LLM: Read only the final nonblank LF record; keep task refs in its own signature and original IO/JSON handling.
-# 函数用途: 有界读取task时间线末条记录，继续使用包含refs的独立签名。
 def _last_event_signature(path: Path) -> tuple[object, ...] | None:
-    if not path.exists():
-        return None
-    try:
-        line = read_last_nonblank_line(path)
-    except OSError:
-        return None
-    if line is None:
-        return None
-    try:
-        payload = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    return _event_signature(payload) if isinstance(payload, dict) else None
+    return last_event_signature(path, _event_signature)
 
 
 def _event_signature(payload: dict[str, object]) -> tuple[object, ...]:

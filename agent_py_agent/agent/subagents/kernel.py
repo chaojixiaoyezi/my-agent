@@ -27,6 +27,7 @@ from .models import (
 )
 from .protocol import build_task_address, build_task_envelope
 from .recovery_eligibility import user_stopped_resume_eligibility
+from .result_registered_artifacts import registry_records
 
 
 # LLM: 查询身份来自宿主 run/task/thread；会话过滤只读规范 attributes，不从提示词或目录名猜归属。
@@ -396,25 +397,7 @@ def _tool_contract(task: SubAgentTask) -> dict[str, object]:
 
 def _artifact_registry_refs(task: SubAgentTask, *, limit: int = 12) -> list[dict[str, object]]:
     attrs = dict(getattr(task, "attributes", {}) or {})
-    value = attrs.get("artifact_registry_refs")
-    if not isinstance(value, list):
-        return []
-    rows: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for item in value:
-        if not isinstance(item, dict):
-            continue
-        row = dict(item)
-        artifact_id = str(row.get("artifact_id") or "").strip()
-        path = str(row.get("path") or "").strip()
-        key = artifact_id or path
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        rows.append(row)
-        if len(rows) >= limit:
-            break
-    return rows
+    return registry_records(attrs.get("artifact_registry_refs"), limit=limit)
 
 
 def _declared_output_refs(task: SubAgentTask) -> list[str]:

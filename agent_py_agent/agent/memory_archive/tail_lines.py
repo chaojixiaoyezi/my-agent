@@ -1,7 +1,9 @@
 # LLM: Read only the suffix needed for the newest nonblank physical-LF record; never search other owners or cache file contents.
-# 模块用途: 为JSONL时间线共享反向有界尾行读取，不解释JSON或事件签名。
+# 模块用途: 为 JSONL 时间线共享有界尾行读取与解码，事件签名由各工作区定义。
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from pathlib import Path
 
 # 尾部行反向分块读取时单次读取的块字节数。
@@ -29,3 +31,21 @@ def read_last_nonblank_line(path: Path) -> str | None:
             fragments.append(parts[0])
     line = b"".join(reversed(fragments)).decode("utf-8")
     return line.removesuffix("\r") if line.strip() else None
+
+
+def last_event_signature(
+    path: Path, signature: Callable[[dict[str, object]], tuple[object, ...]],
+) -> tuple[object, ...] | None:
+    if not path.exists():
+        return None
+    try:
+        line = read_last_nonblank_line(path)
+    except OSError:
+        return None
+    if line is None:
+        return None
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return signature(payload) if isinstance(payload, dict) else None

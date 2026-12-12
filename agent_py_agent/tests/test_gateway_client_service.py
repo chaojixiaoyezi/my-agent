@@ -217,3 +217,34 @@ def test_gateway_http_routes_client_memory_and_history(monkeypatch, tmp_path) ->
 
     assert memory == {"ok": True, "operation": "recent", "records": []}
     assert history == {"ok": True, "thread_id": "thread-1", "turns": []}
+
+
+def test_history_pairing_channel_filter_and_limits():
+    import pytest
+
+    from agent_py_agent.agent.conversation.channels import LOCAL_CHAT_SOURCE
+    from agent_py_agent.cli.chat_parts.history import _paired_gateway_chat_turns
+
+    def row(request_id, role, content, channel=LOCAL_CHAT_SOURCE, **metadata):
+        return SimpleNamespace(channel=channel, role=role, content=content,
+                               metadata={"gateway_request_id": request_id, **metadata})
+
+    rows = [
+        row("a", "assistant", "early"), row("a", "user", "first"), row("b", "user", "second", "feishu"),
+        row("b", "assistant", "remote", "feishu"), row("a", "user", "edited"), row("a", "assistant", "answer"),
+        row("a", "assistant", "aside", assistant_part_id="commentary"),
+        row("a", "assistant", "notice", task_id="t", reason="audit_finding", background_delivery_reason="detached"),
+        row("c", "user", "unfinished"),
+    ]
+    gateway = client_service._paired_history_turns
+    assert gateway(rows, max_turns=2) == (
+        {"request_id": "a", "user_message": "edited", "assistant_message": "answer"},
+        {"request_id": "b", "user_message": "second", "assistant_message": "remote"},
+    )
+    assert _paired_gateway_chat_turns(rows, max_turns=None) == (("edited", "answer"),)
+    with pytest.raises(TypeError):
+        gateway(rows, max_turns=None)
+    rows.append(SimpleNamespace(channel="feishu"))
+    assert _paired_gateway_chat_turns(rows, max_turns=2) == (("edited", "answer"),)
+    with pytest.raises(AttributeError):
+        gateway(rows, max_turns=None)

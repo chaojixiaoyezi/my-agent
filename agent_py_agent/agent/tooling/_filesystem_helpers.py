@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import raise_if_cancelled
+from ..common.text_file_window import artifact_stats as _artifact_stats
 from ..concurrency.daemon_executor import (
     DeferredCall,
     DurableDaemonThreadPoolExecutor,
@@ -848,26 +849,6 @@ def _existing_ref_path(raw: object) -> str:
         return text if Path(text).expanduser().is_file() else ""
     except OSError:
         return ""
-
-
-def _artifact_stats(paths: list[str]) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    for raw in paths:
-        path = Path(raw).expanduser()
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        row: dict[str, object] = {"path": str(raw), "size_bytes": stat.st_size}
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            rows.append(row)
-            continue
-        row["line_count"] = len(text.splitlines())
-        row["char_count"] = len(text)
-        rows.append(row)
-    return rows
 
 
 def _string_list(value: object) -> list[str]:

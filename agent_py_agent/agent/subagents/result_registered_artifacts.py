@@ -13,6 +13,27 @@ from ..artifacts.registry import (
 from .models import SubAgentTask
 
 
+def registry_records(value: object, *, limit: int = 12) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    rows: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        artifact_id = str(row.get("artifact_id") or "").strip()
+        path = str(row.get("path") or "").strip()
+        key = artifact_id or path
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        rows.append(row)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
 # LLM: 只读取 canonical agent_run_workspace_dir 下的 no-follow registry；修改 task 内存投影，由既有收口事务保存。
 # 函数用途: 从工具已落账的最新记录提取交付物；保留读取诊断，排除日志、删除记录和其它代理的产物。
 def collect_registered_artifacts(task: SubAgentTask) -> list[dict[str, object]]:

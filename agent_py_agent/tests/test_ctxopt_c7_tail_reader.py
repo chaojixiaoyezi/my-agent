@@ -223,3 +223,16 @@ def test_append_keeps_distinct_signatures_and_owner_paths(tmp_path, monkeypatch)
         assert len(records) == expected_count
         assert records[-1]["summary"] == "changed summary"
         assert other.read_text(encoding="utf-8") == "private owner-b sentinel\n"
+
+
+def test_signature_errors_stay_outside_read_and_decode_handlers(tmp_path, monkeypatch):
+    path = tmp_path / "timeline.jsonl"
+    path.write_text('{"event":"sync"}\n')
+
+    def fail(_event):
+        raise OSError("signature")
+
+    for workspace in WORKSPACES:
+        monkeypatch.setattr(workspace, "_event_signature", fail)
+        with pytest.raises(OSError, match="signature"):
+            workspace._last_event_signature(path)

@@ -12,7 +12,6 @@ Each subagent run now gets a small filesystem workspace under
 takeover surface for the run.
 """
 
-import json
 import os
 import re
 import tempfile
@@ -359,24 +358,10 @@ def _append_timeline(path: Path, payload: dict[str, object]) -> None:
     append_private_jsonl_records(path, [payload])
 
 
-# LLM: Read only the final nonblank LF record; retain the run-specific signature and original IO/JSON error handling.
-# 函数用途: 有界读取agent-run时间线末条记录的去重签名，不合并task的refs规则。
 def _last_event_signature(path: Path) -> tuple[object, ...] | None:
-    from .tail_lines import read_last_nonblank_line
+    from .tail_lines import last_event_signature
 
-    if not path.exists():
-        return None
-    try:
-        line = read_last_nonblank_line(path)
-    except OSError:
-        return None
-    if line is None:
-        return None
-    try:
-        payload = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    return _event_signature(payload) if isinstance(payload, dict) else None
+    return last_event_signature(path, _event_signature)
 
 
 def _event_signature(payload: dict[str, object]) -> tuple[object, ...]:
