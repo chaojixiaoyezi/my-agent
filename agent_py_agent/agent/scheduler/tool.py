@@ -1506,6 +1506,13 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
         "delivered_to_conversation": run.get("transcript_delivered") is True,
         "error_code": run.get("error_code") or "",
     }
+    pre_script = run.get("pre_script_observation")
+    if isinstance(pre_script, dict):
+        observation = {key: pre_script[key] for key in ("status", "started", "exit_code", "error_code")
+                       if key in pre_script}
+        if not metadata_only and pre_script.get("error_message"):
+            observation["error_message"] = pre_script["error_message"]
+        payload["pre_script_observation"] = observation
     if not metadata_only:
         payload.update({
             'execution_target': run.get('execution_target'),
