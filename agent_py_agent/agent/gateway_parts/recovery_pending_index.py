@@ -559,6 +559,8 @@ class RecoveryPendingIndex:
         self.root = Path(root)
         self.blocking, self.deadline = blocking, deadline
         self.path = self.root / "projection_state" / _RECOVERY_INDEX_FILENAME
+        # 本实例的刷新是否推进了目录发现游标（含走完一轮）；限时车道据此区分真进展与仅超时的空拍。
+        self.discovery_advanced = False
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -851,6 +853,7 @@ class RecoveryPendingIndex:
                 _set_inproc_scan_cursor(
                     self.path, database_identity, kind, directory_identity, next_cookie, pass_stamp, db_marker,
                 )
+                self.discovery_advanced = True
             _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
             return tuple(audited)
 
@@ -900,6 +903,7 @@ class RecoveryPendingIndex:
                     self._set(db, f"scan_after_{kind}", time.time() + _RECOVERY_FULL_AUDIT_SECONDS)
         if scan:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
+            self.discovery_advanced = self.discovery_advanced or new_row_safe
         _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
         if invalid:
             _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
@@ -1027,6 +1031,12 @@ class RecoveryPendingIndex:
             raise ValueError("invalid recovery projection kind")
         with self._read_connection() as db:
             return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
+
+    # 函数用途: 只读取指定键的当前版本与待核态，供停放到期按键复核；索引里已没有的键不返回。
+    def versions(self, kind: str, keys) -> tuple[tuple[str, int, int], ...]:
+        with self._read_connection() as db:
+            rows = self._page_entries(db, kind, tuple(keys))
+        return tuple((key, version, pending) for key, (version, pending, _stamp) in rows.items())
 
     def terminal_work_state(self) -> tuple[bool, int]:
         """同一只读快照分别读可运行投影及隔离数量。"""

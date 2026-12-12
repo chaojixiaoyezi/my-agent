@@ -2048,7 +2048,10 @@ class _RequestDispatcher:
         self._projection_page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
         expired = page.get("budget_exhausted") or time.monotonic() >= deadline
         self._projection_page_deferred = bool(expired or page.get("scan_pending"))
-        self._projection_deadline_yield = bool(expired and not (page.get("selected") or projected or errors))
+        # 推进了发现游标（真进展）或游标锁忙（争用）都不按“仅超时”退避，沿 0.75 秒节拍续跑。
+        self._projection_deadline_yield = bool(expired and not (
+            page.get("selected") or projected or errors or page.get("discovery_advanced")
+            or page.get("cursor_contended")))
 
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
     #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
@@ -2116,7 +2119,9 @@ class _RequestDispatcher:
             should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
         )
         raise_if_input_reconcile_unsettled(summary)
-        if (not yield_to_dispatch and summary and summary.get("yielded") and time.monotonic() >= deadline):
+        # 本片推进了回执发现游标是真进展，不算仅超时的空拍。
+        if (not yield_to_dispatch and summary and summary.get("yielded") and not summary.get("discovery_advanced")
+                and time.monotonic() >= deadline):
             summary["deadline_yield"] = True
         return summary
 

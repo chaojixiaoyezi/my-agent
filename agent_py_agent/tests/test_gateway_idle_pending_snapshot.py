@@ -1,6 +1,8 @@
 """限时维护的空页证据、超时退避与冷库头提示。"""
+import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -154,3 +156,121 @@ def test_input_writing_before_rename_cancels_idle_even_without_directory_change(
     assert not summary.get("receipt_domain_settled")
     assert seen == [directory / "writing.json"]
     assert index.page("receipt")[0][1] >= version
+
+
+class _Clock:
+    """真实时钟加模拟偏移：车道睡眠与模拟慢盘都只推进偏移。"""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return time.monotonic() + self.offset
+
+    def time(self):
+        return time.time() + self.offset
+
+
+def _confirmed_rows(dispatcher, kind, count):
+    directory = dispatcher.paths.terminal if kind == "terminal" else dispatcher.paths.root / "input_receipts"
+    directory.mkdir(parents=True)
+    for number in range(count):
+        (directory / f"r{number:05d}.json").write_text("{}")
+    index = pending.RecoveryPendingIndex(dispatcher.paths.root)
+    for _ in range(count):
+        index.refresh(kind, directory)
+        while page := index.page(kind):
+            for key, version in page:
+                assert index.acknowledge(kind, key, version, pending.projection_file_stamp(directory / f"{key}.json"))
+        if index.settled(kind, directory):
+            return index, directory
+    raise AssertionError("历史行未能静置")
+
+
+@pytest.mark.parametrize("kind", ["receipt", "terminal"])
+def test_overrun_tick_that_advanced_discovery_keeps_pace(tmp_path, monkeypatch, kind):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
+
+    monkeypatch.setattr(inbox_fairness, "reconcile_gateway_inbox", lambda *a, **kw: None)
+    monkeypatch.setattr(recovery, "_terminal_marker_audit_matches", lambda *a: True)
+    dispatcher = _dispatcher(tmp_path)
+    index, _directory = _confirmed_rows(dispatcher, kind, 400)
+    with index.connect() as db:
+        index._set(db, f"scan_after_{kind}", 0)
+    clock = _Clock()
+    monkeypatch.setattr(loops, "time", clock)
+    monkeypatch.setattr(inputs, "time", clock)
+    scanned = []
+    original_page = pending.directory_page
+
+    def directory_page(*args, **kwargs):
+        names, cookie, complete = original_page(*args, **kwargs)
+        scanned.append(len(names))
+        return names, cookie, complete
+
+    monkeypatch.setattr(pending, "directory_page", directory_page)
+    owner, name = ((loops, "repair_gateway_terminal_projections") if kind == "terminal"
+                   else (inputs, "_reconcile_receipt_paths"))
+    original = getattr(owner, name)
+
+    def overrun(*args, **kwargs):
+        result = original(*args, **kwargs)
+        clock.offset += 10  # 本片做完才越过时限，只模拟慢盘。
+        return result
+
+    monkeypatch.setattr(owner, name, overrun)
+    step = dispatcher._projection_lane_step if kind == "terminal" else dispatcher._reconcile_lane_step
+    idle = IdleBackoff()
+    waits = []
+    for _ in range(6):
+        result = step()
+        waits.append(idle.next_wait(result) if isinstance(result, LaneIdle) else float(result))
+    # 每拍都推进了发现游标、整轮尚未走完：这是真进展，须保持 0.75 秒节拍。
+    assert len(scanned) >= 6 and min(scanned) > 0 and not index.caught_up(kind), scanned
+    assert waits == [0.75] * 6, waits
+
+
+def test_parked_closeout_is_rechecked_at_expiry_not_after_rotation(tmp_path, monkeypatch):
+    dispatcher = _dispatcher(tmp_path)
+    paths = dispatcher.paths
+    index, directory = _confirmed_rows(dispatcher, "terminal", 160)
+    clock = _Clock()
+    for module in (loops, recovery, pending):
+        monkeypatch.setattr(module, "time", clock)
+    parked = set()
+    monkeypatch.setattr(recovery, "_terminal_marker_audit_stamps", lambda *a: None)
+    monkeypatch.setattr(recovery, "_terminal_projection_marker_matches",
+                        lambda paths, canonical, **kw: canonical.stem not in parked)
+    monkeypatch.setattr(recovery, "_terminal_projection_current_marker", lambda *a, **kw: {})
+    woken = []
+    original_wake = pending.RecoveryPendingIndex.wake
+
+    def wake(self, kind, request_id, version):
+        woken.append((request_id, clock.time()))
+        return original_wake(self, kind, request_id, version)
+
+    monkeypatch.setattr(pending.RecoveryPendingIndex, "wake", wake)
+    step = dispatcher._projection_lane_step
+    for _ in range(40):
+        clock.offset += float(step())
+        if index.caught_up("terminal"):
+            break
+    assert index.caught_up("terminal") and not woken
+    # 选刚审计过的行：按页轮转要整整一圈（10 页）后才会再看到它。
+    key = pending._get_inproc_audit_cursor(index.path, pending._regular_identity(index.path), "terminal", "")
+    key = key or "r00159"
+    marker = recovery._terminal_projection_marker_path(paths, key)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    expires = clock.time() + 60
+    marker.write_text(json.dumps({"capability_closeout_pending": True, "capability_closeout_retry_at": expires}))
+    parked.add(key)
+    # 投影车道确认停放行时经同一入口读到停放期。
+    assert recovery._terminal_projection_parked_until(paths, directory / f"{key}.json") == expires
+    while clock.time() < expires + 900 and key not in {name for name, _moment in woken}:
+        clock.offset += float(step())
+    late = [moment - expires for name, moment in woken if name == key]
+    assert late and late[0] <= 60, (late, len(woken))

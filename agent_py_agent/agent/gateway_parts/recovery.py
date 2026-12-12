@@ -1647,7 +1647,26 @@ def _terminal_projection_parked_until(paths: GatewayPaths, canonical: Path, *, n
     parked_until = _capability_closeout_parked_until(report.payload, now)
     if parked_until is None or _terminal_projection_current_marker(paths, canonical, marker_report=report) is None:
         return None
+    _note_terminal_parked(canonical, parked_until)
     return parked_until
+
+
+# 函数用途: 记下停放行的到期时刻（复用审计缓存的锁与容量上限），供投影车道到期按键复核。
+def _note_terminal_parked(canonical: Path, until: float) -> None:
+    with _TERMINAL_MARKER_AUDIT_LOCK:
+        parked = _TERMINAL_PARKED_UNTIL.setdefault(canonical.parent, {})
+        if canonical.stem in parked or len(parked) < _TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT:
+            parked[canonical.stem] = until
+        if len(_TERMINAL_PARKED_UNTIL) > _TERMINAL_CANDIDATES_CACHE_MAX_COUNT:
+            _TERMINAL_PARKED_UNTIL.pop(next(iter(_TERMINAL_PARKED_UNTIL)))
+
+
+# 函数用途: 复核过的到期停放行出账；复核中重新停放（到期时刻已后移）的保留。
+def _forget_due_parked(parked: dict, keys, now: float) -> None:
+    with _TERMINAL_MARKER_AUDIT_LOCK:
+        for key in keys:
+            if parked.get(key, now) <= now:
+                parked.pop(key, None)
 
 
 # LLM: S5-1c：投影车道的确认口径 = 严格一致，或能力收口停放中；严格核对先走（测试替身与原快速路径不变）。
@@ -1759,6 +1778,8 @@ _TERMINAL_MARKER_AUDIT_CACHE: dict[str, tuple[tuple, float]] = {}
 _TERMINAL_MARKER_AUDIT_LOCK = threading.Lock()
 # 规范目录不变时也要轮转停放到期和派生文件损坏的复核。只记成功完成的一页。
 _TERMINAL_AUDIT_AFTER: dict[Path, float] = {}
+# 本进程见过的停放行到期时刻（按终态目录）；到期即按键复核，不等审计页轮转到它。重启后由启动全量发现重新记上。
+_TERMINAL_PARKED_UNTIL: dict[Path, dict[str, float]] = {}
 
 
 # LLM: S5-1c P4：缓存键只用投影目录给出的派生文件（marker、两种展示投影、答复）；canonical不必再stat——审计返回的已确认行
@@ -1811,10 +1832,21 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
         check_io_deadline(index.deadline)
         audited = index.refresh("terminal", paths.terminal, force=force)
         now = time.time()
+        with _TERMINAL_MARKER_AUDIT_LOCK:
+            parked = _TERMINAL_PARKED_UNTIL.get(paths.terminal, {})
+            due = {key for key, until in parked.items() if until <= now}
+        if due:
+            # 停放到期的行并入本页按键复核；索引里已没有的行直接出账。
+            rows = index.versions("terminal", due)
+            seen = {row[0] for row in audited}
+            audited = (*audited, *(row for row in rows if row[0] not in seen))
+            _forget_due_parked(parked, due.difference(row[0] for row in rows), now)
         for key, version, pending in audited:
             check_io_deadline(index.deadline)
             if not pending and not _terminal_marker_audit_matches(paths, paths.terminal / f"{key}.json", now):
                 index.wake("terminal", key, version)
+            if key in due:
+                _forget_due_parked(parked, (key,), now)
         check_io_deadline(index.deadline)
     except (BlockingIOError, ProjectionReadUnavailableError) as exc:
         if index.deadline is None or not _retryable_recovery_io(exc):
@@ -1829,7 +1861,8 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
 
 def _recorded_terminal_page(index, directory, *, after, limit, force):
     with _TERMINAL_MARKER_AUDIT_LOCK:
-        audit_after = _TERMINAL_AUDIT_AFTER.get(directory, 0)
+        audit_after = min(_TERMINAL_AUDIT_AFTER.get(directory, 0),
+                          min(_TERMINAL_PARKED_UNTIL.get(directory, {}).values(), default=math.inf))
     try:
         return index.maintenance_page("terminal", directory, after=after, limit=limit,
                                       audit_due=force or time.time() >= audit_after)
@@ -1950,9 +1983,9 @@ def _repair_gateway_terminal_projection_page(
     except BlockingIOError:
         if deadline is None:
             raise
-        return _terminal_page_deferred(page_report, deadline)
+        return _terminal_page_deferred(page_report, deadline, contended=True)
     if cursor_report.lock_busy and deadline is not None:
-        return _terminal_page_deferred(page_report, deadline)
+        return _terminal_page_deferred(page_report, deadline, contended=True)
     cursor = cursor_report.payload if cursor_report.load_error is None else None
     cursor = cursor if isinstance(cursor, dict) else {}
     persisted_name = str(cursor.get("last_name") or "")
@@ -1985,12 +2018,12 @@ def _repair_gateway_terminal_projection_page(
             elif not pending:
                 discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
                 if discovery_pending:
-                    return _terminal_page_deferred(page_report, deadline)
+                    return _terminal_page_deferred(page_report, deadline, advanced=index.discovery_advanced)
                 pending = index.page("terminal", after=after, limit=page_limit)
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:
             if deadline is None or not _retryable_recovery_io(exc) or time.monotonic() < deadline:
                 raise
-            return _terminal_page_deferred(page_report, deadline)
+            return _terminal_page_deferred(page_report, deadline, advanced=index.discovery_advanced)
     selected = tuple((paths.terminal / f"{key}.json", version) for key, version in pending)
     _cache_terminal_candidates(paths.terminal, directory_stamp, tuple(path for path, _version in selected))
     settlement_pending = False
@@ -2099,6 +2132,7 @@ def _repair_gateway_terminal_projection_page(
             discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
         budget_exhausted = budget_exhausted or (deadline is not None and time.monotonic() >= deadline)
     runnable_pending = True
+    contended = False
     quarantined = cursor.get("quarantined", 0)
     quarantined = quarantined if type(quarantined) is int and quarantined >= 0 else 0
     with segment_stage("cursor"):
@@ -2123,6 +2157,7 @@ def _repair_gateway_terminal_projection_page(
         if not _terminal_projection_cursor_unchanged(cursor, state):
             checkpoint_deferred = _checkpoint_terminal_visit(cursor_path, state, deadline)
             budget_exhausted = budget_exhausted or checkpoint_deferred
+            contended = checkpoint_deferred
             with _TERMINAL_RETRY_GATE:
                 if checkpoint_deferred:
                     _TERMINAL_VISIT_PROGRESS[cursor_path] = (cursor_generation, last_name)
@@ -2135,14 +2170,19 @@ def _repair_gateway_terminal_projection_page(
         page_report["selected"] = len(selected)
         page_report["scan_pending"] = runnable_pending or budget_exhausted
         page_report["discovery_pending"] = discovery_pending
+        # 推进了发现游标（真进展）或游标锁忙未存档（争用）都不是“仅超时”的空拍。
+        page_report["discovery_advanced"] = index.discovery_advanced
+        page_report["cursor_contended"] = contended
         if budget_exhausted:
             page_report["budget_exhausted"] = True
     return projected, errors
 
 
-def _terminal_page_deferred(page_report, deadline: float | None) -> tuple[int, list[dict]]:
+def _terminal_page_deferred(page_report, deadline: float | None, *, contended: bool = False,
+                            advanced: bool = False) -> tuple[int, list[dict]]:
     if page_report is not None:
-        page_report.update(selected=0, scan_pending=True, discovery_pending=True)
+        page_report.update(selected=0, scan_pending=True, discovery_pending=True,
+                           cursor_contended=contended, discovery_advanced=advanced)
         if deadline is not None and time.monotonic() >= deadline:
             page_report["budget_exhausted"] = True
     return 0, []
