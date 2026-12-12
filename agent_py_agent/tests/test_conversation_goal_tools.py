@@ -220,8 +220,8 @@ def test_goal_controls_are_visible_without_search_by_default(tmp_path) -> None:
     visible = {spec.name for spec in agent.tools.model_visible_specs()}
     assert {"get_goal", "create_goal", "update_goal"} <= visible
     description = agent.tools.tools["create_goal"].model_spec.description
-    assert "at most one unfinished goal" in description
-    assert "does not create a second executor" in description
+    assert "每个代理只允许一个未完成目标" in description
+    assert "改名不会新增执行者" in description
 
 
 @pytest.mark.parametrize("status", ["active", "complete", "paused", "blocked", "budget_limited", "usage_limited"])

@@ -450,12 +450,10 @@ def _record_pair(store: object, sender_thread_id: str, target_thread_id: str) ->
 def build_get_session_task_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=_GET_NAME,
-        description=(
-            "查询一条会话间任务的状态、正文引用与结果 refs。只读，不改变任务状态。"
-        ),
+        description="只读会话任务状态、正文引用和结果引用。",
         input_schema={
             "type": "object",
-            "properties": {"task_id": {"type": "string", "description": "create_session_task 回执里的 task_id。"}},
+            "properties": {"task_id": {"type": "string", "description": "取 create_session_task 回执编号。"}},
             "required": ["task_id"],
             "additionalProperties": False,
         },
@@ -465,7 +463,7 @@ def build_get_session_task_model_spec() -> ToolModelSpec:
             avoid_when=("要取消任务用 cancel_session_task",),
             keywords=("任务状态", "查询任务", "session task status"),
             default_deferred=True,
-            deferred_summary="查询已派会话任务的状态和结果引用",
+            deferred_summary="查会话任务状态和结果",
             examples=('{"tool":"get_session_task","task_id":"stask-abc"}',),
         ),
     )
@@ -476,13 +474,10 @@ def build_get_session_task_model_spec() -> ToolModelSpec:
 def build_cancel_session_task_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=_CANCEL_NAME,
-        description=(
-            "取消一条尚未结束的会话间任务。已是终态的任务不会被改写，返回当前状态。"
-            "成功只证明任务记录已取消并把取消通知排队给派活的会话，不证明目标已停止正在执行的工作。"
-        ),
+        description="取消未结束的会话任务。仅 stop_confirmed=true 证明已停止，withdrawn_from_queue=true 证明已撤回。",
         input_schema={
             "type": "object",
-            "properties": {"task_id": {"type": "string", "description": "要取消的任务编号。"}},
+            "properties": {"task_id": {"type": "string", "description": "派活回执编号。"}},
             "required": ["task_id"],
             "additionalProperties": False,
         },
@@ -492,7 +487,7 @@ def build_cancel_session_task_model_spec() -> ToolModelSpec:
             avoid_when=("只是想看状态用 get_session_task",),
             keywords=("取消任务", "撤回", "cancel session task"),
             default_deferred=True,
-            deferred_summary="取消一条尚未结束的会话间任务",
+            deferred_summary="取消未结束的会话任务",
             examples=('{"tool":"cancel_session_task","task_id":"stask-abc"}',),
         ),
     )

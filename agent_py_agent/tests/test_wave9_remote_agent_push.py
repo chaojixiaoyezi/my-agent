@@ -311,7 +311,8 @@ def test_push_requires_exactly_one_configured_endpoint(receiver):
         result = tool.execute(payload(**endpoints))
         assert not result.ok and result.error_code == "REMOTE_PUSH_ENDPOINT_INVALID"
         assert result.effect_outcome == "not_started"
-        assert all(term in result.next_action for term in ("endpoint_ref", "endpoint_url", "二选一"))
+        for message in (result.next_action, tool.model_spec.description):
+            assert all(term in message for term in ("endpoint_ref", "endpoint_url", "二选一"))
     assert not list(server.paths.inbox.glob("*.json"))
 
 

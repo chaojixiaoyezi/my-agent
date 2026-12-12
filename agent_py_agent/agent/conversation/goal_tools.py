@@ -125,15 +125,15 @@ def _goal_response(
 class GetGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="get_goal",
-        description="Get this agent's current goal and retained history, including status, budgets, token and elapsed-time usage.",
+        description="只读当前目标及历史、状态、预算、用量和耗时。历史记录不代表待办。",
         input_schema={"type": "object", "properties": {
-            "target_run_id": {"type": "string", "description": "Optional exact direct-child run ID; omit for your own Goal."},
-            "metadata_only": {"type": "boolean", "description": "只返回编号、状态、版本、时间和用量；排除目标正文与名字。"},
+            "target_run_id": {"type": "string", "description": "直属子代理运行编号，默认自己。"},
+            "metadata_only": {"type": "boolean", "description": "隐藏目标正文和名称。"},
         }, "additionalProperties": False},
         hints=ToolModelHints(
             category="goal",
-            use_cases=("Read the current persisted thread goal",),
-            keywords=("goal", "status", "budget"),
+            use_cases=("查看持续目标和用量",),
+            keywords=("goal", "status", "budget", "持续目标", "预算"),
         ),
     )
     runtime_policy = ToolRuntimePolicy(
@@ -212,28 +212,24 @@ class CreateGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="create_goal",
         description=(
-            "Create a goal only when explicitly requested by the user or system/developer instructions; "
-            "do not infer goals from ordinary tasks. Omit token_budget and duration_seconds unless the user "
-            "explicitly supplies a limit; do not invent a timeout. Omission means no time or token cap. "
-            "Each agent has at most one unfinished goal. A different name does not create a second executor. "
-            "Use update_goal to revise the current objective. Delegated agents have their own goals and "
-            "optional task_progress Todo; a Todo is not required to begin or finish work."
+            "仅按用户、系统或开发者明确要求创建持续目标。每个代理只允许一个未完成目标，改名不会新增执行者。"
+            "已有目标用 update_goal 修改。仅用户指定时填预算或时限，默认不限。"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "objective": {"type": "string", "description": "Concrete persisted objective."},
-                "token_budget": {"type": "integer", "minimum": 1, "description": "Explicitly requested positive token budget."},
-                "name": {"type": "string", "minLength": 1, "description": "Optional display name; never starts another agent."},
-                "duration_seconds": {"type": "integer", "minimum": 1, "description": "Optional duration explicitly requested by the user."},
+                "objective": {"type": "string", "description": "持续目标正文。"},
+                "token_budget": {"type": "integer", "minimum": 1, "description": "用户指定的 token 上限。"},
+                "name": {"type": "string", "minLength": 1, "description": "展示名。"},
+                "duration_seconds": {"type": "integer", "minimum": 1, "description": "用户指定的秒数。"},
             },
             "required": ["objective"],
             "additionalProperties": False,
         },
         hints=ToolModelHints(
             category="goal",
-            use_cases=("The user or system explicitly requests a persistent goal",),
-            avoid_when=("Ordinary tasks that did not explicitly request a goal",),
+            use_cases=("明确要求创建持续目标",),
+            avoid_when=("普通任务未要求持续目标",),
             keywords=("goal", "persistent objective"),
         ),
     )
@@ -340,11 +336,9 @@ class UpdateGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="update_goal",
         description=(
-            "Revise this agent’s existing goal without shrinking scope to claim success. Objective-only changes preserve status, identity and usage. "
-            "Mark complete only after all required work is achieved. Mark blocked only when the same blocker has persisted for at least three "
-            "consecutive goal turns, including the triggering turn, and no useful progress is possible without external change or user input; "
-            "restart that count after a resumed blocked goal. Difficulty, uncertainty, low budget or stopping are not completion/blocking evidence. "
-            "Pause, resume and budgets remain user/system controlled. On budgeted completion report actual structured token usage."
+            "修订目标勿缩小范围。全部达成才标 complete，有预算时报告实际用量。"
+            "同一阻碍持续至少三轮（含本轮），且必须等待外部变化或用户输入才能推进，才标 blocked。"
+            "恢复后重新计数。暂停、恢复和预算由用户或系统控制。"
         ),
         input_schema={
             "type": "object",
@@ -352,28 +346,28 @@ class UpdateGoalTool(BaseTool):
                 "status": {
                     "type": "string",
                     "enum": ["complete", "blocked"],
-                    "description": "Optional terminal status under the goal lifecycle rules.",
+                    "description": "完成或阻塞。",
                 },
                 "objective": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 4000,
-                    "description": "Updated persisted goal objective text (1-4000 chars); preserves existing goal lifecycle status, identity, and token usage.",
+                    "description": "仅改正文时保留状态、编号和用量。",
                 },
                 "expected_revision": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optimistic concurrency revision integer (>= 1) read from get_goal; required when updating a direct child via target_run_id and prevents stale concurrent overwrites.",
+                    "description": "填 get_goal 返回的版本，指定下级时必填。",
                 },
-                "target_run_id": {"type": "string", "description": "Optional exact direct-child run ID; omit for your own Goal. A child objective edit preserves its lifecycle."},
+                "target_run_id": {"type": "string", "description": "直属子代理运行编号，默认自己。"},
             },
             "anyOf": [{"required": ["status"]}, {"required": ["objective"]}],
             "additionalProperties": False,
         },
         hints=ToolModelHints(
             category="goal",
-            use_cases=("Mark an existing goal complete or genuinely blocked",),
-            avoid_when=("The goal still has useful work available",),
+            use_cases=("修订目标或标记完成、阻塞",),
+            avoid_when=("仍能推进时勿标记完成或阻塞",),
             keywords=("goal", "complete", "blocked"),
         ),
     )
