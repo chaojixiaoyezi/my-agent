@@ -47,14 +47,6 @@ BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
         "HTTPRequestHandler-style logging override accepts formatter arguments; "
         "R1-02 resilience-drill proxy script, not a product service parameter entry point."
     ),
-    "agent_py_agent/agent/concurrency/retry.py:wrapper": (
-        "Transparent retry decorator forwarding must preserve arbitrary callable signatures; "
-        "this is infrastructure, not a product service interface."
-    ),
-    "agent_py_agent/agent/concurrency/retry.py:run": (
-        "Transparent retry runner forwards arbitrary callable arguments; "
-        "callers must not use this as a product interface pattern."
-    ),
     "agent_py_agent/agent/observability/health_metrics.py:start": (
         "Thread-birth counter installed over threading.Thread.start must keep the stdlib method "
         "signature and forward it unchanged; not a product service interface."
@@ -110,14 +102,6 @@ BUNDLE_KWARG_FUNCTION_EXEMPTIONS = {
     "agent_py_agent/agent/retrieval/embedding_usage.py:wrapper": (
         "Transparent purpose-labelling decorator (counted_as) must preserve arbitrary method signatures; "
         "嵌入用量计数的用途标注，不是产品服务接口。"
-    ),
-    "agent_py_agent/agent/concurrency/retry.py:wrapper": (
-        "Transparent retry decorator forwarding must preserve arbitrary callable signatures; "
-        "this is infrastructure, not a product service interface."
-    ),
-    "agent_py_agent/agent/concurrency/retry.py:run": (
-        "Transparent retry runner forwards arbitrary callable arguments; "
-        "callers must not use this as a product interface pattern."
     ),
     "agent_py_agent/agent/observability/health_metrics.py:start": (
         "Thread-birth counter installed over threading.Thread.start must keep the stdlib method "

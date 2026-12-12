@@ -13,12 +13,6 @@ class ConcurrencyConflictError(Exception):
         )
 
 
-class AuditLogError(Exception):
-
-    pass
-
-
 __all__ = [
     "ConcurrencyConflictError",
-    "AuditLogError",
 ]

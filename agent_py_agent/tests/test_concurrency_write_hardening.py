@@ -1,15 +1,13 @@
-"""并发写文件加锁/原子化加固回归(H4 / H5 / H8)。
+"""并发写文件加锁/原子化加固回归(H5 / H8)。
 
 背景:仓里已有原子写 + 加锁原语(io/jsonl.append_jsonl 的线程锁+flock 双层、
-common/json_io.write_json_file_atomic 的 temp+os.replace),但三条关键路径没用上:
+common/json_io.write_json_file_atomic 的 temp+os.replace),但两条关键路径没用上:
 
-- H4 OptimisticLock.release/set_version:读-查-写之间无 OS 级锁,纯 TOCTOU,
-  两进程同读 version=N、同过检查、同写 N+1 → 丢更新(两边都自以为成功)。
 - H5 AuditLogger._write_to_file:裸 open("a")+write,并发 log 行内交错出半行 JSON。
 - H8 gateway daemon_metadata._write_json_file:裸 write_text 非原子,写一半崩溃留半截
   JSON;半截 scoped-lock 锁文件会让 acquire_scoped_lock 永久拒绝接管,gateway 卡死。
 
-所有断言基于确定性事实(最终版本计数、每行 JSON 可解析、文件内容完整),
+所有断言基于确定性事实(每行 JSON 可解析、文件内容完整),
 不靠 sleep 碰运气。并发用 threading 模拟即可(无需真多进程)。
 """
 
@@ -28,120 +26,10 @@ from agent_py_agent.agent.audit.logger import (
     AuditStatus,
     LogParams,
 )
-from agent_py_agent.agent.concurrency.exceptions import ConcurrencyConflictError
-from agent_py_agent.agent.concurrency.optimistic_lock import OptimisticLock
 from agent_py_agent.agent.gateway_parts.daemon_metadata import (
     _read_json_file,
     _write_json_file,
 )
-
-
-class _Config:
-    """OptimisticLock 只读 subagent_workspace。"""
-
-    def __init__(self, workspace: Path):
-        self.subagent_workspace = str(workspace)
-
-
-# ---------------------------------------------------------------------------
-# H4:OptimisticLock 读-改-写在 flock 临界区内,并发不丢更新
-# ---------------------------------------------------------------------------
-
-
-def test_h4_concurrent_release_no_lost_update(tmp_path: Path):
-    """N 个线程对同一 task 做"读当前版本 → release(CAS+1)",带冲突重试。
-
-    真正的 CAS 应当:每次成功的 release 恰好把版本 +1,冲突的重试直到成功。
-    最终版本必须 == 起始版本(1) + 成功次数;因为每个线程都坚持重试到成功,
-    成功次数 == 线程数 → 最终版本 == 1 + N。若 release 是 TOCTOU(旧实现),
-    两线程会同读 N 同写 N+1,丢更新,最终版本 < 1 + N → 测试失败。
-    """
-    lock = OptimisticLock(_Config(tmp_path))
-    task_id = "task-h4"
-    threads = 24
-
-    # 初始化到版本 1。
-    assert lock.acquire(task_id) == 1
-
-    success = threading.Semaphore(0)
-    barrier = threading.Barrier(threads)
-
-    def worker(_idx: int) -> None:
-        barrier.wait()  # 尽量让所有线程在同一时刻冲进临界区,最大化竞态。
-        while True:
-            current = lock.acquire(task_id)
-            try:
-                lock.release(task_id, current)
-                success.release()
-                return
-            except ConcurrencyConflictError:
-                # 别人抢先 +1 了,读最新版本重试,绝不放弃。
-                continue
-
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        list(pool.map(worker, range(threads)))
-
-    # 每个线程都恰好成功一次。
-    acquired = 0
-    while success.acquire(blocking=False):
-        acquired += 1
-    assert acquired == threads
-
-    # 关键不丢更新断言:每次成功 +1,起始 1,故最终版本 == 1 + N。
-    assert lock.acquire(task_id) == 1 + threads
-
-    # 落盘文件必须是完整合法 JSON(原子写,绝无半截)。
-    lock_path = tmp_path / task_id / "task.json.lock"
-    data = json.loads(lock_path.read_text(encoding="utf-8"))
-    assert data["version"] == 1 + threads
-
-
-def test_h4_concurrent_set_version_last_write_complete(tmp_path: Path):
-    """并发 set_version(无条件覆写)下,文件任何时刻读出来都是完整 JSON,
-    且最终值是某个写入过的合法版本(原子 temp+replace,不会读到半截)。"""
-    lock = OptimisticLock(_Config(tmp_path))
-    task_id = "task-h4-set"
-    lock_path = tmp_path / task_id / "task.json.lock"
-    versions = list(range(1, 201))
-
-    read_errors: list[str] = []
-    stop = threading.Event()
-
-    def reader() -> None:
-        # 持续并发读,任何一次读到半截 JSON 都记错。
-        while not stop.is_set():
-            if lock_path.exists():
-                try:
-                    json.loads(lock_path.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError) as exc:
-                    read_errors.append(repr(exc))
-
-    reader_thread = threading.Thread(target=reader)
-    reader_thread.start()
-    try:
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            list(pool.map(lambda v: lock.set_version(task_id, v), versions))
-    finally:
-        stop.set()
-        reader_thread.join(timeout=5)
-
-    assert read_errors == [], f"reader saw torn JSON: {read_errors[:3]}"
-    final = json.loads(lock_path.read_text(encoding="utf-8"))
-    assert final["version"] in versions
-
-
-def test_h4_release_conflict_still_raises(tmp_path: Path):
-    """加锁后,过期 expected_version 仍必须抛 ConcurrencyConflictError(对外行为不变)。"""
-    lock = OptimisticLock(_Config(tmp_path))
-    task_id = "task-h4-conflict"
-    v1 = lock.acquire(task_id)
-    lock.release(task_id, v1)  # 版本 → 2
-    with pytest.raises(ConcurrencyConflictError) as ctx:
-        lock.release(task_id, v1)  # 用旧版本号
-    assert ctx.value.task_id == task_id
-    assert ctx.value.expected_version == v1
-    assert ctx.value.actual_version == 2
-
 
 # ---------------------------------------------------------------------------
 # H5:审计并发 log 不损坏,每行都是完整可解析 JSON
