@@ -79,10 +79,16 @@ def test_r3_r8_context_revalidation_and_detail(tmp_path):
 def test_r3_owner_layout_roundtrip(tmp_path, parts, owner):
     home = tmp_path / "owners" / parts
     _record(home, owner=owner)
+    assert bg.canonical_observation_owner_id(home) == owner
     assert bg.list_background_processes(home, thread_id="history", expected_owner_id=owner)["projection_ok"]
     descendant = home / "nested"
+    assert bg.canonical_observation_owner_id(descendant) is None
+    missing = bg.list_background_processes(descendant, thread_id="history", expected_owner_id=owner)
+    assert not missing["projection_ok"] and missing["errors"][0]["error_code"] == "OWNER_MISMATCH"
+    assert not descendant.exists()
     _record(descendant, owner=owner)
-    assert not bg.list_background_processes(descendant, thread_id="history")["projection_ok"]
+    rejected = bg.list_background_processes(descendant, thread_id="history", expected_owner_id=owner)
+    assert not rejected["projection_ok"] and rejected["errors"][0]["error_code"] == "OWNER_MISMATCH"
 
 
 # LLM: 原生v1全条校验和非access身份字段不得被缺省home旁路；错误不能靠其他线程洗白。
