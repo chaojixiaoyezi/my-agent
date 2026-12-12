@@ -528,7 +528,7 @@ def test_capability_registry_real_install_disable_uninstall(tmp_path):
             'assets', 'asset_counts', 'digest', 'revision'} <= rows[0].keys()
     snapshot = provider.enabled_capability_packages(owner)[0]
     assert api(snapshot, 'to_card')()['application_scope'] == {}
-    assert api(snapshot, 'to_detail')()['assets']['skills']
+    assert api(snapshot, 'to_card')()['assets']['skills']
     revoked = store.change_activation(PluginActivationRequest('disable', active.revision,
         replace(active.activation, phase='revoked'))).installation
     assert listing(owner.home_dir, include_disabled=False) == []
@@ -536,21 +536,6 @@ def test_capability_registry_real_install_disable_uninstall(tmp_path):
     released, _ = store.release_activation(owner, None, revoked, 'disable')
     store.remove('w1-remove', 'story-content', released.installation)
     assert listing(owner.home_dir) == []
-
-
-# LLM: 排序仅软偏好，不执行包、不扩大授权；稳定顺序及禁用记录不得抢首位。
-# 函数用途: 验证workbench/domain/tag和显式偏好四类上下文提升。
-@pytest.mark.parametrize('context', [dict(workbench_id='security'), dict(domain='pentest'),
-    dict(workspace_tags=['redteam']), dict(preferred_pack_ids=['target'])])
-def test_package_context_ranking(context):
-    from agent_py_agent.agent.capability import package_provider as provider
-    packages = [{'package_id': 'plain', 'enabled': True, 'application_scope': {}},
-        {'package_id': 'disabled', 'enabled': False, 'application_scope': {'workbenches': ['security']}},
-        {'package_id': 'target', 'enabled': True, 'application_scope': {'workbenches': ['security'],
-            'domains': ['pentest'], 'workspace_tags': ['redteam']}}]
-    ranked = api(provider, 'rank_packages_for_context')(packages, **context)
-    assert ranked[0]['package_id'] == 'target'
-    assert packages[0]['package_id'] == 'plain'
 
 
 # LLM: 合成远端请求并发执行，显示名之外不返回任何飞书资料；缓存隔离Owner及调用凭据。

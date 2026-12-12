@@ -9,14 +9,10 @@
 
 from __future__ import annotations
 
-import json
-import sqlite3
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 from ..common.cancellation import bind_cancellation_token, current_cancellation_token
-from ..plugin_installation import PluginInstallationError
 from ..tooling.write_boundary import WRITE_TOOL_NAMES
 from .pack_verification_scope import host_verification_enabled
 from .pack_verification_service import (
@@ -27,8 +23,7 @@ from .pack_verification_service import (
 
 # 回执里记写出文件的宿主字段（单个绝对路径）。
 _PATH_KEYS = ("path", "target_path", "output_path", "artifact_ref")
-# 核验过程中可能遇到、只影响核验本身的已知错误；遇到就当作没核验，工具结果不变。
-_HOOK_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, PluginInstallationError)
+
 
 
 # LLM: 只在开关打开且这个工具会改工作区时扫一次；工具名在写工具集合里、或运行策略声明 mutates_workspace 才算。
@@ -79,35 +74,6 @@ def closeout_rework_block(agent: object, params: object) -> str:
         raise
     except Exception:
         return ""
-
-
-def run_pack_verification_hooks(
-    agent: object,
-    params: object,
-    hook: Callable | None = None,
-    payload: str | bytes | dict | None = None,
-) -> list[dict[str, object]]:
-    """Safe runner for pack verification hooks with json parsing guard."""
-    parsed = {}
-    if payload:
-        try:
-            if isinstance(payload, (str, bytes)):
-                parsed = json.loads(payload)
-            elif isinstance(payload, dict):
-                parsed = payload
-        except (json.JSONDecodeError, TypeError, ValueError):
-            parsed = {}
-    if callable(hook):
-        try:
-            res = hook(agent, params, parsed)
-            if isinstance(res, list):
-                return res
-            return [res] if isinstance(res, dict) else []
-        except (InterruptedError, KeyboardInterrupt):
-            raise
-        except Exception as exc:
-            return [{"status": "warning", "error": f"pack verification hook error: {type(exc).__name__}"}]
-    return []
 
 
 # LLM: artifact_refs 里标 deleted 的是旧地址墓碑，不算写出的文件；去重并保持回执里的顺序。

@@ -571,17 +571,18 @@ def test_settled_editable_skill_tree_skips_relisting_but_sees_changes(tmp_path, 
     root = skills.SkillRoot(tmp_path / "owner" / "skills", "owner")
     _write_skill(root.path, "method")
     _settle_tree(root.path)
-    before = skills._roots_signature((root,))
+    cache = {}
+    before = skills._root_signature_part(root, {}, cache, validate=True)
     listed = _count_listings(monkeypatch)
 
-    assert skills._roots_signature((root,)) == before
+    assert skills._root_signature_part(root, {}, cache, validate=True) == before
     assert listed == []  # 已稳定目录只复核 stat，不再逐目录列名
 
     (root.path / "method" / "helper.sh").write_text("echo safe\n")
-    changed = skills._roots_signature((root,))
+    changed = skills._root_signature_part(root, {}, cache, validate=True)
     assert changed != before and listed
     listed.clear()
-    assert skills._roots_signature((root,)) == changed
+    assert skills._root_signature_part(root, {}, cache, validate=True) == changed
     assert listed  # 刚改过的目录仍在 2 秒窗口内：不缓存，每次重新列名
 
 
@@ -589,8 +590,9 @@ def test_fresh_editable_skill_tree_is_never_cached(tmp_path, monkeypatch):
     root = skills.SkillRoot(tmp_path / "owner" / "skills", "owner")
     _write_skill(root.path, "method")
     listed = _count_listings(monkeypatch)
-    skills._roots_signature((root,))
-    skills._roots_signature((root,))
+    cache = {}
+    skills._root_signature_part(root, {}, cache, validate=True)
+    skills._root_signature_part(root, {}, cache, validate=True)
     assert len(set(listed)) == len(listed) / 2 > 0
     assert not any(state.settled for state in skills._PROCESS_BUILTIN_ROOT_CACHE.values())
 

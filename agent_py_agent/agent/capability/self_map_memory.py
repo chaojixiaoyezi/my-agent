@@ -165,11 +165,6 @@ def _memory_telemetry_and_status(context: object) -> tuple[dict[str, Any], str]:
     )
 
 
-def memory_telemetry(context: object) -> dict[str, Any]:
-    """返回符合 MemoryTelemetry 契约的经验生命周期与归档真实计数（未知保持 None）。"""
-    return _memory_telemetry_and_status(context)[0]
-
-
 def memory_projection(context):
     if context.child or context.context_scope in {"task_local", "control_plane", "isolated"}:
         return SectionProjection((), "partial", "not_observed", source="current task memory scope", count_known=False)

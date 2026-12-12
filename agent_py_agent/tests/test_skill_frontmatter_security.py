@@ -6,7 +6,10 @@ import pytest
 
 from agent_py_agent.agent.capability import skill_service as service_module
 from agent_py_agent.agent.capability import skills as skills_module
-from agent_py_agent.agent.capability.skills import MAX_FRONTMATTER_DEPTH, split_skill_frontmatter
+from agent_py_agent.agent.capability.skills import (
+    MAX_FRONTMATTER_DEPTH_COUNT,
+    split_skill_frontmatter,
+)
 
 
 # LLM: 标量输入来自真实合法YAML形状；值里的引号不是新标量开始，注释只在非引号区生效。
@@ -49,7 +52,7 @@ def test_frontmatter_valid_scalar_edges(header, expected):
     'description: First line\n  - unexpected',
     'description: ["a", !!python/object:x {}]',
     'description: first\n  \tsecond', 'description: "first\n  \tsecond"',
-    'nested: ' + '[' * (MAX_FRONTMATTER_DEPTH + 1) + 'x' + ']' * (MAX_FRONTMATTER_DEPTH + 1),
+    'nested: ' + '[' * (MAX_FRONTMATTER_DEPTH_COUNT + 1) + 'x' + ']' * (MAX_FRONTMATTER_DEPTH_COUNT + 1),
 ])
 def test_frontmatter_security_stays_fail_closed(header):
     with pytest.raises(ValueError):

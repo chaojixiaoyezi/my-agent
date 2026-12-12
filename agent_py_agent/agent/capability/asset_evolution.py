@@ -251,18 +251,3 @@ class AssetEvolutionService:
                 raise
             return {**result, **refusal}
         return {**result, 'status': 'promoted'} if binding else result
-
-
-# LLM: 只经现有host notices及IM出口展示，不写prompt稳定目录；缺会话可继续记录IM投影。
-# 函数用途: 发布已处理演进结果的短通知。
-def emit_evolution_notices(agent, notices):
-    from ..conversation.host_notices import host_notice, queue_host_notice
-    from ..workflows.datasource_runtime import emit_asset_im_notification
-
-    home = agent.home_paths.owner_home_dir
-    for notice in notices[:32]:
-        text = f"脚本演进：{notice['asset_id']} · {notice['status']}"
-        if notice.get('thread_id'):
-            queue_host_notice(agent.conversation_store, notice['thread_id'],
-                              host_notice('asset_evolution', notice['status'], text), replace_same_code=True)
-        emit_asset_im_notification(home, event_type='asset_evolution', title='脚本演进', message=text, payload=notice)

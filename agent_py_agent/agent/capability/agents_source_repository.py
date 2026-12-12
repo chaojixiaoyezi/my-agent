@@ -22,7 +22,6 @@ from .agents_source_load_contract import AgentsSourceLoadResult, validate_source
 from .agents_source_processes import source_process_boundary
 from .agents_write_contract import validate_write_authorization, write_intent_digest
 
-_CONFIG_KEYS = frozenset(("schema_version", "owner", "kind", "value", "revision", "updated_by", "updated_at", "identity"))
 _CONTROL_ROOTS = frozenset(("persona", "runs", "agents", "compact", "data", "logs", "memory", "conversations", "permissions", "credentials", "secrets"))
 _SECRET_PARTS = frozenset((".ssh", ".aws", ".gnupg", ".kube", "credentials", "secrets"))
 _SECRET_NAMES = frozenset((".env", "id_rsa", "id_ed25519", "credentials.json", "credentials.yaml", "permissions.json", "config.yaml"))

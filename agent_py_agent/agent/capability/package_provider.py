@@ -57,25 +57,6 @@ def list_installed_capability_packages(owner_home, *, include_disabled=True):
     return sorted(rows, key=lambda row: row['package_id'])
 
 
-# LLM: 排序只是软偏好，不启用/授权包；显式ID优先，来源限定ID精确匹配，稳定保留同分原顺序。
-# 函数用途: 根据工作台、领域、项目标签和显式偏好提升已启用包。
-def rank_packages_for_context(packages, *, workbench_id='', domain='', workspace_tags=(), preferred_pack_ids=()):
-    tags, preferred = set(workspace_tags), set(preferred_pack_ids)
-    # LLM: 权重只取公开匹配元数据，禁用包不提升，不读正文或改变有效授权。
-    # 函数用途: 给单包计算稳定排序分。
-    def score(package):
-        get = package.get if isinstance(package, dict) else lambda key, default=None: getattr(package, key, default)
-        if get('enabled', True) is False:
-            return -1
-        scope = get('application_scope', {}) or {}
-        identifier = get('package_id', '')
-        return (100 * (identifier in preferred or 'capability:' + identifier in preferred)
-                + 60 * bool(workbench_id and workbench_id in scope.get('workbenches', ()))
-                + 40 * bool(domain and domain in scope.get('domains', ()))
-                + 20 * bool(tags.intersection(scope.get('workspace_tags', ()))))
-    return sorted(packages, key=score, reverse=True)
-
-
 # LLM: owner来自原宿主解析器，普通owner也只查本人private安装；每次读取仍经原activation前后复核。
 # 函数用途: 列出当前用户已启用的私有能力包，不借管理员身份读取他人安装。
 def enabled_capability_packages(owner) -> tuple[CapabilityPackageSnapshot, ...]:

@@ -145,18 +145,23 @@ def test_auxiliary_three_protocols_use_existing_structured_mode(monkeypatch, pro
         assert payload["response_format"]["json_schema"]["schema"] == material.response_schema
 
 
+def _candidate_refs(material):
+    return tuple(dict(row) for row in material._references)
+
+
 def test_material_freezes_complete_public_candidates_and_exact_refs():
     package = _package()
     material = _selection().build_package_selection_material("帮我核对资料", [package])
     assert material.error_code == ""
-    assert material.candidate_refs == (package.to_ref(),)
+    assert _candidate_refs(material) == (package.to_ref(),)
     assert "methods/private.md" not in material.prompt
     assert "CAPABILITY.md" not in material.prompt
     assert material.estimated_input_tokens <= 3000
     assert material.candidate_digest == _selection().build_package_selection_material("帮我核对资料", [package]).candidate_digest
-    material.candidate_refs[0]["activation_id"] = "f" * 64
+    with pytest.raises(TypeError):
+        material._references[0][0] = ("activation_id", "f" * 64)
     material.response_schema["properties"].clear()
-    assert material.candidate_refs == (package.to_ref(),)
+    assert _candidate_refs(material) == (package.to_ref(),)
     assert "selected_ids" in material.response_schema["properties"]
     with pytest.raises(FrozenInstanceError):
         material.prompt = "伪造"
@@ -167,7 +172,7 @@ def test_input_budget_never_silently_truncates_user_facts_or_partial_candidate()
     assert build("资料" * 1000, [_package()], max_input_tokens=100).error_code == "CAPABILITY_SELECTION_INPUT_TOO_LARGE"
     packages = [_package("oversized", "说明" * 6000), _package("small")]
     material = build("核对", packages, max_input_tokens=800)
-    assert material.candidate_refs == (packages[1].to_ref(),)
+    assert _candidate_refs(material) == (packages[1].to_ref(),)
     assert material.omitted_candidates == 1
     assert material.estimated_input_tokens <= 800
     assert "oversized" not in material.prompt
@@ -181,9 +186,9 @@ def test_input_budget_alone_bounds_candidates_and_missing_candidates_never_call_
     packages = [_package(str(index)) for index in range(6)]
     one = build("核对", packages[:1])
     limited = build("核对", packages, max_input_tokens=one.estimated_input_tokens)
-    assert len(limited.candidate_refs) == 1 and limited.omitted_candidates == 5
+    assert len(_candidate_refs(limited)) == 1 and limited.omitted_candidates == 5
     unlimited = build("核对", packages, max_input_tokens=4000)
-    assert len(unlimited.candidate_refs) == 6
+    assert len(_candidate_refs(unlimited)) == 6
     agent = _agent(SimpleNamespace(generate_structured=lambda *_a, **_k: pytest.fail("不能发送空候选")))
     result = _selection().select_capability_packages(agent, build("核对", []))
     assert result.outcome == "failed" and result.error_code == "CAPABILITY_SELECTION_NO_CANDIDATES"
@@ -378,4 +383,4 @@ def test_failed_material_keeps_a_deterministic_structural_digest_for_once_claim(
     assert first.error_code == second.error_code == "CAPABILITY_SELECTION_INPUT_TOO_LARGE"
     assert len(first.candidate_digest) == 64 and int(first.candidate_digest, 16) >= 0
     assert first.candidate_digest == second.candidate_digest
-    assert not first.prompt and first.candidate_refs == ()
+    assert not first.prompt and _candidate_refs(first) == ()

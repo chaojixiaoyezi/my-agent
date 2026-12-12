@@ -258,16 +258,16 @@ def test_script_change_invalidates_guard_with_unchanged_skill_md(tmp_path, monke
 def test_builtin_signature_cache_observes_nested_change_without_rglob_on_hit(tmp_path, monkeypatch):
     path, _ = _skill(tmp_path / "builtin")
     root = skills.SkillRoot(tmp_path / "builtin", "builtin")
-    before = skills._roots_signature((root,))
+    before = skills._root_signature_part(root, {}, None, validate=True)
     rglob = Mock(wraps=Path.rglob)
     # 用原始方法包装描述符，保留真实路径遍历行为。
     original = Path.rglob
     monkeypatch.setattr(Path, "rglob", lambda self, *a, **kw: rglob(self, *a, **kw))
     rglob.side_effect = original
-    assert skills._roots_signature((root,)) == before
+    assert skills._root_signature_part(root, {}, None, validate=True) == before
     assert rglob.call_count == 0
     path.write_text(path.read_text().replace("original", "modified"))
-    assert skills._roots_signature((root,)) != before
+    assert skills._root_signature_part(root, {}, None, validate=True) != before
 
 
 # LLM: 显式刷新不能被进程缓存吞掉，观察原guard的实际调用。
@@ -316,7 +316,7 @@ def test_builtin_scan_does_not_permanently_miss_file_added_during_enumeration(tm
 
     monkeypatch.setattr(skills, "_path_stat_signature", add_before_directory_stat)
     skill_root = skills.SkillRoot(root, "builtin")
-    skills._roots_signature((skill_root,))
+    skills._root_signature_part(skill_root, {}, None, validate=True)
     items, errors = skills._discover_root(skill_root)
     assert created and not errors
     assert [item.path for item in items] == [path]

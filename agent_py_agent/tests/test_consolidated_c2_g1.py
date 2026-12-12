@@ -799,8 +799,8 @@ def test_snapshot_runtime_card_fields_do_not_change_refs_or_tool_requirements(tm
     assert projected.read() == b"# Capability\n"
     expected = old_card if runtime == "none" else {**old_card, "mcp_runtime": runtime, "mcp_tool_count": len(names)}
     assert projected.to_card() == expected
-    assert projected.to_detail() == {**expected, "description": base.description, "keywords": list(base.keywords),
-                                      "entry_document": base.entry_document}
+    assert (projected.description, projected.keywords, projected.entry_document) == (
+        base.description, base.keywords, base.entry_document)
 
 
 @pytest.mark.parametrize("runtime,names", [("unknown", ()), ("", ()), (None, ()),
@@ -890,7 +890,7 @@ def test_public_runtime_pack_is_docs_only_for_each_non_main_owner(tmp_path, iden
     assert {item.path for item in snapshot.members} == {path for path in contents if not path.startswith("mcp/checks/")}
     assert snapshot.read() == contents["CAPABILITY.md"]
     assert "mcp_tool_names" not in snapshot.to_ref()
-    assert all(plugin_tool_name(row.manifest.plugin_id, tool.name) not in repr(snapshot.to_detail())
+    assert all(plugin_tool_name(row.manifest.plugin_id, tool.name) not in repr(snapshot.to_card())
                for tool in row.manifest.tools)
     with pytest.raises(ValueError, match="CAPABILITY_RESOURCE_NOT_AVAILABLE"):
         snapshot.read("mcp/checks/server.py")

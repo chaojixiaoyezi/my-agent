@@ -630,7 +630,7 @@ def test_v2_1_user_config_tool_live_policy_and_self_map_telemetry(tmp_path: Path
 
     # lesson_heat.json 缺失时 MemoryTelemetry 保持 None + 覆盖 unavailable 且顶层 completeness="partial"，绝不编造 0。
     mem_proj = self_map_memory.memory_projection(ctx)
-    mem_tel = self_map_memory.memory_telemetry(ctx)
+    mem_tel = self_map_memory._memory_telemetry_and_status(ctx)[0]
     assert mem_proj.completeness == "partial"
     assert mem_proj.errors == ()
     assert isinstance(mem_tel["coverage"].get("as_of"), str)
@@ -687,7 +687,7 @@ def test_v2_1_user_config_tool_live_policy_and_self_map_telemetry(tmp_path: Path
     assert mem_complete.completeness == "complete"
     assert mem_complete.errors == ()
     assert mem_complete.counts["lessons_archived_count"] == 1
-    mem_complete_tel = self_map_memory.memory_telemetry(ctx)
+    mem_complete_tel = self_map_memory._memory_telemetry_and_status(ctx)[0]
     assert isinstance(mem_complete_tel["coverage"].get("as_of"), str)
     assert datetime.fromisoformat(mem_complete_tel["coverage"]["as_of"]).tzinfo is not None
 

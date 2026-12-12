@@ -214,19 +214,6 @@ def _observe(agent, params, outcome, receipt, evidence=None, *, allow_body_deliv
     return diagnostics
 
 
-def execute_skill_learning_host_action(agent: object, action: object) -> object:
-    """Execute skill learning host action guarding against store errors."""
-    try:
-        if callable(action):
-            return action(agent)
-        return None
-    except (InterruptedError, KeyboardInterrupt):
-        raise
-    except (SkillLearningStoreError, OSError, ValueError) as exc:
-        logging.getLogger(__name__).warning("execute_skill_learning_host_action error: %s", exc, exc_info=True)
-        return None
-
-
 def record_user_skill_edit_after_tool(agent: object, path: str | Path | None) -> None:
     """Record user edit on learned skill file after tool execution, guarding against crashes."""
     if not path or not getattr(getattr(agent, "config", None), "enable_self_learning", False):

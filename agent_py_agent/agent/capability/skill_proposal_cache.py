@@ -96,11 +96,6 @@ def read_proposal_publication(directory: Path, limit: int) -> tuple[str, int, tu
     return generation.hex(), ordinal, names, bool(pending)
 
 
-def read_proposal_changes(directory: Path, limit: int) -> tuple[str, int, tuple[str, ...]] | None:
-    publication = read_proposal_publication(directory, limit)
-    return publication[:3] if publication is not None else None
-
-
 def note_proposal_change(path: Path, *, limit: int, admission, pending=False, reserved=(), restart=False) -> bool:
     """尽力记录已开始或已结清的叶变更；提示缺失由原目录检查补证。"""
     if admission is None or limit < 1:

@@ -17,7 +17,7 @@ from agent_py_agent.agent.capability.router import (
     score_card,
 )
 from agent_py_agent.agent.capability.skill_snapshot import SkillSnapshot
-from agent_py_agent.tests.test_capability_package_selection import _package
+from agent_py_agent.tests.test_capability_package_selection import _candidate_refs, _package
 from agent_py_agent.tests.test_capability_package_selection_runtime import _runtime, _task
 
 
@@ -36,7 +36,7 @@ def test_selection_includes_ten_packages_with_recommendation_limit_five():
     assert router.config.capability_candidate_limit == 5
     material = build_package_selection_material("核对", packages, max_input_tokens=10000)
     assert material.error_code == ""
-    assert material.candidate_refs == tuple(package.to_ref() for package in packages)
+    assert _candidate_refs(material) == tuple(package.to_ref() for package in packages)
     assert len(_cards(material)) == material.total_candidates == 10
     assert material.omitted_candidates == 0 and material.warning_codes == ()
 
@@ -48,7 +48,7 @@ def test_last_named_semantic_candidate_without_keyword_hits_is_not_filtered():
     assert score_card("solar", from_capability_package(last))[0] > 0
     assert "solar" not in last.keywords
     material = build_package_selection_material("solar", packages, max_input_tokens=10000)
-    assert material.candidate_refs == tuple(package.to_ref() for package in packages)
+    assert _candidate_refs(material) == tuple(package.to_ref() for package in packages)
     assert _cards(material)[-1]["stable_id"] == last.stable_id
 
 
@@ -63,7 +63,7 @@ def test_tight_budget_ranks_keyword_match_then_stable_zero_score_ties():
     budget = enough_for_three.estimated_input_tokens
     material = build_package_selection_material("solar", packages, max_input_tokens=budget)
     assert material.error_code == ""
-    assert material.candidate_refs == tuple(package.to_ref() for package in expected)
+    assert _candidate_refs(material) == tuple(package.to_ref() for package in expected)
     assert [card["stable_id"] for card in _cards(material)] == [package.stable_id for package in expected]
     assert material.response_schema["properties"]["selected_ids"]["items"]["enum"] == [package.stable_id for package in expected]
     assert material.total_candidates == 5 and material.omitted_candidates == 2
