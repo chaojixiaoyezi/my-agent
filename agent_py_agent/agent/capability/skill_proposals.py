@@ -508,14 +508,19 @@ class SkillProposalService:
                 "effect_outcome": "not_started",
                 "next_action": "候选提案裁剪将在下一维护批从当前原生目录重试。",
             }) from exc
+        from ..conversation.background_shutdown import (
+            BackgroundAdmissionClosed,
+            check_maintenance_admission,
+        )
         from .skill_learning_store import SkillLearningStore
 
-        candidates = CandidateService(self.candidates_path)
+        candidates = CandidateService(self.candidates_path, read_checkpoint=check_maintenance_admission)
         learning_store = SkillLearningStore.for_home(self.home_paths)
         retry = bool(cursor.get("retry"))
         to_prune: list[tuple[Path, SkillProposal, tuple | None]] = []
         for name in names:
             raise_if_cancelled()
+            check_maintenance_admission()
             if name.startswith(".") or not name.endswith(".json"):
                 continue
             path = self.directory / name
@@ -533,6 +538,8 @@ class SkillProposalService:
             try:
                 source_generation = _candidate_file_generation(self.candidates_path)
                 _verify_source(candidates, proposal.source)
+            except BackgroundAdmissionClosed:
+                raise
             except OSError:
                 retry = True
                 continue
@@ -549,6 +556,7 @@ class SkillProposalService:
                     if len(to_prune) == limit:
                         # 本区间可能还有未检查记录，下轮从本区间重读。
                         break
+        check_maintenance_admission()
         advance = len(to_prune) < limit
         if to_prune:
             # 候选点读可能等待自己的锁。仅在删除时取得提案锁并重读完整提案作 CAS。
@@ -942,11 +950,15 @@ def _verify_draft(proposal: SkillProposal) -> None:
 # LLM: 来源必须仍存在、未脱敏、正文 hash 未变且状态有效；账本损坏时 fail closed，不猜测替代来源。
 # 函数用途: 确认前重读来源 Candidate 并核对它仍能支撑这条提案。
 def _verify_source(candidates: CandidateService, source: SkillProposalSource) -> None:
+    from ..conversation.background_shutdown import BackgroundAdmissionClosed
+
     detail: dict[str, object] = {"candidate_id": source.candidate_id}
     try:
         candidate = candidates.get(source.candidate_id)
     except KeyError as exc:
         raise SkillProposalError(CODE_SOURCE_MISSING, detail=detail) from exc
+    except BackgroundAdmissionClosed:
+        raise
     except (CandidateStoreCorruptError, OSError) as exc:
         raise SkillProposalError(CODE_SOURCE_UNREADABLE, str(exc), detail=detail) from exc
     detail["candidate_status"] = candidate.status

@@ -31,9 +31,10 @@ from ..common.json_io import read_json_object_report
 from ..common.log_redaction import redact_sensitive_text
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.background_shutdown import (
+    BackgroundAdmissionClosed,
     BackgroundCommitRefused,
+    check_maintenance_admission,
     commit_transition_gate,
-    wait_for_curator_restart_decision,
 )
 from ..conversation.learning_source import projection_is_learnable
 from .candidate_models import (
@@ -653,9 +654,12 @@ class _CuratorLifecycleMixin:
                 step_errors["access_flush"] = _maintenance_error_code(exc)
             else:
                 access_flushed = True
+        check_maintenance_admission()
         if _terminal_compaction_due(self):
             try:
                 self.candidate_service.compact_terminal_candidates(now=current)
+            except BackgroundAdmissionClosed:
+                raise
             except uncertain_errors:
                 raise
             except deterministic_errors as exc:
@@ -849,9 +853,12 @@ class _CuratorLifecycleMixin:
         # 维护只冷归档已冷却终态详情；pending/approved、人格和正式长期记忆均不参与。
         # archive-first及原quota→candidate顺序由唯一候选仓库负责，失败不得伪装成not_due。
         # 普通失败不改归档文件，只记维护欠账并节流；健康策展继续，未知执行仍原样上抛。
+        check_maintenance_admission()
         if _terminal_compaction_due(self):
             try:
                 self.candidate_service.compact_terminal_candidates(now=current)
+            except BackgroundAdmissionClosed:
+                raise
             except BoundedCallExitUnconfirmedError:
                 raise
             except Exception as exc:
@@ -868,8 +875,11 @@ class _CuratorLifecycleMixin:
             warnings = getattr(self, "_terminal_compaction_warning", ())
             return replace(result, warnings=tuple(dict.fromkeys((*result.warnings, *warnings)))) if warnings else result
 
+        check_maintenance_admission()
         try:
             self.run_maintenance_if_due(now=current)
+        except BackgroundAdmissionClosed:
+            raise
         except Exception as exc:
             from .promotion import _UNCERTAIN_PROMOTION_ERRORS
 
@@ -888,6 +898,7 @@ class _CuratorLifecycleMixin:
                 "memory_curator_maintenance_skipped:%s",
                 _maintenance_error_code(exc),
             )
+        check_maintenance_admission()
         from .curator_due import daily_finalize_date, unresolved_local_range
 
         daily_due = bool(daily_finalize_date(
@@ -2361,12 +2372,11 @@ class _CuratorRunMixin:
             return result, int(context.route.get("remaining", 0) or 0)
 
         def settle(operation, *, deferred_result=None):
-            while True:
-                try:
-                    return commit_transition_gate(operation, owner="memory_curator", watermark=context.lease_id)
-                except BackgroundCommitRefused:
-                    if not wait_for_curator_restart_decision():
-                        return deferred_result or (self._result(status="not_due", reason=context.reason), 0)
+            try:
+                return commit_transition_gate(operation, owner="memory_curator", watermark=context.lease_id,
+                                              curator_closeout=True)
+            except BackgroundCommitRefused:
+                return deferred_result or (self._result(status="not_due", reason=context.reason), 0)
 
         def recovery_failure(exc):
             # 回滚未知时保留事务标识；常规失败写入会清租约且改写前镜像。

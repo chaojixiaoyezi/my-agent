@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
+import time
 
 from ..common.nofollow_fs import open_readonly_file_beneath
 from ..runtime_db.operations import (
@@ -18,6 +20,8 @@ from ..runtime_db.operations import (
 )
 from ..runtime_db.repository import _QUIESCENT_ATTEMPT_STATUSES, RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
+from .io import gateway_cleanup_deadline
+from .restart_service import _POLL_SECONDS
 
 _COLUMNS = {
     "tasks": "task_id,owner_id,thread_id,conversation_task_id",
@@ -42,10 +46,23 @@ class StopInventoryBlocked(RuntimeError):
         super().__init__(reason)
 
 
+def check_inventory_deadline() -> float | None:
+    """留出一次轮询时间写入未核清事实。后继校验不继承旧进程的停机期限。"""
+    deadline = gateway_cleanup_deadline()
+    if deadline is None:
+        return None
+    cutoff = deadline - _POLL_SECONDS
+    if time.monotonic() >= cutoff:
+        raise StopInventoryBlocked("stop_inventory_deadline", "下次正常停机时重新核对完整责任。", "canonical_sources")
+    return cutoff
+
+
 # LLM: 序列只包含规范行结构；不返回goal/outcome/prompt，不按文件页序、WAL或mtime推断业务。
 # 函数用途: 生成可首末比较的内容摘要。
 def responsibility_digest(value) -> str:
+    check_inventory_deadline()
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    check_inventory_deadline()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -67,17 +84,28 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
         origin = os.fstat(descriptor)
         facilities = _sqlite_facilities(owner.home_dir, path.name, descriptor, prepare_read_facilities)
         repo = RuntimeRepository(path, read_only=True, existing_only=True)
-        with repo._runtime_connection() as conn:
-            conn.execute("BEGIN")
-            rows = {table: [dict(row) for row in conn.execute("SELECT " + columns + " FROM " + table)]
-                    for table, columns in _COLUMNS.items()}
-            # 设施阶段只准备原SQLite读口，不签责任；随后两次正式快照各自完整校验。
-            if not prepare_read_facilities:
-                _validate_runtime_rows(rows, owner.owner_id)
-            _same_database(owner.home_dir, path.name, origin)
+        try:
+            with repo._runtime_connection(deadline=check_inventory_deadline()) as conn:
+                conn.execute("BEGIN")
+                # 准备读口只需实际打开原库并读取架构，不能用它签发责任摘要。
+                if prepare_read_facilities:
+                    conn.execute("PRAGMA schema_version").fetchone()
+                else:
+                    rows = {}
+                    for table, columns in _COLUMNS.items():
+                        check_inventory_deadline()
+                        rows[table] = [dict(row) for row in conn.execute("SELECT " + columns + " FROM " + table)]
+                    check_inventory_deadline()
+                    _validate_runtime_rows(rows, owner.owner_id)
+                _same_database(owner.home_dir, path.name, origin)
+        except (sqlite3.Error, TimeoutError):
+            check_inventory_deadline()
+            raise
         _same_database(owner.home_dir, path.name, origin)
         latest = _sqlite_facilities(owner.home_dir, path.name, descriptor, False)
-        if not prepare_read_facilities and latest != facilities:
+        if prepare_read_facilities:
+            return None
+        if latest != facilities:
             _reject("runtime_read_facilities_changed", path.name)
     finally:
         os.close(descriptor)
