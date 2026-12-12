@@ -25,18 +25,16 @@ from .program_data import DataBudget, project, resolve
 # 类用途: 给所有已授权owner提供渐进加载的有限只读编排工具。
 class ToolProgramTool(BaseTool):
     model_spec = ToolModelSpec(name='tool_program', description=(
-        '有限只读批量取数和整理。steps最多16项，每项id唯一：tool+arguments调用已加载只读工具；'
-        '可foreach引用此前数组（最多32次总调用），when为{value:显式引用,equals:值}；'
-        '或data+project做flatten/where{path,equals}/unique_by/fields/count_by/offset/limit。'
-        '显式引用仅{"$ref":"step_id#/JSON/Pointer"}，遍历项为item#；不执行代码。'
-        '独立调用可在同项calls数组中批量执行。每个结果含原ToolResult及output，完整JSON输出另有json字段。'
-        '失败不会因筛选消失。先tool_search加载底层工具；写入/删除/发消息继续原工具。'
-        '长命令用run_command(run_in_background=true)取得句柄，勿在此循环等待。'),
+        '批量查询、筛选或统计。先用 tool_search 加载只读工具并查 steps 格式。最多 32 次调用，保留失败，不执行代码。'),
         input_schema={'type':'object', 'properties':{
             'steps':{'type':'array','minItems':1,'maxItems':16,'items':{'type':'object'},
-                'description':'按序执行的有界只读步骤数组（1..16步，总工具调用上限32次）；每步须含唯一 id，可为单次/foreach 工具调用、calls 批量只读调用，或基于 "$ref" 的 data+project 筛选去重统计。'},
+                'description':(
+                    '每步 id 唯一且不能叫 item。单次用 tool+arguments，可 foreach 遍历数组，批量用 calls 数组。'
+                    '引用前步如 {"$ref":"id#/json/rows"}，原文在 output，当前项用 {"$ref":"item#"}。'
+                    '条件 when 用 {value,equals}。整理用 data+project，支持 flatten、where{path,equals}、'
+                    'unique_by、fields、count_by、offset、limit。')},
             'return_step':{'type':'string',
-                'description':'可选指定作为最终 result 返回的步骤 id；省略时返回最后一个步骤的结果。'}},'required':['steps'],'additionalProperties':False},
+                'description':'返回步骤 id，默认最后一步'}},'required':['steps'],'additionalProperties':False},
         hints=ToolModelHints(category='orchestration',
             use_cases=(
                 '单回合对已加载的只读工具做有界批量查询、foreach 遍历（最多32次调用）及内存筛选/去重/计数整理',

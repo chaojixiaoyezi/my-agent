@@ -48,20 +48,17 @@ def build_memory_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="memory_search",
         description=(
-            "只读检索当前用户自己的正式长期记忆（事实、事件、项目知识），按本轮适用范围过滤，"
-            "返回条目编号、类型、范围、更新时间和有界正文摘录，并说明这次走的是语义检索还是关键词检索。"
-            "自动召回漏掉、需要核对某个记住过的事实时用它。结果只是线索：不会改变自动召回，也不能写、删、改记忆；"
-            "要修改记忆请用 remember。"
+            "自动召回漏掉时，按本轮范围查本人正式长期记忆。摘录仅供核对，改记忆用 remember，查原话用 session_search。"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "minLength": 1, "description": "检索文本，写要找的事实的关键词或一句话。"},
+                "query": {"type": "string", "minLength": 1, "description": "关键词或问题。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MEMORY_SEARCH_MAX_COUNT,
-                          "description": f"最多返回几条，默认 {MEMORY_SEARCH_DEFAULT_COUNT}。"},
-                "kind": {"type": "string", "description": "可选，只看某类条目，常见 fact、event、project。"},
+                          "description": f"条数，默认 {MEMORY_SEARCH_DEFAULT_COUNT}。"},
+                "kind": {"type": "string", "description": "如 fact、event、project。"},
                 "project": {"type": "string", "minLength": 1,
-                            "description": "可选，只查一个项目。传项目键（如 project:alpha）或项目 ID（如 alpha）。"},
+                            "description": "项目 ID 或 project:ID。"},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -79,7 +76,7 @@ def build_memory_search_model_spec() -> ToolModelSpec:
                 '{"tool":"memory_search","query":"moneywise 时区","kind":"project","limit":3}',
             ),
             default_deferred=True,
-            deferred_summary="按关键词检索自己的长期记忆（自动召回漏掉时补查）",
+            deferred_summary="补查本人的正式长期记忆",
         ),
     )
 

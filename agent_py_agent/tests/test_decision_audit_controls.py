@@ -220,6 +220,7 @@ def test_admin_tool_lists_and_sets_and_the_change_takes_effect_immediately(tmp_p
     assert read["admin_decision_model_allowed"] is False
     denied, body = _call(alice, "audit_records", {"topic": "decision"})
     assert not denied.ok and denied.error_code == "AUDIT_ACCESS_DENIED" and body["reason"] == "audit_disabled_by_admin"
+    assert denied.effect_outcome == "not_started" and "audit_allowed" in denied.next_action
     for params, code in (({"action": "set", "owner_id": ALICE, "changes": {"cross_owner_audit_allowed": True}}, "ADMIN_CONTROL_DENIED"),
                          ({"action": "set", "owner_id": "providers/feishu/users/ou-nobody", "changes": {"audit_allowed": True}},
                           "OWNER_IDENTITY_NOT_FOUND"),

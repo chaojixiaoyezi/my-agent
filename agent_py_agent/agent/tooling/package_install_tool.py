@@ -66,11 +66,8 @@ class PackageInstallTool(BaseTool):
     model_spec = ToolModelSpec(
         name=PACKAGE_INSTALL_TOOL,
         description=(
-            "仅在用户明确要求安装可分发能力包（CAPABILITY.md）或插件时使用；普通 Skill（SKILL.md）不走此工具，"
-            "原生固定脚本使用 scripts 工具。安装用 package_build 打好的包（传它回执里的 sha256）。只能装你自己打的包。"
-            "对应的自动装开关开着就直接装上并启用；关着只生成一张待确认安装单，回执里有用户要原样发的那一行确认。"
-            "回执还给出开关现在的状态和开/关命令原文，照回执原文像教新手一样告诉用户：装了什么、怎么停用删除退回、"
-            "怎么开关自动装；不要凭记忆说开关状态，不要替用户执行确认命令。"
+            "仅本机管理员按用户明确要求安装自己构建的能力包（CAPABILITY.md）或插件，排除 SKILL.md 和 scripts。"
+            "自动安装获准则安装启用，否则只开待确认单。按回执说明结果、开关和停用、删除、退回方式，勿替用户确认。"
         ),
         input_schema={
             "type": "object",
@@ -85,7 +82,7 @@ class PackageInstallTool(BaseTool):
                         "未取得用户明确安装可分发能力包（CAPABILITY.md）或插件的要求时不要使用；普通 Skill（SKILL.md）及 scripts 原生自动化不走包安装"),
             keywords=("安装", "能力包", "插件", "learnpack"),
             default_deferred=True,
-            deferred_summary="安装你用 package_build 打好的包：开关开着直接装，关着给用户一行确认",
+            deferred_summary="安装用 package_build 构建的包或生成待确认单",
         ),
     )
     # 开关开着时经宿主命令改安装表；按原操作账去重，重放不重复安装。

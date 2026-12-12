@@ -20,7 +20,7 @@ SKILL = Path(__file__).resolve().parents[1] / "skills" / "builtin" / "plugins" /
 @pytest.mark.parametrize("entry", ("tool", "skill"))
 def test_declaration_language_reminder_reaches_both_model_entries(entry):
     texts = {
-        "tool": PackageBuildTool.model_spec.description,
+        "tool": PackageBuildTool.model_spec.input_schema["properties"]["declaration"]["description"],
         "skill": (SKILL / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[2],
     }
     text = texts[entry]

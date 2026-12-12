@@ -1,9 +1,41 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
 
 # 防回归：核心工具直接声明唯一精确 ToolModelSpec.input_schema。
 # provider 与运行时读取同一份快照，不再从旧参数描述字段推导第二套结构。
+
+
+@pytest.mark.parametrize("owner", [
+    pytest.param({}, id="local-main"),
+    pytest.param({"my_agent_owner_provider": "feishu", "my_agent_owner_kind": "user",
+                  "my_agent_owner_id": "workspace-reader"}, id="feishu-user"),
+])
+def test_workspace_session_guidance_and_deferred_step_details(tmp_path, owner):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", execution_mode="local_unmanaged",
+                                    my_agent_home=str(tmp_path / "home"), **owner), tmp_path / "ws")
+    try:
+        snapshot = agent.tools.runtime_snapshot(run_id="workspace-details")
+        visible = {spec.name: spec.description for spec in agent.tools.model_visible_specs(runtime_snapshot=snapshot)}
+        assert "tool_program" not in visible
+        request = {"name": "tool_program", "pointer": "/properties/steps"}
+        call = canonical_test_call(snapshot, "tool_search", {"schema_request": request})
+        result = agent.tools.execute_tool(call, runtime_snapshot=snapshot, write_boundary=None).result
+        assert result.ok, result.output
+        page = json.loads(result.output)["tool_schema_detail"]
+        field = json.loads(page["fragment"])
+        assert field == snapshot.runtime("tool_program").model_spec.input_schema["properties"]["steps"]
+        assert all(key in field["description"] for key in ("$ref", "item#", "foreach", "when", "calls", "project"))
+        assert all(key in visible["run_command"] for key in ("run_in_background", "process_session", "terminal_session"))
+    finally:
+        agent.tools.close_mcp_clients()
 
 
 def test_search_text_numeric_and_bool_params_precise():

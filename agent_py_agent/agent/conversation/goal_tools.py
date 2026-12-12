@@ -125,15 +125,15 @@ def _goal_response(
 class GetGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="get_goal",
-        description="Get this agent's current goal and retained history, including status, budgets, token and elapsed-time usage.",
+        description="只读当前目标及历史、状态、预算、用量和耗时。历史记录不代表待办。",
         input_schema={"type": "object", "properties": {
-            "target_run_id": {"type": "string", "description": "Optional exact direct-child run ID; omit for your own Goal."},
-            "metadata_only": {"type": "boolean", "description": "只返回编号、状态、版本、时间和用量；排除目标正文与名字。"},
+            "target_run_id": {"type": "string", "description": "直属子代理运行编号，默认自己。"},
+            "metadata_only": {"type": "boolean", "description": "隐藏目标正文和名称。"},
         }, "additionalProperties": False},
         hints=ToolModelHints(
             category="goal",
-            use_cases=("Read the current persisted thread goal",),
-            keywords=("goal", "status", "budget"),
+            use_cases=("查看持续目标和用量",),
+            keywords=("goal", "status", "budget", "持续目标", "预算"),
         ),
     )
     runtime_policy = ToolRuntimePolicy(
@@ -150,7 +150,7 @@ class GetGoalTool(BaseTool):
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
         metadata_only = params.get("metadata_only", False)
         if not isinstance(metadata_only, bool):
-            return _error("get_goal", "metadata_only 必须是布尔值", "TOOL_INVALID_ARGUMENTS")
+            return _error("get_goal", "metadata_only 只接受 true 或 false，读取正文时请省略。", "TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
         try:
             thread_id, task_id, goal_id, _ = goal_tool_target(self.agent, str(params.get("target_run_id") or ""))
         except (PermissionError, FileNotFoundError) as exc:
@@ -160,7 +160,7 @@ class GetGoalTool(BaseTool):
                 raise
             return _error("get_goal", "目标绑定读取失败", "TOOL_EXECUTION_FAILED", effect_outcome="not_started")
         if not thread_id:
-            return _error("get_goal", "current thread context is unavailable", "GOAL_CONTEXT_REQUIRED")
+            return _error("get_goal", "缺少当前会话或任务身份，请在原会话中操作。", "GOAL_CONTEXT_REQUIRED", effect_outcome="not_started")
         try:
             return self._read(thread_id, task_id, goal_id, metadata_only=metadata_only)
         except Exception:  # noqa: BLE001 - 元数据诊断不可经通用工具异常出口泄漏存储正文
@@ -212,28 +212,24 @@ class CreateGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="create_goal",
         description=(
-            "Create a goal only when explicitly requested by the user or system/developer instructions; "
-            "do not infer goals from ordinary tasks. Omit token_budget and duration_seconds unless the user "
-            "explicitly supplies a limit; do not invent a timeout. Omission means no time or token cap. "
-            "Each agent has at most one unfinished goal. A different name does not create a second executor. "
-            "Use update_goal to revise the current objective. Delegated agents have their own goals and "
-            "optional task_progress Todo; a Todo is not required to begin or finish work."
+            "仅按用户、系统或开发者明确要求创建持续目标。每个代理只允许一个未完成目标，改名不会新增执行者。"
+            "已有目标用 update_goal 修改。仅用户指定时填预算或时限，默认不限。"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "objective": {"type": "string", "description": "Concrete persisted objective."},
-                "token_budget": {"type": "integer", "minimum": 1, "description": "Explicitly requested positive token budget."},
-                "name": {"type": "string", "minLength": 1, "description": "Optional display name; never starts another agent."},
-                "duration_seconds": {"type": "integer", "minimum": 1, "description": "Optional duration explicitly requested by the user."},
+                "objective": {"type": "string", "description": "持续目标正文。"},
+                "token_budget": {"type": "integer", "minimum": 1, "description": "用户指定的 token 上限。"},
+                "name": {"type": "string", "minLength": 1, "description": "展示名。"},
+                "duration_seconds": {"type": "integer", "minimum": 1, "description": "用户指定的秒数。"},
             },
             "required": ["objective"],
             "additionalProperties": False,
         },
         hints=ToolModelHints(
             category="goal",
-            use_cases=("The user or system explicitly requests a persistent goal",),
-            avoid_when=("Ordinary tasks that did not explicitly request a goal",),
+            use_cases=("明确要求创建持续目标",),
+            avoid_when=("普通任务未要求持续目标",),
             keywords=("goal", "persistent objective"),
         ),
     )
@@ -271,7 +267,7 @@ class CreateGoalTool(BaseTool):
             return _error("create_goal", str(exc), "GOAL_STATE_CONFLICT", effect_outcome="not_started")
         if not thread_id or not task_id or attrs is None:
             return _error(
-                "create_goal", "current thread context is unavailable", "GOAL_CONTEXT_REQUIRED"
+                "create_goal", "缺少当前会话或任务身份，请在原会话中操作。", "GOAL_CONTEXT_REQUIRED", effect_outcome="not_started"
             )
         request: dict[str, object] = {
             "thread_id": thread_id,
@@ -294,7 +290,7 @@ class CreateGoalTool(BaseTool):
                 existing_goals = store.goals.list(thread_id)
                 if any(item.status != "complete" for item in existing_goals):
                     return _error(
-                        "create_goal", "this agent already has an unfinished goal; update it explicitly",
+                        "create_goal", "已有未完成目标。先用 get_goal 核对，需要修订时用 update_goal。",
                         "GOAL_STATE_CONFLICT", effect_outcome="not_started",
                     )
                 goal = store.goals.create(request)
@@ -340,11 +336,9 @@ class UpdateGoalTool(BaseTool):
     model_spec = ToolModelSpec(
         name="update_goal",
         description=(
-            "Revise this agent’s existing goal without shrinking scope to claim success. Objective-only changes preserve status, identity and usage. "
-            "Mark complete only after all required work is achieved. Mark blocked only when the same blocker has persisted for at least three "
-            "consecutive goal turns, including the triggering turn, and no useful progress is possible without external change or user input; "
-            "restart that count after a resumed blocked goal. Difficulty, uncertainty, low budget or stopping are not completion/blocking evidence. "
-            "Pause, resume and budgets remain user/system controlled. On budgeted completion report actual structured token usage."
+            "修订目标勿缩小范围。全部达成才标 complete，有预算时报告实际用量。"
+            "同一阻碍持续至少三轮（含本轮），且必须等待外部变化或用户输入才能推进，才标 blocked。"
+            "恢复后重新计数。暂停、恢复和预算由用户或系统控制。"
         ),
         input_schema={
             "type": "object",
@@ -352,28 +346,28 @@ class UpdateGoalTool(BaseTool):
                 "status": {
                     "type": "string",
                     "enum": ["complete", "blocked"],
-                    "description": "Optional terminal status under the goal lifecycle rules.",
+                    "description": "完成或阻塞。",
                 },
                 "objective": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 4000,
-                    "description": "Updated persisted goal objective text (1-4000 chars); preserves existing goal lifecycle status, identity, and token usage.",
+                    "description": "仅改正文时保留状态、编号和用量。",
                 },
                 "expected_revision": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optimistic concurrency revision integer (>= 1) read from get_goal; required when updating a direct child via target_run_id and prevents stale concurrent overwrites.",
+                    "description": "填 get_goal 返回的版本，指定下级时必填。",
                 },
-                "target_run_id": {"type": "string", "description": "Optional exact direct-child run ID; omit for your own Goal. A child objective edit preserves its lifecycle."},
+                "target_run_id": {"type": "string", "description": "直属子代理运行编号，默认自己。"},
             },
             "anyOf": [{"required": ["status"]}, {"required": ["objective"]}],
             "additionalProperties": False,
         },
         hints=ToolModelHints(
             category="goal",
-            use_cases=("Mark an existing goal complete or genuinely blocked",),
-            avoid_when=("The goal still has useful work available",),
+            use_cases=("修订目标或标记完成、阻塞",),
+            avoid_when=("仍能推进时勿标记完成或阻塞",),
             keywords=("goal", "complete", "blocked"),
         ),
     )
@@ -395,7 +389,7 @@ class UpdateGoalTool(BaseTool):
         if (status and status not in {"complete", "blocked"}) or not (status or objective):
             return _error(
                 "update_goal",
-                "update_goal can only mark the existing goal complete or blocked",
+                "修订请填非空 objective，结算请传 status=complete 或 status=blocked。",
                 "TOOL_INVALID_ARGUMENTS",
                 effect_outcome="not_started",
             )
@@ -405,7 +399,7 @@ class UpdateGoalTool(BaseTool):
             return _error("update_goal", str(exc), "GOAL_STATE_CONFLICT", effect_outcome="not_started")
         if not thread_id:
             return _error(
-                "update_goal", "current thread context is unavailable", "GOAL_CONTEXT_REQUIRED",
+                "update_goal", "缺少当前会话或任务身份，请在原会话中操作。", "GOAL_CONTEXT_REQUIRED",
                 effect_outcome="not_started",
             )
         store = self.agent.conversation_store
@@ -413,7 +407,7 @@ class UpdateGoalTool(BaseTool):
             goals = store.goals.list(thread_id)
             if sum(item.task_id == task_id and item.status != "complete" for item in goals) > 1:
                 return _error(
-                    "update_goal", "shared task has conflicting goals; resume the exact goal before changing status",
+                    "update_goal", "同一任务有多个未完成目标。先用 get_goal 核对，请用户选择要恢复的目标。",
                     "GOAL_STATE_CONFLICT", effect_outcome="not_started",
                 )
             goal = store.goals.load(thread_id, goal_id=goal_id, task_id=task_id)
@@ -422,21 +416,21 @@ class UpdateGoalTool(BaseTool):
                 return _error(
                     "update_goal",
                     (
-                        "the active run is bound to another task"
+                        "当前运行绑定了其他任务。请用 get_goal 核对目标所属任务。"
                         if goals
-                        else "this thread has no goal"
+                        else "当前会话没有目标。仅在明确要求持续目标时用 create_goal 创建。"
                     ),
                     "GOAL_STATE_CONFLICT" if goals else "GOAL_NOT_FOUND",
                     effect_outcome="not_started",
                 )
             if task_id and goal.task_id != task_id:
                 return _error(
-                    "update_goal", "the active run is bound to another task", "GOAL_STATE_CONFLICT",
+                    "update_goal", "当前运行绑定了其他任务。请用 get_goal 核对目标所属任务。", "GOAL_STATE_CONFLICT",
                     effect_outcome="not_started",
                 )
             expected_revision = params.get("expected_revision", (attrs or {}).get("thread_goal_revision", goal.revision))
             if params.get("target_run_id") and params.get("expected_revision") is None:
-                return _error("update_goal", "read the child get_goal and provide its expected_revision", "TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
+                return _error("update_goal", "缺少 expected_revision。用同一 target_run_id 调用 get_goal，填回目标版本。", "TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
             updated = store.goals.update(
                 {
                     "thread_id": thread_id,
@@ -451,7 +445,7 @@ class UpdateGoalTool(BaseTool):
             )
             if updated is None:
                 return _error(
-                    "update_goal", "the goal changed concurrently", "GOAL_STATE_CONFLICT",
+                    "update_goal", "目标版本已变化。请用 get_goal 重新核对后再提交。", "GOAL_STATE_CONFLICT",
                     effect_outcome="not_started",
                 )
             if objective:

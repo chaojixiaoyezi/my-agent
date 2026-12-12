@@ -45,13 +45,8 @@ if TYPE_CHECKING:
 _TARGET_ATTR = {"soul": "owner_soul_md", "user": "owner_user_md", "agents": "owner_agents_md"}
 _PERSONA_ACTIONS = ["add", "list", "replace", "remove", "batch", "history", "rollback", "status"]
 _PERSONA_DESCRIPTION = (
-    "把用户的长期设定写进人格文件(每轮整文件注入)。区别于 remember(只记'需要时才想起'的具体事实/事件)。"
-    "**target=user(用户画像/称呼/长期偏好)可直接写**;"
-    "同一条用户消息里有多个 USER 事实时，必须把全部变更放进一次 operations 批量调用；"
-    "整批全部校验后只写一次，任一项失败则全部不写。"
-    "**target=agents(用户规则)只提供读取，修改必须由用户通过 /agents 显式预览确认；"
-    "target=soul(你自己的性格语气)的任何变更必须通过统一危险动作审批门。"
-    "禁止改用 write/edit/patch/shell 绕过。**"
+    "维护每轮生效的个人设定。user 画像、称呼、长期偏好可直接写，同条消息多项用 batch 一次提交。"
+    "agents 规则只读，修改须本人预览确认。soul 性格语气写入须审批。勿绕过，具体事实用 remember。"
 )
 _PERSONA_USE_CASES = (
     "用户说怎么称呼他 / 自我介绍身份角色 / 表达长期偏好 → target=user(直接写)",
@@ -77,18 +72,17 @@ _PERSONA_KEYWORDS = (
     "写进设定",
 )
 _PERSONA_PARAMETERS = {
-    "action": "可选。add(默认)/list/replace/remove/batch/history/rollback/status。replace/remove 必须先 list 取得 entry_id。",
-    "target": "必填。user(用户画像/称呼,自主写)/ soul(性格语气,需用户确认)/ agents(用户规则,只读；修改走 /agents)。",
-    "content": "单项 add/replace 必填。要写进的一句话纯描述；不得换行。list/remove 不需要。",
-    "entry_id": "replace/remove 必填。只能使用 list 返回的精确 entry_id，不能按自然语言猜删除目标。",
+    "action": "默认 add，回退前用 history 查版本。",
+    "target": "user 画像、soul 语气或 agents 规则。",
+    "content": "增改必填单行描述。",
+    "entry_id": "替换或删除必填 list 的原编号。",
     "source_quote": (
-        "可选审计说明。可记录促成本次 USER 画像变更的用户原话；只进入版本记录，不参与授权或文本匹配。"
+        "用户原话，仅供审计。"
     ),
-    "expected_sha256": "可选。list 返回的文件哈希；并发修改后不匹配则拒绝覆盖。",
-    "rollback_version": "rollback 必填（target=user 时可省略，默认回退最近一次 USER.md 做梦整合前的 1 步快照）。history 返回的精确版本号；0 表示首次修改前基线。",
+    "expected_sha256": "list 的文件哈希，防止覆盖新改动。",
+    "rollback_version": "rollback 用历史版本，0 为初始。user 省略则回到最近整合前。",
     "operations": (
-        "可选，仅 target=user。同一条消息要写多个画像事实时使用；"
-        "每项为 action/content/entry_id，可选 source_quote 仅作审计记录；按顺序原子执行。"
+        "仅 user，依序整批写入或全部拒绝。"
     ),
 }
 _PERSONA_PARAMETER_SCHEMA = {
@@ -158,7 +152,7 @@ def build_update_persona_model_spec() -> ToolModelSpec:
     operations = properties["operations"]["items"]
     operation_properties = operations["properties"]
     operation_properties["action"]["description"] = (
-        "单项 USER 画像变更动作：add、replace 或 remove（replace/remove 必须传 list 返回的精确 entry_id）。"
+        "单项画像变更。"
     )
     for shared_field in ("content", "entry_id", "source_quote"):
         operation_properties[shared_field]["description"] = _PERSONA_PARAMETERS[shared_field]
@@ -179,7 +173,7 @@ def build_update_persona_model_spec() -> ToolModelSpec:
             keywords=_PERSONA_KEYWORDS,
             examples=_PERSONA_EXAMPLES,
             default_deferred=True,
-            deferred_summary="USER画像/称呼/长期偏好可写；AGENTS只读，修改由用户/agents预览确认；SOUL性格语气须宿主审批",
+            deferred_summary="写 USER 画像和偏好，AGENTS 只读，SOUL 写入须审批",
         ),
     )
 

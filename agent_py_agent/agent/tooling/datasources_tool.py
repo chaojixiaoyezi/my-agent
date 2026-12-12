@@ -36,86 +36,86 @@ def _result(data, ok=True, code='', *, effect='', next_action='', error_details=
 
 
 def _datasource_model_spec():
-    spec = _spec('datasources', '管理数据源代号、隔离凭据、SQLite schema与迁移；输出不包含密码，外库导出不代表远端已导入。',
+    spec = _spec('datasources', '管理数据源、隔离凭据和来源清单；迁移导出不代表远端已导入。',
         ['list', 'get', 'save', 'test', 'inspect_schema', 'migrate',
          'manifest_get', 'manifest_register', 'manifest_prune'], {
             'datasource_id': {
                 'type': 'string',
-                'description': '数据源稳定代号（get/test/inspect_schema/migrate 必填，仅含字母、数字、下划线、点或短横线）。',
+                'description': 'get、test、inspect_schema、migrate 必填',
             },
             'workspace_root': {
                 'type': 'string',
-                'description': '可选目标工作区根目录路径；传入时必须与宿主当前授权的工作区完全一致。',
+                'description': '仅限当前授权工作区根',
             },
             'spec_payload': {
                 'type': 'object',
-                'description': 'save 必填 datasource_id、kind、title，均为非空字符串；扩展连接参数放 options 对象。例如 {"datasource_id":"orders","kind":"sqlite","title":"订单"}',
+                'description': 'save 必填 datasource_id、kind、title，连接扩展放 options',
             },
             'secret_payload': {
                 'type': 'object',
-                'description': 'save 可选隔离凭据秘密对象（如密码、token）；写入加密凭据库，公开摘要不回显明文。',
+                'description': 'save 隔离凭据，不回显',
             },
             'credential_values': {
                 'type': 'object',
-                'description': 'save 可选命名凭据键值对象（与 secret_payload 一并经凭据库隔离保存并做冲突核验）。',
+                'description': 'save 命名凭据，不能与 secret_payload 冲突',
             },
             'scope': {
                 'type': 'string',
                 'enum': ['owner', 'workspace'],
-                'description': '数据源保存作用域：owner（当前用户全局，默认）或 workspace（当前授权工作区）。',
+                'description': '默认本人，可选当前工作区',
             },
             'expected_revision': {
                 'type': ['integer', 'null'],
                 'minimum': 0,
-                'description': '乐观并发控制期望整数 revision；更新已有数据源或 manifest_prune 时传当前精确整数版本。',
+                'description': '更新或裁剪时填原 revision',
             },
             'source_system': {
                 'type': 'string',
-                'description': '来源清单所属外部系统名称（manifest_get/manifest_register/manifest_prune 必填）。',
+                'description': '清单操作必填的系统名',
             },
             'sources': {
                 'type': 'array',
                 'maxItems': 256,
-                'description': 'manifest_register 登记的来源声明列表（最多 256 条）。',
+                'description': 'manifest_register 要登记的来源',
                 'items': {
                     'type': 'object',
                     'required': ['source_id'],
                     'additionalProperties': False,
                     'properties': {
-                        'source_id': {'type': 'string', 'description': '来源条目唯一稳定代号。'},
-                        'core': {'type': 'boolean', 'description': '是否为核心保留来源。'},
-                        'credential_ref': {'type': 'string', 'description': '绑定的隔离凭据引用标识（不含明文密钥）。'},
-                        'endpoint_ref': {'type': 'string', 'description': '绑定的服务端点引用标识。'},
+                        'source_id': {'type': 'string', 'description': '来源代号'},
+                        'core': {'type': 'boolean', 'description': '核心保留项'},
+                        'credential_ref': {'type': 'string', 'description': '凭据引用，禁填明文'},
+                        'endpoint_ref': {'type': 'string', 'description': '端点引用'},
                     },
                 },
             },
             'source_ids': {
                 'type': 'array',
                 'maxItems': 256,
-                'description': 'manifest_prune 显式裁剪移除的 source_id 列表。',
+                'description': 'manifest_prune 要移除的来源 ID',
                 'items': {'type': 'string'},
             },
             'confirmed': {
                 'type': 'boolean',
-                'description': '清单写操作（manifest_register/manifest_prune）显式确认标志，必须为 true 才允许提交。',
+                'description': '清单写入须经用户确认后填 true',
             },
             'target_spec': {
                 'type': 'object',
-                'description': 'migrate 目标数据源连接规格对象（结构同 spec_payload）。',
+                'description': 'migrate 必填，同 spec_payload',
             },
             'mode': {
                 'type': 'string',
                 'enum': ['prepare_and_validate', 'switch'],
-                'description': 'migrate 模式：prepare_and_validate 仅导出预检不切换（默认），switch 在验证通过后切换规格。',
+                'description': '默认只预检，switch 验证后切换',
             },
             'auto_switch': {
                 'type': 'boolean',
-                'description': 'migrate 在预检验证通过后是否自动切换激活目标规格（默认 false）。',
+                'description': '验证后自动切换，默认关',
             }})
     schema = deepcopy(spec.input_schema)
     schema['properties']['action']['description'] = (
-        '数据源动作：list/get/inspect_schema/manifest_get 只读查询；'
-        'save 保存规格与隔离凭据，test 探测连接，migrate 预检或切换迁移，manifest_register/manifest_prune 维护来源清单。'
+        'list 列出，get 查详情，save 保存，test 测连接，inspect_schema 查表结构，migrate 迁移。'
+        '清单用 manifest_get 查版本，manifest_register 登记，manifest_prune 裁剪。'
     )
     hints = replace(
         spec.hints,
@@ -125,7 +125,7 @@ def _datasource_model_spec():
             '在用户显式确认下读取、登记或按 expected_revision 裁剪外部系统来源清单（manifest_*）',
         ),
         avoid_when=(
-            '执行固化数据提取脚本或做脚本候选源评估时用 scripts（本工具只管数据源连接规格与来源清单）',
+            '运行固定脚本用 scripts，旧脚本沿用原有数据源绑定',
             '向用户私密收集外部 API Key/Token 凭据引用时用 request_credentials',
         ),
         examples=(
@@ -164,13 +164,17 @@ class DatasourcesTool(BaseTool):
     # LLM: Schema和条件必填在claim前校验，不创建文件或解析认证。
     # 函数用途: 返回参数预检错误，合法调用返回None。
     def validate_invocation(self, params, context):
-        if not validate_tool_input(params, self.model_spec.input_schema).ok:
+        validation = validate_tool_input(params, self.model_spec.input_schema)
+        if not validation.ok:
+            issues = [issue.to_dict() for issue in validation.issues[:8]]
+            details = {'issues': issues, 'issues_truncated': len(validation.issues) > len(issues)}
             return _result(
-                {'error': '参数不符合数据源Schema'},
+                {'error': '数据源参数校验未通过，尚未执行', **details},
                 False,
                 'TOOL_INVALID_ARGUMENTS',
                 effect='not_started',
-                next_action='按数据源 Schema 修正参数类型并删除未声明字段后再试，不要把对象或数组传成字符串。',
+                next_action=f"请按 issues 修正 {issues[0]['path']} 等字段的类型、范围或必填项，删除未声明字段。",
+                error_details=details,
             )
         action = params['action']
         required = [] if action == 'list' else ['spec_payload'] if action == 'save' else ['datasource_id']

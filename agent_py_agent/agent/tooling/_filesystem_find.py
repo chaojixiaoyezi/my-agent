@@ -208,42 +208,43 @@ def _validate_find_snapshot(tool, target: Path, request, snapshot: _FindSnapshot
 def _build_find_files_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="find_files",
-        description=("按 glob 查找文件路径，适合不知道具体位置但知道文件名模式时使用。"
-                     "默认跳过运行归档及代码缓存；整次扫描最多 8 秒，触顶保留部分匹配并提示缩小 path。"
-                     "优先使用本工具，避免在 ~/.my-agent / owner_home 根执行未排除归档的 grep -r / rg / find。"),
+        description=(
+            "按 glob 找路径，不搜正文。默认跳过归档，8 秒未扫完须缩小 path。"
+            "勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。"
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "必填；glob 模式，例如 *.py、**/*.md、src/**/*.ts。匹配路径或文件名，不会打开正文。",
+                    "description": "匹配文件名或路径，如 **/*.md",
                 },
                 "path": {
                     "type": "string",
-                    "description": "可选；从哪个目录开始找，默认工作区根目录。缩小范围会更快。",
+                    "description": "起始目录，默认工作区根",
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "分页大小；结果很多时先看一小页，再用 next_offset 继续。",
+                    "description": "每页条数",
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "上一页返回 next_offset 后，下一次传入这里继续看。",
+                    "description": "跳过条数，传 next_offset",
                 },
                 "include_ignored": {
                     "type": "boolean",
-                    "description": "是否包含运行归档、.git、node_modules 和缓存目录；默认 false。也可明确将 path 指向 runs、compact 等被忽略目录以搜索其中内容。",
+                    "description": "包含归档和缓存，也可直接指定其路径",
                 },
                 "snapshot": {
                     "type": "boolean",
                     "default": False,
-                    "description": "显式冻结有界有序清单；可变目录一致性为best_effort，触顶披露partial。",
+                    "description": "冻结有序清单，partial 仅覆盖部分",
                 },
                 "cursor": {
                     "type": "string",
-                    "description": "传空字符串开始按路径续页，再原样传回每页 cursor。冻结分页仍使用 snapshot.next_cursor；续页省略 offset。",
+                    "description": "空串起查，续传 cursor，冻结时传 snapshot.next_cursor，省略 offset",
                 },
             },
             "required": ["pattern"],

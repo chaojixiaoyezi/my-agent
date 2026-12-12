@@ -94,31 +94,18 @@ _SEARCH_TEXT_AVOID_WHEN = [
     "需要查互联网、GitHub 上尚未下载的仓库或语义答案时，应使用 web_search/联网工具；本工具只搜本地文件",
     "query 是一句自然语言问题而不是文件中连续出现的原文时，先改成标识符、短字面片段或显式正则",
 ]
-_SEARCH_TEXT_PARAMETERS = {
-    "query": "本地文件中要搜索的连续文本或正则",
-    "path": "从哪个目录开始搜，默认是工作区根目录",
-    "limit": "本次最多返回多少条匹配，默认使用工具配置上限",
-    "offset": "跳过前多少条匹配，用于分页，默认 0",
-    "cursor": "按已处理位置继续搜索",
-    "file_glob": "只搜索匹配 glob 的文件，例如 *.py",
-    "context": "每条命中前后额外展示多少行上下文，默认 0",
-    "literal": "是否按普通文本匹配，默认 false；默认使用 ripgrep 正则语义",
-    "ignore_case": "是否忽略大小写，默认 false",
-    "output_mode": "输出模式：content、files_with_matches、count 或 line_numbers，默认 content",
-    "include_ignored": "是否搜索运行归档、.git/node_modules 等常见噪声目录，默认 false",
-}
 _SEARCH_TEXT_PARAMETER_DETAILS = {
-    "query": "必填；默认使用 ripgrep 正则语义，不做分词、语义检索或联网搜索；要把整段 query 当普通文字时传 literal=true。",
-    "path": "可选，只能是当前工作区内已经存在的文件或目录；源码尚未下载时先获取正确 checkout。",
-    "limit": "分页大小；命中很多时先看小批量，再用 next_offset 继续。",
-    "offset": "上一页返回 next_offset 后，下一次传入这里继续看。",
-    "cursor": "传空字符串开启有序扫描；保留其余查询条件并原样传回上一页的 cursor，续页时省略 offset。",
-    "file_glob": "按文件名或工作区相对路径过滤，例如 *.py、docs/*.md。",
-    "context": "需要看命中附近内容时传 1 或 2；越大越占 prompt。",
-    "literal": "默认 false，使用 ripgrep 正则语义；搜索包含正则符号的普通原文时传 true。",
-    "ignore_case": "大小写不确定时传 true。",
-    "output_mode": "content 返回行内容；line_numbers 只返回文件:行号；files_with_matches 只返回文件；count 返回每个文件命中数。",
-    "include_ignored": "默认跳过 runs、compact、memory_archive、blobs、.background_jobs、releases、workspace/runtime 与代码缓存；明确把 path 指向其中的目录也可搜索该目录。",
+    "query": "默认 ripgrep 正则语义，原文用 literal=true",
+    "path": "已有文件或目录，默认工作区根",
+    "limit": "每页命中上限",
+    "offset": "跳过条数，传 next_offset",
+    "cursor": "空串起查，续页沿用条件和返回的 cursor，省略 offset",
+    "file_glob": "筛文件名或相对路径，如 *.py",
+    "context": "命中前后各加几行",
+    "literal": "按原文匹配",
+    "ignore_case": "忽略大小写",
+    "output_mode": "默认正文，可只取文件、每文件计数或行号",
+    "include_ignored": "包含默认跳过的归档和缓存，也可直接指定其路径",
 }
 _SEARCH_TEXT_EXAMPLES = [
     '{"tool": "search_text", "query": "PromptBuilder"}',
@@ -313,8 +300,8 @@ class AppendItemHitsRequest:
 # 函数用途: 声明本地文本搜索的精确参数、适用范围和空结果修复提示，避免模型把它当搜索引擎。
 def build_search_text_model_spec() -> ToolModelSpec:
     properties: dict[str, dict[str, Any]] = {
-        name: {"type": "string", "description": _SEARCH_TEXT_PARAMETER_DETAILS[name]}
-        for name in _SEARCH_TEXT_PARAMETERS
+        name: {"type": "string", "description": detail}
+        for name, detail in _SEARCH_TEXT_PARAMETER_DETAILS.items()
     }
     properties.update(
         {
@@ -338,10 +325,8 @@ def build_search_text_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="search_text",
         description=(
-            "只在当前本地工作区文件中做字面或正则匹配，适合找函数名、配置项、章节标记和日志锚点；"
-            "不联网、不分词、不做语义搜索，默认使用 ripgrep 正则语义；精确原文请传 literal=true。"
-            "本地文本搜索优先用本工具；默认排除运行归档，整次扫描最多 8 秒，触顶交付部分命中和缩小范围提示。"
-            "不要用未排除归档的 grep -r / rg / find 递归搜索整个 ~/.my-agent 或 owner_home。"
+            "只在当前本地工作区搜正则，原文用 literal=true。不联网、不做语义搜索。跳过归档，8 秒未扫完须缩小 path。"
+            "勿在 ~/.my-agent 或 owner_home 用 grep -r 全扫。"
         ),
         input_schema={
             "type": "object",

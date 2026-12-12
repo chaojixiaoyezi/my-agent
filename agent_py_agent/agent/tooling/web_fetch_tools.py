@@ -821,31 +821,31 @@ def _expire_cache(tool: WebFetchTool) -> None:
 def _web_fetch_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="web_fetch",
-        description="读取 URL、批量抽取网页，或带 method/header/body 调一个 HTTP/API；大内容保存为 artifact。",
+        description="抓网页或调 HTTP API。单页用 url，批量用 urls，大内容存为产物。",
         input_schema={
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "完整 http 或 https 地址；传 urls 时可省略。"},
+                "url": {"type": "string", "description": "完整 HTTP(S) 地址"},
                 "urls": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "URL 数组；用于一次读取多个来源并保存每页 artifact。",
+                    "description": "最多 16 个地址，自动 extract",
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["auto", "markdown", "text", "html", "json", "raw", "extract"],
-                    "description": "默认 auto；extract 用于批量来源抽取。",
+                    "description": "默认 auto，extract 批量抽取",
                 },
                 "method": {
                     "type": "string",
                     "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"],
-                    "description": "HTTP 方法，默认 GET；非读取方法属于危险外部副作用并进入审批门。",
+                    "description": "默认 GET，写操作须过审批门",
                 },
-                "headers": {"type": "object", "description": "可选请求头 JSON 对象。"},
-                "credential_ref": {"type": "string", "description": "request_credentials发现或返回的引用；群共享按当前发起人优先本人凭据，无本人凭据时用本群同站点可用账号。本人失败须先撤销，不能自动借更高权限；个人仍限原任务/监控，宿主注入且不返回明文。"},
-                "body": {"type": "string", "description": "可选，请求体按 UTF-8 文本发送。"},
-                "refresh": {"type": "boolean", "default": False, "description": "true 时绕过本地缓存重新获取；不代表上游 CDN 必定刷新。"},
-                "max_chars": {"type": "integer", "minimum": 1, "description": "只限制模型预览，不影响 artifact 保存。"},
+                "headers": {"type": "object", "description": "请求头，勿填明文凭据"},
+                "credential_ref": {"type": "string", "description": "仅单页用 request_credentials 的引用，勿同时传同名认证头。省略时可匹配本空间同源凭据"},
+                "body": {"type": "string", "description": "UTF-8 请求体"},
+                "refresh": {"type": "boolean", "default": False, "description": "绕过本地缓存"},
+                "max_chars": {"type": "integer", "minimum": 1, "description": "仅限预览字符数"},
             },
             "additionalProperties": False,
         },

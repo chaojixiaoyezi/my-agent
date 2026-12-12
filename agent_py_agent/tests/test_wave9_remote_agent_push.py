@@ -304,6 +304,18 @@ def test_explicit_private_url_does_not_inherit_named_endpoint_exception(receiver
     assert not list(server.paths.inbox.glob("*.json"))
 
 
+def test_push_requires_exactly_one_configured_endpoint(receiver):
+    server, agent, _secret, _path = receiver
+    tool = agent.tools.tools["remote_agent_push"]
+    for endpoints in ({}, {"endpoint_ref": "example", "endpoint_url": "https://example.invalid/remote-agent/push"}):
+        result = tool.execute(payload(**endpoints))
+        assert not result.ok and result.error_code == "REMOTE_PUSH_ENDPOINT_INVALID"
+        assert result.effect_outcome == "not_started"
+        for message in (result.next_action, tool.model_spec.description):
+            assert all(term in message for term in ("endpoint_ref", "endpoint_url", "二选一"))
+    assert not list(server.paths.inbox.glob("*.json"))
+
+
 # LLM: 仅本机临时输入/真实代码边界；不调用模型或外部站点，不用模拟结果外推端到端。
 # 函数用途: 验证corrupt_endpoint_ciphertext_fails_without_network的准确成功或拒绝合同，不降低原断言。
 def test_corrupt_endpoint_ciphertext_fails_without_network(receiver):

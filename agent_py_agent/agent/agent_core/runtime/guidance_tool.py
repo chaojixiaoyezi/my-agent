@@ -345,21 +345,17 @@ def _queue_guidance(
 def build_send_guidance_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=_TOOL_NAME,
-        description=(
-            "给一个正在运行的下级代理补充消息。成功只证明消息已耐久排队，不证明"
-            "目标模型已接收、执行或完成；后续以结构化消息状态和目标输出为准。该工具"
-            "不启动、轮询、推动或验收代理；要停止下级请用 cancel_subagents。"
-        ),
+        description="给运行中的直属子代理补充要求。成功仅表示已排队，是否执行看后续回执。停止用 cancel_subagents。",
         input_schema={
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "description": "接收消息的直接子代理 run_id（来自 create_subagents 回执或生命周期事件）。",
+                    "description": "取派工回执或事件中的 run_id。",
                 },
                 "message": {
                     "type": "string",
-                    "description": "要插入该子代理当前任务的普通自然语言要求。",
+                    "description": "补充要求。",
                 },
             },
             "required": ["target", "message"],

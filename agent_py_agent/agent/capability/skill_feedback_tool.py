@@ -1302,13 +1302,8 @@ class SkillFeedbackTool(BaseTool):
     model_spec = ToolModelSpec(
         name="skill_feedback",
         description=(
-            "主会话专用自学 Skill 反馈与维护工具（子代理/隔离上下文禁止调用）。"
-            "action=status 查看本身份已登记自学 Skill 的当前状态、打击计数与淘汰倒计时（或传 skill_id 查看单个技能）；"
-            "action=adopted 登记当前主会话任务实际采用了快照中的自学 Skill（不直接算作有效性加分）；"
-            "action=ineffective（通道 A）在主会话中当已加载的自学 Skill 步骤失败、无效或误导当前任务时，"
-            "由主模型静默调用以记录本任务去重负向打击（无需向用户弹窗确认，不接受未在当前任务送达/采用的技能）；"
-            "action=remove 归档移除本身份自学 Skill（对非自学习技能拒绝并返回 CANNOT_REMOVE_NON_LEARNED_SKILL）；"
-            "action=restore 在宽限与容量允许时恢复已归档的自学 Skill。"
+            "仅主会话管理自学技能。status 查状态，adopted 登记本任务实际采用，ineffective 静默记录已送达技能失效"
+            "（通道 A，无需向用户确认），按用户要求用 remove 归档或 restore 恢复。"
         ),
         input_schema={
             "type": "object",
@@ -1317,15 +1312,11 @@ class SkillFeedbackTool(BaseTool):
                     "type": "string",
                     "enum": ["status", "adopted", "remove", "restore", "ineffective"],
                     "default": "status",
-                    "description": (
-                        "status 只读查看状态；adopted 标记采用本任务已授权自学 Skill；"
-                        "ineffective 通道 A 静默记录当前任务已送达自学 Skill 失效/误导（不询问用户）；"
-                        "remove 归档移除自学 Skill；restore 恢复已归档自学 Skill。"
-                    ),
+                    "description": "默认只查状态",
                 },
                 "skill_id": {
                     "type": "string",
-                    "description": "目标技能编号（例如 owner:foo 或 foo）。除 status 外均必填且非空。",
+                    "description": "除 status 外必填，如 owner:foo",
                 },
             },
             "required": [],
@@ -1343,6 +1334,8 @@ class SkillFeedbackTool(BaseTool):
                 "需要记录陈述性事实/事件时改用 remember，需要修改 USER 画像或 SOUL 语气时改用 update_persona",
                 "当前处于子代理或受限隔离运行时禁止调用（skill_feedback 仅在主会话可用，子代理调用一律拒绝）",
             ),
+            default_deferred=True,
+            deferred_summary="自学技能反馈、状态与归档恢复",
             keywords=("skill_feedback", "自学技能", "技能反馈", "adopted", "ineffective", "归档恢复"),
             examples=(
                 '{"action":"status"}',

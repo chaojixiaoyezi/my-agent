@@ -70,15 +70,14 @@ def build_remember_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="remember",
         description=(
-            "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。"
-            "替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；"
-            "事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；"
-            "personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。"
-            "纠正已展示的记忆时用correct，原样传entry_id和version并给出verdict。反馈进入待审，正式记忆仍由原晋升流程修改。"
+            "提交事实、事件或项目知识候选，正式保存须用户完整预览确认。画像和长期偏好用 update_persona，勿存秘密。"
+            "先 list 再替换或删除。correct 反馈已展示的记忆，带原编号、版本和 verdict，待审。"
         ),
         input_schema=_remember_input_schema(scope_schema, operation_schema),
         hints=ToolModelHints(
             category="capability",
+            default_deferred=True,
+            deferred_summary="记住、列出或修订事实和项目知识，保存须用户预览确认",
             use_cases=(
                 "用户明确要求长期记住一个具体事实、事件或项目知识",
                 "用户明确要求只在当前会话记住一个具体事实",
@@ -123,23 +122,22 @@ def _remember_scope_schema() -> dict[str, object]:
                     "session",
                     "temporary",
                 ],
-                "description": "适用范围类型；不能用正文或时间猜范围。",
+                "description": "明确选择范围。",
             },
             "scope_key": {
                 "type": "string",
                 "description": (
-                    "动态范围的稳定键。personal 和当前 session 请省略，由宿主绑定；其余类型必填且带类型前缀："
-                    "global 写 global，company/project/task_class/temporary 写 <类型>:<id>（如 project:moneywise），"
-                    "id 只用字母、数字和 _ . - /；只写 id 或省略会被拒绝。"
+                    "personal/session 省略。global 写 global，其余必填 <类型>:<id>，如 project:moneywise。"
+                    "id 限字母、数字和 _ . - /。"
                 ),
             },
             "applies_when": {
                 "type": "string",
-                "description": "可选的人类可读适用条件，不参与范围身份判断。",
+                "description": "适用条件说明。",
             },
             "excludes_when": {
                 "type": "string",
-                "description": "可选排除条件，不参与范围身份判断。",
+                "description": "排除条件说明。",
             },
         },
         "required": ["scope_type"],
@@ -155,7 +153,7 @@ def _remember_operation_schema(scope_schema: dict[str, object]) -> dict[str, obj
     properties["action"] = {
         "type": "string",
         "enum": ["add", "replace", "remove"],
-        "description": "单项记忆变更动作：add、replace 或 remove（batch 内不可嵌套 list 或 batch）。",
+        "description": "单项增改删。",
     }
     return {
         "type": "object",
@@ -213,11 +211,11 @@ def _remember_input_schema(
     }
     fields["operations"] = {"type": "array", "items": operation_schema}
     fields["cursor"] = {"type": "string"}
-    fields["version"] = {"type": "integer", "minimum": 1, "description": "仅 correct：条目展示的版本。"}
+    fields["version"] = {"type": "integer", "minimum": 1, "description": "correct 的原版本。"}
     fields["verdict"] = {"type": "string", "enum": list(_CORRECTION_VERDICTS),
-                         "description": "仅 correct：错误、过时、不完整或已核实。"}
+                         "description": "纠错结论。"}
     fields["note"] = {"type": "string", "maxLength": _MAX_CONTENT_CHARS,
-                      "description": "仅 correct 的可选简短说明。"}
+                      "description": "纠错说明。"}
     for name, description in _remember_parameter_descriptions().items():
         fields[name]["description"] = description
     return {
@@ -232,26 +230,23 @@ def _remember_input_schema(
 # 函数用途: 返回 remember 参数的中文说明。
 def _remember_parameter_descriptions() -> dict[str, str]:
     return {
-        "action": "add(默认)、list、replace、remove、batch 或 correct。",
-        "entry_id": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
-        "content": "add/replace 的简短、自包含正文。",
-        "kind": "fact、event 或 project；lesson 不在长期 JSONL 中。",
-        "tags": "可选短标签，只辅助检索，不决定事实权威。",
-        "origin": "user_explicit、tool_verified 或 model_inferred；不能从正文猜。",
-        "evidence_refs": "tool_verified 的当前成功工具 operation/call/artifact 引用。",
-        "subject_key": "稳定主题键；同主题同 scope 不允许静默新增冲突事实。",
+        "action": "默认 add，批量用 batch。",
+        "entry_id": "改删用 list 编号，纠错用原编号。",
+        "content": "新增或替换的独立事实。",
+        "kind": "事实、事件或项目。",
+        "tags": "检索标签。",
+        "origin": "增改删必填，按用户明示、工具核实或模型推断选择。",
+        "evidence_refs": "tool_verified 附本轮成功操作、调用或产物引用。",
+        "subject_key": "新增事实或项目必填稳定主题键，改删保持原键。",
         "scope": (
-            "可选结构化适用范围；省略时由宿主绑定当前 owner 的 personal/personal。"
-            "当前会话只写 scope_type=session，宿主绑定真实 thread；"
-            "global、公司、项目、任务类型和临时范围都须显式 scope_key。"
+            "默认 personal/personal。session 由宿主绑定真实 thread；global 等须填 scope_key。"
         ),
-        "valid_from": "可选带时区 ISO 生效时间。",
+        "valid_from": "带时区 ISO 生效时间，session 禁填。",
         "valid_until": (
-            "可选带时区 ISO 失效时间；temporary scope 必须填写；"
-            "session scope 禁止填写，其寿命由真实会话决定。"
+            "带时区 ISO 失效时间，temporary 必填，session 禁填。"
         ),
-        "operations": "batch 的操作数组；整批只原子进入统一候选账本。",
-        "cursor": "仅 list 续页：原样传上一页回执的 next_cursor；首页省略。",
+        "operations": "batch 整批提交候选。",
+        "cursor": "list 续页传 next_cursor。",
     }
 
 

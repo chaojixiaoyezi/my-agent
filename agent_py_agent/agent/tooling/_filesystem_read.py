@@ -86,29 +86,22 @@ _READ_FILE_PARAMETERS = {
 # 无 owner 墙的 normal 模式仍拦危险目录与凭据文件（PathAccessPolicy.check）；读、列两个工具的说明共用这一句。
 UNWALLED_NORMAL_EXCEPTIONS_NOTE = "危险目录和凭据文件除外（PATH_DANGEROUS_ROOT_BLOCKED / PATH_CREDENTIAL_FILE_BLOCKED）。"
 _READ_FILE_DESCRIPTION_BASE = (
-    "读取普通文本文件内容；已外置 tool-output 的包装文件只能用 read_artifact，不能用本工具。默认一次返回整个文件——"
-    "理解或复刻一个源码文件时直接读全文，不要自己分段反复读同一个文件；只有文件极大（几十万字符以上）或只需确认某几行时"
-    "才用 start_line/end_line/max_chars。"
+    "默认读普通文本全文，大文件可按行或字符续读。外置工具输出用 read_artifact。"
 )
-_READ_FILE_FULL_NOTE = (
-    "可直接读任意绝对路径，包括 workspace 外、用户在任务里指定的输入目录/文件，无需 shell 或额外授权——"
-    "不要为读取输入文件提 capability_request。"
-)
-# 说明末句按本 run 的读取范围给出，三句与 PathAccessPolicy.check 的三种判定一一对应（full 句即原说明）。
+_READ_FILE_FULL_NOTE = "可直接读任意绝对路径（含工作区外），无需 shell 或 capability_request。"
 _READ_FILE_SCOPE_NOTES = {
     PATH_SCOPE_OWNER_WALL: (
-        "只能读当前用户自己的数据目录、shared 公共区和本任务明确授权的外部工作目录；其它路径会在授权阶段被拒，"
-        "返回 PATH_OWNER_SCOPE_BLOCKED 等 PATH_*_BLOCKED 错误码，换写法重试同一位置不会成功——需要墙外的文件时如实说明缺哪个文件。"
+        "仅读本人目录、shared 和任务授权的外部工作区。遇 PATH_OWNER_SCOPE_BLOCKED 勿重试，如实说明缺哪个文件。"
     ),
     PATH_SCOPE_FULL: _READ_FILE_FULL_NOTE,
     PATH_SCOPE_NORMAL: _READ_FILE_FULL_NOTE + UNWALLED_NORMAL_EXCEPTIONS_NOTE,
 }
 _READ_FILE_PARAMETER_DETAILS = {
-    "path": "相对工作区的普通文本文件路径；已外置 tool-output 必须改用 read_artifact。",
-    "start_line": "从第几行开始读，默认从第 1 行开始。",
-    "end_line": "读到第几行结束，包含该行；不传时默认读到文件结尾。",
-    "offset": "当文件是一整行大文本或返回 next_offset 时，下一次传入 offset 继续读。",
-    "max_chars": "字符窗口大小；适合大文件分块阅读、摘要、再继续。",
+    "path": "文本文件路径",
+    "start_line": "起始行，默认 1",
+    "end_line": "含末行，默认到文件尾",
+    "offset": "字符偏移，续读传 next_offset",
+    "max_chars": "本次字符上限",
 }
 _READ_FILE_EXAMPLES = [
     '{"tool": "read_file", "path": "agent_py_agent/agent/core.py"}',
@@ -489,7 +482,7 @@ class ReadFileTool(FileSystemTool):
                 },
                 "checkpoint": {
                     "type": "object",
-                    "description": "将上次编号读取返回的完整 decode_checkpoint 原样作为 checkpoint 传回；文件变化后请从新内容重新读取。",
+                    "description": "按行续读原样传 decode_checkpoint，省略 offset 和 start_line",
                     "additionalProperties": True,
                 },
             },

@@ -185,14 +185,11 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
 # 类用途: 为本人飞书资源建立独立授权。
 class FeishuAuthTool(BaseTool):
     model_spec = ToolModelSpec(name="feishu_auth", description=(
-        "查询当前飞书应用所需权限和直达开发者后台的申请链接，或发起/撤销本人OAuth。"
-        "permissions查询私聊、群历史等能力的权限清单、后台链接和配置阻塞；status同时报告本人授权状态。"
-        "用户问如何开权限时先调用本工具，不猜应用ID或声称已经授权。authorize向原发起人私聊发送登录授权卡，"
-        "revoke撤销宿主保存的本人授权。无需用户发送应用密钥或token；群共享资源用feishu_cloud应用身份。"
-        "authorize会将任务保存为待输入并释放执行资源，填写后恢复原任务。"),
+        "飞书应用权限与本人 OAuth。permissions 查开通链接，status 核对授权，authorize 私发登录卡并等待本人操作，revoke 撤销本地授权。"
+        "勿索取密钥或令牌。"),
         input_schema={"type": "object", "properties": {
             "action": {"type": "string", "enum": ["permissions", "status", "authorize", "revoke"],
-                "description": "本人飞书授权动作：permissions 查看应用权限清单与后台开通链接，status 查询本人授权状态，authorize 私聊发送本人 OAuth 登录卡，revoke 撤销本地已存本人授权。"}},
+                "description": "查权限、查状态、发卡或撤销。"}},
                       "required": ["action"], "additionalProperties": False},
         hints=ToolModelHints(
             category="network",
@@ -211,7 +208,7 @@ class FeishuAuthTool(BaseTool):
                 '{"action":"authorize"}',
             ),
             default_deferred=True,
-            deferred_summary="飞书权限清单及应用后台申请链接；本人授权状态/私发登录卡"))
+            deferred_summary="查飞书应用权限、发本人登录卡或撤销授权"))
     runtime_policy = ToolRuntimePolicy(effect_resolver=EffectResolverPolicy("mutating",
         by_parameter=(("action", (("status", "read_only"), ("permissions", "read_only"))),)), idempotency_policy=IdempotencyPolicy("operation"),
         promotes_task_when=(ToolParameterCondition('action', 'equals', 'authorize'),),

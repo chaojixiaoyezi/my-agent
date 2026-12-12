@@ -31,12 +31,10 @@ from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
 from agent_py_agent.tests.test_tool_runtime_scope import _register_run
 
 REGIMES = (PATH_SCOPE_OWNER_WALL, PATH_SCOPE_FULL, PATH_SCOPE_NORMAL)
-# 原说明的末句逐字留在 full 范围里；有墙版本不能再带这句。
-ORIGINAL_TAILS = {
-    "read_file": "可直接读任意绝对路径，包括 workspace 外、用户在任务里指定的输入目录/文件，无需 shell 或额外授权——"
-                 "不要为读取输入文件提 capability_request。",
-    "list_files": "可直接列任意绝对路径，包括 workspace 外、用户在任务里指定的输入目录，无需 shell 或额外授权——"
-                  "不要为查看输入目录提 capability_request。",
+# 只有无墙范围才允许直接访问工作区外的绝对路径。
+FULL_TAILS = {
+    "read_file": "可直接读任意绝对路径（含工作区外），无需 shell 或 capability_request。",
+    "list_files": "可直接列任意绝对路径（含工作区外），无需 shell 或 capability_request。",
 }
 NORMAL_EXCEPTIONS = "危险目录和凭据文件除外（PATH_DANGEROUS_ROOT_BLOCKED / PATH_CREDENTIAL_FILE_BLOCKED）。"
 SCOPED = ("read_file", "list_files")
@@ -69,7 +67,7 @@ def test_each_regime_changes_only_the_last_sentence(tmp_path):
         texts = {regime: spec.description for regime, spec in specs.items()}
         assert all(text.startswith(tool.path_scope_description_base) for text in texts.values())
         assert texts[PATH_SCOPE_FULL] == tool.model_spec.description
-        assert texts[PATH_SCOPE_FULL] == tool.path_scope_description_base + ORIGINAL_TAILS[tool.model_spec.name]
+        assert texts[PATH_SCOPE_FULL] == tool.path_scope_description_base + FULL_TAILS[tool.model_spec.name]
         assert texts[PATH_SCOPE_NORMAL] == texts[PATH_SCOPE_FULL] + NORMAL_EXCEPTIONS
         walled = texts[PATH_SCOPE_OWNER_WALL]
         assert "任意绝对路径" not in walled and "capability_request" not in walled

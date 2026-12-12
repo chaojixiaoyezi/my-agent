@@ -47,16 +47,11 @@ from .models import (
     ToolRuntimePolicy,
 )
 
-_LIST_FILES_DESCRIPTION_BASE = "列出目录中的文件和子目录，适合先摸清项目结构。"
-_LIST_FILES_FULL_NOTE = (
-    "可直接列任意绝对路径，包括 workspace 外、用户在任务里指定的输入目录，无需 shell 或额外授权——"
-    "不要为查看输入目录提 capability_request。"
-)
-# 说明末句按本 run 的读取范围给出，与 read_file 同一句式、与 PathAccessPolicy.check 一一对应（full 句即原说明）。
+_LIST_FILES_DESCRIPTION_BASE = "列目录，可递归过滤。按 next_after_entry 续页，scan_incomplete 表示未扫完。"
+_LIST_FILES_FULL_NOTE = "可直接列任意绝对路径（含工作区外），无需 shell 或 capability_request。"
 _LIST_FILES_SCOPE_NOTES = {
     PATH_SCOPE_OWNER_WALL: (
-        "只能列当前用户自己的数据目录、shared 公共区和本任务明确授权的外部工作目录；其它路径会在授权阶段被拒，"
-        "返回 PATH_OWNER_SCOPE_BLOCKED 等 PATH_*_BLOCKED 错误码，换写法重试同一位置不会成功——需要墙外的文件时如实说明缺哪个文件。"
+        "仅列本人目录、shared 和任务授权的外部工作区。遇 PATH_OWNER_SCOPE_BLOCKED 勿重试，如实说明缺哪个文件。"
     ),
     PATH_SCOPE_FULL: _LIST_FILES_FULL_NOTE,
     PATH_SCOPE_NORMAL: _LIST_FILES_FULL_NOTE + UNWALLED_NORMAL_EXCEPTIONS_NOTE,
@@ -662,19 +657,16 @@ def build_list_files_model_spec() -> ToolModelSpec:
 
 def _list_files_parameter_details() -> dict[str, str]:
     return {
-        "path": "相对工作区的目录路径；不传时默认从项目根目录开始列。",
-        "recursive": "传 true 时会继续往下展开子目录；目录很大时要谨慎用，避免结果太长。",
-        "limit": "分页大小。用回执的 next_after_entry 继续大目录的列表。",
-        "offset": "跳过多少条匹配结果。提供 after_entry 时，从该游标之后开始计数。",
-        "after_entry": (
-            "从指定条目之后继续。保持 path 和筛选条件，复制回执的 next_after_entry；也接受相对于 path 的条目路径或绝对路径。"
-            "例如 src/main.py。scan_incomplete=true 表示扫描达到时间预算，可用游标继续。"
-        ),
-        "max_depth": "只在 recursive=true 时生效；1 表示只看当前目录下一层。",
-        "file_glob": "按工作区相对路径或文件名匹配；例如 *.py、src/*.ts。",
-        "include_dirs": "false 时只返回文件。",
-        "include_files": "false 时只返回目录。",
-        "include_ignored": "宽泛列表默认跳过 .git、node_modules 和常见缓存目录。未传该参数且显式 file_glob 在可见文件中零命中时，会自动检查忽略目录；传 false 可强制排除，传 true 可始终包含。",
+        "path": "目录，默认工作区根",
+        "recursive": "递归列出子目录",
+        "limit": "每页条数",
+        "offset": "游标后再跳过的条数",
+        "after_entry": "保留筛选条件，传 next_after_entry 或相对、绝对路径",
+        "max_depth": "递归深度，1 只列一层",
+        "file_glob": "匹配文件名或相对路径，如 *.py",
+        "include_dirs": "包含目录，默认是",
+        "include_files": "包含文件，默认是",
+        "include_ignored": "包含忽略目录。省略时仅在指定 file_glob 且零命中时补查，false 强制排除",
     }
 
 

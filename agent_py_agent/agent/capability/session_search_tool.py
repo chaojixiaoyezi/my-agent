@@ -95,13 +95,8 @@ def build_session_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="session_search",
         description=(
-            "检索/翻看当前用户自己的本地历史记录(普通聊天、记忆、任务产物、归档),零成本纯读。"
-            "已绑定空间/业务任务时只返回原来源可证的冻结范围；旧索引无来源证明会报告partial，不能据此认定不存在。"
-            "必须指定mode：search全文检索、recent最近列表、around锚点窗口、message原文分段、"
-            "thread_search当前会话检索、thread_browse当前会话分页。各模式字段互斥。"
-            "已结束的 Gateway 任务命中可能带 task_ref，并在默认检索结果里优先展示；"
-            "其中 task_path 是该历史任务的精确目录，用户要求续作时优先使用。"
-            "message按next_offset续读，thread_browse用older_cursor翻页，会话归属只由宿主核验。"
+            "只读本人历史。续作先查 gateway_request，用 task_ref 定位旧任务。partial 表示覆盖不全。"
+            "thread_search 和 thread_browse 仅查当前会话，各模式参数互斥。"
         ),
         input_schema={
             "type": "object",
@@ -109,19 +104,19 @@ def build_session_search_model_spec() -> ToolModelSpec:
                 "mode": {
                     "type": "string",
                     "enum": list(SESSION_SEARCH_MODES),
-                    "description": "检索模式枚举：search（跨会话全文检索，必填 query）、recent（最近记录列表）、around（按 around_id 取上下文窗口）、message（按 message_id 分段读原文）、thread_search（当前会话检索，必填 query）、thread_browse（当前会话按 older_cursor 翻页）。",
+                    "description": "search 全文，recent 最近，around 上下文，message 原文，thread_* 单会话搜索或翻页。",
                 },
-                "query": {"type": "string", "description": "search/thread_search必填非空检索词，其它模式不接受。"},
-                "around_id": {"type": "string", "description": "around必填记录ID，其它模式不接受。"},
-                "window": {"type": "integer", "minimum": 1, "maximum": _MAX_WINDOW_COUNT, "description": "锚点两侧各取几条，默认 5。"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_LIMIT_COUNT, "description": "检索或浏览返回条数。"},
-                "source_type": {"type": "string", "description": "限定来源类型，如 memory。"},
-                "message_id": {"type": "string", "description": "message必填消息编号，取自检索结果或压缩摘要。"},
-                "thread_id": {"type": "string", "description": "配合 message_id 读取本人其它会话的消息，取自检索结果 scope；不传则读当前会话。"},
-                "offset": {"type": "integer", "minimum": 0, "description": "读取原文的起始字符位置，默认 0；长消息按返回的 next_offset 续读。"},
+                "query": {"type": "string", "description": "两种搜索必填。"},
+                "around_id": {"type": "string", "description": "around 必填记录 ID。"},
+                "window": {"type": "integer", "minimum": 1, "maximum": _MAX_WINDOW_COUNT, "description": "锚点每侧条数，默认 5。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_LIMIT_COUNT, "description": "搜索或浏览条数。"},
+                "source_type": {"type": "string", "description": "来源过滤，如 memory。"},
+                "message_id": {"type": "string", "description": "message 必填原消息 ID。"},
+                "thread_id": {"type": "string", "description": "跨会话读原文时取命中 scope。"},
+                "offset": {"type": "integer", "minimum": 0, "description": "原文续读用 next_offset。"},
                 "max_chars": {"type": "integer", "minimum": READ_MIN_CHARS, "maximum": READ_MAX_CHARS,
-                              "description": f"本次最多返回多少字符，默认 {READ_DEFAULT_CHARS}。"},
-                "cursor": {"type": "integer", "minimum": 0, "description": "浏览当前会话时翻到更早一页，取上一页返回的 older_cursor。"},
+                              "description": f"原文字数，默认 {READ_DEFAULT_CHARS}。"},
+                "cursor": {"type": "integer", "minimum": 0, "description": "thread_browse 用 older_cursor。"},
             },
             "additionalProperties": False,
             "required": ["mode"],

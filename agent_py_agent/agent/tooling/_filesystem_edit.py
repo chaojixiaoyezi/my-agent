@@ -46,28 +46,25 @@ from .write_boundary import BUILTIN_FILE_WRITE_POLICIES, EDIT_FILE_NAME
 def _build_edit_file_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=EDIT_FILE_NAME,
-        description="把已有文本文件里的 old_string 精确替换成 new_string。改几行时首选；成功后返回实际修改处的新片段。空白容错需要显式 allow_fuzzy=true，字符串和正则中的空白可能有语义，默认不放宽。",
+        description="精确替换已有文本，返回修改片段。多处匹配时补足上下文或用 replace_all。",
         input_schema={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "要编辑的文件路径。"},
-                "expected_version": {"type": "string", "description": "基于 read_file 修改时填它返回的 file_version；版本过期先重新读取合并。"},
+                "path": {"type": "string", "description": "已有文件路径"},
+                "expected_version": {"type": "string", "description": "传 read_file 的 file_version，过期重读合并"},
                 "old_string": {
                     "type": "string",
-                    "description": (
-                        "必须能在文件中唯一定位；若多处相同，请多带上下文或设 replace_all=true。"
-                        "默认逐字匹配；空白不一致时先读回原文。"
-                    ),
+                    "description": "原文，默认须逐字唯一匹配",
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "替换后的文本；允许空串以删除 old_string，并保持原有缩进风格。",
+                    "description": "新文本，空串即删除",
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "true 时替换所有匹配处；默认只允许唯一匹配。",
+                    "description": "替换全部匹配",
                 },
-                "allow_fuzzy": {"type": "boolean", "default": False, "description": "显式允许空白容错；可能影响有语义的空白，默认 false。"},
+                "allow_fuzzy": {"type": "boolean", "default": False, "description": "放宽空白匹配，慎用于字符串或正则"},
             },
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": False,

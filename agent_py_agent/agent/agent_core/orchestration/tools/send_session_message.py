@@ -397,20 +397,17 @@ def _maybe_wake(store: object, target_thread: object, sender_thread_id: str, mes
 def build_send_session_message_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=_TOOL_NAME,
-        description=(
-            "给同一用户下的另一个会话发一条消息。成功只证明消息已耐久排队，不证明目标会话已接收、"
-            "执行或完成；目标空闲会被唤醒，忙碌则下一个回合边界注入。后续以结构化状态为准。"
-        ),
+        description="给本人其他会话留言。成功仅表示已排队，空闲时唤醒，忙时下轮送达。派活用 create_session_task。",
         input_schema={
             "type": "object",
             "properties": {
                 "target_thread_id": {
                     "type": "string",
-                    "description": "接收消息的会话编号（来自 list_owner_sessions 等结构化来源）。",
+                    "description": "从 list_owner_sessions 选可收消息的 thread_id。",
                 },
                 "message": {
                     "type": "string",
-                    "description": "要发给该会话的正文；它会以宿主事件呈现，不会冒充用户原话。",
+                    "description": "消息正文，作为宿主事件送达。",
                 },
             },
             "required": ["target_thread_id", "message"],
@@ -428,7 +425,7 @@ def build_send_session_message_model_spec() -> ToolModelSpec:
                 '{"tool":"send_session_message","target_thread_id":"thread-abc","message":"构建完成后把产物路径发我。"}',
             ),
             default_deferred=True,
-            deferred_summary="给同一用户下的另一个会话发一条消息",
+            deferred_summary="给本人其他会话发消息",
         ),
     )
 

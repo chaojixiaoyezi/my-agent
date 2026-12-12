@@ -204,3 +204,36 @@ def test_business_mutable_extension_model_spec_is_not_cached():
     second = api._business_domain_model_spec('business_space', (spec,))
     assert 'second' not in first.input_schema['oneOf'][0]['properties']['params']['properties']
     assert 'second' in second.input_schema['oneOf'][0]['properties']['params']['properties']
+
+
+@pytest.mark.parametrize('owner', [
+    pytest.param({}, id='local-main'),
+    pytest.param(dict(my_agent_owner_provider='feishu', my_agent_owner_kind='user',
+                      my_agent_owner_id='ou_business_schema'), id='feishu-user'),
+])
+def test_business_shared_help_once_and_scoped_action_details(tmp_path, owner):
+    host = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home'), **owner),
+                       tmp_path / 'workspace')
+    cases = {
+        'business_execution': ('tasks.assign', 'space_id', '省略'),
+        'business_space': ('sessions.space.set', 'space_id', '恢复默认，不改变已受理任务'),
+        'business_activity': ('events.list', 'cursor', 'next_cursor'),
+    }
+    grants = ['tool_search', *cases, *(f'{name}:{action}' for name, (action, _, _) in cases.items())]
+    snapshot = host.tools.runtime_snapshot(allowed_tools=grants, run_id='business-detail')
+    search = snapshot.runtime('tool_search').handler
+    for name, (action, field, hint) in cases.items():
+        schema = snapshot.runtime(name).model_spec.input_schema
+        assert schema['properties']['action']['enum'] == [action]
+        assert len(schema['oneOf']) == 1
+        outcome = search.execute_scoped({'schema_request': {'name': name, 'pointer': '/oneOf/0'}},
+                                        ToolInvocationContext(snapshot))
+        assert outcome.ok, outcome.output
+        branch = json.loads(json.loads(outcome.output)['tool_schema_detail']['fragment'])
+        assert branch == schema['oneOf'][0]
+        props = branch['properties']
+        assert props['action']['const'] == action and branch['additionalProperties'] is False
+        assert hint in props['params']['properties'][field]['description']
+        for key, child in props.items():
+            assert schema['properties'][key]['description']
+            assert 'description' not in child
