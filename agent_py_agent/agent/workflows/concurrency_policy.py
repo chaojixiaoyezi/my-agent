@@ -428,6 +428,8 @@ def _execute(scope: _Scope, lease: _Lease, callback: Callable[[], Any]):
             _log_failure('claim_cleanup', exc)
         finally:
             _QUEUE_ARBITER.exited(scope, callback)
+
+
 def _remove_ticket_locked(scope: _Scope, parent: int, ticket: dict[str, Any]) -> None:
     entries = _queue(scope, parent)
     kept = [entry for entry in entries if entry["nonce"] != ticket["nonce"]]

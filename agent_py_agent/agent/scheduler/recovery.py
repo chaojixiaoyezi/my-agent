@@ -118,6 +118,14 @@ def existing_terminal(repository, run: dict) -> dict | None:
     return existing_terminals(repository, (run,)).get(run_id)
 
 
+def _repository_owner_home(repository):
+    owner_home = getattr(getattr(repository, "quota_enforcer", None), "owner_root", None)
+    root = getattr(repository, "root", None)
+    if owner_home is not None and root is not None and owner_home == root and root.parts[-2:] == ("data", "scheduler"):
+        return root.parent.parent
+    return owner_home
+
+
 # LLM: 终态共用 repository 的原落账入口；保存死亡原因和原 claim 引用，不伪造业务成功或额外对外回复。
 # 函数用途: 将已死的 running 或旧 unknown 记录写入历史并从活动账本移出。
 def settle_dead_run(
