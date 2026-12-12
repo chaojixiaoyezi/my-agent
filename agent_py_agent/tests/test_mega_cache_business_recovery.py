@@ -1,7 +1,5 @@
 """W5 的业务材料/恢复合同与真实 Compact 入口；W2 canonical 业务恢复另行联验。"""
 
-from dataclasses import replace
-
 import pytest
 
 from agent_py_agent.agent.agent_core import compact_request_recovery as recovery
@@ -10,11 +8,6 @@ from agent_py_agent.agent.agent_core.runtime.turn_trigger import TurnTrigger
 from agent_py_agent.agent.agent_core.tool_request_projection import ToolLoopRequestInput
 from agent_py_agent.agent.backends.errors import ProviderContextWindowError
 from agent_py_agent.agent.backends.tool_ir import RuntimeFactsTurn, UserTurn
-from agent_py_agent.agent.conversation import (
-    active_turn_compact,
-    background_execution,
-    goal_prompting,
-)
 from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
 from agent_py_agent.agent.prompting_parts.runtime_injection import (
     RUNTIME_DIRECT_CHILDREN_SOURCE,
@@ -23,10 +16,7 @@ from agent_py_agent.agent.prompting_parts.runtime_injection import (
     RuntimeInjectionFragment,
     runtime_injection_clear_text,
 )
-from agent_py_agent.tests.test_background_compact_recovery import _http_with_live_summary
-from agent_py_agent.tests.test_business_v12_f2_spaces import World
 from agent_py_agent.tests.test_cache_opt_snapshot_contract import prepared
-from agent_py_agent.tests.test_compact_native_ir_recovery import _native_ir_attempt
 from agent_py_agent.tests.test_gateway_compact_recovery import _history_request
 from agent_py_agent.tests.test_gateway_model_adoption import fake_http
 from agent_py_agent.tests.test_runtime_guidance import _tool_loop_params
@@ -111,57 +101,6 @@ def test_foreground_real_gateway_compact_keeps_raw_recovery_and_frozen_switch(tm
         assert params.runtime_injections[:3] == fixture.context.request['inject']
         assert all(isinstance(item, str) for item in params.runtime_injections[:3])
     assert fixture.agent.conversation_store.threads.require(fixture.thread_id).compact_generation == 1
-
-
-@pytest.mark.parametrize('backend', ['anthropic_compatible', 'openai_compatible'])
-def test_background_real_recovery_preserves_business_material_and_each_full_snapshot(tmp_path, monkeypatch, backend):
-    agent, store, thread, execution, sink, history, params, context, _recorded = _native_ir_attempt(
-        tmp_path, monkeypatch, backend=backend, full_result='FULL-BODY-' + 'x' * 5000)
-    # 恢复会复核当前业务空间，冻结材料须绑定同一 Owner 的真实空间。
-    world = World(agent.home_paths.owner_home_dir, owner=agent.home_paths.owner_id)
-    space = world.create(name='恢复空间', key='recovery-space')
-    agent.business_spaces, agent.business_actor = world.service, world.actor
-    business = replace(business_context(), owner_id=agent.home_paths.owner_id,
-        space_id=space['space_id'], space_revision=space['revision']).to_dict()
-    params.task_attributes['business_context'] = business
-    goal_reads = []
-    monkeypatch.setattr(goal_prompting, 'current_goal_scope_prompt', lambda *_: goal_reads.append(True) or 'complete frozen goal')
-    candidates = []
-    original = recovery._project_mixed_recovery_material
-
-    def observe(*args):
-        value = original(*args)
-        if args[1].is_candidate:
-            candidates.append(value)
-        return value
-
-    in_summary = False
-    original_summary = active_turn_compact._active_turn_replacement_summary
-
-    def summary(*args, **kwargs):
-        nonlocal in_summary
-        in_summary = True
-        try:
-            return original_summary(*args, **kwargs)
-        finally:
-            in_summary = False
-
-    monkeypatch.setattr(recovery, '_project_mixed_recovery_material', observe)
-    monkeypatch.setattr(active_turn_compact, '_active_turn_replacement_summary', summary)
-    _http_with_live_summary(monkeypatch, backend=backend, on_business=lambda *_: None, is_summary=lambda: in_summary)
-    result, _, host = background_execution._run_background_recovery_attempt(execution, '继续核对', params, history, context,
-        recovering=True, activity_sink=sink)
-    assert host.committed and result.runtime_status != 'context_overflow'
-    assert goal_reads == [True]
-    assert candidates
-    candidate = candidates[-1]
-    assert candidate.params.task_attributes['business_context'] == business
-    assert candidate.params.task_attributes['business_context']['task_id'] == 'stask-original'
-    assert isinstance(candidate.params.runtime_injections[0], str)
-    fragments = candidate.request_input.prompt_input.injection_fragments
-    assert [value for value in fragments if isinstance(value, RuntimeInjectionFragment) and value.source == RUNTIME_GOAL_SOURCE] == [
-        RuntimeInjectionFragment('complete frozen goal', RUNTIME_GOAL_SOURCE)]
-    assert store.threads.require(thread.thread_id).compact_generation == 1
 
 
 def test_original_foreground_recovery_notice_stays_raw_base_when_goal_is_withdrawn():

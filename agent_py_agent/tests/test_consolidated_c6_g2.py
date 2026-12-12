@@ -56,7 +56,6 @@ from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.agent.capability.skill_learning_protection import learning_protection_for_agent
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity
-from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import compact_operations as idle
 from agent_py_agent.agent.gateway_parts import control_service
@@ -2176,34 +2175,8 @@ def test_idle_preserves_terminal_and_unbound_obligations(tmp_path, status, capab
     assert idle.idle_compact_busy_state(host, host.conversation_store, thread) == expected
 
 
-@pytest.mark.parametrize("status,capability", [("BLOCKED", ""), ("TIMEOUT", ""), ("DONE", "DENIED")])
-def test_identity_keeps_original_status_and_parent_resolution_predicates(tmp_path, status, capability):
-    manager = _selected_manager(tmp_path)
-    host, thread = _host(tmp_path, manager)
-    _run(manager, "obligation", status, thread=thread.thread_id, capability=capability)
-    refs, _ = identity_outstanding(host, thread)
-    assert ("request-obligation" if capability else "obligation") in refs
 
 
-@pytest.mark.parametrize("reader", ["idle", "watch", "identity", "startup"])
-def test_single_partial_index_preserves_unknown_before_normal_convergence(tmp_path, monkeypatch, reader):
-    manager = _selected_manager(tmp_path)
-    host, thread = _host(tmp_path, manager)
-    _run(manager, "live", thread=thread.thread_id)
-    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda *a, **k: None)
-    with manager.persistence.run_index.connect() as db:
-        db.execute("UPDATE meta SET value=0 WHERE key='complete'")
-    if reader == "idle":
-        assert idle.idle_compact_busy_state(host, host.conversation_store, thread) == "activity_unknown"
-    elif reader == "watch":
-        state = watch._watch_dispatch_input_state(host)
-        assert state.load_error and not state.has_inputs
-    elif reader == "identity":
-        assert "subagents:unreadable" in identity_outstanding(host, thread)[0]
-    elif reader == "startup":
-        summary = startup.ActiveWorkSummary()
-        startup._detect_crashed_running_tasks(host, summary)
-        assert summary.detection_errors
 
 
 def test_healthy_idle_does_not_hydrate_foreign_terminal_rows(tmp_path, monkeypatch):

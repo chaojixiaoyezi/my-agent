@@ -212,13 +212,12 @@ def action_specs():
     from .action_specs_substrate import substrate_action_specs
     from .action_specs_v2_ext import v2_action_specs
     from .action_specs_v2_portal import portal_v2_action_specs
-    from .business_action_specs import business_host_action_specs
     graph = asset_graph_action_specs()
     if {row.name for row in graph} != ASSET_GRAPH_ACTIONS:
         raise ValueError("资产图动作目录不一致")
     rows = (_conversation_specs() + _user_specs() + _execution_specs() + _interaction_specs()
             + _task_goal_specs() + _read_specs() + v2_action_specs() + audit_bot_specs() + portal_v2_action_specs()
-            + substrate_action_specs() + business_host_action_specs() + graph)
+            + substrate_action_specs() + graph)
     if len({row.name for row in rows}) != len(rows):
         raise ValueError("宿主动作重名")
     return MappingProxyType({row.name: row for row in rows})
@@ -228,6 +227,8 @@ def action_specs():
 # 函数用途: 查找一个动作的规范合同。
 def action_spec(action: str) -> ActionSpec:
     if not isinstance(action, str) or action not in action_specs():
+        if isinstance(action, str) and action.startswith("business."):
+            raise HostAPIError("TOOL_RETIRED", 410, message="业务空间宿主动作已移除，未执行。请改用普通会话并核对当前可用动作。")
         raise HostAPIError("UNSUPPORTED_ACTION")
     return action_specs()[action]
 

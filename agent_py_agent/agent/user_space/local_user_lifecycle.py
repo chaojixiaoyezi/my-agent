@@ -12,11 +12,11 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
-from ..common.nofollow_fs import ensure_private_dir, open_directory_beneath
+from ..common.nofollow_fs import ensure_private_dir, open_directory_beneath, unlink_file_beneath
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import validate_local_user_id
 from ..session_lock.passwords import hash_password, validate_password_policy, verify_password
-from ..session_lock.store import SessionLockStore
+from ..session_lock.store import CredentialUpdateError, SessionLockStore
 from .local_user_channel_policy import reject_if_local_user_has_im_binding
 from .local_user_store import LocalUser, parse_local_user
 from .owner_quota import LocalUserQuotaLimits, OwnerQuotaUnavailable, seed_local_user_quota
@@ -45,6 +45,18 @@ class LocalUserOperation:
     # 函数用途: 计算安装和动作范围内稳定的原操作编号。
     def identifier(self, action):
         return digest([self.installation_ref, action, self.idempotency_key])
+
+
+class LocalUserDeletionIncomplete(HostAPIError):
+    """仅同一删除修订可续办；不把其他未确认的宿主操作改成可重放。"""
+
+    def __init__(self, revision, cause):
+        HostAPIError.__init__(self, "STORE_UNAVAILABLE", 503, "unknown",
+                              f"账号已暂停使用，删除未确认完成（{cause}）。请按修订号 {revision} 继续删除同一账号以完成清理。")
+        self.revision = revision
+
+    def to_payload(self):
+        return {**HostAPIError.to_payload(self), "retryable": True, "expected_revision": self.revision}
 
 
 # LLM: 回执包含原终态快照，重放不会重新执行；资源状态未观察时为None。
@@ -146,11 +158,13 @@ class LocalUserLifecycle:
                   "expected_revision": expected_revision, "reason": reason}
         self.check_authority()
         with self.store.locked(("local_users", "operations", op_id)):
-            self.bind_operation(operation, action, intent)
             with self.store.locked(("local_users", f"{uid}.json")):
                 record = self.store.read_record(uid)
+                if record is not None and record["user"]["status"] == "deleting":
+                    raise HostAPIError("USER_STATE_CONFLICT", 409, message="账号删除尚未完成，请先继续删除。")
                 if record is None:
                     raise HostAPIError("MANAGED_USER_SCOPE_DENIED", 403)
+                self.bind_operation(operation, action, intent)
                 if in_audit_group:
                     reject_if_local_user_has_im_binding(self.store.root, uid)
                 replay = self.replay(record, op_id)
@@ -210,9 +224,11 @@ class LocalUserLifecycle:
         op_id = operation.identifier("users.local.create")
         self.check_authority()
         with self.store.locked(("local_users", "operations", op_id)):
-            self.bind_operation(operation, "users.local.create", intent)
             with self.store.locked(("local_users", f"{uid}.json")):
                 record = self.store.read_record(uid)
+                if record is not None and record["user"]["status"] == "deleting":
+                    raise HostAPIError("USER_STATE_CONFLICT", 409, message="账号删除尚未完成，请先继续删除。")
+                self.bind_operation(operation, "users.local.create", intent)
                 if in_audit_group:
                     reject_if_local_user_has_im_binding(self.store.root, uid)
                 replay = self.replay(record, op_id)
@@ -262,9 +278,12 @@ class LocalUserLifecycle:
         self._check_feishu_login_username(uid)
         homes = (self.store.owner_home(uid).home_dir, self.store.root / "owners" / "providers" / "local" / "users" / uid)
         if any(home.exists() or home.is_symlink() for home in homes):
-            raise HostAPIError("USER_UNMANAGED", 409)
+            raise HostAPIError("USER_UNMANAGED", 409, message=(
+                "同名用户目录已存在但未登记，未创建账号，也未改动目录。请保留原目录并换一个账号名，或取消创建。"))
         timestamp = now_utc()
-        user = LocalUser(uid, "provisioning", 1, display_name, timestamp, timestamp, 1,
+        previous = self.store.deletion_receipt(uid)
+        revision = previous["revision"] + 1 if previous else 1
+        user = LocalUser(uid, "provisioning", revision, display_name, timestamp, timestamp, 1,
                          password_hash=password_hash, password_updated_at=timestamp if password_hash else None,
                          in_audit_group=in_audit_group, audit_group_updated_at=timestamp if in_audit_group else "",
                          audit_group_updated_by="local/main" if in_audit_group else "")
@@ -420,6 +439,161 @@ class LocalUserLifecycle:
             if self.store.read_json(parts) != (policy if existing is None else existing):
                 raise HostAPIError("STORE_UNAVAILABLE", 503)
 
+    def delete(self, user_id, *, actor_owner, expected_revision, running_work):
+        """原账号锁串行提交。先以修订封住所有新工作；重试只能接续同一归档。"""
+        uid = validate_local_user_id(user_id)
+        if actor_owner != OwnerIdentity.local_main() or not callable(self.revalidate):
+            raise HostAPIError("ADMIN_CONTROL_DENIED", 403)
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            raise HostAPIError("INVALID_SCHEMA")
+        self.check_authority()
+        with self.store.locked(("local_users", f"{uid}.json")):
+            self.check_authority()
+            record = self.store.read_record(uid)
+            if record is None:
+                previous = self.store.deletion_receipt(uid)
+                if previous is None:
+                    raise HostAPIError("USER_NOT_FOUND", 404, message="未找到已登记的本地账号，请核对用户名。")
+                return {**previous, "status": "already_deleted", "message": "账号已删除，无需重复操作。"}
+            user = parse_local_user(record["user"], uid)
+            if user.status != "deleting":
+                if expected_revision != user.revision:
+                    raise HostAPIError("REVISION_CONFLICT", 409, message="账号已变更，请重新确认目标账号再决定是否删除。")
+                identity = self._home_identity(("owners", "local", uid))
+                if identity is not None and identity != record["provision"].get("home_identity"):
+                    raise HostAPIError("USER_STATE_CONFLICT", 409, message="用户目录已被替换，未删除。请先核实原目录归属。")
+                if user.has_running_work or running_work(uid):
+                    raise HostAPIError("USER_HAS_RUNNING_WORK", 409,
+                        message=("该账号尚有排队或运行中的工作，未删除。请选择先停用账号，等待在途工作停止后再删除，或保留账号。"
+                                 if user.status != "disabled" else
+                                 "账号已停用，仍有工作未结束，未删除。请等待在途工作停止后再删除，或保留账号。"))
+                self.check_authority()
+                record["deletion"] = {"source": identity, "key": secrets.token_hex(16)}
+                record["user"].update(status="deleting", revision=user.revision + 1, updated_at=now_utc())
+                self.store.save(uid, record)
+            elif expected_revision not in (user.revision, user.revision - 1):
+                raise HostAPIError("REVISION_CONFLICT", 409, message=(
+                    "账号正在删除，但修订号已变更，本次未继续清理。请核对账号及最新修订号，再决定是否继续删除。"))
+            revision = record["user"]["revision"]
+            try:
+                archive = self._archive_home(uid, record["deletion"])
+                self._purge_login(uid, record)
+                skipped = self._purge_operations(uid)
+                receipt = {"revision": revision, "archive": archive, "operation_files_skipped": skipped,
+                           "feishu_login_mapping_cleared": record["deletion"].get("had_feishu_login", False)}
+                self.store.write_json(("local_users", "deleted", f"{uid}.json"), receipt)
+                unlink_file_beneath(self.store.root, ("local_users", f"{uid}.json"))
+            except (OSError, ValueError, sqlite3.Error, CredentialUpdateError) as error:
+                raise LocalUserDeletionIncomplete(revision, type(error).__name__) from None
+            message = "账号已删除。" + ("用户目录已归档。" if archive else "")
+            if receipt["feishu_login_mapping_cleared"]:
+                message += "已解除飞书用户的同名登录映射，保留其独立账号。"
+            if skipped:
+                message += f"已跳过 {skipped} 份无法核实归属的操作记录，原文件保留。"
+            return {**receipt, "status": "deleted", "message": message}
+
+    def _home_identity(self, parts):
+        try:
+            return self.store.directory_identity(parts)
+        except FileNotFoundError:
+            return None
+
+    def _archive_home(self, uid, deletion):
+        expected, key = deletion["source"], deletion["key"]
+        if not re.fullmatch("[0-9a-f]{32}", key):
+            raise ValueError("invalid archive id")
+        source, destination = ("owners", "local"), ("local_users", "archive", uid)
+        archived = self._home_identity((*destination, key))
+        if archived is None and expected is not None:
+            self._move_home(uid, destination, key, expected)
+        elif archived != expected:
+            raise ValueError("archive identity changed")
+        # 只有原件已按设备/inode 验明归档（或起初就没有原件）才允许隔离迟到目录。
+        # 不覆盖原归档、不复用旧文件名，移动前后中断都可按原进度再入。
+        late = self._home_identity((*source, uid))
+        if late is not None:
+            self._move_home(uid, destination, f"{key}-late-{secrets.token_hex(16)}", late)
+        return "/".join((*destination, key)) if expected is not None else ""
+
+    def _move_home(self, uid, destination, key, expected):
+        root = self.store.root
+        ensure_private_dir(root.joinpath(*destination), canonical_root=root)
+        src = open_directory_beneath(root, ("owners", "local"), require_dir_fd=True)
+        try:
+            dst = open_directory_beneath(root, destination, require_dir_fd=True)
+            try:
+                stat = os.stat(uid, dir_fd=src, follow_symlinks=False)
+                if [stat.st_dev, stat.st_ino] != expected or self._home_identity((*destination, key)) is not None:
+                    raise ValueError("owner home changed")
+                os.rename(uid, key, src_dir_fd=src, dst_dir_fd=dst)
+                os.fsync(dst)
+                os.fsync(src)
+            finally:
+                os.close(dst)
+        finally:
+            os.close(src)
+        if self._home_identity((*destination, key)) != expected:
+            raise ValueError("archive missing")
+
+    def _purge_login(self, uid, record):
+        from .totp_sso_auth import TotpSSOAuthService
+
+        root = self.store.root
+        if self._home_identity(("local_users_auth",)) is not None:
+            with TotpSSOAuthService(root)._locked():
+                unlink_file_beneath(root, ("local_users_auth", f"{uid}.json"))
+                unlink_file_beneath(root, ("local_users_auth", ".keys", f"{uid}.key"))
+        try:
+            db = SessionLockStore.open_existing(root)
+        except FileNotFoundError:
+            return
+        # 不删除飞书用户或其独立密码。账号名预留与本事务共用本地账号锁。
+        subject = db.user_id_for_login_username(uid)
+        if subject is not None:
+            snapshot = db.credential_snapshot(subject)
+            if snapshot.login_username and snapshot.login_username.lower() == uid:
+                # SQLite 提交后若在落回执前退出，重试仍须说明另一个账号的登录映射已解除。
+                if not record["deletion"].get("had_feishu_login"):
+                    record["deletion"]["had_feishu_login"] = True
+                    self.store.save(uid, record)
+                SessionLockStore.open_existing(root, read_only=False).write_credentials(
+                    subject, expected=snapshot, clear_username=True)
+
+    def _purge_operations(self, uid):
+        # 旧版在账号发布前也会留下独立操作索引，故不能只删成功回执里出现的键。
+        root, parts = self.store.root, ("local_users", "operations")
+        try:
+            directory = open_directory_beneath(root, parts, require_dir_fd=True)
+        except FileNotFoundError:
+            return 0
+        skipped = 0
+        try:
+            owned = []
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"[0-9a-f]{64}\.json", entry.name):
+                        continue
+                    path = (*parts, entry.name)
+                    try:
+                        binding = self.store.read_json(path)
+                    except HostAPIError as error:
+                        if error.code != "STORE_UNAVAILABLE":
+                            raise
+                        # 只能移除归属可证的索引。另一账号的撕裂记录不阻塞本次删除。
+                        skipped += 1
+                        continue
+                    if binding is None:
+                        continue
+                    if not isinstance(binding.get("user_id"), str):
+                        skipped += 1
+                    elif binding["user_id"] == uid:
+                        owned.append(path)
+            for path in owned:
+                unlink_file_beneath(root, path)
+        finally:
+            os.close(directory)
+        return skipped
+
     # LLM: 可省CAS仅供已授权宿主管理，原插件传入int不变；停用修订仍先于锁外取消。
     # 函数用途: 禁止用户新工作，省略修订时在同一用户锁内读取当前值。
     def disable(self, user_id, expected_revision=None, operation=None, reason="", *, idempotency_key=None, actor_owner=None):
@@ -449,11 +623,13 @@ class LocalUserLifecycle:
         intent = {"user_id": uid, "expected_revision": expected_revision, "reason": reason}
         self.check_authority()
         with self.store.locked(("local_users", "operations", op_id)):
-            self.bind_operation(operation, action, intent)
             with self.store.locked(("local_users", f"{uid}.json")):
                 record = self.store.read_record(uid)
+                if record is not None and record["user"]["status"] == "deleting":
+                    raise HostAPIError("USER_STATE_CONFLICT", 409, message="账号删除尚未完成，请先继续删除。")
                 if record is None:
                     raise HostAPIError("USER_NOT_FOUND", 404)
+                self.bind_operation(operation, action, intent)
                 replay = self.replay(record, op_id)
                 if replay is not None:
                     return replay
@@ -482,11 +658,13 @@ class LocalUserLifecycle:
         intent = {"user_id": user_id, "password": password, "expected_revision": expected_revision}
         self.check_authority()
         with self.store.locked(("local_users", "operations", op_id)):
-            self.bind_operation(operation, action, intent)
             with self.store.locked(("local_users", f"{user_id}.json")):
                 record = self.store.read_record(user_id)
+                if record is not None and record["user"]["status"] == "deleting":
+                    raise HostAPIError("USER_STATE_CONFLICT", 409, message="账号删除尚未完成，请先继续删除。")
                 if record is None:
                     raise HostAPIError("USER_NOT_FOUND", 404)
+                self.bind_operation(operation, action, intent)
                 replay = self.replay(record, op_id)
                 if replay is not None:
                     return replay.user.public_view(), True

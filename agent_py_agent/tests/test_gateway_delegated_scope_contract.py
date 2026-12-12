@@ -34,7 +34,7 @@ def _gateway(tmp_path, monkeypatch, *, scoped=False):
     home = tmp_path / "home"
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
     agent = SimpleAgent(
-        AgentConfig(model_backend="echo", business_spaces_enabled=True, enable_plugins=False,
+        AgentConfig(model_backend="echo", enable_plugins=False,
                     enable_self_learning=False, enable_subagents=False,
                     gateway_per_user_owner_scoping=scoped, my_agent_home=str(home)),
         tmp_path / "workspace",
@@ -137,7 +137,7 @@ def _managed(agent):
 
 
 @pytest.mark.parametrize(("user", "code"), (
-    ("portal-alice", "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"), ("portal-disabled", "USER_DISABLED"),
+    ("portal-alice", None), ("portal-disabled", "USER_DISABLED"),
 ))
 def test_managed_local_ask_never_enters_general_pool(tmp_path, monkeypatch, user, code):
     with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
@@ -145,6 +145,12 @@ def test_managed_local_ask_never_enters_general_pool(tmp_path, monkeypatch, user
         root = owners[user].home_dir
         state = _snapshot(paths, root)
         status, payload = _post(server, agent, "/ask", _message("ordinary input"), user=user, channel="local")
+        if code is None:
+            assert status == 202, payload
+            queued = json.loads((paths.inbox / (payload["request_id"] + ".json")).read_bytes())
+            assert queued["owner_id"] == f"local/{user}"
+            assert getattr(agent, "_owner_pool", None) is None
+            return
         assert status == 403, payload
         assert _error(payload) == (code, "not_started")
         assert _snapshot(paths, root) == state
@@ -154,101 +160,10 @@ def _workspace(directory):
     return {"cwd": str(directory), "roots": [str(directory)]}
 
 
-def test_managed_portal_submit_is_scoped_to_local_owner(tmp_path, monkeypatch):
-    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
-        owners = _managed(agent)
-        owner = owners["portal-alice"]
-        selected = owner.workspace_dir / "project"
-        selected.mkdir()
-        params = {"goal": "read the temporary project", "workspace": _workspace(selected),
-                  "delegated_scope": READ_ONLY}
-        submit = _business("sessions.submit", params)
-        status, payload = _post(
-            server, agent, "/client/business", submit, user="portal-alice", channel="local")
-        assert status == 202 and payload["state"] == "accepted", payload
-        data = payload["data"]
-        assert data["owner_id"] == owner.owner_id
-        assert data["workspace_path"] == str(selected.resolve())
-        assert data["workspace_roots"] == [str(selected.resolve())]
-        assert data["thread_id"] and data["request_id"]
-        snapshot = _snapshot(paths, *[row.home_dir for row in owners.values()])
-        repeated_status, repeated = _post(
-            server, agent, "/client/business", submit, user="portal-alice", channel="local")
-        assert repeated_status == status and repeated["data"] == data
-        assert _snapshot(paths, *[row.home_dir for row in owners.values()]) == snapshot
-
-        status, listing = _post(server, agent, "/client/business", _business("sessions.list", {}),
-                                user="portal-alice", channel="local")
-        assert status == 200, listing
-        assert listing["data"]["owner_id"] == owner.owner_id
-        assert data["thread_id"] in {row["thread_id"] for row in listing["data"]["items"]}
-        status, other_listing = _post(server, agent, "/client/business", _business("sessions.list", {}),
-                                      user="portal-bob", channel="local")
-        assert status == 200, other_listing
-        assert other_listing["data"]["owner_id"] == owners["portal-bob"].owner_id
-        assert data["thread_id"] not in {row["thread_id"] for row in other_listing["data"]["items"]}
-        status, web_listing = _post(server, agent, "/client/business", _business("sessions.list", {}),
-                                    user="portal-alice", channel="web")
-        if status == 200:
-            assert web_listing["data"]["owner_id"] != owner.owner_id
-            assert data["thread_id"] not in {row["thread_id"] for row in web_listing["data"]["items"]}
-        else:
-            assert status == 403 and _error(web_listing)[1] == "not_started", web_listing
-        status, current_space = _post(server, agent, "/client/business", _business("sessions.space.get", {}),
-                                      user="portal-alice", channel="local")
-        assert status == 200 and current_space["state"] == "completed", current_space
 
 
-@pytest.mark.parametrize(("scenario", "error"), (
-    ("disabled", "USER_DISABLED"), ("foreign_directory", "GATEWAY_WORKSPACE_INVALID"),
-    ("missing_directory", "GATEWAY_WORKSPACE_INVALID"), ("broken_symlink", "GATEWAY_WORKSPACE_INVALID"),
-    ("owner_metadata", "GATEWAY_WORKSPACE_INVALID"), ("web", "GATEWAY_WORKSPACE_INVALID"),
-))
-def test_managed_portal_submit_fails_without_owner_side_effects(tmp_path, monkeypatch, scenario, error):
-    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
-        owners = _managed(agent)
-        alice = owners["portal-alice"]
-        user, channel = "portal-alice", "local"
-        directory = alice.workspace_dir
-        if scenario == "disabled":
-            user = "portal-disabled"
-            directory = owners[user].workspace_dir
-        elif scenario == "foreign_directory":
-            directory = owners["portal-bob"].workspace_dir
-        elif scenario == "missing_directory":
-            directory = alice.workspace_dir / "absent"
-        elif scenario == "broken_symlink":
-            directory = alice.workspace_dir / "broken"
-            directory.symlink_to(alice.workspace_dir / "absent", target_is_directory=True)
-        elif scenario == "owner_metadata":
-            directory = alice.home_dir / "memory"
-        elif scenario == "web":
-            channel = "web"
-        roots = [row.home_dir for row in owners.values()]
-        snapshot = _snapshot(paths, *roots)
-        status, payload = _post(server, agent, "/client/business",
-            _business("sessions.submit", {"goal": "read the temporary project", "workspace": _workspace(directory)}),
-            user=user, channel=channel)
-        assert status in {400, 403}, payload
-        assert _error(payload) == (error, "not_started")
-        assert _snapshot(paths, *roots) == snapshot
 
 
-@pytest.mark.parametrize("scenario", ("missing_credential", "cross_site", "disabled"))
-@pytest.mark.parametrize(("action", "params"), (("sessions.space.get", {}), ("sessions.list", {})))
-def test_portal_read_denial_leaves_managed_owner_unchanged(tmp_path, monkeypatch, scenario, action, params):
-    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
-        user = "portal-disabled" if scenario == "disabled" else "portal-alice"
-        owner = _managed(agent)[user]
-        snapshot = _snapshot(paths, owner.home_dir)
-        status, payload = _post(server, agent, "/client/business", _business(action, params),
-            user=user, channel="local", trusted=scenario != "missing_credential",
-            origin="https://example.invalid" if scenario == "cross_site" else None)
-        assert status == 403, payload
-        assert _error(payload)[1] == "not_started"
-        if scenario == "disabled":
-            assert _error(payload)[0] == "USER_DISABLED"
-        assert _snapshot(paths, owner.home_dir) == snapshot
 
 
 def _live_request(agent, paths, *, bind_task=False):
@@ -576,32 +491,3 @@ def test_thread_reuse_does_not_retarget_workspace(tmp_path, monkeypatch):
             assert rejected["error_code"] == "GATEWAY_WORKSPACE_INVALID", rejected
             assert len(provider.records) == count
             assert {str(path): path.read_bytes() for path in history.glob("*.jsonl")} == before
-
-
-@pytest.mark.parametrize("missing", ("declaration", "accepted_workspace"))
-def test_incomplete_managed_workspace_record_fails_closed(tmp_path, monkeypatch, missing):
-    from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
-    from agent_py_agent.agent.gateway_parts.request_context import revalidated_request_workspace
-    from agent_py_agent.agent.gateway_parts.workspace_scope import (
-        GATEWAY_WORKSPACE_RECEIPT_KEY,
-        GatewayWorkspaceScopeError,
-    )
-
-    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
-        owner = _managed(agent)["portal-alice"]
-        status, accepted = _post(server, agent, "/client/business", _business("sessions.submit", {
-            "goal": "read the temporary project", "workspace": _workspace(owner.workspace_dir),
-        }), user="portal-alice", channel="local")
-        assert status == 202, accepted
-        request_id = accepted["data"]["request_id"]
-        original = read_gateway_input_receipt(paths, request_id, snapshot_only=True)
-        before = _snapshot(paths, owner.home_dir)
-
-        # 复用真实持久回执，仅对内存中的旧格式投影调用执行期校验。
-        incomplete = dict(original.prepared_request)
-        key = "workspace" if missing == "declaration" else GATEWAY_WORKSPACE_RECEIPT_KEY
-        del incomplete[key]
-        with pytest.raises(GatewayWorkspaceScopeError) as failure:
-            revalidated_request_workspace(agent, incomplete)
-        assert failure.value.error_code == "GATEWAY_WORKSPACE_INVALID"
-        assert _snapshot(paths, owner.home_dir) == before

@@ -1,4 +1,4 @@
-"""真实本地模型执行、物理 owner 资源来源与原生 HTTP 用量读口的组合回归。"""
+"""真实本地模型执行与物理 owner 资源来源的组合回归；经业务 HTTP 的用量读口用例已随业务空间移除。"""
 from __future__ import annotations
 
 import gc
@@ -20,13 +20,7 @@ import pytest
 
 from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.http_service import (
-    GatewayHTTPServer,
-    GatewayHTTPServerParams,
-)
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests.test_v13_w0_harness import v13_call
 
 
 class _UsageBackend(EchoBackend):
@@ -53,75 +47,7 @@ def _agent(root, *, owner='business-alice'):
     return SimpleAgent(AgentConfig(model_backend='echo', prompt_files=[], enable_self_learning=False,
         my_agent_home=str(root), my_agent_owner_provider='feishu',
         my_agent_owner_kind='user', my_agent_owner_id=owner,
-        business_spaces_enabled=True, memory_path='memory.jsonl'), root / 'workspace')
-
-
-# LLM: 先核对HTTP与执行者同owner/home/store，再验原生usage事件和两个真实读口。
-# 函数用途: 复现并回归P1-05，不注入资源provider或手工写用量。
-def test_real_run_usage_event_reaches_default_http_usage_and_costs(tmp_path, monkeypatch):
-    """先产出原生调用与 canonical 事件，再经真实 HTTP 验证默认装配。"""
-    monkeypatch.setenv('HOME', str(tmp_path / 'os-home'))
-    monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
-    agent = _agent(tmp_path / 'home')
-    backend = _UsageBackend()
-    agent.backend = backend
-    # 成本目录沿原background actor门读取；先用真实Store建立本次HTTP的通道会话，不伪造上下文。
-    agent.conversation_store.threads.get_or_create({'channel': 'feishu', 'channel_conversation_id': 'default',
-        'channel_user_id': 'business-alice', 'canonical_user_id': 'business-alice',
-        'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir)})
-    server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
-        params=GatewayHTTPServerParams(agent=agent))
-    server.start()
-    try:
-        status, before = v13_call(server, 'system.capabilities', {}, user='business-alice')
-        assert status == 200 and before['error'] is None, before
-        [services] = server._business_services.values()
-        assert services.owner_id == agent.home_paths.owner_id
-        assert services.owner_home == agent.home_paths.owner_home_dir.resolve()
-        assert services.projection.store.storage.root == agent.conversation_store.storage.root
-        agent.run('只输出本地完成说明，不调用工具。', source='cli_run', save=False,
-            request_id='resource-request', run_id='resource-run', task_id='resource-task')
-        assert backend.calls == 1
-        threads, errors = agent.conversation_store.threads.list_report(limit=0)
-        assert not errors
-        events = []
-        for thread in threads:
-            rows, issues = agent.conversation_store.model_usage.events_report(thread.thread_id)
-            assert not issues
-            events.extend(rows)
-        assert len(events) == 1
-        assert events[0].request_id == 'resource-request'
-        assert events[0].model_calls['physical_model_attempt_count'] == 1
-        assert events[0].model_calls['usage_breakdown']['provider']['input_tokens'] == 37
-        # 当前资源独立可读；历史来源尚未追平时仍明确unknown，不借资源0捏造完整用量。
-        status, partial_usage = v13_call(server, 'usage.get', {}, user='business-alice')
-        assert status == 200 and partial_usage['data']['resource_usage']['active_model_calls'] == 0, partial_usage
-        if 'usage_source_unavailable' in partial_usage['data']['unknown']:
-            assert partial_usage['data']['actual']['coverage'] == 'unknown'
-            assert partial_usage['data']['actual']['input_tokens'] is None
-        # 原生追加不替历史目录发现签complete；沿真实有界维护口追平后再核原费用读口。
-        for _ in range(32):
-            prepared = agent.conversation_store.model_usage.prepare_window_sources(limit=16,
-                deadline=time.monotonic() + 0.25)
-            assert not prepared['errors'], prepared
-            if prepared['coverage'] == 'complete':
-                break
-        assert prepared['coverage'] == 'complete', prepared
-        status, usage = v13_call(server, 'usage.get', {}, user='business-alice')
-        assert status == 200, usage
-        assert usage['state'] == 'completed' and usage['error'] is None
-        assert usage['data']['resource_usage']['active_model_calls'] == 0
-        assert usage['data']['actual']['input_tokens'] == 37
-        assert usage['data']['actual']['output_tokens'] == 5
-        assert 'decision_usage_only' not in usage['data']['unknown']
-        assert 'call_purpose_unavailable' not in usage['data']['unknown']
-        status, costs = v13_call(server, 'costs.dashboard', {}, user='business-alice')
-        assert status == 200, json.dumps(costs, ensure_ascii=False)
-        assert costs['state'] == 'completed' and costs['error'] is None
-        assert costs['data']['totals']['actual'] == usage['data']['actual']
-        assert costs['data']['totals']['actual']['cost'] is None
-    finally:
-        server.stop()
+        memory_path='memory.jsonl'), root / 'workspace')
 
 
 # LLM: 环境只在每个用例内替换，子进程继承同一隔离边界。
@@ -244,86 +170,12 @@ def test_new_execution_source_does_not_revive_a_stale_provider(tmp_path):
     assert old_provider() is None
 
 
-# LLM: Store与只读RuntimeRepository均指向同一实际owner，不手工造资源行。
-# 函数用途: 按公共签名装配需要验证的默认reader。
-def _readers(agent, *, resource_provider=None):
-    from agent_py_agent.agent.gateway_parts.business_api_v13_readers import (
-        default_observation_readers,
-    )
-    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
-
-    assert 'resource_provider' in inspect.signature(default_observation_readers).parameters
-    runtime = RuntimeRepository(runtime_db_path(agent.home_paths.owner_home_dir), read_only=True)
-    return default_observation_readers(agent.home_paths.owner_home_dir, agent.home_paths.owner_id,
-        agent.conversation_store, runtime, resource_provider=resource_provider)
 
 
-# LLM: 默认发现与显式注入都必须独立于私有gauge，并跟随实际scope变化。
-# 函数用途: 验证新来源可直接供原reader消费。
-def test_default_reader_accepts_matching_public_source_without_private_gauge(tmp_path, monkeypatch):
-    from agent_py_agent.agent.observability import concurrency_metrics as counters
-
-    agent = _agent(tmp_path / 'home')
-    provider = _provider(agent)
-    monkeypatch.setattr(counters, '_METRICS', None)
-    source_index = agent.conversation_store.model_usage._source_index()
-    assert not source_index.path.exists()
-    with pytest.raises(ValueError):
-        agent.conversation_store.model_usage.window_source_plan()
-    for readers in (_readers(agent), _readers(agent, resource_provider=provider)):
-        assert 'resource_usage' in readers
-        row = readers['resource_usage']({}).records[0]
-        assert row.owner_id == agent.home_paths.owner_id
-        assert row.value['active_model_calls'] == 0
-        with counters.owner_model_activity_scope(agent):
-            assert readers['resource_usage']({}).records[0].value['active_model_calls'] == 1
-    assert not source_index.path.exists(), '资源读口不能隐式补建历史用量索引'
 
 
-# LLM: 显式无效来源不得借已有owner标签成功；bool、小数和无穷不是合法物理计数。
-# 函数用途: 验证provider身份、进程、路径和整数白名单。
-@pytest.mark.parametrize('change', [
-    {'owner_id': 'local/user/another'}, {'owner_home': '/unrelated/synthetic-root'},
-    {'process_id': -1}, {'active_model_calls': -1}, {'active_model_calls': True},
-    {'active_model_calls': 0.5}, {'active_model_calls': float('inf')},
-])
-def test_injected_source_is_validated_and_never_falls_back_to_a_global_meter(tmp_path, change):
-    from agent_py_agent.agent.observability import concurrency_metrics as counters
-
-    agent = _agent(tmp_path / 'home')
-    snapshot = dict(_provider(agent)())
-    snapshot.update(change)
-    meter = counters._metrics().llm_inflight
-    labels = {'owner_id': agent.home_paths.owner_id}
-    meter.set(19, labels=labels)
-    try:
-        readers = _readers(agent, resource_provider=lambda: MappingProxyType(snapshot))
-        assert 'resource_usage' not in readers and 'usage' not in readers
-    finally:
-        with meter._lock:
-            meter._vals.pop(tuple(sorted(labels.items())), None)
 
 
-# LLM: 真实外部owner、无结果、异常和不可调用对象都保持不可用。
-# 函数用途: 防止来源失败被改写为空闲0。
-def test_foreign_provider_and_source_failure_do_not_become_idle_zero(tmp_path):
-    alice = _agent(tmp_path / 'home')
-    bob = _agent(tmp_path / 'home', owner='business-bob')
-    assert 'resource_usage' not in _readers(alice, resource_provider=_provider(bob))
-
-    # LLM: 明确返回未知，不提供任何资源事实。
-    # 函数用途: 模拟已存在但失效的provider。
-    def unavailable():
-        return None
-
-    # LLM: 读源故障不能触发其它owner或旧全局标签兜底。
-    # 函数用途: 模拟provider读取失败。
-    def failed():
-        raise OSError('synthetic source failure')
-
-    for provider in (unavailable, failed, SimpleNamespace(active_model_calls=0)):
-        assert 'resource_usage' not in _readers(alice, resource_provider=provider)
 
 
 class _BlockingUsageBackend(_UsageBackend):
@@ -353,74 +205,6 @@ def _capture(target, errors):
         target()
     except BaseException as error:
         errors.append(error)
-
-
-# LLM: 用原生HTTP证明在途1，冷owner未知；另一实际Agent就绪后只刷新同一缓存投影。
-# 函数用途: 验证默认装配的实时owner隔离和缓存身份保持。
-def test_live_http_owner_activity_and_cached_projection_never_borrow_base_owner(tmp_path):
-    alice = _agent(tmp_path / 'home')
-    provider = _provider(alice)
-    backend = _BlockingUsageBackend()
-    alice.backend = backend
-    errors = []
-    worker = threading.Thread(target=_capture, args=(lambda: alice.run('本地输出。',
-        source='cli_run', save=False, request_id='live-request', run_id='live-run', task_id='live-task'), errors))
-    server = GatewayHTTPServer(0, gateway_paths_from_root(alice.home_paths.root / 'gateway'),
-        params=GatewayHTTPServerParams(agent=alice))
-    server.start()
-    worker.start()
-    try:
-        assert backend.entered.wait(5)
-        assert provider()['active_model_calls'] == 1
-        status, current = v13_call(server, 'usage.get', {}, user='business-alice')
-        assert status == 200 and current['data']['resource_usage']['active_model_calls'] == 1, current
-        status, missing = v13_call(server, 'usage.get', {}, user='business-bob')
-        assert status == 503 and missing['error']['code'] == 'HOST_NOT_READY', missing
-        bob_services = next(service for service in server._business_services.values()
-            if service.owner_id.endswith('/business-bob'))
-        projection = bob_services.projection
-        bob = _agent(tmp_path / 'home', owner='business-bob')
-        assert _provider(bob)()['active_model_calls'] == 0
-        status, idle = v13_call(server, 'usage.get', {}, user='business-bob')
-        assert status == 200 and idle['data']['resource_usage']['active_model_calls'] == 0, idle
-        assert bob_services.projection is projection
-        assert provider()['active_model_calls'] == 1
-    finally:
-        backend.release.set()
-        worker.join(10)
-        server.stop()
-    assert not worker.is_alive() and not errors
-    assert provider()['active_model_calls'] == 0
-
-
-def test_repeated_missing_usage_sources_do_not_reprobe_unrelated_readers(tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.business_api_v13_readers import _OwnerReaders
-
-    alice = _agent(tmp_path / 'home')
-    server = GatewayHTTPServer(0, gateway_paths_from_root(alice.home_paths.root / 'gateway'),
-        params=GatewayHTTPServerParams(agent=alice))
-    server.start()
-    try:
-        assert v13_call(server, 'usage.get', {}, user='business-alice')[0] == 200
-        assert v13_call(server, 'usage.get', {}, user='business-bob')[0] == 503
-        index = alice.conversation_store.model_usage._source_index()
-        assert not index.path.exists()
-        probes = []
-
-        def record_probe(*args):
-            probes.append(args)
-            return False
-
-        monkeypatch.setattr(_OwnerReaders, 'opens_table', record_probe)
-        monkeypatch.setattr(_OwnerReaders, 'usage_exists', record_probe)
-        for _ in range(3):
-            status, partial = v13_call(server, 'usage.get', {}, user='business-alice')
-            assert status == 200 and 'usage_source_unavailable' in partial['data']['unknown'], partial
-            status, missing = v13_call(server, 'usage.get', {}, user='business-bob')
-            assert status == 503 and missing['error']['code'] == 'HOST_NOT_READY', missing
-        assert probes == [] and not index.path.exists()
-    finally:
-        server.stop()
 
 
 # LLM: 辅助入口实际阻塞生成，成功和异常都由同一物理栈平衡。
@@ -502,26 +286,6 @@ def test_decision_terminal_caller_keeps_still_running_physical_worker_counted(tm
     assert provider()['active_model_calls'] == 0
 
 
-# LLM: 观察actor按原合同每次新签发；刷新不得替换显式服务或令此前actor失权。
-# 函数用途: 验证显式投影和已签发actor绑定保持。
-def test_composition_preserves_explicit_projection_and_existing_actor(tmp_path):
-    from agent_py_agent.agent.conversation.business_observability import BusinessObservationService
-    from agent_py_agent.agent.gateway_parts.business_api import (
-        BusinessServices,
-        bind_business_context,
-    )
-
-    agent = _agent(tmp_path / 'home')
-    explicit = BusinessObservationService(agent.home_paths.owner_home_dir,
-        owner_id=agent.home_paths.owner_id, readers={})
-    services = BusinessServices(agent, projection=explicit)
-    context = bind_business_context(agent, authorize=lambda action, facts: True)
-    actor = services.observation_actor(context)
-    services.refresh_observation_readers()
-    assert services.projection is explicit and explicit.readers == {}
-    assert actor.service is explicit
-    explicit.authorize_call('usage.get', {}, actor=actor)
-    assert services.observation_actor(context).service is explicit
 
 
 # LLM: 用可控的原准入门检查三条实际入口，等待准入时不得计作物理在途。

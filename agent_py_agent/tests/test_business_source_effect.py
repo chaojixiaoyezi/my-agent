@@ -4,35 +4,14 @@ from copy import deepcopy
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import business_api as api
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
-from agent_py_agent.tests import test_business_model_tools as business
 from agent_py_agent.tests import test_tool_operation_idempotency as operations
 
-agent = business.agent
 FACT = {'source': 'business_host', 'action': 'spaces.create', 'request_id': 'source-request',
         'operation_id': None, 'effect_outcome': 'committed'}
 
 
-def test_actual_domain_write_then_invalid_projection_retains_host_source_fact(agent, monkeypatch):
-    original = api.BusinessServices.invoke
-
-    def malformed(self, action, params, context, **kwargs):
-        result = original(self, action, params, context, **kwargs)
-        if action == 'spaces.create':
-            return {**result, 'unexpected_after_actual_write': True}
-        return result
-
-    monkeypatch.setattr(api.BusinessServices, 'invoke', malformed)
-    tool = agent.tools.tools['business_space']
-    result = tool.execute({'action': 'spaces.create', 'params': {'name': 'source-effect-proof'},
-        'request_id': FACT['request_id'], 'idempotency_key': 'source-effect-create-0001'})
-    assert not result.ok and result.effect_outcome == 'unknown'
-    assert json.loads(result.output)['effect_outcome'] == 'committed'
-    assert result.source_effect == FACT
-    state = api._local_business_services(agent).spaces._read()
-    assert len(state['spaces']) == 1
 
 
 def test_source_effect_survives_unknown_wrapper_storage_and_reopen_without_reexecution(tmp_path):
@@ -69,21 +48,6 @@ def test_provider_or_nested_lookalike_never_becomes_source_fact(tmp_path, mode):
     assert 'source_effect_outcome=' not in result.render_for_prompt()
 
 
-@pytest.mark.parametrize('change', ['wrong_request', 'unknown', 'malformed', 'nested'])
-def test_host_source_issuer_requires_matching_valid_envelope(change):
-    envelope = api._response(FACT['request_id'], error={'code': 'INVALID_SCHEMA', 'message': 'invalid result',
-        'retryable': False, 'details': []}, effect='committed')
-    expected = FACT['request_id']
-    if change == 'wrong_request':
-        expected = 'different-request'
-    elif change == 'unknown':
-        envelope['effect_outcome'] = 'unknown'
-    elif change == 'malformed':
-        envelope['untrusted_extra'] = True
-    else:
-        envelope['effect_outcome'] = 'unknown'
-        envelope['data'] = {'effect_outcome': 'committed'}
-    assert api._business_tool_source_effect('spaces.create', 503, deepcopy(envelope), expected) == {}
 
 
 @pytest.mark.parametrize('change', [

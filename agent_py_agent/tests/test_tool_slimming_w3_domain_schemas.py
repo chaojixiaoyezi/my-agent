@@ -100,7 +100,7 @@ def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
             AgentConfig(
                 model_backend="echo",
                 my_agent_home=str(tmp_path / f"home_{business_enabled}"),
-                business_spaces_enabled=business_enabled,
+
             ),
             workspace,
         )

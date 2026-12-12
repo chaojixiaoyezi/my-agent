@@ -608,7 +608,7 @@ def test_core_nested_schemas_and_valid_examples(tmp_path: Path) -> None:
         AgentConfig(
             model_backend="echo",
             my_agent_home=str(tmp_path / "schema_home"),
-            business_spaces_enabled=True,
+
         ),
         workspace,
     )

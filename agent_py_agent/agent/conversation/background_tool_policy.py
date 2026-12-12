@@ -2,7 +2,7 @@
 # 模块用途: 按唤醒事实和策略计算续跑可见工具，保持终端操作可续接；修改时联合后台运行、快照和工具回归。
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from ..subagents.role_templates import (
@@ -18,10 +18,6 @@ from ..tooling.registry_auth import (
     intersect_tool_grants,
     normalize_tool_grants,
 )
-from ..tooling.versioned_input_decoder import (
-    business_domain_actions,
-    retired_tool_aliases,
-)
 from .models import SESSION_TASK_WAKE_REASON, SUBAGENT_LIFECYCLE_WAKE_REASONS
 
 # 后台唤醒继续同一 Agent；本表提供默认目录，owner/task 策略在此基础上收紧。
@@ -29,7 +25,6 @@ _BACKGROUND_WORK_TOOLS = (
     *SELF_DISCOVERY_TOOLS,
     *OWNER_TASK_TOOLS,
     "read_artifact",
-    "read_business_asset",
     "session_search",
     "apply_patch",
     "web_search",
@@ -78,22 +73,6 @@ SESSION_TASK_WAKE_ALLOWED_TOOLS = (
     "get_session_task",
     "cancel_session_task",
     "list_owner_sessions",
-    # 业务派活（tasks.assign/submit）也走 session_task 唤醒：后台代理/总控接单后可只读查看空间与团队、
-    #   再分派或追问；tasks.submit 与身份生命周期仍不放入，避免总控自递归与后台改团队编制。
-    "business_space",
-    "business_execution",
-    "business_space:spaces.get",
-    "business_space:spaces.list",
-    "business_space:spaces.capabilities.resolve",
-    "business_space:spaces.usage.list",
-    "business_space:spaces.packages.catalog",
-    "business_execution:background_agents.list",
-    "business_execution:background_agents.get",
-    "business_execution:tasks.assign",
-    "business_execution:tasks.follow_up",
-    "business_execution:tasks.get",
-    "business_execution:tasks.list",
-    "business_execution:messages.list",
 )
 
 # 持续目标读写工具；线程任务存在 active goal 时随线程状态出现，不随唤醒原因切换。
@@ -169,7 +148,6 @@ CONTROL_ACTION_DESCRIPTIONS = {
 class BackgroundToolPolicyRequest:
     """Facts used to choose the background main-agent control tool profile."""
 
-    business_controller: bool = field(default=False, kw_only=True)
     reason: str = ""
     wake_signal: dict[str, Any] | None = None
     config: object | None = None
@@ -389,8 +367,7 @@ def _default_profile_for_request(
         return "subagent_integration", SUBAGENT_INTEGRATION_ALLOWED_TOOLS
     # 会话间派活：目标会话要接单、干活、回报，必须拿到会话互通那组工具。
     if _is_session_task_wake(request):
-        return "session_task", (*SESSION_TASK_WAKE_ALLOWED_TOOLS,
-            *(("business_execution:background_agents.create",) if request.business_controller else ()))
+        return "session_task", SESSION_TASK_WAKE_ALLOWED_TOOLS
     if _is_urgent_wake(request):
         return "urgent", DEFAULT_BACKGROUND_ALLOWED_TOOLS
     if _is_scheduled_progress(request):
@@ -426,15 +403,10 @@ def _subtract_disabled_grants(
 ) -> list[str]:
     if not grants or not raw_disabled:
         return list(grants)
-    aliases = retired_tool_aliases()
-    domain_actions = business_domain_actions()
     disabled_bare: set[str] = set()
     disabled_actions: dict[str, set[str]] = {}
     for entry in raw_disabled:
-        if entry in aliases:
-            target, act = aliases[entry]
-            disabled_actions.setdefault(target, set()).add(act)
-        elif entry == "list_tools":
+        if entry == "list_tools":
             disabled_actions.setdefault("tool_search", set()).add("catalog")
         elif ":" in entry:
             tool, sep, act = entry.partition(":")
@@ -464,9 +436,7 @@ def _subtract_disabled_grants(
             kept_bare.append(tool)
             kept_tokens.extend(f"{tool}:{act}" for act in sorted(remaining))
             continue
-        full: tuple[str, ...] | None = domain_actions.get(tool)
-        if full is None and tool == "tool_search":
-            full = ("search", "catalog")
+        full = ("search", "catalog") if tool == "tool_search" else None
         if full is None:
             kept_bare.append(tool)
             continue

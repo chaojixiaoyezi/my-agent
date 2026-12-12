@@ -1,6 +1,5 @@
-"""原BusinessClient→SessionTask→消耗正文→真实child通知，恢复不假造用户历史或重报结果。"""
+"""普通会话派活/会话消息→消耗正文→真实child通知，恢复不假造用户历史或重报结果。"""
 from copy import deepcopy
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,16 +19,13 @@ from agent_py_agent.agent.conversation.runtime import (
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
 from agent_py_agent.tests.test_business_v12_background_scheduling import native as native
-from agent_py_agent.tests.test_business_v12_background_scheduling import ok
+from agent_py_agent.tests.test_business_v12_background_scheduling import ordinary_session_task
 
 
-def _case(native, *, consume=True, finished=True, assigned=True):
+def _case(native, *, consume=True, finished=True):
     _, agent = native
     store = agent.conversation_store
-    space = ok(native, 'spaces.create', {'name': 'continuation'}, idempotency_key='continuation-space-1')['space_id']
-    submitted = ok(native, 'tasks.submit', {'space_id': space if assigned else None, 'instruction': '原始独立任务'},
-                   idempotency_key='continuation-submit-1')
-    task = store.session_tasks.require(submitted['task_id'])
+    task = ordinary_session_task(agent, '原始独立任务')
     store.session_tasks.bind_turn(task.task_id, turn_id=task.task_id)
     store.tasks.bind({'thread_id': task.target_thread_id, 'task_id': task.task_id,
                       'goal': 'Structured session_task host event', 'status': 'active'})
@@ -63,24 +59,21 @@ def _publish(agent, task, child):
                                 reason=signal.reason, wake_signal=signal.to_dict())
 
 
-@pytest.mark.parametrize('assigned', [True, False])
-def test_native_controller_child_reuses_original_consumed_task_and_context_without_user_row(native, assigned):
-    agent, task, child, request = _case(native, assigned=assigned)
+def test_session_task_child_reuses_original_consumed_task_and_context_without_user_row(native):
+    agent, task, child, request = _case(native)
     store = agent.conversation_store
     from agent_py_agent.agent.conversation.session_task_report import (
         TaskTurnOutcome,
         close_out_turn,
     )
-    # 子事件恢复必须在原TaskLink仍active时读取；成功文本不能提前发布订单终态。
-    assert close_out_turn(agent, task.task_id, TaskTurnOutcome(ok=True, summary='premature cycle')) is None
+    # 子事件恢复必须在原TaskLink仍active时读取。
     before = store.session_tasks.require(task.task_id).to_dict()
     context = _goal_runtime_context(agent, store, request)
     assert context.task_objective == task.goal
     assert context.durable_task_id == task.task_id and context.durable_task_objective == task.goal
-    frozen = _business_context_from_wake(agent, request.thread_id, request)
-    assert frozen.to_dict() == task.metadata['business_context']
+    assert _business_context_from_wake(agent, request.thread_id, request) is None
     params = _run_params(request.thread_id, request, agent, goal_context=context)
-    assert params.business_context == frozen and params.request_id == task.task_id
+    assert params.business_context is None and params.request_id == task.task_id
     assert params.task_id == task.task_id
     assert not any(row.role == 'user' for row in store.messages.recent(request.thread_id, limit=20))
     # 恢复读取不消费第二次正文，也不复活/覆盖已结案的SessionTask或重发同状态结果。
@@ -119,7 +112,7 @@ def test_session_task_origin_does_not_hide_coalesced_ordinary_input(native, ordi
         params = _run_params(request.thread_id, request, agent, goal_context=context)
         assert len(reads) == 1
         assert params.root_user_prompt == task.goal + '\n\n真实额外输入'
-        assert params.business_context.to_dict() == task.metadata['business_context']
+        assert params.business_context is None
         assert params.task_id == task.task_id
 
 
@@ -149,7 +142,7 @@ def test_session_task_lifecycle_rejects_wrong_source_or_terminal_order(native, c
         corruption if corruption in {'cancelled', 'failed'} else 'accepted')
 
 
-def test_native_submit_main_cycle_then_real_child_event_continues_without_repeating_result(native, monkeypatch):
+def test_session_task_main_cycle_then_real_child_event_continues_without_repeating_result(native, monkeypatch):
     from agent_py_agent.agent.backends import ModelResponse
     from agent_py_agent.agent.backends.base import EchoBackend
     from agent_py_agent.agent.conversation import FakeDeliveryService
@@ -176,10 +169,12 @@ def test_native_submit_main_cycle_then_real_child_event_continues_without_repeat
     scheduler = _build_background_scheduler(agent, FakeDeliveryService())
     scheduler.tick_thread(task.target_thread_id)
     saved = store.session_tasks.require(task.task_id)
-    assert saved.status == 'accepted'
+    # 普通会话任务按首个成功回合收口并回报一次；子代理仍在运行，原TaskLink保持active等子事件。
+    assert saved.status == 'done'
     assert store.tasks.load_report(task.task_id)[0].status == 'active'
-    result_key = result_report_key(replace(saved, status='done'))
-    assert store.guidance.receipt(result_key) is None
+    result_key = result_report_key(saved)
+    reported = store.guidance.receipt(result_key)
+    assert reported is not None
     agent.subagents.lifecycle.set_status(child.id, 'DONE')
     child = agent.subagents.load(child.id)
     request = _publish(agent, task, child)
@@ -188,97 +183,21 @@ def test_native_submit_main_cycle_then_real_child_event_continues_without_repeat
     from agent_py_agent.agent.conversation.runtime import COMPLETION_COALESCE_WINDOW_SECONDS
     scheduler.tick_thread(request.thread_id, now=time.time() + COMPLETION_COALESCE_WINDOW_SECONDS + 1)
     assert len(seen) == 2
-    assert contexts[-1].to_dict() == task.metadata['business_context']
+    assert contexts[-1] is None
     assert task.goal in seen[-1]
     completed = store.session_tasks.require(task.task_id)
     assert completed.status == 'done'
     # 真实第二轮finalizer完成原link，不在此测试手工补账。
     assert store.tasks.load_report(task.task_id)[0].status == 'completed'
-    receipt = store.guidance.receipt(result_key)
-    assert receipt is not None
+    assert store.guidance.receipt(result_key).entry.guidance_id == reported.entry.guidance_id
     assert close_out_turn(agent, task.task_id, TaskTurnOutcome(ok=True, summary='must not repeat')) is None
-    assert store.guidance.receipt(result_key).entry.guidance_id == receipt.entry.guidance_id
-
-
-def _raw_message_case(native):
-    from agent_py_agent.tests.test_business_v12_background_scheduling import add_echo_profile
-
-    _, agent = native
-    add_echo_profile(agent)
-    store = agent.conversation_store
-    space = ok(native, 'spaces.create', {'name': 'raw-message-origin'}, idempotency_key='raw-origin-space')['space_id']
-    target = ok(native, 'background_agents.create', {'space_id': space, 'name': 'raw-message-worker'},
-                idempotency_key='raw-origin-worker')['agent']['agent_id']
-    ok(native, 'background_agents.messages.send', {'agent_id': target, 'text': '原后台消息正文A', 'input_kind': 'message'},
-       idempotency_key='raw-origin-message')
-    original, = [item for item in store.wakes.pending(limit=20) if item.thread_id == target]
-    root = original.wake_signal_id
-    store.tasks.bind({'thread_id': target, 'task_id': root, 'goal': 'Structured session_message event', 'status': 'active'})
-    params = _run_params(target, BackgroundRunRequest(thread_id=target, reason='session_message',
-        wake_signal=original.to_dict()), agent)
-    params.tool_protocol_snapshot = make_test_protocol_snapshot(run_id=root)
-    params.live_archive_state, params.tool_context, params.runtime_injections = {}, [], []
-    assert inject_pending_guidance(agent, params)
-    assert mark_injected_turn_input_submitted(agent, params, provider_call_id='raw-original-provider') == 1
-    assert acknowledge_injected_turn_input(agent, params) == 1
-    store.wakes.mark_handled(root)
-    child = agent.subagents.create_run(goal='核对', thought='', plan=['核对'], owner=agent.home_paths.owner_id,
-        parent_id=root, root_id=root, attributes={'conversation_thread_id': target,
-            'conversation_request_id': root, 'conversation_task_id': root})
-    agent.subagents.lifecycle.set_status(child.id, 'DONE')
-    child = agent.subagents.load(child.id)
-    store.tasks.bind({'thread_id': target, 'task_id': child.id, 'goal': child.goal,
-                      'task_path': child.agent_run_workspace_dir})
-    task = SimpleNamespace(task_id=root, target_thread_id=target)
-    return agent, original, child, _publish(agent, task, child)
-
-
-def test_raw_background_message_child_restores_only_original_consumed_body(native):
-    agent, original, child, request = _raw_message_case(native)
-    store = agent.conversation_store
-    ok(native, 'background_agents.messages.send', {'agent_id': request.thread_id, 'text': '同线程另一条后继正文B', 'input_kind': 'message'},
-       idempotency_key='raw-next-message')
-    before = [(item.wake_signal_id, item.to_dict()) for item in store.wakes.pending(limit=20)]
-    context = _goal_runtime_context(agent, store, request)
-    assert context.task_objective == '原后台消息正文A'
-    assert context.durable_task_id == original.wake_signal_id
-    assert not any(row.role == 'user' for row in store.messages.recent(request.thread_id, limit=20))
-    assert [(item.wake_signal_id, item.to_dict()) for item in store.wakes.pending(limit=20)] == before
-    assert child.root_id == original.wake_signal_id
-
-
-@pytest.mark.parametrize('fault', ['other_root', 'other_child', 'source_owner', 'unconsumed', 'missing_origin'])
-def test_raw_message_origin_refuses_cross_task_or_unreadable_original(native, fault):
-    from agent_py_agent.agent.conversation.execution_threads import lifecycle_session_message_origin
-
-    agent, original, child, request = _raw_message_case(native)
-    store = agent.conversation_store
-    if fault == 'other_root':
-        request.wake_signal['metadata']['events'] = [{**request.wake_signal, 'root_task_id': 'other-root'}]
-    elif fault == 'other_child':
-        request.wake_signal['source_agent_id'] = 'another-child'
-    elif fault == 'source_owner':
-        sender = store.threads.require(original.metadata['origin_thread_id'])
-        store.threads.update_atomic(sender.thread_id, lambda current: replace(current, owner_id='local/other'))
-    elif fault == 'unconsumed':
-        path = store.storage.guidance_dedupe_path(original.metadata['message_dedupe_key'])
-        receipt = store.guidance.ledger.read_receipt(path)
-        store.guidance.ledger.write_receipt(path, replace(receipt, status='submitted').to_dict())
-    else:
-        (store.storage.wake_handled_dir / (original.wake_signal_id + '.json')).unlink()
-        assert lifecycle_session_message_origin(store, request.thread_id, request.task_id, request.wake_signal,
-            reason=request.reason) is None
-        with pytest.raises(DataCorruptionError, match='background request input is missing'):
-            _goal_runtime_context(agent, store, request)
-        return
-    with pytest.raises(DataCorruptionError):
-        lifecycle_session_message_origin(store, request.thread_id, request.task_id, request.wake_signal, reason=request.reason)
+    assert store.guidance.receipt(result_key).entry.guidance_id == reported.entry.guidance_id
 
 
 @pytest.mark.parametrize('fault', ['', 'conflicting_request', 'coalesced_conflict', 'wrong_capability'])
 def test_legacy_capability_wake_requires_exact_canonical_child_request(native, fault):
     from agent_py_agent.agent.subagents.model_capabilities import CapabilityRequest
-    agent, original, child, request = _raw_message_case(native)
+    agent, task, child, request = _case(native)
     current = agent.subagents.load(child.id)
     current.capability_requests.append(CapabilityRequest('original-capability', child.id, 'test', 'read'))
     agent.subagents.save(current)
@@ -296,5 +215,5 @@ def test_legacy_capability_wake_requires_exact_canonical_child_request(native, f
             _goal_runtime_context(agent, agent.conversation_store, request)
     else:
         context = _goal_runtime_context(agent, agent.conversation_store, request)
-        assert context.task_objective == '原后台消息正文A'
-        assert context.durable_task_id == original.wake_signal_id
+        assert context.task_objective == task.goal
+        assert context.durable_task_id == task.task_id

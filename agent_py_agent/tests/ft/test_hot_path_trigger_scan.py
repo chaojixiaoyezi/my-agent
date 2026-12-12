@@ -73,8 +73,6 @@ NESTED_CLASS_ONLY_PATHS: tuple[str, ...] = (
     "agent/memory_store/daily.py",
     "agent/memory_store/candidates.py",
     "agent/common/nofollow_fs.py",
-    "agent/gateway_parts/native_subscription_source.py",
-    "agent/gateway_parts/business_api.py",
     "agent/memory_archive/tool_output_retention.py",
     "agent/user_space/home_index_compact.py",
     "agent/conversation/runtime_reconciliation.py",

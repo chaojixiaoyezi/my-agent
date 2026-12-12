@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import gap158_w6_notify as notify
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import managed_owner_pool_for_agent
 from agent_py_agent.agent.owner_scoped_pool import _close_agent_mcp_clients
@@ -26,32 +25,12 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_gateway_owner_retention import retire_unpinned_managed
 
 
-@pytest.fixture(autouse=True)
-def isolated_executors(monkeypatch):
-    monkeypatch.setattr(monitor, "_SHARED_POOL", None, raising=False)
-    monkeypatch.setattr(notify, "_executor", None)
-    monkeypatch.setattr(notify, "_worker_slots", None)
-    with ExitStack() as cleanup:
-        try:
-            yield cleanup
-        finally:
-            shared = getattr(monitor, "_SHARED_POOL", None)
-            if shared is not None:
-                shared.shutdown()
-            if notify._executor is not None:
-                notify._executor.shutdown(wait=True)
-
-
 def _shared(workers=2, queue=2):
     factory = getattr(monitor, "shared_monitor_pool", None)
     assert callable(factory), "生产组合根需要唯一的进程监控池工厂"
     return factory(max_workers=workers, queue_limit=queue)
 
 
-def test_loaded_modules_belong_to_this_worktree():
-    root = Path(__file__).resolve().parents[1]
-    assert Path(monitor.__file__).resolve().is_relative_to(root)
-    assert Path(notify.__file__).resolve().is_relative_to(root)
 
 
 def test_concurrent_factory_creation_and_repeated_use_share_workers(tmp_path):
@@ -122,68 +101,6 @@ def test_production_agents_borrow_one_pool_and_owner_retirement_does_not_close_i
             _close_agent_mcp_clients(agent)
 
 
-@pytest.mark.parametrize("workers,inflight", [(64, 500), (128, 256), (128, 500)])
-def test_managed_owner_preserves_deployment_monitor_capacity(tmp_path, isolated_executors, workers, inflight):
-    from agent_py_agent.agent.contracts.owner_capacity_residual import OWNER_CAPACITY_DATABASE_NAME
-    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
-    from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
-        owner_capacity_dir,
-    )
-
-    gc.collect()
-    fd_dir = next((path for path in (Path("/proc/self/fd"), Path("/dev/fd")) if path.is_dir()), None)
-    before = len(os.listdir(fd_dir)) if fd_dir is not None else None
-    owned_indexes = set()
-
-    def verify_closed_resources():
-        gc.collect()
-        for index in owned_indexes:
-            retire_idle_connections(now=float('inf'), path=index)
-        if fd_dir is not None:
-            fd_delta = len(os.listdir(fd_dir)) - before
-            assert fd_delta == 0
-
-    # 最后才测 FD：监控池由 fixture 持有，owner 退役不能提前关闭宿主的共享 worker。
-    isolated_executors.callback(verify_closed_resources)
-    root = tmp_path / "host"
-    store = LocalUserStore(root)
-    LocalUserLifecycle(store).create("alice", idempotency_key="managed_monitor_capacity_0001")
-    owner = OwnerIdentity.local_user("alice")
-    with ExitStack() as cleanup:
-        host = SimpleAgent(AgentConfig(
-            model_backend="echo", my_agent_home=str(root), enable_plugins=False,
-            background_owner_workers=workers, gateway_global_inflight_limit=inflight,
-        ), tmp_path / "workspace", defer_mcp_connect=True)
-        cleanup.callback(_close_agent_mcp_clients, host)
-        owned_indexes.add(host.subagents.persistence.run_index.path)
-        owned_indexes.add(owner_capacity_dir(host) / OWNER_CAPACITY_DATABASE_NAME)
-        pool = host.scheduler_service.monitor_pool
-        managed = managed_owner_pool_for_agent(host)
-        try:
-            with managed.acquire_pinned(owner) as agent:
-                owned_indexes.add(agent.subagents.persistence.run_index.path)
-                owned_indexes.add(owner_capacity_dir(agent) / OWNER_CAPACITY_DATABASE_NAME)
-                assert agent.scheduler_service.monitor_pool is pool
-                assert agent.config.background_owner_workers == workers
-                assert agent.config.gateway_global_inflight_limit == inflight
-                assert pool._shared_limits == (workers, inflight - workers)
-                assert pool._executor._max_workers == workers
-                assert pool._capacity == inflight
-                assert managed.gauges()["building"] == 0
-                assert managed.gauges()["pinned"] == 1
-                assert managed._shared.gauges()["total_live_instances"] == 1
-                with managed.acquire_pinned(owner) as same:
-                    assert same is agent
-            assert managed.gauges()["pinned"] == 0
-            assert managed.gauges()["cached"] == 1
-        finally:
-            retire_unpinned_managed(managed)
-            assert managed.gauges() == {"building": 0, "pinned": 0, "cached": 0}
-            assert managed._shared.gauges()["pinned_count"] == 0
-            assert managed._shared.gauges()["total_live_instances"] == 0
-        assert not pool._closed
-        assert pool.submit(host.home_paths.owner_home_dir, "still-live", "after-retirement", lambda: "done").result(
-            timeout=10) == "done"
 
 
 def test_shared_admission_is_global_and_duplicate_identity_includes_owner(tmp_path):
@@ -251,77 +168,3 @@ def test_early_cancellation_keeps_pending_until_worker_ack_and_does_not_poison_r
 class _Request:
     def __init__(self, name):
         self.name = name
-
-
-@pytest.mark.parametrize("target", ["monitor", "notify"])
-@pytest.mark.parametrize("fails", [False, True])
-def test_each_job_observes_its_context_without_idle_worker_retention(tmp_path, monkeypatch, target, fails):
-    request = ContextVar("r5a-request", default=None)
-    seen = []
-    pool = monitor.MonitorPool(max_workers=1, queue_limit=1) if target == "monitor" else None
-    if target == "notify":
-        monkeypatch.setattr(notify, "_limit", lambda _: 1)
-
-    def callback():
-        seen.append(request.get().name)
-        if fails:
-            raise ValueError("synthetic failure")
-        return "done"
-
-    try:
-        for index in range(2):
-            item = _Request(f"request-{index}")
-            reference = weakref.ref(item)
-            token = request.set(item)
-            try:
-                future = (pool.submit(tmp_path, "monitor", str(index), callback)
-                          if pool is not None else notify._submit(callback))
-            finally:
-                request.reset(token)
-            del item
-            assert future is not None
-            if fails:
-                with pytest.raises(ValueError, match="synthetic failure"):
-                    future.result(timeout=10)
-            else:
-                assert future.result(timeout=10) == "done"
-            del future
-            executor = pool._executor if pool is not None else notify._executor
-            assert executor.submit(lambda: request.get()).result(timeout=10) is None
-            gc.collect()
-            assert reference() is None
-        assert seen == ["request-0", "request-1"]
-    finally:
-        if pool is not None:
-            pool.shutdown()
-
-
-def test_notify_full_admission_keeps_existing_slots_and_context(monkeypatch):
-    monkeypatch.setattr(notify, "_limit", lambda _: 1)
-    entered, release = threading.Event(), threading.Event()
-    request = ContextVar("notify-owner", default=None)
-
-    def blocking():
-        entered.set()
-        assert release.wait(timeout=10)
-        return request.get()
-
-    token = request.set("first-owner")
-    try:
-        first = notify._submit(blocking)
-    finally:
-        request.reset(token)
-    try:
-        assert entered.wait(timeout=10)
-        assert notify._submit(lambda: "unexpected") is None
-        release.set()
-        assert first.result(timeout=10) == "first-owner"
-        notify._executor.submit(lambda: None).result(timeout=10)
-        token = request.set("next-owner")
-        try:
-            assert notify._submit(request.get).result(timeout=10) == "next-owner"
-        finally:
-            request.reset(token)
-        assert all(not thread.daemon for thread in notify._executor._threads)
-    finally:
-        release.set()

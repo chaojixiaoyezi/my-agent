@@ -1,12 +1,12 @@
-# LLM: PERF-R4-W2 回归：TUI 完全空闲（无前台/后台任务、后台进程、观察页）时通知、业务名册、路由观察按2倍退避到
-#   tui_idle_poll_max_seconds（默认30秒），仍保留前两拍健康空闲5秒；有后台进程或名册内有运行中代理时沿原8秒上限；任何变化复位。
+# LLM: PERF-R4-W2 回归：TUI 完全空闲（无前台/后台任务、后台进程、观察页）时通知、路由观察按2倍退避到
+#   tui_idle_poll_max_seconds（默认30秒），仍保留前两拍健康空闲5秒；有后台进程时沿原8秒上限；任何变化复位。
 # 模块用途: 固定空闲轮询封顶来自配置键，不触网、不起 Gateway。
 from __future__ import annotations
 
 from types import SimpleNamespace
 
 from agent_py_agent.agent.settings.config import AgentConfig
-from agent_py_agent.cli.chat_parts import tui_background_agents, tui_threading
+from agent_py_agent.cli.chat_parts import tui_route_observation, tui_threading
 from agent_py_agent.cli.chat_parts.tui_threading import (
     TUI_BACKGROUND_NOTICE_FAILURE_MAX_SECONDS,
     TUI_BACKGROUND_NOTICE_IDLE_INTERVAL_SECONDS,
@@ -72,23 +72,5 @@ def test_route_observation_backs_off_while_unchanged(monkeypatch):
                         lambda agent, session_id: settings[min(len(seen), len(settings) - 1)])
     navigation = SimpleNamespace(root_runtime=SimpleNamespace(session_id="sess"), update_route_setting=seen.append)
     stop = _Stop(6)
-    tui_background_agents.start_route_observation(_agent(), navigation, stop).join(timeout=5)
+    tui_route_observation.start_route_observation(_agent(), navigation, stop).join(timeout=5)
     assert stop.delays == [5, 10, 20, 30, 5, 10]
-
-
-def test_business_roster_idle_cap_only_without_running_agents(monkeypatch):
-    def run(state):
-        # 类用途: 返回固定名册页的业务客户端替身。
-        class _Client:
-            def call(self, action, params):
-                return {"ok": True, "data": {"items": [{"agent_id": "a1", "work_state": state}], "coverage": "complete"}}
-
-        monkeypatch.setattr(tui_background_agents, "business_client_for_agent", lambda agent, conversation_id: _Client())
-        navigation = SimpleNamespace(root_runtime=SimpleNamespace(session_id="sess"), update_business_agents=lambda p: None)
-        stop = _Stop(5)
-        tui_background_agents.start_business_observation(_agent(), navigation, stop).join(timeout=5)
-        return stop.delays
-
-    assert run("idle") == [5, 10, 20, 30, 30]
-    cap = TUI_BACKGROUND_NOTICE_FAILURE_MAX_SECONDS
-    assert run("running") == [5, cap, cap, cap, cap]

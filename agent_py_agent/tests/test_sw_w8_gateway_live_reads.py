@@ -1,4 +1,4 @@
-"""SW-W8：同实例逐消息/请求读取开关；供应商响应替身不替换入站和业务合同。"""
+"""SW-W8：同实例逐消息/请求读取开关；供应商响应替身不替换入站合同。"""
 import threading
 from types import SimpleNamespace
 
@@ -6,14 +6,10 @@ import pytest
 
 from agent_py_agent.agent.adapter import feishu
 from agent_py_agent.agent.adapter.manager import ChannelManager
-from agent_py_agent.agent.gateway_parts import business_api as api
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.cli.adapter import _register_channel_adapter
-from agent_py_agent.cli.space_commands import business_client_for_agent
 from agent_py_agent.tests.test_feishu_quoted_media import _event, _manager, _parent, _prepare
 from agent_py_agent.tests.test_feishu_quoted_text import _text_parent
-from agent_py_agent.tests.test_rework_r8_business_wire_contract import ALICE, thin_client
-from agent_py_agent.tests.test_rework_r8_business_wire_contract import gateway as gateway
 
 
 def _live_adapter(tmp_path, config, *, delivery_state_dir=None):
@@ -167,45 +163,3 @@ def test_adapter_picks_up_file_switch_change_on_next_message(tmp_path):
     write(False)
     assert adapter._handle_feishu_event(_next_event(2)).status == 'accepted'
     assert received == ['om_live_0', 'om_live_2']
-
-
-@pytest.mark.parametrize('initial', [False, True])
-def test_business_services_follow_live_config_without_reconstruction(tmp_path, initial):
-    host = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path, owner_id='local/main'),
-        config=AgentConfig(business_spaces_enabled=initial))
-    services = api.BusinessServices(host)
-    spaces = services.spaces
-    context = api.bind_business_context(host, authorize=lambda action, facts: True)
-    for index, enabled in enumerate((initial, not initial, initial)):
-        host.config.business_spaces_enabled = enabled
-        status, body = api.execute_business({'action': 'spaces.list', 'request_id': f'live-space-{index}',
-            'params': {}}, context, services)
-        assert status == (200 if enabled else 503), body
-        assert services.spaces is spaces
-        assert services.spaces.enabled is enabled
-        if enabled:
-            assert body['data']['items'] == []
-        else:
-            assert body['effect_outcome'] == 'not_started'
-
-
-def test_business_cold_disabled_service_wires_default_ports_after_enable(tmp_path, monkeypatch):
-    from agent_py_agent.agent.core import SimpleAgent
-
-    monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
-    host = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=False,
-        business_spaces_enabled=False), tmp_path)
-    services = api.BusinessServices(host)
-    assert services.background is None and services.projection is None
-    host.config.business_spaces_enabled = True
-    assert services.ready('background_agents.list')
-    assert services.ready('tasks.list')
-
-
-def test_business_live_switch_roundtrip_uses_real_client_and_gateway(gateway):
-    client = business_client_for_agent(thin_client(gateway, ALICE))
-    for enabled in (False, True, False, True):
-        gateway.agent.config.business_spaces_enabled = enabled
-        result = client.call('spaces.list', {})
-        assert result['http_status'] == (200 if enabled else 503), result
-        assert result['ok'] is enabled

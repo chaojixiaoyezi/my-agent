@@ -19,6 +19,7 @@ from .http_handlers import (
     _FinishedRequestAccess,
     _project_public_progress_rows,
     _request_channel,
+    _request_group_chat_metadata,
     _request_identity,
     _ResultAccessContext,
     handle_result,
@@ -374,9 +375,9 @@ def handle_request_events(handler, server):
     try:
         if pool is not None:
             if getattr(server, "agent", None) is not None:
-                from .business_api import native_business_context
-                _, services = native_business_context(handler, server)
-                home = services.host.home_paths
+                from .my_permissions_http import _caller_owner_home
+
+                _, home = _caller_owner_home(handler, server.agent, metadata=_request_group_chat_metadata(handler))
                 owner_key = (home.owner_id, str(home.owner_home_dir))
             else:
                 owner_key = (_request_identity(handler)[0], "standalone")

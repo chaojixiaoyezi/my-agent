@@ -156,7 +156,7 @@ def ask(agent, paths, key, prompt, *, actor="ou_a"):
     }
     request[IM_DISPATCH_KEY] = capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope, capability_root=agent.root
-    )[0]
+    )
     path = paths.processing / (key + ".json")
     path.write_text(json.dumps(request))
     with register_interruptible(conversation_request_interrupt_name(key)):

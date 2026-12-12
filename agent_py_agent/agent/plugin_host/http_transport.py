@@ -109,12 +109,7 @@ class StreamSession:
                     break
                 if self.stop.is_set():
                     break
-                if self.authorized.call.action == 'business.events.stream':
-                    from .business_action_specs import standalone_schema
-                    from .schemas import validate_object
-                    self.put(('business', validate_object(event, standalone_schema({'$ref': '#/$defs/EventView'}))))
-                else:
-                    self.put(("request", validate_request_event(event)))
+                self.put(("request", validate_request_event(event)))
         except HostAPIError as error:
             self.put(("error", error.to_payload()))
         except Exception:
@@ -166,14 +161,6 @@ class StreamSession:
     # 函数用途: 在可写连接上报告订阅失败。
     def _revalidate_stream(self):
         revalidate_call(self.authorized)
-        if self.authorized.call.action == 'business.events.stream':
-            from .composition import business_port
-            backend = business_port(self.ports)
-            check = getattr(backend, 'revalidate_stream', None)
-            if not callable(check):
-                raise HostAPIError('HOST_NOT_READY', 503)
-            check(self.authorized)
-
     def _send_error(self, error):
         try:
             if self.socket is not None:

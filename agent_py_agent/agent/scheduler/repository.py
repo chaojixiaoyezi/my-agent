@@ -96,8 +96,10 @@ from .monitor_attention import (
     missing_monitor_model,
     normalize_notice_policy,
     pause_for_missing_model,
+    pause_for_retired_space,
     record_model_choice,
     record_pickup,
+    retired_space_monitor,
     update_attention_due,
 )
 from .monitor_state import (
@@ -447,55 +449,30 @@ def scheduler_job_thread_ids(job: Mapping) -> tuple[str, ...]:
                                if isinstance(value := job.get(key), str) and value))
 
 
-_scheduler_target_guards = threading.local()
-
-
 @contextmanager
 def scheduler_background_target_admission(conversation_store, owner_id, thread_ids):
-    """只串行具后台身份的调度目标，共用原接单与退役门。"""
-    if conversation_store is None:
-        yield
-        return
-    from ..conversation.background_team_lifecycle import (
-        background_identity,
-        background_identity_transition,
-    )
+    """拒绝为旧后台会话登记新工作，保留它已有的调度记录。"""
+    from ..conversation.retired_business import legacy_business_thread
 
-    def read_target(thread_id):
-        try:
-            thread, error = conversation_store.threads.load_report(thread_id)
-            if error:
-                raise ValueError("线程来源不可验证")
-            identity = background_identity(thread)
-            if identity is not None and thread.owner_id != owner_id:
-                raise ValueError("后台身份 owner 不匹配")
-            return identity
-        except (OSError, ValueError) as exc:
-            raise SchedulerStateError(
-                "后台调度目标身份无法核验，未写入。请核对原 owner 下的目标身份。",
-                error_code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED",
-                details={"effect_outcome": "not_started", "thread_id": thread_id},
-            ) from exc
-
-    held = getattr(_scheduler_target_guards, "paths", None)
-    if held is None:
-        held = _scheduler_target_guards.paths = set()
-    with ExitStack() as stack:
+    if conversation_store is not None:
         for thread_id in sorted(set(thread_ids)):
-            key = conversation_store.storage.thread_path(thread_id)
-            if key in held or read_target(thread_id) is None:
-                continue
-            stack.enter_context(background_identity_transition(conversation_store, thread_id))
-            identity = read_target(thread_id)
-            if identity is None or identity.identity_state in {"retiring", "retired"}:
+            try:
+                thread, error = conversation_store.threads.load_report(thread_id)
+                if error or (thread is not None and legacy_business_thread(thread) and thread.owner_id != owner_id):
+                    raise ValueError("线程来源不可验证")
+            except (OSError, ValueError) as exc:
                 raise SchedulerStateError(
-                    "后台调度目标正在退役或已退役，未写入。请选择当前可用的目标后重试。",
+                    "调度目标身份无法核验，未写入。请核对原会话。",
+                    error_code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED",
+                    details={"effect_outcome": "not_started", "thread_id": thread_id},
+                ) from exc
+            if thread is not None and legacy_business_thread(thread):
+                raise SchedulerStateError(
+                    "目标后台会话已移除，未写入。请从普通会话配置监控。",
                     error_code="SCHEDULER_BACKGROUND_TARGET_RETIRED",
                     details={"effect_outcome": "not_started", "thread_id": thread_id},
                 )
-            held.add(key)
-            stack.callback(held.remove, key)
-        yield
+    yield
 
 
 # LLM: 创建值对象携带 job 级显式策略，不携带展开后的模型配置或凭据；规范化仍由原仓库执行。
@@ -967,8 +944,9 @@ class _SchedulerJobOperations:
             # 恢复已经回答了暂停请求。离线期间积压的旧问题不能在重连时再要求用户恢复。
             attention = updated.get('attention') or {}
             notices = attention.get('notices') or ()
-            if any(item['event'] == 'model_paused' for item in notices):
-                updated['attention'] = {**attention, 'notices': [n for n in notices if n['event'] != 'model_paused']}
+            paused = ('model_paused', 'space_paused')
+            if any(item['event'] in paused for item in notices):
+                updated['attention'] = {**attention, 'notices': [n for n in notices if n['event'] not in paused]}
                 update_attention_due(store, updated, current)
             updated.pop("paused_by", None)
             store["jobs"][job_id] = updated
@@ -2073,10 +2051,11 @@ class _SchedulerRunOperations:
             elif (terminal.get("cancel_cleanup_confirmed") is False
                   and terminal.get("cancel_cleanup_settlement") and run_id not in pending):
                 job = {**job, "cancel_pending_run_ids": [*pending, run_id]}
-            if missing_monitor_model(terminal):
+            if missing_monitor_model(terminal) or retired_space_monitor(terminal):
                 # 在原终态事务里暂停，不给同一坏配置再预约调查或重试。旧代只能写历史。
                 if job['status'] == 'active' and _current_monitor_definition(job, terminal):
-                    job = pause_for_missing_model(job, terminal, now)
+                    pause = pause_for_missing_model if missing_monitor_model(terminal) else pause_for_retired_space
+                    job = pause(job, terminal, now)
                     update_attention_due(store, job, now)
                 store['jobs'][job_id] = job
                 return

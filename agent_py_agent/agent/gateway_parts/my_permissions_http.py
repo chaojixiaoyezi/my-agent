@@ -9,7 +9,7 @@ from ..plugin_host.errors import HostAPIError
 from ..user_space.effective_permissions import build_effective_permissions
 
 _READ_ONLY_NEXT = ("本入口只读，未执行任何修改。改网络出站请由管理员使用 /admin/network-policies/update；"
-                   "改本人审批模式用 /client/permissions；W2 规则走 /client/business 的策略动作。")
+                   "改本人审批模式用 /client/permissions。")
 _SELF_ONLY_NEXT = "本入口只返回当前认证身份本人的权限，不接受任何查询参数；请去掉参数后用 GET 重试，未执行任何读取。"
 
 
@@ -64,15 +64,15 @@ def handle_client_my_permissions(handler, server) -> None:
 # LLM: 与 native_business_context 同一身份链：受管本地门户账号先核本人主体，其余沿 resolve_gateway_scope_owner；
 #   只算规范路径，不调用 ensure_owner_home，不读或写其它 owner。
 # 函数用途: 返回当前认证身份对应的 owner 及其规范 home 路径。
-def _caller_owner_home(handler, base):
+def _caller_owner_home(handler, base, *, metadata=None):
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
     from .control_service import resolve_gateway_scope_owner
     from .http_handlers import _gateway_control_scope, _request_channel
-    from .managed_workspace_submit import managed_portal_owner, require_managed_portal_principal
+    from .managed_portal import managed_portal_owner, require_managed_portal_principal
 
     base_home = base.home_paths
     user_id, channel = _request_channel(handler)
-    scope = _gateway_control_scope(handler, {}, user_id=user_id, channel=channel)
+    scope = _gateway_control_scope(handler, {"metadata": metadata} if metadata else {}, user_id=user_id, channel=channel)
     owner = None
     middleware = getattr(handler, "_auth_middleware", None)
     hint = managed_portal_owner(base_home.root, user_id, channel)

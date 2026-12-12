@@ -16,19 +16,12 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.conversation import runtime as runtime_module
 from agent_py_agent.agent.conversation import store_wake_publication as publication_module
-from agent_py_agent.agent.conversation.background_team_lifecycle import background_identity
 from agent_py_agent.agent.conversation.models import ConversationThread, WakeSignal
 from agent_py_agent.agent.conversation.session_tasks import SESSION_TASK_TERMINAL_STATUSES
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.wake_poison import ledger_corrupt_decision
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.test_business_v12_background_scheduling import refresh_projections
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    business_wire as business_wire,
-)
-from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
-    completed,
-)
 
 
 # LLM: 生成器只替代外部模型；事件在首个流片段之后发布，记录真实调用重叠并在finally归还计数。
@@ -60,24 +53,8 @@ class StreamingModel:
                 self.active -= 1
 
 
-# LLM: 对端业务服务、正文派发及任务身份全部来自真实HTTP调用，不手造空间或任务记录。
-# 函数用途: 创建可复用助手并绑定受控模型与原调度器。
-def runtime_case(business_wire, *, block=False):
-    host, client = business_wire
-    space = completed(client, "spaces.create", {"name": "后台责任核验"})
-    view = completed(client, "background_agents.create", {
-        "space_id": space["space_id"], "name": "worker", "after_task": "reuse"})["agent"]
-    model = StreamingModel(block=block)
-    host.backend = model
-    scheduler = BackgroundMainAgentScheduler({"runtime": BackgroundMainAgentRuntime(
-        agent=host, store=host.conversation_store), "store": host.conversation_store})
-    return host, client, space["space_id"], view, model, scheduler
 
 
-def assign(case, key):
-    _host, client, space_id, view, _model, _scheduler = case
-    return completed(client, "tasks.assign", {"space_id": space_id, "agent_id": view["agent_id"],
-        "instruction": "整理一份简短文字结果：" + key}, idempotency_key="w5-assignment-" + key)["task_id"]
 
 
 def task_wakes(store, task_id):
@@ -91,72 +68,12 @@ def finals(store, thread_id):
     return [message for message in messages if message.role == "assistant" and message.content.strip()]
 
 
-def _published_identity(host, client, agent_id):
-    refresh_projections(host)
-    identity = background_identity(host.conversation_store.threads.require(agent_id))
-    deadline = time.monotonic() + 10
-    while True:
-        receipt = client.call("background_agents.get", {"agent_id": agent_id})
-        if receipt["ok"]:
-            view = receipt["data"]["agent"]
-            if (view["revision"], view["identity_state"]) == (identity.identity_revision, identity.identity_state):
-                return view
-        else:
-            assert receipt["error"]["code"] == "READ_VIEW_INITIALIZING", receipt
-        assert time.monotonic() < deadline, receipt
-        time.sleep(0.02)
 
 
-def drain(case):
-    host, client, _space_id, view, _model, _scheduler = case
-    current = _published_identity(host, client, view["agent_id"])
-    return completed(client, "background_agents.retire", {"agent_id": view["agent_id"], "disposition": "drain"},
-        expected_revision=current["revision"])
 
 
-def finish_retirement(case):
-    host, _client, _space_id, view, _model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    states = []
-    for _ in range(5):
-        state = background_identity(store.threads.require(thread_id)).identity_state
-        states.append(state)
-        if state == "retired":
-            break
-        scheduler.tick_thread(thread_id)
-    assert states[-1] == "retired", states
-    assert store.threads.require(thread_id).active_task_ids == ()
-    # 退休只清活跃责任；分页历史仍须能读回原任务完成事实，不能为断言删历史。
-    for task_id in store.tasks.iter_task_ids(thread_id):
-        link, error = store.tasks.link_report(thread_id, task_id)
-        assert error is None and link is not None and link.status == "completed"
-    return states
 
 
-def test_two_pending_session_tasks_keep_separate_completion_responsibilities(business_wire, monkeypatch):
-    case = runtime_case(business_wire)
-    host, _client, _sid, view, model, scheduler = case
-    store = host.conversation_store
-    first, second = assign(case, "first"), assign(case, "second")
-    assert len(task_wakes(store, first)) == len(task_wakes(store, second)) == 1
-    batches, select = [], runtime_module._select_wake_batch
-
-    def observed(*args, **kwargs):
-        batch = select(*args, **kwargs)
-        if batch[0].reason == "session_task":
-            batches.append({wake.metadata["session_task_id"] for wake in batch})
-        return batch
-
-    monkeypatch.setattr(runtime_module, "_select_wake_batch", observed)
-    scheduler.tick_thread(view["agent_id"])
-    assert all(len(batch) == 1 for batch in batches), batches
-    assert store.session_tasks.require(first).status == "done"
-    assert store.session_tasks.require(second).status == "queued"
-    assert len(task_wakes(store, second)) == 1
-    scheduler.tick_thread(view["agent_id"])
-    assert store.session_tasks.require(second).status == "done"
-    assert model.calls == 2 and model.peak == 1
-    assert len(finals(store, view["agent_id"])) == 2
 
 
 @pytest.mark.parametrize("left,right,expected", [("A", "B", False), ("", "", False),
@@ -167,223 +84,18 @@ def test_only_same_nonempty_session_task_identity_can_batch(left, right, expecte
     assert runtime_module._same_reason_wake_batch(first, second) is expected
 
 
-@pytest.mark.parametrize("extra_same_task", [False, True])
-def test_stream_drain_restore_assign_has_one_execution_and_one_final_per_task(business_wire, monkeypatch, extra_same_task):
-    case = runtime_case(business_wire, block=True)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "stream")
-    if extra_same_task:
-        original_wake = task_wakes(store, task_id)[0]
-        store.wakes.raise_signal({**original_wake.to_dict(),
-            "dedupe_key": f"session_task:{task_id}:same-task-event", "retain_handled": True})
-    statuses, handled_statuses = [], []
-    advance, mark = store.session_tasks.advance, store.wakes.mark_handled
-
-    def advancing(identifier, update, **kwargs):
-        result = advance(identifier, update, **kwargs)
-        if identifier == task_id:
-            statuses.append(result.status)
-        return result
-
-    def marking(identifier, **kwargs):
-        wake = store.wakes.pending_one(identifier)
-        if wake and wake.reason == "session_task":
-            handled_statuses.append(store.session_tasks.require(wake.metadata["session_task_id"]).status)
-        return mark(identifier, **kwargs)
-
-    monkeypatch.setattr(store.session_tasks, "advance", advancing)
-    monkeypatch.setattr(store.wakes, "mark_handled", marking)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(scheduler.tick_thread, thread_id)
-        try:
-            assert model.first_chunk.wait(10)
-            claim = store.claims.load(thread_id)
-            model.claims.append(copy.deepcopy(claim))
-            assert claim["status"] == "running"
-            # 原session_task wake不设置root，外层claim的task_id同样为空；真实turn随后由metadata绑定。
-            assert claim["task_id"] == ""
-            assert store.session_tasks.require(task_id).conversation_request_id == task_id
-            retired = drain(case)
-            assert retired["agent"]["identity_state"] == "retiring"
-            assert len(task_wakes(store, task_id)) == (2 if extra_same_task else 1)
-            scheduler.tick_thread(thread_id)  # 第二个消费者仍不能重入相同agent的claim。
-            assert model.calls == model.peak == 1
-        finally:
-            model.release.set()
-            future.result(timeout=15)
-    assert store.session_tasks.require(task_id).status == "done"
-    original = copy.deepcopy(store.session_tasks.require(task_id).metadata.get("task_learning_candidate"))
-    finish_retirement(case)
-    assert model.calls == 1 and len(finals(store, thread_id)) == 1
-    assert statuses.count("done") == 1
-    terminal_seen = False
-    for status in statuses:
-        assert not terminal_seen or status in SESSION_TASK_TERMINAL_STATUSES
-        terminal_seen |= status in SESSION_TASK_TERMINAL_STATUSES
-    assert handled_statuses and all(status in SESSION_TASK_TERMINAL_STATUSES for status in handled_statuses)
-    assert store.session_tasks.require(task_id).metadata.get("task_learning_candidate") == original
-    retired_view = _published_identity(host, client, thread_id)
-    restored = completed(client, "background_agents.restore", {"agent_id": thread_id}, expected_revision=retired_view["revision"])
-    assert restored["agent"]["identity_state"] == "available"
-    second = assign(case, "after-restore")
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(second).status == "done"
-    assert model.calls == 2 and model.peak == 1
-    assert len(finals(store, thread_id)) == 2 and store.threads.require(thread_id).active_task_ids == ()
-    for completed_id in (task_id, second):
-        link, error = store.tasks.link_report(thread_id, completed_id)
-        assert error is None and link is not None and link.status == 'completed'
 
 
-def test_suspended_pending_body_without_live_wake_is_resumed_once_by_drain(business_wire):
-    case = runtime_case(business_wire)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "suspended")
-    suspended = completed(client, "background_agents.suspend", {"agent_id": thread_id}, expected_revision=view["revision"])
-    assert suspended["agent"]["identity_state"] == "suspended"
-    # 显式交回原调度责任，保留真实未消费正文，模拟已经停下的暂停工作。
-    for wake in task_wakes(store, task_id):
-        store.wakes.mark_handled(wake.wake_signal_id)
-    task = store.session_tasks.require(task_id)
-    assert task.status == "queued" and store.guidance.receipt(task.body_dedupe_key).status == "pending"
-    assert drain(case)["agent"]["identity_state"] == "retiring"
-    assert len(task_wakes(store, task_id)) == 1
-    scheduler.tick_thread(thread_id)
-    finish_retirement(case)
-    assert store.session_tasks.require(task_id).status == "done"
-    assert model.calls == model.peak == 1 and len(finals(store, thread_id)) == 1
 
 
-def test_old_terminal_task_wake_closes_under_claim_without_new_model_or_candidate(business_wire, monkeypatch):
-    case = runtime_case(business_wire)
-    host, _client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "original")
-    scheduler.tick_thread(thread_id)
-    task = store.session_tasks.require(task_id)
-    assert task.status == "done"
-    before, messages = task.to_dict(), finals(store, thread_id)
-    late = store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task", "urgency": "normal",
-        "dedupe_key": "session_task:" + task_id + ":old", "metadata": {"session_task_id": task_id}})
-    observations, require = [], store.session_tasks.load
-
-    def loaded(identifier):
-        value = require(identifier)
-        if identifier == task_id:
-            # 最早的claim后准入点尚未进入模型的词法绑定；直接核原claim权威记录。
-            claim, error = store.claims.load_report(thread_id)
-            if not error and claim.get("status") == "running":
-                observations.append(claim["claim_id"])
-        return value
-
-    monkeypatch.setattr(store.session_tasks, "load", loaded)
-    scheduler.tick_thread(thread_id)
-    assert model.calls == 1
-    assert store.wakes.pending_one(late.wake_signal_id) is None
-    assert observations, "terminal task must be re-read while holding the original claim"
-    assert store.session_tasks.require(task_id).to_dict() == before
-    assert finals(store, thread_id) == messages
 
 
-# LLM: 复用真实业务适配器，只为定向检查producer读取预算；不替换领域存储。
-# 函数用途: 取得当前真实助手的业务服务及原调用身份。
-def producer_service(case):
-    from agent_py_agent.agent.conversation.host_actor import HostChannelActor
-    from agent_py_agent.agent.gateway_parts.business_api import (
-        BusinessServices,
-        _BusinessBackgroundService,
-        bind_business_context,
-    )
-
-    host, _client, _sid, view, _model, _scheduler = case
-    actor = HostChannelActor(str(host.home_paths.owner_id), view["managed_by_thread_id"], "check", "local", "local", "local-agent")
-    context = bind_business_context(host, authorize=lambda action, facts: True, actor=actor)
-    return _BusinessBackgroundService(BusinessServices(host), context), actor
 
 
-@pytest.mark.parametrize("fault", ["unreadable", "authority_missing", "authority_invalid"])
-def test_producer_preserves_unknown_claim_without_second_wake(business_wire, monkeypatch, fault):
-    case = runtime_case(business_wire)
-    host, _client, _sid, view, _model, _scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "claim-" + fault)
-    for wake in task_wakes(store, task_id):
-        store.wakes.mark_handled(wake.wake_signal_id)
-    service, actor = producer_service(case)
-    claim = {"thread_id": thread_id, "claim_id": "claim-unknown", "status": "running", "task_id": ""}
-    if fault == "authority_invalid":
-        claim["runtime_authority"] = {"run_id": "absent-run", "attempt_id": "absent-attempt"}
-    calls = []
-
-    def load_report(identifier, **kwargs):
-        calls.append(identifier)
-        return (claim, {"error": "simulated I/O error"} if fault == "unreadable" else None)
-
-    monkeypatch.setattr(store.claims, "load_report", load_report)
-    service._republish_pending_work(store.threads.require(thread_id), [store.session_tasks.require(task_id)], actor=actor)
-    assert task_wakes(store, task_id) == []
-    assert calls == [thread_id]
 
 
-def test_producer_matches_running_runtime_context_when_dispatch_wake_is_reowned(business_wire, monkeypatch):
-    case = runtime_case(business_wire, block=True)
-    host, _client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "claim-only")
-    service, actor = producer_service(case)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(scheduler.tick_thread, thread_id)
-        try:
-            assert model.first_chunk.wait(10)
-            for wake in task_wakes(store, task_id):
-                store.wakes.mark_handled(wake.wake_signal_id)
-            assert service._running_session_task(store.threads.require(thread_id)) == task_id
-            calls, original = [], store.claims.load_report
-
-            def load_report(identifier, **kwargs):
-                calls.append(identifier)
-                return original(identifier, **kwargs)
-
-            with monkeypatch.context() as patch:
-                patch.setattr(store.claims, "load_report", load_report)
-                service._republish_pending_work(store.threads.require(thread_id), [store.session_tasks.require(task_id)], actor=actor)
-            assert task_wakes(store, task_id) == []
-            assert calls == [thread_id]
-        finally:
-            model.release.set()
-            future.result(timeout=15)
-    assert model.calls == model.peak == 1
 
 
-# LLM: 取消发生在首流片段和drain之后；原业务取消及消费者结案运行，不把模型返回值当作取消后的有效final。
-# 函数用途: 验证排空中的任务取消保持终态，不重执且身份最终可退休。
-def test_cancel_during_streaming_drain_never_revives_task(business_wire):
-    case = runtime_case(business_wire, block=True)
-    host, client, _sid, view, model, scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "cancel-drain")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(scheduler.tick_thread, thread_id)
-        try:
-            assert model.first_chunk.wait(10)
-            assert drain(case)["agent"]["identity_state"] == "retiring"
-            result = completed(client, "tasks.cancel", {"task_id": task_id, "include_descendants": True},
-                expected_revision=int(store.session_tasks.require(task_id).updated_at * 1_000_000))
-            assert result["state"] in {"completed", "pending"}
-            assert store.session_tasks.require(task_id).status == "cancelled"
-        finally:
-            model.release.set()
-            future.result(timeout=15)
-    before = store.session_tasks.require(task_id).to_dict()
-    finish_retirement(case)
-    scheduler.tick_thread(thread_id)
-    assert store.session_tasks.require(task_id).status == "cancelled"
-    assert store.session_tasks.require(task_id).metadata.get("task_learning_candidate") == before["metadata"].get("task_learning_candidate")
-    assert model.calls == model.peak == 1
-    assert task_wakes(store, task_id) == []
-    assert finals(store, thread_id) == []
 
 
 # LLM: 使用真实队列和临时owner；测试索引只定位、canonical才决定责任。
@@ -556,110 +268,3 @@ def test_store_responsibility_two_producers_reentrant_guard(tmp_path):
         second_future.result(timeout=10)
     rows, error = responsibility_report(store)
     assert error is None and [row["wake_signal_id"] for row in rows] == [identity]
-
-
-# LLM: producer只给一个task补责任；无关任务与历史wake不能进入读取集合，claim只读取一次。
-# 函数用途: 验证旧resume代次的live责任可被有界查询识别，不依赖当前revision键。
-def test_producer_old_generation_lookup_has_one_claim_and_task_only_reads(business_wire, monkeypatch):
-    case = runtime_case(business_wire)
-    host, _client, _sid, view, _model, _scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    target, unrelated = assign(case, "budget-target"), assign(case, "budget-other")
-    for wake in task_wakes(store, target):
-        store.wakes.mark_handled(wake.wake_signal_id)
-    live = store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task",
-        "dedupe_key": f"session_task:{target}:older-resume", "metadata": {"session_task_id": target}})
-    service, actor = producer_service(case)
-    reads, claims = [], []
-    original_read, original_claim = Path.read_text, store.claims.load_report
-
-    def counted(path, *args, **kwargs):
-        if path.is_relative_to(store.storage.wake_queue_dir):
-            reads.append(path)
-        return original_read(path, *args, **kwargs)
-
-    def claimed(*args, **kwargs):
-        claims.append(args)
-        return original_claim(*args, **kwargs)
-
-    def no_queue_scan(*args, **kwargs):
-        raise AssertionError("producer must not scan the wake queue")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", counted)
-        patch.setattr(store.claims, "load_report", claimed)
-        patch.setattr(store.wakes, "pending_report", no_queue_scan)
-        service._republish_pending_work(store.threads.require(thread_id), [store.session_tasks.require(target)], actor=actor)
-    assert len(claims) == 1
-    assert len(reads) <= 2 and set(reads) == {
-        store.storage.wake_signal_path(live), store.storage.wake_dedupe_path(thread_id, live.dedupe_key)}
-    assert task_wakes(store, target) == [live]
-    assert len(task_wakes(store, unrelated)) == 1
-
-
-# LLM: 索引/canonical错误与prepared都不能当作没有责任；私有producer仍运行真实存储与授权。
-# 函数用途: 验证未知或半提交责任保留原JSON，不产生新wake；显式恢复可修派生库，canonical缺失必须可观察地拒绝而非假成功。
-@pytest.mark.parametrize("state", ["missing-index", "corrupt-index", "missing-wake", "prepared"])
-def test_producer_preserves_unknown_or_prepared_task_publication(business_wire, monkeypatch, state):
-    case = runtime_case(business_wire)
-    host, _client, _sid, view, _model, _scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "preserve-" + state)
-    wake = task_wakes(store, task_id)[0]
-    if state == "missing-index":
-        store.storage.wake_task_index_path.unlink()
-    elif state == "corrupt-index":
-        store.storage.wake_task_index_path.write_bytes(b"invalid sqlite")
-    elif state == "missing-wake":
-        store.storage.wake_signal_path(wake).unlink()
-    else:
-        store.wakes.mark_handled(wake.wake_signal_id)
-
-        def interrupted(*args, **kwargs):
-            raise OSError("simulated I/O error")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(publication_module, "_install", interrupted)
-            with pytest.raises(OSError, match="simulated I/O error"):
-                store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task",
-                    "dedupe_key": f"session_task:{task_id}:older-resume", "metadata": {"session_task_id": task_id}})
-    before = {path: path.read_bytes() for path in store.storage.wake_queue_dir.rglob("*.json")}
-    service, actor = producer_service(case)
-    if state == "missing-wake":
-        with pytest.raises(DataCorruptionError, match="recovery is pending"):
-            service._republish_pending_work(store.threads.require(thread_id), [store.session_tasks.require(task_id)], actor=actor)
-    else:
-        service._republish_pending_work(store.threads.require(thread_id), [store.session_tasks.require(task_id)], actor=actor)
-    assert {path: path.read_bytes() for path in store.storage.wake_queue_dir.rglob("*.json")} == before
-    if state == "missing-index":
-        rows, error = store.wakes.task_responsibility_report(thread_id, task_id)
-        assert error is None and [row["wake_signal_id"] for row in rows] == [wake.wake_signal_id]
-
-
-# LLM: 仅目标pending的unlink注入I/O失败；原handled/quarantine与report/producer均真实运行。
-# 函数用途: 防止尽力删除失败后清定位，导致仍在队列的责任被错误判空并重发。
-@pytest.mark.parametrize("settlement", ["handled", "quarantine"])
-def test_settlement_delete_failure_preserves_live_task_responsibility(business_wire, monkeypatch, settlement):
-    case = runtime_case(business_wire)
-    host, _client, _sid, view, _model, _scheduler = case
-    store, thread_id = host.conversation_store, view["agent_id"]
-    task_id = assign(case, "delete-failure-" + settlement)
-    wake = task_wakes(store, task_id)[0]
-    pending, unlink = store.storage.wake_signal_path(wake), Path.unlink
-
-    def interrupted(path, *args, **kwargs):
-        if path == pending:
-            raise OSError("simulated I/O error")
-        return unlink(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", interrupted)
-        if settlement == "handled":
-            store.wakes.mark_handled(wake.wake_signal_id)
-        else:
-            store.wakes.attempts.quarantine(wake.wake_signal_id, ledger_corrupt_decision(), now=10.0)
-    rows, error = store.wakes.task_responsibility_report(thread_id, task_id)
-    assert error is not None or rows, "pending deletion failure must not turn live responsibility into empty coverage"
-    service, actor = producer_service(case)
-    service._republish_pending_work(store.threads.require(thread_id), [store.session_tasks.require(task_id)], actor=actor)
-    assert task_wakes(store, task_id) == [wake]

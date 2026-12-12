@@ -1,4 +1,6 @@
 """公开引用核当前原登记归属与状态；旧ID保留，缺证明不声明complete。"""
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,11 +14,58 @@ from agent_py_agent.agent.artifacts.registry import (
     register_artifact,
     registry_path,
 )
-from agent_py_agent.agent.conversation.business_observability import public_result_refs
-from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
+from agent_py_agent.agent.conversation.execution_threads import (
+    IM_TASK_EXECUTION_KEY,
+    bind_delegated_task,
+    ensure_execution_thread,
+)
 from agent_py_agent.agent.conversation.runtime import delivery_result_artifacts
+from agent_py_agent.agent.conversation.session_task_report import public_result_refs
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
-from agent_py_agent.tests.test_unassigned_session_registered_artifacts import prepared
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space.home_layout import task_workspace_path
+from agent_py_agent.tests.test_im_execution_threads import fixture_agent
+
+
+# LLM: GUI/IM 无业务 DTO 的正规 SessionTask 子登记：委派会话、原 runtime 父子链与任务输出合同均由真实入口建立。
+# 函数用途: 准备一个已委派、子 run 已登记产物的 IM 会话任务。
+def prepared(tmp_path):
+    from dataclasses import replace
+    agent, sender = fixture_agent(tmp_path / 'app')
+    store = agent.conversation_store
+    receiver = ensure_execution_thread(agent, sender.thread_id, 'artifact-order', kind='delegated')
+    store.threads.update_atomic(receiver.thread_id, lambda value: replace(value,
+        metadata={**value.metadata, IM_TASK_EXECUTION_KEY: {'mode': 'delegated'}}))
+    task = store.session_tasks.create(SessionTaskDraft(sender.thread_id, receiver.thread_id, 'CSV交付', dedupe_key='fixture-order'))
+    bind_delegated_task(store, receiver.thread_id, task.task_id)
+    store.session_tasks.bind_turn(task.task_id, turn_id=task.task_id)
+    root = agent.home_paths.owner_home_dir / 'runs/fixture-root'
+    root.mkdir(parents=True)
+    store.tasks.bind({'task_id': task.task_id, 'thread_id': receiver.thread_id, 'task_path': str(root)},
+        host_channel_actor=agent._current_run_params.host_channel_actor)
+    repo = RuntimeRepository(agent.home_paths.owner_home_dir / 'runtime.db')
+    repo.record_run_creation(owner_id=agent.home_paths.owner_id, run_id=task.task_id,
+        thread_id=receiver.thread_id, conversation_task_id=task.task_id, role='main')
+    child_id = 'child-registered'
+    repo.record_run_creation(owner_id=agent.home_paths.owner_id, run_id=child_id,
+        thread_id=receiver.thread_id, host_parent_execution=repo.parent_execution_ref(owner_id=agent.home_paths.owner_id, run_id=task.task_id))
+    child_root = root / 'work/agents' / child_id
+    child_root.mkdir(parents=True)
+    store.tasks.bind({'task_id': child_id, 'thread_id': receiver.thread_id, 'task_path': str(child_root)})
+    template = 'tasks/{date}/{task_slug}'
+    day = datetime.fromtimestamp(task.created_at, timezone.utc).date().isoformat()
+    output = task_workspace_path(agent.home_paths.owner_home_dir, template, date=day, task_name=task.task_id) / 'output'
+    output.mkdir(parents=True)
+    path = output / 'data.csv'
+    path.write_bytes(b'label,value\nalpha,7\nbeta,9\n')
+    (root/'work/run_workspace.json').write_text(json.dumps({'schema_version': 'run_workspace.v1',
+        'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir),
+        'task_root': str(root), 'run_id': task.task_id, 'task_id': task.task_id,
+        'delivery_contract': {'task_workspace': {'output_dir': str(output)}}}))
+    record = register_artifact(ArtifactRegistration(child_root, path, run_id=child_id, task_id=task.task_id,
+        agent_id=agent.home_paths.owner_id, status='ready', source='tool_result', created_by_tool='write_file'))
+    source = SimpleNamespace(home=agent.home_paths.owner_home_dir, owner=agent.home_paths.owner_id, repo=repo, store=store)
+    return SimpleNamespace(agent=agent, store=store, source=source, task=task, root=root, path=path, record=record)
 
 
 def delivered(tmp_path, *, root_alias=False, legacy=False):
@@ -163,83 +212,12 @@ def test_bad_diagnostics_stop_parsing_at_budget(tmp_path, monkeypatch):
     assert report.errors[-1]['error_code'] == 'ARTIFACT_REGISTRY_DIAGNOSTIC_BUDGET_EXCEEDED'
 
 
-def test_request_row_budget_is_shared_and_not_reset_by_cache_eviction(tmp_path):
-    from agent_py_agent.agent.conversation import business_observability as observation
-
-    first, second = delivered(tmp_path/'first', legacy=True), delivered(tmp_path/'second', legacy=True)
-    with observation.observation_request():
-        observation._observation_request_data.get().registry_budget.remaining_rows = 2
-        assert public_result_refs(first[1], store=first[0].store, owner_root=first[0].source.home)[1]['state'] == 'complete'
-        for number in range(1100):
-            observation._observation_cached(('evict-row', number), lambda: None)
-        refs, coverage = public_result_refs(second[1], store=second[0].store, owner_root=second[0].source.home)
-        assert refs == [second[2].artifact_id] and coverage['state'] == 'partial'
-        assert coverage['diagnostics'][0]['error_code'] == 'ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED'
 
 
-def test_request_diagnostics_budget_stays_shared_after_first_bad_registry(tmp_path):
-    from agent_py_agent.agent.conversation import business_observability as observation
-
-    first, second = delivered(tmp_path/'diag-first', legacy=True), delivered(tmp_path/'diag-second', legacy=True)
-    with registry_path(first[4]).open('ab') as stream:
-        stream.write(b'{\n')
-    with observation.observation_request():
-        budget = observation._observation_request_data.get().registry_budget
-        budget.remaining_diagnostics = 1
-        first_refs, first_coverage = public_result_refs(first[1], store=first[0].store, owner_root=first[0].source.home)
-        assert first_refs == [first[2].artifact_id] and first_coverage['state'] == 'partial'
-        assert budget.remaining_diagnostics == 0
-        _, second_coverage = public_result_refs(second[1], store=second[0].store, owner_root=second[0].source.home)
-        assert second_coverage['diagnostics'][0]['error_code'] == 'ARTIFACT_REGISTRY_DIAGNOSTIC_BUDGET_EXCEEDED'
 
 
-@pytest.mark.parametrize('sample,reason', [
-    ('four_mib', 'ARTIFACT_REGISTRY_READ_BUDGET_EXCEEDED'),
-    ('bad_rows', 'ARTIFACT_REGISTRY_DIAGNOSTIC_BUDGET_EXCEEDED'),
-    ('many_rows', 'ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED'),
-])
-def test_registered_reader_reports_bounded_unknown_not_absence(tmp_path, monkeypatch, sample, reason):
-    from agent_py_agent.agent.conversation import registered_artifact_observation as reader
-    from agent_py_agent.agent.conversation.business_observability import ObservationSourceError
-    w = prepared(tmp_path)
-    path = registry_path(w.child_root)
-    path.write_bytes(b'x' * (4 * 1024 * 1024) if sample == 'four_mib' else b'{\n' * (4096 if sample == 'bad_rows' else 8193))
-    read = reader.os.read
-    observed = []
-    def counted(fd, size):
-        raw = read(fd, size)
-        if reader.os.fstat(fd).st_ino == path.stat().st_ino:
-            observed.append(len(raw))
-        return raw
-    monkeypatch.setattr(reader.os, 'read', counted)
-    with pytest.raises(ObservationSourceError) as failure:
-        reader.registered_artifact(w.source, w.record.artifact_id, w.record.sha256, authority=w.authority)
-    assert failure.value.details['reason'] == reason
-    assert failure.value.details['coverage'] == 'partial'
-    assert sum(observed) == (0 if sample == 'four_mib' else path.stat().st_size)
 
 
-def test_registered_reader_preserves_large_legal_log_and_original_hash(tmp_path, monkeypatch):
-    import hashlib
-
-    from agent_py_agent.agent.conversation import registered_artifact_observation as reader
-    w = prepared(tmp_path)
-    path = registry_path(w.child_root)
-    raw = path.read_bytes() * 1500
-    assert 262144 < len(raw) < 2 * 1024 * 1024
-    path.write_bytes(raw)
-    original = reader.os.read
-    observed = []
-    def counted(fd, size):
-        value = original(fd, size)
-        if reader.os.fstat(fd).st_ino == path.stat().st_ino:
-            observed.append(len(value))
-        return value
-    monkeypatch.setattr(reader.os, 'read', counted)
-    facts, record, content = reader.registered_artifact(w.source, w.record.artifact_id, w.record.sha256, authority=w.authority)
-    assert len(content) == 27 and hashlib.sha256(content).hexdigest() == record.sha256
-    assert facts.task_id == w.task.task_id
-    assert sum(observed) >= len(raw) and sum(observed) <= len(raw) + len(content)
 
 
 def test_explicit_orphan_child_never_falls_back_to_parent_registry(tmp_path):

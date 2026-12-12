@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-from agent_py_agent.agent.business_spaces.v13_store import V13Store
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
@@ -22,6 +21,7 @@ from agent_py_agent.agent.tooling.models import ToolInvocationContext
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore as V13Store
 from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home, home_paths_with_owner
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 

@@ -2,7 +2,11 @@
 # 模块用途: 校验插件宿主v2能力清单，不让新接口借旧插件或管理员安装身份提权。
 from __future__ import annotations
 
-from .plugin_host.business_action_specs import business_capabilities
+# 旧插件清单仍可读取这些词汇；实际可调用动作只来自当前宿主目录。
+_LEGACY_CAPABILITIES = frozenset({
+    "business.approve", "business.configure", "business.control", "business.execute",
+    "business.govern", "business.observe", "business.read",
+})
 
 
 # LLM: plugins.manage/workflows.debug及business七项必须独立申请批准，不由write/execute或安装者身份推导。
@@ -12,7 +16,7 @@ def host_capabilities() -> frozenset[str]:
                       "users.read", "users.manage", "act_as_user", "interactions.read", "interactions.respond",
                       "tasks.read", "tasks.control", "goals.read", "goals.control", "memory.read", "artifacts.read",
                       "assets.read", "assets.write", "recorder.control",
-                      "audit_group.read", "audit_group.invoke", "plugins.manage", "workflows.debug"}) | business_capabilities()
+                      "audit_group.read", "audit_group.invoke", "plugins.manage", "workflows.debug"}) | _LEGACY_CAPABILITIES
 
 
 # LLM: list/tuple入口由调用者指定，不做字符串拆分或去重清洗。

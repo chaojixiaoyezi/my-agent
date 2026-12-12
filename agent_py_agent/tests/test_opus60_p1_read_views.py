@@ -20,8 +20,8 @@ import pytest
 
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.concurrency import lock_order
-from agent_py_agent.agent.gateway_parts import business_api, read_views, status_rendering
 from agent_py_agent.agent.gateway_parts import io as gateway_io
+from agent_py_agent.agent.gateway_parts import read_views, status_rendering
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, directory_stamp
 from agent_py_agent.tests._gateway_status_sampling import running_status_reader
 from agent_py_agent.tests.gateway_projections import publish_inline
@@ -401,177 +401,16 @@ def _roster(tmp_path):
     return service, services, actor, rows, calls, call
 
 
-def test_business_list_view_is_pure_revalidates_access_and_copies(tmp_path, purity):
-    service, services, actor, rows, calls, call = _roster(tmp_path)
-    params = {"limit": 50}
-    first = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert [row["agent_id"] for row in first["items"]] == ["a1", "a2"] and calls == [1]
-    first["items"].clear()  # 调用方改返回值不能污染快照
-    with purity:
-        again = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert [row["agent_id"] for row in again["items"]] == ["a1", "a2"] and calls == [1]
-    assert purity.events == [], purity.events
-    service.revoked.add("sp-1")
-    with purity, pytest.raises(PermissionError):
-        business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert purity.events == []
-    # 外来游标不能越过发生范围/查询/快照世代核验。
-    with pytest.raises(business_api.BusinessError, match="CURSOR_EXPIRED"):
-        business_api._business_view_call(services, service, "background_agents.list", {"cursor": "c1"}, actor, call)
-    assert calls == [1]
-    assert not (service.store.storage.root / "read_views").exists(), "名册视图不往 owner 目录导出（配额计费）"
 
 
-def test_scoped_roster_checks_the_same_space_once_and_rechecks_on_next_read(tmp_path, purity):
-    service, services, actor, rows, _, call = _roster(tmp_path)
-    rows[1]["space_id"] = "sp-1"
-    params = {"limit": 50, "space_id": "sp-1"}
-    with purity:
-        current = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert len(current["items"]) == 2
-    assert service.space_checks == ["sp-1"]
-    service.revoked.add("sp-1")
-    with purity, pytest.raises(PermissionError):
-        business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert service.space_checks == ["sp-1", "sp-1"]
-    assert purity.events == []
 
 
-def test_roster_space_gate_uses_canonical_space_and_both_original_acl_checks(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.business_access import BusinessActor, BusinessError
-    from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
-
-    home = tmp_path / "owner"
-    home.mkdir()
-    spaces = BusinessSpaceService(home, owner_id="current-owner", enabled=True)
-    owner = BusinessActor("current-owner", "current-session", spaces, lambda *_: True)
-    space_id = spaces.create({"name": "原规范空间"}, actor=owner, idempotency_key="fixture-space-create")['space_id']
-    space_views = []
-    original_view = spaces.space_view
-
-    def view(row, *, actor):
-        space_views.append(row['space_id'])
-        return original_view(row, actor=actor)
-
-    monkeypatch.setattr(spaces, 'space_view', view)
-    checked = []
-
-    def authorize(action, facts):
-        checked.append((action, facts))
-        return True
-
-    actor = BusinessActor("current-owner", "current-session", spaces, authorize)
-    original = spaces.state_path.read_bytes()
-    assert spaces.require_active_space_access(space_id, actor=actor) is None
-    assert checked == [('spaces.get', {'owner_id': 'current-owner', 'space_id': space_id})] * 2
-    assert space_views == []
-    assert spaces.get(space_id, actor=owner)['space']['space_id'] == space_id
-    assert space_views == [space_id, space_id], '原空间详情仍由自己的公开投影构建'
-
-    decisions = iter((True, False))
-    revoked = BusinessActor("current-owner", "current-session", spaces, lambda *_: next(decisions))
-    foreign = BusinessActor("foreign-owner", "current-session", spaces, lambda *_: True)
-    with pytest.raises(BusinessError, match='BUSINESS_ACCESS_DENIED'):
-        spaces.require_active_space_access(space_id, actor=revoked)
-    with pytest.raises(BusinessError, match='SPACE_SCOPE_MISMATCH'):
-        spaces.require_active_space_access(space_id, actor=foreign)
-    with pytest.raises(BusinessError, match='SPACE_NOT_FOUND'):
-        spaces.require_active_space_access('missing-space', actor=owner)
-    assert spaces.state_path.read_bytes() == original
-
-    catalog = json.loads(spaces.state_path.read_bytes())
-    catalog['spaces'][space_id]['state'] = 'archived'
-    gateway_io.write_json_file_atomic(spaces.state_path, catalog)
-    with pytest.raises(BusinessError, match='RESOURCE_NOT_FOUND'):
-        spaces.require_active_space_access(space_id, actor=owner)
-
-    spaces.state_path.write_text('{', encoding='utf-8')
-    with pytest.raises(BusinessError, match='STORE_UNAVAILABLE'):
-        spaces.require_active_space_access(space_id, actor=owner)
-    assert spaces.state_path.read_bytes() == b'{'
 
 
-def test_background_identity_checks_canonical_replacement_and_deletion_without_mutation(tmp_path, purity):
-    from dataclasses import replace
-
-    from agent_py_agent.agent.conversation.background_team_lifecycle import BACKGROUND_IDENTITY_KEY
-    from agent_py_agent.agent.conversation.business_contracts import BackgroundAgentIdentity
-    from agent_py_agent.agent.conversation.models import ConversationThread
-    from agent_py_agent.agent.conversation.store_layout import ConversationStorage
-    from agent_py_agent.agent.conversation.store_threads import ThreadStore
-
-    store = ThreadStore(ConversationStorage(tmp_path / "owner"))
-    identity = BackgroundAgentIdentity("agent-1", None, "space-old", None, "available", "reuse", 1)
-    thread = ConversationThread("agent-1", "owner-1", owner_id="owner-1",
-                                metadata={BACKGROUND_IDENTITY_KEY: identity.to_dict()})
-    path = store.storage.thread_path(thread.thread_id)
-
-    def replace_canonical(record):
-        gateway_io.write_json_file_atomic(path, record.to_dict())
-
-    def get_identity(owner="owner-1"):
-        with purity:
-            return store.load_background_identity("agent-1", owner_id=owner)
-
-    replace_canonical(thread)
-    assert get_identity() == identity
-    assert get_identity("wrong-owner") is None
-
-    moved = replace(identity, space_id="space-new", identity_revision=2)
-    replace_canonical(replace(thread, metadata={BACKGROUND_IDENTITY_KEY: moved.to_dict()}))
-    assert get_identity() == moved
-
-    replace_canonical(replace(thread, metadata={BACKGROUND_IDENTITY_KEY: moved.to_dict(),
-                                                "predecessor_thread_id": "unpublished-predecessor"}))
-    assert get_identity() is None
-    replace_canonical(replace(thread, owner_id="replaced-owner"))
-    assert get_identity() is None
-    path.unlink()
-    assert get_identity() is None
-    assert purity.events == []
 
 
-def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_path):
-    service, services, actor, rows, calls, call = _roster(tmp_path)
-    params = {"limit": 50}
-    business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    rows.append({"agent_id": "a3", "space_id": None})
-    business_api._note_business_write(service, actor, action='background_agents.create')
-    fresh = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert [row["agent_id"] for row in fresh["items"]] == ["a1", "a2", "a3"]
-    gate, refresh_started = threading.Event(), threading.Event()
-
-    def blocked_call(params, projection_only):
-        refresh_started.set()
-        gate.wait(10)
-        return call(params, projection_only)
-
-    other = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-2")
-    assert _wait_until(lambda: len(
-        business_api._business_view_call(services, service, "background_agents.list", params, other, call)["items"]) == 3)
-    view = services.host.business_read_view
-    assert _wait_until(lambda: all(not entry.building and not entry.queued for entry in tuple(view._scopes.values())))
-    rows.append({"agent_id": "a4", "space_id": None})
-    (service.store.storage.threads_dir / "a4.json").write_text("{}")
-    started = time.monotonic()
-    stale = business_api._business_view_call(services, service, "background_agents.list", params, other, blocked_call)
-    assert time.monotonic() - started < 0.25
-    try:
-        assert stale["read_view"]["state"] == "stale"
-        assert [row["agent_id"] for row in stale["items"]] == ["a1", "a2", "a3"]
-        assert refresh_started.wait(5)
-    finally:
-        gate.set()
 
 
-def test_business_view_build_error_surfaces_real_error(tmp_path):
-    service, services, actor, rows, calls, call = _roster(tmp_path)
-
-    def denied(params, projection_only):
-        raise PermissionError("OWNER_MISMATCH")
-
-    with pytest.raises(business_api.BusinessError, match="READ_VIEW_UNAVAILABLE"):
-        business_api._business_view_call(services, service, "background_agents.get", {"agent_id": "a1"}, actor, denied)
 
 
 # ---------------------------------------------------------------------------- 1.3 无锁展示读
@@ -693,39 +532,6 @@ def test_read_view_constants_follow_unit_suffix_rule():
     assert isinstance(Path, type)
 
 
-def test_business_cold_restart_keeps_export_stale_and_owner_deleted_is_explicit(tmp_path, purity):
-    import shutil
-
-    service, services, actor, rows, calls, call = _roster(tmp_path)
-    params = {"limit": 50}
-    business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    view = services.host.business_read_view
-    scope = next(iter(view._scopes))
-    exported = view._export_path(scope, owner=services.owner_id)
-    view.maintain(limit=1)
-    assert _wait_until(exported.exists)
-
-    restarted = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
-    services.host.business_read_view = restarted
-    rows.append({"agent_id": "a3", "space_id": None})
-    gate = threading.Event()
-
-    def blocked(params, projection_only):
-        gate.wait(5)
-        return call(params, projection_only)
-
-    try:
-        with purity:
-            cold = business_api._business_view_call(services, service, "background_agents.list", params, actor, blocked)
-        assert [row["agent_id"] for row in cold["items"]] == ["a1", "a2"]
-        assert cold["read_view"]["state"] == "stale"
-        assert purity.events == []
-        assert not (service.store.storage.root / "read_views").exists()
-        shutil.rmtree(service.store.storage.root)
-        with pytest.raises(business_api.BusinessError, match="RESOURCE_NOT_FOUND"):
-            business_api._business_view_call(services, service, "background_agents.list", params, actor, blocked)
-    finally:
-        gate.set()
 
 
 def test_snapshot_data_cannot_be_mutated_by_reader(monkeypatch):
@@ -821,23 +627,6 @@ def test_read_view_export_cannot_evict_another_owner_for_owner_budget(tmp_path, 
     assert view._export_path("a-latest", owner="owner-a").is_file()
 
 
-def test_roster_view_rebuilds_when_projection_advances_without_canonical_write(tmp_path):
-    service, services, actor, rows, calls, _ = _roster(tmp_path)
-    published, = service.read_view_index_paths()
-
-    def projected(_params, projection_only):
-        assert projection_only
-        calls.append(1)
-        return {"items": list(rows), "next_cursor": None,
-                "coverage": "complete" if published.exists() else "stale"}
-
-    def query():
-        return business_api._business_view_call(services, service, "background_agents.list", {"limit": 50}, actor, projected)
-
-    assert _wait_until(lambda: query()["read_view"]["state"] == "stale")
-    published.write_bytes(b"published")
-    assert _wait_until(lambda: query()["read_view"]["state"] == "ready")
-    assert len(calls) == 2
 
 
 def test_status_adapter_facts_serve_atomic_state_while_writer_is_held(tmp_path):

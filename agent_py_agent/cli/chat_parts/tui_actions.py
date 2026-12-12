@@ -261,8 +261,6 @@ def _tui_submit_control_operation(
         return False
     if (command.kind, command.operation) == ("model", "view") or str(text or "").strip() == "/effort":
         return False  # 单独 /model、/effort 由 TUI 本地菜单处理（菜单选中后再发带参数的形式）；带参数的文字形式发给 Gateway。
-    if command.kind in {"space", "team"}:
-        return False  # /space、/team 是业务空间/团队命令，由业务适配器经 /client/business 执行；它们不是会话控制，不进入控制 outbox。
     if command.kind == "context":
         from .tui_block_renderer import render_tui_context_usage_report
 
@@ -369,6 +367,11 @@ def _tui_control_or_im_only_refusal(params: TuiCreateKeybindingsParams, text: st
     if migration is not None:
         _required_tui_runtime(params).write_console(migration.message)
         return ConversationControlCommand('delegate'), True
+    if command is not None and command.kind in {"space", "team"}:
+        from ...agent.conversation.control_commands import retired_business_command_result
+
+        _required_tui_runtime(params).write_console(retired_business_command_result(command).message)
+        return command, True
     refused = im_only_control_result(command) if command is not None else None
     if refused is None:
         return command, False

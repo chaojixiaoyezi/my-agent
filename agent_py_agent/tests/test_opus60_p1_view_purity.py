@@ -23,7 +23,6 @@ from test_mega_business_api_actions import (
 )
 
 from agent_py_agent.agent.common.json_io import locked_json_path
-from agent_py_agent.agent.conversation.background_agents import background_agent_index
 from agent_py_agent.agent.gateway_parts import daemon_control, http_handlers
 from agent_py_agent.agent.gateway_parts.http_lanes import HTTP_REQUEST_DEADLINE_SECONDS
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
@@ -287,61 +286,8 @@ def _owner_store(server, user):
     return services.host.conversation_store
 
 
-def _publish_indexes(store):
-    def budget():
-        return RetentionScanBudget(128, 8 * 1024 * 1024, time.monotonic() + 5)
-
-    index = background_agent_index(store)
-    assert index.refresh_page(budget=budget())["coverage"] == "complete"
-    assert store.session_tasks.refresh_list_index(budget=budget())["coverage"] == "complete"
-    return index
 
 
-def test_business_roster_and_get_recheck_owner_and_do_not_repair(background_http, monkeypatch):
-    server, base = background_http
-    _, alice = create_background(background_http)
-    _, bob = create_background(background_http, user="business-bob")
-    identifier = alice["agent_id"]
-    for user in ("business-alice", "business-bob"):
-        _publish_indexes(_owner_store(server, user))
-    audit = _ReadAudit(monkeypatch, base.home_paths.root)
-
-    with audit.observe():
-        roster = _eventually(lambda: _roster(background_http),
-                             lambda data: data["read_view"]["state"] == "ready")
-        assert roster["read_view"]["coverage"] == "complete"
-        assert [row["agent_id"] for row in roster["items"]] == [identifier]
-        code, envelope = _eventually(lambda: _get_agent(background_http, identifier),
-                                     lambda result: result[0] == 200)
-        assert envelope["data"]["agent"]["agent_id"] == identifier
-        detail = envelope["data"]
-        meta = detail["read_view"]
-        assert meta["state"] in {"ready", "stale"}, detail
-        assert meta["coverage"] == detail["scheduling"]["coverage"], detail
-        if meta["state"] == "ready":
-            assert meta["coverage"] == "complete", detail
-        bob_roster = _eventually(lambda: _roster(background_http, user="business-bob"),
-                                 lambda data: data["read_view"]["state"] == "ready")
-        assert [row["agent_id"] for row in bob_roster["items"]] == [bob["agent_id"]]
-        code, denied = _get_agent(background_http, identifier, user="business-bob")
-        assert code == 404 and identifier not in json.dumps(denied), denied
-
-    alice_root = base.home_paths.root / "owners" / "providers" / "feishu" / "users" / "business-alice"
-    (alice_root / "owner_status.json").write_text(
-        json.dumps({"status": "disabled", "revision": 2}), encoding="utf-8")
-    with audit.observe():
-        code, denied = _get_agent(background_http, identifier)
-        assert code == 403 and identifier not in json.dumps(denied), denied
-        code, denied = background_call(background_http, "background_agents.list")
-        assert code == 403 and identifier not in json.dumps(denied), denied
-
-    alice_root.rename(alice_root.with_name("alice-deliberately-unavailable"))
-    with audit.observe():
-        code, denied = background_call(background_http, "background_agents.list")
-        assert code == 404 and identifier not in json.dumps(denied), denied
-        code, denied = _get_agent(background_http, identifier)
-        assert code == 404 and identifier not in json.dumps(denied), denied
-        assert not alice_root.exists()
 
 
 def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_server, monkeypatch):
@@ -378,95 +324,3 @@ def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_serve
     finally:
         release.set()
         replacement.stop()
-
-
-@pytest.mark.parametrize("fault", ["held_writer", "db_unavailable"])
-def test_cold_roster_under_storage_fault_never_repairs(background_http, monkeypatch, fault):
-    server, base = background_http
-    _, created = create_background(background_http)
-    index = _publish_indexes(_owner_store(server, "business-alice"))
-    if fault == "db_unavailable":
-        index.path.rename(index.path.with_name(index.path.name + ".held-original"))
-        index.path.write_bytes(b"damaged sqlite projection")
-    refreshed = threading.Event()
-    build = ReadView._build_and_publish
-
-    def record_refresh(view, entry, *args, **kwargs):
-        result = build(view, entry, *args, **kwargs)
-        if view.name == "business_roster":
-            refreshed.set()
-        return result
-
-    monkeypatch.setattr(ReadView, "_build_and_publish", record_refresh)
-    audit = _ReadAudit(monkeypatch, base.home_paths.root)
-
-    with contextlib.ExitStack() as held:
-        if fault == "held_writer":
-            held.enter_context(locked_json_path(index.path))
-            conn = held.enter_context(contextlib.closing(sqlite3.connect(index.path)))
-            conn.execute("BEGIN EXCLUSIVE")
-        with audit.observe():
-            start = time.monotonic()
-            first = _roster(background_http)
-            assert time.monotonic() - start < 2, first
-            assert refreshed.wait(2), "名册刷新卡在持有的 SQLite 写事务或侧锁"
-            result = _roster(background_http)
-            view = result["read_view"]
-            # 已发布数据若可无锁读取，可完整；没有行时不能声称完整。
-            if view["state"] == "ready":
-                assert fault == "held_writer"
-                assert [row["agent_id"] for row in result["items"]] == [created["agent_id"]]
-            else:
-                assert view["state"] in {"initializing", "stale", "unavailable"}, result
-                assert view["coverage"] != "complete", result
-            if fault == "db_unavailable":
-                assert index.path.read_bytes() == b"damaged sqlite projection"
-
-
-def test_create_then_same_actor_lists_committed_identity_within_deadline(background_http, monkeypatch):
-    server, base = background_http
-    params, initial = create_background(background_http)
-    _publish_indexes(_owner_store(server, "business-alice"))
-    old = _eventually(lambda: _roster(background_http),
-                      lambda data: data["read_view"]["state"] == "ready")
-    started, release, published = threading.Event(), threading.Event(), threading.Event()
-    build = ReadView._build_and_publish
-
-    def held_build(view, entry, *args, **kwargs):
-        if view.name != "business_roster":
-            return build(view, entry, *args, **kwargs)
-        started.set()
-        assert release.wait(3 * HTTP_REQUEST_DEADLINE_SECONDS), "名册刷新等待测试释放超时"
-        result = build(view, entry, *args, **kwargs)
-        published.set()
-        return result
-
-    monkeypatch.setattr(ReadView, "_build_and_publish", held_build)
-    code, result = background_call(background_http, "background_agents.create",
-                                   {**params, "name": "刚提交的身份"}, idempotency_key="ryw")
-    assert code == 200, result
-    identifier = result["data"]["agent"]["agent_id"]
-    audit = _ReadAudit(monkeypatch, base.home_paths.root)
-    try:
-        with audit.observe():
-            began = time.monotonic()
-            latest = _roster(background_http)
-            assert time.monotonic() - began < HTTP_REQUEST_DEADLINE_SECONDS, latest
-            assert started.wait(2) and not release.is_set()
-            assert {row["agent_id"] for row in latest["items"]} == {initial["agent_id"], identifier}
-            assert latest["read_view"]["state"] == "stale", latest
-            assert latest["read_view"]["applied_seq"] == old["read_view"]["applied_seq"], latest
-            assert latest["coverage"] == "partial" and latest["next_cursor"] is None
-
-        # 独立维护先完成覆盖，再释放读取构建器。否则构建器可如实读到维护中的不完整页。
-        _publish_indexes(_owner_store(server, "business-alice"))
-    finally:
-        release.set()
-
-    with audit.observe():
-        assert published.wait(HTTP_REQUEST_DEADLINE_SECONDS), "维护后名册没有发布"
-        covered = _eventually(lambda: _roster(background_http), lambda data: (
-            data["read_view"]["coverage"] == "complete"
-            and data["read_view"]["applied_seq"] > old["read_view"]["applied_seq"]
-        ))
-        assert {row["agent_id"] for row in covered["items"]} == {initial["agent_id"], identifier}

@@ -102,7 +102,7 @@ def _capture(agent, scope):
     return im_dispatch_policy.capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope,
         capability_root=agent.root, capability_config_path=getattr(agent, "capability_config_path", None),
-    )[0]
+    )
 
 
 # LLM: pytest在不存在的临时Owner路径采样冷入口，并令Agent/Store构造器一旦调用就失败；断言只返回原路由及冻结来源字段且目录仍不存在，不启动执行或模型。
@@ -296,12 +296,12 @@ def test_legacy_agent_keeps_live_policy_upper_bound(tmp_path, monkeypatch, block
     _enable(agent, scope)
     monkeypatch.setattr(preferences.time, "time", lambda: _NOW)
     monkeypatch.setattr(control_service, "resolve_loaded_gateway_scope_agent", lambda _agent, _scope: agent)
-    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0] == _capture(agent, scope)
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope) == _capture(agent, scope)
     agent.owner_policy = SimpleNamespace(
         disabled_tools=("create_subagents",) if block == "disabled" else (),
         load_errors=({"context": "owner_policy.tool_policy"},) if block == "load-errors" else (),
     )
-    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)["mode"] == "original"
 
 
 def test_legacy_agent_bad_capability_does_not_fall_back_open(tmp_path, monkeypatch):
@@ -313,7 +313,7 @@ def test_legacy_agent_bad_capability_does_not_fall_back_open(tmp_path, monkeypat
     path.write_text(_BAD_CAPABILITY_YAML, encoding="utf-8")
     monkeypatch.setattr(preferences.time, "time", lambda: _NOW)
     monkeypatch.setattr(control_service, "resolve_loaded_gateway_scope_agent", lambda _agent, _scope: agent)
-    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)["mode"] == "original"
 
 
 # LLM: pytest将冷入口快照序列化保存后，在临时存储关闭旧偏好和route并推进时钟；只复用原字节重放，核旧快照不漂移而新采样反映关闭，不连接真实IM。
@@ -338,7 +338,7 @@ def test_capture_fake_ingress_freezes_revision_for_serialized_replay(tmp_path, m
 def test_tui_and_queue_only_agent_keep_absent_snapshot(tmp_path):
     agent, scope = _case(tmp_path)
     assert _capture(agent, replace(scope, channel="tui")) is None
-    assert im_dispatch_policy.capture_gateway_input_context(None, scope)[0] is None
+    assert im_dispatch_policy.capture_gateway_input_context(None, scope) is None
 
 
 # LLM: 真实 X owner 池按原构造 root 建 Echo Agent；local provider 避开飞书姓名读取，不运行模型或服务。
@@ -411,7 +411,7 @@ def test_real_agent_reads_fresh_capability_file(tmp_path, monkeypatch):
     monkeypatch.setattr(preferences.time, "time", lambda: _NOW)
     monkeypatch.setattr(control_service, "resolve_loaded_gateway_scope_agent", lambda _agent, _scope: agent)
     assert _capture(agent, scope)["mode"] == "delegated"
-    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "delegated"
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)["mode"] == "delegated"
     current = runtime_config_reload.capability_config_for_agent(agent)
     assert current is not cached
     assert current.im_task_delegation_enabled is True
@@ -421,7 +421,7 @@ def test_real_agent_reads_fresh_capability_file(tmp_path, monkeypatch):
 def test_cold_api_requires_explicit_host_origin_and_no_positional_owner_default(tmp_path):
     agent, scope = _case(tmp_path / "absent")
     with pytest.raises(TypeError):
-        im_dispatch_policy.capture_gateway_input_context_for_owner(home_paths=agent.home_paths, config=agent.config, scope=scope)[0]
+        im_dispatch_policy.capture_gateway_input_context_for_owner(home_paths=agent.home_paths, config=agent.config, scope=scope)
     with pytest.raises(TypeError):
         runtime_config_reload.capability_config_for_paths(agent.home_paths)
     assert not agent.home_paths.root.exists()
@@ -434,7 +434,7 @@ def test_missing_host_origin_cannot_be_replaced_by_an_explicit_path(tmp_path, ro
         im_dispatch_policy.capture_gateway_input_context_for_owner(
             home_paths=agent.home_paths, config=agent.config, scope=scope,
             capability_root=root, capability_config_path=tmp_path / "not-read.yaml",
-        )[0]
+        )
     assert not agent.home_paths.root.exists()
 
 
@@ -463,7 +463,7 @@ def test_selected_user_read_failure_cannot_be_reset_by_later_removal(tmp_path, m
     elif entry == "cold-loader":
         assert runtime_config_reload.capability_config_for_paths(root=agent.root) is None
     elif entry == "agent-dispatch":
-        assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
+        assert im_dispatch_policy.capture_gateway_input_context(agent, scope)["mode"] == "original"
     else:
         assert _capture(agent, scope)["mode"] == "original"
     assert selected == [path]
@@ -528,53 +528,6 @@ def test_unconfirmed_user_presence_failure_does_not_become_default(tmp_path, mon
     assert not agent.home_paths.root.exists()
 
 
-@pytest.mark.parametrize('change', ['none', 'owner-disabled', 'owner-bad', 'capability-bad', 'route-off'])
-def test_count0_cold_metadata_matches_loaded_owner_without_building_agent(tmp_path, monkeypatch, change):
-    from agent_py_agent.agent.conversation.session_space import set_session_space
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.gateway_parts import control_service
-    from agent_py_agent.agent.owner_scoped_pool import _config_with_owner
-
-    target, scope = _case(tmp_path / 'home')
-    target.config = _config_with_owner(target.config, scope.resolved_owner)
-    target.config.workspace_root = str(target.root)
-    target.config.business_spaces_enabled = True
-    _enable(target, scope)
-    thread = target.conversation_store.threads.resolve(channel=scope.channel,
-        channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id)
-    set_session_space(target.home_paths, target.conversation_store.threads, thread, actor_id=scope.user_id,
-        space_id='space-original-selection', expected_revision=0, idempotency_key='fixture-space', authorize=lambda: None)
-    if change in ('owner-disabled', 'owner-bad'):
-        target.home_paths.owner_tool_policy_json.write_text(
-            json.dumps({'disabled_tools': ['create_subagents']}) if change == 'owner-disabled' else '{broken')
-    elif change == 'capability-bad':
-        path = runtime_config_reload.default_capability_config_path(target.root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_BAD_CAPABILITY_YAML)
-    elif change == 'route-off':
-        set_route_mode(target, thread, False, actor_id=scope.user_id, channel=scope.channel)
-    base_config = AgentConfig(enable_subagents=True, business_spaces_enabled=True,
-        workspace_root=str(target.root), conversation_workspace=str(tmp_path / 'main-only-conversation'))
-    base = SimpleNamespace(config=base_config, home_paths=home_paths(target.home_paths.root), root=target.root,
-        runtime_path_resolution=SimpleNamespace(paths={'conversation_workspace': base_config.conversation_workspace}))
-    before = _tree(tmp_path)
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError('入站只读元数据不得构造Owner Agent/Store')
-
-    monkeypatch.setattr(SimpleAgent, '__init__', forbidden)
-    monkeypatch.setattr(ConversationStore, '__init__', forbidden)
-    monkeypatch.setattr(control_service, '_request_agent_for_scope', forbidden)
-    with monkeypatch.context() as hot:
-        hot.setattr(control_service, 'resolve_loaded_gateway_scope_agent', lambda *_: target)
-        loaded = im_dispatch_policy.capture_gateway_input_context(base, scope)
-    cold = im_dispatch_policy.capture_gateway_input_context(base, scope)
-    assert cold == loaded
-    dispatch, space = cold
-    assert dispatch['owner_id'] == target.home_paths.owner_id
-    assert dispatch['mode'] == ('delegated' if change == 'none' else 'original')
-    assert space['thread_id'] == thread.thread_id and space['space_id'] == 'space-original-selection'
-    assert _tree(tmp_path) == before and not hasattr(base, '_owner_pool')
 
 
 def test_count0_absent_owner_capture_is_readonly_and_does_not_create_pool(tmp_path, monkeypatch):
@@ -583,7 +536,7 @@ def test_count0_absent_owner_capture_is_readonly_and_does_not_create_pool(tmp_pa
     root = tmp_path / 'absent'
     owner = OwnerIdentity.provider_user('feishu', 'cold-user')
     scope = GatewayControlScope('cold-user', 'feishu', 'cold-conversation', resolved_owner=owner)
-    base = SimpleNamespace(config=AgentConfig(enable_subagents=True, business_spaces_enabled=True),
+    base = SimpleNamespace(config=AgentConfig(enable_subagents=True, ),
                            home_paths=home_paths(root), root=tmp_path / 'constructor')
 
     def forbidden(*_args, **_kwargs):
@@ -591,7 +544,7 @@ def test_count0_absent_owner_capture_is_readonly_and_does_not_create_pool(tmp_pa
 
     monkeypatch.setattr(SimpleAgent, '__init__', forbidden)
     monkeypatch.setattr(ConversationStore, '__init__', forbidden)
-    dispatch, space = im_dispatch_policy.capture_gateway_input_context(base, scope)
+    dispatch = im_dispatch_policy.capture_gateway_input_context(base, scope)
     assert dispatch['mode'] == 'original' and dispatch['route_origin']['thread_id'] == ''
     assert dispatch['owner_id'] == resolve_owner_home(root, owner).owner_id
-    assert space is None and not root.exists() and not hasattr(base, '_owner_pool')
+    assert not root.exists() and not hasattr(base, '_owner_pool')

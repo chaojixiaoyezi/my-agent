@@ -1228,7 +1228,7 @@ def _initialize_agent_construction(agent, config: AgentConfig, root):
     agent.config = config
     _export_model_endpoint_env(config)
     agent.runtime_guard_policy = frozen_guard
-    from .business_spaces.gap158_w1_llm_records import make_record_sink
+    from .agent_core.model.llm_metrics import make_record_sink
     from .contracts.model_call_ledger import ModelCallLedgerOptions
 
     # 共用一份线程安全账本和零 I/O sink；终态写入时读取实时开关，构造期关闭也能热开启。
@@ -1598,8 +1598,6 @@ def _add_skill_snapshot_hashes(target: dict[str, str], value: object) -> None:
 #   当前群只读历史默认不注册；显式开启时才加载工具，每次执行仍检查部署开关和实时群边界。
 # 函数用途: 把配置、审计、编排、检索、记忆、消息和只读自我目录装入当前 owner 的 registry。
 def _register_orchestration_tools(agent: SimpleAgent) -> None:
-    from .gateway_parts.business_api import register_business_tools
-    register_business_tools(agent)
     # Gateway 状态包含宿主 PID、配置和日志路径，只向本机管理员主代理提供；普通 owner
     # 不注册这项能力，从工具快照源头避免跨用户泄露。
     if str(getattr(agent.tools, "owner_type", "") or "") == "main_agent":

@@ -209,20 +209,6 @@ def test_validator_distinguishes_missing_and_type_errors() -> None:
     assert wrong.primary_error_code == "TOOL_PARAMETER_TYPE_INVALID"
 
 
-@pytest.mark.parametrize('fields, keyword, actual_type', [({'space_ids': ''}, 'type', 'string'), ({}, 'required', 'missing')])
-def test_restore_scope_diagnostic_reports_selected_nested_field(fields, keyword, actual_type):
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-    from agent_py_agent.agent.tooling.executor import _render_validation_issues
-
-    spec = business_action_spec('workflows.restore').native_request_schema
-    request = {'action': 'workflows.restore', 'request_id': 'scope-issue-request', 'expected_revision': 2,
-               'idempotency_key': 'scope-issue-original', 'params': {'workflow_ref': 'test-flow',
-               'scope': {'scope_mode': 'owner_global', **fields}}}
-    issues = validate_tool_input(request, spec).issues
-    assert [(i.path, i.keyword, i.actual_type) for i in issues] == [('$.params.scope.space_ids', keyword, actual_type)]
-    assert 'JSON 空数组 []' in _render_validation_issues([i.to_dict() for i in issues])
-    request['params']['scope']['space_ids'] = []
-    assert validate_tool_input(request, spec).ok
 
 
 def test_composed_diagnostic_does_not_choose_ambiguous_or_unmatched_selector():

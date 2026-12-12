@@ -662,8 +662,10 @@ class ManagedUserGovernanceService:
     def dispatch_task(self, target_owner_id: str, prompt: str, title: str = "", thread_id: str = "",
                       priority: str = "normal") -> dict[str, Any]:
         uid, _identity, home = self._target(target_owner_id)
-        LocalUserStore(self.root_dir).require_enabled(uid)
-        return _dispatch_managed_task(home, prompt, title, thread_id, priority)
+        store = LocalUserStore(self.root_dir)
+        with store.locked(("local_users", f"{uid}.json")):
+            store.require_enabled(uid)
+            return _dispatch_managed_task(home, prompt, title, thread_id, priority)
 
     # LLM: 只查询目标原任务、子代理及scheduler事实源；有界返回需公开覆盖上限。
     # 函数用途: 查询受管用户任务、子代理和定时计划。

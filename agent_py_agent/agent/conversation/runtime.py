@@ -962,6 +962,32 @@ def _plugin_body_is_only_turn_input(store, task, turn_id):
 
 # LLM: 原任务、原sender插件绑定、目标和owner是唯一出处；不读前缀/正文/模型metadata。关闭/报告中断返回wake未处理，重入只补账，不经普通异常释放正文重跑模型。
 # 函数用途: 在任何Goal或模型准备前拦截已排队的旧插件业务SessionTask。
+def _retire_business_wake(runtime, thread, request):
+    from ..user_space.owner_maintenance import archive_retired_wake
+    from .retired_business import legacy_business_assignment, legacy_business_thread
+    from .session_task_report import report_task_result
+
+    task_id = _session_task_run_id(request)
+    task = runtime.store.session_tasks.load(task_id) if task_id else None
+    if not (legacy_business_thread(thread) or (task is not None and legacy_business_assignment(task))):
+        return None
+    home = runtime.agent.home_paths
+    # 早期线程记录没有 owner_id（读出为空串），与维护归档一样按本 owner 旧记录处理。
+    if (thread.owner_id not in ("", str(home.owner_id))
+            or (task is not None and task.target_thread_id != thread.thread_id)):
+        raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+    task = archive_retired_wake(home, runtime.store, thread, task)
+    terminal = task is not None and task.status in SESSION_TASK_TERMINAL_STATUSES
+    reason = "legacy_business_result_preserved" if terminal else "legacy_business_effect_unknown"
+    handled = report_task_result(runtime.agent, task) if terminal else True
+    return BackgroundMainAgentReport(
+        thread_id=thread.thread_id, task_id=request.task_id, reason=request.reason,
+        response="", route_channel="internal", route_target="", created_at=time.time(),
+        delivery_status="suppressed", delivery_reason=reason, wake_handled=handled,
+        task_status=task.status if task is not None else "",
+    )
+
+
 def _refuse_plugin_session_task(runtime, thread, request):
     from .business_contracts import BusinessExecutionContext
     from .host_actor import is_plugin_business_source_thread
@@ -1110,13 +1136,12 @@ class BackgroundMainAgentRuntime:
             return BackgroundMainAgentReport(thread_id=thread.thread_id, task_id=request.task_id, reason=request.reason,
                 response="", route_channel="internal", route_target="", created_at=time.time(),
                 delivery_status="suppressed", delivery_reason="task_learning_queue_only", wake_handled=True)
+        retired = _retire_business_wake(self, thread, request)
+        if retired is not None:
+            return retired
         refused = _refuse_plugin_session_task(self, thread, request) or _refuse_plugin_session_message(self, thread, request)
         if refused is not None:
             return refused
-        from .background_team_lifecycle import background_identity_allows_work
-
-        if not background_identity_allows_work(thread, existing=True):
-            raise BackgroundCapacityDeferred("background_identity_not_available")
         channel, target = _resolve_delivery_route(
             thread,
             request,
@@ -1588,12 +1613,6 @@ def _close_out_session_task_turn(
                     )
                 except Exception:  # best-effort: turn reply linkage is non-fatal metadata indexing
                     pass
-
-        try:
-            from .background_team_lifecycle import reconcile_background_identity
-            reconcile_background_identity(agent, request.thread_id)
-        except Exception:  # best-effort: background team lifecycle reconciliation is non-fatal
-            pass
 
         if identity.get("run_id") and identity.get("attempt_id"):
             from .session_tasks import (
@@ -3747,7 +3766,6 @@ def _consume_wake_signal_batch(
                     handled.add(member.wake_signal_id)
                 else:
                     attempted.discard(member.wake_signal_id)
-            _reconcile_background_lifecycle(scheduler.runtime.agent, scheduler.store, execution_signal.thread_id)
             return
         _defer_failed_wake_batch(scheduler, wake_batch, execution_signal, current)
         return
@@ -3767,7 +3785,6 @@ def _consume_wake_signal_batch(
         for member in wake_batch:
             if member.wake_signal_id not in handled:
                 scheduler._mark_signal(member, current, handled)
-    _reconcile_background_lifecycle(scheduler.runtime.agent, scheduler.store, execution_signal.thread_id)
 
 
 def _defer_failed_wake_batch(
@@ -5239,10 +5256,6 @@ class _BackgroundSchedulerTickMixin:
         self._scheduler_storage_wait = wait
         if not wait.ready(now):
             return
-        def notify():
-            if agent is not None:
-                from ..business_spaces.gap158_w6_notify import resume_notifications
-                resume_notifications(agent, now=now)
 
         from .background_delivery import bound_delivery_channels
 
@@ -5257,10 +5270,9 @@ class _BackgroundSchedulerTickMixin:
                     else:
                         self.scheduler_service.reconcile_waiting_runs(now=now)
                     self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
-                    notify()
                 else:
                     wake_ids = self.scheduler_service.prepare_tick_slice(
-                        now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
+                        now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
                     )
                     if wake_ids:
                         # 只留最近一页定位提示。执行权仍取自原唤醒、调度租约和会话车道。
@@ -6395,7 +6407,6 @@ def _background_claim_dependencies(
         bound_delivery_turn=partial(delegated_turn_id, scheduler.store),
         claim_clock=None if _EXPLICIT_BACKGROUND_CLOCK.get() else time.time,
         pending_delivery=lambda kwargs: _has_pending_canonical_delivery(scheduler.store, kwargs),
-        after_slice=partial(_reconcile_background_lifecycle, scheduler.runtime.agent, scheduler.store),
         failed_root_admission=partial(_failed_background_root_admission, scheduler.runtime.agent),
     )
 
@@ -6423,21 +6434,6 @@ def _failed_background_root_admission(agent, kwargs, eligibility):
     return failed_root_can_resume(agent, thread_id=thread_id, task_id=task_id,
                                   run_id=row["run_id"], attempt_id=eligibility["attempt_id"],
                                   agent_run_id=eligibility["agent_run_id"])
-
-
-def _reconcile_background_lifecycle(agent, store, thread_id):
-    from .background_team_lifecycle import background_identity, reconcile_background_identity
-
-    loader = getattr(getattr(store, "threads", None), "load", None)
-    if not callable(loader):
-        return
-    try:
-        thread = loader(thread_id)
-        if thread is not None and background_identity(thread) is not None:
-            reconcile_background_identity(agent, thread_id)
-    except Exception:
-        # 退休策略是附加收口。原片错误/取消与claim回执不能被盖掉；未改写身份仍留原账待核。
-        logging.getLogger(__name__).exception("后台身份收口待重试：thread_id=%s", thread_id)
 
 
 def _has_pending_canonical_delivery(store, kwargs: dict) -> bool:

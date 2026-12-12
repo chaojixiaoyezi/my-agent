@@ -1028,23 +1028,3 @@ def test_executor_numeric_denial_uses_structured_bound_without_inventing_actual_
     assert requirement in execution.result.output
     assert '在原输入上按该数值关系修正此字段' in execution.result.output
     assert '实际数值' not in execution.result.output
-
-
-def test_executor_business_native_name_length_reports_nested_field_before_write(tmp_path):
-    from agent_py_agent.agent.gateway_parts.business_api import _model_business_schema
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-
-    tool = _CountingTool()
-    tool.model_spec = ToolModelSpec('business_spaces_create', '原生业务参数边界',
-        _model_business_schema(business_action_spec('spaces.create').native_request_schema))
-    value = '合成敏感值' * 24 + '中'
-    params = {'action': 'spaces.create', 'request_id': 'synthetic-length-request',
-              'idempotency_key': 'synthetic-length-operation-0001', 'params': {'name': value}}
-    execution = _execute(tmp_path, tool, _call(tool, params))
-    assert execution.result.error_code == 'TOOL_INVALID_ARGUMENTS'
-    assert not execution.result.handler_executed and tool.executions == 0
-    assert execution.result.failure_stage == 'validation' and execution.result.effect_outcome == 'not_started'
-    assert '$.params.name' in execution.result.output
-    assert 'maxLength 要求字符串最多 120 个字符；实际 121 个字符' in execution.result.output
-    assert value not in execution.result.output
-    assert params['params']['name'] == value

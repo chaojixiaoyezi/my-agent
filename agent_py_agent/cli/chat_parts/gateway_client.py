@@ -561,7 +561,7 @@ class NetworkGatewayObserver:
                 headers[AuthMiddleware.HEADER_TOKEN] = token
         return headers
 
-    # LLM: POST统一复用原owner投影（含群metadata），严格business Envelope例外；审批/提交不能另走丢身份的旁路。
+    # LLM: POST统一复用原owner投影（含群metadata）；审批/提交不能另走丢身份的旁路。
     # 会话头、认证/禁止重定向、原超时秒数与0.1下限保持，不读G1或重试写入，也不修改调用方payload。
     # 函数用途: 执行一次有界JSON请求，所有控制和审批沿同一HTTP入口。
     def request_json(self, method, path, payload=None, *, total_deadline_seconds=None, conversation_id: str = ""):
@@ -577,7 +577,7 @@ class NetworkGatewayObserver:
         data = None
         if payload is not None:
             owner = getattr(self.agent, "owner_identity", None)
-            if method == "POST" and owner is not None and path != "/client/business":
+            if method == "POST" and owner is not None:
                 from ..chat_client_context import _with_client_identity
 
                 payload = _with_client_identity(owner, payload)

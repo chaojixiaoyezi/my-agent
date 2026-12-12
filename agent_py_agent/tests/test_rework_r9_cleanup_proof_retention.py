@@ -20,11 +20,6 @@ from agent_py_agent.agent.tooling.pty_sessions import (
     bind_cleanup_proof_consumer,
     pty_session_registry,
 )
-from agent_py_agent.tests.test_mega_background_lifecycle_controls import (
-    eventually_retired,
-    native_cancellation_case,
-    ready_index,
-)
 
 pytestmark = pytest.mark.skipif(sys.platform.startswith("win"), reason="stdlib pty is POSIX-only")
 
@@ -163,133 +158,12 @@ def _start_cancel_and_release(agent, backend, scheduler, call, task_id):
     return original
 
 
-def _retire(agent, call, view):
-    ready_index(agent.conversation_store)
-    call("background_agents.retire", {"agent_id": view["agent_id"], "disposition": "drain"},
-         expected_revision=view["revision"], idempotency_key="proof-retire")
-    return eventually_retired(agent, view["agent_id"])
 
 
-def test_cancelled_pty_exit_proof_survives_bounded_history(tmp_path, direct_spawn):
-    agent, backend, scheduler, call, task_id, view = native_cancellation_case(tmp_path)
-    store = agent.conversation_store
-    original = _start_cancel_and_release(agent, backend, scheduler, call, task_id)
-    reference = _pty_reference(store, task_id, original.session_id)
-    identity = {"pid": original.process.pid, "started_at": original.started_at,
-                "scope": {"owner_home": original.execution_scope.owner_home, "thread_id": original.execution_scope.thread_id,
-                          "root_task_id": original.execution_scope.root_task_id, "run_id": original.execution_scope.run_id,
-                          "attempt_id": original.execution_scope.attempt_id}}
-    assert reference["identity"] == identity
-    _wait(lambda: _durable_proof(store, task_id, reference) is not None, message="exit proof was not persisted")
-    proof = _durable_proof(store, task_id, reference)
-    assert proof["outcome"] == "retired" and proof["identity"] == identity
-    assert proof["termination"]["confirmed"] is True and proof["termination"]["method"] != "already_exited"
-    _wait(lambda: original.session_id not in pty_session_registry._cleanup_proofs)
-    unrelated = _churn_unrelated(tmp_path, pty._MAX_SESSION_COUNT + 1)
-    registered = _registered()
-    # 已确认持久化后原对象按默认上限正常淘汰；无关历史仍只保留最近32个。
-    assert original.session_id not in registered
-    assert sum(item.session_id in registered for item in unrelated) == pty._MAX_SESSION_COUNT
-    done = call("tasks.cancel", {"task_id": task_id, "include_descendants": True})
-    assert done["state"] == "completed", done
-    assert not store.session_tasks.require(task_id).metadata["cancellation_control"]["outstanding_refs"]
-    assert _retire(agent, call, view).metadata["background_agent"]["identity_state"] == "retired"
-    assert not (agent.home_paths.owner_home_dir / "after-cancel-result.txt").exists()
 
 
-def test_failed_checkpoint_retains_original_proof_until_normal_reconciliation(tmp_path, direct_spawn, monkeypatch):
-    agent, backend, scheduler, call, task_id, view = native_cancellation_case(tmp_path)
-    store = agent.conversation_store
-    record, failing = SessionTaskStore.record_resource_cleanup_proof, {"active": True, "calls": 0}
-
-    def unavailable_then_original(self, *args, **kwargs):
-        if failing["active"]:
-            failing["calls"] += 1
-            raise OSError("simulated proof write error")
-        return record(self, *args, **kwargs)
-
-    monkeypatch.setattr(SessionTaskStore, "record_resource_cleanup_proof", unavailable_then_original)
-    original = _start_cancel_and_release(agent, backend, scheduler, call, task_id)
-    reference = _pty_reference(store, task_id, original.session_id)
-    _wait(lambda: failing["calls"] >= 1, message="no checkpoint was attempted")
-    assert original.session_id in pty_session_registry._cleanup_proofs
-    assert _durable_proof(store, task_id, reference) is None
-    unrelated = _churn_unrelated(tmp_path, pty._MAX_SESSION_COUNT + 1)
-    registered = _registered()
-    # 未确认持久化：超过常规32条历史也保留原证明对象；它已退役，不占活跃容量；无关历史照常有界。
-    assert registered.get(original.session_id) is original and pty._source_resource_retired(original)
-    assert sum(item.session_id in registered for item in unrelated) == pty._MAX_SESSION_COUNT
-    assert not any(not pty._source_resource_retired(item) for item in registered.values())
-    failing["active"] = False
-    # 不启动新PTY、无巡检线程：身份退休的正常取消对账重试原证明检查点并收口。
-    assert _retire(agent, call, view).metadata["background_agent"]["identity_state"] == "retired"
-    proof = _durable_proof(store, task_id, reference)
-    assert proof is not None and proof["outcome"] == "retired" and proof["identity"] == reference["identity"]
-    assert original.session_id not in pty_session_registry._cleanup_proofs
-    assert not store.session_tasks.require(task_id).metadata["cancellation_control"]["outstanding_refs"]
-    pty_session_registry.sweep_idle()
-    assert original.session_id not in _registered()
 
 
-@pytest.mark.parametrize("during_popen", [False, True])
-def test_pending_start_selected_by_cancel_hands_off_exact_proof(tmp_path, direct_spawn, monkeypatch, during_popen):
-    agent, backend, scheduler, call, task_id, view = native_cancellation_case(tmp_path)
-    store = agent.conversation_store
-    owner, attr = (pty.subprocess, "Popen") if during_popen else (pty, "_sandbox_exec")
-    entered, release, holder = threading.Event(), threading.Event(), {}
-    original_call = getattr(owner, attr)
-
-    def hold(*args, **kwargs):
-        value = original_call(*args, **kwargs)
-        if threading.get_ident() == holder.get("ident"):
-            entered.set()
-            assert release.wait(15)
-        return value
-
-    def start(scope):
-        holder["ident"] = threading.get_ident()
-        return pty_session_registry.start(_SLEEP, agent.home_paths.owner_home_dir, run_scope=scope)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        future = pool.submit(scheduler.tick)
-        try:
-            assert backend.waiting.wait(15)
-            task = store.session_tasks.require(task_id)
-            authority = store.claims.load(task.target_thread_id)["runtime_authority"]
-            monkeypatch.setattr(owner, attr, hold)
-            launch = pool.submit(start, _run_scope(agent, task, authority))
-            assert entered.wait(15)
-            assert call("tasks.cancel", {"task_id": task_id, "include_descendants": True})["state"] == "pending"
-            refs = [ref for ref in store.session_tasks.require(task_id).metadata["cancellation_control"]["resource_refs"]
-                    if ref["kind"] == "pty"]
-            assert len(refs) == 1 and refs[0]["identity"] is None
-            reference = refs[0]
-            release.set()
-            with pytest.raises(ToolCancelled):
-                launch.result(timeout=15)
-        finally:
-            release.set()
-            backend.release.set()
-            future.result(timeout=15)
-    _wait(lambda: _durable_proof(store, task_id, reference) is not None, message="start proof was not persisted")
-    proof = _durable_proof(store, task_id, reference)
-    if during_popen:
-        # 出生即被取消：预留身份交接给出生会话，证明其完整树已退役。
-        born = _registered()[reference["id"]]
-        assert proof["outcome"] == "retired" and proof["identity"]["pid"] == born.process.pid
-        assert proof["termination"]["confirmed"] is True
-    else:
-        # Popen 从未返回：正面证明未启动，不靠缺行推断。
-        assert proof == {"schema": "pty_cleanup_proof.v1", "session_id": reference["id"], "outcome": "not_started",
-                         "scope": proof["scope"], "identity": None, "termination": None}
-        assert ProcessExecutionScope(**proof["scope"]).matches(ProcessExecutionScope(**reference["scope"]))
-        assert reference["id"] not in _registered()
-    _wait(lambda: reference["id"] not in pty_session_registry._cleanup_proofs)
-    _churn_unrelated(tmp_path, pty._MAX_SESSION_COUNT + 1)
-    assert reference["id"] not in _registered()
-    done = call("tasks.cancel", {"task_id": task_id, "include_descendants": True})
-    assert done["state"] == "completed", done
-    assert _retire(agent, call, view).metadata["background_agent"]["identity_state"] == "retired"
 
 
 def test_retained_proof_obligation_never_consumes_active_capacity(tmp_path, direct_spawn, monkeypatch):

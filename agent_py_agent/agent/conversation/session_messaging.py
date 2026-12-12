@@ -328,7 +328,7 @@ def _save_cancellation_control(host, binding, root_context, refs, *, descendants
 def _cancellation_closure(host, current, root_context):
     from collections import defaultdict, deque
 
-    from .background_team_lifecycle import session_task_pages
+    from .session_tasks import session_task_pages
 
     store, children = host.conversation_store, defaultdict(list)
     for items in session_task_pages(store.session_tasks):
@@ -548,9 +548,8 @@ def _cancel_selected_session_task(host, binding, root_context, *, root=False, au
 # 函数用途: 沿原存储和精确停止回执，取消单任务或完整后代范围并汇总未确认责任。
 def cancel_owned_session_task(host, task, *, include_descendants=False, authorize_task=None):
     from ..plugin_host.errors import HostAPIError
-    from .background_team_lifecycle import SessionTaskCoverageUnknown
     from .business_access import BusinessError
-    from .session_tasks import SESSION_TASK_TERMINAL_STATUSES
+    from .session_tasks import SESSION_TASK_TERMINAL_STATUSES, SessionTaskCoverageUnknown
 
     try:
         store, binding = host.conversation_store, _cancellation_binding(task)
@@ -624,60 +623,6 @@ def cancel_owned_session_task(host, task, *, include_descendants=False, authoriz
     except HostAPIError as error:
         error.outcome = "unknown"
         raise
-
-
-def queue_owned_background_message(host, *, actor, target, text, operation_key, input_kind):
-    """追加原guidance，消费后以host来源投影历史；受理回执不表示模型已消费。"""
-    from .background_team_lifecycle import background_identity_transition
-
-    with background_identity_transition(host.conversation_store, target.thread_id):
-        target = host.conversation_store.threads.require(target.thread_id)
-        return _queue_owned_background_message_locked(host, actor=actor, target=target, text=text,
-                                                      operation_key=operation_key, input_kind=input_kind)
-
-
-def _queue_owned_background_message_locked(host, *, actor, target, text, operation_key, input_kind):
-    from ..capability.config import CapabilityConfig
-    from ..capability.runtime_config_reload import capability_config_for_agent
-    from .background_team_lifecycle import background_identity, background_identity_allows_work
-    from .session_pair_rate import pair_limit_reached, record_pair_message
-
-    store = host.conversation_store
-    owner = str(host.home_paths.owner_id)
-    if actor.owner_id != owner or target.owner_id != owner or store.threads.require(actor.source_thread_id).owner_id != owner:
-        from .business_access import BusinessError
-        raise BusinessError("BUSINESS_ACCESS_DENIED", details={
-            "reason": "发送者与目标不属于当前授权用户，消息尚未入队", "retry_same_arguments": False,
-            "next_action": "在原用户会话调用 background_agents.list 选择可见目标，不要复用其它用户的目标编号"})
-    identity = background_identity(target)
-    if identity is None or identity.identity_state in {"retired", "retiring"}:
-        from .business_access import BusinessError
-        raise BusinessError("AGENT_NOT_AVAILABLE", details={
-            "field": "params.agent_id", "identity_state": identity.identity_state if identity else "missing",
-            "reason": "目标身份不接受新消息，消息尚未入队", "retry_same_arguments": False,
-            "next_action": "调用 background_agents.list 选择可用目标，或保留现有结果继续其它独立工作"})
-    key = session_message_dedupe_key(actor.source_thread_id, target.thread_id, operation_key)
-    previous = store.guidance.receipt(key)
-    config = capability_config_for_agent(host) or CapabilityConfig()
-    if previous is None and pair_limit_reached(store, actor.source_thread_id, target.thread_id, int(config.session_pair_hourly_limit or 0)):
-        from .business_access import BusinessError
-        raise BusinessError(SESSION_TASK_RATE_LIMIT, details={
-            "reason": "会话对消息配额已达上限，消息尚未入队", "retry_same_arguments": False,
-            "next_action": "等待配额窗口恢复后再发送；不要立即重复调用"})
-    store.guidance.append_once({"target_type": "thread", "target_id": target.thread_id, "message": text,
-        "sender": actor.source_thread_id, "priority": "normal", "delivery": "next_turn",
-        "metadata": {"origin_kind": SESSION_MESSAGE_ORIGIN_KIND, "origin_thread_id": actor.source_thread_id,
-                     "record_in_transcript": True, "thread_id": target.thread_id, "channel": actor.channel,
-                     "input_kind": input_kind, SESSION_MESSAGE_KEY_FIELD: key}}, dedupe_key=key)
-    if previous is None:
-        record_pair_message(store, actor.source_thread_id, target.thread_id)
-    if background_identity_allows_work(target):
-        store.wakes.raise_signal({"thread_id": target.thread_id, "reason": "session_message", "urgency": "normal",
-            "dedupe_key": key, "retain_handled": True,
-            "summary": "收到来自另一个会话的消息", "metadata": {"origin_kind": SESSION_MESSAGE_ORIGIN_KIND,
-                "origin_thread_id": actor.source_thread_id, SESSION_MESSAGE_KEY_FIELD: key}})
-    return {"request_id": operation_key, "operation_id": operation_key, "receipt_state": "accepted",
-            "target_thread_id": target.thread_id}
 
 
 def authorize_business_child(host, run_id, actor, operation):

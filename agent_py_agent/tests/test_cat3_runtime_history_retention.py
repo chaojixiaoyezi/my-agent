@@ -358,27 +358,6 @@ def test_event_pruning_protects_active_attempts_unknown_ids_and_pending_recovery
     assert conn.execute("SELECT value FROM metadata WHERE key LIKE 'event_recovery_cursor:%'").fetchone() is not None
 
 
-def test_event_boundaries_keep_autoincrement_watermark_after_all_rows_are_deleted(database):
-    from agent_py_agent.agent.conversation.business_observability import BusinessObservationService
-
-    _, _, conn = database
-    bounds = ("SELECT min(seq),COALESCE(max(seq),"
-              "(SELECT seq FROM sqlite_sequence WHERE name='runtime_events'),0) FROM runtime_events")
-    assert conn.execute(bounds).fetchone() == (None, 0)
-    assert BusinessObservationService._event_bounds(None, conn) == (None, 0)
-    _run(conn)
-    _event(conn, "one")
-    _event(conn, "two")
-    conn.commit()
-    assert retention.prune_terminal_runtime_events_step(conn, cutoff=1000, max_rows=1)["deleted_events"] == 1
-    assert conn.execute(bounds).fetchone() == (2, 2)
-    retention.prune_terminal_runtime_events_step(conn, cutoff=1000, max_rows=8)
-    assert conn.execute(bounds).fetchone() == (None, 2)
-    assert BusinessObservationService._event_bounds(None, conn) == (None, 2)
-    _event(conn, "new", created=2000)
-    conn.commit()
-    assert conn.execute(bounds).fetchone() == (3, 3)
-    assert BusinessObservationService._event_bounds(None, conn) == (3, 3)
 
 
 def test_llm_records_use_owner_cutoff_terminal_states_and_existing_time_index(database):

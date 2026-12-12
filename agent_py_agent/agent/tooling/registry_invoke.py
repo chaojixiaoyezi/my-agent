@@ -9,19 +9,13 @@ import json
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field, replace
-from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.cancellation import ToolCancelled, bind_cancellation_token
-from ..common.file_version import StaleFileVersionError
 from ..common.log_redaction import redact_sensitive_text
-from ..common.nofollow_fs import (
-    ManagedFileReadLimitExceeded,
-    read_bytes_beneath,
-)
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import register_interrupt_callback
 from ..contracts.gates.network_safety import NetworkEgressPolicy
@@ -32,12 +26,10 @@ from ..path_access_policy import (
     data_root_from_boundary,
     delegable_path_decision,
     delegation_receipt,
-    effective_owner_scope_root,
     frozen_tool_external_roots,
     in_delegation_owner_root,
     recorded_delegable_scope,
 )
-from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, OwnerQuotaUnavailable
 from .controlled_exec import ControlledExecToolRequest, execute_controlled_exec_tool
 from .models import (
     BaseTool,
@@ -625,87 +617,6 @@ def _with_effective_registry_workspace(
     if selected == Path(request.workspace_root).resolve(strict=False):
         return request
     return replace(request, workspace_root=selected)
-
-
-# LLM: Registry handlers are shared across concurrent TUI requests. Any request-scoped workspace
-# or private-network field must be applied to a shallow copy; Terminal also needs its nested
-# ShellTool copied so one request cannot mutate another request's permissions.
-# 函数用途: 为本次工具调用复制带可变权限字段的 handler，避免单 Gateway 并发串目录或私网授权。
-def land_accepted_workspace_file(registry, boundary, destination, payload: bytes | None, *,
-                                 max_bytes: int, accepted_digest: str) -> tuple[str, str, str]:
-    """经本轮普通写边界发布已核验的字节，遇到其它内容时不覆盖。
-
-    目标已存在时只按同一受保护解析结果读回并比对已采用摘要（只读 already_landed / conflict），
-    不需要暂存字节；目标缺失时才要求 payload（已核验与 accepted_digest 一致），否则返回 source_missing。
-    """
-    from ._filesystem_write import _atomic_write_bytes, _system_ledger_write_error
-    from ._persona_write_guard import _persona_approval_write_error, _persona_injection_write_error
-
-    workspace = workspace_ref_from_boundary(boundary)
-    prototype = registry.tools.get("write_file")
-    if workspace is None or prototype is None or not workspace.is_current():
-        return "scope_blocked", "", "PATH_OUTSIDE_WORKSPACE"
-    request = RegistryToolInvokeRequest(
-        tool_name="write_file", arguments={"path": str(destination)}, tools=registry.tools,
-        workspace_root=workspace.root, workspace_roots=list(workspace.roots),
-        allowed_tools=None, write_boundary=boundary, path_access_mode=registry.path_access_mode,
-        path_dangerous_roots=registry.path_dangerous_roots,
-        owner_scope_root=effective_owner_scope_root(write_boundary=boundary, registry_scope=registry.owner_scope_root),
-    )
-    refusal = frozen_tool_path_refusal("write_file", request.arguments, boundary, workspace.root, request.owner_scope_root)
-    if refusal:
-        return "scope_blocked", "", str(refusal["code"])
-    request = _delegable_tool_boundary(request)
-    roots = _workspace_roots_for_invocation(request)
-    if error := _write_boundary_denied(request, request.arguments, roots):
-        return "scope_blocked", "", error.error_code
-    tool = _request_local_tool_for_invocation(prototype, request=request, workspace_roots=roots)
-    try:
-        target = tool.resolve_write_path(destination)
-        root = next((item for item in (workspace.root, *workspace.roots)
-                     if target != item and target.is_relative_to(item)), None)
-        if root is None or workspace.identity_for(root) is None or Path(destination) != target:
-            return "scope_blocked", "", "PATH_OUTSIDE_WORKSPACE"
-        relative = target.relative_to(root)
-    except (OSError, ValueError, RuntimeError) as error:
-        return "scope_blocked", "", getattr(error, "access_code", "") or "WRITE_FORBIDDEN"
-    try:
-        present = read_bytes_beneath(root, relative.parts, max_bytes=max_bytes)
-        if present is None:
-            if payload is None:
-                return "source_missing", "", ""
-            if _system_ledger_write_error(target):
-                return "scope_blocked", "", "WRITE_FORBIDDEN"
-            if _persona_approval_write_error(target, tool.protected_persona_root):
-                return "scope_blocked", "", "PERSONA_WRITE_REQUIRES_TOOL"
-            if _persona_injection_write_error(target, payload.decode("utf-8", errors="replace")):
-                return "scope_blocked", "", "PERSONA_INJECTION_BLOCKED"
-            try:
-                with tool.quota_changes([OwnerQuotaChange(target, len(payload))]):
-                    if workspace.identity_for(root) is None or target.resolve(strict=False) != target:
-                        return "scope_blocked", "", "PATH_OUTSIDE_WORKSPACE"
-                    _atomic_write_bytes(target, payload, create_only=True, expected_version="absent")
-            except (FileExistsError, StaleFileVersionError):
-                return _existing_workspace_file(root, relative.parts, accepted_digest, max_bytes=max_bytes)
-            actual = read_bytes_beneath(root, relative.parts, max_bytes=max_bytes)
-            if actual == payload:
-                return "landed", sha256(payload).hexdigest(), ""
-            return "conflict", sha256(actual).hexdigest() if actual is not None else "", ""
-        present_digest = sha256(present).hexdigest()
-        return ("already_landed" if present_digest == accepted_digest else "conflict"), present_digest, ""
-    except ManagedFileReadLimitExceeded:
-        return "conflict", "", ""
-    except (OwnerQuotaExceeded, OwnerQuotaUnavailable, OSError, ValueError, RuntimeError) as error:
-        return "landing_unverified", "", type(error).__name__
-
-
-def _existing_workspace_file(root: Path, parts: tuple[str, ...], accepted_digest: str, *,
-                             max_bytes: int) -> tuple[str, str, str]:
-    content = read_bytes_beneath(root, parts, max_bytes=max_bytes)
-    if content is None:
-        return "landing_unverified", "", "FileNotFoundError"
-    digest = sha256(content).hexdigest()
-    return ("already_landed" if digest == accepted_digest else "conflict"), digest, ""
 
 
 def _request_local_tool_for_invocation(

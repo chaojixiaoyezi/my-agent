@@ -15,7 +15,6 @@ import pytest
 
 from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.conversation import message_scan
-from agent_py_agent.agent.conversation.background_agents import BackgroundAgentListIndex
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
 from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import request_context
@@ -251,25 +250,6 @@ def test_o6a_symlink_escape_is_still_blocked(tmp_path):
 
 # ---- O7a：后台代理列表索引只解析一次根 ----
 
-def test_o7a_background_index_resolves_root_once_with_unchanged_scope(tmp_path, monkeypatch):
-    root = tmp_path / "threads"
-    root.mkdir()
-    canonical = root.resolve()
-    original = Path.resolve
-    calls = []
-
-    # 函数用途: 只统计对索引根本身的解析。
-    def counted(self, strict=False):
-        if self == root:
-            calls.append(1)
-        return original(self, strict=strict)
-
-    monkeypatch.setattr(Path, "resolve", counted)
-    background = BackgroundAgentListIndex(root, reader=lambda path: ({}, None))
-    assert len(calls) == 1
-    assert background.scope == hashlib.sha256(f"{canonical}:background_agents_v2".encode()).hexdigest()[:24]
-    plain = SessionListIndex(root, kind="thread", reader=lambda path: ({}, None))
-    assert plain.scope == hashlib.sha256(f"{canonical}:thread".encode()).hexdigest()[:24]
 
 
 # ---- O11：历史修复车道按精确到期声明空载 ----

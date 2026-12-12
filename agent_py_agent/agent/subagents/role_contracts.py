@@ -107,17 +107,15 @@ def _allowed_tools_for_role(
 ) -> list[str] | None:
     if tools is not None:
         from ..tooling.registry_auth import CATALOG_ONLY_TOOL_GRANT
-        from ..tooling.versioned_input_decoder import retired_tool_aliases
 
         explicit = [str(item) for item in _list_value(tools) if item not in (None, "")]
         raw_active = active_model_subagent_tools(explicit)
-        aliases = retired_tool_aliases()
         bare_set: set[str] = set()
         for entry in raw_active:
             if entry in {"list_tools", CATALOG_ONLY_TOOL_GRANT}:
                 bare_set.add("tool_search")
             elif ":" not in entry:
-                bare_set.add(aliases[entry][0] if entry in aliases else entry)
+                bare_set.add(entry)
         active = [
             entry
             for entry in raw_active

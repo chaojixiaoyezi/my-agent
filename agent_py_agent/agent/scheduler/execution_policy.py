@@ -18,7 +18,13 @@ from ..conversation.execution_threads import (
 )
 from ..conversation.host_actor import HostActorError, HostChannelActor, resolve_host_actor
 from ..runtime_errors import DataCorruptionError
-from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE, ScheduleValidationError
+from .schedule import (
+    RETIRED_SPACE_CODE,
+    RETIRED_SPACE_MESSAGE,
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
+    ScheduleValidationError,
+)
 
 EXECUTION_DEFAULTS = {"mode": "followup", "model_policy": "inherit", "profile_id": ""}
 
@@ -51,33 +57,15 @@ def normalize_business_context(value, owner_id):
 
 
 def capture_business_context(agent):
-    """只接受当前runner与原执行库一致的typed事实，不接模型参数或attributes。"""
-    from ..conversation.business_contracts import BusinessExecutionContext
-
+    """新计划不建立退役绑定，也不能去掉已有范围后冒充普通计划。"""
     current = getattr(agent, '_current_run_params', None)
-    context = getattr(current, 'business_context', None)
-    if context is None:
-        return None
-    repository = getattr(getattr(agent, 'subagents', None), 'runtime_db', None)
-    if type(context) is not BusinessExecutionContext or repository is None:
-        raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_INVALID', '缺少宿主原执行来源；计划尚未创建，请在原业务任务重新创建。')
-    try:
-        canonical = repository.business_context_for_execution(owner_id=agent.home_paths.owner_id,
-            run_id=getattr(current, 'run_id', ''), attempt_id=getattr(current, 'attempt_id', ''))
-    except (ValueError, TypeError) as error:
-        raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_INVALID',
-            '原执行/attempt/owner无法核实；计划尚未创建，请在原业务任务重新创建。') from error
-    if context != canonical:
-        raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_CONFLICT', '当前快照与原执行来源冲突；计划尚未创建，请核对原任务。')
-    return normalize_business_context(context.to_dict(), agent.home_paths.owner_id)
+    if getattr(current, 'business_context', None) is not None:
+        raise ScheduledBusinessContextError(RETIRED_SPACE_CODE, "业务空间已移除，计划未创建。请在普通会话确认新的计划范围。")
+    return None
 
 
 def scheduled_business_context(agent, run):
     """恢复原job/run冻结事实并复核当前权限，不能用后来的默认项目/安装版本替换。"""
-    from ..conversation.business_context import revalidate_business_context
-    from ..conversation.business_contracts import BusinessExecutionContext
-    from ..gateway_parts.business_api import local_business_context
-
     if run.get('owner') != agent.scheduler_repository.owner:
         raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_OWNER_MISMATCH', '原定时运行不属于当前owner；尚未执行，请核对原计划。')
     value = normalize_business_context(run.get('business_context'), agent.home_paths.owner_id)
@@ -86,17 +74,7 @@ def scheduled_business_context(agent, run):
         raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_CONFLICT', '计划与运行的冻结范围不一致；尚未执行，请核对原计划，禁止改用当前空间重试。')
     if value is None:
         return None
-    context = BusinessExecutionContext.from_dict(value)
-    authority, services = local_business_context(agent)
-    from ..conversation.business_access import BusinessError
-
-    try:
-        revalidate_business_context(actor=services.actor(authority), context=context)
-    except BusinessError as error:
-        raise ScheduledBusinessContextError(error.code,
-            '原计划业务范围当前不可用；本次模型和工具尚未执行，请核对原空间启用状态、项目资料与当前owner权限；'
-            '不要替换为当前空间或新版本重试。') from error
-    return context
+    raise ScheduledBusinessContextError(RETIRED_SPACE_CODE, RETIRED_SPACE_MESSAGE)
 
 
 def verified_scheduled_business_metadata(agent, params, owner_id):
@@ -114,11 +92,11 @@ def verified_scheduled_business_metadata(agent, params, owner_id):
     if thread.owner_id != owner_id:
         raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_OWNER_MISMATCH',
             '定时执行线程不属于原owner；模型和工具尚未开始，请核对原计划执行线程。')
-    context = scheduled_business_context(agent, run)
-    if context is None or context != params.business_context:
-        raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_CONFLICT',
-            '当前执行与原定时快照不一致；模型和工具尚未开始，请核对原计划。')
-    return {'business_context': context.to_dict(), 'session_task_ref': context.task_id}
+    # 原运行有快照必拒；无快照却传入上下文也不能借用原运行身份。
+    scheduled_business_context(agent, run)
+    raise ScheduledBusinessContextError('SCHEDULER_BUSINESS_SOURCE_CONFLICT',
+        '本次定时运行未绑定旧上下文，不可补造身份；请在普通会话新建独立计划。')
+
 
 
 EXECUTION_SCHEMA = {

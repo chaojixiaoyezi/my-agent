@@ -414,13 +414,10 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                     return
             middleware.observe_loopback_request(self, route)
             if route.access_tier in {"credential", "admin"}:
-                if route.handler_module == ".business_api":
-                    rejected = _route_module(route.handler_module).reject_untrusted_business_source(self)
-                else:
-                    rejected = (
-                        openai_compat_routes.reject_untrusted(self, middleware)
-                        if compatible else require_trusted_source(self)
-                    )
+                rejected = (
+                    openai_compat_routes.reject_untrusted(self, middleware)
+                    if compatible else require_trusted_source(self)
+                )
                 if rejected:
                     return
         foreground = nullcontext()
@@ -629,9 +626,6 @@ class GatewayHTTPServer:
         auth_middleware: AuthMiddleware | None = None,
     ):
         server_params = params or GatewayHTTPServerParams(auth_middleware=auth_middleware)
-        from .business_api_v13_gap158_w1 import install_actions
-
-        install_actions()
         self.port = port
         self.paths = paths
         self.auth_middleware = server_params.auth_middleware

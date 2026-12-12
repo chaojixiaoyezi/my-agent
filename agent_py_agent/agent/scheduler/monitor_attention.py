@@ -202,6 +202,24 @@ def pause_for_missing_model(job, run, now):
     notice = _notice('model_paused', run['error_code'],
         f"监控「{monitor_name(job)}」已暂停。{reason}，本轮未完成。"
         "请回复想改用哪个模型，或等模型可用后告诉我恢复监控。", now)
+    return _pause_with_notice(job, run, now, reason, notice)
+
+
+def retired_space_monitor(run):
+    # 只认执行前写下的退役码（schedule.RETIRED_SPACE_CODE）：绑定已移除业务空间的监控每轮都会被拒，首拒即暂停。
+    return (run.get('status') == 'failed' and run.get('error_code') == 'SCHEDULER_SPACE_RETIRED'
+            and attention_tracks(run) and not run.get('cancel_initiated_by'))
+
+
+def pause_for_retired_space(job, run, now):
+    reason = '原监控绑定的业务空间已移除'
+    notice = _notice('space_paused', run['error_code'],
+        f"监控「{monitor_name(job)}」已暂停。{reason}，本轮没有执行。"
+        "如果还需要，告诉我要监控什么，我会重新安排。", now)
+    return _pause_with_notice(job, run, now, reason, notice)
+
+
+def _pause_with_notice(job, run, now, reason, notice):
     attention = dict(job.get('attention') or {})
     attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
     result = {'last_run_status': run['status'], 'last_error_code': run['error_code']}
@@ -247,7 +265,7 @@ def _bounded_notices(job, notices, now, *, merged=0):
     if not merged and len(notices) <= limit:
         return notices
     ranked = sorted(((i, row) for i, row in enumerate(notices) if row['event'] != 'notice_overflow'), key=lambda pair: (
-        pair[1]['event'] in ('pickup_delay', 'model_paused', 'script_repair'),
+        pair[1]['event'] in ('pickup_delay', 'model_paused', 'space_paused', 'script_repair'),
         pair[1]['event'] in STALL_DECISIONS or pair[1]['event'] == 'uncertain',
         bool(pair[1].get('route_receipts') or pair[1].get('attempts')), pair[0]))
     keep = {i for i, _ in ranked[-(limit - 1):]}

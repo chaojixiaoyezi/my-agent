@@ -1,4 +1,4 @@
-"""原生流池容量、线程所有权及真实HTTP移交回归。"""
+"""原生流池容量、线程所有权及真实HTTP移交回归；HTTP移交经仍由流池承载的请求事件SSE路由。"""
 from __future__ import annotations
 
 import json
@@ -12,9 +12,10 @@ import pytest
 from agent_py_agent.agent.gateway_parts.business_stream_pool import (
     BusinessStreamPool,
     NativeStreamStopped,
-    stream_services_view,
 )
 from agent_py_agent.agent.gateway_parts.request_event_hub import RequestEventHub
+
+STREAM_REQUEST = 'pool-stream-request'
 
 
 def eventually(predicate, timeout=1):
@@ -129,101 +130,12 @@ def test_close_wakes_waiting_writer_without_advancing_from_closer(pool):
     peer.close()
 
 
-def test_services_view_does_not_mutate_shared_mapping_or_object(pool):
-    ticket = pool.reserve(('alice', '/a'))
-    sentinel = object()
-    for shared in ({'wait': sentinel, 'event_signal': sentinel, 'other': sentinel},
-            SimpleNamespace(wait=sentinel, event_signal=sentinel, other=sentinel)):
-        view = stream_services_view(shared, ticket)
-        get = (lambda source, name: source[name]) if isinstance(shared, dict) else getattr
-        assert get(shared, 'wait') is sentinel and get(shared, 'event_signal') is sentinel
-        assert get(view, 'wait') == ticket.wait
-        assert get(view, 'event_signal') is None
-        assert get(view, 'other') is sentinel
-    ticket.release()
 
 
-@pytest.mark.parametrize('as_mapping', [True, False])
-def test_services_view_keeps_real_notifications_and_interrupts_wait(pool, monkeypatch, as_mapping):
-    hub = RequestEventHub(ring_events=8, topic_capacity=2, subscribers_per_topic=2, idle_seconds=1)
-    signal = hub.signal(('owner', 'alice'))
-    ticket = pool.reserve(('alice', '/a'))
-    services = {'event_signal': signal, 'wait': object()}
-    shared = services if as_mapping else SimpleNamespace(**services)
-    view = stream_services_view(shared, ticket)
-    wrapped = view['event_signal'] if as_mapping else view.event_signal
-    entered, finished = threading.Event(), threading.Event()
-    outcomes = []
-    original_wait = signal.wait
-
-    def waiting(timeout, stop):
-        assert stop is ticket.stop_event
-        entered.set()
-        return original_wait(timeout, stop)
-
-    def consume():
-        try:
-            wrapped.wait(30)
-        except NativeStreamStopped:
-            outcomes.append('stopped')
-        finally:
-            finished.set()
-
-    thread = threading.Thread(target=consume, daemon=True)
-    try:
-        assert wrapped is not signal
-        assert hub.publish(('owner', 'alice'), 'chunk', 'r', {}) == 1
-        assert wrapped.wait(0) is True
-        assert wrapped.wait(0) is False
-        monkeypatch.setattr(signal, 'wait', waiting)
-        thread.start()
-        assert entered.wait(1)
-        ticket.stop()
-        assert finished.wait(1), '通知等待必须感知本流停止，不能阻塞到心跳超时'
-        thread.join(1)
-        assert outcomes == ['stopped']
-        assert (shared['event_signal'] if as_mapping else shared.event_signal) is signal
-        assert not signal._subscription._closed
-        assert hub.publish(('owner', 'alice'), 'chunk', 'r', {}) == 2
-        assert original_wait(0) is True, '停止观察不能关闭原业务信号'
-    finally:
-        ticket.stop()
-        hub.close()
-        if thread.ident is not None:
-            thread.join(1)
-        ticket.release()
 
 
-@pytest.mark.parametrize('as_mapping', [True, False])
-def test_services_view_without_ticket_preserves_original_signal_and_wait(as_mapping):
-    signal, wait = object(), object()
-    services = {'event_signal': signal, 'wait': wait}
-    shared = services if as_mapping else SimpleNamespace(**services)
-    view = stream_services_view(shared, None)
-    get = (lambda source, name: source[name]) if as_mapping else getattr
-    assert get(view, 'event_signal') is signal
-    assert get(view, 'wait') is wait
-    assert get(shared, 'event_signal') is signal
 
 
-def test_services_view_factory_creates_independent_notification_consumers(pool):
-    hub = RequestEventHub(ring_events=8, topic_capacity=2, subscribers_per_topic=2, idle_seconds=1)
-    sentinel = object()
-    shared = SimpleNamespace(event_signal=sentinel, host=SimpleNamespace(
-        business_event_signal_factory=lambda: hub.signal(('owner', 'alice'))))
-    ticket = pool.reserve(('alice', '/a'))
-    try:
-        first = stream_services_view(shared, ticket).event_signal
-        second = stream_services_view(shared, ticket).event_signal
-        assert first is not second
-        assert hub.publish(('owner', 'alice'), 'chunk', 'r', {}) == 1
-        assert first.wait(0) is True
-        assert second.wait(0) is True, '一个流消费通知不能清掉另一条流的唤醒'
-        assert first.wait(0) is second.wait(0) is False
-        assert shared.event_signal is sentinel
-    finally:
-        hub.close()
-        ticket.release()
 
 
 def test_stopped_queued_stream_releases_and_closes_on_worker(pool):
@@ -264,10 +176,9 @@ def native(tmp_path, monkeypatch):
     )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.tests.test_mega_business_api_actions import observed_native_task
 
     monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
-    config = AgentConfig(model_backend='echo', enable_tools=False, business_spaces_enabled=True,
+    config = AgentConfig(model_backend='echo', enable_tools=False,
         memory_path='memory.jsonl')
     config.gateway_user_inflight_limit = 1
     agent = SimpleAgent(config, tmp_path / 'workspace')
@@ -277,7 +188,10 @@ def native(tmp_path, monkeypatch):
     server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
         params=GatewayHTTPServerParams(agent=agent))
     server.start()
-    observed_native_task((server, agent))
+    # 一条在途请求：事件流先发心跳帧，再由流池写者持有长连接，直到请求终态、停机或断连。
+    server.paths.processing.mkdir(parents=True, exist_ok=True)
+    (server.paths.processing / (STREAM_REQUEST + '.json')).write_text(json.dumps({
+        'id': STREAM_REQUEST, 'user_id': 'local-main', 'channel': 'chat', 'execution_attempt_id': 'attempt-a'}))
     assert server.business_stream_pool is not None
     assert server.server._lanes is not None
     try:
@@ -286,10 +200,26 @@ def native(tmp_path, monkeypatch):
         server.stop()
 
 
-def open_stream(native, request_id='open'):
-    from agent_py_agent.tests.test_mega_business_api_actions import open_native_observation
+def open_stream(native):
+    import http.client
 
-    return open_native_observation(native, {'request_id': request_id, 'filter': {}})
+    server, _agent = native
+    conn = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=20)
+    conn.request('GET', '/client/requests/' + STREAM_REQUEST + '/events',
+        headers={'X-Gateway-Token': server._local_client_credential})
+    return conn, conn.getresponse()
+
+
+def first_event(response):
+    """读完第一条SSE帧并返回事件名；真实HTTP响应先于流池移交写出这一帧。"""
+    name = None
+    for _ in range(8):
+        line = response.readline()
+        if line.startswith(b'event: '):
+            name = line[7:].strip().decode()
+        if line in (b'\n', b''):
+            return name
+    pytest.fail('没有读到完整SSE帧')
 
 
 def close_stream(conn, response):
@@ -298,8 +228,9 @@ def close_stream(conn, response):
 
 
 def test_http_open_stream_releases_single_general_worker(native, monkeypatch):
+    import http.client
+
     from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
-    from agent_py_agent.tests.test_mega_business_api_actions import background_call
 
     server, agent = native
     server.stop()
@@ -309,13 +240,18 @@ def test_http_open_stream_releases_single_general_worker(native, monkeypatch):
     conn, response = open_stream(native)
     try:
         assert response.status == 200
-        assert json.loads(response.readline())['stream_item'] == 'snapshot'
+        assert first_event(response) == 'heartbeat'
         pool = server.business_stream_pool
         eventually(lambda: pool.active_count == 1)
         eventually(lambda: server.server._request_slots._value == server.server.max_outstanding_requests)
         start = time.monotonic()
-        status, value = background_call(native, 'tasks.list')
-        assert status == 200 and value['error'] is None
+        plain = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=5)
+        try:
+            plain.request('GET', '/result/' + STREAM_REQUEST, headers={'X-Gateway-Token': server._local_client_credential})
+            pending = plain.getresponse()
+            assert pending.status == 202 and json.loads(pending.read())['status'] == 'processing'
+        finally:
+            plain.close()
         assert time.monotonic() - start < 1
         assert pool.active_count == 1
     finally:
@@ -323,39 +259,13 @@ def test_http_open_stream_releases_single_general_worker(native, monkeypatch):
     eventually(lambda: pool.active_count == 0, 2)
 
 
-def test_http_full_pool_rejects_before_stream_factory(native, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import business_event_stream
-
-    conn, response = open_stream(native)
-    assert response.status == 200
-    assert json.loads(response.readline())['stream_item'] == 'snapshot'
-    called = []
-    original = business_event_stream.stream_business_events
-
-    def factory(request, *, authenticated_context, services):
-        called.append(request)
-        return original(request, authenticated_context=authenticated_context, services=services)
-
-    monkeypatch.setattr(business_event_stream, 'stream_business_events', factory)
-    try:
-        other, busy = open_stream(native, 'full')
-        try:
-            assert busy.status == 503
-            assert json.loads(busy.read()) == {'error': {'code': 'GATEWAY_STREAM_BUSY'}}
-            assert busy.getheader('Retry-After') == '1'
-            assert busy.getheader('Connection') == 'close'
-            assert called == []
-        finally:
-            close_stream(other, busy)
-    finally:
-        close_stream(conn, response)
 
 
 def test_http_stop_ends_live_stream_within_two_seconds(native):
     server, _agent = native
     conn, response = open_stream(native)
     assert response.status == 200
-    assert json.loads(response.readline())['stream_item'] == 'snapshot'
+    assert first_event(response) == 'heartbeat'
     pool = server.business_stream_pool
     start = time.monotonic()
     try:
@@ -372,131 +282,15 @@ def test_http_disconnect_returns_reservation_within_two_seconds(native):
     server, _agent = native
     conn, response = open_stream(native)
     assert response.status == 200
-    assert json.loads(response.readline())['stream_item'] == 'snapshot'
+    assert first_event(response) == 'heartbeat'
     pool = server.business_stream_pool
     assert pool.active_count == 1
     close_stream(conn, response)
     eventually(lambda: pool.active_count == 0, 2)
 
 
-def test_http_ndjson_bytes_match_with_pool_enabled_and_disabled(native, tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import business_event_stream
-    from agent_py_agent.tests.test_business_v12_f7_observation import fixture
-    from agent_py_agent.tests.test_mega_business_stream_resume import append
-
-    # 从原typed生产者取得同一组合法帧，再通过两种真实HTTP运输逐字节比较。
-    case = fixture(tmp_path / 'frame-source')
-    typed = business_event_stream.stream_business_events({'request_id': 'parity-source',
-        'filter': {'space_id': 'space-a'}}, authenticated_context=case.actor,
-        services=SimpleNamespace(observation=case.service, wait=lambda _seconds: None))
-    source = typed.events()
-    frames = [next(source)]
-    append(case)
-    frames.append(next(source))
-    source.close()
-    assert [frame['stream_item'] for frame in frames] == ['snapshot', 'event']
-    expected = b''.join((json.dumps(event, ensure_ascii=False, allow_nan=False) + '\n').encode() for event in frames)
-    advances, closes = [], []
-
-    def factory(request, *, authenticated_context, services):
-        def events():
-            try:
-                for frame in frames:
-                    advances.append(threading.current_thread().name)
-                    yield frame
-            finally:
-                closes.append(threading.current_thread().name)
-        return SimpleNamespace(events=events)
-
-    monkeypatch.setattr(business_event_stream, 'stream_business_events', factory)
-    server, agent = native
-    results = []
-    for enabled in (True, False):
-        if not enabled:
-            server.stop()
-            agent.config.gateway_native_stream_max = 0
-            server.start()
-            assert server.business_stream_pool is None
-        conn, response = open_stream(native, 'same-request')
-        try:
-            assert response.status == 200
-            assert response.getheader('Content-Type') == 'application/x-ndjson; charset=utf-8'
-            assert response.getheader('Cache-Control') == 'no-store'
-            results.append(response.read())
-        finally:
-            close_stream(conn, response)
-        if enabled:
-            eventually(lambda: server.business_stream_pool.active_count == 0)
-    assert results == [expected, expected]
-    assert len(advances) == 4 and len(closes) == 2
-    assert advances[0].startswith('gateway-http')
-    assert advances[1].startswith('gateway-native-stream')
-    assert closes[0].startswith('gateway-native-stream')
-    assert all(name.startswith('gateway-http') for name in advances[2:] + closes[1:])
 
 
-@pytest.mark.parametrize('stage', ['factory', 'first', 'submit'])
-def test_http_failed_handoff_releases_iterator_fd_and_reservation(native, monkeypatch, stage):
-    from agent_py_agent.agent.gateway_parts import business_event_stream
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-
-    server, _agent = native
-    pool = server.business_stream_pool
-    original = business_event_stream.stream_business_events
-    closed, detached = [], []
-
-    class TrackedIterator:
-        def __init__(self, iterator):
-            self.iterator = iterator
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if stage == 'first':
-                raise HostAPIError('HOST_NOT_READY', 503)
-            return next(self.iterator)
-
-        def close(self):
-            closed.append((pool.active_count, threading.current_thread().name))
-            self.iterator.close()
-
-    def factory(request, *, authenticated_context, services):
-        assert pool.active_count == 1, '必须在构造流前预留额度'
-        if stage == 'factory':
-            raise HostAPIError('HOST_NOT_READY', 503)
-        real = original(request, authenticated_context=authenticated_context, services=services)
-        return SimpleNamespace(events=lambda: TrackedIterator(real.events()))
-
-    def fail_submit(ticket, sock, iterator, encode, check):
-        detached.append(sock)
-        raise RuntimeError('submit_unavailable')
-
-    with monkeypatch.context() as patch:
-        patch.setattr(business_event_stream, 'stream_business_events', factory)
-        if stage == 'submit':
-            patch.setattr(pool, 'submit', fail_submit)
-        conn, response = open_stream(native)
-        try:
-            if stage == 'submit':
-                assert response.status == 200
-                assert json.loads(response.read())['stream_item'] == 'snapshot'
-            else:
-                assert response.status == 503
-                assert json.loads(response.read()) == {'error': {'code': 'HOST_NOT_READY'}}
-        finally:
-            close_stream(conn, response)
-        eventually(lambda: pool.active_count == 0)
-        assert len(closed) == (0 if stage == 'factory' else 1)
-        assert all(count == 1 and name.startswith('gateway-http') for count, name in closed)
-        assert all(sock.fileno() == -1 for sock in detached)
-    conn, response = open_stream(native, 'after-failure')
-    try:
-        assert response.status == 200
-        assert json.loads(response.readline())['stream_item'] == 'snapshot'
-    finally:
-        close_stream(conn, response)
-    eventually(lambda: pool.active_count == 0, 2)
 
 
 def test_attach_after_pool_close_preserves_stop_and_handler_reservation(pool):
@@ -611,7 +405,7 @@ def test_http_socket_wrapper_failure_closes_detached_descriptor(native, monkeypa
             patch.setattr(socket, 'socket', fail_wrapper)
             conn, response = open_stream(native)
             assert response.status == 200
-            assert json.loads(response.readline())['stream_item'] == 'snapshot'
+            assert first_event(response) == 'heartbeat'
             assert response.read() == b''
             eventually(lambda: native[0].business_stream_pool.active_count == 0)
         assert len(detached) == 1
@@ -627,42 +421,6 @@ def test_http_socket_wrapper_failure_closes_detached_descriptor(native, monkeypa
                 pass
 
 
-def test_http_stop_before_first_frame_is_normal_cancellation(native, monkeypatch):
-    import http.client
-
-    from agent_py_agent.agent.gateway_parts import business_event_stream
-
-    server, _agent = native
-    entered, done = threading.Event(), threading.Event()
-    errors, reader_errors = [], []
-
-    def factory(request, *, authenticated_context, services):
-        def events():
-            entered.set()
-            services.wait(30)
-            yield {'never': 'sent'}
-        return SimpleNamespace(events=events)
-
-    def reader():
-        try:
-            conn, response = open_stream(native)
-            close_stream(conn, response)
-        except http.client.RemoteDisconnected as error:
-            reader_errors.append(error)
-        finally:
-            done.set()
-
-    monkeypatch.setattr(business_event_stream, 'stream_business_events', factory)
-    monkeypatch.setattr(server.server, 'handle_error', lambda _sock, _addr: errors.append(True))
-    thread = threading.Thread(target=reader, daemon=True)
-    thread.start()
-    assert entered.wait(1)
-    server.business_stream_pool.close()
-    assert done.wait(1)
-    thread.join(1)
-    assert errors == []
-    assert len(reader_errors) == 1
-    assert server.business_stream_pool.active_count == 0
 
 
 def test_stop_between_frames_does_not_advance_iterator_again(pool):

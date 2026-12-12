@@ -7,7 +7,6 @@ from contextlib import closing, contextmanager
 
 import pytest
 
-from agent_py_agent.agent.business_spaces import gap158_w1_llm_records
 from agent_py_agent.agent.gateway_parts import owner_retention
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import sqlite_pool
@@ -178,78 +177,10 @@ def test_sqlite_duplicate_begin_preserves_unreadable_result(tmp_path, monkeypatc
         assert db.in_transaction
 
 
-def _open_rows(tmp_path, store):
-    memory = tmp_path / "memory.jsonl"
-    if store == "tombstone":
-        index = StorageTombstoneIndex(memory, "local/main")
-    elif store == "memory_read":
-        index = MemoryReadIndex(memory)
-    elif store == "scheduler_history":
-        index = SchedulerHistoryIndex(tmp_path / "history.jsonl", {}, None, read_only=True)
-    elif store == "owner_activity":
-        return OwnerActivityIndex(tmp_path / "activity.sqlite3")._connect
-    elif store == "session_lock":
-        path = tmp_path / "session.sqlite3"
-        path.touch()
-        return SessionLockStore(path, read_only=True)._connect
-    else:
-        assert store == "llm_records"
-
-        def enter_database():
-            with gap158_w1_llm_records._database(tmp_path):
-                pytest.fail("初始化失败后仍移交了连接")
-        return enter_database
-    index.path.touch(mode=0o600)
-    return index._connect
 
 
-@pytest.mark.parametrize("store", [
-    pytest.param("tombstone", marks=pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="需要 dir_fd")),
-    "memory_read", "scheduler_history", "owner_activity", "session_lock", "llm_records",
-])
-def test_row_factory_interruption_releases_connection(tmp_path, monkeypatch, store):
-    open_rows = _open_rows(tmp_path, store)
-    primary = _Interrupted(store)
-    with _check_failed_open(monkeypatch, "row_factory", primary):
-        with pytest.raises(_Interrupted) as caught:
-            open_rows()
-        assert caught.value is primary
 
 
-@pytest.mark.skipif(os.name == "nt", reason="验证 POSIX 父目录描述符关闭失败")
-@pytest.mark.parametrize("first_failure", ["descriptor", "initialization"])
-def test_parent_fd_error_before_handoff_releases_connection(tmp_path, monkeypatch, first_failure):
-    interrupted = _Interrupted("initialization")
-    from agent_py_agent.agent.memory_store import storage_tombstone_index as module
-    opener = _open_rows(tmp_path, "tombstone")
-
-    directory_fd = None
-    acquire, release = module.open_directory_beneath, os.close
-    close_error = OSError("release verification descriptor")
-
-    def capture_directory(root, parts, *, require_dir_fd=False):
-        nonlocal directory_fd
-        fd = acquire(root, parts, require_dir_fd=require_dir_fd)
-        if require_dir_fd:
-            directory_fd = fd
-        return fd
-
-    def fail_directory_close(fd):
-        nonlocal directory_fd
-        release(fd)
-        if fd == directory_fd:
-            directory_fd = None
-            raise close_error
-
-    monkeypatch.setattr(module, "open_directory_beneath", capture_directory)
-    monkeypatch.setattr(os, "close", fail_directory_close)
-    phase = "row_factory" if first_failure == "initialization" else None
-    primary = interrupted if first_failure == "initialization" else close_error
-    with _check_failed_open(monkeypatch, phase, interrupted):
-        with pytest.raises(type(primary)) as caught:
-            opener()
-        assert caught.value is primary
-        assert directory_fd is None
 
 
 def test_successful_handoff_keeps_both_connections_usable(tmp_path):

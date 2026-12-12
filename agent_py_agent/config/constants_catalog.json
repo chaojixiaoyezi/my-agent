@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2091,
+  "count": 2018,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -490,6 +490,22 @@
       "unit": "个节点",
       "category": "上限预算",
       "description": "一次身份核对最多4096节点；宽容器不能先线性装箱再判预算。"
+    },
+    {
+      "name": "LLM_RECORDS_METADATA_MAX_BYTES",
+      "file": "agent_py_agent/agent/agent_core/model/llm_metrics.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单条模型调用元数据序列化后的字节上限。"
+    },
+    {
+      "name": "LLM_RECORDS_PRUNE_BATCH_ROWS",
+      "file": "agent_py_agent/agent/agent_core/model/llm_metrics.py",
+      "value": 500,
+      "unit": "行",
+      "category": "其它",
+      "description": "每批清理过期模型调用记录的最大行数。"
     },
     {
       "name": "_BACKGROUND_DISPATCH_HISTORY_LIMIT",
@@ -2412,430 +2428,6 @@
       "description": "看图探测最多试 2 次：一次失败可能是偶发，再多会拖慢探测；证据以成功回包为准。"
     },
     {
-      "name": "ACP_MAX_SESSIONS_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 4,
-      "unit": "个会话",
-      "category": "上限预算",
-      "description": "每个本人空间最多同时保留的外部代理桥接会话数量。"
-    },
-    {
-      "name": "ACP_PROBE_TIMEOUT_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 15,
-      "unit": "秒",
-      "category": "超时",
-      "description": "外部代理桥接探测允许的最大等待秒数。"
-    },
-    {
-      "name": "ACP_TERMINATE_GRACE_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 3.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "外部代理桥接结束时允许的正常退出宽限秒数。"
-    },
-    {
-      "name": "AGENT_PROMPT_HISTORY_MAX_PER_ROLE",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 20,
-      "unit": "个版本",
-      "category": "上限预算",
-      "description": "每个角色最多保留的提示词历史版本条数。"
-    },
-    {
-      "name": "CUSTOM_TOOLS_MAX_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 50,
-      "unit": "个工具",
-      "category": "上限预算",
-      "description": "每个本人空间最多登记的自定义工具数量。"
-    },
-    {
-      "name": "CUSTOM_TOOLS_PROBE_TIMEOUT_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 5,
-      "unit": "秒",
-      "category": "超时",
-      "description": "自定义工具探测允许的最大执行秒数。"
-    },
-    {
-      "name": "DOC_STATE_MAX_BYTES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 262144,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单份协作文档状态允许占用的最大字节数。"
-    },
-    {
-      "name": "FS_SEARCH_MAX_CONCURRENT",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2,
-      "unit": "个查询",
-      "category": "上限预算",
-      "description": "文件搜索允许同时运行的最大查询数量。"
-    },
-    {
-      "name": "FS_SEARCH_MAX_FILE_BYTES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 1048576,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "文件搜索允许读取的单文件最大字节数。"
-    },
-    {
-      "name": "FS_WATCH_IDLE_EXPIRY_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 900,
-      "unit": "秒",
-      "category": "其它",
-      "description": "文件观察订阅闲置后自动过期的秒数。"
-    },
-    {
-      "name": "FS_WATCH_MAX_ENTRIES_PER_SCAN",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 5000,
-      "unit": "个目录项",
-      "category": "上限预算",
-      "description": "文件观察每次扫描最多检查的目录条目数。"
-    },
-    {
-      "name": "FS_WATCH_MAX_OPEN_CURSORS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 64,
-      "unit": "个游标",
-      "category": "上限预算",
-      "description": "进程内同时持有的目录游标上限。"
-    },
-    {
-      "name": "FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 8,
-      "unit": "个订阅",
-      "category": "上限预算",
-      "description": "每个本人空间最多登记的文件观察订阅数量。"
-    },
-    {
-      "name": "FS_WATCH_MIN_SCAN_INTERVAL_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 1.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "文件观察两次扫描之间的最小间隔秒数。"
-    },
-    {
-      "name": "LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 16,
-      "unit": "tokens",
-      "category": "上限预算",
-      "description": "模型网关诊断调用最多生成的输出令牌数。"
-    },
-    {
-      "name": "LLM_RECORDS_AGGREGATE_DEFAULT_WINDOW_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 604800,
-      "unit": "秒",
-      "category": "其它",
-      "description": "模型调用聚合查询默认覆盖的时间窗口秒数。"
-    },
-    {
-      "name": "LLM_RECORDS_AGGREGATE_MAX_MODELS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 200,
-      "unit": "个模型",
-      "category": "上限预算",
-      "description": "一次模型调用聚合查询最多返回的模型数量。"
-    },
-    {
-      "name": "LLM_RECORDS_AGGREGATE_MAX_WINDOW_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2678400,
-      "unit": "秒",
-      "category": "上限预算",
-      "description": "模型调用聚合查询允许的最大时间窗口秒数。"
-    },
-    {
-      "name": "LLM_RECORDS_METADATA_MAX_BYTES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 4096,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单条模型调用元数据允许保存的最大字节数。"
-    },
-    {
-      "name": "LLM_RECORDS_PRUNE_BATCH_ROWS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 500,
-      "unit": "行",
-      "category": "其它",
-      "description": "模型调用记录每批最多清理的旧记录行数。"
-    },
-    {
-      "name": "NOTIFY_CHANNELS_MAX_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 50,
-      "unit": "个渠道",
-      "category": "上限预算",
-      "description": "每个本人空间最多配置的通知渠道数量。"
-    },
-    {
-      "name": "NOTIFY_DRAIN_BATCH",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 20,
-      "unit": "条",
-      "category": "其它",
-      "description": "通知投递队列每批最多领取的条目数。"
-    },
-    {
-      "name": "NOTIFY_WORKERS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2,
-      "unit": "个线程",
-      "category": "其它",
-      "description": "通知投递执行器共享的工作线程数量。"
-    },
-    {
-      "name": "OPENAI_COMPAT_MAX_MESSAGES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 512,
-      "unit": "条消息",
-      "category": "上限预算",
-      "description": "单次兼容模型请求允许包含的最大消息条数。"
-    },
-    {
-      "name": "OPENAI_COMPAT_STREAM_CHUNK_CHARS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2048,
-      "unit": "字符",
-      "category": "其它",
-      "description": "兼容模型流式输出每片最多承载的字符数。"
-    },
-    {
-      "name": "OPS_UPDATE_LOG_RING",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2000,
-      "unit": "条",
-      "category": "其它",
-      "description": "单次运维更新最多保留的诊断日志条数。"
-    },
-    {
-      "name": "POLICY_HISTORY_MAX_SEGMENTS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 8,
-      "unit": "个分段",
-      "category": "上限预算",
-      "description": "策略历史日志最多保留的分段数量。"
-    },
-    {
-      "name": "POLICY_HISTORY_SCAN_MAX_RECORDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 5000,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "策略历史单次查询最多读取的记录条数。"
-    },
-    {
-      "name": "POLICY_HISTORY_SEGMENT_BYTES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 4194304,
-      "unit": "字节",
-      "category": "其它",
-      "description": "策略历史日志每个分段允许占用的最大字节数。"
-    },
-    {
-      "name": "POLICY_JUDGE_WORKERS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2,
-      "unit": "个线程",
-      "category": "其它",
-      "description": "策略判断任务共享的工作线程数量。"
-    },
-    {
-      "name": "POLICY_PENDING_MAX_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 200,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "每个本人空间最多保留的待审批条目数。"
-    },
-    {
-      "name": "POLICY_RULES_MAX_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 500,
-      "unit": "条规则",
-      "category": "上限预算",
-      "description": "每个本人空间最多保存的策略规则条数。"
-    },
-    {
-      "name": "POLICY_TASK_SUMMARY_SCAN_RECORDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2000,
-      "unit": "条",
-      "category": "其它",
-      "description": "策略任务摘要单次最多读取的历史记录条数。"
-    },
-    {
-      "name": "PRESENCE_MAX_MEMBERS_PER_DOC",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 50,
-      "unit": "个成员",
-      "category": "上限预算",
-      "description": "单个文档最多保留的在线成员数量。"
-    },
-    {
-      "name": "PRESENCE_TTL_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 30,
-      "unit": "秒",
-      "category": "其它",
-      "description": "文档成员在线状态的有效秒数。"
-    },
-    {
-      "name": "PROMPT_TRIGGERS_MAX_PER_ROLE",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 32,
-      "unit": "条规则",
-      "category": "上限预算",
-      "description": "每个角色最多登记的提示词触发规则条数。"
-    },
-    {
-      "name": "SCM_GIT_TIMEOUT_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 15,
-      "unit": "秒",
-      "category": "超时",
-      "description": "版本库命令执行允许的最大等待秒数。"
-    },
-    {
-      "name": "SCM_MAX_LOG_ENTRIES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 50,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "版本库历史查询最多返回的提交条数。"
-    },
-    {
-      "name": "SCM_MAX_PATHS_PER_ACTION",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 200,
-      "unit": "条路径",
-      "category": "上限预算",
-      "description": "单次版本库操作最多提交的路径条数。"
-    },
-    {
-      "name": "SCM_MAX_SUBSCRIPTIONS_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 8,
-      "unit": "个订阅",
-      "category": "上限预算",
-      "description": "每个本人空间最多登记的版本库观察订阅数量。"
-    },
-    {
-      "name": "SCM_MIN_REFRESH_INTERVAL_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 1.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "版本库观察两次刷新之间的最小间隔秒数。"
-    },
-    {
-      "name": "SCOPE_RULES_MAX_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 500,
-      "unit": "条规则",
-      "category": "上限预算",
-      "description": "每个本人空间最多保存的目标范围规则条数。"
-    },
-    {
-      "name": "SCOPE_TASK_RULES_MAX_PER_TASK",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 100,
-      "unit": "条规则",
-      "category": "上限预算",
-      "description": "单个任务最多叠加的目标范围规则条数。"
-    },
-    {
-      "name": "SIDE_QUESTIONS_MAX_CONCURRENT_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 2,
-      "unit": "个问题",
-      "category": "上限预算",
-      "description": "每个本人空间最多同时执行的旁问数量。"
-    },
-    {
-      "name": "SIDE_QUESTIONS_MAX_PER_CONVERSATION",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 50,
-      "unit": "个问题",
-      "category": "上限预算",
-      "description": "单个会话最多创建的旁问数量。"
-    },
-    {
-      "name": "SIDE_QUESTION_CONTEXT_MAX_CHARS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 120000,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "旁问上下文最多携带的字符数。"
-    },
-    {
-      "name": "SIDE_QUESTION_CONTEXT_MAX_MESSAGES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 40,
-      "unit": "条消息",
-      "category": "上限预算",
-      "description": "旁问最多携带的原会话上下文消息条数。"
-    },
-    {
-      "name": "SIDE_QUESTION_WORKERS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 4,
-      "unit": "个线程",
-      "category": "其它",
-      "description": "旁问执行器最多使用的工作线程数量。"
-    },
-    {
-      "name": "SKILL_PACKAGE_FILE_MAX_BYTES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 1048576,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "技能归档中单个文件允许的最大字节数。"
-    },
-    {
-      "name": "SKILL_ZIP_MAX_COMPRESSION_RATIO",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 100,
-      "unit": "倍",
-      "category": "比例阈值",
-      "description": "技能归档条目允许的最大解压大小与压缩大小倍数。"
-    },
-    {
-      "name": "WEB_TERMINAL_GRANT_TTL_SECONDS",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 120,
-      "unit": "秒",
-      "category": "其它",
-      "description": "浏览器终端访问授权的有效秒数。"
-    },
-    {
-      "name": "WEB_TERMINAL_MAX_SESSIONS_PER_OWNER",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 4,
-      "unit": "个会话",
-      "category": "上限预算",
-      "description": "每个本人空间最多同时保留的浏览器终端会话数量。"
-    },
-    {
-      "name": "WEB_TERMINAL_READ_MAX_BYTES",
-      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
-      "value": 65536,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "浏览器终端单次读取最多返回的字节数。"
-    },
-    {
       "name": "AGENTS_CONTROL_MAX_BYTES",
       "file": "agent_py_agent/agent/capability/agents_source_files.py",
       "value": 524288,
@@ -2866,14 +2458,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "常量用途: 用户确认原AGENTS写预览的有效期（秒）；过期只能重新预览，不沿旧预览签权。"
-    },
-    {
-      "name": "BUSINESS_CAPABILITY_QUERY_MAX_CHARS",
-      "file": "agent_py_agent/agent/capability/business_capabilities.py",
-      "value": 8000,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "能力查询接受的最大字符数，已授权候选沿同一查询截取边界排序。"
     },
     {
       "name": "_MAX_ATTACHMENT_COUNT",
@@ -3306,6 +2890,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "USER 画像更新限流的统计窗口秒数，窗口内最多写 3 次。"
+    },
+    {
+      "name": "CAPABILITY_RECOMMENDATION_MAX_QUERY_CHARS",
+      "file": "agent_py_agent/agent/capability/router.py",
+      "value": 8000,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": "类用途: 为模型检索可用能力，渲染预算索引、选中短卡和包级动态建议，不读取私有资源。"
     },
     {
       "name": "_APPROX_BYTES_PER_TOKEN",
@@ -4796,22 +4388,6 @@
       "description": "用户需要理解、却又几乎不会调的旋钮。"
     },
     {
-      "name": "_LEASE_SECONDS",
-      "file": "agent_py_agent/agent/conversation/background_approval_views.py",
-      "value": 30,
-      "unit": "秒",
-      "category": "其它",
-      "description": "显式后台会话接收兴趣有效 30 秒；失联、过期或未来时戳不作为审批接收者。"
-    },
-    {
-      "name": "_MAX_VIEW_COUNT",
-      "file": "agent_py_agent/agent/conversation/background_approval_views.py",
-      "value": 8,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "同一个规范后台线程最多同时保留 8 个独立界面席位，防并行窗口兴趣无限增长。"
-    },
-    {
       "name": "BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT",
       "file": "agent_py_agent/agent/conversation/background_context.py",
       "value": 20,
@@ -4826,54 +4402,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT 也被 runtime.py 的唤醒合批选择读取，只在这里定义。"
-    },
-    {
-      "name": "_IDLE_ACTIVITY_PAGE_MAX_ENTRIES",
-      "file": "agent_py_agent/agent/conversation/background_idle_evidence.py",
-      "value": 16,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "限制一页任务、运行或旧目录的核验条目数，未追平前保留原身份。"
-    },
-    {
-      "name": "_IDLE_POLICY_CACHE_MAX_OWNER_COUNT",
-      "file": "agent_py_agent/agent/conversation/background_idle_maintenance.py",
-      "value": 16,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "每份只保存当前 owner 的有限策略来源。已在分页的证明不被新 owner 挤出。"
-    },
-    {
-      "name": "_IDLE_RETIREMENT_CANDIDATE_PAGE_MAX_ENTRIES",
-      "file": "agent_py_agent/agent/conversation/background_idle_maintenance.py",
-      "value": 8,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "限制一次候选定位的页长，维护按原游标继续处理后页。"
-    },
-    {
-      "name": "_IDLE_POLICY_PAGE_MAX_BYTES",
-      "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
-      "value": 262144,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "限制单次策略原文读取及发表日志核验的字节数，超额时保留原身份。"
-    },
-    {
-      "name": "_IDLE_POLICY_PAGE_MAX_RECORDS",
-      "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
-      "value": 32,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "限制单次 JSON 扫描或关系校验消耗的记录数，剩余工作在下一拍接续。"
-    },
-    {
-      "name": "_IDLE_POLICY_SOURCE_CACHE_MAX_SOURCES",
-      "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
-      "value": 3,
-      "unit": "个来源",
-      "category": "上限预算",
-      "description": "同一 owner 只保留调度、业务名册和监控策略三份来源的续点。"
     },
     {
       "name": "_CACHE_RECHECK_SECONDS",
@@ -4988,22 +4516,6 @@
       "description": "交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。"
     },
     {
-      "name": "_SUPPLY_NOTICE_AFTER_SECONDS",
-      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
-      "value": 1800,
-      "unit": "秒",
-      "category": "其它",
-      "description": "从本轮首次失败起，达到连续失败次数且满半小时才提醒。"
-    },
-    {
-      "name": "_SUPPLY_NOTICE_FAILURE_COUNT",
-      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
-      "value": 6,
-      "unit": "个",
-      "category": "其它",
-      "description": "提醒前同一会话至少连续遇到多少次临时供应故障。"
-    },
-    {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",
       "file": "agent_py_agent/agent/conversation/background_transcript.py",
       "value": 256,
@@ -5074,54 +4586,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "机器人会话持久状态最多读取的字节数，超限不采用不完整状态。"
-    },
-    {
-      "name": "_RESULT_REGISTRY_MAX_BYTES",
-      "file": "agent_py_agent/agent/conversation/business_observability.py",
-      "value": 262144,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "状态页只核验既有引用；单个登记簿最多读取 256 KiB，超限保留引用并报告部分覆盖。"
-    },
-    {
-      "name": "_RESULT_REGISTRY_MAX_DIAGNOSTICS_COUNT",
-      "file": "agent_py_agent/agent/conversation/business_observability.py",
-      "value": 8,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "单个登记簿读取单次最多收集的坏行诊断条数。"
-    },
-    {
-      "name": "_RESULT_REGISTRY_MAX_ROWS",
-      "file": "agent_py_agent/agent/conversation/business_observability.py",
-      "value": 1024,
-      "unit": "行",
-      "category": "上限预算",
-      "description": "解析对象与坏行诊断也限额，不能只限制raw字节后再生成成千上万错误对象。"
-    },
-    {
-      "name": "_RESULT_REGISTRY_TOTAL_MAX_BYTES",
-      "file": "agent_py_agent/agent/conversation/business_observability.py",
-      "value": 4194304,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "同一观察请求的所有任务共享 4 MiB（包括超限检测的一个字节），避免大页读放大。"
-    },
-    {
-      "name": "_RESULT_REGISTRY_TOTAL_MAX_DIAGNOSTICS_COUNT",
-      "file": "agent_py_agent/agent/conversation/business_observability.py",
-      "value": 32,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "同一观察请求跨所有任务共享的坏行诊断总条数上限。"
-    },
-    {
-      "name": "_RESULT_REGISTRY_TOTAL_MAX_ROWS",
-      "file": "agent_py_agent/agent/conversation/business_observability.py",
-      "value": 16384,
-      "unit": "行",
-      "category": "上限预算",
-      "description": "同一观察请求跨所有任务共享的登记行读取总上限。"
     },
     {
       "name": "SELECTION_RESULT_MAX_BYTES",
@@ -5402,14 +4866,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "工具引用清单最多保留 24 条：限制 compact 引用体积。"
-    },
-    {
-      "name": "CONTROL_RETRY_WINDOW_SECONDS",
-      "file": "agent_py_agent/agent/conversation/control_commands.py",
-      "value": 120.0,
-      "unit": "秒",
-      "category": "重试",
-      "description": "普通终端明确拒收后的总重试期限，与网关原窗口切换的恢复期限一致。"
     },
     {
       "name": "_SETTING_VALUE_MAX_CHARS",
@@ -6308,6 +5764,54 @@
       "description": "窗口长度（秒）：一小时，与配置键 session_pair_hourly_limit 的语义一致。"
     },
     {
+      "name": "_RESULT_REGISTRY_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/session_task_report.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "状态页只核验既有引用；单个登记簿最多读取 256 KiB，超限保留引用并报告部分覆盖。"
+    },
+    {
+      "name": "_RESULT_REGISTRY_MAX_DIAGNOSTICS_COUNT",
+      "file": "agent_py_agent/agent/conversation/session_task_report.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单个登记簿读取单次最多收集的坏行诊断条数。"
+    },
+    {
+      "name": "_RESULT_REGISTRY_MAX_ROWS",
+      "file": "agent_py_agent/agent/conversation/session_task_report.py",
+      "value": 1024,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "解析对象与坏行诊断也限额，不能只限制raw字节后再生成成千上万错误对象。"
+    },
+    {
+      "name": "_RESULT_REGISTRY_TOTAL_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/session_task_report.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "同一观察请求的所有任务共享 4 MiB（包括超限检测的一个字节），避免大页读放大。"
+    },
+    {
+      "name": "_RESULT_REGISTRY_TOTAL_MAX_DIAGNOSTICS_COUNT",
+      "file": "agent_py_agent/agent/conversation/session_task_report.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "同一观察请求跨所有任务共享的坏行诊断总条数上限。"
+    },
+    {
+      "name": "_RESULT_REGISTRY_TOTAL_MAX_ROWS",
+      "file": "agent_py_agent/agent/conversation/session_task_report.py",
+      "value": 16384,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "同一观察请求跨所有任务共享的登记行读取总上限。"
+    },
+    {
       "name": "SESSION_TASK_PAYLOAD_RETENTION_DAYS",
       "file": "agent_py_agent/agent/conversation/session_task_retention.py",
       "value": 30,
@@ -6636,22 +6140,6 @@
       "description": "唤醒信号模型进程内缓存的最大条目数。"
     },
     {
-      "name": "_CONTENT_BYTES",
-      "file": "agent_py_agent/agent/conversation/task_artifact_observation.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "其它",
-      "description": "交互观察一次能读回并校验的最大产物字节数。"
-    },
-    {
-      "name": "_REGISTRY_BYTES",
-      "file": "agent_py_agent/agent/conversation/task_artifact_observation.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "其它",
-      "description": "验证原任务产物登记时读取的最大登记簿字节数。"
-    },
-    {
       "name": "PAGE_SIZE",
       "file": "agent_py_agent/agent/conversation/task_history.py",
       "value": 128,
@@ -6956,148 +6444,28 @@
       "description": "资源报告轮询间隔 0.1 秒：接近实时又不过度占 CPU。"
     },
     {
-      "name": "_BUSINESS_VIEW_REFRESH_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/business_api.py",
-      "value": 2.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "名册读视图快照的最长复用秒数；线程/任务/认领/引导目录 stamp 变化会更早触发刷新。"
-    },
-    {
-      "name": "_LIST_CONTROL_RESERVED_WORKERS_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/business_api.py",
-      "value": 2,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "名册读取合计永不占用的通用 HTTP 工人数：小工人池下也给暂停/恢复/退役等业务控制动作留出工人。"
-    },
-    {
-      "name": "_LIST_METHOD_CONCURRENCY_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/business_api.py",
-      "value": 4,
-      "unit": "个",
-      "category": "其它",
-      "description": "名册类只读方法各自同时执行的上限：60-TUI 实测 background_agents.list 占住 121/128 个 HTTP 工人。"
-    },
-    {
-      "name": "_LIST_METHOD_OWNER_CONCURRENCY_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/business_api.py",
-      "value": 2,
-      "unit": "个",
-      "category": "其它",
-      "description": "同一 owner 在单个名册方法上最多同时占用的席位数：一个 owner 不能独占方法的全部席位（HC-10 修法4：每 owner 至多 1–2 席）。"
-    },
-    {
-      "name": "_LIST_METHOD_RETRY_AFTER_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/business_api.py",
-      "value": 2,
-      "unit": "秒",
-      "category": "重试",
-      "description": "名册方法满额时 503 响应建议客户端等待的秒数（Retry-After）。"
-    },
-    {
-      "name": "BLOCK_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_artifact_pages.py",
-      "value": 65536,
-      "unit": "字节",
-      "category": "其它",
-      "description": "业务资产分页哈希校验的固定分块字节大小（64 KiB）。"
-    },
-    {
-      "name": "MAX_CONTENT_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_artifact_pages.py",
-      "value": 67108864,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单版业务资产允许核验并按页读取的最大总字节数（64 MiB）。"
-    },
-    {
-      "name": "UPLOAD_MAX_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_artifacts_http.py",
-      "value": 16777216,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": ""
-    },
-    {
-      "name": "_UPLOAD_PRECHECK_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_artifacts_http.py",
-      "value": 524288,
-      "unit": "字节",
-      "category": "其它",
-      "description": "写入前只推进一小段旧账，使繁忙 owner 的密集短行也能在 ORI 事务期限内落下续作水位。"
-    },
-    {
-      "name": "_ASSET_PROOF_LIMIT_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/business_asset_read.py",
-      "value": 16,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "进程内分块完整性证明 LRU 缓存最多保留的条目数。"
-    },
-    {
-      "name": "_ASSET_READ_MAX_PAGE_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_asset_read.py",
-      "value": 65536,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单次资产正文分页读取接口允许请求的最大页字节数（64 KiB）。"
-    },
-    {
-      "name": "_ASSET_REGISTRY_READ_BYTE_BUDGET",
-      "file": "agent_py_agent/agent/gateway_parts/business_asset_read.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "资产分页首次定位登记记录时允许扫描的最大字节预算（2 MiB）。"
-    },
-    {
-      "name": "_PROOF_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_asset_read.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "其它",
-      "description": "进程内分块完整性证明 LRU 缓存占用的最大内存字节上限（2 MiB）。"
-    },
-    {
-      "name": "BUSINESS_STREAM_PAGE_READ_ATTEMPT_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/business_event_stream.py",
-      "value": 3,
-      "unit": "个",
-      "category": "重试",
-      "description": "每页首次读取和两次短暂退避。队列和游标只在成功读页后推进。"
-    },
-    {
-      "name": "_MAX_RECORD_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_upload_registry.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单条上传登记 JSONL 记录允许读取并解析的最大字节数（2 MiB）。"
-    },
-    {
-      "name": "_UPLOAD_REGISTRY_HEAD_MAX_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/business_upload_registry.py",
-      "value": 1024,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "原子上传登记提交头允许读取及预留的字节上限。"
-    },
-    {
-      "name": "_UPLOAD_REGISTRY_STEPS_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/business_upload_registry.py",
-      "value": 4,
-      "unit": "个",
-      "category": "其它",
-      "description": "单次上传登记核验请求默认向前推进读取的分步上限次数。"
-    },
-    {
       "name": "_HEARTBEAT_STALE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/channel_health.py",
       "value": 30.0,
       "unit": "秒",
       "category": "其它",
       "description": "心跳超过 30 秒未更新判为失联：比心跳周期宽裕，容忍瞬时抖动。"
+    },
+    {
+      "name": "SESSION_LIST_DEFAULT_ROWS",
+      "file": "agent_py_agent/agent/gateway_parts/client_session_list.py",
+      "value": 50,
+      "unit": "行",
+      "category": "其它",
+      "description": "客户端会话列表每页默认行数。"
+    },
+    {
+      "name": "SESSION_LIST_MAX_ROWS",
+      "file": "agent_py_agent/agent/gateway_parts/client_session_list.py",
+      "value": 100,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "客户端会话列表每页返回行数上限。"
     },
     {
       "name": "_HEARTBEAT_SECONDS",
@@ -7122,22 +6490,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单条命令帧最大 4 MiB：足够承载大工具输出，又防止无界消息撑爆内存。"
-    },
-    {
-      "name": "_CONTROL_FULL_AUDIT_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
-      "value": 3600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "即使目录一直静置也重新核验所有控制回执的间隔。"
-    },
-    {
-      "name": "_CONTROL_RECHECK_LIMIT",
-      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
-      "value": 128,
-      "unit": "",
-      "category": "上限预算",
-      "description": "每根可单独复核的控制回执数量上限，超出时保留完整扫描。"
     },
     {
       "name": "_CONTROL_RETENTION_MAX_CURSORS",
@@ -7393,7 +6745,7 @@
       "value": 10.0,
       "unit": "秒",
       "category": "其它",
-      "description": "普通请求从入车道计时。停止票据保留原有界队列席位，处理器的取锁预算在出队时开始。"
+      "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
     },
     {
       "name": "PARKED_CLOSE_JOIN_SECONDS",
@@ -7532,11 +6884,11 @@
       "description": "本轮无法确认入队票据状态时重新检查前的等待时间。"
     },
     {
-      "name": "_RETURN_ROOTS_LIMIT",
+      "name": "_RETURN_ROOTS_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
       "value": 8,
-      "unit": "",
-      "category": "上限预算",
+      "unit": "个",
+      "category": "其它",
       "description": "同一进程短期保留归还提示的 Gateway 根数上限。"
     },
     {
@@ -7666,6 +7018,30 @@
       "unit": "个",
       "category": "上限预算",
       "description": "单页策略及审计最多 100 条，防止管理请求无限扩大读取范围。"
+    },
+    {
+      "name": "LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS",
+      "file": "agent_py_agent/agent/gateway_parts/openai_compat_routes.py",
+      "value": 16,
+      "unit": "tokens",
+      "category": "上限预算",
+      "description": "模型网关连通性探测允许的最大输出 token 数。"
+    },
+    {
+      "name": "OPENAI_COMPAT_MAX_MESSAGES",
+      "file": "agent_py_agent/agent/gateway_parts/openai_compat_routes.py",
+      "value": 512,
+      "unit": "条消息",
+      "category": "上限预算",
+      "description": "兼容接口单次请求允许携带的消息条数上限。"
+    },
+    {
+      "name": "OPENAI_COMPAT_STREAM_CHUNK_CHARS",
+      "file": "agent_py_agent/agent/gateway_parts/openai_compat_routes.py",
+      "value": 2048,
+      "unit": "字符",
+      "category": "其它",
+      "description": "兼容接口单个流式分块包含的字符数上限。"
     },
     {
       "name": "OWNER_MEMORY_PRESSURE_IDLE_SECONDS",
@@ -8042,14 +7418,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "SQLite 收尾时终态投影索引允许保留的日志大小。"
-    },
-    {
-      "name": "_RECOVERY_FULL_AUDIT_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
-      "value": 3600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "目录即使静置也必须重新开始完整发现的最长间隔。"
     },
     {
       "name": "MAX_PUSH_BYTES",
@@ -11284,22 +10652,6 @@
       "description": "列表行里描述与简介最多带的字符数；全文用 assets.get。"
     },
     {
-      "name": "BUSINESS_LIST_DEFAULT_ROWS",
-      "file": "agent_py_agent/agent/plugin_host/business_action_specs.py",
-      "value": 50,
-      "unit": "行",
-      "category": "其它",
-      "description": "业务列表省略 limit 时使用的行数；与旧任务目录独立，不能改变旧 schema。"
-    },
-    {
-      "name": "BUSINESS_LIST_MAX_ROWS",
-      "file": "agent_py_agent/agent/plugin_host/business_action_specs.py",
-      "value": 100,
-      "unit": "行",
-      "category": "上限预算",
-      "description": "业务单页行数的硬上限；超限拒绝，不静默裁剪。"
-    },
-    {
       "name": "CURSOR_LIFETIME_SECONDS",
       "file": "agent_py_agent/agent/plugin_host/conversations.py",
       "value": 900,
@@ -13476,6 +12828,54 @@
       "description": "ripgrep 搜索允许解析的单条结构化输出最大字节数。"
     },
     {
+      "name": "POLICY_HISTORY_MAX_SEGMENTS",
+      "file": "agent_py_agent/agent/tooling/action_policy.py",
+      "value": 8,
+      "unit": "个分段",
+      "category": "上限预算",
+      "description": "每位用户保留的策略历史分段数上限。"
+    },
+    {
+      "name": "POLICY_HISTORY_SEGMENT_BYTES",
+      "file": "agent_py_agent/agent/tooling/action_policy.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "其它",
+      "description": "单个策略历史分段允许写入的字节上限。"
+    },
+    {
+      "name": "POLICY_JUDGE_WORKERS",
+      "file": "agent_py_agent/agent/tooling/action_policy.py",
+      "value": 2,
+      "unit": "个线程",
+      "category": "其它",
+      "description": "并发处理策略辅助判定的工作线程数上限。"
+    },
+    {
+      "name": "POLICY_PENDING_MAX_PER_OWNER",
+      "file": "agent_py_agent/agent/tooling/action_policy.py",
+      "value": 200,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "每位用户可保留的待审策略记录条数上限。"
+    },
+    {
+      "name": "POLICY_RULES_MAX_PER_OWNER",
+      "file": "agent_py_agent/agent/tooling/action_policy.py",
+      "value": 500,
+      "unit": "条规则",
+      "category": "上限预算",
+      "description": "每位用户单个命令策略集合允许的规则条数上限。"
+    },
+    {
+      "name": "SCOPE_RULES_MAX_PER_OWNER",
+      "file": "agent_py_agent/agent/tooling/action_policy.py",
+      "value": 500,
+      "unit": "条规则",
+      "category": "上限预算",
+      "description": "每位用户单个范围策略集合允许的规则条数上限。"
+    },
+    {
       "name": "_MAX_OWNERS_COUNT",
       "file": "agent_py_agent/agent/tooling/admin_controls_tool.py",
       "value": 200,
@@ -15092,12 +14492,28 @@
       "description": "维护任务默认每天跑一次：过期内容清理按天为粒度足够，又不会频繁打扰 owner 目录。"
     },
     {
+      "name": "_MAX_SOURCE_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 16777216,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单份旧业务源记录允许读取的字节上限。"
+    },
+    {
       "name": "_OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS",
       "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
       "value": 300,
       "unit": "秒",
       "category": "其它",
       "description": "配额高水位时维护提前到期的最短间隔秒数。"
+    },
+    {
+      "name": "_QUARANTINE_RAW_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "隔离归档只留坏记录前 64 KiB 原文（已脱敏）供核查，完整长度与摘要另记，原文件不动。"
     },
     {
       "name": "_QUOTA_CATCH_UP_MAX_ENTRIES",
@@ -15138,6 +14554,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "一次整份拒绝写入摘要日志的原因条数上限；只截断日志，不影响维护状态里的完整 load_errors。"
+    },
+    {
+      "name": "_RETIREMENT_PAGE_ATTEMPTS_COUNT",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": "同一页里读不出、无主或属主不符的记录最多重试三拍，之后隔离并继续分页。"
+    },
+    {
+      "name": "_RETIREMENT_PAGE_COUNT",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 24,
+      "unit": "个",
+      "category": "其它",
+      "description": "每页退役归档最多处理的记录数。"
     },
     {
       "name": "OWNER_QUOTA_PERMANENT_HEADROOM_PERCENT",
@@ -15668,22 +15100,6 @@
       "description": "Gateway 客户端套接字操作允许采用的最小超时值。"
     },
     {
-      "name": "ACTIVE_TURN_RETRY_INITIAL_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
-      "value": 0.25,
-      "unit": "秒",
-      "category": "重试",
-      "description": "活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试"
-    },
-    {
-      "name": "ACTIVE_TURN_RETRY_MAX_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
-      "value": 3.0,
-      "unit": "秒",
-      "category": "重试",
-      "description": "活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合"
-    },
-    {
       "name": "GATEWAY_SERVICE_COMMAND_TIMEOUT_SECONDS",
       "file": "agent_py_agent/cli/chat_parts/control_runtime.py",
       "value": 30.0,
@@ -15740,12 +15156,20 @@
       "description": "折叠输出保留预览 12 行"
     },
     {
-      "name": "TUI_LIST_BUSY_BACKOFF_MAX_SECONDS",
-      "file": "agent_py_agent/cli/chat_parts/tui_background_agents.py",
-      "value": 60.0,
+      "name": "ACTIVE_TURN_RETRY_INITIAL_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/tui_actions.py",
+      "value": 0.25,
       "unit": "秒",
-      "category": "上限预算",
-      "description": "名册读取遇到 503/未确认（服务端满额或忙）时的退避封顶秒数；带抖动，避免 60 个 TUI 同步重试。"
+      "category": "重试",
+      "description": "活跃轮重试的初始退避 0.25 秒：首试失败后先等一小会儿再重试"
+    },
+    {
+      "name": "ACTIVE_TURN_RETRY_MAX_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/tui_actions.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "活跃轮重试的退避上限 3 秒：封顶防止重试等待拖长前台回合"
     },
     {
       "name": "INPUT_RECEIPT_EXPANDED_ITEM_COUNT",
@@ -16450,14 +15874,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。"
-    },
-    {
-      "name": "_EMPTY_DEADLINE_RETRY_CAP_SECONDS",
-      "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 3.0,
-      "unit": "秒",
-      "category": "重试",
-      "description": "未领取工作就耗尽时限时最多等四个普通节拍，避免将暂不可证的空页延后到完整空载上限。"
     },
     {
       "name": "_GATEWAY_VIEW_MARKS_MAX_COUNT",

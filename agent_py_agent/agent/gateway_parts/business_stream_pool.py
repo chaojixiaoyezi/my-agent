@@ -6,7 +6,6 @@ import socket
 import threading
 import time
 from collections import Counter
-from collections.abc import Mapping
 
 from ..common.fd_wait import fd_ready
 from ..common.owner_fair_share import ContentionFairShare
@@ -237,59 +236,3 @@ class BusinessStreamPool:
         if executor is not None:
             # 不在关闭线程取消已移交流，否则Future回调会在错误线程执行iterator.close。
             executor.shutdown(wait=False, cancel_futures=False)
-
-
-# LLM: 与业务迭代器共用callable(wait)能力判断；无票据保持原信号，有票据只包装真实等待入口，不修改共享对象。
-# 函数用途: 为有效通知绑定本流停止，非通知占位值继续使用票据等待。
-def _stream_signal_view(signal, ticket):
-    if ticket is None:
-        return signal
-    if not callable(getattr(signal, 'wait', None)):
-        return None
-    return _StopAwareSignal(signal, ticket)
-
-
-# LLM: 每条流独享等待视图，共享服务、缓存及其event_signal不得被修改。
-# 类用途: 将属性型服务的等待入口绑定到本次流停止票据。
-class _StreamServicesView:
-    # LLM: 保留原服务引用，优先使用宿主单流信号工厂；只包装有效通知，其余属性按需透传。
-    # 函数用途: 创建单流停止视图。
-    def __init__(self, services, ticket):
-        self._services = services
-        import time
-        self.wait = ticket.wait if ticket is not None else getattr(services, 'wait', time.sleep)
-        factory = getattr(getattr(services, 'host', None), 'business_event_signal_factory', None)
-        signal = factory() if callable(factory) else getattr(services, 'event_signal', None)
-        self.event_signal = _stream_signal_view(signal, ticket)
-
-    # LLM: 不复制或持久化业务服务，不覆盖原授权属性。
-    # 函数用途: 读取未被流专用等待入口覆盖的原属性。
-    def __getattr__(self, name):
-        return getattr(self._services, name)
-
-
-# LLM: 映射浅拷贝与属性代理共用信号能力判断；两者都不修改owner共享对象或屏蔽有效通知。
-# 函数用途: 为一条流注入停止感知等待而保留原业务读取入口。
-def stream_services_view(services, ticket):
-    if isinstance(services, Mapping):
-        signal = services.get('event_signal')
-        return {**services, 'wait': ticket.wait if ticket is not None else services.get('wait'),
-                'event_signal': _stream_signal_view(signal, ticket)}
-    return _StreamServicesView(services, ticket)
-
-
-# LLM: Stop is transport-only; do not erase owner notifications or mutate shared services. Both before and after wait recheck the original ticket.
-# 类用途: 让每条流的唤醒信号同时感知本连接停止，关连接不会取消业务。
-class _StopAwareSignal:
-    # LLM: Retain only this stream's ticket and notification view, no new threads or sockets.
-    # 函数用途: 为当前流绑定原停止票据。
-    def __init__(self, signal, ticket):
-        self.signal, self.ticket = signal, ticket
-
-    # LLM: The hub waits outside its leaf lock, with bounded checks of the original stop event.
-    # 函数用途: 事件、超时或连接关闭后返回，并保持原NativeStreamStopped语义。
-    def wait(self, timeout):
-        self.ticket.wait(0)
-        result = self.signal.wait(timeout, self.ticket.stop_event)
-        self.ticket.wait(0)
-        return result

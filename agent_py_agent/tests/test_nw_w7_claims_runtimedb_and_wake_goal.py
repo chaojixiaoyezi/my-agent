@@ -1508,7 +1508,7 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
         AgentConfig(
             my_agent_home=str(home),
             enable_tools=True,
-            business_spaces_enabled=False,
+
             memory_path="memory.jsonl",
             orphan_supervision_interval_seconds=0,
         ),

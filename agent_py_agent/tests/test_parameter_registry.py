@@ -214,7 +214,7 @@ def test_extra_sources_are_registered_with_yaml_descriptions():
 
 def test_switch_effects_match_live_and_restart_bound_consumers():
     registry = parameter_registry()
-    for key in ("business_spaces_enabled", "im_progress_cards_enabled", "im_topic_aggregation_enabled",
+    for key in ("im_progress_cards_enabled", "im_topic_aggregation_enabled",
                 "command_approval_filter_enabled", "target_scope_policy_enabled", "terminal_block_enabled",
                 "gateway_receipt_monthly_partitions", "owner_epoch_fence_enabled"):
         assert registry[key].effect == "immediate", key

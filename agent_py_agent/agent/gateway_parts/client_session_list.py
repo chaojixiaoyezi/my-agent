@@ -14,10 +14,14 @@ from collections import OrderedDict
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
-from ..plugin_host.business_action_specs import BUSINESS_LIST_DEFAULT_ROWS, BUSINESS_LIST_MAX_ROWS
 
 _COUNT_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], int]] = OrderedDict()
 _COUNT_LOCK = threading.Lock()
+
+# 客户端会话列表每页默认行数。
+SESSION_LIST_DEFAULT_ROWS = 50
+# 客户端会话列表每页返回行数上限。
+SESSION_LIST_MAX_ROWS = 100
 
 
 def _owner_store(server, scope):
@@ -250,7 +254,7 @@ def _catalog_failure(owner_id, error):
 # 函数用途: 列出已选 owner 的一页会话，合并有界预览、计数、claim 与一次 Gateway 在途投影。
 def list_owner_sessions(
     store, *, owner_id: str, viewer_user_id: str, viewer_channel: str, all_user_access: bool,
-    limit: int = BUSINESS_LIST_DEFAULT_ROWS, cursor: str | None = None, inflight=None,
+    limit: int = SESSION_LIST_DEFAULT_ROWS, cursor: str | None = None, inflight=None,
     now: float | None = None, preview_tail_bytes: int = 65_536, preview_chars: int = 160,
     max_count_scan_bytes: int = 8_388_608, max_cached_counts: int = 1024,
 ) -> dict:
@@ -338,7 +342,7 @@ def list_owner_sessions(
 # LLM: wrapper 共用唯一 owner Store 与 scope；在途入口只消费当页绑定。
 # 函数用途: 为 HTTP 与后续业务调用返回相同的 owner 会话列表。
 def gateway_client_session_list(
-    server, scope, *, limit: int = BUSINESS_LIST_DEFAULT_ROWS, cursor: str | None = None,
+    server, scope, *, limit: int = SESSION_LIST_DEFAULT_ROWS, cursor: str | None = None,
     include_inflight: bool = True,
 ) -> dict:
     owner_id = ""
@@ -373,7 +377,7 @@ def gateway_client_session_list(
 def handle_client_session_list(handler, server, body: dict, *, user_id: str, channel: str) -> None:
     from .http_handlers import _gateway_control_scope
 
-    limit = body.get("limit", BUSINESS_LIST_DEFAULT_ROWS)
+    limit = body.get("limit", SESSION_LIST_DEFAULT_ROWS)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         handler._send_json(400, {"error": "invalid session list limit"})
         return
@@ -387,7 +391,7 @@ def handle_client_session_list(handler, server, body: dict, *, user_id: str, cha
         return
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
     try:
-        result = gateway_client_session_list(server, scope, limit=min(BUSINESS_LIST_MAX_ROWS, limit),
+        result = gateway_client_session_list(server, scope, limit=min(SESSION_LIST_MAX_ROWS, limit),
                                              cursor=cursor, include_inflight=include_inflight)
     except ValueError as exc:
         if str(exc) != "invalid session cursor":

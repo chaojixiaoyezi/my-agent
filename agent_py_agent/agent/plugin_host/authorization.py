@@ -352,10 +352,6 @@ def _call_target(source, call, grant, actor, entry=None):
 # LLM: 只有执行动作或明确bounded消息需要独立执行factory。
 # 函数用途: 判定是否需要C的受限执行主体。
 def _requires_execution(call: Call) -> bool:
-    from .business_action_specs import business_action_specs
-    if call.action in {spec.plugin_action for spec in business_action_specs().values()}:
-        return next(spec.metadata["effect"] == "execute" for spec in business_action_specs().values()
-                    if spec.plugin_action == call.action)
     return call.action.startswith("execute.") or (call.action == "conversations.messages.send"
                                                  and call.payload.get("tool_policy") == "bounded")
 

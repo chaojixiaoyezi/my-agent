@@ -30,7 +30,6 @@ from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.common.nofollow_fs import write_bytes_atomic_beneath
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
-from agent_py_agent.agent.gateway_parts.business_api import native_business_context
 from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
@@ -369,45 +368,3 @@ def _bind_thread(host: SimpleAgent, user: str, chat: str, kind: str) -> str:
         'canonical_user_id': user, 'channel': 'feishu', 'channel_conversation_id': chat, 'channel_user_id': user,
         'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir)})
     return agent.home_paths.owner_id
-
-
-def test_h17c06_native_business_roster_resolves_feishu_group_owner(tmp_path):
-    host = _host(tmp_path, enable_tools=False, business_spaces_enabled=True, memory_path='memory.jsonl')
-    group_owner = _bind_thread(host, 'ou_member', 'oc_team', 'group')
-    personal_owner = _bind_thread(host, 'ou_member', 'oc_private', 'p2p')
-    assert group_owner == 'providers/feishu/groups/oc_team'
-    assert personal_owner == 'providers/feishu/users/ou_member'
-    server = GatewayHTTPServer(0, gateway_paths_from_root(host.home_paths.root / 'gateway'),
-                               params=GatewayHTTPServerParams(agent=host))
-    server.start()
-    try:
-        port, token = server.server.server_address[1], server._local_client_credential
-        member = {'X-User-Id': 'ou_member', 'X-Channel': 'feishu'}
-        status, body = _business_post(port, token, {**member, 'X-Conversation-Id': 'oc_team',
-                                                    'X-Channel-Chat-Type': 'group', 'X-Channel-Chat-Id': 'oc_team'})
-        assert status == 200 and body['error'] is None and body['data']['items'] == [], body
-        # 私聊保持原个人 owner；群聊身份不能被私聊或缺省头借用。
-        status, body = _business_post(port, token, {**member, 'X-Conversation-Id': 'oc_private',
-                                                    'X-Channel-Chat-Type': 'p2p', 'X-Channel-Chat-Id': 'oc_private'})
-        assert status == 200 and body['error'] is None, body
-        status, body = _business_post(port, token, {**member, 'X-Conversation-Id': 'oc_team'})
-        assert status == 403 and body['error']['code'] == 'ACTOR_REQUIRED', body
-
-        auth = AuthMiddleware(AuthManager())
-        auth.set_local_client_credential('h17c06-credential')
-        for chat_headers, expected in (
-            ({'X-Channel-Chat-Type': 'group', 'X-Channel-Chat-Id': 'oc_team'}, group_owner),
-            ({'X-Channel-Chat-Type': 'p2p', 'X-Channel-Chat-Id': 'oc_private'}, personal_owner),
-            ({}, personal_owner),
-        ):
-            handler = type('Handler', (), {})()
-            handler._auth_middleware, handler.client_address = auth, ('127.0.0.1', 0)
-            handler.headers = {'X-Gateway-Token': 'h17c06-credential', **member, **chat_headers}
-            context, _services = native_business_context(handler, server)
-            assert context.owner_id == expected
-        # 本机管理员（无身份头）保持基础 owner。
-        local = type('Handler', (), {})()
-        local.headers = {}
-        assert native_business_context(local, server)[0].owner_id == host.home_paths.owner_id
-    finally:
-        server.stop()

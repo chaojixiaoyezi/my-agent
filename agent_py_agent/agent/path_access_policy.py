@@ -344,7 +344,7 @@ class PathAccessPolicy:
         if aggregate is not None:
             return PathAccessDecision(False, "PATH_HOST_MANAGED_STORE_BLOCKED",
                 "当前业务范围不能用通用文件入口读取宿主跨项目记忆/会话/业务资产原始聚合账；未读取正文。"
-                "请用 memory_search(query=...)、remember(action=list) 或 session_search(mode=search, query=...) 按当前结构化范围查询；业务资产用 read_business_asset 按当前获准的精确space/project/asset/version读取；勿改裸路径绕范围。普通工程文件仍可按原授权读取。", str(aggregate))
+                "请用 memory_search(query=...)、remember(action=list) 或 session_search(mode=search, query=...) 按当前结构化范围查询；勿改裸路径绕范围。普通工程文件仍可按原授权读取。", str(aggregate))
         # H2：宿主托管存储（插件安装库、包库）不随 owner 墙、Full Access 或数据根豁免开放，最先判定。
         store = self._host_managed_store_of(resolved)
         if store is not None and not self._foreground_target(resolved):

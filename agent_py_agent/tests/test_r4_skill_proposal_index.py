@@ -1,9 +1,8 @@
-"""技能提案写入与原地编辑都必须在有界查询内反映到原生排序和 HTTP 游标。"""
+"""技能提案写入与原地编辑都必须在有界查询内反映到原生排序。"""
 import errno
 import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -13,11 +12,7 @@ import pytest
 from agent_py_agent.agent.capability import skill_proposal_cache
 from agent_py_agent.agent.capability import skill_proposal_index as index
 from agent_py_agent.agent.capability import skill_proposals as skills
-from agent_py_agent.tests import test_consolidated_c9_g1 as c9
-from agent_py_agent.tests.test_r2_page_learning_candidates import _page
 from agent_py_agent.tests.test_skill_proposals import _numbered_proposal, _proposal_ctx
-
-v13_native = c9.v13_native
 
 
 def _freeze_directory_tick(monkeypatch, directory):
@@ -144,51 +139,6 @@ def test_warmed_reader_keeps_serving_fresh_pages_during_independent_writes(tmp_p
 
 @pytest.mark.parametrize('hidden_status', [skills.PROPOSAL_PENDING, skills.PROPOSAL_REJECTED],
                          ids=['joins-filter', 'moves-to-first'])
-def test_http_cursor_expires_only_after_an_indexed_key_changes(v13_native, monkeypatch, hidden_status):
-    server, agent = v13_native
-    _, template = c9._seed_lesson(agent)
-    service = skills.SkillProposalService(c9._user_paths(agent))
-    monkeypatch.setattr(skills, '_S1_PRUNE_MAX_INSPECT_COUNT', 3)
-    hidden = _numbered_proposal(template, 0, status=hidden_status)
-    others = [_numbered_proposal(template, n, status=skills.PROPOSAL_REJECTED) for n in range(1, 8)]
-    for row in [hidden, *others]:
-        assert service._create_if_absent(row) == row
-    query = {'kind': 'skill', 'status': 'rejected', 'limit': 1}
-
-    def first(expected):
-        for _ in range(3 * (len(others) + 2)):
-            status, body = _page(server, **query)
-            if status == 200:
-                if [item['candidate_id'] for item in body['data']['items']] == [expected.proposal_id]:
-                    return body['data']['next_cursor']
-            else:
-                assert status == 503 and body['error']['code'] == 'HOST_NOT_READY', body
-                assert any(item['key'] == 'reason' and item['value'] in {
-                    'SKILL_PROPOSAL_INDEX_WARMING', 'SKILL_PROPOSAL_INDEX_CHANGED',
-                } for item in body['error']['details']), body
-        pytest.fail(f'有界切片未发现原件 {expected.proposal_id}')
-
-    cursor = first(others[-1])
-    assert cursor
-    # 无变动的多轮核验本身不改变逻辑视图或使可用的第二页过期。
-    for _ in range(len(others) + 2):
-        assert first(others[-1]) == cursor
-    status, page = _page(server, cursor=cursor, **query)
-    assert status == 200 and [item['candidate_id'] for item in page['data']['items']] == [others[-2].proposal_id]
-
-    path = service.directory / (hidden.proposal_id + '.json')
-    before, directory_before = path.stat(), service.directory.stat()
-    edited = replace(hidden, status=skills.PROPOSAL_REJECTED, created_at='2300-01-01T00:00:00+00:00',
-                     revision=hidden.revision + 1)
-    path.write_bytes(skills._encode_record(edited))
-    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert os.path.samestat(before, path.stat())
-    assert service.directory.stat().st_mtime_ns == directory_before.st_mtime_ns
-    assert service.show(hidden.proposal_id) == edited
-    new_cursor = first(edited)
-    assert new_cursor and new_cursor != cursor
-    status, expired = _page(server, cursor=cursor, **query)
-    assert status == 410 and expired['error']['code'] == 'CURSOR_EXPIRED', expired
 
 
 def _reject_without_advisory_write(home, row):

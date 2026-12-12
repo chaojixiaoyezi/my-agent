@@ -10,7 +10,6 @@ from agent_py_agent.agent.memory_store import candidate_index_repair
 from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.cli import gateway_loops
-from agent_py_agent.tests.test_v13_w0_harness import v13_native  # noqa: F401
 
 
 def _source(tmp_path):
@@ -163,38 +162,3 @@ def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monk
     assert attempts == [*expected, bad.owner_memory_candidates_jsonl]
     assert parsed == [raw]
     assert CandidateService(bad.owner_memory_candidates_jsonl).readonly_page().total == 1
-
-
-def test_warming_publication_uses_original_http_deadline(v13_native, monkeypatch):  # noqa: F811
-    import time
-
-    from agent_py_agent.agent.gateway_parts.io import gateway_request_remaining_seconds
-    from agent_py_agent.agent.memory_store.candidates import (
-        CandidateIndexUnavailableError,
-        CandidateService,
-    )
-    from agent_py_agent.tests.test_v13_w0_harness import v13_call
-
-    server, _ = v13_native
-    seen = []
-
-    def refused(*args, **options):
-        raise CandidateIndexUnavailableError.warming()
-
-    def capture(home, *, deadline):
-        remaining = gateway_request_remaining_seconds()
-        assert remaining is not None and deadline is not None
-        assert abs(deadline - time.monotonic() - remaining) < 0.1
-        seen.append(home.owner_id)
-
-    monkeypatch.setattr(CandidateService, 'readonly_page', refused)
-    monkeypatch.setattr(candidate_index_repair, 'publish', capture)
-    status, _ = v13_call(server, 'learning.candidates.list', {'kind': 'memory'}, user='deadline-reader')
-    assert status == 503 and seen == ['providers/feishu/users/deadline-reader']
-
-    def changed(*args, **options):
-        raise CandidateIndexUnavailableError.changed()
-
-    monkeypatch.setattr(CandidateService, 'readonly_page', changed)
-    status, _ = v13_call(server, 'learning.candidates.list', {'kind': 'memory'}, user='deadline-reader')
-    assert status == 503 and len(seen) == 1

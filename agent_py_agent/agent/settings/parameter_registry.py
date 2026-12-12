@@ -89,7 +89,6 @@ COMMON_KEYS = tuple(item.name for item in sorted(
 ))
 _CATEGORIES = (
     (("netns_",), "宿主出站"),
-    (("max_background_agents", "background_agent_idle_retire_hours"), "后台主Agent"),
     (("business_",), "业务空间"),
     (("prompt_runtime_",), "运行时快照"),
     (("assistant_",), "沟通与展示"),

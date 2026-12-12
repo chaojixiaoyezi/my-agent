@@ -134,6 +134,9 @@ class CapabilitySearchHit:
 
 # LLM: 原快照及静态注册仍是能力目录；名卡和包候选只用于本次上下文，候选不能重新加入宿主未选包或改变读取权限。
 # 类用途: 为模型检索可用能力，渲染预算索引、选中短卡和包级动态建议，不读取私有资源。
+CAPABILITY_RECOMMENDATION_MAX_QUERY_CHARS = 8000
+
+
 class CapabilityRouter:
     """统一能力路由器。
 
@@ -384,18 +387,6 @@ class CapabilityRouter:
         effective_limit = self.config.capability_candidate_limit if limit is None else limit
         cards = {card.id: card for card in [*self.cards(kinds=kinds), *extra_cards] if kinds is None or card.kind in kinds}
         hits = rank_cards(query, cards.values())
-        from .business_capabilities import (
-            BusinessCapabilityRequest,
-            business_context_for_host,
-            resolve_business_capabilities,
-        )
-
-        host = getattr(self._skill_snapshot_provider, '__self__', None)
-        context = business_context_for_host(host)
-        if context is not None:
-            resolved = resolve_business_capabilities(context=context,
-                request=BusinessCapabilityRequest(query, effective_limit, tuple(hits)), host=host)
-            return list(resolved.hits)
         if effective_limit == 0:
             return hits
         return hits[:effective_limit]
@@ -411,9 +402,7 @@ class CapabilityRouter:
     ) -> str:
         # 自动推荐只消费有界语义查询；runner 信封可能很长，不能让可选发现阻断模型启动。
         # 主动 search 与业务请求仍沿原严格输入校验，不在这些公共入口静默裁剪。
-        from .business_capabilities import BUSINESS_CAPABILITY_QUERY_MAX_CHARS
-
-        query = query[:BUSINESS_CAPABILITY_QUERY_MAX_CHARS]
+        query = query[:CAPABILITY_RECOMMENDATION_MAX_QUERY_CHARS]
         hits = self.search(query, limit=0, kinds={"capability_package"})
         if selected_skill_ids is not None:
             cards = [hit.card for hit in hits if hit.card.id in selected_skill_ids]

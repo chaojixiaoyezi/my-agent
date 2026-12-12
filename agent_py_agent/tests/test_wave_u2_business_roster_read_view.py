@@ -10,10 +10,9 @@ import pytest
 
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
-from agent_py_agent.agent.conversation.background_agents import background_agent_index
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import business_api, read_views
+from agent_py_agent.agent.gateway_parts import read_views
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -27,37 +26,6 @@ from agent_py_agent.tests.gateway_projections import publish_inline
 _OWNERS = ("local/main", "providers/feishu/users/ou_wave_u2")
 
 
-@pytest.fixture(params=_OWNERS, ids=["tui", "feishu"])
-def native_roster(request, tmp_path, monkeypatch):
-    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "app-home"))
-    config = AgentConfig(model_backend="echo", enable_tools=False, business_spaces_enabled=True,
-                         memory_path="memory.jsonl")
-    agent = SimpleAgent(config, tmp_path / "workspace")
-    server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / "gateway"),
-                               params=GatewayHTTPServerParams(agent=agent))
-    server.start()
-    try:
-        owner = request.param
-        auth = AuthMiddleware(AuthManager())
-        credential = "wave-u2-isolated-credential"
-        auth.set_local_client_credential(credential)
-        headers = {"X-Gateway-Token": credential}
-        if owner != "local/main":
-            headers.update({"X-User-Id": "ou_wave_u2", "X-Channel": "feishu"})
-        handler = SimpleNamespace(_auth_middleware=auth, headers=headers, client_address=("127.0.0.1", 0))
-        context, services = business_api.native_business_context(handler, server)
-        assert context.owner_id == owner
-        # 创建会话边界由原生入口绑定；名册读取本身不能新建来源线程。
-        context.actor_factory("background_agents.create")
-
-        def invoke(action, params, **options):
-            return business_api.execute_business(
-                {"request_id": "wave-u2-" + action, "action": action, "params": params, **options},
-                context, services)
-
-        yield invoke, services
-    finally:
-        server.stop()
 
 
 def _complete_roster(invoke, **params):
@@ -82,117 +50,12 @@ def _create_roster_entry(invoke, name):
     return space_id, body["data"]["agent"]["agent_id"]
 
 
-def _refresh_roster_index(services):
-    budget = RetentionScanBudget(128, 8 * 1024 * 1024, time.monotonic() + 5)
-    assert background_agent_index(services.host.conversation_store).refresh_page(budget=budget)["coverage"] == "complete"
 
 
-@pytest.mark.parametrize("state,error_code", [("archived", "RESOURCE_NOT_FOUND"), ("missing", "SPACE_NOT_FOUND")])
-def test_roster_fences_only_non_live_spaces_and_keeps_valid_rows(native_roster, state, error_code, caplog):
-    invoke, services = native_roster
-    path = services.spaces.state_path
-    assert not path.exists()
-    _refresh_roster_index(services)
-    assert _complete_roster(invoke) == []
-    assert not path.exists()
-
-    hidden_space, hidden_agent = _create_roster_entry(invoke, "Hidden")
-    live_space, live_agent = _create_roster_entry(invoke, "Active")
-    _refresh_roster_index(services)
-    assert {row["agent_id"] for row in _complete_roster(invoke)} == {hidden_agent, live_agent}
-
-    catalog = json.loads(path.read_text(encoding="utf-8"))
-    if state == "archived":
-        catalog["spaces"][hidden_space]["state"] = "archived"
-    else:
-        del catalog["spaces"][hidden_space]
-    path.write_text(json.dumps(catalog), encoding="utf-8")
-    stored_catalog = path.read_bytes()
-
-    # 刷新之前的快照也必须遵守当前空间归属。
-    status, body = invoke("background_agents.list", {})
-    assert status == 200, body
-    assert [row["agent_id"] for row in body["data"]["items"]] == [live_agent]
-    assert [row["agent_id"] for row in _complete_roster(invoke)] == [live_agent]
-
-    view = services.host.business_read_view
-    with view._lock:
-        scopes = set(view._scopes)
-    status, body = invoke("background_agents.list", {"space_id": hidden_space})
-    assert status == 404 and body["error"]["code"] == error_code
-    with view._lock:
-        assert set(view._scopes) == scopes
-    assert [row["agent_id"] for row in _complete_roster(invoke, space_id=live_space)] == [live_agent]
-    assert path.read_bytes() == stored_catalog
-    assert not _warnings(caplog, view)
 
 
-def test_corrupt_roster_catalog_remains_an_observable_failure(native_roster, monkeypatch, caplog):
-    invoke, services = native_roster
-    space_id, _ = _create_roster_entry(invoke, "Existing")
-    _refresh_roster_index(services)
-    path = services.spaces.state_path
-    corrupt_content = b"invalid catalog sensitive-content"
-    path.write_bytes(corrupt_content)
-    attempts = []
-    original = business_api._BusinessRosterProjection.read
-
-    def trace(projection, action, params, projection_only):
-        try:
-            return original(projection, action, params, projection_only)
-        except BusinessError as error:
-            attempts.append(error.code)
-            raise
-
-    monkeypatch.setattr(business_api._BusinessRosterProjection, "read", trace)
-    view = services.host.business_read_view
-    # 自己写入的最近引用也必须遵守当前目录。主读口可能先观察到损坏。
-    status, body = invoke("background_agents.list", {})
-    if status == 503:
-        assert body["error"]["code"] == "STORE_UNAVAILABLE"
-    else:
-        assert status == 200 and body["data"]["read_view"]["state"] != "ready"
-    with view._lock:
-        scope, = view._scopes
-    entry = _wait_attempt(view, scope, 1)
-    assert attempts == ["STORE_UNAVAILABLE"] and entry.snapshot is None
-    assert entry.failure.code == "BusinessError"
-
-    status, body = invoke("background_agents.list", {"space_id": space_id})
-    assert status == 503 and body["error"]["code"] == "STORE_UNAVAILABLE"
-    with view._lock:
-        assert set(view._scopes) == {scope}
-    assert path.read_bytes() == corrupt_content
-    assert len(_warnings(caplog, view)) == 1
-    assert "sensitive-content" not in caplog.text and str(path) not in caplog.text
 
 
-def test_explicit_roster_rechecks_scope_access_after_read(native_roster, monkeypatch):
-    invoke, services = native_roster
-    space_id, agent_id = _create_roster_entry(invoke, "Permission")
-    _refresh_roster_index(services)
-    assert [row["agent_id"] for row in _complete_roster(invoke, space_id=space_id)] == [agent_id]
-
-    view = services.host.business_read_view
-    revoked = threading.Event()
-    read, check = view.read, services.spaces.require_active_space_access
-
-    def read_then_revoke(*args, **kwargs):
-        published = read(*args, **kwargs)
-        revoked.set()
-        return published
-
-    def check_access(space_id, *, actor):
-        if revoked.is_set():
-            raise BusinessError("BUSINESS_ACCESS_DENIED")
-        return check(space_id, actor=actor)
-
-    monkeypatch.setattr(view, "read", read_then_revoke)
-    monkeypatch.setattr(services.spaces, "require_active_space_access", check_access)
-    status, body = invoke("background_agents.list", {"space_id": space_id})
-    assert revoked.is_set()
-    assert status == 403 and body["error"]["code"] == "BUSINESS_ACCESS_DENIED"
-    assert body["data"] == {}
 
 
 class _ViewClock:

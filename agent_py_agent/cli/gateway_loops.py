@@ -120,6 +120,7 @@ from ..agent.settings.thread_model_selection import (
 from ..agent.user_space.owner_maintenance import (
     OwnerMaintenanceResult,
     owner_maintenance_due,
+    owner_maintenance_target,
     owner_retention_maintenance_at,
     run_owner_retention_if_due,
 )
@@ -2868,6 +2869,12 @@ class _OwnerWakeHints:
         )
 
         current = time.time()
+        with owner_maintenance_target(home, writing=False) as current_owner:
+            if not current_owner:
+                with self._notice_lock:
+                    if not self._closed:
+                        self._publish(owner, "maintenance", None)
+                return
         marker = _read_fts_maintenance_state(_maintenance_state_path(Path(home)))
         due = owner_retention_maintenance_at(home, now=current, marker=marker)
         if due is not None:
@@ -6187,7 +6194,7 @@ class _GatewayOwnerMaintenanceController:
                 yield_base = self._base_yield and bool(self._priority or self._discovery_debt)
                 self._base_yield = False
                 if not yield_base and time.monotonic() < deadline:
-                    self._maintain_base_owner(current, reports, deadline)
+                    self._maintain_base_owner_isolated(current, reports, deadline)
                 limit = _positive_int_config(
                     self._base_agent,
                     "owner_agent_pool_max_agents",
@@ -6211,7 +6218,7 @@ class _GatewayOwnerMaintenanceController:
                 if not discovery_first:
                     scanned = self._discover_maintenance_owners(current, reports, visited, deadline, limit)
                 if yield_base and time.monotonic() < deadline:
-                    self._maintain_base_owner(current, reports, deadline)
+                    self._maintain_base_owner_isolated(current, reports, deadline)
                 summary = _maintenance_summary(reports, scanned)
                 if summary["ran"] or summary["failed"]:
                     print(
@@ -6258,6 +6265,17 @@ class _GatewayOwnerMaintenanceController:
                     ensure_ascii=False, sort_keys=True), flush=True)
             except Exception as print_exc:
                 loop_health.note_print_failure("gateway_owner_maintenance.global_index_compaction", print_exc)
+
+    # LLM: base owner 失败与 _run_scoped_owner 同口径：提交门拒绝照原样上抛，其它异常只打印，同拍 scoped owner 照常维护。
+    # 函数用途: 隔离 local/main 维护异常，不让它中断其它 owner 的维护。
+    def _maintain_base_owner_isolated(self, current, reports, deadline):
+        try:
+            self._maintain_base_owner(current, reports, deadline)
+        except BackgroundCommitRefused:
+            raise
+        except Exception as exc:
+            label = getattr(getattr(self, "_base_home", None), "owner_id", None) or "local/main"
+            _print_gateway_loop_error("gateway_owner_maintenance.owner", label, exc)
 
     def _maintain_base_owner(self, current, reports, deadline):
         """原base入口共享一次机会，retention与idle两阶段轮转，均不在期限后新开。"""
@@ -6464,9 +6482,14 @@ class _GatewayOwnerMaintenanceController:
             self._scheduler_history_scoped.pop(key, None)
             return
         scoped_home = home_paths_with_owner(self._base_home, owner)
+
+        def advance():
+            # 历史续片也会刷新资产用量，不受 retention 到期与否控制。
+            with owner_maintenance_target(scoped_home.owner_home_dir) as current_owner:
+                return current_owner and self._advance_scheduler_history(scoped_home)
+
         catching_up = _commit_gateway_background(
-            getattr(self, "_shutdown_control", None),
-            lambda: self._advance_scheduler_history(scoped_home),
+            getattr(self, "_shutdown_control", None), advance,
             owner=identity.owner_id, watermark="scheduler_history_index",
         )
         # 每个续片机会轮到队尾，已登记的大欠账不会被刚发现的 owner 挤掉。

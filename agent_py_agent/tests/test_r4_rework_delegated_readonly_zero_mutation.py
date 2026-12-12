@@ -188,16 +188,21 @@ def test_ordinary_model_menu_still_signs_delivers_and_commits(tmp_path, wire):
     assert _files(tmp_path) != before
 
 
-def test_delegation_and_managed_ask_denials_precede_every_effect(tmp_path, wire):
+def test_delegated_personal_views_are_read_only(tmp_path, wire):
     agent, send, signed, sent = wire
     store = LocalUserStore(agent.home_paths.root)
     LocalUserLifecycle(store).create("reviewer", idempotency_key="managed-read-test")
     local = GatewayControlScope("reviewer", "local", "portal-review")
-    scope = GatewayControlScope("ou_read_test", "feishu", "private-conversation")
     before = _files(tmp_path)
     for command in _COMMANDS:
         status, reply = _check_zero(tmp_path, before, (signed, sent), local, "/ask", command, send)
-        assert (status, *_error(reply)) == (403, "MANAGED_USER_BUSINESS_SCOPE_REQUIRED", "not_started")
+        assert status == 200 and reply["ok"] and reply["kind"] == command.split()[0][1:], reply
+
+
+def test_delegation_denials_precede_every_effect(tmp_path, wire):
+    _agent, send, signed, sent = wire
+    scope = GatewayControlScope("ou_read_test", "feishu", "private-conversation")
+    before = _files(tmp_path)
     for route, view, edit in ((_MODELS, "list", "select"), ("/ask", "/model", "/new"),
                               ("/control", "/help", "/stop")):
         status, reply = _check_zero(tmp_path, before, (signed, sent), scope, route, view,

@@ -133,7 +133,7 @@ class ModelSettingsV2Handlers:
 
     def business_profiles(self, params):
         """只投影本人原模型目录；游标绑定Owner/内容快照，不承载权限和秘密。"""
-        from ..capability.business_capabilities import _page
+        from .page_rows import page_rows
         data = catalog.read_model_profiles(self.path)
         rows = []
         for profile_id, profile in sorted(data['profiles'].items()):
@@ -143,7 +143,7 @@ class ModelSettingsV2Handlers:
                 'enabled': enabled, 'capability': profile.get('capability', 'agentic'),
                 'availability': {'ref': profile_id, 'state': 'available' if enabled else 'disabled',
                     'reason_code': '', 'required_capabilities': []}})
-        page, cursor = _page(rows, params, (self.owner_id, 'model_profiles.list'))
+        page, cursor = page_rows(rows, params, (self.owner_id, 'model_profiles.list'))
         return {'items': page, 'next_cursor': cursor}
 
     # LLM: 白名单排除auth/access_token，全部非空自定义头值脱敏；双has_key字段仅表明是否配置。

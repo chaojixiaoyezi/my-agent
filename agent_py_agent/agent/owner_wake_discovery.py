@@ -69,12 +69,8 @@ from .contracts.storage_lane_budget import (
 from .conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS, ProgressPolicy, WakeSignal
 from .conversation.task_state import conversation_task_link_is_terminal
 from .gateway_parts.io import update_json_file_atomic
-from .io.sqlite_pool import open_budgeted_sqlite
-from .io.sqlite_probe import (
-    _opened_sqlite_header,
-    lowest_free_descriptor,
-    sqlite_readonly_probe_uri,
-)
+from .io.sqlite_probe import probe_file_signature as _file_signature
+from .io.sqlite_probe import quiescent_sqlite_probe
 from .io.verified_read_cache import resolve_directory_cached
 from .local_storage.owner_read_index import (
     OwnerReadIndex,
@@ -863,15 +859,6 @@ def _owner_fact_signature_digest(owner_home: Path) -> tuple[str, int]:
     return hashlib.blake2b(blob, digest_size=16).hexdigest(), files
 
 
-def _file_signature(path: Path) -> tuple[Any, ...]:
-    """单文件签名: (mtime_ns, size, inode);不存在/不可读用显式占位(本身也是可比状态)。"""
-    try:
-        status = path.stat()
-    except OSError:
-        return ("missing",)
-    return (status.st_mtime_ns, status.st_size, status.st_ino)
-
-
 # LLM: 小目录逐项现读；大目录签名复用有界投影，活跃项即刻检测，历史项定期复核。
 # 函数用途: 为事实缓存提供目录签名，不在每轮重新遍历历史状态。
 def _dir_entries_signature(root: Path, pattern: str) -> tuple[Any, ...]:
@@ -1584,13 +1571,8 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
 
 
 def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool | None:
-    from .business_spaces.gap158_w6_notify import notification_deadline
     from .conversation.process_events import owner_has_pending_process_completions
 
-    notify_due = notification_deadline(owner_home)
-    if notify_due is not None:
-        _add_deadline(deadline_out, notify_due)
-        return True
     partial = False
     for store_root in _store_roots(owner_home):
         complete, has_signals, due = owner_wake_schedule(
@@ -2059,46 +2041,12 @@ def _main_run_row_for_task(repo: RuntimeRepository, task_id: str):
 
 # LLM: 现行根目录权威优先，兼容data布局；不经写repo，由SQLite管理旁文件及并发读锁。
 # 函数用途: 为静止探针提供短时只读连接，读取期间权威变化或缺失时放弃静止证明。
-@contextmanager
 def _quiescent_probe_connection(
     owner_home: Path, *, deadline: float | None = None, database: Path | None = None,
-) -> Iterator[sqlite3.Connection | None]:
-    primary = db_path = database if database is not None else runtime_db_path(owner_home)
-    if database is None and not db_path.exists() and not db_path.is_symlink():
-        db_path = owner_home / "data" / "runtime.db"
-    if owner_home.is_symlink() or db_path.is_symlink() or db_path.parent.is_symlink() or not db_path.is_file():
-        yield None
-        return
-    wal, shm = Path(f"{db_path}-wal"), Path(f"{db_path}-shm")
-    has_wal = wal.exists()
-    if wal.is_symlink() or shm.is_symlink() or (has_wal and (not wal.is_file() or not shm.is_file())):
-        yield None
-        return
-    paths = (primary, db_path, wal)
-    before = tuple(_file_signature(path) for path in paths)
-    if db_path != primary and before[0] != ("missing",):
-        yield None
-        return
-    address = sqlite_readonly_probe_uri(db_path)
-    timeout = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
-    if not has_wal and not shm.exists():
-        # 兼容冷 WAL 零旁文件合同：只借 SQLite 已管理的 FD 读头，DELETE 库仍保留正常读锁。
-        near = lowest_free_descriptor()
-        with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=timeout)):
-            cold_wal = _opened_sqlite_header(db_path, near=near)[18:20] == b"\x02\x02"
-        if cold_wal and not wal.exists() and not shm.exists():
-            address += "&immutable=1"
-    check_io_deadline(deadline)
-    if deadline is not None:
-        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
-    with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=timeout)) as conn:
-        if deadline is not None:
-            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        yield conn
-        if before != tuple(_file_signature(path) for path in paths):
-            raise sqlite3.DatabaseError("runtime authority changed during quiescent probe")
+):
+    primary = database if database is not None else runtime_db_path(owner_home)
+    return quiescent_sqlite_probe(owner_home, primary, deadline=deadline,
+                                 legacy=owner_home / "data" / "runtime.db" if database is None else None)
 
 
 # LLM: 仅复用Runtime原静止判据；身份解析和全树查询在同一只读事务，不初始化schema或借用可写repo缓存。

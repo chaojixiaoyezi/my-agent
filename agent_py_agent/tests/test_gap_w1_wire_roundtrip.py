@@ -1,4 +1,4 @@
-"""真实 HTTP 客户端经原 Gateway 路由、鉴权和业务信封的往返回归；仅模型 I/O 使用假后端。"""
+"""真实 HTTP 客户端经原 Gateway 路由与鉴权的往返回归；仅模型 I/O 使用假后端。"""
 from __future__ import annotations
 
 import http.client
@@ -70,15 +70,7 @@ def request(wire, path, payload, *, user='alice', token='bearer', extra=(), raw=
         connection.close()
 
 
-def business(wire, action, params=None, **kwargs):
-    payload = {'action': action, 'request_id': 'wire-business-request', 'params': params or {}}
-    if action in {'llm_records.delete', 'llm.gateway.test', 'llm.gateway.chat_completions'}:
-        payload['idempotency_key'] = 'wire-unique-action-key-0001'
-    status, headers, raw = request(wire, '/client/business', payload, token='gateway', **kwargs)
-    return status, headers, json.loads(raw)
-
-
-def test_actual_http_chat_test_and_records_business_roundtrip(wire):
+def test_actual_http_chat_and_test_roundtrip(wire):
     status, _, raw = request(wire, '/v1/chat/completions', body('private-alice'))
     completion = json.loads(raw)
     assert status == 200, raw
@@ -87,15 +79,6 @@ def test_actual_http_chat_test_and_records_business_roundtrip(wire):
     status, _, raw = request(wire, '/api/llm/test', {})
     result = json.loads(raw)
     assert status == 200 and result['ok'] and result['model'] == 'private-alice', raw
-    status, _, envelope = business(wire, 'llm_records.list')
-    assert status == 200 and envelope['state'] == 'completed' and envelope['error'] is None, envelope
-    rows = envelope['data']['items']
-    assert len(rows) == 2 and {row['purpose'] for row in rows} == {'openai_compat'}
-    assert all(row['status'] == 'completed' for row in rows)
-    serialized = json.dumps(rows)
-    assert 'Reply OK.' not in serialized and 'hello' not in serialized
-    status, _, envelope = business(wire, 'llm.gateway.test')
-    assert status == 200 and envelope['data']['ok'], envelope
     assert wire[2][-1]['options'].max_output_tokens == 16
 
 
@@ -128,27 +111,13 @@ def test_actual_auth_errors_and_credential_alias_conflict(wire, path):
     assert request(wire, path, payload, token='gateway')[0] == 200
 
 
-def test_bearer_does_not_expand_existing_client_business_protocol(wire):
-    status, _, raw = request(wire, '/client/business',
-        {'action': 'llm_records.list', 'request_id': 'read', 'params': {}})
-    assert status == 403
-    failure = json.loads(raw)
-    assert failure['error']['code'] == 'LOCAL_CREDENTIAL_REQUIRED'
-    assert failure['effect_outcome'] == 'not_started'
-    assert failure['error']['retryable'] is False
-    assert not wire[2]
 
 
-def test_disabled_switch_http_404_business_503_and_capability_readiness(wire):
+def test_disabled_switch_http_404_without_model_calls(wire):
     wire[1].config.openai_compat_gateway_enabled = False
     for path, payload in (('/v1/chat/completions', body('private-alice')), ('/api/llm/test', {})):
         status, _, raw = request(wire, path, payload)
         assert status == 404 and json.loads(raw)['error']['type'] == 'not_found_error'
-    status, _, value = business(wire, 'llm.gateway.test')
-    assert status == 503 and value['error']['code'] == 'HOST_NOT_READY', value
-    status, _, value = business(wire, 'system.capabilities.extensions')
-    assert status == 200
-    assert 'llm.gateway.test' not in value['data']['supported_actions']
     assert not wire[2] and not wire[3]
 
 
@@ -181,17 +150,8 @@ def test_unknown_invalid_request_payload_limit_and_rate_limit(wire):
     assert not wire[2]
 
 
-def test_real_authenticated_owner_isolation_records_profiles_and_delete(wire):
+def test_real_authenticated_owner_isolation_of_profiles(wire):
     assert request(wire, '/v1/chat/completions', body('private-bob'), user='bob')[0] == 200
-    status, _, envelope = business(wire, 'llm_records.list', user='bob')
-    assert status == 200
-    foreign_record = envelope['data']['items'][0]['record_id']
     bob_profile = next(profile for host, profile in wire[3].values() if host.home_paths.owner_id.endswith('/bob'))
     status, _, raw = request(wire, '/v1/chat/completions', body(bob_profile), user='alice')
     assert status == 404 and json.loads(raw)['error']['code'] == 'RESOURCE_NOT_FOUND'
-    assert business(wire, 'llm_records.get', {'record_id': foreign_record})[0] == 404
-    status, _, envelope = business(wire, 'llm_records.delete', {'record_id': foreign_record})
-    assert status == 200 and envelope['data']['deleted'] is False, envelope
-    assert business(wire, 'llm_records.get', {'record_id': foreign_record}, user='bob')[0] == 200
-    status, _, envelope = business(wire, 'llm_records.list')
-    assert status == 200 and envelope['data']['items'] == []

@@ -30,7 +30,7 @@ PACKAGE_RANKS = {
         ("user_space", "memory_store", "memory_routing", "memory_archive", "conversation",
          "tooling", "capability", "scheduler", "workflows", "assets", "ingestion",
          "plugin_host", "plugin_channel", "plugin_display", "plugin_events", "plugin_permissions"),
-        ("agent_core", "subagents", "gateway_parts", "business_spaces"),
+        ("agent_core", "subagents", "gateway_parts"),
     ))
     for package in packages
 }

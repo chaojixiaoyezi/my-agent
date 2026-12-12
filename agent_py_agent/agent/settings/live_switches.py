@@ -32,7 +32,6 @@ DEPLOY_LIVE_SWITCH_KEYS = (
 )
 LIVE_CONFIG_KEYS = LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS | metadata_keys(AgentConfig, "live_policy", "runtime")
 AUTH_LIVE_SWITCH_KEYS = metadata_keys(AgentConfig, "effect", "auth_pipeline")
-_BACKGROUND_IDLE_POLICY_KEY = "background_agent_idle_retire_hours"
 
 _MEMORY_KEYS = (LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS) & frozenset(item.name for item in fields(MemorySettings))
 _LOCK = threading.RLock()
@@ -460,36 +459,6 @@ def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
     if type(enabled) is not bool or not isinstance(profile, str):
         raise ValueError("invalid curator extraction settings")
     return enabled, profile.strip(), signature
-
-
-class BackgroundAgentIdlePolicyUnavailable(ValueError):
-    """本次退役策略来源未知，维护不能据此退役身份。"""
-
-
-# LLM: 读快照（锁外单航班刷新），主 YAML 失败重抛副本；解析诊断有 error 时按原语义失败关闭；_LOCK 只用于登记与读取覆盖基线。
-# 函数用途: 读取当前宿主的退役策略，保留显式的作用域覆盖。
-def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
-    """读取当前宿主的退役策略，保留显式的作用域覆盖。"""
-    if failure := getattr(config, "_background_agent_idle_policy_failure", ""):
-        raise BackgroundAgentIdlePolicyUnavailable(f"background agent idle retirement policy unavailable: {failure}")
-    key = _BACKGROUND_IDLE_POLICY_KEY
-    own = _preload(config)
-    with _LOCK:
-        binding = _register(config, own)
-        if binding is None:
-            return config.background_agent_idle_retire_hours
-    snapshot = _usable_snapshot(binding.source, frozenset())
-    if snapshot.yaml_failure is not None:
-        raise _clone_error(snapshot.yaml_failure)
-    fresh = snapshot.fresh
-    if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
-        raise BackgroundAgentIdlePolicyUnavailable("background agent idle retirement configuration has parse errors")
-    with _LOCK:
-        current = config.background_agent_idle_retire_hours
-        if (config.config_sources.get(key, {}) in ({}, *fresh.config_layers)
-                and _same_live_value(current, binding.applied[key])):
-            return fresh.background_agent_idle_retire_hours
-        return current
 
 
 # LLM: 热路径：不可登记的配置（None，如生产 Gateway 的 AuthManager；空路径的 managed owner）与 _register 同判据立即返回；

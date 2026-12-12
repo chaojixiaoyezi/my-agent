@@ -1,15 +1,11 @@
-"""V02-02 回归：Gateway 模式 TUI Enter 的 /space、/team 必须由业务适配器执行。
+"""V02-02 回归：Gateway 模式 TUI Enter 的 /space、/team 在本地答复已移除，不进入控制 outbox。
 
-缺陷：`_submit_input_area` 在 slash/business 分派之前先把任何合法 typed control 写进
-durable control outbox。解析器把 `/space`、`/team` 判为合法控制（operation=business），
-于是参数被丢成裸 `/space` / `/team` 发给 Gateway `/control`，落到无分支的 idle 兜底
-（`当前没有运行中的内容，无需停止。`）。`/workflow` 自 1f65ce598 起是只读资产视图 typed control（进控制 outbox、
-原样 `/workflow list` 发 Gateway），作为对照。
+原缺陷：`_submit_input_area` 在 slash 分派之前先把任何合法 typed control 写进 durable control outbox，
+`/space`、`/team` 的参数被丢成裸命令发给 Gateway `/control`，落到无分支的 idle 兜底
+（`当前没有运行中的内容，无需停止。`）。业务空间与团队退役后，这两个命令只在本地显示已移除说明，
+不写控制 outbox、不发 Gateway；`/status`、`/stop` 仍走控制 outbox 作为对照。
 
-本模块只验证行为合同，不读取 git 历史、不连外网；业务请求只到 in-process loopback Gateway。
-A：`_tui_submit_control_operation` 合同（unit）。
-B：真实 `_submit_input_area` Enter seam + 只允许 `/client/business` 的假传输。
-C：真实 Client → in-process Gateway → Client Envelope 往返。
+本模块只验证行为合同，不读取 git 历史、不连外网。
 """
 from __future__ import annotations
 
@@ -78,7 +74,7 @@ def _control_params(
 
 @pytest.mark.parametrize("raw", BUSINESS_RAWS)
 @pytest.mark.parametrize("running", [False, True])
-def test_space_and_team_are_not_conversation_controls(raw: str, running: bool) -> None:
+def test_retired_space_and_team_are_answered_locally_not_as_controls(raw: str, running: bool) -> None:
     runtime = TuiRuntime("v0202-contract")
     if running:
         _publish_execution(runtime)
@@ -87,9 +83,12 @@ def test_space_and_team_are_not_conversation_controls(raw: str, running: bool) -
 
     consumed = tui_actions._tui_submit_control_operation(params, raw)
 
-    assert consumed is False, f"{raw} 必须留给业务适配器"
+    assert consumed is True, f"{raw} 必须在本地答复已移除"
     assert reconciler.rows == [], f"{raw} 不能写控制 outbox"
     assert runtime.notice() == "", f"{raw} 不能出现控制确认提示"
+    name = raw.split()[0]
+    shown = [block.text for block in runtime.store.snapshot().stable_blocks]
+    assert any(f"{name} 已移除" in item for item in shown), shown
 
 
 @pytest.mark.parametrize(
@@ -126,7 +125,7 @@ def gateway(tmp_path, monkeypatch):
         AgentConfig(
             model_backend="echo",
             enable_tools=False,
-            business_spaces_enabled=True,
+
             memory_path="memory.jsonl",
         ),
         tmp_path / "workspace",
@@ -257,59 +256,8 @@ def _block_non_business_paths(monkeypatch, output: list[str]) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("raw", "action"),
-    [
-        ("/space list", "spaces.list"),
-        ("/space use space-1", "sessions.space.set"),
-        ("/team list", "background_agents.list"),
-    ],
-)
-@pytest.mark.parametrize("running", [False, True])
-def test_enter_dispatches_space_and_team_as_business(
-    gateway, business_only_wire, tmp_path, monkeypatch, raw: str, action: str, running: bool
-) -> None:
-    event, params, _runtime, input_area, output, reconciler = _seam_setup(
-        gateway, running=running, tmp_path=tmp_path
-    )
-    _block_non_business_paths(monkeypatch, output)
-    input_area.text = raw
-
-    tui_keybindings._submit_input_area(event, params)
-
-    actions = (["sessions.space.get", action] if raw.startswith("/space use ") else [action])
-    assert [item["path"] for item in business_only_wire] == ["/client/business"] * len(actions)
-    assert [item["body"]["action"] for item in business_only_wire] == actions
-    assert reconciler.rows == []
-    assert output, "业务命令必须打印回执"
-    assert IDLE_STOP_TEXT not in "\n".join(output)
-    assert params.stop_event.is_set() is False
-    assert params.pending_jobs_ref == [0]
-    assert params.is_running_ref == [running]
-    assert input_area.text == ""
 
 
-def test_enter_replays_the_pty_probe_sequence(
-    gateway, business_only_wire, tmp_path, monkeypatch
-) -> None:
-    event, params, _runtime, input_area, output, reconciler = _seam_setup(
-        gateway, running=False, tmp_path=tmp_path
-    )
-    _block_non_business_paths(monkeypatch, output)
-
-    for raw in ("/space list", "/space use space-1", "/team list"):
-        input_area.text = raw
-        tui_keybindings._submit_input_area(event, params)
-
-    assert [item["body"]["action"] for item in business_only_wire] == [
-        "spaces.list",
-        "sessions.space.get",
-        "sessions.space.set",
-        "background_agents.list",
-    ]
-    assert all(item["path"] == "/client/business" for item in business_only_wire)
-    assert reconciler.rows == []
-    assert IDLE_STOP_TEXT not in "\n".join(output)
 
 
 # ---------------------------------------------------------------------------
@@ -323,40 +271,3 @@ def _receipt_from(output: list[str]) -> dict:
         if text.startswith("{"):
             return json.loads(text)
     raise AssertionError(f"没有 JSON 回执：{output!r}")
-
-
-def test_real_loopback_space_list_roundtrip(gateway, business_only_wire, tmp_path, monkeypatch) -> None:
-    from agent_py_agent.cli.space_commands import (
-        BusinessCommandSession,
-        business_client_for_agent,
-        consume_business_command,
-    )
-
-    client = _thin_client(gateway)
-    created = consume_business_command(
-        "/space create 验收空间", session=BusinessCommandSession(business_client_for_agent(client))
-    )
-    assert created["ok"] is True, created
-    assert created["state"] == "completed"
-    space_id = created["data"]["space_id"]
-    business_only_wire.clear()
-
-    event, params, _runtime, input_area, output, reconciler = _seam_setup(
-        gateway, running=False, tmp_path=tmp_path
-    )
-    _block_non_business_paths(monkeypatch, output)
-    params.agent = client
-    input_area.text = "/space list"
-
-    tui_keybindings._submit_input_area(event, params)
-
-    assert [item["body"]["action"] for item in business_only_wire] == ["spaces.list"]
-    assert [item["path"] for item in business_only_wire] == ["/client/business"]
-    assert reconciler.rows == []
-    assert IDLE_STOP_TEXT not in "\n".join(output)
-    receipt = _receipt_from(output)
-    assert receipt["ok"] is True, receipt
-    assert receipt["state"] == "completed", receipt
-    assert any(
-        item.get("space_id") == space_id for item in receipt["data"].get("items", [])
-    ), receipt

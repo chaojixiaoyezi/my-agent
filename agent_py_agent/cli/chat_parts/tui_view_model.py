@@ -1730,7 +1730,6 @@ def _tool_terminal_detail(event: TuiEvent, active: TuiBlock) -> str:
 
 _MANAGEMENT_TOOL_LABELS = {
     "scripts": "脚本", "schedule": "计划任务",
-    "spaces": "空间", "business_spaces": "空间", "background_agents": "后台代理",
 }
 
 
@@ -1777,7 +1776,7 @@ def _management_preview(tool: str, data: dict | list) -> str:
         if collections:
             collection_key, items = next((row for row in collections if row[0] in (tool, "items", "jobs")), collections[0])
     if items is not None:
-        known = collection_key in (tool, "items", "jobs", "spaces", "agents")
+        known = collection_key in (tool, "items", "jobs")
         heading = f"共 {len(items)} 个{label}" if known else f"{_preview_label(collection_key)}：{len(items)} 项"
         names = [name for item in items[:3] if (name := _tool_item_name(item))]
         return prefix + heading + ("：" + "、".join(names) + ("…" if len(items) > 3 else "") if names else "")

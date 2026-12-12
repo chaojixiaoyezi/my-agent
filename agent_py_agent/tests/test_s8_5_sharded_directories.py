@@ -13,7 +13,6 @@ import pytest
 from agent_py_agent.agent.common import sharded_dir_routing as routing
 from agent_py_agent.agent.conversation import display_archive as archive
 from agent_py_agent.agent.conversation import display_archive_maintenance as maintenance
-from agent_py_agent.agent.gateway_parts.business_api_v13_readers import _OwnerReaders
 from agent_py_agent.agent.local_storage.records import confirm_local_store_files_legacy_empty
 from agent_py_agent.agent.local_storage.store import LocalStore
 
@@ -84,22 +83,6 @@ def test_oversized_manifest_retains_legacy_routing(tmp_path):
     assert routing.legacy_fallback_enabled(tmp_path)
 
 
-# LLM: 使用真实业务日志入口核验新旧布局；归档 ID 的扇出不改变对外引用。
-# 函数用途: 同时验证展示分页与业务日志的两种磁盘布局。
-def test_display_and_business_log_read_both_layouts(display_store):
-    store, root = display_store
-    sharded, new_dir = _publish(store, root, "new body")
-    legacy, legacy_dir = _publish(store, root, "old body")
-    flat = root / legacy["archive_id"]
-    legacy_dir.rename(flat)
-    assert new_dir.is_dir()
-    assert not (root / sharded["archive_id"]).exists()
-    reader = _OwnerReaders(root.parent, "owner", store, None)
-    for reference, directory, body in ((sharded, new_dir, "new body"), (legacy, flat, "old body")):
-        archive_id = reference["archive_id"]
-        assert archive.resolve_display_archive_dir(root, archive_id) == directory
-        assert archive.read_display_archive_page(store, reference, 0)["rows"][0]["text"] == body
-        assert reader.logs({"source_ref": archive_id}).records[0].value["chunks"][0]["text"] == body
 
 
 # LLM: 清单标记仅在根无平铺归档时发表，之后缺失路径不能触发任何平铺目录探测。

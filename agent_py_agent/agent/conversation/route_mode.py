@@ -124,37 +124,13 @@ def execute_route_control(agent, command, thread, *, actor_id: str = "", channel
         value = parse_route_mode(command.value)
         setting = (route_setting(agent, thread, actor_id=actor_id, channel=channel) if value == "status"
                    else set_route_mode(agent, thread, value, actor_id=actor_id, channel=channel))
-        capacity = _route_capacity(agent, thread, actor_id=actor_id, channel=channel)
-        limit = '不限' if capacity.get('unlimited') else capacity['limit']
-        available = '不限' if capacity.get('unlimited') else capacity['available']
-        label = (f"{capacity['used']}/{limit}；剩余 {available}；无归属 {capacity['unassigned']}"
-                 if capacity.get('known') else '未知（读取不完整）')
-        message = (f"route：{str(setting['enabled']).lower()}；来源：{setting['source']}（当前会话/发送者）。"
-                   f"后台 Agent 用量/上限：{label}。")
+        message = f"route：{str(setting['enabled']).lower()}；来源：{setting['source']}（当前会话/发送者）。"
         if value == 'status':
             message += _legacy_migration_hint(agent, actor_id, channel)
-        return ConversationControlResult("route", True, message, details={**setting, 'background_agents': capacity})
+        return ConversationControlResult("route", True, message, details=setting)
     except (OSError, ValueError, RuntimeError) as error:
         raise_if_setting_busy(error)
         return ConversationControlResult("route", False, f"当前会话路由设置不可用：{error}")
-
-
-# LLM: 从已认证的控制线程建立只读查询身份，复用原配额统计；可推进有界缓存，不能创建身份/任务或把未知补零。
-# 函数用途: 为route控制返回已知容量或明确未知的只读投影。
-def _route_capacity(agent, thread, *, actor_id: str = '', channel: str = ''):
-    from uuid import uuid4
-
-    from .background_agent_quota import unknown_background_agent_quota
-    from .background_agents import BackgroundAgentService
-    from .host_actor import HostChannelActor
-
-    try:
-        actor = HostChannelActor(str(agent.home_paths.owner_id), thread.thread_id, 'route-' + uuid4().hex,
-            channel or 'local', '', actor_id or thread.canonical_user_id)
-        summary = BackgroundAgentService(agent).quota_summary(actor=actor)
-        return {**summary, 'known': summary['coverage'] == 'complete'}
-    except (AttributeError, KeyError, OSError, TypeError, ValueError, RuntimeError):
-        return {**unknown_background_agent_quota(agent), 'known': False}
 
 
 # LLM: 旧偏好仅在status按当前可信IM actor懒读；缺失不创建，坏记录只报告提示不可用，绝不写入route。

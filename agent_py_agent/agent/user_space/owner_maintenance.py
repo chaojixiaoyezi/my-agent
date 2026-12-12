@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -24,16 +25,31 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import NoFollowPathError, list_names_beneath, open_directory_beneath
-from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    list_names_beneath,
+    open_directory_beneath,
+    read_bytes_beneath,
+    write_bytes_atomic_beneath,
+)
+from ..common.owner_write_errors import BackgroundCommitRefused, ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
+from ..conversation.retired_business import (
+    SESSION_SPACE_KEY,
+    legacy_business_assignment,
+    legacy_business_thread,
+)
+from ..conversation.store_layout import ConversationStorage
+from ..conversation.store_threads import ThreadStore
 from ..memory_store.candidate_index_repair import (
     register_waker as register_candidate_repair_waker,  # noqa: F401
 )
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
+from ..workflows.models import redact_bearer_values
+from .directory_paging import directory_page
 from .home_layout import MyAgentHomePaths
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
-from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
+from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS, owner_conversation_roots
 
 if TYPE_CHECKING:
     from ..scheduler.history_index import SchedulerHistoryCheckpoint
@@ -113,12 +129,14 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
         require_agent_managed_owner_generation(agent, "request_admission")
     except Exception:
         return None
-    _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
-    _advance_cli_storage_migration(home, now=now, config=getattr(agent, "config", None))
-    refresh_owner_asset_usage(agent, home, now=now)
-    # 固化候选与修复任务（S5）：紧跟使用账刷新，同一间隔；不调用模型，故障内部隔离。
-    refresh_owner_asset_candidates(agent, home, now=now)
-    run_owner_description_backfill(agent, home, now=now)
+    with owner_maintenance_target(home.owner_home_dir) as current_owner:
+        if not current_owner:
+            return None
+        _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
+        _advance_cli_storage_migration(home, now=now, config=getattr(agent, "config", None))
+        refresh_owner_asset_usage(agent, home, now=now)
+        refresh_owner_asset_candidates(agent, home, now=now)
+        run_owner_description_backfill(agent, home, now=now)
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
@@ -359,14 +377,60 @@ def advance_scheduler_history_slice(
     return SchedulerHistoryMaintenance(checkpoint, progressed, logged_at, error)
 
 
+@contextmanager
+def owner_maintenance_target(owner_home: str | Path, *, writing: bool = True):
+    """发现页可能过期。实际写片沿原账号事务复核注册状态与目录身份，不在归档后补建家目录。"""
+    home = Path(owner_home)
+    if home.parent.parts[-2:] != ("owners", "local") or home.name == "main":
+        yield True
+        return
+    if not home.is_dir():
+        yield False
+        return
+
+    from ..plugin_host.errors import HostAPIError
+    from ..plugin_host.owner_context import validate_local_user_id
+    from .local_user_store import LocalUserStore
+
+    try:
+        uid = validate_local_user_id(home.name)
+    except HostAPIError:
+        # 非注册表编号的旧本地 owner 仍沿原维护语义。
+        yield True
+        return
+    store = LocalUserStore(home.parents[2])
+    record = store.read_record(uid)
+    if record is None:
+        # 历史普通本地 owner 可能从未登记，不能给只读发现创建账号锁或跳过其存量维护。
+        yield store.deletion_receipt(uid) is None and home.is_dir()
+        return
+    with store.locked(("local_users", f"{uid}.json")) if writing else nullcontext():
+        if writing:
+            record = store.read_record(uid)
+        if record is None or record["user"]["status"] not in {"enabled", "disabled"}:
+            yield False
+            return
+        try:
+            identity = store.directory_identity(("owners", "local", uid))
+        except FileNotFoundError:
+            identity = None
+        yield identity is not None and identity == record["provision"].get("home_identity")
+
+
 def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -> bool:
     from ..local_storage.fts_upgrade import next_upgrade_at
 
     home = Path(owner_home)
+    with owner_maintenance_target(home, writing=False) as current_owner:
+        if not current_owner:
+            return False
     current = float(now if now is not None else time.time())
     previous = _read_fts_maintenance_state(_maintenance_state_path(home))
     maintenance_fence(previous)
     maintenance_fence(previous.get('storage_maintenance', {}))
+    # 已开始未完成的退役迁移按退避自行到期；尚无收据时随下一次到期维护开始，不打乱维护节奏。
+    if home.is_dir() and retirement_due(home, now=current, started_only=True):
+        return True
     due = next_upgrade_at(home, previous, current)
     if due is not None and due <= current:
         return True
@@ -705,12 +769,22 @@ def run_owner_retention_if_due(
     current = float(now if now is not None else time.time())
     if not owner_maintenance_due(home.owner_home_dir, now=current):
         return OwnerMaintenanceResult(False, 'not_due')
+    with owner_maintenance_target(home.owner_home_dir) as current_owner:
+        if not current_owner:
+            return OwnerMaintenanceResult(False, 'not_due')
+        return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+
+
+def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config):
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with locked_json_path(state_path):
         previous = _read_fts_maintenance_state(state_path)
         maintenance_fence(previous)
         maintenance_fence(previous.get('storage_maintenance', {}))
+        retirement = None
+        if retirement_due(Path(home.owner_home_dir), now=current):
+            retirement = _advance_business_retirement_isolated(home, now=current)
         retention_due = _retention_maintenance_due(home.owner_home_dir, now=current)
         try:
             projection = _advance_local_fts_projection(home, previous, current)
@@ -720,6 +794,8 @@ def run_owner_retention_if_due(
             # 一个不可读的 FTS 候选保留原续点，仍让已到期的留存处理其他库。
             projection = None
         if not retention_due:
+            if projection is None and retirement is not None:
+                return OwnerMaintenanceResult(True, "business_retirement_" + retirement["state"])
             return _write_local_fts_projection(state_path, previous, projection)
         if _storage_fence_lagging(previous):
             # 不续旧storage快照的游标与旧裁决：去掉后配额续片不再适用，本拍由保留服务重新判定，各通道从头开新一轮。
@@ -1379,6 +1455,7 @@ def _timestamp(value: object) -> float:
 __all__ = [
     "OwnerMaintenanceResult",
     "owner_maintenance_due",
+    "owner_maintenance_target",
     "owner_retention_maintenance_at",
     "run_owner_retention_if_due",
     "owner_lock_sidecar_dirs",
@@ -1629,10 +1706,13 @@ def advance_requested_candidate_index(base_home, config, commit_owner, *, on_cor
     from ..memory_store.candidate_index_repair import step
 
     def advance(home):
-        report = _advance_candidate_read_index(
-            home, lambda operation: commit_owner(home.owner_id, operation), config=config, raise_on_error=True,
-        )
-        return report is None or not report['pending']
+        with owner_maintenance_target(home.owner_home_dir) as current_owner:
+            if not current_owner:
+                return True
+            report = _advance_candidate_read_index(
+                home, lambda operation: commit_owner(home.owner_id, operation), config=config, raise_on_error=True,
+            )
+            return report is None or not report['pending']
 
     return step(base_home, advance, on_corrupt=on_corrupt)
 
@@ -1717,10 +1797,8 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     lanes = storage.get('preservation_lanes', storage.get('coordinator_lanes'))
     if isinstance(lanes, dict) and (lanes.get('pending_kinds') or lanes.get('errors')):
         quota_only = False
-    idle = storage.get('background_agent_idle')
     candidate_index = storage.get('candidate_read_index')
     if (storage.get('capacity_maintenance_deferred') or storage.get('capacity_source_cursor')
-            or isinstance(idle, dict) and idle.get('pending') is True
             or isinstance(candidate_index, dict) and candidate_index.get('pending') is True):
         quota_only = False
     if (storage.get('retention_deletion_safe') is False
@@ -1815,14 +1893,11 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         lanes = storage.get('lane_reports', {})
         pins = lanes.get('subagents', {})
         tools = lanes.get('tool_outputs', {})
-        idle = storage.get('background_agent_idle') or {}
         opaque_progress = (
             (pins.get('deferred_reason') == 'pins_incomplete'
              and not pins.get('errors') and not pins.get('skipped', {}).get('pin_lock_busy'))
             or (tools.get('deferred_reason') in ('tool_output_offset_pages', 'tool_output_index_compaction')
                 and not tools.get('errors'))
-            or (idle.get('pending') is True and not idle.get('unavailable')
-                and (idle.get('pending_reason') or idle.get('task_projection')))
         )
         _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
         write_json_file_atomic_unlocked(state_path, payload)
@@ -1941,24 +2016,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['creation_root_retirement'] = step()
         # 先完成本拍的已提交读取，再唤醒同一库存库的维护写者。
         advance_capacity()
-
-    def advance_background_agent_idle(state):
-        from ..conversation.background_idle_maintenance import maintain_background_idle_page
-
-        previous_storage = previous.get('storage_maintenance', {})
-        previous_idle = previous_storage.get('background_agent_idle', {})
-        prior = previous_idle if isinstance(previous_idle, dict) else {}
-        pass_started_at = state.get('pass_started_at')
-        if (prior.get('pending') is False and prior.get('candidate_page_done') is True
-                and prior.get('unavailable') == 0 and previous_storage.get('continuation_pending') is True
-                and pass_started_at is not None and pass_started_at == previous_storage.get('pass_started_at')):
-            return  # 此通道已完成，其他通道续片不能再次从目录头启动本轮。
-        state.pop('background_agent_idle', None)
-        result = maintain_background_idle_page(home, config, prior, now=now)
-        if result is not None:
-            state['background_agent_idle'] = result
-            if result['pending']:
-                state['continuation_pending'] = True
 
     # 基础Home的默认身份元数据可为空；只按原解析器的精确local/main路径补齐，显式冲突仍由下方门拒绝。
     home = _default_identity_home(home)
@@ -2231,7 +2288,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['projection_source_revisions'] = source_revisions
         state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
         advance_creation_root_retirement(state)
-        advance_background_agent_idle(state)
         advance_candidate_read_index(state)
         return state
     if not state_locked:
@@ -2486,7 +2542,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         for key in state['pending_kinds'])
     state['deletion_enabled'] = False
     advance_creation_root_retirement(state)
-    advance_background_agent_idle(state)
     advance_candidate_read_index(state)
     return state
 
@@ -2524,3 +2579,312 @@ def _maintenance_store_position(selected, home, results, position):
     position['pending'] = sorted(pending)
     resuming = position.pop('_resuming', False)
     return {'partial': more or bool(pending), 'cursor': position} if more or pending or resuming else {}
+
+
+_ARCHIVE = ("data", "retired_business", "v1")
+_RECEIPT = (*_ARCHIVE, "receipt.json")
+# 单份旧业务源记录允许读取的字节上限。
+_MAX_SOURCE_BYTES = 16 * 1024 * 1024
+# 每页退役归档最多处理的记录数。
+_RETIREMENT_PAGE_COUNT = 24
+# 这些集合包含旧业务记录。不迁移原渠道与命令审批记录。
+_COLLECTIONS = frozenset({"autonomy_grants", "autonomy_policy", "scope_rules", "scope_task_rules",
+                          "scope_task_scopes", "scope_task_constraints", "policy_command_rules", "policy_tool_config"})
+# 同一页里读不出、无主或属主不符的记录最多重试三拍，之后隔离并继续分页。
+_RETIREMENT_PAGE_ATTEMPTS_COUNT = 3
+# 隔离归档只留坏记录前 64 KiB 原文（已脱敏）供核查，完整长度与摘要另记，原文件不动。
+_QUARANTINE_RAW_BYTES = 64 * 1024
+# 整步失败（收据或归档写不进）按次退避，最长一天；保留、FTS 与存储维护照常运行。
+_RETIREMENT_RETRY_SECONDS = (300, 3600, 86400)
+_RETIREMENT_CONTRACT_ERRORS = (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError, BackgroundCommitRefused)
+
+
+def _read(root, parts):
+    raw = read_bytes_beneath(root, parts, max_bytes=_MAX_SOURCE_BYTES)
+    if raw is None:
+        return None
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("BUSINESS_RETIREMENT_RECORD_INVALID")
+    return result
+
+
+def _publish(root, parts, value):
+    write_bytes_atomic_beneath(
+        root, parts, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode(),
+    )
+
+
+def _archive(root, source, value):
+    identity = hashlib.sha256("/".join(source).encode()).hexdigest()
+    parts = (*_ARCHIVE, "records", identity[:2], identity + ".json")
+    if _read(root, parts) is None:
+        _publish(root, parts, {"source": source, "record": redact_bearer_values(value)})
+
+
+def _thread_record(root, parts, thread, owner_id):
+    selected = thread.metadata.get(SESSION_SPACE_KEY)
+    roster = legacy_business_thread(thread)
+    if selected is None and not roster:
+        return
+    if thread.owner_id not in ("", owner_id):
+        raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+    fields = {"thread_id": thread.thread_id, "selected_space": selected, "legacy_worker": roster}
+    if roster:
+        fields["identity"] = thread.metadata.get("background_agent")
+        fields["controller"] = thread.metadata.get("business_controller") is True
+    _archive(root, parts, fields)
+
+
+def _assignment_record(root, parts, task, threads, owner_id):
+    if not legacy_business_assignment(task):
+        return False
+    source = threads.load(task.sender_thread_id)
+    target = threads.load(task.target_thread_id)
+    # 早期线程记录没有 owner_id，读出为空串；与 _thread_record 一样按本 owner 目录里的旧记录处理。
+    if any(thread.owner_id not in ("", owner_id) for thread in (source, target) if thread is not None):
+        raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+    # 先保存原终态或未决记录。未知效果保留原派发键、绑定和执行引用。
+    _archive(root, parts, {
+        "task_id": task.task_id,
+        "status": task.status,
+        "sender_thread_id": task.sender_thread_id,
+        "target_thread_id": task.target_thread_id,
+        "task_run_id": task.task_run_id,
+        "conversation_request_id": task.conversation_request_id,
+        "body_guidance_id": task.body_guidance_id,
+        "dedupe_key": task.dedupe_key,
+        "result_refs": task.result_refs,
+        "business_context": task.metadata.get("business_context"),
+        "disposition": ("original_terminal" if task.status in {"done", "failed", "cancelled"}
+                        else "unknown_effect" if source is not None and target is not None else "orphaned"),
+    })
+    return task.status not in {"done", "failed", "cancelled"}
+
+
+def archive_retired_wake(home, store, thread, task):
+    """唤醒收口前把准确原记录放进同一 owner 私有归档。"""
+    root = Path(home.owner_home_dir)
+    owner = str(home.owner_id)
+    parts = store.storage.root.absolute().relative_to(root.absolute()).parts
+    _thread_record(root, (*parts, "threads", thread.thread_id + ".json"), thread, owner)
+    if task is not None and _assignment_record(root, (*parts, "session_tasks", task.task_id + ".json"), task, store.threads, owner):
+        return store.session_tasks.reconcile_legacy_retirement(task)
+    return task
+
+
+def _failure_code(exc):
+    text = str(exc)
+    return text if text.startswith("BUSINESS_RETIREMENT_") else type(exc).__name__
+
+
+def _quarantine(root, source, code, attempts):
+    """坏记录原文件不动：有界原文、长度与摘要连同原因码放进同一 owner 私有归档。"""
+    identity = hashlib.sha256("/".join(source).encode()).hexdigest()
+    try:
+        raw = read_bytes_beneath(root, tuple(source), max_bytes=_MAX_SOURCE_BYTES)
+    except (OSError, ValueError):
+        raw = None
+    _publish(root, (*_ARCHIVE, "quarantine", identity[:2], identity + ".json"), {
+        "source": list(source), "code": code, "attempts": attempts,
+        "size": None if raw is None else len(raw),
+        "sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+        "raw": None if raw is None else redact_bearer_values(
+            raw[:_QUARANTINE_RAW_BYTES].decode("utf-8", errors="replace")),
+    })
+
+
+def _report_settled(store_root, task):
+    """与唤醒收口同一去重键，任一路径先收口都只回报一次；只为真正收口的旧派活组装完整 Store。"""
+    from types import SimpleNamespace
+
+    from ..conversation.session_task_report import report_task_result
+    from ..conversation.store import ConversationStore
+
+    report_task_result(SimpleNamespace(conversation_store=ConversationStore(store_root, initialize=False)), task)
+
+
+# LLM: 单条记录失败只记原因码，不挡同页其它记录；本页刚收口的旧派活沿原回报合同告知发起会话一次。
+# 函数用途: 归档一页旧线程或旧派活记录，失败记录交给调用方按页有界重试。
+def _archive_page(root, owner, store_parts, lane, names, failures):
+    from ..conversation.session_tasks import SessionTaskStore
+
+    storage = ConversationStorage(root.joinpath(*store_parts), initialize=False)
+    threads = ThreadStore(storage)
+    tasks = SessionTaskStore(storage) if lane == "session_tasks" else None
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        parts = (*store_parts, lane, name)
+        try:
+            if tasks is None:
+                thread, error = threads.load_report(name[:-5])
+                if error is not None:
+                    raise ValueError("BUSINESS_RETIREMENT_THREAD_UNREADABLE")
+                if thread is not None:
+                    _thread_record(root, parts, thread, owner)
+                continue
+            try:
+                task = tasks.load(name[:-5])
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise ValueError("BUSINESS_RETIREMENT_TASK_UNREADABLE") from exc
+            if task is None:
+                continue
+            if task.task_id != name[:-5]:
+                raise ValueError("BUSINESS_RETIREMENT_TASK_ID_MISMATCH")
+            if _assignment_record(root, parts, task, threads, owner):
+                settled = tasks.reconcile_legacy_retirement(task)
+                if settled is not None:
+                    _report_settled(storage.root, settled)
+        except _RETIREMENT_CONTRACT_ERRORS:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单条旧记录隔离，原因码进入有界重试与隔离归档。
+            failures[parts] = _failure_code(exc)
+
+
+def _archive_store_page(root, owner, state, failures, limit):
+    index = state["index"]
+    parts, lane = tuple(state["stores"][index]), state["lane"]
+    names = []
+    try:
+        names, cursor, done = directory_page(root, (*parts, lane), state["cursor"], limit, require_dir_fd=False)
+        _archive_page(root, owner, parts, lane, names, failures)
+    except _RETIREMENT_CONTRACT_ERRORS:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 整个车道读不出时同样有界重试后隔离，不挡其余库。
+        failures[(*parts, lane)] = _failure_code(exc)
+        done = True
+    if not done:
+        return {"cursor": cursor}, len(names)
+    if lane == "threads":
+        return {"lane": "session_tasks", "cursor": {}}, len(names)
+    return {"index": index + 1, "lane": "threads", "cursor": {}}, len(names)
+
+
+def _settle_position(root, owner, state, failures, step):
+    """有失败且未满三次时原位置下拍重试；否则隔离失败记录并前进到 step。"""
+    attempts = int(state.get("attempts") or 0) + 1 if failures else 0
+    if failures and attempts < _RETIREMENT_PAGE_ATTEMPTS_COUNT:
+        # 已归档记录与已收口派活重试时幂等跳过。
+        return {**state, "attempts": attempts}, False
+    quarantined = dict(state.get("quarantined") or {})
+    for source, code in failures.items():
+        _quarantine(root, source, code, attempts)
+        quarantined[code] = quarantined.get(code, 0) + 1
+        _logger.warning("BUSINESS_RETIREMENT_RECORD_QUARANTINED owner=%s code=%s source=%s",
+                        owner, code, "/".join(source))
+    return {**state, **step, "attempts": 0, "quarantined": quarantined}, True
+
+
+def _archive_owner_data(root, owner, failures):
+    catalog = ("data", "business", "catalog.json")
+    for parts in (catalog, *(("data", "business_v13", name + ".json") for name in sorted(_COLLECTIONS))):
+        try:
+            value = _read(root, parts)
+            if value is None:
+                continue
+            if parts == catalog and value.get("owner_id", owner) != owner:
+                raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+            _archive(root, parts, value)
+        except _RETIREMENT_CONTRACT_ERRORS:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 同上，单个旧文件隔离。
+            failures[parts] = _failure_code(exc)
+
+
+def _fresh_receipt(owner):
+    return {"schema": "business_retirement.v1", "owner_id": owner, "state": "pending", "stores": None,
+            "index": 0, "lane": "threads", "cursor": {}, "attempts": 0, "quarantined": {}}
+
+
+def _load_receipt(root, owner):
+    """读不出、形状不符或属主不符的收据先隔离再从头重来；归档按来源幂等，重来不重复改原记录。"""
+    try:
+        state = _read(root, _RECEIPT)
+        if state is None:
+            return _fresh_receipt(owner)
+        if state.get("owner_id") != owner:
+            raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+        if state.get("state") == "complete":
+            return state
+        stores = state.get("stores")
+        if not ((stores is None or (isinstance(stores, list) and all(isinstance(item, list) for item in stores)))
+                and type(state.get("index")) is int and 0 <= state["index"] <= len(stores or ())
+                and state.get("lane") in ("threads", "session_tasks") and isinstance(state.get("cursor"), dict)):
+            raise ValueError("BUSINESS_RETIREMENT_RECEIPT_INVALID")
+        return state
+    except (OSError, ValueError) as exc:
+        _quarantine(root, _RECEIPT, _failure_code(exc), 1)
+        return _fresh_receipt(owner)
+
+
+def retirement_due(root: Path, *, now: float | None = None, started_only: bool = False) -> bool:
+    try:
+        state = _read(root, _RECEIPT)
+    except (OSError, ValueError):
+        return True  # 坏收据由推进步骤隔离后重来。
+    if state is None:
+        return not started_only
+    if state.get("state") == "complete":
+        return False
+    retry_at = state.get("retry_at")
+    current = time.time() if now is None else now
+    return not (isinstance(retry_at, (int, float)) and retry_at > current)
+
+
+def advance_business_retirement(home) -> dict:
+    """在现有 owner 维护事务内推进；每次至多处理一页记录，坏记录有界重试后隔离，切代收据照常推进。"""
+    root = Path(home.owner_home_dir)
+    owner = str(home.owner_id)
+    state = _load_receipt(root, owner)
+    if state.get("state") == "complete":
+        return state
+    state = {key: value for key, value in state.items() if key not in ("step_failures", "retry_at", "error_code")}
+    advanced = True
+    if state["stores"] is None:
+        failures = {}
+        _archive_owner_data(root, owner, failures)
+        state, advanced = _settle_position(root, owner, state, failures, {
+            "stores": [list(path.relative_to(root).parts) for path in owner_conversation_roots(home)],
+            "index": 0, "lane": "threads", "cursor": {}})
+    # 小 owner 一次维护即可走完；空车道也占一份预算，单次持锁处理量仍以一页为界。
+    budget = _RETIREMENT_PAGE_COUNT
+    while advanced and budget > 0 and state["stores"] is not None and state["index"] < len(state["stores"]):
+        failures = {}
+        step, used = _archive_store_page(root, owner, state, failures, budget)
+        state, advanced = _settle_position(root, owner, state, failures, step)
+        budget -= max(used, 1)
+    if state["stores"] is not None and state["index"] == len(state["stores"]):
+        state = {"schema": "business_retirement.v1", "owner_id": owner, "state": "complete",
+                 "session_selection": "default", "stores_covered": len(state["stores"]),
+                 "quarantined": state.get("quarantined") or {}}
+    _publish(root, _RECEIPT, state)
+    return state
+
+
+# LLM: 退役迁移与保留、FTS、存储维护隔离；整步失败只在收据记退避（收据也写不进时只留日志），两类执行合同错误照原规矩上抛。
+# 函数用途: 推进一页退役迁移，失败时返回 deferred 而不中断本次 owner 维护。
+def _advance_business_retirement_isolated(home, *, now):
+    try:
+        home = _default_identity_home(home)
+        return advance_business_retirement(home)
+    except _RETIREMENT_CONTRACT_ERRORS:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 迁移失败不能挡住同 owner 其它维护或别的 owner。
+        code = _failure_code(exc)
+        owner = str(getattr(home, "owner_id", "") or "")
+        failures = None
+        try:
+            root = Path(home.owner_home_dir)
+            state = _read(root, _RECEIPT) or _fresh_receipt(owner)
+            failures = int(state.get("step_failures") or 0) + 1
+            if owner and state.get("owner_id") == owner and state.get("state") != "complete":
+                delay = _RETIREMENT_RETRY_SECONDS[min(failures, len(_RETIREMENT_RETRY_SECONDS)) - 1]
+                _publish(root, _RECEIPT, {**state, "step_failures": failures, "retry_at": now + delay,
+                                          "error_code": code})
+        except _RETIREMENT_CONTRACT_ERRORS:
+            raise
+        except Exception:  # noqa: BLE001 - 收据写不进时下拍再试，只留日志。
+            failures = None
+        _logger.warning("BUSINESS_RETIREMENT_DEFERRED owner=%s code=%s step_failures=%s", owner, code, failures)
+        return {"state": "deferred", "error_code": code}

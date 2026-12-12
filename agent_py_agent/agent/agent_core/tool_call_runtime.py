@@ -19,14 +19,14 @@ _LOGGER = logging.getLogger(__name__)
 from .. import runtime_errors
 from ..capability import pack_verification_hooks, skill_learning_host_feedback
 from ..common import hot_json, log_redaction
-from ..common.cancellation import ToolCancelled, cancellation_requested
+from ..common.cancellation import ToolCancelled
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..conversation import (
     authority,
     business_access,
-    business_context,
     input_media,
     process_events,
+    retired_business,
     task_promotion,
 )
 from ..gateway_parts import event_points
@@ -65,7 +65,7 @@ from .tool_guard.agent_budget_stage import (
     ToolAgentBudgetStageRequest,
     maybe_block_tool_agent_budget,
 )
-from .tool_loop import deliverable_closeout, recovery, round_execution
+from .tool_loop import recovery, round_execution
 from .tool_loop.round_execution import ToolCallExecuteParams
 from .tool_runtime_ledger import write_boundary_with_runtime_ledger
 
@@ -153,7 +153,7 @@ def guarded_tool_call_result(runtime_request: ToolCallRuntimeRequest):
 def _business_scope_preflight(runtime_request):
     """授权装配尚未进入工具；显式写前拒绝送回原executor，不让外层猜副作用。"""
     try:
-        return business_context.business_execution_policy_scope(runtime_request.agent), None
+        return retired_business.business_execution_policy_scope(runtime_request.agent), None
     except (tool_errors.HostAPIError, business_access.BusinessError) as error:
         effect = error.outcome if isinstance(error, tool_errors.HostAPIError) else error.effect_outcome
         if effect != 'not_started':
@@ -381,13 +381,6 @@ def _tool_liveness_context(runtime_request: ToolCallRuntimeRequest) -> dict[str,
 # 函数用途: 为宿主结构化检查提供完整输出，防止预览截断或展示脱敏掩盖数据变化。
 def _archive_runtime_tool_output(runtime_request, call, outcome):
 
-    if call.tool_name == "business_assets_versions_accept" and outcome.ok:
-
-        adoption = call.arguments.get("params")
-        if isinstance(adoption, dict) and not cancellation_requested():
-            landing = deliverable_closeout.adopted_delivery_receipts(runtime_request.agent, runtime_request.request.params, adoption)
-            if landing:
-                outcome = fast_replace(outcome, result_envelope={**outcome.result_envelope, "landing": landing})
     parent = runtime_request.call
     nested = call.call_id != parent.call_id
     if nested:

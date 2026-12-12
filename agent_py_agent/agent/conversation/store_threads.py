@@ -44,7 +44,7 @@ from .store_layout import ConversationStorage
 from .verbose import VERBOSE_LEVEL_SOURCES
 
 if TYPE_CHECKING:
-    from .business_contracts import BackgroundAgentIdentity
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -1280,19 +1280,7 @@ class ThreadStore:
             return None, runtime_error_report(exc, context="conversation.thread.predecessor")
         return prior, None
 
-    def load_background_identity(self, thread_id: str, *, owner_id: str) -> BackgroundAgentIdentity | None:
-        """复核规范文件和继任发表，只返回不可变后台身份，不向调用方暴露缓存线程。"""
-        if not thread_id:
-            return None
-        thread, _ = self._load_path_report(self.storage.thread_path(thread_id), thread_id=thread_id, clone=False)
-        if thread is None or thread.owner_id != owner_id:
-            return None
-        from .background_team_lifecycle import background_identity
 
-        return background_identity(thread)
-
-    # LLM: store_threads 的持久化合同：读取必需线程，不存在时抛出原 KeyError，供跨领域写入校验；修改须同步本领域调用方与存储回归。
-    # 函数用途: 读取必需线程，不存在时抛出原 KeyError，供跨领域写入校验。
     def require(self, thread_id: str) -> ConversationThread:
         thread = self.load(thread_id)
         if thread is None:

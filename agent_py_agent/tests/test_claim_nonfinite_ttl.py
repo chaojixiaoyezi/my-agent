@@ -7,10 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore, store_claims
-from agent_py_agent.agent.conversation.background_execution_view import (
-    ExecutionViewError,
-    validate_execution_claim,
-)
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
 _ABSENT = object()
@@ -59,9 +55,6 @@ def test_running_bad_ttl_is_read_error_and_cannot_reacquire_or_renew(tmp_path, v
     with pytest.raises(DataCorruptionError):
         store.claims.renew({"thread_id": thread.thread_id, "claim_id": claim["claim_id"]})
     assert path.read_bytes() == before
-    with pytest.raises(ExecutionViewError) as caught:
-        validate_execution_claim(thread, {"status": "running", "expires_at": value})
-    assert caught.value.code == "CLAIM_UNREADABLE"
 
 
 @pytest.mark.parametrize("value", [0, "123.5", _ABSENT])

@@ -71,7 +71,7 @@ from .schema_detail import (
     schema_detail_page_budget,
     scoped_schema_presentation,
 )
-from .versioned_input_decoder import dead_business_spaces_redirect, retired_tool_aliases
+from .versioned_input_decoder import RETIRED_BUSINESS_TOOL_GUIDANCE, RETIRED_BUSINESS_TOOLS
 
 if TYPE_CHECKING:
     from ..user_space.owner_policy import EffectiveOwnerPolicy
@@ -530,10 +530,9 @@ def _search_deferred_tool_result(
 ) -> ToolHandlerOutcome:
     requested = list(dict.fromkeys(names or []))
     unavailable_names = {name for name, _code, _reason in snapshot.unavailable_tools}
-    aliases = retired_tool_aliases()
     query_names = []
-    if query and (snapshot.runtime(query) is not None or query in unavailable_names or query in aliases
-                  or query in tool_aliases.RENAMED_TOOLS or query == "business_spaces"):
+    if query and (snapshot.runtime(query) is not None or query in unavailable_names or query in RETIRED_BUSINESS_TOOLS
+                  or query in tool_aliases.RENAMED_TOOLS):
         query_names = [query]
     elif tool_aliases.RENAMED_TOOLS:
         # 旧名只按完整标识符解析，后跟用途时仍走同一个授权与动作检查。
@@ -622,7 +621,6 @@ def _resolve_tool_search_names(registry: Any, snapshot: ToolRuntimeSnapshot, nam
     specs, not_found, unavailable, renamed_aliases = [], [], [], []
     seen_specs: set[str] = set()
     failures = {name: (code, reason) for name, code, reason in snapshot.unavailable_tools}
-    aliases = retired_tool_aliases()
     for name in names:
         runtime = snapshot.runtime(name)
         direct_authorized = snapshot.allowed_tools is None or name in snapshot.allowed_tools
@@ -645,64 +643,11 @@ def _resolve_tool_search_names(registry: Any, snapshot: ToolRuntimeSnapshot, nam
                 specs.append(spec)
                 seen_specs.add(spec.name)
             continue
-        if name == "business_spaces":
-            redirect = dead_business_spaces_redirect({})
-            renamed_aliases.append(
-                {
-                    "requested": name,
-                    "target": redirect.get("target_tool") or redirect.get("target_tools") or "business_space",
-                    "action": "",
-                    "authorized": False,
-                    "available": False,
-                    "redirect_only": True,
-                    "next_action": redirect["next_action"],
-                }
-            )
-            unavailable.append(
-                {
-                    "name": name,
-                    "category": "spaces",
-                    "error_code": "TOOL_RETIRED_REDIRECT",
-                    "reason": str(redirect["next_action"]),
-                }
-            )
-            continue
-        if name in aliases:
-            target, alias_act = aliases[name]
-            target_auth = snapshot.allowed_tools is None or target in snapshot.allowed_tools
-            target_rt = snapshot.runtime(target) if target_auth else None
-            action_permitted = False
-            if target_rt is not None and target_rt.exposure.model_visible:
-                enum_vals = _declared_schema_actions(target_rt.model_spec)
-                action_permitted = enum_vals is None or alias_act in enum_vals
-            renamed_aliases.append(
-                {
-                    "requested": name,
-                    "target": target,
-                    "action": alias_act,
-                    "authorized": bool(target_auth and (target_rt is None or action_permitted)),
-                    "available": bool(target_rt is not None and target_rt.exposure.model_visible and action_permitted),
-                }
-            )
-            if target_rt is not None and target_rt.exposure.model_visible and action_permitted:
-                if target_rt.model_spec.name not in seen_specs:
-                    specs.append(target_rt.model_spec)
-                    seen_specs.add(target_rt.model_spec.name)
-            elif target in failures or name in failures:
-                code, reason = failures.get(target) or failures[name]
-                tool = registry.tools.get(target) or registry.tools.get(name)
-                unavailable.append(
-                    {
-                        "name": name,
-                        "target": target,
-                        "action": alias_act,
-                        "category": tool.model_spec.category if tool else "general",
-                        "error_code": code,
-                        "reason": reason,
-                    }
-                )
-            else:
-                not_found.append(name)
+        if name in RETIRED_BUSINESS_TOOLS:
+            unavailable.append({
+                "name": name, "category": "general", "error_code": "TOOL_RETIRED",
+                "reason": RETIRED_BUSINESS_TOOL_GUIDANCE,
+            })
             continue
         if not direct_authorized:
             not_found.append(name)
@@ -1561,24 +1506,7 @@ def _name_allowed_in_grants(
 ) -> bool:
     if allowed is None:
         return True
-    if ":" not in name and name in allowed:
-        return True
-    alias = retired_tool_aliases().get(name)
-    if alias is None:
-        return False
-    target, action = alias
-    if target not in allowed:
-        return False
-    if ceilings is not None:
-        target_ceiling = ceilings.get(target)
-        if target_ceiling is not None:
-            return action in target_ceiling
-    tokens = {
-        item.partition(":")[2]
-        for item in allowed
-        if item.startswith(f"{target}:")
-    }
-    return not tokens or action in tokens
+    return ":" not in name and name in allowed
 
 
 def _declared_schema_actions(spec: ToolModelSpec) -> tuple[str, ...]:
@@ -1595,7 +1523,6 @@ def _disabled_actions_for_tool(name: str, disabled_names: set[str]) -> frozenset
         return frozenset()
     blocked: set[str] = set()
     prefix = f"{name}:"
-    aliases = retired_tool_aliases()
     for item in disabled_names:
         if item.startswith(prefix):
             act = item[len(prefix) :].strip()
@@ -1603,8 +1530,6 @@ def _disabled_actions_for_tool(name: str, disabled_names: set[str]) -> frozenset
                 blocked.add(act)
         elif item == "list_tools" and name == "tool_search":
             blocked.add("catalog")
-        elif item in aliases and aliases[item][0] == name:
-            blocked.add(aliases[item][1])
     return frozenset(blocked)
 
 

@@ -8,7 +8,6 @@ import sys
 
 from agent_py_agent.cli.chat_parts import tui_agent_navigation, tui_model_menu
 
-# LLM: tui_background_agents 由 tui.py 在 TUI 启动时按需导入（后台观察），真实 TUI 进程一定会加载，所以也列入入口。
 _TUI_ENTRY_MODULES = (
     "agent_py_agent.cli.chat",
     "agent_py_agent.cli.chat_client_context",
@@ -16,7 +15,6 @@ _TUI_ENTRY_MODULES = (
     "agent_py_agent.cli.chat_parts.tui_ui_setup",
     "agent_py_agent.cli.chat_parts.tui_agent_navigation",
     "agent_py_agent.cli.chat_parts.tui_model_menu",
-    "agent_py_agent.cli.chat_parts.tui_background_agents",
 )
 _SERVER_ONLY_MODULES = (
     "agent_py_agent.agent.conversation.background_shutdown",

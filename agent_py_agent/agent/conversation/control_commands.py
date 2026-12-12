@@ -230,6 +230,15 @@ class ConversationControlResult:
 
 # LLM: 斜杠控制是显式协议，普通中文正文绝不因此获得控制权。
 # 函数用途:只识别完整斜杠命令，并把缺参数或多参数归成确定的用法错误。
+def retired_business_command_result(command: ConversationControlCommand) -> ConversationControlResult:
+    name = command.kind
+    next_step = "请在普通会话继续，或用 /sessions 查看会话。" if name == "space" else "请直接在会话中派活，或用 /route 查看自动委派设置。"
+    return ConversationControlResult(
+        name, False, f"/{name} 已移除。{next_step}", error_code="COMMAND_REMOVED",
+        details={"side_effect_state": "not_started"},
+    )
+
+
 def parse_conversation_control(
     text: object,
     *,
@@ -268,6 +277,9 @@ def parse_conversation_command(
     # 旧写法都只返回迁移提示，不能作为普通模型任务。
     if re.match(r"^/delegate(?:\s|$)", raw, re.IGNORECASE):
         return ConversationControlCommand("delegate", value=raw[len("/delegate"):].strip())
+    retired = system_slash_command_name(raw)
+    if retired in {"space", "team"}:
+        return ConversationControlCommand(retired, operation="removed")
     from .control_delivery_command import parse_delivery_command
 
     delivery = parse_delivery_command(raw)
@@ -279,8 +291,6 @@ def parse_conversation_command(
     if plugin_namespace(raw) is not None:
         return ConversationControlCommand("plugins", value=raw)
     name, trailing = match_conversation_command(raw) or ("", None)
-    if name in {"space", "team"}:
-        return ConversationControlCommand(name, value=str(trailing or "").strip(), operation="business")
     if name == "route":
         from .route_mode import parse_route_mode
 

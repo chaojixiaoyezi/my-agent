@@ -28,7 +28,6 @@ import resource  # noqa: E402
 import tty  # noqa: E402
 
 from agent_py_agent.agent.backends import keepalive_transport  # noqa: E402
-from agent_py_agent.agent.business_spaces import gap158_w7_scm as scm  # noqa: E402
 from agent_py_agent.agent.common import fd_wait  # noqa: E402
 from agent_py_agent.agent.gateway_parts.business_stream_pool import (  # noqa: E402
     NativeStreamStopped,
@@ -208,23 +207,6 @@ def test_workspace_git_observation_with_high_pipe_numbers(high_fd_room, monkeypa
         with _HighPipes(monkeypatch, workspace, "fd_ready") as pipes:
             output, truncated = workspace._git(descriptor, ["--version"])
         assert output.startswith("git version") and truncated is False
-        assert pipes.seen and min(pipes.seen) >= 1024
-    finally:
-        os.close(descriptor)
-
-
-def test_scm_git_reads_both_pipes_with_high_numbers(high_fd_room, monkeypatch, tmp_path):
-    repo, hooks = tmp_path / "repo", tmp_path / "hooks"
-    repo.mkdir()
-    hooks.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True, env={"PATH": os.defpath, "HOME": str(tmp_path)})
-    (repo / "note.txt").write_text("hello\n", encoding="utf-8")
-    descriptor = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        with _HighPipes(monkeypatch, scm, "wait_ready") as pipes:
-            output, truncated, returncode = scm._git(descriptor, ["status", "--porcelain=v1"], str(hooks))
-        assert returncode == 0 and truncated is False
-        assert b"?? note.txt" in output
         assert pipes.seen and min(pipes.seen) >= 1024
     finally:
         os.close(descriptor)

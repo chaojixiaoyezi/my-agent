@@ -182,8 +182,8 @@ class ToolExecutor:
 
     def _execute(self, request: ToolExecutorRequest) -> ToolExecution:
         from .versioned_input_decoder import (
-            dead_business_spaces_redirect,
-            decode_retired_tool_call,
+            RETIRED_BUSINESS_TOOL_GUIDANCE,
+            RETIRED_BUSINESS_TOOLS,
             decode_tool_input,
         )
 
@@ -247,86 +247,15 @@ class ToolExecutor:
             return ToolExecution(original, decision, _decision_result(original, decision, time.monotonic()),
                                  ("received", "persisted", "projected"))
 
-        if name == "business_spaces" and "business_spaces" not in snapshot.available_tool_names:
-            redirect = dead_business_spaces_redirect(arguments if isinstance(arguments, dict) else {})
-            err_details = {k: v for k, v in redirect.items() if k != "next_action"}
-            target_label = redirect.get("target_tool") or redirect.get("target_tools") or "business_space"
-            decision = ActionDecision(
-                "deny",
-                ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",),
-                {
-                    "failure_stage": "authorization",
-                    "reported_error_code": "TOOL_RETIRED_REDIRECT",
-                    "unavailable_reason": (
-                        f"已退役工具 business_spaces 与现行操作回执身份不兼容，不可直接执行；请改用 {target_label}"
-                    ),
-                    "error_details": err_details,
-                    "next_action": str(redirect["next_action"]),
-                },
-            )
-            return ToolExecution(
-                original,
-                decision,
-                _decision_result(original, decision, time.monotonic(), host_authorization_identity=(request.write_boundary or {}).get("host_authorization_identity")),
-                ("received", "persisted", "projected"),
-            )
-
-        if name not in snapshot.available_tool_names:
-            try:
-                alias_decoded = decode_retired_tool_call(
-                    name,
-                    arguments,
-                    available=snapshot.available_tool_names,
-                )
-            except (TypeError, ValueError) as exc:
-                safe_summary = redact_sensitive_text(str(exc)[:500])
-                decision = ActionDecision(
-                    "deny",
-                    ("TOOL_INVALID_ARGUMENTS",),
-                    {
-                        "failure_stage": "validation",
-                        "boundary_error": safe_summary,
-                        "error_details": {
-                            "exception_type": type(exc).__name__,
-                            "summary": safe_summary,
-                            "requested_tool_name": original.tool_name,
-                        },
-                    },
-                )
-                return ToolExecution(
-                    original,
-                    decision,
-                    _decision_result(original, decision, time.monotonic(), host_authorization_identity=(request.write_boundary or {}).get("host_authorization_identity")),
-                    ("received", "validation_failed", "projected"),
-                )
-            if alias_decoded is not None:
-                target, migrated_args, alias_action = alias_decoded
-                denial = _retired_alias_target_denial(
-                    snapshot,
-                    requested_name=original.tool_name,
-                    target=target,
-                    action=alias_action,
-                )
-                if denial is not None:
-                    return ToolExecution(
-                        original,
-                        denial,
-                        _decision_result(original, denial, time.monotonic(), host_authorization_identity=(request.write_boundary or {}).get("host_authorization_identity")),
-                        ("received", "persisted", "projected"),
-                    )
-                prior = dict(original.input_migration) if original.input_migration else {}
-                migration = {
-                    "schema": "tool_input_migration.v1",
-                    "input_version": version,
-                    "requested_tool_name": original.tool_name,
-                    "canonical_tool_name": target,
-                    "original_schema_hash": original.schema_hash,
-                    "original_args_hash": original.args_hash,
-                    "action": alias_action,
-                    "call_id_preserved": True,
-                    **({"prior_migration": prior} if prior else {}),
-                }
-                name, arguments = target, migrated_args
+        if name in RETIRED_BUSINESS_TOOLS:
+            decision = ActionDecision("deny", ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",), {
+                "failure_stage": "authorization",
+                "reported_error_code": "TOOL_RETIRED",
+                "unavailable_reason": RETIRED_BUSINESS_TOOL_GUIDANCE,
+                "next_action": RETIRED_BUSINESS_TOOL_GUIDANCE,
+            })
+            return ToolExecution(original, decision, _decision_result(original, decision, time.monotonic()),
+                                 ("received", "persisted", "projected"))
 
         if is_current_v2 and name == original.tool_name and arguments is original.arguments:
             return self._execute_current(request)
@@ -843,79 +772,6 @@ def _missing_snapshot_runtime_decision(
             "error_details": error_details,
             **({"suggestions": suggestions} if suggestions else {}),
             "next_action": _permitted_discovery_next_action(snapshot),
-        },
-    )
-
-
-def _retired_alias_target_denial(
-    snapshot: ToolRuntimeSnapshot,
-    *,
-    requested_name: str,
-    target: str,
-    action: str,
-) -> ActionDecision | None:
-    target_rt = snapshot.runtime(target)
-    if target_rt is not None:
-        action_prop = (
-            target_rt.model_spec.input_schema.get("properties", {}).get("action", {})
-            if isinstance(target_rt.model_spec.input_schema, dict)
-            else {}
-        )
-        allowed_actions = action_prop.get("enum") if isinstance(action_prop, dict) else None
-        if not isinstance(allowed_actions, list) or action in allowed_actions:
-            return None
-        reason = f"目标工具 {target} 当前未开放动作 {action}（受动作权限上界或服务就绪范围限制）"
-        return ActionDecision(
-            "deny",
-            ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",),
-            {
-                "failure_stage": "authorization",
-                "reported_error_code": "TOOL_ACTION_NOT_ALLOWED",
-                "unavailable_reason": reason,
-                "error_details": {
-                    "requested_tool_name": requested_name,
-                    "canonical_tool_name": target,
-                    "action": action,
-                    "allowed_actions": list(allowed_actions[:32]),
-                },
-                "next_action": _permitted_discovery_next_action(snapshot, target),
-            },
-        )
-    failures = {u_name: (u_code, u_reason) for u_name, u_code, u_reason in snapshot.unavailable_tools}
-    if target in failures or requested_name in failures:
-        u_code, u_reason = failures.get(target) or failures[requested_name]
-        code_text = str(u_code or "TOOL_UNAVAILABLE").strip() or "TOOL_UNAVAILABLE"
-        reason_text = redact_sensitive_text(str(u_reason or "目标服务当前未就绪")[:500])
-        return ActionDecision(
-            "deny",
-            ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",),
-            {
-                "failure_stage": "authorization",
-                "reported_error_code": code_text,
-                "unavailable_reason": f"{target} ({action}) 不可用：{reason_text}",
-                "error_details": {
-                    "requested_tool_name": requested_name,
-                    "canonical_tool_name": target,
-                    "action": action,
-                    "unavailable_code": code_text,
-                    "reason": reason_text,
-                },
-                "next_action": _permitted_discovery_next_action(snapshot, target),
-            },
-        )
-    return ActionDecision(
-        "deny",
-        ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",),
-        {
-            "failure_stage": "authorization",
-            "reported_error_code": "TOOL_NOT_ALLOWED",
-            "unavailable_reason": f"已退役别名 {requested_name} 对应的目标工具 {target} ({action}) 未在当前授权快照中就绪",
-            "error_details": {
-                "requested_tool_name": requested_name,
-                "canonical_tool_name": target,
-                "action": action,
-            },
-            "next_action": _permitted_discovery_next_action(snapshot, target),
         },
     )
 

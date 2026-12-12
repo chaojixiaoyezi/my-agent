@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 
+from ..common.json_io import check_io_deadline
 from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
+from .sqlite_pool import open_budgeted_sqlite
 
 # SQLite unix VFS 的固定文件格式边界，不是等待或容量参数。
 _SQLITE_SHARED_FIRST, _SQLITE_SHARED_SIZE = 0x40000000 + 2, 510
@@ -195,3 +200,55 @@ def require_plain_sqlite_files(db: Path, *, beneath: Path | None = None) -> None
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("拒绝链接或非普通单链接 SQLite 文件")
+
+
+def probe_file_signature(path: Path) -> tuple[Any, ...]:
+    """单文件签名: (mtime_ns, size, inode);不存在/不可读用显式占位(本身也是可比状态)。"""
+    try:
+        status = path.stat()
+    except OSError:
+        return ("missing",)
+    return (status.st_mtime_ns, status.st_size, status.st_ino)
+
+
+@contextmanager
+def quiescent_sqlite_probe(
+    owner_home: Path, primary: Path, *, deadline: float | None = None, legacy: Path | None = None,
+) -> Iterator[sqlite3.Connection | None]:
+    """短时只读打开准确 SQLite 权威库。读取前后权威变化时放弃静止证明。"""
+    db_path = primary
+    if legacy is not None and not primary.exists() and not primary.is_symlink():
+        db_path = legacy
+    if owner_home.is_symlink() or db_path.is_symlink() or db_path.parent.is_symlink() or not db_path.is_file():
+        yield None
+        return
+    wal, shm = Path(f"{db_path}-wal"), Path(f"{db_path}-shm")
+    has_wal = wal.exists()
+    if wal.is_symlink() or shm.is_symlink() or (has_wal and (not wal.is_file() or not shm.is_file())):
+        yield None
+        return
+    paths = (primary, db_path, wal)
+    before = tuple(probe_file_signature(path) for path in paths)
+    if db_path != primary and before[0] != ("missing",):
+        yield None
+        return
+    address = sqlite_readonly_probe_uri(db_path)
+    timeout = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
+    if not has_wal and not shm.exists():
+        # 兼容冷 WAL 零旁文件合同：只借 SQLite 已管理的 FD 读头，DELETE 库仍保留正常读锁。
+        near = lowest_free_descriptor()
+        with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=timeout)):
+            cold_wal = _opened_sqlite_header(db_path, near=near)[18:20] == b"\x02\x02"
+        if cold_wal and not wal.exists() and not shm.exists():
+            address += "&immutable=1"
+    check_io_deadline(deadline)
+    if deadline is not None:
+        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+    with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=timeout)) as conn:
+        if deadline is not None:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        yield conn
+        if before != tuple(probe_file_signature(path) for path in paths):
+            raise sqlite3.DatabaseError("runtime authority changed during quiescent probe")

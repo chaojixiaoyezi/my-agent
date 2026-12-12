@@ -159,7 +159,7 @@ class SchedulerTickProgress:
             ("event", lambda page: repo.reserve_event_runs(now=now, limit=limit, page=page)),
             ("dispatch", lambda page: _dispatch_queued_runs(service, now=now, limit=limit, page=page)),
             ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
-            ("notify", lambda page: notify()),
+            *((("notify", lambda page: notify()),) if notify is not None else ()),
         )
         with scheduler_tick_deadline(deadline):
             while self.phase < len(operations) and time.monotonic() < deadline:

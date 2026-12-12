@@ -164,11 +164,6 @@ def _tui_handle_command(*, params: TuiHandleCommandParams) -> bool:
             outputs = list(params.assistant_outputs)
             first_number = 1
         return _tui_handle_expand_command(params.user, outputs, first_number=first_number)
-    from .tui_business_spaces import handle_tui_business_command
-
-    if handle_tui_business_command(params.user, agent=params.agent, print_line=_cprint,
-                                   session_id=str(params.current_session_id or "")):
-        return True
     # LLM: Direct与Gateway都只在真实成功回执后重置UI，历史引用仍属于同一worker，不停止后台业务。
     # 函数用途: 执行原控制命令并应用结构化new回执。
     def execute_control(command):
@@ -527,12 +522,10 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
         tui_runtime=tui_runtime,
         agent_navigation=agent_navigation,
     )
-    # direct 与 preflight 只有一个启动入口；原先仅用作布尔值的 Event 改给后台审批观察。
+    # direct 与 preflight 只有一个启动入口，无需额外等待信号。
     worker_started = False
-    approval_wake = threading.Event()
 
     def stop_workers() -> None:
-        approval_wake.set()
         params.jobs.shutdown()
 
     # LLM: worker 只能在 direct 模式立即启动，或在真实 Gateway readiness 成功后启动一次；排队输入可以等待但不能抢跑失败连接。
@@ -543,15 +536,10 @@ def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
             return
         worker_started = True
         _start_worker_threads(params=_make_start_worker_params(params, refs))
-        from .tui_background_agents import start_route_observation
+        from .tui_route_observation import start_route_observation
 
         start_route_observation(params.agent, agent_navigation, refresh_stop)
         if params.use_gateway:
-            from .tui_background_agents import start_business_observation
-            from .tui_background_approvals import start_background_approval_observation
-
-            start_background_approval_observation(params.agent, agent_navigation, refresh_stop, approval_wake)
-            start_business_observation(params.agent, agent_navigation, refresh_stop)
             _start_upgrade_follow(params, refs, app)
 
     if params.use_gateway and not params.handoff:

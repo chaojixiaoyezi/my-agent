@@ -635,7 +635,6 @@ def publish_agent_tool_approval(
     handle = AgentToolApprovalHandle(
         scope, path, request, created_at,
         partial(tool_approval_scope_is_current, agent, scope),
-        consumer_live=_background_consumer_probe(agent, scope),
     )
     from dataclasses import replace
 
@@ -1483,29 +1482,6 @@ def _decision_from_payload(payload: object) -> ToolApprovalDecision | None:
         return None
 
 
-# 当前选中任务与原消费者租约共同决定可投递性，不能由展示标记签发许可。
-def _background_consumer_probe(agent, scope):
-    """等待栈局部至多每秒核一次兴趣；决定入口仍每次锁内核原scope，不用缓存授权。"""
-    from .background_team_lifecycle import background_identity
-
-    try:
-        link, error = agent.conversation_store.tasks.load_report(scope.root_task_id)
-        thread = agent.conversation_store.threads.load(link.thread_id) if error is None and link is not None else None
-        if thread is None or background_identity(thread) is None:
-            return None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
-    checked, live = -1.0, False
-
-    def probe():
-        nonlocal checked, live
-        now = time.monotonic()
-        if now - checked >= 1:
-            live, checked = _interactive_consumer_available(agent, scope), now
-        return live
-    return probe
-
-
 def _interactive_consumer_available(agent: object, scope: ToolApprovalScope) -> bool:
     """只发现同用户当前 TUI 任务的接收能力；租约不能批准任何工具调用。"""
     store = getattr(agent, "conversation_store", None)
@@ -1521,10 +1497,6 @@ def _interactive_consumer_available(agent: object, scope: ToolApprovalScope) -> 
                 or thread.owner_id != str(getattr(home, "owner_id", ""))
                 or thread.workspace_task_id != scope.root_task_id):
             return False
-        from .background_team_lifecycle import background_identity
-        if background_identity(thread) is not None:
-            from .background_approval_views import receiving
-            return receiving(agent, thread.thread_id)
         if not any(binding.channel == "chat" for binding in thread.channel_bindings):
             return False
         seen_at = _consumer_seen_at(_approval_root(agent, scope.root_task_id), scope.root_task_id)

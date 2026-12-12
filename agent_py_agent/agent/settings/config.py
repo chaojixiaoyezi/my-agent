@@ -257,16 +257,6 @@ class _HomeProviderConfigFields:
     # 仅向模型说明推荐的业务文件整理格式，不决定运行归档或文件权限。
     workspace_task_path_template: str = field(default="tasks/{date}/{task_slug}", metadata={"deployment": True})
     home_context_enabled: bool = field(default=True, metadata={"effect": 'immediate', "live": True})
-    # 业务空间默认可用；显式关闭仍拒绝业务操作，开启不授予空间或插件权限。
-    business_spaces_enabled: bool = field(
-        default=True,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
     # 运行时快照投影默认开启；关闭恢复旧粗粒度文本，消费方须按单次请求冻结值。
     prompt_runtime_snapshots_enabled: bool = field(
         default=True,
@@ -1132,8 +1122,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             raise ValueError("tui_default_verbose_level 必须是 off/on/full/stream")
         if not isinstance(self.local_cost_persistence, str) or self.local_cost_persistence not in {"daily", "memory"}:
             raise ValueError("local_cost_persistence 必须是 daily 或 memory；请修改配置后重新加载")
-        if type(self.max_background_agents) is not int or self.max_background_agents < 0:
-            raise ValueError("max_background_agents 必须是非负整数（0 表示不限制）")
         self.host_exclusive_path_roots = tuple(str(path) for path in configured_host_source_paths(self))
         values = self.allowed_private_hosts
         self.allowed_private_hosts = (
@@ -1525,37 +1513,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "yaml_only_bounds": True,
             "catalog_range": True,
             "normalize_group": ('subagent_basic', 1),
-        },
-    )
-    # 本机主身份和管理员各自的非退役后台代理配额；0 表示不限制。
-    max_background_agents: int = field(
-        default=8,
-        metadata={
-            "deployment": True,
-            "security_boundary": True,
-            "bounds": (0, None),
-            "yaml_only_bounds": True,
-            "catalog_range": True,
-        },
-    )
-    # 普通 owner 各自的配额，由部署配置统一维护。
-    max_background_agents_per_user: int = field(
-        default=2,
-        metadata={
-            "bounds": (0, None),
-            "deployment": True,
-            "security_boundary": True,
-        },
-    )
-    # 到期后仅退役无未决义务的空闲后台代理；0 关闭自动退役。
-    background_agent_idle_retire_hours: int = field(
-        default=48,
-        metadata={
-            "bounds": (0, None),
-            "effect": 'immediate',
-            "live_policy": 'runtime',
-            "tunable_description": '无未决义务的后台代理的空闲自动退役时限（小时，0 关闭）',
-            "tunable_validate": _int_within(0, None, message="必须是 0 或正整数小时（0 表示关闭自动退役）"),
         },
     )
     subagent_workspace: str = field(default="", metadata={"deployment": True})
@@ -2773,16 +2730,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "deployment": True,
         },
     )
-    # 旁问会增加模型调用；默认关闭，不创建额外任务或后台执行器。
-    side_questions_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
     # 默认退避与现有模型 HTTP 重试常量一致；各实例独立持有列表。
     model_retry_backoff_seconds: list[float] = field(
         default_factory=lambda: [2.0, 5.0, 15.0],
@@ -2896,58 +2843,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "tunable_validate": _non_negative_int,
         },
     )
-    # 自定义工具沿本人插件权限；默认关闭，不加载或执行任何新工具。
-    custom_tools_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # 通知出站投递默认关闭；不改变原有通知路径或网络授权。
-    notify_delivery_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # 远程运维更新只预留部署开关；默认关闭且不能由模型自助开启。
-    ops_remote_update_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # ACP 桥接会启动外部进程；默认关闭，配置构造本身不启动进程。
-    acp_bridge_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
-    # ACP 命令与允许环境变量仅由部署 YAML 定义，参数中心不提供写入口。
-    acp_bridge_agents: dict[str, Any] = field(default_factory=dict, kw_only=True, metadata={"deployment": True})
-    # 浏览器终端默认关闭，仍沿原 PTY 生命周期及本人权限边界。
-    web_terminal_enabled: bool = field(
-        default=False,
-        kw_only=True,
-        metadata={
-            "effect": 'immediate',
-            "security_boundary": True,
-            "live": True,
-        },
-    )
     # 新外部来源 owner（providers/<p>/users|groups/<id>）首次 permissions.json 的 network 随包默认，逐字节等于改动前种子；
     #   生效值以管理员文档 <my_agent_home>/config/new_owner_network_defaults.json 为准，用到时现读。
     new_owner_network_template_external: dict[str, Any] = field(
@@ -3044,8 +2939,23 @@ def load_config(config_path: str | Path) -> AgentConfig:
         from .memory import normalize_memory_settings
 
         raw["force_compact_trigger_percent"] = normalize_memory_settings(raw)[0].force_compact_trigger_percent
+    # 回滚仍读原文件。只按旧默认值判断是否需要告警，绝不回显命令、环境或配置正文。
+    retired_defaults = {
+        "side_questions_enabled": False, "custom_tools_enabled": False, "ops_remote_update_enabled": False,
+        "acp_bridge_enabled": False, "acp_bridge_agents": {}, "web_terminal_enabled": False,
+        "notify_delivery_enabled": False, "business_spaces_enabled": True, "max_background_agents": 8,
+        "max_background_agents_per_user": 2, "background_agent_idle_retire_hours": 48,
+    }
+    retired_overrides = []
+    for key, default in retired_defaults.items():
+        if key not in raw:
+            continue
+        value = raw.pop(key)
+        if type(value) is not type(default) or value != default:
+            retired_overrides.append(key)
     # 先做类型验证和默认值归一（在过滤未知 key 之前）
     normalized, config_warnings = normalize_agent_config(raw)
+    config_warnings.extend(f"{key}: 此配置已退役，非默认值未生效；原文件已保留。" for key in retired_overrides)
     # 新 owner 网络默认模板只由管理员接口写入宿主文档；YAML 只登记随包默认（JSON 写法，小写 true/false），写其它值不生效，
     #   给出具体告警。
     for key in sorted(NEW_OWNER_NETWORK_TEMPLATE_KEYS & raw.keys()):

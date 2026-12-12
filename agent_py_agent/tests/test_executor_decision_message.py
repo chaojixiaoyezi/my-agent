@@ -116,21 +116,6 @@ def test_render_validation_issues_never_echoes_argument_values() -> None:
     assert rendered == "$.attachments: 期望 array, 实际 string"
 
 
-def test_real_business_tasks_list_extra_field_points_to_declared_filter_without_echo():
-    from agent_py_agent.agent.contracts.tool_input_schema import validate_tool_input
-    from agent_py_agent.agent.gateway_parts.business_api import _model_business_schema
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-
-    schema = _model_business_schema(business_action_spec('tasks.list').native_request_schema)
-    invalid = validate_tool_input({'action': 'tasks.list', 'request_id': 'test',
-        'params': {'include_completed': 'synthetic-private-value'}}, schema)
-    message = _render_validation_issues([issue.to_dict() for issue in invalid.issues])
-    assert '$.params.include_completed' in message
-    assert '$.params.filter.include_completed' in message
-    assert 'boolean' in message and 'true' in message
-    assert 'synthetic-private-value' not in message
-    assert validate_tool_input({'action': 'tasks.list', 'request_id': 'test',
-        'params': {'filter': {'include_completed': True}}}, schema).ok
 
 
 def test_unknown_field_ambiguous_or_over_budget_paths_are_not_guessed():

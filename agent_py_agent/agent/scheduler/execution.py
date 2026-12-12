@@ -83,16 +83,30 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
 
         request = _run_request(kwargs)
         from .monitor_state import retired_workflow
-        from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE
-        if retired_workflow(claim.run):
+        from .schedule import (
+            RETIRED_SPACE_CODE,
+            RETIRED_SPACE_MESSAGE,
+            RETIRED_WORKFLOW_CODE,
+            RETIRED_WORKFLOW_MESSAGE,
+        )
+        retired = ((RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE) if retired_workflow(claim.run)
+                   # 旧业务空间快照在任何执行方式之前统一拒绝；终态事务据此暂停监控并只提醒一次。
+                   else (RETIRED_SPACE_CODE, RETIRED_SPACE_MESSAGE) if claim.run.get('business_context') is not None
+                   else None)
+        if retired is not None:
             def retire():
                 close_unstarted_task(service, claim.run, now=now)
-                terminal = service.finish(claim, status='failed', error_code=RETIRED_WORKFLOW_CODE,
-                                          error_message=RETIRED_WORKFLOW_MESSAGE, now=now)
+                terminal = service.finish(claim, status='failed', error_code=retired[0],
+                                          error_message=retired[1], now=now)
                 if terminal is not None:
                     service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
 
             commit_transition_gate(retire, owner=request.thread_id, watermark=claim.run_id, settle=False)
+            if retired[0] == RETIRED_SPACE_CODE:
+                from ..conversation.background_delivery import flush_attention
+
+                # 终态事务已暂停监控并登记一条提醒；在事务外立即发到监控原通道。
+                flush_attention(agent, str(claim.run.get('job_id') or ''))
             return None
         if required_notice(agent, request) is not None:
             return dependencies.run_once(kwargs)
@@ -152,12 +166,6 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
             return dependencies.run_once(work_kwargs)
         return admission if admission is not False else None
 
-    def run_once(kwargs):
-        # run_work 返回时原后台 sender 已经完成；仅消费它的结构化提交回执。
-        report = run_work(kwargs)
-        _queue_completed_delivery(agent, claim.run, kwargs.get('wake_signal'), report)
-        return report
-
     def terminal_task(kwargs):
         from ..conversation.runtime import _run_request
         # 已保存结果仍有原投递义务；只进入同一收口器，取消仍由 sender 抑制。
@@ -165,7 +173,7 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
             return False
         return dependencies.terminal_task(kwargs)
 
-    return replace(dependencies, run_once=run_once, terminal_task=terminal_task)
+    return replace(dependencies, run_once=run_work, terminal_task=terminal_task)
 
 
 def _capture_execution_root(agent, service, run, request):
@@ -225,34 +233,6 @@ def _inject_failure_investigation_context(kwargs: dict, run: dict) -> dict:
         metadata["scheduler_prompt"] = f"{base_prompt}{block}".strip()
         updated["wake_signal"] = replace(wake, metadata=metadata)
     return updated
-
-
-def _queue_completed_delivery(agent, run, signal, receipt):
-    """只在真实提交后发出 scheduler_delivery 事件，不把模型返回或待重投当送达。"""
-    if not bool(getattr(getattr(agent, 'config', None), 'notify_delivery_enabled', False)):
-        return
-    from ..conversation.models import BackgroundDeliveryCommit, BackgroundMainAgentReport
-
-    if isinstance(receipt, BackgroundMainAgentReport):
-        complete = (receipt.wake_handled and receipt.task_id == run['run_id']
-                    and receipt.thread_id == run['thread_id'])
-    elif isinstance(receipt, BackgroundDeliveryCommit):
-        complete = not receipt.outbox_frozen
-    else:
-        return
-    complete = (complete and receipt.commit_kind in {'external_delivery', 'canonical_record'}
-                and (bool(receipt.message_id) or receipt.delivery_status == 'sent'))
-    if not complete:
-        return
-    event_id = (signal.get('wake_signal_id', '') if isinstance(signal, dict)
-                else getattr(signal, 'wake_signal_id', '')) or receipt.message_id
-    if not event_id:
-        return
-    from .notification_binding import enqueue_completed_notification
-    enqueue_completed_notification(agent, owner_id=agent.home_paths.owner_id,
-        event_kind='scheduler_delivery', event_id=event_id,
-        payload={'job_id': run['job_id'], 'run_id': run['run_id'],
-                 'delivery_status': receipt.delivery_status, 'message_id': receipt.message_id})
 
 
 # LLM: 调用点须已等 worker 交回；清理只处理 quiescent attempt，失败记录类型且不掩盖原异常。
@@ -996,7 +976,6 @@ def _commit_target_result(agent, service, claim, kwargs, output):
     internal_only = told or receipt is not None and receipt['notification_intent'] == 'internal_only'
     commit = record_background_response(dependencies, request, context, '' if internal_only else output, deliver=True,
         public_receipt=receipt, delivery_reason='tool_rule_result', local_transcript_only=scheduled_local_delivery(agent, request))
-    _queue_completed_delivery(agent, claim.run, getattr(request, 'wake_signal', None), commit)
     return commit
 
 

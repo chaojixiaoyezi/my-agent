@@ -205,7 +205,7 @@ class SchedulerService:
             due_index=self.repository.due_index is not None,
         )
 
-    def prepare_tick_slice(self, *, now, deadline, limit, notify) -> list[str]:
+    def prepare_tick_slice(self, *, now, deadline, limit, notify=None) -> list[str]:
         from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
         from .dispatch import SchedulerTickProgress
 

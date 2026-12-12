@@ -264,22 +264,11 @@ def _queue_and_wake(
     sender_thread_id: str,
     target_thread: object,
 ) -> ToolHandlerOutcome:
-    from ....conversation.background_team_lifecycle import (
-        BACKGROUND_IDENTITY_KEY,
-        background_identity,
-        background_identity_transition,
-    )
+    from ....conversation.retired_business import legacy_business_thread
 
-    if BACKGROUND_IDENTITY_KEY in (getattr(target_thread, "metadata", None) or {}):
-        store = agent.conversation_store
-        with background_identity_transition(store, parsed.target_thread_id):
-            current = store.threads.load(parsed.target_thread_id)
-            identity = background_identity(current)
-            if (current is None or current.owner_id != target_thread.owner_id or identity is None
-                    or identity.identity_state in {"retiring", "retired"}):
-                return _error("目标后台身份不接受新消息，消息未入队。请重新选择可用目标。",
-                              error_code="AGENT_NOT_AVAILABLE", effect_outcome="not_started")
-            return _queue_admitted_message(agent, parsed, sender_thread_id=sender_thread_id, target_thread=current)
+    if legacy_business_thread(target_thread):
+        return _error("后台会话已移除，消息未入队。请给普通会话发送消息。",
+                      error_code="AGENT_NOT_AVAILABLE", effect_outcome="not_started")
     return _queue_admitted_message(agent, parsed, sender_thread_id=sender_thread_id, target_thread=target_thread)
 
 

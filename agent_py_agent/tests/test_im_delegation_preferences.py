@@ -68,7 +68,7 @@ def test_disabled_child_creation_rejects_enable_and_keeps_new_input_original(tmp
     scope = GatewayControlScope(user_id="ou_a", channel="feishu", conversation_id="oc_a")
     agent.owner_policy = SimpleNamespace(disabled_tools=("create_subagents",))
     assert not execute_gateway_conversation_control(agent, gateway_paths_from_root(tmp_path), parse_conversation_command("/delegate enable"), scope).ok
-    assert capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
+    assert capture_gateway_input_context(agent, scope)["mode"] == "original"
 
 
 def test_tui_and_foreign_or_broken_preferences_are_rejected(tmp_path):
