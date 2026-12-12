@@ -948,6 +948,7 @@ class SpaceCredentialSelection:
     alias: str = ''
     known_count: int = 0
     usable_count: int = 0
+    unavailable_reason: str = ''  # 仅宿主诊断，不把未入池的记录投影给调用者。
 
     @property
     def credential_ref(self) -> str:
@@ -1017,13 +1018,15 @@ def select_space_credential(agent, target, *, consumer='any', explicit_ref='', a
         # 别名只能缩小待验签的站点范围。改名后旧行仍存为 ready，必须让同源新卡参与退役判定。
         if kind == 'alias' and not require_origin:
             origins = {row['origin'] for row in rows if row.get('alias') == value and isinstance(row.get('origin'), str)}
-            rows = (row for row in rows if isinstance(row.get('origin'), str) and row['origin'] in origins)
-            members = pool_member_rows(home, owner, pool_scope, rows)
+            candidates = (row for row in rows if isinstance(row.get('origin'), str) and row['origin'] in origins)
+            members = pool_member_rows(home, owner, pool_scope, candidates)
         else:
             members = pool_member_rows(home, owner, pool_scope, rows, match=('origin', require_origin or value))
     submitted = [row for row in members if _matches(row, kind, value) and credential_was_submitted(row)]
     if not submitted:
+        foreign = any(row.get('owner') != owner and _matches(row, kind, value) for row in rows)
         return SpaceCredentialSelection('missing', kind, value, pool_scope, origin=value if kind == 'origin' else '',
+                                        unavailable_reason='foreign' if foreign else 'missing',
                                         alias=value if kind == 'alias' else '')
     if authorize:
         authorize_space_caller(agent, pool_scope, scope)
@@ -1049,7 +1052,9 @@ def select_space_credential(agent, target, *, consumer='any', explicit_ref='', a
         if consumer == 'http' and any(credential_row_usable(row, now=now) for row in current):
             status = 'unconfigured'
         sample = sorted(current or submitted, key=selection_key)[0]
+        states = {effective_credential_status(row, now=now) for row in current}
         return SpaceCredentialSelection(status, kind, value, pool_scope, origin=str(sample.get('origin') or ''),
+                                        unavailable_reason=states.pop() if len(states) == 1 else 'unusable',
                                         alias=str(sample.get('alias') or ''), known_count=len(current))
     _LOGGER.info('space_credential_selection target_kind=%s pool_scope=%s credential_ref=%s reason=%s candidates=%s',
                  kind, pool_scope, chosen['credential_ref'], reason, len(usable))

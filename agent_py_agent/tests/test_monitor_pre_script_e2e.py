@@ -345,7 +345,10 @@ def test_monitor_revert_pairs_script_with_targets_and_rejects_stale_undo(tmp_pat
     repo = space.agent.scheduler_repository
     for name in ('sync_a', 'sync_b'):
         _save_script(space, name, _PROBE)
+    original = P._submit(space, P.PORTAL, secret=P._secret(kind, 'first'), alias='site-a')
     job_id = _create_monitor(space, 'sync_a', ['site-a'])
+    # 撤销时同名卡已更换，必须恢复前像中的原引用，不能重新选卡。
+    P._submit(space, P.PORTAL, secret=P._secret(kind, 'later'), alias='site-a')
 
     def execute(action, **fields):
         result = tool.execute(dict(action=action, job_id=job_id, **fields))
@@ -357,6 +360,7 @@ def test_monitor_revert_pairs_script_with_targets_and_rejects_stale_undo(tmp_pat
         for job in (restored, execute('get'), repo.get_job(job_id)):
             assert (job['pre_script'], job['credential_targets']) == (script, targets)
         assert P._ledger(space)['job_targets'].get(job_id, []) == targets
+        assert repo.get_job(job_id)['credential_bindings']['site-a']['credential_ref'] == original
         return restored
 
     if edit_kind == 'replace':

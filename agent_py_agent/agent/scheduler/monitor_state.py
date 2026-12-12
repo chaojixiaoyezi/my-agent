@@ -40,7 +40,7 @@ _ACTION_FIELDS = frozenset({'prompt', 'schedule', 'execution', 'execution_target
 # 规则级失败串是运行计数而非规则定义；落盘收在监控顶层此键下，旧版本规则字段白名单不认识规则内的该字段。
 _RULE_FAILURE_STREAKS_KEY = 'rule_failure_streaks'
 _DEFINITION_FIELDS = ('schedule', 'prompt', 'use_llm', 'tool', 'execution', 'execution_target',
-    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'credential_targets', 'policy', 'delivery', 'enabled',
+    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'credential_targets', 'credential_bindings', 'policy', 'delivery', 'enabled',
     'depends_on', 'condition', 'skill_refs', 'misfire_grace_seconds', 'notification_binding')
 
 
@@ -606,7 +606,7 @@ _DESCRIPTION_SIDECAR_MAX_BYTES = 256 * 1024
 _RECENT_MONITOR_CANDIDATES_MAX_COUNT = 8
 # R2 视为"逻辑"的 job 顶层字段；规则内除名称和通知外的定义字段另按规则比较。
 _LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'pre_script', 'pre_script_inputs',
-                   'credential_targets', 'skill_refs')
+                   'credential_targets', 'credential_bindings', 'skill_refs')
 _FAILURE_POLICY_KEYS = ('on_failure', 'failure_pause_after', 'failure_backoff_seconds')
 _RULE_NON_LOGIC_KEYS = frozenset({'name', 'delivery'})
 
@@ -649,6 +649,8 @@ class MonitorAssetChange:
     # 只有宿主读出旧单任务的前像时才允许从复合规则还原单任务形态。
     restore_single: bool = False
     reverted_revision: int | None = None
+    # 仅宿主选择的卡片引用和代次，模型不能在工具参数里指定。
+    credential_bindings: dict | None = None
 
 
 # LLM: 只做形状校验和去重，不读资产目录；kind 不在三类内报 ASSET_KIND_INVALID，id 必须是安全资产 ID，顺序保持首次出现。
@@ -961,7 +963,7 @@ def apply_monitor_asset_change(repository, before: dict, after: dict, change: Mo
     reverting = change.reverted_revision is not None
     # 重新解析旧目标后可能正好等于当前目标。撤销仍是一份新的变更，保留它自己的前像与通知。
     record_change = bool(changed) or reverting
-    targets_only = changed == ['credential_targets']
+    targets_only = bool(changed) and set(changed) <= {'credential_targets', 'credential_bindings'}
     if change.require_description and not targets_only:
         require_description_for_logic_change(record_change, change.description)
     description = change.description

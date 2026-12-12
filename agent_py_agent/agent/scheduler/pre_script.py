@@ -60,6 +60,7 @@ def observation_from_result(ok: bool, output: object) -> dict[str, object]:
     return {
         "status": status,
         **({"started": merged["started"]} if type(merged.get("started")) is bool else {}),
+        **({"stage": "monitor_authority"} if merged.get("stage") == "monitor_authority" else {}),
         "exit_code": exit_code,
         "stdout": _bounded(stdout, _STDOUT_MAX_BYTES),
         "stderr_tail": _bounded(stderr, _STDERR_MAX_BYTES, tail=True),
@@ -79,6 +80,18 @@ def pre_script_block(script_id: str, observation: dict) -> str:
             "先查看脚本的数据目录或目标系统，确认做到了哪一步，再决定要不要补做；不要直接重跑会产生副作用的步骤。"
         )
     lines = [f"\n\n[先跑脚本 {script_id} 的结果]"]
+    if status == "failed" and observation.get("started") is False:
+        reason = " ".join(str(observation[key]) for key in ("error_code", "error_message") if observation.get(key))
+        lines.append(f"脚本未运行。启动失败的原因是 {reason}" if reason else "脚本未运行。请核对本轮启动回执。")
+        if observation.get("error_code") in ("SCHEDULER_CONFLICT", "CREDENTIAL_TASK_NOT_ACTIVE"):
+            lines.append("保留最新设置，无需询问用户，不要改脚本或补跑本轮。")
+            return "\n".join(lines)
+        if observation.get("stage") == "monitor_authority":
+            lines.append("只说明上述身份问题和所需决定，不要改脚本或重跑本轮。")
+            return "\n".join(lines)
+        lines.append("向用户说明原因和所需决定，不要改脚本或重跑业务。"
+                     "如凭据失效，请让本人通过安全卡更新，再为监控重新绑定凭据。")
+        return "\n".join(lines)
     if observation.get("exit_code") is not None:
         lines.append(f"退出码：{observation['exit_code']}")
     if reason := DRAWER_FAILURES.get(observation.get("error_code")):
