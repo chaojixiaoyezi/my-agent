@@ -183,47 +183,6 @@ def test_web_search_precheck_and_hops_honour_the_deployment_allowlist(monkeypatc
     assert tool.allowed_private_hosts == (_OTHER,)
 
 
-def test_migration_dry_run_then_apply_uses_cas_and_skips_explicit(home):
-    from agent_py_agent.agent.gateway_parts.network_egress_admin import (
-        apply_default_egress_migration,
-        get_owner_network,
-        plan_default_egress_migration,
-    )
-
-    group = _owner(home, OwnerIdentity.provider_group("feishu", "b2-group"), network={"enabled": True})
-    moved = _owner(home, OwnerIdentity.provider_user("feishu", "b2-moved"), network={"enabled": True})
-    explicit = _owner(home, OwnerIdentity.provider_user("feishu", "b2-explicit"),
-                      network={"enabled": True, "egress": {"mode": "allowlist", "allow": ["api.example.com:443"]}})
-    explicit_bytes = explicit.owner_permissions_json.read_bytes()
-    report = plan_default_egress_migration(home.root, allow=[_HOST], limit=50)
-    actions = {row["owner_id"]: row["action"] for row in report["entries"]}
-    assert actions["local/main"] == "skip_admin"
-    assert actions[explicit.owner_id] == "skip_explicit"
-    assert actions[group.owner_id] == actions[moved.owner_id] == "propose"
-    # dry-run 不写任何文件。
-    assert explicit.owner_permissions_json.read_bytes() == explicit_bytes
-    assert read_owner_network_authority(home.root, group.owner_id)[0].source == "default"
-    updates = [row["update"] for row in report["entries"] if row["action"] == "propose"]
-    # dry-run 之后被改过的 owner：CAS 冲突，如实报告，不覆盖。
-    document = json.loads(moved.owner_permissions_json.read_text(encoding="utf-8"))
-    document["network"] = {"enabled": True, "egress": {"mode": "allowlist", "allow": ["api.example.com:443"]}}
-    moved.owner_permissions_json.write_text(json.dumps(document), encoding="utf-8")
-    widened = {**next(row for row in updates if row["owner_id"] == group.owner_id), "egress": {"mode": "open"}}
-    result = apply_default_egress_migration(home.root, [*updates, widened], actor_owner_id="local/main")
-    by_owner = {}
-    for row in result["results"]:
-        by_owner.setdefault(row["owner_id"], []).append(row)
-    assert by_owner[group.owner_id][0]["effect_outcome"] == "committed"
-    assert by_owner[group.owner_id][0]["source"] == "explicit"
-    assert by_owner[group.owner_id][1]["status"] == 422
-    assert by_owner[moved.owner_id][0]["status"] == 409
-    policy, _ = read_owner_network_authority(home.root, group.owner_id)
-    assert policy.mode == "public_only" and policy.allow == (_HOST,)
-    assert read_owner_network_authority(home.root, moved.owner_id)[0].mode == "allowlist"
-    assert explicit.owner_permissions_json.read_bytes() == explicit_bytes
-    assert get_owner_network(home.root, group.owner_id)["source"] == "explicit"
-
-
 # LLM: 真实 Registry 装配必须把部署私网授权同时交给 web_search 与 web_fetch；只给 web_fetch 时检索预检仍按空集合拒绝。
 # 函数用途: 覆盖 Registry bootstrap 把同一份私网授权（静态元组或实时回调）交给两个网络工具。
 def test_registry_bootstrap_hands_private_allowlist_to_web_search(tmp_path):

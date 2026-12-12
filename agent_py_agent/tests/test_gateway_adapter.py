@@ -153,32 +153,6 @@ class TestAdapterOutputPath:
         assert result == Path("/tmp/adapter/outbox/msg_123.json")
 
 
-class TestRecordLatePending:
-    """测试 _record_late_pending() 函数。"""
-
-    def test_record_late_pending_creates_file(self, tmp_path: Path):
-        """验证记录迟到请求到 late_pending.jsonl。"""
-        from agent_py_agent.agent.gateway_parts.adapter import _record_late_pending
-        from agent_py_agent.agent.gateway_parts.paths import AdapterPaths
-
-        adapter_paths = AdapterPaths(
-            root=tmp_path,
-            inbox=tmp_path / "inbox",
-            processing=tmp_path / "processing",
-            done=tmp_path / "done",
-            failed=tmp_path / "failed",
-            outbox=tmp_path / "outbox",
-        )
-
-        _record_late_pending(adapter_paths, "req_123", 30.0)
-
-        late_path = tmp_path / "late_pending.jsonl"
-        assert late_path.exists()
-        content = late_path.read_text(encoding="utf-8")
-        assert "req_123" in content
-        assert "30.0" in content
-
-
 class TestProcessFileAdapterOnce:
     """测试 process_file_adapter_once() 函数。"""
 
@@ -316,3 +290,24 @@ class TestAdapterCliBundles:
         assert total == 2
         assert mock_once.call_args.kwargs["limit"] == 9
         assert mock_once.call_args.kwargs["timeout"] == 3.0
+
+
+def test_adapter_timeout_reports_failure_without_appending_to_retired_index(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import adapter
+    from agent_py_agent.agent.gateway_parts.io import read_json_file
+
+    gateway = _gateway_paths(tmp_path)
+    paths = _adapter_paths(tmp_path / "adapter")
+    _write_adapter_messages(paths, 1)
+    late = paths.root / "late_pending.jsonl"
+    original = b'{"request_id":"old","original_timeout":30}\n'
+    late.write_bytes(original)
+    monkeypatch.setattr(adapter, "_submit_adapter_gateway_request",
+                        lambda *_: ("req-timeout", gateway.inbox / "req-timeout.json", gateway.responses))
+    monkeypatch.setattr(adapter, "wait_for_gateway_response", lambda *_: None)
+    assert adapter.process_file_adapter_once(
+        MagicMock(), gateway_paths_obj=gateway, adapter_paths_obj=paths, timeout=1,
+    ) == 1
+    (response,) = paths.outbox.glob("*.json")
+    assert read_json_file(response)["error_code"] == "GATEWAY_TIMEOUT"
+    assert late.read_bytes() == original

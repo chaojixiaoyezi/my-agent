@@ -120,7 +120,8 @@ def test_capability_config_path_for_matches_the_runtime_entry(tmp_path):
 def test_extra_sources_default_to_boundary_except_the_explicit_free_list():
     """capability 的显式 free 名单（数值上限/展示开关）可改；其余新来源键一律安全边界。"""
     reg = parameter_registry()
-    for key in ("capability_grant_expires_after_task", "decision_subagent_model_mode"):
+    for key in ("capability_grant_expires_after_task", "decision_subagent_model_mode",
+                "main_agent_auto_resume_attempt_limit"):
         assert key not in reg
     for key in ("capability_grant_max_skills", "session_messaging_user_enabled",
                 "session_task_max_chain_depth", "subagent_failure_auto_split_enabled",
@@ -128,7 +129,7 @@ def test_extra_sources_default_to_boundary_except_the_explicit_free_list():
                 "enable_capability_package_selection"):
         assert reg[key].safety == SAFETY_BOUNDARY and not reg[key].writable, key
     for key in ("repeat_fail_threshold", "hard_failure_halt_enabled", "unknown_command_allowlist",
-                "background_max_tool_rounds", "main_agent_auto_resume_attempt_limit"):
+                "background_max_tool_rounds"):
         assert not reg[key].writable, key
     for key in ("decision_agent_timeout_min_seconds", "decision_agent_timeout_max_seconds", "session_pair_hourly_limit"):
         assert reg[key].tier == "deployment" and not reg[key].writable, key

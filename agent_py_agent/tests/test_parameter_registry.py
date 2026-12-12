@@ -202,7 +202,6 @@ def test_extra_sources_are_registered_with_yaml_descriptions():
         "provider_transient_auto_resume_delays_seconds", "provider_transient_auto_resume_total_budget_seconds",
         "provider_supply_backoff_base_seconds",
         "provider_supply_backoff_max_seconds", "provider_transient_redispatch_limit",
-        "main_agent_auto_resume_attempt_limit",
     }
     # 默认值/类型与 dataclass 或 YAML 一致；说明全部非空（新键不允许进空说明基线）。
     assert registry["capability_candidate_limit"].default == CapabilityConfig().capability_candidate_limit == 5

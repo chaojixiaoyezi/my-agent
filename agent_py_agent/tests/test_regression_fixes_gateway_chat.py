@@ -24,25 +24,6 @@ import pytest
 # Regression 1: max_tool_rounds from task_attributes (a413083)
 # ============================================================
 
-def test_regression_gateway_late_pending_tracking():
-    """验证 gateway 能跟踪 late 的响应"""
-    # 修复前：超时的请求结果被丢弃
-    # 修复后：late_pending.jsonl 跟踪超时请求，结果到达后能识别
-    late_pending_path = "/tmp/late_pending.jsonl"
-    import os
-    if os.path.exists(late_pending_path):
-        os.unlink(late_pending_path)
-
-    # 模拟：请求超时被记录
-    with open(late_pending_path, "w") as f:
-        json.dump({"request_id": "req-123", "timeout_at": "2026-05-01T12:00:00Z"}, f)
-
-    # 验证文件存在且可读
-    assert os.path.exists(late_pending_path)
-    with open(late_pending_path) as f:
-        data = json.load(f)
-    assert data["request_id"] == "req-123"
-
 def test_regression_chat_plain_prompt_redraw():
     """验证 plain 交互模式在回复后重绘 prompt"""
     # 修复前：后台线程输出后 stdin 前 prompt 消失
