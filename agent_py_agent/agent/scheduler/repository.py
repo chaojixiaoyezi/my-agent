@@ -728,6 +728,48 @@ class _SchedulerJobOperations:
             raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
         return deepcopy(job)
 
+    def adopt_legacy_monitor_cards(self, run, claim_id, select_cards):
+        """选卡与身份核验在写锁外，原版本和本轮认领同时匹配才发布整组绑定。"""
+        from .monitor_state import MonitorAssetChange
+
+        key = run['job_id']
+        raw = self._tick_store_view()['jobs'].get(key)
+        job, error = self._parse_job(raw)
+        if error == 'SCHEDULER_OWNER_MISMATCH' or (job and job['owner'] != run['owner']):
+            raise SchedulerStateError('监控与本轮认领的所有者不一致。', error_code='SCHEDULER_OWNER_MISMATCH')
+        if (not job or job['job_id'] != key or job.get('creator') != run['creator']
+                or not run.get('pre_script') or not run.get('credential_targets')
+                or job.get('credential_targets') != run['credential_targets']
+                or run['origin_thread_id'] != (job.get('source_thread_id') or job['thread_id'])):
+            raise SchedulerConflictError('原监控或凭据目标已改变。')
+        _legacy_run_targets(job, run)
+        # 同代已预约的其它旧轮只继承首次提交的绑定，绝不重新选卡。
+        change = None
+        if 'credential_bindings' not in job:
+            change = MonitorAssetChange(credential_bindings=select_cards())
+
+        with self._mutation_scope() as (store, admission):
+            current = self._require_mutable_job(store, key, job['version'])
+            active = self._require_claim(store, run['run_id'], claim_id)
+            if (active.get('status') != 'running' or active.get('cancel_requested_at')
+                    or (active.get('pre_script_observation') or {}).get('status') != 'started'
+                    or 'credential_bindings' in active
+                    or any(active.get(k) != run.get(k) for k in (
+                        'run_id', 'job_id', 'owner', 'creator', 'thread_id', 'origin_thread_id', 'pre_script',
+                        'credential_targets', 'definition_generation', 'rule_id'))):
+                raise SchedulerConflictError('本轮认领已改变。')
+            if change is not None:
+                if 'credential_bindings' in current:
+                    raise SchedulerConflictError('监控已绑定卡片。')
+                # 接管只补原授权的存储形态，不改用户定义代次，否则本轮无法正常结算。
+                current = {**current, 'version': int(current['version']) + 1, 'updated_at': time.time()}
+                _bind_monitor_cards(current, change, current['owner'], current['creator'])
+                store['jobs'][key] = current
+            frozen = {**active, 'credential_bindings': deepcopy(current['credential_bindings'])}
+            store['runs'][run['run_id']] = frozen
+            self._write_store_unlocked(store, admission)
+        return deepcopy(frozen['credential_bindings'])
+
     # LLM: 原CAS内规范patch，目标认证失败在任何store写入之前抛出；已预留run保持原冻结策略。
     # 函数用途: 更新计划并验证多通道目标，不改原运行、创建者或执行位置。
     def update_job(
@@ -5334,7 +5376,8 @@ _PRE_SCRIPT_INPUTS_MAX_BYTES = 8192
 def _bind_monitor_cards(fields, change, owner, creator):
     """沿用已授权的监控归属；撤销只能恢复原前像，不能把旧引用改签给其他人。"""
     bindings = getattr(change, 'credential_bindings', None)
-    if not bindings or not fields.get('pre_script') or not fields.get('credential_targets'):
+    # 显式空字典表示前台没有选到卡，不能把之后提交的卡当作旧版授权。
+    if bindings is None or not fields.get('pre_script') or not fields.get('credential_targets'):
         return
     if change.reverted_revision is not None:
         fields['credential_bindings'] = deepcopy(bindings)
@@ -5510,7 +5553,7 @@ def _reserved_run(
     # 旧定义在锁内提交时接管，锁外草稿须保留缺字段与显式空列表的区别。
     if "credential_targets" in job:
         payload["credential_targets"] = job["credential_targets"].copy()
-        if job.get("credential_bindings"):
+        if "credential_bindings" in job:
             payload["credential_bindings"] = deepcopy(job["credential_bindings"])
     if job.get("pre_script"):
         payload.update(pre_script=str(job["pre_script"]), pre_script_inputs=deepcopy(job.get("pre_script_inputs") or {}))

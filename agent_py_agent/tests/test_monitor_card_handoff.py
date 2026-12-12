@@ -129,3 +129,126 @@ def test_invalid_card_never_starts(tmp_path, case, reason):
     prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
     assert reason in prompt and '重新绑定' in prompt and 'scripts save' not in prompt
     pool._no_secret(space, observation, prompt)
+
+
+def _legacy_monitor(space, mode='isolated', *, ledger_only=False, extra_target=None):
+    repo = space.agent.scheduler_repository
+    _save_script(space, 'probe', '''
+import json, os
+files = json.loads(os.environ["MY_AGENT_CREDENTIAL_FILES"])
+for path in files.values():
+    with open(path) as source:
+        assert json.load(source)["values"]["secret"]
+print("ready", len(files))
+''')
+    job_id = _monitor(space, mode)
+    # 12-11 的目标在兼容账。已经接管目标的版本把它写在 job 上，两者都没有卡片快照。
+    with repo._mutation_scope() as (store, admission):
+        job = store['jobs'][job_id]
+        job.pop('credential_bindings', None)
+        if ledger_only:
+            del job['credential_targets']
+        if extra_target:
+            job['credential_targets'].append(extra_target)
+        repo._write_store_unlocked(store, admission)
+    return job_id
+
+
+@pytest.mark.parametrize('kind', ['user', 'main'])
+@pytest.mark.parametrize('mode', ['isolated', 'followup'])
+def test_legacy_card_adopted_once(tmp_path, kind, mode):
+    space = pool._space(tmp_path, kind)
+    ref = pool._submit(space, pool.PORTAL, secret=pool._secret(kind, 'first'), alias=pool.LOG_ALIAS)
+    if kind == 'main':
+        _tui(space)
+    repo = space.agent.scheduler_repository
+    job_id = _legacy_monitor(space, mode, ledger_only=mode == 'followup')
+    reserved, = repo.reserve_due_runs(now=repo.get_job(job_id)['next_run_at'])
+    before = repo.get_job(job_id)
+    assert 'credential_bindings' not in before and 'credential_bindings' not in reserved
+    first = _round(space, job_id, reserved=reserved)
+    run = repo.get_active_run(first.run_id)
+    observation = run['pre_script_observation']
+    assert observation['started'] is True, observation['error_message']
+    assert observation['stdout'].strip() == 'ready 1'
+    job = repo.get_job(job_id)
+    assert job['version'] > before['version'] and job['definition_generation'] == before['definition_generation']
+    assert job['credential_bindings'] == run['credential_bindings'] == {
+        pool.LOG_ALIAS: {'owner': before['owner'], 'creator': before['creator'],
+                         'credential_ref': ref, 'generation': pool._row(space, ref).get('generation', 1)}}
+    pool._finish_run(space, first)
+    second = _round(space, job_id)
+    again = repo.get_active_run(second.run_id)
+    assert again['credential_bindings'] == job['credential_bindings']
+    assert again['pre_script_observation']['stdout'].strip() == 'ready 1'
+    pool._no_secret(space, run, again)
+    if (kind, mode) == ('user', 'isolated'):
+        pool._finish_run(space, second)
+        pool._as(space, space.actor)
+        pool._submit(space, pool.PORTAL, secret=pool._secret(kind, 'replacement'), alias=pool.LOG_ALIAS)
+        rotated = _round(space, job_id)
+        refusal = repo.get_active_run(rotated.run_id)['pre_script_observation']
+        assert refusal['started'] is False and '已替换' in refusal['error_message']
+        assert repo.get_job(job_id)['credential_bindings'] == job['credential_bindings']
+
+
+@pytest.mark.parametrize(('case', 'reason'), [
+    ('foreign', '不属于'), ('revoked', '已撤销'), ('expired', '已过期'), ('missing', '没有可用'),
+    ('partial', '没有可用'), ('owner', '所有者不一致'), ('edit', '监控已修改'),
+])
+def test_legacy_card_refused_before_launch(tmp_path, monkeypatch, case, reason):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.common.json_io import write_json_file_atomic
+    from agent_py_agent.agent.scheduler import execution
+    from agent_py_agent.agent.user_space import task_credential_groups as groups
+
+    space = pool._space(tmp_path, 'user')
+    agent = space.agent
+    repo = agent.scheduler_repository
+    if case != 'missing':
+        ref = pool._submit(space, pool.PORTAL, secret=pool._secret('user', 'first'), alias=pool.LOG_ALIAS)
+    job_id = _legacy_monitor(space, extra_target='second-site' if case == 'partial' else None)
+    if case == 'revoked':
+        assert pool._tool(space, 'request_credentials', {'operation': 'revoke', 'credential_ref': ref}).ok
+    if case in ('expired', 'foreign'):
+        row = pool._row(space, ref)
+        if case == 'expired':
+            row['ready_expires_at'] = 1.0
+        else:
+            row['owner']['owner_id'] = 'ou_other'
+        write_json_file_atomic(pool.credential_path(agent.home_paths.owner_home_dir, ref), row)
+    if case == 'owner':
+        authority = execution._pre_script_authority
+
+        def mismatched_claim(agent, service, claim, scope):
+            owner = {**claim.run['owner'], 'id': 'ou_other'}
+            return authority(agent, service, replace(claim, run={**claim.run, 'owner': owner}), scope)
+
+        monkeypatch.setattr(execution, '_pre_script_authority', mismatched_claim)
+    if case == 'edit':
+        select = groups.select_space_credential
+        edits = []
+
+        def edit_after_selection(*args, **kwargs):
+            result = select(*args, **kwargs)
+            if not edits:
+                edits.append(repo.update_job(job_id, patch={'name': '并发修改'}, expected_version=repo.get_job(job_id)['version']))
+            return result
+
+        monkeypatch.setattr(groups, 'select_space_credential', edit_after_selection)
+    done = _round(space, job_id)
+    run = repo.get_active_run(done.run_id)
+    observation = run['pre_script_observation']
+    assert observation['started'] is False and observation['exit_code'] is None
+    assert reason in observation['error_message']
+    assert 'credential_bindings' not in run and 'credential_bindings' not in repo.get_job(job_id)
+    prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert reason in prompt and 'scripts save' not in prompt
+    if case == 'edit':
+        assert repo.get_job(job_id) == edits[0]
+        assert '重新绑定' not in prompt and '无需' in prompt
+    elif case != 'owner':
+        assert ('second-site' if case == 'partial' else pool.LOG_ALIAS) in observation['error_message']
+        assert '安全卡' in observation['error_message']
+    pool._no_secret(space, observation, prompt)

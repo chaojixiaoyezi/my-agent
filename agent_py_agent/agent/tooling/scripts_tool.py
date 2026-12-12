@@ -888,7 +888,11 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if classified["detail_stage"] == "monitor_binding":
+    if classified["detail_stage"] == "monitor_adoption" and isinstance(exc, CredentialInputError):
+        code = exc.code
+        target_label = str(space.get("target") or "")
+        msg = classified["next_action"] = str(exc)
+    elif classified["detail_stage"] == "monitor_binding":
         code = classified["error_code"]
         classified["next_action"] = "请由本人核对卡片，再用 schedule update 重新绑定 credential_targets。"
         msg = f"凭据目标 {target_label}：{classified['message']} {classified['next_action']}"

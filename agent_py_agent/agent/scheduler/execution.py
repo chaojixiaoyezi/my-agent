@@ -439,14 +439,22 @@ def _pre_script_authority(agent, service, claim, scope):
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY
     from ..conversation.host_actor import HostActorError, background_host_actor
     from ..user_space.task_credential_storage import CredentialInputError
-    from .repository import _claim_matches
+    from .repository import (
+        SchedulerConflictError,
+        SchedulerNotFoundError,
+        SchedulerStateError,
+        _claim_matches,
+    )
 
     run = service.repository.get_active_run(claim.run_id)
+    if claim.run.get('owner') != service.repository.owner or (run and run.get('owner') != claim.run.get('owner')):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，未使用凭据。请由创建人在原会话确认监控归属。',
+                                   stage='monitor_adoption')
     if (not run or not _claim_matches(run, claim.claim_id) or run['status'] != 'running'
             or run.get('cancel_requested_at') or (run.get('pre_script_observation') or {}).get('status') != 'started'
             or scope.agent_kind != 'main' or scope.root_task_id != claim.run_id or scope.run_id != claim.run_id
             or scope.thread_id != run['thread_id'] or run['run_id'] != claim.run_id
-            or run['owner'] != service.repository.owner or not run.get('creator')
+            or not run.get('creator')
             or any(run.get(key) != claim.run.get(key) for key in (
                 'job_id', 'owner', 'creator', 'thread_id', 'origin_thread_id', 'pre_script',
                 'credential_targets', 'credential_bindings'))):
@@ -460,6 +468,23 @@ def _pre_script_authority(agent, service, claim, scope):
     elif (actor is None or actor.source_thread_id != expected['source_thread_id']
           or actor.binding() != expected['binding'] or actor.entry_request_id != expected['operation_key']):
         raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+    if run.get('credential_targets') and 'credential_bindings' not in run:
+        from ..user_space.task_credentials import legacy_monitor_cards
+
+        try:
+            bindings = service.repository.adopt_legacy_monitor_cards(
+                run, claim.claim_id, partial(legacy_monitor_cards, agent, scope, run))
+        except (SchedulerConflictError, SchedulerNotFoundError, SchedulerStateError) as exc:
+            if exc.error_code == 'SCHEDULER_OWNER_MISMATCH':
+                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控与本轮认领的所有者不一致，未使用凭据。请由创建人在原会话确认监控归属。',
+                                           stage='monitor_adoption') from exc
+            if isinstance(exc, SchedulerStateError) and exc.error_code != 'SCHEDULER_CONFLICT':
+                raise
+            raise CredentialInputError('SCHEDULER_CONFLICT', '监控已修改或本轮认领已改变，脚本未启动。无需操作，后续按最新设置执行。',
+                                       stage='monitor_adoption') from exc
+        # 只更新本次工具私有副本，让后续目标和解密复核继续比对同一快照。
+        claim.run['credential_bindings'] = bindings
+        run['credential_bindings'] = bindings
     return run
 
 
@@ -485,7 +510,7 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
                 agent.home_paths.owner_home_dir, run["job_id"], claim.run_id,
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
                         partial(_execute_pre_script_tool, agent, params, arguments,
-                                partial(_pre_script_authority, agent, service, claim))),
+                                partial(_pre_script_authority, agent, service, replace(claim, run=dict(run))))),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
             result = future.result()
         if isinstance(result, dict) and result.get("status") == "skipped":

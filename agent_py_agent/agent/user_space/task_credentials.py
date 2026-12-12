@@ -849,6 +849,50 @@ def _map_credential_use_error(exc: ValueError) -> CredentialInputError:
     )
 
 
+def _scheduled_actor_scope(agent, scope, creator, selection):
+    if creator == {'local': True}:
+        owner = owner_identity_from_config(agent.config)
+        if owner.provider != 'local' or owner.owner_kind not in ('main', 'user') or selection.pool_scope != 'owner':
+            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控绑定不属于本机用户。', stage='authorization')
+        return f'{owner.provider}/{owner.owner_kind}/{owner.owner_id}', owner.owner_id, scope.thread_id
+    identity = current_credential_actor_scope(agent)
+    if creator != {'channel': selection.row['channel'], 'actor_id': identity[1]}:
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控创建人与原通道身份不一致。', stage='authorization')
+    return identity
+
+
+def legacy_monitor_cards(agent, scope, run):
+    """旧监控仅在原执行范围内选一次卡。所有目标均通过才交给调度账一起提交。"""
+    from .owner_resolver import OwnerIdentity, owner_identity_from_owner_id
+    from .task_credential_groups import select_space_credential
+
+    owner = owner_identity_from_config(agent.config)
+    creator = run['creator']
+    if (owner_identity_from_owner_id(run['owner']['id']) != owner
+            or (creator == {'local': True} and owner != OwnerIdentity.local_main())):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控和当前空间的所有者不一致，未使用凭据。请由创建人在原会话确认监控归属。',
+                                   stage='monitor_adoption')
+    bindings = {}
+    for target in run['credential_targets']:
+        selection = select_space_credential(agent, target, consumer='shell', scope=scope, notify_expiry=False)
+        if selection.status != 'selected':
+            reason = selection.unavailable_reason or selection.status
+            detail = {'foreign': '卡片不属于当前空间', 'revoked': '卡片已撤销', 'expired': '卡片已过期',
+                      'rejected': '卡片已被拒绝', 'replaced': '原卡已替换'}.get(reason, '没有可用的卡片')
+            code = 'CREDENTIAL_NOT_AUTHORIZED' if reason == 'foreign' else 'CREDENTIAL_INPUT_UNAVAILABLE'
+            raise CredentialInputError(code, f'{target}：{detail}，脚本未启动。请本人在原会话通过安全卡提供该系统的账号。',
+                                       stage='monitor_adoption', diagnostic={'target': target})
+        _scheduled_actor_scope(agent, scope, creator, selection)
+        generation = selection.row.get('generation', 1)
+        if type(generation) is not int or generation < 1:
+            raise CredentialInputError('CREDENTIAL_BINDING_INVALID', f'{target} 的卡片代次无效，未使用凭据。请本人通过安全卡更新。',
+                                       stage='monitor_adoption', diagnostic={'target': target})
+        bindings[target] = {'credential_ref': selection.credential_ref, 'generation': generation}
+    if not _runner_scope_is_current(agent, scope):
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '本轮执行已失效，未绑定卡片。请等待下一轮。', stage='monitor_adoption')
+    return bindings
+
+
 def scheduled_card_selection(agent, authority, scope, *, target=None, reference=None):
     """只认原轮次绑定的同一张卡；池内同名的其它可用卡不能代替它。"""
     from .task_credential_groups import effective_credential_status, select_space_credential
@@ -1004,16 +1048,7 @@ def authorized_credential_material(
         selection, creator = scheduled_card_selection(agent, pre_script_authority, scope, reference=reference)
         # 池选择已核本人空间、签名、目标和当前成员资格；不再按旧引用解析后继卡。
         observed = selection.row
-        if creator == {'local': True}:
-            owner = owner_identity_from_config(agent.config)
-            if owner.provider != 'local' or owner.owner_kind not in ('main', 'user') or selection.pool_scope != 'owner':
-                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控绑定不属于本机用户。', stage='authorization')
-            owner_key = f'{owner.provider}/{owner.owner_kind}/{owner.owner_id}'
-            actor_id, canonical_thread = owner.owner_id, scope.thread_id
-        else:
-            owner_key, actor_id, canonical_thread = current_credential_actor_scope(agent)
-            if creator != {'channel': observed['channel'], 'actor_id': actor_id}:
-                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控创建人与原通道身份不一致。', stage='authorization')
+        owner_key, actor_id, canonical_thread = _scheduled_actor_scope(agent, scope, creator, selection)
     else:
         owner_key, actor_id, canonical_thread = current_credential_actor_scope(agent)
         current = agent._current_run_params
