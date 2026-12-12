@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from ..common.json_io import read_json_object_report
 from .input_dependencies import (
+    _TERMINAL_INPUT_STATUSES,
     arm_input_dependency,
     input_dependency_current,
     input_dependency_path,
@@ -108,21 +109,19 @@ def reconcile_input_wait_reply(agent, params, response):
             raise ValueError('原输入等待范围不可用')
     items = [_reply_dependency(row, item) for row, item in zip(rows, frozen, strict=True)]
     if any(row['status'] == 'pending' for row in rows):
-        if items == frozen:
-            return 'normal', response
-        return _refresh_input_reply_phase(phase, items, 'input_wait'), response
+        return _refresh_input_reply_phase(phase, frozen, items, 'input_wait'), response
 
     # 同时收到填写与取消时，保留已提交输入的原唤醒，不能因另一张退休结束任务。
     row = next((item for item in rows if item.get('resolution_delivery') != 'retire'), rows[0])
     pending, thread_id = _remaining_input_reply_row(agent, row)
     if pending is not None:
-        return _refresh_input_reply_phase(phase, [_reply_dependency(pending, {})], 'input_wait'), response
+        return _refresh_input_reply_phase(phase, frozen, items, 'input_wait', remaining=pending), response
     if row.get('resolution_delivery') == 'retire':
         status, reason = 'cancelled', 'TASK_INPUT_CANCELLED'
     else:
         receipt = agent.conversation_store.wakes.delivery_receipt(thread_id, 'task-input:' + row['input_id'])
         if receipt == 'pending':
-            return _refresh_input_reply_phase(phase, items, 'input_resume_pending'), response
+            return _refresh_input_reply_phase(phase, frozen, items, 'input_resume_pending'), response
         status, reason = _consumed_input_reply_status(agent, params, row, receipt)
     discard_pending_natural_user_reply(params)
     return 'finish', replace(response, text='', tool_use_blocks=[], runtime_status=status,
@@ -157,19 +156,29 @@ def _remaining_input_reply_row(agent, row):
     return None, link.thread_id
 
 
-# LLM: phase只是原表达的易失事实；变更时由原有界重写生成新正文，不执行工具或重置次数。
-# 函数用途: 用真实输入状态替换过期草稿的事实，保持待用户与待原事件两种等待互不冒充。
-def _refresh_input_reply_phase(phase, items, kind):
+def _refresh_input_reply_phase(phase, frozen, items, kind, *, remaining=None):
+    if remaining is None and phase['kind'] == kind and items == frozen:
+        return 'normal'
+
+    # 只从首版待填项扣减。同批终态合并刷新，任务中另找到的待填项不能续增次数。
+    eligible = phase.get('input_refresh_ids')
+    if eligible is None:
+        eligible = {item['input_id'] for item in frozen if item['status'] == 'pending'}
+    resolved = eligible.intersection(item['input_id'] for item in items if item['status'] in _TERMINAL_INPUT_STATUSES)
+    if not resolved:
+        return 'stale'
+    phase['input_refresh_ids'] = eligible - resolved
+    # 原生工具拒绝反馈携带旧版事实。仅丢弃过期历史，不重置无效输出计数。
+    phase.pop('rejected_tool_feedback', None)
     facts = phase['facts']
-    projected = _input_facts(items)
-    changed = phase['kind'] != kind or any(facts.get(key) != value for key, value in projected.items())
+    projected = _input_facts(items if remaining is None else [_reply_dependency(remaining, {})])
     phase['kind'] = kind
     facts.pop('input_dependency', None)
     facts.pop('input_dependencies', None)
     facts.update(projected, user_input_required=kind == 'input_wait',
         task_continues_without_more_user_input=kind == 'input_resume_pending',
         resume_wake_registered=kind == 'input_resume_pending')
-    return 'changed' if changed else 'normal'
+    return 'changed'
 
 
 # LLM: handled仅证明信号已消费，不等于业务成功；必须由同owner RuntimeDB证明后继attempt，旧片沿CAS失效不覆盖新片。

@@ -150,14 +150,22 @@ def _queued_input(tmp_path, kind, *, tool='request_credentials', arguments=None,
 
 
 @pytest.mark.parametrize('kind', ['main', 'user'])
-@pytest.mark.parametrize('case', ['both', 'refused', 'write', 'provider', 'schema', 'unknown'])
+@pytest.mark.parametrize('case', [
+    'both', 'staggered_two', 'staggered_three', 'refused', 'write', 'provider', 'schema', 'unknown',
+])
 def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
-    """同次采样发卡。观察真实原生配对，在等待表达期间提交其中一张。"""
+    """同次采样发卡。观察真实原生配对，在不同等待草稿生成期间逐张提交。"""
     from agent_py_agent.agent.agent_core import _tool_loop_service as loop
     from agent_py_agent.agent.conversation.input_dependencies import input_dependency_path
 
     receipts = {'provider': {'error_code': 'CHANNEL_CONTROL_PROVIDER_REJECTED', 'provider_code': 230002}, 'unknown': {}}
-    prompt = '请分别为三个系统发凭据卡。' if case == 'unknown' else '请分别为两个系统发凭据卡。'
+    three_cards = case in {'unknown', 'staggered_three'}
+    submissions = {
+        'both': (0 if kind == 'main' else 1,),
+        'staggered_two': (0, 1),
+        'staggered_three': (0, 1),
+    }.get(case, ())
+    prompt = '请分别为三个系统发凭据卡。' if three_cards else '请分别为两个系统发凭据卡。'
     world = _queued_input(tmp_path, kind, prompt=prompt, second_receipt=receipts.get(case))
     world.base.config.feishu_session_lock_enabled = False
     store = world.agent.conversation_store
@@ -174,7 +182,7 @@ def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
                       'input': {'operation': 'revoke', 'credential_ref': 'unrelated'}})
     if case == 'schema':
         calls[1]['input']['ttl_seconds'] = -1
-    if case == 'unknown':
+    if three_cards:
         calls.append({'id': 'card-c', 'name': 'request_credentials', 'input': {'alias': 'example-c', 'access_scope': 'task'}})
     pairs, replies = [], []
     record = loop.record_tool_call_ir
@@ -191,10 +199,12 @@ def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
         if case == 'unknown':
             # 未知副作用走原人工核对收口，保留完整的原生工具配对。
             return ModelResponse(text='第一张已发出，第二张待核对，第三张未发。', backend=world.backend.name)
-        facts = _input_reply_facts(world.backend)
+        resumed = case == 'staggered_two' and len(replies) == 2
+        facts = _input_reply_facts(world.backend, 'input_resume_pending' if resumed else 'input_wait')
+        draft = len(replies)
         replies.append(facts)
-        if case == 'both' and len(replies) == 1 and len(world.sent) == 2:
-            item = facts['input_dependencies'][0 if kind == 'main' else 1]
+        if draft < len(submissions):
+            item = facts['input_dependencies'][submissions[draft]]
             row = json.loads(input_dependency_path(world.agent, item['input_id']).read_text())
             card = json.loads(credential_path(world.agent.home_paths.owner_home_dir, row['reference']).read_text())
             body = {'reference': card['reference'], 'decision': 'submit',
@@ -204,6 +214,9 @@ def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
                 body['fields']['target_url'] = 'https://b.example.invalid'
             assert resolve_private_interaction(world.base, body, channel='feishu', actor_id='ou_synthetic')['ok']
         items = facts.get('input_dependencies') or [facts['input_dependency']]
+        if len(submissions) == 2:
+            text = '、'.join(item['alias'] + ('已提交' if item['result_available'] else '待填写') for item in items)
+            return ModelResponse(text=text, backend=world.backend.name)
         return ModelResponse(text='已发出' + '、'.join(item.get('alias') or '信息卡' for item in items
                             if item['request_delivery']['status'] == 'confirmed'), backend=world.backend.name)
 
@@ -224,9 +237,14 @@ def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
         assert '前一项输入申请结果未知' in world.backend.observed and '先核对' in world.backend.observed
         return
     assert pairs[1][2:] == ((errors[case], case != 'schema', 'not_started') if case in errors else ('', True, 'confirmed'))
-    assert len(world.sent) == (1 if case in {'refused', 'schema'} else 2)
-    assert response['ok'] and response['runtime_reason'] == 'TASK_INPUT_WAIT'
-    assert len(replies) == (2 if case == 'both' else 1)
+    card_count = 3 if three_cards else 2
+    assert len(world.sent) == (1 if case in {'refused', 'schema'} else card_count)
+    if three_cards:
+        assert pairs[2][2:] == ('', True, 'confirmed')
+    assert response['ok'], (response.get('error_code'), len(replies), len(store.wakes.pending()),
+                            len(store.tasks.load(world.request_id).input_dependency_refs))
+    assert response['runtime_reason'] == ('TASK_INPUT_RESUME_PENDING' if case == 'staggered_two' else 'TASK_INPUT_WAIT')
+    assert len(replies) == 1 + len(submissions)
     assert 'Synthetic-Private-Canary' not in json.dumps(replies)
     if case in {'write', 'provider'}:
         assert pairs[2][2:] == ('RUNTIME_TRANSITION_DEFERRED', False, 'not_started')
@@ -244,7 +262,7 @@ def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
     else:
         cards = replies[0]['input_dependencies']
         assert cards[1]['alias'] == 'example-b' and '仅限本次会话' in cards[1]['scope_notice']
-        assert len({item['input_id'] for item in cards}) == 2
+        assert len({item['input_id'] for item in cards}) == card_count
     assert cards[0]['alias'] == 'example-a' and 'scope_notice' not in cards[0]
     assert all(item['alias'] in response['response'] for item in cards)
     assert all(item['status'] == 'pending' and item['request_delivery'] == {'status': 'confirmed'} for item in cards)
@@ -254,6 +272,18 @@ def test_gateway_card_series(tmp_path, monkeypatch, kind, case):
         assert [item['status'] for item in cards] == (['ready', 'pending'] if kind == 'main' else ['pending', 'ready'])
         assert all(item['request_delivery'] == {'status': 'confirmed'} for item in cards)
         assert '仅限本次会话' in cards[1]['scope_notice'] and len(store.wakes.pending()) == 1
+    if len(submissions) == 2:
+        assert world.backend.calls == 4 and world.backend.tool_counts[1:] == [0, 0, 0]
+        assert sorted(wake.metadata['input_id'] for wake in store.wakes.pending()) == sorted(
+            item['input_id'] for item in cards[:2])
+        for count, facts in enumerate(replies):
+            assert facts['user_input_required'] is (count < card_count)
+            assert facts['task_continues_without_more_user_input'] is (count == card_count)
+            assert facts['input_dependencies'] == [
+                {**item, 'status': 'ready', 'result_available': True} if i < count else item
+                for i, item in enumerate(cards)]
+        cards = replies[-1]['input_dependencies']
+        assert response['response'] == 'example-a已提交、example-b已提交' + ('、example-c待填写' if three_cards else '')
     assert set(store.tasks.load(world.request_id).input_dependency_refs) == {
         item['input_id'] for item in cards if item['status'] == 'pending'}
 
