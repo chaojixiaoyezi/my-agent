@@ -147,14 +147,25 @@ class SchedulerTickProgress:
         return False
 
     def _history_idle_token(self, repo):
-        is_new = getattr(repo, "_tick_history_is_new", None)
-        if callable(is_new) and is_new():
-            return ("new",)
-        hist_index = getattr(repo, "_history_index", None)
-        if hist_index is None:
+        try:
+            is_new = getattr(repo, "_tick_history_is_new", None)
+            if callable(is_new) and is_new():
+                return ("new",)
+            hist_index = getattr(repo, "_history_index", None)
+            if hist_index is None:
+                return None
+            stamp = hist_index.maintenance_stamp()
+        except (OSError, SchedulerStateError):
+            # 历史被清理或暂不可读，只撤销快路；由原历史阶段保留续点，不阻断其它阶段。
             return None
-        stamp = hist_index.maintenance_stamp()
         return None if stamp is None else ("stamp", stamp)
+
+    @staticmethod
+    def _idle_store_generation(repo):
+        try:
+            return repo._claim_store_generation()
+        except OSError:
+            return None
 
     def _has_pending_recovery_intent(self, repo) -> bool:
         from ..runtime_db.recovery_guard import runtime_db_recovery_pending
@@ -181,7 +192,7 @@ class SchedulerTickProgress:
         if self._has_pending_asset_batch(repo) or self._has_pending_recovery_intent(repo):
             self._idle_proof = None
             return False
-        if repo._claim_store_generation() != store_gen:
+        if self._idle_store_generation(repo) != store_gen:
             self._idle_proof = None
             return False
         if self._history_idle_token(repo) != history_token:
@@ -227,7 +238,7 @@ class SchedulerTickProgress:
             return
         if not cache_freshness.cache_entry_trustworthy(max(st.st_mtime_ns, st.st_ctime_ns)):
             return
-        gen = claim_gen()
+        gen = self._idle_store_generation(repo)
         if gen is None or gen != source.generation:
             return
         history_token = self._history_idle_token(repo)
@@ -265,11 +276,11 @@ class SchedulerTickProgress:
             ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
             ("notify", lambda page: notify()),
         )
-        if idle:
-            # 通知仍走原阶段的异常处理、退避和预算续点，不因跳过前面的空阶段改变语义。
-            self.phase = len(operations) - 1
         with scheduler_tick_deadline(deadline):
             while self.phase < len(operations) and time.monotonic() < deadline:
+                if idle:
+                    # 有预算才移到原通知阶段；过期的空拍不能让下一拍跳过新工作。
+                    self.phase = len(operations) - 1
                 name, operation = operations[self.phase]
                 retry_at, interval = self._phase_waits.get(name, (0.0, 0.0))
                 if time.monotonic() < retry_at:

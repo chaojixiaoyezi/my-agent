@@ -197,3 +197,18 @@ def test_idle_notify_failure_keeps_phase_retry(tmp_path, monkeypatch):
     assert calls == [1]
     assert "notify" in svc._tick_progress._phase_waits
     assert repo._bounded_store_source is None
+
+
+def test_idle_missing_known_history_still_runs_notify(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda _ns: True)
+    repo, svc = _make_owner_scheduler(tmp_path, provider="feishu", kind="user", owner_id="synthetic", jobs={})
+    repo.history_path.touch(mode=0o600)
+    now = time.time()
+    svc.prepare_tick_slice(now=now, deadline=time.monotonic() + 5, limit=16, notify=lambda: None)
+    assert svc._tick_progress._idle_proof is not None
+    repo.history_path.unlink()
+    calls = []
+    svc.prepare_tick_slice(now=now + 1, deadline=time.monotonic() + 5, limit=16, notify=lambda: calls.append(1))
+    assert calls == [1]
+    assert svc._tick_progress.history_pending
+    assert svc._tick_progress._idle_proof is None
