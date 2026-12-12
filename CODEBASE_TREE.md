@@ -1488,6 +1488,7 @@ agent_py_agent/
 |-- agent_py_agent/agent/assets/
 |   |-- __init__.py # 四类一等公民资产描述符、存储与拓扑导出
 |   |-- descriptor.py # 统一标准提取键 AssetDescriptor 与候选数据源评估校验
+|   |-- lookup.py # 监控和固定脚本查询共用的分页与续页回执
 |   |-- monitor_adapter.py # Monitor 计划与绑定向统一 AssetDescriptor 适配
 |   |-- script_effects.py # 脚本副作用声明 effects 词表与启动后失败的效果裁决（确定失败/结果未确认）
 |   |-- script_store.py # Owner 固化脚本原子存储与数据源/候选评估热更新

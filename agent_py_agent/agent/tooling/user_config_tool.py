@@ -10,6 +10,7 @@ from __future__ import annotations
 # 模块用途: 给获授权主代理提供紧凑的配置事实和写后回读，决策模型权限与失败事实保持原合同。
 import json
 
+from ..capability.persona_tool import PERSONA_READ_HINT
 from ..settings.parameter_changes import (
     ChangeOrigin,
     WritePaths,
@@ -154,10 +155,11 @@ def _decision_only_spec(full_spec: ToolModelSpec) -> ToolModelSpec:
         name=full_spec.name,
         description=("管理本人决策设置。先 decision_read 读版本与范围，decision_models 查脱敏目录。"
                      "decision_patch 仅带 scope、expected_revision、changes，可附 reason。decision_reset 换用 fields。"
-                     "decision_probe 联网计费，仅用户明确要求时测试。"),
+                     "decision_probe 联网计费，仅用户明确要求时测试。" + PERSONA_READ_HINT),
         input_schema={"type": "object", "properties": properties, "required": ["action"], "additionalProperties": False},
         hints=ToolModelHints(
             category="system",
+            schema_error_hint=PERSONA_READ_HINT,
             use_cases=(
                 "用户要求开启、关闭或调整自己的决策模型等待时间与接入点",
                 "用户要求查看自己的决策模型设置、已保存模型",
@@ -262,6 +264,7 @@ class UserConfigTool(BaseTool):
             "查改本机配置。先 search 找键，view 核对值、来源和可写性。set 修改，reset 恢复，history 查记录，revert 回滚。"
             "安全项不可写，生效看 effect_text。会话压缩用 compact_policy。"
             "本人决策设置先 decision_read 读版本，decision_models 查目录。decision_probe 联网计费，仅用户明确要求时测试。"
+            + PERSONA_READ_HINT
         ),
         input_schema={
             "type": "object",
@@ -310,6 +313,7 @@ class UserConfigTool(BaseTool):
         },
         hints=ToolModelHints(
             category="system",
+            schema_error_hint=PERSONA_READ_HINT,
             use_cases=(
                 "用户问某个运行参数现在是多少、存在哪个文件里",
                 "用户要求修改历史轮数 conversation_history_max_turns 等配置默认值",
@@ -364,7 +368,7 @@ class UserConfigTool(BaseTool):
             return _decision_model_operation(self._agent, action, params)
         if not _is_main_owner(self._agent):
             return ToolHandlerOutcome("user_config", False, "当前用户不能访问本机全局配置。",
-                error_code="TOOL_PERMISSION_DENIED", effect_outcome="not_started")
+                error_code="TOOL_PERMISSION_DENIED", effect_outcome="not_started", next_action=PERSONA_READ_HINT)
         key = str(params.get("key") or "").strip()
         if action == "view":
             return self._view(key)
@@ -373,7 +377,8 @@ class UserConfigTool(BaseTool):
         return ToolHandlerOutcome(
             "user_config",
             False,
-            "不支持的配置 action。",
+            "不支持的配置 action。查配置用 search 或 view。",
+            next_action=PERSONA_READ_HINT,
             error_code="TOOL_INVALID_ARGUMENTS",
             effect_outcome="not_started",
             failure_stage="validation",
@@ -395,6 +400,8 @@ class UserConfigTool(BaseTool):
         if key:
             payload["fact"] = read_config_fact(key, user_path=user_path, default_path=packaged,
                                                capability_path=capability_path, config=getattr(self._agent, "config", None))
+            if payload["fact"].get("source") == "missing":
+                payload["hint"] = PERSONA_READ_HINT
             spec = parameter_registry().get(key)
             if spec is not None:
                 payload["parameter"] = _spec_view(spec, getattr(self._agent, "config", None),
@@ -527,6 +534,8 @@ def _parameter_action(agent: object, params: dict) -> dict[str, object]:
 
         constants = ([entry_with_line(entry) for entry in search_constants(str(params.get("query") or key), limit=10)]
                      if params.get("include_constants") is True or len(found) < 5 else [])
+        if not found:
+            report["hint"] = PERSONA_READ_HINT
         if constants:
             report["constants"] = [{"name": entry["name"], "file": entry["file"], "line": entry.get("line"),
                                     "value": entry.get("value"), "unit": entry.get("unit", ""),
@@ -674,6 +683,7 @@ def _outcome(report: dict[str, object]) -> ToolHandlerOutcome:
             False,
             message,
             error_code="TOOL_INVALID_ARGUMENTS",
+            next_action=PERSONA_READ_HINT if raw_code == "PARAMETER_UNKNOWN" else "",
             reported_error_code=raw_code,
             effect_outcome="not_started",
             failure_stage="validation",

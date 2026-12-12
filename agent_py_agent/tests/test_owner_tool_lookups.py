@@ -1,0 +1,138 @@
+"""同一组只读工具合同分别经普通 TUI 和飞书个人空间验证。"""
+import json
+
+import pytest
+
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
+from agent_py_agent.tests.test_asset_search_actions import IDENTITIES, _agent
+
+
+@pytest.fixture(scope="module", params=IDENTITIES, ids=["tui", "feishu"])
+def owner(tmp_path_factory, request):
+    root = tmp_path_factory.mktemp("lookup")
+    with pytest.MonkeyPatch.context() as env:
+        agent = _agent(root, env, request.param)
+        yield agent
+
+
+def _read(owner, tool, **params):
+    result = owner.tools.tools[tool].execute(params)
+    assert result.ok and not result.error_code, result.output
+    return json.loads(result.output)
+
+
+@pytest.fixture(scope="module")
+def monitor(owner):
+    return owner.scheduler_repository.create_job(SchedulerJobCreateRequest(
+        name="stock-watch", prompt="统计库存", thread_id="thread-1", creator={"local": True},
+        schedule={"kind": "every", "every_seconds": 3600, "timezone": "UTC", "anchor_at": 1000},
+        now=1000.0))[0]
+
+
+def test_monitor_name_search_is_conclusive_only_for_complete_reads(owner, monitor, monkeypatch):
+    job = monitor
+    missing = "absent-ledger"
+    for selector in (dict(action="search", query=missing), dict(action="search", name=missing),
+                     dict(action="get", name=missing)):
+        result = _read(owner, "schedule", **selector)
+        assert result["found"] is False and result["jobs"] == []
+        assert all(word in result["message"] for word in (missing, "可见", "全部", "没有", "停止", "用户"))
+    similar = _read(owner, "schedule", action="search", name="stock-watch-west")
+    assert similar["found"] is False and similar["jobs"] == []
+    related = _read(owner, "schedule", action="search", query="stock-watch-west")
+    assert related["found"] is False and related["match_kind"] == "keyword" and "仅为关键词匹配" in related["message"]
+    assert _read(owner, "schedule", action="get", name=job["name"])["job"]["job_id"] == job["job_id"]
+    duplicate = dict(job, job_id="job_duplicate")
+    monkeypatch.setattr(owner.scheduler_repository, "list_jobs", lambda: ([duplicate, job], []))
+    choices = _read(owner, "schedule", action="get", name=job["name"], limit=1, metadata_only=True)
+    assert choices["total"] == 2 and choices["has_more"] and "job" not in choices
+    assert not owner.tools.tools["schedule"].execute(
+        {"action": "get", "job_id": job["job_id"], "name": missing}).ok
+    assert "name" not in choices["jobs"][0] and "job_id" in choices["message"]
+    action = owner.tools.tools["schedule"].model_spec.input_schema["properties"]["action"]
+    assert all(key in action["description"] for key in action["enum"])
+    monkeypatch.setattr(owner.scheduler_repository, "list_jobs", lambda: ([job], ["SCHEDULER_JOB_INVALID"]))
+    result = _read(owner, "schedule", action="search", name=missing)
+    assert result["found"] is None and result["load_error_codes"] and "未查全" in result["message"]
+
+
+def test_lists_are_bounded_and_pageable(owner, monitor, monkeypatch):
+    # 在真实 owner 的读取边界放大投影，专测分页，不作为存储或性能验收。
+    size = 1024
+    jobs = [dict(monitor, job_id=f"job_{i:032x}", name=f"stock-{i:04d}") for i in range(size)]
+    scripts = [{"id": f"stock-{i:04d}", "summary": "库存核对"} for i in range(size)]
+    monkeypatch.setattr(owner.scheduler_repository, "list_jobs", lambda: (jobs, []))
+    monkeypatch.setattr(ScriptStore, "list_scripts", lambda self, *, errors: scripts)
+    for tool, args, key, field in (
+        ("schedule", {"action": "list"}, "jobs", "job_id"),
+        ("schedule", {"action": "search", "query": "stock"}, "jobs", "job_id"),
+        ("scripts", {"action": "find", "query": "*"}, "scripts", "script_id"),
+        ("scripts", {"action": "find", "query": "库存核对"}, "scripts", "script_id"),
+    ):
+        first = _read(owner, tool, **args, limit=size)
+        assert first["total"] == size and first["has_more"]
+        assert 0 < len(first[key]) == first["next_offset"] <= 8 and "offset" in first["page_hint"]
+        second = _read(owner, tool, **args, offset=first["next_offset"])
+        assert second[key] and not {row[field] for row in first[key]} & {row[field] for row in second[key]}
+        last = _read(owner, tool, **args, offset=size - 1)
+        assert len(last[key]) == 1 and not last["has_more"] and last["next_offset"] is None
+
+
+def test_persona_read_and_wrong_tool_recovery(owner, tmp_path):
+    persona = owner.tools.tools["update_persona"]
+    path = owner.home_paths.owner_soul_md
+    path.write_text("# SOUL\n- 显示名称为云舟\n- 用语简洁\n", encoding="utf-8")
+    before = path.read_bytes()
+    expected = ("显示名称", "只读", "list", "soul")
+    for text in (persona.model_spec.description, persona.model_spec.hints.deferred_summary):
+        assert all(part in text for part in expected)
+    read = execute_canonical_test_call(tmp_path, tools={"update_persona": persona}, tool_name="update_persona",
+                                       arguments={"action": "list", "target": "soul"})
+    assert read.decision.resolved_effect == "read_only" and read.result.ok
+    assert "云舟" in read.result.output and "用语简洁" in read.result.output and path.read_bytes() == before
+    for name in ("update_persona", "user_config"):
+        wrong = execute_canonical_test_call(tmp_path, tools={name: owner.tools.tools[name]}, tool_name=name,
+                                            arguments={"action": "get", "target": "soul"}).result
+        assert not wrong.ok and not wrong.handler_executed
+        assert all(part in wrong.render_for_model_prompt() for part in ("update_persona", "list", "soul"))
+    from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
+
+    refused = AdminControlsTool(owner).execute({"action": "get_user_persona", "target_owner_id": "local/main"})
+    assert not refused.ok and refused.effect_outcome == "not_started"
+    assert all(part in refused.next_action for part in ("update_persona", "list", "soul"))
+
+
+def test_missing_skill_is_a_scoped_read_result(owner):
+    name = "absent-audit-skill"
+    result = _read(owner, "skill_search", action="get", skill_id=name)
+    assert result["found"] is False and name not in result["message"] and "没有" in result["message"]
+    visible = {row.name for row in owner.current_skill_snapshot().enabled_entries()}
+    assert set(result["available"]) <= visible and len(result["available"]) == min(3, len(visible))
+    assert "body" not in result and "next_read" not in result
+
+
+def test_script_name_miss_does_not_return_sibling_details(owner):
+    home = owner.home_paths.owner_home_dir
+    store = ScriptStore(home)
+    store.save_script(AssetDescriptor("stock-sync", "script", "库存同步", summary="只供内部核对"),
+                      "print('internal')\n")
+    missing = "stock-sync-old"
+    for query in ({"query": missing}, {"query": "库存同步旧版", "exact": True}):
+        result = _read(owner, "scripts", action="find", **query)
+        assert result["scripts"] == [] and result["found"] is False
+        assert query["query"] in result["message"] and "不存在" in result["message"]
+        assert "只供内部核对" not in str(result) and "internal" not in str(result)
+        assert len(result.get("similar_names", [])) <= 3
+        if query["query"] == missing:
+            assert result["similar_names"] == ["stock-sync"] and "近似" in result["hint"]
+    view = owner.tools.tools["scripts"].execute({"action": "view", "script_id": missing})
+    assert not view.ok and view.error_code == "RESOURCE_NOT_FOUND" and view.effect_outcome == "not_started"
+    assert missing in view.output and "不存在" in view.output and "停止" in view.next_action
+    assert "save" not in view.output and "只供内部核对" not in view.output
+    ranked = _read(owner, "scripts", action="find", query="stock", exact=False)
+    assert ranked["match_kind"] == "keyword" and ranked["scripts"][0]["script_id"] == "stock-sync"
+    found = _read(owner, "scripts", action="find", query="库存同步")
+    assert [row["script_id"] for row in found["scripts"]] == ["stock-sync"]

@@ -159,7 +159,10 @@ def test_ungranted_unknown_or_guessed_selector_does_not_disclose_package_data(
     pins = _observe_pins(monkeypatch)
     result = tool.execute({"action": "get", "skill_id": reference})
     payload = json.loads(result.output)
-    assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS"
+    if reference in {"hidden-package", "missing-package", "story"}:
+        assert result.ok and not result.error_code and payload["found"] is False and payload["available"] == []
+    else:
+        assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS"
     assert "selector_mismatch" not in payload and "next_read" not in payload and "body" not in payload
     assert "hidden-package" not in result.output and "私有独门" not in result.output
     assert reads == pins == []
@@ -177,7 +180,11 @@ def test_revoked_package_cannot_be_reintroduced_by_selector_recovery(tmp_path, m
     pins = _observe_pins(monkeypatch)
     wrong = tool.execute({"action": "get", "skill_id": reference})
     payload = json.loads(wrong.output)
-    assert not wrong.ok and "selector_mismatch" not in payload and "next_read" not in payload
+    if reference == "story-a":
+        assert wrong.ok and not wrong.error_code and payload["found"] is False
+    else:
+        assert not wrong.ok and wrong.error_code == "TOOL_INVALID_ARGUMENTS"
+    assert "selector_mismatch" not in payload and "next_read" not in payload and "body" not in payload
     assert "story-a" not in wrong.output
     stale = tool.execute(card["next_read"])
     assert not stale.ok and "body" not in json.loads(stale.output)

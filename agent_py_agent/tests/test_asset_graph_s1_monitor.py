@@ -496,9 +496,14 @@ def test_scale_200_monitors_full_descriptions_no_store_amplification(tmp_path, m
     assert detail.ok and "描述：" in detail.message and "第21版" not in detail.message and "逻辑版本" not in detail.message
     assert detail.message.count("描") >= 3999
     assert list_seconds < 5.0 and detail_seconds < 2.0, (list_seconds, detail_seconds)
-    result, payload = _call(agent, action="list", limit=200)
-    assert result.ok and len(payload["jobs"]) == 200 and all(row["description_revision"] == 21 for row in payload["jobs"])
-    assert all(len(row["description"]) == 200 for row in payload["jobs"])
+    listed = []
+    while len(listed) < len(jobs):
+        result, payload = _call(agent, action="list", limit=200, offset=len(listed))
+        assert result.ok and payload["total"] == 200 and 0 < len(payload["jobs"]) <= 8
+        listed.extend(payload["jobs"])
+        assert payload["next_offset"] == (len(listed) if len(listed) < 200 else None)
+    assert len(listed) == 200 and {row["job_id"] for row in listed} == {job["job_id"] for job in jobs}
+    assert all(row["description_revision"] == 21 and len(row["description"]) == 200 for row in listed)
 
 
 # ---------------------------------------------------------------- 工作流改了：结果里列出用到它的监控（本机 main 与飞书 owner）

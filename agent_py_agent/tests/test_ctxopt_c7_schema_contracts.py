@@ -46,7 +46,7 @@ _SCHEMA_HASHES = {
     'task_progress': '19c1da2f85e49ae0dd39905eaebef4a6109662f73cd96f0a3055a790beabeaba',
     'remember': '6e5247f608933ef1a19e67393c556ce68b1703a6927e49fd189a4effd63c03ba',
     # 技能检索和审计只精简中文说明，结构约束与游标语义保持不变。
-    'skill_search': '0d700a6cb832477927f005285ee38f3a4e9f5373dc738cb4df5dd069e23bb56a',
+    'skill_search': '8c5508434b957782f2f5e49e3975b357e56a00c7fbebbbe9d4007eeb529dcde6',
     'audit_records': '671f12ba14664cf9368fcb4f28a5366f6428cfc8675357b1c0382bdd1a8b9cda',
     'request_credentials': '80e1e94c05116365637f49346e5ef8e1f3612a4047f4c66ae1c2808afcfb1324',
     'update_goal': 'f9156b55a894e257e2111fc5193b3d6dd406e01e5546b65e5f361feba1476e41',
@@ -61,7 +61,7 @@ _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
     'update_goal': '16054062ae7aef2b7dac49f478d334484b81256395af833269c0db9a50483da0',
     'task_progress': '631629320ffcc5dcaaa3d0f3b697d9066a69ae09fd530d695cbd6c4280f9b188',
-    'skill_search': '74aaf2a9765ded25a75d1d4f93770bfa891fb86b0bf9593a771a5f0f3a741688',
+    'skill_search': 'c21f8bdb82d80dc40403332fc405ffb28b4d8fb762efd1afe7f54a503af22e28',
     'remember': 'ffca44e00346e6369415f45d0673fa9585f247ef8c6c702c9fd1754de7d7c206',
     'create_subagents': 'ad176f66559221beea4c8c0dde2348086bdecda95d3d7ff74b942b4d9dd89521',
     'request_credentials': '59f5069852b823aac89e6527934a5941aa5679bab8dbc88706ff7c4b995d53b4',

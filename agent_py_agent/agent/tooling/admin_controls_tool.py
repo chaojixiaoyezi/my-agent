@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 
+from ..capability.persona_tool import PERSONA_READ_HINT
 from ..gateway_parts.users_control_service import (
     FEISHU_LOGIN_USERNAME_OPERATIONS,
     FEISHU_LOGIN_USERNAME_READ_ACTION,
@@ -149,6 +150,7 @@ class AdminControlsTool(BaseTool):
             "仅本机管理员主会话按明确要求操作。list_owners/get 查用户，set_controls 改权限，resources 查资源授权。"
             "本地账号、记忆、资产、任务与审核治理限本地用户。飞书登录名用 *_feishu_login_username。网络策略先 get_network_policy，仅管理员前台或绑定私聊。"
             "改他人或群人格先 get_user_persona，再 set_user_persona 带 expected_revision 和所改文件全文，每次须本人确认。群设置影响全群。"
+            + PERSONA_READ_HINT
         ),
         input_schema={
             "type": "object",
@@ -179,7 +181,7 @@ class AdminControlsTool(BaseTool):
                 "open_id": {"type": "string", "description": "飞书登录名管理用 ou_ 编号，与 owner_id 二选一。"},
                 "login_username": {"type": "string", "description": "绑定时必填新登录名。"},
                 "password": {"type": "string", "description": "初始或新密码，至少 8 位含大小写和数字，勿复述。"},
-                "display_name": {"type": "string", "description": "显示名。"},
+                "display_name": {"type": "string", "description": "新建账号的用户显示名。"},
                 "quotas": {"type": "object", "description": "创建时的配额。"},
                 "reason": {"type": "string", "description": "停用原因。"},
                 "controls": {
@@ -219,6 +221,7 @@ class AdminControlsTool(BaseTool):
         },
         hints=ToolModelHints(
             category="system",
+            schema_error_hint=PERSONA_READ_HINT,
             use_cases=(
                 "管理员要求创建本地用户或重置登录密码、停用和重新启用账号",
                 "管理员要求关闭或开启某个用户的 Jev 决策模型",
@@ -316,6 +319,8 @@ class AdminControlsTool(BaseTool):
         action = params.get("action")
         refusal = self._caller_refusal()
         if refusal is not None:
+            if action in {"get_user", "get_user_persona"}:
+                refusal.next_action = PERSONA_READ_HINT
             return refusal
         if action == _HUMAN_CONFIRMED_ACTION:
             # 直接调用不持执行器的人工批准证明，人格写入只能经原审批入口。
@@ -326,10 +331,12 @@ class AdminControlsTool(BaseTool):
             return _refuse("invalid_changes", "open_id 与 login_username 仅用于飞书登录账号名管理。")
         if action in _NETWORK_ACTIONS:
             return _network_control(self._agent, home, params)
-        if action in _USER_ACTIONS:
-            return _user_control(self._agent, params)
-        if action in GOVERNANCE_TOOL_ACTIONS:
-            return _managed_control(home, params, config_provider=lambda: self._agent.config)
+        if action in _USER_ACTIONS or action in GOVERNANCE_TOOL_ACTIONS:
+            outcome = (_user_control(self._agent, params) if action in _USER_ACTIONS
+                       else _managed_control(home, params, config_provider=lambda: self._agent.config))
+            if not outcome.ok and action in {"get_user", "get_user_persona"}:
+                outcome.next_action += PERSONA_READ_HINT
+            return outcome
         params = dict(params, action=_ACTION_ALIASES.get(action, action))
         action = params["action"]
         if "controls" in params:
