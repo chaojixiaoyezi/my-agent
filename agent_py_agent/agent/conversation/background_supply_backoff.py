@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
+from itertools import islice
 from typing import TypeVar
 from uuid import uuid4
 
@@ -26,6 +28,12 @@ QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
 _SUPPLY_NOTICE_FAILURE_COUNT = 6
 # 从本轮首次失败起，达到连续失败次数且满半小时才提醒。
 _SUPPLY_NOTICE_AFTER_SECONDS = 30 * 60
+# 每位用户按最近失败顺序保留的模型线路数。
+_SUPPLY_ROUTE_LIMIT_COUNT = 32
+# 单条线路保留的最近受影响聊天数。
+_SUPPLY_CHAT_LIMIT_COUNT = 64
+# 单个聊天在提醒快照中保留的任务数。
+_SUPPLY_CHAT_MAX_MEMBERS = 64
 
 
 _ACCEPTED_ROUTES: ContextVar[object | None] = ContextVar("background_accepted_routes", default=None)
@@ -137,6 +145,7 @@ class SupplyNotice:
     recovered_label: str = ""
     chat: str = ""
     members: tuple[tuple[str, str], ...] = ()
+    members_truncated: bool = False
 
     @property
     def recovered(self) -> bool:
@@ -164,6 +173,7 @@ class _Chat:
     members: list[tuple[str, str]] = field(default_factory=list)
     notice: SupplyNotice | None = None
     label: str = ""
+    truncated: bool = False
 
 
 @dataclass
@@ -171,18 +181,38 @@ class _Episode:
     first_failure_at: float
     outage_id: str = field(default_factory=lambda: uuid4().hex)
     failures: int = 0
-    chats: dict[str, _Chat] = field(default_factory=dict)
+    chats: OrderedDict[str, _Chat] = field(default_factory=OrderedDict)
+
+
+def _recent_keys(rows, limit):
+    return reversed(tuple(islice(reversed(rows), limit)))
+
+
+def _make_room(rows, limit, pinned):
+    # 在途提醒必须保留到回执结算；淘汰不是模型恢复。
+    if len(rows) < limit:
+        return True
+    victim = next((key for key in rows if not pinned(key)), None)
+    if victim is None:
+        return False
+    del rows[victim]
+    return True
 
 
 def _restore_episode(row):
     episode = _Episode(row["first_failure_at"], row["outage_id"], row["failures"])
-    for key, group in row["chats"].items():
-        members = [tuple(member) for member in group["members"]]
+    trimmed = len(row["chats"]) > _SUPPLY_CHAT_LIMIT_COUNT
+    for key in _recent_keys(row["chats"], _SUPPLY_CHAT_LIMIT_COUNT):
+        group = row["chats"][key]
+        members = [tuple(member) for member in group["members"][:_SUPPLY_CHAT_MAX_MEMBERS]]
+        oversized = len(group["members"]) > len(members)
+        trimmed |= oversized
+        truncated = oversized or group.get("truncated", False)
         notice = group["notice"]
         if notice:
-            notice = SupplyNotice(**notice, members=tuple(members))
-        episode.chats[key] = _Chat(members, notice, group["label"])
-    return episode
+            notice = SupplyNotice(**notice, members=tuple(members), members_truncated=truncated)
+        episode.chats[key] = _Chat(members, notice, group["label"], truncated)
+    return episode, trimmed
 
 
 class ProviderSupplyBackoff:
@@ -191,7 +221,7 @@ class ProviderSupplyBackoff:
         self._base = max(1.0, float(base_seconds))
         self._cap = max(self._base, float(max_seconds))
         self._streaks: dict[str, _Streak] = {}
-        self._episodes: dict[str, _Episode] = {}
+        self._episodes: OrderedDict[str, _Episode] = OrderedDict()
         self._store = store
         self._destination = destination
         self._sending = {}
@@ -201,11 +231,16 @@ class ProviderSupplyBackoff:
         self._path = getattr(getattr(store, "storage", None), "supply_episodes_path", None)
         if self._path:
             with self._guard:
-                for route, row in read_json_object(self._path).items():
+                rows = read_json_object(self._path)
+                trimmed = len(rows) > _SUPPLY_ROUTE_LIMIT_COUNT
+                for route in _recent_keys(rows, _SUPPLY_ROUTE_LIMIT_COUNT):
                     try:
-                        self._episodes[route] = _restore_episode(row)
+                        self._episodes[route], changed = _restore_episode(rows[route])
+                        trimmed |= changed
                     except (KeyError, TypeError, ValueError, AttributeError):
                         _print_supply_event("provider_supply_restore_failed", {"error_type": "invalid_episode"})
+                if trimmed:
+                    self._save()
 
     def _save(self):
         # 单 Gateway 的 owner 内串行原子替换；不写入进程内绑定、异常正文或渠道地址。
@@ -216,10 +251,11 @@ class ProviderSupplyBackoff:
             row = asdict(episode)
             for group in row["chats"].values():
                 if group["notice"]:
-                    del group["notice"]["members"]
+                    del group["notice"]["members"], group["notice"]["members_truncated"]
             payload[key] = row
         try:
-            write_private_json_file_atomic_unlocked(self._path, payload)
+            # 保持最近使用顺序，重启后不按摘要字母序淘汰。
+            write_private_json_file_atomic_unlocked(self._path, payload, sort_keys=False)
         except OSError as exc:
             _print_supply_event("provider_supply_save_failed", {"error_type": type(exc).__name__})
 
@@ -270,13 +306,26 @@ class ProviderSupplyBackoff:
 
     def _record_outage(self, route, chat, thread, task, now, error_type, delay, notify):
         with self._guard:
-            episode = self._episodes.get(route) or self._episodes.setdefault(route, _Episode(now))
+            episode = self._episodes.get(route)
+            if episode is None:
+                if len(self._episodes) >= _SUPPLY_ROUTE_LIMIT_COUNT:
+                    sending = {key for key, _ in self._sending}
+                    if not _make_room(self._episodes, _SUPPLY_ROUTE_LIMIT_COUNT,
+                                      lambda key: self._episodes[key].outage_id in sending):
+                        return
+                self._episodes[route] = episode = _Episode(now)
+            self._episodes.move_to_end(route)
             episode.first_failure_at = min(episode.first_failure_at, now)
             episode.failures += 1
-            if chat:
+            if chat and (chat in episode.chats or _make_room(
+                    episode.chats, _SUPPLY_CHAT_LIMIT_COUNT, lambda key: (episode.outage_id, key) in self._sending)):
                 group = episode.chats.setdefault(chat, _Chat())
+                episode.chats.move_to_end(chat)
                 member = (thread, task)
                 if group.notice is None and member not in group.members:
+                    if len(group.members) >= _SUPPLY_CHAT_MAX_MEMBERS:
+                        group.truncated = True
+                        group.members.pop(0)
                     group.members.append(member)
             if (episode.failures < _SUPPLY_NOTICE_FAILURE_COUNT
                     or now - episode.first_failure_at < _SUPPLY_NOTICE_AFTER_SECONDS):
@@ -289,7 +338,8 @@ class ProviderSupplyBackoff:
                     continue
                 if group.notice is None:
                     group.notice = SupplyNotice(*group.members[0], episode.first_failure_at, error_type, delay,
-                                                episode.outage_id, chat=destination, members=tuple(group.members))
+                                                episode.outage_id, chat=destination, members=tuple(group.members),
+                                                members_truncated=group.truncated)
                 claim = (episode.outage_id, destination)
                 token = object()
                 if self._sending.setdefault(claim, token) is token:

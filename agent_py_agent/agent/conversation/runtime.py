@@ -3527,7 +3527,8 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
                 labels.append(_supply_task_label(agent, member, execution_run(agent, member)))
         if not labels:
             return ""
-        label = "、".join(labels) + (f"等 {affected} 项" if affected > 3 else "")
+        label = "、".join(labels) + ("等多项任务" if notice.members_truncated else
+                                  f"等 {affected} 项" if affected > 3 else "")
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
         problem = "模型服务一直没有响应" if notice.error_type == "timeout" else "一直连接不上模型服务"

@@ -69,3 +69,56 @@ def test_lost_snapshot_allows_new_member_after_restart(chat):
     chat.fail(7, "b")
     assert len(chat.sent) == 1 and chat.sent[0][:3] == ("inbox", "b", "b")
     assert "早报" not in chat.sent[0][3]
+
+
+def test_route_retention_survives_reload(tmp_path):
+    import json
+
+    path = tmp_path / "supply_episodes.json"
+    store = NS(storage=NS(supply_episodes_path=path))
+    backoff = supply.ProviderSupplyBackoff(store=store)
+    for index in range(32):
+        backoff.record_failure("a", index, route_key=f"r{index}", notify=lambda notice: "")
+    backoff.record_failure("a", 100, route_key="r0", notify=lambda notice: "")
+    backoff = supply.ProviderSupplyBackoff(store=store)
+    backoff.record_failure("a", 101, route_key="r32", notify=lambda notice: "")
+    rows = json.loads(path.read_text())
+    assert len(rows) == 32 and "r1" not in rows and "r0" in rows and "r32" in rows
+
+
+def test_member_retention_before_threshold(tmp_path):
+    import json
+
+    path = tmp_path / "supply_episodes.json"
+    store = NS(storage=NS(supply_episodes_path=path))
+    backoff = supply.ProviderSupplyBackoff(store=store)
+    notices = []
+    for i in range(70):
+        backoff.record_failure("a", i, task_id=str(i), route_key="route", notify=notices.append)
+    assert len(json.loads(path.read_text())["route"]["chats"]["a"]["members"]) == 64
+    backoff = supply.ProviderSupplyBackoff(store=store)
+    backoff.record_failure("a", 1801, task_id="1", route_key="route", notify=notices.append)
+    assert len(notices) == 1 and len(notices[0].members) == 64 and notices[0].members_truncated
+
+
+def test_chat_retention_before_threshold():
+    backoff = supply.ProviderSupplyBackoff()
+    for i in range(70):
+        backoff.record_failure(str(i), i, route_key="route", notify=lambda notice: "")
+    assert len(backoff._episodes["route"].chats) == 64
+
+
+def test_old_oversized_episode_trims_on_restore(tmp_path):
+    import json
+
+    path = tmp_path / "supply_episodes.json"
+    store = NS(storage=NS(supply_episodes_path=path))
+    group = {"members": [["a", str(i)] for i in range(70)], "notice": None, "label": ""}
+    row = {"first_failure_at": 1, "outage_id": "demo", "failures": 70, "chats": {"a": group}}
+    path.write_text(json.dumps({"route": row}))
+    backoff = supply.ProviderSupplyBackoff(store=store)
+    assert len(json.loads(path.read_text())["route"]["chats"]["a"]["members"]) == 64
+    backoff.record_failure("a", 1802, task_id="1", route_key="route", notify=lambda notice: "部分任务")
+    sent = []
+    supply.ProviderSupplyBackoff(store=store).recover_route("route", sent.append)
+    assert len(sent) == 1 and sent[0].recovered and sent[0].members_truncated

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2090,
+  "count": 2093,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4988,6 +4988,22 @@
       "description": "交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。"
     },
     {
+      "name": "_SUPPLY_CHAT_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单条线路保留的最近受影响聊天数。"
+    },
+    {
+      "name": "_SUPPLY_CHAT_MAX_MEMBERS",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 64,
+      "unit": "个成员",
+      "category": "上限预算",
+      "description": "单个聊天在提醒快照中保留的任务数。"
+    },
+    {
       "name": "_SUPPLY_NOTICE_AFTER_SECONDS",
       "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
       "value": 1800,
@@ -5002,6 +5018,14 @@
       "unit": "个",
       "category": "其它",
       "description": "提醒前同一线路至少连续遇到多少次临时供应故障。"
+    },
+    {
+      "name": "_SUPPLY_ROUTE_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/conversation/background_supply_backoff.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每位用户按最近失败顺序保留的模型线路数。"
     },
     {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",
