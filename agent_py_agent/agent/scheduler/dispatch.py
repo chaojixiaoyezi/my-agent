@@ -268,8 +268,9 @@ class SchedulerTickProgress:
                 if job is not None and job["job_id"] == job_id:
                     try:
                         if any(notice_needs_rearm(n, force=force) for n in notices):
-                            job = repo.update_job_attention(job_id, lambda current: rearm_notices(current, force=force),
-                                                            expected_version=job['version'])
+                            job = repo.update_job_attention(
+                                job_id, lambda current: rearm_notices(current, force=force, now=now),
+                                expected_version=job['version'], now=now)
                         _AttentionWake(job_id).publish(service, job=job, now=now)
                     except SchedulerTickBudgetExhausted:
                         # 当前键仍由作业账本持有。续页从同批其它作业继续。

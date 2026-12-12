@@ -114,6 +114,44 @@ def test_legacy_no_route_is_retryable(tmp_path, owner):
 
 
 @pytest.mark.parametrize('owner', OWNERS)
+def test_upgrade_merges_stale_notices_before_replay(tmp_path, owner):
+    agent, repo, job = _case(tmp_path, owner)
+    key = job['job_id']
+    now = time.time()
+    cutoff = now - 7 * 86400
+    _enqueue(repo, job, 'failure', cutoff - 1)
+
+    def upgrade(current):
+        current = queue_monitor_change(current, 1, '旧修改', '检查', cutoff - 10)
+        current = queue_monitor_change(current, 2, '新修改', '检查', cutoff)
+        current = queue_monitor_change(current, 3, '仍在重试', '检查', cutoff - 20)
+        old, other, recent, pending = current['attention']['notices']
+        for item in (old, other, recent):
+            item.update(status='undelivered', attempts=5)
+        other.update(retry_at=now)
+        recent.update(retry_at=now, route_receipts={'past': {'status': 'sent'}})
+        pending.update(retry_at=now, attempts=6)
+        return current
+
+    repo.update_job_attention(key, upgrade, now=now)
+    # 在升级扫描前也可能有旧唤醒或轮次收口直接触发投递。
+    assert flush_attention(agent, key, now=now - 0.5)
+    service = agent.scheduler_service
+    service._tick_progress._publish_pending_attention(service, dispatch.SchedulerTickPage(time.monotonic()+30, 16), now=now)
+    notices = repo.get_job(key)['attention']['notices']
+    assert not agent.delivery_service.sent, (agent.delivery_service.sent, [n['notice_id'] for n in notices])
+    assert [item['event'] for item in notices] == ['monitor_changed', 'monitor_changed', 'notice_overflow']
+    recent, pending, summary = notices
+    assert recent['notice_id'] == 'change-2' and recent['status'] == 'pending'
+    assert recent['route_receipts']['past'] == {'status': 'sent'}
+    assert pending['notice_id'] == 'change-3' and pending['attempts'] == 6
+    assert summary['merged_count'] == 2
+    assert flush_attention(agent, key, now=now)
+    assert flush_attention(agent, key, now=now+1)
+    assert len(agent.delivery_service.sent) == 3 and not repo.get_job(key)['attention']['notices']
+
+
+@pytest.mark.parametrize('owner', OWNERS)
 def test_outage_backlog_bounded(tmp_path, owner):
     _, _, job = _case(tmp_path, owner)
     for index in range(1, 101):
