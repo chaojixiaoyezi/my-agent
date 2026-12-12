@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -582,3 +584,36 @@ def test_card_refusals_name_the_field_without_echoing_values(card_tool, caplog):
     assert result.handler_executed and result.reported_error_code == "CREDENTIAL_BINDING_INVALID"
     assert result.effect_outcome == "not_started" and "auth_config.url" in result.output
     assert marker not in caplog.text and not sent
+
+
+def test_two_admitted_card_calls_have_separate_confirmed_receipts(card_tool):
+    tool, sent = card_tool
+    agent = tool.agent
+    current = agent._current_run_params
+
+    def issue(alias):
+        agent._current_run_params = current
+        try:
+            return tool.execute({"operation": "request", "alias": alias, "__tool_call_id": "call-" + alias,
+                                 "url": "http://127.0.0.1:18421", "access_scope": "owner",
+                                 "collection_mode": "username_password"})
+        finally:
+            del agent._current_run_params
+
+    aliases = ("example-a", "example-b")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(issue, aliases))
+    assert len(sent) == 2
+    ids = set()
+    for alias, result in zip(aliases, results, strict=True):
+        assert result.ok
+        card = json.loads(result.output)
+        dependency = result.result_envelope["input_dependency"]
+        row = read_json_object_report(credential_path(agent.home_paths.owner_home_dir, card["credential_ref"]),
+                                      context="test").payload
+        assert row["alias"] == card["alias"] == alias and row["ttl_seconds"] == 0
+        assert card["access_scope"] == "owner" and "scope_notice" not in card
+        assert card["request_delivery"] == dependency["request_delivery"] == {"status": "confirmed"}
+        assert row["delivery_state"] == "confirmed" and row["input_id"] == dependency["input_id"]
+        ids.add(row["input_id"])
+    assert len(ids) == 2 and ids == set(agent.conversation_store.tasks.load(current.task_id).input_dependency_refs)
