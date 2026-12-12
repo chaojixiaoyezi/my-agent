@@ -45,6 +45,7 @@ from ..io.sqlite_scope import (
 )
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
+from .identity import runtime_db_identity
 from .maintenance import execute_runtime_statement
 from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
@@ -64,14 +65,6 @@ logger = logging.getLogger(__name__)
 
 SALVAGE_REQUEST_SUFFIX = ".salvage-request"
 CORRUPTION_RESULT_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
-
-
-def runtime_db_identity(path: Path) -> tuple[int, int] | None:
-    try:
-        info = os.lstat(path)
-        return info.st_dev, info.st_ino
-    except FileNotFoundError:
-        return None
 
 
 def runtime_db_corruption_details(error: BaseException) -> dict[str, object]:

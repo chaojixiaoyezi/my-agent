@@ -33,6 +33,7 @@ from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
 from ..concurrency.interrupt import interrupt_by_name, register_interruptible
+from .identity import runtime_db_identity
 from .operation_index_contract import (
     TOOL_OPERATION_CREATED_INDEX,
     tool_operation_created_index_present,
@@ -223,8 +224,6 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
 
 def _model_attempt_name(repo, attempt_id):
     # attempt_id 是本库主键，不是全局身份；不同 owner 即使碰巧同号，也不共享中断名。
-    from .schema import runtime_db_identity
-
     identity = runtime_db_identity(repo.db_path)
     if identity is None:
         raise FileNotFoundError("执行数据库不存在，无法绑定模型请求的停止身份。")
