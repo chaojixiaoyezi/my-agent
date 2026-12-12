@@ -2888,7 +2888,7 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
             '业务空间', '空间', 'space', 'spaces', '/space',
             '当前空间', '选择空间', '切换空间', '恢复默认空间', '/space use', '/space clear', 'sessions.space',
             '挂载', '能力包', '界面绑定', '资产引用', '策略', '审批',
-            '创建', '新建', '列出', '列表', '查询', '查看', '修改', '更新', 'system.capabilities',
+            '创建空间', '空间列表', '查询空间', '修改空间', 'system.capabilities',
         ),
         'use_cases': (
             '创建、查看、修改、归档或还原业务空间，以及查看或切换当前会话默认空间',
@@ -2917,7 +2917,7 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
         ),
         'deferred_summary': '管理常驻后台代理、正式派活、追问、子代理与执行记录',
         'keywords': (
-            '后台代理', '常驻代理', 'background_agents', 'team', '/team',
+            '后台代理', '常驻代理', '业务执行', 'background_agents', 'team', '/team',
             '后台任务', '派活', '派任务', '分配任务', '布置任务', '交给后台代理', '交给总控', '提交任务',
             '追问', '补充要求', '暂停', '挂起', '恢复', '退役', '还原', '取消',
             '发送消息', '发消息', 'send_message', 'tasks', 'subagents', 'executions', 'agent_tree',
@@ -2963,7 +2963,7 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
         'description': '查事件、日志、工具调用、用量和产物，管理订阅。查回执用 operations.get。',
         'deferred_summary': '查询业务事件、日志、操作回执、工具记录、用量与产物，管理事件订阅',
         'keywords': (
-            '业务事件', '日志', '操作回执', '工具记录', '用量', '产物', '订阅',
+            '业务活动', '业务事件', '日志', '操作回执', '工具记录', '用量', '产物', '订阅',
             'events', 'logs', 'operations', 'artifacts', 'subscriptions', 'usage', 'changes', 'tool_calls',
         ),
         'use_cases': (

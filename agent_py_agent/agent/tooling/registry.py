@@ -352,36 +352,35 @@ class ToolSearchTool(BaseTool):
     model_spec = ToolModelSpec(
         name="tool_search",
         description=(
-            "action=catalog查询本人完整工具目录、不可用原因及执行边界，不加载工具；默认action=search。"
-            "按工具名查询完整参数，或按能力搜索当前授权的折叠工具。一次搜索即会在下一次模型调用中展开命中工具的 Schema，同一线程累计加载并跨 Compact 恢复，"
-            "不需要再次调用或填写选择参数。schema_request 只读取指定工具的公开参数详情，不加载工具。"
-            "当任务需要 /goal 生命周期、外部协作、web、vision 或 MCP，而当前工具列表里没有对应工具时使用。"
+            "缺工具时按名称或用途查找，如固定脚本、定时监控、记忆、技能、网页、飞书授权与消息、跨会话协作、"
+            "人格、模型、配置、数据源、业务空间、后台代理、账号管理、图像或 MCP。"
+            "默认 search，命中后下次调用可用，同线程压缩后保留。catalog 查目录、不可用原因和执行边界，schema_request 查参数，均不加载。"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "catalog"], "description": "catalog只接收action；search按query/names搜索并加载。"},
-                "query": {"type": "string", "minLength": 1, "description": "描述需要的工具能力或工具名；普通搜索用 query 或 names。"},
+                "action": {"type": "string", "enum": ["search", "catalog"], "description": "catalog 只传 action。"},
+                "query": {"type": "string", "minLength": 1, "description": "搜索时填用途或工具名，也可用 names"},
                 "names": {"type": "array", "minItems": 1, "maxItems": 16,
                           "items": {"type": "string", "minLength": 1},
-                          "description": "精确工具名批量加载，最多16项；只在当前授权快照内查找。"},
-                "category": {"type": "string", "description": "可选，只筛选 query 的模糊搜索类别。"},
+                          "description": "批量加载已授权的精确工具名"},
+                "category": {"type": "string", "description": "仅筛选模糊搜索的类别"},
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 20,
-                    "description": "可选。query 搜索时最多返回多少个精简候选，默认 3。",
+                    "description": "query 候选上限，默认 3",
                 },
                 "schema_request": {
                     "type": "object",
-                    "description": "单独使用或配 action=search。和 query、names、category、limit 互斥。",
+                    "description": "单独传或仅配 action=search",
                     "properties": {
                         "name": {"type": "string", "minLength": 1, "maxLength": 256,
-                                 "description": "当前授权范围内的精确工具名。"},
+                                 "description": "已授权工具名"},
                         "pointer": {"type": "string", "maxLength": 1024,
-                                    "description": "RFC 6901 JSON Pointer，省略或空字符串读取根。"},
+                                    "description": "RFC 6901 指针，默认空串读根"},
                         "cursor": {"type": "string", "minLength": 1, "maxLength": 1024,
-                                   "description": "沿用上页 next_cursor 和同一 name/pointer。"},
+                                   "description": "续用 next_cursor，保持 name/pointer"},
                     },
                     "required": ["name"],
                     "additionalProperties": False,
@@ -518,27 +517,35 @@ def _search_deferred_tool_result(
     category: str = "",
 ) -> ToolHandlerOutcome:
     requested = list(dict.fromkeys(names or []))
-    exact = snapshot.runtime(query) if query else None
     unavailable_names = {name for name, _code, _reason in snapshot.unavailable_tools}
     aliases = retired_tool_aliases()
-    if (exact is not None or query in unavailable_names or query in aliases
-            or query in tool_aliases.RENAMED_TOOLS or query == "business_spaces"):
-        requested = list(dict.fromkeys([*requested, query]))
+    query_names = []
+    if query and (snapshot.runtime(query) is not None or query in unavailable_names or query in aliases
+                  or query in tool_aliases.RENAMED_TOOLS or query == "business_spaces"):
+        query_names = [query]
+    elif tool_aliases.RENAMED_TOOLS:
+        # 旧名只按完整标识符解析，后跟用途时仍走同一个授权与动作检查。
+        for match in re.finditer(r"[\w.-]+", query):
+            word = match.group()
+            if word in tool_aliases.RENAMED_TOOLS and word not in query_names:
+                query_names.append(word)
+                if len(query_names) == limit:
+                    break
+    requested.extend(name for name in query_names if name not in requested)
     specs, not_found, unavailable, renamed_aliases = _resolve_tool_search_names(
         registry,
         snapshot,
         requested,
     )
     candidates = []
-    if query and query not in requested:
-        term = query.casefold()
-        for spec, score in _deferred_tool_search_hits(registry, query, snapshot, limit, category):
-            # 明确按目录中的短用途词查找时允许直接加载，仍由原检索器过滤停用词、限制范围和数量。
-            purpose_match = score > 0 and len(term) >= 2 and term in spec.hints.deferred_summary.casefold()
-            if score >= MIN_RECOMMENDED_TOOL_SCORE or purpose_match or any(term == word.casefold() for word in spec.keywords):
-                if spec.name not in {item.name for item in specs}:
-                    specs.append(spec)
-            elif score > 0 and spec.name not in {item.name for item in specs}:
+    if query and not query_names:
+        seen = {spec.name for spec in specs}
+        for spec, score, load in _deferred_tool_search_hits(registry, query, snapshot, limit, category):
+            if spec.name in seen:
+                continue
+            if load:
+                specs.append(spec)
+            elif score > 0:
                 candidates.append({**_tool_search_card(spec), "score": score, "status": "candidate"})
     loaded_names = [spec.name for spec in specs]
     payload = {
@@ -701,8 +708,15 @@ def _resolve_tool_search_names(registry: Any, snapshot: ToolRuntimeSnapshot, nam
 # 函数用途: 提取同一 retriever 的带分候选，供搜索回执决定是否自动加载。
 def _deferred_tool_search_hits(registry: Any, query: str, snapshot: ToolRuntimeSnapshot, limit: int, category: str):
     specs, by_name, indexed = _deferred_tool_projection(registry, snapshot).get(category, ((), {}, ()))
-    return [(by_name[hit.name], hit.score) for hit in registry.retriever.search(query, indexed, limit)
-            if hit.name in by_name] if specs else []
+    if not specs:
+        return []
+    # 先在当前类别和授权范围匹配完整用途，避免无关工具的子串得分挤占 limit。
+    term = query.casefold()
+    exact = [spec for spec in indexed if any(term == word.casefold() for word in spec.hints.keywords)]
+    # 二字子串也能在长关键词中得到高分。只有完整声明的短词才足以加载，摘要只参与检索。
+    hits = registry.retriever.search(query, exact or indexed, limit)
+    return [(by_name[hit.name], hit.score, bool(exact) or (len(term) > 2 and hit.score >= MIN_RECOMMENDED_TOOL_SCORE))
+            for hit in hits if hit.name in by_name]
 
 
 # LLM: 仅生成检索投影，不热改工具实例或原生定义；能力别名不是查询路由，仍由同一retriever评分和快照过滤。
@@ -2824,10 +2838,12 @@ def _render_deferred_notice(specs: list[ToolModelSpec], *, presentation_shortlis
     """折叠清单:只列被 defer 工具的名字，按 会话运行时 方式用 tool_search 再加载。"""
     if not specs:
         return ""
-    shown = [spec.name for spec in specs if spec.name not in declared_names
-             and not spec.hints.provider_id.startswith("package:")
-             and (presentation_shortlist_names is None or spec.name in presentation_shortlist_names)]
-    names = ", ".join(sorted(shown))
+    shown = {
+        spec.name: spec.hints.deferred_summary for spec in specs
+        if spec.name not in declared_names and not spec.hints.provider_id.startswith("package:")
+        and (presentation_shortlist_names is None or spec.name in presentation_shortlist_names)
+    }
+    names = ", ".join(f"{name}：{summary}" if summary else name for name, summary in sorted(shown.items()))
     index = _declared_deferred_index(specs, declared_names)
     notice = (
         f"- ⊞ 另有 {len(specs)} 个工具已注册但未直接展开；需要时先用 tool_search 搜索并加载，"
@@ -2852,7 +2868,7 @@ def _declared_deferred_index(specs: list[ToolModelSpec], declared_names: frozens
                   and not spec.hints.provider_id.startswith("package:"))
     if not rows:
         return ""
-    return "\n  默认收起的工具（需要时用 tool_search 按名字或用途搜索，加载后即可调用）：" + "".join(
+    return "\n  默认收起的工具（按名称或用途搜索）：" + "".join(
         f"\n  - {name}：{summary}" for name, summary in rows
     )
 

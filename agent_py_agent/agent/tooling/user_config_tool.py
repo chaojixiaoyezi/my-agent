@@ -166,7 +166,7 @@ def _decision_only_spec(full_spec: ToolModelSpec) -> ToolModelSpec:
                 "用户明确要求测试已保存决策模型连接",
             ),
             avoid_when=("需要本机全局配置、凭据或其他用户设置时",),
-            keywords=("user_config", "配置项", "配置参数", "决策设置", "决策模型"),
+            keywords=("user_config", "配置", "配置项", "配置参数", "决策设置", "决策模型"),
             examples=(
                 '{"action":"decision_read"}',
                 '{"action":"decision_patch","scope":"owner","expected_revision":{"owner":0,"thread":0},"changes":{"enabled":true,"timeout_seconds":6}}',
@@ -325,7 +325,7 @@ class UserConfigTool(BaseTool):
                 "需要调整当前会话或当前用户的上下文压缩触发比例时：请改用 compact_policy（set_thread / set_user）；此处的 memory_compact_trigger_percent 仅代表管理员层默认配置，会被会话/用户策略覆盖且通常需重启 Gateway 后生效",
                 "需要改权限模式、危险路径或凭据时",
             ),
-            keywords=("user_config", "配置项", "配置参数", "决策设置", "决策模型"),
+            keywords=("user_config", "配置", "配置项", "配置参数", "决策设置", "决策模型"),
             examples=(
                 '{"action":"search","query":"conversation_history"}',
                 '{"action":"view","key":"conversation_history_max_turns"}',

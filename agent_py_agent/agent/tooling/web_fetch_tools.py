@@ -837,6 +837,7 @@ def _web_fetch_model_spec() -> ToolModelSpec:
                 "需要 GET/POST/PUT/DELETE 等 HTTP/API 请求",
             ),
             avoid_when=("不知道 URL 时先用 web_search",),
+            deferred_summary="按网址读网页",
             keywords=("网页", "打开URL", "fetch", "web_fetch", "markdown", "正文", "在线文档", "PDF", "API", "HTTP", "POST", "GET"),
             examples=(
                 '{"tool": "web_fetch", "url": "https://example.com/docs", "mode": "markdown"}',

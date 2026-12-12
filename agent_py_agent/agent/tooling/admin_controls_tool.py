@@ -16,6 +16,7 @@ from ..gateway_parts.users_control_service import (
     FEISHU_LOGIN_USERNAME_READ_ACTION,
 )
 from ..runtime_context import current_subagent_run_id
+from ..user_space.feishu_cloud_operations import GRANTABLE_OPERATIONS
 from ..user_space.managed_user_governance import (
     GOVERNANCE_READ_ACTIONS,
     GOVERNANCE_TOOL_ACTIONS,
@@ -209,7 +210,9 @@ class AdminControlsTool(BaseTool):
                         "operations": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "如 sheet_read、document_append、wiki_resolve。",
+                            "description": "飞书按资源类型填写 " + "，".join(
+                                f"{kind} 用 {'、'.join(actions)}" for kind, actions in GRANTABLE_OPERATIONS.items()
+                            ),
                         },
                     },
                     "required": ["provider", "resource_type", "resource_token", "operations"],

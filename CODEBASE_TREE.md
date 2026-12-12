@@ -2913,6 +2913,7 @@ Gateway 安全初始化：`agent/auth/configuration.py` 是 CLI 与 HTTP 服务�
 |-- agent_py_agent/agent/scheduler/creator_access.py # 宿主创建者显示与有界实时离群代清理证明
 |-- agent_py_agent/tests/test_schedule_owner_scope.py # 当前owner监控、同群代清理及原累计指标矩阵
 |-- docs/tasks/SCHEDULE_OWNER_SCOPE_HANDOFF.md # S01–S05独立开发线交接
+|-- agent_py_agent/agent/user_space/feishu_cloud_operations.py # 飞书云操作、资源类型与管理员可授权动作
 |-- agent_py_agent/agent/user_space/feishu_cloud_authorization.py # 真实个人/群协作者权限验证
 |-- agent_py_agent/agent/user_space/feishu_sheet_authorization.py # 表格保护范围与准确主体编辑权限
 |-- agent_py_agent/agent/contracts/model_call_latency.py # 原模型调用账的匿名单调耗时
@@ -4301,6 +4302,7 @@ agent_py_agent/
 |   |-- test_decision_skill_projection.py # Skill名卡动态投影、原搜索可达及None旧字节等价
 |   |-- test_tool_presentation_projection.py # 工具schema收起、原搜索恢复及真实插件撤销
 |   |-- test_tool_default_deferral.py # 工具自己声明的默认收起：开关、索引、搜索找回、保护条件与决策投影并集
+|   |-- test_tool_discovery_guidance.py # 双身份工具发现、动作重定向和授权提示回归
 |   |-- test_ctxopt_prompt_persona.py # 核心系统提示词去重、版本化AGENTS种子迁移与人格全段保护回归
 |   |-- test_ctxopt_self_map.py # 动态能力族计数、多租户隔离与未知技能目录状态回归
 |   |-- test_ctxopt_background_context.py # 后台上下文总预算与各节配额上限回归
