@@ -14,7 +14,7 @@ READ_ACTIONS = frozenset(('assets.list', 'assets.get', 'assets.topology',
     'telemetry.tasks.list', 'telemetry.tasks.get', 'telemetry.workflows.runs.list',
     'telemetry.workflows.runs.get', 'telemetry.tool_calls.list',
     'telemetry.tool_calls.get', 'telemetry.tool_stats'))
-WRITE_ACTIONS = frozenset(('assets.save', 'assets.update_sources', 'assets.bind'))
+WRITE_ACTIONS = frozenset(('assets.save', 'assets.update_sources'))
 EXEC_ACTIONS = frozenset(('execute.tool', 'execute.script', 'execute.workflow', 'execute.workflow_resume'))
 
 
@@ -201,6 +201,9 @@ class PluginBrokerService:
                     raise PermissionError
                 if action in WRITE_ACTIONS:
                     raise PermissionError
+            if action == 'assets.bind' or (action == 'assets.save' and payload.get('kind') == 'monitor'):
+                return {'ok': False, 'error_code': 'MONITOR_BINDING_RETIRED', 'effect_outcome': 'not_started',
+                        'error_message': '旧资产绑定已停用，未写入。请用监控的一段说明和可选固定脚本 pre_script，需要的方法写成技能。'}
             if action not in READ_ACTIONS | WRITE_ACTIONS | EXEC_ACTIONS:
                 raise ValueError
             if action in EXEC_ACTIONS and not callable(self.invoker):

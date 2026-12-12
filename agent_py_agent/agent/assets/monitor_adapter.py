@@ -301,7 +301,6 @@ def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     metadata = binding.get('metadata')
     metadata = metadata if isinstance(metadata, dict) else {}
     metadata = {**metadata, 'alias': _alias(metadata.get('alias') or job.get('name') or identifier),
-                'upgrade_policy': metadata.get('upgrade_policy') if metadata.get('upgrade_policy') in ('pinned', 'follow_compatible') else 'pinned',
                 'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
                 'last_run': _run_projection(job.get('_last_run')), 'asset_refs': refs}
     target = metadata.get('execution_target') or metadata.get('base_target')

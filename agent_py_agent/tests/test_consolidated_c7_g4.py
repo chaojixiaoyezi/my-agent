@@ -22,7 +22,6 @@ from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.monitor_adapter import (
     get_monitor_descriptor,
     list_monitor_descriptors,
-    save_monitor_binding,
 )
 from agent_py_agent.agent.assets.revision_history import (
     latest_version,
@@ -63,14 +62,16 @@ def test_structured_execution_target_refs(tmp_path, kind):
     result = get_monitor_descriptor(tmp_path, 'job48', _job(kind))
     assert result['refs'] == ([{'kind': kind, 'id': 'flow'}] if kind else [])
     assert result['metadata']['alias'] == 'dailymonitor'
-    assert result['metadata']['upgrade_policy'] == 'pinned'
+    assert 'upgrade_policy' not in result['metadata']
     assert not (tmp_path / 'data').exists()
 
 
 # LLM: 别名仅展示，不参与授权；触发签名沿W1归一化。
 # 函数用途: 验证绑定参数透传、持久化及别名回退。
 def test_binding_alias_matchers_and_fallback(tmp_path):
-    saved = save_monitor_binding(tmp_path, 'job48', alias=' Night\n Watch ',
+    from agent_py_agent.tests.legacy_asset_records import legacy_monitor
+
+    saved = legacy_monitor(tmp_path, 'job48', alias=' Night\n Watch ',
         trigger_matchers={'indicator_types': ['ipv4', 'unknown'], 'intent_keywords': ['LOOK', 'look']})
     assert saved['metadata']['alias'] == 'nightwatch'
     assert saved['metadata']['trigger_matchers']['indicator_types'] == ['ipv4']
@@ -152,45 +153,6 @@ def test_monitor_public_refs_roundtrip_as_asset_descriptor(tmp_path, kind):
 # Source: agent_py_agent/tests/test_v15_w8_stale_continuity.py
 # =============================================================================
 
-# LLM: 原工具store提供同owner定义，版本操作使用真实W1文件而非替代历史字典。
-# 函数用途: 为原解析入口提供一个最小、同owner的宿主。
-def _agent(home, store):
-    return SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=home)), SimpleNamespace(
-        handler=SimpleNamespace(owner_home=home, _store=lambda: store))
-
-
-# LLM: 冻结scheduler引用与版本记录使用相同精确摘要。
-# 函数用途: 发布工作流并返回它的scheduler目标。
-def _workflow(home, *, step_id='one'):
-    store = WorkflowStore(home)
-    definition = store.save_workflow(WorkflowDefinition(AssetDescriptor(id='flow', kind='workflow', name='流程'),
-        (WorkflowStepSpec(step_id, step_id, 'llm_skill_analysis'),)))
-    reference = execution_definition_ref('workflow', 'flow', definition)
-    record_version(home, 'workflow', 'flow', payload=definition.to_dict(), execution_definition_ref=reference['definition_sha256'])
-    return store, definition, {'kind': 'workflow', 'asset_id': 'flow', 'execution_definition_ref': reference}
-
-
-@pytest.mark.parametrize('policy', ['pinned', 'follow_compatible'])
-def test_monitor_binding_resolution_does_not_advance_history(tmp_path, policy, caplog):
-    from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
-
-    store, definition, target = _workflow(tmp_path)
-    before = save_monitor_binding(tmp_path, 'job48', workflow_ids=['flow'], upgrade_policy=policy)
-    newer = store.save_workflow(replace(definition, steps=(WorkflowStepSpec('two', 'two', 'llm_skill_analysis'),)))
-    record_compat_edge(tmp_path, 'workflow', 'flow', from_version=1, to_version=2, verdict='replay_passed')
-    caplog.set_level('INFO', logger='agent_py_agent.agent.scheduler.pinned_targets')
-    agent, runtime = _agent(tmp_path, store)
-    resolved, current = resolve_execution_target(agent, resolve_monitor_target(tmp_path, 'job48', target), runtime=runtime)
-    assert resolved['execution_definition_ref'] == execution_definition_ref('workflow', 'flow', newer)
-    assert [step.step_id for step in current.steps] == ['two']
-    assert 'pinned_version' not in resolved and 'upgrade_notice' not in resolved
-    assert get_monitor_descriptor(tmp_path, 'job48')['revision'] == before['revision']
-    assert get_monitor_descriptor(tmp_path, 'job48')['metadata']['pinned_version'] == 1
-    assert not [record for record in caplog.records if getattr(record, 'event', '') == 'monitor_pin_advanced']
-
-
-
-
 # LLM: ScriptTool继续走原执行和结果封装，只有宿主复制的dispatch携带冻结pin。
 # 函数用途: 验证数据源执行seam确实接收旧代码SHA。
 def test_script_tool_passes_expected_pin_to_original_seam(tmp_path, monkeypatch):
@@ -218,19 +180,6 @@ def test_script_tool_passes_expected_pin_to_original_seam(tmp_path, monkeypatch)
     result = pinned.execute({'action': 'run', 'script_id': 'collect', 'inputs': {}})
     assert result.ok and calls == [pin]
     assert original._dispatch.__func__ is ScriptsTool._dispatch
-
-
-def test_current_monitor_target_ignores_conflicting_legacy_pins(tmp_path):
-    from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
-
-    store, definition, target = _workflow(tmp_path)
-    newer = store.save_workflow(replace(definition, steps=()))
-    save_monitor_binding(tmp_path, 'job48', workflow_ids=['flow'], pinned_version=2)
-    agent, runtime = _agent(tmp_path, store)
-    effective = resolve_monitor_target(tmp_path, 'job48', {**target, 'pinned_version': 1})
-    resolved, current = resolve_execution_target(agent, effective, runtime=runtime)
-    assert resolved['execution_definition_ref'] == execution_definition_ref('workflow', 'flow', newer)
-    assert current.steps == ()
 
 
 # =============================================================================

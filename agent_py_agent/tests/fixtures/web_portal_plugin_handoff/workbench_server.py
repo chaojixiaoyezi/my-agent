@@ -3763,49 +3763,8 @@ class WorkbenchRuntime:
                 "items": monitors_out,
             }
 
-    # LLM: 保存指定监控任务绑定的工作流(workflow_ids)、固定脚本(script_ids)与技能(skill_ids)到 data/monitors/<job_id>.json。
-    # 函数用途: 响应 POST /api/portal/monitors/bind 请求，调用官方 monitor_adapter.save_monitor_binding 持久化关联关系。
     def save_portal_monitor_binding(self, body: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            owner_id = str(body.get("owner_id") or "local/main")
-            norm_owner, owner_dir, main_dir = self._resolve_portal_owner_dirs(owner_id)
-            target_home = owner_dir if (owner_dir / "data/scheduler/store.json").exists() else main_dir
-            job_id = str(body.get("job_id") or body.get("monitor_id") or "").strip()
-            if not job_id:
-                return {"ok": False, "error": "缺少监控任务 ID"}
-
-            jobs_list, _, _ = self._load_cached_scheduler_data(target_home)
-            job_obj = next((j for j in jobs_list if str(j.get("job_id") or "") == job_id), {})
-
-            raw_wfs = body.get("workflow_ids") if isinstance(body.get("workflow_ids"), list) else []
-            raw_scs = body.get("script_ids") if isinstance(body.get("script_ids"), list) else []
-            raw_sks = body.get("skill_ids") if isinstance(body.get("skill_ids"), list) else []
-
-            wf_ids = [self._sanitize_asset_id(str(x), prefix="wf") for x in raw_wfs if str(x).strip()]
-            sc_ids = [self._sanitize_asset_id(str(x), prefix="script") for x in raw_scs if str(x).strip()]
-            sk_ids = [self._sanitize_asset_id(str(x), prefix="skill") for x in raw_sks if str(x).strip()]
-
-            descriptor = monitor_adapter.save_monitor_binding(
-                target_home,
-                job_id,
-                name=str(body.get("name") or job_obj.get("name") or job_id),
-                summary=str(body.get("summary") or job_obj.get("prompt") or ""),
-                workflow_ids=wf_ids,
-                script_ids=sc_ids,
-                skill_ids=sk_ids,
-            )
-            self._invalidate_cache()
-            monitors_payload = self.get_portal_monitors(owner_id=norm_owner)
-            updated_mon = next(
-                (m for m in monitors_payload["monitors"] if m["job_id"] == job_id),
-                descriptor,
-            )
-            return {
-                "ok": True,
-                "job_id": job_id,
-                "monitor": updated_mon,
-                "monitors": monitors_payload["monitors"],
-            }
+        return {"ok": False, "error": "旧绑定已停用，未写入。请用监控的一段说明和可选固定脚本 pre_script。"}
 
     # LLM: 查询指定监控任务的触发记录列表与单次预检/告警/交付详情。
     # 函数用途: 响应 GET /api/portal/monitors/runs 请求。

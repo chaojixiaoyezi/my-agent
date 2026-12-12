@@ -27,3 +27,21 @@ def test_legacy_scheduler_target(home):
     loaded = normalize_execution_target(json.loads(store.read_bytes())["jobs"]["job"]["execution_target"])
     assert loaded["asset_id"] == "collect" and "pinned_version" not in loaded
     assert store.read_bytes() == before
+
+
+def test_monitor_binding_read_only(home):
+    from agent_py_agent.agent.assets.monitor_adapter import get_monitor_descriptor
+    from agent_py_agent.agent.gateway_parts.plugin_broker_api import dispatch_plugin_broker_request
+
+    path = home / "data/monitors/watch.json"
+    before = _save(path, {"id": "watch", "kind": "monitor", "refs": {"scripts": ["collect"]},
+                          "metadata": {"pinned_version": 3, "upgrade_policy": "pinned", "appended_steps": [],
+                                       "base_target": {"kind": "script", "asset_id": "collect"},
+                                       "execution_target": {"kind": "script", "asset_id": "old"}}})
+    assert get_monitor_descriptor(home, "watch")["refs"] == [{"kind": "script", "id": "collect"}]
+    for action in ("assets.bind", "assets.save"):
+        result = dispatch_plugin_broker_request(home, owner_id=home.as_posix().split("/owners/")[1],
+            action=action, payload={"kind": "monitor", "id": "watch"})
+        assert result["error_code"] == "MONITOR_BINDING_RETIRED" and result["effect_outcome"] == "not_started"
+        assert "pre_script" in result["error_message"]
+    assert path.read_bytes() == before
