@@ -19,7 +19,7 @@ from agent_py_agent.agent.gateway_parts.control_service import (
 )
 from agent_py_agent.agent.gateway_parts.im_dispatch_policy import (
     IM_DISPATCH_KEY,
-    capture_im_dispatch_for_owner,
+    capture_gateway_input_context_for_owner,
 )
 from agent_py_agent.agent.gateway_parts.im_task_routing import prepare_im_task_dispatch
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
@@ -41,8 +41,8 @@ def _control(agent, paths, text):
 
 
 def _capture(agent):
-    return capture_im_dispatch_for_owner(home_paths=agent.home_paths, config=agent.config, scope=_scope(),
-                                         capability_root=agent.root)
+    return capture_gateway_input_context_for_owner(home_paths=agent.home_paths, config=agent.config, scope=_scope(),
+                                         capability_root=agent.root)[0]
 
 
 # 函数用途: 恢复真实结构化路由，只把辅助模型替换为按序脚本回复，并记录每次请求。
@@ -80,10 +80,10 @@ def test_route_control_roundtrip_persists_on_bound_thread_and_accepted_snapshot_
     assert (later['mode'], later['route_mode_frozen'], later['preference_revision']) == ('original', False, 2)
     assert later['route_origin']['thread_id'] == bound.thread_id
     # 开关在受理后、执行前关闭：已受理请求仍按冻结快照委派，新请求按新设置走原聊天。
-    monkeypatch.setattr(chain, 'capture_im_dispatch_for_owner', lambda **_: accepted)
+    monkeypatch.setattr(chain, 'capture_gateway_input_context_for_owner', lambda **_: (accepted, None))
     chain.ask(agent, paths, 'accepted', '整理工作区里的资料')
     assert len(_tasks(agent)) == 1 and calls[-1]['tools'] == [] and calls[-1]['thread'] == bound.thread_id
-    monkeypatch.setattr(chain, 'capture_im_dispatch_for_owner', capture_im_dispatch_for_owner)
+    monkeypatch.setattr(chain, 'capture_gateway_input_context_for_owner', capture_gateway_input_context_for_owner)
     chain.ask(agent, paths, 'after-off', '整理工作区里的资料')
     assert len(_tasks(agent)) == 1 and calls[-1]['tools'] and calls[-1]['thread'] == bound.thread_id
 

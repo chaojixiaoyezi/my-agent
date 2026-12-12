@@ -1938,10 +1938,6 @@ def _verified_stop_attempt_ids(repo, attempts_by_run: dict[str, set[str]], task_
     return ()
 
 
-def _stop_target_matches_live_run(repo, attempts_by_run: dict[str, set[str]], task_id: str) -> bool:
-    return bool(_verified_stop_attempt_ids(repo, attempts_by_run, task_id))
-
-
 # LLM: 同 ID 重试与车道只对 acted 里仍在处理、且原记录/原代次仍与冻结时一致的目标重发中断名；不写任何新停止意图。
 #   acted["roots"] 绝不向裸 task_id 重发 conversation_request_interrupt_name，只按精确 claim_id 与冻结 attempt_id
 #   发中断；acted["requests"] 在非阻塞请求过渡锁与原代校验双重保护下才向仍在 processing 的纯前台请求重发。
@@ -2410,10 +2406,6 @@ def _cleanup_blocker(target_id: str):
     if state is _NO_CLEANUP or state is True:
         return None
     return "resource_cleanup_running" if state is None else "resource_cleanup_unconfirmed"
-
-
-def _cleanup_unsettled(target_id: str) -> bool:
-    return _cleanup_blocker(target_id) is not None
 
 
 def _local_exit_blockers(target_id):

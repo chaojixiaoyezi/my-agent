@@ -13,8 +13,8 @@ from agent_py_agent.agent.agent_core.tool_model_generation import (
     _do_backend_generate,
 )
 from agent_py_agent.agent.common.cancellation import CancellationToken
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
+from agent_py_agent.tests.gateway_projections import public_progress
 
 
 # LLM: 合成状态沿真实调用入口，只隔离配置和身份，不提供业务正文或改变模型传输逻辑。
@@ -65,7 +65,7 @@ def test_actual_model_generation_thinking_without_visible_output_refreshes_and_s
             _do_backend_generate(Backend(), 'synthetic prompt', state)
     else:
         assert _do_backend_generate(Backend(), 'synthetic prompt', state).text == 'final'
-    public, _ = _read_public_progress_events(writer.chunk_path, 0, channel='feishu')
+    public, _ = public_progress(writer.chunk_path, 0, channel='feishu')
     assert len(public) == 2 and public[0] == {'kind': 'process_settings', 'verbose_level': 'stream'}
     liveness = public[1]
     assert liveness['kind'] == 'model_liveness'
@@ -107,7 +107,7 @@ def test_model_wait_reuses_bounded_same_message_draft_without_sending_thinking(t
     # LLM: 从测试chunk文件按游标读取公开进度事件并渲染为网关进度批次。
     # 函数用途: 供投递worker轮询当前待发送进度草稿。
     def poll(row):
-        events, cursor = _read_public_progress_events(writer.chunk_path, row.progress_cursor, channel='feishu')
+        events, cursor = public_progress(writer.chunk_path, row.progress_cursor, channel='feishu')
         return GatewayProgressBatch(tuple(_render_gateway_progress(event) for event in events), cursor,
             'stream', True, 100, events[-1].get('updated_at', '') if events else '')
 
@@ -264,7 +264,7 @@ def test_bound_callback_uses_original_sink_owner(tmp_path):
     observer = model_wait_activity(state)
     assert observer is not None
     observer.guarded_sink({**observer.event_fields, 'elapsed_seconds': 1.0}, still_current=observer.is_current)
-    assert _read_public_progress_events(writer.chunk_path, 0)[0][0]['model_call_id'] == state.call_id
+    assert public_progress(writer.chunk_path, 0)[0][0]['model_call_id'] == state.call_id
     observer.close()
     observer.start()
     assert not observer.is_current()

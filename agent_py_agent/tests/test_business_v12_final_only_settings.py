@@ -9,8 +9,8 @@ import threading
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
 _PROGRESS = {'tool': 'read_file', 'status': '完成'}
@@ -60,7 +60,7 @@ def test_settings_precede_first_visible_event_and_public_projection_is_unchanged
     writer.write_progress(dict(_PROGRESS), 'legacy')
     writer.close()
     assert _levels(writer)[0] == [('process_settings', 'on'), ('tool_progress', 'on')]
-    events, cursor = _read_public_progress_events(writer.chunk_path, 0)
+    events, cursor = public_progress(writer.chunk_path, 0)
     assert cursor == 2 and events[0] == {'kind': 'process_settings', 'verbose_level': 'on'}
     assert events[1]['tool'] == 'read_file'
 

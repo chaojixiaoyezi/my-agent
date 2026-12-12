@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts.request_audit_records import (
     request_outcome_records,
     request_queue_records,
 )
+from agent_py_agent.tests.gateway_projections import backfill_audit_step
 
 
 def seed(tmp_path, count=7):
@@ -24,7 +25,7 @@ def seed(tmp_path, count=7):
                    "terminal_response": {"owner_id": "local/main"}, "prompt": "BODY-SENTINEL"}
         (paths.terminal / (payload["id"] + ".json")).write_text(json.dumps(payload))
         index.append(payload)
-    index.backfill_audit_step(limit=128)
+    backfill_audit_step(index, limit=128)
     return paths
 
 
@@ -178,11 +179,11 @@ def test_backfill_quarantines_oversized_row_and_durably_advances(tmp_path):
         conn.execute("UPDATE history SET body=? WHERE request_id='r00000'", (json.dumps({"id": "r00000", "goal": "x" * 1000000}),))
         index._set_meta(conn, "audit_cursor", 0)
         index._set_meta(conn, "audit_complete", 0)
-    first = index.backfill_audit_step(limit=1)
+    first = backfill_audit_step(index, limit=1)
     assert first["items"] == 1 and first["bytes"] <= 262145
-    second = GatewayHistoryIndex(paths).backfill_audit_step(limit=1)
+    second = backfill_audit_step(GatewayHistoryIndex(paths), limit=1)
     assert second["cursor"] > first["cursor"]
-    GatewayHistoryIndex(paths).backfill_audit_step(limit=1)
+    backfill_audit_step(GatewayHistoryIndex(paths), limit=1)
     page = GatewayHistoryIndex(paths).audit_page(query())
     assert [row["request_id"] for row in page["entries"]] == ["r00001"]
     assert page["coverage"]["status"] == "partial"

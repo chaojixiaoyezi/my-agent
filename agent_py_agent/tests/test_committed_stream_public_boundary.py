@@ -7,9 +7,9 @@ from agent_py_agent.agent.adapter.manager import _render_gateway_progress
 from agent_py_agent.agent.agent_core.tool_model_generation import _model_chunk_callback
 from agent_py_agent.agent.agent_core.tool_stream import ToolBoundaryChunkFilter
 from agent_py_agent.agent.backends.base import ModelResponse
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
 from agent_py_agent.cli.chat_parts.gateway_client import _emit_chunk_line
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_cli_run_conversation import _agent, _StaticBackend
 
 _MARKER = 'SYNTHETIC_ONLY_SECRET_REV03'
@@ -19,7 +19,7 @@ _MARKER = 'SYNTHETIC_ONLY_SECRET_REV03'
 # 函数用途: 检查每个可公开层面都没有合成raw标记，并返回真实记录供精确顺序断言。
 def _public_rows(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-    events, _ = _read_public_progress_events(path, 0, channel='feishu') if path.exists() else ([], 0)
+    events, _ = public_progress(path, 0, channel='feishu') if path.exists() else ([], 0)
     assert _MARKER not in json.dumps(rows)
     assert _MARKER not in json.dumps(events)
     assert all(_MARKER not in _render_gateway_progress(event) for event in events)
@@ -113,7 +113,7 @@ def test_old_raw_chunk_is_consumed_without_reaching_any_typed_callback(tmp_path,
     typed, plain = [], []
     assert _emit_chunk_line(path.read_text(), plain.append, lambda value: typed.append(value) or True) == (1, 0)
     assert typed == plain == []
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
     assert events == [] and cursor == 1
     assert _render_gateway_progress(row) == ''
     assert json.loads(path.read_text()) == row
@@ -194,7 +194,7 @@ def test_old_private_raw_rows_do_not_hide_committed_tool_or_liveness_events(tmp_
         {'kind': 'tool_progress', 'heartbeat': True, 'progress': {'tool': 'read_file', 'wait_state': 'handler_result', 'elapsed_seconds': 120}},
     ]
     path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
     assert cursor == len(rows)
     assert [row.get('kind') for row in events] == ['assistant_commentary', 'model_liveness', 'tool_liveness']
     rendered = [_render_gateway_progress(row) for row in events]

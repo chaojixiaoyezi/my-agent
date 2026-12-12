@@ -12,8 +12,8 @@ from agent_py_agent.agent.delivery import (
     DeliveryService,
     ReplyEnvelope,
 )
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_im_progress_draft import Adapter
 
 
@@ -42,7 +42,7 @@ def test_same_secret_is_hidden_in_progress_edit_final_and_chunk(tmp_path, channe
     writer.write_progress({'tool': 'run_command', 'status': '开始', 'detail': raw, 'output': raw}, raw)
     writer.close()
     assert secret not in writer.chunk_path.read_text()
-    events, _ = _read_public_progress_events(writer.chunk_path, 0, channel=channel)
+    events, _ = public_progress(writer.chunk_path, 0, channel=channel)
     assert secret not in str(events)
     adapter = Adapter()
     registry = ChannelAdapterRegistry()

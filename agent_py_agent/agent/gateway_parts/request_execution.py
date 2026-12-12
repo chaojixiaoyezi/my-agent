@@ -133,7 +133,7 @@ from .paths import (
     gateway_paths_from_root,
 )
 from .recovery import (
-    _gateway_request_attempts,
+    gateway_request_attempts,
     provider_resume_count,
     provider_retry_recovery_times,
 )
@@ -319,7 +319,7 @@ def _build_gateway_response_base(context: _GatewayResponseBaseContext) -> dict:
         "tool_rounds": 0,
         "prompt": "",
         "request_file": str(context.request_path),
-        "attempts": _gateway_request_attempts(request),
+        "attempts": gateway_request_attempts(request),
         "lease_owner": request.get("lease_owner", ""),
         "lease_started_at": request.get("lease_started_at", 0),
         "lease_heartbeat_at": request.get("lease_heartbeat_at", 0),

@@ -453,7 +453,3 @@ def render_model_choices(listing: dict) -> str:
         lines.append(str(listing["warning"]))
     lines.append("新增或修改模型请发送 /model 打开模型卡的私人表单填写，普通聊天里不收发密钥。")
     return "\n".join(lines)
-
-
-class ModelProfileService:
-    execute_auxiliary_model_operation = staticmethod(execute_auxiliary_model_operation)

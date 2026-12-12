@@ -9,10 +9,10 @@ import pytest
 
 from agent_py_agent.agent.adapter.manager import _render_gateway_progress
 from agent_py_agent.agent.common.cancellation import CancellationToken
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
 from agent_py_agent.agent.tooling.executor import ToolExecutor, ToolExecutorRequest
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_plugin_event_gateway import event_warning_log, gateway
 from agent_py_agent.tests.test_plugin_event_runtime import _params
 from agent_py_agent.tests.test_tool_runtime_unification import _call, _CountingTool, _snapshot
@@ -97,18 +97,18 @@ def test_original_gateway_projection_shows_real_elapsed_without_model_or_stdout(
     event = {"call_id": "call-live", "tool": "run_command", "phase": "running",
              "status": "执行中", "wait_state": "handler_result", "elapsed_seconds": 61.25}
     writer.write_tool_liveness(event)
-    assert _read_public_progress_events(writer.chunk_path, 0)[0][0]["level"] == "minimal"
-    assert _render_gateway_progress(_read_public_progress_events(writer.chunk_path, 0)[0][0]) == "执行中：run_command（61.25 秒），等待工具结果"
+    assert public_progress(writer.chunk_path, 0)[0][0]["level"] == "minimal"
+    assert _render_gateway_progress(public_progress(writer.chunk_path, 0)[0][0]) == "执行中：run_command（61.25 秒），等待工具结果"
     writer.set_verbose_level("stream", preview_max_chars=100)
     writer.write_tool_liveness(event)
-    public, _ = _read_public_progress_events(writer.chunk_path, 0, channel="feishu")
+    public, _ = public_progress(writer.chunk_path, 0, channel="feishu")
     assert public[1] == {"kind": "process_settings", "verbose_level": "stream"}
     assert public[2]["preview_max_chars"] == 100
     text = _render_gateway_progress(public[2])
     assert "61.25" in text and "仍在执行" in text and "等待工具结果" in text
     writer.rich_transcript = True
     writer.write_tool_liveness(event)
-    assert len(_read_public_progress_events(writer.chunk_path, 0)[0]) == 3
+    assert len(public_progress(writer.chunk_path, 0)[0]) == 3
 
 
 def test_real_model_tool_seam_passes_liveness_into_registry(gateway, tmp_path):
@@ -136,7 +136,7 @@ def test_real_model_tool_seam_passes_liveness_into_registry(gateway, tmp_path):
     call = replace(_call(tool, {"value": "no-output"}), run_id=params.run_id, attempt_id=params.attempt_id)
     execution = execute_traced_tool_call(ToolCallRuntimeRequest(agent, ToolCallExecuteParams(params, 1, 1, call), call))
     assert execution.result.ok
-    public, _ = _read_public_progress_events(writer.chunk_path, 0)
+    public, _ = public_progress(writer.chunk_path, 0)
     assert public[0] == {"kind": "process_settings", "verbose_level": "stream"}
     assert public[1]["round"] == public[1]["call_index"] == 1
     assert public[1]["elapsed_seconds"] >= 0.9
@@ -170,7 +170,7 @@ def test_real_silent_shell_updates_window_and_stops_after_final(tmp_path):
     finals = []
 
     def poll(row):
-        events, cursor = _read_public_progress_events(writer.chunk_path, row.progress_cursor, channel="feishu")
+        events, cursor = public_progress(writer.chunk_path, row.progress_cursor, channel="feishu")
         return GatewayProgressBatch(tuple(_render_gateway_progress(e) for e in events), cursor, "stream", True, 100,
                                     events[-1].get("updated_at", "") if events else "")
 

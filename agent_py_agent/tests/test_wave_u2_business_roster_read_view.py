@@ -22,6 +22,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.read_views import ReadView
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.gateway_projections import publish_inline
 
 _OWNERS = ("local/main", "providers/feishu/users/ou_wave_u2")
 
@@ -304,7 +305,7 @@ def test_evicted_scope_reuses_unexpired_failure_cooldown(monkeypatch, caplog):
 
     view.read("bad", fail, owner=_OWNERS[1], wait_first=False)
     original = _wait_attempt(view, "bad", 1)
-    view.publish_inline("peer", lambda: ([], "complete"))
+    publish_inline(view, "peer", lambda: ([], "complete"))
     assert "bad" not in view._scopes
     snapshot, meta = view.read("bad", fail, owner=_OWNERS[1], wait_first=False)
     entry = view._scopes["bad"]
@@ -326,7 +327,7 @@ def test_older_build_failure_cannot_mark_newer_publication_stale(caplog):
     view.read("same", fail_late, owner=_OWNERS[0], wait_first=False)
     try:
         assert entered.wait(4)
-        current = view.publish_inline("same", lambda: ({"generation": "new"}, "complete"))
+        current = publish_inline(view, "same", lambda: ({"generation": "new"}, "complete"))
     finally:
         release.set()
     entry = _wait_attempt(view, "same", 2)

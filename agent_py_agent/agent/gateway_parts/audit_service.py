@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .logging import _report_gateway_side_effect_error, log_gateway_payload
+from .logging import log_gateway_payload
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
@@ -92,11 +92,3 @@ def audit_heartbeat_abandoned(
         event_type="gateway_heartbeat_abandoned",
         request_path=request_path,
     )
-
-
-def audit_side_effect_error(
-    operation: str,
-    request_id: str,
-    exc: Exception,
-) -> None:
-    _report_gateway_side_effect_error(operation, request_id, exc)

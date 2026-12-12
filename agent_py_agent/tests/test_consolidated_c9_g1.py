@@ -47,7 +47,6 @@ from agent_py_agent.agent.gateway_parts import business_api as api
 from agent_py_agent.agent.gateway_parts import business_api_v13 as foundation
 from agent_py_agent.agent.gateway_parts import business_api_v13 as v13
 from agent_py_agent.agent.gateway_parts import request_execution
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
 from agent_py_agent.agent.gateway_parts.progress_text_delta import TextDeltaBuffer
 from agent_py_agent.agent.gateway_parts.request_context import GatewayConversationContext
@@ -62,6 +61,7 @@ from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
 from agent_py_agent.agent.workflows import WorkflowEngine
 from agent_py_agent.agent.workflows.models import AnalysisContext
 from agent_py_agent.tests import test_v13_w0_harness as harness
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_committed_model_messages import _payload
 from agent_py_agent.tests.test_display_archive import _owner
 from agent_py_agent.tests.test_gateway_identity_trust import _TOKEN, _server
@@ -1748,7 +1748,7 @@ def _stream(tmp_path, *, level="stream", holdback=8):
 
 
 def _events(writer):
-    return _read_public_progress_events(writer.chunk_path, 0, include=frozenset({"assistant_text_delta"}))[0]
+    return public_progress(writer.chunk_path, 0, include=frozenset({"assistant_text_delta"}))[0]
 
 
 @pytest.mark.parametrize("key", ["Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie"])
@@ -1998,15 +1998,15 @@ def test_acceptance_cursor_replay_and_default_invisibility(tmp_path):
     writer = _stream(tmp_path)
     callback = writer.bind_model_call("call-current")
     callback("第一段。" * 40)
-    first, cursor = _read_public_progress_events(writer.chunk_path, 0, include=frozenset({"assistant_text_delta"}))
+    first, cursor = public_progress(writer.chunk_path, 0, include=frozenset({"assistant_text_delta"}))
     callback("第二段。" * 40)
     _commit(writer, "第一段。" * 40 + "第二段。" * 40)
-    rest, end = _read_public_progress_events(writer.chunk_path, cursor, include=frozenset({"assistant_text_delta"}))
+    rest, end = public_progress(writer.chunk_path, cursor, include=frozenset({"assistant_text_delta"}))
     assert end > cursor
     seqs = [row["seq"] for row in first + rest if row["kind"] == "assistant_text_delta"]
     assert len(seqs) == len(set(seqs))
-    assert _read_public_progress_events(writer.chunk_path, end, include=frozenset({"assistant_text_delta"})) == ([], end)
-    assert _read_public_progress_events(writer.chunk_path, 0)[0] == [{"kind": "process_settings", "verbose_level": "stream"}]
+    assert public_progress(writer.chunk_path, end, include=frozenset({"assistant_text_delta"})) == ([], end)
+    assert public_progress(writer.chunk_path, 0)[0] == [{"kind": "process_settings", "verbose_level": "stream"}]
 
 
 def test_acceptance_long_command_input_and_full_output_archive(tmp_path):
@@ -2030,7 +2030,7 @@ def test_acceptance_long_command_input_and_full_output_archive(tmp_path):
     assert last["call_id"] == first["call_id"] == call.call_id
     writer.write_progress(first, "开始")
     writer.write_progress(last, "完成")
-    rows = _read_public_progress_events(writer.chunk_path, 0)[0]
+    rows = public_progress(writer.chunk_path, 0)[0]
     assert rows[0] == {"kind": "process_settings", "verbose_level": "full"}
     tool_rows = rows[1:]
     assert tool_rows and all(row["kind"] == "tool_progress" for row in tool_rows)
@@ -2045,7 +2045,7 @@ def test_acceptance_long_command_input_and_full_output_archive(tmp_path):
     assert short["input_truncated"] is True and len(short["input"]["command"]) == 16
     writer.set_verbose_level("on")
     writer.write_progress(first, "开始")
-    assert "input" not in _read_public_progress_events(writer.chunk_path, 0)[0][-1]
+    assert "input" not in public_progress(writer.chunk_path, 0)[0][-1]
 
 
 @pytest.mark.parametrize("call_id", ["", None, "   "])
@@ -2091,13 +2091,13 @@ def test_workflow_step_is_typed_redacted_monotonic_and_opt_in(tmp_path):
              "private_unknown": "not-public"}
     writer.write_workflow_step_progress(event)
     writer.write_workflow_step_progress(event)
-    assert _read_public_progress_events(writer.chunk_path, 0)[0] == [{"kind": "process_settings", "verbose_level": "stream"}]
-    rows, cursor = _read_public_progress_events(writer.chunk_path, 0, include=frozenset({"workflow_step_progress"}))
+    assert public_progress(writer.chunk_path, 0)[0] == [{"kind": "process_settings", "verbose_level": "stream"}]
+    rows, cursor = public_progress(writer.chunk_path, 0, include=frozenset({"workflow_step_progress"}))
     assert cursor == 2 and len(rows) == 2 and rows[0] == {"kind": "process_settings", "verbose_level": "stream"}
     assert rows[1]["kind"] == "workflow_step_progress" and rows[1]["step_id"] == "step" and "workflow_step" not in rows[1]
     assert "synthetic-private" not in json.dumps(rows) and "private_unknown" not in rows[1]
     writer.write_workflow_step_progress({**event, "seq": 2, "status": "succeeded"})
-    assert _read_public_progress_events(writer.chunk_path, cursor, include=frozenset({"workflow_step_progress"}))[0][0]["seq"] == 2
+    assert public_progress(writer.chunk_path, cursor, include=frozenset({"workflow_step_progress"}))[0][0]["seq"] == 2
 
 
 
@@ -2322,9 +2322,9 @@ def test_real_generation_tool_boundary_rebinds_and_rejects_late_callback(tmp_pat
         assert rows[-1]["kind"] == "assistant_text_done" and rows[-1]["model_call_id"] == ids[1]
         assert "SyntheticLateOldCall" not in writer.chunk_path.read_text()
         assert ids == [record.call_id for record in model_call_ledger(agent).records()]
-        assert _read_public_progress_events(writer.chunk_path, 0)[0]
+        assert public_progress(writer.chunk_path, 0)[0]
         assert not any(row["kind"].startswith("assistant_text_")
-                       for row in _read_public_progress_events(writer.chunk_path, 0)[0])
+                       for row in public_progress(writer.chunk_path, 0)[0])
     finally:
         writer.close()
 
@@ -2453,25 +2453,3 @@ def test_backend_does_not_generically_retry_classified_rejection(monkeypatch):
     assert not gateway._should_retry_http_error(
         http_error({"message": MESSAGE}), 0, 3,
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -779,11 +779,6 @@ class GatewayHistoryIndex:
                      (request_id, owner, str(claim.get("thread_id") or payload.get("thread_id") or ""),
                       stamp, entry["status"], entry["error_code"], entry["channel"]))
 
-    def backfill_audit_step(self, *, limit=1):
-        """原维护写门按持久 rowid 前进；前台只读绝不补索引。"""
-        with self.connection() as conn:
-            return self._backfill_audit_step(conn, limit=limit)
-
     def _backfill_audit_step(self, conn, *, limit):
         # 旧版可自行推进 audit_cursor，发布序号覆盖需要独立记账。
         after = min(int(self._meta(conn, key, "0")) for key in ("audit_cursor", "publish_cursor"))
@@ -868,11 +863,6 @@ class GatewayHistoryIndex:
         with self.connection() as conn:
             rows = conn.execute("SELECT * FROM migration_errors WHERE line_number>? ORDER BY line_number LIMIT 128", (after,)).fetchall()
             return [{"context": row["context"], "line_number": row["line_number"], "message": row["reason"], "path": str(self.paths.history)} for row in rows]
-
-    def prune_history_step(self, *, cutoff: float, max_rows: int) -> dict:
-        """按持久rowid游标检查一小批；删除与游标共事务，正文未知或导出未决均保留。"""
-        with self.connection() as conn:
-            return self._prune_history_step(conn, cutoff=cutoff, max_rows=max_rows)
 
     def _prune_history_step(self, conn, *, cutoff, max_rows):
         cursor = int(self._meta(conn, "retention_cursor", "0"))

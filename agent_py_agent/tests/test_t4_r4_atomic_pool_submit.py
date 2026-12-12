@@ -208,7 +208,7 @@ def test_a_stop_cleanup_that_cannot_be_submitted_is_not_left_in_flight(monkeypat
     with stop_convergence._LOCK:
         assert stop_convergence._CLEANUPS[request_id] is False
     assert not stop_convergence.cleanup_confirmed(request_id)
-    assert stop_convergence._cleanup_unsettled(request_id), "没执行的清理不能被当成已确认"
+    assert stop_convergence._cleanup_blocker(request_id) is not None, "没执行的清理不能被当成已确认"
 
 
 # 清理里漏出的异常记一条告警（原先留在没人读的 Future 里静默消失）；登记照旧记为未确认。

@@ -763,10 +763,6 @@ def gateway_log_diagnostics(
     }
 
 
-def gateway_generation_anchor(paths: GatewayPaths) -> float:
-    return _pid_generation_anchor(read_pid_record_report(paths.pid).payload or {})
-
-
 def _pid_generation_anchor(record: dict) -> float:
     """只有无出生身份及数值锚点的旧 PID 写入时间才参与兼容判断。"""
     for key in ("started_at", "spawned_at"):

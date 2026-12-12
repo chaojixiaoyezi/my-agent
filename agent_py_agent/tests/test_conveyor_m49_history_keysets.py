@@ -16,6 +16,7 @@ from agent_py_agent.agent.gateway_parts.request_audit_records import (
 )
 from agent_py_agent.agent.scheduler.recovery import existing_terminals
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+from agent_py_agent.tests.gateway_projections import backfill_audit_step
 
 
 def _gateway_terminal(paths, number, *, stamp=100):
@@ -35,7 +36,7 @@ def test_audit_cursor_survives_appends_and_rejects_source_rotation(tmp_path):
     index = GatewayHistoryIndex(paths)
     for number in range(4):
         _gateway_row(paths, index, number)
-    index.backfill_audit_step(limit=128)
+    backfill_audit_step(index, limit=128)
     query = OutcomeQuery(frozenset({"local/main"}), {}, "", 0, 2)
     first = index.audit_page(query)
     assert [row["request_id"] for row in first["entries"]] == ["req-003", "req-002"]
@@ -122,8 +123,8 @@ def test_gateway_upgrade_preserves_legacy_cursor_and_nine_column_writer(tmp_path
     pending = index.audit_page(legacy)
     assert pending["coverage"]["reason"] == "projection_publish_backfill_incomplete"
     assert pending["next_cursor"] == legacy.cursor
-    assert index.backfill_audit_step(limit=1)["items"] == 1
-    assert index.backfill_audit_step(limit=128)["complete"]
+    assert backfill_audit_step(index, limit=1)["items"] == 1
+    assert backfill_audit_step(index, limit=128)["complete"]
     assert index.audit_page(legacy)["entries"][0]["request_id"] == "req-001"
     first = index.audit_page(query)
     assert first["entries"][0]["request_id"] == "req-003"
@@ -137,7 +138,7 @@ def test_gateway_upgrade_preserves_legacy_cursor_and_nine_column_writer(tmp_path
         conn.execute("UPDATE meta SET value=(SELECT MAX(rowid) FROM history) WHERE key='audit_cursor'")
         conn.execute("UPDATE meta SET value='1' WHERE key='audit_complete'")
     assert index.audit_page(query)["coverage"]["status"] == "partial"
-    assert index.backfill_audit_step(limit=128)["complete"]
+    assert backfill_audit_step(index, limit=128)["complete"]
     page = index.audit_page(query)
     assert page["entries"][0]["request_id"] == "req-004"
     old_page = index.audit_page(replace(query, cursor=first["next_cursor"]))

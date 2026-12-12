@@ -14,8 +14,8 @@ import pytest
 from agent_py_agent.agent.common import cache_capacity
 from agent_py_agent.agent.common.json_io import jsonl_lines
 from agent_py_agent.agent.gateway_parts import progress_reader
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.progress_reader import read_progress_lines
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
 
@@ -100,7 +100,7 @@ def test_public_events_keep_whitelist_and_cursor_semantics(tmp_path) -> None:
     path = tmp_path / "req.chunks.jsonl"
     path.write_bytes(_sample_stream())
 
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
 
     assert cursor == 12
     assert events == [
@@ -111,7 +111,7 @@ def test_public_events_keep_whitelist_and_cursor_semantics(tmp_path) -> None:
         {"kind": "assistant_commentary", "text": "中文😀"},
     ]
     # since 指向被过滤的行（第 4 行 off）：该行不产出事件，但行号照常计入（协议核心）。
-    events_mid, cursor_mid = _read_public_progress_events(path, 4)
+    events_mid, cursor_mid = public_progress(path, 4)
     assert cursor_mid == 12
     assert events_mid == [
         {"level": "full", "tool": "run_command", "status": "完成", "output": "ok", "kind": "tool_progress"},
@@ -302,7 +302,7 @@ def test_line_over_hard_limit_emits_structured_oversize_event(tmp_path, monkeypa
         _commentary_text("after"),
     )
 
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
     assert cursor == 2
     assert events == [
         {"kind": "progress_oversize", "line": 0, "bytes": len(oversize)},
@@ -325,7 +325,7 @@ def test_real_writer_commentary_over_one_mib_survives_projection(tmp_path) -> No
     legacy = jsonl_lines(path.read_text(encoding="utf-8"))
     assert len(legacy) == 2  # commentary + tool_progress（后者 verbose off，不投影）
 
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
     assert cursor == 2
     assert len(events) == 1
     assert events[0]["kind"] == "assistant_commentary"

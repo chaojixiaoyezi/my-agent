@@ -13,6 +13,7 @@ from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.admin_password import set_admin_password
 from agent_py_agent.agent.user_space.owner_admin_controls import set_owner_admin_controls
+from agent_py_agent.tests.gateway_projections import backfill_audit_step
 
 ALICE = "providers/feishu/users/ou-alice"
 MAIN, ALICE_OWNER = ("local", "main", "main"), ("feishu", "user", "ou-alice")
@@ -44,7 +45,7 @@ def _record(root, folder, request_id, *, owner_id="", thread_id="", error="", ag
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     index = GatewayHistoryIndex(gateway_paths_from_root(root))
     index.append({**payload, "ended_at": when})
-    index.backfill_audit_step(limit=128)
+    backfill_audit_step(index, limit=128)
 
 
 

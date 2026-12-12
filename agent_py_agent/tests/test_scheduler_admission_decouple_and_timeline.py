@@ -415,7 +415,7 @@ def test_admission_wait_reason_from_real_admission_state(tmp_path, fact, expecte
                                       lock_wait_ms=75.0)
     record = request_timeline.complete(request_id)
     assert record["admission_wait_reason"] == expected
-    assert record["admission_wait_reason"] in request_timeline.ADMISSION_WAIT_REASONS
+    assert record["admission_wait_reason"] in ("none", "session_busy", "lock_contention", "lane_queue")
     assert record["db_write_ms"] >= 0.0 and record["db_write_breakdown_ms"]["claim"] >= 0.0
     for key in ("accepted", "claimed", "admitted", "first_model_call", "body_end", "terminal_visible",
                 "accepted_to_claimed_s", "request_age_at_claim_s", "attempt_ready_to_claimed_s", "lease_epoch"):

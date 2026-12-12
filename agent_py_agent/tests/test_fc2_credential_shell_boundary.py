@@ -39,7 +39,6 @@ from agent_py_agent.agent.delivery import (
     DeliveryContext,
     DeliveryService,
 )
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
@@ -75,6 +74,7 @@ from agent_py_agent.agent.workflows.run_artifacts import bind_run_out_target
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests._credential_test_helpers import _active, _agent
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.golden.replayer import _shell_python
 from agent_py_agent.tests.test_im_progress_draft import Adapter
 
@@ -605,7 +605,7 @@ def test_stream_writer_sse_reset_reconnect_and_concurrent_owner_isolation(tmp_pa
     writer_a.close()
 
     chunk_raw_a = writer_a.chunk_path.read_text(encoding="utf-8")
-    sse_replay_a, _ = _read_public_progress_events(writer_a.chunk_path, 0, channel="feishu")
+    sse_replay_a, _ = public_progress(writer_a.chunk_path, 0, channel="feishu")
     _assert_zero_secret_hits(chunk_raw_a, (secret_a,))
     _assert_zero_secret_hits(live_events_a, (secret_a,))
     _assert_zero_secret_hits(sse_replay_a, (secret_a,))

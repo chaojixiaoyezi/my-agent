@@ -26,7 +26,7 @@ from agent_py_agent.agent.gateway_parts import request_execution
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.im_dispatch_policy import (
     IM_DISPATCH_KEY,
-    capture_im_dispatch_for_owner,
+    capture_gateway_input_context_for_owner,
 )
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
 from agent_py_agent.agent.runtime_context import current_subagent_run_id
@@ -154,9 +154,9 @@ def ask(agent, paths, key, prompt, *, actor="ou_a"):
             "channel_conversation_id": "oc_a",
         },
     }
-    request[IM_DISPATCH_KEY] = capture_im_dispatch_for_owner(
+    request[IM_DISPATCH_KEY] = capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope, capability_root=agent.root
-    )
+    )[0]
     path = paths.processing / (key + ".json")
     path.write_text(json.dumps(request))
     with register_interruptible(conversation_request_interrupt_name(key)):

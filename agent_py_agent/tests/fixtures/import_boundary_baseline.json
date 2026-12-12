@@ -658,7 +658,6 @@
       "agent_py_agent.agent.gateway_parts.control_service",
       "agent_py_agent.agent.gateway_parts.conversation_status_view",
       "agent_py_agent.agent.gateway_parts.daemon_control",
-      "agent_py_agent.agent.gateway_parts.delegation_control",
       "agent_py_agent.agent.gateway_parts.durable_commit",
       "agent_py_agent.agent.gateway_parts.end_task_control",
       "agent_py_agent.agent.gateway_parts.event_points",

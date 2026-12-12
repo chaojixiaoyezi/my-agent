@@ -350,16 +350,6 @@ class ReadView:
             snapshot = entry.snapshot if entry is not None else None
             return snapshot.generation if snapshot is not None else None
 
-    # LLM: 冷 scope 或后台构建失败时由调用方在请求线程内构建一次；构建异常原样抛给调用方（例如权限错误），不吞掉。
-    #   内联构建不导出（读路由不写盘），导出留给下一次后台刷新。
-    # 函数用途: 在调用线程同步构建并发布快照。
-    def publish_inline(self, scope: str, build: Callable[[], tuple[Any, str]], *,
-                       stamp: Callable[[], object] | None = None) -> ViewSnapshot | None:
-        entry = self._scope(scope, build, stamp)
-        if entry is None:
-            return None
-        return self._build_and_publish(entry, raise_errors=True, export=False)
-
     # LLM: 写者完成一次变更后调用；prefix 匹配的所有 scope 推进写序号（下一次读即重建）。writer 为写者身份时，
     #   记下本次序号，同一写者随后的读会等到包含本次写入的发布（上限 READ_VIEW_WRITE_WAIT_SECONDS）。
     # 函数用途: 宣告 prefix 下的数据已变化。

@@ -1036,7 +1036,8 @@ def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_
     settled = later in {"original", "pending_terminal"}
     expected_status = "interrupted" if settled else "active"
     assert store.tasks.load(request_id).status == expected_status
-    assert control_service._status_view_has_no_live_indexed_tasks(store, store.threads.require(thread_id)) is settled
+    idle, live = control_service._status_view_indexed_tasks(store, store.threads.require(thread_id))
+    assert (idle and not live) is settled
     if later == "successor_claim":
         assert store.claims.load(thread_id)["claim_id"] == successor["claim_id"]
         assert store.claims.load(thread_id)["status"] == "running"

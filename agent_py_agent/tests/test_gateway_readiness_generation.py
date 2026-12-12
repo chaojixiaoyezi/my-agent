@@ -80,7 +80,7 @@ def _stub_agent(tmp_path: Path) -> SimpleNamespace:
     )
 
 
-# LLM: 代际锚点来自 PID 记录的 updated_at（status_rendering.gateway_generation_anchor）；
+# LLM: 代际锚点来自 PID 记录的 updated_at（status_rendering._pid_generation_anchor）；
 #   start_time 必须是真实进程出生时间，否则 get_running_pid_report 会按 PID 复用把记录当陈旧。
 # 函数用途: 写一份带指定代际锚点的 PID 记录。
 def _write_pid_record(paths: GatewayPaths, pid: int, *, anchor_at: float | None = None) -> None:

@@ -62,12 +62,15 @@ from agent_py_agent.agent.conversation.route_mode import (
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.delivery.execution_view import project_execution_view
 from agent_py_agent.agent.gateway_parts import control_service
-from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
-from agent_py_agent.agent.gateway_parts.delegation_control import execute_delegation_control
-from agent_py_agent.agent.gateway_parts.im_dispatch_policy import (
-    capture_im_dispatch,
-    capture_im_dispatch_for_owner,
+from agent_py_agent.agent.gateway_parts.control_service import (
+    GatewayControlScope,
+    execute_gateway_conversation_control,
 )
+from agent_py_agent.agent.gateway_parts.im_dispatch_policy import (
+    capture_gateway_input_context,
+    capture_gateway_input_context_for_owner,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.scheduler.schedule import _canonical_zone_name
 from agent_py_agent.agent.settings.im_task_preferences import preference_key, preference_path
@@ -322,7 +325,7 @@ def test_every_delegate_form_is_migration_only(tmp_path, suffix):
     before = agent.conversation_store.storage.thread_path(thread.thread_id).read_bytes()
     command = parse_conversation_command('/delegate' + (' ' + suffix if suffix else ''))
     assert isinstance(command, ConversationControlCommand) and command.kind == 'delegate'
-    result = execute_delegation_control(agent, command, GatewayControlScope('ou_a', 'feishu', 'oc_source'))
+    result = execute_gateway_conversation_control(agent, gateway_paths_from_root(tmp_path), command, GatewayControlScope('ou_a', 'feishu', 'oc_source'))
     assert '/route' in result.message and not result.ok
     assert agent.conversation_store.storage.thread_path(thread.thread_id).read_bytes() == before
     assert not (agent.home_paths.owner_home_dir / 'config' / 'im_preferences.json').exists()
@@ -473,20 +476,20 @@ def test_im_capture_freezes_route_and_origin_and_only_structured_self_override(t
     monkeypatch.setattr(control_service, 'resolve_loaded_gateway_scope_agent', lambda base, scope: agent)
     set_route_mode(agent, thread, True, actor_id='ou_a', channel='feishu')
     scope = GatewayControlScope('ou_a', 'feishu', 'oc_source', metadata={'message_id': 'message-original'})
-    snapshot = capture_im_dispatch(agent, scope)
+    snapshot = capture_gateway_input_context(agent, scope)[0]
     assert snapshot['mode'] == 'delegated'
     assert snapshot['route_mode_frozen'] is True
     assert snapshot['route_origin'] == {'channel': 'feishu', 'chat_id': 'oc_source', 'thread_id': thread.thread_id,
                                         'message_id': 'message-original', 'owner_id': agent.home_paths.owner_id}
     set_route_mode(agent, thread, False, actor_id='ou_a', channel='feishu')
-    assert capture_im_dispatch(agent, scope)['mode'] == 'original'
+    assert capture_gateway_input_context(agent, scope)[0]['mode'] == 'original'
     assert snapshot['route_mode_frozen'] is True
     assert snapshot['route_origin']['thread_id'] == thread.thread_id
     set_route_mode(agent, thread, True, actor_id='ou_a', channel='feishu')
-    override = capture_im_dispatch(agent, replace(scope, metadata={**scope.metadata, 'route_self_execution': True}))
+    override = capture_gateway_input_context(agent, replace(scope, metadata={**scope.metadata, 'route_self_execution': True}))[0]
     assert override['mode'] == 'original' and override['route_mode_frozen'] is True
     assert route_setting(agent, thread, actor_id='ou_a', channel='feishu')['enabled'] is True
-    text = capture_im_dispatch(agent, replace(scope, metadata={**scope.metadata, 'text': '你自己做 不要委派'}))
+    text = capture_gateway_input_context(agent, replace(scope, metadata={**scope.metadata, 'text': '你自己做 不要委派'}))[0]
     assert text['mode'] == 'delegated'
 
 
@@ -498,7 +501,7 @@ def test_legacy_enable_is_not_upgraded_to_persistent_route(tmp_path, monkeypatch
     _write_legacy_preference(agent, 'feishu', 'ou_a')
     monkeypatch.setattr('agent_py_agent.agent.gateway_parts.control_service._request_agent_for_scope', lambda base, scope: agent)
     monkeypatch.setattr(control_service, 'resolve_loaded_gateway_scope_agent', lambda base, scope: agent)
-    snapshot = capture_im_dispatch(agent, GatewayControlScope('ou_a', 'feishu', 'oc_source'))
+    snapshot = capture_gateway_input_context(agent, GatewayControlScope('ou_a', 'feishu', 'oc_source'))[0]
     assert snapshot['mode'] == 'original'
     assert route_setting(agent, thread, actor_id='ou_a', channel='feishu')['enabled'] is False
 
@@ -573,10 +576,10 @@ def _empty_owner_route_case(tmp_path, owner_kind, *, enabled=False):
 
 def _route_capture(agent, scope, entry):
     if entry == 'agent':
-        return capture_im_dispatch(agent, scope)
-    return capture_im_dispatch_for_owner(
+        return capture_gateway_input_context(agent, scope)[0]
+    return capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope,
-        capability_root=agent.root)
+        capability_root=agent.root)[0]
 
 
 @pytest.mark.parametrize('owner_kind', ['user', 'group'])

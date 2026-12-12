@@ -7,6 +7,7 @@ from threading import Event
 from weakref import ref
 
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, maintain_gateway_read_views
+from agent_py_agent.tests.gateway_projections import publish_inline
 from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
 
 
@@ -109,13 +110,13 @@ def test_exact_scope_wakes_for_later_watermark_and_drops_cancelled_subscription(
                 caught_up.set()
 
         entry.subscribe_published(wake)
-        view.publish_inline("other", lambda: (False, "complete"))
+        publish_inline(view, "other", lambda: (False, "complete"))
         assert observed == []
     finally:
         release.set()
     assert caught_up.wait(5) and observed == [0, entry.write_seq]
     entry.unsubscribe_published(wake)
-    view.publish_inline("mine", lambda: (False, "complete"))
+    publish_inline(view, "mine", lambda: (False, "complete"))
     assert observed == [0, entry.write_seq]
 
 
@@ -123,7 +124,7 @@ def test_failure_wakes_exact_watch_and_unsubscribing_releases_its_callback(monke
     from agent_py_agent.agent.gateway_parts import read_views
 
     view = ReadView("error", refresh_interval_seconds=10)
-    view.publish_inline("mine", lambda: (1, "complete"))
+    publish_inline(view, "mine", lambda: (1, "complete"))
     entry = view._scopes["mine"]
     errors = []
 
@@ -141,9 +142,9 @@ def test_failure_wakes_exact_watch_and_unsubscribing_releases_its_callback(monke
     import pytest
 
     with pytest.raises(PermissionError):
-        view.publish_inline("mine", broken)
+        publish_inline(view, "mine", broken)
     monkeypatch.setattr(read_views, "READ_VIEW_MAX_BYTES", 1)
-    assert view.publish_inline("mine", lambda: ("too large", "complete")) is None
+    assert publish_inline(view, "mine", lambda: ("too large", "complete")) is None
     assert errors == ["PermissionError", "READ_VIEW_BYTE_LIMIT"]
     entry.unsubscribe_published(watch)
     del watch

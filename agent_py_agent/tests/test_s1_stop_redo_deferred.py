@@ -338,9 +338,9 @@ def test_a_held_runner_is_still_cleaned_when_its_projection_cannot_be_redone(mai
 
 def _wait_cleanup_settled(target_id):
     deadline = time.monotonic() + 10
-    while stop_convergence._cleanup_unsettled(target_id) and time.monotonic() < deadline:
+    while stop_convergence._cleanup_blocker(target_id) is not None and time.monotonic() < deadline:
         time.sleep(0.01)
-    return not stop_convergence._cleanup_unsettled(target_id)
+    return stop_convergence._cleanup_blocker(target_id) is None
 
 
 def _completed(result):

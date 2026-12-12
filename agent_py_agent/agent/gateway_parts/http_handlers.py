@@ -206,7 +206,6 @@ from .permission_bridge import (
 from .progress_reader import (
     ProgressArchiveUnavailable,
     open_request_progress,
-    read_progress_lines,
     read_request_progress_lines,
 )
 from .read_views import (
@@ -880,18 +879,6 @@ def _progress_viewer_keeps_frozen_host_paths(paths, request_id: str, user_id: st
                 and str(metadata.get("channel") or "").strip().lower() == str(channel or "").strip().lower()
                 and str(payload.get("user_id") or "").strip() == str(user_id or "").strip())
     return False
-
-
-# LLM: /progress 只公开白名单事件：模型过程说明、请求尚未返回的数值等待、按档位的工具进度和工具审批（只含工具名与已脱敏摘要，
-#   不含 binding、选项或参数原文）。审批事件只是提示，授权仍只能经 /approve、/deny 控制写入精确决定文件。
-#   旧model_draft未提交正文不再公开；读取复用有界增量位置索引，半行不消费，超限只投影行号和字节数，等待/时间仍保留。
-# 函数用途: 按行游标公开过程和真实等待；只在显式订阅时发送 stream 档位的安全正文候选，不发送思考。
-def _read_public_progress_events(
-    path, since: int, *, channel: str = "", include: frozenset[str] = frozenset(), preserve_host_paths: bool = False
-) -> tuple[list[dict[str, object]], int]:
-    lines, next_cursor = read_progress_lines(path, since)
-    return _project_public_progress_rows(lines, channel=channel, include=include,
-                                         preserve_host_paths=preserve_host_paths, next_cursor=next_cursor)
 
 
 # LLM: One pure projection for legacy polling and durable SSE; no transport changes the whitelist, redaction or ordering.
@@ -2312,24 +2299,6 @@ def handle_control_status(handler, server) -> None:
 # 函数用途: 读取显式显示能力并投影消息/检查点/活动；旧客户端保持旧类型，控制授权仍独立。
 # 通知长轮询协议上限：单连接最多等25秒，不是可调业务策略。
 NOTICES_MAX_WAIT_SECONDS = 25
-_NOTICE_ARGUMENT_UNSET = object()
-
-
-# 函数用途: 透传明确给出的同步通知读口参数。
-def _read_client_notices_with_wait(
-    reader, agent, *, hub, wait=0,
-    scope=_NOTICE_ARGUMENT_UNSET, after=_NOTICE_ARGUMENT_UNSET,
-    paths=_NOTICE_ARGUMENT_UNSET, event_after=_NOTICE_ARGUMENT_UNSET,
-    event_stream_id=_NOTICE_ARGUMENT_UNSET, interactive_approvals=_NOTICE_ARGUMENT_UNSET,
-    display=_NOTICE_ARGUMENT_UNSET,
-):
-    # 省略与显式None/False/0不同；只透传实际给出的原读口参数。
-    kwargs = {name: value for name, value in {
-        "scope": scope, "after": after, "paths": paths, "event_after": event_after,
-        "event_stream_id": event_stream_id, "interactive_approvals": interactive_approvals,
-        "display": display,
-    }.items() if value is not _NOTICE_ARGUMENT_UNSET}
-    return reader(agent, **kwargs)
 
 
 def _notice_path_stamp(path: Path | None) -> tuple | None:

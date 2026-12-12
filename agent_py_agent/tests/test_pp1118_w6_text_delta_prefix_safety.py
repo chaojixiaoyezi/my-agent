@@ -12,10 +12,10 @@ from agent_py_agent.agent.common.log_redaction import (
     configured_secret_redaction,
     redact_sensitive_value,
 )
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
 from agent_py_agent.agent.gateway_parts.progress_text_delta import TextDeltaBuffer
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_gateway_identity_trust import _TOKEN, _server
 
 _BEFORE_PROSE = "Introductory diagnostic summary before details. " * 5
@@ -186,7 +186,7 @@ def _assert_stream_prefix_safety(
                 mode=mode,
             )
 
-            public_events, _ = _read_public_progress_events(
+            public_events, _ = public_progress(
                 chunk_path,
                 0,
                 channel="feishu",

@@ -57,6 +57,13 @@ def test_blocked_event_notification_leaves_other_scope_and_committed_cursor_runn
     hub.close()
 
 
+def _topic_mark(hub, topic):
+    key = request_event_hub._topic_key(topic)
+    with hub._scope_lock(key), hub._lock:
+        state = hub._topics.get(key)
+        return state, state.last_seq if state is not None else 0
+
+
 def test_full_capacity_evicts_only_expired_idle_head_without_scanning_old_topics(monkeypatch):
     class NoTopicScan(dict):
         def items(self):
@@ -67,7 +74,7 @@ def test_full_capacity_evicts_only_expired_idle_head_without_scanning_old_topics
     hub = _hub(topics=66, idle=10)
     old, recent = ("owner", "old"), ("owner", "recent")
     assert hub.publish(old, "written", "", {}) == 1
-    stale, _ = hub.topic_mark(old)
+    stale, _ = _topic_mark(hub, old)
     active = [hub.subscribe(("request", f"active-{i}")) for i in range(64)]
     clock.now += 9
     assert hub.publish(recent, "written", "", {}) == 1
@@ -75,16 +82,16 @@ def test_full_capacity_evicts_only_expired_idle_head_without_scanning_old_topics
     assert hub.subscribe("early").read() == (Gap(reason="topic_capacity"),)
     clock.now += 1
     assert hub.publish("fresh", "written", "", {}) == 1
-    assert hub.topic_mark(old) == (None, 0)
-    assert hub.topic_mark(recent)[1] == 1
-    assert all(hub.topic_mark(("request", f"active-{i}"))[0] is not None for i in range(len(active)))
+    assert _topic_mark(hub, old) == (None, 0)
+    assert _topic_mark(hub, recent)[1] == 1
+    assert all(_topic_mark(hub, ("request", f"active-{i}"))[0] is not None for i in range(len(active)))
     assert hub.subscribe("full").read() == (Gap(reason="topic_capacity"),)
     hub._topics = dict(hub._topics)
     active[0].close()
     clock.now += 10
     revived = hub.subscribe(old, after_seq=1)
     assert revived.read() == (Gap(reason="restarted"),)
-    assert hub.topic_mark(old)[0] is not stale
+    assert _topic_mark(hub, old)[0] is not stale
     hub.close()
 
 
@@ -96,7 +103,7 @@ def test_weak_subscription_releases_capacity_and_hub_close_wakes_original_waiter
     gc.collect()
     assert reference() is None
     current = hub.subscribe("current")
-    assert hub.topic_mark("old") == (None, 0)
+    assert _topic_mark(hub, "old") == (None, 0)
 
     ready = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as worker:

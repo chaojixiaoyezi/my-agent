@@ -756,7 +756,7 @@ def _settle_stale_processing(
         return _fail_stale_processing({
             **base,
             "timeout_seconds": context.lease_stale_seconds or context.timeout_seconds,
-            "attempts": _gateway_request_attempts(payload),
+            "attempts": gateway_request_attempts(payload),
             "processing_failure_count": failures,
         })
     resumes = _unplanned_resume_count(payload)
@@ -2900,10 +2900,6 @@ def provider_resume_count(payload: dict) -> int:
     return value
 
 
-def _gateway_request_attempts(payload: dict) -> int:
-    return gateway_request_attempts(payload)
-
-
 # LLM: This new host-owned counter is independent from legacy total dispatch attempts.
 # Missing old records start at zero observed lease failures; history prose cannot reconstruct
 # a cause. Malformed persisted counters must fail closed rather than reset a consumed budget.
@@ -2913,10 +2909,6 @@ def _gateway_processing_failure_count(payload: dict) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise DataCorruptionError("invalid gateway processing_failure_count")
     return value
-
-
-def _gateway_processing_started_at(payload: dict, request_path: Path) -> float:
-    return gateway_processing_started_at(payload, request_path)
 
 
 # LLM: 插话持久操作经 guidance 领域组件； Recovery calls this only after the request lease proves the owning process/attempt dead.
@@ -2942,7 +2934,7 @@ def _build_gateway_failure_response(context: dict) -> dict:
     payload = context["payload"]
     request_id = request_path.stem
     now = time.time()
-    started_at = _gateway_processing_started_at(payload, request_path) or now
+    started_at = gateway_processing_started_at(payload, request_path) or now
     response = {
         "id": request_id,
         "kind": str(payload.get("kind") or "unknown"),
@@ -2960,7 +2952,7 @@ def _build_gateway_failure_response(context: dict) -> dict:
         "tool_rounds": 0,
         "prompt": "",
         "request_file": str(request_path),
-        "attempts": _gateway_request_attempts(payload),
+        "attempts": gateway_request_attempts(payload),
     }
     if context.get("request_load_error") is not None:
         response["request_load_error"] = context["request_load_error"]

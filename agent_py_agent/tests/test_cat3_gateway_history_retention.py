@@ -20,6 +20,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.gateway_projections import prune_history_step
 
 
 @pytest.fixture
@@ -180,7 +181,7 @@ def test_old_single_request_export_is_read_without_rewrite_then_pruned(tmp_path,
     assert index.page(after="") == [payload]
     assert index.append(payload) is False
     assert old_file.read_bytes() == before
-    report = index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=8)
+    report = prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=8)
     assert report["items"] == 1 and report["complete"] and report["cursor"] == 0
     assert index.get("old") is None and not old_file.exists()
 
@@ -189,7 +190,7 @@ def test_old_single_request_export_is_read_without_rewrite_then_pruned(tmp_path,
 def test_prune_accepts_only_actual_response_terminal_states(tmp_path, clock, status):
     index = _index(tmp_path)
     index.append(_payload("old", clock - 60 * 86400, status))
-    index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=8)
+    prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=8)
     assert index.get("old") is None
 
 
@@ -202,7 +203,7 @@ def test_prune_accepts_only_actual_response_terminal_states(tmp_path, clock, sta
 def test_prune_keeps_unknown_status_or_time(tmp_path, clock, changes):
     index = _index(tmp_path)
     index.append({**_payload("keep", clock - 60 * 86400), **changes})
-    assert index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=8)["complete"]
+    assert prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=8)["complete"]
     assert _row(index, "keep")
 
 
@@ -215,7 +216,7 @@ def test_prune_keeps_recent_boundary_malformed_and_pending_rows(tmp_path, clock)
         conn.execute("UPDATE history SET body='{bad json' WHERE request_id='bad'")
         conn.execute("UPDATE history SET body='[]' WHERE request_id='scalar'")
         conn.execute("UPDATE history SET export_pending=1 WHERE request_id='pending'")
-    report = index.prune_history_step(cutoff=cutoff, max_rows=8)
+    report = prune_history_step(index, cutoff=cutoff, max_rows=8)
     assert report["items"] == 5 and report["complete"]
     with index.connection() as conn:
         assert conn.execute("SELECT count(*) FROM history").fetchone()[0] == 5
@@ -229,11 +230,11 @@ def test_daily_segment_is_removed_only_after_its_last_row_except_today(tmp_path,
     old_path = f"history_segments/{_date_key(clock - 86400)}.jsonl"
     segment = _export_at(index, "old-a", old_path)
     _export_at(index, "old-b", old_path)
-    first = index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=1)
+    first = prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=1)
     assert first["items"] == 1 and first["complete"] is False and segment.exists()
-    second = index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=1)
+    second = prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=1)
     assert second["items"] == 1 and second["complete"] is False and not segment.exists()
-    last = index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=1)
+    last = prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=1)
     assert last["complete"] and last["cursor"] == 0 and today_segment.exists()
 
 
@@ -244,14 +245,14 @@ def test_recent_row_keeps_older_daily_segment_and_linked_leaf_is_rejected(tmp_pa
     old_path = "history_segments/2020-01-01.jsonl"
     segment = _export_at(index, "expired", old_path)
     _export_at(index, "recent", old_path)
-    index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=8)
+    prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=8)
     assert index.get("expired") is None and segment.exists()
     original = tmp_path / "original"
     segment.rename(original)
     segment.symlink_to(original)
     before = original.read_bytes()
     with pytest.raises((ValueError, OSError)):
-        index.prune_history_step(cutoff=clock + 1, max_rows=8)
+        prune_history_step(index, cutoff=clock + 1, max_rows=8)
     assert index.get("recent") is not None and original.read_bytes() == before
 
 
@@ -270,7 +271,7 @@ def test_prune_and_concurrent_update_keep_latest_response(tmp_path, clock, monke
 
     def prune():
         try:
-            index.prune_history_step(cutoff=clock - 30 * 86400, max_rows=1)
+            prune_history_step(index, cutoff=clock - 30 * 86400, max_rows=1)
         except BaseException as error:
             failures.append(error)
 
@@ -306,16 +307,16 @@ def test_rowid_cursor_survives_reopen_and_does_not_skip_retained_rows_next_pass(
     for number in range(5):
         index.append(_payload(str(number), clock if number % 2 else 1))
     cutoff = clock - 30 * 86400
-    first = index.prune_history_step(cutoff=cutoff, max_rows=2)
+    first = prune_history_step(index, cutoff=cutoff, max_rows=2)
     assert first["cursor"] == 2 and first["items"] == 2 and first["bytes"] > 0
     assert first["complete"] is False
     reopened = history.GatewayHistoryIndex(index.paths)
-    second = reopened.prune_history_step(cutoff=cutoff, max_rows=2)
+    second = prune_history_step(reopened, cutoff=cutoff, max_rows=2)
     assert second["cursor"] == 4 and second["items"] == 2 and second["complete"] is False
-    third = reopened.prune_history_step(cutoff=cutoff, max_rows=2)
+    third = prune_history_step(reopened, cutoff=cutoff, max_rows=2)
     assert third["cursor"] == 0 and third["items"] == 1 and third["complete"]
     assert {row["id"] for row in reopened.page(after="")} == {"1", "3"}
-    assert reopened.prune_history_step(cutoff=clock + 1, max_rows=2)["complete"]
+    assert prune_history_step(reopened, cutoff=clock + 1, max_rows=2)["complete"]
     assert reopened.page(after="") == []
 
 
@@ -323,9 +324,9 @@ def test_zero_rows_does_not_prune_and_compat_export_is_untouched(tmp_path, clock
     index = _index(tmp_path, daily=False)
     index.append(_payload("compat", 1))
     before = index.paths.history.read_bytes()
-    assert index.prune_history_step(cutoff=clock, max_rows=0)["items"] == 0
+    assert prune_history_step(index, cutoff=clock, max_rows=0)["items"] == 0
     assert index.get("compat") is not None
-    index.prune_history_step(cutoff=clock, max_rows=1)
+    prune_history_step(index, cutoff=clock, max_rows=1)
     assert index.get("compat") is None
     assert index.paths.history.read_bytes() == before
 
@@ -340,7 +341,7 @@ def test_cleanup_rejects_linked_segment_parent_and_rolls_back_rows(tmp_path, clo
     segment.parent.symlink_to(outside, target_is_directory=True)
     before = (outside / segment.name).read_bytes()
     with pytest.raises((ValueError, OSError)):
-        index.prune_history_step(cutoff=clock, max_rows=1)
+        prune_history_step(index, cutoff=clock, max_rows=1)
     assert (outside / segment.name).read_bytes() == before
     assert index.get("old") is not None
     with index.connection() as conn:

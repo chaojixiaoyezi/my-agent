@@ -122,8 +122,8 @@ from .queue_service import (
 )
 from .recovery import (
     GATEWAY_SAFE_RESTART_CAUSE,
-    _gateway_request_attempts,
     _recovery_first_eligible_at,
+    gateway_request_attempts,
     gateway_terminal_projection_folder,
 )
 from .request_binding import gateway_turn_transition, record_gateway_request_stage
@@ -2477,7 +2477,7 @@ def _mark_request_processing(request_payload: dict, worker_id: str) -> None:
     request_payload.update(
         {
             "status": "processing",
-            "attempts": _gateway_request_attempts(request_payload) + 1,
+            "attempts": gateway_request_attempts(request_payload) + 1,
             "lease_owner": worker_id,
             "lease_started_at": lease_now,
             "lease_heartbeat_at": lease_now,
