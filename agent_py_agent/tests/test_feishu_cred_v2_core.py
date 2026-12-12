@@ -586,6 +586,16 @@ def test_card_refusals_name_the_field_without_echoing_values(card_tool, caplog):
     assert marker not in caplog.text and not sent
 
 
+def test_task_card_explains_non_reusable_scope(card_tool):
+    tool, sent = card_tool
+    result = tool.execute({"operation": "request"})
+    assert result.ok and len(sent) == 1
+    card = json.loads(result.output)
+    assert card == result.result_envelope["credential"] and card["access_scope"] == "task"
+    assert all(word in card["scope_notice"] for word in ("本次会话", "监控", "后续任务", "长期", "url"))
+    assert card["scope_notice"] in result.output
+
+
 def test_two_admitted_card_calls_have_separate_confirmed_receipts(card_tool):
     tool, sent = card_tool
     agent = tool.agent

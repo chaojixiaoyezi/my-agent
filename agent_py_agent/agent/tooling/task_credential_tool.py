@@ -38,19 +38,20 @@ class RequestCredentialsTool(BaseTool):
     def __init__(self,agent):
         self.agent = agent
         self.model_spec = ToolModelSpec(name='request_credentials', description=(
-            '用真实安全卡收集秘密，禁止要求在普通聊天填写；发卡不访问目标。request常规账号密码用collection_mode=username_password；'
+            '用真实安全卡收集秘密，禁止要求在普通聊天填写。发卡不访问目标。request常规账号密码用collection_mode=username_password。'
             'authentication=collected时url可由用户在卡片填。只有request_delivery.status=confirmed可称已发卡，waiting_input不等于已填或已保存。'
-            '已有credential_ref用status查安全状态；find只接受真实同origin URL，空匹配不证明旧引用未填写。'
-            '每个群、个人私聊、本机主会话各是一个凭据池：同空间成员提交的凭据都可用，提交人只是账本元数据，跨空间严格隔离。'
-            'web_fetch省略credential_ref时自动按URL同origin匹配本空间凭据；run_command/scripts run可传credential_target（URL或alias），监控可声明credential_targets，每次运行按当前池解析，轮换无须改任务。'
-            '需要显式引用时用operation=find加目标URL；selected_credential_ref非空直接复用。同系统多账号按显式有效引用→最近验证成功→最近提交选择；'
-            '401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号重试。旧task群卡仅在用户明确要求时share本人可分享引用。'
-            '仅当find为空或遇到明确HTTP 401（verification_status=rejected）时才request；个人来源绑定URL时默认owner跨任务同站点复用，无URL为task，群新卡默认group本群共享。'
-            'request已指定basic/bearer等方案时保存后可直接交web_fetch；collected可直接把credential_ref交给前台同步run_command（读取MY_AGENT_CREDENTIAL_FILE）或受控浏览器fill(credential_ref,field)，也可先configure（login支持auth_config.body_encoding=json|form）后交web_fetch。job_id仅绑定已有本人监控。'),
+            '被拒请按提示修正参数，勿擅自省略 url 或 access_scope，改范围先告知用户。'
+            '已有credential_ref用status查安全状态。find按真实URL同源查找，复用非空的selected_credential_ref。空匹配不证明旧引用未填写。'
+            '群、个人私聊和本机各有独立凭据池，成员可复用同空间凭据。个人有url默认owner跨任务复用，无url为task。群默认group，旧task卡仅按本人明确要求share。'
+            'web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。'
+            '无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。已有认证可交web_fetch。collected交web_fetch前先configure（login支持auth_config.body_encoding=json|form），也可直接用于前台同步run_command或浏览器fill。job_id仅绑定本人已有监控。'),
             input_schema={'type':'object','properties':{'url':{'type':'string','description':'find须提供真实目标URL，按同origin发现；不得编造占位URL代查已有引用，已有ref用status。'}, 'authentication':{'type':'string','enum':['collected','basic','bearer','header','login','signature'],'description':'认证注入方案枚举：collected安全保存原始秘密字段（可直接传给run_command的credential_ref、browser-lite的fill(credential_ref,field)，或configure后再交web_fetch）；basic/bearer/header/login/signature由宿主向同origin请求注入秘密。'},
             'collection_mode':{'type':'string','enum':['username_password','password'], 'description':'常规账号密码或仅密码使用本项；宿主自动生成相应秘密字段，以及缺失的目标链接、可选名称和备注。'},'header_name':{'type':'string','description':'HTTP认证请求头名称（默认Authorization；如authentication=header时可填X-API-Key等单行头名）。'},'job_id':{'type':'string','description':'可选。绑定当前请求者名下已存在定时监控任务的精确job_id。'},
             'fields':{'type':'array','description':'需要自定义秘密字段时才传；常规账号密码优先使用collection_mode。目标链接、可选名称和备注由宿主表单提供，不要在此重复声明。', 'items':{'type':'object','properties':{'name':{'type':'string','description':'自定义秘密输入项的稳定字段键名（单行机器标识符，如api_key，严禁填入秘密值）。'},'label':{'type':'string','description':'安全输入卡向用户展示的可读字段标题（如API密钥）。'}},'required':['name','label'],'additionalProperties':False}},
-            'auth_config':{'type':'object','properties':{'body_encoding':{'type':'string','enum':['json','form'],'default':'json','description':'仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。'}},'description':'可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。'},'ttl_seconds':{'type':'integer','anyOf':[{'const':0},{'minimum':60,'maximum':31536000}], 'description':'保存后有效秒数；0持续复用直到认证拒绝或撤销，缺省使用能力配置（默认0）。不改变卡片填写期限。'},
+            'auth_config':{'type':'object','properties':{'body_encoding':{'type':'string','enum':['json','form'],'default':'json','description':'仅authentication=login时可选：登录请求体编码，json（默认application/json）或form（application/x-www-form-urlencoded）。'}},'description':'可选。与authentication配套的非秘密结构化认证参数对象（如login所需的同源url、body_fields、可选body_encoding=json|form、cookies/token_path，或signature配置；严禁填入明文密码或密钥）。'},'ttl_seconds':{
+                # 上下限单列，超界时由通用校验器指出具体边界。区间内仍只允许 0 或至少 60 秒。
+                'type':'integer','minimum':0,'maximum':31536000,'anyOf':[{'maximum':0},{'minimum':60}],
+                'description':'保存后有效秒数为 0 或 60 到 31536000 的整数。0 持续复用到认证拒绝或撤销。个人长期使用请保留 url 和 access_scope=owner，省略 ttl_seconds。不改变填写期限。'},
             'operation':{'type':'string','enum':['request','status','update','configure','revoke','list','find','share'],'description':'凭据操作枚举：request发安全输入卡（缺省默认）、find按真实URL同origin查找可用引用、list列已授权引用、status查credential_ref状态、configure为已存引用绑定认证方案、update更新原引用、share共享本人旧群卡、revoke撤销引用。'},'credential_ref':{'type':'string','description':'宿主返回的不透明引用，不是账号、密码或其它内容；查询原卡保存状态用status。find不能携带本字段。'},
             'credential_name':{'type':'string','description':'find可选名称筛选；名称只是查找元数据，不能扩大权限。'},
             'alias':{'type':'string','pattern':'^[a-z0-9][a-z0-9._-]{0,63}$','description':'request/update可选系统别名（如ops-log-portal），任务可用credential_target按别名复用本空间凭据。'},
@@ -67,7 +68,7 @@ class RequestCredentialsTool(BaseTool):
             hints=ToolModelHints(category='orchestration',
                 use_cases=('明确要新的账号密码、输入卡或安全表单时，用request申请宿主安全输入卡；默认仅收集可不传URL，发卡不访问网站，无须先找模板或历史。',
                     '已有引用查保存状态用status；find仅用于真实URL同origin发现，空匹配不能推断原引用未填写。',
-                    'web_fetch会自动携带本空间同origin凭据；run_command/scripts run用credential_target指定系统URL或alias；需要显式引用时find目标URL，selected_credential_ref非空直接复用，无需发新卡；仅空间无该系统凭据或明确HTTP 401（rejected）才request。',
+                    'web_fetch会自动携带本空间同origin凭据；run_command用credential_target，scripts run用credentials指定系统URL或alias；需要显式引用时find目标URL，selected_credential_ref非空直接复用，无需发新卡；仅空间无该系统凭据或明确HTTP 401（rejected）才request。',
                     'HTTP表单登录站可在configure(authentication=login)时传auth_config.body_encoding=form；网页JS加密站或自定义脚本直接携同卡credential_ref走browser-lite.fill或run_command。',
                     '旧task群卡不会自动共享；用户明确要求共享本人旧群卡时才share，再find，无须重新填写；新增或换账号仍明确request。',
                     '401被拒后由本空间成员发新卡轮换（同人新卡自动替换旧卡）；403/不可达不判密码错误，不自动换账号重试。'),
@@ -114,12 +115,14 @@ class RequestCredentialsTool(BaseTool):
                 'verification_status':row.get('verification_status','unverified'), 'replaces_ref':row.get('replaces_ref',''),
                 'request_delivery': _request_delivery(row), 'access_scope': row.get('access_scope', 'task'),
                 'alias': row.get('alias', '')}
+            if result['access_scope'] == 'task':
+                result['scope_notice'] = '仅限本次会话，监控和后续任务不能按系统复用。长期使用请提供系统 url 重新申请。'
             envelope = {'credential': result}
             if row['status'] == 'pending':
                 result['status'] = 'waiting_input'
                 envelope['input_dependency'] = {'input_id': row['input_id'], 'status': 'waiting_input', 'expires_at': row['expires_at'], 'verification_status':row.get('verification_status','unverified'), 'replaces_ref':row.get('replaces_ref','')}
                 envelope['input_dependency']['request_delivery'] = result['request_delivery']
-            return ToolHandlerOutcome('request_credentials', True, json.dumps(result), result_envelope=envelope)
+            return ToolHandlerOutcome('request_credentials', True, json.dumps(result, ensure_ascii=False), result_envelope=envelope)
         except ToolApprovalScopeUnavailable:
             return _credential_error('CREDENTIAL_TASK_NOT_ACTIVE', '当前任务执行范围不可用，未发送凭据卡，请从原会话重新发起。',
                 stage='execution_scope', effect_outcome='not_started')

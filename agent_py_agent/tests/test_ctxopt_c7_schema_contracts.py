@@ -36,6 +36,7 @@ from agent_py_agent.tests.ctxopt_c7_contract_snapshot import (
 # UWave 明确扩展 audit_records 的请求/消息链/工具遥测与分页字段；冻结扩展后的完整合同。
 # M01 review: remember adds only the optional top-level list cursor string (Wave-1 S4 OL-10, f3651653e).
 # M01 review: request_credentials adds optional auth_config.body_encoding json|form plus description text (FC1, fa2e6ebf8).
+# 发卡有效期仍只接受 0 或 60 到 31536000，数值边界单列以保留超界提示。
 # R3-1 空间凭据池：request_credentials 只新增可选 alias(系统别名)/expiry_warning_seconds，credential_name 说明去掉“本人优先”；其余结构零改。
 _SCHEMA_HASHES = {
     **_SCHEMA_HASHES,
@@ -46,19 +47,20 @@ _SCHEMA_HASHES = {
     'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
     # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
     'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
-    'request_credentials': '7f22e1744ba665ecb3cd656e0e1298b889b88f8c18d8fcdb8761a8eb6d5018cb',
+    'request_credentials': '9efdd567efc357ab2a7a23340b3a5606ec449dba2376abf2a077c9e7934dc388',
     'update_goal': '390f15d94028bcccbf55e1a7532acc3ad803090bcdd2081f3ba5f259150ed680',
     'package_build': '0272c8997985e250c437530980369f6621b3c412b25e99ed688d46e40c7a209a',
 }
 # M01 review: request_credentials routes collected refs to run_command/browser-lite fill or configure+web_fetch (FC1).
 # R3-1 空间凭据池：说明改为一空间一池、web_fetch 自动匹配、credential_target/credential_targets 与 401/403/不可达分类。
 # 12-11 最小化公民：skill_search 描述移除 workflow，改为 skill、script 和 capability_package。
+# 凭据卡说明保留登录编码、复用与确认合同，补充禁止静默缩小使用范围的提示。
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
     'skill_search': '0231a850bb9f382aeb8a288f22db59da46c236a7fa0b91cc87148596cf538547',
     'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
     'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
-    'request_credentials': 'a65d274d029210c7efd16719deaeffaa302682027858472be5673f7716a28e0f',
+    'request_credentials': '59f5069852b823aac89e6527934a5941aa5679bab8dbc88706ff7c4b995d53b4',
     'audit_records': '7840cb38479495190236671b35db4a09bf8e45b1cf7f50521baef2136b58a0c9',
 }
 
