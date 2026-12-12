@@ -31,11 +31,6 @@ def dict_items(value: object) -> tuple[dict[str, Any], ...]:
     return tuple(dict(item) for item in value if isinstance(item, dict))
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read tolerant JSONL rows; malformed rows do not drop the whole ledger."""
-    return read_jsonl_report(path, context="collaboration.jsonl").rows
-
-
 def read_jsonl_report(path: Path, *, context: str) -> JsonlReadReport:
     """Read JSONL rows and report dirty rows without hiding valid rows."""
     try:

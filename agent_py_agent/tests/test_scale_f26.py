@@ -181,7 +181,7 @@ def test_roster_source_removal_keeps_historical_identity_and_open_responsibility
     path.write_text(json.dumps({"a": {"agent_id": "a", "status": "available", "role": "reappeared"}}))
     capabilities, error = store.agent_capabilities_report()
     assert error is None and capabilities[0].role == "reappeared"
-    assert [item.agent_id for item in store.match_agents()] == ["a"]
+    assert [item.agent_id for item in store.match_agents_report()[0]] == ["a"]
 
 
 # LLM: pytest 流解析回归；用固定小块输入验证完整数字边界，不改变解析契约。
@@ -340,8 +340,8 @@ def test_native_agent_upsert_failure_rolls_back_identity_active_and_features(tmp
         store.register_agent(AgentCapability(agent_id="native", role="changed", capabilities=("new",)))
     rows, error = store.agent_capabilities_report()
     assert error is None and rows == [original]
-    assert store.match_agents(required_capabilities=["old"]) == [original]
-    assert not store.match_agents(required_capabilities=["new"])
+    assert store.match_agents_report(required_capabilities=["old"])[0] == [original]
+    assert not store.match_agents_report(required_capabilities=["new"])[0]
 
 
 # LLM: pytest 迁移重启回归；保留临时检查点，native 行优先规则不能被旧来源覆盖。
@@ -553,13 +553,13 @@ def test_deleted_legacy_source_retires_only_legacy_active_projection(tmp_path, r
     store = CollaborationStore(root)
     native = AgentCapability(agent_id="native", capabilities=("research",))
     store.register_agent(native)
-    assert {row.agent_id for row in store.match_agents(required_capabilities=["research"])} == {"legacy", "native"}
+    assert {row.agent_id for row in store.match_agents_report(required_capabilities=["research"])[0]} == {"legacy", "native"}
     case = store.open_case({"thread_id": "thread"})
     request = store.request_collaboration({"case_id": case.case_id, "target_agent_ids": ["legacy"]})
     path.unlink()
     if restart:
         store = CollaborationStore(root)
-    assert [row.agent_id for row in store.match_agents(required_capabilities=["research"])] == ["native"]
+    assert [row.agent_id for row in store.match_agents_report(required_capabilities=["research"])[0]] == ["native"]
     rows, error = store.agent_capabilities_report()
     assert error is None and {row.agent_id for row in rows} == {"legacy", "native"}
     assert [row["request_id"] for row in store.pending_requests_for_agent(agent_id="legacy")] == [request.request_id]

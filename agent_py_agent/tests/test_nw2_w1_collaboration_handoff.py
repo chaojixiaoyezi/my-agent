@@ -1283,7 +1283,7 @@ def test_nw2r2_p1_01_missing_inbox_returns_empty_with_zero_errors(
     adapter = ExternalMailboxAdapter(allowed_roots=[coord_root], max_file_bytes=262144)
 
     assert not layout.actor_inbox_path.exists()
-    msgs, quarantined = adapter.read_actor_messages(layout)
+    msgs, quarantined, _ = adapter._read_actor_batch(layout, {})
     assert msgs == []
     assert quarantined == []
 
@@ -1296,7 +1296,7 @@ def test_nw2r2_p1_01_missing_inbox_returns_empty_with_zero_errors(
 
     # Dangling symlink must still be rejected as SYMLINK_FORBIDDEN rather than treated as missing.
     os.symlink(str(tmp_path / "missing_target.jsonl"), str(layout.actor_inbox_path))
-    sym_msgs, sym_quarantined = adapter.read_actor_messages(layout)
+    sym_msgs, sym_quarantined, _ = adapter._read_actor_batch(layout, {})
     assert sym_msgs == []
     assert len(sym_quarantined) == 1
     assert sym_quarantined[0]["error_code"] == "SYMLINK_FORBIDDEN"

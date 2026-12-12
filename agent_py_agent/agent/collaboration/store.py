@@ -23,7 +23,6 @@ from typing import Any
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
-    write_private_jsonl_records,
 )
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
 from ..common.opaque_id import validate_opaque_id
@@ -374,10 +373,6 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
         report = read_jsonl_report(self._evidence_path(case_id), context="collaboration.evidence.read")
         return [EvidencePacket.from_dict(row) for row in report.rows], report.load_errors
 
-    def case_participants(self, case_id: str) -> list[CaseParticipant]:
-        participants, _load_errors = self.case_participants_report(case_id)
-        return participants
-
     def case_participants_report(self, case_id: str) -> tuple[list[CaseParticipant], list[dict[str, Any]]]:
         report = read_jsonl_report(self._participants_path(case_id), context="collaboration.participants.read")
         return [CaseParticipant.from_dict(row) for row in report.rows], report.load_errors
@@ -429,20 +424,6 @@ class CollaborationCapabilityStore(CollaborationEvidenceStore):
 
     def agent_identity_keys(self, values: object = ()) -> set[str]:
         return agent_identity_keys(values)
-
-    def match_agents(
-        self,
-        *,
-        required_capabilities: list[str] | tuple[str, ...] | None = None,
-        exclude_agent_id: str = "",
-        limit: int = 20,
-    ) -> list[AgentCapability]:
-        matches, _load_error = self.match_agents_report(
-            required_capabilities=required_capabilities,
-            exclude_agent_id=exclude_agent_id,
-            limit=limit,
-        )
-        return matches
 
     # LLM: 有限候选只读独立活跃投影，精确能力/排除/排序及 limit<=0 合同保持，错误不吞成健康无匹配。
     # 函数用途: 不加载整份历史名册地挑选协作候选。
@@ -709,10 +690,6 @@ class CollaborationRequestStore(CollaborationCaseStore):
             if request.request_id:
                 requests[request.request_id] = request
         return list(requests.values()), report.load_errors
-
-    def case_request_history(self, case_id: str) -> list[CollaborationRequest]:
-        requests, _load_errors = self.case_request_history_report(case_id)
-        return requests
 
     def case_request_history_report(self, case_id: str) -> tuple[list[CollaborationRequest], list[dict[str, Any]]]:
         report = read_jsonl_report(self._requests_path(case_id), context="collaboration.requests.read")
@@ -1296,16 +1273,6 @@ class CollaborationStore(CollaborationPendingRequestStore):
         else:
             published = [item]
         self.history_index.publish_handoffs(item.case_id, file_signature(path), published, replace_case=rebuild)
-
-    def rewrite_case_handoff_items(self, case_id: str, items: list[HandoffBoardItem]) -> None:
-        path = self._handoff_items_path(case_id)
-        self.history_index.mark_handoff_dirty(case_id)
-        if not items:
-            path.unlink(missing_ok=True)
-        else:
-            ensure_private_dir(self.handoff_items_dir)
-            write_private_jsonl_records(path, [item.to_dict() for item in items], sort_keys=True)
-        self.history_index.publish_handoffs(case_id, file_signature(path), items, replace_case=True)
 
     # LLM: 读 case 的交接项快照；同 item_id 只保留最后一条，保持插入次序。
     #   若存在结构化 I/O 读取故障（category == "io"）则直接上抛 OSError，避免把不可读账本误判为空。
