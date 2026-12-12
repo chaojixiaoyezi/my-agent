@@ -563,10 +563,6 @@ def _safe_asset_id(value):
 # 描述旁路文件所在的调度根子目录名。
 DESCRIPTION_DIR_NAME = 'descriptions'
 _SIDECAR_SCHEMA = 'scheduler_monitor_description.v1'
-RETIRED_WORKFLOW_CODE = 'SCHEDULER_WORKFLOW_RETIRED'
-RETIRED_WORKFLOW_MESSAGE = '旧工作流引擎已退役，未执行。可以帮你用固定脚本和一段说明重建监控。'
-
-
 def retired_workflow(job):
     """同一判断用于可变记录和调度器冻结快照。只识别结构化引用，忽略已删除规则的残留。"""
     def references(items):

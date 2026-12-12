@@ -80,7 +80,8 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
         from .precheck import admit_prechecked_work
 
         request = _run_request(kwargs)
-        from .monitor_state import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE, retired_workflow
+        from .monitor_state import retired_workflow
+        from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE
         if retired_workflow(claim.run):
             def retire():
                 close_unstarted_task(service, claim.run, now=now)

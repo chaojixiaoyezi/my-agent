@@ -19,7 +19,7 @@ from ..conversation.execution_threads import (
 )
 from ..conversation.host_actor import HostActorError, HostChannelActor, resolve_host_actor
 from ..runtime_errors import DataCorruptionError
-from .schedule import ScheduleValidationError
+from .schedule import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE, ScheduleValidationError
 
 EXECUTION_DEFAULTS = {"mode": "followup", "model_policy": "inherit", "profile_id": ""}
 
@@ -213,7 +213,6 @@ def resolve_execution_target(agent, value, *, runtime=None, historical=False):
     if target is None:
         return None, None
     if target['kind'] != 'script':
-        from .monitor_state import RETIRED_WORKFLOW_CODE, RETIRED_WORKFLOW_MESSAGE
         raise ExecutionTargetError(RETIRED_WORKFLOW_MESSAGE, error_code=RETIRED_WORKFLOW_CODE, reason='workflow_retired')
     name = 'scripts'
     runtime = runtime or agent.tools.runtime_snapshot(allowed_tools=[name]).runtime(name)

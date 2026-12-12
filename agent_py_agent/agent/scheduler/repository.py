@@ -94,8 +94,6 @@ from .history_index import (
 )
 from .monitor_attention import normalize_notice_policy, record_pickup, update_attention_due
 from .monitor_state import (
-    RETIRED_WORKFLOW_CODE,
-    RETIRED_WORKFLOW_MESSAGE,
     adapt_definition_generations,
     close_batch,
     covers_queued_intervals,
@@ -113,6 +111,8 @@ from .policy import ADOPTION_TRIGGER, apply_run_policy, normalize_policy
 from .postcheck import normalize_postcheck
 from .run_preparation import SchedulerRunPreparation
 from .schedule import (
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
     ScheduleValidationError,
     compute_next_run,
     default_misfire_grace_seconds,

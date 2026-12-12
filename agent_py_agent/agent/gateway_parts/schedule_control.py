@@ -10,8 +10,6 @@ from zoneinfo import ZoneInfo
 
 from ..conversation.control_commands import ConversationControlResult
 from ..scheduler.monitor_state import (
-    RETIRED_WORKFLOW_CODE,
-    RETIRED_WORKFLOW_MESSAGE,
     retired_workflow,
 )
 from ..scheduler.repository import (
@@ -19,7 +17,12 @@ from ..scheduler.repository import (
     SchedulerStateError,
     require_current_monitor,
 )
-from ..scheduler.schedule import ScheduleValidationError, _canonical_zone_name
+from ..scheduler.schedule import (
+    RETIRED_WORKFLOW_CODE,
+    RETIRED_WORKFLOW_MESSAGE,
+    ScheduleValidationError,
+    _canonical_zone_name,
+)
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import OwnerIdentity
 from .schedule_diagnostics import ScheduleOwnerChanged, schedule_arguments, schedule_failure

@@ -18,12 +18,10 @@ from ..runtime_db.run_cancellation import (
     RuntimeCancellationTarget,
     cancel_runtime_run,
 )
-from ..scheduler.monitor_attention import round_workflow_run_id
 from ..scheduler.watchdog import (
     EVIDENCE_DB_WAIT_SECONDS,
     EVIDENCE_LIMIT_COUNT,
     HARD_CAP_SECONDS,
-    LEGACY_HEADER_MAX_BYTES,
     STALL_WINDOW_SECONDS,
 )
 from ..subagents.cancellation import (
@@ -145,12 +143,6 @@ class PartialEvidence(ValueError):
     """截断、来源换代或无法核验时只推迟复核。"""
 
 
-class WorkflowPinScanPending(PartialEvidence):
-    def __init__(self, cursor):
-        super().__init__('workflow_pin_scan_pending')
-        self.cursor = cursor
-
-
 @dataclass(frozen=True)
 class RoundEvidence:
     cursor: tuple
@@ -180,22 +172,11 @@ def _stamp(path):
     return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _record_workflow_id(workflow_ids, value):
-    from ..workflows.models import safe_path_part
-
-    if value is not None:
-        try:
-            workflow_ids.add(safe_path_part(value))
-        except ValueError as exc:
-            raise PartialEvidence('workflow_receipt_incomplete') from exc
-
-
 def round_runtime_facts(agent, run, children):
     owner = agent.subagents.runtime_db
     runtime = RuntimeRepository(owner.db_path, read_only=True, existing_only=True)
     cursor, last, effects, visited = [], 0., False, 0
     seen = set()
-    workflow_ids = set()
     approval_pending = False
     target = run.get('target_start') or {}
     readonly_op = target.get('operation') if (target.get('phase') == 'started' and
@@ -218,19 +199,11 @@ def round_runtime_facts(agent, run, children):
             for key, business_id, status in agents:
                 seen.add(business_id)
                 # 只读 handler 不进操作账；EXECUTING 前原事务已持久记录 handler_started_at。
-                operations = _bounded(conn.execute('''SELECT operation_type,handler_started_at,status,updated_at,
-                    CASE WHEN operation_type='workflows' THEN CASE
-                        WHEN length(CAST(outcome_json AS BLOB)) > ? THEN -1
-                        WHEN NOT json_valid(outcome_json) THEN -1
-                        WHEN json_extract(outcome_json,'$.result.redacted_input.action') IN ('run','workflows.run')
-                         AND json_extract(outcome_json,'$.result.result_envelope.workflow_run_id') IS NOT NULL
-                        THEN json_extract(outcome_json,'$.result.result_envelope.workflow_run_id')
-                        WHEN json_type(outcome_json,'$.result.externalized') IS NOT NULL THEN -1 END END
+                operations = _bounded(conn.execute('''SELECT operation_type,handler_started_at,status,updated_at
                     FROM tool_operations WHERE agent_run_id=? LIMIT ?''',
-                    (LEGACY_HEADER_MAX_BYTES, key, EVIDENCE_LIMIT_COUNT + 1)))
+                    (key, EVIDENCE_LIMIT_COUNT + 1)))
                 visited += len(operations)
-                for op, started, state, updated, workflow_id in operations:
-                    _record_workflow_id(workflow_ids, workflow_id)
+                for op, started, state, updated in operations:
                     effects |= (bool(started) or state == 'UNKNOWN') and (not readonly_op or op != readonly_op)
                     cursor.extend((op, state, updated))
                 # 存量 tombstone 或回收的操作不能被空查询抹掉。高水位由原 attempt 保存。
@@ -250,18 +223,13 @@ def round_runtime_facts(agent, run, children):
         conn.execute('BEGIN')
         business_runs = dict.fromkeys((run['run_id'], *(child.id for child in children), *sorted(i for i in seen if i)))
         for key in _bounded(business_runs):
-            ops = _bounded(conn.execute('''SELECT tool,status,updated_at,
-                CASE WHEN tool='workflows' THEN CASE
-                    WHEN length(CAST(result_json AS BLOB)) > ? THEN -1
-                    WHEN json_extract(result_json,'$.redacted_input.action') IN ('run','workflows.run')
-                    THEN json_extract(result_json,'$.result_envelope.workflow_run_id') END END
+            ops = _bounded(conn.execute('''SELECT tool,status,updated_at
                 FROM tool_operations WHERE owner_id=? AND run_id=? LIMIT ?''',
-                (LEGACY_HEADER_MAX_BYTES, agent.home_paths.owner_id, key, EVIDENCE_LIMIT_COUNT + 1)))
+                (agent.home_paths.owner_id, key, EVIDENCE_LIMIT_COUNT + 1)))
             visited += len(ops)
             if visited > EVIDENCE_LIMIT_COUNT:
                 raise PartialEvidence('tool_operations_page_incomplete')
-            for op, state, updated, workflow_id in ops:
-                _record_workflow_id(workflow_ids, workflow_id)
+            for op, state, updated in ops:
                 effects |= not readonly_op or key != run['run_id'] or op != readonly_op
                 cursor.extend((op, state, updated))
         gate = conn.execute('SELECT created_at,updated_at,status FROM runtime_gate_ledger WHERE task_id=? '
@@ -272,7 +240,7 @@ def round_runtime_facts(agent, run, children):
             cursor.extend(gate)
             approval_pending = gate[2] == 'approval_required'
     effects |= bool(run.get('active_effects') or run.get('effect_receipts'))
-    return cursor, last, effects, visited, approval_pending, workflow_ids
+    return cursor, last, effects, visited, approval_pending
 
 
 def _wakes(agent, run, children):
@@ -333,84 +301,6 @@ def target_effects_possible(run):
         target.get('effects') == 'read_only' and target.get('epoch') == run.get('claim_epoch'))
 
 
-def round_workflow_head(agent, run, workflow_ids=()):
-    from ..workflows.run_store import WorkflowRunStore
-
-    workflows = WorkflowRunStore(agent.home_paths.owner_home_dir)
-
-    def read(key):
-        try:
-            with workflows._publication_reader(key, timeout=EVIDENCE_DB_WAIT_SECONDS) as conn:
-                head = workflows._published_header(conn, key, include_extras=False, max_bytes=LEGACY_HEADER_MAX_BYTES)
-            if head is None:
-                head = workflows._read_legacy(key, 'run.json', max_bytes=LEGACY_HEADER_MAX_BYTES)
-        except FileNotFoundError:
-            return None
-        if head is not None and head.get('workflow_run_id') != key:
-            raise PartialEvidence('workflow_identity_changed')
-        return head
-
-    # 重领沿同一调度身份从新到旧找已有 pin。独立的工具回执仍分别核对，不复活旧 pin。
-    epoch = max(1, int(run.get('claim_epoch') or 1))
-    action = run.get('tool') or {}
-    expected_workflow = (action.get('arguments') or {}).get('workflow_id') if action.get('name') == 'workflows' else None
-    independent = set(workflow_ids)
-    before, newest = epoch, ''
-    heads = {}
-    if epoch > EVIDENCE_LIMIT_COUNT:
-        current = round_workflow_run_id(run['run_id'], epoch)
-        stamp = list(_stamp(workflows.run_dir(current).parent))
-        identity = [epoch, sorted(workflow_ids), stamp]
-        saved = (run.get('watchdog') or {}).get('workflow_pin_scan') or {}
-        if saved.get('identity') == identity:
-            before, newest = saved['before'], saved['newest']
-            independent = set(saved['independent'])
-            # 领取代次的目录可能早于运行头创建，目录内发布不会更新父目录时间。
-            head = read(current)
-            if head is not None and (not expected_workflow or head.get('workflow_id') == expected_workflow):
-                newest = current
-                heads[current] = head
-    low = max(0, before - EVIDENCE_LIMIT_COUNT)
-    for candidate in range(before, low, -1):
-        key = round_workflow_run_id(run['run_id'], candidate)
-        if not newest:
-            head = read(key)
-            if head is not None and (not expected_workflow or head.get('workflow_id') == expected_workflow):
-                newest = key
-                heads[key] = head
-            elif head is None and key in independent:
-                raise PartialEvidence('workflow_head_missing')
-        independent.discard(key)
-        if newest and not independent:
-            break
-    else:
-        if low:
-            raise WorkflowPinScanPending({'identity': identity, 'before': low, 'newest': newest,
-                                         'independent': sorted(independent)})
-    if newest:
-        independent.add(newest)
-    elif action.get('name') == 'workflows' and isinstance(recorded := run.get('structured_result'), dict):
-        hint = recorded.get('workflow_run_id')
-        if isinstance(hint, str) and hint:
-            try:
-                workflows.run_dir(hint)
-            except ValueError:
-                pass
-            else:
-                head = read(hint)
-                if head is not None and (not expected_workflow or head.get('workflow_id') == expected_workflow):
-                    independent.add(hint)
-                    heads[hint] = head
-    waiting, cursor = False, []
-    for key in sorted(independent):
-        head = heads.get(key) or read(key)
-        if head is None:
-            raise PartialEvidence('workflow_head_missing')
-        waiting |= head['status'] in ('waiting_for_agent', 'paused_for_resume', 'paused', 'waiting_for_input')
-        cursor.extend((key, head['status'], head.get('updated_at')))
-    return waiting, cursor
-
-
 def observe_round(agent, run, scope):
     from .agent_tool_approval import list_pending_agent_tool_approvals_report
 
@@ -429,7 +319,7 @@ def observe_round(agent, run, scope):
             raise PartialEvidence('claim_identity_unknown')
         claim_id = claim['claim_id']
     children = _bounded(agent.subagent_runs_for_request(run['run_id'], limit=EVIDENCE_LIMIT_COUNT + 1))
-    cursor, last, effects, visited, approval_pending, workflow_ids = round_runtime_facts(agent, run, children)
+    cursor, last, effects, visited, approval_pending = round_runtime_facts(agent, run, children)
     approvals, complete = list_pending_agent_tool_approvals_report(agent, root_task_id=run['run_id'],
         deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS, scan_limit=EVIDENCE_LIMIT_COUNT)
     if not approvals and not complete:
@@ -456,9 +346,6 @@ def observe_round(agent, run, scope):
     effects |= process_effect
     cursor.extend(growth)
     live |= process_live
-    workflow_wait, workflow_cursor = round_workflow_head(agent, run, workflow_ids)
-    wait |= workflow_wait
-    cursor.extend(workflow_cursor)
     effects |= target_effects_possible(run) or run.get('delivery_status') in ('sent', 'pending')
     from .background_transcript import peek_background_transcript_stamp
     stream = peek_background_transcript_stamp(agent, run['thread_id'], task_id=run['run_id'])
