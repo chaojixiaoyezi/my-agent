@@ -10,12 +10,7 @@ from __future__ import annotations
 import json
 
 from ...common.value_parsing import text_or_sequence_strings
-from ..coverage_records import coverage_records_from_payload
-from ..models import SubAgentParsedOutput
 from ..reports import ParentPlannerParsedOutput
-from .artifacts import artifact_items_from_payload
-from .evidence_refs import evidence_packets_with_top_level_refs
-from .partial import extract_partial_subagent_result_text
 from .values import (
     _dict_list as _dict_list,
 )
@@ -31,38 +26,6 @@ from .values import (
 from .values import (
     _string_dict as _string_dict,
 )
-
-
-def parse_subagent_runner_output(text: str) -> SubAgentParsedOutput:
-    """解析 runner 模型回复中的结构化结果块。"""
-
-    marker_start = "[SUBAGENT_RESULT]"
-    marker_end = "[/SUBAGENT_RESULT]"
-    candidates = _extract_subagent_result_blocks(text, marker_start, marker_end, allow_partial=True)
-    if not candidates:
-        if marker_start in text:
-            return SubAgentParsedOutput(
-                found=True,
-                ok=False,
-                parse_error="缺少 [/SUBAGENT_RESULT] 结束标记。",
-            )
-        return SubAgentParsedOutput(found=False, ok=False)
-
-    parse_errors = []
-    for raw in reversed(candidates):
-        payload, error = _parse_runner_json_payload(raw)
-        if error:
-            parse_errors.append(error)
-            continue
-        return _parsed_output_from_payload(payload)
-
-    if parse_errors:
-        return SubAgentParsedOutput(
-            found=True,
-            ok=False,
-            parse_error=parse_errors[0],
-        )
-    return SubAgentParsedOutput(found=True, ok=False, parse_error="未找到可解析的结构化结果。")
 
 
 def parse_parent_planner_output(text: str) -> ParentPlannerParsedOutput:
@@ -101,10 +64,8 @@ def _extract_subagent_result_blocks(
     text: str,
     marker_start: str,
     marker_end: str,
-    *,
-    allow_partial: bool = False,
 ) -> list[str]:
-    """提取所有成对的 runner 结果块，允许正文里先提到协议标记。"""
+    """提取父代理规划结果块，允许正文里先提到协议标记。"""
 
     blocks = []
     offset = 0
@@ -115,35 +76,12 @@ def _extract_subagent_result_blocks(
         body_start = start + len(marker_start)
         end = text.find(marker_end, body_start)
         if end == -1:
-            return _blocks_with_open_result_candidate(blocks, text[body_start:], allow_partial=allow_partial)
+            candidate = _extract_direct_json_object_text(text[body_start:].strip())
+            if candidate:
+                blocks.append(candidate)
+            return blocks
         blocks.append(text[body_start:end].strip())
         offset = end + len(marker_end)
-
-
-def _blocks_with_open_result_candidate(
-    blocks: list[str],
-    section: str,
-    *,
-    allow_partial: bool = False,
-) -> list[str]:
-    """Append an unclosed result candidate when recovery is safe."""
-
-    open_candidate = _extract_open_result_block_candidate(section, allow_partial=allow_partial)
-    if not open_candidate:
-        return blocks
-    return [*blocks, open_candidate]
-
-
-def _extract_open_result_block_candidate(section: str, *, allow_partial: bool = False) -> str:
-    """从未闭合的结果块里提取完整 JSON 候选。"""
-
-    stripped = section.strip()
-    if not stripped:
-        return ""
-    direct = _extract_direct_json_object_text(stripped)
-    if direct or not allow_partial:
-        return direct
-    return extract_partial_subagent_result_text(stripped)
 
 
 def _json_candidate_text(text: str) -> str:
@@ -194,37 +132,6 @@ def _parsed_parent_planner_from_payload(payload: dict[str, object]) -> ParentPla
     )
 
 
-def _parsed_output_from_payload(payload: dict[str, object]) -> SubAgentParsedOutput:
-    """把已解析 JSON payload 转成标准结果对象。"""
-
-    evidence_packets = evidence_packets_with_top_level_refs(payload)
-    return SubAgentParsedOutput(
-        found=True,
-        ok=True,
-        status=str(payload.get("status", "") or ""),
-        summary=str(payload.get("summary", "") or ""),
-        blocked_reason=str(payload.get("blocked_reason", "") or ""),
-        failure_type=str(payload.get("failure_type", "") or ""),
-        used_skills=text_or_sequence_strings(payload.get("used_skills", [])),
-        used_tools=text_or_sequence_strings(payload.get("used_tools", [])),
-        evidence=_dict_list(payload.get("evidence", [])),
-        evidence_packets=evidence_packets,
-        findings=_dict_list(payload.get("findings", [])),
-        coverage_records=coverage_records_from_payload(payload),
-        capability_requests=capability_requests_from_payload(payload),
-        artifacts=artifact_items_from_payload(payload),
-        tests=_dict_list(payload.get("tests", [])),
-        patches=_dict_list(payload.get("patches", [])),
-        lessons=text_or_sequence_strings(payload.get("lessons", [])),
-        next_actions=text_or_sequence_strings(payload.get("next_actions", [])),
-        raw_json=payload,
-    )
-
-
-def capability_requests_from_payload(payload: dict[str, object]) -> list[dict[str, object]]:
-    return _dict_list(payload.get("capability_requests", []))
-
-
 def _strip_json_fence(raw: str) -> str:
     """去掉可选的 Markdown JSON fence。"""
 
@@ -240,7 +147,7 @@ def _strip_json_fence(raw: str) -> str:
 
 
 def _parse_runner_json_payload(raw: str) -> tuple[dict[str, object], str]:
-    """从 runner 结果块里解析 JSON object。"""
+    """从规划结果块里解析 JSON object。"""
 
     stripped = _strip_json_fence(raw)
     candidates = [stripped]

@@ -5,18 +5,6 @@ from __future__ import annotations
 from ..common.value_parsing import text_or_sequence_strings
 
 
-# LLM: 从响应 payload 中提取结构化覆盖记录。
-# 函数用途: 解析 payload 中的 coverage 记录。
-def coverage_records_from_payload(payload: dict[str, object]) -> list[dict[str, object]]:
-    records = [
-        *normalize_coverage_records(payload.get("coverage_records")),
-        *normalize_coverage_records(payload.get("coverage")),
-    ]
-    top_level_coverer = _clean_id(payload.get("covered_by_run_id") or payload.get("covering_run_id"))
-    records.extend(_records_from_covered_ids(payload.get("covered_run_ids"), top_level_coverer))
-    return _dedupe_records(records)
-
-
 # LLM: 标准化覆盖记录列表，过滤无效字典。
 # 函数用途: 规范化覆盖记录结构。
 def normalize_coverage_records(value: object) -> list[dict[str, object]]:
@@ -79,23 +67,6 @@ def _coverage_record_from_item(item: dict[str, object]) -> dict[str, object]:
     return record
 
 
-# LLM: 批量从被覆盖的 ID 列表构建初始覆盖条目。
-# 函数用途: 根据 ID 列表批量生成覆盖条目。
-def _records_from_covered_ids(value: object, coverer: str) -> list[dict[str, object]]:
-    if not coverer:
-        return []
-    return [
-        {
-            "covered_run_id": covered,
-            "covered_by_run_id": coverer,
-            "reason": "",
-            "artifact_refs": [],
-            "evidence_refs": [],
-        }
-        for covered in text_or_sequence_strings(value)
-    ]
-
-
 # LLM: 提取任务对象字典属性，兼容 dict 和类对象。
 # 函数用途: 安全读取任务 attributes。
 def _attributes_dict(task: object) -> dict[str, object]:
@@ -125,11 +96,3 @@ def _dedupe_records(records: list[dict[str, object]]) -> list[dict[str, object]]
 # 函数用途: 去除空字符并转为纯净文本。
 def _clean_id(value: object) -> str:
     return str(value or "").strip()
-
-
-# LLM: 从任务属性中读取关联的需求标识列表。
-# 函数用途: 获取任务关联的需求 ID。
-def task_requirement_ids(task: object) -> list[str]:
-    attrs = _attributes_dict(task)
-    raw = attrs.get("requirement_ids") or attrs.get("requirement_id")
-    return text_or_sequence_strings(raw)

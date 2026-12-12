@@ -17,7 +17,6 @@ import pytest
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.subagents import parse_subagent_runner_output
 
 from .backends import (
     AcceptedSubagentBackend,
@@ -203,42 +202,6 @@ def test_subagent_runner_does_not_use_model_result_json_as_machine_authority():
         assert '"status": "BLOCKED"' in response
 
 
-def test_subagent_runner_parse_requires_explicit_pending_capability_request():
-    """LLM: Pending capability status without explicit requests should stay unfilled."""
-    text = """[SUBAGENT_RESULT]
-{
-  "status": "PENDING_CAPABILITY_REQUEST",
-  "summary": "需要申请 controlled_exec",
-  "pending_steps": [
-    {"action": "request_controlled_exec_grant", "status": "in_progress"},
-    {"action": "execute_pwd", "status": "pending"},
-    {"action": "execute_python3_large_output", "status": "pending"},
-    {"action": "execute_rm_sentinel", "status": "pending"}
-  ],
-  "capability_requests": []
-}
-[/SUBAGENT_RESULT]"""
-
-    parsed = parse_subagent_runner_output(text)
-
-    assert parsed.capability_requests == []
-
-
-def test_subagent_runner_parse_ignores_empty_pending_capability_request():
-    """空泛 PENDING_CAPABILITY_REQUEST 不应生成无工具/无命令的 capability request。"""
-    text = """[SUBAGENT_RESULT]
-{
-  "status": "PENDING_CAPABILITY_REQUEST",
-  "summary": "",
-  "capability_requests": []
-}
-[/SUBAGENT_RESULT]"""
-
-    parsed = parse_subagent_runner_output(text)
-
-    assert parsed.capability_requests == []
-
-
 def test_subagent_runner_enforces_write_boundary_at_tool_layer():
     """LLM: Verifies the tool layer blocks writes to configured dangerous roots."""
     with tempfile.TemporaryDirectory() as td:
@@ -412,72 +375,3 @@ def test_subagent_runner_does_not_override_coordinator_tool_limit_status():
         assert result.structured_output_ok
         assert result.status == "BLOCKED"
         assert loaded.status == "BLOCKED"
-
-
-def test_subagent_runner_parser_uses_last_parseable_fenced_block():
-    """LLM: Verifies the parser picks the last fenced JSON block inside [SUBAGENT_RESULT] tags."""
-    text = (
-        "模型先在说明里提到了协议标记。\n"
-        "- 输出 `[SUBAGENT_RESULT]` 标记。\n"
-        "- 输出 `[/SUBAGENT_RESULT]` 结束标记。\n\n"
-        "# [SUBAGENT_RESULT]\n"
-        "```json\n"
-        "{\n"
-        '  "status": "DONE",\n'
-        '  "summary": "真实 runner 输出里 JSON 被 Markdown fence 包住。",\n'
-        '  "used_tools": ["read_file"],\n'
-        '  "used_skills": [],\n'
-        '  "evidence": [{"kind": "read_file", "summary": "读取 SPEC.md", "ok": true}],\n'
-        '  "capability_requests": [],\n'
-        '  "artifacts": [],\n'
-        '  "tests": [{"name": "format", "command": "", "ok": true, "summary": "parsed"}],\n'
-        '  "patches": [],\n'
-        '  "lessons": [],\n'
-        '  "next_actions": [],\n'
-        '  "blocked_reason": "",\n'
-        '  "failure_type": ""\n'
-        "}\n"
-        "```\n"
-        "[/SUBAGENT_RESULT]\n"
-    )
-
-    parsed = parse_subagent_runner_output(text)
-
-    assert parsed.found
-    assert parsed.ok
-    assert parsed.status == "DONE"
-    assert parsed.summary == "真实 runner 输出里 JSON 被 Markdown fence 包住。"
-    assert parsed.used_tools == ["read_file"]
-    assert parsed.evidence[0]["summary"] == "读取 SPEC.md"
-    assert parsed.tests[0]["name"] == "format"
-
-
-def test_subagent_runner_parser_accepts_prefixed_json_block():
-    """LLM: Verifies the parser handles a 'json' prefix before the JSON block."""
-    text = (
-        "[SUBAGENT_RESULT]\n"
-        "json\n"
-        "{\n"
-        '  "status": "DONE",\n'
-        '  "summary": "模型在 JSON 前多写了语言标签。",\n'
-        '  "used_tools": [],\n'
-        '  "used_skills": [],\n'
-        '  "evidence": [{"kind": "note", "summary": "仍可解析", "ok": true}],\n'
-        '  "capability_requests": [],\n'
-        '  "artifacts": [],\n'
-        '  "tests": [],\n'
-        '  "patches": [],\n'
-        '  "lessons": [],\n'
-        '  "next_actions": [],\n'
-        '  "blocked_reason": "",\n'
-        '  "failure_type": ""\n'
-        "}\n"
-        "[/SUBAGENT_RESULT]"
-    )
-
-    parsed = parse_subagent_runner_output(text)
-
-    assert parsed.found
-    assert parsed.ok
-    assert parsed.summary == "模型在 JSON 前多写了语言标签。"
-    assert parsed.evidence[0]["summary"] == "仍可解析"

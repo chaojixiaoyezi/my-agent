@@ -22,7 +22,6 @@ from agent_py_agent.agent.subagents.models import (
     SubAgentParsedOutput,
     SubAgentTask,
 )
-from agent_py_agent.agent.subagents.parsing import parse_subagent_runner_output
 from agent_py_agent.agent.subagents.services.runner_result_service import (
     SubAgentRunnerResultService,
 )
@@ -218,18 +217,15 @@ def test_record_runner_result_does_not_treat_old_tool_wait_status_as_capability_
 def test_record_runner_result_requires_explicit_pending_capability_request(capability_manager, capability_task):
     """pending_steps 不会被系统猜成 capability request。"""
     capability_manager._tasks[capability_task.id] = capability_task
-    parsed = parse_subagent_runner_output("""[SUBAGENT_RESULT]
-{
-  "status": "PENDING_CAPABILITY_REQUEST",
-  "summary": "需要申请 controlled_exec",
-  "pending_steps": [
-    {"action": "request_controlled_exec_grant", "status": "in_progress"},
-    {"action": "execute_pwd", "status": "pending"},
-    {"action": "execute_python3_large_output", "status": "pending"},
-    {"action": "execute_rm_sentinel", "status": "pending"}
-  ]
-}
-[/SUBAGENT_RESULT]""")
+    parsed = SubAgentParsedOutput(
+        found=True, ok=True, status="PENDING_CAPABILITY_REQUEST", summary="需要申请 controlled_exec",
+        raw_json={"pending_steps": [
+            {"action": "request_controlled_exec_grant", "status": "in_progress"},
+            {"action": "execute_pwd", "status": "pending"},
+            {"action": "execute_python3_large_output", "status": "pending"},
+            {"action": "execute_rm_sentinel", "status": "pending"},
+        ]},
+    )
 
     result = capability_manager.runner_result.record_runner_result(_rrr(
         run_id="run-123",
