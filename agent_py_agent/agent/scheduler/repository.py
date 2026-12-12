@@ -556,14 +556,10 @@ class _SchedulerJobOperations:
             self.conversation_store, self.owner["id"], scheduler_job_thread_ids(job),
         )
 
-    def _adopt_job_targets(self, store, job, *, ledger=None):
-        """只在原写锁内接管缺字段的旧定义。显式空列表同样是已经接管的证明。"""
-        if 'credential_targets' in job:
-            return job
+    def _read_legacy_targets(self, key, *, ledger=None):
         from ..user_space.task_credential_verification import read_job_binding_ledger
         from .recovery import _repository_owner_home
 
-        key = job['job_id']
         try:
             if ledger is None:
                 ledger = {}
@@ -579,9 +575,33 @@ class _SchedulerJobOperations:
                 error_code="CREDENTIAL_STORAGE_UNAVAILABLE",
                 details={"effect_outcome": "not_started", "next_action": "请恢复该空间的凭据账后重试。"},
             ) from exc
-        adopted = {**job, 'credential_targets': targets.copy()}
+        return targets.copy()
+
+    def _adopt_job_targets(self, store, job, *, ledger=None):
+        """只在原写锁内接管缺字段的旧定义。显式空列表同样是已经接管的证明。"""
+        if 'credential_targets' in job:
+            return job
+        key = job['job_id']
+        adopted = {**job, 'credential_targets': self._read_legacy_targets(key, ledger=ledger)}
         store['jobs'][key] = adopted
         return adopted
+
+    def _freeze_legacy_claim(self, store, run):
+        key = run['job_id']
+        raw = store['jobs'].get(key)
+        job, _error = self._parse_job(raw)
+        if job is not None and job['job_id'] == key:
+            return _legacy_run_targets(self._adopt_job_targets(store, job), run)
+        # 旧轮可独立于定义恢复。只允许无脚本且两处都没有授权的轮次继续。
+        if (run.get('pre_script') or _direct_script(run)
+                or (isinstance(raw, Mapping) and raw.get('credential_targets'))
+                or self._read_legacy_targets(key)):
+            raise SchedulerStateError(
+                f"旧轮缺少可核对的监控定义 {key}，无法确认脚本和凭据绑定，未启动。",
+                error_code="SCHEDULER_CONFLICT",
+                details={"effect_outcome": "not_started", "next_action": "请恢复原监控定义并核对脚本和 credential_targets 后重试。"},
+            )
+        return {**run, 'credential_targets': []}
 
     def _freeze_legacy_reservations(self, store, runs):
         """到期页可在锁外生成，旧账只在提交时读一次，不能写回可重试的草稿。"""
@@ -1698,8 +1718,7 @@ class _SchedulerRunOperations:
             if _job_run_blocker(self, store, run) is not None:
                 return None
             if 'credential_targets' not in run:
-                job = self._adopt_job_targets(store, self._require_job(store, run['job_id']))
-                run = _legacy_run_targets(job, run)
+                run = self._freeze_legacy_claim(store, run)
             claim_epoch = int(run.get("claim_epoch") or 0) + 1
             claim_id = f"claim_{claim_epoch}_{uuid.uuid4().hex}"
             claimed = {

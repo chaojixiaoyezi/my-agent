@@ -383,3 +383,31 @@ def test_legacy_binding_adopted_once_and_script_change_clears_rollback_ledger(tm
         ledger.bind_job_credential_targets(space.agent.home_paths.owner_home_dir, job_id, ['site-a'], admission=admission)
     repo.cancel_job_runs(job_id, expected_version=None)
     assert repo.reserve_manual_run(job_id)['credential_targets'] == []
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('bound', (False, True))
+def test_detached_legacy_round_requires_provably_empty_binding(tmp_path, kind, bound):
+    from agent_py_agent.agent.scheduler.repository import SchedulerStateError
+
+    space = P._space(tmp_path, kind)
+    repo = space.agent.scheduler_repository
+    if bound:
+        _save_script(space, 'sync_a', _PROBE)
+    job_id = _create_monitor(space, 'sync_a' if bound else None, ['site-a'] if bound else [])
+    run_id = repo.reserve_manual_run(job_id)['run_id']
+    with repo._mutation_scope() as (store, admission):
+        del store['jobs'][job_id]
+        del store['runs'][run_id]['credential_targets']
+        repo._write_store_unlocked(store, admission)
+
+    if bound:
+        with pytest.raises(SchedulerStateError) as refused:
+            repo.claim_run(run_id, lease_seconds=60)
+        assert refused.value.error_code == 'SCHEDULER_CONFLICT'
+        assert refused.value.details['effect_outcome'] == 'not_started' and refused.value.details['next_action']
+        assert repo.get_active_run(run_id)['status'] == 'queued'
+        assert P._ledger(space)['job_targets'][job_id] == ['site-a']
+    else:
+        claim = repo.claim_run(run_id, lease_seconds=60)
+        assert claim['status'] == 'claimed' and claim['credential_targets'] == []
