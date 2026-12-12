@@ -417,8 +417,12 @@ def _invoke_auxiliary_generate(
     with provider_runtime_scope(request.agent, request), provider_transport_scope(transport_purpose), provider_attempt_observer(
         _observe_provider_attempt, cache_diagnostics=_is_compact_purpose(request.purpose),
     ):
-        with (global_llm_admission_slot(), owner_model_activity_scope(request.agent),
-              sqlite_connection_scope(enabled=False), model_transport_scope(request.agent, request.attempt_id)):
+        with (sqlite_connection_scope(enabled=False),
+              model_transport_scope(request.agent, getattr(request, "attempt_id", "")) as verify,
+              global_llm_admission_slot(**({"after_wait": verify} if verify else {})),
+              owner_model_activity_scope(request.agent)):
+            if is_interrupted():
+                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
             from ..user_space.managed_owner_generation import require_managed_owner_generation
 
             # 准入槽等待之后、后端调用之前复核受管原代次。

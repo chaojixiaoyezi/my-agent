@@ -42,6 +42,7 @@ from ..io.sqlite_scope import (
     shareable_open_requested,
     sqlite_connection_factory,
     sqlite_connection_reuse,
+    sqlite_connection_scope,
 )
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
@@ -1183,6 +1184,13 @@ class RuntimeSchemaMixin:
                 yield conn
             finally:
                 native.rollback()
+
+    @contextmanager
+    def _short_parked_runtime_connection(self, opener: str) -> Iterator[sqlite3.Connection]:
+        """独立短租，退出即归还停放栈；不能并入调用者可能跨网络等待的连接缓存。"""
+        with (sqlite_connection_scope(enabled=False), parked_runtime_connection_reuse(opener),
+              self._runtime_connection() as conn):
+            yield conn
 
     # LLM: 原F1只按path/read_only缓存；新增C existing_only须独立短连接，不能继承或污染原30秒rw预算。
     #   Count0/read_only及transaction原生命周期保持，不flush旧缓存，不自动提交。

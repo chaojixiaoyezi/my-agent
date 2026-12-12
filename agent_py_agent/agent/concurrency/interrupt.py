@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
@@ -36,6 +36,9 @@ class _NamedRegistration:
 _lock = threading.Lock()
 # ident → 立旗时仍存活的那个线程对象（弱引用）；只按 ident 记会把旧停止误投给复用该 ident 的新线程。
 _interrupted_threads: dict[int, weakref.ReferenceType[threading.Thread]] = {}
+# 只记已提交的停止；淘汰后由持久围栏重新裁决，绝不缓存“可发送”。
+_MAX_STOPPED_NAME_ENTRIES = 16_384
+_stopped_names: OrderedDict[str, None] = OrderedDict()
 _named_threads: dict[str, set[int]] = {}
 _named_thread_entries: dict[str, dict[int, list[_NamedRegistration]]] = {}
 _named_continuations: dict[str, dict[InterruptHandle, int]] = {}
@@ -647,6 +650,26 @@ def _pop_named_registration(by_holder: dict, name: str, holder: object, entry: _
     return remaining
 
 
+def _remember_stopped_locked(name: str) -> None:
+    _stopped_names[name] = None
+    if len(_stopped_names) > _MAX_STOPPED_NAME_ENTRIES:
+        _stopped_names.popitem(last=False)
+
+
+def remember_stopped_name(name: str, *, notify: bool = False) -> None:
+    """提交方同锁记停并选中原接收者；查到持久停止的读者只补记，不取消外层线程。"""
+    if notify:
+        interrupt_by_name(name, remember_stop=True)
+    else:
+        with _lock:
+            _remember_stopped_locked(name)
+
+
+def _check_registration_locked(name: str) -> None:
+    if name in _stopped_names:
+        raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+
+
 # LLM: 命名控制仍覆盖全部匹配线程，精确句柄仅转交自身；锁外调度关闭，重复控制不新增句柄清理作业。
 # 函数用途: 按任务名停止所有匹配的执行线程，并收回它们正在等待的模型连接。
 def interrupt_by_name(
@@ -655,11 +678,14 @@ def interrupt_by_name(
     expected_identities: frozenset[str] | None = None,
     exclude_background: bool = False,
     attempt_name_prefix: str = "",
+    remember_stop: bool = False,
 ) -> bool:
     callbacks: list[Callable[[], object]] = []
     handles: set[InterruptHandle] = set()
     filtering = expected_identities is not None or exclude_background or bool(attempt_name_prefix)
     with _lock:
+        if remember_stop:
+            _remember_stopped_locked(name)
         raw_tids = tuple(_named_threads.get(name) or ())
         raw_handles = tuple(_named_continuations.get(name, ()))
         if not raw_tids and not raw_handles:
@@ -764,6 +790,7 @@ def register_interruptible(
     continuation = _CONTINUATION_INTERRUPT.get() if handle is None else None
     if continuation is not None:
         with _lock:
+            _check_registration_locked(name)
             active = _named_continuations.setdefault(name, {})
             active[continuation] = active.get(continuation, 0) + 1
             _named_continuation_entries.setdefault(name, {}).setdefault(continuation, []).append(entry)
@@ -957,6 +984,7 @@ def _register_named(
         return
     reg = _NamedRegistration() if entry is None else entry
     with _lock:
+        _check_registration_locked(name)
         if handle is not None:
             if handle._bound or handle._closed or tid in _thread_handles:
                 raise ValueError("取消句柄不能重复绑定执行线程")

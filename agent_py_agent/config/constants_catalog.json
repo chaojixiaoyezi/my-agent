@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2089,
+  "count": 2091,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4410,6 +4410,14 @@
       "unit": "个",
       "category": "其它",
       "description": "同时在跑的停止回调批上限（个）：慢的 socket 关闭各占一个工位，池按需长到此数，满了才排队；调用方仍只等上面的时限。"
+    },
+    {
+      "name": "_MAX_STOPPED_NAME_ENTRIES",
+      "file": "agent_py_agent/agent/concurrency/interrupt.py",
+      "value": 16384,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "只记已提交的停止；淘汰后由持久围栏重新裁决，绝不缓存“可发送”。"
     },
     {
       "name": "LEASE_RENEW_IDLE_SECONDS",
@@ -11810,6 +11818,14 @@
       "unit": "个",
       "category": "重试",
       "description": ": K.6：投递重试上限，超限进 dead-letter（完整证据保留，可人工重放）。"
+    },
+    {
+      "name": "_MODEL_FENCE_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/runtime_db/operations.py",
+      "value": 250,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": "模型请求前停止围栏点查的单次 SQLite 忙等上限，同时限制瞬态退避窗口。"
     },
     {
       "name": "RUNTIME_WRITE_BUSY_TIMEOUT_MS",

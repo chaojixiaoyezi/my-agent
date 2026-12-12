@@ -1997,11 +1997,18 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
-        with (hot_path.global_llm_admission_slot(**admission_options), owner_model_activity_scope(state.agent),
-              model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
-                                    runner_admission=state.liveness._runner_admission is not None)):
+        runner = state.liveness._runner_admission is not None
+        with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
+                                    runner_admission=runner) as verify,
+              hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
+              owner_model_activity_scope(state.agent)):
             llm_inflight(1)
             try:
+                if is_interrupted():
+                    if runner:
+                        state.liveness.runner_admission_failed = True
+                        raise _RunnerModelStoppedBeforeSend("原执行轮已被停止，模型请求未发送。")
+                    raise InterruptedError("原执行轮已被停止，模型请求未发送。")
                 _workflow_request_limits(backend, state.params)
                 _register_call_before_send(backend, prompt, state)
                 response = _do_backend_generate(backend, prompt, state)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 
@@ -29,14 +30,25 @@ class ConcurrencyLimiter:
     # LLM: reserve 仅影响本次领取，不降低普通调用容量；检查/占用同锁，0 秒立即返回，业务异常不泄漏名额。
     # 函数用途: 为实际执行领取一个名额，可选工作指定保留容量；作用域退出时唤醒等待的普通请求。
     @contextmanager
-    def slot(self, timeout: float | None = None, *, reserve: int = 0) -> Iterator[None]:
+    def slot(self, timeout: float | None = None, *, reserve: int = 0,
+             after_wait: Callable[[], None] | None = None) -> Iterator[None]:
         if type(reserve) is not int or reserve < 0:
             raise ValueError("reserve 必须为非负整数")
-        with self._condition:
-            available = self._max - reserve
-            if available <= 0 or not self._condition.wait_for(lambda: self._in_flight < available, timeout):
-                raise ConcurrencyTimeout(f"等不到并发槽(上限 {self._max},等待 {timeout}s 超时)")
-            self._in_flight += 1
+        available = self._max - reserve
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self._condition:
+                if self._in_flight < available:
+                    self._in_flight += 1
+                    break
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if available <= 0 or not self._condition.wait_for(lambda: self._in_flight < available, remaining):
+                    raise ConcurrencyTimeout(f"等不到并发槽(上限 {self._max},等待 {timeout}s 超时)")
+                if after_wait is None:
+                    self._in_flight += 1
+                    break
+            # 唤醒不是占用；复核期间不持条件锁或名额。若被抢先，按原期限再等。
+            after_wait()
         try:
             yield
         finally:

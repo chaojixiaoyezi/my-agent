@@ -32,7 +32,7 @@ from ..common.heartbeat import process_start_time, start_time_matches
 from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
-from ..concurrency.interrupt import interrupt_by_name, register_interruptible
+from ..concurrency.interrupt import is_interrupted, register_interruptible, remember_stopped_name
 from .identity import runtime_db_identity
 from .operation_index_contract import (
     TOOL_OPERATION_CREATED_INDEX,
@@ -222,6 +222,10 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
     return validate_opaque_id(opaque_id, kind=kind)
 
 
+# 模型请求前停止围栏点查的单次 SQLite 忙等上限，同时限制瞬态退避窗口。
+_MODEL_FENCE_BUSY_TIMEOUT_MS = 250
+
+
 def _model_attempt_name(repo, attempt_id):
     # attempt_id 是本库主键，不是全局身份；不同 owner 即使碰巧同号，也不共享中断名。
     identity = runtime_db_identity(repo.db_path)
@@ -237,13 +241,40 @@ def model_transport_scope(agent, attempt_id, *, runner_admission=False):
     if not isinstance(repo, RuntimeOperationsMixin):
         yield
         return
-    with register_interruptible(_model_attempt_name(repo, attempt_id)):
-        # runner 取槽之后的原准入检查已读同一围栏，不重复读取；主调用和辅助调用只做一次主键点查。
-        if not runner_admission:
-            with repo._runtime_connection() as conn:
-                if conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone():
-                    raise InterruptedError("原执行轮已被停止，模型请求未发送。")
-        yield
+    name = _model_attempt_name(repo, attempt_id)
+    with register_interruptible(name):
+        if runner_admission:
+            # runner 取槽后仍核对原执行权及同一持久围栏。
+            yield
+            return
+
+        from .recovery_guard import (
+            RuntimeDatabaseDeferred,
+            retry_transient_sqlite_busy,
+            sqlite_attempt_busy_timeout,
+        )
+
+        def read_stop():
+            # 与上层请求缓存隔离；短租、超时复原和归还都在排队/发送之前完成。
+            with (repo._short_parked_runtime_connection("runtime_db.stop_fence_probe") as conn,
+                  sqlite_attempt_busy_timeout(conn, _MODEL_FENCE_BUSY_TIMEOUT_MS)):
+                if _model_attempt_name(repo, attempt_id) != name:
+                    raise RuntimeDatabaseDeferred("connection_generation_conflict")
+                return conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone()
+
+        def verify():
+            if is_interrupted():
+                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+            # 只重试能证明尚未开始的瞬态压力；其余异常或耗尽预算均保留原类型，不进入发送。
+            if retry_transient_sqlite_busy(
+                read_stop, budget_seconds=_MODEL_FENCE_BUSY_TIMEOUT_MS / 1000, base_delay=0.025, max_attempts=1,
+            ):
+                remember_stopped_name(name)
+                raise InterruptedError("原执行轮已被停止，模型请求未发送。")
+
+        verify()
+        # 只有实际排队才需在无槽状态重读，不能拿排队前的旧结果判断异进程停止。
+        yield verify
 
 
 class RuntimeOperationsMixin:
@@ -293,7 +324,7 @@ class RuntimeOperationsMixin:
             conn.commit()
         # 先提交再通知原代的物理 worker，既不持有写事务，也无需等 runner 盘点、退出证明或下一块数据。
         for attempt in fenced:
-            interrupt_by_name(_model_attempt_name(self, attempt))
+            remember_stopped_name(_model_attempt_name(self, attempt), notify=True)
         return complete
 
     def register_id_path(self, opaque_id: str, *, kind: str) -> str:
