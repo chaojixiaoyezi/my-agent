@@ -86,12 +86,26 @@ def _retirement(home):
     return archive, json.loads((archive / "receipt.json").read_bytes())
 
 
+def _legacy_worker(store, sender):
+    """按旧命名后台代理的线程形状写一条记录，供唤醒路径收口。"""
+    worker_id = "thread-bg-" + "c" * 32
+    row = {**sender.to_dict(), "thread_id": worker_id, "metadata": {"background_agent": {"name": "旧工人"}}}
+    (store.storage.threads_dir / (worker_id + ".json")).write_text(json.dumps(row))
+    return store.threads.require(worker_id)
+
+
 def _legacy_assignment(store, sender, target_id):
     task = SessionTask("old-assignment", sender.thread_id, target_id, "", status="accepted",
                        dedupe_key="original-key", task_run_id="original-run",
                        metadata={"business_context": {"space_id": "old", "task_id": "old-assignment"}})
     (store.storage.session_tasks_dir / "old-assignment.json").write_text(json.dumps(task.to_dict()))
     return task
+
+
+def _reports(store, sender):
+    rows, errors = store.guidance.pending_report("thread", sender.thread_id, limit=0)
+    assert not errors
+    return [row for row in rows if row.metadata.get("session_task_id") == "old-assignment"]
 
 
 @pytest.mark.parametrize("fault", ("torn_thread", "torn_task", "task_id_mismatch"))
@@ -132,7 +146,7 @@ def test_bad_legacy_record_is_quarantined_and_owner_maintenance_keeps_running(tm
 
 
 @pytest.mark.parametrize("channel", ("chat", "feishu"))
-def test_ownerless_sender_assignment_settles(tmp_path, channel):
+def test_ownerless_sender_assignment_settles_and_reports_once(tmp_path, channel):
     home, store, sender = _owner_store(tmp_path, channel)
     path = store.storage.threads_dir / (sender.thread_id + ".json")
     raw = json.loads(path.read_bytes())
@@ -148,3 +162,40 @@ def test_ownerless_sender_assignment_settles(tmp_path, channel):
     assert _retirement(home)[1] == {**_retirement(home)[1], "state": "complete", "quarantined": {}}
     closed = store.session_tasks.require("old-assignment")
     assert (closed.status, closed.failure_code) == ("failed", "BUSINESS_RETIREMENT_EFFECT_UNKNOWN")
+    report, = _reports(store, sender)
+    assert "旧任务效果待核实" in report.message and "BUSINESS_RETIREMENT_EFFECT_UNKNOWN" in report.message
+
+
+@pytest.mark.parametrize("first", ("maintenance", "wake"))
+@pytest.mark.parametrize("channel", ("chat", "feishu"))
+def test_legacy_assignment_reports_to_sender_exactly_once_on_both_paths(tmp_path, channel, first):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation.runtime import _retire_business_wake
+    from agent_py_agent.agent.conversation.session_task_report import result_report_key
+
+    home, store, sender = _owner_store(tmp_path, channel)
+    worker = _legacy_worker(store, sender)
+    _legacy_assignment(store, sender, worker.thread_id)
+    runtime = SimpleNamespace(store=store, agent=SimpleNamespace(home_paths=home, conversation_store=store))
+    request = SimpleNamespace(host_session_task_id="old-assignment", task_id="", reason="session_task", wake_signal={})
+
+    def maintain():
+        for step in range(10):
+            run_owner_retention_if_due(home, now=_NOW + step * 2 * _DAY)
+            if _retirement(home)[1]["state"] == "complete":
+                return
+
+    def wake():
+        report = _retire_business_wake(runtime, worker, request)
+        assert report.task_status == "failed" and report.wake_handled is True
+
+    for path in ((maintain, wake) if first == "maintenance" else (wake, maintain)):
+        path()
+        # 先收口的一方就要告知发起会话；后到的一方不再重复。
+        assert len(_reports(store, sender)) == 1
+    closed = store.session_tasks.require("old-assignment")
+    assert (closed.status, closed.failure_code) == ("failed", "BUSINESS_RETIREMENT_EFFECT_UNKNOWN")
+    key = result_report_key(closed)
+    wakes = [signal for signal in store.wakes.pending(limit=0) if signal.thread_id == sender.thread_id]
+    assert [signal.dedupe_key for signal in wakes] == [key]

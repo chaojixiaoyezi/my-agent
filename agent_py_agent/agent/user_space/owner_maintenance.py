@@ -2635,7 +2635,17 @@ def _quarantine(root, source, code, attempts):
     })
 
 
-# LLM: 单条记录失败只记原因码，不挡同页其它记录。
+def _report_settled(store_root, task):
+    """与唤醒收口同一去重键，任一路径先收口都只回报一次；只为真正收口的旧派活组装完整 Store。"""
+    from types import SimpleNamespace
+
+    from ..conversation.session_task_report import report_task_result
+    from ..conversation.store import ConversationStore
+
+    report_task_result(SimpleNamespace(conversation_store=ConversationStore(store_root, initialize=False)), task)
+
+
+# LLM: 单条记录失败只记原因码，不挡同页其它记录；本页刚收口的旧派活沿原回报合同告知发起会话一次。
 # 函数用途: 归档一页旧线程或旧派活记录，失败记录交给调用方按页有界重试。
 def _archive_page(root, owner, store_parts, lane, names, failures):
     from ..conversation.session_tasks import SessionTaskStore
@@ -2664,7 +2674,9 @@ def _archive_page(root, owner, store_parts, lane, names, failures):
             if task.task_id != name[:-5]:
                 raise ValueError("BUSINESS_RETIREMENT_TASK_ID_MISMATCH")
             if _assignment_record(root, parts, task, threads, owner):
-                tasks.reconcile_legacy_retirement(task)
+                settled = tasks.reconcile_legacy_retirement(task)
+                if settled is not None:
+                    _report_settled(storage.root, settled)
         except _RETIREMENT_CONTRACT_ERRORS:
             raise
         except Exception as exc:  # noqa: BLE001 - 单条旧记录隔离，原因码进入有界重试与隔离归档。
