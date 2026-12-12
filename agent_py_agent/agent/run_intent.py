@@ -101,10 +101,6 @@ def latest_run_intent_report(
     return {}, load_errors
 
 
-def _latest_run_intent_from_dir(facts_dir: Path) -> dict[str, Any]:
-    return _latest_run_intent_from_dir_report(facts_dir)[0]
-
-
 # LLM: 只消费准确身份或已发布的有界候选；热miss披露unknown，绝不枚举历史目录。
 #   缺失locator由read_locator报RUN_INTENT_LOCATOR_MISSING；已有locator无匹配行或匹配运行未记录desired_outputs只是没有意图，不算读取失败。
 # 函数用途: 读取本事实根内最近或当前运行意图，保留坏文件诊断。

@@ -58,12 +58,12 @@ def test_storage_backend_sqlite_round_trip_after_lazy_import(tmp_path):
     pytest.importorskip("sqlalchemy")
     db = storage_backend.StorageBackend.for_path(tmp_path / "store.db")
     try:
-        from sqlalchemy import text
+        from sqlalchemy import inspect, text
 
         with db.begin() as conn:
             conn.execute(text("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)"))
             conn.execute(text("INSERT INTO t (v) VALUES ('x')"))
-        assert db.table_names() == ["t"]
+        assert inspect(db.engine).get_table_names() == ["t"]
         assert db.scalar("SELECT count(*) FROM t") == 1
     finally:
         db.dispose()

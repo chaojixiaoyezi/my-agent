@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
+sqlalchemy = pytest.importorskip("sqlalchemy")
 
 from agent_py_agent.agent.migrations import MigrationError  # noqa: E402
 from agent_py_agent.agent.runtime_schema import (  # noqa: E402
@@ -17,13 +17,14 @@ def test_scale_schema_is_migration_owned_and_readiness_is_read_only(tmp_path) ->
     db = StorageBackend.for_path(tmp_path / "runtime.db")
     with pytest.raises(MigrationError):
         require_runtime_schema_current(db)
-    assert db.table_names() == []
+    assert sqlalchemy.inspect(db.engine).get_table_names() == []
     assert [item.version for item in apply_runtime_migrations(db)] == [1, 2, 3, 14, 15, 16, 18, 19]
     require_runtime_schema_current(db)
-    assert "ingress_messages" in db.table_names()
-    assert "my_agent_schema_migrations" in db.table_names()
-    assert "ingress_reply_outbox" in db.table_names()
-    assert "ingress_queue_counts" in db.table_names()
+    tables = sqlalchemy.inspect(db.engine).get_table_names()
+    assert "ingress_messages" in tables
+    assert "my_agent_schema_migrations" in tables
+    assert "ingress_reply_outbox" in tables
+    assert "ingress_queue_counts" in tables
 
 
 def test_runtime_migrations_upgrade_legacy_ingress_table(tmp_path) -> None:

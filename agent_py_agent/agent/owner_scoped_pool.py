@@ -144,14 +144,6 @@ def _pool_reload_owner_locked(pool, key: tuple, *, hard: bool) -> list[Any]:
     return ready
 
 
-# LLM: Reload is optional freshness, not authority to exceed the cap; MCP teardown runs outside all pool locks.
-# 函数用途: 强制刷新指定 owner 的缓存实例，并在锁外释放被退役代次的 MCP 资源。
-def _pool_reload_owner(pool, key: tuple, *, hard: bool):
-    with pool._mcp_lifecycle_lock:
-        ready = _pool_reload_owner_locked(pool, key, hard=hard)
-    pool._close_retired_agents(ready)
-
-
 # LLM: 仅由池退役路径在池锁外调用；异常软失败，只关闭该Agent的MCP客户端，不触碰用户后台进程会话。
 # 函数用途: 安全释放离池实例的MCP资源，清理失败不影响原缓存和业务结果。
 def _close_agent_mcp_clients(agent: Any) -> None:

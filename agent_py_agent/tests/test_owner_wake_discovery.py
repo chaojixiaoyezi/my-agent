@@ -960,10 +960,10 @@ def test_snapshot_invalidated_when_owner_added_mid_sweep(snapshots, monkeypatch,
     first = discover_owner_home_page(owners, limit=2)
     assert [target.identity.owner_id for target in first.targets] == ["u0", "u1"]
     bucket_dir = owners / "providers" / "feishu" / "users"
-    signature_before = snapshots._owner_home_signature(owners / "providers")
+    signature_before = snapshots._owner_home_quick_signature(owners / "providers")
 
     _owner_home(owners, "feishu", "users", "u9")  # 键排在游标之后,仍应被本轮发现
-    assert snapshots._owner_home_signature(owners / "providers") != signature_before
+    assert snapshots._owner_home_quick_signature(owners / "providers") != signature_before
     assert bucket_dir.is_dir()
 
     rest = _paged_targets(snapshots, owners, limit=2, after_cursor=first.next_cursor)

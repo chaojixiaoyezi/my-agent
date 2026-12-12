@@ -176,14 +176,12 @@ def test_checked_facts_advance_to_every_remaining_candidate(tmp_path, case):
 
 
 @pytest.mark.parametrize("kind,column", zip(KINDS, COLUMNS))
-def test_cancelled_deadline_and_unknown_facts_keep_revision_and_idle_guards(tmp_path, monkeypatch, kind, column):
+def test_cancelled_deadline_and_unknown_facts_keep_revision_guards(tmp_path, monkeypatch, kind, column):
     monkeypatch.setattr("agent_py_agent.agent.owner_activity_index.time.time", lambda: NOW)
     index = OwnerActivityIndex(tmp_path / "activity.db")
     owner = ("feishu", "user", "alice")
     index.note_facts(owner, False, False, revision=8)
     index.note_activity(owner, 1)
-    for source in ("inflight", "streams", "processes"):
-        index.register_activity_probe(source, lambda key: 0)
     index.note_deadline(owner, kind, NOW, revision=7)
     assert index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=1) == [owner]
     index.note_deadline(owner, kind, None, revision=8)
@@ -191,7 +189,6 @@ def test_cancelled_deadline_and_unknown_facts_keep_revision_and_idle_guards(tmp_
     assert index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=1) == []
     row = index.row(owner)
     assert row[column] is None and row["deadline_revisions"][kind] == 8
-    assert index.idle_report(owner, wake_margin_seconds=5, idle_seconds=10, now=NOW).idle
     # 另一 kind 的独立较低修订仍可发表，但不能恢复已取消的 kind。
     other = next(value for value in KINDS if value != kind)
     index.note_deadline(owner, other, NOW, revision=1)
@@ -201,9 +198,9 @@ def test_cancelled_deadline_and_unknown_facts_keep_revision_and_idle_guards(tmp_
     index.note_facts(owner, False, False, revision=8)
     assert index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=1) == []
     assert index.priority_owners(now=NOW + 100, facts_before=NOW, limit=1) == [owner]
-    report = index.idle_report(owner, wake_margin_seconds=5, idle_seconds=10, now=NOW)
-    assert not report.idle and {"hard_facts", "soft_facts"} <= set(report.unknown_sources)
-    assert index.row(owner)["facts_revision"] == 9
+    row = index.row(owner)
+    assert row["hard_facts"] is None and row["soft_facts"] is None
+    assert row["facts_revision"] == 9
 
 
 def test_periodic_discovery_advances_despite_a_permanently_unknown_hint(tmp_path, monkeypatch):

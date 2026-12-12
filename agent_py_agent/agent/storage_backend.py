@@ -435,11 +435,6 @@ class StorageBackend:
             conn.info.pop("write_txn", None)  # info 随连接进池复用,必清,否则后续读连接被误升级
             conn.close()
 
-    def table_names(self) -> list[str]:
-        from sqlalchemy import inspect
-
-        return sorted(inspect(self.engine).get_table_names())
-
     def scalar(self, sql: str, params: dict[str, Any] | None = None) -> Any:
         with self.engine.connect() as conn:
             from sqlalchemy import text

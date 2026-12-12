@@ -15,7 +15,7 @@ from threading import Event
 import pytest
 
 pytest.importorskip("sqlalchemy")
-from sqlalchemy import create_engine, event, text  # noqa: E402
+from sqlalchemy import create_engine, event, inspect, text  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError  # noqa: E402
 
@@ -76,7 +76,7 @@ def test_pending_read_only_does_not_create_version_table(tmp_path) -> None:
     db = StorageBackend.for_path(tmp_path / "m.db")
     runner = MigrationRunner(db, [Migration(1, "x", lambda _conn: None)])
     assert [item.version for item in runner.pending_read_only()] == [1]
-    assert "schema_migrations" not in db.table_names()
+    assert "schema_migrations" not in inspect(db.engine).get_table_names()
 
 
 def test_require_current_fails_until_migrations_are_applied(tmp_path) -> None:

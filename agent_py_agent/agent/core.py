@@ -1245,12 +1245,6 @@ def _resolve_home_paths(config: AgentConfig):
     return home_paths_with_owner(paths, owner)
 
 
-# LLM: 兼容转发垫片，委托home_root.configured_home_root作为唯一实现入口。
-# 函数用途: 保留旧测试和内部调用名，并把解析统一转交轻量 home 根模块。
-def _configured_home_root(config: AgentConfig) -> str | None:
-    return configured_home_root(config)
-
-
 # LLM: 尽力向全局owner索引登记当前owner引用，磁盘只读或OSError时静默忽略而不阻断Agent初始化。
 # 函数用途: 在可写环境下注册owner索引记录。
 def _register_owner_ref_if_possible(paths, owner) -> None:

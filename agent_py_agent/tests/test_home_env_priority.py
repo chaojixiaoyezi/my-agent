@@ -6,8 +6,8 @@ import os
 
 import pytest
 
-from agent_py_agent.agent.core import _configured_home_root
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space.home_root import configured_home_root
 
 
 # LLM: 配置 yaml 的 my_agent_home 默认非空 (~/.my-agent)，若"配置优先"会遮蔽环境变量隔离通道；
@@ -16,7 +16,7 @@ from agent_py_agent.agent.settings.config import AgentConfig
 def test_env_home_wins_over_config_value(monkeypatch):
     monkeypatch.setenv("MY_AGENT_HOME", "/tmp/env-priority-home")
     config = AgentConfig(my_agent_home="~/.my-agent")
-    assert _configured_home_root(config) == "/tmp/env-priority-home"
+    assert configured_home_root(config) == "/tmp/env-priority-home"
 
 
 # LLM: 环境变量为空时回退配置值，保持原有"显式配置可用"路径不变。
@@ -24,7 +24,7 @@ def test_env_home_wins_over_config_value(monkeypatch):
 def test_config_value_used_when_env_absent(monkeypatch):
     monkeypatch.delenv("MY_AGENT_HOME", raising=False)
     config = AgentConfig(my_agent_home="/tmp/config-home")
-    assert _configured_home_root(config) == "/tmp/config-home"
+    assert configured_home_root(config) == "/tmp/config-home"
 
 
 # LLM: 环境变量与配置都为空时返回 None（调用方走默认 ~/.my-agent），行为与修复前一致。
@@ -32,4 +32,4 @@ def test_config_value_used_when_env_absent(monkeypatch):
 def test_none_when_both_empty(monkeypatch):
     monkeypatch.delenv("MY_AGENT_HOME", raising=False)
     config = AgentConfig(my_agent_home="")
-    assert _configured_home_root(config) is None
+    assert configured_home_root(config) is None

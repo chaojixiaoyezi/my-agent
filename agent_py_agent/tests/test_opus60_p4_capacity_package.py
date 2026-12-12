@@ -179,7 +179,7 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
             first = close.enter_context(pools[0].begin())
             pid = first.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one()
             with pytest.raises(RuntimeDatabaseDeferred, match="postgres_connection_capacity"):
-                pools[1].table_names()
+                sqlalchemy.inspect(pools[1].engine).get_table_names()
             reservations = []
             for index, lane in enumerate(("renewal", "control"), 1):
                 with sqlite_pool.sqlite_capacity_class(lane):

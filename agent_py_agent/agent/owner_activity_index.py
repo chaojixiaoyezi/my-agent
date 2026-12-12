@@ -7,7 +7,6 @@ import threading
 import time
 from collections import deque
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 
 from .storage_backend import ensure_sqlite_wal
@@ -37,22 +36,13 @@ def owner_key(owner) -> tuple[str, str, str]:
     return owner.provider, owner.owner_kind, owner.owner_id
 
 
-@dataclass(frozen=True)
-class IdleReport:
-    idle: bool
-    unknown_sources: tuple[str, ...]
-    earliest_deadline: float | None
-
-
 class OwnerActivityIndex:
-    """持久化期限和事实；活跃计数仅从锁外的现时probe读取。"""
+    """持久化期限和事实，供发现路径筛选候选。"""
 
     def __init__(self, path):
         global _REVISION
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._probe_lock = threading.Lock()
-        self._probes = {}
         with closing(self._connect()) as conn, conn:
             ensure_sqlite_wal(conn)
             conn.execute("""CREATE TABLE IF NOT EXISTS owner_activity (
@@ -177,32 +167,6 @@ class OwnerActivityIndex:
         with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key)
             conn.execute("DELETE FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key)
-
-    def register_activity_probe(self, name, fn):
-        with self._probe_lock:
-            self._probes[name] = fn
-
-    def idle_report(self, owner, *, wake_margin_seconds, idle_seconds, now) -> IdleReport:
-        row = self.row(owner) or {}
-        unknown = [name for name in ("hard_facts", "soft_facts", "last_activity_at") if row.get(name) is None]
-        deadlines = [row[column] for column in _DEADLINES.values() if row.get(column) is not None]
-        earliest = min(deadlines) if deadlines else None
-        with self._probe_lock:
-            probes = dict(self._probes)
-        counts = []
-        for name in sorted(set(probes) | {"inflight", "streams", "processes"}):
-            try:
-                value = probes[name](owner)
-            except Exception:
-                value = None
-            if type(value) is not int or value < 0:
-                unknown.append(name)
-            else:
-                counts.append(value)
-        idle = (not unknown and not any(counts) and not row.get("hard_facts") and not row.get("soft_facts")
-                and (earliest is None or earliest > now + wake_margin_seconds)
-                and row["last_activity_at"] < now - idle_seconds)
-        return IdleReport(bool(idle), tuple(unknown), earliest)
 
     def rebuild(self, owner_iter):
         """按调用方给的有界页补投影，允许重启续页；不清除并发通知刚发表的期限。"""
