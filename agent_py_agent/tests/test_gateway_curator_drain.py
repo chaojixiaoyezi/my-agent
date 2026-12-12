@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
+from agent_py_agent.agent.conversation.control_commands import (
+    ConversationTaskStatus,
+    render_conversation_task_status,
+)
 from agent_py_agent.agent.gateway_parts import restart_service
+from agent_py_agent.cli import gateway_restart_handover
 from agent_py_agent.tests.test_clfix_curator_daily_finalize_progress import _daily_case
 
 
@@ -50,6 +55,24 @@ def test_paused_curator_releases_lease_without_waiting_for_its_own_future(tmp_pa
     assert service.run(reason="session_close", scheduled=True).status == "succeeded"
     assert service.state_store.load().per_thread_cursors == {thread.thread_id: messages[-1].message_id}
     assert len(service.run_log.list()) == 1
+
+
+def test_drain_notice_is_transient_and_does_not_disclose_owner(capsys):
+    status = ConversationTaskStatus(active_mcp_subprocess_count=0)
+    original = render_conversation_task_status(status)
+    try:
+        restart_service.run_restart_drain({"request_id": "drain"}, active_turns=lambda: 0,
+                                          turn_wait_seconds=0, drain_timeout_seconds=1)
+        message = render_conversation_task_status(status)
+        gateway_restart_handover._report_background_handoff({
+            "request_id": "drain", "background_resume_refs": [{"curator": True, "resume": True}],
+            "unresolved_operation_refs": [{"reason": "background_curator_future_unsettled", "ref": "private-owner"}],
+        })
+        for text in (message, capsys.readouterr().err):
+            assert "记忆整理" in text and "续" in text and "private-owner" not in text
+    finally:
+        restart_service.reset_restart_drain_state()
+    assert render_conversation_task_status(status) == original
 
 
 @pytest.mark.parametrize("stop", ["signal", "restart"])
@@ -97,3 +120,15 @@ def test_drain_during_archive_plan_discards_only_unpublished_work(tmp_path, monk
     assert candidates.compact_terminal_candidates() == 1
     assert candidates.get(aged.candidate_id).status_history == aged.status_history
     assert candidates.compact_terminal_candidates() == 0
+
+
+def test_unconfirmed_background_write_is_not_reported_as_resumable(capsys):
+    import os
+
+    gateway_restart_handover._report_unsuccessful_drain({
+        "phase": "cancelled", "service_cleanup_started": False, "reason": "background_unsettled",
+        "unresolved_operation_refs": [{"reason": "background_operation_unsettled", "count": 1}],
+    }, os.getpid())
+    text = capsys.readouterr().err
+    assert "写入结果" in text and "不会自动重做" in text and "未更新" in text
+    assert "my-agent gateway" not in text

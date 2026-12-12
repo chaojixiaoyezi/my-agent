@@ -5,7 +5,6 @@
 # 模块用途: 让 Gateway 排空已接纳的请求、安全换进程，并通知发起方。
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sys
@@ -63,7 +62,7 @@ from ..agent.gateway_parts.restart_service import (
     run_restart_drain,
     submit_restart_request,
 )
-from ..agent.gateway_parts.status_rendering import gateway_readiness
+from ..agent.gateway_parts.status_rendering import gateway_readiness, render_drain_progress
 from .gateway_host_guard import refuse_stopping_hosting_gateway
 from .gateway_service import _get_launchd_label, get_service_name
 from .models import GatewayRunContext
@@ -687,7 +686,7 @@ def safe_stop_for_update(agent, paths, pid):
         budget = _drain_wait_budget(receipt)
     deadline = None if budget is None else time.monotonic() + restart_request_remaining(request, budget, now=time.time())
     exit_deadline = None
-    print('更新正在等待原回合和工具排空。' + render_restart_receipt(receipt), flush=True)
+    print(render_drain_progress('turn_wait') + render_restart_receipt(receipt), flush=True)
     # 每次先核原代退出/取消，再按同一预算决定是否继续等待。
     while True:
         state = read_json_file_report(paths.state, blocking=False).payload or {}
@@ -737,9 +736,13 @@ def safe_stop_for_update(agent, paths, pid):
 
 
 def _report_background_handoff(marker: dict) -> None:
-    refs = marker.get("unresolved_operation_refs") or []
-    print(f"排空预算到期，以下未结后台工作沿原持久来源交接。"
-          f"request_id={marker.get('request_id')} blockers={json.dumps(refs, ensure_ascii=False)}",
+    proofs = marker.get("background_resume_refs") or []
+    work = []
+    if any(row.get("curator") for row in proofs):
+        work.append("记忆整理")
+    if any(not row.get("curator") for row in proofs):
+        work.append("后台会话或定时任务")
+    print(f"已保存{'、'.join(work)}的进度，下次启动会自动续办。request_id={marker.get('request_id')}",
           file=sys.stderr, flush=True)
 
 
@@ -754,9 +757,17 @@ def _report_unsuccessful_drain(drain: dict, pid: int) -> None:
         refs = drain.get('unresolved_operation_refs')
         count = ref_count(refs)
         detail = f'（原因 {reason}' + (f'，未结清 {count} 项' if count else '') + '）' if reason else ''
-        hint = '后台工作结清后可再试。' if reason == 'background_unsettled' else ''
-        print(f'排空已取消{detail}，尚未开始服务收尾；原进程仍存活，未更新。{hint}请用 my-agent gateway status 核验服务就绪。',
-              file=sys.stderr)
+        hint = "请用 my-agent gateway status 核验服务就绪。"
+        if reason == "background_unsettled":
+            reasons = {row.get("reason") for row in refs or () if isinstance(row, dict)}
+            hint = "后台工作结清后可再试。"
+            if "background_operation_unsettled" in reasons:
+                hint += "后台写入结果尚未确认，系统不会自动重做。"
+            if "background_commit_in_flight" in reasons:
+                hint += "正在保存后台任务的进度。"
+            if "background_curator_future_unsettled" in reasons:
+                hint += "记忆整理仍在进行，下次启动会自动续办未完成的部分。"
+        print(f'排空已取消{detail}，尚未开始服务收尾；原进程仍存活，未更新。{hint}', file=sys.stderr)
     else:
         print('排空未完整确认，未更新；原实例可能已进入不可逆收尾或退出。请用 my-agent gateway status 核验，'
               '确认原进程退出后用 my-agent gateway start 恢复原版本；未知操作仍须沿原恢复流程处理。', file=sys.stderr)

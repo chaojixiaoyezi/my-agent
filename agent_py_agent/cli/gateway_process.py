@@ -110,6 +110,7 @@ from ..agent.gateway_parts.standalone_stop_writer import record_standalone_stop
 from ..agent.gateway_parts.status_rendering import (
     _gateway_ready_for_pid,
     _record_is_current_generation,
+    render_drain_progress,
     wait_for_gateway_readiness,
 )
 from ..agent.runtime_errors import runtime_error_report
@@ -2125,6 +2126,7 @@ def cmd_gateway_stop(args) -> int:
     if stop_payload is None:
         print(f"gateway stop target unavailable pid={pid}", file=sys.stderr)
         return 2
+    print(render_drain_progress("exiting"), flush=True)
     timeout = args.timeout if args.timeout is not None else agent.config.gateway_stop_timeout
     if wait_for_pid_exit(pid, timeout):
         print(f"gateway stopped pid={pid}")
