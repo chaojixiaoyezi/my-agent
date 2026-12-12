@@ -5210,11 +5210,9 @@ def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
     schedule = job["schedule"]
     if not overlap and uses_interval_window(job):
         interval = int(schedule["every_seconds"])
-        if current < scheduled_for + interval:
-            return scheduled_for
-        # 按锚点直接定位，停机再久也只领一次。不能拿前一轮的迟到时间判定最新轮已过期。
-        latest = compute_next_run(schedule, after=current) - interval
-        return latest if current - latest <= grace else None
+        # 首个时点沿用原值，跨期才按锚点定位。两个分支都要核对本轮宽限。
+        if current >= scheduled_for + interval:
+            scheduled_for = grace_start = compute_next_run(schedule, after=current) - interval
     return scheduled_for if current - grace_start <= grace else None
 
 

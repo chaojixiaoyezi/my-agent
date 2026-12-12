@@ -102,7 +102,7 @@ def _interval(repo, job, seconds, grace):
 
 @pytest.mark.parametrize("owner", OWNERS)
 @pytest.mark.parametrize("seconds,grace,now,slot", [
-    (600, 300, 1301, 1000), (60, 60, 1121, 1120), (600, 300, 1601, 1600),
+    (600, 300, 1300, 1000), (60, 60, 1121, 1120), (600, 300, 1601, 1600),
 ])
 def test_late_interval_keeps_one_current_slot_without_drift(tmp_path, owner, seconds, grace, now, slot):
     _, repo, job = _case(tmp_path, owner)
@@ -252,3 +252,21 @@ def test_released_due_covers_wait_and_execution_once(tmp_path, owner, start, end
     (fresh,) = repo.reserve_due_runs(now=following)
     assert fresh["scheduled_for"] == following and fresh["run_id"] != run["run_id"]
     assert not repo.reserve_due_runs(now=following)
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("seconds,grace", [(600, 300), (3600, 1800), (86400, 7200)])
+def test_first_interval_expires_before_next_slot(tmp_path, owner, seconds, grace):
+    agent, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, seconds, grace)
+    next_slot = 1000 + seconds
+    service = agent.scheduler_service
+    assert not service.enqueue_ready_runs(now=next_slot - 1)
+    rows, errors = repo.history(job_id=job["job_id"])
+    assert not errors and [(r["scheduled_for"], r["error_code"]) for r in rows] == [
+        (1000, "SCHEDULER_MISFIRE_GRACE_EXPIRED")]
+    assert repo.get_job(job["job_id"])["next_run_at"] == next_slot
+    service.enqueue_ready_runs(now=next_slot)
+    (run,) = _job_runs(repo, job["job_id"])
+    assert run["scheduled_for"] == next_slot
+    assert run["thread_id"] in _background_scheduler(agent).ready_thread_ids(now=next_slot)
