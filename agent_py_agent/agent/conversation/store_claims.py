@@ -447,6 +447,23 @@ class ClaimStore:
             "holder_live": bool(holder_live),
         }
 
+    def foreground_blocks_background(self, thread_id: str, *, current: float) -> bool:
+        """只读车道提示。钉住的前台即使过期也只能由原任务恢复或结清。"""
+        try:
+            claim, error = self.load_report(thread_id)
+        except KeyError:
+            return False  # 已删除的会话仍交由原唤醒恢复逻辑裁决。
+        if error or claim.get("status") != "running":
+            return False
+        if claim.get("recover_same_task_only") is True:
+            return True
+        if claim.get("reason") != "user_input" and not _is_gateway_claim(claim):
+            return False
+        owner_live = _safe_process_identity_is_live(claim.get("owner_process"))
+        if running_claim_expiry(claim) > current:
+            return owner_live is not False
+        return self._expired_running_claim_holder_live(claim, owner_live)
+
     # LLM: Atomically acquire a claim; only the original host-bound task can resume a pinned claim.
     #   替换前在同一claim锁内把旧终态claim仍被原取消需要的证明存回原SessionTask（claim→task锁序）；失败则不替换。
     #   只有请求代次与 claim 能相互对证，且旧车道确证退出，才允许接续钉住记录。

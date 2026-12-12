@@ -3441,7 +3441,6 @@ def _due_wake_waits_for_user_turn(scheduler, signal, current):
     # 前台回合占用会话时，先领调度租约只会反复写入、释放同一轮。
     # 这里只做让行提示，真正执行仍须经过两层持久领取。
     if (not _is_scheduler_wake_signal(signal) or _is_scheduler_attention_wake(signal)
-            or not user_input_turn_on_lane(scheduler.store, signal.thread_id)
             or cached_owner_delivery(signal) is not None):
         return False
     metadata = signal.metadata or {}
@@ -3449,6 +3448,9 @@ def _due_wake_waits_for_user_turn(scheduler, signal, current):
         return False
     repo = getattr(scheduler.scheduler_service, "repository", None)
     if repo is None:
+        return False
+    if not (user_input_turn_on_lane(scheduler.store, signal.thread_id, agent=scheduler.runtime.agent)
+            or scheduler.store.claims.foreground_blocks_background(signal.thread_id, current=current)):
         return False
     from ..scheduler.policy import queue_expired
 

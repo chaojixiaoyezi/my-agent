@@ -178,6 +178,7 @@ class SchedulerService:
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
+        repository.monitor_jitter_window_provider = lambda: self.monitor_jitter_window_seconds
         self._tick_progress = prepare_repository(repository, conversation_store, now=time.time())
 
     # LLM: queued run仍是唯一durable root，便宜检查仅透传给现行dispatch读取；取消、事件和恢复顺序不变。
