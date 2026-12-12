@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import os
 import re
 import threading
 import time
@@ -226,10 +227,23 @@ def _record_background_sync_failure_diagnostic(
 
 # LLM: 只取宿主home_paths、显示会话与原reset代次；不从命令、记录、日志或cwd推owner。
 # 函数用途: 冻结同一轮观察可保留旧帧的完整上下文，不包含任何控制授权。
-def _background_watch_context(agent, session_id, runtime):
+def _background_watch_context(agent, session_id, runtime, *, refresh_home: bool = False):
     paths = getattr(agent, "home_paths", None)
     home = getattr(paths, "owner_home_dir", None)
-    return (str(Path(home).resolve()) if home else "", getattr(paths, "owner_id", None),
+    resolved = ""
+    if home:
+        cache_key = (str(home), os.environ.get("HOME"), os.environ.get("MY_AGENT_HOME"))
+        cached = None if refresh_home else getattr(runtime, "_background_watch_resolved_home", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            resolved = cached[1]
+        else:
+            resolved = str(Path(home).expanduser().resolve())
+            if runtime is not None:
+                try:
+                    runtime._background_watch_resolved_home = (cache_key, resolved)
+                except (AttributeError, TypeError):
+                    pass
+    return (resolved, getattr(paths, "owner_id", None),
             session_id, getattr(runtime, "conversation_reset_generation", 0))
 
 
@@ -745,7 +759,10 @@ def _consume_background_notices(
 # 函数用途: 在IO前冻结完整范围，切owner/session/reset先清旧展示和自身提示，再淘汰旧绑定。
 def _begin_background_poll(agent, session_id, runtime, navigation=None):
     with getattr(runtime, "_lock", nullcontext()):
-        report = _BackgroundPollReport(_background_watch_context(agent, session_id, runtime), started_at=time.monotonic())
+        report = _BackgroundPollReport(
+            _background_watch_context(agent, session_id, runtime, refresh_home=True),
+            started_at=time.monotonic(),
+        )
         runtime._background_watch_poll_context = report.context
         if getattr(runtime, "_background_watch_gateway_context", None) != report.context:
             runtime._background_watch_gateway_binding = (session_id, "")
@@ -1438,14 +1455,19 @@ class _RefreshCadence:
         self.changed_at = time.monotonic()
         self.lock = threading.Lock()
         self.subscribed: WeakSet[object] = WeakSet()
+        self.parked = False
+        self.last_delay = TUI_REFRESH_INTERVAL_SECONDS
 
     # LLM: 仅当前store事件能重置安静计时；旧页的迟到更新不能让当前页持续快刷。
     # 函数用途: 在发布时立即记录最近显示事件时间。
     def changed(self, store):
         with self.lock:
             if store is self.store:
-                self.changed_at = time.monotonic()
-                self.signals.event.set()
+                now = time.monotonic()
+                wake = self.parked or self.last_delay > TUI_REFRESH_INTERVAL_SECONDS or now - self.changed_at >= 2.0
+                self.changed_at = now
+                if wake:
+                    self.signals.event.set()
 
     # LLM: store无revision时用其不可变snapshot强身份；未知旧替身沿初始快拍，小于250ms的测试覆盖值是上限。
     # 函数用途: 返回当前页下一拍间隔，切换页或快照变化立即恢复快拍。
@@ -1454,18 +1476,18 @@ class _RefreshCadence:
         reader = getattr(store, "snapshot", None)
         snapshot = reader() if callable(reader) else None
         now = time.monotonic()
+        base = TUI_REFRESH_INTERVAL_SECONDS
         with self.lock:
             if runtime is not self.runtime or store is not self.store or snapshot is not self.snapshot:
                 self.runtime, self.store, self.snapshot = runtime, store, snapshot
                 self.changed_at = now
             quiet = max(0.0, now - self.changed_at)
+            chosen = base if base < .25 else (1.0 if quiet >= 10 else .5 if quiet >= 2 else base)
+            self.last_delay = chosen
         if store is not None and store not in self.subscribed and callable(getattr(store, "subscribe", None)):
             self.subscribed.add(store)
             store.subscribe(lambda: self.changed(store))
-        base = TUI_REFRESH_INTERVAL_SECONDS
-        if base < .25:
-            return base
-        return 1.0 if quiet >= 10 else .5 if quiet >= 2 else base
+        return chosen
 
 
 # LLM: 只有当前runtime需要动画才invalidate；安静期退避不改变typed事件的即时重绘或业务状态。
@@ -1492,9 +1514,26 @@ def _refresh_loop(
             if app_ref[0] is not None and active_runtime.needs_periodic_refresh():
                 app_ref[0].invalidate()
             elif cadence.store in cadence.subscribed and active_runtime is cadence.runtime:
-                # 先完成原有动画/终帧检查，再停钟。订阅在检查前已生效，期间的更新仍留在 event。
-                if cadence.signals.wait(None):
-                    break
+                # 先置 parked 再复核快照/活动状态，避免快拍跳过唤醒导致停钟丢事件。
+                with cadence.lock:
+                    cadence.parked = True
+                    changed = (
+                        cadence.store.snapshot() is not cadence.snapshot
+                        if callable(getattr(cadence.store, "snapshot", None))
+                        else False
+                    )
+                try:
+                    if active_runtime.needs_periodic_refresh():
+                        if app_ref[0] is not None:
+                            app_ref[0].invalidate()
+                        continue
+                    if changed:
+                        continue
+                    if cadence.signals.wait(None):
+                        break
+                finally:
+                    with cadence.lock:
+                        cadence.parked = False
     finally:
         cadence.signals.close()
 
@@ -1554,7 +1593,7 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
         return False
     root = getattr(navigation, "root_runtime", None)
     context = ((*scope[:3], scope[4]) if scope is not None
-               else _background_watch_context(agent, "", root))
+               else _background_watch_context(agent, "", root, refresh_home=True))
     changed = False
     with getattr(root, "_lock", nullcontext()):
         if not _background_poll_current(agent, root, _BackgroundPollReport(context)):
@@ -1579,7 +1618,10 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
                 navigation._background_watch_scope = scope
                 _reset_background_watch_cache(navigation)
     owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", None)
-    result = list_background_processes(Path(home), thread_id=thread_id, expected_owner_id=owner_id)
+    watch_active = bool(getattr(navigation.snapshot(), "background_watch_active", False))
+    result = list_background_processes(
+        Path(home), thread_id=thread_id, active_only=not watch_active, expected_owner_id=owner_id,
+    )
     if not result["projection_ok"]:
         if _background_watch_hard_projection(result):
             raise PermissionError("background process permission or owner check failed")
@@ -1607,7 +1649,7 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
         if (not _background_poll_current(agent, root, _BackgroundPollReport(context))
                 or getattr(navigation, "_background_watch_scope", None) != scope):
             return False
-        updated = bool(update(rows, active_count=result["active_count"]))
+        updated = bool(update(rows, active_count=result["active_count"], active_only=not watch_active))
         navigation._background_watch_valid_scope = scope
         navigation._bg_watch_consecutive_transient_failures = 0
         navigation._background_watch_stale = False
@@ -1631,7 +1673,7 @@ def _sync_background_watch(agent: object, navigation: object | None, *, session_
         return False
     root = getattr(navigation, "root_runtime", None) or runtime
     report = poll_report if poll_report is not None else _BackgroundPollReport(
-        _background_watch_context(agent, session_id, root), snapshot_ok=snapshot_ok)
+        _background_watch_context(agent, session_id, root, refresh_home=True), snapshot_ok=snapshot_ok)
     if not _background_watch_poll_current(agent, root, report):
         return False
     display_runtime = runtime_reader()

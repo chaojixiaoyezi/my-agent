@@ -1032,6 +1032,8 @@ class TuiTranscriptView:
     # LLM: 即使正文 provider 正在展示子代理详情页，权限审批浮层仍始终绑定根运行时，确保用户不会因浏览子代理而漏掉待批请求。
     # 函数用途: 返回全局审批面板当前应占的终端行数。
     def overlay_line_count(self) -> int:
+        if self.overlay_provider.state_store.snapshot().permission is None:
+            return 0
         return len(
             self.overlay_provider.frame(
                 self.provider.last_width
@@ -1190,7 +1192,7 @@ def make_tui_transcript_view(
         style="class:tui-transcript",
     )
     overlay_control = FormattedTextControl(
-        lambda: _flatten_lines(
+        lambda: [] if overlay_provider.state_store.snapshot().permission is None else _flatten_lines(
             overlay_provider.frame(provider.last_width).overlay_lines
         )
     )

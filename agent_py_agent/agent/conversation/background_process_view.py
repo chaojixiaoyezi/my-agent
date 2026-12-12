@@ -87,6 +87,7 @@ class _SessionSnapshot:
     stat_key: tuple[int, ...] = ()
     error_code: str = ""
     error_errno: int | None = None
+    thread_id: str | None = None
 
 
 # 目录只保留名单及代次，不延长被单文件缓存淘汰的正文寿命。
@@ -138,16 +139,21 @@ class BackgroundProcessSummary:
 def list_background_processes(owner_home: Path, *, thread_id: str | None = None, active_only: bool = False,
                               expected_owner_id: str | None = None) -> dict[str, object]:
     home = Path(owner_home).expanduser().absolute()
+    try:
+        resolved_home_path: Path | None = home.resolve()
+    except (OSError, RuntimeError):
+        resolved_home_path = None
+    resolved_home = str(resolved_home_path) if resolved_home_path is not None else None
     items, errors, unrelated_errors = [], [], []
     if expected_owner_id is not None and (type(expected_owner_id) is not str or not expected_owner_id
-            or canonical_observation_owner_id(home) != expected_owner_id):
+            or canonical_observation_owner_id(home, resolved=resolved_home_path) != expected_owner_id):
         return {"items": [], "active_count": 0, "total": 0, "projection_ok": False,
                 "errors": [{"error_code": "OWNER_MISMATCH", "reason_code": "OWNER_MISMATCH"}],
                 "unrelated_errors": [], "unscoped_error_count": 0}
     now = time.time()
-    for root, snapshot in _owner_session_snapshots(home, active_only=active_only):
+    for root, snapshot in _owner_session_snapshots(home, active_only=active_only, resolved_home=resolved_home):
         if snapshot.error:
-            destination = unrelated_errors if _unrelated_error(snapshot, home, thread_id, now) else errors
+            destination = unrelated_errors if _unrelated_error(snapshot, home, thread_id, now, resolved_home=resolved_home) else errors
             diagnostic = {"session_id": snapshot.session_id, "error": snapshot.error}
             if snapshot.error_code:
                 diagnostic["error_code"] = snapshot.error_code
@@ -159,7 +165,8 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
             continue
         try:
             payload = snapshot.payload
-            if thread_id and _record_thread_id(payload) != thread_id:
+            record_thread = snapshot.thread_id if snapshot.thread_id is not None else _record_thread_id(payload)
+            if thread_id and record_thread != thread_id:
                 continue
             # 概要只需一层归属字段副本；不把缓存中的可写 scope 字典交给概要消费者。
             summary_payload = dict(payload)
@@ -174,7 +181,7 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
             if isinstance(exc, OSError) and exc.errno is not None:
                 diagnostic["errno"] = exc.errno
             failed = replace(snapshot, error=type(exc).__name__, error_code=code)
-            destination = unrelated_errors if _unrelated_error(failed, home, thread_id, now) else errors
+            destination = unrelated_errors if _unrelated_error(failed, home, thread_id, now, resolved_home=resolved_home) else errors
             destination.append(diagnostic)
     active = [item for item in items if item["alive"] or item["wake_pending"]]
     selected = active if active_only else items
@@ -233,11 +240,11 @@ def _directory_stat_key(root: Path) -> tuple[int, ...]:
 
 # LLM: 目录错误与同名坏文件不得去重；仅有效记录按原优先级保留首项，错误保留真实errno，不将未知错误解释为瞬态。
 # 函数用途: 遍历本owner的快照，保留全部只读错误并去重成功展示项。
-def _owner_session_snapshots(home: Path, *, active_only: bool = False):
+def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_home: str | None = None):
     seen = set()
     for root in _session_directories(home, active_only=active_only):
         try:
-            snapshots = _directory_snapshots(root, home)
+            snapshots = _directory_snapshots(root, home, resolved_home=resolved_home)
         except (OSError, TypeError, ValueError) as exc:
             snapshots = (_SessionSnapshot(str(root), error=type(exc).__name__,
                 error_errno=exc.errno if isinstance(exc, OSError) else None),)
@@ -276,16 +283,18 @@ def _directory_projection_error(root, key, code, *, failure: OSError | None = No
 
 # LLM: 换代及准确瞬态异常共用四次完整尝试；权限优先立即失败，未知错误透传，不拿旧帧冒充稳定扫描。
 # 函数用途: 在扫描边界竞争时最多退避重试三次，耗尽统一报告目录读取期间换代。
-def _directory_snapshots(root: Path, home: Path) -> tuple[_SessionSnapshot, ...]:
+def _directory_snapshots(root: Path, home: Path, *, resolved_home: str | None = None) -> tuple[_SessionSnapshot, ...]:
     for attempt in range(_MAX_SCAN_ATTEMPT_COUNT):
         try:
-            snapshots = _directory_snapshot_attempt(root, home, allow_initial_missing=attempt == 0)
+            snapshots = _directory_snapshot_attempt(
+                root, home, allow_initial_missing=attempt == 0, resolved_home=resolved_home,
+            )
         except OSError as exc:
             denied = isinstance(exc, PermissionError) or exc.errno in _PERMISSION_SCAN_ERRNOS
             if not denied and not (isinstance(exc, (FileNotFoundError, ProcessLookupError)) or exc.errno in _TRANSIENT_SCAN_ERRNOS):
                 raise
             try:
-                key = (str(home.resolve()), str(root.resolve()))
+                key = (resolved_home if resolved_home is not None else str(home.resolve()), str(root.resolve()))
             except OSError:
                 # 规范化本身也被拒绝时保留最初错误，不让额外文件系统访问掩盖它。
                 key = (str(home), str(root))
@@ -299,7 +308,9 @@ def _directory_snapshots(root: Path, home: Path) -> tuple[_SessionSnapshot, ...]
 
 
 # 名单缓存不受目录粗时间窗限制；每个文件仍独立核验指纹、可信窗口及原复核期限。
-def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing: bool = True) -> tuple[_SessionSnapshot, ...]:
+def _directory_snapshot_attempt(
+    root: Path, home: Path, *, allow_initial_missing: bool = True, resolved_home: str | None = None,
+) -> tuple[_SessionSnapshot, ...]:
     try:
         before = _directory_stat_key(root)
     except FileNotFoundError:
@@ -308,15 +319,17 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
         return ()
     descriptor = open_directory_beneath(root, ()) if _supports_dir_fd() else None
     try:
-        return _read_directory_snapshot(root, home, before, descriptor)
+        return _read_directory_snapshot(root, home, before, descriptor, resolved_home=resolved_home)
     finally:
         if descriptor is not None:
             os.close(descriptor)
 
 
-def _read_directory_snapshot(root: Path, home: Path, before: tuple[int, ...], dir_fd: int | None):
+def _read_directory_snapshot(
+    root: Path, home: Path, before: tuple[int, ...], dir_fd: int | None, *, resolved_home: str | None = None,
+):
     now = time.monotonic()
-    key = (str(home.resolve()), str(root.resolve()))
+    key = (resolved_home if resolved_home is not None else str(home.resolve()), str(root.resolve()))
     entry = _lookup_directory_cache(key)
     expired = entry is not None and not 0 <= now - entry.cached_at < _CACHE_RECHECK_SECONDS
     if entry is not None and entry.dir_stat_key == before and not expired:
@@ -328,9 +341,14 @@ def _read_directory_snapshot(root: Path, home: Path, before: tuple[int, ...], di
     session_ids = tuple(name[:-5] for name in names)
     cached: dict[str, _SessionSnapshot] = {}
     # 先复核本轮命中的快照，避免加载缺失项时淘汰尚未读取的有效快照。
-    if not expired:
+    if not expired and session_ids:
+        cache_prefix = f"{home}\0{root}\0"
+        check_now = time.monotonic()
         for session_id in session_ids:
-            snapshot = _cached_file_snapshot(root, session_id, home, dir_fd=dir_fd)
+            snapshot = _cached_file_snapshot(
+                root, session_id, home,
+                dir_fd=dir_fd, cache_prefix=cache_prefix, now=check_now,
+            )
             if snapshot is not None:
                 cached[session_id] = snapshot
     snapshots = tuple(cached.get(session_id) or _file_snapshot(root, session_id, home, force_read=True, dir_fd=dir_fd)
@@ -361,25 +379,29 @@ def _file_cache_key(root: Path, session_id: str, home: Path) -> str:
     return "\0".join((str(home), str(root), session_id))
 
 
-def _verified_file_snapshot(path: Path | tuple[int, str], candidate: _SessionSnapshot | None,
+def _verified_file_snapshot(candidate: _SessionSnapshot | None,
                             before: tuple[int, ...], now: float) -> _SessionSnapshot | None:
     if (candidate is not None and candidate.stat_key == before
-            and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS
-            and _file_stat_key(path) == before):
+            and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS):
         return candidate
     return None
 
 
-def _cached_file_snapshot(root: Path, session_id: str, home: Path, *, dir_fd: int | None) -> _SessionSnapshot | None:
-    candidate = _FILE_CACHE.get(_file_cache_key(root, session_id, home))
+def _cached_file_snapshot(
+    root: Path, session_id: str, home: Path, *,
+    dir_fd: int | None = None, cache_prefix: str | None = None, now: float | None = None,
+) -> _SessionSnapshot | None:
+    key = f"{cache_prefix}{session_id}" if cache_prefix is not None else _file_cache_key(root, session_id, home)
+    candidate = _FILE_CACHE.get(key)
     if candidate is None:
         return None
-    name, now = f"{session_id}.json", time.monotonic()
+    name = f"{session_id}.json"
+    observed_at = time.monotonic() if now is None else now
     path = (dir_fd, name) if dir_fd is not None else root / name
     try:
         before = _file_stat_key(path)
         if cache_entry_trustworthy(before[2]):
-            return _verified_file_snapshot(path, candidate, before, now)
+            return _verified_file_snapshot(candidate, before, observed_at)
     except OSError:
         # 读取缺失项时统一生成逐文件诊断，复核阶段不解码正文或缓存新条目。
         pass
@@ -398,13 +420,14 @@ def _file_snapshot(root: Path, session_id: str, home: Path, *,
         before = _file_stat_key(path)
         trusted = cache_entry_trustworthy(before[2])
         if trusted and not force_read:
-            candidate = _verified_file_snapshot(path, _FILE_CACHE.get(key), before, now)
+            candidate = _verified_file_snapshot(_FILE_CACHE.get(key), before, now)
             if candidate is not None:
                 return candidate
         raw = _read_session_payload(root, session_id)
         payload = raw if isinstance(raw, dict) else None
         payload = _validate_session_payload(raw, session_id, home)
-        snapshot = _SessionSnapshot(session_id, payload, mtime_ns=before[2], verified_at=now)
+        snapshot = _SessionSnapshot(session_id, payload, mtime_ns=before[2], verified_at=now,
+                                    thread_id=_record_thread_id(payload))
     except RetiredProcessRecord:
         snapshot = _SessionSnapshot(session_id, mtime_ns=before[2], verified_at=now)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
@@ -456,7 +479,9 @@ def _raw_record_scopes(payload: object) -> tuple[dict, ...]:
 
 # LLM: 空观察线程也可隔离严格确认的非空其他线程；坏记录的空串/坏类型/owner或激活归属冲突仍不得洗白。
 # 函数用途: 每次观察重新判断坏文件是否与当前会话无关。
-def _unrelated_error(snapshot: _SessionSnapshot, home: Path, thread_id: str | None, now: float) -> bool:
+def _unrelated_error(
+    snapshot: _SessionSnapshot, home: Path, thread_id: str | None, now: float, *, resolved_home: str | None = None,
+) -> bool:
     if thread_id is not None and not isinstance(thread_id, str) or not isinstance(snapshot.payload, dict):
         return False
     if any(key in snapshot.payload and not isinstance(snapshot.payload[key], dict) for key in _SCOPE_FIELDS):
@@ -480,7 +505,7 @@ def _unrelated_error(snapshot: _SessionSnapshot, home: Path, thread_id: str | No
         return False
     if thread_id and thread_id.strip() in {value.strip() for value in threads}:
         return False
-    return bool(threads or owners and str(home.resolve()) not in owners)
+    return bool(threads or owners and (resolved_home if resolved_home is not None else str(home.resolve())) not in owners)
 
 
 class ProcessLogScopeDeniedError(ValueError):

@@ -121,6 +121,7 @@ class TuiAgentNavigationState:
         self._path: list[str] = []
         self._background_rows: tuple[dict, ...] = ()
         self._background_count = 0
+        self._background_rows_active_only = False
         self._event_cursors: dict[str, int] = {}
         self._goal_published: set[str] = set()
         self._final_response_keys: dict[str, str] = {}
@@ -142,12 +143,19 @@ class TuiAgentNavigationState:
 
     # LLM: 只更新有界显示行，不发信号、不改变运行；旧选择按准确 session 身份保留。
     # 函数用途: 刷新后台驻留徽标和已经打开的实时观察页。
-    def update_background_watch_rows(self, value: object, *, active_count: int | None = None) -> bool:
+    def update_background_watch_rows(
+        self, value: object, *, active_count: int | None = None, active_only: bool = False,
+    ) -> bool:
         rows = background_watch_rows(value)
         count = sum(row.get("alive") is True or row.get("wake_pending") is True for row in rows) if active_count is None else max(0, int(active_count))
         with self._lock:
-            if rows == self._background_rows and count == self._background_count:
+            # 空的完整帧也用于清空旧范围；局部帧不能证明已选历史项消失。
+            if not active_only and not rows:
+                self._selected_by_parent.pop("bg:watch", None)
+            if (rows == self._background_rows and count == self._background_count
+                    and active_only == self._background_rows_active_only):
                 return False
+            self._background_rows_active_only = active_only
             self._background_rows = rows
             self._background_count = count
             if self._selected_by_parent.get("") == "bg:watch" and not count:
@@ -163,7 +171,8 @@ class TuiAgentNavigationState:
         runtime = self._runtime_for_locked("bg:watch")
         ids = [f"bg:{row['session_id']}" for row in self._background_rows]
         selected = self._selected_by_parent.get("bg:watch", "")
-        if selected not in ids:
+        # 重开时只保留选择 ID，不复用历史行或日志；首个完整帧确认已经移除后才回退。
+        if selected not in ids and not (selected and self._background_rows_active_only):
             selected = ids[0] if ids else ""
             self._selected_by_parent["bg:watch"] = selected
         block_id = "background:watch"

@@ -523,7 +523,8 @@ def process_session_store_root(workspace_root: str | Path, owner_scope_root: obj
     owner_text = str(owner_scope_root or "").strip()
     if not owner_text:
         return workspace / ".background_jobs" / "process_sessions"
-    owner = Path(owner_text).expanduser().resolve(strict=False)
+    owner = (workspace if owner_text == str(workspace_root).strip()
+             else Path(owner_text).expanduser().resolve(strict=False))
     digest = hashlib.sha256(str(owner).encode("utf-8")).hexdigest()[:20]
     return owner.parent / ".my-agent-runtime" / "process_sessions" / digest
 

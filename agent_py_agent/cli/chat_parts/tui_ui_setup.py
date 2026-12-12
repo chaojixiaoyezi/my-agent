@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import signal
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -762,6 +764,12 @@ def _assemble_tui_application(
         cursor=CursorShape.BLOCK,
         min_redraw_interval=APP_REDRAW_INTERVAL_SECONDS,
         max_render_postpone_time=APP_RENDER_POSTPONE_SECONDS,
+        terminal_size_polling_interval=(
+            None
+            if getattr(signal, "SIGWINCH", None) is not None
+            and threading.current_thread() is threading.main_thread()
+            else 0.5
+        ),
         before_render=lambda application: None if getattr(application, "_my_agent_model_menu_active", False) else _before_tui_render(
             application,
             parts.input_area,
