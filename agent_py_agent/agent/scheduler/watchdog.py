@@ -75,7 +75,29 @@ def remember_duration(job, run):
     return {**job, 'round_durations': samples}
 
 
+def pickup_streak(job):
+    attention = job.get('attention')
+    episode = attention.get('pickup_delay') if isinstance(attention, Mapping) else None
+    if (isinstance(episode, Mapping) and episode.get('generation') == job.get('definition_generation', 1)
+            and type(episode.get('count')) is int and 0 < episode['count'] <= ESCALATION_COUNT):
+        return episode
+    return {}
+
+
+def queued_pickup_at(run, job):
+    """按原到期时点观察，反复领取、退回或重启都不能推迟提醒。"""
+    schedule = job.get('schedule') or {}
+    if (run.get('status') != 'queued' or run.get('trigger') != 'due' or run.get('started_at')
+            or run.get('cancel_requested_at') or run.get('rule_id') or schedule.get('kind') != 'every'
+            or job.get('status') != 'active' or run.get('definition_generation', 1) != job.get('definition_generation', 1)):
+        return 0
+    remaining = ESCALATION_COUNT - pickup_streak(job).get('count', 0)
+    return run['scheduled_for'] + remaining * schedule['every_seconds'] if remaining > 0 else 0
+
+
 def check_at(run, job, next_slot):
+    if run.get('status') == 'queued':
+        return queued_pickup_at(run, job)
     if run.get('cancel_requested_at') and run.get('cancel_initiated_by') != 'system':
         return 0
     if run.get('status') not in ('running', 'waiting'):
@@ -96,9 +118,11 @@ def defer_read(watch, now, error):
 
 # 唤醒索引失读时也须由维护工位投递，不能依赖同一条受损的唤醒队列。
 STALL_DECISIONS = frozenset({'stall_escalation', 'stall_uncertain', 'wake_read_unavailable'})
+# 单个监控的变更和延迟按原会话投递，不与跨监控的停滞裁决合并。
+JOB_WAKE_EVENTS = frozenset({'monitor_changed', 'pickup_delay'})
 
 
-def next_notice_time(job, now, *, events=STALL_DECISIONS | {'monitor_changed'}):
+def next_notice_time(job, now, *, events=STALL_DECISIONS | JOB_WAKE_EVENTS):
     if job.get('status') == 'deleted':
         return 0.
     notices = (job.get('attention') or {}).get('notices', ())
@@ -125,7 +149,7 @@ def due_entries(store, next_slot):
         job = store['jobs'].get(key) or {}
         if due := next_notice_time(job, 0, events=STALL_DECISIONS):
             entries.append((due, 'attention', key))
-        if due := next_notice_time(job, 0, events=('monitor_changed',)):
+        if due := next_notice_time(job, 0, events=JOB_WAKE_EVENTS):
             entries.append((due, 'change_notice', key))
     batch = store.get('stall_batch') or {}
     if batch.get('until'):

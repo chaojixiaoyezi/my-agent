@@ -25,7 +25,12 @@ from ..common.nofollow_fs import (
 )
 from . import watchdog
 from .rules import normalize_rules
-from .schedule import ScheduleValidationError, iso_from_timestamp
+from .schedule import (
+    ScheduleValidationError,
+    compute_next_run,
+    default_misfire_grace_seconds,
+    iso_from_timestamp,
+)
 
 _RUNTIME_FIELDS = frozenset({'next_run_at', 'last_run_at', 'last_run_status', 'last_error_code',
     'run_count', 'consecutive_failures', 'backoff_until', 'precheck_checkpoint', 'result',
@@ -504,12 +509,27 @@ def next_alias(store):
     return f"job{max(numbers, default=0) + 1:02d}"
 
 
-# LLM: 由原 claim 事务调用；仅第一次实际开工写统计，重入 mark_running 不重复增加。
-# 函数用途: 在已有仓库锁内把实际开工投回原 job。
+def uses_interval_window(job):
+    schedule = job.get('schedule') or {}
+    return (not job.get('rule_id') and not job.get('rules') and schedule.get('kind') == 'every'
+            and job.get('misfire_grace_seconds') == default_misfire_grace_seconds(schedule))
+
+
 def record_run_start(repository,store,run,now):
     if not run.get('started_at'):
-        identifier=str(run['job_id'])
-        store['jobs'][identifier]=record_start(repository._require_job(store,identifier),run,now)
+        identifier = str(run['job_id'])
+        job = record_start(repository._require_job(store, identifier), run, now)
+        if run.get('trigger') == 'due' and not run.get('rule_id') and run_matches_definition(job, run):
+            from .monitor_attention import record_pickup, update_attention_due
+
+            job = record_pickup(job, run['scheduled_for'], now)
+            # 等候期间连下一轮也过期时，本次开工覆盖积压。仍在宽限内的下一轮
+            # 和开工后的重叠继续由原终态策略处理。
+            pending = job.get('next_run_at', 0)
+            if pending > 0 and now - pending > job['misfire_grace_seconds'] and uses_interval_window(job):
+                job['next_run_at'] = compute_next_run(job['schedule'], after=now)
+            update_attention_due(store, job, now)
+        store['jobs'][identifier] = job
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1171,7 +1191,6 @@ def monitor_description_block(owner_home_or_service, job_id) -> dict | None:
 
 
 def register_stall(store, job, terminal, now):
-    from .schedule import compute_next_run
 
     batch = dict(store.get('stall_batch') or {})
     # 未处理的上一批保持同一截止，避免进程重启或持续涌入推迟结算。

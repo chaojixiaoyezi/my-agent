@@ -92,7 +92,7 @@ from .history_index import (
     history_source_anchor,
     history_source_extends,
 )
-from .monitor_attention import normalize_notice_policy, update_attention_due
+from .monitor_attention import normalize_notice_policy, record_pickup, update_attention_due
 from .monitor_state import (
     adapt_definition_generations,
     close_batch,
@@ -102,6 +102,7 @@ from .monitor_state import (
     restore_persisted_store,
     run_matches_definition,
     sync_definition_generations,
+    uses_interval_window,
 )
 from .notification_binding import normalize_notification_binding
 from .policy import ADOPTION_TRIGGER, apply_run_policy, normalize_policy
@@ -132,7 +133,8 @@ _MAX_PROMPT_CHARS = 32_000
 _MAX_SKILL_REFS_COUNT = 32
 # 手动派活默认推迟 2 秒再入队：给调用方一个可确认的窗口，避免同一时刻重复派发。
 _MANUAL_DISPATCH_DELAY_SECONDS = 2.0
-_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:v2:"
+# 旧的派生索引只含开工后的观察时点，升级时也要看见已经在排队的轮次。
+_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:v3:"
 # 调度仓库单个状态文件允许缓存的最大字节数。
 _STORE_PAYLOAD_CACHE_MAX_BYTES = 4 * 1024 * 1024
 # 每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。
@@ -1343,6 +1345,9 @@ class _SchedulerReservationOperations:
                 view.pop("coalesced_occurrences", None)
                 if coalesced:
                     view["coalesced_occurrences"] = coalesced
+            if slot != job["next_run_at"] and not rule_id:
+                view = record_pickup(view, job["next_run_at"], current, skipped=True, replacement=slot)
+                update_attention_due(store, view, current)
             store["jobs"][job_id] = merge_rule_view(store["jobs"][job_id], view)
             if len(reserved) + len(skipped) >= max_selected:
                 break
@@ -1832,6 +1837,9 @@ class _SchedulerRunOperations:
             # 同一终态事务里更新需处理事项、同因计数与退避（P0-3）；提醒正文在事务外发送。
             from .monitor_attention import apply_attention
             updated = watchdog.remember_duration(store["jobs"][job_id], terminal)
+            if (terminal.get('error_code') == 'SCHEDULER_QUEUE_EXPIRED' and terminal.get('trigger') == 'due'
+                    and not terminal.get('started_at') and run_matches_definition(updated, terminal)):
+                updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True)
             automatic_stop = (terminal.get('cancel_initiated_by') == 'system' and
                               (terminal.get('cancel_cleanup_settlement') or {}).get('source') != 'owner_requested_new_round')
             if automatic_stop:
@@ -1843,6 +1851,19 @@ class _SchedulerRunOperations:
             if automatic_stop:
                 from .monitor_state import register_shared_decisions
                 register_shared_decisions(store, now)
+
+    def observe_queued_pickup(self, run_id, now):
+        # 观察索引只是候选。与开工、改计划、取消共用原事务，已换代的候选不能提醒。
+        with self._mutation_scope() as (store, admission):
+            run = self._require_run(store, run_id)
+            job = self._require_job(store, run['job_id'])
+            if not run_matches_definition(job, run) or not (0 < watchdog.queued_pickup_at(run, job) <= now):
+                return False
+            updated = record_pickup(job, run['scheduled_for'], now, queue_stalled=True)
+            store['jobs'][job['job_id']] = {**updated, 'version': job['version'] + 1}
+            update_attention_due(store, updated, now)
+            self._write_store_unlocked(store, admission)
+            return True
 
     # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
     # 函数用途: 在原事务内用 update(job)->job 更新监控的 attention。
@@ -4192,6 +4213,8 @@ class _SchedulerStorePatch:
         for job_id, job in self.jobs.items():
             if job is not None:
                 store["jobs"][job_id] = job
+                if job.get('attention') != (old['jobs'].get(job_id) or {}).get('attention'):
+                    update_attention_due(store, job, job['updated_at'])
         for key in self.removed_runs:
             store["runs"].pop(key, None)
         store["runs"].update(self.runs)
@@ -5184,14 +5207,13 @@ def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
         return scheduled_for
     grace = int(job["misfire_grace_seconds"])
     schedule = job["schedule"]
-    if (not overlap and not job.get("rule_id") and schedule["kind"] == "every"
-            and grace == default_misfire_grace_seconds(schedule)):
+    if not overlap and uses_interval_window(job):
         interval = int(schedule["every_seconds"])
         if current < scheduled_for + interval:
             return scheduled_for
-        # 宽限覆盖整个间隔时，最新自然时点始终可用。按锚点直接定位，停机再久也只领一次。
-        if grace >= interval:
-            return compute_next_run(schedule, after=current) - interval
+        # 按锚点直接定位，停机再久也只领一次。不能拿前一轮的迟到时间判定最新轮已过期。
+        latest = compute_next_run(schedule, after=current) - interval
+        return latest if current - latest <= grace else None
     return scheduled_for if current - grace_start <= grace else None
 
 

@@ -46,26 +46,42 @@ def test_exhausted_cancel_slice_cannot_starve_due_and_dispatch(tmp_path, owner, 
     assert run["wake_signal_id"] and run["scheduled_for"] == job["next_run_at"]
 
 
-@pytest.mark.parametrize("owner", OWNERS)
-def test_pinned_user_turn_preserves_due_wake_without_claim_churn(tmp_path, owner):
-    from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler
-    from agent_py_agent.agent.conversation.run_claim import ConversationRunLaneRequest, conversation_run_lane
+def _background_scheduler(agent):
+    from agent_py_agent.agent.conversation import (
+        BackgroundMainAgentRuntime,
+        BackgroundMainAgentScheduler,
+    )
 
-    agent, repo, job = _case(tmp_path, owner)
     store = agent.conversation_store
     runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=agent.delivery_service)
-    scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": store})
+    return BackgroundMainAgentScheduler({"runtime": runtime, "store": store})
+
+
+def _foreground(store, thread):
+    from agent_py_agent.agent.conversation.run_claim import (
+        ConversationRunLaneRequest,
+        conversation_run_lane,
+    )
+
+    return conversation_run_lane(ConversationRunLaneRequest(
+        store=store, thread_id=thread, claim_task_id="foreground", reason="user_input",
+        carries_user_input=True, recover_same_task_only=True, lease_seconds=3600,
+        heartbeat_interval_seconds=300, interrupt_check=lambda: False,
+    ))
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_pinned_user_turn_preserves_due_wake_without_claim_churn(tmp_path, owner):
+    agent, repo, job = _case(tmp_path, owner)
+    store = agent.conversation_store
+    scheduler = _background_scheduler(agent)
     now = job["next_run_at"]
     agent.scheduler_service.enqueue_ready_runs(now=now)
     (run,) = _job_runs(repo, job["job_id"])
     now = max(now, run["dispatch_after"])
     agent.scheduler_service.enqueue_ready_runs(now=now)
     thread = run["thread_id"]
-    with conversation_run_lane(ConversationRunLaneRequest(
-        store=store, thread_id=thread, claim_task_id="foreground", reason="user_input",
-        carries_user_input=True, recover_same_task_only=True, lease_seconds=3600,
-        heartbeat_interval_seconds=300, interrupt_check=lambda: False,
-    )):
+    with _foreground(store, thread):
         for step in range(3):
             assert scheduler.tick_thread(thread, now=now + step) == []
         pending = repo.get_active_run(run["run_id"])
@@ -85,7 +101,9 @@ def _interval(repo, job, seconds, grace):
 
 
 @pytest.mark.parametrize("owner", OWNERS)
-@pytest.mark.parametrize("seconds,grace,now,slot", [(600, 300, 1301, 1000), (60, 60, 1121, 1120)])
+@pytest.mark.parametrize("seconds,grace,now,slot", [
+    (600, 300, 1301, 1000), (60, 60, 1121, 1120), (600, 300, 1601, 1600),
+])
 def test_late_interval_keeps_one_current_slot_without_drift(tmp_path, owner, seconds, grace, now, slot):
     _, repo, job = _case(tmp_path, owner)
     job = _interval(repo, job, seconds, grace)
@@ -99,3 +117,64 @@ def test_late_interval_keeps_one_current_slot_without_drift(tmp_path, owner, sec
     assert [(row["scheduled_for"], row["error_code"]) for row in history] == (
         [] if slot == 1000 else [(1000, "SCHEDULER_MISFIRE_GRACE_EXPIRED")]
     )
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("cause", ["queued", "grace"])
+def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cause):
+    from agent_py_agent.tests.test_scheduler_stall_watchdog import _tick
+    from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import _notices
+
+    agent, repo, job = _case(tmp_path, owner)
+    job = _interval(repo, job, 60, 60 if cause == "queued" else 5)
+    scheduler = _background_scheduler(agent)
+
+    def advance(now, steps):
+        _tick(agent, now, steps=steps)
+        for signal in agent.conversation_store.wakes.pending():
+            if signal.metadata.get("scheduler_attention_delivery"):
+                assert signal.thread_id in scheduler.ready_thread_ids(now=now)
+                assert scheduler.tick_thread(signal.thread_id, now=now) == []
+
+    if cause == "queued":
+        agent.scheduler_service.enqueue_ready_runs(now=1000)
+        (run,) = _job_runs(repo, job["job_id"])
+    else:
+        for now in (1006, 1066):
+            assert not repo.reserve_due_runs(now=now)
+    with _foreground(agent.conversation_store, job["thread_id"]):
+        advance(1119, 4)
+        assert not _notices(agent, job)
+        if cause == "grace":
+            assert not repo.reserve_due_runs(now=1126)
+        advance(1181 if cause == "queued" else 1126, 6)
+        assert len(_notices(agent, job)) == 1
+        advance(1306, 6)
+    notices = _notices(agent, job)
+    assert len(notices) == 1 and "按时" in notices[0] and "暂停监控" in notices[0]
+    current = repo.get_job(job["job_id"])
+    assert current["status"] == "active" and not current["consecutive_failures"]
+    if cause == "queued":
+        (pending,) = _job_runs(repo, job["job_id"])
+        assert pending["run_id"] == run["run_id"] and not pending["started_at"]
+        wake = agent.conversation_store.wakes.pending_one(pending["wake_signal_id"])
+        claim = agent.scheduler_service.claim_wake(wake, now=1307).claim
+        repo.mark_run_running(pending["run_id"], claim.claim_id, now=1307)
+        agent.scheduler_service.finish(claim, status="done", now=1308)
+        assert not repo.reserve_due_runs(now=1309)
+        assert repo.get_job(job["job_id"])["next_run_at"] == 1360
+    else:
+        # 如期启动一轮后，下一段独立的连续漏跑再提醒一次。
+        now = current["next_run_at"]
+        assert now > 1306
+        agent.scheduler_service.enqueue_ready_runs(now=now)
+        (run,) = _job_runs(repo, job["job_id"])
+        assert run["scheduled_for"] == now
+        wake = agent.conversation_store.wakes.pending_one(run["wake_signal_id"])
+        claim = agent.scheduler_service.claim_wake(wake, now=now).claim
+        repo.mark_run_running(run["run_id"], claim.claim_id, now=now)
+        agent.scheduler_service.finish(claim, status="done", now=now + 1)
+        for step in range(1, 4):
+            assert not repo.reserve_due_runs(now=now + 60 * step + 6)
+        advance(now + 190, 6)
+        assert len(_notices(agent, job)) == 2

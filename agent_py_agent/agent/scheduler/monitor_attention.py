@@ -7,7 +7,14 @@ import uuid
 from collections.abc import Mapping
 from copy import deepcopy
 
-from .watchdog import ESCALATION_COUNT, STALL_CODE, STALL_DECISIONS, next_notice_time
+from .watchdog import (
+    ESCALATION_COUNT,
+    JOB_WAKE_EVENTS,
+    STALL_CODE,
+    STALL_DECISIONS,
+    next_notice_time,
+    pickup_streak,
+)
 
 
 # 本模块是调度记账的叶子模块（不反向依赖 scheduler 其它模块，避免进入运行时导入环）；ValueError 子类，调用方按 ValueError 拒绝。
@@ -197,6 +204,38 @@ def queue_monitor_change(job, revision, summary, preview, now):
 NOTICE_RETRY_SECONDS = 60
 
 
+def record_pickup(job, scheduled_for, now, *, skipped=False, replacement=None, queue_stalled=False):
+    """漏跑和开工延迟共用同一段计数，与业务失败、结果未确认分别记账。"""
+    schedule = job.get('schedule') or {}
+    if schedule.get('kind') != 'every' or job.get('rule_id') or job.get('rules'):
+        return job
+    period = schedule['every_seconds']
+    late = max(0, now - scheduled_for)
+    episode = pickup_streak(job)
+    attention = dict(job.get('attention') or {})
+    # 同一次合并只记一次。本轮开工既不再累加，也不提前宣告恢复。
+    if not skipped and not queue_stalled and episode.get('replacement') == scheduled_for:
+        return job
+    if not skipped and not queue_stalled and late <= min(period / 2, job['misfire_grace_seconds']):
+        if not episode:
+            return job
+        attention.pop('pickup_delay', None)
+    else:
+        previous = episode.get('count', 0)
+        # 一次停机跨过很多时点，只有一次调度观察。已持久排队的轮次则有连续等待的证据。
+        count = ESCALATION_COUNT if queue_stalled else min(ESCALATION_COUNT, previous + 1)
+        attention['pickup_delay'] = {'generation': job.get('definition_generation', 1), 'count': count,
+                                     'replacement': replacement}
+        if previous < ESCALATION_COUNT == count:
+            notices = attention.get('notices', ())
+            if not any(n['event'] == 'pickup_delay' and n['status'] == 'pending' for n in notices):
+                notice = _notice('pickup_delay', 'interval_late',
+                    f"监控「{monitor_name(job)}」连续多轮未能按时开始。系统会继续调度，错过的轮次不会逐一补跑。"
+                    "你可以继续等待，或回复「调长间隔」或「暂停监控」。", now)
+                attention['notices'] = [*notices, notice]
+    return {**job, 'attention': attention}
+
+
 def queue_wake_read_decision(job, run, now):
     if job.get('status') == 'deleted':
         return job
@@ -338,8 +377,8 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
     attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
     episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
     queued = [item for item in attention.get('notices', []) if isinstance(item, dict)]
-    changes = [item for item in queued if item['event'] == 'monitor_changed' and item['status'] == 'pending']
-    notices = [item for item in queued if item['event'] != 'monitor_changed' or item['status'] != 'pending']
+    job_notices = [item for item in queued if item['event'] in JOB_WAKE_EVENTS and item['status'] == 'pending']
+    notices = [item for item in queued if item['event'] not in JOB_WAKE_EVENTS or item['status'] != 'pending']
     # 本轮结果已经（或正冻结待重投）发往来源路由时，失败/跳过/恢复由这条结果告知，不再另发一条提醒（只记账）。
     #   仅当本轮答复已作为 canonical 记录真实写入本地来源会话（transcript_delivered=True、origin 模式且无另绑通知目标）
     #   时，not_applicable 才与渠道 sent 同等视为已送达；投影为空的内部标签回复或外发目标不支持主动推送均不能吞掉提醒。
@@ -467,7 +506,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
     decisions = [n for n in notices if n['event'] in STALL_DECISIONS and n['status'] == 'pending']
     remaining = max(0, PENDING_NOTICES_MAX_COUNT - len(decisions))
     ordinary = [n for n in notices if n not in decisions]
-    attention['notices'] = changes + decisions + (ordinary[-remaining:] if remaining else [])
+    attention['notices'] = job_notices + decisions + (ordinary[-remaining:] if remaining else [])
     attention['updated_at'] = now
     updated['attention'] = attention
     return updated
