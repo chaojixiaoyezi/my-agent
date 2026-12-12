@@ -19,7 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -32,7 +32,7 @@ from .settings.defaults import register_resident_owner_capacity
 logger = logging.getLogger(__name__)
 
 
-# 原构造是本地CPU/私有目录装配，不含模型请求；GIL构建并发只会争用受理线程。
+# 后台构造独立限流。已领取的交互请求受执行工位、在途准入和池实例预算约束。
 # 有界槽位独立于池锁/运行中Agent租约，热命中和原并发执行不等待此槽位。
 _OWNER_CONSTRUCTION_SLOTS = threading.BoundedSemaphore(
     1 if getattr(sys, "_is_gil_enabled", lambda: True)() else max(1, min(4, os.cpu_count() or 1)))
@@ -58,6 +58,15 @@ def apply_owner_construction_slots() -> int:
 # 类用途: 表示所有实例预算均被缓存、构建或在途退役对象占用。
 class PoolCapacityExceededError(RuntimeError):
     """Owner agent pool live-instance capacity exhausted."""
+
+
+class OwnerBuildPending(Exception):
+    """只传递尚未完成的构造，唤醒后不能直接使用旧代对象。"""
+
+    def __init__(self, owner, future: Future):
+        super().__init__("owner build pending")
+        self.owner = owner
+        self.future = future
 
 
 # LLM: Caller holds the pool mutex; a build reservation counts until atomically replaced by a cached result.
@@ -210,6 +219,7 @@ def build_owner_scoped_agent(
     workspace_roots: Any,
     *,
     channel_runtime_health_provider: RuntimeHealthProvider | None = None,
+    foreground: bool = False,
 ) -> Any:
     """按 owner 建一个作用域 SimpleAgent(独立 home/记忆/local_store)。延迟导入防循环。"""
     from .plugin_host.owner_context import require_unmanaged_pool_owner
@@ -217,7 +227,7 @@ def build_owner_scoped_agent(
     require_unmanaged_pool_owner(base_config, owner)
     from .core import SimpleAgent
 
-    with _OWNER_CONSTRUCTION_SLOTS:
+    with nullcontext() if foreground else _OWNER_CONSTRUCTION_SLOTS:
         agent = SimpleAgent(
             _config_with_owner(base_config, owner),
             root,
@@ -348,7 +358,8 @@ class OwnerScopedAgentPool:
 
     # LLM: Normal hits pin at the original mutex boundary; recovery releases its temporary lease before reload and cleans up all errors.
     # 函数用途: 原子租用后检查目录；有容量则合流重建，在途满池按续作要求原地修复且不泄漏租用。
-    def _get(self, owner: Any, *, hard: bool, touch: bool, force_reload: bool, pin: bool) -> Any | None:
+    def _get(self, owner: Any, *, hard: bool, touch: bool, force_reload: bool, pin: bool,
+             foreground: bool = False) -> Any | None:
         self._require_pool_owner(owner)
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         if force_reload:
@@ -380,7 +391,7 @@ class OwnerScopedAgentPool:
             if hit is None:
                 if not hard and not self._room_for_soft():
                     return None
-                hit = self._build_once(key, owner, hard=hard, pin=pin)
+                hit = self._build_once(key, owner, hard=hard, pin=pin, foreground=foreground)
                 if hit is not None and touch:
                     with self._lock:
                         if self._hard_agents.get(key) is hit or self._soft_agents.get(key) is hit:
@@ -399,13 +410,16 @@ class OwnerScopedAgentPool:
 
     # LLM: Builder/Future waits remain lock-external; waiters iteratively reacquire a current pinned cache entry, never recurse across evicted generations.
     # 函数用途: 合流并有界构造实例；旧代在醒来前已淘汰时循环重查，避免竞争累积调用栈。
-    def _build_once(self, key: tuple, owner: Any, *, hard: bool, pin: bool = False) -> Any | None:
+    def _build_once(self, key: tuple, owner: Any, *, hard: bool, pin: bool = False,
+                    foreground: bool = False) -> Any | None:
         while True:
             future, creator = _pool_reserve_build(self, key, hard=hard)
             if future is None:
                 return None
             if creator:
                 break
+            if foreground and not future.done():
+                raise OwnerBuildPending(owner, future)
             result = future.result()
             if not hard and not pin:
                 return result
@@ -413,7 +427,8 @@ class OwnerScopedAgentPool:
             if hit is not None:
                 return hit
         try:
-            candidate = self._builder(self._base_config, self._root, owner, self._workspace_roots)
+            options = {"foreground": True} if foreground else {}
+            candidate = self._builder(self._base_config, self._root, owner, self._workspace_roots, **options)
             result = self._store(key, candidate, hard=hard, reservation=future, pin=pin)
             future.set_result(result)
             return result
@@ -482,8 +497,8 @@ class OwnerScopedAgentPool:
     # LLM: Cache hits/promotions and build publication increment pins under that same mutex; no business code runs on an evictable result.
     # 函数用途: 原子取得并租用owner实例，构造及等待Future不持池锁，退出或归属拒绝时归还租用。
     @contextmanager
-    def acquire_pinned(self, owner: Any, *, force_reload: bool = False, hard: bool = True):
-        agent = self._get(owner, hard=hard, touch=True, force_reload=force_reload, pin=True)
+    def acquire_pinned(self, owner: Any, *, force_reload: bool = False, hard: bool = True, foreground: bool = False):
+        agent = self._get(owner, hard=hard, touch=True, force_reload=force_reload, pin=True, foreground=foreground)
         try:
             yield agent
         finally:

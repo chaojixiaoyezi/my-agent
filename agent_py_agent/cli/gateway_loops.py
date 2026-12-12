@@ -4642,7 +4642,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 self._drop_owner_planner_scope(key)
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
-                self._owner_schedulers[key] = self._new_owner_scheduler(scoped_agent)
+                try:
+                    self._owner_schedulers[key] = self._new_owner_scheduler(scoped_agent)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "GATEWAY_OWNER_SCHEDULER_INIT_FAILED owner_instance=%x error_type=%s "
+                        "effect_outcome=not_started next_action=retry_on_next_sync",
+                        key, type(exc).__name__,
+                    )
 
     def _new_owner_scheduler(self, agent):
         scheduler = _build_background_scheduler(agent, self._channels)
