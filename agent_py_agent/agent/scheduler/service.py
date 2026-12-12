@@ -205,7 +205,7 @@ class SchedulerService:
             due_index=self.repository.due_index is not None,
         )
 
-    def prepare_tick_slice(self, *, now, deadline, limit, notify) -> None:
+    def prepare_tick_slice(self, *, now, deadline, limit, notify) -> list[str]:
         from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
         from .dispatch import SchedulerTickProgress
 
@@ -213,7 +213,9 @@ class SchedulerService:
         progress = getattr(self, "_tick_progress", None)
         if progress is None:
             progress = self._tick_progress = SchedulerTickProgress()
-        progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify)
+        ready_wake_ids: list[str] = []
+        progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify, ready_wake_ids=ready_wake_ids)
+        return ready_wake_ids
 
     def tick_slice_pending(self) -> bool:
         progress = getattr(self, "_tick_progress", None)
