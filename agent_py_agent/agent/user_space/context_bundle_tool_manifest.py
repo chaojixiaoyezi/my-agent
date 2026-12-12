@@ -45,12 +45,6 @@ def manifest_content_text(content: dict[str, Any]) -> str:
     return json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-# LLM: 摘要必须由实际将写入的规范 UTF-8 字节计算，不能依赖 Python 对象相等。
-# 函数用途: 计算清单内容（规范 JSON 文本）的 sha256 十六进制摘要。
-def manifest_content_sha256(content: dict[str, Any]) -> str:
-    return _sha256_bytes(manifest_content_text(content).encode("utf-8"))
-
-
 # LLM: 清单内容去掉每次运行都不同的字段（run_id / snapshot_hash）和与 tools 重复的 tool_runtimes；
 #   tool_load_errors 保留，保证"解引用后与旧格式内联清单（去三字段）逐字段相等"。
 # 函数用途: 从完整清单 payload 生成按内容哈希寻址的清单文件内容。
@@ -237,7 +231,6 @@ __all__ = [
     "ToolManifestLoadError",
     "build_tool_manifest_summary",
     "load_bundle_tool_manifest",
-    "manifest_content_sha256",
     "manifest_content_text",
     "tool_manifest_file_content",
 ]

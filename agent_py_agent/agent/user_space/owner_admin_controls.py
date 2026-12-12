@@ -87,12 +87,6 @@ def owner_decision_model_allowed(home: object) -> bool:
     return read_owner_admin_controls(home)["decision_model_allowed"]
 
 
-# LLM: 审计工具唯一的本人权限判断；读失败按不允许。
-# 函数用途: 判断这个 owner 现在能否使用审计工具查自己的记录。
-def owner_audit_allowed(home: object) -> bool:
-    return read_owner_admin_controls(home)["audit_allowed"]
-
-
 # LLM: 跨用户审计必须同时满足：当前 home 是本机管理员，且管理员自己的策略里显式开启；缺一即 False。
 # 函数用途: 判断 my-agent 现在能否替管理员查询所有用户的审计记录。
 def cross_owner_audit_allowed(home: object) -> bool:
@@ -252,6 +246,5 @@ def list_owner_home_paths(base_home: object, *, limit: int) -> tuple[list[tuple[
 
 __all__ = [
     "ADMIN_CONTROLS_FIELD", "ADMIN_CONTROLS_SCHEMA", "CONTROL_DEFAULTS", "OwnerAdminControlsError",
-    "cross_owner_audit_allowed", "list_owner_home_paths", "owner_audit_allowed", "owner_decision_model_allowed",
     "owner_home_paths_by_id", "read_owner_admin_controls", "set_owner_admin_controls",
 ]

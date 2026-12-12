@@ -16,6 +16,7 @@ from .home_indexes import (
     replace_home_index_snapshots,
 )
 from .home_layout import MyAgentHomePaths
+from .home_runtime_query import _state_with_workspace_identity
 from .local_user_store import LocalUserStore
 from .owner_resolver import OwnerHomeResult, OwnerIdentity, resolve_owner_home
 
@@ -151,16 +152,6 @@ def _task_state_report(path: Path) -> tuple[Path, dict[str, Any], dict[str, obje
     )
     payload = _state_with_workspace_identity(state, workspace)
     return state_path, payload, state_error or workspace_error
-
-
-def _state_with_workspace_identity(state: dict[str, Any], workspace: dict[str, Any]) -> dict[str, Any]:
-    payload = dict(state) if isinstance(state, dict) else {}
-    if not isinstance(workspace, dict):
-        return payload
-    for key in ("request_id", "run_id", "task_id", "task_title", "prompt_fingerprint", "owner_id", "owner_home", "task_name", "source"):
-        if not payload.get(key) and workspace.get(key):
-            payload[key] = workspace[key]
-    return payload
 
 
 def _task_refs_for_owner(

@@ -16,4 +16,6 @@ def index_rows(path, **scope):
     )
 
     rows = _latest_unique_refs(path, key_fields=key_fields_for_index_file(path), limit=0)
-    return [row for row in rows if all(row.get(key) == value for key, value in scope.items())]
+    # 空 owner_id 表示全局索引，只有显式范围才参与筛选。
+    filters = {key: str(value) for key, value in scope.items() if value}
+    return [row for row in rows if all(str(row.get(key) or "") == value for key, value in filters.items())]

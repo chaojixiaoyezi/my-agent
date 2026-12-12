@@ -52,7 +52,7 @@ from agent_py_agent.agent.prompting_parts.thread_persona import (
 )
 from agent_py_agent.agent.user_space.owner_policy import (
     LearningExclusionEntry,
-    append_learning_exclusions,
+    append_learning_exclusions_locked,
     read_learning_exclusions_revision,
 )
 
@@ -515,34 +515,24 @@ def test_same_scale_cleanup_duration(tmp_path: Path):
 
 
 def test_learning_exclusions_revision_tracks_appends(tmp_path: Path):
+    from agent_py_agent.agent.common.json_io import locked_json_path
+
     home, _repo, _candidates = _env(tmp_path)
     assert read_learning_exclusions_revision(home) == 0
     assert curator_learning_exclusions_revision(home) == 0
 
-    assert (
-        append_learning_exclusions(
-            home, (LearningExclusionEntry(channel_conversation_id="chat-rev-1"),)
-        )
-        == 1
-    )
+    with locked_json_path(home.owner_memory_policy_json):
+        assert append_learning_exclusions_locked(home, (LearningExclusionEntry("chat-rev-1"),)) == 1
     assert read_learning_exclusions_revision(home) == 1
     assert curator_learning_exclusions_revision(home) == 1
 
     # 重复追加同一条不新增，修订号不动（幂等追加不产生假代次）。
-    assert (
-        append_learning_exclusions(
-            home, (LearningExclusionEntry(channel_conversation_id="chat-rev-1"),)
-        )
-        == 0
-    )
+    with locked_json_path(home.owner_memory_policy_json):
+        assert append_learning_exclusions_locked(home, (LearningExclusionEntry("chat-rev-1"),)) == 0
     assert read_learning_exclusions_revision(home) == 1
 
-    assert (
-        append_learning_exclusions(
-            home, (LearningExclusionEntry(channel_conversation_id="chat-rev-2"),)
-        )
-        == 1
-    )
+    with locked_json_path(home.owner_memory_policy_json):
+        assert append_learning_exclusions_locked(home, (LearningExclusionEntry("chat-rev-2"),)) == 1
     assert curator_learning_exclusions_revision(home) == 2
 
 

@@ -11,11 +11,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..common.nofollow_fs import create_private_file_beneath, ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir
 from ..common.path_segments import safe_path_segment
 from ..io.verified_read_cache import resolve_directory_cached
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
-from .home_layout import MyAgentHomePaths
+from .home_layout import MyAgentHomePaths, _write_seed_file
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
     default_permissions_payload,
@@ -417,18 +417,6 @@ def _owner_id(identity: OwnerIdentity) -> str:
         return f"local/{OwnerIdentity.local_user(identity.owner_id).owner_id}"
     bucket = "users" if identity.owner_kind == "user" else "groups"
     return f"providers/{identity.provider}/{bucket}/{identity.owner_id}"
-
-
-# LLM: owner文本种子沿同规范根FD排他新建；只负责私有owner种子，不调用共享初始化或替W授写权。
-# 函数用途: 以0600写缺失种子，已有普通文件不覆盖，链接/特殊叶直接拒绝。
-def _write_seed_file(path: Path, content: str, *, canonical_root: Path | None = None) -> None:
-    root = canonical_root if canonical_root is not None else path.parent
-    try:
-        descriptor = create_private_file_beneath(root, path.relative_to(root).parts)
-    except FileExistsError:
-        return
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(content)
 
 
 def _upgrade_untouched_group_persona(result: OwnerHomeResult) -> None:

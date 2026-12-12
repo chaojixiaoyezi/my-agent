@@ -40,7 +40,6 @@ from ..settings.netns_egress_config import netns_config_record
 from .home_layout import MyAgentHomePaths
 from .owner_access import is_local_admin_owner
 from .owner_quota import (
-    owner_logical_usage_bytes,
     parse_owner_quota_disk_mb,
     read_owner_quota_policy_report,
 )
@@ -65,13 +64,6 @@ class OwnerPolicyBundle:
 class OwnerPolicyBundleReport:
     bundle: OwnerPolicyBundle
     load_errors: tuple[dict[str, object], ...] = field(default_factory=tuple)
-
-
-@fast_frozen
-@dataclass(frozen=True, slots=True)
-class OwnerDiskUsage:
-    total_bytes: int
-    by_root: dict[str, int]
 
 
 @fast_frozen
@@ -452,25 +444,6 @@ def owner_policy_for_new_work(agent: object):
                         disabled_tools=tuple(sorted(disabled)), _live_root_network=None)
 
 
-def owner_disk_usage(home: MyAgentHomePaths) -> OwnerDiskUsage:
-    owner_root = home.owner_home_dir
-    by_root: dict[str, int] = {}
-    try:
-        entries = tuple(owner_root.iterdir())
-    except OSError:
-        entries = ()
-    for path in entries:
-        if path.name == ".owner-quota.lock" or path.is_symlink():
-            continue
-        try:
-            used = owner_logical_usage_bytes(path) if path.is_dir() else path.stat().st_size
-        except (OSError, RuntimeError):
-            used = 0
-        by_root[str(path)] = max(0, int(used))
-    return OwnerDiskUsage(total_bytes=sum(by_root.values()), by_root=by_root)
-
-
-# LLM: 学习排除名单是 owner 级结构化数据，唯一权威位置是 memory_policy.json 的
 #   learning_exclusions 列表（一个概念一个权威位置）：curator 读消息前按 channel_conversation_id
 #   跳过名单会话；迁移工具只追加、不覆盖。文件缺失=没有排除；文件存在但读不动时返回读取错误，
 #   由调用方决定 fail 行为（curator 侧 fail-closed：本轮不学任何会话）。
@@ -541,16 +514,6 @@ def _normalized_revision(payload: dict[str, object]) -> int:
         return max(0, int(payload.get("learning_exclusions_revision") or 0))
     except (TypeError, ValueError):
         return 0
-
-
-# LLM: 普通入口获取唯一 policy 锁；迁移已持该锁时走锁内版本，避免不可重入 flock 自死锁。
-# 函数用途: 持 policy 锁幂等追加学习排除会话，返回新增条数。
-def append_learning_exclusions(
-    home: MyAgentHomePaths,
-    entries: tuple[LearningExclusionEntry, ...],
-) -> int:
-    with locked_json_path(home.owner_memory_policy_json):
-        return append_learning_exclusions_locked(home, entries)
 
 
 # LLM: 调用方必须持 home 的 policy 锁；保留未知键与原名单，坏内容拒绝写入，新增才推进修订号。
@@ -941,10 +904,8 @@ def cas_update_owner_skill_policy_disabled_skills(home, skill_name, aliases, vis
 __all__ = [
     "EffectiveOwnerPolicy",
     "LearningExclusionEntry",
-    "OwnerDiskUsage",
     "OwnerPolicyBundle",
     "OwnerPolicyBundleReport",
-    "append_learning_exclusions",
     "cas_update_owner_policy_disabled_list",
     "cas_update_owner_skill_policy_disabled_skills",
     "cas_update_owner_tool_policy_disabled_tools",
@@ -952,7 +913,6 @@ __all__ = [
     "network_disabled_tools",
     "owner_policy_document_sha256",
     "owner_policy_for_new_work",
-    "owner_disk_usage",
     "owner_egress_record",
     "owner_network_scope",
     "read_learning_exclusions",

@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..common.json_io import (
     append_private_jsonl_records,
@@ -26,6 +27,9 @@ from .task_title import (
     prompt_fingerprint,
     workspace_slug_char,
 )
+
+if TYPE_CHECKING:
+    from .context_bundle_artifacts import MainContextBundleArtifactUpdateRequest
 
 _RUN_WORKSPACE_FINISH_STATUSES = frozenset(
     {"DONE", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT", "CHANNEL_ERROR", "BLOCKED"}
@@ -543,17 +547,9 @@ def _read_json_object(path: Path) -> dict[str, object]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _identity_values(request: EnsureRunWorkspaceRequest) -> dict[str, str]:
-    return {
-        "request_id": str(request.request_id or "").strip(),
-        "run_id": str(request.run_id or "").strip(),
-        "task_id": str(request.task_id or "").strip(),
-    }
-
-
-# LLM: finish identity 只来自 typed request；空值会被调用方忽略，但不能用路径名补齐身份。
-# 函数用途: 规范化本次收尾请求里的 request、run、task 三种标识。
-def _finish_identity_values(request: FinishRunWorkspaceRequest) -> dict[str, str]:
+def _identity_values(
+    request: EnsureRunWorkspaceRequest | FinishRunWorkspaceRequest | MainContextBundleArtifactUpdateRequest,
+) -> dict[str, str]:
     return {
         "request_id": str(request.request_id or "").strip(),
         "run_id": str(request.run_id or "").strip(),
@@ -567,7 +563,7 @@ def _finish_identity_matches(
     identity: dict[str, object],
     request: FinishRunWorkspaceRequest,
 ) -> bool:
-    incoming = {key: value for key, value in _finish_identity_values(request).items() if value}
+    incoming = {key: value for key, value in _identity_values(request).items() if value}
     return bool(incoming) and all(
         str(identity.get(key) or "").strip() == value for key, value in incoming.items()
     )

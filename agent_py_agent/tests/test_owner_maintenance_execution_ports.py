@@ -16,7 +16,7 @@ def test_owner_maintenance_can_skip_shared_indexes_without_changing_retention(tm
     def forbidden(*_args, **_kwargs):
         raise AssertionError('explicit private maintenance must not compact shared indexes')
 
-    monkeypatch.setattr(owner_maintenance, '_compact_global_indexes', forbidden)
+    monkeypatch.setattr(owner_maintenance, '_advance_cli_global_index_compaction', forbidden)
     result = run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
     assert result.ran is True and result.status == 'success'
     assert result.apply_outcome == 'applied' and not stale.exists()
@@ -65,8 +65,8 @@ def _aux_fault(home, stage, error, monkeypatch):
         return lambda: owner_maintenance._tighten_archive_permissions(home)
     if stage == 'global':
         from agent_py_agent.agent.user_space import home_index_compact
-        monkeypatch.setattr(home_index_compact, 'compact_global_indexes_if_due', refuse)
-        return lambda: owner_maintenance._compact_global_indexes(home, now=200_000)
+        monkeypatch.setattr(home_index_compact, 'run_global_index_compaction_slice', refuse)
+        return lambda: owner_maintenance._advance_cli_global_index_compaction(home, now=200_000, config=None)
     from agent_py_agent.agent.runtime_db import run_closeout_backfill
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.runtime_db.schema import runtime_db_path
@@ -100,7 +100,7 @@ def test_ordinary_same_code_preserves_auxiliary_diagnostics(tmp_path, monkeypatc
     elif stage == 'archive':
         assert 'RuntimeError' in result['error']
     elif stage == 'global':
-        assert result == ([], [])
+        assert result is None
     else:
         assert result == {'executed': False, 'reason': 'error', 'error_type': 'RuntimeError'}
 

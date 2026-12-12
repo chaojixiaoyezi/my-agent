@@ -163,14 +163,6 @@ class LocalUserStore:
         record = self.read_record(user_id)
         return parse_local_user(record["user"], user_id) if record is not None else None
 
-    # LLM: 不扫描全盘，只读管理/创建各至多100项的并集，结果排序且无分页泄漏。
-    # 函数用途: 列出授权管理范围内已登记的账号。
-    def list_registered(self, user_ids):
-        if len(user_ids) > 200:
-            raise HostAPIError("INVALID_SCHEMA")
-        ids = tuple(sorted({validate_local_user_id(uid) for uid in user_ids}))
-        return tuple(user for uid in ids if (user := self.get(uid)) is not None)
-
     # LLM: 文件根固定，单次读取最多2MiB，账户身份与schema双重核验。
     # 函数用途: 读取生命周期内部权威记录。
     def read_record(self, user_id):

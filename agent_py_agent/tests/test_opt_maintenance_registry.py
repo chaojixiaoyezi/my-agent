@@ -35,9 +35,7 @@ def test_maintenance_registry_covers_current_storage_kinds():
         kind.kind for kind in kinds}
     for kind in kinds:
         assert kind.scope and kind.authority and kind.policy_ref and kind.protected_refs
-        assert kind.actions and callable(kind.resolve_paths)
-        with pytest.raises(LookupError):
-            kind.resolve_paths({})
+        assert kind.actions
 
 
 # LLM: 每个领域提交后才发布该kind的游标；总item/byte预算耗尽后未执行kind留给下一拍。

@@ -73,9 +73,7 @@ DOMAIN_SOURCES: dict[str, tuple[tuple[str, ...], ...]] = {
     "audit": (("logs", "audit", "audit.jsonl"),),
     "tools": (("data", "telemetry", "tool_calls.jsonl"),),
 }
-_STATES = frozenset({"detected", "copying", "catching_up", "verified", "retired"})
 _DATE_PART = re.compile(r"\d{4}-\d\d(?:-\d\d)?")
-_SEGMENT_INT_FIELDS = ("bytes", "rows", "first_offset", "end_offset")
 # 核验封存段时每次读取的块大小。
 _SEGMENT_READ_CHUNK_BYTES = 1024 * 1024
 # 预算核算允许的计量抖动百分比（线程 CPU 计时与墙钟采样不同步）。

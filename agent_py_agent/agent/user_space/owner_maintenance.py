@@ -1056,34 +1056,6 @@ def _reclaim_text_vector_cache_orphans(home: MyAgentHomePaths) -> tuple[int, str
     except Exception as exc:
         # 建缓存/读记忆失败也返回 0，但与"确实没有孤儿"必须分得开——否则又是一条假的结构化事实。
         return 0, f"{type(exc).__name__}: {exc}"
-#   压缩是派生数据的整理，失败绝不能影响 retention 结果；这里只回传计数与坏行数。
-#   "试了但失败"（io_error / identity_changed）必须与"没到期"分开记：
-#   只记 compacted=True 的话，maintenance.json 分不出"没到期"和"压失败了"，
-#   失败会被静默吞掉——这正是本轮修掉的那类假结构化事实。
-# 函数用途: 在维护事务里对四份 global_index 做"该压就压"，返回 (成功摘要, 失败摘要)。
-def _compact_global_indexes(
-    home: MyAgentHomePaths, *, now: float
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    try:
-        from .home_index_compact import compact_global_indexes_if_due
-
-        results = compact_global_indexes_if_due(home, now=now)
-    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
-        raise
-    except Exception:
-        return [], []
-    compacted: list[dict[str, object]] = []
-    failed: list[dict[str, object]] = []
-    for result in results:
-        entry = {"path": result.path.name, **result.to_dict()}
-        if result.compacted:
-            compacted.append(entry)
-            continue
-        # "没到期"不是失败；只有真的试过却没成功的才算。
-        if result.reason in _COMPACT_NOT_ATTEMPTED_REASONS:
-            continue
-        failed.append(entry)
-    return compacted, failed
 
 
 # LLM: 原callback逐chmod重核scope；四类实际未知透传，默认路径原统计/故障语义不变。
@@ -1100,13 +1072,6 @@ def _tighten_archive_permissions(home: MyAgentHomePaths) -> dict[str, Any]:
         raise
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
-
-
-# LLM: 这些原因表示"这次根本没动手"，不能算失败，否则维护状态天天报假失败。
-# 函数用途: 判断压缩结果是否属于"没尝试"。
-_COMPACT_NOT_ATTEMPTED_REASONS = frozenset(
-    {"below_min_bytes", "below_growth_ratio", "in_cooldown", "missing"}
-)
 
 
 # LLM: 旧汇总口径，含义保持不变（持久化字段只加不改）：只要有任何错误（含已被隔离的路径级错误）就是 policy_unavailable。

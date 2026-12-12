@@ -66,14 +66,6 @@ class StorageKind:
     age_source: str = 'original domain lifecycle/timestamp'
     cursor_schema: int = 1
 
-    # LLM: resolver返回原领域规范路径，不在登记层拼owner、目录或授予跨owner访问。
-    # 函数用途: 取得已接线领域的规范位置，未接线明确拒绝。
-    def resolve_paths(self, resolvers) -> tuple:
-        resolver = resolvers.get(self.kind)
-        if not callable(resolver):
-            raise LookupError('storage_kind_resolver_unavailable:' + self.kind)
-        return tuple(resolver())
-
 
 # 这些是06_STORAGE_GROWTH_REGISTER的稳定类别；policy_ref是原领域策略引用而非第二份保留JSON。
 _STORAGE_LIFECYCLES = (

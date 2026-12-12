@@ -6,24 +6,18 @@ from pathlib import Path
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 
 
-def test_owner_policy_reads_seed_files_and_usage(tmp_path: Path) -> None:
+def test_owner_policy_reads_seed_files(tmp_path: Path) -> None:
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_policy import (
-        owner_disk_usage,
         read_owner_policy_bundle,
     )
 
     home = ensure_my_agent_home(tmp_path)
-    (home.owner_workspace_dir / "note.txt").write_text("hello", encoding="utf-8")
-
     bundle = read_owner_policy_bundle(home)
-    usage = owner_disk_usage(home)
 
     assert bundle.permissions["filesystem"]["access_mode"] == "workspace-write"
     assert bundle.quota["max_subagents"] == 50
     assert bundle.retention["audit_days"] == 180
-    assert usage.total_bytes >= 5
-    assert str(home.owner_workspace_dir) in usage.by_root
 
 
 def test_owner_policy_bundle_report_preserves_bad_policy_file(tmp_path: Path) -> None:

@@ -38,7 +38,6 @@ from agent_py_agent.agent.settings.deployment_policy import (
 from agent_py_agent.agent.user_space.owner_policy import (
     EffectiveOwnerPolicy,
     LearningExclusionEntry,
-    OwnerDiskUsage,
     OwnerPolicyBundle,
     OwnerPolicyBundleReport,
 )
@@ -90,7 +89,6 @@ _DTO_CASES = (
     (EffectiveConfig, ({"percent": 80}, {}, ()), {}, {"values": {"percent": 90}}),
     (OwnerPolicyBundle, ({}, {}, {}, {}, {}, {}), {}, {"quota": {"limit": 3}}),
     (OwnerPolicyBundleReport, (_OWNER_BUNDLE,), {}, {"load_errors": ({"code": "unavailable"},)}),
-    (OwnerDiskUsage, (7, {"workspace": 7}), {}, {"total_bytes": 10}),
     (EffectiveOwnerPolicy, _OWNER_POLICY_ARGS, {}, {"active_grants": ({"ref": "grant"},)}),
     (LearningExclusionEntry, ("conversation",), {}, {"reason": "manual"}),
     (ConversationThread, ("thread", "user"), {"cwd": "/workspace"}, {"workspace_root": "/preferred"}),
@@ -308,10 +306,6 @@ def g1_case_owner_policy_bundle():
 def g1_case_owner_policy_bundle_report():
     bundle = OwnerPolicyBundle({}, {}, {}, {}, {}, {})
     return lambda: OwnerPolicyBundleReport(bundle)
-
-
-def g1_case_owner_disk_usage():
-    return lambda: OwnerDiskUsage(7, {"workspace": 7})
 
 
 def g1_case_effective_owner_policy():

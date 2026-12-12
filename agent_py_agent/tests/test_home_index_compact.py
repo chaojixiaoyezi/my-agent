@@ -374,19 +374,6 @@ def test_reader_side_key_fields_equal_registry(tmp_path) -> None:
         assert spec.key_fields == INDEX_KEY_FIELDS_BY_FILE[Path(spec.path).name]
 
 
-def test_consume_reason_is_not_reported_as_failure(tmp_path) -> None:
-    """没到期（below_min_bytes 等）不能被算成"压失败"，否则维护状态天天报假失败。"""
-    from agent_py_agent.agent.user_space.owner_maintenance import _COMPACT_NOT_ATTEMPTED_REASONS
-
-    assert "below_min_bytes" in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "below_growth_ratio" in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "in_cooldown" in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "missing" in _COMPACT_NOT_ATTEMPTED_REASONS
-    # 真正"试了但失败"的原因绝不能进这个集合。
-    assert "io_error" not in _COMPACT_NOT_ATTEMPTED_REASONS
-    assert "identity_changed" not in _COMPACT_NOT_ATTEMPTED_REASONS
-
-
 def test_below_threshold_does_not_touch_file(tmp_path) -> None:
     path = tmp_path / "active_tasks.jsonl"
     append_jsonl(path, _task("A"), sort_keys=True)

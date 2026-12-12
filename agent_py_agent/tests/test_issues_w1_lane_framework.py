@@ -75,8 +75,6 @@ def test_registry_appends_four_kinds_without_changing_original_order():
     assert tuple(kind.kind for kind in registry[32:]) == appended
     for kind in registry[32:]:
         assert kind.scope and kind.authority and kind.policy_ref and kind.protected_refs and kind.actions
-        with pytest.raises(LookupError):
-            kind.resolve_paths({})
 
 
 # 函数用途: 固定DTO字段次序、不可变性、预算封顶和原写门返回值。
@@ -293,21 +291,6 @@ def test_directory_page_preserves_budget_and_resumes(lane_home):
         visited.extend(names)
     assert len(visited) == len(expected)
     assert set(visited) == expected
-
-
-# 函数用途: 复用原数据库发现器而不构造新库或建立循环导入。
-def test_local_database_helper_delegates_to_original_discovery(lane_home, monkeypatch):
-    sentinel = ([lane_home.owner_data_dir / 'local.db'], [{'source': 'existing', 'error_type': 'OSError'}])
-    calls = []
-
-    # 函数用途: 仅观察helper调用的既有领域发现接口。
-    def discover(root, *, include_event_files=False):
-        calls.append((root, include_event_files))
-        return sentinel
-
-    monkeypatch.setattr(owner_maintenance, '_local_store_database_paths', discover)
-    assert storage_lanes.owner_local_store_databases(lane_home) is sentinel
-    assert calls == [(lane_home.owner_home_dir, True)]
 
 
 # 函数用途: 目标缺失才回退，已有领域的内部依赖或加载异常须保留为错误。
