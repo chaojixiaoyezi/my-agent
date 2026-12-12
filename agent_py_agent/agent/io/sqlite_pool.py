@@ -1633,6 +1633,7 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
     if fds is None:
         return {"total": None}
     kinds: dict[str, int] = {}
+    ordinary: Counter[str] = Counter()
     for fd in fds:
         try:
             mode = os.fstat(fd).st_mode
@@ -1644,12 +1645,28 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
             kind = "socket"
         elif stat.S_ISREG(mode):
             path = _fd_path(fd)
-            kind = ("sqlite_wal" if path.endswith("-wal") else "sqlite_shm" if path.endswith("-shm")
-                    else "sqlite_guard" if path.endswith(".generation.lock") else "sqlite_db" if path in db_paths
-                    else "file")
+            if path.endswith("-wal"):
+                kind = "sqlite_wal"
+            elif path.endswith("-shm"):
+                kind = "sqlite_shm"
+            elif path.endswith(".generation.lock"):
+                kind = "sqlite_guard"
+            elif path and db_paths:
+                ordinary[path] += 1
+                continue
+            else:
+                kind = "file"
         else:
             kind = "other"
         kinds[kind] = kinds.get(kind, 0) + 1
+    # 只用于本次诊断归类：内核给出的路径已精确命中时，不再逐层解析库名。
+    # 还剩未归类的 FD 时，才对未匹配的登记路径（如相对路径）沿用 realpath。
+    matched = db_paths.intersection(ordinary)
+    if len(matched) < len(ordinary):
+        matched.update(os.path.realpath(path) for path in db_paths - matched)
+    for path, count in ordinary.items():
+        kind = "sqlite_db" if path in matched else "file"
+        kinds[kind] = kinds.get(kind, 0) + count
     total = sum(kinds.values())
     soft = _fd_soft_limit()
     return {"total": total, "soft_limit": soft, "headroom": None if soft is None else soft - total,
@@ -1677,7 +1694,7 @@ def connection_budget_snapshot() -> dict[str, object]:
     totals = {"in_use": sum(group["in_use"] for group in by_db.values()),
               "idle": sum(group["idle"] for group in by_db.values()), "databases": len(by_db)}
     return {"pid": os.getpid(), "sqlite": {"total": totals, "by_db": by_db}, "pools": pools,
-            "fds": {**_fd_breakdown({os.path.realpath(path) for path in by_db}), **_CAPACITY.snapshot()}}
+            "fds": {**_fd_breakdown(set(by_db)), **_CAPACITY.snapshot()}}
 
 
 # 函数用途: 由准入等待键（库路径, 车道[, 目录投影]）生成直方图标签“车道:库文件名”。
