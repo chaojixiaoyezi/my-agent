@@ -122,3 +122,22 @@ def test_old_oversized_episode_trims_on_restore(tmp_path):
     sent = []
     supply.ProviderSupplyBackoff(store=store).recover_route("route", sent.append)
     assert len(sent) == 1 and sent[0].recovered and sent[0].members_truncated
+
+
+@pytest.mark.parametrize("name", ["", "简报"])
+def test_duplicate_task_labels_keep_count(chat, name):
+    chat.names.update(a=name, b=name)
+    for i in range(6):
+        chat.fail(i, "a" if i == 0 else "b")
+    text = chat.sent[0][3]
+    assert "2 项" in text and "停止哪一项" in text
+    assert text.count("简报") == bool(name)
+    assert "一项后台任务、一项后台任务" not in text
+
+
+def test_absent_route_only_records_cooldown():
+    backoff = supply.ProviderSupplyBackoff()
+    sent = []
+    for index in range(6):
+        backoff.record_failure("thread", 900 * index, notify=sent.append)
+    assert not sent and not backoff.should_attempt("thread", 4501)

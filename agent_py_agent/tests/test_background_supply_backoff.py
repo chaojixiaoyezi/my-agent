@@ -294,7 +294,7 @@ def test_provider_supply_backoff_delays_are_exponential_and_capped() -> None:
     assert backoff.should_attempt("t", now=900.0) is True
     assert backoff.should_attempt("other-thread", now=0.0) is True  # 按会话隔离
 
-    assert backoff.record_success("t") == 7
+    assert backoff.clear_cooldown("t") == 7
     assert backoff.record_failure("t", now=0.0)["retry_delay_seconds"] == 30.0
 
 
@@ -392,18 +392,20 @@ def test_notice_thresholds_are_joint_and_reset_per_thread():
         return "测试任务"
 
     for tick in (0, 30, 90, 210, 450, 930):
-        backoff.record_failure("fast", tick, notify=notify)
+        backoff.record_failure("fast", tick, route_key="route-fast", notify=notify)
     for tick in (0, 900, 1800, 2700, 3600):
-        backoff.record_failure("slow", tick, notify=notify)
+        backoff.record_failure("slow", tick, route_key="route-slow", notify=notify)
     assert not sent  # 六次但不足半小时；或已过半小时但不足六次。
-    assert backoff.record_success("slow", notify=notify) == 5 and not sent
-    backoff.record_failure("fast", 1830, notify=notify)
+    backoff.recover_route("route-slow", notify)
+    assert backoff.clear_cooldown("slow") == 5 and not sent
+    backoff.record_failure("fast", 1830, route_key="route-fast", notify=notify)
     assert len(sent) == 1 and sent[0].first_failure_at == 0
-    assert backoff.record_success("fast", notify=notify) == 7
+    backoff.recover_route("route-fast", notify)
+    assert backoff.clear_cooldown("fast") == 7
     assert len(sent) == 2 and sent[1].recovered_label == "测试任务"
     assert sent[0].outage_id == sent[1].outage_id
     for tick in (3000, 3400, 3800, 4200, 4600, 5100):
-        backoff.record_failure("fast", tick, notify=notify)
+        backoff.record_failure("fast", tick, route_key="route-fast", notify=notify)
     assert len(sent) == 3 and sent[-1].first_failure_at == 3000
     assert not sent[-1].recovered and sent[-1].outage_id != sent[0].outage_id
 
@@ -419,20 +421,22 @@ def test_notice_failure_retries_same_key_without_breaking_cooldown_or_faking_rec
         return "测试任务"
 
     for tick in range(0, 5400, 900):
-        backoff.record_failure("t", tick, task_id="original", notify=notify)
+        backoff.record_failure("t", tick, task_id="original", route_key="route-t", notify=notify)
     assert len(attempts) == 1 and not backoff.should_attempt("t", 5399)
-    backoff.record_failure("t", 5400, task_id="another", notify=notify)
+    backoff.record_failure("t", 5400, task_id="another", route_key="route-t", notify=notify)
     assert len(attempts) == 2 and attempts[0] == attempts[1] and attempts[1].task_id == "original"
     assert consume_with_supply_guard(backoff, "t", 6300, lambda: None, notify=notify) is None
     quota = SimpleNamespace(reason="provider_quota_exhausted")
     assert consume_with_supply_guard(backoff, "t", 6300, lambda: quota, notify=notify) is quota
     assert len(attempts) == 2  # 额度墙不是恢复。
     # 额度报告也不能丢掉先前已送达的断供事件；只有明确的模型成功才收尾。
-    assert backoff.record_success("t", notify=notify) == 0
+    backoff.recover_route("route-t", notify)
+    assert backoff.clear_cooldown("t") == 0
     assert len(attempts) == 3 and attempts[-1].recovered
     for tick in range(7200, 12600, 900):
-        backoff.record_failure("t", tick, notify=lambda event: "")
-    assert backoff.record_success("t", notify=notify) == 6 and len(attempts) == 3
+        backoff.record_failure("t", tick, route_key="route-t", notify=lambda event: "")
+    backoff.recover_route("route-t", notify)
+    assert backoff.clear_cooldown("t") == 6 and len(attempts) == 3
 
 
 def test_long_outage_does_not_overflow_or_repeat_notice():
@@ -444,6 +448,6 @@ def test_long_outage_does_not_overflow_or_repeat_notice():
         return "测试任务"
 
     for index in range(1100):
-        payload = backoff.record_failure("t", index * 900.0, notify=notify)
+        payload = backoff.record_failure("t", index * 900.0, route_key="route-t", notify=notify)
     assert payload["consecutive_failures"] == 1100 and payload["retry_delay_seconds"] == 900
     assert len(sent) == 1

@@ -397,7 +397,7 @@ def test_runnable_wake_still_returns_zero_delay_even_behind_deferred_wake(
 
         # 3) 若 thread_a 在普通车道冷却中且 ready_thread_ids 因 ObservationIndexIncomplete
         #    回退成 limit=1 只拿到 cooling 线程，_owner_plan_idle_delay 仍必须发现后面的 thread_b 返回 0.0。
-        case.scheduler._supply_backoff.record_success(thread_a.thread_id)
+        case.scheduler._supply_backoff.clear_cooldown(thread_a.thread_id)
         case.supervisor._lane_retry.failed(
             str(loops._BASE_SCHEDULER_KEY),
             thread_a.thread_id,

@@ -3460,7 +3460,18 @@ def _supply_task_label(agent, notice: SupplyNotice, run) -> str:
         link, error = agent.conversation_store.tasks.link_report(notice.thread_id, notice.task_id)
         if link and not error and (name := link.work_name.strip()):
             return f"后台任务「{name[:60]}」"
-    return "一项后台任务"
+    return ""
+
+
+def _supply_notice_label(labels, affected, truncated):
+    if not labels:
+        if truncated:
+            return "多项后台任务"
+        return f"{affected} 项后台任务" if affected > 1 else "一项后台任务"
+    names = "、".join(labels)
+    if truncated:
+        return names + "等多项任务"
+    return names + (f"等 {affected} 项" if affected > len(labels) else "")
 
 
 def _has_other_supply_route(agent, thread_id, run) -> bool:
@@ -3524,15 +3535,16 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
             affected += 1
             if len(labels) < 3:
                 member = replace(notice, thread_id=thread_id, task_id=task_id)
-                labels.append(_supply_task_label(agent, member, execution_run(agent, member)))
-        if not labels:
+                name = _supply_task_label(agent, member, execution_run(agent, member))
+                if name and name not in labels:
+                    labels.append(name)
+        if not affected:
             return ""
-        label = "、".join(labels) + ("等多项任务" if notice.members_truncated else
-                                  f"等 {affected} 项" if affected > 3 else "")
+        label = _supply_notice_label(labels, affected, notice.members_truncated)
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
         problem = "模型服务一直没有响应" if notice.error_type == "timeout" else "一直连接不上模型服务"
-        stop = "告诉我要停止哪一项" if len(labels) > 1 else "告诉我停止这项任务"
+        stop = "告诉我要停止哪一项" if affected > 1 or notice.members_truncated else "告诉我停止这项任务"
         text = (f"{label}从 {clock_text(notice.first_failure_at)} 起，{problem}。"
                 f"我会在 {interval}后自动重试。想继续等就不用回复；也可以直接在这里{stop}。")
         if _has_other_supply_route(agent, notice.thread_id, run):

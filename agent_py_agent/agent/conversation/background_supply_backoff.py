@@ -291,10 +291,10 @@ class ProviderSupplyBackoff:
         # 只翻倍上次等待，封顶后不再计算不断增长的 2**n（长期断供也不能溢出）。
         streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
         streak.retry_at = now + streak.delay
-        if notify:
+        if notify and route_key:
             try:
                 chat = self._destination(key) if self._destination else key
-                self._record_outage(route_key or key, chat, key, task_id, now, error_type, streak.delay, notify)
+                self._record_outage(route_key, chat, key, task_id, now, error_type, streak.delay, notify)
             except Exception as exc:  # noqa: BLE001 - 不能因附加提醒打断原退避。
                 _print_supply_event("provider_supply_record_failed", {"error_type": type(exc).__name__})
         return {
@@ -383,10 +383,6 @@ class ProviderSupplyBackoff:
         if notify:
             for notice in notices:
                 _send_notice(notify, notice)
-
-    def record_success(self, thread_id: str, *, notify: _Notify | None = None) -> int:
-        self.recover_route(str(thread_id), notify)
-        return self.clear_cooldown(thread_id)
 
 
 def _send_notice(notify: _Notify, notice: SupplyNotice) -> str | None:
