@@ -3595,7 +3595,8 @@ agent_py_agent/
 |   |-- plugin_wheel_layout.py         # 环境内文件计划、引导文件保护与宿主只读核对
 |   |-- plugin_environment.py          # 固定地址的 owner 独立 venv 准备，尚不发布激活
 |   |-- plugin_files_environment.py    # v6 包的环境准备：按摘要排他解包随包文件并设权限，不执行任何文件
-|   |-- plugin_environment_plan.py     # 原 operation 领取前冻结包、配置版本、解释器与候选身份
+|   |-- plugin_environment_identity.py # 安装与激活记录共享的操作身份和原环境计划类型
+|   |-- plugin_environment_plan.py     # 原 operation 领取前解析解释器指纹与构造环境计划
 |   |-- plugin_environment_process.py  # 原 claim 精确复查、托管准备命令与有界取消清理
 |   |-- plugin_installation.py         # 安装请求、私有配置事实、通用提交回执与安装准入
 |   |-- plugin_installation_state.py   # 唯一安装表 v3 编解码及 v1/v2 明确迁移来源

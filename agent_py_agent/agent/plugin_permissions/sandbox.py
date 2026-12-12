@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, fields
 from pathlib import Path
 
-from ..plugin_environment_plan import PluginEnvironmentPlan
+from ..plugin_environment_identity import PluginEnvironmentPlan
 from ..plugin_installation import PluginInstallationError
 from ..plugin_runtime_facts import PluginRuntimeError, verified_runtime_command
 from ..plugin_sandbox import PluginRestrictedSandbox

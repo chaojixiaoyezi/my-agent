@@ -55,6 +55,14 @@ import pytest
         entry = SimpleNamespace(manifest=SimpleNamespace(host_api_v9=True), activation=None, legacy_permission_json=None)
         assert legacy_permissions(entry) is None
     """),
+    ("plugin_environment_plan", """
+        from agent_py_agent.agent.plugin_activation_record import PluginActivation
+        payload = {"phase": "preparing", "catalog_sha256": "", "plan": {
+            "operation_id": "prepare", "plugin_id": "sample", "package_sha256": "a" * 64,
+            "installation_revision": 1, "settings_revision": 0, "interpreter_fingerprint": "b" * 64,
+        }}
+        assert PluginActivation.from_payload(payload).to_payload() == payload
+    """),
 ])
 def test_light_path_without_execution_module(module, operation):
     script = f"import sys\n{dedent(operation)}\nassert 'agent_py_agent.agent.{module}' not in sys.modules"

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields
 
 from .common.strict_json import load_strict_json
 from .plugin_content_activation import CONTENT_ACTIVATION_SCHEMA, PluginContentActivation
-from .plugin_environment_plan import PluginEnvironmentPlan
+from .plugin_environment_identity import PluginEnvironmentPlan
 from .plugin_manifest import _TOOL_NAME, PluginToolDeclaration
 
 

@@ -11,11 +11,11 @@ from dataclasses import asdict, dataclass, field
 from .common.strict_json import load_strict_json
 from .plugin_activation_record import PluginActivation, activation_catalog_digest
 from .plugin_content_activation import PluginContentActivation
+from .plugin_environment_identity import validate_install_identity
 from .plugin_manifest import PluginManifest, canonical_plugin_settings
 from .plugin_package import PluginPackageSnapshot
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-_OPERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
 # LLM: 请求只携带已读取快照和宿主原操作身份，不含来源路径或客户端声明的 owner；安装仍会复核内容绑定。
@@ -289,15 +289,6 @@ class PluginInstallationError(ValueError):
         self.reason = reason
         self.commit_state = commit_state
         self.receipt = receipt
-
-
-# LLM: operation_id 来自宿主原操作入口，expected_revision 来自明确读取；本验证不授予任何管理权限。
-# 函数用途: 检查安装请求及回执使用的身份和版本格式。
-def validate_install_identity(operation_id: str, expected_revision: int) -> None:
-    if not isinstance(operation_id, str) or not _OPERATION.fullmatch(operation_id):
-        raise ValueError("安装操作标识无效")
-    if type(expected_revision) is not int or expected_revision < 0:
-        raise ValueError("安装期望版本无效")
 
 
 # LLM: 安装/配置保持原摘要；激活/释放提交另含完整原代摘要，不保存配置正文或授权身份。
