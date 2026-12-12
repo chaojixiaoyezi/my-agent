@@ -245,7 +245,7 @@ def _bounded_notices(job, notices, now):
     if len(notices) <= limit:
         return notices
     ranked = sorted(((i, row) for i, row in enumerate(notices) if row['event'] != 'notice_overflow'), key=lambda pair: (
-        pair[1]['event'] in ('pickup_delay', 'model_paused'),
+        pair[1]['event'] in ('pickup_delay', 'model_paused', 'script_repair'),
         pair[1]['event'] in STALL_DECISIONS or pair[1]['event'] == 'uncertain',
         bool(pair[1].get('route_receipts') or pair[1].get('attempts')), pair[0]))
     keep = {i for i, _ in ranked[-(limit - 1):]}
@@ -451,7 +451,7 @@ def direct_round(run) -> bool:
 
 
 # 函数用途: 在原终态事务内更新 job 的 attention、同因计数、退避与可选暂停；纯函数，返回新 job。
-def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -> dict:
+def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), repair_question="") -> dict:
     status = str(run.get('status') or '')
     # 已删除的监控没有后续轮次，也没有可提醒、可裁决的监控：不记需处理事项、不排提醒，事实只留在终态历史。
     if not attention_tracks(run) or job.get('status') == 'deleted':
@@ -548,7 +548,10 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
                 overflow = previous_overflow + undecided_dropped
                 attention['uncertain_overflow'] = overflow
             attention['uncertain'] = items
-        if stall:
+        if repair_question:
+            escalate = False
+            notices.append(_notice('script_repair', cause, repair_question, now))
+        elif stall:
             ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
             if uncertain and not owner_restarted and policy['notify_on_uncertain']:
                 text = stall_decision_text([], [ref])
@@ -647,8 +650,9 @@ def retryable_notices(job):
 
 
 def pending_attention_notices(job, *, now=None):
+    clock = time.time() if now is None else now
     return tuple(item for item in retryable_notices(job) if item.get('event') not in STALL_DECISIONS
-                 and (now is None or item.get('retry_at', 0) <= now))
+                 and item.get('retry_at', 0) <= clock)
 
 
 def rearm_notices(job, *, force):
@@ -716,6 +720,10 @@ def record_notice_results(job: dict, results: dict, *, now: float) -> dict:
             kept.append(item)
         elif status == 'sent':
             sent.append({'event': item['event'], 'cause_key': item['cause_key'], 'at': now})
+            # 只在第一次确实送达后预约一次提醒；暂停期间复用原通知索引，不唤醒模型。
+            if item['event'] == 'script_repair' and not item.get('reminder') and job.get('script_repair'):
+                reminder = _notice('script_repair', item['cause_key'], item['text'], now)
+                kept.append({**reminder, 'reminder': True, 'retry_at': now + 86400})
         else:
             kept.append({**item, **_retry_state(item, status, now)})
     attention['notices'] = _bounded_notices(job, kept, now)

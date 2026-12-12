@@ -334,6 +334,14 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
     if run is None:
         return None
     frozen = options.get('frozen_retry')
+    if not frozen:
+        from .script_repair import needs_decision
+
+        if needs_decision(run):
+            # 决策问题只经原监控提醒发一次，模型诊断不再另投或写入本地会话。
+            from ..conversation.background_delivery import _uncommitted_delivery
+
+            return _uncommitted_delivery('', 'suppressed')
     if (run.get('makeup_for') and not (frozen and frozen.external_sent)
             and delivery.task_status(request) in ('active', 'completed')):
         from ..conversation.background_delivery import _uncommitted_delivery
