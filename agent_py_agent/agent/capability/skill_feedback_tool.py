@@ -1336,7 +1336,7 @@ class SkillFeedbackTool(BaseTool):
             ),
             default_deferred=True,
             deferred_summary="自学技能反馈、状态与归档恢复",
-            keywords=("skill_feedback", "技能", "自学技能", "技能反馈", "adopted", "ineffective", "归档恢复"),
+            keywords=("skill_feedback", "技能", "自学技能", "技能反馈", "恢复技能", "adopted", "ineffective", "归档恢复"),
             examples=(
                 '{"action":"status"}',
                 '{"action":"adopted","skill_id":"owner:deploy-helper"}',

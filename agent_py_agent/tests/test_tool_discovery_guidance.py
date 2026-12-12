@@ -58,6 +58,15 @@ def test_purpose_terms_load_only_matching_tools(call):
     assert not _search(call, query="找人", category="system")["loaded_for_next_model_call"]
 
 
+@pytest.mark.parametrize(("query", "expected"), [
+    ("查消息", "channel_messages"),
+    ("列出会话", "channel_messages"),
+    ("恢复技能", "skill_feedback"),
+])
+def test_compound_purpose_avoids_unrelated_tools(call, query, expected):
+    assert _search(call, query=query)["loaded_for_next_model_call"] == [expected]
+
+
 def test_memory_verbs_load_writable_tool_without_model_settings(call):
     for query in ("记忆", "长期记忆", "记住", "事实", "记下来", "忘掉", "memory",
                   *(verb + "记忆" for verb in ["保存", "写入", "添加", "修改", "删除", "更新", "列出"]),

@@ -86,7 +86,7 @@ def _model_spec():
             action_parameters=(("search", ("selector", *_SEARCH_FIELDS)),),
             default_deferred=True,
             deferred_summary="查当前群或本人 OAuth 飞书历史、搜消息找人、列会话和查权限",
-            keywords=("飞书", "群聊", "单聊", "历史", "消息", "搜索", "找人", "搜消息", "列会话", "查权限"),
+            keywords=("飞书", "群聊", "单聊", "历史", "消息", "搜索", "找人", "搜消息", "查消息", "列会话", "列出会话", "查权限"),
         ))
 
 
