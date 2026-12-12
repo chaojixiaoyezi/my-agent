@@ -1384,8 +1384,7 @@ class _GatewayReplyReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
 # 类用途: 集中处理控制操作轮询、目标绑定和明确终态投递，不创建线程或第二份状态源。
 class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
     # LLM: Unknown control delivery is reconciled only through its independent operation receipt.
-    # Prepared/claimed/executing/unknown remain WAIT; only completed accepted/rejected may reach provider IO.
-    # 终态回执的投递状态仍为 unknown 时只有 steer 继续等待对账，其它命令无正文收口为 unknown，不永久轮询。
+    # 停止终态即使未能证明送达也须回复真实结论，只有确证 accepted 才移除被停止回合的待投递消息。
     # 函数用途: 轮询 `/btw` 等控制操作的稳定回执，并在明确终态后更新原占位消息。
     def _process_control_receipt(
         self, record: PendingGatewayReply, result: GatewayControlReceiptResult, *,
@@ -1398,6 +1397,11 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
         if (record.control_kind == "stop" and result.delivery_status == "accepted"
                 and result.control_state in {"completed", "stop_convergence_pending", "physical_exit_unconfirmed"}):
             self.discard_interrupted(record)
+        if (record.control_kind == "stop" and result.control_kind == "stop"
+                and result.control_state in {"completed", "physical_exit_unconfirmed", "terminal_unknown"}):
+            return self._deliver_final(
+                record, result.message or "原停止回执缺少结果说明，无法确认目标是否已退出。不会重复停止后续回合。",
+            )
         if result.control_state == "terminal_unknown":
             if record.control_kind != "steer":
                 self._terminalize_without_reply(

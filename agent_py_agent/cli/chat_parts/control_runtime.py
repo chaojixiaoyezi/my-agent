@@ -249,15 +249,16 @@ def _execute_gateway_control(
                 if 0 < status < 500:
                     result = _gateway_control_result_from_body("stop", {**body, "_http_status": status})
                     return fast_replace(result, message=f"{result.message}\n当前 Gateway 仅支持停止当前线程。")
-        elif status not in {0, 503}:
+        elif status:
             result = _gateway_control_result_from_body("stop", {**body, "_http_status": status})
             if status == 404:
                 return fast_replace(result, control_state="rejected")
             if status < 429 or result.operation_id:
                 return result
+        # 一轮运输预算耗尽不等于服务端已给出终态。持久 outbox 仍按原消息号与原目标退避。
         return ConversationControlResult(
-            "stop", False, "停止结果尚未确认。请先用 /status 核实当前状态，再决定是否发送新的 /stop。",
-            delivery_status="unknown", control_state="terminal_unknown",
+            "stop", False, "尚未收到本次停止的确认。", error_code=str(body.get("error_code") or "STOP_TRANSPORT_UNCONFIRMED"),
+            delivery_status="unknown", control_state="transport_unknown",
         )
 
     for _attempt in range(2):

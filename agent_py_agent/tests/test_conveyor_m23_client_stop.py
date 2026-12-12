@@ -249,7 +249,7 @@ def test_old_gateway_reports_supported_scope_without_retargeting(raw, routes):
     assert result.ok == (raw == "/stop")
 
 
-def test_stop_retry_budget_is_bounded_and_unconfirmed_result_is_terminal(monkeypatch):
+def test_stop_transport_budget_is_bounded_but_does_not_claim_a_server_terminal(monkeypatch):
     clock = [0.0]
     waits = []
     attempts = []
@@ -268,7 +268,7 @@ def test_stop_retry_budget_is_bounded_and_unconfirmed_result_is_terminal(monkeyp
         return 503, {"error": "busy"}
 
     result = _control(_execution(post).agent, "/stop")
-    assert result.control_state == "terminal_unknown" and result.delivery_status == "unknown"
+    assert result.control_state == "transport_unknown" and result.delivery_status == "unknown"
     assert clock[0] <= 10 and [p for p, _, _ in attempts] == ["/client/turn-stop"] * 3
     assert waits == [0.2, 0.4]
     assert all(row[1] == attempts[0][1] for row in attempts)
@@ -376,3 +376,77 @@ def test_gateway_readiness_does_not_publish_transient_503(monkeypatch):
     monkeypatch.setattr(gateway_client.time, "sleep", waits.append)
     result = observer.wait_for_readiness(None, timeout=2.0, on_observation=lambda state: states.append(state.state))
     assert result.ready and waits == [0.2] and states == ["ready"]
+
+
+@pytest.mark.parametrize("transport", [0, 503])
+def test_stop_outbox_survives_saturation_and_lost_transport_with_one_reply(tmp_path, monkeypatch, transport):
+    from agent_py_agent.agent.conversation.control_commands import ConversationControlResult
+    from agent_py_agent.cli.chat_parts.tui_control_delivery import TuiControlOperationEntry
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _reconciler
+
+    seen, events, polls = [], [], []
+    monkeypatch.setattr(gateway_client.time, "sleep", lambda _: None)
+
+    def post(path, payload, *, timeout):
+        seen.append((path, dict(payload)))
+        if len(seen) <= 5:
+            return transport, {"error_code": "GATEWAY_HTTP_BUSY", "effect_outcome": "not_started"} if transport else {}
+        return 202, {"operation_id": "stable-op", "control_state": "stop_convergence_pending", "ok": True,
+                     "delivery_status": "accepted"}
+
+    def submit(entry):
+        execution = control_runtime.ChatControlExecution(
+            _execution(post).agent, True, control_runtime.ChatControlState(
+                True, 0, "", 0.0, "session", entry.expected_turn_id))
+        return control_runtime.execute_chat_control(execution, parse_conversation_control("/stop"),
+                                                     message_id=entry.message_id)
+
+    def status(operation_id):
+        polls.append(operation_id)
+        return ConversationControlResult("stop", True, "原回合已停止。", operation_id=operation_id,
+                                         control_state="completed", delivery_status="accepted")
+
+    entry = TuiControlOperationEntry("stable-stop", "/stop", "stop", expected_turn_id="original")
+    worker = _reconciler(tmp_path, submit=submit, status=status, events=events)
+    worker.enqueue(entry)
+    worker._reconcile_one(entry)
+    assert list(worker._read_entries()) == [entry.message_id]
+    # 运输退避只更新临时提示，不消耗最终答复。
+    assert events == [("error", "RuntimeError")]
+    events.clear()
+    restored = _reconciler(tmp_path, submit=submit, status=status, events=events)
+    restored._reconcile_one(restored._read_entries()[entry.message_id])
+    pending = restored._read_entries()[entry.message_id]
+    assert pending.operation_id == "stable-op" and len(seen) == 6
+    assert all(item == seen[0] for item in seen)
+    assert seen[0][1]["expected_turn_id"] == "original" and seen[0][1]["message_id"] == "stable-stop"
+    restored._reconcile_one(pending)
+    assert polls == ["stable-op"] and not restored._read_entries()
+    assert events == [("restore", "stable-stop"), ("complete", "stable-stop", "completed")]
+
+
+def test_stop_busy_with_existing_receipt_switches_to_get_without_duplicate_post(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.control_commands import ConversationControlResult
+    from agent_py_agent.cli.chat_parts.tui_control_delivery import TuiControlOperationEntry
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _reconciler
+
+    calls, events = [], []
+    monkeypatch.setattr(gateway_client.time, "sleep", lambda _: None)
+
+    def post(path, body, *, timeout):
+        calls.append(path)
+        return 503, {"operation_id": "op", "effect_outcome": "unknown", "delivery_status": "unknown"}
+
+    def status(operation_id):
+        calls.append(operation_id)
+        return ConversationControlResult("stop", True, "已停止。", operation_id=operation_id,
+                                         control_state="completed", delivery_status="accepted")
+
+    entry = TuiControlOperationEntry("client-stop", "/stop", "stop")
+    worker = _reconciler(tmp_path, submit=lambda _: _control(_execution(post).agent, "/stop"),
+                         status=status, events=events)
+    worker.enqueue(entry)
+    worker._reconcile_one(entry)
+    worker._reconcile_one(worker._read_entries()[entry.message_id])
+    assert calls == ["/client/turn-stop", "op"] and not worker._read_entries()
+    assert events[-1] == ("complete", "client-stop", "completed")

@@ -345,3 +345,19 @@ def test_waiting_stop_only_claims_to_discard_a_matching_turn(reply_case, durable
         case.now += 1
     assert "COMMIT" not in statements and syncs == []
     assert case.io == []
+
+
+@pytest.mark.parametrize("state", ["physical_exit_unconfirmed", "terminal_unknown", "completed"])
+def test_unconfirmed_stop_delivers_the_bound_server_conclusion_once(reply_case, state):
+    case = reply_case
+    record = replace(case.record, watch_kind="control_receipt", control_kind="stop",
+                     operation_id="operation", receipt_id="operation")
+    case.worker.enqueue(record)
+    case.control = GatewayControlReceiptResult("stop_convergence_pending", "unknown", control_kind="stop")
+    assert case.worker.run_once() == 0 and not case.io
+    case.now += 2
+    case.control = GatewayControlReceiptResult(state, "unknown", "原回合的停止结果未能确认。", control_kind="stop")
+    assert case.worker.run_once() == 1
+    assert case.worker.run_once() == 0 and case.worker.enqueue(record) == (None, False)
+    assert case.io == [("final", case.control.message)]
+    assert not case.store.pending()

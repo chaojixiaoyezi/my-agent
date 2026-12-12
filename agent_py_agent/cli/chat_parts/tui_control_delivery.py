@@ -389,7 +389,7 @@ class TuiControlOperationReconciler:
                 control_state="transport_unknown",
             )
         if entry.command_kind == "status" and result.control_state not in _SETTLED_CONTROL_STATES:
-            self._finish(entry.message_id, lambda: self.on_terminal_unknown(entry, result))
+            self._finish(entry, lambda: self.on_terminal_unknown(entry, result))
             return
         operation_id = str(result.operation_id or entry.operation_id).strip()
         if result.control_state in _SETTLED_CONTROL_STATES and not _control_result_needs_poll(result):
@@ -398,11 +398,8 @@ class TuiControlOperationReconciler:
         #   结束本行；stop_convergence_pending 仍是进行中，落到下面的退避继续 GET。
         if (result.control_state in {"completed", "physical_exit_unconfirmed"}
                 and not _control_result_needs_poll(result)):
-            if self._finish(
-                entry.message_id,
-                lambda: self.on_complete(entry, result),
-            ):
-                return
+            self._finish(entry, lambda: self.on_complete(entry, result))
+            return
         elif (
             result.control_state == "terminal_unknown"
             and entry.command_kind == "steer"
@@ -411,14 +408,11 @@ class TuiControlOperationReconciler:
             # wrapper 状态未知时，guidance 回执仍可能稍后收成 accepted/rejected；保留 GET-only 行。
             pass
         elif result.control_state in {"terminal_unknown", "rejected"}:
-            if self._finish(
-                entry.message_id,
-                lambda: self.on_terminal_unknown(entry, result),
-            ):
-                return
+            self._finish(entry, lambda: self.on_terminal_unknown(entry, result))
+            return
         elif result.control_state == "conflict":
-            if self._finish(entry.message_id, lambda: self.on_conflict(entry)):
-                return
+            self._finish(entry, lambda: self.on_conflict(entry))
+            return
         attempts = entry.attempts + 1
         base = min(self.maximum_delay, self.initial_delay * (2 ** min(attempts, 12)))
         delay = min(self.maximum_delay, base * random.uniform(0.8, 1.2))
@@ -439,24 +433,21 @@ class TuiControlOperationReconciler:
         if retry_saved and attempts == 1 and not stop_delivery_confirmed:
             self.on_error(RuntimeError("控制确认尚未收到，已安排退避重试。"))
 
-    # LLM: A terminal server receipt is the authority for removing the durable row. Completion
-    # callbacks are display-only projections, so their failure is reported but cannot retain the
-    # row and replay an already-completed operation forever. Disk removal failure still retries.
-    # 函数用途: 收到终态回执后尽力更新界面并删除 outbox；界面失败不重复业务操作。
-    def _finish(self, message_id: str, callback: Callable[[], None]) -> bool:
-        callback_error: Exception | None = None
-        try:
-            callback()
-        except Exception as exc:  # noqa: BLE001 - terminal business receipt remains authoritative
-            callback_error = exc
+    def _finish(self, entry: TuiControlOperationEntry, callback: Callable[[], None]) -> None:
+        # 多个终端可能同时读到原回执，只有取走同一持久行的终端展示结果。状态查询另有本机领取权。
         with self._lock, locked_file_transition(self._transition_path()):
             entries = self._read_entries_locked()
-            removed = entries.pop(message_id, None)
-            if removed is not None:
-                self._write_entries_locked(entries, thread_bound=removed.thread_bound)
-        if callback_error is not None:
-            self.on_error(callback_error)
-        return True
+            current = entries.pop(entry.message_id, None)
+            if current is not None:
+                if _control_entry_identity(current) != _control_entry_identity(entry):
+                    raise ValueError("TUI control outbox identity changed before completion")
+                self._write_entries_locked(entries, thread_bound=current.thread_bound)
+            elif entry.command_kind != "status":
+                return
+        try:
+            callback()
+        except Exception as exc:  # 界面回调失败不重复投递已经结算的操作。
+            self.on_error(exc)
 
     # LLM: Backoff updates replace only a still-present row with the same immutable client id.
     # 函数用途: 保存一条控制命令的新 operation ID 和下次重试时间。
@@ -468,6 +459,8 @@ class TuiControlOperationReconciler:
                 return False
             if _control_entry_identity(current) != _control_entry_identity(entry):
                 raise ValueError("TUI control outbox identity changed during retry")
+            if current.operation_id and entry.operation_id != current.operation_id:
+                return False  # 晚到的运输失败不能覆盖另一终端已确认的只读对账入口。
             entries[entry.message_id] = entry
             self._write_entries_locked(entries, thread_bound=entry.thread_bound)
             return True

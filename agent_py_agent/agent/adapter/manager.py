@@ -757,10 +757,9 @@ class _ChannelIngressCoordinator:
                 accepted = submission.delivery_status == "accepted" or (
                     submission.ok and not submission.delivery_status and not needs_watcher
                 )
-                if accepted:
+                if accepted and record.state != INGRESS_STOP_REPLY_PENDING:
                     self._manager._discard_interrupted_reply(record, submission.request_id or submission.target_turn_id)
-                    if submission.ok and not needs_watcher:
-                        return GatewayIngressAdvance("completed")
+                # 清理被中断的回复后先释放停止队头。本条命令仍经原操作号投递唯一结论。
                 if ingress_lane(record)[1]:
                     return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
             if needs_watcher:

@@ -373,7 +373,6 @@ def test_control_outbox_publishes_start_after_persist_and_before_dispatch(tmp_pa
     assert order == ["start", "dispatch"]
 
 
-# LLM: 完成回调先于原 outbox 删除，不能以 callback Event 冒充删除完成。
 # 函数用途: 检验快速压缩收口显示且最终删除原持久消息。
 def test_control_outbox_fast_compact_receipt_closes_started_block(tmp_path) -> None:
     runtime = TuiRuntime("control-compact-fast-worker")
@@ -538,7 +537,6 @@ def test_exact_compact_stop_dispatches_while_compact_post_is_blocked(tmp_path) -
     assert stop_completed.wait(timeout=0.5)
     assert completed == ["stop"]
     compact_release.set()
-    # _finish 先回调界面、再删 outbox 行；只等回调会在慢 runner 上读到尚未删除的行。
     deadline = time.monotonic() + 5
     while ("compact" not in completed or reconciler._read_entries()) and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -847,7 +845,7 @@ def test_general_write_post_order_survives_backoff_and_random_ids(tmp_path):
         next_write, poll = read_lane()
         assert next_write.message_id == new_id
         reconciler._reconcile_one(next_write)
-        reconciler._finish(poll.message_id, lambda: None)
+        reconciler._finish(poll, lambda: None)
         assert reconciler._read_entries() == {}
         assert calls == ["stop", "stop", "stop", "new"]
         assert events == [
@@ -1103,3 +1101,25 @@ def test_steer_stop_new_then_next_prompt_has_no_stale_foreground_target():
     assert runtime.execution_target() is None
     assert not runtime._turns and not runtime._completing_turns
     assert not runtime._foreground_gateway_bindings and not runtime._owned_gateway_requests
+
+
+def test_two_reconcilers_observing_the_same_stop_receipt_reply_once(tmp_path):
+    replies = []
+    final = ConversationControlResult(
+        "stop", True, "已停止原回合。", operation_id="original", control_state="completed",
+        delivery_status="accepted",
+    )
+    first = _reconciler(tmp_path, submit=None, status=lambda _: final, callbacks=replies)
+    entry = TuiControlOperationEntry("stop-shared", "/stop", "stop", operation_id="original")
+    first.enqueue(entry)
+    second = _reconciler(tmp_path, submit=None, status=lambda _: final, callbacks=replies)
+    other = second._read_entries()[entry.message_id]
+
+    def finish_other(_):
+        second._reconcile_one(other)
+        return final
+
+    first.status = finish_other
+    first._reconcile_one(entry)
+    assert not second._read_entries()
+    assert [event for event in replies if event[0] == "complete"] == [("complete", "stop-shared", "original")]
