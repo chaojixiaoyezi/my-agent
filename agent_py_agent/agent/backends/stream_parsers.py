@@ -21,6 +21,7 @@ from .errors import (
     ProviderTransientError,
     ProviderUsageLimitError,
 )
+from .think_prefix import ThinkPrefixSplitter
 
 
 # LLM: 流事件同时承载用户可见文本、规范化工具调用和仅供下一轮回放的厂商原生 assistant 块；三类消费者必须彼此隔离。
@@ -193,6 +194,7 @@ def _is_stream_error(obj: dict[str, Any]) -> bool:
 # 函数用途: 分离正文、思考和工具准备进度，保持空 thinking 字段及多工具独立序号。
 def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
     tool_acc = _OpenAIToolCallAccumulator()
+    content_splitter = ThinkPrefixSplitter()
     reasoning_parts: list[str] = []
     reasoning_present = False
     saw_done = False
@@ -210,7 +212,6 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
         raw_delta = choice.get("delta")
         delta = raw_delta if isinstance(raw_delta, dict) else {}
-        content = delta.get("content")
         field_present, reasoning = openai_reasoning_field(delta)
         reasoning_present = reasoning_present or field_present
         finish_reason = str(choice.get("finish_reason") or "") or finish_reason
@@ -218,10 +219,24 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         if isinstance(reasoning, str) and reasoning:
             reasoning_parts.append(reasoning)
             yield StreamEvent(thinking_content=reasoning)
+        content = delta.get("content")
+        if content:
+            thinking, content = content_splitter.split(str(content))
+            if thinking:
+                reasoning_present = True
+                reasoning_parts.append(thinking)
+                yield StreamEvent(thinking_content=thinking)
         for progress in tool_acc.consume(delta.get("tool_calls")):
             yield StreamEvent(tool_input_progress=progress)
         if content or usage:
             yield StreamEvent(content=str(content or ""), usage=usage or None)
+    thinking, content = content_splitter.finish_split()
+    if thinking:
+        reasoning_present = True
+        reasoning_parts.append(thinking)
+        yield StreamEvent(thinking_content=thinking)
+    if content:
+        yield StreamEvent(content=content)
     for progress in tool_acc.completed_progress():
         yield StreamEvent(tool_input_progress=progress)
     blocks, parse_failed = tool_acc.finish()

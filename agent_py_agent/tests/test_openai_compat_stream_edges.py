@@ -86,3 +86,36 @@ def test_sse_error_cannot_commit_partial_answer(wrapped):
     assert caught.value.details["provider_error"] == {
         "type": "InternalServerError", "code": "500", "message": "engine aborted request",
     }
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_leading_inline_thinking_is_separate_from_visible_content(stream):
+    backend = _backend(stream=stream)
+    pieces = ("<thi", "nk>\nfixture ", "thinking\n</th", "ink>\n\nVisible ", "answer.")
+    backend.request_json = lambda *_: {
+        "choices": [{"message": {"content": "".join(pieces)}, "finish_reason": "stop"}],
+    }
+    backend.request_stream_iter = _sse(*(_chunk({"content": part}) for part in pieces), _chunk({}, stop="stop"))
+    observations = []
+
+    class Thinking:
+        def __call__(self, text):
+            observations.append(("thinking", text))
+
+        def complete(self, text):
+            observations.append(("complete", text))
+
+    def show(text):
+        observations.append(("visible", text))
+
+    result = backend.generate("fixture", on_chunk=show, on_thinking_delta=Thinking())
+    assert result.text == "Visible answer."
+    assert result.assistant_content_blocks == [
+        {"type": "thinking", "thinking": "\nfixture thinking\n"},
+        {"type": "text", "text": "Visible answer."},
+    ]
+    if stream:
+        assert "".join(text for kind, text in observations if kind == "visible") == result.text
+        assert "".join(text for kind, text in observations if kind == "thinking") == "\nfixture thinking\n"
+        assert [text for kind, text in observations if kind == "complete"] == ["\nfixture thinking\n"]
+        assert [kind for kind, _ in observations].index("complete") < [kind for kind, _ in observations].index("visible")
