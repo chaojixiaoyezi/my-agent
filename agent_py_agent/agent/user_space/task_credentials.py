@@ -418,9 +418,14 @@ def _commit_credential_receipt(agent, path, row, receipt):
             _merge_credential_receipt(latest, row, receipt, effect)
             _save_credential_row(admission,path,latest)
     if not receipt.ok:
+        message = '凭据卡没有可验证送达回执，请核对原操作；不要在聊天中发送密码。'
+        if receipt.error_code == 'CHANNEL_CONTROL_PROVIDER_REJECTED':
+            reason = f"（错误码 {diagnostic['provider_code']}）" if 'provider_code' in diagnostic else ''
+            message = f'平台拒绝了这张凭据卡{reason}，未发送。请核对卡片字段和应用权限。'
+        elif receipt.error_code == 'CHANNEL_CONTROL_AUTH_UNAVAILABLE':
+            message = '通道认证不可用，这张卡未发送。请先核对应用授权。'
         raise CredentialInputError(receipt.error_code or 'CREDENTIAL_CARD_NOT_DELIVERED',
-            '凭据卡没有可验证送达回执，请核对原操作；不要在聊天中发送密码。',
-            stage='delivery', effect_outcome=effect, diagnostic=diagnostic)
+            message, stage='delivery', effect_outcome=effect, diagnostic=diagnostic)
 
 
 # LLM: 回执只合并相同签名/input/generation，保护已提交或终止状态；异代不覆盖，仍报告旧发送事实。
