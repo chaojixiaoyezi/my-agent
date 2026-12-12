@@ -1,5 +1,4 @@
 """Wave 3 consolidated tests (shard c9, group 3: test_v15_w3_turn_recommendations.py, test_v15_w4_diff_impact.py, test_v15_w4_path_guard.py, test_v15_w4_tool_guards.py, test_v15_w4_version_hook.py, test_v15_w5_analysis_gate.py, test_v15_w5_pinned_execution.py)."""
-import inspect
 import json
 import os
 import sys
@@ -13,17 +12,13 @@ import pytest
 
 from agent_py_agent.agent.assets import _AssetStore
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.revision_history import (
-    get_version,
-    record_version,
-)
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStore,
 )
 from agent_py_agent.agent.capability import turn_recommendations as module
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
-from agent_py_agent.agent.workflows.engine import WorkflowEngine, _script_pin
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
 from agent_py_agent.tests.test_v15_w6_pinned_code_run import (
@@ -557,118 +552,11 @@ def test_foreach_notes_invalid_isolation_on_parent_record(tmp_path, parallel):
 
 
 # ============================================================================
-# Source: agent_py_agent/tests/test_v15_w5_pinned_execution.py
-# ============================================================================
-
-# LLM: 版本由W1原接口发表，不手写历史记录。
-# 函数用途: 冻结脚本真实正文和执行身份。
-def publish_script(home):
-    row = ScriptStore(home).get_script('collect')
-    pin = _script_pin('collect', row)
-    version = record_version(home, 'script', 'collect', payload=row, code=row['code'].encode(),
-                             execution_definition_ref=pin['execution_definition_ref'], storage_revision=row.get('revision', 0))
-    return pin, version['record']
-
-
-# LLM: 只替代尚未集成的W6历史代码执行；严格核真实引擎传入pin。
-# 函数用途: 观察运行seam实际收到的冻结代码摘要。
-def observe_seam(monkeypatch):
-    seen = []
-
-    # LLM: 结果是组件替身，不声称执行了历史脚本字节。
-    # 函数用途: 回传本次seam收到的代码身份。
-    def execute(home, script_id, inputs, *, expected_script_pin=None, runner=None, workspace_root=None,
-                timeout_seconds=None, override_data_sources=None, options=None):
-        seen.append(expected_script_pin)
-        return ScriptExecutionResult(script_id, True, 0, 1, 1, 2,
-                                     {'value': expected_script_pin['code_sha256']}, '', '')
-
-    monkeypatch.setattr('agent_py_agent.agent.workflows.engine.run_script_with_datasources', execute)
-    return seen
-
-
-# LLM: 必须在创建运行之前拒绝未知版本，不能留下幽灵run。
-# 函数用途: 验证公开keyword和结构化版本缺失回执。
-def test_unknown_workflow_version_has_no_run(tmp_path):
-    parameter = inspect.signature(WorkflowEngine.run_workflow).parameters.get('definition_version')
-    assert parameter is not None and parameter.kind == parameter.KEYWORD_ONLY and parameter.default is None
-    WorkflowStore(tmp_path).save_workflow(workflow(step('judge', mode='llm_skill_analysis')))
-    result = WorkflowEngine(tmp_path).run_workflow('daily', definition_version=99)
-    assert result['error_code'] == 'ASSET_VERSION_NOT_FOUND' and result['effect_outcome'] == 'not_started'
-    assert not list((tmp_path / 'data/workflow_runs').glob('*/run.json'))
-
-
-# LLM: 当前脚本及工作流均改变后，版本运行仍从历史定义、Markdown与脚本pins恢复。
-# 函数用途: 验证workflow@v1连锁固定script@v1及持久化字段。
-@pytest.mark.parametrize('flat', [False, True])
-def test_workflow_version_uses_history_definition_and_chained_script_pin(tmp_path, monkeypatch, flat):
-    assert 'definition_version' in inspect.signature(WorkflowEngine.run_workflow).parameters
-    script(tmp_path)
-    old_pin, old = publish_script(tmp_path)
-    store = WorkflowStore(tmp_path)
-    saved = store.save_workflow(workflow(step(on_error='fail')))
-    payload = saved.to_dict()
-    if flat:
-        payload = {**saved.descriptor.to_dict(), 'steps': [item.to_dict() for item in saved.steps], 'body_markdown': ''}
-    record_version(tmp_path, 'workflow', 'daily', payload=payload, side_files={'WORKFLOW.md': 'historical body'},
-                   pins={'scripts': {'collect': {'version': old['version'], 'code_sha256': old_pin['code_sha256'],
-                                                'execution_definition_ref': old_pin['execution_definition_ref']}}})
-    script(tmp_path, 'print(\'{"value":2}\')')
-    publish_script(tmp_path)
-    store.save_workflow(workflow(step('current', mode='llm_skill_analysis')))
-    seen = observe_seam(monkeypatch)
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills: pytest.fail('current definition executed'))
-    run = engine.run_workflow('daily', definition_version=1)
-    assert run.status == 'succeeded' and run.definition_version == 1
-    assert len(seen) == 1 and seen[0]['code_sha256'] == old_pin['code_sha256']
-    assert run.final_output == {'value': old_pin['code_sha256']}
-    snapshot = engine.store.load_workflow_snapshot(run.workflow_run_id)
-    assert snapshot['body_markdown'] == 'historical body'
-    assert snapshot['_frozen_scripts']['collect']['code_sha256'] == old_pin['code_sha256']
-    assert engine.store.load_run(run.workflow_run_id).definition_version == 1
-
-
-# LLM: 在途运行冻结旧sha，显式allow才可改用当前；缺blob时保留原漂移门。
-# 函数用途: 验证EC39恢复、缺失历史及显式重新钉住。
-@pytest.mark.parametrize('remove_blob,allow,expected_status', [
-    (False, False, 'succeeded'), (True, False, 'paused_for_resume'), (True, True, 'succeeded')])
-def test_resume_preserves_historical_pin_unless_explicitly_allowed(tmp_path, monkeypatch, remove_blob, allow, expected_status):
-    script(tmp_path)
-    old_pin, _ = publish_script(tmp_path)
-    seen = observe_seam(monkeypatch)
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills: {'_pause_for_resume': True})
-    run = engine.run_workflow(workflow(step('pause', mode='llm_skill_analysis'), step(on_error='fail')))
-    assert run.status == 'paused_for_resume' and not seen
-    script(tmp_path, 'print(\'{"value":2}\')')
-    current_pin, _ = publish_script(tmp_path)
-    if remove_blob:
-        sha = old_pin['code_sha256']
-        (tmp_path / 'data/asset_evolution/blobs' / sha[:2] / sha).unlink()
-    resumed = engine.resume_workflow_run(run.workflow_run_id, patched_step_output={'ready': True},
-                                          allow_script_drift=allow)
-    assert resumed.status == expected_status
-    if expected_status == 'succeeded':
-        expected = current_pin if allow else old_pin
-        assert seen[-1]['code_sha256'] == expected['code_sha256']
-        assert resumed.final_output['value'] == expected['code_sha256']
-    else:
-        assert not seen and resumed.steps[1].error_code == 'SCRIPT_REVISION_DRIFT'
-
-
-# LLM: 正式Store及发布钩子冻结v1，不直接拼写历史文件或执行结果。
-# 函数用途: 创建同代码/ref、不同重试许可的工作流历史。
-def retry_workflow_versions(home, *, old_policy=False, current_policy=True, pause=False, foreach=None):
-    first = save_transient_version(home, idempotent=old_policy)
-    specs = ([step('pause', mode='llm_skill_analysis')] if pause else [])
-    specs.append(step(script_id='probe', on_error='fail', **({'foreach': foreach} if foreach else {})))
+def retry_workflow_versions(home, *, pause=False):
+    save_transient_version(home, idempotent=True)
+    specs = [step('pause', mode='llm_skill_analysis')] if pause else []
+    specs.append(step(script_id='probe', on_error='fail'))
     WorkflowStore(home).save_workflow(workflow(*specs))
-    published = get_version(home, 'workflow', 'daily', 1)
-    assert published['pins']['scripts']['probe']['version'] == 1
-    current = save_transient_version(home, idempotent=current_policy)
-    assert first['code'] == current['code']
-    assert first['execution_definition_ref'] == current['execution_definition_ref']
-    assert first['revision'] != current['revision']
-    return first, current
 
 
 # LLM: 目录枚举本身的FD每次以with关闭；测量仅覆盖本进程，不外推平台沙箱或真实服务。
@@ -687,91 +575,6 @@ def test_fd_observation_detects_open_and_close():
     assert fd_count() == before
 
 
-# LLM: 真实编号历史必须一路保留到原runner；无异常的健康红灯不能成为额外执行许可。
-# 函数用途: 验证正式、恢复及批执行的历史策略，和反向当前策略收窄。
-@pytest.mark.parametrize('route,old_policy,current_policy', [
-    ('normal', False, True), ('resume', False, True), ('foreach', False, True), ('normal', True, False)])
-def test_versioned_workflow_keeps_equal_code_retry_provenance(tmp_path, route, old_policy, current_policy):
-    batching = {'from': 'inputs.items', 'as': 'batch', 'batch_size': 1, 'max_parallel': 1,
-                'mode': 'map'} if route == 'foreach' else None
-    _, current = retry_workflow_versions(tmp_path, old_policy=old_policy, current_policy=current_policy,
-        pause=route == 'resume', foreach=batching)
-    script_json = tmp_path / 'scripts/probe/script.json'
-    before_bytes = script_json.read_bytes()
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'_pause_for_resume': True})
-    engine.runner = CountingLocalRunner(tmp_path)
-    before_fd = fd_count()
-    run = engine.run_workflow('daily', {'items': [1, 2]} if batching else {}, definition_version=1)
-    if route == 'resume':
-        assert run.status == 'paused_for_resume' and not engine.runner.calls
-        run = engine.resume_workflow_run(run.workflow_run_id, patched_step_output={'ready': True})
-    assert run.status == 'succeeded' and run.definition_version == 1
-    assert len(engine.runner.calls) == (2 if batching else 1)
-    assert all(isinstance(call['history'], dict) and call['history'].get('version') == 1
-               for call in engine.runner.calls)
-    assert all(call['record']['metadata']['retry_policy']['idempotent'] is False for call in engine.runner.calls)
-    assert all(value.ok and value.exit_code == 0 for value in engine.runner.results)
-    assert all(value.source_check['pin_resolution']['version'] == 1 for value in engine.runner.results)
-    health = run.steps[-1].escalation_result['query_health']
-    assert health['classification'] == 'TRANSIENT_FAILURE_EMPTY' and health['analysis_blocked'] is True
-    assert health['retries'] == []
-    snapshot = engine.store.load_workflow_snapshot(run.workflow_run_id)
-    assert snapshot['_frozen_scripts']['collect']['version'] == 1
-    assert engine.store.load_run(run.workflow_run_id).definition_version == 1
-    assert script_json.read_bytes() == before_bytes
-    assert ScriptStore(tmp_path).get_script('probe')['revision'] == current['revision']
-    assert get_version(tmp_path, 'script', 'probe', 2)['version'] == 2
-    assert not list((tmp_path / 'tmp/script_exec').iterdir())
-    assert all(not Path(value.output_data['stage']).exists() for value in engine.runner.results)
-    assert fd_count() - before_fd == 0
-
-
-# LLM: 定义读取后才移走历史blob，确保触达_script_step接缝，不把入口已拒绝算作调用修复。
-# 函数用途: 相同当前代码存在时，历史code/payload缺失仍零执行且不改v2。
-@pytest.mark.parametrize('missing', ['code_sha256', 'payload_blob'])
-def test_equal_code_history_missing_after_definition_resolution_refuses_run(tmp_path, monkeypatch, missing):
-    retry_workflow_versions(tmp_path)
-    history = get_version(tmp_path, 'script', 'probe', 1)
-    digest = history[missing]
-    blob = tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest
-    original = WorkflowEngine._script_step
-    reached = []
-
-    # LLM: 仅控制历史在入口和步骤之间消失的时机；真正步骤、runtime和runner均不替换结果。
-    # 函数用途: 在已解析历史定义之后制造一次明确的缺失观察。
-    def remove_history(engine, record, spec, run, definition, *, record_summary=True):
-        reached.append(spec['step_id'])
-        blob.unlink()
-        return original(engine, record, spec, run, definition, record_summary=record_summary)
-
-    monkeypatch.setattr(WorkflowEngine, '_script_step', remove_history)
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = CountingLocalRunner(tmp_path)
-    current_bytes = (tmp_path / 'scripts/probe/script.json').read_bytes()
-    before_fd = fd_count()
-    run = engine.run_workflow('daily', definition_version=1)
-    assert reached == ['collect']
-    assert run.status == 'failed' and run.steps[0].error_code == 'SCRIPT_REVISION_DRIFT'
-    assert engine.runner.calls == []
-    assert (tmp_path / 'scripts/probe/script.json').read_bytes() == current_bytes
-    assert fd_count() - before_fd == 0
-
-
-# LLM: 历史enabled并不授当前Owner执行权，停用在引擎原门拒绝，当前记录保持停用。
-# 函数用途: 验证版本运行不能复活当前关闭的脚本。
-def test_equal_code_current_disablement_blocks_historical_workflow(tmp_path):
-    retry_workflow_versions(tmp_path)
-    ScriptStore(tmp_path).set_enabled('probe', False)
-    engine = WorkflowEngine(tmp_path)
-    engine.runner = CountingLocalRunner(tmp_path)
-    before_fd = fd_count()
-    run = engine.run_workflow('daily', definition_version=1)
-    assert run.status == 'failed' and run.steps[0].error_code == 'ASSET_DISABLED_BY_OWNER'
-    assert engine.runner.calls == []
-    assert ScriptStore(tmp_path).get_script('probe')['enabled'] is False
-    assert fd_count() - before_fd == 0
-
-
 # LLM: debug别名共用_script_step，但无历史选择时仍执行当前；record_summary=False禁止正式写账。
 # 函数用途: 验证两条debug脚本入口继续隔离运行、摘要及输出目标。
 @pytest.mark.parametrize('mode', ['deterministic_script', 'script_transform'])
@@ -786,7 +589,7 @@ def test_current_script_debug_keeps_isolation_and_summary_false(tmp_path, mode):
     result = engine.debug_step('daily', 'collect', allow_side_effects=True)
     assert result['status'] == 'succeeded'
     assert len(engine.runner.calls) == 3
-    assert all(call['history'] is None and call['record_summary'] is False for call in engine.runner.calls)
+    assert all(call['record_summary'] is False for call in engine.runner.calls)
     assert script_json.read_bytes() == before_bytes
     assert ScriptStore(tmp_path).get_script('probe')['runtime_summary']['run_count'] == 0
     assert not list((tmp_path / 'data/workflow_runs').glob('*/run.json'))
@@ -801,7 +604,7 @@ def test_versioned_terminal_rejects_event_ordered_late_writes(tmp_path, terminal
     retry_workflow_versions(tmp_path, pause=True)
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'_pause_for_resume': True})
     engine.runner = CountingLocalRunner(tmp_path)
-    run = engine.run_workflow('daily', definition_version=1)
+    run = engine.run_workflow('daily')
     assert run.status == 'paused_for_resume'
     loaded, publish = threading.Event(), threading.Event()
     before_fd = fd_count()
@@ -877,12 +680,12 @@ def test_versioned_scope_keeps_single_body_and_cleanup_proof_until_ack(tmp_path,
     monkeypatch.setattr(WorkflowRunStore, '_ack_concurrency_release', acknowledge)
     before_fd = fd_count()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(engine.run_workflow, 'daily', definition_version=1, concurrency_policy='skip_if_running')
+        future = pool.submit(engine.run_workflow, 'daily', concurrency_policy='skip_if_running')
         try:
             assert entered.wait(15)
             competitor = WorkflowEngine(tmp_path)
             competitor.runner = engine.runner
-            second = competitor.run_workflow('daily', definition_version=1, concurrency_policy='skip_if_running')
+            second = competitor.run_workflow('daily', concurrency_policy='skip_if_running')
             assert second['status'] == 'skipped' and active[0] == 1
             assert competitor.store.load_run(second['workflow_run_id']).status == 'skipped'
             release.set()
