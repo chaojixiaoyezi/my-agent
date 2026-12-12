@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.descriptor import AccessTarget, AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore, remove_script_drawer
 from agent_py_agent.agent.scheduler.pre_script import observation_from_result, pre_script_block
 from agent_py_agent.agent.workflows import datasource_runtime
@@ -84,11 +84,13 @@ def test_monitor_uses_output_contract_of_bound_revision(space, monkeypatch, add_
         assert row["status"] == "done" and row["delivery_reason"] == "pre_script_quiet"
 
 
-def test_real_stderr_tail_reaches_summary_and_monitor(space):
+@pytest.mark.parametrize("network_enabled", (True, False), ids=("default", "no-network"))
+def test_real_stderr_tail_reaches_summary_and_monitor(space, network_enabled):
     owner = Path(space.agent.home_paths.owner_home_dir)
     _submit(space, PORTAL, secret="SYNTHETIC_DIAGNOSTIC_VALUE")
+    targets = () if network_enabled else (AccessTarget("local", "file", "workspace"),)
     ScriptStore(owner).save_script(
-        AssetDescriptor(id="diagnose", kind="script", name="诊断"),
+        AssetDescriptor(id="diagnose", kind="script", name="诊断", access_targets=targets),
         "import json, os, sys\n"
         "print('begin', 'd' * 20000, file=sys.stderr)\n"
         "with open(os.environ['MY_AGENT_CREDENTIAL_FILE']) as fh:\n"
@@ -97,8 +99,22 @@ def test_real_stderr_tail_reaches_summary_and_monitor(space):
         "sys.exit(23)\n",
     )
     result = _tool(space, "scripts", {"action": "run", "script_id": "diagnose", "credentials": [PORTAL]})
-    assert not result.ok and result.error_code == "SCRIPT_EXIT_NONZERO"
-    receipt = json.loads(result.output)
+    assert not result.ok
+    public = json.loads(result.output)
+    if network_enabled:
+        assert result.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN" and not result.retryable
+        assert result.reported_error_code == public["reported_error_code"] == "SCRIPT_EXIT_NONZERO"
+        assert result.metadata["reported_error_code"] == result.reported_error_code
+        receipt = result.metadata["handler_details"]
+        assert result.effect_outcome == receipt["effect_outcome"] == "unknown"
+        assert receipt["escalation_context"]["effect_basis"] == "undetermined"
+    else:
+        assert result.error_code == "SCRIPT_EXIT_NONZERO"
+        receipt = public
+        assert result.effect_outcome == receipt["effect_outcome"] == "failed"
+        assert receipt["escalation_context"]["effect_basis"] == "sandbox_no_network"
+    assert receipt["error_code"] == "SCRIPT_EXIT_NONZERO"
+    assert receipt["started"] is True and receipt["exit_code"] == 23 and receipt["cleanup_failed"] is False
     preview = receipt["escalation_context"]["stderr_preview"]
     assert preview.startswith("begin") and len(receipt["stderr_tail"]) <= 4096
     assert receipt["stderr_tail"].endswith("同步失败，游标无效\n")
@@ -108,7 +124,7 @@ def test_real_stderr_tail_reaches_summary_and_monitor(space):
     assert observation["status"] == "failed" and observation["stderr_tail"].endswith("同步失败，游标无效\n")
     block = pre_script_block("diagnose", observation)
     assert "同步失败，游标无效" in block
-    _no_secret(space, result.output, block)
+    _no_secret(space, result.output, receipt, observation, block)
 
 
 def test_drawer_removal_stays_with_checked_parent(tmp_path, space, monkeypatch):
