@@ -173,9 +173,12 @@ class ReadView:
         refresh_interval_seconds: float,
         export_dir: Path | None = None,
         max_workers: int = 1,
+        stamp_covers_build: bool = False,
     ) -> None:
         self.name = name
         self.refresh_interval_seconds = float(refresh_interval_seconds)
+        # 只有 stamp 覆盖构建全部输入的视图，才能以未变 stamp 推迟定期重建（另有 60 s 粗复查）。
+        self.stamp_covers_build = bool(stamp_covers_build)
         self.export_dir = Path(export_dir) / name if export_dir is not None else None
         self._max_workers = max(1, int(max_workers))
         self._dirty: OrderedDict[str, None] = OrderedDict()
@@ -402,14 +405,13 @@ class ReadView:
             return True
         age = time.monotonic() - snapshot.published_monotonic
         stamp = entry.stamp
-        if stamp is None:
-            return age >= self.refresh_interval_seconds
-        # 目录代次覆盖不了原地写；完整快照仍定期复核，缺口与冷启动沿用原刷新节拍。
-        if age >= self.refresh_interval_seconds and (
-            snapshot.coverage != "complete" or snapshot.stamp is None or age >= 60.0
-        ):
+        # 未声明 stamp 覆盖全部输入的视图（如 conversation_status 只看 inbox/processing）沿用原刷新节拍；
+        # 声明覆盖的完整快照只按 stamp 变化重建，另留 60 s 粗复查。缺口与冷启动沿用原节拍。
+        gated = (self.stamp_covers_build and stamp is not None and snapshot.coverage == "complete"
+                 and snapshot.stamp is not None and age < 60.0)
+        if age >= self.refresh_interval_seconds and not gated:
             return True
-        return _safe_stamp(stamp) != snapshot.stamp
+        return stamp is not None and _safe_stamp(stamp) != snapshot.stamp
 
     # 函数用途: 踢刷新线程并在上限内等待满足 done 的发布（或一次失败的构建），返回当时的快照。
     def _kick_and_wait(self, entry: _Scope, done: Callable[[ViewSnapshot], bool], timeout: float):
