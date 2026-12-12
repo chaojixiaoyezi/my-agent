@@ -725,6 +725,9 @@ def _execute_gateway_conversation_turn_steps(
                 context, conversation, force=False, trigger_source=COMPACT_TRIGGER_PREFLIGHT)
     if not delegated_read_only:
         reset_goal_progress_fuse(getattr(context.agent, "conversation_store", None), conversation.thread_id)
+        if conversation.thread_id and not request.get("system_task") and request.get("source") != "plugin":
+            from ..scheduler.monitor_attention import request_attention_flush
+            request_attention_flush(context.agent)
     notices = _publish_gateway_host_notices(context, conversation)
 
     with _measure_gateway_stage(context.stages, "im_route_ms"):

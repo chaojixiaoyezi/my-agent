@@ -120,13 +120,19 @@ def test_attention_for_explicit_targets_survives_ordinary_result_delivery(tmp_pa
 
 @pytest.mark.parametrize('owner', OWNERS)
 @pytest.mark.parametrize('event', ['failure', 'decision'])
-def test_lost_explicit_target_never_redirects_to_origin(tmp_path, owner, event):
+def test_lost_explicit_target_never_redirects_to_an_unverified_origin(tmp_path, owner, event):
     agent, repo, job = _case(tmp_path, owner)
-    _, target, spec = _destinations(agent, job)
+    source, target, spec = _destinations(agent, job)
     job = repo.update_job(job['job_id'], patch={'delivery': {'mode': 'bound', 'targets': [spec]}},
                           expected_version=job['version'])
     _enqueue(repo, job, event, 100)
     agent.conversation_store.storage.thread_path(target.thread_id).unlink()
+    if owner == 'feishu-user':
+        # 保留原会话文件，但当前绑定已经指向另一个 owner。
+        binding = source.channel_bindings[0]
+        agent.conversation_store.threads._create({'channel': binding.channel,
+            'channel_conversation_id': binding.channel_conversation_id, 'channel_user_id': binding.channel_user_id,
+            'canonical_user_id': 'other', 'owner_id': 'providers/feishu/users/other', 'owner_home': str(tmp_path / 'other')})
     _flush(agent, job, event, 100)
     assert not agent.delivery_service.sent
     notice, = repo.get_job(job['job_id'])['attention']['notices']
@@ -181,4 +187,68 @@ def test_toggling_origin_while_another_destination_retries_keeps_its_receipt(tmp
         _flush(agent, job, 'failure', 100 + 61 * attempt)
     assert deliveries.count(target.thread_id) == 3
     assert len(deliveries) == 4
+    assert not repo.get_job(job['job_id'])['attention']['notices']
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_same_chat_rebind_keeps_attention_destination(tmp_path, owner):
+    from agent_py_agent.agent.scheduler.delivery_policy import available_delivery_targets
+    from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+
+    agent, repo, job = _case(tmp_path, owner)
+    source, target, spec = _destinations(agent, job)
+    if owner == 'feishu-user':
+        target = source
+        spec['binding_id'] = next(row['binding_id'] for row in available_delivery_targets(agent)
+                                  if row['thread_id'] == source.thread_id)
+    job = repo.update_job(job['job_id'], patch={'delivery': {'mode': 'bound', 'targets': [spec]}},
+                          expected_version=job['version'])
+    _enqueue(repo, job, 'failure', 100)
+    actor = target.channel_bindings[0].channel_user_id
+    if owner == 'feishu-user':
+        seed_provider_identity(agent.home_paths, ProviderIdentityRecord(
+            provider='feishu', provider_subject_id=actor, owner_kind='user', owner_id=actor))
+    else:
+        bind_admin_channel_identity(agent.home_paths.root, 'feishu', actor, now=456)
+    deliveries = []
+    def deliver(context, envelope):
+        deliveries.append((context.channel, context.target, context.thread_id))
+        return SimpleNamespace(delivery_status='sent')
+    agent.delivery_service.deliver = deliver
+    _flush(agent, job, 'failure', 100)
+    assert deliveries == [('feishu', actor, target.thread_id)]
+    assert not repo.get_job(job['job_id'])['attention']['notices']
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_missing_origin_uses_only_verified_primary(tmp_path, owner):
+    from agent_py_agent.agent.scheduler.dispatch import _AttentionWake
+    from agent_py_agent.tests.test_scheduler_str3_review import _attention_wakes
+
+    agent, repo, job = _case(tmp_path, owner)
+    store, home = agent.conversation_store, agent.home_paths
+    source, _, _ = _destinations(agent, job)
+    if owner == 'tui-local-main':
+        channel, actor, chat = 'chat', 'local-agent', 'default'
+    else:
+        channel, actor, chat = 'feishu', source.channel_bindings[0].channel_user_id, 'oc_primary'
+    primary = store.threads.get_or_create({'channel': channel, 'channel_conversation_id': chat,
+        'channel_user_id': actor, 'canonical_user_id': actor, 'owner_id': home.owner_id,
+        'owner_home': str(home.owner_home_dir)})
+    store.threads.get_or_create({'channel': 'feishu', 'channel_conversation_id': 'oc_other',
+        'channel_user_id': 'ou_other', 'canonical_user_id': 'ou_other', 'owner_id': home.owner_id,
+        'owner_home': str(home.owner_home_dir)})
+    _enqueue(repo, job, 'failure', 100)
+    store.storage.thread_path(source.thread_id).unlink()
+    publisher = _AttentionWake(job['job_id'])
+    publisher.publish(agent.scheduler_service)
+    signal, = _attention_wakes(store)
+    assert signal.thread_id == primary.thread_id
+    targets = []
+    def deliver(context, envelope):
+        targets.append((context.thread_id, context.target))
+        return SimpleNamespace(delivery_status='sent' if channel == 'feishu' else 'not_applicable')
+    agent.delivery_service.deliver = deliver
+    assert flush_attention(agent, job['job_id'], expected_thread_id=signal.thread_id)
+    assert targets == [(primary.thread_id, actor if channel == 'feishu' else primary.thread_id)]
     assert not repo.get_job(job['job_id'])['attention']['notices']

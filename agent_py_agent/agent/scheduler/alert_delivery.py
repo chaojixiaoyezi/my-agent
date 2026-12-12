@@ -8,7 +8,7 @@ import logging
 import time
 from contextlib import contextmanager
 from copy import copy, deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .delivery_policy import (
     TARGET_DELIVERY_MODES,
@@ -156,6 +156,121 @@ def _alert_delivery_plans(agent, request, context, run, receipts):
     return plans
 
 
+@dataclass(frozen=True)
+class LostDelivery:
+    wake_id: str
+    event_key: str
+    receipts: dict
+
+
+def _confirmed_missing_targets(agent, pending):
+    """目录跳过损坏线程、身份账暂时失读都不能证明解绑。"""
+    from ..user_space.admin_channel_identity import (
+        AdminIdentityStoreError,
+        list_admin_channel_identities,
+    )
+    from ..user_space.identity_store import lookup_provider_identity_report
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+
+    try:
+        available = {row['binding_id'] for row in available_delivery_targets(agent)}
+        if available.intersection(pending):
+            return False
+        _, errors = agent.conversation_store.threads.bound_threads_report()
+        if any(error.get('error_type') != 'FileNotFoundError' for error in errors):
+            return False
+        home = agent.home_paths
+        if home.owner_kind == 'main':
+            list_admin_channel_identities(home.root)
+        else:
+            owner = owner_identity_from_owner_id(home.owner_id)
+            report = lookup_provider_identity_report(home, provider=owner.provider, provider_subject_id=owner.owner_id)
+            if report.load_errors:
+                return False
+        return True
+    except (AdminIdentityStoreError, OSError, ScheduleDeliveryTargetUnauthorized):
+        return False
+
+
+def _confirmed_origin_loss(agent, run, policy):
+    """只认可核验的解绑或换代。正常 /new 跟随已发布的同身份后继，坏账留待恢复。"""
+    from ..conversation.store_threads import resolve_thread_successor_chain
+    from ..user_space.admin_channel_identity import (
+        AdminIdentityStoreError,
+        list_admin_channel_identities,
+    )
+
+    store = agent.conversation_store
+    context = run.get('execution_context') or {}
+    origin_id = context.get('origin_thread_id')
+    bindings = [(b['channel'], b['channel_user_id'], b['channel_conversation_id'])
+                for b in context.get('origin_bindings', ())]
+    try:
+        notification = run.get('notification_binding')
+        if notification:
+            binding = notification['binding']
+            origin_id = notification['source_thread_id']
+            bindings = [(binding['channel'], binding['actor_id'], binding['conversation_id'])]
+            identities = list_admin_channel_identities(agent.home_paths.root)
+            if not any((row.channel, row.user_id, row.bound_at) ==
+                       (binding['channel'], binding['actor_id'], notification['admin_bound_at']) for row in identities):
+                return True
+        if not origin_id or run.get('thread_fallback'):
+            return False
+        source, error = store.threads.load_report(origin_id)
+        if error:
+            return error.get('error_type') == 'FileNotFoundError'
+        if source is None or (source.owner_id and source.owner_id != run['owner']['id']):
+            return True
+        for channel, actor, chat in bindings:
+            current, error = store.threads.resolve_report(channel=channel, channel_user_id=actor,
+                                                           channel_conversation_id=chat)
+            if error and error.get('error_type') != 'FileNotFoundError':
+                return False
+            if current is None:
+                continue
+            if policy.get('follow_latest_channel_session', True):
+                if current.thread_id == resolve_thread_successor_chain(store, origin_id, binding=[channel, actor, chat]):
+                    return False
+            elif (source.owner_id, source.owner_home) == (current.owner_id, current.owner_home):
+                return False
+        return bool(bindings)
+    except (AdminIdentityStoreError, KeyError, ValueError, OSError):
+        return False
+
+
+def frozen_delivery_loss(agent, request, frozen):
+    """仅在仍欠投递的原轮次认定目标失效。已外发待补账和仍有可投路线时继续原流程。"""
+    wake_id = request.wake_signal.get('wake_signal_id')
+    repository = agent.scheduler_repository
+    run = repository.pending_delivery_terminal(request.task_id)
+    if (not run or not wake_id or run.get('wake_signal_id') != wake_id or run.get('thread_id') != request.thread_id
+            or run.get('job_id') != request.wake_signal['metadata'].get('scheduler_job_id')):
+        return None
+    policy = normalize_delivery(run.get('delivery'))
+    if policy['mode'] == 'origin' and not frozen.external_sent and _confirmed_origin_loss(agent, run, policy):
+        return LostDelivery(wake_id, '', {})
+    if policy['mode'] not in TARGET_DELIVERY_MODES:
+        return None
+    event_key = delivery_event_key(request, None)
+    receipts = repository.delivery_receipts(request.task_id, event_key=event_key)
+    pending = {key: row for key, row in receipts.items() if row.get('state') != 'committed'}
+    if not pending or any(row.get('state') != 'pending' or row.get('external_sent') for row in pending.values()):
+        return None
+    # 不得提前截断多目标或有顺序的降级投递；只有所有未完成角色都失效时才关闭结果。
+    specs = delivery_specs(policy, request)
+    expected = {spec.get('binding_id') or spec['target_kind'] for spec in specs}
+    covered = {token for row in receipts.values() for token in row.get('specs', ())}
+    if not expected <= covered:
+        return None
+    roles = {token for row in pending.values() for token in row.get('specs', ())}
+    if not roles or 'local' in roles or ('origin' in roles and not _confirmed_origin_loss(agent, run, policy)):
+        return None
+    if roles - {'origin'} and not _confirmed_missing_targets(agent, roles - {'origin'}):
+        return None
+    return LostDelivery(wake_id, event_key, receipts)
+
+
 # LLM: 原业务结果与目标级投影分开；所有新目标都从此不可变结果生成自己的正文/元数据，不借其它目标的freeze。
 # 函数用途: 恢复同run原结果或在首次投递前建立完整业务快照。
 def _business_result(content, options, receipts):
@@ -219,6 +334,14 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
     if run is None:
         return None
     frozen = options.get('frozen_retry')
+    if not frozen:
+        from .script_repair import needs_decision
+
+        if needs_decision(run):
+            # 决策问题只经原监控提醒发一次，模型诊断不再另投或写入本地会话。
+            from ..conversation.background_delivery import _uncommitted_delivery
+
+            return _uncommitted_delivery('', 'suppressed')
     if (run.get('makeup_for') and not (frozen and frozen.external_sent)
             and delivery.task_status(request) in ('active', 'completed')):
         from ..conversation.background_delivery import _uncommitted_delivery

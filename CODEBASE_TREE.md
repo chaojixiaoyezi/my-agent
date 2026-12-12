@@ -7,6 +7,7 @@
 - `agent_py_agent/tests/test_scheduler_merge_recovery.py` 联测两类 owner 的提醒归属、取消墓碑、投递路由与工作流重领。
 - `agent_py_agent/tests/test_scheduler_quarantined_wake_heal.py` 覆盖 TUI 与飞书的定时唤醒隔离、原轮结算和后续周期。
 - `agent_py_agent/tests/test_scheduler_wake_progress.py` 验证手动轮次等候前台释放，以及准备阶段耗尽预算后下一轮唤醒仍能执行。
+- `agent_py_agent/tests/test_scheduler_model_recovery.py` 覆盖两类用户的监控模型替代、原会话提醒、暂停恢复与旧代隔离。
 
 ## 8420 工具归档索引回归
 
@@ -2315,6 +2316,7 @@ agent_py_agent/
 |   |-- scheduler/
 |   |   |-- alert_topic_anchor_migration.py # 旧告警锚点账本有界迁入逐事件记录，未完成不得视为不存在
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
+|   |   |-- script_repair.py # 失败脚本的修复草稿、监控暂停与前台决定
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
 |   |   |-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   |   `-- pinned_targets.py # 调度器历史目标解析，不以草稿或当前定义替代固定版本

@@ -1454,10 +1454,12 @@ def _retirement_processes_present(home, read):
 
 
 def _scheduler_attention_pending(ledger):
-    from .scheduler.monitor_attention import pending_attention_notices
+    from .scheduler.monitor_attention import retryable_notices
 
     jobs = ledger.get("jobs")
-    return isinstance(jobs, dict) and any(pending_attention_notices(job) for job in jobs.values())
+    now = time.time()
+    return isinstance(jobs, dict) and any(row.get('retry_at', 0) <= now
+                                         for job in jobs.values() for row in retryable_notices(job))
 
 
 def _retirement_scheduler_present(home, read, now):

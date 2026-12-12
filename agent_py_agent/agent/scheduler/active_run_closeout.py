@@ -741,6 +741,13 @@ class RoundSupervision:
                         repo.update_job_attention(key, lambda current: record_notice_results(current, due, now=now),
                                                   expected_version=job['version'], now=now)
                     continue
+                # 原目标失效后可能只剩已经送达的主会话。没有新批次时也要按原版本核销旧欠账。
+                if routes and all(routes.values()):
+                    completed = {r['notice_id']: 'sent' for r in decisions if all(
+                        (r.get('route_receipts', {}).get(route) or {}).get('status') == 'sent' for route in routes)}
+                    if completed:
+                        repo.update_job_attention(key, lambda current: record_notice_results(current, completed, now=now),
+                                                  expected_version=job['version'], now=now)
                 for destination in routes:
                     outstanding = [r for r in decisions if route_notice_pending(r, destination)]
                     if outstanding:

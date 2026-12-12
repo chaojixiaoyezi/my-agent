@@ -127,7 +127,9 @@ def test_notice_results_are_recorded_and_bounded(job):
     notice_id = job['attention']['notices'][0]['notice_id']
     for _ in range(NOTICE_ATTEMPTS_MAX_COUNT):
         job = record_notice_results(job, {notice_id: 'failed'}, now=2.0)
-    assert job['attention']['notices'][0]['status'] == 'undelivered'
+    notice, = job['attention']['notices']
+    assert (notice['status'], notice['attempts']) == ('pending', NOTICE_ATTEMPTS_MAX_COUNT)
+    assert notice['retry_at'] == 2.0 + monitor_attention.NOTICE_RETRY_CAP_SECONDS
     sent = record_notice_results(job, {notice_id: 'sent'}, now=3.0)
     assert sent['attention']['notices'] == [] and sent['attention']['last_sent']['event'] == 'first_failure'
     assert _monitor_status_text({'total': 1, 'active': 1, 'paused': 0, 'running_rules': 0, 'queued_rules': 0,

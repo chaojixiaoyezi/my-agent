@@ -1735,6 +1735,9 @@ def _repairs_from_target_run(paths, run_id, script_id, *, now) -> list[tuple[dic
         run, _authoritative = _terminal_run(paths, run_id)
     except Exception:  # noqa: BLE001 - 读不到的运行跳过，不影响其它运行。
         return []
+    # 已交给本轮模型的修复不能再由历史扫描发起一次独立唤醒。
+    if (run or {}).get('script_repair'):
+        return []
     outcome = (run or {}).get('structured_result')
     if type(outcome) is not dict or outcome.get('needs_repair') is not True:
         return []
