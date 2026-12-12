@@ -8,9 +8,8 @@ import threading
 import time
 import uuid
 import weakref
-from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from itertools import count
 from operator import attrgetter
 from typing import Any
@@ -538,29 +537,55 @@ def model_call_purpose(record: ModelCallRecord) -> str:
 class _ModelCallAggregate(_ModelCallTotals):
     retry_logical_call_ids: dict[tuple[str, str], str] = field(default_factory=dict)
     usage_scope_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    # 仅写入时按实际用途建桶。大多数 request/run 只有一个用途，空桶中的字典和集合不应常驻。
-    purpose_totals: dict[str, _ModelCallTotals] = field(default_factory=lambda: defaultdict(_ModelCallTotals))
+    _single_purpose: str = ""
+    _partitions: dict[str, _ModelCallTotals] | None = None
 
-    # LLM: 同一新 call_id 同步进入总账和唯一用途桶；两处更新均由外层 ledger 锁保护。
-    # 函数用途: 登记一次新调用，并保留其用途分区计数。
+    @property
+    def purpose_totals(self) -> dict[str, _ModelCallTotals]:
+        # 单用途直接读总账。只在读取时投影，避免长期保存指向自己的引用环。
+        if self._partitions is not None:
+            return self._partitions
+        return {self._single_purpose: self} if self._single_purpose else {}
+
+    def _partition_for_write(self, record: ModelCallRecord) -> _ModelCallTotals | None:
+        purpose = model_call_purpose(record)
+        if self._partitions is None:
+            if not self._single_purpose or self._single_purpose == purpose:
+                self._single_purpose = purpose
+                return None
+            # 在第二种用途首次入账之前分离旧值。叶子仅有标量、标量集合和计数字典。
+            previous = _ModelCallTotals()
+            for item in fields(_ModelCallTotals):
+                value = getattr(self, item.name)
+                setattr(previous, item.name, value.copy() if isinstance(value, (dict, set)) else value)
+            self._partitions = {self._single_purpose: previous}
+            self._single_purpose = ""
+        bucket = self._partitions.get(purpose)
+        if bucket is None:
+            bucket = self._partitions[purpose] = _ModelCallTotals()
+        return bucket
+
     def observe_new(self, record: ModelCallRecord) -> None:
+        bucket = self._partition_for_write(record)
         _ModelCallTotals.observe_new(self, record)
-        self.purpose_totals[model_call_purpose(record)].observe_new(record)
+        if bucket is not None:
+            bucket.observe_new(record)
 
-    # LLM: started 后身份及用途不再改变；后续终态和迟到 HTTP 事实按同一新旧记录同步更新原分区。
-    # 函数用途: 更新调用的总计和用途计数，不新建调用或改变统计代次。
     def observe_update(self, previous: ModelCallRecord, current: ModelCallRecord) -> None:
+        bucket = self._partition_for_write(current)
         _ModelCallTotals.observe_update(self, previous, current)
-        self.purpose_totals[model_call_purpose(current)].observe_update(previous, current)
+        if bucket is not None:
+            bucket.observe_update(previous, current)
 
     def to_summary(self) -> dict[str, object]:
-        # 读摘要不填充账本，仍按固定顺序为每个用途生成独立的嵌套快照。
+        # 每次投影都生成独立的嵌套快照，单用途桶和总计也不能共享可变输出。
         empty = _ModelCallTotals()
+        buckets = self.purpose_totals
         return {
             **_ModelCallTotals.to_summary(self),
             "purpose_breakdown": {
                 "schema": "model_call_purpose_breakdown.v1",
-                **{name: self.purpose_totals.get(name, empty).to_summary() for name in _PURPOSE_BUCKETS},
+                **{name: _ModelCallTotals.to_summary(buckets.get(name, empty)) for name in _PURPOSE_BUCKETS},
             },
         }
 
@@ -1040,7 +1065,8 @@ class ModelCallLedger:
                 aggregate = self._scope_aggregates.get(scope)
                 if aggregate is None:
                     continue
-                for totals in (aggregate, aggregate.purpose_totals.get(purpose)):
+                bucket = aggregate._partitions.get(purpose) if aggregate._partitions is not None else None
+                for totals in (aggregate, bucket):
                     if totals is not None and totals.logical_call_counts.pop(key, 0):
                         totals.closed_logical_call_count += 1
                 retry_key = (purpose, logical_call_id.rpartition(":")[0])
