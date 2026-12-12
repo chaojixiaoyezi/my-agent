@@ -2005,6 +2005,7 @@ def _repair_gateway_terminal_projection_page(
     after = Path(previous).stem if previous else ""
     page_limit = max(1, int(limit or 1))
     discovery_pending = True
+    prefetched_work_state = None
     with segment_stage("candidates"):
         try:
             # 限时车道先处理已登记版本；无待核项时，保留发现后同拍处理的路径。
@@ -2019,7 +2020,7 @@ def _repair_gateway_terminal_projection_page(
                 discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
                 if discovery_pending:
                     return _terminal_page_deferred(page_report, deadline, advanced=index.discovery_advanced)
-                pending = index.page("terminal", after=after, limit=page_limit)
+                pending, prefetched_work_state = index.page_with_terminal_work_state(after=after, limit=page_limit)
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:
             if deadline is None or not _retryable_recovery_io(exc) or time.monotonic() < deadline:
                 raise
@@ -2138,7 +2139,12 @@ def _repair_gateway_terminal_projection_page(
     with segment_stage("cursor"):
         try:
             check_io_deadline(deadline)
-            drained, quarantined = index.terminal_work_state() if idle_count is None else (True, idle_count)
+            if idle_count is not None:
+                drained, quarantined = True, idle_count
+            elif not selected and prefetched_work_state is not None:
+                drained, quarantined = prefetched_work_state
+            else:
+                drained, quarantined = index.terminal_work_state()
             runnable_pending = (discovery_pending or not drained or settlement_pending
                                 or any(not error.get("quarantined") for error in errors))
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:

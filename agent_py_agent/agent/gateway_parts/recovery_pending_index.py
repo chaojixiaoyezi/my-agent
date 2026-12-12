@@ -1001,12 +1001,47 @@ class RecoveryPendingIndex:
                 page = self._page(db, kind, after, limit)
                 self._last_quarantined_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
                 return page, None
+        if not audit_due:
+            class _TerminalPageBypass(Exception):
+                __slots__ = ("result",)
+
+                def __init__(self, result):
+                    self.result = result
+
+            def _probe_terminal_idle(_key):
+                with self._read_connection() as db:
+                    page = self._page(db, kind, after, limit)
+                    if page or not projection_uses_wal(db):
+                        raise _TerminalPageBypass((page, None))
+                    pos = self._refresh_position(db, kind)
+                    db_id = _regular_identity(self.path)
+                    q_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
+                    return (pos, db_id, q_count)
+
+            try:
+                pos, db_id, q_count = read_verified_projection_keys(
+                    self.path, ("idle_terminal",), _probe_terminal_idle, scope=str(self.path.parent),
+                )["idle_terminal"]
+            except _TerminalPageBypass as bypassed:
+                return bypassed.result
+            return (), self._idle_count_for_position(kind, directory, pos, db_id, q_count)
         with self._read_connection() as db:
             page = self._page(db, kind, after, limit)
             if page or audit_due or not projection_uses_wal(db):
                 return page, None
             return (), self._idle_count(db, kind, directory, self._refresh_position(db, kind),
                                         _regular_identity(self.path))
+
+    def page_with_terminal_work_state(
+        self, *, after: str = "", limit: int = 128,
+    ) -> tuple[tuple[tuple[str, int], ...], tuple[bool, int] | None]:
+        """同一只读快照领取终态页；页为空时顺带返回 work_state，免除同拍二次建连。"""
+        with self._read_connection() as db:
+            page = self._page(db, "terminal", after, limit)
+            if page:
+                return page, None
+            count = int(self._get(db, "quarantined_terminal", "0") or "0")
+            return page, (self._caught_up(db, "terminal"), count)
 
     def _idle_count(self, db, kind, directory, position, database_identity) -> int | None:
         _, identity, cookie, stamp, _, scan_after = position
