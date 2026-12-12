@@ -1658,8 +1658,18 @@ def _deliver_attention(agent, service, job, item, destination, *, decision, exac
     thread, channel, target = destination
     context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
                               mode='proactive', idempotency_key=item['dispatch_key'])
+    metadata = {'background_delivery_reason': 'monitor_attention',
+                'monitor_attention_notice': {'job_id': str(job['job_id']), 'notice_id': item['notice_id'],
+                                             'event': str(item.get('event') or '')}}
+    return deliver_thread_attention(agent.conversation_store, service, thread, context, item['text'], metadata,
+                                    decision=decision, exact_local=exact_local)
+
+
+def deliver_thread_attention(store, service, thread, context, text, metadata, *, decision=True, exact_local=False):
+    """监控和宿主提醒共用：主动通道认发送回执，本地通道只认原会话幂等写入。"""
+    channel = context.channel
     try:
-        receipt = service.deliver(context, ReplyEnvelope(content=item['text']))
+        receipt = service.deliver(context, ReplyEnvelope(content=text))
         status = str(getattr(receipt, 'delivery_status', '') or 'failed')
     except (OSError, RuntimeError, ValueError) as exc:
         return f'failed:{type(exc).__name__}'
@@ -1667,13 +1677,12 @@ def _deliver_attention(agent, service, job, item, destination, *, decision, exac
         return 'no_route'
     if supports_transcript_delivery(channel) and (
             status == 'not_applicable' or status == 'sent' and not _channel_declares_proactive(service, channel)):
-        return _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item, exact_local=exact_local)
+        return _append_attention_to_transcript(store, thread, context, text, metadata, exact_local=exact_local)
     return status
 
 
-# LLM: 只写来源会话（执行线程按来源引用回到原会话）；按提醒 id 去重，重试或重启都只留一条，不发外部消息。
-# 函数用途: 把一条监控提醒记进来源会话记录，供 TUI 等无推送渠道的会话看到；返回投递状态。
-def _append_attention_to_transcript(store, thread, channel, job, item, *, exact_local=False) -> str:
+# 只写来源会话（执行线程按来源引用回到原会话）；重试共用外发幂等键。
+def _append_attention_to_transcript(store, thread, context, text, metadata, *, exact_local=False) -> str:
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.thread_fallback import load_attention_thread
     from .execution_threads import execution_origin_thread
@@ -1682,15 +1691,11 @@ def _append_attention_to_transcript(store, thread, channel, job, item, *, exact_
         origin = thread if exact_local else execution_origin_thread(partial(load_attention_thread, store), thread)
     except DataCorruptionError:
         return 'no_route'
-    messages = store.messages
-    # 带后台投递原因，开着的 TUI 才会经通知页实时显示（与其他后台终稿同口径）；没有它，提醒只在重开会话时可见。
-    request = {'thread_id': origin.thread_id, 'role': 'assistant', 'content': item['text'], 'channel': channel or 'internal',
-               'channel_message_id': '', 'metadata': {'assistant_part_id': 'final',
-                                                      'background_delivery_reason': 'monitor_attention',
-                                                      'monitor_attention_notice': {
-                   'job_id': str(job['job_id']), 'notice_id': item['notice_id'], 'event': str(item.get('event') or '')}}}
+    # 带后台投递原因，开着的 TUI 才会经通知页实时显示（与其他后台终稿同口径）。
+    request = {'thread_id': origin.thread_id, 'role': 'assistant', 'content': text, 'channel': context.channel or 'internal',
+               'channel_message_id': '', 'metadata': {'assistant_part_id': 'final', **metadata}}
     try:
-        messages.append_once(request, dedupe_key=item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}")
+        store.messages.append_once(request, dedupe_key=context.idempotency_key)
     except (OSError, RuntimeError, ValueError) as exc:
         return f'failed:{type(exc).__name__}'
     return 'sent'

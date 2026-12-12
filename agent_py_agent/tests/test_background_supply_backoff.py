@@ -307,3 +307,140 @@ def test_no_report_preserves_backoff_but_false_report_clears_it() -> None:
 
     assert consume_with_supply_guard(backoff, "t", 90.0, lambda: False) is False
     assert backoff.record_failure("t", now=90.0)["consecutive_failures"] == 1
+
+
+@pytest.mark.parametrize("channel", ["tui", "feishu"])
+def test_sustained_supply_outage_notifies_owner_once_then_recovers(tmp_path, monkeypatch, channel):
+    from agent_py_agent.agent.conversation import background_supply_backoff
+    from agent_py_agent.agent.conversation.message_stream import read_background_response_page
+    from agent_py_agent.agent.scheduler.monitor_attention import clock_text
+    from agent_py_agent.agent.settings import model_profiles
+
+    monkeypatch.setattr(background_supply_backoff, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    local = channel == "tui"
+    user = "main" if local else "ou_synthetic"
+    config = AgentConfig(
+        enable_tools=False, enable_plugins=False, model_backend="echo", my_agent_home=str(tmp_path / "home"),
+        my_agent_owner_provider="local" if local else "feishu",
+        my_agent_owner_kind="main" if local else "user", my_agent_owner_id=user,
+    )
+    agent = SimpleAgent(config, tmp_path)
+    backend = _RateLimitedThenHealthyBackend(fail_times=7)
+    agent.backend = backend
+    channels = FakeDeliveryService()
+    store = agent.conversation_store
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": store})
+    thread = store.threads.get_or_create({
+        "canonical_user_id": user, "channel": channel, "channel_user_id": user,
+        "owner_id": agent.home_paths.owner_id, "channel_conversation_id": "conversation-test", "now": 1.0,
+    })
+    task_id = "task-synthetic"
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": task_id, "goal": "不应发出的内部目标",
+                      "work_name": "每日简报", "now": 2.0})
+
+    def routes(agent, operation, payload, **kwargs):
+        assert operation == "list" and kwargs["read_only"] and kwargs["thread_id"] == thread.thread_id
+        return {"selected": "current", "profiles": [
+            {"id": "current", "available": True}, {"id": "second", "available": not local},
+        ]}
+
+    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", routes)
+
+    def wake(now):
+        store.wakes.raise_signal({"thread_id": thread.thread_id, "root_task_id": task_id,
+                                  "reason": "subagent_runner_finished", "now": now})
+
+    def notices():
+        if local:
+            page, _, ok = read_background_response_page(store, thread.thread_id)
+            assert ok
+            return [row["content"] for row in page if "模型服务" in row["content"]]
+        sent = channels.adapter(channel).sent_messages
+        assert all(row.target == user and row.thread_id == thread.thread_id for row in sent)
+        return [row.content for row in sent if "模型服务" in row.content]
+
+    start = 1000.0
+    wake(3.0)
+    for delta in (0, 180, 400, 750, 1250):
+        assert scheduler.tick(now=start + delta) == []
+    assert backend.calls == 5 and notices() == []
+    assert scheduler.tick(now=start + 1800) == []
+    assert backend.calls == 6 and store.wakes.pending()
+    assert len(notices()) == 1
+    warning = notices()[0]
+    assert "每日简报" in warning and clock_text(start) in warning
+    assert "ProviderTransientError" in warning and "HTTP" not in warning and "Token Plan" not in warning
+    assert "内部目标" not in warning and "15 分钟" in warning and "自动重试" in warning
+    assert "停止" in warning and "不用回复" in warning and ("切换" in warning) == (not local)
+
+    assert scheduler.tick(now=start + 2699) == [] and backend.calls == 6
+    assert scheduler.tick(now=start + 2700) == [] and backend.calls == 7
+    assert notices() == [warning]
+    assert len(scheduler.tick(now=start + 3600)) == 1 and backend.calls == 8
+    assert not store.wakes.pending()
+    assert len(notices()) == 2 and "已恢复" in notices()[1] and "每日简报" in notices()[1]
+    assert scheduler.tick(now=start + 3601) == [] and len(notices()) == 2
+
+
+def test_notice_thresholds_are_joint_and_reset_per_thread():
+    backoff = ProviderSupplyBackoff()
+    sent = []
+
+    def notify(notice):
+        sent.append(notice)
+        return "测试任务"
+
+    for tick in (0, 30, 90, 210, 450, 930):
+        backoff.record_failure("fast", tick, notify=notify)
+    for tick in (0, 900, 1800, 2700, 3600):
+        backoff.record_failure("slow", tick, notify=notify)
+    assert not sent  # 六次但不足半小时；或已过半小时但不足六次。
+    assert backoff.record_success("slow", notify=notify) == 5 and not sent
+    backoff.record_failure("fast", 1830, notify=notify)
+    assert len(sent) == 1 and sent[0].first_failure_at == 0
+    assert backoff.record_success("fast", notify=notify) == 7
+    assert len(sent) == 2 and sent[1].recovered_label == "测试任务"
+    assert sent[0].outage_id == sent[1].outage_id
+    for tick in (3000, 3400, 3800, 4200, 4600, 5100):
+        backoff.record_failure("fast", tick, notify=notify)
+    assert len(sent) == 3 and sent[-1].first_failure_at == 3000
+    assert not sent[-1].recovered and sent[-1].outage_id != sent[0].outage_id
+
+
+def test_notice_failure_retries_same_key_without_breaking_cooldown_or_faking_recovery():
+    backoff = ProviderSupplyBackoff()
+    attempts = []
+
+    def notify(notice):
+        attempts.append(notice)
+        if len(attempts) == 1:
+            raise OSError("合成投递错误")
+        return "测试任务"
+
+    for tick in range(0, 5400, 900):
+        backoff.record_failure("t", tick, task_id="original", notify=notify)
+    assert len(attempts) == 1 and not backoff.should_attempt("t", 5399)
+    backoff.record_failure("t", 5400, task_id="another", notify=notify)
+    assert len(attempts) == 2 and attempts[0] == attempts[1] and attempts[1].task_id == "original"
+    assert consume_with_supply_guard(backoff, "t", 6300, lambda: None, notify=notify) is None
+    quota = SimpleNamespace(reason="provider_quota_exhausted")
+    assert consume_with_supply_guard(backoff, "t", 6300, lambda: quota, notify=notify) is quota
+    assert len(attempts) == 2  # 额度墙不是恢复。
+    for tick in range(7200, 12600, 900):
+        backoff.record_failure("t", tick, notify=lambda event: "")
+    assert backoff.record_success("t", notify=notify) == 6 and len(attempts) == 2
+
+
+def test_long_outage_does_not_overflow_or_repeat_notice():
+    backoff = ProviderSupplyBackoff()
+    sent = []
+
+    def notify(notice):
+        sent.append(notice)
+        return "测试任务"
+
+    for index in range(1100):
+        payload = backoff.record_failure("t", index * 900.0, notify=notify)
+    assert payload["consecutive_failures"] == 1100 and payload["retry_delay_seconds"] == 900
+    assert len(sent) == 1
