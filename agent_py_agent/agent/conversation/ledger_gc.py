@@ -24,15 +24,16 @@ _PHASES = ('policies', 'claims', 'quarantine', 'unreadable', 'loose_ledger', 'lo
 
 
 class _LockWindow:
-    def __init__(self, path):
+    def __init__(self, path, *, invalid_pattern="invalid_gc_lock_window"):
         self.path = path
+        self.invalid_pattern = invalid_pattern
 
     def is_dir(self):
         return self.path.parent.is_dir()
 
     def glob(self, pattern):
         if pattern != '*.lock':
-            raise ValueError('invalid_gc_lock_window')
+            raise ValueError(self.invalid_pattern)
         return (self.path,)
 
 

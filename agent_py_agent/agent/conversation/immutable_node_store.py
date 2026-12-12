@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..common import nofollow_fs as fs
 from ..io.sqlite_scope import scoped_connection, sqlite_connection_factory
+from .projection_sqlite import close_failed_factory
 
 DATABASE_NAME = '.nodes.sqlite3'
 _SCHEMA = '''
@@ -135,11 +136,7 @@ class ImmutableNodeStore:
                     conn.executescript(_SCHEMA)
                 return conn
             except BaseException as primary:
-                try:
-                    conn.close()
-                except BaseException as cleanup:
-                    primary.sqlite_cleanup_error = cleanup
-                    primary.sqlite_unclosed_factory_connection = conn
+                close_failed_factory(conn, primary)
                 raise
 
         with scoped_connection(self.path, read_only=not write, connect=connect) as conn:

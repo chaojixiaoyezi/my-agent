@@ -132,43 +132,23 @@ class GuidanceAcknowledgements:
             or not items
         ):
             raise DataCorruptionError("conversation guidance ack batch is invalid")
-        seen_ids: set[str] = set()
-        seen_keys: set[str] = set()
         provider_call_id = str(batch.get("provider_call_id") or "").strip()
-        for item in items:
-            if not isinstance(item, dict):
-                raise DataCorruptionError("conversation guidance ack item is invalid")
-            guidance_id = str(item.get("guidance_id") or "").strip()
-            dedupe_key = str(item.get("dedupe_key") or "").strip()
-            if not guidance_id or guidance_id in seen_ids:
-                raise DataCorruptionError("conversation guidance ack item id conflicts")
-            seen_ids.add(guidance_id)
-            if not dedupe_key:
-                continue
-            if dedupe_key in seen_keys:
-                raise DataCorruptionError("conversation guidance ack receipt key conflicts")
-            seen_keys.add(dedupe_key)
-            receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
-                receipt = self.ledger.read_receipt(receipt_path)
-                metadata = (
-                    receipt.entry.metadata
-                    if receipt is not None and isinstance(receipt.entry.metadata, dict)
-                    else {}
+
+        def validate(guidance_id, receipt, metadata):
+            if (
+                receipt is None
+                or receipt.entry.guidance_id != guidance_id
+                or str(metadata.get("expected_turn_id") or "").strip() != turn_id
+                or receipt.status not in {"submitted", "consumed"}
+                or (
+                    provider_call_id
+                    and receipt.status == "submitted"
+                    and receipt.submission_id != provider_call_id
                 )
-                if (
-                    receipt is None
-                    or receipt.entry.guidance_id != guidance_id
-                    or str(metadata.get("expected_turn_id") or "").strip() != turn_id
-                    or receipt.status not in {"submitted", "consumed"}
-                    or (
-                        provider_call_id
-                        and receipt.status == "submitted"
-                        and receipt.submission_id != provider_call_id
-                    )
-                ):
-                    raise DataCorruptionError("committed guidance receipt does not match batch")
+            ):
+                raise DataCorruptionError("committed guidance receipt does not match batch")
+
+        self.ledger.validate_batch_receipts(items, label="ack", validate=validate)
 
     # LLM: GuidanceAcknowledgements：已确认批次是权威；逐回执锁内写消费状态并幂等补消息，已消费也须修复漏写的历史。
     # 函数用途: 把一份已校验的模型确认批次补写到各条 guidance 回执。

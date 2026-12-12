@@ -144,6 +144,7 @@ from .native_history import (
     canonical_native_messages_from_metadata,
     iter_provider_history_messages_from_rows,
 )
+from .projection_numbers import nonnegative_int as _nonnegative_int
 from .store_threads import IdleCompactActivityChanged
 from .tool_context_window import (
     TERMINAL_TOOL_FOLD_METADATA_KEY,
@@ -2973,15 +2974,6 @@ def _operation_counts(value: object) -> dict[str, int]:
         key: _nonnegative_int(source.get(key))
         for key in _VERIFICATION_COUNT_KEYS
     }
-
-
-# LLM: 会话摘要证据投影；只消费结构化来源，模型摘要不授予操作成功或身份，联测Gateway压缩。
-# 函数用途: 将计数字段规范为非负整数，非法值沿原默认处理。
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 # LLM: 压缩输入把正文、操作事实和恰好一份活动终态折叠投影分字段保存；不得重复非活动冷热正文或从自然语言推断状态。

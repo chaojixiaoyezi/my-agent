@@ -27,6 +27,7 @@ from ..user_space.storage_lanes import (
     STORAGE_LANE_SLICE_MS,
     StorageLaneRequest,
 )
+from .ledger_gc import _LockWindow
 from .models import WakeSignal
 from .store_guidance_records import GuidanceOnceReceipt
 from .store_layout import ConversationStorage
@@ -57,28 +58,6 @@ class _Keep(Exception):
 # 类用途: 结束本片，下一片从同一候选重试。
 class _SliceEnd(Exception):
     pass
-
-
-# LLM: 只给冻结回收器提供本片已枚举的真实Path，不模拟文件或替换锁协议；其余目录候选留给续片。
-# 类用途: 将原整目录回收器的枚举范围收窄到有界只读视窗。
-class _LockWindow:
-    # LLM: 视窗只持当前目录的一条原Path，构造不读写文件。
-    # 函数用途: 保存目录与本次已验证候选。
-    def __init__(self, directory, path):
-        self.directory = directory
-        self.path = path
-
-    # LLM: 保持原回收器的目录存在检查，不把缺失或非目录伪装成可回收目录。
-    # 函数用途: 返回原目录是否仍存在。
-    def is_dir(self):
-        return self.directory.is_dir()
-
-    # LLM: 原函数唯一枚举模式冻结为*.lock；若契约变动则明确拒绝，不能意外扩到整个目录。
-    # 函数用途: 将原回收器的候选限制在当前真实锁文件。
-    def glob(self, pattern):
-        if pattern != "*.lock":
-            raise ValueError("invalid_ledger_lock_window")
-        return (self.path,)
 
 
 # LLM: 回执只记录本片实际检查和unlink结果；游标由调用者推进，不写维护状态文件。
@@ -474,7 +453,8 @@ class _LedgerPass:
                 return "kept_missing"
             if _fingerprint(latest) != _fingerprint(info):
                 raise _Keep("changed")
-            count = cleanup_orphan_lock_files(_LockWindow(path.parent, path), now=self.now, data_sidecars_only=True)
+            window = _LockWindow(path, invalid_pattern="invalid_ledger_lock_window")
+            count = cleanup_orphan_lock_files(window, now=self.now, data_sidecars_only=True)
             if count:
                 self.result["deleted_items"] += count
                 self.result["freed_bytes"] += latest.st_size

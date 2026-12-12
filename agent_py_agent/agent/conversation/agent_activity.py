@@ -51,6 +51,7 @@ from .models import (
     THREAD_TASK_LINK_INACTIVE_STATUSES,
     thread_task_run_started_at,
 )
+from .projection_numbers import int_or_zero as _safe_int
 from .tool_input_progress import public_tool_input_progress
 
 _SCHEMA_VERSION = "conversation_agent_activity.v6"
@@ -2124,16 +2125,6 @@ def _bounded_text(value: object, *, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rstrip() + "…"
-
-
-# LLM: Numeric coercion is conservative and display-only; invalid data becomes
-# zero and is never written back to canonical state.
-# 函数用途: 安全读取展示所需的整数。
-def _safe_int(value: object) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 # LLM: Numeric coercion is conservative and display-only; invalid data becomes

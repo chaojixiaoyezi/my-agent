@@ -39,7 +39,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_recovery_pending,
 )
 from ..user_space.directory_paging import directory_page
-from .observation_index import _close_failed_factory
+from .projection_sqlite import close_failed_factory
 
 _REBUILD_BATCH = 128
 # 展示游标只保留短时查询边界，过期后从首页重新建立。
@@ -510,7 +510,7 @@ class SessionListIndex:
                 raw.execute("PRAGMA cache_size=-1024").close()
                 return raw
             except BaseException as error:
-                _close_failed_factory(raw, error)
+                close_failed_factory(raw, error)
                 raise
 
         def prepare(conn):
@@ -574,7 +574,7 @@ class SessionListIndex:
                     _configure_writable_projection(raw, timeout=5.0)
                     return raw
                 except BaseException as error:
-                    _close_failed_factory(raw, error)
+                    close_failed_factory(raw, error)
                     raise
 
             prev_ms = 5000
@@ -604,7 +604,7 @@ class SessionListIndex:
 
     def _install_projection_schema(self, conn: sqlite3.Connection, key: tuple[str, int, int, str] | None) -> None:
         # C5：建表与 schema_version 读取在同一写事务内完成，提交成功后才记 memo；中途失败由
-        #   _close_failed_factory 关连接回滚、不记 memo；WAL 等 PRAGMA 已在事务外执行。
+        #   close_failed_factory 关连接回滚、不记 memo；WAL 等 PRAGMA 已在事务外执行。
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE IF NOT EXISTS entries (path TEXT PRIMARY KEY, sort_at REAL, filter_key TEXT, stamp TEXT, generation INTEGER)")
         conn.execute("CREATE INDEX IF NOT EXISTS list_order ON entries(filter_key, sort_at DESC, path DESC)")
@@ -653,7 +653,7 @@ class SessionListIndex:
             self._ensure_projection_ready(conn, seed_revision=True)
             return conn
         except BaseException as error:
-            _close_failed_factory(conn, error)
+            close_failed_factory(conn, error)
             raise
 
     def _meta(self, conn, key, default=""):

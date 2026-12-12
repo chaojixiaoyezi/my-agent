@@ -17,7 +17,6 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Any
 from uuid import uuid4
 
 from ..backends.reasoning_control import strip_empty_think_prefix
@@ -47,6 +46,8 @@ from .compact_progress import normalize_conversation_compact_progress
 from .display_archive import validate_display_archive_reference
 from .display_checkpoint import DisplayCheckpointWriter
 from .models import MessageLogEntry
+from .projection_numbers import int_or_zero as _safe_int
+from .projection_numbers import nonnegative_int as _nonnegative_int
 from .tool_input_progress import ToolInputProgressSinkMixin
 
 BACKGROUND_TRANSCRIPT_SCHEMA = "background_transcript_event.v1"
@@ -1494,26 +1495,6 @@ def _tool_terminal(
         return "", ""
     ok = bool(progress.get("ok")) if "ok" in progress else phase != "failed"
     return ("tool_completed", "completed") if ok else ("tool_failed", "failed")
-
-
-# LLM: Display counters clamp malformed values to zero; they never feed back
-# into runtime accounting, Compact generations, or tool lifecycle.
-# 函数用途: 安全读取后台展示使用的非负整数。
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-# LLM: Cursor parsing affects only a display page and therefore clamps malformed
-# values to zero instead of raising into the Gateway request path.
-# 函数用途: 安全读取后台展示事件游标。
-def _safe_int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 __all__ = [

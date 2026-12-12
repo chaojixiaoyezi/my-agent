@@ -220,42 +220,22 @@ class GuidanceSubmissions:
             or str(batch.get("status") or "") not in {"submitted", "rejected"}
         ):
             raise DataCorruptionError("conversation guidance submission batch is invalid")
-        seen_ids: set[str] = set()
-        seen_keys: set[str] = set()
-        for item in items:
-            if not isinstance(item, dict):
-                raise DataCorruptionError("conversation guidance submission item is invalid")
-            guidance_id = str(item.get("guidance_id") or "").strip()
-            dedupe_key = str(item.get("dedupe_key") or "").strip()
-            if not guidance_id or guidance_id in seen_ids:
-                raise DataCorruptionError("conversation guidance submission item id conflicts")
-            seen_ids.add(guidance_id)
-            if not dedupe_key:
-                continue
-            if dedupe_key in seen_keys:
-                raise DataCorruptionError("conversation guidance submission receipt key conflicts")
-            seen_keys.add(dedupe_key)
-            receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
-                receipt = self.ledger.read_receipt(receipt_path)
-                metadata = (
-                    receipt.entry.metadata
-                    if receipt is not None and isinstance(receipt.entry.metadata, dict)
-                    else {}
-                )
-                if (allow_projected and batch["status"] == "rejected" and receipt is not None
-                        and receipt.entry.guidance_id == guidance_id and receipt.attempt_id != attempt_id):
-                    continue
-                if (
-                    receipt is None
-                    or receipt.entry.guidance_id != guidance_id
-                    or str(metadata.get("expected_turn_id") or "").strip() != turn_id
-                    or receipt.attempt_id != attempt_id
-                ):
-                    raise DataCorruptionError("guidance submission reservation mismatch")
-                if not allow_projected and receipt.status != "reserved":
-                    raise DataCorruptionError("guidance submission was not reserved")
+
+        def validate(guidance_id, receipt, metadata):
+            if (allow_projected and batch["status"] == "rejected" and receipt is not None
+                    and receipt.entry.guidance_id == guidance_id and receipt.attempt_id != attempt_id):
+                return
+            if (
+                receipt is None
+                or receipt.entry.guidance_id != guidance_id
+                or str(metadata.get("expected_turn_id") or "").strip() != turn_id
+                or receipt.attempt_id != attempt_id
+            ):
+                raise DataCorruptionError("guidance submission reservation mismatch")
+            if not allow_projected and receipt.status != "reserved":
+                raise DataCorruptionError("guidance submission was not reserved")
+
+        self.ledger.validate_batch_receipts(items, label="submission", validate=validate)
 
     # LLM: 原提交批次可修复回执；已拒绝批次只拥有原 attempt，不能覆盖释放后的 pending 或后来 attempt/submission。
     # 函数用途: 幂等修复仍属于该批次的回执，旧失败记录保留但不反复阻挡新一轮消费。

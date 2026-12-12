@@ -213,6 +213,35 @@ class GuidanceLedger:
     # 函数用途: 维持该原账本步骤；到期保已提交事实并让原调用方门外处理，不回滚或重放模型。
     def ensure_queue_entry(self, entry: GuidanceEntry, *, blocking: bool = True, deadline: float | None = None) -> None:
         self._pending.ensure_queue_entry(entry, blocking=blocking, deadline=deadline)
+
+    def validate_batch_receipts(self, items, *, label: str, validate) -> None:
+        # 逐条在原回执锁内核验，任何错误均先释放锁再退出批次。
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise DataCorruptionError(f"conversation guidance {label} item is invalid")
+            guidance_id = str(item.get("guidance_id") or "").strip()
+            dedupe_key = str(item.get("dedupe_key") or "").strip()
+            if not guidance_id or guidance_id in seen_ids:
+                raise DataCorruptionError(f"conversation guidance {label} item id conflicts")
+            seen_ids.add(guidance_id)
+            if not dedupe_key:
+                continue
+            if dedupe_key in seen_keys:
+                raise DataCorruptionError(f"conversation guidance {label} receipt key conflicts")
+            seen_keys.add(dedupe_key)
+            receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
+            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
+            with locked_file_transition(transition):
+                receipt = self.read_receipt(receipt_path)
+                metadata = (
+                    receipt.entry.metadata
+                    if receipt is not None and isinstance(receipt.entry.metadata, dict)
+                    else {}
+                )
+                validate(guidance_id, receipt, metadata)
+
     # LLM: GuidanceLedger：原子更新原送达索引；这是内部无幂等消息的退休事实，不能替代幂等回执的消费确认。
     # 函数用途: 原子更新非幂等内部消息的送达投影，并供确认批次修复使用。
     def mark_delivered(

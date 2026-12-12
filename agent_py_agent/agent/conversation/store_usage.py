@@ -38,6 +38,7 @@ from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .models import ConversationThread, ThreadModelUsageEvent
 from .observation_index import _reader
 from .owner_usage_index import LEGACY_USAGE_RETIREMENT_SLICE_COUNT, retire_legacy_usage_dbs_slice
+from .projection_numbers import nonnegative_int as _usage_int
 from .store_io import json_row, jsonl_error, now, safe_file_stem
 from .thread_ledger_segments import (
     archive_dir_for,
@@ -1285,16 +1286,6 @@ def _monotonic_usage_delta(current: object, prior: object, label: str) -> int:
     if current_value < prior_value:
         raise DataCorruptionError(f"model usage cumulative snapshot regressed: {label}")
     return current_value - prior_value
-
-
-# LLM: Usage coercion is shared by additive snapshot helpers and treats invalid
-# values as zero without permitting negative persisted totals.
-# 函数用途: 将模型用量字段归一为非负整数。
-def _usage_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 # LLM: Partition addition is open to future numeric keys only through the

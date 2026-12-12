@@ -9,6 +9,7 @@ from typing import Any
 
 from ..contracts.subagent_completion import completion_service_window_facts
 from ..memory_archive.tokens import estimate_tokens
+from .projection_numbers import nonnegative_int as _safe_nonnegative_int
 
 
 # LLM: 四个结构裁剪上限是代码常量（字段默认值），只有 max_total_tokens 经 background_context_budget_from_config 来自配置；
@@ -351,16 +352,6 @@ def _exact_ref_slice(value: object, *, limit: int) -> list[str]:
         if len(refs) >= max(1, int(limit or 0)):
             break
     return refs
-
-
-# LLM: Budget metadata is untrusted persisted input; normalize counts without letting malformed
-# values abort context construction or become negative omission facts.
-# 函数用途: 将上下文投影里的计数安全转换为非负整数。
-def _safe_nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 def _clip_observation_field(row: dict[str, Any], key: str, limit: int) -> None:
