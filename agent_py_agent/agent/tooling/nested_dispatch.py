@@ -176,14 +176,6 @@ def submit_shared_dispatch(callback: Callable[[], object], *, owner_key: str | P
     return _SHARED_DISPATCH.submit(callback, owner_key=owner_key, plugin_key=plugin_key, deadline=deadline)
 
 
-# LLM: 仅由可信宿主挂在handler上，不进模型schema；回调只接触已脱敏且通过共享预算的正文。
-# 类用途: 声明工具程序的可选解码与校验协议，缺省仍沿原JSON行为。
-@dataclass(frozen=True)
-class ProgramOutputContract:
-    decode: Callable[[str], object]
-    validate: Callable[[object], None] = lambda _: None
-
-
 # LLM: 仅携带固定错误码和异常类型，不传播异常正文，也不重执行已完成的工具。
 # 类用途: 在程序取值入口明确报告输出协议失败。
 class ProgramOutputContractError(ValueError):

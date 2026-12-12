@@ -107,7 +107,7 @@ def test_monitor_list_and_invalid_records(tmp_path):
 
 # LLM: frontmatter优先身份，sidecar补提取Key；原正文不是元数据或执行权。
 # 函数用途: 验证YAML块描述、标签和JSON扩展合并。
-def test_skill_extract_and_update_preserves_source(tmp_path):
+def test_skill_extract_preserves_source(tmp_path):
     directory = _skill(tmp_path, header='name: 分析\ndescription: >\n  第一行\n  第二行\ncategory: ops\nversion: "2.0"\nwhen_to_use: 按需\ntags: [a, b]\n')
     original = (directory / 'SKILL.md').read_bytes()
     (directory / 'skill_meta.json').write_text(json.dumps({'refs': {'scripts': ['collect']}, 'custom_note': '保留'}))
@@ -116,15 +116,11 @@ def test_skill_extract_and_update_preserves_source(tmp_path):
     assert descriptor['id'] == 'analyse' and descriptor['name'] == '分析'
     assert descriptor['summary'] == '第一行 第二行' and descriptor['version'] == '2.0'
     assert descriptor['when_to_use'] == '按需' and descriptor['category'] == 'ops' and descriptor['tags'] == ['a', 'b']
-    updated = skills.update_skill_extraction_keys(directory, tags=[], credential_refs=[{'credential_ref': 'cred_fake'}],
-        io_contract={'inputs': [{'name': 'log'}], 'outputs': []},
-        access_targets=[{'target_id': 'api', 'type': 'http', 'endpoint': 'https://example.test', 'extra': {'token': 'synthetic'}}])
-    assert updated['tags'] == [] and updated['credential_refs'][0]['credential_ref'] == 'cred_fake'
-    assert updated['refs']['scripts'] == ['collect']
+    assert descriptor['refs']['scripts'] == ['collect']
     assert (directory / 'SKILL.md').read_bytes() == original
     meta = json.loads((directory / 'skill_meta.json').read_text())
-    assert meta['custom_note'] == '保留' and 'synthetic' not in str(meta)
-    assert skills.extract_skill_descriptor(directory / 'SKILL.md')['tags'] == []
+    assert meta == {'refs': {'scripts': ['collect']}, 'custom_note': '保留'}
+    assert skills.extract_skill_descriptor(directory / 'SKILL.md')['tags'] == ['a', 'b']
 
 
 # LLM: Owner技能优先extra_roots，同目录或同ID不重复；learned层也要扫描，不读取任意正文资产。
@@ -140,15 +136,13 @@ def test_skill_owner_learned_and_extra_roots(tmp_path):
     assert found[0]['name'] == '分析技能' and all(d['owner_id'] == 'owner' for d in found)
 
 
-# LLM: 非对象sidecar、坏JSON与非法提取字段不能覆盖旧元数据；同层非法YAML不静默变空。
-# 函数用途: 检查写前验证与损坏来源的显式失败。
 def test_skill_invalid_metadata_does_not_write(tmp_path):
     directory = _skill(tmp_path)
     path = directory / 'skill_meta.json'
-    path.write_text('{"custom_note": "keep"}')
+    path.write_text(json.dumps({'credential_refs': ['not-a-binding']}))
     before = path.read_bytes()
     with pytest.raises(ValueError):
-        skills.update_skill_extraction_keys(directory, credential_refs=['not-a-binding'])
+        skills.extract_skill_descriptor(directory)
     assert path.read_bytes() == before
     path.write_text('[]')
     with pytest.raises(ValueError):
@@ -178,7 +172,7 @@ def test_adapter_symlinks_fail_closed(tmp_path):
     sentinel.write_text('{"private": "unchanged"}')
     (directory / 'skill_meta.json').symlink_to(sentinel)
     with pytest.raises(OSError):
-        skills.update_skill_extraction_keys(directory, tags=['x'])
+        skills.extract_skill_descriptor(directory)
     assert sentinel.read_text() == '{"private": "unchanged"}'
     (tmp_path / 'linked').symlink_to(directory, target_is_directory=True)
     with pytest.raises(OSError):
@@ -256,9 +250,7 @@ def test_skill_special_directory_has_stable_id_and_dual_lookup(tmp_path, name):
     getter = getattr(skills, 'get_owner_skill_descriptor', None)
     assert callable(getter), '缺少Owner技能详情读口'
     assert getter(home, descriptor['id']) == getter(home, name) == descriptor
-    original = (directory / 'SKILL.md').read_bytes()
-    assert skills.update_skill_extraction_keys(directory, tags=['updated'])['id'] == descriptor['id']
-    assert (directory / 'SKILL.md').read_bytes() == original
+    assert skills.extract_skill_descriptor(directory)['id'] == descriptor['id']
 
 
 # LLM: 同名优先级不能依赖DFS字典序；目录同名而头部id不同仍须以普通Owner路径为准。

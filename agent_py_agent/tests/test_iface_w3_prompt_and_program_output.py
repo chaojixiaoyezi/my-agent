@@ -1,5 +1,6 @@
 """IFACE-W3: optional host seams preserve frozen prompts and the canonical tool wall."""
-from dataclasses import FrozenInstanceError, replace
+from collections.abc import Callable
+from dataclasses import FrozenInstanceError, dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +25,6 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.models import BaseTool, ToolHandlerOutcome
 from agent_py_agent.agent.tooling.nested_dispatch import (
     NestedToolDispatcher,
-    ProgramOutputContract,
     ProgramOutputContractError,
 )
 from agent_py_agent.agent.tooling.output_projection import redact_tool_output_text
@@ -46,6 +46,12 @@ from agent_py_agent.tests._tool_runtime_harness import (
 def _builder(tmp_path):
     return PromptBuilder(AgentConfig(prompt_files=[], home_context_enabled=False,
         assistant_progress_updates_enabled=False), tmp_path)
+
+
+@dataclass(frozen=True)
+class ProgramOutputContract:
+    decode: Callable[[str], object]
+    validate: Callable[[object], None] = lambda _: None
 
 
 # LLM: The probe goes through the real executor; the contract is a host attribute, never schema input.

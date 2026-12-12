@@ -16,7 +16,6 @@ from typing import Any
 from .mcp_declarations import MCPServerWithCatalog
 
 COMPUTER_USE_MCP_SERVER_NAME = "computer_use"
-COMPUTER_USE_PACKAGE = "computer-control-mcp==0.3.13"
 # 适配器子进程里打开屏幕观察工具的环境标记：宿主只在主配置开关为 true 时写入，适配器只认 "1"
 OBSERVATION_ENV_FLAG = "MY_AGENT_COMPUTER_USE_OBSERVATION"
 # 只看档标记：总开关关、只开观察时写 "1"。适配器据此走纯观察装配路径——不 import pyautogui / computer_control_mcp，
@@ -345,7 +344,6 @@ def with_computer_use_observation(servers: Mapping[str, Any], *, enabled: bool) 
 
 __all__ = [
     "COMPUTER_USE_MCP_SERVER_NAME",
-    "COMPUTER_USE_PACKAGE",
     "ComputerUseTier",
     "OBSERVATION_ENV_FLAG",
     "OBSERVE_ONLY_ENV_FLAG",

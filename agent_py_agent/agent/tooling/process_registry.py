@@ -998,21 +998,6 @@ class ProcessRegistry:
             self._processes[key] = fresh
         return fresh
 
-    def _hydrate_store_locked(self, store_root: str | Path) -> list[dict[str, object]]:
-        root = Path(store_root).expanduser().resolve(strict=False)
-        with self._root_lock(str(root)):
-            records, errors = ProcessSessionStore(root).list_records()
-            if errors:
-                return errors
-            present = {str(payload["session_id"]) for payload in records}
-            with self._lock:
-                missing = [key for key in self._processes if key[0] == str(root) and key[1] not in present]
-            for key in missing:
-                self._discard_cached(key)
-            for payload in records:
-                self._cache_payload(payload, root)
-            return errors
-
     # LLM: 此入口只写已发布 v1 的观察更新；v2/v3 必须在原事务重读，不能强换 revision 写旧缓存。
     # 函数用途: 保存旧会话终态并吸收实际提交结果。
     def _persist_locked(self, record: BackgroundProcess) -> None:

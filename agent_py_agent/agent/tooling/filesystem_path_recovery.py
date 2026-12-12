@@ -516,10 +516,4 @@ def _normalized_roots(workspace_roots: list[Path]) -> list[Path]:
 
 def _is_under_any_root(path: Path, roots: list[Path]) -> bool:
     resolved = path.resolve(strict=False)
-    for root in roots:
-        try:
-            resolved.relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False
+    return any(resolved.is_relative_to(root) for root in roots)

@@ -20,7 +20,6 @@ from agent_py_agent.agent.tooling.mcp_client import (
     MCPStdioClient,
     MCPToolInfo,
     build_safe_env,
-    redact_env_for_log,
     sanitize_credentials,
 )
 from agent_py_agent.agent.tooling.mcp_registration import (
@@ -284,13 +283,6 @@ def test_sanitize_credentials_redacts_common_secret_shapes():
     assert "[REDACTED]" in sanitize_credentials('{"api_key": "supersecretvalue"}')
     # 普通文本不被破坏
     assert sanitize_credentials("just normal text") == "just normal text"
-
-
-def test_redact_env_for_log_masks_secret_keys_only():
-    masked = redact_env_for_log({"GITHUB_TOKEN": "ghp_x", "PASSWORD": "p", "REGION": "us"})
-    assert masked["GITHUB_TOKEN"] == "<redacted>"
-    assert masked["PASSWORD"] == "<redacted>"
-    assert masked["REGION"] == "us"
 
 
 def test_build_safe_env_isolates_parent_secrets(monkeypatch):

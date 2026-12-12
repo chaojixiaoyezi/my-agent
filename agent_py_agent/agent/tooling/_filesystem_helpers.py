@@ -693,7 +693,7 @@ def _canonical_agent_final_report_target(
         or candidate != run_dir / "final_report.md"
         or not _readable_agent_final_report(candidate)
         or not candidate.is_file()
-        or not _path_inside(candidate, owner_root)
+        or not candidate.is_relative_to(owner_root)
     ):
         return None
     return candidate
@@ -720,16 +720,6 @@ def _agent_final_report_location(path: Path) -> tuple[Path, str] | None:
             return None
         return Path(*parts[: task_indexes[-1]]), run_id
     return None
-
-
-# LLM: Path containment must use resolved path components, never string prefixes.
-# 函数用途: 判断一个已解析路径是否位于给定根目录内。
-def _path_inside(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 # LLM: 内部 agent 文件不是模型状态 API；拒绝结果只给事件等待和真实产物读取顺序，
@@ -868,13 +858,3 @@ def _unique_strings(values: list[str]) -> list[str]:
 
 def _text(value: object) -> str:
     return str(value or "").strip()
-
-
-def _is_under_any_root(path: Path, roots: list[Path]) -> bool:
-    for root in roots:
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False

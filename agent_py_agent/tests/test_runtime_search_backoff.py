@@ -15,10 +15,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.io import process_pipe_pump
 from agent_py_agent.agent.tooling import _filesystem_find as find
 from agent_py_agent.agent.tooling import _filesystem_helpers as helpers
 from agent_py_agent.agent.tooling import _filesystem_search as search
-from agent_py_agent.agent.tooling import process_pipe_pump, shell
+from agent_py_agent.agent.tooling import shell
 from agent_py_agent.agent.tooling._filesystem_read import FileSystemAccessOptions
 from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
 

@@ -553,21 +553,7 @@ class ToolResult:
         blocks = facts.content_blocks or (
             (ToolContentBlock("text", text=content),) if content else ()
         )
-        return cls(
-            call_id=call.call_id,
-            tool_name=call.tool_name,
-            status="succeeded",
-            content_blocks=blocks,
-            handler_executed=facts.handler_executed,
-            duration_ms=facts.duration_ms,
-            operation=facts.operation,
-            effect_outcome=facts.effect_outcome,
-            effect_source_ref=facts.effect_source_ref,
-            refs=facts.refs,
-            output_trust=facts.output_trust,
-            output_redaction=facts.output_redaction,
-            metadata={**facts.metadata, **({"input_migration": call.input_migration} if call.input_migration else {})},
-        )
+        return cls._from_facts(call, facts, status="succeeded", content_blocks=blocks)
 
     # LLM: 拒绝与审批等待也保留宿主迁移事实，业务正文不可覆盖它。
     # 函数用途: 构造带原始输入指纹的失败结果。
@@ -582,11 +568,22 @@ class ToolResult:
         facts: ToolFailureFacts | None = None,
     ) -> ToolResult:
         facts = facts or ToolFailureFacts()
+        return cls._from_facts(
+            call, facts, status=facts.status, error_code=error_code, failure_stage=failure_stage,
+            content_blocks=(ToolContentBlock("text", text=content),) if content else (),
+        )
+
+    @classmethod
+    def _from_facts(
+        cls, call: ToolCall, facts: ToolSuccessFacts | ToolFailureFacts, *,
+        status: ToolResultStatus, content_blocks: tuple[ToolContentBlock, ...],
+        error_code: str = "", failure_stage: str = "",
+    ) -> ToolResult:
         return cls(
             call_id=call.call_id,
             tool_name=call.tool_name,
-            status=facts.status,
-            content_blocks=(ToolContentBlock("text", text=content),) if content else (),
+            status=status,
+            content_blocks=content_blocks,
             error_code=error_code,
             handler_executed=facts.handler_executed,
             failure_stage=failure_stage,

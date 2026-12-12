@@ -8,7 +8,6 @@ import pytest
 
 from agent_py_agent.agent.plugin_management import PluginManagement
 from agent_py_agent.agent.plugin_runtime import PluginMCPClient, plugin_tool_name
-from agent_py_agent.agent.tooling.mcp_client import redact_env_for_log
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
     process_session_store_root,
@@ -176,13 +175,10 @@ def test_enable_policy_refuses_before_environment_creation(tmp_path, context):
     assert service.installations.snapshot()[0].activation is None
 
 
-def test_plugin_identity_and_private_environment_projection():
+def test_plugin_identity():
     names = {plugin_tool_name(plugin, tool) for plugin in ("example-a", "example_a", "Example-a")
              for tool in ("read-file", "read_file", "Read-file")}
     assert len(names) == 9 and all(len(name) <= 64 for name in names)
-    assert redact_env_for_log({"MY_AGENT_PLUGIN_SETTINGS": '{"note":"private"}'}) == {
-        "MY_AGENT_PLUGIN_SETTINGS": "<redacted>",
-    }
 
 
 def test_candidate_cleanup_storage_failure_prevents_active(tmp_path, monkeypatch):
