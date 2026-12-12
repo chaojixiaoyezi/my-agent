@@ -164,13 +164,17 @@ class DatasourcesTool(BaseTool):
     # LLM: Schema和条件必填在claim前校验，不创建文件或解析认证。
     # 函数用途: 返回参数预检错误，合法调用返回None。
     def validate_invocation(self, params, context):
-        if not validate_tool_input(params, self.model_spec.input_schema).ok:
+        validation = validate_tool_input(params, self.model_spec.input_schema)
+        if not validation.ok:
+            issues = [issue.to_dict() for issue in validation.issues[:8]]
+            details = {'issues': issues, 'issues_truncated': len(validation.issues) > len(issues)}
             return _result(
-                {'error': '参数不符合数据源Schema'},
+                {'error': '数据源参数校验未通过，尚未执行', **details},
                 False,
                 'TOOL_INVALID_ARGUMENTS',
                 effect='not_started',
-                next_action='按数据源 Schema 修正参数类型并删除未声明字段后再试，不要把对象或数组传成字符串。',
+                next_action=f"请按 issues 修正 {issues[0]['path']} 等字段的类型、范围或必填项，删除未声明字段。",
+                error_details=details,
             )
         action = params['action']
         required = [] if action == 'list' else ['spec_payload'] if action == 'save' else ['datasource_id']
