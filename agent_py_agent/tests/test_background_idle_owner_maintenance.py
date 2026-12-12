@@ -175,7 +175,7 @@ def test_owner_pending_target_is_revisited_without_holding_the_page_cursor(tmp_p
     def step(previous):
         return run_owner_storage_maintenance_slice(
             host.home_paths, {"storage_maintenance": previous}, retention, now=200_000,
-            config=host.config, state_locked=True,
+            quota_max_ms=1000, config=host.config, state_locked=True,
         )
 
     first = step({})
