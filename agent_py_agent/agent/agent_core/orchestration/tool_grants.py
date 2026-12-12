@@ -55,7 +55,7 @@ _CODING_TOOL_PRESETS = frozenset({"coding"})
 def subagent_allowed_tools(params: dict[str, object]) -> list[str] | None:
     explicit_list = string_list(params.get("allowed_tools"), TOOL_TEXT_LIST_OPTIONS)
     from ...common.owner_memory import CHILD_MEMORY_WRITE_DENIED, MEMORY_WRITE_TOOLS
-    from .delegation_constraints import DelegationConstraintError
+    from ...contracts.preparation_errors import DelegationConstraintError
 
     denied = sorted(MEMORY_WRITE_TOOLS.intersection(name.partition(":")[0] for name in explicit_list))
     if denied:

@@ -68,6 +68,7 @@ agent_py_agent/agent/
 |   |-- file_write_policy.py                  # 文件写策略和原三个内置工具的有序声明
 |   |-- local_channel.py                       # 本机会话标识和 transcript 交付能力
 |   |-- owner_access.py                        # 宿主与本机 owner 的纯权限判据
+|   |-- preparation_errors.py                  # 模型配置与委托准备共用的异常类型
 |   |-- runtime_ports.py                       # 窄口读取运行配置、owner 目录和子代理注册表
 |   |-- static_site_check.py                   # 产物与执行统一的站点静态检查
 |   |-- storage_lane_budget.py                 # 存储车道的共享边界与预算

@@ -12,6 +12,7 @@ from ..backends.provider_headers import validate_headers, validate_session_heade
 from ..backends.reasoning_control import normalize_reasoning_control, protocol_for_backend
 from ..backends.sampling import validate_top_p
 from ..backends.structured_output_mode import JSON_OBJECT_BACKENDS, normalize_structured_output
+from ..contracts.preparation_errors import ModelProfileError
 
 SCHEMA = "owner_model_profiles.v6"
 BACKENDS = frozenset({"openai_compatible", "anthropic_compatible", "openai_responses", "typesafe_decision", "echo"})
@@ -20,16 +21,6 @@ CAPABILITIES = frozenset({"agentic", "embedding", "decision"})
 _USAGE_TAG = re.compile(r"[a-z][a-z0-9_]{0,39}")
 # 模型用途标签最多 16 个：防滥填撑大决策材料。
 _MAX_USAGE_TAG_COUNT = 16
-
-
-# LLM: 此类错误仅使用固定脱敏文案；reason 是解析器提供的结构化原因，不从文案反推，不包含凭据。
-# 类用途: 表示用户可以在模型表单中修正的配置错误。
-class ModelProfileError(ValueError):
-    # LLM: 默认原因用于旧校验分支；用途、停用与缺凭据在唯一连接解析点给出明确原因，调用方不能解析中文。
-    # 函数用途: 同时携带可展示说明和机器可读的档案不可用原因。
-    def __init__(self, message: str, *, reason: str = "catalog_invalid") -> None:
-        super().__init__(message)
-        self.reason = reason
 
 
 # LLM: 持久代次由原保存事务生成 UUID4，不接受秘密摘要或任意展示文本；缺失只在显式旧版迁移中表示未知。

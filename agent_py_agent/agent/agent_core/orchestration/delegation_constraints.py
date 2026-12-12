@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ...settings.model_provider_schema import ModelProfileError
+from ...contracts.preparation_errors import DelegationConstraintError
+from ...contracts.preparation_errors import ModelProfileError as ModelProfileError
 
 RECOGNIZED_NATIVE_PROHIBITED_ACTIONS: frozenset[str] = frozenset({
     "git_push",
@@ -18,14 +19,6 @@ RECOGNIZED_NATIVE_PROHIBITED_ACTIONS: frozenset[str] = frozenset({
     "shell_execution",
     "file_delete",
 })
-
-
-# LLM: 委托约束校验失败基类，继承 ModelProfileError 确保可被准备流程捕获并转换为 not_started 回执。
-# 类用途: 结构化委托约束异常基类。
-class DelegationConstraintError(ModelProfileError):
-    def __init__(self, message: str, error_code: str = "DELEGATION_SCOPE_EXCEEDS_PARENT") -> None:
-        super().__init__(message)
-        self.error_code = error_code
 
 
 # LLM: 工具授权越界异常，错误码为 TOOL_PERMISSION_DENIED。
