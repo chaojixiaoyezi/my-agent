@@ -1107,6 +1107,16 @@ def _script_admission_owner_key(capture, folder) -> str:
     return str(owner or folder)
 
 
+@contextmanager
+def _checking_script_credential(index: int):
+    """仅携带本次租约的序号，换卡后仍能定位请求中的目标，不把材料带出执行期。"""
+    try:
+        yield
+    except Exception as exc:
+        _stamp_attribute(exc, 'script_credential_index', index)
+        raise
+
+
 # LLM: Q-04：与 f22876f77 的携卡 shell 同一合同。排队等名额期间受管 owner 代次、执行授权、卡片状态与代次都可能变化；
 #   名额内、启动之前按已解出材料再核一次。不通过就不启动：名额由 _execute 归还，凭据 FD 与 scratch 由 _prepare 关闭清理，
 #   错误按原类型上抛，回执记未启动。
@@ -1115,12 +1125,14 @@ def _recheck_before_launch(cred_leases: tuple[ScriptCredentialLease, ...], captu
     require_managed_owner_generation("native_script_launch")
     lease_materials = capture.get('cred_lease_materials')
     if lease_materials:
-        for lease, mat in lease_materials:
-            lease.verify_before_attempt(capture.get('definition_ref', ''), mat)
+        for idx, (lease, mat) in enumerate(lease_materials):
+            with _checking_script_credential(idx):
+                lease.verify_before_attempt(capture.get('definition_ref', ''), mat)
     elif cred_leases:
         single_mat = capture.get('cred_material')
         for idx, lease in enumerate(cred_leases):
-            lease.verify_before_attempt(capture.get('definition_ref', ''), single_mat if idx == 0 else None)
+            with _checking_script_credential(idx):
+                lease.verify_before_attempt(capture.get('definition_ref', ''), single_mat if idx == 0 else None)
     staging_network_check = capture.get('staging_network_check')
     if staging_network_check is not None:
         staging_network_check()
@@ -1788,8 +1800,9 @@ class ScriptRunner:
         _, metadata = load_script(self.owner_home, script_id, workspace_root=self.workspace_root)
         capture['definition_ref'] = execution_definition_ref(metadata, kind='script')
         if has_cred:
-            for lease in cred_leases:
-                lease.verify_before_attempt(capture['definition_ref'])
+            for idx, lease in enumerate(cred_leases):
+                with _checking_script_credential(idx):
+                    lease.verify_before_attempt(capture['definition_ref'])
             if not self.use_sandbox or os.name != 'posix' or sys.platform not in ('darwin', 'linux'):
                 raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SCRIPT_CREDENTIAL_SANDBOX_REQUIRED')
             if sys.platform == 'linux':
@@ -1894,24 +1907,25 @@ class ScriptRunner:
                 cred_files_map: dict[str, str] = {}
                 lease_materials: list[tuple[ScriptCredentialLease, object]] = []
                 for idx, (target_key, lease) in enumerate(cred_entries):
-                    material = cred_stack.enter_context(
-                        lease.credential_use(lease.credential_ref, consumer='shell')
-                    )
-                    if lease.declared_origins and str(getattr(material, 'origin', '') or '') not in lease.declared_origins:
-                        from ..user_space.task_credential_storage import CredentialInputError
-
-                        raise CredentialInputError(
-                            'CREDENTIAL_BINDING_INVALID',
-                            f'凭据{(" " + target_key) if target_key else ""}的站点'
-                            f' {getattr(material, "origin", "") or "未知"} 不在这个固化脚本声明的访问站点'
-                            f'（{"、".join(lease.declared_origins)}）内，凭据未下发、脚本未启动。'
-                            '要用到其它系统，请用 scripts(action="save") 另存为新的 script_id 再运行。',
-                            stage='authorization',
-                            effect_outcome='not_started',
+                    with _checking_script_credential(idx):
+                        material = cred_stack.enter_context(
+                            lease.credential_use(lease.credential_ref, consumer='shell')
                         )
-                    cf = cred_stack.enter_context(
-                        credential_file_for_child(material, sandbox_backend=_platform.system(), slot_index=idx)
-                    )
+                        if lease.declared_origins and str(getattr(material, 'origin', '') or '') not in lease.declared_origins:
+                            from ..user_space.task_credential_storage import CredentialInputError
+
+                            raise CredentialInputError(
+                                'CREDENTIAL_BINDING_INVALID',
+                                f'凭据{(" " + target_key) if target_key else ""}的站点'
+                                f' {getattr(material, "origin", "") or "未知"} 不在这个固化脚本声明的访问站点'
+                                f'（{"、".join(lease.declared_origins)}）内，凭据未下发、脚本未启动。'
+                                '要用到其它系统，请用 scripts(action="save") 另存为新的 script_id 再运行。',
+                                stage='authorization',
+                                effect_outcome='not_started',
+                            )
+                        cf = cred_stack.enter_context(
+                            credential_file_for_child(material, sandbox_backend=_platform.system(), slot_index=idx)
+                        )
                     cred_files.append(cf)
                     lease_materials.append((lease, material))
                     map_key = target_key or str(getattr(material, 'origin', '') or lease.credential_ref)
@@ -2096,7 +2110,7 @@ class ScriptRunner:
         delivery_receipts = []
         batch, envelope_parsed, output_dir, output_artifacts = None, False, '', ()
         delivery_unverified = False
-        cancelled: ToolCancelled | None = None
+        propagate: Exception | None = None
         teardown: list[dict] = []
         try:
             inputs = payload({} if inputs is None else inputs)
@@ -2159,12 +2173,7 @@ class ScriptRunner:
         except ToolCancelled as exc:
             # 取消必须继续上抛（调用方据此停止），但先按同一份回执装配记下阶段、清理与回收事实；
             #   _execute 的 finally 已回收进程组，_prepare 退出已关 FD 并清 scratch。
-            cancelled = exc
-            delivery_unverified = getattr(exc, 'delivery_admission_unverified', False) is True
-            cleanup = capture.get('cleanup_error', cleanup)
-            exit_code = capture.get('exit_code', exit_code)
-            error = 'CANCELLED'
-            execution_error = {'exception_type': type(exc).__name__, 'message': str(exc)}
+            propagate = exc
             teardown = list(capture.get('teardown_errors', ()))
         except (SandboxUnavailableError, SandboxUnavailable, CredentialInputError) as exc:
             if isinstance(exc, SandboxUnavailable) and not capture.get('started'):
@@ -2172,18 +2181,22 @@ class ScriptRunner:
                 exc.stage = getattr(exc, 'stage', 'sandbox_prepare')
                 exc.effect_outcome = getattr(exc, 'effect_outcome', 'not_started')
                 exc.next_action = getattr(exc, 'next_action', '请恢复宿主系统沙箱后重试；脚本未启动。')
-            _stamp_launch_id(exc, launch_id)
-            raise
+            if not capture.get('started'):
+                _stamp_launch_id(exc, launch_id)
+                raise
+            propagate = exc
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if has_cred and not capture.get('started') and not isinstance(
                 exc, (_EntrypointMissing, _HistorySnapshotMissing, AssetDisabledError, ScriptInputTransportError, RunOutError)
-            ) and any(tok in str(exc) for tok in ('凭据', '不属于', '身份无法核验', '无权', '已过期', '已撤销', '未就绪')):
+            ) and getattr(exc, 'script_credential_index', None) is not None:
                 _stamp_launch_id(exc, launch_id)
                 raise
             delivery_unverified = getattr(exc, 'delivery_admission_unverified', False) is True
             cleanup = capture.get('cleanup_error', cleanup)
             exit_code = capture.get('exit_code', exit_code)
             error = capture.get('error_code') or ('SCRIPT_CLEANUP_ERROR' if cleanup else 'SCRIPT_CONFIGURATION_ERROR')
+            if delivery_unverified:
+                error = 'SCRIPT_RESULT_UNAVAILABLE'
             if isinstance(exc, _EntrypointMissing):
                 error = 'ENTRYPOINT_MISSING'
             if isinstance(exc, _HistorySnapshotMissing):
@@ -2199,21 +2212,28 @@ class ScriptRunner:
             if isinstance(exc, RunOutError):
                 execution_error.update(exc.diagnostics())
         except Exception as exc:
-            # 本层不转成回执的其它异常原样上抛，只补本次 launch_id。
-            _stamp_launch_id(exc, launch_id)
-            raise
+            if not capture.get('started'):
+                _stamp_launch_id(exc, launch_id)
+                raise
+            # 进程已启动，先沿正常回执路径保留退出、清理与投递事实，再上抛原异常。
+            propagate = exc
         finally:
             if batch is not None and not batch.published:
                 try:
                     batch.discard()
                 except RunOutError as exc:
-                    # 取消在途时归档清理失败只记拆除诊断，终态仍是 CANCELLED。
-                    if cancelled is not None:
+                    if propagate is not None:
                         teardown.append({'stage': 'run_out_discard', 'path_role': 'run_out_batch',
                             'exception_type': type(exc).__name__, 'errno': getattr(exc, 'errno', None), 'message': str(exc)})
                     else:
                         error = exc.error_code
                     stderr += '\n归档清理失败: ' + str(exc)
+        if propagate is not None:
+            delivery_unverified = getattr(propagate, 'delivery_admission_unverified', False) is True
+            cleanup = capture.get('cleanup_error', cleanup)
+            exit_code = capture.get('exit_code', exit_code)
+            error = 'CANCELLED' if isinstance(propagate, ToolCancelled) else 'SCRIPT_RESULT_UNAVAILABLE'
+            execution_error = {'exception_type': type(propagate).__name__, 'message': str(propagate)}
         if cleanup:
             stderr += '\n进程组清理失败: ' + cleanup['message']
         output, stdout, stderr, cleanup, execution_error, inputs, sources, teardown = redact_datasource_values(
@@ -2302,11 +2322,10 @@ class ScriptRunner:
             ]
             self._last_credential_telemetries = telemetries
             self._last_credential_telemetry = telemetries[0]
-        if cancelled is not None:
-            # 取消不是脚本失败，不计入资产摘要；同一异常对象带上本次完整回执原样上抛，取消信号不被吞成普通结果。
-            _stamp_launch_id(cancelled, launch_id)
-            _stamp_attribute(cancelled, 'script_result', result)
-            raise cancelled
+        if propagate is not None:
+            _stamp_launch_id(propagate, launch_id)
+            _stamp_attribute(propagate, 'script_result', result)
+            raise propagate
         if record_summary:
             _record_summary(self.owner_home, result)
         return result

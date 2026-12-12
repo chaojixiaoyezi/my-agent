@@ -1035,6 +1035,27 @@ class _SchedulerJobOperations:
         return deepcopy(deleted)
 
 
+@dataclass
+class _ReservationTargets:
+    """同一批预约只在首个先跑脚本处读一次有界的 owner 绑定账，不缓存卡片或引用。"""
+
+    repository: SchedulerRepository
+    by_job: dict[str, list[str]] | None = None
+
+    def for_job(self, job):
+        from ..user_space.task_credential_verification import all_job_credential_targets
+        from .recovery import _repository_owner_home
+
+        if job["owner"] != self.repository.owner:
+            return []
+        if self.by_job is None:
+            self.by_job = all_job_credential_targets(_repository_owner_home(self.repository))
+        return list(self.by_job.get(job["job_id"], ()))
+
+
+_RESERVATION_TARGETS = ContextVar("scheduler_reservation_targets", default=None)
+
+
 # LLM: run 的预留、领取与终态只写原 owner 仓库；错过周期和退避不创建第二个执行者，恢复仍服从原 claim CAS。
 # 类用途: 管理定时运行的单次身份、实际开工和结果历史，修改时联测过期与交付重试。
 # LLM: 可选内容投影只排除不存在的候选，规则与取消仍在原写事务重核，不缓存时间结论。
@@ -1216,7 +1237,9 @@ class _SchedulerReservationOperations:
                 page.resume_phase = True
                 return []
             source, store, active_runs = sweep.inputs
-            reserved, skipped = plan_reservations(store, page.prepared_keys(candidates), active_runs)
+            # 分页预约在写事务外生成草稿，重基及续拍沿用草稿里的目标。
+            with _RESERVATION_TARGETS.set(_ReservationTargets(self)):
+                reserved, skipped = plan_reservations(store, page.prepared_keys(candidates), active_runs)
             sweep.inputs = None
             if not reserved and not skipped:
                 page.complete_keys()
@@ -2627,7 +2650,8 @@ class _SchedulerStoreSupport:
                     store = current.editable_rows()
                 else:
                     store = self._with_claim_clock(deepcopy(current.store))
-            yield store, admission
+            with _RESERVATION_TARGETS.set(_ReservationTargets(self)):
+                yield store, admission
 
     def _with_claim_clock(self, store: Mapping[str, Any], *, readonly: bool = False) -> Mapping[str, Any]:
         # 缓存只保存原始 JSON，跨进程续租不会被旧缓存盖掉。
@@ -5093,8 +5117,6 @@ def _reserved_run(
         "delivery": normalize_delivery(job.get("delivery")),
         "notification_binding": deepcopy(normalize_notification_binding(job.get('notification_binding'))),
         "precheck_checkpoint": deepcopy(job.get("precheck_checkpoint")),
-        **({"pre_script": str(job["pre_script"]), "pre_script_inputs": deepcopy(job.get("pre_script_inputs") or {})}
-           if job.get("pre_script") else {}),
         "source_task_id": str(job.get("source_task_id") or ""),
         **({'business_context': deepcopy(job['business_context'])} if job.get('business_context') is not None else {}),
         "name": str(job["name"]),
@@ -5123,6 +5145,10 @@ def _reserved_run(
         "error_code": "",
         "error_message": "",
     }
+    if job.get("pre_script"):
+        targets = _RESERVATION_TARGETS.get()
+        payload.update(pre_script=str(job["pre_script"]), pre_script_inputs=deepcopy(job.get("pre_script_inputs") or {}),
+                       credential_targets=targets.for_job(job) if targets is not None else [])
     if (job.get('schedule') or {}).get('kind') == 'event_source':
         state = job['event_source_state'][str(job.get('rule_id') or '')]
         payload.update(event_source={'generation': state['generation'], 'source': deepcopy(job['schedule']['source'])}, event_batch=[])

@@ -402,9 +402,10 @@ def _with_launch_id(params, data, exc=None):
     return {**data, "launch_id": str(launch_id or "")}
 
 
-def _refusal_with_empty_launch_id(params, outcome):
+def _complete_prestart_receipt(params, outcome):
     envelope = getattr(outcome, "result_envelope", None)
-    if outcome is None or not isinstance(params, dict) or params.get("action") != "run" or not isinstance(envelope, dict):
+    if (not isinstance(params, dict) or params.get("action") != "run" or not isinstance(envelope, dict)
+            or outcome.effect_outcome != "not_started" or envelope.get("started") is True):
         return outcome
     err_msg = str(envelope.get("error_message") or envelope.get("error") or outcome.next_action or "")
     body = {
@@ -416,10 +417,14 @@ def _refusal_with_empty_launch_id(params, outcome):
         "error_code": str(outcome.error_code or envelope.get("error_code") or "TOOL_INVALID_ARGUMENTS"),
         "error_message": err_msg,
         "started": False,
+        "phase": "preflight",
+        "effect_outcome": "not_started",
+        "cleanup_failed": False,
+        "next_action": outcome.next_action or err_msg,
         **envelope,
         "launch_id": str(envelope.get("launch_id") or ""),
     }
-    return replace(outcome, output=json.dumps(body, ensure_ascii=False), result_envelope=body)
+    return replace(outcome, output=json.dumps(body, ensure_ascii=False), result_envelope=body, phase=body["phase"])
 
 
 def _cancelled_run_outcome(params, exc):
@@ -1004,6 +1009,7 @@ def _prestart_error(
     )
     details: dict[str, object] = {
         "effect_outcome": "not_started",
+        "phase": "preflight",
         "launch_id": launch_id,
         "cleanup_failed": False,
         "next_action": message,
@@ -1038,7 +1044,7 @@ def _format_credential_prestart_error(
         effect_outcome="not_started",
     )
     reason = str(space.get("reason") or "")
-    target_label = str(space.get("target") or failed_target or "").strip()
+    target_label = str(failed_target or space.get("target") or "").strip()
     card_hint = str(
         space.get("card_guidance")
         or (
@@ -1047,7 +1053,7 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if reason == "missing" or "无该系统凭据" in str(exc):
+    if reason == "missing":
         code = "CREDENTIAL_NOT_FOUND"
         label = target_label or "<未指定目标>"
         msg = (
@@ -1063,12 +1069,14 @@ def _format_credential_prestart_error(
         msg = f"沙箱不可用：{classified['message']} {classified['next_action']}".strip()
     else:
         code = str(classified["error_code"] or "CREDENTIAL_NOT_AUTHORIZED")
-        msg = f"{classified['message']} {classified['next_action']}".strip()
+        label = f"凭据目标 {target_label}：" if target_label else ""
+        msg = f"{label}{classified['message']} {classified['next_action']}".strip()
 
     extra: dict[str, object] = {
         "stage": classified["detail_stage"],
         "failure_stage": classified["failure_stage"],
         "next_action": classified["next_action"],
+        **({"credential_target": target_label} if target_label else {}),
         **({"inner_code": classified["inner_code"]} if "inner_code" in classified else {}),
         "credential_execution": build_credential_telemetry(
             credential_ref=cred_ref,
@@ -1096,6 +1104,11 @@ def _runtime_error_message(
         return f'脚本输出超限："{script_id}" 标准输出/错误超过 1 MiB 被截断并判为失败。请只输出精简关键结果。'
     if code == "SCRIPT_CLEANUP_ERROR":
         return f'脚本进程清理未确认："{script_id}" 退出后子进程树未能完全核实退出，请先核实外部状态，禁止盲目重跑。'
+    if code == "SCRIPT_RESULT_UNAVAILABLE":
+        failure = escalation.get("execution_error") or {}
+        cause = str(failure.get("message") or failure.get("exception_type") or code)[:300]
+        stage = "投递受理" if escalation.get("effect_basis") == "delivery_unverified" else "宿主处理"
+        return f'脚本 "{script_id}" 已启动，{stage}时出错（{cause}）。请先核实业务结果和投递状态，勿直接重跑。'
     if code == "DATASOURCE_MISSING":
         return f'脚本关联的数据源缺失："{script_id}" 绑定的旧数据源不可用，脚本未启动。请核查数据源配置或改写脚本。'
     if code == "DATASOURCE_EMPTY":
@@ -1224,25 +1237,28 @@ def execute_fixed_script(
     active_store = store if store is not None else ScriptStore(resolved_home, workspace_root=resolved_ws)
     try:
         old = active_store.get_script(script_id)
-    except ValueError as exc:
+        if old is None:
+            _, old = load_script(resolved_home, script_id, workspace_root=resolved_ws)
+    except _EntrypointMissing:
+        return _prestart_error(
+            "RESOURCE_NOT_FOUND",
+            f'脚本不存在：未找到 script_id="{script_id}" 的固定脚本，脚本未启动。'
+            '请先调用 scripts(action="find", query="...") 查找现成脚本，或用 scripts(action="save", ...) 新建。',
+        )
+    except OSError as exc:
+        reason = type(exc).__name__ + (f"，errno={exc.errno}" if exc.errno is not None else "")
+        return _prestart_error(
+            "READ_FAILED",
+            f'无法读取脚本 "{script_id}" 的定义（{reason}），脚本未启动。请核对定义文件的读取权限和存储状态后再试。',
+            extra={"stage": "definition_read", "failure_stage": "runtime_gate"},
+        )
+    except (ValueError, KeyError, TypeError) as exc:
         if "脚本代码文件缺失" in str(exc):
             return _prestart_error(
                 "ENTRYPOINT_MISSING",
                 f'脚本代码缺失：固定脚本 "{script_id}" 的入口文件缺失，脚本未启动。请用 scripts(action="save", script_id="{script_id}", ...) 重新保存。',
             )
-        return _prestart_error("TOOL_INVALID_ARGUMENTS", f"脚本定义读取失败：{exc}（脚本未启动）。")
-
-    if old is None:
-        try:
-            _, old = load_script(resolved_home, script_id, workspace_root=resolved_ws)
-        except _EntrypointMissing:
-            return _prestart_error(
-                "RESOURCE_NOT_FOUND",
-                f'脚本不存在：未找到 script_id="{script_id}" 的固定脚本，脚本未启动。'
-                '请先调用 scripts(action="find", query="...") 查找现成脚本，或用 scripts(action="save", ...) 新建。',
-            )
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            return _prestart_error("TOOL_INVALID_ARGUMENTS", f"脚本元数据损坏：{exc}（脚本未启动）。")
+        return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
 
     if old.get("enabled", True) is False:
         err = AssetDisabledError("script", script_id, scope_layer=old.get("scope_layer", "owner"))
@@ -1314,7 +1330,8 @@ def execute_fixed_script(
                         ),
                     )
                 )
-        else:
+        elif credential_targets is None:
+            # 只有省略参数的旧调用可自动选卡；显式空列表表示本轮不使用凭据。
             raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
             if raw_refs and credential_use is not None and callable(getattr(credential_use, "resolve_space_target", None)):
                 if callable(authority_check):
@@ -1345,12 +1362,8 @@ def execute_fixed_script(
                             ),
                         )
                     )
-    except (CredentialInputError, SandboxUnavailable) as exc:
-        return _format_credential_prestart_error(
-            exc,
-            failed_target=current_target,
-            cred_ref=str(explicit_credential_ref or ""),
-        )
+    except ToolCancelled:
+        raise
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         return _format_credential_prestart_error(
             exc,
@@ -1378,11 +1391,9 @@ def execute_fixed_script(
         err_tail = _rfield(raw_res, "stderr_tail", None)
         if err_tail is None:
             err_tail = str(_rfield(raw_res, "stderr_preview", "") or "")
-        started = bool(_rfield(raw_res, "started", False))
-        if not started and _rfield(raw_res, "phase", "") in ("started", "finalize", "terminal"):
-            started = exit_code is not None or ok
-        elif not started and (ok or exit_code is not None):
-            started = True
+        started = _rfield(raw_res, "started")
+        if started is None:
+            started = ok or exit_code is not None or _rfield(raw_res, "phase") in ("started", "finalize")
         cleanup_failed = bool(_rfield(raw_res, "cleanup_failed", False))
         escalation = _rfield(raw_res, "escalation_context", {})
         escalation = escalation if isinstance(escalation, dict) else {}
@@ -1488,19 +1499,25 @@ def execute_fixed_script(
                 **cancelled_details,
             }
         raise
-    except (CredentialInputError, SandboxUnavailable) as exc:
-        return _format_credential_prestart_error(
-            exc,
-            failed_target=targets[0] if targets else "",
-            cred_ref=str(explicit_credential_ref or (lease_entries[0][1].credential_ref if lease_entries else "")),
-        )
-    except Exception as exc:  # noqa: BLE001 - 启动前未预期异常统一转为明确未启动结果，避免降级为 OUTCOME_UNKNOWN
+    except Exception as exc:  # noqa: BLE001 - 先取原尝试的回执，不能按异常类型倒推未启动
         launch_id = str(getattr(exc, "launch_id", "") or "")
-        if getattr(exc, "error_code", "") or getattr(exc, "code", ""):
+        result = getattr(exc, "script_result", None)
+        if result is not None and _rfield(result, "launch_id") == launch_id:
+            return _project_raw_result(result)
+        index = getattr(exc, "script_credential_index", None)
+        if index is not None or isinstance(exc, (CredentialInputError, SandboxUnavailable)) or (
+            getattr(exc, "error_code", "") or getattr(exc, "code", "")
+        ):
+            if index is None and len(lease_entries) == 1:
+                index = 0
+            failed_target, ref = "", explicit_credential_ref
+            if type(index) is int and 0 <= index < len(lease_entries):
+                failed_target, lease = lease_entries[index]
+                ref = lease.credential_ref
             return _format_credential_prestart_error(
                 exc,
-                failed_target=targets[0] if targets else "",
-                cred_ref=str(explicit_credential_ref or ""),
+                failed_target=failed_target,
+                cred_ref=str(ref or ""),
             )
         return _prestart_error(
             "SCRIPT_CONFIGURATION_ERROR",
@@ -1568,7 +1585,7 @@ class ScriptsTool(BaseTool):
 
     def validate_invocation(self, params, context):
         _ = context
-        return _refusal_with_empty_launch_id(params, _validate(self, params))
+        return _complete_prestart_receipt(params, _validate(self, params))
 
     def _store(self):
         return self.store if self.store is not None else ScriptStore(self.owner_home, workspace_root=self._workspace_root())
@@ -1577,6 +1594,13 @@ class ScriptsTool(BaseTool):
         return self.execute(params, context=context)
 
     def execute(self, params, *, context=None):
+        invalid = self.validate_invocation(params, context)
+        if invalid is not None:
+            return invalid
+        norm_params, _ = _normalize_legacy_script_params(params)
+        return _complete_prestart_receipt(norm_params, self._execute_validated(norm_params, context))
+
+    def _execute_validated(self, norm_params, context):
         from ..contracts.error_taxonomy import error_contract
         from ..user_space.task_credential_material import (
             build_credential_telemetry,
@@ -1585,10 +1609,6 @@ class ScriptsTool(BaseTool):
         from ..user_space.task_credential_storage import CredentialInputError
         from .sandbox import SandboxUnavailable
 
-        invalid = self.validate_invocation(params, context)
-        if invalid is not None:
-            return invalid
-        norm_params, _ = _normalize_legacy_script_params(params)
         action = norm_params["action"]
         try:
             data = _with_launch_id(norm_params, _dispatch(self, norm_params, context=context))
