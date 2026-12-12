@@ -333,7 +333,7 @@ def _execute_target_tool(agent, params, target, *, on_target_start=None):
 
 
 # 函数用途: 以宿主身份经正常 scripts 工具入口跑一次先跑脚本（始终用最新代码，凭据只用监控绑定的系统）。
-def _execute_pre_script_tool(agent, params, arguments):
+def _execute_pre_script_tool(agent, params, arguments, authority):
     from ..agent_core.host_turn_scope import UNSETTLED_HOST_ERRORS, host_turn_scope
     from ..common.cancellation import CancellationToken
     from ..concurrency.interrupt import is_interrupted
@@ -342,7 +342,7 @@ def _execute_pre_script_tool(agent, params, arguments):
     cancellation = CancellationToken(_external_check=is_interrupted)
     with host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1) as turn:
         try:
-            return _pre_script_host_call(agent, params, arguments, turn, name, cancellation)
+            return _pre_script_host_call(agent, params, arguments, turn, name, cancellation, authority)
         except (InterruptedError, *UNSETTLED_HOST_ERRORS):
             raise
         except Exception as exc:  # noqa: BLE001 - 宿主侧异常也交给模型排查
@@ -355,7 +355,7 @@ def _execute_pre_script_tool(agent, params, arguments):
 
 
 # 函数用途: 在已绑定的宿主执行轮里调用一次 scripts run 并记账；返回 (是否成功, 结构化结果)。
-def _pre_script_host_call(agent, params, arguments, turn, name, cancellation):
+def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, authority):
     from ..agent_core._tool_loop_service import _record_tool_call
     from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
     from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
@@ -375,6 +375,8 @@ def _pre_script_host_call(agent, params, arguments, turn, name, cancellation):
             return False, {"error_code": "SCHEDULER_PRE_SCRIPT_UNAVAILABLE",
                            "error_message": "固定脚本工具当前不可用，先跑脚本未运行。"}
         tool = copy(runtime.handler)
+        # 只给这次宿主复制的处理器，不能由工具参数、运行来源或同轮模型调用继承。
+        tool.pre_script_authority = authority
         # 先跑脚本的结果只交给本轮；不能按当前会话另发资产通知。
         tool.im_notifier = None
         scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: "suppressed"))
@@ -432,6 +434,35 @@ def _pre_script_params(agent, service, claim, kwargs):
     return replace(params, business_context=scheduled_business_context(agent, claim.run))
 
 
+def _pre_script_authority(agent, service, claim, scope):
+    """以仍在先跑阶段的原认领和冻结来源核验调用，不能借用同任务的后续模型轮。"""
+    from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY
+    from ..conversation.host_actor import HostActorError, background_host_actor
+    from ..user_space.task_credential_storage import CredentialInputError
+    from .repository import _claim_matches
+
+    run = service.repository.get_active_run(claim.run_id)
+    if (not run or not _claim_matches(run, claim.claim_id) or run['status'] != 'running'
+            or run.get('cancel_requested_at') or (run.get('pre_script_observation') or {}).get('status') != 'started'
+            or scope.agent_kind != 'main' or scope.root_task_id != claim.run_id or scope.run_id != claim.run_id
+            or scope.thread_id != run['thread_id'] or run['run_id'] != claim.run_id
+            or run['owner'] != service.repository.owner or not run.get('creator')
+            or any(run.get(key) != claim.run.get(key) for key in (
+                'job_id', 'owner', 'creator', 'thread_id', 'origin_thread_id', 'pre_script',
+                'credential_targets', 'credential_bindings'))):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控认领已失效或本轮绑定不一致，未使用凭据。请核对本轮状态。',
+                                   stage='authorization')
+    expected = scheduled_execution_metadata(service, run)[EXECUTION_ORIGIN_KEY]
+    actor = background_host_actor(agent, scope.thread_id, scope.root_task_id)
+    if run['creator'] == {'local': True} and scope.thread_id == run['origin_thread_id']:
+        if actor is not None:
+            raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+    elif (actor is None or actor.source_thread_id != expected['source_thread_id']
+          or actor.binding() != expected['binding'] or actor.entry_request_id != expected['operation_key']):
+        raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+    return run
+
+
 # 函数用途: 运行先跑脚本并得到观察；凭据只取监控创建或修改时绑定的系统，脚本运行时不能自己挑。
 def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
     import threading
@@ -453,7 +484,8 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
             future = service.monitor_pool.submit(
                 agent.home_paths.owner_home_dir, run["job_id"], claim.run_id,
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
-                        partial(_execute_pre_script_tool, agent, params, arguments)),
+                        partial(_execute_pre_script_tool, agent, params, arguments,
+                                partial(_pre_script_authority, agent, service, claim))),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
             result = future.result()
         if isinstance(result, dict) and result.get("status") == "skipped":

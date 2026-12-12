@@ -514,17 +514,19 @@ class ScheduleTool(BaseTool):
                 refusal = _self_repair_refusal(self.agent)
                 if refusal is not None:
                     return refusal
-        if action == "create" and "credential_targets" in params:
-            # 在可能创建后台线程前拒绝非法目标。仓库对所有写入口统一规范化。
-            normalize_credential_targets(params["credential_targets"])
+        if asset_input is not None and "credential_targets" in params:
+            # 先在群策略锁外核验，再把同一选择随监控提交。重放不接受新卡。
+            targets = normalize_credential_targets(params["credential_targets"])
+            existing = current_job if action == "update" else {}
+            pin_cards = bool(params.get("pre_script", existing.get("pre_script")))
+            bindings, report = _prepare_credential_targets(self.agent, targets, pin_cards=pin_cards)
+            asset_input.update(credential_bindings=bindings, credential_report=report)
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
                 outcome = self._create(repository, params, prepared, asset_input)
             else:
                 outcome = self._mutate_existing(repository, action, params, prepared, asset_input, actor=actor)
-        if outcome.ok and action in {"create", "update"} and "credential_targets" in params:
-            outcome = _with_credential_targets(self.agent, outcome, params["credential_targets"])
         return _with_creator_display(self.agent, outcome)
 
     def _settle(self, repository, job, actor, params):
@@ -596,11 +598,10 @@ class ScheduleTool(BaseTool):
                     asset_change=change,
                     receipt=receipt,
                 )
-            if "credential_targets" in patch:
-                params["credential_targets"] = job["credential_targets"]
             if change is not None:
                 return _monitor_write_success(self.agent, repository, action, job, change.description,
-                                              warn=asset_input["present"], cleared=receipt.get('credential_targets_cleared', False))
+                                              warn=asset_input["present"], cleared=receipt.get('credential_targets_cleared', False),
+                                              credential_report=asset_input.get("credential_report"))
         return _success(action, {"job": _job_projection(job)})
 
     # LLM: 原 tool actor 与命令共用控制服务；不可从参数替换收件人、身份或取消范围，仍由原 job CAS 验证。
@@ -677,15 +678,14 @@ class ScheduleTool(BaseTool):
                 execution=execution,
                 delivery=delivery,
                 creator=creator,
-                asset_change=MonitorAssetChange(description=description, allow_self_repair=asset_input["allow_self_repair"]),
+                asset_change=MonitorAssetChange(description=description, allow_self_repair=asset_input["allow_self_repair"],
+                                                credential_bindings=asset_input.get("credential_bindings")),
                 credential_targets=params.get("credential_targets"),
                 **pre_fields,
             )
         )
-        outcome = _monitor_write_success(self.agent, repository, "create", job, description, warn=not deduped)
-        if "credential_targets" in params:
-            # 包括请求号重放，预检只读实际提交的目标，仍在退出群权限锁后执行。
-            params["credential_targets"] = job.get("credential_targets", [])
+        outcome = _monitor_write_success(self.agent, repository, "create", job, description, warn=not deduped,
+                                         credential_report=asset_input.get("credential_report"))
         payload = json.loads(outcome.output)
         payload["deduplicated"] = deduped
         return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
@@ -973,7 +973,8 @@ def prepare_monitor_revert(agent, repository, job):
         definition = {**job, **saved, **patch}
         description = monitor_description_from_definition(definition)
     change = MonitorAssetChange(description=description, require_description=True, change_summary='恢复上一次修改前的监控逻辑',
-        restore_single=restore_single, reverted_revision=snapshot['revision'])
+        restore_single=restore_single, reverted_revision=snapshot['revision'],
+        credential_bindings=saved.get('credential_bindings'))
     return patch, change
 
 
@@ -1125,7 +1126,8 @@ def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[s
 def _update_asset_change(asset_input: dict[str, object] | None) -> MonitorAssetChange:
     asset_input = asset_input or {}
     return MonitorAssetChange(description=asset_input.get("description"), require_description=True,
-                              allow_self_repair=asset_input.get("allow_self_repair"))
+                              allow_self_repair=asset_input.get("allow_self_repair"),
+                              credential_bindings=asset_input.get("credential_bindings"))
 
 
 # LLM: 开关只能由用户本人决定：用户在场的会话轮直接放行（不要求引用原话）；无人值守轮或没有绑定运行一律拒绝。
@@ -1225,7 +1227,7 @@ def _with_monitor_detail(repository, job: dict[str, object], projection: dict[st
 # LLM: 提示只在本次确实写了描述时计算，资产目录每次调用只读一次；提示不阻断、不回滚已提交的写入。
 # 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
 def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool,
-                           cleared: bool = False) -> ToolHandlerOutcome:
+                           cleared: bool = False, credential_report=None) -> ToolHandlerOutcome:
     projection = _with_monitor_detail(repository, job, _job_projection(job), include_history=False)
     payload: dict[str, object] = {"job": projection, "settings_summary": _settings_summary(agent, job)}
     if cleared:
@@ -1235,6 +1237,8 @@ def _monitor_write_success(agent, repository, action: str, job: dict[str, object
         warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
         if warnings:
             payload["warnings"] = warnings
+    if credential_report is not None:
+        payload["credential_targets"] = _credential_report(credential_report, job)
     return _success(action, payload)
 
 
@@ -1529,31 +1533,51 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
     return payload
 
 
-def _with_credential_targets(agent, outcome, targets):
-    """只预检实际提交的目标，请求号重放也不改绑。"""
+def _prepare_credential_targets(agent, targets, *, pin_cards):
+    """卡片只能在创建或显式改绑时选择，不能把晚到的卡片当成原授权。"""
+    from ..assets.asset_dependents import unattended_run
     from ..user_space.task_credential_groups import select_space_credential, space_credential_error
     from ..user_space.task_credential_storage import CredentialInputError
 
-    report = []
+    if pin_cards and targets and unattended_run(getattr(agent, "_current_run_params", None)):
+        raise MonitorAssetInputError("CREDENTIAL_NOT_AUTHORIZED", "后台轮次不能绑定凭据，监控未修改。请由本人在原会话确认绑定。")
+    report, bindings = {}, {}
     for target in targets:
         try:
             selection = select_space_credential(agent, target, notify_expiry=False)
         except CredentialInputError as exc:
-            report.append({"target": target, "status": "unavailable", "message": str(exc)})
+            report[target] = {"target": target, "status": "unavailable", "message": str(exc)}
             continue
         except (LookupError, OSError, RuntimeError, ValueError) as exc:
-            report.append({"target": target, "status": "unavailable", "message": f"当前无法核验空间凭据（{type(exc).__name__}），运行时将重新解析。"})
+            report[target] = {"target": target, "status": "unavailable",
+                              "message": f"当前无法核验空间凭据（{type(exc).__name__}），请稍后重新绑定。"}
             continue
         item = {"target": target, "status": selection.status, "credential_ref": selection.credential_ref,
                 "selection_reason": selection.reason}
         if selection.status != "selected":
             error = space_credential_error(selection)
             item.update(message=str(error), card_guidance=error.diagnostic.get("card_guidance", ""))
+            if pin_cards:
+                item["message"] += " 卡片就绪后，请由本人重新绑定监控。"
+        elif pin_cards:
+            bindings[target] = {"credential_ref": selection.credential_ref, "generation": selection.row.get("generation", 1)}
+        report[target] = item
+    return bindings, report
+
+
+def _credential_report(prepared, job):
+    report = []
+    for target in job.get("credential_targets", []):
+        pin = (job.get("credential_bindings") or {}).get(target)
+        item = prepared.get(target, {})
+        if not job.get("pre_script"):
+            item = item or {"target": target, "status": "declared"}
+        elif pin and item.get("credential_ref") != pin["credential_ref"]:
+            item = {"target": target, "status": "bound", "credential_ref": pin["credential_ref"]}
+        elif not pin and (not item or item.get("status") == "selected"):
+            item = {"target": target, "status": "unbound", "message": "原监控未绑定卡片，请由本人重新绑定。"}
         report.append(item)
-    payload = json.loads(outcome.output)
-    payload["credential_targets"] = report
-    return replace(outcome, output=json.dumps(payload, ensure_ascii=False),
-                   result_envelope={**outcome.result_envelope, "credential_targets": report})
+    return report
 
 
 def _success(action: str, payload: dict[str, object]) -> ToolHandlerOutcome:
@@ -1562,7 +1586,7 @@ def _success(action: str, payload: dict[str, object]) -> ToolHandlerOutcome:
         True,
         json.dumps({"ok": True, "action": action, **payload}, ensure_ascii=False,
                    separators=(",", ":") if action == "list" else None),
-        result_envelope={"settings_summary": payload["settings_summary"]} if "settings_summary" in payload else {},
+        result_envelope={key: payload[key] for key in ("settings_summary", "credential_targets") if key in payload},
     )
 
 

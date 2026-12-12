@@ -849,6 +849,56 @@ def _map_credential_use_error(exc: ValueError) -> CredentialInputError:
     )
 
 
+def scheduled_card_selection(agent, authority, scope, *, target=None, reference=None):
+    """只认原轮次绑定的同一张卡；池内同名的其它可用卡不能代替它。"""
+    from .task_credential_groups import effective_credential_status, select_space_credential
+
+    def refuse(reason, code='CREDENTIAL_INPUT_UNAVAILABLE'):
+        raise CredentialInputError(code, f'{reason}，未使用凭据。', stage='monitor_binding')
+
+    if not _runner_scope_is_current(agent, scope):
+        refuse('监控执行已失效', 'CREDENTIAL_NOT_AUTHORIZED')
+    run = authority(scope)
+    bindings = run.get('credential_bindings') or {}
+    targets = run.get('credential_targets') or []
+    if not isinstance(bindings, dict):
+        refuse('监控绑定记录损坏', 'CREDENTIAL_BINDING_INVALID')
+    if reference is not None:
+        target = next((name for name in targets if isinstance(bindings.get(name), dict)
+                       and bindings[name].get('credential_ref') == reference), None)
+    pin = bindings.get(target)
+    if target not in targets or not isinstance(pin, dict):
+        refuse('监控未绑定此卡片', 'CREDENTIAL_BINDING_INVALID')
+    if pin.get('owner') != run['owner'] or pin.get('creator') != run['creator']:
+        refuse('卡片绑定不属于当前监控的所有者或创建人', 'CREDENTIAL_NOT_AUTHORIZED')
+    ref, generation = pin.get('credential_ref'), pin.get('generation')
+    try:
+        path = credential_path(agent.home_paths.owner_home_dir, ref)
+    except CredentialValidationError:
+        refuse('绑定的卡片引用无效', 'CREDENTIAL_BINDING_INVALID')
+    if type(generation) is not int or generation < 1:
+        refuse('绑定的卡片代次无效', 'CREDENTIAL_BINDING_INVALID')
+    row = read_credential_row(path, stage='monitor_binding')
+    if not row:
+        refuse('绑定的卡片已不存在')
+    if row.get('owner') != asdict(owner_identity_from_config(agent.config)) or row.get('credential_ref') != ref:
+        refuse('卡片不属于当前空间或引用不匹配', 'CREDENTIAL_NOT_AUTHORIZED')
+    if row.get('generation', 1) != generation:
+        refuse('绑定的卡片代次已变化')
+    status = effective_credential_status(row)
+    reasons = {'revoked': '已撤销', 'expired': '已过期', 'rejected': '已被拒绝', 'pending': '尚未提交'}
+    if status not in {'valid', 'unverified'}:
+        refuse('绑定的卡片' + reasons.get(status, '未就绪'))
+    selection = select_space_credential(agent, target, consumer='shell', explicit_ref=ref, scope=scope)
+    if selection.status == 'replaced' or (selection.status == 'selected' and selection.credential_ref != ref):
+        refuse('绑定的卡片已替换')
+    if selection.status != 'selected':
+        refuse('绑定的卡片当前无法通过空间凭据池核验')
+    if selection.row.get('generation', 1) != generation:
+        refuse('绑定的卡片代次已变化')
+    return selection, run['creator']
+
+
 @contextmanager
 def authorized_credential_material(
     agent,
@@ -858,6 +908,7 @@ def authorized_credential_material(
     target_url: str | None = None,
     expected_generation: int | None = None,
     browser_consumer: Mapping[str, str] | None = None,
+    pre_script_authority=None,
 ) -> Iterator[CredentialMaterial]:
     """逐次验证当前 runner 身份、范围、签名、代次与有效期后解密，不在锁内或跨调用缓存明文。"""
     from .task_credential_forms import (
@@ -946,49 +997,67 @@ def authorized_credential_material(
             stage='configuration',
             effect_outcome='not_started',
         )
-    owner_key, actor_id, canonical_thread = current_credential_actor_scope(agent)
-    current = agent._current_run_params
-    scope = tool_approval_scope(agent, str(current.run_id or current.task_id))
-    initial_row = read_credential_row(requested_path, stage='credential_use')
-    if not initial_row:
-        raise CredentialInputError(
-            'CREDENTIAL_INPUT_UNAVAILABLE',
-            '未找到对应的凭据记录；请用 request_credentials 查询可用引用，勿在聊天发送密码。',
-            stage='credential_use',
-            effect_outcome='not_started',
-        )
-    try:
-        assert_credential_record_signature(agent, initial_row)
-    except ValueError:
-        raise CredentialInputError(
-            'CREDENTIAL_NOT_AUTHORIZED',
-            '原凭据卡签名无法核验，未使用凭据。',
-            stage='authorization',
-            effect_outcome='not_started',
-        ) from None
-    lookup_url = target_url if consumer != 'shell' else (initial_row.get('origin') or '')
-    try:
-        if initial_row.get('access_scope') != 'group':
-            _assert_credential_scope(agent, initial_row, scope, lookup_url, require_ready=False, operation='use')
-        elif not lookup_url:
-            group_credential_access(agent, initial_row, scope, operation='status')
+    if pre_script_authority is not None:
+        if consumer != 'shell':
+            raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控绑定仅允许本轮先跑脚本使用。', stage='authorization')
+        scope = tool_approval_scope(agent, agent._current_run_params.run_id)
+        selection, creator = scheduled_card_selection(agent, pre_script_authority, scope, reference=reference)
+        # 池选择已核本人空间、签名、目标和当前成员资格；不再按旧引用解析后继卡。
+        observed = selection.row
+        if creator == {'local': True}:
+            owner = owner_identity_from_config(agent.config)
+            if owner.provider != 'local' or owner.owner_kind not in ('main', 'user') or selection.pool_scope != 'owner':
+                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控绑定不属于本机用户。', stage='authorization')
+            owner_key = f'{owner.provider}/{owner.owner_kind}/{owner.owner_id}'
+            actor_id, canonical_thread = owner.owner_id, scope.thread_id
+        else:
+            owner_key, actor_id, canonical_thread = current_credential_actor_scope(agent)
+            if creator != {'channel': observed['channel'], 'actor_id': actor_id}:
+                raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '监控创建人与原通道身份不一致。', stage='authorization')
+    else:
+        owner_key, actor_id, canonical_thread = current_credential_actor_scope(agent)
+        current = agent._current_run_params
+        scope = tool_approval_scope(agent, str(current.run_id or current.task_id))
+        initial_row = read_credential_row(requested_path, stage='credential_use')
+        if not initial_row:
             raise CredentialInputError(
                 'CREDENTIAL_INPUT_UNAVAILABLE',
-                '群凭据尚未填写完成，不能使用。',
+                '未找到对应的凭据记录；请用 request_credentials 查询可用引用，勿在聊天发送密码。',
                 stage='credential_use',
                 effect_outcome='not_started',
             )
-        if not lookup_url:
+        try:
+            assert_credential_record_signature(agent, initial_row)
+        except ValueError:
             raise CredentialInputError(
-                'CREDENTIAL_INPUT_UNAVAILABLE',
-                '凭据尚未填写完成或缺少目标站点，不能使用。',
-                stage='credential_use',
+                'CREDENTIAL_NOT_AUTHORIZED',
+                '原凭据卡签名无法核验，未使用凭据。',
+                stage='authorization',
                 effect_outcome='not_started',
-            )
-        observed = _credential_for_use(agent, reference, scope, lookup_url)
-        assert_credential_record_signature(agent, observed)
-    except ValueError as exc:
-        raise _map_credential_use_error(exc) from None
+            ) from None
+        lookup_url = target_url if consumer != 'shell' else (initial_row.get('origin') or '')
+        try:
+            if initial_row.get('access_scope') != 'group':
+                _assert_credential_scope(agent, initial_row, scope, lookup_url, require_ready=False, operation='use')
+            elif not lookup_url:
+                group_credential_access(agent, initial_row, scope, operation='status')
+                raise CredentialInputError(
+                    'CREDENTIAL_INPUT_UNAVAILABLE',
+                    '群凭据尚未填写完成，不能使用。',
+                    stage='credential_use',
+                    effect_outcome='not_started',
+                )
+            if not lookup_url:
+                raise CredentialInputError(
+                    'CREDENTIAL_INPUT_UNAVAILABLE',
+                    '凭据尚未填写完成或缺少目标站点，不能使用。',
+                    stage='credential_use',
+                    effect_outcome='not_started',
+                )
+            observed = _credential_for_use(agent, reference, scope, lookup_url)
+            assert_credential_record_signature(agent, observed)
+        except ValueError as exc:
+            raise _map_credential_use_error(exc) from None
     if expected_generation is not None and observed.get('generation', 1) != expected_generation:
         raise CredentialInputError(
             'CREDENTIAL_INPUT_UNAVAILABLE',

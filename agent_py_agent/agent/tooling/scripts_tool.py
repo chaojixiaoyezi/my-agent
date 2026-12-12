@@ -888,7 +888,11 @@ def _format_credential_prestart_error(
             else 'request_credentials(operation="request", url="https://<目标系统地址>")'
         )
     )
-    if reason == "missing":
+    if classified["detail_stage"] == "monitor_binding":
+        code = classified["error_code"]
+        classified["next_action"] = "请由本人核对卡片，再用 schedule update 重新绑定 credential_targets。"
+        msg = f"凭据目标 {target_label}：{classified['message']} {classified['next_action']}"
+    elif reason == "missing":
         code = "CREDENTIAL_NOT_FOUND"
         label = target_label or "<未指定目标>"
         msg = (
@@ -1594,6 +1598,7 @@ class ScriptsTool(BaseTool):
         self.runner_options_provider = runner_options_provider
         self.run_params_provider = run_params_provider
         self.scheduled_script = None
+        self.pre_script_authority = None
 
     def _change_approval(self, params, action):
         if not callable(self.run_params_provider):
@@ -1824,6 +1829,8 @@ class ScriptsTool(BaseTool):
                     self.owner_home, workspace_root=self._workspace_root(), **self.runner_options_provider()
                 )
             cred_use = getattr(context, "credential_use", None) if context is not None else None
+            if self.pre_script_authority is not None and cred_use is not None:
+                cred_use.pre_script_authority = self.pre_script_authority
             auth_check = getattr(context, "execution_authority_check", None) if context is not None else None
             run_params = self.run_params_provider() if callable(self.run_params_provider) else None
             run_id = str(getattr(run_params, "run_id", "") or "")

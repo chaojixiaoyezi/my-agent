@@ -306,6 +306,7 @@ class HostCredentialUse:
         self._turn_redaction = turn_redaction
         self._redaction = redaction
         self._armed = bool(armed)
+        self.pre_script_authority = None
 
     def __repr__(self) -> str:
         return "HostCredentialUse()"
@@ -332,6 +333,7 @@ class HostCredentialUse:
 
     def disarm(self) -> None:
         self._armed = False
+        self.pre_script_authority = None
 
     def register_values(self, values: Iterable[str]) -> Any:
         self._turn_redaction.register_values(values)
@@ -418,6 +420,8 @@ class HostCredentialUse:
                     stage="authorization",
                     effect_outcome="not_started",
                 )
+            if self.pre_script_authority is not None:
+                self.pre_script_authority(scope)
             if credential_ref:
                 row = read_credential_row(
                     credential_path(self._agent.home_paths.owner_home_dir, credential_ref),
@@ -494,11 +498,17 @@ class HostCredentialUse:
         from ..capability.runtime_config_reload import capability_config_for_agent
         from .task_credential_groups import require_space_credential
 
-        with self._bound_run_params():
+        with self._bound_run_params() as current:
             capability = capability_config_for_agent(self._agent)
             if capability is None or not capability.im_task_credentials_enabled:
                 raise CredentialInputError('TOOL_UNAVAILABLE', '当前未启用私人凭据输入，未解析凭据目标。',
                                            stage='configuration', effect_outcome='not_started')
+            if self.pre_script_authority is not None:
+                from .task_credentials import scheduled_card_selection
+
+                scope = tool_approval_scope(self._agent, current.run_id)
+                selection, _ = scheduled_card_selection(self._agent, self.pre_script_authority, scope, target=target)
+                return selection
             return require_space_credential(self._agent, target, consumer=consumer)
 
     # LLM: 只读当前空间池与监控声明，不授权、不解密；供隐式解析判断候选目标是否存在。
@@ -576,6 +586,7 @@ class HostCredentialUse:
                 target_url=target_url,
                 expected_generation=expected_generation,
                 browser_consumer=browser_consumer,
+                pre_script_authority=self.pre_script_authority,
             ) as material:
                 # 在任何工具副作用与首个明文出口之前完成回合级与调用级净化绑定；脱敏额度耗尽时拒绝移交凭据。
                 if bool(getattr(self._turn_redaction, "withheld", False)):
