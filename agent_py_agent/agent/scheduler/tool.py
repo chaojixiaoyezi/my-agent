@@ -77,10 +77,26 @@ from .schedule import ScheduleValidationError, build_schedule, iso_from_timestam
 if TYPE_CHECKING:
     from ..core import SimpleAgent
 
-_ACTIONS = (
-    "create", "list", "search", "get", "update", "revert", "update_delivery", "delivery_targets",
-    "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
-)
+_ACTIONS = {
+    "create": "登记新监控，不立即跑",
+    "list": "按下次运行时间分页查看",
+    "search": "按全名 name 或关键词 query 找 ID",
+    "get": "按 name 或 job_id 查详情",
+    "update": "改监控定义",
+    "revert": "撤销上次修改",
+    "update_delivery": "只改通知方式",
+    "delivery_targets": "查可用通知目标",
+    "pause": "暂停后续触发",
+    "resume": "恢复触发",
+    "delete": "删除监控并停止执行",
+    "takeover": "接管通知",
+    "execution": "查当前执行和等待状态",
+    "cancel": "只停当前执行",
+    "recover": "核对中断或卡住的执行",
+    "run_now": "立即跑一次",
+    "history": "按 job_id 查过去结果，上次用 limit=1",
+    "status": "看调度器整体状态",
+}
 _REMOVED_PARAMS = frozenset({
     "precheck", "postcheck", "execution_target", "use_llm", "uses", "new_monitor_basis",
     "candidate", "description_after_switch", "parity", "step_policies", "switch_policy",
@@ -131,9 +147,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "多步骤写在 prompt 和固定脚本（scripts）里；旧多规则只读可见，禁新建或修改。"
             f"{file_event_limit}：用户要事件触发时先说明，用户同意定时轮询后再创建；"
             "event_source 只订阅已授权的飞书群成员或机器人消息。最快 60 秒；群内建改需 /group 授权。"
-            "create 只登记不立即跑（立即跑用 run_now），须带给人看的 description；update 改逻辑须同步改 description。"
+            "create 必填 name、description、prompt、schedule_kind 和对应时间或事件参数；update 改逻辑须同步改 description。"
             "提醒用 delivery.mode=origin，纯巡检用 local；指定渠道先查 delivery_targets。"
-            "找监控用 search，停用用 pause，删才 delete，撤销用 revert。"
+            "点名查监控用 get(name)，没有就直接告知用户。"
         ),
         input_schema={
             "type": "object",
@@ -141,10 +157,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "rules": RULES_DEPRECATED_MESSAGE,
             },
             "properties": {
-                "action": {"type": "string", "enum": list(_ACTIONS), "description": "操作"},
+                "action": {"type": "string", "enum": list(_ACTIONS),
+                           "description": "\n".join(f"{key} {usage}" for key, usage in _ACTIONS.items())},
                 "job_id": {"type": "string", "description": "监控 ID"},
                 "query": {"type": "string", "description": "search 关键词"},
-                "name": {"type": "string", "description": "名称"},
+                "name": {"type": "string", "description": "名称，get/search 精确匹配"},
                 "description": {"type": "string", "description": "给人看的简明说明"},
                 "prompt": {"type": "string", "description": "到点执行的一段话"},
                 "pre_script": {"type": ["string", "null"], "description": "已有固定脚本 ID（无输出跳过模型，空值清除）"},
@@ -410,10 +427,8 @@ class ScheduleTool(BaseTool):
                     active_runs=sum(run['job_id'] in ids for run in runs),
                     schedule_kinds=sorted({rule['schedule']['kind'] for job in jobs for rule in job.get('rules') or [job]}))
             return _success(action, {"scheduler": facts})
-        if action == "search":
-            if not str(params.get("query") or "").strip():
-                return _error('search 需要 query：用一句话写要找的监控，中文即可，例如 query="周报"。', 'TOOL_INVALID_ARGUMENTS')
-            return _success(action, _search_monitors(self.agent, repository, params))
+        if action in {"search", "get"}:
+            return _lookup_monitor(self.agent, repository, action, params, metadata_only)
         if action == "list":
             jobs, errors = repository.list_jobs()
             jobs, page = asset_page(_visible_jobs(self.agent, jobs), params, default=3)
@@ -441,7 +456,7 @@ class ScheduleTool(BaseTool):
             return _error("job_id 必填", "TOOL_INVALID_ARGUMENTS")
         if action != "create" and not _visible_jobs(self.agent, [repository.get_job(job_id, include_deleted=action == 'delete')]):
             return _error("目标监控不属于当前发起人，已拒绝操作", "SCHEDULER_NOT_AUTHORIZED")
-        if action not in {'create', 'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
+        if action not in {'create', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from .control import authorize_job
             if self._host_authorizer is not None:
                 self._host_authorizer(repository.get_job(job_id), action)
@@ -471,22 +486,6 @@ class ScheduleTool(BaseTool):
             thread_id, _task = _conversation_scope(self.agent)
             return _success(action, inspect_monitor_execution(self.agent, repository, job_id,
                 actor=resolve_host_actor(self.agent, thread_id)))
-        if action == "get":
-            active_runs, run_errors = repository.active_runs_by_job()
-            job = _visible_jobs(self.agent, [repository.get_job(job_id)])[0]
-            detail = _with_monitor_detail(repository, job, _job_projection(
-                job, include_prompt=True, metadata_only=metadata_only,
-                active_run=active_runs.get(str(job["job_id"])),
-            ), include_history=True, metadata_only=metadata_only)
-            if not metadata_only:
-                _label_job_targets(detail)
-            return _success(
-                action,
-                {
-                    "job": detail,
-                    "load_error_codes": run_errors,
-                },
-            )
         if action == "history":
             statuses = _parse_history_statuses(params.get("status"))
             since = _parse_history_time_bound(params.get("since"), field_name="since")
@@ -980,23 +979,81 @@ def _optional_int(value: object) -> int | None:
         raise ScheduleValidationError("misfire_grace_seconds must be an integer") from exc
 
 
-# LLM: 与 skill_search 同一套打分（capability.router.rank_cards），名称、别名、描述参与；只读，只给最相关的几条。
-# 函数用途: 按一句话查询给本人可见的监控排序，只投影请求页。
-def _search_monitors(agent, repository, params: dict[str, object]) -> dict[str, object]:
+def _lookup_monitor(agent, repository, action, params, metadata_only):
+    job_id = str(params.get("job_id") or "").strip()
+    name = str(params.get("name") or "").strip()
+    query = str(params.get("query") or "").strip()
+    if action == "get" and job_id:
+        if name or query:
+            return _error("get 请只填 job_id 或 name，避免查到不同监控。", "TOOL_INVALID_ARGUMENTS",
+                          metadata_only=metadata_only)
+        visible = _visible_jobs(agent, [repository.get_job(job_id)])
+        if not visible:
+            return _error("目标监控不可见，已拒绝读取。", "SCHEDULER_NOT_AUTHORIZED", metadata_only=metadata_only)
+        job = visible[0]
+    else:
+        if not (name or query) or (name and query):
+            return _error("按全名传 name，按关键词用 search 传 query，二选一。get 也可只传 job_id。",
+                          "TOOL_INVALID_ARGUMENTS", metadata_only=metadata_only)
+        # 同名判断先于排名和分页。旧记录读不全时不能把未匹配说成不存在。
+        rows, errors = repository.list_jobs()
+        visible = _visible_jobs(agent, rows)
+        key = name or query
+        matches = [row for row in visible if row["name"] == key]
+        if action == "search" or len(matches) != 1 or errors:
+            payload = _monitor_matches(repository, params, matches, visible, errors, key,
+                                       fuzzy=action == "search" and not name, metadata_only=metadata_only)
+            return _success(action, payload)
+        job = matches[0]
+
+    active_runs, run_errors = repository.active_runs_by_job()
+    detail = _with_monitor_detail(repository, job, _job_projection(
+        job, include_prompt=True, metadata_only=metadata_only, active_run=active_runs.get(str(job["job_id"])),
+    ), include_history=True, metadata_only=metadata_only)
+    if not metadata_only:
+        _label_job_targets(detail)
+    return _success(action, {"found": True, "job": detail, "load_error_codes": run_errors})
+
+
+def _monitor_matches(repository, params, matches, visible, errors, key, *, fuzzy, metadata_only):
+    payload = {"found": bool(matches) if matches or not errors else None, "load_error_codes": errors}
+    if errors:
+        payload["message"] = "部分监控无法读取，未查全。请告知用户，稍后再查。"
+    elif not matches:
+        target = "该名称的" if metadata_only else f"名为「{key}」的"
+        payload["message"] = f"已查遍当前用户可见的全部监控，没有{target}监控。只查这个名字时请停止查询，直接告诉用户。"
+    elif len(matches) > 1:
+        payload["message"] = "有多个同名监控，请先确认目标，再按 job_id 查询。"
+    else:
+        payload["message"] = "已找到同名监控。查上次结果用 history，传该 job_id 和 limit=1。"
+
+    if fuzzy and not matches:
+        jobs, page = _search_monitors(repository, visible, key, params)
+        if page["total"]:
+            payload["message"] += "下列仅为关键词匹配。"
+            payload["match_kind"] = "keyword"
+    else:
+        rows, page = asset_page(matches, params)
+        fields = ("job_id", "alias", "status") if metadata_only else ("job_id", "alias", "name", "status")
+        jobs = [{field: row.get(field) for field in fields} for row in rows]
+        if matches:
+            payload["match_kind"] = "name"
+    return {**payload, **page, "jobs": jobs}
+
+
+def _search_monitors(repository, jobs, query, params):
     from ..capability.router import CapabilityCard, rank_cards
 
-    query = str(params.get("query")).strip()
-    jobs = _visible_jobs(agent, repository.list_jobs()[0])
     blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs], owner=repository.owner)
-    cards = {str(job["job_id"]): CapabilityCard(
+    cards = [CapabilityCard(
         id=str(job["job_id"]), kind="monitor", name=str(job.get("name") or job["job_id"]),
         description=description_view(blocks.get(str(job["job_id"])))["text"] or str(job.get("prompt") or "")[:400],
-        keywords=[str(job.get("alias") or "")]) for job in jobs}
+        keywords=[str(job.get("alias") or "")]) for job in jobs]
     status = {str(job["job_id"]): str(job.get("status") or "") for job in jobs}
-    hits, page = asset_page(rank_cards(query, cards.values()), params)
-    return {**page, "jobs": [{"job_id": hit.card.id, "alias": hit.card.keywords[0], "name": hit.card.name, "status": status[hit.card.id],
-             "description": hit.card.description[:200], "score": round(hit.score, 1)}
-            for hit in hits]}
+    hits, page = asset_page(rank_cards(query, cards), params)
+    return [{"job_id": hit.card.id, "alias": hit.card.keywords[0], "name": hit.card.name,
+             "status": status[hit.card.id], "description": hit.card.description[:200], "score": round(hit.score, 1)}
+            for hit in hits], page
 
 
 def _limit(params: dict[str, object]) -> int:

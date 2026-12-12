@@ -30,6 +30,33 @@ def monitor(owner):
         now=1000.0))[0]
 
 
+def test_monitor_name_search_is_conclusive_only_for_complete_reads(owner, monitor, monkeypatch):
+    job = monitor
+    missing = "absent-ledger"
+    for selector in (dict(action="search", query=missing), dict(action="search", name=missing),
+                     dict(action="get", name=missing)):
+        result = _read(owner, "schedule", **selector)
+        assert result["found"] is False and result["jobs"] == []
+        assert all(word in result["message"] for word in (missing, "可见", "全部", "没有", "停止", "用户"))
+    similar = _read(owner, "schedule", action="search", name="stock-watch-west")
+    assert similar["found"] is False and similar["jobs"] == []
+    related = _read(owner, "schedule", action="search", query="stock-watch-west")
+    assert related["found"] is False and related["match_kind"] == "keyword" and "仅为关键词匹配" in related["message"]
+    assert _read(owner, "schedule", action="get", name=job["name"])["job"]["job_id"] == job["job_id"]
+    duplicate = dict(job, job_id="job_duplicate")
+    monkeypatch.setattr(owner.scheduler_repository, "list_jobs", lambda: ([duplicate, job], []))
+    choices = _read(owner, "schedule", action="get", name=job["name"], limit=1, metadata_only=True)
+    assert choices["total"] == 2 and choices["has_more"] and "job" not in choices
+    assert not owner.tools.tools["schedule"].execute(
+        {"action": "get", "job_id": job["job_id"], "name": missing}).ok
+    assert "name" not in choices["jobs"][0] and "job_id" in choices["message"]
+    action = owner.tools.tools["schedule"].model_spec.input_schema["properties"]["action"]
+    assert all(key in action["description"] for key in action["enum"])
+    monkeypatch.setattr(owner.scheduler_repository, "list_jobs", lambda: ([job], ["SCHEDULER_JOB_INVALID"]))
+    result = _read(owner, "schedule", action="search", name=missing)
+    assert result["found"] is None and result["load_error_codes"] and "未查全" in result["message"]
+
+
 def test_lists_are_bounded_and_pageable(owner, monitor, monkeypatch):
     # 在真实 owner 的读取边界放大投影，专测分页，不作为存储或性能验收。
     size = 1024
