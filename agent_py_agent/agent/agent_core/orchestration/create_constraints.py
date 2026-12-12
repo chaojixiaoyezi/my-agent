@@ -19,7 +19,6 @@ from ...conversation.authority import (
     current_conversation_task_attributes,
 )
 from ...path_access_policy import (
-    UNINHERITABLE_ROOT_DIRS,
     inheritable_declared_work_roots,
 )
 from ...runtime_context import current_subagent_run_id
@@ -172,12 +171,6 @@ def _current_conversation_product_write_roots(agent: object) -> list[str]:
     if home is not None:
         return [str(home)]
     return []
-
-
-# LLM: 文件系统根级目录与"可继承工作根"判据收敛在 path_access_policy，本模块只做子代理视角的复用，
-#   不再自己维护第二份常量或第二套 parents 遍历。
-# 常量用途: 不得作为子代理第二层作用域自动继承的根级目录（唯一权威在 path_access_policy）。
-_UNINHERITABLE_ROOT_DIRS = UNINHERITABLE_ROOT_DIRS
 
 
 # LLM: 管理员 full-access 解除 owner 墙后，子代理仍只继承"父代理当时真正工作的那个目录及其子树"，

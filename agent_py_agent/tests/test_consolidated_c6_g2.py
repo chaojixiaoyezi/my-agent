@@ -23,7 +23,6 @@ import pytest
 from agent_py_agent.agent import startup_recovery as startup
 from agent_py_agent.agent.agent_core.orchestration.dispatch.mixin import (
     _dispatch_context_from_params,
-    _finalize_scoped_tasks,
 )
 from agent_py_agent.agent.agent_core.orchestration.dispatch.params import (
     DispatchParams,
@@ -32,6 +31,9 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch.params import (
 from agent_py_agent.agent.agent_core.orchestration.dispatch.refs import dispatch_scope_tasks
 from agent_py_agent.agent.agent_core.orchestration.dispatch.runner_batches import (
     execute_runner_jobs,
+)
+from agent_py_agent.agent.agent_core.orchestration.dispatch.runner_selection import (
+    scoped_runner_tasks,
 )
 from agent_py_agent.agent.agent_core.orchestration.dispatch.service import (
     make_capability_route_records,
@@ -2312,7 +2314,7 @@ def test_selected_dispatch_completion_and_cleanup_ignore_history(tmp_path, monke
     for name, call in {
         "completion": lambda: _delegated_work_facts(agent, _tool_loop_params(task_id="request")),
         "runner": lambda: execute_runner_jobs(agent, ctx, _batch()),
-        "finalize": lambda: _finalize_scoped_tasks(agent, DispatchParams(root_id="request")),
+        "scoped": lambda: scoped_runner_tasks(dispatch_scope_tasks(agent, ctx), ctx),
         "pending": lambda: update_pending_work_state(agent, ctx=ctx),
         "visible": lambda: [task.id for task in dispatch_scope_tasks(agent, limit=20)],
         "hint": lambda: _known_children_hint(agent),
@@ -2327,7 +2329,7 @@ def test_selected_dispatch_completion_and_cleanup_ignore_history(tmp_path, monke
         record_property(name + "_loads", len(reads))
         record_property(name + "_stats", len(stats))
     assert results["completion"]["total"] == 7
-    assert {task.id for task in results["finalize"]} == selected
+    assert {task.id for task in results["scoped"]} == selected
     assert set(results["visible"]) == set(results["cancel_selection"].run_ids) == selected
     assert results["pending"] is False
     assert results["runner"] == results["capability"] == [] and all(run_id in results["hint"] for run_id in selected)

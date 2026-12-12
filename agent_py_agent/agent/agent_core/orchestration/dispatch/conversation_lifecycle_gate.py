@@ -34,17 +34,6 @@ class ConversationLifecycleDecision:
     def should_cancel(self) -> bool:
         return self.action == CANCEL
 
-    @property
-    def parent_allows_children(self) -> bool:
-        return (
-            self.reason
-            in {
-                "unscoped",
-                "parent_execution_active",
-            }
-            or self.parent_status == THREAD_TASK_LINK_ACTIVE_STATUS
-        )
-
     def payload(self) -> dict[str, str]:
         return {key: str(value) for key, value in asdict(self).items() if str(value)}
 

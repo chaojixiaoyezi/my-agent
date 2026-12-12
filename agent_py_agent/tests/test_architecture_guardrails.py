@@ -237,10 +237,6 @@ NATURAL_LANGUAGE_FACT_SOURCE_FORBIDDEN_MARKERS = {
         "_NEGATED_WRITE_MARKERS",
         "_TARGET_LEFT_MARKERS",
     ],
-    "agent_py_agent/agent/agent_core/orchestration/dispatch/scope.py": [
-        "_CONCRETE_FILE_TARGET_RE",
-        "_is_active_concrete_worker_task",
-    ],
     "agent_py_agent/agent/agent_core/subagent/finalize_helpers.py": [
         "_structured_next_step_text",
         "_looks_like_tool_round_limit_text",
