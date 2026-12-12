@@ -2831,9 +2831,7 @@ def _natural_user_reply_step(
     input_verdict, response = reconcile_input_wait_reply(agent, params, response)
     if input_verdict == 'finish':
         return 'finish', response
-    if input_verdict == 'changed':
-        if retry_natural_user_reply(params, rejection_reason='input_state_changed'):
-            return 'retry', response
+    if input_verdict == 'stale':
         return 'finish', finish_natural_user_reply(params, response, accepted=False, rejection_reason='input_state_changed')
     if pending_natural_user_reply(params).get("kind") == "background_final_receipt":
         from .tool_loop.background_public_receipt import finish_background_receipt_repair
@@ -2852,6 +2850,9 @@ def _natural_user_reply_step(
         pending_natural_user_reply(params),
     )
     accepted = not rejection_reason
+    # 输入终态已按原输入 ID 限次。过期的合格草稿单独刷新，违约输出仍走原重试上限。
+    if accepted and input_verdict == 'changed':
+        return "retry", response
     if not accepted and retry_natural_user_reply(
         params,
         rejection_reason=rejection_reason,
