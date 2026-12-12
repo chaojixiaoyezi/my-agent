@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
@@ -30,7 +30,12 @@ from .daemon_control import (
     remove_pid_file_if_owned,
     write_targeted_gateway_stop_request,
 )
-from .daemon_metadata import _flocked_sidecar, build_process_identity, process_identity_is_live
+from .daemon_metadata import (
+    _flocked_sidecar,
+    _utc_now_iso,
+    build_process_identity,
+    process_identity_is_live,
+)
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 from .io import read_json_file_report, write_json_file_atomic
 from .paths import GatewayPaths, gateway_paths
@@ -988,13 +993,6 @@ def _finish_supervisor_run(supervisor, supervisor_pid_path: Path) -> None:
     supervisor._log_info("Supervisor stopped")
 
 
-# LLM: 仅生成状态投影时间，不作为进程身份或租约。
-# 函数用途: 返回UTC时区的ISO时间文本。
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-_read_adapter_state = read_adapter_state
 _read_adapter_state_report = read_adapter_state_report
 
 
@@ -1095,11 +1093,6 @@ class GatewaySupervisor:
     # 函数用途: 记录监护错误。
     def _log_error(self, msg: str) -> None:
         self._log("ERROR", msg)
-
-    # LLM: 兼容payload投影，完整健康判定仍检查report错误。
-    # 函数用途: 返回当前Gateway心跳字典。
-    def _read_gateway_heartbeat(self) -> dict | None:
-        return self._read_gateway_heartbeat_report().payload
 
     # LLM: 只沿已绑定Agent的规范路径读取，不创建第二配置权威。
     # 函数用途: 读取当前Gateway心跳及错误。
@@ -1308,24 +1301,3 @@ def stop_supervisor(paths: GatewayPaths, timeout: float = 10.0) -> bool:
 
     terminate_pid(pid)
     return wait_for_pid_exit(pid, timeout)
-
-
-# LLM: 仅保留旧路径投影接口，不据workspace授予角色或配置权威。
-# 函数用途: 返回规范候选列表中的首个工作目录。
-def _primary_workspace_root(raw_root: object, default: Path) -> Path:
-    return _workspace_roots(raw_root, default)[0]
-
-
-# LLM: 仅规范化并去重输入，不创建路径或解析业务配置。
-# 函数用途: 把单个或多个工作目录转换为稳定列表。
-def _workspace_roots(raw_root: object, default: Path) -> list[Path]:
-    if isinstance(raw_root, list):
-        values = raw_root or [default]
-    else:
-        values = [raw_root or default]
-    roots: list[Path] = []
-    for item in values:
-        path = Path(str(item or default)).expanduser().resolve()
-        if path not in roots:
-            roots.append(path)
-    return roots or [default.resolve()]

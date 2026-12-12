@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -17,29 +16,12 @@ from agent_py_agent.agent.conversation.store_io import (
 )
 from agent_py_agent.agent.gateway_parts.request_history import (
     _conversation_row_artifacts,
-    _gateway_message_matches_part,
     gateway_recent_artifacts,
 )
 
 _CONTEXT = "conversation.messages.read"
 _LIMITS = (1, 2, 3, 5, 8, 20, 80, 100, 200, 1000)
 _TEXT = "资料核对abc😀 中文xyz\u0085尾"
-
-
-@dataclass(frozen=True)
-class _DedupeFacts:
-    role: object
-    channel_message_id: object
-    metadata: dict
-
-
-def _dedupe_facts(row: object) -> _DedupeFacts:
-    metadata = getattr(row, "metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    return _DedupeFacts(
-        getattr(row, "role", ""), getattr(row, "channel_message_id", ""),
-        {key: metadata[key] for key in ("gateway_request_id", "assistant_part_id", "gateway_execution_attempt_id", "turn_end_reason") if key in metadata},
-    )
 
 
 # LLM: 生成确定性的账本行：正常/展示/解析失败/坏 JSON/非对象/空白/仅分隔符行，偶尔 CRLF 与大行；只写测试目录。
@@ -153,23 +135,6 @@ def test_recent_artifacts_match_original(tmp_path, seed):
         load_errors = []
         refs = gateway_recent_artifacts(SimpleNamespace(conversation_store=store), "thread-x", current, load_errors)
         assert (refs, load_errors) == _original_recent_artifacts(store, current)
-
-
-@pytest.mark.parametrize("seed", range(24))
-def test_dedupe_decision_matches_original_window(tmp_path, seed):
-    store, _path = _write(tmp_path, seed)
-    for limit in (100, 200):
-        rows, errors = store.messages.recent_report("thread-x", limit=limit)
-        facts, fact_errors = store.messages.recent_projection_report("thread-x", limit=limit, project=_dedupe_facts)
-        assert fact_errors == errors
-        for role, request_id, channel_message_id, part in (
-            ("assistant", "req-1", "", "final"), ("assistant", "req-2", "", "p1"), ("user", "req-5", "", ""),
-            ("user", "none", "c3", ""), ("user", "none", "", ""),
-        ):
-            kwargs = {"role": role, "request_id": request_id, "channel_message_id": channel_message_id,
-                      "assistant_part_id": part}
-            assert (any(_gateway_message_matches_part(fact, **kwargs) for fact in facts)
-                    == any(_gateway_message_matches_part(row, **kwargs) for row in rows))
 
 
 # LLM: 边界手工构造：多字节字符与 CRLF 恰好跨越 64KiB 块边界、LF 恰在块边界，另有窗口首行只能在文件头保留的情形。

@@ -18,7 +18,9 @@ from agent_py_agent.agent.conversation.compact_guard import (
     ConversationCompactError,
     is_compact_transient_provider_failure,
 )
-from agent_py_agent.agent.gateway_parts.model_profile_service import ModelProfileService
+from agent_py_agent.agent.gateway_parts.model_profile_service import (
+    execute_auxiliary_model_operation,
+)
 from agent_py_agent.agent.memory_store.curator_models import (
     CURATOR_MODEL_NOT_CONFIGURED,
     curator_failure_retry_seconds,
@@ -122,8 +124,7 @@ def test_auxiliary_model_live_toggle_without_restart(tmp_path: Path):
     assert "auxiliary_list" in AUXILIARY_MODEL_OPERATIONS
 
     # 2. Select auxiliary profile
-    service = ModelProfileService()
-    res_select = service.execute_auxiliary_model_operation(
+    res_select = execute_auxiliary_model_operation(
         fake_host, "auxiliary_select", {"profile_id": prof_id}
     )
     assert res_select.get("ok") is True
@@ -136,14 +137,14 @@ def test_auxiliary_model_live_toggle_without_restart(tmp_path: Path):
     assert prof_id in yaml_text
 
     # 3. List auxiliary profiles
-    res_list = service.execute_auxiliary_model_operation(
+    res_list = execute_auxiliary_model_operation(
         fake_host, "auxiliary_list", {}
     )
     assert res_list.get("ok") is True
     assert res_list.get("selected") == prof_id
 
     # 4. Turn auxiliary off
-    res_off = service.execute_auxiliary_model_operation(
+    res_off = execute_auxiliary_model_operation(
         fake_host, "auxiliary_off", {}
     )
     assert res_off.get("ok") is True

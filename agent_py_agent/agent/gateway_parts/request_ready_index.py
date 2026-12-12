@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..io.sqlite_connection import sqlite_error_details
+from ._due_waker_index import register_ordered_waker
 from .loop_health import segment_stage
 from .paths import GatewayPaths, gateway_paths_from_root
 from .recovery_pending_index import (
@@ -233,19 +234,7 @@ def coalesce_ready_notifications(inbox: Path):
 #   由派发侧目录戳唤醒与车道空载封顶兜底。
 # 函数用途: 登记一个本进程就绪索引脏行的唤醒钩子，返回注销函数（可重复调用）。
 def register_ready_dirty_waker(inbox: Path, waker: Callable[[], None]) -> Callable[[], None]:
-    key = str(Path(inbox))
-    with _DIRTY_WAKERS_LOCK:
-        _DIRTY_WAKERS[key] = (*_DIRTY_WAKERS.get(key, ()), waker)
-
-    def unregister() -> None:
-        with _DIRTY_WAKERS_LOCK:
-            remaining = tuple(item for item in _DIRTY_WAKERS.get(key, ()) if item is not waker)
-            if remaining:
-                _DIRTY_WAKERS[key] = remaining
-            else:
-                _DIRTY_WAKERS.pop(key, None)
-
-    return unregister
+    return register_ordered_waker(_DIRTY_WAKERS_LOCK, _DIRTY_WAKERS, str(Path(inbox)), waker)
 
 
 # 函数用途: 唤醒登记在该待派发目录上的就绪索引维护车道（没有登记时什么也不做）。

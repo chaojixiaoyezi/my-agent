@@ -246,7 +246,7 @@ def test_public_status_sends_only_numeric_model_inflight_facts(tmp_path):
         target = publisher.current.version + 2
         deadline = time.monotonic() + 10.0
         while publisher.current.version < target:
-            publisher.request_refresh()
+            publisher._wake.set()
             remaining = deadline - time.monotonic()
             assert remaining > 0, (
                 f"status_publisher 未在 10s 内发布到版本 {target}（当前 {publisher.current.version}）"

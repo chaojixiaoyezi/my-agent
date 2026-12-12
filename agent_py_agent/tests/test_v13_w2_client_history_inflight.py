@@ -16,7 +16,6 @@ from agent_py_agent.agent.gateway_parts.control_service import (
     GatewayControlScope,
     _scope_request_payload,
 )
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -27,6 +26,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_o
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import post, seed, snapshot
 
 
@@ -215,7 +215,7 @@ def test_helper_chunk_budget_can_only_return_confirmed_prefix(inflight_case):
     body = discover(case, max_chunk_scan_bytes=budget)
     assert body["stream_cursor"] == raw[:budget].count(b"\n")
     assert body["stream_cursor"] < 8
-    events, next_cursor = _read_public_progress_events(path, body["stream_cursor"])
+    events, next_cursor = public_progress(path, body["stream_cursor"])
     assert len(events) == 8 - body["stream_cursor"] and next_cursor == 8
     assert discover(case, max_chunk_scan_bytes=0)["stream_cursor"] == 0
 

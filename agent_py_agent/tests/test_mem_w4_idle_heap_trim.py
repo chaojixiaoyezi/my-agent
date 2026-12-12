@@ -77,38 +77,3 @@ def test_glibc_malloc_trim_lookup_on_this_platform():
         assert found is None
     else:
         assert found is None or callable(found)
-
-
-# LLM: 端到端经过 release_idle_owner_agents：释放 0 个时不 trim；释放 1 个时 trim 恰好一次且默认跳过显式 GC，返回值不变。
-# 函数用途: 核对回收入口只在确实逐出实例后触发堆归还。
-def test_release_idle_owner_agents_triggers_trim_only_after_eviction(monkeypatch):
-    from agent_py_agent.agent import owner_wake_discovery
-
-    probe = _Probe(monkeypatch)
-
-    class _Pool:
-        def __init__(self, candidates):
-            self.candidates = candidates
-
-        def idle_candidates(self, _seconds):
-            return list(self.candidates)
-
-        def evict_idle(self, *_args):
-            return True
-
-    class _Registry:
-        def discard_idle(self, *_args):
-            return True
-
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", lambda _home: False)
-    agent = types.SimpleNamespace(home_paths=types.SimpleNamespace(owner_home_dir="/nonexistent-owner-home"))
-    supervisor = types.SimpleNamespace(
-        _owner_pool=_Pool([]),
-        _base_agent=types.SimpleNamespace(config=types.SimpleNamespace(owner_agent_idle_seconds=60.0)),
-        _active_threads_for_owner=lambda _agent_id: 0, _curator_inflight={}, _registry=_Registry(), _owner_schedulers={},
-    )
-    assert owner_retention.release_idle_owner_agents(supervisor) == 0
-    assert (probe.gc_calls, probe.trim_args) == (0, [])
-    supervisor._owner_pool = _Pool([(("web", "user", "u1"), agent, 1.0)])
-    assert owner_retention.release_idle_owner_agents(supervisor) == 1
-    assert (probe.gc_calls, probe.trim_args) == (0, [0])

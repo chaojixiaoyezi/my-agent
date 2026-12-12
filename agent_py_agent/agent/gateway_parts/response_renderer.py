@@ -25,11 +25,9 @@ from ..conversation.user_visible_text import sanitize_user_visible_text
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .io import (
     GatewayJsonReadReport,
-    gateway_response_path,
     read_json_snapshot,
     validated_gateway_request_fingerprint,
 )
-from .paths import GatewayPaths
 from .request_errors import (
     gateway_client_error_message,
     gateway_model_response_error_projection,
@@ -267,51 +265,6 @@ def print_gateway_response(
     )
     print(f"\n[{status_line}]")
     return exit_code
-
-
-def read_gateway_response(paths: GatewayPaths, request_id: str) -> dict[str, Any]:
-    return read_gateway_response_file(
-        gateway_response_path(paths, request_id),
-        request_id=request_id,
-        context="gateway.response_renderer.response.read",
-    )
-
-
-def read_gateway_response_file(
-    response_path,
-    *,
-    request_id: str | None = None,
-    context: str = "gateway.response.read",
-) -> dict[str, Any]:
-    report = read_json_snapshot(response_path, context=context)
-    if report.load_error is not None:
-        return gateway_response_load_error_response(response_path, report.load_error, request_id=request_id)
-    return report.payload
-
-
-# LLM: 去重判定 = 完整文件代次指纹相同且这一代已离开粗 mtime 信任窗口。窗口内一律重读并当“变了”返回，
-#   否则同时间片的原子替换会被漏掉；调用方（CLI 轮询循环）对同内容重复只做覆盖，不会重复展示。
-# 函数用途: 未处理的响应文件刚建好或刚换过时读回结构化响应，其余情况返回空字典表示“这轮不用读”。
-def read_gateway_response_file_when_ready(
-    response_path,
-    *,
-    state: GatewayResponsePollState,
-    request_id: str | None = None,
-    context: str = "gateway.response.read",
-) -> dict[str, Any]:
-    path = Path(response_path)
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return {}
-    except OSError:
-        return read_gateway_response_file(path, request_id=request_id, context=context)
-
-    signature = cache_stat_signature(stat)
-    if state.stat_signature == signature and cache_entry_trustworthy(stat.st_mtime_ns):
-        return {}
-    state.stat_signature = signature
-    return read_gateway_response_file(path, request_id=request_id, context=context)
 
 
 # LLM: This is the shared canonical-envelope validator for HTTP, worker, CLI, TUI, and projectors.

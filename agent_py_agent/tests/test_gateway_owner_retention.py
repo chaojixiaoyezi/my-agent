@@ -1,7 +1,8 @@
 from types import SimpleNamespace
 
-from agent_py_agent.agent.gateway_parts.owner_retention import release_idle_owner_agents
+from agent_py_agent.agent.gateway_parts import owner_retention as retention
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, OwnerScopedAgentPool
+from agent_py_agent.agent.owner_wake_discovery import OwnerRetirementState
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
@@ -14,7 +15,7 @@ def _idle_owner(tmp_path, monkeypatch):
 
     clock = [100.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", lambda _home: False)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", lambda *_a, **_kw: OwnerRetirementState.SETTLED)
     config = AgentConfig(owner_agent_idle_seconds=60)
     pool = OwnerScopedAgentPool(config, tmp_path)
     pool._builder = lambda *_args: SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path))
@@ -31,9 +32,30 @@ def _idle_owner(tmp_path, monkeypatch):
     return supervisor, pool, owner, agent, clock
 
 
+def _retire_once(supervisor):
+    state = retention._OwnerRetireMaintenance(executor=None)
+    rows = retention._scan_owner_retirement(supervisor, state, 60, retention.time.monotonic())
+    candidates, _, _ = retention._verify_owner_retirement(rows, state.kept_until)
+    detached = {}
+    retention._detach_owner_retirement(supervisor, candidates, detached)
+    for pool, entries in detached.items():
+        pool.close_idle(entries)
+    return sum(map(len, detached.values()))
+
+
+def retire_unpinned_managed(pool):
+    detached = []
+    for _ in range(pool.idle_scan_count()):
+        _, candidate = pool.scan_idle(retention.time.monotonic())
+        if candidate is not None and (entry := pool.detach_idle(*candidate)) is not None:
+            detached.append(entry)
+    pool.close_idle(detached)
+    return [entry.agent for entry in detached]
+
+
 def test_idle_agent_releases_and_new_message_rebuilds(tmp_path, monkeypatch):
     supervisor, pool, owner, agent, _ = _idle_owner(tmp_path, monkeypatch)
-    assert release_idle_owner_agents(supervisor) == 1
+    assert _retire_once(supervisor) == 1
     assert pool.active_count() == 0 and supervisor._registry.snapshot() == []
     assert not supervisor._owner_schedulers
     assert pool.get(owner) is not agent
@@ -44,9 +66,9 @@ def test_inflight_lease_and_durable_work_protect_idle_agent(tmp_path, monkeypatc
 
     supervisor, pool, owner, agent, _ = _idle_owner(tmp_path, monkeypatch)
     with pool.pin(agent, touch=False):
-        assert release_idle_owner_agents(supervisor) == 0
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", lambda _home: True)
-    assert release_idle_owner_agents(supervisor) == 0
+        assert _retire_once(supervisor) == 0
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", lambda *_a, **_kw: OwnerRetirementState.PRESENT)
+    assert _retire_once(supervisor) == 0
     assert pool.peek(owner) is agent
 
 
@@ -56,9 +78,9 @@ def test_polling_does_not_extend_idle_but_new_message_does(tmp_path, monkeypatch
     assert pool.get(owner, touch=False) is agent
     assert len(pool.idle_candidates(60)) == 1
     pool.get(owner)
-    assert release_idle_owner_agents(supervisor) == 0
+    assert _retire_once(supervisor) == 0
     clock[0] += 61
-    assert release_idle_owner_agents(supervisor) == 1
+    assert _retire_once(supervisor) == 1
 
 
 def test_concurrent_get_cannot_be_evicted_by_stale_observation(tmp_path, monkeypatch):
@@ -66,14 +88,14 @@ def test_concurrent_get_cannot_be_evicted_by_stale_observation(tmp_path, monkeyp
 
     supervisor, pool, owner, agent, clock = _idle_owner(tmp_path, monkeypatch)
 
-    def check(_home):
+    def check(_home, **_kwargs):
         clock[0] += 1
         supervisor._registry.record(owner)
         pool.get(owner)
-        return False
+        return OwnerRetirementState.SETTLED
 
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", check)
-    assert release_idle_owner_agents(supervisor) == 0
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", check)
+    assert _retire_once(supervisor) == 0
     assert pool.peek(owner) is agent and supervisor._registry.snapshot() == [owner]
 
 

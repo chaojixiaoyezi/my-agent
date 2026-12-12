@@ -161,6 +161,10 @@ def _get(root, handler):
 
 
 def _update(root, handler):
+    return _mutate_policy(root, handler, service.update_owner_network)
+
+
+def _mutate_policy(root, handler, update):
     from .io import gateway_request_remaining_seconds
 
     _query(handler, set())
@@ -169,7 +173,7 @@ def _update(root, handler):
         raise _deny()
     remaining = gateway_request_remaining_seconds()
     deadline = None if remaining is None else time.monotonic() + remaining
-    return service.update_owner_network(root, data, actor_owner_id="local/main", deadline_s=deadline)
+    return update(root, data, actor_owner_id="local/main", deadline_s=deadline)
 
 
 # LLM: 与逐 owner 修改同一授权门（_dispatch 先 _authorize 后读参数）；默认模板 GET 不收任何查询参数。
@@ -182,15 +186,7 @@ def _defaults_get(root, handler):
 # LLM: 带委托范围的请求一律按非完整管理员拒绝；截止时间沿当前 Gateway 请求剩余时限，锁等待不越过请求寿命。
 # 函数用途: 以修订号 CAS 修改新 owner 网络默认模板。
 def _defaults_update(root, handler):
-    from .io import gateway_request_remaining_seconds
-
-    _query(handler, set())
-    data = _json_body(handler)
-    if isinstance(data, dict) and "delegated_scope" in data:
-        raise _deny()
-    remaining = gateway_request_remaining_seconds()
-    deadline = None if remaining is None else time.monotonic() + remaining
-    return service.update_network_defaults(root, data, actor_owner_id="local/main", deadline_s=deadline)
+    return _mutate_policy(root, handler, service.update_network_defaults)
 
 
 def _audit(root, handler):

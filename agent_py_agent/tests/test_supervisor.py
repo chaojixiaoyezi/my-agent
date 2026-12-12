@@ -168,7 +168,7 @@ def test_read_gateway_heartbeat_nonexistent(supervisor_instance):
     supervisor_instance._paths = MagicMock()
     supervisor_instance._paths.heartbeat = Path("/nonexistent/heartbeat.json")
 
-    result = supervisor_instance._read_gateway_heartbeat()
+    result = supervisor_instance._read_gateway_heartbeat_report().payload
     assert result is None
 
 
@@ -186,7 +186,7 @@ def test_read_gateway_heartbeat_valid(supervisor_instance, tmp_path):
     supervisor_instance._agent = MagicMock()
     supervisor_instance._paths = mock_paths
 
-    result = supervisor_instance._read_gateway_heartbeat()
+    result = supervisor_instance._read_gateway_heartbeat_report().payload
     assert result is not None
     assert result["status"] == "alive"
 
@@ -200,7 +200,7 @@ def test_read_gateway_heartbeat_invalid_json(supervisor_instance, tmp_path):
     mock_paths.heartbeat = heartbeat_file
     supervisor_instance._paths = mock_paths
 
-    result = supervisor_instance._read_gateway_heartbeat()
+    result = supervisor_instance._read_gateway_heartbeat_report().payload
     assert result is None
 
 
@@ -456,7 +456,7 @@ def test_read_gateway_heartbeat_permission_error(supervisor_instance, tmp_path):
 
     # 模拟读取时权限错误 - 通过 mock json.loads 让 read_text 返回空
     with patch("pathlib.Path.read_text", side_effect=PermissionError):
-        result = supervisor_instance._read_gateway_heartbeat()
+        result = supervisor_instance._read_gateway_heartbeat_report().payload
     assert result is None
 
 
@@ -466,14 +466,6 @@ def test_write_pid_record_creates_directory(tmp_path):
     pid_path = tmp_path / "subdir" / "gateway.pid"
     dc.write_pid_record(pid_path)
     assert pid_path.exists()
-
-
-def test_write_pid_file(tmp_path):
-    """测试写入纯文本 PID 文件。"""
-    from agent_py_agent.agent.gateway_parts import daemon_control as dc
-    pid_path = tmp_path / "plain.pid"
-    dc.write_pid_file(pid_path, 54321)
-    assert pid_path.read_text(encoding="utf-8") == "54321"
 
 
 # LLM: 真文件固定UTF-8，POSIX诊断能力仅在夹具补齐；信号/等待均替身，保留真实kill_pid供缺信号回归复用，不操作真实Gateway。

@@ -77,12 +77,6 @@ def capture_gateway_input_context(base_agent, scope) -> tuple[dict | None, dict 
     return dispatch, space
 
 
-def capture_im_dispatch(base_agent, scope) -> dict | None:
-    if base_agent is None or supports_transcript_delivery(scope.channel):
-        return None
-    return capture_gateway_input_context(base_agent, scope)[0]
-
-
 # LLM: 只接受宿主已解析且与完整规范 home 一致的 owner；配置只缩小能力，不签权。capability 来源必须显式沿原构造 root/准确覆盖路径，不从 owner home 推断。
 # 函数用途: 冷 Gateway 无需构造 Agent 或 Store 即可冻结原 host_im_dispatch.v1 字段；调用方仍负责租约、来源和实际配置解析。
 def capture_gateway_input_context_for_owner(
@@ -107,16 +101,6 @@ def capture_gateway_input_context_for_owner(
     )
 
     return dispatch, space
-
-
-def capture_im_dispatch_for_owner(
-    *, home_paths: MyAgentHomePaths, config: AgentConfig, scope: GatewayControlScope,
-    capability_root: str | Path, capability_config_path: str | Path | None = None,
-) -> dict | None:
-    if supports_transcript_delivery(scope.channel):
-        return None
-    return capture_gateway_input_context_for_owner(home_paths=home_paths, config=config, scope=scope,
-        capability_root=capability_root, capability_config_path=capability_config_path)[0]
 
 
 # LLM: 不能从模型、role、原始 channel 或配置补造 owner；完整路径集合必须匹配纯规范工厂，避免只比较显示 ID 后读到别人的策略。

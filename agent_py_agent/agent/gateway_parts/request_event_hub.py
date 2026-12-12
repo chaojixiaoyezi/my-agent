@@ -420,14 +420,6 @@ class RequestEventHub:
             state = self._topics.get(key)
             return not self._closed and state is not None and bool(state.subscribers)
 
-    def topic_mark(self, topic) -> tuple[object | None, int]:
-        """只读主题代次和提交序号，用于发现驱逐后重建。"""
-        key = _topic_key(topic)
-        with self._scope_lock(key):
-            with self._lock:
-                state = self._topics.get(key)
-                return state, (state.last_seq if state is not None else 0)
-
     # LLM: Return a persistent, independently closeable subscription-backed view.
     # 函数用途: 为传输层创建可长期等待并主动唤醒的信号视图。
     def signal(self, topic) -> SignalView:

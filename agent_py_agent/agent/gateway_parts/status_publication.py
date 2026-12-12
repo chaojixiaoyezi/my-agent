@@ -116,9 +116,6 @@ class GatewayStatusPublisher:
             if self._thread is None and not self._closing.is_set():
                 self._thread = start_gateway_loop_thread("gateway-status-publisher", self._run)
 
-    def request_refresh(self):
-        self._wake.set()
-
     def watch_refresh(self, subscribe):
         """后台采样等待的单个源通知只对当前采样有效。"""
         token = object()

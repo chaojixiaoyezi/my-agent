@@ -9,6 +9,7 @@ from typing import Any
 
 from ..common.json_io import read_json_object_report
 from .daemon_control import get_running_pid_report
+from .daemon_metadata import _utc_now_iso
 from .io import read_json_file_report
 from .paths import gateway_paths
 from .process_control import is_pid_alive
@@ -121,12 +122,6 @@ def _health_payload(state: str, checked_at: str, error_code: str = "") -> dict[s
         "checked_at": checked_at,
         "error_code": error_code,
     }
-
-
-# LLM: 跨进程时间统一 UTC ISO，便于测试与运行时 freshness 判断。
-# 函数用途: 返回当前 UTC 时间。
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 # LLM: /status 用的适配器进程事实：存活只信 adapter.pid 记录对应的进程是否真活着（含启动指纹防 PID 复用），

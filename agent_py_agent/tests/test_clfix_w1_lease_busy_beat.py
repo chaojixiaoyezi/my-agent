@@ -48,7 +48,7 @@ def test_busy_beats_keep_heartbeat_alive_and_refresh_after_release(tmp_path, mon
 
     monkeypatch.setattr(lease_service, "refresh_processing_lease_report", flaky)
     context = _context(request_path, "req-busy")
-    thread = threading.Thread(target=lease_service._run_heartbeat_loop_body, args=(context,), daemon=True)
+    thread = lease_service._LeaseHeartbeat(context)
     thread.start()
     try:
         deadline = threading.Event()
@@ -70,16 +70,16 @@ def test_real_turn_lock_contention_reports_busy(tmp_path):
         report = lease_service.refresh_processing_lease_report(
             request_path, request_id="req-lock", worker_id="w-1", execution_attempt_id="att-1", lease_epoch=1,
         )
-        counted = lease_service._refresh_or_count_failure(request_path, "req-lock", "w-1", "att-1", 1, 2)
+        counted = lease_service._refresh_outcome(request_path, "req-lock", "w-1", "att-1", 1, 2)
     assert (report.ok, report.busy, report.load_error) == (False, True, None)
-    assert counted == (True, 2)
+    assert counted == (lease_service.LeaseRefreshOutcome.UNKNOWN, 2)
     assert read_json_file(request_path)["lease_heartbeat_at"] == 1.0
 
 
 def test_attempt_mismatch_still_stops_on_next_beat(tmp_path):
     request_path = _processing_request(tmp_path, "req-moved", attempt="att-2")
     context = _context(request_path, "req-moved", attempt="att-1")
-    thread = threading.Thread(target=lease_service._run_heartbeat_loop_body, args=(context,), daemon=True)
+    thread = lease_service._LeaseHeartbeat(context)
     thread.start()
     thread.join(timeout=2)
     assert not thread.is_alive()
@@ -95,7 +95,7 @@ def test_load_errors_stop_after_three_with_one_audit(tmp_path, monkeypatch):
         lambda *a, **k: lease_service.LeaseRefreshReport(False, {"context": "x", "path": "p", "message": "m"}),
     )
     context = _context(request_path, "req-bad")
-    thread = threading.Thread(target=lease_service._run_heartbeat_loop_body, args=(context,), daemon=True)
+    thread = lease_service._LeaseHeartbeat(context)
     thread.start()
     thread.join(timeout=2)
     assert not thread.is_alive()

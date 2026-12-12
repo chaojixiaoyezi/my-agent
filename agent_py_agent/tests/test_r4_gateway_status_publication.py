@@ -34,7 +34,7 @@ def publication():
     entered.get(timeout=5)
 
     def publish(value):
-        publisher.request_refresh()
+        publisher._wake.set()
         samples.put(value)
         entered.get(timeout=5)
         return publisher.current
@@ -213,7 +213,7 @@ def test_concurrent_status_clients_read_one_frame_while_state_writer_holds_lock(
         wait_status_wire(read, lambda reply: reply[1]["status"] == "starting", server.status_publisher)
         with locked_json_path(state):
             monkeypatch.setattr(http_handlers, "_read_state_report", read_after_writer)
-            server.status_publisher.request_refresh()
+            server.status_publisher._wake.set()
             assert entered.wait(5)
             state.write_text('{"status":"running"}')
             code, frozen = read()
@@ -297,7 +297,7 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
         return job
 
     def tick():
-        publisher.request_refresh()
+        publisher._wake.set()
         wakes.get(timeout=5)
 
     def wait_parked():

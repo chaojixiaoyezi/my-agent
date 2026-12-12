@@ -8,13 +8,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.runtime_status import (
-    WriteRuntimeStatusParams,
-    read_runtime_status,
-    read_runtime_status_report,
-    write_runtime_status,
-)
-
 
 def _gateway_paths(tmp_path: Path):
     from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
@@ -38,7 +31,7 @@ def _gateway_paths(tmp_path: Path):
 
 def test_render_gateway_status_reports_bad_state_and_heartbeat(tmp_path: Path):
     """CLI status should not hide corrupted gateway state files."""
-    from agent_py_agent.agent.gateway_parts.queue_service import render_gateway_status
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_gateway_status
 
     paths = _gateway_paths(tmp_path)
     paths.root.mkdir(parents=True)
@@ -56,7 +49,7 @@ def test_render_gateway_status_reports_bad_state_and_heartbeat(tmp_path: Path):
 
 def test_render_gateway_status_reports_bad_pid_record(tmp_path: Path):
     """CLI status should show corrupted PID records instead of only stopped."""
-    from agent_py_agent.agent.gateway_parts.queue_service import render_gateway_status
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_gateway_status
 
     paths = _gateway_paths(tmp_path)
     paths.root.mkdir(parents=True)
@@ -72,7 +65,7 @@ def test_render_gateway_status_reports_bad_pid_record(tmp_path: Path):
 def test_render_gateway_status_reports_processing_request_facts(tmp_path: Path, monkeypatch):
     """CLI status should show who owns an active gateway request."""
     from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
-    from agent_py_agent.agent.gateway_parts.queue_service import render_gateway_status
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_gateway_status
 
     paths = _gateway_paths(tmp_path)
     paths.processing.mkdir(parents=True)
@@ -110,7 +103,7 @@ def test_render_gateway_status_reports_processing_request_facts(tmp_path: Path, 
 
 def test_render_gateway_status_reports_bad_processing_record(tmp_path: Path):
     """CLI status should expose corrupted processing request records."""
-    from agent_py_agent.agent.gateway_parts.queue_service import render_gateway_status
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_gateway_status
 
     paths = _gateway_paths(tmp_path)
     paths.processing.mkdir(parents=True)
@@ -146,7 +139,7 @@ def test_wait_for_gateway_running_honors_monotonic_deadline(monkeypatch, tmp_pat
 
 def test_render_gateway_status_reports_unidentified_stale_attempts_only_when_present(tmp_path: Path):
     """gateway status 只在 state.json 计数大于 0 时提醒无身份悬挂运行轮，不查库、不结清。"""
-    from agent_py_agent.agent.gateway_parts.queue_service import render_gateway_status
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_gateway_status
 
     paths = _gateway_paths(tmp_path)
     paths.root.mkdir(parents=True)
@@ -157,27 +150,3 @@ def test_render_gateway_status_reports_unidentified_stale_attempts_only_when_pre
 
     paths.state.write_text(json.dumps({"status": "stopped", "unidentified_stale_attempts": 0}), encoding="utf-8")
     assert not any("unidentified_stale_attempts" in line for line in render_gateway_status(agent, paths))
-
-
-def test_read_runtime_status_report_exposes_bad_json(tmp_path: Path) -> None:
-    status_path = tmp_path / "status.json"
-    status_path.write_text("{bad json", encoding="utf-8")
-
-    report = read_runtime_status_report(status_path)
-
-    assert report.payload is None
-    assert report.load_error is not None
-    assert report.load_error["context"] == "gateway.runtime_status.read"
-    assert read_runtime_status(status_path) is None
-
-
-def test_write_runtime_status_preserves_previous_load_error(tmp_path: Path) -> None:
-    status_path = tmp_path / "status.json"
-    status_path.write_text("{bad json", encoding="utf-8")
-
-    write_runtime_status(WriteRuntimeStatusParams(status_path=status_path, gateway_state="running"))
-
-    status = read_runtime_status(status_path)
-    assert status is not None
-    assert status["gateway_state"] == "running"
-    assert status["previous_status_load_error"]["context"] == "gateway.runtime_status.read"

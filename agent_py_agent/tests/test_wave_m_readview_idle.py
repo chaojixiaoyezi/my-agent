@@ -20,6 +20,7 @@ from agent_py_agent.agent.gateway_parts.conversation_status_view import (
 from agent_py_agent.agent.gateway_parts.read_views import ReadView
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.gateway_projections import publish_inline
 
 
 @pytest.fixture(params=[
@@ -181,8 +182,8 @@ def test_scope_capacity_keeps_pending_exports_writes_and_subscribers(view_key, t
     first, _ = view.read(dirty_key, build, owner=owner, first_wait_seconds=5)
     assert first is not None and dirty_key in view._dirty
     view.submit_owner_read(owner, lambda: None).result(timeout=5)
-    assert view.publish_inline(watched_key, build) is not None
-    assert view.publish_inline(written_key, build) is not None
+    assert publish_inline(view, watched_key, build) is not None
+    assert publish_inline(view, written_key, build) is not None
     watch = _StatusWatch(watched_key, view._scopes[watched_key], view, float("inf"), 0)
     watch.start(lambda _: None)
     view.note_scope_write(written_key, owner=owner, reference="accepted")

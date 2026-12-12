@@ -174,24 +174,6 @@ def _view(record):
     return validate_object(data, standalone_schema({'$ref': '#/$defs/ArtifactView'}))
 
 
-def business_upload_artifact(artifact_id, context, services):
-    """在已声明的原上传主账准确查ID；空只证明此来源无记录，不证明其它产物来源为空。"""
-    if not isinstance(artifact_id, str) or not re.fullmatch(r'artifact-[0-9a-f]{40}', artifact_id):
-        raise HostAPIError('INVALID_SCHEMA', 400)
-    if (type(context) is not BusinessCallContext or context.owner_id != services.owner_id
-            or Path(context.host.home_paths.owner_home_dir).resolve() != services.owner_home.resolve()):
-        raise HostAPIError('RESOURCE_NOT_FOUND', 404)
-    context.check('artifacts.get', {'owner_id': services.owner_id, 'artifact_id': artifact_id})
-    record = lookup_business_upload(services.owner_home, artifact_id).record
-    if record is None:
-        return None
-    if record.source != 'business_upload' or record.metadata.get('owner_id') != services.owner_id:
-        raise HostAPIError('HOST_NOT_READY', 503, message=(
-            '该ID在业务媒体原主账已有其它来源或归属不符的记录；请核对原记录，不能按缺失覆盖。'))
-    _check(context, services, record.metadata.get('space_id'), record.task_id or None)
-    return _view(record)
-
-
 def _mime(data):
     for prefix, mime in ((b'\x89PNG\r\n\x1a\n', 'image/png'), (b'\xff\xd8\xff', 'image/jpeg'),
                          (b'GIF8', 'image/gif'), (b'%PDF-', 'application/pdf')):

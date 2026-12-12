@@ -293,23 +293,6 @@ class ManagedOwnerPool:
             return {"cached": len(self._entries), "building": len(self._building),
                     "pinned": sum(1 for entry in self._by_agent.values() if entry.pins)}
 
-    # LLM: 只回收超过空闲期且无人租用的实例；busy由调用方原在途事实判断，关闭在池锁外。
-    # 函数用途: 释放空闲受管实例及其共享容量。
-    def release_idle(self, seconds: float, *, busy=None) -> list:
-        cutoff = time.monotonic() - seconds
-        with self._lock:
-            candidates = [(key, entry, entry.used_at) for key, entry in self._entries.items()
-                          if not entry.pins and entry.used_at <= cutoff]
-        released = []
-        for key, entry, used_at in candidates:
-            if callable(busy) and busy(entry.agent):
-                continue
-            detached = self.detach_idle(key, entry, used_at)
-            if detached is not None:
-                released.append(detached)
-        self.close_idle(released)
-        return [entry.agent for entry in released]
-
     def idle_scan_count(self) -> int:
         if not self._lock.acquire(blocking=False):
             return 0

@@ -28,7 +28,6 @@ from agent_py_agent.agent.gateway_parts.control_service import (
     GatewayControlScope,
     execute_gateway_conversation_control,
 )
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_context import (
     GatewayConversationLoadRequest,
@@ -38,6 +37,7 @@ from agent_py_agent.agent.gateway_parts.request_execution import _handle_gateway
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests._gateway_history_helpers import context_history
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
 
@@ -143,7 +143,7 @@ def test_progress_chunk_respects_on_and_full_levels(tmp_path) -> None:
     rows = [row for row in rows if "progress" in row]
     assert "output" not in rows[0]["progress"]
     assert rows[1]["progress"]["output"] == "secret result"
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
     assert cursor == 4
     events = [item for item in events if item.get("kind") != "process_settings"]
     assert [item["level"] for item in events] == ["on", "full"]
@@ -160,7 +160,7 @@ def test_public_progress_skips_turn_resumed_boundary_and_advances_cursor(tmp_pat
     writer.write_progress({"tool": "run_command", "status": "完成"}, "legacy")
     writer.close()
 
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
 
     assert cursor == 4
     assert events.pop(0) == {"kind": "process_settings", "verbose_level": "on"}
@@ -362,7 +362,7 @@ def test_first_real_model_segment_becomes_sanitized_commentary_at_tool_boundary(
 
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     commentary = [row for row in rows if row.get("kind") == "assistant_commentary"]
-    events, cursor = _read_public_progress_events(path, 0)
+    events, cursor = public_progress(path, 0)
 
     from datetime import datetime
 

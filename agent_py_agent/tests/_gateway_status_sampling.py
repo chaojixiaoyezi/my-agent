@@ -36,7 +36,7 @@ def running_status_reader(handler, server):
     )
     publisher.start()
     try:
-        yield publisher.request_refresh, lambda: _read(handler, server, publisher)
+        yield publisher._wake.set, lambda: _read(handler, server, publisher)
     finally:
         publisher.stop()
         publisher.join(5)
@@ -46,7 +46,7 @@ def running_status_reader(handler, server):
 def wait_status_wire(read, predicate, publisher, deadline=5):
     """真实写入后的第一张异步快照由原发布者生成，轮询者只读原 HTTP。"""
     until = time.monotonic() + deadline
-    publisher.request_refresh()
+    publisher._wake.set()
     while True:
         result = read()
         if predicate(result):

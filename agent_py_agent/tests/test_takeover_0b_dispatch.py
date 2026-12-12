@@ -19,6 +19,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests import test_opus60_0b_admission as fixtures
+from agent_py_agent.tests.gateway_pending_samples import pending_samples
 from agent_py_agent.tests.test_opus60_0b_admission import (
     _ask,
     _dispatch,
@@ -108,7 +109,7 @@ def test_due_recovery_keeps_age_across_requeue(monkeypatch, tmp_path, clock):
     _enqueue(paths, _ask("B", clock.now, owner="owner-b"))
 
     def order():
-        requests = rw._iter_pending_requests(paths)
+        requests = pending_samples(paths)
         return [request.path.stem for request in rw._fair_dispatch_order(requests, {}, clock.now)]
 
     assert order() == ["B", "A"]
@@ -127,7 +128,7 @@ def test_recovery_waiting_for_another_pin_cannot_spend_its_owners_share(tmp_path
     for payload in (blocked, eligible, fresh):
         _enqueue(paths, payload)
     order = rw._fair_dispatch_order(
-        rw._iter_pending_requests(paths),
+        pending_samples(paths),
         {rw.request_conversation_key(blocked): rw.ConversationPin("holder")},
         now,
     )

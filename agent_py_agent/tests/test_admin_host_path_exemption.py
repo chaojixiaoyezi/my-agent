@@ -26,6 +26,7 @@ from agent_py_agent.agent.gateway_parts.stream_writer import (
     request_stream_permission,
 )
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
 PATH_TEXT = "${APP_ROOT}/Antigravity.app/Contents/MacOS/Antigravity"
@@ -103,7 +104,7 @@ def test_writer_and_progress_matrix(tmp_path, channel, admin, chat_type, full):
         assert expected in text, (kind, rows)
         assert channels.HOST_PATH_REDACTION_NOTE not in text
         assert (PATH_TEXT in text) is full
-    events, _ = http_handlers._read_public_progress_events(path, 0, channel=channel,
+    events, _ = public_progress(path, 0, channel=channel,
         include=frozenset({"assistant_text_delta"}), preserve_host_paths=_visible(channel, admin, chat_type))
     for kind in ("assistant_text_delta", "assistant_commentary"):
         text = "".join(row.get("text", "") for row in events if row["kind"] == kind)

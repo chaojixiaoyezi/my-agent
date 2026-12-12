@@ -57,7 +57,6 @@ from agent_py_agent.agent.gateway_parts import (
 from agent_py_agent.agent.gateway_parts.client_credentials import gateway_client_credentials
 from agent_py_agent.agent.gateway_parts.http_handlers import (
     _public_result,
-    _read_public_progress_events,
 )
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
 from agent_py_agent.agent.gateway_parts.request_history import GatewayAssistantTurn
@@ -65,6 +64,7 @@ from agent_py_agent.agent.gateway_parts.stream_writer import write_host_notice_e
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.cli.chat_parts.tui_block_renderer import TuiRenderContext, _render_block
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime, TuiTurnEventAdapter
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.test_gateway_foreground_transcript import _foreground
 from agent_py_agent.tests.test_reasoning_probe import _DEEPSEEK, _Wire
 from agent_py_agent.tests.test_reasoning_probe import _agent as _probe_agent
@@ -239,7 +239,7 @@ def test_progress_does_not_forward_notices_and_im_puts_them_before_the_body(tmp_
     chunk = tmp_path / "req.chunks.jsonl"
     chunk.write_text(json.dumps({"kind": "host_notice", "notice": HostNotice("n1", "p", "c", _TEXT).to_dict()}) + "\n",
                      encoding="utf-8")
-    assert _read_public_progress_events(chunk, 0) == ([], 1)  # /progress 不转发，飞书只从最终回复拿
+    assert public_progress(chunk, 0) == ([], 1)  # /progress 不转发，飞书只从最终回复拿
     body = {"ok": True, "response": "模型回复", "channel_delivery": {"host_notices": [HostNotice("n1", "p", "c", _TEXT).to_dict()]}}
     assert _reply_text_with_host_notices(body) == f"【提示】{_TEXT}\n\n模型回复"
     assert _reply_text_with_host_notices({"ok": True, "response": "模型回复"}) == "模型回复"

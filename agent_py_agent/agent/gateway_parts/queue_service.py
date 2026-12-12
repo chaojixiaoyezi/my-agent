@@ -34,24 +34,14 @@ from .io import (
     release_moved_lock_sidecar,
     write_json_file_atomic,
 )
-from .lease_service import is_heartbeat_alive_for_request as is_heartbeat_alive_for_request
 from .logging import GatewayIndexPayloadOptions, _index_gateway_payload
 from .paths import GatewayPaths, gateway_paths
 from .recovery import (
-    _gateway_request_attempts,
+    gateway_request_attempts,
     terminalize_gateway_request_file,
 )
 from .request_ready_index import move_pending_request, payload_provider_backoff_fields
 from .standalone_sources import require_standalone_request
-from .status_rendering import (
-    gateway_running as gateway_running,
-)
-from .status_rendering import (
-    render_gateway_status as render_gateway_status,
-)
-from .status_rendering import (
-    wait_for_gateway_running as wait_for_gateway_running,
-)
 
 _CLAIM_MODES = frozenset({"queue_worker", "inline_direct"})
 _PLUGIN_INLINE_EXECUTION_KINDS = frozenset({"tool", "script", "workflow", "workflow_resume"})
@@ -571,7 +561,7 @@ def _gateway_claim_payload(paths: GatewayPaths, payload: dict, processing_path: 
             "id": processing_path.stem,
             "status": "processing",
             "turn_phase": "open",
-            "attempts": _gateway_request_attempts(claimed) + 1,
+            "attempts": gateway_request_attempts(claimed) + 1,
             "lease_owner": claim_id,
             "lease_started_at": now,
             "lease_heartbeat_at": now,

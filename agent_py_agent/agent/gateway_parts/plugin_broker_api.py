@@ -365,11 +365,3 @@ def _query_telemetry(home, owner_id, action, payload):
         from ..plugin_host_broker_topics import tool_and_script_stats
         return tool_and_script_stats(ledger, payload)
     return ledger.query_tool_calls(**payload)
-
-
-# LLM: 这是内部可信 Gateway 入口，不是请求体直接反序列化入口；保留任务指定六参数签名。
-# 函数用途: 为单次请求创建固定 owner 的 Broker 并返回脱敏信封。
-def dispatch_plugin_broker_request(owner_home, *, owner_id, is_admin=False,
-                                   action, payload=None, tool_Invoker=None):
-    return PluginBrokerService(owner_home, owner_id=owner_id, is_admin=is_admin,
-                               tool_invoker=tool_Invoker).dispatch(action, payload)

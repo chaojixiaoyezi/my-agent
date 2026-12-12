@@ -9,7 +9,7 @@ import pytest
 
 from agent_py_agent.agent.conversation.message_stream import NoticeDisplayCapabilities
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.gateway_parts import http_handlers, idle_notice_page
+from agent_py_agent.agent.gateway_parts import idle_notice_page
 
 
 @pytest.fixture
@@ -73,7 +73,7 @@ def test_disabled_or_hubless_keeps_full_response_reader_per_request(setup):
         full_reads.append(kwargs)
         return setup.read()
     for _ in range(2):
-        assert http_handlers._read_client_notices_with_wait(reader, setup.agent, hub=None, after=0) == ([], 0, True)
+        assert reader(setup.agent, after=0) == ([], 0, True)
     assert len(full_reads) == 2 and len(setup.calls) == 3
 
 

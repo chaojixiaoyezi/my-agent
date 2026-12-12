@@ -20,10 +20,8 @@ def homes(tmp_path):
 # LLM: 参数只代表测试已认证身份，请求体不能修改它。
 # 函数用途: 以 Alice 的宿主身份调用公开 Broker。
 def request(home, action, payload=None, **kwargs):
-    return broker.dispatch_plugin_broker_request(
-        home, owner_id='providers/test/users/alice', action=action,
-        payload=payload, **kwargs,
-    )
+    service = broker.PluginBrokerService(home, owner_id='providers/test/users/alice', **kwargs)
+    return service.dispatch(action, payload)
 
 
 # LLM: 非法路由必须有结构化错误，不静默当空结果。
@@ -192,7 +190,7 @@ def test_execution_error_ledger(homes, error, status):
     def invoke(name, arguments):
         raise error('password=private-value')
 
-    result = request(homes[0], 'execute.tool', {'tool_name': 'broken', 'arguments': {}}, tool_Invoker=invoke)
+    result = request(homes[0], 'execute.tool', {'tool_name': 'broken', 'arguments': {}}, tool_invoker=invoke)
     assert result['ok'], result
     assert result['data']['status'] == status
     assert result['data']['result']['ok'] is False
@@ -220,7 +218,7 @@ def test_execution_mapping(homes, action, payload, name, arguments):
         observed.append((tool, args))
         return {'ok': True}
 
-    result = request(homes[0], action, payload, tool_Invoker=invoke)
+    result = request(homes[0], action, payload, tool_invoker=invoke)
     assert result['ok'], result
     assert observed == [(name, arguments)]
 
@@ -229,8 +227,7 @@ def test_execution_mapping(homes, action, payload, name, arguments):
 # 函数用途: 验证真实两个用户的资产完全隔离。
 def test_owner_admin_read_scope(homes):
     seed_assets(homes[0])
-    result = broker.dispatch_plugin_broker_request(homes[1], owner_id='providers/test/users/bob',
-                                                   action='assets.list')
+    result = broker.PluginBrokerService(homes[1], owner_id='providers/test/users/bob').dispatch('assets.list')
     assert result['ok'] and result['data'] == []
     result = request(homes[0], 'assets.list', {'owner_id': 'providers/test/users/bob'}, is_admin=True)
     assert result['ok'] and result['data'] == []
@@ -255,7 +252,7 @@ def test_topics_real_services(homes):
 def test_tool_handler_outcome_failure(homes):
     from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
     result = request(homes[0], 'execute.tool', {'tool_name': 'workflows', 'arguments': {}},
-        tool_Invoker=lambda name, args: ToolHandlerOutcome(
+        tool_invoker=lambda name, args: ToolHandlerOutcome(
             tool=name, ok=True, output='{"status":"paused_for_resume","password":"private-value"}'))
     assert result['ok'], result
     assert result['data']['status'] == 'error'
@@ -270,7 +267,7 @@ def test_execution_rejects_identity_arguments(homes, field):
     calls = []
     result = request(homes[0], 'execute.tool', {'tool_name': 'scripts',
         'arguments': {field: 'forged', 'action': 'run'}},
-        tool_Invoker=lambda name, args: calls.append(name))
+        tool_invoker=lambda name, args: calls.append(name))
     assert result['ok'] is False
     assert result['error_code'] == 'BROKER_SCOPE_DENIED'
     assert calls == []
@@ -305,7 +302,7 @@ def test_execution_preserves_result_on_ledger_failure(homes, monkeypatch, failur
         raise failure('disk full')
     monkeypatch.setattr(ToolTelemetryLedger, 'record_tool_call', broken)
     result = request(homes[0], 'execute.tool', {'tool_name': 'once'},
-                     tool_Invoker=lambda name, args: calls.append(name) or {'ok': True, 'value': 7})
+                     tool_invoker=lambda name, args: calls.append(name) or {'ok': True, 'value': 7})
     assert calls == ['once']
     assert result['data']['result']['value'] == 7
     assert result['data']['telemetry_persisted'] is False
@@ -412,7 +409,7 @@ def test_monitor_bind_preserves_unmentioned_fields(homes):
 # 函数用途: 核对结构化业务失败和工具传输失败的账本状态。
 @pytest.mark.parametrize('status', ['denied', 'timeout'])
 def test_structured_execution_failure_status(homes, status):
-    result = request(homes[0], 'execute.tool', {'tool_name': 'sample'}, tool_Invoker=lambda name, args: {
+    result = request(homes[0], 'execute.tool', {'tool_name': 'sample'}, tool_invoker=lambda name, args: {
         'ok': False, 'status': status, 'error_code': 'SPECIFIC_' + status.upper()})
     assert result['data']['status'] == status
     call = request(homes[0], 'telemetry.tool_calls.get', {'call_id': result['data']['call_id']})['data']
@@ -449,13 +446,12 @@ def test_mixed_binding_rejected(homes):
 # LLM: 同一进程处理两个Owner仍只绑定各自账本，禁止普通身份借正文选择目标。
 # 函数用途: 核对遥测记录实际写入和读出都不串Owner。
 def test_telemetry_owner_isolation(homes):
-    first = request(homes[0], 'execute.tool', {'tool_name': 'sample'}, tool_Invoker=lambda name, args: {'ok': True})
+    first = request(homes[0], 'execute.tool', {'tool_name': 'sample'}, tool_invoker=lambda name, args: {'ok': True})
     assert first['data']['telemetry_persisted'] is True
-    own = broker.dispatch_plugin_broker_request(homes[1], owner_id='providers/test/users/bob',
-        action='telemetry.tool_calls.list')
+    service = broker.PluginBrokerService(homes[1], owner_id='providers/test/users/bob')
+    own = service.dispatch('telemetry.tool_calls.list')
     assert own == {'ok': True, 'data': []}
-    foreign = broker.dispatch_plugin_broker_request(homes[1], owner_id='providers/test/users/bob',
-        action='telemetry.tool_calls.get', payload={'call_id': first['data']['call_id']})
+    foreign = service.dispatch('telemetry.tool_calls.get', {'call_id': first['data']['call_id']})
     assert foreign == {'ok': True, 'data': None}
 
 
@@ -468,7 +464,7 @@ def test_path_and_symlink_boundary(homes):
     (homes[0] / 'data').symlink_to(homes[1], target_is_directory=True)
     assert request(homes[0], 'telemetry.tool_calls.list')['ok'] is False
     executed = request(homes[0], 'execute.tool', {'tool_name': 'sample'},
-                       tool_Invoker=lambda name, args: {'ok': True})
+                       tool_invoker=lambda name, args: {'ok': True})
     assert executed['data']['telemetry_persisted'] is False
     assert list(homes[1].iterdir()) == []
 

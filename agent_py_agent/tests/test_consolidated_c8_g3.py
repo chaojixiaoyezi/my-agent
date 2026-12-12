@@ -95,6 +95,7 @@ from agent_py_agent.tests.test_background_main_agent_runtime import (
     _child_settlement_fixture,
     _NaturalCompletionBackend,
 )
+from agent_py_agent.tests.test_gateway_owner_retention import retire_unpinned_managed
 from agent_py_agent.tests.test_mega_background_lifecycle_controls import (
     eventually_retired,
     ready_index,
@@ -198,7 +199,7 @@ def test_count0_cold_and_warm_dispatch_execute_once_on_canonical_store(host, cal
     managed = managed_owner_pool_for_agent(host.base)
     with managed.acquire_pinned(ALICE) as agent:
         execute_model_profile_operation(agent, "set_default", {"profile_id": _add_profile(agent, "owner-model")})
-    assert managed.release_idle(0) and managed.gauges()["cached"] == 0
+    assert retire_unpinned_managed(managed) and managed.gauges()["cached"] == 0
     service = ManagedUserGovernanceService(host.root)
     first = service.dispatch_task("alice", "Summarize the first notes", title="First")
     assert first["status"] == "queued"

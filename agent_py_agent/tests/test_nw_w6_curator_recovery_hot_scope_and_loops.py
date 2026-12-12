@@ -45,6 +45,7 @@ from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecy
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops
+from agent_py_agent.tests.test_gateway_owner_retention import retire_unpinned_managed
 from agent_py_agent.tests.test_memory_curator import _m2_service
 from agent_py_agent.tests.test_memory_curator_v2 import (
     _conversation,
@@ -567,10 +568,10 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         supervisor._managed_owner_pool = managed
 
         # 清空缓存，模拟 alice 为冷软 owner。
-        managed.release_idle(0, busy=lambda _a: False)
+        retire_unpinned_managed(managed)
         assert managed.gauges()["cached"] == 0
 
-        # ---- 2) curator soft owner 经 managed_pool 物化、执行期持 pin 防 release_idle 逐出，结束后卸 pin 逐出 ----
+        # ---- 2) curator soft owner 经 managed_pool 物化、执行期持 pin 防 退役扫描 逐出，结束后卸 pin 逐出 ----
         cold_calls: list[tuple[object, str]] = []
         supervisor._registry.record(alice, hard=False)
         monkeypatch.setattr(gateway_loops, "_cold_curator_precheck", lambda _sup, owner: ("due", True))
@@ -602,9 +603,9 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         )
         try:
             assert started.wait(timeout=10)
-            # 在途期间必须持有 pin：主动触发 release_idle 也绝不能把正在执行的 alice 逐出。
+            # 在途期间必须持有 pin：主动触发 退役扫描 也绝不能把正在执行的 alice 逐出。
             assert managed.gauges()["pinned"] >= 1
-            assert managed.release_idle(0, busy=lambda _a: False) == []
+            assert retire_unpinned_managed(managed) == []
 
             (curator_agent, _owner_id), = cold_calls
             # 工作线程可以先发出 started，提交方随后才在同一把锁内登记 Future。
@@ -619,7 +620,7 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         assert supervisor._curator_pin_stacks == {}
         assert managed.gauges()["pinned"] == 0
         # 软代理在 retire 后已被逐出或可立即清空。
-        managed.release_idle(0, busy=lambda _a: False)
+        retire_unpinned_managed(managed)
         assert managed.gauges()["cached"] == 0
 
         # ---- 2b) submit 失败与准入拒绝都必须先卸 pin 再逐出软代理 ----
@@ -632,7 +633,7 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         assert gateway_loops._curator_candidate_is_admitted(supervisor, rejected_agent, is_soft=True, pool=None) is False
         assert managed.gauges()["pinned"] == 0
         assert supervisor._curator_pin_stacks == {}
-        managed.release_idle(0, busy=lambda _a: False)
+        retire_unpinned_managed(managed)
 
         # ---- 3) _GatewayOrphanReconciler._sweep_owner 和 tick 走 managed_pool 并持 pin ----
         reconciler = gateway_loops._GatewayOrphanReconciler(context)
@@ -645,7 +646,7 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         def fake_sweep(agent, label):
             if label != "base":
                 sweep_pins.append((label, managed.gauges()["pinned"]))
-                assert managed.release_idle(0, busy=lambda _a: False) == []
+                assert retire_unpinned_managed(managed) == []
             return {"owner": label, "state": "ok"}
 
         monkeypatch.setattr(reconciler, "_sweep", fake_sweep)
@@ -690,5 +691,5 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
             )
         assert managed.gauges()["pinned"] == 0
         assert supervisor._curator_pin_stacks == {}
-        managed.release_idle(0, busy=lambda _a: False)
+        retire_unpinned_managed(managed)
         assert managed.gauges() == {"building": 0, "pinned": 0, "cached": 0}

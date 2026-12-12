@@ -29,7 +29,6 @@ from ..conversation.channels import (
     thread_channel,
 )
 from ..conversation.history_index import (
-    ensure_thread_history_indexed,
     index_conversation_message,
 )
 from ..conversation.host_notices import HostNotice, take_host_notices
@@ -547,36 +546,6 @@ def _complete_runtime_tool_output(record: dict[str, object]) -> dict[str, object
     except (TypeError, ValueError, json.JSONDecodeError):
         return {}
     return dict(payload) if isinstance(payload, dict) else {}
-
-
-# LLM: 搜索索引仅是 canonical 历史的投影；重建失败只撤缓存并记诊断，不修改历史或阻断模型入口。
-# 函数用途: 在读取上下文前同步当前线程的索引，失败时留下可重试线索。
-def ensure_gateway_conversation_index(
-    agent: SimpleAgent,
-    store: object,
-    thread_id: str,
-) -> None:
-    """Best-effort rebuild of the owner-local search projection; raw transcript stays authoritative."""
-    try:
-        ensure_thread_history_indexed(agent, store, thread_id)
-    except Exception as exc:
-        logger.warning(
-            "会话搜索索引更新失败(thread=%s): %s: %s",
-            thread_id,
-            type(exc).__name__,
-            exc,
-        )
-        indexed = getattr(agent, "_conversation_indexed_threads", set())
-        indexed.discard(thread_id)
-        local_store = getattr(agent, "local_store", None)
-        if local_store is not None:
-            local_store.record_event(
-                "conversation_history_index_failed",
-                payload={
-                    "thread_id": thread_id,
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
-            )
 
 
 # LLM: 近期产物只采信当前thread的结构化metadata；投影错误可降级，不阻断Gateway，普通列表仍保留错误。
@@ -1368,72 +1337,6 @@ def history_repair_error_code(exc):
 def history_repair_ready(progress):
     return (progress.get("legacy_complete") is True and progress.get("repairs_remaining") is False
             and progress.get("index_ready") is True and progress.get("repair_error") is False)
-
-
-# LLM: Dedupe uses request plus a host-authored assistant part id. Legacy assistant rows without
-# the additive field are treated as the final part; ordinary user message identity is unchanged.
-# 函数用途: 判断一条已有消息是否与准备追加的用户消息或助手分段是同一条。
-# LLM: 只取 _gateway_message_matches_part 会读的字段（role、channel_message_id、metadata 的请求号与部分编号），不带正文；
-# 判定仍由原函数完成，新增判定字段时须同步这里。
-# 类用途: 倒序流式扫描时每行保留的去重事实。
-@dataclass(frozen=True)
-class _DedupeFacts:
-    role: object
-    channel_message_id: object
-    metadata: dict
-
-
-# 函数用途: 把一行消息投影成去重事实，供倒序流式扫描逐条保留。
-def _dedupe_facts(row: object) -> _DedupeFacts:
-    metadata = getattr(row, "metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    return _DedupeFacts(
-        getattr(row, "role", ""), getattr(row, "channel_message_id", ""),
-        {key: metadata[key] for key in ("gateway_request_id", "assistant_part_id", "gateway_execution_attempt_id", "turn_end_reason") if key in metadata},
-    )
-
-
-def _gateway_message_matches_part(
-    row: object,
-    *,
-    role: str,
-    request_id: str,
-    channel_message_id: str,
-    assistant_part_id: str,
-    execution_attempt_id: str = "",
-    turn_end_reason: str = "",
-) -> bool:
-    if str(getattr(row, "role", "") or "") != role:
-        return False
-    metadata = getattr(row, "metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    same_request = str(metadata.get("gateway_request_id") or "") == request_id
-    if role == "assistant":
-        row_part = str(metadata.get("assistant_part_id") or "final").strip() or "final"
-        if not same_request:
-            return False
-        previous_attempt = str(metadata.get("gateway_execution_attempt_id") or "")
-        previous_reason = normalize_turn_end_reason(metadata.get("turn_end_reason"))
-        # 一个逻辑请求的成功终稿不可被迟到的旧尝试覆盖，补交与直接写入共用此门。
-        if row_part == "final" and previous_reason == "completed":
-            if assistant_part_id == "final" or previous_attempt != execution_attempt_id:
-                return True
-        if row_part != assistant_part_id:
-            return False
-        if previous_attempt and execution_attempt_id and previous_attempt != execution_attempt_id:
-            return False
-        # 保留失败尝试的原生历史；同请求恢复完成必须追加，不能被旧 final 吞掉。
-        # 缺少 attempt 的旧记录仍沿原幂等规则，只有明确的未完成 -> 完成允许前进。
-        return not (assistant_part_id == "final"
-                    and normalize_turn_end_reason(turn_end_reason) == "completed"
-                    and previous_reason in {"error", "aborted", "interrupted", "max-tokens", "blocked"})
-    return bool(
-        same_request
-        or (
-            channel_message_id
-            and str(getattr(row, "channel_message_id", "") or "") == channel_message_id
-        )
-    )
 
 
 # LLM: 本地队列的 source 由 submit_gateway_ask 写入，metadata.channel 是 owner provider，二者不能混用。

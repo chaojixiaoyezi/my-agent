@@ -35,7 +35,6 @@ from agent_py_agent.agent.delivery import (
     DeliveryService,
     ReplyEnvelope,
 )
-from agent_py_agent.agent.gateway_parts.http_handlers import _read_public_progress_events
 from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
@@ -51,6 +50,7 @@ from agent_py_agent.agent.user_space.task_credentials import (
 )
 from agent_py_agent.tests._credential_test_helpers import _active, _agent
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.golden.replayer import _shell_python
 from agent_py_agent.tests.test_im_progress_draft import Adapter
 
@@ -724,7 +724,7 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
                 stream_writer.chunk_path.read_text(encoding="utf-8"),
                 all_secrets,
             )
-            sse_public_events, _ = _read_public_progress_events(stream_writer.chunk_path, 0, channel="feishu")
+            sse_public_events, _ = public_progress(stream_writer.chunk_path, 0, channel="feishu")
             _assert_zero_secret_hits("sse_public_events", sse_public_events, all_secrets)
             _assert_zero_secret_hits("sse_sink_events", sse_sink_events, all_secrets)
             _assert_zero_secret_hits("gateway_logs", log_buffer.getvalue(), all_secrets)

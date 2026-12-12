@@ -30,7 +30,6 @@ from agent_py_agent.agent.gateway_parts.control_service import (
     resolve_gateway_scope_owner,
 )
 from agent_py_agent.agent.gateway_parts.http_handlers import (
-    _read_public_progress_events,
     handle_ask,
 )
 from agent_py_agent.agent.gateway_parts.paths import (
@@ -54,6 +53,7 @@ from agent_py_agent.agent.user_space.admin_channel_identity import (
 )
 from agent_py_agent.agent.user_space.admin_password import set_admin_password
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.gateway_projections import public_progress
 
 _SECRET = "Correct-Horse-42"
 _LOCAL_MAIN = OwnerIdentity.local_main()
@@ -238,7 +238,7 @@ def test_progress_exposes_only_tool_and_redacted_summary_and_renders_hint(tmp_pa
     request = _permission("req-progress")
     write_chunk_event(chunk, {"kind": "permission_requested", "permission": request.to_dict()})
 
-    events, cursor = _read_public_progress_events(chunk, 0, channel="feishu")
+    events, cursor = public_progress(chunk, 0, channel="feishu")
 
     assert cursor == 1 and len(events) == 1
     event = events[0]
@@ -488,4 +488,3 @@ def test_corrupt_binding_admin_status_and_logout_have_no_dead_end_guidance(tmp_p
     assert "替换" in logout_before.message
     assert "config 目录" not in logout_before.message and "my-agent " not in logout_before.message
     assert identities_file.read_bytes() == corrupt_raw
-

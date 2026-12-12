@@ -99,10 +99,10 @@ def _tree(root):
 # LLM: 直接调用公开冷入口，不能替它补造身份、缓存或策略。
 # 函数用途: 复用合成输入调用产品接口，方便正反例比较原 schema。
 def _capture(agent, scope):
-    return im_dispatch_policy.capture_im_dispatch_for_owner(
+    return im_dispatch_policy.capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope,
         capability_root=agent.root, capability_config_path=getattr(agent, "capability_config_path", None),
-    )
+    )[0]
 
 
 # LLM: pytest在不存在的临时Owner路径采样冷入口，并令Agent/Store构造器一旦调用就失败；断言只返回原路由及冻结来源字段且目录仍不存在，不启动执行或模型。
@@ -296,12 +296,12 @@ def test_legacy_agent_keeps_live_policy_upper_bound(tmp_path, monkeypatch, block
     _enable(agent, scope)
     monkeypatch.setattr(preferences.time, "time", lambda: _NOW)
     monkeypatch.setattr(control_service, "resolve_loaded_gateway_scope_agent", lambda _agent, _scope: agent)
-    assert im_dispatch_policy.capture_im_dispatch(agent, scope) == _capture(agent, scope)
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0] == _capture(agent, scope)
     agent.owner_policy = SimpleNamespace(
         disabled_tools=("create_subagents",) if block == "disabled" else (),
         load_errors=({"context": "owner_policy.tool_policy"},) if block == "load-errors" else (),
     )
-    assert im_dispatch_policy.capture_im_dispatch(agent, scope)["mode"] == "original"
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
 
 
 def test_legacy_agent_bad_capability_does_not_fall_back_open(tmp_path, monkeypatch):
@@ -313,7 +313,7 @@ def test_legacy_agent_bad_capability_does_not_fall_back_open(tmp_path, monkeypat
     path.write_text(_BAD_CAPABILITY_YAML, encoding="utf-8")
     monkeypatch.setattr(preferences.time, "time", lambda: _NOW)
     monkeypatch.setattr(control_service, "resolve_loaded_gateway_scope_agent", lambda _agent, _scope: agent)
-    assert im_dispatch_policy.capture_im_dispatch(agent, scope)["mode"] == "original"
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
 
 
 # LLM: pytest将冷入口快照序列化保存后，在临时存储关闭旧偏好和route并推进时钟；只复用原字节重放，核旧快照不漂移而新采样反映关闭，不连接真实IM。
@@ -338,7 +338,7 @@ def test_capture_fake_ingress_freezes_revision_for_serialized_replay(tmp_path, m
 def test_tui_and_queue_only_agent_keep_absent_snapshot(tmp_path):
     agent, scope = _case(tmp_path)
     assert _capture(agent, replace(scope, channel="tui")) is None
-    assert im_dispatch_policy.capture_im_dispatch(None, scope) is None
+    assert im_dispatch_policy.capture_gateway_input_context(None, scope)[0] is None
 
 
 # LLM: 真实 X owner 池按原构造 root 建 Echo Agent；local provider 避开飞书姓名读取，不运行模型或服务。
@@ -411,7 +411,7 @@ def test_real_agent_reads_fresh_capability_file(tmp_path, monkeypatch):
     monkeypatch.setattr(preferences.time, "time", lambda: _NOW)
     monkeypatch.setattr(control_service, "resolve_loaded_gateway_scope_agent", lambda _agent, _scope: agent)
     assert _capture(agent, scope)["mode"] == "delegated"
-    assert im_dispatch_policy.capture_im_dispatch(agent, scope)["mode"] == "delegated"
+    assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "delegated"
     current = runtime_config_reload.capability_config_for_agent(agent)
     assert current is not cached
     assert current.im_task_delegation_enabled is True
@@ -421,7 +421,7 @@ def test_real_agent_reads_fresh_capability_file(tmp_path, monkeypatch):
 def test_cold_api_requires_explicit_host_origin_and_no_positional_owner_default(tmp_path):
     agent, scope = _case(tmp_path / "absent")
     with pytest.raises(TypeError):
-        im_dispatch_policy.capture_im_dispatch_for_owner(home_paths=agent.home_paths, config=agent.config, scope=scope)
+        im_dispatch_policy.capture_gateway_input_context_for_owner(home_paths=agent.home_paths, config=agent.config, scope=scope)[0]
     with pytest.raises(TypeError):
         runtime_config_reload.capability_config_for_paths(agent.home_paths)
     assert not agent.home_paths.root.exists()
@@ -431,10 +431,10 @@ def test_cold_api_requires_explicit_host_origin_and_no_positional_owner_default(
 def test_missing_host_origin_cannot_be_replaced_by_an_explicit_path(tmp_path, root):
     agent, scope = _case(tmp_path / "absent")
     with pytest.raises(ValueError, match="root"):
-        im_dispatch_policy.capture_im_dispatch_for_owner(
+        im_dispatch_policy.capture_gateway_input_context_for_owner(
             home_paths=agent.home_paths, config=agent.config, scope=scope,
             capability_root=root, capability_config_path=tmp_path / "not-read.yaml",
-        )
+        )[0]
     assert not agent.home_paths.root.exists()
 
 
@@ -463,7 +463,7 @@ def test_selected_user_read_failure_cannot_be_reset_by_later_removal(tmp_path, m
     elif entry == "cold-loader":
         assert runtime_config_reload.capability_config_for_paths(root=agent.root) is None
     elif entry == "agent-dispatch":
-        assert im_dispatch_policy.capture_im_dispatch(agent, scope)["mode"] == "original"
+        assert im_dispatch_policy.capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
     else:
         assert _capture(agent, scope)["mode"] == "original"
     assert selected == [path]

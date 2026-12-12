@@ -17,8 +17,6 @@ from collections import OrderedDict
 # 进程内最多同时跟踪的请求时间线条数，超过按最久未用淘汰。
 REQUEST_TIMELINE_MAX_ENTRIES = 4096
 STAGES = ("accepted", "claimed", "admitted", "first_model_call", "body_end", "terminal_visible")
-# admission_wait_reason 的全部取值；"none" 表示没有任何派发/准入/车道等待事实。
-ADMISSION_WAIT_REASONS = ("none", "session_busy", "lock_contention", "lane_queue")
 # 准入层落盘的原因码（request_worker.GatewayAdmission / 会话定序 / 插话预检）到时间线枚举的映射；未登记的原因码按排队计。
 _SESSION_BUSY_CODES = frozenset({"conversation_busy", "conversation_pinned"})
 _LOCK_CONTENTION_CODES = frozenset({"target_turn_unavailable"})

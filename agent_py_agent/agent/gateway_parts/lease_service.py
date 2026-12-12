@@ -89,11 +89,6 @@ class LeaseRefreshReport:
         return LeaseRefreshOutcome.ERROR if self.load_error is not None else LeaseRefreshOutcome.FENCED
 
 
-def get_active_heartbeat_request_ids() -> set[str]:
-    with _active_heartbeat_lock:
-        return _active_heartbeat_request_ids.copy()
-
-
 # LLM: Recovery may ask about a specific execution fence; the legacy request-only projection is
 # retained only for status/tests and never proves that another attempt is still the owner.
 # 函数用途: 判断整条请求或某个精确执行代次的本机心跳线程是否仍存活。
@@ -126,23 +121,6 @@ def refresh_processing_lease(
         execution_attempt_id=execution_attempt_id,
         lease_epoch=lease_epoch,
     ).ok
-
-
-def refresh_request_lease(
-    request_path: Path,
-    *,
-    request_id: str,
-    worker_id: str = "",
-    execution_attempt_id: str = "",
-    lease_epoch: int = 0,
-) -> bool:
-    return refresh_processing_lease(
-        request_path,
-        request_id=request_id,
-        worker_id=worker_id,
-        execution_attempt_id=execution_attempt_id,
-        lease_epoch=lease_epoch,
-    )
 
 
 def refresh_processing_lease_report(
@@ -419,34 +397,6 @@ def _unregister_heartbeat(context: _HeartbeatLoopContext) -> None:
                 _active_heartbeat_request_ids.discard(context.request_id)
 
 
-def _heartbeat_loop(context: _HeartbeatLoopContext) -> None:
-    try:
-        _run_heartbeat_loop_body(context)
-    finally:
-        _unregister_heartbeat(context)
-
-
-def _run_heartbeat_loop_body(context: _HeartbeatLoopContext) -> None:
-    consecutive_failures = 0
-    while not context.stop_event.wait(context.interval):
-        ok, consecutive_failures = _refresh_or_count_failure(
-            context.request_path,
-            context.request_id,
-            context.worker_id,
-            context.execution_attempt_id,
-            context.lease_epoch,
-            consecutive_failures,
-        )
-        if ok or not _should_stop_heartbeat(
-            context.agent,
-            context.request_path,
-            context.request_id,
-            consecutive_failures,
-        ):
-            continue
-        return
-
-
 def _should_stop_heartbeat(
     agent: SimpleAgent,
     request_path: Path,
@@ -488,19 +438,6 @@ def _refresh_outcome(
     if state is LeaseRefreshOutcome.UNKNOWN:
         return state, failures
     return state, failures + 1 if state is LeaseRefreshOutcome.ERROR else 0
-
-
-def _refresh_or_count_failure(
-    request_path: Path,
-    request_id: str,
-    worker_id: str,
-    execution_attempt_id: str,
-    lease_epoch: int,
-    consecutive_failures: int,
-) -> tuple[bool, int]:
-    state, failures = _refresh_outcome(
-        request_path, request_id, worker_id, execution_attempt_id, lease_epoch, consecutive_failures)
-    return state in (LeaseRefreshOutcome.RENEWED, LeaseRefreshOutcome.UNKNOWN), failures
 
 
 def _report_lease_load_error(request_id: str, load_error: dict | None) -> None:

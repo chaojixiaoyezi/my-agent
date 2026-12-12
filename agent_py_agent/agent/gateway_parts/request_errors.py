@@ -117,16 +117,9 @@ def recorded_bounded_request_unknown(error, payload, expected):
     observation = payload.get("execution_outcome")
     if type(error) is not BoundedCallExitUnconfirmedError or type(observation) is not dict:
         return False
-    identity = {"id": observation.get("request_id"), "execution_attempt_id": observation.get("execution_attempt_id"),
-                "lease_epoch": observation.get("lease_epoch"), "lease_owner": observation.get("lease_owner")}
-    return (observation.get("schema_version") == "gateway_execution_outcome.v1"
-            and observation.get("status") == "unknown" and payload.get("status") == "processing"
-            and observation.get("phase") == "bounded_call_exit" and observation.get("operation_entered", False) is None
-            and observation.get("error_code") == BoundedCallExitUnconfirmedError.error_code
-            and observation.get("call_id") == error.call_id and observation.get("reason") == error.reason
-            and all(type(actual) is type(value) and actual == value for actual, value in zip(
-                expected, (identity["id"], identity["execution_attempt_id"], identity["lease_epoch"]), strict=True))
-            and all(type(payload.get(key)) is type(value) and payload.get(key) == value for key, value in identity.items()))
+    return (observation.get("call_id") == error.call_id and observation.get("reason") == error.reason
+            and _matches_recorded_unknown(observation, payload, expected, phase="bounded_call_exit",
+                                          error_code=BoundedCallExitUnconfirmedError.error_code))
 
 
 # LLM: 只核已有原claim的心跳unknown诊断和原observer捕获lease_id，不重新核租约/授权或创建事件，scope退出不把未知洗成普通失败。
@@ -138,13 +131,18 @@ def recorded_heartbeat_request_unknown(error, payload, expected):
     observation = payload.get("execution_outcome")
     if origin is None or type(observation) is not dict:
         return False
+    return (type(observation.get("lease_id")) is str and observation["lease_id"] == origin[1]
+            and _matches_recorded_unknown(observation, payload, expected, phase="curator_lease_heartbeat_stop",
+                                          error_code="TASK_RESOURCE_STOP_UNCONFIRMED"))
+
+
+def _matches_recorded_unknown(observation, payload, expected, *, phase, error_code):
     identity = {"id": observation.get("request_id"), "execution_attempt_id": observation.get("execution_attempt_id"),
                 "lease_epoch": observation.get("lease_epoch"), "lease_owner": observation.get("lease_owner")}
     return (observation.get("schema_version") == "gateway_execution_outcome.v1"
             and observation.get("status") == "unknown" and payload.get("status") == "processing"
-            and observation.get("phase") == "curator_lease_heartbeat_stop" and observation.get("operation_entered", False) is None
-            and observation.get("error_code") == "TASK_RESOURCE_STOP_UNCONFIRMED"
-            and type(observation.get("lease_id")) is str and observation["lease_id"] == origin[1]
+            and observation.get("phase") == phase and observation.get("operation_entered", False) is None
+            and observation.get("error_code") == error_code
             and all(type(actual) is type(value) and actual == value for actual, value in zip(
                 expected, (identity["id"], identity["execution_attempt_id"], identity["lease_epoch"]), strict=True))
             and all(type(payload.get(key)) is type(value) and payload.get(key) == value for key, value in identity.items()))

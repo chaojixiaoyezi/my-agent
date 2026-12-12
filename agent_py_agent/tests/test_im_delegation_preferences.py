@@ -9,8 +9,11 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_command
-from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
-from agent_py_agent.agent.gateway_parts.delegation_control import execute_delegation_control
+from agent_py_agent.agent.gateway_parts.control_service import (
+    GatewayControlScope,
+    execute_gateway_conversation_control,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings.im_task_preferences import (
     delegation_preference,
@@ -57,15 +60,15 @@ def test_unconfigured_status_uses_same_deployment_timezone_as_enable(tmp_path, m
 
 
 def test_disabled_child_creation_rejects_enable_and_keeps_new_input_original(tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.im_dispatch_policy import capture_im_dispatch
+    from agent_py_agent.agent.gateway_parts.im_dispatch_policy import capture_gateway_input_context
 
     agent, _ = fixture_agent(tmp_path)
     agent.config.enable_subagents = True
     monkeypatch.setattr("agent_py_agent.agent.gateway_parts.control_service._request_agent_for_scope", lambda *_: agent)
     scope = GatewayControlScope(user_id="ou_a", channel="feishu", conversation_id="oc_a")
     agent.owner_policy = SimpleNamespace(disabled_tools=("create_subagents",))
-    assert not execute_delegation_control(agent, parse_conversation_command("/delegate enable"), scope).ok
-    assert capture_im_dispatch(agent, scope)["mode"] == "original"
+    assert not execute_gateway_conversation_control(agent, gateway_paths_from_root(tmp_path), parse_conversation_command("/delegate enable"), scope).ok
+    assert capture_gateway_input_context(agent, scope)[0]["mode"] == "original"
 
 
 def test_tui_and_foreign_or_broken_preferences_are_rejected(tmp_path):
@@ -101,13 +104,13 @@ def test_delegate_command_migration_changes_no_actor(tmp_path, monkeypatch):
     agent.config.enable_subagents = True
     monkeypatch.setattr("agent_py_agent.agent.gateway_parts.control_service._request_agent_for_scope", lambda *_: agent)
     scope = GatewayControlScope("ou_a", "feishu", "oc_chat")
-    enabled = execute_delegation_control(agent, parse_conversation_command("/delegate enable"), scope)
+    enabled = execute_gateway_conversation_control(agent, gateway_paths_from_root(tmp_path), parse_conversation_command("/delegate enable"), scope)
     assert not enabled.ok and '/route' in enabled.message
     assert not delegation_preference(agent, "feishu", "ou_a")["enabled"]
     assert not delegation_preference(agent, "feishu", "ou_b")["enabled"]
-    assert not execute_delegation_control(agent, parse_conversation_command("/delegate disable"), scope).ok
+    assert not execute_gateway_conversation_control(agent, gateway_paths_from_root(tmp_path), parse_conversation_command("/delegate disable"), scope).ok
     assert not delegation_preference(agent, "feishu", "ou_a")["enabled"]
     invalid = parse_conversation_command("/delegate enable ou_b")
     assert invalid is not None and invalid.kind == 'delegate'
-    assert not execute_delegation_control(agent, invalid, scope).ok
+    assert not execute_gateway_conversation_control(agent, gateway_paths_from_root(tmp_path), invalid, scope).ok
     assert not preference_path(agent).exists()

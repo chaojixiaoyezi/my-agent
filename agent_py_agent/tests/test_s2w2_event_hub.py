@@ -21,6 +21,7 @@ from agent_py_agent.agent.gateway_parts.request_event_hub import (
     notify_committed,
 )
 from agent_py_agent.agent.gateway_parts.stream_writer import write_chunk_event
+from agent_py_agent.tests.gateway_projections import public_progress
 
 
 # LLM: All test state belongs to pytest tmp_path; no production home or existing records are touched.
@@ -207,7 +208,7 @@ def test_same_public_projection(request_files):
     path = gateway_chunk_path(request_files, "r")
     path.write_text("\n".join(rows) + "\n")
     include = frozenset({"assistant_text_delta"})
-    expected, count = http_handlers._read_public_progress_events(path, 0, include=include)
+    expected, count = public_progress(path, 0, include=include)
     actual = []
     for row, _ in routes.RequestReplayReader(request_files, "r").read_page()[0]:
         actual.extend(http_handlers._project_public_progress_rows((row,), include=include)[0])
@@ -242,15 +243,3 @@ def test_access_revocation_stops_stream(request_files, monkeypatch):
     with pytest.raises(PermissionError):
         next(stream)
     stream.close()
-
-
-# LLM: No-wait notices must retain the exact original object and arguments, not a reconstructed approximation.
-# 函数用途: 反证没有wait参数时通知字节行为被改动。
-def test_notices_without_wait_are_unchanged():
-    result = {"notices": [], "cursor": 7, "event_stream_id": "stream"}
-    called = []
-    def reader(agent, **kwargs):
-        called.append(kwargs)
-        return result
-    assert http_handlers._read_client_notices_with_wait(reader, object(), hub=None, after=7) is result
-    assert called == [{"after": 7}]

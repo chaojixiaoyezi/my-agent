@@ -82,9 +82,9 @@ def _refuse_until(monkeypatch, run_id, gate):
 
 def _wait_cleanup_confirmed(target_id):
     deadline = time.monotonic() + 10
-    while stop_convergence._cleanup_unsettled(target_id) and time.monotonic() < deadline:
+    while stop_convergence._cleanup_blocker(target_id) is not None and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert not stop_convergence._cleanup_unsettled(target_id)
+    assert stop_convergence._cleanup_blocker(target_id) is None
 
 
 def test_deferred_child_redo_converges_to_an_accepted_completed_receipt(gateway, monkeypatch, tmp_path):
@@ -351,7 +351,7 @@ def test_cleanup_outcomes_evict_settled_entries_before_in_flight_ones(monkeypatc
     stop_convergence.note_cleanup_started("newer")
     # 最早的在途项不让位给已结束项：退出证明仍能看到它没清理完。
     assert list(stop_convergence._CLEANUPS) == ["in-flight", "newer"]
-    assert stop_convergence._cleanup_unsettled("in-flight")
+    assert stop_convergence._cleanup_blocker("in-flight") is not None
     stop_convergence.note_cleanup_started("newest")
     # 全部在途时才淘汰最早的在途项。
     assert list(stop_convergence._CLEANUPS) == ["newer", "newest"]

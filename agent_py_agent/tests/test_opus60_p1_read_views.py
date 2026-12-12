@@ -24,6 +24,7 @@ from agent_py_agent.agent.gateway_parts import business_api, read_views, status_
 from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, directory_stamp
 from agent_py_agent.tests._gateway_status_sampling import running_status_reader
+from agent_py_agent.tests.gateway_projections import publish_inline
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
 fcntl = pytest.importorskip("fcntl")
@@ -247,7 +248,7 @@ def test_older_build_never_replaces_newer_snapshot():
     worker = threading.Thread(target=view._build_and_publish, args=(entry,), kwargs={"raise_errors": False, "export": False})
     worker.start()
     assert slow_started.wait(5)
-    assert view.publish_inline("s", lambda: ("new", "complete")).data == "new"
+    assert publish_inline(view, "s", lambda: ("new", "complete")).data == "new"
     release.set()
     worker.join(5)
     assert entry.snapshot.data == "new"
@@ -267,7 +268,7 @@ def test_build_failure_keeps_snapshot_and_reports_error():
     snap, meta = cold.read("s", broken)
     assert snap is None and meta["state"] == "unavailable" and meta["error"] == "OperationalError"
     with pytest.raises(sqlite3.OperationalError):
-        cold.publish_inline("s", broken)
+        publish_inline(cold, "s", broken)
 
 
 def test_export_is_atomic_bounded_and_seeds_a_cold_restart(tmp_path, monkeypatch):
@@ -676,11 +677,11 @@ def test_scopes_are_bounded_lru_and_evicted_scope_rebuilds(monkeypatch):
         return lambda: (builds.append(key) or {"key": key}, "complete")
 
     for key in ("a", "b", "c"):
-        view.publish_inline(key, builder(key))
+        publish_inline(view, key, builder(key))
     assert view.read("a", builder("a"))[0].data == {"key": "a"}  # a 变成最近读
-    view.publish_inline("d", builder("d"))
+    publish_inline(view, "d", builder("d"))
     assert list(view._scopes) == ["c", "a", "d"], "超上限淘汰最久未读的 b"
-    snapshot = view.publish_inline("b", builder("b"))  # 被淘汰的 scope 按冷 scope 重建
+    snapshot = publish_inline(view, "b", builder("b"))  # 被淘汰的 scope 按冷 scope 重建
     assert snapshot.data == {"key": "b"} and builds.count("b") == 2
     assert list(view._scopes) == ["a", "d", "b"]
 

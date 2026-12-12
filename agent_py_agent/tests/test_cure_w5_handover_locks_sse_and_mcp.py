@@ -29,7 +29,6 @@ from agent_py_agent.agent.conversation.guidance_pending_index import (
 from agent_py_agent.agent.gateway_parts.lease_service import (
     refresh_processing_lease,
     refresh_processing_lease_report,
-    refresh_request_lease,
 )
 from agent_py_agent.agent.plugin_runtime import (
     PluginMCPClient,
@@ -295,9 +294,9 @@ def test_guidance_pending_index_fast_path_concurrent_readers(tmp_path: Path):
     assert index.list_pending("thread", "thread-0") == []
 
 
-# 5. lease_service.py refresh_request_lease non-blocking under lock contention
+# 5. lease_service.py refresh_processing_lease non-blocking under lock contention
 def test_lease_service_refresh_nonblocking_under_contention(tmp_path: Path):
-    """Verify refresh_request_lease skips cleanly without hanging when turn transition lock is held."""
+    """Verify refresh_processing_lease skips cleanly without hanging when turn transition lock is held."""
     proc_dir = tmp_path / "requests" / "processing"
     proc_dir.mkdir(parents=True, exist_ok=True)
     req_file = proc_dir / "req-123.json"
@@ -311,7 +310,7 @@ def test_lease_service_refresh_nonblocking_under_contention(tmp_path: Path):
     # Hold the lock in a context
     with gateway_turn_transition(paths, "req-123"):
         start = time.monotonic()
-        ok = refresh_request_lease(
+        ok = refresh_processing_lease(
             req_file,
             request_id="req-123",
             worker_id="w-1",

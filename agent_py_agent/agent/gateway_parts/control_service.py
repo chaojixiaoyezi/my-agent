@@ -585,9 +585,8 @@ def _dispatch_gateway_conversation_control(
 
         return execute_asset_view_control(agent, command, scope, usage_provider=asset_view_usage)
     if command.kind == "delegate":
-        from .delegation_control import execute_delegation_control
-
-        return execute_delegation_control(agent, command, scope)
+        return ConversationControlResult("delegate", False,
+            "/delegate 已退役；请用 /route true、/route false 或 /route status。旧的当天 enable 不会自动开启永久模式；已接任务继续。")
     if command.kind == "model":
         from .model_profile_service import execute_model_text_control
 
@@ -4938,14 +4937,6 @@ def _read_status_subagent_canonical_payload(
     if bound_thread != thread.thread_id and (bound_thread or not allow_unbound_thread):
         return None
     return payload
-
-
-def _status_view_has_no_live_indexed_tasks(store, thread, *, claimed_task_id: str = "") -> bool:
-    # Thread.active_task_ids 可以尚未移除已中断任务。只用原任务记录核清，保留续跑交接的不确定性。
-    settled, live_subagents = _status_view_indexed_tasks(
-        store, thread, claimed_task_id=claimed_task_id, subagent_workspace=None,
-    )
-    return settled and not live_subagents
 
 
 def _status_view_indexed_tasks(

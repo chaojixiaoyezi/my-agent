@@ -1,7 +1,7 @@
-# LLM: 锁定 response_renderer 两个 when-ready 轮询入口的去重语义：完整文件代次指纹相同 + 已离开粗
+# LLM: 锁定 response_renderer 终态 when-ready 轮询入口的去重语义：完整文件代次指纹相同 + 已离开粗
 #   mtime 窗口才算“没变”。窗口内必须重读（同时间片的原子替换不能漏），稳定文件必须只读一次。
 #   改判定要同步 common/cache_freshness 和 cli 轮询调用方的回归测试。
-# 模块用途: 回复文件/终态归档“按 stat 只在变了才读”的回归测试，覆盖 ino 变化失效、窗口内不入缓存、
+# 模块用途: 终态归档“按 stat 只在变了才读”的回归测试，覆盖 ino 变化失效、窗口内不入缓存、
 #   稳定文件靠计数桩断言只读一次（不依赖计时）。
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.gateway_parts import response_renderer
 from agent_py_agent.agent.gateway_parts.response_renderer import (
     GatewayResponsePollState,
-    read_gateway_response_file_when_ready,
     read_gateway_terminal_response_file_when_ready,
 )
 
@@ -33,11 +32,6 @@ class _Window:
     reader: Callable[[Path, GatewayResponsePollState], dict]
     payload_for: Callable[[str], str]
     entry_kwargs: dict
-
-
-# 函数用途: 普通响应文件入口的载荷（结构化响应投影，不做 canonical 信封校验）。
-def _plain_response_text(response: str) -> str:
-    return json.dumps({"ok": True, "id": "req", "response": response})
 
 
 # 函数用途: 合法 canonical 终态归档载荷（schema + id + terminal_response），供终态入口校验通过。
@@ -80,17 +74,7 @@ def _count_reads(monkeypatch, module_attr: str) -> list[str]:
     return reads
 
 
-# 函数用途: 两个入口的调用清单，参数化用例共用。
 WINDOWS = (
-    _Window(
-        kind="response_file",
-        read_attr="read_gateway_response_file",
-        reader=lambda path, state: read_gateway_response_file_when_ready(
-            path, state=state, context="gateway.test.response.read"
-        ),
-        payload_for=_plain_response_text,
-        entry_kwargs={"context": "gateway.test.response.read"},
-    ),
     _Window(
         kind="terminal_file",
         read_attr="read_gateway_terminal_envelope_report",

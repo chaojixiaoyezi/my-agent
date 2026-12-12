@@ -59,9 +59,6 @@ from agent_py_agent.agent.conversation.session_tasks import (
     SessionTaskUpdate,
 )
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.im_dispatch_policy import (
-    capture_im_dispatch,
-)
 from agent_py_agent.agent.gateway_parts.im_task_routing import (
     prepare_im_task_dispatch,
 )

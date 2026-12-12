@@ -264,16 +264,16 @@ def test_changed_hot_corrupt_segment_and_utc_rotation(paths):
     assert result["conflicts"] == result["invalid"] == 1
 
 
-def test_sealed_http_poll_and_adapter_delivery(paths, tmp_path):
+def test_sealed_http_poll_and_receipt_lookup(paths, tmp_path):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.auth.manager import AuthManager
     from agent_py_agent.agent.auth.middleware import AuthMiddleware
-    from agent_py_agent.agent.gateway_parts import adapter_late
     from agent_py_agent.agent.gateway_parts.http_service import (
         GatewayHTTPServer,
         GatewayHTTPServerParams,
     )
+    from agent_py_agent.agent.gateway_parts.io import lookup_gateway_receipt_bytes
     from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
     from agent_py_agent.tests.test_scale_s7_gateway_sealer_anchor_and_optin import _get
 
@@ -293,9 +293,7 @@ def test_sealed_http_poll_and_adapter_delivery(paths, tmp_path):
         assert status == 200 and result["request_id"] == "wire", result
     finally:
         server.stop()
-    adapter = SimpleNamespace(root=paths.root.parent / "adapter")
-    adapter_late._record_late_pending(adapter, "wire", 1)
-    assert [row["request_id"] for row in adapter_late.check_late_responses(adapter)] == ["wire"]
+    assert lookup_gateway_receipt_bytes(paths.responses / "wire.json") is not None
     assert _hot_files(paths) == []
 
 

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-"""Gateway daemon metadata helpers shared by PID, lock, and status modules."""
+"""Gateway daemon metadata helpers shared by PID and process identity checks."""
 
 import ctypes
 import errno
@@ -16,7 +16,6 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -25,7 +24,6 @@ from pathlib import Path
 
 from ..common import host_identity
 from ..common.nofollow_fs import (
-    ensure_private_dir,
     open_private_lock_beneath_tightened,
     split_existing_anchor,
 )
@@ -43,7 +41,7 @@ _HOST_UUID_WAIT_SECONDS = 5
 _SELF_PROCESS_START_TIME: dict[tuple[int, str], str] = {}
 _PROCESS_START_TIME_CACHE: OrderedDict[tuple[int, str], str] = OrderedDict()
 _PROCESS_START_TIME_TTL: OrderedDict[int, tuple[float, str]] = OrderedDict()
-# 原直接读口也被 scoped_locks 用于接管授权，默认必须新观察；TTL 仅供显式只读观察作用域。
+# 接管授权默认必须新观察，TTL 仅供显式只读观察作用域。
 _FRESH_PROCESS_OBSERVATION = ContextVar("fresh_process_observation", default=True)
 # 只读进程出生时间观察缓存最多保留的条数，不作为接管授权依据。
 _PROCESS_START_CACHE_MAX_ENTRIES = 512
@@ -59,14 +57,6 @@ def _reset_process_start_lock_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_process_start_lock_after_fork)
-
-
-# LLM: 显式测试/查询边界可清理纯观察缓存；不检测 monkeypatch，不写 PID 或租约。
-# 函数用途: 清空进程出生查询缓存，测试换观察源时调用。
-def clear_process_start_time_cache() -> None:
-    _SELF_PROCESS_START_TIME.clear()
-    _PROCESS_START_TIME_CACHE.clear()
-    _PROCESS_START_TIME_TTL.clear()
 
 
 # LLM: libproc 固定136字节结构；只用出生秒/微秒给旧 ps 字符串缓存分代，不替换其磁盘格式。
@@ -308,10 +298,6 @@ def process_identity_is_live(identity: object) -> bool | None:
     return True
 
 
-def _scope_hash(identity: str) -> str:
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-
-
 def _build_pid_record(*, process_identity=None, started_at=None) -> dict:
     identity = build_process_identity() if process_identity is None else process_identity
     return {
@@ -338,52 +324,8 @@ def _read_json_file(path: Path) -> dict | None:
         return None
 
 
-# LLM: gateway_parts 的宿主私有 JSON 原子写（PID 记录 / 运行时状态 / 停止请求 / scoped lock 心跳刷新）。
-#   临时文件按 0600 排他新建再 os.replace，替换后的正式文件就是 0600，不随 umask 变成 0644
-#   （sclk2 后 9b 复核：首次抢锁 0600，同进程再抢走这里刷新就变回 0644）；缺失的上级目录按 0700 新建、
-#   已存在的不动（与 pbfix 的 ensure_private_dir 同口径）。已在 _flocked_sidecar 锁内，不再套 json_io 的锁。
-#   改动要同步 test_scoped_lock_private_permissions.py 的刷新用例。
-# 函数用途: 原子地写一份宿主私有 JSON 记录，读取方只会看到完整的旧记录或新记录，文件权限保持 0600。
-def _write_json_file(path: Path, payload: dict, *, can_replace=None) -> None:
-    # H8:原 path.write_text 非原子,写一半崩溃/磁盘满会留半截 JSON。daemon_metadata
-    # 写的是 PID 记录 / status / scoped-lock 心跳——半截锁文件会被
-    # scoped_locks._read_lock_record_report 判 lock_load_error,acquire_scoped_lock
-    # 遇 load_error 直接拒绝接管,gateway 身份永久卡死。改 temp+os.replace 原子落盘:
-    # 读取方要么看到旧的完整记录、要么看到新的完整记录,绝无半截。同名 sidecar 上加
-    # fcntl.flock(LOCK_EX) 串行化并发写,与 io/jsonl.py、common/json_io.py 同一手法。
-    ensure_private_dir(path.parent)
-    content = json.dumps(payload)
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    with _flocked_sidecar(path):
-        if can_replace is not None and not can_replace():
-            return
-        try:
-            _write_private_tmp(tmp, content)
-            _replace_with_retry(tmp, path)
-        finally:
-            _unlink_quiet(tmp)
-
-
-# LLM: 临时文件用 O_CREAT|O_EXCL 按 0600 新建（名字带 uuid，已存在就是异常情况，直接抛错而不是覆盖或跟随链接）；
-#   只给 _write_json_file 用，调用方负责替换和清理。
-# 函数用途: 新建一个只有属主可读写的临时文件并写入内容。
-def _write_private_tmp(tmp: Path, content: str) -> None:
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(content)
-
-
-# LLM: 串行化 sidecar 与其余锁同口径私有：文件 0600、缺失目录按 0700 新建、已存在的目录一律不动、
-#   不跟随符号链接（锁叶子是符号链接或硬链接时抛 NoFollowPathError，不再静默跟随）。原来用
-#   lock_path.open("a+") 会按 umask 落成 0644；调用方是 _write_json_file（PID 记录 / 运行时状态 /
-#   scoped lock 心跳）与 daemon_control 的停止请求清理，路径都落在宿主自己的运行目录与
-#   XDG_STATE_HOME/my-agent/locks，新建目录 0700 不碰用户工作区。
-# 函数用途: 用私有写锁描述符串行化一个 sidecar 文件的并发读者与写者，退出时释放并关闭。
 @contextmanager
 def _flocked_sidecar(path: Path):
-    # 串行化 sidecar 后缀【刻意】用 .wlock 而非 .lock:scoped_locks 锁目录里
-    # release_all_scoped_locks 用 glob("*.lock") 扫描,若写锁 sidecar 也叫 .lock
-    # 会被误当成一把"空锁记录"扫到(虽因 load_error 判定不会误删,但污染目录)。
     lock_path = path.with_name(path.name + ".wlock")
     descriptor = _open_private_wlock_descriptor(lock_path)
     try:
@@ -414,23 +356,3 @@ def _flock_descriptor(descriptor: int, *, exclusive: bool) -> None:
             warn_file_lock_unavailable_once()
         return
     fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_UN)
-
-
-def _unlink_quiet(tmp: Path) -> None:
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
-
-
-def _replace_with_retry(tmp: Path, path: Path) -> None:
-    last_error: OSError | None = None
-    for attempt in range(8):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError as exc:  # Windows: rename over open target may transiently fail.
-            last_error = exc
-            time.sleep(0.01 * (attempt + 1))
-    if last_error is not None:
-        raise last_error

@@ -14,7 +14,8 @@ from agent_py_agent.agent.tooling import plugin_registration as plugins
 # 函数用途: 提供可控的Darwin出生观察和ps调用计数。
 @pytest.fixture
 def darwin_observer(monkeypatch):
-    dm.clear_process_start_time_cache()
+    for name in ("_SELF_PROCESS_START_TIME", "_PROCESS_START_TIME_CACHE", "_PROCESS_START_TIME_TTL"):
+        monkeypatch.setattr(dm, name, type(getattr(dm, name))())
     monkeypatch.setattr(dm.sys, "platform", "darwin")
     pid = [100]
     births = {200: "1000:000001"}
@@ -29,8 +30,7 @@ def darwin_observer(monkeypatch):
         return f"Mon Oct 26 06:00:00 2026 {len(calls)}"
 
     monkeypatch.setattr(dm, "_query_legacy_start_time", query)
-    yield pid, births, calls
-    dm.clear_process_start_time_cache()
+    return pid, births, calls
 
 
 # LLM: 合成PID变化模拟fork边界，无结果不能进入永久自身缓存。
@@ -43,7 +43,7 @@ def test_b5_self_cache_is_fork_safe_and_only_keeps_success(darwin_observer, monk
     pid[0] = 101
     assert dm._get_process_start_time(101) != first
     assert calls == [100, 101]
-    dm.clear_process_start_time_cache()
+    dm._SELF_PROCESS_START_TIME.clear()
     monkeypatch.setattr(dm, "_query_legacy_start_time", lambda target: None)
     assert dm._get_process_start_time(101) is None
     assert dm._SELF_PROCESS_START_TIME == {}
@@ -91,19 +91,6 @@ def test_b5_ttl_is_never_identity_authority(darwin_observer, monkeypatch):
         assert calls == [200, 200]
     finally:
         dm._FRESH_PROCESS_OBSERVATION.reset(token)
-
-
-# LLM: 原scoped_locks直接调用_get读口也必须新观察，不能只保护统一liveness包装器。
-# 函数用途: 验证缺kernel token时默认直接读口不会以TTL参与锁接管判定。
-def test_b5_scoped_lock_direct_observer_never_uses_ttl(darwin_observer, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import scoped_locks
-
-    _, births, calls = darwin_observer
-    births.clear()
-    first = dm._get_process_start_time(200)
-    monkeypatch.setattr(scoped_locks, "is_pid_alive", lambda _: True)
-    assert scoped_locks._lock_process_stale({"pid": 200, "start_time": first}) is True
-    assert calls == [200, 200]
 
 
 # LLM: ps前后原生出生代改变时不能把跨代观察缓存到任一代。
