@@ -4,6 +4,43 @@ from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, RecoveryBlockReason, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
+    *error_entries_with_hint(
+        ("COMMAND_REMOVED", "BACKGROUND_THREAD_RETIRED", "BACKGROUND_APPROVAL_VIEW_REMOVED",
+         "REMOTE_PUSH_SUBSCRIPTION_REMOVED"),
+        "state", RecoveryAction.CHANGE_STRATEGY,
+        "原入口已移除，不要重发旧命令。请在普通会话中说明当前任务；旧审批与订阅不自动转移。",
+    ),
+    error_entry(
+        "TOOL_RETIRED", "state", RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        "原工具或宿主动作已移除，未执行。请在普通会话查询当前授权的工具，不要尝试旧别名。",
+    ),
+    error_entry(
+        "SCHEDULER_SPACE_RETIRED", "state", RecoveryAction.CHANGE_STRATEGY,
+        "计划引用已退役的空间，不能沿用原执行范围。请确认是否在普通会话重新建立计划，或保留停用。",
+    ),
+    *error_entries_with_hint(
+        ("REQUEST_SPACE_RETIRED", "BUSINESS_SCOPE_RETIRED"), "permission", RecoveryAction.CHANGE_STRATEGY,
+        "原请求范围已退役，不可去掉范围自动执行。先核实原回执；需要继续时请用户在普通会话重新授权。",
+    ),
+    error_entry(
+        "BUSINESS_RETIREMENT_EFFECT_UNKNOWN", "state", RecoveryAction.MANUAL_REVIEW,
+        "旧任务的实际效果尚未确认。先核对原任务和外部回执，确认是否已生效前禁止重放。",
+    ),
+    *error_entries_with_hint(
+        ("BUSINESS_RETIREMENT_OWNER_MISMATCH", "BUSINESS_RETIREMENT_TASK_ID_MISMATCH"),
+        "permission", RecoveryAction.REPORT_BLOCKER,
+        "旧任务与原归属或编号不符。请保留原记录，核对同一用户、线程和任务的权威回执，不可改绑后继续。",
+    ),
+    *error_entries_with_hint(
+        ("BUSINESS_RETIREMENT_RECEIPT_INVALID", "BUSINESS_RETIREMENT_RECORD_INVALID",
+         "BUSINESS_RETIREMENT_TASK_UNREADABLE", "BUSINESS_RETIREMENT_THREAD_UNREADABLE"),
+        "storage", RecoveryAction.REPORT_BLOCKER,
+        "旧任务、线程或退役回执无法验证。保留原件，等待宿主恢复可核实记录后再核对；勿视作已完成或重发。",
+    ),
+    error_entry(
+        "BUSINESS_RETIREMENT_TASK_CHANGED", "state", RecoveryAction.CHANGE_STRATEGY,
+        "原任务状态已变，请重新读取同一任务的最新状态和回执。不要用旧快照覆盖新进展。",
+    ),
     error_entry(
         "BACKGROUND_ROOTS_CONTINUE", "notice",
         RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
