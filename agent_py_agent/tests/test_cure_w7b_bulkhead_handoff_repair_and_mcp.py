@@ -234,6 +234,7 @@ def test_handoff_board_single_agent_rejection_and_list_cases(tmp_path: Path) -> 
     assert reject_res.effect_outcome == "not_started"
     assert reject_res.result_envelope["retryable"] is False
     assert reject_res.result_envelope["next_action"] == "use_todo_tool"
+    assert "task_progress" in reject_res.output
 
     # 3.3 Multi-agent context with real child subagent and canonical ownership allows open_case
     agent.subagents.create_run(

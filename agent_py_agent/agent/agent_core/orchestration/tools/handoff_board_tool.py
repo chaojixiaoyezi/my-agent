@@ -526,7 +526,7 @@ class ManageHandoffBoardTool(BaseTool):
                     logger.debug("handoff list_runs failed: %s", type(lookup_exc).__name__, exc_info=True)
 
             if not parent_run_id and not is_background_agent and subagent_runs_count == 0:
-                message = "当前处于单代理前台独立执行环境，无需创建跨代理交接单；单代理步骤与进度管理请改用 Todo 工具推进，请勿重试 manage_handoff_board。"
+                message = "当前仅一个代理，未创建交接单。请用 task_progress 的 update 动作记录进度，无需重试交接。"
                 details = {
                     "error_code": "SINGLE_AGENT_HANDOFF_NOT_NEEDED",
                     "effect_outcome": "not_started",
