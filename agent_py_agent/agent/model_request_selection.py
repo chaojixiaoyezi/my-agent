@@ -90,10 +90,30 @@ def supply_turn(agent, params):
     return turn if turn is not None and turn.eligible(agent, params) else None
 
 
+_ACCEPTED_ROUTES: ContextVar[object | None] = ContextVar("background_accepted_routes", default=None)
+
+
+@contextmanager
+def collect_background_samples(observe):
+    """只接收本次后台消费中被主模型循环实际接受的响应。"""
+    token = _ACCEPTED_ROUTES.set(observe)
+    try:
+        yield
+    finally:
+        _ACCEPTED_ROUTES.reset(token)
+
+
+def record_background_success(agent, params):
+    observe = _ACCEPTED_ROUTES.get()
+    if observe is not None and getattr(params, "source", "") == "background_main_agent":
+        observe(agent)
+
+
 def record_background_outage(agent, params, error):
     # 只在实际探针或主采样仍绑定原模型时记录；不用后来重读的线程猜测失败线路。
     if getattr(params, "source", "") == "background_main_agent":
-        from .conversation.background_supply_backoff import is_supply_outage, supply_route_key
+        from .conversation.background_supply_backoff import is_supply_outage, supply_binding_key, supply_route_key
 
         if is_supply_outage(error):
             error.supply_route_key = supply_route_key(agent)
+            error.supply_binding_key = supply_binding_key(agent)

@@ -1,0 +1,90 @@
+"""Owner-local synthetic outages; no provider, adapter or gateway."""
+from functools import partial
+from types import SimpleNamespace as NS
+
+import pytest
+
+from agent_py_agent.agent import model_request_selection as selection
+from agent_py_agent.agent.backends.errors import ProviderTimeoutError, ProviderTransientError
+from agent_py_agent.agent.conversation import ConversationStore, background_delivery, runtime
+from agent_py_agent.agent.conversation import background_supply_backoff as supply
+from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
+from agent_py_agent.agent.settings import model_profiles, model_scope
+
+
+@pytest.fixture(params=["tui", "feishu"])
+def case(request, tmp_path, monkeypatch):
+    channel = request.param
+    owner = "local/main" if channel == "tui" else "feishu/user/synthetic"
+    store = ConversationStore(tmp_path / channel)
+    agent = NS(conversation_store=store, home_paths=NS(owner_id=owner),
+               config=NS(model_backend="echo", model_name="demo", api_base=""))
+    scheduler = NS(runtime=NS(agent=agent, channels=object()), store=store)
+    model = NS(selection_source="thread", resolved_profile_id="primary", revision=1)
+    sent, lookups = [], []
+    names = {str(i): "简报" + str(i) for i in range(8)}
+    threads = {str(i): NS(thread_id=str(i), owner_id=owner, title="", metadata={}) for i in range(8)}
+    chats = {key: "chat-a" if key != "7" else "chat-b" for key in threads}
+
+    def route(agent, job, *, decision):
+        key = job["thread_id"]
+        return threads[key], channel, chats[key], chats[key]
+
+    def deliver(store, service, thread, context, text, metadata):
+        sent.append((context.target, text, context.idempotency_key))
+        return "sent"
+
+    def profiles(agent, operation, payload, **kwargs):
+        lookups.append(kwargs["thread_id"])
+        return {"selected": "primary", "profiles": []}
+
+    monkeypatch.setattr(model_scope, "current_model_selection", lambda agent: model)
+    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", profiles)
+    monkeypatch.setattr(background_delivery, "attention_route", route)
+    monkeypatch.setattr(background_delivery, "resolve_delivery_channels", lambda *a: object())
+    monkeypatch.setattr(background_delivery, "deliver_thread_attention", deliver)
+    monkeypatch.setattr(store.threads, "load", threads.get)
+    monkeypatch.setattr(store.tasks, "link_report", lambda thread, task: (NS(work_name=names.get(task, "")), None))
+    monkeypatch.setattr(supply, "time", NS(monotonic=lambda: 0.0))
+    notify = partial(runtime._send_supply_notice, scheduler)
+    params = NS(source="background_main_agent")
+    state = NS(agent=agent, model=model, sent=sent, notify=notify, threads=threads, lookups=lookups,
+               scheduler=scheduler, restart=lambda: runtime._supply_backoff_from_agent(agent))
+    state.backoff = state.restart()
+
+    def fail(index, thread="0", error=None):
+        def sample():
+            exc = error or ProviderTransientError("synthetic", status_code=503)
+            selection.record_background_outage(agent, params, exc)
+            raise exc
+
+        supply.consume_with_supply_guard(state.backoff, thread, 100 + index * 900, sample,
+                                         task_id=thread, notify=state.notify)
+
+    def settle(index, *, sampled=False):
+        def run():
+            if sampled:
+                selection.record_background_success(agent, params)
+            return NS(reason="completed")
+
+        supply.consume_with_supply_guard(state.backoff, "0", 100 + index * 900, run, notify=state.notify)
+
+    state.fail, state.settle = fail, settle
+    return state
+
+
+def test_only_accepted_sample_on_failed_route_recovers(case):
+    for i in range(6):
+        case.fail(i)
+    assert len(case.sent) == 1
+    case.settle(6)
+    assert len(case.sent) == 1
+    case.model.resolved_profile_id = "alternate"
+    case.settle(7, sampled=True)
+    assert len(case.sent) == 1
+    case.model.resolved_profile_id = "primary"
+    case.settle(8, sampled=True)
+    assert len(case.sent) == 2 and "已恢复" in case.sent[1][1]
+    for i in range(9, 15):
+        case.fail(i)
+    assert len(case.sent) == 3 and case.sent[0][2] != case.sent[2][2]

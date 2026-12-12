@@ -427,9 +427,12 @@ def test_notice_failure_retries_same_key_without_breaking_cooldown_or_faking_rec
     quota = SimpleNamespace(reason="provider_quota_exhausted")
     assert consume_with_supply_guard(backoff, "t", 6300, lambda: quota, notify=notify) is quota
     assert len(attempts) == 2  # 额度墙不是恢复。
+    # 额度报告也不能丢掉先前已送达的断供事件；只有明确的模型成功才收尾。
+    assert backoff.record_success("t", notify=notify) == 0
+    assert len(attempts) == 3 and attempts[-1].recovered
     for tick in range(7200, 12600, 900):
         backoff.record_failure("t", tick, notify=lambda event: "")
-    assert backoff.record_success("t", notify=notify) == 6 and len(attempts) == 2
+    assert backoff.record_success("t", notify=notify) == 6 and len(attempts) == 3
 
 
 def test_long_outage_does_not_overflow_or_repeat_notice():

@@ -3305,6 +3305,7 @@ def _model_turn_or_retry_steps(
         if isinstance(details, dict) and details.get("response_shape") == "empty_final":
             loop_params = turn.params
             raise ProviderResponseError("模型接口返回了空输出", error_code="MODEL_EMPTY_RESPONSE", details=details)
+        model_request_selection.record_background_success(agent, turn.params)
         _clear_first_turn_empty_repair(turn.params)
         # 会话运行时/长期助手 scope stream retries to one sampling request.  A later
         # successful model turn proves the provider recovered, so an isolated

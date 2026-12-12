@@ -3,6 +3,7 @@
 # 模块用途: 临时模型供应故障时暂停该会话的后台尝试，让其他会话继续运行；恢复后清除内存退避。
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     is_provider_usage_limit_error,
 )
-from ..runtime_errors import compact_error_message
+from ..model_request_selection import collect_background_samples
 
 _Report = TypeVar("_Report")
 QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
@@ -33,6 +34,20 @@ def is_supply_outage(exc):
 
 
 def supply_route_key(agent):
+    # 持久路线不含线程版本、进程盐、请求头或认证字段。不同线程选择同一档案时共享故障。
+    from ..settings.model_scope import current_model_selection
+
+    config = getattr(agent, "config", None)
+    if config is None:
+        return ""
+    selection = current_model_selection(agent)
+    profile = selection.resolved_profile_id if selection else "default"
+    identity = [profile, *(getattr(config, key, "") for key in ("model_backend", "model_name", "api_base"))]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def supply_binding_key(agent):
+    # 前台快速切换仍须匹配原会话的精确、进程内绑定。
     from ..settings.connection_revision import connection_revision
     from ..settings.model_scope import current_model_selection
     from ..settings.thread_model_selection import _FINGERPRINT_CONNECTION_FIELDS
@@ -94,6 +109,7 @@ class ProviderSupplyBackoff:
         self._base = max(1.0, float(base_seconds))
         self._cap = max(self._base, float(max_seconds))
         self._streaks: dict[str, _Streak] = {}
+        self._episodes: dict[str, _Streak] = {}
 
     # LLM: 只读本实例的 deadline；恰好到期即可尝试，就绪扫描与实际消费使用同一判据。
     # 函数用途: 判断某会话是否已结束供应冷却，不读取时钟、不领取或消费任务。
@@ -105,7 +121,7 @@ class ProviderSupplyBackoff:
         if streak is None or now >= streak.retry_at:
             return 0.0
         key, since = streak.outage
-        return since if key and key == supply_route_key(agent) else 0.0
+        return since if key and key == supply_binding_key(agent) else 0.0
 
     def next_attempt_at(self, thread_id: str) -> float:
         streak = self._streaks.get(str(thread_id))
@@ -114,22 +130,25 @@ class ProviderSupplyBackoff:
     # LLM: now 是失败时刻；保持原指数、封顶和日志字段，不能改成持久 policy 的失败计数。
     # 函数用途: 增加该会话的内存失败次数并推迟下次尝试，返回供日志使用的事实。
     def record_failure(
-        self, thread_id: str, now: float, *, task_id: str = "", error_type: str = "", route_key: str = "", notify: _Notify | None = None,
+        self, thread_id: str, now: float, *, task_id: str = "", error_type: str = "", route_key: str = "",
+        binding_key: str = "", notify: _Notify | None = None,
     ) -> dict[str, object]:
         key = str(thread_id)
         streak = self._streaks.setdefault(key, _Streak(now))
-        if streak.outage[0] != route_key:
-            streak.outage = (route_key, now)
+        if streak.outage[0] != binding_key:
+            streak.outage = (binding_key, now)
         streak.failures += 1
         # 只翻倍上次等待，封顶后不再计算不断增长的 2**n（长期断供也不能溢出）。
         streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
         streak.retry_at = now + streak.delay
-        if (notify and not streak.notified_label and streak.failures >= _SUPPLY_NOTICE_FAILURE_COUNT
-                and now - streak.first_failure_at >= _SUPPLY_NOTICE_AFTER_SECONDS):
-            if streak.notice is None:
-                streak.notice = SupplyNotice(key, task_id, streak.first_failure_at, error_type, streak.delay, uuid4().hex)
-            # 同会话由原调度车道串行消费。发送失败的下一次尝试复用同一幂等键。
-            streak.notified_label = _send_notice(notify, streak.notice)
+        if notify:
+            episode = self._episodes.setdefault(route_key or key, _Streak(now))
+            episode.failures += 1
+            if (not episode.notified_label and episode.failures >= _SUPPLY_NOTICE_FAILURE_COUNT
+                    and now - episode.first_failure_at >= _SUPPLY_NOTICE_AFTER_SECONDS):
+                if episode.notice is None:
+                    episode.notice = SupplyNotice(key, task_id, episode.first_failure_at, error_type, streak.delay, uuid4().hex)
+                episode.notified_label = _send_notice(notify, episode.notice)
         return {
             "thread_id": key,
             "consecutive_failures": streak.failures,
@@ -137,13 +156,20 @@ class ProviderSupplyBackoff:
             "next_attempt_at": streak.retry_at,
         }
 
-    def record_success(self, thread_id: str, *, notify: _Notify | None = None) -> int:
+    def clear_cooldown(self, thread_id: str) -> int:
         streak = self._streaks.pop(str(thread_id), None)
-        if streak is None:
-            return 0
-        if notify and streak.notified_label and streak.notice:
-            _send_notice(notify, replace(streak.notice, recovered_label=streak.notified_label))
-        return streak.failures
+        return streak.failures if streak else 0
+
+    def recover_route(self, route_key, notify, expected=None):
+        if expected is not None and self._episodes.get(route_key) is not expected:
+            return
+        episode = self._episodes.pop(route_key, None)
+        if notify and episode and episode.notified_label and episode.notice:
+            _send_notice(notify, replace(episode.notice, recovered_label=episode.notified_label))
+
+    def record_success(self, thread_id: str, *, notify: _Notify | None = None) -> int:
+        self.recover_route(str(thread_id), notify)
+        return self.clear_cooldown(thread_id)
 
 
 def _send_notice(notify: _Notify, notice: SupplyNotice) -> str:
@@ -172,9 +198,23 @@ def consume_with_supply_guard(
 ) -> _Report | None:
     if not backoff.should_attempt(thread_id, now):
         return None
+    accepted = {}
+
+    def observe(agent):
+        # 冻结成功时已存在的事件，不能用较早的响应清掉稍后才开始的新一轮故障。
+        if backoff._episodes:
+            route = supply_route_key(agent)
+            if episode := backoff._episodes.get(route):
+                accepted[route] = episode
+
     started = time.monotonic()
     try:
-        report = run()
+        with collect_background_samples(observe):
+            try:
+                report = run()
+            finally:
+                for route, episode in accepted.items():
+                    backoff.recover_route(route, notify, episode)
     except Exception as exc:
         # 回合内短重试可能持续数分钟；按失败时刻起算，避免沿用 tick 起点导致冷却已过期。
         failed_at = now + (time.monotonic() - started)
@@ -182,9 +222,8 @@ def consume_with_supply_guard(
             raise
         return None
     if report is not None:
-        # 额度耗尽的系统提示也会返回报告，结束退避但不是服务恢复。
-        quota_wall = getattr(report, "reason", "") == QUOTA_NOTICE_REPORT_REASON
-        _note_supply_recovery(backoff, thread_id, None if quota_wall else notify)
+        # 报告只结算该线程的调度冷却；不证明有任何模型响应。
+        _clear_supply_cooldown(backoff, thread_id)
     return report
 
 
@@ -196,18 +235,19 @@ def _absorb_provider_supply_failure(
 ) -> bool:
     if not is_provider_transient_error(exc):
         return False
-    payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=type(exc).__name__, notify=notify,
+    payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=type(exc).__name__,
+                                     notify=notify if getattr(exc, "supply_route_key", "") else None,
+                                     binding_key=getattr(exc, "supply_binding_key", ""),
                                      route_key=getattr(exc, "supply_route_key", ""))
     payload["error_type"] = exc.__class__.__name__
-    payload["error"] = compact_error_message(exc)
     _print_supply_event("provider_supply_backoff", payload)
     return True
 
 
 # LLM: 非 None 报告清供应退避，不证明业务交付成功；只有此前确有失败时输出恢复事件。
 # 函数用途: 清除当前会话的冷却记录，并按原次数打印一次恢复日志。
-def _note_supply_recovery(backoff: ProviderSupplyBackoff, thread_id: str, notify: _Notify | None) -> None:
-    failed_attempts = backoff.record_success(thread_id, notify=notify)
+def _clear_supply_cooldown(backoff: ProviderSupplyBackoff, thread_id: str) -> None:
+    failed_attempts = backoff.clear_cooldown(thread_id)
     if failed_attempts:
         _print_supply_event(
             "provider_supply_resumed",
