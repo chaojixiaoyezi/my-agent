@@ -111,7 +111,26 @@ def _routine_request_blockers(task: Any, request: Any, extra_safe_roots: tuple[s
 
 # 函数用途: task 自己的工作区根(原始文本,fallback path_scope 与围栏判定共用)。
 def _task_root_text(task: Any) -> str:
+    if getattr(task, "parent_id", ""):
+        return str(getattr(task, "agent_run_workspace_dir", "") or "").strip()
     return str(getattr(task, "task_workspace_dir", "") or getattr(task, "task_dir", "") or "").strip()
+
+
+def _assigned_work_roots(task):
+    """共享任务根和代理状态目录不能因宽泛的委派上限变成孩子的输出根。"""
+    own = Path(task.agent_run_workspace_dir or "")
+    if not own.is_absolute() or own.resolve() != own or own == Path(task.task_workspace_dir or ""):
+        return []
+    roots = [own]
+    shared = Path(task.task_workspace_dir)
+    constraints = task.attributes.get("delegation_constraints") or {}
+    outputs = constraints.get("allowed_output_dirs") if isinstance(constraints, dict) else None
+    for raw in outputs if isinstance(outputs, (tuple, list)) else ():
+        root = Path(raw)
+        if (root.is_absolute() and root.resolve() == root and not shared.is_relative_to(root)
+                and not own.is_relative_to(root) and not root.is_relative_to(own.parent)):
+            roots.append(root)
+    return roots
 
 
 # 函数用途: 申请里显式给出的路径范围(path_scope+cwd_scope,去空去重)。
@@ -177,7 +196,7 @@ def _work_roots(task, owner):
 
 def _check_inheritance(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset()):
     from ..contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
-    from ..path_access_policy import PathAccessPolicy
+    from ..path_access_policy import TASK_ROOT_LAYOUT, PathAccessPolicy, task_root_containing
     from ..settings.owner_permission_config import read_owner_tool_policy
     from ..user_space.approval_mode import deployment_approval_config
     from .capability_scope import partition_capability_paths_by_owner
@@ -202,17 +221,24 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
     writes = WRITE_TOOL_NAMES.intersection(tools) or "run_command" in tools
     external = _work_roots(task, home.owner_home_dir)
     outside_owner = []
+    if writes:
+        own = _assigned_work_roots(task)
+        forbidden = [Path(r).resolve() for r in (*task.forbidden_write_roots, *task.locked_files)]
     for raw in paths:
         path = Path(raw)
         if not path.is_absolute() or path.resolve() != path:
             return "CAPABILITY_PATH_CHANGED"
-        # 运行记录树不能被宽父目录、兄弟任务或用户工作区授权穿透。
         if writes:
-            own = _task_safe_roots(task, (task.agent_run_workspace_dir,))
-            if path == home.owner_home_dir or (
-                path.is_relative_to(home.owner_runs_dir) and not _within_any(raw, own)
-            ):
+            # 子代理执行门允许更具体的根覆盖祖先禁写项，故在生成根之前先核对全部任务命名空间。
+            if (path == home.owner_home_dir or _within_any(raw, forbidden)
+                    or any(root.is_relative_to(path) for root in forbidden)):
                 return "PARENT_WRITE_LIMIT"
+            if path.is_relative_to(home.owner_home_dir):
+                namespace = path.relative_to(home.owner_home_dir).parts[0].casefold()
+                if any(namespace == name for name, _ in TASK_ROOT_LAYOUT):
+                    task_root = task_root_containing(path, home.owner_home_dir)
+                    if not any(task_root in root.parents and path.is_relative_to(root) for root in own):
+                        return "PARENT_WRITE_LIMIT"
         if not path.is_relative_to(home.owner_home_dir):
             outside_owner.append(path)
             if not any(path.is_relative_to(root) for root in external):
@@ -312,7 +338,7 @@ def settle_capability_request(manager, run_id, request_id, *, registry=None, ext
     request = next((item for item in task.capability_requests if item.id == request_id), None)
     if request is None or request.from_run_id != task.id or request.status not in {"OPEN", "GRANTED"}:
         return _defer("CAPABILITY_REQUEST_CHANGED", "申请已变化，请查看当前申请状态，勿重复提交。")
-    roots = _task_safe_roots(task, ())
+    roots = _assigned_work_roots(task) if task.parent_id else _task_safe_roots(task, ())
     outside = any(not _within_any(p, roots) for p in _requested_paths(request))
     # 只有真实委派边可以继承。额外候选根还须逐项通过原路径门、父权限和用户当前策略。
     home = getattr(manager, "home_paths", None)

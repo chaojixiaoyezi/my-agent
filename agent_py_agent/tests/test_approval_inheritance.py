@@ -491,3 +491,98 @@ def test_authority_gap_names_next_decider(tmp_path, bind_test_subagent_run, nest
     assert payload["escalation_target"] == ("parent_of_parent" if nested else "owner")
     assert "write_file" in payload["message"]
     assert not agent.subagents.load(child.id).capability_grants
+
+
+def _workspace_child(agent, **attrs):
+    root = agent.home_paths.owner_runs_dir / "2026-12-12" / "shared"
+    snapshot = agent.tools.runtime_snapshot(run_id="main-parent", wait_for_mcp=False)
+    return agent.subagents.create_run(
+        goal="整理", thought="核对", plan=["写入"], parent_id="main-parent", root_id="main-parent",
+        depth=1, allowed_tools=["read_file", "write_file"], parent_access_mode=agent.config.access_mode,
+        attributes={DIRECT_PARENT_TOOL_AUTHORITY_ATTR: creation_tool_authority_snapshot(snapshot),
+                    "run_workspace": {"task_root": str(root), "work_dir": str(root / "work"),
+                                      "output_dir": str(root / "output")}, **attrs})
+
+
+@pytest.mark.parametrize("channel", ["feishu", "local"])
+def test_child_task_guard_survives_settlement(tmp_path, bind_test_subagent_run, channel):
+    from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
+    from agent_py_agent.agent.agent_core.runtime.capability_refresh import refresh_subagent_capabilities
+    from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
+    from agent_py_agent.agent.tooling.write_boundary import validate_write_boundary
+
+    agent, _ = _host(tmp_path, channel)
+    child = _workspace_child(agent)
+    owner = agent.home_paths.owner_home_dir
+    other = owner / "tasks" / "2026-12-12" / "other-task"
+    target = other / "work" / "agents" / "victim" / "canonical_state.json"
+    target.parent.mkdir(parents=True)
+
+    def start(task):
+        task.status = "RUNNING"
+        task.runner_active_attempt_id = "active"
+
+    agent.subagents.mutate(child.id, start)
+    bind_test_subagent_run(agent, child.id, attempt_id="active")
+    params = ToolLoopExecuteParams(user_prompt="核对", memories=[], runtime_injections=[], prompt_files=[],
+        tool_catalog_section="", tool_recommendations_section="", tool_context=[], effective_on_chunk=None,
+        allowed_tools=["read_file"], write_boundary={}, task_attributes={"agent_run_workspace_dir": child.agent_run_workspace_dir},
+        request_id="request", run_id=child.id, task_id=child.root_id, one_shot_tool_calls=set(), executed_tools=[],
+        archive_tool_calls=[], attempt_id="active", context_scope="task_local",
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(allowed_tools=["read_file"], run_id=child.id))
+
+    def assert_blocked():
+        live = refresh_subagent_capabilities(agent, params)
+        assert "write_file" in live.tool_runtime_snapshot.available_tool_names
+        boundary = write_boundary_with_runtime_ledger(agent, live, for_tool_dispatch=True)
+        assert validate_write_boundary("write_file", {"path": str(target), "content": "x"},
+            workspace_root=Path(boundary.get("execution_cwd") or owner),
+            workspace_roots=[Path(r) for r in boundary.get("execution_workspace_roots", [])],
+            owner_scope_root=str(owner), write_boundary=boundary)
+
+    assert_blocked()
+    result = CapabilityRequestTool(agent).execute({
+        "problem": "核对", "requested_tools": ["write_file"], "path_scope": [str(other)]})
+    assert_blocked()
+    body = json.loads(result.output)
+    assert body["status"] == "OPEN" and body["reason_code"] == "PARENT_WRITE_LIMIT"
+    assert not agent.subagents.load(child.id).capability_grants
+
+
+@pytest.mark.parametrize("guard", ["audits", "custom"])
+def test_child_guard_includes_other_layout_and_forbidden_roots(tmp_path, bind_test_subagent_run, guard):
+    agent, target = _host(tmp_path)
+    child = _workspace_child(agent)
+    if guard == "custom":
+        agent.subagents.mutate(child.id, lambda task: task.forbidden_write_roots.append(str(target)))
+    else:
+        target = agent.home_paths.owner_home_dir / guard
+    body, _ = _ask(agent, child, target / "another", bind_test_subagent_run)
+    assert body["status"] == "OPEN" and body["reason_code"] == "PARENT_WRITE_LIMIT"
+
+
+@pytest.mark.parametrize("case", ["root", "work", "sibling", "own", "assigned", "implicit"])
+def test_shared_root_is_not_a_child_workspace(tmp_path, bind_test_subagent_run, case):
+    agent, _ = _host(tmp_path)
+    other = _workspace_child(agent)
+    root = Path(other.task_workspace_dir)
+    assigned = root / "output" / "assigned"
+    attrs = {}
+    if case in {"assigned", "sibling"}:
+        attrs["delegation_constraints"] = {"allowed_read_inputs": [str(root)],
+            "allowed_output_dirs": [str(assigned if case == "assigned" else root)]}
+    child = _workspace_child(agent, **attrs)
+    own = Path(child.agent_run_workspace_dir)
+    if case == "implicit":
+        bind_test_subagent_run(agent, child.id)
+        result = CapabilityRequestTool(agent).execute({"problem": "整理", "requested_tools": ["write_file"]})
+        assert json.loads(result.output)["granted_path_scope"] == [str(own)]
+        return
+    target = {"root": root, "work": root / "work", "sibling": Path(other.agent_run_workspace_dir),
+              "own": own, "assigned": assigned}[case]
+    body, _ = _ask(agent, child, target, bind_test_subagent_run)
+    if case in {"own", "assigned"}:
+        assert body["status"] == "GRANTED" and body["granted_path_scope"] == [str(target)]
+    else:
+        assert body["status"] == "OPEN" and body["reason_code"] == "PARENT_WRITE_LIMIT"
+        assert not agent.subagents.load(child.id).capability_grants
