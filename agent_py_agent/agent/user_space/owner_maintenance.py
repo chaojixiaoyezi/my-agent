@@ -361,9 +361,12 @@ def advance_scheduler_history_slice(
 
 def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -> bool:
     from ..local_storage.fts_upgrade import next_upgrade_at
+    from .business_retirement import retirement_due
 
     home = Path(owner_home)
     current = float(now if now is not None else time.time())
+    if home.is_dir() and retirement_due(home):
+        return True
     previous = _read_fts_maintenance_state(_maintenance_state_path(home))
     maintenance_fence(previous)
     maintenance_fence(previous.get('storage_maintenance', {}))
@@ -699,6 +702,7 @@ def run_owner_retention_if_due(
     quota_max_entries: int | None = None,
     config: object = None,
 ) -> OwnerMaintenanceResult:
+    from .business_retirement import advance_business_retirement, retirement_due
     from .managed_owner_generation import require_managed_owner_generation
 
     require_managed_owner_generation("request_admission")
@@ -708,6 +712,9 @@ def run_owner_retention_if_due(
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with locked_json_path(state_path):
+        retirement = None
+        if retirement_due(Path(home.owner_home_dir)):
+            retirement = advance_business_retirement(_default_identity_home(home))
         previous = _read_fts_maintenance_state(state_path)
         maintenance_fence(previous)
         maintenance_fence(previous.get('storage_maintenance', {}))
@@ -720,6 +727,8 @@ def run_owner_retention_if_due(
             # 一个不可读的 FTS 候选保留原续点，仍让已到期的留存处理其他库。
             projection = None
         if not retention_due:
+            if projection is None and retirement is not None:
+                return OwnerMaintenanceResult(True, "business_retirement_" + retirement["state"])
             return _write_local_fts_projection(state_path, previous, projection)
         if _storage_fence_lagging(previous):
             # 不续旧storage快照的游标与旧裁决：去掉后配额续片不再适用，本拍由保留服务重新判定，各通道从头开新一轮。

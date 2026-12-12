@@ -126,20 +126,15 @@ def push_owner(value):
 # LLM: 字段闭合，外部不能设置路径、角色、工具授权、回调或owner冻结字段；内容只作不可信事件。
 # 函数用途: 规范化一次推送的正文、会话策略和业务幂等键。
 def validate_push_payload(body):
-    managed_fields = {'subscription_id', 'source_ref', 'event_revision'}
+    if {"subscription_id", "source_ref", "event_revision"} & body.keys():
+        raise RemotePushError("REMOTE_PUSH_SUBSCRIPTION_REMOVED", 410)
     allowed = {"target_owner", "instruction", "title", "idempotency_key", "event_id", "source_kind",
-               "thread_mode", "thread_reuse_key", "context_payload", "context_snapshot"} | managed_fields
+               "thread_mode", "thread_reuse_key", "context_payload", "context_snapshot"}
     if set(body) - allowed:
         raise RemotePushError("REMOTE_PUSH_SCHEMA_INVALID")
     result = dict(body)
-    managed = bool(managed_fields & result.keys())
-    if managed and (not managed_fields <= result.keys()
-            or any(type(result.get(key)) is not str or not result[key] or len(result[key].encode()) > 128
-                   for key in ('subscription_id', 'source_ref', 'event_id'))
-            or type(result['event_revision']) is not int or result['event_revision'] < 0):
-        raise RemotePushError('REMOTE_PUSH_SCHEMA_INVALID')
     key = result.get("idempotency_key") or result.get("event_id")
-    if not managed and result.get("idempotency_key") and result.get("event_id") and result["idempotency_key"] != result["event_id"]:
+    if result.get("idempotency_key") and result.get("event_id") and result["idempotency_key"] != result["event_id"]:
         raise RemotePushError("REMOTE_PUSH_SCHEMA_INVALID")
     result["idempotency_key"] = key
     for name, limit in (("target_owner", 256), ("instruction", 32768), ("idempotency_key", 256)):
@@ -373,30 +368,16 @@ def enqueue_remote_push(server, body, entry, token_id):
 # LLM: state锁串行幂等与rate；线程hash另含mode前缀，new_thread与reuse_key不能同标签碰撞。prepared恢复仍复用原ID。
 # 函数用途: 验证并耐久接纳一次推送，重复业务键返回原接收结果。
 def accept_remote_push(server, raw, headers, peer):
-    from contextlib import ExitStack
-
-    with ExitStack() as stack:
-        return _accept_remote_push(server, raw, headers, peer, stack=stack)
-
-
-def _accept_remote_push(server, raw, headers, peer, *, stack):
     root, current = remote_push_root(server), time.time()
     row, body, nonce = authenticate_push(root, raw, headers, peer, current)
     consume_push_nonce(root, row["token_id"], nonce, current)
-    managed = None
-    if 'subscription_id' in body:
-        from .business_event_ingress import prepare_subscription_push
-        # 即使返回旧受理回执，也先重核当前来源/Owner/space/权限，不能借旧receipt续权。
-        managed = prepare_subscription_push(server, body, row, stack=stack)
     path = root / "receipts.json"
     with locked_json_path(path, blocking=False):
         state = read_push_json(root, "receipts.json")
         entries, threads = state.setdefault("entries", {}), state.setdefault("threads", {})
-        identity = ([body['target_owner'], body['subscription_id'], body['source_ref'], body['event_id'], body['event_revision']]
-            if managed is not None else [row["token_id"], body["target_owner"], body["idempotency_key"]])
+        identity = [row["token_id"], body["target_owner"], body["idempotency_key"]]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-        digest = (managed.intent['event_digest'] if managed is not None else
-            hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest())
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
         entry = entries.get(key)
         if entry is not None and entry["digest"] != digest:
             raise RemotePushError("REMOTE_PUSH_IDEMPOTENCY_CONFLICT", 409)
@@ -423,21 +404,9 @@ def _accept_remote_push(server, raw, headers, peer, *, stack):
                 "target_owner": body["target_owner"], "thread_id": thread_id,
                 "run_id": "req_remote_" + key, "queued_at": current,
             }}
-            if managed is not None:
-                # 不分配虚假的模型run/thread；任务受理后只返回原SessionTask/operation引用。
-                entry['receipt'].pop('run_id')
-                entry['receipt'].pop('thread_id')
             stamps.append(current)
             persist_push_json(path, state)
-        if managed is not None:
-            if 'managed_intent' not in entry:
-                entry['managed_intent'] = managed.intent
-                persist_push_json(path, state)
-            result = managed.dispatch(entry['managed_intent'])
-            entry['receipt'].update(task_id=result['task_id'], operation_id=result['operation_id'],
-                request_id=result['request_id'], subscription_id=body['subscription_id'])
-        else:
-            enqueue_remote_push(server, body, entry, row["token_id"])
+        enqueue_remote_push(server, body, entry, row["token_id"])
         entry["accepted"] = True
         persist_push_json(path, state)
         return dict(entry["receipt"])

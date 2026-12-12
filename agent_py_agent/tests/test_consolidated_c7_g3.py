@@ -473,20 +473,20 @@ def test_im_capture_freezes_route_and_origin_and_only_structured_self_override(t
     monkeypatch.setattr(control_service, 'resolve_loaded_gateway_scope_agent', lambda base, scope: agent)
     set_route_mode(agent, thread, True, actor_id='ou_a', channel='feishu')
     scope = GatewayControlScope('ou_a', 'feishu', 'oc_source', metadata={'message_id': 'message-original'})
-    snapshot = capture_gateway_input_context(agent, scope)[0]
+    snapshot = capture_gateway_input_context(agent, scope)
     assert snapshot['mode'] == 'delegated'
     assert snapshot['route_mode_frozen'] is True
     assert snapshot['route_origin'] == {'channel': 'feishu', 'chat_id': 'oc_source', 'thread_id': thread.thread_id,
                                         'message_id': 'message-original', 'owner_id': agent.home_paths.owner_id}
     set_route_mode(agent, thread, False, actor_id='ou_a', channel='feishu')
-    assert capture_gateway_input_context(agent, scope)[0]['mode'] == 'original'
+    assert capture_gateway_input_context(agent, scope)['mode'] == 'original'
     assert snapshot['route_mode_frozen'] is True
     assert snapshot['route_origin']['thread_id'] == thread.thread_id
     set_route_mode(agent, thread, True, actor_id='ou_a', channel='feishu')
-    override = capture_gateway_input_context(agent, replace(scope, metadata={**scope.metadata, 'route_self_execution': True}))[0]
+    override = capture_gateway_input_context(agent, replace(scope, metadata={**scope.metadata, 'route_self_execution': True}))
     assert override['mode'] == 'original' and override['route_mode_frozen'] is True
     assert route_setting(agent, thread, actor_id='ou_a', channel='feishu')['enabled'] is True
-    text = capture_gateway_input_context(agent, replace(scope, metadata={**scope.metadata, 'text': '你自己做 不要委派'}))[0]
+    text = capture_gateway_input_context(agent, replace(scope, metadata={**scope.metadata, 'text': '你自己做 不要委派'}))
     assert text['mode'] == 'delegated'
 
 
@@ -498,7 +498,7 @@ def test_legacy_enable_is_not_upgraded_to_persistent_route(tmp_path, monkeypatch
     _write_legacy_preference(agent, 'feishu', 'ou_a')
     monkeypatch.setattr('agent_py_agent.agent.gateway_parts.control_service._request_agent_for_scope', lambda base, scope: agent)
     monkeypatch.setattr(control_service, 'resolve_loaded_gateway_scope_agent', lambda base, scope: agent)
-    snapshot = capture_gateway_input_context(agent, GatewayControlScope('ou_a', 'feishu', 'oc_source'))[0]
+    snapshot = capture_gateway_input_context(agent, GatewayControlScope('ou_a', 'feishu', 'oc_source'))
     assert snapshot['mode'] == 'original'
     assert route_setting(agent, thread, actor_id='ou_a', channel='feishu')['enabled'] is False
 
@@ -573,10 +573,10 @@ def _empty_owner_route_case(tmp_path, owner_kind, *, enabled=False):
 
 def _route_capture(agent, scope, entry):
     if entry == 'agent':
-        return capture_gateway_input_context(agent, scope)[0]
+        return capture_gateway_input_context(agent, scope)
     return capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope,
-        capability_root=agent.root)[0]
+        capability_root=agent.root)
 
 
 @pytest.mark.parametrize('owner_kind', ['user', 'group'])

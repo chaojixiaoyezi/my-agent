@@ -542,6 +542,8 @@ def _run_gateway_ask_with_model(context: request_context.GatewayAskRunContext, *
 def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunContext, *, captured=None, park=True):
 
     request = context.request
+    if request.get(request_space.REQUEST_SPACE_KEY) is not None:
+        raise request_space.RetiredRequestSpaceError()
     prompt = str(request.get("prompt") or request.get("goal") or "").strip()
     if not prompt:
         raise ValueError(_EMPTY_PROMPT_MESSAGE)
@@ -1390,11 +1392,6 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
             attrs = {**(attrs or {}), "conversation_task_id": task_id}
     actor = _gateway_host_actor(context.agent, conversation, context.request_id)
 
-    space = None
-    if request_space.REQUEST_SPACE_KEY in request:
-        space = request_space.request_space_for_execution(request, owner_id=str(context.agent.home_paths.owner_id),
-            thread_id=conversation.thread_id,
-            actor_id=actor.actor_id if actor is not None else str(request.get("user_id") or ""))
     references = _gateway_message_references(request, conversation)
 
     injections = request_prompt.gateway_injections(request, conversation)
@@ -1462,9 +1459,6 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
         task_attributes=attrs,
         host_foreground_interactive=_gateway_foreground_interactive(inputs, actor),
         host_channel_actor=actor,
-        host_session_space=space,
-        memory_recall_scope=request_space.gateway_memory_recall_scope(context.agent, space,
-            channel_actor=actor, request_id=context.request_id),
         host_message_references=references,
         host_message_context=host_input,
         context_scope="conversation" if conversation.thread_id else "default",
@@ -2014,7 +2008,6 @@ def _apply_gateway_request_failure(agent, context, response, error):
         response["effect_outcome"] = "unknown"
     if isinstance(error, GatewayHistoryRepairUnsettledError):
         response["user_error"] = error.user_message
-    from .request_space import GatewayMemoryScopeError
     from .workspace_scope import GatewayWorkspaceScopeError
 
     if isinstance(error, (GatewayWorkspaceScopeError, request_context.GatewayDelegatedScopeError,
@@ -2024,9 +2017,9 @@ def _apply_gateway_request_failure(agent, context, response, error):
     if isinstance(error, SystemCommandRoutingError):
         response["user_error"] = str(error)
         response["effect_outcome"] = "not_started"
-    if isinstance(error, GatewayMemoryScopeError):
+    if isinstance(error, request_space.RetiredRequestSpaceError):
         response["user_error"] = str(error)
-        response["side_effect_state"] = error.side_effect_state
+        response["effect_outcome"] = "unknown"
     from ..conversation.compact_guard import ConversationCompactError
     from ..runtime_errors import runtime_error_report
 

@@ -955,6 +955,31 @@ def _plugin_body_is_only_turn_input(store, task, turn_id):
 
 # LLM: 原任务、原sender插件绑定、目标和owner是唯一出处；不读前缀/正文/模型metadata。关闭/报告中断返回wake未处理，重入只补账，不经普通异常释放正文重跑模型。
 # 函数用途: 在任何Goal或模型准备前拦截已排队的旧插件业务SessionTask。
+def _retire_business_wake(runtime, thread, request):
+    from ..user_space.business_retirement import archive_retired_wake
+    from .retired_business import legacy_business_assignment, legacy_business_thread
+    from .session_task_report import report_task_result
+
+    task_id = _session_task_run_id(request)
+    task = runtime.store.session_tasks.load(task_id) if task_id else None
+    if not (legacy_business_thread(thread) or (task is not None and legacy_business_assignment(task))):
+        return None
+    home = runtime.agent.home_paths
+    if (thread.owner_id != str(home.owner_id)
+            or (task is not None and task.target_thread_id != thread.thread_id)):
+        raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
+    archive_retired_wake(home, runtime.store, thread, task)
+    terminal = task is not None and task.status in SESSION_TASK_TERMINAL_STATUSES
+    reason = "legacy_business_result_preserved" if terminal else "legacy_business_effect_unknown"
+    handled = report_task_result(runtime.agent, task) if terminal else True
+    return BackgroundMainAgentReport(
+        thread_id=thread.thread_id, task_id=request.task_id, reason=request.reason,
+        response="", route_channel="internal", route_target="", created_at=time.time(),
+        delivery_status="suppressed", delivery_reason=reason, wake_handled=handled,
+        task_status=task.status if task is not None else "",
+    )
+
+
 def _refuse_plugin_session_task(runtime, thread, request):
     from .business_contracts import BusinessExecutionContext
     from .host_actor import is_plugin_business_source_thread
@@ -1103,6 +1128,9 @@ class BackgroundMainAgentRuntime:
             return BackgroundMainAgentReport(thread_id=thread.thread_id, task_id=request.task_id, reason=request.reason,
                 response="", route_channel="internal", route_target="", created_at=time.time(),
                 delivery_status="suppressed", delivery_reason="task_learning_queue_only", wake_handled=True)
+        retired = _retire_business_wake(self, thread, request)
+        if retired is not None:
+            return retired
         refused = _refuse_plugin_session_task(self, thread, request) or _refuse_plugin_session_message(self, thread, request)
         if refused is not None:
             return refused

@@ -1932,11 +1932,9 @@ def _prepare_http_gateway_input(server, scope, payload):
     if server.agent is not None and admin_private_host_paths(
             server.agent.config, server.agent.home_paths.root, prepared):
         prepared = {**prepared, "metadata": {**prepared["metadata"], "host_path_display": "full"}}
-    snapshot, space = capture_gateway_input_context(server.agent, replace(scope, resolved_owner=frozen_request_owner(prepared)))
+    snapshot = capture_gateway_input_context(server.agent, replace(scope, resolved_owner=frozen_request_owner(prepared)))
     if snapshot is not None:
         prepared[IM_DISPATCH_KEY] = snapshot
-    if space is not None:
-        prepared[REQUEST_SPACE_KEY] = space
     return prepared
 
 

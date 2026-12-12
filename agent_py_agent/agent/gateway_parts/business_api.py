@@ -2179,7 +2179,7 @@ def local_business_context(host, *, model=False):
                 '操作尚未开始，请检查原线程及任务记录。')) from error
     local_actor = actor is not None and actor.channel in LOCAL_PRIVATE_CHANNELS
     local_binding = _model_request_binding(host) if local_actor else None
-    from .request_space import REQUEST_SPACE_KEY, request_space_for_execution
+    from .request_space import REQUEST_SPACE_KEY, read_legacy_request_space
 
     def accepted_space():
         snapshot = getattr(current_run, 'host_session_space', None)
@@ -2187,7 +2187,7 @@ def local_business_context(host, *, model=False):
             return None
         if actor is None:
             raise ValueError('受理空间缺少当前宿主发起人')
-        return request_space_for_execution({REQUEST_SPACE_KEY: snapshot}, owner_id=host.home_paths.owner_id,
+        return read_legacy_request_space({REQUEST_SPACE_KEY: snapshot}, owner_id=host.home_paths.owner_id,
             thread_id=actor.source_thread_id, actor_id=actor.actor_id)
 
     try:

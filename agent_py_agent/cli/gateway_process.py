@@ -844,15 +844,6 @@ def _start_gateway_http(agent, paths, http_port: int) -> GatewayHTTPServer | Non
     if http_port <= 0:
         return None
     config = agent.config
-    if bool(getattr(config, "business_spaces_enabled", False)):
-        from ..agent.gateway_parts.business_host_ports import wire_business_host_ports
-
-        wire_business_host_ports(agent)
-        if getattr(agent, "tools", None) is not None:
-            from ..agent.gateway_parts.business_api import register_business_tools
-
-            register_business_tools(agent)
-
     http_params = GatewayHTTPServerParams(
         auth_middleware=_build_gateway_auth_middleware(config),
         bind_host=getattr(config, "gateway_bind_host", "127.0.0.1"),

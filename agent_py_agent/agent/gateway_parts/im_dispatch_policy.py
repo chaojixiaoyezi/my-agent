@@ -24,15 +24,11 @@ if TYPE_CHECKING:
 IM_DISPATCH_KEY = "host_im_dispatch.v1"
 
 
-def _space_enabled(config):
-    return bool(getattr(config, "business_spaces_enabled", False))
-
-
 # LLM: 原Agent入口保留可信身份与能力上界；仅按准确绑定读取route，已接受的请求不经过此入口重算。
 # 函数用途: 为IM宿主冻结当前会话路由与来源，不从正文推断单轮覆盖。
-def capture_gateway_input_context(base_agent, scope) -> tuple[dict | None, dict | None]:
+def capture_gateway_input_context(base_agent, scope) -> dict | None:
     if base_agent is None:
-        return None, None
+        return None
     from .control_service import resolve_gateway_scope_owner, resolve_loaded_gateway_scope_agent
 
     local_transcript = supports_transcript_delivery(scope.channel)
@@ -43,7 +39,7 @@ def capture_gateway_input_context(base_agent, scope) -> tuple[dict | None, dict 
         from ..owner_scoped_pool import _config_with_owner
         from .request_worker import _config_without_runtime_paths
 
-        # 受理只读快照不应构造完整Owner Agent；冷/热共用原线程、策略和空间事实。
+        # 受理只读快照不应构造完整Owner Agent；冷/热共用原线程和策略事实。
         # 配置仍沿原pool个性化规则，不能继承基础Owner已解析的绝对运行目录。
         owner = resolve_gateway_scope_owner(base_agent, scope)
         home = home_paths_with_owner(resolve_home_paths(base_agent.home_paths.root),
@@ -63,18 +59,14 @@ def capture_gateway_input_context(base_agent, scope) -> tuple[dict | None, dict 
             thread = route_thread_for_paths(agent.home_paths, agent.config, scope)
     except (DataCorruptionError, OSError, PermissionError, ValueError):
         # 本地通道原先不读线程；读不到时保持原无快照受理，IM 通道仍按原合同报错。
-        if local_transcript and not _space_enabled(agent.config):
-            return None, None
+        if local_transcript:
+            return None
         raise
-    from .request_space import capture_request_space
 
-    space = capture_request_space(agent.home_paths, thread, actor_id=scope.user_id) if _space_enabled(agent.config) else None
-    dispatch = None if local_transcript and not _local_route_requested(agent.home_paths, thread, scope) else _capture_snapshot(
+    return None if local_transcript and not _local_route_requested(agent.home_paths, thread, scope) else _capture_snapshot(
         agent.home_paths, agent.config, scope, capability_config_for_agent(agent),
         live_policy=getattr(agent, "owner_policy", None), thread=thread,
     )
-
-    return dispatch, space
 
 
 # LLM: 只接受宿主已解析且与完整规范 home 一致的 owner；配置只缩小能力，不签权。capability 来源必须显式沿原构造 root/准确覆盖路径，不从 owner home 推断。
@@ -82,25 +74,21 @@ def capture_gateway_input_context(base_agent, scope) -> tuple[dict | None, dict 
 def capture_gateway_input_context_for_owner(
     *, home_paths: MyAgentHomePaths, config: AgentConfig, scope: GatewayControlScope,
     capability_root: str | Path, capability_config_path: str | Path | None = None,
-) -> tuple[dict | None, dict | None]:
+) -> dict | None:
     _require_scope_owner(home_paths, scope)
-    from .request_space import capture_request_space
 
     local_transcript = supports_transcript_delivery(scope.channel)
     try:
         thread = route_thread_for_paths(home_paths, config, scope)
     except (DataCorruptionError, OSError, PermissionError, ValueError):
-        if local_transcript and not _space_enabled(config):
-            return None, None
+        if local_transcript:
+            return None
         raise
-    space = capture_request_space(home_paths, thread, actor_id=scope.user_id) if _space_enabled(config) else None
-    dispatch = None if local_transcript and not _local_route_requested(home_paths, thread, scope) else _capture_snapshot(
+    return None if local_transcript and not _local_route_requested(home_paths, thread, scope) else _capture_snapshot(
         home_paths, config, scope,
         capability_config_for_paths(root=capability_root, user_path=capability_config_path),
         thread=thread,
     )
-
-    return dispatch, space
 
 
 # LLM: 不能从模型、role、原始 channel 或配置补造 owner；完整路径集合必须匹配纯规范工厂，避免只比较显示 ID 后读到别人的策略。

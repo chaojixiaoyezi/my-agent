@@ -37,15 +37,15 @@ def _cold(agent, scope=_TUI):
 
 def test_tui_route_true_freezes_a_delegated_snapshot_and_false_restores_plain_admission(tmp_path):
     agent = _agent(tmp_path)
-    assert _cold(agent) == (None, None)
-    assert capture_gateway_input_context(agent, _TUI) == (None, None)
+    assert _cold(agent) is None
+    assert capture_gateway_input_context(agent, _TUI) is None
     assert _route(agent, "/route true") == {"enabled": True, "source": "thread", "revision": 1}
-    for dispatch, _space in (_cold(agent), capture_gateway_input_context(agent, _TUI)):
+    for dispatch in (_cold(agent), capture_gateway_input_context(agent, _TUI)):
         assert (dispatch["mode"], dispatch["channel"], dispatch["route_mode_frozen"]) == ("delegated", "chat", True)
         assert dispatch["actor_id"] == "local-agent" and dispatch["preference_revision"] == 1
         assert dispatch["route_origin"]["thread_id"]
     assert _route(agent, "/route false") == {"enabled": False, "source": "thread", "revision": 2}
-    assert _cold(agent) == (None, None) and capture_gateway_input_context(agent, _TUI) == (None, None)
+    assert _cold(agent) is None and capture_gateway_input_context(agent, _TUI) is None
 
 
 def test_route_setting_survives_a_store_reload_and_stays_per_session(tmp_path):
@@ -55,13 +55,13 @@ def test_route_setting_survives_a_store_reload_and_stays_per_session(tmp_path):
     assert _route(agent, "/route status") == {"enabled": True, "source": "thread", "revision": 1}
     other = GatewayControlScope("local-agent", "chat", "session-other", resolved_owner=OwnerIdentity.local_main())
     assert _route(agent, "/route status", other) == {"enabled": False, "source": "default", "revision": 0}
-    assert _cold(agent, other) == (None, None)
-    assert _cold(agent)[0]["mode"] == "delegated"
+    assert _cold(agent, other) is None
+    assert _cold(agent)["mode"] == "delegated"
 
 
 def test_policy_without_subagents_freezes_route_but_keeps_original_mode(tmp_path):
     agent = _agent(tmp_path)
     _route(agent, "/route true")
     agent.config.enable_subagents = False
-    dispatch, _space = _cold(agent)
+    dispatch = _cold(agent)
     assert (dispatch["mode"], dispatch["route_mode_frozen"]) == ("original", True)
