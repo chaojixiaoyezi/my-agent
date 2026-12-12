@@ -16,6 +16,7 @@ from ..common.nofollow_fs import (
 )
 from ..path_access_policy import HOST_SECRET_DIR_NAME, agent_home_root_for_owner
 from ..tooling.host_output_redaction import _material_raw_values, credential_echo_variants
+from ..user_space.task_credential_schema import credential_field_is_secret
 
 _SCAN_INCOMPLETE = 'SCRIPT_DRAWER_SCAN_INCOMPLETE'
 
@@ -72,8 +73,12 @@ class DrawerSecretGuard:
             with self.descriptors:
                 if self.drawer_fd is None or not capture.get('started'):
                     return error, stdout, stderr
-                values = (v for _, material in capture['cred_lease_materials'] for v in _material_raw_values(material))
-                patterns = tuple(value.encode() for value in credential_echo_variants(values))
+                values = (
+                    value for _, material in capture['cred_lease_materials']
+                    for value in _material_raw_values(material, include_field=credential_field_is_secret)
+                )
+                # 密码控件允许非空的纯空白值，抽屉也必须检查其原文和编码。
+                patterns = tuple(value.encode() for value in credential_echo_variants(values, include_whitespace=True))
                 if patterns:
                     self._scan(self.drawer_fd, (), patterns)
         except OSError as exc:
