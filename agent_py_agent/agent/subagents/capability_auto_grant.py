@@ -194,7 +194,7 @@ def _work_roots(task, owner):
     return active_delegable_roots(scope, purpose="grant")
 
 
-def _check_inheritance(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset()):
+def _check_inheritance(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset(), audit=None):
     from ..contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
     from ..path_access_policy import TASK_ROOT_LAYOUT, PathAccessPolicy, task_root_containing
     from ..settings.owner_permission_config import read_owner_tool_policy
@@ -211,10 +211,12 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
     disabled = policy.get("disabled_tools", [])
     if not isinstance(disabled, list) or set(tools).intersection(disabled):
         return _defer("PARENT_TOOL_UNAVAILABLE")
-    if outside_task:
+    if outside_task or audit is not None:
         mode = policy.get("permission_mode") or deployment_approval_config(home).owner_default_permission_mode
-        if mode not in {"auto", "full-access"}:
+        if outside_task and mode not in {"auto", "full-access"}:
             return _defer("OWNER_CONFIRMATION_REQUIRED")
+        if audit is not None:
+            audit["permission_mode"] = mode
     if partition_capability_paths_by_owner(manager, task, paths).rejected_paths:
         return _defer("PATH_OUTSIDE_OWNER_SCOPE")
     gate = PathAccessPolicy.from_values(owner_scope_root=home.owner_home_dir, agent_home_root=home.root)
@@ -248,6 +250,9 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
             decision = gate.host_write_decision(path)
         if not decision.allowed:
             return _defer(decision.code, decision.message)
+    if audit is not None:
+        audit["matched_rule"] = ("delegated_external_root" if outside_owner else
+                                 "owner_workspace" if outside_task else "assigned_workspace")
     if denial := _scope_denial(task, tools, paths):
         return _defer(denial)
     if source == "parent_creation_runtime_snapshot":
@@ -256,7 +261,10 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
 
         if task.parent_id != task.root_id:
             return _defer("PARENT_RUN_MISSING")
-        held = creation_snapshot_tool_grants(task_creation_tool_authority(task))
+        snapshot = task_creation_tool_authority(task)
+        if audit is not None:
+            audit["parent_snapshot_hash"] = snapshot.get("snapshot_hash", "")
+        held = creation_snapshot_tool_grants(snapshot)
         return None if set(tools).issubset(held) else _defer("PARENT_AUTHORITY_UNPROVEN")
     if source != "parent_run_execution_context":
         return _defer("PARENT_AUTHORITY_UNPROVEN")
@@ -265,6 +273,8 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
     parent = manager.load(task.parent_id)
     if not direct_child_scope_matches(parent, task) or task_has_ended_status(parent):
         return _defer("PARENT_RUN_MISMATCH")
+    if audit is not None:
+        audit["parent_state_revision"] = parent.state_revision
     if outside_owner:
         parent_roots = _work_roots(parent, home.owner_home_dir)
         if any(not any(p.is_relative_to(root) for root in parent_roots) for p in outside_owner):
@@ -290,9 +300,9 @@ def _check_inheritance(manager, task, tools, paths, *, outside_task, source, anc
     return None if set(tools).issubset(held) else _defer("PARENT_TOOL_UNAVAILABLE")
 
 
-def _authority_denial(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset()):
+def _authority_denial(manager, task, tools, paths, *, outside_task, source, ancestors=frozenset(), audit=None):
     try:
-        return _check_inheritance(manager, task, tools, paths, outside_task=outside_task, source=source, ancestors=ancestors)
+        return _check_inheritance(manager, task, tools, paths, outside_task=outside_task, source=source, ancestors=ancestors, audit=audit)
     except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
         return _defer("PARENT_AUTHORITY_UNPROVEN")
 
@@ -372,10 +382,10 @@ def settle_capability_request(manager, run_id, request_id, *, registry=None, ext
         if not set(tools).issubset(current.available_tool_names):
             return _defer("PARENT_TOOL_UNAVAILABLE", "当前工具目录已收窄，未授权。请由父级核对可用工具后调整方案。")
         denial = _authority_denial(manager, task, tools, assessment.path_scope,
-                                 outside_task=outside, source=authority.authority_source)
+                                   outside_task=outside, source=authority.authority_source, audit=proof)
         if denial:
             return denial
-        proof = {"parent_tool_authority": authority.to_dict(), "outside_task": outside}
+        proof.update(parent_tool_authority=authority.to_dict(), outside_task=outside)
     if request.status == "GRANTED":
         for grant in current_context_grants(manager, task):
             if grant.request_id == request_id and grant.request_scope.get("resolved_by") == "capability_auto_grant":

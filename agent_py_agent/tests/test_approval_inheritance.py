@@ -82,6 +82,12 @@ def test_grant_without_parent_turn(tmp_path, bind_test_subagent_run, channel, st
         task = manager.load(child.id)
         grant, = task.capability_grants
         assert grant.request_scope["parent_tool_authority"]["parent_run_id"] == parent
+        assert grant.request_scope["permission_mode"] == ("auto" if channel == "feishu" else "full-access")
+        assert grant.request_scope["matched_rule"] == "owner_workspace"
+        if state == "yielded":
+            assert grant.request_scope["parent_state_revision"] > 0
+        else:
+            assert grant.request_scope["parent_snapshot_hash"] == task.attributes[DIRECT_PARENT_TOOL_AUTHORITY_ATTR]["snapshot_hash"]
         assert grant.request_id == payload["request_id"] and grant.tools == ["write_file"]
         assert grant.path_scope == [str(target)]
         context = manager.runner_context.build_execution_context(child.id)
@@ -424,6 +430,8 @@ def test_waiting_parent_reviews_only_exact_children(tmp_path, monkeypatch, respo
     def decide(request):
         calls.append(request)
         assert request.tools == [] and request.run_id == parent
+        if request.on_submitted:
+            request.on_submitted("aux-review-call")
         assert len(json.loads(request.prompt)["requests"]) == 2
         if response == "removed":
             agent.tools.disabled_tool_names.add("write_file")
@@ -450,6 +458,11 @@ def test_waiting_parent_reviews_only_exact_children(tmp_path, monkeypatch, respo
     else:
         assert states == (["CLOSED", "GRANTED"] if response in {"batch", "blocked"} else ["OPEN", "OPEN"])
     assert sum(len(t.capability_grants) for t in tasks) == int(response in {"batch", "blocked"})
+    if response in {"batch", "blocked"}:
+        grant, = [g for t in tasks for g in t.capability_grants]
+        assert grant.request_scope["resolved_by"] == "parent_capability_review"
+        assert grant.request_scope["auxiliary_call_id"] == "aux-review-call"
+        assert sorted(grant.request_scope["batch_request_ids"]) == sorted(t.capability_requests[0].id for t in tasks)
 
 
 @pytest.mark.parametrize("state", ["idle", "yielded"])
@@ -535,8 +548,12 @@ def _workspace_child(agent, **attrs):
 @pytest.mark.parametrize("channel", ["feishu", "local"])
 def test_child_task_guard_survives_settlement(tmp_path, bind_test_subagent_run, channel):
     from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
-    from agent_py_agent.agent.agent_core.runtime.capability_refresh import refresh_subagent_capabilities
-    from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
+    from agent_py_agent.agent.agent_core.runtime.capability_refresh import (
+        refresh_subagent_capabilities,
+    )
+    from agent_py_agent.agent.agent_core.tool_runtime_ledger import (
+        write_boundary_with_runtime_ledger,
+    )
     from agent_py_agent.agent.tooling.write_boundary import validate_write_boundary
 
     agent, _ = _host(tmp_path, channel)
@@ -624,7 +641,10 @@ def test_review_tracks_direct_parent_only(tmp_path, monkeypatch, channel):
     from agent_py_agent.agent.agent_core.runtime import guidance
     from agent_py_agent.agent.agent_core.tool_loop.tool_wait_input import _stamp
     from agent_py_agent.agent.conversation import auxiliary_model_call
-    from agent_py_agent.agent.runtime_context import restore_current_subagent_context, set_current_subagent_context
+    from agent_py_agent.agent.runtime_context import (
+        restore_current_subagent_context,
+        set_current_subagent_context,
+    )
 
     agent, target = _host(tmp_path, channel)
     manager = agent.subagents
