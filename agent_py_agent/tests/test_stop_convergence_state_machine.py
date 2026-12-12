@@ -161,6 +161,24 @@ def test_queued_stop_commits_its_frozen_target_and_completes_on_first_post(gatew
     assert _obligations(gateway) == []
 
 
+def test_replay_cannot_count_an_unselected_followup_terminal_as_stopped(gateway):
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    original = _queued(gateway, thread, "original")
+    followup = _queued(gateway, thread, "followup")
+    scope = control_service.GatewayControlScope("u-1", "feishu", "c-1", metadata={
+        "expected_turn_id": original.stem, "stop_scope": "thread", "target_thread_ids": [thread.thread_id],
+    })
+    frozen = stop_convergence.freeze_stop_manifest(agent, paths, scope, prepare_fence=True)
+    assert frozen["candidates"]["requests"] == [followup.stem, original.stem]
+    assert frozen["stop_requests"] == [original.stem]
+    # 同一会话另一条命令随后结清了两个请求，首次冻结的精确停止只能核验自己选中的那个。
+    code, body = _stop(gateway, "whole-thread")
+    assert code == 200 and body["control_state"] == "completed" and _settled(gateway, followup)
+    observed = stop_convergence.evidence_stop_targets(agent, paths, scope, frozen)
+    assert observed["requests"] == [original.stem]
+
+
 def test_get_never_rewrites_a_pending_stop_and_the_lane_converges_it(gateway, monkeypatch):
     agent, paths, _ = gateway
     path = _queued(gateway, _thread(gateway), "q-lane")
@@ -200,6 +218,7 @@ def test_deadline_turns_pending_into_unconfirmed_without_restopping(gateway, mon
     code, polled = _request(gateway, "GET", f"/control-status/{body['operation_id']}")
     assert code == 200 and polled["control_state"] == "physical_exit_unconfirmed"
     assert polled["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED" and polled["delivery_status"] == "accepted"
+    assert "/status" not in polled["message"] and "退出无法确认" in polled["message"]
     assert _obligations(gateway) == [] and read_json_file(path)["cancel_requested"] is True
 
     # 之后证明成立时，同 ID 重试只复核冻结目标并升级为 completed。
@@ -345,6 +364,27 @@ def test_tui_keeps_a_pending_stop_row_and_finishes_unconfirmed_once(tmp_path, de
     reconciler._reconcile_one(rows["control-stop"])
     assert polled == ["gwctl-stop"] and reconciler._read_entries() == {}
     assert events == [*expected_warnings, ("complete", "control-stop", "physical_exit_unconfirmed")]
+
+
+def test_tui_uncertain_stop_has_one_history_reply(tmp_path, monkeypatch):
+    from agent_py_agent.cli.chat_parts.tui_actions import _ensure_control_operation_reconciler
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    lines = []
+    runtime = TuiRuntime("stop-session")
+    monkeypatch.setattr(runtime, "write_console", lines.append)
+    params = SimpleNamespace(tui_runtime=runtime, agent=SimpleNamespace(), use_gateway=True, paths=SimpleNamespace(root=tmp_path),
+                             current_session_id="stop-session", stop_event=None)
+    worker = _ensure_control_operation_reconciler(params)
+    monkeypatch.setattr(worker, "_ensure_worker_started", lambda: None)
+    worker.status = lambda op: ConversationControlResult(
+        "stop", False, "原停止结果无法确认。", operation_id=op, control_state="terminal_unknown", delivery_status="unknown",
+    )
+    entry = TuiControlOperationEntry("stop-request", "/stop", "stop", operation_id="op")
+    worker.enqueue(entry)
+    worker._reconcile_one(entry)
+    worker._reconcile_one(entry)
+    assert lines == ["原停止结果无法确认。"] and not worker._read_entries()
 
 
 @pytest.mark.parametrize(("state", "watched"), [("stop_convergence_pending", True),

@@ -675,7 +675,8 @@ def test_a_transient_task_link_read_failure_in_the_redo_stays_pending(env, monke
 
 
 @pytest.mark.parametrize("channel", ["chat", "feishu"])
-def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, monkeypatch, channel):
+@pytest.mark.parametrize("takeover", [False, True])
+def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, monkeypatch, channel, takeover):
     from agent_py_agent.tests.test_gateway_conversation_control import (
         _bind_live_main_request,
         _hold_foreground_lane,
@@ -693,6 +694,7 @@ def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, mon
     path = paths.processing / "message.json"
     write_json_file(path, {
         **control_service._scope_request_payload(scope), "id": "message", "status": "processing", "turn_phase": "open",
+        "attempts": 1, "lease_epoch": 1,
     })
     _hold_foreground_lane(base, path)
     _bind_live_main_request(owner, path)
@@ -725,11 +727,34 @@ def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, mon
     assert first.stop_manifest["acted"]["roots"] == []
     assert first.stop_manifest["stop_roots"] == ["message"] and first.stop_manifest["pending_first_delivery"]
     assert not first.stop_manifest.get("acted_partial")
+    if takeover:
+        binding = gateway_runtime_authority(read_json_file(path), "message")
+        run, attempt = binding["agent_run_id"], binding["attempt_id"]
+        cancel_runtime_run(repo, RuntimeCancellationTarget("message", binding["run_id"], run, attempt),
+                           reason="stop", source="gateway")
+        assert repo.get_attempt(attempt)["status"] == "cancelled"
     _commit_terminal(SimpleNamespace(agent=owner, paths=paths, path=path))
+    if takeover:
+        # 原代收到停止并已退出，下一条用户输入在停止车道复核前接管了同一主任务。
+        successor = repo.create_attempt(run, invocation_source="gateway")
+        assert store.tasks.load("message").status == "active"
+        # 别的操作即使选择了相同请求，也不能借用这份补证。
+        other = replace(scope, metadata={"message_id": "unrelated-stop"})
+        check = stop_convergence.outstanding_stop_scope(
+            base, paths, other, first.stop_manifest, first.stop_manifest["acted"],
+        )
+        assert not check["candidates"]["roots"]
+        assert check["_unavailable_deliveries"]["root_delivery"] == "original_identity_unavailable"
     _restart(monkeypatch)
-    final = Context().run(_drive, hot, first.operation_id, until=lambda row: row.state != "stop_convergence_pending")
+    final = Context().run(_drive, hot, first.operation_id, until=lambda row: (
+        row.state != "stop_convergence_pending" or "root_delivery" in row.stop_manifest.get("fence_errors", {})
+    ))
     proof = final.result["details"]["convergence"]
     assert final.state == "completed" and final.result["ok"], (final.stop_manifest, proof)
     assert proof["manifest_complete"] and proof["proofs"] == dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, True)
     assert final.stop_manifest["acted"]["roots"] == ["message"]
-    assert store.tasks.load("message").status != "active"
+    if takeover:
+        assert repo.get_attempt(successor["attempt_id"])["status"] == "running"
+        assert store.tasks.load("message").status == "active"
+    else:
+        assert store.tasks.load("message").status != "active"

@@ -593,14 +593,8 @@ def prune_terminal_control_operations(
     return result
 
 
-# LLM: Identity is based only on authenticated scope plus the opaque provider/client message id;
-# command content belongs to the separate digest so same-id/different-input conflicts deterministically.
-# 目录沿对应摘要版本签名，不能因相同命令正文而忽略重试时的路径变化。
-# 函数用途: 为一条可重试控制命令生成稳定操作 ID 和服务端内容指纹。
-def gateway_control_operation_identity(
-    scope: GatewayControlScope,
-    command_text: str,
-) -> tuple[str, str]:
+def gateway_control_operation_id(scope: GatewayControlScope) -> str:
+    """操作号仅绑定原消息与认证范围，停止补证必须核对同一操作号。"""
     message_id = str(scope.metadata.get("message_id") or "").strip()
     if not message_id:
         raise GatewayControlOperationIdentityRequired(
@@ -608,7 +602,15 @@ def gateway_control_operation_identity(
         )
     identity = _control_operation_identity_payload(scope, message_id)
     identity_json = _canonical_json(identity)
-    operation_id = "gwctl-msg-" + hashlib.sha256(identity_json.encode("utf-8")).hexdigest()[:32]
+    return "gwctl-msg-" + hashlib.sha256(identity_json.encode("utf-8")).hexdigest()[:32]
+
+
+def gateway_control_operation_identity(
+    scope: GatewayControlScope,
+    command_text: str,
+) -> tuple[str, str]:
+    # 输入摘要独立绑定命令与路径，同一操作号不得借用不同输入。
+    operation_id = gateway_control_operation_id(scope)
     input_digest = _control_operation_input_digest(
         scope,
         command_text,
@@ -1432,7 +1434,7 @@ def _project_stop_delivery(result, manifest, state):
         lead = f"已知目标的原处置说明：{reason}\n" if reason else ""
         refusal = "原停止请求已被拒绝。" if status == "rejected" else ""
         scope_status = "首次受理时的请求范围仍待核实" if manifest.get("pending_queue_coverage") else "首次受理时目标清单不完整"
-        result["message"] = f"{lead}{refusal}{scope_status}，无法确认整个范围的停止投递与退出。请用同一 operation_id 核实。"
+        result["message"] = f"{lead}{refusal}{scope_status}，无法确认全部目标是否收到停止并退出。系统不会扩大停止范围。"
         return
     if (state == "physical_exit_unconfirmed" and manifest.get("acted_partial")
             and isinstance(proofs, dict) and all(proofs.get(key) is True for key in STOP_PROOF_NAMES)):
@@ -1451,7 +1453,7 @@ def _project_stop_delivery(result, manifest, state):
     else:
         message = "已登记停止请求，尚未确认全部原目标收到停止。"
     reason = details.get("stop_message") if result.get("error_code") or status == "rejected" else None
-    result["message"] = (f"{reason}\n" if reason else "") + message + "请用同一 operation_id 查询进度。"
+    result["message"] = (f"{reason}\n" if reason else "") + message + "系统按原 operation_id 自动核验。"
 
 
 def _same_stop_result(receipt, result):
@@ -1517,12 +1519,12 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     count = convergence["pending_count"]
     reason = f"期限内仍有 {count} 项退出无法确认" if count else "首次受理时的目标清单不完整，未知部分无法确认"
     if _pending_first_delivery_open(manifest) or manifest["acted"] is None:
-        next_step = "后台仅在补送期限内重验原执行身份，可用同一 operation_id 查询。"
+        next_step = "后台会在补送期限内自动核对原执行身份。"
     elif time.time() < _late_stop_proof_deadline(manifest):
-        next_step = "后台在原操作的补证期限内核验已停止目标，可用同一 operation_id 查询。"
+        next_step = "后台会在原操作的补证期限内自动核验已停止目标。"
     else:
-        next_step = "系统不会自动重复停止，请用 /status 核实。"
-    projected["message"] = f"{lead}{reason}；{next_step}"
+        next_step = "核验期限已到，系统不会再次发起停止。"
+    projected["message"] = f"{lead}{reason}。{next_step}"
     if projected.get("error_code"):
         details["stop_error_code"] = projected["error_code"]
     projected["error_code"] = "STOP_PHYSICAL_EXIT_UNCONFIRMED"
@@ -1585,8 +1587,8 @@ def _legacy_stop_unconfirmed(paths, receipt):
              if receipt.expected_turn_id else [])
     result = {
         "kind": "stop", "ok": False, "request_id": receipt.expected_turn_id, "delivery_status": "unknown",
-        "message": "上一次停止尝试中途结束；这条旧回执缺少原目标及其代次的完整证据，无法证明全部目标已退出。"
-                   "系统不会自动重复停止，请用 /status 核实。",
+        "message": "上一次停止尝试中途结束。旧回执缺少原目标及其代次的完整证据，无法确认全部目标已退出。"
+                   "系统不会对后续回合重复停止。",
         "error_code": "STOP_PHYSICAL_EXIT_UNCONFIRMED",
         "details": {"convergence": {"state": "physical_exit_unconfirmed", "manifest_complete": False,
                                     "known_targets": known}},
@@ -1853,8 +1855,9 @@ def gateway_control_operation_status_payload(
         )
     elif receipt.error.get("error_code") == QueuedStopCleanupPending.error_code:
         payload.update({
+            "kind": receipt.command_kind,
             "ok": False,
-            "message": str(receipt.error.get("message") or "排队取消已提交，原车道清理待确认。请刷新原回合状态。"),
+            "message": str(receipt.error.get("message") or "排队取消已提交，原车道的清理结果尚未确认。"),
             "request_id": receipt.expected_turn_id,
             "delivery_status": "unknown",
             "error_code": QueuedStopCleanupPending.error_code,

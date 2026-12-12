@@ -7353,7 +7353,7 @@
       "value": 10.0,
       "unit": "秒",
       "category": "其它",
-      "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
+      "description": "普通请求从入车道计时。停止票据保留原有界队列席位，处理器的取锁预算在出队时开始。"
     },
     {
       "name": "PARKED_CLOSE_JOIN_SECONDS",

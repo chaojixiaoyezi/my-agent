@@ -574,6 +574,9 @@ def _ensure_control_operation_reconciler(
     def on_terminal_unknown(entry, result) -> None:
         if entry.command_kind == "status" and runtime.notice_kind() == "gateway_status_busy":
             return
+        if entry.command_kind == "stop":
+            runtime.write_console(result.message or "原停止回执缺少结果说明，无法确认目标是否已退出。")
+            return
         if entry.command_kind == "compact":
             runtime.publish_manual_compact_terminal(
                 entry.message_id,

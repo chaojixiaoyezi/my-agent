@@ -119,9 +119,15 @@ def test_simultaneous_turn_stops_survive_queue_wait_and_settle_original_turns(tm
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.gateway_parts import control_service, request_worker, stop_convergence
     from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
-    from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths
-    from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
+    from agent_py_agent.agent.gateway_parts.queue_service import (
+        claim_request,
+        ensure_gateway_folders,
+    )
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.tests.test_s1w1_http_lanes import eventually
