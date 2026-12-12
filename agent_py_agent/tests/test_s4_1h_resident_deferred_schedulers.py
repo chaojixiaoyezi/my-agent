@@ -61,3 +61,30 @@ def test_process_level_schedulers_are_resident():
                   tool_wait_input._input_watermarks._scheduler, compact_progress_pulse._SCHEDULER,
                   store_usage._USAGE_SOURCE_RETRIES)
     assert all(scheduler._resident for scheduler in schedulers)
+
+
+def test_only_earlier_active_deadline_or_idle_start_needs_a_wake(monkeypatch):
+    scheduler = SharedDeferredCalls("ordered-wakes")
+    scheduler._thread = threading.current_thread()  # 保持堆不被并发消费。
+    monkeypatch.setattr(daemon_executor, "_monotonic", lambda: 100.0)
+    wakes = []
+    monkeypatch.setattr(scheduler._cv, "notify", lambda: wakes.append(scheduler._heap[0][0]))
+    head = DeferredCall(lambda: None)
+    scheduler.start(head, 10)
+    for _ in range(1000):
+        later = DeferredCall(lambda: None)
+        scheduler.start(later, 20)
+        later.cancel()
+    assert wakes == [110.0]
+    tail = DeferredCall(lambda: None)
+    scheduler.start(tail, 30)
+    scheduler.start(tail, 30)
+    head.cancel()  # 留下比新任务更早、但已取消的堆顶。
+    assert wakes == [110.0]
+    scheduler.start(tail, 20)
+    scheduler.start(tail, 20)
+    scheduler.start(tail, 5)
+    tail.cancel()
+    assert wakes == [110.0, 120.0, 105.0]
+    scheduler.start(DeferredCall(lambda: None), 60)
+    assert wakes[-1] == 160.0 and len(wakes) == 4

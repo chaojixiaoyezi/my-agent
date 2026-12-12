@@ -16,12 +16,7 @@ from typing import NamedTuple
 
 from ..common.process_identity import _darwin_proc_pidinfo
 
-
-class _WorkerLocal(threading.local):
-    slot: WorkerSlot | None = None
-
-
-_local = _WorkerLocal()
+_local = threading.local()
 
 
 class _ProcThreadInfo(ctypes.Structure):
@@ -98,7 +93,7 @@ class WorkerSlot:
 def mark_wait(kind: str, level: IntEnum | str | None = None, path: Path | None = None, *,
               context_manager: bool = False) -> tuple[WorkerSlot, WaitSite | None] | None:
     """只允许当前工作线程在自己的槽里写，别的线程不取帧、不取 locals。"""
-    slot = _local.slot
+    slot = getattr(_local, "slot", None)
     if slot is None:
         return None
     # 仅存自己正文之外的静态代码标识与行号；不解析文件、不格式化源码、不保留帧。
@@ -136,7 +131,7 @@ class ExecStallWatch:
 
     @contextmanager
     def worker(self):
-        if self.seconds == 0 or _local.slot is not None:
+        if self.seconds == 0 or getattr(_local, "slot", None) is not None:
             yield
             return
         thread = threading.current_thread()

@@ -470,6 +470,7 @@ class GatewayRequestContinuations:
         self._timed: dict[int, _RequestContinuation] = {}
         self._sequence = itertools.count()
         self._observer = None
+        self._waiting_until: float | None = None
         self._drained: Future = Future()
         self._draining = False
 
@@ -487,7 +488,7 @@ class GatewayRequestContinuations:
                         continuation.result.add_done_callback(on_done)
                     self._active[continuation.key] = continuation
                     self._enqueue(continuation, "body")
-                    self._gate.notify()
+                    self._wake_observer_if_needed()
                     return continuation.result
                 self._active[continuation.key] = continuation
                 self._reserve(continuation, "body")
@@ -531,7 +532,7 @@ class GatewayRequestContinuations:
             continuations = tuple(self._active.values()) if cancel_active else ()
             for continuation in continuations:
                 continuation.host_stop.set()
-            self._gate.notify()
+            self._wake_observer_if_needed()
         for continuation in continuations:
             continuation.interrupt.cancel()
             self._signal(continuation, continuation.notified_generation)
@@ -570,7 +571,7 @@ class GatewayRequestContinuations:
                 self._release_publication(continuation)
                 self._clear_timer(continuation)
                 drained = self._draining and not self._active
-                self._gate.notify()
+                self._wake_observer_if_needed()
             if drained:
                 self._finish_drain()
 
@@ -616,7 +617,7 @@ class GatewayRequestContinuations:
             deadline = time.monotonic() + _READ_RETRY_SECONDS * min(failures, _RESUME_SUBMIT_RETRY_COUNT)
             continuation.submit_retry_at = deadline
             self._arm_timer(continuation, deadline)
-            self._gate.notify()
+            self._wake_observer_if_needed()
 
     def _advance(self, continuation, lane) -> None:
         generation = continuation.park_generation
@@ -669,7 +670,7 @@ class GatewayRequestContinuations:
                 handoff = self._ready.take()
                 if handoff is not None:
                     self._reserve(handoff, "probe")
-            self._gate.notify()
+            self._wake_observer_if_needed()
         if handoff is not None:
             self._submit(handoff, "probe")
 
@@ -680,7 +681,8 @@ class GatewayRequestContinuations:
         generation = continuation.park_generation
         with self._gate:
             continuation.notified_generation = generation
-            continuation.signalled = False
+            # 当前片仍占着工位。登记完成后由 _advance 统一复核，不为初次探测再进一次调度门。
+            continuation.signalled = True
 
         def wake():
             self._signal(continuation, generation)
@@ -688,8 +690,6 @@ class GatewayRequestContinuations:
         parked.notify_when_ready(wake)
         if self._subscribe_parked is not None:
             continuation.wake_cleanup = self._subscribe_parked(continuation.claim, parked, wake)
-        # 注册后再读取原领取与等待事实。只有探针车道会启动未发出的模型调用。
-        wake()
 
     def _signal(self, continuation, generation) -> None:
         # Callback 可能来自中断登记锁，只登记已发布代次并唤醒独立消费者。
@@ -698,8 +698,9 @@ class GatewayRequestContinuations:
                     or continuation.notified_generation != generation):
                 return
             continuation.signalled = True
-            self._enqueue_woken(continuation)
-            self._gate.notify()
+            if not continuation.running:
+                self._enqueue_woken(continuation)
+                self._wake_observer_if_needed()
 
     def _enqueue_woken(self, continuation) -> None:
         if continuation.running or continuation.enqueued == "body":
@@ -851,6 +852,19 @@ class GatewayRequestContinuations:
                     self._enqueue(continuation, "body" if continuation.parked is None else "probe")
         return 0.0 if self._deadlines else None
 
+    def _wake_observer_if_needed(self) -> None:
+        # 持原 gate，唯一消费者醒来后会连续取片。直接交接已占的工位不算可派发。
+        until = self._waiting_until
+        if until is None:
+            return
+        if ((self._draining and not self._active)
+                or (self._deadlines and self._deadlines[0][0] < until)
+                or (self._eligible and self._has_body_slot())
+                or (self._ready.eligible and self._ready.running < self._ready.limit)
+                or (self._publication.eligible and self._publication.running < self._publication.limit)):
+            self._waiting_until = None
+            self._gate.notify()
+
     def _observe(self) -> None:
         while True:
             with self._gate:
@@ -860,7 +874,11 @@ class GatewayRequestContinuations:
                 delay = self._timer_delay()
                 ready = self._pick()
                 if ready is None:
-                    self._gate.wait(delay)
+                    self._waiting_until = self._deadlines[0][0] if delay is not None else float("inf")
+                    try:
+                        self._gate.wait(delay)
+                    finally:
+                        self._waiting_until = None
                     continue
                 continuation, lane = ready
                 self._reserve(continuation, lane)

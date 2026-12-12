@@ -311,3 +311,22 @@ def test_multi_root_identity_cost_and_empty_proxy_reuse():
     long_identity = ("/" + "r" * 4096, 1, 2)
     cost = cache._memory_cost(((long_identity, cache.PARSER_VERSION), empty_proj))
     assert cost > 4096
+
+
+def test_projection_counts_proxy_storage_without_gc_walk(monkeypatch):
+    import gc
+    from types import MappingProxyType
+
+    def unexpected(*_):
+        pytest.fail("registry projection must not ask the GC for referents")
+
+    monkeypatch.setattr(gc, "get_referents", unexpected)
+    original = {str(i): i for i in range(65)}
+    raw = json.dumps({"artifact_id": "demo", "metadata": original}) + "\n"
+    row = cache.registry_projection(("no-gc", 1, 1), raw).records[0]
+    proxy = row.record.metadata
+    assert type(proxy) is MappingProxyType and proxy == original
+    expected = sum(map(sys.getsizeof, (proxy, original, *proxy.keys(), *proxy.values())))
+    seen = set()
+    assert cache._retained_tree_bytes(proxy, seen) == expected
+    assert cache._retained_tree_bytes(row.payload["metadata"], seen) == 0

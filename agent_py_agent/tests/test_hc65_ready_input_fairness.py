@@ -659,3 +659,80 @@ def test_claim_still_renames_once_when_ready_writer_is_busy_or_rename_fails(tmp_
     assert _claim_row(index, row, spare.name) == (1,)
     ready.reconcile_ready_slice(spare_paths.inbox, stale_names=(spare.name,))
     assert _claim_row(index, row, spare.name) == (0,)
+
+
+def _observe_one_wait(monkeypatch, scheduler, transition):
+    """用原观察者在第一次等待处交错推进，固定同步回调与工位释放的次序。"""
+    class Observed(Exception):
+        pass
+
+    wakes = []
+    monkeypatch.setattr(scheduler._gate, "notify", lambda: wakes.append(True))
+
+    def wait(delay):
+        transition(wakes)
+        raise Observed
+
+    monkeypatch.setattr(scheduler._gate, "wait", wait)
+    try:
+        with pytest.raises(Observed):
+            scheduler._observe()
+    finally:
+        scheduler._publish_executor.shutdown(wait=False)
+
+
+def _test_slice(scheduler, name, lane):
+    from agent_py_agent.agent.gateway_parts.request_continuation import _RequestContinuation
+
+    claim = SimpleNamespace(request_id=name, execution_attempt_id="test", lease_epoch=1)
+    item = _RequestContinuation(claim, None, name)
+    item.parked = SimpleNamespace(started=True, worker=SimpleNamespace(done=lambda: False), deadline=None)
+    item.probe = lambda: False
+    scheduler._active[item.key] = item
+    scheduler._reserve(item, lane)
+    return item
+
+
+@pytest.mark.parametrize("saturated", [False, True])
+def test_registration_coalesces_signals_and_respects_probe_capacity(monkeypatch, saturated):
+    scheduler = GatewayRequestContinuations(None)
+    busy = _test_slice(scheduler, "busy", "probe") if saturated else None
+    item = _test_slice(scheduler, "parked", "body")
+    item.advance = lambda: setattr(item, "park_generation", 2)
+    item.parked.notify_when_ready = lambda wake: (wake(), wake())
+
+    def transition(wakes):
+        scheduler._advance(item, "body")
+        scheduler._signal(item, 1)
+        scheduler._signal(item, 2)
+        assert item.enqueued == "probe"
+        if saturated:
+            assert not wakes
+            scheduler._advance(busy, "probe")
+        assert len(wakes) == 1
+        assert scheduler._pick() == (item, "probe")
+
+    _observe_one_wait(monkeypatch, scheduler, transition)
+
+
+def test_only_a_shorter_continuation_timer_interrupts_a_wait(monkeypatch):
+    import time
+
+    scheduler = GatewayRequestContinuations(None, max_ready_running=3)
+    original = _test_slice(scheduler, "original", "probe")
+    scheduler._release(original)
+    now = time.monotonic()
+    scheduler._arm_timer(original, now + 60)
+    later = _test_slice(scheduler, "later", "probe")
+    earlier = _test_slice(scheduler, "earlier", "probe")
+    later.parked.deadline = now + 120
+    earlier.parked.deadline = now + 30
+
+    def transition(wakes):
+        scheduler._advance(later, "probe")
+        assert not wakes
+        scheduler._advance(earlier, "probe")
+        assert len(wakes) == 1
+        assert scheduler._deadlines[0][0] == earlier.parked.deadline
+
+    _observe_one_wait(monkeypatch, scheduler, transition)

@@ -244,3 +244,36 @@ def test_drain_uses_original_effect_classifier_for_legacy_failure(tmp_path):
         conn.execute("UPDATE tool_operations SET outcome_json=? WHERE operation_id='op'",
                      (json.dumps({"result": {"effect_outcome": "failed"}}),))
     assert not repo.attempt_has_uncertain_operation_effects(attempt)
+
+
+def test_commit_and_retirement_do_not_build_context_wrappers(monkeypatch, tmp_path):
+    import contextlib
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation import agent_activity
+    from agent_py_agent.agent.subagents import coordination
+    from agent_py_agent.agent.subagents.services.persistence import service
+
+    wraps = contextlib.wraps
+    targets = {commit_transition_gate.__module__, agent_activity.__name__, service.__name__}
+
+    def fail_wrapper(function, *args, **kwargs):
+        if function.__module__ in targets and "<locals>" in function.__qualname__:
+            pytest.fail(f"per-call context wrapper: {function.__qualname__}")
+        return wraps(function, *args, **kwargs)
+
+    def verify(workspace, task_id, *, verified_inactive):
+        with verified_inactive() as inactive:
+            return inactive
+
+    control = BackgroundShutdown()
+    store = SimpleNamespace(storage=SimpleNamespace(task_path=lambda _: tmp_path / "task.json"),
+                            load_report=lambda _: (None, None))
+    monkeypatch.setattr(coordination, "retire_subagent_creation_root", verify)
+    monkeypatch.setattr(contextlib, "wraps", fail_wrapper)
+    with control.commit_scope():
+        assert commit_transition_gate(lambda: len(control._committing), owner="test") == 1
+        assert not control._committing
+    assert not agent_activity.retire_terminal_creation_root(tmp_path, store, SimpleNamespace(task_id="test"))
+    with service._bounded_canonical_guard(tmp_path / "guard"):
+        pass

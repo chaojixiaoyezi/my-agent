@@ -2,7 +2,6 @@
 # 模块用途: 解析时去重计量保留对象，8MiB LRU预算O(1)取总数，锁不跨IO/解析。
 from __future__ import annotations
 
-import gc
 import json
 import os
 import sys
@@ -237,13 +236,7 @@ def _parse_row(number: int, line: str) -> RegistryRow:
     return _sized_row(RegistryRow(number, frozen_payload, record=record, artifact_id=artifact_id, record_error=record_error))
 
 
-# LLM: Return immediate child objects for retained byte accounting without materializing dataclass __dict__.
-# 函数用途: 枚举单个缓存对象的直接子引用，涵盖非空mappingproxy底层dict与dataclass字段值。
-def _retained_children(current) -> tuple | list:
-    if isinstance(current, MappingProxyType):
-        if current is _EMPTY_PROXY:
-            return ()
-        return [ref for ref in gc.get_referents(current) if isinstance(ref, dict)]
+def _retained_children(current) -> tuple:
     if is_structured_mapping(current):
         return (*current.keys(), *current.values())
     if isinstance(current, (tuple, list, set, frozenset)):
@@ -263,6 +256,9 @@ def _retained_tree_bytes(value, seen: set[int]) -> int:
             continue
         seen.add(id(current))
         total += sys.getsizeof(current)
+        if isinstance(current, MappingProxyType) and current is not _EMPTY_PROXY:
+            # 冻结时每个代理独占新建的紧凑 dict。浅拷贝只取表大小，不把临时对象放进 seen。
+            total += sys.getsizeof(current.copy())
         if is_dataclass(current) and not isinstance(current, type):
             total += len(fields(current)) * 16
         stack.extend(_retained_children(current))

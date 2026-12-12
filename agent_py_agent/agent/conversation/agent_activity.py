@@ -10,7 +10,9 @@ import math
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1614,30 +1616,30 @@ def persist_creation_root_retirement_intent(workspace, task_store, link) -> None
     )
 
 
-def retire_terminal_creation_root(workspace, task_store, link) -> bool:
-    """在原业务任务和项目屏障内核验关闭，清退不可再被旧等待者使用的创建锁。"""
-    from contextlib import contextmanager
-
+@contextmanager
+def _verified_inactive(workspace, task_store, link):
     from ..common.json_io import locked_json_path
     from ..concurrency.lock_order import LockLevel
-    from ..subagents.coordination import retire_subagent_creation_root
-    from ..subagents.services.persistence.run_index import (
-        SubagentRunIndex,
-        SubagentRunIndexUnavailable,
-    )
+    from ..subagents.services.persistence.run_index import SubagentRunIndex
     from .task_state import conversation_task_link_is_terminal
 
-    @contextmanager
-    def verified_inactive():
-        with locked_json_path(task_store.storage.task_path(link.task_id), blocking=False,
-                              category=LockLevel.TASK_STORE):
-            current, error = task_store.load_report(link.task_id)
-            valid = (error is None and current is not None and current.thread_id == link.thread_id
-                     and current.run_epoch == link.run_epoch and conversation_task_link_is_terminal(current.status))
-            yield valid and not SubagentRunIndex(Path(workspace), read_only=True).creation_root_has_live_references(link.task_id)
+    with locked_json_path(task_store.storage.task_path(link.task_id), blocking=False,
+                          category=LockLevel.TASK_STORE):
+        current, error = task_store.load_report(link.task_id)
+        valid = (error is None and current is not None and current.thread_id == link.thread_id
+                 and current.run_epoch == link.run_epoch and conversation_task_link_is_terminal(current.status))
+        yield valid and not SubagentRunIndex(Path(workspace), read_only=True).creation_root_has_live_references(link.task_id)
+
+
+def retire_terminal_creation_root(workspace, task_store, link) -> bool:
+    """在原业务任务和项目屏障内核验关闭，清退不可再被旧等待者使用的创建锁。"""
+    from ..subagents.coordination import retire_subagent_creation_root
+    from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
 
     try:
-        return retire_subagent_creation_root(workspace, link.task_id, verified_inactive=verified_inactive)
+        return retire_subagent_creation_root(
+            workspace, link.task_id, verified_inactive=partial(_verified_inactive, workspace, task_store, link),
+        )
     except (OSError, SubagentRunIndexUnavailable):
         return False
 
