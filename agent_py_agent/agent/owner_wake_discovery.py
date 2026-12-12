@@ -1707,14 +1707,20 @@ def note_memory_read_index_blocked(owner_home: Path, retry_after_seconds: float)
 # LLM: 只在读索引重建恢复执行并成功返回后解除退避，不修改磁盘文件或 state.json。
 # 函数用途: 清除指定 owner 的进程内读索引重建退避标记。
 def clear_memory_read_index_blocked(owner_home: Path) -> None:
+    with _memory_read_index_blocked_lock:
+        if not _memory_read_index_blocked_until:
+            return
     key = _memory_read_index_key(owner_home)
     with _memory_read_index_blocked_lock:
         _memory_read_index_blocked_until.pop(key, None)
 
 
-# LLM: 仅查询内存退避字典并按单调时钟淘汰过期项，无 I/O 与额外文件描述符开销。
+# 退避表通常为空：锁内可直接判定；非空时仍须在锁外解析目录别名，再在锁内读取当前记录。
 # 函数用途: 判断指定 owner 的读索引重建当前是否处于确定性失败退避期内。
 def memory_read_index_blocked(owner_home: Path) -> bool:
+    with _memory_read_index_blocked_lock:
+        if not _memory_read_index_blocked_until:
+            return False
     key = _memory_read_index_key(owner_home)
     now = time.monotonic()
     with _memory_read_index_blocked_lock:

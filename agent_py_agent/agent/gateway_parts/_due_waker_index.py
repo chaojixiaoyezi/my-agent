@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
+from ..io.verified_read_cache import registry_directory_key
+
 
 def root_key(paths) -> str:
-    return str(Path(paths.root).resolve())
+    return str(registry_directory_key(Path(paths.root)))
 
 
 def register_waker(lock, registry, key, callback):
