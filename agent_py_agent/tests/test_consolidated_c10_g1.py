@@ -309,17 +309,6 @@ def test_batch_interruption_recovers_only_the_committed_snapshot(tmp_path, monke
 
 
 
-def test_monitor_composition_override_acknowledges_the_shared_snapshot(tmp_path):
-    from agent_py_agent.agent.assets.monitor_composition import save_monitor_composition
-
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(1)\n')
-    WorkflowStore(tmp_path).save_workflow(definition('base'))
-    result = save_monitor_composition(tmp_path, 'watch', 'flow', 1, [])
-    record = history.get_version(tmp_path, 'workflow', result['workflow_id'], result['version'])
-    assert record['pins']['scripts']['demo']['version'] == 1
-    assert history.pending_publication(tmp_path, 'workflow', result['workflow_id']) is None
-
-
 def test_same_asset_writers_serialize_and_stale_cas_cannot_overwrite(tmp_path, monkeypatch):
     from agent_py_agent.agent.assets import version_hook
 

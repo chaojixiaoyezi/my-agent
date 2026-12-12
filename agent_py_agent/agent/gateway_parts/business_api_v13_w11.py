@@ -129,7 +129,7 @@ V13_DEFS = {
         {
             "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
             "control_id": text(64, minimum=1),
-            "asset_kind": {"type": "string", "enum": ["rule", "workflow", "script", "skill"]},
+            "asset_kind": {"type": "string", "enum": ["rule", "script", "skill"]},
             "asset_ref": text(256, minimum=1),
         }
     ),
@@ -203,11 +203,6 @@ V13_DEFS = {
     "V13PackageContents": closed(
         {
             "skills": {
-                "type": "array",
-                "items": {"$ref": "#/$defs/V13PackageEntry"},
-                "maxItems": 500,
-            },
-            "workflows": {
                 "type": "array",
                 "items": {"$ref": "#/$defs/V13PackageEntry"},
                 "maxItems": 500,

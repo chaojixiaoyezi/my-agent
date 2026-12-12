@@ -56,12 +56,15 @@ def _read_object(home, parts):
 # 函数用途: 固定发布版本、更新隐藏组合并原子保存监控绑定，不修改Scheduler原任务。
 def save_monitor_binding(owner_home, monitor_id, *, name='', summary='', schedule_spec=None, **bindings):
     home, identifier = Path(owner_home).absolute(), safe_asset_id(monitor_id)
-    allowed = {'workflow_ids', 'script_ids', 'skill_ids', 'access_targets', 'data_sources', 'credential_refs', 'expected_revision',
-               'alias', 'trigger_matchers', 'pinned_version', 'upgrade_policy', 'appended_steps', 'execution_target'}
+    if bindings.get('workflow_ids') or bindings.get('appended_steps') or (
+            isinstance(bindings.get('execution_target'), dict) and bindings['execution_target'].get('kind') == 'workflow'):
+        raise ValueError('旧工作流引擎已退役，不能绑定或追加步骤。请用固定脚本重建监控。')
+    allowed = {'script_ids', 'skill_ids', 'access_targets', 'data_sources', 'credential_refs', 'expected_revision',
+               'alias', 'trigger_matchers', 'pinned_version', 'upgrade_policy', 'execution_target'}
     if bindings.keys() - allowed:
         raise TypeError('监控绑定包含未知字段')
     refs = {kind: list(dict.fromkeys(bindings.get(key, ()))) for kind, key in
-            (('workflows', 'workflow_ids'), ('scripts', 'script_ids'), ('skills', 'skill_ids'))}
+            (('scripts', 'script_ids'), ('skills', 'skill_ids'))}
     payload = {'name': name, 'summary': summary, 'schedule_spec': schedule_spec or {}, 'refs': refs,
                'metadata': {key: bindings[key] for key in ('alias', 'trigger_matchers') if key in bindings},
                **{key: bindings.get(key, ()) for key in ('access_targets', 'data_sources', 'credential_refs')}}
@@ -339,13 +342,11 @@ def _binding_pins(home, identifier, payload, bindings):
     metadata = dict(payload['metadata'])
     target = bindings.get('execution_target', metadata.get('base_target'))
     if 'execution_target' not in bindings:
-        for kind, key in (('workflow', 'workflow_ids'), ('script', 'script_ids')):
-            ids = payload.get('refs', {}).get(kind + 's', [])
-            if key in bindings or target is None:
-                if len(ids) == 1:
-                    target = {'kind': kind, 'asset_id': safe_asset_id(ids[0])}
+        ids = payload.get('refs', {}).get('scripts', [])
+        if ('script_ids' in bindings or target is None) and len(ids) == 1:
+            target = {'kind': 'script', 'asset_id': safe_asset_id(ids[0])}
     if target is not None:
-        if not isinstance(target, dict) or target.get('kind') not in ('workflow', 'script'):
+        if not isinstance(target, dict) or target.get('kind') != 'script':
             raise ValueError('monitor binding requires a structured asset target')
         target = {'kind': target['kind'], 'asset_id': safe_asset_id(target['asset_id'])}
     policy = bindings.get('upgrade_policy', metadata.get('upgrade_policy', 'pinned'))
@@ -363,21 +364,7 @@ def _binding_pins(home, identifier, payload, bindings):
     elif pin is not None:
         raise ValueError('monitor pin requires an asset target')
     metadata['pinned_version'] = pin
-    appended = bindings.get('appended_steps', metadata.get('appended_steps', []))
-    if not isinstance(appended, list):
-        raise ValueError('monitor appended_steps must be a list')
-    metadata['appended_steps'] = appended
-    if appended:
-        if target is None or target['kind'] != 'workflow' or pin is None:
-            raise ValueError('monitor composition requires a published workflow')
-        from .monitor_composition import save_monitor_composition
-        composition = save_monitor_composition(home, identifier, target['asset_id'], pin, appended)
-        metadata.update(composition=composition['composition'], composition_version=composition['version'],
-                        execution_target={'kind': 'workflow', 'asset_id': composition['workflow_id']})
-    else:
-        metadata.pop('composition', None)
-        metadata.pop('composition_version', None)
-        metadata['execution_target'] = target
+    metadata['execution_target'] = target
     return metadata
 
 

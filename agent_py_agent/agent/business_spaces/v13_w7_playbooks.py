@@ -7,22 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import re
-from pathlib import PurePosixPath
 
 from ..assets.script_store import ScriptStore
-from ..assets.workflow_store import WorkflowDefinition, WorkflowStore
-from ..plugin_host.business_action_specs import business_action_spec
 from ..plugin_host.contracts import DomainResult
 from ..plugin_host.errors import HostAPIError
-from ..plugin_host.schemas import canonical_json, strict_json, thaw, validate_object
+from ..plugin_host.schemas import canonical_json, thaw, validate_object
 from ..tooling.input_schema import validate_tool_input
 from .v13_store import _page_rows, v13_store_for
 
 ROUTE_MAP = {
-    'GET /api/v1/playbooks/gallery': 'workflows.templates.list',
-    'POST /api/v1/playbooks/install-template': 'workflows.create',
-    'POST /api/v1/playbooks/draft-from-prompt': 'workflows.draft_from_prompt',
-    'POST /api/v1/playbooks/{id}/dry-run': 'workflows.dry_run',
     'POST /api/v1/business-context/preview': 'business_context.rules.preview (W11 #100)',
     'GET /api/v1/live-actions': 'live_actions.discover',
     'GET /api/v1/live-actions/by-capability/{capability}': 'live_actions.by_capability',
@@ -31,11 +24,6 @@ ROUTE_MAP = {
     'POST /graphql': 'unsupported: closed ActionSpec; use specific actions',
     'GET /api/v1/marketplace/installed': 'spaces.packages.catalog / spaces.packages.list',
     'POST /api/v1/marketplace/install': 'unsupported: retired (W11 #74)',
-}
-FROZEN_NAME_MAPPING = {
-    'workflows.delete': ('workflows.recycle',),
-    'workflows.scope.preview': ('workflows.scope.get', 'workflows.preview'),
-    'workflows.scope.apply': ('workflows.scope.set',),
 }
 
 
@@ -58,42 +46,6 @@ def _space(call):
     return _data(resolve_space(call))
 
 
-# LLM: 宿主字段不能回灌冻结定义；保留普通脚本与 Skill 声明。
-# 函数用途: 将原存储定义转换为可编辑的冻结输入投影。
-def _editable_definition(value):
-    value = thaw(value.to_dict() if isinstance(value, WorkflowDefinition) else value)
-    descriptor = value['descriptor']
-    for name in ('owner_id', 'revision', 'runtime_summary', 'used_by', 'scope_layer',
-                 'source_scope', 'workspace_root', 'schema_version'):
-        descriptor.pop(name, None)
-    descriptor.get('metadata', {}).pop('business_workflow', None)
-    return value
-
-
-# LLM: 冻结输入、原值对象和 DAG 依赖同时验证，不静默修复非法定义。
-# 函数用途: 验证画布可保存的定义及步骤依赖。
-def _validate_definition(value):
-    result = validate_object({'definition': value}, business_action_spec('workflows.create').params_schema)['definition']
-    try:
-        WorkflowDefinition.from_any(result)
-        steps = {step['step_id']: step for step in result['steps']}
-        if len(steps) != len(result['steps']):
-            raise ValueError('重复步骤')
-        graph = {key: {item['step_id'] for item in step.get('inputs_map', {}).values()
-                       if isinstance(item, dict) and 'step_id' in item and item['step_id'] != '$inputs'}
-                 for key, step in steps.items()}
-        pending, done = set(graph), set()
-        while pending:
-            ready = {key for key in pending if graph[key] <= done}
-            if not ready:
-                raise ValueError('依赖缺失或循环')
-            done.update(ready)
-            pending.difference_update(ready)
-    except (ValueError, TypeError, KeyError) as error:
-        raise HostAPIError('INVALID_SCHEMA') from error
-    return result
-
-
 # LLM: 分页绑定主体、空间、筛选与完整投影，不写集合或回执。
 # 函数用途: 为只读目录生成防篡改快照游标。
 def _page(call, rows, *, partial=False):
@@ -102,155 +54,6 @@ def _page(call, rows, *, partial=False):
                         cursor=call.params.get('cursor'), limit=call.params.get('limit', 50))
     if partial:
         result['coverage'] = 'partial'
-    return result
-
-
-# LLM: 先经冻结目录，只读当前安装代次的已声明成员，不扫描或解包。
-# 函数用途: 取得当前可用内容包快照。
-def _packages(call):
-    from ..capability.package_provider import (
-        _owner_from_home,
-        enabled_capability_packages,
-        enabled_public_capability_packages,
-    )
-    from ..gateway_parts.business_api_v13 import v13_call_frozen
-    visible, cursor = set(), None
-    for index in range(100):
-        params = {'limit': 100}
-        if cursor is not None:
-            params['cursor'] = cursor
-        page = _data(v13_call_frozen(call, 'spaces.packages.catalog', params))
-        visible.update(row['package_ref'] for row in page['items']
-                       if row['availability']['state'] == 'available')
-        cursor = page['next_cursor']
-        if cursor is None:
-            break
-    if cursor is not None:
-        raise HostAPIError('LIMIT_EXCEEDED')
-    owner = _owner_from_home(call.owner_home)
-    return tuple(package for package in (*enabled_capability_packages(owner),
-                                        *enabled_public_capability_packages(owner))
-                 if package.stable_id in visible)
-
-
-# LLM: 引用从结构字段汇总，不解析说明文案猜执行关系。
-# 函数用途: 汇总定义中的脚本、Skill 与监控器引用。
-def _definition_refs(definition):
-    refs = {'skill_ids': set(), 'script_ids': set(), 'monitor_rule_ids': set()}
-    pending = [definition]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            for key, value in node.items():
-                target = {'skill_id': 'skill_ids', 'script_id': 'script_ids',
-                          'monitor_rule_id': 'monitor_rule_ids'}.get(key, key)
-                if target in refs:
-                    values = value if isinstance(value, list) else [value]
-                    refs[target].update(item for item in values if isinstance(item, str) and item)
-                pending.append(value)
-        elif isinstance(node, list):
-            pending.extend(node)
-    declared = definition['descriptor'].get('refs', {})
-    for key, target in (('skills', 'skill_ids'), ('scripts', 'script_ids')):
-        refs[target].update(declared.get(key, []))
-    return {key: sorted(value) for key, value in refs.items()}
-
-
-# LLM: 坏包条目跳过并标覆盖不足，不伪造完整模板库。
-# 函数用途: 从已安装包和原全局工作流层投影模板。
-def list_templates(call):
-    from ..capability.package_resources import package_resource_reference
-    from ..gateway_parts.business_api_v13 import v13_require_access, v13_schema
-    v13_require_access(call)
-    if call.params.get('space_id'):
-        _space(call)
-    from ..workflows.native_governance import builtin_workflow_templates
-    candidates = [(item, 'builtin', None, item['descriptor']['id']) for item in builtin_workflow_templates()]
-    partial = False
-    for package in _packages(call):
-        for member in package.members:
-            path = PurePosixPath(member.path)
-            if 'workflows' not in path.parts[:-1] or path.suffix != '.json':
-                continue
-            try:
-                definition = _validate_definition(strict_json(package.read(member.path), maximum=262144))
-                # 来源随可编辑定义一起交付；只记录原成员身份，不给派生副本授予包写权。
-                definition['descriptor'].setdefault('metadata', {})['derived_from'] = package_resource_reference(package, member.path)
-                candidates.append((definition, 'package', package.package_id, package.stable_id + ':' + member.path))
-            except (HostAPIError, ValueError, TypeError, KeyError):
-                partial = True
-    for item in WorkflowStore(call.owner_home).list_workflows():
-        if item.descriptor.scope_layer in ('global', 'builtin'):
-            try:
-                candidates.append((_validate_definition(_editable_definition(item)), 'builtin', None, item.descriptor.id))
-            except (HostAPIError, ValueError, TypeError, KeyError):
-                partial = True
-    rows = []
-    for definition, source, package_id, identity in candidates:
-        descriptor = definition['descriptor']
-        if call.params.get('tag') and call.params['tag'] not in descriptor.get('tags', []):
-            continue
-        refs = _definition_refs(definition)
-        row = {'template_id': 'template-' + _digest(identity)[:48], 'name': descriptor['name'],
-                     'summary': descriptor.get('summary', ''), 'tags': descriptor.get('tags', []),
-                     'source': source, 'package_id': package_id, 'definition': definition,
-                     'required_script_ids': refs['script_ids'], 'required_skill_ids': refs['skill_ids']}
-        try:
-            rows.append(validate_object(row, v13_schema({'$ref': '#/$defs/V13WorkflowTemplate'})))
-        except HostAPIError:
-            partial = True
-    return _page(call, sorted(rows, key=lambda row: row['template_id']), partial=partial)
-
-
-# LLM: 唯一领域调用是冻结 preview，不执行脚本、工具、通知或模型。
-# 函数用途: 将原 preview 计划和错误映射为零副作用视图。
-def dry_run(call):
-    from ..gateway_parts.business_api_v13 import v13_call_frozen
-    params = {'workflow_ref': call.params['workflow_id']}
-    for key in ('space_id', 'inputs'):
-        if key in call.params:
-            params[key] = call.params[key]
-    try:
-        preview = _data(v13_call_frozen(call, 'workflows.preview', params))
-    except KeyError as error:
-        raise HostAPIError('RESOURCE_NOT_FOUND', 404) from error
-    steps = []
-    for step in preview['plan']:
-        mode = step['mode']
-        effects = ('external' if mode in ('http_request', 'tool_call', 'notification', 'script', 'agent_task')
-                   else 'none' if mode.startswith('condition') else 'unknown')
-        steps.append({'step_id': step['step_id'], 'mode': mode, 'would_run': step['would_execute'],
-                      'side_effects': effects, 'blocked_reason': None if step['would_execute'] else 'preview_blocked'})
-    return {'workflow_id': call.params['workflow_id'], 'steps': steps,
-            'required_capabilities': preview['required_capabilities'], 'errors': preview['errors'],
-            'external_side_effects': 'none'}
-
-
-# LLM: 作业终结是纯值验证，不保存或执行模型生成的 DAG。
-# 函数用途: 解析 workflow_draft 严格 JSON 并核对实际引用完整性。
-def finalize_workflow_draft(text: str) -> dict:
-    from ..gateway_parts.business_api_v13 import v13_schema
-    result = strict_json(text.encode('utf-8'), maximum=262144)
-    shape = {'type': 'object', 'properties': {'definition': {'$ref': '#/$defs/WorkflowDefinition'},
-             'referenced': {'$ref': '#/$defs/V13DraftRefs'}, 'warnings': {'type': 'array',
-             'items': {'type': 'string', 'minLength': 0, 'maxLength': 512}, 'maxItems': 50}},
-             'required': ['definition', 'referenced', 'warnings'], 'additionalProperties': False}
-    result = validate_object(result, v13_schema(shape))
-    _validate_definition(result['definition'])
-    for key, actual in _definition_refs(result['definition']).items():
-        if not set(actual) <= set(result['referenced'][key]):
-            raise ValueError('模型遗漏定义中的引用')
-    return result
-
-
-# LLM: 白名单必须由宿主的作业快照提供，模型不能自报授权目录。
-# 函数用途: 供通用作业终结口核对引用均属于该空间目录。
-def validate_workflow_draft_references(result, context_facts):
-    actual = _definition_refs(result['definition'])
-    for key in ('skill_ids', 'script_ids', 'monitor_rule_ids'):
-        allowed = set(context_facts[key])
-        if not set(result['referenced'][key]) <= allowed or not set(actual[key]) <= allowed:
-            raise ValueError('草案引用不在空间挂载目录')
     return result
 
 
@@ -263,58 +66,6 @@ def _script_schema(row):
     names = row.get('io_contract', {}).get('inputs', [])
     return {'type': 'object', 'properties': {name: {} for name in names},
             'required': list(names), 'additionalProperties': False}
-
-
-# LLM: 同 owner 不等于已挂载；只交付原 resolver 的空间挂载事实与显式关联资源。
-# 函数用途: 读取草案可引用的 Skill、固定脚本和监控器最小目录。
-def workflow_draft_context(call):
-    from ..gateway_parts.business_api_v13 import v13_call_frozen, v13_require_access
-    space = _space(call)
-    space_id = space['space_id']
-    mounted = {row['package_ref'] for row in space.get('mounts', [])
-               if row['enabled'] and row['availability']['state'] == 'available'}
-    try:
-        resolved = _data(v13_call_frozen(call, 'spaces.capabilities.resolve', {'space_id': space_id}))
-    except HostAPIError as error:
-        # 空挂载是空间已确认事实；冷入口没有能力解析宿主时仍可生成不引用 Skill 的草案。
-        # 非空挂载无法核验就失败，不能把来源不可用谎报成挂载资源为空。
-        if error.code != 'HOST_NOT_READY' or mounted:
-            raise
-        resolved = {'candidates': []}
-    skills = [row['method_ref'] for row in resolved['candidates'] if row['kind'] == 'skill'
-              and row['availability']['state'] == 'available'
-              and ('mounted_first' in row['reason_codes'] or row['origin']['source_ref'] == space_id)]
-    monitors = [row for row in v13_store_for(call).list('monitor_rules')
-                if row.get('owner_id') == call.owner_id and row.get('space_id') == space_id]
-    for row in monitors:
-        v13_require_access(call, row)
-    linked = {row.get('script_id') for row in monitors}
-    scripts = []
-    for row in ScriptStore(call.owner_home).list_scripts():
-        meta = row.get('metadata', {})
-        if row.get('owner_id') not in ('', call.owner_id, None) or not row.get('enabled', True):
-            continue
-        if (meta.get('space_id') == space_id or space_id in meta.get('space_ids', [])
-                or meta.get('package_ref') in mounted or row['id'] in linked):
-            scripts.append({'script_id': row['id'], 'name': row['name'], 'input_schema': _script_schema(row)})
-    return {'space_id': space_id, 'skill_ids': sorted(set(skills)),
-            'script_ids': sorted(row['script_id'] for row in scripts),
-            'monitor_rule_ids': sorted(row['rule_id'] for row in monitors), 'scripts': scripts,
-            'monitors': [{'rule_id': row['rule_id'], 'name': row['name'], 'script_id': row.get('script_id')}
-                         for row in monitors]}
-
-
-# LLM: 任务目录来自服务端，只作为模型事实；保存和运行仍分别走冻结动作。
-# 函数用途: 向原空间助手派发结构化草案作业。
-def draft_from_prompt(call):
-    from ..gateway_parts.business_api_v13 import v13_start_model_job
-    facts = workflow_draft_context(call)
-    instruction = ('只输出 JSON 对象 {definition, referenced:{skill_ids,script_ids,monitor_rule_ids},warnings}。'
-                   'definition 必须符合 WorkflowDefinition；只引用下列目录，不执行、不保存、不得扩展目录。\n'
-                   + canonical_json({'prompt': call.params['prompt'], 'name': call.params.get('name'),
-                                     'context_facts': facts}))
-    return v13_start_model_job(call, 'workflow_draft', instruction, space_id=facts['space_id'],
-                               context_facts=facts)
 
 
 # LLM: 能力名必须是原声明的结构标识，不从描述文本或固定厂商词表推断。
@@ -464,27 +215,8 @@ def live_actions_by_vendor(call):
     return discover_live_actions(call)
 
 
-# LLM: SpaceView 没有自创 datasource_bindings 字段；只沿原冻结工作流范围取访问声明。
-# 函数用途: 收集该空间原生工作流和关联固定脚本的范围声明。
 def _scoped_targets(call, space_id):
-    from ..gateway_parts.business_api_v13 import v13_call_frozen
-    result, cursor = [], None
-    for index in range(100):
-        params = {'space_id': space_id, 'limit': 100}
-        if cursor is not None:
-            params['cursor'] = cursor
-        page = _data(v13_call_frozen(call, 'workflows.list', params))
-        for row in page['items']:
-            workflow = WorkflowStore(call.owner_home).get_workflow(row['workflow_ref'])
-            if workflow is not None:
-                descriptor = workflow.descriptor.to_dict()
-                result.extend(descriptor['access_targets'])
-                result.extend(descriptor['data_sources'])
-        cursor = page['next_cursor']
-        if cursor is None:
-            break
-    if cursor is not None:
-        raise HostAPIError('LIMIT_EXCEEDED')
+    result = []
     linked = {row.get('script_id') for row in v13_store_for(call).list('monitor_rules')
               if row.get('owner_id') == call.owner_id and row.get('space_id') == space_id}
     for script in ScriptStore(call.owner_home).list_scripts():
