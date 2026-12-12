@@ -4542,7 +4542,8 @@ class _BackgroundSchedulerThreadLaneMixin:
     def gateway_ready_planning_incomplete(self) -> bool:
         cursor = getattr(self, "_gateway_ready_wake_cursor", None)
         scheduler_pending = getattr(getattr(self, "scheduler_service", None), "tick_slice_pending", None)
-        return ((callable(scheduler_pending) and scheduler_pending())
+        return (bool(getattr(self, "_gateway_prepare_position", 0))
+                or (callable(scheduler_pending) and scheduler_pending())
                 or self.__dict__.get("_wake_reconcile_job") is not None
                 or self.__dict__.get("_wake_reconcile_retry", False)
                 or (cursor is not None and not cursor.done)
