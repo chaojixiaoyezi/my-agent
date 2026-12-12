@@ -5001,7 +5001,7 @@
       "value": 6,
       "unit": "个",
       "category": "其它",
-      "description": "提醒前同一会话至少连续遇到多少次临时供应故障。"
+      "description": "提醒前同一线路至少连续遇到多少次临时供应故障。"
     },
     {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",

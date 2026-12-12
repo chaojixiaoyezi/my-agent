@@ -3512,23 +3512,25 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
     else:
         run = execution_run(agent, notice)
         labels = []
+        affected = 0
         members = notice.members or ((notice.thread_id, notice.task_id),)
         for thread_id, task_id in members:
             # 仅在同一收件聊天里合并任务。成员改绑后不得把名字带到旧聊天。
             if notice.chat and _supply_chat(agent, thread_id) != notice.chat:
                 continue
-            member = replace(notice, thread_id=thread_id, task_id=task_id)
+            affected += 1
             if len(labels) < 3:
+                member = replace(notice, thread_id=thread_id, task_id=task_id)
                 labels.append(_supply_task_label(agent, member, execution_run(agent, member)))
-            else:
-                labels.append("")
         if not labels:
             return ""
-        label = "、".join(labels[:3]) + (f"等 {len(labels)} 项" if len(labels) > 3 else "")
+        label = "、".join(labels) + (f"等 {affected} 项" if affected > 3 else "")
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
-        text = (f"{label}从 {clock_text(notice.first_failure_at)} 起一直连不上模型服务（{notice.error_type}）。"
-                f"我会每隔 {interval}自动重试。想继续等就不用回复；也可以直接在这里告诉我停止这项任务。")
+        problem = "模型服务一直没有响应" if notice.error_type == "timeout" else "一直连接不上模型服务"
+        stop = "告诉我要停止哪一项" if len(labels) > 1 else "告诉我停止这项任务"
+        text = (f"{label}从 {clock_text(notice.first_failure_at)} 起，{problem}。"
+                f"我会在 {interval}后自动重试。想继续等就不用回复；也可以直接在这里{stop}。")
         if _has_other_supply_route(agent, notice.thread_id, run):
             text += "你也可以告诉我切换到另一条已配置的模型线路。"
     event = "recovered" if notice.recovered else "outage"

@@ -5,7 +5,8 @@ import hashlib
 import json
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from typing import TypeVar
 from uuid import uuid4
@@ -18,7 +19,6 @@ from ..backends.errors import (
     provider_error_http_status,
 )
 from ..common.json_io import read_json_object, write_private_json_file_atomic_unlocked
-from ..model_request_selection import collect_background_samples
 
 _Report = TypeVar("_Report")
 QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
@@ -26,6 +26,25 @@ QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
 _SUPPLY_NOTICE_FAILURE_COUNT = 6
 # 从本轮首次失败起，达到连续失败次数且满半小时才提醒。
 _SUPPLY_NOTICE_AFTER_SECONDS = 30 * 60
+
+
+_ACCEPTED_ROUTES: ContextVar[object | None] = ContextVar("background_accepted_routes", default=None)
+
+
+@contextmanager
+def collect_background_samples(observe):
+    """只接收本次后台消费中被主模型循环实际接受的响应。"""
+    token = _ACCEPTED_ROUTES.set(observe)
+    try:
+        yield
+    finally:
+        _ACCEPTED_ROUTES.reset(token)
+
+
+def observe_background_sample(agent):
+    observe = _ACCEPTED_ROUTES.get()
+    if observe is not None:
+        observe(agent)
 
 
 def _outage_kind(exc):

@@ -370,7 +370,7 @@ def test_sustained_supply_outage_notifies_owner_once_then_recovers(tmp_path, mon
     assert len(notices()) == 1
     warning = notices()[0]
     assert "每日简报" in warning and clock_text(start) in warning
-    assert "ProviderTransientError" in warning and "HTTP" not in warning and "Token Plan" not in warning
+    assert "连接不上" in warning and "ProviderTransientError" not in warning and "HTTP" not in warning and "Token Plan" not in warning
     assert "内部目标" not in warning and "15 分钟" in warning and "自动重试" in warning
     assert "停止" in warning and "不用回复" in warning and ("切换" in warning) == (not local)
 

@@ -135,7 +135,10 @@ def test_restart_before_and_after_notice(case):
 
 
 def test_typed_timeout_compaction_and_conflict(case):
-    from agent_py_agent.agent.backends.errors import ProviderConnectionError, ProviderQueueTimeoutError
+    from agent_py_agent.agent.backends.errors import (
+        ProviderConnectionError,
+        ProviderQueueTimeoutError,
+    )
 
     with pytest.raises(ProviderConnectionError):
         case.fail(0, error=ProviderConnectionError("configuration"))
@@ -175,3 +178,32 @@ def test_session_wake_public_link_and_origin(case, monkeypatch):
     assert case.lookups == ["1"]
     unnamed = supply.SupplyNotice("0", "", 100, "ProviderTransientError", 900, "other")
     assert case.notify(unnamed) == "一项后台任务"
+
+
+def test_plain_notice(case):
+    for i in range(6):
+        case.fail(i)
+    text = case.sent[0][1]
+    assert "连接不上" in text and "Provider" not in text and "503" not in text
+    case.model.resolved_profile_id = "second"
+    for i in range(6, 12):
+        case.fail(i, error=ProviderTimeoutError("timeout"))
+    assert len(case.sent) == 2 and "一直没有响应" in case.sent[1][1]
+
+
+def test_recovery_during_notification_follows_the_original_notice(case):
+    original = case.notify
+
+    def in_flight(notice):
+        case.notify = original
+        case.settle(6, sampled=True)
+        return original(notice)
+
+    case.notify = in_flight
+    for i in range(6):
+        case.fail(i)
+    assert len(case.sent) == 2 and "已恢复" in case.sent[1][1]
+    assert case.sent[0][2].removesuffix(":outage") == case.sent[1][2].removesuffix(":recovered")
+    case.backoff = case.restart()
+    case.settle(7, sampled=True)
+    assert len(case.sent) == 2
