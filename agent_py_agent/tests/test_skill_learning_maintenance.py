@@ -148,14 +148,24 @@ def test_deployment_budget_shared_and_blocks_before_extra_model_or_owner_charge(
 def test_background_learning_is_explicit_and_global_reservations_are_atomic(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
-    from agent_py_agent.agent.capability.skill_learning_budget import reserve_deployment_learning
+    from agent_py_agent.agent.capability.skill_learning_budget import admit_learning_attempt
     from agent_py_agent.agent.capability.skill_learning_request import build_learning_request
     from agent_py_agent.tests.test_skill_learning import _ctx
     # 后台主任务只经 task_learning_bridge 的可信完成入队。
     assert build_learning_request(_ctx(source='background_main_agent'), 3) is None
+
+    store = _runtime(tmp_path).store
+    for i in range(20):
+        assert store.enqueue(build_learning_request(_ctx(f"run-{i}", source="feishu"), 3)) == "queued"
+
+    def admit(path):
+        return admit_learning_attempt(store, path, store.read_request(path), root=tmp_path, global_limit=3, owner_limit=0)
+
     with ThreadPoolExecutor(max_workers=8) as pool:
-        decisions = list(pool.map(lambda _:reserve_deployment_learning(tmp_path,3),range(20)))
-    assert sum(decisions)==3
+        decisions = list(pool.map(admit, store.pending_requests()))
+    assert decisions.count("") == 3
+    assert decisions.count("global_daily_limit") == 17
+    assert store.load_registry().daily_calls == 3
 
 
 # LLM: 直接handler使用规范action；采用仍须真实当前claim，不能恢复旧operation业务分支。

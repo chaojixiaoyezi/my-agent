@@ -1071,18 +1071,6 @@ class SkillLearningStore:
             self._write_request_locked(folder, name, migrated)
             return
 
-    # LLM: 原state锁内发请求前扣额度，失败也计数；UTC快照和30天历史同步，拒绝额度不产生新计数。
-    # 函数用途: 尝试占用今天的一次总结调用额度，返回是否成功。
-    def consume_daily_call(self, limit: int) -> bool:
-        today = datetime.now(timezone.utc).date().isoformat()
-        with self.state_lock():
-            registry = self.load_registry()
-            calls = self.daily_calls_on(registry, today)
-            if limit > 0 and calls >= limit:
-                return False
-            self._record_daily_admission_locked(registry, today)
-        return True
-
     @staticmethod
     def daily_calls_on(registry, day):
         return max(registry.daily_calls if registry.daily_date == day else 0, registry.daily_history.get(day, 0))
@@ -1353,10 +1341,8 @@ class SkillLearningStore:
                 batch_bytes=batch_bytes,
                 batch_ms=batch_ms,
             )
-        if kind == "archive":
-            return self._recover_archive_locked(registry, op, ts=ts)
-        if kind == "restore":
-            return self._recover_restore_locked(registry, op, ts=ts)
+        if kind in {"archive", "restore"}:
+            return self._recover_move_locked(registry, op, kind=kind, ts=ts)
         if kind == "displace_publish":
             return self._recover_displace_publish_locked(registry, op, ts=ts)
         if kind == "displace_restore":
@@ -2072,51 +2058,30 @@ class SkillLearningStore:
                     remaining = True
                     cursor = cur
         except OSError as exc:
-            updated_op = {**op, "phase": "cleanup", "cleanup_cursor": cursor or str(op.get("cleanup_cursor") or "")}
-            next_reg = replace(registry, pending_operation=updated_op)
-            self.save_registry(next_reg)
-            return next_reg, {
-                "status": "pending",
-                "resumed": True,
-                "completed": False,
-                "kind": str(op.get("kind") or ""),
-                "skill_name": str(op.get("skill_name") or ""),
-                "operation_id": str(op.get("operation_id") or ""),
-                "phase": "cleanup",
-                "actions": actions,
-                "bytes_freed": freed,
-                "remaining": True,
-                "error": type(exc).__name__,
-            }
-        if remaining:
-            updated_op = {**op, "phase": "cleanup", "cleanup_cursor": cursor}
-            next_reg = replace(registry, pending_operation=updated_op)
-            self.save_registry(next_reg)
-            return next_reg, {
-                "status": "pending",
-                "resumed": True,
-                "completed": False,
-                "kind": str(op.get("kind") or ""),
-                "skill_name": str(op.get("skill_name") or ""),
-                "operation_id": str(op.get("operation_id") or ""),
-                "phase": "cleanup",
-                "actions": actions,
-                "bytes_freed": freed,
-                "remaining": True,
-            }
-        next_reg = replace(registry, pending_operation=None)
+            cursor = cursor or str(op.get("cleanup_cursor") or "")
+            return self._save_cleanup_progress_locked(
+                registry, op, cursor=cursor, actions=actions, freed=freed, remaining=True, error=type(exc).__name__,
+            )
+        return self._save_cleanup_progress_locked(
+            registry, op, cursor=cursor, actions=actions, freed=freed, remaining=remaining,
+        )
+
+    def _save_cleanup_progress_locked(self, registry, op, *, cursor, actions, freed, remaining, error=None):
+        pending = {**op, "phase": "cleanup", "cleanup_cursor": cursor} if remaining else None
+        next_reg = replace(registry, pending_operation=pending)
         self.save_registry(next_reg)
         return next_reg, {
-            "status": "recovered",
+            "status": "pending" if remaining else "recovered",
             "resumed": True,
-            "completed": True,
+            "completed": not remaining,
             "kind": str(op.get("kind") or ""),
             "skill_name": str(op.get("skill_name") or ""),
             "operation_id": str(op.get("operation_id") or ""),
-            "phase": "done",
+            "phase": "cleanup" if remaining else "done",
             "actions": actions,
             "bytes_freed": freed,
-            "remaining": False,
+            "remaining": remaining,
+            **({"error": error} if error is not None else {}),
         }
 
     def _handoff_corrupt_op_locked(
@@ -2149,11 +2114,12 @@ class SkillLearningStore:
             "reason": reason,
         }
 
-    def _recover_archive_locked(
+    def _recover_move_locked(
         self,
         registry: SkillLearningRegistry,
         op: dict[str, object],
         *,
+        kind: str,
         ts: float,
     ) -> tuple[SkillLearningRegistry, dict[str, object]]:
         name = str(op["skill_name"])
@@ -2167,61 +2133,25 @@ class SkillLearningStore:
         if src_status == "ok" and src_sha == expected_sha and dst_status == "missing":
             self._move_dir_nofollow(src_root, src_parts, dst_root, dst_parts)
             src_status, dst_status, dst_sha = "missing", "ok", expected_sha
+        archive = kind == "archive"
         if src_status == "missing" and dst_status == "ok" and dst_sha == expected_sha:
-            if current is None:
-                next_reg = replace(registry, pending_operation=None)
-                self.save_registry(next_reg)
-                return next_reg, {
-                    "status": "recovered", "resumed": True, "completed": True, "kind": "archive",
-                    "skill_name": name, "operation_id": op_id, "phase": "done", "actions": 1, "bytes_freed": 0, "remaining": False,
-                }
-            updated = current if current.maintenance.get("state") == "archived" else self._archived_record(current, op_id=op_id, ts=ts)
-            next_reg = replace(registry, skills={**registry.skills, name: updated}, pending_operation=None)
+            skills = registry.skills
+            if current is not None:
+                if (current.maintenance.get("state") == "archived") != archive:
+                    transform = self._archived_record if archive else self._restored_record
+                    current = transform(current, op_id=op_id, ts=ts)
+                skills = {**skills, name: current}
+            next_reg = replace(registry, skills=skills, pending_operation=None)
             self.save_registry(next_reg)
             return next_reg, {
-                "status": "recovered", "resumed": True, "completed": True, "kind": "archive",
+                "status": "recovered", "resumed": True, "completed": True, "kind": kind,
                 "skill_name": name, "operation_id": op_id, "phase": "done", "actions": 1, "bytes_freed": 0, "remaining": False,
             }
-        if src_status == "ok" and src_sha != expected_sha and dst_status == "missing":
-            return self._handoff_corrupt_op_locked(registry, op, ownership="user_modified", reason="user_modified_before_archive")
-        return self._handoff_corrupt_op_locked(registry, op, ownership="unknown", reason="archive_state_uncertain")
-
-    def _recover_restore_locked(
-        self,
-        registry: SkillLearningRegistry,
-        op: dict[str, object],
-        *,
-        ts: float,
-    ) -> tuple[SkillLearningRegistry, dict[str, object]]:
-        name = str(op["skill_name"])
-        op_id = str(op["operation_id"])
-        expected_sha = str(op["expected_sha256"])
-        src_root, src_parts = self._resolve_op_rel(str(op["source_rel"]))
-        dst_root, dst_parts = self._resolve_op_rel(str(op["target_rel"]))
-        src_status, src_sha = self._dir_skill_sha256_nofollow(src_root, src_parts)
-        dst_status, dst_sha = self._dir_skill_sha256_nofollow(dst_root, dst_parts)
-        current = registry.skills.get(name)
-        if src_status == "ok" and src_sha == expected_sha and dst_status == "missing":
-            self._move_dir_nofollow(src_root, src_parts, dst_root, dst_parts)
-            src_status, dst_status, dst_sha = "missing", "ok", expected_sha
-        if src_status == "missing" and dst_status == "ok" and dst_sha == expected_sha:
-            if current is None:
-                next_reg = replace(registry, pending_operation=None)
-                self.save_registry(next_reg)
-                return next_reg, {
-                    "status": "recovered", "resumed": True, "completed": True, "kind": "restore",
-                    "skill_name": name, "operation_id": op_id, "phase": "done", "actions": 1, "bytes_freed": 0, "remaining": False,
-                }
-            updated = current if current.maintenance.get("state") != "archived" else self._restored_record(current, op_id=op_id, ts=ts)
-            next_reg = replace(registry, skills={**registry.skills, name: updated}, pending_operation=None)
-            self.save_registry(next_reg)
-            return next_reg, {
-                "status": "recovered", "resumed": True, "completed": True, "kind": "restore",
-                "skill_name": name, "operation_id": op_id, "phase": "done", "actions": 1, "bytes_freed": 0, "remaining": False,
-            }
-        if src_status == "ok" and src_sha != expected_sha:
-            return self._handoff_corrupt_op_locked(registry, op, ownership="user_modified", reason="user_modified_in_archive")
-        return self._handoff_corrupt_op_locked(registry, op, ownership="unknown", reason="restore_state_uncertain")
+        # 归档只有在目标仍缺失时才能把源端变化归给用户；恢复时直接核对归档源。
+        if src_status == "ok" and src_sha != expected_sha and (not archive or dst_status == "missing"):
+            reason = "user_modified_before_archive" if archive else "user_modified_in_archive"
+            return self._handoff_corrupt_op_locked(registry, op, ownership="user_modified", reason=reason)
+        return self._handoff_corrupt_op_locked(registry, op, ownership="unknown", reason=f"{kind}_state_uncertain")
 
     def _recover_displace_restore_locked(self, registry, op):
         victim, target = str(op["skill_name"]), str(op["candidate_name"])
@@ -2541,53 +2471,9 @@ class SkillLearningStore:
             if self.read_version(name, cand_rev) is None:
                 self.save_version(name, cand_rev, ver_text)
             if current.last_operation_id != op_id:
-                from .skill_learning_publish import _historical_adoptions
+                from .skill_learning_publish import _rolled_back_maintenance
 
-                maint = dict(current.maintenance)
-                maint.pop("pending_third_strike", None)
-                maint.pop("third_strike_deferred", None)
-                hist_adoptions = _historical_adoptions(current)
-                stable = maint.get("previous_stable")
-                if is_proven_stable_version(stable) and stable["version"] == target_ver and stable["sha256"] == cand_sha:
-                    est_at = float(stable["established_at"])
-                    maint.update({
-                        "state": "active",
-                        "quality": "established",
-                        "quality_basis": "rollback_established",
-                        "established_at": est_at,
-                        "helped_count": 0,
-                        "hurt_count": 0,
-                        "independent_uses": 0,
-                        "independent_uses_coverage": "exact",
-                        "uses_since_hurt": 0,
-                        "strike_epoch": 0,
-                        "activation_id": uuid.uuid4().hex,
-                        "epoch_started_at": ts,
-                        "historical_adoptions": hist_adoptions,
-                        "observations": [],
-                        "rolled_back_from": current.sha256,
-                    })
-                    maint.pop("previous_stable", None)
-                    maint.pop("previous_verification", None)
-                else:
-                    maint.update({
-                        "state": "active",
-                        "quality": "trial",
-                        "quality_basis": "manual_revert",
-                        "helped_count": 0,
-                        "hurt_count": 0,
-                        "independent_uses": 0,
-                        "independent_uses_coverage": "exact",
-                        "uses_since_hurt": 0,
-                        "strike_epoch": 0,
-                        "activation_id": uuid.uuid4().hex,
-                        "epoch_started_at": ts,
-                        "historical_adoptions": hist_adoptions,
-                        "observations": [],
-                        "rolled_back_from": current.sha256,
-                    })
-                    maint.pop("established_at", None)
-                maint["task_family_fingerprint"] = skill_family_fingerprint(ver_text)
+                maint = _rolled_back_maintenance(current, target_ver, cand_sha, ts, ver_text)
                 current = replace(
                     current,
                     version=target_ver,

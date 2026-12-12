@@ -629,6 +629,30 @@ def _historical_adoptions(current):
     return [{'authority':'model', 'outcome':'adopted', 'run_id':run, 'sha256':sha} for run, sha in sorted(pairs)]
 
 
+def _rolled_back_maintenance(current: LearnedSkill, target_ver: int, target_sha: str, ts: float, text: str) -> dict:
+    """正常回滚和中断恢复仅在版本、摘要及稳定证明同时匹配时继承质量。"""
+    maint = dict(current.maintenance)
+    maint.pop("pending_third_strike", None)
+    maint.pop("third_strike_deferred", None)
+    hist_adoptions = _historical_adoptions(current)
+    stable = maint.get("previous_stable")
+    if is_proven_stable_version(stable) and stable["version"] == target_ver and stable["sha256"] == target_sha:
+        maint.pop("previous_stable", None)
+        maint.pop("previous_verification", None)
+        maint.update(state="active", quality="established", quality_basis="rollback_established",
+                     established_at=float(stable["established_at"]))
+    else:
+        maint.update(state="active", quality="trial", quality_basis="manual_revert")
+        maint.pop("established_at", None)
+    maint.update(
+        helped_count=0, hurt_count=0, independent_uses=0, independent_uses_coverage="exact",
+        uses_since_hurt=0, strike_epoch=0, activation_id=uuid.uuid4().hex, epoch_started_at=ts,
+        historical_adoptions=hist_adoptions, observations=[], rolled_back_from=current.sha256,
+        task_family_fingerprint=skill_family_fingerprint(text),
+    )
+    return maint
+
+
 # LLM: 原state锁内只按同规范ID和完整渲染hash复用；family不证明身份，停用/归档/用户改动仍拒绝。
 # 函数用途: 查找当前候选的精确已发布版本，不将改名或不同内容映射到旧Skill。
 def _family_record_locked(store, registry, publish):
@@ -709,51 +733,7 @@ def revert_learned_skill(store: SkillLearningStore, name: str) -> SkillLearningE
             raise SkillLearningGateError(CODE_VERSION_MISSING, {"version": target_ver})
         target_sha = skill_content_sha256(text)
         ts = time.time()
-        next_maint = dict(current.maintenance)
-        next_maint.pop("pending_third_strike", None)
-        next_maint.pop("third_strike_deferred", None)
-        hist_adoptions = _historical_adoptions(current)
-        stable = next_maint.get("previous_stable")
-        if is_proven_stable_version(stable) and stable["version"] == target_ver and stable["sha256"] == target_sha:
-            est_at = float(stable["established_at"])
-            next_maint.pop("previous_stable", None)
-            next_maint.pop("previous_verification", None)
-            next_maint.update({
-                "state": "active",
-                "quality": "established",
-                "quality_basis": "rollback_established",
-                "established_at": est_at,
-                "helped_count": 0,
-                "hurt_count": 0,
-                "independent_uses": 0,
-                "independent_uses_coverage": "exact",
-                "uses_since_hurt": 0,
-                "strike_epoch": 0,
-                "activation_id": uuid.uuid4().hex,
-                "epoch_started_at": ts,
-                "historical_adoptions": hist_adoptions,
-                "observations": [],
-                "rolled_back_from": current.sha256,
-            })
-        else:
-            next_maint.update({
-                "state": "active",
-                "quality": "trial",
-                "quality_basis": "manual_revert",
-                "helped_count": 0,
-                "hurt_count": 0,
-                "independent_uses": 0,
-                "independent_uses_coverage": "exact",
-                "uses_since_hurt": 0,
-                "strike_epoch": 0,
-                "activation_id": uuid.uuid4().hex,
-                "epoch_started_at": ts,
-                "historical_adoptions": hist_adoptions,
-                "observations": [],
-                "rolled_back_from": current.sha256,
-            })
-            next_maint.pop("established_at", None)
-        next_maint["task_family_fingerprint"] = skill_family_fingerprint(text)
+        next_maint = _rolled_back_maintenance(current, target_ver, target_sha, ts, text)
         record = replace(
             current,
             version=target_ver,
@@ -887,14 +867,6 @@ def remove_learned_skill(store: SkillLearningStore, name: str) -> SkillLearningE
             raise SkillLearningGateError(CODE_NOT_LEARNED, {"skill_name": name})
         _, event = store._transition_remove_locked(registry, name, reason_code="user_removed")
         return event
-
-
-# LLM: 锁内委托给同一可恢复删除过渡，保留兼容性调用签名。
-# 函数用途: 在锁内完成删除并返回事件。
-def _remove_locked(store: SkillLearningStore, registry: SkillLearningRegistry,
-                   current: LearnedSkill) -> SkillLearningEvent:
-    _, event = store._transition_remove_locked(registry, current.name, reason_code="user_removed")
-    return event
 
 
 # LLM: 删过的名字最先判（用户意愿优先），其次快照重名与目录已存在。

@@ -561,7 +561,9 @@ def test_c6_overflow_refill_and_inflight_request_cleanup(tmp_path):
 def test_c6_daily_call_history_retains_thirty_days_and_legacy_snapshot(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
+    from agent_py_agent.agent.capability import skill_learning_budget as budget
     from agent_py_agent.agent.capability import skill_learning_store as module
+    from agent_py_agent.agent.capability.skill_learning_request import build_learning_request
 
     current = [datetime(2026, 10, 1, tzinfo=timezone.utc)]
 
@@ -574,11 +576,20 @@ def test_c6_daily_call_history_retains_thirty_days_and_legacy_snapshot(tmp_path,
         def now(cls, tz=None):
             return current[0]
 
+    monkeypatch.setattr(budget, "datetime", Clock)
     monkeypatch.setattr(module, "datetime", Clock)
     store = _runtime(tmp_path).store
-    for _ in range(31):
-        assert store.consume_daily_call(1)
-        assert not store.consume_daily_call(1)
+
+    def admit(run_id):
+        assert store.enqueue(build_learning_request(_ctx(run_id), 3)) == "queued"
+        [path] = store.pending_requests()
+        result = budget.admit_learning_attempt(store, path, store.read_request(path), root=None, global_limit=0, owner_limit=1)
+        store.discard_request(path)
+        return result
+
+    for day in range(31):
+        assert admit(f"first-{day}") == ""
+        assert admit(f"second-{day}") == "daily_limit"
         current[0] += timedelta(days=1)
     raw = json.loads(store.registry_path.read_text())
     assert len(raw.get("daily_history", {})) == 30
@@ -586,7 +597,7 @@ def test_c6_daily_call_history_retains_thirty_days_and_legacy_snapshot(tmp_path,
     assert raw["daily_history"]["2026-10-31"] == 1
     raw.pop("daily_history")
     store.registry_path.write_text(json.dumps(raw))
-    assert store.consume_daily_call(1)
+    assert admit("next-month") == ""
     assert store.load_registry().daily_history == {"2026-10-31": 1, "2026-11-01": 1}
 
 

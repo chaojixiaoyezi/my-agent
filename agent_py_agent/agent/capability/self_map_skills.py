@@ -283,6 +283,25 @@ def _telemetry_summary_text(telemetry: dict[str, Any]) -> str:
     )
 
 
+def _skill_telemetry_counts(tel, ordinary_skills):
+    return {
+        "ordinary_skills": ordinary_skills,
+        "live_learned_count": tel["live_learned_count"],
+        "max_learned_skills": tel["max_learned_skills"],
+        "user_owned_count": tel["user_owned_count"],
+        "shared_count": tel["shared_count"],
+        "cooled_count": tel["cooled_count"],
+        "archived_count": tel["archived_count"],
+        "cool_seconds": tel["cool_seconds"],
+        "archive_seconds": tel["archive_seconds"],
+        "evict_seconds": tel["evict_seconds"],
+        "merge_similarity_percent": tel["merge_similarity_percent"],
+        "recommended_limit": tel["recommended_limit"],
+        "recommended_explore_percent": tel["recommended_explore_percent"],
+        "retire_at_hurt_count": tel["retire_at_hurt_count"],
+    }
+
+
 def skill_projection(context):
     snapshot = getattr(context.agent, "_current_skill_snapshot", None)
     locations = _skill_locations(context)
@@ -308,22 +327,7 @@ def skill_projection(context):
             registry_error=reg_err,
             owner_absent=owner_absent,
         )
-        counts = {
-            "ordinary_skills": None,
-            "live_learned_count": tel["live_learned_count"],
-            "max_learned_skills": tel["max_learned_skills"],
-            "user_owned_count": tel["user_owned_count"],
-            "shared_count": tel["shared_count"],
-            "cooled_count": tel["cooled_count"],
-            "archived_count": tel["archived_count"],
-            "cool_seconds": tel["cool_seconds"],
-            "archive_seconds": tel["archive_seconds"],
-            "evict_seconds": tel["evict_seconds"],
-            "merge_similarity_percent": tel["merge_similarity_percent"],
-            "recommended_limit": tel["recommended_limit"],
-            "recommended_explore_percent": tel["recommended_explore_percent"],
-            "retire_at_hurt_count": tel["retire_at_hurt_count"],
-        }
+        counts = _skill_telemetry_counts(tel, None)
         reasons = {"ordinary_skills": "本轮方法快照未绑定。", **tel["count_reasons"]}
         return SectionProjection(
             (),
@@ -364,22 +368,7 @@ def skill_projection(context):
         registry_error=reg_err,
         owner_absent=owner_absent,
     )
-    counts = {
-        "ordinary_skills": None if errors else len(items),
-        "live_learned_count": tel["live_learned_count"],
-        "max_learned_skills": tel["max_learned_skills"],
-        "user_owned_count": tel["user_owned_count"],
-        "shared_count": tel["shared_count"],
-        "cooled_count": tel["cooled_count"],
-        "archived_count": tel["archived_count"],
-        "cool_seconds": tel["cool_seconds"],
-        "archive_seconds": tel["archive_seconds"],
-        "evict_seconds": tel["evict_seconds"],
-        "merge_similarity_percent": tel["merge_similarity_percent"],
-        "recommended_limit": tel["recommended_limit"],
-        "recommended_explore_percent": tel["recommended_explore_percent"],
-        "retire_at_hurt_count": tel["retire_at_hurt_count"],
-    }
+    counts = _skill_telemetry_counts(tel, None if errors else len(items))
     reasons = dict(tel["count_reasons"])
     if errors:
         reasons["ordinary_skills"] = "快照来源不完整，不能确认完整方法数量。"

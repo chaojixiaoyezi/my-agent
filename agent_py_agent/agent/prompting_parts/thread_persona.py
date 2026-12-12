@@ -232,13 +232,6 @@ def _read_or_freeze_snapshot_record(
         return saved["sections"], saved
 
 
-def _read_or_freeze_snapshot(
-    path: Path, epoch: dict[str, object], current: RenderedPersonaSections
-) -> dict:
-    sections, _saved = _read_or_freeze_snapshot_record(path, epoch, current)
-    return sections
-
-
 # LLM: 无I/O；来源元数据属于同次渲染，首帧及正常换代共用同一记录形状。
 # 函数用途: 构造待冻结记录，元数据缺失时保持旧版本格式。
 def _snapshot_record(
