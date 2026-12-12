@@ -187,9 +187,9 @@ def _check_lock(root, parts, descriptor):
 # 函数用途: 为明确来源构造无IO的脚本或工作流只读视图。
 def _store_view(root, kind):
     from .script_store import ScriptStore
-    from .workflow_store import WorkflowStore
+    from .workflow_store import _LegacyView
 
-    cls = ScriptStore if kind == 'script' else WorkflowStore
+    cls = ScriptStore if kind == 'script' else _LegacyView
     view = object.__new__(cls)
     view.owner_home, view.collection, view.filename = root, kind + 's', kind + '.json'
     view._read_only, view.is_admin, view._global_roots, view.workspace_root = True, False, (), None
@@ -202,9 +202,7 @@ def _store_records(root, kind, *, requested=None, excluded=()):
     view = _store_view(root, kind)
     with view._locked():
         values = ({requested: view._get(requested)} if requested is not None else view._local_records(excluded))
-        return [value if kind == 'script' else value.descriptor.to_dict() | {
-            'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
-            for value in values.values() if value is not None]
+        return [value for value in values.values() if value is not None]
 
 
 # 函数用途: 把一行资产记录脱敏为目录行：去掉代码、入口、步骤与正文，其余字段走统一脱敏口。
@@ -382,7 +380,7 @@ def publish_asset_catalog(root, previous_marker, changes):
                         if value is None:
                             rows.pop(asset_id, None)
                         else:
-                            rows[asset_id] = _list_record(kind, value)
+                            rows[asset_id] = value
             _remember_catalog(root, kind, stamp, tuple(rows[key] for key in sorted(rows)), verified_at=verified_at)
         except (OSError, ValueError, TypeError) as exc:
             _LOGGER.warning('ASSET_CATALOG_PUBLISH_FAILED kind=%s error=%s; canonical commit is retained', kind,
@@ -394,13 +392,6 @@ def _collection_contains_only(root, kind, ids):
     directory = _verify_directory_beneath(root, (kind + 's',))
     with os.scandir(directory) as entries:
         return all(entry.name == '.assets.lock' or entry.name in ids for entry in entries)
-
-
-def _list_record(kind, value):
-    if kind == 'script':
-        return value
-    return value.descriptor.to_dict() | {'steps': [step.to_dict() for step in value.steps],
-                                         'body_markdown': value.body_markdown}
 
 
 # LLM: 来源事实由遍历根决定，覆盖任何正文伪造的作用域；scope_layer全局与source_scope内置分别展示。
@@ -496,7 +487,7 @@ class WorkspaceAssetOverlay:
         for _attempt in range(2):
             attempt_errors = [] if errors is not None else None
             initial = tuple(asset_generation_marker(root) for root, _layer in layers)
-            rows = [row for kind in _CATALOG_KINDS for row in (
+            rows = [row for kind in ('script',) for row in (
                 self._merged_catalog(layers, kind)
                 if attempt_errors is None else self._merged_catalog(layers, kind, errors=attempt_errors))]
             found = {}
@@ -870,7 +861,7 @@ def _read_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None
                 with view._locked():
                     locked_view = _store_view(root, kind)
                     locked_view._ids = lambda: list(names)
-                    batch_rows = [_list_record(kind, value)
+                    batch_rows = [value
                                   for value in locked_view._local_records(
                                       (), errors=batch_errors, failed_ids=batch_failed).values()
                                   if value is not None]
@@ -905,9 +896,7 @@ def _decode_store_texts(root, kind, names, texts, *, errors=None, failed_ids=Non
         return value
 
     view._ids, view._text = (lambda: list(names)), text
-    return [value if kind == 'script' else value.descriptor.to_dict() | {
-        'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
-        for value in view._local_records((), errors=errors, failed_ids=failed_ids).values() if value is not None]
+    return [value for value in view._local_records((), errors=errors, failed_ids=failed_ids).values() if value is not None]
 
 
 @contextmanager

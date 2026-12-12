@@ -506,7 +506,7 @@ def resolve_owner_asset_catalog(owner_agent, owner_home, *, workflow_ids=(), scr
             workflows_cache[wid] = {
                 'kind': 'workflow', 'id': wid, 'name': clean_view_text(raw_name) or wid,
                 'description_first_line': short_description_first_line(desc_text, exclude_name=raw_name),
-                'steps': [step.to_dict() for step in defn.steps], 'edges': list(defn.edges),
+                'steps': defn.steps, 'edges': list(defn.edges),
             }
 
     sstore = None
