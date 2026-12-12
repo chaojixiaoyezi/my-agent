@@ -6,6 +6,7 @@ import json
 
 from ..capability.skill_learning_store import SkillLearningStoreError
 from ..capability.skill_transfer import (
+    LOCAL_MAIN_TARGET_HINT,
     SkillTransferInputError,
     list_transfer_statuses,
     load_transfer,
@@ -34,8 +35,8 @@ def build_skill_transfer_spec():
         'description': 'prepare 必填接收方',
         'properties': {
             'provider': {'type': 'string', 'description': '如 local 或 feishu'},
-            'owner_kind': {'type': 'string', 'description': '如 user 或 group'},
-            'owner_id': {'type': 'string', 'description': '准确用户或群 ID'},
+            'owner_kind': {'type': 'string', 'description': '用户用 user，群用 group，本机主助手用 main'},
+            'owner_id': {'type': 'string', 'description': '本机主助手填 main，否则填准确 ID'},
         },
         'required': ['provider', 'owner_kind', 'owner_id'],
         'additionalProperties': False,
@@ -88,7 +89,8 @@ def _validate_transfer_arguments(params):
         raise SkillTransferInputError('action=prepare 不接受 reference；reference 只用于 status。')
     target = params.get('target')
     if not isinstance(target, dict) or set(target) != {'provider', 'owner_kind', 'owner_id'}:
-        raise SkillTransferInputError('action=prepare 缺少或非法参数 target（target_owner，需包含 provider、owner_kind、owner_id）。')
+        raise SkillTransferInputError('action=prepare 缺少或非法参数 target（target_owner，需包含 provider、owner_kind、owner_id）。'
+                                      + LOCAL_MAIN_TARGET_HINT)
     validate_transfer_selection(params.get('skills', []), clone=params.get('clone', False), memory_candidates=params.get('memory_candidates', []))
 
 

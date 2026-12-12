@@ -87,20 +87,24 @@ def require_transfer_enabled(host):
         raise SkillTransferError('SKILL_TRANSFER_DISABLED')
 
 
+LOCAL_MAIN_TARGET_HINT = '本机主助手 local/main 请填 provider="local"、owner_kind="main"、owner_id="main"。'
+
+
 # LLM: owner只接受原规范三元组；格式问题显示字段名，不回显身份值或路径，不创建目标owner。
 # 函数用途: 校验准确target身份并提供缺字段的修正格式。
 def transfer_owner(root, value):
     if not isinstance(value, dict) or set(value) != {'provider', 'owner_kind', 'owner_id'}:
-        raise SkillTransferInputError('target（target_owner）必须为对象，准确包含 provider、owner_kind、owner_id。')
+        raise SkillTransferInputError('target（target_owner）必须为对象，准确包含 provider、owner_kind、owner_id。' + LOCAL_MAIN_TARGET_HINT)
     if not all(isinstance(value[key], str) and value[key].strip() for key in value):
-        raise SkillTransferInputError('target.provider、target.owner_kind、target.owner_id 必须为非空字符串。')
+        raise SkillTransferInputError('target.provider、target.owner_kind、target.owner_id 必须为非空字符串。' + LOCAL_MAIN_TARGET_HINT)
     try:
         identity = OwnerIdentity(**value)
         if identity.owner_kind not in {'user', 'group'} and identity != OwnerIdentity.local_main():
             raise ValueError('invalid kind')
         resolve_owner_home(root, identity)
     except (TypeError, ValueError):
-        raise SkillTransferInputError('target 的 provider、owner_kind、owner_id 必须为规范owner三元组。', 'SKILL_TRANSFER_OWNER_INVALID') from None
+        raise SkillTransferInputError('target 身份无效，用户用 user，群用 group。' + LOCAL_MAIN_TARGET_HINT,
+                                      'SKILL_TRANSFER_OWNER_INVALID') from None
     return asdict(identity)
 
 

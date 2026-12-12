@@ -129,3 +129,14 @@ def test_cloud_grants_match_runtime_operations(agent, call, tmp_path):
             assert operation in description and operation in bad.output
             assert resource_operation_allowed(home, "feishu", kind, "demo", operation)
         assert not resource_operation_allowed(home, "feishu", kind, "demo", typo)
+
+
+def test_transfer_explains_local_main(call):
+    target = {"provider": "local", "owner_kind": "user", "owner_id": "main"}
+    result = call("skill_transfer", action="prepare", target=target,
+                  skills=[{"stable_id": "owner:demo", "content_sha256": "a" * 64}])
+    assert result.error_code == "SKILL_TRANSFER_OWNER_INVALID" and result.effect_outcome == "not_started"
+    for field in ('provider="local"', 'owner_kind="main"', 'owner_id="main"'):
+        assert field in result.output
+    schema = _search(call, names=["skill_transfer"])["tools"][0]["input_schema"]
+    assert "main" in schema["properties"]["target"]["properties"]["owner_kind"]["description"]
