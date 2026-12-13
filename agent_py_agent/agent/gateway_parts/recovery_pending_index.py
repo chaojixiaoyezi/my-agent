@@ -53,7 +53,7 @@ _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 # 目录即使静置也必须重新开始完整发现的最长间隔。
 _RECOVERY_FULL_AUDIT_SECONDS = 3600
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
-_CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[[], None], ...]] = {}
+_CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[..., None], ...]] = {}
 _CHANGE_WAKERS_LOCK = threading.Lock()
 # P3：进程内有界审计轮转游标，稳态无变更时免除每拍 SQLite 写事务。
 _INPROC_AUDIT_CURSORS_LOCK = threading.Lock()
@@ -175,6 +175,11 @@ def register_recovery_change_waker(root: Path, kind: str, waker: Callable[[], No
     if kind not in {"terminal", "receipt"}:
         raise ValueError("invalid recovery projection kind")
     return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), kind), waker)
+
+
+def register_terminal_target_waker(root: Path, waker: Callable[[str], None]) -> Callable[[], None]:
+    """与原投影通知共用锁和注销协议；只给需要精确提示的消费者传原请求文件名。"""
+    return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), "terminal_target"), waker)
 
 
 # LLM: B5B：写等待“含失败”。with 体在拿到写权之前抛出（锁等待截止、忙、连接前核验失败）时，按请求到失败的时长
@@ -1244,3 +1249,6 @@ def record_canonical_change(path: Path, *, blocking: bool = True, deadline: floa
     # S4-5：登记已提交，唤醒本进程对应维护车道（空载退避中也立即醒来）。
     for waker in _CHANGE_WAKERS.get((str(root), kind), ()):
         waker()
+    if kind == "terminal":
+        for waker in _CHANGE_WAKERS.get((str(root), "terminal_target"), ()):
+            waker(path.stem)

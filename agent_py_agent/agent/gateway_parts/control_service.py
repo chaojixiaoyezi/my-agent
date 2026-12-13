@@ -134,6 +134,7 @@ from .stop_convergence import (
     active_stop_operation_id,
     allowed_stop_process_ids,
     allowed_stop_request_ids,
+    checkpoint_stop_authority_close,
     defer_stop_authority_close,
     defer_stop_authority_close_inputs,
     defer_stop_empty_task_input_cleanup,
@@ -3747,13 +3748,17 @@ def _stop_unpromoted_main(
             if store.goals.load(thread.thread_id, task_id=binding["task_id"]) is not None:
                 raise ValueError("任务已有持续目标，不能跳过目标控制")
             process_ids = first_claim_stop_process_ids(request_id)
+            checkpoint_stop_authority_close(
+                target_id=request_id, mode="unpromoted", thread_id=thread.thread_id,
+                task_id=binding["task_id"], binding=binding, process_session_ids=process_ids,
+            )
             try:
                 selected = close_main_task_authority(
                     getattr(getattr(owner_agent, "subagents", None), "runtime_db", None),
                     owner_home=getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", ""),
                     task_id=binding["task_id"], thread_id=thread.thread_id, binding=binding,
                 )
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, BlockingIOError) as exc:
                 # 可重试准入拒绝且原代次已冻结时登记由停止车道重做关闭与主资源冻结（首领进程选择随登记落盘），孩子照常
                 #   在本锁内冻结；其余库错误按资源停止未确认返回，不再中断整轮停止。
                 from .logging import _report_gateway_side_effect_error
@@ -3829,7 +3834,7 @@ def _redo_stop_authority_close(owner_agent: object, entry: dict, attempts: set) 
                 raise RuntimeCancellationConflict(target, "original_attempt_changed")
             link, error = store.tasks.load_report(task_id)
             if error is not None and error.get("category") == "io":
-                # 链接文件一时读不出（如描述符耗尽）不是链接变化，也还没有任何改动：留到下一拍重读，原补证窗口约束重试。
+                # 链接文件一时读不出（如描述符耗尽）不是链接变化，也还没有任何改动：留到下一拍重读。
                 raise BlockingIOError(f"task link read unavailable: {error.get('error_type')}")
             if error is not None or link is not None and link.thread_id != thread_id:
                 raise RuntimeCancellationConflict(target, "task_link_unverified")
@@ -4042,13 +4047,11 @@ def _stop_active_task(
         if not (task_interrupted or linked_marked):
             return ConversationControlResult("stop", False, "当前没有执行中的回合，无需中断。", request_id=task_id)
         return _turn_interrupted_result(base_agent, active, scope)
-    from .io import GatewayLockDeadlineExpired
-
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         prepared = _prepare_main_task_stop(owner_agent, active, task_id, scope)
-    except (StopRequestLockBusy, GatewayLockDeadlineExpired):
-        raise
+    except BlockingIOError:
+        raise  # 锁忙、锁期限与本地 IO 预算到期都是暂态，不能记成部分停止。
     except Exception as exc:
         from .logging import _report_gateway_side_effect_error
 
@@ -4235,9 +4238,14 @@ def _prepare_main_task_stop(
                 same_request_promotion = (active.linked_request is not None
                     and task_id == _record_id(active.linked_request)
                     and not _linked_conversation_task_id(active.linked_request))
-                # 先关闭任务链接；即使执行权关闭失败，后续唤醒也不能给本任务换代。
+                # 冻结和条件核对均已完成。先把原代关闭意图写入同一回执，再修改任务链接。
+                link_status = "cancelled" if same_request_promotion else "interrupted"
+                checkpoint_stop_authority_close(
+                    target_id=task_id, mode="promoted", thread_id=thread_id, task_id=task_id,
+                    binding=binding, link_status=link_status,
+                )
                 stopped = store.tasks.update_status({
-                    "task_id": task_id, "status": "cancelled" if same_request_promotion else "interrupted",
+                    "task_id": task_id, "status": link_status,
                     "expected_status": expected_status,
                 })
                 if stopped is None:

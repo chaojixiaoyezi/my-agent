@@ -302,9 +302,11 @@ def test_a_refusal_that_outlasts_the_late_proof_window_fails_closed(env, monkeyp
     operations.drain_stop_obligations(hot.agent, hot.paths)
     final = operations.read_gateway_control_operation(hot.paths, first.operation_id)
     assert final.state == "physical_exit_unconfirmed", final.result
-    assert "pending_authority_close" not in final.stop_manifest
-    assert final.stop_manifest["fence_errors"]["authority_close"] == "window_expired"
-    assert final.stop_manifest["complete"] is False and not operations._stop_needs_drive(final)
+    assert final.stop_manifest["pending_authority_close"] == manifest["pending_authority_close"]
+    assert "authority_close" not in final.stop_manifest.get("fence_errors", {})
+    assert not operations._stop_manifest_exact(final.stop_manifest)
+    assert final.result["details"]["convergence"]["manifest_complete"] is False
+    assert operations._stop_needs_drive(final) and len(closes) >= 3
     assert _attempt_status(hot) == "running"
 
 
@@ -544,7 +546,8 @@ def test_a_deferred_close_requests_the_task_terminal_stop_at_first_delivery(env,
         clock.now = operations._stop_first_delivery_deadline(first.stop_manifest) + 1
         operations.drain_stop_obligations(hot.agent, hot.paths)
         final = operations.read_gateway_control_operation(hot.paths, first.operation_id)
-        assert final.stop_manifest["fence_errors"]["authority_close"] == "window_expired"
+        assert final.stop_manifest["pending_authority_close"] == first.stop_manifest["pending_authority_close"]
+        assert operations._stop_needs_drive(final) and len(closes) >= 2
         assert final.state == "physical_exit_unconfirmed" and len(terminals) == 1
         return
     final = _drive(hot, first.operation_id, until=lambda receipt: receipt.state == "completed")
