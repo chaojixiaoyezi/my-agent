@@ -7,10 +7,15 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import ManagedOwnerPool, _Entry
 from agent_py_agent.agent.owner_scoped_pool import discovery_record_scope
-from agent_py_agent.agent.scheduler import SchedulerDueIndex, SchedulerJobCreateRequest, SchedulerRepository
+from agent_py_agent.agent.scheduler import (
+    SchedulerDueIndex,
+    SchedulerJobCreateRequest,
+    SchedulerRepository,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli import gateway_loops as loops
-from agent_py_agent.tests.test_r5_idle_owner_sync import _key, _user, case as case
+from agent_py_agent.tests.test_r5_idle_owner_sync import _key, _user
+from agent_py_agent.tests.test_r5_idle_owner_sync import case as case
 from agent_py_agent.tests.test_r5_idle_scaling_gate import _IdleScheduler
 
 

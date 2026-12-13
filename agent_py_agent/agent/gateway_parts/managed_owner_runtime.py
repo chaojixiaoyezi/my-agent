@@ -21,9 +21,9 @@ from pathlib import Path
 from ..owner_scoped_pool import (
     PoolCapacityExceededError,
     SchedulerExits,
-    _SharedSlot,
     _close_agent_mcp_clients,
     _resolved_max_agents,
+    _SharedSlot,
 )
 from ..plugin_host.errors import HostAPIError
 from ..settings.defaults import register_resident_owner_capacity
