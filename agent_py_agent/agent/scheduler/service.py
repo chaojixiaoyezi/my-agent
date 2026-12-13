@@ -653,11 +653,15 @@ class SchedulerService:
             from ..conversation.task_resources import dispatch_lane_exited, waiting_execution_exited
 
             current = _current_timestamp(now)
+            # 管理员已按陈旧尝试授权结清：执行证据由其清单承担，这里只核车道，不再等执行退出证据（不让一轮无限占住作业）。
+            settlement = run.get('cancel_cleanup_settlement')
+            admin = isinstance(settlement, dict) and settlement.get('admin_authorized') is True
             if (link.thread_id != run["thread_id"] or link.task_id != selected
                     or run.get("delivery_status") == "pending"
                     or run.get("pending_effects") and not run.get("cancel_requested_at")
                     or not dispatch_lane_exited(self, run, now=current)
-                    or not waiting_execution_exited(self, run, link, now=current, periodic=not include_clock)):
+                    or not admin and not waiting_execution_exited(self, run, link, now=current,
+                                                                  periodic=not include_clock)):
                 return None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None

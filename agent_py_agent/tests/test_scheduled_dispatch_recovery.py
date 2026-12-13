@@ -123,9 +123,13 @@ def test_expired_stop_keeps_lane_until_every_execution_exits(round_case, active,
     assert not c.repo.reserve_due_runs(now=1600)
     assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
     if not confirmed:
+        # 停止重试到上限且已扣留过一次：如实按未确认结清（main 自愈，12-12 P0），不再无限等待执行退出。
         outcome = dispatch.settle_unconfirmed_cancellation(
             c.agent, c.repo, row, attempts=8, held=True, processes_confirmed=not c.live, now=1610)
-        assert not outcome.get("settled") and c.repo.get_active_run(c.key)["status"] == "waiting"
+        assert outcome.get("settled") is True
+        terminal = _closed(c, "unknown")
+        assert terminal["error_code"] == CANCEL_UNCONFIRMED_CODE and terminal["reexecutable"] is False
+        return
     if active != "process":
         assert c.db.get_attempt(held["attempt_id"])["status"] == "running"
         c.db.settle_agent_run(agent_run_id=held["agent_run_id"], attempt_id=held["attempt_id"], status="cancelled")
