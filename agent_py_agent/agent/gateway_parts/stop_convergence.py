@@ -234,6 +234,12 @@ def stop_turn_has_frozen_claim(turn_id: str) -> bool:
     return active is not None and turn_id in active.turn_claims
 
 
+# 函数用途: 返回冻结停止作用域里原请求首次受理时的代次 [运输代次, 租约, 主运行, 执行轮]；作用域外或未冻结返回空。
+def frozen_stop_request_generation(request_id: str) -> list | None:
+    active = _ACTIVE_TARGETS.get()
+    return (active.request_generations or {}).get(request_id) if active is not None else None
+
+
 # 函数用途: 返回本次停止允许触碰的受管后台进程会话；没有冻结清单时返回 None（不限制）。
 def allowed_stop_process_ids() -> frozenset[str] | None:
     targets = _ACTIVE_TARGETS.get()

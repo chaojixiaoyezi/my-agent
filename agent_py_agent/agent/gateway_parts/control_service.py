@@ -92,6 +92,7 @@ from . import io as gateway_io
 from . import request_active_index as active_index
 from .end_task_control import execute_end_task_control
 from .execution_control import (
+    _stop_frozen_root_of_ended_request,
     background_stop_guard,
     bind_execution_scope,
     execute_running_stop,
@@ -1056,7 +1057,9 @@ def _execute_current_stop(agent, paths, scope, command):
             if _active_turn_request_id(record) == expected_turn_id
         ]
         if len(live_requests) != 1:
-            return _stop_bound_background_turn(agent, paths, scope, command)
+            # 只带回合号的客户端（飞书等）与带快照的 TUI 同一路径：原请求已结束时停止其冻结的同号根。
+            ended = None if command.operation == "interrupt" else _stop_frozen_root_of_ended_request(agent, scope)
+            return ended or _stop_bound_background_turn(agent, paths, scope, command)
     if len(live_requests) > 1:
         return ConversationControlResult(
             "stop",

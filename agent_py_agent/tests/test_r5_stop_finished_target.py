@@ -96,11 +96,12 @@ def _finish_before_first_delivery(gateway, monkeypatch, claim, repo, run):
     return finished
 
 
-def _tui_stop(gateway, expected, message_id):
-    return _request(gateway, "POST", "/client/turn-stop", {
-        "message_id": message_id, "scope": "thread", "expected_turn_id": expected.turn_id,
-        "expected_execution": expected.to_dict(),
-    })
+def _tui_stop(gateway, expected, message_id, client="tui_snapshot"):
+    body = {"message_id": message_id, "scope": "thread", "expected_turn_id": expected.turn_id}
+    if client == "tui_snapshot":
+        body["expected_execution"] = expected.to_dict()
+    # turn_id_only：飞书等只带回合号、不带执行快照的客户端，须与 TUI 走同一停止路径。
+    return _request(gateway, "POST", "/client/turn-stop", body)
 
 
 def _drain(gateway):
@@ -130,12 +131,13 @@ def _assert_confirmed(gateway, code, body):
     return stored
 
 
-def test_stop_on_request_finished_before_first_delivery_confirms_with_all_four_proofs(gateway, monkeypatch):
+@pytest.mark.parametrize("client", ["tui_snapshot", "turn_id_only"])
+def test_stop_on_request_finished_before_first_delivery_confirms_with_all_four_proofs(gateway, monkeypatch, client):
     agent, paths, _ = gateway
     _, claim, repo, run, expected, _ = _promoted_foreground(gateway)
     monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", _ROOMY_FIRST_WAIT_SECONDS)
     finished = _finish_before_first_delivery(gateway, monkeypatch, claim, repo, run)
-    code, body = _tui_stop(gateway, expected, "stop-finished-target")
+    code, body = _tui_stop(gateway, expected, "stop-finished-target", client)
     assert finished == [True]
     stored = _assert_confirmed(gateway, code, body)
     assert stored["stop_manifest"]["stop_roots"] == [_REQUEST_ID]
@@ -144,7 +146,7 @@ def test_stop_on_request_finished_before_first_delivery_confirms_with_all_four_p
     assert not repo.has_active_exec_lock(run["agent_run_id"])
     assert agent.conversation_store.tasks.load(_REQUEST_ID).status == "interrupted"
     # 同 ID 重试只回放已确认的原回执。
-    code, again = _tui_stop(gateway, expected, "stop-finished-target")
+    code, again = _tui_stop(gateway, expected, "stop-finished-target", client)
     assert code == 200 and again["operation_id"] == body["operation_id"] and again["control_state"] == "completed"
 
 
