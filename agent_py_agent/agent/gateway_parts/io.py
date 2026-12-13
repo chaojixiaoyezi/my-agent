@@ -1813,12 +1813,15 @@ def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
 # 函数用途: 轻量统计等待和执行数量，历史归档仅在调用方明确需要时纳入。
 def gateway_request_counts(
     paths: GatewayPaths, *, include_archives: bool = False, require_readable: bool = False,
+    count_directory: Callable[[Path], int] | None = None,
 ) -> dict[str, int]:
 
     # LLM: 保持只计 JSON 普通文件的原语义；有界迭代，不把队列正文或所有 Path 常驻内存。
     # 函数用途: 一次目录遍历计数，避免高并发时重复释放和争抢 GIL。
     def count_json(path: Path) -> int:
         try:
+            if count_directory is not None:
+                return count_directory(path)
             with os.scandir(path) as entries:
                 return sum(1 for item in entries if item.name.endswith(".json") and item.is_file())
         except OSError:

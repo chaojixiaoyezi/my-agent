@@ -207,7 +207,6 @@ from .progress_reader import (
 from .read_views import (
     READ_VIEW_FIRST_WAIT_SECONDS,
     ReadView,
-    directory_stamp,
     register_gateway_read_view,
 )
 from .request_client import GatewayAskExecutionOptions
@@ -419,17 +418,101 @@ _STATUS_COUNTS_REFRESH_SECONDS = 2.0
 _STATUS_COUNT_VIEWS_LOCK = threading.Lock()
 
 
-def _status_counts_view(server) -> ReadView:
+class _CountPagePending(Exception):
+    """还有目录项未核；不可把前缀当成总数。"""
+
+
+class _StatusRequestCounts(ReadView):
+    """每个宿主仅一个 scope、一个构建者。只保留两个目录的计数和至多一个续读游标。"""
+
+    entry_budget = 1024
+
+    def __init__(self, paths):
+        super().__init__("status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
+                         export_dir=paths.root / "read_views", stamp_covers_build=True)
+        self.paths = paths
+        self._totals = {}
+        self._cursor = None
+        self._audit_at = 0.0
+
+    def stamp(self):
+        marks = []
+        for folder in (self.paths.inbox, self.paths.processing):
+            try:
+                info = folder.stat()
+            except OSError:
+                marks.append(None)
+            else:
+                marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(marks)
+
+    def _discard_cursor(self):
+        if self._cursor is not None:
+            self._cursor[2].close()
+            self._cursor = None
+
+    def build(self):
+        before = self.stamp()
+        if None in before:
+            self._discard_cursor()
+            self._totals.clear()
+            return {}, "unavailable"
+        marks = dict(zip((self.paths.inbox, self.paths.processing), before, strict=True))
+        if self._cursor is not None:
+            path, stamp = self._cursor[0]
+            if marks[path] != stamp:
+                self._discard_cursor()
+        now = time.monotonic()
+        if self._cursor is None and now >= self._audit_at:
+            self._totals.clear()
+            self._audit_at = now + 60.0
+        remaining = self.entry_budget
+
+        def count_directory(folder):
+            nonlocal remaining
+            key = (folder, marks[folder])
+            previous = self._totals.get(folder)
+            if previous is not None and previous[0] == key:
+                return previous[1]
+            if self._cursor is not None and self._cursor[0] != key:
+                self._discard_cursor()
+            if self._cursor is None:
+                self._cursor = (key, 0, os.scandir(folder))
+            _, count, entries = self._cursor
+            while remaining > 0:
+                item = next(entries, None)
+                if item is None:
+                    self._discard_cursor()
+                    self._totals[folder] = (key, count)
+                    return count
+                remaining -= 1
+                if item.name.endswith(".json") and item.is_file():
+                    count += 1
+            self._cursor = (key, count, entries)
+            raise _CountPagePending
+
+        try:
+            counts = gateway_request_counts(self.paths, require_readable=True, count_directory=count_directory)
+        except _CountPagePending:
+            return {}, "partial"
+        except Exception:
+            self._discard_cursor()
+            self._totals.clear()
+            raise
+        if self.stamp() != before:
+            return {}, "partial"
+        return counts, "complete"
+
+
+def _status_counts_view(server) -> _StatusRequestCounts:
     existing = getattr(server, "status_request_counts_view", None)
     if existing is not None:
         return existing
     with _STATUS_COUNT_VIEWS_LOCK:
         view = getattr(server, "status_request_counts_view", None)
         if view is None:
-            # 计数只取 inbox/processing 的目录项，两目录的 stamp 覆盖全部构建输入。
-            view = server.status_request_counts_view = register_gateway_read_view(server.paths, ReadView(
-                "status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
-                export_dir=server.paths.root / "read_views", stamp_covers_build=True))
+            view = server.status_request_counts_view = register_gateway_read_view(
+                server.paths, _StatusRequestCounts(server.paths))
         return view
 
 
@@ -527,19 +610,9 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
     paths = server.paths
     view, scope = _status_counts_view(server), str(paths.root)
 
-    def build_counts():
-        before = counts_stamp()
-        if None in before:
-            return {}, "unavailable"
-        counts = gateway_request_counts(paths, include_archives=False, require_readable=True)
-        return counts, "complete" if counts_stamp() == before else "partial"
-
-    def counts_stamp():
-        return directory_stamp((paths.inbox, paths.processing))
-
     # 状态发布器与计数视图使用同一节拍。后台采样在既有预算内等待新帧，避免每拍只拿到上一拍的计数。
     counts_snapshot, counts_view = view.read(
-        scope, build_counts, stamp=counts_stamp, wait_fresh_seconds=READ_VIEW_FIRST_WAIT_SECONDS,
+        scope, view.build, stamp=view.stamp, wait_fresh_seconds=READ_VIEW_FIRST_WAIT_SECONDS,
     )
     if watch_counts is not None and counts_view["state"] != "ready":
         watch_counts(lambda wake: view.watch_complete_after(scope, counts_snapshot, wake))

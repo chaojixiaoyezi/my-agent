@@ -839,6 +839,9 @@ class ActiveOwnerRegistry:
         self._recorded_at: dict[tuple, float] = {}
         # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
         self._activity_at: dict[tuple, float] = {}
+        # 两条低频维护车道各自消费真实活动提示，不复制整张登记表。丢失只延至原磁盘轮转。
+        self._view_activity = OrderedDict()
+        self._migration_activity = OrderedDict()
         # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
         #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
         self._unlisted: list[tuple] = []
@@ -859,6 +862,10 @@ class ActiveOwnerRegistry:
             self._recorded_at[key] = time.monotonic()
             if not _DISCOVERY_RECORD_SCOPE.get():
                 self._activity_at[key] = self._recorded_at[key]
+                for pending in (self._view_activity, self._migration_activity):
+                    pending[key] = owner
+                    if len(pending) > self._max_owners:
+                        pending.popitem(last=False)
             if hard:
                 existing = self._hard.get(key)
                 if existing is not None:
@@ -902,9 +909,19 @@ class ActiveOwnerRegistry:
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
+            self._view_activity.pop(key, None)
+            self._migration_activity.pop(key, None)
             return True
         finally:
             self._lock.release()
+
+    def take_view_activity(self):
+        with self._lock:
+            return self._view_activity.popitem(last=False)[1] if self._view_activity else None
+
+    def take_migration_activity(self):
+        with self._lock:
+            return self._migration_activity.popitem(last=False)[1] if self._migration_activity else None
 
     def snapshot(self) -> list[Any]:
         """全部在表 owner(硬先软后),按 LRU 活跃序。"""
