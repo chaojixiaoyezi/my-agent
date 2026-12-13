@@ -233,3 +233,28 @@ def test_cancelled_handoff_uses_the_exact_expired_generation(round_case, monkeyp
         assert row["status"] == "waiting" and not row["claim_id"]
         assert c.service.claim_wake(c.signal, now=1013).status != "claimed"
     assert c.repo.history() == ([], [])
+
+
+def test_unverified_projection_is_not_empty_and_next_complete_sweep_can_close(round_case, monkeypatch):
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+
+    c = round_case
+    claim = _cancelled(c, confirmed=True)
+    _change(c, pending_effects={"model:turn": "receipt-pending"})
+    assert c.service.release(claim, now=1005)
+    original = task_resources._attempts_exited
+    reads = []
+
+    def unavailable(repo, task_id):
+        reads.append(task_id)
+        if len(reads) <= 3:
+            raise ProjectionReadUnavailableError("synthetic change", reason="projection_generation_changed")
+        return original(repo, task_id)
+
+    monkeypatch.setattr(task_resources, "_attempts_exited", unavailable)
+    _sweep(c, "page", 1012)
+    assert c.repo.get_active_run(c.key)["status"] == "waiting" and c.repo.history() == ([], [])
+    assert reads == [c.key] * 2
+    _sweep(c, "page", 1013)
+    assert reads == [c.key] * 4
+    assert _closed(c, "unknown")["cancel_cleanup_confirmed"] is False
