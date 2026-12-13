@@ -1,6 +1,7 @@
 """同一调度轮次的让行、停止和重核；只用合成运行账、进程事实和本地唤醒。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from agent_py_agent.tests.test_scheduled_claim_convergence import (
     _sweep,
 )
 from agent_py_agent.tests.test_scheduled_claim_convergence import case as case
+from agent_py_agent.tests.test_scheduled_dispatch_edges import projection_clock as projection_clock
 
 
 @pytest.fixture
@@ -239,7 +241,7 @@ def test_cancelled_handoff_uses_the_exact_expired_generation(round_case, monkeyp
     assert c.repo.history() == ([], [])
 
 
-def test_unverified_projection_is_not_empty_and_next_complete_sweep_can_close(round_case, monkeypatch):
+def test_unverified_projection_is_not_empty_and_next_complete_sweep_can_close(round_case, monkeypatch, projection_clock):
     from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 
     c = round_case
@@ -253,36 +255,67 @@ def test_unverified_projection_is_not_empty_and_next_complete_sweep_can_close(ro
         if repo.read_only and repo.db_path == c.db.db_path:
             reads.append(deadline)
             if len(reads) <= 3:
+                # 让第一次打开确实耗时；重试若重置总预算，两个截止点就不再相同。
+                projection_clock.now += 0.01
                 raise ProjectionReadUnavailableError("synthetic change", reason="projection_generation_changed")
         return original(repo, deadline=deadline)
 
     monkeypatch.setattr(task_resources.RuntimeRepository, "_runtime_connection", unavailable)
+    first = projection_clock.now + task_resources.EVIDENCE_DB_WAIT_SECONDS
     _sweep(c, "page", 1012)
     assert c.repo.get_active_run(c.key)["status"] == "waiting" and c.repo.history() == ([], [])
-    assert len(reads) == 2 and reads[0] == reads[1]
+    assert reads == [first, first]
+    second = projection_clock.now + task_resources.EVIDENCE_DB_WAIT_SECONDS
     _sweep(c, "page", 1013)
-    assert len(reads) == 4 and reads[2] == reads[3]
+    assert reads == [first, first, second, second]
     assert _closed(c, "unknown")["cancel_cleanup_confirmed"] is False
 
 
-def test_elapsed_snapshot_budget_never_starts_a_second_open(round_case, monkeypatch):
+def test_elapsed_snapshot_budget_never_starts_a_second_open(round_case, monkeypatch, projection_clock):
     from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 
     c = round_case
     _cancelled(c, confirmed=False)
     reads = []
-    clock = [20.0]
 
     def timeout(*, deadline):
         reads.append(deadline)
-        clock[0] = deadline
+        projection_clock.now = deadline
         raise ProjectionReadUnavailableError("synthetic timeout", reason="projection_read_deadline")
 
-    monkeypatch.setattr(task_resources, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(task_resources, "RuntimeRepository", lambda *_a, **_kw: SimpleNamespace(_runtime_connection=timeout))
     _sweep(c, "page", 1012)
     assert reads == [20.0 + task_resources.EVIDENCE_DB_WAIT_SECONDS]
     assert c.repo.get_active_run(c.key)["status"] == "waiting" and c.repo.history() == ([], [])
+
+
+def test_read_expiring_after_query_defers_the_same_waiting_run(round_case, monkeypatch, projection_clock, caplog):
+    c = round_case
+    assert c.service.release(_cancelled(c, confirmed=True), now=1005)
+    before = c.repo.get_active_run(c.key)
+    assert before["status"] == "waiting" and not before["claim_id"]
+    generation = c.repo._claim_store_generation()
+    original = task_resources.RuntimeRepository._runtime_connection
+    reads = []
+
+    @contextmanager
+    def expire_on_exit(repo, *, deadline=None):
+        with original(repo, deadline=deadline) as conn:
+            yield conn
+            if repo.read_only and repo.db_path == c.db.db_path:
+                reads.append(deadline)
+                if len(reads) == 1:
+                    projection_clock.now = deadline
+
+    monkeypatch.setattr(task_resources.RuntimeRepository, "_runtime_connection", expire_on_exit)
+    first = projection_clock.now + task_resources.EVIDENCE_DB_WAIT_SECONDS
+    _sweep(c, "page", 1006)
+    assert reads == [first] and "reason=projection_read_deadline" in caplog.text
+    assert c.repo.get_active_run(c.key) == before and c.repo.history() == ([], [])
+    assert c.repo._claim_store_generation() == generation
+    _sweep(c, "page", 1007)
+    assert reads == [first, first + task_resources.EVIDENCE_DB_WAIT_SECONDS]
+    assert _closed(c, "cancelled")["cancel_cleanup_confirmed"] is True
 
 
 @pytest.mark.parametrize("source", ["main", "process"])

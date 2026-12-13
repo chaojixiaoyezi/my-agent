@@ -1,9 +1,15 @@
 """定时派发：原发布收据、车道退出、末端唤醒与迟到绑定。"""
 from __future__ import annotations
 
+import time
+from types import SimpleNamespace
+
 import pytest
 
-from agent_py_agent.agent.conversation import runtime, store_wake_publication
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.conversation import runtime, store_wake_publication, task_resources
+from agent_py_agent.agent.io import readonly_sqlite
+from agent_py_agent.agent.runtime_db import schema
 from agent_py_agent.agent.scheduler.service import SchedulerRunClaim
 from agent_py_agent.tests.test_scheduled_claim_convergence import (
     _cancelled,
@@ -13,6 +19,24 @@ from agent_py_agent.tests.test_scheduled_claim_convergence import (
 )
 from agent_py_agent.tests.test_scheduled_claim_convergence import case as case
 from agent_py_agent.tests.test_scheduler_runtime import _scheduled_delivery_case
+
+
+@pytest.fixture(autouse=True)
+def projection_clock(monkeypatch):
+    # 调度拍的 now 不控制 SQLite。只在本次退出取证内共用模拟时钟，保留真实开库、查询与读后核验。
+    clock = SimpleNamespace(**vars(time))
+    clock.now = 20.0
+    clock.monotonic = lambda: clock.now
+    read = task_resources._attempts_exited
+
+    def read_snapshot(runtime, task_id):
+        with monkeypatch.context() as scope:
+            for module in (task_resources, readonly_sqlite, json_io, schema):
+                scope.setattr(module, "time", clock)
+            return read(runtime, task_id)
+
+    monkeypatch.setattr(task_resources, "_attempts_exited", read_snapshot)
+    return clock
 
 
 def test_missing_committed_wake_settles_once_instead_of_stalling_the_dispatch_page(case, monkeypatch):
@@ -74,6 +98,8 @@ def test_release_during_owner_stop_never_queues_the_cancelled_work(case):
     c = case
     claim = _cancelled(c, confirmed=True)
     assert c.service.release(claim, now=1005)
+    parked = c.repo.get_active_run(c.key)
+    assert parked["status"] == "waiting" and not parked["claim_id"]
     _sweep(c, "page", 1006)
     _closed(c, "cancelled")
 
