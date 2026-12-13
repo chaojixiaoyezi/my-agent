@@ -727,6 +727,23 @@ def _read_restart_marker(path: Path) -> dict[str, object] | None:
     return marker if isinstance(marker, dict) else None
 
 
+def _confirmed_restart_exit(marker: dict, old_pid: int, cleanup: object) -> bool:
+    """两阶段交接不能退回早期的裸 PID 格式。缺证时保留原件，由普通启动恢复独立核对各请求租约。"""
+    identity = complete_process_identity(marker.get("old_process_identity"))
+    request_id = marker.get("request_id")
+    if (identity is None or identity["pid"] != old_pid or not isinstance(cleanup, dict)
+            or not isinstance(request_id, str) or not request_id.strip()):
+        return False
+    # 旧版可不带受理目标身份；若有，最终发布者必须仍是受理时指定的同一代。
+    target = marker.get("target_pid", old_pid)
+    publisher = cleanup.get("pid", old_pid)
+    if (type(target) is not int or target != old_pid or type(publisher) is not int or publisher != old_pid
+            or ("target_process_identity" in marker
+                and complete_process_identity(marker["target_process_identity"]) != identity)):
+        return False
+    return daemon_metadata.process_identity_is_live(identity) is False
+
+
 # 预检和消费核对同一旧代。PID 可复用，出生信息未知不等于已退出。
 # 函数用途: 默认消费原完成标记；不支持B4的协调者可只读确认并保留标记，不能先删除再拒绝。
 def consume_restart_marker(
@@ -751,15 +768,16 @@ def consume_restart_marker(
     if type(old_pid) is not int or old_pid <= 0:
         return None
     checkpoint = update_checkpoint_requested(marker)
-    if checkpoint or "old_process_identity" in marker:
-        identity = complete_process_identity(marker.get("old_process_identity"))
-        if (identity is None or identity["pid"] != old_pid
-                or daemon_metadata.process_identity_is_live(identity) is not False):
+    cleanup = marker.get("cleanup_result")
+    if ("old_process_identity" in marker or "target_process_identity" in marker
+            or "cleanup_result" in marker or marker.get("operation") == "stop_for_update"):
+        drained_at = marker.get("drained_at")
+        if (type(drained_at) not in (int, float) or not 0 < drained_at <= (time.time() if now is None else now)
+                or not _confirmed_restart_exit(marker, old_pid, cleanup)):
             return None
     elif old_pid_alive(old_pid):
-        # 仅保留不带出生记录的旧版普通排空标记；更新停机绝不降级。
+        # 只兼容早于两阶段收尾且不含代次字段的普通排空标记。
         return None
-    cleanup = marker.get("cleanup_result")
     if checkpoint:
         if not update_checkpoint_ready(marker):
             return None
@@ -771,15 +789,17 @@ def consume_restart_marker(
                 or state.get("started_at") != marker.get("old_process_started_at")
                 or state.get("cleanup_result") != project_gateway_state_lists(cleanup)):
             return None
-    if not checkpoint and isinstance(cleanup, dict) and (cleanup.get("status") not in {"clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff"}
-                                      or cleanup.get("handover_allowed") is not True):
-        return None
-    if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_model_handoff"
-            and (marker.get("restart_mode") != "fast" or cleanup.get("predecessor_exit_required") is not True)):
-        return None
-    if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_background_handoff"
-            and (cleanup.get("predecessor_exit_required") is not True or not marker.get("background_resume_refs"))):
-        return None
+    elif isinstance(cleanup, dict):
+        status = cleanup.get("status")
+        if (status not in ("clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff")
+                or cleanup.get("handover_allowed") is not True):
+            return None
+        if (status == "safe_model_handoff"
+                and (marker.get("restart_mode") != "fast" or cleanup.get("predecessor_exit_required") is not True)):
+            return None
+        if (status == "safe_background_handoff"
+                and (cleanup.get("predecessor_exit_required") is not True or not marker.get("background_resume_refs"))):
+            return None
     if consume:
         try:
             with locked_json_path(path):
