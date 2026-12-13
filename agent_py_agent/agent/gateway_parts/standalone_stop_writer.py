@@ -47,7 +47,8 @@ def recheck_stop_inventory(paths, config, original_home):
     if str(home) != original_home:
         return None
     sources, blockers = _stop_sources(SimpleNamespace(paths=paths, config=config), home, check_launcher=True)
-    return None if blockers else sources
+    # 成功包括两次完整原生清单：每条均已核退出回执、进程出生和启动者。未完成不补零。
+    return None if blockers or sources is None else {**sources, "surviving_background_sessions": 0}
 
 
 # LLM: 仅NORMAL_STOP_KINDS采集正常停机事实；planned_restart沿原持锁交接，不扫描库存；原state CAS保持。
@@ -63,7 +64,13 @@ def record_standalone_stop(context, lifecycle, cleanup):
             or state.get("process_identity") != context.process_identity):
         raise ValueError("standalone_normal_stop_source_required")
     home = home_paths(configured_home_root(context.config)).root
-    if state["termination_kind"] in NORMAL_STOP_KINDS:
+    deferred = (cleanup.get("background_session_scan_deferred") is True
+                and "surviving_background_sessions" in cleanup and cleanup["surviving_background_sessions"] is None)
+    if state["termination_kind"] in NORMAL_STOP_KINDS and deferred:
+        # 清单超预算时不再用另一个全量盘点重扫相同目录；让后继按原同根双读协议核实。
+        sources = None
+        blockers = [{"reason": "stop_inventory_deadline", "ref": "canonical_sources"}]
+    elif state["termination_kind"] in NORMAL_STOP_KINDS:
         sources, blockers = _stop_sources(context, home)
     else:
         sources = None
@@ -74,6 +81,8 @@ def record_standalone_stop(context, lifecycle, cleanup):
             "cleanup": {key: cleanup[key] for key in ("drain_complete", "alive_threads", "interrupted_model_calls",
                 "host_shutdown_executors", "surviving_background_sessions")},
             "sources": sources, "blockers": blockers}
+    if deferred:
+        fact["cleanup"]["background_session_scan_deferred"] = True
     if blockers == [{"reason": "stop_inventory_deadline", "ref": "canonical_sources"}]:
         # 进程内账本只在原代可见。后继只能补核磁盘，不能用自己的空账本替上代作证。
         fact["model_calls_drained"] = not model_call_drain_snapshot()

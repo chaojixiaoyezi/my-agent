@@ -110,6 +110,8 @@ class BackgroundClaimDependencies:
     failed_root_admission: Callable[[dict, dict], bool | None] | None = field(default=None, kw_only=True)
     restart_pending_wake: Callable[..., WakeSignal | None] | None = field(default=None, kw_only=True)
     restart_scheduler_claim: tuple | None = field(default=None, kw_only=True)
+    # 观察没有单独的执行回执，只有确切 claim 的终态 CAS 成功才能确认本批。
+    retire_terminal_batch: Callable[[dict, dict], None] | None = field(default=None, kw_only=True)
 
 
 # LLM: 子代理归属必须来自调用方的 canonical 查询；此回执不调用主模型，也不替孩子续跑。
@@ -247,8 +249,11 @@ def _run_acquired_claim(
         finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="turn_interrupted")
         return None
     if dependencies.terminal_task(kwargs):
-        finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="terminal_task_link")
-        dependencies.retire_source(kwargs)
+        settled = finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="terminal_task_link")
+        if dependencies.retire_terminal_batch is None:
+            dependencies.retire_source(kwargs)
+        elif settled and settled.get("claim_id") == claim.get("claim_id") and claim.get("claim_id"):
+            dependencies.retire_terminal_batch(kwargs, settled)
         return None
     recovery_block = dependencies.recovery_block(str(kwargs.get("task_id") or "").strip())
     if recovery_block is not None:
@@ -271,7 +276,7 @@ def _run_acquired_claim(
         if allowed is not True:
             finish_nonexecuted(claim_id=claim["claim_id"],
                                admission="terminal_foreground_request" if allowed is False else "authority_state_unconfirmed")
-            if allowed is False:
+            if allowed is False and dependencies.retire_terminal_batch is None:
                 dependencies.retire_source(kwargs)
             return None
     return run_with_heartbeat(
@@ -474,22 +479,26 @@ def _finish_nonexecuted_claim(
     claim_id: str,
     admission: str,
     recovery_block: dict[str, str] | None = None,
-) -> None:
+) -> dict | None:
     runtime_facts: dict[str, object] = {"admission": admission}
     if recovery_block is not None:
         runtime_facts["recovery_block"] = dict(recovery_block)
-    dependencies.claims.finish(
+    expected = ({"expected_task_id": kwargs.get("task_id", "")}
+                if dependencies.retire_terminal_batch is not None and admission == "terminal_task_link" else {})
+    receipt = dependencies.claims.finish(
         {
             "thread_id": kwargs.get("thread_id", ""),
             "claim_scope_id": claim_scope_id,
             "claim_id": claim_id,
             "task_id": kwargs.get("task_id", ""),
             "status": "cancelled",
+            **expected,
             "runtime_facts": runtime_facts,
             "now": now(),
         }
     )
     _notify_attempt(dependencies, WAKE_CLAIM_NOT_EXECUTED, admission)
+    return receipt
 
 
 # LLM: 没有观察者时直接放行；观察者返回非空码时按这个码走"领到未执行"结算（结 claim 并回调 settled），run_claimed 随即返回。

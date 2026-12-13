@@ -1420,6 +1420,13 @@ class ProcessSessionStore:
         records, errors = self._load_records_projection_cached(scan_budget=budget, active_only=active_only)
         return [deepcopy(record) for record in records], [deepcopy(error) for error in errors]
 
+    def bounded_active_count(self, *, max_entries: int, max_ms: float) -> int | None:
+        """不深拷贝命中缓存的全量记录，扫描被截断时拒绝用局部结果给出总数。"""
+        records, errors = self._load_records_projection_cached(
+            scan_budget={"max_entries": max_entries, "max_ms": max_ms}, active_only=True,
+        )
+        return None if errors else len(records)
+
     def list_projection_current(self) -> bool:
         try:
             published = process_list_publication(self.root)

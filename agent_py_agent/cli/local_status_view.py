@@ -143,10 +143,10 @@ def _format_gateway_section(request: _GatewaySectionRequest, request_counts: dic
             "（无进程身份的悬挂运行轮，不自动结清；查看/结清: my-agent runtime-stale-attempts [--settle]）"
         )
     if request.surviving_background_sessions and not request.alive:
-        # 受管后台进程按设计跨 Gateway 存活；停机时记下的数量提醒用户它们还在跑，停止要走显式控制。
+        # 受管后台进程按设计跨 Gateway 存活；计数来自非终态登记，不代表本次逐一核实进程存活。
         print(
             f"- background_sessions_after_stop={request.surviving_background_sessions}"
-            "（Gateway 停机时仍在运行的后台进程会话；用 TUI /stop 或 background_process list/stop 查看与停止）"
+            "（Gateway 停机时登记为非终态的后台进程会话；未逐一核实进程存活）"
         )
     print("- requests=" + json.dumps(request_counts, ensure_ascii=False, sort_keys=True))
     if archive_request_counts:

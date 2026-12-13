@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import signal
-import subprocess
+import subprocess as subprocess
 import sys
 import sysconfig
 import threading
@@ -42,7 +42,6 @@ from ..agent.auth.configuration import (
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
-from ..agent.common.process_spawn import spawn_popen
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..agent.gateway_parts import (
     GatewayPaths,
@@ -54,7 +53,9 @@ from ..agent.gateway_parts import (
     tail_lines,
     terminate_pid,
     wait_for_gateway_running,
-    wait_for_pid_exit,
+)
+from ..agent.gateway_parts import (
+    wait_for_pid_exit as wait_for_pid_exit,
 )
 from ..agent.gateway_parts import (
     write_json_file as write_json_file,
@@ -75,10 +76,11 @@ from ..agent.gateway_parts.daemon_control import (
     read_pid_record,
     remove_gateway_stop_request_if_owned,
     remove_pid_file_if_owned,
-    seed_gateway_pid_record,
     stop_request_targets_process,
     write_pid_record,
-    write_targeted_gateway_stop_request,
+)
+from ..agent.gateway_parts.daemon_control import (
+    write_targeted_gateway_stop_request as write_targeted_gateway_stop_request,
 )
 from ..agent.gateway_parts.http_service import (
     GatewayHTTPServer,
@@ -88,6 +90,7 @@ from ..agent.gateway_parts.http_service import (
     start_http_server,
 )
 from ..agent.gateway_parts.io import (
+    gateway_cleanup_deadline,
     gateway_terminal_cleanup_scope,
     read_json_file,
     read_json_file_report,
@@ -120,15 +123,16 @@ from ..agent.gateway_parts.standalone_stop_writer import (
 from ..agent.gateway_parts.status_rendering import (
     _gateway_ready_for_pid,
     _record_is_current_generation,
-    render_drain_progress,
     wait_for_gateway_readiness,
 )
 from ..agent.runtime_errors import runtime_error_report
 from ..agent.settings.capability_config_reload import deployment_approval_migration_diagnostics
 from ..agent.settings.config import AgentConfig
 from ..agent.settings.config_io import format_config_parse_diagnostic
+from . import gateway_restart_handover
 from .common import ROOT, make_agent, make_lightweight_cli_agent_context
-from .gateway_host_guard import mark_hosting_gateway_process, refuse_stopping_hosting_gateway
+from .gateway_host_guard import mark_hosting_gateway_process
+from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .gateway_loops import (
     _gateway_background_main_loop,
     _gateway_heartbeat_loop,
@@ -150,17 +154,42 @@ from .gateway_service import (
     install_service,
     uninstall_service,
 )
+from .gateway_start_command import (
+    _clear_gateway_stop_request as _clear_gateway_stop_request,
+)
+from .gateway_start_command import (
+    _gateway_popen_options as _gateway_popen_options,
+)
+from .gateway_start_command import (
+    _gateway_ready_budget_seconds,
+    _gateway_start_command,
+    _gateway_start_options_from_args,
+    _refuse_retired_gateway_replacement,
+    _spawn_gateway_process,
+    _write_gateway_start_files,
+    run_gateway_start,
+)
+from .gateway_start_command import (
+    _wait_for_gateway_start_ready as _wait_for_gateway_start_ready,
+)
+from .gateway_start_command import (
+    _write_gateway_stop_request as _write_gateway_stop_request,
+)
 from .gateway_status_command import (  # noqa: F401  # RF-W6：兼容旧导入路径
     _gateway_state_detail_for_display,
     _gateway_state_status_for_display,
     run_gateway_status,
 )
+from .gateway_stop_command import STOP_BUDGET_SECONDS, run_gateway_stop
+from .gateway_stop_command import _force_kill_gateway as _force_kill_gateway
 from .models import (
     GatewayRunCleanupRequest,
     GatewayRunContext,
-    GatewayStartOptions,
     GatewayStartupRecovery,
     GatewayThreadsRequest,
+)
+from .models import (
+    GatewayStartOptions as GatewayStartOptions,
 )
 
 # ---------------------------------------------------------------------------
@@ -304,13 +333,6 @@ class _GatewayServiceTermination:
     details: dict[str, object] | None = None
 
 
-def _gateway_start_options_from_args(args, *, workspace_root: str | Path = "") -> GatewayStartOptions:
-    return GatewayStartOptions(
-        config=Path(args.config),
-        workspace_root=str(workspace_root or ""),
-    )
-
-
 # 保存本代 Gateway 的进程身份和日志起点。
 def _gateway_run_context_from_args(request: _GatewayRunBuildRequest) -> GatewayRunContext:
     args = request.args
@@ -377,111 +399,6 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
         "runtime_prefix": sys.prefix,
         "build_identity": get_build_identity(),
     }
-
-
-
-def _clear_gateway_stop_request(paths) -> None:
-    try:
-        paths.stop_request.unlink()
-    except OSError:
-        pass
-
-
-# LLM: CLI start/restart writes the same target-bound stop contract as HTTP, supervisor, and
-# signals. Never restore a presence-only marker that can terminate the successor process.
-# 函数用途: 向指定的当前 Gateway 进程写入一份不会串到下次启动的停止请求。
-def _write_gateway_stop_request(
-    paths: GatewayPaths,
-    *,
-    reason: str,
-    target_pid: int | None = None,
-) -> dict[str, object] | None:
-    return write_targeted_gateway_stop_request(
-        paths.pid,
-        paths.stop_request,
-        reason=reason,
-        target_pid=target_pid,
-        source="gateway_cli",
-    )
-
-
-def _gateway_start_command(options: GatewayStartOptions) -> list[str]:
-    command = [
-        sys.executable,
-        "-m",
-        "agent_py_agent",
-        "--config",
-        str(options.config.expanduser().resolve()),
-        "gateway",
-        "run",
-    ]
-    if options.workspace_root:
-        command.extend(["--workspace-root", str(Path(options.workspace_root).expanduser().resolve())])
-    return command
-
-
-def _gateway_popen_options() -> tuple[int, bool]:
-    if os.name == "nt":
-        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        return flags, False
-    return 0, True
-
-
-# LLM: 只影响新Gateway子进程；复制环境不污染父进程，cwd锁到原状态根，不从调用者源码目录抢先导入。
-# 函数用途: 用安全Python搜索路径拉起后台Gateway，日志和原进程组配置保持。
-def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
-    from ..agent.common.runtime_manifest import (
-        apply_gateway_allocator_defaults,
-        strip_free_threaded_tracemalloc,
-    )
-
-    creationflags, start_new_session = _gateway_popen_options()
-    environment = strip_free_threaded_tracemalloc(
-        {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)})
-    apply_gateway_allocator_defaults(environment)
-    with paths.log.open("ab") as log_file:
-        return spawn_popen(
-            command,
-            cwd=paths.root,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            creationflags=creationflags,
-            start_new_session=start_new_session,
-        )
-
-
-def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_at: float) -> None:
-    seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
-
-
-# LLM: cmd_gateway_start 的就绪等待复用唯一权威：子进程存活事实来自 spawn 方 poll()，代际下界是本函数
-#   记录的时刻。预算、发布顺序与返回语义不变——就绪 True，子进程先死或超时 False（cmd_gateway_start
-#   统一映射成退出码 2）；具体失败分型由 status_rendering 的 state/reason 提供。
-# 函数用途: 在给定秒数内等待本次 spawn 的子进程真正发布 running 记录。
-def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float, spawned_at: float = 0.0) -> bool:
-    outcome = wait_for_gateway_readiness(
-        paths,
-        timeout,
-        process=process,
-        not_before=spawned_at,
-    )
-    return outcome.ready
-
-
-# LLM: 就绪预算必须可被调用方显式加长：默认 3 秒对冷启动（大 owner home、索引重建、排水刚结束）
-# 太短，会让"进程其实正在起来"被报成启动失败（exit 2）。显式值优先于配置默认值，配置默认值
-# 优先于内置 3 秒；这里只决定等多久，不改变就绪判据本身。
-# 函数用途: 解析本次 gateway start/restart 的就绪等待预算秒数。
-def _gateway_ready_budget_seconds(agent: object, requested: object) -> float:
-    config = getattr(agent, "config", None)
-    fallback = float(getattr(config, "gateway_ready_timeout_seconds", 3) or 3)
-    try:
-        explicit = float(requested) if requested is not None else 0.0
-    except (TypeError, ValueError):
-        explicit = 0.0
-    return explicit if explicit > 0 else fallback
 
 
 # LLM: Ordinary CLI attempts are reconciled by the long-lived Gateway before workers start. This
@@ -672,6 +589,7 @@ class _GatewayHostStop(threading.Event):
         self.pending_http_stop: threading.Thread | None = None
         self.natural_drain_deadline: float | None = None
         self.cleanup_deadline: float | None = None
+        self.stop_deadline: float | None = None
         self.update_deadline: float | None = None
         self._drain_escalated = False
         self._drain_escalation: Callable[[], None] | None = None
@@ -1020,7 +938,11 @@ def _flush_decision_reach_counts() -> None:
     try:
         from ..agent.conversation.decision_reach_counts import flush_decision_reach_counts
 
-        flush_decision_reach_counts()
+        deadline = gateway_cleanup_deadline()
+        if deadline is None:
+            flush_decision_reach_counts()
+        else:
+            flush_decision_reach_counts(deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因诊断计数模块出错而中断
         _print_gateway_loop_error("gateway_decision_reach_flush_failed", "shutdown", exc)
 
@@ -1137,10 +1059,13 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
             from ..agent.agent_core.model.call_runtime import begin_model_call_shutdown
 
             config = getattr(request.context.agent, "config", None)
-            timeout = getattr(config, "gateway_stop_timeout", AgentConfig.gateway_stop_timeout)
+            now = time.monotonic()
+            timeout = min(STOP_BUDGET_SECONDS, getattr(config, "gateway_stop_timeout", AgentConfig.gateway_stop_timeout))
+            if host_stop.stop_deadline is not None:
+                timeout = min(timeout, max(0.0, host_stop.stop_deadline - now))
             reserve = min(_NONBLOCKING_DRAIN_SECONDS, timeout / 5)
             # 给停止请求投递、最终回执及进程退出各留轮询余量。
-            host_stop.cleanup_deadline = time.monotonic() + timeout - 2 * min(_RESTART_POLL_SECONDS, reserve)
+            host_stop.cleanup_deadline = now + timeout - 2 * min(_RESTART_POLL_SECONDS, reserve)
             host_stop.natural_drain_deadline = host_stop.cleanup_deadline - reserve
             begin_model_call_shutdown()
         # 普通停止同样立即中断在跑回合，不再空等它们自然结束；收尾仍受上面的 gateway_stop_timeout 期限约束，
@@ -1253,6 +1178,12 @@ def _finish_gateway_run_cleanup(
         # Scope tokens and registered sessions survive in their original owner stores.
         host_shutdown_executors = _mark_host_shutdown_executors(deadline=host_stop.cleanup_deadline)
         surviving_background_sessions = None
+    elif natural_drain:
+        # 业务结算与失败证据不依赖诊断。可选工作共用剩余时间，不为每个 owner 重新授时。
+        with gateway_terminal_cleanup_scope(deadline=host_stop.cleanup_deadline):
+            host_shutdown_executors = _mark_host_shutdown_executors()
+            surviving_background_sessions = _record_surviving_background_sessions(request)
+            _flush_decision_reach_counts()
     else:
         host_shutdown_executors = _mark_host_shutdown_executors()
         surviving_background_sessions = _record_surviving_background_sessions(request)
@@ -1282,7 +1213,7 @@ def _finish_gateway_run_cleanup(
         "termination_reason": request.termination_reason,
         "shutdown_mode": "checkpoint" if checkpoint else "host_drain" if natural_drain else "cancel_active",
         **({"cleanup_error": http_ref["reason"]} if checkpoint and http_ref is not None else {}),
-        **({"background_session_scan_deferred": True} if checkpoint else {}),
+        **({"background_session_scan_deferred": True} if surviving_background_sessions is None else {}),
         "drain_complete": drain_complete,
         "alive_threads": alive_threads,
         "background_blockers": background_blockers,
@@ -1312,6 +1243,8 @@ def _mark_host_shutdown_executors(*, deadline=None) -> int:
     try:
         from ..agent.runtime_db.executor_liveness import mark_in_process_executors_host_shutdown
 
+        if deadline is None:
+            deadline = gateway_cleanup_deadline()
         if deadline is not None:
             return mark_in_process_executors_host_shutdown(deadline=deadline)
         return mark_in_process_executors_host_shutdown()
@@ -1320,19 +1253,22 @@ def _mark_host_shutdown_executors(*, deadline=None) -> int:
         return 0
 
 
-# LLM: 停机时受管后台进程按设计继续存活；这里只在排空后列一次仍未终态的会话并写事件 gateway_background_sessions_surviving
-#   （count + 每条投影，含监听范围事实），扫描出错只记 gateway_background_sessions_scan_failed 的异常类型；不停止任何进程。
-#   改事件名或字段要同步 test_gateway_background_sessions_shutdown.py。
-# 函数用途: Gateway 停止时告诉用户还有哪些后台进程会继续跑，返回条数。
-def _record_surviving_background_sessions(request: GatewayRunCleanupRequest) -> int:
+# 普通宿主只数原登记表中未终态的记录；超时或不完整不能成为零进程证明。
+def _record_surviving_background_sessions(request: GatewayRunCleanupRequest) -> int | None:
     agent = request.context.agent
+    host_stop = request.stop_event
+    bounded = isinstance(host_stop, _GatewayHostStop) and host_stop.cleanup_deadline is not None
     try:
+        if bounded:
+            from ..agent.gateway_parts.background_sessions import bounded_session_count
+
+            return bounded_session_count(agent, deadline=host_stop.cleanup_deadline)
         from ..agent.gateway_parts.background_sessions import surviving_background_sessions
 
         rows = surviving_background_sessions(agent)
-    except Exception as exc:  # noqa: BLE001 - 停止收尾不能因后台会话目录出错而中断
+    except Exception as exc:  # noqa: BLE001 - 诊断不可替代结算或破坏原收尾。
         _print_gateway_loop_error("gateway_background_sessions_scan_failed", "shutdown", exc)
-        return 0
+        return None if bounded else 0
     return len(rows)
 
 
@@ -1341,7 +1277,10 @@ def _record_surviving_background_sessions(request: GatewayRunCleanupRequest) -> 
 # 函数用途: 把"停机后还有 N 条后台进程在跑"写进 Gateway 状态文件。
 def _record_surviving_background_sessions_state(paths: GatewayPaths, cleanup: dict[str, object], *, context=None) -> None:
     payload = {
-        "surviving_background_sessions": int(cleanup.get("surviving_background_sessions") or 0),
+        "surviving_background_sessions": cleanup["surviving_background_sessions"],
+        **({"background_session_scan_deferred": True} if cleanup.get("background_session_scan_deferred") else {}),
+        # 只留原提取租约引用供观察。续跑仍由各 owner 的原租约/代次核准，不从此处重排。
+        **({"background_resume_refs": cleanup["background_resume_refs"]} if cleanup.get("background_resume_refs") else {}),
         "updated_at": time.time(),
     }
     _commit_gateway_state(paths, payload, context=context, pid=cleanup.get("pid"))
@@ -1816,76 +1755,8 @@ def cmd_gateway_uninstall(args) -> int:
     return 0 if success else 1
 
 
-def _refuse_retired_gateway_replacement(paths) -> bool:
-    """换代前只读原状态，保留旧服务的运行权和未结工作。"""
-    from ..agent.gateway_parts.standalone_sources import (
-        StandaloneSourceUnproven,
-        check_standalone_sources,
-    )
-
-    try:
-        check_standalone_sources(paths)
-    except StandaloneSourceUnproven as exc:
-        print(json.dumps({"ok": False, "error_code": exc.error_code, "error": str(exc),
-                          "effect_outcome": "not_started"}, ensure_ascii=False), file=sys.stderr)
-        return True
-    return False
-
-
-# 函数用途: 启动后台 Gateway；--force 时先停掉正在运行的实例再启动新进程，并等待就绪。
 def cmd_gateway_start(args) -> int:
-    from .common import frozen_gateway_arguments
-
-    args = frozen_gateway_arguments(args)
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-    paths = gateway_paths(agent)
-    if args.force and _refuse_retired_gateway_replacement(paths):
-        return 2
-    paths.root.mkdir(parents=True, exist_ok=True)
-    pid = get_running_pid(paths.pid)
-    if pid and is_pid_alive(pid) and not args.force:
-        record = read_pid_record(paths.pid)
-        print(f"gateway 已在运行 pid={pid}")
-        print(f"status: {paths.state}")
-        if record:
-            print(f"start_time: {record.get('start_time')}")
-        return 0
-    if pid and is_pid_alive(pid) and args.force:
-        if refuse_stopping_hosting_gateway(pid):
-            return 2
-        _write_gateway_stop_request(
-            paths,
-            reason="force restart before start",
-            target_pid=pid,
-        )
-        if not wait_for_pid_exit(pid, agent.config.gateway_stop_timeout):
-            terminate_pid(pid)
-            wait_for_pid_exit(pid, 5)
-    _clear_gateway_stop_request(paths)
-    command = _gateway_start_command(_gateway_start_options_from_args(args, workspace_root=agent.root))
-    spawned_at = time.time()
-    process = _spawn_gateway_process(paths, command, cwd=ROOT.parent)
-    _write_gateway_start_files(paths, pid=process.pid, command=command, spawned_at=spawned_at)
-    ready = _wait_for_gateway_start_ready(
-        paths,
-        process,
-        timeout=_gateway_ready_budget_seconds(agent, getattr(args, "ready_timeout", None)),
-        spawned_at=spawned_at,
-    )
-    print(f"gateway starting pid={process.pid}")
-    print(f"state: {paths.state}")
-    print(f"log: {paths.log}")
-    if not ready:
-        # 失败必须分型：超时（可能仍在启动）、子进程已退出、服务自身发布 failed 对用户呈现不同 reason，
-        # 但退出码语义保持不变，仍是 2。
-        outcome = wait_for_gateway_readiness(paths, 0.0, process=process, not_before=spawned_at)
-        print("gateway started but did not become ready before timeout", file=sys.stderr)
-        print(
-            f"  readiness={outcome.state} reason={outcome.reason} pid={process.pid}",
-            file=sys.stderr,
-        )
-        return 2
-    return 0
+    return run_gateway_start(args, sys.modules[__name__])
 
 
 # LLM: 必须修 2（9b 终审）+ g2bf2：凭据预检必须发生在任何启动副作用之前，且必须与服务端用同一份"准备凭据"逻辑——
@@ -1977,6 +1848,7 @@ def _cmd_gateway_run_timed(args) -> int:
             # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
             stack.enter_context(gateway_lock_retirement_scope(
                 paths, lifecycle, recheck_inventory=partial(recheck_stop_inventory, paths, args._gateway_frozen_config),
+                defer_until_ready=True,
             ))
             with measure_restart_startup("db_open"):
                 _heal_runtime_db_before_agent(args)
@@ -2077,6 +1949,10 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     if cold_ready_event is not None:
         cold_ready_event.set()
 
+    # 接班前已核旧代身份，清退权仍封闭；只在发布本代就绪、唤醒到期轮次后调度全库盘点。
+    from ..agent.gateway_parts.io import start_gateway_lock_inventory
+
+    start_gateway_lock_inventory(paths, lifecycle)
     memory_tracing = getattr(args, "_gateway_memory_trace", None)
     memory_kwargs = {}
     if memory_tracing is not None:
@@ -2105,6 +1981,14 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             final_proof_deadline = report.get("final_proof_deadline")
             restart_publish_deadline = report.get("restart_publish_deadline")
         termination_kind = termination.kind
+        if termination_kind == "planned_stop" and isinstance(stop_event, _GatewayHostStop) and isinstance(report, dict):
+            payload = report.get("stop_request")
+            if isinstance(payload, dict):
+                # 只消费已由 _classify_gateway_service_return 绑定到本代的停止时限；只能缩短配置。
+                budget, sent = payload.get("timeout_seconds"), payload.get("requested_at")
+                if type(budget) in (int, float) and 0 <= budget <= STOP_BUDGET_SECONDS and type(sent) in (int, float):
+                    elapsed = max(0.0, time.time() - sent)
+                    stop_event.stop_deadline = time.monotonic() + max(0.0, budget - elapsed)
         termination_status = termination.status
         termination_reason = termination.reason
         exit_code = termination.exit_code
@@ -2170,7 +2054,10 @@ def _run_standalone_gateway(args, lifecycle) -> int:
                 if not (handover_result and handover_result.get("reason") == "restart_marker_publish_deadline"):
                     _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)
                 exit_code = 2
-    if cleanup_report.get("surviving_background_sessions"):
+    if cleanup_report.get("surviving_background_sessions") or (
+        not planned_marker and (cleanup_report.get("background_session_scan_deferred")
+                                or cleanup_report.get("background_resume_refs"))
+    ):
         _record_surviving_background_sessions_state(paths, cleanup_report, context=run_context)
     if (termination_status == "stopped" and exit_code == 0 and cleanup_report.get("drain_complete")
             and not (planned_marker and update_checkpoint_requested(planned_marker))
@@ -2215,86 +2102,15 @@ def cmd_gateway_status(args) -> int:
                               agent_factory=make_agent, paths_for=gateway_paths)
 
 
-# LLM: 写停止请求前先经托管自停闸；目标只来自 pid 文件的运行中记录，--kill 与 restart 都不能绕过。
-#   托管后台进程不随 Gateway 退出而停止（生产部署依赖这一点），因此这里默认只列出本 gateway 登记且仍在运行
-#   的后台进程；只有显式 --stop-background 才走既有资源停止路径把它们一并停掉。
-# 函数用途: 请求正在运行的 Gateway 中断在跑回合后退出，超时默认强制结束（--kill 仅为兼容参数）；按显式要求停止遗留后台资源。
-# LLM: 只有 argparse 的显式布尔 drain=True 才走原两阶段排空，缺字段或其它对象不能成为控制指令。
-# 函数用途: 显式 drain 先完成原两阶段排空再停止，遗留后台清理仍沿原入口。 修改需同步原控制、恢复或权限测试。
-# LLM: 轻上下文保留原owner/path/进程身份与显式后台停止合同，不构造业务Agent或改变自停防线。
-# 函数用途: 沿原身份门停止所选Gateway，不为控制命令启动闲置MCP。
+# CLI 和宿主内 restart 仍从各自入口提供同一套配置、PID、等待及资源操作。
 def cmd_gateway_stop(args) -> int:
-    started_at = time.monotonic()
-    checkpoint = getattr(args, "update", False) is True
-    if checkpoint and any(getattr(args, key, False) is True for key in ("kill", "drain", "stop_background")):
-        print("更新交接不能与强停、排空或停止后台进程合用。", file=sys.stderr)
-        return 2
-    if getattr(args, "settled_only", False) is True and getattr(args, "stop_background", False) is not True:
-        print(
-            "参数冲突：--settled-only 不能单独使用；如需仅停止已明确终态的遗留后台进程，"
-            "请执行：`my-agent gateway stop --stop-background --settled-only`",
-            file=sys.stderr,
-        )
-        return 2
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-    paths = gateway_paths(agent)
-    if checkpoint:
-        from .gateway_restart_handover import checkpoint_stop_for_update
-
-        pid = get_running_pid(paths.pid, cleanup_stale=False)
-        if not pid or refuse_stopping_hosting_gateway(pid):
-            print("未确认可交接的 Gateway，未切换版本。", file=sys.stderr)
-            return 2
-        return checkpoint_stop_for_update(
-            agent, paths, pid, started_at=started_at, timeout=getattr(args, "timeout", None),
-        )
-    background = _background_processes_for_stop(agent)
-    pid = get_running_pid(paths.pid)
-    if not pid:
-        remove_pid_file_if_owned(paths.pid)
-        print("gateway 未在运行")
-        return _report_background_processes(args, agent, background)
-    if refuse_stopping_hosting_gateway(pid):
-        return 2
-
-    if getattr(args, "drain", False) is True:
-        from .gateway_restart_handover import safe_stop_for_update
-        code = safe_stop_for_update(agent, paths, pid)
-        return _report_background_processes(args, agent, background) if code == 0 else code
-
-    stop_payload = write_targeted_gateway_stop_request(
-        paths.pid,
-        paths.stop_request,
-        reason=args.reason or "user stop",
-        target_pid=pid,
-        source="gateway_cli",
-    )
-    if stop_payload is None:
-        print(f"gateway stop target unavailable pid={pid}", file=sys.stderr)
-        return 2
-    print(render_drain_progress("exiting"), flush=True)
-    timeout = args.timeout if args.timeout is not None else agent.config.gateway_stop_timeout
-    if wait_for_pid_exit(pid, timeout):
-        print(f"gateway stopped pid={pid}")
-        return _report_background_processes(args, agent, background)
-    # 默认果断停止：超时即升级强制结束，不因省略 --kill 把 Gateway 留在运行态；--kill 仅作兼容参数保留。
-    if _force_kill_gateway(agent, paths, pid):
-        return _report_background_processes(args, agent, background)
-    print(f"gateway stop requested but still running pid={pid}", file=sys.stderr)
-    return 2
+    return run_gateway_stop(args, sys.modules[__name__], handover=gateway_restart_handover)
 
 
-# LLM: 默认只打印结构化事实（所属 task/run、pid、启动时间），不改任何资源；--stop-background 才走
-#   既有资源停止路径，并只对本 gateway 登记的那批进程生效。停止失败按非零退出码报告，不谎报已停。
-# 函数用途: 列出（并按显式要求停止）本 gateway 登记的遗留后台进程，返回退出码。
+# 只有显式 --stop-background 走原精确资源清单；不缩成样本，也不更换身份。
 def _report_background_processes(args, agent, background: tuple[list, list]) -> int:
-    if getattr(args, "settled_only", False) is True and getattr(args, "stop_background", False) is not True:
-        print(
-            "参数冲突：--settled-only 必须与 --stop-background 同用，"
-            "请执行：`my-agent gateway stop --stop-background --settled-only`",
-            file=sys.stderr,
-        )
+    if getattr(args, "stop_background", False) is not True:
+        print("未明确选择停止后台进程，未修改进程状态。", file=sys.stderr)
         return 2
     processes, errors = background
     if not processes and not errors:
@@ -2311,9 +2127,6 @@ def _report_background_processes(args, agent, background: tuple[list, list]) -> 
         }, ensure_ascii=False, sort_keys=True))
     for error in errors:
         print(json.dumps({"kind": "record_load_error", "detail": error}, ensure_ascii=False, sort_keys=True))
-    if not getattr(args, "stop_background", False):
-        print("以上进程默认保留；如需一并停止，重新执行并加 --stop-background")
-        return 0
     if getattr(args, "settled_only", False) is True:
         return _stop_settled_background_processes(agent)
     results = stop_background_processes(
@@ -2557,21 +2370,6 @@ def _background_processes_for_stop(agent) -> tuple[list, list]:
         return list_running_background_processes(_background_store_root(agent))
     except Exception as exc:
         return [], [runtime_error_report(exc, context="gateway.stop.background_processes")]
-
-
-# LLM: 保持原CLI的TERM/等待语义，仅将killed投影改为原子发布；不把此名称当SIGKILL升级入口。
-# 函数用途: 沿旧CLI强停收尾路径发布退出状态。
-def _force_kill_gateway(agent, paths: GatewayPaths, pid: int) -> bool:
-    terminate_pid(pid)
-    if not wait_for_pid_exit(pid, 5):
-        return False
-    write_json_file_atomic(paths.state, {"status": "killed", "pid": pid, "stopped_at": time.time()})
-    try:
-        paths.pid.unlink()
-    except OSError:
-        pass
-    print(f"gateway killed pid={pid}")
-    return True
 
 
 # 重启就绪预算优先使用显式 --ready-timeout。

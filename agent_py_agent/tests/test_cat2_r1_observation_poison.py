@@ -46,7 +46,7 @@ def observation_lane(monkeypatch):
     ))
     scheduler = SimpleNamespace(
         store=store,
-        _supply_backoff=None,
+        _supply_backoff=rt.ProviderSupplyBackoff(),
         _recovery_guard=SimpleNamespace(block_for_task=lambda task_id: None),
     )
     monkeypatch.setattr(rt, "consume_with_supply_guard", lambda backoff, thread_id, now, run, **kwargs: run())

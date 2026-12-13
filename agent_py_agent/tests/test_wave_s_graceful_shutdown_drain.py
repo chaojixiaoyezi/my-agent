@@ -18,7 +18,7 @@ from agent_py_agent.agent.conversation import (
     decision_policy,
 )
 from agent_py_agent.agent.gateway_parts import request_worker, supervisor
-from agent_py_agent.agent.gateway_parts.io import read_json_snapshot
+from agent_py_agent.agent.gateway_parts.io import read_json_snapshot, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_continuation import (
     GatewayRequestContinuations,
@@ -171,7 +171,7 @@ def test_dispatch_escalation_writes_original_gateway_shutdown_marker(tmp_path, m
             result.result(timeout=5)
 
 
-def test_supervisor_and_cli_gateway_stop_use_the_same_configured_default(tmp_path, monkeypatch):
+def test_supervisor_preserves_configured_wait_but_ordinary_cli_has_a_total_cap(tmp_path, monkeypatch):
     paths = gateway_paths_from_root(tmp_path)
     config = SimpleNamespace(gateway_stop_timeout=37, config_path=str(tmp_path / "agent_config.yaml"))
     agent = SimpleNamespace(config=config)
@@ -191,16 +191,17 @@ def test_supervisor_and_cli_gateway_stop_use_the_same_configured_default(tmp_pat
     monkeypatch.setattr(supervisor, "_wait_gateway_exit",
                         lambda _monitor, _pid, _identity, timeout: requested.append(timeout) or True)
     assert monitor._stop_gateway()
+    write_json_file_atomic(paths.pid, {**identity, "kind": "my-agent-gateway"})
     monkeypatch.setattr(process, "make_lightweight_cli_agent_context", lambda *_args, **_kwargs: agent)
     monkeypatch.setattr(process, "gateway_paths", lambda _agent: paths)
     monkeypatch.setattr(process, "_background_processes_for_stop", lambda _agent: ([], []))
-    monkeypatch.setattr(process, "get_running_pid", lambda _path: pid)
+    monkeypatch.setattr(process, "get_running_pid", lambda _path, **kw: pid)
     monkeypatch.setattr(process, "refuse_stopping_hosting_gateway", lambda _pid: False)
     monkeypatch.setattr(process, "write_targeted_gateway_stop_request", lambda *_args, **_kwargs: identity)
     monkeypatch.setattr(process, "wait_for_pid_exit", lambda _pid, timeout: requested.append(timeout) or True)
     assert process.cmd_gateway_stop(SimpleNamespace(reason="", timeout=None)) == 0
     assert process.cmd_gateway_stop(SimpleNamespace(reason="", timeout=3)) == 0
-    assert requested == [37, 37, 3]
+    assert requested[0] == 37 and 0 < requested[1] <= 15 and requested[2] == 3
 
 
 def test_live_background_future_respects_small_configured_shutdown_budget(tmp_path, monkeypatch):

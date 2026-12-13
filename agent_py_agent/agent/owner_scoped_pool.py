@@ -749,6 +749,11 @@ class OwnerScopedAgentPool:
             self._pins[identity] = count + 1
         return agent
 
+    def planner_pending(self):
+        """不取走提示；在原池锁内观察当前租用、变更和退场。"""
+        with self._lock:
+            return bool(self._planner_pins or self._scheduler_exits.gone or len(self._pins) > self._shared_slots)
+
     def take_planner_pins(self, limit):
         """只交付从空闲变为租用的实例；末次归还也删去尚未消费的提示。"""
         with self._lock:
@@ -1150,6 +1155,12 @@ class ActiveOwnerRegistry:
                 self._checks[key] = False
                 return True
             return False
+
+    def planner_pending(self):
+        """补登记也可能要求接管硬成员，不能只看用户活动代次。"""
+        with self._lock:
+            return bool(self._main_pending or self._planner_activity or self._arrivals or self._checks
+                        or self._scheduler_exits.gone)
 
     def activity_revision(self):
         with self._lock:

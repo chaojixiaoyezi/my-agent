@@ -326,11 +326,14 @@ def _read_json_file(path: Path) -> dict | None:
 
 
 @contextmanager
-def _flocked_sidecar(path: Path):
+def _flocked_sidecar(path: Path, *, acquire=None):
     lock_path = path.with_name(path.name + ".wlock")
     descriptor = _open_private_wlock_descriptor(lock_path)
     try:
-        _flock_descriptor(descriptor, exclusive=True)
+        if acquire is None or fcntl is None:
+            _flock_descriptor(descriptor, exclusive=True)
+        else:
+            acquire(descriptor)
         try:
             yield
         finally:

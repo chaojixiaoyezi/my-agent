@@ -205,16 +205,16 @@ def test_backlog_drains_across_rounds_with_stable_directory_stamp(tmp_path, monk
     calls = _counting_terminal_glob(monkeypatch, paths)
     seeks = []
 
-    original_page = recovery.RecoveryPendingIndex.page
+    original_page = recovery.RecoveryPendingIndex.page_with_terminal_work_state
 
     # LLM: 页与游标来自产品，不改查询结果或终态证明。
     # 函数用途: 记录每轮真实keyset条件及候选数量。
-    def seek(index, kind, **options):
-        page = original_page(index, kind, **options)
+    def seek(index, **options):
+        page, work = original_page(index, **options)
         seeks.append((options["after"], options["limit"], len(page)))
-        return page
+        return page, work
 
-    monkeypatch.setattr(recovery.RecoveryPendingIndex, "page", seek)
+    monkeypatch.setattr(recovery.RecoveryPendingIndex, "page_with_terminal_work_state", seek)
 
     rounds: list[tuple[int, int, bool]] = []
     for _ in range(3):
@@ -386,13 +386,13 @@ def test_first_projection_tick_forces_full_scan_then_steady(monkeypatch, tmp_pat
 
 
 def test_legacy_wrapped_cursor_cannot_hide_new_prefix(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     from agent_py_agent.agent.gateway_parts import recovery
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
-    terminal = tmp_path / "terminal"
-    terminal.mkdir()
-    paths = SimpleNamespace(root=tmp_path, terminal=terminal)
+    # 规范写者只给 requests/terminal 登记新版本，临时目录也要走相同的写前责任入口。
+    paths = gateway_paths_from_root(tmp_path)
+    terminal = paths.terminal
+    terminal.mkdir(parents=True)
     repaired = set()
     new_id = "gwreq-prefix-009a"
     for index in range(100):

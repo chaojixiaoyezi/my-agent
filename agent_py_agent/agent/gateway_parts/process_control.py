@@ -41,9 +41,9 @@ def terminate_pid(pid: int) -> None:
 
 def wait_for_pid_exit(pid: int, timeout: float) -> bool:
 
-    deadline = time.time() + max(0.0, timeout)
-    while time.time() < deadline:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while (remaining := deadline - time.monotonic()) > 0:
         if not is_pid_alive(pid):
             return True
-        time.sleep(0.2)
+        time.sleep(min(0.2, remaining))
     return not is_pid_alive(pid)

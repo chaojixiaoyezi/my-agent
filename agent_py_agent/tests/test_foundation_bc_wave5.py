@@ -225,6 +225,7 @@ def test_c2_retention_grace_preserves_safety_recovery(monkeypatch):
     controller = object.__new__(loops._GatewayOwnerMaintenanceController)
     controller._startup_started_at = 0.0
     controller._base_agent = object()
+    controller._last_maintenance_audit = None
     calls = []
     monkeypatch.setattr(loops.time, "monotonic", lambda: 10.0)
     monkeypatch.setattr(loops, "_cleanup_loaded_runtime_safety", lambda agent: calls.append("safety"))

@@ -489,6 +489,12 @@ def cmd_status(args) -> int:
         unidentified_stale_attempts=unidentified, surviving_background_sessions=surviving,
         http_capacity=state.get("http_capacity") if alive else None,
     ))
+    if not alive and state.get("background_session_scan_deferred") is True:
+        payload["gateway"]["surviving_background_sessions"] = None
+        coverage["background_sessions"] = snapshot_issue(
+            "unavailable", "BACKGROUND_SESSION_SCAN_DEFERRED",
+            "停机未完成后台进程盘点，数量未知。已登记的进程不会随网关停止。",
+        )
     payload["gateway"]["build_identity"] = identity
     payload["coverage"] = coverage
     payload["suggestions"] = build_status_suggestions(payload)
