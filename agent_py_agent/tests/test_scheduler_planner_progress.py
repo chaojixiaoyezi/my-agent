@@ -9,7 +9,8 @@ from agent_py_agent.agent.local_storage import owner_read_index as index
 from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
-from agent_py_agent.tests.test_scheduler_planner_due_index import _fake_notices, planner as planner
+from agent_py_agent.tests.test_scheduler_planner_due_index import _fake_notices
+from agent_py_agent.tests.test_scheduler_planner_due_index import planner as planner
 
 
 @pytest.fixture(params=["local/main", "feishu"])
