@@ -238,8 +238,9 @@ def _cold_curator_precheck(supervisor, owner) -> tuple[str, bool]:
     try:
         base = supervisor._base_agent
         home = resolve_owner_home(base.home_paths.root, owner).home_dir
+        curator = getattr(base, "memory_curator", None)
         return cold_owner_curator_precheck(home, config=base.config,
-            curator_config_provider=lambda: getattr(getattr(base, "memory_curator", None), "config", None))
+            curator_config_provider=getattr(curator, "_effective_config", None) or (lambda: getattr(curator, "config", None)))
     except (OSError, ValueError, TypeError, AttributeError):
         return "unknown", False
 
@@ -5795,36 +5796,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 只读Curator待处理原因或活动lease，决定是否进入紧急车道。
     def _curator_has_pending_reason(self, agent: object) -> bool:
-        """紧急车道判定:该 agent 的 curator state 是否有 pending reason/active lease(纯读 state.json)。"""
-        owner_home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
-        if not owner_home:
-            return False
-        state_path = Path(str(owner_home)) / "memory" / "curator" / "state.json"
-        try:
-            payload = json.loads(state_path.read_bytes().decode("utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            return False
-        if not isinstance(payload, dict):
-            return False
-        if payload.get("active_lease"):
-            return True
-        if not payload.get("pending_reasons"):
-            return False
-        last_failure_code = str(payload.get("last_failure_code") or "").strip()
-        last_failure_at = str(payload.get("last_failure_at") or "").strip()
-        if last_failure_code:
-            try:
-                failure_dt = datetime.fromisoformat(last_failure_at)
-                if failure_dt.tzinfo is None:
-                    failure_dt = failure_dt.replace(tzinfo=timezone.utc)
-                elapsed = time.time() - failure_dt.timestamp()
-                backoff = 3600.0 if last_failure_code in ("CURATOR_REPLAY_BREAKER_OPEN", "CURATOR_MODEL_NOT_CONFIGURED") else 300.0
-                if elapsed < backoff:
-                    return False
-            except (ValueError, TypeError):
-                if last_failure_code in ("CURATOR_REPLAY_BREAKER_OPEN", "CURATOR_MODEL_NOT_CONFIGURED"):
-                    return False
-        return True
+        from ..agent.memory_api import curator_pending_reason_ready
+
+        return curator_pending_reason_ready(agent, now=time.time())
 
     # LLM: 记忆整理仍按原准入条件（记忆总闸、紧急原因或当日配额）决定是否运行；辅助模型缺席或冷却时仅允许跑零模型确定性维护；
     #   自动总结 Skill 在其后独立运行，两者失败互不影响。
@@ -5839,9 +5813,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             from ..agent.memory_api import pending_curator_retry
 
             allowed = _curator_run_allowed(self, agent)
-            with control.observe(None) if control is not None else nullcontext():
-                enabled = getattr(getattr(agent, "config", None), "memory_curator_enabled", True)
-                retry = pending_curator_retry(agent, now=time.time(), denied=not allowed and enabled and _agent_memory_enabled(agent))
+            retry = None
+            if getattr(getattr(agent, "config", None), "memory_curator_enabled", True) and _agent_memory_enabled(agent):
+                with control.observe(None) if control is not None else nullcontext():
+                    retry = pending_curator_retry(agent, now=time.time(), denied=not allowed)
             if allowed and retry is None:
                 state = getattr(getattr(agent, "memory_curator", None), "state_store", None)
                 with control.observe_curator(id(agent), state) if control is not None else nullcontext():

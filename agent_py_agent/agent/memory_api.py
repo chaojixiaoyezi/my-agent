@@ -45,6 +45,7 @@ __all__ = [
     "MemoryRetentionService",
     "apply_agents_cleanup",
     "cold_owner_curator_precheck",
+    "curator_pending_reason_ready",
     "pending_curator_retry",
     "plan_agents_cleanup",
     "request_memory_curator_for_session_best_effort",
@@ -127,6 +128,35 @@ def _cold_curator_activity(home: Path) -> str:
     states = [_store_messages_activity(root) for root in _store_roots(home)]
     states.append(_directory_activity(home / "audit", ".jsonl"))
     return "due" if "due" in states else "unknown" if "unknown" in states else "not_due"
+
+
+def curator_pending_reason_ready(agent, *, now):
+    """紧急车道与发现和执行共用退避资格，保留旧租约的恢复优先级。"""
+    from .common.json_io import read_json_object_report
+    from .memory_store.curator_dispatch import retry_deadline
+    from .memory_store.curator_models import MemoryCuratorState
+
+    home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+    if not home:
+        return False
+    home = Path(home)
+    report = read_json_object_report(home / "memory/curator/state.json", context="gateway.curator.pending")
+    payload = report.payload
+    if report.load_error or not isinstance(payload, dict):
+        return False
+    if payload.get("active_lease"):
+        return True
+    if not payload.get("pending_reasons"):
+        return False
+    if not payload.get("dispatch_retry") and not payload.get("last_failure_code"):
+        return True
+    try:
+        state = MemoryCuratorState.from_dict({**payload, "active_lease": {}})
+        effective = getattr(getattr(agent, "memory_curator", None), "_effective_config", None)
+        config = effective() if callable(effective) else None
+        return retry_deadline(home, state, now, config=config) is None
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def pending_curator_retry(agent, *, now, denied=False):
