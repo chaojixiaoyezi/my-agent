@@ -807,19 +807,26 @@ def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, active_s
     return successor
 
 
-def _confirm_shard_root(scan, home, deadline, scanned):
-    # 首件合包可创建原有 .locks 目录，改变根代次。只在第一片已访问的分片（含不存在的）
-    # 仍完全匹配时，才把根代次前移。未访问部分须在后续页补齐，预算不足则放弃本张提示。
+def _confirm_shard_root(scan, home, deadline, scanned, *, resumed):
+    # 首件合包可能在续页才创建 .locks。先核对页间的根代次，再核对从第 0 片至今
+    # 访问过的每个分片（含不存在的）。来源变更、前缀缺失或预算不足都不前移根代次。
     root = os.fspath(home.joinpath(*ROOT))
     before = scan.stamps.get(root)
+    prefix = scan.sweep.sources if resumed else {}
+    if resumed and (not scan.sweep.valid or prefix.get(root) != before):
+        return
     try:
         current = scan._stamp(root)
         if not before or not current or current == before or before[:2] != current[:2]:
             return
+        if not stat.S_ISDIR(home.joinpath(*ROOT, ".locks").lstat().st_mode):
+            return
         for shard in range(scanned):
             path = os.path.join(root, f"{shard:02x}")
-            if time.monotonic() >= deadline or scan.stamps.get(path) != scan._stamp(path):
+            if time.monotonic() >= deadline or scan.stamps.get(path, prefix.get(path)) != scan._stamp(path):
                 return
+        if resumed:
+            prefix[root] = current
         scan.stamps[root] = current
     except OSError:
         scan.overflow = True
@@ -861,6 +868,11 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                                    "SET grace=excluded.grace", (unlink_grace_seconds,))
                         _refresh_index_busy_timeout(db, deadline)
             scan.watch(home.joinpath(*ROOT))
+            # 只接受本页首次打开分片锁带来的目录变化，不为已有锁目录的普通写入放宽判定。
+            try:
+                first_lock = idle_sweep is not None and scan._stamp(home.joinpath(*ROOT, ".locks")) is None
+            except OSError:
+                first_lock = False
             start = (row[0], row[1]) if row else (0, "{}")
             shard, cursor = start[0], json.loads(start[1])
             scan.valid &= start == (0, "{}")
@@ -914,9 +926,9 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                     if reusable:
                         scan.remember(due_at if due_at is not None else math.inf)
                 if idle_sweep is not None and settled:
-                    if facts["packed"] and start == (0, "{}"):
+                    if facts["packed"] and first_lock:
                         scanned = 256 if facts["complete"] else min(256, shard + bool(cursor))
-                        _confirm_shard_root(scan, home, deadline, scanned)
+                        _confirm_shard_root(scan, home, deadline, scanned, resumed=start != (0, "{}"))
                     idle_sweep.page(scan, None if start == (0, "{}") else start,
                                     None if facts["complete"] else saved, due_at)
     except TimeoutError:
