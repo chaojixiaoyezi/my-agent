@@ -10,7 +10,10 @@ from agent_py_agent.agent.gateway_parts import owner_retention as retirement
 from agent_py_agent.agent.gateway_parts import request_context as history
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, OwnerScopedAgentPool
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home_location
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    resolve_owner_home_location,
+)
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.cli.gateway_lane_retry import BackgroundLaneRetry
 from agent_py_agent.tests.test_s4_5g_idle_floor import DAY, _full_pass, _receipt, _settle_directory
