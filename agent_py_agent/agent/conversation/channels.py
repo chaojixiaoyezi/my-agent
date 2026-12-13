@@ -274,6 +274,8 @@ class DeliveryContext:
     # 只由宿主按本次外发所属请求/投递的冻结 host_path_display=full 设置（S12 管理员私聊）；缺省按通道收敛为 basename，
     # 凭据遮蔽不受影响。模型参数和正文不能设置它。
     preserve_host_paths: bool = field(default=False, kw_only=True)
+    # 仅由能持久保存拒收事实并在绑定变化后恢复的宿主启用，普通发送仍按原键续收。
+    hold_recipient_rejection: bool = field(default=False, kw_only=True)
 
 
 # LLM: 回复信封只描述用户可见正文与已校验附件，不携带收件人；路由权威必须留在 DeliveryContext。
