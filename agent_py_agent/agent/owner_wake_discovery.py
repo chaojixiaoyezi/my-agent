@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from stat import S_ISDIR, S_ISLNK, S_ISREG
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 
 from .common.bounded_byte_cache import ShardedByteBudgetCache
@@ -318,13 +318,12 @@ class _ActivityDiscovery:
         identity = _identity(*key)
         if _identity_cursor(identity) != key:
             raise ValueError("noncanonical owner priority key")
-        home = resolve_owner_home_location(Path(owners_dir).parent, identity).owner_home_dir
-        # is_dir 会把暂时无法读取也折成 False；只对确定不存在或非目录的身份撤销提示。
-        try:
-            status = home.lstat()
-        except (FileNotFoundError, NotADirectoryError):
+        owners = Path(owners_dir)
+        location = resolve_owner_home_location(owners.parent, identity)
+        home = location.owner_home_dir
+        if _owner_directory_status(location.root / owners.name, home) is None:
             return None
-        return OwnerHomeDiscoveryTarget(identity, home) if S_ISDIR(status.st_mode) else None
+        return OwnerHomeDiscoveryTarget(identity, home)
 
     def _probe(self, key, target):
         # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
@@ -501,8 +500,10 @@ def discover_owner_home_page(
     LLM: 候选按唯一身份去重并归一到规范 home;游标是身份键,所以同一个身份在
     旧位置与规范位置同时存在时也只出现一次,limit=1 连翻两页也不会跳过规范目标。
     """
-    providers_root = Path(owners_dir) / "providers"
-    if not providers_root.is_dir() and not (Path(owners_dir) / "local").is_dir():
+    owners = Path(owners_dir)
+    providers_root = owners / "providers"
+    if (_owner_directory_status(owners, providers_root) is None
+            and _owner_directory_status(owners, owners / "local") is None):
         return OwnerHomeDiscoveryPage((), None, 0)
     with _ACTIVITY_BINDING_LOCK:
         activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
@@ -515,8 +516,26 @@ def discover_owner_home_page(
         )
     targets = tuple(OwnerHomeDiscoveryTarget(_identity(provider, kind, identifier), Path(path))
                     for provider, kind, identifier, path in rows
-                    if Path(path).is_dir() and not Path(path).is_symlink())
+                    if _owner_directory_status(owners, Path(path)) is not None)
     return OwnerHomeDiscoveryPage(targets, cursor, len(rows))
+
+
+def _owner_directory_status(owners: Path, directory: Path) -> os.stat_result | None:
+    """提示和磁盘投影都只认规范树内的普通目录。临时 I/O 错误交回调用方退避。"""
+    parts = directory.relative_to(owners).parts
+    if ".." in parts:
+        raise ValueError("owner directory must be beneath the owners root")
+    current = owners
+    try:
+        # 固定层数，先检查 owners 本身；末段 lstat 不能排除父目录是链接。
+        for part in ("", *parts):
+            current /= part
+            status = current.lstat()
+            if not S_ISDIR(status.st_mode) or getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return status
 
 
 @contextmanager
@@ -545,9 +564,13 @@ def _owner_home_quick_signature(providers_root: Path) -> tuple[Any, ...]:
 
     元数据变化立即失效；粗粒度mtime风险仍由原快照TTL和扫描兜底限制。
     """
-    return (_dir_own_signature(providers_root), _dir_own_signature(providers_root.parent / "local"),
-            _dir_own_signature(providers_root / "local" / "users"),
-            tuple((str(bucket), _dir_own_signature(bucket))
+    def signature(path):
+        status = _owner_directory_status(providers_root.parent, path)
+        return _directory_metadata(status) if status is not None else (-1,)
+
+    return (signature(providers_root), signature(providers_root.parent / "local"),
+            signature(providers_root / "local" / "users"),
+            tuple((str(bucket), signature(bucket))
                   for _provider, _kind, bucket in _provider_buckets(providers_root)))
 
 
@@ -578,15 +601,16 @@ def _owner_identity_key(identity: Any) -> str:
 # 函数用途: 合并两类规范owner目录作为原发现器的候选输入。
 def _candidate_owner_homes(providers_root: Path):
     # 一条目录项就消耗一个扫描额度，包括无效文件和链接；不能先排序整个owner目录。
+    owners = providers_root.parent
     for provider_dir, owner_kind, bucket_dir in _provider_buckets(providers_root):
-        if bucket_dir.is_symlink() or not bucket_dir.is_dir():
+        if _owner_directory_status(owners, bucket_dir) is None:
             continue
         with os.scandir(bucket_dir) as entries:
             for entry in entries:
                 yield ((provider_dir.name, owner_kind, Path(entry.path))
                        if entry.is_dir(follow_symlinks=False) else None)
     local = providers_root.parent / "local"
-    if local.is_dir() and not local.is_symlink():
+    if _owner_directory_status(owners, local) is not None:
         with os.scandir(local) as entries:
             for entry in entries:
                 yield (("local", "user", Path(entry.path))
@@ -594,14 +618,14 @@ def _candidate_owner_homes(providers_root: Path):
                        and entry.is_dir(follow_symlinks=False) else None)
     # 历史位置只诊断，仍按目录项计量，绝不种入第二份owner。
     legacy = providers_root / _LEGACY_LOCAL_PROVIDER / _LEGACY_LOCAL_USER_BUCKET
-    if legacy.is_dir() and not legacy.is_symlink():
+    if _owner_directory_status(owners, legacy) is not None:
         with os.scandir(legacy) as entries:
             for entry in entries:
                 if entry.is_dir(follow_symlinks=False):
                     identity = _identity("local", "user", entry.name)
                     canonical = _canonical_owner_home(providers_root.parent.parent, identity)
                     if canonical is not None:
-                        if canonical.is_dir():
+                        if _owner_directory_status(owners, canonical) is not None:
                             _report_owner_home_conflict(identity, Path(entry.path), canonical)
                         else:
                             _report_owner_home_legacy(identity, Path(entry.path), canonical)
@@ -618,11 +642,16 @@ def _canonical_owner_candidates(providers_root: Path):
         provider, kind, home = candidate
         identity = _identity(provider, kind, home.name)
         canonical = _canonical_owner_home(root, identity)
-        if canonical is None or canonical.is_symlink():
+        if canonical is None:
             yield None
             continue
-        chosen = canonical if canonical.is_dir() else home
-        yield (*_identity_cursor(identity), str(chosen))
+        if canonical != home and _owner_directory_status(providers_root.parent, canonical.parent) is not None:
+            if canonical.is_symlink():
+                yield None
+                continue
+            if _owner_directory_status(providers_root.parent, canonical) is not None:
+                home = canonical
+        yield (*_identity_cursor(identity), str(home))
 
 
 def _canonical_owner_home(root: Path, identity: Any) -> Path | None:
@@ -690,9 +719,9 @@ def _provider_buckets(providers_root: Path):
 
 
 def _dirs_of(root: Path) -> list[Path]:
-    if not root.is_dir():
+    if _owner_directory_status(root.parent, root) is None:
         return []
-    return [path for path in sorted(root.iterdir()) if path.is_dir()]
+    return [path for path in sorted(root.iterdir()) if _owner_directory_status(root.parent, path) is not None]
 
 
 def seed_registry_from_disk(registry: Any, owners_dir: str | Path, *, limit: int = 64) -> int:
