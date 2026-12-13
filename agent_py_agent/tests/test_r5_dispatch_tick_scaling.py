@@ -1,0 +1,233 @@
+"""R5-D：派发维护段的每拍代价随变化走，不随 home 的累计规模走。
+
+锁定：
+- 回执域完整发现之后，一次不经写前登记的目录变化（如封存搬走旧回执）只花一拍、一次读库，与回执总数无关；
+- 就绪索引、入箱账本与回执域都已结论时，空载拍不开 SQLite（库文件刚写过、已核读缓存不可信时也一样）；
+- 写前登记的新回执、外部放入或崩溃留下脏行的待派发请求、到期的延期收尾，都在下一拍被处理；
+- 延期收尾遇到整进程争用（预算耗尽、锁或投影读忙）时本步即停，其余条目保持到期、下一步再取。
+local/main 与飞书 owner 的回执、请求与收尾走同一条路径，各带一例。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts import (
+    inbox_fairness,
+    input_delivery_service,
+    recovery,
+    recovery_pending_index,
+    request_ready_index,
+    request_worker,
+    terminal_closeout_due,
+)
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.recovery import _RecoveryContext
+from agent_py_agent.agent.gateway_parts.request_ready_index import (
+    pending_ready_change,
+    reconcile_ready_slice,
+    select_ready_requests,
+)
+from agent_py_agent.agent.io import verified_read_cache
+from agent_py_agent.agent.settings.config import AgentConfig
+
+_OWNERS = ("local/main", "ou_feishu_syn_owner")
+
+
+def _home(tmp_path: Path, receipts: int):
+    """合成网关：receipts 条已消费回执及其已结论的恢复投影行，外加空的就绪索引与入箱账本。"""
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    request_worker.ensure_gateway_folders(paths)
+    receipt_dir = paths.root / "input_receipts"
+    (receipt_dir / "state").mkdir(mode=0o700, parents=True, exist_ok=True)
+    rows = []
+    for number in range(receipts):
+        request_id = f"rcpt-{number:06d}"
+        path = receipt_dir / f"{request_id}.json"
+        path.write_text(json.dumps({"schema_version": "gateway_input_receipt.v1", "id": request_id,
+                                    "owner_id": _OWNERS[number % 2], "state": "consumed"}), encoding="utf-8")
+        rows.append(("receipt", request_id, number + 1, 0, recovery_pending_index.projection_file_stamp(path)))
+    info = receipt_dir.lstat()
+    identity = f"{info.st_dev}:{info.st_ino}"
+    stamp = f"{identity}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    with recovery_pending_index.RecoveryPendingIndex(paths.root).connect() as db:
+        db.executemany("INSERT OR REPLACE INTO entries(kind, request_id, version, pending, stamp) VALUES (?,?,?,?,?)",
+                       rows)
+        db.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", [
+            ("sequence", str(receipts + 1)), ("progress_receipt", "1"), ("quarantined_receipt", "0"),
+            ("identity_receipt", identity), ("directory_receipt", stamp), ("pass_receipt", stamp),
+            ("cookie_receipt", ""), ("scan_after_receipt", str(time.time() + 3600.0))])
+    (receipt_dir / "state" / "reconcile_cursor.json").write_text(json.dumps(
+        {"schema_version": "gateway_input_reconcile_cursor.v1", "last_name": "", "updated_at": time.time()}),
+        encoding="utf-8")
+    with inbox_fairness._connect(paths, create=True) as conn:
+        assert conn is not None
+    return paths, receipt_dir, SimpleNamespace(config=AgentConfig())
+
+
+def _input_tick(paths, agent) -> dict:
+    inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=2000)
+    return input_delivery_service.reconcile_gateway_input_receipts(
+        paths, agent, limit=16, deadline=time.monotonic() + 2.0)
+
+
+def _settle_all(paths, agent) -> None:
+    for _ in range(8):
+        settled = _input_tick(paths, agent).get("receipt_domain_settled") is True
+        if settled and not reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 2.0):
+            return
+    pytest.fail("合成网关没有在 8 拍内追平")
+
+
+@pytest.fixture(autouse=True)
+def _full_ledger_budget(monkeypatch):
+    # 账本维护探测默认只给 0.12 s 开库预算；负载很高的主机上预算耗尽会被当作推迟（返回 None），与空载证明无从区分。
+    monkeypatch.setattr(inbox_fairness, "_ledger_return_wait", lambda _paths: 5.0)
+
+
+@pytest.fixture
+def connects(monkeypatch):
+    opened = []
+    real = sqlite3.connect
+
+    def counting(*args, **kwargs):
+        opened.append(str(args[0]) if args else "")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counting)
+    verified_read_cache.clear_verified_read_cache()
+    return opened
+
+
+def _ticks_to_settle_after_one_change(tmp_path, receipts, connects) -> tuple[int, int]:
+    paths, receipt_dir, agent = _home(tmp_path, receipts)
+    _settle_all(paths, agent)
+    # 一次不经写前登记的目录变化：封存搬走一条早已结论的旧回执。
+    (receipt_dir / "rcpt-000001.json").unlink()
+    connects.clear()
+    for tick in range(1, 41):
+        if _input_tick(paths, agent).get("receipt_domain_settled") is True:
+            return tick, len(connects)
+    return 41, len(connects)
+
+
+def test_one_receipt_directory_change_costs_the_same_on_small_and_large_homes(tmp_path, connects):
+    small = _ticks_to_settle_after_one_change(tmp_path / "small", 64, connects)
+    large = _ticks_to_settle_after_one_change(tmp_path / "large", 1536, connects)
+    # d4d923dc3：每次目录变化都从头重扫全部回执（每拍约 7 条、每拍约 3 次开库），1536 条要两百多拍。
+    assert small[0] <= 2 and large[0] <= 2, f"拍数随回执总数增长：small={small} large={large}"
+    assert large[1] <= small[1] + 2 <= 8, f"开库次数随回执总数增长：small={small} large={large}"
+
+
+def test_idle_ticks_open_no_database_while_nothing_changes(tmp_path, connects):
+    paths, _receipt_dir, agent = _home(tmp_path, 256)
+    _settle_all(paths, agent)
+    # 追平时最后一片还写了审计检查点：写后第一拍读一次库重建证明，此后不再开库。
+    _input_tick(paths, agent)
+    reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 2.0)
+    connects.clear()
+    for _ in range(5):
+        assert _input_tick(paths, agent).get("receipt_domain_settled") is True
+        settled = []
+        assert reconcile_ready_slice(paths.inbox, on_settled=settled.append,
+                                     deadline=time.monotonic() + 2.0) is False and settled
+    assert connects == [], f"空载拍仍在开库：{connects}"
+
+    # 本进程写账本（新预约）后，下一拍必须重新读账本并报告它的到期等待。
+    with inbox_fairness._connect(paths, create=True) as conn:
+        conn.execute("INSERT INTO inbox_reservations(request_id, ticket, owner, size, source, pid, process_start, "
+                     "probe_at) VALUES (?,?,?,?,?,?,?,?)",
+                     ("req-feishu-1", "t1", _OWNERS[1], 64, "http", 1, "", time.time() + 120.0))
+    wait = inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=2000)
+    assert wait is not None and 0.0 < wait <= 125.0
+
+
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_registered_receipt_is_reconciled_on_the_next_tick(tmp_path, connects, owner):
+    paths, _receipt_dir, agent = _home(tmp_path, 128)
+    _settle_all(paths, agent)
+    request_id = "rcpt-new-" + owner.replace("/", "-")
+    write_json_file_atomic(input_delivery_service.gateway_input_receipt_path(paths, request_id),
+                           {"schema_version": "gateway_input_receipt.v1", "id": request_id,
+                            "owner_id": owner, "state": "consumed"})
+    index = recovery_pending_index.RecoveryPendingIndex(paths.root)
+    with index._read_connection() as db:
+        query = "SELECT pending FROM entries WHERE kind='receipt' AND request_id=?"
+        assert db.execute(query, (request_id,)).fetchone() == (1,), "写前登记即成待核行"
+    assert _input_tick(paths, agent).get("receipt_domain_settled") is not True, "下一拍不能沿用旧空载证明"
+    with index._read_connection() as db:
+        assert db.execute(query, (request_id,)).fetchone() == (0,), "下一拍即结清"
+    assert _input_tick(paths, agent).get("receipt_domain_settled") is True
+
+
+def test_new_and_dirty_pending_requests_are_published_on_the_next_slice(tmp_path, connects):
+    paths, _receipt_dir, agent = _home(tmp_path, 16)
+    _settle_all(paths, agent)
+    payload = {"id": "ext-feishu", "kind": "ask", "status": "pending", "user_id": _OWNERS[1],
+               "created_at": 1.0, "not_before_at": 0.0}
+    (paths.inbox / "ext-feishu.json").write_text(json.dumps(payload), encoding="utf-8")
+    seen = []
+    reconcile_ready_slice(paths.inbox, on_settled=seen.append, deadline=time.monotonic() + 2.0)
+    assert not seen, "外部放入改了目录戳：本片有活"
+    names = [path.name for path, _payload in select_ready_requests(paths.inbox, now=time.time()).candidates]
+    assert "ext-feishu.json" in names
+
+    while reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 2.0):
+        pass
+    torn = {"id": "torn-main", "kind": "ask", "status": "pending", "user_id": _OWNERS[0],
+            "created_at": 2.0, "not_before_at": 0.0}
+    with pytest.raises(RuntimeError):
+        with pending_ready_change(paths.inbox / "torn-main.json", torn):
+            (paths.inbox / "torn-main.json").write_text(json.dumps(torn), encoding="utf-8")
+            raise RuntimeError("crash between write and confirm")
+    seen.clear()
+    reconcile_ready_slice(paths.inbox, on_settled=seen.append, deadline=time.monotonic() + 2.0)
+    assert not seen, "本进程留下的脏行：本片有活"
+    while reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 2.0):
+        pass
+    names = [path.name for path, _payload in select_ready_requests(paths.inbox, now=time.time()).candidates]
+    assert "torn-main.json" in names
+
+
+def _due(paths, owner: str, request_id: str) -> Path:
+    """一条无终态也无意图的 processing 记录，经产品登记入口记成到期的延期收尾。"""
+    attempt_id = "att-" + request_id
+    payload = {"schema_version": "gateway_request.v1", "id": request_id, "kind": "ask", "status": "processing",
+               "execution_attempt_id": attempt_id, "lease_epoch": 1, "owner_id": owner,
+               "created_at": time.time() - 20.0}
+    (paths.processing / f"{request_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert terminal_closeout_due.note_deferred_terminal_closeout(paths, payload) == "noted"
+    return terminal_closeout_due._directory(paths) / terminal_closeout_due._record_name(owner, request_id, attempt_id)
+
+
+def test_due_closeouts_drain_at_once_and_stop_on_process_wide_contention(tmp_path, monkeypatch):
+    paths, _receipt_dir, agent = _home(tmp_path, 0)
+    context = _RecoveryContext(time.time(), 1, 60, False, agent, None)
+    moot = _due(paths, _OWNERS[0], "co-moot-main")
+    assert recovery.recover_deferred_terminal_closeouts(paths, context) is None
+    assert not moot.exists(), "无终态也无意图的到期收尾当拍结清"
+
+    records = {"co-busy-feishu": _due(paths, _OWNERS[1], "co-busy-feishu"),
+               "co-next-main": _due(paths, _OWNERS[0], "co-next-main")}
+    attempts = []
+
+    def contended(_paths, entry, _context):
+        attempts.append(entry.request_id)
+        if entry.request_id == attempts[0]:
+            raise BlockingIOError("local IO resource budget expired")
+        return True
+
+    monkeypatch.setattr(recovery, "_recover_deferred_terminal_closeout", contended)
+    wait = recovery.recover_deferred_terminal_closeouts(paths, context)
+    assert len(attempts) == 1, "整进程争用：本步只等完一条失败的收尾预算"
+    assert wait == 0.0, "其余条目保持到期，车道立即续取"
+    recovery.recover_deferred_terminal_closeouts(paths, context)
+    busy, other = attempts[0], attempts[1]
+    assert other != busy, "下一步接着处理其余到期条目"
+    assert records[busy].exists() and not records[other].exists(), "失败条目按退避保留，成功条目结清"
