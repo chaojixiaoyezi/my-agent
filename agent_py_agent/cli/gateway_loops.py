@@ -2639,6 +2639,7 @@ class _OwnerWakeHints:
         self._runtime_discovered = OrderedDict()
         self._runtime_notice_inflight = None
         self._runtime_armed = {}
+        self._runtime_verified = OrderedDict()
         self._due_work_limit = _positive_int_config(
             self.base, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT,
         )
@@ -2665,6 +2666,7 @@ class _OwnerWakeHints:
         controller._hint_kind = kind
 
     def start(self):
+        self.discovery.activate_revisions(self._source_current)
         self.timer.start()
         with self._due_work_lock:
             if self._runtime_work_thread is None and not self._closed_event.is_set():
@@ -2684,6 +2686,7 @@ class _OwnerWakeHints:
             self._runtime_notices.clear()
             self._planner_runtime.clear()
             self._runtime_discovered.clear()
+            self._runtime_verified.clear()
             self._runtime_notice_inflight = None
             self._runtime_work_event.set()
             self._due_work_event.set()
@@ -2844,6 +2847,7 @@ class _OwnerWakeHints:
                     return
                 self._runtime_notice_inflight = None
             if changed:
+                self._runtime_verified.pop(owner, None)
                 self._runtime_discovered.pop(owner, None)
                 self._runtime_notices[owner] = _RuntimeWakeNotice(path, revision)
                 self._planner_runtime[owner] = None
@@ -2930,6 +2934,13 @@ class _OwnerWakeHints:
 
         path, revision = notice.path, notice.revision
         version = self._runtime_source_version(path)
+        proof = None
+        if not changed and notice.cursor is None and not notice.restarted:
+            # 索引和来源同时未变才复用；新提交、被忘记或分页中断都必须重新读取。
+            proof = (path, version, self._runtime_source_version(self.index.path))
+            with self._due_work_lock:
+                if self._runtime_verified.get(owner) == proof:
+                    return
         source_version = notice.source_version or version
         source_identity = source_version[0][:2] if source_version[0] is not None else None
         current_identity = version[0][:2] if version[0] is not None else None
@@ -2978,6 +2989,11 @@ class _OwnerWakeHints:
             self.timer.schedule((owner, "runtime_wake"), due)
             if due is None:
                 self._runtime_armed.pop(owner, None)
+                if proof is not None and version == source_version:
+                    self._runtime_verified[owner] = proof
+                    self._runtime_verified.move_to_end(owner)
+                    if len(self._runtime_verified) > self._due_work_limit:
+                        self._runtime_verified.popitem(last=False)
             else:
                 self._runtime_armed[owner] = due
 
@@ -3005,6 +3021,7 @@ class _OwnerWakeHints:
                 if self._runtime_notice_inflight is not None and self._runtime_notice_inflight[0] == owner:
                     self._runtime_notice_inflight = None
                 self._runtime_armed.pop(owner, None)
+                self._runtime_verified.pop(owner, None)
                 self.timer.cancel((owner, "runtime_wake"))
             self._continuation_seen.pop(owner, None)
             for kind in self.events:
@@ -3045,6 +3062,10 @@ class _OwnerWakeHints:
             self._enqueue_runtime_notice(owner, runtime_db_path(home), next_hint_revision(), changed=False)
             self._publish(owner, "scheduler_due", self.due_index.next_due_at(owner))
             self.note_maintenance(owner, home)
+
+    def _source_current(self):
+        return (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()
+                and self.due_index.source_discovery_ready())
 
     def _source_sweep_complete(self, successful):
         from ..agent.scheduler.source_owner_recovery import repair_source_owner

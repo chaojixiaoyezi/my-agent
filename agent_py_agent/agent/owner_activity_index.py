@@ -15,6 +15,7 @@ from .storage_backend import ensure_sqlite_wal
 _DEADLINES = {"runtime_wake": "next_wake_at", "scheduler_due": "next_job_due_at", "maintenance": "next_maintenance_at"}
 _UNKNOWN_FACTS = "(hard_facts IS NULL OR soft_facts IS NULL OR facts_checked_at IS NULL)"
 _KNOWN_FACTS = "(hard_facts IS NOT NULL AND soft_facts IS NOT NULL AND facts_checked_at IS NOT NULL)"
+_SIGNALLED_FACTS = f"({_KNOWN_FACTS} AND (hard_facts!=0 OR soft_facts!=0 OR last_activity_at>facts_checked_at))"
 _DEADLINE_READY_FACTS = f"({_KNOWN_FACTS} OR facts_checked_at IS NULL)"
 _LAST_FACT_ATTEMPT = "COALESCE(facts_checked_at,0)"
 _REVISION_LOCK = threading.Lock()
@@ -75,6 +76,8 @@ class OwnerActivityIndex:
                 ON owner_activity({_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id) WHERE {_UNKNOWN_FACTS}""")
             conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_known_checked
                 ON owner_activity(facts_checked_at) WHERE {_KNOWN_FACTS}""")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_signalled
+                ON owner_activity(facts_checked_at) WHERE {_SIGNALLED_FACTS}""")
             for column in _DEADLINES.values():
                 conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_ready_{column}
                     ON owner_activity({column}) WHERE {_DEADLINE_READY_FACTS} AND {column} IS NOT NULL""")
@@ -159,21 +162,21 @@ class OwnerActivityIndex:
         status = self.path.stat()
         return status.st_dev, status.st_ino
 
-    def wake_priority_page(self, *, now, facts_before, limit, after, expected_database=None):
+    def wake_priority_page(self, *, now, facts_before, limit, after, expected_database=None, include_stale=True):
         """两条共享唤醒车道按前沿续取；换库后 rowid 和已耗尽的前沿都不再有效。"""
         database = expected_database if expected_database is not None else self.wake_database_identity()
         if after is None or after.database != database:
             after = _WakePriorityCursor(database, now, facts_before, {})
         # 只在同一库的同一轮冻结上界，否则慢盘下刚复核过的行可能在轮末再次变旧。
         owners, following = self._priority_page(
-            after.now, after.facts_before, limit, paging=True, positions=after.positions)
+            after.now, after.facts_before, limit, paging=True, positions=after.positions, include_stale=include_stale)
         if self.wake_database_identity() != database:
             # 读页跨过换库，不发表混合结果。只保留续拍标记，下拍再从新库头部开始。
             return [], _WakePriorityCursor(database, now, facts_before, {})
         cursor = _WakePriorityCursor(database, after.now, after.facts_before, following) if following else None
         return owners, cursor
 
-    def _priority_page(self, now, facts_before, limit, *, paging, positions=None):
+    def _priority_page(self, now, facts_before, limit, *, paging, positions=None, include_stale=True):
         limit = max(1, int(limit))
         positions = positions or {}
         following = {}
@@ -191,7 +194,10 @@ class OwnerActivityIndex:
 
             unknown = frontier("owner_activity_unknown_attempt", _UNKNOWN_FACTS,
                                _LAST_FACT_ATTEMPT, max(0, facts_before), by_owner=True)
-            stale = frontier("owner_activity_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
+            # 即使外部进程只更新活动库而未发本机通知，正事实仍保留原复核上界。
+            stale = (frontier("owner_activity_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
+                     if include_stale else frontier("owner_activity_signalled", _SIGNALLED_FACTS,
+                                                    "facts_checked_at", facts_before))
             deadlines = [
                 frontier(f"owner_activity_ready_{column}", _DEADLINE_READY_FACTS, column, now)
                 for kind, column in _DEADLINES.items() if not paging or kind != "maintenance"

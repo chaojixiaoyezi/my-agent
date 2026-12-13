@@ -39,6 +39,7 @@ class AutomaticStorageUpgrade:
         self.idle_seconds = idle_seconds
         self._base_pending = base_home is not None
         self._owner_cursor = None
+        self._remaining = None
         self._current_owner = None
         # 只保留当前 owner、库和备份页，走到本 owner 的最后一个候选才交给下一 owner。
         self._store_progress = {}
@@ -50,6 +51,15 @@ class AutomaticStorageUpgrade:
         if self._base_pending:
             self._base_pending = False
             return self.base_home
+        discovery = getattr(getattr(self.agent, "_owner_wake_hints", None), "discovery", None)
+        if self._owner_cursor is None and discovery is not None and discovery.key == str(self.owners_dir.resolve()):
+            candidate = discovery.upgrade_candidate(self._remaining)
+            if candidate is not NotImplemented:
+                home, self._remaining = candidate
+                if home is None:
+                    self._base_pending = self.base_home is not None
+                return home
+            self._remaining = None
         page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._owner_cursor)
         self._owner_cursor = page.next_cursor
         if not page.targets:
@@ -79,10 +89,6 @@ class AutomaticStorageUpgrade:
 
             try:
                 if self._current_owner is None:
-                    if self._owner_cursor is False:
-                        self._owner_cursor = None
-                        stop_event.wait(self.idle_seconds)
-                        continue
                     self._current_owner = self._next_owner()
                     if self._current_owner is None:
                         stop_event.wait(self.idle_seconds)

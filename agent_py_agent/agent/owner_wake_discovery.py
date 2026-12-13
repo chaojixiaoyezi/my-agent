@@ -97,6 +97,7 @@ from .runtime_db.schema import runtime_db_path
 from .runtime_db.user_interrupt import user_interrupt_resume_until
 from .user_space.directory_paging import directory_page
 from .user_space.owner_directory_index import OwnerDirectoryProjection
+from .user_space.owner_quiet_revisions import QuietOwnerRevisions
 from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_workspace
 
 _LOGGER = logging.getLogger(__name__)
@@ -173,7 +174,10 @@ def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_sec
     binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
                                  on_sweep_complete, shared_sweep=shared_sweep)
     with _ACTIVITY_BINDING_LOCK:
+        previous = _ACTIVITY_BINDINGS.get(binding.key)
         _ACTIVITY_BINDINGS[binding.key] = binding
+    if previous is not None:
+        previous.close()
     return binding
 
 
@@ -195,6 +199,8 @@ class _ActivityDiscovery:
         self._priority_tail = None
         self._priority_cursor = None
         self._priority_refresh = False
+        self.revisions = None
+        self._scan_stamp = None
         self._page_lock = threading.Lock()
         self._closed = threading.Event()
 
@@ -203,8 +209,104 @@ class _ActivityDiscovery:
         with _ACTIVITY_BINDING_LOCK:
             if _ACTIVITY_BINDINGS.get(self.key) is self:
                 del _ACTIVITY_BINDINGS[self.key]
+        self._release_closed()
+
+    def activate_revisions(self, source_current):
+        # 冷启动仅在第一轮之前接入；已开始的分页不能把半轮观察当成完整覆盖。
+        try:
+            with self._page_lock:
+                if (self._shared_sweep and not self._closed.is_set() and self.revisions is None
+                        and self._sweep_cursor is None and self.next_sweep_at == 0):
+                    self.source_current = source_current
+                    self.revisions = QuietOwnerRevisions.create(Path(self.key))
+        finally:
+            self._release_closed()
+
+    def _release_closed(self):
+        # 关闭不等慢页；若当前有人借用，最后离开的调用者负责归还描述符。
+        if self._closed.is_set() and self._page_lock.acquire(blocking=False):
+            try:
+                self._drop_revisions()
+            finally:
+                self._page_lock.release()
+
+    def _drop_revisions(self):
+        old, self.revisions = self.revisions, None
+        if old is not None:
+            old.close()
+
+    def _changes(self, database, started, limit):
+        feed = self.revisions
+        if feed is None:
+            return []
+        try:
+            feed.poll()
+            if feed.database is not None and database != feed.database:
+                raise OSError("activity generation changed")
+            feed.database = database
+            if self._sweep_cursor is None and (feed.topology is not None or started >= self.next_sweep_at):
+                self._scan_stamp = _quiet_topology(feed.owners)
+                if self._scan_stamp is None:
+                    raise OSError("unverified owner topology")
+                if feed.topology is not None:
+                    if started >= self.next_sweep_at and not self.source_current():
+                        raise OSError("source projection changed")
+                    if feed.topology == self._scan_stamp:
+                        if started >= self.next_sweep_at:
+                            self.next_sweep_at = started + self.sweep_seconds
+                    elif feed.topology[0] != self._scan_stamp[0]:
+                        raise OSError("owner tree replaced")
+                    else:
+                        self.next_sweep_at = started
+            if feed.topology is not None and not self._priority_tail:
+                return feed.take(started, limit)
+        except Exception:
+            self._drop_revisions()
+            self.next_sweep_at = 0.0
+        return []
+
+    def upgrade_candidate(self, remaining):
+        """只把无库票据当负提示；失代、争用或未完成则让原升级器接管整轮。"""
+        # 不能把已有发现者的页拿走，争用时仅回退原有分页。
+        if self.revisions is None or not self._page_lock.acquire(blocking=False):
+            return NotImplemented
+        try:
+            feed = self.revisions
+            if feed is None or self._closed.is_set() or feed.topology is None:
+                return NotImplemented
+            feed.poll()
+            if remaining is None:
+                if feed.topology != _quiet_topology(feed.owners):
+                    return NotImplemented
+                remaining = len(feed.storage)
+            if not remaining or not feed.storage:
+                return None, None
+            key = next(iter(feed.storage))
+            feed.storage.move_to_end(key)
+            target = self._priority_target(feed.owners, key)
+            if target is None:
+                return NotImplemented
+            return target.home_dir, remaining - 1
+        except Exception:
+            self._drop_revisions()
+            self.next_sweep_at = 0.0
+            return NotImplemented
+        finally:
+            self._page_lock.release()
+            self._release_closed()
 
     def page(self, owners_dir, *, limit, after_cursor, priority_wake=False):
+        try:
+            return self._locked_page(owners_dir, limit, after_cursor, priority_wake)
+        except Exception:
+            # 已消费但未完成的变更不能随一次投影故障消失。
+            with self._page_lock:
+                self._drop_revisions()
+            raise
+        finally:
+            self._release_closed()
+
+    def _locked_page(self, owners_dir, limit, after_cursor, priority_wake):
         # 原 orphan 与后台 wake 车道可能同时取页。串行保护同代 sweep 提示；
         # 关闭只撤销登记并置位，不等待慢盘或锁中的读取。
         with self._page_lock:
@@ -228,12 +330,15 @@ class _ActivityDiscovery:
         if self._shared_sweep:
             # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
             database = self.index.wake_database_identity()
+            changes = self._changes(database, started, limit)
             if self._priority_tail and self._priority_tail[0] == database:
                 priorities = self._priority_tail[1]
             else:
                 priorities, priority_cursor = self.index.wake_priority_page(
                     now=now, facts_before=now - self.freshness_seconds, limit=limit,
-                    after=priority_cursor, expected_database=database)
+                    after=priority_cursor, expected_database=database,
+                    include_stale=self.revisions is None or self.revisions.topology is None)
+                priorities = list(dict.fromkeys((*priorities, *changes)))
         else:
             priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
         page = None
@@ -267,7 +372,9 @@ class _ActivityDiscovery:
                 if hint is not None:
                     pair.append(hint)
             if offset < len(disk):
-                pair.append(disk[offset])
+                key = owner_key(disk[offset].identity)
+                if self.revisions is None or key not in self.revisions.watched:
+                    pair.append(disk[offset])
             for target in pair:
                 key = owner_key(target.identity)
                 if key in seen:
@@ -286,13 +393,20 @@ class _ActivityDiscovery:
             self._priority_cursor = priority_cursor
         if page is not None and cursor is None:
             self.next_sweep_at = time.monotonic() + self.sweep_seconds
+            if self.revisions is not None:
+                if self._sweep_failed or self._scan_stamp != _quiet_topology(self.revisions.owners):
+                    self._drop_revisions()
+                else:
+                    self.revisions.topology = self._scan_stamp
+                    self.revisions.audit_at = started + 60
             if not self._closed.is_set() and self.on_sweep_complete is not None:
                 try:
                     self.on_sweep_complete(not self._sweep_failed)
                 except Exception:
                     pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
-        pending = bool(self._priority_tail or self._priority_cursor)
+        pending = bool(self._priority_tail or self._priority_cursor
+                       or (self.revisions and self.revisions.pending(started)))
         if cursor is None and (pending or self._priority_refresh):
             cursor = ("", "", "")
         if not pending:
@@ -316,6 +430,8 @@ class _ActivityDiscovery:
                 return None
             if target is not None:
                 return target
+            if self.revisions is not None:
+                self.revisions.discard(key)
             try:
                 if self.forget_owner is not None:
                     self.forget_owner(key)
@@ -343,6 +459,14 @@ class _ActivityDiscovery:
 
         revision = next_hint_revision()
         kind = "none"
+        observed = quiet = False
+        if self.revisions is not None:
+            try:
+                from .user_space.admin_binding_publication import _darwin_local_volume
+
+                observed = self.revisions.begin(key, target.home_dir, local_volume=_darwin_local_volume)
+            except (OverflowError, OSError):
+                self._drop_revisions()
         try:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
@@ -354,6 +478,8 @@ class _ActivityDiscovery:
                     continue
                 if not isinstance(value, dict):
                     raise ValueError("owner fact store must be an object")
+                if value.get("jobs") or value.get("runs"):
+                    observed = False  # 时间条件尚在，不能只等文件变更。
             if self._closed.is_set():
                 return "none"
             if self.note_owner is not None:
@@ -362,12 +488,15 @@ class _ActivityDiscovery:
                 self.index.note_facts(key, None, None, revision=revision)
             else:
                 self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
+                quiet = observed and kind == "none"
         except Exception:
             self._sweep_failed = True
             try:
                 self.index.note_facts(key, None, None, revision=revision)
             except Exception:
                 pass  # 辅助索引故障不能抹掉已由原谓词证实的hard/soft事实。
+        if self.revisions is not None:
+            self.revisions.finish(key, quiet, time.monotonic() + self.freshness_seconds)
         return kind
 
 
@@ -521,6 +650,7 @@ def discover_owner_home_page(
     with _ACTIVITY_BINDING_LOCK:
         activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
     with _owner_home_snapshot(providers_root) as projection:
+        read.projection = projection
         rows, cursor, _scanned = projection.page(
             signature=_owner_home_quick_signature(providers_root, read),
             stream=lambda: _canonical_owner_candidates(providers_root), cursor=after_cursor,
@@ -558,6 +688,7 @@ class _OwnerDirectoryRead:
 
     owners: Path
     incomplete: bool = False
+    projection: OwnerDirectoryProjection | None = None
 
     def status(self, path: Path) -> os.stat_result | None:
         try:
@@ -567,13 +698,22 @@ class _OwnerDirectoryRead:
             return None
 
     def buckets(self, providers_root: Path):
-        if self.status(providers_root) is None:
+        root = self.status(providers_root)
+        if root is None:
             return
-        try:
-            providers = sorted(providers_root.iterdir())
-        except OSError:
-            self.incomplete = True
-            return
+        stamp = _directory_metadata(root)
+        catalog = self.projection.provider_catalog if self.projection is not None else None
+        if catalog is not None and catalog[0] == stamp:
+            providers = catalog[1]
+        else:
+            try:
+                providers = sorted(providers_root.iterdir())
+            except OSError:
+                self.incomplete = True
+                return
+            if self.projection is not None:
+                # 缓存目录名而不是授权；逐段核对和 bucket 代次仍然检查。
+                self.projection.provider_catalog = (stamp, providers) if len(providers) <= 128 else None
         for provider in providers:
             if self.status(provider) is None:
                 continue
@@ -636,6 +776,27 @@ def _owner_home_quick_signature(providers_root: Path, read: _OwnerDirectoryRead 
             signature(providers_root / "local" / "users"),
             tuple((str(bucket), signature(bucket))
                   for _provider, _kind, bucket in read.buckets(providers_root)))
+
+
+def _quiet_topology(owners):
+    """目录项增删只补读新身份；上级目录换代、共享的进程账本或读失败则不授票。"""
+    providers = owners / "providers"
+    read = _OwnerDirectoryRead(owners)
+    with _owner_home_snapshot(providers) as projection:
+        read.projection = projection
+        signature = _owner_home_quick_signature(providers, read)
+    if read.incomplete or len(signature[3]) > 256:
+        return None
+    buckets = [(owners / "local", signature[1]), *((Path(p), stamp) for p, stamp in signature[3])]
+    for bucket, stamp in buckets:
+        if stamp != (-1,):
+            try:
+                (bucket / ".my-agent-runtime").lstat()
+            except FileNotFoundError:
+                continue
+            return None
+    identities = tuple((str(path), stamp[:2]) for path, stamp in buckets)
+    return identities, signature
 
 
 def _directory_metadata(status) -> tuple[int, ...]:

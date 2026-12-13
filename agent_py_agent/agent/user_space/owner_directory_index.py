@@ -22,6 +22,7 @@ class OwnerDirectoryProjection:
         self.lock = threading.RLock()
         self.iterator = None
         self.signature = None
+        self.provider_catalog = None
         self.generation = 0
         self.incomplete = False
         self.ready = False
