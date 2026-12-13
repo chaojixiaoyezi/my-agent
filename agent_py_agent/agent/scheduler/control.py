@@ -477,10 +477,17 @@ def recover_monitor(agent, repository, job_id, expected_version, *, actor=None, 
             cancel_scheduled_task(agent, repository, run)
     service = getattr(agent, 'scheduler_service', None)
     if service is not None:
+        from ..conversation.task_resources import dispatch_due
+        from .dispatch import _AttentionWake
+
+        current = time.time()
         rows, _errors = repository._valid_runs(repository._store_snapshot())
         for run in rows:
-            if run['job_id'] == job_id and run['status'] == 'waiting':
-                service.reconcile_waiting_run(run['run_id'])
+            if run['job_id'] == job_id and (run['status'] == 'waiting' or dispatch_due(run, current)):
+                if service.reconcile_waiting_run(run['run_id'], now=current) is not None:
+                    if run['run_id'] not in recovered:
+                        recovered.append(run['run_id'])
+                    _AttentionWake(job_id).publish(service, now=current)
     return {**inspect_monitor_execution(agent, repository, job_id, actor=actor), 'recovered_run_ids': recovered}
 
 

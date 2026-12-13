@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -53,6 +54,17 @@ _TASK_STATUS_TO_RUN_STATUS = {
 # 函数用途: 为定时领取、等待对账和后台交付收口提供同一份任务到执行终态映射，无写入副作用。
 def scheduler_terminal_status_for_task(task_status: str) -> str | None:
     return _TASK_STATUS_TO_RUN_STATUS.get(task_status)
+
+
+def pending_dispatch_delivery(run, signal):
+    """领取和过期移交共用同一投递判据，调用方先校验原 pending 信封的完整身份。"""
+    from ..conversation.background_delivery import cached_owner_delivery
+    from ..conversation.required_user_action import required_notice_for_signal
+    from .execution import target_outcome_for_run
+
+    return (cached_owner_delivery(signal) is not None
+            or bool(run.get("execution_target")) and target_outcome_for_run(run) is not None
+            or required_notice_for_signal(signal) is not None)
 
 
 @dataclass(frozen=True)
@@ -193,6 +205,7 @@ class SchedulerService:
             )
         self.read_bytes_provider = read_bytes_provider
         self.task_run_closeout = task_run_closeout
+        self._dispatch_checks = OrderedDict()
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
@@ -345,8 +358,6 @@ class SchedulerService:
     # LLM: 只从原wake队列回读精确run/job/thread/task身份，再复用原冻结校验；None表示来源不可确认，不是已交付。
     # 函数用途: 区分需要重投的原回复和普通定时工作，读取异常由领取入口释放claim后原样上抛。
     def _pending_delivery_for_claim(self, signal: Any, claim: SchedulerRunClaim) -> bool | None:
-        from ..conversation.background_delivery import cached_owner_delivery
-
         run = claim.run
         wake_id = str(getattr(signal, "wake_signal_id", "") or "")
         if wake_id != run.get("wake_signal_id"):
@@ -354,8 +365,7 @@ class SchedulerService:
         current = self.pending_run_wake(run)
         if current is None:
             return None
-        from .execution import target_outcome_for_run
-        return cached_owner_delivery(current) is not None or (bool(run.get("execution_target")) and target_outcome_for_run(run) is not None)
+        return pending_dispatch_delivery(run, current)
 
     def pending_run_wake(self, run, *, deadline=None):
         wake_id = str(run.get('wake_signal_id') or '')
@@ -385,6 +395,8 @@ class SchedulerService:
                     raise ValueError("previously started scheduled task link is missing")
                 from .execution_policy import scheduled_run_actor
 
+                # 过期领取可能在等任务门时已被撤回；禁止迟到的首次绑定重建孤立链接。
+                self.repository.check_run_claim(claim.run_id, claim.claim_id)
                 link = tasks.bind({
                     "thread_id": str(claim.run["thread_id"]), "task_id": claim.run_id,
                     "goal": str(claim.run["prompt"]), "status": "active", "now": now,
@@ -587,7 +599,14 @@ class SchedulerService:
             return None
         options = {} if include_clock else {"include_clock": False}
         run = self.repository.get_active_run(selected, **options)
-        if run is None or str(run.get("status") or "") != "waiting":
+        if run is None:
+            return None
+        if run.get("status") != "waiting":
+            from ..conversation.task_resources import dispatch_due, reconcile_dispatch
+
+            current = _current_timestamp(now)
+            if dispatch_due(run, current):
+                return reconcile_dispatch(self, selected, now=current, periodic=not include_clock)
             return None
         if watchdog.budget_expired(run, _current_timestamp(now)):
             supervisor = getattr(self, 'round_supervision', None)
@@ -598,6 +617,23 @@ class SchedulerService:
             link = self.conversation_store.tasks.load(selected)
         except Exception:  # noqa: BLE001 - unreadable task authority must keep the run active
             return None
+        if run.get("dispatch_retired"):
+            from ..conversation.task_resources import (
+                _before_dispatch_start,
+                reconcile_retired_dispatch,
+            )
+
+            if (link is not None and (link.thread_id != run["thread_id"] or link.task_id != selected)
+                    or run.get("cancel_initiated_by") == "system"):
+                return None
+            terminal = scheduler_terminal_status_for_task(link.status) if link else None
+            first = _before_dispatch_start(run) and (
+                link is None or link.status == "active" or terminal == "cancelled" and run.get("cancel_requested_at")
+            )
+            saved = (terminal and run.get("execution_target") and run.get("target_outcome")
+                     and not run.get("delivery_status") and not run.get("cancel_requested_at"))
+            if first or saved:
+                return reconcile_retired_dispatch(self, run, link, now=_current_timestamp(now), periodic=not include_clock)
         if link is None:
             from .active_run_closeout import settle_deleted_waiting_without_task
 
@@ -606,16 +642,23 @@ class SchedulerService:
         terminal_status = scheduler_terminal_status_for_task(task_status)
         if run.get('cancel_initiated_by') == 'system':
             return None
-        if run.get('cancel_requested_at'):
-            from .active_run_closeout import _task_execution_claim_live_or_unknown
-            if (terminal_status is None or not run.get('cancel_cleanup_confirmed')
-                    or _task_execution_claim_live_or_unknown(self, run)):
-                return None
+        if run.get('cancel_requested_at') and (terminal_status is None or not run.get('cancel_cleanup_confirmed')):
+            return None
         if terminal_status is None:
-            # 调度拍只收割已经终结的任务；对 active 的昂贵核验在到期窗口运行。
+            # 普通拍不对 active 的退役续跑重扫；只有存量等待真的走到结案边时再查整树。
             if not include_clock and getattr(self, 'round_supervision', None) is not None:
                 return None
             return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
+        if run.get('cancel_requested_at') or run.get('dispatch_retired'):
+            from ..conversation.task_resources import dispatch_lane_exited, waiting_execution_exited
+
+            current = _current_timestamp(now)
+            if (link.thread_id != run["thread_id"] or link.task_id != selected
+                    or run.get("delivery_status") == "pending"
+                    or run.get("pending_effects") and not run.get("cancel_requested_at")
+                    or not dispatch_lane_exited(self, run, now=current)
+                    or not waiting_execution_exited(self, run, link, now=current, periodic=not include_clock)):
+                return None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
         return self.settle_waiting_from_task(run, task_status, now=now)
@@ -630,7 +673,7 @@ class SchedulerService:
         if terminal_status is None:
             return None
         error_code = "" if terminal_status == "done" else f"SCHEDULED_TASK_{task_status.upper()}"
-        return self.finish(
+        settled = self.finish(
             SchedulerRunClaim(selected, "", run),
             status=terminal_status,
             response=str(run.get("response") or ""),
@@ -642,6 +685,12 @@ class SchedulerService:
             transcript_delivered=run.get("transcript_delivered") is True,
             _writer=lambda result: self.repository.finish_waiting_run(selected, result, expected_waiting=run),
         )
+
+        # 执行树可能先于取消链接终结；补齐最后一条边，仍由原 TaskLink + SQL 整树 CAS 决定是否可关。
+        if (settled is not None and (run.get("cancel_requested_at") or run.get("dispatch_retired"))
+                and self.task_run_closeout is not None):
+            self.task_run_closeout(selected)
+        return settled
 
     # LLM: Gateway restart and missed lifecycle notifications converge by scanning only scheduler
     # rows already typed as waiting, then applying the same exact-task reconciliation as live wakes.

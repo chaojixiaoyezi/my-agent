@@ -414,6 +414,8 @@ def _short_cause(run, facts, limit, *, uncertain=False) -> str:
     raw = (facts.get('step_error_message') or _outcome(run).get('error_line')
            or (run.get('error_message') if not uncertain or run.get('tool') else ''))
     message = ' '.join(str(raw or '').split())[:limit].rstrip('。. ')
+    if message and run.get("failure_stage") == "dispatch" and not run.get("started_at"):
+        return message  # 原因码留在历史，未开工的通知只展示宿主写入的说明。
     return f"{code}：{message}" if message else code
 
 
