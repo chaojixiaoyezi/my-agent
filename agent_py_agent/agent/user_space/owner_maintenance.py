@@ -500,6 +500,10 @@ def owner_retention_maintenance_at(
         return current
     retry_at = _partial_retry_at(marker, last_attempt)
     partial_at = _partial_continuation_at(marker, current, retry_at, pin_held=pin_held)
+    if partial_at is not None and _only_source_recheck(marker):
+        from ..conversation.usage_sources import UsageSourcePaths
+
+        partial_at = UsageSourcePaths.owner_retry_at(home, current)
     if partial_at is not None and partial_at <= current:
         return current
     # 新出现的配额欠账可以独立到期。已经尝试且停滞的配额欠账沿同一退避，避免锁忙时绕过它。
@@ -650,8 +654,29 @@ def _partial_continuation_at(
     return retry_at if retry_at is not None else current
 
 
+def _only_source_recheck(marker: dict[str, Any]) -> bool:
+    """只有来源复核预约在等，才用短时隙代替停滞退避；不能替其它通道解锁。"""
+    storage = marker.get('storage_maintenance')
+    reports = storage.get('lane_reports') if isinstance(storage, dict) else None
+    receipt = reports.get('usage_sources') if isinstance(reports, dict) else None
+    if (not isinstance(receipt, dict) or receipt.get('deferred_reason') != 'source_recheck_paced'
+            or receipt.get('complete') is not False or receipt.get('items') != 0 or receipt.get('bytes') != 0
+            or receipt.get('errors') or storage.get('errors') or storage.get('deferred_reason')):
+        return False
+    # 禁用的 global_indexes 留在 pending_kinds，但没有本拍领域回执，也不单独触发续作。
+    pending = storage.get('pending_kinds')
+    if pending != ['usage_sources'] and ('global_indexes' in reports or pending not in (
+            ['usage_sources', 'global_indexes'], ['global_indexes', 'usage_sources'])):
+        return False
+    return (not marker.get('retention_scan_partial')
+            and not storage.get('capacity_maintenance_deferred') and not storage.get('capacity_source_cursor')
+            and not (storage.get('candidate_read_index') or {}).get('pending')
+            and not any((marker.get(key) or {}).get('partial') for key in
+                        ('derived_records_pruned', 'local_store_events_maintenance')))
+
+
 def _partial_retry_at(marker: dict[str, Any], last_attempt: float) -> float | None:
-    if marker.get('maintenance_partial_stalled') is not True:
+    if marker.get('maintenance_partial_stalled') is not True or _only_source_recheck(marker):
         return None
     partial_attempt = _timestamp(marker.get('maintenance_partial_attempt_at'))
     return max(last_attempt, partial_attempt) + _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
@@ -705,7 +730,8 @@ def _record_partial_progress(retention, payload, previous, current, *, opaque_pr
     advanced = opaque_progress or index.get('advance_status') == CandidateIndexAdvance.ADVANCED
     payload['maintenance_partial_progress'] = progress
     payload['maintenance_partial_stalled'] = (not advanced and bool(progress)
-                                               and progress == previous.get('maintenance_partial_progress'))
+                                               and progress == previous.get('maintenance_partial_progress')
+                                               and not _only_source_recheck(payload))
     payload['maintenance_partial_attempt_at'] = current
 
 

@@ -23,6 +23,7 @@ from ..common import nofollow_fs
 from ..common.json_io import locked_json_path, write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_file_beneath
 from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
+from ..path_access_policy import owner_home_containing
 from .observation_index import _identity, _stat_identity
 from .projection_sqlite import close_failed_factory, readonly_rows
 from .session_list_index import _projection_ddl_current, _remember_projection_ddl
@@ -43,6 +44,9 @@ class UsageIntent:
 @dataclass(slots=True)
 class _Visit:
     due: float | None = None
+    retry_at: float = 0.0
+    owner_retry_at: float = 0.0
+    valid: bool = True
 
 
 class UsageSourcePaths:
@@ -50,33 +54,102 @@ class UsageSourcePaths:
 
     lock = threading.Lock()
     _visits: OrderedDict[Path, _Visit] = OrderedDict()
+    _anchors: OrderedDict[Path, Path] = OrderedDict()
+    _observations: OrderedDict[tuple[Path, str], tuple[_Visit, object]] = OrderedDict()
     # 每个 owner 两个入口；淘汰或重启后仍走原有界冷发现。
     _limit = 32_768
     _safety_seconds = 300.0
     _next_safety = 0.0
+    _next_slot = 0.0
     _spacing = 0.25
+    _max_delay = 60.0
 
     @classmethod
     def reset_after_fork(cls) -> None:
         cls.lock = threading.Lock()
         cls._visits = OrderedDict()
+        cls._anchors = OrderedDict()
+        cls._observations = OrderedDict()
         cls._next_safety = 0.0
+        cls._next_slot = 0.0
+
+    @classmethod
+    def _key(cls, path: Path) -> Path:
+        # 调度键只解析已知布局的宿主根。受管子目录仍由原 nofollow 入口核验，不用键做 I/O。
+        absolute = Path(os.path.abspath(path))
+        parts = absolute.parts
+        for pos in range(len(parts) - 3, 0, -1):
+            if parts[pos] != 'owners':
+                continue
+            anchor = Path(*parts[:pos])
+            with cls.lock:
+                resolved = cls._anchors.get(anchor)
+            if resolved is None:
+                if owner_home_containing(absolute, anchor) is None:
+                    continue
+                try:
+                    resolved = anchor.resolve(strict=False)
+                except (OSError, RuntimeError):
+                    return absolute
+                with cls.lock:
+                    resolved = cls._anchors.setdefault(anchor, resolved)
+                    if len(cls._anchors) > cls._limit:
+                        cls._anchors.popitem(last=False)
+            return absolute if resolved == anchor else resolved.joinpath(*parts[pos:])
+        return absolute
 
     @classmethod
     def dirty(cls, directory: Path) -> None:
         # 直接目录位于 owner/conversations，工作区目录位于 workspaces/<name>/conversations。
         # 发表后才失效。并发扫描即使随后完成，也不能给已移除的入口补回旧结果。
-        base = directory.absolute().parent.parent
+        base = cls._key(directory).parent.parent
         with cls.lock:
-            cls._visits.pop(base, None)
-            cls._visits.pop(base.parent, None)
+            for key in (base, base.parent):
+                visit = cls._visits.pop(key, None)
+                if visit is not None:
+                    visit.valid = False
 
     @classmethod
-    def visit(cls, owner: Path, workspaces: Path, *, continuing: bool, now: float) -> tuple[_Visit | None, str | None]:
-        keys = owner.absolute(), workspaces.absolute()
+    def observed(cls, directory: Path, kind: str, value: object) -> None:
+        # 只消费读写路径已取得的事实，空闲拍不另探库或逐个工作区复核。
+        path = cls._key(directory)
+        base = path.parent.parent
+        key = path, kind
+        with cls.lock:
+            visit = cls._visits.get(base) or cls._visits.get(base.parent)
+            if visit is None or not visit.valid:
+                return
+            previous = cls._observations.get(key)
+            if previous is not None and previous[0] is visit:
+                if previous[1] != value:
+                    visit.valid = False
+            elif visit.due is not None or value is None:
+                # 旧一轮没有该目录的证据，不能用新观察替它背书。
+                visit.valid = False
+            else:
+                cls._observations[key] = visit, value
+                cls._observations.move_to_end(key)
+                if len(cls._observations) > 2 * cls._limit:
+                    _, (expired, _) = cls._observations.popitem(last=False)
+                    expired.valid = False
+
+    @classmethod
+    def owner_retry_at(cls, owner: Path, current: float) -> float:
+        # 只有存活的本进程预约才能推迟维护。重启、通知或时钟回拨时交还正常续作。
+        key = cls._key(owner)
+        with cls.lock:
+            visit = cls._visits.get(key)
+            if visit is not None and visit.valid and current < visit.owner_retry_at <= current + cls._max_delay:
+                return visit.owner_retry_at
+            return current
+
+    @classmethod
+    def visit(cls, owner: Path, workspaces: Path, *, continuing: bool, now: float,
+              requested_at: float = 0.0) -> tuple[_Visit | None, str | None]:
+        keys = cls._key(owner), cls._key(workspaces)
         with cls.lock:
             current = cls._visits.get(keys[0])
-            if current is not cls._visits.get(keys[1]):
+            if current is None or not current.valid or current is not cls._visits.get(keys[1]):
                 current = None
             if continuing:
                 # 续片若丢失开头的观察（重启、淘汰或已有新写者），只续原游标，不缓存为新一轮完成。
@@ -84,7 +157,14 @@ class UsageSourcePaths:
             if current is not None and current.due is not None:
                 if now < current.due:
                     return None, "settled"
+                if now < current.retry_at:
+                    return None, "paced"
                 if now < cls._next_safety:
+                    # 同批到期者各领一次复核时隙，不让每个 owner 在每拍争第一个位置。
+                    # 迟到时仍服从实际开工间隔；失效/弃用的预约至多影响一分钟。
+                    current.retry_at = min(max(cls._next_safety, cls._next_slot), now + cls._max_delay)
+                    current.owner_retry_at = requested_at + (current.retry_at - now)
+                    cls._next_slot = current.retry_at + cls._spacing
                     return None, "paced"
                 cls._next_safety = now + cls._spacing
             visit = _Visit()
@@ -178,11 +258,27 @@ class UsageSourceIndex:
         self._name_limit = None
 
     def stamps(self):
-        pending = _stamp(self.pending_directory)
-        return _text((_stamp(self.directory), _stamp(self.directory / 'archive'), pending[:2] if pending else None))
+        try:
+            pending = _stamp(self.pending_directory)
+            stamp = _text((_stamp(self.directory), _stamp(self.directory / 'archive'), pending[:2] if pending else None))
+        except (OSError, ValueError):
+            UsageSourcePaths.dirty(self.directory)
+            raise
+        UsageSourcePaths.observed(self.directory, 'stamp', stamp)
+        return stamp
+
+    def _database_identity(self):
+        try:
+            identity = _identity(self.path)
+        except (OSError, ValueError):
+            UsageSourcePaths.dirty(self.directory)
+            raise
+        UsageSourcePaths.observed(self.directory, 'database', identity[:2] if identity else None)
+        return identity
 
     def _projection_rebuild_proof(self):
         """EX重建只允许绑定仍存在的canonical来源；新投影仍须prepare，不能把丢源变空完整。"""
+        UsageSourcePaths.dirty(self.directory)
         directory = _stamp(self.directory)
         if directory is None:
             return None
@@ -206,6 +302,7 @@ class UsageSourceIndex:
                 key = (str(self.path), info.st_dev, info.st_ino, 'usage_sources')
             except OSError:
                 key = None
+            UsageSourcePaths.observed(self.directory, 'database', key[1:3] if key else None)
             if not _projection_ddl_current(key, conn.execute('PRAGMA schema_version').fetchone()[0]):
                 conn.execute('BEGIN IMMEDIATE')
                 conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
@@ -232,7 +329,7 @@ class UsageSourceIndex:
             if not self.path.exists():
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
                 os.close(fd)
-            _identity(self.path)
+            self._database_identity()
             # S3-11a：事务在借用处开启、工厂超时固定，物理连接可跨线程停放复用。
             with scoped_connection(self.path, False, self._open, rebuild_projection=self._projection_rebuild_proof,
                                    admission_wait_seconds=0.0, shared="usage_sources.write") as conn:
@@ -298,7 +395,7 @@ class UsageSourceIndex:
     @contextmanager
     def read_connection(self):
         pending_stamp = _stamp(self.pending_directory)
-        before = _identity(self.path)
+        before = self._database_identity()
         if before is None:
             raise ValueError('usage source index unavailable; coverage=unknown')
 
@@ -309,7 +406,7 @@ class UsageSourceIndex:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')
             try:
-                current = _identity(self.path)
+                current = self._database_identity()
                 if current is None or current[:2] != before[:2]:
                     raise ValueError('usage source index changed; coverage=unknown')
                 yield conn
@@ -329,8 +426,10 @@ class UsageSourceIndex:
         conn.execute('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
 
     def require_complete(self, conn, generation=None):
-        if (self._get(conn, 'complete') != '1' or self._get(conn, 'stamp') != self.stamps()
-                or (generation is not None and self._get(conn, 'generation', '0') != generation)
+        if self._get(conn, 'complete') != '1' or self._get(conn, 'stamp') != self.stamps():
+            UsageSourcePaths.dirty(self.directory)
+            raise ValueError('usage source index incomplete; coverage=unknown')
+        if ((generation is not None and self._get(conn, 'generation', '0') != generation)
                 or conn.execute('SELECT 1 FROM sources WHERE complete=0 LIMIT 1').fetchone() is not None
                 or self._pending_one() is not None):
             raise ValueError('usage source index incomplete; coverage=unknown')

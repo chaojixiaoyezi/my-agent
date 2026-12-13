@@ -52,7 +52,7 @@ def maintain_usage_sources_lane(request: StorageLaneRequest) -> dict:
     owner = Path(request.home.owner_home_dir)
     workspace_parts = Path(request.home.owner_workspace_dir).relative_to(owner).parts + ('runtime', 'workspaces')
     visit, state = UsageSourcePaths.visit(owner, owner.joinpath(*workspace_parts),
-                                         continuing=bool(cursor), now=monotonic())
+                                         continuing=bool(cursor), now=monotonic(), requested_at=request.now)
     if state == 'settled':
         return {**result, 'cursor': dict(request.cursor), 'complete': True}
     if state == 'paced':
