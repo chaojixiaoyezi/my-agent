@@ -81,11 +81,12 @@ _PROCESS_APPENDS = OrderedDict()
 
 _PENDING_DIRTY = OrderedDict()
 _pending_dirty_sequence = 0
+_pending_schedule_epoch = 0
 
 
 def note_pending_projection_dirty(home, domain, reference=""):
     """canonical 写者只登记常驻内存提示；久未消费的提示由分片核对补偿。"""
-    global _pending_dirty_sequence
+    global _pending_dirty_sequence, _pending_schedule_epoch
     key = (str(Path(home).absolute()), domain)
     with _PROCESS_MEMO_LOCK:
         refs = _PENDING_DIRTY.setdefault(key, {})
@@ -96,7 +97,17 @@ def note_pending_projection_dirty(home, domain, reference=""):
         _pending_dirty_sequence += 1
         refs[reference] = (os.getpid(), _pending_dirty_sequence)
         while len(_PENDING_DIRTY) > _MAX_MEMO_ENTRIES:
-            _PENDING_DIRTY.popitem(last=False)
+            discarded, _ = _PENDING_DIRTY.popitem(last=False)
+            if discarded[1] == "schedule":
+                _pending_schedule_epoch += 1
+
+
+def pending_schedule_stamp(root):
+    """提示被淘汰后，“无提示”不能与更早的空白观察相等。"""
+    key = (str(Path(root).absolute()), "schedule")
+    with _PROCESS_MEMO_LOCK:
+        refs = _PENDING_DIRTY.get(key)
+        return os.getpid(), _pending_schedule_epoch, max(refs.values()) if refs else None
 
 
 def pending_projection_changes(home, domain):
@@ -105,6 +116,7 @@ def pending_projection_changes(home, domain):
 
 
 def acknowledge_pending_projection_changes(home, domain, observed):
+    global _pending_schedule_epoch
     key = (str(Path(home).absolute()), domain)
     with _PROCESS_MEMO_LOCK:
         refs = _PENDING_DIRTY.get(key)
@@ -113,6 +125,8 @@ def acknowledge_pending_projection_changes(home, domain, observed):
         for reference, token in observed.items():
             if refs.get(reference) is token:
                 del refs[reference]
+                if domain == "schedule":
+                    _pending_schedule_epoch += 1
         if not refs:
             del _PENDING_DIRTY[key]
 
@@ -926,8 +940,7 @@ class OwnerReadIndex:
             raise OwnerReadUnavailable({"status": status, "reason": reason}) from error
 
     def _pending_meta(self, connection, key):
-        table = ("ori_wake_pending" if key == "wake_coverage" or key.startswith("wake_schedule:")
-                 else "ori_pending_approvals")
+        table = "ori_wake_pending" if key == "wake_coverage" else "ori_pending_approvals"
         table_facts = connection.execute(
             "SELECT m.value FROM ori_meta m JOIN sqlite_master t ON t.name=? AND t.type='table' WHERE m.key=?",
             (table, "domain_generation:" + table),
@@ -971,26 +984,6 @@ class OwnerReadIndex:
         except (_Issue, sqlite3.Error, OSError):
             return None
 
-    def pending_schedule_summary(self, key, *, deadline=None):
-        try:
-            with self._database(deadline=deadline) as connection:
-                connection.execute("BEGIN")
-                receipt = self._pending_meta(connection, key)
-                if not isinstance(receipt, dict) or not receipt["complete"]:
-                    return receipt, False, None
-                initial = (self._owner_id, receipt["generation"])
-                signal = connection.execute(
-                    "SELECT 1 FROM ori_wake_pending WHERE owner_id=? AND generation=? AND kind='signal' LIMIT 1",
-                    initial,
-                ).fetchone()
-                due = connection.execute(
-                    "SELECT next_due_at FROM ori_wake_pending WHERE owner_id=? AND generation=? "
-                    "AND kind='progress' ORDER BY next_due_at LIMIT 1", initial,
-                ).fetchone()
-                return receipt, signal is not None, due[0] if due is not None else None
-        except (_Issue, sqlite3.Error, OSError, ValueError, KeyError):
-            return None, False, None
-
     def pending_approval_page(self, key, *, after="", limit=1, operation_id="", root_id=None):
         """用同一读事务绑定原审批页和它的覆盖收据。"""
         try:
@@ -1023,8 +1016,8 @@ class OwnerReadIndex:
         except (_Issue, sqlite3.Error, OSError, ValueError, KeyError):
             return None, []
 
-    def write_pending_wakes(self, expected, receipt, references, rows, *, key="wake_coverage"):
-        return self._write_pending_projection(key, expected, receipt, references, rows)
+    def write_pending_wakes(self, expected, receipt, references, rows):
+        return self._write_pending_projection("wake_coverage", expected, receipt, references, rows)
 
     def write_pending_approvals(self, key, expected, receipt, *, rows=()):
         return self._write_pending_projection(key, expected, receipt, (), rows)
@@ -1041,8 +1034,8 @@ class OwnerReadIndex:
                 _ensure_keyed_table(connection, "ori_pending_approvals")
                 if self._pending_meta(connection, key) != expected:
                     return False
-                if key == "wake_coverage" or key.startswith("wake_schedule:"):
-                    self._write_pending_wakes(connection, key, receipt, references, rows)
+                if key == "wake_coverage":
+                    self._write_pending_wakes(connection, receipt, references, rows)
                     table = "ori_wake_pending"
                 else:
                     self._write_pending_approvals(connection, key, receipt, rows)
@@ -1060,16 +1053,12 @@ class OwnerReadIndex:
         except (_Issue, sqlite3.Error, OSError, ValueError):
             return False
 
-    def _write_pending_wakes(self, connection, key, receipt, references, rows):
+    def _write_pending_wakes(self, connection, receipt, references, rows):
         connection.execute(
             "CREATE INDEX IF NOT EXISTS ori_wake_pending_due ON ori_wake_pending(owner_id,kind,next_due_at)"
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS ori_wake_pending_source ON ori_wake_pending(owner_id,source_ref)"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS ori_wake_pending_schedule "
-            "ON ori_wake_pending(owner_id,generation,kind,next_due_at)"
         )
         connection.executemany(
             "DELETE FROM ori_wake_pending WHERE owner_id=? AND source_ref=?",
@@ -1081,17 +1070,10 @@ class OwnerReadIndex:
         )
         if receipt["complete"]:
             # 同一代补写过的当前事实保留；被移除的旧来源在整轮完成时卸下。
-            if key == "wake_coverage":
-                connection.execute(
-                    "DELETE FROM ori_wake_pending WHERE owner_id=? AND kind='subagent' AND generation<>?",
-                    (self._owner_id, receipt["generation"]),
-                )
-            else:
-                prefix = key + ":"
-                connection.execute(
-                    "DELETE FROM ori_wake_pending WHERE owner_id=? AND source_ref>=? AND source_ref<? AND generation<>?",
-                    (self._owner_id, prefix, key + ";", receipt["generation"]),
-                )
+            connection.execute(
+                "DELETE FROM ori_wake_pending WHERE owner_id=? AND kind='subagent' AND generation<>?",
+                (self._owner_id, receipt["generation"]),
+            )
 
     def _write_pending_approvals(self, connection, key, receipt, rows):
         connection.execute(

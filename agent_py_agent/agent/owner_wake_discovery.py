@@ -57,7 +57,6 @@ from .common.json_io import check_io_deadline
 from .common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
-    read_text_beneath,
     write_bytes_atomic_beneath,
 )
 from .contracts.optimization_contracts import StoreSchemaNewerError
@@ -76,6 +75,7 @@ from .local_storage.owner_read_index import (
     OwnerReadIndex,
     acknowledge_pending_projection_changes,
     pending_projection_changes,
+    pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
 from .runtime_db.current_obligations import _RUN_OPEN
@@ -1342,7 +1342,7 @@ def _retirement_conversation_present(home, root, read, now):
     for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",)):
         read.stamp(root.joinpath(*parts), directory=True)
     complete, signals, due = owner_wake_schedule(
-        home, _pending_owner_id(home), root, advance=False, deadline=read.deadline,
+        home, _pending_owner_id(home), root, advance=False, planner_deadline=read.deadline,
     )
     if complete:
         if signals or (due is not None and due <= now):
@@ -2306,7 +2306,7 @@ def _repair_subagent_wake_page(owner_home, index, stamp, receipt, changes, now, 
     return verified != next_receipt or pending or bool(pending_projection_changes(owner_home, "wake"))
 
 
-# 规划线程只需是否有信号和最近期限。分页中间态不是空闲证明；本机提示仍留给持久索引确认。
+# 规划线程只需是否有信号和最近期限。规划、冷发现和退役共用完整证据，分页中间态不是空闲证明。
 @dataclass(frozen=True)
 class _PlannerSchedule:
     stamp: tuple
@@ -2320,40 +2320,55 @@ class _PlannerSchedule:
 _PLANNER_SCHEDULES: OrderedDict[tuple, _PlannerSchedule] = OrderedDict()
 
 
-def _schedule_row(source, value):
-    if source[-1] == "progress_policies":
-        policy = ProgressPolicy.from_dict(value)
-        if policy.enabled:
-            due = float(policy.next_due_at)
-            if not math.isfinite(due):
-                raise ValueError("invalid progress deadline")
-            return policy.thread_id, "progress", due
-    else:
+def _schedule_source_stamp(home, part):
+    # 叶目录尚未创建也要逐段核实；只有已验证前缀后的缺失才是空来源。
+    try:
+        descriptor = open_directory_beneath(home, part, require_dir_fd=True)
+    except FileNotFoundError:
+        return None
+    try:
+        return _directory_metadata(os.fstat(descriptor))
+    finally:
+        os.close(descriptor)
+
+
+def _schedule_evidence(home, root, parts):
+    directories = tuple(_schedule_source_stamp(home, part) for part in parts)
+    return directories, pending_schedule_stamp(root)
+
+
+def _schedule_row(part, value, pending, due):
+    if part[-1] != "progress_policies":
         signal = WakeSignal.from_dict(value)
-        if signal.status == "pending":
-            return signal.thread_id, "signal", None
-    return None
+        return pending or signal.status == "pending", due
+    policy = ProgressPolicy.from_dict(value)
+    if not policy.enabled:
+        return pending, due
+    moment = float(policy.next_due_at)
+    if not math.isfinite(moment):
+        raise ValueError("invalid progress deadline")
+    return pending, min(due, moment) if due is not None else moment
 
 
-def _planner_schedule(home, owner_id, root, parts, deadline):
-    def evidence():
-        # 写者序号在进程内单调增加。文件按原子替换发布，目录代次另覆盖进程外变化。
-        dirty = pending_projection_changes(root, "schedule")
-        return (tuple(_pending_source_stamp(home.joinpath(*part)) for part in parts),
-                max(dirty.values(), default=None))
-
-    key = (home.absolute(), owner_id, root.absolute())
-    stamp = evidence()
+def _planner_schedule(key, home, root, parts, deadline, advance):
+    if time.monotonic() >= deadline:
+        return False, False, None
+    stamp = _schedule_evidence(home, root, parts)
     now = time.monotonic()
     with _OWNER_FACT_LOCK:
-        memo = _PLANNER_SCHEDULES.get(key)
-        if memo is not None:
+        previous = _PLANNER_SCHEDULES.get(key)
+        if previous is not None and (previous.stamp != stamp or now >= previous.expires):
+            del _PLANNER_SCHEDULES[key]
+            previous = None
+        if previous is not None:
             _PLANNER_SCHEDULES.move_to_end(key)
-    if memo is None or memo.stamp != stamp or now >= memo.expires:
-        memo = _PlannerSchedule(stamp, now + _HISTORY_REVERIFY_SECONDS)
-    elif memo.source == len(parts):
-        return True, memo.pending, memo.due
+            if previous.source == len(parts):
+                return True, previous.pending, previous.due
+    if not advance:
+        # 冷发现和退役只复用热快照；缺证时各自已有带预算和游标的权威读取。
+        return False, False, None
 
+    memo = previous or _PlannerSchedule(stamp, now + _HISTORY_REVERIFY_SECONDS)
     source, page, pending, due = memo.source, memo.page, memo.pending, memo.due
     while source < len(parts) and time.monotonic() < deadline:
         part = parts[source]
@@ -2364,19 +2379,21 @@ def _planner_schedule(home, owner_id, root, parts, deadline):
                     page = {**page, "pending": page["pending"][index:]}
                     break
                 if not name.startswith(".") and name.endswith(".json"):
-                    row = _schedule_row(part, _wake_source_json(home.joinpath(*part, name), home))
-                    if row and row[1] == "signal":
-                        pending = True
-                    elif row:
-                        due = min(due, row[2]) if due is not None else row[2]
+                    value = _wake_source_json(home.joinpath(*part, name), home)
+                    pending, due = _schedule_row(part, value, pending, due)
             else:
                 page = {**page, "pending": []}
             if page["pending"] or not page["eof"]:
                 break
         source, page = source + 1, {}
-    if stamp != evidence():
-        return False, False, None
+    verified = stamp == _schedule_evidence(home, root, parts)
     with _OWNER_FACT_LOCK:
+        # 读期间被刷新或失效时不能用旧页覆盖新证据。
+        if _PLANNER_SCHEDULES.get(key) is not previous:
+            return False, False, None
+        if not verified:
+            _PLANNER_SCHEDULES.pop(key, None)
+            return False, False, None
         _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due)
         _PLANNER_SCHEDULES.move_to_end(key)
         if len(_PLANNER_SCHEDULES) > _FACT_MAX_ENTRY_COUNT:
@@ -2384,67 +2401,23 @@ def _planner_schedule(home, owner_id, root, parts, deadline):
     return (True, pending, due) if source == len(parts) else (False, False, None)
 
 
-def owner_wake_schedule(owner_home, owner_id, store_root, planner_deadline=None, *, advance=True, deadline=None):
+def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=None, advance=True):
     """仅以覆盖完整的会话队列缩短规划；原消费入口继续验证信号资格。"""
     owner_home, store_root = Path(owner_home), Path(store_root)
+    key = (owner_home.absolute(), owner_id, store_root.absolute())
     sources = (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
     try:
         relative = store_root.relative_to(owner_home)
         if ".." in relative.parts:
             return False, False, None
         parts = tuple(relative.parts + source for source in sources)
-        if planner_deadline is not None:
-            return _planner_schedule(owner_home, owner_id, store_root, parts, planner_deadline)
-        index = OwnerReadIndex(owner_home, owner_id=owner_id)
-        key = "wake_schedule:" + hashlib.sha256(str(relative).encode()).hexdigest()
-        stamp = [_pending_source_stamp(owner_home.joinpath(*source)) for source in parts]
-        old, pending, due = index.pending_schedule_summary(key, deadline=deadline)
-        now = time.time()
-        changes = pending_projection_changes(store_root, "schedule")
-        if old and old["complete"] and old["stamp"] == stamp and now < old["next_repair_at"] and not changes:
-            return True, pending, due
-        if not advance:
-            return False, False, None
-        resume = old and not old["complete"] and old["stamp"] == stamp and not changes
-        receipt = dict(old) if resume else {
-            "generation": secrets.token_hex(16), "stamp": stamp, "cursor": {}, "source": 0,
-            "coverage": "partial", "complete": False, "rebuilt_at": 0.0,
-        }
-        return _repair_owner_schedule(owner_home, index, key, parts, old, receipt, now, store_root, changes)
-    except (AttributeError, OSError, ValueError, TypeError, KeyError):
+        if planner_deadline is None:
+            planner_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+        return _planner_schedule(key, owner_home, store_root, parts, planner_deadline, advance)
+    except (AttributeError, OSError, ValueError, TypeError, KeyError, OverflowError):
+        with _OWNER_FACT_LOCK:
+            _PLANNER_SCHEDULES.pop(key, None)
         return False, False, None
-
-
-def _repair_owner_schedule(home, index, key, parts, old, receipt, now, store_root, changes):
-    references, rows = [], []
-    remaining = _SUBAGENT_SCAN_MAX_DIRS
-    while receipt["source"] < len(parts) and remaining > 0:
-        source = parts[receipt["source"]]
-        names, cursor, complete = directory_page(home, source, receipt["cursor"], remaining, require_dir_fd=False)
-        for name in names:
-            if not name.startswith(".") and name.endswith(".json"):
-                ref = key + ":" + "/".join((*source, name))
-                references.append(ref)
-                value = json.loads(read_text_beneath(home, (*source, name)))
-                row = _schedule_row(source, value)
-                if row:
-                    rows.append((*row, ref))
-        remaining -= cursor.get("last_scanned", len(names))
-        receipt["cursor"] = {} if complete else cursor
-        if not complete:
-            break
-        receipt["source"] += 1
-    if receipt["stamp"] != [_pending_source_stamp(home.joinpath(*source)) for source in parts]:
-        return False, False, None
-    if receipt["source"] == len(parts):
-        receipt.update(coverage="complete", complete=True, rebuilt_at=now, next_repair_at=now + _HISTORY_REVERIFY_SECONDS)
-    if index.write_pending_wakes(old, receipt, references, rows, key=key):
-        acknowledge_pending_projection_changes(store_root, "schedule", changes)
-        if receipt["complete"] and not pending_projection_changes(store_root, "schedule"):
-            verified, pending, due = index.pending_schedule_summary(key)
-            if verified == receipt:
-                return True, pending, due
-    return False, False, None
 
 
 # LLM: 用同锁观察回调把正事实绑定分页游标；读取错误不伪造穷尽，不再在发现层单独聚合或淘汰正事实。

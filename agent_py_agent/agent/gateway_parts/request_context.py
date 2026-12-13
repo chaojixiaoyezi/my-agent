@@ -173,13 +173,26 @@ def _processing_lane(entry):
         if cached is not None and cached[0] == stamp:
             _ADMITTED_LANES.move_to_end(path)
             return cached[1]
-    report = read_json_file_report(path, context="gateway.s11.admitted_request", blocking=False)
-    if report.lock_busy:
-        # processing 写者原子发布。只读提示不等文件锁，后续持久领取仍须独立核验。
+    for _ in range(2):
+        report = read_json_file_report(path, context="gateway.s11.admitted_request", blocking=False)
+        if report.lock_busy:
+            # processing 写者原子发布。只读提示不等文件锁，后续持久领取仍须独立核验。
+            report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
+        current = path.lstat()
+        if not stat.S_ISREG(current.st_mode):
+            return ()
+        observed = _processing_stamp(current)
+        if observed == stamp:
+            if report.load_error or not report.payload:
+                return ()
+            lane = _admitted_lane(report.payload, path.stem)
+            break
+        # DirEntry 会记住第一次 stat；普通更新改用刚核实的版本重读，不复用旧提示。
+        stamp = observed
+    else:
+        # 连续更新时仅取一次当前原子快照作让行提示，不把它绑定到未经核实的版本。
         report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
-    if report.load_error or not report.payload or _processing_stamp(path.lstat()) != stamp:
-        return ()
-    lane = _admitted_lane(report.payload, path.stem)
+        return () if report.load_error or not report.payload else _admitted_lane(report.payload, path.stem)
     with _HISTORY_REPAIR_LOCK:
         _ADMITTED_LANES[path] = stamp, lane
         _ADMITTED_LANES.move_to_end(path)
