@@ -260,3 +260,162 @@ def test_default_backlog_requires_prior_occupancy_and_immediate_start(tmp_path, 
         repo.finish_run(run["run_id"], claimed["claim_id"], SchedulerRunFinish(status="done", now=now + duration))
         now += duration + gap
     assert len(_pickup_notices(repo.get_job(job["job_id"]))) == expected
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_transient_effect_read_after_stop_keeps_the_shared_window(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation import task_resources
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+    from agent_py_agent.tests.test_scheduler_stall_watchdog import _advance, _park_manual, _terminal
+
+    agent, repo, anchor = _case(tmp_path, owner)
+    # 固定另一个 600 秒监控跨期后立即占队，而不依赖本机时钟恰好落在宽限前半段。
+    at = anchor["next_run_at"] + 600
+    jobs = [repo.create_job(SchedulerJobCreateRequest(
+        name=f"手动合成巡检{i}", prompt="检查", thread_id=anchor["thread_id"], creator=anchor["creator"],
+        schedule=_every(at + 86400, 3600), now=at - 60))[0] for i in range(3)]
+    runs = [_park_manual(agent, job, at) for job in jobs]
+    queued, = _job_runs(repo, anchor["job_id"])
+    assert queued["scheduled_for"] == at
+    last = runs[-1]["run_id"]
+    supervisor = agent.scheduler_service.round_supervision
+    observe, stop = supervisor.observe, agent.scheduler_service.cancellation_handler
+    runtime = task_resources.round_runtime_facts
+    deferred, cancelled, reads = [], [], []
+
+    def busy(row):
+        if row["run_id"] == last and "cursor" in row["watchdog"] and len(deferred) < 2:
+            deferred.append(True)
+            raise BlockingIOError("busy")
+        return observe(row)
+
+    def cancel(row):
+        cancelled.append((row["run_id"], row["claim_epoch"], row["definition_generation"]))
+        return stop(row)
+
+    def facts(host, row, children):
+        if row["run_id"] == last and row.get("cancel_requested_at"):
+            reads.append((row["cancel_requested_at"] - at, row["claim_epoch"], row["definition_generation"]))
+            if len(reads) == 1:
+                raise ProjectionReadUnavailableError("busy", reason="projection_generation_changed", retryable=True)
+        return runtime(host, row, children)
+
+    monkeypatch.setattr(supervisor, "observe", busy)
+    monkeypatch.setattr(agent.scheduler_service, "cancellation_handler", cancel)
+    monkeypatch.setattr(task_resources, "round_runtime_facts", facts)
+    _advance(agent, at + 4000, ticks=6)
+    terminals = [_terminal(repo, run) for run in runs]
+    assert all(row["error_code"] == "SCHEDULER_OUTPUT_STALLED" for row in terminals)
+    assert [row["ended_at"] - at for row in terminals] == [4305, 4305, 4915]
+    assert reads == [(4915, runs[-1]["claim_epoch"], runs[-1]["definition_generation"])] * 2
+    assert sorted(cancelled) == sorted((r["run_id"], r["claim_epoch"], r["definition_generation"]) for r in runs)
+    assert not any(_job_runs(repo, job["job_id"]) for job in jobs)
+    assert not agent.delivery_service.sent
+
+
+@pytest.mark.parametrize("reason,retryable,attempts", [
+    ("projection_read_deadline", True, 2), ("projection_generation_changed", False, 1),
+    ("projection_file_missing", False, 1),
+])
+def test_unverified_effects_after_stop_never_authorize_makeup(tmp_path, monkeypatch, reason, retryable, attempts):
+    from agent_py_agent.agent.conversation import task_resources
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+    from agent_py_agent.agent.scheduler.watchdog import STALL_WINDOW_SECONDS
+    from agent_py_agent.tests.test_scheduler_stall_watchdog import _park_manual
+
+    agent, repo, job = _case(tmp_path, OWNERS[0])
+    run = _park_manual(agent, job, time.time())
+    due = run["watchdog"]["check_at"]
+    supervisor = agent.scheduler_service.round_supervision
+    supervisor._check(run, due)
+    original = task_resources.round_runtime_facts
+    calls = []
+
+    def unreadable(host, row, children):
+        if row.get("cancel_requested_at"):
+            calls.append(row["run_id"])
+            raise ProjectionReadUnavailableError("unavailable", reason=reason, retryable=retryable)
+        return original(host, row, children)
+
+    monkeypatch.setattr(task_resources, "round_runtime_facts", unreadable)
+    supervisor._check(repo.get_active_run(run["run_id"]), due + STALL_WINDOW_SECONDS)
+    waiting, = _job_runs(repo, job["job_id"])
+    assert waiting["run_id"] == run["run_id"] and waiting["cancel_initiated_by"] == "system"
+    assert waiting["watchdog"]["check_at"] == due + 2 * STALL_WINDOW_SECONDS
+    assert calls == [run["run_id"]] * attempts
+    assert not agent.delivery_service.sent
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_queue_fact_emits_once_after_commit_without_new_clock_fields(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.assets import asset_root_lock_held
+
+    agent, repo, anchor = _case(tmp_path, owner)
+    run, = repo.reserve_due_runs(now=anchor["next_run_at"])
+    due = run["scheduled_for"] + 3 * 600
+    events = []
+    publish = repo.due_index.gateway_pickups
+    write = repo._write_store_unlocked
+
+    def lookup():
+        events.append(("lookup", asset_root_lock_held(repo.root.parent.parent)))
+        return publish()
+
+    def saved(*args, **kwargs):
+        result = write(*args, **kwargs)
+        events.append("committed")
+        return result
+
+    def refused(*args, **kwargs):
+        raise BlockingIOError("not committed")
+
+    window = SimpleNamespace(observe=lambda key, stamp: events.append((key, stamp)))
+    remove = repo.due_index.bind_gateway_pickups(window)
+    monkeypatch.setattr(repo.due_index, "gateway_pickups", lookup)
+    try:
+        monkeypatch.setattr(repo, "_write_store_unlocked", refused)
+        with pytest.raises(BlockingIOError):
+            repo.observe_queued_pickup(run["run_id"], due)
+        assert events == []
+        monkeypatch.setattr(repo, "_write_store_unlocked", saved)
+        assert repo.observe_queued_pickup(run["run_id"], due)
+        assert not repo.observe_queued_pickup(run["run_id"], due + 1)
+        identity = tuple(repo.due_owner[k] for k in ("provider", "kind", "id"))
+        assert events == ["committed", ("lookup", False), (identity, due)]
+        streak = repo.get_job(anchor["job_id"])["attention"]["pickup_delay"]
+        assert streak == {"generation": anchor["definition_generation"], "count": 3, "replacement": None}
+    finally:
+        remove()
+
+
+def test_skip_batch_is_one_owner_observation_without_closeout_registry_work(tmp_path, monkeypatch):
+    repo = _repository(tmp_path)
+    repo.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    jobs = [_create(repo, schedule=_every(seconds=60), name=f"巡检{i}", source_request_id=f"req{i}", grace=5)[0]
+            for i in range(4)]
+    events = []
+    write = repo._write_store_unlocked
+
+    def saved(*args, **kwargs):
+        result = write(*args, **kwargs)
+        events.append("committed")
+        return result
+
+    def window():
+        events.append("lookup")
+        return SimpleNamespace(observe=lambda key, stamp: events.append(stamp))
+
+    monkeypatch.setattr(repo, "_write_store_unlocked", saved)
+    monkeypatch.setattr(repo.due_index, "gateway_pickups", window)
+    assert not repo.reserve_due_runs(now=1006)
+    assert events == ["committed", "lookup", 1006]
+    for job in jobs:
+        streak = repo.get_job(job["job_id"])["attention"]["pickup_delay"]
+        assert set(streak) == {"generation", "count", "replacement"}
+    events.clear()
+    manual = repo.reserve_manual_run(jobs[0]["job_id"], now=1010)
+    claim = repo.claim_run(manual["run_id"], lease_seconds=60, now=1015)
+    repo.mark_run_running(manual["run_id"], claim["claim_id"], now=1015)
+    repo.finish_run(manual["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=1016))
+    assert events == ["committed"] * 4

@@ -122,6 +122,9 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         return remove
 
     def gateway_pickups(self):
+        # 未装配网关的宿主不去争用全局监听器锁；有登记时仍在原锁内选取同库当前代。
+        if not _GATEWAY_PICKUP_WINDOWS:
+            return None
         with _DUE_LISTENER_LOCK:
             return _GATEWAY_PICKUP_WINDOWS.get(str(self.path))
 

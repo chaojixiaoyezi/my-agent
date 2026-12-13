@@ -349,7 +349,10 @@ def record_pickup(job, scheduled_for, now, *, skipped=False, replacement=None, q
         # 漏跑、排队或迟开只证明调度迟到，不足以让人修改监控。
         count = ESCALATION_COUNT if queue_stalled else min(ESCALATION_COUNT, previous + 1)
         attention['pickup_delay'] = {'generation': job.get('definition_generation', 1), 'count': count,
-                                     'replacement': replacement, 'at': now, 'scheduled_for': scheduled_for}
+                                     'replacement': replacement}
+        # 仅迟开的轮次需跨重启与终态核对；跨期合并已有 replacement，排队尚未开工。
+        if not skipped and not queue_stalled:
+            attention['pickup_delay']['scheduled_for'] = scheduled_for
     return {**job, 'attention': attention}
 
 
@@ -384,7 +387,7 @@ def record_interval_overrun(job, run, *, next_due, now, shared_delay):
         count = min(ESCALATION_COUNT, previous + 1)
         since = episode['since'] if previous else started
         attention['pickup_overrun'] = {'generation': generation, 'count': count, 'at': now, 'started_at': started,
-                                       'since': since, 'scheduled_for': run['scheduled_for']}
+                                       'since': since}
         last = attention.get('pickup_prompt_at')
         if (previous < ESCALATION_COUNT == count and
                 (type(last) not in (int, float) or now - last >= PICKUP_COOLDOWN_SECONDS)):
