@@ -264,6 +264,10 @@ def test_ring_overflow_recovers_missed_owner_and_deduplicates(tmp_path, monkeypa
     assert len(changes._ring) == 2
     f.tick(10)
     assert [owner for _, owner in f.calls] == [second, first]
+    assert list(f.loop._watched.values()) == [first] and len(f.loop._ready) == 1
+    f.unresolved.clear()
+    f.tick(70)
+    assert [at for at, owner in f.calls if owner == first] == [10, 70]
     assert not f.loop._watched and not f.loop._ready
 
 
@@ -312,3 +316,50 @@ def test_nonempty_runtime_index_uncertainty_and_provider_wait_stay_armed(tmp_pat
     manager.persistence.run_index.recovery_page = lambda **_: NS(
         run_ids=("synthetic",), pending_ids=(), after="", complete=True)
     assert not sweep.orphan_supervision_idle(agent, report)
+
+
+def test_notice_seen_while_stale_idle_result_still_in_flight(tmp_path, monkeypatch):
+    f = _fixture(tmp_path, monkeypatch)
+    owner = f.owners[0]
+    f.loop._registry.record(owner)
+    done = [False]
+
+    class Deferred(_Executor):
+        def submit(self, callback, *args):
+            future = super().submit(callback, *args)
+            future.done = lambda: done[0]
+            return future
+
+    f.loop._owner_executor = Deferred()
+    f.tick(0)
+    assert len(f.loop._owner_inflight) == 1
+    activity.note_orphan_change(f.agents[owner].home_paths.owner_home_dir)
+    f.tick(1)
+    done[0] = True
+    f.tick(2)
+    f.tick(59)
+    assert owner in f.loop._watched.values() and not f.loop._owner_inflight
+    f.tick(60)
+    assert [at for at, key in f.calls if key == owner] == [60]
+    assert not f.loop._watched and not f.loop._ready
+
+
+def test_cold_pages_do_not_burst_on_continuation(tmp_path, monkeypatch):
+    f = _fixture(tmp_path, monkeypatch)
+    f.tick(0)
+    admissions = []
+
+    def page(_root, *, limit, after_cursor):
+        admissions.append((limit, after_cursor))
+        cursor = ("feishu", "user", "a") if after_cursor is None else None
+        return NS(targets=(), next_cursor=cursor, scanned=0)
+
+    monkeypatch.setattr(loops, "discover_owner_home_page", page)
+    for at in range(7200, 7205):
+        f.tick(at)
+    assert admissions == [(1, None)]
+    f.tick(7205)
+    assert admissions[-1] == (1, ("feishu", "user", "a"))
+    f.tick(7250)
+    f.tick(14399)
+    assert len(admissions) == 2
