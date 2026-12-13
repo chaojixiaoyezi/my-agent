@@ -8,17 +8,19 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import closing
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation import store_io
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.local_storage import shadow_rebuild
+from agent_py_agent.agent.local_storage import cold_segment_engine, shadow_rebuild
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
 from agent_py_agent.agent.runtime_db import operation_index_maintenance, schema, tool_result_blobs
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space import automatic_storage_upgrade as upgrade
-from agent_py_agent.agent.user_space import storage_lane_proof
+from agent_py_agent.agent.user_space import storage_lane_proof, storage_lanes
 from agent_py_agent.agent.user_space import storage_migration as migration
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -30,13 +32,20 @@ from agent_py_agent.cli.models import GatewayRunContext
 
 
 class _Clock:
-    offset = 0
+    """只在指定的车道模块推进时间；真实文件时间、SQLite 和 pytest 的时钟不变。"""
+
+    def __init__(self):
+        self.epoch = time.time()
+        self.offset = 0.0
 
     def monotonic(self):
-        return time.monotonic() + self.offset
+        return self.offset
 
     def time(self):
-        return time.time() + self.offset
+        return self.epoch + self.offset
+
+    def sleep(self, delay):
+        self.offset += delay
 
 
 def _store(path):
@@ -68,13 +77,18 @@ class _Lanes:
         self.prunes = Counter()
         self.domains = Counter()
         budget = migration.storage_migration_slice_budget(config)
+        # 只给建库预热留足真实 I/O 时间；tick 中仍是 75ms / 128 条。
         for owner in self.homes:
             for _ in range(3 * len(migration.DOMAIN_ORDER)):
-                migration.run_storage_migration_slice(owner, **budget)
+                migration.run_storage_migration_slice(owner, **{**budget, "slice_seconds": 30})
+        # 预算的生成与消费必须同钟。日审只改变票据年龄，不能同时触发自然日切桶。
+        for module in (upgrade, storage_lane_proof, gateway_loops, storage_lanes, shadow_rebuild,
+                       operation_index_maintenance, tool_result_blobs, store_io, cold_segment_engine):
+            monkeypatch.setattr(module, "time", self.clock)
+        monkeypatch.setattr(gateway_loops, "datetime", SimpleNamespace(
+            now=lambda tz: datetime.fromtimestamp(self.clock.epoch, tz),
+        ))
         self.restart()
-        monkeypatch.setattr(upgrade, "time", self.clock)
-        monkeypatch.setattr(storage_lane_proof, "time", self.clock)
-        monkeypatch.setattr(gateway_loops, "time", self.clock)
         step = upgrade.AutomaticStorageUpgrade._advance_owner
         original = migration.run_storage_migration_slice
         prune = shadow_rebuild.prune_expired_shadow_backups
@@ -191,14 +205,11 @@ def test_release_version_invalidates_once_and_damaged_proof_recovers(tmp_path, m
 
 def test_backup_deadline_is_independent_of_audit_and_activity(tmp_path, monkeypatch):
     lanes = _Lanes(tmp_path, monkeypatch, owners=9)
-    monkeypatch.setattr(shadow_rebuild, "time", SimpleNamespace(
-        **{**vars(time), "time": lanes.clock.time},
-    ))
     store = lanes.stores[-1]
     backup = store.with_name(store.name + ".bak-1-" + "a" * 32)
     backup.write_bytes(store.read_bytes())
     backup.chmod(0o600)
-    mtime = time.time() - shadow_rebuild.SHADOW_REBUILD_BACKUP_RETENTION_DAYS * 86400 + 400
+    mtime = lanes.clock.time() - shadow_rebuild.SHADOW_REBUILD_BACKUP_RETENTION_DAYS * 86400 + 400
     os.utime(backup, (mtime, mtime))
     lanes.warm()
     lanes.restart()
@@ -271,7 +282,6 @@ def test_far_owner_hint_wakes_both_lanes_and_keeps_view_hint(tmp_path, monkeypat
 
 
 def test_compact_nested_legacy_and_policy_change_reopen_without_early_unlink(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation import store_io
     from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 
     lanes = _Lanes(tmp_path, monkeypatch)
@@ -440,7 +450,7 @@ def test_backup_mutations_resume_pages_before_one_final_verification(tmp_path, m
     def small_pages(db, **kwargs):
         if db == store:
             positions.append(bool(kwargs["cursor"]))
-            kwargs["budget"] = upgrade.StorageLaneBudget(2, None, time.monotonic() + 5)
+            kwargs["budget"] = upgrade.StorageLaneBudget(2, None, lanes.clock.monotonic() + 5)
         return original(db, **kwargs)
 
     monkeypatch.setattr(shadow_rebuild, "prune_expired_shadow_backups", small_pages)
@@ -478,7 +488,7 @@ def test_one_entry_legacy_continuation_reuses_only_unchanged_archive(tmp_path, m
     def one(home, **options):
         if home != owner:
             return original(home, **options)
-        result = original(home, **{**options, "max_entries": 1, "max_ms": 1000})
+        result = original(home, **{**options, "max_entries": 1})
         pages.append((result["packed"], result["complete"]))
         if changed and result["packed"]:
             # 跨片推进前改变另一条收据覆盖的来源。旧归档前缀不能掩盖新输入。
@@ -493,3 +503,52 @@ def test_one_entry_legacy_continuation_reuses_only_unchanged_archive(tmp_path, m
     assert path.is_file()
     lanes.run()
     assert not lanes.domains and len(pages) == 2
+
+
+@pytest.mark.parametrize("arrival", [False, True], ids=["stable", "earlier-shard-arrival"])
+def test_expired_slice_resumes_without_rewalking_unchanged_shards(tmp_path, monkeypatch, arrival):
+    lanes = _Lanes(tmp_path, monkeypatch)
+    owner = lanes.homes[1]
+    payload = b'{"output": "synthetic"}'
+    other = b'{"output": "paged"}'
+    late = owner.joinpath(*tool_result_blobs.legacy_parts(hashlib.sha256(payload).hexdigest()))
+    early = owner.joinpath(*tool_result_blobs.legacy_parts(hashlib.sha256(other).hexdigest()))
+    late.parent.mkdir(parents=True)
+    early.parent.mkdir()
+    lanes.warm()
+    late.write_bytes(payload)
+    marker = late.parent.parent / ".locks"
+    assert not marker.exists()
+    visits = []
+    original = tool_result_blobs._discover
+
+    def observe(home, db, shard, *args, **kwargs):
+        result = original(home, db, shard, *args, **kwargs)
+        if home == owner:
+            visits.append(shard)
+            if len(visits) == 134:
+                assert kwargs["deadline"] == lanes.clock.monotonic() + 0.075
+                lanes.clock.offset = kwargs["deadline"]
+            if arrival and marker.exists() and not early.exists():
+                early.write_bytes(other)  # 同一次合包中，已走过的分片又有新到的旧件。
+        return result
+
+    monkeypatch.setattr(tool_result_blobs, "_discover", observe)
+    lanes.run()
+    assert visits == list(range(134))
+    assert lanes.domains == {owner: len(migration.DOMAIN_ORDER)}
+    assert owner in lanes.controller._retry and not marker.exists()
+    lanes.run()
+    assert not lanes.domains and visits[134] == 134 and marker.is_dir()
+    assert tool_result_blobs.read_packed(owner, hashlib.sha256(payload).hexdigest()) == payload
+    pages = len(visits)
+    lanes.run()
+    assert not lanes.domains
+    if arrival:
+        assert visits[pages] == 0
+        assert tool_result_blobs.read_packed(owner, hashlib.sha256(other).hexdigest()) == other
+    else:
+        assert len(visits) == pages
+    pages = len(visits)
+    lanes.run()
+    assert not lanes.domains and len(visits) == pages
