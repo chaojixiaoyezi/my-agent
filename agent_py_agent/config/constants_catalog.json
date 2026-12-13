@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2065,
+  "count": 2066,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7105,7 +7105,7 @@
       "value": 5.0,
       "unit": "秒",
       "category": "其它",
-      "description": "请求租约按它刷新（processing 超时更短时按超时的 1/3），cli/gateway_loops 的心跳文件循环与后台主循环节奏从这里 import。"
+      "description": "请求租约按它刷新（processing 超时更短时按超时的 1/3）；进程心跳文件在 cli/gateway_loops 独立定时。"
     },
     {
       "name": "LOCAL_CLIENT_CREDENTIAL_ENTROPY_BYTES",
@@ -15406,7 +15406,7 @@
     {
       "name": "ADAPTER_STATE_WRITE_INTERVAL_SECONDS",
       "file": "agent_py_agent/cli/adapter.py",
-      "value": 5.0,
+      "value": 10.0,
       "unit": "秒",
       "category": "其它",
       "description": "适配器常驻进程每隔多久把自己的状态写进 adapter_state.json（channel_health 按 30 秒判陈旧）。"
@@ -15417,7 +15417,7 @@
       "value": 0.2,
       "unit": "秒",
       "category": "其它",
-      "description": "停止请求独立短轮询，不把原五秒状态心跳提高到每秒多次写盘。"
+      "description": "停止请求独立短轮询，不把状态心跳提高到每秒多次写盘。"
     },
     {
       "name": "_CLI_AUDIT_COUNT",
@@ -16146,6 +16146,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "owner 唤醒发现整轮磁盘扫描结束后休眠 120 秒再扫下一轮"
+    },
+    {
+      "name": "GATEWAY_HEARTBEAT_INTERVAL_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 10.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "网关文件心跳与单请求续租拆开；十秒仍短于进程心跳的十五秒存活观察窗。"
     },
     {
       "name": "GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS",

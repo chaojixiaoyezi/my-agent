@@ -42,8 +42,8 @@ from .process_lease import COMPAT_LEASE_SECONDS, MIN_COMPAT_STALE_SECONDS
 if TYPE_CHECKING:
     from ...core import SimpleAgent
 
-# 参数减量第 3 批 B 组（2026-09-27）：Gateway 心跳节奏不再是配置项 gateway_heartbeat_interval，这里是唯一定义；
-# 请求租约按它刷新（processing 超时更短时按超时的 1/3），cli/gateway_loops 的心跳文件循环与后台主循环节奏从这里 import。
+# 参数减量第 3 批 B 组（2026-09-27）：Gateway 请求续租节奏不再是配置项 gateway_heartbeat_interval；
+# 请求租约按它刷新（processing 超时更短时按超时的 1/3）；进程心跳文件在 cli/gateway_loops 独立定时。
 GATEWAY_HEARTBEAT_INTERVAL_SECONDS = 5.0
 
 

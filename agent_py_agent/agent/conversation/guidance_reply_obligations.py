@@ -25,7 +25,10 @@ def _connection(storage):
     ensure_private_sqlite_birth(path)
     connection = open_budgeted_sqlite(path, timeout=5)
     try:
-        connection.execute('PRAGMA auto_vacuum = INCREMENTAL')
+        # 反复设置相同的 auto_vacuum 也会改库头、写回滚日志。既有 NONE 库不能靠 PRAGMA 原地迁移。
+        vacuum = connection.execute('PRAGMA auto_vacuum').fetchone()[0]
+        if vacuum == 1 or (vacuum == 0 and connection.execute('PRAGMA page_count').fetchone()[0] == 0):
+            connection.execute('PRAGMA auto_vacuum = INCREMENTAL')
         connection.execute('PRAGMA journal_size_limit = 1048576')
         connection.execute('CREATE TABLE IF NOT EXISTS replies ('
                            'input_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, task_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, '
@@ -56,12 +59,18 @@ def register(storage, entries, *, task_id='', delivered=False):
             rows.append((entry.guidance_id, thread, task, str(metadata.get("dedupe_key") or "")))
     if rows:
         with closing(_connection(storage)) as connection, connection:
+            missing = []
             for row in rows:
                 existing = connection.execute('SELECT thread_id, task_id, dedupe_key FROM replies WHERE input_id=?',
                                               (row[0],)).fetchone()
                 if existing is not None and existing != row[1:]:
                     raise DataCorruptionError('USER_REPLY_SCOPE_CONFLICT: ACK committed; input scope changed; inspect the original receipt before retry')
-            connection.executemany('INSERT OR IGNORE INTO replies(input_id, thread_id, task_id, dedupe_key) VALUES(?,?,?,?)', rows)
+                if existing is None:
+                    missing.append(row)
+            if missing:
+                connection.executemany(
+                    'INSERT OR IGNORE INTO replies(input_id, thread_id, task_id, dedupe_key) VALUES(?,?,?,?)', missing,
+                )
 
 
 def pending(storage, thread_id, task_id, *, limit=PENDING_REPLY_PAGE_SIZE) -> tuple[str, ...]:
