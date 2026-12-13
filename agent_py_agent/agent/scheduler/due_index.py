@@ -43,6 +43,7 @@ _DUE_LISTENER_LOCK = threading.Lock()
 _DUE_LISTENERS: dict[str, dict[object, Any]] = {}
 _DUE_LISTENER_FAILURES: dict[str, int] = {}
 _GATEWAY_DUE_CONSUMERS = {}
+_GATEWAY_PICKUP_WINDOWS = {}
 _LOGGER = logging.getLogger(__name__)
 # 只在开连接的同步调用中绑定读租期，连接及游标都不放进跨请求状态。
 _DUE_READ_SCOPE = ContextVar("scheduler_due_read_scope", default=None)
@@ -106,6 +107,26 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     del _GATEWAY_DUE_CONSUMERS[key]
 
         return remove
+
+    def bind_gateway_pickups(self, window):
+        """仅在网关存活期间共享同一物理到期库的负载观测，旧代退出不得摘掉新代。"""
+        key = str(self.path)
+        with _DUE_LISTENER_LOCK:
+            _GATEWAY_PICKUP_WINDOWS[key] = window
+
+        def remove():
+            with _DUE_LISTENER_LOCK:
+                if _GATEWAY_PICKUP_WINDOWS.get(key) is window:
+                    del _GATEWAY_PICKUP_WINDOWS[key]
+
+        return remove
+
+    def gateway_pickups(self):
+        # 未装配网关的宿主不去争用全局监听器锁；有登记时仍在原锁内选取同库当前代。
+        if not _GATEWAY_PICKUP_WINDOWS:
+            return None
+        with _DUE_LISTENER_LOCK:
+            return _GATEWAY_PICKUP_WINDOWS.get(str(self.path))
 
     def publish_covered_later_due(self, owner, next_due_at, *, confirmed_at, deadline):
         """Gateway 后置更新只入队。其它宿主保持原有直接发布。"""

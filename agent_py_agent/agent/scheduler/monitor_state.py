@@ -531,7 +531,8 @@ def covers_queued_intervals(job, run, started):
             and started >= run['scheduled_for'] + job['schedule']['every_seconds'])
 
 
-def record_run_start(repository,store,run,now):
+def record_run_start(repository, store, run, now):
+    late = False
     if not run.get('started_at'):
         identifier = str(run['job_id'])
         job = record_start(repository._require_job(store, identifier), run, now)
@@ -541,7 +542,9 @@ def record_run_start(repository,store,run,now):
             window = repository.monitor_jitter_window_provider
             eligible = monitor_pickup_at(run, owner_id=repository.owner['id'],
                                          **({'window_seconds': window()} if window else {}))
+            prior = job
             job = record_pickup(job, run['scheduled_for'], now, eligible_at=eligible)
+            late = job is not prior and 'pickup_delay' in job['attention']
             # 显式合并原本就覆盖宽限外的积压。普通 skip 轮还要覆盖宽限内已到达的时点。
             pending = job.get('next_run_at', 0)
             if 0 < pending <= now and (covers_queued_intervals(job, run, now)
@@ -549,6 +552,7 @@ def record_run_start(repository,store,run,now):
                 job['next_run_at'] = compute_next_run(job['schedule'], after=now)
             update_attention_due(store, job, now)
         store['jobs'][identifier] = job
+    return late
 
 
 # ---------------------------------------------------------------------------------------------------------------------

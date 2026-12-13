@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from . import watchdog
 from .repository import (
+    _CANCEL_CLEANUP_IDENTITY,
     SchedulerConflictError,
     SchedulerNotFoundError,
     SchedulerRunFinish,
@@ -883,6 +884,7 @@ class RoundSupervision:
             round_runtime_facts,
             target_effects_possible,
         )
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
         effects = (watch['effects_possible'] or target_effects_possible(current)
                    or current.get('delivery_status') in ('sent', 'pending'))
         budget = current.get('cancel_reason') == watchdog.RUN_BUDGET_CODE
@@ -918,7 +920,21 @@ class RoundSupervision:
                         return
                     effects = True
                 if not effects:
-                    _, _, effects, _, _ = round_runtime_facts(agent, current, children)
+                    try:
+                        _, _, effects, _, _ = round_runtime_facts(agent, current, children)
+                    except ProjectionReadUnavailableError as exc:
+                        # 与停滞观察一样，撤权后只重读一次瞬时失效的证据。不能重新调用停止出口，
+                        # 也不能沿用第一次的子执行集合，或把换代后的另一轮当成当前轮。
+                        identity = (*_CANCEL_CLEANUP_IDENTITY, 'rule_id', 'definition_generation', 'watchdog')
+                        if (not exc.retryable or exc.reason not in ('projection_read_deadline', 'projection_generation_changed')
+                                or current.get('cancel_reason') != watchdog.STALL_CODE or not current.get('cancel_requested_at')
+                                or watch.get('manual_cancelled_at') or any(run.get(k) != current.get(k) for k in identity)
+                                or repo.get_active_run(run['run_id'], include_clock=False) != current):
+                            raise
+                        children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
+                        if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
+                            return
+                        _, _, effects, _, _ = round_runtime_facts(agent, current, children)
                     if not effects:
                         _, effects, _ = round_process_facts(agent, current, children)
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
