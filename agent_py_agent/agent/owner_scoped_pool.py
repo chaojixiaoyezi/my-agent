@@ -99,6 +99,9 @@ def _pool_make_room_locked(pool, *, hard: bool, extra: int = 1, exclude: tuple |
         table.pop(key)
         if table is pool._hard_agents:
             pool._idle_scan.pop(key, None)
+            pool._background_roster.discard(key, agent)
+        else:
+            pool._forget_soft_key(key, agent)
         pool._last_used.pop(key, None)
         ready.extend(pool._retire_agent_locked(agent))
     return True, ready
@@ -145,9 +148,11 @@ def _pool_reload_owner_locked(pool, key: tuple, *, hard: bool) -> list[Any]:
             replace, evicted = _pool_make_room_locked(pool, hard=hard, exclude=key)
             ready.extend(evicted)
         if replace:
-            pool._hard_agents.pop(key, None)
+            if pool._hard_agents.pop(key, None) is not None:
+                pool._background_roster.discard(key, existing)
             pool._idle_scan.pop(key, None)
-            pool._soft_agents.pop(key, None)
+            if pool._soft_agents.pop(key, None) is not None:
+                pool._forget_soft_key(key, existing)
             pool._last_used.pop(key, None)
             ready.extend(pool._retire_agent_locked(existing))
     return ready
@@ -300,6 +305,72 @@ def _restore_cached_owner_home(pool, owner: Any, agent: Any) -> None:
     agent.conversation_store.storage.ensure_dirs()
 
 
+class BackgroundOwnerRotation:
+    """与源表同锁更新；新登记优先，保留独立轮转位置，不触碰容量 LRU。"""
+
+    def __init__(self):
+        self.current = OrderedDict()
+        self.pending = OrderedDict()
+
+    def record(self, key, value, *, changed=True):
+        if changed or key not in self.current:
+            self.pending[key] = None
+        self.current[key] = value
+
+    def remove(self, key):
+        self.current.pop(key, None)
+        self.pending.pop(key, None)
+
+    def page(self, limit, *, audit=True):
+        # 两个有序表均为原表子集；持续新增时仍给原有记录至少一个复核位置。
+        page = {}
+        for _ in range(min(len(self.pending), max(1, limit - int(audit)))):
+            key, _ = self.pending.popitem(last=False)
+            page[key] = (self.current[key], True)
+            self.current.move_to_end(key)
+        if not audit:
+            return tuple(page.values())
+        for _ in range(min(len(self.current) - len(page), limit - len(page))):
+            key = next(iter(self.current))
+            page[key] = (self.current[key], key in self.pending)
+            self.pending.pop(key, None)
+            self.current.move_to_end(key)
+        return tuple(page.values())
+
+
+class BackgroundPoolRoster:
+    """硬实例按对象身份去重，卸载通知只保存编号；丢失通知可在规划前按当前成员复核。"""
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.rotation = BackgroundOwnerRotation()
+        self.gone = OrderedDict()
+        self.keys = {}
+
+    def add(self, key, agent):
+        ident = id(agent)
+        self.keys.setdefault(ident, set()).add(key)
+        self.gone.pop(ident, None)
+        self.rotation.record(ident, agent)
+
+    def discard(self, key, agent):
+        ident = id(agent)
+        keys = self.keys.get(ident)
+        if not keys:
+            return
+        keys.discard(key)
+        if not keys:
+            del self.keys[ident]
+            self.rotation.remove(ident)
+            self.gone[ident] = None
+            if len(self.gone) > self.capacity:
+                self.gone.popitem(last=False)
+
+    def page(self, limit, *, audit):
+        removed = tuple(self.gone.popitem(last=False)[0] for _ in range(min(limit, len(self.gone))))
+        return self.rotation.page(limit, audit=audit), removed, self.capacity
+
+
 # LLM: 同owner合流及缓存寿命不变；已登记本地账号冷读闸门。
 # 类用途: 复用用户智能体，减少并发首次访问重复初始化和历史用户常驻。
 class OwnerScopedAgentPool:
@@ -340,6 +411,8 @@ class OwnerScopedAgentPool:
             channel_runtime_health_provider=channel_runtime_health_provider,
         )
         self._hard_agents: OrderedDict[tuple, Any] = OrderedDict()
+        self._background_roster = BackgroundPoolRoster(self._max_agents)
+        self._soft_keys: dict[int, set] = {}
         # 扫描独立轮转，读取空闲候选不改变容量逐出的 LRU。
         self._idle_scan: OrderedDict[tuple, None] = OrderedDict()
         self._soft_agents: OrderedDict[tuple, Any] = OrderedDict()
@@ -448,10 +521,7 @@ class OwnerScopedAgentPool:
         reopen, closing = False, None
         with self._mcp_lifecycle_lock:
             with self._lock:
-                in_pool = (
-                    any(value is agent for value in self._hard_agents.values())
-                    or any(value is agent for value in self._soft_agents.values())
-                )
+                in_pool = identity in self._background_roster.keys or identity in self._soft_keys
                 fits, ready = (True, []) if in_pool or identity in self._retired_agents else _pool_make_room_locked(self, hard=True)
                 if fits:
                     self._pins[identity] = self._pins.get(identity, 0) + 1
@@ -489,9 +559,10 @@ class OwnerScopedAgentPool:
                 self._pins.pop(identity, None)
                 if identity in self._retired_agents:
                     ready = self._retire_agent_locked(agent)
-            for key, value in (*self._hard_agents.items(), *self._soft_agents.items()):
-                if value is agent and touch:
-                    self._last_used[key] = time.monotonic()
+            if touch:
+                for keys in (self._background_roster.keys, self._soft_keys):
+                    for key in keys.get(identity, ()):
+                        self._last_used[key] = time.monotonic()
         self._close_retired_agents(ready)
 
     # LLM: Cache hits/promotions and build publication increment pins under that same mutex; no business code runs on an evictable result.
@@ -545,10 +616,9 @@ class OwnerScopedAgentPool:
     # LLM: 调用方必须持池锁；身份仍被硬/软表引用则不退役，有pin时暂存强引用，无pin仅返回锁外待关闭列表。
     # 函数用途: 区分仍在池、等待最后租用释放和可以立即清理的实例，不在锁内关闭资源。
     def _retire_agent_locked(self, agent: Any) -> list[Any]:
-        if (any(value is agent for value in self._hard_agents.values())
-                or any(value is agent for value in self._soft_agents.values())):
-            return []
         identity = id(agent)
+        if identity in self._background_roster.keys or identity in self._soft_keys:
+            return []
         if self._pins.get(identity, 0) > 0:
             self._retired_agents[identity] = agent
             return []
@@ -610,6 +680,7 @@ class OwnerScopedAgentPool:
                     or self._last_used.get(key, 0.0) != touched_at):
                 return None
             self._hard_agents.pop(key)
+            self._background_roster.discard(key, agent)
             self._idle_scan.pop(key, None)
             self._last_used.pop(key, None)
             return agent
@@ -665,7 +736,9 @@ class OwnerScopedAgentPool:
                     return None
                 if hard:
                     secondary.pop(key)
+                    self._forget_soft_key(key, existing)
                     primary[key] = existing
+                    self._background_roster.add(key, existing)
                     self._idle_scan[key] = None
                 else:
                     primary = secondary
@@ -708,6 +781,9 @@ class OwnerScopedAgentPool:
                     target[key] = agent
                     if hard:
                         self._idle_scan[key] = None
+                        self._background_roster.add(key, agent)
+                    else:
+                        self._soft_keys.setdefault(id(agent), set()).add(key)
                     target.move_to_end(key)
                     # 同对象换键的旧引用不能导致仍在池的对象被关闭。
                     result = agent
@@ -760,6 +836,33 @@ class OwnerScopedAgentPool:
     def pinned_count(self) -> int:
         return self.gauges()["pinned_count"]
 
+    def _forget_soft_key(self, key, agent):
+        keys = self._soft_keys[id(agent)]
+        keys.discard(key)
+        if not keys:
+            del self._soft_keys[id(agent)]
+
+    def background_page(self, limit, *, audit):
+        with self._lock:
+            return self._background_roster.page(limit, audit=audit)
+
+    def has_hard_agent(self, agent):
+        with self._lock:
+            return self._background_roster.rotation.current.get(id(agent)) is agent
+
+    @contextmanager
+    def pin_background(self, agent):
+        # 与原命中租用一样在同一把池锁内验证并计数。后台绝不复活已被逐出的旧代。
+        with self._lock:
+            resident = self._background_roster.rotation.current.get(id(agent)) is agent
+            if resident:
+                self._pin_result_locked(agent, pin=True)
+        try:
+            yield resident
+        finally:
+            if resident:
+                self._unpin(agent, touch=False)
+
     def active_count(self) -> int:
         with self._lock:
             return len(self._hard_agents) + len(self._soft_agents)
@@ -793,6 +896,7 @@ class OwnerScopedAgentPool:
             if matched_key is None:
                 return False
             agent = self._soft_agents.pop(matched_key)
+            self._forget_soft_key(matched_key, agent)
             self._last_used.pop(matched_key, None)
             ready = self._retire_agent_locked(agent)
         self._close_retired_agents(ready)
@@ -834,6 +938,7 @@ class ActiveOwnerRegistry:
     def __init__(self, *, max_owners: int = _DEFAULT_MAX_AGENT_COUNT) -> None:
         self._max_owners = _resolved_max_agents(max_owners)
         self._hard: OrderedDict[tuple, Any] = OrderedDict()
+        self._background = BackgroundOwnerRotation()
         self._soft: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
         self._recorded_at: dict[tuple, float] = {}
@@ -860,6 +965,7 @@ class ActiveOwnerRegistry:
             if not _DISCOVERY_RECORD_SCOPE.get():
                 self._activity_at[key] = self._recorded_at[key]
             if hard:
+                self._background.record(key, owner, changed=not _DISCOVERY_RECORD_SCOPE.get())
                 existing = self._hard.get(key)
                 if existing is not None:
                     self._hard.move_to_end(key)  # LRU touch:最近活跃留到最后
@@ -872,7 +978,9 @@ class ActiveOwnerRegistry:
                 if self._soft:
                     self._unlisted.append(self._soft.popitem(last=False)[0])  # 逐出最久未活跃的软 owner
                 else:
-                    self._unlisted.append(self._hard.popitem(last=False)[0])  # 全是硬 → 逐硬最久(有界)
+                    evicted, _ = self._hard.popitem(last=False)
+                    self._unlisted.append(evicted)
+                    self._background.remove(evicted)
                 return True
             existing = self._soft.get(key)
             if existing is not None:
@@ -899,12 +1007,25 @@ class ActiveOwnerRegistry:
             if detach is not None and not detach():
                 return False
             self._hard.pop(key, None)
+            self._background.remove(key)
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
             return True
         finally:
             self._lock.release()
+
+    def background_page(self, limit, *, audit):
+        with self._lock:
+            return self._background.page(limit, audit=audit)
+
+    def resume_background_page(self, keys):
+        # 超时截断已领取页时保留未访问后缀，持续慢的首项不能反复挤掉后续身份。
+        with self._lock:
+            for key in reversed(keys):
+                if key in self._hard:
+                    self._background.pending[key] = None
+                    self._background.pending.move_to_end(key, last=False)
 
     def snapshot(self) -> list[Any]:
         """全部在表 owner(硬先软后),按 LRU 活跃序。"""

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..owner_scoped_pool import (
+    BackgroundPoolRoster,
     PoolCapacityExceededError,
     _close_agent_mcp_clients,
     _resolved_max_agents,
@@ -177,6 +178,7 @@ class ManagedOwnerPool:
         register_resident_owner_capacity(self._max)
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple, _Entry] = OrderedDict()
+        self._background_roster = BackgroundPoolRoster(self._max)
         self._idle_scan: OrderedDict[tuple, None] = OrderedDict()
         self._by_agent: dict[int, _Entry] = {}
         self._building: dict[tuple, Future] = {}
@@ -233,8 +235,29 @@ class ManagedOwnerPool:
         finally:
             self._release(agent, touch=touch)
 
-    # LLM: 只读快照，不续期、不构造。
-    # 函数用途: 返回当前缓存的受管Agent，供原后台调度器同步。
+    # 取变化页或限频复核页，不续期、不构造。
+    def background_page(self, limit, *, audit):
+        with self._lock:
+            return self._background_roster.page(limit, audit=audit)
+
+    def has_hard_agent(self, agent):
+        with self._lock:
+            entry = self._by_agent.get(id(agent))
+            return entry is not None and entry.agent is agent and not entry.retired
+
+    @contextmanager
+    def pin_background(self, agent):
+        with self._lock:
+            entry = self._by_agent.get(id(agent))
+            resident = entry is not None and entry.agent is agent and not entry.retired
+            if resident:
+                entry.pins += 1
+        try:
+            yield resident
+        finally:
+            if resident:
+                self._release(agent, touch=False)
+
     def hard_agents(self) -> list:
         with self._lock:
             return [entry.agent for entry in self._entries.values()]
@@ -401,6 +424,7 @@ class ManagedOwnerPool:
             else:
                 entry = self._entries[actual] = _Entry(actual, agent, slot)
                 self._idle_scan[actual] = None
+                self._background_roster.add(actual, agent)
                 self._by_agent[id(agent)] = entry
             entry.pins += 1
             result = entry.agent
@@ -469,6 +493,7 @@ class ManagedOwnerPool:
     # 函数用途: 将一个缓存条目标记为退役。
     def _retire_locked(self, key):
         entry = self._entries.pop(key)
+        self._background_roster.discard(key, entry.agent)
         self._idle_scan.pop(key, None)
         entry.retired = True
         if not entry.pins:
