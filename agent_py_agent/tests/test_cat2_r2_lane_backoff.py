@@ -12,6 +12,7 @@ from agent_py_agent.agent.runtime_db.operations import RuntimeRecoveryRequiredEr
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings.model_profiles import ModelProfileError
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_lane_retry, gateway_loops
 from agent_py_agent.tests.test_gateway_owner_idle_backoff import _supervisor
 
@@ -105,7 +106,7 @@ def test_all_ready_lanes_cooling_back_off_planner_until_exact_deadline(tmp_path,
     assert [row[2] for row in submitted] == [['t1']]
 
 
-def test_missing_model_lane_still_plans_every_tick(tmp_path, monkeypatch):
+def test_missing_model_backs_off_until_configuration_notification(tmp_path, monkeypatch):
     supervisor, scheduler, now, calls, submitted = _supervisor(tmp_path, monkeypatch)
     scheduler.ready = ('t1',)
     supervisor._lane_retry.failed('base', 't1', ModelNotConfiguredError(), delay=30)
@@ -114,8 +115,13 @@ def test_missing_model_lane_still_plans_every_tick(tmp_path, monkeypatch):
     for offset in range(10):
         now[0] = start + offset
         supervisor._submit_ready_thread_ticks()
-    assert len(calls) == 10
+    assert calls == [start]
     assert submitted == []
+    monkeypatch.setattr(gateway_loops, 'thread_model_is_configured', lambda *args: True)
+    supervisor._registry.record(OwnerIdentity.local_main())
+    supervisor._submit_ready_thread_ticks()
+    assert calls == [start, start + 9]
+    assert [row[2] for row in submitted] == [['t1']]
 
 
 def test_healthy_ready_lane_is_not_delayed_by_cooling_peer(tmp_path, monkeypatch):
