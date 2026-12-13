@@ -7,6 +7,7 @@ import threading
 import time
 from collections import deque
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 from .storage_backend import ensure_sqlite_wal
@@ -34,6 +35,14 @@ def owner_key(owner) -> tuple[str, str, str]:
     if isinstance(owner, dict):
         return str(owner["provider"]), str(owner.get("kind", owner.get("owner_kind"))), str(owner.get("id", owner.get("owner_id")))
     return owner.provider, owner.owner_kind, owner.owner_id
+
+
+@dataclass(frozen=True)
+class _WakePriorityCursor:
+    database: tuple[int, int]
+    now: float
+    facts_before: float
+    positions: dict[str, tuple]
 
 
 class OwnerActivityIndex:
@@ -131,19 +140,33 @@ class OwnerActivityIndex:
             revisions = conn.execute("SELECT kind,revision FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key).fetchall()
         return {**dict(row), "deadline_revisions": {row["kind"]: row["revision"] for row in revisions}}
 
-    def priority_owners(self, *, now, facts_before, limit, include_maintenance=True):
+    def priority_owners(self, *, now, facts_before, limit):
         """到期项保留席位，读失败的 owner 到复核时刻后按最早尝试顺序重试。"""
-        owners, _ = self._priority_page(now, facts_before, limit, include_maintenance, paging=False)
+        owners, _ = self._priority_page(now, facts_before, limit, paging=False)
         return owners
 
-    def wake_priority_page(self, *, now, facts_before, limit, after):
-        """两条共享唤醒车道按前沿续取；不持有跨拍连接，也不因常驻到期项重复取表头。"""
-        return self._priority_page(now, facts_before, limit, False, paging=True, after=after)
+    def wake_database_identity(self) -> tuple[int, int]:
+        # 同库 note_facts 会推进修改时间，不能据此让常驻到期项重复占据表头。
+        status = self.path.stat()
+        return status.st_dev, status.st_ino
 
-    def _priority_page(self, now, facts_before, limit, include_maintenance, *, paging, after=None):
+    def wake_priority_page(self, *, now, facts_before, limit, after, expected_database=None):
+        """两条共享唤醒车道按前沿续取；换库后 rowid 和已耗尽的前沿都不再有效。"""
+        database = expected_database if expected_database is not None else self.wake_database_identity()
+        if after is None or after.database != database:
+            after = _WakePriorityCursor(database, now, facts_before, {})
+        # 只在同一库的同一轮冻结上界，否则慢盘下刚复核过的行可能在轮末再次变旧。
+        owners, following = self._priority_page(
+            after.now, after.facts_before, limit, paging=True, positions=after.positions)
+        if self.wake_database_identity() != database:
+            # 读页跨过换库，不发表混合结果。只保留续拍标记，下拍再从新库头部开始。
+            return [], _WakePriorityCursor(database, now, facts_before, {})
+        cursor = _WakePriorityCursor(database, after.now, after.facts_before, following) if following else None
+        return owners, cursor
+
+    def _priority_page(self, now, facts_before, limit, *, paging, positions=None):
         limit = max(1, int(limit))
-        # 冻结本轮上界，否则慢盘下刚复核过的行可能在轮末再次变旧，永远无法收尾。
-        now, facts_before, positions = after or (now, facts_before, {})
+        positions = positions or {}
         following = {}
         with closing(self._connect()) as conn:
             def frontier(index, predicate, stamp, ceiling, *, by_owner=False):
@@ -162,7 +185,7 @@ class OwnerActivityIndex:
             stale = frontier("owner_activity_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
             deadlines = [
                 frontier(f"owner_activity_ready_{column}", _DEADLINE_READY_FACTS, column, now)
-                for kind, column in _DEADLINES.items() if include_maintenance or kind != "maintenance"
+                for kind, column in _DEADLINES.items() if not paging or kind != "maintenance"
             ]
 
         candidates = {}
@@ -174,7 +197,7 @@ class OwnerActivityIndex:
             _take_priority_candidates(deadlines, candidates, (limit + 1) // 2)
             _take_priority_candidates([unknown, stale], candidates, limit)
             _take_priority_candidates(deadlines, candidates, limit)
-        return list(candidates), (now, facts_before, following) if following else None
+        return list(candidates), following
 
     def forget_owner(self, owner):
         """只清失效投影，不删除任何owner权威文件。"""

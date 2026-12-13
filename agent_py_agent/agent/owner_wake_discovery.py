@@ -189,7 +189,7 @@ class _ActivityDiscovery:
         # 只有同一 Gateway 的两条播种车道共用游标。独立调用者仍各自按传入位置翻页。
         self._shared_sweep = shared_sweep
         self._sweep_cursor = None
-        self._priority_tail = []
+        self._priority_tail = None
         self._priority_cursor = None
         self._priority_refresh = False
         self._page_lock = threading.Lock()
@@ -221,11 +221,16 @@ class _ActivityDiscovery:
             after_cursor = self._sweep_cursor
         now = time.time()
         priority_cursor = self._priority_cursor
-        if self._priority_tail:
-            priorities = self._priority_tail
-        elif self._shared_sweep:
-            priorities, priority_cursor = self.index.wake_priority_page(
-                now=now, facts_before=now - self.freshness_seconds, limit=limit, after=priority_cursor)
+        tail = None
+        if self._shared_sweep:
+            # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
+            database = self.index.wake_database_identity()
+            if self._priority_tail and self._priority_tail[0] == database:
+                priorities = self._priority_tail[1]
+            else:
+                priorities, priority_cursor = self.index.wake_priority_page(
+                    now=now, facts_before=now - self.freshness_seconds, limit=limit,
+                    after=priority_cursor, expected_database=database)
         else:
             priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
         page = None
@@ -241,7 +246,8 @@ class _ActivityDiscovery:
             if self._shared_sweep and offset and (
                 offset >= limit or time.monotonic() - started >= STORAGE_LANE_SLICE_MS / 1000
             ):
-                self._priority_tail = priorities[offset:]
+                if offset < len(priorities):
+                    tail = database, priorities[offset:]
                 if offset < len(disk):
                     cursor = _identity_cursor(disk[offset - 1].identity)
                 break
@@ -266,9 +272,8 @@ class _ActivityDiscovery:
                     hard.append(target.identity)
                 elif kind == "soft":
                     soft.append(target.identity)
-        else:
-            self._priority_tail = []
         if self._shared_sweep:
+            self._priority_tail = tail
             self._sweep_cursor = cursor
             self._priority_cursor = priority_cursor
         if page is not None and cursor is None:
