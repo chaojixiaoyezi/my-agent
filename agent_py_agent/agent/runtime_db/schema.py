@@ -58,6 +58,7 @@ from .recovery_guard import (
     mark_runtime_connection_idle,
     model_read_timeout_ms,
     parked_runtime_facts,
+    retire_local_idle_runtime_connections,
     runtime_db_exclusive_owned,
     runtime_db_recovery_error,
     runtime_db_recovery_pending,
@@ -1212,6 +1213,7 @@ class RuntimeSchemaMixin:
 
                 # 普通预览保留30秒读取预算；显式existing_only控制面读写均零等待，不创建应用锁。
                 if runtime_db_recovery_pending(self.db_path):
+                    retire_local_idle_runtime_connections(self.db_path)
                     raise RuntimeDatabaseDeferred('recovery_intent')
                 timeout = 0.0 if self.existing_only else 30.0
                 remaining = model_read_timeout_ms()
@@ -1227,6 +1229,7 @@ class RuntimeSchemaMixin:
                     # 统一只读门安装、归因并清除本租期的进度回调；覆盖它会丢失截止证据。
                     require_runtime_schema_generation(conn)
                     if runtime_db_recovery_pending(self.db_path):
+                        retire_local_idle_runtime_connections(self.db_path)
                         raise RuntimeDatabaseDeferred('recovery_intent')
                     yield conn
                 return

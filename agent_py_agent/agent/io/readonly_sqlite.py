@@ -375,6 +375,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
         RuntimeDatabaseDeferred,
         classify_sqlite_operational_error,
         guarded_runtime_connect,
+        retire_local_idle_runtime_connections,
         runtime_db_recovery_pending,
     )
     from .sqlite_pool import (
@@ -536,6 +537,9 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     except InterruptedError:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
+        if stage == "not_started" and isinstance(exc, RuntimeDatabaseDeferred) and exc.reason == "recovery_pending":
+            # 覆盖准入复核和新开连接取代次门两处拒绝。闲置读连接仍持 SH，不能留到 scope 退出。
+            retire_local_idle_runtime_connections(path)
         if caller_error or classify_sqlite_operational_error(exc) == "integrity_review":
             raise
         raise projection_read_failure(exc, path, stage, deadline_interrupted=deadline_interrupted[0]) from exc

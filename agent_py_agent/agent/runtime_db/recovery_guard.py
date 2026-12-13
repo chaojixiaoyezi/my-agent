@@ -688,6 +688,11 @@ def retire_idle_runtime_connections(path):
     S3-11a：同时关闭该库在跨线程停放栈里的全部连接（任何线程都能关），并使该库停放代次加一。
     """
     retire_parked_runtime_connections(_path(path))
+    return retire_local_idle_runtime_connections(path)
+
+
+def retire_local_idle_runtime_connections(path):
+    """只退役当前线程持有的同库闲置项；读门发现恢复意图不接管其它线程或停放栈。"""
     group = _records()[1].get(_path(path), {})
     for record in tuple(group.values()):
         if record["pid"] != os.getpid() or record["thread"] is not threading.current_thread() or not record["idle"]:
