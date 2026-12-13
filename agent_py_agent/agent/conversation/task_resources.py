@@ -569,7 +569,10 @@ def _attempts_exited(runtime, task_id):
 
 
 def dispatch_lane_exited(service, run, *, now):
-    from ..scheduler.active_run_closeout import _task_claim_scope, _task_execution_claim_live_or_unknown
+    from ..scheduler.active_run_closeout import (
+        _task_claim_scope,
+        _task_execution_claim_live_or_unknown,
+    )
 
     if not _task_execution_claim_live_or_unknown(service, run):
         return True
