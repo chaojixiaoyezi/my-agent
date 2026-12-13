@@ -877,9 +877,24 @@ class RoundSupervision:
         reason = watchdog.RUN_BUDGET_CODE if budget else watchdog.STALL_CODE
         if budget and not current.get('cancel_cleanup_confirmed'):
             effects = True
+        delivery_status = current.get('delivery_status') or ''
+        delivery_reason = current.get('delivery_reason') or ''
         parts = []
-        if budget and current.get('response'):
-            parts.append(current['response'])
+        if budget:
+            from ..conversation.background_delivery import cached_owner_delivery
+            from .alert_delivery import budget_delivery_sent
+
+            # claim_wake 可在原执行写回 response/status 前即触发时限。只用已验证的同轮冻结内容补空。
+            wake = service.pending_run_wake(current)
+            cached = cached_owner_delivery(wake) if wake else None
+            if delivery_status != 'sent' and budget_delivery_sent(repo, current, cached):
+                delivery_status, delivery_reason = 'sent', 'canonical_pending'
+                effects = True
+            elif delivery_status == 'pending' or (not delivery_status and cached):
+                delivery_status, delivery_reason = 'suppressed', reason
+            response = current.get('response') or (cached or {}).get('content')
+            if isinstance(response, str) and response:
+                parts.append(response)
         if budget or not effects:
             try:
                 children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
@@ -898,18 +913,7 @@ class RoundSupervision:
                 if not budget:
                     raise
                 effects = True
-        delivery_status = current.get('delivery_status') or ''
-        delivery_reason = current.get('delivery_reason') or ''
         if budget:
-            if delivery_status == 'pending':
-                from ..conversation.background_delivery import cached_owner_delivery
-
-                wake = service.pending_run_wake(current)
-                cached = cached_owner_delivery(wake) if wake else None
-                if cached and cached.get('external_sent') is True:
-                    delivery_status, delivery_reason = 'sent', 'canonical_pending'
-                else:
-                    delivery_status, delivery_reason = 'suppressed', reason
             now = max(now, time.time())
         status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', reason)
         receipt = {'schema': 'scheduler-round-stall.v1', 'settled_by': 'system', 'settled_at': now,

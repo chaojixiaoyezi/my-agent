@@ -5604,7 +5604,11 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
             or run.get('thread_id') != signal.thread_id):
         return False
     # 已发回执只允许补 canonical，不允许再向渠道发送。
-    return cached.get('external_sent') is True or not watchdog.budget_blocks_effect(run, time.time(), kind='delivery')
+    if not watchdog.budget_blocks_effect(run, time.time(), kind='delivery'):
+        return True
+    from ..scheduler.alert_delivery import budget_delivery_sent
+
+    return budget_delivery_sent(repository, run, cached)
 
 
 def _settle_lost_result(scheduler, signal):
