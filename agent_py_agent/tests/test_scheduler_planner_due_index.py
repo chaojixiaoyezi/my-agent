@@ -206,6 +206,7 @@ def _fake_notices():
     hints._planner_runtime = OrderedDict()
     hints._planner_overflow = False
     hints._runtime_discovered = OrderedDict()
+    hints._runtime_verified = OrderedDict()
     hints._runtime_notice_inflight = None
     hints._runtime_work_event = NS(set=lambda: None)
     hints._due_work_limit = 1
@@ -238,7 +239,10 @@ def test_paced_probe_fallback_and_runtime_notice(planner, kind):
             for i in (3, 4):
                 hints._enqueue_runtime_notice(("local", "user", f"idle-{i}"), directory, i, changed=True)
         else:
-            hints._enqueue_runtime_notice(("local", "user", "idle-2"), directory, 1, changed=True)
+            owner = ("local", "user", "idle-2")
+            hints._runtime_verified[owner] = object()
+            hints._enqueue_runtime_notice(owner, directory, 1, changed=True)
+            assert owner not in hints._runtime_verified
     count = 1 if kind == "keyed" else 3
     for i in range(count):
         p.sup._submit_ready_thread_ticks()

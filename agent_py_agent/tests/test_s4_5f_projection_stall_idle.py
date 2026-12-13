@@ -113,7 +113,8 @@ def test_rotating_pending_full_page_without_progress_backs_off(tmp_path, monkeyp
         (terminal / f"pending-{number:02d}.json").write_text("{}", encoding="utf-8")
     for _ in range(2):
         index.refresh("terminal", terminal)
-    before = index.progress_signature("terminal")
+    before = dispatcher._projection_progress_signature()
+    assert before is not None
     assert len(index.page("terminal")) == 19
     # 只按拍推进时钟，不把宿主调度耗时混进游标落盘的独立时限；另测片内耗尽和争用。
     clock = [time.monotonic()]
@@ -137,7 +138,7 @@ def test_rotating_pending_full_page_without_progress_backs_off(tmp_path, monkeyp
     assert not any(page.get("budget_exhausted") or page["cursor_contended"] or page["discovery_pending"]
                    for page in pages), pages
     assert not any(page["discovery_advanced"] for page in pages[-9:]), pages
-    assert index.progress_signature("terminal") == before
+    assert dispatcher._projection_progress_signature() == before
     assert min(waits[-2:]) >= 24, waits
     for key, _ in index.page("terminal", limit=3):
         index.begin("terminal", key)  # 同名再登记不会改变目录戳。
@@ -205,8 +206,9 @@ def _real_pages(monkeypatch, clock):
 @pytest.mark.parametrize("owner", _OWNERS)
 @pytest.mark.parametrize("count", [1, 15])
 def test_short_pending_page_without_progress_backs_off(tmp_path, monkeypatch, owner, count):
-    dispatcher, _terminal, index = _owner_pending(tmp_path, owner, count)
-    before = index.progress_signature("terminal")
+    dispatcher, _terminal, _index = _owner_pending(tmp_path, owner, count)
+    before = dispatcher._projection_progress_signature()
+    assert before is not None
     clock = [time.monotonic()]
     pages = _real_pages(monkeypatch, clock)
     monkeypatch.setattr(recovery, "_terminal_retry_due", lambda *_: False)
@@ -218,7 +220,7 @@ def test_short_pending_page_without_progress_backs_off(tmp_path, monkeypatch, ow
     assert not any(page.get("budget_exhausted") or page["cursor_contended"] or page["discovery_pending"]
                    for page in pages), pages
     assert not any(page["discovery_advanced"] for page in pages[-8:]), pages
-    assert index.progress_signature("terminal") == before
+    assert dispatcher._projection_progress_signature() == before
     # 前几拍是启动发现推进（真进展）与首次记签名；之后不再有 0.75 秒一步。
     assert waits.count(0.75) <= 5 and min(waits[-2:]) >= 24, waits
 
