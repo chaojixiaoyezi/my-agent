@@ -1929,6 +1929,10 @@ def _verify_project_generations(projection, *, commit=None):
                 migrations.append((path, recorded, generation))
             else:
                 mismatches.append((path, recorded))
+    next_position = page[-1][0] if len(page) == _MIGRATION_PAGE else ""
+    if not mismatches and not migrations and next_position == position:
+        return
+
     def publish():
         with projection.connect(write=True) as db:
             for path, recorded, new_gen in migrations:
@@ -1939,7 +1943,6 @@ def _verify_project_generations(projection, *, commit=None):
                 "AND (complete!=0 OR after_run!='' OR capacity_slots IS NOT NULL OR capacity_seeded!=0 "
                 "OR inventory_after!=0 OR inventory_slots!=0 OR inventory_complete_basis!=0)", mismatches,
             )
-            next_position = page[-1][0] if len(page) == _MIGRATION_PAGE else ""
             db.execute("UPDATE coverage SET verified_after=? WHERE verified_after=? AND verified_after!=?",
                        (next_position, position, next_position))
 
@@ -2389,7 +2392,7 @@ def _start_owner_capacity_maintenance(directory, *, ensure_followup=False):
         if len(_MIGRATION_ACTIVE) >= _MIGRATION_PAGE:
             return False
         _MIGRATION_ACTIVE.add(directory)
-        _MIGRATION_PENDING.append((directory, workspace_identity, host))
+        _MIGRATION_PENDING.append((directory, workspace_identity, host, ensure_followup))
         if _MIGRATION_THREAD is None:
             worker = threading.Thread(target=_maintain_owner_capacities, name="subagent-owner-capacity", daemon=True)
             _MIGRATION_THREAD = worker
@@ -2414,11 +2417,17 @@ def _maintain_owner_capacities():
                 _MIGRATION_STOP = False
                 _MIGRATION_LOCK.notify_all()
                 return
-            directory, workspace_identity, host = _MIGRATION_PENDING.popleft()
+            directory, workspace_identity, host, ensure_followup = _MIGRATION_PENDING.popleft()
             _MIGRATION_CURRENT = directory
         more = False
         try:
             if (host is None or not host.closed) and _file_identity(directory.parent.parent.parent) == workspace_identity:
+                if ensure_followup:
+                    # 提交失败/末页并发到达的显式续作优先于静置证明。
+                    with _CAPACITY_INDEX_LOCK:
+                        cached = _CAPACITY_INDEXES.get((directory, False))
+                        if cached is not None:
+                            cached[1]._maintenance_idle = None
                 more = _run_owner_capacity_maintenance(directory, page_limit=1)
         except Exception as error:  # noqa: BLE001 单 owner 失败不能让共享工人失去其他队列项目
             logger.warning("subagent owner capacity maintenance deferred: %s", type(error).__name__)
@@ -2427,7 +2436,7 @@ def _maintain_owner_capacities():
                 followup = directory in _MIGRATION_FOLLOWUP
                 workspace_identity = _MIGRATION_FOLLOWUP.pop(directory, workspace_identity)
                 if (more or followup) and directory in _MIGRATION_ACTIVE and not _MIGRATION_STOP:
-                    _MIGRATION_PENDING.append((directory, workspace_identity, host))
+                    _MIGRATION_PENDING.append((directory, workspace_identity, host, followup))
                 else:
                     _MIGRATION_ACTIVE.discard(directory)
                 _MIGRATION_CURRENT = None
@@ -2588,14 +2597,87 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_capacity_after_fork)
 
 
+def _capacity_source_stamp(directory, project):
+    # 只证明一次只读核查可省，不证明准入；最多观察一个已完成项目，不跨项目扫描。
+    db = directory / _CapacityIndex.filename
+    result = []
+    try:
+        for path in (directory, db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-journal"),
+                     directory / _LEDGER_NAME, directory.parent.parent / "workspaces"):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                result.append(None)
+            else:
+                if stat.S_ISLNK(info.st_mode):
+                    return None
+                result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    except OSError:
+        return None
+    if not result[0] or not result[1] or result[3] is not None:
+        return None
+    if result[2] is not None and result[2][2] >= _OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES:
+        return None
+    if project:
+        stamp = _project_source_stamp(project)
+        if not stamp or not stamp[0] or not stamp[1]:
+            return None
+        result.extend(stamp)
+    return tuple(result)
+
+
+def _capacity_idle_proof(projection):
+    directory = projection.workspace
+    try:
+        start = _capacity_source_stamp(directory, None)
+        if start is None:
+            return None
+        with projection.committed() as db:
+            covered = db.execute("SELECT complete,verified_after FROM coverage").fetchone()
+            progress = db.execute(
+                "SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1",
+            ).fetchone()
+            if (not covered or not covered[0] or covered[1] or not progress or progress[0] or progress[1]
+                    or db.execute("SELECT 1 FROM occupancy WHERE active=1 LIMIT 1").fetchone()
+                    or db.execute("SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()):
+                return None
+            rows = db.execute("SELECT path,generation,complete,issue FROM projects LIMIT 2").fetchall()
+        if len(rows) > 1:
+            return None
+        project = None
+        if rows:
+            path, generation, complete, issue = rows[0]
+            project = Path(path)
+            if (not complete or issue or not project.is_relative_to(_project_source(projection)) or
+                    _inspect_project(path) != "" or
+                    _index_generation(SimpleNamespace(path=project / SubagentRunIndex.filename)) != generation):
+                return None
+        # 到这里已排除活跃占用、多项目和欠账；勿给忙碌 owner 再解码一遍预留账本。
+        if start[4] is not None:
+            ledger = _read_ledger(directory)
+            if ledger["reservations"] or (ledger["workspaces"] and ledger["workspaces"] != [str(project)]):
+                return None
+        stamp = _capacity_source_stamp(directory, project)
+        if stamp is not None and stamp[:len(start)] == start:
+            return project, stamp, time.monotonic() + _PROJECT_DEFERRAL_RECHECK_SECONDS
+    except (OSError, ValueError, TypeError, sqlite3.Error, OwnerCapacityUnavailable, SubagentRunIndexUnavailable):
+        return None
+
+
 def _run_owner_capacity_maintenance(directory, *, page_limit=_MIGRATION_PAGE):
     workspace = directory.parent.parent.parent
     if directory_generation(workspace) is None:
         # 已删除 owner 由下一次真实请求初始化，过期维护线程不冒充该请求重建。
         return False
     projection = _capacity_index(directory)
+    proof = getattr(projection, "_maintenance_idle", None)
+    if proof is not None and time.monotonic() < proof[2] and _capacity_source_stamp(directory, proof[0]) == proof[1]:
+        return False
+    projection._maintenance_idle = None
     more = _maintain_capacity_slice(projection, page_limit=page_limit)
     projection.checkpoint_oversized_wal()
+    if not more:
+        projection._maintenance_idle = _capacity_idle_proof(projection)
     return more
 
 

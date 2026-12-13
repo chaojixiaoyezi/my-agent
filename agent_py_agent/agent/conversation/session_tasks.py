@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
@@ -282,7 +284,20 @@ def _learning_root_stamp(store):
         info = root.lstat()
     except OSError:
         return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
     return root, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _learning_empty_recheck(stamp):
+    # 仅目录物理为空时没有旧文件可被原位改写；探一项即可。其余沿用原五秒索引复核。
+    try:
+        with os.scandir(stamp[0]) as entries:
+            if next(entries, None) is None:
+                return 60.0
+    except OSError:
+        pass
+    return 5.0
 
 
 def completed_learning_repair_due(host):
@@ -327,7 +342,9 @@ def repair_pending_completed_task_learning_wakes(host, *, deadline: float | None
             if (stamp and not pending and page["coverage"] == "complete" and page.get("load_errors") == []
                     and page["next_cursor"] is None and stamp == _learning_root_stamp(store)):
                 # 规范任务原子替换会改变目录戳。旧写者原位修改仍由原索引双条探测自愈。
-                host._completion_empty_page = (stamp, time.monotonic() + 5.0)
+                pause = _learning_empty_recheck(stamp)
+                if stamp == _learning_root_stamp(store):
+                    host._completion_empty_page = (stamp, time.monotonic() + pause)
     while pending and (deadline is None or time.monotonic() < deadline):
         task = pending[0]
         try:
