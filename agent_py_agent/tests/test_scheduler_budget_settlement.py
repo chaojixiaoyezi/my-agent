@@ -17,9 +17,10 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.scheduler import dispatch, repository, watchdog
 from agent_py_agent.agent.scheduler.alert_delivery import delivery_event_key
-from agent_py_agent.tests.test_scheduler_budget_closeout import clock, work
+from agent_py_agent.tests import test_scheduler_budget_closeout as closeout
 from agent_py_agent.tests.test_scheduler_run_budget import OWNERS, _start
 
+clock, work = closeout.clock, closeout.work
 pytestmark = pytest.mark.parametrize('owner', OWNERS)
 
 
