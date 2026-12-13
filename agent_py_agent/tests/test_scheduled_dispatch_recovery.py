@@ -1,0 +1,180 @@
+"""同一调度轮次的让行、停止和重核；只用合成运行账、进程事实和本地唤醒。"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.conversation import runtime, task_resources
+from agent_py_agent.agent.scheduler import control, dispatch
+from agent_py_agent.agent.scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.tests.test_scheduled_claim_convergence import (
+    _cancelled,
+    _claim,
+    _closed,
+    _sweep,
+)
+from agent_py_agent.tests.test_scheduled_claim_convergence import case as case
+
+
+@pytest.fixture
+def round_case(case, tmp_path, monkeypatch):
+    c = case
+    c.agent = SimpleNamespace(
+        conversation_store=c.store, scheduler_repository=c.repo, scheduler_service=c.service,
+        subagents=SimpleNamespace(runtime_db=c.db), subagent_runs_for_request=lambda *_a, **_kw: [],
+        home_paths=SimpleNamespace(owner_home_dir=tmp_path, owner_id=c.repo.owner["id"]),
+    )
+    c.service.round_supervision = SimpleNamespace(agent=c.agent)
+    c.live = False
+    monkeypatch.setattr(task_resources, "round_process_facts", lambda *_a: (c.live, c.live, []))
+    c.notices = []
+    publish = dispatch._AttentionWake.publish
+
+    def observe(wake, service, **kwargs):
+        c.notices.append(wake.job_id)
+        return publish(wake, service, **kwargs)
+
+    monkeypatch.setattr(dispatch._AttentionWake, "publish", observe)
+    return c
+
+
+def _change(c, **fields):
+    # 模拟已持久化的在途收据或旧版形状；状态变更仍由被测入口完成。
+    with c.repo._mutation_scope() as (store, admission):
+        store["runs"][c.key].update(fields)
+        c.repo._write_store_unlocked(store, admission)
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "blocked", "busy"])
+def test_retired_resume_returns_its_claim_and_never_fabricates_success(round_case, monkeypatch, outcome):
+    c = round_case
+    first = _claim(c)
+    c.repo.mark_run_running(c.key, first.claim_id, now=1002)
+    assert c.service.release(first, now=1003)
+    claim = c.service.claim_wake(c.signal, now=1004, lease_seconds=10).claim
+    assert claim.run["started_at"] == 1002
+    scheduler = runtime.BackgroundMainAgentScheduler({
+        "runtime": runtime.BackgroundMainAgentRuntime(agent=c.agent, store=c.store),
+        "store": c.store, "scheduler_service": c.service,
+    })
+
+    def retire(_deps, request):
+        assert request["task_id"] == c.key
+        status = "cancelled" if outcome == "busy" else outcome
+        c.store.tasks.update_status({"task_id": c.key, "status": status, "expected_status": "active"})
+        c.store.wakes.mark_handled(c.signal.wake_signal_id, now=1005)
+        c.live = outcome == "busy"
+
+    monkeypatch.setattr(runtime.background_claim, "run_claimed", retire)
+    result = runtime._execute_wake_signal(scheduler, c.signal, lifecycle_reason=c.signal.reason,
+                                          reason=c.signal.reason, claim=claim, now=1005)
+    if outcome == "busy":
+        row = c.repo.get_active_run(c.key)
+        assert not result.terminal and row["status"] == "waiting" and not row["claim_id"]
+        assert not c.service.reconcile_waiting_run(c.key, now=1006)
+        c.live = False
+        assert c.service.reconcile_waiting_run(c.key, now=1007)
+    else:
+        assert result.terminal and c.notices == [c.job]
+    assert _closed(c, "failed" if outcome == "blocked" else "cancelled")["started_at"] == 1002
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_open_effect_never_becomes_a_clean_cancel(round_case, release):
+    c = round_case
+    claim = _cancelled(c, confirmed=True)
+    _change(c, pending_effects={"model:turn": "receipt-pending"})
+    if release:
+        assert c.service.release(claim, now=1005)
+    _sweep(c, "page", 1012)
+    row = _closed(c, "unknown")
+    assert row["error_code"] == CANCEL_UNCONFIRMED_CODE and row["reexecutable"] is False
+    assert row["cancel_cleanup_confirmed"] is False and row["pending_effects"]
+    assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
+
+
+@pytest.mark.parametrize("active", ["main", "child", "process"])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_expired_stop_keeps_lane_until_every_execution_exits(round_case, active, confirmed):
+    c = round_case
+    main = c.db.record_run_creation(owner_id=c.repo.owner["id"], conversation_task_id=c.key,
+                                    thread_id=c.thread, run_id=c.key, role="main")
+    held = main
+    if active == "child":
+        held = c.db.record_run_creation(owner_id=c.repo.owner["id"], conversation_task_id=c.key,
+                                        thread_id=c.thread, run_id="sample-child", role="child", parent_run_id=c.key)
+        assert held["task_run_id"] == main["task_run_id"]
+    if active != "main":
+        c.db.settle_agent_run(agent_run_id=main["agent_run_id"], attempt_id=main["attempt_id"], status="cancelled")
+    c.live = active == "process"
+    claim = _cancelled(c, confirmed=confirmed)
+    _sweep(c, "page", 1012)
+    row = c.repo.get_active_run(c.key)
+    assert row is not None and row["status"] == "waiting" and not row["claim_id"]
+    assert not c.service.release(claim, now=1013)
+    assert not c.service.reconcile_waiting_run(c.key, now=1014)
+    assert not c.repo.reserve_due_runs(now=1600)
+    assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
+    if not confirmed:
+        outcome = dispatch.settle_unconfirmed_cancellation(
+            c.agent, c.repo, row, attempts=8, held=True, processes_confirmed=not c.live, now=1610)
+        assert not outcome.get("settled") and c.repo.get_active_run(c.key)["status"] == "waiting"
+    if active != "process":
+        assert c.db.get_attempt(held["attempt_id"])["status"] == "running"
+        c.db.settle_agent_run(agent_run_id=held["agent_run_id"], attempt_id=held["attempt_id"], status="cancelled")
+    c.live = False
+    c.repo.record_cancel_cleanup(c.key, confirmed=True)
+    c.service.reconcile_waiting_run(c.key, now=1611)
+    _closed(c, "cancelled")
+    assert c.db.get_task_run(main["task_run_id"])["closed_at"] > 0
+
+
+def test_heartbeat_retry_counts_only_start_errors_across_yields(round_case, monkeypatch):
+    c = round_case
+    assert c.service.release(_claim(c), now=1002)
+    scheduler = SimpleNamespace(store=c.store, scheduler_service=c.service, claim_ttl_seconds=10)
+    clock = [1003]
+    monkeypatch.setattr(runtime, "_EXPLICIT_BACKGROUND_CLOCK", SimpleNamespace(get=lambda: False))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def fail():
+        raise RuntimeError("synthetic heartbeat")
+
+    monkeypatch.setattr(c.service, "heartbeat", lambda *a, **kw: SimpleNamespace(start=fail))
+    for instant in (1003, 1006):
+        clock[0] = instant
+        with pytest.raises(RuntimeError, match="synthetic heartbeat"):
+            runtime._claim_scheduler_wake(scheduler, c.signal, now=999)
+        if instant == 1003:
+            row = c.repo.get_active_run(c.key)
+            assert row and row["status"] == "queued" and row["claim_epoch"] == 2
+            assert row["updated_at"] == 1003
+            another = c.service.claim_wake(c.signal, now=1004).claim
+            assert c.service.release(another, now=1005)
+    row = _closed(c, "failed")
+    assert row["ended_at"] == 1006 and row["error_code"] == "SCHEDULER_HEARTBEAT_START_FAILED"
+    assert c.notices == [c.job] and c.store.wakes.pending_one(c.signal.wake_signal_id) is None
+
+
+def test_recover_selected_monitor_consumes_only_expired_start(round_case):
+    c = round_case
+    untouched = _claim(c)
+    local = c.repo.owner["provider"] == "local"
+    actor = None if local else SimpleNamespace(channel="feishu", actor_id="ou_example", owner_id=c.repo.owner["id"])
+    job, _ = c.repo.create_job(SchedulerJobCreateRequest(
+        name="待恢复轮次", prompt="合成任务", thread_id=c.thread,
+        creator={"local": True} if local else {"channel": actor.channel, "actor_id": actor.actor_id},
+        schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"},
+        source_request_id="other", misfire_grace_seconds=60, now=900,
+    ))
+    c.service.enqueue_ready_runs(now=1000)
+    signal, = [item for item in c.store.wakes.pending() if item.metadata.get("scheduler_job_id") == job["job_id"]]
+    row = c.repo.claim_run(signal.root_task_id, now=1001, lease_seconds=10, wake_signal_id=signal.wake_signal_id)
+    result = control.recover_monitor(c.agent, c.repo, job["job_id"], c.repo.get_job(job["job_id"])["version"],
+                                     actor=actor)
+    assert result["recovered_run_ids"] == [row["run_id"]] and result["runs"] == []
+    assert c.repo.get_active_run(c.key)["claim_id"] == untouched.claim_id
+    assert c.notices == [job["job_id"]]
+    assert c.repo.history(job_id=job["job_id"])[0][0]["error_code"] == "SCHEDULER_START_TIMEOUT"
