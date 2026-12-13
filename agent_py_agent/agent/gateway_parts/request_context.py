@@ -12,7 +12,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from concurrent.futures import wait as wait_futures
 from contextlib import closing, contextmanager
 from contextvars import copy_context
@@ -84,7 +84,86 @@ _HISTORY_REPAIR_SLICE_SECONDS = 0.1
 # 读取会话记账文件与账本连接时采用的短等待预算。
 _LEDGER_READ_TIMEOUT_SECONDS = 0.02
 _HISTORY_REPAIR_LOCK = threading.Lock()
-_HISTORY_REPAIR_QUEUE: OrderedDict[tuple[str, str], object] = OrderedDict()
+
+
+class _HistoryRepairQueue(MutableMapping):
+    """由原队列锁保护；每键一个堆位，覆写重排而不积累过期节点。"""
+
+    def __init__(self):
+        self._rows = {}
+        self._order = []
+        self._positions = {}
+        self._serial = 0
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __getitem__(self, key):
+        return self._rows[key]
+
+    def _place(self, index, entry):
+        self._order[index] = entry
+        self._positions[entry[2]] = index
+
+    def _restore(self, index, entry):
+        heap = self._order
+        while index and heap[(index - 1) // 2] > entry:
+            parent = (index - 1) // 2
+            self._place(index, heap[parent])
+            index = parent
+        while 2 * index + 1 < len(heap):
+            child = 2 * index + 1
+            if child + 1 < len(heap) and heap[child + 1] < heap[child]:
+                child += 1
+            if heap[child] >= entry:
+                break
+            self._place(index, heap[child])
+            index = child
+        self._place(index, entry)
+
+    def __setitem__(self, key, row):
+        # 立即作业用本次入队时刻排序，持续新入队不能挤掉已经到期的旧重试。
+        self._serial += 1
+        entry = (row[2] or time.monotonic(), self._serial, key)
+        self._rows[key] = row
+        index = self._positions.get(key)
+        if index is None:
+            index = len(self._order)
+            self._order.append(entry)
+        self._restore(index, entry)
+
+    def __delitem__(self, key):
+        del self._rows[key]
+        index = self._positions.pop(key)
+        last = self._order.pop()
+        if index < len(self._order):
+            self._restore(index, last)
+
+    def next_due(self):
+        return self._order[0][0] if self._order else None
+
+    def take(self, maximum, now, running):
+        # 同键在途至多占满并行槽数，暂时越过它们再原序归还。
+        jobs, blocked = [], []
+        while self._order and len(jobs) < maximum and self._order[0][0] <= now:
+            entry = self._order[0]
+            key = entry[2]
+            row = self.pop(key)
+            if key in running:
+                blocked.append((entry, row))
+            else:
+                jobs.append((key, row[0], row[1]))
+        for entry, row in blocked:
+            self._rows[entry[2]] = row
+            self._order.append(entry)
+            self._restore(len(self._order) - 1, entry)
+        return jobs
+
+
+_HISTORY_REPAIR_QUEUE = _HistoryRepairQueue()
 _HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
 _HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], tuple[str, tuple]] = OrderedDict()
 _HISTORY_REPAIR_WAKE: set = set()
@@ -723,23 +802,27 @@ def _waiting_history_namespace(root):
     return [info.st_dev, info.st_ino]
 
 
+def _indexed_history_queue():
+    global _HISTORY_REPAIR_QUEUE
+    # 旧内存队列整体替换时，在原锁内一次接管，随后只按键维护。
+    if not isinstance(_HISTORY_REPAIR_QUEUE, _HistoryRepairQueue):
+        indexed = _HistoryRepairQueue()
+        indexed.update(_HISTORY_REPAIR_QUEUE)
+        _HISTORY_REPAIR_QUEUE = indexed
+    return _HISTORY_REPAIR_QUEUE
+
+
 def gateway_history_repairs_due() -> bool:
-    now = time.monotonic()
     with _HISTORY_REPAIR_LOCK:
-        return len(_HISTORY_REPAIR_RUNNING) < _HISTORY_REPAIR_PARALLELISM and any(
-            not_before <= now for _, _, not_before, _ in _HISTORY_REPAIR_QUEUE.values())
+        earliest = _indexed_history_queue().next_due()
+        return (len(_HISTORY_REPAIR_RUNNING) < _HISTORY_REPAIR_PARALLELISM
+                and earliest is not None and earliest <= time.monotonic())
 
 
-# LLM: OPT-O11：只读队列，不取作业、不改运行位。已到期但被并行上限或同键运行挡住的也算 0（调用方据此保持原节拍）；
-#   入队与作业结束都会经 _notify_history_repairs 唤醒车道，所以空载等待只需不越过这里给出的最早 not_before。
-# 函数用途: 返回历史修复队列里最早一笔作业距可跑还有几秒；队列为空返回 None。
 def gateway_history_repair_due_seconds() -> float | None:
-    now = time.monotonic()
     with _HISTORY_REPAIR_LOCK:
-        if not _HISTORY_REPAIR_QUEUE:
-            return None
-        earliest = min(not_before for _, _, not_before, _ in _HISTORY_REPAIR_QUEUE.values())
-    return max(0.0, earliest - now)
+        earliest = _indexed_history_queue().next_due()
+    return None if earliest is None else max(0.0, earliest - time.monotonic())
 
 
 def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
@@ -750,14 +833,8 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     now = time.monotonic()
     with _HISTORY_REPAIR_LOCK:
         maximum = min(max(0, limit), _HISTORY_REPAIR_PARALLELISM - len(_HISTORY_REPAIR_RUNNING))
-        jobs = []
-        for key, (store, failures, not_before, _) in _HISTORY_REPAIR_QUEUE.items():
-            if len(jobs) >= maximum:
-                break
-            if key not in _HISTORY_REPAIR_RUNNING and not_before <= now:
-                jobs.append((key, store, failures))
+        jobs = _indexed_history_queue().take(maximum, now, _HISTORY_REPAIR_RUNNING)
         for key, _, _ in jobs:
-            del _HISTORY_REPAIR_QUEUE[key]
             _HISTORY_REPAIR_RUNNING.add(key)
     if len(jobs) == 1:
         _maintain_history_repair(jobs[0])
