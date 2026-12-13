@@ -279,8 +279,8 @@ def test_discovery_record_still_protects_against_idle_discard():
     assert key not in registry._activity_at
 
 
-# LLM: 两条 Gateway 发现入口（后台主循环发现页、孤儿收敛播种）都在作用域内补登记：登记时刻前进，活动时刻不动。
-# 函数用途: 验证 gateway_loops 的两条发现入口不推进 owner 活动时刻。
+# LLM: Gateway 后台主循环发现页在作用域内补登记：登记时刻前进，活动时刻不动（孤儿收敛的同步播种入口已删除）。
+# 函数用途: 验证 gateway_loops 的发现入口不推进 owner 活动时刻。
 def test_gateway_discovery_entries_record_without_activity(monkeypatch):
     owner = OwnerIdentity.provider_user("feishu", "u2")
     key = (owner.provider, owner.owner_kind, owner.owner_id)
@@ -291,22 +291,6 @@ def test_gateway_discovery_entries_record_without_activity(monkeypatch):
     future.set_result(SimpleNamespace(hard_owners=[owner], soft_owners=[], next_cursor=None))
     supervisor._apply_owner_discovery(future, None, 60.0)
     assert key in registry._recorded_at and key not in registry._activity_at
-
-    reconciler = object.__new__(loops._GatewayOrphanReconciler)
-    reconciler._registry = registry
-    reconciler._base_agent = SimpleNamespace(home_paths=SimpleNamespace(owners_dir="/nonexistent"),
-                                             config=SimpleNamespace(owner_agent_pool_max_agents=8))
-    reconciler._discovery_cursor = None
-
-    def seed(target, owners_dir, *, limit, after_cursor):
-        target.record(owner, hard=True)
-        return SimpleNamespace(next_cursor=None, seeded=1, scanned=1)
-
-    monkeypatch.setattr(loops, "seed_registry_page_from_disk", seed)
-    before = registry._recorded_at[key]
-    time.sleep(0.002)
-    reconciler._seed_owner_registry()
-    assert registry._recorded_at[key] > before and key not in registry._activity_at
 
 
 # LLM: 空载发现每次都调这个游标读口：游标值不变时不能开写事务（否则 runtime.db WAL 前进，规划器误判有写入）。

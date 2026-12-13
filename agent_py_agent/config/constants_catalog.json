@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2034,
+  "count": 2036,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10434,6 +10434,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "同一进程两次检查遥测封口卷到期的最短间隔秒数。"
+    },
+    {
+      "name": "ORPHAN_JOURNAL_PAGE",
+      "file": "agent_py_agent/agent/owner_activity_index.py",
+      "value": 256,
+      "unit": "",
+      "category": "其它",
+      "description": "网关每拍至多读取的持久未结标记行数（一页）；更多变化留到下一拍续读。"
+    },
+    {
+      "name": "_ORPHAN_JOURNAL_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/owner_activity_index.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "超时",
+      "description": "提交路径只做尽力标记：忙等上限内写不进，进程内提示和冷兜底仍在。"
     },
     {
       "name": "_QUERY_BYTES",

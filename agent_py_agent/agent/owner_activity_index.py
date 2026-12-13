@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -28,28 +29,148 @@ def next_hint_revision() -> int:
         return _REVISION
 
 
+# 跨进程未结标记：每个 owner 一行，seq 取单行计数器（只增不减，删行不会让新标记落在读者游标之后）。
+# 写者在提交后覆盖本 owner 的 seq；网关按 seq 游标翻页，证实空闲后按所见 seq CAS 删行。c5 不读这两张表。
+_ORPHAN_JOURNAL_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS orphan_journal_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS orphan_changes (owner_ref TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS orphan_changes_seq ON orphan_changes(seq)",
+)
+# 提交路径只做尽力标记：忙等上限内写不进，进程内提示和冷兜底仍在。
+_ORPHAN_JOURNAL_TIMEOUT_SECONDS = 1.0
+# 网关每拍至多读取的持久未结标记行数（一页）；更多变化留到下一拍续读。
+ORPHAN_JOURNAL_PAGE = 256
+
+
+def orphan_owner_ref(home):
+    """owner home（含符号链接别名）→ (agent home 根, 规范 owner 编号)；不是规范 owner home 返回 None。"""
+    try:
+        path = Path(os.path.realpath(home))
+    except (TypeError, ValueError, OSError):
+        return None
+    parts = path.parts
+    if len(parts) > 3 and parts[-3:-1] == ("owners", "local"):
+        return path.parents[2], "local/" + parts[-1]
+    if (len(parts) > 5 and parts[-5:-3] == ("owners", "providers") and parts[-2] in ("users", "groups")
+            and parts[-3:-1] != ("local", "users")):
+        return path.parents[4], "/".join(parts[-4:])
+    return None
+
+
+def orphan_journal_path(root) -> Path:
+    return Path(root) / "global_index" / "owner_activity.sqlite3"
+
+
+def _open_orphan_journal(path, *, install):
+    from .io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
+
+    if install:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with close_sqlite_on_error(open_budgeted_sqlite(path, timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS)) as conn:
+        # 标记只是提示：WAL 下不逐次 fsync，进程崩溃不丢，掉电丢的由启动发现与冷兜底补齐。
+        conn.execute("PRAGMA synchronous=NORMAL")
+        if install:
+            ensure_sqlite_wal(conn)
+            with conn:
+                for statement in _ORPHAN_JOURNAL_SCHEMA:
+                    conn.execute(statement)
+        return conn
+
+
+def _note_orphan_journal(root, ref) -> bool:
+    path = orphan_journal_path(root)
+    for install in (False, True):
+        try:
+            with closing(_open_orphan_journal(path, install=install)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("INSERT INTO orphan_journal_meta(id, seq) VALUES(1, 1) "
+                             "ON CONFLICT(id) DO UPDATE SET seq=seq+1")
+                conn.execute("INSERT INTO orphan_changes(owner_ref, seq) "
+                             "VALUES(?, (SELECT seq FROM orphan_journal_meta WHERE id=1)) "
+                             "ON CONFLICT(owner_ref) DO UPDATE SET seq=excluded.seq", (ref,))
+            return True
+        except (sqlite3.Error, OSError):
+            continue  # 首次缺库/缺表时建表重试一次；仍失败留给进程内提示与冷兜底。
+    return False
+
+
+class OrphanJournalReader:
+    """控制线程独占的一条读连接；库被替换（inode 变化）或读错后下次重开。"""
+
+    def __init__(self, root):
+        self.path = orphan_journal_path(root)
+        self._conn = None
+        self._identity = None
+
+    def _connection(self):
+        try:
+            info = os.stat(self.path)
+            identity = (info.st_dev, info.st_ino)
+        except FileNotFoundError:
+            identity = None
+        if self._conn is not None and identity == self._identity:
+            return self._conn
+        self.close()
+        conn = _open_orphan_journal(self.path, install=True)
+        info = os.stat(self.path)
+        self._conn, self._identity = conn, (info.st_dev, info.st_ino)
+        return conn
+
+    def last_seq(self) -> int:
+        try:
+            row = self._connection().execute("SELECT seq FROM orphan_journal_meta WHERE id=1").fetchone()
+        except sqlite3.Error:
+            self.close()
+            raise
+        return int(row[0]) if row else 0
+
+    def read(self, after: int):
+        try:
+            return self._connection().execute(
+                "SELECT owner_ref, seq FROM orphan_changes WHERE seq>? ORDER BY seq LIMIT ?",
+                (after, ORPHAN_JOURNAL_PAGE)).fetchall()
+        except sqlite3.Error:
+            self.close()
+            raise
+
+    def clear(self, ref: str, seq: int) -> None:
+        """只删读者见过的那一版；写者其后覆盖的更新 seq 保留。"""
+        conn = self._connection()
+        try:
+            with conn:
+                conn.execute("DELETE FROM orphan_changes WHERE owner_ref=? AND seq<=?", (ref, seq))
+        except sqlite3.Error:
+            self.close()
+            raise
+
+    def close(self):
+        conn, self._conn, self._identity = self._conn, None, None
+        if conn is not None:
+            conn.close()
+
+
 class OrphanChanges:
-    """按提交顺序只记 owner 根；读者各持游标，不抢走别的控制器的提示。"""
+    """按提交顺序只记 (根, owner 编号)；读者各持游标。持久日志先写，跨进程与重启都能看到。"""
 
     capacity = 16_384
 
     def __init__(self):
         self._sequence = 0
-        self._ring: list[Path] = []
+        self._ring: list[tuple[Path, str]] = []
 
     def note(self, home):
         if not home:
             return
-        try:
-            path = Path(home).absolute()
-        except (TypeError, ValueError, OSError):
+        located = orphan_owner_ref(home)
+        if located is None:
             return
-        # 旧修订锁只保护内存槽位。路径处理、去重、身份解析和存储操作全部在锁外。
+        _note_orphan_journal(*located)
+        # 旧修订锁只保护内存槽位。路径解析和存储操作全部在锁外。
         with _REVISION_LOCK:
             if len(self._ring) < self.capacity:
-                self._ring.append(path)
+                self._ring.append(located)
             else:
-                self._ring[self._sequence % self.capacity] = path
+                self._ring[self._sequence % self.capacity] = located
             self._sequence += 1
 
     def cursor(self):
@@ -60,8 +181,8 @@ class OrphanChanges:
         with _REVISION_LOCK:
             start = max(after, self._sequence - len(self._ring))
             end = min(start + 256, self._sequence)
-            paths = tuple(self._ring[i % self.capacity] for i in range(start, end))
-        return end, paths, start != after
+            refs = tuple(self._ring[i % self.capacity] for i in range(start, end))
+        return end, refs, start != after
 
 
 orphan_changes = OrphanChanges()

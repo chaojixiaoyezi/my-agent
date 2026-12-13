@@ -1224,7 +1224,10 @@ class RuntimeRepository(
             existing = read_host_command(conn, request)
             if existing is not None:
                 return existing
-            return insert_host_command(conn, request, now=time.time())
+            binding = insert_host_command(conn, request, now=time.time())
+        # 新开的宿主命令运行与执行轮同样是孤儿监督义务；提交后才发表。
+        note_orphan_change(self.db_path.parent)
+        return binding
 
     # LLM: 只读原请求绑定，查询不能补建链、重开 attempt 或消除 UNKNOWN；联测请求冲突和损坏记录。
     # 函数用途: 供宿主命令查询或重送前取得原始执行身份。

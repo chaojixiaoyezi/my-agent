@@ -46,6 +46,30 @@ from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.tests.test_gateway_owner_retention import retire_unpinned_managed
+
+
+# LLM: 同步 tick 已删除；按异步控制器跑一拍：base 到期，在册 owner 立即全量巡检，同步执行器收集报告。
+# 函数用途: 同步驱动孤儿控制器一拍并返回各车道报告。
+def _drive_orphan_reconciler(reconciler) -> list[dict[str, object]]:
+    from concurrent.futures import Future
+
+    reports: list[dict[str, object]] = []
+
+    # 类用途: 立即执行提交并返回已结 future。
+    class _Sync:
+        # 函数用途: 同步执行一次提交并记录结果。
+        def submit(self, fn, *args):
+            future = Future()
+            result = fn(*args)
+            reports.append(result)
+            future.set_result(result)
+            return future
+
+    reconciler._base_executor = reconciler._owner_executor = _Sync()
+    reconciler._base_pending, reconciler._base_next_at = True, 0.0
+    reconciler._async_tick(now=reconciler._base_next_at + 1.0)
+    reconciler._collect_finished_sweeps()
+    return reports
 from agent_py_agent.tests.test_memory_curator import _m2_service
 from agent_py_agent.tests.test_memory_curator_v2 import (
     _conversation,
@@ -635,7 +659,7 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         assert supervisor._curator_pin_stacks == {}
         retire_unpinned_managed(managed)
 
-        # ---- 3) _GatewayOrphanReconciler._sweep_owner 和 tick 走 managed_pool 并持 pin ----
+        # ---- 3) _GatewayOrphanReconciler._sweep_owner 和异步控制拍走 managed_pool 并持 pin ----
         reconciler = gateway_loops._GatewayOrphanReconciler(context)
         reconciler._managed_owner_pool = managed
         # 使用全新登记表确保冷状态下仅存在未实例化软 owner 时 tick 不会主动构造它。
@@ -651,19 +675,20 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
 
         monkeypatch.setattr(reconciler, "_sweep", fake_sweep)
         monkeypatch.setattr(reconciler, "_ensure_owner_pool", lambda: None)
-        monkeypatch.setattr(reconciler, "_seed_owner_registry", lambda: None)
 
-        # 只有 soft owner（无 hard_snapshot）：tick 不得物化 alice。
-        reconciler.tick()
+        # 只有 soft owner（无 hard_snapshot）：控制拍不得物化 alice。
+        _drive_orphan_reconciler(reconciler)
         assert sweep_pins == []
         assert managed.gauges()["cached"] == 0
 
-        # 记录为 hard owner 后：_sweep_owner 与 tick 经 managed_pool 巡检并持 pin。
+        # alice 有了提交提示后：_sweep_owner 与控制拍经 managed_pool 巡检并持 pin。
         reconciler._registry.record(alice, hard=True)
         report = reconciler._sweep_owner(alice, "local/user/alice")
-        assert report == {"owner": "local/user/alice", "state": "ok"}
+        # 巡检报告另带空闲判定字段（orphan_idle 等）；这里只核租用与巡检本身。
+        assert {key: report[key] for key in ("owner", "state")} == {"owner": "local/user/alice", "state": "ok"}
         assert managed.gauges()["pinned"] == 0
-        reports = reconciler.tick()
+        reconciler._watch(alice, changed=True)
+        reports = _drive_orphan_reconciler(reconciler)
         assert any(r.get("owner") == "local/user/alice" for r in reports)
         assert len(sweep_pins) == 2 and all(pins >= 1 for _, pins in sweep_pins)
         assert managed.gauges()["pinned"] == 0
