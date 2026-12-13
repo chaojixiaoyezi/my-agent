@@ -14,7 +14,7 @@ import pytest
 from agent_py_agent.agent.conversation import background_restart_recovery as recovery
 from agent_py_agent.agent.conversation import background_shutdown as bg
 from agent_py_agent.agent.conversation.claim_execution_binding import ClaimExecutionBinding
-from agent_py_agent.agent.gateway_parts import request_execution
+from agent_py_agent.agent.gateway_parts import daemon_metadata, request_execution
 from agent_py_agent.agent.gateway_parts import restart_service as rs
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -219,7 +219,7 @@ def test_bounded_update_20_turns_200_scheduled_and_pending_commits(host, monkeyp
         clock = Clock()
         for module in (bg, gateway, handover, rs):
             mp.setattr(module, "time", clock)
-        mp.setattr(handover, "is_pid_alive", lambda pid: _stop(host, clock, mp, signals, commits))
+        mp.setattr(daemon_metadata, "process_identity_is_live", lambda identity: _stop(host, clock, mp, signals, commits))
         assert gateway.cmd_gateway_stop(_args()) == 0
         assert clock.now - clock.started == pytest.approx(6)
         assert clock.now - clock.started <= 15
@@ -229,10 +229,12 @@ def test_bounded_update_20_turns_200_scheduled_and_pending_commits(host, monkeyp
         for item in control.slices:
             item.claims.clear()
     rs.reset_restart_drain_state()
-    monkeypatch.setattr(handover, "is_pid_alive", lambda pid: False)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda identity: False)
     marker = handover.take_restart_marker(host.paths)
     assert marker and rs.restart_completed_path(host.paths).exists()
-    assert rs.consume_restart_marker(host.paths, old_pid_alive=lambda pid: True) is None
+    with monkeypatch.context() as mp:
+        mp.setattr(daemon_metadata, "process_identity_is_live", lambda identity: True)
+        assert rs.consume_restart_marker(host.paths, old_pid_alive=lambda pid: True) is None
     assert rs.consume_restart_marker(host.paths, old_pid_alive=lambda pid: False,
                                      now=marker["drained_at"] + 3600, consume=False) == marker
     ledger = _install_memory_stores(host, effects, monkeypatch)
@@ -268,13 +270,21 @@ def test_timeout_shared_even_after_marker_no_second_grace(host, monkeypatch):
     clock = Clock()
     for module in (gateway, handover, rs):
         monkeypatch.setattr(module, "time", clock)
-    monkeypatch.setattr(handover, "is_pid_alive", lambda pid: True)
+    strict = {}
+
+    def alive(identity):
+        if not strict:
+            strict.update(rs.submit_restart_request(
+                host.paths, target_pid=identity["pid"], requester={"kind": "cli"}, reason="",
+                cooldown_seconds=0, operation="stop_for_update", config=host.agent.config,
+            ))
+        return True
+
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", alive)
     assert gateway.cmd_gateway_stop(_args(2.75)) == 2
     assert clock.now - clock.started == pytest.approx(2.75)
     request = rs.pending_restart_request(host.paths, pid=os.getpid())
     assert request and rs.restart_request_remaining(request, 15, now=clock.time()) == pytest.approx(0)
-    strict = rs.submit_restart_request(host.paths, target_pid=os.getpid(), requester={"kind": "cli"},
-        reason="", cooldown_seconds=0, operation="stop_for_update", config=host.agent.config)
     assert strict["status"] == "conflict"
 
 
@@ -355,7 +365,8 @@ def test_no_second_grace_when_final_checkpoint_arrives_just_before_deadline(host
     for module in (gateway, handover, rs):
         monkeypatch.setattr(module, "time", clock)
 
-    def alive(pid):
+    def alive(identity):
+        pid = identity["pid"]
         if not rs.restart_completed_path(host.paths).exists():
             request = rs.pending_restart_request(host.paths, pid=pid)
             clock.sleep(2.5)
@@ -369,7 +380,7 @@ def test_no_second_grace_when_final_checkpoint_arrives_just_before_deadline(host
             assert rs.update_checkpoint_ready(marker)
         return True
 
-    monkeypatch.setattr(handover, "is_pid_alive", alive)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", alive)
     assert gateway.cmd_gateway_stop(_args(2.75)) == 2
     assert clock.now - clock.started == pytest.approx(2.75)
 
