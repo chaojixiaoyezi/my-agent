@@ -1399,18 +1399,6 @@ class RecoveryPendingIndex:
                 _regular_identity(self.path), kind, self._get(db, f"directory_{kind}"), info,
             )
 
-    # LLM: S4-5f：只读快照，不登记、不改游标。T5A-05：签名 = 本类进展计数（_note_progress 在写前登记、审计发现、确认、
-    #   唤醒、隔离、删除的同一事务里递增），只读 meta 一行，O(1)：不再按 pending!=0 扫全表（部分索引只覆盖 pending=1，
-    #   pending=0 的历史行可留 365 天）、不再对全部积压做摘要，也不随另一类（回执）的登记变化。审计轮转不算进展。
-    #   计数随库重建从 0 重来，签名同时带库文件身份，重建后不会恰好等于重建前的签名。
-    #   读失败（库缺失、忙、版本不符）原样抛出，由调用方按“有活”处理。
-    # 函数用途: 返回本类恢复投影的进展签名，供维护车道判断一步是否有任何持久进展。
-    def progress_signature(self, kind: str) -> tuple[tuple[int, int] | None, int]:
-        if kind not in {"terminal", "receipt"}:
-            raise ValueError("invalid recovery projection kind")
-        with self._read_connection() as db:
-            return _regular_identity(self.path), int(self._get(db, f"progress_{kind}", "0") or "0")
-
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
     def caught_up(self, kind: str) -> bool:
