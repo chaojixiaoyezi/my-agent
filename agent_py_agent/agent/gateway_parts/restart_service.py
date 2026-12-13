@@ -338,7 +338,7 @@ def submit_restart_request(
         incumbent_identity = existing.get("target_process_identity")
         if (existing.get("schema") == REQUEST_SCHEMA
                 and existing.get("status") in {"pending", "cleanup_started"}
-                and not _pending_handover_expired(existing, now=current)
+                and not _pending_checkpoint_expired(existing, now=current)
                 and existing.get("target_pid") == target_pid
                 and (target_identity is None or incumbent_identity in (None, target_identity))):
             if (existing.get("operation", "restart") != operation
@@ -439,8 +439,10 @@ def pending_restart_request(paths: GatewayPaths, *, pid: int, blocking: bool = T
     return payload if payload.get("target_pid") == pid else None
 
 
-def _pending_handover_expired(request: dict, *, now: float) -> bool:
-    # 只替换已过原回执时限、尚未进入不可逆收尾的请求。无时限不等于到期。
+def _pending_checkpoint_expired(request: dict, *, now: float) -> bool:
+    # 普通排空仍由原宿主裁决到期/取消，后来的发起方只能合并或收到冲突。
+    if not update_checkpoint_requested(request):
+        return False
     requested_at = request.get("requested_at")
     if (request.get("status") != "pending" or type(requested_at) not in (float, int)
             or not math.isfinite(requested_at)):

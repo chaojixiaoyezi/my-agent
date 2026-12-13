@@ -199,7 +199,7 @@ def _install_memory_stores(host, effects, monkeypatch):
                                finish=lambda payload: rows[payload["thread_id"]].update(status="cancelled")),
     )
     monkeypatch.setattr(sched, "_runner_liveness", lambda _: "dead")
-    monkeypatch.setattr(recovery, "_resolve_stores", lambda agent, candidate: (home, store))
+    monkeypatch.setattr(recovery, "_resolve_stores", lambda agent, candidate, *, checkpoint: (home, store))
     monkeypatch.setattr(recovery, "_scheduler_repo", lambda agent, home: MemoryScheduler())
     return ledger
 
@@ -292,7 +292,8 @@ def test_no_sequential_controller_timeouts(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(gateway_loops, "time", clock)
     child = SimpleNamespace(join=lambda timeout: clock.sleep(timeout))
-    gateway_loops._shutdown_background_main(SimpleNamespace(shutdown=lambda: None), (child,) * 4)
+    supervisor = SimpleNamespace(shutdown=lambda: None, _shutdown_control=SimpleNamespace(update_deadline=clock.now + 10))
+    gateway_loops._shutdown_background_main(supervisor, (child,) * 4)
     assert clock.now - clock.started == pytest.approx(2)
 
 

@@ -236,7 +236,8 @@ def test_original_conversation_workspace_survives_successor_cwd_change(tmp_path,
     before.mkdir(parents=True)
     agent = SimpleNamespace(home_paths=home if owner.provider == "local" else host,
                             conversation_store=SimpleNamespace(storage=SimpleNamespace(root=after)))
-    scope = recovery._resolve_stores(agent, {"owner_home": str(home.owner_home_dir), "conversation_root": str(before)})
+    ref = {"owner_home": str(home.owner_home_dir), "conversation_root": str(before)}
+    scope = recovery._resolve_stores(agent, ref, checkpoint=True)
     assert scope is not None
     original_home, store = scope
     assert original_home.owner_id == home.owner_id and store.storage.root == before

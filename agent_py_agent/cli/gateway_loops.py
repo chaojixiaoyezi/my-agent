@@ -276,12 +276,11 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
                 _run_request_dispatch(dispatcher, stop_event)
             finally:
                 sweeper_stop.set()
-                deadline = getattr(stop_event, "cleanup_deadline", None)
+                deadline = getattr(stop_event, "update_deadline", None)
                 if lanes is not None:
-                    wait = _MAINTENANCE_LANE_JOIN_SECONDS
-                    lanes.stop(wait if deadline is None else min(wait, max(0.0, deadline - time.monotonic())))
+                    lanes.stop(_update_join_wait(deadline, _MAINTENANCE_LANE_JOIN_SECONDS))
                 if sweeper_thread is not None:
-                    sweeper_thread.join(timeout=2 if deadline is None else min(2, max(0.0, deadline - time.monotonic())))
+                    sweeper_thread.join(timeout=_update_join_wait(deadline, 2.0))
         except BaseException:
             # 仍需收原执行责任；排空出错不覆盖派发首因。
             try:
@@ -3112,11 +3111,17 @@ def _shutdown_background_main(
     if callable(shutdown):
         shutdown()
     control = getattr(supervisor, "_shutdown_control", None)
-    wait = control.restart_cleanup_wait(2.0) if hasattr(control, "restart_cleanup_wait") else 2.0
-    deadline = time.monotonic() + wait
+    deadline = getattr(control, "update_deadline", None)
+    if deadline is not None:
+        deadline = min(deadline, time.monotonic() + 2.0)
     for thread in controller_threads:
         if thread is not None:
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            thread.join(timeout=_update_join_wait(deadline, 2.0))
+
+
+def _update_join_wait(deadline: float | None, maximum: float) -> float:
+    """更新停机共享原期限，其余路径仍各自等待完整的局部额度。"""
+    return maximum if deadline is None else min(maximum, max(0.0, deadline - time.monotonic()))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -4336,7 +4341,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         tracked_soft.clear()
                 if running_retires:
                     try:
-                        wait(running_retires, timeout=self._shutdown_control.restart_cleanup_wait(2.0))
+                        wait(running_retires, timeout=_update_join_wait(self._shutdown_control.update_deadline, 2.0))
                     except Exception:
                         pass
                 for key, stack in pin_items:

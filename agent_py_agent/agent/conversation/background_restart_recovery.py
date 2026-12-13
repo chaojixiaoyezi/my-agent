@@ -123,7 +123,7 @@ def _recover_update_ref(agent, candidate, identity, request_id):
     thread = candidate.get("thread_id")
     if not all(_key(candidate.get(key)) for key in ("thread_id", "claim_id", "pending_wake")):
         return "background_resume_ref_incomplete"
-    resolved = _resolve_stores(agent, candidate)
+    resolved = _resolve_stores(agent, candidate, checkpoint=True)
     if resolved is None:
         return "background_owner_scope_changed"
     home, store = resolved
@@ -173,7 +173,7 @@ def _recover_update_ref(agent, candidate, identity, request_id):
            "task_id": row.get("task_id"), "runtime_authority": authority, "attempt_generation": generation}
     if not _valid_ref(ref, identity):
         return "background_resume_ref_incomplete"
-    return _recover_ref(agent, ref, identity["pid"], request_id)
+    return _recover_ref(agent, ref, identity["pid"], request_id, checkpoint=True)
 
 
 def _key(value: object) -> bool:
@@ -213,7 +213,7 @@ def _valid_ref(ref: object, identity: dict) -> bool:
             and scheduler["run_id"] == ref["wake_task_id"] == ref["task_id"])
 
 
-def _resolve_stores(agent, ref):
+def _resolve_stores(agent, ref, *, checkpoint=False):
     # 路径来自原范围内的 claim，冷 owner 仍须在宿主自己的规范 home 中打开已有账本。
     raw_home, raw_root = ref.get("owner_home"), ref.get("conversation_root")
     if (not isinstance(raw_home, str) or not isinstance(raw_root, str)
@@ -235,9 +235,12 @@ def _resolve_stores(agent, ref):
     except FileNotFoundError:
         return None
     same_owner = owner.home_dir == Path(host.owner_home_dir)
-    if same_owner and agent.conversation_store.storage.root == conversation_root:
-        return host, agent.conversation_store
-    # 交接前后的 cwd 可以不同。冷热 owner 都只重开原 owner 规范 workspace 下的已有会话库。
+    if same_owner:
+        if agent.conversation_store.storage.root == conversation_root:
+            return host, agent.conversation_store
+        if not checkpoint:
+            return None
+    # 只有更新停机允许当前 owner 跨 cwd 接班；和冷 owner 一样仅重开原规范会话库。
     if (conversation_root.name != "conversations"
             or conversation_root.parent.parent != owner.workspace_dir / "runtime" / "workspaces"):
         return None
@@ -274,8 +277,8 @@ def _matching_pending_wake(store, ref):
                                  and wake.metadata.get("scheduler_job_id") == scheduler["job_id"])
 
 
-def _recover_ref(agent, ref: dict, runner_pid: int, request_id: str) -> str:
-    scope = _resolve_stores(agent, ref)
+def _recover_ref(agent, ref: dict, runner_pid: int, request_id: str, *, checkpoint=False) -> str:
+    scope = _resolve_stores(agent, ref, checkpoint=checkpoint)
     if scope is None:
         return "background_owner_scope_changed"
     home, store = scope

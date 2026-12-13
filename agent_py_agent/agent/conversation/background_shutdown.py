@@ -647,6 +647,12 @@ class BackgroundShutdown:
             with self.lock:
                 self._curator_stores.pop(ref, None)
 
+    @property
+    def update_deadline(self) -> float | None:
+        """仅显式更新停机限制原本独立的各维护线程等待。"""
+        with self.lock:
+            return self._restart_deadline if self._update_checkpoint else None
+
     def restart_cleanup_wait(self, maximum):
         """收尾仍消费原绝对期限；普通停止沿原局部预算。"""
         with self.lock:
