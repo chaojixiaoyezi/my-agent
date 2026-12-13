@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 
+from . import watchdog
 from .delivery_policy import (
     TARGET_DELIVERY_MODES,
     ScheduleDeliveryTargetUnauthorized,
@@ -341,15 +342,19 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
             from ..conversation.background_delivery import _uncommitted_delivery
 
             return _uncommitted_delivery('', 'suppressed')
-    if (run.get('makeup_for') and not (frozen and frozen.external_sent)
-            and delivery.task_status(request) in ('active', 'completed')):
+    # 先于多目标 outbox 和本机 transcript。迟到内容只交回调度历史，不生成待发信封。
+    stopped = watchdog.budget_blocks_effect(run, time.time(), kind='delivery')
+    if (not (frozen and frozen.external_sent) and
+            (stopped or run.get('makeup_for') and delivery.task_status(request) in ('active', 'completed'))):
         from ..conversation.background_delivery import _uncommitted_delivery
         business, *_ = _credential_safe_business(delivery, request, _business_result(content, options, {}), options)
         return _uncommitted_delivery(project_user_reply(business['content'], finalized=True).content, 'suppressed')
+    if stopped:
+        options['repair_sent_budget_receipt'] = True
     if normalize_delivery(run.get("delivery"))["mode"] not in TARGET_DELIVERY_MODES:
         topic = _topic_delivery(delivery, request, reconcile_only=options.get('frozen_retry') is not None)
         return (record_one(topic, request, context, content, **options)
-            if topic is not delivery else None)
+            if topic is not delivery or stopped else None)
     if not options.get("deliver") and not options.get("local_transcript_only"):
         return None
     repository = delivery.agent.scheduler_repository
@@ -358,6 +363,13 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
     context = replace(context, idempotency_key=f"scheduler-event:{event_key}")
     receipts = repository.delivery_receipts(run["run_id"], event_key=event_key)
     targets = _alert_delivery_plans(delivery.agent, request, context, run, receipts)
+    if stopped:
+        # 重投已发送回执时不能连带放行同一批里其它未发目标。
+        targets = {key: plan for key, plan in targets.items() if receipts.get(key, {}).get('external_sent') is True}
+        if not targets:
+            from ..conversation.background_delivery import _uncommitted_delivery
+
+            return _uncommitted_delivery('', 'suppressed')
     mode = normalize_delivery(run.get('delivery'))['mode']
     planned_specs = [spec for plan in targets.values() for spec in plan['specs']]
     business, withheld, cred_verified, cred_diagnostics = _credential_safe_business(

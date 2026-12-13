@@ -93,8 +93,7 @@ def scheduler_effect_scope(agent, task_id, operation_key, *, kind, allow_termina
         raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE') from exc
     if candidate is None:
         raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE')
-    if kind == 'model' and (candidate.get('cancel_reason') == watchdog.RUN_BUDGET_CODE
-                            or watchdog.budget_expired(candidate, time.time())):
+    if kind in ('model', 'delivery') and watchdog.budget_blocks_effect(candidate, time.time(), kind=kind):
         raise SchedulerEffectRejected(watchdog.RUN_BUDGET_CODE)
     if candidate.get('event_source') is None and replay_key is None:
         yield
@@ -107,6 +106,8 @@ def scheduler_effect_scope(agent, task_id, operation_key, *, kind, allow_termina
         else:
             lease = repository.begin_event_effect(candidate, operation_key, kind=kind, allow_terminal=allow_terminal)
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+        if getattr(exc, 'error_code', '') == watchdog.RUN_BUDGET_CODE:
+            raise SchedulerEffectRejected(watchdog.RUN_BUDGET_CODE) from exc
         raise SchedulerEffectRejected('SCHEDULER_EVENT_EFFECT_RETIRED') from exc
     try:
         yield lease if replay_key is not None else None

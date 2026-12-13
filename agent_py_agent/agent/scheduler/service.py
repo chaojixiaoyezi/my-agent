@@ -308,7 +308,7 @@ class SchedulerService:
             return SchedulerWakeClaimResult("busy")
         from .policy import queue_expired
 
-        if not pending_delivery and watchdog.budget_expired(claimed, _current_timestamp(now)):
+        if watchdog.budget_expired(claimed, _current_timestamp(now)):
             supervisor = getattr(self, 'round_supervision', None)
             if supervisor is not None and supervisor._check(claimed, _current_timestamp(now)):
                 return SchedulerWakeClaimResult("stale")

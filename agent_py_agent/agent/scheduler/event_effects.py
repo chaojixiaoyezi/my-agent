@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..common.heartbeat import process_start_time
 from ..common.json_io import JsonlObjectsReadReport, read_jsonl_objects_report
+from . import watchdog
 from .event_sources import event_run_current
 
 MAX_ACTIVE_EVENT_EFFECTS = 64
@@ -126,6 +127,10 @@ class SchedulerEventEffectOperations:
         with self._mutation_scope() as (store, admission):
             active, _error = self._parse_run(store['runs'].get(candidate['run_id']))
             run = active if active is not None else archived
+            # 候选快照与开始 CAS 之间可能刚好截止或被主动撤权。
+            if run and watchdog.budget_blocks_effect(run, time.time(), kind=kind):
+                raise SchedulerConflictError('本轮执行时限已到，未开始新的调用。请核对本轮记录。',
+                                             error_code=watchdog.RUN_BUDGET_CODE)
             if (active is None and (not allow_terminal or kind != 'delivery')
                     or run is None or active is None and run.get('status') not in {'done', 'failed', 'unknown', 'skipped', 'cancelled'}
                     or run.get('owner') != self.owner or run.get('event_source') != candidate.get('event_source')

@@ -339,8 +339,8 @@ def cancel_scheduled_task(agent, repository, run):
                 resource_scope = close_main_task_authority(agent.subagents.runtime_db,
                     owner_home=agent.home_paths.owner_home_dir, task_id=task_id, thread_id=thread_id)
                 main_signaled = interrupt_by_name(conversation_request_interrupt_name(task_id))
-                if link is not None and link.status == 'active':
-                    store.tasks.update_status({'task_id': task_id, 'status': 'cancelled', 'expected_status': 'active'})
+                if link is not None and (link.status == 'active' or budget and link.status in ('completed', 'done')):
+                    store.tasks.update_status({'task_id': task_id, 'status': 'cancelled', 'expected_status': link.status})
                 if (link is not None and link.status == 'active') or system_stop:
                     close_scheduled_successor_links(store, run_id=task_id, thread_id=thread_id, status='cancelled')
                 cancel_task_inputs(agent, task_id)

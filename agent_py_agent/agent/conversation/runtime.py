@@ -5583,17 +5583,28 @@ def _claim_scheduler_wake(
 # 只有"本轮已终态、同一 wake 仍冻结着待外发结果、监控未删除"才走单独重投；其余 stale 照旧结案。
 # 函数用途: 判断定时唤醒是否只剩冻结外发待重投。
 def _scheduled_delivery_pending(scheduler, signal) -> bool:
+    from ..scheduler import watchdog
+
     pending = scheduler.store.wakes.pending_one(signal.wake_signal_id)
-    if pending is None or cached_owner_delivery(pending) is None:
+    cached = cached_owner_delivery(pending) if pending is not None else None
+    if not cached or pending.root_task_id != signal.root_task_id:
         return False
     metadata = signal.metadata if isinstance(signal.metadata, dict) else {}
     job_id = str(metadata.get('scheduler_job_id') or '')
+    repository = scheduler.scheduler_service.repository
     try:
-        job = scheduler.scheduler_service.repository.get_job(job_id, include_deleted=True) if job_id else None
+        job = repository.get_job(job_id, include_deleted=True) if job_id else None
     except (OSError, ValueError, KeyError, LookupError):
         return False
-    return (isinstance(job, dict) and job.get('status') != 'deleted'
-            and signal.root_task_id not in (job.get('delivery_final') or {}))
+    if not isinstance(job, dict) or job.get('status') == 'deleted' or signal.root_task_id in (job.get('delivery_final') or {}):
+        return False
+    # 只读本轮准确终态。历史索引暂不可读时让原 wake 重试，不把缺证当作成功或丢弃义务。
+    run = repository.effect_run(signal.root_task_id, require_readable=True)
+    if (not run or run.get('job_id') != job_id or run.get('wake_signal_id') != signal.wake_signal_id
+            or run.get('thread_id') != signal.thread_id):
+        return False
+    # 已发回执只允许补 canonical，不允许再向渠道发送。
+    return cached.get('external_sent') is True or not watchdog.budget_blocks_effect(run, time.time(), kind='delivery')
 
 
 def _settle_lost_result(scheduler, signal):

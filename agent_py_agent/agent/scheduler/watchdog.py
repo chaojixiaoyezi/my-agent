@@ -103,6 +103,13 @@ def budget_expired(run, now):
     return bool(deadline and now >= deadline and not run.get('cancel_requested_at'))
 
 
+def budget_blocks_effect(run, now, *, kind):
+    # 按时完成但渠道暂时拒收的轮次，执行时限不抹去已存在的投递义务。
+    if run.get('cancel_reason') == RUN_BUDGET_CODE:
+        return True
+    return budget_expired(run, now) and not (kind == 'delivery' and run.get('ended_at'))
+
+
 def check_at(run, job, next_slot):
     # 活动期限一次冻结，进度、供应侧退避或已开工后让回队列均不能推迟它。
     due = _observation_at(run, job, next_slot)

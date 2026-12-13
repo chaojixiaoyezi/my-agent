@@ -808,7 +808,7 @@ class RoundSupervision:
                   store.tasks.transition_guard(task_id, blocking=False)):
                 if expired:
                     # 仅复核本轮身份，不再由旧的进度观察窗口延后截止。
-                    _, claim_id = round_claim_identity(agent, run, scope)
+                    task, claim_id = round_claim_identity(agent, run, scope)
                     next_watch.update(state='budget_exhausted', claim_id=claim_id,
                                       effects_possible=bool(run.get('active_effects') or run.get('effect_receipts')))
                 else:
@@ -821,8 +821,10 @@ class RoundSupervision:
                 marked = repo.update_round_check(run, next_watch, cancel_at=now)
                 if marked is None:
                     return
+                # 模型可能已写 completed，但还没结清本轮；只按门内刚读出的精确状态撤销。
+                expected = task.status if expired and task.status in ('completed', 'done') else 'active'
                 store.tasks.update_status({'task_id': task_id, 'status': 'cancelled',
-                                           'expected_status': 'active', 'now': now})
+                                           'expected_status': expected, 'now': now})
             return self._finish(marked, now)
         except WakeIndexRepairRequired as exc:
             try:
@@ -896,7 +898,18 @@ class RoundSupervision:
                 if not budget:
                     raise
                 effects = True
+        delivery_status = current.get('delivery_status') or ''
+        delivery_reason = current.get('delivery_reason') or ''
         if budget:
+            if delivery_status == 'pending':
+                from ..conversation.background_delivery import cached_owner_delivery
+
+                wake = service.pending_run_wake(current)
+                cached = cached_owner_delivery(wake) if wake else None
+                if cached and cached.get('external_sent') is True:
+                    delivery_status, delivery_reason = 'sent', 'canonical_pending'
+                else:
+                    delivery_status, delivery_reason = 'suppressed', reason
             now = max(now, time.time())
         status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', reason)
         receipt = {'schema': 'scheduler-round-stall.v1', 'settled_by': 'system', 'settled_at': now,
@@ -905,7 +918,7 @@ class RoundSupervision:
         repo.finish_waiting_run(run['run_id'], SchedulerRunFinish(status=status, error_code=code,
             error_message='本轮已到执行时限，未完成部分已请求停止。' if budget else '本轮执行停滞，已由调度器结束本轮。',
             response=('部分结果：\n' + '\n'.join(parts)) if parts else '',
-            delivery_status=current.get('delivery_status') or '', delivery_reason=current.get('delivery_reason') or '',
+            delivery_status=delivery_status, delivery_reason=delivery_reason,
             transcript_delivered=current.get('transcript_delivered') is True, reexecutable=False, now=now),
             expected_waiting=current, cancel_settlement=receipt)
         return True
