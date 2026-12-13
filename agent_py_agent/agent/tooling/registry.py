@@ -2461,22 +2461,18 @@ def _await_registry_mcp_dependencies(registry, allowed_tools, deadline, run_id, 
         )
         if exact or (allowed is None and (dynamic or eager)):
             expires = deadline if deadline is not None else start + config.connect_timeout
-            # A dynamic inventory request is not an execution dependency. Discover it
-            # on the existing per-client worker, with the shared endpoint's backoff.
-            # Explicit dependencies and surface-eager catalogs retain their deadline.
-            wait = exact or eager
+            # eager 只影响首轮展示。冻结快照前，冷目录与变更中的可见目录都要在原预算内等发现完成。
             if event is not None:
-                if wait:
-                    pending.append((event, expires))
+                pending.append((event, expires))
             elif not client.is_running() or client.tools_changed:
-                needed.append((client, expires, wait))
+                needed.append((client, expires))
     if needed and not cancellation_requested():
         with owner._mcp_prepare_lock:
             if registry._mcp_borrow_released or owner._mcp_closed.is_set():
                 return
-            claims = _claim_registry_connections(owner, [client for client, end, _ in needed if end > time.monotonic()])
-            pending.extend((owner._mcp_connecting[id(client)], end) for client, end, wait in needed
-                           if wait and id(client) in owner._mcp_connecting)
+            claims = _claim_registry_connections(owner, [client for client, end in needed if end > time.monotonic()])
+            pending.extend((owner._mcp_connecting[id(client)], end) for client, end in needed
+                           if id(client) in owner._mcp_connecting)
         _run_registry_connections(owner, claims, asynchronous=True)
     for event, expires_at in pending:
         while not event.is_set() and not cancellation_requested():
