@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
@@ -82,10 +82,24 @@ def _regular_identity(path: Path, *, require_owner=False) -> tuple[int, int] | N
     return (info.st_dev, info.st_ino) if info is not None else None
 
 
-def _verify_sidefiles(path: Path, *, transient_unlinked=False) -> None:
+def _generation_identity(path: Path) -> tuple[int, int] | None:
+    info = _regular_file_stat(path, require_owner=True)
+    if info is None:
+        return None
+    if not _windows_sqlite_platform() and info.st_mode & 0o077:
+        raise PermissionError("projection generation lock is not private")
+    return info.st_dev, info.st_ino
+
+
+def _verify_sidefiles(path: Path, *, transient_unlinked=False, require_wal_coverage=False) -> None:
     """辅助文件由SQLite原生生命周期管理；每次核实信任，不把inode当代次权威。"""
+    wal = None
     for suffix in ("-journal", "-wal", "-shm"):
-        _regular_file_stat(path.with_name(path.name + suffix), require_owner=True, transient_unlinked=transient_unlinked)
+        info = _regular_file_stat(path.with_name(path.name + suffix), require_owner=True, transient_unlinked=transient_unlinked)
+        if suffix == "-wal":
+            wal = info
+        elif suffix == "-shm" and require_wal_coverage and wal is not None and info is None:
+            raise _WalCoverageUnavailable(errno.EAGAIN, "readonly SQLite WAL coverage unavailable")
 
 
 class _WalCoverageUnavailable(BlockingIOError):
@@ -269,7 +283,7 @@ class ProjectionReadUnavailableError(OSError):
         self.sqlite_errorname = sqlite_errorname
 
 
-def projection_read_failure(exc, path, stage):
+def projection_read_failure(exc, path, stage, *, deadline_interrupted=False):
     from ..runtime_db.recovery_guard import (
         RuntimeDatabaseDeferred,
         classify_sqlite_operational_error,
@@ -296,6 +310,8 @@ def projection_read_failure(exc, path, stage):
         reason = "projection_path_access_denied"
     elif isinstance(exc, ValueError):
         reason = "projection_path_unverified"
+    elif deadline_interrupted and code == sqlite3.SQLITE_INTERRUPT and details.get("category") != "structural":
+        reason, retryable = "projection_read_deadline", True
     elif code == sqlite3.SQLITE_READONLY_ROLLBACK and details.get("category") != "structural":
         reason, retryable = "sqlite_hot_journal", True
     elif classify_sqlite_operational_error(exc) == "bounded_backoff":
@@ -320,6 +336,38 @@ def projection_read_failure(exc, path, stage):
 
 
 @contextmanager
+def _deadline_progress_guard(db, deadline, *, native_timeout, interrupted_out):
+    """物理连接只保留原生等待上限，当前借用的剩余预算不进入缓存键。"""
+    if deadline is None:
+        yield
+        return
+    check_io_deadline(deadline)
+    native_ms = int(native_timeout * 1000)
+    effective_ms = max(0, int(min(native_timeout, deadline - time.monotonic()) * 1000))
+    adjusted = effective_ms < native_ms
+    if adjusted:
+        db.execute(f"PRAGMA busy_timeout={effective_ms:d}").close()
+
+    def interrupt_on_deadline():
+        if time.monotonic() >= deadline:
+            interrupted_out[0] = True
+            return 1
+        return 0
+
+    db.set_progress_handler(interrupt_on_deadline, 64)
+    try:
+        check_io_deadline(deadline)
+        yield
+    finally:
+        # 租期层会记录 SQLite 错误并退役该连接，清理不能覆盖调用方的首因。
+        with suppress(sqlite3.Error):
+            db.set_progress_handler(None, 0)
+        if adjusted:
+            with suppress(sqlite3.Error):
+                db.execute(f"PRAGMA busy_timeout={native_ms:d}").close()
+
+
+@contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                require_private_directory: bool = True, timeout: float = 5.0,
                                stable_wal_snapshot: bool = False):
@@ -338,12 +386,14 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
 
     path = Path(path).absolute()
     now = time.monotonic()
-    capacity_deadline = now + min(max(0.0, timeout), SQLITE_POOLED_CAPACITY_WAIT_SECONDS) if blocking else now
+    native_timeout = max(0.0, timeout) if blocking else 0.0
+    capacity_deadline = now + min(native_timeout, SQLITE_POOLED_CAPACITY_WAIT_SECONDS) if blocking else now
     if deadline is not None:
         capacity_deadline = min(capacity_deadline, deadline)
     directory_capacity = None
     stage = "not_started"
     caller_error = False
+    deadline_interrupted = [False]
     try:
         check_read_cancelled()
         check_io_deadline(deadline)
@@ -359,7 +409,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             if identity is None:
                 raise FileNotFoundError(errno.ENOENT, "readonly SQLite database is missing")
             generation_path = path.with_name(path.name + ".generation.lock")
-            lock_identity = _regular_identity(generation_path, require_owner=True)
+            lock_identity = _generation_identity(generation_path)
             generation_guarded = lock_identity is not None and (parent_fd is not None or os.name == "nt")
             # S3-8a：只有保留了冷 WAL 的 immutable 连接才记下精确版本做前后比对。
             immutable_version = []
@@ -371,11 +421,11 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 # 后到恢复意图只能阻止后续准入，已有 SH 仍证明本次读的代次。
                 # 旧库短读后若首次出现侧车，仍沿主库 identity 和 WAL 快照复核。
                 if (lock_identity is not None or stage == "not_started") and (
-                        _regular_identity(generation_path, require_owner=True) != lock_identity):
+                        _generation_identity(generation_path) != lock_identity):
                     raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
                 if stage == "not_started" and runtime_db_recovery_pending(path):
                     raise RuntimeDatabaseDeferred("recovery_pending")
-                _verify_sidefiles(path, transient_unlinked=True)
+                _verify_sidefiles(path, transient_unlinked=True, require_wal_coverage=generation is not None)
                 if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
                     raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
 
@@ -398,13 +448,11 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                         check_io_deadline(deadline)
                         verify_read()
 
-            native_timeout = max(0.0, timeout) if blocking else 0.0
             connect_verified = False
 
             def connect():
                 nonlocal connect_verified
                 check_io_deadline(deadline)
-                budget = native_timeout if deadline is None or not blocking else max(0.0, deadline - time.monotonic())
                 uri = path.as_uri() + "?mode=ro"
                 options = {"cached_statements": 0} if stable_wal_snapshot else {}
                 if generation is not None and generation[0]:
@@ -418,7 +466,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     # 只复用同一 dev/inode/size/mtime/ctime 的冷 WAL 正证据，仍逐次核实侧车与完整代次。
                     known_wal = cold_wal_hint(generation[1])
                     near = None if known_wal else lowest_free_descriptor()
-                    probe = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=budget,
+                    probe = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=native_timeout,
                                             factory=_ProjectionSQLiteConnection, **options)
                     try:
                         cold_wal = known_wal or _is_cold_wal(path, generation[1][2], near=near)
@@ -444,7 +492,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                         error.sqlite_unclosed_factory_connection = probe
                         raise
                     check_io_deadline(deadline)
-                return sqlite3.connect(uri, uri=True, timeout=budget, factory=_ProjectionSQLiteConnection, **options)
+                return sqlite3.connect(uri, uri=True, timeout=native_timeout, factory=_ProjectionSQLiteConnection, **options)
 
             opened_new = False
 
@@ -457,26 +505,31 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 )
 
             verify_read()
-            # 未创建代次侧车的旧库仍可短读，前后核验侧车缺失；只缓存已有 SH 证据的普通读。
-            cache_generation = ((lock_identity, native_timeout)
-                                if generation_guarded and not stable_wal_snapshot and deadline is None else None)
+            # 先预约并核实整条目录链，再向作用域借连接；预约可能淘汰闲置项，不能预取旧引用。
+            # 未持代次共享锁或没有侧车时的稳定快照仍走短连接，绝不缓存 immutable 探针。
+            cache_generation = None
+            if generation_guarded and not (generation is not None and generation[0]):
+                cache_generation = (identity, lock_identity, require_private_directory, native_timeout, stable_wal_snapshot)
             with scoped_projection_read(path, open_guarded, generation=cache_generation) as db:
                 check_read_cancelled()
                 if opened_new and not connect_verified:
                     verify_read()
                 check_io_deadline(deadline)
-                stage = "started"
-                try:
-                    yield db
-                except BaseException as exc:
-                    # 同一 with 块可能还读取其他库，只为这条连接实际报告的热日志附上库名。
-                    physical = getattr(db, "_target", db)
-                    caller_error = not (
-                        isinstance(exc, sqlite3.Error)
-                        and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK
-                        and getattr(physical, "_lease_error", None) is exc
-                    )
-                    raise
+                with _deadline_progress_guard(
+                    db, deadline, native_timeout=native_timeout, interrupted_out=deadline_interrupted,
+                ):
+                    stage = "started"
+                    try:
+                        yield db
+                    except BaseException as exc:
+                        # 只转换本连接的预算中断或热日志；调用方自身的异常保持原样。
+                        code = getattr(exc, "sqlite_errorcode", None) if isinstance(exc, sqlite3.Error) else None
+                        physical = getattr(db, "_target", db)
+                        caller_error = not (
+                            (deadline_interrupted[0] and code == sqlite3.SQLITE_INTERRUPT)
+                            or (code == sqlite3.SQLITE_READONLY_ROLLBACK and getattr(physical, "_lease_error", None) is exc)
+                        )
+                        raise
                 check_read_cancelled()
                 check_io_deadline(deadline)
                 verify_read()
@@ -485,7 +538,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     except (OSError, ValueError, sqlite3.Error) as exc:
         if caller_error or classify_sqlite_operational_error(exc) == "integrity_review":
             raise
-        raise projection_read_failure(exc, path, stage) from exc
+        raise projection_read_failure(exc, path, stage, deadline_interrupted=deadline_interrupted[0]) from exc
     finally:
         if directory_capacity is not None:
             directory_capacity.release()
