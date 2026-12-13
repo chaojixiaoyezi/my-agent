@@ -4370,10 +4370,6 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 if executor is not None:
                     executor.shutdown(wait=False, cancel_futures=True)
             self._shutdown_control.wait()
-            for scheduler in (getattr(self, "_base_scheduler", None), *getattr(self, "_owner_schedulers", {}).values()):
-                close_planning = getattr(scheduler, "close_gateway_ready_planning", None)
-                if close_planning is not None:
-                    close_planning()
         except BaseException as exc:
             body_error = exc
             raise
@@ -4430,7 +4426,43 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     _evict_soft_curator_agent(owner_pool, key, managed_pool=managed_pool)
                 self._retain_owner_planner_scopes(set())
 
-            _cleanup_preserving_error(_cleanup_curator_and_scopes, body_error)
+            try:
+                _cleanup_preserving_error(self._shutdown_scheduler_planning, body_error)
+            except BaseException as exc:
+                body_error = exc
+                raise
+            finally:
+                _cleanup_preserving_error(_cleanup_curator_and_scopes, body_error)
+
+    def _shutdown_scheduler_planning(self):
+        # 仅停机时合并去重：退场通知可能尚未交换，或已摘除但还有运行中的末车道。
+        owners = getattr(self, "_owner_schedulers", {})
+        order = getattr(self, "_scheduler_order", {})
+        retiring = getattr(self, "_retiring_schedulers", {})
+        base = getattr(self, "_base_scheduler", None)
+        unique = {id(base): base}
+        unique.update((id(s), s) for s in owners.values())
+        unique.update((id(s), s) for s in retiring.values())
+        unique.update((id(row[0]), row[0]) for key, row in order.items() if key != _BASE_SCHEDULER_KEY)
+        self._base_scheduler = None
+        owners.clear()
+        order.clear()
+        retiring.clear()
+        for name in ("_urgent_schedulers", "_active_warmups", "_owner_warmups", "_learning_repair_pending",
+                     "_scheduler_history_pending", "_scheduler_history_results"):
+            getattr(self, name, {}).clear()
+        self._learning_repair_scheduler = self._learning_repair_future = self._scheduler_history_work = None
+        first_error = None
+        for scheduler in unique.values():
+            try:
+                close = getattr(scheduler, "close_gateway_ready_planning", None)
+                if close is not None:
+                    close()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     # LLM: 异常由 typed 退避组件隔离，不能终止 supervisor、消费事件或修改 Goal；慢流中的执行不经过此门。
     # LLM: 仅本宿主关闭期间的typed中断不计业务失败；其它异常仍沿原退避与结构化诊断。
@@ -4776,7 +4808,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             audit = now >= getattr(self, "_scheduler_audit_at", 0.0)
             if audit:
                 self._scheduler_audit_at = now + 2.0
-            self.__dict__.setdefault("_retiring_schedulers", set())
+            self.__dict__.setdefault("_retiring_schedulers", {})
             exits = self._take_pool_exits(pool, managed)
             activated = set()
             # 只记录两槽预热中的活动；收割、失败或离表时交给规划队列或原复核队列。
@@ -4926,7 +4958,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self._registry.retry_scheduler_checks((key,), activated=activated)
             return
         identity = id(agent)
-        self._retiring_schedulers.discard(identity)
+        parked = self._retiring_schedulers.pop(identity, None)
+        if parked is not None:
+            # 同一实例在末车道收割前重新入场：接回原调度器，不再构造第二份。
+            self._owner_schedulers.setdefault(identity, parked)
         if self._install_owner_scheduler(identity, agent):
             if identity not in self._scheduler_order:
                 self._idle_rotation = (None, 0, math.inf)
@@ -4970,10 +5005,11 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 self._idle_rotation = (None, 0, math.inf)
             if identity in busy:
                 if retiring is not None:
-                    retiring.add(identity)
+                    # 异步摘除可能已删主表。每个忙实例只保留一项，条目数不超过在途车道。
+                    retiring.setdefault(identity, self._owner_schedulers.get(identity, previous))
                 continue
             if retiring is not None:
-                retiring.discard(identity)
+                previous = retiring.pop(identity, previous)
             released.add(str(identity))
             scheduler = self._owner_schedulers.pop(identity, previous)
             try:
