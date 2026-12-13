@@ -203,3 +203,39 @@ def test_pending_round_parsers_isolate_bad_records(tmp_path, clock, kind):
     for pending in malformed:
         assert parse(pending) == (None, f'SCHEDULER_{kind.upper()}_INVALID'), pending
     assert parse(wrap(item))[1] == ''
+
+
+def test_delivery_admission_rechecks_clock_inside_begin(tmp_path, clock, monkeypatch):
+    agent, repo, _, claim, _ = _start(tmp_path, OWNERS[1], clock)
+    ctx = DeliveryContext('feishu', 'synthetic', task_id=claim.run_id, idempotency_key='crossing')
+    begin = repo.begin_event_effect
+
+    def cross_deadline(*args, **kwargs):
+        clock[0] += 600
+        return begin(*args, **kwargs)
+
+    monkeypatch.setattr(repo, 'begin_event_effect', cross_deadline)
+    with pytest.raises(SchedulerEffectRejected) as blocked:
+        run_scheduler_delivery(agent, ctx, ReplyEnvelope(content='合成临界答复'), lambda: pytest.fail('late admission'))
+    assert blocked.value.error_code == watchdog.RUN_BUDGET_CODE
+
+
+def test_prior_external_receipt_only_repairs_canonical_never_sends_again(tmp_path, clock):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, FakeDeliveryService
+
+    agent, repo, job, claim, signal = _start(tmp_path, OWNERS[1], clock)
+    store, service = agent.conversation_store, agent.scheduler_service
+    store.tasks.update_status({'task_id': claim.run_id, 'status': 'completed', 'expected_status': 'active'})
+    wake = store.wakes.cache_delivery(signal.wake_signal_id, {
+        'schema_version': 'wake-owner-delivery.v2', 'task_id': claim.run_id, 'reason': signal.reason,
+        'content': '截止前已发送', 'external_sent': True, 'receipt_id': 'synthetic-sent'})
+    clock[0] += 601
+    service.finish(claim, status='done', response='截止前已发送', delivery_status='pending', now=clock[0])
+    row, = repo.history(job_id=job['job_id'])[0]
+    assert row['delivery_status'] == 'sent' and row['cancel_reason'] == watchdog.RUN_BUDGET_CODE
+    assert runtime._scheduled_delivery_pending(SimpleNamespace(store=store, scheduler_service=service), wake)
+    channels = FakeDeliveryService()
+    worker = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    report = worker.redeliver_cached_wake(wake, channel='feishu', target='oc_synthetic', now=clock[0])
+    assert report.delivery_status == 'sent' and not channels.adapter('feishu').sent_messages
+    assert store.tasks.load(claim.run_id).status == 'cancelled'
