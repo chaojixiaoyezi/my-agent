@@ -128,7 +128,7 @@ def test_spawn_run_capture_and_input():
     raw = process_spawn.spawn_run(
         [sys.executable, "-I", "-B", "-S", "-c", raw_script],
         input=b"\x00\x01\xff",
-         stdin=None,
+        stdin=None,
         capture_output=True,
     )
     assert raw.returncode == 0
@@ -144,20 +144,11 @@ def test_spawn_run_capture_and_input():
 
 def test_spawn_run_timeout_kills_and_reaps_child(tmp_path):
     pid_file = tmp_path / "child.pid"
-    script = (
-        "import os, pathlib, sys, time; "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
-        "sys.stdout.write('partial-out'); sys.stdout.flush(); "
-        "sys.stderr.write('partial-err'); sys.stderr.flush(); "
-        "time.sleep(30)"
-    )
+    # sh starts in milliseconds even on a loaded host, and exec keeps the pid that wrote the file.
+    script = f'echo $$ > "{pid_file}"; printf partial-out; printf partial-err >&2; exec sleep 30'
     with pytest.raises(subprocess.TimeoutExpired) as exc_info:
-        process_spawn.spawn_run(
-            [sys.executable, "-I", "-B", "-S", "-c", script],
-            capture_output=True,
-            timeout=0.25,
-        )
-    assert exc_info.value.timeout == 0.25
+        process_spawn.spawn_run(["/bin/sh", "-c", script], capture_output=True, timeout=2)
+    assert exc_info.value.timeout == 2
     assert exc_info.value.stdout == b"partial-out"
     assert exc_info.value.stderr == b"partial-err"
     child_pid = int(pid_file.read_text(encoding="utf-8"))
