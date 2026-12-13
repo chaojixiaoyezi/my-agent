@@ -133,34 +133,48 @@ class OwnerActivityIndex:
 
     def priority_owners(self, *, now, facts_before, limit, include_maintenance=True):
         """到期项保留席位，读失败的 owner 到复核时刻后按最早尝试顺序重试。"""
+        owners, _ = self._priority_page(now, facts_before, limit, include_maintenance, paging=False)
+        return owners
+
+    def wake_priority_page(self, *, now, facts_before, limit, after):
+        """两条共享唤醒车道按前沿续取；不持有跨拍连接，也不因常驻到期项重复取表头。"""
+        return self._priority_page(now, facts_before, limit, False, paging=True, after=after)
+
+    def _priority_page(self, now, facts_before, limit, include_maintenance, *, paging, after=None):
         limit = max(1, int(limit))
+        # 冻结本轮上界，否则慢盘下刚复核过的行可能在轮末再次变旧，永远无法收尾。
+        now, facts_before, positions = after or (now, facts_before, {})
+        following = {}
         with closing(self._connect()) as conn:
-            unknown = deque(map(tuple, conn.execute(
-                f"SELECT provider,owner_kind,owner_id FROM owner_activity "
-                f"WHERE {_UNKNOWN_FACTS} AND {_LAST_FACT_ATTEMPT}<=MAX(0,?) "
-                f"ORDER BY {_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id LIMIT ?",
-                (facts_before, limit),
-            )))
-            stale = deque(map(tuple, conn.execute(
-                "SELECT provider,owner_kind,owner_id FROM owner_activity INDEXED BY owner_activity_known_checked "
-                f"WHERE {_KNOWN_FACTS} AND facts_checked_at<=? ORDER BY facts_checked_at LIMIT ?",
-                (facts_before, limit),
-            )))
+            def frontier(index, predicate, stamp, ceiling, *, by_owner=False):
+                if positions and index not in positions:
+                    return deque()  # 这一前沿已经耗尽。
+                rows = _frontier_rows(conn, index, predicate, stamp, ceiling, positions.get(index),
+                                      limit + int(paging), by_owner=by_owner)
+                if len(rows) > limit:
+                    rows.pop()
+                    last = rows[-1]
+                    following[index] = (last[3], last[:3] if by_owner else (last[4],))
+                return deque(row[:3] for row in rows)
+
+            unknown = frontier("owner_activity_unknown_attempt", _UNKNOWN_FACTS,
+                               _LAST_FACT_ATTEMPT, max(0, facts_before), by_owner=True)
+            stale = frontier("owner_activity_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
             deadlines = [
-                deque(map(tuple, conn.execute(
-                    f"SELECT provider,owner_kind,owner_id FROM owner_activity INDEXED BY owner_activity_ready_{column} "
-                    f"WHERE {_DEADLINE_READY_FACTS} AND {column}<=? ORDER BY {column} LIMIT ?",
-                    (now, limit),
-                )))
-                # 保留维护自己的原有候选；仅维护到期不应让唤醒发现反复读取同一批冷 owner。
+                frontier(f"owner_activity_ready_{column}", _DEADLINE_READY_FACTS, column, now)
                 for kind, column in _DEADLINES.items() if include_maintenance or kind != "maintenance"
             ]
 
         candidates = {}
-        _take_priority_candidates(deadlines, candidates, (limit + 1) // 2)
-        _take_priority_candidates([unknown, stale], candidates, limit)
-        _take_priority_candidates(deadlines, candidates, limit)
-        return list(candidates)
+        if paging:
+            # 每个前沿只取一片；整批交给发现器按数量和时间分拍，连 limit=1 时也不会饿死次前沿。
+            frontiers = [*deadlines, unknown, stale]
+            _take_priority_candidates(frontiers, candidates, sum(map(len, frontiers)))
+        else:
+            _take_priority_candidates(deadlines, candidates, (limit + 1) // 2)
+            _take_priority_candidates([unknown, stale], candidates, limit)
+            _take_priority_candidates(deadlines, candidates, limit)
+        return list(candidates), (now, facts_before, following) if following else None
 
     def forget_owner(self, owner):
         """只清失效投影，不删除任何owner权威文件。"""
@@ -168,6 +182,28 @@ class OwnerActivityIndex:
         with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key)
             conn.execute("DELETE FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key)
+
+
+def _frontier_rows(conn, index, predicate, stamp, ceiling, after, count, *, by_owner):
+    """沿已有部分索引定位。相同时间可能覆盖整库，先精确续完同值段，再取更晚的时间段。"""
+    tie = "provider,owner_kind,owner_id" if by_owner else "rowid"
+    query = (f"SELECT provider,owner_kind,owner_id,{stamp},rowid FROM owner_activity "
+             f"INDEXED BY {index} WHERE {predicate} AND {stamp}<=?")
+    rows = []
+    args = [ceiling]
+    if after is not None:
+        value, last = after
+        marks = ",".join("?" for _ in last)
+        rows = conn.execute(
+            f"{query} AND {stamp}=? AND ({tie})>({marks}) ORDER BY {tie} LIMIT ?",
+            (ceiling, value, *last, count),
+        ).fetchall()
+        if len(rows) == count:
+            return rows
+        query += f" AND {stamp}>?"
+        args.append(value)
+    rows.extend(conn.execute(f"{query} ORDER BY {stamp},{tie} LIMIT ?", (*args, count - len(rows))))
+    return rows
 
 
 def _take_priority_candidates(frontiers, candidates, limit):

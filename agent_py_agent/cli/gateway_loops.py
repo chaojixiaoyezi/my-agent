@@ -4619,10 +4619,12 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         if now < getattr(self, "_wake_discovery_retry_at", 0.0):
             return
         hints = getattr(self, "_wake_hints", None)
-        if now < self._next_wake_rescan_at and (hints is None or not self._wake_event.is_set()):
+        priority_wake = hints is not None and self._wake_event.is_set()
+        if now < self._next_wake_rescan_at and not priority_wake:
             return
-        if hints is not None:
+        if priority_wake:
             self._wake_event.clear()
+        if hints is not None:
             # 发现先消费事件，尚未轮到的 owner 也必须在下次访问时重新探测。
             getattr(self, "_owner_signature_probes", {}).clear()
         owners_dir = getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None)
@@ -4633,7 +4635,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         interval = min(self._wake_rescan_interval, hints.backstop) if hints is not None else self._wake_rescan_interval
         cursor = self._wake_discovery_cursor
         future = _owner_discovery_executor().submit(
-            discover_wake_pending_owner_page, owners_dir, limit=min(limit, _OWNER_SYNC_SLICE_COUNT), after_cursor=cursor)
+            discover_wake_pending_owner_page, owners_dir, limit=min(limit, _OWNER_SYNC_SLICE_COUNT), after_cursor=cursor,
+            **({"priority_wake": True} if priority_wake else {}),
+        )
         self._owner_discovery_pending = (future, cursor, interval)
 
     def _apply_owner_discovery(self, future, cursor, interval) -> None:

@@ -190,6 +190,8 @@ class _ActivityDiscovery:
         self._shared_sweep = shared_sweep
         self._sweep_cursor = None
         self._priority_tail = []
+        self._priority_cursor = None
+        self._priority_refresh = False
         self._page_lock = threading.Lock()
         self._closed = threading.Event()
 
@@ -199,12 +201,15 @@ class _ActivityDiscovery:
             if _ACTIVITY_BINDINGS.get(self.key) is self:
                 del _ACTIVITY_BINDINGS[self.key]
 
-    def page(self, owners_dir, *, limit, after_cursor):
+    def page(self, owners_dir, *, limit, after_cursor, priority_wake=False):
         # 原 orphan 与后台 wake 车道可能同时取页。串行保护同代 sweep 提示；
         # 关闭只撤销登记并置位，不等待慢盘或锁中的读取。
         with self._page_lock:
             if self._closed.is_set():
                 return OwnerWakeDiscoveryPage((), after_cursor, 0)
+            if priority_wake and (self._priority_tail or self._priority_cursor):
+                # 新到期时间可能落在旧续点之前；先续完原批，再从头检查一次，不能每次通知都重置。
+                self._priority_refresh = True
             return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
     def _page(self, owners_dir, *, limit, after_cursor):
@@ -215,10 +220,14 @@ class _ActivityDiscovery:
         if self._shared_sweep:
             after_cursor = self._sweep_cursor
         now = time.time()
-        priorities = self._priority_tail or self.index.priority_owners(
-            now=now, facts_before=now - self.freshness_seconds, limit=limit,
-            **({"include_maintenance": False} if self._shared_sweep else {}),
-        )
+        priority_cursor = self._priority_cursor
+        if self._priority_tail:
+            priorities = self._priority_tail
+        elif self._shared_sweep:
+            priorities, priority_cursor = self.index.wake_priority_page(
+                now=now, facts_before=now - self.freshness_seconds, limit=limit, after=priority_cursor)
+        else:
+            priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
         page = None
         if after_cursor is not None or started >= self.next_sweep_at:
             if after_cursor is None:
@@ -229,7 +238,9 @@ class _ActivityDiscovery:
         seen, hard, soft = set(), [], []
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
         for offset in range(max(len(priorities), len(disk))):
-            if self._shared_sweep and offset and time.monotonic() - started >= STORAGE_LANE_SLICE_MS / 1000:
+            if self._shared_sweep and offset and (
+                offset >= limit or time.monotonic() - started >= STORAGE_LANE_SLICE_MS / 1000
+            ):
                 self._priority_tail = priorities[offset:]
                 if offset < len(disk):
                     cursor = _identity_cursor(disk[offset - 1].identity)
@@ -259,6 +270,7 @@ class _ActivityDiscovery:
             self._priority_tail = []
         if self._shared_sweep:
             self._sweep_cursor = cursor
+            self._priority_cursor = priority_cursor
         if page is not None and cursor is None:
             self.next_sweep_at = time.monotonic() + self.sweep_seconds
             if not self._closed.is_set() and self.on_sweep_complete is not None:
@@ -267,8 +279,11 @@ class _ActivityDiscovery:
                 except Exception:
                     pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
-        if cursor is None and self._priority_tail:
+        pending = bool(self._priority_tail or self._priority_cursor)
+        if cursor is None and (pending or self._priority_refresh):
             cursor = ("", "", "")
+        if not pending:
+            self._priority_refresh = False
         return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft))
 
     def _priority_hint(self, owners_dir, key):
@@ -433,6 +448,7 @@ def discover_wake_pending_owner_page(
     *,
     limit: int = 64,
     after_cursor: OwnerWakeCursor | None = None,
+    priority_wake: bool = False,
 ) -> OwnerWakeDiscoveryPage:
     """Return one bounded, ordered page without starving owners after the cap.
 
@@ -444,7 +460,7 @@ def discover_wake_pending_owner_page(
         activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
     if activity is not None:
         try:
-            return activity.page(owners_dir, limit=limit, after_cursor=after_cursor)
+            return activity.page(owners_dir, limit=limit, after_cursor=after_cursor, priority_wake=priority_wake)
         except Exception:
             # 投影不是权威；索引读写失败仍执行下方同一原扫描，不另造事实判据。
             _LOGGER.warning("owner activity projection unavailable", exc_info=True)
