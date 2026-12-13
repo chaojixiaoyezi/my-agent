@@ -22,7 +22,6 @@ from typing import Any
 # 每条实际车道独立保存“宿主是否注入测试时钟”；生产claim不复用整轮维护前的旧时间。
 _EXPLICIT_BACKGROUND_CLOCK = ContextVar("explicit_background_clock", default=True)
 
-from ..agent_core.agent_tree.status import agent_tree_status_payload
 from ..agent_core.orchestration.coordinator_policy import coordinator_tool_boundary_text
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..backends.errors import (
@@ -4818,10 +4817,14 @@ class _BackgroundSchedulerThreadLaneMixin:
         normalized = str(thread_id or "").strip()
         if not normalized:
             return []
+        from ..runtime_db.schema import parked_runtime_connection_reuse
+
         current = now if now is not None else __import__("time").time()
         token = _EXPLICIT_BACKGROUND_CLOCK.set(now is not None)
         try:
-            return self._consume_ready_sources(now=current, target_thread_id=normalized)
+            # 仅复用短借用；领取事务仍独立，模型/工具长等待沿用既有闲置连接释放点。
+            with parked_runtime_connection_reuse("conversation.tick_thread"):
+                return self._consume_ready_sources(now=current, target_thread_id=normalized)
         finally:
             _EXPLICIT_BACKGROUND_CLOCK.reset(token)
 
@@ -6848,14 +6851,12 @@ class _BackgroundSchedulerExecutionMixin:
 
     def _runtime_facts(self) -> dict[str, object]:
         agent = getattr(self.runtime, "agent", None)
-        tree = agent_tree_status_payload(agent, {}) if agent is not None else {}
         return {
             "current_tool": str(getattr(agent, "_current_tool", "") or ""),
             "last_progress_at": float(getattr(agent, "_last_progress_at", 0.0) or 0.0),
             "last_progress_summary": str(getattr(agent, "_last_progress_summary", "") or ""),
-            "tree_status_buckets": tree.get("status_buckets")
-            if isinstance(tree.get("status_buckets"), dict)
-            else {},
+            # 旧 claim 保留字典字段；{} 表示未采样。恢复上下文与 /status 另按可见范围取树。
+            "tree_status_buckets": {},
             "progress_policy_load_errors": list(self.last_progress_policy_load_errors),
             "progress_policy_suppressed": list(self.last_progress_policy_suppressed),
         }
