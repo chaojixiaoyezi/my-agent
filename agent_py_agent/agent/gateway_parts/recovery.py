@@ -1528,7 +1528,7 @@ def mark_gateway_terminal_projection_complete(
             fresh = read_json_file_report(canonical).payload
             if fresh.get(TERMINAL_COMMIT_TOKEN) != token:
                 raise DataCorruptionError("原终态持久确认代次发生变化")
-            _confirm_terminal_durability(canonical, fresh)
+            _confirm_terminal_durability(canonical, fresh, trusted_root=paths.root)
             previous = read_json_file_report(marker).payload
     closeout_pending = _capability_closeout_pending(canonical_report.payload)
     stamps = {
@@ -3181,7 +3181,9 @@ def _processing_terminal_exists(paths, request_path, payload, *, include_sealed=
         ) from exc
 
 
-def _confirm_terminal_durability(canonical: Path, payload: dict, *, synced: bool = False) -> None:
+def _confirm_terminal_durability(
+    canonical: Path, payload: dict, *, synced: bool = False, trusted_root: Path | None = None,
+) -> None:
     from .durable_commit import (
         TERMINAL_COMMIT_TOKEN,
         reaffirm_durable_commit,
@@ -3228,7 +3230,9 @@ def _confirm_terminal_durability(canonical: Path, payload: dict, *, synced: bool
             confirmation = {"request_id": canonical.stem, TERMINAL_COMMIT_TOKEN: token}
             if partial:
                 # 只可在同一 canonical 完成介质屏障后补凭证；丢失的结算结果仍由原链重验。
-                repair_incomplete_terminal_projection(marker, {**confirmation, "settlement_pending": True})
+                if trusted_root is None:
+                    raise DataCorruptionError("gateway terminal repair requires an established root")
+                repair_incomplete_terminal_projection(trusted_root, marker, {**confirmation, "settlement_pending": True})
             else:
                 write_json_file_atomic(marker, {**old.payload, **confirmation})
     except (OSError, ValueError, DataCorruptionError) as exc:
@@ -3309,7 +3313,7 @@ def _commit_gateway_terminal_request(
         ):
             raise RuntimeError(f"conflicting gateway terminal outcome: {request_id}")
         display_source = existing_report.payload
-        _confirm_terminal_durability(canonical, display_source)
+        _confirm_terminal_durability(canonical, display_source, trusted_root=paths.root)
     else:
         # Commit the complete terminal authority before retiring the mutable
         # processing record. A crash can leave both files, but never leaves a
@@ -3321,7 +3325,7 @@ def _commit_gateway_terminal_request(
         # 只在首次提交时绑定系统新签的 token，恢复既存终态不会将老文件提升为新写。
         display_source["terminal_segment_generation"] = display_source[TERMINAL_COMMIT_TOKEN]
         write_json_file_atomic(canonical, display_source, durability="terminal")
-        _confirm_terminal_durability(canonical, display_source, synced=True)
+        _confirm_terminal_durability(canonical, display_source, synced=True, trusted_root=paths.root)
     _retire_confirmed_hot_request(paths, path, canonical, display_source, verify_identity=canonical_exists)
 
     from .terminal_closeout_intent import reap_terminal_closeout
@@ -3332,29 +3336,29 @@ def _commit_gateway_terminal_request(
         _report_gateway_side_effect_error("release_gateway_terminal_closeout", request_id, error)
     other_folder = paths.failed if target_dir == paths.done else paths.done
     other_projection = other_folder / f"{request_id}.json"
-    if other_projection.exists():
-        other_report = read_json_file_report(
-            other_projection,
-            context="gateway.terminal_projection.read",
+    if os.path.lexists(other_projection):
+        other_report = read_json_snapshot(
+            other_projection, trusted_root=paths.root, context="gateway.terminal_projection.read",
+            deadline=gateway_cleanup_deadline(),
         )
         if isinstance(other_report.source_error, (json.JSONDecodeError, UnicodeDecodeError)):
-            repair_incomplete_terminal_projection(other_projection, None)
+            repair_incomplete_terminal_projection(paths.root, other_projection, None)
         elif other_report.load_error is not None or not _same_gateway_terminal_outcome(
             other_report.payload, terminal_payload, paths=paths,
         ):
             raise RuntimeError(f"conflicting gateway terminal projection: {request_id}")
         else:
-            other_projection.unlink()
+            repair_incomplete_terminal_projection(paths.root, other_projection, None, duplicate=other_report.payload)
 
     target_dir.mkdir(parents=True, exist_ok=True)
     projection = target_dir / f"{request_id}.json"
-    if projection.exists():
-        projection_report = read_json_file_report(
-            projection,
-            context="gateway.terminal_projection.read",
+    if os.path.lexists(projection):
+        projection_report = read_json_snapshot(
+            projection, trusted_root=paths.root, context="gateway.terminal_projection.read",
+            deadline=gateway_cleanup_deadline(),
         )
         if isinstance(projection_report.source_error, (json.JSONDecodeError, UnicodeDecodeError)):
-            repair_incomplete_terminal_projection(projection, project_gateway_terminal_display(display_source))
+            repair_incomplete_terminal_projection(paths.root, projection, project_gateway_terminal_display(display_source))
         elif projection_report.load_error is not None or not _same_gateway_terminal_outcome(
             projection_report.payload, terminal_payload, paths=paths,
         ):
