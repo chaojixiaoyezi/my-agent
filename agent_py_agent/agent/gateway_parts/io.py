@@ -262,6 +262,39 @@ def write_json_file_atomic(
     _return_inbox_after_receipt(path, payload, inbox_paths=inbox_paths)
 
 
+def repair_incomplete_terminal_projection(path: Path, payload: dict | None) -> None:
+    """仅在同一回合已确认终态后使用。按原写锁复读，不能用旧读结果覆盖已修好的记录。"""
+    artifact = (path.parent.parent.name, path.parent.name)
+    if artifact == ("projection_state", "terminal_complete") and payload is not None:
+        kind = "confirmation"
+    elif artifact in {("requests", "done"), ("requests", "failed")}:
+        kind = path.parent.name
+    else:
+        raise ValueError("expected a derived gateway terminal record")
+    deadline = gateway_cleanup_deadline()
+    with _private_json_lock(path):
+        check_io_deadline(deadline)
+        raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=1024 * 1024)
+        if raw is None:
+            raise BlockingIOError("gateway terminal projection moved before repair")
+        try:
+            json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            reason = type(exc).__name__
+        else:
+            raise BlockingIOError("gateway terminal projection changed before repair")
+        check_io_deadline(deadline)
+        if payload is None:
+            # 另一展示目录只移走已经复验的半截副本，绝不在那里写相反的结果。
+            path.unlink()
+        else:
+            require_schema_generation(payload)
+            write_private_json_file_atomic_no_newline_unlocked(path, payload, deadline=deadline)
+    logging.getLogger(__name__).warning(
+        "GATEWAY_TERMINAL_PROJECTION_REBUILT artifact=%s reason=%s", kind, reason,
+    )
+
+
 # LLM: Gateway 临时文件清理只吞 OSError，不影响替换首因；调用方负责确定该路径确为自身暂存文件。
 # 函数用途: 尽力删除临时文件；删除失败不影响已经完成或即将重试的替换。
 def _unlink_tmp_file(tmp: Path) -> None:

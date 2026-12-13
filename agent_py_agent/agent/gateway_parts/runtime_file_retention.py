@@ -919,10 +919,27 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             verify()
 
 
+def _segment_lookup(paths, db, query, params=()):
+    """首次建库在建表之前已发表空文件。只在没有表、代次和段时认作尚未启用。"""
+    if db is None:
+        return None
+    try:
+        return db.execute(query, params).fetchone()
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        if (db.execute("PRAGMA user_version").fetchone() == (0,)
+                and db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+                and not _present(paths.root / "archive" / "segments")):
+            return None
+        # 检查期间首个建表事务可能已经提交。重读一次，实际的缺表/损坏仍按原异常上报。
+        return db.execute(query, params).fetchone()
+
+
 def gateway_terminal_packing_policy(paths, *, deadline=None):
     """读取该 owner 最近一次显式发表的分桶与切段参数。"""
     with _segment_index(paths, deadline=deadline) as db:
-        return db.execute("SELECT period,max_bytes FROM policy WHERE id=1").fetchone() if db else None
+        return _segment_lookup(paths, db, "SELECT period,max_bytes FROM policy WHERE id=1")
 
 
 def _release_terminal_loose_root(root, queue):
@@ -1024,7 +1041,7 @@ def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, st
                                     wait_for_index: bool = False):
     relative = "/".join(_key(directory, name))
     with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
-        row = db.execute(_ROW, (directory, name)).fetchone() if db is not None else None
+        row = _segment_lookup(paths, db, _ROW, (directory, name))
     check_io_deadline(deadline)
     return _read_row(paths, row, relative, stamp_only=stamp_only, deadline=deadline) if row is not None else None
 
@@ -1113,7 +1130,8 @@ def _publish(paths, members, *, legacy, now, period, max_bytes, deadline=None, d
                     row = segment, offset, len(frame), digest, relative, now, int(legacy)
                     added.append((directory, name, *row))
                 if _read_row(paths, row, relative) != raw:
-                    raise DataCorruptionError("gateway_terminal_segment_source_changed")
+                    raise DataCorruptionError("gateway_terminal_segment_source_changed",
+                                              record_family="gateway_terminal", invariant="segment_source_changed")
                 rows.append(row)
             if added or cohort is not None:
                 with db:
@@ -1165,6 +1183,29 @@ def _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
     return unlink_scope.enter_context(cold_segment_engine.unlink_permission(unlink_guard, packed_at))
 
 
+def _same_consumed_input_body(payload, published):
+    """只认同一次已消费回执的原序列化；热回退注记不是已发表段的一部分。"""
+    if not published or payload.get("state") != "consumed":
+        return False
+    direct = dict(payload)
+    if ("terminal_segment_generation" in direct
+            and direct.pop("terminal_segment_generation") != direct.get("prepared_payload_digest")):
+        return False
+    return serialize_private_json_no_newline(direct).encode("utf-8") == published
+
+
+def consumed_input_already_published(paths, receipt):
+    """热回退前复核本次写入是否已越过 SQLite 提交点，暂不可查时仍保留热件。"""
+    from .io import gateway_cleanup_deadline
+
+    try:
+        raw = lookup_gateway_terminal_segment(paths, "input_receipts", receipt.request_id + ".json",
+                                              deadline=gateway_cleanup_deadline())
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    return _same_consumed_input_body(receipt.to_dict(), raw)
+
+
 def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink, unlink_guard, unlink_scope,
                        deadline=None, database=None):
     parts = _key("input_receipts", name)
@@ -1189,7 +1230,16 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unli
                 or (target and _in_flight(paths, target + ".json"))):
             return 0, 0
         legacy = value.get("terminal_segment_generation") != value["prepared_payload_digest"]
-        members = [("input_receipts", name, before.content, before.stat.st_mtime_ns)]
+        raw = before.content
+        # 旧进程可能在索引事务提交后、确认位或清退前退出，回退热件比原帧多一个注记。
+        # 复用同一提交的正文；后续仍须重读索引、核验帧、清退前比对热件自身版本。
+        if not legacy and database is not None:
+            row = database.execute(_ROW, ("input_receipts", name)).fetchone()
+            if row is not None and not row[-1] and row[3] != cold_segment_engine.sha256_hex(raw):
+                published = _read_row(paths, row, f"input_receipts/{name}", deadline=deadline)
+                if _same_consumed_input_body(value, published):
+                    raw = published
+        members = [("input_receipts", name, raw, before.stat.st_mtime_ns)]
         rows, created = _publish(paths, members,
                                  legacy=legacy, now=now, period=period, max_bytes=max_bytes, deadline=deadline,
                                  database=database)
@@ -1835,7 +1885,8 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                         if time.monotonic() >= deadline:
                             break
                     else:
-                        result["errors"].append({"path": f"{directory}/{name}", "reason": type(exc).__name__})
+                        reason = exc.invariant if isinstance(exc, DataCorruptionError) else ""
+                        result["errors"].append({"path": f"{directory}/{name}", "reason": reason or type(exc).__name__})
             state = dict(directory=idx, cursor=cursor, pending=pending, finished=finished,
                          cohort_after=cohort_after, seed_after=seed_after, replay_pending=replay["pending"],
                          replay_ready=replay_ready)

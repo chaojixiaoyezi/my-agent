@@ -947,6 +947,7 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 
 def _commit_consumed_input_locked(paths, receipt):
     from .runtime_file_retention import (
+        consumed_input_already_published,
         gateway_terminal_packing_policy,
         write_consumed_gateway_input_locked,
     )
@@ -958,6 +959,9 @@ def _commit_consumed_input_locked(paths, receipt):
                 paths, receipt, period=policy[0], max_bytes=policy[1]):
             return
     except (OSError, ValueError, sqlite3.Error) as exc:
+        if policy is not None and consumed_input_already_published(paths, receipt):
+            # 本次的原帧已提交，保留逐字节相同的热副本，不再给它追加合包代次。
+            policy = None
         logging.getLogger(__name__).warning("Gateway 输入暂留热区 request_id=%s error=%s",
                                             receipt.request_id, type(exc).__name__)
     payload = receipt.to_dict()
