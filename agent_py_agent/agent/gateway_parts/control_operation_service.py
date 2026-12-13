@@ -1951,8 +1951,11 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
             return True
         if expired and physical == "unknown":
             return math.inf  # 仅等原进程的物证，沿用 quiet 车道封顶退避。
-        updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True,
-                                                  recorded_exit=physical == "observed")
+        # 只有核实过原代退出的回执才携带迟证；普通复查沿用原车道的调用合同。
+        if physical == "observed":
+            updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True, recorded_exit=True)
+        else:
+            updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True)
         if updated.state == "physical_exit_unconfirmed":
             mark_stop_obligation_state(paths, operation_id, _late_stop_proof_deadline(updated.stop_manifest),
                                        manifest=updated.stop_manifest)
