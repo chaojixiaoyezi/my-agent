@@ -3734,16 +3734,19 @@ class _BackgroundOwnerPlannerMixin:
     # 函数用途: 将指数退避限制在原有待办的最早可行动时间以内。
     def _owner_plan_idle_delay(
         self, scheduler: object, delay: float, planned_at: float, cooling: frozenset[str],
-        *, paged: bool = False,
+        *, paged: bool = False, deadline: float | None = None,
     ) -> float:
         store = getattr(scheduler, "store", None)
         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
         home = getattr(agent, "home_paths", None)
         root = getattr(getattr(store, "storage", None), "root", None)
         if root is not None and getattr(home, "owner_home_dir", None) and getattr(home, "owner_id", None) and (paged or not cooling):
+            read_until = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+            if deadline is not None:
+                read_until = min(read_until, deadline)
             complete, has_signals, due = _commit_gateway_background(
                 getattr(self, "_shutdown_control", None),
-                lambda: owner_wake_schedule(home.owner_home_dir, home.owner_id, root),
+                lambda: owner_wake_schedule(home.owner_home_dir, home.owner_id, root, read_until),
                 owner=home.owner_id, watermark="wake_schedule",
             )
             if complete and not has_signals:
@@ -3987,18 +3990,19 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         remaining = min(owner_count, getattr(self, "_thread_plan_remaining", 0) or owner_count)
         owner_order = _retain_background_owner_order(getattr(self, "_thread_plan_order", ()), schedulers)
         self._thread_plan_order = owner_order
-        segments = candidates_planned = 0
+        visited = segments = candidates_planned = 0
+        segment_limit = min(available, owner_count)
         # 2.8：规划阶段时间预算；至少规划一个 owner，用尽即停，下一拍从游标处继续，后面的 owner 不被饿死。
         plan_deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
         try:
-            # 每拍最多按入口空槽数访问 owner，下一拍从未访问的位置继续。
-            for _ in range(min(available, owner_count)):
-                if segments and time.monotonic() >= plan_deadline:
+            # 退避探测推进轮转游标但不占规划段；全退避时最多走一轮，也受总时限约束。
+            for _ in range(owner_count):
+                if segments >= segment_limit or (visited and time.monotonic() >= plan_deadline):
                     break
                 owner_key = owner_order[0]
                 owner_order.rotate(-1)
                 scheduler = schedulers[owner_key]
-                segments += 1
+                visited += 1
                 owner_limit = (
                     admin_per_owner_limit
                     if owner_key == _BASE_SCHEDULER_KEY or getattr(owner_key, "owner_kind", None) == "main"
@@ -4013,7 +4017,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     planned_at=planned_at,
                     planned_mono=planned_mono,
                     deadline=plan_deadline,
-                )[:available]
+                )
+                if pending is None:
+                    continue
+                segments += 1
+                pending = pending[:available]
                 candidates_planned += len(pending)
                 if pending and owner_count > 1:
                     self._submit_thread_candidates([(owner_key, scheduler, pending[:1])], available=available)
@@ -4029,7 +4037,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 self._submit_thread_candidates(candidates, available=available)
         finally:
             self._thread_submit_counts = (segments, candidates_planned)
-            self._thread_plan_remaining = max(0, remaining - segments) if len(self._inflight) < global_limit else 0
+            self._thread_plan_remaining = max(0, remaining - visited) if len(self._inflight) < global_limit else 0
 
     def _plan_owner_threads(
         self,
@@ -4042,8 +4050,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         planned_at: float,
         planned_mono: float,
         deadline: float,
-    ) -> list[str]:
-        """只在本 owner 的规划阶段激活 SQLite 作用域，返回后才提交车道。"""
+    ) -> list[str] | None:
+        """退避返回 None；空列表表示本段没有可提交车道。仅规划期激活 SQLite 作用域。"""
         from ..agent.io.sqlite_pool import nonblocking_sqlite_checkout
 
         owner_slots = max(0, owner_limit - len(active_threads))
@@ -4055,7 +4063,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             active = bool(active_threads) or id(agent) in active_agents
             wait, cap, signature, reset = self._owner_plan_backoff_state(owner_key, scheduler, active=active)
             if wait:
-                return []
+                return None
             with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
                 try:
                     # 给持久唤醒留一个存储分片。窗口较短时平分余量，保持同一轮的全局截止时间。
@@ -4089,7 +4097,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         delay = 0.0
                     else:
                         delay = self._owner_plan_idle_delay(
-                            scheduler, delay, planned_at, cooling, paged=callable(incomplete),
+                            scheduler, delay, planned_at, cooling, paged=callable(incomplete), deadline=deadline,
                         )
                 elif delay:
                     delay = 0.0

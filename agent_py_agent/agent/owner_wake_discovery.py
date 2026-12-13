@@ -2306,7 +2306,85 @@ def _repair_subagent_wake_page(owner_home, index, stamp, receipt, changes, now, 
     return verified != next_receipt or pending or bool(pending_projection_changes(owner_home, "wake"))
 
 
-def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True, deadline=None):
+# 规划线程只需是否有信号和最近期限。分页中间态不是空闲证明；本机提示仍留给持久索引确认。
+@dataclass(frozen=True)
+class _PlannerSchedule:
+    stamp: tuple
+    expires: float
+    source: int = 0
+    page: dict = field(default_factory=dict)
+    pending: bool = False
+    due: float | None = None
+
+
+_PLANNER_SCHEDULES: OrderedDict[tuple, _PlannerSchedule] = OrderedDict()
+
+
+def _schedule_row(source, value):
+    if source[-1] == "progress_policies":
+        policy = ProgressPolicy.from_dict(value)
+        if policy.enabled:
+            due = float(policy.next_due_at)
+            if not math.isfinite(due):
+                raise ValueError("invalid progress deadline")
+            return policy.thread_id, "progress", due
+    else:
+        signal = WakeSignal.from_dict(value)
+        if signal.status == "pending":
+            return signal.thread_id, "signal", None
+    return None
+
+
+def _planner_schedule(home, owner_id, root, parts, deadline):
+    def evidence():
+        # 写者序号在进程内单调增加。文件按原子替换发布，目录代次另覆盖进程外变化。
+        dirty = pending_projection_changes(root, "schedule")
+        return (tuple(_pending_source_stamp(home.joinpath(*part)) for part in parts),
+                max(dirty.values(), default=None))
+
+    key = (home.absolute(), owner_id, root.absolute())
+    stamp = evidence()
+    now = time.monotonic()
+    with _OWNER_FACT_LOCK:
+        memo = _PLANNER_SCHEDULES.get(key)
+        if memo is not None:
+            _PLANNER_SCHEDULES.move_to_end(key)
+    if memo is None or memo.stamp != stamp or now >= memo.expires:
+        memo = _PlannerSchedule(stamp, now + _HISTORY_REVERIFY_SECONDS)
+    elif memo.source == len(parts):
+        return True, memo.pending, memo.due
+
+    source, page, pending, due = memo.source, memo.page, memo.pending, memo.due
+    while source < len(parts) and time.monotonic() < deadline:
+        part = parts[source]
+        if stamp[0][source] is not None:
+            page = _directory_cursor_next(home, part, page, 16)
+            for index, name in enumerate(page["pending"]):
+                if time.monotonic() >= deadline:
+                    page = {**page, "pending": page["pending"][index:]}
+                    break
+                if not name.startswith(".") and name.endswith(".json"):
+                    row = _schedule_row(part, _wake_source_json(home.joinpath(*part, name), home))
+                    if row and row[1] == "signal":
+                        pending = True
+                    elif row:
+                        due = min(due, row[2]) if due is not None else row[2]
+            else:
+                page = {**page, "pending": []}
+            if page["pending"] or not page["eof"]:
+                break
+        source, page = source + 1, {}
+    if stamp != evidence():
+        return False, False, None
+    with _OWNER_FACT_LOCK:
+        _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due)
+        _PLANNER_SCHEDULES.move_to_end(key)
+        if len(_PLANNER_SCHEDULES) > _FACT_MAX_ENTRY_COUNT:
+            _PLANNER_SCHEDULES.popitem(last=False)
+    return (True, pending, due) if source == len(parts) else (False, False, None)
+
+
+def owner_wake_schedule(owner_home, owner_id, store_root, planner_deadline=None, *, advance=True, deadline=None):
     """仅以覆盖完整的会话队列缩短规划；原消费入口继续验证信号资格。"""
     owner_home, store_root = Path(owner_home), Path(store_root)
     sources = (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
@@ -2315,6 +2393,8 @@ def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True, deadl
         if ".." in relative.parts:
             return False, False, None
         parts = tuple(relative.parts + source for source in sources)
+        if planner_deadline is not None:
+            return _planner_schedule(owner_home, owner_id, store_root, parts, planner_deadline)
         index = OwnerReadIndex(owner_home, owner_id=owner_id)
         key = "wake_schedule:" + hashlib.sha256(str(relative).encode()).hexdigest()
         stamp = [_pending_source_stamp(owner_home.joinpath(*source)) for source in parts]
@@ -2346,17 +2426,9 @@ def _repair_owner_schedule(home, index, key, parts, old, receipt, now, store_roo
                 ref = key + ":" + "/".join((*source, name))
                 references.append(ref)
                 value = json.loads(read_text_beneath(home, (*source, name)))
-                if source[-1] == "progress_policies":
-                    policy = ProgressPolicy.from_dict(value)
-                    if policy.enabled:
-                        due = float(policy.next_due_at)
-                        if not math.isfinite(due):
-                            raise ValueError("invalid progress deadline")
-                        rows.append((policy.thread_id, "progress", due, ref))
-                else:
-                    signal = WakeSignal.from_dict(value)
-                    if signal.status == "pending":
-                        rows.append((signal.thread_id, "signal", None, ref))
+                row = _schedule_row(source, value)
+                if row:
+                    rows.append((*row, ref))
         remaining -= cursor.get("last_scanned", len(names))
         receipt["cursor"] = {} if complete else cursor
         if not complete:
