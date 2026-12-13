@@ -280,7 +280,7 @@ def test_learning_skips_only_complete_empty_page_and_rechecks_new_change(tmp_pat
 
 
 @pytest.mark.parametrize("size", [20, 200])
-def test_planning_does_not_walk_pins_or_lanes_or_cap_free_slots(tmp_path):
+def test_planning_does_not_walk_pins_or_lanes_or_cap_free_slots(tmp_path, size):
     supervisor, _, agents, _ = _world(tmp_path, size)
     visits = []
 
