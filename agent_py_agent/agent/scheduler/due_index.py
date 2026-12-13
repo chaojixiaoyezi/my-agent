@@ -15,7 +15,8 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -43,6 +44,8 @@ _DUE_LISTENERS: dict[str, dict[object, Any]] = {}
 _DUE_LISTENER_FAILURES: dict[str, int] = {}
 _GATEWAY_DUE_CONSUMERS = {}
 _LOGGER = logging.getLogger(__name__)
+# 只在开连接的同步调用中绑定读租期，连接及游标都不放进跨请求状态。
+_DUE_READ_SCOPE = ContextVar("scheduler_due_read_scope", default=None)
 
 
 class SchedulerDueIndexError(RuntimeError):
@@ -127,12 +130,14 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
 
     @contextmanager
     def _read_connection(self, *, deadline=None):
-        """仅观察既有到期索引；冷 WAL 从已核实的快照读取，热 WAL 仍由 SQLite 协调。"""
-        from ..io.readonly_sqlite import readonly_sqlite_connection
-
-        with readonly_sqlite_connection(
-            self.path, deadline=deadline, timeout=10.0, stable_wal_snapshot=True, require_private_directory=False,
-        ) as conn:
+        """读写共用连接入口。读租期由调用方持有，查完仍要验证文件代次。"""
+        options = {} if deadline is None else {"deadline": deadline}
+        with ExitStack() as lease:
+            token = _DUE_READ_SCOPE.set((self, lease))
+            try:
+                conn = self._connect(**options)
+            finally:
+                _DUE_READ_SCOPE.reset(token)
             yield conn
 
     def next_due_at(self, owner=None, *, deadline=None, conservative_legacy=False) -> float | None:
@@ -533,6 +538,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         ]
 
     def _connect(self, *, deadline=None) -> sqlite3.Connection:
+        scope = _DUE_READ_SCOPE.get()
+        if scope is not None and scope[0] is self:
+            from ..io.readonly_sqlite import readonly_sqlite_connection
+
+            return scope[1].enter_context(readonly_sqlite_connection(
+                self.path, deadline=deadline, timeout=10.0, stable_wal_snapshot=True, require_private_directory=False,
+            ))
         from ..io.sqlite_pool import open_budgeted_sqlite
         timeout = 10.0 if deadline is None else max(0.0, min(10.0, deadline - time.monotonic()))
         options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
@@ -625,22 +637,25 @@ def _create_due_schema(conn: sqlite3.Connection) -> None:
         key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL)""")
     conn.execute("""CREATE INDEX IF NOT EXISTS scheduler_due_owner_ready_idx
         ON scheduler_due_owners (next_due_at, lease_until)""")
-    # 最早可领取时间还受租约约束，表达式索引让 MIN(MAX(...)) 直接定位索引端点。
-    conn.execute("""CREATE INDEX IF NOT EXISTS scheduler_due_owner_wake_idx
-        ON scheduler_due_owners (MAX(next_due_at, lease_until))""")
     create_source_owner_schema(conn)
     conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 
 def _ensure_due_projection_schema(conn: sqlite3.Connection) -> None:
-    query = "SELECT name FROM sqlite_master WHERE type='index' AND name IN (?, ?)"
+    query = "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='scheduler_due_owners' AND name IN (?, ?, ?)"
     refresh = "scheduler_due_projection_refresh_idx"
     early_wake = "scheduler_due_projection_early_wake_idx"
-    if len(conn.execute(query, (refresh, early_wake)).fetchall()) == 2:
+    wake = "scheduler_due_owner_wake_idx"
+    indexes = (refresh, early_wake, wake)
+    if len(conn.execute(query, indexes).fetchall()) == len(indexes):
         return
     # 1203 写入只更新原 updated_at。两值失配时用原账重建，回滚仍能正常读取和写入原列。
     conn.execute("BEGIN IMMEDIATE")
-    installed = {row[0] for row in conn.execute(query, (refresh, early_wake))}
+    installed = {row[0] for row in conn.execute(query, indexes)}
+    # 租约参与最早可领取时间。恢复旧库和缺索引的同版库均需保证 MIN(MAX(...)) 可直接定位端点。
+    if wake not in installed:
+        conn.execute("""CREATE INDEX scheduler_due_owner_wake_idx
+            ON scheduler_due_owners (MAX(next_due_at, lease_until))""")
     if refresh not in installed:
         conn.execute("ALTER TABLE scheduler_due_owners ADD COLUMN projection_at REAL")
         conn.execute("ALTER TABLE scheduler_due_owners ADD COLUMN projection_retry_at REAL NOT NULL DEFAULT 0")

@@ -337,7 +337,12 @@ class SchedulerHistoryIndex:
         ensure_private_sqlite_birth(self.path)
         if self._probe_for_writer(deadline=deadline, schema_only=True):
             return
-        with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
+        with closing(self._connect(**_deadline_options(deadline))) as conn:
+            self._install_schema(conn)
+
+    def _install_schema(self, conn):
+        """安装与首片回填可共用连接；建表事务仍独立提交，重试时沿原 schema 复核。"""
+        with conn:
             if self._schema_status(conn)[0]:
                 return
             conn.execute("PRAGMA journal_mode=WAL")
@@ -669,19 +674,28 @@ class SchedulerHistoryIndex:
     # LLM: 调度后台拍内的有界维护片：同一连接至少一批、再按预算连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
     #      游标与退代清理进度都在索引库内持久，重启后续跑。完整且核验后才退役旧版派生遗留。零预算即恰好一批。
     # 函数用途: 按调用方片预算推进回填与退代清理，不做整文件扫描。
-    def maintain(self, *, max_bytes, deadline, io_deadline=None):
+    def maintain(self, *, max_bytes, deadline, io_deadline=None, checkpoint: SchedulerHistoryCheckpoint | None = None):
         total, result = {"complete": False, "rows": 0, "bytes": 0, "purged": 0, "rounds": 0}, {}
         options = _deadline_options(io_deadline)
         backfill_options = {} if io_deadline is None else {"deadline": io_deadline}
-        # 不把残余退代清理当作空载。持原来源门比对完整锚点；换代/追加/旧格式都交还原事务。
-        with locked_json_path(self.source, **options):
-            state = self._probe_for_writer(deadline=io_deadline)
-            if (state and state.get("legacy_retired") and not state.get("stale") and not state.get("rebuilding")
-                    and self._complete(state, _snapshot(self.source))):
-                return {**total, "complete": True, "rounds": 1, "cursor": state["cursor"], "size": state["cursor"],
-                        "generation": state["generation"], "rebuilt_at": state.get("rebuilt_at", 0.0),
-                        "stale": False, "cleanup_pending": False}
+        # 车道已看到欠账时不再抢一次来源锁、开一次空载探针。续点只决定是否预检，
+        # 不能授权沿用旧位置；backfill 仍在原锁与事务内重取数据库进度、核实来源。
+        install = checkpoint is not None and not checkpoint.generation
+        if install:
+            ensure_private_dir(self.source.parent)
+            ensure_private_sqlite_birth(self.path)
+        elif checkpoint is None or checkpoint.complete:
+            # 不把残余退代清理当作空载。持原来源门比对完整锚点；换代/追加/旧格式都交还原事务。
+            with locked_json_path(self.source, **options):
+                state = self._probe_for_writer(deadline=io_deadline)
+                if (state and state.get("legacy_retired") and not state.get("stale") and not state.get("rebuilding")
+                        and self._complete(state, _snapshot(self.source))):
+                    return {**total, "complete": True, "rounds": 1, "cursor": state["cursor"], "size": state["cursor"],
+                            "generation": state["generation"], "rebuilt_at": state.get("rebuilt_at", 0.0),
+                            "stale": False, "cleanup_pending": False}
         with closing(self._connect(**options)) as conn:
+            if install:
+                self._install_schema(conn)
             while not total["rounds"] or (total["bytes"] < max_bytes and time.monotonic() < deadline):
                 if io_deadline is not None:
                     if time.monotonic() >= io_deadline:

@@ -521,3 +521,101 @@ def test_terminal_retry_wrap_survives_loss_of_in_memory_progress(tmp_path, monke
         clock[0] = due
     assert advance(1)[1]["retry_due_at"] is None
     assert not index.page("terminal")
+
+
+def test_due_minimum_index_exists_after_v1_migration_and_same_version_restore(tmp_path):
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE scheduler_due_owners (
+                provider TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+                next_due_at REAL NOT NULL, lease_until REAL NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL, PRIMARY KEY (provider, owner_kind, owner_id));
+            CREATE TABLE scheduler_due_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL);
+            CREATE INDEX scheduler_due_owner_ready_idx ON scheduler_due_owners (next_due_at, lease_until);
+            INSERT INTO scheduler_due_owners VALUES ('feishu', 'user', 'fixture', 10, 20, 1);
+            PRAGMA user_version=1;
+        """)
+
+    def check_plan(target):
+        index = SchedulerDueIndex(target)
+        stamp = _mark(tmp_path)
+        assert index.next_due_at() == 20
+        with index._read_connection() as reader:
+            plan = reader.execute(
+                "EXPLAIN QUERY PLAN SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners"
+            ).fetchall()
+            assert any("SEARCH" in row[3] and "scheduler_due_owner_wake_idx" in row[3] for row in plan)
+            assert any(row[1] == -2 for row in reader.execute("PRAGMA index_info(scheduler_due_owner_wake_idx)"))
+        assert tmp_path.stat().st_mtime_ns == stamp
+
+    check_plan(path)
+    restored = tmp_path / "restored.db"
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(restored)) as copy:
+        source.backup(copy)
+        copy.execute("DROP INDEX scheduler_due_owner_wake_idx")
+    check_plan(restored)
+
+
+def test_scheduler_first_slice_reuses_install_writer_and_rechecks_source(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.history_index import SchedulerHistoryIndex
+
+    source = tmp_path / "history.jsonl"
+    source.write_bytes(b"\n")
+    index = SchedulerHistoryIndex(source, {"provider": "feishu", "kind": "user", "id": "fixture"}, None, read_only=True)
+    before = index.checkpoint()
+    assert before.generation == 0 and before.needs_catch_up(64)
+    opens = []
+    connect = index._connect
+
+    def observed(**kwargs):
+        opens.append(kwargs.get("read_only", False))
+        return connect(**kwargs)
+
+    source.write_bytes(b"\n\n")
+    monkeypatch.setattr(index, "_connect", observed)
+    deadline = time.monotonic() + 5
+    result = index.maintain(max_bytes=64, deadline=deadline, io_deadline=deadline, checkpoint=before)
+    assert opens == [False]
+    assert result["complete"] and result["cursor"] == 2 == index.checkpoint().cursor
+
+
+def test_terminal_durability_publishes_closeout_debt_before_derived_work(tmp_path):
+    from agent_py_agent.agent.gateway_parts.durable_commit import (
+        TERMINAL_COMMIT_TOKEN,
+        terminal_confirmation_path,
+    )
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    canonical = paths.terminal / "fixture.json"
+    payload = {TERMINAL_COMMIT_TOKEN: "fixture-token", "capability_closeout": {"acknowledged": False}}
+    canonical.write_text(json.dumps(payload), encoding="utf-8")
+    recovery._confirm_terminal_durability(canonical, payload, trusted_root=paths.root)
+    marker = json.loads(terminal_confirmation_path(canonical).read_bytes())
+    assert marker[TERMINAL_COMMIT_TOKEN] == "fixture-token" and marker["capability_closeout_pending"] is True
+    assert not recovery._terminal_projection_marker_matches(paths, canonical)
+
+
+def test_terminal_discovery_keeps_committed_page_if_next_read_expires(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    index = recovery.RecoveryPendingIndex(paths.root)
+    with index.connect():
+        pass
+    now = [time.monotonic()]
+    refresh = recovery.RecoveryPendingIndex.refresh
+
+    def observed(self, *args, **kwargs):
+        result = refresh(self, *args, **kwargs)
+        now[0] += 0.030
+        return result
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(recovery.RecoveryPendingIndex, "refresh", observed)
+    page = {}
+    assert recovery.repair_gateway_terminal_projections(
+        paths, agent=None, full_scan=True, slice_ms=25, page_report=page,
+    ) == (0, [])
+    assert page["budget_exhausted"] and page["scan_pending"]
+    assert page["discovery_advanced"] and not page["discovery_pending"]

@@ -1968,7 +1968,7 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
                     index.wake("terminal", key, version)
             if key in due:
                 _forget_due_parked(parked, (key,), now)
-        check_io_deadline(index.deadline)
+        # 已提交的发现页及本页审计不能因下一步领取预算耗尽而撤销。后续读另行核时。
     except (BlockingIOError, ProjectionReadUnavailableError) as exc:
         if index.deadline is None or not _retryable_recovery_io(exc):
             raise
@@ -2152,11 +2152,13 @@ def _repair_gateway_terminal_projection_page(
                 discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
                 if discovery_pending:
                     return _terminal_page_deferred(page_report, deadline, advanced=index.discovery_advanced)
+                check_io_deadline(deadline)
                 pending, prefetched_work_state = index.page_with_terminal_work_state(after=after, limit=page_limit)
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:
             if deadline is None or not _retryable_recovery_io(exc) or time.monotonic() < deadline:
                 raise
-            return _terminal_page_deferred(page_report, deadline, advanced=index.discovery_advanced)
+            return _terminal_page_deferred(page_report, deadline, advanced=index.discovery_advanced,
+                                           discovery_pending=discovery_pending)
     selected = tuple((paths.terminal / f"{key}.json", version) for key, version in pending)
     _cache_terminal_candidates(paths.terminal, directory_stamp, tuple(path for path, _version in selected))
     settlement_pending = False
@@ -2335,9 +2337,9 @@ def _repair_gateway_terminal_projection_page(
 
 
 def _terminal_page_deferred(page_report, deadline: float | None, *, contended: bool = False,
-                            advanced: bool = False) -> tuple[int, list[dict]]:
+                            advanced: bool = False, discovery_pending: bool = True) -> tuple[int, list[dict]]:
     if page_report is not None:
-        page_report.update(selected=0, scan_pending=True, discovery_pending=True,
+        page_report.update(selected=0, scan_pending=True, discovery_pending=discovery_pending,
                            cursor_contended=contended, discovery_advanced=advanced)
         if deadline is not None and time.monotonic() >= deadline:
             page_report["budget_exhausted"] = True
@@ -3335,6 +3337,10 @@ def _confirm_terminal_durability(
             if projection_file_stamp(canonical) != stamp:
                 raise BlockingIOError("持久确认前规范终态版本发生变化")
             confirmation = {"request_id": canonical.stem, TERMINAL_COMMIT_TOKEN: token}
+            # 规范终态已确认、展示或历史仍可能超时；先保留该代次的能力收口欠账。
+            # 此处只置待办，不可替代完整投影核销、停放或重算原 owner。
+            if _capability_closeout_pending(payload):
+                confirmation["capability_closeout_pending"] = True
             if partial:
                 # 只可在同一 canonical 完成介质屏障后补凭证；丢失的结算结果仍由原链重验。
                 if trusted_root is None:
