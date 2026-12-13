@@ -1138,7 +1138,10 @@ class RuntimeSchemaMixin:
             remaining = model_read_timeout_ms()
             initial_ms = busy_timeout_ms if remaining is None else min(busy_timeout_ms, remaining)
             if shareable:
-                birth.append(parked_runtime_facts(self.db_path))
+                from ..io.sqlite_probe import lowest_free_descriptor
+
+                # 只记新开前的候选号，不持有 FD；首次停放借回仍需按 inode 复核并重读文件头。
+                birth.append((parked_runtime_facts(self.db_path), lowest_free_descriptor()))
             return sqlite3.connect(address, timeout=initial_ms / 1000, uri=read_only or existing_only, factory=factory, **options)
 
         remaining = model_read_timeout_ms()
@@ -1174,7 +1177,7 @@ class RuntimeSchemaMixin:
         if shareable:
             # 固定设置都已在这次打开里做完；_shared_connector 据此把连接标为可停放（身份不符时照旧归还即关闭）。
             conn._cross_thread_shareable = True
-            conn._shareable_facts = birth[0] if birth else None
+            conn._shareable_facts, conn._header_fd_near = birth[0] if birth else (None, None)
         return conn
 
     @contextmanager
