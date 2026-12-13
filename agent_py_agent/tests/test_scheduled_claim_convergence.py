@@ -143,6 +143,9 @@ def test_no_takeover_of_alive_or_unprovable_execution(case, monkeypatch, protect
     claim = _claim(c)
     if protection == "started":
         c.repo.mark_run_running(c.key, claim.claim_id, now=1002)
+        # started_at 仅说明历史上开过工；另保留运行中的执行轮，才是当前执行的反证。
+        c.db.record_run_creation(owner_id=c.repo.owner["id"], conversation_task_id=c.key,
+                                 thread_id=c.thread, run_id=c.key, role="main")
         assert c.service.release(claim, now=1003)
         c.service.claim_wake(c.signal, lease_seconds=10, now=1004)
     elif protection == "renewed":

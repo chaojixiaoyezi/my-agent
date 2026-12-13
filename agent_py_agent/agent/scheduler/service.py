@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -175,6 +176,7 @@ class SchedulerService:
             )
         self.read_bytes_provider = read_bytes_provider
         self.task_run_closeout = task_run_closeout
+        self._dispatch_checks = OrderedDict()
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
@@ -555,11 +557,21 @@ class SchedulerService:
             from ..conversation.task_resources import dispatch_due, reconcile_dispatch
 
             current = _current_timestamp(now)
-            return reconcile_dispatch(self, selected, now=current) if dispatch_due(run, current) else None
+            if dispatch_due(run, current):
+                return reconcile_dispatch(self, selected, now=current, periodic=not include_clock)
+            return None
         try:
             link = self.conversation_store.tasks.load(selected)
         except Exception:  # noqa: BLE001 - unreadable task authority must keep the run active
             return None
+        if run.get("dispatch_retired") and (link is None or link.status == "active"):
+            from ..conversation.task_resources import _no_execution, reconcile_retired_start
+
+            if (link is not None and (link.thread_id != run["thread_id"] or link.task_id != selected)
+                    or run.get("cancel_initiated_by") == "system"):
+                return None
+            if _no_execution(run):
+                return reconcile_retired_start(self, run, link, now=_current_timestamp(now), periodic=not include_clock)
         if link is None:
             from .active_run_closeout import settle_deleted_waiting_without_task
 
@@ -570,20 +582,21 @@ class SchedulerService:
             return None
         if run.get('cancel_requested_at') and (terminal_status is None or not run.get('cancel_cleanup_confirmed')):
             return None
-        if run.get('cancel_requested_at') or run.get('dispatch_retired'):
-            from ..conversation.task_resources import dispatch_lane_exited, waiting_execution_exited
-
-            if (link.thread_id != run["thread_id"] or link.task_id != selected
-                    or run.get("delivery_status") == "pending"
-                    or run.get("pending_effects") and not run.get("cancel_requested_at")
-                    or not dispatch_lane_exited(self, run, now=_current_timestamp(now))
-                    or not waiting_execution_exited(self, run)):
-                return None
         if terminal_status is None:
-            # 调度拍只收割已经终结的任务；对 active 的昂贵核验在到期窗口运行。
+            # 普通拍不对 active 的退役续跑重扫；只有存量等待真的走到结案边时再查整树。
             if not include_clock and getattr(self, 'round_supervision', None) is not None:
                 return None
             return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
+        if run.get('cancel_requested_at') or run.get('dispatch_retired'):
+            from ..conversation.task_resources import dispatch_lane_exited, waiting_execution_exited
+
+            current = _current_timestamp(now)
+            if (link.thread_id != run["thread_id"] or link.task_id != selected
+                    or run.get("delivery_status") == "pending"
+                    or run.get("pending_effects") and not run.get("cancel_requested_at")
+                    or not dispatch_lane_exited(self, run, now=current)
+                    or not waiting_execution_exited(self, run, link, now=current, periodic=not include_clock)):
+                return None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
         error_code = "" if terminal_status == "done" else f"SCHEDULED_TASK_{task_status.upper()}"

@@ -176,6 +176,12 @@ def settle_stale_waiting(
         return None
     if not code or service.repository.get_active_run(run_id, include_clock=False) != run:
         return None
+    if run.get("dispatch_retired"):
+        from ..conversation.task_resources import dispatch_execution_exited
+
+        if (run.get("delivery_status") == "pending" or run.get("pending_effects")
+                or dispatch_execution_exited(service, run) is not True):
+            return None
     if supervisor := getattr(service, 'round_supervision', None):
         if unsafe_for_absence(supervisor.agent, run):
             return None

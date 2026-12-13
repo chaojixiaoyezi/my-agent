@@ -1993,6 +1993,10 @@ class _SchedulerRunOperations:
             if (run is None or not _claim_matches(run, claim_id)
                     or expected_claim is not None and run != expected_claim):
                 return False
+            # 到期续领退回原队列前，复用同一事务里的事件来源与在途副作用检查。
+            if (expected_claim is not None and not retired and run.get("started_at")
+                    and not self._restart_handoff_run_safe(store, run)):
+                return False
             # 只在原领取归还事务消耗心跳重试，普通让行、续租和换代均不计数。
             waiting = retired or bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")
             store["runs"][run_id] = {
