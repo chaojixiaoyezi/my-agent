@@ -1448,12 +1448,49 @@ def _recover_committed_terminal_processing(
     check_io_deadline(deadline)
     repair_gateway_chunk_projection(paths, request_id, terminal_response)
     projection = gateway_terminal_response_projection(paths, request_id, terminal_response)
-    write_json_file_atomic(gateway_response_path(paths, request_id), projection)
+    publish_terminal_response_projection(paths, request_id, projection)
     append_gateway_history_once(paths, projection)
     mark_gateway_terminal_projection_complete(paths, request_id, terminal_response,
                                               settlement_pending=not settlement_ok or bool(summary.get("errors")),
                                               closeout_retry=True)
     return "archived"
+
+
+def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, projection: dict) -> None:
+    """只补写规范终答的派生结果。相同热件/冷件不可因重放获得新时间戳。"""
+    path = gateway_response_path(paths, request_id)
+    if os.path.lexists(path) or (paths.receipt_archive / "segments").is_dir():
+        report = read_json_snapshot(path, trusted_root=paths.root, deadline=gateway_cleanup_deadline())
+        if isinstance(report.source_error, (json.JSONDecodeError, UnicodeDecodeError)):
+            repair_incomplete_terminal_projection(paths.root, path, projection)
+            return
+        if report.load_error is not None:
+            if report.source_error is not None:
+                raise report.source_error
+            raise DataCorruptionError("gateway terminal response cannot be verified")
+        if report.payload and json.dumps(report.payload, sort_keys=True) == json.dumps(projection, sort_keys=True):
+            return
+    write_json_file_atomic(path, projection)
+
+
+def _update_terminal_marker(marker, merge, *, deadline):
+    """原 marker 锁内补读。空字典不能区分缺失和半截 JSON；只有真缺失才查封存版。"""
+    from ..contracts.optimization_contracts import require_schema_generation
+
+    def update(current):
+        if not current:
+            report = read_json_snapshot(marker, context="gateway.terminal_marker.merge", deadline=deadline)
+            if report.load_error is not None:
+                if report.source_error is not None:
+                    raise report.source_error
+                raise DataCorruptionError("gateway terminal marker cannot be verified")
+            current = report.payload
+            require_schema_generation(current)
+        if current.get("request_id", marker.stem) != marker.stem:
+            raise DataCorruptionError("gateway terminal marker does not match request")
+        return merge(current)
+
+    return update_json_file_atomic(marker, update, deadline=deadline)
 
 
 # LLM: The canonical terminal archive remains the sole completion authority. This marker is only
@@ -1522,14 +1559,21 @@ def mark_gateway_terminal_projection_complete(
     from .durable_commit import TERMINAL_COMMIT_TOKEN
 
     token = canonical_report.payload.get(TERMINAL_COMMIT_TOKEN)
-    previous = read_json_file_report(marker).payload
-    if token and previous.get(TERMINAL_COMMIT_TOKEN) != token:
+    previous = read_json_snapshot(marker, trusted_root=paths.root, deadline=gateway_cleanup_deadline())
+    incomplete = isinstance(previous.source_error, (json.JSONDecodeError, UnicodeDecodeError))
+    if previous.load_error is not None and not incomplete:
+        if previous.source_error is not None:
+            raise previous.source_error
+        raise DataCorruptionError("gateway terminal confirmation cannot be verified")
+    if token and previous.payload.get(TERMINAL_COMMIT_TOKEN) != token:
         with gateway_turn_transition(paths, selected):
             fresh = read_json_file_report(canonical).payload
             if fresh.get(TERMINAL_COMMIT_TOKEN) != token:
                 raise DataCorruptionError("原终态持久确认代次发生变化")
             _confirm_terminal_durability(canonical, fresh, trusted_root=paths.root)
-            previous = read_json_file_report(marker).payload
+    elif not token and incomplete:
+        # 旧代无令牌；只能补回待结提示，不能从展示推导已结算。
+        repair_incomplete_terminal_projection(paths.root, marker, {"request_id": selected, "settlement_pending": True})
     closeout_pending = _capability_closeout_pending(canonical_report.payload)
     stamps = {
         "canonical_stamp": _terminal_projection_file_stamp(canonical),
@@ -1539,10 +1583,11 @@ def mark_gateway_terminal_projection_complete(
 
     def complete(current):
         # 展示与输入收尾可交错，必须在原 marker 写锁内合并刚刚提交的欠账。
-        current = current or previous
         if token and current.get(TERMINAL_COMMIT_TOKEN) != token:
             raise BlockingIOError("gateway terminal confirmation changed before projection")
-        pending = current.get("settlement_pending", False) if settlement_pending is None else settlement_pending
+        pending = settlement_pending
+        if pending is None or incomplete and pending is False:
+            pending = current.get("settlement_pending", incomplete)
         return {
             **({TERMINAL_COMMIT_TOKEN: token} if token else {}),
             "schema_version": _TERMINAL_PROJECTION_MARKER_SCHEMA,
@@ -1556,7 +1601,7 @@ def mark_gateway_terminal_projection_complete(
             "updated_at": time.time(),
         }
 
-    completed = update_json_file_atomic(marker, complete, deadline=gateway_cleanup_deadline())
+    completed = _update_terminal_marker(marker, complete, deadline=gateway_cleanup_deadline())
     if (token and canonical_report.payload.get("terminal_segment_generation") == token
             and not completed["settlement_pending"] and not closeout_pending):
         from .runtime_file_retention import (
@@ -3201,17 +3246,19 @@ def _confirm_terminal_durability(
         stamp = projection_file_stamp(canonical)
         if stamp == "missing":
             # 只有已提交封存段能解释真实缺失；权限与 I/O 失败由原异常退出。
-            archived = lookup_gateway_receipt_bytes(canonical, no_repair=True)
+            archived = lookup_gateway_receipt_bytes(canonical, no_repair=True, deadline=deadline)
             row = json.loads(archived) if archived is not None else None
-            if not isinstance(row, dict) or row != payload:
+            if not isinstance(row, dict) or json.dumps(row, sort_keys=True) != json.dumps(payload, sort_keys=True):
                 raise DataCorruptionError("已发表规范终态缺失，封存段未证明同一次提交")
-            return
+            # 封存只证明规范正文；热 marker 若半写，仍必须保留待结提示。
+            synced = True
         if stamp == "invalid":
             raise DataCorruptionError("规范终态确认要求原单链接普通文件")
         with _TERMINAL_RETRY_GATE:
             synced = synced or _TERMINAL_SYNCED.get(canonical) == (token, stamp)
         phase = "confirmation_read"
-        old = read_json_snapshot(marker, context="gateway.terminal_durability.confirmation", deadline=deadline)
+        old = read_json_snapshot(marker, trusted_root=trusted_root,
+                                 context="gateway.terminal_durability.confirmation", deadline=deadline)
         partial = isinstance(old.source_error, (json.JSONDecodeError, UnicodeDecodeError))
         if old.load_error is not None and not partial:
             if old.source_error is not None:
@@ -3234,7 +3281,15 @@ def _confirm_terminal_durability(
                     raise DataCorruptionError("gateway terminal repair requires an established root")
                 repair_incomplete_terminal_projection(trusted_root, marker, {**confirmation, "settlement_pending": True})
             else:
-                write_json_file_atomic(marker, {**old.payload, **confirmation})
+                def confirm(current):
+                    # 介质屏障期间输入结算可能已完成或重新挂账。只补同一版本的凭证。
+                    if projection_file_stamp(canonical) != stamp:
+                        raise BlockingIOError("持久确认前规范终态版本发生变化")
+                    if current.get(TERMINAL_COMMIT_TOKEN) not in (None, token):
+                        raise DataCorruptionError("终态确认代次冲突")
+                    return {**current, **confirmation}
+
+                _update_terminal_marker(marker, confirm, deadline=deadline)
     except (OSError, ValueError, DataCorruptionError) as exc:
         if synced and stamp is not None and stamp not in {"missing", "invalid"}:
             with _TERMINAL_RETRY_GATE:
@@ -4536,9 +4591,12 @@ def _complete_gateway_terminal_projection(paths, turn_id, conversation_store, se
         settlement_ok = False
     # 原投影marker只保存补交欠账提示，不创建第二完成/执行权威。后续展示写入不得清掉它。
     marker = _terminal_projection_marker_path(paths, turn_id)
-    previous = read_json_file_report(marker).payload if not marker.exists() else {}
-    update_json_file_atomic(marker, lambda current: {**(current or previous), "settlement_pending": not settlement_ok},
-                            deadline=gateway_cleanup_deadline())
+    try:
+        _update_terminal_marker(marker, lambda current: {**current, "settlement_pending": not settlement_ok},
+                                deadline=gateway_cleanup_deadline())
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # 不得在输入车道重签凭证，留给规范终态恢复后重新结算。
+        return False
     return settlement_ok
 
 
@@ -4553,7 +4611,7 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
         raise DataCorruptionError("canonical recovery response is unavailable")
     repair_gateway_chunk_projection(paths, turn_id, response, turn_locked=True)
     projection = gateway_terminal_response_projection(paths, turn_id, response)
-    write_json_file_atomic(gateway_response_path(paths, turn_id), projection)
+    publish_terminal_response_projection(paths, turn_id, projection)
     append_gateway_history_once(paths, projection)
     mark_gateway_terminal_projection_complete(paths, turn_id, response, settlement_pending=not settlement_ok,
                                               closeout_retry=True)
