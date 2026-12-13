@@ -4611,8 +4611,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             if idle_audit and checked >= owner_count:
                 more_due = False
             # 预热或调度车道在途时按分片节拍收割：完成即接上调度器或规划新发唤醒，不等空闲间隔。
-            settling = int(bool(getattr(self, "_owner_warmups", None)) or any(
-                isinstance(key, tuple) and key[1:] == (_SCHEDULER_LANE_ID,) for key in self._inflight))
+            # 只按调度车道自己的 owner 表查在途键，不逐拍枚举全部在途车道；被外部清掉的键在此剔除。
+            lanes = self.__dict__.get("_scheduler_lane_owners")
+            if lanes:
+                self._scheduler_lane_owners = lanes = {key for key in lanes if (key, _SCHEDULER_LANE_ID) in self._inflight}
+            settling = int(bool(getattr(self, "_owner_warmups", None)) or bool(lanes))
             self._thread_plan_remaining = (
                 max(int(more_due), settling, remaining - visited) if len(self._inflight) < global_limit else settling
             )
@@ -4780,6 +4783,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             self._retire_agents_by_lane = agents_by_lane = {}
             self._retire_lane_counts = {}
         self._inflight[lane_key] = self._get_executor().submit(self._run_scheduler_lane, scheduler, str(owner_key))
+        self.__dict__.setdefault("_scheduler_lane_owners", set()).add(owner_key)
         agent_id = id(scheduler.runtime.agent)
         agents_by_lane[lane_key] = agent_id
         self._retire_lane_counts[agent_id] = self._retire_lane_counts.get(agent_id, 0) + 1
@@ -5285,6 +5289,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     # LLM: 只在规划线程合并车道结果：唤醒提示写回原调度器，新发唤醒或本轮仍可续做时把 owner 排进原活动队列。
     # 函数用途: 收割一条已结束的调度车道。
     def _finish_scheduler_lane(self, owner_key: object, future: object) -> None:
+        self.__dict__.get("_scheduler_lane_owners", set()).discard(owner_key)
         try:
             scheduler, wake_ids, continuable = future.result()
         except Exception as exc:

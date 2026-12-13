@@ -206,8 +206,10 @@ def test_planner_never_blocks_on_cold_builds_and_reticks_while_work_settles(monk
     assert not supervisor._owner_warmups
     supervisor._inflight.clear()
     supervisor._inflight[(loops._BASE_SCHEDULER_KEY, loops._SCHEDULER_LANE_ID)] = Future()
+    supervisor._scheduler_lane_owners = {loops._BASE_SCHEDULER_KEY, "gone-owner"}
     supervisor._submit_ready_thread_ticks()
     assert supervisor._thread_plan_remaining >= 1  # 调度车道在途同样按分片节拍收割
+    assert supervisor._scheduler_lane_owners == {loops._BASE_SCHEDULER_KEY}  # 已不在途的键被剔除
 
 
 @pytest.mark.parametrize("owner", OWNERS)
