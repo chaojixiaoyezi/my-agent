@@ -16150,10 +16150,10 @@
     {
       "name": "_COLD_OWNER_WARMUP_WAIT_SECONDS",
       "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 0.0,
+      "value": 0.05,
       "unit": "秒",
       "category": "其它",
-      "description": "后台同步每拍等待冷 owner 预热的秒数：规划线程不等构建，完成的预热在下一拍接上；预热在途时主循环按分片节拍续拍。"
+      "description": "预热在途时主循环按分片节拍续拍，完成的预热在下一拍接上。"
     },
     {
       "name": "_CONNECTION_BUDGET_LOG_INTERVAL_SECONDS",

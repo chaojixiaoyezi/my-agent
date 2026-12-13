@@ -174,8 +174,9 @@ STARTUP_GRACE_WINDOW_SECONDS = 180.0
 _COLD_CURATOR_BUILDS_PER_TICK_COUNT = 2
 # 每拍后台同步调度器最多冷构造的硬 owner Agent 数量，热实例不占此额度。
 _COLD_OWNER_BUILDS_PER_TICK_COUNT = 2
-# 后台同步每拍等待冷 owner 预热的秒数：规划线程不等构建，完成的预热在下一拍接上；预热在途时主循环按分片节拍续拍。
-_COLD_OWNER_WARMUP_WAIT_SECONDS = 0.0
+# 后台同步每拍等待冷 owner 预热的上限秒数：快构建本拍即接上调度器；慢构建留在预热池，规划线程只让出这一小段，
+# 预热在途时主循环按分片节拍续拍，完成的预热在下一拍接上。
+_COLD_OWNER_WARMUP_WAIT_SECONDS = 0.05
 # 调度车道在后台会话池里的车道编号（不是会话线程）；同一 owner 至多一条在途，结果由规划线程收割合并。
 _SCHEDULER_LANE_ID = "scheduler-tick"
 # 一条调度车道背靠背推进调度拍分片的墙钟上限秒数；每片仍受 STORAGE_LANE_SLICE_MS 与阶段退避约束。
@@ -5975,7 +5976,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 return target.get(owner)
             return target.get(owner, hard=True, touch=False)
 
-    # LLM: 规划线程不等构建：只收割已完成的预热，未完成的留在预热池继续，下拍 peek 命中后再接调度器；失败沿原 owner_build 诊断。
+    # LLM: 规划线程只为构建让出一小段：收割已完成的预热，未完成的留在预热池继续，下拍 peek 命中后再接调度器；失败沿原 owner_build 诊断。
     # 函数用途: 收割已完成的冷 owner 预热，记录失败并释放在途名额。
     def _settle_owner_warmups(self, warmups: dict) -> None:
         if not warmups:
