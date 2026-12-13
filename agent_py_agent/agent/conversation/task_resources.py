@@ -410,8 +410,8 @@ def dispatch_due(row, now):
     if type(expiry) not in (int, float) or not 0 < expiry <= now:
         return False
     if row.get("cancel_requested_at"):
-        return row.get("status") == "running" and row.get("cancel_initiated_by") != "system"
-    return _unstarted(row)
+        return row.get("status") in {"claimed", "running"} and row.get("cancel_initiated_by") != "system"
+    return _unstarted(row) or (row.get("status") == "claimed" and bool(row.get("started_at")))
 
 
 def _unstarted(row):
@@ -438,11 +438,30 @@ def reconcile_direct_dispatches(service, *, now, limit):
 
 
 def heartbeat_start_failed(service, claim, *, now):
-    """尚未把执行权交给会话。只交回首代原 wake 一次，已开工的续跑仍按原协议处理。"""
-    if claim.run["claim_epoch"] == 1 or not _unstarted(claim.run):
+    """只在首次心跳启动失败时交还原信封；让行不是心跳失败，续跑不改业务结果。"""
+    from ..scheduler.dispatch import _AttentionWake
+
+    if not _unstarted(claim.run):
         service.release(claim, now=now)
-        return
-    reconcile_dispatch(service, claim.run_id, now=now, holder=claim, heartbeat_failed=True)
+    elif not claim.run.get("heartbeat_start_failures"):
+        service.repository.release_run_claim(claim.run_id, claim.claim_id, now=now, heartbeat_failed=True)
+    else:
+        terminal = reconcile_dispatch(service, claim.run_id, now=now, holder=claim, heartbeat_failed=True)
+        if terminal is not None:
+            service.conversation_store.wakes.mark_handled(claim.run["wake_signal_id"], now=now)
+            _AttentionWake(terminal["job_id"]).publish(service, now=now)
+
+
+def retire_dispatch(service, claim, *, now):
+    """已退役的信封不会再回调。无终态凭据时交给原等待队列，不把失去来源的续跑退回 queued。"""
+    from ..scheduler.dispatch import _AttentionWake
+
+    terminal = reconcile_dispatch(service, claim.run_id, now=now, holder=claim)
+    if terminal is not None:
+        _AttentionWake(terminal["job_id"]).publish(service, now=now)
+        return True
+    service.repository.release_run_claim(claim.run_id, claim.claim_id, now=now, retired=True)
+    return False
 
 
 def _cancelled_lane_exited(store, run, scope, now):
@@ -461,6 +480,54 @@ def _cancelled_lane_exited(store, run, scope, now):
     return live is True and not store.claims._expired_running_claim_holder_live(claim, live)
 
 
+def dispatch_execution_exited(service, run):
+    """不能用主车道退出、清理请求成功或最新主行替代整树事实；截断和读取失败保留占位。"""
+    from ..runtime_db.operations import ATTEMPT_STATUS_UNKNOWN, attempt_status_is_terminal
+    from ..subagents.cancellation import admin_stop_settlement_facts
+
+    agent = getattr(getattr(service, "round_supervision", None), "agent", None)
+    if agent is None:
+        return False
+    try:
+        children = _bounded(agent.subagent_runs_for_request(run["run_id"], limit=EVIDENCE_LIMIT_COUNT + 1))
+        for child in children:
+            facts = admin_stop_settlement_facts(agent.subagents, child)
+            if not facts["eligible"] or facts.get("runner_exit") not in {"exited", "not_started"}:
+                return False
+        if round_process_facts(agent, run, children)[0]:
+            return False
+        # 不能只读 current_attempt_id：同一任务历史树内可能仍有未退出的旧代或子代。
+        runtime = RuntimeRepository(agent.subagents.runtime_db.db_path, read_only=True, existing_only=True)
+        with runtime._runtime_connection(deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS) as conn:
+            rows = _bounded(conn.execute(
+                "SELECT a.status, g.current_attempt_id, a.attempt_id FROM task_runs t "
+                "JOIN agent_runs g USING(task_run_id) LEFT JOIN agent_attempts a USING(agent_run_id) "
+                "WHERE t.task_id=? LIMIT ?", (run["run_id"], EVIDENCE_LIMIT_COUNT + 1)))
+        current = set()
+        observed = set()
+        for status, head, attempt in rows:
+            if head:
+                current.add(head)
+            if attempt:
+                observed.add(attempt)
+                if status == ATTEMPT_STATUS_UNKNOWN or not attempt_status_is_terminal(status):
+                    return False
+        return current <= observed
+    except (AttributeError, KeyError, TypeError, OSError, RuntimeError, ValueError, sqlite3.Error):
+        return False
+
+
+def dispatch_lane_exited(service, run, *, now):
+    from ..scheduler.active_run_closeout import _task_claim_scope, _task_execution_claim_live_or_unknown
+
+    if not _task_execution_claim_live_or_unknown(service, run):
+        return True
+    if not run.get("cancel_requested_at"):
+        return False
+    scope = _task_claim_scope(service, run["thread_id"], run["run_id"])
+    return scope is not None and _cancelled_lane_exited(service.conversation_store, run, scope, now)
+
+
 def _finish_for_link(run, link, *, now, heartbeat_failed, retired):
     from ..scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
     from ..scheduler.repository import SchedulerRunFinish
@@ -476,10 +543,16 @@ def _finish_for_link(run, link, *, now, heartbeat_failed, retired):
                 error_message="已停止本轮，但操作结果或资源退出仍未确认，不会自动重做。",
                 reexecutable=False, now=now,
             )
+    elif run.get("pending_effects") or run.get("delivery_status") == "pending":
+        return None
     if status is not None:
         return SchedulerRunFinish(status=status, now=now, reexecutable=False,
+                                  response=str(run.get("response") or ""),
+                                  delivery_status=str(run.get("delivery_status") or ""),
+                                  delivery_reason=str(run.get("delivery_reason") or ""),
+                                  transcript_delivered=run.get("transcript_delivered") is True,
                                   error_code="" if status == "done" else f"SCHEDULED_TASK_{link.status.upper()}")
-    if link is not None and link.status != "active":
+    if run.get("started_at") or link is not None and link.status != "active":
         return None
     if retired:
         return SchedulerRunFinish(status="failed", failure_stage="dispatch", error_code="SCHEDULER_WAKE_RETIRED",
@@ -516,15 +589,18 @@ def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=Fa
     if holder is None:
         if not dispatch_due(run, now) or _runner_liveness(run) != "alive":
             return None
-    elif (not _unstarted(run) or run["claim_id"] != holder.claim_id
-          or run["wake_signal_id"] != holder.run["wake_signal_id"]):
+    elif (run.get("status") != "claimed" or run["claim_id"] != holder.claim_id
+          or run["wake_signal_id"] != holder.run["wake_signal_id"]
+          or run.get("cancel_initiated_by") == "system"
+          or heartbeat_failed and not _unstarted(run)):
         return None
     wake = service.pending_run_wake(run)
     if wake is None:
         if store.wakes.pending_one(run["wake_signal_id"]) is not None:
             return None  # 错绑不是丢失。
     elif (cached_owner_delivery(wake) is not None or wake.metadata.get("required_user_action")
-          or (holder is not None and not heartbeat_failed)):
+          or (holder is not None and not heartbeat_failed)
+          or (run.get("started_at") and not run.get("cancel_requested_at"))):
         if heartbeat_failed:
             service.release(holder, now=now)
         return None
@@ -536,6 +612,11 @@ def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=Fa
                               retired=holder is not None and not heartbeat_failed)
     if result is None:
         return None
+    # 无法核实整树，或仍需取消回调核实后台命令、PTY 时，交还本次领取但保持作业互斥。
+    need_cleanup = (run.get("cancel_requested_at") and not run.get("cancel_cleanup_confirmed")
+                    and service.cancellation_handler is not None)
+    exited = not need_cleanup and (not (run.get("started_at") or run.get("cancel_requested_at"))
+                                   or dispatch_execution_exited(service, run))
     scopes = ("", detached_task_claim_scope_id(thread, run_id)) if link is None else (
         _task_claim_scope(service, thread, run_id),
     )
@@ -548,9 +629,14 @@ def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=Fa
             guards.enter_context(store.tasks.transition_guard(run_id, blocking=False))
             if store.tasks.load_report(run_id) != (link, None):
                 return None
-            if _task_execution_claim_live_or_unknown(service, run, task_missing=link is None):
-                if not (run.get("cancel_requested_at") and _cancelled_lane_exited(store, run, scopes[0], now)):
+            if link is None:
+                if _task_execution_claim_live_or_unknown(service, run, task_missing=True):
                     return None
+            elif not dispatch_lane_exited(service, run, now=now):
+                return None
+            if not exited or (result.status == "done" and run.get("postcheck")):
+                repo.release_run_claim(run_id, run["claim_id"], now=now, expected_claim=run, retired=True)
+                return None
             terminal = repo.finish_run(run_id, run["claim_id"], result, expected_claim=run)
     except (BlockingIOError, SchedulerConflictError, SchedulerNotFoundError):
         return None

@@ -35,6 +35,13 @@ def case(request, tmp_path, monkeypatch):
         repo, conversation_store=store,
         task_run_closeout=lambda key: settle_terminal_task_run(db, store, task_id=key),
     )
+    # 与组合根一样接入本 owner 的执行账及进程目录，空目录和缺失权威是两个不同条件。
+    from agent_py_agent.agent.scheduler.active_run_closeout import RoundSupervision
+
+    service.round_supervision = RoundSupervision(SimpleNamespace(
+        conversation_store=store, subagents=SimpleNamespace(runtime_db=db),
+        home_paths=SimpleNamespace(owner_home_dir=tmp_path), subagent_runs_for_request=lambda *_a, **_kw: [],
+    ))
     monkeypatch.setattr(ledger, "_runner_liveness", lambda _run: "alive")
     service.enqueue_ready_runs(now=1000)
     signal, = store.wakes.pending()

@@ -93,6 +93,8 @@ def test_open_effect_never_becomes_a_clean_cancel(round_case, release):
     assert row["error_code"] == CANCEL_UNCONFIRMED_CODE and row["reexecutable"] is False
     assert row["cancel_cleanup_confirmed"] is False and row["pending_effects"]
     assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
+    c.repo.record_cancel_cleanup(c.key, confirmed=True)
+    assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
 
 
 @pytest.mark.parametrize("active", ["main", "child", "process"])
@@ -178,3 +180,56 @@ def test_recover_selected_monitor_consumes_only_expired_start(round_case):
     assert c.repo.get_active_run(c.key)["claim_id"] == untouched.claim_id
     assert c.notices == [job["job_id"]]
     assert c.repo.history(job_id=job["job_id"])[0][0]["error_code"] == "SCHEDULER_START_TIMEOUT"
+
+
+@pytest.mark.parametrize("lost", ["runtime", "process", "source"])
+def test_incomplete_exit_facts_retain_waiting_even_when_stop_was_acknowledged(round_case, monkeypatch, lost):
+    c = round_case
+    _cancelled(c, confirmed=True)
+    if lost == "source":
+        c.service.round_supervision = None
+    elif lost == "runtime":
+        c.agent.subagents.runtime_db = None
+    else:
+        def incomplete(*args):
+            raise task_resources.PartialEvidence("incomplete")
+
+        monkeypatch.setattr(task_resources, "round_process_facts", incomplete)
+    _sweep(c, "page", 1012)
+    parked = c.repo.get_active_run(c.key)
+    assert parked and parked["status"] == "waiting" and not parked["cancel_cleanup_confirmed"]
+    assert c.service.claim_wake(c.signal, now=1014).status != "claimed"
+    assert not dispatch.settle_unconfirmed_cancellation(
+        c.agent, c.repo, parked, attempts=10, held=True, processes_confirmed=True, now=1015).get("settled")
+    assert c.repo.get_active_run(c.key) == parked and c.repo.history() == ([], [])
+
+
+@pytest.mark.parametrize("phase", ["claimed", "dead", "renewed", "retry"])
+def test_cancelled_handoff_uses_the_exact_expired_generation(round_case, monkeypatch, phase):
+    from agent_py_agent.agent.scheduler import repository
+
+    c = round_case
+    claim = _cancelled(c, confirmed=False)
+    if phase == "claimed":
+        _change(c, status="claimed")
+    elif phase == "dead":
+        monkeypatch.setattr(repository, "_runner_liveness", lambda _run: "dead")
+    elif phase == "renewed":
+        original = c.repo.release_run_claim
+
+        def renew(*args, **kwargs):
+            assert c.repo.heartbeat_run(c.key, claim.claim_id, lease_seconds=60, now=1012)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(c.repo, "release_run_claim", renew)
+    else:
+        c.service.cancellation_handler = lambda row: None
+    c.live = phase != "retry"
+    _sweep(c, "direct" if phase == "dead" else "page", 1012)
+    row = c.repo.get_active_run(c.key)
+    if phase == "renewed":
+        assert row["claim_id"] == claim.claim_id and row["claim_expires_at"] > 1012
+    else:
+        assert row["status"] == "waiting" and not row["claim_id"]
+        assert c.service.claim_wake(c.signal, now=1013).status != "claimed"
+    assert c.repo.history() == ([], [])

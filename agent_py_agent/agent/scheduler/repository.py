@@ -1067,7 +1067,8 @@ class _SchedulerJobOperations:
                     if job is None or run_id not in job.get("cancel_pending_run_ids", ()) or run_id in store["runs"]:
                         return
                     def matches(terminal):
-                        return all(terminal.get(key) == proof.run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)
+                        return not terminal.get("pending_effects") and all(
+                            terminal.get(key) == proof.run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)
                     if run_id not in self._locate_history_terminals_unlocked(
                         (run_id,), matches, allow_missing=False,
                     ):
@@ -1081,7 +1082,10 @@ class _SchedulerJobOperations:
                 for identifier, job in self._cancellation_job_rows(store):
                     pending = job.get("cancel_pending_run_ids", ())
                     if run_id in pending:
-                        store["jobs"][identifier] = _clear_cancel_cleanup(store["jobs"][identifier], run_id)
+                        archived = self._locate_history_terminals_unlocked(
+                            (run_id,), lambda row: row.get("job_id") == identifier, allow_missing=False)
+                        if run_id in archived and not archived[run_id].get("pending_effects"):
+                            store["jobs"][identifier] = _clear_cancel_cleanup(store["jobs"][identifier], run_id)
             else:
                 return
             self._write_store_unlocked(store, admission)
@@ -1818,6 +1822,8 @@ class _SchedulerRunOperations:
                     return None
             if wake_signal_id is not None and run.get("wake_signal_id") != wake_signal_id:
                 return None
+            if run.get("cancel_requested_at") or run.get("dispatch_retired"):
+                return None  # 原 wake 尚待清理也不能重新领取已停止或已退役的工作。
             resolved = _resolve_expired_claim(run, current)
             if resolved is None:
                 return None
@@ -1970,19 +1976,24 @@ class _SchedulerRunOperations:
 
     # LLM: Release uses the same identity/epoch CAS as heartbeat and finish, so stale owners cannot requeue a newer claim.
     # 函数用途: 只释放当前 runner 的租约，避免旧执行者把新 epoch 退回队列。
-    def release_run_claim(self, run_id: str, claim_id: str, *, now: float | None = None) -> bool:
+    def release_run_claim(self, run_id: str, claim_id: str, *, now: float | None = None,
+                          expected_claim=None, retired=False, heartbeat_failed=False) -> bool:
         current = _now(now)
         with self._mutation_scope() as (store, admission):
             raw = store["runs"].get(run_id)
             run, _error = self._parse_run(raw)
-            if run is None or not _claim_matches(run, claim_id):
+            if (run is None or not _claim_matches(run, claim_id)
+                    or expected_claim is not None and run != expected_claim):
                 return False
-            # 本次领取已主动归还；用户停止不得退回业务队列，只等原清理与任务终态对账。
-            stopping = bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")
+            # 只在原领取归还事务消耗心跳重试，普通让行、续租和换代均不计数。
+            waiting = retired or bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")
             store["runs"][run_id] = {
                 **run,
-                "status": "waiting" if stopping else "queued",
-                **({"waiting_since": current} if stopping else {}),
+                "status": "waiting" if waiting else "queued",
+                **({"waiting_since": current} if waiting else {}),
+                **({"heartbeat_start_failures": 1} if heartbeat_failed else {}),
+                **({"dispatch_retired": True} if retired else {}),
+                **({"cancel_cleanup_confirmed": False} if retired and run.get("cancel_requested_at") else {}),
                 "claim_id": "",
                 "claimed_at": 0.0,
                 "claim_expires_at": 0.0,
@@ -2054,11 +2065,11 @@ class _SchedulerRunOperations:
         if job is not None:
             pending = job.get("cancel_pending_run_ids", ())
             run_id = run["run_id"]
-            if run.get("cancel_cleanup_confirmed") is True or terminal.get("cancel_cleanup_confirmed") is True:
+            if terminal.get("cancel_cleanup_confirmed") is True:
                 if run_id in pending:
                     job = _clear_cancel_cleanup(job, run_id)
-            elif (terminal.get("cancel_cleanup_confirmed") is False
-                  and terminal.get("cancel_cleanup_settlement") and run_id not in pending):
+            elif (terminal.get("cancel_cleanup_confirmed") is False and run_id not in pending
+                  and (terminal.get("cancel_cleanup_settlement") or terminal.get("pending_effects"))):
                 job = {**job, "cancel_pending_run_ids": [*pending, run_id]}
             if missing_monitor_model(terminal) or retired_space_monitor(terminal):
                 # 在原终态事务里暂停，不给同一坏配置再预约调查或重试。旧代只能写历史。
@@ -3571,6 +3582,11 @@ class _SchedulerStoreSupport:
                 "running",
                 "waiting",
             }:
+                continue
+            if run.get("started_at") and error_code in {"job_cancelled", "job_deleted"}:
+                # 让行后的 queued/claimed 也可能有活的执行树，不可走未开工的直接归档。
+                store["runs"][run_id] = {**run, "status": "waiting", "waiting_since": current,
+                                         "claim_id": "", "claim_expires_at": 0.0, "updated_at": current}
                 continue
             terminal = {
                 **run,
@@ -5162,6 +5178,9 @@ def _resolve_expired_claim(
         return None
     if _runner_liveness(run) != "dead":
         return None
+    if run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system":
+        # 旧调度宿主死亡不代表已启动的孩子和工具退出，原取消重试仍要持有车道。
+        return {**_queued_after_dead_runner(run, now=current), "status": "waiting", "waiting_since": current}
     if run["status"] == "running":
         return _unknown_after_dead_runner(run, now=current)
     return _queued_after_dead_runner(run, now=current)
@@ -5748,6 +5767,13 @@ def _terminal_run_payload(
     *,
     now: float,
 ) -> dict[str, object]:
+    if run.get("cancel_requested_at") and run.get("pending_effects"):
+        from .monitor_attention import CANCEL_UNCONFIRMED_CODE
+
+        # 停止回执只确认资源退出，不证明已准入的操作没有发生。直结与 waiting 走同一终态合同。
+        run = {**run, "cancel_cleanup_confirmed": False}
+        result = replace(result, status="unknown", error_code=CANCEL_UNCONFIRMED_CODE, reexecutable=False,
+                         error_message="本轮已停止，但仍有操作结果未确认，不会自动重做。")
     if result.status == 'done' and (run.get('pre_script_observation') or run.get('target_outcome')):
         from .script_repair import script_failure
         if failure := script_failure(run):
@@ -5772,6 +5798,8 @@ def _terminal_run_payload(
            if (bounded_obs := _bounded_postcheck_observation(result.postcheck_observation)) is not None
            else {}),
     }
+    if result.error_code == "SCHEDULER_HEARTBEAT_START_FAILED":
+        terminal["heartbeat_start_failures"] = 2
     if result.transcript_delivered:
         terminal["transcript_delivered"] = True
     else:
