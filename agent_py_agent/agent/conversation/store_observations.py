@@ -484,12 +484,18 @@ class ObservationStore:
         return events if limit <= 0 else events[:limit]
 
     def unhandled_requiring_main_report(
-        self, thread_id: str, *, limit: int = 0,
+        self, thread_id: str, *, limit: int = 0, observation_ids: tuple[str, ...] | None = None,
     ) -> tuple[list[ObservationEvent], list[dict[str, Any]]]:
         """按线程读取全部或指定数量的未处理活动项；恢复未追平时明确返回未知。"""
         try:
             if type(thread_id) is not str or not thread_id or type(limit) is not int or limit < 0:
                 raise ValueError("未处理观察需要准确线程身份和非负数量")
+            if observation_ids is not None:
+                if limit or not isinstance(observation_ids, tuple) or not all(
+                    isinstance(key, str) and key for key in observation_ids
+                ):
+                    raise ValueError("精确复核需要有效观察 ID，不能同时指定分页限制")
+                return self._index.pending(0, thread_id=thread_id, observation_ids=observation_ids), []
             return self._index.pending(limit, thread_id=thread_id), []
         except Exception as exc:  # noqa: BLE001 - report边界保留原异常类型，不以空结果签发完整性
             error = runtime_error_report(exc, context="conversation.observations.thread_pending")
