@@ -9,7 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
-from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, next_hint_revision, owner_key
+from agent_py_agent.agent.owner_activity_index import (
+    OwnerActivityIndex,
+    next_hint_revision,
+    owner_key,
+)
 from agent_py_agent.agent.user_space import owner_directory_index
 
 
