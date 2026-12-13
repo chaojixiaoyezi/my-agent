@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..io.bounded_directory import directory_page as directory_page
 from ..io.readonly_sqlite import (
@@ -68,6 +69,143 @@ _INPROC_SCAN_CURSORS: OrderedDict[
 ] = OrderedDict()
 # 进程内扫描游标 LRU 的容量上限，超出按最久未用淘汰（连同对应的库标记）。
 _INPROC_SCAN_MAX_CURSORS = 4096
+# R5-D：进程内写代次令牌，键为库文件 (dev, ino)（恢复投影另带类别）。写事务退出后换成新的 object()，只比身份不计数，
+#   并发写者各换各的，不会因丢失自增复用旧值。与下方空载证明同用扫描游标锁。
+_WRITE_TOKENS: OrderedDict[tuple, object] = OrderedDict()
+# 写代次令牌表的容量上限，超出按最久未用淘汰；淘汰后取到的是新令牌，只会让空载证明多读一次库。
+_WRITE_TOKEN_MAX_ENTRIES = 512
+# R5-D：进程内空载证明（一次真实读库得到的“无事可做”结论及其前提），键为 (证明类别, dev, ino)。
+_IDLE_PROOFS: OrderedDict[tuple, tuple] = OrderedDict()
+# 空载证明表的容量上限，超出按最久未用淘汰。
+_IDLE_PROOF_MAX_ENTRIES = 64
+# 空载证明最长沿用秒数；到期必须重新读库。
+_IDLE_PROOF_MAX_AGE_SECONDS = 30.0
+# R5-D：本进程已确认“目录自上次完整发现以来没有未登记写入”的 (库身份, 类别) → 目录身份，同用扫描游标锁。
+_DISCOVERY_CONFIRMED: OrderedDict[tuple, str] = OrderedDict()
+# 发现确认表的容量上限，超出按最久未用淘汰；淘汰只会让该库回到精确目录戳比对。
+_DISCOVERY_CONFIRMED_MAX_ENTRIES = 512
+
+
+# 函数用途: 取一个库（或库内类别）当前的进程内写代次令牌；首次取时登记一个新令牌。
+def projection_write_token(key: tuple) -> object:
+    with _INPROC_SCAN_CURSORS_LOCK:
+        token = _WRITE_TOKENS.get(key)
+        if token is None:
+            token = _WRITE_TOKENS[key] = object()
+        _WRITE_TOKENS.move_to_end(key)
+        while len(_WRITE_TOKENS) > _WRITE_TOKEN_MAX_ENTRIES:
+            _WRITE_TOKENS.popitem(last=False)
+        return token
+
+
+# 函数用途: 在一次写事务退出（提交或回滚）之后换新令牌，使此前记下的空载证明失效。
+def note_projection_write(key: tuple) -> None:
+    with _INPROC_SCAN_CURSORS_LOCK:
+        _WRITE_TOKENS[key] = object()
+        _WRITE_TOKENS.move_to_end(key)
+        while len(_WRITE_TOKENS) > _WRITE_TOKEN_MAX_ENTRIES:
+            _WRITE_TOKENS.popitem(last=False)
+
+
+# LLM: R5-D：WAL 文件头前 32 字节（含检查点序号与两个盐值）。WAL 每次从头重写都会换盐值重写文件头，不重写的提交只会
+#   追加、使大小增长，所以“大小 + 文件头”在时间戳粗粒度的文件系统上也能看出任何进程的提交。SQLite 不对 -wal 加
+#   POSIX 记录锁，本进程另开只读描述符再关闭不会释放本进程连接持有的锁（-shm 与主库会，所以不读它们）。
+# 函数用途: 读取一个 SQLite 库的 WAL 文件头；不存在或读不到时返回 None。
+def _wal_header(path: Path) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(f"{path}-wal", flags)
+    except OSError:
+        return None
+    try:
+        return os.pread(descriptor, 32, 0)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+# LLM: R5-D：空载证明的库文件族戳 = 已核读缓存同一套 O(1) 观测（叶目录身份、权限、属主与真实位置，主库单链接普通文件，
+#   WAL/日志/恢复意图的完整版本，-shm/代次锁身份；父链换链接、权限漂移或侧车变化都会改戳）+ WAL 文件头 + “是否仍在
+#   2 秒粗粒度窗口内”。窗口内立起的证明只沿用到戳离开窗口（标志翻转即戳变，重读一次库）：同一粗时间片里另一进程的
+#   提交可能既不改大小也不改时间戳，这样最多晚 2 秒被看见；离开窗口后的提交必然改时间戳。末连接关闭并完成检查点时，WAL 与 SHM 可同时消失；
+#   此时以主库完整版本和侧车缺席为证，不为读头另开主库 FD。重新开写会生成 WAL，若写后又关库则检查点改变主库版本。
+#   文件戳只用于比较前提，不断言日志模式，首次证明仍须通过原读口。回滚日志、恢复意图、侧车不完整或观测失败不复用。
+# 函数用途: 取一个 SQLite 库文件族的观测戳，首项为主库身份 (dev, ino)。
+def database_files_stamp(path: Path) -> tuple | None:
+    from ..io.verified_read_cache import projection_file_stamp as verified_files_stamp
+
+    verified = verified_files_stamp(path)
+    if verified is None:
+        return None
+    main, wal, journal, intent, shm, _generation = verified[2]
+    if journal is not None or intent is not None or (wal is None) != (shm is None):
+        return None
+    if any(leaf is not None and (leaf[0] != stat.S_IFREG or leaf[2] != 1) for leaf in verified[2]):
+        return None
+    header = None
+    if wal is not None:
+        header = _wal_header(path)
+        if header is None:
+            return None
+    young = any(leaf is not None and len(leaf) >= 9 and not cache_entry_trustworthy(max(leaf[7], leaf[8]))
+                for leaf in verified[2])
+    return (main[4], main[5]), verified, header, young
+
+
+# LLM: 证明前提 = (本进程写代次令牌, 库文件戳)，必须在读库之前取得：读后才发生的任何写入都会换令牌或改戳。
+#   证明可沿用的条件：令牌是同一个对象、库文件戳完全相同、未超过最长沿用时间。返回 (仍可沿用的证明或 None, 本次前提)。
+# 函数用途: 取一条进程内空载证明，并给出本次读库要用的证明前提。
+def idle_proof(key: tuple, token_key: tuple, stamp: tuple) -> tuple[tuple | None, tuple]:
+    basis = (projection_write_token(token_key), stamp)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        proof = _IDLE_PROOFS.get(key)
+    if (proof is None or proof[0] is not basis[0] or proof[1] != stamp
+            or not 0.0 <= time.monotonic() - proof[-1] < _IDLE_PROOF_MAX_AGE_SECONDS):
+        return None, basis
+    return proof, basis
+
+
+# 函数用途: 读库得到空载结论后，按读库前取得的前提登记进程内证明（证明 = 前提 + 结论 + 单调钟证明时刻）。
+def remember_idle_proof(key: tuple, basis: tuple, *conclusion) -> None:
+    with _INPROC_SCAN_CURSORS_LOCK:
+        _IDLE_PROOFS[key] = (*basis, *conclusion, time.monotonic())
+        _IDLE_PROOFS.move_to_end(key)
+        while len(_IDLE_PROOFS) > _IDLE_PROOF_MAX_ENTRIES:
+            _IDLE_PROOFS.popitem(last=False)
+
+
+# LLM: 回执与终态的 canonical 写者全部经 write_json_file_atomic → record_canonical_change 写前登记（新键或改写都先成为
+#   pending 行；终态没有改名移入，保留期只移出），所以本进程确认过目录之后，目录项的增删只需原登记与待核页处理，不再
+#   因目录 mtime 变化重扫全目录。确认 = 本进程见到目录戳与记录完全相同，或本进程走完一轮发现。确认之前（进程刚启动、
+#   库被换）仍按精确目录戳比对：回滚到旧版本、离线恢复或解包期间未登记写入的文件由启动后的这一轮发现找回。
+#   目录换代（dev/ino 变化）立即重扫，整点全量扫描（scan_after / 终态 full_scan）仍是兜底。
+# 函数用途: 判断最近一次完整发现扫描记下的目录戳是否仍覆盖当前目录。
+def _discovery_covers(database_identity, kind: str, recorded: str, info: os.stat_result) -> bool:
+    current = f"{info.st_dev}:{info.st_ino}"
+    recorded = str(recorded or "")
+    if not recorded.startswith(current + ":"):
+        return False
+    key = (database_identity, kind)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        if database_identity is not None and _DISCOVERY_CONFIRMED.get(key) == current:
+            _DISCOVERY_CONFIRMED.move_to_end(key)
+            return True
+    if recorded != f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}":
+        return False
+    _confirm_discovery(database_identity, kind, current)
+    return True
+
+
+# 函数用途: 记下本进程已确认某库某类别的目录覆盖（见到精确目录戳或走完一轮发现）。
+def _confirm_discovery(database_identity, kind: str, directory_identity: str) -> None:
+    if database_identity is None or not directory_identity:
+        return
+    with _INPROC_SCAN_CURSORS_LOCK:
+        _DISCOVERY_CONFIRMED[(database_identity, kind)] = directory_identity
+        _DISCOVERY_CONFIRMED.move_to_end((database_identity, kind))
+        while len(_DISCOVERY_CONFIRMED) > _DISCOVERY_CONFIRMED_MAX_ENTRIES:
+            _DISCOVERY_CONFIRMED.popitem(last=False)
 
 
 def _resolved_db_key(path: Path) -> str:
@@ -216,6 +354,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         return
     entered_lock = False
     deferred = None
+    written: list[tuple[int, int]] = []
     try:
         check_io_deadline(deadline)
         asked = health_metrics.monotonic()
@@ -258,6 +397,8 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     if _regular_identity(path) != identity:
                         raise ValueError("projection identity changed during permission repair")
                 timeout = _projection_busy_timeout(blocking, deadline)
+                # R5-D：写事务退出后（提交或回滚）换新写代次令牌，使本库此前的进程内空载证明失效。
+                written.append(identity)
                 with checkout_budgeted_writer(
                     path, identity,
                     open_connection=lambda: _open_projection_writer(
@@ -311,6 +452,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             # 父链验证失败仍须收回旧连接。未获得路径锁或已有截止的调用方没有该租约。
             discard_budgeted_writer(path)
         raise
+    finally:
+        if written:
+            note_projection_write(written[0])
 
 
 def _parent_fd_lock_birth(parent_fd: int, leaf: str, fallback, attempts: list[int]) -> int:
@@ -585,31 +729,44 @@ class RecoveryPendingIndex:
         self.path = self.root / "projection_state" / _RECOVERY_INDEX_FILENAME
         # 本实例的刷新是否推进了目录发现游标（含走完一轮）；限时车道据此区分真进展与仅超时的空拍。
         self.discovery_advanced = False
+        # R5-D：本实例写事务里记过进展的类别；事务退出后换新该类别的进程内写代次令牌。
+        self._changed_kinds: set[str] = set()
         if _initial_change is not None:
             self.begin(*_initial_change)
 
     @contextmanager
     def connect(self):
         """写入和维护沿原独占门初始化；只读入口不进入这里。"""
-        with private_projection_connection(self.path, blocking=self.blocking, deadline=self.deadline) as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1}:
-                raise ValueError(f"unsupported recovery projection schema version: {version}")
-            if version == 0:
-                db.executescript("""
-                    BEGIN;
-                    CREATE TABLE IF NOT EXISTS entries (
-                        kind TEXT NOT NULL, request_id TEXT NOT NULL, version INTEGER NOT NULL,
-                        pending INTEGER NOT NULL, stamp TEXT NOT NULL,
-                        PRIMARY KEY(kind, request_id));
-                    CREATE INDEX IF NOT EXISTS recovery_pending ON entries(kind, request_id)
-                        WHERE pending=1;
-                    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                    INSERT OR IGNORE INTO meta VALUES ('sequence', '0');
-                    PRAGMA user_version=1;
-                    COMMIT;
-                """)
-            yield db
+        try:
+            with private_projection_connection(self.path, blocking=self.blocking, deadline=self.deadline) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in {0, 1}:
+                    raise ValueError(f"unsupported recovery projection schema version: {version}")
+                if version == 0:
+                    db.executescript("""
+                        BEGIN;
+                        CREATE TABLE IF NOT EXISTS entries (
+                            kind TEXT NOT NULL, request_id TEXT NOT NULL, version INTEGER NOT NULL,
+                            pending INTEGER NOT NULL, stamp TEXT NOT NULL,
+                            PRIMARY KEY(kind, request_id));
+                        CREATE INDEX IF NOT EXISTS recovery_pending ON entries(kind, request_id)
+                            WHERE pending=1;
+                        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                        INSERT OR IGNORE INTO meta VALUES ('sequence', '0');
+                        PRAGMA user_version=1;
+                        COMMIT;
+                    """)
+                yield db
+        finally:
+            for kind in tuple(self._changed_kinds):
+                self._note_kind_change(kind)
+            self._changed_kinds.clear()
+
+    # 函数用途: 某类别的待核状态或发现位置在本进程变了（写事务已退出），换新该类别的进程内写代次令牌。
+    def _note_kind_change(self, kind: str) -> None:
+        identity = _regular_identity(self.path)
+        if identity is not None:
+            note_projection_write((*identity, kind))
 
     @contextmanager
     def _read_snapshot(self, reader):
@@ -667,6 +824,7 @@ class RecoveryPendingIndex:
     def _note_progress(self, db, kind: str) -> None:
         key = f"progress_{kind}"
         self._set(db, key, int(self._get(db, key, "0") or "0") + 1)
+        self._changed_kinds.add(kind)
 
     # LLM: 序号在同一跨进程投影事务内增长，旧tick不能确认更晚的canonical变化。
     # 函数用途: 取得一个耐久单调变更序号。
@@ -726,8 +884,7 @@ class RecoveryPendingIndex:
                           f"WHERE kind=? AND request_id IN ({slots})", (kind, *keys))
         return {key: (version, pending, stamp) for key, version, pending, stamp in rows}
 
-    def _read_refresh_snapshot(self, kind: str, *, idle_directory: Path | None = None,
-                               return_idle_meta: bool = False):
+    def _read_refresh_snapshot(self, kind: str, *, idle_directory: Path | None = None):
         """优先走只读连接读取刷新游标与待审计页，缺库或待迁移时再回退单次写连接。"""
         progress_key = f"progress_{kind}"
 
@@ -739,9 +896,7 @@ class RecoveryPendingIndex:
                 if count is not None and db.execute(
                     "SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,),
                 ).fetchone() is None:
-                    if return_idle_meta:
-                        return ("idle_meta", position, database_identity, count)
-                    return count
+                    return ("idle_meta", position, database_identity, count)
             sequence = self._get(db, "sequence", "0")
             progress = self._get(db, progress_key, "0")
             after = _get_inproc_audit_cursor(self.path, database_identity, kind, position[0])
@@ -818,7 +973,8 @@ class RecoveryPendingIndex:
             else:
                 cookie = db_cookie
                 pass_stamp = db_pass_stamp if cookie else stamp
-            scan = bool(cookie or force or stamp != directory_stamp or time.time() >= float(scan_after or 0))
+            scan = bool(cookie or force or time.time() >= float(scan_after or 0)
+                        or not _discovery_covers(database_identity, kind, directory_stamp, info))
             if scan:
                 with segment_stage("refresh_dir_page"):
                     check_io_deadline(self.deadline)
@@ -898,6 +1054,7 @@ class RecoveryPendingIndex:
                     self.path, database_identity, kind, directory_identity, next_cookie, pass_stamp, db_marker,
                 )
                 self.discovery_advanced = True
+                self._note_kind_change(kind)
             _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
             return tuple(audited)
 
@@ -948,6 +1105,9 @@ class RecoveryPendingIndex:
         if scan:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
             self.discovery_advanced = self.discovery_advanced or new_row_safe
+            self._note_kind_change(kind)
+            if complete and new_row_safe:
+                _confirm_discovery(database_identity, kind, directory_identity)
         _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
         if invalid:
             _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
@@ -970,6 +1130,37 @@ class RecoveryPendingIndex:
                                (kind, after, count-len(rows))).fetchall()
         return tuple((projection_key(key), version) for key, version in rows)
 
+    # LLM: R5-D：回执域与终态域空载证明的进程内沿用。可沿用的前提：本进程该类别写代次令牌未换、库文件戳（任何进程的
+    #   提交都会改）与该类目录戳（dev/ino/mtime/ctime）都与读库前相同，没有恢复意图，整点全量扫描未到期，证明未超龄。
+    #   目录一变就回到原读库路径读一次待核页（不再触发全目录重扫）。返回 (None, 隔离数) 表示可沿用；(读库前前提, None)
+    #   供读后登记；库或目录不可观测时返回 None。
+    # 函数用途: 不开库地判断一类恢复投影是否仍空载，或为本次读库准备证明前提。
+    def _kind_idle_proof(self, kind: str, directory: Path):
+        stamp = database_files_stamp(self.path)
+        try:
+            info = directory.lstat()
+        except OSError:
+            return None
+        if stamp is None or not stat.S_ISDIR(info.st_mode):
+            return None
+        identity = stamp[0][:2]
+        observed = (stamp, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        key = (f"{kind}_idle", *identity)
+        proof, basis = idle_proof(key, (*identity, kind), observed)
+        if proof is not None and time.time() < proof[2] and not runtime_db_recovery_pending(self.path):
+            return None, proof[3]
+        return (key, basis), None
+
+    # 函数用途: 读库证明一类恢复投影空载后，按读库前取到的前提登记进程内证明。
+    def _remember_kind_idle(self, proof, position, count: int) -> None:
+        if proof is None or proof[0] is None:
+            return
+        try:
+            scan_after = float(position[5] or 0)
+        except (TypeError, ValueError, IndexError):
+            return
+        remember_idle_proof(*proof[0], scan_after, count)
+
     def _idle_count_for_position(self, kind, directory, position, database_identity, quarantined: int) -> int | None:
         _, identity, cookie, stamp, _, scan_after = position
         if cookie or not 0 < float(scan_after or 0) - time.time() <= _RECOVERY_FULL_AUDIT_SECONDS:
@@ -982,7 +1173,7 @@ class RecoveryPendingIndex:
             return None
         current = f"{info.st_dev}:{info.st_ino}"
         if (not stat.S_ISDIR(info.st_mode) or identity != current
-                or stamp != f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}"):
+                or not _discovery_covers(database_identity, kind, stamp, info)):
             return None
         return quarantined
 
@@ -997,8 +1188,14 @@ class RecoveryPendingIndex:
         # 回执先发现再领取，非空时沿用同一次快照推进发现；终态先领取，不能让慢审计饿死已登记页。
         if kind == "receipt":
             snapshot = None
+            proof = None
             with segment_stage("refresh_snapshot"):
                 if not audit_due:
+                    # R5-D：先用进程内空载证明（约 3 次 lstat、不开库）；证明失效才走原只读快照，读库前先取写代次令牌。
+                    proof = self._kind_idle_proof(kind, directory)
+                    if proof is not None and proof[0] is None:
+                        return (), proof[1]
+
                     class _ReceiptSnapshotBypass(Exception):
                         __slots__ = ("snapshot",)
 
@@ -1006,7 +1203,7 @@ class RecoveryPendingIndex:
                             self.snapshot = snap
 
                     def _probe_receipt_idle(_key):
-                        snap = self._read_refresh_snapshot(kind, idle_directory=directory, return_idle_meta=True)
+                        snap = self._read_refresh_snapshot(kind, idle_directory=directory)
                         if isinstance(snap, tuple) and len(snap) == 4 and snap[0] == "idle_meta":
                             return snap[1:]
                         raise _ReceiptSnapshotBypass(snap)
@@ -1020,11 +1217,13 @@ class RecoveryPendingIndex:
                     else:
                         cached_idle = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
                         if cached_idle is not None:
+                            self._remember_kind_idle(proof, pos, cached_idle)
                             return (), cached_idle
                 if snapshot is None:
                     snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
-            if isinstance(snapshot, int):
-                return (), snapshot
+            if isinstance(snapshot, tuple) and len(snapshot) == 4 and snapshot[0] == "idle_meta":
+                self._remember_kind_idle(proof, snapshot[1], snapshot[3])
+                return (), snapshot[3]
             fetched: list[tuple[tuple[str, int], ...]] = []
             self._refresh_from_snapshot(
                 kind, directory, snapshot, force=False, fetch_page=(after, limit), page_out=fetched,
@@ -1036,6 +1235,11 @@ class RecoveryPendingIndex:
                 self._last_quarantined_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
                 return page, None
         if not audit_due:
+            # R5-D：终态域同用进程内空载证明；证明失效才走原只读快照，读库前先取写代次令牌。
+            proof = self._kind_idle_proof(kind, directory)
+            if proof is not None and proof[0] is None:
+                return (), proof[1]
+
             class _TerminalPageBypass(Exception):
                 __slots__ = ("result",)
 
@@ -1059,7 +1263,10 @@ class RecoveryPendingIndex:
                 )["idle_terminal"]
             except _TerminalPageBypass as bypassed:
                 return bypassed.result
-            return (), self._idle_count_for_position(kind, directory, pos, db_id, q_count)
+            idle_count = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
+            if idle_count is not None:
+                self._remember_kind_idle(proof, pos, idle_count)
+            return (), idle_count
         with self._read_connection() as db:
             page = self._page(db, kind, after, limit)
             if page or audit_due or not projection_uses_wal(db):
@@ -1090,7 +1297,7 @@ class RecoveryPendingIndex:
             return None
         current = f"{info.st_dev}:{info.st_ino}"
         if (not stat.S_ISDIR(info.st_mode) or identity != current
-                or stamp != f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}"):
+                or not _discovery_covers(database_identity, kind, stamp, info)):
             return None
         return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
@@ -1202,21 +1409,10 @@ class RecoveryPendingIndex:
             return False
         if not stat.S_ISDIR(info.st_mode):
             return False
-        stamp = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
         with self._read_connection() as db:
-            return self._caught_up(db, kind) and self._get(db, f"directory_{kind}") == stamp
-
-    # LLM: S4-5f：只读快照，不登记、不改游标。T5A-05：签名 = 本类进展计数（_note_progress 在写前登记、审计发现、确认、
-    #   唤醒、隔离、删除的同一事务里递增），只读 meta 一行，O(1)：不再按 pending!=0 扫全表（部分索引只覆盖 pending=1，
-    #   pending=0 的历史行可留 365 天）、不再对全部积压做摘要，也不随另一类（回执）的登记变化。审计轮转不算进展。
-    #   计数随库重建从 0 重来，签名同时带库文件身份，重建后不会恰好等于重建前的签名。
-    #   读失败（库缺失、忙、版本不符）原样抛出，由调用方按“有活”处理。
-    # 函数用途: 返回本类恢复投影的进展签名，供维护车道判断一步是否有任何持久进展。
-    def progress_signature(self, kind: str) -> tuple[tuple[int, int] | None, int]:
-        if kind not in {"terminal", "receipt"}:
-            raise ValueError("invalid recovery projection kind")
-        with self._read_connection() as db:
-            return _regular_identity(self.path), int(self._get(db, f"progress_{kind}", "0") or "0")
+            return self._caught_up(db, kind) and _discovery_covers(
+                _regular_identity(self.path), kind, self._get(db, f"directory_{kind}"), info,
+            )
 
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。

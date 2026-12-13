@@ -5,7 +5,7 @@
 车道占 40% 个核，约占空载 syscall 的六成。每拍还顺带审计 128 条已知行并逐条重读完成标记。
 
 锁定：
-- 进展签名（T5A-05 起为本类进展计数加库文件身份）只随写前登记、确认、唤醒、隔离变化，审计轮转不算进展；
+- 派发者用库文件身份和终态写代次令牌判断满页是否有进展；
 - 连续两拍目录未变、满页、签名相同才空载退避（封顶 30 秒），一个周期内的投影步数与状态规模无关；
 - 真有积压（每拍都确认）或签名读不到时节奏不变；空转中出现新登记，下一步立即回到 0.75 秒节奏。
 """
@@ -63,51 +63,6 @@ def _steps_within(dispatcher, seconds):
         elapsed += float(dispatcher._projection_lane_step())
         steps += 1
     return steps
-
-
-# LLM: 签名只认持久进展：登记、确认、唤醒、隔离都要改变签名；重复读与无变化的审计轮转不改变。
-# 函数用途: 锁定进展签名的变化口径。
-def test_progress_signature_changes_only_with_durable_progress(tmp_path):
-    index = RecoveryPendingIndex(tmp_path)
-    terminal = tmp_path / "requests" / "terminal"
-    terminal.mkdir(parents=True)
-    for number in range(3):
-        name = f"gwreq-msg-{number:032x}"
-        (terminal / f"{name}.json").write_text("{}", encoding="utf-8")
-        index.begin("terminal", name)
-    first = index.progress_signature("terminal")
-    assert index.progress_signature("terminal") == first, "重复读不改变签名"
-    page = index.page("terminal", limit=16)
-    key, version = page[0]
-    assert index.acknowledge("terminal", key, version, "s1")
-    acknowledged = index.progress_signature("terminal")
-    assert acknowledged != first, "确认让行离开待核"
-    index.wake("terminal", key, version)
-    woken = index.progress_signature("terminal")
-    assert woken != acknowledged, "唤醒让行回到待核"
-    other, other_version = page[1]
-    assert index.quarantine("terminal", other, other_version, "s2")
-    quarantined = index.progress_signature("terminal")
-    assert quarantined != woken, "隔离改变 pending 值"
-    index.begin("terminal", page[2][0])
-    assert index.progress_signature("terminal") != quarantined, "写前登记是新版本"
-
-
-# LLM: 文件未变时审计轮转只推进审计位置，不改序号、版本与 pending，签名不变。
-# 函数用途: 锁定审计轮转不算进展。
-def test_audit_rotation_alone_is_not_progress(tmp_path):
-    index = RecoveryPendingIndex(tmp_path)
-    terminal = tmp_path / "requests" / "terminal"
-    terminal.mkdir(parents=True)
-    for number in range(5):
-        name = f"gwreq-msg-{number:032x}"
-        (terminal / f"{name}.json").write_text("{}", encoding="utf-8")
-        index.begin("terminal", name)
-    index.refresh("terminal", terminal)
-    settled = index.progress_signature("terminal")
-    for _ in range(3):
-        index.refresh("terminal", terminal)
-    assert index.progress_signature("terminal") == settled
 
 
 # LLM: 19 条永远确认不了的待核行：原实现每 0.75 秒一步（120 秒约 160 步）；空载退避后整段步数有界，与状态规模无关。

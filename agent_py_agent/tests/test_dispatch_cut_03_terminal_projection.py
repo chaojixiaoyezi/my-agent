@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.gateway_parts import recovery, recovery_pending_index
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import readonly_sqlite, verified_read_cache
 from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
@@ -141,27 +142,30 @@ def test_terminal_projection_equivalence_writes_renames_deletions_and_recovery_i
         paths, agent=agent, limit=16, full_scan=False, page_report=page1, deadline=time.monotonic() + 5.0,
     ) == (0, [])
 
-    # (1) Write new terminal file -> directory stamp changes -> cache bypassed & file discovered.
-    new_term, _ = _write_settled_terminal(paths, "term-feishu-002", owner_id="feishu-user-syn-02")
+    # (1) Product terminal write (pre-write registration) -> no idle claim; the registered row is on the next page.
+    new_term = paths.terminal / "term-feishu-002.json"
+    write_json_file_atomic(new_term, {"id": "term-feishu-002", "owner_id": "feishu-user-syn-02"})
     idx = recovery_pending_index.RecoveryPendingIndex(paths.root, blocking=False, deadline=time.monotonic() + 5.0)
     page, idle = idx.maintenance_page("terminal", paths.terminal, after="", limit=16, audit_due=False)
-    assert idle is None  # directory changed -> cannot report idle!
+    assert idle is None and [key for key, _version in page] == ["term-feishu-002"]
 
-    # (2) Rename terminal file -> directory still changed -> idle remains None.
+    # (2) Unregistered rename in the same directory (no product writer moves files into terminal/): R5-D no longer
+    #     rescans the whole directory on every directory change; the hourly full discovery pass finds the new name.
     renamed = paths.terminal / "term-tui-002.json"
     os.replace(new_term, renamed)
-    page, idle = idx.maintenance_page("terminal", paths.terminal, after="", limit=16, audit_due=False)
-    assert idle is None
-
-    # (3) Delete renamed file and resync meta -> returns idle=0 again.
-    renamed.unlink()
-    t_info = paths.terminal.lstat()
-    t_id = f"{t_info.st_dev}:{t_info.st_ino}"
-    t_stamp = f"{t_id}:{t_info.st_mtime_ns}:{t_info.st_ctime_ns}"
     with recovery_pending_index.RecoveryPendingIndex(paths.root).connect() as db:
-        db.execute("UPDATE meta SET value=? WHERE key='directory_terminal'", (t_stamp,))
-        db.execute("UPDATE meta SET value=? WHERE key='pass_terminal'", (t_stamp,))
-        db.execute("UPDATE meta SET value='' WHERE key='cookie_terminal'")
+        db.execute("UPDATE meta SET value=? WHERE key='scan_after_terminal'", (str(time.time() - 1.0),))
+    recovery_pending_index.RecoveryPendingIndex(paths.root).refresh("terminal", paths.terminal)
+    with recovery_pending_index.RecoveryPendingIndex(paths.root)._read_connection() as db:
+        row = db.execute("SELECT pending FROM entries WHERE kind='terminal' AND request_id='term-tui-002'").fetchone()
+    assert row == (1,)
+
+    # (3) Delete the renamed file; the projector forgets both missing rows -> returns idle=0 again.
+    renamed.unlink()
+    recovery.repair_gateway_terminal_projections(
+        paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
+    )
+    idx = recovery_pending_index.RecoveryPendingIndex(paths.root, blocking=False, deadline=time.monotonic() + 5.0)
     page, idle = idx.maintenance_page("terminal", paths.terminal, after="", limit=16, audit_due=False)
     assert (page, idle) == ((), 0)
 
