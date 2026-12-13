@@ -47,9 +47,10 @@ from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from stat import S_ISDIR, S_ISLNK, S_ISREG
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 
+from .common import bounded_walk, nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.directory_lock import locked_private_directory
@@ -145,7 +146,7 @@ _SNAPSHOT_LOCK = threading.Lock()
 _FACT_TTL_SECONDS = 600.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
-_FACT_MAX_ENTRY_COUNT = 1024
+_FACT_MAX_ENTRY_COUNT = SCHEDULE_ROOT_LIMIT
 # 执行锁被占用时重新探测的间隔秒数；避免忙等锁释放。
 _EXEC_LOCK_REPROBE_SECONDS = 30.0
 # 自适应下限:现读判定比这个还快时不为它维护签名(签名要遍历目录元数据,可能比判定本身贵)。
@@ -2321,7 +2322,26 @@ class _PlannerSchedule:
 _PLANNER_SCHEDULES: OrderedDict[tuple, _PlannerSchedule] = OrderedDict()
 
 
+def _portable_schedule_stamp(home, part):
+    # 与原分页共用受管路径校验；根本身缺失、拒读或重解析点均不能证明空闲。
+    nofollow_fs._validate_relative_parts(part, allow_empty=True)
+    for length in range(len(part) + 1):
+        try:
+            directory = nofollow_fs._portable_directory(home, part[:length], create=False)
+            info = directory.lstat()
+        except FileNotFoundError:
+            if length:
+                return None
+            raise
+        if (not S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+            raise nofollow_fs.NoFollowPathError("unverified schedule directory")
+    return _directory_metadata(info)
+
+
 def _schedule_source_stamp(home, part):
+    if not (bounded_walk._native_directory_supported() and nofollow_fs._supports_dir_fd()):
+        return _portable_schedule_stamp(home, part)
     # 叶目录尚未创建也要逐段核实；只有已验证前缀后的缺失才是空来源。
     try:
         descriptor = open_directory_beneath(home, part, require_dir_fd=True)
@@ -2380,7 +2400,15 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
                     page = {**page, "pending": page["pending"][index:]}
                     break
                 if not name.startswith(".") and name.endswith(".json"):
-                    value = _wake_source_json(home.joinpath(*part, name), home)
+                    if nofollow_fs._supports_dir_fd():
+                        value = _wake_source_json(home.joinpath(*part, name), home)
+                    else:
+                        snapshot = nofollow_fs.read_bytes_snapshot_beneath(
+                            home, (*part, name), max_bytes=STORAGE_LANE_SLICE_BYTES,
+                        )
+                        if snapshot is None:
+                            raise FileNotFoundError(name)
+                        value = json.loads(snapshot.content.decode("utf-8"))
                     pending, due = _schedule_row(part, value, pending, due)
             else:
                 page = {**page, "pending": []}
@@ -2397,7 +2425,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
             return False, False, None
         _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due)
         _PLANNER_SCHEDULES.move_to_end(key)
-        if len(_PLANNER_SCHEDULES) > SCHEDULE_ROOT_LIMIT:
+        if len(_PLANNER_SCHEDULES) > _FACT_MAX_ENTRY_COUNT:
             _PLANNER_SCHEDULES.popitem(last=False)
     return (True, pending, due) if source == len(parts) else (False, False, None)
 
