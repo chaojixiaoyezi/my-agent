@@ -3,6 +3,7 @@
 # 模块用途: 组合原 scheduler 派发步骤并在唤醒前收口退休事件，避免服务类增长为第二执行器。
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import time
@@ -31,6 +32,10 @@ _LOGGER = logging.getLogger(__name__)
 _PHASE_MAX_RETRY_SECONDS = 30.0
 # 已完成的提醒扫描隔一段时间才重开，避免反复扫描无变化的作业。
 _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS = 30.0
+# 一条等待运行用满本片仍结不清时只退避它自己：首次 30 秒，之后翻倍，最长十分钟。
+_SETTLE_RETRY_MAX_SECONDS = 600.0
+# 每个 owner 进程内最多记这么多条结清退避；超出丢最早一条，只会让它提前重试一次。
+_SETTLE_RETRY_TRACK_COUNT = 256
 
 
 @dataclass
@@ -133,6 +138,7 @@ class SchedulerTickProgress:
         self.attention_request = self._attention_seen = None
         self._healthy_channels = None
         self.cancel_retries = OrderedDict()
+        self.settle_retries = {}
         self._idle_proof = None
 
     def _has_pending_asset_batch(self, repo) -> bool:
@@ -271,7 +277,7 @@ class SchedulerTickProgress:
             *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("asset", lambda page: _asset_phase(repo)),
             ("history", lambda page: advance_history(deadline=deadline)),
-            ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
+            ("waiting", lambda page: _reconcile_waiting_page(service, page, retries=self.settle_retries, now=now)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries, now=now)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
             ("due", lambda page: repo.reserve_due_runs(now=now, limit=limit, page=page)),
@@ -538,6 +544,54 @@ class _AttentionWake:
             _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s error_type=%s "
                             "effect_outcome=recheck_persisted_state next_action=retry_pending_attention",
                             self.job_id, type(exc).__name__)
+
+
+# LLM: 每条等待运行各自对账。拿到至少半个分片仍写不进（读事实超出本片）或报本条专属错误时，只给这一条记重试时刻和
+#   SCHEDULER_SETTLEMENT_DEFERRED 异常日志并让出续点，同页其它运行与后续 due/dispatch 照常推进，退避期内不再占拍。
+#   owner 级的锁忙、换代、历史待补、资产恢复和取消仍按原阶段处理；过期仍未收口的由看门狗在维护工位按已提交事实修复。
+# 函数用途: 调度拍 waiting 阶段：逐条有界结清已终结任务的等待运行。
+def _reconcile_waiting_page(service, page, *, retries, now):
+    from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+
+    settled = []
+    for run_id in service.repository.waiting_run_id_page(page):
+        retry = retries.get(run_id)
+        if retry is not None and time.monotonic() < retry[1]:
+            continue
+        fair_share = page.deadline - time.monotonic() >= STORAGE_LANE_SLICE_MS / 2000.0
+        try:
+            result = service.reconcile_waiting_run(run_id, now=now, include_clock=False)
+        except (ToolCancelled, AssetLockBusy, SchedulerStoreBusyError, SchedulerHistoryIndexPending):
+            raise
+        except SchedulerTickBudgetExhausted as exc:
+            if not fair_share:
+                # 前面的运行用掉了本片：原阶段下一拍用整片从这一条续做。
+                raise
+            _defer_settlement(retries, run_id, exc)
+            continue
+        except SchedulerStateError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单条记录的读写错误只退避这一条，不挡同页其它运行
+            _defer_settlement(retries, run_id, exc)
+            continue
+        retries.pop(run_id, None)
+        if result is not None:
+            settled.append(run_id)
+    return settled
+
+
+def _defer_settlement(retries, run_id, exc):
+    attempts = retries.pop(run_id, (0, 0.0))[0] + 1
+    if len(retries) >= _SETTLE_RETRY_TRACK_COUNT:
+        retries.pop(next(iter(retries)))
+    delay = min(_SETTLE_RETRY_MAX_SECONDS, _PHASE_MAX_RETRY_SECONDS * 2 ** min(attempts - 1, 8))
+    retries[run_id] = (attempts, time.monotonic() + delay)
+    _LOGGER.warning(
+        "SCHEDULER_SETTLEMENT_DEFERRED run_ref=%s attempts=%d reason_code=%s next_retry_s=%.0f "
+        "effect_outcome=not_started next_action=retry_this_run_after_backoff_watchdog_repairs_overdue",
+        hashlib.sha256(run_id.encode()).hexdigest()[:16], attempts,
+        getattr(exc, "error_code", None) or type(exc).__name__, delay,
+    )
 
 
 def _retry_cancellations(service, *, page=None, retries=None, now=None):

@@ -1988,6 +1988,22 @@ class _SchedulerRunOperations:
             self._write_store_unlocked(store, admission)
         return True
 
+    # LLM: 看门狗只交回"领取后一直没开工"的原领取：CAS 原 claim 且未开工；首次交回时记 start_redispatched_at，
+    #   下一次再逾期就不再重派。旧领取者之后的开工/心跳按 claim epoch 失效，不需要新锁。
+    # 函数用途: 把逾期未开工的领取退回队列，返回排队记录；记录已变化时返回 None。
+    def release_unstarted_claim(self, expected: Mapping[str, object], *, now: float) -> dict[str, object] | None:
+        key = str(expected["run_id"])
+        with self._mutation_scope() as (store, admission):
+            run, _error = self._parse_run(store["runs"].get(key))
+            if (run is None or run["status"] != "claimed" or run.get("started_at")
+                    or run.get("claim_id") != expected.get("claim_id")):
+                return None
+            queued = {**run, "status": "queued", "claim_id": "", "claimed_at": 0.0, "claim_expires_at": 0.0,
+                      "start_redispatched_at": run.get("start_redispatched_at") or now, "updated_at": now}
+            store["runs"][key] = queued
+            self._write_store_unlocked(store, admission)
+        return deepcopy(queued)
+
     # LLM: 终态必须匹配原 claim/epoch，在原 quota→锁事务移出活动 run、更新 job 并追加历史，不能由回复正文触发。
     # 函数用途: 保存准确领取者的执行结果；与 waiting 和死亡恢复共用原终态状态变更入口。
     def finish_run(

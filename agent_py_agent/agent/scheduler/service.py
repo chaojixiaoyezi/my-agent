@@ -573,6 +573,17 @@ class SchedulerService:
             return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
+        return self.settle_waiting_from_task(run, task_status, now=now)
+
+    # LLM: 只凭已提交的任务终态（TaskLink 或 RuntimeDB 已关闭执行总账的状态）按原映射结清，done 仍先过后验检查；
+    #   回执与投递字段沿用 waiting 行已记的值，不从回复正文推断。看门狗逾期修复与常规对账共用此出口。
+    # 函数用途: 按任务终态结清一条等待中的定时执行。
+    def settle_waiting_from_task(self, run: dict[str, object], task_status: str, *,
+                                 now: float | None = None) -> dict[str, object] | None:
+        selected = str(run["run_id"])
+        terminal_status = scheduler_terminal_status_for_task(task_status)
+        if terminal_status is None:
+            return None
         error_code = "" if terminal_status == "done" else f"SCHEDULED_TASK_{task_status.upper()}"
         return self.finish(
             SchedulerRunClaim(selected, "", run),
@@ -589,16 +600,13 @@ class SchedulerService:
 
     # LLM: Gateway restart and missed lifecycle notifications converge by scanning only scheduler
     # rows already typed as waiting, then applying the same exact-task reconciliation as live wakes.
-    # LLM: 可选投影只提供waiting行；每条运行仍按准确ID现读原任务并执行同一终态对账。
+    # LLM: 可选投影只提供waiting行；每条运行仍按准确ID现读原任务并执行同一终态对账。调度拍的有界分页版见 dispatch._reconcile_waiting_page。
     # 函数用途: 批量对账当前 owner 的等待定时执行，保证重启后最终状态仍会收口。
-    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None, periodic=False) -> list[str]:
-        if page is None:
-            runs, _errors = self.repository.waiting_runs(cheap_checks=True)
-            run_ids = (str(run.get("run_id") or "") for run in runs)
-        else:
-            run_ids = self.repository.waiting_run_id_page(page)
+    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, periodic=False) -> list[str]:
+        runs, _errors = self.repository.waiting_runs(cheap_checks=True)
+        run_ids = (str(run.get("run_id") or "") for run in runs)
         settled: list[str] = []
-        options = {} if page is None and not periodic else {"include_clock": False}
+        options = {"include_clock": False} if periodic else {}
         for run_id in run_ids:
             if self.reconcile_waiting_run(run_id, now=now, **options) is not None:
                 settled.append(run_id)

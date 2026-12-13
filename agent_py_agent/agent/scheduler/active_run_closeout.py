@@ -8,6 +8,7 @@
 # 模块用途: 决定一轮没做完的定时执行是继续等待后续事件，还是结算成受阻、放 job 按周期继续跑（2026-09-29 修复永久 waiting 死锁）。
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -665,6 +666,9 @@ class RoundSupervision:
                     run = repo.get_active_run(key, include_clock=False)
                     if run and run.get('status') == 'queued':
                         repo.observe_queued_pickup(key, now)
+                    elif run and run.get('status') in ('claimed', 'waiting') and repair_unsettled_round(
+                            self.agent, run, now=now):
+                        changed = True
                     elif run and run.get('status') in ('running', 'waiting'):
                         if not run.get('cancel_requested_at'):
                             try:
@@ -873,6 +877,116 @@ class RoundSupervision:
             error_message='本轮执行停滞，已由调度器结束本轮。', reexecutable=False, now=now),
             expected_waiting=current, cancel_settlement=receipt)
         return True
+
+
+# 已过期限仍无终态事实、也没有执行者时给本人的一句话（经原监控提醒路径送达）。
+_TIMED_OUT_MESSAGE = "这一轮超过应结束时间仍没有结果，也没有在运行的执行者，系统已按超时结束这一轮"
+
+
+# LLM: 看门狗在维护工位（不受调度拍 75 ms 分片限制，也不是定时任务）修复迟迟不能收口的轮次，只凭已提交事实：
+#   等待中且任务已终态（TaskLink 终态，或 TaskLink 缺失/读不出时 RuntimeDB 执行总账已全部关闭）→ 未过修复期限走原对账，
+#   过了期限按原映射直接结清；无终态事实、过期限且无存活执行者 → 任务记 timeout、本轮记 failed（SCHEDULED_TASK_TIMEOUT），
+#   原监控提醒路径告诉本人一次；领取后一直没开工 → 交回重派一次，再逾期按排队过期如实跳过。
+# 函数用途: 看门狗复核到期的 waiting/claimed 轮次，修复后返回 True。
+def repair_unsettled_round(agent, run, *, now) -> bool:
+    from ..conversation.background_delivery import flush_attention
+
+    service = agent.scheduler_service
+    if run.get('cancel_requested_at'):
+        return False
+    job = agent.scheduler_repository.get_job(run['job_id'], include_deleted=True)
+    overdue = now >= watchdog.round_deadline(run, job, compute_next_run) + watchdog.UNSETTLED_REPAIR_SECONDS
+    if run['status'] == 'claimed':
+        repaired = overdue and not run.get('started_at') and _redispatch_or_skip_unstarted(service, run, now=now)
+    elif (task_status := _committed_task_status(agent, run)) is None:
+        repaired = overdue and _settle_timed_out(agent, run, now=now)
+    else:
+        if overdue:
+            settled = service.settle_waiting_from_task(run, task_status, now=now)
+        else:
+            settled = service.reconcile_waiting_run(run['run_id'], now=now)
+        repaired = settled is not None
+        if repaired:
+            _log_repair('settle_from_facts' if overdue else 'reconcile', run, task_status)
+    if repaired:
+        # 与后台收口同一出口：本轮产生的监控提醒在事务外经原路由发出。
+        flush_attention(agent, str(run['job_id']), now=now)
+    return repaired
+
+
+def _committed_task_status(agent, run) -> str | None:
+    from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+    from .service import scheduler_terminal_status_for_task
+
+    run_id = str(run['run_id'])
+    try:
+        link, error = agent.conversation_store.tasks.load_report(run_id)
+    except Exception:  # noqa: BLE001 - 读不出的任务链接改看 RuntimeDB 已提交的执行总账
+        link, error = None, 'unreadable'
+    if error is None and link is not None:
+        status = str(getattr(link, 'status', '') or '').strip().lower()
+        return status if scheduler_terminal_status_for_task(status) is not None else None
+    runtime = getattr(getattr(agent, 'subagents', None), 'runtime_db', None)
+    try:
+        rows = runtime.task_runs_for_task(run_id) if runtime is not None else []
+    except (OSError, sqlite3.Error):
+        return None
+    if rows and all(float(row['closed_at'] or 0) > 0 for row in rows):
+        status = str(rows[-1]['status'] or '')
+        return status if status in AGENT_RUN_TERMINAL_STATUSES else None
+    return None
+
+
+def _settle_timed_out(agent, run, *, now) -> bool:
+    from ..conversation.agent_tool_approval import list_pending_agent_tool_approvals_report
+    from .execution import close_scheduled_successor_links
+
+    service = agent.scheduler_service
+    run_id, thread_id = str(run['run_id']), str(run['thread_id'])
+    store = service.conversation_store
+    link, error = store.tasks.load_report(run_id)
+    if _task_execution_claim_live_or_unknown(service, run, task_missing=error is not None or link is None):
+        return False
+    # 等本人审批或输入是正当等待（与看门狗观察同口径），不按超时结束。
+    approvals, complete = list_pending_agent_tool_approvals_report(
+        agent, root_task_id=run_id, deadline=time.monotonic() + watchdog.EVIDENCE_DB_WAIT_SECONDS,
+        scan_limit=watchdog.EVIDENCE_LIMIT_COUNT)
+    if approvals or not complete or (link is not None and getattr(link, 'input_dependency_refs', None)):
+        return False
+    if error is None and link is not None and link.status == 'active':
+        if store.tasks.update_status({'task_id': run_id, 'status': 'timeout', 'expected_status': 'active',
+                                      'now': now}) is None:
+            return False
+        close_scheduled_successor_links(store, run_id=run_id, thread_id=thread_id, status='timeout', now=now)
+    try:
+        service.repository.finish_waiting_run(run_id, SchedulerRunFinish(
+            status='failed', response=str(run.get('response') or ''), error_code='SCHEDULED_TASK_TIMEOUT',
+            error_message=_TIMED_OUT_MESSAGE, reexecutable=False, now=now), expected_waiting=run)
+    except (SchedulerConflictError, SchedulerNotFoundError):
+        return False
+    if service.task_run_closeout is not None:
+        service.task_run_closeout(run_id)
+    _log_repair('timeout', run, '')
+    return True
+
+
+def _redispatch_or_skip_unstarted(service: SchedulerService, run, *, now) -> bool:
+    queued = service.repository.release_unstarted_claim(run, now=now)
+    if queued is None:
+        return False
+    if not run.get('start_redispatched_at'):
+        _log_repair('redispatch', run, '')
+        return True
+    # 已交回重派过一次仍没开工：从未开工，按排队过期如实跳过，原任务链接随之取消。
+    service._fail_without_execution(queued, 'SCHEDULER_QUEUE_EXPIRED', now=now, status='skipped', expected_queued=queued)
+    _log_repair('skip_unstarted', run, '')
+    return True
+
+
+def _log_repair(action, run, task_status) -> None:
+    _LOG.warning('SCHEDULER_UNSETTLED_ROUND_REPAIRED action=%s run_ref=%s status=%s task_status=%s',
+                 action, hashlib.sha256(str(run['run_id']).encode()).hexdigest()[:16], run.get('status'),
+                 task_status or '-')
 
 
 def unsafe_for_absence(agent, run):
