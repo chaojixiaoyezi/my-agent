@@ -203,3 +203,137 @@ def test_repair_credits_coalesce_and_yield(tmp_path, inline, monkeypatch):
     assert len(inline.delays) >= len(calls) - 1 and all(delay > 0 for delay in inline.delays)
     _pass(home, {}, inline.now)
     assert len(list(usage._exact_events(thread_id))) == 12
+
+
+def test_cold_reopen_after_overflow_keeps_the_durable_work(tmp_path, inline, monkeypatch):
+    from agent_py_agent.agent.conversation.usage_sources import UsageSourcePaths
+
+    home, usage, thread_id = _owner(tmp_path, 0, True)
+    _append(usage, thread_id, "first")
+    inline.drain()
+    cursor = _pass(home, {}, inline.now)
+    refused = []
+    with monkeypatch.context() as patch:
+        patch.setattr(store_usage.UsageProjectionCombiner, "_pending_limit", 0)
+        patch.setattr(store_usage, "logging", SimpleNamespace(getLogger=lambda name: SimpleNamespace(warning=refused.append)))
+        _append(usage, thread_id, "overflow")
+    assert refused and not inline.tasks
+    index = usage._source_index()
+    assert index._pending_one()["thread_id"] == thread_id
+    # Losing both process hints and the original store cannot make a durable intent disappear.
+    monkeypatch.setattr(UsageSourcePaths, "_visits", type(UsageSourcePaths._visits)())
+    _pass(home, cursor, inline.now)
+    reopened = ConversationStore(index.directory.parent, initialize=False).model_usage
+    assert index._pending_one() is None
+    assert list(reopened.window_source_plan().rows()) == [(thread_id, reopened.revision(thread_id))]
+    assert [event.event_id for event in reopened._exact_events(thread_id)] == ["first", "overflow"]
+
+
+def test_paced_safety_recovers_an_unannounced_intent(tmp_path, inline, monkeypatch):
+    from agent_py_agent.agent.conversation.usage_sources import UsageSourcePaths
+
+    home, usage, thread_id = _owner(tmp_path, 1, False)
+    _append(usage, thread_id, "past")
+    inline.drain()
+    cursor = _pass(home, {}, inline.now)
+    index = usage._source_index()
+    with monkeypatch.context() as patch:
+        # A separate writer's publication is durable but cannot invalidate this process's hint.
+        patch.setattr(UsageSourcePaths, "dirty", lambda directory: None)
+        token = index.begin(thread_id)
+    assert _step(home, cursor, inline.now)["items"] == 0
+    with pytest.raises(ValueError, match="incomplete"):
+        usage.window_source_plan()
+    inline.now += 301
+    monkeypatch.setattr(UsageSourcePaths, "_next_safety", inline.now + 0.25)
+    report = _step(home, cursor, inline.now)
+    assert not report["complete"] and report["deferred_reason"] == "source_recheck_paced"
+    assert report["items"] == 0 and index._pending_one()["token"] == token
+    inline.now += 0.25
+    cursor = _pass(home, report["cursor"], inline.now)
+    assert UsageSourcePaths._next_safety > inline.now
+    assert index._pending_one() is None
+    assert _step(home, cursor, inline.now)["items"] == 0
+
+
+def test_publication_during_pass_cannot_be_masked_by_its_completion(tmp_path, inline, monkeypatch):
+    home, usage, thread_id = _owner(tmp_path, 0, False)
+    _append(usage, thread_id, "past")
+    inline.drain()
+    index = usage._source_index()
+    page = usage_source_maintenance.directory_page
+
+    def publish_after_direct(*args, **kwargs):
+        result = page(*args, **kwargs)
+        index.begin(thread_id)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_source_maintenance, "directory_page", publish_after_direct)
+        cursor = _pass(home, {}, inline.now)
+    assert index._pending_one() is not None
+    _pass(home, cursor, inline.now)
+    assert index._pending_one() is None
+
+
+def test_eviction_is_a_miss_not_a_coverage_proof(tmp_path, inline, monkeypatch):
+    from agent_py_agent.agent.conversation.usage_sources import UsageSourcePaths
+
+    monkeypatch.setattr(UsageSourcePaths, "_visits", type(UsageSourcePaths._visits)())
+    monkeypatch.setattr(UsageSourcePaths, "_limit", 2)
+    for n in range(8):
+        root = tmp_path / f"example-{n}"
+        ticket, state = UsageSourcePaths.visit(root, root / "workspaces", continuing=False, now=inline.now)
+        assert state is None
+        UsageSourcePaths.finished(ticket, inline.now)
+        assert len(UsageSourcePaths._visits) <= 2
+    root = tmp_path / "example-0"
+    ticket, state = UsageSourcePaths.visit(root, root / "workspaces", continuing=False, now=inline.now)
+    assert ticket is not None and state is None
+
+
+def test_consumed_notification_does_not_buy_another_repair(tmp_path, inline, monkeypatch):
+    home, usage, thread_id = _owner(tmp_path, 1, False)
+    _append(usage, thread_id, "first")
+    inline.drain()
+    _pass(home, {}, inline.now)
+    _append(usage, thread_id, "next")
+    # The maintenance writer wins while the in-memory batch is still waiting.
+    _pass(home, {}, inline.now)
+    assert usage._source_index()._pending_one() is None
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a consumed receipt is not a repair mark")
+
+    monkeypatch.setattr(UsageSourceIndex, "prepare", unexpected)
+    inline.drain()
+    assert usage.wait_window_sources(0)
+    assert list(usage.window_source_plan().rows()) == [(thread_id, usage.revision(thread_id))]
+
+
+def test_fresh_batch_arriving_at_repair_timeout_is_not_discarded(tmp_path, inline, monkeypatch):
+    import time
+
+    home, usage, thread_id = _owner(tmp_path, 0, False)
+    # Only advance the combiner clock. SQLite and file lock deadlines remain on real monotonic time.
+    inline.now = time.monotonic() + 60
+    monkeypatch.setattr(store_usage, "time", SimpleNamespace(monotonic=lambda: inline.now, time=time.time))
+    original = UsageSourceIndex.prepare
+    attempts = []
+
+    def timed_out(self, store, **options):
+        attempts.append(1)
+        if len(attempts) == 2:
+            inline.now += 2
+            _append(usage, thread_id, "arrived")
+        if len(attempts) <= 2:
+            return {"coverage": "partial", "sources_examined": 0, "cursor": {"busy": True}, "errors": []}
+        return original(self, store, **options)
+
+    monkeypatch.setattr(UsageSourceIndex, "prepare", timed_out)
+    _append(usage, thread_id, "first")
+    inline.drain()
+    assert usage.wait_window_sources(0) and len(attempts) >= 3
+    assert usage._source_index()._pending_one() is None
+    assert list(usage.window_source_plan().rows()) == [(thread_id, usage.revision(thread_id))]
+    assert [event.event_id for event in usage._exact_events(thread_id)] == ["first", "arrived"]

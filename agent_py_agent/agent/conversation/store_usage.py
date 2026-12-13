@@ -47,7 +47,7 @@ from .thread_ledger_segments import (
     recover_pending,
     seal_if_due,
 )
-from .usage_sources import UsageIntent
+from .usage_sources import UsageIntent, UsageSourcePaths
 
 _PURPOSE_SCHEMA = "model_call_purpose_breakdown.v1"
 # LLM: 用途桶必须与 model_call_ledger._PURPOSE_BUCKETS 保持同一集合；探测调用独立成桶，持久账校验按同一集合放行。
@@ -146,13 +146,14 @@ class UsageProjectionCombiner:
     """每条索引路径只有一个排空者，提交凭据由原文件保存。"""
 
     _paths: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
-    _paths_lock = threading.Lock()
     # 排空窗口 25ms，热批限制为两页，修复继续用原 16 条预算。
     # 忙库只重试一秒，随后交回原后台维护。
     _window_seconds = 0.025
     _batch_limit = 256
     _pending_limit = USAGE_SOURCE_PENDING_PER_PATH_COUNT
     _repair_limit = 16
+    # 每路径至多保留一次 prepare 的硬上限，分片续扫由持久游标负责。
+    _repair_cap = 128
     _retry_seconds = 1.0
 
     def __init__(self):
@@ -162,16 +163,17 @@ class UsageProjectionCombiner:
         self._idle = threading.Condition(self._lock)
         self._active = False
         self._inflight_count = 0
+        self._hot_until = 0.0
 
     @classmethod
     def for_path(cls, path: Path) -> UsageProjectionCombiner:
         key = path.absolute()
-        with cls._paths_lock:
+        with UsageSourcePaths.lock:
             current = cls._paths.get(key)
             if current is not None:
                 return current
         resolved = key.resolve()
-        with cls._paths_lock:
+        with UsageSourcePaths.lock:
             current = cls._paths.get(resolved)
             if current is None:
                 current = cls()
@@ -184,6 +186,9 @@ class UsageProjectionCombiner:
             if len(self._pending) + self._inflight_count >= self._pending_limit or not _USAGE_SOURCE_INTENT_SLOTS.acquire(blocking=False):
                 return False
             try:
+                if not self._pending and not self._inflight_count:
+                    # 迟到的热批不继承上一轮修复即将耗尽的重试时限；忙批的后续追加不续命。
+                    self._hot_until = time.monotonic() + self._retry_seconds
                 self._pending.append(intent)
             except BaseException:
                 _USAGE_SOURCE_INTENT_SLOTS.release()
@@ -243,16 +248,18 @@ class UsageProjectionCombiner:
                     return
                 if progressed:
                     retry_until = time.monotonic() + self._retry_seconds
-                elif time.monotonic() >= retry_until:
+                elif time.monotonic() >= max(retry_until, self._hot_until):
                     self._clear_pending()
                     self._release()
                     return
+                # 热批直接回队；只有修复续片或忙库才借已有延时队列让出一个窗口。
+                delay = 0.0 if progressed and self._pending else self._window_seconds
         except BaseException as error:
             self._retire()
             if isinstance(error, Exception):
                 _log_usage_source_error(error)
             raise
-        self._schedule(repair, retry_until, delay=0.0 if progressed else self._window_seconds)
+        self._schedule(repair, retry_until, delay=delay)
 
     def _drain_window(self, repair):
         deadline = time.monotonic() + self._window_seconds
@@ -280,7 +287,7 @@ class UsageProjectionCombiner:
                 store = batch[-1].store
                 index = store._source_index()
                 try:
-                    applied = index.apply_intents(batch, deadline=deadline)
+                    index.apply_intents(batch, deadline=deadline)
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                     if isinstance(error, BlockingIOError) or (
                         isinstance(error, sqlite3.Error) and getattr(error, 'sqlite_errorcode', 0) & 255
@@ -295,10 +302,11 @@ class UsageProjectionCombiner:
                     _log_usage_source_error(error)
                     needs_repair = True
                 else:
-                    needs_repair = index._needs_prepare or len(applied) != len(batch)
+                    needs_repair = index._needs_prepare
                 if needs_repair:
-                    # 合批不减修复量：每条需修复的凭据仍各得一个修复片的核查项（_repair_limit），与逐条提交时相同。
-                    repair = index, store, len(batch) * self._repair_limit + (repair[2] if repair is not None else 0)
+                    # 多条凭据共享同一个待修路径。限的是后台补查量，不裁热批或持久凭据。
+                    credit = len(batch) * self._repair_limit + (repair[2] if repair is not None else 0)
+                    repair = index, store, min(self._repair_cap, credit)
             finally:
                 if not requeued:
                     with self._lock:
@@ -312,7 +320,7 @@ def _reset_usage_source_drain_resources():
     global _USAGE_SOURCE_DRAINS, _USAGE_SOURCE_RETRIES, _USAGE_SOURCE_INTENT_SLOTS
     # fork 只复制活跃任务和同步对象的内存；父进程写后责任仍在持久凭据上。
     UsageProjectionCombiner._paths = weakref.WeakValueDictionary()
-    UsageProjectionCombiner._paths_lock = threading.Lock()
+    UsageSourcePaths.reset_after_fork()
     _USAGE_SOURCE_DRAINS = DurableDaemonThreadPoolExecutor(
         max_workers=USAGE_SOURCE_DRAIN_WORKERS_COUNT, thread_name_prefix="usage-source-drain",
         idle_timeout_seconds=USAGE_SOURCE_DRAIN_IDLE_SECONDS, resident_core=True,

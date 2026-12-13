@@ -10,8 +10,10 @@ import logging
 import os
 import sqlite3
 import stat
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -36,6 +38,67 @@ class UsageIntent:
     epoch: int | None = None
     # 写者在原账本锁内、自身目录变更结束后记录的目录身份；None 时沿用排空时观察。
     after_stamp: object = None
+
+
+@dataclass(slots=True)
+class _Visit:
+    due: float | None = None
+
+
+class UsageSourcePaths:
+    """与排空者共用原路径锁。这里只合并维护邀约，不签发索引完整性。"""
+
+    lock = threading.Lock()
+    _visits: OrderedDict[Path, _Visit] = OrderedDict()
+    # 每个 owner 两个入口；淘汰或重启后仍走原有界冷发现。
+    _limit = 32_768
+    _safety_seconds = 300.0
+    _next_safety = 0.0
+    _spacing = 0.25
+
+    @classmethod
+    def reset_after_fork(cls) -> None:
+        cls.lock = threading.Lock()
+        cls._visits = OrderedDict()
+        cls._next_safety = 0.0
+
+    @classmethod
+    def dirty(cls, directory: Path) -> None:
+        # 直接目录位于 owner/conversations，工作区目录位于 workspaces/<name>/conversations。
+        # 发表后才失效。并发扫描即使随后完成，也不能给已移除的入口补回旧结果。
+        base = directory.absolute().parent.parent
+        with cls.lock:
+            cls._visits.pop(base, None)
+            cls._visits.pop(base.parent, None)
+
+    @classmethod
+    def visit(cls, owner: Path, workspaces: Path, *, continuing: bool, now: float) -> tuple[_Visit | None, str | None]:
+        keys = owner.absolute(), workspaces.absolute()
+        with cls.lock:
+            current = cls._visits.get(keys[0])
+            if current is not cls._visits.get(keys[1]):
+                current = None
+            if continuing:
+                # 续片若丢失开头的观察（重启、淘汰或已有新写者），只续原游标，不缓存为新一轮完成。
+                return (current if current is not None and current.due is None else None), None
+            if current is not None and current.due is not None:
+                if now < current.due:
+                    return None, "settled"
+                if now < cls._next_safety:
+                    return None, "paced"
+                cls._next_safety = now + cls._spacing
+            visit = _Visit()
+            for key in keys:
+                cls._visits[key] = visit
+                cls._visits.move_to_end(key)
+                if len(cls._visits) > cls._limit:
+                    cls._visits.popitem(last=False)
+            return visit, None
+
+    @classmethod
+    def finished(cls, visit: _Visit, now: float) -> None:
+        with cls.lock:
+            visit.due = now + cls._safety_seconds
 
 
 class _InstallMeta:
@@ -354,6 +417,7 @@ class UsageSourceIndex:
         # 独立私有intent是唯一待提交证明，不等待来源SQLite锁，也不与其它source争抢全局写锁。
         token = uuid.uuid4().hex
         write_private_json_file_atomic_unlocked(self.pending_directory / (token + '.json'), {'thread_id': thread_id})
+        UsageSourcePaths.dirty(self.directory)
         return token
 
     def update(self, thread_id, snapshot, *, before_stamp=None, epoch=None, token=None, store=None):
@@ -377,6 +441,7 @@ class UsageSourceIndex:
             return []
         committed, isolated = [], []
         seen = set()
+        deferred = False
         with self._pending_fd() as parent, self.write_connection(
             deadline_s=deadline, committed_tokens=committed, pending_fd=parent, isolated_tokens=isolated,
         ) as conn:
@@ -406,6 +471,9 @@ class UsageSourceIndex:
                                        registered=True, meta=meta)
                 if result is not False:
                     committed.append(intent.token)
+                else:
+                    # 代次已变的凭据仍待修；重复或已由别处结清的凭据不应重新触发目录修复。
+                    deferred = True
             if parent is not None:
                 current = _stamp(self.pending_directory)
                 opened = os.fstat(parent)
@@ -414,7 +482,7 @@ class UsageSourceIndex:
             if meta.complete and meta.stamp != self.stamps():
                 meta.complete = False
             meta.flush(conn)
-            self._needs_prepare = (not meta.complete
+            self._needs_prepare = (deferred or not meta.complete
                                    or conn.execute('SELECT 1 FROM sources WHERE complete=0 LIMIT 1').fetchone() is not None)
         return committed
 
