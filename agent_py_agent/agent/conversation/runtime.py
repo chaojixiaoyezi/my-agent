@@ -4263,6 +4263,8 @@ CONVERSATION_UNHANDLED_OBSERVATION_LIMIT_COUNT = 20
 # 参数减量杂项批（2026-09-28）：待处理唤醒记录的单轮消费上限与成功完成事件的合并窗口不再是配置项，
 # 只在这里保留一处定义；消费上限 0 表示不限，合并窗口 0 表示不合并，语义与降级前一致。
 PENDING_WAKE_CONSUME_LIMIT_COUNT = 100
+# Gateway 调度车道一次最多背靠背推进的调度拍分片数；每片仍受 STORAGE_LANE_SLICE_MS 约束。
+SCHEDULER_LANE_SLICE_COUNT = 8
 # 成功完成事件的合并窗口 5 秒：窗口内同批事件合并为一次交付，减少唤醒抖动。
 COMPLETION_COALESCE_WINDOW_SECONDS = 5
 
@@ -4702,7 +4704,7 @@ class _BackgroundSchedulerThreadLaneMixin:
             operations.extend((("ledger_gc", lambda: self._maybe_gc_ledger(now=current)),
                                ("orphan_supervision", lambda: _maybe_supervise_orphans(self, current))))
         operations.extend((
-            ("scheduler_runs", lambda: self._enqueue_scheduler_runs(now=current, **resume_kwargs)),
+            ("scheduler_runs", lambda: self._advance_scheduler_runs_step(now=current, **resume_kwargs)),
             ("orphaned_attempts", lambda: self._reclaim_orphaned_attempts(now=current, **resume_kwargs)),
             ("task_resume_wakes", lambda: self._enqueue_unfinished_task_resume_wakes(now=current, **resume_kwargs)),
             ("learning_wakes", lambda: self._repair_completed_task_learning_wakes(**resume_kwargs)),
@@ -4736,6 +4738,15 @@ class _BackgroundSchedulerThreadLaneMixin:
             run(name, operation)
         if position == len(operations) and time.monotonic() < deadline:
             self._gateway_prepare_position = 0
+
+    # LLM: Gateway 规划拍把本 owner 的调度拍交给有界后台池里的调度车道（与学习修复同一注入方式），规划线程不再串行承担各 owner 的账本写；
+    #   直接调度器和未注入的宿主仍在本拍内同步推进原分片。
+    # 函数用途: 推进或提交本 owner 的调度拍分片。
+    def _advance_scheduler_runs_step(self, *, now: float, **resume_kwargs) -> None:
+        submit = getattr(self, "_gateway_submit_scheduler_lane", None)
+        if resume_kwargs and submit is not None and submit(self, now):
+            return
+        self._enqueue_scheduler_runs(now=now, **resume_kwargs)
 
     def _repair_completed_task_learning_wakes(self, *, deadline: float | None = None):
         submit = getattr(self, "_gateway_submit_learning_repair", None)
@@ -5366,8 +5377,12 @@ class _BackgroundSchedulerTickMixin:
     # LLM: 每拍调用原service的统一读取路径；事件预留、取消恢复和通知继续由主线dispatch逐拍执行。
     # 函数用途: 对账等待运行并预留当前到期计划；内容缓存不决定是否已经到期。
     def _enqueue_scheduler_runs(self, *, now: float, deadline: float | None = None) -> None:
+        self._note_gateway_scheduler_wake_ids(self._scheduler_tick_slice(now=now, deadline=deadline))
+
+    # 函数用途: 推进一片调度拍并返回新发唤醒编号；提示由调用线程合并（Gateway 调度车道交回规划线程合并）。
+    def _scheduler_tick_slice(self, *, now: float, deadline: float | None = None) -> list[str]:
         if self.scheduler_service is None:
-            return
+            return []
         from ..assets import AssetLockBusy
         from ..scheduler.repository import SchedulerStoreBusyError
         from ..user_space.owner_quota import OwnerQuotaUnavailable
@@ -5380,10 +5395,11 @@ class _BackgroundSchedulerTickMixin:
             wait = StorageWaitBackoff()
         self._scheduler_storage_wait = wait
         if not wait.ready(now):
-            return
+            return []
 
         from .background_delivery import bound_delivery_channels
 
+        wake_ids: list[str] = []
         try:
             with bound_delivery_channels(agent, _configured_runtime_channels(getattr(self, "runtime", None))):
                 if deadline is None:
@@ -5399,10 +5415,6 @@ class _BackgroundSchedulerTickMixin:
                     wake_ids = self.scheduler_service.prepare_tick_slice(
                         now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
                     )
-                    if wake_ids:
-                        # 未核验提示排在新提示之前，合并后最多保留一页；溢出仍由持久目录补读。
-                        previous = getattr(self, "_gateway_scheduler_wake_ids", ())
-                        self._gateway_scheduler_wake_ids = tuple(dict.fromkeys((*previous, *wake_ids)))[:PENDING_WAKE_CONSUME_LIMIT_COUNT]
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
                 reason = exc.reason_code or "owner_quota_unavailable"
@@ -5419,6 +5431,30 @@ class _BackgroundSchedulerTickMixin:
         else:
             if wait.succeeded():
                 _HEARTBEAT_LOGGER.info("owner scheduler storage_resumed", extra={"storage_wait": wait.snapshot()})
+        return wake_ids
+
+    # 函数用途: 合并调度拍新发的唤醒提示；未核验提示排在新提示之前，最多保留一页，溢出仍由持久目录补读。
+    def _note_gateway_scheduler_wake_ids(self, wake_ids) -> None:
+        if wake_ids:
+            previous = getattr(self, "_gateway_scheduler_wake_ids", ())
+            self._gateway_scheduler_wake_ids = tuple(dict.fromkeys((*previous, *wake_ids)))[:PENDING_WAKE_CONSUME_LIMIT_COUNT]
+
+    # LLM: Gateway 调度车道在有界后台池里调用；同一 owner 同时至多一条（规划线程按在途车道键去重）。
+    #   每片仍守原 STORAGE_LANE_SLICE_MS 预算与阶段退避，只是本轮未完的阶段直接续下一片，不再等下一次规划访问。
+    # 函数用途: 背靠背推进本 owner 的调度拍分片，直到本轮无可续分片、停机或车道期限；返回新发唤醒编号由规划线程合并。
+    def advance_scheduler_runs(self, *, deadline: float, stopping=lambda: False) -> list[str]:
+        service = self.scheduler_service
+        wake_ids: list[str] = []
+        for _ in range(SCHEDULER_LANE_SLICE_COUNT if service is not None else 0):
+            if stopping():
+                break
+            wake_ids.extend(self._scheduler_tick_slice(now=time.time(), deadline=deadline))
+            wait = getattr(self, "_scheduler_storage_wait", None)
+            # 存储等待退避中或本轮已无可续分片时交回规划线程，不空转到期限。
+            if (time.monotonic() >= deadline or not service.tick_slice_continuable()
+                    or (wait is not None and not wait.ready(time.time()))):
+                break
+        return wake_ids
 
 
 @dataclass(frozen=True)

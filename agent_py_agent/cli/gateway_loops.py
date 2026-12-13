@@ -174,8 +174,12 @@ STARTUP_GRACE_WINDOW_SECONDS = 180.0
 _COLD_CURATOR_BUILDS_PER_TICK_COUNT = 2
 # 每拍后台同步调度器最多冷构造的硬 owner Agent 数量，热实例不占此额度。
 _COLD_OWNER_BUILDS_PER_TICK_COUNT = 2
-# 后台同步每拍等待冷 owner 预热的上限秒数：快构建本拍即接上调度器，慢构建留在预热池里不拖住整拍。
-_COLD_OWNER_WARMUP_WAIT_SECONDS = 0.5
+# 后台同步每拍等待冷 owner 预热的秒数：规划线程不等构建，完成的预热在下一拍接上；预热在途时主循环按分片节拍续拍。
+_COLD_OWNER_WARMUP_WAIT_SECONDS = 0.0
+# 调度车道在后台会话池里的车道编号（不是会话线程）；同一 owner 至多一条在途，结果由规划线程收割合并。
+_SCHEDULER_LANE_ID = "scheduler-tick"
+# 一条调度车道背靠背推进调度拍分片的墙钟上限秒数；每片仍受 STORAGE_LANE_SLICE_MS 与阶段退避约束。
+_SCHEDULER_LANE_BUDGET_SECONDS = 1.0
 # 冷构建或孤儿检查完成后尽快退役空闲工位，在跑的任务仍占原容量。
 _OWNER_WORKER_IDLE_SECONDS = 0.25
 # 派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。
@@ -4605,8 +4609,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             )
             if idle_audit and checked >= owner_count:
                 more_due = False
+            # 预热或调度车道在途时按分片节拍收割：完成即接上调度器或规划新发唤醒，不等空闲间隔。
+            settling = int(bool(getattr(self, "_owner_warmups", None)) or any(
+                isinstance(key, tuple) and key[1:] == (_SCHEDULER_LANE_ID,) for key in self._inflight))
             self._thread_plan_remaining = (
-                max(int(more_due), remaining - visited) if len(self._inflight) < global_limit else 0
+                max(int(more_due), settling, remaining - visited) if len(self._inflight) < global_limit else settling
             )
 
     def _plan_owner_threads(
@@ -4751,6 +4758,47 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         _print_gateway_loop_error(
             "gateway_background_main.iteration", f"background-main:{label}:{thread_id}", exc,
         )
+
+    # LLM: 规划拍注入的调度车道入口：各 owner 的预留/准入/准备/挂接在有界后台池里并行推进，规划线程只做在途去重和空闲证明。
+    #   同一 owner 同时至多一条（在途键即身份检查）；调度车道不占最后一个空工位（留给就绪会话），工位不足时返回 False，
+    #   由规划拍按原分片同步推进，到期工作和会话车道都不饿死。
+    # 函数用途: 为一个 owner 提交调度车道；在途、停机或已证明空闲时不重复提交。
+    def _submit_scheduler_lane(self, scheduler: BackgroundMainAgentScheduler, now: float) -> bool:
+        owner_key = (_BASE_SCHEDULER_KEY if scheduler is getattr(self, "_base_scheduler", None)
+                     else id(scheduler.runtime.agent))
+        lane_key = (owner_key, _SCHEDULER_LANE_ID)
+        if lane_key in self._inflight or self._shutdown_control.stopping:
+            return True
+        service = getattr(scheduler, "scheduler_service", None)
+        if service is None or service.tick_slice_idle(now=now):
+            return True
+        if len(self._inflight) + 1 >= _background_owner_workers(self._base_agent):
+            return False
+        agents_by_lane = getattr(self, "_retire_agents_by_lane", None)
+        if agents_by_lane is None:
+            self._retire_agents_by_lane = agents_by_lane = {}
+            self._retire_lane_counts = {}
+        self._inflight[lane_key] = self._get_executor().submit(self._run_scheduler_lane, scheduler, str(owner_key))
+        agent_id = id(scheduler.runtime.agent)
+        agents_by_lane[lane_key] = agent_id
+        self._retire_lane_counts[agent_id] = self._retire_lane_counts.get(agent_id, 0) + 1
+        return True
+
+    # LLM: 车道登记为原停机执行片：停机/暂停时不接新片，片间复核停止；账本写仍由原仓库事务与 CAS 裁决。
+    # 函数用途: 在后台池里背靠背推进一个 owner 的调度拍分片，返回(调度器, 新发唤醒, 本轮可续)。
+    def _run_scheduler_lane(self, scheduler: BackgroundMainAgentScheduler, label: str) -> tuple:
+        wake_ids: list[str] = []
+        try:
+            repo = getattr(getattr(scheduler.runtime.agent, "subagents", None), "runtime_db", None)
+            with self._shutdown_control.observe(repo, lane=(label, _SCHEDULER_LANE_ID)):
+                wake_ids = scheduler.advance_scheduler_runs(
+                    deadline=time.monotonic() + _SCHEDULER_LANE_BUDGET_SECONDS,
+                    stopping=lambda: self._shutdown_control.stopping,
+                )
+        except InterruptedError:
+            pass
+        service = getattr(scheduler, "scheduler_service", None)
+        return scheduler, wake_ids, bool(service is not None and service.tick_slice_continuable())
 
     # LLM: 候选提交使用已有界执行器，工作者取得运行认领之前绝不改变持久来源状态。
     # LLM: 停机关闭同一进程内提交门；已入队但未进入的job仍由原观察入口拒绝。
@@ -5227,8 +5275,23 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                         self._retire_scheduler_batch((agent_id,))
                 else:
                     lane_counts[agent_id] -= 1
+            if isinstance(key, tuple) and len(key) == 2 and key[1] == _SCHEDULER_LANE_ID:
+                self._finish_scheduler_lane(key[0], future)
+                continue
             out.extend(self._tick_result(future, key))
         return out
+
+    # LLM: 只在规划线程合并车道结果：唤醒提示写回原调度器，新发唤醒或本轮仍可续做时把 owner 排进原活动队列。
+    # 函数用途: 收割一条已结束的调度车道。
+    def _finish_scheduler_lane(self, owner_key: object, future: object) -> None:
+        try:
+            scheduler, wake_ids, continuable = future.result()
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_background_main.scheduler_lane", str(owner_key), exc)
+            return
+        scheduler._note_gateway_scheduler_wake_ids(wake_ids)
+        if wake_ids or continuable:
+            self.__dict__.setdefault("_urgent_schedulers", OrderedDict())[owner_key] = None
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 解析一次维护future的真实结果，不把异常写成成功。
@@ -5550,6 +5613,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     def _new_owner_scheduler(self, agent):
         scheduler = _build_background_scheduler(agent, self._channels)
         scheduler._gateway_submit_learning_repair = self._submit_learning_repair
+        scheduler._gateway_submit_scheduler_lane = self._submit_scheduler_lane
         service = getattr(scheduler, "scheduler_service", None)
         if service is not None:
             scheduler_ref = weakref.ref(scheduler)
@@ -5911,7 +5975,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 return target.get(owner)
             return target.get(owner, hard=True, touch=False)
 
-    # LLM: 只在有界秒数内等待，超时的构建留在预热池继续，下拍 peek 命中后再接调度器；失败沿原 owner_build 诊断。
+    # LLM: 规划线程不等构建：只收割已完成的预热，未完成的留在预热池继续，下拍 peek 命中后再接调度器；失败沿原 owner_build 诊断。
     # 函数用途: 收割已完成的冷 owner 预热，记录失败并释放在途名额。
     def _settle_owner_warmups(self, warmups: dict) -> None:
         if not warmups:

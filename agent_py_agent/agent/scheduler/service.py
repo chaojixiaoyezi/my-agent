@@ -252,6 +252,21 @@ class SchedulerService:
         progress = getattr(self, "_tick_progress", None)
         return progress is not None and progress.pending()
 
+    # 函数用途: 规划线程只读同一空闲证明；已证明空闲的 owner 不必提交调度车道。
+    def tick_slice_idle(self, *, now) -> bool:
+        progress = getattr(self, "_tick_progress", None)
+        return progress is not None and progress._try_idle_fast_path(self, self.repository, now=now)
+
+    # 函数用途: 本轮是否还有可立即续做的分片；监督写入未完成或阶段在退避时让出，由下一次规划访问续做。
+    def tick_slice_continuable(self) -> bool:
+        progress = getattr(self, "_tick_progress", None)
+        if progress is None:
+            return False
+        future = getattr(getattr(self, "round_supervision", None), "future", None)
+        if progress.phase and future is not None and not future.done():
+            return False
+        return progress.continuable()
+
     # LLM: 领取后回读 pending 并验证 TaskLink；此处仅 claimed，原后台车道准入后才由 execution 写 running。
     # 函数用途: 领取定时工作或欠发回复；绑定异常结算，合法冻结只重投，不把等待执行的时间记成工作开始。
     def claim_wake(

@@ -264,6 +264,14 @@ class SchedulerTickProgress:
             or any(key is not None for key in self.after.values())
         )
 
+    def continuable(self):
+        """本轮阶段推进中途、连续耗尽待重试或未退避阶段的分页续点；历史回填与退避等待留给下一次访问。"""
+        current = time.monotonic()
+        return bool(self.phase or self._exhausted_phase or any(
+            key is not None and self._phase_waits.get(name, (0.0, 0.0))[0] <= current
+            for name, key in self.after.items()
+        ))
+
     def run(self, service, *, now, deadline, limit, notify, ready_wake_ids):
         repo = service.repository
         idle = self._try_idle_fast_path(service, repo, now=now)
