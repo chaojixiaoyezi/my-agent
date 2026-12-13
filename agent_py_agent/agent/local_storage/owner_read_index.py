@@ -81,14 +81,24 @@ _PROCESS_APPENDS = OrderedDict()
 
 _PENDING_DIRTY = OrderedDict()
 _pending_dirty_sequence = 0
-_pending_schedule_epoch = 0
+# 日程没有逐条确认者；凭据与可丢弃的调度提示分离。容量与规划快照一致。
+SCHEDULE_ROOT_LIMIT = 1024
+_SCHEDULE_STAMPS = OrderedDict()
+_SCHEDULE_CHANGES = OrderedDict()
 
 
 def note_pending_projection_dirty(home, domain, reference=""):
     """canonical 写者只登记常驻内存提示；久未消费的提示由分片核对补偿。"""
-    global _pending_dirty_sequence, _pending_schedule_epoch
+    global _pending_dirty_sequence
     key = (str(Path(home).absolute()), domain)
     with _PROCESS_MEMO_LOCK:
+        if domain == "schedule":
+            root = key[0]
+            _SCHEDULE_STAMPS.pop(root, None)
+            _SCHEDULE_CHANGES[root] = None
+            if len(_SCHEDULE_CHANGES) > SCHEDULE_ROOT_LIMIT:
+                _SCHEDULE_CHANGES.popitem(last=False)
+            return
         refs = _PENDING_DIRTY.setdefault(key, {})
         _PENDING_DIRTY.move_to_end(key)
         if len(refs) >= _MAX_BATCH_IDS:
@@ -97,17 +107,27 @@ def note_pending_projection_dirty(home, domain, reference=""):
         _pending_dirty_sequence += 1
         refs[reference] = (os.getpid(), _pending_dirty_sequence)
         while len(_PENDING_DIRTY) > _MAX_MEMO_ENTRIES:
-            discarded, _ = _PENDING_DIRTY.popitem(last=False)
-            if discarded[1] == "schedule":
-                _pending_schedule_epoch += 1
+            _PENDING_DIRTY.popitem(last=False)
+
+
+def take_schedule_changes(limit):
+    """单 Gateway 规划线程取写提示；丢提示只等原盘探测，不影响凭据失效。"""
+    with _PROCESS_MEMO_LOCK:
+        return [_SCHEDULE_CHANGES.popitem(last=False)[0] for _ in range(min(limit, len(_SCHEDULE_CHANGES)))]
 
 
 def pending_schedule_stamp(root):
-    """提示被淘汰后，“无提示”不能与更早的空白观察相等。"""
-    key = (str(Path(root).absolute()), "schedule")
+    """写入或淘汰只撤销这个根的身份；旧读者仍持有旧对象，不可能与重建后的空白相等。"""
+    key = str(Path(root).absolute())
     with _PROCESS_MEMO_LOCK:
-        refs = _PENDING_DIRTY.get(key)
-        return os.getpid(), _pending_schedule_epoch, max(refs.values()) if refs else None
+        token = _SCHEDULE_STAMPS.get(key)
+        if token is None:
+            token = _SCHEDULE_STAMPS[key] = object()
+            if len(_SCHEDULE_STAMPS) > SCHEDULE_ROOT_LIMIT:
+                _SCHEDULE_STAMPS.popitem(last=False)
+        else:
+            _SCHEDULE_STAMPS.move_to_end(key)
+        return os.getpid(), token
 
 
 def pending_projection_changes(home, domain):
@@ -116,7 +136,6 @@ def pending_projection_changes(home, domain):
 
 
 def acknowledge_pending_projection_changes(home, domain, observed):
-    global _pending_schedule_epoch
     key = (str(Path(home).absolute()), domain)
     with _PROCESS_MEMO_LOCK:
         refs = _PENDING_DIRTY.get(key)
@@ -125,8 +144,6 @@ def acknowledge_pending_projection_changes(home, domain, observed):
         for reference, token in observed.items():
             if refs.get(reference) is token:
                 del refs[reference]
-                if domain == "schedule":
-                    _pending_schedule_epoch += 1
         if not refs:
             del _PENDING_DIRTY[key]
 

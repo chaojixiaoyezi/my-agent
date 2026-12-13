@@ -72,6 +72,7 @@ from .io.sqlite_probe import probe_file_signature as _file_signature
 from .io.sqlite_probe import quiescent_sqlite_probe
 from .io.verified_read_cache import resolve_directory_cached
 from .local_storage.owner_read_index import (
+    SCHEDULE_ROOT_LIMIT,
     OwnerReadIndex,
     acknowledge_pending_projection_changes,
     pending_projection_changes,
@@ -2396,7 +2397,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
             return False, False, None
         _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due)
         _PLANNER_SCHEDULES.move_to_end(key)
-        if len(_PLANNER_SCHEDULES) > _FACT_MAX_ENTRY_COUNT:
+        if len(_PLANNER_SCHEDULES) > SCHEDULE_ROOT_LIMIT:
             _PLANNER_SCHEDULES.popitem(last=False)
     return (True, pending, due) if source == len(parts) else (False, False, None)
 
