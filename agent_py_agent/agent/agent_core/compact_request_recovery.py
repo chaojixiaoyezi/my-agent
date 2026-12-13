@@ -111,6 +111,7 @@ class PreparedCompactRecovery:
     consumed: bool = False
     prompt_input: PromptRenderInput | None = field(default=None, repr=False)
     render_params: object | None = field(default=None, repr=False)
+    _rendered: tuple[PromptRenderInput, str] | None = field(default=None, init=False, repr=False, compare=False)
     committed: bool = False
     # 只表示同次请求经既有临时工具桩确实收敛，不推进任何canonical压缩代次。
     degraded: bool = False
@@ -146,7 +147,9 @@ class PreparedCompactRecovery:
         from .subagent.model_selection import record_first_request_prompt
 
         record_first_request_prompt(agent, params, request, self.prompt_input)
-        return render_prepared_prompt(self.prompt_input)
+        text = render_prepared_prompt(self.prompt_input)
+        self._rendered = self.prompt_input, text
+        return text
 
     # LLM: 上下文阶段早于候选模型和回退基线；只刷新已有child首请求资格，不重新收集提示材料。
     # 函数用途: 将同次压缩后的冻结输入交给后续自动选模。
@@ -181,8 +184,10 @@ class PreparedCompactRecovery:
         if self.consumed or not (agent is self.agent and self.matches_request(params)):
             return params, prompt
         self.consumed = True
-        if self.render_params is not params or self.prompt_input is None or render_prepared_prompt(self.prompt_input) != prompt:
+        rendered, self._rendered = self._rendered, None
+        if self.render_params is not params or self.prompt_input is None or not _matches_rendered(self.prompt_input, rendered, prompt):
             raise ConversationCompactError("完整恢复输入已变化", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
+        del rendered
         source = self.source
         if source is None or (not source.messages and self.project_active_candidate is None):
             raise ConversationCompactError("恢复来源不完整", code="COMPACT_SOURCE_CHANGED")
@@ -461,6 +466,15 @@ class PreparedCompactRecovery:
 
 
 _ORIGINAL_PREPARE_CONVERSATION_CONTEXT = prepare_conversation_context
+
+
+def _matches_rendered(prepared, rendered, prompt):
+    # Only the original frozen plain-turn input can vouch for the bytes. A replacement
+    # (e.g. compacted history) or custom trigger still uses the canonical formatter.
+    if (rendered is not None and rendered[0] is prepared and type(prepared) is PromptRenderInput
+            and prepared.turn_trigger is None):
+        return rendered[1] == prompt
+    return render_prepared_prompt(prepared) == prompt
 
 
 def remember_adopted_compact_request(agent, source, target, prompt=None):

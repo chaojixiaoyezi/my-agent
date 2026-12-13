@@ -448,10 +448,32 @@ def _materialize_native_prompt_facts(request: ModelGenerateParams) -> ModelGener
 # LLM: 输入身份只读真实 prompt/历史/工具/system；同一物理重试复用预算，投影变化必须重新校准计量。
 # 函数用途: 生成本次冻结输入的摘要键，不读取磁盘或修改原生历史。
 def _request_budget_input_identity(request: ModelGenerateParams) -> str:
-    surface = json.dumps([logical_model_call_id(request),
-        resolve_native_tools(request.agent, request.params), provider_system_instruction(request.agent.backend)],
-        ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(surface.encode("utf-8")).hexdigest()
+    from . import native_tool_protocol
+
+    call = logical_model_call_id(request)
+    agent, params = request.agent, request.params
+    memo = getattr(params, "_native_tools_memo", None)
+    if resolve_native_tools is native_tool_protocol.resolve_native_tools:
+        surface = resolve_native_tool_surface(agent, params)
+        packed = surface.packed_budget_tools() if surface is not None else "null"
+        if packed is not None:
+            # Re-resolve the authorized surface first. Memoize only the last immutable
+            # (surface, logical call, instruction) tuple, not provider send kwargs.
+            first = json.dumps(call, ensure_ascii=False, separators=(",", ":"))
+            last = json.dumps(provider_system_instruction(agent.backend), ensure_ascii=False, separators=(",", ":"))
+            cached = memo.get("budget_digest") if isinstance(memo, dict) else None
+            if cached is not None and cached[0] is surface and cached[1] == first and cached[2] == last:
+                return cached[3]
+            digest = hashlib.sha256(f"[{first},{packed},{last}]".encode()).hexdigest()
+            if isinstance(memo, dict):
+                memo["budget_digest"] = surface, first, last, digest
+            return digest
+        tools = surface.materialize() or None
+    else:
+        tools = resolve_native_tools(agent, params)
+    value = json.dumps([call, tools, provider_system_instruction(agent.backend)],
+                       ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 # LLM: 先捕获原遥测 CAS 再计量；该快照同时供预检、状态、记账，不把 raw 字符估算替代 calibrated current。

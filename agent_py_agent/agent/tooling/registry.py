@@ -2131,12 +2131,19 @@ def _project_registry_run_tools(registry, plugin_owner) -> None:
     _project_shared_mcp_tools(registry)
     if plugin_owner is None:
         return
-    from ..plugin_runtime import PluginProxyTool
+    from ..plugin_runtime import PluginMCPClient, PluginProxyTool
     from .plugin_registration import project_plugin_tools
 
     owner = registry._mcp_catalog_owner
     # 插件投影会读取激活状态，串行装配但只在复制和提交时持目录锁。
     with registry._plugin_projection_lock:
+        # Disabled is not proof of an empty shard. Let the normal projection remove
+        # retired clients or stale proxies; never skip shared ordinary MCP publication.
+        if getattr(registry, "plugins_enabled", True) is False:
+            with owner._tool_catalog_lock, registry._tool_catalog_lock:
+                if (not any(isinstance(client, PluginMCPClient) for client in owner._mcp_clients)
+                        and not any(isinstance(tool, PluginProxyTool) for tool in registry.tools.values())):
+                    return
         staged = _catalog_projection(registry)
         with owner._tool_catalog_lock:
             staged._mcp_clients = tuple(owner._mcp_clients)
@@ -2454,6 +2461,7 @@ def _await_registry_mcp_dependencies(registry, allowed_tools, deadline, run_id, 
         )
         if exact or (allowed is None and (dynamic or eager)):
             expires = deadline if deadline is not None else start + config.connect_timeout
+            # eager 只影响首轮展示。冻结快照前，冷目录与变更中的可见目录都要在原预算内等发现完成。
             if event is not None:
                 pending.append((event, expires))
             elif not client.is_running() or client.tools_changed:

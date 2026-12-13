@@ -8,7 +8,9 @@ from __future__ import annotations
 后续无论是父代理给子代理下发 skill，还是下发 tool，都可以走同一套路由协议。
 """
 
+import hashlib
 import json
+import marshal
 import math
 import re
 from collections.abc import Callable
@@ -154,6 +156,7 @@ class CapabilityRouter:
     ):
         self.config = config or CapabilityConfig()
         self._cards: dict[str, CapabilityCard] = {}
+        self._method_projection: tuple[bytes, bool, str] | None = None
         self._skill_snapshot = skill_snapshot
         self._skill_snapshot_provider = skill_snapshot_provider
         for spec in tool_specs or []:
@@ -309,44 +312,55 @@ class CapabilityRouter:
         from .method_tree import (
             build_method_tree,
             is_opaque_undescribed_lesson_skill,
-            render_method_catalog,
+            render_method_tree,
         )
 
         ranks = {"workspace": 0, "owner": 1, "shared": 2, "builtin": 3}
-        skills = sorted([card for card in self.cards(kinds={"skill"})
-                         if card.metadata.get("recommended", True) and card.metadata.get("hidden") is not True],
+        inventory = self.cards(kinds={"skill", "capability_package"})
+        skills = sorted([card for card in inventory if card.kind == "skill"
+                         and card.metadata.get("recommended", True) and card.metadata.get("hidden") is not True],
                         key=lambda card: (ranks.get(card.source, len(ranks)), card.name.casefold(),
                                           str(card.metadata.get("stable_id") or "")))
         agent = getattr(self._skill_snapshot_provider, '__self__', None)
         params = getattr(agent, '_current_run_params', None)
         package_query = query or str(getattr(params, 'user_prompt', '') or '')
         attrs = getattr(params, 'task_attributes', None) or {}
-        packages = self.cards(kinds={"capability_package"})
+        packages = [card for card in inventory if card.kind == "capability_package"]
         baseline_packages = sorted(packages, key=lambda card: _package_priority(card, "", {}))
         budget = _skill_metadata_budget(context_window_tokens)
         total_budget = budget
-        unavailable = _render_unavailable_package_references(self._snapshot())
+        snapshot = self._snapshot()
+        unavailable = _render_unavailable_package_references(snapshot)
         budget = _SkillMetadataBudget(max(0, budget.limit - budget.cost(unavailable + "\n\n" if unavailable else "")), budget.token_based)
         package_budget, skill_budget = _public_metadata_partition(skills, baseline_packages, budget, required_skill_ids)
         pinned_skill_ids = tuple(dict.fromkeys(
             str(item).strip() for item in (*required_skill_ids, *in_use_method_ids) if str(item).strip()
         ))
         pinned_set = frozenset(pinned_skill_ids)
-        descriptors = _public_method_descriptors(self, skills)
-        tree = build_method_tree(descriptors)
-        has_methods = any(node["kind"] in {"workflow", "script"} for node in tree["nodes"].values()) or bool(tree["monitors"])
+        descriptors = _public_method_descriptors(self, skills, snapshot)
+        stamp = _method_projection_stamp(snapshot, descriptors, skills, skill_budget, required_skill_ids, pinned_skill_ids)
+        cached = self._method_projection
+        hit = cached is not None and cached[0] == stamp
+        if hit:
+            _, has_methods, skill_text = cached
+        else:
+            tree = build_method_tree(descriptors)
+            has_methods = any(node["kind"] in {"workflow", "script"} for node in tree["nodes"].values()) or bool(tree["monitors"])
         visible_skills = skills if has_methods else [
             card for card in skills
             if str(card.metadata.get("stable_id") or "").strip() in pinned_set
             or str(card.name or "").strip() in pinned_set
             or not is_opaque_undescribed_lesson_skill(card.name, card.description)
         ]
-        if has_methods:
-            skill_text = render_method_catalog(descriptors, skill_usage_instructions=_SKILL_USAGE_INSTRUCTIONS,
-                skill_header=_SKILL_METADATA_HEADER, bytes_per_token=_APPROX_BYTES_PER_TOKEN,
-                pinned_skill_ids=pinned_skill_ids)["text"]
-        else:
-            skill_text = _render_public_skill_metadata(visible_skills, skill_budget, required_skill_ids) if visible_skills else ""
+        if not hit:
+            if has_methods:
+                skill_text = render_method_tree(tree, skill_usage_instructions=_SKILL_USAGE_INSTRUCTIONS,
+                    skill_header=_SKILL_METADATA_HEADER, bytes_per_token=_APPROX_BYTES_PER_TOKEN,
+                    pinned_skill_ids=pinned_skill_ids)["text"]
+            else:
+                skill_text = _render_public_skill_metadata(visible_skills, skill_budget, required_skill_ids) if visible_skills else ""
+            if stamp is not None and len(skill_text) <= _MAX_SKILL_METADATA_ENVELOPE_CHARS:
+                self._method_projection = stamp, has_methods, skill_text
         packages = using_method_cards(sorted(packages, key=lambda card: _package_priority(card, package_query, attrs)), in_use_method_ids)
         package_text, _ = _render_package_metadata(packages, package_budget, None, (*required_skill_ids, *in_use_method_ids))
         if not has_methods:
@@ -1184,12 +1198,25 @@ def _chinese_ngrams(token: str) -> list[str]:
     return ngrams
 
 
+# Cache only the final immutable block in this owner router. Authorization, inventory and
+# query-dependent package priority are re-evaluated on every call. Typed bytes distinguish
+# tuple/list refs, booleans and numeric ids; this in-process stamp is never loaded or persisted.
+def _method_projection_stamp(snapshot, descriptors, skills, budget, required, pinned):
+    scope = (getattr(snapshot, "owner_id", ""), getattr(snapshot, "workspace_root", ""),
+             getattr(snapshot, "fingerprint", ""))
+    metadata = [(card.name, card.description, card.metadata) for card in skills]
+    try:
+        value = marshal.dumps((scope, descriptors, metadata, budget.limit, budget.token_based, required, pinned), 2)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return None
+    return hashlib.sha256(value).digest()
+
+
 # LLM: 有宿主绑定时只沿当前Owner的描述符列口；无宿主的静态卡仅作值投影，不猜磁盘根。
 # 函数用途: 为公开目录准备完整库存，保留隐藏组合资料用于徽标重定向。
-def _public_method_descriptors(router, skills):
+def _public_method_descriptors(router, skills, snapshot):
     from ..assets import skill_asset_id
 
-    snapshot = router._snapshot()
     agent = getattr(router._skill_snapshot_provider, '__self__', None)
     home = getattr(agent, 'home_paths', None)
     if snapshot is not None and home is not None and getattr(home, 'owner_id', None) == snapshot.owner_id:

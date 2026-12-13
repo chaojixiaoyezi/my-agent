@@ -529,6 +529,16 @@ def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, par
             context.agent, context.request, context.request_id, prompt, context.on_chunk,
         ))
     _require_gateway_conversation_ready(context.request, preflight)
+    # Implicit threads can be remapped; workspace receipts require their own fresh validation.
+    # Reuse only a pinned ordinary identity (or the absence of a conversation).
+    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY
+
+    spec = context.request.get("conversation")
+    explicit = isinstance(spec, dict) and str(spec.get("thread_id") or "").strip() == preflight.thread_id
+    if (isinstance(context, request_context.GatewayAskRunContext) and (not isinstance(spec, dict) or explicit)
+            and not context.request.keys() & {"workspace", GATEWAY_WORKSPACE_RECEIPT_KEY,
+                                              request_context.MANAGED_BUSINESS_INGRESS_KEY, "active_turn_recovery"}):
+        context = fast_replace(context, resolved_preflight=preflight)
     with capture_selected_model_read() as captured, selected_model_scope(context.agent, thread_id=preflight.thread_id):
         model = captured[0] if captured else None
         if park:
@@ -559,10 +569,11 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
         prompt,
         context.on_chunk,
     )
-    with _gateway_preparation_read(context):
-        preflight = request_context.preflight_gateway_conversation(load_request)
+    preflight = getattr(context, "resolved_preflight", None)
+    if preflight is None:
+        with _gateway_preparation_read(context):
+            preflight = request_context.preflight_gateway_conversation(load_request)
     _require_gateway_conversation_ready(request, preflight)
-    request_binding.record_gateway_request_stage(context.request_path, request, "lock_wait_started_at")
     with request_binding.gateway_conversation_execution_lane(
         context,
         preflight.thread_id,
