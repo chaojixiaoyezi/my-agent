@@ -384,3 +384,112 @@ def test_pending_archive_backfill_cannot_be_hidden_by_complete_receipts(tmp_path
     assert lanes.domains == {owner: len(migration.DOMAIN_ORDER)}
     lanes.run()
     assert not lanes.domains
+
+
+def test_inner_scan_generation_does_not_depend_on_outer_ticket(tmp_path, monkeypatch):
+    lanes = _Lanes(tmp_path, monkeypatch)
+    calls = Counter()
+    actual = shadow_rebuild.automatic_shadow_rebuild_step
+
+    def observe(db, **kwargs):
+        calls[db] += 1
+        return actual(db, **kwargs)
+
+    monkeypatch.setattr(shadow_rebuild, "automatic_shadow_rebuild_step", observe)
+    lanes.warm()
+    assert calls == dict.fromkeys(lanes.stores, 1)
+
+    def direct():
+        for owner in lanes.homes:
+            lanes.worker._store_progress.clear()
+            for _ in range(10):
+                if lanes.worker._advance_owner(owner, lambda: True):
+                    break
+            else:
+                pytest.fail("同一库的有界复核未结束")
+        lanes.worker._store_progress.clear()
+
+    direct()
+    assert calls == dict.fromkeys(lanes.stores, 1)
+    monkeypatch.setattr(schema, "RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION", schema.RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION + 1)
+    direct()
+    assert calls == dict.fromkeys(lanes.stores, 2)
+    lanes.run()
+    assert set(lanes.visits) == set(lanes.homes)
+    assert calls == dict.fromkeys(lanes.stores, 2)
+
+
+def _backup(store, index, age_days):
+    backup = store.with_name(f"{store.name}.bak-{index}-" + "b" * 32)
+    backup.write_bytes(store.read_bytes())
+    backup.chmod(0o600)
+    mtime = time.time() - age_days * 86400
+    os.utime(backup, (mtime, mtime))
+    return backup
+
+
+def test_backup_mutations_resume_pages_before_one_final_verification(tmp_path, monkeypatch):
+    lanes = _Lanes(tmp_path, monkeypatch)
+    store = lanes.stores[0]
+    old = shadow_rebuild.SHADOW_REBUILD_BACKUP_RETENTION_DAYS + 1
+    expired = [_backup(store, n, old) for n in range(1, 9)]
+    young = [_backup(store, n, 0) for n in range(9, 14)]
+    original = shadow_rebuild.prune_expired_shadow_backups
+    positions = []
+
+    def small_pages(db, **kwargs):
+        if db == store:
+            positions.append(bool(kwargs["cursor"]))
+            kwargs["budget"] = upgrade.StorageLaneBudget(2, None, time.monotonic() + 5)
+        return original(db, **kwargs)
+
+    monkeypatch.setattr(shadow_rebuild, "prune_expired_shadow_backups", small_pages)
+    lanes.run()
+    assert len(positions) > 5 and positions.count(False) <= 2
+    assert not any(p.exists() for p in expired)
+    assert all(p.is_file() for p in young)
+    lanes.run()
+    assert not lanes.visits
+
+
+def test_existing_backup_mtime_reopens_only_its_owner(tmp_path, monkeypatch):
+    lanes = _Lanes(tmp_path, monkeypatch)
+    backup = _backup(lanes.stores[1], 1, 0)
+    lanes.warm()
+    old = time.time() - (shadow_rebuild.SHADOW_REBUILD_BACKUP_RETENTION_DAYS + 1) * 86400
+    os.utime(backup, (old, old))
+    lanes.run()
+    assert lanes.visits == {lanes.homes[1]: 1}
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["stable", "source-replaced"])
+def test_one_entry_legacy_continuation_reuses_only_unchanged_archive(tmp_path, monkeypatch, changed):
+    lanes = _Lanes(tmp_path, monkeypatch)
+    owner = lanes.homes[1]
+    data = json.dumps({"output": "paged"}).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    path = owner.joinpath(*tool_result_blobs.legacy_parts(digest))
+    path.parent.mkdir(parents=True)
+    lanes.warm()
+    original = tool_result_blobs.compact_legacy_tool_result_blobs_slice
+    pages = []
+
+    def one(home, **options):
+        if home != owner:
+            return original(home, **options)
+        result = original(home, **{**options, "max_entries": 1, "max_ms": 1000})
+        pages.append((result["packed"], result["complete"]))
+        if changed and result["packed"]:
+            # 跨片推进前改变另一条收据覆盖的来源。旧归档前缀不能掩盖新输入。
+            (owner / "runtime.db-wal").touch()
+        return result
+
+    monkeypatch.setattr(tool_result_blobs, "compact_legacy_tool_result_blobs_slice", one)
+    path.write_bytes(data)
+    lanes.run()
+    assert pages == [(1, False), (0, True)]
+    assert lanes.domains == {owner: len(migration.DOMAIN_ORDER) * (2 if changed else 1)}
+    assert path.is_file()
+    lanes.run()
+    assert not lanes.domains and len(pages) == 2

@@ -807,16 +807,16 @@ def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, active_s
     return successor
 
 
-def _confirm_shard_root(scan, home, deadline):
-    # 首件合包可创建原有 .locks 目录，改变根代次。不能直接采用新时间戳；只有同一片从头到尾、
-    # 256 个分片（包括原来不存在的）仍完全匹配时，才把根代次前移，预算不足则放弃本张提示。
+def _confirm_shard_root(scan, home, deadline, scanned):
+    # 首件合包可创建原有 .locks 目录，改变根代次。只在第一片已访问的分片（含不存在的）
+    # 仍完全匹配时，才把根代次前移。未访问部分须在后续页补齐，预算不足则放弃本张提示。
     root = os.fspath(home.joinpath(*ROOT))
     before = scan.stamps.get(root)
     try:
         current = scan._stamp(root)
         if not before or not current or current == before or before[:2] != current[:2]:
             return
-        for shard in range(256):
+        for shard in range(scanned):
             path = os.path.join(root, f"{shard:02x}")
             if time.monotonic() >= deadline or scan.stamps.get(path) != scan._stamp(path):
                 return
@@ -914,8 +914,9 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                     if reusable:
                         scan.remember(due_at if due_at is not None else math.inf)
                 if idle_sweep is not None and settled:
-                    if facts["complete"] and facts["packed"] and start == (0, "{}"):
-                        _confirm_shard_root(scan, home, deadline)
+                    if facts["packed"] and start == (0, "{}"):
+                        scanned = 256 if facts["complete"] else min(256, shard + bool(cursor))
+                        _confirm_shard_root(scan, home, deadline, scanned)
                     idle_sweep.page(scan, None if start == (0, "{}") else start,
                                     None if facts["complete"] else saved, due_at)
     except TimeoutError:

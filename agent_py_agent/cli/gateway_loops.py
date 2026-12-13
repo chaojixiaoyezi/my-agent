@@ -3494,6 +3494,7 @@ class _GatewayStorageMigrationController:
         self._proof = None
         self._domains = set()
         self._legacy_sweeps = OrderedDict()
+        self._archive_prefixes = OrderedDict()
 
     def _policy(self, pack_ready):
         from ..agent.runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
@@ -3608,16 +3609,19 @@ class _GatewayStorageMigrationController:
 
         archive_turns = len(DOMAIN_ORDER)
         if self._proof is None:
-            self._proof = self._proofs.begin(self._owner, self._policy(pack_ready))
+            policy = self._policy(pack_ready)
+            self._proof = self._proofs.begin(self._owner, policy)
             if self._proof is None:
                 self._quiet_slot = True
                 return self._finish_owner()
             watch_archive_sources(self._owner, self._proof)
-            if pack_ready:
-                for kind in _OWNER_LEGACY_PACK_KINDS:
-                    root = _legacy_owner_pack_target(kind, self._owner)[0]
-                    if not self._pack_source_present(root):
-                        self._proof.watch(root)
+            prefix = self._archive_prefixes.get(self._owner)
+            if pack_ready and policy is not None and prefix and self._proof.resume(prefix):
+                # 合包因分页续作；只有同一 owner、同一代来源及未过期的四域才可跳过前缀。
+                self._owner_slot = archive_turns
+                self._domains.update(DOMAIN_ORDER)
+            else:
+                self._archive_prefixes.pop(self._owner, None)
         if self._owner_slot < archive_turns:
             wall, cpu = time.monotonic(), _thread_time()
             try:
@@ -3641,31 +3645,40 @@ class _GatewayStorageMigrationController:
                 self._incomplete |= not self._quiet_slot
                 if self._quiet_slot and receipt.get("domain") in DOMAIN_ORDER:
                     self._domains.add(receipt["domain"])
+            if len(self._domains) == archive_turns:
+                try:
+                    if not archive_settled(self._owner, self._proof):
+                        self._incomplete = True
+                    elif pack_ready and self._proof.valid:
+                        self._archive_prefixes[self._owner] = self._proof.prefix()
+                        if len(self._archive_prefixes) > 128:
+                            self._archive_prefixes.popitem(last=False)
+                except (OSError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+                    self._incomplete = True
+                    _print_gateway_loop_error("gateway_storage_migration.proof", "storage-migration", exc)
         elif pack_ready:
             kind = _OWNER_LEGACY_PACK_KINDS[self._owner_slot - archive_turns]
             directory, source = _legacy_owner_pack_target(kind, self._owner)
             if self._pack_source_present(directory):
                 self._pack_slice(kind, source)
                 self._incomplete |= not self._legacy_settled
-            elif directory.relative_to(self._owner).as_posix() not in self._proof.sources:
-                self._incomplete = True
+            else:
+                self._proof.watch(directory)
+                # 若目录恰在存在性检查后到达，此轮没走过合包入口，不得把它签成已处理。
+                if self._proof.sources.get(directory.relative_to(self._owner).as_posix()) is not None:
+                    self._incomplete = True
 
         self._owner_yielded = False
         self._owner_slot += 1
         if self._owner_slot >= archive_turns + (len(_OWNER_LEGACY_PACK_KINDS) if pack_ready else 0):
             if not (self._advanced or self._incomplete) and len(self._domains) == archive_turns:
-                try:
-                    if archive_settled(self._owner, self._proof):
-                        self._proofs.finish(self._proof, self._policy(pack_ready))
-                    else:
-                        self._incomplete = True
-                except (OSError, TypeError, AttributeError, ValueError, OverflowError) as exc:
-                    self._incomplete = True
-                    _print_gateway_loop_error("gateway_storage_migration.proof", "storage-migration", exc)
+                self._incomplete = not self._proofs.finish(self._proof, self._policy(pack_ready))
             return self._finish_owner()
         return True
 
     def _finish_owner(self) -> bool:
+        if not (self._advanced or self._incomplete):
+            self._archive_prefixes.pop(self._owner, None)
         self._proof = None
         self._domains.clear()
         if not self._steady:
@@ -3840,7 +3853,8 @@ class _GatewayStorageMigrationController:
                     from ..agent.user_space.storage_lane_proof import LegacySweep
 
                     # 只保留续页前缀。遇到忙、错误、崩溃或容量淘汰，从域游标继续但不能签收缺前缀的那轮。
-                    sweep = self._legacy_sweeps.pop((owner_root, kind), None) or LegacySweep(owner_root)
+                    sweep_key = (owner_root, kind, self._proof.version)
+                    sweep = self._legacy_sweeps.pop(sweep_key, None) or LegacySweep(owner_root)
                     options["idle_sweep"] = sweep
             elif kind == "gateway_terminal":
                 owner_root = self._host_pack_owner_root(source)
@@ -3903,8 +3917,8 @@ class _GatewayStorageMigrationController:
             if sweep is not None:
                 if self._legacy_settled:
                     sweep.seal(self._proof)
-                elif clean and not packed_or_unlinked and sweep.valid and sweep.cursor is not None:
-                    self._legacy_sweeps[owner_root, kind] = sweep
+                elif clean and not receipt.get("unlinked") and sweep.valid and sweep.cursor is not None:
+                    self._legacy_sweeps[sweep_key] = sweep
                     if len(self._legacy_sweeps) > 128:
                         self._legacy_sweeps.popitem(last=False)
         self._pass_progress |= packed_or_unlinked

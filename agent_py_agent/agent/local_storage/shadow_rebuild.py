@@ -1649,7 +1649,7 @@ def _prune_shadow_backup(backup, current_time, retention_seconds, check):
         if recorded is not None:
             deadline = max(deadline, recorded)
         if current_time < deadline:
-            return 0, 0, deadline
+            return 0, 0, (deadline, list(file_stamp(info)))
 
         def check_generation():
             if check is not None:
@@ -1718,12 +1718,13 @@ def prune_expired_shadow_backups(
     complete = False
     resume = cursor or {}
     next_expiry = directory_stamp = None
+    retained = {}
 
     def receipt(reason=None):
         result = {"removed": removed, "deferred": deferred}
         if budget is not None:
             result.update(items=items, complete=complete, cursor=resume if not complete else {},
-                          next_expiry=next_expiry, directory_stamp=directory_stamp)
+                          next_expiry=next_expiry, directory_stamp=directory_stamp, retained=retained)
         if reason is not None:
             result["reason"] = reason
         return result
@@ -1751,8 +1752,10 @@ def prune_expired_shadow_backups(
                     path = db.with_name(name)
                     if backup_pattern.fullmatch(name):
                         adjusted, skipped, due = _prune_shadow_backup(path, current_time, retention_seconds, check)
-                        if due is not None and (next_expiry is None or due < next_expiry):
-                            next_expiry = due
+                        if due is not None and budget is not None:
+                            deadline, retained[name] = due
+                            if next_expiry is None or deadline < next_expiry:
+                                next_expiry = deadline
                         removed += adjusted
                         deferred += skipped
                     elif retention_pattern.fullmatch(name):

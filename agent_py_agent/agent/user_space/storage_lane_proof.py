@@ -70,6 +70,20 @@ class StorageObservation:
         except (OSError, ValueError):
             self.valid = False
 
+    def prefix(self):
+        # 仅供续页；不是完结凭证，只有连续收齐两类合包末页才会发表完结凭证。
+        return time.time(), self.owner, self.identity, self.version, self.sources.copy(), self.due
+
+    def resume(self, prefix):
+        completed, owner, identity, version, sources, due = prefix
+        now = time.time()
+        if (not self.valid or owner != self.owner or identity != self.identity or version != self.version
+                or sources != self.sources or not completed <= now < completed + _STORAGE_LANE_AUDIT_SECONDS
+                or due is not None and now >= due):
+            return False
+        self.expires(due)
+        return True
+
     def watch(self, path):
         if not self.valid:
             return
