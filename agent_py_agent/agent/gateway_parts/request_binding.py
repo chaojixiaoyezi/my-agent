@@ -66,9 +66,11 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
     return _publish_gateway_stage(request, expected, result, write_started, locked_at)
 
 
-def _gateway_stage_update(path, request, stage, at):
+def _gateway_stage_update(path, request, stage, at, *, execution_attempt_id: str | None = None):
     """Prepare one strict request/attempt/epoch merge; publish only after the atomic write."""
-    expected = (str(request.get("id") or path.stem), str(request.get("execution_attempt_id") or ""), request.get("lease_epoch", 0))
+    if execution_attempt_id is None:
+        execution_attempt_id = str(request.get("execution_attempt_id") or "")
+    expected = (str(request.get("id") or path.stem), execution_attempt_id, request.get("lease_epoch", 0))
     observed = time.time() if at is None else float(at)
     result = {}
     root = path.parent.parent.parent
@@ -209,8 +211,15 @@ class GatewayTaskBindingWriter:
         }
 
         timing = None
-        if wait_started_at is not None:
-            timing = _gateway_stage_update(self.request_path, self.request, "lock_wait_started_at", wait_started_at)
+        if legacy_dead_epoch is not None and not isinstance(self.request, dict):
+            raise ConversationPersistenceError("缺少原请求的恢复证明，请核对原请求后恢复。")
+        if wait_started_at is not None and isinstance(self.request, dict):
+            # 车道已解析缺省代次；显式冲突不能被回退值掩盖，落盘时仍精确核对原请求与租约。
+            live_attempt = str(self.request.get("execution_attempt_id") or "").strip()
+            if live_attempt and live_attempt != self.execution_attempt_id:
+                raise ConversationPersistenceError("执行车道的请求代次已变化")
+            timing = _gateway_stage_update(self.request_path, self.request, "lock_wait_started_at", wait_started_at,
+                                           execution_attempt_id=self.execution_attempt_id)
             write_started = time.monotonic()
 
         # LLM: Preserve queue fields under T plus JSON lock; an existing binding cannot change thread.
@@ -761,9 +770,9 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
     request_id = context.request_id
     store = agent.conversation_store
     legacy_dead_epoch = _legacy_crash_predecessor_epoch(context.request, request_id, thread_id, store)
+    attempt_id = str(context.request.get("execution_attempt_id") or "").strip() or request_id
     GatewayTaskBindingWriter(
-        context.request_path, request_id, context.request,
-        str(context.request.get("execution_attempt_id") or "").strip() or request_id,
+        context.request_path, request_id, context.request, attempt_id,
     ).bind_conversation_claim(thread_id, legacy_dead_epoch=legacy_dead_epoch, wait_started_at=wait_started_at)
     from .request_worker import (
         gateway_conversation_execution_identity,
@@ -776,10 +785,7 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
     ttl_seconds = max(1, int(getattr(config, "background_claim_ttl_seconds", 90) or 90))
     # 续约间隔只按 TTL 推导（约 1/3），不再读单独的心跳配置。
     interval_seconds = claim_heartbeat_interval_seconds(ttl_seconds=ttl_seconds)
-    transition = GatewayActiveTurnTransition(
-        context.request_path, request_id,
-        str(context.request.get("execution_attempt_id") or "").strip() or request_id,
-    )
+    transition = GatewayActiveTurnTransition(context.request_path, request_id, attempt_id)
     return conversation_run_lane(
         ConversationRunLaneRequest(
             store=store,
