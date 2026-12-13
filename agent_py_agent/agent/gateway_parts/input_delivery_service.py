@@ -947,28 +947,30 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 
 def _commit_consumed_input_locked(paths, receipt):
     from .runtime_file_retention import (
-        consumed_input_already_published,
         gateway_terminal_packing_policy,
+        published_consumed_input_fallback,
         write_consumed_gateway_input_locked,
     )
 
-    policy = None
+    policy = fallback = None
     try:
         policy = gateway_terminal_packing_policy(paths)
         if policy is not None and write_consumed_gateway_input_locked(
                 paths, receipt, period=policy[0], max_bytes=policy[1]):
             return
     except (OSError, ValueError, sqlite3.Error) as exc:
-        if policy is not None and consumed_input_already_published(paths, receipt):
-            # 本次的原帧已提交，保留逐字节相同的热副本，不再给它追加合包代次。
-            policy = None
-        logging.getLogger(__name__).warning("Gateway 输入暂留热区 request_id=%s error=%s",
-                                            receipt.request_id, type(exc).__name__)
-    payload = receipt.to_dict()
-    if policy is not None:
+        if policy is not None:
+            fallback = published_consumed_input_fallback(paths, receipt)
+        if fallback is None:
+            logging.getLogger(__name__).warning("Gateway 输入暂留热区 request_id=%s error=%s",
+                                                receipt.request_id, type(exc).__name__)
+    payload = fallback if fallback is not None else receipt.to_dict()
+    if policy is not None and fallback is None:
         payload["terminal_segment_generation"] = receipt.prepared_payload_digest
     write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), payload,
                            durability="state", inbox_paths=paths)
+    if fallback is not None:
+        logging.getLogger(__name__).warning("GATEWAY_TERMINAL_INPUT_RESTORED reason=published_fallback_replay")
 
 
 def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object | None) -> bool:

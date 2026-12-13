@@ -1183,18 +1183,28 @@ def _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
     return unlink_scope.enter_context(cold_segment_engine.unlink_permission(unlink_guard, packed_at))
 
 
-def _same_consumed_input_body(payload, published):
-    """只认同一次已消费回执的原序列化；热回退注记不是已发表段的一部分。"""
+def _matching_consumed_input_payload(payload, published):
+    """只接受同一结算的原始序列化。重试时间与回退代次来自不同写者，以已提交原帧为准。"""
     if not published or payload.get("state") != "consumed":
-        return False
-    direct = dict(payload)
-    if ("terminal_segment_generation" in direct
-            and direct.pop("terminal_segment_generation") != direct.get("prepared_payload_digest")):
-        return False
-    return serialize_private_json_no_newline(direct).encode("utf-8") == published
+        return None
+    try:
+        original = json.loads(published)
+    except ValueError:
+        return None
+    stamp = original.get("updated_at") if isinstance(original, dict) else None
+    if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+        return None
+    # 与 write_consumed_gateway_input_locked 的重试口径一致；其余字段仍须逐字节相同。
+    expected = {**payload, "updated_at": stamp}
+    digest = expected.get("prepared_payload_digest")
+    if expected.pop("terminal_segment_generation", digest) != digest:
+        return None
+    if "terminal_segment_generation" in original:
+        expected["terminal_segment_generation"] = digest
+    return expected if serialize_private_json_no_newline(expected).encode("utf-8") == published else None
 
 
-def consumed_input_already_published(paths, receipt):
+def published_consumed_input_fallback(paths, receipt):
     """热回退前复核本次写入是否已越过 SQLite 提交点，暂不可查时仍保留热件。"""
     from .io import gateway_cleanup_deadline
 
@@ -1202,8 +1212,8 @@ def consumed_input_already_published(paths, receipt):
         raw = lookup_gateway_terminal_segment(paths, "input_receipts", receipt.request_id + ".json",
                                               deadline=gateway_cleanup_deadline())
     except (OSError, sqlite3.Error, ValueError):
-        return False
-    return _same_consumed_input_body(receipt.to_dict(), raw)
+        return None
+    return _matching_consumed_input_payload(receipt.to_dict(), raw)
 
 
 def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink, unlink_guard, unlink_scope,
@@ -1237,7 +1247,7 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unli
             row = database.execute(_ROW, ("input_receipts", name)).fetchone()
             if row is not None and not row[-1] and row[3] != cold_segment_engine.sha256_hex(raw):
                 published = _read_row(paths, row, f"input_receipts/{name}", deadline=deadline)
-                if _same_consumed_input_body(value, published):
+                if _matching_consumed_input_payload(value, published) is not None:
                     raw = published
         members = [("input_receipts", name, raw, before.stat.st_mtime_ns)]
         rows, created = _publish(paths, members,
@@ -1251,6 +1261,8 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unli
             return int(created), 0
         _remove_verified(paths, parts, before)
     release_moved_lock_sidecar(path)
+    if raw != before.content:
+        logger.warning("GATEWAY_TERMINAL_INPUT_RETIRED reason=published_fallback_replay")
     return int(created), 1
 
 
