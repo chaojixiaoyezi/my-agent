@@ -238,15 +238,9 @@ class _ActivityDiscovery:
                 return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
             pair = []
             if offset < len(priorities):
-                try:
-                    hint = self._priority_target(owners_dir, priorities[offset])
-                except (OSError, ValueError, sqlite3.Error):
-                    # 单个提示失效不能把续页卡在同一个键；磁盘权威页仍须推进。
-                    self._sweep_failed = True
-                    _LOGGER.warning("owner priority hint unavailable; continuing disk discovery", exc_info=True)
-                else:
-                    if hint is not None:
-                        pair.append(hint)
+                hint = self._priority_hint(owners_dir, priorities[offset])
+                if hint is not None:
+                    pair.append(hint)
             if offset < len(disk):
                 pair.append(disk[offset])
             for target in pair:
@@ -277,21 +271,45 @@ class _ActivityDiscovery:
             cursor = ("", "", "")
         return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft))
 
-    def _priority_target(self, owners_dir, key):
-        from .user_space.owner_resolver import OwnerIdentity, resolve_owner_home_location
+    def _priority_hint(self, owners_dir, key):
+        from .owner_activity_index import next_hint_revision
 
         if key == ("local", "main", "main"):
-            return None
-        identity = OwnerIdentity(*key)
-        home = resolve_owner_home_location(Path(owners_dir).parent, identity).owner_home_dir
-        if home.is_dir() and not home.is_symlink():
-            return OwnerHomeDiscoveryTarget(identity, home)
+            return None  # 主身份由 base 车道单独驱动。
+        # 在读取前取修订，避免迟到的失败覆盖并发发表的新事实。提示不参与磁盘全扫签收。
+        revision = next_hint_revision()
         try:
-            if self.forget_owner is not None:
-                self.forget_owner(key)
-        finally:
-            self.index.forget_owner(key)
+            try:
+                target = self._priority_target(owners_dir, key)
+            except ValueError:
+                target = None
+            except (OSError, sqlite3.Error):
+                self.index.note_facts(key, None, None, revision=revision)
+                return None
+            if target is not None:
+                return target
+            try:
+                if self.forget_owner is not None:
+                    self.forget_owner(key)
+            finally:
+                self.index.forget_owner(key)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _LOGGER.warning("owner priority hint repair deferred (%s)", type(exc).__name__)
         return None
+
+    def _priority_target(self, owners_dir, key):
+        from .user_space.owner_resolver import resolve_owner_home_location
+
+        identity = _identity(*key)
+        if _identity_cursor(identity) != key:
+            raise ValueError("noncanonical owner priority key")
+        home = resolve_owner_home_location(Path(owners_dir).parent, identity).owner_home_dir
+        # is_dir 会把暂时无法读取也折成 False；只对确定不存在或非目录的身份撤销提示。
+        try:
+            status = home.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return OwnerHomeDiscoveryTarget(identity, home) if S_ISDIR(status.st_mode) else None
 
     def _probe(self, key, target):
         # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
