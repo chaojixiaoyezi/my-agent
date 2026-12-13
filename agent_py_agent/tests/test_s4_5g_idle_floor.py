@@ -248,6 +248,8 @@ def test_real_inbound_record_still_resets_on_next_tick(tmp_path, monkeypatch):
 # 函数用途: 验证子目录里的新唤醒文件在下一拍内清零退避并规划。
 def test_new_wake_file_in_queue_subdirectory_resets_on_next_tick(tmp_path, monkeypatch):
     supervisor, clock, calls = _supervisor(tmp_path, monkeypatch)
+    # 生产同步后有成员表；无提示时由有界空闲轮转核验子目录，不另建 ready 队列。
+    supervisor._scheduler_order = collections.OrderedDict.fromkeys((loops._BASE_SCHEDULER_KEY,))
     lane = tmp_path / "conversations" / "wake_queue" / "normal"
     lane.mkdir()
     for _ in range(6):
@@ -255,6 +257,7 @@ def test_new_wake_file_in_queue_subdirectory_resets_on_next_tick(tmp_path, monke
         clock[0] += 10.0
     supervisor._submit_ready_thread_ticks()
     before = len(calls)
+    assert supervisor._owner_next_check_at[loops._BASE_SCHEDULER_KEY] > clock[0] + 0.5
     clock[0] += 0.5
     (lane / "wake-new.json").write_text("{}", encoding="utf-8")
     supervisor._submit_ready_thread_ticks()

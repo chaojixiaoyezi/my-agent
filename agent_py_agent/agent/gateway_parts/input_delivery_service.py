@@ -83,7 +83,10 @@ _INPUT_RECEIPT_SCHEMA = "gateway_input_receipt.v2"
 _RECEIPT_DIR_CACHE_LOCK = threading.Lock()
 # 输入回执目录扫描缓存的最大目录数量。
 _RECEIPT_DIR_CACHE_MAX_COUNT = 32
-_receipt_page_versions: ContextVar[tuple[str, tuple[tuple[str, int], ...]] | None] = ContextVar("receipt_page_versions", default=None)
+# 末项只标记 keyset 页是否走完一轮；不代表已经结算，确认仍须按原页中的确切版本。
+_receipt_page_versions: ContextVar[tuple[str, tuple[tuple[str, int], ...], bool | None] | None] = ContextVar(
+    "receipt_page_versions", default=None,
+)
 _receipt_idle_count: ContextVar[int | None] = ContextVar("receipt_idle_count", default=None)
 _receipt_page_quarantined: ContextVar[int | None] = ContextVar("receipt_page_quarantined", default=None)
 _receipt_discovery_advanced: ContextVar[bool] = ContextVar("receipt_discovery_advanced", default=False)
@@ -1309,6 +1312,7 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
 
     last_path: Path | None = None
     pending_error: BaseException | None = None
+    cached_queued = 0
     busy_token = _periodic_reconcile_busy_skip.set(True)
     try:
         hot_stamp = _hot_area_stamp(paths)
@@ -1335,7 +1339,9 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
                     cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed,
                                                      hot_stamp=hot_stamp)
                 # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
-                if not cached and (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
+                if cached:
+                    cached_queued += 1
+                elif (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
                     awaiting_ack = True
                     check_io_deadline(deadline)
                     with segment_stage("ack"):
@@ -1434,6 +1440,11 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
                         summary["deferred_busy"] += 1
                 else:
                     _input_reconcile_stage_error(summary, "cursor_commit", exc, effect="unknown")
+    # 仅整页逐条验证热区缓存命中才给车道这个提示；慢查、补物化、隔离、确认和半页均不提供。
+    captured = _receipt_page_versions.get()
+    if (cached_queued and cached_queued == len(page) and captured is not None
+            and captured[0] == str(paths.root) and captured[2] is not None):
+        summary["cached_queued_wrapped"] = captured[2]
     return summary
 
 
@@ -2342,10 +2353,15 @@ def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int =
     else:
         index.refresh("receipt", directory)
         page = index.page("receipt", after=after, limit=limit)
-    _receipt_page_versions.set((str(directory.parent), page))
     candidates = tuple(directory / f"{request_id}.json" for request_id, _version in page)
     names = tuple(path.name for path in candidates)
-    if trustworthy and _receipt_directory_stamp(directory) == stamp:
+    stable = trustworthy and _receipt_directory_stamp(directory) == stamp
+    # _page 按大于 after、再小于等于 after 的顺序领取。短页覆盖全域，满页尾键回绕才算越过边界。
+    wrapped = None
+    if stable and page and index.deadline is not None and _receipt_consumer_ack.get():
+        wrapped = len(page) < min(limit, 128) or page[-1][0] <= after
+    _receipt_page_versions.set((str(directory.parent), page, wrapped))
+    if stable:
         with _RECEIPT_DIR_CACHE_LOCK:
             _RECEIPT_DIR_CACHE[key] = (stamp, names, candidates)
             _RECEIPT_DIR_CACHE.move_to_end(key)

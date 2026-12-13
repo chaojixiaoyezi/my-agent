@@ -74,6 +74,8 @@ _INPROC_SCAN_MAX_CURSORS = 4096
 _WRITE_TOKENS: OrderedDict[tuple, object] = OrderedDict()
 # 写代次令牌表的容量上限，超出按最久未用淘汰；淘汰后取到的是新令牌，只会让空载证明多读一次库。
 _WRITE_TOKEN_MAX_ENTRIES = 512
+# 只复用写者或维护快照已经核过的库身份和进展序号。淘汰即按有活处理；不作为空库证明或结算依据。
+_PROGRESS_VIEWS: OrderedDict[tuple[Path, str], tuple[tuple[int, int], str]] = OrderedDict()
 # R5-D：进程内空载证明（一次真实读库得到的“无事可做”结论及其前提），键为 (证明类别, dev, ino)。
 _IDLE_PROOFS: OrderedDict[tuple, tuple] = OrderedDict()
 # 空载证明表的容量上限，超出按最久未用淘汰。
@@ -730,7 +732,7 @@ class RecoveryPendingIndex:
         # 本实例的刷新是否推进了目录发现游标（含走完一轮）；限时车道据此区分真进展与仅超时的空拍。
         self.discovery_advanced = False
         # R5-D：本实例写事务里记过进展的类别；事务退出后换新该类别的进程内写代次令牌。
-        self._changed_kinds: set[str] = set()
+        self._changed_kinds: dict[str, str] = {}
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -757,16 +759,37 @@ class RecoveryPendingIndex:
                         COMMIT;
                     """)
                 yield db
+            # 只有成功提交才算待核进展；回滚仍由底层库写令牌与文件戳使读缓存失效。
+            if self._changed_kinds:
+                identity = _regular_identity(self.path)
+                for kind, progress in tuple(self._changed_kinds.items()):
+                    if identity is not None:
+                        note_projection_write((*identity, kind))
+                    self._remember_progress(kind, identity, progress)
         finally:
-            for kind in tuple(self._changed_kinds):
-                self._note_kind_change(kind)
             self._changed_kinds.clear()
 
-    # 函数用途: 某类别的待核状态或发现位置在本进程变了（写事务已退出），换新该类别的进程内写代次令牌。
-    def _note_kind_change(self, kind: str) -> None:
-        identity = _regular_identity(self.path)
-        if identity is not None:
-            note_projection_write((*identity, kind))
+    # 函数用途: 复用原快照的 progress_<kind>，外进程写入也能在下一次维护读时复位节拍。
+    def _remember_progress(self, kind: str, identity: tuple[int, int] | None, progress: str) -> None:
+        key = (self.path.absolute(), kind)
+        with _INPROC_SCAN_CURSORS_LOCK:
+            if identity is None:
+                _PROGRESS_VIEWS.pop(key, None)
+                return
+            _PROGRESS_VIEWS[key] = (identity, progress)
+            _PROGRESS_VIEWS.move_to_end(key)
+            while len(_PROGRESS_VIEWS) > _WRITE_TOKEN_MAX_ENTRIES:
+                _PROGRESS_VIEWS.popitem(last=False)
+
+    # 函数用途: 只决定车道节拍，不开库、不探文件；同进程并发登记在快照后也会换代。
+    def pending_signature(self, kind: str) -> tuple | None:
+        key = (self.path.absolute(), kind)
+        with _INPROC_SCAN_CURSORS_LOCK:
+            view = _PROGRESS_VIEWS.get(key)
+        if view is None:
+            return None
+        identity, progress = view
+        return identity, progress, projection_write_token((*identity, kind))
 
     @contextmanager
     def _read_snapshot(self, reader):
@@ -823,8 +846,9 @@ class RecoveryPendingIndex:
     # 函数用途: 记下本类恢复投影的一次持久进展。
     def _note_progress(self, db, kind: str) -> None:
         key = f"progress_{kind}"
-        self._set(db, key, int(self._get(db, key, "0") or "0") + 1)
-        self._changed_kinds.add(kind)
+        progress = str(int(self._get(db, key, "0") or "0") + 1)
+        self._set(db, key, progress)
+        self._changed_kinds[kind] = progress
 
     # LLM: 序号在同一跨进程投影事务内增长，旧tick不能确认更晚的canonical变化。
     # 函数用途: 取得一个耐久单调变更序号。
@@ -899,6 +923,7 @@ class RecoveryPendingIndex:
                     return ("idle_meta", position, database_identity, count)
             sequence = self._get(db, "sequence", "0")
             progress = self._get(db, progress_key, "0")
+            self._remember_progress(kind, database_identity, progress)
             after = _get_inproc_audit_cursor(self.path, database_identity, kind, position[0])
             limit = 16 if self.deadline is not None else 128
             check_io_deadline(self.deadline)
@@ -1054,7 +1079,9 @@ class RecoveryPendingIndex:
                     self.path, database_identity, kind, directory_identity, next_cookie, pass_stamp, db_marker,
                 )
                 self.discovery_advanced = True
-                self._note_kind_change(kind)
+                # 目录续扫只使“可跳过读库”证明失效，不能冒充待核行变更。
+                if database_identity is not None:
+                    note_projection_write((f"{kind}_idle", *database_identity))
             _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
             return tuple(audited)
 
@@ -1105,7 +1132,8 @@ class RecoveryPendingIndex:
         if scan:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
             self.discovery_advanced = self.discovery_advanced or new_row_safe
-            self._note_kind_change(kind)
+            if database_identity is not None:
+                note_projection_write((f"{kind}_idle", *database_identity))
             if complete and new_row_safe:
                 _confirm_discovery(database_identity, kind, directory_identity)
         _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
@@ -1144,8 +1172,9 @@ class RecoveryPendingIndex:
         if stamp is None or not stat.S_ISDIR(info.st_mode):
             return None
         identity = stamp[0][:2]
-        observed = (stamp, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
         key = (f"{kind}_idle", *identity)
+        # 内存中的发现游标不一定改 WAL。独立令牌保留原必读屏障，避免并发读者重新发布旧证明。
+        observed = (stamp, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns), projection_write_token(key))
         proof, basis = idle_proof(key, (*identity, kind), observed)
         if proof is not None and time.time() < proof[2] and not runtime_db_recovery_pending(self.path):
             return None, proof[3]
