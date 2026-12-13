@@ -128,19 +128,26 @@ def _wal_header(path: Path) -> bytes | None:
 # LLM: R5-D：空载证明的库文件族戳 = 已核读缓存同一套 O(1) 观测（叶目录身份、权限、属主与真实位置，主库单链接普通文件，
 #   WAL/日志/恢复意图的完整版本，-shm/代次锁身份；父链换链接、权限漂移或侧车变化都会改戳）+ WAL 文件头 + “是否仍在
 #   2 秒粗粒度窗口内”。窗口内立起的证明只沿用到戳离开窗口（标志翻转即戳变，重读一次库）：同一粗时间片里另一进程的
-#   提交可能既不改大小也不改时间戳，这样最多晚 2 秒被看见；离开窗口后的提交必然改时间戳。只在 WAL 模式（-wal 存在）
-#   下给戳；平台不支持、主库缺失、不是 WAL 或任何观测失败都返回 None（调用方回到原读库路径）。
+#   提交可能既不改大小也不改时间戳，这样最多晚 2 秒被看见；离开窗口后的提交必然改时间戳。末连接关闭并完成检查点时，WAL 与 SHM 可同时消失；
+#   此时以主库完整版本和侧车缺席为证，不为读头另开主库 FD。重新开写会生成 WAL，若写后又关库则检查点改变主库版本。
+#   文件戳只用于比较前提，不断言日志模式，首次证明仍须通过原读口。回滚日志、恢复意图、侧车不完整或观测失败不复用。
 # 函数用途: 取一个 SQLite 库文件族的观测戳，首项为主库身份 (dev, ino)。
 def database_files_stamp(path: Path) -> tuple | None:
     from ..io.verified_read_cache import projection_file_stamp as verified_files_stamp
 
     verified = verified_files_stamp(path)
-    if verified is None or verified[2][1] is None:
+    if verified is None:
         return None
-    header = _wal_header(path)
-    if header is None:
+    main, wal, journal, intent, shm, _generation = verified[2]
+    if journal is not None or intent is not None or (wal is None) != (shm is None):
         return None
-    main = verified[2][0]
+    if any(leaf is not None and (leaf[0] != stat.S_IFREG or leaf[2] != 1) for leaf in verified[2]):
+        return None
+    header = None
+    if wal is not None:
+        header = _wal_header(path)
+        if header is None:
+            return None
     young = any(leaf is not None and len(leaf) >= 9 and not cache_entry_trustworthy(max(leaf[7], leaf[8]))
                 for leaf in verified[2])
     return (main[4], main[5]), verified, header, young
