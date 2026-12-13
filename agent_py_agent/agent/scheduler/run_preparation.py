@@ -5,6 +5,11 @@ from __future__ import annotations
 from copy import deepcopy
 
 
+def check_model_call_count(count: int) -> None:
+    if type(count) is not int or count < 0:
+        raise ValueError('模型调用数必须为非负整数')
+
+
 # LLM: 依赖原SchedulerRepository事务与epoch；旧来源只能在未开工原run内显式规范，不自行领取或复活终态。
 # 类用途: 为调度仓库提供幂等来源冻结和严格旧来源恢复，重启沿同一run及审计证明。
 class SchedulerRunPreparation:
@@ -26,15 +31,24 @@ class SchedulerRunPreparation:
 
     # LLM: 结果由持有准确 claim 的 NO 工具产生；存入原 run，只有 done 收口才成为依赖确认结果。
     # 函数用途: 保存 JSON 工具结果；原 owner 配额检查继续约束输出大小。
-    def record_rule_result(self, run_id: str, claim_id: str, value: object, *, target_outcome: dict | None = None) -> None:
+    def record_rule_result(self, run_id: str, claim_id: str, value: object, *,
+                           target_outcome: dict | None = None, model_call_count: int | None = None) -> None:
         import json
 
+        if model_call_count is not None:
+            check_model_call_count(model_call_count)
         json.dumps([value, target_outcome], allow_nan=False)
         with self._mutation_scope() as (store, admission):
             run = self._require_claim(store, run_id, claim_id)
-            store["runs"][run_id] = {**run, "structured_result": deepcopy(value),
-                **({"target_outcome": deepcopy(target_outcome)} if target_outcome is not None else {})}
-            self._write_store_unlocked(store, admission)
+            updated = {**run, "structured_result": deepcopy(value)}
+            if target_outcome is not None:
+                updated["target_outcome"] = deepcopy(target_outcome)
+            # 补写投递错误时没有新用量，不得覆盖已持久化的修复轮消耗。
+            if model_call_count is not None:
+                updated["model_call_count"] = model_call_count
+            store["runs"][run_id] = updated
+            prepared = self._encode_store_write(store) if target_outcome is not None else None
+            self._write_store_unlocked(store, admission, prepared=prepared)
 
     # LLM: 只读原快照并调用同一 epoch/claim 校验；不是续租，执行写入仍须各自 CAS。
     # 函数用途: 准入读完任务记录后确认持有者未变，避免把旧领取报告为当前执行权。

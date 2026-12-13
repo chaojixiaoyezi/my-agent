@@ -7,8 +7,6 @@ from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Any
 
-from ..common.log_redaction import redact_sensitive_value
-
 _BEARER_VALUE = re.compile(r'''(?i)(\bbearer\s+)(?!<redacted\b|\[redacted\])[^\s,;"'<>]+''')
 SCRIPT_WORK_CONTEXT_SCHEMA_VERSION = 'script-work-context.v1'
 SCRIPT_OUTPUT_PROTOCOL_VERSION = 'script-output.v1'
@@ -139,15 +137,22 @@ def payload(value):
 # LLM: 在通用脱敏后补齐裸Bearer值遮蔽，保持字典键和数值类型不变。
 # 函数用途: 递归遮蔽对象或字符串中的独立Bearer凭据片段。
 def redact_bearer_values(value):
-    value = redact_sensitive_value(value)
+    # SDK 预载只需工作上下文和投递类型；通用脱敏留到实际处理输出时加载。
+    from ..common.log_redaction import redact_sensitive_value
+
+    return _redact_bearer_values(value, redact_sensitive_value)
+
+
+def _redact_bearer_values(value, redact):
+    value = redact(value)
     if isinstance(value, str):
         return _BEARER_VALUE.sub(r'\1<redacted>', value)
     if isinstance(value, dict):
-        return {k: redact_bearer_values(v) for k, v in value.items()}
+        return {k: _redact_bearer_values(v, redact) for k, v in value.items()}
     if isinstance(value, tuple):
-        return tuple(redact_bearer_values(v) for v in value)
+        return tuple(_redact_bearer_values(v, redact) for v in value)
     if isinstance(value, list):
-        return [redact_bearer_values(v) for v in value]
+        return [_redact_bearer_values(v, redact) for v in value]
     return value
 
 

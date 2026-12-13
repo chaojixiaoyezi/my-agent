@@ -1,4 +1,4 @@
-# LLM: 公共API按需取得原类型；SDK预载不顺带导入引擎/技能服务，签名冻结仍由runtime_sdk立即执行。
+# LLM: 公共API按需取得原类型；SDK预载不顺带导入引擎/技能服务，脚本导入工作上下文时再加载协议类型。
 # 模块用途: 保持公开类导入兼容，避免短超时脚本在无关服务导入中耗尽预算。
 from importlib import import_module
 

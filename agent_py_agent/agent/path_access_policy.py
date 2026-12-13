@@ -687,6 +687,50 @@ def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
     return (info.st_dev, info.st_ino), real
 
 
+def _protection_path_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_mode, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _ordinary_protection_paths(paths: tuple[Path, ...]) -> bool:
+    observed = {}
+    for path in paths:
+        if path.anchor != "/" or ".." in path.parts or len(path.parts) > 128:
+            return False
+        parent, pending = path.parent, []
+        while parent.name and parent not in observed:
+            pending.append(parent)
+            parent = parent.parent
+        if parent in observed and (stamp := observed[parent]) is not None and not stat.S_ISDIR(stamp[0]):
+            return False
+        for directory in reversed(pending):
+            stamp = _protection_path_stamp(directory)
+            if stamp is not None and not stat.S_ISDIR(stamp[0]):
+                return False
+            observed[directory] = stamp
+        if path not in observed:
+            leaf = _protection_path_stamp(path)
+            if leaf is not None and stat.S_ISLNK(leaf[0]):
+                return False
+            observed[path] = leaf
+    # 前缀与末级声明都须保持相同身份或仍然缺失；异常不能当成缺失。
+    return all(_protection_path_stamp(path) == stamp for path, stamp in observed.items())
+
+
+def resolve_protection_paths(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    """同批只读/拒写声明合并公共前缀；别名、漂移或不确定时整批走原解析。"""
+    if os.name == "posix" and 4 <= len(paths) <= 256:
+        try:
+            if _ordinary_protection_paths(paths):
+                return paths
+        except OSError:
+            pass
+    return tuple(path.resolve(strict=False) for path in paths)
+
+
 def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
     global _RESOLVED_ROOT_DIRS
     key = str(raw)

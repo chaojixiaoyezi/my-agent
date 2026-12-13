@@ -10,8 +10,10 @@ import stat
 import uuid
 from contextlib import ExitStack
 from dataclasses import fields, replace
+from hashlib import sha256
 from pathlib import Path
 
+from ..common.log_redaction import has_contextual_redaction
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _openat_directory,
@@ -37,6 +39,9 @@ from .descriptor import (
     clean_json,
     execution_definition_ref,
 )
+
+# 只保存小型、已净化的不可变元数据投影；碰撞只替换一个槽，读方始终持有同一条完整记录。
+_prepared_descriptors: list[tuple[tuple, str] | None] = [None] * 128
 
 
 # LLM: 参数只是脚本执行声明，不授予解释器或网络权限；安全单叶也不能以大小写别名覆写权威元数据。
@@ -241,17 +246,36 @@ class ScriptStore(_AssetStore):
     # LLM: 不重入锁；先校验元数据再nofollow读代码，路径只是展示，后续执行仍须冻结代码或重新核验。
     # 函数用途: 锁内取得包含安全代码副本的完整脚本记录。
     def _get(self, script_id):
-        payload = self._read(script_id)
-        if payload is None:
-            return None
-        descriptor, options = _decode_script(payload)
-        code = self._text(script_id, options["entrypoint"])
+        text = self._metadata_text(script_id)
+        return None if text is None else self._materialize_script(script_id, text)
+
+    def _materialize_script(self, script_id, text):
+        # 先按原 nofollow/事务路径取得本次叶。缓存不含脚本正文、文件句柄或授权结论。
+        prepared = self._prepared_metadata(script_id, text)
+        name = prepared["entrypoint"]
+        code = self._text(script_id, name)
         if code is None:
             raise ValueError("脚本代码文件缺失")
-        record = descriptor.to_dict() | options | {"code": code, "entrypoint_path": str(
-            self.owner_home / "scripts" / script_id / options["entrypoint"],
-        )}
+        record = prepared | {"code": code, "entrypoint_path": str(self.owner_home / self.collection / script_id / name)}
         return {**record, 'execution_definition_ref': execution_definition_ref(record)}
+
+    def _prepared_metadata(self, script_id, text):
+        # 目录时间或 revision 都不能证明叶未变；仅完整元数据内容相同且无动态脱敏上下文才复用。
+        key = None
+        if len(text) <= 65536 and not has_contextual_redaction():
+            raw = text.encode('utf-8') if isinstance(text, str) else text
+            key = (self.owner_home, script_id, type(text), sha256(raw).digest())
+            slot = hash(key) % len(_prepared_descriptors)
+            found = _prepared_descriptors[slot]
+            if found is not None and found[0] == key:
+                return json.loads(found[1])
+        descriptor, options = _decode_script(self._decode_metadata(script_id, text))
+        record = descriptor.to_dict() | options
+        if key is not None:
+            serialized = json.dumps(record, separators=(',', ':'))
+            if len(serialized) <= 65536:
+                _prepared_descriptors[slot] = (key, serialized)
+        return record
 
     # LLM: 缺记录是正常查询结果，但更新必须显式失败；不隐式新建空脚本。
     # 函数用途: 锁内为写操作取得已存在脚本。
@@ -426,16 +450,7 @@ class ScriptStore(_AssetStore):
             return None
         if raw is None:
             return None
-        payload = json.loads(raw)
-        if not isinstance(payload, dict) or payload.get('id') != script_id:
-            raise ValueError('资产元数据ID与目录不匹配')
-        descriptor, options = _decode_script(payload)
-        code = self._text(script_id, options['entrypoint'])
-        if code is None:
-            raise ValueError('脚本代码文件缺失')
-        record = descriptor.to_dict() | options | {'code': code, 'entrypoint_path': str(
-            self.owner_home / self.collection / script_id / options['entrypoint'])}
-        return {**record, 'execution_definition_ref': execution_definition_ref(record)}
+        return self._materialize_script(script_id, raw)
 
     # LLM: 不走get_script的Owner根锁；只认实际只读来源，项目覆盖不把摘要写到同名Owner。
     # 函数用途: 为摘要选择实际来源，返回记录及是否允许写本Owner。

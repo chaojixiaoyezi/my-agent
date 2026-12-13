@@ -71,6 +71,7 @@ from ..path_access_policy import (
     HostSandboxPaths,
     owner_home_containing,
     persona_process_protected_paths,
+    resolve_protection_paths,
 )
 from ..plugin_sandbox import resolve_python_runtime_prefixes
 from ..tooling._subprocess_env_scrub import scrub_subprocess_env
@@ -1580,6 +1581,7 @@ def _sdk_native_read_files(executable: str) -> tuple[Path, ...]:
     if sys.platform != 'darwin':
         return ()
     probe = sdk_preload_bootstrap() + '''
+import agent_py_agent.agent.workflows.runtime_sdk
 import ctypes,json,os
 from pathlib import Path
 dyld=ctypes.CDLL(None)
@@ -1734,17 +1736,17 @@ class ScriptRunner:
         self.workspace_root = Path(workspace_root).absolute() if workspace_root is not None else None
         self.work_context = payload(work_context) if work_context is not None else None
         self.host_credential_env_names = frozenset(host_credential_env_names)
-        self.host_exclusive_paths = tuple(Path(path).expanduser().resolve(strict=False) for path in host_exclusive_paths)
+        self.host_exclusive_paths = resolve_protection_paths(tuple(Path(path).expanduser() for path in host_exclusive_paths))
         self.delivery_handler = delivery_handler
         self.run_out_quota = run_out_quota
         protection = write_protection or SandboxWriteProtection()
         self.write_protection = SandboxWriteProtection(
-            absolute_paths=tuple(Path(p).expanduser().resolve(strict=False) for p in protection.absolute_paths),
-            denied_roots=tuple(Path(p).expanduser().resolve(strict=False) for p in protection.denied_roots))
+            absolute_paths=resolve_protection_paths(tuple(Path(p).expanduser() for p in protection.absolute_paths)),
+            denied_roots=resolve_protection_paths(tuple(Path(p).expanduser() for p in protection.denied_roots)))
         host = host_path_protection or HostSandboxPaths()
         self.host_path_protection = HostSandboxPaths(
-            readonly=tuple(Path(p).expanduser().resolve(strict=False) for p in host.readonly),
-            hidden=tuple(Path(p).expanduser().resolve(strict=False) for p in host.hidden),
+            readonly=resolve_protection_paths(tuple(Path(p).expanduser() for p in host.readonly)),
+            hidden=resolve_protection_paths(tuple(Path(p).expanduser() for p in host.hidden)),
             patterns=tuple(host.patterns), directory_write_patterns=tuple(host.directory_write_patterns),
             directory_unlink_patterns=tuple(host.directory_unlink_patterns))
 
@@ -2065,7 +2067,7 @@ class ScriptRunner:
                 resolved_folder = folder.resolve(strict=False)
                 resolved_drawer = drawer_dir.resolve(strict=False)
                 write_roots = (resolved_folder, resolved_drawer, *extra_writes, Path('/dev'))
-                persona_paths = tuple(path.resolve(strict=False) for path in persona_process_protected_paths(self.owner_home))
+                persona_paths = resolve_protection_paths(persona_process_protected_paths(self.owner_home))
                 guard_cfg = {
                     'read_scope_mode': self.read_scope_mode,
                     'read_roots': [str(p) for p in (resolved_folder, resolved_drawer, *self.public_read_roots, *self.extra_write_roots, sdk_root)],
@@ -2096,7 +2098,7 @@ class ScriptRunner:
                 refusal.next_action = _NESTED_SHELL_NEXT_ACTION
                 raise refusal
             if interpreter == 'python3':
-                # 只读预载工作上下文 SDK，避免为包定位授权整个安装目录。
+                # 仅预载包定位和凭据模块。上方隔离探针仍加载完整 SDK，保留原生叶的精确读权限。
                 bootstrap = sdk_preload_bootstrap() + 'runpy.run_path(sys.argv.pop(1),run_name="__main__")'
                 command = [*command[:3], '-c', bootstrap, str(sdk_root.parent), *command[3:]]
             timings['environment_setup_ms'] += (time.monotonic() - clock) * 1000

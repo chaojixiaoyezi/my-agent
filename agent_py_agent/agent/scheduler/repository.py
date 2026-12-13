@@ -119,7 +119,7 @@ from .monitor_state import (
 from .notification_binding import normalize_notification_binding
 from .policy import ADOPTION_TRIGGER, apply_run_policy, normalize_policy
 from .postcheck import normalize_postcheck
-from .run_preparation import SchedulerRunPreparation
+from .run_preparation import SchedulerRunPreparation, check_model_call_count
 from .schedule import (
     RETIRED_WORKFLOW_CODE,
     RETIRED_WORKFLOW_MESSAGE,
@@ -2078,11 +2078,10 @@ class _SchedulerRunOperations:
                     raise SchedulerConflictError("调度领取已变化，需重新核对开工与结清状态。")
             terminal = _terminal_run_payload(run, result, now=current)
             self._record_terminal_unlocked(store, run, terminal, now=current)
-            self._write_store_unlocked(store, admission, history_records=[terminal])
+            prepared = self._encode_store_write(store) if run.get('execution_target') else None
+            self._write_store_unlocked(store, admission, history_records=[terminal], prepared=prepared)
         return deepcopy(terminal)
 
-    # LLM: 数字只来自同 run 的原模型账汇总，原 claim CAS 下存历史投影，不作为执行或授权依据。
-    # 函数用途: 在投递冻结或终态前保存本次资产执行的实际模型调用数。
     def record_target_start(self, run_id, claim_id, target, effects, operation):
         """在实际固定的目标调用前随原 claim 撤权，旧代或已取消的调用不能越过此边界。"""
         with self._mutation_scope() as (store, admission):
@@ -2091,11 +2090,13 @@ class _SchedulerRunOperations:
                 raise SchedulerConflictError('本轮已停止，定时目标尚未开始')
             store['runs'][run_id] = {**run, 'target_start': {'phase': 'started', 'effects': effects,
                 'operation': operation, 'definition': target['execution_definition_ref'], 'epoch': run['claim_epoch']}}
-            self._write_store_unlocked(store, admission)
+            # 锁内只编码一次，配额、索引、原子替换和续租时钟共享同一份数据。
+            self._write_store_unlocked(store, admission, prepared=self._encode_store_write(store))
 
+    # LLM: 数字只来自同 run 的原模型账汇总，原 claim CAS 下存历史投影，不作为执行或授权依据。
+    # 函数用途: 在投递冻结或终态前保存本次资产执行的实际模型调用数。
     def record_target_usage(self, run_id, claim_id, model_call_count):
-        if type(model_call_count) is not int or model_call_count < 0:
-            raise ValueError('模型调用数必须为非负整数')
+        check_model_call_count(model_call_count)
         with self._mutation_scope() as (store, admission):
             run = self._require_claim(store, run_id, claim_id)
             store['runs'][run_id] = {**run, 'model_call_count': model_call_count}
