@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2058,
+  "count": 2059,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -16354,6 +16354,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "旧进程退出（或新进程号出现）后等待接班就绪的独立时限 120 秒，与排空预算分开计时。"
+    },
+    {
+      "name": "STOP_BUDGET_SECONDS",
+      "file": "agent_py_agent/cli/gateway_stop_command.py",
+      "value": 15.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "普通停机从开始解析到确认原实例退出共用的最长时间，单位：秒。"
     },
     {
       "name": "_CLI_LOCAL_SEARCH_COUNT",

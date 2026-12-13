@@ -57,18 +57,23 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
     )
     gateway_start.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_start"))
 
+    _add_gateway_stop_subcommand(gateway_sub)
+    _add_gateway_restart_and_logs(gateway_sub)
+
+
+def _add_gateway_stop_subcommand(gateway_sub, *, ordinary_only=False):
     gateway_stop = gateway_sub.add_parser(
         "stop", help="停止 gateway：立即中断在跑的回合并保存现场，超时自动强制结束；未做完的回合在下次启动时自动续跑",
     )
     gateway_stop.add_argument(
-        "--timeout", type=float, help="等待自行退出的秒数，默认使用配置 gateway_stop_timeout（5 秒），超时后自动强制结束",
+        "--timeout", type=float, help="等待自行退出的秒数，默认使用配置 gateway_stop_timeout（5 秒），超时后请求终止，普通停机总预算 15 秒",
     )
-    gateway_stop.add_argument("--kill", action="store_true", help="兼容旧参数：现在默认就会在超时后强制结束，可省略")
+    gateway_stop.add_argument("--kill", action="store_true", help="兼容旧参数：超时后会先复核原进程身份，再在剩余预算内请求终止")
     gateway_stop.add_argument("--reason", help="写入 stop request 的原因")
     gateway_stop.add_argument(
         "--stop-background",
         action="store_true",
-        help="同时停止本 gateway 登记、仍在运行的后台进程（默认只列出，不停止）",
+        help="同时停止本 gateway 登记、仍在运行的后台进程（默认保留，不逐条盘点）",
     )
     gateway_stop.add_argument(
         "--background-timeout",
@@ -85,8 +90,11 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
         help="离线更新：立即停止接单，保存待核对工作，等本代退出；--timeout 只可缩短默认 15 秒总预算，不强杀",
     )
     gateway_stop.add_argument("--drain", action="store_true", help="沿安全重启原排空合同停止，用于离线更新；超时不强杀")
-    gateway_stop.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_stop"))
+    module = ".gateway_stop_command" if ordinary_only else ".gateway_process"
+    gateway_stop.set_defaults(func=deferred_cli_handler(module, "cmd_gateway_stop"))
 
+
+def _add_gateway_restart_and_logs(gateway_sub):
     gateway_restart = gateway_sub.add_parser(
         "restart",
         help="重启 gateway：默认立即先停后起（不等排空，超时强制结束旧进程），被打断的回合由新进程启动恢复自动续跑；"
@@ -237,6 +245,10 @@ def _gateway_subparsers(sub):
     gateway = sub.add_parser("gateway", help="管理后台 gateway 进程")
     gateway.set_defaults(func=deferred_cli_handler(".gateway_client", "cmd_gateway"))
     return gateway.add_subparsers(dest="gateway_command")
+
+
+def add_gateway_stop_route(sub: argparse._SubParsersAction) -> None:
+    _add_gateway_stop_subcommand(_gateway_subparsers(sub), ordinary_only=True)
 
 
 def add_gateway_status_route(sub: argparse._SubParsersAction) -> None:

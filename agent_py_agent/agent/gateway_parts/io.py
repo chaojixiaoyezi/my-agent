@@ -1175,6 +1175,9 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
         recheck_inventory is not None and sources is None and fact.get("model_calls_drained") is True
         and fact.get("blockers") == [{"reason": "stop_inventory_deadline", "ref": "canonical_sources"}]
     )
+    pending_sessions = (deferred and isinstance(cleanup, dict)
+                        and cleanup.get("background_session_scan_deferred") is True
+                        and "surviving_background_sessions" in cleanup and cleanup["surviving_background_sessions"] is None)
     proved = (
         fact.get("schema_version") == STANDALONE_STOP_SCHEMA
         and fact.get("root") == str(paths.root)
@@ -1186,8 +1189,8 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
         and fact.get("termination_kind") in NORMAL_STOP_KINDS
         and isinstance(cleanup, dict) and cleanup.get("drain_complete") is True
         and cleanup.get("alive_threads") == []
-        and type(cleanup.get("surviving_background_sessions")) is int
-        and cleanup["surviving_background_sessions"] == 0
+        and (pending_sessions or (type(cleanup.get("surviving_background_sessions")) is int
+                                  and cleanup["surviving_background_sessions"] == 0))
         and (deferred or (fact.get("blockers") == [] and _complete_stop_sources(sources)))
         and isinstance(identity, dict) and identity == state.get("process_identity")
         and type(identity.get("pid")) is int and identity["pid"] == state.get("pid")
@@ -1218,7 +1221,13 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
             # 接班过程不等全库盘点。结果只写本次作用域对象，迟到的结果不能向新一代授予权限。
             def verify():
                 sources = recheck_inventory(fact.get("home"))
-                if _complete_stop_sources(sources) and _retirement_scope(paths) is scope:
+                if not _complete_stop_sources(sources):
+                    return
+                # 旧代未盘点不等于没有后台会话。必须等同根双读核清全部原生终态后才授予本代清退权。
+                count = sources.get("surviving_background_sessions")
+                if pending_sessions and (type(count) is not int or count != 0):
+                    return
+                if _retirement_scope(paths) is scope:
                     scope.sources = sources
 
             try:

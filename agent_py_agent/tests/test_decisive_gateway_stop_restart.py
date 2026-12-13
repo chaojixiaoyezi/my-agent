@@ -33,6 +33,7 @@ from agent_py_agent.agent.conversation.background_shutdown import (
     BackgroundSlice,
 )
 from agent_py_agent.agent.gateway_parts import (
+    daemon_control,
     daemon_metadata,
     queue_service,
     read_json_file,
@@ -186,10 +187,15 @@ def _stop_cli(tmp_path, monkeypatch, argv, *, exits):
     waits, terminated = [], []
     outcomes = iter(exits)
     monkeypatch.delenv(HOSTING_GATEWAY_PID_ENV, raising=False)
+    identity = {"host_id": "fixture", "pid": _PID, "start_time": "old"}
+    paths.pid.write_text(json.dumps({**identity, "kind": "my-agent-gateway"}))
+    monkeypatch.setattr(daemon_control, "build_process_identity", lambda pid: identity)
+    monkeypatch.setattr(daemon_control, "process_identity_is_live", lambda value: value == identity)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda value: value == identity)
     monkeypatch.setattr(gateway_process, "make_lightweight_cli_agent_context", lambda *_args, **_kwargs: agent)
     monkeypatch.setattr(gateway_process, "gateway_paths", lambda _agent: paths)
     monkeypatch.setattr(gateway_process, "_background_processes_for_stop", lambda _agent: ([], []))
-    monkeypatch.setattr(gateway_process, "get_running_pid", lambda _path: _PID)
+    monkeypatch.setattr(gateway_process, "get_running_pid", lambda _path, **kw: _PID)
     monkeypatch.setattr(gateway_process, "wait_for_pid_exit",
                         lambda pid, timeout: waits.append((pid, timeout)) or next(outcomes))
     monkeypatch.setattr(gateway_process, "terminate_pid", terminated.append)

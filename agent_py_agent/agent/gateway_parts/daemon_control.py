@@ -10,10 +10,15 @@ import os
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from ..common.heartbeat import _start_fingerprint, start_time_relation
-from ..common.json_io import write_private_text_file_atomic_unlocked
+from ..common.json_io import (
+    _flock_until,
+    check_io_deadline,
+    write_private_text_file_atomic_unlocked,
+)
 from ..common.nofollow_fs import ensure_private_dir
 from ..runtime_errors import runtime_error_report
 from .daemon_metadata import (
@@ -88,14 +93,25 @@ def _pid_from_record(record: dict | None) -> int | None:
 # 鈹€鈹€ PID record with start time (长期助手 pattern) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
-def _write_json_file(path: Path, payload: dict, *, can_replace=None) -> None:
+def _write_sidecar(path: Path, deadline: float | None):
+    # PID 与停机请求仍复用各自原写锁和顺序，只让两个等待共用同一单调截止点。
+    if deadline is None:
+        return _flocked_sidecar(path)
+    return _flocked_sidecar(path, acquire=partial(_flock_until, deadline_s=deadline))
+
+
+def _write_json_file(path: Path, payload: dict, *, can_replace=None, deadline=None) -> None:
     ensure_private_dir(path.parent)
     content = json.dumps(payload)
-    with _flocked_sidecar(path):
+    with _write_sidecar(path, deadline):
         if can_replace is not None and not can_replace():
             return
         # 沿用原 PID 和停止记录的紧凑 JSON 字节与持久性，写入时已持有 sidecar 锁。
-        write_private_text_file_atomic_unlocked(path, content, ensure_parent_private=False, durable=False)
+        options = {}
+        if deadline is not None:
+            check_io_deadline(deadline)
+            options["replace_once"] = True
+        write_private_text_file_atomic_unlocked(path, content, ensure_parent_private=False, durable=False, **options)
 
 
 def write_pid_record(pid_path: Path, *, process_identity=None, started_at=None) -> None:
@@ -324,8 +340,10 @@ def write_targeted_gateway_stop_request(
     target_pid: int | None = None,
     source: str = "",
     expected_identity: dict[str, object] | None = None,
+    deadline: float | None = None,
+    timeout_seconds: float | None = None,
 ) -> dict[str, object] | None:
-    with _flocked_sidecar(pid_path) if expected_identity is not None else nullcontext():
+    with _write_sidecar(pid_path, deadline) if expected_identity is not None else nullcontext():
         identity = gateway_process_identity(pid_path, target_pid)
         if identity is None:
             return None
@@ -342,7 +360,12 @@ def write_targeted_gateway_stop_request(
         }
         if source:
             payload["source"] = source
-        _write_json_file(stop_request_path, payload)
+        if deadline is not None:
+            if timeout_seconds is not None:
+                payload["timeout_seconds"] = min(timeout_seconds, max(0.0, deadline - time.monotonic()))
+            _write_json_file(stop_request_path, payload, deadline=deadline)
+        else:
+            _write_json_file(stop_request_path, payload)
         return payload
 
 
