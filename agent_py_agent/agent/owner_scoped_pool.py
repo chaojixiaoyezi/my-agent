@@ -956,6 +956,9 @@ class ActiveOwnerRegistry:
         # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
         self._activity_at: dict[tuple, float] = {}
         self._planner_activity = OrderedDict()
+        # 两条低频维护车道各自消费真实活动提示，不复制整张登记表。丢失只延至原磁盘轮转。
+        self._view_activity = OrderedDict()
+        self._migration_activity = OrderedDict()
         # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
         #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
         self._unlisted: list[tuple] = []
@@ -990,6 +993,7 @@ class ActiveOwnerRegistry:
                 self._activity_revision += 1
                 if key in self._hard:
                     self._checks[key] = True
+                self._note_maintenance_locked(key, owner)
             if hard:
                 existing = self._hard.get(key)
                 if existing is not None:
@@ -1040,6 +1044,7 @@ class ActiveOwnerRegistry:
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
             self._planner_activity.pop(key, None)
+            # 退休只停止常驻调度；尚未消费的有界提示不随实例失效。
             return True
         finally:
             self._lock.release()
@@ -1132,6 +1137,27 @@ class ActiveOwnerRegistry:
                     activated.add(key)
                 checks[key] = self._hard[key]
             return arrivals, gone, checks
+
+    def _note_maintenance_locked(self, key, owner):
+        for pending in (self._view_activity, self._migration_activity):
+            pending[key] = owner
+            pending.move_to_end(key)
+            if len(pending) > self._max_owners:
+                pending.popitem(last=False)
+
+    def note_completed_turn(self, owner):
+        """只刷新两条维护车道，不延长实例租期，不改变后台调度优先级。"""
+        key = (owner.provider, owner.owner_kind, owner.owner_id)
+        with self._lock:
+            self._note_maintenance_locked(key, owner)
+
+    def take_view_activity(self):
+        with self._lock:
+            return self._view_activity.popitem(last=False)[1] if self._view_activity else None
+
+    def take_migration_activity(self):
+        with self._lock:
+            return self._migration_activity.popitem(last=False)[1] if self._migration_activity else None
 
     def snapshot(self) -> list[Any]:
         """全部在表 owner(硬先软后),按 LRU 活跃序。"""

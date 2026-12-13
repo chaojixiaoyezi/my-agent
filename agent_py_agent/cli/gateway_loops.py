@@ -14,6 +14,7 @@ import math
 import os
 import random
 import sqlite3
+import stat as stat_mode
 import sys
 import threading
 import time
@@ -565,7 +566,7 @@ def _commit_gateway_background(control, operation, *, owner, watermark=None):
 # LLM: 锁 sidecar 清扫只在独立线程跑，绝不占派发线程（60-TUI 实测整轮同步清扫让派发停了 775 秒）。枚举本身也分片：每个登记
 #   目录用 scandir 迭代器跨片续读，每片枚举的条目数（锁与非锁条目都算）和墙钟都有上限，不再一次列全目录再排序。续扫游标
 #   （目录序号、已读条数、本轮最早到龄时刻、下一轮墙钟时刻）落在 projection_state/lock_sidecar_sweep.json，重启后跳过已读条数
-#   接着扫；跳过只受墙钟约束，目录顺序跨重启不保证稳定，漏看的名字由下一轮补上。单名判定仍是原合同：数据文件缺失、超 24 小时
+#   接着扫；跳过也计入条数和墙钟预算，目录顺序跨重启不保证稳定，漏看的名字由下一轮补上。单名判定仍是原合同：数据文件缺失、超 24 小时
 #   宽限、非阻塞拿锁并核 inode 后才删；未到宽限的孤儿候选记下到龄时刻，下一轮在最早到龄时开始（不早于最小间隔、不晚于小时节拍）。
 #   游标只是进度提示，不是删除权威。后台提交被拒（重启/交接中）时本片不做任何事，也不写游标。
 # 类用途: 以有界分片增量清扫 Gateway 锁目录里的孤儿 sidecar，并持久化清扫游标。
@@ -584,6 +585,13 @@ class _LockSidecarSweeper:
         self._earliest_eligible_at: float | None = None
         self._next_pass_at = 0.0
         self._persisted_at = 0.0
+        self._probe_at = 0.0
+        self._probe_index = 0
+        # 两个集合只接受既有九个目录之一。空目录转为非空最多抽看一个名字，不重扫热目录。
+        self._empty = {}
+        self._retry_dirs = OrderedDict()
+        self._scan_stamp = None
+        self._expedited = False
         self.removed_total = 0
         self.passes_completed = 0
 
@@ -593,33 +601,102 @@ class _LockSidecarSweeper:
         if not self._loaded:
             self._load_cursor()
         if not self._dirs and current < self._next_pass_at:
-            return False
+            retry_due = self._retry_dirs and next(iter(self._retry_dirs.values())) <= current
+            if not retry_due and (not self._empty or current < self._probe_at):
+                return False
         try:
             return bool(_commit_gateway_background(self._control, lambda: self._step(current), owner="local/main",
                                                    watermark=_LOCK_SIDECAR_CLEANUP_SITE.context))
         except BackgroundCommitRefused:
             return False
 
+    @staticmethod
+    def _directory_stamp(path):
+        try:
+            info = path.lstat()
+            if not stat_mode.S_ISDIR(info.st_mode):
+                return None
+        except FileNotFoundError:
+            return ()
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+    def _probe_empty(self, current):
+        # 只消费一次由完整空扫描建立的证明。变化时只取首名，非锁或其他名字留给小时巡检。
+        self._probe_at = current + 2.0
+        from ..agent.common.nofollow_fs import open_verified_nofollow_directory
+
+        directories = gateway_lock_sidecar_dirs(self.paths)
+        if not directories:
+            return
+        directory = directories[self._probe_index % len(directories)]
+        self._probe_index = (self._probe_index + 1) % len(directories)
+        if directory not in self._empty:
+            return
+        stamp = self._directory_stamp(directory)
+        if stamp == self._empty[directory]:
+            return
+        previous = self._empty.pop(directory)
+        if not stamp or stamp[:2] != previous[:2] or os.scandir not in os.supports_fd:
+            return
+        try:
+            descriptor = open_verified_nofollow_directory(directory)
+            try:
+                info = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino) != stamp[:2]:
+                    return
+                with os.scandir(descriptor) as entries:
+                    entry = next(entries, None)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            return
+        if entry is None or not entry.name.endswith(".lock"):
+            return
+        removed, eligible_at = sweep_orphan_lock_name(directory, entry.name, current=current)
+        self.removed_total += int(removed)
+        if eligible_at is not None:
+            due = max(current + _LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS, eligible_at)
+            if due < self._next_pass_at:
+                self._next_pass_at = due
+                self._persist_cursor()
+
+    def _retry_directory(self, directory, current):
+        self._retry_dirs[directory] = current + _LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS
+        self._retry_dirs.move_to_end(directory)
+
     # 函数用途: 在后台提交门内开新一轮（如需）、推进一片，整轮扫完时排定下一轮并落盘游标。
     def _step(self, current: float) -> bool:
         if not self._dirs:
-            self._dirs = tuple(str(directory) for directory in gateway_lock_sidecar_dirs(self.paths))
+            self._expedited = current < self._next_pass_at
+            if self._expedited:
+                if not self._retry_dirs or next(iter(self._retry_dirs.values())) > current:
+                    self._expedited = False
+                    self._probe_empty(current)
+                    return False
+                directories = (self._retry_dirs.popitem(last=False)[0],)
+            else:
+                self._retry_dirs.clear()
+                directories = gateway_lock_sidecar_dirs(self.paths)
+            self._dirs = tuple(str(directory) for directory in directories)
             self._dir_index = self._position = self._skip = 0
             self._earliest_eligible_at = None
         self._slice(current)
         if self._dir_index < len(self._dirs):
             return True
-        self.passes_completed += 1
+        self.passes_completed += int(not self._expedited)
         gap = _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS
         if self._earliest_eligible_at is not None:
             gap = min(gap, max(_LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS, self._earliest_eligible_at - current))
-        self._next_pass_at = current + gap
+        self._next_pass_at = min(self._next_pass_at, current + gap) if self._expedited else current + gap
+        self._expedited = False
         self._dirs, self._dir_index, self._position, self._skip = (), 0, 0, 0
         self._earliest_eligible_at = None
         self._persist_cursor()
         return False
 
-    # LLM: 续扫跳过的条目只受墙钟约束；其余每个枚举到的条目都计一条预算，只有 *.lock 才做单名判定。
+    # LLM: 重启续扫跳过的条目也占预算。空目录证明要求打开前与读完后戳一致。
     # 函数用途: 在条数与墙钟预算内沿当前目录迭代器推进清扫，跨目录续扫，按节拍落盘游标。
     def _slice(self, current: float) -> None:
         started = time.monotonic()
@@ -628,16 +705,31 @@ class _LockSidecarSweeper:
         while self._dir_index < len(self._dirs) and budget > 0 and time.monotonic() < deadline:
             directory = Path(self._dirs[self._dir_index])
             if self._entries is None:
-                self._entries = self._open_scan(directory)
-            entry = self._next_entry(self._entries)
+                self._empty.pop(directory, None)
+                self._scan_stamp = self._directory_stamp(directory)
+                try:
+                    self._entries = self._open_scan(directory)
+                except OSError:
+                    self._retry_directory(directory, current)
+                    self._finish_directory()
+                    continue
+            try:
+                entry = next(self._entries, None) if self._entries is not None else None
+            except OSError:
+                self._retry_directory(directory, current)
+                self._finish_directory()
+                continue
             if entry is None:
+                if (self._entries is not None and self._position == 0 and self._skip == 0
+                        and self._scan_stamp and self._directory_stamp(directory) == self._scan_stamp):
+                    self._empty[directory] = self._scan_stamp
                 self._finish_directory()
                 continue
             self._position += 1
+            budget -= 1
             if self._skip > 0:
                 self._skip -= 1
                 continue
-            budget -= 1
             removed, eligible_at = sweep_orphan_lock_name(directory, entry.name, current=current)
             self.removed_total += int(removed)
             if eligible_at is not None and (self._earliest_eligible_at is None
@@ -652,22 +744,12 @@ class _LockSidecarSweeper:
                 round(elapsed * 1000), self._dir_index, self._position,
             )
 
-    # 函数用途: 打开一个锁目录的 scandir 迭代器；目录缺失或不可读返回 None，按空目录处理。
+    # 函数用途: 缺失视为空；其他读错只重试本目录。
     @staticmethod
     def _open_scan(directory: Path):
         try:
             return os.scandir(directory)
-        except OSError:
-            return None
-
-    # 函数用途: 取迭代器的下一条；迭代器为空、读完或读出错都返回 None，本目录本轮到此为止。
-    @staticmethod
-    def _next_entry(entries):
-        if entries is None:
-            return None
-        try:
-            return next(entries, None)
-        except OSError:
+        except FileNotFoundError:
             return None
 
     # 函数用途: 关闭当前目录的迭代器并转到下一个目录，立即落盘游标。
@@ -690,6 +772,9 @@ class _LockSidecarSweeper:
     # 函数用途: 原子写入清扫游标。
     def _persist_cursor(self) -> None:
         self._persisted_at = time.monotonic()
+        if self._expedited:
+            # 单目录重试无独立落盘游标，重启后按常规轮次复查。
+            return
         try:
             write_json_file_atomic(self._state_path, {
                 "schema_version": "gateway_lock_sidecar_sweep_cursor.v1",
@@ -850,7 +935,6 @@ class _GatewayViewMaintenance:
         self.ready = getattr(context, "cold_start_ready_event", None)
         self._next_tick = time.monotonic() + random.uniform(0.0, _LOCK_SIDECAR_SLICE_PAUSE_SECONDS)
         self._turn = 0
-        self._active = deque()
         self._discovered = deque()
         self._cursor = None
         # S4-5c：owner 轮转的下次可跑时刻、空载退避档位、连续证明无事的轮转步数与轮转长度估计。
@@ -861,6 +945,18 @@ class _GatewayViewMaintenance:
         self._discovered_cycle: int | None = None
         self._discovered_seen = 0
         self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
+        self._owner_retry: OrderedDict[OwnerIdentity, float] = OrderedDict()
+        self._retry_first = True
+        self._failed_roots = deque(maxlen=_GATEWAY_VIEW_MARKS_MAX_COUNT)
+        self._failure_turn = True
+        self._base_due = True
+        self._base_identity = None
+        if self.home is not None and getattr(self.home, "owner_home_dir", None) is not None:
+            try:
+                self._base_identity = owner_identity_from_owner_id(
+                    self.home.owner_home_dir.relative_to(self.home.owners_dir).as_posix())
+            except (AttributeError, ValueError):
+                pass
         self._owner_wake = threading.Event()
 
     # LLM: S4-5c：只登记本进程定位投影发布失败的唤醒（成功发布是写穿的，不需要维护）；注销函数可重复调用。
@@ -868,7 +964,44 @@ class _GatewayViewMaintenance:
     def register_wakers(self):
         from ..agent.conversation.session_list_index import register_list_publish_failure_waker
 
-        return register_list_publish_failure_waker(self._owner_wake.set)
+        return register_list_publish_failure_waker(self._owner_wake.set, failed_roots=self._failed_roots)
+
+    def _failed_owner(self):
+        # 仅将本宿主规范前缀转为身份。下游按身份重新解析和准入，不使用写者传来的目录访问数据。
+        if not self._failed_roots:
+            return None
+        root = self._failed_roots.popleft()
+        try:
+            parts = root.relative_to(self.home.owners_dir).parts
+            count = 2 if parts[0] == "local" else 4
+            return owner_identity_from_owner_id("/".join(parts[:count]))
+        except (AttributeError, IndexError, ValueError):
+            return None
+
+    def _take_hint(self):
+        # 活跃与到期重试轮流取首项，既不遍历登记表也不让热点阻塞修复。
+        retry_due = self._owner_retry and next(iter(self._owner_retry.values())) <= time.monotonic()
+        if not retry_due or not self._retry_first:
+            identity = shared_active_owner_registry(self.agent).take_view_activity()
+            if identity is not None:
+                self._retry_first = True
+                return identity
+        if retry_due:
+            self._retry_first = False
+            return self._owner_retry.popitem(last=False)[0]
+        return None
+
+    def _visit(self, identity, stop_event):
+        self._owner_retry.pop(identity, None)
+        settled = False
+        try:
+            settled = self._refresh_owner(identity, stop_event)
+            return settled
+        finally:
+            if not settled and not stop_event.is_set():
+                self._owner_retry[identity] = time.monotonic() + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+                if len(self._owner_retry) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                    self._owner_retry.popitem(last=False)
 
     # 函数用途: 按 0.5 s 节拍推进读视图维护，并在到期时推进一步 owner 轮转。
     def tick(self, stop_event):
@@ -893,22 +1026,39 @@ class _GatewayViewMaintenance:
             return
         if self.home is None:
             return
-        if self._owner_wake.is_set():
+        woke = self._owner_wake.is_set()
+        if woke:
             self._owner_wake.clear()
-            self._settled_ticks = 0
-            self._owner_idle.reset()
-        elif now < self._owner_next:
+            self._owner_pause(False)
+        if self._failure_turn and self._failed_roots:
+            identity = self._failed_owner()
+            if identity is not None:
+                self._failure_turn = False
+                self._owner_pause(False)
+                self._visit(identity, stop_event)
+                self._owner_next = now + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+                return
+        self._failure_turn = True
+        if not woke and now < self._owner_next:
+            # 整轮退避只限冷盘审计；失败、未完成与入站提示不必等待下一轮。
+            identity = self._take_hint()
+            if identity is not None and not self._visit(identity, stop_event):
+                self._owner_pause(False)
+                self._owner_next = now + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
             return
         try:
             settled = self._tick_owner(stop_event)
         except Exception as exc:
             settled = False
             _print_gateway_loop_error("gateway_read_views.tick", "owner", exc)
-        self._owner_next = time.monotonic() + self._owner_pause(settled is True)
+        pause = self._owner_pause(settled is True)
+        if self._owner_idle.idle_streak:
+            # 已证明整轮无事，后续外部变更复查每五秒至多一步；同进程发布失败仍立即唤醒。
+            pause = max(5.0, pause)
+        self._owner_next = time.monotonic() + pause
 
     # LLM: S4-5c：空载按整轮证明——连续证明无事的步数达到一整轮（3 × max(活跃轮长, 磁盘发现轮长)，磁盘发现至少绕回过一次）
-    #   才停顿一次；停顿按 IdleBackoff 从 0.5 s 倍增到 30 s 封顶，停顿后重新逐步取证，下一轮仍按 0.5 s 走完。
-    #   因此外部写者最迟在“一整轮基础节拍 + 封顶”内被复查到（逐步退避会变成 3N × 封顶，否决）。任何一步没证明（有活、失败、
+    #   才停顿一次；停顿按 IdleBackoff 从 0.5 s 倍增到 30 s 封顶，停顿后逐步复查节拍另由 tick 限流。任何一步没证明（有活、失败、
     #   提交被拒、首访）都清零证明与退避档位，回到基础节拍。
     # 函数用途: 记一步 owner 轮转的证明结果，返回下一步之前额外停顿的秒数（0 表示下一拍照常）。
     def _owner_pause(self, settled: bool) -> float:
@@ -923,22 +1073,24 @@ class _GatewayViewMaintenance:
         self._settled_ticks = 0
         return self._owner_idle.next_wait(LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS))
 
-    # LLM: S4-5c：返回本步是否证明无事可做；没有可维护对象（基础库缺失、活跃表或磁盘页为空）也算无事。顺带记下活跃快照
-    #   长度与磁盘发现一整轮的 owner 数（游标绕回时），供整轮证明计算轮长。
+    # LLM: 一次只取一个活跃提示，磁盘发现绕回时记录整轮长度。无对象才可空转，未完的准备页不能作证。
     # 函数用途: 按基础、活跃、磁盘三路轮转推进一步 owner 读视图维护，返回本步是否无事。
     def _tick_owner(self, stop_event) -> bool:
         turn = self._turn
         self._turn = (turn + 1) % 3
         if turn == 0:
-            store = getattr(self.agent, "conversation_store", None)
-            if store is not None:
-                return self._refresh_store(store, self.home.owner_id, stop_event)
+            # 基础库和发现库同样每轮冷访一次，未完成则走相同重试车道。
+            if self._base_due:
+                self._base_due = False
+                store = getattr(self.agent, "conversation_store", None)
+                if store is not None:
+                    if self._base_identity is not None:
+                        return self._visit(self._base_identity, stop_event)
+                    return self._refresh_store(store, self.home.owner_id, stop_event)
             return True
         if turn == 1:
-            if not self._active:
-                self._active.extend(shared_active_owner_registry(self.agent).snapshot())
-                self._active_cycle = len(self._active)
-            identity = self._active.popleft() if self._active else None
+            identity = self._take_hint()
+            self._active_cycle = int(identity is not None)
         else:
             if not self._discovered:
                 page = discover_owner_home_page(
@@ -948,10 +1100,15 @@ class _GatewayViewMaintenance:
                 self._discovered.extend(target.identity for target in page.targets)
                 self._discovered_seen += len(page.targets)
                 if page.next_cursor is None:
+                    self._base_due = True
                     self._discovered_cycle, self._discovered_seen = self._discovered_seen, 0
+                elif not page.targets:
+                    return False
             identity = self._discovered.popleft() if self._discovered else None
+            if identity == self._base_identity and getattr(self.agent, "conversation_store", None) is not None:
+                return True
         if identity is not None:
-            return self._refresh_owner(identity, stop_event)
+            return self._visit(identity, stop_event)
         return True
 
     # LLM: S4-5c：会话库根不是本 owner 下的真实目录时原本就不维护，算无事；解析、准入或刷新抛错算有活（不是空载）。
@@ -963,8 +1120,11 @@ class _GatewayViewMaintenance:
         from ..agent.user_space.managed_owner_generation import require_managed_owner_generation
 
         try:
-            owner = resolve_owner_home_location(self.home.root, identity)
             require_managed_owner_generation("request_admission")
+            base_store = getattr(self.agent, "conversation_store", None)
+            if identity == self._base_identity and base_store is not None:
+                return self._refresh_store(base_store, self.home.owner_id, stop_event)
+            owner = resolve_owner_home_location(self.home.root, identity)
             # 冷读入口以 owner home 为固定工作区；不使用基础 owner 的路径覆盖。
             store = owner_conversation_store_from_config(None, owner)
             root = store.storage.root
@@ -978,7 +1138,7 @@ class _GatewayViewMaintenance:
     # LLM: S4-5c：空载证明 = 本步实际跑过的每一片都返回 coverage=complete 的结果，且 (coverage, generation,
     #   publication_position) 与上次访问同一 owner 时相同、没被要求停止。片失败、提交被拒、忙锁（原本就被吞掉）记 None，
     #   一律算有活；首访没有上次标记也算有活。只读结果，不改刷新片本身。
-    # 函数用途: 推进一个会话库的两片读视图刷新，返回本步是否证明该 owner 无事可做。
+    # 函数用途: 推进会话库当前登记的读视图片，返回本步是否证明该 owner 无事可做。
     def _refresh_store(self, store, owner, stop_event) -> bool:
         import sqlite3
 
@@ -3290,6 +3450,19 @@ class _GatewayStorageMigrationController:
         self._host_pending = False
         self._host_before_owner = False
         self._agent = agent
+        self._steady = False
+        self._visited = 0
+        self._audit_at = 0.0
+        self._audit_cursor = None
+        self._audit_base_due = True
+        self._audit = OrderedDict()
+        self._calendar = self._period_key() if self._budget else None
+        self._rollover = False
+        self._backlog = OrderedDict()
+        self._retry = OrderedDict()
+        self._select_turn = 0
+        self._incomplete = False
+        self._advanced = False
 
     def run(self, stop_event: threading.Event) -> None:
         while self._ready_event is not None and not self._ready_event.is_set():
@@ -3325,7 +3498,13 @@ class _GatewayStorageMigrationController:
             return continuing
 
         def delay(continuing: object) -> float:
-            return self._pack_pause if continuing else max(self._pack_pause, self._idle_seconds)
+            if continuing:
+                return self._pack_pause
+            wait = self._idle_seconds
+            if self._steady and getattr(self._agent, "_active_owner_registry", None) is not None:
+                # 已绑定入站提示时，空轮的短拍只检查内存，不提前冷盘复查。
+                wait = min(wait, 2.0)
+            return max(self._pack_pause, wait)
 
         _run_periodic_ticks(
             stop_event, tick_pass, _STORAGE_MIGRATION_SITE, delay,
@@ -3349,6 +3528,10 @@ class _GatewayStorageMigrationController:
             if self._host_pack_turn():
                 return True
         self._host_before_owner = False
+        if self._owner is None and self._steady:
+            self._owner = self._next_steady_owner()
+            if self._owner is None:
+                return self._end_pass()
         if self._owner is None:
             if self._on_base and self._base_home is not None and self._base_home.is_dir():
                 self._owner = self._base_home
@@ -3383,17 +3566,20 @@ class _GatewayStorageMigrationController:
                 return True
             archived = bool(receipt.get("rows") or receipt.get("segments") or receipt.get("retired"))
             self._pass_progress |= archived
+            self._advanced |= archived
             if archived:
                 # 已在域入口偿还的节流计入墙钟，只等仍欠的 CPU 预算。
                 self._pack_pause = self._cpu_pause(wall, cpu)
             else:
                 self._quiet_slot = (receipt.get("complete") is True and not (
                     receipt.get("yielded") or receipt.get("error") or receipt.get("reason")))
+                self._incomplete |= not self._quiet_slot
         elif pack_ready:
             kind = _OWNER_LEGACY_PACK_KINDS[self._owner_slot - archive_turns]
             directory, source = _legacy_owner_pack_target(kind, self._owner)
             if self._pack_source_present(directory):
                 self._pack_slice(kind, source)
+                self._incomplete |= not self._quiet_slot
 
         self._owner_yielded = False
         self._owner_slot += 1
@@ -3402,10 +3588,81 @@ class _GatewayStorageMigrationController:
         return True
 
     def _finish_owner(self) -> bool:
+        if not self._steady:
+            self._visited += 1
+        self._backlog.pop(self._owner, None)
+        self._retry.pop(self._owner, None)
+        if self._advanced or self._incomplete:
+            pending = self._backlog if self._advanced else self._retry
+            pending[self._owner] = time.monotonic() + self._idle_seconds
+            if len(pending) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                # 队列只记调度提示；溢出的 owner 仍在独立冷盘游标覆盖范围内。
+                pending.popitem(last=False)
+        self._advanced = self._incomplete = False
         self._owner = None
         self._owner_slot = 0
         self._owner_yielded = False
         return self._end_pass() if self._owner_pass_end else True
+
+    def _period_key(self):
+        # 只用于缩短跨日、周、月的调度延迟；真正的追平与回收仍由各域切片判定。
+        from ..agent.contracts.storage_lane_budget import cold_segment_bucket
+
+        now = datetime.now(timezone.utc)
+        period = self._budget["cold_segment_period"]
+        return now.year, now.month, cold_segment_bucket(period, now.timestamp()) if period else None
+
+    def _next_steady_owner(self):
+        """真实推进、未完成重试、入站提示和冷盘页公平交替；任何一路都不能饿死另一路。"""
+        from ..agent.common.host_path_safety import is_real_directory_within
+
+        now = time.monotonic()
+        calendar = self._period_key()
+        if calendar != self._calendar:
+            self._calendar, self._rollover = calendar, True
+            self._audit_at, self._audit_cursor = now, None
+            self._audit_base_due = True
+        if not self._audit and now >= self._audit_at:
+            page = discover_owner_home_page(self.owners_dir, limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT,
+                                            after_cursor=self._audit_cursor)
+            self._audit_cursor = page.next_cursor
+            # 空的准备页不能当成已完成。保留续点，下一次只再推进一页。
+            preparing = not page.targets and page.next_cursor is not None
+            if self._base_home is not None and self._audit_base_due and not preparing:
+                self._audit[self._base_home] = None
+                self._audit_base_due = False
+            for item in page.targets:
+                if Path(item.home_dir) != self._base_home:
+                    self._audit[Path(item.home_dir)] = None
+            if self._audit_cursor is None:
+                self._audit_base_due = True
+            self._rollover &= self._audit_cursor is not None
+            self._audit_at = now + (min(2.0, self._idle_seconds) if preparing or self._rollover else self._idle_seconds)
+        owners = Path(self.owners_dir)
+        for _ in range(4):
+            turn = self._select_turn
+            self._select_turn = (turn + 1) % 4
+            candidate = None
+            if turn == 0:
+                registry = getattr(self._agent, "_active_owner_registry", None)
+                if registry is not None and (identity := registry.take_migration_activity()) is not None:
+                    try:
+                        candidate = resolve_owner_home_location(owners.parent, identity).owner_home_dir
+                        if owner_identity_from_owner_id(candidate.relative_to(owners).as_posix()) != identity:
+                            continue
+                    except (OSError, RuntimeError, ValueError):
+                        # 提示不是授权。规范路径与配置根无法相互复核时跳过，不能退回别的 owner。
+                        continue
+            elif turn == 1 and self._backlog:
+                candidate = self._backlog.popitem(last=False)[0]
+            elif turn == 2 and self._retry and next(iter(self._retry.values())) <= now:
+                candidate = self._retry.popitem(last=False)[0]
+            elif turn == 3 and self._audit:
+                candidate = self._audit.popitem(last=False)[0]
+            if candidate is not None and is_real_directory_within(owners.parent, candidate):
+                self._audit.pop(candidate, None)
+                return candidate
+        return None
 
     def _host_due(self) -> bool:
         return time.monotonic() >= self._host_next_at or (self._host_pending and not self._host_started_in_pass)
@@ -3541,7 +3798,10 @@ class _GatewayStorageMigrationController:
         partial_scan = receipt.get("complete") is False and bool(scanned) and not (errors or failure)
         if not packed_or_unlinked:
             self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
-        self._quiet_slot = receipt.get("complete") is True and not (packed_or_unlinked or errors or failure)
+        self._quiet_slot = receipt.get("complete") is True and not (
+            packed_or_unlinked or errors or failure or receipt.get("deferred_reason") or receipt.get("skipped"))
+        if kind in _OWNER_LEGACY_PACK_KINDS:
+            self._advanced |= packed_or_unlinked
         self._pass_progress |= packed_or_unlinked
         return receipt.get("complete") is False and (packed_or_unlinked or partial_scan)
 
@@ -3557,6 +3817,11 @@ class _GatewayStorageMigrationController:
         # 续点已落盘，跨 owner 一轮只有实际归档、合包或回收才需要快续。
         progressed = self._pass_progress
         self._pass_progress = False
+        if not self._steady and (not progressed or self._visited > _OWNER_MAINTENANCE_PAGE_OWNERS_COUNT):
+            # 冷起一轮之后不再因为一个 owner 有积压就反复重走所有目录。
+            self._steady = True
+            self._audit_at = time.monotonic() + self._idle_seconds
+        self._visited = 0
         return progressed
 
 

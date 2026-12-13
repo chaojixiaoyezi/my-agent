@@ -702,7 +702,8 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
             and not _catch_up_due(key, domain, signature, calendar_key, max_bytes, durable_baseline)):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不读不写清单，也无需让步。
         retired, retire_error = 0, None
-        if domain == "runtime" and not foreground_active():
+        retirement_deferred = domain == "runtime" and foreground_active()
+        if domain == "runtime" and not retirement_deferred:
             retired, retire_error = _retire_runtime_if_due(owner_root, key, checkpoint, small, current, max_bytes)
             if retired:
                 return {"domain": domain, "yielded": False, "error": retire_error, "segments": 0, "rows": 0,
@@ -713,7 +714,11 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
             checkpoint_identity = _write_checkpoint(owner_root, {**checkpoint, "facts": facts})
         _note_quiet(key, (facts.get("revision"), checkpoint_identity), _after(domain), {})
         # 退役时段的封存时刻观测失败（可恢复）时回执带错误码；轮转照常，下次到访重试。
-        return {"domain": domain, "yielded": False, "error": retire_error, "segments": 0, "rows": 0, "complete": True}
+        receipt = {"domain": domain, "yielded": False, "error": retire_error, "segments": 0, "rows": 0, "complete": True}
+        if retirement_deferred:
+            # 归档已追平不代表退役已执行；车道据此保留重试，不重放已完成的归档。
+            receipt["reason"] = "retirement_deferred"
+        return receipt
     manifest = _load_manifest(owner_root)
     previous = dict(manifest["domains"].get(domain) or {})
     staged = _valid_staged(saved, previous)

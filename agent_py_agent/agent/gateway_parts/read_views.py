@@ -582,6 +582,10 @@ class ReadView:
             self._published.notify_all()
             return abandoned
 
+    def _continue_build_locked(self, entry: _Scope) -> bool:
+        """分片构建可在原工位队尾续读；默认仍按新写或读者水位调度。"""
+        return False
+
     # LLM: 构建期间又有写入时（写序号前进）自动再排一次，保证读己之写最终收敛，不依赖下一次读取。
     # 函数用途: 刷新线程主循环：按 owner 轮转调度，同一 scope 严格单飞重建并发布。
     def _run(self) -> None:
@@ -619,7 +623,8 @@ class ReadView:
                                 entry.building = False
                                 again = (
                                     snapshot is not None and not entry.queued and time.monotonic() >= entry.retry_at
-                                    and (entry.write_seq > snapshot.applied_seq
+                                    and (self._continue_build_locked(entry)
+                                         or entry.write_seq > snapshot.applied_seq
                                          or entry.requested_after > snapshot.built_monotonic)
                                 )
                                 if again:
