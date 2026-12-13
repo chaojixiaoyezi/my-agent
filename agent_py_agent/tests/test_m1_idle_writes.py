@@ -149,17 +149,18 @@ def test_inbox_empty_probe_then_new_ticket(tmp_path, monkeypatch):
         assert db is not None
     parent = inbox._ledger(paths).parent
     before = _mark(parent)
-    writable = []
-    connect = inbox._connect
+    opens = []
+    connect = sqlite3.connect
 
-    def observe(*args, **kwargs):
-        writable.append(True)
-        return connect(*args, **kwargs)
+    def observe(database, *args, **kwargs):
+        if inbox._ledger(paths).name in str(database):
+            opens.append(str(database))
+        return connect(database, *args, **kwargs)
 
     with monkeypatch.context() as mp:
-        mp.setattr(inbox, "_connect", observe)
+        mp.setattr(sqlite3, "connect", observe)
         assert inbox.reconcile_gateway_inbox(paths, limit=4, slice_ms=200) is None
-    assert not writable
+    assert opens and all("mode=ro" in uri for uri in opens)
     assert parent.stat().st_mtime_ns == before
     with inbox._connect(paths) as db:
         db.execute("INSERT INTO inbox_reservations VALUES(?,?,?,?,?,?,?,?)",
@@ -422,3 +423,76 @@ def test_history_transient_generation_retries_without_writable_open(tmp_path, mo
     with pytest.raises(ProjectionReadUnavailableError):
         index.maintain(max_bytes=64, deadline=0)
     assert tmp_path.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("owner_id", ["main", "fixture-feishu"])
+def test_only_explicit_stop_prepares_runtime_read_facilities(tmp_path, owner_id):
+    from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import (
+        StopInventoryBlocked,
+        runtime_responsibility_snapshot,
+    )
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+
+    owner = NS(home_dir=tmp_path, owner_id=owner_id)
+    path = runtime_db_path(tmp_path)
+    RuntimeRepository(path)
+    sides = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
+    before = _mark(tmp_path)
+    with pytest.raises(StopInventoryBlocked, match="runtime_read_facilities_missing"):
+        runtime_responsibility_snapshot(owner)
+    assert not any(side.exists() for side in sides)
+    assert tmp_path.stat().st_mtime_ns == before
+    assert runtime_responsibility_snapshot(owner, prepare_read_facilities=True) is None
+    identities = [side.stat().st_ino for side in sides]
+    before = _mark(tmp_path)
+    assert runtime_responsibility_snapshot(owner)["digest"]
+    assert [side.stat().st_ino for side in sides] == identities
+    assert tmp_path.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_terminal_retry_wrap_survives_loss_of_in_memory_progress(tmp_path, monkeypatch, restart):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+    from agent_py_agent.tests.test_b3_stream_recovery_progress import _claim, _terminalize
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    first = _terminalize(paths, _claim(paths, "a-slow"), ok=True)
+    last = _terminalize(paths, _claim(paths, "b-ready"), ok=True)
+    for canonical in (first, last):
+        recovery._project_recovered_terminal_response(paths, canonical.stem, True)
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal, force=True)
+    pending, _ = index.page("terminal")
+    assert pending[0] == first.stem
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    recovery._defer_terminal_projection(first, pending[1])
+    due = recovery._TERMINAL_RETRY[first][2]
+    cursor = paths.root / "projection_state/terminal_cursor.json"
+
+    def advance(limit):
+        report = {}
+        assert recovery.repair_gateway_terminal_projections(
+            paths, agent=None, limit=limit, slice_ms=5000, page_report=report,
+        ) == (0, [])
+        return json.loads(cursor.read_text())["last_name"], report
+
+    assert advance(2)[0] == last.name
+    assert index.page("terminal") == (pending,)
+    position, report = advance(1)
+    assert position == first.name and report["retry_due_at"] == due
+    assert index.page("terminal") == (pending,)
+    if restart:
+        # 只丢掉进程内两项临时状态，重新打开磁盘待核索引和游标。
+        with recovery._TERMINAL_RETRY_GATE:
+            recovery._TERMINAL_VISIT_PROGRESS.pop(cursor, None)
+            recovery._TERMINAL_RETRY.pop(first)
+        index = RecoveryPendingIndex(paths.root)
+    else:
+        clock[0] = due - 0.001
+        assert advance(1)[1]["retry_due_at"] == due
+        assert index.page("terminal") == (pending,)
+        clock[0] = due
+    assert advance(1)[1]["retry_due_at"] is None
+    assert not index.page("terminal")

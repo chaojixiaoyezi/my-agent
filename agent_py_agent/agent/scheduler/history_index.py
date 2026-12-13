@@ -284,6 +284,17 @@ class SchedulerHistoryIndex:
                 stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         return tuple(stamps)
 
+    @staticmethod
+    def _schema_status(conn):
+        # 恢复的文件可能保留最后一个索引，却丢了数据表。目录核验不读历史正文或持久游标。
+        tables, marker = conn.execute(
+            "SELECT count(*) FILTER (WHERE type='table'), count(*) FILTER (WHERE type='index') "
+            "FROM sqlite_master WHERE (type='table' AND name IN "
+            "('history_state','history_rows','history_effects','history_line_versions')) "
+            "OR (type='index' AND tbl_name='history_rows' AND name='history_job_status_trigger_time')"
+        ).fetchone()
+        return tables == 4 and marker == 1, 0 < tables < 4
+
     def _probe(self, *, deadline, schema_only=False):
         """读取可核实的既有续点；构造器只查安装标记，不读历史或解析进度。"""
         from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
@@ -294,11 +305,9 @@ class SchedulerHistoryIndex:
             with readonly_sqlite_connection(
                 self.path, deadline=deadline, stable_wal_snapshot=True, require_private_directory=False,
             ) as conn:
-                if schema_only:
-                    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
-                                        "AND name='history_job_status_trigger_time'").fetchone()
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_state'").fetchone():
-                    return self._state(conn)
+                complete, _ = self._schema_status(conn)
+                if complete:
+                    return True if schema_only else self._state(conn)
         except FileNotFoundError:
             return None
         except ProjectionReadUnavailableError as exc:
@@ -321,7 +330,7 @@ class SchedulerHistoryIndex:
                 check_io_deadline(deadline)
 
     # LLM: 安装只补齐本owner缺失的投影文件和既有schema，不读取、删除或改写规范历史。
-    #      全部DDL在同一事务内创建，最后一个索引存在即schema完整：构造时只做一次只读目录查询，不取写锁、不建索引。
+    #      完整库构造时只做一次只读目录查询；补建时在原事务内复核，不能沿用缺表前的进度。
     # 函数用途: 用构造器原有流程创建私有SQLite文件及全部表索引。
     def _install(self, *, deadline=None):
         ensure_private_dir(self.source.parent)
@@ -329,11 +338,13 @@ class SchedulerHistoryIndex:
         if self._probe_for_writer(deadline=deadline, schema_only=True):
             return
         with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
-                            "AND name='history_job_status_trigger_time'").fetchone():
+            if self._schema_status(conn)[0]:
                 return
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
+            complete, partial = self._schema_status(conn)
+            if complete:
+                return
             conn.execute("CREATE TABLE IF NOT EXISTS history_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS history_rows (generation INTEGER, run_id TEXT, job_id TEXT, "
                          "ended_at REAL, payload TEXT, position INTEGER, line_offset INTEGER, line_length INTEGER, "
@@ -352,6 +363,15 @@ class SchedulerHistoryIndex:
                 for prefix, job in (("", ""), ("job_", "job_id,")):
                     conn.execute(f"CREATE INDEX IF NOT EXISTS history_{prefix}{name}_time ON history_rows"
                                  f"(generation,{job}{fields},ended_at DESC,run_id DESC)")
+
+            if partial:
+                # 按三张表主键取代次上界，下次有界回填由 _prepare 换代，不沿用残表中的定位。
+                generation = max(self._state(conn)["generation"], *(
+                    conn.execute(f"SELECT max(generation) FROM {table}").fetchone()[0] or 0
+                    for table in ("history_rows", "history_effects", "history_line_versions")
+                ))
+                self._save(conn, {"generation": generation, "cursor": 0, "owner": self.owner,
+                                  "stamp": [], "stale": True, "rebuilding": True})
 
     # LLM: 只读查询不能建缺库、迁移或修改源；写者由同一history文件锁串行。
     # 函数用途: 打开并由调用者关闭一个原生SQLite连接。

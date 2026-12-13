@@ -2123,7 +2123,8 @@ def _repair_gateway_terminal_projection_page(
     cursor_generation = persisted_name, cursor.get("updated_at")
     with _TERMINAL_RETRY_GATE:
         visit = _TERMINAL_VISIT_PROGRESS.get(cursor_path)
-    previous = visit[1] if visit is not None and visit[0] == cursor_generation else persisted_name
+        previous = visit[1] if visit is not None and visit[0] == cursor_generation else persisted_name
+        leaving_retry = bool(previous) and paths.terminal / previous in _TERMINAL_RETRY
     directory_stamp = _terminal_directory_stamp(paths.terminal)
     now_epoch = time.time()
     try:
@@ -2297,9 +2298,11 @@ def _repair_gateway_terminal_projection_page(
             quarantined=quarantined,
         )
         if not _terminal_projection_cursor_unchanged(cursor, state):
-            # 只有访问位置是可重放提示。欠账、隔离数、目录代次及全扫完成仍立即成组发表。
+            # 只合并顺序推进的成功页。回绕及进出退避的边界要落盘，重启仍按原顺序轮转。
             updated_at = cursor.get("updated_at")
             coalesce = (deadline is not None and not full_scan and type(updated_at) is float
+                        and not (leaving_retry or settlement_pending or errors or budget_exhausted)
+                        and bool(last_name) and Path(last_name).stem > after
                         and 0 <= now_epoch - updated_at < 60.0
                         and _terminal_projection_cursor_unchanged({**cursor, "last_name": last_name}, state))
             contended = not coalesce and _checkpoint_terminal_visit(cursor_path, state, deadline)

@@ -210,13 +210,26 @@ def _hot_identity(path: Path, *, accept_birth_wait: bool = False):
 def _connect(
     paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS,
     respect_request_deadline: bool = True, require_budget_before_commit: bool = True,
+    read_deadline: float | None = None,
 ):
-    from ..io.readonly_sqlite import _projection_directory, _regular_identity
+    from ..io.readonly_sqlite import (
+        _projection_directory,
+        _regular_identity,
+        readonly_sqlite_connection,
+    )
     from ..io.sqlite_pool import open_budgeted_sqlite
     from .io import _armed_request_deadline
     from .recovery_pending_index import note_projection_write, private_projection_connection
 
     path = _ledger(paths)
+    if read_deadline is not None:
+        # 同一账本入口，空载探针只取有界只读租期。退出时核实代次，再让归还端独立取写预算。
+        if _hot_identity(path) is None:
+            yield None
+            return
+        with readonly_sqlite_connection(path, timeout=wait, deadline=read_deadline, stable_wal_snapshot=True) as conn:
+            yield conn if _ledger_ready(conn) else None
+        return
     try:
         path.lstat()
     except FileNotFoundError:
@@ -245,10 +258,7 @@ def _connect(
                         verify()
                         if _regular_identity(path) != identity:
                             raise OSError("gateway inbox ledger changed during connect")
-                        version = conn.execute("PRAGMA user_version").fetchone()[0]
-                        if version not in (0, 1):
-                            raise OSError("gateway inbox ledger schema is unsupported")
-                        if version == 1:
+                        if _ledger_ready(conn):
                             conn.execute("PRAGMA synchronous=NORMAL")
                             conn.execute("PRAGMA cache_size=-256")
                             conn.execute("PRAGMA journal_size_limit=262144")
@@ -278,6 +288,13 @@ def _connect(
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
                 _initialize(conn)
     raise OSError("gateway inbox ledger schema is unsupported")
+
+
+def _ledger_ready(conn: sqlite3.Connection) -> bool:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (0, 1):
+        raise OSError("gateway inbox ledger schema is unsupported")
+    return version == 1
 
 
 # 函数用途: 判断账本连接是否改过行；读不到计数（连接已坏）时按改过处理。
@@ -703,20 +720,9 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
             return False, None if proof[1] is None else max(0.0, proof[1] - time.time())
 
         def _probe_next(_key):
-            from ..io.readonly_sqlite import readonly_sqlite_connection
-
-            path = _ledger(paths)
-            if _hot_identity(path) is None:
-                raise _InboxReapDone((False, None))
-            # 只读探针沿用原短预算，核实账本代次；实际退票仍走写连接及票据 CAS。
-            with readonly_sqlite_connection(
-                path, timeout=wait, deadline=min(deadline, time.monotonic() + wait), stable_wal_snapshot=True,
-            ) as conn:
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version == 0:
+            with _connect(paths, wait=wait, read_deadline=min(deadline, time.monotonic() + wait)) as conn:
+                if conn is None:
                     raise _InboxReapDone((False, None))
-                if version != 1:
-                    raise OSError("gateway inbox ledger schema is unsupported")
                 older = conn.execute(
                     f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
                 ).fetchall()
