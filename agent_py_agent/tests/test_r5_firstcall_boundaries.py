@@ -10,7 +10,11 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.tooling import registry
 from agent_py_agent.agent.tooling.mcp_registration import MCPProxyTool
-from agent_py_agent.agent.tooling.models import EffectResolverPolicy, ToolModelSpec, ToolRuntimePolicy
+from agent_py_agent.agent.tooling.models import (
+    EffectResolverPolicy,
+    ToolModelSpec,
+    ToolRuntimePolicy,
+)
 
 
 @pytest.mark.parametrize("owner", ["local/main", "feishu/user/mock"])
