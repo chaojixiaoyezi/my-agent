@@ -75,15 +75,16 @@ def test_second_call_skips_the_entire_walk(tmp_path, monkeypatch):
 
 def test_chmod_failure_does_not_publish_marker_and_next_call_retries(tmp_path, monkeypatch):
     root, paths = _archive(tmp_path)
-    original = storage.os.chmod
+    original = storage.os.fchmod
+    denied_info = paths[0].stat()
 
-    def denied(path, mode, **kwargs):
-        if Path(path) == paths[0]:
+    def denied(fd, mode):
+        if os.path.samestat(os.fstat(fd), denied_info):
             raise PermissionError("single chmod denied")
-        return original(path, mode, **kwargs)
+        return original(fd, mode)
 
     with monkeypatch.context() as patch:
-        patch.setattr(storage.os, "chmod", denied)
+        patch.setattr(storage.os, "fchmod", denied)
         result = storage.tighten_memory_archive_permissions(root)
     assert result["failed_count"] == 1
     assert result["failure_codes"] == {"permission_denied": 1}
@@ -173,6 +174,7 @@ def test_streaming_walk_never_follows_file_directory_or_root_symlinks(tmp_path):
 def test_scandir_is_lazy_and_closed_on_success_or_interrupted_commit(tmp_path, monkeypatch, abort):
     root, paths = _archive(tmp_path, files=8)
     processed, closed = set(), []
+    file_ids = {path.stat().st_ino for path in paths}
     original_scan, original_tighten = storage.os.scandir, storage._tighten_entry
 
     @contextmanager
@@ -183,18 +185,19 @@ def test_scandir_is_lazy_and_closed_on_success_or_interrupted_commit(tmp_path, m
                 for entry in entries:
                     if previous is not None:
                         assert previous in processed, "不得先物化整个目录再处理首项"
-                    previous = Path(entry.path)
+                    previous = entry.inode()
                     yield entry
             try:
                 yield stream()
             finally:
-                closed.append(directory)
+                closed.append(os.fstat(directory).st_ino)
 
-    def tighten(path, *args, **kwargs):
-        if abort and path in paths:
+    def tighten(fd, *args, **kwargs):
+        identity = os.fstat(fd).st_ino
+        if abort and identity in file_ids:
             raise RuntimeError("commit interrupted")
-        result = original_tighten(path, *args, **kwargs)
-        processed.add(path)
+        result = original_tighten(fd, *args, **kwargs)
+        processed.add(identity)
         return result
 
     monkeypatch.setattr(storage.os, "scandir", scan)
@@ -205,7 +208,7 @@ def test_scandir_is_lazy_and_closed_on_success_or_interrupted_commit(tmp_path, m
         assert not _marker(root).exists()
     else:
         assert storage.tighten_memory_archive_permissions(root) == _counts(files=8, directories=1)
-    assert closed == [root]
+    assert closed == [root.stat().st_ino]
 
 
 def test_marker_write_failure_is_nonfatal_and_does_not_skip_next_walk(tmp_path, monkeypatch):

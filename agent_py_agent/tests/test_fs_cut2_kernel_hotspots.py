@@ -535,6 +535,42 @@ def test_archive_walk_scans_by_descriptor_and_counts_refused_directory(tmp_path,
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode tightening")
+def test_archive_fd_failure_preserves_commit_scope_and_allows_retry(tmp_path, monkeypatch):
+    root = tmp_path / "memory_archive"
+    root.mkdir(mode=0o700)
+    leaf = root / "event.json"
+    leaf.write_text("{}")
+    leaf.chmod(0o644)
+    marker = tmp_path / ".memory_archive.permissions-verified.json"
+    held = []
+    refused = []
+
+    def transition(operation):
+        assert not held
+        held.append(operation)
+        try:
+            return operation()
+        finally:
+            held.pop()
+
+    def deny(fd, mode):
+        assert held and mode == 0o600 and os.path.samestat(os.fstat(fd), leaf.stat())
+        refused.append(fd)
+        raise PermissionError("mock file permission error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", deny)
+        result = archive_storage.tighten_memory_archive_permissions(root, commit_transition=transition)
+    assert result["failure_codes"] == {"permission_denied": 1} and not marker.exists()
+    assert len(refused) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(refused[0])
+    assert closed.value.errno == errno.EBADF
+    result = archive_storage.tighten_memory_archive_permissions(root, commit_transition=transition)
+    assert result["tightened_files"] == 1 and marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode tightening")
 def test_item2c_memory_archive_tighten_tree_uses_direntry_stat(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

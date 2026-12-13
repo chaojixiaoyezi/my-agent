@@ -92,14 +92,15 @@ def test_archive_permission_failures_have_stable_counts_and_codes(tmp_path, monk
     protected = archive / "protected.txt"
     protected.write_text("body", encoding="utf-8")
     os.chmod(protected, 0o644)
-    original_chmod = storage.os.chmod
+    protected_info = protected.stat()
+    original_fchmod = storage.os.fchmod
 
-    def fail_one(path, mode, *, follow_symlinks=True):
-        if Path(path) == protected:
+    def fail_one(fd, mode):
+        if os.path.samestat(os.fstat(fd), protected_info):
             raise PermissionError("injected permission denial")
-        return original_chmod(path, mode, follow_symlinks=follow_symlinks)
+        return original_fchmod(fd, mode)
 
-    monkeypatch.setattr(storage.os, "chmod", fail_one)
+    monkeypatch.setattr(storage.os, "fchmod", fail_one)
 
     result = tighten_memory_archive_permissions(archive)
 
