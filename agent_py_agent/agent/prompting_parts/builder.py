@@ -15,6 +15,7 @@ from __future__ import annotations
 - 已经有工具记录时，最后放工具记录和继续指令，让模型从最新工具结果往下走
 """
 
+import hashlib
 import re
 import threading
 from collections import Counter, OrderedDict
@@ -220,6 +221,7 @@ class PromptBuilder:
         self.root = root
         self.home_paths = home_paths
         self.persona_repository = persona_repository
+        self._persona_projection = None
         if (
             self.persona_repository is None
             and home_paths is not None
@@ -443,7 +445,7 @@ class PromptBuilder:
         if (not self.home_paths and self.persona_repository is None) or not bool(getattr(self.config, "home_context_enabled", True)):
             return []
         del user_prompt
-        return _persona_home_context_chunks(self.home_paths, self.persona_repository)
+        return _persona_home_context_chunks(self.home_paths, self.persona_repository, builder=self)
 
     # LLM: 冻结单轮时间与工作区结构化事实，facts_only模式仅保留路径与时间事实，不附通用工作提示。
     # 函数用途: 生成单轮模型调用使用的工作区上下文快照文本。
@@ -1128,7 +1130,7 @@ def _is_isolated_scope(value: object) -> bool:
 # 函数用途: 返回当前 owner 的 SOUL、USER、AGENTS 分层上下文。
 def _persona_home_context_chunks(
     home_paths: Any,
-    persona_repository: PersonaRepository | None = None,
+    persona_repository: PersonaRepository | None = None, *, builder: PromptBuilder | None = None,
 ) -> list[str]:
     repository = persona_repository
     if repository is None and home_paths is not None:
@@ -1136,17 +1138,17 @@ def _persona_home_context_chunks(
             repository = PersonaRepository.from_home_paths(home_paths)
         except PersonaRepositoryError:
             repository = None
-    return _persona_context_chunks(repository)
+    return _persona_context_chunks(repository, builder=builder)
 
 
 # LLM: 无线程现读与冻结使用同一renderer；消费前按本次metadata复核来源权限，共享整次网络期限。
 # 函数用途: 返回现读人格；渲染后撤权只移除AGENTS，不能泄漏正文，也不删除其他人格。
-def _persona_context_chunks(repository: PersonaRepository | None) -> list[str]:
+def _persona_context_chunks(repository: PersonaRepository | None, *, builder: PromptBuilder | None = None) -> list[str]:
     from ..capability.agents_source_network import source_request_budget
     if repository is None:
         return []
     with source_request_budget():
-        rendered = _render_persona_sections(repository.snapshot())
+        rendered = _owner_persona_projection(builder, repository, None)
         sections = rendered.sections
         if repository.agents_source is None:
             return [value for value in sections.values() if value]
@@ -1169,8 +1171,31 @@ def _thread_persona_context(builder: PromptBuilder, request: PromptBuildRequest,
     # LLM: 先读失效代次再渲染（2905）：清理迁移在两步之间推进代次时，冻结写入会在锁内核对里
     #   被拒，旧渲染不会写回快照；代次读取必须发生在渲染之前，不能事后补读。
     epoch = _read_persona_epoch(repository.owner_home)
-    rendered = _render_persona_sections(repository.snapshot(), epoch)
+    rendered = _owner_persona_projection(builder, repository, epoch)
     return freeze_thread_persona(repository.owner_home, scope, rendered, source_repository=repository.agents_source)
+
+
+def _owner_persona_projection(builder, repository, epoch):
+    """Reuse only pure formatting. Always re-read stamps, source permissions and thread barriers."""
+    snapshots = repository.snapshot()
+    if builder is None or repository is not builder.persona_repository or not isinstance(repository, PersonaRepository):
+        return _render_persona_sections(snapshots, epoch)
+    # Also stamp the bounded text: a changed rendering limit need not change the raw file hash.
+    stamp = (repository.owner_home, epoch, tuple(
+        (target, doc.diagnostic, hashlib.sha256(doc.content.encode("utf-8")).digest())
+        for target, doc in snapshots.items()
+    ))
+    cached = builder._persona_projection
+    if cached is not None and cached[0] == stamp:
+        previous = cached[1]
+        return replace(previous, sections=previous.sections.copy(),
+                       agents_source_metadata=getattr(snapshots.get("agents"), "agents_source_metadata", None))
+    rendered = _render_persona_sections(snapshots, epoch)
+    if sum(map(len, rendered.sections.values())) <= 64 * 1024:
+        builder._persona_projection = stamp, replace(rendered, sections=rendered.sections.copy(), agents_source_metadata=None)
+    else:
+        builder._persona_projection = None
+    return rendered
 
 
 # LLM: 展示顺序/清洗/截断与旧提示逐字一致；同次diagnostic.truncated给出不完整target，不解析诊断文案。

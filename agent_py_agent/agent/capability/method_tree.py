@@ -277,7 +277,12 @@ def render_method_catalog(
     bytes_per_token=4,
     pinned_skill_ids=(),
 ):
-    tree = build_method_tree(descriptors)
+    return render_method_tree(build_method_tree(descriptors), skill_usage_instructions=skill_usage_instructions,
+                              skill_header=skill_header, bytes_per_token=bytes_per_token, pinned_skill_ids=pinned_skill_ids)
+
+
+def render_method_tree(tree, *, skill_usage_instructions, skill_header, bytes_per_token, pinned_skill_ids):
+    """Render a tree already shaped from the same visible inventory."""
     header = tuple(skill_header) or ("# Available Skills",)
     texts, costs = [], []
     for level in range(6):
