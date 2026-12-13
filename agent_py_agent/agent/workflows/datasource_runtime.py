@@ -39,8 +39,10 @@ def bind_script_execution_record(owner_home, script_id, workspace_root, record):
 # 函数用途: 给原ScriptStore加载器取得当前执行记录。
 def script_execution_record(owner_home, script_id, workspace_root):
     current = _SCRIPT_EXECUTION_RECORD.get()
+    if current is None:
+        return None
     key = (Path(owner_home).absolute(), script_id, Path(workspace_root).resolve() if workspace_root else None)
-    return deepcopy(current[1]) if current and current[0] == key else None
+    return deepcopy(current[1]) if current[0] == key else None
 
 
 # LLM: 只有可信调用方可绑定workspace，线程/异步上下文退出即恢复；不从脚本输入或持久投影取得路径权限。
@@ -148,9 +150,9 @@ def run_bound_script(
 
 
 def sdk_preload_bootstrap():
-    """只读宿主指定的SDK包，不为Python包定位开放其父目录。"""
+    """先定位只读包与凭据客户端；工作上下文类型留到脚本实际 import 时初始化。"""
     return ('import runpy,sys,importlib.util as u;'
         'p=sys.argv.pop(1)+"/agent_py_agent";'
         's=u.spec_from_file_location("agent_py_agent",p+"/__init__.py",submodule_search_locations=[p]);'
         'm=u.module_from_spec(s);sys.modules["agent_py_agent"]=m;s.loader.exec_module(m);'
-        'import agent_py_agent.agent.workflows.runtime_sdk;')
+        'import agent_py_agent.agent.workflows,agent_py_agent.runtime_sdk;')

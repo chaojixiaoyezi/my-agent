@@ -1836,11 +1836,12 @@ class ScriptsTool(BaseTool):
 
         script_id = params["script_id"]
         if action == "run":
+            # 本次新建的 Store 已从宿主账本取得工作区。读取、冻结和运行使用同一目录；
+            # 另注入的 Store 不作授权来源，沙箱与网络策略仍从本次独立的运行快照获取。
+            workspace_root = store.workspace_root if self.store is None else self._workspace_root()
             base_runner = self.runner
             if base_runner is None and self.runner_options_provider is not None:
-                base_runner = ScriptRunner(
-                    self.owner_home, workspace_root=self._workspace_root(), **self.runner_options_provider()
-                )
+                base_runner = ScriptRunner(self.owner_home, workspace_root=workspace_root, **self.runner_options_provider())
             cred_use = getattr(context, "credential_use", None) if context is not None else None
             if self.pre_script_authority is not None and cred_use is not None:
                 cred_use.pre_script_authority = self.pre_script_authority
@@ -1857,7 +1858,7 @@ class ScriptsTool(BaseTool):
                 run_id=run_id,
                 store=store,
                 runner=base_runner,
-                workspace_root=self._workspace_root(),
+                workspace_root=workspace_root,
                 authority_check=auth_check,
                 explicit_credential_ref=params.get("credential_ref"),
                 offline_test=params.get("test_mode") == "offline",

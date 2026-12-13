@@ -727,15 +727,20 @@ class _AssetStore:
 
     # LLM: Owner原锁下先恢复；只读全局不能恢复写，遇未提交事务明确失败交管理员处理；ID匹配和严格JSON保持。
     # 函数用途: 按来源安全读取权威元数据，不将全局读取变成隐式修复。
-    def _read(self, asset_id):
+    def _metadata_text(self, asset_id):
         if self._read_only:
             if self._text(asset_id, TRANSACTION_FILE) is not None:
                 raise ValueError('全局资产事务未提交，请管理员恢复')
         else:
             self._recover(asset_id)
-        text = self._text(asset_id, self.filename)
-        if text is None:
-            return None
+        return self._text(asset_id, self.filename)
+
+    def _read(self, asset_id):
+        text = self._metadata_text(asset_id)
+        return self._decode_metadata(asset_id, text) if text is not None else None
+
+    @staticmethod
+    def _decode_metadata(asset_id, text):
         payload = json.loads(text)
         if not isinstance(payload, dict) or payload.get("id") != asset_id:
             raise ValueError("资产元数据ID与目录不匹配")

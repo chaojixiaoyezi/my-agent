@@ -66,6 +66,7 @@ from ..path_access_policy import (
     owner_home_containing,
     persona_process_protected_paths,
     persona_sandbox_root,
+    resolve_protection_paths,
 )
 from ..tooling.sandbox import (
     HIDDEN_FILE_MASK_SOURCE,
@@ -666,6 +667,12 @@ def _cached_macos_profile(key: tuple, rules: tuple[str, ...]) -> str:
     return "\n".join(rules)
 
 
+def _custom_or_aliased(paths, declared):
+    selected = tuple(path for path in paths if path in declared)
+    actual = iter(resolve_protection_paths(selected))
+    return tuple(path for path in paths if path not in declared or next(actual) != path)
+
+
 # LLM: 生成前和返回前核验人格/任意本地来源，异常或保护集合变化失败关闭；默认名称通配，自定义来源保留精确路径和祖先。
 #   只复用最终字符串；符号链接、来源配置、显式保护与所有spec边界的当前投影均参与cache输入。
 # 函数用途: 生成生产完整Seatbelt配置，不让规则数量随普通owner数量线性增长。
@@ -698,8 +705,8 @@ def build_macos_sandbox_profile(spec: AttemptSandboxSpec) -> str:
     if agent is not None and not spec.full_access and spec.protected_write_patterns:
         declared = set(host_readonly_paths(agent, root))
         declared_hidden = set(host_managed_store_dirs(agent, root))
-        readonly = tuple(path for path in readonly if path not in declared or path.resolve(strict=False) != path)
-        hidden = tuple(path for path in spec.hidden_paths if path not in declared_hidden or path.resolve(strict=False) != path)
+        readonly = _custom_or_aliased(readonly, declared)
+        hidden = _custom_or_aliased(spec.hidden_paths, declared_hidden)
         spec = replace(spec, hidden_paths=hidden)
         persona_rules.extend(_pattern_write_denies(macos_readonly_patterns(agent, root)))
     write_denies = [*_readonly_path_denies((*readonly, *readonly_aliases)), *_readonly_path_denies(paths), *persona_rules]
@@ -1354,9 +1361,10 @@ def _ancestor_write_denies(spec: AttemptSandboxSpec, *, persona_paths: tuple[Pat
     persona = [root] if root is not None else []
     if root is not None:
         protected.extend(persona_paths if persona_paths is not None else _sandbox_persona_paths(root, all_owners=spec.full_access))
-    ancestors = {parent for path in (*protected, *persona) for parent in Path(path).resolve(strict=False).parents}
+    resolved = resolve_protection_paths(tuple(Path(path) for path in (*protected, *persona)))
+    ancestors = {parent for path in resolved for parent in path.parents}
     ancestors.update(Path(path).resolve(strict=False) for path in persona)
-    ancestors.update(Path(path).resolve(strict=False) for path in protected if Path(path).is_dir())
+    ancestors.update(resolve_protection_paths(tuple(Path(path) for path in protected if Path(path).is_dir())))
     if not ancestors:
         return []
     literals = sorted(_seatbelt_string_literal(str(path)) for path in ancestors)

@@ -239,6 +239,12 @@ _REDACTION_FRAME = ContextVar('redaction_frame', default=(0, frozenset(), None))
 _MAX_REDACTION_LEVEL_COUNT = 64
 
 
+def has_contextual_redaction() -> bool:
+    """仅暴露是否需逐次净化；不把任何动态值或索引带进调用方缓存。"""
+    return bool(_CONFIGURED_SECRET_VALUES.get() or _CONFIGURED_CREDENTIAL_VALUES.get()
+                or _RECORD_LOG_PREFIXES.get() or _REDACTION_FRAME.get()[0])
+
+
 def _container_kind(value: object) -> type | None:
     kind = type(value)
     if kind is dict or kind is list or kind is tuple:
