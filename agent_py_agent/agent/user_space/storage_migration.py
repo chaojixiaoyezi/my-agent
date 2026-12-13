@@ -1265,6 +1265,53 @@ def _owner_facts(owner_root: Path, checkpoint: dict) -> dict:
     return facts
 
 
+def watch_archive_sources(owner, proof):
+    """同一轮四个域的输入与持久续点都须保持不变，不能把并发出版的另一代当成本轮结果。"""
+    for group in (*DOMAIN_SOURCES.values(), STORE_SNAPSHOT_SOURCES,
+                  (RETENTION_POLICY_PARTS, MANIFEST_PARTS, CHECKPOINT_PARTS)):
+        for parts in group:
+            proof.watch(owner.joinpath(*parts))
+
+
+def archive_settled(owner, proof):
+    """四个 complete 还不等于收尾：恢复旧正文、页回收、原像、待删意图都有独立续点。"""
+    checkpoint, identity = _load_checkpoint(owner)
+    if identity is None or checkpoint.get("unlink"):
+        return False
+    facts = checkpoint.get("facts") or {}
+    manifest = _file_identity(manifest_path(owner))
+    if manifest is None or facts.get("manifest") != list(manifest):
+        return False
+    if not facts.get("store_snapshot") and _store_present(owner):
+        return False
+    for domain in DOMAIN_ORDER:
+        record = (facts.get("domains") or {}).get(domain) or {}
+        saved = (checkpoint.get("domains") or {}).get(domain) or {}
+        if (not _covered(record) or record.get("error") or saved.get("staged")
+                or _durable_baseline(saved.get("caught_up", record.get("caught_up"))) is None):
+            return False
+        if domain != "runtime":
+            continue
+        scan = saved.get("missing_scan") or {}
+        if (not scan.get("done") or scan.get("rev") != facts.get("revision")
+                or scan.get("manifest") != facts.get("manifest")
+                or saved.get("legacy_missing_blobs") or record.get("missing_blobs")):
+            return False
+        floor = record.get("retire_from")
+        if floor is not None:
+            policy = _retention_policy(owner)
+            if policy and not policy.legal_hold and policy.maintenance_enabled and int(policy.audit_days) > 0:
+                due = floor + int(policy.audit_days) * _seal_day_seconds()
+                memo = checkpoint.get("retire") or {}
+                basis = _file_identity(owner.joinpath(*RETENTION_POLICY_PARTS))
+                if basis is not None and memo.get("policy") == list(basis):
+                    due = max(due, memo.get("next_check", due))
+                if due <= time.time():
+                    return False
+                proof.expires(due)
+    return True
+
+
 # LLM: 暂存块以它所基于的清单发布序号与本域已发布的代次、续点为准：本域每次进度发布都整块消费暂存（封存全部打开段）并把序号
 #   加一，序号对不上即已发布；代次或续点对不上说明别的写者（如回退期间的 78aee35b1，它不读检查点、也不动发布序号）推进过本域，
 #   暂存的区间可能已被它封存：暂存块作废、其打开段删掉，从清单续点继续，不重封。

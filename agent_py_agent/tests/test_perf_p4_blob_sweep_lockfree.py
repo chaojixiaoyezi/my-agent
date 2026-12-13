@@ -38,6 +38,7 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     _result_payload,
     execute_tool_operation,
 )
+from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -214,11 +215,13 @@ def test_maintain_runtime_history_lane_blob_sweep_is_nonblocking_for_writers(tmp
     assert not target.exists()
 
 
-@pytest.mark.parametrize("owner_parts", [("local", "main"), ("feishu", "ou_retention")])
-def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_path, monkeypatch, owner_parts):
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_retention")],
+                         ids=["local", "feishu"])
+def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_path, monkeypatch, identity):
     from agent_py_agent.agent.settings.defaults import DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS
 
-    home = home_paths(tmp_path.joinpath("owners", *owner_parts))
+    home = home_paths_with_owner(home_paths(tmp_path), resolve_owner_home(tmp_path, identity))
+    assert home.owner_provider == identity.provider
     home.owner_home_dir.mkdir(parents=True)
     home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()), encoding="utf-8")
     repo = RuntimeRepository(home.owner_home_dir / "runtime.db")
@@ -231,6 +234,17 @@ def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_p
     config_path.write_text(f"{config_key}: '14'\n", encoding="utf-8")
     config = load_config(config_path)
     observed = []
+    # 外层没有 deadline，追赶仍有独立的 75ms 封顶。只控制本例的预算时钟和前台余量。
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed, time=time.time, sleep=advance)
+    monkeypatch.setattr(storage_lanes, "time", clock)
+    monkeypatch.setattr(hr, "time", clock)
+    monkeypatch.setattr(hr, "foreground_memory_headroom_low", lambda: False)
 
     def sweep(conn, owner_home, *, cursor, max_files, now, **options):
         assert not conn.in_transaction
@@ -276,6 +290,19 @@ def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_p
     assert observed[4:] == [(4, default), (5, default)]
     hr.maintain_runtime_history_lane(replace(request, config=None))
     assert observed[6:] == [(6, {}), (7, {})]
+
+    def expire_after_first(*args, **kwargs):
+        result = sweep(*args, **kwargs)
+        advance(storage_lanes.STORAGE_LANE_SLICE_MS / 1000)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hr, "sweep_tool_result_blobs", expire_after_first)
+        expired = hr.maintain_runtime_history_lane(replace(request, config=None), report_pacing=True)
+    assert not expired["complete"] and expired["catchup_rounds"] == 0 and not expired["paused_for_headroom"]
+    assert expired["cursor"]["tool_result_blobs"] == 9 and observed[8:] == [(8, {})]
+    resumed = hr.maintain_runtime_history_lane(replace(request, config=None, cursor=expired["cursor"]))
+    assert resumed["cursor"]["tool_result_blobs"] == 10 and observed[9:] == [(9, {})]
 
 
 @pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sweep")],

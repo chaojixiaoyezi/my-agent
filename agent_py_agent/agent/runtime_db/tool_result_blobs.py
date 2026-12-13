@@ -807,10 +807,35 @@ def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline, active_s
     return successor
 
 
+def _confirm_shard_root(scan, home, deadline, scanned, *, resumed):
+    # 首件合包可能在续页才创建 .locks。先核对页间的根代次，再核对从第 0 片至今
+    # 访问过的每个分片（含不存在的）。来源变更、前缀缺失或预算不足都不前移根代次。
+    root = os.fspath(home.joinpath(*ROOT))
+    before = scan.stamps.get(root)
+    prefix = scan.sweep.sources if resumed else {}
+    if resumed and (not scan.sweep.valid or prefix.get(root) != before):
+        return
+    try:
+        current = scan._stamp(root)
+        if not before or not current or current == before or before[:2] != current[:2]:
+            return
+        if not stat.S_ISDIR(home.joinpath(*ROOT, ".locks").lstat().st_mode):
+            return
+        for shard in range(scanned):
+            path = os.path.join(root, f"{shard:02x}")
+            if time.monotonic() >= deadline or scan.stamps.get(path, prefix.get(path)) != scan._stamp(path):
+                return
+        if resumed:
+            prefix[root] = current
+        scan.stamps[root] = current
+    except OSError:
+        scan.overflow = True
+
+
 def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = MAX_BYTES,
                                           unlink_grace_seconds: float = 7 * 86400, now: float | None = None,
-                                          allow_unlink: bool = True,
+                                          allow_unlink: bool = True, idle_sweep=None,
                                           unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None) -> dict:
     home = Path(owner_home)
     now = time.time() if now is None else float(now)
@@ -827,10 +852,10 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
         return {**facts, "complete": True}
     if max_entries <= 0 or max_ms <= 0:
         return facts
-    scan = IdleStorageScan(home.joinpath(*SEGMENTS, "index.sqlite3"), unlink_grace_seconds, allow_unlink)
+    scan = IdleStorageScan(home.joinpath(*SEGMENTS, "index.sqlite3"), unlink_grace_seconds, allow_unlink,
+                           sweep=idle_sweep)
     if scan.unchanged(now):
         return {**facts, "complete": True}
-    scan.watch(home.joinpath(*ROOT))
     try:
         with locked_private_directory(home, relative_parts=SEGMENTS, lock_name="migration.lock", wait_check=check):
             with segment_lock(home, check), _index(home, write=True, deadline=deadline) as db:
@@ -842,6 +867,12 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                         db.execute("INSERT INTO migration VALUES(1,0,'{}',?) ON CONFLICT(id) DO UPDATE "
                                    "SET grace=excluded.grace", (unlink_grace_seconds,))
                         _refresh_index_busy_timeout(db, deadline)
+            scan.watch(home.joinpath(*ROOT))
+            # 只接受本页首次打开分片锁带来的目录变化，不为已有锁目录的普通写入放宽判定。
+            try:
+                first_lock = idle_sweep is not None and scan._stamp(home.joinpath(*ROOT, ".locks")) is None
+            except OSError:
+                first_lock = False
             start = (row[0], row[1]) if row else (0, "{}")
             shard, cursor = start[0], json.loads(start[1])
             scan.valid &= start == (0, "{}")
@@ -883,12 +914,23 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                     with db:
                         db.execute("UPDATE migration SET shard=?,cursor=? WHERE id=1", saved)
                         _refresh_index_busy_timeout(db, deadline)
-                elif scan.valid and facts["complete"] and not (facts["packed"] or facts["skipped"] or facts["unlinked"]):
+                settled = not (facts["skipped"] or facts["unlinked"] or facts.get("deferred_reason"))
+                reusable = scan.valid and saved == start and not facts["packed"]
+                due_at = None
+                if facts["complete"] and settled and (idle_sweep is not None or reusable):
                     # legacy_at 不晚于有效删除基准，提前复查也不能越过删除门。
                     _refresh_index_busy_timeout(db, deadline)
                     first = db.execute("SELECT legacy_at FROM blobs WHERE legacy_at IS NOT NULL "
                                        "ORDER BY legacy_at,sha256 LIMIT 1").fetchone()
-                    scan.remember(first[0] + unlink_grace_seconds if first else math.inf)
+                    due_at = first[0] + unlink_grace_seconds if first and allow_unlink else None
+                    if reusable:
+                        scan.remember(due_at if due_at is not None else math.inf)
+                if idle_sweep is not None and settled:
+                    if facts["packed"] and first_lock:
+                        scanned = 256 if facts["complete"] else min(256, shard + bool(cursor))
+                        _confirm_shard_root(scan, home, deadline, scanned, resumed=start != (0, "{}"))
+                    idle_sweep.page(scan, None if start == (0, "{}") else start,
+                                    None if facts["complete"] else saved, due_at)
     except TimeoutError:
         facts.update(complete=False, deferred_reason="budget_exhausted")
     except _ERRORS as exc:

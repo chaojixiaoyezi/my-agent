@@ -3450,6 +3450,7 @@ class _GatewayStorageMigrationController:
     """READY 后在同一车道推进 owner 归档、老文件合包及 Gateway 自身终态。"""
 
     def __init__(self, context: GatewayRunContext) -> None:
+        from ..agent.user_space.storage_lane_proof import StorageLaneProofs
         from ..agent.user_space.storage_migration import storage_migration_slice_budget
 
         agent = _gateway_agent_from_context(context)
@@ -3491,6 +3492,32 @@ class _GatewayStorageMigrationController:
         self._select_turn = 0
         self._incomplete = False
         self._advanced = False
+        self._proofs = StorageLaneProofs("migration")
+        self._proof = None
+        self._domains = set()
+        self._legacy_sweeps = OrderedDict()
+        self._archive_prefixes = OrderedDict()
+
+    def _policy(self, pack_ready):
+        from ..agent.runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
+        from ..agent.settings.live_switches import refresh_live_switches
+        from ..agent.user_space.storage_migration import (
+            CHECKPOINT_SCHEMA,
+            DOMAIN_ORDER,
+            MANIFEST_SCHEMA,
+        )
+
+        config = self._agent.config
+        if pack_ready:
+            try:
+                refresh_live_switches(config)
+            except Exception:
+                # 热配置异常由原合包入口报告。本轮不得签收，也不能卡住其他域的归档。
+                return None
+        return (RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION, MANIFEST_SCHEMA, CHECKPOINT_SCHEMA, DOMAIN_ORDER,
+                self._period_key(), self._budget["max_bytes"], self._budget["cold_segment_period"],
+                self._budget["cold_segment_max_bytes"], pack_ready,
+                getattr(config, "legacy_segment_unlink_grace_days", None) if pack_ready else None)
 
     def run(self, stop_event: threading.Event) -> None:
         while self._ready_event is not None and not self._ready_event.is_set():
@@ -3543,7 +3570,9 @@ class _GatewayStorageMigrationController:
     def tick(self) -> bool:
         from ..agent.user_space.storage_migration import (
             DOMAIN_ORDER,
+            archive_settled,
             run_storage_migration_slice,
+            watch_archive_sources,
         )
 
         self._pack_pause = 0.0
@@ -3581,6 +3610,20 @@ class _GatewayStorageMigrationController:
             return self._finish_owner()
 
         archive_turns = len(DOMAIN_ORDER)
+        if self._proof is None:
+            policy = self._policy(pack_ready)
+            self._proof = self._proofs.begin(self._owner, policy)
+            if self._proof is None:
+                self._quiet_slot = True
+                return self._finish_owner()
+            watch_archive_sources(self._owner, self._proof)
+            prefix = self._archive_prefixes.get(self._owner)
+            if pack_ready and policy is not None and prefix and self._proof.resume(prefix):
+                # 合包因分页续作；只有同一 owner、同一代来源及未过期的四域才可跳过前缀。
+                self._owner_slot = archive_turns
+                self._domains.update(DOMAIN_ORDER)
+            else:
+                self._archive_prefixes.pop(self._owner, None)
         if self._owner_slot < archive_turns:
             wall, cpu = time.monotonic(), _thread_time()
             try:
@@ -3602,20 +3645,44 @@ class _GatewayStorageMigrationController:
                 self._quiet_slot = (receipt.get("complete") is True and not (
                     receipt.get("yielded") or receipt.get("error") or receipt.get("reason")))
                 self._incomplete |= not self._quiet_slot
+                if self._quiet_slot and receipt.get("domain") in DOMAIN_ORDER:
+                    self._domains.add(receipt["domain"])
+            if len(self._domains) == archive_turns:
+                try:
+                    if not archive_settled(self._owner, self._proof):
+                        self._incomplete = True
+                    elif pack_ready and self._proof.valid:
+                        self._archive_prefixes[self._owner] = self._proof.prefix()
+                        if len(self._archive_prefixes) > 128:
+                            self._archive_prefixes.popitem(last=False)
+                except (OSError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+                    self._incomplete = True
+                    _print_gateway_loop_error("gateway_storage_migration.proof", "storage-migration", exc)
         elif pack_ready:
             kind = _OWNER_LEGACY_PACK_KINDS[self._owner_slot - archive_turns]
             directory, source = _legacy_owner_pack_target(kind, self._owner)
             if self._pack_source_present(directory):
                 self._pack_slice(kind, source)
-                self._incomplete |= not self._quiet_slot
+                self._incomplete |= not self._legacy_settled
+            else:
+                self._proof.watch(directory)
+                # 若目录恰在存在性检查后到达，此轮没走过合包入口，不得把它签成已处理。
+                if self._proof.sources.get(directory.relative_to(self._owner).as_posix()) is not None:
+                    self._incomplete = True
 
         self._owner_yielded = False
         self._owner_slot += 1
         if self._owner_slot >= archive_turns + (len(_OWNER_LEGACY_PACK_KINDS) if pack_ready else 0):
+            if not (self._advanced or self._incomplete) and len(self._domains) == archive_turns:
+                self._incomplete = not self._proofs.finish(self._proof, self._policy(pack_ready))
             return self._finish_owner()
         return True
 
     def _finish_owner(self) -> bool:
+        if not (self._advanced or self._incomplete):
+            self._archive_prefixes.pop(self._owner, None)
+        self._proof = None
+        self._domains.clear()
         if not self._steady:
             self._visited += 1
         self._backlog.pop(self._owner, None)
@@ -3654,6 +3721,11 @@ class _GatewayStorageMigrationController:
             page = discover_owner_home_page(self.owners_dir, limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT,
                                             after_cursor=self._audit_cursor)
             self._audit_cursor = page.next_cursor
+            for _ in range(_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT):
+                due = self._proofs.take_due()
+                if due is None:
+                    break
+                self._audit[due] = None
             # 空的准备页不能当成已完成。保留续点，下一次只再推进一页。
             preparing = not page.targets and page.next_cursor is not None
             if self._base_home is not None and self._audit_base_due and not preparing:
@@ -3756,11 +3828,13 @@ class _GatewayStorageMigrationController:
         )
 
         # 合包入口可能在单个对象内持有共享索引锁和同步写文件，因此只在安静窗口进入。
+        self._legacy_settled = False
         still_idle = idle_foreground_window()
         if still_idle is None:
             return None
         wall, cpu = time.monotonic(), _thread_time()
         receipt = None
+        sweep = None
         try:
             config = self._agent.config
             refresh_live_switches(config)
@@ -3777,6 +3851,13 @@ class _GatewayStorageMigrationController:
                 # Compact 入口拿的是同一 owner 的 compact 子目录，工具结果入口直接拿 owner 根。
                 owner_root = source.parent if kind == "compact_evidence" else source
                 options["allow_unlink"] = legacy_segment_owner_allows_unlink(owner_root)
+                if self._proof is not None and self._domains and not self._advanced:
+                    from ..agent.user_space.storage_lane_proof import LegacySweep
+
+                    # 只保留续页前缀。遇到忙、错误、崩溃或容量淘汰，从域游标继续但不能签收缺前缀的那轮。
+                    sweep_key = (owner_root, kind, self._proof.version)
+                    sweep = self._legacy_sweeps.pop(sweep_key, None) or LegacySweep(owner_root)
+                    options["idle_sweep"] = sweep
             elif kind == "gateway_terminal":
                 owner_root = self._host_pack_owner_root(source)
                 options["allow_unlink"] = owner_root is not None and legacy_segment_owner_allows_unlink(owner_root)
@@ -3829,7 +3910,19 @@ class _GatewayStorageMigrationController:
         self._quiet_slot = receipt.get("complete") is True and not (
             packed_or_unlinked or errors or failure or receipt.get("deferred_reason") or receipt.get("skipped"))
         if kind in _OWNER_LEGACY_PACK_KINDS:
-            self._advanced |= packed_or_unlinked
+            clean = not (errors or failure or receipt.get("deferred_reason") or receipt.get("skipped"))
+            # 完整发现后仅剩冷静期，不应当成积压立即重跑四个域；实际推进仍按原 CPU 预算还债。
+            self._legacy_settled = self._quiet_slot or (
+                clean and receipt.get("complete") is True and sweep is not None and sweep.valid
+                and sweep.cursor is None and not receipt.get("unlinked"))
+            self._advanced |= packed_or_unlinked and not self._legacy_settled
+            if sweep is not None:
+                if self._legacy_settled:
+                    sweep.seal(self._proof)
+                elif clean and not receipt.get("unlinked") and sweep.valid and sweep.cursor is not None:
+                    self._legacy_sweeps[sweep_key] = sweep
+                    if len(self._legacy_sweeps) > 128:
+                        self._legacy_sweeps.popitem(last=False)
         self._pass_progress |= packed_or_unlinked
         return receipt.get("complete") is False and (packed_or_unlinked or partial_scan)
 

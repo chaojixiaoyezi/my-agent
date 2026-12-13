@@ -957,9 +957,10 @@ class ActiveOwnerRegistry:
         # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
         self._activity_at: dict[tuple, float] = {}
         self._planner_activity = OrderedDict()
-        # 两条低频维护车道各自消费真实活动提示，不复制整张登记表。丢失只延至原磁盘轮转。
+        # 低频维护车道各自消费真实活动提示，不复制整张登记表。丢失只延至原磁盘轮转。
         self._view_activity = OrderedDict()
         self._migration_activity = OrderedDict()
+        self._upgrade_activity = OrderedDict()
         # Independent coalescing reader: planner, orphan and curator never steal each other's activity.
         self._curator_due = KeyedHeap()
         self._curator_seq = 0
@@ -1191,14 +1192,14 @@ class ActiveOwnerRegistry:
             return arrivals, gone, checks
 
     def _note_maintenance_locked(self, key, owner):
-        for pending in (self._view_activity, self._migration_activity):
+        for pending in (self._view_activity, self._migration_activity, self._upgrade_activity):
             pending[key] = owner
             pending.move_to_end(key)
             if len(pending) > self._max_owners:
                 pending.popitem(last=False)
 
     def note_completed_turn(self, owner):
-        """只刷新两条维护车道，不延长实例租期，不改变后台调度优先级。"""
+        """只刷新维护车道，不延长实例租期，不改变后台调度优先级。"""
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         with self._lock:
             self._note_maintenance_locked(key, owner)
@@ -1206,6 +1207,10 @@ class ActiveOwnerRegistry:
     def take_view_activity(self):
         with self._lock:
             return self._view_activity.popitem(last=False)[1] if self._view_activity else None
+
+    def take_upgrade_activity(self):
+        with self._lock:
+            return self._upgrade_activity.popitem(last=False)[1] if self._upgrade_activity else None
 
     def take_migration_activity(self):
         with self._lock:
