@@ -4010,6 +4010,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         take_main = getattr(getattr(self, "_registry", None), "take_main_activity", None)
         if take_main is not None and take_main() and order is not None:
             urgent[_BASE_SCHEDULER_KEY] = None
+        idle_audit = False
         if order is not None:
             # 连续完整一圈均已承诺空闲退避时，最早复查前无须再次枚举。
             # 不推迟任何截止点；新活动、提示、pin、在途、失败、配置变化都退回原就绪判断。
@@ -4017,15 +4018,19 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             cap = getattr(self._base_agent.config, "background_idle_owner_max_backoff_seconds", 0)
             wake = getattr(self, "_wake_event", None)
             probes = getattr(self, "_owner_signature_probes", {})
-            stamp = (revision, cap)
+            stamp = (revision, cap) if wake is not None else (revision, cap, None)
             previous, checked, earliest = getattr(self, "_idle_rotation", (None, 0, math.inf))
             if (previous != stamp or earliest <= planned_mono or leased_pools or self._inflight or urgent
-                    or self._lane_retry.has_failures() or wake is None or wake.is_set()
+                    or self._lane_retry.has_failures() or (wake is not None and wake.is_set())
                     or len(probes) < checked):
                 checked, earliest = 0, math.inf
             elif checked >= owner_count:
-                self._thread_plan_remaining = 0
-                return
+                if wake is not None:
+                    self._thread_plan_remaining = 0
+                    return
+                # 无提示不能跳过整拍。只在已证明的退避窗口内复查轮转头两个身份，
+                # 每个被选者仍读磁盘；发现变化即在本拍恢复原空槽和时限，不缩执行额度。
+                idle_audit = True
             self._idle_rotation = (stamp, 0, math.inf)
         deferred = []
         segments = candidates_planned = 0
@@ -4034,6 +4039,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         try:
             # 每拍最多按入口空槽数访问 owner，下一拍从未访问的位置继续。
             for _ in range(min(available, owner_count)):
+                if idle_audit and segments >= 2 and checked >= owner_count:
+                    break
                 if segments and time.monotonic() >= plan_deadline:
                     break
                 if order is None:
@@ -4110,6 +4117,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 for key in deferred:
                     urgent[key] = None
                 self._idle_rotation = stamp, checked, earliest
+                if idle_audit and checked >= owner_count:
+                    # 安全轮转不是待执行积压，不能使主循环按短分片自唤醒。
+                    remaining = 0
             self._thread_submit_counts = (segments, candidates_planned)
             self._thread_plan_remaining = max(0, remaining - segments) if len(self._inflight) < global_limit else 0
 
