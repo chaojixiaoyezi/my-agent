@@ -268,18 +268,35 @@ def _verify_owner_retirement(observations, kept_until):
         home = getattr(getattr(candidate.agent, "home_paths", None), "owner_home_dir", None)
         store = getattr(candidate.agent, "conversation_store", None)
         current_store = getattr(getattr(store, "storage", None), "root", None)
-        if home and owner_retirement_readiness(
+        state = owner_retirement_readiness(
             Path(home), current_store=current_store, deadline=deadline,
-        ) is OwnerRetirementState.SETTLED:
+        ) if home else None
+        if state is OwnerRetirementState.SETTLED:
             releasable.append(candidate)
             continue
-        # 常规空闲与压力逐出共用保留冷却。新活动更新 used_at 后重新复核。
+        if state is OwnerRetirementState.UNKNOWN:
+            # 取证没下结论（本拍预算用尽、证据分片未完或读错）不等于仍有工作：不进保留冷却，下一轮扫描到时接着取证。
+            continue
+        # 有工作的 owner 进保留冷却，常规空闲与压力逐出共用。新活动更新 used_at 后重新复核。
         key = (candidate.owner, candidate.used_at)
         kept_until.pop(key, None)
         kept_until[key] = time.monotonic() + OWNER_MEMORY_PRESSURE_RECHECK_SECONDS
         if len(kept_until) > 4096:
             kept_until.popitem(last=False)
     return releasable, gate, (time.monotonic() - started) * 1000
+
+
+# LLM: 退役摘除与调度器同步共用同一收尾：调度器离表时，它排着的学习/历史维护项、就绪规划游标和规划连接一并释放，
+#   否则这些进程内队列继续强引用调度器及其 owner 实例。只在后台主拍线程（规划连接的创建线程）调用，不新增锁。
+# 函数用途: 卸下一个 owner 实例的会话调度器及其进程内维护状态。
+def release_owner_scheduler(supervisor, agent_id) -> None:
+    retire = getattr(supervisor, "_retire_scheduler_batch", None)
+    if retire is not None:
+        # 主拍退场收尾：成员表、活动位、在途末车道、失败车道、维护队列、规划游标与连接一并释放。
+        retire((agent_id,))
+    else:
+        # 旧适配器只有登记映射，不持有主拍的就绪规划资源。
+        supervisor._owner_schedulers.pop(agent_id, None)
 
 
 def _detach_owner_retirement(supervisor, candidates, detached):
@@ -297,8 +314,8 @@ def _detach_owner_retirement(supervisor, candidates, detached):
         if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False):
             detached.setdefault(candidate.pool, []).append(retired)
             early += candidate.early
-            # 退场通知由主拍统一收尾，轮转表保留对应调度器直至关闭。
-            supervisor._owner_schedulers.pop(id(candidate.agent), None)
+            # 摘除即走主拍原退场收尾；随后的退场通知对同一实例只是空操作。
+            release_owner_scheduler(supervisor, id(candidate.agent))
     candidates.clear()
     return early
 

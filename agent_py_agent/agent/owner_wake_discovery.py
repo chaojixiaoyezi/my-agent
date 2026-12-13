@@ -58,6 +58,7 @@ from .common.json_io import check_io_deadline
 from .common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
+    read_text_beneath,
     write_bytes_atomic_beneath,
 )
 from .contracts.optimization_contracts import StoreSchemaNewerError
@@ -986,6 +987,7 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
     for root in store_roots:
         parts.append((f"wake_urgent:{root}", _dir_entries_signature(root / "wake_queue" / "urgent", "*.json")))
         parts.append((f"wake_normal:{root}", _dir_entries_signature(root / "wake_queue" / "normal", "*.json")))
+        parts.append((f"wake_attempts:{root}", _dir_own_signature(root / "wake_queue" / "attempts")))
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
     parts.append(("agents", _pending_subagent_signature(owner_home)))
@@ -1500,7 +1502,7 @@ def _retirement_active_link(home, link, read):
 def _retirement_conversation_present(home, root, read, now):
     if read.stamp(root, directory=True) is None:
         return False
-    for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",)):
+    for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("wake_queue", "attempts"), ("progress_policies",)):
         read.stamp(root.joinpath(*parts), directory=True)
     complete, signals, due = owner_wake_schedule(
         home, _pending_owner_id(home), root, advance=False, planner_deadline=read.deadline,
@@ -1517,7 +1519,10 @@ def _retirement_conversation_present(home, root, read, now):
                     if name.endswith(".json"):
                         if read.json_object(root, ("wake_queue", kind, name)) is None:
                             raise BlockingIOError("owner retirement wake record disappeared")
-                        return True
+                        due = _wake_backoff_due(read.json_object(root, ("wake_queue", "attempts", name)), name[:-5], now)
+                        if due is None:
+                            return True
+                        read.future_due = min(read.future_due, due)
         with closing(read.names(root / "progress_policies")) as names:
             for name in names:
                 if not name.endswith(".json"):
@@ -2476,6 +2481,7 @@ class _PlannerSchedule:
     page: dict = field(default_factory=dict)
     pending: bool = False
     due: float | None = None
+    backoff: float | None = None
 
 
 _PLANNER_SCHEDULES: OrderedDict[tuple, _PlannerSchedule] = OrderedDict()
@@ -2513,21 +2519,38 @@ def _schedule_source_stamp(home, part):
 
 
 def _schedule_evidence(home, root, parts):
-    directories = tuple(_schedule_source_stamp(home, part) for part in parts)
+    # 尝试账目录换代（新账、替换、删除）同样让快照失效；它排在来源之后，不改来源下标。
+    attempts = (*parts[0][:-1], "attempts")
+    directories = tuple(_schedule_source_stamp(home, part) for part in (*parts, attempts))
     return directories, pending_schedule_stamp(root)
 
 
-def _schedule_row(part, value, pending, due):
+def _schedule_view(pending, due, backoff, now):
+    # 尝试账退避中的唤醒到点前只给到点时刻（同进度策略），到点起按待处理信号算，不靠重建快照翻转。
+    if backoff is not None:
+        if backoff <= now:
+            return True, due
+        due = backoff if due is None else min(due, backoff)
+    return pending, due
+
+
+def _schedule_row(home, part, name, value, pending, due, backoff, now):
     if part[-1] != "progress_policies":
         signal = WakeSignal.from_dict(value)
-        return pending or signal.status == "pending", due
+        if signal.status != "pending":
+            return pending, due, backoff
+        moment = _wake_backoff_due(
+            _read_wake_attempt(home, (*part[:-1], "attempts", name)), signal.wake_signal_id, now)
+        if moment is None:
+            return True, due, backoff
+        return pending, due, moment if backoff is None else min(backoff, moment)
     policy = ProgressPolicy.from_dict(value)
     if not policy.enabled:
-        return pending, due
+        return pending, due, backoff
     moment = float(policy.next_due_at)
     if not math.isfinite(moment):
         raise ValueError("invalid progress deadline")
-    return pending, min(due, moment) if due is not None else moment
+    return pending, min(due, moment) if due is not None else moment, backoff
 
 
 def _planner_schedule(key, home, root, parts, deadline, advance):
@@ -2543,13 +2566,14 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
         if previous is not None:
             _PLANNER_SCHEDULES.move_to_end(key)
             if previous.source == len(parts):
-                return True, previous.pending, previous.due
+                return (True, *_schedule_view(previous.pending, previous.due, previous.backoff, time.time()))
     if not advance:
         # 冷发现和退役只复用热快照；缺证时各自已有带预算和游标的权威读取。
         return False, False, None
 
     memo = previous or _PlannerSchedule(stamp, now + _HISTORY_REVERIFY_SECONDS)
-    source, page, pending, due = memo.source, memo.page, memo.pending, memo.due
+    source, page, pending, due, backoff = memo.source, memo.page, memo.pending, memo.due, memo.backoff
+    wall = time.time()
     while source < len(parts) and time.monotonic() < deadline:
         part = parts[source]
         if stamp[0][source] is not None:
@@ -2568,7 +2592,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
                         if snapshot is None:
                             raise FileNotFoundError(name)
                         value = json.loads(snapshot.content.decode("utf-8"))
-                    pending, due = _schedule_row(part, value, pending, due)
+                    pending, due, backoff = _schedule_row(home, part, name, value, pending, due, backoff, wall)
             else:
                 page = {**page, "pending": []}
             if page["pending"] or not page["eof"]:
@@ -2582,11 +2606,11 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
         if not verified:
             _PLANNER_SCHEDULES.pop(key, None)
             return False, False, None
-        _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due)
+        _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due, backoff)
         _PLANNER_SCHEDULES.move_to_end(key)
         if len(_PLANNER_SCHEDULES) > min(_FACT_MAX_ENTRY_COUNT, MAX_SCHEDULE_ROOT_COUNT):
             _PLANNER_SCHEDULES.popitem(last=False)
-    return (True, pending, due) if source == len(parts) else (False, False, None)
+    return (True, *_schedule_view(pending, due, backoff, time.time())) if source == len(parts) else (False, False, None)
 
 
 def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=None, advance=True):
@@ -2606,6 +2630,46 @@ def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=No
         with _OWNER_FACT_LOCK:
             _PLANNER_SCHEDULES.pop(key, None)
         return False, False, None
+
+
+# LLM: 与唤醒车道 _wake_attempt_waits 同一判据的只读投影：尝试账在时间退避内（无环境暂停、无在途）才算未到点；
+#   没账、坏账、账与信号对不上、在途或已到点一律按现在可处理返回 None，宁可多唤醒，不丢唤醒。
+# 函数用途: 取一条待处理唤醒在尝试账里仍未到的下次可试时刻。
+def _wake_backoff_due(ledger, wake_signal_id, now) -> float | None:
+    from .conversation.wake_poison import WakePoisonState
+
+    if not isinstance(ledger, dict) or ledger.get("wake_signal_id") != wake_signal_id or ledger.get("in_flight"):
+        return None
+    try:
+        state = WakePoisonState.from_dict(ledger.get("state") or {})
+    except (TypeError, ValueError):
+        return None
+    if state.environment_pause_reason or not now < state.next_attempt_at:
+        return None
+    return state.next_attempt_at
+
+
+# 函数用途: 读唤醒队列旁的尝试账（wake_queue/attempts/<唤醒>.json）；没有或读不出返回 None，按可处理对待。
+def _read_wake_attempt(home, parts):
+    try:
+        raw = read_text_beneath(home, parts)
+        return json.loads(raw) if raw is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+# 函数用途: 发现兜底按尝试账判断这条唤醒是否仍在退避：在退避内登记到点时刻并返回 True，本轮不算待处理。
+def _wake_backoff_waits(owner_home, path, deadline_out) -> bool:
+    home = Path(owner_home)
+    try:
+        parts = path.parent.parent.joinpath("attempts", path.name).relative_to(home).parts
+    except ValueError:
+        return False
+    due = _wake_backoff_due(_read_wake_attempt(home, parts), path.stem, time.time())
+    if due is None:
+        return False
+    _add_deadline(deadline_out, due)
+    return True
 
 
 # LLM: 用同锁观察回调把正事实绑定分页游标；读取错误不伪造穷尽，不再在发现层单独聚合或淘汰正事实。
@@ -4282,7 +4346,9 @@ def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=
                 continue
         else:
             matched, complete = _recovery_source_page(
-                owner_home, directory, deadline_out, matches=lambda path: _wake_record_matches(owner_home, path),
+                owner_home, directory, deadline_out,
+                matches=lambda path: _wake_record_matches(owner_home, path)
+                and not _wake_backoff_waits(owner_home, path, deadline_out),
             )
             if matched:
                 return True
