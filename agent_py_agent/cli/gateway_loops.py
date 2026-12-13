@@ -6791,7 +6791,7 @@ class _GatewayOrphanReconciler:
             self._base_agent, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT))
         # 仅控制线程修改。一个身份至多占一个待办或在途槽，不用堆墓碑。
         self._watched: dict[OwnerWakeCursor, OwnerIdentity] = {}
-        self._ready: list[tuple[float, int, OwnerWakeCursor]] = []
+        self._ready: list[tuple[float, int, OwnerWakeCursor, bool]] = []
         self._serial = 0
         self._changed_inflight: set[OwnerWakeCursor] = set()
         self._idle_until: OrderedDict[OwnerWakeCursor, float] = OrderedDict()
@@ -6918,9 +6918,9 @@ class _GatewayOrphanReconciler:
         finally:
             self._base_next_at = max(self._base_next_at, time.monotonic() + self.interval)
 
-    def _enqueue_owner(self, key):
+    def _enqueue_owner(self, key, *, probe=False):
         self._serial += 1
-        heapq.heappush(self._ready, (self._owner_next_at.get(key, 0.0), self._serial, key))
+        heapq.heappush(self._ready, (self._owner_next_at.get(key, 0.0), self._serial, key, probe))
 
     def _watch(self, owner, *, changed=False):
         key = self._owner_key(owner)
@@ -6933,7 +6933,7 @@ class _GatewayOrphanReconciler:
             return
         self._watched[key] = owner
         self._owner_next_at[key] = self._idle_until.pop(key, 0.0)
-        self._enqueue_owner(key)
+        self._enqueue_owner(key, probe=not changed)
 
     def _accept_changes(self, now):
         # 只用精确 owner 根反查身份；提示不提供租用或执行权限。相同根在本拍只入队一次。
@@ -7026,7 +7026,8 @@ class _GatewayOrphanReconciler:
                     continue
                 self._owner_next_at[key] = now + self.interval
                 try:
-                    self._owner_inflight[key] = executor.submit(self._sweep_owner, self._watched[key], "/".join(key))
+                    sweep = self._probe_owner if entry[3] else self._sweep_owner
+                    self._owner_inflight[key] = executor.submit(sweep, self._watched[key], "/".join(key))
                 except Exception:
                     self._enqueue_owner(key)
                     raise
@@ -7049,9 +7050,21 @@ class _GatewayOrphanReconciler:
                 raise
             self._orphan_inflight.add(key)
 
-    def _sweep_and_check(self, agent, label):
-        from ..agent.agent_core.orchestration.dispatch.capability_auto_sweep import orphan_supervision_idle
+    def _probe_owner(self, owner, label):
+        return self._sweep_owner(owner, label, probe=True)
 
+    def _sweep_and_check(self, agent, label, *, probe=False):
+        from ..agent.agent_core.orchestration.dispatch.capability_auto_sweep import (
+            orphan_supervision_idle,
+        )
+
+        # 启动时硬登记也可能仅是一次历史交互。确认无债就不进工作区巡检锁。
+        if probe:
+            try:
+                if orphan_supervision_idle(agent):
+                    return {"owner": label, "orphan_idle": True}
+            except Exception:
+                pass  # 探测无法证明空闲，仍走现有完整监督和错误处理。
         report = self._sweep(agent, label)
         if not isinstance(report, dict):
             return report
@@ -7129,6 +7142,8 @@ class _GatewayOrphanReconciler:
         self,
         owner: OwnerIdentity,
         label: str,
+        *,
+        probe: bool = False,
     ) -> dict[str, object]:
         key = self._owner_key(owner)
         try:
@@ -7138,7 +7153,7 @@ class _GatewayOrphanReconciler:
             if target_pool is None:
                 return {"owner": label, "state": "owner_pool_unavailable"}
             with self._leased_owner(owner, target_pool, managed) as scoped:
-                return self._sweep_and_check(scoped, label)
+                return self._sweep_and_check(scoped, label, probe=probe)
         finally:
             self._owner_next_at[key] = max(self._owner_next_at.get(key, 0.0), time.monotonic() + self.interval)
 

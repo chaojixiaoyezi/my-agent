@@ -865,12 +865,12 @@ def _has_live_abandoned_runner_attempt(task: Any) -> bool:
     return False
 
 
-def orphan_supervision_idle(agent: Any, report: dict[str, object]) -> bool:
+def orphan_supervision_idle(agent: Any, report: dict[str, object] | None = None) -> bool:
     """只影响下次巡检。没有动作不代表空闲，退避中的供应重派也仍是义务。"""
-    if "provider_supply_redispatched" not in report or any(report.get(key) for key in (
+    if report is not None and ("provider_supply_redispatched" not in report or any(report.get(key) for key in (
         "skipped_locked", "pending_deferred", "canonical_row_load_errors", "direct_parent_waits_errors",
         "runtime_closeouts_pending", "runtime_closeouts_rejected", "orphan_authority_recovery_blocked",
-    )):
+    ))):
         return False
     manager = agent.subagents
     if manager.runtime_db.has_orphan_obligations():
@@ -891,6 +891,8 @@ def orphan_supervision_idle(agent: Any, report: dict[str, object]) -> bool:
         return False
     if not failures.runs:
         return True
+    if report is None:
+        return False  # 首次必须让原监督判断供应预算并补写尚未发表的耗尽回执。
     policy = RunnerCandidatePolicy(
         runner_retry_limit=runner_failure_retry_limit(getattr(agent, "config", None)),
         runtime_guard_policy=getattr(agent, "runtime_guard_policy", None)

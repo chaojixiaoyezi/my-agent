@@ -74,7 +74,7 @@ def test_settled_minute_does_not_revisit_registry_or_sweep(tmp_path, monkeypatch
     monkeypatch.setattr(registry, "hard_snapshot", snapshot)
     for now in range(60):
         f.tick(now)
-    assert {owner for _, owner in f.calls} == {f.base, *f.owners}
+    assert f.calls == [(0, f.base)]
     f.calls.clear()
     snapshots.clear()
     for now in range(60, 120):
@@ -251,6 +251,7 @@ def test_ring_overflow_recovers_missed_owner_and_deduplicates(tmp_path, monkeypa
     monkeypatch.setattr(loops, "orphan_changes", changes)
     f = _fixture(tmp_path, monkeypatch, count=2)
     first, second = f.owners
+    f.unresolved.add(first)
     f.tick(0)
     f.calls.clear()
     home = f.agents[first].home_paths.owner_home_dir
