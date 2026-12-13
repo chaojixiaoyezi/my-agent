@@ -2,6 +2,7 @@
 
 锁定：
 - 回执域完整发现之后，一次不经写前登记的目录变化（如封存搬走旧回执）只花一拍、一次读库，与回执总数无关；
+- 3000 个终态文件时，终态投影空载拍不开 SQLite；一次经产品写口的终态写入当拍即被领取确认，此后不重扫终态目录；
 - 就绪索引、入箱账本与回执域都已结论时，空载拍不开 SQLite（库文件刚写过、已核读缓存不可信时也一样）；
 - 写前登记的新回执、外部放入或崩溃留下脏行的待派发请求、到期的延期收尾，都在下一拍被处理；
 - 延期收尾遇到整进程争用（预算耗尽、锁或投影读忙）时本步即停，其余条目保持到期、下一步再取。
@@ -231,3 +232,77 @@ def test_due_closeouts_drain_at_once_and_stop_on_process_wide_contention(tmp_pat
     busy, other = attempts[0], attempts[1]
     assert other != busy, "下一步接着处理其余到期条目"
     assert records[busy].exists() and not records[other].exists(), "失败条目按退避保留，成功条目结清"
+
+
+def _terminal_home(tmp_path: Path, count: int):
+    """合成网关：count 个已结论的终态文件及其恢复投影行、发现元数据与终态投影游标。"""
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    request_worker.ensure_gateway_folders(paths)
+    rows = []
+    for number in range(count):
+        request_id = f"term-{number:06d}"
+        path = paths.terminal / f"{request_id}.json"
+        path.write_text(json.dumps({"id": request_id, "owner_id": _OWNERS[number % 2]}), encoding="utf-8")
+        rows.append(("terminal", request_id, number + 1, 0, recovery_pending_index.projection_file_stamp(path)))
+    info = paths.terminal.lstat()
+    identity = f"{info.st_dev}:{info.st_ino}"
+    stamp = f"{identity}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    with recovery_pending_index.RecoveryPendingIndex(paths.root).connect() as db:
+        db.executemany("INSERT OR REPLACE INTO entries(kind, request_id, version, pending, stamp) VALUES (?,?,?,?,?)",
+                       rows)
+        db.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", [
+            ("sequence", str(count + 1)), ("progress_terminal", "1"), ("quarantined_terminal", "0"),
+            ("identity_terminal", identity), ("directory_terminal", stamp), ("pass_terminal", stamp),
+            ("cookie_terminal", ""), ("scan_after_terminal", str(time.time() + 3600.0))])
+    recovery._write_terminal_projection_cursor(
+        paths.root / "projection_state" / "terminal_cursor.json",
+        recovery._TerminalProjectionCursor(last_name="", directory_stamp=recovery._terminal_directory_stamp(
+            paths.terminal), full_scan_at=time.time(), caught_up=True))
+    return paths
+
+
+def _terminal_tick(paths) -> dict:
+    page: dict = {}
+    recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, page_report=page, slice_ms=2000)
+    return page
+
+
+def _settle_terminal(paths) -> list[dict]:
+    # 游标检查点只有 10 ms 预算（_TERMINAL_RECOVERY_FINAL_IO_SECONDS），忙时推迟到下一拍并报 scan_pending，不是重扫。
+    pages = []
+    for _ in range(10):
+        pages.append(_terminal_tick(paths))
+        if pages[-1].get("scan_pending") is False:
+            return pages
+    pytest.fail(f"终态投影没有在 10 拍内空载：{pages}")
+
+
+def test_terminal_write_is_picked_up_in_one_tick_and_idle_ticks_open_nothing(tmp_path, connects, monkeypatch):
+    # 只替代派生投影的核对结果（合成终态没有标记与展示投影）；领取、确认、发现与游标仍走产品路径。
+    monkeypatch.setattr(recovery, "_terminal_projection_marker_matches", lambda _paths, _canonical: True)
+    monkeypatch.setattr(recovery, "_terminal_projection_settled", lambda _paths, _canonical: True)
+    paths = _terminal_home(tmp_path, 3000)
+    _settle_terminal(paths)
+    # 首拍是每 60 s 一次的已知键审计（轮转位置要写库）；下一拍读一次库立起空载证明，之后的空载拍不再开库。
+    _terminal_tick(paths)
+    connects.clear()
+    for _ in range(5):
+        page = _terminal_tick(paths)
+        assert page.get("scan_pending") is False and page.get("selected") == 0, page
+    assert connects == [], f"终态空载拍仍在开库：{connects}"
+
+    request_id = "term-new-feishu"
+    write_json_file_atomic(paths.terminal / f"{request_id}.json", {"id": request_id, "owner_id": _OWNERS[1]})
+    index = recovery_pending_index.RecoveryPendingIndex(paths.root)
+    query = "SELECT pending FROM entries WHERE kind='terminal' AND request_id=?"
+    with index._read_connection() as db:
+        assert db.execute(query, (request_id,)).fetchone() == (1,), "写前登记即成待核行"
+    page = _terminal_tick(paths)
+    assert page.get("selected") == 1, page
+    with index._read_connection() as db:
+        assert db.execute(query, (request_id,)).fetchone() == (0,), "下一拍即领取并确认"
+    # d4d923dc3：终态目录一变就从头分页重扫 3000 个终态（discovery_advanced），几百拍都不空载。
+    connects.clear()
+    pages = _settle_terminal(paths)
+    assert not any(page.get("discovery_advanced") or page.get("selected") for page in pages), pages
+    assert len(connects) <= 1, f"写后至多读一次库重建证明，不重扫终态目录：{connects}"

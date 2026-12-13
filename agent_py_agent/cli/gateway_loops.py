@@ -2114,15 +2114,22 @@ class _RequestDispatcher:
         idle.reset()
         return 0.0
 
-    # LLM: S4-5f：只读恢复投影库一次（非阻塞），不登记、不改游标；库缺失、忙或任何读错误返回 None（调用方按有活处理）。
+    # LLM: S4-5f / R5-D：签名 = 恢复投影库身份 + 本进程终态类别写代次令牌（写前登记、发现、确认、唤醒、隔离、删除的写事务
+    #   退出即换新，与库内进展计数同一批事件），不开库、不登记、不改游标；库缺失返回 None（调用方按有活处理）。
+    #   其它进程的终态写入会改终态目录戳，由调用方的目录比较兜住。
     # 函数用途: 取终态恢复投影的进展签名，供终态投影段判断满页的一拍是否毫无持久进展。
     def _projection_progress_signature(self) -> tuple | None:
-        from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+        from ..agent.gateway_parts.recovery_pending_index import (
+            RecoveryPendingIndex,
+            database_files_stamp,
+            projection_write_token,
+        )
 
-        try:
-            return RecoveryPendingIndex(self.paths.root, blocking=False).progress_signature("terminal")
-        except Exception:
+        stamp = database_files_stamp(RecoveryPendingIndex(self.paths.root).path)
+        if stamp is None:
             return None
+        identity = stamp[0][:2]
+        return identity, projection_write_token((*identity, "terminal"))
 
     # LLM: T4-18：投影车道被 hub 终态提示提前唤醒时由车道调用；只复位终态投影段自己的空载档位，下一拍按平常节拍复查
     #   目录（粗粒度 mtime 的文件系统上目录戳可能没变，档位不能靠戳复位）。不做 IO。

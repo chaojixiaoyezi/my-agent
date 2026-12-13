@@ -141,15 +141,12 @@ def remember_idle_proof(key: tuple, basis: tuple, *conclusion) -> None:
             _IDLE_PROOFS.popitem(last=False)
 
 
-# LLM: 回执写者全部经 record_canonical_change 写前登记（新键或改写都先成为 pending 行），所以完整发现扫描之后目录项的
-#   增删只需原登记与待核页处理，不再因目录 mtime 变化重扫全目录；目录换代（dev/ino 变化）仍立即重扫，整点全量扫描
-#   （scan_after）仍是兜底。终态类别保持原合同：目录戳任何变化都重新发现。
+# LLM: 回执与终态的 canonical 写者全部经 write_json_file_atomic → record_canonical_change 写前登记（新键或改写都先成为
+#   pending 行；终态没有改名移入，保留期只移出），所以完整发现扫描之后目录项的增删只需原登记与待核页处理，不再因目录
+#   mtime 变化重扫全目录；目录换代（dev/ino 变化）仍立即重扫，整点全量扫描（scan_after / 终态 full_scan）仍是兜底。
 # 函数用途: 判断最近一次完整发现扫描记下的目录戳是否仍覆盖当前目录。
-def _discovery_covers(kind: str, recorded: str, info: os.stat_result) -> bool:
-    current = f"{info.st_dev}:{info.st_ino}"
-    if recorded == f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}":
-        return True
-    return kind == "receipt" and recorded.startswith(current + ":")
+def _discovery_covers(recorded: str, info: os.stat_result) -> bool:
+    return str(recorded or "").startswith(f"{info.st_dev}:{info.st_ino}:")
 
 
 def _resolved_db_key(path: Path) -> str:
@@ -903,7 +900,7 @@ class RecoveryPendingIndex:
                 cookie = db_cookie
                 pass_stamp = db_pass_stamp if cookie else stamp
             scan = bool(cookie or force or time.time() >= float(scan_after or 0)
-                        or not _discovery_covers(kind, directory_stamp, info))
+                        or not _discovery_covers(directory_stamp, info))
             if scan:
                 with segment_stage("refresh_dir_page"):
                     check_io_deadline(self.deadline)
@@ -1057,12 +1054,12 @@ class RecoveryPendingIndex:
                                (kind, after, count-len(rows))).fetchall()
         return tuple((projection_key(key), version) for key, version in rows)
 
-    # LLM: R5-D：回执域空载证明的进程内沿用。可沿用的前提：本进程回执类别写代次令牌未换、库文件戳（任何进程的提交都会
-    #   改）与回执目录戳（dev/ino/mtime/ctime）都与读库前相同，没有恢复意图，整点全量扫描未到期，证明未超龄。目录一变
-    #   就回到原读库路径读一次待核页（不再触发全目录重扫）。返回 (None, 隔离数) 表示可沿用；(读库前前提, None) 供读后
-    #   登记；库或目录不可观测时返回 None。
-    # 函数用途: 不开库地判断回执域是否仍空载，或为本次读库准备证明前提。
-    def _receipt_idle_proof(self, directory: Path):
+    # LLM: R5-D：回执域与终态域空载证明的进程内沿用。可沿用的前提：本进程该类别写代次令牌未换、库文件戳（任何进程的
+    #   提交都会改）与该类目录戳（dev/ino/mtime/ctime）都与读库前相同，没有恢复意图，整点全量扫描未到期，证明未超龄。
+    #   目录一变就回到原读库路径读一次待核页（不再触发全目录重扫）。返回 (None, 隔离数) 表示可沿用；(读库前前提, None)
+    #   供读后登记；库或目录不可观测时返回 None。
+    # 函数用途: 不开库地判断一类恢复投影是否仍空载，或为本次读库准备证明前提。
+    def _kind_idle_proof(self, kind: str, directory: Path):
         stamp = database_files_stamp(self.path)
         try:
             info = directory.lstat()
@@ -1072,14 +1069,14 @@ class RecoveryPendingIndex:
             return None
         identity = stamp[0][:2]
         observed = (stamp, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
-        key = ("receipt_idle", *identity)
-        proof, basis = idle_proof(key, (*identity, "receipt"), observed)
+        key = (f"{kind}_idle", *identity)
+        proof, basis = idle_proof(key, (*identity, kind), observed)
         if proof is not None and time.time() < proof[2] and not runtime_db_recovery_pending(self.path):
             return None, proof[3]
         return (key, basis), None
 
-    # 函数用途: 读库证明回执域空载后，按读库前取到的前提登记进程内证明。
-    def _remember_receipt_idle(self, proof, position, count: int) -> None:
+    # 函数用途: 读库证明一类恢复投影空载后，按读库前取到的前提登记进程内证明。
+    def _remember_kind_idle(self, proof, position, count: int) -> None:
         if proof is None or proof[0] is None:
             return
         try:
@@ -1099,7 +1096,7 @@ class RecoveryPendingIndex:
         except FileNotFoundError:
             return None
         current = f"{info.st_dev}:{info.st_ino}"
-        if not stat.S_ISDIR(info.st_mode) or identity != current or not _discovery_covers(kind, stamp, info):
+        if not stat.S_ISDIR(info.st_mode) or identity != current or not _discovery_covers(stamp, info):
             return None
         return quarantined
 
@@ -1118,7 +1115,7 @@ class RecoveryPendingIndex:
             with segment_stage("refresh_snapshot"):
                 if not audit_due:
                     # R5-D：先用进程内空载证明（约 3 次 lstat、不开库）；证明失效才走原只读快照，读库前先取写代次令牌。
-                    proof = self._receipt_idle_proof(directory)
+                    proof = self._kind_idle_proof(kind, directory)
                     if proof is not None and proof[0] is None:
                         return (), proof[1]
 
@@ -1143,12 +1140,12 @@ class RecoveryPendingIndex:
                     else:
                         cached_idle = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
                         if cached_idle is not None:
-                            self._remember_receipt_idle(proof, pos, cached_idle)
+                            self._remember_kind_idle(proof, pos, cached_idle)
                             return (), cached_idle
                 if snapshot is None:
                     snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
             if isinstance(snapshot, tuple) and len(snapshot) == 4 and snapshot[0] == "idle_meta":
-                self._remember_receipt_idle(proof, snapshot[1], snapshot[3])
+                self._remember_kind_idle(proof, snapshot[1], snapshot[3])
                 return (), snapshot[3]
             fetched: list[tuple[tuple[str, int], ...]] = []
             self._refresh_from_snapshot(
@@ -1161,6 +1158,11 @@ class RecoveryPendingIndex:
                 self._last_quarantined_count = max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
                 return page, None
         if not audit_due:
+            # R5-D：终态域同用进程内空载证明；证明失效才走原只读快照，读库前先取写代次令牌。
+            proof = self._kind_idle_proof(kind, directory)
+            if proof is not None and proof[0] is None:
+                return (), proof[1]
+
             class _TerminalPageBypass(Exception):
                 __slots__ = ("result",)
 
@@ -1184,7 +1186,10 @@ class RecoveryPendingIndex:
                 )["idle_terminal"]
             except _TerminalPageBypass as bypassed:
                 return bypassed.result
-            return (), self._idle_count_for_position(kind, directory, pos, db_id, q_count)
+            idle_count = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
+            if idle_count is not None:
+                self._remember_kind_idle(proof, pos, idle_count)
+            return (), idle_count
         with self._read_connection() as db:
             page = self._page(db, kind, after, limit)
             if page or audit_due or not projection_uses_wal(db):
@@ -1214,7 +1219,7 @@ class RecoveryPendingIndex:
         except FileNotFoundError:
             return None
         current = f"{info.st_dev}:{info.st_ino}"
-        if not stat.S_ISDIR(info.st_mode) or identity != current or not _discovery_covers(kind, stamp, info):
+        if not stat.S_ISDIR(info.st_mode) or identity != current or not _discovery_covers(stamp, info):
             return None
         return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
@@ -1327,7 +1332,7 @@ class RecoveryPendingIndex:
         if not stat.S_ISDIR(info.st_mode):
             return False
         with self._read_connection() as db:
-            return self._caught_up(db, kind) and _discovery_covers(kind, self._get(db, f"directory_{kind}"), info)
+            return self._caught_up(db, kind) and _discovery_covers(self._get(db, f"directory_{kind}"), info)
 
     # LLM: S4-5f：只读快照，不登记、不改游标。T5A-05：签名 = 本类进展计数（_note_progress 在写前登记、审计发现、确认、
     #   唤醒、隔离、删除的同一事务里递增），只读 meta 一行，O(1)：不再按 pending!=0 扫全表（部分索引只覆盖 pending=1，

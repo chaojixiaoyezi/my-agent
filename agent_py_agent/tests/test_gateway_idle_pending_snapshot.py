@@ -68,9 +68,13 @@ def test_settled_tick_is_one_snapshot_without_historical_probes(tmp_path, monkey
     monkeypatch.setattr(pending, "projection_file_stamp", stamp)
     monkeypatch.setattr(pending, "readonly_sqlite_connection", read)
     delay = step()
-    assert (len(reads), len(probes)) == (1, 0)
+    # R5-D：已结论的一拍至多读一次快照（立起进程内空载证明），证明仍成立的下一拍不再开库，也不逐个探历史文件。
+    assert len(reads) <= 1 and probes == []
     if kind == "receipt":
         assert isinstance(delay, LaneIdle)
+    reads.clear()
+    step()
+    assert (len(reads), len(probes)) == (0, 0)
     with index.connect() as db:
         index._set(db, f"scan_after_{kind}", 0)
     step()
