@@ -183,7 +183,7 @@ _OWNER_WORKER_IDLE_SECONDS = 0.25
 _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
 # 一次失败最多等一秒再读同一页；新唤醒提示也不跳过磁盘错误冷却。
 _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS = 1.0
-# 终态和回执均有写前唤醒；长睡眠期间，跨进程变化仍以不慢于旧封顶的固定文件族观察兜底。
+# 本地写和停止由事件打断；无信号文件由原节拍的固定目录戳兜底，库文件族仍按旧封顶核验。
 _RECOVERY_IDLE_AUDIT_SECONDS = 3 * GATEWAY_IDLE_BACKOFF_CAP_SECONDS
 _RECOVERY_OBSERVE_SECONDS = GATEWAY_IDLE_BACKOFF_CAP_SECONDS * (1 - GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100)
 # 后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。
@@ -575,6 +575,19 @@ def _commit_gateway_background(control, operation, *, owner, watermark=None):
         return commit_transition_gate(operation, owner=owner, watermark=watermark)
 
 
+# 仅作变动提示：目录缺失可辨别，未知类型或读错不能证明安静。
+def _maintenance_directory_stamp(path):
+    try:
+        info = path.lstat()
+        if not stat_mode.S_ISDIR(info.st_mode):
+            return None
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
 # LLM: 锁 sidecar 清扫只在独立线程跑，绝不占派发线程（60-TUI 实测整轮同步清扫让派发停了 775 秒）。枚举本身也分片：每个登记
 #   目录用 scandir 迭代器跨片续读，每片枚举的条目数（锁与非锁条目都算）和墙钟都有上限，不再一次列全目录再排序。续扫游标
 #   （目录序号、已读条数、本轮最早到龄时刻、下一轮墙钟时刻）落在 projection_state/lock_sidecar_sweep.json，重启后跳过已读条数
@@ -622,18 +635,6 @@ class _LockSidecarSweeper:
         except BackgroundCommitRefused:
             return False
 
-    @staticmethod
-    def _directory_stamp(path):
-        try:
-            info = path.lstat()
-            if not stat_mode.S_ISDIR(info.st_mode):
-                return None
-        except FileNotFoundError:
-            return ()
-        except OSError:
-            return None
-        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
-
     def _probe_empty(self, current):
         # 只消费一次由完整空扫描建立的证明。变化时只取首名，非锁或其他名字留给小时巡检。
         self._probe_at = current + 2.0
@@ -646,7 +647,7 @@ class _LockSidecarSweeper:
         self._probe_index = (self._probe_index + 1) % len(directories)
         if directory not in self._empty:
             return
-        stamp = self._directory_stamp(directory)
+        stamp = _maintenance_directory_stamp(directory)
         if stamp == self._empty[directory]:
             return
         previous = self._empty.pop(directory)
@@ -718,7 +719,7 @@ class _LockSidecarSweeper:
             directory = Path(self._dirs[self._dir_index])
             if self._entries is None:
                 self._empty.pop(directory, None)
-                self._scan_stamp = self._directory_stamp(directory)
+                self._scan_stamp = _maintenance_directory_stamp(directory)
                 try:
                     self._entries = self._open_scan(directory)
                 except OSError:
@@ -733,7 +734,7 @@ class _LockSidecarSweeper:
                 continue
             if entry is None:
                 if (self._entries is not None and self._position == 0 and self._skip == 0
-                        and self._scan_stamp and self._directory_stamp(directory) == self._scan_stamp):
+                        and self._scan_stamp and _maintenance_directory_stamp(directory) == self._scan_stamp):
                     self._empty[directory] = self._scan_stamp
                 self._finish_directory()
                 continue
@@ -1249,9 +1250,8 @@ class _DispatcherMaintenanceLanes:
         self._stop_proof_wake = threading.Event()
         self._netns_manager = None
         self._netns_recover_first = True
-        # S4-5：事件中心未开启时，输入对账车道靠本进程回执写前登记唤醒（空载退避中也立即醒来）。
+        # 同一车道的 hub、直接写提示和停止共用一位；hub 超限时直接提示仍有效。
         self._reconcile_wake = threading.Event()
-        # T5A-11：同理，事件中心未开启时，终态投影车道靠本进程终态写前登记唤醒。
         self._projection_wake = threading.Event()
         self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
@@ -1327,9 +1327,18 @@ class _DispatcherMaintenanceLanes:
         return wait
 
     def _recovery_idle_stamp(self, site):
-        """只在长等待前后看固定来源；不扫描页。无法观察则退回旧的跨进程检查上界。"""
-        import stat
+        """只看固定目录的身份与代次，不开库，不枚举回执、请求或 owner。"""
+        paths = self._dispatcher.paths
+        try:
+            directories = ((paths.terminal,) if site is _PROJECTION_SITE else
+                           (paths.root / "input_receipts", paths.inbox, paths.processing, paths.terminal))
+            stamps = tuple(_maintenance_directory_stamp(path) for path in directories)
+            return None if None in stamps else stamps
+        except (AttributeError, TypeError, ValueError):
+            return None
 
+    def _recovery_database_stamp(self, site):
+        """只在长等待前后看固定库文件族；观测失败时退回旧的复查上界。"""
         from ..agent.gateway_parts.inbox_fairness import _ledger
         from ..agent.gateway_parts.recovery_pending_index import (
             RecoveryPendingIndex,
@@ -1340,20 +1349,8 @@ class _DispatcherMaintenanceLanes:
         try:
             databases = [RecoveryPendingIndex(paths.root).path]
             if site is _RECONCILE_SITE:
-                directories = (paths.root / "input_receipts", paths.inbox, paths.processing, paths.terminal)
                 databases.append(_ledger(paths))
-            else:
-                directories = (paths.terminal,)
             markers = []
-            for path in directories:
-                try:
-                    st = path.lstat()
-                except FileNotFoundError:
-                    markers.append(None)
-                else:
-                    if not stat.S_ISDIR(st.st_mode):
-                        return None
-                    markers.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
             for path in databases:
                 try:
                     path.lstat()
@@ -1361,27 +1358,34 @@ class _DispatcherMaintenanceLanes:
                     markers.append(None)
                 else:
                     stamp = database_files_stamp(path)
-                    if stamp is None or stamp[-1]:  # 文件刚写过时不能作安静证明。
+                    if stamp is None or stamp[-1]:
                         return None
                     markers.append(stamp)
             return tuple(markers)
         except Exception:
             return None  # 跨进程提示失效不能中止兜底车道。
 
-    def _wait_recovery_lane(self, site, wait, signal, wake, before):
-        deadline = time.monotonic() + wait
-        while True:
-            portion = min(wait, _RECOVERY_OBSERVE_SECONDS)
-            woke = signal.wait(portion, self._stop) if signal is not None else wake.wait(portion)
-            if woke:
+    def _wait_recovery_lane(self, site, wait, database, wake, before):
+        # 完整步仍按退避或业务到期执行。普通写者直接置位；没有写提示的目录增删也只等一个正常节拍。
+        now = time.monotonic()
+        deadline, audit = now + wait, now + _RECOVERY_OBSERVE_SECONDS
+        while not self._stop.is_set():
+            if wake.wait(min(0.75, deadline - now, audit - now)):
                 return True
-            if self._stop.is_set() or wait <= portion or before is None:
+            now = time.monotonic()
+            if self._stop.is_set():
                 return False
-            if self._recovery_idle_stamp(site) != before:
+            if wait > 0.75 and (before is None or self._recovery_idle_stamp(site) != before):
                 return True
-            wait = deadline - time.monotonic()
-            if wait <= 0:
+            if now >= deadline:
                 return False
+            if now >= audit:
+                if database is None:
+                    return False
+                if self._recovery_database_stamp(site) != database:
+                    return True
+                audit = now + _RECOVERY_OBSERVE_SECONDS
+        return False
 
     def _stop_and_closing_step(self):
         dispatcher = self._dispatcher
@@ -1469,50 +1473,55 @@ class _DispatcherMaintenanceLanes:
 
             unregister = register_ready_dirty_waker(self._dispatcher.paths.inbox, self._ready_wake.set)
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
-        hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
-        signal = hub.signal((topic,)) if hub is not None else None
-        if site is _PROJECTION_SITE or site is _RECONCILE_SITE:
-            from ..agent.gateway_parts.recovery_pending_index import register_recovery_change_waker
-
-            # T4-15：回执写入（pending/queued/terminal_unknown/consumed）只经写前登记唤醒，不发布 hub("input")；
-            #   有事件中心时同样登记，回调改为唤醒信号等待（SignalView.wake 只置事件，不发布、不调消费方）。
-            # T5A-11：终态投影车道对称登记终态写前唤醒：事件中心关闭（ring=0）时不再盲等空载封顶（最长 90 秒），
-            #   开启时没有另发 hub("terminal") 的本进程终态写入也能唤醒。
-            projection = site is _PROJECTION_SITE
-            fallback = self._projection_wake if projection else self._reconcile_wake
-            notify = signal.wake if signal is not None else fallback.set
-            with ExitStack() as hooks:
-                hooks.callback(register_recovery_change_waker(
-                    self._dispatcher.paths.root, "terminal" if projection else "receipt", notify,
-                ))
-                if not projection:
-                    from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
-
-                    hooks.callback(subscribe_request_wake(
-                        self._dispatcher.paths, "", notify, kinds=("inbox_return",),
-                    ))
-                unregister = hooks.pop_all().close
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
                 else self._stop_proof_wake if site is _CLOSING_SITE
                 else self._netns_manager.cleanup_wake if site is _NETNS_CLEANUP_SITE
                 else self._recovery_wake if recovery
-                else self._projection_wake if site is _PROJECTION_SITE and signal is None
-                else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
+                else self._projection_wake if site is _PROJECTION_SITE
+                else self._reconcile_wake if site is _RECONCILE_SITE else None)
+        if topic is not None:
+            from ..agent.gateway_parts.recovery_pending_index import register_recovery_change_waker
+            from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
+
+            # 只消费唤醒位，重读持久来源。hub 满额、关闭或未开启都不能切断原写前登记、归还和停止提示。
+            paths = self._dispatcher.paths
+            with ExitStack() as hooks:
+                hooks.callback(self._stop.subscribe_wake(wake.set))
+                hooks.callback(register_recovery_change_waker(paths.root, "terminal", wake.set))
+                if site is _RECONCILE_SITE:
+                    hooks.callback(register_recovery_change_waker(paths.root, "receipt", wake.set))
+                    hooks.callback(subscribe_request_wake(paths, "", wake.set, kinds=("inbox_return",)))
+                hub = hub_for_paths(paths)
+                if hub is not None:
+                    hooks.callback(hub.subscribe((topic,), wake_event=wake).close)
+                unregister = hooks.pop_all().close
         backoff = LoopErrorBackoff()
         idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS) if site is _RECONCILE_SITE else IdleBackoff()
-        observe = False
+        observe = woken = False
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
-                if wake is not None:
+                # 读前才消费旧提示。超时返回后到达的提示也须撤销旧的安静证明；步内的提示留给下一步。
+                if wake is not None and (topic is None or wake.is_set()):
                     wake.clear()
+                    if topic is not None:
+                        woken = True
+                if woken:
+                    idle.reset()
+                    if site is _PROJECTION_SITE:
+                        note_woken = getattr(self._dispatcher, "_note_projection_woken", None)
+                        if note_woken is not None:
+                            note_woken()
+                    elif site is _RECONCILE_SITE:
+                        self._dispatcher.__dict__.pop("_receipt_rotation", None)
                 if site is _READY_INDEX_SITE:
                     # T4-01：本步会读到此刻之前的目录变化；只有本步开始之后到来的提示才需要留到步后。
                     with self._ready_hint_gate:
                         self._ready_inbox_hint = False
                 earliest = time.monotonic() + poll
                 # 读前取代次，不能用读后才到达的写入为旧的“空”结果续期。
-                before = self._recovery_idle_stamp(site) if observe else None
+                before = self._recovery_idle_stamp(site) if topic is not None else None
+                database = self._recovery_database_stamp(site) if observe else None
                 try:
                     wait = step()
                 except BackgroundCommitRefused:
@@ -1539,26 +1548,17 @@ class _DispatcherMaintenanceLanes:
                     woken = False
                     self._stop.wait(wait)
                 elif topic is not None:
-                    woken = self._wait_recovery_lane(site, wait, signal, wake, before)
+                    woken = self._wait_recovery_lane(site, wait, database, wake, before)
                     observe = not woken and wait >= _RECOVERY_OBSERVE_SECONDS / 2
                 elif wake is not None:
                     woken = wake.wait(wait)
                 else:
                     woken = self._stop.wait(wait)
-                if woken:
-                    idle.reset()
-                    if site is _PROJECTION_SITE:
-                        # T4-18：终态投影的空载档位在派发器上（_projection_idle_delay），hub 终态提示唤醒时一并复位。
-                        note_woken = getattr(self._dispatcher, "_note_projection_woken", None)
-                        if note_woken is not None:
-                            note_woken()
                 if site is _READY_INDEX_SITE:
                     self._ready_backed_off = False
                 # 通知可提前于周期对账。持续通知仍须给前台留出最小片间隙。
                 self._stop.wait(max(0.0, earliest - time.monotonic()))
         finally:
-            if signal is not None:
-                signal.close()
             if unregister is not None:
                 unregister()
             if site is _NETNS_CLEANUP_SITE:
@@ -1870,12 +1870,19 @@ class _RequestDispatcher:
             self._redispatch_if_inbox_changed()
             self._recover_throttle.defer(self._run_segment(_RECOVERY_SITE, self._recovery_backoff, self._recover_once))
         now = time.monotonic()
-        if now >= self._next_terminal_projection_at:
+        if now >= self._next_terminal_projection_at or self._inline_projection_changed(now):
             self._note_segment_progress()
             self._redispatch_if_inbox_changed()
+            # 在读之前记下写代次；步内登记不可被当作既有空载的证明。
+            progress = self._projection_progress_signature() if hasattr(self, "paths") else None
             delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once)
             # 下次到期从本段实际结束时刻起算：慢段结束时不会立刻再次到期、背靠背重跑。
-            self._next_terminal_projection_at = time.monotonic() + max(0.75, delay, self._projection_idle_delay())
+            finished = time.monotonic()
+            wait = max(0.75, delay, self._projection_idle_delay())
+            self._next_terminal_projection_at = finished + wait
+            self._inline_projection_probe = None
+            if not delay and wait > 0.75:
+                self._inline_projection_probe = (finished + 0.75, progress)
         if now >= self._next_input_reconcile_at:
             self._note_segment_progress()
             self._redispatch_if_inbox_changed()
@@ -2007,6 +2014,18 @@ class _RequestDispatcher:
             max(1, int(config.gateway_processing_timeout_seconds or 1)), startup, self.bootstrap_agent, None,
             planned_restart=planned_restart,
         )
+
+    def _inline_projection_changed(self, now):
+        """内联降级没有车道订阅。只在空载长等待中核对一个目录及进程内写代次，绝不跳过错误冷却。"""
+        probe = self.__dict__.get("_inline_projection_probe")
+        if probe is None or now < probe[0]:
+            return False
+        self._inline_projection_probe = (now + 0.75, probe[1])
+        stamp = _maintenance_directory_stamp(self.paths.terminal)
+        if stamp is not None and stamp == self._projection_stamp and self._projection_progress_signature() == probe[1]:
+            return False
+        self._note_projection_woken()
+        return True
 
     # 函数用途: 终态投影车道的一步，空转时沿原倍增间隔放慢。
     def _projection_lane_step(self) -> float:
@@ -2335,6 +2354,7 @@ class _RequestDispatcher:
         expired = bool(page.get("budget_exhausted"))
         self._projection_page_deferred = bool(
             expired or page.get("cursor_contended") or page.get("discovery_pending") or page.get("discovery_advanced"))
+        self._projection_page_full = page_full
         self._projection_page_active = bool(page_full or page.get("selected") or page.get("scan_pending"))
         self._projection_retry_due_at = page.get("retry_due_at")
         # 推进了发现游标（真进展）或游标锁忙（争用）都不按“仅超时”退避，沿 0.75 秒节拍续跑。
@@ -2350,12 +2370,10 @@ class _RequestDispatcher:
     #   签名必变，节奏不变。不改结算、确认、游标与小时级全量复核合同。
     # 函数用途: 返回终态投影段因空转应额外推迟的秒数。
     def _projection_idle_delay(self) -> float:
-        from ..agent.gateway_parts.recovery import _terminal_directory_stamp
-
         idle = self.__dict__.get("_projection_idle_backoff")
         if idle is None:
             self._projection_idle_backoff = idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS)
-        stamp = _terminal_directory_stamp(self.paths.terminal)
+        stamp = _maintenance_directory_stamp(self.paths.terminal)
         same_directory = stamp is not None and stamp == self.__dict__.get("_projection_stamp")
         if self.__dict__.get("_projection_page_deferred", False):
             self._projection_progress = None
@@ -2366,6 +2384,9 @@ class _RequestDispatcher:
             return 0.0
         active = self.__dict__.get("_projection_page_active", True)
         progress = self._projection_progress_signature() if same_directory and active else None
+        # 短页转满页也是真变化。仅后续仍是同一批、无进展的满页才能沿用退避。
+        if progress is not None:
+            progress = progress, self.__dict__.get("_projection_page_full", False)
         stalled = progress is not None and progress == self.__dict__.get("_projection_progress")
         self._projection_stamp, self._projection_progress = stamp, progress
         if same_directory and (not active or stalled):
@@ -2382,10 +2403,11 @@ class _RequestDispatcher:
 
         return RecoveryPendingIndex(self.paths.root).pending_signature("terminal")
 
-    # LLM: T4-18：投影车道被 hub 终态提示提前唤醒时由车道调用；只复位终态投影段自己的空载档位，下一拍按平常节拍复查
+    # LLM: T4-18：投影车道被终态提示提前唤醒时由车道调用；复位终态投影段自己的空载档位，下一拍按平常节拍复查
     #   目录（粗粒度 mtime 的文件系统上目录戳可能没变，档位不能靠戳复位）。不做 IO。
     # 函数用途: 复位终态投影段的空载退避档位。
     def _note_projection_woken(self) -> None:
+        self._projection_progress = None  # 不能用旧签名和旧重试到期为刚唤醒的第一拍续长等待。
         idle = self.__dict__.get("_projection_idle_backoff")
         if idle is not None:
             idle.reset()
