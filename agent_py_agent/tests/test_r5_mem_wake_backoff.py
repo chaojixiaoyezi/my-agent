@@ -107,3 +107,76 @@ def test_new_signal_or_attempts_change_still_wakes_owner(owner_home, clock, chan
     assert _readiness(owner_home) is OwnerRetirementState.PRESENT
     assert _hard(owner_home)[0] is True
     assert discovery.owner_wake_schedule(owner_home, owner_id, root)[:2] == (True, True)
+
+
+def _wake_order(monkeypatch, path, *, first):
+    """Control only the order in which the filesystem hands us this queue."""
+    page = discovery.directory_page
+
+    def ordered(home, parts, *args, **kwargs):
+        names, cursor, eof = page(home, parts, *args, **kwargs)
+        if home.joinpath(*parts) == path.parent:
+            names = sorted(names, key=lambda name: name != path.name, reverse=not first)
+        return names, cursor, eof
+
+    monkeypatch.setattr(discovery, "directory_page", ordered)
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["wake-first", "lock-first"])
+def test_discovery_seeds_due_wake_after_separate_hard_probe(tmp_path, clock, monkeypatch, first):
+    home = tmp_path / "owners/providers/feishu/users/ou_due"
+    home.mkdir(parents=True)
+    store, signal, due = _backed_off_wake(home, clock)
+    path = store.storage.wake_signal_path(signal)
+    path.with_name(path.name + ".lock").touch(exist_ok=True)
+    _wake_order(monkeypatch, path, first=first)
+    assert discovery.owner_wake_schedule(home, discovery._pending_owner_id(home), store.storage.root) == (True, False, due)
+    clock[0] = due
+    assert _hard(home)[0] is True
+    assert _seeded(home) == ["ou_due"]
+    assert store.wakes.pending_one(signal.wake_signal_id) is not None
+
+
+@pytest.mark.parametrize("defer_again", [False, True])
+def test_due_wake_survives_backed_off_sibling_tail_only_while_still_due(owner_home, clock, monkeypatch, defer_again):
+    store, signal, due = _backed_off_wake(owner_home, clock)
+    clock[0] = due
+    sibling = store.wakes.raise_signal({"thread_id": "thread-a", "reason": "subagent_runner_finished",
+                                        "summary": "later", "now": clock[0]})
+    assert store.wakes.attempts.record(sibling, FAILED, now=clock[0]).state.next_attempt_at > due
+    _wake_order(monkeypatch, store.storage.wake_signal_path(signal), first=True)
+    assert _hard(owner_home)[0] is True
+    if defer_again:
+        assert store.wakes.attempts.record(signal, FAILED, now=clock[0]).state.next_attempt_at > due
+    assert _hard(owner_home)[0] is (not defer_again)
+
+
+def test_paged_wake_rechecks_one_live_witness_without_starving_a_later_wake(tmp_path, monkeypatch):
+    queue = tmp_path / "wake_queue/normal"
+    queue.mkdir(parents=True)
+    names = [f"wake-{n}.json" for n in range(130)]
+    live = {names[0], names[-1]}
+    reads = []
+
+    def directory_page(home, parts, cursor, limit, **kwargs):
+        start = cursor.get("offset", 0)
+        return names[start:start + limit], {"offset": start + limit}, start + limit >= len(names)
+
+    def matches(path):
+        reads.append(path.name)
+        return path.name in live
+
+    monkeypatch.setattr(discovery, "directory_page", directory_page)
+    for _ in range(8):
+        reads.clear()
+        found, complete = discovery._recovery_source_page(tmp_path, queue, [], matches=matches, recheck_wake=True)
+        assert found and len(reads) <= 64
+        if complete:
+            break
+    assert complete and reads[-1] == names[-1]
+    live.remove(names[0])
+    reads.clear()
+    assert discovery._recovery_source_page(tmp_path, queue, [], matches=matches, recheck_wake=True) == (True, False)
+    assert len(reads) <= 64 and reads[-1] == names[-1]
+    live.clear()
+    assert not discovery._recovery_source_page(tmp_path, queue, [], matches=matches, recheck_wake=True)[0]

@@ -4523,7 +4523,7 @@ def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=
                 continue
         else:
             matched, complete = _recovery_source_page(
-                owner_home, directory, deadline_out,
+                owner_home, directory, deadline_out, recheck_wake=True,
                 matches=lambda path: _wake_record_matches(owner_home, path)
                 and not _wake_backoff_waits(owner_home, path, deadline_out),
             )
@@ -4564,7 +4564,7 @@ def _has_enabled_progress_policy(
     return True if matched else (False if complete else None)
 
 
-def _recovery_source_page(home, directory, deadline_out, *, matches):
+def _recovery_source_page(home, directory, deadline_out, *, matches, recheck_wake=False):
     """读取一页，保存首个正事实之后尚未消费的目录项。"""
     home, directory = Path(home), Path(directory)
     matched = False
@@ -4579,31 +4579,49 @@ def _recovery_source_page(home, directory, deadline_out, *, matches):
         old = _scan_receipt(home, receipt_path)
         if old and old.get("page"):
             _WAKE_SOURCE_PAGED.set(True)
-        page = {}
+        page, witness = {}, None
         if old and old.get("generation") == generation:
             try:
-                page = _validated_directory_cursor(old.get("page"))
+                saved = dict(_validated_directory_cursor(old.get("page")))
+                if recheck_wake and "witness" in saved:
+                    _validated_directory_cursor({"pending": [saved["witness"]]})
+                    witness = saved.pop("witness")
+                page = saved
             except ValueError:
                 pass
-        page = _directory_cursor_next(home, parts, page, 64)
+        # 先推进原页；为上次的正事实留一个复核名额。锁文件不构成未读信号。
+        page = _directory_cursor_next(home, parts, page, 63 if witness else 64)
         pending = page["pending"]
+        if recheck_wake:
+            pending = [name for name in pending if name.endswith(".json")]
         for index, name in enumerate(pending):
             if index and time.monotonic() + 0.005 >= deadline:
                 pending = pending[index:]
                 break
+            if name == witness:
+                witness = None
             if matches(directory / name):
                 matched = True
+                witness = name
                 pending = pending[index + 1:]
                 break
         else:
             pending = []
+        # 读过不等于结案。尾页没有新命中时，仍须用当前恢复状态和尝试账复核原件。
+        if not matched and witness:
+            matched = matches(directory / witness)
         if generation != _pending_source_stamp(directory):
             raise BlockingIOError("owner wake directory generation changed")
         complete = page["eof"] and not pending
         if not complete:
             _WAKE_SOURCE_PAGED.set(True)
         if not complete or (old and old.get("page")):
-            following = {} if complete else {"generation": generation, "page": {**page, "pending": pending}}
+            next_page = {} if complete else {**page, "pending": pending}
+            if recheck_wake and matched:
+                next_page["witness"] = witness
+            following = {"schema": _OWNER_SCAN_RECEIPT_SCHEMA}
+            if next_page:
+                following.update(generation=generation, page=next_page)
             _publish_scan_receipt(
                 home, receipt_path, old, following, deadline=max(deadline, time.monotonic() + 0.005),
             )
