@@ -306,6 +306,12 @@ def _restore_cached_owner_home(pool, owner: Any, agent: Any) -> None:
     agent.conversation_store.storage.ensure_dirs()
 
 
+# LLM: 共享容量凭证只在原普通池的实例预算内占一个名额；不含工具、MCP或凭据，最后释放时原池关闭为空操作。
+# 类用途: 让受管实例与普通实例共用同一实例上限。
+class _SharedSlot:
+    __slots__ = ("__weakref__",)
+
+
 class SchedulerExits:
     """在原池锁内跟踪主拍已接管的精确实例。只有订阅过的键才产生一次退场通知。
 
@@ -383,6 +389,7 @@ class OwnerScopedAgentPool:
         self._mcp_lifecycle_lock = threading.RLock()
         self._last_used: dict[tuple, float] = {}
         self._pins: dict[int, int] = {}
+        self._shared_slots = 0
         self._retired_agents: dict[int, Any] = {}
         self._mcp_closing: dict[int, threading.Event] = {}
         self._building: dict[tuple, Future] = {}
@@ -487,7 +494,7 @@ class OwnerScopedAgentPool:
                 in_pool = identity in self._hard_keys or identity in self._soft_keys
                 fits, ready = (True, []) if in_pool or identity in self._retired_agents else _pool_make_room_locked(self, hard=True)
                 if fits:
-                    self._pins[identity] = self._pins.get(identity, 0) + 1
+                    self._pin_result_locked(agent, pin=True)
                 if fits and not in_pool:
                     self._retired_agents[identity] = agent
                     closing_map = getattr(self, "_mcp_closing", None)
@@ -520,6 +527,8 @@ class OwnerScopedAgentPool:
                 self._pins[identity] = count
             else:
                 self._pins.pop(identity, None)
+                if isinstance(agent, _SharedSlot):
+                    self._shared_slots -= 1
                 if identity in self._retired_agents:
                     ready = self._retire_agent_locked(agent)
             if touch:
@@ -715,7 +724,10 @@ class OwnerScopedAgentPool:
     # 函数用途: 在缓存仍持有对象时登记一个租用，供命中和构建发布共用。
     def _pin_result_locked(self, agent: Any, *, pin: bool) -> Any:
         if pin:
-            self._pins[id(agent)] = self._pins.get(id(agent), 0) + 1
+            count = self._pins.get(id(agent), 0)
+            if not count and isinstance(agent, _SharedSlot):
+                self._shared_slots += 1
+            self._pins[id(agent)] = count + 1
         return agent
 
     # LLM: Lifecycle-before-pool order remains; consume reservation, publish/select and optionally pin before releasing the same pool mutex.
@@ -807,6 +819,15 @@ class OwnerScopedAgentPool:
         keys.remove(key)
         if not keys:
             del index[id(agent)]
+
+    def has_agent_leases(self):
+        # 受管容量凭证仍占原预算，但驻留不说明这个 owner 在执行。
+        with self._lock:
+            return len(self._pins) > self._shared_slots
+
+    def is_agent_pinned(self, agent):
+        with self._lock:
+            return not isinstance(agent, _SharedSlot) and bool(self._pins.get(id(agent)))
 
     def has_hard_agent(self, agent):
         with self._lock:

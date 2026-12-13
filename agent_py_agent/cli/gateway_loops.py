@@ -3995,11 +3995,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         planned_mono = time.monotonic()
         planned_at = time.time()
         # 池内缓存驻留不代表执行；只有原pin计数才说明前台/后台正在租用这个实例。
-        pool = getattr(self, "_owner_pool", None)
-        pinned = False
-        if pool is not None and hasattr(pool, "_pins"):
-            with pool._lock:
-                pinned = bool(pool._pins)
+        leased_pools = tuple(pool for pool in _iter_loaded_owner_pools(self)
+                             if getattr(pool, "has_agent_leases", None) and pool.has_agent_leases())
         active_by_owner = getattr(self, "_active_by_owner", None)
         if active_by_owner is None:
             # 外部适配器可直接提供在途表；只建一次分组，不能为每个 owner 再扫一遍。
@@ -4019,7 +4016,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             probes = getattr(self, "_owner_signature_probes", {})
             stamp = (revision, cap)
             previous, checked, earliest = getattr(self, "_idle_rotation", (None, 0, math.inf))
-            if (previous != stamp or earliest <= planned_mono or pinned or self._inflight or priority is not None
+            if (previous != stamp or earliest <= planned_mono or leased_pools or self._inflight or priority is not None
                     or self._lane_retry.has_failures() or (wake is not None and wake.is_set())
                     or len(probes) < checked):
                 checked, earliest = 0, math.inf
@@ -4060,11 +4057,10 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                             continue
                 segments += 1
                 active_agents = set()
-                if pinned:
+                if leased_pools:
                     agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
-                    with pool._lock:
-                        if pool._pins.get(id(agent)):
-                            active_agents.add(id(agent))
+                    if any(pool.is_agent_pinned(agent) for pool in leased_pools):
+                        active_agents.add(id(agent))
                 owner_limit = (
                     admin_per_owner_limit
                     if owner_key == _BASE_SCHEDULER_KEY or getattr(owner_key, "owner_kind", None) == "main"

@@ -21,6 +21,7 @@ from pathlib import Path
 from ..owner_scoped_pool import (
     PoolCapacityExceededError,
     SchedulerExits,
+    _SharedSlot,
     _close_agent_mcp_clients,
     _resolved_max_agents,
 )
@@ -143,12 +144,6 @@ def _require_managed_agent(agent, home):
         raise HostAPIError("HOST_NOT_READY", 503)
 
 
-# LLM: 共享容量凭证只在原普通池的实例预算内占一个名额；不含工具、MCP或凭据，最后释放时原池关闭为空操作。
-# 类用途: 让受管实例与普通实例共用同一实例上限。
-class _SharedSlot:
-    __slots__ = ("__weakref__",)
-
-
 # LLM: 条目只在池锁内修改；retired条目离开缓存但保留租用计数，直到最后释放才关闭。
 # 类用途: 记录一个受管代次实例、共享容量凭证与租用。
 @dataclass(eq=False)
@@ -181,6 +176,7 @@ class ManagedOwnerPool:
         self._scheduler_exits = SchedulerExits()
         self._idle_scan: OrderedDict[tuple, None] = OrderedDict()
         self._by_agent: dict[int, _Entry] = {}
+        self._leases = 0
         self._building: dict[tuple, Future] = {}
 
     # LLM: 只判断归属类别，不构造实例；已登记但停用的账号仍归本池并在准入时拒绝。
@@ -229,11 +225,24 @@ class ManagedOwnerPool:
             entry = self._by_agent.get(id(agent))
             if entry is None or entry.agent is not agent:
                 raise HostAPIError("HOST_NOT_READY", 503)
-            entry.pins += 1
+            self._pin_locked(entry)
         try:
             yield agent
         finally:
             self._release(agent, touch=touch)
+
+    def _pin_locked(self, entry):
+        entry.pins += 1
+        self._leases += 1
+
+    def has_agent_leases(self):
+        with self._lock:
+            return bool(self._leases)
+
+    def is_agent_pinned(self, agent):
+        with self._lock:
+            entry = self._by_agent.get(id(agent))
+            return entry is not None and entry.agent is agent and bool(entry.pins)
 
     def has_hard_agent(self, agent):
         with self._lock:
@@ -246,7 +255,7 @@ class ManagedOwnerPool:
             entry = self._by_agent.get(id(agent))
             resident = entry is not None and entry.agent is agent and not entry.retired
             if resident:
-                entry.pins += 1
+                self._pin_locked(entry)
         try:
             yield resident
         finally:
@@ -373,7 +382,7 @@ class ManagedOwnerPool:
                         ready = self._retire_other_generations_locked(key)
                         entry = self._entries.get(key)
                         if entry is not None:
-                            entry.pins += 1
+                            self._pin_locked(entry)
                             if touch:
                                 entry.used_at = time.monotonic()
                                 self._entries.move_to_end(key)
@@ -434,7 +443,7 @@ class ManagedOwnerPool:
                 entry = self._entries[actual] = _Entry(actual, agent, slot)
                 self._idle_scan[actual] = None
                 self._by_agent[id(agent)] = entry
-            entry.pins += 1
+            self._pin_locked(entry)
             result = entry.agent
         future.set_result(result)
         self._close([*ready, *([surplus] if surplus is not None else [])])
@@ -465,6 +474,7 @@ class ManagedOwnerPool:
             if entry is None or entry.agent is not agent:
                 return
             entry.pins -= 1
+            self._leases -= 1
             if touch:
                 entry.used_at = time.monotonic()
             ready = []
