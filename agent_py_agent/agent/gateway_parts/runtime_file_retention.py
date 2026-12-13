@@ -1204,16 +1204,33 @@ def _matching_consumed_input_payload(payload, published):
     return expected if serialize_private_json_no_newline(expected).encode("utf-8") == published else None
 
 
-def published_consumed_input_fallback(paths, receipt):
-    """热回退前复核本次写入是否已越过 SQLite 提交点，暂不可查时仍保留热件。"""
+def _confirmed_consumed_input(payload, raw):
+    matched = _matching_consumed_input_payload(payload, raw)
+    if matched is None:
+        raise DataCorruptionError("gateway_terminal_input_replay_conflict")
+    return matched
+
+
+def consumed_input_fallback_locked(paths, receipt):
+    """调用方持原输入 T。未打包、写口让步和提交后中断都不能把首次时间改成重试时间。"""
     from .io import gateway_cleanup_deadline
 
-    try:
-        raw = lookup_gateway_terminal_segment(paths, "input_receipts", receipt.request_id + ".json",
-                                              deadline=gateway_cleanup_deadline())
-    except (OSError, sqlite3.Error, ValueError):
-        return None
-    return _matching_consumed_input_payload(receipt.to_dict(), raw)
+    payload = receipt.to_dict()
+    name = receipt.request_id + ".json"
+    raw = lookup_gateway_terminal_segment(paths, "input_receipts", name, deadline=gateway_cleanup_deadline())
+    published = _confirmed_consumed_input(payload, raw) if raw is not None else None
+    hot = _snapshot(paths, _key("input_receipts", name))
+    if hot is None:
+        return published is not None, published
+    old = json.loads(hot.content)
+    if not isinstance(old, dict) or old.get("request_id") != receipt.request_id or (
+            old.get("prepared_payload_digest") != receipt.prepared_payload_digest):
+        raise DataCorruptionError("gateway_terminal_input_identity_changed")
+    if old.get("state") == "consumed":
+        _confirmed_consumed_input(payload, hot.content)
+        if published is None or raw == hot.content:
+            return True, None
+    return False, published
 
 
 def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink, unlink_guard, unlink_scope,
@@ -1243,7 +1260,7 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unli
         raw = before.content
         # 旧进程可能在索引事务提交后、确认位或清退前退出，回退热件比原帧多一个注记。
         # 复用同一提交的正文；后续仍须重读索引、核验帧、清退前比对热件自身版本。
-        if not legacy and database is not None:
+        if database is not None:
             row = database.execute(_ROW, ("input_receipts", name)).fetchone()
             if row is not None and not row[-1] and row[3] != cold_segment_engine.sha256_hex(raw):
                 published = _read_row(paths, row, f"input_receipts/{name}", deadline=deadline)
@@ -1327,8 +1344,6 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlin
 
 def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
     """持原输入 T 的结算写者直接发表 consumed；旧热状态仅在段与索引可读后移走。"""
-    from dataclasses import replace
-
     from .input_delivery_service import GatewayInputReceipt, _validate_prepared_request
     from .io import (
         _mark_gateway_request_started,
@@ -1359,10 +1374,8 @@ def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
             if old.request_id != receipt.request_id or old.prepared_payload_digest != receipt.prepared_payload_digest:
                 raise DataCorruptionError("gateway_terminal_input_identity_changed")
             if old.state == "consumed":
-                # 既存终态可能早于升级，写口重试须把原件留给维护回收。
-                if replace(old, updated_at=receipt.updated_at) != receipt:
-                    raise DataCorruptionError("gateway_terminal_input_replay_conflict")
-                return True
+                # 既存终态可能早于升级，留给原维护回收；回退写口仍要核对首次发表时间。
+                return False
         previous = lookup_gateway_terminal_segment(paths, "input_receipts", name, deadline=deadline)
         if previous is None:
             raw = serialize_private_json_no_newline(payload).encode("utf-8")
@@ -1370,9 +1383,7 @@ def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
             _mark_gateway_request_started()
         else:
             # 段已提交、进程在删除旧热前像前退出。用已发表正文判定同一次结算。
-            stored = GatewayInputReceipt.from_dict(json.loads(previous))
-            if replace(stored, updated_at=receipt.updated_at) != receipt:
-                raise DataCorruptionError("gateway_terminal_input_replay_conflict")
+            _confirmed_consumed_input(payload, previous)
             raw = previous
         members = [("input_receipts", name, raw, time.time_ns())]
         rows, _ = _publish(paths, members, legacy=False, now=time.time(),
