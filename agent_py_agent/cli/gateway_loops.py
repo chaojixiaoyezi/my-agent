@@ -143,7 +143,7 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home_location,
 )
 from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
-from .gateway_lane_retry import BackgroundLaneRetry
+from .gateway_lane_retry import BackgroundLaneRetry, LaneRetrySnapshot
 from .gateway_loop_backoff import (
     GATEWAY_IDLE_BACKOFF_JITTER_PERCENT,
     IdleBackoff,
@@ -3997,7 +3997,10 @@ class _BackgroundOwnerPlannerMixin:
             getattr(store, "session_tasks_dir", None),
             getattr(store, "background_claims_dir", None),
         ]
-        wake_queue = getattr(store, "wake_queue_dir", None)
+        # ConversationStore 的队列路径由 storage 持有，旧适配器才直接挂在 store 上。
+        wake_queue = getattr(getattr(store, "storage", None), "wake_queue_dir", None)
+        if wake_queue is None:
+            wake_queue = getattr(store, "wake_queue_dir", None)
         if wake_queue is not None:
             # S4-5g：唤醒文件写在 urgent/normal 子目录里，父目录 stat 看不到；后台发现补登记不再算活动后由这两个 stat 兜住。
             paths.extend(Path(wake_queue) / lane for lane in ("urgent", "normal"))
@@ -4039,9 +4042,10 @@ class _BackgroundOwnerPlannerMixin:
         config = getattr(self._base_agent, "config", None)
         return _positive_float(getattr(config, "background_idle_owner_max_backoff_seconds", 0.0))
 
-    # LLM: 0/非法配置或未知来源维持每拍规划；活动、新代次、已到点或条件型重试才清零，普通冷却及表内旧身份不算新活动。
-    # 函数用途: 决定这个owner能否等待下一次空闲规划截止点。
-    def _owner_plan_backoff_state(self, key: object, scheduler: object, *, active: bool) -> tuple:
+    def _owner_plan_backoff_state(
+        self, key: object, scheduler: object, *, active: bool, retries: LaneRetrySnapshot | None = None,
+    ) -> tuple:
+        """活动和来源换代立即复核；条件等待不是每拍到期的计时器。"""
         streaks = self.__dict__.setdefault("_owner_idle_streaks", {})
         checks = self.__dict__.setdefault("_owner_next_check_at", {})
         signatures = self.__dict__.setdefault("_owner_plan_signatures", {})
@@ -4050,16 +4054,19 @@ class _BackgroundOwnerPlannerMixin:
         probes = self.__dict__.setdefault("_owner_signature_probes", {})
         previous = signatures.get(key)
         wake = getattr(self, "_wake_event", None)
-        retry_due = self._lane_retry.count(str(key)) > len(self._lane_retry.cooling(str(key)))
-        # 只合并退避期间的磁盘探测。登记本活动、进程内唤醒和普通重试到点仍逐拍检查。
-        if (cap and not active and not retry_due and previous is not None
-                and now < checks.get(key, 0.0) and now < probes.get(key, 0.0)
+        # 退避时已提交最早截止点。复查过但不在候选里的旧失败，不能反复推翻更新的计划。
+        check = checks.get(key, 0.0)
+        if (cap and not active and previous is not None
+                and now < check and now < probes.get(key, 0.0)
                 and wake is not None and not wake.is_set()
                 and self._owner_activity(scheduler) == previous[1]):
             return True, cap, previous, False
         signature = self._owner_planner_signature(scheduler) if cap else None
         probes[key] = now + 2.0
         changed = key in signatures and previous != signature
+        if retries is None:
+            retries = self._lane_retry.snapshot(str(key))
+        retry_due = check <= now and any(check <= row.deadline <= now for row in retries.values())
         reset = active or changed or not cap or signature is None or retry_due
         if reset:
             streaks[key], checks[key] = 0, 0.0
@@ -4069,11 +4076,11 @@ class _BackgroundOwnerPlannerMixin:
     # LLM: 只有与就绪扫描同一套只读准入放行的待处理唤醒才取消空闲退避；被延后/退避/恢复阻断的唤醒保持指数降频。
     # 函数用途: 将指数退避限制在原有待办的最早可行动时间以内。
     def _owner_plan_idle_delay(
-        self, scheduler: object, delay: float, planned_at: float, cooling: frozenset[str],
+        self, scheduler: object, delay: float, planned_at: float, vetoed: frozenset[str],
         *, paged: bool = False, deadline: float | None = None, retry_delay: float | None = None,
     ) -> float:
-        if cooling:
-            # 分页已跳过冷却车道，只有最早复查时刻已知时才能安全退避。
+        if vetoed:
+            # 分页已跳过未获准入的车道，只有最早复查时刻已知时才能安全退避。
             if retry_delay is None:
                 if paged:
                     return 0.0
@@ -4085,7 +4092,7 @@ class _BackgroundOwnerPlannerMixin:
         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
         home = getattr(agent, "home_paths", None)
         root = getattr(getattr(store, "storage", None), "root", None)
-        if root is not None and getattr(home, "owner_home_dir", None) and getattr(home, "owner_id", None) and (paged or not cooling):
+        if root is not None and getattr(home, "owner_home_dir", None) and getattr(home, "owner_id", None) and (paged or not vetoed):
             options = {}
             if deadline is not None:
                 options["planner_deadline"] = min(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000, deadline)
@@ -4103,7 +4110,7 @@ class _BackgroundOwnerPlannerMixin:
             if complete and not has_signals:
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
             if complete and paged:
-                # S4-5h：分页路径只在本拍就绪分页已扫完（调用方已核 gateway_ready_planning_incomplete 为假）且冷却外
+                # S4-5h：分页路径只在本拍就绪分页已扫完（调用方已核 gateway_ready_planning_incomplete 为假）且被拒车道外
                 #   没有可运行线程时才走到这里：待处理唤醒都已按同一套准入门（延后、毒丸、供应退避、恢复阻断、等输入）
                 #   判过，此刻都不可运行，保持封顶指数退避；退避到期（不超过 cap）后的下一次规划重新判定。
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
@@ -4126,7 +4133,7 @@ class _BackgroundOwnerPlannerMixin:
             )
             for signal in pending():
                 thread_id = str(getattr(signal, "thread_id", "") or "").strip()
-                if not thread_id or thread_id in cooling:
+                if not thread_id or thread_id in vetoed:
                     continue
                 if (
                     can_defer_check
@@ -4150,7 +4157,7 @@ class _BackgroundOwnerPlannerMixin:
             if errors:
                 return 0.0
             for policy in policies:
-                if getattr(policy, "thread_id", None) in cooling:
+                if getattr(policy, "thread_id", None) in vetoed:
                     continue
                 delay = min(delay, max(0.0, float(policy.next_due_at) - planned_at))
         return delay
@@ -4358,10 +4365,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         # 提示不等于就绪 owner。每个来源另给一小页跳过冷键、软键和重复键，
         # 满页可能仍有积压，只续一个短拍，不在锁内追空整个队列。
         hint_limit = limit + _OWNER_SYNC_SLICE_COUNT
-        full_page = matched = False
+        full_page = matched = overflow = keyed = False
 
         def activate(tags):
-            nonlocal full_page, matched
+            nonlocal full_page, matched, keyed
+            keyed |= bool(tags)
             if len(tags) == hint_limit:
                 full_page = True
             for tag in tags:
@@ -4380,12 +4388,13 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         if callable(getattr(hints, "take_planner_runtime", None)):
             tags, overflow = hints.take_planner_runtime(hint_limit)
             activate(tags)
-            if overflow:
-                self._invalidate_planner_probes()
         activate(take_schedule_changes(hint_limit))
         event = getattr(self, "_wake_event", None)
         signaled = bool(event is not None and event.is_set())
-        if signaled and not getattr(self, "_planner_event_seen", False):
+        # 带键通知已经逐项激活；只有丢键或无法定位的真实事件才让整轮探针失效。
+        consumed = self.__dict__.pop("_planner_wake_pending", False)
+        fresh = signaled and not getattr(self, "_planner_event_seen", False)
+        if overflow or ((consumed or fresh) and not keyed):
             self._invalidate_planner_probes()
         self._planner_event_seen = signaled
         return full_page, matched
@@ -4454,12 +4463,14 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         queued = len(ready.order)
         total_ready = queued + len(ready.following)
         idle_audit = False
+        # 没有通知源时，为冷却中的 owner 保留一次有界磁盘复核机会；不扩大就绪额度或自激续拍。
+        retry_probe = getattr(self, "_wake_event", None) is None and self._lane_retry.has_failures()
         registry = getattr(self, "_registry", None)
         proof = members is not None and callable(getattr(registry, "activity_revision", None))
         stamp, checked, earliest = None, 0, math.inf
         if proof:
             # 连续完整一圈均已承诺空闲退避时，最早复查前无须再次枚举。
-            # 不推迟任何截止点；新活动、提示、pin、在途、失败、配置变化和就绪队列都退回原就绪判断。
+            # 失败的复核点已加入截止队列；新活动、提示、pin、在途、配置变化和就绪队列都退回原就绪判断。
             revision = registry.activity_revision()
             cap = getattr(self._base_agent.config, "background_idle_owner_max_backoff_seconds", 0)
             wake = getattr(self, "_wake_event", None)
@@ -4469,7 +4480,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             if (previous != stamp or earliest <= planned_mono or leased_pools or self._inflight or urgent
                     or woken or more_hints or total_ready or ready.deadlines.due(due_until)
                     or ready.probe_due(planned_mono)
-                    or self._lane_retry.has_failures() or (wake is not None and wake.is_set())
+                    or (wake is not None and wake.is_set())
                     or len(probes) < checked):
                 checked, earliest = 0, math.inf
             elif checked >= owner_count:
@@ -4502,7 +4513,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         owner_key = next((key for key in urgent if key in ready.order), owner_key)
                     del ready.order[owner_key]
                     self._rotation_due = use_hint and owner_key in urgent
-                elif ready.probe_due(planned_mono) or (idle_audit and checked >= owner_count and ready.probes):
+                elif ready.probe_due(planned_mono) or (ready.probes and (
+                    (idle_audit and checked >= owner_count) or (retry_probe and not visited)
+                )):
                     owner_key = ready.take_probe()
                     getattr(self, "_owner_signature_probes", {}).pop(owner_key, None)
                 else:
@@ -4616,10 +4629,15 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         try:
             agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
             active = bool(active_threads) or id(agent) in active_agents
-            wait, cap, signature, reset = self._owner_plan_backoff_state(owner_key, scheduler, active=active)
+            label = str(owner_key)
+            retries = self._lane_retry.snapshot(label)
+            wait, cap, signature, reset = self._owner_plan_backoff_state(
+                owner_key, scheduler, active=active, retries=retries,
+            )
             if wait:
                 return None
             with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
+                partial = False
                 try:
                     # 给持久唤醒留一个存储分片。窗口较短时平分余量，保持同一轮的全局截止时间。
                     # 单次 I/O 越过准备期限时，prepare_tick 保留步骤游标，完成一轮后让就绪读取先走。
@@ -4627,36 +4645,39 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     prepare_until = deadline - min(remaining / 2, STORAGE_LANE_SLICE_MS / 1000)
                     scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False, deadline=prepare_until)
                 except ObservationIndexIncomplete:
-                    pass
+                    partial = True
                 finally:
                     _log_slow_prepare_operations(scheduler)
                 try:
                     ready = scheduler.ready_thread_ids(
                         now=planned_at,
-                        limit=owner_limit + len(active_threads) + self._lane_retry.count(str(owner_key)),
+                        limit=owner_limit + len(active_threads) + len(retries),
                         deadline=deadline,
                     )
                 except ObservationIndexIncomplete:
                     # 同一原就绪查询取一个工位即可在读观察前返回已有 wake，所有准入门保持原样。
+                    partial = True
                     ready = scheduler.ready_thread_ids(now=planned_at, limit=1, deadline=deadline)
-                streak = self._owner_idle_streaks.get(owner_key, 0) + 1
-                cooling = self._lane_retry.cooling(str(owner_key))
-                idle = not set(ready) - cooling
-                delay = min(cap, 0.5 * (2 ** min(streak, 5))) if not reset and idle else 0.0
-                retry_delay = None
-                if delay and cooling:
-                    retry_delay = self._lane_retry.cooling_deadline(str(owner_key), cooling) - planned_mono
+                # 用同一批准入结果决定提交和退避；不能为了算延迟再读模型、指纹或输入代次。
+                pending = [tid for tid in ready if tid not in active_threads
+                           and self._thread_lane_can_retry(scheduler, label, tid, retries)]
+                delay = 0.0
                 incomplete = getattr(scheduler, "gateway_ready_planning_incomplete", None)
-                if delay and time.monotonic() < deadline:
-                    if callable(incomplete) and incomplete():
-                        delay = 0.0
-                    else:
+                if (not pending and not active and cap and signature is not None and not partial
+                        and time.monotonic() < deadline and not (callable(incomplete) and incomplete())):
+                    vetoed = frozenset(ready)
+                    retry_delay = (self._lane_retry.veto_delay(label, retries, vetoed, planned_mono)
+                                   if retries or vetoed else math.inf)
+                    if vetoed:
+                        delay = cap
+                    elif not reset or retries:
+                        streak = self._owner_idle_streaks.get(owner_key, 0) + 1
+                        delay = min(cap, retry_delay, 0.5 * (2 ** min(streak, 5)))
+                    if delay:
                         delay = self._owner_plan_idle_delay(
-                            scheduler, delay, planned_at, cooling, paged=callable(incomplete), deadline=deadline,
+                            scheduler, delay, planned_at, vetoed, paged=callable(incomplete), deadline=deadline,
                             retry_delay=retry_delay,
                         )
-                elif delay:
-                    delay = 0.0
             self._note_owner_plan(owner_key, signature, delay, planned_mono)
         except BackgroundCommitRefused:
             return []
@@ -4676,20 +4697,21 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 streak = self._owner_idle_streaks.get(owner_key, 0) + 1
                 self._note_owner_plan(owner_key, signature, min(cap, 0.5 * (2 ** min(streak, 5))), planned_mono)
             return []
-        pending = [thread_id for thread_id in ready if thread_id not in active_threads
-                   and self._thread_lane_can_retry(scheduler, str(owner_key), thread_id)]
         return pending[:owner_slots]
 
     # LLM: 配置与模型指纹只在失败车道复查（指纹只在环境暂停时读）；读取失败也局限于当前线程，不让一份坏配置阻塞同用户其它会话。
     # 函数用途: 检查一条后台车道是否可以再跑，不构造后端或占用模型执行工位。
-    def _thread_lane_can_retry(self, scheduler: BackgroundMainAgentScheduler, label: str, thread_id: str) -> bool:
+    def _thread_lane_can_retry(
+        self, scheduler: BackgroundMainAgentScheduler, label: str, thread_id: str,
+        retries: LaneRetrySnapshot | None = None,
+    ) -> bool:
         try:
             if _background_thread_deleted(scheduler, thread_id):
                 _retire_deleted_thread_sources(scheduler, thread_id)
                 self._lane_retry.succeeded(label, thread_id)
                 return False
             return self._lane_retry.ready(
-                label, thread_id,
+                label, thread_id, snapshot=retries,
                 model_ready=lambda: thread_model_is_configured(scheduler.runtime.agent, thread_id),
                 fingerprint=lambda: thread_model_fingerprint(scheduler.runtime.agent, thread_id),
                 inbound_marker=lambda: _thread_inbound_marker(scheduler, thread_id),
@@ -5235,11 +5257,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             return
         if priority_wake:
             self._wake_event.clear()
-        if hints is not None:
-            # 发现先消费事件；尚未轮到的 owner 也必须在下次访问时重新探测（按代次作废，不清空重建）。
+            # 发现可能先取走通知；交由规划方读完键后判断是否要全局补查。普通续页不代表有变化。
+            if not getattr(self, "_planner_event_seen", False):
+                self._planner_wake_pending = True
             self._planner_event_seen = False
-            self._invalidate_planner_probes()
-            self._idle_rotation = (None, 0, math.inf)
         owners_dir = getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None)
         if not owners_dir:
             self._next_wake_rescan_at = now + self._wake_rescan_interval

@@ -13,8 +13,9 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 from ..agent.backends.errors import (
     ModelNotConfiguredError,
@@ -58,6 +59,17 @@ class _LaneFailure:
     compact_capacity_failures: int = 0
     compact_fingerprint: str | None = None
     waiting_for_compact_change: bool = False
+
+    @property
+    def deadline(self) -> float:
+        # 等待变更的记录里 0 或上一次冷却时刻不是恢复许可。
+        if self.waiting_for_model or self.waiting_for_user_input or self.waiting_for_compact_change:
+            return math.inf
+        return self.retry_at
+
+
+LaneRetrySnapshot = Mapping[str, _LaneFailure]
+_EMPTY_SNAPSHOT: LaneRetrySnapshot = MappingProxyType({})
 
 
 # LLM: worker 写入和 planner 读取共用短锁；配置与指纹读取在锁外，不能堵住其它用户或正在慢流的模型。
@@ -126,6 +138,27 @@ class BackgroundLaneRetry:
                 "http_status": provider_error_http_status(exc),
             })
 
+    def snapshot(self, owner: str) -> LaneRetrySnapshot:
+        """只复制当前 owner 的不可变行；不读配置、不推进基线、不清除失败。"""
+        with self._lock:
+            threads = self._owner_threads.get(owner)
+            if not threads:
+                return _EMPTY_SNAPSHOT
+            return MappingProxyType({tid: self._failures[owner, tid] for tid in threads})
+
+    def veto_delay(self, owner: str, snapshot: LaneRetrySnapshot, vetoed: frozenset[str], now: float) -> float:
+        """仅校验本批被拒行的期限；指纹/入站基线初次定标不改变期限，失败消失或改期则立即复查。"""
+        # 未出现在本页的未来重试也不能越过；过去的计时器不再凭空激活 owner。
+        delay = min((row.deadline - now for row in snapshot.values() if row.deadline > now), default=math.inf)
+        with self._lock:
+            for tid in vetoed:
+                row, current = snapshot.get(tid), self._failures.get((owner, tid))
+                if row is None or current is None or current.deadline != row.deadline:
+                    return 0.0
+                # 无定时触发器的条件最多等 30 秒再核实，不因超时强行放行。
+                delay = min(delay, 30.0 if row.deadline == math.inf else row.deadline - now)
+        return delay
+
     # LLM: model_ready 与 fingerprint 必须从当前会话的 canonical 模型引用只读计算，不构造后端、不请求网络、不切换默认模型，
     #   两者都在锁外调用；fingerprint 为 None 或读取出错时环境暂停只按探测时刻放行（Gateway 规划必须传入）。
     # 函数用途: 冷却期跳过；缺模型时等用户配置好该会话；环境故障时等模型指纹变化或探测时刻。
@@ -138,9 +171,12 @@ class BackgroundLaneRetry:
         fingerprint: Callable[[], str] | None = None,
         inbound_marker: Callable[[], str | None] | None = None,
         compact_fingerprint: Callable[[], str | None] | None = None,
+        snapshot: LaneRetrySnapshot | None = None,
     ) -> bool:
         with self._lock:
             row = self._failures.get((owner, thread_id))
+            if snapshot is not None and snapshot.get(thread_id) is not row:
+                return False  # 规划中换代，本拍不提交；旧行也不能推进新基线。
         if row is None:
             return True
         if row.compact_capacity_failures:
@@ -214,28 +250,14 @@ class BackgroundLaneRetry:
         with self._lock:
             return len(self._owner_threads.get(owner, ()))
 
-    # LLM: 只返回普通计时冷却且尚未到点的线程；等模型/环境/额度存储/新输入的条件型记录不算，仍按原规则每拍复查。
-    # 函数用途: 告诉规划方哪些就绪线程还在普通失败冷却里，全部在冷却时可以走空闲退避而不是每秒重规划。
     def cooling(self, owner: str) -> frozenset[str]:
+        """仅供查询普通计时冷却；规划不能把所有其它失败当作已就绪。"""
         now = time.monotonic()
-        with self._lock:
-            return frozenset(
-                thread for thread in self._owner_threads.get(owner, ())
-                if now < (row := self._failures[owner, thread]).retry_at
-                and not (row.waiting_for_model or row.waiting_for_environment
-                         or row.waiting_for_storage or row.waiting_for_user_input)
-            )
-
-    def cooling_deadline(self, owner: str, threads: frozenset[str]) -> float:
-        """记录已被清除时立即复查，避免旧冷却延误新任务。"""
-        with self._lock:
-            deadline = math.inf
-            for thread in threads:
-                row = self._failures.get((owner, thread))
-                if row is None:
-                    return 0.0
-                deadline = min(deadline, row.retry_at)
-            return deadline
+        return frozenset(
+            thread for thread, row in self.snapshot(owner).items()
+            if now < row.retry_at and not (row.waiting_for_model or row.waiting_for_environment
+                                          or row.waiting_for_storage or row.waiting_for_user_input)
+        )
 
     def _discard_locked(self, key):
         row = self._failures.pop(key, None)
