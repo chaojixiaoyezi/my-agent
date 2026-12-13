@@ -185,7 +185,7 @@ def test_quota_first_and_foreground(owners):
 
 
 @pytest.mark.parametrize("hint,channel", [(750, "feishu"), (None, "tui")])
-def test_foreground_only_quota_reset_uses_shared_probe(owners, monkeypatch, hint, channel):
+def test_foreground_input_after_quota_reset_tries_route(owners, monkeypatch, hint, channel):
     from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
     from agent_py_agent.agent.gateway_model_observation import (
         ForegroundSupplyUnavailable,
@@ -213,29 +213,17 @@ def test_foreground_only_quota_reset_uses_shared_probe(owners, monkeypatch, hint
     fake.now = deadline - 1
     with pytest.raises(ForegroundSupplyUnavailable, match="额度已用完"):
         ask()
-    assert not queue and not fake.calls
-    # No scheduler visits until this foreground input has claimed the due probe.
+    assert availability.current(key) and not queue and not fake.calls
+    # No scheduler visit yet: once the reset has passed the input itself is the one honest try.
     fake.now, fake.failure = deadline, ""
-    with pytest.raises(ForegroundSupplyUnavailable, match="正在确认"):
-        ask()
-    assert len(queue) == 1 and not fake.calls
-    fake.now += 1
-    with pytest.raises(ForegroundSupplyUnavailable, match="正在确认"):
-        ask()
-    assert not background_supply_backoff.curator_available(local.runtime.agent)
-    assert len(queue) == 1 and not fake.calls
-    queue.pop()()
-    assert availability.current(key) is None
     ask()
-    assert len(fake.calls) == 1 and fake.calls[0][1] and not queue
+    assert availability.current(key) is None and not queue and not fake.calls
+    assert background_supply_backoff.curator_available(local.runtime.agent)
 
 
 def test_user_input_and_profile_change(owners):
     from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
-    from agent_py_agent.agent.gateway_model_observation import (
-        ForegroundSupply,
-        ForegroundSupplyUnavailable,
-    )
+    from agent_py_agent.agent.gateway_model_observation import ForegroundSupply
     from agent_py_agent.agent.settings.model_scope import current_model_selection
 
     fake, (local, feishu) = owners
@@ -251,8 +239,8 @@ def test_user_input_and_profile_change(owners):
     agent = local.runtime.agent
     with selected_model_scope(agent, thread_id=local.store.wakes.pending()[0].thread_id):
         turn = ForegroundSupply(NS(agent=agent, request={}), current_model_selection(agent), "tui")
-        with pytest.raises(ForegroundSupplyUnavailable, match="连不上"):
-            turn.before_probe(agent)
+        turn.before_probe(agent)
+        assert not turn.since
     assert availability.current(key) is None
     assert len(fake.calls) == 1 and not fake.waits
 
@@ -304,7 +292,7 @@ def test_probe_claim_coalesces_late_results_and_caps(monkeypatch):
     for i in range(128):
         availability.check(key, 130, lambda: True, queue.append)
     assert len(queue) == 1
-    assert availability.user_input(key)
+    assert availability.user_input(key, 130) is None and availability.current(key) is None
     newer = availability.record_failure(key, "quota", ProviderQuotaExhaustedError("synthetic"), 131)
     queue.pop()()
     assert availability.current(key) is newer and newer.deadline == 3731
