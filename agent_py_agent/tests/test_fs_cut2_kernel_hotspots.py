@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import stat
@@ -9,12 +10,14 @@ import sys
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.attempt import sandbox as sandbox_module
 from agent_py_agent.agent.attempt.sandbox import AttemptSandboxSpec
 from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.io import readonly_sqlite as reader
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import (
@@ -23,7 +26,10 @@ from agent_py_agent.agent.io.readonly_sqlite import (
 )
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.memory_archive import storage as archive_storage
-from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    request_runtime_db_recovery,
+    runtime_db_generation_guard,
+)
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.services import agent_run_state
 
@@ -175,6 +181,67 @@ def _projection(tmp_path: Path) -> Path:
 def _read_once(path: Path):
     with readonly_sqlite_connection(path, deadline=time.monotonic() + 5) as db:
         assert db.execute("SELECT v FROM items").fetchone() == (42,)
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_recovery_read_preserves_deadline_interrupt(tmp_path, monkeypatch, refresh):
+    index = RecoveryPendingIndex(tmp_path)
+    with index.connect():
+        pass
+    index.deadline = time.monotonic() + 30
+    offset = 0
+    monkeypatch.setattr(reader, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+
+    def slow_read(db, kind):
+        nonlocal offset
+        offset = 60
+        db.execute("WITH RECURSIVE n(v) AS (VALUES(0) UNION ALL SELECT v+1 FROM n WHERE v<200) "
+                   "SELECT sum(v) FROM n").fetchone()
+        pytest.fail("the query ran past the reader deadline")
+
+    with sqlite_connection_scope(True), pytest.raises(ProjectionReadUnavailableError) as caught:
+        if refresh:
+            monkeypatch.setattr(index, "_refresh_position", slow_read)
+            index._read_refresh_snapshot("terminal")
+        else:
+            with index._read_connection() as db:
+                slow_read(db, "terminal")
+    error = caught.value
+    assert error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+    assert (error.reason, error.retryable, error.operation, error.effect_outcome) == (
+        "projection_read_deadline", True, "query", "started",
+    )
+
+
+def test_recovery_pending_releases_only_the_idle_database(tmp_path):
+    path = _projection(tmp_path)
+    other = _projection(tmp_path / "other")
+    with sqlite_connection_scope(True):
+        with readonly_sqlite_connection(path) as db:
+            idle = db._target
+        with readonly_sqlite_connection(other) as db:
+            unaffected = db._target
+        assert not idle.in_transaction
+        request_runtime_db_recovery(path)
+        with pytest.raises(ProjectionReadUnavailableError) as caught:
+            _read_once(path)
+        assert caught.value.reason == "recovery_pending" and caught.value.retryable
+        with pytest.raises(sqlite3.ProgrammingError):
+            _ = idle.in_transaction
+        with readonly_sqlite_connection(other) as db:
+            assert db._target is unaffected
+
+
+def test_shrinking_timeout_reuses_one_connection_and_restores_wait(tmp_path):
+    path = _projection(tmp_path)
+    physical = []
+    with sqlite_connection_scope(True):
+        for timeout, blocking in ((3, True), (1, True), (0.25, True), (2, False), (4, True)):
+            with readonly_sqlite_connection(path, timeout=timeout, blocking=blocking) as db:
+                physical.append(db._target)
+                assert db.execute("PRAGMA busy_timeout").fetchone() == (int(timeout * 1000) if blocking else 0,)
+            assert physical[0].execute("PRAGMA busy_timeout").fetchone() == (3000,)
+        assert len(set(physical)) == 1
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX WAL probe")
@@ -415,6 +482,39 @@ def test_item2b_agent_run_state_resolves_once_per_read(
     assert payload["id"] == task.id and payload["status"] == "RUNNING"
     print("resolve", resolves[0])
     assert resolves[0] <= 1, f"expected <= 1 Path.resolve per state read, got {resolves[0]}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode tightening")
+def test_archive_walk_scans_by_descriptor_and_counts_refused_directory(tmp_path, monkeypatch):
+    root = tmp_path / "memory_archive"
+    (root / "refused").mkdir(parents=True)
+    (root / "ordinary").mkdir()
+    leaf = root / "ordinary" / "event.json"
+    leaf.write_text("{}")
+    leaf.chmod(0o644)
+    real_open, real_scan = os.open, os.scandir
+    scanned = []
+
+    def open_entry(name, flags, *args, **kwargs):
+        if name in ("ordinary", "refused"):
+            assert isinstance(kwargs.get("dir_fd"), int)
+            required = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            assert flags & required == required
+            if name == "refused":
+                raise OSError(errno.ELOOP, "mock no-follow refusal")
+        return real_open(name, flags, *args, **kwargs)
+
+    def scan(fd):
+        scanned.append(fd)
+        return real_scan(fd)
+
+    monkeypatch.setattr(os, "open", open_entry)
+    monkeypatch.setattr(os, "scandir", scan)
+    result = archive_storage.tighten_memory_archive_permissions(root)
+    assert result["symlink_skipped_count"] == 1
+    assert result["failed_count"] == 0 and result["tightened_files"] == 1
+    assert len(scanned) == 2 and all(isinstance(fd, int) for fd in scanned)
+    assert stat.S_IMODE(leaf.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode tightening")
